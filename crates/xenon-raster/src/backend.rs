@@ -631,6 +631,113 @@ pub struct LineEndArrows {
     pub tail: bool,
 }
 
+/// `a:headEnd/tailEnd@type` (`ST_LineEndType`): which of `spec05.tex`'s
+/// pinned five-value marker-shape grid to paint (Dash & arrowhead
+/// reference: `{triangle, stealth, diamond, oval, arrow(open)}` x
+/// `{sm, med, lg}` w/len). **This round's own disclosed subset**: three
+/// of the five shapes are real here (`Triangle`/`Diamond`/`Oval`, all
+/// filled, all size-scalable) — `stealth` (a concave dart/chevron) and
+/// `arrow` (the spec's own "(open)" unfilled V, painted as a filled path
+/// per the same reference's "painted as filled paths sharing the line's
+/// own paint" rule, which for an open marker means two thin filled
+/// wedges, not yet built) are still missing, the next slice of this same
+/// grid. No `#[default]` — see [`LineEndMarkers`]'s own doc comment for
+/// why `Option<ArrowMarker>`, not this enum alone, models "no marker".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArrowKind {
+    /// A solid filled triangle, tip at the line's own true endpoint,
+    /// base perpendicular to the line's direction — the same silhouette
+    /// [`LineEndArrows`]'s pre-existing single-size triangle already
+    /// paints, generalized here to the full size grid.
+    Triangle,
+    /// A solid filled rhombus (diamond): tip at the true endpoint, widest
+    /// at the midpoint between tip and base, tapering back to a point at
+    /// the base — the taper at the base is exactly why this marker needs
+    /// [`LineEndMarkers`]'s own line-shortening inset (a straight, full-
+    /// width line stroke run underneath would poke out past the
+    /// diamond's own narrow back point on both sides).
+    Diamond,
+    /// A solid filled ellipse, its major axis running tip-to-base along
+    /// the line's own direction and its minor axis the marker's own
+    /// width — like [`Self::Diamond`], this tapers to zero width at the
+    /// base and needs the same inset.
+    Oval,
+}
+
+/// `a:headEnd/tailEnd@w`/`@len` (`ST_LineEndWidth`/`ST_LineEndLength`):
+/// ECMA's own three-named-bucket size vocabulary, applied independently
+/// to a marker's width and length (`spec05.tex`'s own "`{sm, med, lg}`
+/// (w x len)" framing — the two axes are never forced to match, e.g. a
+/// narrow-but-long marker is a legal combination this type still
+/// expresses). No numeric EMU/pixel value is pinned by ECMA-376 itself
+/// for any of the three buckets (same "named bucket, no formula" gap
+/// [`crate::render::ARROWHEAD_LENGTH_STROKE_MULTIPLE`]'s own doc comment
+/// already states for the pre-existing single fixed size) — this
+/// engine's own chosen multiples live next to that constant, one
+/// engine-policy number per bucket, golden-pinned by this round's own
+/// size-scaling tests rather than derived from any spec formula.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ArrowSize {
+    /// `w="sm"`/`len="sm"`.
+    Small,
+    /// `w="med"`/`len="med"` — ECMA's own default when the attribute is
+    /// absent, and this engine's pre-existing single fixed size before
+    /// this round (so `Medium` on both axes reproduces the old always-
+    /// one-size behavior exactly, byte for byte).
+    #[default]
+    Medium,
+    /// `w="lg"`/`len="lg"`.
+    Large,
+}
+
+/// One end's full resolved marker spec (`spec05.tex`'s "type x size
+/// grid" collapsed into one small `Copy` value): a shape plus its own
+/// independent width/length size bucket. Paired with [`LineEndMarkers`]
+/// below the same way [`LineEndArrows`]'s two `bool` fields pair with
+/// that type — this is the richer companion, not a replacement (see
+/// [`LineEndMarkers`]'s own doc comment for why both types still exist
+/// side by side).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArrowMarker {
+    /// Which of the (disclosed subset of the) five marker shapes.
+    pub kind: ArrowKind,
+    /// `@w`'s own resolved bucket.
+    pub width: ArrowSize,
+    /// `@len`'s own resolved bucket.
+    pub length: ArrowSize,
+}
+
+/// The richer, additive companion to [`LineEndArrows`]: an explicit,
+/// optional [`ArrowMarker`] per end instead of a bare `bool`, reaching
+/// [`crate::render`]'s new `line_end_markers` parameter (the dedicated
+/// new entry point, not any pre-existing one — see that parameter's own
+/// doc comment). **Deliberately a new, separate type rather than new
+/// fields grown onto [`LineEndArrows`] itself**: `LineEndArrows` is
+/// constructed by name (`LineEndArrows { head: ..., tail: ... }`, no
+/// `..Default::default()` base) at several call sites in
+/// `xenon_core::theme.rs`, a file this round's own task scope holds
+/// fixed — growing `LineEndArrows`'s own field list would be a breaking
+/// change to every one of those call sites, forcing an edit there that
+/// is explicitly out of bounds this round. A parallel, purely additive
+/// type costs nothing to any existing caller (every pre-existing
+/// [`crate::render`] entry point still only ever threads `LineEndArrows`
+/// through, unchanged) while still letting the raster backend itself
+/// paint the fuller type/size grid wherever a caller — today, only this
+/// round's own new tests — actually supplies one. Wiring real `a:headEnd`/
+/// `a:tailEnd@type`/`@w`/`@len` XML attributes into this type (the
+/// `xenon_core::theme.rs` parser work) is the disclosed follow-up this
+/// round does not do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LineEndMarkers {
+    /// `Some` paints the given marker at the line's own start point
+    /// (`a:headEnd`); `None` paints nothing there, same "absent = no
+    /// paint" posture [`LineEndArrows::head`] already has.
+    pub head: Option<ArrowMarker>,
+    /// `Some` paints the given marker at the line's own end point
+    /// (`a:tailEnd`); `None` paints nothing there.
+    pub tail: Option<ArrowMarker>,
+}
+
 /// One linear-gradient color stop, backend-agnostic (mirrors [`Rgba8`]'s
 /// own posture, not `tiny_skia::GradientStop` directly): position
 /// (`ST_Percentage`, Pct1000, `0..=100_000`) plus straight (non-

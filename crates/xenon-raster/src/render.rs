@@ -13,9 +13,10 @@ use xenon_layout::math::{emu_to_px_scaled, EMU_PER_PX_AT_SCALE_1, SCALE_FX_ONE};
 use xenon_layout::scene::{ObjectId, ResolvedScene};
 
 use crate::backend::{
-    quad_polygon_device_points, BgTileInfo, GlyphRunPaint, ImageCrop, ImagePaint, LineEndArrows,
-    LinearGradient, QuadPath, RasterBackend, RectPath, Rgba8, RgbaBuf, ShadowPaint, SoftEdgePaint,
-    StrokeStyle, TextDecoration, TinySkiaBackend,
+    quad_polygon_device_points, ArrowKind, ArrowMarker, ArrowSize, BgTileInfo, GlyphRunPaint,
+    ImageCrop, ImagePaint, LineEndArrows, LineEndMarkers, LinearGradient, QuadPath, RasterBackend,
+    RectPath, Rgba8, RgbaBuf, ShadowPaint, SoftEdgePaint, StrokeStyle, TextDecoration,
+    TinySkiaBackend,
 };
 use crate::raster::RasterError;
 use crate::scene::{build_scene_with_kinds_and_scale, paint_order, PathKind, SceneNode};
@@ -640,6 +641,7 @@ fn paint_scene(
     line_ends: &[(ObjectId, LineEndArrows)],
     shadows: &[(ObjectId, ShadowPaint)],
     soft_edges: &[(ObjectId, SoftEdgePaint)],
+    line_end_markers: &[(ObjectId, LineEndMarkers)],
 ) -> Result<RgbaBuf, RasterError> {
     let w = px_dimension(resolved.slide_w_emu, scale_fx).ok_or(RasterError::InvalidDimensions)?;
     let h = px_dimension(resolved.slide_h_emu, scale_fx).ok_or(RasterError::InvalidDimensions)?;
@@ -879,26 +881,57 @@ fn paint_scene(
                     backend.fill_quad(&quad, fill);
                 }
                 if let Some(stroke) = stroke {
-                    backend.stroke_quad(&quad, stroke, width_px, style);
-                    // Connector arrowheads (`a:ln/a:headEnd`/`a:tailEnd`,
-                    // [`LineEndArrows`]'s own v1 scope) -- only reachable
-                    // here, `PathKind::Rect`, since that is the only kind
-                    // a connector ever resolves to (no dedicated `PathKind`
-                    // exists for a line/connector preset). `quad.corners[0]`
-                    // (`TL`) and `quad.corners[2]` (`BR`) are exactly the
-                    // `straightConnector1` preset's own local `(0,0)`/
-                    // `(w,h)` line endpoints mapped through this shape's
-                    // full resolved transform (RN-REQ-16: correct under
-                    // rotation, not just the axis-aligned case), same
-                    // "already-baked-in ancestor transform" posture every
-                    // other `quad`-based paint step in this match already
-                    // relies on -- painted in the shape's own `stroke`
-                    // color (never a fabricated default), same "absent =
-                    // no paint" posture the color/gradient/image lookups
-                    // above already have.
-                    if let Some(&(_, ends)) = line_ends.iter().find(|(id, _)| *id == src.id) {
-                        let head_tip = quad.corners[0];
-                        let tail_tip = quad.corners[2];
+                    // Connector arrowheads (`a:ln/a:headEnd`/`a:tailEnd`)
+                    // -- only reachable here, `PathKind::Rect`, since that
+                    // is the only kind a connector ever resolves to (no
+                    // dedicated `PathKind` exists for a line/connector
+                    // preset). `quad.corners[0]` (`TL`) and `quad.
+                    // corners[2]` (`BR`) are exactly the `straightConnector1`
+                    // preset's own local `(0,0)`/`(w,h)` line endpoints
+                    // mapped through this shape's full resolved transform
+                    // (RN-REQ-16: correct under rotation, not just the
+                    // axis-aligned case), same "already-baked-in ancestor
+                    // transform" posture every other `quad`-based paint
+                    // step in this match already relies on -- painted in
+                    // the shape's own `stroke` color (never a fabricated
+                    // default), same "absent = no paint" posture the
+                    // color/gradient/image lookups above already have.
+                    //
+                    // `line_end_markers` (this round's new, richer
+                    // capability -- [`LineEndMarkers`]'s own doc comment)
+                    // takes over *both* the arrowhead painting below *and*
+                    // the line's own stroked endpoint (shortened by each
+                    // present end's own marker inset, [`inset_connector_
+                    // quad`]'s own doc comment) whenever this shape has a
+                    // real entry there, entirely in place of the legacy
+                    // [`LineEndArrows`] boolean-triangle path just below --
+                    // the two parameters are never populated for the same
+                    // shape by any real caller today (every pre-existing
+                    // entry point still only ever threads `line_ends`,
+                    // defaulting `line_end_markers` to `&[]`), so "richer
+                    // wins outright, no per-end merge" is simpler and no
+                    // less correct than trying to blend the two.
+                    let head_tip = quad.corners[0];
+                    let tail_tip = quad.corners[2];
+                    let richer_markers = line_end_markers
+                        .iter()
+                        .find(|(id, _)| *id == src.id)
+                        .map(|(_, m)| *m);
+                    let stroke_quad = match richer_markers {
+                        Some(markers) => {
+                            inset_connector_quad(&quad, width_px, markers.head, markers.tail)
+                        }
+                        None => quad,
+                    };
+                    backend.stroke_quad(&stroke_quad, stroke, width_px, style);
+                    if let Some(markers) = richer_markers {
+                        if let Some(marker) = markers.head {
+                            paint_arrow_marker(&mut backend, head_tip, tail_tip, width_px, marker, stroke);
+                        }
+                        if let Some(marker) = markers.tail {
+                            paint_arrow_marker(&mut backend, tail_tip, head_tip, width_px, marker, stroke);
+                        }
+                    } else if let Some(&(_, ends)) = line_ends.iter().find(|(id, _)| *id == src.id) {
                         if ends.head {
                             if let Some(tri) =
                                 arrowhead_triangle_points(head_tip, tail_tip, width_px)
@@ -1894,6 +1927,7 @@ fn render_scene_png_core(
         &[],
         &[],
         &[],
+        &[],
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -1933,6 +1967,7 @@ fn render_scene_jpeg_core(
         &[],
         None,
         None,
+        &[],
         &[],
         &[],
         &[],
@@ -2002,6 +2037,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         &[],
         &[],
         &[],
+        &[],
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -2044,6 +2080,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         ole_placeholders,
         None,
         None,
+        &[],
         &[],
         &[],
         &[],
@@ -2147,6 +2184,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         line_ends,
         &[],
         &[],
+        &[],
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -2192,6 +2230,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         background_image,
         background_tile,
         line_ends,
+        &[],
         &[],
         &[],
     )?;
@@ -2260,6 +2299,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         line_ends,
         shadows,
         soft_edges,
+        &[],
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -2309,6 +2349,133 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         line_ends,
         shadows,
         soft_edges,
+        &[],
+    )?;
+    encode_jpeg(buf.width, buf.height, &buf.pixels)
+}
+
+/// This round's own new richest pair: every capability
+/// [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows`]
+/// already carries, plus `line_end_markers` -- [`LineEndMarkers`]'s own
+/// doc comment has the full account of why this is a *new sibling*
+/// rather than one more parameter grown onto that function in place
+/// (the pre-existing convention every earlier "extend in place" doc
+/// comment in this module states for itself): that function's own two
+/// real callers live in `xenon_core::render.rs`, a file this round's own
+/// task scope holds fixed, so its signature cannot move. No caller
+/// anywhere in this workspace reaches this function yet outside this
+/// module's own tests -- wiring real `a:headEnd`/`a:tailEnd@type`/`@w`/
+/// `@len` XML into a real `line_end_markers` list (the `xenon_core::
+/// theme.rs` parser work [`LineEndMarkers`]'s own doc comment discloses)
+/// is the follow-up that would make it reachable from a real render.
+/// `line_end_markers = &[]` is behavior-identical to the sibling above,
+/// so this doesn't change any existing caller's output either.
+///
+/// **`line_end_markers`**: shapes whose `ObjectId` appears here paint
+/// [`paint_arrow_marker`]'s own richer marker geometry (any of
+/// [`ArrowKind::Triangle`]/[`ArrowKind::Diamond`]/[`ArrowKind::Oval`], at
+/// any independent width/length [`ArrowSize`]) at whichever end(s)
+/// [`LineEndMarkers`] carries a `Some`, in place of (not alongside) the
+/// legacy [`LineEndArrows`]-driven triangle for that same shape -- see
+/// [`paint_scene`]'s own `PathKind::Rect` arm doc comment for the exact
+/// "richer wins outright" precedence rule. Each present end's own line
+/// stroke is additionally shortened by that end's own marker inset
+/// ([`inset_connector_quad`]'s own doc comment) before either the line
+/// or the marker paints, so a tapering marker (`Diamond`/`Oval`) never
+/// shows the plain stroke poking out past its own narrow base.
+#[allow(clippy::too_many_arguments)]
+pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_shadows_soft_edges_and_line_end_markers(
+    resolved: &ResolvedScene,
+    fills: &[(ObjectId, Rgba8)],
+    kinds: &[(ObjectId, PathKind)],
+    strokes: &[(ObjectId, Rgba8)],
+    widths: &[(ObjectId, i64)],
+    styles: &[(ObjectId, StrokeStyle)],
+    scale_fx: i64,
+    background: Rgba8,
+    gradients: &[(ObjectId, LinearGradient)],
+    glyph_runs: &[(ObjectId, GlyphRunPaint)],
+    font_bytes: &[u8],
+    images: &[(ObjectId, Vec<u8>, ImageCrop)],
+    ole_placeholders: &[ObjectId],
+    background_image: Option<&[u8]>,
+    background_tile: Option<&BgTileInfo>,
+    line_ends: &[(ObjectId, LineEndArrows)],
+    shadows: &[(ObjectId, ShadowPaint)],
+    soft_edges: &[(ObjectId, SoftEdgePaint)],
+    line_end_markers: &[(ObjectId, LineEndMarkers)],
+) -> Result<Vec<u8>, RasterError> {
+    let buf = paint_scene(
+        resolved,
+        fills,
+        kinds,
+        strokes,
+        widths,
+        styles,
+        scale_fx,
+        background,
+        gradients,
+        glyph_runs,
+        font_bytes,
+        images,
+        ole_placeholders,
+        background_image,
+        background_tile,
+        line_ends,
+        shadows,
+        soft_edges,
+        line_end_markers,
+    )?;
+    encode_png(buf.width, buf.height, &buf.pixels)
+}
+
+/// The direct JPEG sibling of
+/// [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_shadows_soft_edges_and_line_end_markers`]
+/// — identical parameters and paint pipeline, diverging only at the final
+/// [`encode_jpeg`] call, same relationship every other PNG/JPEG pair in
+/// this module already has.
+#[allow(clippy::too_many_arguments)]
+pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_shadows_soft_edges_and_line_end_markers(
+    resolved: &ResolvedScene,
+    fills: &[(ObjectId, Rgba8)],
+    kinds: &[(ObjectId, PathKind)],
+    strokes: &[(ObjectId, Rgba8)],
+    widths: &[(ObjectId, i64)],
+    styles: &[(ObjectId, StrokeStyle)],
+    scale_fx: i64,
+    background: Rgba8,
+    gradients: &[(ObjectId, LinearGradient)],
+    glyph_runs: &[(ObjectId, GlyphRunPaint)],
+    font_bytes: &[u8],
+    images: &[(ObjectId, Vec<u8>, ImageCrop)],
+    ole_placeholders: &[ObjectId],
+    background_image: Option<&[u8]>,
+    background_tile: Option<&BgTileInfo>,
+    line_ends: &[(ObjectId, LineEndArrows)],
+    shadows: &[(ObjectId, ShadowPaint)],
+    soft_edges: &[(ObjectId, SoftEdgePaint)],
+    line_end_markers: &[(ObjectId, LineEndMarkers)],
+) -> Result<Vec<u8>, RasterError> {
+    let buf = paint_scene(
+        resolved,
+        fills,
+        kinds,
+        strokes,
+        widths,
+        styles,
+        scale_fx,
+        background,
+        gradients,
+        glyph_runs,
+        font_bytes,
+        images,
+        ole_placeholders,
+        background_image,
+        background_tile,
+        line_ends,
+        shadows,
+        soft_edges,
+        line_end_markers,
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
 }
@@ -2807,6 +2974,273 @@ fn arrowhead_triangle_points(
         (base_x + perp_x * half_w, base_y + perp_y * half_w),
         (base_x - perp_x * half_w, base_y - perp_y * half_w),
     ])
+}
+
+/// [`ArrowSize`]'s own resolved scale factor, applied on top of
+/// [`ARROWHEAD_LENGTH_STROKE_MULTIPLE`]/[`ARROWHEAD_WIDTH_STROKE_MULTIPLE`]
+/// (each of which is exactly [`ArrowSize::Medium`]'s multiplier, `1.0`,
+/// unchanged from before this size grid existed -- so a caller who only
+/// ever resolves `Medium` on both axes, [`ArrowSize`]'s own `#[default]`,
+/// reproduces the pre-existing single-fixed-size rendering byte for
+/// byte). No ECMA-376 formula pins a numeric ratio for `sm`/`med`/`lg`
+/// (ECMA names three buckets, not three sizes) -- these three multipliers
+/// are this engine's own chosen policy constants, the same "no spec
+/// formula, one engine-policy number, pinned by tests" posture
+/// [`ARROWHEAD_LENGTH_STROKE_MULTIPLE`]'s own doc comment already states
+/// for its single value, extended to a small bucket instead of one
+/// number.
+fn arrow_size_multiple(size: ArrowSize) -> f32 {
+    match size {
+        ArrowSize::Small => 0.6,
+        ArrowSize::Medium => 1.0,
+        ArrowSize::Large => 1.6,
+    }
+}
+
+/// An [`ArrowMarker`]'s own resolved length in device px: the line's
+/// resolved `width_px` times the fixed [`ARROWHEAD_LENGTH_STROKE_
+/// MULTIPLE`] times `marker.length`'s own [`arrow_size_multiple`] --
+/// [`ArrowKind::Triangle`] at [`ArrowSize::Medium`] on both axes
+/// reproduces [`arrowhead_triangle_points`]'s own `arrow_len` exactly,
+/// the same "extends the existing fixed size rather than replacing it"
+/// posture this whole grid keeps throughout.
+fn arrow_marker_len_px(marker: ArrowMarker, width_px: f32) -> f32 {
+    width_px * ARROWHEAD_LENGTH_STROKE_MULTIPLE * arrow_size_multiple(marker.length)
+}
+
+/// [`arrow_marker_len_px`]'s own width sibling, using [`ARROWHEAD_WIDTH_
+/// STROKE_MULTIPLE`] and `marker.width`'s own bucket instead.
+fn arrow_marker_width_px(marker: ArrowMarker, width_px: f32) -> f32 {
+    width_px * ARROWHEAD_WIDTH_STROKE_MULTIPLE * arrow_size_multiple(marker.width)
+}
+
+/// [`inset_connector_quad`]'s own per-marker inset distance: `0.0` for
+/// [`ArrowKind::Triangle`] (its base is already the marker's own widest
+/// point, so shortening the line underneath is not merely unneeded --
+/// verified by [`line_end_markers_triangle_medium_matches_the_legacy_
+/// line_ends_triangle`], it is actively wrong at the sub-pixel level:
+/// the legacy [`LineEndArrows`] path paints the *un*-shortened line
+/// first and the triangle on top, so an anti-aliased edge pixel where
+/// the two shapes' own partial coverage overlaps is a two-layer blend;
+/// shortening the line there removes that first layer and changes the
+/// blended result even though the triangle's own opaque interior covers
+/// the pixel identically either way -- a real, measured difference, not
+/// a hypothetical one), [`arrow_marker_len_px`] for every other kind
+/// (`Diamond`/`Oval`, both of which taper to an actual point at the
+/// base, so the line-poke-through this exists to prevent is real there).
+fn arrow_marker_inset_px(marker: ArrowMarker, width_px: f32) -> f32 {
+    match marker.kind {
+        ArrowKind::Triangle => 0.0,
+        ArrowKind::Diamond | ArrowKind::Oval => arrow_marker_len_px(marker, width_px),
+    }
+}
+
+/// Move `p` toward `toward` by `dist` device px, clamped so the result
+/// never overshoots past `toward` itself (a marker inset larger than the
+/// line's own remaining length just collapses the stroked line to a
+/// single point at `toward` rather than reversing past it) -- a
+/// defensive clamp, the same "degrade gracefully, never produce a
+/// nonsensical geometry" posture [`arrowhead_triangle_points`]'s own
+/// `len <= 0.0` guard already has. `p` unchanged (`dist` effectively 0)
+/// when `p == toward` (nothing to move along).
+fn move_point_toward(p: (f32, f32), toward: (f32, f32), dist: f32) -> (f32, f32) {
+    let (dx, dy) = (toward.0 - p.0, toward.1 - p.1);
+    let len = dx.hypot(dy);
+    if len <= 0.0 || dist <= 0.0 {
+        return p;
+    }
+    let clamped = dist.min(len);
+    let (ux, uy) = (dx / len, dy / len);
+    (p.0 + ux * clamped, p.1 + uy * clamped)
+}
+
+/// Whether two device-px points are the same point up to float noise --
+/// backs [`inset_connector_quad`]'s own "which corners of this
+/// connector's degenerate quad coincide with its true endpoint" scan.
+/// `0.01` px is far tighter than anything AA-visible; this is purely an
+/// exact-vs-float-roundoff check on values that started out identical
+/// (the same corner, copied), not a "close enough to look the same"
+/// visual tolerance.
+fn points_close(a: (f32, f32), b: (f32, f32)) -> bool {
+    (a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01
+}
+
+/// Shortens a connector's own stroked `quad` at whichever end(s) carry a
+/// real marker, by that marker's own resolved [`arrow_marker_inset_px`]
+/// (`spec05.tex`'s dash & arrowhead reference: "the line is shortened by
+/// the marker's inset so strokes don't poke through open arrows" --
+/// generalized here to any marker whose own silhouette tapers back to
+/// less than the line's own stroke width at its base, [`ArrowKind::
+/// Diamond`]/[`ArrowKind::Oval`], both of which taper to a *point* at
+/// the base). [`ArrowKind::Triangle`]'s own inset is `0.0` -- a no-op,
+/// via [`move_point_toward`]'s own `dist <= 0.0` early return -- so this
+/// function leaves `quad` untouched for a `Triangle`-only marker list,
+/// preserving byte-for-byte parity with the legacy [`arrowhead_triangle_
+/// points`] path rather than merely "looking the same" (`arrow_marker_
+/// inset_px`'s own doc comment has the measured reason this distinction
+/// is load-bearing, not cosmetic).
+///
+/// **Scope**: exact for the same "degenerate quad" connector shape
+/// [`arrowhead_triangle_points`]'s own doc comment already assumes (a
+/// `straightConnector1`-style line authored with a genuinely zero local
+/// width or height, so `quad`'s own four corners collapse into two
+/// coincident pairs, one pair per true endpoint) -- this covers every
+/// connector orientation (horizontal, vertical, or either rotated by
+/// [`RN-REQ-16`]'s transform) because it does not hardcode *which* corner
+/// indices coincide; it scans all four corners and moves every one
+/// within [`points_close`]'s own float-noise tolerance of the affected
+/// endpoint. A genuinely non-degenerate quad (real width *and* height,
+/// no coincident corner pairs) only ever has `quad.corners[0]`/`[2]`
+/// themselves match, so only those move -- a disclosed, pre-existing-
+/// shape limit shared with every other connector-arrowhead computation
+/// in this module, not a regression this function introduces.
+fn inset_connector_quad(
+    quad: &QuadPath,
+    width_px: f32,
+    head: Option<ArrowMarker>,
+    tail: Option<ArrowMarker>,
+) -> QuadPath {
+    let mut corners = quad.corners;
+    let head_tip = quad.corners[0];
+    let tail_tip = quad.corners[2];
+    if let Some(marker) = head {
+        let inset = arrow_marker_inset_px(marker, width_px);
+        let shortened = move_point_toward(head_tip, tail_tip, inset);
+        for c in &mut corners {
+            if points_close(*c, head_tip) {
+                *c = shortened;
+            }
+        }
+    }
+    if let Some(marker) = tail {
+        let inset = arrow_marker_inset_px(marker, width_px);
+        let shortened = move_point_toward(tail_tip, head_tip, inset);
+        for c in &mut corners {
+            if points_close(*c, tail_tip) {
+                *c = shortened;
+            }
+        }
+    }
+    QuadPath { corners }
+}
+
+/// One resolved [`ArrowMarker`]'s own paintable geometry: most shapes are
+/// a straight-edge polygon in already-resolved device px
+/// ([`RasterBackend::fill_polygon`]'s own input shape), but
+/// [`ArrowKind::Oval`] needs the ellipse primitive instead
+/// ([`RasterBackend::fill_quad_ellipse`]), so this carries whichever one
+/// [`arrow_marker_geometry`] actually produced rather than forcing every
+/// kind through one shared representation.
+enum ArrowMarkerGeometry {
+    /// Device-px vertices, in order, for [`RasterBackend::fill_polygon`].
+    Polygon(Vec<(f32, f32)>),
+    /// The bounding parallelogram for [`RasterBackend::fill_quad_ellipse`]
+    /// -- the ellipse inscribed in it is the marker's own silhouette.
+    Ellipse(QuadPath),
+}
+
+/// [`arrowhead_triangle_points`]'s own generalization across the full
+/// `ArrowKind x ArrowSize` grid this round adds: `tip` sits exactly at
+/// the line's own resolved endpoint (identical posture, unchanged),
+/// oriented along the true device-space direction from `other_end` to
+/// `tip`, sized via [`arrow_marker_len_px`]/[`arrow_marker_width_px`]
+/// instead of the two bare constants [`arrowhead_triangle_points`]
+/// itself still uses directly. `None` under the identical degenerate
+/// cases (`tip == other_end`, `width_px <= 0.0`) [`arrowhead_triangle_
+/// points`]'s own doc comment already states.
+fn arrow_marker_geometry(
+    tip: (f32, f32),
+    other_end: (f32, f32),
+    width_px: f32,
+    marker: ArrowMarker,
+) -> Option<ArrowMarkerGeometry> {
+    if width_px <= 0.0 {
+        return None;
+    }
+    let (dx, dy) = (tip.0 - other_end.0, tip.1 - other_end.1);
+    let len = dx.hypot(dy);
+    if len <= 0.0 {
+        return None;
+    }
+    let (ux, uy) = (dx / len, dy / len);
+    let (perp_x, perp_y) = (-uy, ux);
+    let marker_len = arrow_marker_len_px(marker, width_px);
+    let half_w = arrow_marker_width_px(marker, width_px) * 0.5;
+    let base = (tip.0 - ux * marker_len, tip.1 - uy * marker_len);
+    match marker.kind {
+        ArrowKind::Triangle => Some(ArrowMarkerGeometry::Polygon(vec![
+            tip,
+            (base.0 + perp_x * half_w, base.1 + perp_y * half_w),
+            (base.0 - perp_x * half_w, base.1 - perp_y * half_w),
+        ])),
+        ArrowKind::Diamond => {
+            // A 4-point rhombus: tip -> right-mid -> base -> left-mid --
+            // widest at the midpoint between tip and base, tapering back
+            // to a single point at `base` (exactly why `inset_connector_
+            // quad`'s own shortening matters for this kind: the line's
+            // full-width stroke would otherwise poke out past this
+            // narrow back point on both sides).
+            let mid = (tip.0 - ux * marker_len * 0.5, tip.1 - uy * marker_len * 0.5);
+            Some(ArrowMarkerGeometry::Polygon(vec![
+                tip,
+                (mid.0 + perp_x * half_w, mid.1 + perp_y * half_w),
+                base,
+                (mid.0 - perp_x * half_w, mid.1 - perp_y * half_w),
+            ]))
+        }
+        ArrowKind::Oval => {
+            // The bounding rectangle (major axis = `marker_len` along the
+            // line's own direction, minor axis = the marker's own
+            // resolved width) -- `RasterBackend::fill_quad_ellipse` fills
+            // the ellipse inscribed in it, so `tip`/`base` themselves sit
+            // exactly on the ellipse's own two major-axis vertices, same
+            // "tip coincides with the true endpoint" property every other
+            // kind here already has.
+            let half_len = marker_len * 0.5;
+            let center = (tip.0 - ux * half_len, tip.1 - uy * half_len);
+            let tl = (
+                center.0 - ux * half_len - perp_x * half_w,
+                center.1 - uy * half_len - perp_y * half_w,
+            );
+            let tr = (
+                center.0 - ux * half_len + perp_x * half_w,
+                center.1 - uy * half_len + perp_y * half_w,
+            );
+            let bl = (
+                center.0 + ux * half_len - perp_x * half_w,
+                center.1 + uy * half_len - perp_y * half_w,
+            );
+            let br = (
+                center.0 + ux * half_len + perp_x * half_w,
+                center.1 + uy * half_len + perp_y * half_w,
+            );
+            Some(ArrowMarkerGeometry::Ellipse(QuadPath {
+                corners: [tl, tr, br, bl],
+            }))
+        }
+    }
+}
+
+/// Paint one resolved [`ArrowMarker`] at `tip` (oriented from `other_end`)
+/// in `paint` -- [`arrow_marker_geometry`]'s own two possible shapes
+/// dispatched to their matching [`RasterBackend`] primitive. A `None`
+/// geometry (the same degenerate cases [`arrow_marker_geometry`]'s own
+/// doc comment states) paints nothing, never a fallback shape.
+fn paint_arrow_marker(
+    backend: &mut TinySkiaBackend,
+    tip: (f32, f32),
+    other_end: (f32, f32),
+    width_px: f32,
+    marker: ArrowMarker,
+    paint: Rgba8,
+) {
+    let Some(geometry) = arrow_marker_geometry(tip, other_end, width_px, marker) else {
+        return;
+    };
+    match geometry {
+        ArrowMarkerGeometry::Polygon(points) => backend.fill_polygon(&points, paint),
+        ArrowMarkerGeometry::Ellipse(quad) => backend.fill_quad_ellipse(&quad, paint),
+    }
 }
 
 /// The pinned PNG encoder call site (App K B.10 / dep-intake-003): RGBA8,
@@ -3349,6 +3783,326 @@ mod tests {
             "head arrowhead: must NOT paint here -- inside only the old, \
              wrong diagonal-approximation triangle, well clear of both the \
              correct triangle and the curve's own stroked centerline"
+        );
+    }
+
+    /// Shared harness for the [`LineEndMarkers`] tests below: same 200px
+    /// horizontal connector shape [`line_ends_paints_a_triangle_arrowhead_
+    /// only_at_the_marked_endpoint`] already uses (head at device (100,100),
+    /// tail at (300,100)), rendered through this round's own new richest
+    /// entry point with a caller-supplied `width_px` (via the stroke
+    /// width in EMU) and `markers` list.
+    fn render_marker_connector(
+        head_px: (i64, i64),
+        tail_px: (i64, i64),
+        stroke_width_px: i64,
+        markers: &[(ObjectId, LineEndMarkers)],
+    ) -> crate::backend::ImagePaint {
+        use crate::image::decode_png;
+        let emu = xenon_layout::math::EMU_PER_PX_AT_SCALE_1;
+        let resolved = ResolvedScene {
+            slide_w_emu: 12_192_000,
+            slide_h_emu: 6_858_000,
+            shapes: vec![shape(
+                "cxn#1",
+                (head_px.0 * emu, head_px.1 * emu),
+                ((tail_px.0 - head_px.0) * emu, (tail_px.1 - head_px.1) * emu),
+            )],
+            notes: vec![],
+        };
+        let strokes = [(ObjectId::from_key("cxn#1"), Rgba8::BLACK)];
+        let widths = [(ObjectId::from_key("cxn#1"), stroke_width_px * emu)];
+        let bytes = render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_shadows_soft_edges_and_line_end_markers(
+            &resolved, &[], &[], &strokes, &widths, &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[],
+            &[], &[], &[], None, None, &[], &[], &[], markers,
+        )
+        .expect("render succeeds");
+        decode_png(&bytes).expect("valid PNG")
+    }
+
+    fn px_at(img: &crate::backend::ImagePaint, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * img.width + x) * 4) as usize;
+        [
+            img.premultiplied_rgba[i],
+            img.premultiplied_rgba[i + 1],
+            img.premultiplied_rgba[i + 2],
+            img.premultiplied_rgba[i + 3],
+        ]
+    }
+
+    const MARKER_BLACK: [u8; 4] = [0, 0, 0, 255];
+    const MARKER_WHITE: [u8; 4] = [255, 255, 255, 255];
+
+    /// [`ArrowKind::Triangle`] at [`ArrowSize::Medium`] on both axes through
+    /// the new [`LineEndMarkers`] path must reproduce the pre-existing
+    /// [`LineEndArrows`] single-fixed-size triangle byte for byte --
+    /// [`arrow_size_multiple`]'s own doc comment states this as the reason
+    /// `Medium` has no extra multiplier (`1.0`); this test is the actual
+    /// proof, reusing [`line_ends_paints_a_triangle_arrowhead_only_at_the_
+    /// marked_endpoint`]'s own sample point (288, 96), well inside the
+    /// legacy triangle's own footprint.
+    #[test]
+    fn line_end_markers_triangle_medium_matches_the_legacy_line_ends_triangle() {
+        use crate::backend::{ArrowKind, ArrowMarker, ArrowSize, LineEndMarkers};
+
+        let legacy_line_ends = [(
+            ObjectId::from_key("cxn#1"),
+            LineEndArrows {
+                head: false,
+                tail: true,
+            },
+        )];
+        let emu = xenon_layout::math::EMU_PER_PX_AT_SCALE_1;
+        let resolved = ResolvedScene {
+            slide_w_emu: 12_192_000,
+            slide_h_emu: 6_858_000,
+            shapes: vec![shape("cxn#1", (100 * emu, 100 * emu), (200 * emu, 0))],
+            notes: vec![],
+        };
+        let strokes = [(ObjectId::from_key("cxn#1"), Rgba8::BLACK)];
+        let widths = [(ObjectId::from_key("cxn#1"), 4 * emu)];
+        let legacy_bytes = render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_background_image(
+            &resolved, &[], &[], &strokes, &widths, &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[],
+            &[], &[], &[], None, None, &legacy_line_ends,
+        )
+        .expect("legacy render succeeds");
+        let legacy = crate::image::decode_png(&legacy_bytes).expect("valid PNG");
+
+        let markers = [(
+            ObjectId::from_key("cxn#1"),
+            LineEndMarkers {
+                head: None,
+                tail: Some(ArrowMarker {
+                    kind: ArrowKind::Triangle,
+                    width: ArrowSize::Medium,
+                    length: ArrowSize::Medium,
+                }),
+            },
+        )];
+        let richer = render_marker_connector((100, 100), (300, 100), 4, &markers);
+
+        assert_eq!(
+            legacy.premultiplied_rgba, richer.premultiplied_rgba,
+            "ArrowKind::Triangle at Medium/Medium through the new richer path \
+             must render byte-identical to the pre-existing LineEndArrows \
+             triangle path"
+        );
+    }
+
+    /// [`ArrowKind::Diamond`]'s own `length` axis ([`ArrowSize`]) scales the
+    /// painted marker independently of its `width` axis: at a fixed
+    /// [`ArrowSize::Medium`] width, `(280, 105)` -- 5px off the
+    /// connector's own centerline, clear of the plain line stroke's own
+    /// ±2px band so only the diamond's own fill (not the line itself)
+    /// can paint it -- sits well inside a [`ArrowSize::Large`]-length
+    /// diamond's own silhouette (independently hand-verified >1.5 device
+    /// px from its nearest edge) but strictly outside a [`ArrowSize::
+    /// Small`]-length diamond's own silhouette at the same point (that
+    /// diamond's base sits at x=288, over 9px clear) -- proving the
+    /// rendered extent actually grows with the declared `length` size,
+    /// not just "some paint changed somewhere".
+    #[test]
+    fn line_end_markers_diamond_scales_by_length_size_independently_of_width() {
+        use crate::backend::{ArrowKind, ArrowMarker, ArrowSize, LineEndMarkers};
+
+        let marker_with_length = |length: ArrowSize| {
+            [(
+                ObjectId::from_key("cxn#1"),
+                LineEndMarkers {
+                    head: None,
+                    tail: Some(ArrowMarker {
+                        kind: ArrowKind::Diamond,
+                        width: ArrowSize::Medium,
+                        length,
+                    }),
+                },
+            )]
+        };
+        let large_len = render_marker_connector(
+            (100, 100),
+            (300, 100),
+            4,
+            &marker_with_length(ArrowSize::Large),
+        );
+        let small_len = render_marker_connector(
+            (100, 100),
+            (300, 100),
+            4,
+            &marker_with_length(ArrowSize::Small),
+        );
+
+        assert_eq!(
+            px_at(&large_len, 280, 105),
+            MARKER_BLACK,
+            "a Large-length diamond must reach this far back from the tip, \
+             off the plain line's own stroke band"
+        );
+        assert_eq!(
+            px_at(&small_len, 280, 105),
+            MARKER_WHITE,
+            "a Small-length diamond's own base sits at x=288 -- it must NOT \
+             reach as far back as x=280, and this point is off the plain \
+             line's own stroke band too"
+        );
+    }
+
+    /// [`ArrowKind::Diamond`]'s own `width` axis scales independently of
+    /// `length`: at a fixed [`ArrowSize::Medium`] length, `(290, 108)` (8px
+    /// off the connector's own centerline, at the diamond's own widest
+    /// cross-section) sits inside a [`ArrowSize::Large`]-width diamond's
+    /// silhouette but outside a [`ArrowSize::Small`]-width diamond's own
+    /// silhouette at the identical point -- the `w`/`len` independence
+    /// `spec05.tex`'s own size grid framing states explicitly.
+    #[test]
+    fn line_end_markers_diamond_scales_by_width_size_independently_of_length() {
+        use crate::backend::{ArrowKind, ArrowMarker, ArrowSize, LineEndMarkers};
+
+        let marker_with_width = |width: ArrowSize| {
+            [(
+                ObjectId::from_key("cxn#1"),
+                LineEndMarkers {
+                    head: None,
+                    tail: Some(ArrowMarker {
+                        kind: ArrowKind::Diamond,
+                        width,
+                        length: ArrowSize::Medium,
+                    }),
+                },
+            )]
+        };
+        let wide = render_marker_connector(
+            (100, 100),
+            (300, 100),
+            4,
+            &marker_with_width(ArrowSize::Large),
+        );
+        let narrow = render_marker_connector(
+            (100, 100),
+            (300, 100),
+            4,
+            &marker_with_width(ArrowSize::Small),
+        );
+
+        assert_eq!(
+            px_at(&wide, 290, 108),
+            MARKER_BLACK,
+            "a Large-width diamond must reach 8px off the centerline at its \
+             own widest cross-section"
+        );
+        assert_eq!(
+            px_at(&narrow, 290, 108),
+            MARKER_WHITE,
+            "a Small-width diamond's own half-width there (5.4px) must NOT \
+             reach 8px off the centerline"
+        );
+    }
+
+    /// [`ArrowKind::Oval`] paints a genuinely different silhouette than
+    /// [`ArrowKind::Diamond`] at the identical nominal size, not just a
+    /// re-skinned triangle/diamond: both markers are inscribed in the
+    /// *same* bounding parallelogram (`Large`/`Large`, tip at the
+    /// connector's tail), but an ellipse inscribed in a rectangle always
+    /// bulges outside the rhombus inscribed in the same rectangle except
+    /// at the four shared vertices -- `(295, 108)` is one such point,
+    /// independently hand-verified (both margins >1.5 device px from
+    /// their respective nearest edge) to sit inside the ellipse's own
+    /// curve but outside the rhombus's own straight edge.
+    #[test]
+    fn line_end_markers_oval_paints_a_distinct_silhouette_from_a_diamond_at_the_same_size() {
+        use crate::backend::{ArrowKind, ArrowMarker, ArrowSize, LineEndMarkers};
+
+        let marker_with_kind = |kind: ArrowKind| {
+            [(
+                ObjectId::from_key("cxn#1"),
+                LineEndMarkers {
+                    head: None,
+                    tail: Some(ArrowMarker {
+                        kind,
+                        width: ArrowSize::Large,
+                        length: ArrowSize::Large,
+                    }),
+                },
+            )]
+        };
+        let oval = render_marker_connector(
+            (100, 100),
+            (300, 100),
+            4,
+            &marker_with_kind(ArrowKind::Oval),
+        );
+        let diamond = render_marker_connector(
+            (100, 100),
+            (300, 100),
+            4,
+            &marker_with_kind(ArrowKind::Diamond),
+        );
+
+        assert_eq!(
+            px_at(&oval, 295, 108),
+            MARKER_BLACK,
+            "the ellipse inscribed in the marker's own bounding box must \
+             reach this point, outside the inscribed rhombus"
+        );
+        assert_eq!(
+            px_at(&diamond, 295, 108),
+            MARKER_WHITE,
+            "the rhombus (Diamond) must NOT reach this same point -- proves \
+             Oval is a genuinely different silhouette, not just a bigger/\
+             smaller Diamond"
+        );
+    }
+
+    /// [`inset_connector_quad`]'s own line-shortening: a [`ArrowKind::
+    /// Diamond`] marker tapers to a single point at its own base, so an
+    /// *unshortened* line stroke underneath would poke out past the
+    /// diamond's own narrow silhouette near that base, on both sides —
+    /// `spec05.tex`'s own dash & arrowhead reference names exactly this
+    /// failure mode. A 16px-wide stroke with a `Large`/`Large` diamond
+    /// (base 128px behind the tip, at device x=172 on this test's own
+    /// 250px-long connector) leaves `(176, 94)` — 4px past the base, 6px
+    /// off centerline, independently hand-verified >1.7 device px clear
+    /// of both the diamond's own edge and the original line's own edge —
+    /// unpainted only because the line's own stroke is shortened to stop
+    /// at the diamond's base; without that shortening the plain 16px-wide
+    /// stroke would still cover this point on its way from head to tail.
+    #[test]
+    fn line_end_markers_insets_the_line_so_it_does_not_poke_through_a_diamonds_tapering_base() {
+        use crate::backend::{ArrowKind, ArrowMarker, ArrowSize, LineEndMarkers};
+
+        let markers = [(
+            ObjectId::from_key("cxn#1"),
+            LineEndMarkers {
+                head: None,
+                tail: Some(ArrowMarker {
+                    kind: ArrowKind::Diamond,
+                    width: ArrowSize::Large,
+                    length: ArrowSize::Large,
+                }),
+            },
+        )];
+        let img = render_marker_connector((50, 100), (300, 100), 16, &markers);
+
+        assert_eq!(
+            px_at(&img, 176, 94),
+            MARKER_WHITE,
+            "the line's own stroke must be shortened to stop at the \
+             diamond's own base (device x=172) -- this point, 4px past it \
+             and clear of the diamond's own tapering edge, must stay \
+             unpainted"
+        );
+        // Sanity: the *un-shortened* line's own stroke band (this exact
+        // point, had the connector simply run straight through with no
+        // marker at all) really would have painted here -- proves the
+        // point above is a real assertion about the inset, not a spot
+        // that was always unpainted regardless.
+        let plain = render_marker_connector((50, 100), (300, 100), 16, &[]);
+        assert_eq!(
+            px_at(&plain, 176, 94),
+            MARKER_BLACK,
+            "sanity: a plain, unmarked 16px stroke over the same span does \
+             paint this point -- confirms the marked render's own white \
+             pixel above comes from the inset, not from this point being \
+             outside any stroke's reach in the first place"
         );
     }
 
