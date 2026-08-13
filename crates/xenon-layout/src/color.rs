@@ -434,6 +434,114 @@ pub fn lerp_srgb8_linear_light(a: (u8, u8, u8), b: (u8, u8, u8), t_fx: i64) -> (
     (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
 }
 
+/// Interpolate two sRGB8 colors **in gamma-encoded (byte) space** --
+/// plain `a + (b - a) * t` on the raw 0..=255 channel values, with the
+/// single division going through [`round_emu`] and the 8-bit rounding
+/// happening exactly once (App K B.2/B.46).
+///
+/// **This is what real PowerPoint does for gradient stops**, established
+/// by direct measurement rather than inherited from the spec's prose --
+/// see [`densify_gradient_stops`]'s own doc comment for the experiment
+/// and the one measured exception. `t_fx = 0` returns `a`, `t_fx =
+/// FX_ONE` returns `b`, both exactly.
+#[must_use]
+pub fn lerp_srgb8_gamma(a: (u8, u8, u8), b: (u8, u8, u8), t_fx: i64) -> (u8, u8, u8) {
+    let t_fx = clamp_fx(t_fx);
+    let mix = |ca: u8, cb: u8| -> u8 {
+        round_emu(
+            i128::from(ca) * i128::from(FX_ONE - t_fx) + i128::from(cb) * i128::from(t_fx),
+            i128::from(FX_ONE),
+        )
+        .clamp(0, 255) as u8
+    };
+    (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
+}
+
+/// PowerPoint's **measured** ramp for the one gradient shape that does
+/// not blend in gamma space: exactly two stops, at exactly `pos=0` and
+/// `pos=100000` (see [`densify_gradient_stops`] for the experiment that
+/// isolated this case and for why every other stop layout is plain
+/// gamma-space interpolation).
+///
+/// In that regime PowerPoint's output is reproduced, to within one 8-bit
+/// level at every one of 1280 sampled positions, by the *linear-light*
+/// blend ([`lerp_srgb8_linear_light`]) evaluated not at `t` but at a
+/// warped parameter `s(t)` -- this table, 257 entries at `t = i/256`, in
+/// Q16.16. Whether PowerPoint implements this as a position warp over a
+/// linear-light blend or as a single blend in some other space is *not*
+/// determined by the measurement; the two are indistinguishable from
+/// rendered output alone, and this module implements the form that
+/// reuses machinery already present rather than inventing a second
+/// color space.
+///
+/// **Generated offline from a rendered PowerPoint reference**, the same
+/// posture [`LINEARIZE_LUT`] already established for this workspace (no
+/// floating point at runtime): a `000000 -> FFFFFF` two-stop `a:gradFill`
+/// at `ang="0"` in a full-slide-width shape, exported by PowerPoint to
+/// PNG at 1280x720, so the gradient parameter at column `x` is exactly
+/// `(x + 0.5)/1280`. Each of the 8-bit output levels PowerPoint emitted
+/// contributes one knot at the midpoint of its own run of columns (the
+/// maximum-likelihood position of the true crossing, which de-quantizes
+/// the measured staircase); the knots are resampled onto this uniform
+/// grid and forced monotone. Re-deriving it needs only that one
+/// rendered PNG.
+///
+/// The regime is narrow and brittle *in PowerPoint itself*, which is why
+/// the detection in [`densify_gradient_stops`] is exact rather than
+/// approximate: moving either stop by as little as 1% (`pos=1000` or
+/// `pos=99000`), or adding any third stop, makes PowerPoint fall back to
+/// plain gamma-space interpolation -- all four perturbations were
+/// measured and all four are byte-linear to within a single level.
+const PP_TWO_STOP_WARP: [i64; 257] = [
+    0, 209, 313, 396, 491, 562, 626, 684, 761, 851,
+    947, 1034, 1096, 1167, 1306, 1401, 1499, 1594, 1685, 1755,
+    1842, 1950, 2068, 2161, 2264, 2393, 2494, 2607, 2747, 2856,
+    2977, 3129, 3246, 3377, 3540, 3666, 3807, 3981, 4117, 4235,
+    4387, 4576, 4722, 4885, 5087, 5242, 5415, 5629, 5794, 5978,
+    6204, 6379, 6573, 6812, 6996, 7158, 7363, 7618, 7815, 8033,
+    8302, 8558, 8837, 9052, 9289, 9581, 9806, 10003, 10252, 10561,
+    10856, 11176, 11422, 11637, 11909, 12246, 12568, 12916, 13184, 13479,
+    13841, 14120, 14363, 14670, 15051, 15344, 15666, 16062, 16366, 16700,
+    17111, 17426, 17773, 18199, 18525, 18810, 19169, 19614, 19955, 20252,
+    20627, 21091, 21448, 21839, 22319, 22687, 23006, 23411, 23910, 24293,
+    24626, 25046, 25566, 25964, 26310, 26654, 27002, 27445, 27993, 28413,
+    28777, 29140, 29506, 29973, 30550, 30992, 31375, 31757, 32141, 32528,
+    32918, 33311, 33812, 34430, 34904, 35315, 35724, 36135, 36550, 36967,
+    37387, 37810, 38236, 38664, 39095, 39529, 39966, 40273, 40567, 40862,
+    41293, 41741, 42192, 42645, 43102, 43561, 43884, 44193, 44503, 44956,
+    45426, 45758, 46075, 46392, 46856, 47338, 47677, 48002, 48327, 48802,
+    49147, 49477, 49809, 50142, 50476, 50811, 51148, 51452, 51706, 51995,
+    52336, 52679, 53022, 53367, 53714, 54027, 54288, 54551, 54814, 55077,
+    55342, 55607, 55873, 56140, 56407, 56675, 56945, 57214, 57485, 57734,
+    57952, 58169, 58388, 58607, 58826, 59046, 59266, 59454, 59638, 59822,
+    60008, 60193, 60378, 60564, 60751, 60937, 61124, 61312, 61499, 61663,
+    61824, 61986, 62139, 62281, 62423, 62565, 62701, 62828, 62955, 63082,
+    63209, 63316, 63420, 63524, 63629, 63733, 63838, 63943, 64048, 64152,
+    64257, 64362, 64453, 64542, 64632, 64721, 64810, 64899, 64990, 65085,
+    65179, 65273, 65367, 65461, 65536, 65536, 65536,
+];
+
+/// Evaluate [`PP_TWO_STOP_WARP`] at an arbitrary Q16.16 `t`, linearly
+/// interpolating within the bracketing pair of grid points -- the same
+/// "one offline table plus integer interpolation" approach
+/// [`linearize_fx`] already uses. `FX_ONE / 256 == 256` exactly, so the
+/// grid index and the within-cell remainder are an exact split of `t_fx`
+/// with no division.
+fn two_stop_warp_fx(t_fx: i64) -> i64 {
+    let t_fx = clamp_fx(t_fx);
+    let idx = (t_fx >> 8) as usize;
+    if idx >= 256 {
+        return FX_ONE;
+    }
+    let rem = t_fx & 0xFF;
+    if rem == 0 {
+        return PP_TWO_STOP_WARP[idx];
+    }
+    let lo = PP_TWO_STOP_WARP[idx];
+    let hi = PP_TWO_STOP_WARP[idx + 1];
+    round_emu(i128::from(lo) * 256 + i128::from(hi - lo) * i128::from(rem), 256)
+}
+
 /// One gradient color stop after resolution: `a:gs@pos` (`ST_Percentage`,
 /// Pct1000, `0..=100000` in a conformant document) plus its own resolved
 /// color. Resolving *which* base color a stop's `schemeClr`/`srgbClr`/
@@ -473,6 +581,47 @@ pub struct ResolvedGradientStop {
 /// density" precedent [`LINEARIZE_LUT`]'s own 256-entry table already
 /// established for this workspace, applied one level up.
 ///
+/// **Which interpolation, and how that was settled (SPEC-04 LR-A2's
+/// `\spike`):** the spec leaves the linear-vs-gamma space for gradients
+/// explicitly open, and this function originally blended in linear light
+/// ([`lerp_srgb8_linear_light`]) on the strength of B.7's prose. That
+/// choice was **measured against real PowerPoint and found wrong for the
+/// general case**. The experiment: `a:gradFill` bands filling the full
+/// slide width at `ang="0"`, so the gradient parameter at output column
+/// `x` of a 1280 px export is exactly `(x + 0.5)/1280`, exported by
+/// PowerPoint itself and read back per column. Across two-stop ramps with
+/// stops at `20000`/`80000`, at `0`/`99000`, at `1000`/`100000`, at
+/// `1000`/`99000`, three-stop ramps (even and uneven spacing) and a
+/// five-stop ramp, over eight color pairs, PowerPoint's output is **plain
+/// linear interpolation of the 8-bit sRGB channel values**, matching
+/// [`lerp_srgb8_gamma`] to within a single 8-bit level at every sampled
+/// column. Linear light is off by as much as 60 levels on the same data
+/// (e.g. a `000000 -> FFFFFF` ramp at the midpoint: PowerPoint 128,
+/// linear light 188). Interpolating in gamma space is therefore the rule
+/// here, not the exception.
+///
+/// Two independent corroborations sit inside this workspace already:
+/// spec05.tex's own gradient worked example states `4472C4 -> FFFFFF` at
+/// the midpoint is `A6B9E2`, whose green and blue are *exactly* the plain
+/// byte averages `(0x72+0xFF)/2 = 0xB9` and `(0xC4+0xFF)/2 = 0xE2`; and
+/// this module's own flag-(j) note already observed that the spec's
+/// `808080 + tint 50000 = C0C0C0` row is reproducible only by a
+/// gamma-space blend. Both were previously written off as the spec being
+/// naive. The measurement says they were right about the space.
+///
+/// **The one measured exception**: a gradient of exactly two stops at
+/// exactly `pos=0` and `pos=100000` -- and nothing else, not even the
+/// same pair moved 1% inward -- renders through a different ramp in
+/// PowerPoint, reproduced here by [`PP_TWO_STOP_WARP`] over the retained
+/// linear-light blend. That layout is 22% of the `a:gradFill` elements in
+/// this repo's own corpus (46 of 211), so it is worth carrying rather
+/// than rounding away; see [`PP_TWO_STOP_WARP`] for the measurement and
+/// for what the measurement does and does not determine.
+///
+/// Alpha interpolates linearly in `pos` in **both** regimes, unchanged:
+/// no alpha-bearing gradient was measured, so nothing here claims to know
+/// how PowerPoint ramps coverage.
+///
 /// # Panics
 /// If `stops` has fewer than two entries, or `steps` is zero -- both are
 /// caller invariants (every real call site builds this from an
@@ -484,15 +633,30 @@ pub fn densify_gradient_stops(
 ) -> Vec<ResolvedGradientStop> {
     assert!(stops.len() >= 2, "a gradient needs at least two stops");
     assert!(steps >= 1, "at least one step is required");
+    let two_stop_full_range = is_pp_two_stop_full_range(stops);
     (0..=steps)
         .map(|i| {
             let pos = round_emu(100_000i128 * i128::from(i), i128::from(steps)) as u32;
-            sample_gradient_at(stops, pos)
+            sample_gradient_at(stops, pos, two_stop_full_range)
         })
         .collect()
 }
 
-fn sample_gradient_at(stops: &[ResolvedGradientStop], pos: u32) -> ResolvedGradientStop {
+/// Exactly two stops, at exactly `pos=0` and `pos=100000` -- the one
+/// authored layout PowerPoint does not blend in gamma space (see
+/// [`PP_TWO_STOP_WARP`]). Deliberately an exact equality test on both
+/// endpoints and on the stop count: every perturbation of it that was
+/// measured falls back to plain gamma-space interpolation, so widening
+/// this predicate would mis-paint gradients that are currently exact.
+fn is_pp_two_stop_full_range(stops: &[ResolvedGradientStop]) -> bool {
+    matches!(stops, [a, b] if a.pos == 0 && b.pos == 100_000)
+}
+
+fn sample_gradient_at(
+    stops: &[ResolvedGradientStop],
+    pos: u32,
+    two_stop_full_range: bool,
+) -> ResolvedGradientStop {
     // `densify_gradient_stops` asserts `stops.len() >= 2` before ever
     // calling this, so `first`/`last` always exist in practice; degrading
     // to a defined, harmless value on an (unreachable) empty slice avoids
@@ -548,11 +712,15 @@ fn sample_gradient_at(stops: &[ResolvedGradientStop], pos: u32) -> ResolvedGradi
     }
     let span = i128::from(b.pos - a.pos);
     let t_fx = round_emu(i128::from(pos - a.pos) * i128::from(FX_ONE), span);
-    let (r, g, bl) = lerp_srgb8_linear_light(
+    let ends = (
         (a.color.r, a.color.g, a.color.b),
         (b.color.r, b.color.g, b.color.b),
-        t_fx,
     );
+    let (r, g, bl) = if two_stop_full_range {
+        lerp_srgb8_linear_light(ends.0, ends.1, two_stop_warp_fx(t_fx))
+    } else {
+        lerp_srgb8_gamma(ends.0, ends.1, t_fx)
+    };
     let alpha = round_emu(
         i128::from(a.color.a) * i128::from(b.pos - pos)
             + i128::from(b.color.a) * i128::from(pos - a.pos),
@@ -852,16 +1020,195 @@ mod tests {
         assert_eq!(dense.last().unwrap().pos, 100_000);
     }
 
+    /// spec05.tex's gradient worked example (`4472C4 -> FFFFFF` at the
+    /// midpoint, stated as `A6B9E2`) read against the *gamma-space*
+    /// interpolation the PowerPoint measurement established: the spec's
+    /// green and blue come out **exactly** (`0xB9`, `0xE2` are precisely
+    /// the byte averages `(0x72+0xFF)/2` and `(0xC4+0xFF)/2`), and only
+    /// red differs, by four levels, in the same single-channel way this
+    /// module's own flag (j) already documents for three other spec-table
+    /// rows. Before the measurement this module blended in linear light
+    /// and produced `C0C9E4` -- all three channels away from the spec's
+    /// own stated value. Pinning the gamma-space result here records that
+    /// the spec's number was substantially right and the implementation
+    /// was the divergence.
     #[test]
-    fn densify_midpoint_matches_the_gradient_worked_example() {
-        let stops = [stop(0, 0x44, 0x72, 0xC4), stop(100_000, 0xFF, 0xFF, 0xFF)];
-        // steps=2 puts one sample exactly at pos=50000, the spec's own
-        // worked-example midpoint -- must match lerp_srgb8_linear_light
-        // called directly at t=FX_ONE/2 (the two-stop, single-segment
-        // case makes this an exact cross-check, not just a sanity bound).
-        let dense = densify_gradient_stops(&stops, 2);
-        assert_eq!(dense[1].pos, 50_000);
-        assert_eq!(hex(dense[1].color), "C0C9E4");
+    fn spec05_gradient_worked_example_is_a_plain_gamma_space_blend() {
+        let mid = lerp_srgb8_gamma((0x44, 0x72, 0xC4), (0xFF, 0xFF, 0xFF), FX_ONE / 2);
+        assert_eq!(format!("{:02X}{:02X}{:02X}", mid.0, mid.1, mid.2), "A2B9E2");
+    }
+
+    #[test]
+    fn gamma_lerp_endpoints_are_exact() {
+        let a = (0x44, 0x72, 0xC4);
+        let b = (0x01, 0xFF, 0x80);
+        assert_eq!(lerp_srgb8_gamma(a, b, 0), a);
+        assert_eq!(lerp_srgb8_gamma(a, b, FX_ONE), b);
+        assert_eq!(lerp_srgb8_gamma(a, b, -5), a, "t below 0 clamps");
+        assert_eq!(lerp_srgb8_gamma(a, b, FX_ONE * 3), b, "t above 1 clamps");
+    }
+
+    #[test]
+    fn gamma_lerp_is_symmetric_under_endpoint_swap() {
+        let (a, b) = ((0x10, 0x80, 0xF0), (0xE0, 0x20, 0x05));
+        for step in 0..=8 {
+            let t = FX_ONE * step / 8;
+            assert_eq!(
+                lerp_srgb8_gamma(a, b, t),
+                lerp_srgb8_gamma(b, a, FX_ONE - t),
+                "step {step}"
+            );
+        }
+    }
+
+    // --- the PowerPoint measurements these two regimes were derived from.
+    //
+    // Every expected value below was read out of a PNG PowerPoint itself
+    // exported at 1280x720 from a probe deck of full-slide-width
+    // `a:gradFill` bands at `ang="0"`, where the gradient parameter at
+    // output column x is exactly (x + 0.5)/1280. They are ground truth,
+    // not this implementation's own output rounded into a test.
+
+    /// General regime (anything but two stops at exactly 0/100000):
+    /// PowerPoint is plain byte interpolation, and matches **exactly**.
+    /// Sampled from a `000000 -> FFFFFF` band whose stops sit at
+    /// `pos=20000` and `pos=80000`, i.e. the ramp occupies columns
+    /// 256..1024, so column 448 is a quarter of the way along it.
+    #[test]
+    fn densify_general_regime_matches_powerpoint_byte_for_byte() {
+        let stops = [stop(20_000, 0, 0, 0), stop(80_000, 255, 255, 255)];
+        let dense = densify_gradient_stops(&stops, 100);
+        // pos 35000/50000/65000 are the ramp's own quarter/half/three-
+        // quarter points; PowerPoint rendered 64 / 128 / 191 there.
+        for (pos, expected) in [(35_000u32, 64u8), (50_000, 128), (65_000, 191)] {
+            let idx = (pos / 1000) as usize;
+            assert_eq!(dense[idx].pos, pos);
+            assert_eq!(
+                dense[idx].color.r, expected,
+                "pos {pos}: PowerPoint renders {expected}"
+            );
+        }
+    }
+
+    /// Same regime, reached a different way: five evenly spaced stops
+    /// whose colors are themselves the byte-linear ramp. PowerPoint
+    /// rendered 32/64/96/128/160/192/224 at the eighths, so the densified
+    /// ramp must too.
+    #[test]
+    fn densify_five_stop_ramp_matches_powerpoint_byte_for_byte() {
+        let stops = [
+            stop(0, 0x00, 0x00, 0x00),
+            stop(25_000, 0x40, 0x40, 0x40),
+            stop(50_000, 0x80, 0x80, 0x80),
+            stop(75_000, 0xC0, 0xC0, 0xC0),
+            stop(100_000, 0xFF, 0xFF, 0xFF),
+        ];
+        let dense = densify_gradient_stops(&stops, 8);
+        let observed: Vec<u8> = dense.iter().map(|s| s.color.r).collect();
+        assert_eq!(observed, vec![0, 32, 64, 96, 128, 160, 192, 224, 255]);
+    }
+
+    /// A three-stop ramp `0000FF / 808080 @ 50000 / FFFF00`: PowerPoint
+    /// rendered red 64 / 128 / 192 at the quarters -- again exactly byte
+    /// interpolation, and 41 levels away from what linear light gives.
+    #[test]
+    fn densify_three_stop_ramp_matches_powerpoint_byte_for_byte() {
+        let stops = [
+            stop(0, 0x00, 0x00, 0xFF),
+            stop(50_000, 0x80, 0x80, 0x80),
+            stop(100_000, 0xFF, 0xFF, 0x00),
+        ];
+        let dense = densify_gradient_stops(&stops, 4);
+        assert_eq!(
+            dense.iter().map(|s| s.color.r).collect::<Vec<_>>(),
+            vec![0, 64, 128, 192, 255]
+        );
+    }
+
+    /// The measured exception: exactly two stops at exactly 0 and 100000.
+    /// PowerPoint rendered `0000FF -> FFFF00` as red 105 / 186 / 238 at
+    /// the quarters and `808080 -> FFFFFF` as 154 / 204 / 242. Byte
+    /// interpolation would give 64/128/191 and 160/191/223 -- both far
+    /// outside the +/-1 level the reconstruction actually holds to.
+    #[test]
+    fn densify_two_stop_full_range_matches_powerpoints_own_ramp() {
+        for (a, b, expected) in [
+            ((0x00u8, 0x00u8, 0xFFu8), (0xFFu8, 0xFFu8, 0x00u8), [105u8, 186, 238]),
+            ((0x80, 0x80, 0x80), (0xFF, 0xFF, 0xFF), [154, 204, 242]),
+        ] {
+            let stops = [
+                ResolvedGradientStop {
+                    pos: 0,
+                    color: ResolvedColor { r: a.0, g: a.1, b: a.2, a: 255 },
+                },
+                ResolvedGradientStop {
+                    pos: 100_000,
+                    color: ResolvedColor { r: b.0, g: b.1, b: b.2, a: 255 },
+                },
+            ];
+            let dense = densify_gradient_stops(&stops, 4);
+            for (k, want) in expected.iter().enumerate() {
+                let got = dense[k + 1].color.r;
+                let delta = i32::from(got) - i32::from(*want);
+                assert!(
+                    delta.abs() <= 1,
+                    "{a:?}->{b:?} quarter {k}: got {got}, PowerPoint renders {want}"
+                );
+            }
+        }
+    }
+
+    /// The exception is exactly as narrow as it was measured to be:
+    /// nudging either stop 1% inward, or adding a third stop, puts
+    /// PowerPoint back on plain byte interpolation, so the predicate must
+    /// not generalise. PowerPoint rendered the `0..99000` variant as 129
+    /// at column 640 -- the byte-linear value for that ramp, not 186.
+    #[test]
+    fn one_percent_off_full_range_leaves_the_powerpoint_exception() {
+        assert!(is_pp_two_stop_full_range(&[
+            stop(0, 0, 0, 0),
+            stop(100_000, 255, 255, 255)
+        ]));
+        for stops in [
+            vec![stop(0, 0, 0, 0), stop(99_000, 255, 255, 255)],
+            vec![stop(1_000, 0, 0, 0), stop(100_000, 255, 255, 255)],
+            vec![stop(1_000, 0, 0, 0), stop(99_000, 255, 255, 255)],
+            vec![stop(20_000, 0, 0, 0), stop(80_000, 255, 255, 255)],
+            vec![
+                stop(0, 0, 0, 0),
+                stop(50_000, 128, 128, 128),
+                stop(100_000, 255, 255, 255),
+            ],
+        ] {
+            assert!(
+                !is_pp_two_stop_full_range(&stops),
+                "must not claim the exception for {:?}",
+                stops.iter().map(|s| s.pos).collect::<Vec<_>>()
+            );
+        }
+        // ...and the 0..99000 ramp really does densify byte-linearly.
+        let dense = densify_gradient_stops(&[stop(0, 0, 0, 0), stop(99_000, 255, 255, 255)], 100);
+        assert_eq!(dense[50].pos, 50_000);
+        assert_eq!(dense[50].color.r, 129);
+    }
+
+    #[test]
+    fn two_stop_warp_table_is_monotone_and_exact_at_both_ends() {
+        assert_eq!(PP_TWO_STOP_WARP[0], 0);
+        assert_eq!(PP_TWO_STOP_WARP[256], FX_ONE);
+        for w in PP_TWO_STOP_WARP.windows(2) {
+            assert!(w[1] >= w[0], "warp table must not decrease: {w:?}");
+        }
+        assert_eq!(two_stop_warp_fx(0), 0);
+        assert_eq!(two_stop_warp_fx(FX_ONE), FX_ONE);
+        assert_eq!(two_stop_warp_fx(-1), 0, "clamps below");
+        assert_eq!(two_stop_warp_fx(FX_ONE * 2), FX_ONE, "clamps above");
+        let mut prev = -1;
+        for i in 0..=1024 {
+            let s = two_stop_warp_fx(FX_ONE * i / 1024);
+            assert!(s >= prev, "interpolated warp must not decrease at i={i}");
+            prev = s;
+        }
     }
 
     #[test]

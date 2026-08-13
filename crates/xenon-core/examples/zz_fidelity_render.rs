@@ -67,8 +67,12 @@ fn parse_sample_set(json: &str) -> Vec<(String, String, Vec<u32>)> {
 }
 
 fn main() {
-    let json = fs::read_to_string(format!("{FIDELITY_DIR}\\sample_set.json"))
-        .expect("read sample_set.json");
+    // argv[2] = an alternate sample-set file (relative to the fidelity
+    // dir), so a probe fixture can be rendered by the same harness.
+    let set = std::env::args()
+        .nth(2)
+        .unwrap_or_else(|| "sample_set.json".to_string());
+    let json = fs::read_to_string(format!("{FIDELITY_DIR}\\{set}")).expect("read sample set");
     let entries = parse_sample_set(&json);
     // argv[1] = output directory name under the fidelity dir. Each
     // concurrent agent MUST pass its own unique name so parallel runs
