@@ -5,14 +5,22 @@
 //! `xn_cancel` bumps a real per-handle epoch (`xenon_core::cancel::
 //! CancelHandle`, the exact one `Engine::cancel_handle()` would hand out
 //! for the same slot -- see `xenon_ffi::abi`'s own module doc comment for
-//! the wiring), but NOTHING on the C ABI's call path polls it yet:
-//! `Engine::render_png`/`Engine::verify`/`Engine::model_view`/
-//! `Engine::slide_count` all run to completion uninterruptibly, so the
-//! bump itself has no visible effect on any single call's result today.
-//! What IS observable through the C ABI alone, and what the tests below
-//! pin, is `xn_cancel`'s own return-code contract (App L C.6.8: "valid in
-//! every state except CLOSED") and the one behavioral property that is
-//! genuinely testable without a poll point anywhere: unlike every OTHER
+//! the wiring). `Engine::render_png`/`Engine::model_view`/
+//! `Engine::slide_count` still run to completion uninterruptibly on this
+//! call path, so the bump itself has no visible effect on a single
+//! `xn_render_png`/`xn_model_view`/`xn_slide_count` call's result -- this
+//! file's own tests below (all of which drive those three symbols, never
+//! `xn_verify`/`xn_serialize`) are written against exactly that gap. As of
+//! a later run, `Engine::verify` and `Engine::serialize` DO poll a token
+//! snapshotted from this same handle (see `xenon_core::cancel`'s own
+//! module doc comment) and so CAN observe a cancel through
+//! `xn_verify`/`xn_serialize`; that real-interruption behavior is covered
+//! separately, in `tests/cancel_verify_serialize.rs`, not in this file.
+//! What IS observable through the C ABI alone via the three symbols this
+//! file exercises, and what the tests below pin, is `xn_cancel`'s own
+//! return-code contract (App L C.6.8: "valid in every state except
+//! CLOSED") and the one behavioral property that is genuinely testable
+//! without a poll point on THIS file's own call paths: unlike every OTHER
 //! handle-taking symbol in this crate, `xn_cancel` does not take the
 //! `IDLE`-to-`BUSY` transition, so it must never block behind, or be
 //! rejected by, a slot that is genuinely busy with another operation.

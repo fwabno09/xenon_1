@@ -48,18 +48,28 @@
 //! [`crate::registry::cancel`] increments the EXACT epoch
 //! `Engine::cancel_handle()` would hand any in-process Rust caller — see
 //! [`xn_cancel`]'s own doc comment for why that cell has to live outside
-//! [`crate::registry`]'s engine mutex rather than reached through it. What
-//! this does NOT yet buy: none of [`xn_render_png`], [`xn_verify`], or
-//! [`xn_serialize`] can return the `E_CANCELLED` App L C.6.3/C.6.4/C.6.7 all
-//! list for them, because `Engine::render_png`/`Engine::verify`/
-//! `Engine::serialize` have no poll points of their own —
-//! `xenon_core::cancel`'s own module doc comment says so directly, and
-//! that gap now belongs entirely to `xenon-core`, not to this crate. A
-//! `xn_cancel` call against a handle mid-`xn_render_png` still bumps the
-//! real epoch (observable from Rust via a second `Engine::cancel_handle()`
-//! clone, and by a future single-slide poll point once one exists); it
-//! just is not observed by that in-flight render, which runs to completion
-//! regardless.
+//! [`crate::registry`]'s engine mutex rather than reached through it.
+//! **What this bought at the time, and what a later run added.** Landing
+//! `xn_cancel` alone did not yet make `E_CANCELLED` (App L C.6.3/C.6.4/
+//! C.6.7 all list it) reachable from [`xn_render_png`], [`xn_verify`], or
+//! [`xn_serialize`], because none of `Engine::render_png`/`Engine::verify`/
+//! `Engine::serialize` had a poll point of their own. That gap is now
+//! partly closed, in `xenon-core`, not in this crate: `Engine::verify` and
+//! `Engine::serialize` each snapshot a token from `Engine::cancel_handle()`
+//! at entry and poll it — `verify` once per slide, `serialize` once per
+//! still-clean member (see `xenon_core::cancel`'s own module doc comment
+//! for the current, complete list) — so [`xn_verify`] and [`xn_serialize`]
+//! now genuinely can return `E_CANCELLED` through this boundary: a
+//! `xn_cancel` call against a handle racing either symbol on another
+//! thread bumps the exact epoch that call's freshly-snapshotted token
+//! compares against, `call_guarded`/`with_engine` carry the resulting
+//! `XnError` back as this catalog's `i32` unchanged, and
+//! `xn_take_last_error` recovers its full record afterward like any other
+//! failure. [`xn_render_png`] is unchanged: `Engine::render_png` still has
+//! no poll point of its own, so a `xn_cancel` call against a handle
+//! mid-`xn_render_png` still bumps the real epoch (observable from Rust via
+//! a second `Engine::cancel_handle()` clone) but is not observed by that
+//! in-flight render, which runs to completion regardless.
 //!
 //! **This run's other four** — [`xn_compile_timeline`],
 //! [`xn_apply_transaction`], [`xn_last_changeset`], [`xn_serialize`] — are
@@ -661,17 +671,18 @@ pub extern "C" fn xn_close(h: XnHandle) -> i32 {
 /// `XN_OK` either way (C.6.8's "even when idle" clause, satisfied by
 /// construction: there is no idle-vs-busy branch in this function at all).
 ///
-/// **What a caller does NOT yet get from this symbol alone.** Bumping the
-/// epoch makes `E_CANCELLED` reachable from a future single-slide poll
-/// point, and is directly observable in Rust (a second
-/// `Engine::cancel_handle()` clone sees the same bump) — but
-/// [`xn_render_png`] and [`xn_verify`] do not poll anything today, so
-/// calling `xn_cancel` on a handle mid-`xn_render_png` does not interrupt
-/// that call; it runs to completion and the bumped epoch is simply there,
-/// unread, when the next operation on that handle starts (also a no-op,
-/// by the same "operation snapshots at entry" rule that makes idle
-/// cancellation harmless — see `xenon_core::cancel`'s own module doc
-/// comment).
+/// **What a caller gets from this symbol, and what it still does not.**
+/// Bumping the epoch is directly observable in Rust (a second
+/// `Engine::cancel_handle()` clone sees the same bump) and is now also
+/// observed by [`xn_verify`] and [`xn_serialize`], each of which polls a
+/// token snapshotted from the same handle — see [`xn_verify`]'s and
+/// [`xn_serialize`]'s own doc comments for their poll granularity.
+/// [`xn_render_png`] does not poll anything today, so calling `xn_cancel`
+/// on a handle mid-`xn_render_png` does not interrupt that call; it runs to
+/// completion and the bumped epoch is simply there, unread, when the next
+/// operation on that handle starts (also a no-op, by the same "operation
+/// snapshots at entry" rule that makes idle cancellation harmless — see
+/// `xenon_core::cancel`'s own module doc comment).
 ///
 /// # Safety
 /// `h` needs no guarantees at all — see [`xn_close`] on why.
@@ -956,13 +967,19 @@ pub unsafe extern "C" fn xn_render_png(
 ///
 /// **Content problems are never errors here** (API-REQ-16, restated by
 /// C.6.4). A deck full of defects returns `XN_OK` with the defects *in the
-/// report*; the only failure this call has of its own is a malformed
-/// `opts_json` envelope. C.6.4 also lists `E_RESOURCE` and `E_CANCELLED`;
-/// neither is reachable — `E_CANCELLED` for the same reason
-/// [`xn_render_png`]'s own doc comment now gives (a real epoch exists and
-/// [`xn_cancel`] bumps it, but `Engine::verify` has no poll point of its
-/// own to observe the bump), and `E_RESOURCE` for the reason
-/// `Engine::verify`'s own doc comment gives.
+/// report*; the only failures this call has of its own are a malformed
+/// `opts_json` envelope and cancellation. C.6.4 also lists `E_RESOURCE` and
+/// `E_CANCELLED`; `E_RESOURCE` is not reachable, for the reason
+/// `Engine::verify`'s own doc comment gives, but **`E_CANCELLED` now is**:
+/// `Engine::verify` snapshots a token from `Engine::cancel_handle()` at
+/// entry and polls it once per slide (`xenon_core::verify::
+/// verify_package_cancellable`'s `"verify.slide_boundary"` poll point), so
+/// an [`xn_cancel`] call against this same handle from another thread,
+/// racing an in-flight `xn_verify`, can stop it there and return the
+/// catalog's `E_CANCELLED` (code 5) — with the real `start_epoch`/
+/// `observed_epoch` pair in the record [`xn_take_last_error`] recovers
+/// afterward. A single-threaded caller cannot observe this: nothing bumps
+/// the epoch between this call's entry and its own single-threaded return.
 ///
 /// **Overwrite semantics** are [`xn_model_view`]'s, verbatim and for the
 /// same reasons: `*out_json` is zeroed before any work and filled only on
@@ -1372,6 +1389,20 @@ pub unsafe extern "C" fn xn_last_changeset(h: XnHandle, out_json: *mut XnBuf) ->
 /// zero-silent-loss `E_SERIALIZE` gate is therefore reachable from this
 /// symbol only through the writer's own format ceilings, never through a
 /// detected loss, because nothing here ever detects one.
+///
+/// **`E_CANCELLED` (App L C.6.7's own list) is reachable through this
+/// symbol.** `Engine::serialize` snapshots a token from
+/// `Engine::cancel_handle()` at entry and polls it once per still-clean
+/// member as it copies each one's raw bytes forward (`xenon_opc::writer::
+/// reserialize_unedited_cancellable`'s poll point). An [`xn_cancel`] call
+/// against this same handle from another thread, racing an in-flight
+/// `xn_serialize`, can stop the copy loop there: no bytes are emitted (both
+/// out-parameters stay the all-zero buffer written below), and the return
+/// code is the catalog's `E_CANCELLED` (code 5) with the real
+/// `start_epoch`/`observed_epoch` pair recoverable afterward through
+/// [`xn_take_last_error`]. A single-threaded caller cannot observe this:
+/// nothing bumps the epoch between this call's entry and its own
+/// single-threaded return.
 ///
 /// **Overwrite semantics, doubled.** Both `*out_pptx` and `*out_loss_json`
 /// are set to the all-zero buffer before any work happens and are written
