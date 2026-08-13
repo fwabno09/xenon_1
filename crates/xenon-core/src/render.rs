@@ -41,11 +41,11 @@ use crate::shape_kind::{
 };
 use crate::table::RawTable;
 use crate::text::{
-    resolve_slide_paragraph_aligns, resolve_slide_paragraph_bullets, resolve_slide_paragraph_spacing,
-    resolve_slide_run_styles, resolve_slide_text_insets, resolve_slide_text_runs_with_chain,
-    shape_line_top_offset_emu, spacing_to_emu, ResolvedParagraphAlign, ResolvedParagraphBullet,
-    ResolvedParagraphSpacing, ResolvedRunStyle, ResolvedTextRun, TextInsets, DEFAULT_INSET_L_EMU,
-    DEFAULT_SZ_CENTIPT,
+    default_line_pitch_emu, resolve_slide_paragraph_aligns, resolve_slide_paragraph_bullets,
+    resolve_slide_paragraph_spacing, resolve_slide_run_styles, resolve_slide_text_insets,
+    resolve_slide_text_runs_with_chain, shape_line_top_offset_emu, spacing_to_emu,
+    ResolvedParagraphAlign, ResolvedParagraphBullet, ResolvedParagraphSpacing, ResolvedRunStyle,
+    ResolvedTextRun, TextInsets, DEFAULT_INSET_L_EMU, DEFAULT_SZ_CENTIPT,
 };
 use crate::theme::{
     read_clr_map, read_color_scheme, read_font_scheme, resolve_slide_background,
@@ -2010,41 +2010,42 @@ fn build_glyph_runs(
     let mut next_line_index: u32 = 0;
     // `a:pPr/a:spcBef`/`a:spcAft` (`ResolvedParagraphSpacing`'s own doc
     // comment has the full account) -- `para_gaps` records, per shape,
-    // the cumulative extra vertical EMU that should apply starting at
-    // each paragraph's own first `line_index`, looked up by the second
-    // (vertical-origin) pass below. `prev_space_after_emu` carries one
-    // paragraph's own `a:spcAft` forward to combine with the *next*
-    // paragraph's own `a:spcBef` (both apply between the same two
-    // paragraphs -- PowerPoint sums them, not `max`, confirmed by the
-    // measured gap in `Test_Examples/pptx/poi_pptx2svg.pptx` slide1's own
-    // real PowerPoint export). Reset whenever `current_shape` changes;
-    // a shape's own *first* paragraph never receives `spcBef` (matches
-    // every real authoring tool's "no leading gap" convention -- an
-    // authored `spcBef` on paragraph 0 would otherwise shift the whole
-    // shape down past its own resolved `tIns`).
+    // one `ParaAdvance` per paragraph that produced at least one line:
+    // the cumulative extra vertical EMU (`cumulative_gap_emu`) that
+    // should apply starting at that paragraph's own first `line_index`,
+    // plus how that paragraph's own lines advance (`authored_line_height_
+    // emu`/`ln_spc_reduction_pct1000` -- `ParaAdvance`'s own doc comment),
+    // looked up by the second (vertical-origin) pass below.
+    // `prev_space_after_emu` carries one paragraph's own `a:spcAft`
+    // forward to combine with the *next* paragraph's own `a:spcBef` (both
+    // apply between the same two paragraphs -- PowerPoint sums them, not
+    // `max`, confirmed by the measured gap in `Test_Examples/pptx/
+    // poi_pptx2svg.pptx` slide1's own real PowerPoint export). Reset
+    // whenever `current_shape` changes; a shape's own *first* paragraph
+    // never receives `spcBef` (matches every real authoring tool's "no
+    // leading gap" convention -- an authored `spcBef` on paragraph 0
+    // would otherwise shift the whole shape down past its own resolved
+    // `tIns`).
     //
-    // The fourth column, `extra_per_line_emu`, is this same paragraph's
-    // own `a:lnSpc` (further reduced by the owning shape's own
-    // `a:normAutofit/@lnSpcReduction`, when authored -- see the per-line
-    // computation below for the exact combination) -- but unlike the
-    // first three columns (an inter-paragraph gap, applied once at a
-    // paragraph's own first line and carried flat across every line
-    // after), `a:lnSpc` governs the gap *within* this paragraph's own
-    // wrapped lines, so the second pass below multiplies it by however
-    // many of this same paragraph's own lines have already elapsed before
-    // re-adding it -- see that pass's own comment for the exact multiply.
-    // `spacing_to_emu` converts the raw `a:lnSpc` spec to an *absolute*
-    // single-line height (not a gap); subtracting this paragraph's own
-    // flat default (`reference_sz * 127`, the same one-em-per-line basis
-    // `xenon-raster`'s own `paint_glyph_run` already stacks lines at)
-    // turns that into the *delta* every line after the first should
-    // additionally carry. `None` for both `a:lnSpc` and `lnSpcReduction`
-    // leaves this zero -- today's existing flat per-line stacking,
-    // unchanged.
-    let mut para_gaps: Vec<(ObjectId, u32, i64, i64)> = Vec::new();
+    // **Run-less paragraphs fold into `cumulative_gap_emu` too**
+    // (`prev_emitted_paragraph_index` detects them): a paragraph with no
+    // runs at all contributes no `text_runs` entry (`ResolvedTextRun::
+    // paragraph_index`'s own doc comment), so this loop never visits it
+    // -- but real PowerPoint still gives it one full blank line's own
+    // advance, sized by its own `a:endParaRPr@sz`
+    // (`ResolvedParagraphSpacing::empty_line_sz_centipt`), plus its own
+    // authored `spcBef`/`spcAft` like any other paragraph. Before this
+    // was accounted for, `Test_Examples/pptx/poi_aascu.org_workarea_
+    // downloadasset.aspx_id=5864.pptx` slide1's "TextBox 7" painted its
+    // "Ronald F. Ferguson" block a measured ~37px too high from this
+    // one defect alone (its 28pt spacer paragraph vanishing outright) --
+    // one of the three compounding defects that summed to a ~128px
+    // upward shift on that fixture.
+    let mut para_gaps: Vec<(ObjectId, ParaAdvance)> = Vec::new();
     let mut cumulative_gap_emu: i64 = 0;
     let mut prev_space_after_emu: i64 = 0;
     let mut is_first_para_in_shape = true;
+    let mut prev_emitted_paragraph_index: Option<u32> = None;
     // `(shape_id, paragraph_index, first_line_index)` for every paragraph
     // this loop actually produces at least one line for -- a run-less
     // paragraph contributes no `text_runs` entry at all (see
@@ -2074,7 +2075,83 @@ fn build_glyph_runs(
             cumulative_gap_emu = 0;
             prev_space_after_emu = 0;
             is_first_para_in_shape = true;
+            prev_emitted_paragraph_index = None;
         }
+
+        // The shape's own resolved insets, looked up once per paragraph
+        // group -- `line_spacing_pct1000` scales the default line pitch
+        // (blank paragraphs below and the second pass's per-line walk
+        // alike), the `l`/`t` sides feed alignment/vertical-origin
+        // exactly as before. A shape absent from `text_insets` gets no
+        // shift at all (zero insets, 100% line spacing), never a
+        // fabricated default -- `resolve_slide_text_insets` (the sole
+        // production producer of this slice) already defaults every
+        // text-bearing shape to its ECMA margins, so "absent" only ever
+        // arises for a caller that deliberately opted out (the unit
+        // tests below, passing `&[]`), the same "absent = no
+        // contribution, the resolver owns the defaults" layering
+        // `run_styles` already uses.
+        let insets = text_insets
+            .iter()
+            .find(|(id, _)| *id == shape_id)
+            .map_or(TextInsets::ZERO, |&(_, i)| i);
+
+        // Every run-less paragraph skipped over between the previously
+        // emitted paragraph and this one folds its own full blank-line
+        // advance (plus its own authored spcBef/spcAft) into the
+        // cumulative gap -- see this function's own `para_gaps` doc
+        // comment above for the real fixture this closes. Leading
+        // run-less paragraphs (an emitted first paragraph with a true
+        // document index > 0) are covered by the same range, starting
+        // from 0.
+        let skip_from = prev_emitted_paragraph_index.map_or(0, |p| p.saturating_add(1));
+        for skipped_pi in skip_from..paragraph_index {
+            let blank = paragraph_spacing
+                .iter()
+                .find(|s| s.shape_id == shape_id && s.paragraph_index == skipped_pi);
+            // `empty_line_sz_centipt` is `Some` for every run-less
+            // paragraph the production resolver saw
+            // (`ResolvedParagraphSpacing`'s own doc comment); a paragraph
+            // absent from the slice entirely (a caller that opted out of
+            // spacing resolution) still provably exists -- the
+            // paragraph-index jump itself -- so its size degrades to the
+            // same terminal engine default a run with no authored size
+            // gets, never to "no line at all".
+            let blank_sz = blank
+                .and_then(|s| s.empty_line_sz_centipt)
+                .unwrap_or(DEFAULT_SZ_CENTIPT);
+            let blank_space_before_emu = if is_first_para_in_shape {
+                0
+            } else {
+                blank
+                    .and_then(|s| s.space_before)
+                    .map_or(0, |v| spacing_to_emu(v, blank_sz))
+            };
+            // The blank line's own advance: its own authored `a:lnSpc`
+            // (lnSpcReduction-reduced) when present, else the default
+            // pitch of its own size -- the identical
+            // authored-else-default rule the second pass below applies
+            // to every emitted line.
+            let blank_reduction = blank.and_then(|s| s.ln_spc_reduction_pct1000);
+            let blank_pitch_emu = blank
+                .and_then(|s| s.line_spacing)
+                .map(|v| reduce_by_ln_spc_reduction(spacing_to_emu(v, blank_sz), blank_reduction))
+                .unwrap_or_else(|| {
+                    reduce_by_ln_spc_reduction(
+                        scaled_default_line_pitch_emu(blank_sz, insets.line_spacing_pct1000),
+                        blank_reduction,
+                    )
+                });
+            cumulative_gap_emu = cumulative_gap_emu
+                .saturating_add(prev_space_after_emu)
+                .saturating_add(blank_space_before_emu)
+                .saturating_add(blank_pitch_emu);
+            prev_space_after_emu = blank
+                .and_then(|s| s.space_after)
+                .map_or(0, |v| spacing_to_emu(v, blank_sz));
+            is_first_para_in_shape = false;
+        }
+        prev_emitted_paragraph_index = Some(paragraph_index);
 
         // This paragraph's own spcBef/spcAft, resolved against its own
         // first run's size (the same reference-size posture
@@ -2095,55 +2172,31 @@ fn build_glyph_runs(
         cumulative_gap_emu = cumulative_gap_emu
             .saturating_add(prev_space_after_emu)
             .saturating_add(space_before_emu);
-        // This paragraph's own `a:lnSpc`-or-default single-line height, in
-        // EMU -- an authored `a:lnSpc` overrides the flat one-em default
-        // outright (`spacing_to_emu` reads it as an absolute height, not
-        // a gap, per this function's own `para_gaps` doc comment above);
-        // absence leaves the flat default (`sz_emu`) as the base.
-        let sz_emu = i64::from(reference_sz) * 127;
-        let base_line_height_emu = spacing
-            .and_then(|s| s.line_spacing)
-            .map_or(sz_emu, |v| spacing_to_emu(v, reference_sz));
-        // The owning shape's own `a:bodyPr/a:normAutofit/@lnSpcReduction`
-        // (Pct1000, one shape-level value broadcast identically onto
-        // every paragraph of this shape -- see
-        // `ResolvedParagraphSpacing::ln_spc_reduction_pct1000`'s own doc
-        // comment), applied as an ADDITIONAL multiplicative reduction on
-        // top of `base_line_height_emu` above: per ECMA-376,
-        // `lnSpcReduction` reduces whatever effective line height
-        // `a:lnSpc` (or its own absence) already produces, it does not
-        // replace it -- both an explicit `a:lnSpc` and the flat default
-        // are affected identically. Clamped to `[0, 100_000]` -- REL-
-        // REQ-5: a pathological >100% authored value must never flip the
-        // per-line step negative (a later line stacking upward past its
-        // own predecessor), the same "never push a line upward" REL-REQ-5
-        // discipline `spacing_to_emu`'s own doc comment already states for
-        // a negative `Pts`; the floor this clamp produces (factor `0`)
-        // instead fully collapses the per-line step to zero, never past
-        // it.
-        let effective_line_height_emu = match spacing.and_then(|s| s.ln_spc_reduction_pct1000) {
-            Some(reduction) => {
-                // `saturating_sub`, not bare `-` -- REL-REQ-5: `reduction`
-                // is preserved-as-authored at lift (not range-validated,
-                // the same posture `lvl_ppr_tag`'s own doc comment states
-                // for an out-of-range `a:pPr@lvl`), so a schema-valid but
-                // pathological `lnSpcReduction` near `i32::MIN` must not
-                // overflow-panic here; the immediate `.clamp` below would
-                // narrow the result right back to `[0, 100_000]` regardless,
-                // so saturating instead of checked loses nothing real.
-                let factor = 100_000i32.saturating_sub(reduction).clamp(0, 100_000);
-                round_emu(i128::from(base_line_height_emu) * i128::from(factor), 100_000)
-            }
-            None => base_line_height_emu,
-        };
-        // `a:lnSpc`-or-default (now `lnSpcReduction`-adjusted above), as a
-        // per-line delta beyond the flat one-em default (see this
-        // function's own `para_gaps` doc comment above for the exact
-        // derivation) -- the subtraction here is what turns an absolute
-        // height into a delta specifically for the second pass's own
-        // per-line multiply.
-        let extra_per_line_emu = effective_line_height_emu.saturating_sub(sz_emu);
-        para_gaps.push((shape_id, next_line_index, cumulative_gap_emu, extra_per_line_emu));
+        // This paragraph's own `a:lnSpc`, when authored, as an *absolute*
+        // baseline-to-baseline line advance (`spacing_to_emu` reads it as
+        // a height, not a gap), further reduced by the owning shape's own
+        // `a:bodyPr/a:normAutofit/@lnSpcReduction` when present
+        // ([`reduce_by_ln_spc_reduction`] -- per ECMA-376, the reduction
+        // applies to whatever effective line height `a:lnSpc` or its own
+        // absence already produces, it never replaces it). `None` when no
+        // `a:lnSpc` is authored anywhere: the second pass below then
+        // advances each of this paragraph's own lines by the default
+        // pitch of that line's own size instead (`default_line_pitch_emu`
+        // -- the lnSpcReduction still applies there, via the
+        // `ln_spc_reduction_pct1000` column carried alongside).
+        let ln_spc_reduction_pct1000 = spacing.and_then(|s| s.ln_spc_reduction_pct1000);
+        let authored_line_height_emu = spacing.and_then(|s| s.line_spacing).map(|v| {
+            reduce_by_ln_spc_reduction(spacing_to_emu(v, reference_sz), ln_spc_reduction_pct1000)
+        });
+        para_gaps.push((
+            shape_id,
+            ParaAdvance {
+                first_line_index: next_line_index,
+                cumulative_gap_emu,
+                authored_line_height_emu,
+                ln_spc_reduction_pct1000,
+            },
+        ));
         para_first_line.push((shape_id, paragraph_index, next_line_index));
         prev_space_after_emu = spacing
             .and_then(|s| s.space_after)
@@ -2156,18 +2209,6 @@ fn build_glyph_runs(
             .iter()
             .find(|s| s.id == shape_id)
             .map(|s| s.local_ext.0);
-        // Apply exactly the insets resolved for this shape; a shape absent
-        // from `text_insets` gets no shift at all (zero insets), never a
-        // fabricated default. `resolve_slide_text_insets` -- the sole
-        // production producer of this slice -- already defaults every
-        // text-bearing shape to its ECMA margins, so "absent" only ever
-        // arises for a caller that deliberately opted out (the unit tests
-        // below, passing `&[]`), the same "absent = no contribution, the
-        // resolver owns the defaults" layering `run_styles` already uses.
-        let insets = text_insets
-            .iter()
-            .find(|(id, _)| *id == shape_id)
-            .map_or(TextInsets::ZERO, |&(_, i)| i);
 
         if j - i > 1 {
             let group = &text_runs[i..j];
@@ -2261,12 +2302,14 @@ fn build_glyph_runs(
     // measurably disagree with it). `line_top_offset_emu` carries the
     // correction: `tIns + (winAscent - 1em) * size`, so a font whose
     // winAscent happens to be exactly 1em with a zero top inset reproduces
-    // the old model bit-for-bit. Computed once per shape from its own
-    // FIRST entry's font/size (a multi-size first line keeps the first
-    // run's metrics -- narrower than a real per-line max-ascent pass,
-    // enough for every current fixture), then stamped on every entry of
-    // that shape: the raster layer folds it into each fresh baseline and
-    // same-line continuations inherit it via the shared baseline.
+    // the old first-baseline model bit-for-bit. Computed once per shape
+    // from its own FIRST entry's font/size (a multi-size first line keeps
+    // the first run's metrics -- narrower than a real per-line max-ascent
+    // pass, enough for every current fixture). Every line PAST the first
+    // then advances by its own true pitch via the running-baseline
+    // correction below (no longer the raster's own flat
+    // one-own-em-per-index stacking) -- see the comment on `gaps` inside
+    // the loop for the full account of that per-line computation.
     let mut k = 0usize;
     while k < out.len() {
         let shape_id = out[k].0;
@@ -2285,38 +2328,89 @@ fn build_glyph_runs(
         // order (built that way above — paragraphs are only ever appended
         // in increasing order) — a two-pointer walk alongside `out[k..end]`
         // (itself already in ascending `line_index` order for the same
-        // reason) finds each entry's own applicable cumulative gap without
-        // re-scanning from the start every time.
-        let mut gaps = paragraph_index_gaps_for(shape_id, &para_gaps);
+        // reason) finds each entry's own applicable cumulative gap and
+        // line-advance rule without re-scanning from the start every time.
+        //
+        // **The running-baseline correction** (the actual per-line
+        // computation below): the raster layer's own baseline formula,
+        // `(line_index + 1) * own-em + line_top_offset_emu`
+        // (`xenon_raster::render::paint_glyph_run`), multiplies each
+        // line's own INDEX by that line's OWN em -- a documented narrow
+        // simplification, not a running sum across heterogeneous
+        // per-line sizes. For a shape whose later paragraph is smaller
+        // than its earlier ones that index-multiply places the later
+        // line's baseline far too high (a 24pt line at line_index 3
+        // computes 4 x 24 = 96pt below text-top, ABOVE a 34pt line 2's
+        // own 3 x 34 = 102pt -- exactly how `Test_Examples/pptx/
+        // poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx`
+        // slide1's "Ronald F. Ferguson" painted on top of its own title
+        // block, the dominant ~48px of that fixture's measured ~128px
+        // upward shift). Rather than changing the raster's documented
+        // contract, this pass solves its formula backwards per line --
+        // the exact algebraic-cancellation technique the bullet pass
+        // below already established for `target_baseline_emu`:
+        // `running_baseline_emu` accumulates every line's own true pitch
+        // (authored `a:lnSpc`, else the default pitch of the line's own
+        // size), and each entry's `line_top_offset_emu` is set to
+        // `base + gap + running - (line_index + 1) * own-em`, so the
+        // raster's own multiply lands every baseline at exactly
+        // `base + gap + running`. The shape's own FIRST line keeps its
+        // legacy one-own-em advance -- `base_top_offset`'s winAscent term
+        // (`shape_line_top_offset_emu`) was measured against exactly that
+        // first-line placement, which was already within ~5px of the real
+        // PowerPoint export; only the advances BETWEEN lines change here.
+        let gaps = paragraph_advances_for(shape_id, &para_gaps);
         let mut gap_idx = 0usize;
         let mut current_gap_emu = 0i64;
-        // This paragraph's own first `line_index` and its own `a:lnSpc`
-        // per-line delta (`extra_per_line_emu`, `para_gaps`'s own doc
-        // comment above) -- updated in lockstep with `current_gap_emu`
-        // in the same walk below, since both change at exactly the same
-        // paragraph boundaries.
-        let mut current_para_first_line = 0u32;
-        let mut current_extra_per_line_emu = 0i64;
+        let mut current_authored_line_height_emu: Option<i64> = None;
+        let mut current_ln_spc_reduction: Option<i32> = None;
+        let mut running_baseline_emu = 0i64;
+        let mut prev_line_index: Option<u32> = None;
         for (_, g) in &mut out[k..end] {
-            while gap_idx < gaps.len() && gaps[gap_idx].0 <= g.line_index {
-                current_gap_emu = gaps[gap_idx].1;
-                current_para_first_line = gaps[gap_idx].0;
-                current_extra_per_line_emu = gaps[gap_idx].2;
+            while gap_idx < gaps.len() && gaps[gap_idx].first_line_index <= g.line_index {
+                current_gap_emu = gaps[gap_idx].cumulative_gap_emu;
+                current_authored_line_height_emu = gaps[gap_idx].authored_line_height_emu;
+                current_ln_spc_reduction = gaps[gap_idx].ln_spc_reduction_pct1000;
                 gap_idx += 1;
             }
-            // How many of *this same paragraph's* own lines already
-            // precede this entry's line -- the first line of a paragraph
-            // (an intra-paragraph count of 0) never receives `a:lnSpc`'s
-            // own delta, matching the raster layer's own flat model
-            // where a shape's first line is exactly one em down with no
-            // preceding gap to widen.
-            let intra_para_line = i64::from(g.line_index.saturating_sub(current_para_first_line));
-            let line_spacing_extra = intra_para_line.saturating_mul(current_extra_per_line_emu);
+            let own_sz_emu = i64::from(g.sz_centipt) * 127;
+            if prev_line_index != Some(g.line_index) {
+                // A fresh line: accumulate ITS own pitch. The pitch of a
+                // line is decided by its own line-starting entry (the
+                // same entry whose formula the raster layer actually
+                // evaluates -- a same-line continuation inherits the
+                // shared baseline and never re-evaluates it).
+                let pitch_emu = if prev_line_index.is_none() {
+                    // The shape's own first line: legacy one-own-em
+                    // advance, see this pass's own doc comment above.
+                    own_sz_emu
+                } else {
+                    current_authored_line_height_emu.unwrap_or_else(|| {
+                        reduce_by_ln_spc_reduction(
+                            scaled_default_line_pitch_emu(
+                                g.sz_centipt,
+                                insets.line_spacing_pct1000,
+                            ),
+                            current_ln_spc_reduction,
+                        )
+                    })
+                };
+                running_baseline_emu = running_baseline_emu.saturating_add(pitch_emu);
+                prev_line_index = Some(g.line_index);
+            }
+            // Solved backwards against this ENTRY's own size (not the
+            // line-starting entry's), so every entry of a
+            // heterogeneously sized line would independently evaluate to
+            // the identical target baseline -- the raster only ever
+            // evaluates the line-starting entry's, but no entry is left
+            // carrying a value that would place it anywhere else.
+            let own_index_advance_emu =
+                (i64::from(g.line_index) + 1).saturating_mul(own_sz_emu);
             g.line_top_offset_emu = base_top_offset
                 .saturating_add(current_gap_emu)
-                .saturating_add(line_spacing_extra);
+                .saturating_add(running_baseline_emu)
+                .saturating_sub(own_index_advance_emu);
         }
-        gaps.clear();
         k = end;
     }
     // `a:buChar` bullets (SPEC-01 §16's `a:pPr` "bullet" row) -- **Char
@@ -2488,21 +2582,85 @@ fn build_glyph_runs(
     out
 }
 
-/// This shape's own subset of `para_gaps` — `(first_line_index,
-/// cumulative_gap_emu, extra_per_line_emu)` triples, filtered and
-/// stripped of the now-redundant `shape_id` column for the two-pointer
-/// walk in [`build_glyph_runs`]'s own second pass. A plain filter, not a
+/// One paragraph's own vertical bookkeeping, recorded by
+/// [`build_glyph_runs`]'s first pass and consumed by its second
+/// (vertical-origin) pass — keyed there by [`Self::first_line_index`]
+/// (the two-pointer walk both passes' own comments describe).
+#[derive(Clone, Copy)]
+struct ParaAdvance {
+    /// This paragraph's own first `line_index` within its shape.
+    first_line_index: u32,
+    /// The cumulative inter-paragraph gap (summed `a:spcAft` + `a:spcBef`
+    /// pairs, plus every skipped run-less paragraph's own full blank-line
+    /// advance) applying from this paragraph's first line onward.
+    cumulative_gap_emu: i64,
+    /// This paragraph's own `a:lnSpc` as an absolute baseline-to-baseline
+    /// advance (`lnSpcReduction` already applied), when authored; `None`
+    /// means each of this paragraph's own lines advances by the default
+    /// pitch of its own size instead ([`default_line_pitch_emu`]).
+    authored_line_height_emu: Option<i64>,
+    /// The shape-level `a:normAutofit/@lnSpcReduction` broadcast
+    /// ([`ResolvedParagraphSpacing::ln_spc_reduction_pct1000`]) — carried
+    /// separately so it can still reduce the DEFAULT pitch when
+    /// [`Self::authored_line_height_emu`] is `None` (an authored value
+    /// already has it folded in).
+    ln_spc_reduction_pct1000: Option<i32>,
+}
+
+/// This shape's own subset of `para_gaps`, filtered and stripped of the
+/// now-redundant `shape_id` column for the two-pointer walk in
+/// [`build_glyph_runs`]'s own second pass. A plain filter, not a
 /// `HashMap`, same small-N-clarity posture every other lookup in this
 /// module already takes.
-fn paragraph_index_gaps_for(
+fn paragraph_advances_for(
     shape_id: ObjectId,
-    para_gaps: &[(ObjectId, u32, i64, i64)],
-) -> Vec<(u32, i64, i64)> {
+    para_gaps: &[(ObjectId, ParaAdvance)],
+) -> Vec<ParaAdvance> {
     para_gaps
         .iter()
-        .filter(|(id, _, _, _)| *id == shape_id)
-        .map(|&(_, line_index, gap_emu, extra_per_line_emu)| (line_index, gap_emu, extra_per_line_emu))
+        .filter(|(id, _)| *id == shape_id)
+        .map(|&(_, advance)| advance)
         .collect()
+}
+
+/// `a:bodyPr/a:normAutofit/@lnSpcReduction` (Pct1000) applied as a
+/// multiplicative reduction of an already-resolved line advance: per
+/// ECMA-376 it reduces whatever effective line height `a:lnSpc` (or its
+/// own absence — the default pitch) already produces, never replaces it.
+/// Clamped to `[0, 100_000]` — REL-REQ-5: a pathological >100% authored
+/// value must never flip a line advance negative (a later line stacking
+/// upward past its own predecessor), the same "never push a line upward"
+/// discipline `spacing_to_emu`'s own doc comment states for a negative
+/// `Pts`; the floor this clamp produces (factor `0`) instead fully
+/// collapses the advance to zero, never past it. `saturating_sub`, not
+/// bare `-` — `reduction` is preserved-as-authored at lift (not
+/// range-validated), so a schema-valid but pathological value near
+/// `i32::MIN` must not overflow-panic here; the immediate `.clamp` would
+/// narrow the result right back regardless, so saturating loses nothing
+/// real. `None` passes the advance through untouched (no `a:normAutofit`
+/// anywhere — never a fabricated `0`).
+fn reduce_by_ln_spc_reduction(advance_emu: i64, reduction_pct1000: Option<i32>) -> i64 {
+    match reduction_pct1000 {
+        Some(reduction) => {
+            let factor = 100_000i32.saturating_sub(reduction).clamp(0, 100_000);
+            round_emu(i128::from(advance_emu) * i128::from(factor), 100_000)
+        }
+        None => advance_emu,
+    }
+}
+
+/// [`default_line_pitch_emu`] scaled by the owning shape's own
+/// [`TextInsets::line_spacing_pct1000`] (PowerPoint's built-in 85% title
+/// line spacing; `100_000` — the non-title case — reproduces the plain
+/// 1.2em pitch exactly). Kept beside [`reduce_by_ln_spc_reduction`]
+/// since the two always compose in that order at both call sites
+/// ([`build_glyph_runs`]'s blank-paragraph fold and its per-line
+/// running-baseline walk).
+fn scaled_default_line_pitch_emu(sz_centipt: i32, line_spacing_pct1000: i64) -> i64 {
+    round_emu(
+        i128::from(default_line_pitch_emu(sz_centipt)) * i128::from(line_spacing_pct1000),
+        100_000,
+    )
 }
 
 /// One paragraph's own resolved [`AlignKind`] out of
@@ -4874,10 +5032,11 @@ mod build_glyph_runs_wrapping_tests {
             paragraph_index: 0,
             // The fixture's own real authored value: an exact 30pt line
             // height (`a:spcPts@val` is centipoints), overriding the
-            // 16pt flat default entirely.
+            // default pitch entirely.
             line_spacing: Some(xenon_model::tree::PctOrPts::Pts(3000)),
             space_before: None,
             space_after: None,
+            empty_line_sz_centipt: None,
             ln_spc_reduction_pct1000: None,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &spacing, &[], &scene);
@@ -4933,6 +5092,7 @@ mod build_glyph_runs_wrapping_tests {
             line_spacing: Some(xenon_model::tree::PctOrPts::Pct(150_000)), // 150%
             space_before: None,
             space_after: None,
+            empty_line_sz_centipt: None,
             ln_spc_reduction_pct1000: None,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &spacing, &[], &scene);
@@ -4950,11 +5110,15 @@ mod build_glyph_runs_wrapping_tests {
 
     /// Regression-safety companion to the two tests above: an *absent*
     /// `a:lnSpc` (the overwhelming common case -- every fixture without
-    /// an authored value) must reproduce today's existing flat one-em-
-    /// per-line stacking exactly, i.e. a zero delta between a wrapped
-    /// paragraph's own consecutive lines.
+    /// an authored value) advances a wrapped paragraph's own consecutive
+    /// lines by the engine's default pitch -- 1.2em of the line's own
+    /// size ([`default_line_pitch_emu`]'s own doc comment has the real
+    /// PowerPoint-export measurement behind the ratio), not the old flat
+    /// one-em stacking (which measurably undershot every inter-line step
+    /// of the real `Test_Examples/pptx/poi_aascu.org_workarea_
+    /// downloadasset.aspx_id=5864.pptx` slide1 export by ~17%).
     #[test]
-    fn build_glyph_runs_leaves_the_gap_between_a_paragraphs_own_wrapped_lines_unchanged_when_no_a_ln_spc_is_authored(
+    fn build_glyph_runs_advances_a_wrapped_paragraphs_own_lines_by_the_default_pitch_when_no_a_ln_spc_is_authored(
     ) {
         let shape_id = ObjectId::from_key("lnspc_absent#1");
         let sz_centipt = 1800;
@@ -4977,20 +5141,29 @@ mod build_glyph_runs_wrapping_tests {
         let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &[], &[], &scene);
 
         assert_eq!(glyph_runs.len(), 2, "must wrap into exactly two lines: {glyph_runs:?}");
+        let sz_emu = i64::from(sz_centipt) * 127;
+        // The raster paints line n at `(line_index + 1) * own-em +
+        // line_top_offset_emu`; with both lines the same size, an offset
+        // delta of `pitch - em` means a baseline-to-baseline advance of
+        // exactly `pitch` = 1.2em, i.e. a `+0.2em` offset delta.
+        let expected_extra_per_line_emu = sz_emu / 5;
+        let delta = glyph_runs[1].1.line_top_offset_emu - glyph_runs[0].1.line_top_offset_emu;
         assert_eq!(
-            glyph_runs[1].1.line_top_offset_emu, glyph_runs[0].1.line_top_offset_emu,
+            delta, expected_extra_per_line_emu,
             "with no authored a:lnSpc anywhere, consecutive wrapped lines \
-             must carry the identical line_top_offset_emu -- no fabricated \
-             per-line delta: {glyph_runs:?}"
+             must advance by the default 1.2em pitch of their own size -- \
+             an extra +0.2em of line_top_offset_emu beyond the raster's \
+             own one-em index stacking: {glyph_runs:?}"
         );
     }
 
-    /// Defends the trickiest part of the `a:lnSpc` implementation: its
-    /// own per-line delta is scoped to the one paragraph that authored
+    /// Defends the trickiest part of the `a:lnSpc` implementation: an
+    /// authored `a:lnSpc` is scoped to the one paragraph that authored
     /// it, tracked alongside (not merged into) `para_gaps`'s existing
     /// per-paragraph cumulative `a:spcBef`/`a:spcAft` gap. A paragraph-
     /// boundary bookkeeping bug here would most plausibly leak the prior
-    /// paragraph's own `a:lnSpc` delta forward instead of resetting it.
+    /// paragraph's own authored line advance forward instead of dropping
+    /// back to the next paragraph's own default pitch.
     #[test]
     fn build_glyph_runs_does_not_leak_one_paragraphs_own_a_ln_spc_delta_into_the_next_paragraphs_own_first_line(
     ) {
@@ -5017,6 +5190,7 @@ mod build_glyph_runs_wrapping_tests {
             line_spacing: Some(xenon_model::tree::PctOrPts::Pts(3000)),
             space_before: None,
             space_after: None,
+            empty_line_sz_centipt: None,
             ln_spc_reduction_pct1000: None,
         }];
         let glyph_runs = build_glyph_runs(
@@ -5036,27 +5210,42 @@ mod build_glyph_runs_wrapping_tests {
              single unwrapped line: {glyph_runs:?}"
         );
         assert_eq!(glyph_runs[2].1.line_index, 2);
+        // Baseline-to-baseline advances, via the raster's own
+        // `(line_index + 1) * own-em + line_top_offset_emu` formula (all
+        // three lines share one size here, so the em term is uniform).
+        let sz_emu = i64::from(sz_centipt) * 127;
+        let baseline = |i: usize| {
+            (i64::from(glyph_runs[i].1.line_index) + 1) * sz_emu
+                + glyph_runs[i].1.line_top_offset_emu
+        };
         assert_eq!(
-            glyph_runs[2].1.line_top_offset_emu, glyph_runs[0].1.line_top_offset_emu,
-            "paragraph 1's own first line must not inherit paragraph 0's own \
-             a:lnSpc per-line delta -- with no spcBef/spcAft authored on \
-             either paragraph, it must land at exactly the same offset as \
-             paragraph 0's own first line, not one (or more) extra a:lnSpc \
-             deltas further down: {glyph_runs:?}"
+            baseline(1) - baseline(0),
+            3000 * 127,
+            "paragraph 0's own two wrapped lines advance by its own \
+             authored 30pt a:lnSpc: {glyph_runs:?}"
+        );
+        assert_eq!(
+            baseline(2) - baseline(1),
+            default_line_pitch_emu(sz_centipt),
+            "paragraph 1's own first line must not inherit paragraph 0's \
+             own authored 30pt a:lnSpc -- with nothing authored on \
+             paragraph 1 itself, it advances by exactly its own default \
+             pitch (1.2em of its own size), not the prior paragraph's \
+             wider authored advance: {glyph_runs:?}"
         );
     }
 
-    /// `a:bodyPr/a:normAutofit/@lnSpcReduction`'s own effect on the flat
-    /// one-em-per-line default -- the real gap `Test_Examples/pptx/
+    /// `a:bodyPr/a:normAutofit/@lnSpcReduction`'s own effect on the
+    /// default line pitch -- the real gap `Test_Examples/pptx/
     /// poi_pptx2svg.pptx` slide1's "Content Placeholder 4" authors
     /// (`fontScale="85000" lnSpcReduction="10000"` on the same
     /// `a:normAutofit` element): a paragraph with no `a:lnSpc` of its own
     /// still tightens under a shape-level `lnSpcReduction`, since ECMA
-    /// reduces whatever effective line height already applies -- the flat
-    /// default when nothing else overrides it -- not only an explicit
-    /// `a:lnSpc`.
+    /// reduces whatever effective line height already applies -- the
+    /// default pitch when nothing else overrides it -- not only an
+    /// explicit `a:lnSpc`.
     #[test]
-    fn build_glyph_runs_tightens_the_flat_per_line_default_by_an_authored_normautofit_ln_spc_reduction(
+    fn build_glyph_runs_tightens_the_default_line_pitch_by_an_authored_normautofit_ln_spc_reduction(
     ) {
         let shape_id = ObjectId::from_key("lnspcreduction_flat#1");
         let sz_centipt = 1600;
@@ -5080,6 +5269,7 @@ mod build_glyph_runs_wrapping_tests {
             line_spacing: None,
             space_before: None,
             space_after: None,
+            empty_line_sz_centipt: None,
             ln_spc_reduction_pct1000: Some(10_000), // 10%, the real fixture's own value
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &spacing, &[], &scene);
@@ -5089,15 +5279,18 @@ mod build_glyph_runs_wrapping_tests {
             2,
             "must wrap into exactly two lines: {glyph_runs:?}"
         );
-        let sz_emu = i64::from(sz_centipt) * 127;
-        let expected_extra_per_line_emu = -(sz_emu / 10); // -10% of one flat line
-        let delta = glyph_runs[1].1.line_top_offset_emu - glyph_runs[0].1.line_top_offset_emu;
+        // 90% of the default 1.2em pitch = 1.08em between baselines.
+        let expected_advance_emu = round_emu(
+            i128::from(default_line_pitch_emu(sz_centipt)) * 90_000,
+            100_000,
+        );
+        let advance = baseline_emu(&glyph_runs[1].1) - baseline_emu(&glyph_runs[0].1);
         assert_eq!(
-            delta, expected_extra_per_line_emu,
+            advance, expected_advance_emu,
             "a shape-level lnSpcReduction=10% with no a:lnSpc of its own \
-             must tighten the second wrapped line by exactly 10% of one \
-             flat line's own height, negative (lines sitting closer, not \
-             further apart): {glyph_runs:?}"
+             must tighten the default 1.2em pitch to exactly 90% of \
+             itself (1.08em between the two wrapped lines' baselines), \
+             not leave the un-reduced default: {glyph_runs:?}"
         );
     }
 
@@ -5132,6 +5325,7 @@ mod build_glyph_runs_wrapping_tests {
             line_spacing: Some(xenon_model::tree::PctOrPts::Pct(150_000)), // 150%
             space_before: None,
             space_after: None,
+            empty_line_sz_centipt: None,
             ln_spc_reduction_pct1000: Some(10_000), // 10%
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &spacing, &[], &scene);
@@ -5149,6 +5343,108 @@ mod build_glyph_runs_wrapping_tests {
             "lnSpcReduction=10% must reduce an explicit a:lnSpc=150% down \
              to 135% of one flat line (90% of the 150% base), not leave \
              the un-reduced 150%/+50%-delta untouched: {glyph_runs:?}"
+        );
+    }
+
+    /// The dominant defect behind `Test_Examples/pptx/poi_aascu.org_
+    /// workarea_downloadasset.aspx_id=5864.pptx` slide1's "Ronald F.
+    /// Ferguson" block painting ON TOP of its own shape's larger-type
+    /// title lines: with heterogeneous per-paragraph sizes and nothing
+    /// else authored, the raster's `(line_index + 1) * own-em` stacking
+    /// multiplies a later, smaller line's own em by its index, which can
+    /// place its baseline ABOVE an earlier, larger line's (a 24pt line at
+    /// line_index 3 computes 4 x 24 = 96pt below text-top, above a 34pt
+    /// line 2's own 3 x 34 = 102pt). Every later line must instead sit
+    /// strictly below its predecessor.
+    #[test]
+    fn build_glyph_runs_keeps_a_smaller_later_paragraphs_baseline_strictly_below_a_larger_earlier_ones(
+    ) {
+        let shape_id = ObjectId::from_key("hetero_stack#1");
+        // The real fixture's own five emitted paragraph sizes:
+        // 40/34/34pt italic title lines, then 24pt and 20pt name lines.
+        let sizes = [4000, 3400, 3400, 2400, 2000];
+        let runs: Vec<ResolvedTextRun> = sizes
+            .iter()
+            .enumerate()
+            .map(|(pi, &sz)| run_with_text(shape_id, u32::try_from(pi).unwrap(), 0, "Line", sz))
+            .collect();
+        let scene = scene_with_shape_width(shape_id, 9_144_000);
+        let glyph_runs = build_glyph_runs(runs, &[], &[], &[], &[], &[], &scene);
+
+        assert_eq!(glyph_runs.len(), 5, "five single-line paragraphs: {glyph_runs:?}");
+        let baselines: Vec<i64> = glyph_runs.iter().map(|(_, g)| baseline_emu(g)).collect();
+        for pair in baselines.windows(2) {
+            assert!(
+                pair[1] > pair[0],
+                "every later line's baseline must sit strictly below its \
+                 predecessor's -- a smaller later paragraph must never \
+                 index-multiply itself back UP into earlier, larger lines: \
+                 {baselines:?}"
+            );
+        }
+    }
+
+    /// The full vertical structure of `Test_Examples/pptx/poi_aascu.org_
+    /// workarea_downloadasset.aspx_id=5864.pptx` slide1's "TextBox 7"
+    /// (shape id=8), the fixture that motivated the running-baseline
+    /// model: paragraphs sized 40/34/34/(run-less 28)/24/20pt with no
+    /// `a:lnSpc`/`a:spcBef`/`a:spcAft` authored anywhere. Each emitted
+    /// line advances by the default 1.2em pitch of its own size, and the
+    /// skipped run-less spacer paragraph contributes one full blank-line
+    /// advance of its own `a:endParaRPr@sz` -- the real PowerPoint export
+    /// steps its baselines 54-55px / 44.8px / 38.4px for the 34/28/24pt
+    /// cases, all 1.2 x the line's own em within +-2px.
+    #[test]
+    fn build_glyph_runs_advances_by_each_lines_own_default_pitch_and_keeps_a_skipped_run_less_paragraphs_blank_line_advance(
+    ) {
+        let shape_id = ObjectId::from_key("aascu_textbox7#1");
+        // (paragraph_index, sz_centipt): paragraph 3 is the run-less
+        // 28pt spacer -- present in the document, absent from the
+        // resolved runs (`ResolvedTextRun::paragraph_index`'s own doc
+        // comment documents that deliberate skip).
+        let paras: [(u32, i32); 5] = [(0, 4000), (1, 3400), (2, 3400), (4, 2400), (5, 2000)];
+        let runs: Vec<ResolvedTextRun> = paras
+            .iter()
+            .map(|&(pi, sz)| run_with_text(shape_id, pi, 0, "Line", sz))
+            .collect();
+        let scene = scene_with_shape_width(shape_id, 9_144_000);
+        let spacing: Vec<ResolvedParagraphSpacing> = (0u32..=5)
+            .map(|paragraph_index| ResolvedParagraphSpacing {
+                shape_id,
+                paragraph_index,
+                line_spacing: None,
+                space_before: None,
+                space_after: None,
+                // The spacer's own `a:endParaRPr sz="2800"`; every
+                // run-bearing paragraph resolves None here
+                // (`ResolvedParagraphSpacing::empty_line_sz_centipt`).
+                empty_line_sz_centipt: (paragraph_index == 3).then_some(2800),
+                ln_spc_reduction_pct1000: None,
+            })
+            .collect();
+        let glyph_runs = build_glyph_runs(runs, &[], &[], &[], &spacing, &[], &scene);
+
+        assert_eq!(glyph_runs.len(), 5, "five emitted lines: {glyph_runs:?}");
+        let baselines: Vec<i64> = glyph_runs.iter().map(|(_, g)| baseline_emu(g)).collect();
+        let steps: Vec<i64> = baselines.windows(2).map(|w| w[1] - w[0]).collect();
+        assert_eq!(
+            steps,
+            vec![
+                // Title lines 1 and 2: each advances by the default
+                // pitch of its own 34pt size.
+                default_line_pitch_emu(3400),
+                default_line_pitch_emu(3400),
+                // The Ferguson line: its own 24pt default pitch PLUS the
+                // skipped 28pt spacer paragraph's full blank-line
+                // advance -- the blank line must not vanish.
+                default_line_pitch_emu(2800) + default_line_pitch_emu(2400),
+                // The Harvard line: its own 20pt default pitch.
+                default_line_pitch_emu(2000),
+            ],
+            "the five emitted lines' baseline-to-baseline advances must \
+             be each line's own default 1.2em pitch, with the run-less \
+             spacer paragraph's own full blank-line advance folded in \
+             before the 24pt line: {baselines:?}"
         );
     }
 

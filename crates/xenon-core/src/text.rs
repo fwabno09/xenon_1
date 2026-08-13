@@ -870,13 +870,16 @@ pub struct ResolvedParagraphSpacing {
     /// Same "real document index, every paragraph gets an entry" posture
     /// as [`ResolvedParagraphAlign::paragraph_index`].
     pub paragraph_index: u32,
-    /// `a:lnSpc`'s own resolved value — governs the spacing *between this
-    /// paragraph's own wrapped lines*, distinct from
-    /// [`Self::space_before`]/[`Self::space_after`] (spacing *between*
-    /// paragraphs). `None` when authored nowhere, meaning today's
-    /// existing flat one-em-per-line default applies unchanged (ECMA's
-    /// own single-line-spacing default is 100%, i.e. no scaling — never
-    /// fabricated, same absence posture as every other field here).
+    /// `a:lnSpc`'s own resolved value — governs this paragraph's own
+    /// baseline-to-baseline line advance (its first line's included, when
+    /// the paragraph is not the shape's own first — see
+    /// [`crate::render::build_glyph_runs`]'s vertical-origin pass),
+    /// distinct from [`Self::space_before`]/[`Self::space_after`]
+    /// (spacing *between* paragraphs). `None` when authored nowhere,
+    /// meaning the engine's measured default pitch applies
+    /// ([`default_line_pitch_emu`], 1.2em of each line's own size — never
+    /// fabricated into this field itself, same absence posture as every
+    /// other field here).
     pub line_spacing: Option<PctOrPts>,
     /// `a:spcBef`'s own resolved value, `None` when authored nowhere
     /// (never fabricated — a genuinely absent `a:spcBef` contributes no
@@ -885,6 +888,33 @@ pub struct ResolvedParagraphSpacing {
     /// `a:spcAft`'s own resolved value, same absence posture as
     /// [`Self::space_before`].
     pub space_after: Option<PctOrPts>,
+    /// The effective text size, in centipoints, of a **run-less**
+    /// paragraph -- `Some` exactly when this paragraph has no runs at all
+    /// (`None` for every paragraph that has even one run, including an
+    /// empty-text `a:br` run). A run-less paragraph contributes no
+    /// [`ResolvedTextRun`] (that type's own `paragraph_index` doc comment
+    /// states the deliberate skip), yet real PowerPoint still gives it a
+    /// full blank line's worth of vertical advance, sized by its own
+    /// `a:endParaRPr@sz` -- measured on `Test_Examples/pptx/
+    /// poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slide1's
+    /// "TextBox 7", whose run-less spacer paragraph (`a:endParaRPr
+    /// sz="2800"`) occupies a real ~1.2 x 28pt step in the PowerPoint
+    /// export between the italic title block and the "Ronald F. Ferguson"
+    /// line; dropping it entirely was one of three compounding defects
+    /// that painted that name block ~128px too high. Resolved from the
+    /// paragraph's own bag-preserved `a:endParaRPr@sz` (`a:endParaRPr` is
+    /// not in the typed P0 subset -- [`xenon_model::tree::Paragraph`]'s
+    /// own doc comment), falling back to the same title-aware terminal
+    /// engine default a real run with no `a:rPr@sz` would get
+    /// ([`TITLE_PLACEHOLDER_DEFAULT_SZ_CENTIPT`]/[`DEFAULT_SZ_CENTIPT`]),
+    /// with the shape's own cached `a:normAutofit/@fontScale` applied on
+    /// top exactly as [`resolve_slide_text_runs`] applies it to real runs.
+    /// The one tier of the run-size chain **not** consulted here is the
+    /// placeholder-matched master `p:txStyles` entry (FIX-PLAN-001 §3.3's
+    /// middle tier) -- this resolver has no master tree in hand, the same
+    /// direct-authoring-only posture its `line_spacing`/`space_before`/
+    /// `space_after` siblings already document.
+    pub empty_line_sz_centipt: Option<i32>,
     /// The owning shape's own cached `a:bodyPr/a:normAutofit/
     /// @lnSpcReduction` (Pct1000), when present -- unlike
     /// [`Self::line_spacing`]/`space_before`/`space_after` (each authored
@@ -935,9 +965,22 @@ fn resolve_shape_paragraph_spacing(shape: &Shape) -> Vec<ResolvedParagraphSpacin
     // Shape-level, resolved once and broadcast onto every paragraph entry
     // below -- see `ResolvedParagraphSpacing::ln_spc_reduction_pct1000`'s
     // own doc comment for why this one value is duplicated per-paragraph
-    // rather than threaded as a separate shape-keyed slice.
-    let ln_spc_reduction_pct1000 =
-        shape_normal_autofit_pct1000(body.body_pr.as_deref()).map(|(_, reduction)| reduction);
+    // rather than threaded as a separate shape-keyed slice. The
+    // `fontScale` half feeds `empty_line_sz_centipt` only (a run-less
+    // paragraph's own stand-in for the per-run scaling
+    // `resolve_shape_text_runs` applies to real runs).
+    let autofit = shape_normal_autofit_pct1000(body.body_pr.as_deref());
+    let ln_spc_reduction_pct1000 = autofit.map(|(_, reduction)| reduction);
+    let font_scale_pct1000 = autofit.map(|(font_scale, _)| font_scale);
+    // Same title-aware terminal default a real run with no size authored
+    // anywhere resolves to -- see `ResolvedParagraphSpacing::
+    // empty_line_sz_centipt`'s own doc comment for the exact chain (and
+    // the one master-`p:txStyles` tier deliberately not consulted here).
+    let default_sz_centipt = if is_title_placeholder(shape) {
+        TITLE_PLACEHOLDER_DEFAULT_SZ_CENTIPT
+    } else {
+        DEFAULT_SZ_CENTIPT
+    };
     body.paragraphs
         .iter()
         .enumerate()
@@ -958,16 +1001,77 @@ fn resolve_shape_paragraph_spacing(shape: &Shape) -> Vec<ResolvedParagraphSpacin
                 .as_ref()
                 .and_then(|p| p.space_after)
                 .map(|s| s.value);
+            let empty_line_sz_centipt = para.runs.is_empty().then(|| {
+                let sz = end_para_rpr_sz_centipt(&para.unknown).unwrap_or(default_sz_centipt);
+                // The identical fontScale application (and identical
+                // REL-REQ-5 overflow degradation) `resolve_paragraph_
+                // text_runs` performs on a real run's own size.
+                match font_scale_pct1000 {
+                    Some(scale) => i32::try_from(round_emu(
+                        i128::from(sz) * i128::from(scale),
+                        100_000,
+                    ))
+                    .unwrap_or(sz),
+                    None => sz,
+                }
+            });
             Some(ResolvedParagraphSpacing {
                 shape_id: shape.id,
                 paragraph_index,
                 line_spacing,
                 space_before,
                 space_after,
+                empty_line_sz_centipt,
                 ln_spc_reduction_pct1000,
             })
         })
         .collect()
+}
+
+/// A run-less paragraph's own `a:endParaRPr@sz` (centipoints), read from
+/// the paragraph's [`UnknownBag`]-preserved source bytes -- `a:endParaRPr`
+/// is deliberately not in the typed P0 subset ([`xenon_model::tree::
+/// Paragraph`]'s own doc comment), so this is a bag scan, the same
+/// established pattern [`crate::theme::lst_style_level_solid_fill`]
+/// already uses for `a:lstStyle` (and the same tiny prefix/attr helpers,
+/// duplicated per module by that precedent rather than shared across a
+/// crate-internal boundary for two small functions). `None` for no
+/// `a:endParaRPr` entry at all, no `@sz` on it, or an unparseable value
+/// -- every one of those is "nothing authored here", never zero.
+fn end_para_rpr_sz_centipt(bag: &UnknownBag) -> Option<i32> {
+    let bytes = bag
+        .entries()
+        .iter()
+        .find(|e| bag_element_local_name(&e.bytes) == Some(b"endParaRPr".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    let text = std::str::from_utf8(bytes).ok()?;
+    extract_own_attr(text, 0, "sz")?.parse().ok()
+}
+
+/// The local (namespace-prefix-stripped) element name a bag entry's own
+/// source bytes open with -- same helper as `crate::theme::
+/// element_local_name` (named with a `bag_` prefix here only to avoid
+/// colliding with this module's own [`local_tag`], which it reuses).
+fn bag_element_local_name(bytes: &[u8]) -> Option<&[u8]> {
+    let rest = bytes.strip_prefix(b"<")?;
+    let end = rest.iter().position(|&b| {
+        b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == b'/' || b == b'>'
+    })?;
+    Some(local_tag(&rest[..end]))
+}
+
+/// The value of `attr` on the *opening* tag starting at `tag_start` (`0`
+/// = the whole span starts with the tag, as [`end_para_rpr_sz_centipt`]
+/// calls it -- a bag entry's bytes always open with the element itself).
+/// Same helper as `crate::theme::extract_own_attr`.
+fn extract_own_attr(text: &str, tag_start: usize, attr: &str) -> Option<String> {
+    let attrs_end = text[tag_start..].find(['>', '/'])? + tag_start;
+    let tag_text = &text[tag_start..attrs_end];
+    let needle = format!("{attr}=\"");
+    let attr_start = tag_text.find(&needle)? + needle.len();
+    let rest = &tag_text[attr_start..];
+    let attr_end = rest.find('"')?;
+    Some(rest[..attr_end].to_string())
 }
 
 /// One paragraph's own resolved `a:pPr` bullet triple —
@@ -1088,10 +1192,10 @@ fn resolve_shape_paragraph_bullets(shape: &Shape) -> Vec<ResolvedParagraphBullet
 /// identical `Pct`/`Pts` shape and semantics as `a:spcBef`/`a:spcAft`'s:
 /// `crate::render::build_glyph_runs`'s `para_gaps` accumulation treats
 /// this function's return as an inter-paragraph *gap* (`a:spcBef`/
-/// `a:spcAft`); that same function's own per-line stacking instead
-/// treats it as an *absolute single-line height* (`a:lnSpc`) and
-/// subtracts the paragraph's own flat default (`reference_sz_centipt *
-/// 127`) to get the extra-per-line delta — this function itself has no
+/// `a:spcAft`); that same function's own per-line pitch instead treats
+/// it as an *absolute single-line baseline-to-baseline advance*
+/// (`a:lnSpc`), overriding the unauthored-case default
+/// ([`default_line_pitch_emu`]) outright — this function itself has no
 /// opinion on which; it only ever converts the raw spec to EMU.
 #[must_use]
 pub fn spacing_to_emu(spec: PctOrPts, reference_sz_centipt: i32) -> i64 {
@@ -1103,6 +1207,35 @@ pub fn spacing_to_emu(spec: PctOrPts, reference_sz_centipt: i32) -> i64 {
         }
     };
     emu.max(0)
+}
+
+/// The engine's default single-line baseline-to-baseline advance
+/// ("pitch"), in EMU, for a line whose paragraph authors no `a:lnSpc`
+/// anywhere: **1.2em of the line's own size** (`sz_centipt * 127 * 6/5`,
+/// [`round_emu`]-rounded for a non-multiple-of-5 size).
+///
+/// 1.2 is a measured value, not ECMA prose: a real PowerPoint PNG export
+/// of `Test_Examples/pptx/poi_aascu.org_workarea_downloadasset.aspx_
+/// id=5864.pptx` slide1 (a Times New Roman text box authoring no
+/// `a:lnSpc`/`a:spcBef`/`a:spcAft` at any level) steps its baselines by
+/// 54-55px for 34pt lines, 44.8px for its 28pt blank spacer, and 38.4px
+/// for its 24pt line — all 1.2 x the line's own em within +-2px, where
+/// the previous flat 1.0em-per-line model measurably undershot every
+/// step (its compounding error placed that fixture's fifth paragraph
+/// ~128px too high). The font-metric alternative (Times New Roman's
+/// `hhea` ascent+descent+lineGap = 1.15em) measurably undershoots the
+/// same export, so the flat measured ratio is kept — deliberately **not**
+/// per-font — until a fixture demonstrates a font-dependent pitch.
+///
+/// Callers that have a resolved [`TextInsets`] in hand additionally scale
+/// this by [`TextInsets::line_spacing_pct1000`] (PowerPoint's own
+/// built-in 85% title line spacing — that field's own doc comment) —
+/// deliberately not folded in here so this stays a pure size-to-pitch
+/// conversion, usable where no insets exist.
+#[must_use]
+pub fn default_line_pitch_emu(sz_centipt: i32) -> i64 {
+    let sz_emu = i64::from(sz_centipt) * 127;
+    round_emu(i128::from(sz_emu) * 6, 5)
 }
 
 /// [`ColorValue`]'s base-color match, shared by [`resolve_run_color`] and
@@ -2329,6 +2462,169 @@ mod tests {
                  unset, got {s:?}"
             );
         }
+    }
+
+    /// A run-less paragraph whose own bag carries the exact
+    /// `<a:endParaRPr ... sz="..."/>` source bytes the P0 lift preserves
+    /// there ([`xenon_model::tree::Paragraph`]'s own doc comment) — the
+    /// real spacer-paragraph shape `Test_Examples/pptx/poi_aascu.org_
+    /// workarea_downloadasset.aspx_id=5864.pptx` slide1's "TextBox 7"
+    /// authors (`sz="2800"`, this test's own bytes are a faithful
+    /// abbreviation of that fixture's own paragraph 3).
+    fn para_run_less_with_bag_bytes(bytes: &[u8]) -> Paragraph {
+        let mut bag = UnknownBag::new();
+        bag.push(Anchor::AtStart, bytes.to_vec());
+        Paragraph {
+            props: None,
+            runs: vec![],
+            unknown_attrs: vec![],
+            unknown: bag,
+            at: at(),
+        }
+    }
+
+    #[test]
+    fn resolve_slide_paragraph_spacing_reads_a_run_less_paragraphs_end_para_rpr_sz_and_leaves_run_bearing_paragraphs_none(
+    ) {
+        let body = text_body(vec![
+            para_with_runs(vec![run_with("Real text", None)]),
+            para_run_less_with_bag_bytes(
+                br#"<a:endParaRPr lang="en-US" sz="2800" b="1" dirty="0" smtClean="0"><a:solidFill><a:prstClr val="black"/></a:solidFill><a:latin typeface="Times New Roman" pitchFamily="18" charset="0"/></a:endParaRPr>"#,
+            ),
+            para_with_runs(vec![run_with("More text", None)]),
+        ]);
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body("a#1", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let spacing = resolve_slide_paragraph_spacing(&tree);
+        assert_eq!(spacing.len(), 3, "one entry per paragraph: {spacing:?}");
+        assert_eq!(
+            spacing[0].empty_line_sz_centipt, None,
+            "a paragraph with a real run must resolve None -- its size \
+             lives on its own runs, not here: {spacing:?}"
+        );
+        assert_eq!(
+            spacing[1].empty_line_sz_centipt,
+            Some(2800),
+            "the run-less paragraph's own a:endParaRPr@sz must resolve \
+             verbatim from its bag-preserved bytes: {spacing:?}"
+        );
+        assert_eq!(spacing[2].empty_line_sz_centipt, None);
+    }
+
+    /// The two fallback tiers past a bag-authored `@sz`: no `@sz` on the
+    /// `a:endParaRPr` (or no `a:endParaRPr` entry at all) degrades to the
+    /// same terminal engine default a real run with no size authored
+    /// anywhere gets — [`DEFAULT_SZ_CENTIPT`] for a plain shape,
+    /// [`TITLE_PLACEHOLDER_DEFAULT_SZ_CENTIPT`] for a title placeholder —
+    /// never `Some(0)`, never `None` (the paragraph really exists and
+    /// really occupies a line in PowerPoint's own render).
+    #[test]
+    fn resolve_slide_paragraph_spacing_falls_back_to_the_title_aware_default_for_a_run_less_paragraph_without_sz(
+    ) {
+        let plain_body = text_body(vec![para_run_less_with_bag_bytes(
+            br#"<a:endParaRPr lang="en-US" dirty="0"/>"#,
+        )]);
+        let no_end_para_rpr_body = text_body(vec![Paragraph {
+            props: None,
+            runs: vec![],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        }]);
+        let title_body = text_body(vec![para_run_less_with_bag_bytes(
+            br#"<a:endParaRPr lang="en-US"/>"#,
+        )]);
+        let tree = ShapeTree {
+            shapes: vec![
+                shape_with_body("a#1", Some(plain_body)),
+                shape_with_body("a#2", Some(no_end_para_rpr_body)),
+                shape_with_body_and_ph_type("a#3", "title", Some(title_body)),
+            ],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let spacing = resolve_slide_paragraph_spacing(&tree);
+        assert_eq!(spacing.len(), 3);
+        assert_eq!(spacing[0].empty_line_sz_centipt, Some(DEFAULT_SZ_CENTIPT));
+        assert_eq!(
+            spacing[1].empty_line_sz_centipt,
+            Some(DEFAULT_SZ_CENTIPT),
+            "a run-less paragraph with no a:endParaRPr at all still \
+             occupies a line -- terminal default, never None: {spacing:?}"
+        );
+        assert_eq!(
+            spacing[2].empty_line_sz_centipt,
+            Some(TITLE_PLACEHOLDER_DEFAULT_SZ_CENTIPT),
+            "a title placeholder's run-less paragraph must fall back to \
+             the same 44pt title default a real title run would: {spacing:?}"
+        );
+    }
+
+    /// The `fontScale` half of `a:normAutofit` applies to a run-less
+    /// paragraph's own resolved size exactly as it applies to a real
+    /// run's ([`resolve_slide_text_runs`]'s own scaling) — the blank
+    /// line a spacer paragraph occupies shrinks with the rest of the
+    /// shape's text when PowerPoint bakes a shrink factor back in.
+    #[test]
+    fn resolve_slide_paragraph_spacing_scales_a_run_less_paragraphs_size_by_the_shapes_own_normautofit_font_scale(
+    ) {
+        let body_pr = body_pr_with_autofit(Some(autofit(AutofitKind::Normal {
+            font_scale_pct1000: 50_000,
+            ln_spc_reduction_pct1000: 0,
+        })));
+        let body = text_body_with_body_pr(
+            vec![para_run_less_with_bag_bytes(
+                br#"<a:endParaRPr lang="en-US" sz="2800"/>"#,
+            )],
+            Some(body_pr),
+        );
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body("a#1", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let spacing = resolve_slide_paragraph_spacing(&tree);
+        assert_eq!(spacing.len(), 1);
+        assert_eq!(
+            spacing[0].empty_line_sz_centipt,
+            Some(1400),
+            "2800 * 50% fontScale = 1400, the identical scaling a real \
+             run's own sz_centipt receives: {spacing:?}"
+        );
+    }
+
+    /// [`default_line_pitch_emu`]'s own arithmetic: exactly 1.2em of the
+    /// line's own size (the measured PowerPoint-export ratio its doc
+    /// comment cites), never the flat 1.0em the pre-this-change model
+    /// stacked lines at.
+    #[test]
+    fn default_line_pitch_emu_is_exactly_six_fifths_of_one_em() {
+        // (size centipt, 1.2 x size x 127 EMU) -- the fixture's own five
+        // authored sizes.
+        for (sz, expected) in [
+            (4000, 609_600),
+            (3400, 518_160),
+            (2800, 426_720),
+            (2400, 365_760),
+            (2000, 304_800),
+        ] {
+            assert_eq!(
+                default_line_pitch_emu(sz),
+                expected,
+                "pitch(sz={sz}) must be exactly 1.2em"
+            );
+        }
+        assert_eq!(
+            default_line_pitch_emu(1800),
+            274_320,
+            "the terminal 18pt default: 1800 * 127 * 6/5"
+        );
     }
 
     #[test]
