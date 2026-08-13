@@ -65,10 +65,15 @@
 //!   absent from all three built-in styles this project has measured, and
 //!   it would need a fourteenth synthetic shape under the table rather
 //!   than a per-cell property.
-//! - `a:fillRef`/`a:lnRef`/`a:effectRef` inside a part (the *themeable*
-//!   variants of fill/line): only the direct `a:fill`/`a:ln` forms
-//!   resolve. A part using the ref form contributes nothing rather than a
-//!   guessed colour.
+//! - `a:effectRef` inside a part, and the full `a:fmtScheme` indirection
+//!   behind `a:fillRef`/`a:lnRef`. Those two *do* now contribute their own
+//!   reference colour (and, for a line, [`HAIRLINE_EMU`]) via
+//!   [`style_matrix_ref_color`] — which is what `idx="1"`, the value every
+//!   built-in table style uses, actually resolves to — but the
+//!   `a:fillStyleLst`/`a:lnStyleLst` slot itself is not read, so a slot
+//!   holding a gradient or a patterned line degrades to that flat colour.
+//!   Resolving only *half* of a part was measurably worse than resolving
+//!   none of it: see [`style_matrix_ref_color`]'s own note.
 //! - `a:tcTxStyle/a:font`/`a:fontRef` — the style's typeface. Cell text
 //!   still resolves this engine's bundled family
 //!   ([`crate::fonts::FontFamily::Carlito`]), the same terminal fallback
@@ -642,12 +647,20 @@ fn read_part_style(
     };
     if let Some(fill) = first_child_named(tree, tc, b"fill") {
         out.fill = read_fill_choice(tree, fill, clr_map, scheme);
+    } else if let Some(fill_ref) = first_child_named(tree, tc, b"fillRef") {
+        out.fill = style_matrix_ref_color(tree, fill_ref, clr_map, scheme).map(Some);
     }
     if let Some(bdr) = first_child_named(tree, tc, b"tcBdr") {
         let side = |local: &[u8]| -> Option<Option<CellBorder>> {
             let slot = first_child_named(tree, bdr, local)?;
-            let ln = first_child_named(tree, slot, b"ln")?;
-            Some(read_line(tree, ln, clr_map, scheme))
+            if let Some(ln) = first_child_named(tree, slot, b"ln") {
+                return Some(read_line(tree, ln, clr_map, scheme));
+            }
+            let ln_ref = first_child_named(tree, slot, b"lnRef")?;
+            Some(
+                style_matrix_ref_color(tree, ln_ref, clr_map, scheme)
+                    .map(|color| CellBorder { color, width_emu: HAIRLINE_EMU }),
+            )
         };
         out.left = side(b"left");
         out.right = side(b"right");
@@ -657,6 +670,49 @@ fn read_part_style(
         out.inside_v = side(b"insideV");
     }
     out
+}
+
+/// The colour an `a:fillRef`/`a:lnRef` *style-matrix reference* contributes.
+///
+/// Round-3 holdout finding: leaving these unresolved is not a neutral gap.
+/// `Light Style 2 - Accent 1` (and every other built-in style in the
+/// `lnRef`/`fillRef` family) authors its `firstRow` as a matched **pair** —
+/// `a:tcTxStyle` = `schemeClr bg1` (white) *and* `a:fillRef idx="1"` =
+/// `schemeClr accent1` (the blue behind it). Resolving only the first half
+/// renders the header's text white on white, i.e. invisible: measured on
+/// `Test_Examples/pptx/poi_table-with-theme.pptx` slide 1, the table's ink
+/// collapsed from 4,208 px to 1,098 px when the style subsystem landed —
+/// every border gone and the `Abc` run gone, with only an explicitly
+/// `srgbClr`-coloured `def` run surviving. Contributing nothing is only the
+/// honest degrade when it is applied to the *whole* part.
+///
+/// **Scope, honestly.** This resolves the reference's own colour child and
+/// the `@idx` *slot-zero* rule, not the full `a:fmtScheme` indirection
+/// (`a:fillStyleLst`/`a:lnStyleLst`) that [`crate::theme`] already
+/// implements for a shape's `p:style`. For `idx="1"` — the value every
+/// built-in table style uses — the matrix slot is a plain `a:solidFill` of
+/// exactly this colour, so the two agree; for a slot holding a gradient or
+/// a patterned line they would not, and this returns the flat colour.
+/// Wiring [`crate::theme`]'s own resolver in is the complete fix and is
+/// deliberately left to a change that can be validated against a
+/// gradient-slot fixture.
+///
+/// `@idx="0"` is the style matrix's own "no fill / no line" slot (the same
+/// reading [`crate::theme::shape_style_fill_ref`] already commits to for
+/// shapes), so it resolves `None` rather than a fabricated colour.
+fn style_matrix_ref_color(
+    tree: &RawTree,
+    node: usize,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedColor> {
+    let idx = attr_str(tree, node, b"idx")
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    if idx == 0 {
+        return None;
+    }
+    direct_color_child(tree, node, clr_map, scheme)
 }
 
 /// One `a:ln` inside an `a:tcBdr` slot: `None` for an explicit `a:noFill`
@@ -872,6 +928,68 @@ mod tests {
 
     fn rgb(r: u8, g: u8, b: u8) -> ResolvedColor {
         ResolvedColor { r, g, b, a: 255 }
+    }
+
+    /// A byte-for-byte excerpt of `Test_Examples/pptx/
+    /// poi_table-with-theme.pptx`'s own `ppt/tableStyles.xml` — the
+    /// built-in "Light Style 2 - Accent 1", whose every border and whose
+    /// header fill are `a:lnRef`/`a:fillRef` *style-matrix references*
+    /// rather than direct `a:ln`/`a:fill` children. Trimmed to the two
+    /// parts the regression below actually asserts on.
+    const LIGHT_2_ACCENT_1: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:tblStyleLst xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" def="{69012ECD-51FC-41F1-AA8D-1B2483CD663E}"><a:tblStyle styleId="{69012ECD-51FC-41F1-AA8D-1B2483CD663E}" styleName="Light Style 2 - Accent 1"><a:wholeTbl><a:tcTxStyle><a:fontRef idx="minor"><a:scrgbClr r="0" g="0" b="0"/></a:fontRef><a:schemeClr val="tx1"/></a:tcTxStyle><a:tcStyle><a:tcBdr><a:left><a:lnRef idx="1"><a:schemeClr val="accent1"/></a:lnRef></a:left><a:right><a:lnRef idx="1"><a:schemeClr val="accent1"/></a:lnRef></a:right><a:top><a:lnRef idx="1"><a:schemeClr val="accent1"/></a:lnRef></a:top><a:bottom><a:lnRef idx="1"><a:schemeClr val="accent1"/></a:lnRef></a:bottom><a:insideH><a:ln><a:noFill/></a:ln></a:insideH><a:insideV><a:ln><a:noFill/></a:ln></a:insideV></a:tcBdr><a:fill><a:noFill/></a:fill></a:tcStyle></a:wholeTbl><a:firstRow><a:tcTxStyle b="on"><a:fontRef idx="minor"><a:scrgbClr r="0" g="0" b="0"/></a:fontRef><a:schemeClr val="bg1"/></a:tcTxStyle><a:tcStyle><a:tcBdr/><a:fillRef idx="1"><a:schemeClr val="accent1"/></a:fillRef></a:tcStyle></a:firstRow></a:tblStyle></a:tblStyleLst>"#;
+
+    /// Round-3 holdout regression, and the reason
+    /// [`style_matrix_ref_color`] exists: this style authors its header as
+    /// a **pair** — white `a:tcTxStyle` text over an `a:fillRef` accent
+    /// fill. Resolving the text colour while dropping the ref-form fill
+    /// painted white on white (the header's `Abc` run vanished, and with
+    /// every `a:lnRef` border dropped the whole grid went with it):
+    /// measured on `poi_table-with-theme.pptx` slide 1 as 36,528 differing
+    /// px vs real PowerPoint, against 3,414 once both halves resolve.
+    ///
+    /// Asserting the *fill and the text colour together* is the point — a
+    /// future change that satisfies one by dropping the other is exactly
+    /// the defect this pins.
+    #[test]
+    fn a_parts_ref_form_fill_and_border_resolve_alongside_its_text_color() {
+        let scheme = office_scheme();
+        let tree =
+            RawTree::parse(LIGHT_2_ACCENT_1.as_bytes(), &XmlLimits::default()).expect("parses");
+        let list = read_table_style_list(&tree, &office_clr_map(), &scheme).expect("reads");
+        let style = list
+            .style("{69012ECD-51FC-41F1-AA8D-1B2483CD663E}")
+            .expect("the fixture's own style id");
+        let cell = style.cell_style(&pos_4x3(0, 1));
+
+        // accent1 in this scheme is 156082.
+        assert_eq!(
+            cell.fill,
+            Some(Some(rgb(0x15, 0x60, 0x82))),
+            "a:fillRef idx=1 must contribute the header's accent fill"
+        );
+        assert_eq!(
+            cell.text_color,
+            Some(rgb(0xFF, 0xFF, 0xFF)),
+            "…and the white a:tcTxStyle colour it was authored against"
+        );
+        // Row 0 of 4: the cell's top edge is the table's own top boundary
+        // (`a:top`, a ref-form line), its bottom edge an inside rule
+        // (`a:insideH`, an explicit `a:noFill`).
+        let top = cell
+            .top
+            .expect("a:top is authored")
+            .expect("a:lnRef idx=1 must contribute a border");
+        assert_eq!(top.color, rgb(0x15, 0x60, 0x82));
+        assert_eq!(
+            top.width_emu, HAIRLINE_EMU,
+            "a ref-form line carries no @w of its own"
+        );
+        assert_eq!(
+            cell.bottom,
+            Some(None),
+            "an explicit a:noFill inside rule must still resolve to no border"
+        );
     }
 
     #[test]
