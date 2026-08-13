@@ -31,15 +31,33 @@
 //! pixel-verified `Test_Examples/pptx/poi_themes.pptx` slide1 bug (the
 //! "Subtitle 2" `subTitle` placeholder's own muted-gray color, authored
 //! only on its slideLayout's own matching placeholder, previously
-//! resolving to opaque black). Font **size** does not yet have this
-//! layout tier (only the master `p:txStyles` tier, [`resolve_shape_text_
-//! runs`]'s own doc comment); paragraph **alignment**
-//! ([`resolve_slide_paragraph_aligns`]) and the text-frame's own
-//! **vertical anchor** (`a:bodyPr@anchor`, not read anywhere in this
-//! crate at all) still have no placeholder-chain resolution whatsoever —
-//! see `docs/PROGRESS.md`'s own entry for this run for why those two were
-//! investigated and deliberately left for a follow-up, not folded into
-//! this same change. Line breaking/wrapping *within* a
+//! resolving to opaque black). Font **size** and paragraph **alignment**
+//! both now have the master `p:txStyles` tier ([`resolve_shape_text_
+//! runs`]'s own doc comment for size; [`resolve_slide_paragraph_aligns_
+//! with_chain`]/[`master_tx_style_algn`] for alignment, this run's own
+//! fix — a `p:titleStyle`/`p:bodyStyle`/`p:otherStyle` `@algn` was
+//! silently ignored the same way an unstyled title run's `@sz` was before
+//! FIX-PLAN-001 §3.3, closing the sibling half of the same real-file bug:
+//! `Test_Examples/pptx/python-pptx_no-core-props.pptx` slide1's `ctrTitle`
+//! placeholder, whose slide/layout both author an empty `p:spPr`/`a:pPr`,
+//! renders left-aligned instead of the master's own `<p:titleStyle>
+//! <a:lvl1pPr algn="ctr">`-authored center). Neither tier walks the
+//! *layout*'s or *master placeholder shape*'s own `a:lstStyle` first —
+//! only the master's type-keyed `p:txStyles` list, same "one real,
+//! evidenced tier at a time" scoping [`resolve_slide_text_runs_with_
+//! chain`]'s own doc comment already argues for; a placeholder whose
+//! layout/master lstStyle (not txStyles) authors its own `@algn` (e.g.
+//! this same fixture's `subTitle` placeholder, centered on its
+//! `slideLayout1.xml` — a *layout* `a:lstStyle` entry, not a master
+//! `p:txStyles` one) still resolves nothing from either tier and falls to
+//! the flat `Left` terminal default; that remaining gap is real,
+//! separately evidenced by this same fixture, and deliberately left
+//! open — see `docs/PROGRESS.md`'s own entry for this run. The text-frame's
+//! own **vertical anchor** (`a:bodyPr@anchor`, not read anywhere in this
+//! crate at all) still has no placeholder-chain resolution whatsoever —
+//! see `docs/PROGRESS.md`'s own entry for the run that investigated it for
+//! why it was deliberately left for a follow-up, not folded into this same
+//! change. Line breaking/wrapping *within* a
 //! paragraph now happens, but not here: this module still resolves each
 //! run's own full, unwrapped text/glyphs exactly as before (it has no
 //! access to a shape's own resolved layout width — that lives in
@@ -758,16 +776,24 @@ fn collect_text_insets(nodes: &[ShapeNode], out: &mut Vec<(ObjectId, TextInsets)
 /// `(shape_id, paragraph_index)` only, one level coarser than every other
 /// resolved-style type in this module.
 ///
-/// **Direct `a:pPr` attribute only, terminal-default collapsed** — the
-/// same "narrow-first-slice, chain resolution is a later ticket" posture
-/// [`ResolvedRunStyle`]'s own doc comment already takes: no `p:lstStyle`/
-/// placeholder/master `a:defPPr`/`lvlNpPr` chain is walked here. Absent
-/// `a:pPr`, or an absent/unparseable `@algn`, collapses to
-/// [`AlignKind::Left`] — `spec01.tex`'s own `a:pPr` table row states
-/// `@algn`'s terminal default explicitly as `"l (chain)"`, and this is
-/// also byte-identical to every paragraph's behavior before this type
-/// existed (every line always painted from the shape's own left edge),
-/// so a deck with no authored `@algn` anywhere renders unchanged.
+/// **Direct `a:pPr` attribute first, then [`resolve_slide_paragraph_
+/// aligns_with_chain`]'s own master `p:txStyles` fallback tier, then the
+/// terminal default** — the same tier [`resolve_shape_text_runs`]'s own
+/// doc comment already documents for run size, applied here to alignment
+/// ([`master_tx_style_algn`], this run's own fix). **Not** the fuller
+/// `p:lstStyle`/placeholder/master `a:defPPr`/`lvlNpPr` chain
+/// [`ResolvedRunStyle`]'s own doc comment names — the layout/master
+/// placeholder shape's own `a:lstStyle` tier (as opposed to the master's
+/// type-keyed `p:txStyles` list) is still not walked for alignment; see
+/// this module's own doc comment for the real fixture (`python-pptx_
+/// no-core-props.pptx`'s own `subTitle` placeholder) that gap still
+/// leaves broken. Absent `a:pPr`, an absent/unparseable `@algn`, and no
+/// master `p:txStyles` value either, collapses to [`AlignKind::Left`] —
+/// `spec01.tex`'s own `a:pPr` table row states `@algn`'s terminal default
+/// explicitly as `"l (chain)"`, and this is also byte-identical to every
+/// paragraph's behavior before this type existed (every line always
+/// painted from the shape's own left edge), so a deck with no authored
+/// `@algn` anywhere renders unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResolvedParagraphAlign {
     /// The owning shape's identity — same identity space as
@@ -793,26 +819,75 @@ pub struct ResolvedParagraphAlign {
 /// as [`resolve_slide_run_styles`], but one entry **per paragraph**, not
 /// per run — including paragraphs with no runs at all, since alignment is
 /// resolved independently of whether a paragraph has any text.
+///
+/// No master `p:txStyles` chain — this is the bare, non-chain-aware
+/// entry point, same split [`resolve_slide_text_runs`] has against
+/// [`resolve_slide_text_runs_with_chain`]. Every real production caller
+/// should use [`resolve_slide_paragraph_aligns_with_chain`] instead; this
+/// one remains for callers with no master tree in hand (e.g.
+/// `crate::render::resolve_inherited_background_shapes`'s own
+/// placeholder-free background-shape tier, where the master `p:txStyles`
+/// tier could never apply anyway — no shape it resolves ever carries a
+/// `p:ph` link).
 #[must_use]
 pub fn resolve_slide_paragraph_aligns(tree: &ShapeTree) -> Vec<ResolvedParagraphAlign> {
+    resolve_slide_paragraph_aligns_inner(tree, None)
+}
+
+/// [`resolve_slide_paragraph_aligns`], but with the master `p:txStyles`
+/// fallback tier: when a paragraph's own `a:pPr@algn` is absent AND its
+/// shape has a `p:ph` link, the matching `p:txStyles` entry on
+/// `master_tree` (`titleStyle`/`bodyStyle`/`otherStyle`,
+/// [`tx_style_name_for_ph_type`]) is consulted, at the paragraph's own
+/// list level (`a:pPr@lvl`, absent = level 0, same per-paragraph — not
+/// per-shape — level lookup [`resolve_shape_text_runs`]'s own doc comment
+/// already establishes for size), for an `@algn` — before falling to the
+/// same [`AlignKind::Left`] terminal default [`resolve_slide_paragraph_
+/// aligns`] itself falls to. See [`ResolvedParagraphAlign`]'s own doc
+/// comment and this module's own doc comment for exactly which further
+/// tier (the layout/master placeholder's own `a:lstStyle`) this still does
+/// not walk.
+///
+/// `master_tree: None` degrades to the identical behavior as
+/// [`resolve_slide_paragraph_aligns`] (graceful degrade, same posture the
+/// run-size/color chains already have for a missing master).
+#[must_use]
+pub fn resolve_slide_paragraph_aligns_with_chain(
+    tree: &ShapeTree,
+    master_tree: Option<&RawTree>,
+) -> Vec<ResolvedParagraphAlign> {
+    resolve_slide_paragraph_aligns_inner(tree, master_tree)
+}
+
+fn resolve_slide_paragraph_aligns_inner(
+    tree: &ShapeTree,
+    master_tree: Option<&RawTree>,
+) -> Vec<ResolvedParagraphAlign> {
     let mut out = Vec::new();
-    collect_paragraph_aligns(&tree.shapes, &mut out);
+    collect_paragraph_aligns(&tree.shapes, master_tree, &mut out);
     out
 }
 
-fn collect_paragraph_aligns(nodes: &[ShapeNode], out: &mut Vec<ResolvedParagraphAlign>) {
+fn collect_paragraph_aligns(
+    nodes: &[ShapeNode],
+    master_tree: Option<&RawTree>,
+    out: &mut Vec<ResolvedParagraphAlign>,
+) {
     for node in nodes {
         match node {
             ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
-                out.extend(resolve_shape_paragraph_aligns(s));
+                out.extend(resolve_shape_paragraph_aligns(s, master_tree));
             }
-            ShapeNode::Group(g) => collect_paragraph_aligns(&g.children, out),
+            ShapeNode::Group(g) => collect_paragraph_aligns(&g.children, master_tree, out),
             ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
         }
     }
 }
 
-fn resolve_shape_paragraph_aligns(shape: &Shape) -> Vec<ResolvedParagraphAlign> {
+fn resolve_shape_paragraph_aligns(
+    shape: &Shape,
+    master_tree: Option<&RawTree>,
+) -> Vec<ResolvedParagraphAlign> {
     let Some(body) = shape.body.as_ref() else {
         return Vec::new();
     };
@@ -825,10 +900,21 @@ fn resolve_shape_paragraph_aligns(shape: &Shape) -> Vec<ResolvedParagraphAlign> 
             // index that doesn't fit `u32` contributes no entry at all,
             // never a wrapped/truncated one.
             let paragraph_index = u32::try_from(pi).ok()?;
+            // Same "computed per-PARAGRAPH, not once per shape" reasoning
+            // `resolve_shape_text_runs`'s own `placeholder_sz_centipt`
+            // already documents: `a:pPr@lvl` can legitimately differ
+            // paragraph-to-paragraph within one shape.
+            let level = para.props.as_ref().and_then(|p| p.level).unwrap_or(0);
+            let placeholder_algn = shape
+                .ph
+                .as_ref()
+                .zip(master_tree)
+                .and_then(|(ph, mt)| master_tx_style_algn(mt, ph.ph_type.as_deref(), level));
             let align = para
                 .props
                 .as_ref()
                 .and_then(|p| p.align)
+                .or(placeholder_algn)
                 .unwrap_or(AlignKind::Left);
             Some(ResolvedParagraphAlign {
                 shape_id: shape.id,
@@ -1753,25 +1839,43 @@ fn find_first_by_local_name(tree: &RawTree, node: usize, local: &[u8]) -> Option
     None
 }
 
-/// **FIX-PLAN-001 §3.3's actual read**: `master_tree`'s
-/// `p:txStyles/{titleStyle,bodyStyle,otherStyle}` (keyed by `ph_type`,
-/// [`tx_style_name_for_ph_type`]) → its `a:lvlNpPr` entry at `level`
-/// ([`lvl_ppr_tag`]) → that entry's own `a:defRPr@sz`. `None` at any
-/// missing step (no `p:txStyles` at all, no matching style list, no
-/// entry for this exact level, no `defRPr`, no `@sz`, or an unparseable
-/// `@sz`) -- every one of those is "nothing to inherit here", never
-/// treated as zero or fabricated.
-fn master_tx_style_sz_centipt(
+/// The master `p:txStyles` fallback tier's shared "which node" half:
+/// `master_tree`'s `p:txStyles/{titleStyle,bodyStyle,otherStyle}` (keyed
+/// by `ph_type`, [`tx_style_name_for_ph_type`]) → its `a:lvlNpPr` entry at
+/// `level` ([`lvl_ppr_tag`]). Factored out of [`master_tx_style_sz_
+/// centipt`] (FIX-PLAN-001 §3.3's original, `sz`-only reader) so
+/// [`master_tx_style_algn`] (this run's own addition) shares the identical
+/// traversal instead of a drifting copy — every per-property reader below
+/// just differs in *where on this one returned node* it looks next
+/// (`sz` one level down inside a `a:defRPr` child, `algn` directly on this
+/// node's own attributes — see [`master_tx_style_algn`]'s own doc comment).
+/// `None` at any missing step (no `p:txStyles` at all, no matching style
+/// list, no entry for this exact level) -- "nothing to inherit here",
+/// same posture every caller already documents for its own further reads.
+fn master_tx_style_lvl_node(
     master_tree: &RawTree,
     ph_type: Option<&str>,
     level: u8,
-) -> Option<i32> {
+) -> Option<usize> {
     let root = master_tree.root_index();
     let tx_styles = find_first_by_local_name(master_tree, root, b"txStyles")?;
     let style_node =
         find_first_by_local_name(master_tree, tx_styles, tx_style_name_for_ph_type(ph_type))?;
     let lvl_tag = lvl_ppr_tag(level);
-    let lvl_node = find_first_by_local_name(master_tree, style_node, &lvl_tag)?;
+    find_first_by_local_name(master_tree, style_node, &lvl_tag)
+}
+
+/// **FIX-PLAN-001 §3.3's actual read**: [`master_tx_style_lvl_node`]'s
+/// found `a:lvlNpPr` entry → that entry's own `a:defRPr@sz`. `None` at any
+/// missing step (no matching `a:lvlNpPr` entry at all, no `defRPr`, no
+/// `@sz`, or an unparseable `@sz`) -- every one of those is "nothing to
+/// inherit here", never treated as zero or fabricated.
+fn master_tx_style_sz_centipt(
+    master_tree: &RawTree,
+    ph_type: Option<&str>,
+    level: u8,
+) -> Option<i32> {
+    let lvl_node = master_tx_style_lvl_node(master_tree, ph_type, level)?;
     let def_rpr = find_first_by_local_name(master_tree, lvl_node, b"defRPr")?;
     let RawKind::Element { attrs, .. } = &master_tree.node(def_rpr).kind else {
         return None;
@@ -1781,6 +1885,57 @@ fn master_tx_style_sz_centipt(
         .find(|a| a.name.as_slice() == b"sz")
         .and_then(|a| std::str::from_utf8(&a.value_raw).ok())
         .and_then(|s| s.parse().ok())
+}
+
+/// ECMA `ST_TextAlignType`'s 7-value lexical space (`spec01.tex`'s own
+/// `a:pPr` table; see [`AlignKind`]'s own doc comment for the
+/// authoritative per-variant listing) -- duplicated from
+/// `xenon_model::lift`'s own private `align_kind` rather than widening
+/// that function's visibility for this one cross-crate caller, the same
+/// "duplicate a small, stable mapping across a crate/module boundary"
+/// tradeoff this file's own [`local_tag`]/[`find_first_by_local_name`]
+/// already accept for `xenon_core::theme`'s identical pair (see their own
+/// doc comments).
+fn algn_kind_from_str(s: &str) -> Option<AlignKind> {
+    Some(match s {
+        "l" => AlignKind::Left,
+        "ctr" => AlignKind::Center,
+        "r" => AlignKind::Right,
+        "just" => AlignKind::Justify,
+        "justLow" => AlignKind::JustifyLow,
+        "dist" => AlignKind::Distribute,
+        "thaiDist" => AlignKind::ThaiDistribute,
+        _ => return None,
+    })
+}
+
+/// This run's own fix (see [`ResolvedParagraphAlign`]'s and this module's
+/// own doc comments for the real-file bug it closes): [`master_tx_style_
+/// lvl_node`]'s found `a:lvlNpPr` entry → that entry's own `@algn`
+/// attribute. Unlike [`master_tx_style_sz_centipt`], `algn` sits directly
+/// on the `a:lvlNpPr` element itself (ECMA's `CT_TextParagraphProperties`
+/// — the same element `a:pPr` itself uses, since `p:titleStyle`/
+/// `p:bodyStyle`/`p:otherStyle`'s `a:lvlNpPr` children share that type),
+/// not nested one level down inside a `a:defRPr` child the way run-level
+/// properties like `sz` are — so this reads the found node's own
+/// attributes rather than a `defRPr` descendant's. `None` at any missing
+/// step (no matching `a:lvlNpPr` entry, no `@algn`, or a value outside
+/// [`algn_kind_from_str`]'s recognized vocabulary) -- "nothing to inherit
+/// here", never a fabricated alignment.
+fn master_tx_style_algn(
+    master_tree: &RawTree,
+    ph_type: Option<&str>,
+    level: u8,
+) -> Option<AlignKind> {
+    let lvl_node = master_tx_style_lvl_node(master_tree, ph_type, level)?;
+    let RawKind::Element { attrs, .. } = &master_tree.node(lvl_node).kind else {
+        return None;
+    };
+    attrs
+        .iter()
+        .find(|a| a.name.as_slice() == b"algn")
+        .and_then(|a| std::str::from_utf8(&a.value_raw).ok())
+        .and_then(algn_kind_from_str)
 }
 
 #[allow(clippy::too_many_arguments)] // four more than the base 6 (title-aware terminal default + FIX-PLAN-001 §3.3's placeholder_sz_centipt + resolve_run_color_full's slide_tree + this run's own placeholder_color, folded in alongside the shape reference that replaced the bare shape_id)
@@ -3919,6 +4074,198 @@ mod tests {
             at: at(),
         };
         assert!(resolve_slide_paragraph_aligns(&tree).is_empty());
+    }
+
+    // -- resolve_slide_paragraph_aligns_with_chain's own new tier: the
+    // -- master p:txStyles fallback (master_tx_style_algn), this run's own
+    // -- fix for the real python-pptx_no-core-props.pptx ctrTitle bug --
+
+    /// A minimal, hand-verified `p:sldMaster` `p:txStyles` with distinct
+    /// `titleStyle`/`bodyStyle`/`otherStyle` `@algn` values -- mirrors
+    /// `crates/xenon-core/tests/render_e2e.rs`'s own `real_world_
+    /// placeholder_text_inherits_distinct_sizes_from_the_masters_
+    /// titlestyle_and_bodystyle` fixture shape, applied here to alignment
+    /// instead of size, so a test that finds `Center` genuinely proves the
+    /// type-keyed `titleStyle` list was consulted, not just "any txStyles
+    /// entry" (`bodyStyle`/`otherStyle` both author a different value).
+    fn master_tree_with_distinct_tx_style_aligns() -> RawTree {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree/></p:cSld><p:txStyles><p:titleStyle><a:lvl1pPr algn="ctr"><a:defRPr sz="4400"/></a:lvl1pPr></p:titleStyle><p:bodyStyle><a:lvl1pPr algn="r"><a:defRPr sz="3200"/></a:lvl1pPr><a:lvl2pPr algn="just"><a:defRPr sz="2800"/></a:lvl2pPr></p:bodyStyle><p:otherStyle><a:lvl1pPr algn="dist"><a:defRPr sz="1800"/></a:lvl1pPr></p:otherStyle></p:txStyles></p:sldMaster>"#;
+        RawTree::parse(xml, &xenon_xml::guard::XmlLimits::default()).expect("parses")
+    }
+
+    /// The real fixture bug this run closes: `Test_Examples/pptx/
+    /// python-pptx_no-core-props.pptx` slide1's `ctrTitle` placeholder
+    /// carries no `a:pPr`/`@algn` of its own, and its slideLayout's own
+    /// matching placeholder has an empty `a:spPr`/`a:lstStyle` too -- real
+    /// PowerPoint still centers it, via the master's own `<p:titleStyle>
+    /// <a:lvl1pPr algn="ctr">`. Before this run, `resolve_slide_paragraph_
+    /// aligns`/`_with_chain` had no placeholder-chain resolution
+    /// whatsoever (see this module's own doc comment) and always collapsed
+    /// to `Left` here.
+    #[test]
+    fn resolve_slide_paragraph_aligns_with_chain_inherits_center_from_the_masters_titlestyle() {
+        let master_tree = master_tree_with_distinct_tx_style_aligns();
+        let body = text_body(vec![para_with_runs(vec![run_with("Minimal Deck", None)])]);
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body_and_ph_type("a#1", "ctrTitle", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let aligns = resolve_slide_paragraph_aligns_with_chain(&tree, Some(&master_tree));
+        assert_eq!(aligns.len(), 1);
+        assert_eq!(
+            aligns[0].align,
+            AlignKind::Center,
+            "a ctrTitle placeholder paragraph with no own @algn must inherit \
+             the master's own titleStyle algn=\"ctr\", not collapse to Left: \
+             {aligns:?}"
+        );
+    }
+
+    /// The type-keyed lookup's own positive proof, mirrored on `sz`'s
+    /// identical `real_world_placeholder_text_inherits_distinct_sizes_
+    /// from_the_masters_titlestyle_and_bodystyle` e2e test: a title
+    /// placeholder inherits `titleStyle`'s `Center`, a body placeholder
+    /// inherits `bodyStyle`'s own genuinely different `Right` (not
+    /// `titleStyle`'s value and not the flat `Left` default), and a plain
+    /// non-placeholder shape stays at the flat `Left` default -- proving
+    /// the master `p:txStyles` tier never leaks onto a shape with no
+    /// `p:ph` link at all.
+    #[test]
+    fn resolve_slide_paragraph_aligns_with_chain_inherits_distinct_aligns_by_placeholder_type_and_never_leaks_to_a_plain_shape(
+    ) {
+        let master_tree = master_tree_with_distinct_tx_style_aligns();
+        let title_body = text_body(vec![para_with_runs(vec![run_with("Title", None)])]);
+        let body_body = text_body(vec![para_with_runs(vec![run_with("Body", None)])]);
+        let plain_body = text_body(vec![para_with_runs(vec![run_with("Plain", None)])]);
+        let tree = ShapeTree {
+            shapes: vec![
+                shape_with_body_and_ph_type("title#1", "title", Some(title_body)),
+                shape_with_body_and_ph_type("body#1", "body", Some(body_body)),
+                shape_with_body("plain#1", Some(plain_body)),
+            ],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let aligns = resolve_slide_paragraph_aligns_with_chain(&tree, Some(&master_tree));
+        assert_eq!(aligns.len(), 3);
+        let by_id = |key: &str| {
+            aligns
+                .iter()
+                .find(|a| a.shape_id == ObjectId::from_key(key))
+                .unwrap_or_else(|| panic!("{key} resolves an entry"))
+        };
+        assert_eq!(
+            by_id("title#1").align,
+            AlignKind::Center,
+            "title -> titleStyle"
+        );
+        assert_eq!(
+            by_id("body#1").align,
+            AlignKind::Right,
+            "body -> bodyStyle (a genuinely different value from titleStyle's \
+             Center, proving the type-keyed list, not just \"any txStyles \
+             entry\", was consulted)"
+        );
+        assert_eq!(
+            by_id("plain#1").align,
+            AlignKind::Left,
+            "a plain shape with no p:ph link at all must never consult \
+             p:txStyles and must keep the ordinary Left default"
+        );
+    }
+
+    /// `a:pPr@lvl`'s own per-paragraph level selects which `a:lvlNpPr`
+    /// entry the master tier reads, the same "computed per-paragraph, not
+    /// once per shape" behavior `resolve_shape_text_runs`'s own
+    /// `placeholder_sz_centipt` already has for size: a body placeholder's
+    /// second paragraph, authored `lvl="1"`, must inherit `bodyStyle`'s
+    /// own `a:lvl2pPr algn="just"` (ECMA's `N = level + 1` convention), not
+    /// its `a:lvl1pPr`'s `"r"`.
+    #[test]
+    fn resolve_slide_paragraph_aligns_with_chain_uses_each_paragraphs_own_level_not_always_level_0()
+    {
+        let master_tree = master_tree_with_distinct_tx_style_aligns();
+        let lvl0 = para_with_runs(vec![run_with("First", None)]);
+        let lvl1_props = ParaProps {
+            level: Some(1),
+            ..para_props_with_align(None)
+        };
+        let lvl1 = Paragraph {
+            props: Some(lvl1_props),
+            runs: vec![run_with("Second", None)],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let body = text_body(vec![lvl0, lvl1]);
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body_and_ph_type("a#1", "body", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let aligns = resolve_slide_paragraph_aligns_with_chain(&tree, Some(&master_tree));
+        assert_eq!(aligns.len(), 2);
+        assert_eq!(
+            aligns[0].align,
+            AlignKind::Right,
+            "paragraph 0 (level 0, absent -> 0) must inherit bodyStyle's own \
+             lvl1pPr algn=\"r\""
+        );
+        assert_eq!(
+            aligns[1].align,
+            AlignKind::Justify,
+            "paragraph 1 (lvl=\"1\") must inherit bodyStyle's own DIFFERENT \
+             lvl2pPr algn=\"just\", not repeat paragraph 0's level-0 value: \
+             {aligns:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_slide_paragraph_aligns_with_chain_prefers_the_paragraphs_own_direct_algn_over_the_master_tier(
+    ) {
+        let master_tree = master_tree_with_distinct_tx_style_aligns();
+        let body = text_body(vec![para_with_align(
+            Some(AlignKind::Left),
+            vec![run_with("Explicitly left", None)],
+        )]);
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body_and_ph_type("a#1", "ctrTitle", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let aligns = resolve_slide_paragraph_aligns_with_chain(&tree, Some(&master_tree));
+        assert_eq!(
+            aligns[0].align,
+            AlignKind::Left,
+            "a paragraph's own explicit a:pPr@algn=\"l\" must win even though \
+             this ctrTitle's master titleStyle would otherwise resolve \
+             Center -- direct properties always win"
+        );
+    }
+
+    #[test]
+    fn resolve_slide_paragraph_aligns_with_chain_degrades_to_the_ordinary_left_default_when_master_tree_is_none(
+    ) {
+        let body = text_body(vec![para_with_runs(vec![run_with("No master", None)])]);
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body_and_ph_type("a#1", "ctrTitle", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let aligns = resolve_slide_paragraph_aligns_with_chain(&tree, None);
+        assert_eq!(
+            aligns[0].align,
+            AlignKind::Left,
+            "master_tree: None must degrade to the identical Left-default \
+             behavior as resolve_slide_paragraph_aligns, never panic"
+        );
     }
 
     // -- ResolvedParagraphBullet (Char-bullet resolution, AutoNum/None left
