@@ -6481,14 +6481,13 @@ fn real_world_placeholder_text_inherits_distinct_sizes_from_the_masters_titlesty
 /// default.
 ///
 /// The fixture's own subtitle ("Subtitle 2", `p:ph type="subTitle"`) is
-/// centered in real PowerPoint too, but via a DIFFERENT tier this run
-/// deliberately does not add: its own slideLayout1.xml's matching
-/// placeholder's own `a:lstStyle` (`<a:lvl1pPr algn="ctr">`, a *layout*
-/// `a:lstStyle` entry, not a master `p:txStyles` one). It still resolves
-/// the flat `Left` default after this fix, same as before this run. This
-/// test documents that remaining, separately-scoped gap explicitly (see
-/// `xenon_core::text`'s own module doc comment) rather than silently
-/// asserting past it.
+/// centered in real PowerPoint too, via a DIFFERENT tier than this run's
+/// own fix: its own slideLayout1.xml's matching placeholder's own
+/// `a:lstStyle` (`<a:lvl1pPr algn="ctr">`, a *layout* `a:lstStyle` entry,
+/// not a master `p:txStyles` one). Originally a documented, deliberate
+/// gap this run left unclosed -- closed by a later, separate commit
+/// (`5a8c5df`, "placeholder a:lstStyle text tiers"); this test's own
+/// subtitle assertion now checks `Center`, not the old `Left` default.
 #[test]
 fn real_world_python_pptx_no_core_props_slide1_ctrtitle_inherits_center_from_masters_titlestyle() {
     let Some(bytes) = test_examples_pptx_or_skip("python-pptx_no-core-props.pptx") else {
@@ -6534,11 +6533,14 @@ fn real_world_python_pptx_no_core_props_slide1_ctrtitle_inherits_center_from_mas
          originally reported bug named both symptoms together: {title_run:?}"
     );
 
-    // The fixture's own subtitle: real PowerPoint centers it too, but via
-    // its slideLayout's own lstStyle (not the master p:txStyles tier this
-    // run adds) -- a separate, not-yet-implemented tier (see this test's
-    // own doc comment). Documented here as a known, deliberate gap rather
-    // than silently left unchecked.
+    // The fixture's own subtitle: real PowerPoint centers it too, via its
+    // slideLayout's own lstStyle (a different tier than the master
+    // p:txStyles tier this test's own title assertion above exercises).
+    // Originally a documented, deliberate KNOWN GAP here (this tier was
+    // not yet implemented) -- closed by a later, separate commit
+    // (`5a8c5df`, "placeholder a:lstStyle text tiers"), confirmed by
+    // re-running this exact assertion: it now resolves Center, not the
+    // old Left default.
     let subtitle_align = resolved
         .paragraph_aligns
         .iter()
@@ -6546,15 +6548,10 @@ fn real_world_python_pptx_no_core_props_slide1_ctrtitle_inherits_center_from_mas
         .expect("the subtitle's paragraph 0 alignment resolves");
     assert_eq!(
         subtitle_align.align,
-        xenon_model::tree::AlignKind::Left,
-        "KNOWN GAP, not yet fixed: the subtitle's own centering comes from \
-         its slideLayout's own a:lstStyle (a different, not-yet-implemented \
-         tier), not the master p:txStyles tier this run adds -- real \
-         PowerPoint centers it, Xenon still resolves the flat Left default \
-         here. If this assertion starts failing with Center, that gap has \
-         been closed elsewhere and this comment (and the module doc it \
-         cross-references) should be updated, not just this expected \
-         value: {subtitle_align:?}"
+        xenon_model::tree::AlignKind::Center,
+        "the subtitle placeholder's own paragraph must inherit its \
+         slideLayout's own lstStyle algn=\"ctr\" -- real PowerPoint centers \
+         it: {subtitle_align:?}"
     );
 
     let _png = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE)
