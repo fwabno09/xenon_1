@@ -229,6 +229,52 @@
 //! performs no clamp either — an authored curve is free to route its own
 //! control points outside the shape's own nominal box, exactly as real
 //! PowerPoint renders it.
+//!
+//! **Round 7 addition — [`PathKind::Snip2SameRect`] (App K B.9's
+//! confirmed bug) and [`PathKind::Snip1Rect`], its directly-generalizable
+//! sibling.** The confirmed bug:
+//! `Test_Examples/pptx/lo_oox_curvedConnectors.pptx` slide1's "Rectangle:
+//! Top Corners Snipped 1" shape (`prstGeom prst="snip2SameRect"`,
+//! `adj1=50000, adj2=0`) rendered as a plain uncut rectangle — the name
+//! was never in `xenon_core::shape_kind`'s match arms, the identical
+//! "unrecognized preset, silent `Rect` fallback" failure mode every
+//! prior round's own fix (most recently round 6's `curvedConnector2`–
+//! `5`) already closed for other presets. Fetched the same upstream file
+//! rounds 2/3/5/6 cite (`poi/src/main/resources/org/apache/poi/sl/draw/
+//! geom/presetShapeDefinitions.xml`, `trunk`, `curl` directly) and
+//! located `snip2SameRect` (lines 16207–16286 of the fetched copy) and
+//! its five siblings in the same "corner-modified rectangle" preset
+//! family (`round1Rect`, `round2DiagRect`, `round2SameRect`, `snip1Rect`,
+//! `snip2DiagRect`, `snipRoundRect`) by exact line number. The family
+//! splits cleanly into two structurally different groups: `round1Rect`/
+//! `round2SameRect`/`round2DiagRect`/`snipRoundRect` each declare at
+//! least one `<a:arcTo>` in their own fetched `<a:pathLst>` (a genuinely
+//! curved corner, the same quarter-circle-arc mechanism [`Self::
+//! RoundRect`]'s own dedicated `crate::backend::quad_round_rect_path`
+//! primitive exists for, not a straight-edge polygon at all); `snip1Rect`/
+//! `snip2SameRect`/`snip2DiagRect` instead cut every adjusted corner with
+//! a single straight `<a:lnTo>` diagonal, no arcs anywhere — a plain
+//! (variable-vertex-count) polygon, directly paintable via the identical
+//! `fill_quad_polygon`/`stroke_quad_polygon` primitives [`Self::
+//! RightArrow`]/[`Self::LeftArrow`] already use. This round implements
+//! the two straight-line presets the confirmed bug's own fixture and its
+//! closest structural cousin actually need (`snip2SameRect`, and
+//! `snip1Rect` as the directly-generalizable single-corner case of the
+//! identical mechanism — see [`Self::snip_points`] for both fetched
+//! formulas), and deliberately leaves the four arc-bearing siblings
+//! (`round1Rect`/`round2DiagRect`/`round2SameRect`/`snipRoundRect`, plus
+//! the straight-line-but-unrequested `snip2DiagRect`) unimplemented — a
+//! disclosed follow-up, the same "don't force a fragile generalization
+//! across a structurally different mechanism" posture round 6's own
+//! `bentConnector*` deferral already established, not an oversight.
+//!
+//! Both implemented presets' own fetched `<a:gdLst>` clamp their guides
+//! to `0..=50000` (`pin 0 adjN 50000`, confirmed against a real fetched
+//! `<a:ahLst>` handle range of `minX="0" maxX="50000"` on both) — the
+//! *opposite* posture from round 6's own `curvedConnector*` guides,
+//! confirmed by inspection rather than assumed from either precedent
+//! (see [`Self::snip_points`]'s own doc comment for exactly where that
+//! clamp is applied).
 
 use xenon_layout::math::{emu_to_px_scaled, SCALE_FX_ONE};
 use xenon_layout::scene::{ObjectId, ResolvedScene};
@@ -470,6 +516,67 @@ pub enum PathKind {
         /// The shape's own resolved `adj3` guide (default `50000`).
         adj3: i32,
     },
+    /// `prstGeom prst="snip1Rect"` — round 7's addition, and (with
+    /// [`Self::Snip2SameRect`]) this module's first *straight-line corner-
+    /// cut* kind: a rectangle with exactly one corner (top-right) replaced
+    /// by a straight diagonal, closing App K B.9's confirmed
+    /// `Test_Examples/pptx/lo_oox_curvedConnectors.pptx` bug for its
+    /// sibling `snip2SameRect`'s own simpler cousin. One `avLst` guide
+    /// (`adj`, default `16667`, ECMA-376's own documented default, the
+    /// identical literal `roundRect`'s own `adj` defaults to — a
+    /// coincidence of the spec's own chosen numbers, not a shared
+    /// implementation) — clamped `0..=50000` by this preset's own fetched
+    /// `<a:gdLst><a:gd name="a" fmla="pin 0 adj 50000"/></a:gdLst>` guide
+    /// (the identical clamp `roundRect`'s own corner-radius `adj` gets,
+    /// `crate::backend::quad_round_rect_path`'s own doc comment — *not*
+    /// `curvedConnector*`'s unbounded posture: this preset's own fetched
+    /// `<a:ahLst>` gives its handle a `minX="0" maxX="50000"` range,
+    /// confirmed against the real fetched `presetShapeDefinitions.xml`,
+    /// not assumed from the other corner-modified-rect presets). The
+    /// clamp happens inside [`Self::snip_points`], not this variant's own
+    /// stored field, mirroring [`Self::RoundRect`]'s own "raw here,
+    /// clamped at evaluation" split (contrast [`Self::CurvedConnector3`]'s
+    /// own genuinely-unbounded `adj1`, stored and used unclamped
+    /// throughout).
+    Snip1Rect {
+        /// The shape's own resolved `adj` guide (default `16667`),
+        /// unclamped — [`Self::snip_points`] applies the preset's own
+        /// `pin 0 adj 50000` guide constraint.
+        adj: i32,
+    },
+    /// `prstGeom prst="snip2SameRect"` — round 7's addition, the actual
+    /// preset App K B.9's confirmed bug names:
+    /// `Test_Examples/pptx/lo_oox_curvedConnectors.pptx` slide1's
+    /// "Rectangle: Top Corners Snipped 1" shape (`adj1=50000, adj2=0`,
+    /// this preset's own real fetched `<a:avLst>` default for `adj2`)
+    /// rendered as a plain uncut rectangle — `snip2SameRect` was never in
+    /// `xenon_core::shape_kind`'s match arms, the identical "unrecognized
+    /// preset, silent `Rect` fallback" failure mode every prior round's
+    /// own fix (most recently `curvedConnector2`–`5`) already closed for
+    /// other presets. A rectangle with its top-left/top-right corners
+    /// each cut by a straight diagonal of size `tx1` (`adj1`-driven) and
+    /// its bottom-left/bottom-right corners each cut by a straight
+    /// diagonal of size `bx1` (`adj2`-driven, independently) — "Same"
+    /// names which *pair* of corners shares one cut size (top pair vs.
+    /// bottom pair), not that only two of the four corners are ever cut;
+    /// `adj2`'s own real fetched default is `0`, so an un-adjusted shape
+    /// (like the confirmed-bug fixture's own shape, which only overrides
+    /// `adj1`) shows sharp bottom corners and cut top corners only — the
+    /// "house/home-plate" silhouette the bug report describes. Both
+    /// guides clamp `0..=50000` (this preset's own fetched
+    /// `<a:gdLst>`: `a1 = pin 0 adj1 50000`, `a2 = pin 0 adj2 50000`),
+    /// same posture as [`Self::Snip1Rect`]'s own single `adj`.
+    Snip2SameRect {
+        /// The shape's own resolved `adj1` guide (default `16667`,
+        /// ECMA's own documented default), unclamped — [`Self::
+        /// snip_points`] applies the `0..=50000` guide constraint.
+        adj1: i32,
+        /// The shape's own resolved `adj2` guide (default `0`, ECMA's own
+        /// documented default — *not* the same default as `adj1`,
+        /// confirmed against the real fetched `<a:avLst>`, not assumed
+        /// symmetric), unclamped for the identical reason.
+        adj2: i32,
+    },
     /// An `a:custGeom` (NOT a preset — this enum's first non-`prstGeom`
     /// kind) whose own `<a:pathLst>` is a single straight-line sub-path:
     /// one `a:moveTo` followed only by `a:lnTo`s and an optional trailing
@@ -525,9 +632,11 @@ impl PathKind {
     /// [`Self::arrow_points`] — *and* for [`Self::CurvedConnector2`]/
     /// [`Self::CurvedConnector3`]/[`Self::CurvedConnector4`]/
     /// [`Self::CurvedConnector5`], whose path is an open curve, not a
-    /// closed polygon at all — see [`Self::curve_points`]. Each returned
-    /// slice traces a simple (non-self-intersecting) polygon in one
-    /// consistent winding order —
+    /// closed polygon at all — see [`Self::curve_points`] — *and* for
+    /// [`Self::Snip1Rect`]/[`Self::Snip2SameRect`], whose vertices are
+    /// likewise a real per-shape `w`/`h` formula, not a fixed point list
+    /// — see [`Self::snip_points`]. Each returned slice traces a simple
+    /// (non-self-intersecting) polygon in one consistent winding order —
     /// required for `crate::backend`'s nonzero-winding fill rule to paint
     /// the polygon's true interior rather than a self-overlapping
     /// "bowtie". Also `None` for [`Self::CustomPolygon`], whose vertices
@@ -545,6 +654,8 @@ impl PathKind {
             | PathKind::CurvedConnector3 { .. }
             | PathKind::CurvedConnector4 { .. }
             | PathKind::CurvedConnector5 { .. }
+            | PathKind::Snip1Rect { .. }
+            | PathKind::Snip2SameRect { .. }
             | PathKind::CustomPolygon { .. } => None,
             // Top, right, bottom, left edge midpoints, in that order.
             PathKind::Diamond => Some(&[(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)]),
@@ -855,6 +966,108 @@ impl PathKind {
                     lf(x6, y7),
                     lf(x7, h),
                     lf(w, h),
+                ])
+            }
+            _ => None,
+        }
+    }
+
+    /// [`Self::Snip1Rect`]/[`Self::Snip2SameRect`]'s own straight-line
+    /// corner-cut outline, in the same centered `[-1,1]^2` local frame
+    /// [`Self::arrow_points`]/[`Self::curve_points`] already share —
+    /// computed from the shape's own real `w`/`h` (both presets' own
+    /// fetched `<a:gdLst>` route their cut size through `ss = min(w, h)`,
+    /// the same cross-dimension term that makes [`Self::arrow_points`]
+    /// genuinely aspect-ratio-dependent, so no fixed local-frame point
+    /// list could be exact here either). `None` for `w <= 0 || h <= 0`
+    /// (a degenerate box, same posture as [`Self::arrow_points`]/
+    /// [`Self::curve_points`]) or for every other kind.
+    ///
+    /// Both presets' own resolved `adj`/`adj1`/`adj2` fields are clamped
+    /// here, inside this method, to `0..=50000` (`pin 0 adjN 50000`,
+    /// each preset's own fetched `<a:gdLst>` guide, confirmed against a
+    /// real fetched `<a:ahLst>` handle range of `minX="0" maxX="50000"`
+    /// on both presets) — this variant's own doc comment explains why
+    /// the clamp lives here rather than on the stored field itself
+    /// (mirrors [`Self::RoundRect`]'s own "raw field, clamp at
+    /// evaluation" split, *not* [`Self::CurvedConnector3`]'s own
+    /// genuinely-unbounded, never-clamped `adj1`).
+    ///
+    /// `snip1Rect` (`adj`, default `16667`): `a = adj.clamp(0, 50000)`,
+    /// `dx1 = ss * a / 100000`, `x1 = w - dx1` — five vertices, `moveTo
+    /// (l,t)`, `lnTo (x1,t)`, `lnTo (r,dx1)`, `lnTo (r,b)`, `lnTo (l,b)`
+    /// (the fetched preset's own unmodified `<a:pathLst>`, `l=0, t=0,
+    /// r=w, b=h` confirmed attribute-free on this preset's own
+    /// `<a:path>`, the identical local-box convention [`Self::
+    /// arrow_points`]/[`Self::curve_points`] already establish).
+    ///
+    /// `snip2SameRect` (`adj1` default `16667`, `adj2` default `0`): `a1
+    /// = adj1.clamp(0, 50000)`, `a2 = adj2.clamp(0, 50000)`, `tx1 = ss *
+    /// a1 / 100000`, `tx2 = w - tx1`, `bx1 = ss * a2 / 100000`, `bx2 = w
+    /// - bx1`, `by1 = h - bx1`. Eight vertices: `moveTo (tx1,t)`, then
+    ///   `lnTo (tx2,t)`, `lnTo (r,tx1)`, `lnTo (r,by1)`, `lnTo (bx2,b)`,
+    ///   `lnTo (bx1,b)`, `lnTo (l,by1)`, `lnTo (l,tx1)` (the fetched
+    ///   preset's own unmodified `<a:pathLst>`). At `adj2`'s own real
+    /// default (`0`), `bx1 = 0`, so `by1 = h = b` and `bx2 = w = r`: the
+    /// bottom four of these eight vertices collapse pairwise onto the
+    /// shape's own two true bottom corners (`(w,h)` hit twice, `(0,h)`
+    /// hit twice), degrading to a plain sharp-bottom, snipped-top
+    /// hexagon: the "house/home-plate" silhouette App K B.9's own
+    /// confirmed bug report describes
+    /// (`Test_Examples/pptx/lo_oox_curvedConnectors.pptx` slide1's own
+    /// "Rectangle: Top Corners Snipped 1" shape authors exactly
+    /// `adj1=50000, adj2=0`). A harmless repeated-vertex degeneracy under
+    ///   the nonzero-winding fill rule, the identical posture
+    ///   [`PathKind::FlowChartCollate`]'s own doc comment already
+    ///   documents for its own repeated center vertex, not a bug in this
+    ///   formula.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn snip_points(self, w: i64, h: i64) -> Option<Vec<(f32, f32)>> {
+        if w <= 0 || h <= 0 {
+            return None; // degenerate box: no well-defined ss/w, ss/h fraction.
+        }
+        let (wf, hf) = (w as f64, h as f64);
+        let ss = wf.min(hf);
+        // Converts one fetched-formula point (in the path's own
+        // `[0,w]x[0,h]` local box) into this module's shared centered
+        // `[-1,1]^2` frame -- the identical conversion [`Self::
+        // curve_points`]'s own doc comment already establishes.
+        let lf = |x: f64, y: f64| ((2.0 * x / wf - 1.0) as f32, (2.0 * y / hf - 1.0) as f32);
+        // `pin 0 adjN 50000` -- both presets' own fetched `<a:gdLst>`
+        // guide constraint, applied here (not on the stored field) per
+        // this method's own doc comment.
+        let clamp_adj = |adj: i32| f64::from(adj.clamp(0, 50_000));
+        match self {
+            PathKind::Snip1Rect { adj } => {
+                let a = clamp_adj(adj);
+                let dx1 = ss * a / 100_000.0;
+                let x1 = wf - dx1;
+                Some(vec![
+                    lf(0.0, 0.0),
+                    lf(x1, 0.0),
+                    lf(wf, dx1),
+                    lf(wf, hf),
+                    lf(0.0, hf),
+                ])
+            }
+            PathKind::Snip2SameRect { adj1, adj2 } => {
+                let a1 = clamp_adj(adj1);
+                let a2 = clamp_adj(adj2);
+                let tx1 = ss * a1 / 100_000.0;
+                let tx2 = wf - tx1;
+                let bx1 = ss * a2 / 100_000.0;
+                let bx2 = wf - bx1;
+                let by1 = hf - bx1;
+                Some(vec![
+                    lf(tx1, 0.0),
+                    lf(tx2, 0.0),
+                    lf(wf, tx1),
+                    lf(wf, by1),
+                    lf(bx2, hf),
+                    lf(bx1, hf),
+                    lf(0.0, by1),
+                    lf(0.0, tx1),
                 ])
             }
             _ => None,
@@ -1632,6 +1845,159 @@ mod tests {
                 "point {i}: got ({gx}, {gy}), expected approximately ({ex}, {ey})"
             );
         }
+    }
+
+    #[test]
+    fn snip_points_returns_none_for_degenerate_input() {
+        assert_eq!(
+            PathKind::Snip1Rect { adj: 16_667 }.snip_points(0, 100),
+            None
+        );
+        assert_eq!(
+            PathKind::Snip1Rect { adj: 16_667 }.snip_points(100, 0),
+            None
+        );
+        assert_eq!(
+            PathKind::Snip1Rect { adj: 16_667 }.snip_points(-5, 100),
+            None
+        );
+        assert_eq!(
+            PathKind::Snip2SameRect {
+                adj1: 16_667,
+                adj2: 0
+            }
+            .snip_points(100, 0),
+            None
+        );
+        assert_eq!(
+            PathKind::Rect.snip_points(100, 100),
+            None,
+            "a non-snip kind has no snip_points representation"
+        );
+        assert_eq!(PathKind::CurvedConnector2.snip_points(100, 100), None);
+    }
+
+    /// `snip1Rect` STRUCTURE at a plain, hand-verifiable `w=100,h=50,
+    /// adj=25000` box (not this preset's own ECMA default, deliberately —
+    /// proves the guide is genuinely read, not just recognized-and-
+    /// defaulted): `ss=min(100,50)=50`, `a=25000`, `dx1=ss*a/100000=12.5`,
+    /// `x1=w-dx1=87.5` -- five vertices, independently recomputed from
+    /// this method's own doc comment's fetched formula, not read back
+    /// from the implementation under test.
+    #[test]
+    fn snip_points_snip1rect_matches_the_fetched_formula() {
+        let got = PathKind::Snip1Rect { adj: 25_000 }
+            .snip_points(100, 50)
+            .expect("Snip1Rect has snip points");
+        assert_eq!(
+            got,
+            vec![
+                (-1.0, -1.0),
+                (0.75, -1.0),
+                (1.0, -0.5),
+                (1.0, 1.0),
+                (-1.0, 1.0)
+            ],
+            "moveTo (l,t), lnTo (x1,t), lnTo (r,dx1), lnTo (r,b), lnTo (l,b)"
+        );
+    }
+
+    /// `snip1Rect`'s own `pin 0 adj 50000` clamp: an authored `adj` above
+    /// the `50000` ceiling (unlike `curvedConnector*`'s own genuinely-
+    /// unbounded guides) must still resolve to the clamped `ss/2` cut, not
+    /// a cut larger than half the shorter side.
+    #[test]
+    fn snip_points_snip1rect_clamps_adj_above_50000() {
+        let clamped = PathKind::Snip1Rect { adj: 90_000 }
+            .snip_points(100, 50)
+            .expect("Snip1Rect has snip points");
+        let at_max = PathKind::Snip1Rect { adj: 50_000 }
+            .snip_points(100, 50)
+            .expect("Snip1Rect has snip points");
+        assert_eq!(
+            clamped, at_max,
+            "adj=90000 must clamp identically to adj=50000, its own ceiling"
+        );
+    }
+
+    /// `snip2SameRect` STRUCTURE at a plain, hand-verifiable `w=200,h=100`
+    /// box with *both* guides non-default and non-equal (`adj1=20000,
+    /// adj2=10000`) -- proves the top/bottom cuts are independently
+    /// resolved, not conflated: `ss=100`, `tx1=20,tx2=180`, `bx1=10,
+    /// bx2=190,by1=90`. Eight vertices, independently recomputed from
+    /// this method's own doc comment's fetched formula.
+    #[test]
+    fn snip_points_snip2samerect_matches_the_fetched_formula_with_distinct_guides() {
+        let got = PathKind::Snip2SameRect {
+            adj1: 20_000,
+            adj2: 10_000,
+        }
+        .snip_points(200, 100)
+        .expect("Snip2SameRect has snip points");
+        assert_eq!(
+            got,
+            vec![
+                (-0.8, -1.0),
+                (0.8, -1.0),
+                (1.0, -0.6),
+                (1.0, 0.8),
+                (0.9, 1.0),
+                (-0.9, 1.0),
+                (-1.0, 0.8),
+                (-1.0, -0.6),
+            ],
+            "moveTo (tx1,t), lnTo (tx2,t), lnTo (r,tx1), lnTo (r,by1), \
+             lnTo (bx2,b), lnTo (bx1,b), lnTo (l,by1), lnTo (l,tx1)"
+        );
+    }
+
+    /// `snip2SameRect` with the real fixture's own authored adjustments
+    /// (`Test_Examples/pptx/lo_oox_curvedConnectors.pptx` slide1's
+    /// "Rectangle: Top Corners Snipped 1" shape: `w=2234152,h=1300899,
+    /// adj1=50000,adj2=0`, this ticket's own confirmed-bug case) --
+    /// `adj2` at its own real ECMA default (`0`) collapses the bottom
+    /// four vertices pairwise onto the shape's own two true bottom
+    /// corners (this method's own doc comment explains why that is a
+    /// harmless degeneracy, not a bug), leaving a plain sharp-bottom,
+    /// snipped-top hexagon -- the "house/home-plate" silhouette the bug
+    /// report describes. Every expected point independently recomputed
+    /// from the fetched `<a:gdLst>` formula, not read back from the
+    /// implementation under test.
+    #[test]
+    fn snip_points_snip2samerect_matches_the_real_fixtures_own_authored_adjustments() {
+        let got = PathKind::Snip2SameRect {
+            adj1: 50_000,
+            adj2: 0,
+        }
+        .snip_points(2_234_152, 1_300_899)
+        .expect("Snip2SameRect has snip points");
+        let expected: [(f64, f64); 8] = [
+            (-0.417_721, -1.0),
+            (0.417_721, -1.0),
+            (1.0, 0.0),
+            (1.0, 1.0),
+            (1.0, 1.0),
+            (-1.0, 1.0),
+            (-1.0, 1.0),
+            (-1.0, 0.0),
+        ];
+        assert_eq!(got.len(), expected.len());
+        for (i, (&(gx, gy), &(ex, ey))) in got.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (f64::from(gx) - ex).abs() < 1e-4 && (f64::from(gy) - ey).abs() < 1e-4,
+                "point {i}: got ({gx}, {gy}), expected approximately ({ex}, {ey})"
+            );
+        }
+        assert_eq!(
+            got[4], got[3],
+            "at adj2=0 the two bottom-right vertices (by1=b, bx2=r) must \
+             coincide exactly"
+        );
+        assert_eq!(
+            got[6], got[5],
+            "at adj2=0 the two bottom-left vertices (bx1=l, by1=b) must \
+             coincide exactly"
+        );
     }
 
     /// RN-REQ-16: a rotated shape's `quad_px` must be the true (slanted)

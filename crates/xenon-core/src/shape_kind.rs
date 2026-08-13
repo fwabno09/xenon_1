@@ -1,8 +1,9 @@
 //! App K B.9's 187-preset table, this slice's still-tiny opening corner:
 //! which `p:spPr/a:prstGeom@prst` a shape declares, mapped to the
 //! [`xenon_raster::scene::PathKind`] the raster backend can actually
-//! paint distinctly (currently twenty-one distinct geometries, twenty-
-//! eight recognized `@prst` strings once aliases are counted — round 6
+//! paint distinctly (currently twenty-three distinct geometries, thirty
+//! recognized `@prst` strings once aliases are counted — round 7 added
+//! the two `snip1Rect`/`snip2SameRect` names, no new aliases; round 6
 //! added the four `curvedConnector2`/`curvedConnector3`/
 //! `curvedConnector4`/`curvedConnector5` names, no new aliases — see that
 //! type's own doc comment for the full scope statement and, in
@@ -183,9 +184,61 @@ pub fn prst_geom_kind(sp_pr_bag: &UnknownBag) -> Option<PathKind> {
             adj3: extract_named_adj_guide_value(text, "adj3")
                 .unwrap_or(CURVED_CONNECTOR_DEFAULT_ADJ),
         },
+        // Round 7: `snip1Rect`/`snip2SameRect`, App K B.9's confirmed
+        // `Test_Examples/pptx/lo_oox_curvedConnectors.pptx` bug --
+        // "Rectangle: Top Corners Snipped 1" authors `snip2SameRect`
+        // (`adj1=50000, adj2=0`), previously falling through to this same
+        // `_ => PathKind::Rect` arm, the identical "unrecognized preset,
+        // silent bounding-box fallback" failure mode round 6's own
+        // `curvedConnector*` fix already closed for other presets.
+        // Verified against the same fetched `presetShapeDefinitions.xml`
+        // copy the round-6 note cites: `snip1Rect`'s own single `adj`
+        // defaults to `16667` (the identical literal `roundRect`'s own
+        // `adj` defaults to -- a coincidence of the spec's own chosen
+        // numbers, not a shared value); `snip2SameRect`'s own `adj1` also
+        // defaults to `16667`, but its *second* guide, `adj2`, defaults
+        // to `0` -- not the same default as `adj1`, confirmed by
+        // inspection, not assumed symmetric. Both extracted the same
+        // `extract_named_adj_guide_value` way `curvedConnector3`/`4`/`5`'s
+        // own numbered guides already are. See
+        // `xenon_raster::scene::PathKind::Snip1Rect`'s own doc comment
+        // for the full fetched-formula account, including exactly where
+        // (and why) both presets' own `pin 0 adjN 50000` clamp is
+        // actually applied (not here -- these two fields are stored raw,
+        // same posture `roundRect`'s own `radius_pct1000` already has).
+        "snip1Rect" => PathKind::Snip1Rect {
+            adj: extract_adj_guide_value(text).unwrap_or(SNIP_DEFAULT_ADJ),
+        },
+        "snip2SameRect" => PathKind::Snip2SameRect {
+            adj1: extract_named_adj_guide_value(text, "adj1").unwrap_or(SNIP_DEFAULT_ADJ),
+            adj2: extract_named_adj_guide_value(text, "adj2").unwrap_or(SNIP2SAME_DEFAULT_ADJ2),
+        },
         _ => PathKind::Rect,
     })
 }
+
+/// ECMA-376's own documented default `adj`/`adj1` guide value shared by
+/// `snip1Rect`'s own single `adj` and `snip2SameRect`'s own `adj1`
+/// (`<a:gd name="adj" fmla="val 16667"/>` / `<a:gd name="adj1" fmla="val
+/// 16667"/>` respectively, in each preset's own real fetched
+/// `presetShapeDefinitions.xml` entry) — the identical literal
+/// [`ROUND_RECT_DEFAULT_ADJ`] already uses, a coincidence of ECMA-376's
+/// own chosen numbers (both presets pick the same "~1/6" default corner
+/// treatment), not a shared implementation constant reused across
+/// unrelated presets.
+const SNIP_DEFAULT_ADJ: i32 = 16_667;
+
+/// ECMA-376's own documented default value for `snip2SameRect`'s own
+/// *second* guide, `adj2` (`<a:gd name="adj2" fmla="val 0"/>` in the
+/// preset's own real fetched `presetShapeDefinitions.xml` entry) — `0`,
+/// deliberately *not* [`SNIP_DEFAULT_ADJ`]: an un-adjusted
+/// `snip2SameRect` shape (the ordinary case, matching this ticket's own
+/// confirmed-bug fixture, which authors `adj1=50000` but leaves `adj2`
+/// at this default) shows sharp bottom corners and cut top corners only
+/// — see `xenon_raster::scene::PathKind::Snip2SameRect`'s own doc
+/// comment for why that asymmetry is the preset's own real, intended
+/// "house/home-plate" appearance, not a bug.
+const SNIP2SAME_DEFAULT_ADJ2: i32 = 0;
 
 /// ECMA-376's own documented default guide value shared by every one of
 /// `curvedConnector3`/`curvedConnector4`/`curvedConnector5`'s own `adj1`/
@@ -1053,6 +1106,81 @@ mod tests {
                 adj1: -31_551,
                 adj2: 326_191,
                 adj3: 127_356,
+            })
+        );
+    }
+
+    /// Round-7 addition: `snip1Rect` with no `<a:gd name="adj">` override
+    /// at all -- must resolve to ECMA-376's own documented default
+    /// (16667), the same "absent = the spec default" posture `roundRect`'s
+    /// own `adj` test already established.
+    #[test]
+    fn prst_geom_kind_reads_snip1rect_with_no_avlst_override_as_the_ecma_default() {
+        let no_avlst = bag_with(br#"<a:prstGeom prst="snip1Rect"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(
+            prst_geom_kind(&no_avlst),
+            Some(PathKind::Snip1Rect { adj: 16_667 })
+        );
+    }
+
+    /// Round-7 addition: `snip1Rect` with a real, non-default `adj`
+    /// override -- proves the value is genuinely read, not just
+    /// recognized-and-defaulted.
+    #[test]
+    fn prst_geom_kind_reads_snip1rect_with_an_explicit_adj_override() {
+        let bag = bag_with(
+            br#"<a:prstGeom prst="snip1Rect"><a:avLst><a:gd name="adj" fmla="val 30000"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(
+            prst_geom_kind(&bag),
+            Some(PathKind::Snip1Rect { adj: 30_000 })
+        );
+    }
+
+    /// Round-7 addition: `snip2SameRect` with no `avLst` override at all
+    /// -- must resolve to each guide's own *distinct* ECMA-376 default
+    /// (`adj1=16667`, `adj2=0`, not the same value for both, unlike
+    /// `curvedConnector3`/`4`/`5`'s own shared `50000` default for every
+    /// numbered guide).
+    #[test]
+    fn prst_geom_kind_reads_snip2samerect_with_no_avlst_override_as_the_ecma_defaults() {
+        let no_avlst = bag_with(br#"<a:prstGeom prst="snip2SameRect"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(
+            prst_geom_kind(&no_avlst),
+            Some(PathKind::Snip2SameRect {
+                adj1: 16_667,
+                adj2: 0
+            })
+        );
+        let no_avlst_element = bag_with(br#"<a:prstGeom prst="snip2SameRect"/>"#);
+        assert_eq!(
+            prst_geom_kind(&no_avlst_element),
+            Some(PathKind::Snip2SameRect {
+                adj1: 16_667,
+                adj2: 0
+            }),
+            "an entirely absent <a:avLst> element (not just an empty one) \
+             must also fall back to both ECMA defaults"
+        );
+    }
+
+    /// Round-7 addition: `snip2SameRect` matching the real confirmed-bug
+    /// fixture's own authored shape (`Test_Examples/pptx/
+    /// lo_oox_curvedConnectors.pptx` slide1 "Rectangle: Top Corners
+    /// Snipped 1": `adj1=50000` explicitly overridden, `adj2=0` explicitly
+    /// authored too, matching its own real default) -- proves `adj1` is
+    /// genuinely read while `adj2` still resolves correctly even when
+    /// explicitly (not just implicitly) authored at its own default value.
+    #[test]
+    fn prst_geom_kind_reads_snip2samerect_matching_the_real_fixtures_own_authored_shape() {
+        let bag = bag_with(
+            br#"<a:prstGeom prst="snip2SameRect"><a:avLst><a:gd name="adj1" fmla="val 50000"/><a:gd name="adj2" fmla="val 0"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(
+            prst_geom_kind(&bag),
+            Some(PathKind::Snip2SameRect {
+                adj1: 50_000,
+                adj2: 0
             })
         );
     }
