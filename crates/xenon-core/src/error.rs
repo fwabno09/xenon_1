@@ -128,12 +128,42 @@ impl XnCode {
             XnCode::Internal => "E_INTERNAL",
         }
     }
+
+    /// Every catalog variant, in the frozen API-REQ-25 declaration order
+    /// above. `pub(crate)`, added this run: [`crate::schema::error_schema_json`]
+    /// walks this exact slice to build the `code`/`name` enums of the
+    /// derived `error-0.1` schema document, so a future catalog addition
+    /// (additive-only per API-REQ-25) cannot silently leave the schema
+    /// behind — the same "generated from the same constants the record
+    /// builder uses" posture this module's own doc comment already
+    /// establishes for [`ERROR_SCHEMA_VERSION`].
+    pub(crate) const ALL: &'static [XnCode] = &[
+        XnCode::Ok,
+        XnCode::InvalidArg,
+        XnCode::NotOpc,
+        XnCode::MalformedRequired,
+        XnCode::Resource,
+        XnCode::Cancelled,
+        XnCode::Range,
+        XnCode::UnknownObject,
+        XnCode::MutationRejected,
+        XnCode::Serialize,
+        XnCode::Font,
+        XnCode::Query,
+        XnCode::Busy,
+        XnCode::Encrypted,
+        XnCode::InvalidHandle,
+        XnCode::Internal,
+    ];
 }
 
 /// `error.schema.json`'s version this record shape implements
 /// (API-REQ-27). Bump alongside any field-shape change to the JSON
-/// `record()` builds.
-const ERROR_SCHEMA_VERSION: &str = "0.1";
+/// `record()` builds. `pub(crate)` as of this run: [`crate::schema::
+/// error_schema_json`] reuses this exact constant (rather than a second
+/// copy of `"0.1"`) for the same drift-proofing reason [`XnCode::ALL`]'s
+/// own doc comment states.
+pub(crate) const ERROR_SCHEMA_VERSION: &str = "0.1";
 
 /// Escape one string for embedding as a JSON string literal (quotes,
 /// backslashes, the two whitespace escapes JSON names, and the full C0

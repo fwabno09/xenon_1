@@ -1,18 +1,32 @@
 //! xenon-verify: SPEC-06 Verification and Diagnostics.
 //! Read the owning spec + its Appendix K recipes before implementing.
 //!
-//! **This crate's state**: a first, foundational slice --
-//! the DX-REQ-3..5/DX-REQ-19 Report/Diagnostic type definitions, a
-//! hand-rolled canonical JSON writer ([`json`]) standing in for the still-
-//! unapproved `serde`/`serde_json` (see `docs/PROGRESS.md`'s Blockers
-//! list), and exactly one real detector ([`off_slide`], DX-A1's off-slide
-//! sibling) wired against `xenon-layout`'s real, already-shipped geometry
-//! resolution. See [`diagnostic`]'s and [`report`]'s own module doc
-//! comments for the specific spec self-contradictions this slice had to
-//! pick a reading for -- everything else the spec assigns to this module
-//! (the other eight detectors, the three oracles, hint computation beyond
-//! `move_shape`, the tolerance registry) is honestly still unimplemented,
-//! not silently approximated.
+//! **This crate's state**: the DX-REQ-3..5/DX-REQ-19 Report/Diagnostic
+//! type definitions, a hand-rolled canonical JSON writer ([`json`])
+//! standing in for the still-unapproved `serde`/`serde_json` (see
+//! `docs/PROGRESS.md`'s Blockers list), and **three** of spec06's nine
+//! registry detector classes implemented here as pure functions over
+//! `xenon-layout`'s real, already-shipped geometry resolution:
+//! [`off_slide`], [`collision`] (DX-A2) and [`reading_order`] (DX-A4).
+//! A fourth class, `broken-reference` (DX-A5), is emitted by
+//! `xenon-core`'s own verify pass from the package-open-time rel-graph
+//! walk rather than from a detector in this crate -- spec06's own DX-A6
+//! paragraph describes exactly that split ("the detection site is
+//! upstream but the reporting contract lives here").
+//!
+//! Each detector module's own doc comment quotes its registry rule
+//! verbatim and records the spec self-contradictions it had to pick a
+//! reading for; see also [`diagnostic`]'s and [`report`]'s module doc
+//! comments for the report-shape contradictions. **Still honestly
+//! unimplemented, not silently approximated**: the remaining five
+//! classes (`overflow`, `contrast`, `font-substitution`,
+//! `unsupported-script`, `unsupported-feature`), the three oracles, hint
+//! computation beyond `move_shape`/`reorder_z`, and the tolerance
+//! registry. `overflow` in particular is blocked, not merely unstarted:
+//! its registry rule is "recorded overflow extent > 0 **after autofit**",
+//! and `xenon-layout`'s own crate doc comment lists autofit and vertical
+//! line stacking among the things it does not implement, so no recorded
+//! overflow extent exists anywhere in this workspace to threshold.
 //!
 //! **A16 report-size truncation is implemented** (Appendix H's A16 row;
 //! spec06.tex "Report size accounting (A16 mechanics)"): the per-class
@@ -28,8 +42,10 @@
 
 /// SPEC-15 OOXML Feature Coverage Matrix: the machine grid's parser +
 /// self-consistency checks. See the module's own doc comment for scope.
+pub mod collision;
 pub mod coverage;
 pub mod diagnostic;
 pub mod json;
 pub mod off_slide;
+pub mod reading_order;
 pub mod report;

@@ -21,7 +21,9 @@
 use crate::diag::Diagnostic;
 use crate::raw;
 use crate::target::resolve_spid;
-use crate::time::{parse_clock_value_ms, parse_repeat_count, ClockValue, RepeatCount};
+use crate::time::{
+    parse_clock_value_ms, parse_repeat_count, resolve_repeat, ClockValue, RepeatCount,
+};
 use crate::trigger::{parse_cond, Trigger};
 use xenon_model::object_id::ObjectId;
 use xenon_model::tree::{RawTree, ShapeTree, UnknownBag, XmlLimits};
@@ -57,7 +59,13 @@ pub struct CommonTimeNode {
     pub id: Option<u32>,
     /// `p:cTn@dur`, time-normalized (AC-REQ-11).
     pub dur_ms: Option<ClockValue>,
-    /// `p:cTn@repeatCount`, normalized (thousandths-of-a-repeat units).
+    /// `p:cTn@repeatCount`, normalized (thousandths-of-a-repeat units) —
+    /// or, when that attribute was never authored at all and `dur_ms`
+    /// resolved to [`ClockValue::Indefinite`], the AC-REQ-11-derived
+    /// [`RepeatCount::UntilNextClick`] instead (see [`resolve_repeat`]).
+    /// An explicitly authored `repeatCount` always wins over that
+    /// derivation — this field is never overwritten once it has a real,
+    /// parsed value.
     pub repeat: Option<RepeatCount>,
     /// `p:cTn@fill`, raw (unmapped in this slice).
     pub fill: Option<String>,
@@ -494,6 +502,10 @@ fn compile_common_time_node(
     let dur_ms =
         raw::attr(tree, ctn_idx, b"dur").map(|v| parse_clock_value_ms(&v, "p:cTn@dur", diags));
     let repeat = raw::attr(tree, ctn_idx, b"repeatCount").map(|v| parse_repeat_count(&v, diags));
+    // AC-REQ-11's fourth clause: "indefinite durations map to
+    // repeat.until_next_click" — a real repeatCount, when authored, is
+    // never overwritten (see `resolve_repeat`'s own doc comment).
+    let repeat = resolve_repeat(dur_ms.as_ref(), repeat);
     let fill = raw::attr(tree, ctn_idx, b"fill");
     let node_type = raw::attr(tree, ctn_idx, b"nodeType");
     let start_trigger = raw::find_child(tree, ctn_idx, b"stCondLst")
@@ -594,6 +606,12 @@ mod tests {
         assert!(!par.excl_as_par);
         assert_eq!(par.ctn.id, Some(1));
         assert_eq!(par.ctn.dur_ms, Some(ClockValue::Indefinite));
+        assert_eq!(
+            par.ctn.repeat,
+            Some(RepeatCount::UntilNextClick),
+            "AC-REQ-11: an indefinite dur with no authored repeatCount \
+             derives repeat.until_next_click"
+        );
         assert_eq!(
             par.children.len(),
             2,
@@ -706,6 +724,40 @@ mod tests {
         assert!(par.excl_as_par);
         assert_eq!(diags.len(), 1);
         assert!(matches!(&diags[0], Diagnostic::UnsupportedFeature { .. }));
+    }
+
+    /// AC-REQ-11's fourth clause, precedence half: a `p:cTn` that authors
+    /// **both** `dur="indefinite"` **and** an explicit `repeatCount` must
+    /// keep the explicit value, not have it silently replaced by the
+    /// derived `UntilNextClick` — same "authored data always wins" posture
+    /// this crate takes on target resolution (see `resolve_repeat`'s own
+    /// doc comment).
+    #[test]
+    fn indefinite_dur_does_not_override_an_explicitly_authored_repeat_count() {
+        let timing = "<p:timing><p:tnLst><p:par>\
+             <p:cTn id=\"1\" dur=\"indefinite\" repeatCount=\"2000\"/>\
+             </p:par></p:tnLst></p:timing>";
+        let xml = slide_xml("", timing);
+        let lifted = lift(&xml);
+        let mut diags = Vec::new();
+        let root = compile_timing(
+            &lifted.root_unknown,
+            PART_NAME,
+            &lifted.tree,
+            &XmlLimits::default(),
+            &mut diags,
+        )
+        .expect("compiles");
+        let TimingNode::Container(par) = root else {
+            panic!("expected Container(Par)");
+        };
+        assert_eq!(par.ctn.dur_ms, Some(ClockValue::Indefinite));
+        assert_eq!(
+            par.ctn.repeat,
+            Some(RepeatCount::CountX1000(2000)),
+            "the explicitly authored repeatCount=\"2000\" must survive, \
+             not be overwritten by the dur=\"indefinite\" derivation"
+        );
     }
 
     #[test]

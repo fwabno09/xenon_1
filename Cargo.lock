@@ -544,6 +544,9 @@ dependencies = [
 [[package]]
 name = "xenon-wasm"
 version = "0.1.0"
+dependencies = [
+ "xenon-core",
+]
 
 [[package]]
 name = "xenon-xml"

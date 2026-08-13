@@ -52,12 +52,10 @@
 //!   "Streaming commands" paragraph, is `--json`-gated and so is out of
 //!   scope along with the rest of that surface -- this module's `--all`
 //!   is human-output-only).
-//! - **No `edit`/`timeline`/`schema` commands yet.** (This bullet named
-//!   `inspect`, `verify`, `serialize` and `thumbnails` too until those
-//!   landed -- see their own paragraphs below.) `edit` in particular waits
-//!   on a mutation surface reaching the CLI: `Engine::apply_transaction`
-//!   now exists, but only three of `xenon-model`'s 36 write primitives are
-//!   reachable through it. The dispatcher in `main` below is the
+//! - **Every SPEC-11 command this workspace can honestly wire now exists.**
+//!   (This bullet named `inspect`, `verify`, `serialize`, `thumbnails`,
+//!   `timeline`, `schema`, and `edit` in turn until each landed -- see
+//!   their own paragraphs below.) The dispatcher in `main` below is the
 //!   authoritative list of what exists.
 //!
 //! **`xenon open FILE [--json]` landed this run** (SPEC-11's own command
@@ -71,14 +69,19 @@
 //! "Self-contained machine-output contract" section in one documented way:
 //! that section says a failed operation's error record belongs on
 //! **stdout** as its own JSON document under `--json` (`"the error-0.1
-//! record on exit 2"`), but this codebase has no published `error-0.1`
-//! schema anywhere yet (CLI-REQ-10 forbids inventing CLI-private JSON
-//! shapes, and the engine itself has no error-record surface to wrap, the
-//! same honest gap this module's doc comment already records for
-//! `render`'s own missing `--json`) -- so `open`'s own error path prints a
-//! human-readable message to stderr in both modes, `--json` or not, rather
-//! than fabricate a schema. No stdin (`-` for `FILE`) support yet either
-//! (CLI-REQ-9), the same omission `render` already has.
+//! record on exit 2"`). At the time this paragraph was first written, this
+//! codebase had no published `error-0.1` schema at all; as of `xenon
+//! schema --kind error` (landed a later run, see this module's own
+//! top-of-file doc comment) that is no longer true -- a derived
+//! `error-0.1.schema.json` document now exists and [`XnError::record`]
+//! already builds the exact shape it describes. `open`'s own error path is
+//! left as it was regardless (a human-readable message to stderr in both
+//! modes, `--json` or not): wiring `open --json`'s failure case onto
+//! stdout's error record is a real, separable change to this command's own
+//! behavior, out of scope for the schema-publication work that closed the
+//! other half of this gap, and not attempted here rather than done
+//! partially. No stdin (`-` for `FILE`) support yet either (CLI-REQ-9), the
+//! same omission `render` already has.
 //!
 //! **Exit codes.** SPEC-11 has two textually different exit-code
 //! descriptions: CLI-REQ-2's "v1.5 retained" paragraph names only three
@@ -122,11 +125,12 @@
 //! and the "Self-contained machine-output contract" section's own
 //! single-document-commands list (which names `inspect`, not `read`).
 //! Narrower than SPEC-11's full citation in the same two documented ways
-//! `open` already has: no published `error-0.1` schema (a failed
-//! `inspect --json` prints a human-readable message to stderr, not a
-//! stdout JSON error record), and no `--query`/`--kind`/`--paginate`
-//! selection surface (always the full slide/master/notes-master list, no
-//! NDJSON streaming).
+//! `open` already has: `inspect --json` still prints a human-readable
+//! message to stderr on failure rather than an `error-0.1` record on
+//! stdout (see `open`'s own paragraph above for why -- unchanged by
+//! `xenon schema --kind error` landing later -- for the same reason), and
+//! no `--query`/`--kind`/`--paginate` selection surface (always the full
+//! slide/master/notes-master list, no NDJSON streaming).
 //!
 //! `inspect`'s own `--json` shape embeds real, package-authored part names
 //! verbatim (unlike `open`'s own `{slides,parts,variant}` shape, where
@@ -234,6 +238,7 @@
 //!   something this wiring can paper over.
 //! - **No stdin (`-` for `FILE`)**, the same CLI-REQ-9 omission every
 //!   other command here already has.
+//!
 //! **`xenon thumbnails FILE [--slide N] [--px PX] -o OUT.png` landed this
 //! run** (SPEC-11's own command-reference row: `xenon thumbnails <file>`
 //! / `--px <n>` (default 256) / `--out <dir>`). It is the first command in
@@ -340,6 +345,130 @@
 //! recorded `manifest.json` `"op"` field
 //! ([`xenon_core::bundle::reproduce_debug_bundle`]) and reproduces
 //! whichever operation the bundle actually captured.
+//!
+//! **`xenon edit FILE --txn TXN.json -o OUT.pptx [--dry-run] [--json]`
+//! landed this run** (SPEC-11 v1.9 expansion's own row: `xenon edit FILE
+//! --txn TXN.json -o OUT.pptx [--changeset-out CS.json] [--dry-run]`). It
+//! is the CLI wiring for [`xenon_core::engine::Engine::apply_transaction`]
+//! (DM-REQ-17/18) -- reads `FILE` and the JSON transaction named by
+//! `--txn` (a file **path**, per the spec citation above; there is no
+//! literal-JSON flag value, unlike `render`/`thumbnails`' inline numeric
+//! flags), calls `apply_transaction` exactly once, and on success writes
+//! [`Engine::document_bytes`] to `-o` (mirroring `serialize`'s own
+//! bytes-to-`-o` convention) while printing the engine's own result JSON
+//! (`{"result_version":"0.1","applied":[...],"dirty_parts":[...]}`)
+//! verbatim (CLI-REQ-3/CLI-REQ-10 -- no CLI-private reshaping, same
+//! posture `verify`'s report and `serialize`'s loss summary already have).
+//!
+//! **What this adds is reach, not capability (CLI-INV-1), and the reach is
+//! narrow.** `xenon_core::transaction`'s own module doc comment (that
+//! module is `pub(crate)`, not reachable from here, hence plain text
+//! rather than an intra-doc link -- see
+//! `crates/xenon-core/src/transaction.rs`) is explicit that DM-REQ-17's
+//! frozen v0.1 op grammar covers exactly **three of `xenon_model::edit`'s
+//! 36 write primitives** -- `set_run_text`, `set_shape_transform`,
+//! `reset_all` -- and that `add_slide` (a fourth working `Engine` mutation
+//! method) is deliberately not wired into the op set because it is not in
+//! that whitelist. This command inherits that same three-op grammar
+//! exactly and cannot widen it: a `--txn` file naming any other op comes
+//! back as the engine's own `E_INVALID_ARG`, unedited, exactly as it would
+//! from any other caller of `apply_transaction`. This is DM-REQ-17's own
+//! frozen v0.1 whitelist, not an arbitrary limit this CLI layer invented.
+//!
+//! **`--dry-run`**: SPEC-11's own sentence is "validates and prints the
+//! would-be result JSON without serializing (agent preflight); rejection
+//! prints the per-op table (C.6.6) and exits 1." This command reads
+//! "without serializing" as "the same real `apply_transaction` call, just
+//! skip the `-o` write" -- there is no separate validate-only entry point
+//! anywhere in `xenon-core` to call instead, and inventing one that
+//! re-derives DM-REQ-17's rules a second time would be exactly the
+//! CLI-INV-1 violation this file's own doc comment warns against
+//! everywhere else. Concretely: `--dry-run` opens a private, process-local
+//! `Engine` (the same one every invocation of this binary opens fresh),
+//! calls `apply_transaction` for real so validation is the engine's own
+//! and not reimplemented, prints the result JSON, and returns without
+//! ever calling `fs::write` -- nothing persists past process exit either
+//! way, since this CLI keeps no session across invocations. On a
+//! REJECTED transaction under `--dry-run` specifically, this command
+//! exits **1**, matching that one sentence's literal exit code -- narrower
+//! than the general v1.9 exit-code-matrix mapping every other command
+//! here uses ([`xn_error_exit_code`]'s 2-or-3 split), and deliberately so:
+//! this is the one place SPEC-11 names a different exit code for the
+//! identical engine failure depending on a flag. A non-`--dry-run` run
+//! that gets the identical rejection uses the general mapping instead (2
+//! or 3), because outside `--dry-run` this sentence does not apply.
+//!
+//! **The "per-op table (C.6.6)" is not implemented, and cannot be
+//! honestly faked.** No Appendix L exists anywhere as an actual document
+//! in `specs/`: `specs/spec01.tex`, `spec09.tex` and this file's own
+//! `spec11.tex` all cite section numbers inside it -- including this very
+//! C.6.6 -- but the appendix itself is not a file this workspace ships
+//! (checked by `grep`, not assumed). A rejected `--dry-run` therefore
+//! prints the engine's own `XnError` display (the same
+//! `"{name} ({stage}): {message}"` line every other command's stderr
+//! already uses) rather than a table format nothing here defines.
+//!
+//! **`--changeset-out CS.json` is not implemented and is rejected as an
+//! unrecognized flag** (exit 3) -- the same posture `verify`'s own
+//! `--no-raster`/`--reference`/... flags already have; see that command's
+//! own paragraph above for why an accepted-but-inert flag is worse than an
+//! absent one. Two independent reasons, both real: (1) App. E's `{txn_id,
+//! seq, op, target, old, new}` ChangeSet projection does not exist --
+//! `Engine::apply_transaction`'s own doc comment already records that no
+//! `txn_id` generation counter or `seq` field exists anywhere in this
+//! workspace; and (2) even the untyped `Engine::last_changeset` this
+//! session already tracks is not nameable from this crate at all under
+//! ARCH-REQ-1 -- its `ChangeSet` return type lives in
+//! `xenon_opc::changeset`, which `xenon-core` imports privately and never
+//! re-exports (grepped: no `pub use` of it anywhere in
+//! `crates/xenon-core/src/`), and `xenon-cli`'s own `Cargo.toml` depends
+//! on `xenon-core` only (ARCH-REQ-1's edge set, enforced by
+//! `crates/xenon-core/tests/layer_check.rs` against dev-dependencies too).
+//!
+//! Narrower than SPEC-11's full `edit` citation in one more documented
+//! way: no stdin (`-` for `FILE` or `--txn`), the same CLI-REQ-9 omission
+//! every other command here already has.
+//!
+//! **`xenon timeline FILE [--slide N] [--json]` landed this run**
+//! (`docs/Gaps.md` §3's "`timeline`: **Absent** -- Consistent with
+//! `xenon-anim` isolation" finding; SPEC-11's own row: `xenon timeline
+//! <file>` / `--slide <n>` / "IR JSON"): a thin wrapper over
+//! [`xenon_core::engine::Engine::compile_timeline`]. See
+//! [`run_timeline`]'s own doc comment for the exit-code matrix and for why
+//! `--json` is accepted but changes nothing (this row's own "Output/exit"
+//! column names exactly one shape, unlike `verify`/`inspect`/`serialize`'s
+//! own rows). **The honesty this command is required to carry**: the IR
+//! document this prints is a real, computed compile of the slide's
+//! `p:timing` block, but `xenon_core::timeline`'s own module doc comment
+//! states plainly that its emitter fills only seven of Appendix E §3's
+//! roughly thirty leaf fields (no `transition`/`edges`/`media_deps`/
+//! `effect`/`class`/... -- the compiler behind it does not model them).
+//! [`TIMELINE_PARTIAL_IR_CAVEAT`] carries that same statement to stderr on
+//! every successful run, `--json` or not -- the same posture
+//! [`SERIALIZE_LOSS_CAVEAT`] already established above for `serialize`'s
+//! own honesty requirement.
+//!
+//! **`xenon schema --kind K [--json]` landed this run** (`docs/Gaps.md`
+//! §3's "`schema`: **Absent** -- No published JSON Schema documents to
+//! print" finding; SPEC-11's own row: `xenon schema` / `--kind
+//! report|modelview|ir|changeset` / "the JSON Schema document"): a thin
+//! wrapper over [`xenon_core::schema::schema_document`]. **What landing
+//! this command actually found, stated up front because it changes what
+//! the command can honestly do**: a repository-wide search (recorded in
+//! full in `xenon_core::schema`'s own module doc comment) confirms
+//! `appendix/appL-body.tex`'s own P0 register -- the thirteen
+//! `.schema.json` artifacts SPEC-11/CLI-REQ-10 presuppose (P0-15) are
+//! explicitly still open, and none exists anywhere in this repository.
+//! So `xenon schema --kind K` is honest by refusal for six of the seven
+//! kinds it accepts (`report`, `modelview`, `ir`, `changeset`,
+//! `lossreport`, `frames-metadata`, `version`): each prints a
+//! kind-specific, checked reason to stderr and exits 2, never a
+//! transcribed-from-prose or invented document. Only `--kind error`
+//! actually publishes something, and even that is *derived* from
+//! [`xenon_core::error::XnCode`]'s real, frozen catalog rather than
+//! copied from any spec text -- see [`run_schema`]'s own doc comment for
+//! the exit-code matrix and `xenon_core::schema`'s own doc comment for
+//! exactly how strong a claim "published" is for that one kind.
 #![forbid(unsafe_code)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -359,6 +488,7 @@ use xenon_core::obs::{self, Level, TraceId};
 use xenon_core::open::open_summary;
 use xenon_core::pdf::render_all_slides_pdf;
 use xenon_core::render::{render_all_slides, render_slide_by_index, CliRenderError};
+use xenon_core::schema::{known_kinds, schema_document, SchemaError};
 use xenon_core::verify::verify_document;
 
 const USAGE: &str = "\
@@ -372,6 +502,9 @@ usage:
     xenon verify FILE [--json] [--fail-on error|warning|info|never]
     xenon debug-bundle FILE [--op render|verify] [--slide N] [--scale S] [--format F] [--include-input] -o OUT.zip
     xenon repro BUNDLE.zip [--input FILE] [--force]
+    xenon edit FILE --txn TXN.json [-o OUT.pptx | --dry-run] [--json]
+    xenon timeline FILE [--slide N] [--json]
+    xenon schema --kind report|modelview|ir|changeset|lossreport|frames-metadata|version|error [--json]
     xenon version
 
     FILE           path to a .pptx package
@@ -413,9 +546,10 @@ usage:
                    reports)
     --check        (serialize only) round-trip and report, write nothing;
                    mutually exclusive with -o
-    --json         (open/inspect/serialize only) print the summary /
-                   model-view / loss report as one JSON document on stdout
-                   instead of human-readable lines
+    --json         (open/inspect/serialize/edit only) print the summary /
+                   model-view / loss report / apply_transaction result as
+                   one JSON document on stdout instead of human-readable
+                   lines
     --op OP        (debug-bundle only) which operation to capture, 'render'
                    (default) or 'verify' -- 'verify' runs
                    xenon_core::verify::verify_document instead of a render
@@ -431,6 +565,23 @@ usage:
                    recorded input SHA-256, never trusted blindly
     --force        (repro only) proceed despite an engine-version mismatch
                    between the bundle and this binary (SPEC-19 Edge cases)
+    --txn TXN.json (edit only) path to a JSON file holding the transaction
+                   ({\"ops\":[...]}) passed verbatim to
+                   Engine::apply_transaction; NOT a literal JSON value on
+                   the command line (SPEC-11's own --txn TXN.json citation
+                   names a file)
+    --dry-run      (edit only) apply_transaction runs for real against a
+                   private, process-local Engine and its result JSON
+                   prints, but nothing is written to -o; mutually
+                   exclusive with -o. A REJECTED transaction under
+                   --dry-run exits 1 (SPEC-11's own edit citation),
+                   narrower than every other command's usual 2-or-3 split
+                   -- see crates/xenon-cli/src/main.rs's own doc comment
+    --kind K       (schema only) which JSON Schema document to print; only
+                   \"error\" is actually published today -- every other
+                   kind prints a checked reason to stderr and exits 2
+                   (xenon_core::schema's own module doc comment has the
+                   full repository-wide search behind this)
 
 `debug-bundle --op verify` covers SPEC-19 OBS-REQ-7's `report.json` member
 (a real xenon_core::verify::verify_document run); `stage_trace.json` still
@@ -451,10 +602,31 @@ runs, the report is a fixed constant labelled \"detector\":\"not-run\", and
 SPEC-11's \"exit 1 if unexplained > 0\" gate consequently cannot fire. The
 full statement is printed to stderr on every successful `serialize` run.
 
+`edit` reaches Engine::apply_transaction, whose frozen v0.1 op grammar
+covers only 3 of xenon_model::edit's 36 write primitives (set_run_text,
+set_shape_transform, reset_all -- DM-REQ-17's own whitelist, not a limit
+this CLI invented); --changeset-out is not implemented and is rejected as
+an unrecognized flag (exit 3) -- see crates/xenon-cli/src/main.rs's own
+doc comment for why.
+
+`timeline`'s IR document is PARTIAL: xenon-anim's compiler does not model
+transitions, edges, media dependencies, or per-node effect/class
+classification, so those fields never appear regardless of what the slide
+actually authors. The full statement is printed to stderr on every
+successful `timeline` run.
+
+`schema --kind K` publishes exactly one kind today, `error` -- every other
+kind SPEC-11/CLI-REQ-10 name (report, modelview, ir, changeset, lossreport,
+frames-metadata, version) prints a checked, kind-specific reason to stderr
+and exits 2 rather than a fabricated document; no `.schema.json` artifact
+exists anywhere in this repository (xenon_core::schema's own module doc
+comment records the repository-wide search).
+
 Only `render` (single-slide or --all batch), `thumbnails`, `serialize`,
-`open`, `inspect`, `verify`, `debug-bundle`, `repro`, and `version` exist
-so far -- see crates/xenon-cli/src/main.rs's own doc comment for the
-SPEC-11 subset this covers.";
+`open`, `inspect`, `verify`, `debug-bundle`, `repro`, `edit`, `timeline`,
+`schema`, and `version` exist so far -- see
+crates/xenon-cli/src/main.rs's own doc comment for the SPEC-11 subset
+this covers.";
 
 fn main() -> ExitCode {
     let _obs_guard = obs::install_from_env(env!("CARGO_PKG_VERSION"));
@@ -468,6 +640,9 @@ fn main() -> ExitCode {
         Some("verify") => run_verify(&args[1..]),
         Some("debug-bundle") => run_debug_bundle(&args[1..]),
         Some("repro") => run_repro(&args[1..]),
+        Some("edit") => run_edit(&args[1..]),
+        Some("timeline") => run_timeline(&args[1..]),
+        Some("schema") => run_schema(&args[1..]),
         Some("version") => run_version(),
         Some("--help") | Some("-h") => {
             eprintln!("{USAGE}");
@@ -485,14 +660,20 @@ fn main() -> ExitCode {
 }
 
 /// CLI-REQ-6: "prints engine + schema versions triple". Only the engine
-/// half of that triple is meaningful yet -- there is no published JSON
-/// schema surface for a "schema version" to name (CLI-REQ-10 is still
-/// entirely unimplemented, see this module's own doc comment) -- so this
-/// prints the crate version alone rather than fabricate a schema version
-/// number nothing publishes.
+/// half of that triple is meaningful yet. `xenon schema` (landed this run,
+/// see this module's top-of-file doc comment) makes CLI-REQ-10 no longer
+/// *entirely* unimplemented, but it publishes exactly one kind (`error`,
+/// version `0.1`, [`xenon_core::error::ERROR_SCHEMA_VERSION`]) of the
+/// seven SPEC-11/CLI-REQ-10 name -- there is no single "schema version"
+/// that would honestly describe six unpublished kinds and one published
+/// one at once, so this still prints the crate version alone rather than
+/// invent a triple-wide number nothing coherent backs. `xenon schema
+/// --kind error` is where a caller who wants the one real version number
+/// finds it (inside the document itself, `properties.error_version`).
 fn run_version() -> ExitCode {
     println!(
-        "xenon {} (engine only; no published JSON schema surface yet, see CLI-REQ-10)",
+        "xenon {} (engine version only; run `xenon schema --kind error` for the one \
+         published JSON schema, see CLI-REQ-10)",
         env!("CARGO_PKG_VERSION")
     );
     ExitCode::SUCCESS
@@ -1777,6 +1958,211 @@ fn run_serialize(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+struct EditArgs {
+    file: String,
+    /// `--txn TXN.json`: a file **path** (SPEC-11's own citation names a
+    /// file, not an inline value), read whole and passed to
+    /// `Engine::apply_transaction` byte-for-byte -- this crate parses none
+    /// of it (CLI-INV-1; `xenon_core::transaction`'s grammar, not
+    /// nameable from here since that module is `pub(crate)`, is the only
+    /// parser).
+    txn_path: String,
+    /// `Some` iff the post-apply bytes are to be written. There is
+    /// deliberately no separate `dry_run: bool` field: [`parse_edit_args`]
+    /// enforces that `--dry-run` and `-o` are mutually exclusive AND that
+    /// exactly one of them is present, so `out.is_none()` **is**
+    /// `--dry-run` mode, as a parser postcondition rather than as two
+    /// fields that could drift out of agreement (same pattern
+    /// `SerializeArgs`'s own `out` field already uses for `--check`).
+    out: Option<String>,
+    json: bool,
+}
+
+/// Hand-rolled flag parsing, same posture as [`parse_render_args`]'s own
+/// doc comment. `--changeset-out CS.json` is a SPEC-11-named flag that
+/// falls through to the `unrecognized flag` arm (exit 3) rather than being
+/// accepted and silently ignored -- see this module's own top-of-file doc
+/// comment for the two independent reasons it is not implemented.
+fn parse_edit_args(args: &[String]) -> Result<EditArgs, String> {
+    let mut file: Option<String> = None;
+    let mut txn_path: Option<String> = None;
+    let mut out: Option<String> = None;
+    let mut dry_run = false;
+    let mut json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--txn" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "--txn requires a value".to_string())?;
+                txn_path = Some(v.clone());
+            }
+            "-o" | "--out" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "-o/--out requires a value".to_string())?;
+                out = Some(v.clone());
+            }
+            "--dry-run" => dry_run = true,
+            "--json" => json = true,
+            "--changeset-out" => {
+                return Err(
+                    "--changeset-out is not implemented: SPEC-11's own App. L C.6.6 ChangeSet \
+                     result-projection schema (txn_id/seq) is not published anywhere in this \
+                     workspace, and even the untyped ChangeSet this session already tracks is \
+                     not nameable from xenon-cli under ARCH-REQ-1 -- see \
+                     crates/xenon-cli/src/main.rs's own doc comment"
+                        .to_string(),
+                );
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unrecognized flag {other:?}"));
+            }
+            positional if file.is_none() => {
+                file = Some(positional.to_string());
+            }
+            extra => {
+                return Err(format!("unexpected extra argument {extra:?}"));
+            }
+        }
+        i += 1;
+    }
+
+    let file = file.ok_or_else(|| "missing required FILE argument".to_string())?;
+    let txn_path = txn_path.ok_or_else(|| "missing required --txn TXN.json".to_string())?;
+    if dry_run && out.is_some() {
+        return Err("--dry-run writes nothing; it cannot be combined with -o/--out".to_string());
+    }
+    if !dry_run && out.is_none() {
+        return Err(
+            "missing required -o/--out OUT.pptx (or pass --dry-run to write nothing)".to_string(),
+        );
+    }
+    Ok(EditArgs {
+        file,
+        txn_path,
+        out,
+        json,
+    })
+}
+
+/// `xenon edit FILE --txn TXN.json [-o OUT.pptx | --dry-run] [--json]`
+/// (SPEC-11 v1.9 expansion's own row) over [`Engine::apply_transaction`].
+/// See this module's own top-of-file doc comment for: the exact 3-of-36
+/// write-primitive scope this inherits from DM-REQ-17's frozen v0.1 op
+/// grammar (not a limit invented here), why `--dry-run`'s rejection exit
+/// code (1) differs from every other command's usual 2-or-3 split, and why
+/// `--changeset-out` is rejected rather than silently ignored.
+///
+/// Exit codes: 0 applied (and, absent `--dry-run`, written to `-o`); 1
+/// ONLY for a `--dry-run` run whose transaction was rejected (SPEC-11's
+/// own edit-citation sentence); 2 the engine said no -- `Package::open`
+/// failed on `FILE`, or (outside `--dry-run`) `apply_transaction` rejected
+/// the transaction with a non-`E_INVALID_ARG` code, or an `-o` write's own
+/// `E_*` (there is none today: `fs::write` failures are reported as exit 4
+/// instead, per the same input/output-vs-engine split every other command
+/// here uses); 3 usage (bad/missing/extra flags, `--changeset-out`, or
+/// (outside `--dry-run`) `apply_transaction` rejecting with
+/// `E_INVALID_ARG` at its own `apply_transaction` stage -- a malformed
+/// `--txn` file is the caller's mistake, not the document's, the same
+/// `render`-established precedent [`xn_error_exit_code`] already encodes);
+/// 4 `FILE`/`--txn` could not be read, or `-o` could not be written.
+fn run_edit(args: &[String]) -> ExitCode {
+    let parsed = match parse_edit_args(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("xenon edit: {e}\n{USAGE}");
+            return ExitCode::from(3);
+        }
+    };
+
+    let bytes = match fs::read(&parsed.file) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("xenon edit: cannot read {:?}: {e}", parsed.file);
+            return ExitCode::from(4);
+        }
+    };
+
+    let txn_json = match fs::read_to_string(&parsed.txn_path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("xenon edit: cannot read {:?}: {e}", parsed.txn_path);
+            return ExitCode::from(4);
+        }
+    };
+
+    let mut engine = match open_engine_for("edit", &bytes) {
+        Ok(e) => e,
+        Err(code) => return ExitCode::from(code),
+    };
+
+    let result_json = match engine.apply_transaction(&txn_json) {
+        Ok(json) => json,
+        Err(e) => {
+            // CLI-REQ-2: exit-2/3 failures name their E_* code on stderr,
+            // same convention as every other command in this file. No
+            // "per-op table (C.6.6)" exists to print instead -- see this
+            // module's own top-of-file doc comment for why that citation
+            // cannot be honestly implemented.
+            eprintln!("xenon edit: {e}");
+            if parsed.out.is_none() {
+                // SPEC-11's own edit-citation sentence: "rejection ...
+                // exits 1" is written specifically for --dry-run, and
+                // applies to ANY apply_transaction rejection under it
+                // (E_INVALID_ARG or E_MUTATION_REJECTED alike) -- this is
+                // the one command/flag combination where that sentence
+                // overrides the general v1.9 matrix mapping.
+                return ExitCode::from(1);
+            }
+            return ExitCode::from(xn_error_exit_code(&e));
+        }
+    };
+
+    match &parsed.out {
+        None => {
+            // --dry-run: apply_transaction already ran for real against
+            // this process-local Engine (validation is the engine's own,
+            // never reimplemented here per CLI-INV-1) -- only the -o write
+            // is skipped, and nothing survives this process's exit either
+            // way.
+            if parsed.json {
+                println!("{result_json}");
+            } else {
+                println!("xenon edit: dry run OK for {}: {result_json}", parsed.file);
+            }
+        }
+        Some(out_path) => {
+            // Engine::document_bytes's own doc comment: "exactly what the
+            // last successful mutation produced", not a re-serialize with
+            // serialize's zero-silent-loss check -- apply_transaction's
+            // own adopt_mutation step is what already produced these
+            // bytes.
+            let out_bytes = engine.document_bytes();
+            if let Err(e) = fs::write(out_path, out_bytes) {
+                eprintln!("xenon edit: cannot write {out_path:?}: {e}");
+                return ExitCode::from(4);
+            }
+            if parsed.json {
+                println!("{result_json}");
+                eprintln!("xenon edit: wrote {out_path} ({} bytes)", out_bytes.len());
+            } else {
+                println!(
+                    "edited {} -> {out_path} ({} bytes)",
+                    parsed.file,
+                    out_bytes.len()
+                );
+                println!("{result_json}");
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 struct DebugBundleArgs {
     file: String,
     op: String,
@@ -2060,6 +2446,281 @@ fn run_repro(args: &[String]) -> ExitCode {
         }
         Err(e) => {
             eprintln!("xenon repro: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// The statement `xenon timeline` prints to stderr after every successful
+/// compile, `--json` or not -- same unconditional/stderr-only posture
+/// [`SERIALIZE_LOSS_CAVEAT`] already established for `serialize`'s own
+/// honesty requirement, and for the same reason: a machine-readable
+/// document that looks complete but is not needs the gap stated in words,
+/// not left for a reader to discover by comparing against Appendix E
+/// themselves. `xenon_core::timeline`'s own module doc comment is the
+/// source of the "seven of about thirty" count and the field list below;
+/// this constant restates it rather than letting `xenon-cli` grow its own,
+/// possibly-drifting account of the same gap.
+///
+/// A `const` (not an inline `eprintln!`) for the same reason
+/// `SERIALIZE_LOSS_CAVEAT` is: a test can assert the exact user-facing
+/// text, and this file has exactly one place the wording can be weakened.
+const TIMELINE_PARTIAL_IR_CAVEAT: &str = "\
+xenon timeline: NOTE -- this IR document is PARTIAL, not the full Appendix E
+  section 3 schema. xenon-anim's compiler does not model transitions, edges,
+  media dependencies, or per-node effect/class classification, so this
+  document never carries \"transition\", \"edges\", \"media_deps\", \"effect\",
+  \"class\", \"delay_ms\", \"dir\", \"iterate\", or \"autoreverse\" -- not because
+  this slide lacks them, but because nothing in this build computes them yet.
+  What IS real: node identity, kind, target object, duration, children,
+  triggers, and reasons for every timing node this build understands, in
+  AC-REQ-10's own id order. See xenon_core::timeline's own module doc
+  comment for the exact field-by-field account this note summarizes.";
+
+struct TimelineArgs {
+    file: String,
+    /// SPEC-11 surface units: 1-based, the same convention every other
+    /// `--slide` flag in this file uses. Converted to the engine's 0-based
+    /// index exactly once, in [`run_timeline`].
+    slide_1based: u32,
+}
+
+/// Hand-rolled flag parsing, same posture as [`parse_render_args`]'s own
+/// doc comment. `--json` is accepted and silently ignored -- see
+/// [`run_timeline`]'s own doc comment for why this command has only one
+/// output shape to print in either mode.
+///
+/// `--slide 0` is rejected here as a usage error, the same posture
+/// [`parse_thumbnails_args`] already takes and for the same reason
+/// (SPEC-11's `--slide` is 1-based; the first slide is `--slide 1`).
+fn parse_timeline_args(args: &[String]) -> Result<TimelineArgs, String> {
+    let mut file: Option<String> = None;
+    let mut slide: Option<u32> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--slide" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "--slide requires a value".to_string())?;
+                let n: u32 = v
+                    .parse()
+                    .map_err(|_| format!("--slide value {v:?} is not a non-negative integer"))?;
+                slide = Some(n);
+            }
+            "--json" => {}
+            other if other.starts_with('-') => {
+                return Err(format!("unrecognized flag {other:?}"));
+            }
+            positional if file.is_none() => {
+                file = Some(positional.to_string());
+            }
+            extra => {
+                return Err(format!("unexpected extra argument {extra:?}"));
+            }
+        }
+        i += 1;
+    }
+
+    let file = file.ok_or_else(|| "missing required FILE argument".to_string())?;
+    let slide_1based = slide.unwrap_or(1);
+    if slide_1based == 0 {
+        return Err(
+            "--slide is 1-based (SPEC-11); 0 names no slide -- the first slide is --slide 1"
+                .to_string(),
+        );
+    }
+    Ok(TimelineArgs { file, slide_1based })
+}
+
+/// `xenon timeline FILE [--slide N] [--json]` (SPEC-11's own command
+/// reference row: `xenon timeline <file>` / `--slide <n>` / "IR JSON") -- a
+/// thin wrapper over [`xenon_core::engine::Engine::compile_timeline`]
+/// (App L C.2 / API-REQ-18), which owns the whole `xenon-anim` compile;
+/// this file adds no compilation capability of its own (CLI-INV-1).
+///
+/// **`--json` is accepted but changes nothing.** Unlike `verify`/`inspect`/
+/// `serialize`, whose SPEC-11 rows literally say "... JSON (`--json`) or
+/// human summary", this row's own "Output/exit" column names exactly one
+/// shape -- "IR JSON" -- with no alternate human form documented anywhere.
+/// So this command prints the same thing in either mode:
+/// `Engine::compile_timeline`'s own JSON document, verbatim, on stdout,
+/// nothing else (CLI-REQ-3/8). `--json` is still parsed and accepted --
+/// CLI-REQ-8 lists `timeline` among the "single-document commands", so a
+/// script that always passes the flag must not be refused -- it is simply
+/// a no-op here, unlike its meaningful use in `open`/`inspect`/`verify`/
+/// `serialize` above.
+///
+/// **The honesty this command is required to carry**, per this run's own
+/// brief: [`TIMELINE_PARTIAL_IR_CAVEAT`] goes to stderr on every successful
+/// compile, `--json` or not -- the same unconditional/stderr-only posture
+/// [`SERIALIZE_LOSS_CAVEAT`] already established for `serialize`'s own
+/// honesty requirement, for the same reason (stderr costs stdout's
+/// one-JSON-document rule nothing).
+///
+/// Exit codes: 0 compiled (compilation itself never fails -- App L C.2
+/// says problems become `diagnostics[]` entries inside the document, see
+/// `Engine::compile_timeline`'s own doc comment); 2 the engine said no
+/// about the *document* (a package that will not open, `E_RANGE` for a
+/// `--slide N` past the end of this deck); 3 usage (bad/extra flags,
+/// `--slide 0`, missing FILE); 4 the input file could not be read.
+fn run_timeline(args: &[String]) -> ExitCode {
+    let parsed = match parse_timeline_args(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("xenon timeline: {e}\n{USAGE}");
+            return ExitCode::from(3);
+        }
+    };
+
+    let bytes = match fs::read(&parsed.file) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("xenon timeline: cannot read {:?}: {e}", parsed.file);
+            return ExitCode::from(4);
+        }
+    };
+
+    let mut engine = match open_engine_for("timeline", &bytes) {
+        Ok(e) => e,
+        Err(code) => return ExitCode::from(code),
+    };
+
+    // The ONE index conversion in this command -- see
+    // `parse_thumbnails_args`'s own comment for why this cannot underflow
+    // (`--slide 0` was already rejected during parsing).
+    let slide_0based = parsed.slide_1based - 1;
+
+    let ir = match engine.compile_timeline(slide_0based) {
+        Ok(doc) => doc,
+        Err(e) => {
+            let code = xn_error_exit_code(&e);
+            eprintln!("xenon timeline: {e}");
+            if e.code() == XnCode::Range.as_i32() {
+                eprintln!(
+                    "xenon timeline: (--slide {} is 1-based per SPEC-11; the engine's index \
+                     space is 0-based per API-REQ-4/5, so it was passed as index {slide_0based})",
+                    parsed.slide_1based
+                );
+            }
+            return ExitCode::from(code);
+        }
+    };
+
+    println!("{ir}");
+    eprintln!("{TIMELINE_PARTIAL_IR_CAVEAT}");
+    ExitCode::SUCCESS
+}
+
+struct SchemaArgs {
+    /// `None` means no `--kind` was given at all -- a usage error (see
+    /// [`run_schema`]'s own doc comment for why this command does not
+    /// invent a no-flag "list everything" mode SPEC-11 never describes).
+    kind: Option<String>,
+}
+
+/// Hand-rolled flag parsing, same posture as [`parse_render_args`]'s own
+/// doc comment. `--json` is accepted and silently ignored, for the same
+/// reason [`parse_timeline_args`]'s own doc comment gives: the document
+/// this command prints is already the one and only JSON Schema document,
+/// with no separate human-summary form to switch away from.
+fn parse_schema_args(args: &[String]) -> Result<SchemaArgs, String> {
+    let mut kind: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--kind" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "--kind requires a value".to_string())?;
+                kind = Some(v.clone());
+            }
+            "--json" => {}
+            other if other.starts_with('-') => {
+                return Err(format!("unrecognized flag {other:?}"));
+            }
+            extra => {
+                return Err(format!("unexpected extra argument {extra:?}"));
+            }
+        }
+        i += 1;
+    }
+
+    Ok(SchemaArgs { kind })
+}
+
+/// `xenon schema --kind report|modelview|ir|changeset [--json]` (SPEC-11's
+/// own command-reference row) -- a thin wrapper over
+/// [`xenon_core::schema::schema_document`], which owns the whole
+/// publication decision; this file adds no schema content of its own
+/// (CLI-INV-1). Takes no FILE: SPEC-11's row names none, and
+/// `xenon_core::schema` needs none -- every kind's publication status is a
+/// fact about this BUILD, not about any one document.
+///
+/// **`--kind` is required.** CLI-REQ-10 frames this command as "CLI is
+/// self-describing for agents", which could argue for a no-flag mode that
+/// lists every kind -- but neither SPEC-11's row nor CLI-REQ-10's own
+/// sentence describes one, and inventing CLI surface nothing asks for is
+/// exactly what this codebase's own scope discipline (see this module's
+/// top-of-file doc comment, repeated at every landed command) argues
+/// against. A caller who wants the known-kinds list gets it for free in
+/// the usage error `--kind` alone, or any unknown `--kind`, already
+/// prints.
+///
+/// **What "the JSON Schema document" actually is here**, per the honest
+/// accounting `xenon_core::schema`'s own module doc comment builds: six of
+/// the seven kinds this command accepts (`report`, `modelview`, `ir`,
+/// `changeset`, `lossreport`, `frames-metadata`, `version`) are
+/// **unpublished** -- no `.schema.json` artifact exists anywhere in this
+/// repository for any of them, confirmed by the repository-wide search
+/// that module's doc comment records. Asking for one of those six prints
+/// the checked, kind-specific reason to stderr and exits 2, never a
+/// fabricated document. Only `--kind error` is published, and even that is
+/// *derived* from [`xenon_core::error::XnCode`]'s real catalog rather than
+/// transcribed from any spec prose -- see `xenon_core::schema`'s own doc
+/// comment for exactly how strong a claim "published" is there.
+///
+/// **`--json` is accepted but changes nothing**, same reasoning
+/// [`run_timeline`]'s own doc comment gives: the successful output IS a
+/// JSON document already (that is the whole point of this command), so
+/// there is no separate human form for the flag to switch away from.
+///
+/// Exit codes: 0 the kind is published, document printed to stdout; 2 the
+/// kind is real (SPEC-11/CLI-REQ-10 name it) but this build publishes no
+/// document for it; 3 usage (missing/unrecognized `--kind`, an unknown
+/// kind token, bad/extra flags).
+fn run_schema(args: &[String]) -> ExitCode {
+    let parsed = match parse_schema_args(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("xenon schema: {e}\n{USAGE}");
+            return ExitCode::from(3);
+        }
+    };
+
+    let Some(kind) = parsed.kind else {
+        eprintln!(
+            "xenon schema: missing required --kind (known kinds: {})\n{USAGE}",
+            known_kinds()
+        );
+        return ExitCode::from(3);
+    };
+
+    match schema_document(&kind) {
+        Ok(doc) => {
+            println!("{doc}");
+            ExitCode::SUCCESS
+        }
+        Err(SchemaError::UnknownKind { requested, known }) => {
+            eprintln!("xenon schema: unknown --kind {requested:?} (known kinds: {known})");
+            ExitCode::from(3)
+        }
+        Err(e @ SchemaError::Unpublished { .. }) => {
+            eprintln!("xenon schema: {e}");
             ExitCode::from(2)
         }
     }
