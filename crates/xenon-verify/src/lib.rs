@@ -4,25 +4,26 @@
 //! **This crate's state**: the DX-REQ-3..5/DX-REQ-19 Report/Diagnostic
 //! type definitions, a hand-rolled canonical JSON writer ([`json`])
 //! standing in for the still-unapproved `serde`/`serde_json` (see
-//! `docs/PROGRESS.md`'s Blockers list), and **three** of spec06's nine
+//! `docs/PROGRESS.md`'s Blockers list), and **four** of spec06's nine
 //! registry detector classes implemented here as pure functions over
 //! `xenon-layout`'s real, already-shipped geometry resolution:
-//! [`off_slide`], [`collision`] (DX-A2) and [`reading_order`] (DX-A4).
-//! A fourth class, `broken-reference` (DX-A5), is emitted by
-//! `xenon-core`'s own verify pass from the package-open-time rel-graph
-//! walk rather than from a detector in this crate -- spec06's own DX-A6
-//! paragraph describes exactly that split ("the detection site is
-//! upstream but the reporting contract lives here").
+//! [`off_slide`], [`collision`] (DX-A2), [`reading_order`] (DX-A4), and
+//! [`contrast`] (DX-A3, contrast/min-size -- DX-REQ-9/15). A fifth class,
+//! `broken-reference` (DX-A5), is emitted by `xenon-core`'s own verify
+//! pass from the package-open-time rel-graph walk rather than from a
+//! detector in this crate -- spec06's own DX-A6 paragraph describes
+//! exactly that split ("the detection site is upstream but the reporting
+//! contract lives here").
 //!
 //! Each detector module's own doc comment quotes its registry rule
 //! verbatim and records the spec self-contradictions it had to pick a
 //! reading for; see also [`diagnostic`]'s and [`report`]'s module doc
 //! comments for the report-shape contradictions. **Still honestly
-//! unimplemented, not silently approximated**: the remaining five
-//! classes (`overflow`, `contrast`, `font-substitution`,
-//! `unsupported-script`, `unsupported-feature`), the three oracles, hint
-//! computation beyond `move_shape`/`reorder_z`, and the tolerance
-//! registry. `overflow` in particular is blocked, not merely unstarted:
+//! unimplemented, not silently approximated**: the remaining four
+//! classes (`overflow`, `font-substitution`, `unsupported-script`,
+//! `unsupported-feature`), the three oracles, hint computation beyond
+//! `move_shape`/`reorder_z`, and the tolerance registry. `overflow` in
+//! particular is blocked, not merely unstarted:
 //! its registry rule is "recorded overflow extent > 0 **after autofit**",
 //! and `xenon-layout`'s own crate doc comment lists autofit and vertical
 //! line stacking among the things it does not implement, so no recorded
@@ -43,6 +44,7 @@
 /// SPEC-15 OOXML Feature Coverage Matrix: the machine grid's parser +
 /// self-consistency checks. See the module's own doc comment for scope.
 pub mod collision;
+pub mod contrast;
 pub mod coverage;
 pub mod diagnostic;
 pub mod json;
