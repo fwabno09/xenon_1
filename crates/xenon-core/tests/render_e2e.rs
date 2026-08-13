@@ -7591,3 +7591,129 @@ fn real_world_layout_photo_with_a_grayscl_blip_renders_grayscale_not_its_own_rea
         );
     }
 }
+
+/// **The confirmed bug this run fixes**: `python-pptx_test_slides.pptx`
+/// slide1's "Table 15" (`p:cNvPr id="16"`, `a:tblPr firstRow="1"
+/// bandRow="1"`, `a:tableStyleId {5C22544A-7EE6-4342-B048-85BDC9FD1C3A}`
+/// = "Medium Style 2 - Accent 1", hand-verified against the real
+/// fixture's own raw XML) used to paint every cell's own background
+/// completely blank — grid lines and text were already correct, only the
+/// table-style-derived cell *fill* was missing
+/// ([`crate::table_style`]'s own module doc comment has the resolution
+/// this closes). Real PowerPoint paints the header row solid `accent1`
+/// (the style's own `firstRow` part) and the one data row a lighter
+/// `accent1` tint (the style's own `band1H` part, NOT `wholeTbl`'s own
+/// different tint — proving the layering itself, not just "some accent1
+/// shade").
+///
+/// Checked two ways: the resolved [`SlideSceneWithFills::
+/// table_cell_fills`] entries directly (proves the resolution
+/// wiring, independent of rasterization) and the actual rendered PNG's
+/// own pixels at each cell's interior (proves paint order too — a
+/// regression that resolved a fill but never reached the raster backend,
+/// or painted it over the border instead of under, would still fail this
+/// second half). `accent1` = `4F81BD` is this fixture's own real `ppt/
+/// theme/theme1.xml` value, hand-extracted and cross-checked against
+/// `crate::table_style`'s own real-fixture unit tests
+/// (`table_style::tests::real_fixture_table_styles_xml`, byte-for-byte the
+/// same real `ppt/tableStyles.xml`).
+#[test]
+fn real_world_table_cells_resolve_and_paint_their_own_tablestyle_fill() {
+    use xenon_layout::color::{apply_color_transforms, ColorTransformOp};
+
+    let Some(bytes) = test_examples_pptx_or_skip("python-pptx_test_slides.pptx") else {
+        return;
+    };
+    let names = slide_part_names(&open_package(&bytes));
+    assert_eq!(names.len(), 1, "python-pptx_test_slides.pptx has one slide");
+    let slide1 = &names[0];
+
+    let table_id = ObjectId::derive_shape(slide1, 16);
+    let header_col0 = table_id.child_key(":tr0:tc0");
+    let header_col1 = table_id.child_key(":tr0:tc1");
+    let data_col0 = table_id.child_key(":tr1:tc0");
+    let data_col1 = table_id.child_key(":tr1:tc1");
+
+    let with_fills = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
+    let cell_fill = |id: ObjectId| -> Option<(u8, u8, u8, u8)> {
+        with_fills
+            .table_cell_fills
+            .iter()
+            .find(|(cid, _)| *cid == id)
+            .map(|(_, c)| (c.r, c.g, c.b, c.a))
+    };
+
+    let accent1 = (0x4F, 0x81, 0xBD);
+    let header_expected = apply_color_transforms(accent1, &[]);
+    // Row 1 is the table's only data row -- firstRow consumes row 0, so
+    // the adjusted (0-based, header-excluded) data-row index is 0 ->
+    // band1H, this style's own tint-40000 part
+    // (`crate::table_style::resolve_cell_fill`'s own doc comment has the
+    // full band-numbering account), NOT wholeTbl's own tint-20000.
+    let data_expected = apply_color_transforms(accent1, &[ColorTransformOp::Tint(40_000)]);
+
+    for id in [header_col0, header_col1] {
+        let got = cell_fill(id).unwrap_or_else(|| panic!("{id:?} must resolve a fill"));
+        assert_eq!(
+            (got.0, got.1, got.2),
+            (header_expected.r, header_expected.g, header_expected.b),
+            "header row cell must resolve plain accent1 (firstRow's own part, no tint)"
+        );
+    }
+    for id in [data_col0, data_col1] {
+        let got = cell_fill(id).unwrap_or_else(|| panic!("{id:?} must resolve a fill"));
+        assert_eq!(
+            (got.0, got.1, got.2),
+            (data_expected.r, data_expected.g, data_expected.b),
+            "data row cell must resolve band1H's own accent1 tint 40000, not wholeTbl's tint 20000"
+        );
+        assert_ne!(
+            (got.0, got.1, got.2),
+            (
+                apply_color_transforms(accent1, &[ColorTransformOp::Tint(20_000)]).r,
+                apply_color_transforms(accent1, &[ColorTransformOp::Tint(20_000)]).g,
+                apply_color_transforms(accent1, &[ColorTransformOp::Tint(20_000)]).b,
+            ),
+            "must genuinely differ from wholeTbl's own tint 20000, not just happen to look similar"
+        );
+    }
+
+    // Real rasterization + paint order: sample each cell's own interior
+    // (independently confirmed against the actual rendered PNG -- each of
+    // "Col head 1"/"Col head 2"/"Cell text 1"/"Cell text 2" is short
+    // enough that a point in the right ~10% of its own 215px-wide cell
+    // never overlaps a glyph) and a border pixel (must stay pure black --
+    // the task's own explicit "fill painted over the borders" regression
+    // this guards against).
+    let png = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png);
+    assert_eq!((w, h), (960, 720));
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+    assert_eq!(
+        px(240, 445),
+        [0x4F, 0x81, 0xBD, 0xFF],
+        "header col0 interior pixel"
+    );
+    assert_eq!(
+        px(450, 445),
+        [0x4F, 0x81, 0xBD, 0xFF],
+        "header col1 interior pixel"
+    );
+    let data_rgba = [data_expected.r, data_expected.g, data_expected.b, data_expected.a];
+    assert_eq!(px(240, 495), data_rgba, "data col0 interior pixel");
+    assert_eq!(px(450, 495), data_rgba, "data col1 interior pixel");
+    assert_eq!(
+        px(150, 436),
+        [0, 0, 0, 255],
+        "the table's own top border must still be black -- the fill must \
+         paint underneath it, never over it"
+    );
+    assert_eq!(
+        px(150, 475),
+        [0, 0, 0, 255],
+        "the header/data row divider border must still be black"
+    );
+}

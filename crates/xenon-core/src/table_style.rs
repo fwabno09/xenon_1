@@ -1,0 +1,773 @@
+//! `ppt/tableStyles.xml` (`a:tblStyleLst`) — table cell **fill** resolution
+//! for `a:tbl` cells (ECMA-376's `CT_TableStyleList`/`CT_TableStyle`/
+//! `CT_TableStyleCellStyle`/`CT_TableCellStyle`, §20.1.4.2.20 and
+//! neighbors). [`crate::table`]'s own module doc comment has always listed
+//! `a:tblPr@firstRow`/`@bandRow`/`a:tableStyleId` and the `tblStyleLst`
+//! part itself as "explicitly not read" — this module is that follow-up:
+//! parse the part, resolve which of a style's thirteen named "parts"
+//! (`a:wholeTbl`/`a:band1H`/`a:band2H`/`a:band1V`/`a:band2V`/`a:firstRow`/
+//! `a:lastRow`/`a:firstCol`/`a:lastCol`/`a:nwCell`/`a:neCell`/`a:swCell`/
+//! `a:seCell`) apply to a given cell, and layer their `a:tcStyle/a:fill`
+//! choices into one effective color.
+//!
+//! **Scope, stated plainly (mirrors [`crate::table`]'s own posture)**:
+//! only `a:tcStyle/a:fill`'s `a:solidFill`/`a:noFill` choices resolve —
+//! `a:gradFill`/`a:blipFill`/`a:pattFill`/`a:grpFill`, wherever authored
+//! (table style part or a cell's own direct `a:tcPr/a:fill`), are
+//! recognized as *present* but degrade to "this layer has no fill
+//! opinion" (falls through to whatever the next-lower layer already
+//! resolved), never a wrong solid guess. `a:tcTxStyle` (per-part text
+//! color/bold/font) is not read at all — out of this slice's scope per
+//! the task that motivated it.
+//!
+//! **The layering rule** (ECMA does not spell out a priority order in the
+//! schema itself; this is the same "most specific wins, banding below
+//! first/last, corners above everything" convention real renderers use —
+//! see the doc comment on [`resolve_cell_fill`] for the exact, documented
+//! order this module applies): `wholeTbl` is the base every cell starts
+//! from; column banding, then row banding, then `firstCol`/`lastCol`,
+//! then `firstRow`/`lastRow`, then the four corner cells layer on top in
+//! that order, each only when its own `a:tblPr` flag is set **and** the
+//! cell is actually in that position — a layer with no fill opinion of
+//! its own (no `a:tcStyle` at all, a `a:tcStyle` with no `a:fill` child,
+//! or an unsupported fill kind) leaves the color already accumulated from
+//! lower layers untouched, it never resets to "no fill." A cell's own
+//! direct `a:tcPr/a:fill` ([`crate::table::DirectFill`]) — read in
+//! [`crate::table`], not here — outranks every one of these layers
+//! (ECMA's ordinary "explicit beats inherited" rule, the same pattern
+//! this engine already applies for shape fills, line colors, and every
+//! other placeholder-chain-eligible property).
+//!
+//! **`a:tableStyleId` resolution** ([`TableStyleList::style_for`]): a
+//! table references its style by GUID (`a:tblPr/a:tableStyleId`'s own
+//! text content); `a:tblStyleLst@def` is the list's own documented
+//! fallback default. This module treats `def` as the resolution target
+//! both when `a:tableStyleId` is absent entirely and when it names an id
+//! the list doesn't contain — ECMA does not spell out the "absent"
+//! case explicitly, but `def`'s own stated purpose ("the default table
+//! style for this list") reads naturally as covering exactly that case
+//! too, and it is the only reading that lets a `a:tblPr` with no
+//! `a:tableStyleId` at all still resolve *some* style, matching real
+//! PowerPoint's own visible behavior (an inserted table is never
+//! unstyled). Recorded here as a documented judgement call, not an ECMA
+//! quotation.
+//!
+//! **Solid-fill color resolution** reuses this crate's existing
+//! `schemeClr`/`srgbClr`/`sysClr`/`prstClr` + LR-A2 transform-chain
+//! machinery ([`crate::theme::resolve_scheme_color_name`] +
+//! [`xenon_layout::color::apply_color_transforms`]) — the same functions
+//! every shape fill already resolves through, applied here to a
+//! structurally-parsed [`RawTree`] node (this part's own root element)
+//! rather than a raw `UnknownBag` byte span, since `ppt/tableStyles.xml`
+//! is a real top-level part this engine already parses in full via
+//! [`xenon_model::package::Part::xml`] (the same posture
+//! [`crate::theme::read_color_scheme`] already has for `ppt/theme/
+//! theme1.xml`) — unlike `p:spPr`'s untyped fill choices, which only ever
+//! arrive as a raw byte span ([`crate::theme::color_ref_in`]'s own
+//! text-scanning reason for existing at all).
+
+use xenon_layout::color::{apply_color_transforms, ResolvedColor};
+use xenon_model::package::Package;
+use xenon_xml::guard::XmlLimits;
+use xenon_xml::rawtree::{RawKind, RawTree};
+
+use crate::theme::{
+    color_transform_ops_from_children, parse_hex_rgb, preset_color_rgb, resolve_scheme_color_name,
+    ClrMap, ColorScheme, FillColorRef, FillRef,
+};
+
+/// One table-style "part"'s own resolved fill opinion — [`None`] means
+/// this part authors no `a:tcStyle/a:fill` choice this module resolves at
+/// all (absent `a:tcStyle`, absent `a:fill`, or a fill kind out of scope,
+/// see the module doc comment): [`resolve_cell_fill`] leaves whatever
+/// lower layer already resolved untouched when it hits `None` here,
+/// rather than clearing it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CellFillChoice {
+    /// `a:tcStyle/a:fill/a:solidFill` — a real color to resolve.
+    Solid(FillRef),
+    /// `a:tcStyle/a:fill/a:noFill` — an explicit "clear whatever the
+    /// lower layer resolved" instruction, distinct from "this layer has
+    /// no opinion" (`None`, above).
+    NoFill,
+}
+
+/// One `a:tblStyle` child part (`a:wholeTbl`, `a:band1H`, …) — this
+/// slice's narrow scope is just its fill choice; `a:tcTxStyle`/`a:tcBdr`
+/// are not read (out of scope, see module doc comment).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct TableStylePart {
+    fill: Option<CellFillChoice>,
+}
+
+/// One `a:tblStyle`'s thirteen named parts (ECMA's own fixed set — a
+/// table style has exactly these child elements, each optional).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TableStyleEntry {
+    whole_tbl: TableStylePart,
+    band1_h: TableStylePart,
+    band2_h: TableStylePart,
+    band1_v: TableStylePart,
+    band2_v: TableStylePart,
+    first_row: TableStylePart,
+    last_row: TableStylePart,
+    first_col: TableStylePart,
+    last_col: TableStylePart,
+    nw_cell: TableStylePart,
+    ne_cell: TableStylePart,
+    sw_cell: TableStylePart,
+    se_cell: TableStylePart,
+}
+
+/// `ppt/tableStyles.xml`'s own `a:tblStyleLst`, parsed
+/// ([`read_table_style_list`]/[`read_table_style_list_for_presentation`]):
+/// every named `a:tblStyle` entry, plus the list's own `@def` fallback id.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TableStyleList {
+    def_style_id: Option<String>,
+    entries: Vec<(String, TableStyleEntry)>,
+}
+
+impl TableStyleList {
+    /// Resolve `style_id` (`a:tblPr/a:tableStyleId`'s own text content,
+    /// already decoded) to its `a:tblStyle` entry: an exact `styleId`
+    /// match if the list has one, else [`Self::def_style_id`]'s own entry
+    /// — the module doc comment's own "absent or unknown both fall back
+    /// to `def`" judgement call, expressed directly in this lookup chain
+    /// (`Option::and_then` on a `None` `style_id` short-circuits straight
+    /// to the `or_else` without ever attempting the exact-match lookup).
+    #[must_use]
+    pub fn style_for(&self, style_id: Option<&str>) -> Option<&TableStyleEntry> {
+        style_id
+            .and_then(|id| self.entries.iter().find(|(sid, _)| sid == id))
+            .or_else(|| {
+                let def = self.def_style_id.as_deref()?;
+                self.entries.iter().find(|(sid, _)| sid == def)
+            })
+            .map(|(_, entry)| entry)
+    }
+}
+
+/// This cell's own resolved row/col classification, the exact inputs
+/// [`resolve_cell_fill`]'s layering needs — bundled into one `Copy`
+/// struct rather than seven positional arguments (clippy's
+/// `too_many_arguments` threshold, and every field reads clearly named at
+/// each call site).
+#[derive(Debug, Clone, Copy)]
+pub struct CellPosition {
+    /// 0-based row index within the table.
+    pub row_idx: usize,
+    /// 0-based column index within the table.
+    pub col_idx: usize,
+    /// Total row count (for "is this the last row" — `row_idx + 1 ==
+    /// row_count`).
+    pub row_count: usize,
+    /// Total column count (for "is this the last column").
+    pub col_count: usize,
+    /// `a:tblPr@firstRow`.
+    pub first_row_flag: bool,
+    /// `a:tblPr@lastRow`.
+    pub last_row_flag: bool,
+    /// `a:tblPr@firstCol`.
+    pub first_col_flag: bool,
+    /// `a:tblPr@lastCol`.
+    pub last_col_flag: bool,
+    /// `a:tblPr@bandRow`.
+    pub band_row_flag: bool,
+    /// `a:tblPr@bandCol`.
+    pub band_col_flag: bool,
+}
+
+/// Resolve one cell's own effective fill color: [`crate::table::
+/// DirectFill`]'s direct override if the cell authors one, else the
+/// layered `a:tblStyle` result (module doc comment has the full
+/// precedence account). `None` when nothing resolves at all — no style,
+/// an explicit `a:noFill` at the winning layer, an unresolvable
+/// `schemeClr`, or every applicable layer recognized-but-unsupported —
+/// REL-REQ-5, never a fabricated color.
+///
+/// **Layering order, applied here** (lowest to highest — later
+/// overwrites `current` only when that layer itself has an opinion,
+/// [`CellFillChoice`]'s own doc comment): `wholeTbl` → column banding
+/// (`band1V`/`band2V`, if `bandCol`) → row banding (`band1H`/`band2H`, if
+/// `bandRow`) → `firstCol` → `lastCol` → `firstRow` → `lastRow` → the
+/// matching corner cell (`nwCell`/`neCell`/`swCell`/`seCell`, whichever
+/// combination of first/last row+col this cell actually sits at). Band
+/// selection excludes the header/footer row or leading/trailing column
+/// its own `first*`/`last*` flag claims (a table with `firstRow="1"`
+/// starts counting banded data rows from row index 1, not 0) — the exact
+/// "odd/even data row" numbering `ppt/tableStyles.xml` fixtures'
+/// `band1H`/`band2H` doc comments describe; row/col 0 under an active
+/// `first*` flag skips banding entirely since `firstRow`/`firstCol`
+/// overrides it a few layers up regardless of which band it would have
+/// picked.
+#[must_use]
+pub fn resolve_cell_fill(
+    style: Option<&TableStyleEntry>,
+    direct: Option<&CellFillChoice>,
+    pos: CellPosition,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedColor> {
+    if let Some(direct) = direct {
+        return resolve_cell_fill_choice(direct, clr_map, scheme);
+    }
+    let style = style?;
+
+    let is_first_row = pos.first_row_flag && pos.row_idx == 0;
+    let is_last_row = pos.last_row_flag && pos.row_idx + 1 == pos.row_count;
+    let is_first_col = pos.first_col_flag && pos.col_idx == 0;
+    let is_last_col = pos.last_col_flag && pos.col_idx + 1 == pos.col_count;
+
+    let mut current: Option<&CellFillChoice> = style.whole_tbl.fill.as_ref();
+
+    if pos.band_col_flag {
+        let header_offset = usize::from(pos.first_col_flag);
+        if let Some(adjusted) = pos.col_idx.checked_sub(header_offset) {
+            let band = if adjusted % 2 == 0 {
+                &style.band1_v
+            } else {
+                &style.band2_v
+            };
+            if band.fill.is_some() {
+                current = band.fill.as_ref();
+            }
+        }
+    }
+    if pos.band_row_flag {
+        let header_offset = usize::from(pos.first_row_flag);
+        if let Some(adjusted) = pos.row_idx.checked_sub(header_offset) {
+            let band = if adjusted % 2 == 0 {
+                &style.band1_h
+            } else {
+                &style.band2_h
+            };
+            if band.fill.is_some() {
+                current = band.fill.as_ref();
+            }
+        }
+    }
+    if is_first_col && style.first_col.fill.is_some() {
+        current = style.first_col.fill.as_ref();
+    }
+    if is_last_col && style.last_col.fill.is_some() {
+        current = style.last_col.fill.as_ref();
+    }
+    if is_first_row && style.first_row.fill.is_some() {
+        current = style.first_row.fill.as_ref();
+    }
+    if is_last_row && style.last_row.fill.is_some() {
+        current = style.last_row.fill.as_ref();
+    }
+    // Corner cells, most specific, applied last -- a degenerate table
+    // small enough to match more than one corner simultaneously (e.g. a
+    // real 1x1 table with every flag set) resolves this fixed nw/ne/sw/se
+    // tie-break order (last match wins); no real-world fixture in this
+    // corpus has ever exercised that corner of the corner case.
+    if is_first_row && is_first_col && style.nw_cell.fill.is_some() {
+        current = style.nw_cell.fill.as_ref();
+    }
+    if is_first_row && is_last_col && style.ne_cell.fill.is_some() {
+        current = style.ne_cell.fill.as_ref();
+    }
+    if is_last_row && is_first_col && style.sw_cell.fill.is_some() {
+        current = style.sw_cell.fill.as_ref();
+    }
+    if is_last_row && is_last_col && style.se_cell.fill.is_some() {
+        current = style.se_cell.fill.as_ref();
+    }
+
+    current.and_then(|choice| resolve_cell_fill_choice(choice, clr_map, scheme))
+}
+
+fn resolve_cell_fill_choice(
+    choice: &CellFillChoice,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedColor> {
+    match choice {
+        CellFillChoice::NoFill => None,
+        CellFillChoice::Solid(fill_ref) => {
+            let rgb = match &fill_ref.base {
+                FillColorRef::Srgb(rgb) => *rgb,
+                FillColorRef::Scheme(name) => resolve_scheme_color_name(name, clr_map, scheme)?,
+            };
+            Some(apply_color_transforms(
+                (rgb.r, rgb.g, rgb.b),
+                &fill_ref.transforms,
+            ))
+        }
+    }
+}
+
+/// Locate and parse `ppt/tableStyles.xml` (or wherever the package's own
+/// rels actually put it — never hardcoded, same "navigate the rel graph"
+/// posture as every other part lookup in this crate): the officeDocument
+/// part's (`ppt/presentation.xml`, ordinarily) own relationship whose
+/// `Type` URI ends `/tableStyles`. `None` when the officeDocument rel
+/// itself can't be resolved, the presentation part has no `tableStyles`
+/// relationship at all (legal — a deck with no tables never gets one),
+/// the target doesn't navigate (dangling/external), or the part fails to
+/// parse — a missing/malformed table-styles part degrades every table on
+/// the slide to "no table-style-derived fill resolves," never an error
+/// (same best-effort posture [`crate::theme::read_theme_for_master`]
+/// already has for a missing/malformed theme part).
+#[must_use]
+pub fn read_table_style_list_for_presentation(
+    package: &Package,
+    xml_limits: &XmlLimits,
+) -> Option<TableStyleList> {
+    let office_doc = package.rel_graph().office_document()?;
+    let presentation_name = office_doc.navigable_target()?;
+    let table_styles_name = package
+        .rel_graph()
+        .edges_from(presentation_name)
+        .into_iter()
+        .find(|e| e.type_uri.ends_with("/tableStyles"))
+        .and_then(|e| e.navigable_target())?;
+    let part = package.part(table_styles_name)?;
+    let tree = part.xml(xml_limits).ok()?;
+    read_table_style_list(tree)
+}
+
+/// Parse an already-opened `ppt/tableStyles.xml` tree
+/// ([`read_table_style_list_for_presentation`]'s own callable core, split
+/// out so a unit test can hand it a hand-built [`RawTree`] directly
+/// without a whole [`Package`]). `None` only when the part's own root
+/// element is not `a:tblStyleLst` at all (defensive — every real
+/// `tableStyles` part this engine will ever be pointed at by a
+/// `/tableStyles` relationship has this root by construction); a
+/// `tblStyleLst` with zero `a:tblStyle` children still resolves to
+/// `Some` (an empty, always-`None`-resolving list, not a special case).
+#[must_use]
+pub fn read_table_style_list(tree: &RawTree) -> Option<TableStyleList> {
+    let root = tree.root_index();
+    let RawKind::Element {
+        name,
+        attrs,
+        children,
+        ..
+    } = &tree.node(root).kind
+    else {
+        return None;
+    };
+    if local_tag(name) != b"tblStyleLst" {
+        return None;
+    }
+    let def_style_id = attrs
+        .iter()
+        .find(|a| a.name.as_slice() == b"def")
+        .and_then(|a| std::str::from_utf8(&a.value_raw).ok())
+        .map(String::from);
+
+    let mut entries = Vec::new();
+    for &child in children {
+        let RawKind::Element {
+            name: cname,
+            attrs: cattrs,
+            ..
+        } = &tree.node(child).kind
+        else {
+            continue;
+        };
+        if local_tag(cname) != b"tblStyle" {
+            continue;
+        }
+        let Some(style_id) = cattrs
+            .iter()
+            .find(|a| a.name.as_slice() == b"styleId")
+            .and_then(|a| std::str::from_utf8(&a.value_raw).ok())
+        else {
+            continue;
+        };
+        entries.push((style_id.to_string(), read_table_style_entry(tree, child)));
+    }
+    Some(TableStyleList {
+        def_style_id,
+        entries,
+    })
+}
+
+/// One `a:tblStyle`'s direct children -> [`TableStyleEntry`]'s thirteen
+/// named slots.
+fn read_table_style_entry(tree: &RawTree, tbl_style_node: usize) -> TableStyleEntry {
+    let mut entry = TableStyleEntry::default();
+    let RawKind::Element { children, .. } = &tree.node(tbl_style_node).kind else {
+        return entry;
+    };
+    for &child in children {
+        let RawKind::Element { name, .. } = &tree.node(child).kind else {
+            continue;
+        };
+        let part = read_table_style_part(tree, child);
+        match local_tag(name) {
+            b"wholeTbl" => entry.whole_tbl = part,
+            b"band1H" => entry.band1_h = part,
+            b"band2H" => entry.band2_h = part,
+            b"band1V" => entry.band1_v = part,
+            b"band2V" => entry.band2_v = part,
+            b"firstRow" => entry.first_row = part,
+            b"lastRow" => entry.last_row = part,
+            b"firstCol" => entry.first_col = part,
+            b"lastCol" => entry.last_col = part,
+            b"nwCell" => entry.nw_cell = part,
+            b"neCell" => entry.ne_cell = part,
+            b"swCell" => entry.sw_cell = part,
+            b"seCell" => entry.se_cell = part,
+            _ => {} // unrecognized/future part name (e.g. a:tcTxStyle
+                     // lives one level up, never here) -- ignored, never a
+                     // panic (REL-REQ-5).
+        }
+    }
+    entry
+}
+
+/// One named part (`a:wholeTbl`, …) -> its own `a:tcStyle/a:fill` choice,
+/// if any.
+fn read_table_style_part(tree: &RawTree, part_node: usize) -> TableStylePart {
+    let mut result = TableStylePart::default();
+    let Some(tc_style) = direct_child_by_local_name(tree, part_node, b"tcStyle") else {
+        return result;
+    };
+    let Some(fill_node) = direct_child_by_local_name(tree, tc_style, b"fill") else {
+        return result;
+    };
+    let RawKind::Element { children, .. } = &tree.node(fill_node).kind else {
+        return result;
+    };
+    for &child in children {
+        let RawKind::Element { name, .. } = &tree.node(child).kind else {
+            continue;
+        };
+        result.fill = match local_tag(name) {
+            b"solidFill" => fill_ref_from_solid_fill_node(tree, child).map(CellFillChoice::Solid),
+            b"noFill" => Some(CellFillChoice::NoFill),
+            // gradFill/blipFill/pattFill/grpFill -- recognized EG_FillProperties
+            // choice, not a solid color this module resolves (module doc
+            // comment's own disclosed scope): leave `result.fill` at `None`,
+            // same as if no fill child were authored at all.
+            _ => None,
+        };
+        break; // EG_FillProperties is a choice group -- exactly one child
+    }
+    result
+}
+
+/// [`crate::theme::color_ref_in`]'s structural sibling: the same
+/// `EG_ColorChoice` grammar (`a:schemeClr`/`a:srgbClr`/`a:sysClr`/
+/// `a:prstClr`, base color plus its own ordered LR-A2 transform-op
+/// children), read by walking an already-parsed [`RawTree`] node's
+/// children directly instead of re-scanning raw text — `ppt/
+/// tableStyles.xml` is parsed as a real [`RawTree`] (unlike `p:spPr`'s
+/// fill choices, which only ever survive as an `UnknownBag` byte span),
+/// so a structural walk is both available and more precise here, the
+/// same tradeoff [`crate::theme::color_transform_ops_from_children`]'s
+/// own doc comment already explains for its three theme-tree callers.
+fn fill_ref_from_solid_fill_node(tree: &RawTree, solid_fill_node: usize) -> Option<FillRef> {
+    let RawKind::Element { children, .. } = &tree.node(solid_fill_node).kind else {
+        return None;
+    };
+    for &child in children {
+        let RawKind::Element { name, attrs, .. } = &tree.node(child).kind else {
+            continue;
+        };
+        let base = match local_tag(name) {
+            b"schemeClr" => attr_str(attrs, b"val").map(|v| FillColorRef::Scheme(v.to_string())),
+            b"srgbClr" => attr_str(attrs, b"val")
+                .and_then(parse_hex_rgb)
+                .map(FillColorRef::Srgb),
+            b"sysClr" => attr_str(attrs, b"lastClr")
+                .and_then(parse_hex_rgb)
+                .map(FillColorRef::Srgb),
+            b"prstClr" => attr_str(attrs, b"val")
+                .and_then(preset_color_rgb)
+                .map(FillColorRef::Srgb),
+            _ => None,
+        };
+        let Some(base) = base else {
+            continue; // not a recognized color-choice element; keep looking
+        };
+        let transforms = color_transform_ops_from_children(tree, child);
+        return Some(FillRef { base, transforms });
+    }
+    None
+}
+
+fn attr_str<'a>(attrs: &'a [xenon_xml::rawtree::RawAttr], name: &[u8]) -> Option<&'a str> {
+    attrs
+        .iter()
+        .find(|a| a.name.as_slice() == name)
+        .and_then(|a| std::str::from_utf8(&a.value_raw).ok())
+}
+
+fn direct_child_by_local_name(tree: &RawTree, node: usize, local: &[u8]) -> Option<usize> {
+    let RawKind::Element { children, .. } = &tree.node(node).kind else {
+        return None;
+    };
+    children.iter().copied().find(|&c| {
+        matches!(&tree.node(c).kind, RawKind::Element { name, .. } if local_tag(name) == local)
+    })
+}
+
+fn local_tag(name: &[u8]) -> &[u8] {
+    match name.iter().position(|&b| b == b':') {
+        Some(pos) => &name[pos + 1..],
+        None => name,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use xenon_layout::color::ColorTransformOp;
+    use xenon_xml::guard::XmlLimits;
+
+    /// Byte-for-byte this task's own real fixture
+    /// (`Test_Examples/pptx/python-pptx_test_slides.pptx`'s `ppt/
+    /// tableStyles.xml`, confirmed by extracting the real package) —
+    /// "Medium Style 2 - Accent 1": `wholeTbl` tint 20000 over accent1,
+    /// `band1H` tint 40000 over accent1, `band2H` no fill of its own,
+    /// `firstRow`/`lastRow`/`firstCol`/`lastCol` all plain accent1 (no
+    /// tint), `band1V`/`band2V` mirror `band1H` (tint 40000)/absent, no
+    /// corner cells authored at all.
+    fn real_fixture_table_styles_xml() -> Vec<u8> {
+        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:tblStyleLst xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" def="{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}"><a:tblStyle styleId="{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}" styleName="Medium Style 2 - Accent 1"><a:wholeTbl><a:tcTxStyle><a:fontRef idx="minor"><a:prstClr val="black"/></a:fontRef><a:schemeClr val="dk1"/></a:tcTxStyle><a:tcStyle><a:tcBdr><a:left><a:ln w="12700" cmpd="sng"><a:solidFill><a:schemeClr val="lt1"/></a:solidFill></a:ln></a:left></a:tcBdr><a:fill><a:solidFill><a:schemeClr val="accent1"><a:tint val="20000"/></a:schemeClr></a:solidFill></a:fill></a:tcStyle></a:wholeTbl><a:band1H><a:tcStyle><a:tcBdr/><a:fill><a:solidFill><a:schemeClr val="accent1"><a:tint val="40000"/></a:schemeClr></a:solidFill></a:fill></a:tcStyle></a:band1H><a:band2H><a:tcStyle><a:tcBdr/></a:tcStyle></a:band2H><a:band1V><a:tcStyle><a:tcBdr/><a:fill><a:solidFill><a:schemeClr val="accent1"><a:tint val="40000"/></a:schemeClr></a:solidFill></a:fill></a:tcStyle></a:band1V><a:band2V><a:tcStyle><a:tcBdr/></a:tcStyle></a:band2V><a:lastCol><a:tcTxStyle b="on"><a:fontRef idx="minor"><a:prstClr val="black"/></a:fontRef><a:schemeClr val="lt1"/></a:tcTxStyle><a:tcStyle><a:tcBdr/><a:fill><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></a:fill></a:tcStyle></a:lastCol><a:firstCol><a:tcTxStyle b="on"><a:fontRef idx="minor"><a:prstClr val="black"/></a:fontRef><a:schemeClr val="lt1"/></a:tcTxStyle><a:tcStyle><a:tcBdr/><a:fill><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></a:fill></a:tcStyle></a:firstCol><a:lastRow><a:tcTxStyle b="on"><a:fontRef idx="minor"><a:prstClr val="black"/></a:fontRef><a:schemeClr val="lt1"/></a:tcTxStyle><a:tcStyle><a:tcBdr><a:top><a:ln w="38100" cmpd="sng"><a:solidFill><a:schemeClr val="lt1"/></a:solidFill></a:ln></a:top></a:tcBdr><a:fill><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></a:fill></a:tcStyle></a:lastRow><a:firstRow><a:tcTxStyle b="on"><a:fontRef idx="minor"><a:prstClr val="black"/></a:fontRef><a:schemeClr val="lt1"/></a:tcTxStyle><a:tcStyle><a:tcBdr><a:bottom><a:ln w="38100" cmpd="sng"><a:solidFill><a:schemeClr val="lt1"/></a:solidFill></a:ln></a:bottom></a:tcBdr><a:fill><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></a:fill></a:tcStyle></a:firstRow></a:tblStyle></a:tblStyleLst>"#.to_vec()
+    }
+
+    fn real_fixture_style() -> TableStyleEntry {
+        let tree = RawTree::parse(&real_fixture_table_styles_xml(), &XmlLimits::default())
+            .expect("real fixture parses");
+        let list = read_table_style_list(&tree).expect("real fixture is a tblStyleLst");
+        list.style_for(Some("{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}"))
+            .expect("styleId present")
+            .clone()
+    }
+
+    #[test]
+    fn read_table_style_list_reads_the_real_fixtures_def_and_style_id() {
+        let tree = RawTree::parse(&real_fixture_table_styles_xml(), &XmlLimits::default()).unwrap();
+        let list = read_table_style_list(&tree).unwrap();
+        assert_eq!(
+            list.def_style_id.as_deref(),
+            Some("{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}")
+        );
+        assert!(list
+            .style_for(Some("{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}"))
+            .is_some());
+    }
+
+    #[test]
+    fn style_for_falls_back_to_def_when_the_referenced_id_is_absent_or_unknown() {
+        let tree = RawTree::parse(&real_fixture_table_styles_xml(), &XmlLimits::default()).unwrap();
+        let list = read_table_style_list(&tree).unwrap();
+        let def_entry = list
+            .style_for(Some("{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}"))
+            .unwrap();
+
+        // No a:tableStyleId authored at all.
+        assert_eq!(list.style_for(None), Some(def_entry));
+        // An id that isn't in the list.
+        assert_eq!(
+            list.style_for(Some("{00000000-0000-0000-0000-000000000000}")),
+            Some(def_entry)
+        );
+    }
+
+    #[test]
+    fn read_table_style_list_none_when_root_is_not_tbl_style_lst() {
+        let xml = br#"<a:notTblStyleLst xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"/>"#;
+        let tree = RawTree::parse(xml, &XmlLimits::default()).unwrap();
+        assert!(read_table_style_list(&tree).is_none());
+    }
+
+    #[test]
+    fn whole_tbl_fill_resolves_the_real_fixtures_accent1_tint_20000() {
+        let style = real_fixture_style();
+        assert!(matches!(
+            style.whole_tbl.fill,
+            Some(CellFillChoice::Solid(FillRef {
+                base: FillColorRef::Scheme(ref name),
+                ..
+            })) if name == "accent1"
+        ));
+        if let Some(CellFillChoice::Solid(FillRef { transforms, .. })) = &style.whole_tbl.fill {
+            assert_eq!(transforms, &[ColorTransformOp::Tint(20_000)]);
+        } else {
+            panic!("expected a solid fill");
+        }
+    }
+
+    #[test]
+    fn band2_h_has_no_fill_opinion_of_its_own() {
+        let style = real_fixture_style();
+        assert_eq!(style.band2_h.fill, None);
+    }
+
+    #[test]
+    fn first_row_fill_resolves_plain_accent1_no_tint() {
+        let style = real_fixture_style();
+        assert!(matches!(
+            &style.first_row.fill,
+            Some(CellFillChoice::Solid(FillRef { transforms, .. })) if transforms.is_empty()
+        ));
+    }
+
+    // ----------------------------------------------------- resolve_cell_fill
+
+    fn accent1_scheme() -> (ClrMap, ColorScheme) {
+        // `crate::theme`'s own real read path (`read_color_scheme`) needs a
+        // whole `<a:clrScheme>` tree; building the tiny end-to-end tree here
+        // once, reused by every resolve_cell_fill test below, is simpler
+        // than hand-populating ColorScheme's private slots (no public
+        // constructor exists on purpose -- REL-REQ-5 posture, a scheme is
+        // always read from real XML, never assembled ad hoc in production
+        // code).
+        let theme_xml = br#"<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:themeElements><a:clrScheme name="Office"><a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1><a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1><a:dk2><a:srgbClr val="1F497D"/></a:dk2><a:lt2><a:srgbClr val="EEECE1"/></a:lt2><a:accent1><a:srgbClr val="4F81BD"/></a:accent1><a:accent2><a:srgbClr val="C0504D"/></a:accent2><a:accent3><a:srgbClr val="9BBB59"/></a:accent3><a:accent4><a:srgbClr val="8064A2"/></a:accent4><a:accent5><a:srgbClr val="4BACC6"/></a:accent5><a:accent6><a:srgbClr val="F79646"/></a:accent6><a:hlink><a:srgbClr val="0000FF"/></a:hlink><a:folHlink><a:srgbClr val="800080"/></a:folHlink></a:clrScheme></a:themeElements></a:theme>"#;
+        let tree = RawTree::parse(theme_xml, &XmlLimits::default()).unwrap();
+        let scheme = crate::theme::read_color_scheme(&tree).unwrap();
+
+        // `resolve_scheme_color_name`'s own contract: `"accent1"` is BOTH
+        // a `p:clrMap` attribute name and a raw scheme-slot name (ECMA's
+        // twelve-name namespace overlaps on purpose), and the mapped-name
+        // branch is checked first -- so even a same-named slot needs a
+        // real `p:clrMap` to resolve through, not `ClrMap::default()`'s
+        // all-`None` mapping (which every real slideMaster's own `p:clrMap`
+        // never actually is; every real deck's own `accent1="accent1"` is
+        // the identity mapping used here, same as this project's own
+        // `theme.rs` test fixtures build).
+        let master_xml = br#"<p:sldMaster xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/></p:sldMaster>"#;
+        let master_tree = RawTree::parse(master_xml, &XmlLimits::default()).unwrap();
+        let clr_map = crate::theme::read_clr_map(&master_tree).unwrap();
+
+        (clr_map, scheme)
+    }
+
+    fn pos(
+        row_idx: usize,
+        col_idx: usize,
+        row_count: usize,
+        col_count: usize,
+        first_row: bool,
+        band_row: bool,
+    ) -> CellPosition {
+        CellPosition {
+            row_idx,
+            col_idx,
+            row_count,
+            col_count,
+            first_row_flag: first_row,
+            last_row_flag: false,
+            first_col_flag: false,
+            last_col_flag: false,
+            band_row_flag: band_row,
+            band_col_flag: false,
+        }
+    }
+
+    #[test]
+    fn resolve_cell_fill_header_row_is_plain_accent1() {
+        let style = real_fixture_style();
+        let (clr_map, scheme) = accent1_scheme();
+        let resolved = resolve_cell_fill(
+            Some(&style),
+            None,
+            pos(0, 0, 2, 2, true, true),
+            &clr_map,
+            &scheme,
+        )
+        .expect("firstRow must resolve a fill");
+        assert_eq!((resolved.r, resolved.g, resolved.b), (0x4F, 0x81, 0xBD));
+    }
+
+    #[test]
+    fn resolve_cell_fill_data_row_is_band1_h_tint_40000_not_whole_tbl_tint_20000() {
+        let style = real_fixture_style();
+        let (clr_map, scheme) = accent1_scheme();
+        // Row 1 is the table's only data row (firstRow consumes row 0);
+        // adjusted index 0 -> band1H, per this module's own documented
+        // "adjusted row 0 is even -> band1H" numbering.
+        let resolved = resolve_cell_fill(
+            Some(&style),
+            None,
+            pos(1, 0, 2, 2, true, true),
+            &clr_map,
+            &scheme,
+        )
+        .expect("band1H must resolve a fill");
+        let expected = apply_color_transforms(
+            (0x4F, 0x81, 0xBD),
+            &[ColorTransformOp::Tint(40_000)],
+        );
+        assert_eq!(
+            (resolved.r, resolved.g, resolved.b),
+            (expected.r, expected.g, expected.b)
+        );
+        // And it must genuinely differ from wholeTbl's own tint 20000 --
+        // proving band1H really did override, not just "some accent1
+        // shade happened to match."
+        let whole_tbl_only = apply_color_transforms(
+            (0x4F, 0x81, 0xBD),
+            &[ColorTransformOp::Tint(20_000)],
+        );
+        assert_ne!(resolved.r, whole_tbl_only.r);
+    }
+
+    #[test]
+    fn resolve_cell_fill_direct_override_wins_over_table_style() {
+        let style = real_fixture_style();
+        let (clr_map, scheme) = accent1_scheme();
+        let direct = CellFillChoice::Solid(FillRef {
+            base: FillColorRef::Srgb(crate::theme::Rgb {
+                r: 0x11,
+                g: 0x22,
+                b: 0x33,
+            }),
+            transforms: Vec::new(),
+        });
+        let resolved = resolve_cell_fill(
+            Some(&style),
+            Some(&direct),
+            pos(0, 0, 2, 2, true, true),
+            &clr_map,
+            &scheme,
+        )
+        .expect("direct override must resolve");
+        assert_eq!((resolved.r, resolved.g, resolved.b), (0x11, 0x22, 0x33));
+    }
+
+    #[test]
+    fn resolve_cell_fill_no_style_and_no_direct_resolves_none() {
+        assert_eq!(
+            resolve_cell_fill(
+                None,
+                None,
+                pos(0, 0, 1, 1, false, false),
+                &ClrMap::default(),
+                &ColorScheme::default(),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn resolve_cell_fill_explicit_no_fill_at_the_winning_layer_clears_the_color() {
+        let mut style = real_fixture_style();
+        // Force wholeTbl itself to an explicit noFill and disable every
+        // more-specific layer via position flags -- the resolved fill must
+        // be None, not silently fall through to some other layer's color.
+        style.whole_tbl.fill = Some(CellFillChoice::NoFill);
+        let (clr_map, scheme) = accent1_scheme();
+        assert_eq!(
+            resolve_cell_fill(
+                Some(&style),
+                None,
+                pos(0, 0, 2, 2, false, false),
+                &clr_map,
+                &scheme,
+            ),
+            None
+        );
+    }
+}

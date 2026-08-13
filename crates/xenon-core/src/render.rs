@@ -42,6 +42,7 @@ use crate::shape_kind::{
     slide_ole_object_ids, slide_path_kinds, slide_tables, slide_unpaintable_ids,
 };
 use crate::table::RawTable;
+use crate::table_style::{read_table_style_list_for_presentation, resolve_cell_fill, CellPosition};
 use crate::text::{
     default_line_pitch_emu, resolve_slide_paragraph_aligns,
     resolve_slide_paragraph_aligns_with_chain, resolve_slide_paragraph_bullets,
@@ -693,6 +694,22 @@ pub struct SlideSceneWithFills {
     /// [`xenon_layout::scene::LayoutNote::MissingTransform`] already has
     /// for every other shape kind.
     pub tables: Vec<(ObjectId, RawTable)>,
+    /// `(synthetic cell id, resolved fill color)` for every table cell on
+    /// this slide whose own fill resolves — [`crate::table_style`]'s
+    /// `a:tblStyle` part-layering resolution (or, outranking it, the
+    /// cell's own direct `a:tcPr/a:fill`), keyed by exactly the same
+    /// synthetic `ObjectId` [`table_cell_paint_additions`] derives for
+    /// that cell (`frame_id.child_key(":tr{row}:tc{col}")`) — computed
+    /// here, not there, because resolving a `schemeClr`-based color needs
+    /// this slide's own `clr_map`/`scheme` (already in scope in this
+    /// function) and `ppt/tableStyles.xml` (looked up once per slide via
+    /// [`crate::table_style::read_table_style_list_for_presentation`]),
+    /// neither of which [`resolve_slide_render_inputs`] otherwise
+    /// threads through. A cell absent here has no resolvable fill at any
+    /// level (no style, an explicit `a:noFill` at the winning layer, an
+    /// unresolvable `schemeClr`, …) — the same "absent = no paint"
+    /// posture [`Self::fills`] already has for ordinary shapes.
+    pub table_cell_fills: Vec<(ObjectId, ResolvedColor)>,
     /// `(connector id, resolved [`LineEndArrows`])` for every `p:cxnSp`
     /// whose own `a:ln/a:headEnd`/`a:tailEnd` authors at least one
     /// paintable arrowhead ([`crate::theme::resolve_slide_stroke_arrow_
@@ -1121,6 +1138,19 @@ pub fn resolve_slide_scene_with_theme(
         }
     }
 
+    // Every table's own resolved per-cell fill (`crate::table_style`'s
+    // part-layering resolution, or -- outranking it -- a cell's own
+    // direct `a:tcPr/a:fill`) -- computed here, last, so it can fold in
+    // every inherited (layout/master) tier's own tables too: `tables`
+    // above has already accumulated those via the two `tables.extend
+    // (bg.tables)` calls, so one resolve pass over the final, complete
+    // list covers the slide's own tables and both inherited tiers'.
+    // `clr_map`/`scheme`/`package`/`xml_limits` are all still the exact
+    // same values `fills`/`strokes`/`background` above already resolved
+    // through -- no new part lookup except `ppt/tableStyles.xml` itself
+    // (one lookup, reused for every table on the slide).
+    let table_cell_fills = resolve_table_cell_fills(&tables, &package, &xml_limits, &clr_map, &scheme);
+
     Ok(SlideSceneWithFills {
         scene,
         fills,
@@ -1145,6 +1175,7 @@ pub fn resolve_slide_scene_with_theme(
         shadows,
         soft_edges,
         tables,
+        table_cell_fills,
         line_ends,
         diagrams,
     })
@@ -1706,6 +1737,7 @@ fn resolve_slide_render_inputs(
         shadows,
         soft_edges,
         tables,
+        table_cell_fills,
         line_ends,
         diagrams,
     } = resolve_slide_scene_with_theme(pptx_bytes, part_name)?;
@@ -1753,6 +1785,20 @@ fn resolve_slide_render_inputs(
         .into_iter()
         .map(|(id, c)| (id, resolved_color_to_rgba8(c)))
         .collect();
+    // Table cell fills (`SlideSceneWithFills::table_cell_fills`'s own doc
+    // comment) -- already keyed by the exact synthetic cell ids
+    // `table_cell_paint_additions` below derives, so a plain `extend`
+    // here is enough for `xenon_raster::render::paint_scene`'s own
+    // per-shape lookup to find them once those synthetic shapes exist.
+    // Appended before `table_cell_paint_additions` runs (order within
+    // this vector does not matter -- `paint_scene` looks up by id, not
+    // position), same "resolve once, extend the shared vector" posture
+    // every other per-cell paint parameter below already has.
+    fills.extend(
+        table_cell_fills
+            .into_iter()
+            .map(|(id, c)| (id, resolved_color_to_rgba8(c))),
+    );
     let mut strokes: Vec<(ObjectId, Rgba8)> = strokes
         .into_iter()
         .map(|(id, c)| (id, resolved_color_to_rgba8(c)))
@@ -1828,6 +1874,81 @@ fn resolve_slide_render_inputs(
     })
 }
 
+/// [`SlideSceneWithFills::table_cell_fills`]'s own resolve step: for every
+/// table on this slide, locate `ppt/tableStyles.xml` once
+/// ([`read_table_style_list_for_presentation`] — a single per-slide part
+/// lookup, reused for every table rather than repeated per table or per
+/// cell) and resolve each cell's own effective fill
+/// ([`crate::table_style::resolve_cell_fill`], that module's own doc
+/// comment has the full `a:tblStyle` part-layering precedence account),
+/// keyed by exactly the same synthetic id [`table_cell_paint_additions`]
+/// derives for that cell (`frame_id.child_key(":tr{row}:tc{col}")`) so a
+/// plain `Vec::extend` into the shared `fills` vector is all the caller
+/// needs (no join, no separate lookup — same "resolve once, key to match
+/// the geometry step's own ids" split [`SlideSceneWithFills::
+/// table_cell_fills`]'s own doc comment explains).
+///
+/// Needs no geometry at all — unlike [`table_cell_paint_additions`], which
+/// anchors each cell's *box* against the frame's own resolved `p:xfrm`, a
+/// cell's *fill color* depends only on its row/col position and the
+/// table's own `a:tblPr` flags, never on where (or whether) the frame
+/// actually placed on the slide. A table whose frame never resolves
+/// geometry still gets its cells' fills resolved here; those entries
+/// simply never match any real [`ResolvedShape`] id later (the same
+/// "extra, unmatched lookup-table rows are harmless" posture every other
+/// `(ObjectId, _)` field on [`SlideSceneWithFills`] already has — nothing
+/// downstream panics or mis-paints on an unmatched id, `paint_scene`'s own
+/// per-shape lookup simply finds nothing).
+fn resolve_table_cell_fills(
+    tables: &[(ObjectId, RawTable)],
+    package: &Package,
+    xml_limits: &XmlLimits,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Vec<(ObjectId, ResolvedColor)> {
+    if tables.is_empty() {
+        return Vec::new(); // skip the ppt/tableStyles.xml lookup entirely -- nothing to resolve
+    }
+    let style_list = read_table_style_list_for_presentation(package, xml_limits);
+
+    let mut fills = Vec::new();
+    for (frame_id, table) in tables {
+        let style = style_list
+            .as_ref()
+            .and_then(|list| list.style_for(table.tbl_pr.table_style_id.as_deref()));
+        let row_count = table.rows.len();
+        let col_count = table.col_widths_emu.len();
+        for (row_idx, row) in table.rows.iter().enumerate() {
+            let cell_count = col_count.min(row.cells.len());
+            for (col_idx, cell) in row.cells.iter().take(cell_count).enumerate() {
+                let pos = CellPosition {
+                    row_idx,
+                    col_idx,
+                    row_count,
+                    col_count,
+                    first_row_flag: table.tbl_pr.first_row,
+                    last_row_flag: table.tbl_pr.last_row,
+                    first_col_flag: table.tbl_pr.first_col,
+                    last_col_flag: table.tbl_pr.last_col,
+                    band_row_flag: table.tbl_pr.band_row,
+                    band_col_flag: table.tbl_pr.band_col,
+                };
+                if let Some(color) = resolve_cell_fill(
+                    style,
+                    cell.direct_fill.as_ref(),
+                    pos,
+                    clr_map,
+                    scheme,
+                ) {
+                    let cell_id = frame_id.child_key(&format!(":tr{row_idx}:tc{col_idx}"));
+                    fills.push((cell_id, color));
+                }
+            }
+        }
+    }
+    fills
+}
+
 /// Turn every real, parseable table on this slide ([`SlideSceneWithFills::
 /// tables`]) into paint parameters the *existing* raster pipeline already
 /// understands, with **zero new `xenon_raster` API surface**: brand-new
@@ -1841,9 +1962,18 @@ fn resolve_slide_render_inputs(
 /// same `scene.shapes`/`strokes`/`glyph_runs` vectors every ordinary
 /// shape already populates — `xenon_raster::render::paint_scene`'s own
 /// per-shape fill/stroke/glyph-run loop then paints a cell exactly like
-/// it would paint any other borderless, black-stroked, black-text
-/// rectangle. Nothing about the raster crate needed to learn "table" as a
-/// concept at all.
+/// it would paint any other black-stroked, black-text rectangle, now with
+/// a real fill too (matched by id against [`resolve_table_cell_fills`]'s
+/// own separately-resolved `fills` entries — this function itself
+/// contributes no fill/gradient entry for any cell id, same as before;
+/// only the *matching* id scheme is shared). `paint_scene`'s own
+/// per-shape order paints a shape's fill before its stroke
+/// (`xenon_raster::render::paint_scene`'s own per-`PathKind` branches,
+/// each `fill_quad*` call preceding its sibling `stroke_quad*` call), so
+/// a cell's resolved fill always lands underneath its border, never over
+/// it — table cells go through that exact same per-shape loop as any
+/// ordinary shape, nothing about "table" needed teaching the raster crate
+/// paint order at all.
 ///
 /// **Geometry** (task scope item 1): a cell's box is the frame's own
 /// resolved top-left corner ([`ResolvedShape::device_aabb`] of the
@@ -1866,10 +1996,12 @@ fn resolve_slide_render_inputs(
 /// existing default-hairline-width (`EMU_PER_PX_AT_SCALE_1`, "1px at
 /// scale 1.0") and default `StrokeStyle` apply completely unchanged, the
 /// exact "1px hairline, matching this engine's own existing default-
-/// stroke conventions" the task asks for. No `a:tableStyleId`/banding —
-/// every cell gets the identical plain black border regardless of
-/// `firstRow`/`bandRow`; wiring the real `tblStyleLst` part (a separate
-/// part lookup, SPEC-17-shaped work of its own) is a disclosed follow-up.
+/// stroke conventions" the task asks for. Still no `a:tblStyle`-derived
+/// border color/width per side (`a:tcBdr`) — only the cell's own *fill*
+/// resolves the table style now ([`resolve_table_cell_fills`]'s own doc
+/// comment), borders stay this flat plain-black-hairline default
+/// regardless of `firstRow`/`bandRow`; wiring `a:tcBdr` is a disclosed
+/// follow-up of its own.
 ///
 /// **Text** (task scope item 3): plain black, top-left, one line per
 /// paragraph (never wrapped — no cell is measured against its own column
@@ -1892,10 +2024,13 @@ fn resolve_slide_render_inputs(
 ///
 /// **Explicitly not done here** (task scope items 4 + the module's own
 /// stated limits): no merged cells (`crate::table::RawTable` never
-/// represents a span at all), no per-cell fill (no `fills`/`gradients`
-/// entry for any cell id), no vertical alignment (baseline is always
-/// computed from the cell's own top edge, never centered/bottom-anchored
-/// against the row height).
+/// represents a span at all), no gradient/picture/pattern cell fill (a
+/// cell's own resolved fill — [`resolve_table_cell_fills`], solid colors
+/// only — is a separate `fills`-vector entry this function's caller
+/// merges in by id, not something this function itself ever computes or
+/// returns), no vertical alignment (baseline is always computed from the
+/// cell's own top edge, never centered/bottom-anchored against the row
+/// height).
 fn table_cell_paint_additions(
     tables: &[(ObjectId, RawTable)],
     scene: &ResolvedScene,
