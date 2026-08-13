@@ -4,6 +4,88 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-twenty-first run**: SPEC-19 OBS-REQ-6 (render trace) landed,
+  by rebase rather than reimplementation. `loop/spec19-render-trace-r9`
+  had built and fully tested this (new `crates/xenon-core/src/trace.rs`:
+  `StageTrace`/`StageEntry`, threaded through `render.rs` as
+  `render_slide_by_index_traced`/`render_slide_png_with_theme_traced`/
+  `render_slide_jpeg_with_theme_traced`, wired into
+  `bundle::build_render_debug_bundle` as the bundle's `stage_trace.json`
+  member) but never merged — it collided with concurrent `render.rs`
+  edits at merge time. Checked first: only one master commit had touched
+  `render.rs` since the branches' common ancestor (`3cf01cc`, the
+  `a:fillOverlay` gradient work, touching `resolve_slide_scene_with_theme`/
+  `resolve_gradients_for` — lines 900-1170, disjoint from every stage this
+  round's trace touches). Rebase (via cherry-pick of r9's 2 commits, since
+  r9 was checked out in its own worktree and could not be rebased in
+  place) applied `render.rs`/`bundle.rs`/`lib.rs` with git's own 3-way
+  auto-merge, zero manual conflict resolution, verified by full diff
+  review before committing. `main.rs` was the one real conflict: its own
+  r9 diff is two tiny doc-comment hunks, but master's `main.rs` has
+  diverged so far (schema/edit/timeline commands added since, ~4800 of
+  its own lines churned) that the 3-way merge produced one conflict
+  spanning nearly the whole file; applied the same two-line intent by
+  hand instead of untangling that merge (`1b3020f`).
+  **Determinism**: unchanged from r9's own design — every stage entry's
+  `dur_us` lives in its own `"timing"` sub-object marked
+  `"nondeterministic":true`, and `StageTrace::structure_sha256` hashes
+  stage names/order/counters only, never timing or the (random) trace id;
+  nothing in this workspace byte-compares bundle ZIPs in the first place
+  (`reproduce_render_debug_bundle` compares rendered-output-bytes SHA-256
+  only), so a wall-clock-bearing member cannot make anything flaky.
+  **Real numbers this round**: `cargo build --workspace` on master
+  (e8cd9b8) before touching anything: clean, `xenon-model` (lib)
+  generated 4 warnings (the known dead_code quartet). After cherry-
+  picking: `cargo test -p xenon-core` 661 lib + every integration binary
+  `ok`, 0 failed (includes the 6 new stage-trace tests: 5 in
+  `bundle::tests`, 1 in `trace::tests`); `cargo test -p xenon-cli` 113
+  passed across 14 binaries, 0 failed. `cargo clippy -p xenon-core -p
+  xenon-cli --all-targets -- -D warnings` (the literal CLAUDE.md command)
+  cannot complete at all on *either* branch: `xenon-model`'s 4 known
+  dead_code lints promote to hard errors as soon as clippy treats it as a
+  workspace-member dependency. Re-run with `--no-deps` to isolate the two
+  target crates: xenon-core still fails, with 10 pre-existing errors
+  (`render.rs` map_or/type_complexity, `table.rs` question_mark,
+  `theme.rs` doc_lazy_continuation x2, `verify.rs` needless_borrow x4,
+  `engine.rs` unused_must_use) plus 3 more test-only ones
+  (`container_loss.rs` unused_must_use) under `--all-targets`. Built a
+  disposable detached worktree at master's own tip and ran the identical
+  `--no-deps` command there: **byte-identical 10/13 errors, same files,
+  same lines** (off by exactly the 1 import line this round added) —
+  proof this debt is 100% pre-existing on master, not introduced here,
+  and strictly wider than the single xenon-model caveat CLAUDE.md
+  documents. Not fixed (out of scope; `git worktree remove` after
+  comparison). `cargo fmt --check -p xenon-core -p xenon-cli`: 57
+  pre-existing "Diff in" entries (CRLF-style debt in `fonts.rs`,
+  `shape_kind.rs`, `table.rs`, `text.rs`, `theme.rs`, `render_e2e.rs`,
+  `render_bg_image_e2e.rs`, `render_fill_overlay_e2e.rs`, and regions of
+  `render.rs` outside this round's own two touched spans) — confirmed
+  none fall inside this round's own diff (checked every line number
+  against the two touched `render.rs` ranges and against `bundle.rs`/
+  `trace.rs`/`lib.rs`/`main.rs`, none matched); a blanket `cargo fmt`
+  was tried once, produced a ~23,000-line CRLF-churn diff across 9 files
+  (exactly the trap the r9 branch's own `a7d81dc` commit had already
+  named and avoided), and was reverted (`git checkout -- .`) rather than
+  committed. **Sabotage-then-revert** (`resolve_slide_render_inputs`'s
+  `scene.build` stage renamed to the also-valid `layout.geom`, producing
+  a real duplicate-stage/missing-stage trace from an actual render):
+  `bundle::tests::stage_trace_json_records_the_real_pipeline_stages_of_
+  a_real_render` failed with the exact expected/actual stage-list
+  mismatch (`left: [..., "layout.geom", "layout.shape", "layout.geom",
+  ...]` vs `right: [..., "scene.build", "layout.shape", "layout.geom",
+  ...]`); reverted (`git diff` empty after); re-ran green. Landed as 3
+  commits on `loop/spec19-render-trace-r10`: `1b3020f` (main.rs doc
+  reconciliation), `b4980a5` (the render-trace feature, cherry-picked),
+  `1d9fb05` (the r9 branch's own fmt-cleanup, cherry-picked). **Remaining
+  gap, honestly**: identical to what r9 already disclosed — no
+  `--debug-trace` CLI flag/API flag (OBS-REQ-6's own two named entry
+  points), no `raster.encode` split, no per-slide fan-out, no
+  `itemize_us`/`break_us`/`autofit_iters`/`peak_rss_delta` measurement
+  (those phases live inside `xenon-layout` calls this slice does not
+  straddle) — `crate::trace`'s own module doc comment states each of
+  these. The pre-existing 10/13 clippy errors and 57 fmt diffs found
+  while verifying are also unfixed, as they predate and are unrelated to
+  this round's own diff.
 - **Hundred-twentieth run**: follow-up fix after landing the hundred-
   nineteenth run (`fidelity5/blip-grayscl`) into master — the merge's own
   `render_e2e.rs` stash-pop (a temp-stash taken to keep the working tree
