@@ -5452,6 +5452,112 @@ fn real_world_poi_themes_slide1_subtitle_inherits_its_gray_color_from_the_layout
     );
 }
 
+/// The real, user-reported bug this run closes: `Test_Examples/pptx/
+/// poi_2411-Performance_Up.pptx` slide13 ("Monitoring Solaris: SE
+/// Toolkit", a real ApacheCon conference slide). The title shape (cNvPr
+/// id 39938, `p:ph type="title"`) has a completely empty `<p:spPr/>` and
+/// an equally empty `<a:lstStyle/>` of its own, with no `p:style` and no
+/// `a:rPr` color/size/algn of any kind on its one run/paragraph -- so its
+/// title color and centered alignment are authored *only* on the deck's
+/// own `ppt/slideMasters/slideMaster1.xml` `<p:txStyles><p:titleStyle>
+/// <a:lvl1pPr algn="ctr"><a:defRPr sz="4400"><a:solidFill><a:srgbClr
+/// val="276288"/>` -- previously unreachable by any resolver in this
+/// crate (no placeholder SHAPE's own `a:lstStyle` at any level, slide/
+/// layout/master alike, ever carries it). The body shape (cNvPr id
+/// 39939, `p:ph type="body" sz="half" idx="1"`) has three paragraphs each
+/// authoring `<a:rPr sz="2800"/>` (an explicit size, but no color and no
+/// `a:pPr` at all) -- so their color and bullet glyph are likewise
+/// authored only on the master's own `<p:bodyStyle><a:lvl1pPr><a:buChar
+/// char="•"/><a:defRPr><a:solidFill><a:srgbClr val="276288"/>`.
+#[test]
+fn real_world_poi_2411_slide13_title_and_body_inherit_color_align_and_bullet_from_the_masters_own_txstyles(
+) {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_2411-Performance_Up.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide13 = names
+        .iter()
+        .find(|n| n.ends_with("slide13.xml"))
+        .expect("slide13 present");
+
+    let scene = resolve_slide_scene_with_theme(&bytes, slide13).expect("resolves");
+
+    // srgbClr 276288 -- the master titleStyle/bodyStyle's own shared color,
+    // independently converted (not hand-derived): 0x27/0x62/0x88.
+    let expected_master_color = (0x27u8, 0x62u8, 0x88u8);
+
+    let title_id = ObjectId::derive_shape(slide13, 39938); // "Rectangle 2" (title)
+    let title_run = scene
+        .text_runs
+        .iter()
+        .find(|r| r.shape_id == title_id && r.paragraph_index == 0 && r.run_index == 0)
+        .expect("the title run resolves");
+    assert_eq!(title_run.text, "Monitoring Solaris: SE Toolkit");
+    assert_eq!(
+        (title_run.color.r, title_run.color.g, title_run.color.b),
+        expected_master_color,
+        "the title run must inherit the master's own p:txStyles titleStyle \
+         color, not the hardcoded opaque-black default: {title_run:?}"
+    );
+    assert_eq!(
+        title_run.sz_centipt, 4400,
+        "the title run must inherit the master's own p:txStyles titleStyle \
+         sz=4400 (44pt), the pre-existing FIX-PLAN-001 SS3.3 size tier"
+    );
+
+    let title_align = scene
+        .paragraph_aligns
+        .iter()
+        .find(|a| a.shape_id == title_id && a.paragraph_index == 0)
+        .expect("the title paragraph's align resolves");
+    assert_eq!(
+        title_align.align,
+        xenon_model::tree::AlignKind::Center,
+        "the title paragraph must inherit the master's own p:txStyles \
+         titleStyle algn=\"ctr\", not the hardcoded Left default: {title_align:?}"
+    );
+
+    let body_id = ObjectId::derive_shape(slide13, 39939); // "Rectangle 4" (body)
+    let body_texts = ["Lightweight", "Programmable", "Alive"];
+    for (i, expected_text) in body_texts.iter().enumerate() {
+        let paragraph_index = u32::try_from(i).expect("small index");
+        let body_run = scene
+            .text_runs
+            .iter()
+            .find(|r| {
+                r.shape_id == body_id && r.paragraph_index == paragraph_index && r.run_index == 0
+            })
+            .unwrap_or_else(|| panic!("body paragraph {i}'s run resolves"));
+        assert_eq!(&body_run.text, expected_text);
+        // The direct `a:rPr sz="2800"` always wins -- this tier is
+        // unaffected by this run's own fix, asserted here as a sanity
+        // check that the master color/bullet fix didn't disturb it.
+        assert_eq!(body_run.sz_centipt, 2800);
+        assert_eq!(
+            (body_run.color.r, body_run.color.g, body_run.color.b),
+            expected_master_color,
+            "body paragraph {i}'s run must inherit the master's own \
+             p:txStyles bodyStyle color, not the hardcoded opaque-black \
+             default: {body_run:?}"
+        );
+
+        let body_bullet = scene
+            .paragraph_bullets
+            .iter()
+            .find(|b| b.shape_id == body_id && b.paragraph_index == paragraph_index)
+            .unwrap_or_else(|| panic!("body paragraph {i}'s bullet resolves"));
+        assert_eq!(
+            body_bullet.kind,
+            Some(xenon_model::tree::BulletKind::Char("\u{2022}".to_string())),
+            "body paragraph {i} must inherit the master's own p:txStyles \
+             bodyStyle a:buChar char=\"\u{2022}\" bullet, not no bullet at \
+             all: {body_bullet:?}"
+        );
+    }
+}
+
 /// Gap #2's real-file **painting** proof for underline/strikethrough,
 /// against the same `poi_pptx2svg.pptx` pangram the detection test above
 /// verified — the identical "as-authored vs. forced-off, more ink, and

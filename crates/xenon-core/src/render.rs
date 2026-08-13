@@ -42,11 +42,13 @@ use crate::shape_kind::{
 };
 use crate::table::RawTable;
 use crate::text::{
-    default_line_pitch_emu, resolve_slide_paragraph_aligns, resolve_slide_paragraph_bullets,
-    resolve_slide_paragraph_spacing, resolve_slide_run_styles, resolve_slide_text_insets,
-    resolve_slide_text_runs_with_chain, shape_line_top_offset_emu, spacing_to_emu,
-    ResolvedParagraphAlign, ResolvedParagraphBullet, ResolvedParagraphSpacing, ResolvedRunStyle,
-    ResolvedTextRun, TextInsets, DEFAULT_INSET_L_EMU, DEFAULT_SZ_CENTIPT,
+    default_line_pitch_emu, resolve_slide_paragraph_aligns,
+    resolve_slide_paragraph_aligns_with_chain, resolve_slide_paragraph_bullets,
+    resolve_slide_paragraph_bullets_with_chain, resolve_slide_paragraph_spacing,
+    resolve_slide_run_styles, resolve_slide_text_insets, resolve_slide_text_runs_with_chain,
+    shape_line_top_offset_emu, spacing_to_emu, ResolvedParagraphAlign, ResolvedParagraphBullet,
+    ResolvedParagraphSpacing, ResolvedRunStyle, ResolvedTextRun, TextInsets, DEFAULT_INSET_L_EMU,
+    DEFAULT_SZ_CENTIPT,
 };
 use crate::theme::{
     read_clr_map, read_color_scheme, read_font_scheme, resolve_slide_background,
@@ -931,10 +933,21 @@ pub fn resolve_slide_scene_with_theme(
     // Carlito fallback exactly, same best-effort posture as `scheme`.
     let font_scheme = theme_raw.map(read_font_scheme).unwrap_or_default();
     let mut run_styles = resolve_slide_run_styles(&lifted.tree, &font_scheme);
-    let mut paragraph_aligns = resolve_slide_paragraph_aligns(&lifted.tree);
+    // `master_raw` doubles as the master `p:txStyles` alignment/bullet
+    // chain's own source too (the same reuse `text_runs` above already
+    // documents for the sibling size tier) -- reached only for a
+    // placeholder shape whose paragraph authors no direct `a:pPr@algn`/
+    // bullet-kind element at all (see `resolve_slide_paragraph_aligns_
+    // with_chain`/`resolve_slide_paragraph_bullets_with_chain`'s own doc
+    // comments for the real `poi_2411-Performance_Up.pptx` slide13 bug
+    // this closes: an unstyled title/body placeholder whose centered
+    // alignment and bullet glyph are authored only on the slideMaster's
+    // own `p:txStyles`).
+    let mut paragraph_aligns = resolve_slide_paragraph_aligns_with_chain(&lifted.tree, master_raw);
     let mut text_insets = resolve_slide_text_insets(&lifted.tree);
     let mut paragraph_spacing = resolve_slide_paragraph_spacing(&lifted.tree);
-    let mut paragraph_bullets = resolve_slide_paragraph_bullets(&lifted.tree);
+    let mut paragraph_bullets =
+        resolve_slide_paragraph_bullets_with_chain(&lifted.tree, master_raw);
 
     let mut images = resolve_slide_images(&lifted.tree, &package, part_name);
 
