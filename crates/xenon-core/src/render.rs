@@ -1921,13 +1921,17 @@ fn table_cell_paint_additions(
 /// Rect`] preset contributes a `kinds` entry through the same
 /// absent-means-Rect convention as [`slide_path_kinds`].
 ///
-/// **Text**: identical to table cells — plain black, top-left inset
+/// **Text**: mostly identical to table cells — top-left inset
 /// ([`DEFAULT_INSET_L_EMU`]/[`TextInsets::default`]'s ECMA constants),
 /// one line per paragraph, never wrapped, shaped against
 /// [`CARLITO_REGULAR`]; the authored `anchor="ctr"`/`algn="ctr"`
-/// centering and the `dsp:style/a:fontRef` character color are both
-/// disclosed first-slice gaps (`crate::diagram`'s module doc comment),
-/// not silent ones.
+/// centering is still a disclosed first-slice gap (`crate::diagram`'s
+/// module doc comment). Character color is `dsp.text_color`
+/// ([`crate::diagram::ResolvedDiagramShape::text_color`], the shape's
+/// own `dsp:style/a:fontRef` scheme color) when resolved, else plain
+/// black — the same "resolved-or-honest-default" posture every other
+/// color in this function already has, not the flat black the v1 slice
+/// originally shipped.
 ///
 /// A diagram whose frame never resolved a `p:xfrm` (absent from
 /// `scene`) contributes nothing — same skip as tables'.
@@ -1977,6 +1981,9 @@ fn diagram_paint_additions(
                 kinds.push((id, dsp.kind));
             }
 
+            let text_color = dsp
+                .text_color
+                .map_or(Rgba8::BLACK, resolved_color_to_rgba8);
             for (para_idx, paragraph) in dsp.paragraphs.iter().enumerate() {
                 let line_index = u32::try_from(para_idx).unwrap_or(u32::MAX);
                 for run in paragraph {
@@ -1993,7 +2000,7 @@ fn diagram_paint_additions(
                         GlyphRunPaint {
                             line_index,
                             sz_centipt,
-                            color: Rgba8::BLACK,
+                            color: text_color,
                             bold: false,
                             italic: false,
                             font_bytes: None,

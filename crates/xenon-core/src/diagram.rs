@@ -49,8 +49,11 @@
 //!   painted by [`crate::render`]'s diagram paint additions the same
 //!   top-left-inset way table cell text is — **not** the authored
 //!   `anchor="ctr"`/`algn="ctr"` centering (a disclosed first-slice
-//!   simplification, same as tables'), and character color stays the
-//!   engine's plain default rather than `dsp:style/a:fontRef`'s.
+//!   simplification, same as tables'). Character color **does** resolve
+//!   `dsp:style/a:fontRef`'s own `a:schemeClr` ([`ResolvedDiagramShape::
+//!   text_color`]) — the run-level `a:rPr` this fixture authors carries
+//!   no direct color at all, so without this the text painted the
+//!   engine's plain-black default over PowerPoint's actual `lt1` white.
 //! - Only **direct `dsp:sp` children** of `dsp:spTree` are read — a
 //!   nested `dsp:grpSp` (none in this fixture) contributes nothing.
 //!
@@ -99,6 +102,12 @@ pub struct ResolvedDiagramShape {
     /// paints no stroke (the raster default-hairline mechanism only
     /// engages for shapes with a stroke color entry).
     pub line: Option<ResolvedColor>,
+    /// `dsp:style/a:fontRef/a:schemeClr@val`, resolved; `None` when the
+    /// shape has no `dsp:style`, no `a:fontRef`, a non-scheme color, or
+    /// an unresolvable scheme slot — the caller falls back to plain
+    /// black in that case (an honest engine default, not a fabricated
+    /// theme color), same posture as [`Self::fill`]/[`Self::line`].
+    pub text_color: Option<ResolvedColor>,
     /// `dsp:txBody/a:p*`, each paragraph its own `a:r*` runs, document
     /// order — same shape as [`crate::table::RawTableCell::paragraphs`].
     pub paragraphs: Vec<Vec<DiagramRun>>,
@@ -206,6 +215,16 @@ pub fn resolve_slide_diagrams(
                             b: rgb.b,
                             a: 255,
                         }),
+                    text_color: s
+                        .font_scheme
+                        .as_deref()
+                        .and_then(|n| resolve_scheme_color_name(n, clr_map, scheme))
+                        .map(|rgb| ResolvedColor {
+                            r: rgb.r,
+                            g: rgb.g,
+                            b: rgb.b,
+                            a: 255,
+                        }),
                     paragraphs: s.paragraphs,
                 })
                 .collect();
@@ -223,6 +242,7 @@ struct RawDspShape {
     prst: Option<String>,
     fill_scheme: Option<String>,
     line_scheme: Option<String>,
+    font_scheme: Option<String>,
     paragraphs: Vec<Vec<DiagramRun>>,
 }
 
@@ -310,6 +330,19 @@ fn read_dsp_sp(tree: &RawTree, sp: usize) -> Option<RawDspShape> {
     let line_scheme = direct_child_by_local(tree, sp_pr, b"ln")
         .and_then(|ln| direct_child_by_local(tree, ln, b"solidFill"))
         .and_then(|n| scheme_color_name_in(tree, n));
+    // `dsp:sp`'s own `dsp:style/a:fontRef/a:schemeClr@val` -- a run with
+    // no direct color (the common case: PowerPoint's diagram-drawing
+    // fallback authors `a:rPr` bare, `<a:t>A</a:t>`, no `a:solidFill`
+    // anywhere) inherits its character color from here, the same style-
+    // matrix mechanism a plain `p:sp`'s `p:style/a:fontRef` already is
+    // for `xenon-core::theme::shape_style_font_ref` -- `dsp:style` is a
+    // different namespace but the identical local-name shape
+    // (`a:fontRef` wraps the color ref directly, no `a:solidFill`
+    // wrapper, unlike `spPr`'s fill/line above).
+    let font_scheme = direct_child_by_local(tree, sp, b"style")
+        .and_then(|style| direct_child_by_local(tree, style, b"fontRef"))
+        .and_then(|font_ref| direct_child_by_local(tree, font_ref, b"schemeClr"))
+        .and_then(|n| element_attr_utf8(tree, n, b"val"));
 
     let paragraphs = direct_child_by_local(tree, sp, b"txBody")
         .map(|tx| read_txbody_paragraphs(tree, tx))
@@ -321,6 +354,7 @@ fn read_dsp_sp(tree: &RawTree, sp: usize) -> Option<RawDspShape> {
         prst,
         fill_scheme,
         line_scheme,
+        font_scheme,
         paragraphs,
     })
 }
@@ -520,7 +554,7 @@ mod tests {
     /// scheme fill/line and one centered text run each, plus the
     /// `dsp:txXfrm` sibling that must NOT be misread as the shape xfrm.
     const MINI_DRAWING_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<dsp:drawing xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" xmlns:dsp="http://schemas.microsoft.com/office/drawing/2008/diagram" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><dsp:spTree><dsp:nvGrpSpPr><dsp:cNvPr id="0" name=""/><dsp:cNvGrpSpPr/></dsp:nvGrpSpPr><dsp:grpSpPr/><dsp:sp modelId="{X}"><dsp:nvSpPr><dsp:cNvPr id="0" name=""/><dsp:cNvSpPr/></dsp:nvSpPr><dsp:spPr><a:xfrm><a:off x="100" y="200"/><a:ext cx="300" cy="400"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:schemeClr val="accent1"><a:hueOff val="0"/></a:schemeClr></a:solidFill><a:ln w="12700"><a:solidFill><a:schemeClr val="lt1"/></a:solidFill></a:ln></dsp:spPr><dsp:txBody><a:bodyPr anchor="ctr"/><a:lstStyle/><a:p><a:pPr algn="ctr"/><a:r><a:rPr lang="en-US" sz="6500"/><a:t>A</a:t></a:r></a:p></dsp:txBody><dsp:txXfrm><a:off x="999" y="999"/><a:ext cx="9" cy="9"/></dsp:txXfrm></dsp:sp><dsp:sp modelId="{Y}"><dsp:nvSpPr><dsp:cNvPr id="0" name=""/><dsp:cNvSpPr/></dsp:nvSpPr><dsp:spPr><a:xfrm><a:off x="100" y="700"/><a:ext cx="300" cy="400"/></a:xfrm><a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="112233"/></a:solidFill></dsp:spPr><dsp:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>B</a:t></a:r></a:p></dsp:txBody></dsp:sp></dsp:spTree></dsp:drawing>"#;
+<dsp:drawing xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" xmlns:dsp="http://schemas.microsoft.com/office/drawing/2008/diagram" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><dsp:spTree><dsp:nvGrpSpPr><dsp:cNvPr id="0" name=""/><dsp:cNvGrpSpPr/></dsp:nvGrpSpPr><dsp:grpSpPr/><dsp:sp modelId="{X}"><dsp:nvSpPr><dsp:cNvPr id="0" name=""/><dsp:cNvSpPr/></dsp:nvSpPr><dsp:spPr><a:xfrm><a:off x="100" y="200"/><a:ext cx="300" cy="400"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:schemeClr val="accent1"><a:hueOff val="0"/></a:schemeClr></a:solidFill><a:ln w="12700"><a:solidFill><a:schemeClr val="lt1"/></a:solidFill></a:ln></dsp:spPr><dsp:style><a:lnRef idx="2"><a:scrgbClr r="0" g="0" b="0"/></a:lnRef><a:fillRef idx="1"><a:scrgbClr r="0" g="0" b="0"/></a:fillRef><a:effectRef idx="0"><a:scrgbClr r="0" g="0" b="0"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="lt1"/></a:fontRef></dsp:style><dsp:txBody><a:bodyPr anchor="ctr"/><a:lstStyle/><a:p><a:pPr algn="ctr"/><a:r><a:rPr lang="en-US" sz="6500"/><a:t>A</a:t></a:r></a:p></dsp:txBody><dsp:txXfrm><a:off x="999" y="999"/><a:ext cx="9" cy="9"/></dsp:txXfrm></dsp:sp><dsp:sp modelId="{Y}"><dsp:nvSpPr><dsp:cNvPr id="0" name=""/><dsp:cNvSpPr/></dsp:nvSpPr><dsp:spPr><a:xfrm><a:off x="100" y="700"/><a:ext cx="300" cy="400"/></a:xfrm><a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="112233"/></a:solidFill></dsp:spPr><dsp:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>B</a:t></a:r></a:p></dsp:txBody></dsp:sp></dsp:spTree></dsp:drawing>"#;
 
     #[test]
     fn dsp_shapes_in_drawing_reads_geometry_colors_and_text() {
@@ -542,6 +576,11 @@ mod tests {
             Some("lt1"),
             "the a:ln-nested schemeClr, kept distinct from the fill's"
         );
+        assert_eq!(
+            a.font_scheme.as_deref(),
+            Some("lt1"),
+            "dsp:style/a:fontRef's own schemeClr, distinct from spPr's fill/line"
+        );
         assert_eq!(a.paragraphs.len(), 1);
         assert_eq!(a.paragraphs[0].len(), 1);
         assert_eq!(a.paragraphs[0][0].text, "A");
@@ -555,6 +594,7 @@ mod tests {
             "srgbClr is not a scheme color -- absent, never fabricated"
         );
         assert_eq!(b.line_scheme, None, "no a:ln authored at all");
+        assert_eq!(b.font_scheme, None, "no dsp:style authored at all");
         assert_eq!(b.paragraphs[0][0].text, "B");
         assert_eq!(b.paragraphs[0][0].sz_centipt, None);
     }
