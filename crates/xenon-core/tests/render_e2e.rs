@@ -7021,3 +7021,325 @@ fn master_background_shapes_are_suppressed_when_show_master_sp_is_explicitly_zer
          the master's own accent2 orange"
     );
 }
+
+// ---------------------------------------------------------------------
+// RD-BG-2: a slideLayout's own top-level `p:spTree` non-placeholder
+// shapes composite the same way a slideMaster's own do (RD-BG-1 above),
+// stacked master-then-layout-then-slide (furthest back to nearest
+// front), and -- unlike the master tier -- with NO `showMasterSp`-style
+// opt-out: ECMA-376 defines no flag that hides a layout's own directly-
+// authored content from a slide using it. Root-caused on
+// `Test_Examples/pptx/oxpt_PB001-Input1.pptx` slide1: its own layout
+// (`slideLayout2.xml`) authors a real decorative `p:pic` (plus a
+// textbox, two connectors, and a second `p:pic`) directly in its own
+// `p:spTree`, none of it a placeholder -- before this round, none of it
+// painted at all (only RD-BG-1's *master* tier existed); see the
+// dedicated real-fixture test below for that exact file.
+// ---------------------------------------------------------------------
+
+/// A minimal, complete package exercising all three tiers at once: a
+/// master with a full-canvas `accent2` (orange) rect, a layout with a
+/// full-canvas `accent4` (gold) rect, and a slide with a left-half-only
+/// `accent1` (red) rect. Sampling the right half (reached only by the
+/// master's and layout's own full-canvas rects, never the slide's) must
+/// show the layout's own gold -- proving the layout tier now paints, and
+/// that it paints *over* the master tier. Sampling the left half (reached
+/// by all three) must show the slide's own red -- proving the slide still
+/// paints topmost, over both background tiers. Together, the two samples
+/// pin the full `master < layout < slide` stacking order end to end,
+/// through the real public entry point, not just at the resolved-
+/// structure level.
+fn build_layout_background_shape_package(layout_show_master_sp_attr: Option<&str>) -> Vec<u8> {
+    const CT_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
+  <Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>
+  <Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>
+  <Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/>
+  <Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>
+</Types>"#;
+
+    const PKG_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>
+</Relationships>"#;
+
+    const PRESENTATION_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:sldSz cx="1828800" cy="914400"/>
+</p:presentation>"#;
+
+    const SLIDE_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p:cSld><p:spTree>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="2" name="Slide Rect"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+      <p:spPr>
+        <a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="914400"/></a:xfrm>
+        <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+        <a:solidFill><a:schemeClr val="accent1"/></a:solidFill>
+      </p:spPr>
+    </p:sp>
+  </p:spTree></p:cSld>
+</p:sld>"#;
+
+    const SLIDE_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+</Relationships>"#;
+
+    let show_attr = layout_show_master_sp_attr
+        .map(|v| format!(" showMasterSp=\"{v}\""))
+        .unwrap_or_default();
+    let layout_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldLayout xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"{show_attr}>
+  <p:cSld><p:spTree>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="6" name="Layout Background Rect"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+      <p:spPr>
+        <a:xfrm><a:off x="0" y="0"/><a:ext cx="1828800" cy="914400"/></a:xfrm>
+        <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+        <a:solidFill><a:schemeClr val="accent4"/></a:solidFill>
+      </p:spPr>
+    </p:sp>
+  </p:spTree></p:cSld>
+</p:sldLayout>"#
+    );
+
+    const LAYOUT_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/>
+</Relationships>"#;
+
+    const MASTER_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldMaster xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p:cSld><p:spTree>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="3" name="Master Background Rect"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+      <p:spPr>
+        <a:xfrm><a:off x="0" y="0"/><a:ext cx="1828800" cy="914400"/></a:xfrm>
+        <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+        <a:solidFill><a:schemeClr val="accent2"/></a:solidFill>
+      </p:spPr>
+    </p:sp>
+  </p:spTree></p:cSld>
+  <p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>
+</p:sldMaster>"#;
+
+    const MASTER_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/>
+</Relationships>"#;
+
+    const THEME_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="t">
+  <a:themeElements>
+    <a:clrScheme name="t">
+      <a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>
+      <a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>
+      <a:dk2><a:srgbClr val="44546A"/></a:dk2>
+      <a:lt2><a:srgbClr val="E7E6E6"/></a:lt2>
+      <a:accent1><a:srgbClr val="FF0000"/></a:accent1>
+      <a:accent2><a:srgbClr val="ED7D31"/></a:accent2>
+      <a:accent3><a:srgbClr val="FFFF00"/></a:accent3>
+      <a:accent4><a:srgbClr val="FFC000"/></a:accent4>
+      <a:accent5><a:srgbClr val="5B9BD5"/></a:accent5>
+      <a:accent6><a:srgbClr val="70AD47"/></a:accent6>
+      <a:hlink><a:srgbClr val="0563C1"/></a:hlink>
+      <a:folHlink><a:srgbClr val="954F72"/></a:folHlink>
+    </a:clrScheme>
+  </a:themeElements>
+</a:theme>"#;
+
+    build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", SLIDE_XML),
+        ("ppt/slides/_rels/slide1.xml.rels", SLIDE_RELS),
+        ("ppt/slideLayouts/slideLayout1.xml", layout_xml.as_bytes()),
+        ("ppt/slideLayouts/_rels/slideLayout1.xml.rels", LAYOUT_RELS),
+        ("ppt/slideMasters/slideMaster1.xml", MASTER_XML),
+        ("ppt/slideMasters/_rels/slideMaster1.xml.rels", MASTER_RELS),
+        ("ppt/theme/theme1.xml", THEME_XML),
+    ])
+}
+
+/// The positive case: no `showMasterSp` anywhere (ECMA default = show
+/// everything) means all three tiers composite, in the correct
+/// `master < layout < slide` stacking order.
+#[test]
+fn layout_background_shapes_composite_between_the_master_and_the_slides_own_shapes() {
+    let bytes = build_layout_background_shape_package(None);
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    assert_eq!(names.len(), 1);
+    let slide_name = &names[0];
+
+    let with_fills = resolve_slide_scene_with_theme(&bytes, slide_name).expect("resolves");
+    assert_eq!(
+        with_fills.scene.shapes.len(),
+        3,
+        "master's own rect + layout's own rect + slide's own rect"
+    );
+
+    let png = render_slide_png_with_theme(&bytes, slide_name, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png);
+    assert_eq!((w, h), (192, 96));
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+    assert_eq!(
+        px(20, 48),
+        [0xFF, 0x00, 0x00, 0xFF],
+        "left half: the slide's own red rect must win, painted over both \
+         background tiers"
+    );
+    assert_eq!(
+        px(150, 48),
+        [0xFF, 0xC0, 0x00, 0xFF],
+        "right half: the layout's own gold rect must win over the \
+         master's own orange -- proving the layout tier now composites, \
+         and paints on top of the master tier"
+    );
+}
+
+/// The negative case, matching this exact real fixture's own authored
+/// shape (`Test_Examples/pptx/oxpt_PB001-Input1.pptx`'s own
+/// `slideLayout2.xml` sets `showMasterSp="0"` on itself): the layout's
+/// own `@showMasterSp="0"` must suppress the MASTER's background shape
+/// (the pre-existing RD-BG-1 gate, unchanged), but must NOT suppress the
+/// layout's OWN background shape -- ECMA-376 has no analogous opt-out for
+/// a layout's own directly-authored content, and this round's fix must
+/// not accidentally invent one.
+#[test]
+fn layout_show_master_sp_zero_suppresses_only_the_master_tier_not_the_layouts_own_shapes() {
+    let bytes = build_layout_background_shape_package(Some("0"));
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide_name = &names[0];
+
+    let with_fills = resolve_slide_scene_with_theme(&bytes, slide_name).expect("resolves");
+    assert_eq!(
+        with_fills.scene.shapes.len(),
+        2,
+        "master's own rect suppressed by showMasterSp=\"0\"; layout's own \
+         rect and the slide's own rect remain"
+    );
+
+    let png = render_slide_png_with_theme(&bytes, slide_name, SCALE_FX_ONE).expect("renders");
+    let (w, _h, pixels) = decode_png(&png);
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+    assert_eq!(
+        px(20, 48),
+        [0xFF, 0x00, 0x00, 0xFF],
+        "left half: the slide's own red rect must still win"
+    );
+    assert_eq!(
+        px(150, 48),
+        [0xFF, 0xC0, 0x00, 0xFF],
+        "right half: the layout's own gold rect must still paint even \
+         though showMasterSp=\"0\" is set on the layout -- that flag \
+         gates the MASTER's shapes only, never the layout's own"
+    );
+}
+
+// ---------------------------------------------------------------------
+// `a:grayscl`: a `p:pic`'s own `p:blipFill/a:blip` color-transform child
+// (ECMA-376 `CT_Blip`'s `EG_ColorTransform` choice) converts the
+// decoded image to grayscale at paint time. Root-caused on the exact
+// real fixture the layout-tier tests above are also modeled on --
+// `Test_Examples/pptx/oxpt_PB001-Input1.pptx` slide1: a title-slide deck
+// whose main visual (a fruit-market photo) is authored entirely on its
+// own slideLayout (`slideLayout2.xml`, a non-placeholder, `userDrawn="1"`
+// `p:pic` with `<a:blip r:embed="rId2" cstate="print"><a:grayscl/></a:blip>`)
+// -- real PowerPoint renders it in black-and-white; before this round's
+// two-part fix (RD-BG-2 layout-tier compositing landing the picture at
+// all, plus this `a:grayscl` read making it grayscale rather than the
+// photo's own real saturated color), Xenon rendered nothing there at all.
+// ---------------------------------------------------------------------
+
+/// End-to-end proof against the real fixture: the layout's own photo now
+/// paints (previously entirely missing, before RD-BG-2), and paints in
+/// gray (R == G == B at every sampled interior pixel, not the photo's own
+/// real saturated colors -- e.g. the banana cluster's own real yellow).
+/// Also checks the resolved-structure level directly: exactly one image
+/// among this slide's own resolved images carries `crop.grayscale ==
+/// true` (the layout's photo), and the OTHER real picture this same
+/// layout authors (`Bar_Bevel_2C_P.JPG`, the Barclays logo, no
+/// `a:grayscl` of its own) carries `grayscale == false` -- proving the
+/// flag is per-picture, not accidentally applied blanket to every image
+/// this layout resolves.
+#[test]
+fn real_world_layout_photo_with_a_grayscl_blip_renders_grayscale_not_its_own_real_color() {
+    let Some(bytes) = test_examples_pptx_or_skip("oxpt_PB001-Input1.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    // This fixture actually has two slides (`slide1.xml`, `slide2.xml`) --
+    // the bug this whole round fixes is specific to slide 1's own layout
+    // (`slideLayout2.xml`), so select that part by name rather than
+    // assume it's the only slide or blindly trust index 0.
+    let slide_name = names
+        .iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("oxpt_PB001-Input1.pptx has a slide1.xml part");
+
+    let with_fills = resolve_slide_scene_with_theme(&bytes, slide_name).expect("resolves");
+    assert_eq!(
+        with_fills.images.len(),
+        2,
+        "the layout's own two p:pic pictures (the fruit-market photo and \
+         the Barclays logo) -- the slide itself authors no p:pic at all"
+    );
+    let grayscale_images: Vec<_> = with_fills
+        .images
+        .iter()
+        .filter(|(_, _, crop)| crop.grayscale)
+        .collect();
+    assert_eq!(
+        grayscale_images.len(),
+        1,
+        "exactly one of the layout's own two pictures authors a:grayscl \
+         -- the fruit-market photo, not the Barclays logo"
+    );
+
+    let png = render_slide_png_with_theme(&bytes, slide_name, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png);
+    assert_eq!((w, h), (1040, 720), "780x540pt @96dpi");
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+    // A handful of interior points well inside the photo's own resolved
+    // device-space quad (device AABB roughly x in [44,725], y in
+    // [178,528] at this render's own 1040x720 dimensions -- comfortably
+    // inside on every side): each must be non-white (the photo now
+    // paints at all, the RD-BG-2 half of this fix) AND R == G == B (the
+    // a:grayscl half) -- if either half of this round's fix were
+    // missing, one of these two assertions would fail (still-white
+    // canvas with no RD-BG-2, or a saturated non-gray color with no
+    // a:grayscl read).
+    for &(x, y) in &[(150u32, 230u32), (400, 400), (600, 450), (300, 350)] {
+        let p = px(x, y);
+        assert!(
+            p != [255, 255, 255, 255],
+            "({x},{y}) must be real photo content, not the still-blank \
+             white canvas RD-BG-2 fixes"
+        );
+        assert_eq!(
+            (p[0], p[1]),
+            (p[1], p[2]),
+            "({x},{y}) must be gray (R == G == B), not the photo's own \
+             real saturated color: {p:?}"
+        );
+    }
+}

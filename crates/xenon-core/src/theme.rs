@@ -556,6 +556,41 @@ pub fn shape_blip_fill_rid(sp_pr_bag: &UnknownBag) -> Option<String> {
     extract_own_attr(text, blip_start, "r:embed")
 }
 
+/// [`shape_blip_fill_rid`]'s own sibling: does a shape's direct `p:spPr/
+/// a:blipFill/a:blip` carry a direct `<a:grayscl/>` child — the same
+/// `EG_ColorTransform` presence check [`xenon_model::lift::
+/// mine_blip_grayscl`] already performs for a `p:pic`'s own blip (via
+/// real node navigation there; this is that same fact, read from a
+/// shape's raw `UnknownBag` bytes instead, the identical "raw text scan
+/// within the blip's own element span" posture this function's own
+/// `r:embed` sibling already takes). Scoped to `<a:grayscl` appearing
+/// between the `a:blip` tag's own start and close, not merely anywhere in
+/// the whole `a:blipFill` bytes -- a sibling element of `a:blip` (e.g. a
+/// same-named foreign-namespace element) could otherwise false-positive.
+/// `false` for no `a:blipFill`, no `a:blip`, or a real `a:blip` with no
+/// `a:grayscl` child — REL-REQ-5, never fabricated.
+#[must_use]
+pub fn shape_blip_fill_grayscl(sp_pr_bag: &UnknownBag) -> bool {
+    let Some(blip_fill_bytes) = sp_pr_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"blipFill".as_slice()))
+        .map(|e| e.bytes.as_slice())
+    else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(blip_fill_bytes) else {
+        return false;
+    };
+    let Some(blip_start) = find_tag_start(text, "blip") else {
+        return false;
+    };
+    let Some(blip_end) = find_tag_close(text, blip_start, "blip") else {
+        return false;
+    };
+    text[blip_start..blip_end].contains("<a:grayscl")
+}
+
 /// Find the first recognized color-base element (`a:schemeClr`/
 /// `a:srgbClr`/`a:sysClr`/`a:prstClr`, checked in that order â€” only one
 /// is ever present per ECMA's `EG_ColorChoice` choice group) anywhere in
@@ -7231,6 +7266,7 @@ mod tests {
             image_rel: None,
             image_link: None,
             src_rect: SrcRect::default(),
+            grayscale: false,
             sp_pr: Some(SpPr {
                 xfrm: None,
                 unknown_attrs: vec![],
@@ -7449,6 +7485,7 @@ mod tests {
             image_rel: None,
             image_link: None,
             src_rect: SrcRect::default(),
+            grayscale: false,
             sp_pr: Some(SpPr {
                 xfrm: None,
                 unknown_attrs: vec![],
@@ -8124,6 +8161,7 @@ mod tests {
             image_rel: None,
             image_link: None,
             src_rect: SrcRect::default(),
+            grayscale: false,
             sp_pr: Some(SpPr {
                 xfrm: None,
                 unknown_attrs: vec![],

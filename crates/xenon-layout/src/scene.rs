@@ -605,6 +605,7 @@ mod tests {
             // no crop" value `xenon_model::tree::SrcRect`'s own doc
             // comment states as ECMA's default.
             src_rect: SrcRect::default(),
+            grayscale: false,
             sp_pr: sp_xfrm.map(|xfrm| SpPr {
                 xfrm: Some(xfrm),
                 unknown_attrs: vec![],

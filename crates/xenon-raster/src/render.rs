@@ -807,6 +807,17 @@ fn paint_scene(
                     .or_else(|| crate::image::decode_gif(raw_bytes))
                     .map(|mut img| {
                         img.crop = *crop;
+                        // `a:blip/a:grayscl`: applied once, here, to this
+                        // shape's own freshly-decoded pixels -- never to
+                        // the synthetic metafile hatch fallback below
+                        // (same "real-decode arms only" scope `a:srcRect`
+                        // just above already has), and never baked into
+                        // the shared decode functions themselves (the
+                        // same raw bytes may back another shape with
+                        // `grayscale: false`).
+                        if crop.grayscale {
+                            crate::image::apply_grayscale(&mut img.premultiplied_rgba);
+                        }
                         img
                     })
                     .or_else(|| {
@@ -6636,6 +6647,67 @@ mod tests {
             &[0, 0, 255, 255],
             "the image's own blue must win -- the green fill must not paint \
              over it"
+        );
+    }
+
+    /// `ImageCrop::grayscale` (`p:blipFill/a:blip/a:grayscl`, root-caused
+    /// on `Test_Examples/pptx/oxpt_PB001-Input1.pptx` slide1's own layout
+    /// photo) actually reaches this paint layer and converts the shape's
+    /// own decoded pixels to gray, in one real render call through the
+    /// full public entry point -- not just at the isolated
+    /// `apply_grayscale` unit level (`xenon_raster::image`'s own tests).
+    /// A flat, known solid color (200, 100, 50) lets the expected gray be
+    /// hand-computed independently: BT.601 luma `(299*200 + 587*100 +
+    /// 114*50 + 500) / 1000 = 124700 / 1000 = 124`.
+    #[test]
+    fn image_crop_grayscale_flag_converts_the_shapes_own_painted_pixels_to_gray() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 190_500, // 20px
+            slide_h_emu: 190_500, // 20px
+            shapes: vec![shape("a#1", (0, 0), (190_500, 190_500))],
+            notes: vec![],
+        };
+        let mut png_bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png_bytes, 2, 2);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().expect("valid header");
+            let solid = [200u8, 100, 50, 255].repeat(4);
+            writer.write_image_data(&solid).expect("valid image data");
+        }
+        let crop = ImageCrop {
+            grayscale: true,
+            ..ImageCrop::NONE
+        };
+        let png_result =
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
+                &resolved,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                &[],
+                &[],
+                &[(id, png_bytes, crop)],
+            )
+            .expect("renders with a resolved image and grayscale: true");
+        let decoder = png::Decoder::new(std::io::Cursor::new(png_result.as_slice()));
+        let mut reader = decoder.read_info().expect("valid PNG");
+        let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+        reader.next_frame(&mut buf).expect("decode frame");
+        let idx = ((10 * 20 + 10) * 4) as usize; // center of the shape
+        assert_eq!(
+            &buf[idx..idx + 4],
+            &[124, 124, 124, 255],
+            "grayscale: true must convert the image's own (200,100,50) \
+             solid color to its BT.601 luma (124,124,124), not leave it \
+             in color"
         );
     }
 

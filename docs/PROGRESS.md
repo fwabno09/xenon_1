@@ -56,6 +56,160 @@
   edit_reorder_slides, edit_duplicate_slide; core:
   edit_slide_lifecycle_e2e, edit_add_image_e2e, edit_reorder_slides_e2e,
   edit_table_e2e; example zz_slide_lifecycle).
+- **Hundred-nineteenth run** (`fidelity5/blip-grayscl` branch, isolated
+  worktree off `1d3c125`): closes two compounding gaps on `Test_Examples/
+  pptx/oxpt_PB001-Input1.pptx` slide1 (a Barclays title slide, "Market
+  Opportunities / United Kingdom / September 2015") — the brief for this
+  round was narrowly scoped to "the fruit-market photo renders in full
+  color instead of PowerPoint's grayscale," but a real build+render
+  *before* writing any fix (this round's own explicit first step, not
+  skipped) showed the actual state was far worse: the photo, its two
+  blue accent bars, the "Wealth and Investment Management" textbox, and
+  the Barclays logo picture were **entirely missing** — a nearly-blank
+  slide (8,846-byte PNG, only the title/subtitle text painted). Root
+  cause, confirmed by reading the raw XML directly: every one of those
+  shapes is authored on this slide's own `slideLayout2.xml`, as
+  non-placeholder, `userDrawn="1"` content directly in the layout's own
+  `p:spTree` — `slide1.xml` itself contains only three shapes (a title
+  placeholder override, a subtitle placeholder override, and a plain
+  "United Kingdom" textbox), no picture at all. RD-BG-1 (Hundred-
+  thirteenth run) had already implemented this exact compositing
+  mechanism for a slide**master**'s own top-level non-placeholder shapes,
+  and had explicitly disclosed the layout tier as out of scope ("this
+  fixture's own layout has none, so it isn't exercised here"); this
+  fixture is precisely that disclosed gap made real. Only once the
+  layout tier actually painted the photo did the originally-briefed
+  color bug become visible/fixable at all — matching this codebase's own
+  established pattern for this exact situation (Hundred-fourteenth run's
+  own doc comment: "fixing only (1) left this exact fixture visibly
+  unchanged... both were required").
+  **Fix, part 1 (RD-BG-2, the layout tier)**: this branch's own
+  worktree independently generalized the master-only background-shape
+  compositing (from the Hundred-thirteenth run) to also cover the layout
+  tier, via a renamed `resolve_tier_background_shapes`/
+  `is_background_shape_candidate`/`TierBackgroundShapes` plus a
+  `merge_tier_background!` macro. **By the time this branch merged back
+  into master, another concurrent session had independently converged on
+  the identical feature** (same generalization, different names —
+  `resolve_inherited_background_shapes` — landed alongside `a:fillOverlay`
+  gradient support this branch's own worktree predates); the merge kept
+  that already-canonical implementation rather than duplicating it. The
+  design/verification account below describes the feature both sides
+  built; the literal function names now in the tree are the other
+  session's own, not this entry's.
+  **Fix, part 2 (`a:grayscl`)**: `<a:blip r:embed="rId2" cstate="print">
+  <a:grayscl/></a:blip>` — ECMA-376 `CT_Blip`'s own `EG_ColorTransform`
+  choice group, converting the decoded image to grayscale — mined at
+  `xenon-model/src/lift.rs`'s new `mine_blip_grayscl` (a `p:blipFill/
+  a:blip/a:grayscl` presence check, the same node-navigation shape
+  `mine_src_rect` already has one level up) into a new `Picture::
+  grayscale: bool` field, and, for a shape's own direct `p:spPr/
+  a:blipFill` (the "photo used as a shape's own fill" pattern), a new
+  `xenon-core/src/theme.rs` `shape_blip_fill_grayscl` (the `UnknownBag`-
+  text-scanning sibling `shape_blip_fill_rid` already has, scoped to
+  within the `a:blip` element's own span). Threaded through as a new
+  sibling field on `xenon_raster::backend::ImageCrop` (`grayscale: bool`,
+  alongside the four crop insets — the same "per-picture resolved paint
+  parameter, not a separate parallel list" shape crop itself already
+  established; `ImageCrop::NONE` now defaults it `false`, so every one of
+  the many existing call sites that already used `ImageCrop::NONE`
+  needed no change at all, only the handful of call sites that construct
+  `ImageCrop { .. }` by full field literal). Actual pixel transform: new
+  `xenon_raster::image::apply_grayscale` — ITU-R BT.601 integer luma,
+  `y = (299*R + 587*G + 114*B + 500) / 1000` (the `+500` rounds to
+  nearest rather than truncating), `R = G = B = y`, alpha untouched —
+  applied once, at the existing per-shape paint-time decode call site in
+  `xenon-raster/src/render.rs` (`crop.grayscale` gates a call to it right
+  after `img.crop = *crop`, mirroring exactly how crop itself is applied
+  there), operating directly on the already-**premultiplied** RGBA8
+  bytes `ImagePaint` carries (no straight buffer survives past decode) —
+  exact whenever alpha is 255 (every JPEG-sourced image, `decode_jpeg`'s
+  own "no alpha channel at all" doc comment, and this fixture's own
+  opaque photo), a documented, narrower scope for any hypothetical
+  partially-transparent `a:grayscl` image (no such fixture exists in this
+  corpus). No floating point anywhere in this path — pure integer
+  arithmetic throughout, both at resolve time and at raster/paint time.
+  **Disclosed follow-up, not implemented, out of scope this round**: the
+  real ECMA-376 `EG_ColorTransform` choice group has further siblings —
+  `a:biLevel`, `a:duotone`, `a:alphaModFix`, `a:alphaModOff`, etc. — none
+  read or applied; a blip with one of those instead of `a:grayscl` still
+  renders exactly as before this round (REL-REQ-5: unrecognized = no
+  transform, never fabricated). A background `p:bg/p:bgPr/a:blipFill`'s
+  own `a:blip` (`resolve_slide_background_image`) is not checked for
+  `a:grayscl` either — this round's own real-fixture need is a `p:pic`,
+  not a background fill.
+  **Verification**: real PowerPoint COM automation (`New-Object
+  -ComObject PowerPoint.Application`, read-only open, slide 1 exported at
+  `PageSetup.SlideWidth/Height` points times 96/72 = 1040x720px,
+  `$app.Quit()` confirmed with no leftover `POWERPNT.exe`) against this
+  branch's own built `xenon.exe render`, before vs. after this fix, whole
+  canvas: mean per-pixel channel diff **44.10 -> 2.43**, percent of
+  pixels differing at a `>30`-summed-channel-diff threshold **31.01% ->
+  5.90%** — both landing almost exactly on this round's own originally-
+  stated target numbers (mean 2.44, 5.9% differing), confirming the fix
+  reaches the intended end state. Direct pixel sampling inside the
+  photo's own region specifically (banana cluster, orange/apple piles):
+  before the fix, every sampled point was flat white `(255,255,255)`
+  (nothing painted at all); after, every sampled point is a near-exact
+  gray match to the real PowerPoint export (e.g. one point: real
+  `(10,10,10)` vs. Xenon `(11,11,11)`; another: real `(154,154,154)` vs.
+  Xenon `(159,159,159)`) — the remaining few-unit-per-channel residual is
+  ordinary image-resampling noise (PowerPoint's own image resampler vs.
+  this engine's `tiny-skia` bilinear filter, plus JPEG chroma-subsampling
+  decode differences), not a color or structural gap: R, G, and B are
+  exactly equal at every sampled pixel on both sides, in both renders.
+  **Tests**: `crates/xenon-model/tests/lift_p0.rs` --
+  `picture_blip_grayscl_mines_true_when_authored` (the exact real-file
+  XML shape, `cstate` attribute present alongside `a:grayscl`),
+  `picture_blip_grayscl_defaults_false_when_absent`,
+  `picture_blip_grayscl_stays_false_for_an_unrecognized_sibling_color_transform`
+  (`a:duotone`, proving this is a specific `a:grayscl` check, not "any
+  color transform child"). `crates/xenon-raster/src/image.rs` --
+  `apply_grayscale_converts_pure_primaries_to_the_correct_bt601_luma`,
+  `apply_grayscale_maps_white_to_255_and_black_to_0`,
+  `apply_grayscale_computes_the_correct_luma_for_an_arbitrary_mixed_pixel`
+  (independently hand-computed expected values throughout, same posture
+  `decode_png`'s own premultiplication tests already take),
+  `apply_grayscale_leaves_every_pixel_of_a_real_photo_with_r_eq_g_eq_b`
+  (the real extracted JPEG fixture `decode_jpeg`'s own tests already
+  use). `crates/xenon-raster/src/render.rs` --
+  `image_crop_grayscale_flag_converts_the_shapes_own_painted_pixels_to_gray`
+  (real render call through the full public entry point, a known solid
+  color's exact BT.601 luma). `crates/xenon-core/tests/render_e2e.rs` --
+  two synthetic layout-tier compositing tests exercising all three tiers
+  at once (`layout_background_shapes_composite_between_the_master_and_
+  the_slides_own_shapes`: master/layout/slide full-canvas-then-half rects
+  pin the exact `master < layout < slide` stacking order end to end;
+  `layout_show_master_sp_zero_suppresses_only_the_master_tier_not_the_
+  layouts_own_shapes`: proves `showMasterSp="0"` gates the master tier
+  only, never the layout's own content) plus one real-fixture end-to-end
+  test, `real_world_layout_photo_with_a_grayscl_blip_renders_grayscale_
+  not_its_own_real_color` (this exact fixture — note it actually has
+  *two* slides, `slide1.xml`/`slide2.xml`, selected explicitly by part
+  name rather than assumed: asserts exactly one of the layout's own two
+  resolved pictures carries `grayscale: true` — the photo, not the
+  Barclays logo — and that real painted pixels inside the photo's own
+  region are both non-white, at all, and grayscale, R == G == B). `cargo
+  build --workspace` and the FULL `cargo test --workspace` (not just the
+  touched crates) both green: 2,101 tests passed, 0 failed, across the
+  entire workspace, at the final commit — including a first full run that
+  caught a genuine bug in this round's own new
+  `real_world_layout_photo_with_a_grayscl_blip_renders_grayscale_not_
+  its_own_real_color` test (it wrongly assumed the fixture has exactly
+  one slide; fixed to select `slide1.xml` by name), re-verified green
+  afterward with a second complete from-scratch run. `cargo fmt --check`
+  and `cargo clippy --workspace -- -D warnings` were also tried (as the
+  Hundred-thirteenth run's own precedent already established, neither is
+  this round's own required gate): `clippy` is clean on every file this
+  round touches; `fmt --check` reports pre-existing drift spanning dozens
+  of lines across many files this round never touched at all (`fonts.rs`,
+  `text.rs`, `theme.rs`, `table.rs`, `render_bg_image_e2e.rs`, and
+  further-away lines within the very files this round does touch) —
+  confirmed environmental (a local `rustfmt` version different from
+  whichever version last formatted this codebase), not introduced by
+  this round's own diff, and left alone rather than risk an unrelated,
+  repo-wide reformat in this heavily-concurrently-developed tree.
+
 - **Hundred-seventeenth run**: implements real geometry for the
   `curvedConnector2`/`curvedConnector3`/`curvedConnector4`/
   `curvedConnector5` preset family (App K B.9) — the confirmed bug: a
