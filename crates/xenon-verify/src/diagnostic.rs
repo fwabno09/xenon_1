@@ -30,6 +30,34 @@
 //!   module actually applies). This module follows DX-REQ-18's own
 //!   `{dx,dy}` spelling -- it is the most specific, most normative
 //!   (a REQ's own worked constraint, not a table row) of the three.
+//! - [`DiagnosticClass::Contrast`]'s own wire spelling disagrees three
+//!   ways. spec06.tex's own "Diagnostic class registry (normative; full)"
+//!   table spells the row `contrast/min-size` (`specs/spec06.tex:21`) --
+//!   a prose column label for a class that also covers the separate
+//!   min-legible-size rule, not necessarily a JSON literal.
+//!   `appendix/appE.tex`'s older, condensed "Report JSON Schema
+//!   (condensed normative form)" section's `class` enum
+//!   (`appendix/appE.tex:35`, the same older section that spells the
+//!   geometry field `geometry_emu` above) lists `contrast-min-size`, and
+//!   its sibling older "One example per emitted class" worked example
+//!   (`appendix/appE.tex:90-91`) matches that spelling. But the newer,
+//!   more detailed "Complete per-class diagnostic examples (v1.9)"
+//!   section's own worked examples (`appendix/appE.tex:271-284`, both the
+//!   scored and the abstention case) spell it plainly `contrast`, and
+//!   spec06.tex's own DX-A3 pseudocode independently emits the literal
+//!   `emit(contrast, ...)` (`specs/spec06.tex:112,115`). This module
+//!   follows `contrast` -- the same "newer, more detailed,
+//!   internally-consistent section wins over an older condensed one"
+//!   precedent this doc comment already applies to the geometry field
+//!   above, and `xenon_core::verify::map_broken_reference`'s own doc
+//!   comment applies a second time to `broken-reference`'s severity --
+//!   reinforced here by an independent normative source (DX-A3's own
+//!   executable pseudocode) landing on the identical spelling. Currently
+//!   latent (DX-A3/contrast is one of the classes with no wired detector
+//!   yet, so nothing on the wire depends on this today), but pinned by
+//!   `contrast_wire_string_is_contrast_not_contrast_min_size` below so a
+//!   future DX-A3 implementation inherits the decision rather than
+//!   rediscovering it.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use sha2::{Digest, Sha256};
@@ -131,6 +159,10 @@ impl DiagnosticClass {
     /// follows those executable spellings for the three classes where the
     /// registry table's prose header ("collision/occlusion",
     /// "contrast/min-size") could otherwise be misread as the wire name.
+    /// `contrast` additionally disagrees with Appendix E's own older,
+    /// condensed JSON Schema enum (`contrast-min-size`) -- see this
+    /// module's own top-of-file doc comment for the full three-way
+    /// spelling and the "newer section wins" precedent that decided it.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -436,6 +468,24 @@ mod tests {
                 class.index()
             );
         }
+    }
+
+    #[test]
+    fn contrast_wire_string_is_contrast_not_contrast_min_size() {
+        // Pins the three-way spelling disagreement recorded in this
+        // module's own top-of-file doc comment: spec06.tex's registry
+        // table says `contrast/min-size` (prose column label), Appendix
+        // E's older condensed "Report JSON Schema" section's `class` enum
+        // (and its matching "One example per emitted class" worked
+        // example) says `contrast-min-size`, while Appendix E's newer
+        // v1.9 "Complete per-class diagnostic examples" section and
+        // spec06.tex's own DX-A3 pseudocode both independently say
+        // `contrast`. This class is currently undetected (no DX-A3
+        // detector is wired yet), so nothing on the wire depends on this
+        // spelling today -- this test exists so a future DX-A3
+        // implementation cannot silently regress the already-decided
+        // choice.
+        assert_eq!(DiagnosticClass::Contrast.as_str(), "contrast");
     }
 
     #[test]
