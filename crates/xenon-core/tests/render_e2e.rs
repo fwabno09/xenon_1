@@ -2092,7 +2092,15 @@ fn real_world_soft_edge_resolves_both_shapes_own_direct_rad_values() {
     // and each shape's own resolved fill color must still reach its own
     // deep interior (far from any edge) at full opacity -- the soft edge
     // ring stack replaces the crisp fill only near the boundary, never
-    // discoloring or hollowing out the shape's own center.
+    // discoloring or hollowing out the shape's own interior. Sampled at
+    // the vertical QUARTER point (not mid-height): the "Soft edge" text
+    // box authors `anchor="ctr" anchorCtr="1"`, so its label's own glyph
+    // ink correctly paints across the exact center pixel now that
+    // `a:bodyPr@anchor` is resolved and honored (`TextInsets::anchor`) --
+    // the quarter-height row is still deep interior for both shapes
+    // (~52px above the text box's own centered single line; ~52px inside
+    // the diamond's own slanted edge at that row, comfortably past its
+    // rad=228600 = ~24px ring) while sitting on no glyph ink.
     let png_bytes =
         render_slide_png_with_theme(&bytes, &names[0], SCALE_FX_ONE).expect("renders");
     let (w, h, pixels) = decode_png(&png_bytes);
@@ -2101,7 +2109,7 @@ fn real_world_soft_edge_resolves_both_shapes_own_direct_rad_values() {
             continue;
         };
         let (min_x, min_y, max_x, max_y) = shape.device_aabb();
-        let row = xenon_layout::math::emu_to_px((min_y + max_y) / 2) as u32;
+        let row = xenon_layout::math::emu_to_px(min_y + (max_y - min_y) / 4) as u32;
         let col = xenon_layout::math::emu_to_px((min_x + max_x) / 2) as u32;
         if row >= h || col >= w {
             continue;
