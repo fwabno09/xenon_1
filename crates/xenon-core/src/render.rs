@@ -33,7 +33,10 @@ use xenon_xml::rawtree::RawTree;
 
 use xenon_layout::color::{densify_gradient_stops, ResolvedColor};
 
-use crate::fonts::{family_for_typeface, resolve_face, FontFamily, CARLITO_REGULAR};
+use crate::fonts::{
+    family_for_typeface, host_face, known_symbol_font_bullet_glyph_substitute, resolve_face,
+    FontFamily, CARLITO_REGULAR,
+};
 use crate::image::{resolve_slide_background_image, resolve_slide_images};
 use crate::presentation::{slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU};
 use crate::shape_kind::{
@@ -1985,7 +1988,20 @@ fn run_font_bytes(typeface: Option<&str>, family: FontFamily, bold: bool, italic
 /// shaped from its own resolved `a:buFont`/`a:buSzPct`/`a:buSzPts` (or the
 /// paragraph's own reference run's font/size, absent either), painted to
 /// the left of where that paragraph's own first line's text already
-/// starts. [`xenon_model::tree::BulletKind::AutoNum`] resolves at the
+/// starts. `a:buFont`'s own named typeface is tried against the opt-in
+/// host-font tier first ([`crate::fonts::host_face`], same as ordinary
+/// text runs already get via `run_font_bytes`) before falling back to the
+/// bundled-family substitution; on that bundled-only fallback path, one
+/// narrow, confirmed-bug-only legacy-symbol-font raw-byte substitution
+/// ([`crate::fonts::known_symbol_font_bullet_glyph_substitute`]) applies
+/// to the bullet's own authored character before shaping — see that
+/// function's own doc comment for the full account (this fixes the
+/// `Test_Examples/pptx/oxpt_PB001-Input2.pptx` slide1 `a:buFont
+/// typeface="Wingdings"`/`a:buChar char="§"` bug: real PowerPoint paints a
+/// small filled square, this engine previously painted a literal "§" taken
+/// from whichever bundled font `a:buFont`'s own unrecognized "Wingdings"
+/// name fell back to). [`xenon_model::tree::BulletKind::AutoNum`] resolves
+/// at the
 /// `crate::text::resolve_slide_paragraph_bullets` layer but is **not**
 /// painted here — it needs list-level counter state across sibling
 /// paragraphs (which auto-numbered index a given paragraph gets depends on
@@ -2517,12 +2533,54 @@ fn build_glyph_runs(
         // italic authoring of their own (`a:buFont` has no such
         // attribute), so this always resolves the plain regular weight of
         // whichever family is selected.
-        let bullet_font_bytes = pb
+        //
+        // **`host_face` tried first, same as `run_font_bytes` already does
+        // for ordinary text runs** (LR-REQ-24's opt-in host tier,
+        // `crate::fonts::host_fonts_enabled`) -- previously this bullet
+        // path skipped straight to the bundled-only `resolve_face` call,
+        // an inconsistency with `run_font_bytes` that meant a bullet could
+        // never resolve a real installed face even when a caller had
+        // explicitly opted into `XENON_HOST_FONTS=1` and the named face
+        // (e.g. a real `Wingdings.ttf`) was actually present. `None` in
+        // the overwhelmingly common default (host fonts disabled) case, so
+        // `bullet_font_bytes` still resolves exactly as before then.
+        let host_bullet_font_bytes = pb
             .font_typeface
             .as_deref()
-            .map(|tf| resolve_face(family_for_typeface(tf), false, false))
-            .unwrap_or(reference_font_bytes);
-        let Some(glyphs) = reshape_glyphs(glyph, bullet_sz_centipt, bullet_font_bytes) else {
+            .and_then(|tf| host_face(tf, false, false));
+        let bullet_font_bytes = host_bullet_font_bytes.unwrap_or_else(|| {
+            pb.font_typeface
+                .as_deref()
+                .map(|tf| resolve_face(family_for_typeface(tf), false, false))
+                .unwrap_or(reference_font_bytes)
+        });
+        // `known_symbol_font_bullet_glyph_substitute` -- see its own doc
+        // comment for the full account (SPEC-01 §16, this ticket's own
+        // `oxpt_PB001-Input2.pptx` root cause). Applied **only** when no
+        // real face was actually loaded for this bullet's own `a:buFont`
+        // typeface (`host_bullet_font_bytes.is_none()`): once a real
+        // symbol-encoded face genuinely is in hand, shaping the raw
+        // authored byte value against its own real cmap already produces
+        // the correct glyph with no substitution needed (confirmed
+        // empirically against a real `Wingdings.ttf`), and substituting a
+        // *different* codepoint at that point would instead risk asking a
+        // real legacy symbol font for a modern Unicode punctuation glyph
+        // (U+25AA) it was never authored to contain.
+        let bullet_glyph_text = if host_bullet_font_bytes.is_none() {
+            pb.font_typeface.as_deref().map_or_else(
+                || glyph.clone(),
+                |tf| {
+                    glyph
+                        .chars()
+                        .map(|c| known_symbol_font_bullet_glyph_substitute(tf, c).unwrap_or(c))
+                        .collect::<String>()
+                },
+            )
+        } else {
+            glyph.clone()
+        };
+        let Some(glyphs) = reshape_glyphs(&bullet_glyph_text, bullet_sz_centipt, bullet_font_bytes)
+        else {
             continue;
         };
         // A `line_index` that cannot collide with any real entry already
@@ -5556,6 +5614,112 @@ mod build_glyph_runs_wrapping_tests {
             baseline_emu(real),
             "a differently sized bullet must still land on the same \
              device row as the text it marks: bullet={bullet:?}, real={real:?}"
+        );
+    }
+
+    // -- Wingdings raw-byte bullet substitution (this ticket's own
+    // confirmed, root-caused bug: `Test_Examples/pptx/
+    // oxpt_PB001-Input2.pptx` slide1's `a:buFont typeface="Wingdings"`/
+    // `a:buChar char="§"` painting a literal section sign instead of a
+    // small filled square) -- see `crate::fonts::
+    // known_symbol_font_bullet_glyph_substitute`'s own doc comment for the
+    // full account. `render_e2e.rs`'s own
+    // `synthetic_wingdings_raw_byte_bullet_paints_the_same_ink_as_a_
+    // directly_authored_black_small_square_bullet` proves the same fix
+    // through the real, unmodified full-render entry point; these two
+    // tests prove it at this function's own, more direct level. --
+
+    #[test]
+    fn build_glyph_runs_substitutes_the_wingdings_raw_byte_bullet_glyph_for_the_bundled_fallback_font(
+    ) {
+        let shape_id = ObjectId::from_key("bullet_wingdings#1");
+        let sz_centipt = 1800;
+        let run = run_with_text(shape_id, 0, 0, "Bulleted text", sz_centipt);
+        let full_width_emu = total_advance(&run.glyphs_emu);
+        let scene = scene_with_shape_width(shape_id, full_width_emu + 1_000_000);
+        let bullets = [ResolvedParagraphBullet {
+            shape_id,
+            paragraph_index: 0,
+            kind: Some(BulletKind::Char("\u{00A7}".to_string())), // real fixture's own raw byte
+            size: None,
+            font_typeface: Some("Wingdings".to_string()),
+        }];
+        let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &[], &bullets, &scene);
+
+        assert_eq!(glyph_runs.len(), 2, "{glyph_runs:?}");
+        let bullet = &glyph_runs[1].1;
+        assert_eq!(
+            bullet.font_bytes,
+            Some(CARLITO_REGULAR),
+            "no bundled Wingdings face exists and the host-font tier is \
+             disabled by default in this test process, so the bullet must \
+             still resolve through family_for_typeface's own Carlito \
+             fallback: {bullet:?}"
+        );
+        assert_eq!(
+            bullet.glyphs,
+            shape_glyphs_emu("\u{25AA}", sz_centipt, CARLITO_REGULAR),
+            "the raw byte U+00A7 authored under a:buFont typeface=\"Wingdings\" \
+             must shape as U+25AA BLACK SMALL SQUARE against the fallback \
+             Carlito face, not as its own literal (and, in Carlito, real) \
+             SECTION SIGN glyph: {bullet:?}"
+        );
+        assert_ne!(
+            bullet.glyphs,
+            shape_glyphs_emu("\u{00A7}", sz_centipt, CARLITO_REGULAR),
+            "must not still be the old buggy literal-section-sign glyph: {bullet:?}"
+        );
+    }
+
+    #[test]
+    fn build_glyph_runs_leaves_an_unrelated_bullet_font_or_char_unsubstituted() {
+        // Same raw byte, but a typeface this table has no confirmed
+        // evidence for -- must render the real, unmodified section sign,
+        // proving the substitution does not over-trigger on every unknown
+        // a:buFont typeface.
+        let shape_id = ObjectId::from_key("bullet_not_wingdings#1");
+        let sz_centipt = 1800;
+        let run = run_with_text(shape_id, 0, 0, "Bulleted text", sz_centipt);
+        let full_width_emu = total_advance(&run.glyphs_emu);
+        let scene = scene_with_shape_width(shape_id, full_width_emu + 1_000_000);
+        let bullets = [ResolvedParagraphBullet {
+            shape_id,
+            paragraph_index: 0,
+            kind: Some(BulletKind::Char("\u{00A7}".to_string())),
+            size: None,
+            font_typeface: Some("Webdings".to_string()),
+        }];
+        let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &[], &bullets, &scene);
+
+        assert_eq!(glyph_runs.len(), 2, "{glyph_runs:?}");
+        let bullet = &glyph_runs[1].1;
+        assert_eq!(
+            bullet.glyphs,
+            shape_glyphs_emu("\u{00A7}", sz_centipt, CARLITO_REGULAR),
+            "a:buFont typeface=\"Webdings\" (a different legacy symbol font \
+             this ticket has no confirmed real-PowerPoint evidence for) must \
+             not be substituted -- only the one confirmed Wingdings entry: {bullet:?}"
+        );
+
+        // Same Wingdings typeface, but a different raw byte this table has
+        // no confirmed evidence for -- must also render unmodified.
+        let bullets_other_char = [ResolvedParagraphBullet {
+            shape_id,
+            paragraph_index: 0,
+            kind: Some(BulletKind::Char("*".to_string())),
+            size: None,
+            font_typeface: Some("Wingdings".to_string()),
+        }];
+        let run2 = run_with_text(shape_id, 0, 0, "Bulleted text", sz_centipt);
+        let glyph_runs2 =
+            build_glyph_runs(vec![run2], &[], &[], &[], &[], &bullets_other_char, &scene);
+        assert_eq!(glyph_runs2.len(), 2, "{glyph_runs2:?}");
+        let bullet2 = &glyph_runs2[1].1;
+        assert_eq!(
+            bullet2.glyphs,
+            shape_glyphs_emu("*", sz_centipt, CARLITO_REGULAR),
+            "a:buChar char=\"*\" under a:buFont typeface=\"Wingdings\" must \
+             not be substituted -- only the one confirmed U+00A7 entry: {bullet2:?}"
         );
     }
 

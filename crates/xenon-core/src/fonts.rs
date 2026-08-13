@@ -337,6 +337,90 @@ pub fn family_for_typeface(typeface: &str) -> FontFamily {
     }
 }
 
+/// One confirmed, root-caused, **deliberately single-entry** substitution
+/// for the legacy Windows-GDI "symbol font raw byte" `a:buChar` authoring
+/// convention (SPEC-01 §16's bullet row) — **not** a general Wingdings/
+/// Wingdings 2/Wingdings 3/Webdings/Symbol PUA-remap table; see this
+/// function's own body comment for exactly why that's out of scope.
+///
+/// **The confirmed bug this closes**: `Test_Examples/pptx/
+/// oxpt_PB001-Input2.pptx` slide1 authors, on every bulleted paragraph,
+/// `<a:buFont typeface="Wingdings" .../><a:buChar char="§"/>`. The `char`
+/// attribute's single character is U+00A7 — the same codepoint as the real
+/// Unicode SECTION SIGN — but that is not what the author meant: this is
+/// PowerPoint's own well-documented "legacy symbol-font raw byte" bullet
+/// convention (the same convention Windows GDI itself, and every
+/// font-rendering stack that wants old-Office compatibility, still
+/// respects). The codepoint is numerically identical to the intended
+/// single BYTE value inside Wingdings' own internal glyph table — which is
+/// only expressible as a plain Unicode `char` at all because Latin-1's
+/// 0x80-0xFF block happens to map 1:1 onto the identically-numbered
+/// Unicode code points. Confirmed directly against real PowerPoint (COM
+/// automation pixel diff, this ticket's own repro): Wingdings byte 0xA7 is
+/// a small solid black filled square, not a section sign — and
+/// [`CARLITO_REGULAR`] (the family this engine's own [`family_for_typeface`]
+/// substitutes "Wingdings" with, since no legacy symbol font is bundled)
+/// has a real, non-`.notdef` glyph for U+25AA BLACK SMALL SQUARE
+/// (independently verified: shaping it against `CARLITO_REGULAR` resolves
+/// glyph id 1410, not 0 — U+25A0 BLACK SQUARE, the more obvious-looking
+/// alternative, was checked too and resolves to `.notdef` in this
+/// specific bundled face, so it was rejected).
+///
+/// **Why this engine cannot just load Wingdings' own real glyph, by
+/// default**: [`crate`] bundles four Croscore families only (Carlito/
+/// Tinos/Cousine/Caladea — `font-intake-001`/`-002`/`-003`), no legacy
+/// symbol font is vendored, and LR-INV-2's determinism guarantee
+/// (byte-identical PNG output on every machine) means the engine's
+/// *default* rendering path can never depend on whatever font files
+/// happen to be installed on the machine it runs on ([`host_fonts_enabled`]'s
+/// own doc comment states this same constraint, for the same reason). A
+/// real `Wingdings.ttf`, when present and explicitly opted into via
+/// `XENON_HOST_FONTS=1`, resolves this exact bullet correctly with **no**
+/// substitution needed at all: empirically confirmed (this dev machine's
+/// own real `C:\Windows\Fonts\wingding.ttf`) that `rustybuzz`/`ttf-parser`'s
+/// own cmap resolution already retries a (3,0) Windows-Symbol subtable at
+/// codepoint `0xF000 | (c & 0xFF)` when the direct lookup misses, so
+/// shaping the raw authored U+00A7 against a real Wingdings face already
+/// lands on the same glyph id as shaping the PUA-shifted U+F0A7 explicitly
+/// — glyph 131 either way, not `.notdef`. [`crate::render::run_font_bytes`]'s
+/// existing [`host_face`] call already gives ordinary text runs this real-
+/// font path; the bullet-painting pass now calls [`host_face`] the same
+/// way before ever reaching this function, so this substitution table is
+/// reached, and therefore only matters, on the bundled-only default path
+/// where [`host_face`] returned `None`.
+///
+/// **Why this is one entry, not a general PUA table.** Building out
+/// Wingdings' (or Wingdings 2/3's, Webdings', Symbol's) own full ~200-entry
+/// internal glyph table by hand, unanchored to any confirmed real bug,
+/// would be exactly the kind of speculative, unverifiable hardcoding this
+/// engine's honesty rules (`CLAUDE.md`) reject: every other entry would be
+/// a guess with no fixture evidence and no real-PowerPoint render to check
+/// it against. This table is meant to grow the same way every other
+/// fixture-driven fix in this codebase already does — one more confirmed,
+/// pixel-diffed, real-fixture case at a time, never a bulk transcription.
+///
+/// A structurally *different*-looking bug does **not** belong in this
+/// table: `fix/bullet-buFont-tofu`'s own diagnosis of `Test_Examples/pptx/
+/// poi_pptx2svg.pptx` slide1 (`a:buFont typeface="Wingdings"`/`a:buChar
+/// char="U+272D"` OUTLINED BLACK STAR) looks superficially similar (same
+/// `a:buFont` typeface, same dingbat-ish territory) but is mechanically
+/// unrelated: U+272D is a real, semantically-assigned Unicode Dingbats-
+/// block codepoint, not a legacy raw-byte value, so no font-encoding-
+/// convention substitution applies there at all — that fixture's own gap
+/// is missing Dingbats *glyph coverage* in every bundled font (needs a new
+/// bundled font or its own, separately-justified, ARCH-REQ-9-gated
+/// dependency), correctly left undiagnosed-further by that session rather
+/// than papered over with a hand-built fallback. Do not extend this
+/// function to "fix" that case; it needs a different kind of fix entirely.
+#[must_use]
+pub fn known_symbol_font_bullet_glyph_substitute(typeface: &str, ch: char) -> Option<char> {
+    if typeface.trim_ascii().eq_ignore_ascii_case("Wingdings") && ch == '\u{00A7}' {
+        Some('\u{25AA}') // BLACK SMALL SQUARE
+    } else {
+        None
+    }
+}
+
 // ===================== Host font tier (LR-REQ-24) =======================
 
 /// Whether the **opt-in host-font tier** is active for this process
@@ -1257,6 +1341,69 @@ mod tests {
     #[test]
     fn family_for_typeface_falls_back_to_carlito_for_a_whitespace_only_string() {
         assert_eq!(family_for_typeface("   "), FontFamily::Carlito);
+    }
+
+    // -- known_symbol_font_bullet_glyph_substitute: the one confirmed,
+    // root-caused Wingdings-bullet entry, and nothing beyond it --
+
+    #[test]
+    fn known_symbol_font_bullet_glyph_substitute_maps_wingdings_section_sign_to_black_small_square()
+    {
+        assert_eq!(
+            known_symbol_font_bullet_glyph_substitute("Wingdings", '\u{00A7}'),
+            Some('\u{25AA}')
+        );
+    }
+
+    #[test]
+    fn known_symbol_font_bullet_glyph_substitute_is_case_insensitive_on_the_typeface_name() {
+        assert_eq!(
+            known_symbol_font_bullet_glyph_substitute("WINGDINGS", '\u{00A7}'),
+            Some('\u{25AA}')
+        );
+        assert_eq!(
+            known_symbol_font_bullet_glyph_substitute("wingdings", '\u{00A7}'),
+            Some('\u{25AA}')
+        );
+    }
+
+    #[test]
+    fn known_symbol_font_bullet_glyph_substitute_trims_ascii_whitespace_on_the_typeface_name() {
+        assert_eq!(
+            known_symbol_font_bullet_glyph_substitute("  Wingdings  ", '\u{00A7}'),
+            Some('\u{25AA}')
+        );
+    }
+
+    #[test]
+    fn known_symbol_font_bullet_glyph_substitute_none_for_a_different_typeface() {
+        // Same raw byte, but a font this table has no confirmed evidence
+        // for -- must not guess.
+        assert_eq!(
+            known_symbol_font_bullet_glyph_substitute("Webdings", '\u{00A7}'),
+            None
+        );
+        assert_eq!(
+            known_symbol_font_bullet_glyph_substitute("Calibri", '\u{00A7}'),
+            None
+        );
+    }
+
+    #[test]
+    fn known_symbol_font_bullet_glyph_substitute_none_for_a_different_char() {
+        // Same font, but a different raw byte this table has no confirmed
+        // evidence for -- including the real Unicode Dingbats-block
+        // codepoint (U+272D) the sibling `fix/bullet-buFont-tofu` branch's
+        // own diagnosis found on a different fixture, deliberately never
+        // added here (see this function's own doc comment for why).
+        assert_eq!(
+            known_symbol_font_bullet_glyph_substitute("Wingdings", 'A'),
+            None
+        );
+        assert_eq!(
+            known_symbol_font_bullet_glyph_substitute("Wingdings", '\u{272D}'),
+            None
+        );
     }
 
     // -- vendored byte sanity: the twelve new Tinos/Cousine/Caladea files --

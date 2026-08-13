@@ -15,11 +15,12 @@ use xenon_core::render::{
     resolve_slide_scene_with_chain, resolve_slide_scene_with_theme, slide_part_names,
     CliRenderError,
 };
-use xenon_core::text::resolve_slide_run_styles;
+use xenon_core::text::{resolve_slide_paragraph_bullets, resolve_slide_run_styles};
 use xenon_layout::math::SCALE_FX_ONE;
 use xenon_model::lift::lift_part;
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
+use xenon_model::tree::BulletKind;
 use xenon_opc::container::OpcLimits;
 use xenon_raster::backend::GlyphRunPaint;
 use xenon_xml::guard::XmlLimits;
@@ -6439,6 +6440,247 @@ fn synthetic_same_text_paints_genuinely_different_ink_under_cousine_than_under_c
     );
 }
 
+// ---------------------------------------------------------------------
+// `a:buChar` + `a:buFont` legacy-symbol-font bullet glyph resolution
+// (`crate::fonts::known_symbol_font_bullet_glyph_substitute`,
+// `crate::render::build_glyph_runs`'s own bullet-painting pass) --
+// confirmed bug: `Test_Examples/pptx/oxpt_PB001-Input2.pptx` slide1's
+// "TextBox 15" shape (`p:cNvPr id="16"`) authors five bulleted paragraphs
+// (0-based indices 1, 2, 4, 5, 7), each `<a:buFont typeface="Wingdings"
+// pitchFamily="2" charset="2"/><a:buChar char="§"/>` (hand-verified
+// against the raw slide XML bytes, not eyeballed -- `char="§"` is exactly
+// the two UTF-8 bytes `C2 A7`, the correct encoding of U+00A7). Real
+// PowerPoint (COM automation pixel diff, this ticket's own repro) paints
+// every one as a small solid black filled square; this engine previously
+// painted the literal Unicode SECTION SIGN glyph instead
+// (`family_for_typeface("Wingdings")` has no dedicated case, falls back
+// to `FontFamily::Carlito`, and Carlito has a real "§" glyph of its own).
+// The real fixture's own end-to-end test lives further below (it needs
+// `Test_Examples/`, gracefully skipped when absent); the synthetic tests
+// here are the ones that actually execute on every checkout/CI.
+// ---------------------------------------------------------------------
+
+/// A minimal, complete package with one slide holding one bulleted
+/// text-only shape: one paragraph whose own `a:pPr` bullet authoring is
+/// `bullet_ppr_xml` (a caller-supplied `a:buFont`/`a:buChar` fragment,
+/// verbatim), one run ("Bulleted text", fixed black, `sz="1800"`, no own
+/// `a:latin` override so the paragraph's own reference-run font is always
+/// [`xenon_core::fonts::CARLITO_REGULAR`] regardless of which bullet
+/// variant is under test -- the bullet glyph is this builder's only
+/// varying axis). Same hand-built minimal layout/master/theme chain as
+/// [`build_solid_fill_package`]/[`build_font_family_package`], generously
+/// sized so the one short run has no realistic chance of wrapping.
+fn build_bulleted_text_package(bullet_ppr_xml: &str) -> Vec<u8> {
+    const CT_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
+  <Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>
+  <Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>
+  <Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/>
+  <Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>
+</Types>"#;
+
+    const PKG_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>
+</Relationships>"#;
+
+    const PRESENTATION_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:sldSz cx="4114800" cy="1828800"/>
+</p:presentation>"#;
+
+    // The shape's own `a:off x` is deliberately offset a half inch
+    // (457200 EMU) from the slide's own left edge, not `x="0"` -- a
+    // bullet paints to the LEFT of where the real text starts (one full
+    // bullet-em of width, `build_glyph_runs`'s own `bullet_line_start_
+    // offset_emu = reference_line_start_offset_emu - bullet_sz_emu`), so
+    // a shape sitting flush against the slide's own left edge would clip
+    // the bullet glyph off-canvas entirely (device x < 0) -- caught by
+    // this exact test failing all three pixel comparisons identically
+    // (every variant's bullet invisible, only the differently-clipped-or-
+    // not real text differing) before this offset was added. The slide
+    // itself is widened by the same half inch (`sldSz cx="4114800"` vs.
+    // the shape's own unchanged `cx="3657600"`) so the shape's right edge
+    // still lands exactly at the slide's own right edge, same as before.
+    let slide_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p:cSld><p:spTree>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="2" name="TextBox"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+      <p:spPr>
+        <a:xfrm><a:off x="457200" y="0"/><a:ext cx="3657600" cy="1828800"/></a:xfrm>
+        <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+      </p:spPr>
+      <p:txBody>
+        <a:bodyPr wrap="square" lIns="0" tIns="0" rIns="0" bIns="0" anchor="t"/>
+        <a:lstStyle/>
+        <a:p><a:pPr>{bullet_ppr_xml}</a:pPr><a:r><a:rPr lang="en-US" sz="1800"><a:solidFill><a:srgbClr val="000000"/></a:solidFill></a:rPr><a:t>Bulleted text</a:t></a:r></a:p>
+      </p:txBody>
+    </p:sp>
+  </p:spTree></p:cSld>
+</p:sld>"#
+    );
+
+    const SLIDE_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+</Relationships>"#;
+
+    const LAYOUT_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldLayout xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p:cSld><p:spTree/></p:cSld>
+</p:sldLayout>"#;
+
+    const LAYOUT_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/>
+</Relationships>"#;
+
+    const MASTER_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldMaster xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p:cSld><p:spTree/></p:cSld>
+  <p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>
+</p:sldMaster>"#;
+
+    const MASTER_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/>
+</Relationships>"#;
+
+    const THEME_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="t">
+  <a:themeElements>
+    <a:clrScheme name="t">
+      <a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>
+      <a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>
+      <a:dk2><a:srgbClr val="44546A"/></a:dk2>
+      <a:lt2><a:srgbClr val="E7E6E6"/></a:lt2>
+      <a:accent1><a:srgbClr val="FF0000"/></a:accent1>
+      <a:accent2><a:srgbClr val="ED7D31"/></a:accent2>
+      <a:accent3><a:srgbClr val="A5A5A5"/></a:accent3>
+      <a:accent4><a:srgbClr val="FFC000"/></a:accent4>
+      <a:accent5><a:srgbClr val="5B9BD5"/></a:accent5>
+      <a:accent6><a:srgbClr val="70AD47"/></a:accent6>
+      <a:hlink><a:srgbClr val="0563C1"/></a:hlink>
+      <a:folHlink><a:srgbClr val="954F72"/></a:folHlink>
+    </a:clrScheme>
+  </a:themeElements>
+</a:theme>"#;
+
+    build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", slide_xml.as_bytes()),
+        ("ppt/slides/_rels/slide1.xml.rels", SLIDE_RELS),
+        ("ppt/slideLayouts/slideLayout1.xml", LAYOUT_XML),
+        ("ppt/slideLayouts/_rels/slideLayout1.xml.rels", LAYOUT_RELS),
+        ("ppt/slideMasters/slideMaster1.xml", MASTER_XML),
+        ("ppt/slideMasters/_rels/slideMaster1.xml.rels", MASTER_RELS),
+        ("ppt/theme/theme1.xml", THEME_XML),
+    ])
+}
+
+/// The strongest end-to-end proof available without reaching into
+/// `xenon_core::render`'s private internals (`crate::render::
+/// build_glyph_runs`'s own unit tests, `build_glyph_runs_substitutes_*`
+/// below in `render.rs` itself, already cover that level directly): the
+/// exact same authored shape/run/size/color/position, differing only in
+/// its own paragraph's bullet authoring -- `a:buFont
+/// typeface="Wingdings"`/`a:buChar char="§"` (this ticket's own confirmed
+/// bug, byte-for-byte the real fixture's own authoring) vs. a bullet
+/// authored directly as `a:buChar char="▪"` (U+25AA BLACK SMALL SQUARE,
+/// no `a:buFont` at all) vs. the old buggy fingerprint `a:buChar
+/// char="§"` with no `a:buFont` (exactly what the Wingdings-tagged
+/// variant used to paint before this fix, since `family_for_typeface`
+/// silently substituted the same fallback family either way) -- rendered
+/// through the literal same, unmodified `render_slide_png_with_theme`
+/// call three times. No private-function mirroring or golden image is
+/// needed: the fixed variant must paint **byte-identically** to the
+/// directly-authored-square reference (proving the substitution reaches
+/// the correct target glyph, not merely *a* different one), and must
+/// paint **differently** from the old-buggy-section-sign fingerprint
+/// (proving the fix actually changed the painted output, not just the
+/// unit-level `.glyphs` value).
+#[test]
+fn synthetic_wingdings_raw_byte_bullet_paints_the_same_ink_as_a_directly_authored_black_small_square_bullet(
+) {
+    let repro_bytes = build_bulleted_text_package(
+        r#"<a:buFont typeface="Wingdings" pitchFamily="2" charset="2"/><a:buChar char="§"/>"#,
+    );
+    let substitute_bytes = build_bulleted_text_package(r#"<a:buChar char="▪"/>"#);
+    let old_buggy_bytes = build_bulleted_text_package(r#"<a:buChar char="§"/>"#);
+
+    let repro_names = slide_part_names(&open_package(&repro_bytes));
+    let substitute_names = slide_part_names(&open_package(&substitute_bytes));
+    let old_buggy_names = slide_part_names(&open_package(&old_buggy_bytes));
+    assert_eq!(
+        repro_names, substitute_names,
+        "sanity: identical part layout"
+    );
+    assert_eq!(
+        repro_names, old_buggy_names,
+        "sanity: identical part layout"
+    );
+
+    let repro_png =
+        render_slide_png_with_theme(&repro_bytes, &repro_names[0], SCALE_FX_ONE).expect("renders");
+    let substitute_png =
+        render_slide_png_with_theme(&substitute_bytes, &substitute_names[0], SCALE_FX_ONE)
+            .expect("renders");
+    let old_buggy_png =
+        render_slide_png_with_theme(&old_buggy_bytes, &old_buggy_names[0], SCALE_FX_ONE)
+            .expect("renders");
+
+    let (w1, h1, repro_pixels) = decode_png(&repro_png);
+    let (w2, h2, substitute_pixels) = decode_png(&substitute_png);
+    let (w3, h3, old_buggy_pixels) = decode_png(&old_buggy_png);
+    assert_eq!((w1, h1), (w2, h2), "identical authored slide size");
+    assert_eq!((w1, h1), (w3, h3), "identical authored slide size");
+
+    assert!(
+        non_white_bbox(w1, h1, &repro_pixels).is_some(),
+        "sanity: the bullet + text must paint real, non-blank ink"
+    );
+
+    // Pixel-count diffs, not raw `assert_eq!`/`assert_ne!` on the full
+    // `Vec<u8>` -- a mismatch there would dump the entire (width*height*4-
+    // byte) pixel buffer twice into the failure message, the same
+    // unreadable-output mistake this test's own first (pre-fix-of-the-
+    // fixture) run made before its geometry bug (bullet clipped off-canvas
+    // by a shape sitting flush against the slide's own left edge) was
+    // found and corrected.
+    let diff_count = |a: &[u8], b: &[u8]| {
+        a.chunks_exact(4)
+            .zip(b.chunks_exact(4))
+            .filter(|(x, y)| x != y)
+            .count()
+    };
+    let repro_vs_substitute = diff_count(&repro_pixels, &substitute_pixels);
+    let repro_vs_old_buggy = diff_count(&repro_pixels, &old_buggy_pixels);
+    assert_eq!(
+        repro_vs_substitute, 0,
+        "a:buFont typeface=\"Wingdings\"/a:buChar char=\"§\" must now paint \
+         byte-identically to a bullet authored directly with the substitute \
+         Unicode glyph (U+25AA BLACK SMALL SQUARE) and no a:buFont at all -- \
+         the fix's own narrow substitution must reach the correct target \
+         glyph exactly, not merely a different one ({repro_vs_substitute} \
+         pixels differ)"
+    );
+    assert!(
+        repro_vs_old_buggy > 0,
+        "must no longer paint the old buggy literal section-sign glyph -- \
+         the exact pre-fix fingerprint: a:buChar char=\"§\" shaped verbatim \
+         against the paragraph's own reference-run font, with no a:buFont \
+         resolution difference to distinguish it from the Wingdings-tagged \
+         variant before this fix (0 pixels differ, expected > 0)"
+    );
+}
+
 #[test]
 fn render_slide_by_index_rejects_a_corrupt_package() {
     let garbage = b"this is not a zip/opc container".to_vec();
@@ -7348,4 +7590,96 @@ fn real_world_layout_photo_with_a_grayscl_blip_renders_grayscale_not_its_own_rea
              real saturated color: {p:?}"
         );
     }
+}
+
+// ---------------------------------------------------------------------
+// The real fixture this whole bullet-glyph fix's own ticket root-caused
+// against real PowerPoint (COM automation pixel diff) -- the synthetic
+// tests above (`synthetic_wingdings_raw_byte_bullet_paints_the_same_ink_
+// as_a_directly_authored_black_small_square_bullet`) are what actually
+// execute on every checkout/CI; this one only runs on a machine with
+// `Test_Examples/` populated (see `test_examples_pptx_or_skip`'s own doc
+// comment), but is kept as the direct, real-file confirmation this
+// engine's own honesty rules ask for.
+// ---------------------------------------------------------------------
+
+/// `Test_Examples/pptx/oxpt_PB001-Input2.pptx` slide1's "TextBox 15"
+/// shape (`p:cNvPr id="16"`) authors eight paragraphs; exactly five
+/// (0-based indices 1, 2, 4, 5, 7) are bulleted, each `<a:buFont
+/// typeface="Wingdings" pitchFamily="2" charset="2"/><a:buChar
+/// char="§"/>` (hand-verified against the raw slide XML bytes via a hex
+/// dump of the `buChar` attribute value: `63 68 61 72 3d 22 c2 a7 22`,
+/// confirming `char="§"` really is the correct 2-byte UTF-8 encoding of
+/// U+00A7, not a mojibake artifact of some intermediate tool). Proves the
+/// real fixture's own bullet paragraphs resolve exactly the way this
+/// fix's own narrow substitution (`known_symbol_font_bullet_glyph_
+/// substitute`) expects, and that the full slide still renders end to
+/// end with no panic through the real, unmodified
+/// `render_slide_png_with_theme` production/CLI entry point.
+#[test]
+fn real_world_oxpt_pb001_input2_slide1_textbox15_resolves_its_five_wingdings_bullets_and_renders() {
+    let Some(bytes) = test_examples_pptx_or_skip("oxpt_PB001-Input2.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = names
+        .iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("oxpt_PB001-Input2.pptx has a slide1.xml part");
+
+    let textbox15_id = ObjectId::derive_shape(slide1, 16);
+
+    let tree = lift_part_tree(&bytes, slide1);
+    let bullets = resolve_slide_paragraph_bullets(&tree);
+    let textbox15_bullets: Vec<_> = bullets
+        .iter()
+        .filter(|b| b.shape_id == textbox15_id)
+        .collect();
+
+    let bulleted_indices: Vec<u32> = textbox15_bullets
+        .iter()
+        .filter(|b| matches!(&b.kind, Some(BulletKind::Char(_))))
+        .map(|b| b.paragraph_index)
+        .collect();
+    assert_eq!(
+        bulleted_indices,
+        vec![1, 2, 4, 5, 7],
+        "exactly these five 0-based paragraph indices author a real \
+         a:buChar bullet in this shape -- the other three (0, 3, 6, the \
+         section headings) author no bullet at all: {textbox15_bullets:?}"
+    );
+
+    for b in textbox15_bullets
+        .iter()
+        .filter(|b| matches!(&b.kind, Some(BulletKind::Char(_))))
+    {
+        assert_eq!(
+            b.kind,
+            Some(BulletKind::Char("\u{00A7}".to_string())),
+            "every one of this shape's five real bullets authors the \
+             identical raw byte U+00A7 as its own a:buChar: {b:?}"
+        );
+        assert_eq!(
+            b.font_typeface.as_deref(),
+            Some("Wingdings"),
+            "every one of this shape's five real bullets authors \
+             a:buFont typeface=\"Wingdings\": {b:?}"
+        );
+    }
+
+    // Render through the actual CLI entry point end to end on this exact
+    // file -- the same real-file-through-the-real-command proof this
+    // file's other real_world_* tests already require. This slide has
+    // several other, deliberately out-of-scope differences from real
+    // PowerPoint (drop-shadow blur intensity, border corner treatment --
+    // this ticket's own stated scope boundary), so this only proves the
+    // render completes and paints real ink, not a full pixel match.
+    let png_bytes = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert!(w > 0 && h > 0, "a real decoded canvas, got {w}x{h}");
+    assert!(
+        non_white_bbox(w, h, &pixels).is_some(),
+        "this slide's own real content must paint real, non-blank ink"
+    );
 }
