@@ -33,27 +33,42 @@
 //!
 //! **Scope limits of this slice, stated plainly.** App L C.3's state
 //! machine names five states (`IDLE`, `BUSY`, `CANCEL_REQUESTED`,
-//! `POISONED`, `CLOSED`); this module implements three ([`FREE`],
-//! [`IDLE`], [`BUSY`]) because the two it omits have no producer yet —
-//! there is no cancel epoch (no `xn_cancel`, and no operation long enough
-//! to poll one), and there is no poison transition (nothing here promotes a
-//! contained panic to a permanently-dead slot; [`crate::guard::
-//! call_guarded`] returns `E_INTERNAL` and the slot goes back to `IDLE`).
-//! `CLOSED` is not a resting state here either: `xn_close` bumps the
-//! generation and returns the slot to [`FREE`], which is observationally
-//! identical from a caller's side (every handle it held reports
-//! `E_INVALID_HANDLE`) and avoids a table that fills up permanently. The
-//! bounded close-wait for a `BUSY` slot (App L C.1's 50 ms poll invariant)
-//! is NOT implemented: `xn_close` on a busy slot returns `E_BUSY`
-//! immediately. The atomics below are written for the multi-threaded
-//! contract, but the ASan/TSan state-machine battery App L C.6.8 names is
-//! not part of this slice — the tests that exist are single-threaded.
+//! `POISONED`, `CLOSED`); this module tracks three of them as a slot
+//! *state* ([`FREE`], [`IDLE`], [`BUSY`]). `CANCEL_REQUESTED` stays
+//! unmodeled even though a real per-slot cancel epoch now exists
+//! ([`Slot::cancel`], wired to [`crate::abi::xn_cancel`]): App L C.6.8
+//! describes `xn_cancel` as an epoch increment, not a `state` transition
+//! ("increments the slot epoch ... returns `XN_OK` even when idle"), so
+//! [`cancel`] never touches [`Slot::state`] at all — a `BUSY` slot stays
+//! `BUSY` after a cancel, observably identical to before except that its
+//! next poll point (once `xenon-core` grows one on a single-slide path)
+//! would see the bump. There is still no poison transition (nothing here
+//! promotes a contained panic to a permanently-dead slot;
+//! [`crate::guard::call_guarded`] returns `E_INTERNAL` and the slot goes
+//! back to `IDLE`). `CLOSED` is not a resting state here either: `xn_close`
+//! bumps the generation and returns the slot to [`FREE`], which is
+//! observationally identical from a caller's side (every handle it held
+//! reports `E_INVALID_HANDLE`) and avoids a table that fills up
+//! permanently. The bounded close-wait for a `BUSY` slot (App L C.1's
+//! 50 ms poll invariant) is NOT implemented: `xn_close` on a busy slot
+//! returns `E_BUSY` immediately, and `xn_close` itself still does not bump
+//! the cancel epoch before that (also unimplemented) wait — see
+//! [`crate::abi::xn_close`]'s own doc comment. The atomics below are
+//! written for the multi-threaded contract, but the ASan/TSan
+//! state-machine battery App L C.6.8 names is not part of this slice — the
+//! tests that exist are single-threaded (aside from [`Slot::cancel`]'s own
+//! cross-thread reachability, which is exactly what a real `Arc<AtomicU64>`
+//! epoch buys for free and needs no registry-level thread test to prove —
+//! `xenon_core::cancel`'s own test module already covers that at the
+//! primitive's level).
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
+use xenon_core::cancel::CancelHandle;
 use xenon_core::engine::Engine;
-use xenon_core::error::XnCode;
+use xenon_core::error::{XnCode, XnError};
 
 /// App L C.7's `typedef uint64_t XnHandle` — `(slot:u32 << 32) |
 /// generation:u32`. A plain integer by design (see the module doc comment);
@@ -93,6 +108,106 @@ struct Slot {
     /// lives and a registry bug here would be the worst possible place for
     /// one. It costs an uncontended lock per call.
     inner: Mutex<Option<Engine>>,
+    /// App L C.1/C.6.8's `xn_take_last_error` channel for THIS handle: the
+    /// API-REQ-27 JSON `record()` of the most recent [`XnError`] a call
+    /// through [`with_engine`] produced for this slot, or `None` if nothing
+    /// has failed since the last [`take_last_error`] drained it (or since
+    /// [`allocate`], whichever is more recent). `Mutex` rather than
+    /// `AtomicPtr`/`UnsafeCell` for the same soundness-without-relying-on-
+    /// the-protocol-being-bug-free reason [`inner`]'s own doc comment
+    /// gives — this is not a hot path (one failing call per write, one
+    /// `xn_take_last_error` call per read), so the lock cost is not worth
+    /// buying back with `unsafe`.
+    ///
+    /// **Why per-slot and not one global.** Two live handles whose
+    /// underlying operations fail around the same time must each be able
+    /// to retrieve their OWN failure through their OWN handle — a shared
+    /// global last-error cell is exactly the "two handles could interleave
+    /// on it" hazard this field exists to avoid (see this module's own
+    /// `E_INVALID_HANDLE`/generation-check argument for why a shared
+    /// resource keyed by nothing is the wrong shape at this boundary).
+    /// `tests/last_error.rs`'s
+    /// `two_handles_do_not_clobber_each_others_last_error` test is what
+    /// proves this on a single thread, with no interleaving required to
+    /// observe it: each handle's record is a distinct `Mutex` cell, full
+    /// stop.
+    ///
+    /// **What this does NOT cover** — the handle-less half of App L C.1's
+    /// contract ("for failures where no usable handle exists (`xn_open`,
+    /// `E_INVALID_HANDLE`, `E_BUSY`), the record is held in thread-local
+    /// storage and drained by the same call with handle 0"). There is no
+    /// slot to put a record in before a handle exists at all, so
+    /// [`PENDING_ERROR`] is the separate channel for exactly that case.
+    /// Not every `xn_open` precondition failure populates
+    /// [`PENDING_ERROR`] either — only the ones already routed through a
+    /// real [`XnError`] (the `open_guarded` failure path and slot-table
+    /// exhaustion); the raw pointer/UTF-8/blob-grammar rejections in
+    /// [`crate::abi::xn_open`] return a bare catalog `i32` today and do not
+    /// yet build a record to store. `xn_take_last_error` after one of
+    /// those returns `XN_OK` with an empty (`len == 0`) buffer — a
+    /// documented gap, not a crash or a wrong answer, and consistent with
+    /// C.6.8's own "empty record (len 0) if none".
+    last_error: Mutex<Option<String>>,
+    /// App L C.3's normative sketch puts `cancel_epoch: AtomicU64` directly
+    /// on the `Slot`; this module instead stores a clone of the SLOT'S
+    /// ENGINE'S OWN [`CancelHandle`] (`Engine::cancel_handle`), so that
+    /// bumping this cell increments the identical `Arc<AtomicU64>` counter
+    /// any in-process Rust caller holding a second `Engine::cancel_handle()`
+    /// clone would also observe — one epoch, never a second FFI-local one
+    /// that could drift from it. [`allocate`] populates this with a fresh
+    /// clone, taken from `engine` BEFORE `engine` itself is moved into
+    /// [`Slot::inner`], every time a slot is (re)claimed; nothing needs to
+    /// clear it on [`release`], because the next [`allocate`] of this slot
+    /// always overwrites it before publishing a new handle for it, and a
+    /// stale handle from a retired generation is rejected by [`resolve`]'s
+    /// generation check before it could ever reach this field.
+    ///
+    /// **Why a separate `Mutex`, and not reached through [`Slot::inner`]'s
+    /// existing one.** [`with_engine`] holds `inner`'s `MutexGuard` for the
+    /// ENTIRE duration of the operation it runs — that is what makes a
+    /// re-entrant call `E_BUSY` instead of a race, but it also means a
+    /// `cancel` implementation that needed the SAME lock would block until
+    /// that in-flight operation finished, which is exactly backwards for a
+    /// function whose entire purpose is to interrupt one. A `CancelHandle`
+    /// is cheap to clone (one `Arc` bump) and does not need `&Engine` to
+    /// use once cloned out, so giving it its own uncontended cell — never
+    /// locked by [`with_engine`], only ever locked for the instant
+    /// [`allocate`] writes it or [`cancel`] reads-and-bumps it — is what
+    /// lets `xn_cancel` return immediately regardless of whether the slot
+    /// is `IDLE` or `BUSY`, matching App L C.6.8's "any thread, any time,
+    /// lock-free (epoch increment)" characterization of the C symbol far
+    /// more closely than routing through `inner` ever could.
+    cancel: Mutex<CancelHandle>,
+}
+
+thread_local! {
+    /// App L C.1's handle-less half of the `xn_take_last_error` channel: a
+    /// failure that has no resolved [`Slot`] to record itself against
+    /// (today, only [`crate::abi::xn_open`]'s `open_guarded` failure path
+    /// and slot-table exhaustion in [`allocate`] — see [`Slot::
+    /// last_error`]'s own doc comment for what is and is not covered) is
+    /// parked here instead, keyed by the calling OS thread rather than
+    /// shared globally. `xn_take_last_error(0, ...)` drains this cell for
+    /// the calling thread; a `RefCell` (not a `Mutex`) is correct and
+    /// sufficient because a `thread_local!` cell is, by construction,
+    /// never observed from a second thread.
+    static PENDING_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Store `record` (an [`XnError::record`] JSON string) in the calling
+/// thread's handle-less error channel, overwriting whatever was there —
+/// App L C.1's "latest failure wins if two occur before retrieval" rule,
+/// applied to the thread-local half of the channel the same way
+/// [`with_engine`] applies it to a slot's [`Slot::last_error`].
+pub fn set_pending_error(record: String) {
+    PENDING_ERROR.with(|cell| *cell.borrow_mut() = Some(record));
+}
+
+/// Drain (take, not peek) the calling thread's handle-less error channel.
+/// `None` if nothing is pending — [`crate::abi::xn_take_last_error`] turns
+/// that into `XN_OK` with an empty buffer, never an error of its own.
+pub fn take_pending_error() -> Option<String> {
+    PENDING_ERROR.with(|cell| cell.borrow_mut().take())
 }
 
 fn registry() -> &'static [Slot] {
@@ -104,6 +219,13 @@ fn registry() -> &'static [Slot] {
                 generation: AtomicU32::new(0),
                 state: AtomicU8::new(FREE),
                 inner: Mutex::new(None),
+                last_error: Mutex::new(None),
+                // A placeholder handle for a slot that has never been
+                // allocated; unobservable from any caller because
+                // `resolve` rejects a `FREE` slot before anything reaches
+                // `Slot::cancel` at all. `allocate` overwrites this with
+                // the real engine's own handle on first use.
+                cancel: Mutex::new(CancelHandle::new()),
             });
         }
         slots
@@ -120,6 +242,17 @@ fn registry() -> &'static [Slot] {
 /// `POISONED` slot state is the honest future fix.
 fn lock_slot(slot: &'static Slot) -> MutexGuard<'static, Option<Engine>> {
     slot.inner
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Recover the guard even from a poisoned mutex, same rationale as
+/// [`lock_slot`]: a panic elsewhere that poisoned this slot's `cancel`
+/// mutex must not make [`crate::abi::xn_cancel`] permanently unusable for
+/// it, and a [`CancelHandle`] is a structurally valid value regardless of
+/// what the panicking call was doing with it.
+fn lock_cancel(slot: &'static Slot) -> MutexGuard<'static, CancelHandle> {
+    slot.cancel
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -174,6 +307,11 @@ pub fn allocate(engine: Engine) -> Result<XnHandle, i32> {
             .generation
             .fetch_add(1, Ordering::SeqCst)
             .wrapping_add(1);
+        // Clone `engine`'s OWN cancel handle before `engine` itself moves
+        // into `inner` below -- see `Slot::cancel`'s own doc comment for
+        // why this lives in a separately locked cell rather than being
+        // reached through `inner`'s mutex.
+        *lock_cancel(slot) = engine.cancel_handle();
         *lock_slot(slot) = Some(engine);
         slot.state.store(IDLE, Ordering::SeqCst);
         return Ok(pack(index, generation));
@@ -191,13 +329,27 @@ pub fn allocate(engine: Engine) -> Result<XnHandle, i32> {
 /// for a stale/closed/invented handle, `E_BUSY` for a slot already in an
 /// operation, and whatever `body` itself returns.
 ///
+/// `body` returns a full [`XnError`], not a bare code, precisely so this
+/// function can park [`XnError::record`] in the resolved slot's own
+/// [`Slot::last_error`] before collapsing it to the `i32` every caller
+/// above this layer still deals in — this is the ONE choke point every
+/// buffer-returning symbol's engine-level failure passes through
+/// ([`crate::abi::engine_bytes`]) plus [`crate::abi::xn_slide_count`]'s own
+/// direct call, so it is also the one place that needs to know how to
+/// store a record rather than three near-identical copies at the call
+/// sites. A registry-level rejection (`E_INVALID_HANDLE` from [`resolve`],
+/// `E_BUSY` from the CAS below) returns before any slot-scoped storage is
+/// possible or, for `E_BUSY`, before the slot's `inner` engine has been
+/// touched at all this call — both are the handle-less/no-record gap
+/// [`Slot::last_error`]'s own doc comment already names.
+///
 /// The slot is restored to [`IDLE`] on every exit path including `body`
 /// returning an error; `body` is expected to have been wrapped in
 /// [`crate::guard::call_guarded`] by its caller so a panic cannot skip that
 /// restore by unwinding through here.
 pub fn with_engine<F>(handle: XnHandle, body: F) -> Result<(), i32>
 where
-    F: FnOnce(&mut Engine) -> Result<(), i32>,
+    F: FnOnce(&mut Engine) -> Result<(), XnError>,
 {
     let slot = resolve(handle)?;
     slot.state
@@ -210,11 +362,81 @@ where
             // Unreachable through the public API (a slot is never IDLE
             // with an empty `inner`), but a registry bug must degrade to a
             // catalog error rather than a panic at the ABI boundary.
-            None => Err(XnCode::InvalidHandle.as_i32()),
+            None => Err(XnError::new(
+                XnCode::InvalidHandle,
+                "with_engine",
+                "registry slot was IDLE with no engine inside it",
+            )),
         }
     };
     slot.state.store(IDLE, Ordering::SeqCst);
-    result
+    match result {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let code = err.code();
+            *lock_last_error(slot) = Some(err.record().to_string());
+            Err(code)
+        }
+    }
+}
+
+/// Recover the guard even from a poisoned mutex, same rationale as
+/// [`lock_slot`]: a panic elsewhere that poisoned this slot's `last_error`
+/// mutex must not make every later `xn_take_last_error` on that slot
+/// unusable, and the `Option<String>` behind it is still a structurally
+/// valid value either way.
+fn lock_last_error(slot: &'static Slot) -> MutexGuard<'static, Option<String>> {
+    slot.last_error
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// [`crate::abi::xn_take_last_error`]'s handle-having path: resolve `handle`
+/// (the same `E_INVALID_HANDLE` rules [`resolve`] applies everywhere else —
+/// an invented or stale handle is reported, not silently answered with
+/// "nothing pending"), then drain (not peek) that slot's [`Slot::
+/// last_error`]. `Ok(None)` means the handle is live and nothing has failed
+/// on it since the last drain — [`crate::abi::xn_take_last_error`] turns
+/// that into `XN_OK` with an empty buffer, per C.6.8's "empty record (len 0)
+/// if none".
+///
+/// Deliberately does NOT require the slot to be `IDLE`: App L C.3 lists
+/// `xn_take_last_error` as one of the three calls exempt from the
+/// `IDLE`-to-`BUSY` transition, so a caller may retrieve a handle's last
+/// error while a *different* operation on that same handle is genuinely
+/// impossible (this crate has no re-entrant call path), but the exemption
+/// is honored here by construction: no `BUSY` check gates this function at
+/// all.
+pub fn take_last_error(handle: XnHandle) -> Result<Option<String>, i32> {
+    let slot = resolve(handle)?;
+    Ok(lock_last_error(slot).take())
+}
+
+/// [`crate::abi::xn_cancel`]'s core: resolve `handle` (the same
+/// `E_INVALID_HANDLE` rules [`resolve`] applies everywhere else — an
+/// invented or stale handle is reported, never silently treated as a
+/// no-op) and bump that slot's [`Slot::cancel`] epoch. App L C.6.8: "the
+/// slot epoch; valid in every state except CLOSED (`E_INVALID_HANDLE`);
+/// returns `XN_OK` even when idle (no-op by construction)" — the "even
+/// when idle" half is `CancelHandle::cancel`'s own documented behavior
+/// (`xenon_core::cancel`'s module doc comment), inherited here rather than
+/// re-implemented: an idle bump simply moves the epoch for the *next*
+/// operation's snapshot to observe as unchanged.
+///
+/// **Deliberately does NOT take the `IDLE`-to-`BUSY` transition.** App L
+/// C.3 lists `xn_cancel` (with `xn_take_last_error` and `xn_close`) among
+/// the three calls exempt from it, and this function is why the exemption
+/// has to exist: [`with_engine`] holds a slot's `inner` mutex guard for
+/// the entire duration of the operation it runs, so a `cancel` that took
+/// the same path would block behind whatever operation it is trying to
+/// interrupt. This function never calls [`lock_slot`] or touches
+/// [`Slot::state`] at all — only [`lock_cancel`], a separate, always-
+/// available cell — so it returns immediately whether the slot is `IDLE`
+/// or `BUSY`.
+pub fn cancel(handle: XnHandle) -> Result<(), i32> {
+    let slot = resolve(handle)?;
+    lock_cancel(slot).cancel();
+    Ok(())
 }
 
 /// App L C.3's `xn_close` core: retire every outstanding handle for this

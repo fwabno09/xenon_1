@@ -1,57 +1,82 @@
-//! The `extern "C"` surface itself: App L C.7's POD structs and seven of
-//! its fourteen callable symbols.
+//! The `extern "C"` surface itself: App L C.7's POD structs and nine of
+//! its fourteen callable symbols, plus the `xn_version` accessor C.7 counts
+//! separately, plus `xn_get_library_info` (C.3's name for a lifecycle slot
+//! C.7 itself calls `xn_capabilities` — see the discrepancy note below).
 //!
-//! **Which seven, and why these.** App L C.7 freezes fourteen symbols for
-//! 0.1. This module implements [`xn_open`], [`xn_close`],
+//! **Which nine, and why these.** App L C.7 freezes fourteen symbols for
+//! 0.1. This module implements [`xn_open`], [`xn_close`], [`xn_cancel`],
 //! [`xn_model_view`], [`xn_slide_count`], [`xn_render_png`], [`xn_verify`],
-//! and (in [`crate::buf`]) `xn_free_buf`. The first four were a spine
-//! rather than a sample: between them they exercise every mechanism the
-//! rest need and none of them can be written without — the App L C.3 slot
-//! registry and its generation-checked handle validation
-//! ([`crate::registry`]), the `XnBuf` allocate/hand-off/free ownership
-//! cycle most of the fourteen share ([`crate::buf`]), the precondition
-//! order C.3 fixes ("pointer null checks, handle validation, UTF-8
-//! validation of `const char*` arguments ..., zeroing of out-buffers,
-//! *then* `catch_unwind`"), and ARCH-REQ-12 panic containment
-//! ([`crate::guard::call_guarded`]). The three added this run are the
-//! payoff of that ordering: each is one `xenon_core::engine::Engine` call
-//! behind the same machinery, and the only genuinely new shape among them
-//! is [`xn_slide_count`]'s scalar out-parameter (`uint32_t*`, not an
-//! `XnBuf*`), which needs the same zero-before-work discipline for the
-//! same reason and gets it.
+//! [`xn_take_last_error`], and (in [`crate::buf`]) `xn_free_buf`. The first
+//! four were a spine rather than a sample: between them they exercise
+//! every mechanism the rest need and none of them can be written without —
+//! the App L C.3 slot registry and its generation-checked handle
+//! validation ([`crate::registry`]), the `XnBuf` allocate/hand-off/free
+//! ownership cycle most of the fourteen share ([`crate::buf`]), the
+//! precondition order C.3 fixes ("pointer null checks, handle validation,
+//! UTF-8 validation of `const char*` arguments ..., zeroing of
+//! out-buffers, *then* `catch_unwind`"), and ARCH-REQ-12 panic containment
+//! ([`crate::guard::call_guarded`]).
 //!
-//! **Which seven are NOT here** (an honest inventory, not an omission),
-//! naming C.7's own header listing: `xn_cancel`, `xn_capabilities`,
+//! **[`xn_take_last_error`] is the payoff of that ordering in a different
+//! sense than the render/verify trio was**: it is the first symbol in this
+//! module that does NOT call into `xenon_core::engine::Engine` at all. It
+//! reads back what every other symbol was already discarding — see
+//! [`xn_take_last_error`]'s own doc comment for the storage design
+//! (per-handle plus a thread-local handle-less channel, chosen specifically
+//! so two live handles cannot clobber each other's record) and for the
+//! honest boundary of what is and is not populated yet. [`xn_version`] and
+//! [`xn_get_library_info`] round out that run: the former is C.7's own
+//! "symbol 15", a bare non-catalog-return accessor outside the fourteen
+//! entirely; the latter is discussed in its own paragraph below.
+//!
+//! **This run's addition, [`xn_cancel`], lands now that `crates/
+//! xenon-core/src/cancel.rs` is real** (`git ls-tree master -- crates/
+//! xenon-core/src/cancel.rs` — checked directly this run — used to come
+//! back empty; `xenon_core::cancel::CancelHandle`/`CancelToken` and
+//! `xenon_core::engine::Engine::cancel_handle` now exist). It wires
+//! straight to the real thing rather than inventing a second, FFI-local
+//! counter: [`crate::registry::allocate`] clones the just-opened engine's
+//! own [`xenon_core::cancel::CancelHandle`] into a new per-slot cell before
+//! the engine itself is moved into the slot, so bumping that cell through
+//! [`crate::registry::cancel`] increments the EXACT epoch
+//! `Engine::cancel_handle()` would hand any in-process Rust caller — see
+//! [`xn_cancel`]'s own doc comment for why that cell has to live outside
+//! [`crate::registry`]'s engine mutex rather than reached through it. What
+//! this does NOT yet buy: neither [`xn_render_png`] nor [`xn_verify`] can
+//! return the `E_CANCELLED` App L C.6.3/C.6.4 both list for them, because
+//! `Engine::render_png`/`Engine::verify` have no poll points of their own —
+//! `xenon_core::cancel`'s own module doc comment says so directly, and
+//! that gap now belongs entirely to `xenon-core`, not to this crate. A
+//! `xn_cancel` call against a handle mid-`xn_render_png` still bumps the
+//! real epoch (observable from Rust via a second `Engine::cancel_handle()`
+//! clone, and by a future single-slide poll point once one exists); it
+//! just is not observed by that in-flight render, which runs to completion
+//! regardless.
+//!
+//! **Which five of the fourteen are still NOT here** (an honest inventory,
+//! not an omission), naming C.7's own header listing: `xn_capabilities`,
 //! `xn_compile_timeline`, `xn_apply_transaction`, `xn_last_changeset`,
-//! `xn_serialize`, `xn_take_last_error`, plus the `xn_version` accessor
-//! C.7 counts separately. Two of those absences are worth naming a
-//! consequence for rather than just listing:
+//! `xn_serialize`. None needs its own consequence paragraph the way
+//! `xn_cancel` used to: each is a straightforward "not written yet", with
+//! no partial wiring anywhere else in this crate that a caller could
+//! mistake for support.
 //!
-//! * `xn_take_last_error`. Every function below returns a catalog
-//!   `int32_t` that says *which* error class occurred, but the rich
-//!   API-REQ-27 record behind it (`stage`, `message`, `details` — already
-//!   built by [`xenon_core::error::XnError`] and already carried through
-//!   [`crate::guard::call_guarded`]) is dropped on the floor at this
-//!   boundary because there is no thread-local error channel to park it in
-//!   yet. A C caller today learns `E_RANGE`, not the `details.slide_count`
-//!   that `xenon_core::engine::Engine::render_png` genuinely put in the
-//!   record it built.
-//! * `xn_cancel`. App L C.6.3 and C.6.4 both list `E_CANCELLED` among
-//!   `render_png`'s and `verify`'s error codes. Neither [`xn_render_png`]
-//!   nor [`xn_verify`] can ever return it: there is no cancel epoch in
-//!   [`crate::registry`], and `xenon-core`'s own `Engine` has no poll
-//!   points (its module doc comment says so directly). Both calls run to
-//!   completion, so App L C.1's 50 ms poll bound is not met by this slice
-//!   for either of them.
-//!
-//! **A discrepancy inside Appendix L itself, recorded rather than
-//! silently resolved.** L C.2's symbol listing (`appendix/appL-body.tex`
-//! line 150) names `xn_get_library_info` where C.7's full header listing
-//! (line 315) names `xn_capabilities`; neither listing contains both, and
-//! both listings claim fourteen callable symbols. This module implements
-//! neither of the two, so nothing here depends on which one is
-//! authoritative — the inventory above follows C.7 because C.7 is the
-//! header this crate is written against.
+//! **A discrepancy inside Appendix L itself, now resolved one way on
+//! purpose rather than left tied.** L C.2/C.3's symbol listing
+//! (`appendix/appL-body.tex` line 150) names `xn_get_library_info` where
+//! C.7's full header listing (line 315) names `xn_capabilities` for what is
+//! recognizably the same "pre-open version handshake" lifecycle slot;
+//! neither listing contains both, and both listings claim fourteen
+//! callable symbols. A previous revision of this comment resolved the tie
+//! in C.7's favor on the grounds that neither name was implemented, so
+//! nothing depended on the choice. This run implements
+//! [`xn_get_library_info`] under C.3's name — a real choice now, not a
+//! deferred one, made because that is the name this run's own task
+//! direction specified. A future slice implementing `xn_capabilities`
+//! would be adding a fifteenth/sixteenth symbol alongside this one, not
+//! filling the same gap, unless and until the spec text itself is
+//! reconciled (a spec-text edit, out of this slice's scope, not a code
+//! change this crate can make unilaterally).
 //!
 //! **No `cbindgen` header yet.** ARCH-REQ-16 requires the C header to be
 //! generated with a checked-in golden diffed in CI; `cbindgen` is not an
@@ -77,6 +102,17 @@ use crate::registry::{self, XnHandle};
 /// [`XnCode::Ok`] at each return site so the success path reads the way the
 /// header does.
 const XN_OK: i32 = 0;
+
+/// App L C.7's `#define XN_API_MAJOR 0`. Restated as a Rust constant rather
+/// than re-derived from anywhere, because nothing in this workspace defines
+/// it as a named value yet (there is no generated `include/xenon.h` — see
+/// this module's own doc comment). [`xn_get_library_info`] is this
+/// constant's one reader.
+const XN_API_MAJOR: u32 = 0;
+
+/// App L C.7's `#define XN_API_MINOR 1`. See [`XN_API_MAJOR`]'s own doc
+/// comment; the same reasoning applies verbatim.
+const XN_API_MINOR: u32 = 1;
 
 /// API-REQ-28's attachment-count ceiling, re-stated here as a
 /// *pre-dereference* guard: [`xn_open`] must decide whether `n_blobs` is
@@ -143,6 +179,120 @@ pub struct XnBuf {
     pub cap: usize,
 }
 
+/// App L C.7:
+/// ```c
+/// const char* xn_version(void);           /* "0.1.0" engine semver */
+/// ```
+///
+/// The one C.7 symbol with no `int32_t`/`XnHandle`/out-parameter shape at
+/// all — C.7's own comment calls it "symbol 15 in the export list"
+/// precisely because it sits outside the fourteen-symbol catalog-return
+/// convention every other function in this module follows. It cannot fail
+/// (there is no `XnCode` to report) and never touches caller memory, so
+/// none of C.3's precondition machinery (null checks, handle validation,
+/// zeroing, `catch_unwind`) applies — there is nothing here for a panic to
+/// unwind out of, and no argument to validate.
+///
+/// **What "engine semver" means here, stated honestly.** App L C.2
+/// sketches a distinct Rust surface, `pub fn version() -> &'static str;
+/// // "xenon-core X.Y.Z"` (crate name plus version, on `xenon_core`
+/// itself); C.7's own C comment on this exact symbol instead shows a bare
+/// number, `"0.1.0"`. No such free function exists on `xenon_core` today —
+/// `grep -n "pub fn version" crates/xenon-core/src/*.rs` returns nothing,
+/// checked this run — so this returns this *crate's* own compiled
+/// `CARGO_PKG_VERSION`, not a value read through any `xenon-core` API. That
+/// number happens to equal what a hypothetical `xenon_core::engine::
+/// version()` would report only because the workspace pins every member
+/// crate's version together (`Cargo.toml`'s `[workspace.package] version =
+/// "0.1.0"`, inherited by both crates via `version.workspace = true`). If
+/// `xenon-core` and `xenon-ffi` are ever versioned independently, this
+/// stops being true, and this function needs a real source of truth in
+/// `xenon-core` that does not exist yet — that gap is recorded here, not
+/// papered over.
+///
+/// # Safety
+/// The returned pointer is `'static` (backed by a `concat!` literal in this
+/// library's read-only data, never freed) and NUL-terminated per C.3's
+/// `const char*` contract. The caller must not write through it and must
+/// not pass it to [`crate::buf::xn_free_buf`] — that symbol only accepts an
+/// `XnBuf` by value, so there is no type-level way to hand it this pointer
+/// at all.
+#[allow(unsafe_code)] // `#[no_mangle]` itself trips the lint; see `xn_close`'s own comment.
+#[no_mangle]
+pub extern "C" fn xn_version() -> *const c_char {
+    /// `CARGO_PKG_VERSION` with an explicit NUL terminator baked in at
+    /// compile time. `env!` alone produces a Rust `&str`, which is
+    /// length-delimited and NOT NUL-terminated — C.3's `const char*`
+    /// contract (NUL-terminated) needs the terminator to actually be part
+    /// of the bytes this function hands out, not merely implied by the
+    /// caller trusting a length it never received.
+    const XN_VERSION_CSTR: &str = concat!(env!("CARGO_PKG_VERSION"), "\0");
+    XN_VERSION_CSTR.as_ptr().cast::<c_char>()
+}
+
+/// App L C.3 (the lifecycle listing's `xn_get_library_info(XnBuf* out)`) /
+/// C.13 (`version()`'s cross-binding contract: "engine semver, api
+/// major.minor, per-schema versions"): the pre-open version handshake for
+/// a dynamically loaded client that has not, and may never, call
+/// [`xn_open`]. Takes no [`XnHandle`] at all, by design — App L C.3's own
+/// parenthetical: "`xn_get_library_info` as the pre-open handshake for
+/// dynamically loaded clients". See [`crate::abi`]'s own module doc comment
+/// for why this run implements C.3's name for this slot rather than C.7's
+/// competing `xn_capabilities`.
+///
+/// **The JSON payload, and what it does and does not claim.**
+/// `{"api_major":<u32>,"api_minor":<u32>,"engine_version":"<string>",
+/// "schema_versions":{...}}`. `api_major`/`api_minor` are C.7's own frozen
+/// [`XN_API_MAJOR`]/[`XN_API_MINOR`]. `engine_version` is [`xn_version`]'s
+/// own string, restated rather than called through a second code path, so
+/// the two symbols cannot disagree about the version number. `
+/// schema_versions` deliberately does NOT enumerate App L C.15's full
+/// thirteen-file table: zero `*.schema.json` files exist anywhere in this
+/// repository today (`find . -iname "*.schema.json"` — checked this run,
+/// empty), so naming a version for a schema file this workspace has not
+/// produced would be inventing information. The two entries it DOES carry
+/// — `"error":"0.1"`, `"modelview":"0.1"` — are not invented: they are the
+/// literal `"0.1"` tags [`xenon_core::error::XnError::record`]'s
+/// `error_version` field and `Engine::model_view`'s `"meta"` response's
+/// `modelview_version` field already emit, both already pinned by tests in
+/// `xenon-core` (`crates/xenon-core/src/error.rs`'s
+/// `record_has_the_exact_api_req_27_field_order_and_shape`; `crates/
+/// xenon-core/src/engine.rs`'s own `"meta"` query tests, e.g.
+/// `model_view_meta_reports_exact_json_for_three_slide_fixture`). This
+/// function reports two real, independently-tested version strings, not
+/// eleven fabricated ones; closing the remaining gap needs those eleven
+/// schema files (and producers that version them) to exist first.
+///
+/// # Safety
+///
+/// * `out` is non-null, well-aligned, and points to writable storage for
+///   one [`XnBuf`]. Null is detected and reported as `E_INVALID_ARG`;
+///   misaligned or dangling is undefined behavior.
+///
+/// On success the caller takes ownership of `*out` and must release it
+/// exactly once with [`crate::buf::xn_free_buf`], the same as every other
+/// `XnBuf`-producing symbol in this module.
+#[allow(unsafe_code)] // App L C.3: this crate is the workspace's only `unsafe`; contract above.
+#[no_mangle]
+pub unsafe extern "C" fn xn_get_library_info(out: *mut XnBuf) -> i32 {
+    if out.is_null() {
+        return XnCode::InvalidArg.as_i32();
+    }
+    // SAFETY: `out` is non-null by the check above and, by this function's
+    // contract, points to writable, aligned `XnBuf` storage.
+    unsafe { out.write(buf::empty()) };
+
+    let engine_version = env!("CARGO_PKG_VERSION");
+    let json = format!(
+        "{{\"api_major\":{XN_API_MAJOR},\"api_minor\":{XN_API_MINOR},\
+         \"engine_version\":\"{engine_version}\",\
+         \"schema_versions\":{{\"error\":\"0.1\",\"modelview\":\"0.1\"}}}}"
+    );
+    // SAFETY: same justification as the zeroing write above.
+    unsafe { out.write(buf::alloc(json.into_bytes())) };
+    XN_OK
+}
+
 /// Read a NUL-terminated, UTF-8 `const char*` argument.
 ///
 /// App L C.3's precondition list names this step explicitly ("UTF-8
@@ -204,7 +354,7 @@ where
             produced = Some(bytes);
             Ok(())
         }
-        Err(err) => Err(err.code()),
+        Err(err) => Err(err),
     })?;
     // `with_engine` returning `Ok` without the closure having set
     // `produced` is not reachable today; degrade to a catalog code rather
@@ -336,11 +486,32 @@ pub unsafe extern "C" fn xn_open(
     // path rather than two that can drift.
     let engine = match crate::open_guarded(&owned, opts) {
         Ok(engine) => engine,
-        Err(err) => return err.code(),
+        Err(err) => {
+            // No handle exists yet for a failed `open` to have a slot of
+            // its own -- App L C.1's handle-less half of the
+            // `xn_take_last_error` channel, drained with `h_or_0 == 0`.
+            registry::set_pending_error(err.record().to_string());
+            return err.code();
+        }
     };
     let handle = match registry::allocate(engine) {
         Ok(handle) => handle,
-        Err(code) => return code,
+        Err(code) => {
+            // Same handle-less case: the engine parsed fine but the slot
+            // table is full. `registry::allocate` returns a bare catalog
+            // code (no `Engine` involved to build an `XnError` from), so
+            // one is synthesized here rather than left unrecorded.
+            registry::set_pending_error(
+                XnError::new(
+                    XnCode::Resource,
+                    "open",
+                    "E_RESOURCE: handle slot table exhausted",
+                )
+                .record()
+                .to_string(),
+            );
+            return code;
+        }
     };
     // SAFETY: same justification as the zeroing write above; `out` has not
     // been invalidated in between (nothing here can free caller memory).
@@ -376,12 +547,73 @@ pub unsafe extern "C" fn xn_open(
 ///
 /// **Not implemented from C.6.8's contract**: the bounded wait for a busy
 /// slot (App L C.1's 50 ms poll invariant). A `BUSY` slot returns `E_BUSY`
-/// immediately instead of waiting, and there is no cancel-epoch bump
-/// because [`crate::registry`] has no cancel epoch yet.
+/// immediately instead of waiting. [`crate::registry`] now has a real
+/// per-slot cancel epoch (see [`xn_cancel`]), but this function does not
+/// reach for it — `xn_close` itself still does not bump the epoch before
+/// its (also unimplemented) wait, so a caller that wants a graceful
+/// cancel-then-close today calls [`xn_cancel`] first and `xn_close` second,
+/// rather than getting that sequencing from `xn_close` alone.
 #[allow(unsafe_code)] // `#[no_mangle]` itself trips the lint; see the doc comment above.
 #[no_mangle]
 pub extern "C" fn xn_close(h: XnHandle) -> i32 {
     match registry::release(h) {
+        Ok(()) => XN_OK,
+        Err(code) => code,
+    }
+}
+
+/// App L C.7/C.6.8:
+/// ```c
+/// int32_t xn_cancel(XnHandle h);  /* increments the slot's cancel epoch */
+/// ```
+///
+/// App L C.6.8, verbatim: "increments the slot epoch; valid in every state
+/// except CLOSED (`E_INVALID_HANDLE`); returns `XN_OK` even when idle
+/// (no-op by construction)". [`crate::registry::cancel`] is the real thing
+/// this wraps: it resolves `h` the same way every other symbol does (a
+/// stale, closed, or invented handle is `E_INVALID_HANDLE`, never
+/// dereferenced — see [`xn_close`] on why that is a defined outcome) and
+/// then bumps the exact [`xenon_core::cancel::CancelHandle`] epoch
+/// [`xenon_core::engine::Engine::cancel_handle`] itself hands out for that
+/// slot's engine — see [`crate::abi`]'s own module doc comment for why that
+/// is the SAME counter and not a second, FFI-local one.
+///
+/// **This function is not an `unsafe fn`, for the identical reason
+/// [`xn_close`] is not one**: it takes only an `XnHandle`, no pointer, so
+/// there is no caller contract to violate. It still carries
+/// `#[allow(unsafe_code)]` for the same `#[no_mangle]`-trips-the-lint
+/// reason [`xn_close`]'s own doc comment explains.
+///
+/// **Does not take the `IDLE`-to-`BUSY` transition, on purpose.** App L
+/// C.3 lists `xn_cancel` (with `xn_take_last_error` and `xn_close`) among
+/// the three calls exempt from it, and this symbol is the reason that
+/// exemption exists: cancelling a `BUSY` slot's in-flight operation is the
+/// entire point, so `xn_cancel` must not block behind the same lock that
+/// operation is holding for its own duration. [`crate::registry::cancel`]
+/// never touches the slot's engine mutex at all — see its own doc comment
+/// for the separately-locked cell that makes this true — so `xn_cancel`
+/// returns immediately whether the slot is `IDLE` or `BUSY`, and reports
+/// `XN_OK` either way (C.6.8's "even when idle" clause, satisfied by
+/// construction: there is no idle-vs-busy branch in this function at all).
+///
+/// **What a caller does NOT yet get from this symbol alone.** Bumping the
+/// epoch makes `E_CANCELLED` reachable from a future single-slide poll
+/// point, and is directly observable in Rust (a second
+/// `Engine::cancel_handle()` clone sees the same bump) — but
+/// [`xn_render_png`] and [`xn_verify`] do not poll anything today, so
+/// calling `xn_cancel` on a handle mid-`xn_render_png` does not interrupt
+/// that call; it runs to completion and the bumped epoch is simply there,
+/// unread, when the next operation on that handle starts (also a no-op,
+/// by the same "operation snapshots at entry" rule that makes idle
+/// cancellation harmless — see `xenon_core::cancel`'s own module doc
+/// comment).
+///
+/// # Safety
+/// `h` needs no guarantees at all — see [`xn_close`] on why.
+#[allow(unsafe_code)] // `#[no_mangle]` itself trips the lint; see `xn_close`'s own comment.
+#[no_mangle]
+pub extern "C" fn xn_cancel(h: XnHandle) -> i32 {
+    match registry::cancel(h) {
         Ok(()) => XN_OK,
         Err(code) => code,
     }
@@ -527,7 +759,7 @@ pub unsafe extern "C" fn xn_slide_count(h: XnHandle, out: *mut u32) -> i32 {
                 count = n;
                 Ok(())
             }
-            Err(err) => Err(err.code()),
+            Err(err) => Err(err),
         }
     });
     if let Err(code) = outcome {
@@ -575,10 +807,12 @@ pub unsafe extern "C" fn xn_slide_count(h: XnHandle, out: *mut u32) -> i32 {
 /// no-op by the header's own `{0}` rule, so cleanup paths can be
 /// unconditional. That is exactly the idiom App F's C example relies on.
 ///
-/// **`E_CANCELLED` is unreachable**, though App L C.6.3 lists it — see
-/// this module's own doc comment for why (no cancel epoch here, no poll
-/// points in `xenon-core`). No `xn_render_png` call can be interrupted;
-/// it runs to completion.
+/// **`E_CANCELLED` is unreachable**, though App L C.6.3 lists it — not for
+/// lack of a cancel epoch any more ([`xn_cancel`] bumps a real one against
+/// this same handle), but because `Engine::render_png` itself has no poll
+/// point to observe it. See this module's own doc comment for the full
+/// account. No `xn_render_png` call can be interrupted; it runs to
+/// completion.
 ///
 /// # Safety
 ///
@@ -659,8 +893,11 @@ pub unsafe extern "C" fn xn_render_png(
 /// C.6.4). A deck full of defects returns `XN_OK` with the defects *in the
 /// report*; the only failure this call has of its own is a malformed
 /// `opts_json` envelope. C.6.4 also lists `E_RESOURCE` and `E_CANCELLED`;
-/// neither is reachable — see this module's doc comment for the
-/// cancellation half, and `Engine::verify`'s for the resource half.
+/// neither is reachable — `E_CANCELLED` for the same reason
+/// [`xn_render_png`]'s own doc comment now gives (a real epoch exists and
+/// [`xn_cancel`] bumps it, but `Engine::verify` has no poll point of its
+/// own to observe the bump), and `E_RESOURCE` for the reason
+/// `Engine::verify`'s own doc comment gives.
 ///
 /// **Overwrite semantics** are [`xn_model_view`]'s, verbatim and for the
 /// same reasons: `*out_json` is zeroed before any work and filled only on
@@ -713,6 +950,101 @@ pub unsafe extern "C" fn xn_verify(
     };
     // SAFETY: same justification as the zeroing write above.
     unsafe { out_json.write(buf::alloc(report)) };
+    XN_OK
+}
+
+/// App L C.7/C.3:
+/// ```c
+/// int32_t xn_take_last_error(XnHandle h_or_0, XnBuf* out_json);
+/// ```
+///
+/// App L C.1's structured-error retrieval surface, finally consumed by a
+/// real caller: every function above builds a full API-REQ-27 record
+/// (`error_version`, `code`, `name`, `stage`, `message`, `details` —
+/// [`XnError::record`]) on failure, and until this symbol existed nothing
+/// outside `xenon-core`'s own tests ever read it back — `xenon_core::
+/// error`'s module doc comment names the exact grep
+/// (`grep -rn "XnError" crates/xenon-cli/src/`) and its empty result; the
+/// same is true of every crate above `xenon-core` before this run, checked
+/// again for this symbol's own sake: `grep -rn "\.record()" crates/
+/// --include=*.rs | grep -v error.rs` returns matches only inside
+/// `xenon-core`'s own `src/`/`tests/` files, none in `xenon-ffi`.
+///
+/// **"take" means drained, not peeked** (App L C.6.8: "drains"). A second
+/// call with no intervening failure returns `XN_OK` with an empty (`len ==
+/// 0`) buffer — C.6.8's own words, "empty record (len 0) if none" — never
+/// re-reports the same record twice. [`crate::registry::take_last_error`]
+/// and [`crate::registry::take_pending_error`] both do this with
+/// `Option::take`, not a clone/peek.
+///
+/// **Storage: per-handle, never a shared global.** `h_or_0 != 0` drains
+/// that exact handle's own slot-scoped cell
+/// ([`registry::take_last_error`]) — two live handles cannot clobber each
+/// other's record because each has its own cell, not a shared one keyed by
+/// nothing. `h_or_0 == 0` drains the calling thread's own channel instead
+/// ([`registry::take_pending_error`]) — App L C.1's documented exception
+/// for "failures where no usable handle exists (`xn_open`,
+/// `E_INVALID_HANDLE`, `E_BUSY`)", i.e. exactly the failures that have no
+/// slot to have been stored in per-handle in the first place. See
+/// `registry::Slot`'s own `last_error` field doc comment for the full
+/// design rationale and for `registry`'s private `PENDING_ERROR`
+/// thread-local's complementary half.
+///
+/// **What is NOT yet stored, stated plainly rather than silently
+/// undercovered.** Only the failure paths that already build a real
+/// `XnError` populate either channel: [`xn_model_view`]/[`xn_render_png`]/
+/// [`xn_verify`]/[`xn_slide_count`]'s engine-level failures (per-handle,
+/// via [`registry::with_engine`]'s own storing of the record before
+/// collapsing it to a catalog code), and [`xn_open`]'s `open_guarded`
+/// failure plus slot-table exhaustion (thread-local, since no handle
+/// exists yet to store one against). Every raw precondition check in this
+/// module (null pointers, non-UTF-8 `const char*` arguments, `xn_open`'s
+/// blob grammar, an unresolvable handle) still returns a bare catalog
+/// `i32` without building or storing a record — `xn_take_last_error` after
+/// one of those is not wrong, just uninformative: `XN_OK` with an empty
+/// buffer, the same observable outcome as "nothing has failed yet".
+/// Populating those sites too is real future work, not silently implied by
+/// this doc comment.
+///
+/// # Safety
+///
+/// * `out_json` is non-null, well-aligned, and points to writable storage
+///   for one [`XnBuf`]. Null is detected and reported as `E_INVALID_ARG`;
+///   misaligned or dangling is undefined behavior.
+/// * `h_or_0` is either `0` (drains the calling thread's handle-less
+///   channel) or a value obtained from [`xn_open`]. An invented or stale
+///   non-zero handle is reported as `E_INVALID_HANDLE`, the same as every
+///   other handle-taking symbol in this module — see [`xn_close`] on why
+///   that is a defined outcome rather than a safety obligation on the
+///   caller.
+///
+/// On success the caller takes ownership of `*out_json` and must release it
+/// exactly once with [`crate::buf::xn_free_buf`]; an empty (`len == 0`)
+/// success is the documented "nothing pending" case, and freeing it is the
+/// header's own no-op.
+#[allow(unsafe_code)] // App L C.3: this crate is the workspace's only `unsafe`; contract above.
+#[no_mangle]
+pub unsafe extern "C" fn xn_take_last_error(h_or_0: XnHandle, out_json: *mut XnBuf) -> i32 {
+    if out_json.is_null() {
+        return XnCode::InvalidArg.as_i32();
+    }
+    // SAFETY: `out_json` is non-null by the check above and, by this
+    // function's contract, points to writable, aligned `XnBuf` storage.
+    unsafe { out_json.write(buf::empty()) };
+
+    let record = if h_or_0 == 0 {
+        registry::take_pending_error()
+    } else {
+        match registry::take_last_error(h_or_0) {
+            Ok(record) => record,
+            Err(code) => return code,
+        }
+    };
+
+    if let Some(record) = record {
+        // SAFETY: same justification as the zeroing write above.
+        unsafe { out_json.write(buf::alloc(record.into_bytes())) };
+    }
     XN_OK
 }
 
