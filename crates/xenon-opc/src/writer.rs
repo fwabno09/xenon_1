@@ -66,6 +66,11 @@ pub enum WriteError {
     Requires64 {
         detail: &'static str,
     },
+    /// [`reserialize_unedited_cancellable`]'s `poll` callback returned
+    /// `false`. Carries no epoch numbers — see that function's own doc
+    /// comment for why this crate cannot know them and how a caller
+    /// recovers the real structured record instead of this generic marker.
+    Cancelled,
 }
 
 impl From<ContainerError> for WriteError {
@@ -83,6 +88,7 @@ impl core::fmt::Display for WriteError {
             WriteError::Requires64 { detail } => {
                 write!(f, "ZIP64 required but not supported: {detail}")
             }
+            WriteError::Cancelled => write!(f, "cancelled: poll callback returned false"),
         }
     }
 }
@@ -253,13 +259,49 @@ pub fn write_zip(members: &[RawMember]) -> Result<Vec<u8>, WriteError> {
 /// recompressed — and reassembled with `write_zip`. This is the "no parts
 /// are dirty" case of IO-A7's plan (every slot takes the `Emit::Raw` arm);
 /// dirty-part rewriting is model-level future work, not this skeleton.
+///
+/// A thin, infallible-w.r.t.-cancellation wrapper over
+/// [`reserialize_unedited_cancellable`] with a poll callback that always
+/// says "keep going" — the same `plain`/`_cancellable` split
+/// `xenon_core::render::render_all_slides` already established over
+/// `render_all_slides_cancellable` one crate up.
 pub fn reserialize_unedited(
     file: &[u8],
     entries: &[MemberEntry],
     limits: &OpcLimits,
 ) -> Result<Vec<u8>, WriteError> {
+    reserialize_unedited_cancellable(file, entries, limits, &mut || true)
+}
+
+/// [`reserialize_unedited`]'s cancellable form: identical member-by-member
+/// behavior, plus a poll point checked once per entry, before that entry's
+/// raw bytes are read off `file` — the same "before the unit of work
+/// starts" placement `xenon_core::render::render_all_slides_cancellable`
+/// uses for its own per-slide poll one crate up.
+///
+/// `poll` returns `true` to keep going and `false` to stop; on `false` this
+/// function returns [`WriteError::Cancelled`] without reading or writing
+/// anything further. The `bool` contract (rather than threading
+/// `xenon_core::cancel::CancelToken` through directly) is deliberate:
+/// `xenon-opc` sits below `xenon-core` in ARCH-REQ-1's layer ordering and
+/// must not depend on it, so this crate knows nothing about epochs, only
+/// "should I continue". [`WriteError::Cancelled`] therefore carries no
+/// epoch numbers of its own — a caller that wants the real structured
+/// `E_CANCELLED` record (API-REQ-27's `details: {start_epoch,
+/// observed_epoch}`) captures it from inside its own `poll` closure before
+/// returning `false`, exactly as `xenon_core::engine::Engine::serialize`
+/// does.
+pub fn reserialize_unedited_cancellable(
+    file: &[u8],
+    entries: &[MemberEntry],
+    limits: &OpcLimits,
+    poll: &mut dyn FnMut() -> bool,
+) -> Result<Vec<u8>, WriteError> {
     let mut members = Vec::with_capacity(entries.len());
     for entry in entries {
+        if !poll() {
+            return Err(WriteError::Cancelled);
+        }
         let raw = read_member_raw_bytes(file, entry, limits)?;
         members.push(RawMember {
             name: entry.name_raw.clone(),

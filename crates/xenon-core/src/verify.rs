@@ -115,6 +115,7 @@ use xenon_verify::reading_order::{detect_reading_order, ReadingOrderShape};
 use xenon_verify::report::{DeterminismEnvelope, DocumentInfo, OracleSection, Oracles, Report};
 use xenon_xml::guard::XmlLimits;
 
+use crate::cancel::CancelToken;
 use crate::error::{map_package_error, XnError};
 use crate::presentation::{slide_order, slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU};
 use crate::render::slide_part_names;
@@ -527,8 +528,40 @@ pub fn verify_document(pptx_bytes: &[u8]) -> Result<Report, XnError> {
 /// ([`slide_order`], [`slide_size_emu`]) -- App. L C.1's own resource-limit
 /// rule is that limits are engine-wide and "fixed at `open`", so the
 /// caller that opened the package is the one that knows them.
+///
+/// A thin, infallible wrapper over [`verify_package_cancellable`] with
+/// [`CancelToken::never`] -- the same `plain`/`_cancellable` split already
+/// established by [`crate::render::render_all_slides`] over
+/// [`crate::render::render_all_slides_cancellable`].
 #[must_use]
 pub fn verify_package(package: &Package, xml_limits: &XmlLimits) -> Report {
+    match verify_package_cancellable(package, xml_limits, &CancelToken::never()) {
+        Ok(report) => report,
+        Err(_) => unreachable!(
+            "CancelToken::never() can never observe a cancel: its epoch counter is \
+             allocated fresh inside `never()` and no CancelHandle to it ever escapes \
+             (see CancelToken::never()'s own doc comment), so verify_package_cancellable's \
+             poll point can never take its Err branch here"
+        ),
+    }
+}
+
+/// [`verify_package`]'s real body, with SPEC-07 API-REQ-24's cancellation
+/// poll point wired into the per-slide loop below: `token.check(...)` is
+/// polled once per slide-typed part, before that part's own geometry
+/// resolution begins -- the same "before the unit of work starts" placement
+/// [`crate::render::render_all_slides_cancellable`] already uses for its own
+/// per-slide poll, and the same stage-naming convention (`<op>.<boundary>`).
+///
+/// # Errors
+/// The catalog's `E_CANCELLED` (code 5) when `token` observes the shared
+/// cancel epoch move before or during this call; see [`CancelToken::check`]
+/// for the exact comparison and the error record's `details` shape.
+pub fn verify_package_cancellable(
+    package: &Package,
+    xml_limits: &XmlLimits,
+    token: &CancelToken,
+) -> Result<Report, XnError> {
     let (slide_cx, slide_cy) =
         slide_size_emu(package, xml_limits).unwrap_or((DEFAULT_SLIDE_W_EMU, DEFAULT_SLIDE_H_EMU));
 
@@ -558,6 +591,10 @@ pub fn verify_package(package: &Package, xml_limits: &XmlLimits) -> Report {
     }
 
     for (idx0, name) in names.iter().enumerate() {
+        // API-REQ-24's poll point, placed before this slide's own work so a
+        // cancel observed here costs nothing more (mirrors
+        // `render_all_slides_cancellable`'s own placement and rationale).
+        token.check("verify.slide_boundary")?;
         let slide_number = u32::try_from(idx0 + 1).unwrap_or(u32::MAX);
         let Some(part) = package.part(name) else {
             skipped_detectors.push(format!("off_slide:slide{slide_number}:part_missing"));
@@ -607,7 +644,7 @@ pub fn verify_package(package: &Package, xml_limits: &XmlLimits) -> Report {
     );
     report.skipped_detectors = skipped_detectors;
     report.set_diagnostics(diagnostics);
-    report
+    Ok(report)
 }
 
 #[cfg(test)]

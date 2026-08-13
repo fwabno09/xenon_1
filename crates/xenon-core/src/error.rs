@@ -681,6 +681,20 @@ pub fn map_write_error(stage: &str, e: &WriteError) -> XnError {
             stage,
             format!("E_SERIALIZE: ZIP64 output required but not implemented: {detail}"),
         ),
+        // A generic fallback for any caller that funnels
+        // `reserialize_unedited_cancellable`'s result through this function
+        // directly. `Engine::serialize` itself does not take this arm: it
+        // intercepts `WriteError::Cancelled` before calling
+        // `map_write_error` at all, and returns the real `E_CANCELLED`
+        // record (with `start_epoch`/`observed_epoch`) that its own `poll`
+        // closure captured from `CancelToken::check` — this crate has no
+        // way to reconstruct those numbers from a bare `WriteError`, since
+        // `xenon-opc` cannot depend on `crate::cancel`'s epoch type
+        // (ARCH-REQ-1 layering; see `WriteError::Cancelled`'s own doc
+        // comment).
+        WriteError::Cancelled => {
+            XnError::new(XnCode::Cancelled, stage, "E_CANCELLED: writer poll callback returned false")
+        }
     }
 }
 

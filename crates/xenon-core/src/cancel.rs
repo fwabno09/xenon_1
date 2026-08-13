@@ -35,29 +35,40 @@
 //! handle's own counter.
 //!
 //! **Scope of this slice, stated honestly.** The two types below are
-//! real and complete; the *wiring* is deliberately narrow. Exactly one
-//! operation polls a token today — [`crate::render::
+//! real and complete; the *wiring* is deliberately narrow but wider than
+//! it first landed. Four operations poll a token today: [`crate::render::
 //! render_all_slides_cancellable`], the whole-deck render behind SPEC-11's
-//! `xenon render --all`, which polls once per slide boundary.
-//! [`crate::engine::Engine::cancel_handle`] hands out clones of the
-//! engine's own handle (created at [`crate::engine::Engine::open`]), but
-//! **no single-slide `Engine` method takes a token or polls one yet** —
-//! `render_png`, `thumbnail_png`, `verify`, `compile_timeline`,
-//! `apply_transaction`, and `serialize` all run to completion
-//! uninterruptibly, so `E_CANCELLED` is not reachable from any of them
-//! today, only from the batch-render entry point named above. The spec's
-//! finer-grained poll points ("at least once per part parsed, paragraph
-//! laid out, shape rastered") and its 50 ms inter-poll bound are **not**
-//! implemented and not measured even on the one path that does poll: a
-//! single slide's render is one uninterruptible unit here, so a deck of
-//! very heavy slides is cancellable only at slide granularity. Threading
-//! a token through `xenon-model`'s lift, `xenon-layout`'s layout, and
-//! `xenon-raster`'s backend is what finer granularity would take, and
-//! none of those crates has a cancellation parameter yet. Likewise,
-//! SPEC-07's FFI slot registry (generations,
+//! `xenon render --all` (once per slide boundary); and, on this `Engine`
+//! itself, [`crate::engine::Engine::verify`] (via [`crate::verify::
+//! verify_package_cancellable`], once per slide) and
+//! [`crate::engine::Engine::serialize`] (via `xenon_opc::writer::
+//! reserialize_unedited_cancellable`, once per still-clean member) —
+//! both of the latter two snapshot their token from
+//! [`crate::engine::Engine::cancel_handle`] at entry, the same handle the
+//! caller of `render_all_slides_cancellable` is handed explicitly.
+//! **`render_png`, `thumbnail_png`, `compile_timeline`, and
+//! `apply_transaction` still take no token and poll nothing** — they run
+//! to completion uninterruptibly, so `E_CANCELLED` is not reachable from
+//! any of them today. The spec's finer-grained poll points ("at least once
+//! per part parsed, paragraph laid out, shape rastered") and its 50 ms
+//! inter-poll bound are **not** implemented and not measured on any path
+//! that does poll: a single slide's render, a single slide's verify pass,
+//! and a single member's raw-byte copy are each one uninterruptible unit
+//! here, so a deck of very heavy slides (or one pathologically large
+//! member) is cancellable only at slide/member granularity. Threading a
+//! token through `xenon-model`'s lift, `xenon-layout`'s layout, and
+//! `xenon-raster`'s backend is what finer granularity would take, and none
+//! of those crates has a cancellation parameter yet. Likewise, SPEC-07's
+//! FFI slot registry (generations,
 //! `IDLE`/`BUSY`/`CANCEL_REQUESTED`/`POISONED`/`CLOSED`, `close`'s
 //! bounded wait) does not exist in any crate: [`CancelHandle`] is the
-//! Rust-surface half of API-REQ-24 only.
+//! Rust-surface half of API-REQ-24 only. `crates/xenon-ffi/src/registry.rs`
+//! does hold one real per-slot `CancelHandle` clone (see that module's own
+//! doc comment) and `xn_cancel` bumps the identical epoch
+//! [`crate::engine::Engine::cancel_handle`] hands out, so an `xn_verify` or
+//! `xn_serialize` call racing an `xn_cancel` on the same handle now really
+//! can come back `E_CANCELLED` end to end through the C ABI, not just from
+//! Rust.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;

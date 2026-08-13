@@ -28,9 +28,9 @@
 //!
 //! [`Engine::serialize`] joins them, but **only for the zero-edit case**:
 //! it re-emits the as-opened package verbatim through `xenon_opc::writer::
-//! reserialize_unedited` and returns a loss summary that says, in its own
-//! payload, that no loss detector was run. Neither dirty-part rewriting
-//! nor loss detection exists behind it. That is stated at length on
+//! reserialize_unedited_cancellable` and returns a loss summary that says,
+//! in its own payload, that no loss detector was run. Neither dirty-part
+//! rewriting nor loss detection exists behind it. That is stated at length on
 //! [`Engine::serialize`] itself rather than summarized away here, because
 //! "serialize exists" is exactly the kind of half-true headline this
 //! module's doc comments are supposed to prevent.
@@ -54,13 +54,21 @@
 //! `close`'s bounded wait — is still out of scope here: this `Engine` is
 //! a bare Rust value whose only interior mutability is the cancel epoch's
 //! own atomic, and the spec's own text scopes the registry to "handle
-//! validation" at the FFI boundary, not to this crate. Note the honest
-//! consequence: no `Engine` *method* polls the token yet — `render_png`,
-//! `thumbnail_png`, `verify`, `compile_timeline`, `apply_transaction`, and
-//! `serialize` all still run to completion with no poll points, so the
-//! 50 ms poll bound the spec states is not met by any of them and
-//! `E_CANCELLED` cannot be returned from anywhere in this module today.
-//! The handle this engine hands out is polled by
+//! validation" at the FFI boundary, not to this crate. **[`Engine::verify`]
+//! and [`Engine::serialize`] now poll it too** (a later run than the one
+//! that landed the handle itself): each snapshots its own token from
+//! [`Engine::cancel_handle`] at entry and checks it once per slide
+//! (`verify`, via [`crate::verify::verify_package_cancellable`]) or once
+//! per still-clean member (`serialize`, via `xenon_opc::writer::
+//! reserialize_unedited_cancellable`), so a cancel that lands mid-call now
+//! really does stop it and surface the catalog's `E_CANCELLED`. That is
+//! slide/member granularity, the same honest bound
+//! [`crate::render::render_all_slides_cancellable`] already accepts for
+//! render, not the spec's finer "per part parsed, per paragraph laid out"
+//! text. `render_png`, `thumbnail_png`, `compile_timeline`, and
+//! `apply_transaction` still run to completion with no poll points of their
+//! own; `E_CANCELLED` is not reachable from any of them. The handle this
+//! engine hands out is also polled by
 //! [`crate::render::render_all_slides_cancellable`] — the whole-deck
 //! render the caller drives over the same document bytes, not by an
 //! `Engine` method — and [`Engine::cancel_handle`]'s own doc comment
@@ -129,7 +137,7 @@ use xenon_model::package::Package;
 use xenon_model::tree::ShapeNode;
 use xenon_opc::changeset::{ChangeSet, StructureChange};
 use xenon_opc::container::{read_inventory, OpcLimits};
-use xenon_opc::writer::reserialize_unedited;
+use xenon_opc::writer::{reserialize_unedited_cancellable, WriteError};
 use xenon_xml::guard::XmlLimits;
 
 use crate::cancel::CancelHandle;
@@ -250,9 +258,10 @@ pub struct Engine {
     /// [`Engine::open`] and handed out by clone through
     /// [`Engine::cancel_handle`], so every handle a caller holds for this
     /// engine shares one counter and two engines never share one. See
-    /// [`crate::cancel`]'s module doc comment for what actually polls a
-    /// token taken from it today (only [`crate::render::
-    /// render_all_slides_cancellable`] — no method on this `Engine`).
+    /// [`crate::cancel`]'s module doc comment for the full, current list of
+    /// what polls a token taken from it — as of this run, [`Engine::verify`]
+    /// and [`Engine::serialize`] each snapshot their own at entry, in
+    /// addition to [`crate::render::render_all_slides_cancellable`].
     cancel: CancelHandle,
 }
 
@@ -676,19 +685,23 @@ impl Engine {
     ///
     /// **What actually observes it, stated plainly.** API-REQ-24 says
     /// "every poll point ... compares and returns `E_CANCELLED` on
-    /// mismatch", and none of this engine's own methods contains a poll
-    /// point yet: `render_png`, `thumbnail_png`, `verify`,
-    /// `compile_timeline`, `apply_transaction`, and `serialize` all run to
-    /// completion uninterruptibly. The operation that does poll is
-    /// [`crate::render::render_all_slides_cancellable`], the whole-deck
-    /// render behind SPEC-11's `xenon render --all`: hand it
-    /// `engine.cancel_handle().token()` and cancelling through any clone
-    /// of this handle stops that render at its next slide boundary with
-    /// `E_CANCELLED`. If a future slice gives one of the single-slide
-    /// methods above a poll point, it should take its token from this
-    /// same field rather than inventing a second counter — which is why
-    /// the epoch lives on the `Engine` now rather than being constructed
-    /// ad hoc per call site later.
+    /// mismatch". [`Engine::verify`] and [`Engine::serialize`] each
+    /// snapshot their own token from this handle at entry and poll it —
+    /// `verify` once per slide, `serialize` once per still-clean member —
+    /// so cancelling through any clone of this handle stops either call at
+    /// its next boundary with `E_CANCELLED`. `render_png`, `thumbnail_png`,
+    /// `compile_timeline`, and `apply_transaction` still run to completion
+    /// uninterruptibly; none of them contains a poll point yet. The
+    /// whole-deck render behind SPEC-11's `xenon render --all` polls
+    /// separately, through [`crate::render::render_all_slides_cancellable`]
+    /// rather than through this `Engine` at all: hand it
+    /// `engine.cancel_handle().token()` directly and cancelling through any
+    /// clone of this handle stops that render at its next slide boundary
+    /// too. If a future slice gives one of the remaining single-slide
+    /// methods above a poll point, it should take its token from this same
+    /// field rather than inventing a second counter — which is why the
+    /// epoch lives on the `Engine` now rather than being constructed ad hoc
+    /// per call site later.
     #[must_use]
     pub fn cancel_handle(&self) -> CancelHandle {
         self.cancel.clone()
@@ -939,21 +952,20 @@ impl Engine {
     ///
     /// # Errors
     /// `E_INVALID_ARG` when `opts_json` is not exactly one well-formed
-    /// JSON object. That is the only reachable error: every fatal class
-    /// verify could otherwise hit (`E_NOT_OPC`, `E_ENCRYPTED`,
-    /// `E_MALFORMED_REQUIRED`) was already discharged by [`Engine::open`]
-    /// before this `Engine` existed, and problems found *in* the document
-    /// are diagnostics rather than errors by construction (API-REQ-16,
-    /// restated by C.6.4: "content problems are never errors here").
-    /// C.6.4 also names `E_RESOURCE` and `E_CANCELLED`; neither is
-    /// reachable here. `E_RESOURCE` is not: no per-operation resource
-    /// accounting exists yet. `E_CANCELLED` is not either, but for a
-    /// narrower reason than "no cancellation epoch exists" — this `Engine`
-    /// *has* one ([`Engine::cancel_handle`]) — it is that `verify` itself
-    /// contains no poll point and does not take a token, so nothing in
-    /// this method's body ever compares against the epoch (see
-    /// [`crate::cancel`]'s module doc comment for exactly which entry
-    /// point does poll one today).
+    /// JSON object. Every fatal class verify could otherwise hit
+    /// (`E_NOT_OPC`, `E_ENCRYPTED`, `E_MALFORMED_REQUIRED`) was already
+    /// discharged by [`Engine::open`] before this `Engine` existed, and
+    /// problems found *in* the document are diagnostics rather than errors
+    /// by construction (API-REQ-16, restated by C.6.4: "content problems
+    /// are never errors here"). C.6.4 also names `E_RESOURCE` and
+    /// `E_CANCELLED`; `E_RESOURCE` is not reachable here (no per-operation
+    /// resource accounting exists yet), but `E_CANCELLED` now is —
+    /// [`crate::verify::verify_package_cancellable`]'s per-slide poll point
+    /// (`"verify.slide_boundary"`) is given this `Engine`'s own
+    /// [`Engine::cancel_handle`] token, snapshotted fresh at entry, so a
+    /// [`Engine::cancel_handle`] clone's `cancel()` observed between two
+    /// slide boundaries stops this call there and surfaces the catalog's
+    /// `E_CANCELLED` (code 5) with the real epoch pair in `details`.
     pub fn verify(&mut self, opts_json: &str) -> Result<String, XnError> {
         crate::model_view::validate_options_object(opts_json).map_err(|reason| {
             XnError::new(
@@ -963,7 +975,10 @@ impl Engine {
             )
         })?;
         let xml_limits = XmlLimits::default();
-        Ok(crate::verify::verify_package(&self.package, &xml_limits).to_json_string())
+        let token = self.cancel_handle().token();
+        let report =
+            crate::verify::verify_package_cancellable(&self.package, &xml_limits, &token)?;
+        Ok(report.to_json_string())
     }
 
     /// API-REQ-18 / App L C.2's `compile_timeline`: parse this slide's
@@ -1198,10 +1213,10 @@ impl Engine {
     ///
     /// What this actually does: re-read the retained input stream's
     /// central directory ([`read_inventory`]), then hand every member to
-    /// `xenon_opc::writer::reserialize_unedited`, which copies each one's
-    /// still-compressed bytes/name/method/CRC/declared size out of that
-    /// same stream, in the same order, and reassembles the archive under
-    /// SPEC-03's pinned ZIP writer settings. This is IO-A7's plan with
+    /// `xenon_opc::writer::reserialize_unedited_cancellable`, which copies
+    /// each one's still-compressed bytes/name/method/CRC/declared size out
+    /// of that same stream, in the same order, and reassembles the archive
+    /// under SPEC-03's pinned ZIP writer settings. This is IO-A7's plan with
     /// every slot taking the `Emit::Raw` arm — the whole "no parts are
     /// dirty" case, which on the checked-in `corpus/00_smoke` fixtures
     /// reproduces the original file **byte for byte** (proven below
@@ -1273,13 +1288,47 @@ impl Engine {
     /// Both stages report as `serialize.zip` (SPEC-19 OBS-REQ-5's stage
     /// vocabulary: `serialize.emit` / `serialize.zip` / `serialize.loss`;
     /// this method only ever reaches the middle one, since it emits
-    /// nothing and detects nothing).
+    /// nothing and detects nothing). Also `E_CANCELLED` (code 5): the
+    /// writer's per-member poll point (once per still-clean member, before
+    /// its raw bytes are read — see
+    /// `xenon_opc::writer::reserialize_unedited_cancellable`) is driven by
+    /// this `Engine`'s own [`Engine::cancel_handle`] token, snapshotted
+    /// fresh at entry; a cancel observed there stops the copy loop and this
+    /// method returns the real record (`details:
+    /// {start_epoch, observed_epoch}`) captured at the moment the poll
+    /// closure saw it, staged `serialize.zip` like every other failure
+    /// here.
     pub fn serialize(&mut self) -> Result<(Vec<u8>, String), XnError> {
         let opc_limits = OpcLimits::default();
         let inventory = read_inventory(&self.current, &opc_limits)
             .map_err(|e| map_container_error("serialize.zip", &e))?;
-        let bytes = reserialize_unedited(&self.current, &inventory.members, &opc_limits)
-            .map_err(|e| map_write_error("serialize.zip", &e))?;
+        let token = self.cancel_handle().token();
+        let mut cancel_error: Option<XnError> = None;
+        let bytes = reserialize_unedited_cancellable(
+            &self.current,
+            &inventory.members,
+            &opc_limits,
+            &mut || match token.check("serialize.zip") {
+                Ok(()) => true,
+                Err(err) => {
+                    cancel_error = Some(err);
+                    false
+                }
+            },
+        )
+        .map_err(|e| match e {
+            // The exact record the poll closure captured above, with the
+            // real epoch pair — not re-derived, so it cannot race a second
+            // cancel that lands between the poll and this line. `unwrap_or`
+            // is unreachable in practice (`Cancelled` is returned only right
+            // after the closure sets `cancel_error`) but degrades to a
+            // generic-but-correctly-coded record rather than panicking if
+            // that invariant is ever violated.
+            WriteError::Cancelled => cancel_error.take().unwrap_or_else(|| {
+                XnError::new(XnCode::Cancelled, "serialize.zip", "E_CANCELLED")
+            }),
+            other => map_write_error("serialize.zip", &other),
+        })?;
         Ok((bytes, String::from(UNEDITED_LOSS_SUMMARY)))
     }
 
