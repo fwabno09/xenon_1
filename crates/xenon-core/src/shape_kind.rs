@@ -1460,6 +1460,7 @@ mod tests {
             ph: None,
             xfrm: None,
             graphic_ref: uri.map(|u| xenon_model::tree::GraphicRef { uri: u.to_string() }),
+            table: None,
             unknown_attrs: vec![],
             unknown: UnknownBag::default(),
             at: at(),
@@ -1593,6 +1594,7 @@ mod tests {
             graphic_ref: Some(xenon_model::tree::GraphicRef {
                 uri: uri.to_string(),
             }),
+            table: None,
             unknown_attrs: vec![],
             unknown,
             at: at(),
