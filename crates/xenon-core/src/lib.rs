@@ -130,6 +130,11 @@ pub mod bundle;
 /// for the full account of what round 2 left standalone and what this
 /// wiring adds.
 pub mod container_loss;
+/// SmartArt via the PowerPoint-embedded pre-rendered `dsp:` drawing
+/// part — the third `p:graphicFrame` sub-kind carved out of the blanket
+/// unpaintable filter (after OLE placeholders and tables); see the
+/// module's own doc comment for the dsp-only disclosed scope.
+pub mod diagram;
 pub mod engine;
 pub mod error;
 pub mod fonts;
