@@ -2435,6 +2435,41 @@ fn device_quad_f32(
         .iter()
         .all(|&(x, y)| (x == min_x || x == max_x) && (y == min_y || y == max_y));
     if !axis_aligned {
+        // A rotated/skewed quad has no axis-aligned straight edge for
+        // PowerPoint to snap, and neither engine snaps it — so rounding
+        // its four corners to whole pixels independently, as `quad_f32`
+        // just did, does not merely *trim* the shape the way it trims an
+        // upright one. It **deforms** it: each corner moves up to half a
+        // pixel in its own direction, which shears the quad and changes
+        // its side lengths.
+        //
+        // Measured on `gslides_003_shape_gallery_5sl.pptx` slide 1's
+        // 45°-rotated `diamond`. That preset's vertices are the midpoints
+        // of the quad's own edges, so at 45° they land on an exactly
+        // axis-aligned square — a shape whose painted edges can be read
+        // off the export to three decimals. Its true device square is
+        // 118.779 px on a side, centred at `(724.409, 356.955)`. Rounding
+        // the quad's corners instead produced a *parallelogram* 118.50 px
+        // wide and 119.00 px tall, sheared half a pixel top to bottom:
+        // a 0.28 px size error and a 0.5 px skew, from nothing but the
+        // corner rounding. All four shapes on that slide are rotated, so
+        // all four were being deformed before anti-aliasing entered into
+        // it at all.
+        //
+        // Sub-pixel corners fix the deformation, and they are **not**
+        // sufficient on their own: placing this quad exactly still leaves
+        // it [`crate::backend::PP_AA_BIAS`] away from where PowerPoint
+        // paints it. Measured separately on the fidelity corpus, this
+        // substitution *without* the bias is a wash (`shape_gallery` s2
+        // −216 px, s1 +88 px, −164 px net) — better geometry, no better
+        // match. With the bias the two together are worth −2,088 px on
+        // the same two comparisons, because each closes most of what the
+        // other leaves behind.
+        let (bias_x, bias_y) = crate::backend::PP_AA_BIAS;
+        for (corner, &(x, y)) in out.iter_mut().zip(quad_emu.iter()) {
+            corner.0 = emu_to_px_subpixel(x, scale_fx) + bias_x;
+            corner.1 = emu_to_px_subpixel(y, scale_fx) + bias_y;
+        }
         return Some(out);
     }
     let thin = |min: i64, max: i64| {
@@ -6941,10 +6976,19 @@ mod tests {
     }
 
     /// [`device_quad_f32`]'s second scope limit: a rotated quad's corners
-    /// are not separable per axis, so a rotated shape — however thin its
-    /// own bounding box happens to be — comes back completely untouched.
+    /// are not separable per axis, so the *thin-axis* substitution never
+    /// runs on one — however thin its own bounding box happens to be.
+    ///
+    /// What a rotated quad gets instead is the whole-quad treatment:
+    /// exact sub-pixel corners plus [`crate::backend::PP_AA_BIAS`].
+    /// Whole-pixel rounding of a rotated quad's four corners does not
+    /// trim the shape, it shears it — see the branch's own comment for
+    /// the measured 0.28 px size error and 0.5 px skew on `gslides_003`
+    /// slide 1's rotated `diamond`. "Completely untouched" was never the
+    /// right answer here; it was the answer before that deformation had
+    /// been measured.
     #[test]
-    fn device_quad_f32_leaves_a_rotated_quad_completely_untouched() {
+    fn device_quad_f32_gives_a_rotated_quad_subpixel_corners_plus_the_bias() {
         let (off, ext) = ((681_038i64, 895_238i64), (9_525i64, 1_476_192i64));
         let rotated = ResolvedShape {
             id: ObjectId::from_key("rot#1"),
@@ -6956,11 +7000,35 @@ mod tests {
             flip_v: false,
         };
         let quad_px = quad_px_of(&rotated);
-        assert_eq!(
-            device_quad_f32(&quad_px, &rotated, SCALE_FX_ONE),
+        let got = device_quad_f32(&quad_px, &rotated, SCALE_FX_ONE).expect("in range");
+        let (bias_x, bias_y) = crate::backend::PP_AA_BIAS;
+        let quad_emu = crate::scene::perimeter_quad_emu(&rotated);
+        for (i, (corner, &(x, y))) in got.iter().zip(quad_emu.iter()).enumerate() {
+            let want = (
+                emu_to_px_subpixel(x, SCALE_FX_ONE) + bias_x,
+                emu_to_px_subpixel(y, SCALE_FX_ONE) + bias_y,
+            );
+            assert!(
+                (corner.0 - want.0).abs() < f32::EPSILON
+                    && (corner.1 - want.1).abs() < f32::EPSILON,
+                "corner {i} is {corner:?}, expected its exact sub-pixel \
+                 position plus PP_AA_BIAS, {want:?}"
+            );
+        }
+        assert_ne!(
+            Some(got),
             quad_f32(&quad_px),
-            "a rotated quad must come back byte-identical to the plain \
+            "the rotated branch must no longer be a no-op over the plain \
              integer conversion"
+        );
+        // Still a parallelogram: a uniform translation of an exact affine
+        // image cannot shear it, which is the entire point of the branch.
+        let (d0x, d0y) = (got[1].0 - got[0].0, got[1].1 - got[0].1);
+        let (d1x, d1y) = (got[2].0 - got[3].0, got[2].1 - got[3].1);
+        assert!(
+            (d0x - d1x).abs() < 1.0e-3 && (d0y - d1y).abs() < 1.0e-3,
+            "opposite sides must stay parallel and equal in length: \
+             ({d0x}, {d0y}) vs ({d1x}, {d1y})"
         );
     }
 

@@ -888,6 +888,56 @@ fn sk_stroke(width_px: f32, style: StrokeStyle) -> Stroke {
 /// today.
 const HAIRLINE_WIDTH_EPSILON_PX: f32 = 0.05;
 
+/// The sub-pixel displacement, in device pixels, between where this
+/// engine places an anti-aliased edge and where PowerPoint's own
+/// rasteriser places the same edge: `(+1/16, +1/8)`.
+///
+/// **This is a measurement, not a tuning knob.** PowerPoint's 1280x720
+/// PNG export of the fidelity corpus was fitted, by least squares over
+/// every partially covered pixel, with the exact analytic area coverage
+/// of an ellipse whose centre and semi-axes were free parameters. Three
+/// independent ellipses in two different fixtures — all of them
+/// *un-rotated*, so both engines agree on the whole-pixel snapped box
+/// they are inscribed in — give the offset of PowerPoint's fitted centre
+/// from that box's centre:
+///
+/// | fixture | shape | `dx` | `dy` |
+/// |---|---|---|---|
+/// | `gslides_003` s1 | circle, r = 84 | +0.068 | +0.130 |
+/// | `gslides_010` s1 | ellipse, 63 x 47.5, at x = 115 | +0.069 | +0.131 |
+/// | `gslides_010` s1 | the same ellipse, at x = 640 | +0.069 | +0.131 |
+///
+/// The two `gslides_010` ellipses are 525 px apart, and the offset does
+/// not vary between them, so this is a fixed rasteriser bias and not a
+/// scale error or a slide-origin error. Sweeping the constant against
+/// the whole 20-comparison score independently bottoms out at the same
+/// place: `dy` = 1/8 beats both 3/32 and 5/32, and `dx` = 1/16 beats
+/// 1/32 and 1/8.
+///
+/// **Why those two particular values are the ones to expect.** The same
+/// exports show PowerPoint quantising coverage to exactly 33 levels —
+/// `k/32` for `k` in `0..=32` — so it resolves each device pixel with 32
+/// samples. An 8-across-by-4-down sample grid is the arrangement whose
+/// pitch is 1/8 horizontally and 1/4 vertically, and a grid addressed by
+/// sub-cell *corner* rather than sub-cell *centre* reports every edge
+/// half a pitch late: `(+1/16, +1/8)`. That reading explains the
+/// otherwise odd 2:1 anisotropy — no translation of the geometry would
+/// produce a `dy` that is exactly twice `dx` — but it is corroboration,
+/// not the basis for the constant. The fitted displacement above is.
+///
+/// **Where it is applied, and where it deliberately is not.** Real
+/// PowerPoint snaps an *axis-aligned straight* edge to whole device
+/// pixels, which cancels this bias outright: `gslides_009` s1's
+/// `roundRect` has true device edges at `x = 52.4934 .. 304.4620`,
+/// `y = 73.4908 .. 325.4595`, and PowerPoint paints columns 52..=303 and
+/// rows 73..=324 solid with no anti-aliased edge on any of the four
+/// sides — while the *rounded corners* of that very same shape are
+/// displaced. So the bias goes on curved geometry
+/// ([`curve_aa_bias`]) and on quads that are not axis-aligned
+/// (`crate::render::device_quad_f32`, where nothing is snapped to cancel
+/// it), and never on a snapped straight edge.
+pub(crate) const PP_AA_BIAS: (f32, f32) = (1.0 / 16.0, 1.0 / 8.0);
+
 /// Device-px tolerance for "this [`QuadPath`] corner sits at the box's
 /// own axis extreme" — [`snap_hairline_quad`]'s own axis-alignment gate.
 /// Deliberately much tighter than [`HAIRLINE_WIDTH_EPSILON_PX`]: this one
@@ -1105,22 +1155,167 @@ fn quad_ellipse_transform(quad: &QuadPath) -> Transform {
     Transform::from_row(ax, ay, cx, cy, ex, ey)
 }
 
-/// The ellipse inscribed in `quad`'s true parallelogram: a unit circle
-/// (Bezier-approximated by [`PathBuilder::push_oval`]) with
-/// [`quad_ellipse_transform`] applied to its control points — exact,
-/// not an approximation, since cubic Beziers are affine-invariant (the
-/// image of a Bezier curve under an affine map is exactly the Bezier
-/// curve of the mapped control points). The control points are
-/// transformed into device space *before* filling/stroking (rather than
-/// passing the transform to `fill_path`/`stroke_path` directly), so a
-/// hairline `width_px` stroke stays a constant device-pixel width
-/// regardless of the quad's aspect ratio — the same posture
-/// [`quad_path`]'s already-device-space corners give `fill_quad`/
-/// `stroke_quad`.
+/// Vertex count of [`unit_circle_polyline`], and with it the accuracy of
+/// every ellipse and ellipse-clip this backend paints.
+///
+/// A regular inscribed `n`-gon departs from its circle by at most the
+/// sagitta `r * (1 - cos(pi / n))`. At 256 that is `r * 7.53e-5`: under
+/// **0.05 px** even for a 640 px-radius ellipse (one that spans a whole
+/// 1280 px slide), and under 0.007 px at the ~84 px radii the fidelity
+/// corpus actually uses. Both are comfortably inside tiny-skia's own
+/// 1/4-device-pixel edge quantum (see [`unit_circle_polyline`]'s note),
+/// so raising this further cannot change a single painted pixel.
+const ELLIPSE_POLYLINE_VERTS: usize = 256;
+
+/// The unit circle as an explicit closed polyline, scaled so the polygon
+/// encloses **exactly** the circle's own area (`pi`).
+///
+/// **Why an explicit polyline rather than `PathBuilder::push_oval`.**
+/// `push_oval` emits four conics of weight `sqrt(2)/2` — an exact
+/// rational-quadratic circle — but tiny-skia does not rasterise conics.
+/// It converts each to quads via `Conic::compute_quad_pow2` against a
+/// fixed **0.25 px** tolerance and then walks those quads with a
+/// coarse fixed-point forward-difference stepper. The result is a
+/// radius error that is neither small nor monotone in the radius,
+/// because the quad count jumps in powers of two. Measured directly
+/// against the analytic area, filling `push_oval` at radius `r` and
+/// solving `sqrt(area / pi) - r`:
+///
+/// | `r` | 84 | 63 | 47.5 | 42 | 21 |
+/// |---|---|---|---|---|---|
+/// | radius error (px) | +0.074 | +0.054 | +0.043 | −0.063 | −0.033 |
+///
+/// Those are up to 95% of the ~0.078-coverage step that separates a
+/// matching pixel from a differing one in the fidelity score, and they
+/// showed up as exactly that: the corpus's ellipses disagreed with
+/// PowerPoint along whole arcs. Feeding tiny-skia line segments instead
+/// bypasses both approximation stages — the same probe reports a radius
+/// error of +0.002 px or better at every one of those radii, i.e. the
+/// scan converter itself was never the problem.
+///
+/// **Why the area rescale.** An inscribed polygon is strictly inside its
+/// circle, so it under-covers by a predictable amount. Multiplying every
+/// vertex by `sqrt(pi / polygon_area)` moves the polygon to straddle the
+/// circle instead, which zeroes the systematic bias rather than merely
+/// shrinking it; at [`ELLIPSE_POLYLINE_VERTS`] the factor is
+/// `1 + 1.0e-5`, far below the vertex sagitta it corrects for.
+///
+/// **Determinism (DET-REQ-3).** The vertices come from repeated
+/// midpoint-normalisation of the four axis points, so every value is
+/// produced by IEEE-754 addition, multiplication, division and
+/// `sqrt` — all four correctly rounded and therefore bit-identical on
+/// every target. No trigonometric function is called anywhere here; a
+/// platform math library would put the whole table (and so every
+/// painted ellipse) at the mercy of libm's per-platform accuracy.
+fn unit_circle_polyline() -> [(f32, f32); ELLIPSE_POLYLINE_VERTS] {
+    let n = ELLIPSE_POLYLINE_VERTS;
+    let mut p = [(0.0f64, 0.0f64); ELLIPSE_POLYLINE_VERTS];
+    p[0] = (1.0, 0.0);
+    p[n / 4] = (0.0, 1.0);
+    p[n / 2] = (-1.0, 0.0);
+    p[3 * n / 4] = (0.0, -1.0);
+    let mut stride = n / 4;
+    while stride > 1 {
+        let half = stride / 2;
+        let mut i = 0;
+        while i < n {
+            let (ax, ay) = p[i];
+            let (bx, by) = p[(i + stride) % n];
+            let (mx, my) = (ax + bx, ay + by);
+            let len = (mx * mx + my * my).sqrt();
+            // `len` is >= sqrt(2) for every subdivision this loop
+            // performs (the two endpoints are never antipodal), so the
+            // division can neither divide by zero nor overflow.
+            p[i + half] = (mx / len, my / len);
+            i += stride;
+        }
+        stride = half;
+    }
+    // Shoelace, then the area-preserving rescale described above.
+    let mut twice_area = 0.0f64;
+    for i in 0..n {
+        let (ax, ay) = p[i];
+        let (bx, by) = p[(i + 1) % n];
+        twice_area += ax * by - bx * ay;
+    }
+    let k = (core::f64::consts::PI / (0.5 * twice_area)).sqrt();
+    let mut out = [(0.0f32, 0.0f32); ELLIPSE_POLYLINE_VERTS];
+    for (o, &(x, y)) in out.iter_mut().zip(p.iter()) {
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            *o = ((x * k) as f32, (y * k) as f32);
+        }
+    }
+    out
+}
+
+/// True when `quad`'s four device corners form an axis-aligned rectangle
+/// — the same predicate [`snap_hairline_quad`] uses, and the same one
+/// `crate::render::device_quad_f32` evaluates one layer up on the
+/// untouched integer EMU originals. A quad that passes here reached this
+/// backend with its edges already snapped to whole device pixels; one
+/// that fails arrived with true sub-pixel corners.
+fn quad_is_axis_aligned(quad: &QuadPath) -> bool {
+    let (mut lo_x, mut hi_x) = (f32::INFINITY, f32::NEG_INFINITY);
+    let (mut lo_y, mut hi_y) = (f32::INFINITY, f32::NEG_INFINITY);
+    for &(x, y) in &quad.corners {
+        lo_x = lo_x.min(x);
+        hi_x = hi_x.max(x);
+        lo_y = lo_y.min(y);
+        hi_y = hi_y.max(y);
+    }
+    quad.corners
+        .iter()
+        .all(|&(x, y)| (x == lo_x || x == hi_x) && (y == lo_y || y == hi_y))
+}
+
+/// [`PP_AA_BIAS`] as it applies to *curved* geometry on an
+/// already-snapped, axis-aligned quad — `(0.0, 0.0)` on any other quad.
+///
+/// A rotated quad reaches this backend already carrying the bias in its
+/// corners (`crate::render::device_quad_f32` folds it in there, because
+/// that is also where the corners stop being whole-pixel snapped), so
+/// re-adding it here would double it. An axis-aligned quad keeps its
+/// snapped integer corners, and the bias belongs on the curve alone —
+/// which is exactly what PowerPoint does, see [`PP_AA_BIAS`].
+fn curve_aa_bias(quad: &QuadPath) -> (f32, f32) {
+    if quad_is_axis_aligned(quad) {
+        PP_AA_BIAS
+    } else {
+        (0.0, 0.0)
+    }
+}
+
+/// The ellipse inscribed in `quad`'s true parallelogram: the
+/// [`unit_circle_polyline`] mapped through [`quad_ellipse_transform`],
+/// displaced by [`curve_aa_bias`].
+///
+/// An affine map sends line segments to line segments exactly, so the
+/// mapped polyline inscribes the true (possibly rotated, possibly
+/// non-uniformly scaled) ellipse to the same relative accuracy the unit
+/// table already has — the same affine-invariance argument
+/// [`quad_polygon_path`] relies on, and the reason the table can be
+/// built once in local space rather than per ellipse in device space.
+/// The vertices are transformed into device space *before*
+/// filling/stroking (rather than passing the transform to
+/// `fill_path`/`stroke_path` directly), so a hairline `width_px` stroke
+/// stays a constant device-pixel width regardless of the quad's aspect
+/// ratio — the same posture [`quad_path`]'s already-device-space corners
+/// give `fill_quad`/`stroke_quad`.
 fn quad_ellipse_path(quad: &QuadPath) -> Option<tiny_skia::Path> {
+    let transform = quad_ellipse_transform(quad);
+    let (bx, by) = curve_aa_bias(quad);
     let mut pb = PathBuilder::new();
-    pb.push_oval(Rect::from_xywh(-1.0, -1.0, 2.0, 2.0)?);
-    pb.finish()?.transform(quad_ellipse_transform(quad))
+    for (i, &(lx, ly)) in unit_circle_polyline().iter().enumerate() {
+        let (x, y) = map_point(transform, lx, ly);
+        if i == 0 {
+            pb.move_to(x + bx, y + by);
+        } else {
+            pb.line_to(x + bx, y + by);
+        }
+    }
+    pb.close();
+    pb.finish()
 }
 
 /// A closed straight-edge polygon inscribed in `quad`'s true
@@ -1267,39 +1462,78 @@ fn quad_round_rect_path(quad: &QuadPath, adj: i32) -> Option<tiny_skia::Path> {
     // immediately, so control points reach tiny-skia already in device
     // space — the same posture `quad_ellipse_path` uses to keep a
     // hairline stroke a constant device width regardless of aspect ratio.
-    let m = |lx: f32, ly: f32| map_point(transform, lx, ly);
+    // PowerPoint snaps this shape's axis-aligned *straight* edges to the
+    // pixel grid, which cancels [`PP_AA_BIAS`] on them, but not its
+    // corner arcs — measured on `gslides_009` s1, whose four sides land
+    // on exact integer columns/rows in PowerPoint's own export while all
+    // four of its corners are displaced. So the arcs move and the sides
+    // do not, which constrains how the bias may be applied here:
+    //
+    // - `ma` — an arc's two interior control points, which lie off every
+    //   straight edge and so take the whole bias. (Every point in this
+    //   function goes through one of these three; on a rotated quad all
+    //   three collapse back to the plain `map_point` they wrap.)
+    // - `mh`/`mv` — an arc's two *endpoints*. Each is also the end of a
+    //   straight side, so it may only move *along* that side: the bias's
+    //   x component on a horizontal side (`mh`), its y component on a
+    //   vertical one (`mv`). That keeps all four sides exactly on the
+    //   snapped rectangle — moving an endpoint off its own side would
+    //   un-snap the very edge PowerPoint snaps — while still giving each
+    //   arc the same displacement in the direction it is free to take it.
+    //
+    // The component split is decided in *device* space, after the map, so
+    // a `flipH`/`flipV` quad (whose local x axis points the other way)
+    // still biases toward +x/+y rather than away from it.
+    //
+    // [`curve_aa_bias`] returns `(0, 0)` for a rotated quad, whose
+    // corners already carry the bias from `crate::render::
+    // device_quad_f32`; there, nothing is snapped and the whole shape
+    // moves together.
+    let (aox, aoy) = curve_aa_bias(quad);
+    let ma = |lx: f32, ly: f32| {
+        let (x, y) = map_point(transform, lx, ly);
+        (x + aox, y + aoy)
+    };
+    let mh = |lx: f32, ly: f32| {
+        let (x, y) = map_point(transform, lx, ly);
+        (x + aox, y)
+    };
+    let mv = |lx: f32, ly: f32| {
+        let (x, y) = map_point(transform, lx, ly);
+        (x, y + aoy)
+    };
     let (kx, ky) = (ARC_KAPPA * fx, ARC_KAPPA * fy);
     let (l, t, rr, b) = (-1.0_f32, -1.0_f32, 1.0_f32, 1.0_f32);
     let mut pb = PathBuilder::new();
-    let (p0x, p0y) = m(l + fx, t);
+    let (p0x, p0y) = mh(l + fx, t);
     pb.move_to(p0x, p0y);
     // Top edge, then the top-right corner arc (tangent `+x` leaving the
     // top edge, `+y` entering the right edge).
-    let (p1x, p1y) = m(rr - fx, t);
+    let (p1x, p1y) = mh(rr - fx, t);
     pb.line_to(p1x, p1y);
-    let (c1x, c1y) = m(rr - fx + kx, t);
-    let (c2x, c2y) = m(rr, t + fy - ky);
-    let (p2x, p2y) = m(rr, t + fy);
+    let (c1x, c1y) = ma(rr - fx + kx, t);
+    let (c2x, c2y) = ma(rr, t + fy - ky);
+    let (p2x, p2y) = mv(rr, t + fy);
     pb.cubic_to(c1x, c1y, c2x, c2y, p2x, p2y);
     // Right edge, then the bottom-right corner arc.
-    let (p3x, p3y) = m(rr, b - fy);
+    let (p3x, p3y) = mv(rr, b - fy);
     pb.line_to(p3x, p3y);
-    let (c3x, c3y) = m(rr, b - fy + ky);
-    let (c4x, c4y) = m(rr - fx + kx, b);
-    let (p4x, p4y) = m(rr - fx, b);
+    let (c3x, c3y) = ma(rr, b - fy + ky);
+    let (c4x, c4y) = ma(rr - fx + kx, b);
+    let (p4x, p4y) = mh(rr - fx, b);
     pb.cubic_to(c3x, c3y, c4x, c4y, p4x, p4y);
     // Bottom edge, then the bottom-left corner arc.
-    let (p5x, p5y) = m(l + fx, b);
+    let (p5x, p5y) = mh(l + fx, b);
     pb.line_to(p5x, p5y);
-    let (c5x, c5y) = m(l + fx - kx, b);
-    let (c6x, c6y) = m(l, b - fy + ky);
-    let (p6x, p6y) = m(l, b - fy);
+    let (c5x, c5y) = ma(l + fx - kx, b);
+    let (c6x, c6y) = ma(l, b - fy + ky);
+    let (p6x, p6y) = mv(l, b - fy);
     pb.cubic_to(c5x, c5y, c6x, c6y, p6x, p6y);
     // Left edge, then the top-left corner arc, closing back onto `p0`.
-    let (p7x, p7y) = m(l, t + fy);
+    let (p7x, p7y) = mv(l, t + fy);
     pb.line_to(p7x, p7y);
-    let (c7x, c7y) = m(l, t + fy - ky);
-    let (c8x, c8y) = m(l + fx - kx, t);
+    let (c7x, c7y) = ma(l, t + fy - ky);
+    let (c8x, c8y) = ma(l + fx - kx, t);
     pb.cubic_to(c7x, c7y, c8x, c8y, p0x, p0y);
     pb.close();
     pb.finish()
@@ -3862,4 +4096,171 @@ mod tests {
              touch pixels outside its own true outline"
         );
     }
+
+    /// [`unit_circle_polyline`] is the geometric substrate of every
+    /// ellipse this backend paints, so its two load-bearing properties
+    /// are pinned directly rather than only through rendered pixels: it
+    /// lies on the unit circle, and it encloses the circle's own area.
+    ///
+    /// The area check is the one that matters for fidelity. An inscribed
+    /// polygon under-covers, and `push_oval`'s conic-to-quad flattening
+    /// mis-covers by up to 0.074 px of radius (see
+    /// [`unit_circle_polyline`]'s own table) -- both large enough to move
+    /// pixels past the fidelity score's anti-aliasing threshold.
+    #[test]
+    fn unit_circle_polyline_lies_on_the_circle_and_encloses_its_exact_area() {
+        let p = unit_circle_polyline();
+        assert_eq!(p.len(), ELLIPSE_POLYLINE_VERTS);
+        // Every vertex is within the vertex-scaling factor of radius 1.
+        for &(x, y) in &p {
+            let r = f64::from(x).hypot(f64::from(y));
+            assert!(
+                (r - 1.0).abs() < 1.0e-4,
+                "vertex ({x}, {y}) has radius {r}, not ~1"
+            );
+        }
+        // Shoelace area == pi to well inside the sagitta this vertex
+        // count leaves behind.
+        let mut twice = 0.0f64;
+        for i in 0..p.len() {
+            let (ax, ay) = p[i];
+            let (bx, by) = p[(i + 1) % p.len()];
+            twice += f64::from(ax) * f64::from(by) - f64::from(bx) * f64::from(ay);
+        }
+        let area = 0.5 * twice;
+        assert!(
+            (area - core::f64::consts::PI).abs() < 1.0e-6,
+            "polyline area {area} must equal pi -- an inscribed polygon \
+             would under-cover, which is exactly the bias the rescale in \
+             `unit_circle_polyline` removes"
+        );
+        // The four axis points are exact seeds, so the table is
+        // symmetric under the quarter-turn that generated it.
+        let quarter = ELLIPSE_POLYLINE_VERTS / 4;
+        for i in 0..quarter {
+            let (x, y) = p[i];
+            let (rx, ry) = p[i + quarter];
+            assert!(
+                (rx + y).abs() < 1.0e-6 && (ry - x).abs() < 1.0e-6,
+                "vertex {i} and vertex {} must be a quarter turn apart",
+                i + quarter
+            );
+        }
+    }
+
+    /// The measured PowerPoint sub-pixel bias ([`PP_AA_BIAS`]) must reach
+    /// the ellipse outline of an ordinary *upright* shape -- that is where
+    /// PowerPoint's own curves sit, and it is what moved the corpus's
+    /// ellipses onto their references.
+    #[test]
+    fn upright_ellipse_outline_carries_the_measured_powerpoint_bias() {
+        let quad = QuadPath {
+            corners: [(10.0, 20.0), (110.0, 20.0), (110.0, 80.0), (10.0, 80.0)],
+        };
+        let path = quad_ellipse_path(&quad).expect("upright ellipse path");
+        let b = path.bounds();
+        let (bx, by) = PP_AA_BIAS;
+        assert!(bx > 0.0 && by > 0.0, "the bias must be a real displacement");
+        // The polyline touches the four axis extremes exactly, so its
+        // bounds are the biased ellipse box to within the vertex scale.
+        for (got, want, axis) in [
+            (b.left(), 10.0 + bx, "left"),
+            (b.right(), 110.0 + bx, "right"),
+            (b.top(), 20.0 + by, "top"),
+            (b.bottom(), 80.0 + by, "bottom"),
+        ] {
+            // The residual is [`unit_circle_polyline`]'s own
+            // area-preserving rescale — `1 + 5e-5` of the semi-axis, so
+            // 0.0025 px on this 100 px-wide quad. Deliberate, and an
+            // order of magnitude below the bias being asserted.
+            assert!(
+                (got - want).abs() < 5.0e-3,
+                "{axis} edge is {got}, expected {want} (snapped box plus \
+                 PP_AA_BIAS)"
+            );
+        }
+    }
+
+    /// ...and must **not** reach it twice on a rotated quad, whose
+    /// corners already carry the bias from
+    /// `crate::render::device_quad_f32`. Double-applying it would put
+    /// every rotated ellipse twice as far from PowerPoint as leaving it
+    /// out entirely.
+    #[test]
+    fn rotated_ellipse_outline_does_not_double_apply_the_bias() {
+        // A 45-degree quad: its corners are the four axis extremes, so
+        // it is unambiguously not axis-aligned.
+        let quad = QuadPath {
+            corners: [(50.0, 0.0), (100.0, 50.0), (50.0, 100.0), (0.0, 50.0)],
+        };
+        assert!(!quad_is_axis_aligned(&quad));
+        assert_eq!(
+            curve_aa_bias(&quad),
+            (0.0, 0.0),
+            "a rotated quad's bias belongs on its corners, not here"
+        );
+        let b = quad_ellipse_path(&quad).expect("rotated ellipse path").bounds();
+        // The inscribed ellipse of this quad is a circle of radius
+        // 50/sqrt(2) about (50, 50).
+        let r = 50.0 / 2.0f32.sqrt();
+        assert!(
+            (b.left() - (50.0 - r)).abs() < 1.0e-2 && (b.top() - (50.0 - r)).abs() < 1.0e-2,
+            "rotated ellipse bounds {b:?} must be unbiased"
+        );
+    }
+
+    /// A `roundRect`'s straight sides are axis-aligned, and PowerPoint
+    /// snaps those to the pixel grid -- so the bias may move the corner
+    /// arcs but must leave all four sides exactly where they were.
+    /// Measured on `gslides_009` s1, whose four sides land on integer
+    /// columns and rows in PowerPoint's own export while its four corners
+    /// do not.
+    #[test]
+    fn round_rect_biases_its_corner_arcs_but_never_its_straight_sides() {
+        let quad = QuadPath {
+            corners: [(20.0, 30.0), (140.0, 30.0), (140.0, 110.0), (20.0, 110.0)],
+        };
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(160, 140, Rgba8::WHITE).expect("alloc ok");
+        backend.fill_quad_round_rect(&quad, crate::scene::ROUND_RECT_DEFAULT_ADJ, Rgba8::BLACK);
+        let buf = backend.end().expect("end ok");
+        // Sampled at each side's midpoint, where the shape *is* its
+        // straight edge: fully opaque up to the snapped edge, pure white
+        // immediately past it, with no anti-aliased column between. That
+        // is exactly what PowerPoint's own export shows on all four sides
+        // of `gslides_009` slide 1's roundRect.
+        for (inside, outside, axis) in [
+            ((20u32, 70u32), (19u32, 70u32), "left"),
+            ((139, 70), (140, 70), "right"),
+            ((80, 30), (80, 29), "top"),
+            ((80, 109), (80, 110), "bottom"),
+        ] {
+            assert_eq!(
+                px(&buf, inside.0, inside.1),
+                [0, 0, 0, 255],
+                "{axis} side: the last pixel inside the snapped edge must \
+                 be fully covered"
+            );
+            assert_eq!(
+                px(&buf, outside.0, outside.1),
+                [255, 255, 255, 255],
+                "{axis} side: the first pixel outside the snapped edge \
+                 must be untouched — biasing a straight edge would leave \
+                 an anti-aliased fringe here"
+            );
+        }
+        // The arcs *did* move: control points sitting exactly one bias
+        // beyond the snapped box on each axis prove it reached them.
+        let path = quad_round_rect_path(&quad, crate::scene::ROUND_RECT_DEFAULT_ADJ)
+            .expect("round rect path");
+        let (bx, by) = PP_AA_BIAS;
+        let pts = path.points();
+        assert!(
+            pts.iter().any(|p| (p.x - (140.0 + bx)).abs() < 1.0e-4)
+                && pts.iter().any(|p| (p.y - (30.0 + by)).abs() < 1.0e-4),
+            "no control point carries PP_AA_BIAS — the corner arcs did \
+             not move at all"
+        );
+    }
+
 }
