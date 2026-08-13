@@ -8,9 +8,12 @@
 //! grammar ("`model_view` query kinds v0.1: `document`, `slide` {index},
 //! `shape` {object_id}, `text` {object_id}, `diagnostics` {filters},
 //! `fonts`, and the read-only `meta` kind ... unknown kinds return
-//! `E_QUERY` with the supported list in the error detail"), plus the one
-//! query kind [`crate::engine::Engine::model_view`] actually answers this
-//! run: `meta`. The other six kinds parse fine (this module doesn't care
+//! `E_QUERY` with the supported list in the error detail"), plus the two
+//! query kinds [`crate::engine::Engine::model_view`] actually answers as of
+//! this run: `meta` and `document` (the latter's response assembled by
+//! [`document_response_json`] in this module, from real `Package` data —
+//! see that function's own doc comment for the exact field mapping and
+//! scope line). The other five kinds parse fine (this module doesn't care
 //! what "index"/"object_id"/"filters" values, if present, actually are —
 //! it only needs the outer `"kind"` field) but `Engine::model_view` itself
 //! reports them as a *documented, not-yet-implemented* case, distinct from
@@ -67,6 +70,7 @@
 
 use crate::error::{json_string, XnCode, XnError};
 use crate::json::{parse_string, skip_container, skip_value, skip_ws};
+use xenon_model::package::Package;
 
 /// API-REQ-4/5's own six-kinds-plus-`meta` list, spec order (the spec
 /// text's own enumeration order: "`document`, `slide` ..., `shape` ...,
@@ -121,14 +125,14 @@ pub(crate) fn unknown_kind_error(kind: &str) -> XnError {
 
 /// A `"kind"` string that *is* one of [`SUPPORTED_KINDS`] per the spec
 /// text, but that this `Engine` slice does not yet answer (every kind
-/// except `"meta"`, this run). Honesty over silence: the spec's own six-
-/// kind grammar is real and the string was recognized as belonging to it —
-/// this is not the same failure as a typo'd or made-up kind string, even
-/// though the frozen v0.1 catalog has no separate code to say so (no
-/// `E_NOT_IMPLEMENTED` exists, and inventing one would violate API-REQ-25's
-/// "frozen at v0.1, additive after" — the catalog's fifteen non-`XN_OK`
-/// codes are exactly the fifteen the spec text lists, no more). The
-/// detail's `message` field is where the distinction actually lives.
+/// except `"meta"` and `"document"`, as of this run). Honesty over silence:
+/// the spec's own six-kind grammar is real and the string was recognized as
+/// belonging to it — this is not the same failure as a typo'd or made-up
+/// kind string, even though the frozen v0.1 catalog has no separate code to
+/// say so (no `E_NOT_IMPLEMENTED` exists, and inventing one would violate
+/// API-REQ-25's "frozen at v0.1, additive after" — the catalog's fifteen
+/// non-`XN_OK` codes are exactly the fifteen the spec text lists, no more).
+/// The detail's `message` field is where the distinction actually lives.
 pub(crate) fn not_yet_implemented_error(kind: &str) -> XnError {
     XnError::with_details(
         XnCode::Query,
@@ -138,6 +142,112 @@ pub(crate) fn not_yet_implemented_error(kind: &str) -> XnError {
              not yet implemented by this Engine slice"
         ),
         &supported_kinds_detail_json(),
+    )
+}
+
+// ------------------------------------------------------- "document" kind
+
+/// The `"document"` query kind's response body (App L C.6.2: "`document`
+/// (counts, sizes, part inventory summary)"), the second of API-REQ-4/5's
+/// six named kinds this `Engine` slice answers.
+///
+/// **Reading "counts, sizes, part inventory summary" against what `"meta"`
+/// already owns.** spec07.tex's own API-REQ-4/5 paragraph scopes `"meta"`
+/// as "versions, slide size" — so App L C.6.2's fuller "document" prose is
+/// read here as the *complementary* facts a document-level overview needs
+/// beyond that: `slide_count`/`part_count` (the "counts"), the deck's
+/// canvas dimensions plus the package's total part-byte footprint (the
+/// "sizes" — the same `slide_size_emu` `"meta"` reports too, since a
+/// document overview restating the canvas size alongside slide/part counts
+/// is not itself duplicated *work*: it is obtained by calling the same
+/// [`crate::engine::Engine::slide_size_emu`] accessor `"meta"` already
+/// calls, so the two responses can never disagree), and — the one piece
+/// `"meta"` has no field for at all — a real per-part inventory (the "part
+/// inventory summary").
+///
+/// **What this omits, and why (no fabricated placeholder fields):**
+/// - **`role`** (SPEC-03's "a part's role comes from the relationship(s)
+///   targeting it"): [`xenon_model::package::Package`]'s own `role_of`
+///   classifier is a private helper of that module, not exposed to
+///   `xenon-core` today. Adding a `role` column would mean widening
+///   `xenon-model`'s public surface for this one query kind, which this
+///   slice does not do — the field is left out rather than answered with a
+///   guess.
+/// - **Quarantined members** ([`xenon_model::package::Package::
+///   quarantined`] — non-UTF-8 names, `..`/absolute-path/backslash entries
+///   SEC-REQ-3 refuses to name as parts at all): excluded from both
+///   `part_count` and `parts`. They were never given a part name or a
+///   content-type resolution in the first place (`QuarantinedMember` has
+///   neither), so folding them into "the part inventory" here would need
+///   inventing a name/content-type for something the package layer
+///   deliberately never named.
+/// - **Original (compressed) ZIP member size**: `Part` retains only the
+///   *decompressed* bytes (IO-REQ-6's serialization authority); the
+///   on-disk compressed length is not part of `Package`'s retained state
+///   anywhere in this workspace, so `parts[].bytes` reports the
+///   decompressed length only, named plainly rather than left ambiguous.
+/// - **A single document-level "theme reference"**: OOXML themes are
+///   authored per slide master (`p:sldMaster` → `a:theme` via its own
+///   rels), not once for the whole document; a deck with more than one
+///   master can legitimately reference more than one theme part. Picking
+///   "the first master's theme" and calling it *the* document theme would
+///   misrepresent that multi-master case rather than merely omit a fact,
+///   so no `theme` field is included.
+///
+/// Field order and shape are pinned exactly by this module's and
+/// `crate::engine`'s own tests — the same posture
+/// [`crate::engine::Engine::model_view`]'s `"meta"` handler already
+/// documents (no JSON library in this workspace guarantees a stable key
+/// order, so the guarantee has to be a test).
+pub(crate) fn document_response_json(
+    package: &Package,
+    slide_count: u32,
+    slide_size_emu: (i64, i64),
+) -> String {
+    let (cx, cy) = slide_size_emu;
+    let parts = package.parts();
+    let part_count = parts.len();
+    let mut total_part_bytes: u64 = 0;
+    let mut parts_json = String::with_capacity(parts.len() * 32);
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            parts_json.push(',');
+        }
+        let byte_len = part.bytes().len();
+        total_part_bytes += u64::try_from(byte_len).unwrap_or(u64::MAX);
+        let content_type = package
+            .content_types()
+            .content_type_of(part.name())
+            .content_type();
+        parts_json.push_str(&part_inventory_entry_json(
+            part.name(),
+            content_type,
+            byte_len,
+        ));
+    }
+    format!(
+        "{{\"modelview_version\":\"0.1\",\"kind\":\"document\",\"slide_count\":{slide_count},\
+         \"part_count\":{part_count},\"slide_size_emu\":{{\"cx\":{cx},\"cy\":{cy}}},\
+         \"total_part_bytes\":{total_part_bytes},\"parts\":[{parts_json}]}}"
+    )
+}
+
+/// One entry of the `"document"` query kind's part inventory summary:
+/// `{"name":...,"content_type":...,"bytes":...}` — `name` and
+/// `content_type` JSON-escaped via the same [`json_string`] escaper every
+/// other JSON-emitting site in this crate uses (a part name is caller/
+/// author-controlled bytes off a real ZIP archive, not a value this crate
+/// invented, so it gets the same escaping discipline as any other untrusted
+/// string reaching a JSON response). `content_type` is JSON `null` for
+/// [`xenon_model::content_types::CtResolution::Unknown`] (IO-A8: no
+/// Override and no matching Default row) — the part is still listed
+/// (SPEC-03's own "wild-deck fidelity beats tidiness" posture for
+/// unrecognized/junk parts), just without a type to report.
+fn part_inventory_entry_json(name: &str, content_type: Option<&str>, bytes: usize) -> String {
+    let content_type_json = content_type.map_or_else(|| "null".to_string(), json_string);
+    format!(
+        "{{\"name\":{},\"content_type\":{content_type_json},\"bytes\":{bytes}}}",
+        json_string(name)
     )
 }
 

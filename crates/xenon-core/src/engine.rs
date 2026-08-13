@@ -4,10 +4,11 @@
 //! [`Engine::open`], [`Engine::slide_count`], [`Engine::slide_size_emu`],
 //! [`Engine::render_png`], [`Engine::thumbnail_png`], [`Engine::verify`],
 //! [`Engine::model_view`], and [`Engine::compile_timeline`] exist so far.
-//! `model_view` only answers the `"meta"` query kind for now (API-REQ-4/5's
-//! other five named kinds parse but return a documented "recognized, not
-//! yet implemented" `E_QUERY`; see `crate::model_view`'s own module doc
-//! comment). `verify` runs the real detector set `crate::verify` ships —
+//! `model_view` answers the `"meta"` and `"document"` query kinds so far
+//! (API-REQ-4/5's other five named kinds parse but return a documented
+//! "recognized, not yet implemented" `E_QUERY`; see `crate::model_view`'s
+//! own module doc comment). `verify` runs the real detector set
+//! `crate::verify` ships —
 //! one of SPEC-06's nine diagnostic classes, with all three oracles
 //! `not_run`; see [`Engine::verify`]'s own doc comment for the exact scope
 //! line, including what a clean report from it does and does not entitle a
@@ -853,15 +854,19 @@ impl Engine {
             .map_err(|e| map_render_slide_error("thumbnail_png", &e))
     }
 
-    /// API-REQ-4/5's `model_view`: this run answers exactly one of the six
-    /// named query kinds, the read-only `"meta"` kind ("versions, slide
-    /// size"). `query_json`'s grammar and the other five kinds' handling
+    /// API-REQ-4/5's `model_view`: this run answers two of the seven named
+    /// query kinds — the read-only `"meta"` kind ("versions, slide size",
+    /// spec07.tex's own wording) and `"document"` (App L C.6.2's "counts,
+    /// sizes, part inventory summary"; see
+    /// [`crate::model_view::document_response_json`]'s own doc comment for
+    /// exactly how that prose maps to real fields, and what it deliberately
+    /// omits). `query_json`'s grammar and the other five kinds' handling
     /// (parsed but reported as recognized-not-yet-implemented, vs. a truly
     /// unknown kind string) both live in [`crate::model_view`] — see that
     /// module's own doc comment for the full reasoning. `&mut self` matches
-    /// the Rust surface listing's signature exactly even though this
-    /// slice's `"meta"` handler does not itself need mutable access (no
-    /// lazy layout is triggered by a slide-count/slide-size read) — a
+    /// the Rust surface listing's signature exactly even though neither
+    /// handler in this slice needs mutable access (no lazy layout is
+    /// triggered by a slide-count/slide-size/part-inventory read) — a
     /// future kind that does trigger layout (`shape`/`text`) can land
     /// without a signature break.
     ///
@@ -873,6 +878,7 @@ impl Engine {
         let kind = crate::model_view::parse_query_kind(query_json)?;
         match kind.as_str() {
             "meta" => Ok(self.model_view_meta()),
+            "document" => Ok(self.model_view_document()),
             other if crate::model_view::SUPPORTED_KINDS.contains(&other) => {
                 Err(crate::model_view::not_yet_implemented_error(other))
             }
@@ -1123,6 +1129,28 @@ impl Engine {
         format!(
             "{{\"modelview_version\":\"0.1\",\"kind\":\"meta\",\"slide_count\":{slide_count},\
              \"slide_size_emu\":{{\"cx\":{cx},\"cy\":{cy}}}}}"
+        )
+    }
+
+    /// The `"document"` query kind's response body (App L C.6.2). Assembly
+    /// itself — the exact field set, what "counts"/"sizes"/"part inventory
+    /// summary" map to, and what is deliberately left out — lives in
+    /// [`crate::model_view::document_response_json`]'s own doc comment;
+    /// this method's job is only to hand that function the three real
+    /// inputs it needs, each obtained the same way `"meta"` already does:
+    /// `self.package` directly (the same `Package` [`Engine::slide_count`]/
+    /// [`Engine::verify`]/[`Engine::compile_timeline`] all read), and
+    /// `self.slide_count()`/`self.slide_size_emu()` — the public `Engine`
+    /// methods, never re-derived here — so a caller reading either directly
+    /// and a caller reading them out of this `"document"` payload can never
+    /// be told two different numbers (the identical non-divergence argument
+    /// [`Engine::model_view_meta`]'s own doc comment already makes for the
+    /// same pair of values).
+    fn model_view_document(&self) -> String {
+        crate::model_view::document_response_json(
+            &self.package,
+            self.slide_count(),
+            self.slide_size_emu(),
         )
     }
 
@@ -1966,6 +1994,117 @@ mod tests {
             .expect("meta query with extra fields must still succeed");
         assert!(json.starts_with(r#"{"modelview_version":"0.1","kind":"meta""#));
         assert!(json.contains("\"slide_count\":1"));
+    }
+
+    /// Cross-check property (the task's own "the two can't silently
+    /// disagree" requirement): `"document"`'s `slide_count`/
+    /// `slide_size_emu` must be exactly what a direct call through
+    /// `Engine::slide_count`/`Engine::slide_size_emu` reports, checked on
+    /// `three-slides.pptx` (`slide_count == 3`) so this is not a
+    /// coincidence of a count that happens to match on a one-slide deck.
+    #[test]
+    fn model_view_document_slide_facts_agree_with_engine_accessors() {
+        let mut engine = open_real_fixture("three-slides.pptx");
+        let slide_count = engine.slide_count();
+        let (cx, cy) = engine.slide_size_emu();
+        assert_eq!(slide_count, 3, "fixture assumption for this test");
+        let json = engine
+            .model_view(r#"{"kind":"document"}"#)
+            .expect("document query must succeed");
+        assert!(
+            json.contains(&format!("\"slide_count\":{slide_count}")),
+            "document response {json:?} must echo Engine::slide_count()'s real value"
+        );
+        assert!(
+            json.contains(&format!("\"slide_size_emu\":{{\"cx\":{cx},\"cy\":{cy}}}")),
+            "document response {json:?} must echo Engine::slide_size_emu()'s real value"
+        );
+    }
+
+    /// The part inventory summary's own internal consistency: `part_count`
+    /// equals the real length of the `parts` array, and `total_part_bytes`
+    /// equals the real sum of every entry's own `bytes` field — computed
+    /// here by re-parsing the response with this crate's own JSON scanner
+    /// (`crate::json::array_elements`/`object_fields`,
+    /// `crate::model_view::extract_top_level_raw`/`extract_top_level_integer`),
+    /// not by re-deriving the fixture's byte counts by hand, so this test
+    /// would catch a real drift between the count/total fields and the
+    /// array/per-entry values even if both were wrong the same way.
+    #[test]
+    fn model_view_document_part_inventory_is_internally_consistent() {
+        let mut engine = open_real_fixture("three-slides.pptx");
+        let json = engine
+            .model_view(r#"{"kind":"document"}"#)
+            .expect("document query must succeed");
+
+        let part_count = crate::model_view::extract_top_level_integer(&json, "part_count")
+            .expect("part_count must parse")
+            .expect("part_count must be present");
+        let total_part_bytes =
+            crate::model_view::extract_top_level_integer(&json, "total_part_bytes")
+                .expect("total_part_bytes must parse")
+                .expect("total_part_bytes must be present");
+        let parts_raw = crate::model_view::extract_top_level_raw(&json, "parts")
+            .expect("parts must parse")
+            .expect("parts must be present");
+        let elements =
+            crate::json::array_elements(&parts_raw).expect("parts must be a JSON array");
+
+        assert!(part_count > 0, "a real .pptx always has at least one part");
+        assert_eq!(elements.len() as i64, part_count);
+
+        let mut summed_bytes: i64 = 0;
+        for element in &elements {
+            let fields =
+                crate::json::object_fields(element).expect("each part entry must be an object");
+            let bytes_raw = fields
+                .iter()
+                .filter(|(k, _)| k == "bytes")
+                .next_back()
+                .map(|(_, v)| v.clone())
+                .expect("each part entry must carry a \"bytes\" field");
+            summed_bytes += bytes_raw
+                .parse::<i64>()
+                .expect("bytes must be a JSON integer");
+        }
+        assert_eq!(summed_bytes, total_part_bytes);
+    }
+
+    /// Forward-compatible envelope, mirroring `"meta"`'s own test: extra
+    /// caller fields alongside `"kind":"document"` must not change the
+    /// response at all (API-REQ-28).
+    #[test]
+    fn model_view_document_ignores_unrelated_envelope_fields() {
+        let mut engine = open_real_fixture("minimal.pptx");
+        let json = engine
+            .model_view(r#"{"kind":"document","future_option":{"nested":[1,2,3]}}"#)
+            .expect("document query with extra fields must still succeed");
+        assert!(json.starts_with(r#"{"modelview_version":"0.1","kind":"document""#));
+        assert!(json.contains("\"slide_count\":1"));
+    }
+
+    /// Real end-to-end proof of `model_view`'s `"document"` query kind
+    /// (App L C.6.2), against the real 11-member `minimal.pptx` fixture
+    /// (`corpus/00_smoke/minimal.pptx`). The exact part list, content
+    /// types, and decompressed sizes below were independently confirmed
+    /// this run against the real archive (`python -m zipfile`'s member
+    /// listing for names/sizes, `[Content_Types].xml`'s own Default/
+    /// Override rows for content types), not derived from this
+    /// implementation — the point of an exact string match here (not a
+    /// `.contains` check) is to pin field order *and* every part entry
+    /// against ground truth, the same posture `model_view_meta_reports_
+    /// exact_json_for_three_slide_fixture`'s own doc comment states for
+    /// `"meta"`.
+    #[test]
+    fn model_view_document_reports_exact_json_for_minimal_fixture() {
+        let mut engine = open_real_fixture("minimal.pptx");
+        let json = engine
+            .model_view(r#"{"kind":"document"}"#)
+            .expect("document query must succeed");
+        assert_eq!(
+            json,
+            r#"{"modelview_version":"0.1","kind":"document","slide_count":1,"part_count":11,"slide_size_emu":{"cx":12192000,"cy":6858000},"total_part_bytes":7724,"parts":[{"name":"/[Content_Types].xml","content_type":"application/xml","bytes":998},{"name":"/_rels/.rels","content_type":"application/vnd.openxmlformats-package.relationships+xml","bytes":306},{"name":"/ppt/_rels/presentation.xml.rels","content_type":"application/vnd.openxmlformats-package.relationships+xml","bytes":448},{"name":"/ppt/presentation.xml","content_type":"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml","bytes":542},{"name":"/ppt/slideLayouts/_rels/slideLayout1.xml.rels","content_type":"application/vnd.openxmlformats-package.relationships+xml","bytes":315},{"name":"/ppt/slideLayouts/slideLayout1.xml","content_type":"application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml","bytes":558},{"name":"/ppt/slideMasters/_rels/slideMaster1.xml.rels","content_type":"application/vnd.openxmlformats-package.relationships+xml","bytes":453},{"name":"/ppt/slideMasters/slideMaster1.xml","content_type":"application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml","bytes":959},{"name":"/ppt/slides/_rels/slide1.xml.rels","content_type":"application/vnd.openxmlformats-package.relationships+xml","bytes":315},{"name":"/ppt/slides/slide1.xml","content_type":"application/vnd.openxmlformats-officedocument.presentationml.slide+xml","bytes":533},{"name":"/ppt/theme/theme1.xml","content_type":"application/vnd.openxmlformats-officedocument.theme+xml","bytes":2297}]}"#
+        );
     }
 
     /// A kind string outside API-REQ-4/5's six-kind grammar entirely is
