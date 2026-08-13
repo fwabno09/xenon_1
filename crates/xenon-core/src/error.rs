@@ -16,6 +16,28 @@
 //! only ever receive an already-mapped [`XnError`] from an [`crate::
 //! engine::Engine`] method.
 //!
+//! **Newly mapped this run, code 10 `E_FONT` (`docs/Gaps.md` §10's
+//! "spec16, Appendix D" finding):** [`map_font_set_unusable`] —
+//! `crate::fonts::FontSet::resolve`'s own doc comment already named the
+//! exact trigger condition ("no activated faces at all") Appendix D's
+//! `E_FONT` row describes ("FontSet unusable (no fallback face
+//! loadable)"), but a workspace-wide grep for `XnCode::Font` before this
+//! change found it constructed nowhere outside this file's own catalog
+//! table and tests. [`crate::fonts::FontSet::unusable`] detects the
+//! trigger; this function is the other half, the actual `E_FONT` record,
+//! built to Appendix D's own worked-example shape
+//! (`appendix/appD.tex:72-75`) rather than a freehand one. No real call
+//! site invokes it yet — `FontSet::build` always includes this engine's
+//! four bundled Croscore families unconditionally, so `faces` cannot
+//! actually end up empty through `build` itself today, only through a
+//! hand-built `FontSet` (exactly what this slice's own tests use). That
+//! is the same larger, already-disclosed "FontSet not yet wired into the
+//! real open pipeline" gap `fonts.rs`'s own module doc comment names,
+//! not a new one invented here; this closes the narrower Appendix-D
+//! seam so that future integration has the right `XnError` to reach for
+//! immediately, instead of a fourth ad hoc `E_FONT` construction
+//! appearing at whatever call site lands it.
+//!
 //! **Newly mapped, the SPEC-07 `last_changeset` slice:**
 //! `xenon_model::edit::EditError`
 //! ([`map_edit_error`]) — `EditError`'s own doc comment said it
@@ -64,6 +86,7 @@ use xenon_opc::package_loss::DetectPackageLossesError;
 use xenon_opc::writer::WriteError;
 use xenon_raster::raster::RasterError;
 
+use crate::fonts::FontSetUnusable;
 use crate::render::RenderSlideError;
 
 /// The frozen v0.1 error catalog (API-REQ-25, spec07.tex §"Error model").
@@ -353,6 +376,18 @@ impl std::error::Error for XnError {}
 /// `ContainerError::Resource` today).
 fn resource_detail(limit: &str) -> String {
     format!("{{\"limit\":{}}}", json_string(limit))
+}
+
+/// `{"attempted":<n>,"last_error":"<msg>"}` — Appendix D's own closed
+/// `E_FONT` details vocabulary (`appendix/appD.tex`'s "Details-object
+/// key reference" table: `attempted` (r), `last_error` (r)), matching
+/// its own worked example's key set exactly (`appendix/appD.tex:75`:
+/// `{"attempted":3,"last_error":"truncated head table"}`).
+fn font_unusable_detail(attempted: usize, last_error: &str) -> String {
+    format!(
+        "{{\"attempted\":{attempted},\"last_error\":{}}}",
+        json_string(last_error)
+    )
 }
 
 /// The `ContainerError` -> `XnError` mapping (SPEC-07 Appendix D
@@ -647,6 +682,35 @@ pub fn map_write_error(stage: &str, e: &WriteError) -> XnError {
             format!("E_SERIALIZE: ZIP64 output required but not implemented: {detail}"),
         ),
     }
+}
+
+/// [`crate::fonts::FontSetUnusable`] -> `XnError` (SPEC-07 Appendix D
+/// registry, code 10 `E_FONT`) — see this module's own doc comment for
+/// why this conversion did not exist before this run.
+///
+/// Unlike every `map_*` function above, `stage`/`message` are not
+/// call-site-supplied: Appendix D's own "Per-code error-record examples
+/// (v1.9)" worked example (`appendix/appD.tex:72-75`) pins both as fixed
+/// literals (`"open.fontset"`, `"no fallback face loadable"`), and the
+/// appendix's own "Error-message style guide" section calls the
+/// catalog's message strings goldens. Every other `map_*` function above
+/// takes `stage` as a parameter because the same rich error variant can
+/// be reached from more than one real call site over time; `E_FONT`'s
+/// trigger *is* FontSet construction, which the SPEC-19 stage tree
+/// places at exactly one point (`"open.fontset"`,
+/// `crate::obs::STAGE_VOCABULARY`'s own entry for it), so reproducing
+/// the worked example's strings verbatim here — rather than threading
+/// them through as parameters a future caller could accidentally
+/// respell — is what keeps this call site from drifting off Appendix
+/// D's own golden.
+#[must_use]
+pub fn map_font_set_unusable(e: &FontSetUnusable) -> XnError {
+    XnError::with_details(
+        XnCode::Font,
+        "open.fontset",
+        "no fallback face loadable",
+        &font_unusable_detail(e.attempted, &e.last_error),
+    )
 }
 
 #[cfg(test)]
@@ -1049,5 +1113,47 @@ mod tests {
         let e = map_write_error("serialize.zip", &WriteError::TooManyMembers);
         assert_eq!(e.stage(), "serialize.zip");
         assert!(e.record().contains(r#""stage":"serialize.zip""#));
+    }
+
+    /// [`map_font_set_unusable`]'s record must match Appendix D's own
+    /// "Per-code error-record examples (v1.9)" `E_FONT` worked example
+    /// (`appendix/appD.tex:72-75`) field for field: code 10, name
+    /// `E_FONT`, the fixed `"open.fontset"` stage, the fixed "no fallback
+    /// face loadable" message, and a `details` object carrying exactly
+    /// `attempted`/`last_error` — an exact string match (not
+    /// `.contains`), so field order, the fixed stage/message strings, and
+    /// the details shape are all pinned at once, the same discipline
+    /// `record_has_the_exact_api_req_27_field_order_and_shape` above
+    /// applies to `E_RANGE`.
+    #[test]
+    fn map_font_set_unusable_matches_appendix_d_e_font_worked_example_shape() {
+        let unusable = FontSetUnusable {
+            attempted: 3,
+            last_error: "truncated head table".to_string(),
+        };
+        let e = map_font_set_unusable(&unusable);
+        assert_eq!(
+            e.record(),
+            r#"{"error_version":"0.1","code":10,"name":"E_FONT","stage":"open.fontset","message":"no fallback face loadable","details":{"attempted":3,"last_error":"truncated head table"}}"#
+        );
+        assert_eq!(e.code(), 10);
+        assert_eq!(e.name(), "E_FONT");
+        assert_eq!(e.stage(), "open.fontset");
+    }
+
+    /// A `last_error` string containing a double quote must not break the
+    /// `details` object's own JSON — the same escaping
+    /// [`resource_detail`]'s callers already get for free via
+    /// [`json_string`], now proven for the font detail builder too.
+    #[test]
+    fn font_unusable_detail_escapes_a_quote_in_last_error() {
+        let unusable = FontSetUnusable {
+            attempted: 1,
+            last_error: r#"face "Foo" rejected"#.to_string(),
+        };
+        let e = map_font_set_unusable(&unusable);
+        assert!(e
+            .record()
+            .contains(r#""last_error":"face \"Foo\" rejected""#));
     }
 }

@@ -803,6 +803,47 @@ pub struct FontResolution {
     pub step: FontResolutionStep,
 }
 
+/// A [`FontSet`] with zero activated faces — Appendix D's own `E_FONT`
+/// trigger (`appendix/appD.tex` catalog row 10: "FontSet unusable (no
+/// fallback face loadable)"), and precisely the condition
+/// [`FontSet::resolve`]'s own doc comment already names as its only
+/// `None`-producing case ("Returns `None` only when the FontSet has no
+/// activated faces at all"). [`FontSet::unusable`] detects it directly;
+/// `crate::error::map_font_set_unusable` converts one of these into the
+/// catalog's real `E_FONT` `XnError` record, matching Appendix D's own
+/// "Per-code error-record examples (v1.9)" worked example
+/// (`appendix/appD.tex:72-75`) field for field. Before this pair of
+/// additions, `XnCode::Font` was constructed nowhere in this workspace
+/// outside this module's own catalog table and tests — confirmed by a
+/// workspace-wide grep for `XnCode::Font` — despite the trigger
+/// condition already being named, on the record, in this exact doc
+/// comment's neighbor.
+#[derive(Debug, Clone)]
+pub struct FontSetUnusable {
+    /// How many font candidates were offered ([`FontSet::build`]'s own
+    /// `embedded`/bundled/`host` inputs combined, before gating) —
+    /// Appendix D's `attempted` details key (`appendix/appD.tex`'s
+    /// "Details-object key reference" table). Caller-supplied rather
+    /// than stored on [`FontSet`] itself, so [`FontSet::unusable`] stays
+    /// truthful for a hand-built `FontSet` in a test that never went
+    /// through [`FontSet::build`] at all.
+    pub attempted: usize,
+    /// A human-readable description of the most recent rejection this
+    /// `FontSet` recorded ([`FontSet::diagnostics`]'s last entry), or
+    /// the fixed string `"no font candidates offered"` when even
+    /// `diagnostics` is empty — Appendix D's `last_error` details key.
+    /// **Honesty note, matching this module's own doc comment's
+    /// existing disclosures**: [`FontSet::build`] does not yet parse
+    /// general candidate bytes to detect a genuine font-parse failure
+    /// (the module doc comment's own "Still open" list already names
+    /// that gap as a separate, larger slice) — today the only rejection
+    /// reason this can ever describe is
+    /// [`FontRejectReason::EmbeddingRestricted`], a real but narrower
+    /// slice of what Appendix D's own worked example (`"truncated head
+    /// table"`) envisions a fuller implementation reporting one day.
+    pub last_error: String,
+}
+
 /// The four bundled Croscore families' engine-bundled candidates, in a
 /// fixed canonical order (Carlito, Tinos, Cousine, Caladea; each family's
 /// own four weights in Regular/Bold/Italic/BoldItalic order) — the
@@ -1022,6 +1063,36 @@ impl FontSet {
                 step: FontResolutionStep::LastResort,
             })
         }
+    }
+
+    /// Appendix D's `E_FONT` trigger, checked directly against this
+    /// `FontSet`'s own activated faces: `Some` iff `self.faces` is
+    /// empty — exactly the condition [`FontSet::resolve`]'s own doc
+    /// comment names as its only `None` case, so a caller that gets
+    /// `None` back from the first `resolve()` call after building a
+    /// `FontSet` can always explain *why* by calling this instead of
+    /// re-deriving the same emptiness check a second time.
+    #[must_use]
+    pub fn unusable(&self, attempted: usize) -> Option<FontSetUnusable> {
+        if !self.faces.is_empty() {
+            return None;
+        }
+        let last_error = self.diagnostics.last().map_or_else(
+            || "no font candidates offered".to_string(),
+            |d| {
+                let reason = match d.reason {
+                    FontRejectReason::EmbeddingRestricted => "embedding restricted (fsType)",
+                };
+                format!(
+                    "{} (bold={}, italic={}) rejected: {reason}",
+                    d.family, d.bold, d.italic
+                )
+            },
+        );
+        Some(FontSetUnusable {
+            attempted,
+            last_error,
+        })
     }
 }
 
@@ -1724,5 +1795,52 @@ mod tests {
             fingerprint: String::new(),
         };
         assert_eq!(empty.resolve("Calibri", false, false), None);
+    }
+
+    #[test]
+    fn unusable_returns_none_when_the_font_set_has_activated_faces() {
+        // `default_engine_only` always includes the four bundled Croscore
+        // families (`engine_bundled_candidates`), so this is never the
+        // Appendix-D `E_FONT` condition.
+        let set = FontSet::default_engine_only();
+        assert!(set.unusable(1).is_none());
+    }
+
+    #[test]
+    fn unusable_reports_the_most_recent_rejection_and_the_attempted_count() {
+        // Hand-built FontSet (bypassing `build`), same pattern as
+        // `resolve_returns_none_for_a_font_set_with_no_activated_faces_at_all`
+        // immediately above: zero activated faces, one recorded rejection.
+        let empty = FontSet {
+            faces: vec![],
+            diagnostics: vec![FontSetDiagnostic {
+                family: "SomeRestrictedFace".to_string(),
+                bold: false,
+                italic: true,
+                reason: FontRejectReason::EmbeddingRestricted,
+            }],
+            fingerprint: String::new(),
+        };
+        let unusable = empty
+            .unusable(4)
+            .expect("a FontSet with no activated faces must report unusable");
+        assert_eq!(unusable.attempted, 4);
+        assert_eq!(
+            unusable.last_error,
+            "SomeRestrictedFace (bold=false, italic=true) rejected: embedding restricted (fsType)"
+        );
+    }
+
+    #[test]
+    fn unusable_reports_a_fixed_message_when_no_candidates_were_ever_offered() {
+        let empty = FontSet {
+            faces: vec![],
+            diagnostics: vec![],
+            fingerprint: String::new(),
+        };
+        let unusable = empty
+            .unusable(0)
+            .expect("a FontSet with no activated faces must report unusable");
+        assert_eq!(unusable.last_error, "no font candidates offered");
     }
 }
