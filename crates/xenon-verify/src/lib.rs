@@ -17,12 +17,17 @@
 //! Each detector module's own doc comment quotes its registry rule
 //! verbatim and records the spec self-contradictions it had to pick a
 //! reading for; see also [`diagnostic`]'s and [`report`]'s module doc
-//! comments for the report-shape contradictions. **Still honestly
-//! unimplemented, not silently approximated**: the remaining five
-//! classes (`overflow`, `contrast`, `font-substitution`,
-//! `unsupported-script`, `unsupported-feature`), the three oracles, hint
-//! computation beyond `move_shape`/`reorder_z`, and the tolerance
-//! registry. `overflow` in particular is blocked, not merely unstarted:
+//! comments for the report-shape contradictions. A fifth class,
+//! `unsupported-script`, is now also implemented here
+//! ([`unsupported_script`]) -- a real detector over `xenon-layout`'s own
+//! script itemizer, not a mapping pass (see that module's own doc comment
+//! for exactly what "LR-REQ-10 subset" was read to mean; the requirement
+//! itself names no concrete script list anywhere in the specs). **Still
+//! honestly unimplemented, not silently approximated**: the remaining
+//! four classes (`overflow`, `contrast`, `font-substitution`,
+//! `unsupported-feature`), the three oracles, hint computation beyond
+//! `move_shape`/`reorder_z`, and the tolerance registry. `overflow` in
+//! particular is blocked, not merely unstarted:
 //! its registry rule is "recorded overflow extent > 0 **after autofit**",
 //! and `xenon-layout`'s own crate doc comment lists autofit and vertical
 //! line stacking among the things it does not implement, so no recorded
@@ -49,3 +54,4 @@ pub mod json;
 pub mod off_slide;
 pub mod reading_order;
 pub mod report;
+pub mod unsupported_script;

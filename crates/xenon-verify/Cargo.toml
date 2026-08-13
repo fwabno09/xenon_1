@@ -18,6 +18,14 @@ xenon-layout = { path = "../xenon-layout" }
 # dependency" posture, not a new intake -- DX-REQ-19's diagnostic_id is
 # defined as a 128-bit truncated SHA-256, the same primitive.
 sha2 = { workspace = true }
+# Already pinned (intake 005, docs/decisions/dep-intake-005-unicode-script.md)
+# and already reused directly by xenon-layout's own itemize::itemize_by_script
+# (which this crate's unsupported_script detector calls); the same
+# "reuse an already-approved pinned dependency" posture as sha2 above, not a
+# new intake. Needed as a direct dependency (not just transitively, via
+# xenon-layout) because unsupported_script.rs names `unicode_script::Script`
+# itself (LR-REQ-10's supported-subset match).
+unicode-script = { workspace = true }
 
 [lints]
 workspace = true

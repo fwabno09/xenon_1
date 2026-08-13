@@ -538,6 +538,7 @@ name = "xenon-verify"
 version = "0.1.0"
 dependencies = [
  "sha2",
+ "unicode-script",
  "xenon-layout",
 ]
 
