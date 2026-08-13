@@ -13,11 +13,13 @@
 
 use xenon_model::edit::{
     delete_paragraph_and_reserialize, delete_run_and_reserialize, delete_shape_and_reserialize,
+    insert_paragraph_and_reserialize, insert_run_and_reserialize,
     set_paragraph_alignment_and_reserialize, set_paragraph_bullet_and_reserialize,
     set_run_color_and_reserialize, set_run_style_and_reserialize, set_run_text_and_reserialize,
     set_shape_fill_and_reserialize, set_shape_line_and_reserialize,
-    set_shape_shadow_and_reserialize, set_shape_transform_and_reserialize, ParagraphBulletEdit,
-    RunStyleEdit, ShapeFillEdit, ShapeLineEdit, ShapeShadowEdit, ShapeTransformEdit,
+    set_shape_shadow_and_reserialize, set_shape_transform_and_reserialize,
+    set_slide_background_and_reserialize, ParagraphBulletEdit, RunStyleEdit, ShapeFillEdit,
+    ShapeLineEdit, ShapeShadowEdit, ShapeTransformEdit, SlideBackgroundEdit,
 };
 use xenon_model::loss::{detect_losses, DeltaKind, EditOpKind, EditTarget, LossDetectError};
 use xenon_model::object_id::ObjectId;
@@ -267,7 +269,7 @@ fn run_color_set_replace_is_explained() {
     let edited = set_run_color_and_reserialize(
         &original,
         SLIDE_PART,
-        target.shape_id(),
+        target.shape_id().expect("test target always names a shape"),
         0,
         0,
         (0x25, 0x95, 0xDD),
@@ -298,7 +300,7 @@ fn run_color_set_fresh_insert_is_explained() {
     let edited = set_run_color_and_reserialize(
         &original,
         SLIDE_PART,
-        target.shape_id(),
+        target.shape_id().expect("test target always names a shape"),
         0,
         0,
         (0x00, 0xAA, 0xBB),
@@ -332,7 +334,7 @@ fn run_bold_set_fresh_is_explained() {
     let edited = set_run_style_and_reserialize(
         &original,
         SLIDE_PART,
-        target.shape_id(),
+        target.shape_id().expect("test target always names a shape"),
         0,
         0,
         RunStyleEdit {
@@ -362,7 +364,7 @@ fn run_italic_set_fresh_is_explained() {
     let edited = set_run_style_and_reserialize(
         &original,
         SLIDE_PART,
-        target.shape_id(),
+        target.shape_id().expect("test target always names a shape"),
         0,
         0,
         RunStyleEdit {
@@ -392,7 +394,7 @@ fn run_underline_set_fresh_is_explained() {
     let edited = set_run_style_and_reserialize(
         &original,
         SLIDE_PART,
-        target.shape_id(),
+        target.shape_id().expect("test target always names a shape"),
         0,
         0,
         RunStyleEdit {
@@ -422,7 +424,7 @@ fn run_size_set_fresh_is_explained() {
     let edited = set_run_style_and_reserialize(
         &original,
         SLIDE_PART,
-        target.shape_id(),
+        target.shape_id().expect("test target always names a shape"),
         0,
         0,
         RunStyleEdit {
@@ -449,9 +451,15 @@ fn run_size_set_fresh_is_explained() {
 fn run_text_set_replace_is_explained() {
     let original = run_fixture_pkg();
     let target = run_target(8, 0);
-    let edited =
-        set_run_text_and_reserialize(&original, SLIDE_PART, target.shape_id(), 0, 0, "Goodbye")
-            .expect("edit must succeed");
+    let edited = set_run_text_and_reserialize(
+        &original,
+        SLIDE_PART,
+        target.shape_id().expect("test target always names a shape"),
+        0,
+        0,
+        "Goodbye",
+    )
+    .expect("edit must succeed");
 
     let summary = detect_losses(
         &original,
@@ -477,9 +485,15 @@ fn run_text_set_replace_is_explained() {
 fn run_text_set_fresh_insert_is_explained() {
     let original = run_fixture_pkg();
     let target = run_target(9, 0);
-    let edited =
-        set_run_text_and_reserialize(&original, SLIDE_PART, target.shape_id(), 0, 0, "New")
-            .expect("edit must succeed");
+    let edited = set_run_text_and_reserialize(
+        &original,
+        SLIDE_PART,
+        target.shape_id().expect("test target always names a shape"),
+        0,
+        0,
+        "New",
+    )
+    .expect("edit must succeed");
 
     let summary = detect_losses(
         &original,
@@ -514,7 +528,7 @@ fn run_text_set_with_escaped_characters_is_still_explained_as_one_text_change() 
     let edited = set_run_text_and_reserialize(
         &original,
         SLIDE_PART,
-        target.shape_id(),
+        target.shape_id().expect("test target always names a shape"),
         0,
         0,
         "Tom & Jerry <ok>",
@@ -551,7 +565,7 @@ fn combined_color_bold_italic_in_one_call_is_explained() {
     let edited = set_run_style_and_reserialize(
         &original,
         SLIDE_PART,
-        target.shape_id(),
+        target.shape_id().expect("test target always names a shape"),
         0,
         0,
         RunStyleEdit {
@@ -591,7 +605,7 @@ fn shape_offset_set_replace_is_explained() {
     let edited = set_shape_transform_and_reserialize(
         &original,
         SLIDE_PART,
-        target.shape_id(),
+        target.shape_id().expect("test target always names a shape"),
         ShapeTransformEdit {
             off: Some((500, 600)),
             ..ShapeTransformEdit::default()
@@ -619,7 +633,7 @@ fn shape_offset_set_fresh_xfrm_is_explained() {
     let edited = set_shape_transform_and_reserialize(
         &original,
         SLIDE_PART,
-        target.shape_id(),
+        target.shape_id().expect("test target always names a shape"),
         ShapeTransformEdit {
             off: Some((10, 20)),
             ..ShapeTransformEdit::default()
@@ -654,7 +668,7 @@ fn shape_extent_set_replace_is_explained() {
     let edited = set_shape_transform_and_reserialize(
         &original,
         SLIDE_PART,
-        target.shape_id(),
+        target.shape_id().expect("test target always names a shape"),
         ShapeTransformEdit {
             ext: Some((700, 800)),
             ..ShapeTransformEdit::default()
@@ -682,7 +696,7 @@ fn shape_extent_set_fresh_xfrm_is_explained() {
     let edited = set_shape_transform_and_reserialize(
         &original,
         SLIDE_PART,
-        target.shape_id(),
+        target.shape_id().expect("test target always names a shape"),
         ShapeTransformEdit {
             ext: Some((50, 60)),
             ..ShapeTransformEdit::default()
@@ -717,7 +731,7 @@ fn shape_rotation_set_replace_is_explained() {
     let edited = set_shape_transform_and_reserialize(
         &original,
         SLIDE_PART,
-        target.shape_id(),
+        target.shape_id().expect("test target always names a shape"),
         ShapeTransformEdit {
             rot_60kdeg: Some(5_400_000),
             ..ShapeTransformEdit::default()
@@ -745,7 +759,7 @@ fn shape_rotation_set_fresh_xfrm_is_explained() {
     let edited = set_shape_transform_and_reserialize(
         &original,
         SLIDE_PART,
-        target.shape_id(),
+        target.shape_id().expect("test target always names a shape"),
         ShapeTransformEdit {
             rot_60kdeg: Some(1_800_000),
             ..ShapeTransformEdit::default()
@@ -780,7 +794,7 @@ fn shape_flip_h_and_v_set_together_is_explained() {
     let edited = set_shape_transform_and_reserialize(
         &original,
         SLIDE_PART,
-        target.shape_id(),
+        target.shape_id().expect("test target always names a shape"),
         ShapeTransformEdit {
             flip_h: Some(true),
             flip_v: Some(true),
@@ -870,13 +884,19 @@ fn detects_an_unclaimed_bold_change_alongside_a_claimed_text_change_as_unexplain
     let original = run_fixture_pkg();
     let target = run_target(8, 0);
 
-    let step1 =
-        set_run_text_and_reserialize(&original, SLIDE_PART, target.shape_id(), 0, 0, "Goodbye")
-            .expect("text edit must succeed");
+    let step1 = set_run_text_and_reserialize(
+        &original,
+        SLIDE_PART,
+        target.shape_id().expect("test target always names a shape"),
+        0,
+        0,
+        "Goodbye",
+    )
+    .expect("text edit must succeed");
     let step2 = set_run_style_and_reserialize(
         &step1,
         SLIDE_PART,
-        target.shape_id(),
+        target.shape_id().expect("test target always names a shape"),
         0,
         0,
         RunStyleEdit {
@@ -929,7 +949,7 @@ fn detects_an_unclaimed_bystander_shape_transform_as_unexplained() {
     let step1 = set_shape_transform_and_reserialize(
         &original,
         SLIDE_PART,
-        target.shape_id(),
+        target.shape_id().expect("test target always names a shape"),
         ShapeTransformEdit {
             off: Some((999, 999)),
             ..ShapeTransformEdit::default()
@@ -989,7 +1009,7 @@ fn detects_an_unclaimed_offset_bundled_into_the_same_fresh_xfrm_as_a_claimed_rot
     let edited = set_shape_transform_and_reserialize(
         &original,
         SLIDE_PART,
-        target.shape_id(),
+        target.shape_id().expect("test target always names a shape"),
         ShapeTransformEdit {
             off: Some((123, 456)),
             rot_60kdeg: Some(1_800_000),
@@ -1047,7 +1067,7 @@ fn detects_an_unexpected_change_to_a_different_part_as_unexplained() {
     let edited = set_run_color_and_reserialize(
         &original,
         SLIDE_PART,
-        target.shape_id(),
+        target.shape_id().expect("test target always names a shape"),
         0,
         0,
         (0x25, 0x95, 0xDD),
@@ -1147,7 +1167,7 @@ fn shape_fill_set_fresh_solid_insert_is_explained() {
     let edited = set_shape_fill_and_reserialize(
         &original,
         SLIDE_PART,
-        target.shape_id(),
+        target.shape_id().expect("test target always names a shape"),
         ShapeFillEdit::Solid {
             rgb_hex: "FF8800".to_string(),
         },
@@ -1190,7 +1210,7 @@ fn shape_fill_set_solid_replacing_solid_is_explained() {
     let edited = set_shape_fill_and_reserialize(
         &original,
         SLIDE_PART,
-        target.shape_id(),
+        target.shape_id().expect("test target always names a shape"),
         ShapeFillEdit::Solid {
             rgb_hex: "445566".to_string(),
         },
@@ -1225,7 +1245,7 @@ fn shape_fill_set_solid_replacing_no_fill_is_explained() {
     let edited = set_shape_fill_and_reserialize(
         &original,
         SLIDE_PART,
-        target.shape_id(),
+        target.shape_id().expect("test target always names a shape"),
         ShapeFillEdit::Solid {
             rgb_hex: "00FF00".to_string(),
         },
@@ -1259,7 +1279,7 @@ fn shape_fill_set_no_fill_replacing_solid_is_explained() {
     let edited = set_shape_fill_and_reserialize(
         &original,
         SLIDE_PART,
-        target.shape_id(),
+        target.shape_id().expect("test target always names a shape"),
         ShapeFillEdit::None,
     )
     .expect("edit must succeed");
@@ -1293,7 +1313,7 @@ fn shape_line_color_set_fresh_ln_is_explained() {
     let edited = set_shape_line_and_reserialize(
         &original,
         SLIDE_PART,
-        target.shape_id(),
+        target.shape_id().expect("test target always names a shape"),
         ShapeLineEdit {
             rgb_hex: Some("123456".to_string()),
             width_emu: None,
@@ -1328,7 +1348,7 @@ fn shape_line_width_set_fresh_ln_is_explained() {
     let edited = set_shape_line_and_reserialize(
         &original,
         SLIDE_PART,
-        target.shape_id(),
+        target.shape_id().expect("test target always names a shape"),
         ShapeLineEdit {
             rgb_hex: None,
             width_emu: Some(19_050),
@@ -1363,7 +1383,7 @@ fn shape_line_color_and_width_replacing_an_existing_ln_is_explained() {
     let edited = set_shape_line_and_reserialize(
         &original,
         SLIDE_PART,
-        target.shape_id(),
+        target.shape_id().expect("test target always names a shape"),
         ShapeLineEdit {
             rgb_hex: Some("AABBCC".to_string()),
             width_emu: Some(25_400),
@@ -1410,7 +1430,7 @@ fn shape_shadow_set_fresh_effect_lst_is_explained() {
     let edited = set_shape_shadow_and_reserialize(
         &original,
         SLIDE_PART,
-        target.shape_id(),
+        target.shape_id().expect("test target always names a shape"),
         Some(shadow("102030", 63_500)),
     )
     .expect("edit must succeed");
@@ -1451,7 +1471,7 @@ fn shape_shadow_set_replacing_an_existing_shadow_is_explained() {
     let edited = set_shape_shadow_and_reserialize(
         &original,
         SLIDE_PART,
-        target.shape_id(),
+        target.shape_id().expect("test target always names a shape"),
         Some(shadow("FFEEDD", 99_000)),
     )
     .expect("edit must succeed");
@@ -1490,8 +1510,13 @@ fn shape_shadow_set_replacing_an_existing_shadow_is_explained() {
 fn shape_shadow_removal_is_explained() {
     let original = sppr_fixture_pkg();
     let target = shape_target(8);
-    let edited = set_shape_shadow_and_reserialize(&original, SLIDE_PART, target.shape_id(), None)
-        .expect("edit must succeed");
+    let edited = set_shape_shadow_and_reserialize(
+        &original,
+        SLIDE_PART,
+        target.shape_id().expect("test target always names a shape"),
+        None,
+    )
+    .expect("edit must succeed");
 
     let summary = detect_losses(
         &original,
@@ -1522,7 +1547,7 @@ fn paragraph_align_set_fresh_ppr_is_explained() {
     let edited = set_paragraph_alignment_and_reserialize(
         &original,
         SLIDE_PART,
-        target.shape_id(),
+        target.shape_id().expect("test target always names a shape"),
         0,
         Some(AlignKind::Center),
     )
@@ -1555,7 +1580,7 @@ fn paragraph_align_set_on_an_existing_ppr_is_explained() {
     let edited = set_paragraph_alignment_and_reserialize(
         &original,
         SLIDE_PART,
-        target.shape_id(),
+        target.shape_id().expect("test target always names a shape"),
         0,
         Some(AlignKind::Right),
     )
@@ -1590,9 +1615,14 @@ fn paragraph_align_set_on_an_existing_ppr_is_explained() {
 fn paragraph_align_removal_is_explained() {
     let original = sppr_fixture_pkg();
     let target = para_target(12, 0);
-    let edited =
-        set_paragraph_alignment_and_reserialize(&original, SLIDE_PART, target.shape_id(), 0, None)
-            .expect("edit must succeed");
+    let edited = set_paragraph_alignment_and_reserialize(
+        &original,
+        SLIDE_PART,
+        target.shape_id().expect("test target always names a shape"),
+        0,
+        None,
+    )
+    .expect("edit must succeed");
 
     let summary = detect_losses(
         &original,
@@ -1637,7 +1667,7 @@ fn detects_an_unclaimed_line_color_bundled_into_the_same_fresh_ln_as_a_claimed_w
     let edited = set_shape_line_and_reserialize(
         &original,
         SLIDE_PART,
-        target.shape_id(),
+        target.shape_id().expect("test target always names a shape"),
         ShapeLineEdit {
             rgb_hex: Some("C0FFEE".to_string()),
             width_emu: Some(19_050),
@@ -1683,7 +1713,7 @@ fn detects_an_unclaimed_line_width_bundled_into_the_same_fresh_ln_as_a_claimed_c
     let edited = set_shape_line_and_reserialize(
         &original,
         SLIDE_PART,
-        target.shape_id(),
+        target.shape_id().expect("test target always names a shape"),
         ShapeLineEdit {
             rgb_hex: Some("C0FFEE".to_string()),
             width_emu: Some(19_050),
@@ -1734,7 +1764,7 @@ fn detects_a_wholesale_discarded_sibling_effect_as_unexplained() {
     let edited = set_shape_shadow_and_reserialize(
         &original,
         SLIDE_PART,
-        target.shape_id(),
+        target.shape_id().expect("test target always names a shape"),
         Some(shadow("000000", 50_800)),
     )
     .expect("edit must succeed");
@@ -1781,7 +1811,7 @@ fn detects_an_unclaimed_bystander_shape_fill_as_unexplained() {
     let step1 = set_shape_fill_and_reserialize(
         &original,
         SLIDE_PART,
-        target.shape_id(),
+        target.shape_id().expect("test target always names a shape"),
         ShapeFillEdit::Solid {
             rgb_hex: "111111".to_string(),
         },
@@ -1838,7 +1868,7 @@ fn detects_an_unclaimed_second_paragraph_alignment_as_unexplained() {
     let step1 = set_paragraph_alignment_and_reserialize(
         &original,
         SLIDE_PART,
-        target.shape_id(),
+        target.shape_id().expect("test target always names a shape"),
         0,
         Some(AlignKind::Center),
     )
@@ -1846,7 +1876,7 @@ fn detects_an_unclaimed_second_paragraph_alignment_as_unexplained() {
     let step2 = set_paragraph_alignment_and_reserialize(
         &step1,
         SLIDE_PART,
-        target.shape_id(),
+        target.shape_id().expect("test target always names a shape"),
         1,
         Some(AlignKind::Right),
     )
@@ -1896,7 +1926,7 @@ fn a_shadow_edit_is_not_explained_by_fill_line_or_transform_claims() {
     let edited = set_shape_shadow_and_reserialize(
         &original,
         SLIDE_PART,
-        target.shape_id(),
+        target.shape_id().expect("test target always names a shape"),
         Some(shadow("ABCDEF", 12_700)),
     )
     .expect("edit must succeed");
@@ -1948,7 +1978,7 @@ fn paragraph_bullet_set_fresh_ppr_is_explained() {
     let edited = set_paragraph_bullet_and_reserialize(
         &original,
         SLIDE_PART,
-        target.shape_id(),
+        target.shape_id().expect("test target always names a shape"),
         0,
         ParagraphBulletEdit::Char { ch: '\u{2022}' },
     )
@@ -1989,7 +2019,7 @@ fn paragraph_bullet_set_replacing_a_different_kind_is_explained() {
     let edited = set_paragraph_bullet_and_reserialize(
         &original,
         SLIDE_PART,
-        target.shape_id(),
+        target.shape_id().expect("test target always names a shape"),
         0,
         ParagraphBulletEdit::AutoNum {
             scheme: "arabicPeriod".to_string(),
@@ -2042,8 +2072,14 @@ fn paragraph_bullet_set_replacing_a_different_kind_is_explained() {
 fn run_deleted_is_explained() {
     let original = run_fixture_pkg();
     let target = para_target(12, 0);
-    let edited = delete_run_and_reserialize(&original, SLIDE_PART, target.shape_id(), 0, 1)
-        .expect("edit must succeed");
+    let edited = delete_run_and_reserialize(
+        &original,
+        SLIDE_PART,
+        target.shape_id().expect("test target always names a shape"),
+        0,
+        1,
+    )
+    .expect("edit must succeed");
 
     let summary = detect_losses(
         &original,
@@ -2069,8 +2105,13 @@ fn run_deleted_is_explained() {
 fn paragraph_deleted_is_explained() {
     let original = sppr_fixture_pkg();
     let target = shape_target(13);
-    let edited = delete_paragraph_and_reserialize(&original, SLIDE_PART, target.shape_id(), 1)
-        .expect("edit must succeed");
+    let edited = delete_paragraph_and_reserialize(
+        &original,
+        SLIDE_PART,
+        target.shape_id().expect("test target always names a shape"),
+        1,
+    )
+    .expect("edit must succeed");
 
     let summary = detect_losses(
         &original,
@@ -2096,8 +2137,12 @@ fn paragraph_deleted_is_explained() {
 fn shape_deleted_is_explained() {
     let original = run_fixture_pkg();
     let target = shape_target(12);
-    let edited = delete_shape_and_reserialize(&original, SLIDE_PART, target.shape_id())
-        .expect("edit must succeed");
+    let edited = delete_shape_and_reserialize(
+        &original,
+        SLIDE_PART,
+        target.shape_id().expect("test target always names a shape"),
+    )
+    .expect("edit must succeed");
 
     let summary = detect_losses(
         &original,
@@ -2134,8 +2179,14 @@ fn shape_deleted_is_explained() {
 fn run_deleted_from_the_middle_of_a_same_tag_run_is_not_falsely_clean() {
     let original = run_fixture_pkg();
     let target = para_target(12, 0);
-    let edited = delete_run_and_reserialize(&original, SLIDE_PART, target.shape_id(), 0, 0)
-        .expect("edit must succeed");
+    let edited = delete_run_and_reserialize(
+        &original,
+        SLIDE_PART,
+        target.shape_id().expect("test target always names a shape"),
+        0,
+        0,
+    )
+    .expect("edit must succeed");
 
     let summary = detect_losses(
         &original,
@@ -2151,5 +2202,303 @@ fn run_deleted_from_the_middle_of_a_same_tag_run_is_not_falsely_clean() {
         "a middle-of-list run deletion must NOT be reported clean by this \
          contract -- its own doc comment states this boundary honestly: {:?}",
         summary.unexplained
+    );
+}
+
+// ------------------------------------------------------ insert-primitive tests
+//
+// EditOpKind::ParagraphInserted / EditOpKind::RunInserted / EditOpKind::
+// SlideBackgroundSet -- this round's own three additions. See each
+// variant's own doc comment in `src/loss.rs` for the full contract this
+// exercises.
+
+#[test]
+fn paragraph_inserted_trailing_is_explained() {
+    let original = sppr_fixture_pkg();
+    let target = shape_target(13); // "TwoParas": "One", "Two"
+    let edited = insert_paragraph_and_reserialize(
+        &original,
+        SLIDE_PART,
+        target.shape_id().expect("test target always names a shape"),
+        2,
+        "Three".to_string(),
+    )
+    .expect("edit must succeed");
+
+    let summary = detect_losses(
+        &original,
+        &edited,
+        SLIDE_PART,
+        Some(target),
+        &[EditOpKind::ParagraphInserted { at_index: 2 }],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(summary.unexplained.is_empty(), "{:?}", summary.unexplained);
+    assert!(
+        summary
+            .explained
+            .iter()
+            .any(|r| matches!(&r.kind, DeltaKind::ElementInserted { tag } if tag == "a:p")),
+        "expected the inserted a:p among explained rows: {:?}",
+        summary.explained
+    );
+}
+
+/// The INSERT-side mirror of
+/// `run_deleted_from_the_middle_of_a_same_tag_run_is_not_falsely_clean`:
+/// a REAL `insert_paragraph_and_reserialize` call splicing into the
+/// MIDDLE of "TwoParas" (`at_index: 1`, between "One" and "Two") shifts
+/// the survivor "Two" from `a:p#1` to `a:p#2`, which [`align_children`]'s
+/// own tag-only signature pairs against the fresh paragraph instead of
+/// recognizing a clean insertion -- [`EditOpKind::ParagraphInserted`]'s
+/// own doc comment states this boundary honestly, this proves the
+/// contract does not over-claim a position it cannot actually verify.
+#[test]
+fn paragraph_inserted_in_the_middle_is_not_falsely_clean() {
+    let original = sppr_fixture_pkg();
+    let target = shape_target(13);
+    let edited = insert_paragraph_and_reserialize(
+        &original,
+        SLIDE_PART,
+        target.shape_id().expect("test target always names a shape"),
+        1,
+        "Middle".to_string(),
+    )
+    .expect("edit must succeed");
+
+    let summary = detect_losses(
+        &original,
+        &edited,
+        SLIDE_PART,
+        Some(target),
+        &[EditOpKind::ParagraphInserted { at_index: 1 }],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(
+        !summary.unexplained.is_empty(),
+        "a middle-of-list paragraph insertion must NOT be reported clean by \
+         this contract -- its own doc comment states this boundary honestly: {:?}",
+        summary.unexplained
+    );
+}
+
+/// A REAL trailing `insert_paragraph_and_reserialize` call (`at_index: 2`)
+/// claimed against the WRONG `at_index` (`1`) -- proves this contract's
+/// own `#k`-pinned path anchoring actually discriminates on the payload
+/// value, not merely on the op's own variant tag.
+#[test]
+fn detects_a_wrong_at_index_claim_for_paragraph_inserted_as_unexplained() {
+    let original = sppr_fixture_pkg();
+    let target = shape_target(13);
+    let edited = insert_paragraph_and_reserialize(
+        &original,
+        SLIDE_PART,
+        target.shape_id().expect("test target always names a shape"),
+        2,
+        "Three".to_string(),
+    )
+    .expect("edit must succeed");
+
+    let summary = detect_losses(
+        &original,
+        &edited,
+        SLIDE_PART,
+        Some(target),
+        &[EditOpKind::ParagraphInserted { at_index: 1 }],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(
+        !summary.unexplained.is_empty(),
+        "a claimed at_index that does not match the real splice position \
+         must not explain the real delta: {:?}",
+        summary.unexplained
+    );
+}
+
+#[test]
+fn run_inserted_trailing_is_explained() {
+    let original = run_fixture_pkg();
+    let target = para_target(12, 0); // "TwoRuns": "First", "Second"
+    let edited = insert_run_and_reserialize(
+        &original,
+        SLIDE_PART,
+        target.shape_id().expect("test target always names a shape"),
+        0,
+        2,
+        "Third".to_string(),
+    )
+    .expect("edit must succeed");
+
+    let summary = detect_losses(
+        &original,
+        &edited,
+        SLIDE_PART,
+        Some(target),
+        &[EditOpKind::RunInserted { at_run_index: 2 }],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(summary.unexplained.is_empty(), "{:?}", summary.unexplained);
+    assert!(
+        summary
+            .explained
+            .iter()
+            .any(|r| matches!(&r.kind, DeltaKind::ElementInserted { tag } if tag == "a:r")),
+        "expected the inserted a:r among explained rows: {:?}",
+        summary.explained
+    );
+}
+
+/// A REAL trailing `insert_run_and_reserialize` call (`at_run_index: 2`)
+/// claimed against the WRONG `at_run_index` (`0`) -- the run-level
+/// counterpart of
+/// `detects_a_wrong_at_index_claim_for_paragraph_inserted_as_unexplained`.
+#[test]
+fn detects_a_wrong_at_run_index_claim_for_run_inserted_as_unexplained() {
+    let original = run_fixture_pkg();
+    let target = para_target(12, 0);
+    let edited = insert_run_and_reserialize(
+        &original,
+        SLIDE_PART,
+        target.shape_id().expect("test target always names a shape"),
+        0,
+        2,
+        "Third".to_string(),
+    )
+    .expect("edit must succeed");
+
+    let summary = detect_losses(
+        &original,
+        &edited,
+        SLIDE_PART,
+        Some(target),
+        &[EditOpKind::RunInserted { at_run_index: 0 }],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(
+        !summary.unexplained.is_empty(),
+        "a claimed at_run_index that does not match the real splice \
+         position must not explain the real delta: {:?}",
+        summary.unexplained
+    );
+}
+
+#[test]
+fn slide_background_set_fresh_solid_insert_is_explained() {
+    let original = run_fixture_pkg(); // no p:bg at all, every existing fixture
+    let edited = set_slide_background_and_reserialize(
+        &original,
+        SLIDE_PART,
+        SlideBackgroundEdit::Solid {
+            rgb_hex: "336699".to_string(),
+        },
+    )
+    .expect("edit must succeed");
+
+    let summary = detect_losses(
+        &original,
+        &edited,
+        SLIDE_PART,
+        Some(EditTarget::Part),
+        &[EditOpKind::SlideBackgroundSet],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(summary.unexplained.is_empty(), "{:?}", summary.unexplained);
+    assert!(
+        summary
+            .explained
+            .iter()
+            .any(|r| matches!(&r.kind, DeltaKind::ElementInserted { tag } if tag == "p:bg")),
+        "expected the inserted p:bg among explained rows: {:?}",
+        summary.explained
+    );
+}
+
+#[test]
+fn slide_background_set_none_fresh_insert_is_explained() {
+    let original = run_fixture_pkg();
+    let edited =
+        set_slide_background_and_reserialize(&original, SLIDE_PART, SlideBackgroundEdit::None)
+            .expect("edit must succeed");
+
+    let summary = detect_losses(
+        &original,
+        &edited,
+        SLIDE_PART,
+        Some(EditTarget::Part),
+        &[EditOpKind::SlideBackgroundSet],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(summary.unexplained.is_empty(), "{:?}", summary.unexplained);
+    assert!(
+        summary
+            .explained
+            .iter()
+            .any(|r| matches!(&r.kind, DeltaKind::ElementInserted { tag } if tag == "a:noFill")),
+        "expected the inserted a:noFill among explained rows: {:?}",
+        summary.explained
+    );
+}
+
+/// A slide whose `p:bg/p:bgPr` already carries `a:gradFill` -- a fill
+/// choice [`EditOpKind::SlideBackgroundSet`]'s own contract does NOT
+/// recognize as a removable tag ([`is_replaceable_fill_choice_tag`]'s own
+/// doc comment; `set_slide_background_and_reserialize` has no rejection
+/// guard for it, unlike `set_shape_fill_and_reserialize`, so it silently
+/// overwrites it). This must show up as unexplained -- the honest
+/// "deliberately NOT covered" case [`EditOpKind::SlideBackgroundSet`]'s
+/// own doc comment states, the background-level counterpart of
+/// `detects_a_wholesale_discarded_sibling_effect_as_unexplained`.
+#[test]
+fn detects_an_unsupported_pre_existing_bg_fill_removal_as_unexplained() {
+    const SLIDE_BG_GRAD_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:bg><p:bgPr><a:gradFill><a:gsLst><a:gs pos="0"><a:srgbClr val="FF0000"/></a:gs><a:gs pos="100000"><a:srgbClr val="0000FF"/></a:gs></a:gsLst></a:gradFill></p:bgPr></p:bg><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld></p:sld>"#;
+    let original = build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", SLIDE_BG_GRAD_XML),
+    ]);
+
+    let edited = set_slide_background_and_reserialize(
+        &original,
+        SLIDE_PART,
+        SlideBackgroundEdit::Solid {
+            rgb_hex: "112233".to_string(),
+        },
+    )
+    .expect("edit must succeed");
+
+    let summary = detect_losses(
+        &original,
+        &edited,
+        SLIDE_PART,
+        Some(EditTarget::Part),
+        &[EditOpKind::SlideBackgroundSet],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(
+        summary
+            .unexplained
+            .iter()
+            .any(|r| matches!(&r.kind, DeltaKind::ElementRemoved { tag } if tag == "a:gradFill")),
+        "the discarded a:gradFill must be reported unexplained, not silently \
+         absorbed: {:?}",
+        summary.unexplained
+    );
+    assert!(
+        summary
+            .explained
+            .iter()
+            .any(|r| matches!(&r.kind, DeltaKind::ElementInserted { tag } if tag == "a:solidFill")),
+        "the fresh a:solidFill must still be explained: {:?}",
+        summary.explained
     );
 }

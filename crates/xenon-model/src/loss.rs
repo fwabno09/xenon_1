@@ -48,12 +48,21 @@
 //! [`crate::edit::set_paragraph_bullet_and_reserialize`],
 //! [`crate::edit::delete_run_and_reserialize`],
 //! [`crate::edit::delete_paragraph_and_reserialize`],
-//! [`crate::edit::delete_shape_and_reserialize`]) is
+//! [`crate::edit::delete_shape_and_reserialize`],
+//! [`crate::edit::insert_paragraph_and_reserialize`] (trailing-position
+//! calls only — [`EditOpKind::ParagraphInserted`]'s own doc comment),
+//! [`crate::edit::insert_run_and_reserialize`] (trailing-position,
+//! all-`a:r`-siblings calls only — [`EditOpKind::RunInserted`]'s own doc
+//! comment), and [`crate::edit::set_slide_background_and_reserialize`]
+//! ([`EditOpKind::SlideBackgroundSet`] — this module's own accounting had
+//! left this ONE primitive completely unmentioned, neither contracted nor
+//! listed among the exclusions below, until this round; see that variant's
+//! own doc comment)) is
 //! **part-granularity clean/dirty** (CLAUDE.md's own iron rule): exactly
-//! ONE part is ever touched per call (each of the twelve ends in the same
+//! ONE part is ever touched per call (each of the fifteen ends in the same
 //! `reassemble_with_edited_part` tail — grepped, not assumed); every other
 //! part is raw-copied, byte-identical, unconditionally. `crate::edit`
-//! ships write primitives BEYOND those twelve, and two of them are
+//! ships write primitives BEYOND those fifteen, and two of them are
 //! architecturally outside this narrowing rather than merely un-contracted:
 //! `set_run_hyperlink_and_reserialize` writes the target part AND its own
 //! `_rels` part in one call (that function's own doc comment; it reaches
@@ -66,7 +75,6 @@
 //!
 //! **The remaining single-part primitives this module still does not
 //! contract** (`add_shape_and_reserialize`, `add_title_and_reserialize`,
-//! `insert_paragraph_and_reserialize`, `insert_run_and_reserialize`,
 //! `duplicate_shape_and_reserialize`, `reorder_shape_z_order_and_reserialize`,
 //! `group_shapes_and_reserialize`, `ungroup_shapes_and_reserialize`) share a
 //! DIFFERENT real obstacle from the two above, worth naming rather than
@@ -83,14 +91,49 @@
 //! after it shifts) is immune to this — [`EditOpKind::RunDeleted`]/
 //! [`EditOpKind::ParagraphDeleted`]/[`EditOpKind::ShapeDeleted`]'s own doc
 //! comments below lean on exactly that same trailing-position soundness
-//! argument for DELETION, the one structural-edit shape this module
-//! currently does contract despite the shared underlying limitation.
-//! Extending that same argument to INSERTION would need each contract to
-//! also pin down the fresh element's own exact `#k` breadcrumb index
-//! (`target_path`'s resolution scheme has no side channel for "how many
-//! same-tag siblings existed before this call", unlike a caller-supplied
-//! `paragraph_index`/`run_index` naming an EXISTING element) — real,
-//! buildable future work, not attempted by this round.
+//! argument for DELETION, one structural-edit shape this module contracts
+//! despite the shared underlying limitation.
+//!
+//! **This round extends that same trailing-position argument to
+//! INSERTION**, for the two structural-edit primitives where it applies
+//! cleanly: [`EditOpKind::ParagraphInserted`]/[`EditOpKind::RunInserted`],
+//! for [`crate::edit::insert_paragraph_and_reserialize`]/
+//! [`crate::edit::insert_run_and_reserialize`]. The missing piece the
+//! DELETE ops never needed — pinning down the fresh element's own exact
+//! `#k` breadcrumb index, since (unlike a caller-supplied
+//! `paragraph_index`/`run_index` naming an EXISTING element) `target_path`'s
+//! resolution scheme has no side channel for "how many same-tag siblings
+//! existed before this call" — is closed by giving each of those two
+//! [`EditOpKind`] variants its own `u32` payload (this enum's first
+//! non-unit variants) carrying the SAME `at_index`/`at_run_index` the real
+//! call used, so [`contract_covers`] can compute the fresh element's own
+//! `#k`-suffixed path directly rather than rediscovering it. Both remain
+//! scoped to the TRAILING-splice case only (each variant's own doc comment
+//! states its exact soundness boundary) — a caller-arbitrary MIDDLE
+//! splice position still hits the same LCS cascade every other structural
+//! op in this list does, and remains real, buildable future work, not
+//! attempted by this round. The other six primitives in this paragraph's
+//! own opening list each have a DIFFERENT further obstacle beyond mere
+//! trailing-position pinning, stated plainly rather than lumped together:
+//! `add_shape_and_reserialize`/`add_title_and_reserialize`'s own fresh
+//! shape has no PRE-EXISTING identity to anchor against at all (Part-level,
+//! relative to `p:spTree`, the same obstacle
+//! [`EditOpKind::SlideBackgroundSet`] closes for `p:bg` specifically, not
+//! yet extended to `p:spTree`); `duplicate_shape_and_reserialize`'s clone
+//! DOES have an anchor (the original's own `shape_id`) but its own content
+//! is an UNBOUNDED copy of whatever the original shape happens to carry,
+//! not a small fixed-shape output this module could enumerate the way
+//! [`crate::emit::synthesize_new_paragraph_xml`]/
+//! [`crate::emit::synthesize_new_run_xml`]'s own fixed shapes allow;
+//! `reorder_shape_z_order_and_reserialize` inserts no fresh element at all
+//! (a REPOSITION, not a CREATE) and hits [`align_children`]'s own
+//! same-tag-ambiguity problem even at the trailing extreme, since the
+//! shapes it shifts PAST are themselves unchanged content colliding with
+//! the moved shape's identity, not a genuinely fresh subtree; `group_shapes_
+//! and_reserialize`/`ungroup_shapes_and_reserialize` splice at "the position
+//! of the earliest target," never the trailing position (that function's
+//! own doc comment). All six are left for that future work rather than
+//! force-fit here.
 //!
 //! This module reads IO-A4's generic
 //! "join part sets, byte-compare common parts" steps (2-3) through that
@@ -297,16 +340,21 @@ pub enum LossDetectError {
     /// that shape (by `cNvPr@id` re-derivation against `touched_part`) in
     /// the BEFORE tree, or — for [`EditTarget::Paragraph`]/
     /// [`EditTarget::Run`] — could not find the given
-    /// `paragraph_index`(`/run_index`) within it. Target identity is
-    /// always resolved against the BEFORE bytes only (SPEC-01 identity is
-    /// stable for the engine lifetime; every op in this crate's own
-    /// current surface mutates WITHIN one existing run/shape, never
-    /// inserts/removes a sibling shape/paragraph/run ahead of it, so the
-    /// same breadcrumb path is valid on the AFTER side too — see the
-    /// module doc comment's "Path anchoring" section).
+    /// `paragraph_index`(`/run_index`) within it, or — for
+    /// [`EditTarget::Part`] — could not find `p:cSld` itself in the BEFORE
+    /// tree (`shape_id: None` in that one case; every real shape-bearing
+    /// part has one, so this is not reachable against a genuinely
+    /// shape-bearing part, but stated rather than assumed — REL-REQ-5).
+    /// Target identity is always resolved against the BEFORE bytes only
+    /// (SPEC-01 identity is stable for the engine lifetime; every op in
+    /// this crate's own current surface mutates WITHIN one existing
+    /// run/shape/part, never inserts/removes a sibling shape/paragraph/run
+    /// ahead of it, so the same breadcrumb path is valid on the AFTER side
+    /// too — see the module doc comment's "Path anchoring" section).
     TargetNotFound {
-        /// The shape identity that could not be resolved.
-        shape_id: ObjectId,
+        /// The shape identity that could not be resolved, or `None` for
+        /// [`EditTarget::Part`]'s own shape-less failure case.
+        shape_id: Option<ObjectId>,
     },
 }
 
@@ -320,10 +368,16 @@ impl core::fmt::Display for LossDetectError {
             LossDetectError::Xml { side, part, error } => {
                 write!(f, "{side} bytes: part {part}: {error}")
             }
-            LossDetectError::TargetNotFound { shape_id } => write!(
+            LossDetectError::TargetNotFound {
+                shape_id: Some(shape_id),
+            } => write!(
                 f,
                 "edit target not found in before-bytes: shape_id={}",
                 shape_id.to_hex()
+            ),
+            LossDetectError::TargetNotFound { shape_id: None } => write!(
+                f,
+                "edit target not found in before-bytes: part-level target (p:cSld)"
             ),
         }
     }
@@ -673,6 +727,145 @@ pub enum EditOpKind {
     /// [`EditOpKind::RunDeleted`]'s own doc comment for the full
     /// [`align_children`]/[`ChildSig`] reasoning, identical here.
     ShapeDeleted,
+    /// [`crate::edit::insert_paragraph_and_reserialize`] -- this module's
+    /// first CREATE-shaped (INSERT) op, closing the gap the module doc
+    /// comment's own "remaining single-part primitives" paragraph names:
+    /// extending the three DELETE ops' own trailing-position soundness
+    /// argument to INSERTION by pinning down the fresh element's own exact
+    /// `#k` breadcrumb index via a payload field, rather than leaving it
+    /// unrecoverable.
+    ///
+    /// `at_index` is the SAME `at_index` the real
+    /// `insert_paragraph_and_reserialize` call used -- the caller-known
+    /// splice position, not rediscovered here. Anchored at
+    /// [`EditTarget::Shape`]'s own resolved path (the target SHAPE, not the
+    /// txBody -- one level shallower than [`EditOpKind::ParagraphDeleted`]'s
+    /// own anchor, since this contract needs to name the FRESH paragraph's
+    /// own `#k`-suffixed path itself, which [`EditOpKind::ParagraphDeleted`]
+    /// never needs to).
+    ///
+    /// Contract, tracking [`crate::emit::synthesize_new_paragraph_xml`]'s
+    /// own fixed `<a:p><a:r><a:t>{text}</a:t></a:r></a:p>` output shape,
+    /// decomposed by [`emit_inserted_subtree`] into: a
+    /// [`DeltaKind::ElementInserted`] row for `a:p` at `p:txBody`'s own
+    /// path; one for `a:r` at the fresh `a:p#{at_index}`'s own path; one
+    /// for `a:t` at that `a:r#0`'s own path; and, when `text` is non-empty,
+    /// one [`DeltaKind::TextChanged`] row (`before` empty) for that `a:t`'s
+    /// own fresh content. No attributes are ever authored on any of the
+    /// three fresh elements, so [`emit_inserted_subtree`]'s own
+    /// per-attribute rows never fire here.
+    ///
+    /// **Positional soundness boundary, stated plainly (not silently
+    /// assumed general), the INSERT-side mirror of
+    /// [`EditOpKind::ParagraphDeleted`]'s own**: this contract is sound
+    /// ONLY when `at_index == body.paragraphs.len()` at call time -- i.e.
+    /// the fresh paragraph became the shape's own new LAST paragraph, so no
+    /// pre-existing `a:p` shifts position at all. `insert_paragraph_and_
+    /// reserialize` itself accepts any `at_index` in `0..=len()`
+    /// (a genuinely more general primitive than this ONE contracted case);
+    /// a MIDDLE insertion instead pairs each shifted pre-existing paragraph
+    /// against its own new same-tag neighbor under [`align_children`]'s own
+    /// tag-only [`ChildSig`] signature, producing the identical cascade of
+    /// spurious content deltas [`EditOpKind::RunDeleted`]'s own doc comment
+    /// already describes for a mid-list DELETE -- a real, under-explaining
+    /// coverage gap for that case, never a silent-loss risk (the module
+    /// doc comment's "remaining single-part primitives" paragraph's own
+    /// "pin down the fresh element's own exact `#k`" requirement is what a
+    /// future middle-insertion contract would additionally need, and does
+    /// not yet have).
+    ParagraphInserted {
+        /// The 0-based paragraph index the fresh `<a:p>` was spliced at --
+        /// must equal the shape's own pre-call paragraph count for this
+        /// contract's own trailing-position soundness boundary to hold.
+        at_index: u32,
+    },
+    /// [`crate::edit::insert_run_and_reserialize`] -- the run-level
+    /// counterpart of [`EditOpKind::ParagraphInserted`], one tree level
+    /// down, sharing its own trailing-position-only soundness boundary and
+    /// `#k`-pinning-via-payload design exactly.
+    ///
+    /// `at_run_index` is the SAME `at_run_index` the real
+    /// `insert_run_and_reserialize` call used. Anchored at
+    /// [`EditTarget::Paragraph`]'s own resolved `a:p` path (one level
+    /// shallower than [`EditOpKind::RunDeleted`]'s own `a:p`-anchor, for the
+    /// identical reason [`EditOpKind::ParagraphInserted`]'s own doc comment
+    /// gives one level up).
+    ///
+    /// Contract, tracking [`crate::emit::synthesize_new_run_xml`]'s own
+    /// fixed `<a:r><a:t>{text}</a:t></a:r>` output shape (**no `a:rPr` at
+    /// all** -- that function's own doc comment: "layer
+    /// [`crate::edit::set_run_style_and_reserialize`] on top afterward"):
+    /// an [`DeltaKind::ElementInserted`] row for `a:r` at the target
+    /// paragraph's own path; one for `a:t` at the fresh `a:r#k`'s own path;
+    /// and, when `text` is non-empty, one [`DeltaKind::TextChanged`] row
+    /// (`before` empty) for that `a:t`'s own fresh content.
+    ///
+    /// **Two positional soundness boundaries, both stated plainly**: (1)
+    /// the same trailing-only boundary
+    /// [`EditOpKind::ParagraphInserted`]'s own doc comment states --
+    /// `at_run_index` must equal the paragraph's own pre-call
+    /// `EG_TextRun`-child count (`a:r`/`a:br`/`a:fld` together, this
+    /// crate's own combined run-index space, [`EditTarget::Run::run_index`]'s
+    /// own doc comment); (2) this contract additionally requires every
+    /// PRE-EXISTING run-like child of the target paragraph to be `a:r`
+    /// specifically, never `a:br`/`a:fld` -- because the fresh run's own
+    /// `#k` (a PER-TAG count, [`child_paths`]'s own scheme) is computed
+    /// here as `at_run_index` directly, which only equals the true
+    /// pre-existing `a:r`-specific count when `at_run_index`'s own COMBINED
+    /// count and the tag-specific `a:r` count coincide -- true whenever no
+    /// `a:br`/`a:fld` sibling is mixed in, stated here as a real, narrow,
+    /// v1 scope boundary rather than silently assumed to hold generally.
+    RunInserted {
+        /// The 0-based run index (this crate's own combined
+        /// `a:r`/`a:br`/`a:fld` index space) the fresh `<a:r>` was spliced
+        /// at -- must equal the target paragraph's own pre-call run count,
+        /// and every pre-existing run must be `a:r`-tagged, for this
+        /// contract's own soundness boundary to hold.
+        at_run_index: u32,
+    },
+    /// [`crate::edit::set_slide_background_and_reserialize`] -- this
+    /// module's first op anchored at [`EditTarget::Part`] rather than any
+    /// shape/paragraph/run, and the ONE write primitive this module's own
+    /// doc comment's careful per-primitive accounting had, until this
+    /// round, left completely unmentioned (neither contracted, nor listed
+    /// among the "architecturally outside this narrowing" pair, nor among
+    /// the "remaining single-part primitives this module still does not
+    /// contract" eight) -- a real gap, not a deliberately-scoped exclusion,
+    /// closed here.
+    ///
+    /// Contract, tracking [`crate::emit::emit_part_with_bg`]'s own two
+    /// cases (that function's own doc comment) and
+    /// [`crate::emit::synthesize_bg_pr_xml`]'s own two-shape write surface
+    /// (`<p:bgPr><a:solidFill><a:srgbClr val="{hex}"/></a:solidFill></p:bgPr>`
+    /// or `<p:bgPr><a:noFill/></p:bgPr>`), mirroring
+    /// [`EditOpKind::ShapeFillSet`]'s own "(a)/(b)/(c)" structure two tree
+    /// levels up (`p:cSld/p:bg/p:bgPr` rather than `p:spPr` directly): (a)
+    /// no `p:bg` existed at all, so a whole fresh `<p:bg><p:bgPr>...</p:bgPr></p:bg>`
+    /// subtree is inserted as `p:cSld`'s own new FIRST child; (b) `p:bg`
+    /// existed holding `p:bgRef` (not `p:bgPr`) -- a different tag, so
+    /// `p:bgRef` is removed and a fresh `p:bgPr` subtree inserted in its
+    /// place, both anchored at `p:bg`'s own path; (c) `p:bg` existed
+    /// already holding `p:bgPr` -- same tag, so [`diff_element`] recurses
+    /// INTO it, and the same `a:noFill`/`a:solidFill`/`a:srgbClr@val`
+    /// replace-shape [`EditOpKind::ShapeFillSet`]'s own contract already
+    /// covers applies one level down, reusing [`is_replaceable_fill_choice_tag`]/
+    /// [`is_color_choice_tag`] directly -- **not** a second, independently
+    /// written closed-choice-tag check.
+    ///
+    /// **Deliberately NOT covered** (so it lands in
+    /// [`LossSummary::unexplained`], the honest answer, matching
+    /// [`EditOpKind::ShapeFillSet`]'s own "deliberately NOT covered"
+    /// precedent): unlike [`crate::edit::set_shape_fill_and_reserialize`],
+    /// `set_slide_background_and_reserialize` has NO
+    /// `UnsupportedExistingFill`-style rejection guard at all -- it
+    /// unconditionally overwrites whatever `p:bgPr` content was already
+    /// there, including a pre-existing `a:gradFill`/`a:blipFill`/
+    /// `a:pattFill` this contract's own `is_replaceable_fill_choice_tag`
+    /// gate does not recognize as a removable tag. A call replacing one of
+    /// those leaves its own removal unexplained -- narrower than what the
+    /// primitive itself can legally overwrite, stated honestly rather than
+    /// silently widened to match.
+    SlideBackgroundSet,
 }
 
 /// Where in `touched_part`'s own shape tree an edit's own delta contracts
@@ -724,16 +917,37 @@ pub enum EditTarget {
         /// The target shape's identity.
         shape_id: ObjectId,
     },
+    /// A whole-part edit with no shape/paragraph/run identity at all --
+    /// [`EditOpKind::SlideBackgroundSet`]'s own target,
+    /// `p:cSld/p:bg` (ECMA `CT_Background`), a SIBLING of `p:spTree` rather
+    /// than anything reachable through a shape ([`crate::edit::
+    /// set_slide_background_and_reserialize`]'s own doc comment: "the first
+    /// entry point in this module for which that is true"). The FIRST
+    /// [`EditTarget`] variant with no `shape_id` at all -- see
+    /// [`EditTarget::shape_id`]'s own doc comment for how that ripples into
+    /// this method's return type, and [`resolve_target_path`]'s own doc
+    /// comment for how it resolves (`p:cSld`'s own path directly, never
+    /// [`find_shape_node`]).
+    Part,
 }
 
 impl EditTarget {
-    /// The target shape's own identity, common to all three variants.
+    /// The target shape's own identity, for the three variants that
+    /// address one -- `None` for [`EditTarget::Part`], which addresses no
+    /// shape at all (REL-REQ-5: no fabricated `ObjectId` standing in for
+    /// "there is no shape here"). Every EXISTING caller of this method
+    /// (every `*_target` helper and every direct `target.shape_id()` call
+    /// in `crates/xenon-model/tests/loss.rs`) only ever constructs
+    /// [`EditTarget::Run`]/[`EditTarget::Paragraph`]/[`EditTarget::Shape`],
+    /// so this is `Some` in every case any pre-existing call site actually
+    /// reaches -- the `Option` only bites new [`EditTarget::Part`] callers.
     #[must_use]
-    pub fn shape_id(&self) -> ObjectId {
+    pub fn shape_id(&self) -> Option<ObjectId> {
         match self {
             EditTarget::Run { shape_id, .. }
             | EditTarget::Paragraph { shape_id, .. }
-            | EditTarget::Shape { shape_id } => *shape_id,
+            | EditTarget::Shape { shape_id } => Some(*shape_id),
+            EditTarget::Part => None,
         }
     }
 }
@@ -1325,6 +1539,50 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
         EditOpKind::RunDeleted => delta.path == target_path && removed_run_like(),
         EditOpKind::ParagraphDeleted => delta.path == tx_body && removed_tag("a:p"),
         EditOpKind::ShapeDeleted => delta.path == parent_path(target_path) && removed_shape_node(),
+        EditOpKind::ParagraphInserted { at_index } => {
+            // Anchored at EditTarget::Shape's own path -- tx_body is the
+            // fresh a:p's own PARENT (ParagraphDeleted's own anchor,
+            // reused verbatim), new_p/new_r/new_t are the fresh a:p's own
+            // #{at_index}-pinned path and its two fresh descendants' own
+            // paths (EditOpKind::ParagraphInserted's own doc comment).
+            let new_p = format!("{tx_body}/a:p#{at_index}");
+            let new_r = format!("{new_p}/a:r#0");
+            let new_t = format!("{new_r}/a:t#0");
+            (delta.path == tx_body && inserted_tag("a:p"))
+                || (delta.path == new_p && inserted_tag("a:r"))
+                || (delta.path == new_r && inserted_tag("a:t"))
+                || (delta.path == new_t && matches!(&delta.kind, DeltaKind::TextChanged { .. }))
+        }
+        EditOpKind::RunInserted { at_run_index } => {
+            // Anchored at EditTarget::Paragraph's own path (the fresh
+            // a:r's own PARENT, RunDeleted's own anchor one level up,
+            // reused verbatim); new_r/new_t are the fresh a:r's own
+            // #{at_run_index}-pinned path and its own a:t descendant's own
+            // path (EditOpKind::RunInserted's own doc comment).
+            let new_r = format!("{target_path}/a:r#{at_run_index}");
+            let new_t = format!("{new_r}/a:t#0");
+            (delta.path == target_path && inserted_tag("a:r"))
+                || (delta.path == new_r && inserted_tag("a:t"))
+                || (delta.path == new_t && matches!(&delta.kind, DeltaKind::TextChanged { .. }))
+        }
+        EditOpKind::SlideBackgroundSet => {
+            // Anchored at EditTarget::Part's own p:cSld path. bg/bg_pr/
+            // bg_solid/bg_srgb mirror ShapeFillSet's own sp_pr/fill_solid/
+            // fill_srgb ladder two tree levels up (EditOpKind::
+            // SlideBackgroundSet's own doc comment).
+            let bg = format!("{target_path}/p:bg#0");
+            let bg_pr = format!("{bg}/p:bgPr#0");
+            let bg_solid = format!("{bg_pr}/a:solidFill#0");
+            let bg_srgb = format!("{bg_solid}/a:srgbClr#0");
+            (delta.path == target_path && inserted_tag("p:bg"))
+                || (delta.path == bg && (inserted_tag("p:bgPr") || removed_tag("p:bgRef")))
+                || (delta.path == bg_pr
+                    && (inserted_tag("a:solidFill")
+                        || inserted_tag("a:noFill")
+                        || removed_replaceable_fill()))
+                || (delta.path == bg_solid && (inserted_tag("a:srgbClr") || removed_color_choice()))
+                || (delta.path == bg_srgb && attr_touch("val"))
+        }
     }
 }
 
@@ -1552,8 +1810,23 @@ fn find_run_in_shape(
 
 /// [`EditTarget`] resolution entry point — see [`find_shape_node`]/
 /// [`find_run_in_shape`]'s own doc comments for the walk itself.
+///
+/// [`EditTarget::Part`] is resolved FIRST, separately from the other three
+/// variants: it names no shape at all
+/// ([`EditTarget::shape_id`] returns `None` for it), so it cannot go
+/// through [`find_shape_node`] the way [`EditTarget::Run`]/
+/// [`EditTarget::Paragraph`]/[`EditTarget::Shape`] do — it resolves
+/// directly to `p:cSld`'s own path via [`find_by_tag_suffix`], the same
+/// depth-first "find by tag-name suffix" walk [`find_shape_node`] already
+/// uses to locate `p:spTree` (one level further UP the tree here: `p:cSld`
+/// is `p:spTree`'s own parent, `CT_CommonSlideData`'s root element).
 fn resolve_target_path(tree: &RawTree, part_name: &str, target: EditTarget) -> Option<String> {
-    let (shape_node, shape_path) = find_shape_node(tree, part_name, target.shape_id())?;
+    if matches!(target, EditTarget::Part) {
+        let (_, csld_path) =
+            find_by_tag_suffix(tree, tree.root_index(), &root_path(tree), b"cSld")?;
+        return Some(csld_path);
+    }
+    let (shape_node, shape_path) = find_shape_node(tree, part_name, target.shape_id()?)?;
     match target {
         EditTarget::Shape { .. } => Some(shape_path),
         EditTarget::Paragraph {
@@ -1567,6 +1840,13 @@ fn resolve_target_path(tree: &RawTree, part_name: &str, target: EditTarget) -> O
             ..
         } => find_run_in_shape(tree, shape_node, &shape_path, paragraph_index, run_index)
             .map(|(_, p)| p),
+        // Unreachable: the `matches!` guard above already returned for
+        // this arm. Kept as a graceful `None` rather than a panic macro
+        // (REL-REQ-5) — this module's own standing "never a default/
+        // silently-wrong value, but also never an avoidable panic on an
+        // input this function's own control flow already ruled out"
+        // posture.
+        EditTarget::Part => None,
     }
 }
 
