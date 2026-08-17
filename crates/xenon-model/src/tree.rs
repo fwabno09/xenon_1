@@ -1785,7 +1785,11 @@ pub struct LiftedPart {
     pub csld_unknown_attrs: Vec<RawAttr>,
     /// `p:cSld`-level unmodeled children (`p:custDataLst`, `p:controls`,
     /// `p:extLst`, …), anchored. `p:bg` itself is no longer among these —
-    /// see [`LiftedPart::bg`]'s own doc comment.
+    /// see [`LiftedPart::bg`]'s own doc comment. `p:controls` **is** still
+    /// among these and stays byte-verbatim here: [`LiftedPart::controls`]
+    /// mines a read-only copy of the pictures inside it without claiming
+    /// the element, the same "mined copy, bag keeps the bytes" posture
+    /// [`Picture::image_rel`] and [`GraphicFrame::graphic_ref`] follow.
     pub csld_unknown: UnknownBag,
     /// `p:cSld/p:bg` (ECMA-376 `CT_Background`), when present — a SIBLING
     /// of `p:spTree` at this same `p:cSld` level (`CT_CommonSlideData`'s
@@ -1816,6 +1820,40 @@ pub struct LiftedPart {
     /// layout `p:bg` -> master `p:bg` -> default (white)" resolution
     /// order), not an error.
     pub bg: Option<ChildRef>,
+    /// `p:cSld/p:controls` — the ActiveX/OLE control list, resolved
+    /// through ECMA-376 Part 3 (ISO/IEC 29500-3) Markup Compatibility to
+    /// the ordinary `p:pic` each control's selected branch carries. See
+    /// [`crate::lift::lift_controls`] for the full contract; the three
+    /// facts a consumer needs are:
+    ///
+    /// 1. **These are NOT in [`ShapeTree::shapes`], on purpose.** Every
+    ///    node in that vector is a typed child of `p:spTree` whose
+    ///    [`ChildRef::ordinal`] the writer replays verbatim
+    ///    ([`crate::emit`]'s `raw_typed`/`emit_sp_tree` merge). Control
+    ///    pictures are *not* `p:spTree` children — they live one level up,
+    ///    inside `p:cSld/p:controls` — so splicing them in would make the
+    ///    writer emit them inside `p:spTree` **and** again inside the
+    ///    verbatim `p:controls` bytes that [`LiftedPart::csld_unknown`]
+    ///    still carries. Keeping them here is what lets this whole feature
+    ///    land with **zero** change to the emit path and a bit-for-bit
+    ///    unchanged capture+emit identity.
+    /// 2. **Read-only, mined copies.** `p:controls` is not claimed as a
+    ///    typed child of `p:cSld`; its bytes round-trip through
+    ///    `csld_unknown` exactly as they did before this field existed.
+    ///    There is no write path for controls, and each [`Picture::at`]
+    ///    here is **provenance only** — `node` is the real arena index of
+    ///    the `p:pic`, but `ordinal` counts position among *lifted
+    ///    controls*, not among any element's typed children. Never feed
+    ///    these to [`crate::emit`].
+    /// 3. **Paint order.** `CT_CommonSlideData` sequences `p:controls`
+    ///    after `p:spTree`, so these paint *on top of* the shape tree's
+    ///    own shapes (document order = z-order, RN-REQ-17). Renderers
+    ///    append them after `tree.shapes`.
+    ///
+    /// Empty for the overwhelming majority of parts (no `p:controls`
+    /// element at all), and empty — never partial — when a control's
+    /// selected branch carries no `p:pic`.
+    pub controls: Vec<Picture>,
     /// The shape tree.
     pub tree: ShapeTree,
 }

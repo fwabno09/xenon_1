@@ -4,6 +4,181 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-twenty-ninth run** (branch `fidelity8/mce-fallback`, isolated
+  worktree): implements ECMA-376 Part 3 / ISO/IEC 29500-3 §10 Markup
+  Compatibility & Extensibility branch selection and lifts
+  `p:cSld/p:controls`, so ActiveX/OLE controls stop rendering as nothing
+  at all. Real bug on `Test_Examples/pptx/lo_sd_control_background_color.
+  pptx` slide1 and `lo_sd_activex_picture.pptx` slide1, root-caused
+  against a real PowerPoint 16.0 COM-automation export.
+  **The incoming ticket's premise about WHERE the markup lives was wrong,
+  and this run corrected it against the fixtures' own raw XML rather than
+  assuming**: the ticket said to hook the `p:spTree` child walk. In fact
+  **both fixtures' `p:spTree` is completely empty** -- 214 bytes,
+  `<p:spTree><p:nvGrpSpPr>...</p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off
+  x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt
+  cx="0" cy="0"/></a:xfrm></p:grpSpPr></p:spTree>`, no shapes at all --
+  and all 26 / 17 `mc:AlternateContent` elements are children of
+  `p:cSld/p:controls`, a **sibling** of `p:spTree`
+  (`CT_CommonSlideData`'s own sequence `bg?, spTree, custDataLst?,
+  controls?, extLst?`). Hooking the shape-tree walk would have fixed
+  nothing. Each entry is
+  `<mc:AlternateContent><mc:Choice xmlns:v="urn:schemas-microsoft-com:vml"
+  Requires="v"><p:control spid="1137" .../></mc:Choice><mc:Fallback>
+  <p:control ...><p:pic>...<a:blip r:embed="rId29"/>...<a:xfrm><a:off
+  x="1033464" y="1192213"/><a:ext cx="1935024" cy="517317"/></a:xfrm>...
+  </p:pic></p:control></mc:Fallback></mc:AlternateContent>`.
+  **Fix**:
+  - `crates/xenon-model/src/lift.rs` gains `NS_MCE` + `Family::Mce` +
+    `understands_ns` (the consumer's understood-namespace set: exactly
+    `NS_PML`/`NS_DML`/`NS_REL`, both Transitional and Strict spellings;
+    deliberately NOT MCE itself, which is the processing model, not a
+    content vocabulary), `select_mce_branch` and `mce_choice_understood`.
+    The **real** §10.1.2 rule is implemented, not a hardcoded "always take
+    Fallback": `mc:Choice` children are evaluated in document order and
+    the first whose `@Requires` prefixes ALL resolve (through real
+    in-scope `xmlns` bindings, never prefix spellings) to understood
+    namespaces wins; `mc:Fallback` is the fall-through. With today's
+    `understands_ns` membership every real `Requires="v"` choice does fail
+    and Fallback does win -- but that is a computed result a reader can
+    re-derive, and teaching the engine a vocabulary is a one-line change
+    to `understands_ns`. A dedicated test pins a `Requires="p"` choice
+    **winning**, so the general rule cannot silently rot into the special
+    case.
+  - `lift_controls` walks `p:cSld/p:controls`, selects each entry's branch
+    (bare `p:control` with no MCE wrapper handled too -- that is
+    `CT_ControlList`'s actual schema child), descends `p:control` ->
+    `p:pic`, and builds it with the **existing** `build_pic`, so identity,
+    `p:spPr`/`a:xfrm`, `a:blipFill`, `a:srcRect` are all the ordinary
+    code path. Gated by the same `shape_liftable` trial every `p:spTree`
+    candidate uses, so SPEC-14's `max_shapes` ceiling counts controls and
+    a `p:pic` without a parseable `p:cNvPr@id` is diagnosed and skipped
+    identically. Called AFTER the `p:spTree` walk, which is `p:controls`'
+    own document position, so DM-A1's "ids allocate in document order of
+    the `cNvPr` elements" holds across both levels (pinned by a test where
+    a colliding id makes the *control* take the `:dup` suffix).
+  - `crates/xenon-model/src/tree.rs`: `LiftedPart` gains `controls:
+    Vec<Picture>`.
+  **Zero-byte-loss posture, unchanged and proven**: `p:controls` is NOT
+  claimed as a typed child of `p:cSld` -- it stays in `csld_unknown`
+  byte-verbatim, and `LiftedPart::controls` is a read-only **mined copy**
+  (the same posture `mine_blip_rels`/`mine_graphic_uri` already
+  establish). **No emit-path file was touched at all.** The control
+  pictures are deliberately kept OUT of `ShapeTree::shapes`: every node
+  there is a typed child of `p:spTree` whose `ChildRef::ordinal`
+  `emit_sp_tree`/`raw_typed` replay verbatim, so splicing controls in
+  would emit them inside `p:spTree` AND again inside the verbatim
+  `p:controls` bytes. A test re-runs the B.5 capture+emit identity on the
+  real fixture's own `p:cSld` and confirms it is still byte-for-byte
+  exact with all 26 `mc:AlternateContent` elements preserved in the bag.
+  - `crates/xenon-core/src/render.rs` gains `shape_tree_for_render`
+    (returns `Cow<ShapeTree>`; `Cow::Borrowed` and therefore free for the
+    overwhelmingly common no-controls deck) which appends the control
+    pictures after `tree.shapes` -- appended, never prepended, because
+    `p:controls` follows `p:spTree` in document order and document order
+    is z-order (RN-REQ-17), so controls paint on top exactly as
+    PowerPoint does. Bound once as `slide_tree` in each of the three
+    lift sites (`resolve_slide_scene_and_unpaintable`,
+    `resolve_slide_scene_with_chain_and_unpaintable`,
+    `resolve_slide_scene_with_theme`) and threaded to all 27 existing
+    `&lifted.tree` consumers, so every collector (geometry, images,
+    fills, strokes, kinds, shadows, text, ...) sees controls with no
+    per-collector plumbing. The returned tree is render-only and its doc
+    comment says it must never reach the writer.
+  **HONEST RESULT -- the pixel diff did NOT improve, and this is the
+  headline caveat for whoever merges.** Every one of these fallback
+  pictures embeds a **`.wmf`** (26/26 and 17/17; confirmed by reading
+  both slides' own `.rels` -- `../media/imageN.wmf` for every one), a
+  vector metafile this engine deliberately does not decode, so what now
+  paints inside each control's bounds is SPEC-17 MEDIA-REQ-3's
+  deterministic hatch placeholder, not the checkbox/button artwork.
+  Self-measured against fresh PowerPoint 16.0 COM-automation exports
+  (`Slide.Export(..., "PNG", 1280, 720)`; `Get-Process POWERPNT`
+  confirmed no leftover process), byte-exact RGBA8 comparison, no
+  tolerance:
+  - `lo_sd_control_background_color` slide1: before **262,998/921,600
+    (28.537%)** differing, mean **27.58/255**; after **296,380/921,600
+    (32.159%)**, mean **24.28/255** -- more differing pixels, less
+    intense difference.
+  - `lo_sd_activex_picture` slide1: before **357,744/921,600 (38.818%)**,
+    mean **10.66/255**; after **364,458/921,600 (39.546%)**, mean
+    **19.37/255** -- worse on both measures.
+  What DID become correct is the structure: 26 shapes at exactly their
+  authored rects (a visual check of the after-render shows the
+  placeholder grid landing on PowerPoint's own control grid). The
+  remaining gap is entirely WMF decoding, a separate, still-open,
+  deliberately-untouched item. This run is the necessary precondition for
+  it -- without the MCE/`p:controls` lift there is nothing to decode
+  INTO -- but on its own it trades "invisible content" for "visibly
+  flagged undecodable content", which is what MEDIA-REQ-3 exists to do.
+  A merger who prefers the blank slide should say so; the lift half
+  stands on its own either way.
+  **Levels NOT covered (disclosed, not overlooked)**: `mc:AlternateContent`
+  appearing inside `p:spTree`, inside `p:grpSp`, or around an individual
+  `p:sp`/`p:pic` is still not descended into -- neither fixture exercises
+  it, and unlike the `p:controls` level it cannot be done without either a
+  new `ShapeNode` variant (≈40 exhaustive `match` sites across the
+  workspace) or an emit-path change, since such a wrapper IS a typed
+  `p:spTree` child whose ordinal the writer replays. `select_mce_branch`
+  is written generally and is ready for that follow-up. Layout/master
+  `p:controls` are also not rendered: `try_lift_named_part` keeps only
+  `lifted.tree` for the placeholder chain.
+  **Verified**: new `crates/xenon-model/tests/lift_mce_controls.rs`, 16
+  tests, all passing -- two real-fixture tests transcribing the fixtures'
+  own geometry/identity/`r:embed` verbatim (26 and 17 controls, first
+  two rects, `ObjectId::derive_shape` equality, all-ids-distinct), the
+  `p:cSld` capture+emit byte-identity test, six branch-selection tests
+  (Fallback on VML; **Choice on an understood namespace**; all-prefixes-
+  understood; any-prefix-unknown; first-qualifying-in-document-order;
+  unbound prefix; missing `@Requires`), and five degradation tests (no
+  qualifying choice and no fallback; `p:control` with no `p:pic` --
+  REL-REQ-5, no fabricated box and no synthetic geometry from
+  `@imgW`/`@imgH`; empty/absent `p:controls`; bare `p:control`;
+  unparseable `p:cNvPr@id`). Three new tests in
+  `crates/xenon-core/tests/render_e2e.rs`
+  (`real_world_lo_sd_control_background_color_paints_its_mce_fallback_
+  controls`, `real_world_lo_sd_activex_picture_paints_its_mce_fallback_
+  controls`, `real_world_lo_sd_control_background_color_resolves_26_
+  control_shapes_last`) sampling real device pixels inside controls 1
+  and 2 (non-white) and outside the union of all authored rects (still
+  background), plus a scene-level check that the first control resolves
+  to exactly `(1033464,1192213)`/`(1935024,517317)` and that all 26
+  resolve image bytes.
+  **No new failures.** `render_e2e` was run on this branch (**76 passed,
+  8 failed**) and then again with this run's own crate changes `git
+  stash`ed away (**73 passed, 8 failed**) -- the same 8 names both times
+  (`real_world_ellipse_renders_as_a_true_ellipse_not_a_bounding_box`,
+  `real_world_graphicframe_resolves_geometry_with_no_fabricated_pixels`,
+  `real_world_lnstylelst_entrys_own_ops_compose_with_the_lnrefs_
+  substituted_color`, `real_world_lo_sd_tdf114848_slide1_bold_wordart_
+  paints_more_ink_than_the_same_shape_would_unbolded`, `real_world_poi_
+  alterman_security_slide1_subtitle_italic_paints_differently_than_the_
+  same_shape_would_unitalicized`, `real_world_poi_pptx2svg_slide1_
+  underline_and_strike_paint_more_ink_than_forced_off`, `real_world_
+  scheme_color_with_lummod_lumoff_alpha_chain_resolves_and_paints`,
+  `real_world_style_ref_only_lnref_resolves_through_the_phclr_slot_and_
+  transform_chain`), so all 8 are pre-existing and this run adds exactly
+  3 passing tests. `cargo clippy -p xenon-model -p xenon-core
+  --all-targets` reports no errors and no warning pointing at any line
+  this run wrote (the nearest, `render.rs:1264`'s `map_or`, is
+  pre-existing code well past this run's last edited line, 1173).
+  **Two environment facts worth recording, neither caused by this run**:
+  (a) the freshly built `target/release/xenon.exe` is blocked by Windows
+  Defender as a false positive (ThreatID 2147731250; `Get-MpThreatDetection`
+  shows the same detection against `C:\Code\Xenon\target\release\xenon.exe`
+  on 2026-08-05, so it recurs on this project's release binary). No
+  security setting was changed to work around it; the render evidence
+  above was produced through the library (`render_slide_png_with_theme`)
+  in a `cargo test` binary instead, which is the stronger proof anyway.
+  (b) `cargo fmt --all` is **red on master** for ~80 pre-existing sites
+  across `xenon-core`/`xenon-raster` (and `rustfmt.toml` pins
+  `newline_style = "Unix"` while several checked-in files are CRLF, so a
+  blanket `cargo fmt` rewrites whole files). This run therefore did NOT
+  run a blanket format: its own added code is fmt-clean (zero
+  `cargo fmt --check` hits in `lift.rs`, `tree.rs`,
+  `lift_mce_controls.rs`, or in either file's changed region) and every
+  touched file kept its original line endings, so the diff is 531 lines
+  across 5 files with no formatting churn.
 - **Hundred-twenty-eighth run** (branch `fidelity7/fillrect-inset`, isolated
   worktree): implements ECMA-376 §20.1.8.55's `a:stretch/a:fillRect`
   destination-rect inset for slide background picture fills

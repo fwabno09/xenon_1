@@ -144,6 +144,17 @@ pub(crate) const NS_REL: &[&[u8]] = &[
     b"http://schemas.openxmlformats.org/officeDocument/2006/relationships",
     b"http://purl.oclc.org/ooxml/officeDocument/relationships",
 ];
+/// Markup Compatibility & Extensibility (ECMA-376 Part 3 / ISO/IEC
+/// 29500-3 §10) — the `mc:` processing-model namespace that carries
+/// `mc:AlternateContent`/`mc:Choice`/`mc:Fallback`. **One URI, not a
+/// Transitional/Strict pair**: Part 3 defines a single namespace for the
+/// compatibility model and ISO/IEC 29500-3 keeps it (unlike the three
+/// content families above, which each have an `openxmlformats.org` and a
+/// `purl.oclc.org` spelling); the one-element array is kept for shape
+/// consistency with its three siblings, not because a second spelling was
+/// omitted.
+pub(crate) const NS_MCE: &[&[u8]] =
+    &[b"http://schemas.openxmlformats.org/markup-compatibility/2006"];
 
 /// Namespace family of a resolved URI (only the families the P0 subset
 /// speaks; everything else is unknown by construction).
@@ -155,6 +166,12 @@ enum Family {
     Dml,
     /// officeDocument relationships (`r:` conventionally).
     Rel,
+    /// Markup Compatibility & Extensibility (`mc:` conventionally) — the
+    /// *processing model*, never content. Deliberately excluded from
+    /// [`understands_ns`]: knowing how to evaluate `mc:AlternateContent`
+    /// is not the same as understanding the markup a `mc:Choice` asks for
+    /// (ECMA-376 Part 3 §10.1.2's own distinction).
+    Mce,
 }
 
 fn family_of(uri: &[u8]) -> Option<Family> {
@@ -164,9 +181,30 @@ fn family_of(uri: &[u8]) -> Option<Family> {
         Some(Family::Dml)
     } else if NS_REL.contains(&uri) {
         Some(Family::Rel)
+    } else if NS_MCE.contains(&uri) {
+        Some(Family::Mce)
     } else {
         None
     }
+}
+
+/// The MCE "understood namespaces" set for this consumer (ECMA-376
+/// Part 3 §10.1.2 `mc:Choice/@Requires` evaluation): the content
+/// vocabularies this engine can actually process.
+///
+/// Exactly the three content families [`family_of`] resolves —
+/// PresentationML, DrawingML and officeDocument relationships, in both
+/// their Transitional and Strict spellings. **Not** [`NS_MCE`] itself
+/// (that is the processing model, not a content vocabulary — see
+/// [`Family::Mce`]), and not any vendor extension namespace: this engine
+/// understands neither VML (`urn:schemas-microsoft-com:vml`) nor any of
+/// the `schemas.microsoft.com/office/...` drawing/word extensions, so a
+/// `mc:Choice` requiring one of those correctly never qualifies and the
+/// `mc:Fallback` branch wins. That is a real, checked consequence of this
+/// set's membership, not a hardcoded "always take Fallback" shortcut —
+/// see [`select_mce_branch`].
+fn understands_ns(uri: &[u8]) -> bool {
+    NS_PML.contains(&uri) || NS_DML.contains(&uri) || NS_REL.contains(&uri)
 }
 
 /// One `xmlns` scope: bindings introduced by one element, chained to the
@@ -2859,6 +2897,189 @@ fn build_shape_node(
     }
 }
 
+// ------------------------------------------------- MCE (ECMA-376 Part 3)
+
+/// Evaluate one `mc:AlternateContent` and return the node index of the
+/// branch element this consumer must process, per ECMA-376 Part 3 /
+/// ISO/IEC 29500-3 §10.1.2: walk the `mc:Choice` children **in document
+/// order** and select the first whose `@Requires` namespace prefixes are
+/// *all* understood by this consumer; if none qualifies, select the
+/// `mc:Fallback` child (at most one, optional). `None` = no branch is
+/// selectable at all (no qualifying `mc:Choice` and no `mc:Fallback`),
+/// which is a legal authoring outcome meaning "this consumer renders
+/// nothing here" — never a fabricated substitute (REL-REQ-5).
+///
+/// The general rule is implemented rather than hardcoding "always take
+/// `mc:Fallback`", deliberately: with [`understands_ns`] as it stands,
+/// every real-world `mc:Choice` this engine has been pointed at (all of
+/// them `Requires="v"`, i.e. VML) *does* fail the test and Fallback *does*
+/// win — but that is a computed result a future reader can re-derive from
+/// [`understands_ns`]'s own membership, not an assumption baked into
+/// control flow. The day this engine learns a vocabulary, adding it to
+/// [`understands_ns`] is the whole change.
+///
+/// Returns the *branch element* (`mc:Choice` or `mc:Fallback`), not its
+/// content: MCE's model is that the selected branch's children replace
+/// the `mc:AlternateContent` element in the effective document, so the
+/// caller looks for the elements it wants among that branch's children.
+///
+/// Ordering note: a (schema-invalid) `mc:Choice` authored *after* the
+/// `mc:Fallback` still wins if it qualifies — the rule above is written on
+/// document order of the `mc:Choice` elements and says nothing about
+/// where `mc:Fallback` sits, so this stays faithful to the rule instead of
+/// adding an unstated well-formedness precondition.
+fn select_mce_branch(tree: &RawTree, ns: &NsIndex, alternate_content: usize) -> Option<usize> {
+    let (_, children) = elem_parts(tree, alternate_content)?;
+    let mut fallback: Option<usize> = None;
+    for &child in children {
+        match ns.elem_name(tree, child) {
+            Some((Family::Mce, b"Choice")) if mce_choice_understood(tree, ns, child) => {
+                return Some(child);
+            }
+            // First `mc:Fallback` only: ECMA allows at most one, and a
+            // second is an authoring error we degrade past rather than
+            // guess about.
+            Some((Family::Mce, b"Fallback")) if fallback.is_none() => fallback = Some(child),
+            _ => {}
+        }
+    }
+    fallback
+}
+
+/// The `mc:Choice/@Requires` half of [`select_mce_branch`]: does this
+/// consumer understand *every* namespace the branch requires?
+///
+/// `@Requires` is an unprefixed attribute (no namespace, per XML-NS)
+/// holding a whitespace-separated list of **namespace prefixes**, each
+/// resolved against the `mc:Choice` element's own in-scope `xmlns`
+/// bindings — never against a prefix spelling (the fixtures that drove
+/// this bind `v` to VML on the `mc:Choice` element itself, but the prefix
+/// letter is arbitrary and is never trusted here, the same posture the
+/// rest of this module takes for element names).
+///
+/// `false` for: `@Requires` absent (ECMA marks it required, so a branch
+/// that cannot state its requirements cannot be shown to meet them), an
+/// undecodable value, an empty/whitespace-only list (same reason), an
+/// unbound prefix, or any prefix bound to a namespace outside
+/// [`understands_ns`]. Every one of those is "cannot be selected", never
+/// an error and never a diagnostic: an unselected branch is the *normal*
+/// MCE outcome, not an anomaly.
+fn mce_choice_understood(tree: &RawTree, ns: &NsIndex, choice: usize) -> bool {
+    let Some((attrs, _)) = elem_parts(tree, choice) else {
+        return false;
+    };
+    let Some(Some(requires)) = attr_decoded(attrs, b"Requires") else {
+        return false;
+    };
+    let mut saw_any = false;
+    for prefix in requires.split_whitespace() {
+        saw_any = true;
+        match ns.resolve_prefix(choice, prefix.as_bytes()) {
+            Some(uri) if understands_ns(uri) => {}
+            _ => return false,
+        }
+    }
+    saw_any
+}
+
+/// Lift `p:cSld/p:controls` — the ActiveX/OLE control list (ECMA-376
+/// `CT_ControlList`) — down to the renderable `p:pic` each control's
+/// selected MCE branch carries.
+///
+/// **Why this level and not `p:spTree`:** `p:controls` is a *sibling* of
+/// `p:spTree` inside `p:cSld` (`CT_CommonSlideData`'s own sequence `bg?,
+/// spTree, custDataLst?, controls?, extLst?`), so controls are reached
+/// from `p:cSld`, never by walking shape-tree children. Both real
+/// fixtures that drove this
+/// (`Test_Examples/pptx/lo_sd_control_background_color.pptx` and
+/// `lo_sd_activex_picture.pptx`, slide 1 of each) have a **completely
+/// empty** `p:spTree` — every one of their 26 / 17 controls lives here.
+///
+/// **Shape of the authored markup** (verbatim from the first fixture):
+/// each list entry is a `mc:AlternateContent` whose `mc:Choice
+/// Requires="v"` holds a bare `p:control` (VML/ActiveX — not understood,
+/// see [`understands_ns`]) and whose `mc:Fallback` holds a `p:control`
+/// wrapping one ordinary `p:pic` with a real `a:blip@r:embed`, `a:xfrm`
+/// and `prstGeom`. [`select_mce_branch`] picks the Fallback; this
+/// function then descends `p:control` → `p:pic` and hands that node to
+/// [`build_pic`], so the picture is an ordinary [`Picture`] built by
+/// exactly the same code path a `p:spTree` picture uses — identity
+/// (`ObjectId::derive_shape` off the `p:pic`'s own `p:cNvPr@id`, via
+/// [`Ctx::alloc_id`] with its duplicate handling), `p:spPr`/`a:xfrm`,
+/// `a:blipFill`, `a:srcRect` and all.
+///
+/// A bare `p:control` child (no `mc:AlternateContent` wrapper) is handled
+/// too — `CT_ControlList`'s schema child is `p:control`, and the MCE
+/// wrapper is a producer convention, not a requirement.
+///
+/// **Degradation (REL-REQ-5, never fabricate):** a `p:control` whose
+/// selected branch carries no `p:pic` at all — including the entirely
+/// normal case of a `mc:Choice` branch winning, whose `p:control` is
+/// childless — contributes *nothing*. No placeholder box, no synthetic
+/// geometry from the control's own `@imgW`/`@imgH` attributes (those are
+/// the ActiveX image's natural size, not a layout rect, and inventing a
+/// shape from them would be fabrication). Silent, with no diagnostic:
+/// "this control has no fallback picture" is a normal MCE outcome, not an
+/// anomaly — the same posture out-of-subset element kinds already get.
+///
+/// **Byte preservation is untouched.** `p:controls` is *not* claimed as a
+/// typed child of `p:cSld`: it stays in [`LiftedPart::csld_unknown`]
+/// byte-verbatim exactly as before, and the pictures returned here are a
+/// read-only **mined copy** (the same "mined copy, bag keeps the bytes"
+/// posture [`mine_blip_rels`]/[`mine_graphic_uri`] already establish), so
+/// no emit path changes and the capture+emit identity is bit-for-bit what
+/// it was. That is also why these live in [`LiftedPart::controls`] rather
+/// than in [`ShapeTree::shapes`] — see that field's own doc comment.
+///
+/// Ceilings and identity are shared with the shape tree, not bypassed:
+/// [`shape_liftable`] is the same trial gate (SPEC-14 `max_shapes` counts
+/// controls too, and a `p:pic` without a parseable `p:cNvPr@id` is
+/// diagnosed and skipped identically), and ids allocate *after* the
+/// `p:spTree` walk, which is exactly `p:controls`' own document position
+/// — so DM-A1's "document order of the `cNvPr` elements" holds across
+/// both levels.
+fn lift_controls(tree: &RawTree, ctx: &mut Ctx<'_>, csld: usize) -> Vec<Picture> {
+    let Some(controls) = find_child(tree, &ctx.ns, csld, Family::Pml, b"controls") else {
+        return Vec::new();
+    };
+    let Some((_, entries)) = elem_parts(tree, controls) else {
+        return Vec::new();
+    };
+    let mut out: Vec<Picture> = Vec::new();
+    for &entry in entries {
+        let control = match ctx.ns.elem_name(tree, entry) {
+            Some((Family::Pml, b"control")) => Some(entry),
+            Some((Family::Mce, b"AlternateContent")) => select_mce_branch(tree, &ctx.ns, entry)
+                .and_then(|branch| find_child(tree, &ctx.ns, branch, Family::Pml, b"control")),
+            _ => None,
+        };
+        let Some(control) = control else { continue };
+        let Some(pic) = find_child(tree, &ctx.ns, control, Family::Pml, b"pic") else {
+            continue;
+        };
+        // Same trial gate as a `p:spTree` candidate: enforces the
+        // `max_shapes` ceiling and the `cNvPr@id` requirement (with its
+        // own diagnostic), so controls can neither dodge the ceiling nor
+        // lift without an identity. Depth 1: a control's picture is a
+        // top-level shape of the part, never inside a `p:grpSp`.
+        if !shape_liftable(tree, ctx, pic, 1) {
+            continue;
+        }
+        // Provenance-only ChildRef -- see `LiftedPart::controls`.
+        let at = ChildRef {
+            ordinal: u32::try_from(out.len()).unwrap_or(u32::MAX),
+            node: pic,
+        };
+        if let Some(picture) = build_pic(tree, ctx, at) {
+            out.push(picture);
+        }
+        if ctx.breach {
+            break;
+        }
+    }
+    out
+}
+
 // -------------------------------------------------------------- top level
 
 /// Lift one part's P0 shape tree (see the module docs for the contract).
@@ -2940,6 +3161,19 @@ pub fn lift_part(
         }
     }
 
+    // `p:cSld/p:controls` (ActiveX/OLE controls), lifted AFTER the
+    // `p:spTree` walk because that is its own document position -- DM-A1
+    // allocates ids "in document order of the `cNvPr` elements", and
+    // `CT_CommonSlideData`'s sequence puts `p:controls` after `p:spTree`.
+    // Skipped entirely on a bag-ceiling breach: the part is about to be
+    // discarded whole (below), so this would be dead work -- the same
+    // short-circuit the top-level shape loop above already takes.
+    let controls = if ctx.breach {
+        Vec::new()
+    } else {
+        lift_controls(tree, &mut ctx, csld)
+    };
+
     if let Some(detail) = ctx.internal {
         return Err(LiftError::Internal { detail });
     }
@@ -2993,6 +3227,7 @@ pub fn lift_part(
         csld_unknown_attrs: csld_attrs.to_vec(),
         csld_unknown: csld_cap.bag,
         bg: bg_ref,
+        controls,
         tree: ShapeTree {
             shapes,
             unknown_attrs: st_attrs.to_vec(),

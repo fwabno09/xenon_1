@@ -8168,3 +8168,160 @@ fn real_world_oxpt_pb001_input2_slide1_textbox15_resolves_its_five_wingdings_bul
         "this slide's own real content must paint real, non-blank ink"
     );
 }
+
+// ---------------------------------------------------------------------
+// `p:cSld/p:controls` + ECMA-376 Part 3 (ISO/IEC 29500-3 §10) Markup
+// Compatibility: ActiveX/OLE control fallback pictures reach the raster.
+//
+// Both fixtures below rendered as a **completely blank white slide**
+// before this slice, while real PowerPoint paints 26 / 17 controls. Their
+// slide XML says why: each has a totally empty `p:spTree` (214 bytes:
+// `p:nvGrpSpPr` + `p:grpSpPr`, no shapes at all) and puts every control
+// in `p:cSld/p:controls` -- a SIBLING of `p:spTree` -- inside a
+// `mc:AlternateContent` whose `mc:Choice Requires="v"` (VML, which this
+// engine does not understand) loses to a `mc:Fallback` carrying an
+// ordinary `p:pic`. `xenon_model::lift::lift_controls` resolves the
+// branch; `render::shape_tree_for_render` joins those pictures onto the
+// shape tree for painting.
+//
+// **What the ink actually is, stated honestly**: every one of these
+// fallback pictures embeds a `.wmf` (Windows Metafile) -- a vector format
+// this engine deliberately does not decode -- so what paints inside each
+// control's bounds is SPEC-17 MEDIA-REQ-3's deterministic metafile
+// placeholder, not the checkbox/button artwork PowerPoint draws. These
+// tests therefore pin exactly what this slice delivers: the controls now
+// exist, at their authored bounds, painting real ink instead of nothing.
+// Decoding WMF is a separate, still-open gap.
+
+/// The control rects of `lo_sd_control_background_color.pptx` slide 1, in
+/// device pixels at scale 1.0, computed by hand from the fixture's own
+/// authored `a:off`/`a:ext` (EMU / 9525): control 1 is
+/// `(1033464,1192213)+(1935024,517317)` -> `(108.50,125.17)` size
+/// `203.15x54.31`; control 2 is `(1033464,2007222)+(1935026,656465)` ->
+/// `(108.50,210.73)` size `203.15x68.92`.
+#[test]
+fn real_world_lo_sd_control_background_color_paints_its_mce_fallback_controls() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_control_background_color.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = names.first().expect("at least one slide").clone();
+
+    let png_bytes = render_slide_png_with_theme(&bytes, &slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert_eq!((w, h), (1280, 720), "12192000x6858000 EMU at scale 1.0");
+
+    assert!(
+        !all_pixels_white(&pixels),
+        "this slide's 26 controls must paint SOMETHING -- a fully white \
+         canvas is exactly the bug this slice fixes"
+    );
+
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+
+    // Well inside control 1's own bounds (108.50,125.17)-(311.65,179.48).
+    for (x, y) in [(150u32, 140u32), (250, 160), (300, 175)] {
+        assert_ne!(
+            px(x, y),
+            [255, 255, 255, 255],
+            "({x},{y}) is inside the first control's authored rect and must \
+             no longer be blank white"
+        );
+    }
+    // …and inside control 2's (108.50,210.73)-(311.65,279.65).
+    assert_ne!(px(150, 240), [255, 255, 255, 255]);
+
+    // Scoped to the controls' own bounds, not painted canvas-wide: the
+    // union of all 26 authored rects is (108.50,125.17)-(1241.04,649.09),
+    // so both of these lie outside every one of them.
+    assert_eq!(
+        px(20, 20),
+        [255, 255, 255, 255],
+        "above/left of every control rect must stay the plain background"
+    );
+    assert_eq!(
+        px(1270, 700),
+        [255, 255, 255, 255],
+        "below/right of every control rect must stay the plain background"
+    );
+}
+
+/// The sibling fixture, same root cause. Control 1 is
+/// `(516766,463895)+(1828869,1086609)` -> `(54.25,48.70)` size
+/// `192.01x114.08`; the union of all 17 rects is
+/// `(54.25,48.70)-(1170.09,596.88)`.
+#[test]
+fn real_world_lo_sd_activex_picture_paints_its_mce_fallback_controls() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_activex_picture.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = names.first().expect("at least one slide").clone();
+
+    let png_bytes = render_slide_png_with_theme(&bytes, &slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert_eq!((w, h), (1280, 720));
+    assert!(!all_pixels_white(&pixels));
+
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+
+    for (x, y) in [(100u32, 100u32), (200, 140)] {
+        assert_ne!(
+            px(x, y),
+            [255, 255, 255, 255],
+            "({x},{y}) is inside the first control's authored rect"
+        );
+    }
+    assert_eq!(px(20, 20), [255, 255, 255, 255]);
+    assert_eq!(px(1250, 700), [255, 255, 255, 255]);
+}
+
+/// The scene-level counterpart: the control pictures are real resolved
+/// shapes at their authored geometry, and they resolve **after** the
+/// shape tree's own (document order = z-order, RN-REQ-17 -- `p:controls`
+/// follows `p:spTree` in `CT_CommonSlideData`), so a control paints on
+/// top of an overlapping slide shape rather than under it.
+#[test]
+fn real_world_lo_sd_control_background_color_resolves_26_control_shapes_last() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_control_background_color.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = names.first().expect("at least one slide").clone();
+
+    let scene = resolve_slide_scene_with_theme(&bytes, &slide1).expect("resolves");
+    assert_eq!(
+        scene.scene.shapes.len(),
+        26,
+        "this fixture's p:spTree is empty, so every resolved shape is a \
+         control fallback picture"
+    );
+
+    let first = &scene.scene.shapes[0];
+    assert_eq!(
+        first.local_off,
+        (1_033_464, 1_192_213),
+        "the first control keeps its own authored a:off"
+    );
+    assert_eq!(
+        first.local_ext,
+        (1_935_024, 517_317),
+        "…and its own authored a:ext"
+    );
+
+    // Every control resolved image bytes through its own r:embed.
+    assert_eq!(
+        scene.images.len(),
+        26,
+        "all 26 control pictures resolved their embedded media part"
+    );
+}

@@ -18,8 +18,18 @@
 //! `a:graphicData`, which `xenon_model::tree::GraphicFrame` keeps entirely
 //! bag-preserved/opaque (never lifted to a `ShapeNode::Picture`); the
 //! latter all live under `<p:controls>` (ActiveX fallback), a sibling of
-//! `<p:spTree>`, not a descendant of it. Both are honest, real findings,
-//! not invented — this fixture instead reuses `corpus/00_smoke/
+//! `<p:spTree>`, not a descendant of it. **Update, as of the
+//! `p:cSld/p:controls` + ECMA-376 Part 3 MCE slice**: that second half is
+//! no longer true — `xenon_model::lift::lift_controls` now resolves each
+//! control's `mc:Fallback` branch down to its `p:pic`, so those
+//! `lo_sd_activex_*.pptx` `.wmf` parts ARE reachable through the modeled,
+//! paintable shape list today and do render this very placeholder (see
+//! `xenon-core`'s own `real_world_lo_sd_activex_picture_paints_its_mce_
+//! fallback_controls`). This file's hand-built fixture is kept as-is
+//! regardless: it is the only one that exercises the placeholder through
+//! a real `p:spTree` `p:pic` and through the actual compiled binary. Both
+//! were honest, real findings when written, not invented — this fixture
+//! instead reuses `corpus/00_smoke/
 //! minimal.pptx`'s own exact, already-proven-valid XML (every non-slide
 //! part transcribed byte-for-byte from that checked-in fixture) with one
 //! real `p:pic`/`a:blip` added to the slide's own `p:spTree`, the same

@@ -6,6 +6,8 @@
 //! ticket; this module exists so `examples/render_slide.rs` and this
 //! iteration's corpus tests have one real, tested call site to share.
 
+use std::borrow::Cow;
+
 use xenon_layout::affine::Affine2Fx;
 use xenon_layout::fill::{
     greedy_fill_lines, justify_deltas, measure_segmentation, visual_line_token_runs,
@@ -203,8 +205,14 @@ fn resolve_slide_scene_and_unpaintable(
         .map_err(|e| RenderSlideError::Lift(format!("{e:?}")))?
         .ok_or(RenderSlideError::NotShapeBearing)?;
 
-    let scene = xenon_layout::scene::resolve_scene(&lifted.tree, slide_w, slide_h);
-    let unpaintable = slide_unpaintable_ids(&lifted.tree);
+    // `p:spTree`'s shapes PLUS `p:cSld/p:controls`' MCE-resolved fallback
+    // pictures, on top -- see `shape_tree_for_render`. Render-only view;
+    // never hand this to the writer.
+    let slide_tree = shape_tree_for_render(&lifted);
+    let slide_tree: &ShapeTree = &slide_tree;
+
+    let scene = xenon_layout::scene::resolve_scene(slide_tree, slide_w, slide_h);
+    let unpaintable = slide_unpaintable_ids(slide_tree);
     Ok((scene, unpaintable))
 }
 
@@ -293,6 +301,47 @@ fn try_lift_named_part(
         .map(|lifted| lifted.tree)
 }
 
+/// The shape list a **renderer** must paint for one lifted part:
+/// `p:spTree`'s own shapes, followed by `p:cSld/p:controls`' MCE-resolved
+/// fallback pictures ([`xenon_model::tree::LiftedPart::controls`]).
+///
+/// Controls are appended, never prepended: `CT_CommonSlideData` sequences
+/// `p:controls` *after* `p:spTree`, and document order is z-order
+/// (RN-REQ-17), so an ActiveX control's fallback picture paints on top of
+/// the slide's ordinary shapes — which is what real PowerPoint does.
+///
+/// **Why this join happens here and not in the model:** every node in
+/// [`ShapeTree::shapes`] is a typed child of `p:spTree` whose
+/// `ChildRef::ordinal` the writer replays verbatim, so control pictures
+/// (children of `p:controls`, one level up) must not live there — see
+/// `LiftedPart::controls`' own doc comment for the full argument. This
+/// crate is a read-only *renderer*, so it is free to build the joined
+/// view the raster pipeline wants; the returned [`ShapeTree`] is
+/// **render-only** and must never be handed to [`xenon_model::emit`].
+///
+/// Borrows rather than clones in the overwhelmingly common no-controls
+/// case ([`Cow::Borrowed`]) — a `p:controls` element is rare, and a deck
+/// without one pays nothing for this.
+fn shape_tree_for_render(lifted: &xenon_model::tree::LiftedPart) -> Cow<'_, ShapeTree> {
+    if lifted.controls.is_empty() {
+        return Cow::Borrowed(&lifted.tree);
+    }
+    let mut shapes = lifted.tree.shapes.clone();
+    shapes.extend(
+        lifted
+            .controls
+            .iter()
+            .cloned()
+            .map(xenon_model::tree::ShapeNode::Picture),
+    );
+    Cow::Owned(ShapeTree {
+        shapes,
+        unknown_attrs: lifted.tree.unknown_attrs.clone(),
+        unknown: lifted.tree.unknown.clone(),
+        at: lifted.tree.at,
+    })
+}
+
 /// Shared by [`resolve_slide_scene_with_chain`] and
 /// [`render_slide_png_with_chain`] — the same "lift once, hand back both
 /// the unfiltered scene and the unpaintable-id list, let the *render*
@@ -323,6 +372,12 @@ fn resolve_slide_scene_with_chain_and_unpaintable(
         .map_err(|e| RenderSlideError::Lift(format!("{e:?}")))?
         .ok_or(RenderSlideError::NotShapeBearing)?;
 
+    // `p:spTree`'s shapes PLUS `p:cSld/p:controls`' MCE-resolved fallback
+    // pictures, on top -- see `shape_tree_for_render`. Render-only view;
+    // never hand this to the writer.
+    let slide_tree = shape_tree_for_render(&lifted);
+    let slide_tree: &ShapeTree = &slide_tree;
+
     let layout_name = find_rel_target(&package, part_name, SLIDE_LAYOUT_REL_SUFFIX);
     let layout_tree = layout_name
         .as_deref()
@@ -335,13 +390,13 @@ fn resolve_slide_scene_with_chain_and_unpaintable(
         .and_then(|n| try_lift_named_part(&package, n, &xml_limits));
 
     let scene = resolve_scene_with_chain(
-        &lifted.tree,
+        slide_tree,
         layout_tree.as_ref(),
         master_tree.as_ref(),
         slide_w,
         slide_h,
     );
-    let unpaintable = slide_unpaintable_ids(&lifted.tree);
+    let unpaintable = slide_unpaintable_ids(slide_tree);
     Ok((scene, unpaintable))
 }
 
@@ -826,6 +881,12 @@ pub fn resolve_slide_scene_with_theme(
         .map_err(|e| RenderSlideError::Lift(format!("{e:?}")))?
         .ok_or(RenderSlideError::NotShapeBearing)?;
 
+    // `p:spTree`'s shapes PLUS `p:cSld/p:controls`' MCE-resolved fallback
+    // pictures, on top -- see `shape_tree_for_render`. Render-only view;
+    // never hand this to the writer.
+    let slide_tree = shape_tree_for_render(&lifted);
+    let slide_tree: &ShapeTree = &slide_tree;
+
     let layout_name = find_rel_target(&package, part_name, SLIDE_LAYOUT_REL_SUFFIX);
     let layout_tree = layout_name
         .as_deref()
@@ -838,7 +899,7 @@ pub fn resolve_slide_scene_with_theme(
         .and_then(|n| try_lift_named_part(&package, n, &xml_limits));
 
     let mut scene = resolve_scene_with_chain(
-        &lifted.tree,
+        slide_tree,
         layout_tree.as_ref(),
         master_tree.as_ref(),
         slide_w,
@@ -893,7 +954,7 @@ pub fn resolve_slide_scene_with_theme(
     let presentation_raw = presentation_raw_tree(&package, &xml_limits);
 
     let mut fills = resolve_slide_fills_with_chain(
-        &lifted.tree,
+        slide_tree,
         layout_tree.as_ref(),
         master_tree.as_ref(),
         theme_raw,
@@ -901,10 +962,10 @@ pub fn resolve_slide_scene_with_theme(
         &scheme,
     );
 
-    let mut kinds = slide_path_kinds(&lifted.tree);
+    let mut kinds = slide_path_kinds(slide_tree);
 
     let mut strokes = resolve_slide_strokes_with_chain(
-        &lifted.tree,
+        slide_tree,
         layout_tree.as_ref(),
         master_tree.as_ref(),
         theme_raw,
@@ -916,19 +977,19 @@ pub fn resolve_slide_scene_with_theme(
     // same graceful theme_raw degrade as fills/strokes just above: a
     // missing theme still lets a direct p:spPr/a:effectLst shadow
     // resolve, only the style-matrix tier needs the theme tree.
-    let mut shadows = resolve_slide_shadows(&lifted.tree, theme_raw, &clr_map, &scheme);
+    let mut shadows = resolve_slide_shadows(slide_tree, theme_raw, &clr_map, &scheme);
 
     // `shadows`' own effect-category sibling (a:effectRef / a:softEdge) --
     // identical graceful theme_raw degrade, no clr_map/scheme needed at
     // all (a:softEdge has no color tier to resolve).
-    let mut soft_edges = resolve_slide_soft_edges(&lifted.tree, theme_raw);
+    let mut soft_edges = resolve_slide_soft_edges(slide_tree, theme_raw);
 
     // Same "direct properties only, no style-matrix indirection" posture
     // as `styles`/`shadows` above -- `a:headEnd`/`a:tailEnd` have no
     // `p:style`-level fallback in ECMA-376 at all.
-    let mut line_ends = resolve_slide_stroke_arrow_ends(&lifted.tree);
+    let mut line_ends = resolve_slide_stroke_arrow_ends(slide_tree);
 
-    let mut tables = slide_tables(&lifted.tree);
+    let mut tables = slide_tables(slide_tree);
 
     // SmartArt dsp fallbacks -- resolved here (not in
     // `resolve_slide_render_inputs`) because the scheme-color resolution
@@ -936,7 +997,7 @@ pub fn resolve_slide_scene_with_theme(
     // reason `fills`/`strokes` sit here. Slide tree only (no layout/
     // master tier -- see the struct field's own doc comment).
     let diagrams = resolve_slide_diagrams(
-        &lifted.tree,
+        slide_tree,
         &package,
         part_name,
         &xml_limits,
@@ -947,13 +1008,13 @@ pub fn resolve_slide_scene_with_theme(
     let mut widths = (|| {
         let theme_part = package.part(theme_name.as_deref()?)?;
         let theme_tree = theme_part.xml(&xml_limits).ok()?;
-        Some(resolve_slide_stroke_widths(&lifted.tree, theme_tree))
+        Some(resolve_slide_stroke_widths(slide_tree, theme_tree))
     })()
     .unwrap_or_default();
 
     // Direct properties only (no theme/style-ref involved), so this
     // needs no `.unwrap_or_default()` gate the way `widths` does.
-    let mut styles = resolve_slide_stroke_styles(&lifted.tree);
+    let mut styles = resolve_slide_stroke_styles(slide_tree);
 
     // Background resolution is total (always resolves to *something*,
     // defaulting to white) so it does not need the fills/strokes/widths
@@ -1011,7 +1072,7 @@ pub fn resolve_slide_scene_with_theme(
     // degrades to no gradients resolved, same as `fills`' own
     // best-effort posture, not an error.
     let mut gradients: Vec<(ObjectId, LinearGradient)> = resolve_gradients_for(
-        &lifted.tree,
+        slide_tree,
         layout_tree.as_ref(),
         master_tree.as_ref(),
         theme_raw,
@@ -1025,10 +1086,10 @@ pub fn resolve_slide_scene_with_theme(
     // full disclosed v1 scope), so this needs neither `theme_raw` nor the
     // layout/master chain `resolve_gradients_for` above does.
     let path_gradients: Vec<(ObjectId, PathGradient)> =
-        resolve_path_gradients_for(&lifted.tree, &clr_map, &scheme);
+        resolve_path_gradients_for(slide_tree, &clr_map, &scheme);
 
-    let mut unpaintable = slide_unpaintable_ids(&lifted.tree);
-    let mut ole_objects = slide_ole_object_ids(&lifted.tree);
+    let mut unpaintable = slide_unpaintable_ids(slide_tree);
+    let mut ole_objects = slide_ole_object_ids(slide_tree);
 
     // Reuses the same already-computed total-with-defaults `clr_map`/
     // `scheme` as `background` above -- an empty ClrMap/ColorScheme
@@ -1047,7 +1108,7 @@ pub fn resolve_slide_scene_with_theme(
     // `a:lstStyle` source (`placeholder_lst_style_color`) -- no new part
     // lookup or lift needed here either.
     let mut text_runs = resolve_slide_text_runs_with_chain(
-        &lifted.tree,
+        slide_tree,
         layout_tree.as_ref(),
         master_tree.as_ref(),
         master_raw,
@@ -1061,7 +1122,7 @@ pub fn resolve_slide_scene_with_theme(
     // (both slots `None`), which reproduces the pre-theme-awareness
     // Carlito fallback exactly, same best-effort posture as `scheme`.
     let font_scheme = theme_raw.map(read_font_scheme).unwrap_or_default();
-    let mut run_styles = resolve_slide_run_styles(&lifted.tree, &font_scheme);
+    let mut run_styles = resolve_slide_run_styles(slide_tree, &font_scheme);
     // `master_raw` doubles as the master `p:txStyles` alignment/bullet
     // chain's own source too (the same reuse `text_runs` above already
     // documents for the sibling size tier), and `layout_tree`/
@@ -1084,32 +1145,32 @@ pub fn resolve_slide_scene_with_theme(
     // `poi_45541_Footer.pptx` non-placeholder-shape fixture bug it
     // closes).
     let mut paragraph_aligns = resolve_slide_paragraph_aligns_with_chain(
-        &lifted.tree,
+        slide_tree,
         layout_tree.as_ref(),
         master_tree.as_ref(),
         master_raw,
         presentation_raw,
     );
     let mut text_insets = resolve_slide_text_insets_with_chain(
-        &lifted.tree,
+        slide_tree,
         layout_tree.as_ref(),
         master_tree.as_ref(),
     );
-    let mut paragraph_spacing = resolve_slide_paragraph_spacing(&lifted.tree);
+    let mut paragraph_spacing = resolve_slide_paragraph_spacing(slide_tree);
     let mut paragraph_bullets = resolve_slide_paragraph_bullets_with_chain(
-        &lifted.tree,
+        slide_tree,
         layout_tree.as_ref(),
         master_tree.as_ref(),
         master_raw,
     );
 
-    let mut images = resolve_slide_images(&lifted.tree, &package, part_name);
+    let mut images = resolve_slide_images(slide_tree, &package, part_name);
 
     // `a:fillOverlay` gradients over blip-filled shapes (the v1
     // image-slot substitution `apply_fill_overlay_gradients`'s own doc
     // comment discloses) -- after `images`/`gradients` both exist, before
     // the inherited background tiers below merge their own tables in.
-    apply_fill_overlay_gradients(&lifted.tree, &clr_map, &scheme, &mut images, &mut gradients);
+    apply_fill_overlay_gradients(slide_tree, &clr_map, &scheme, &mut images, &mut gradients);
 
     // RD-BG-1's slideLayout tier: a slideLayout's own top-level
     // `p:spTree` shapes that are NOT placeholders are layout-level
