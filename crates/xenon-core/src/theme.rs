@@ -2832,6 +2832,43 @@ pub fn bg_blip_fill_tile(tree: &RawTree) -> Option<BgTileInfo> {
     parse_tile_info_from_span(text)
 }
 
+/// [`bg_solid_fill`]'s `EG_FillProperties` sibling for the gradient-fill
+/// choice: `p:cSld/p:bg/p:bgPr/a:gradFill`, read the identical way
+/// [`shape_grad_fill`] reads a shape's own direct `p:spPr/a:gradFill` --
+/// the same [`parse_gs_lst_and_lin`] grammar (`a:gsLst`'s stops plus
+/// `a:lin@ang`), just sourced from `p:bgPr`'s own direct child instead of
+/// a shape's `UnknownBag`. Same direct-child-only lookup [`bg_solid_fill`]'s
+/// own doc comment already justifies, for the identical reason: a
+/// gradient's own stops are real, arbitrarily nested `a:schemeClr`/
+/// `a:srgbClr` elements a recursive/whole-span scan could mistake for a
+/// direct child (the same real-file regression [`bg_solid_fill`]'s own
+/// `bg_solid_fill_none_for_a_gradient_fill_despite_its_own_nested_schemeclr`
+/// test guards).
+///
+/// `None` when there is no `p:bg`/`p:bgPr` at all, `p:bg` uses `p:bgRef`
+/// instead (see [`resolve_slide_background_gradient`]'s own doc comment
+/// for why that indirection is out of scope here, same as
+/// [`shape_grad_fill`]'s own), `p:bgPr` has some other `EG_FillProperties`
+/// choice (`a:solidFill`/`a:blipFill`/`a:pattFill`/`a:noFill`), its
+/// `a:gsLst` has fewer than two parseable stops, or it uses `a:path`
+/// instead of `a:lin` (radial/rectangular/shape-following background
+/// gradients -- the same disclosed v1 scope [`shape_grad_fill`]'s own doc
+/// comment already states for the per-shape case; no real fixture has
+/// motivated it for a background yet).
+#[must_use]
+pub fn bg_grad_fill(tree: &RawTree) -> Option<GradientFill> {
+    let csld = find_first_by_local_name(tree, tree.root_index(), b"cSld")?;
+    let bg = find_first_by_local_name(tree, csld, b"bg")?;
+    let bg_pr = find_first_by_local_name(tree, bg, b"bgPr")?;
+    let grad_fill = direct_child_by_local_name(tree, bg_pr, b"gradFill")?;
+    let text = std::str::from_utf8(tree.bytes(tree.node(grad_fill).span)).ok()?;
+    let (stops, angle_60000ths) = parse_gs_lst_and_lin(text)?;
+    Some(GradientFill {
+        stops,
+        angle_60000ths,
+    })
+}
+
 /// [`bg_blip_fill_tile`]'s own `a:tile`-attribute-extraction body, shared
 /// with [`bg_style_slot_blip_tile`] (the style-matrix-indirection
 /// counterpart -- a `blipFill` reached through `p:bgRef` has the exact
@@ -3115,6 +3152,124 @@ pub fn resolve_slide_background(
         b: 255,
         a: 255,
     }
+}
+
+/// [`resolve_bg_full`]'s own gradient-fill sibling for one background-
+/// bearing level: a direct `p:bgPr/a:gradFill` ([`bg_grad_fill`]), each
+/// stop's own color reference resolved through the identical two-step
+/// [`resolve_shape_gradient_fill`] already uses for a shape's own direct
+/// gradient ([`resolve_fill_color_ref`] then [`apply_color_transforms`]),
+/// then sorted by `pos` the same stable-sort way. `None` when this level's
+/// own `p:bgPr` has no direct `a:gradFill` at all ([`bg_grad_fill`]'s own
+/// doc comment has the full list of reasons), or any stop's own color
+/// reference fails to resolve (e.g. an unmapped `schemeClr` slot) --
+/// [`resolve_slide_background_gradient`]'s own per-level building block,
+/// the same relationship [`resolve_bg_full`] has to
+/// [`resolve_slide_background`].
+#[must_use]
+fn resolve_bg_gradient_full(
+    tree: &RawTree,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedGradient> {
+    let grad = bg_grad_fill(tree)?;
+    let mut stops: Vec<ResolvedGradientStop> = grad
+        .stops
+        .iter()
+        .map(|s| {
+            let rgb = resolve_fill_color_ref(&s.fill.base, clr_map, scheme)?;
+            Some(ResolvedGradientStop {
+                pos: s.pos,
+                color: apply_color_transforms((rgb.r, rgb.g, rgb.b), &s.fill.transforms),
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    stops.sort_by_key(|s| s.pos);
+    Some(ResolvedGradient {
+        stops,
+        angle_60000ths: grad.angle_60000ths,
+    })
+}
+
+/// [`resolve_slide_background`]'s own `EG_FillProperties` sibling for the
+/// gradient-fill choice -- mirrors [`crate::image::
+/// resolve_slide_background_image`]'s own "dedicated, independent sibling
+/// chain" precedent for `a:blipFill` (that function's own doc comment),
+/// applied here to `a:gradFill` instead of a picture fill. Walks the
+/// identical slide -> layout -> master three levels, in the same order,
+/// each against its own [`effective_clr_map`] the same `p:clrMapOvr`-aware
+/// way [`resolve_slide_background`] already does -- the first level whose
+/// own direct `p:bgPr/a:gradFill` ([`resolve_bg_gradient_full`]) resolves
+/// wins.
+///
+/// **Independent of, not integrated with, [`resolve_slide_background`]'s
+/// own solid-color chain** -- same disclosed-gap posture
+/// [`crate::image::resolve_slide_background_image`]'s own doc comment
+/// already states for its own relationship to that same solid-color
+/// chain: a slide whose own `p:bg` is a `gradFill` (so the solid-color
+/// chain finds nothing at the slide level -- `bg_solid_fill`/`bg_style_ref`
+/// both `None` -- and falls through to a layout's/master's own solid
+/// color) can therefore end up with *both* a resolved gradient here *and*
+/// a resolved, deeper-level solid color from that other chain at the same
+/// time; the caller (`crate::render::resolve_slide_scene_with_theme`)
+/// applies a fixed priority (background image, when present, painted
+/// last/topmost; this gradient next; the total-with-defaults flat color
+/// underneath everything -- never more than one of the three *replacing*
+/// the others at this level, matching how `background_image` already
+/// layers over `background`) rather than this function itself trying to
+/// out-rank a shallower level's own solid `p:bg`. Making a real, present
+/// `p:bg` at any fill kind fully block a deeper level's inheritance the
+/// way ECMA-376 actually specifies (regardless of whether *this*
+/// codebase's resolver recognizes that particular fill kind) is that same
+/// pre-existing, separate, disclosed gap -- not a new one this function
+/// introduces.
+///
+/// **`p:bgRef` style-matrix indirection to a gradient style-list entry is
+/// out of scope here**, same "direct properties first, style-ref later"
+/// narrow initial slice [`shape_grad_fill`]'s own doc comment already
+/// states for the per-shape case: `None` at a level whose own `p:bg` uses
+/// `p:bgRef` instead of a direct `p:bgPr/a:gradFill`, even one that
+/// happens to point at a theme `a:bgFillStyleLst`/`a:fillStyleLst`
+/// gradient entry.
+///
+/// Real-file motivation: `Test_Examples/pptx/poi_45541_Footer.pptx`'s
+/// slideMaster1 authors exactly `<p:bg><p:bgPr><a:gradFill><a:gsLst>
+/// <a:gs pos="0"><a:schemeClr val="bg1"/></a:gs><a:gs pos="100000">
+/// <a:schemeClr val="bg1"><a:gamma/><a:shade val="46275"/><a:invGamma/>
+/// </a:schemeClr></a:gs></a:gsLst><a:lin ang="5400000" scaled="1"/>
+/// </a:gradFill>...</p:bgPr></p:bg>` (confirmed against the real part;
+/// `p:clrMap bg1="dk2"` and `theme1.xml`'s `dk2` is `srgbClr
+/// val="0066CC"`), with neither slide1 nor slideLayout2 authoring a
+/// `p:bg` of their own -- before this function existed, `resolve_slide_
+/// background`'s own solid-color-only chain found nothing recognizable
+/// at any of the three levels (a gradient is invisible to it by design)
+/// and fell through to its own hardcoded opaque-white default, painting
+/// the entire canvas flat white instead of the top-to-bottom blue
+/// gradient real PowerPoint renders. `poi_45541_Header.pptx` and
+/// `poi_45545_Comment.pptx` share the identical master-level gradient
+/// (same sibling-export family).
+#[must_use]
+pub fn resolve_slide_background_gradient(
+    slide_tree: &RawTree,
+    layout_tree: Option<&RawTree>,
+    master_tree: Option<&RawTree>,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedGradient> {
+    let clr_map_slide = effective_clr_map(Some(slide_tree), clr_map);
+    let clr_map_layout = effective_clr_map(layout_tree, clr_map);
+    let levels: [(Option<&RawTree>, &ClrMap); 3] = [
+        (Some(slide_tree), &clr_map_slide),
+        (layout_tree, &clr_map_layout),
+        (master_tree, clr_map),
+    ];
+    for (tree, level_map) in levels {
+        let Some(tree) = tree else { continue };
+        if let Some(grad) = resolve_bg_gradient_full(tree, level_map, scheme) {
+            return Some(grad);
+        }
+    }
+    None
 }
 
 /// Like [`resolve_slide_strokes`], but with line/stroke color
@@ -8738,6 +8893,194 @@ mod tests {
         assert_eq!(
             (resolved.r, resolved.g, resolved.b, resolved.a),
             (255, 255, 255, 255)
+        );
+    }
+
+    // ---- p:bgPr/a:gradFill (bg_grad_fill, resolve_slide_background_gradient) --
+
+    #[test]
+    fn bg_grad_fill_reads_bgprs_own_two_stop_gradient_and_linear_angle() {
+        let xml = sld_with_bg(concat!(
+            r#"<p:bg><p:bgPr><a:gradFill><a:gsLst>"#,
+            r#"<a:gs pos="0"><a:srgbClr val="0066CC"/></a:gs>"#,
+            r#"<a:gs pos="100000"><a:srgbClr val="00305F"/></a:gs>"#,
+            r#"</a:gsLst><a:lin ang="5400000" scaled="1"/></a:gradFill></p:bgPr></p:bg>"#,
+        ));
+        let grad = bg_grad_fill(&parse_bytes(&xml)).expect("reads the direct gradFill");
+        assert_eq!(grad.angle_60000ths, 5_400_000);
+        assert_eq!(
+            grad.stops,
+            vec![
+                GradientStop {
+                    pos: 0,
+                    fill: FillRef {
+                        base: FillColorRef::Srgb(Rgb {
+                            r: 0x00,
+                            g: 0x66,
+                            b: 0xCC
+                        }),
+                        transforms: vec![],
+                    },
+                },
+                GradientStop {
+                    pos: 100_000,
+                    fill: FillRef {
+                        base: FillColorRef::Srgb(Rgb {
+                            r: 0x00,
+                            g: 0x30,
+                            b: 0x5F
+                        }),
+                        transforms: vec![],
+                    },
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn bg_grad_fill_none_for_solid_fill_bgref_no_bg_or_a_single_stop() {
+        assert_eq!(bg_grad_fill(&parse_bytes(&sld_with_bg(""))), None);
+        let solid_xml = sld_with_bg(
+            r#"<p:bg><p:bgPr><a:solidFill><a:srgbClr val="336699"/></a:solidFill></p:bgPr></p:bg>"#,
+        );
+        assert_eq!(
+            bg_grad_fill(&parse_bytes(&solid_xml)),
+            None,
+            "a solidFill background must not resolve as if it were a gradFill"
+        );
+        let bgref_xml = sld_with_bg(
+            r#"<p:bg><p:bgRef idx="1001"><a:schemeClr val="accent1"/></p:bgRef></p:bg>"#,
+        );
+        assert_eq!(
+            bg_grad_fill(&parse_bytes(&bgref_xml)),
+            None,
+            "p:bgRef never carries a direct gradFill of its own"
+        );
+        // A single stop is schema-legal but unresolvable here -- see
+        // bg_solid_fill_none_for_a_gradient_fill_despite_its_own_nested_schemeclr's
+        // own doc comment for the identical one-stop fixture on the
+        // solid-fill side; parse_gs_lst needs at least two.
+        let one_stop_xml = sld_with_bg(concat!(
+            r#"<p:bg><p:bgPr><a:gradFill><a:gsLst>"#,
+            r#"<a:gs pos="73000"><a:schemeClr val="accent3"><a:lumMod val="75000"/></a:schemeClr></a:gs>"#,
+            r#"</a:gsLst></a:gradFill><a:effectLst/></p:bgPr></p:bg>"#,
+        ));
+        assert_eq!(bg_grad_fill(&parse_bytes(&one_stop_xml)), None);
+    }
+
+    #[test]
+    fn resolve_slide_background_gradient_prefers_slide_over_layout_over_master() {
+        let (scheme, map) = scheme_and_map();
+        let slide = parse_bytes(&sld_with_bg(concat!(
+            r#"<p:bg><p:bgPr><a:gradFill><a:gsLst>"#,
+            r#"<a:gs pos="0"><a:srgbClr val="FF0000"/></a:gs>"#,
+            r#"<a:gs pos="100000"><a:srgbClr val="000000"/></a:gs>"#,
+            r#"</a:gsLst><a:lin ang="0"/></a:gradFill></p:bgPr></p:bg>"#,
+        )));
+        let layout = parse_bytes(&sld_with_bg(concat!(
+            r#"<p:bg><p:bgPr><a:gradFill><a:gsLst>"#,
+            r#"<a:gs pos="0"><a:srgbClr val="00FF00"/></a:gs>"#,
+            r#"<a:gs pos="100000"><a:srgbClr val="000000"/></a:gs>"#,
+            r#"</a:gsLst><a:lin ang="0"/></a:gradFill></p:bgPr></p:bg>"#,
+        )));
+        let resolved =
+            resolve_slide_background_gradient(&slide, Some(&layout), None, &map, &scheme)
+                .expect("the slide's own direct gradFill resolves");
+        assert_eq!(
+            (resolved.stops[0].color.r, resolved.stops[0].color.g, resolved.stops[0].color.b),
+            (0xFF, 0, 0),
+            "the slide's own gradient must win over the layout's"
+        );
+    }
+
+    #[test]
+    fn resolve_slide_background_gradient_none_when_nothing_resolves() {
+        let (scheme, map) = scheme_and_map();
+        let slide = parse_bytes(&sld_with_bg(""));
+        assert_eq!(
+            resolve_slide_background_gradient(&slide, None, None, &map, &scheme),
+            None,
+            "unlike resolve_slide_background, this chain has no white-default -- \
+             None here correctly leaves SlideSceneWithFills::background_gradient \
+             absent so the flat background color underneath keeps showing through"
+        );
+    }
+
+    /// Real-file-caught regression, the fix this test pins: `Test_Examples/
+    /// pptx/poi_45541_Footer.pptx` (and its sibling exports
+    /// `poi_45541_Header.pptx`/`poi_45545_Comment.pptx`) author no `p:bg` on
+    /// either slide1 or slideLayout2, and slideMaster1's own `p:bg` is a
+    /// two-stop `a:gradFill`/`a:lin` (`bg1` at `pos="0"`, `bg1` shaded to
+    /// `46275%` at `pos="100000"`, `ang="5400000"` -- confirmed against the
+    /// real part). Before `resolve_slide_background_gradient` existed,
+    /// `resolve_slide_background`'s own solid-color-only chain found
+    /// nothing recognizable at any of the three levels (a gradient is
+    /// invisible to it by design) and fell through to its own hardcoded
+    /// opaque-white default -- this fixture rendered a flat white canvas
+    /// instead of the top-to-bottom blue gradient real PowerPoint shows.
+    #[test]
+    fn resolve_slide_background_gradient_resolves_the_real_poi_45541_master_gradient_through_the_full_chain(
+    ) {
+        // bg1 -> dk2 -> 0066CC, the real fixture's own p:clrMap/theme1.xml
+        // mapping (scheme_and_map()'s own bg1 -> lt1 -> white default does
+        // not match this real file, so this test builds its own).
+        let mut scheme = ColorScheme::default();
+        scheme.rgb[2] = Some(Rgb {
+            r: 0x00,
+            g: 0x66,
+            b: 0xCC,
+        }); // dk2
+        let mut map = ClrMap::default();
+        map.target_slot[0] = Some("dk2"); // bg1 -> dk2
+
+        let slide = parse_bytes(&sld_with_bg(""));
+        let layout = parse_bytes(&sld_with_bg(""));
+        let master = parse_bytes(&sld_with_bg(concat!(
+            r#"<p:bg><p:bgPr><a:gradFill rotWithShape="0"><a:gsLst>"#,
+            r#"<a:gs pos="0"><a:schemeClr val="bg1"/></a:gs>"#,
+            r#"<a:gs pos="100000"><a:schemeClr val="bg1"><a:gamma/><a:shade val="46275"/><a:invGamma/></a:schemeClr></a:gs>"#,
+            r#"</a:gsLst><a:lin ang="5400000" scaled="1"/></a:gradFill><a:effectLst/></p:bgPr></p:bg>"#,
+        )));
+
+        let resolved = resolve_slide_background_gradient(
+            &slide,
+            Some(&layout),
+            Some(&master),
+            &map,
+            &scheme,
+        )
+        .expect("the master's own direct gradFill resolves through the full chain");
+
+        assert_eq!(resolved.angle_60000ths, 5_400_000);
+        assert_eq!(resolved.stops.len(), 2);
+        assert_eq!(resolved.stops[0].pos, 0);
+        assert_eq!(
+            (
+                resolved.stops[0].color.r,
+                resolved.stops[0].color.g,
+                resolved.stops[0].color.b
+            ),
+            (0x00, 0x66, 0xCC),
+            "the first stop's own bg1, unshaded, must resolve to dk2's 0066CC"
+        );
+        assert_eq!(resolved.stops[1].pos, 100_000);
+        let expected_second_stop =
+            apply_color_transforms((0x00, 0x66, 0xCC), &[ColorTransformOp::Shade(46_275)]);
+        assert_eq!(
+            (
+                resolved.stops[1].color.r,
+                resolved.stops[1].color.g,
+                resolved.stops[1].color.b
+            ),
+            (
+                expected_second_stop.r,
+                expected_second_stop.g,
+                expected_second_stop.b
+            ),
+            "the second stop's own bg1 shaded 46275% must resolve through the same \
+             apply_color_transforms path a shape's own gradient stops already use \
+             (a:gamma/a:invGamma silently skipped, same disclosed scope gap as \
+             every other color-bearing element in this module)"
         );
     }
 
