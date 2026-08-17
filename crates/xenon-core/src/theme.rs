@@ -965,10 +965,55 @@ pub fn lst_style_level_solid_fill(body_bag: &UnknownBag, level: u8) -> Option<Fi
     let lvl_text = &text[lvl_start..lvl_end];
     let def_rpr_start = find_tag_start(lvl_text, "defRPr")?;
     let def_rpr_end = find_tag_close(lvl_text, def_rpr_start, "defRPr")?;
-    let def_rpr_text = &lvl_text[def_rpr_start..def_rpr_end];
-    let solid_fill_start = find_tag_start(def_rpr_text, "solidFill")?;
-    let solid_fill_end = find_tag_close(def_rpr_text, solid_fill_start, "solidFill")?;
-    color_ref_in(&def_rpr_text[solid_fill_start..solid_fill_end])
+    def_rpr_text_fill_ref(&lvl_text[def_rpr_start..def_rpr_end])
+}
+
+/// One `a:defRPr` span's own text-fill color reference, covering **both**
+/// `EG_FillProperties` choices a real `a:defRPr` uses for text: its
+/// `a:solidFill` first, then — absent that — its `a:gradFill`'s own
+/// **first `a:gs` stop**.
+///
+/// **The gradient branch is a disclosed flat approximation**, and the
+/// real file that forces it is `Test_Examples/pptx/poi_KEY02.pptx`: both
+/// its slideMaster's `p:titleStyle` and its slideLayout1's `subTitle`
+/// placeholder `a:lstStyle` colour their text with
+///
+/// ```xml
+/// <a:gradFill flip="none" rotWithShape="1"><a:gsLst>
+///   <a:gs pos="0"><a:schemeClr val="tx1"/></a:gs>
+///   <a:gs pos="86000"><a:schemeClr val="tx1"/></a:gs>
+/// </a:gsLst><a:lin ang="5400000" scaled="0"/><a:tileRect/></a:gradFill>
+/// ```
+///
+/// — a *degenerate* gradient (both stops the same colour, here `tx1`,
+/// which that master's own `p:clrMap tx1="lt1"` maps to white). Reading
+/// only `a:solidFill` found nothing at any tier, so every run fell to
+/// the engine's terminal black default and the whole slide rendered
+/// black-on-olive where PowerPoint renders white-on-olive. This engine
+/// paints a glyph run with one flat colour (`GlyphRunPaint` carries a
+/// single `Rgba8`, not a shader), so a genuinely multi-coloured text
+/// gradient cannot be reproduced exactly here either way; taking the
+/// `pos=0` stop is exact for the degenerate case above — by far the most
+/// common authored form, since it is what PowerPoint's own UI writes for
+/// a plain coloured title — and a far better answer than black for the
+/// rest. `None` when the span has neither choice, or neither resolves a
+/// colour reference.
+fn def_rpr_text_fill_ref(def_rpr_text: &str) -> Option<FillRef> {
+    if let Some(solid_fill_start) = find_tag_start(def_rpr_text, "solidFill") {
+        if let Some(solid_fill_end) = find_tag_close(def_rpr_text, solid_fill_start, "solidFill") {
+            if let Some(fill) = color_ref_in(&def_rpr_text[solid_fill_start..solid_fill_end]) {
+                return Some(fill);
+            }
+        }
+    }
+    let grad_start = find_tag_start(def_rpr_text, "gradFill")?;
+    let grad_end = find_tag_close(def_rpr_text, grad_start, "gradFill")?;
+    let grad_text = &def_rpr_text[grad_start..grad_end];
+    // `find_tag_start` matches whole local tag names, so this needle
+    // finds the first real `a:gs`, never the enclosing `a:gsLst`.
+    let gs_start = find_tag_start(grad_text, "gs")?;
+    let gs_end = find_tag_close(grad_text, gs_start, "gs")?;
+    color_ref_in(&grad_text[gs_start..gs_end])
 }
 
 /// `a:lvlNpPr`'s own tag name for a 0-based paragraph list level — the
@@ -1074,10 +1119,7 @@ pub fn master_tx_style_solid_fill(
     let lvl_text = &style_text[lvl_start..lvl_end];
     let def_rpr_start = find_tag_start(lvl_text, "defRPr")?;
     let def_rpr_end = find_tag_close(lvl_text, def_rpr_start, "defRPr")?;
-    let def_rpr_text = &lvl_text[def_rpr_start..def_rpr_end];
-    let solid_fill_start = find_tag_start(def_rpr_text, "solidFill")?;
-    let solid_fill_end = find_tag_close(def_rpr_text, solid_fill_start, "solidFill")?;
-    color_ref_in(&def_rpr_text[solid_fill_start..solid_fill_end])
+    def_rpr_text_fill_ref(&lvl_text[def_rpr_start..def_rpr_end])
 }
 
 /// Fully resolve [`master_tx_style_solid_fill`]'s own base color + LR-A2
