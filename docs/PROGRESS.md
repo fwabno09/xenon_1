@@ -438,8 +438,199 @@
   `<a:noFill/>` the shadow PowerPoint draws is a red 1px outline tracing
   the borders ~9.4px down-right. That is 100% of the remaining 3620-pixel
   residual and wants its own ticket.
+- **Hundred-thirty-third run** (branch `fidelity8/presets2`, isolated
+  worktree): implements the `flowChartMagneticDisk` and `smileyFace`
+  `prstGeom` presets (App K B.9, RN-REQ-16) -- a real bug on
+  `Test_Examples/pptx/lo_oox_ThemeShapesReference.pptx` slide 1,
+  root-caused by rendering this engine's own CLI output against a real
+  PowerPoint 16.0 COM-automation export and diffing pixels.
+  **Confirmed bug, against the real fixture's own raw XML, not
+  assumed**: slide 1's `p:spTree` authors exactly three preset
+  geometries -- `prst="flowChartMagneticDisk"` ("Flowchart: Magnetic
+  Disk 3", `<a:avLst/>`, ext `1197386x1021184`), `prst="smileyFace"`
+  ("Smiley Face 4", `<a:avLst><a:gd name="adj" fmla="val 4653"/>`, ext
+  `1812367x1634247`) and `prst="rect"` (a `p:pic`). Neither of the first
+  two was in `xenon_core::shape_kind::preset_name_kind`'s match arms, so
+  both fell through to the `PathKind::Rect` bounding-box fallback and
+  painted as plain filled rectangles -- the identical "unrecognized
+  preset, silent `Rect` fallback" failure mode runs 117/118 (`rightArrow`
+  /`leftArrow`, `curvedConnector2`-`5`) and the `snip1Rect`/
+  `snip2SameRect` run already closed for other presets.
+  **Geometry derived from Apache POI's own vendored copy of
+  `presetShapeDefinitions.xml`** (`poi/src/main/resources/org/apache/
+  poi/sl/draw/geom/`, `trunk`, fetched via `curl` -- Apache-2.0, the
+  same license-compatible source runs 117/118 cite; **not** bulk-
+  vendored into this repo, both presets transcribed individually, as
+  those runs did). `flowChartMagneticDisk` at lines 7858-7918 of the
+  fetched copy, `smileyFace` at 15951-16066.
+  **Both presets are this engine's first genuinely multi-sub-path
+  ones**, and that -- not the outline alone -- is what the fix is about:
+  - `flowChartMagneticDisk` (`<a:path w="6" h="6">`, three sub-paths):
+    a `stroke="false"` filled cylinder silhouette (`moveTo (0,1)`,
+    `arcTo wR=3 hR=1 stAng=cd2 swAng=cd2`, `lnTo (6,5)`, `arcTo wR=3
+    hR=1 stAng=0 swAng=cd2`, `close`), a `fill="none"` **stroke-only**
+    half-ellipse lip arc across the top disk face (`moveTo (6,1)`,
+    `arcTo wR=3 hR=1 stAng=0 swAng=cd2`) -- the line that makes it read
+    as a drum rather than a rounded rectangle -- and a `fill="none"`
+    repeat of the silhouette supplying its stroke. Resolving DrawingML's
+    own `arcTo` rule (center placed so the *current* point sits at
+    `stAng`) puts the two arc centers at local `(0,-2/3)`/`(0,2/3)`,
+    both radii `(1,1/3)`. No `<a:avLst>` at all; its only `<a:gdLst>`
+    entry (`y3 = */ h 5 6`) feeds the text `<a:rect>`, not the outline.
+  - `smileyFace` (four sub-paths, `<a:path>` attribute-free so the
+    shape's own `[0,w]x[0,h]` box): a `stroke="false"` filled face that
+    is *exactly* the inscribed ellipse `PathKind::Ellipse` already
+    paints; a `fill="darkenLess"` pair of eyes (radii `w*1125/21600` /
+    `h*1125/21600`, centers `(6215+1125)/21600` and `(13135+1125)/21600`
+    across -- which sum to exactly `21600`, i.e. symmetric); a
+    `fill="none"` stroke-only `quadBezTo` mouth; and a `fill="none"`
+    repeat of the face for its stroke. One signed `adj` (default `4653`,
+    `pin -4653 adj 4653`) driving the mouth only -- **a negative `adj`
+    legitimately draws a frown** and is supported, not clamped away.
+    The mouth's `x1 = */ w 4969 21699` denominator quirk (`21699`, not
+    the `21600` every sibling guide uses) is reproduced deliberately
+    rather than "corrected", and pinned by a test.
+  **Fix**:
+  - `crates/xenon-raster/src/scene.rs`: two new `PathKind` variants,
+    `FlowChartMagneticDisk` (no fields) and `SmileyFace { adj: i32 }`
+    (raw, clamped at evaluation -- the same split `RoundRect`/
+    `Snip1Rect` already use), plus four new evaluation methods:
+    `disk_points` (closed silhouette), `disk_lip_points` (open cubic
+    lip), `smiley_eye_local_rects` (the two eyes as local-frame boxes)
+    and `smiley_mouth_points` (the `quadBezTo`, degree-elevated to its
+    exact cubic equivalent). All four are **`w`/`h`-free**: verified
+    that every guide reaching either `<a:pathLst>` is a plain fraction
+    of `w` or of `h` independently with **no `ss = min(w,h)` cross-
+    dimension term** (`smileyFace`'s only trigonometric guides,
+    `idx`/`idy`/`il`/`ir`/`it`/`ib`, feed the text `<a:rect>` only), so
+    fixed local-frame fractions are exact at every aspect ratio -- the
+    `Dodecagon` posture, not the `RightArrow`/`Snip1Rect` one.
+  - `crates/xenon-core/src/shape_kind.rs`: the two new match arms +
+    `SMILEY_FACE_DEFAULT_ADJ = 4_653`.
+  - `crates/xenon-raster/src/render.rs`: two new `paint_scene` arms.
+    Each issues **several backend calls** to stand in for the presets'
+    multiple sub-paths -- the technique `PathKind::Rect`'s own
+    connector-arrowhead branch already uses -- with **no new
+    `RasterBackend` method and no change to the path system**: the disk
+    reuses `fill_quad_polygon*`/`stroke_quad_polygon` + the existing
+    open-curve `stroke_quad_curve` for its lip; the smiley reuses the
+    `Ellipse` arm's own `fill_quad_ellipse*`/`stroke_quad_ellipse` for
+    the face, the same pair on each eye's own device **sub-quad** (new
+    `local_rect_quad` helper, built on the existing
+    `quad_polygon_device_points`, so eyes rotate/flip/shear with the
+    face -- RN-REQ-16), and `stroke_quad_curve` for the mouth. Also
+    routes `smileyFace` onto `paint_outer_shadow`'s elliptical-ring
+    branch, since its silhouette *is* the inscribed ellipse.
+  - `crates/xenon-raster/src/backend.rs`: `QUARTER_ARC_KAPPA` widened
+    from private to `pub(crate)` so `disk_lip_points` reuses the exact
+    same constant `quad_round_rect_path`'s own corner arcs do, rather
+    than duplicating the literal. **One-character change, nothing else
+    in that file.**
+  **Two disclosed approximations, both stated in the code's own doc
+  comments and neither silently under-delivered**:
+  1. *Silhouette flattening.* Every path builder in `crate::backend`
+     emits a single sub-path and none accepts a **closed curved**
+     outline (`stroke_quad_curve` is deliberately open and has no fill
+     counterpart -- its own doc comment says so). So the disk's two
+     half-ellipses are painted as `DISK_ARC_SEGMENTS = 60` straight
+     chords per arc rather than true conics. `60` splits `180°` into
+     exact `3°` steps -- an exact multiple of the `0.25°` granularity of
+     `xenon_layout::affine::sincos_60kdeg`, this project's own pinned
+     integer sine table, so **every vertex is a table entry, never an
+     `f32::sin` call**, and the outline is bit-identical across
+     platforms (the determinism posture `backend.rs`'s own gradient-axis
+     code already states). Deviation from the true arc: `1 - cos 1.5° =
+     3.43e-4` of the arc's radius -- under `0.22` device px even for a
+     disk spanning a full 1280px canvas, under `0.03` px at the driving
+     fixture's own size. The lip arc, being *open*, needs no flattening
+     and uses exact kappa cubics.
+  2. *`darkenLess`.* ECMA-376's `ST_PathFillMode` value `darkenLess`
+     (the smiley's eye sub-path) is specified only qualitatively -- the
+     standard gives **no numeric factor anywhere**, so there is no spec
+     number to transcribe. `SMILEY_EYE_DARKEN_LESS_SHADE = 62_500` was
+     **measured**, not invented: real PowerPoint paints this fixture's
+     eyes `#859275` over an `accent1` = `#A5B592` face, which an
+     `a:shade` of exactly `62500` reproduces to within 1/255 on all
+     three channels (the neighbouring `60000`/`65000` miss by 2-3
+     counts and fail the test). Routed through
+     `xenon_layout::color`'s own already-tested, float-free, integer
+     linear-sRGB `Shade` op rather than a bespoke darkening formula.
+  **Verified, red-then-green, with real command output**: new hermetic
+  e2e `crates/xenon-core/tests/preset_geometry_shapes_round7.rs`
+  (`real_pptx_bytes_render_magnetic_disk_and_smiley_face_as_their_true_
+  geometry`) -- real `.pptx` bytes through `render_slide_png_with_theme`,
+  four 120x80px shapes (a deliberately **non-square** 3:2 box) on a
+  560x80 slide: a `rect` control, the disk, `smileyFace` at `adj=4653`
+  and `smileyFace` at `adj=-4653`. Every "must be white" sample point
+  sits *inside* the shape's own bounding box, so a regression to `Rect`
+  flips it red; every "must be line-colored" point (blue 4px `a:ln` over
+  a red fill) proves a stroke-only sub-path a bounding-box fallback
+  cannot draw at all. **Proved red**: with the two match arms
+  temporarily renamed, the test fails at the disk's top-left corner with
+  `left: [255,0,0,255] right: [255,255,255,255]` -- the literal
+  bounding-box fill. Plus new unit tests: `shape_kind.rs` x4
+  (`prst_geom_kind_reads_flow_chart_magnetic_disk_as_its_own_kind_not_
+  rect`, `..._reads_smiley_face_with_the_authored_adj`, `..._with_no_
+  override_as_the_ecma_default_4653`, `..._carries_a_negative_smiley_
+  face_adj_through_unclamped`); `scene.rs` x7 (`disk_points_trace_the_
+  cylinder_silhouette_not_its_bounding_box`, `disk_lip_points_are_an_
+  open_two_segment_cubic_across_the_disk_face`, `smiley_eye_local_rects_
+  are_a_symmetric_pair_inside_the_face`, `smiley_mouth_points_bow_
+  downward_at_the_default_adj`, `..._bow_upward_at_a_negative_adj`,
+  `..._clamp_adj_to_the_presets_own_symmetric_pin_range`,
+  `round8_geometry_accessors_are_none_for_other_kinds`,
+  `round8_kinds_are_not_static_polygon_kinds`); `render.rs` x3
+  (`smiley_eye_fill_matches_the_real_powerpoint_exports_own_measured_
+  eye_color`, `smiley_eye_fill_preserves_the_fills_own_alpha`,
+  `local_rect_quad_follows_a_rotated_quad_rather_than_an_axis_aligned_
+  box`). Plus a **real-fixture** test in `crates/xenon-core/tests/
+  render_e2e.rs` (`real_world_theme_shapes_reference_slide1_paints_a_
+  cylinder_and_a_face_not_two_rectangles`) gated on
+  `test_examples_pptx_or_skip`, whose every expected value is the
+  corresponding pixel of the real PowerPoint export -- *not* a value read
+  back out of this engine: disk body `(204,216,231)` and face
+  `(165,181,146)` byte-identical, eyes within 1/255 of PowerPoint's own
+  `#859275`, all five sampled bounding-box corners white, and the two
+  stroke-only sub-paths found by scanning an 8-row window (deliberately
+  not pinned to one row, since the stroke-AA offset below is real).
+  Verified **both** ways: green with the fixture temporarily staged into
+  the worktree (`82 passed; 0 failed` for the whole `render_e2e` binary),
+  and taking its documented `SKIPPED:` path with it absent.
+  Runs: `cargo test -p xenon-raster --lib` **207 passed, 0 failed**;
+  `cargo test -p xenon-core` **all binaries ok, 0 failed** (note: in an
+  isolated worktree the `Test_Examples/`-backed real-world tests take
+  their documented `SKIPPED:` path, since that corpus is untracked and
+  lives only in the primary checkout); `cargo clippy -p xenon-raster -p
+  xenon-core --all-targets` **0 errors**, no new warning in any touched
+  file.
+  **Pixel evidence** -- `xenon render Test_Examples/pptx/
+  lo_oox_ThemeShapesReference.pptx --slide 1 --scale 1.0` vs the real
+  PowerPoint 16.0 COM export (1280x720, `points * 96/72`), whole slide:
+  differing px `15541 (1.6863%) -> 8775 (0.9521%)`; at max-channel-diff
+  `>8`, `11290 (1.2250%) -> 3841 (0.4168%)`; at `>32`, `9343 (1.0138%)
+  -> 1635 (0.1774%)`. Per shape at `>8`: disk `1598 -> 1228`, smiley
+  `8536 -> 1457`. Under a +-1px-shift-tolerant comparison (which
+  discounts sub-pixel stroke placement) at `>32`: whole slide `8398
+  (0.9112%) -> 337 (0.0366%)`, smiley `7173 -> 41`, disk `1224 -> 295`.
+  **The entire remaining residual on both shapes is stroke
+  antialiasing, not geometry**, and is *pre-existing engine-wide*: real
+  PowerPoint snaps a hairline onto one pixel column (e.g. disk left
+  edge, `x=59`: `(52,78,109)` with white either side) while this engine
+  antialiases it across two (`x=58 (154,167,182)`, `x=59
+  (128,147,170)`) -- the identical signature appears on the smiley's
+  face outline, which goes through the untouched `PathKind::Ellipse`
+  stroke path. Not this ticket's bug and deliberately not chased here.
+  The remaining `5133` differing px in the slide's lower third are the
+  `p:pic` JPEG (max channel diff `36`), untouched and out of scope.
+  **Scope discipline, per this run's own ticket**: only these two
+  presets. No other preset added speculatively, no bulk import of
+  `presetShapeDefinitions.xml`, no WordArt/SmartArt/chart/3D work, and
+  **no architectural change to the path system** -- the multi-sub-path
+  question was resolved by issuing several existing backend calls per
+  arm, with zero new `RasterBackend` methods.
 - **Hundred-twenty-eighth run** (branch `fidelity7/fillrect-inset`, isolated
   worktree): implements ECMA-376 §20.1.8.55's `a:stretch/a:fillRect`
+  destination-rect inset for slide background picture fills
   destination-rect inset for slide background picture fills
   (`p:bg/p:bgPr/a:blipFill`) -- a real bug on `Test_Examples/pptx/
   lo_sd_n821567.pptx` slide1, root-caused by rendering this engine's own
