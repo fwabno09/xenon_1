@@ -199,6 +199,34 @@ pub fn preset_name_kind(prst: &str, av_lst_text: &str) -> PathKind {
             adj2: extract_named_adj_guide_value(text, "adj2")
                 .unwrap_or(CURVED_CONNECTOR_DEFAULT_ADJ),
         },
+        // `bentConnector2..5`: the straight-segment elbow siblings of the
+        // `curvedConnector*` family just above, same `avLst` guide names
+        // (`adj1`/`adj2`/`adj3`, each defaulting to `50000`, deliberately
+        // unclamped for the same reason) and the same never-filled open
+        // path. Confirmed real-file bug: `Test_Examples/pptx/
+        // lo_oox_connectorConnection.pptx` slide1's one `p:cxnSp` authors
+        // `bentConnector5` (`adj1=-10489, adj2=50000, adj3=110489`) and
+        // previously fell through to `_ => PathKind::Rect`, stroking the
+        // connector's own bounding-box outline instead of its route.
+        "bentConnector2" => PathKind::BentConnector2,
+        "bentConnector3" => PathKind::BentConnector3 {
+            adj1: extract_named_adj_guide_value(text, "adj1")
+                .unwrap_or(CURVED_CONNECTOR_DEFAULT_ADJ),
+        },
+        "bentConnector4" => PathKind::BentConnector4 {
+            adj1: extract_named_adj_guide_value(text, "adj1")
+                .unwrap_or(CURVED_CONNECTOR_DEFAULT_ADJ),
+            adj2: extract_named_adj_guide_value(text, "adj2")
+                .unwrap_or(CURVED_CONNECTOR_DEFAULT_ADJ),
+        },
+        "bentConnector5" => PathKind::BentConnector5 {
+            adj1: extract_named_adj_guide_value(text, "adj1")
+                .unwrap_or(CURVED_CONNECTOR_DEFAULT_ADJ),
+            adj2: extract_named_adj_guide_value(text, "adj2")
+                .unwrap_or(CURVED_CONNECTOR_DEFAULT_ADJ),
+            adj3: extract_named_adj_guide_value(text, "adj3")
+                .unwrap_or(CURVED_CONNECTOR_DEFAULT_ADJ),
+        },
         "curvedConnector5" => PathKind::CurvedConnector5 {
             adj1: extract_named_adj_guide_value(text, "adj1")
                 .unwrap_or(CURVED_CONNECTOR_DEFAULT_ADJ),
@@ -1187,6 +1215,53 @@ mod tests {
                 adj1: -31_551,
                 adj2: 326_191,
                 adj3: 127_356,
+            })
+        );
+    }
+
+    /// FIDELITY addition: `bentConnector5`'s three guides, exactly as
+    /// `Test_Examples/pptx/lo_oox_connectorConnection.pptx` slide1's own
+    /// "Connector: Elbow 6" authors them (`adj1=-10489` negative,
+    /// `adj2=50000`, `adj3=110489` above 100000) -- read as plain signed
+    /// integers, never clamped, same posture as the `curvedConnector*`
+    /// family.
+    #[test]
+    fn prst_geom_kind_reads_bent_connector5_with_out_of_range_guides() {
+        let bag = bag_with(
+            br#"<a:prstGeom prst="bentConnector5"><a:avLst><a:gd name="adj1" fmla="val -10489"/><a:gd name="adj2" fmla="val 50000"/><a:gd name="adj3" fmla="val 110489"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(
+            prst_geom_kind(&bag),
+            Some(PathKind::BentConnector5 {
+                adj1: -10_489,
+                adj2: 50_000,
+                adj3: 110_489,
+            })
+        );
+    }
+
+    /// The rest of the `bentConnector*` family, each with no `a:avLst`
+    /// override at all: every guide must fall to ECMA's own documented
+    /// `50000` default, and `bentConnector2` (which has no `avLst` in the
+    /// preset at all) must still be recognized rather than falling to the
+    /// `PathKind::Rect` catch-all.
+    #[test]
+    fn prst_geom_kind_reads_the_rest_of_the_bent_connector_family_at_their_defaults() {
+        let kind = |prst: &str| {
+            prst_geom_kind(&bag_with(
+                format!(r#"<a:prstGeom prst="{prst}"><a:avLst/></a:prstGeom>"#).as_bytes(),
+            ))
+        };
+        assert_eq!(kind("bentConnector2"), Some(PathKind::BentConnector2));
+        assert_eq!(
+            kind("bentConnector3"),
+            Some(PathKind::BentConnector3 { adj1: 50_000 })
+        );
+        assert_eq!(
+            kind("bentConnector4"),
+            Some(PathKind::BentConnector4 {
+                adj1: 50_000,
+                adj2: 50_000,
             })
         );
     }
