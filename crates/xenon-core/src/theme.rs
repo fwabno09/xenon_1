@@ -1643,14 +1643,67 @@ fn shape_ln_has_any_direct_fill(sp_pr_bag: &UnknownBag) -> bool {
 /// colorless line in an implicit default color, never omits it).
 #[must_use]
 fn shape_has_any_real_line(shape_bag: &UnknownBag, sp_pr_bag: &UnknownBag) -> bool {
-    let has_direct_ln = sp_pr_bag
-        .entries()
-        .iter()
-        .any(|e| element_local_name(&e.bytes) == Some(b"ln".as_slice()));
+    let has_direct_ln = sp_pr_bag.entries().iter().any(|e| {
+        element_local_name(&e.bytes) == Some(b"ln".as_slice()) && !ln_is_content_free(&e.bytes)
+    });
     if has_direct_ln {
         return true;
     }
     shape_style_line_ref(shape_bag).is_some_and(|r| r.idx != 0)
+}
+
+/// Whether an `a:ln` element carries **no authored content whatsoever** —
+/// a literal `<a:ln/>` (or `<a:ln></a:ln>`): no attributes, no child
+/// elements at all.
+///
+/// [`shape_has_any_real_line`]'s own doc comment is right that a bare
+/// `<a:ln w="19050"/>` counts as a real, authored line (a width is a
+/// deliberate authoring act, even with no fill child this engine can
+/// resolve a color from) — but a *completely empty* `a:ln` asserts
+/// nothing at all. ECMA-376's `CT_LineProperties` makes every attribute
+/// and every child optional, so `<a:ln/>` carries exactly as much line
+/// information as no `a:ln` at all; PowerPoint falls straight through to
+/// the shape's `p:style/a:lnRef` (and, with no `p:style`, to no line) and
+/// paints nothing.
+///
+/// Real, pixel-verified gap: `Test_Examples/pptx/poi_aptia.pptx` slide1's
+/// own "Rectangle 4" (`<p:spPr>…<a:noFill/><a:ln/></p:spPr>`, no
+/// `p:style`) — real PowerPoint paints no border; before this predicate,
+/// `shape_has_any_real_line` said "a real line exists" and
+/// [`IMPLICIT_LINE_COLOR`] painted a 1px pure-black rectangle around the
+/// deck's own subtitle text box, on a near-black background, where
+/// PowerPoint's export has none.
+fn ln_is_content_free(ln_bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(ln_bytes) else {
+        return false;
+    };
+    let Some(tag_start) = find_tag_start(text, "ln") else {
+        return false;
+    };
+    let after = &text[tag_start..];
+    let Some(name_end) = after.find([' ', '\t', '\n', '\r', '/', '>']) else {
+        return false;
+    };
+    let Some(attrs_end) = find_attrs_end(text, tag_start) else {
+        return false;
+    };
+    // Any real attribute at all (`w`, `cap`, `cmpd`, `algn`, …) makes this
+    // an authored line, same as the `<a:ln w="19050"/>` case above.
+    if !text[tag_start + name_end..attrs_end].trim().is_empty() {
+        return false;
+    }
+    if text.as_bytes().get(attrs_end) == Some(&b'/') {
+        return true; // `<a:ln/>`
+    }
+    let Some(close) = find_tag_close(text, tag_start, "ln") else {
+        return false;
+    };
+    // `<a:ln></a:ln>`: content-free exactly when nothing but whitespace
+    // sits between the open tag and its close (any `<` means a real child
+    // element -- `a:noFill`, `a:solidFill`, `a:prstDash`, `a:headEnd`, …).
+    let inner_start = attrs_end + 1;
+    let inner_end = text[..close].rfind("</").unwrap_or(inner_start);
+    inner_start >= inner_end || text[inner_start..inner_end].trim().is_empty()
 }
 
 /// **FIX-PLAN-001 \S2.3/\S2.4**: whether a shape's own `p:spPr/a:ln` is
@@ -10231,6 +10284,56 @@ mod tests {
             "a direct (gradient-stroked, unsupported) a:ln fill must suppress line-color \
              inheritance (never the inherited accent1 color) but must still paint the \
              implicit default, not nothing: {strokes:?}"
+        );
+    }
+
+    /// [`ln_is_content_free`]'s own regression. A completely empty
+    /// `<a:ln/>` asserts nothing (ECMA's `CT_LineProperties` makes every
+    /// attribute and child optional), so it must NOT trigger
+    /// [`IMPLICIT_LINE_COLOR`] -- while `<a:ln w="19050"/>`, whose
+    /// authored width IS a deliberate line, still must. Real fixture:
+    /// `Test_Examples/pptx/poi_aptia.pptx` slide1's own "Rectangle 4"
+    /// (`<a:noFill/><a:ln/>`, no `p:style`), which painted a 1px pure-
+    /// black border real PowerPoint's export does not have.
+    #[test]
+    fn resolve_slide_strokes_an_empty_a_ln_paints_nothing_but_a_bare_width_only_a_ln_still_does() {
+        let (scheme, map) = scheme_and_map();
+        let theme = fmt_scheme_theme_tree();
+
+        for (label, ln_bytes) in [
+            ("self-closing", br#"<a:ln/>"#.as_slice()),
+            ("paired-empty", br#"<a:ln></a:ln>"#.as_slice()),
+            ("whitespace-only", b"<a:ln>
+  </a:ln>".as_slice()),
+        ] {
+            let slide = tree_of_shapes(vec![shape_node_with_ph(
+                "slide#box",
+                None,
+                None,
+                Some(ln_bytes),
+            )]);
+            let strokes =
+                resolve_slide_strokes_with_chain(&slide, None, None, Some(&theme), &map, &scheme);
+            assert!(
+                strokes.is_empty(),
+                "a content-free a:ln ({label}) must paint no stroke at all: {strokes:?}"
+            );
+        }
+
+        // The discriminating counter-case: an authored attribute makes it
+        // a real line again, implicit default color and all.
+        let slide = tree_of_shapes(vec![shape_node_with_ph(
+            "slide#box",
+            None,
+            None,
+            Some(br#"<a:ln w="19050"/>"#),
+        )]);
+        let strokes =
+            resolve_slide_strokes_with_chain(&slide, None, None, Some(&theme), &map, &scheme);
+        assert_eq!(
+            strokes,
+            vec![(ObjectId::from_key("slide#box"), IMPLICIT_LINE_COLOR)],
+            "an a:ln with a real authored width is still a real line: {strokes:?}"
         );
     }
 
