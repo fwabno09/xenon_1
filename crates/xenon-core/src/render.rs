@@ -1177,7 +1177,20 @@ pub fn resolve_slide_scene_with_theme(
     // same values `fills`/`strokes`/`background` above already resolved
     // through -- no new part lookup except `ppt/tableStyles.xml` itself
     // (one lookup, reused for every table on the slide).
-    let table_cell_fills = resolve_table_cell_fills(&tables, &package, &xml_limits, &clr_map, &scheme);
+    // `theme_raw` joins the argument list for `a:tcStyle/a:fillRef`'s own
+    // style-matrix tier (`crate::table_style::CellFillChoice::StyleMatrix`)
+    // -- the same already-parsed tree every other theme-backed resolver
+    // above shares, and `Option` for the same graceful-degrade reason: a
+    // deck with no resolvable theme still resolves every literal
+    // `a:solidFill` table-style layer.
+    let table_cell_fills = resolve_table_cell_fills(
+        &tables,
+        &package,
+        &xml_limits,
+        theme_raw,
+        &clr_map,
+        &scheme,
+    );
 
     Ok(SlideSceneWithFills {
         scene,
@@ -1953,6 +1966,7 @@ fn resolve_table_cell_fills(
     tables: &[(ObjectId, RawTable)],
     package: &Package,
     xml_limits: &XmlLimits,
+    theme_tree: Option<&RawTree>,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
 ) -> Vec<(ObjectId, ResolvedColor)> {
@@ -1987,6 +2001,7 @@ fn resolve_table_cell_fills(
                     style,
                     cell.direct_fill.as_ref(),
                     pos,
+                    theme_tree,
                     clr_map,
                     scheme,
                 ) {

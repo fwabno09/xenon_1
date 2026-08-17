@@ -99,8 +99,9 @@ pub struct RawTblPr {
     pub band_col: bool,
     /// `a:tableStyleId`'s own decoded text content (a `{GUID}` in every
     /// real file this project has seen), or `None` when the element is
-    /// absent or empty — [`crate::table_style::TableStyleList::
-    /// style_for`]'s own `def`-fallback edge case.
+    /// absent or empty — which [`crate::table_style::TableStyleList::
+    /// style_for`] resolves to *no style at all*, deliberately not to
+    /// the list's own `@def` (see that method's doc comment).
     pub table_style_id: Option<String>,
 }
 
@@ -346,7 +347,9 @@ fn parse_cells(tr_text: &str) -> Vec<RawTableCell> {
 fn tc_pr_direct_fill(tc_text: &str) -> Option<DirectFill> {
     let tcpr_start = find_tag_start(tc_text, "tcPr")?;
     let tcpr_end = find_tag_close(tc_text, tcpr_start, "tcPr")?;
-    let attrs_end = tc_text[tcpr_start..].find(['>', '/']).map(|p| p + tcpr_start)?;
+    let attrs_end = tc_text[tcpr_start..]
+        .find(['>', '/'])
+        .map(|p| p + tcpr_start)?;
     if tc_text.as_bytes().get(attrs_end) == Some(&b'/') {
         return None; // self-closing <a:tcPr/>: no fill child at all
     }
@@ -358,8 +361,7 @@ fn tc_pr_direct_fill(tc_text: &str) -> Option<DirectFill> {
             break; // a:tcPr's own closing tag
         }
         let name_start = start + 1;
-        let name_end_rel =
-            tc_text[name_start..tcpr_end].find([' ', '\t', '\n', '\r', '/', '>'])?;
+        let name_end_rel = tc_text[name_start..tcpr_end].find([' ', '\t', '\n', '\r', '/', '>'])?;
         let name_end = name_start + name_end_rel;
         let local = tc_text[name_start..name_end]
             .rsplit(':')
@@ -371,7 +373,7 @@ fn tc_pr_direct_fill(tc_text: &str) -> Option<DirectFill> {
             "noFill" => return Some(DirectFill::NoFill),
             "gradFill" | "blipFill" | "pattFill" | "grpFill" => return None,
             _ => {} // a border side (lnL/lnR/lnT/lnB/lnTlToBr/lnBlToTr) or
-                     // headers -- not a fill choice; keep scanning siblings
+                    // headers -- not a fill choice; keep scanning siblings
         }
         pos = child_end;
     }
@@ -564,9 +566,8 @@ mod tests {
         assert_eq!(table.rows[0].height_emu, 370_840);
         assert_eq!(table.rows[1].height_emu, 370_840);
 
-        let cell_text = |r: usize, c: usize| -> &str {
-            table.rows[r].cells[c].paragraphs[0][0].text.as_str()
-        };
+        let cell_text =
+            |r: usize, c: usize| -> &str { table.rows[r].cells[c].paragraphs[0][0].text.as_str() };
         assert_eq!(cell_text(0, 0), "Col head 1");
         assert_eq!(cell_text(0, 1), "Col head 2");
         assert_eq!(cell_text(1, 0), "Cell text 1");
