@@ -13,9 +13,9 @@ use xenon_layout::math::{emu_to_px_scaled, EMU_PER_PX_AT_SCALE_1, SCALE_FX_ONE};
 use xenon_layout::scene::{ObjectId, ResolvedScene};
 
 use crate::backend::{
-    quad_polygon_device_points, BgFillRect, BgTileInfo, GlyphRunPaint, ImageCrop, ImagePaint,
-    LineEndArrows, LinearGradient, PathGradient, QuadPath, RasterBackend, RectPath, Rgba8,
-    RgbaBuf, ShadowPaint, SoftEdgePaint, StrokeStyle, TextDecoration, TinySkiaBackend,
+    quad_polygon_device_points, BgFillRect, BgTileInfo, Duotone, GlyphRunPaint, ImageCrop,
+    ImagePaint, LineEndArrows, LinearGradient, PathGradient, QuadPath, RasterBackend, RectPath,
+    Rgba8, RgbaBuf, ShadowPaint, SoftEdgePaint, StrokeStyle, TextDecoration, TinySkiaBackend,
 };
 use crate::raster::RasterError;
 use crate::scene::{build_scene_with_kinds_and_scale, paint_order, PathKind, SceneNode};
@@ -656,6 +656,7 @@ fn paint_scene(
     background_image: Option<&[u8]>,
     background_tile: Option<&BgTileInfo>,
     background_fill_rect: Option<&BgFillRect>,
+    background_duotone: Option<&Duotone>,
     line_ends: &[(ObjectId, LineEndArrows)],
     shadows: &[(ObjectId, ShadowPaint)],
     soft_edges: &[(ObjectId, SoftEdgePaint)],
@@ -731,11 +732,30 @@ fn paint_scene(
     // stretch, unchanged for every background that authors no `a:fillRect`
     // inset at all).
     if let Some(bg_bytes) = background_image {
-        if let Some(image) =
+        if let Some(mut image) =
             crate::image::decode_png(bg_bytes).or_else(|| crate::image::decode_jpeg(bg_bytes))
         {
-            let tiled = background_tile
-                .is_some_and(|tile| paint_tiled_background(&mut backend, w, h, &image, tile, scale_fx));
+            // `a:blip/a:duotone` (ECMA-376 §20.1.8.23, resolved to its own
+            // two endpoint colors by `xenon_core::theme::
+            // bg_style_slot_blip_duotone`) — a whole-image recolor onto the
+            // source's own luminance ramp, applied once here, immediately
+            // after decode and *before* either paint branch below, so the
+            // stretch and tile paths recolor identically and each decoded
+            // pixel is transformed exactly once regardless of how many
+            // tiles it is later painted into. This is the exact call-site
+            // shape `ImageCrop::grayscale` -> `apply_grayscale` already has
+            // for a picture shape's own `a:grayscl` (further down this same
+            // function's paint loop): resolve in `xenon-core`, carry a
+            // typed value, apply to the decoded premultiplied buffer at
+            // paint time. `None` — the overwhelmingly common case, every
+            // background whose blip authors no `a:duotone` at all — leaves
+            // the decoded pixels untouched, REL-REQ-5.
+            if let Some(duotone) = background_duotone {
+                crate::image::apply_duotone(&mut image.premultiplied_rgba, duotone);
+            }
+            let tiled = background_tile.is_some_and(|tile| {
+                paint_tiled_background(&mut backend, w, h, &image, tile, scale_fx)
+            });
             if !tiled {
                 // ECMA-376 `a:stretch/a:fillRect` (`background_fill_rect`,
                 // `None`/absent defaulting to `BgFillRect::ZERO`, exactly
@@ -861,37 +881,38 @@ fn paint_scene(
         // `PathKind::Rect` still uses unconditionally (`fill_quad_image`'s
         // own doc comment names it as the one kind with no narrower
         // outline to clip to).
-        let image = images
-            .iter()
-            .find(|(id, _, _)| *id == src.id)
-            .and_then(|(_, raw_bytes, crop)| {
-                // `a:srcRect` only ever describes a real decoded image's
-                // own bounds -- applied to the three real-decode arms,
-                // never to the synthetic metafile hatch fallback (see that
-                // placeholder's own doc comment: it is never cropped).
-                crate::image::decode_png(raw_bytes)
-                    .or_else(|| crate::image::decode_jpeg(raw_bytes))
-                    .or_else(|| crate::image::decode_gif(raw_bytes))
-                    .map(|mut img| {
-                        img.crop = *crop;
-                        // `a:blip/a:grayscl`: applied once, here, to this
-                        // shape's own freshly-decoded pixels -- never to
-                        // the synthetic metafile hatch fallback below
-                        // (same "real-decode arms only" scope `a:srcRect`
-                        // just above already has), and never baked into
-                        // the shared decode functions themselves (the
-                        // same raw bytes may back another shape with
-                        // `grayscale: false`).
-                        if crop.grayscale {
-                            crate::image::apply_grayscale(&mut img.premultiplied_rgba);
-                        }
-                        img
-                    })
-                    .or_else(|| {
-                        crate::placeholder::sniff_metafile(raw_bytes)
-                            .map(|_kind| crate::placeholder::metafile_placeholder())
-                    })
-            });
+        let image =
+            images
+                .iter()
+                .find(|(id, _, _)| *id == src.id)
+                .and_then(|(_, raw_bytes, crop)| {
+                    // `a:srcRect` only ever describes a real decoded image's
+                    // own bounds -- applied to the three real-decode arms,
+                    // never to the synthetic metafile hatch fallback (see that
+                    // placeholder's own doc comment: it is never cropped).
+                    crate::image::decode_png(raw_bytes)
+                        .or_else(|| crate::image::decode_jpeg(raw_bytes))
+                        .or_else(|| crate::image::decode_gif(raw_bytes))
+                        .map(|mut img| {
+                            img.crop = *crop;
+                            // `a:blip/a:grayscl`: applied once, here, to this
+                            // shape's own freshly-decoded pixels -- never to
+                            // the synthetic metafile hatch fallback below
+                            // (same "real-decode arms only" scope `a:srcRect`
+                            // just above already has), and never baked into
+                            // the shared decode functions themselves (the
+                            // same raw bytes may back another shape with
+                            // `grayscale: false`).
+                            if crop.grayscale {
+                                crate::image::apply_grayscale(&mut img.premultiplied_rgba);
+                            }
+                            img
+                        })
+                        .or_else(|| {
+                            crate::placeholder::sniff_metafile(raw_bytes)
+                                .map(|_kind| crate::placeholder::metafile_placeholder())
+                        })
+                });
         // Outer drop shadow (`a:outerShdw`): painted immediately BEFORE
         // this shape's own image/fill/stroke, so the opaque shape covers
         // the ring stack's inner half — PowerPoint-equivalent occlusion
@@ -937,7 +958,14 @@ fn paint_scene(
                 // so this renders identically to the old rect path in
                 // that (common) case and correctly slanted otherwise.
                 if let Some((fill, rad_emu)) = soft_edge_fill {
-                    paint_soft_edge_fill(&mut backend, &quad.corners, fill, rad_emu, scale_fx, false);
+                    paint_soft_edge_fill(
+                        &mut backend,
+                        &quad.corners,
+                        fill,
+                        rad_emu,
+                        scale_fx,
+                        false,
+                    );
                 } else if let Some(image) = &image {
                     backend.fill_quad_image(&quad, image);
                 } else if let Some(gradient) = gradient {
@@ -992,7 +1020,14 @@ fn paint_scene(
                 // identically to the old bounding-box-only ellipse path
                 // in that (common) case and correctly slanted otherwise.
                 if let Some((fill, rad_emu)) = soft_edge_fill {
-                    paint_soft_edge_fill(&mut backend, &quad.corners, fill, rad_emu, scale_fx, true);
+                    paint_soft_edge_fill(
+                        &mut backend,
+                        &quad.corners,
+                        fill,
+                        rad_emu,
+                        scale_fx,
+                        true,
+                    );
                 } else if let Some(image) = &image {
                     backend.fill_quad_ellipse_image(&quad, image);
                 } else if let Some(gradient) = gradient {
@@ -1034,7 +1069,14 @@ fn paint_scene(
                     // e.g. a diamond's soft edge follows its own diagonal
                     // silhouette, not a rectangular approximation of it.
                     let device_points = quad_polygon_device_points(&quad, points);
-                    paint_soft_edge_fill(&mut backend, &device_points, fill, rad_emu, scale_fx, false);
+                    paint_soft_edge_fill(
+                        &mut backend,
+                        &device_points,
+                        fill,
+                        rad_emu,
+                        scale_fx,
+                        false,
+                    );
                 } else if let Some(image) = &image {
                     // The straight-edge polygon inscribed in `quad`, not
                     // the full rectangular quad — closes the "picture fill
@@ -1390,7 +1432,11 @@ fn emu_to_px_subpixel(emu: i64, scale_fx: i64) -> f32 {
 /// the only variant real Office themes author. `blurRad = 0` degrades
 /// to the exact hard-edged offset silhouette at full peak alpha (one
 /// quad, no rings).
-#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
 fn paint_outer_shadow(
     backend: &mut TinySkiaBackend,
     quad: &QuadPath,
@@ -1619,7 +1665,10 @@ fn polygon_offset_geometry(points: &[(f32, f32)]) -> Option<PolygonOffsetGeometr
         }
         miter[i] = ((n_prev.0 + n_next.0) / denom, (n_prev.1 + n_next.1) / denom);
     }
-    Some(PolygonOffsetGeometry { miter, min_edge_dist })
+    Some(PolygonOffsetGeometry {
+        miter,
+        min_edge_dist,
+    })
 }
 
 /// Offset every vertex of `points` by `inflate` along its own
@@ -1717,7 +1766,11 @@ fn offset_polygon(points: &[(f32, f32)], miter: &[(f32, f32)], inflate: f32) -> 
 /// a ring deflated past the polygon's own tightest edge) skips that one
 /// ring (or, for the vertex list itself, the whole shape) rather than ever
 /// painting a self-intersecting spike (REL-REQ-5).
-#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
 fn paint_soft_edge_fill(
     backend: &mut TinySkiaBackend,
     points: &[(f32, f32)],
@@ -1735,7 +1788,12 @@ fn paint_soft_edge_fill(
     let fill_ring = |backend: &mut TinySkiaBackend, ring_points: &[(f32, f32)], paint: Rgba8| {
         if ellipse {
             if let [a, b, c, d] = *ring_points {
-                backend.fill_quad_ellipse(&QuadPath { corners: [a, b, c, d] }, paint);
+                backend.fill_quad_ellipse(
+                    &QuadPath {
+                        corners: [a, b, c, d],
+                    },
+                    paint,
+                );
             }
         } else {
             backend.fill_polygon(ring_points, paint);
@@ -1763,7 +1821,11 @@ fn paint_soft_edge_fill(
         // fill: anything at or past the innermost ring's own footprint
         // must reach true 100% coverage (real PowerPoint's own unblurred
         // interior), not visibly asymptote just short of it.
-        let cum = if k == last_ring { peak } else { peak * cum_weight };
+        let cum = if k == last_ring {
+            peak
+        } else {
+            peak * cum_weight
+        };
         let alpha = (cum - prev_cum) / (1.0 - prev_cum);
         prev_cum = cum;
         // See `PolygonOffsetGeometry::min_edge_dist`'s own doc comment.
@@ -1913,7 +1975,9 @@ fn paint_tiled_background(
     // already checked `> 0` just above) are positive.
     let cols = (i64::from(w) - start_x + tile_w_px - 1) / tile_w_px;
     let rows = (i64::from(h) - start_y + tile_h_px - 1) / tile_h_px;
-    if cols <= 0 || rows <= 0 || i128::from(cols) * i128::from(rows) > i128::from(MAX_BACKGROUND_TILES)
+    if cols <= 0
+        || rows <= 0
+        || i128::from(cols) * i128::from(rows) > i128::from(MAX_BACKGROUND_TILES)
     {
         return false;
     }
@@ -1923,7 +1987,10 @@ fn paint_tiled_background(
     for row in 0..rows {
         for col in 0..cols {
             #[allow(clippy::cast_precision_loss)]
-            let (x0, y0) = ((start_x + col * tile_w_px) as f32, (start_y + row * tile_h_px) as f32);
+            let (x0, y0) = (
+                (start_x + col * tile_w_px) as f32,
+                (start_y + row * tile_h_px) as f32,
+            );
             let quad = QuadPath {
                 corners: [
                     (x0, y0),
@@ -2003,6 +2070,7 @@ fn render_scene_png_core(
         None,
         None,
         None,
+        None,
         &[],
         &[],
         &[],
@@ -2045,6 +2113,7 @@ fn render_scene_jpeg_core(
         font_bytes,
         images,
         &[],
+        None,
         None,
         None,
         None,
@@ -2117,6 +2186,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         None,
         None,
         None,
+        None,
         &[],
         &[],
         &[],
@@ -2162,6 +2232,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         font_bytes,
         images,
         ole_placeholders,
+        None,
         None,
         None,
         None,
@@ -2250,6 +2321,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
     background_image: Option<&[u8]>,
     background_tile: Option<&BgTileInfo>,
     background_fill_rect: Option<&BgFillRect>,
+    background_duotone: Option<&Duotone>,
     line_ends: &[(ObjectId, LineEndArrows)],
 ) -> Result<Vec<u8>, RasterError> {
     let buf = paint_scene(
@@ -2269,6 +2341,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         background_image,
         background_tile,
         background_fill_rect,
+        background_duotone,
         line_ends,
         &[],
         &[],
@@ -2301,6 +2374,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
     background_image: Option<&[u8]>,
     background_tile: Option<&BgTileInfo>,
     background_fill_rect: Option<&BgFillRect>,
+    background_duotone: Option<&Duotone>,
     line_ends: &[(ObjectId, LineEndArrows)],
 ) -> Result<Vec<u8>, RasterError> {
     let buf = paint_scene(
@@ -2320,6 +2394,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         background_image,
         background_tile,
         background_fill_rect,
+        background_duotone,
         line_ends,
         &[],
         &[],
@@ -2381,6 +2456,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
     background_image: Option<&[u8]>,
     background_tile: Option<&BgTileInfo>,
     background_fill_rect: Option<&BgFillRect>,
+    background_duotone: Option<&Duotone>,
     line_ends: &[(ObjectId, LineEndArrows)],
     shadows: &[(ObjectId, ShadowPaint)],
     soft_edges: &[(ObjectId, SoftEdgePaint)],
@@ -2404,6 +2480,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         background_image,
         background_tile,
         background_fill_rect,
+        background_duotone,
         line_ends,
         shadows,
         soft_edges,
@@ -2436,6 +2513,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
     background_image: Option<&[u8]>,
     background_tile: Option<&BgTileInfo>,
     background_fill_rect: Option<&BgFillRect>,
+    background_duotone: Option<&Duotone>,
     line_ends: &[(ObjectId, LineEndArrows)],
     shadows: &[(ObjectId, ShadowPaint)],
     soft_edges: &[(ObjectId, SoftEdgePaint)],
@@ -2459,6 +2537,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         background_image,
         background_tile,
         background_fill_rect,
+        background_duotone,
         line_ends,
         shadows,
         soft_edges,
@@ -3353,7 +3432,7 @@ mod tests {
         let render = |line_ends: &[(ObjectId, LineEndArrows)]| {
             let bytes = render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_background_image(
                 &resolved, &[], &[], &strokes, &widths, &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[],
-                &[], &[], &[], None, None, None, line_ends,
+                &[], &[], &[], None, None, None, None, line_ends,
             )
             .expect("render succeeds");
             decode_png(&bytes).expect("valid PNG")
@@ -3462,7 +3541,7 @@ mod tests {
 
         let bytes = render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_background_image(
             &resolved, &[], &kinds, &strokes, &widths, &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[],
-            &[], &[], &[], None, None, None, &line_ends,
+            &[], &[], &[], None, None, None, None, &line_ends,
         )
         .expect("render succeeds");
         let img = decode_png(&bytes).expect("valid PNG");
@@ -6050,8 +6129,8 @@ mod tests {
     fn outer_shadow_paints_a_soft_offset_ramp_below_the_shape_and_never_tints_it() {
         let id = ObjectId::from_key("shadowed#1");
         let resolved = ResolvedScene {
-            slide_w_emu: 381_000, // 40px
-            slide_h_emu: 381_000, // 40px
+            slide_w_emu: 381_000,                                                    // 40px
+            slide_h_emu: 381_000,                                                    // 40px
             shapes: vec![shape("shadowed#1", (95_250, 95_250), (190_500, 190_500))], // (10,10) 20x20px
             notes: vec![],
         };
@@ -6089,7 +6168,7 @@ mod tests {
                 &[],
                 None,
                 None,
-                None,
+                None, None,
                 &[],
             )
             .expect("renders without shadows");
@@ -6110,7 +6189,7 @@ mod tests {
                 &[],
                 None,
                 None,
-                None,
+                None, None,
                 &[],
                 &[(id, shadow)],
                 &[],
@@ -6262,7 +6341,7 @@ mod tests {
                     &[],
                     None,
                     None,
-                    None,
+                    None, None,
                     &[],
                     shadows,
                     &[],
@@ -6346,8 +6425,8 @@ mod tests {
     fn soft_edge_fill_feathers_a_rects_own_edge_inward_never_bleeding_outward() {
         let id = ObjectId::from_key("softedge#1");
         let resolved = ResolvedScene {
-            slide_w_emu: 571_500, // 60px
-            slide_h_emu: 571_500, // 60px
+            slide_w_emu: 571_500,                                                    // 60px
+            slide_h_emu: 571_500,                                                    // 60px
             shapes: vec![shape("softedge#1", (95_250, 95_250), (381_000, 381_000))], // (10,10) 40x40px
             notes: vec![],
         };
@@ -6376,7 +6455,7 @@ mod tests {
                     &[],
                     None,
                     None,
-                    None,
+                    None, None,
                     &[],
                     &[],
                     soft_edges,
@@ -6490,7 +6569,7 @@ mod tests {
                 &[],
                 None,
                 None,
-                None,
+                None, None,
                 &[],
                 &[],
                 &[(id, SoftEdgePaint { rad_emu })],
@@ -6539,7 +6618,11 @@ mod tests {
         let resolved = ResolvedScene {
             slide_w_emu: 381_000,
             slide_h_emu: 381_000,
-            shapes: vec![shape("softedge_zero#1", (95_250, 95_250), (190_500, 190_500))],
+            shapes: vec![shape(
+                "softedge_zero#1",
+                (95_250, 95_250),
+                (190_500, 190_500),
+            )],
             notes: vec![],
         };
         let fill = Rgba8 {
@@ -6565,7 +6648,7 @@ mod tests {
                 &[],
                 None,
                 None,
-                None,
+                None, None,
                 &[],
                 &[],
                 soft_edges,
@@ -6634,7 +6717,7 @@ mod tests {
                 &[],
                 Some(&red_corner_2x2_png()),
                 tile,
-                None,
+                None, None,
                 &[],
             )
             .expect("renders");

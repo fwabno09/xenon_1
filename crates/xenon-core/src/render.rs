@@ -19,7 +19,7 @@ use xenon_model::package::{Package, PackageError};
 use xenon_model::tree::{AlignKind, AnchorKind, BulletKind, PctOrPts, ShapeNode, ShapeTree};
 use xenon_opc::container::OpcLimits;
 use xenon_raster::backend::{
-    BgFillRect, BgTileInfo, FillToRect as RasterFillToRect, GlyphRunPaint,
+    BgFillRect, BgTileInfo, Duotone, FillToRect as RasterFillToRect, GlyphRunPaint,
     GradientPathKind as RasterGradientPathKind, GradientStop, ImageCrop, LineEndArrows,
     LinearGradient, PathGradient, Rgba8, ShadowPaint, SoftEdgePaint, StrokeStyle,
 };
@@ -680,6 +680,30 @@ pub struct SlideSceneWithFills {
     /// this rect's own four percentages, leaving the outer margin showing
     /// [`Self::background`]'s own solid fill underneath.
     pub background_fill_rect: BgFillRect,
+    /// [`Self::background_image`]'s own further-resolved *recolor*
+    /// detail — ECMA-376 §20.1.8.23's `a:blip/a:duotone`, already fully
+    /// resolved to its two endpoint sRGB colors
+    /// ([`crate::theme::bg_style_slot_blip_duotone`], all `phClr`
+    /// substitution and every `a:shade`/`a:tint`/`a:hueMod`/`a:satMod`/
+    /// `a:lumMod` transform applied here, in `xenon-core`, so the raster
+    /// layer never resolves a color).
+    ///
+    /// Unlike `background_tile`/`background_fill_rect` (which are *paint-
+    /// mode* details — where the image goes), this changes the image's own
+    /// **pixels**: each source pixel's BT.601 luminance interpolates
+    /// between the two colors, discarding the source's own hues entirely.
+    /// `None` — the overwhelmingly common case — paints the decoded image
+    /// unrecolored, exactly as before. Always `None` when
+    /// [`Self::background_image`] is `None` (no image to recolor), and
+    /// `None` for a direct `p:bgPr/a:blipFill` even if it authors a
+    /// duotone (no `p:bgRef`, so no `phClr` substitution source — see
+    /// [`crate::image::resolve_slide_background_image`]'s own doc comment
+    /// for that disclosed scope).
+    /// [`render_slide_png_with_theme`]/[`render_slide_jpeg_with_theme`]
+    /// pass it through to `xenon_raster::image::apply_duotone`, applied
+    /// once to the decoded buffer before either the stretch or tile paint
+    /// branch runs.
+    pub background_duotone: Option<Duotone>,
     /// The slide's own resolved background **gradient**
     /// ([`crate::theme::resolve_slide_background_gradient`], [`Self::background`]'s
     /// own `a:gradFill` sibling -- a *separate*, independent chain from the
@@ -968,7 +992,7 @@ pub fn resolve_slide_scene_with_theme(
     // reuses the same already-parsed `tree`/`layout_raw`/`master_raw` and
     // `layout_name`/`master_name` part-name strings the solid-color chain
     // just above already computed, no new part lookup or lift.
-    let (background_image, background_tile, background_fill_rect) =
+    let (background_image, background_tile, background_fill_rect, background_duotone) =
         match resolve_slide_background_image(
             tree,
             part_name,
@@ -979,9 +1003,11 @@ pub fn resolve_slide_scene_with_theme(
             theme_raw,
             theme_name.as_deref(),
             &package,
+            &clr_map,
+            &scheme,
         ) {
-            Some((bytes, tile, fill_rect)) => (Some(bytes), tile, fill_rect),
-            None => (None, None, BgFillRect::ZERO),
+            Some((bytes, tile, fill_rect, duotone)) => (Some(bytes), tile, fill_rect, duotone),
+            None => (None, None, BgFillRect::ZERO, None),
         };
 
     // `background`'s own *gradient*-fill sibling (`p:bg/p:bgPr/a:gradFill`,
@@ -1285,6 +1311,7 @@ pub fn resolve_slide_scene_with_theme(
         background_image,
         background_tile,
         background_fill_rect,
+        background_duotone,
         background_gradient,
         shadows,
         soft_edges,
@@ -1760,6 +1787,7 @@ pub fn render_slide_png_with_theme(
         inputs.background_image.as_deref(),
         inputs.background_tile.as_ref(),
         Some(&inputs.background_fill_rect),
+        inputs.background_duotone.as_ref(),
         &inputs.line_ends,
         &inputs.shadows,
         &inputs.soft_edges,
@@ -1815,6 +1843,7 @@ pub fn render_slide_jpeg_with_theme(
         inputs.background_image.as_deref(),
         inputs.background_tile.as_ref(),
         Some(&inputs.background_fill_rect),
+        inputs.background_duotone.as_ref(),
         &inputs.line_ends,
         &inputs.shadows,
         &inputs.soft_edges,
@@ -1874,6 +1903,10 @@ struct SlideRenderInputs {
     /// always a concrete [`BgFillRect`] value (see that field's own doc
     /// comment for why it is never itself wrapped in `Option`).
     background_fill_rect: BgFillRect,
+    /// [`SlideSceneWithFills::background_duotone`], carried straight
+    /// through unchanged -- the `a:blip/a:duotone` recolor applied to
+    /// `background_image`'s own decoded pixels at paint time.
+    background_duotone: Option<Duotone>,
     /// [`SlideSceneWithFills::background_gradient`], carried straight
     /// through unchanged — already densified/converted to [`Rgba8`] at
     /// that struct's own construction, same posture as `gradients`/
@@ -1925,6 +1958,7 @@ fn resolve_slide_render_inputs(
         background_image,
         background_tile,
         background_fill_rect,
+        background_duotone,
         background_gradient,
         shadows,
         soft_edges,
@@ -2061,6 +2095,7 @@ fn resolve_slide_render_inputs(
         background_image,
         background_tile,
         background_fill_rect,
+        background_duotone,
         background_gradient,
         shadows,
         soft_edges,
