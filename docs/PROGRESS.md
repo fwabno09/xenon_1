@@ -158,7 +158,22 @@
   scheme_color_with_lummod_lumoff_alpha_chain_resolves_and_paints`,
   `real_world_style_ref_only_lnref_resolves_through_the_phclr_slot_and_
   transform_chain`), so all 8 are pre-existing and this run adds exactly
-  3 passing tests. `cargo clippy -p xenon-model -p xenon-core
+  3 passing tests. The whole `cargo test -p xenon-core --no-fail-fast`
+  sweep was then run: 40 test binaries green, 3 with failures, and each of
+  those 3 was independently re-checked by `git checkout HEAD~1 -- crates/`
+  (a true parent-commit baseline -- note that a plain `git stash push --
+  crates/` is a NO-OP once this run's work is committed, and would have
+  silently "baselined" against the changed code) and produced identical
+  results without this run's changes: `edit_e2e` 12 passed / 2 failed
+  (`real_file_edit_moves_and_resizes_a_shape_and_resolves_and_renders_
+  the_change`, `real_file_edit_sets_font_size_and_resolves_and_renders_
+  the_change`) and `render_bg_image_e2e` 7 passed / 1 failed
+  (`real_world_poi_pptx2svg_slide1_background_blip_fill_resolves_the_
+  real_media_part_bytes`). The full `cargo test -p xenon-model` suite is
+  entirely green, 0 failures across every binary (`edit.rs` 266,
+  `lift_p0.rs` 59, `loss.rs` 49, this run's `lift_mce_controls.rs` 16,
+  ...) -- the ticket's warning about broken untracked `edit_*.rs` tests
+  does not apply in this worktree, where they are tracked and compile. `cargo clippy -p xenon-model -p xenon-core
   --all-targets` reports no errors and no warning pointing at any line
   this run wrote (the nearest, `render.rs:1264`'s `map_or`, is
   pre-existing code well past this run's last edited line, 1173).
