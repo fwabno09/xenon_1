@@ -57,13 +57,13 @@ use crate::text::{
 };
 use crate::theme::{
     read_clr_map, read_color_scheme, read_font_scheme, resolve_slide_background,
-    resolve_slide_fill_overlay_gradients, resolve_slide_fills_with_chain,
-    resolve_slide_gradient_fills_with_chain, resolve_slide_path_gradient_fills,
-    resolve_slide_shadows, resolve_slide_soft_edges, resolve_slide_stroke_arrow_ends,
-    resolve_slide_stroke_styles, resolve_slide_stroke_widths, resolve_slide_strokes_with_chain,
-    show_master_sp, ClrMap, ColorScheme, FillToRect as ThemeFillToRect, FontScheme,
-    GradientPathKind as ThemeGradientPathKind, ResolvedGradient, ResolvedOuterShadow,
-    ResolvedPathGradient, ResolvedSoftEdge,
+    resolve_slide_background_gradient, resolve_slide_fill_overlay_gradients,
+    resolve_slide_fills_with_chain, resolve_slide_gradient_fills_with_chain,
+    resolve_slide_path_gradient_fills, resolve_slide_shadows, resolve_slide_soft_edges,
+    resolve_slide_stroke_arrow_ends, resolve_slide_stroke_styles, resolve_slide_stroke_widths,
+    resolve_slide_strokes_with_chain, show_master_sp, ClrMap, ColorScheme,
+    FillToRect as ThemeFillToRect, FontScheme, GradientPathKind as ThemeGradientPathKind,
+    ResolvedGradient, ResolvedOuterShadow, ResolvedPathGradient, ResolvedSoftEdge,
 };
 
 /// How many evenly spaced samples [`densify_gradient_stops`] generates
@@ -656,6 +656,29 @@ pub struct SlideSceneWithFills {
     /// see [`crate::theme::BgTileInfo`]'s own doc comment for the full
     /// disclosed scope.
     pub background_tile: Option<BgTileInfo>,
+    /// The slide's own resolved background **gradient**
+    /// ([`crate::theme::resolve_slide_background_gradient`], [`Self::background`]'s
+    /// own `a:gradFill` sibling -- a *separate*, independent chain from the
+    /// solid-color one, the same "dedicated sibling path" relationship
+    /// [`Self::background_image`] already has to it, see that function's
+    /// own doc comment for the full disclosed-gap account of how the three
+    /// chains can, in a rare case, each resolve at a different level).
+    /// Already densified and converted to straight [`Rgba8`]
+    /// ([`densify_gradient_stops`], [`GRADIENT_LUT_STEPS`] samples) --
+    /// [`Self::gradients`]'s own per-shape conversion, applied here to a
+    /// whole-canvas gradient instead of one shape's own, the same
+    /// "resolve to the raster backend's own ready-to-paint form early"
+    /// posture that field's own doc comment already states. `None` for
+    /// the overwhelming common case (no level in the chain authors a
+    /// direct `p:bgPr/a:gradFill` at all) -- same "absent = nothing extra
+    /// painted" posture [`Self::background_image`] already has, not a
+    /// fabricated default; [`Self::background`] is still always populated
+    /// even when this field is `Some` (its own total-with-defaults
+    /// posture, unchanged), since [`xenon_raster::render::paint_scene`]'s
+    /// own paint order already handles "solid fill first, then this
+    /// gradient on top, then `background_image` on top of that, each only
+    /// if present."
+    pub background_gradient: Option<LinearGradient>,
     /// `(shape id, resolved outer drop shadow)` for every shape that
     /// resolves one ([`crate::theme::resolve_slide_shadows`]: a direct
     /// `p:spPr/a:effectLst/a:outerShdw`, or the theme's
@@ -926,6 +949,24 @@ pub fn resolve_slide_scene_with_theme(
         Some((bytes, tile)) => (Some(bytes), tile),
         None => (None, None),
     };
+
+    // `background`'s own *gradient*-fill sibling (`p:bg/p:bgPr/a:gradFill`,
+    // [`SlideSceneWithFills::background_gradient`]'s own doc comment) --
+    // a third, independent chain alongside the solid-color one just above
+    // and `background_image`'s own picture chain, reusing the identical
+    // already-parsed `tree`/`layout_raw`/`master_raw` and the
+    // already-computed total-with-defaults `clr_map`/`scheme`. Needs no
+    // theme tree at all (unlike the per-shape `gradients` below): a
+    // background gradient's own stops are direct `p:bgPr` properties only,
+    // no `p:style/a:fillRef` style-matrix indirection yet
+    // ([`resolve_slide_background_gradient`]'s own doc comment), so there
+    // is no theme-dependent tier here to degrade. Densified and converted
+    // to the raster backend's own straight-`Rgba8` form immediately,
+    // the same "convert once, early" posture the per-shape `gradients`
+    // below already has.
+    let background_gradient: Option<LinearGradient> =
+        resolve_slide_background_gradient(tree, layout_raw, master_raw, &clr_map, &scheme)
+            .map(densify_resolved_background_gradient);
 
     // Direct a:gradFill, a p:style/a:fillRef pointing at a gradFill
     // style-list slot, or (absent both) the matching layout/master
@@ -1199,6 +1240,7 @@ pub fn resolve_slide_scene_with_theme(
         paragraph_bullets,
         background_image,
         background_tile,
+        background_gradient,
         shadows,
         soft_edges,
         tables,
@@ -1277,6 +1319,34 @@ fn densify_resolved_gradients(
             )
         })
         .collect()
+}
+
+/// [`densify_resolved_gradients`]'s own singular sibling for the slide
+/// **background** gradient ([`SlideSceneWithFills::background_gradient`],
+/// [`resolve_slide_background_gradient`]'s own resolved output) — the
+/// identical densify-then-convert-to-straight-[`Rgba8`] step, minus the
+/// `(ObjectId, _)` pairing every per-shape gradient list carries: a
+/// canvas-wide background gradient has no owning shape id to pair with,
+/// so this takes and returns one bare [`ResolvedGradient`]/[`LinearGradient`]
+/// rather than a `Vec` of them.
+fn densify_resolved_background_gradient(grad: ResolvedGradient) -> LinearGradient {
+    let dense = densify_gradient_stops(&grad.stops, GRADIENT_LUT_STEPS);
+    let stops = dense
+        .into_iter()
+        .map(|s| GradientStop {
+            pos: s.pos,
+            color: Rgba8 {
+                r: s.color.r,
+                g: s.color.g,
+                b: s.color.b,
+                a: s.color.a,
+            },
+        })
+        .collect();
+    LinearGradient {
+        stops,
+        angle_60000ths: grad.angle_60000ths,
+    }
 }
 
 /// [`resolve_gradients_for`]'s `a:path path="circle"` sibling -- direct
@@ -1627,6 +1697,7 @@ pub fn render_slide_png_with_theme(
         &inputs.shadows,
         &inputs.soft_edges,
         &inputs.path_gradients,
+        inputs.background_gradient.as_ref(),
     )
     .map_err(|e| RenderSlideError::Raster(e.to_string()))
 }
@@ -1680,6 +1751,7 @@ pub fn render_slide_jpeg_with_theme(
         &inputs.shadows,
         &inputs.soft_edges,
         &inputs.path_gradients,
+        inputs.background_gradient.as_ref(),
     )
     .map_err(|e| RenderSlideError::Raster(e.to_string()))
 }
@@ -1728,6 +1800,13 @@ struct SlideRenderInputs {
     /// unchanged — `background_image`'s own further-resolved paint-mode
     /// detail, same "whole-slide concept, no per-shape `ObjectId`" shape.
     background_tile: Option<BgTileInfo>,
+    /// [`SlideSceneWithFills::background_gradient`], carried straight
+    /// through unchanged — already densified/converted to [`Rgba8`] at
+    /// that struct's own construction, same posture as `gradients`/
+    /// `path_gradients` just above, and the same "whole-slide concept, no
+    /// per-shape `ObjectId`" shape `background_image`/`background_tile`
+    /// just above already have.
+    background_gradient: Option<LinearGradient>,
     /// [`SlideSceneWithFills::shadows`], converted to the raster
     /// backend's own [`ShadowPaint`] (color through the same
     /// [`resolved_color_to_rgba8`] every other color field uses; the
@@ -1771,6 +1850,7 @@ fn resolve_slide_render_inputs(
         paragraph_bullets,
         background_image,
         background_tile,
+        background_gradient,
         shadows,
         soft_edges,
         tables,
@@ -1905,6 +1985,7 @@ fn resolve_slide_render_inputs(
         ole_objects,
         background_image,
         background_tile,
+        background_gradient,
         shadows,
         soft_edges,
         line_ends,

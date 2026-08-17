@@ -659,6 +659,7 @@ fn paint_scene(
     shadows: &[(ObjectId, ShadowPaint)],
     soft_edges: &[(ObjectId, SoftEdgePaint)],
     path_gradients: &[(ObjectId, PathGradient)],
+    background_gradient: Option<&LinearGradient>,
 ) -> Result<RgbaBuf, RasterError> {
     let w = px_dimension(resolved.slide_w_emu, scale_fx).ok_or(RasterError::InvalidDimensions)?;
     let h = px_dimension(resolved.slide_h_emu, scale_fx).ok_or(RasterError::InvalidDimensions)?;
@@ -673,6 +674,34 @@ fn paint_scene(
     let scene = build_scene_with_kinds_and_scale(resolved, kinds, scale_fx);
     let mut backend = TinySkiaBackend::default();
     backend.begin(w, h, background)?;
+    // `p:bg/p:bgPr/a:gradFill` (`xenon_core::theme::
+    // resolve_slide_background_gradient`, SPEC-04's own background chain
+    // applied to the gradient-fill choice instead of the solid-color one)
+    // — painted immediately after `begin`'s own solid `background` fill
+    // and, deliberately, *before* `background_image` just below: a
+    // background image, when present, still paints on top of (and, being
+    // an opaque full-canvas stretch/tile, effectively replaces) this
+    // gradient — the same "image is the topmost of the three background
+    // layers" priority `xenon_core::render::SlideSceneWithFills::
+    // background_gradient`'s own doc comment already states. Reuses
+    // [`RasterBackend::fill_quad_gradient`] unchanged, no new backend
+    // primitive needed — the exact same full-canvas axis-aligned
+    // `QuadPath` `background_image`'s own untiled stretch path builds
+    // just below, handed to the identical per-shape gradient-fill
+    // primitive a shape's own `a:gradFill` already paints with (`gradient`
+    // further down this function's own paint loop): the gradient axis
+    // spans that quad's own device-space AABB (here, the whole canvas)
+    // projected along the gradient's own `angle_60000ths`, so a
+    // `90`-degree (`5_400_000`) axis paints exactly the top-to-bottom
+    // transition ECMA-376 describes.
+    if let Some(gradient) = background_gradient {
+        #[allow(clippy::cast_precision_loss)]
+        let (w_f32, h_f32) = (w as f32, h as f32);
+        let full_canvas = QuadPath {
+            corners: [(0.0, 0.0), (w_f32, 0.0), (w_f32, h_f32), (0.0, h_f32)],
+        };
+        backend.fill_quad_gradient(&full_canvas, gradient);
+    }
     // `p:bg/p:bgPr/a:blipFill` (`xenon_core::image::
     // resolve_slide_background_image`, SPEC-04's own background chain
     // applied to the picture-fill choice instead of the solid-color
@@ -1926,6 +1955,7 @@ fn render_scene_png_core(
         &[],
         &[],
         &[],
+        None,
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -1969,6 +1999,7 @@ fn render_scene_jpeg_core(
         &[],
         &[],
         &[],
+        None,
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
 }
@@ -2036,6 +2067,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         &[],
         &[],
         &[],
+        None,
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -2082,6 +2114,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         &[],
         &[],
         &[],
+        None,
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
 }
@@ -2183,6 +2216,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         &[],
         &[],
         &[],
+        None,
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -2231,6 +2265,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         &[],
         &[],
         &[],
+        None,
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
 }
@@ -2257,6 +2292,18 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
 /// own doc comment already argues for its own `background_tile`/
 /// `line_ends` parameters. `soft_edges = &[]` is behavior-identical to
 /// this function's own pre-existing behavior.
+///
+/// **`background_gradient`** (`p:bg/p:bgPr/a:gradFill`, `xenon_core::
+/// theme::resolve_slide_background_gradient` — `background`'s own
+/// gradient-fill sibling, which that plain [`Rgba8`] never covers): added
+/// in place, the identical "exactly two real callers" posture `soft_edges`
+/// just above already established for itself. `Some` paints a full-canvas
+/// linear gradient ([`RasterBackend::fill_quad_gradient`], no new backend
+/// primitive needed — see [`paint_scene`]'s own doc comment for the exact
+/// paint-order placement, between the solid `background` and
+/// `background_image`) instead of leaving `background`'s own flat color as
+/// the base layer; `background_gradient = None` is behavior-identical to
+/// this function's own pre-existing behavior.
 #[allow(clippy::too_many_arguments)]
 pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows(
     resolved: &ResolvedScene,
@@ -2278,6 +2325,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
     shadows: &[(ObjectId, ShadowPaint)],
     soft_edges: &[(ObjectId, SoftEdgePaint)],
     path_gradients: &[(ObjectId, PathGradient)],
+    background_gradient: Option<&LinearGradient>,
 ) -> Result<Vec<u8>, RasterError> {
     let buf = paint_scene(
         resolved,
@@ -2299,6 +2347,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         shadows,
         soft_edges,
         path_gradients,
+        background_gradient,
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -2329,6 +2378,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
     shadows: &[(ObjectId, ShadowPaint)],
     soft_edges: &[(ObjectId, SoftEdgePaint)],
     path_gradients: &[(ObjectId, PathGradient)],
+    background_gradient: Option<&LinearGradient>,
 ) -> Result<Vec<u8>, RasterError> {
     let buf = paint_scene(
         resolved,
@@ -2350,6 +2400,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         shadows,
         soft_edges,
         path_gradients,
+        background_gradient,
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
 }
@@ -5999,6 +6050,7 @@ mod tests {
                 &[(id, shadow)],
                 &[],
                 &[],
+                None,
             )
             .expect("renders with a shadow");
         let decode = |bytes: &[u8]| -> Vec<u8> {
@@ -6149,6 +6201,7 @@ mod tests {
                     shadows,
                     &[],
                     &[],
+                    None,
                 )
                 .expect("renders");
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes.as_slice()));
@@ -6261,6 +6314,7 @@ mod tests {
                     &[],
                     soft_edges,
                     &[],
+                    None,
                 )
                 .expect("renders");
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes.as_slice()));
@@ -6373,6 +6427,7 @@ mod tests {
                 &[],
                 &[(id, SoftEdgePaint { rad_emu })],
                 &[],
+                None,
             )
             .expect("renders");
         let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes.as_slice()));
@@ -6446,6 +6501,7 @@ mod tests {
                 &[],
                 soft_edges,
                 &[],
+                None,
             )
             .expect("renders")
         };
