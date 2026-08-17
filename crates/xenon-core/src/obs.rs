@@ -21,7 +21,15 @@
 //! `tracing` dependency) and textually (the same lint's own "no raw
 //! `tracing::` outside this file" check, which still matters as a second
 //! layer in case a future crate ever *does* gain its own direct `tracing`
-//! dependency for an unrelated reason).
+//! dependency for an unrelated reason); (3) a `cfg!(debug_assertions)`
+//! compile-time ceiling ([`release_level_ceiling`]) on the one real
+//! `XENON_LOG`-driven entry point ([`install_from_env`]): `debug`/`trace`
+//! (the v1.9 EXPANSION's "Structured log schema (normative)" section's own
+//! "`debug` = off in release builds" clause, extended here to `trace` too
+//! since both are strictly more verbose than the `info` stage-summary
+//! level that clause's own surrounding sentence keeps unconditionally) are
+//! silently downgraded to `info` in release builds, in every other build
+//! profile the requested level is honored unchanged.
 //!
 //! **What this slice deliberately does NOT land** (scope, stated honestly
 //! rather than silently implied complete):
@@ -35,10 +43,6 @@
 //!   the literal Cargo-feature reading). A real Cargo feature flag would
 //!   need every future call site gated too; tracked here as open, not
 //!   implemented.
-//! - `debug`/`trace` levels being compiled out of release builds (the same
-//!   section's "debug = off in release builds" clause) — `install_from_env`
-//!   applies no `cfg!(debug_assertions)`-based ceiling; any level `XENON_LOG`
-//!   names is honored in every build profile. Open, not implemented.
 //! - Only one real call site exists so far: `xenon-cli`'s `render` command
 //!   (`crates/xenon-cli/src/main.rs`), emitting one `info`-level
 //!   `op:"render", stage:"api.dispatch"` line per invocation with `dur_us`/
@@ -528,15 +532,62 @@ pub fn parse_xenon_log_level(raw: &str) -> Option<tracing::Level> {
     }
 }
 
+/// Caps `level` at [`Level::INFO`] when `is_release` is true, otherwise
+/// returns it unchanged. `error`/`warn`/`info` are never touched by either
+/// branch -- SPEC-19's own "debug = off in release builds" clause (v1.9
+/// EXPANSION, "Structured log schema (normative)") names only `debug`, but
+/// its surrounding sentence keeps `info` as the coarsest level unconditionally
+/// and `trace` is strictly more verbose than `debug`, so both `debug` and
+/// `trace` are downgraded here. Parameterized on a plain `bool` (rather
+/// than reading `cfg!(debug_assertions)` internally) so both directions of
+/// the ceiling are exercised by an ordinary `cargo test` run regardless of
+/// which profile that run itself happens to be compiled under --
+/// [`release_level_ceiling`] is the one real call site that supplies the
+/// crate's own actual build profile.
+fn cap_level_for_profile(level: tracing::Level, is_release: bool) -> tracing::Level {
+    if is_release {
+        level.min(tracing::Level::INFO)
+    } else {
+        level
+    }
+}
+
+/// The real compile-time ceiling: caps `level` using this crate's own
+/// actual build profile via `cfg!(debug_assertions)` -- a compile-time
+/// constant the compiler folds, so the untaken branch (and the `debug`/
+/// `trace` detail it would have let through) is not merely skipped at
+/// runtime but dead-code-eliminated from a release build's generated code,
+/// same "cfg!(debug_assertions) ... ceiling" this module's own top doc
+/// comment names as the mechanism. The one and only call site is
+/// [`install_from_env`]; SPEC-19's "debug = off in release builds" clause
+/// is stated for the `XENON_LOG`-driven sink specifically, not for every
+/// possible future subscriber construction (e.g. `crate::bundle`'s own
+/// always-`Level::TRACE` debug-bundle capture is a deliberately different,
+/// unconditional design -- it exists to capture whatever the one real
+/// `log_event!` call site inside it emits, not to honor an operator's
+/// `XENON_LOG` request).
+#[allow(clippy::let_and_return)]
+fn release_level_ceiling(level: tracing::Level) -> tracing::Level {
+    let is_release = !cfg!(debug_assertions);
+    cap_level_for_profile(level, is_release)
+}
+
 /// Installs a [`JsonLineSubscriber`] writing to stderr for the current
 /// thread, for as long as the returned guard lives, if and only if
 /// `XENON_LOG` is set to a recognized level name. Returns `None` (installs
 /// nothing) when the variable is absent or unrecognized -- the OBS-REQ-1
 /// default-off posture: a CLI invocation that never sets `XENON_LOG` never
 /// touches `tracing`'s dispatch machinery beyond the one cheap env lookup.
+/// The installed subscriber's effective level is capped by
+/// [`release_level_ceiling`]: a release build asking for `debug`/`trace`
+/// silently gets `info` instead (SPEC-19's own "debug = off in release
+/// builds" clause) rather than being treated as unrecognized -- the
+/// operator's `XENON_LOG=trace` still installs a working sink, just not
+/// the release build's now-absent verbose detail.
 pub fn install_from_env(engine_version: &'static str) -> Option<tracing::subscriber::DefaultGuard> {
     let raw = std::env::var("XENON_LOG").ok()?;
     let level = parse_xenon_log_level(&raw)?;
+    let level = release_level_ceiling(level);
     let subscriber = JsonLineSubscriber::new(std::io::stderr(), engine_version, level);
     Some(tracing::subscriber::set_default(subscriber))
 }
@@ -839,5 +890,143 @@ mod tests {
         assert_eq!(parse_xenon_log_level("off"), None);
         assert_eq!(parse_xenon_log_level("VERBOSE"), None);
         assert_eq!(parse_xenon_log_level("xenon_core=debug"), None);
+    }
+
+    // ---- release-build debug/trace ceiling ----
+
+    #[test]
+    fn cap_level_for_profile_leaves_every_level_untouched_when_not_release() {
+        for level in [
+            tracing::Level::ERROR,
+            tracing::Level::WARN,
+            tracing::Level::INFO,
+            tracing::Level::DEBUG,
+            tracing::Level::TRACE,
+        ] {
+            assert_eq!(cap_level_for_profile(level, false), level);
+        }
+    }
+
+    #[test]
+    fn cap_level_for_profile_downgrades_only_debug_and_trace_when_release() {
+        // error/warn/info: SPEC-19's own coarser levels, kept unconditionally
+        // -- unchanged even under the release ceiling.
+        assert_eq!(
+            cap_level_for_profile(tracing::Level::ERROR, true),
+            tracing::Level::ERROR
+        );
+        assert_eq!(
+            cap_level_for_profile(tracing::Level::WARN, true),
+            tracing::Level::WARN
+        );
+        assert_eq!(
+            cap_level_for_profile(tracing::Level::INFO, true),
+            tracing::Level::INFO
+        );
+        // debug/trace: downgraded to info -- the actual "detail stripped
+        // from release builds" property, not merely "still compiles".
+        assert_eq!(
+            cap_level_for_profile(tracing::Level::DEBUG, true),
+            tracing::Level::INFO
+        );
+        assert_eq!(
+            cap_level_for_profile(tracing::Level::TRACE, true),
+            tracing::Level::INFO
+        );
+    }
+
+    // The pair below exercises the *real* compile-time call site
+    // (`release_level_ceiling`, which reads this crate's own actual
+    // `cfg!(debug_assertions)` rather than a test-supplied bool) -- proving
+    // the wiring itself, not just the pure helper above. Exactly one of
+    // this pair compiles and runs for any given `cargo test` invocation
+    // (`cargo test` = the first; `cargo test --release` = the second),
+    // which is why both exist rather than one guessing the other's result.
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn release_level_ceiling_is_the_identity_in_a_debug_assertions_build() {
+        assert_eq!(
+            release_level_ceiling(tracing::Level::TRACE),
+            tracing::Level::TRACE,
+            "this test only runs in a debug_assertions build; trace must pass through unmodified"
+        );
+        assert_eq!(
+            release_level_ceiling(tracing::Level::DEBUG),
+            tracing::Level::DEBUG
+        );
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_level_ceiling_downgrades_to_info_in_a_release_build() {
+        assert_eq!(
+            release_level_ceiling(tracing::Level::TRACE),
+            tracing::Level::INFO,
+            "this test only runs in a release (non-debug_assertions) build; \
+             trace must be downgraded to info"
+        );
+        assert_eq!(
+            release_level_ceiling(tracing::Level::DEBUG),
+            tracing::Level::INFO
+        );
+        // Still not touching the coarser levels even in a release build.
+        assert_eq!(
+            release_level_ceiling(tracing::Level::WARN),
+            tracing::Level::WARN
+        );
+    }
+
+    // End-to-end through the real `JsonLineSubscriber`, proving the ceiling
+    // actually changes what a real subscriber emits -- not just what the
+    // pure level-arithmetic functions above return in isolation. Same
+    // per-profile pairing as the two tests immediately above.
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn subscriber_built_with_the_release_ceiling_still_emits_debug_in_a_debug_build() {
+        let buf = SharedBuf::default();
+        let guard = tracing::subscriber::set_default(JsonLineSubscriber::new(
+            buf.clone(),
+            "0.1.0",
+            release_level_ceiling(tracing::Level::DEBUG),
+        ));
+        let trace = TraceId::new_random();
+        crate::log_event!(Level::DEBUG, &trace, "render", "api.dispatch", dur_us = 1u64);
+        drop(guard);
+
+        let out = buf.contents();
+        assert_eq!(out.lines().count(), 1, "expected the DEBUG line: {out:?}");
+        assert!(out.contains("\"level\":\"debug\""));
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn subscriber_built_with_the_release_ceiling_drops_debug_in_a_release_build() {
+        let buf = SharedBuf::default();
+        let guard = tracing::subscriber::set_default(JsonLineSubscriber::new(
+            buf.clone(),
+            "0.1.0",
+            release_level_ceiling(tracing::Level::DEBUG),
+        ));
+        let trace = TraceId::new_random();
+        // Requested DEBUG, but a release build's ceiling caps the
+        // subscriber at INFO -- this must be silently dropped, not
+        // emitted, proving the detail is genuinely absent, not just
+        // unread.
+        crate::log_event!(Level::DEBUG, &trace, "render", "api.dispatch", dur_us = 1u64);
+        // INFO (the coarser level SPEC-19 keeps unconditionally) must
+        // still come through.
+        crate::log_event!(Level::INFO, &trace, "render", "api.dispatch", code = 0u64);
+        drop(guard);
+
+        let out = buf.contents();
+        assert_eq!(
+            out.lines().count(),
+            1,
+            "expected only the INFO line, DEBUG must be absent: {out:?}"
+        );
+        assert!(out.contains("\"level\":\"info\""));
+        assert!(!out.contains("\"level\":\"debug\""));
     }
 }
