@@ -120,7 +120,7 @@ use xenon_layout::shape::{RustybuzzShaper, ShapedGlyphEmu, Shaper};
 use xenon_model::object_id::ObjectId;
 use xenon_model::tree::{
     AlignKind, AnchorKind, Autofit, AutofitKind, BodyPr, BulletKind, ColorSpec, ColorValue,
-    Paragraph, PctOrPts, PhRef, Shape, ShapeNode, ShapeTree, StrikeKind, UnderlineKind,
+    Paragraph, PctOrPts, PhRef, RunKind, Shape, ShapeNode, ShapeTree, StrikeKind, UnderlineKind,
 };
 use xenon_raster::backend::TextDecoration;
 use xenon_raster::glyph::font_summary;
@@ -279,6 +279,23 @@ pub struct ResolvedTextRun {
     /// this module's own doc comment, and its cross-run-kerning tradeoff
     /// note).
     pub glyphs_emu: Vec<ShapedGlyphEmu>,
+    /// `true` exactly when this entry stands for an `a:br`
+    /// ([`xenon_model::tree::RunKind::LineBreak`]) rather than a real
+    /// `a:r`/`a:fld` text run — a **hard** (mandatory) line break, not a
+    /// wrap opportunity.
+    ///
+    /// [`Self::text`] alone cannot carry this: an `a:br` always decodes
+    /// to `""` (ECMA's `CT_TextLineBreak` has no `a:t` child at all —
+    /// see [`xenon_model::edit`]'s own note), and `""` is equally a legal
+    /// answer for a degenerate `<a:r><a:t/></a:r>`, which does **not**
+    /// break the line. Without this flag
+    /// `crate::render::wrap_multi_run_paragraph` concatenated an `a:br`'s
+    /// empty text into its paragraph-wide string and produced no break at
+    /// all, so `Test_Examples/pptx/poi_ae.ac.uaeu.faculty_nafaachbili_
+    /// GeomLec1.pptx` slide1's own `ctrTitle` painted
+    /// `"Math 260Foundations of Geometry"` as one run-on line where real
+    /// PowerPoint paints two.
+    pub is_line_break: bool,
 }
 
 /// One run's own resolved bold/italic authoring (`a:rPr@b`/`@i`, SPEC-01
@@ -2677,6 +2694,7 @@ fn resolve_paragraph_text_runs(
                 sz_centipt,
                 color,
                 glyphs_emu,
+                is_line_break: matches!(run.kind, RunKind::LineBreak),
             })
         })
         .collect()

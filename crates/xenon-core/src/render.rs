@@ -3792,9 +3792,29 @@ fn wrap_multi_run_paragraph(
     for run in runs {
         resolved.push(resolve_run_font(run, run_styles)?);
         let start = para_text.len();
-        para_text.push_str(&run.text);
+        // An `a:br` contributes a real U+000A to the paragraph-wide
+        // string rather than its own (always empty) `text`: UAX #14
+        // classifies LF as a **mandatory** break, so the existing
+        // `segment_text`/`greedy_fill_lines` path below then splits the
+        // line here for free, exactly as it already does for a wrap.
+        // Its `run_bounds` entry still covers that one byte, so the
+        // per-run slicing below stays a correct partition of `para_text`
+        // — the emit loop skips the break run itself instead of shaping
+        // the LF into a glyph (see `ResolvedTextRun::is_line_break`).
+        if run.is_line_break {
+            para_text.push('\n');
+        } else {
+            para_text.push_str(&run.text);
+        }
         run_bounds.push(start..para_text.len());
     }
+
+    // A hard break must split the paragraph even when its content would
+    // otherwise fit on one line — mandatory breaks are about content, not
+    // width (`xenon_layout::fill::greedy_fill_lines`'s own doc comment) —
+    // so the "already fits, nothing to do" shortcut below cannot apply to
+    // a paragraph that carries one.
+    let has_hard_break = runs.iter().any(|r| r.is_line_break);
 
     let unwrapped_width_emu: i64 = runs
         .iter()
@@ -3803,7 +3823,7 @@ fn wrap_multi_run_paragraph(
             measure_substring_emu(&run.text, run.sz_centipt, font_bytes, upem)
         })
         .sum();
-    if unwrapped_width_emu <= shape_width_emu {
+    if unwrapped_width_emu <= shape_width_emu && !has_hard_break {
         return None;
     }
 
@@ -3830,6 +3850,14 @@ fn wrap_multi_run_paragraph(
             let seg_start = tokens[token_range.start].range.start;
             let seg_end = tokens[token_range.end - 1].range.end;
             for (k, bounds) in run_bounds.iter().enumerate() {
+                // The synthetic U+000A standing for an `a:br` is
+                // structure, not content: it paints nothing (real
+                // PowerPoint shows no glyph for a line break), so it
+                // contributes no entry rather than shaping an LF into
+                // whatever `.notdef` the bundled face happens to carry.
+                if runs[k].is_line_break {
+                    continue;
+                }
                 let start = seg_start.max(bounds.start);
                 let end = seg_end.min(bounds.end);
                 if start >= end {
@@ -3886,6 +3914,13 @@ fn measure_paragraph_tokens(
     let measure = |range: std::ops::Range<usize>| -> i64 {
         let mut total = 0i64;
         for (k, bounds) in run_bounds.iter().enumerate() {
+            // A break run's own synthetic U+000A has no advance (same
+            // "structure, not content" reasoning as the emit loop in
+            // `wrap_multi_run_paragraph`); measuring it would inflate the
+            // line it closes by whatever an LF shapes to.
+            if runs[k].is_line_break {
+                continue;
+            }
             let start = range.start.max(bounds.start);
             let end = range.end.min(bounds.end);
             if start < end {
@@ -4129,6 +4164,7 @@ mod glyph_run_conversion_tests {
                 a: 255,
             },
             glyphs_emu: vec![],
+            is_line_break: false,
         }
     }
 
@@ -4665,6 +4701,7 @@ mod build_glyph_runs_wrapping_tests {
                 a: 255,
             },
             glyphs_emu: shape_glyphs_emu(text, sz_centipt, CARLITO_REGULAR),
+            is_line_break: false,
         }
     }
 
@@ -4871,6 +4908,52 @@ mod build_glyph_runs_wrapping_tests {
         assert_eq!(glyph_runs[1].1.line_index, 0);
         assert_eq!(glyph_runs[0].1.glyphs, run0.glyphs_emu);
         assert_eq!(glyph_runs[1].1.glyphs, run1.glyphs_emu);
+    }
+
+    /// [`ResolvedTextRun::is_line_break`]'s own regression: an `a:br`
+    /// between two runs of a paragraph that *comfortably fits* its shape
+    /// must still split the line. Before this, the break run's always-
+    /// empty `text` concatenated to nothing at all, the fits-already
+    /// shortcut in [`wrap_multi_run_paragraph`] returned `None`, and
+    /// `Test_Examples/pptx/poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.
+    /// pptx` slide1's own `ctrTitle` painted
+    /// `"Math 260Foundations of Geometry"` on one run-on line.
+    #[test]
+    fn build_glyph_runs_splits_a_fitting_paragraph_at_an_a_br_hard_line_break() {
+        let shape_id = ObjectId::from_key("multi_hard_break#1");
+        let run0 = run_with_text(shape_id, 0, 0, "Math 260", 1800);
+        let mut brk = run_with_text(shape_id, 0, 1, "", 1800);
+        brk.is_line_break = true;
+        let run2 = run_with_text(shape_id, 0, 2, "Foundations of Geometry", 1800);
+        let combined_width_emu = total_advance(&run0.glyphs_emu) + total_advance(&run2.glyphs_emu);
+        // Deliberately far WIDER than the whole paragraph: the split must
+        // come from the break itself, never from running out of width.
+        let scene = scene_with_shape_width(shape_id, combined_width_emu * 4);
+
+        let glyph_runs = build_glyph_runs(
+            vec![run0.clone(), brk, run2.clone()],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &scene,
+        );
+
+        assert_eq!(
+            glyph_runs.len(),
+            2,
+            "the break run itself must paint nothing, leaving exactly the \
+             two real runs: {glyph_runs:?}"
+        );
+        assert_eq!(glyph_runs[0].1.line_index, 0);
+        assert_eq!(
+            glyph_runs[1].1.line_index, 1,
+            "the run after an a:br must start a new line, not continue the \
+             first one: {glyph_runs:?}"
+        );
+        assert_eq!(glyph_runs[0].1.glyphs, run0.glyphs_emu);
+        assert_eq!(glyph_runs[1].1.glyphs, run2.glyphs_emu);
     }
 
     #[test]
