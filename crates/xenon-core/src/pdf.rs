@@ -335,7 +335,13 @@ fn encode_pdf(
     }
 
     let xref_offset = buf.len();
-    if xref_offset > 9_999_999_999 || offsets.iter().any(|&o| o > 9_999_999_999) {
+    // Compared as u64 rather than usize: the 10_000_000_000 threshold itself
+    // doesn't fit in a 32-bit usize (wasm32-unknown-unknown's own width),
+    // which made this a hard compile error there, not just a moot check --
+    // widening the comparison keeps this correct on 64-bit targets and
+    // makes it compile (and remain, correctly, always-false, since a
+    // 32-bit usize can never reach 10 GB) on 32-bit ones.
+    if xref_offset as u64 > 9_999_999_999 || offsets.iter().any(|&o| o as u64 > 9_999_999_999) {
         // The xref table's own fixed 10-digit offset field (ISO 32000-1
         // 7.5.4) cannot represent a byte offset >= 10^10 (10 GB) — a
         // document nowhere near this engine's realistic scope. Reject
