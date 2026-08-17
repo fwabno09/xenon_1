@@ -128,6 +128,8 @@
 //! mapping site is `xenon-core`).
 
 use xenon_layout::math::{emu_to_px, round_emu, EMU_PER_PX_AT_SCALE_1, SCALE_FX_ONE};
+use xenon_layout::placeholder::{resolve_placeholder_xfrm, PlaceholderLevel};
+use xenon_layout::scene::resolve_scene_with_chain;
 use xenon_model::edit::{
     add_slide_and_reserialize_recording, set_run_text_and_reserialize_recording,
     set_shape_transform_and_reserialize_recording, ShapeTransformEdit,
@@ -135,10 +137,12 @@ use xenon_model::edit::{
 use xenon_model::lift::lift_part;
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
-use xenon_model::tree::ShapeNode;
+use xenon_model::tree::{ShapeNode, ShapeTree};
 use xenon_opc::changeset::{ChangeSet, StructureChange};
 use xenon_opc::container::{read_inventory, OpcLimits};
 use xenon_opc::writer::{reserialize_unedited_cancellable, WriteError};
+use xenon_verify::diagnostic::hex16;
+use xenon_xml::emit::UnknownBag;
 use xenon_xml::guard::XmlLimits;
 
 use crate::cancel::CancelHandle;
@@ -146,8 +150,13 @@ use crate::error::{
     json_string, map_container_error, map_edit_error, map_package_error, map_render_slide_error,
     map_write_error, XnCode, XnError,
 };
+use crate::model_view::{ShapeFillView, ShapeSearchResult, ShapeXfrmView};
 use crate::open_options::parse_open_options;
 use crate::render::{render_slide_png_with_theme, slide_part_names};
+use crate::theme::{
+    effective_clr_map, read_clr_map, read_color_scheme, resolve_shape_fill, resolve_shape_fill_full,
+    shape_style_fill_ref,
+};
 use crate::transaction::TxnOp;
 
 /// API-REQ-28's named byte attachment. `blobs[0]` must be named
@@ -399,6 +408,66 @@ fn parse_thumbnail_max_edge(opts_json: &str) -> Result<i64, XnError> {
         ));
     }
     Ok(max_edge)
+}
+
+/// `model_view_shape`'s own slide->layout, layout->master, master->theme
+/// rel-type-URI suffixes — a fresh copy of `crate::render`'s own private
+/// `SLIDE_LAYOUT_REL_SUFFIX`/`SLIDE_MASTER_REL_SUFFIX`/`THEME_REL_SUFFIX`
+/// constants, not an import: `render.rs` is a hot file under fast-moving
+/// concurrent edit this round (out of scope to touch, per this run's own
+/// brief), so this is a deliberate, disclosed duplication of three literal
+/// string constants rather than a promotion of anything from there.
+const SHAPE_SLIDE_LAYOUT_REL_SUFFIX: &str = "/slideLayout";
+const SHAPE_SLIDE_MASTER_REL_SUFFIX: &str = "/slideMaster";
+const SHAPE_THEME_REL_SUFFIX: &str = "/theme";
+
+/// [`crate::render`]'s own private `find_rel_target`, reimplemented here
+/// (not imported — see [`SHAPE_SLIDE_LAYOUT_REL_SUFFIX`]'s own doc
+/// comment) over the identical public [`xenon_model::rels::RelGraph`]
+/// surface: the target part name of the first edge from `source` whose
+/// relationship `Type` URI ends with `suffix` and that actually navigates.
+fn shape_find_rel_target(package: &Package, source: &str, suffix: &str) -> Option<String> {
+    package
+        .rel_graph()
+        .edges_from(source)
+        .into_iter()
+        .find(|e| e.type_uri.ends_with(suffix))
+        .and_then(|e| e.navigable_target())
+        .map(String::from)
+}
+
+/// [`crate::render`]'s own private `try_lift_named_part`, reimplemented
+/// here for the same reason [`shape_find_rel_target`]'s doc comment
+/// states: best-effort lift of a shape-bearing part by name, `None` on any
+/// failure (missing part, parse error, no `p:cSld/p:spTree` spine, or the
+/// internal-invariant lift error) — a missing or malformed layout/master
+/// must degrade the placeholder chain, not fail the whole query, the same
+/// posture [`resolve_scene_with_chain`]'s own `Option<&ShapeTree>`
+/// parameters already assume.
+fn shape_try_lift_named_part(
+    package: &Package,
+    part_name: &str,
+    xml_limits: &XmlLimits,
+) -> Option<ShapeTree> {
+    let part = package.part(part_name)?;
+    let tree = part.xml(xml_limits).ok()?;
+    let mut diags = Vec::new();
+    lift_part(tree, part_name, &mut diags)
+        .ok()
+        .flatten()
+        .map(|lifted| lifted.tree)
+}
+
+/// [`crate::render`]'s own private `read_clr_map_for`, reimplemented here
+/// for the same reason [`shape_find_rel_target`]'s doc comment states.
+fn shape_read_clr_map_for(
+    package: &Package,
+    master_part_name: &str,
+    xml_limits: &XmlLimits,
+) -> Option<crate::theme::ClrMap> {
+    let part = package.part(master_part_name)?;
+    let tree = part.xml(xml_limits).ok()?;
+    read_clr_map(tree)
 }
 
 /// A 0-based slide index outside the deck, as SPEC-12's own transport row
@@ -925,6 +994,7 @@ impl Engine {
             "meta" => Ok(self.model_view_meta()),
             "document" => Ok(self.model_view_document()),
             "diagnostics" => self.model_view_diagnostics(query_json),
+            "shape" => self.model_view_shape(query_json),
             other if crate::model_view::SUPPORTED_KINDS.contains(&other) => {
                 Err(crate::model_view::not_yet_implemented_error(other))
             }
@@ -1284,6 +1354,259 @@ impl Engine {
             offset,
             effective_limit,
         ))
+    }
+
+    /// The `"shape"` query kind's response body (App L C.6.2:
+    /// `shape{object_id}`; App F.372's annotated walk pins the exact field
+    /// set — see [`crate::model_view::shape_response_json`]'s own doc
+    /// comment). Searches every slide (in [`Engine::ordered_slide_part_
+    /// names`] presentation order — this run's scope line, same as
+    /// [`Engine::model_view_diagnostics`]'s own "document + slide"
+    /// scoping, not slideLayouts/slideMasters) for the `p:sp`/`p:cxnSp`
+    /// node whose derived id's canonical lowercase-hex rendering equals
+    /// `query_json`'s own `object_id` ([`crate::model_view::
+    /// find_shape_by_id`], case-folded once here via
+    /// [`str::to_lowercase`] so an uppercase-hex caller still matches —
+    /// [`xenon_model::object_id::ObjectId::to_hex`] itself only ever
+    /// produces lowercase).
+    ///
+    /// **Never triggers layout.** [`resolve_scene_with_chain`] is the same
+    /// pure, geometry-only function App L C.6.2's own text names ("`model_
+    /// view` never triggers layout except `kind:"text"` with
+    /// `resolved:true`") — no rasterization, no text shaping, just the
+    /// P0 shape tree's own transforms.
+    ///
+    /// **`xfrm`'s provenance, derived (not itself computed by
+    /// [`resolve_scene_with_chain`]).** [`resolve_scene_with_chain`]
+    /// resolves a shape's own `a:xfrm` first (checked here via `shape.
+    /// sp_pr`'s own `xfrm` field, `"slide"`); only when that is absent
+    /// does it consult [`resolve_placeholder_xfrm`]'s slide->layout->
+    /// master walk — so calling that same function again here, on the
+    /// same `ph`/`layout_tree`/`master_tree` inputs, is guaranteed to
+    /// report the identical level that produced the values already read
+    /// off `resolve_scene_with_chain`'s own output (never a second,
+    /// possibly-disagreeing placeholder match).
+    ///
+    /// **`fill`'s scope, stated plainly.** [`resolve_shape_fill`]/
+    /// [`resolve_shape_fill_full`] resolve the shape's own direct fill and
+    /// `p:style/a:fillRef` style-matrix tier only — **no placeholder-chain
+    /// fill inheritance** (unlike `xfrm`): a shape whose own fill is
+    /// unauthored and whose `p:style` is absent reports `resolved:null`
+    /// even when its matching layout/master placeholder has a real fill,
+    /// the same "position/size only" narrowing [`resolve_scene_with_
+    /// chain`]'s own module doc comment already states for xfrm
+    /// inheritance's color/style siblings. `parent_group_fill` is always
+    /// `None` here (no ancestor-group fill inheritance tracked by this
+    /// slice's top-level, recursive-but-flat search).
+    ///
+    /// # Errors
+    /// `E_QUERY` when `query_json` names no `object_id` string field, or
+    /// when `object_id` matches a real shape-tree node of a kind this
+    /// slice does not answer (`p:pic`/`p:grpSp`/`p:graphicFrame` — see
+    /// [`crate::model_view::ShapeSearchResult::Unsupported`]'s own doc
+    /// comment). `E_UNKNOWN_OBJECT` when `object_id` matches no shape-tree
+    /// node on any slide at all.
+    fn model_view_shape(&self, query_json: &str) -> Result<String, XnError> {
+        let object_id = crate::model_view::parse_shape_query(query_json)?;
+        let target_hex = object_id.to_lowercase();
+
+        for part_name in self.ordered_slide_part_names() {
+            let Some(part) = self.package.part(&part_name) else {
+                continue;
+            };
+            let Ok(slide_raw) = part.xml(&self.xml_limits) else {
+                continue;
+            };
+            let mut diags = Vec::new();
+            let Ok(Some(lifted)) = lift_part(slide_raw, &part_name, &mut diags) else {
+                continue;
+            };
+            let Some(found) = crate::model_view::find_shape_by_id(&lifted.tree.shapes, &target_hex)
+            else {
+                continue;
+            };
+            let shape = match found {
+                ShapeSearchResult::Shape(s) => s,
+                ShapeSearchResult::Unsupported(label) => {
+                    return Err(XnError::new(
+                        XnCode::Query,
+                        "model_view",
+                        format!(
+                            "object_id {object_id:?} names a {label}, which the \"shape\" \
+                             query kind does not yet answer"
+                        ),
+                    ));
+                }
+            };
+
+            // The slide->layout->master->theme chain, best-effort at every
+            // hop (a missing/malformed part degrades the chain rather than
+            // failing the whole query — same posture `render.rs`'s own
+            // identical chain already established).
+            let layout_name =
+                shape_find_rel_target(&self.package, &part_name, SHAPE_SLIDE_LAYOUT_REL_SUFFIX);
+            let layout_tree = layout_name
+                .as_deref()
+                .and_then(|n| shape_try_lift_named_part(&self.package, n, &self.xml_limits));
+            let master_name = layout_name.as_deref().and_then(|ln| {
+                shape_find_rel_target(&self.package, ln, SHAPE_SLIDE_MASTER_REL_SUFFIX)
+            });
+            let master_tree = master_name
+                .as_deref()
+                .and_then(|n| shape_try_lift_named_part(&self.package, n, &self.xml_limits));
+            let theme_name = master_name.as_deref().and_then(|m| {
+                shape_find_rel_target(&self.package, m, SHAPE_THEME_REL_SUFFIX)
+            });
+            let theme_raw = theme_name
+                .as_deref()
+                .and_then(|n| self.package.part(n))
+                .and_then(|p| p.xml(&self.xml_limits).ok());
+
+            let master_map = master_name
+                .as_deref()
+                .and_then(|m| shape_read_clr_map_for(&self.package, m, &self.xml_limits))
+                .unwrap_or_default();
+            let clr_map = effective_clr_map(Some(slide_raw), &master_map);
+            let scheme = theme_name
+                .as_deref()
+                .and_then(|t| self.package.part(t))
+                .and_then(|p| p.xml(&self.xml_limits).ok())
+                .and_then(read_color_scheme)
+                .unwrap_or_default();
+
+            // xfrm + z_index: resolved once, from the same pure geometry
+            // function every other consumer of "the resolved scene" uses.
+            let (slide_w, slide_h) = self.slide_size_emu();
+            let scene = resolve_scene_with_chain(
+                &lifted.tree,
+                layout_tree.as_ref(),
+                master_tree.as_ref(),
+                slide_w,
+                slide_h,
+            );
+            // `(usize, &ResolvedShape)` is `Copy` (both components are),
+            // so `resolved_entry` can be `.map`ped twice below without
+            // re-searching `scene.shapes` a second time.
+            let resolved_entry = scene
+                .shapes
+                .iter()
+                .enumerate()
+                .find(|(_, rs)| rs.id == shape.id);
+            let z_index = resolved_entry.map(|(i, _)| i);
+            let xfrm_data = resolved_entry.map(|(_, rs)| {
+                let provenance: &'static str =
+                    if shape.sp_pr.as_ref().and_then(|sp| sp.xfrm.as_ref()).is_some() {
+                        "slide"
+                    } else {
+                        match shape.ph.as_ref().and_then(|ph| {
+                            resolve_placeholder_xfrm(ph, layout_tree.as_ref(), master_tree.as_ref())
+                        }) {
+                            Some((_, PlaceholderLevel::Layout)) => "layout",
+                            Some((_, PlaceholderLevel::Master)) => "master",
+                            // Unreachable in practice: `resolved_entry`
+                            // being `Some` means `resolve_scene_with_chain`
+                            // itself found a value along exactly this same
+                            // own-xfrm-then-placeholder-chain path. Kept as
+                            // a named, non-panicking fallback rather than
+                            // an `unwrap` (this crate's own `clippy::
+                            // unwrap_used` deny) in case that invariant is
+                            // ever violated by a future change on either
+                            // side.
+                            None => "layout",
+                        }
+                    };
+                ShapeXfrmView {
+                    off: rs.local_off,
+                    ext: rs.local_ext,
+                    rot_60kdeg: rs.rot_60kdeg,
+                    flip_h: rs.flip_h,
+                    flip_v: rs.flip_v,
+                    provenance,
+                }
+            });
+
+            // geometry: a direct, un-inherited read of this shape's own
+            // `p:spPr` bag (App L C.6.2's field list; see `crate::model_
+            // view::ShapeGeometryView`'s own doc comment for the scope
+            // line).
+            let empty_bag = UnknownBag::default();
+            let sp_pr_bag = shape.sp_pr.as_ref().map_or(&empty_bag, |sp| &sp.unknown);
+            let geometry = crate::model_view::shape_geometry_from_sp_pr_bag(sp_pr_bag);
+
+            // fill: own tier first, then the style-matrix tier — see this
+            // method's own doc comment for the deliberately-not-inherited
+            // scope.
+            let own_fill = resolve_shape_fill(sp_pr_bag, &clr_map, &scheme);
+            let full_fill = resolve_shape_fill_full(
+                &shape.unknown,
+                sp_pr_bag,
+                theme_raw,
+                &clr_map,
+                &scheme,
+                None,
+            );
+            let fill = if let Some(c) = own_fill {
+                ShapeFillView {
+                    resolved: Some((c.r, c.g, c.b, c.a)),
+                    provenance: "own".to_string(),
+                }
+            } else if let Some(c) = full_fill {
+                let provenance = match shape_style_fill_ref(&shape.unknown) {
+                    Some(r) => format!("theme.fillStyleLst[{}]", r.idx),
+                    None => "theme.fillStyleLst".to_string(),
+                };
+                ShapeFillView {
+                    resolved: Some((c.r, c.g, c.b, c.a)),
+                    provenance,
+                }
+            } else {
+                ShapeFillView {
+                    resolved: None,
+                    provenance: "none".to_string(),
+                }
+            };
+
+            // has_text: any paragraph carrying a run with real (non-empty)
+            // text -- an authored-but-empty `p:txBody` (every run's own
+            // `Run::text == ""`, e.g. a bare `<a:endParaRPr/>` paragraph)
+            // reports `false`, not `true`: "fetch kind:\"text\" for
+            // content" (App F.372) is honest only when there is content to
+            // fetch.
+            let has_text = shape.body.as_ref().is_some_and(|b| {
+                b.paragraphs
+                    .iter()
+                    .any(|p| p.runs.iter().any(|r| !r.text.is_empty()))
+            });
+
+            // diagnostic_ids: the same already-retained `last_report`
+            // `model_view`'s own `"diagnostics"` kind filters (`Engine::
+            // model_view_diagnostics`'s own doc comment) -- never a fresh
+            // `verify()` call from inside `model_view` (App L C.6.2:
+            // "Responses are assembled from the model + sidecars only").
+            let diagnostic_ids: Vec<String> = self.last_report.as_ref().map_or_else(Vec::new, |r| {
+                r.diagnostics
+                    .iter()
+                    .filter(|d| d.object_id == shape.id)
+                    .map(|d| hex16(d.diagnostic_id))
+                    .collect()
+            });
+
+            return Ok(crate::model_view::shape_response_json(
+                &shape.id.to_hex(),
+                shape.cnvpr_id,
+                &shape.name,
+                shape.ph.as_ref(),
+                xfrm_data.as_ref(),
+                &geometry,
+                &fill,
+                has_text,
+                z_index,
+                &diagnostic_ids,
+                &part_name,
+            ));
+        }
+
+        Err(crate::model_view::unknown_object_error(&object_id))
     }
 
     /// API-REQ-1's `render_png`: "render = full pipeline per slide". This
