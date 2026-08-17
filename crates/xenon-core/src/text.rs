@@ -1785,16 +1785,33 @@ fn resolve_shape_paragraph_bullets_with_chain(
 /// given the paragraph's own reference size (its first run's resolved
 /// `sz_centipt`) — `Pts` is already absolute (centipoints, the same unit
 /// `sz_centipt` uses, so `* 127` to EMU exactly matches how font size
-/// converts); `Pct` (Pct1000) is a percentage of the same one-line-height
-/// approximation this module's own flat per-line stacking already uses
-/// elsewhere (`ppem` as one line's height — SPEC-04's own LR-A3 step 4
-/// names the *real* basis as `ascent+descent+lineGap`, not available at
-/// this resolver's layer without per-run font metrics; `Pct` values are
-/// authored far less often than `Pts` in real decks, so this narrower
-/// approximation is the pragmatic first slice, not a claimed-exact
-/// match). Negative results (a pathological negative `Pts`) clamp to
-/// zero -- REL-REQ-5: spacing must never push a line *upward* past its
+/// converts); `Pct` (Pct1000) is a percentage of **one line's height**,
+/// i.e. [`default_line_pitch_emu`]'s own measured 1.2em — not of the bare
+/// em. Negative results (a pathological negative `Pts`) clamp to zero --
+/// REL-REQ-5: spacing must never push a line *upward* past its
 /// predecessor.
+///
+/// **The 1.2em basis is measured, and it replaces an earlier bare-`ppem`
+/// approximation this doc comment itself flagged as "not a claimed-exact
+/// match".** Two independent real-PowerPoint exports pin it:
+/// - `Test_Examples/pptx/poi_at.ecodesign.www_downloads_Vertiefungsvortrag
+///   _elektronik.pptx` slide1, whose "Text Box 2" authors `a:spcBef`
+///   `spcPct val="50000"` on consecutive 24pt paragraphs: the export steps
+///   their ink tops by 58px, where the bare 1.2em pitch alone is 38.4px --
+///   a 19.6px gap. Bare-em: `0.5 x 24pt = 12pt = 16px` (predicts 54.4px,
+///   measured 55px in Xenon before this change). Line-height:
+///   `0.5 x 1.2 x 24pt = 14.4pt = 19.2px` (predicts 57.6px vs 58 measured).
+/// - `Test_Examples/pptx/poi_alterman_security.pptx` slide1, whose master
+///   `p:txStyles/p:bodyStyle` authors `spcBef` `spcPct val="20000"` on
+///   24pt paragraphs: the export steps ink tops by exactly 46px.
+///   Bare-em predicts 44.8px; line-height predicts 46.08px.
+///
+/// It also removes a real self-inconsistency on the `a:lnSpc` side: a
+/// paragraph authoring `<a:lnSpc><a:spcPct val="100000"/></a:lnSpc>` —
+/// literally "single spacing", the most common authored value there is —
+/// used to render at 1.0em while an identical paragraph authoring no
+/// `a:lnSpc` at all rendered at [`default_line_pitch_emu`]'s 1.2em. The
+/// two now agree, as they must.
 ///
 /// Two distinct callers reuse this same conversion for two distinct
 /// purposes, since ECMA gives `a:lnSpc`'s `spcPct`/`spcPts` children the
@@ -1811,8 +1828,12 @@ pub fn spacing_to_emu(spec: PctOrPts, reference_sz_centipt: i32) -> i64 {
     let emu = match spec {
         PctOrPts::Pts(centipt) => i64::from(centipt) * 127,
         PctOrPts::Pct(pct1000) => {
-            let sz_emu = i64::from(reference_sz_centipt) * 127;
-            round_emu(i128::from(sz_emu) * i128::from(pct1000), 100_000)
+            // One LINE's height, not one em -- see this function's own
+            // doc comment for the two real-export measurements that pin
+            // the 1.2 factor, and for the `a:lnSpc spcPct="100000"`
+            // self-inconsistency it removes.
+            let line_emu = default_line_pitch_emu(reference_sz_centipt);
+            round_emu(i128::from(line_emu) * i128::from(pct1000), 100_000)
         }
     };
     emu.max(0)

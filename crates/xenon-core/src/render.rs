@@ -5829,7 +5829,7 @@ mod build_glyph_runs_wrapping_tests {
     }
 
     /// The `Pct` sibling of the `Pts` test above: `a:lnSpc/a:spcPct`
-    /// scales the flat default rather than overriding it outright, using
+    /// scales the default line pitch (1.2em) rather than overriding it, using
     /// the paragraph's own first run size as the one-line-height
     /// reference (the same posture `spacing_to_emu`'s own doc comment
     /// documents for `a:spcBef`/`a:spcAft`).
@@ -5864,13 +5864,24 @@ mod build_glyph_runs_wrapping_tests {
         let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &spacing, &[], &scene);
 
         assert_eq!(glyph_runs.len(), 2, "must wrap into exactly two lines: {glyph_runs:?}");
+        // The reference is one LINE (`default_line_pitch_emu`'s measured
+        // 1.2em), not one bare em -- `spacing_to_emu`'s own doc comment
+        // has the two real-PowerPoint-export measurements behind that,
+        // plus the self-consistency argument: an authored 100% must
+        // render identically to no `a:lnSpc` at all, so the extra beyond
+        // the default for 150% is half a LINE, not half an em.
+        // `line_top_offset_emu` is a *correction* on top of the raster's
+        // own historical flat one-em-per-line stacking, so the expected
+        // delta is `authored line height - 1em`, not `authored - default`.
         let sz_emu = i64::from(sz_centipt) * 127;
-        let expected_extra_per_line_emu = sz_emu / 2; // 150% - 100% = +50% of one line
+        let expected_extra_per_line_emu = default_line_pitch_emu(sz_centipt) * 3 / 2 - sz_emu;
         let delta = glyph_runs[1].1.line_top_offset_emu - glyph_runs[0].1.line_top_offset_emu;
         assert_eq!(
             delta, expected_extra_per_line_emu,
-            "150% line spacing must add exactly half of one flat line's own \
-             height between the two wrapped lines: {glyph_runs:?}"
+            "150% line spacing must resolve to 1.5 x one LINE's own height \
+             (default_line_pitch_emu, 1.2em) -- half a bare em on top of the \
+             raster's flat em would make an authored 100% disagree with an \
+             absent a:lnSpc: {glyph_runs:?}"
         );
     }
 
@@ -6097,17 +6108,20 @@ mod build_glyph_runs_wrapping_tests {
         let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &spacing, &[], &scene);
 
         assert_eq!(glyph_runs.len(), 2, "must wrap into exactly two lines: {glyph_runs:?}");
+        // base_line_height = 150% of one LINE (`default_line_pitch_emu`'s
+        // measured 1.2em -- see `spacing_to_emu`'s own doc comment);
+        // lnSpcReduction=10% knocks that down to 90% of the 150% base --
+        // i.e. 135% of one line overall. `line_top_offset_emu` is a
+        // correction on top of the raster's own flat one-em-per-line
+        // stacking, so the expected delta is that minus 1em.
         let sz_emu = i64::from(sz_centipt) * 127;
-        // base_line_height = 150% of one flat line; lnSpcReduction=10%
-        // knocks that down to 90% of the 150% base -- i.e. 135% of one
-        // flat line overall -- so the per-line delta beyond the flat
-        // default is 35%, not the un-reduced 50%.
-        let expected_extra_per_line_emu = (sz_emu * 35) / 100;
+        let expected_extra_per_line_emu =
+            (default_line_pitch_emu(sz_centipt) * 3 / 2) * 9 / 10 - sz_emu;
         let delta = glyph_runs[1].1.line_top_offset_emu - glyph_runs[0].1.line_top_offset_emu;
         assert_eq!(
             delta, expected_extra_per_line_emu,
             "lnSpcReduction=10% must reduce an explicit a:lnSpc=150% down \
-             to 135% of one flat line (90% of the 150% base), not leave \
+             to 135% of one line (90% of the 150% base), not leave \
              the un-reduced 150%/+50%-delta untouched: {glyph_runs:?}"
         );
     }
