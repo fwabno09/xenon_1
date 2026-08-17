@@ -307,6 +307,28 @@ pub enum ColorTransformOp {
     SatMod(i64),
     /// `a:hueMod@val` -- multiply HSL hue over gamma RGB (mod 360deg).
     HueMod(i64),
+    /// `a:gamma` (ECMA-376 Part 1 20.1.2.3.14) -- "the output color is
+    /// the sRGB **gamma shift** of the input color", i.e. the encoding
+    /// direction of the transfer function ([`delinearize_fx`]). Carries
+    /// no `val`: it is a pure state change, not a percentage op.
+    ///
+    /// **Why this matters, and the fixture that pinned it**: legacy
+    /// PowerPoint authors `<a:schemeClr val="bg1"><a:gamma/><a:shade
+    /// val="46275"/><a:invGamma/></a:schemeClr>` (see
+    /// `Test_Examples/pptx/poi_45541_Footer.pptx`'s own slideMaster
+    /// background). Because [`Self::Shade`] itself linearizes, scales,
+    /// and delinearizes, bracketing it this way makes the whole triple
+    /// collapse *exactly* to a plain multiply in gamma space:
+    /// `invGamma(shade(gamma(c), v)) == c * v`. Real PowerPoint renders
+    /// that master's bottom gradient stop as `0x00305E` -- precisely
+    /// `0x0066CC * 0.46275` -- while dropping the two bracket ops (the
+    /// prior behavior, they parse to nothing) leaves a bare linear-space
+    /// shade and a visibly lighter `0x00419A`.
+    Gamma,
+    /// `a:invGamma` (ECMA-376 Part 1 20.1.2.3.20) -- the inverse of
+    /// [`Self::Gamma`], i.e. the decoding direction of the sRGB transfer
+    /// function ([`linearize_fx`]). Also `val`-less.
+    InvGamma,
 }
 
 /// A fully resolved color: 8-bit sRGB + 8-bit alpha (straight, not
@@ -395,6 +417,16 @@ pub fn apply_color_transforms(base: (u8, u8, u8), ops: &[ColorTransformOp]) -> R
                 let (h, s, l) = rgb_to_hsl(r, g, b);
                 let h2 = round_emu(i128::from(h) * i128::from(v), 100_000).rem_euclid(DEG360_MILLI);
                 (r, g, b) = hsl_to_rgb(h2, s, l);
+            }
+            ColorTransformOp::Gamma => {
+                r = clamp_fx(delinearize_fx(r));
+                g = clamp_fx(delinearize_fx(g));
+                b = clamp_fx(delinearize_fx(b));
+            }
+            ColorTransformOp::InvGamma => {
+                r = clamp_fx(linearize_fx(r));
+                g = clamp_fx(linearize_fx(g));
+                b = clamp_fx(linearize_fx(b));
             }
         }
     }

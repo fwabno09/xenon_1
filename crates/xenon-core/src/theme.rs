@@ -682,6 +682,15 @@ fn color_transform_ops(text: &str, tag_start: usize, tag_end: usize) -> Vec<Colo
             break;
         };
         let child_end = child_start + child_end_rel;
+        // `a:gamma`/`a:invGamma` are the only two LR-A2 transform ops
+        // with **no `val` attribute** (they are state changes, not
+        // percentage ops), so they must be matched before the
+        // `val`-parsing gate below, which would otherwise drop them.
+        match local {
+            "gamma" => ops.push(ColorTransformOp::Gamma),
+            "invGamma" => ops.push(ColorTransformOp::InvGamma),
+            _ => {}
+        }
         if let Some(v) = extract_own_attr(text, child_start, "val").and_then(|s| s.parse().ok()) {
             let op = match local {
                 "alpha" => Some(ColorTransformOp::Alpha(v)),
@@ -738,6 +747,19 @@ pub(crate) fn color_transform_ops_from_children(
         let RawKind::Element { name, attrs, .. } = &tree.node(child).kind else {
             continue;
         };
+        // The two `val`-less ops, matched before the `val` gate below --
+        // see [`color_transform_ops`]'s own identical comment.
+        match local_tag(name) {
+            b"gamma" => {
+                ops.push(ColorTransformOp::Gamma);
+                continue;
+            }
+            b"invGamma" => {
+                ops.push(ColorTransformOp::InvGamma);
+                continue;
+            }
+            _ => {}
+        }
         let Some(v) = attrs
             .iter()
             .find(|a| a.name.as_slice() == b"val")
@@ -2701,23 +2723,100 @@ fn collect_stroke_arrow_ends(
     }
 }
 
+/// [`bg_solid_fill`]'s `EG_FillProperties` sibling for the **gradient**
+/// choice: `p:cSld/p:bg/p:bgPr/a:gradFill`, read with exactly the
+/// [`parse_gs_lst_and_lin`] grammar a shape's own `a:gradFill` uses
+/// ([`shape_grad_fill`]) -- only the source span differs (a `RawTree`
+/// node's own bytes here, an `UnknownBag` entry there), the same
+/// relationship [`bg_solid_fill`] already has with [`shape_solid_fill`].
+///
+/// `None` when there is no `p:bg`/`p:bgPr` at all, `p:bgPr`'s
+/// `EG_FillProperties` choice is some *other* branch
+/// (`a:solidFill`/`a:blipFill`/`a:pattFill`/`a:noFill`), or the
+/// gradient itself is unreadable under [`parse_gs_lst_and_lin`]'s own
+/// `None` conditions (fewer than two parseable `a:gs` stops, or an
+/// `a:path` shade-path instead of `a:lin`).
+#[must_use]
+pub fn bg_grad_fill(tree: &RawTree) -> Option<GradientFill> {
+    let csld = find_first_by_local_name(tree, tree.root_index(), b"cSld")?;
+    let bg = find_first_by_local_name(tree, csld, b"bg")?;
+    let bg_pr = find_first_by_local_name(tree, bg, b"bgPr")?;
+    // Direct-child-only for exactly the reason [`bg_solid_fill`]'s own
+    // comment gives, mirrored: `p:bgPr`'s `EG_FillProperties` choice is
+    // one direct child, and a recursive search would happily find an
+    // `a:gradFill` nested inside some *other* choice's sub-tree.
+    let grad_fill = direct_child_by_local_name(tree, bg_pr, b"gradFill")?;
+    let text = std::str::from_utf8(tree.bytes(tree.node(grad_fill).span)).ok()?;
+    let (stops, angle_60000ths) = parse_gs_lst_and_lin(text)?;
+    Some(GradientFill {
+        stops,
+        angle_60000ths,
+    })
+}
+
+/// [`bg_grad_fill`] with every stop's color reference actually resolved
+/// -- the background-level twin of [`resolve_shape_gradient_fill`],
+/// sharing that function's own [`resolve_gradient_fill`] resolution +
+/// sort step verbatim so a background gradient and a shape gradient can
+/// never interpolate their stops differently.
+#[must_use]
+pub fn resolve_bg_gradient(
+    tree: &RawTree,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedGradient> {
+    resolve_gradient_fill(&bg_grad_fill(tree)?, clr_map, scheme)
+}
+
+/// SPEC-04's own background chain ([`resolve_slide_background`]), asked
+/// for the `a:gradFill` choice instead of the solid-color one: walk
+/// slide -> layout -> master and return the first level's own background
+/// *gradient*, or `None` when no level declares one.
+///
+/// **Agreement with [`resolve_slide_background`] is structural, not
+/// coincidental**: a level whose `p:bg` resolves to a solid color (or a
+/// `p:bgRef` style-matrix color) already *won* that chain, so this
+/// function returns `None` the moment it reaches such a level rather
+/// than continuing to a deeper level's gradient. Otherwise a slide with
+/// its own solid `p:bg` over a master with a `a:gradFill` `p:bg` would
+/// paint the master's gradient on top of the slide's own solid color --
+/// two functions disagreeing about which level won the same chain.
+/// Callers therefore paint the returned gradient (when `Some`) directly
+/// over [`resolve_slide_background`]'s own color, never blended with it.
+#[must_use]
+pub fn resolve_slide_background_gradient(
+    slide_tree: &RawTree,
+    layout_tree: Option<&RawTree>,
+    master_tree: Option<&RawTree>,
+    theme_tree: Option<&RawTree>,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedGradient> {
+    let clr_map_slide = effective_clr_map(Some(slide_tree), clr_map);
+    let clr_map_layout = effective_clr_map(layout_tree, clr_map);
+    let levels: [(Option<&RawTree>, &ClrMap); 3] = [
+        (Some(slide_tree), &clr_map_slide),
+        (layout_tree, &clr_map_layout),
+        (master_tree, clr_map),
+    ];
+    for (tree, level_map) in levels {
+        let Some(tree) = tree else { continue };
+        if resolve_bg_full(tree, theme_tree, level_map, scheme).is_some() {
+            return None;
+        }
+        if let Some(grad) = resolve_bg_gradient(tree, level_map, scheme) {
+            return Some(grad);
+        }
+    }
+    None
+}
+
 /// Scan a shape-bearing part's raw XML (its whole parsed `RawTree`, not
 /// an `UnknownBag` -- `p:bg` lives at `p:cSld`'s level, one step above
 /// the shape tree this module's other readers scan) for `p:cSld/p:bg/
 /// p:bgPr`'s direct color reference (`a:solidFill/{a:schemeClr,
 /// a:srgbClr,a:sysClr,a:prstClr}`), reusing [`color_ref_in`]'s exact
-/// grammar by handing it the found `p:bgPr` element's own raw byte span
-/// -- the same "read a captured/raw span as text" posture every other
-/// reader in this module already uses, just sourced from a `RawTree`
-/// node's span instead of an `UnknownBag` entry.
-///
-/// `p:bgRef`'s style-matrix indirection is a separate reader
-/// ([`bg_style_ref`]/[`bg_style_slot_phclr_ops`]), composed by
-/// [`resolve_bg_full`] -- kept apart the same way [`shape_style_fill_ref`]
-/// stays a distinct reader from [`shape_solid_fill`]. `None` here when
-/// there is no `p:bg`/`p:bgPr` at all, `p:bg` uses `p:bgRef` instead, or
-/// `p:bgPr` has no recognized color child (a gradient/pattern/picture
-/// fill, or `a:noFill`).
+/// grammar by handing it the found `p:bgPr` element's own raw byte span.
 #[must_use]
 pub fn bg_solid_fill(tree: &RawTree) -> Option<FillRef> {
     let csld = find_first_by_local_name(tree, tree.root_index(), b"cSld")?;
@@ -3519,7 +3618,22 @@ pub fn resolve_shape_gradient_fill(
     clr_map: &ClrMap,
     scheme: &ColorScheme,
 ) -> Option<ResolvedGradient> {
-    let grad = shape_grad_fill(sp_pr_bag)?;
+    resolve_gradient_fill(&shape_grad_fill(sp_pr_bag)?, clr_map, scheme)
+}
+
+/// [`resolve_shape_gradient_fill`]'s source-agnostic core: resolve every
+/// stop of an already-parsed [`GradientFill`], then sort by `pos` (a
+/// stable sort, preserving document order on ties -- spec05.tex's own
+/// step 1). Shared verbatim with [`resolve_bg_gradient`] (`p:bg/p:bgPr/
+/// a:gradFill`) so a background gradient and a shape gradient can never
+/// resolve or order their stops differently. `None` if any stop's base
+/// color fails to resolve (e.g. an unmapped `schemeClr` slot).
+#[must_use]
+fn resolve_gradient_fill(
+    grad: &GradientFill,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedGradient> {
     let mut stops: Vec<ResolvedGradientStop> = grad
         .stops
         .iter()

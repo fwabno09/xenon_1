@@ -454,6 +454,18 @@ pub struct SlideSceneWithFills {
     /// all — direct `srgbClr`/`prstClr` backgrounds still resolve even
     /// without a theme; only `schemeClr` ones need one).
     pub background: ResolvedColor,
+    /// The resolved slide background **gradient**
+    /// ([`crate::theme::resolve_slide_background_gradient`], SPEC-04's
+    /// same slide -> layout -> master chain asked for `p:bgPr`'s
+    /// `a:gradFill` choice instead of its solid-color one), already
+    /// densified/converted exactly like [`Self::gradients`]' own
+    /// per-shape entries. `None` for the ordinary case: no level in the
+    /// chain declares a gradient background, or a level declaring a
+    /// *solid* one won the chain first. When `Some`, it is painted over
+    /// [`Self::background`]'s own color rather than blended with it --
+    /// `p:bgPr`'s `EG_FillProperties` is a choice group, so only one of
+    /// the two is ever the authored intent.
+    pub background_gradient: Option<LinearGradient>,
     /// `(shape id, resolved linear gradient)` for every shape that
     /// resolves one: direct `p:spPr/a:gradFill`/`a:lin`, a `p:style/
     /// a:fillRef` pointing at a `gradFill` style-list slot, or (absent
@@ -907,6 +919,20 @@ pub fn resolve_slide_scene_with_theme(
     // hoisted above for `fills`/`strokes`.
     let background =
         resolve_slide_background(tree, layout_raw, master_raw, theme_raw, &clr_map, &scheme);
+    // `background`'s own `a:gradFill` sibling on the identical SPEC-04
+    // chain (`crate::theme::resolve_slide_background_gradient`, whose own
+    // doc comment has the "a solid level already won the chain" rule that
+    // keeps the two from ever disagreeing about which level won).
+    let background_gradient = crate::theme::resolve_slide_background_gradient(
+        tree,
+        layout_raw,
+        master_raw,
+        theme_raw,
+        &clr_map,
+        &scheme,
+    )
+    .as_ref()
+    .map(densify_resolved_gradient);
     // `background`'s own picture-fill sibling (`p:bg/p:bgPr/a:blipFill`,
     // [`SlideSceneWithFills::background_image`]'s own doc comment) --
     // reuses the same already-parsed `tree`/`layout_raw`/`master_raw` and
@@ -1186,6 +1212,7 @@ pub fn resolve_slide_scene_with_theme(
         widths,
         styles,
         background,
+        background_gradient,
         gradients,
         path_gradients,
         unpaintable,
@@ -1254,29 +1281,34 @@ fn densify_resolved_gradients(
     list: Vec<(ObjectId, ResolvedGradient)>,
 ) -> Vec<(ObjectId, LinearGradient)> {
     list.into_iter()
-        .map(|(id, grad)| {
-            let dense = densify_gradient_stops(&grad.stops, GRADIENT_LUT_STEPS);
-            let stops = dense
-                .into_iter()
-                .map(|s| GradientStop {
-                    pos: s.pos,
-                    color: Rgba8 {
-                        r: s.color.r,
-                        g: s.color.g,
-                        b: s.color.b,
-                        a: s.color.a,
-                    },
-                })
-                .collect();
-            (
-                id,
-                LinearGradient {
-                    stops,
-                    angle_60000ths: grad.angle_60000ths,
-                },
-            )
-        })
+        .map(|(id, grad)| (id, densify_resolved_gradient(&grad)))
         .collect()
+}
+
+/// [`densify_resolved_gradients`]' single-gradient core, split out for
+/// the one caller that has no `ObjectId` to key by: the *slide
+/// background* gradient ([`crate::theme::resolve_slide_background_gradient`]
+/// -- a whole-slide concept, exactly like `background`/`background_image`
+/// already are). Sharing this one body keeps a background gradient and a
+/// shape gradient densified and color-converted identically.
+fn densify_resolved_gradient(grad: &ResolvedGradient) -> LinearGradient {
+    let dense = densify_gradient_stops(&grad.stops, GRADIENT_LUT_STEPS);
+    let stops = dense
+        .into_iter()
+        .map(|s| GradientStop {
+            pos: s.pos,
+            color: Rgba8 {
+                r: s.color.r,
+                g: s.color.g,
+                b: s.color.b,
+                a: s.color.a,
+            },
+        })
+        .collect();
+    LinearGradient {
+        stops,
+        angle_60000ths: grad.angle_60000ths,
+    }
 }
 
 /// [`resolve_gradients_for`]'s `a:path path="circle"` sibling -- direct
@@ -1616,6 +1648,7 @@ pub fn render_slide_png_with_theme(
         &inputs.styles,
         scale_fx,
         inputs.background,
+        inputs.background_gradient.as_ref(),
         &inputs.gradients,
         &inputs.glyph_runs,
         CARLITO_REGULAR,
@@ -1669,6 +1702,7 @@ pub fn render_slide_jpeg_with_theme(
         &inputs.styles,
         scale_fx,
         inputs.background,
+        inputs.background_gradient.as_ref(),
         &inputs.gradients,
         &inputs.glyph_runs,
         CARLITO_REGULAR,
@@ -1703,6 +1737,11 @@ struct SlideRenderInputs {
     widths: Vec<(ObjectId, i64)>,
     styles: Vec<(ObjectId, StrokeStyle)>,
     background: Rgba8,
+    /// [`SlideSceneWithFills::background_gradient`], carried straight
+    /// through unchanged -- already densified/converted to [`Rgba8`]
+    /// stops at that struct's own construction, same posture as
+    /// `gradients`. The one whole-slide gradient, so no `ObjectId`.
+    background_gradient: Option<LinearGradient>,
     gradients: Vec<(ObjectId, LinearGradient)>,
     /// [`SlideSceneWithFills::path_gradients`], carried straight through
     /// unchanged — already densified/converted to [`Rgba8`] at that
@@ -1758,6 +1797,7 @@ fn resolve_slide_render_inputs(
         widths,
         styles,
         background,
+        background_gradient,
         gradients,
         path_gradients,
         unpaintable,
@@ -1898,6 +1938,7 @@ fn resolve_slide_render_inputs(
         widths,
         styles,
         background: resolved_color_to_rgba8(background),
+        background_gradient,
         gradients,
         path_gradients,
         glyph_runs,

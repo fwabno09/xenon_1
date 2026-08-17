@@ -648,6 +648,7 @@ fn paint_scene(
     styles: &[(ObjectId, StrokeStyle)],
     scale_fx: i64,
     background: Rgba8,
+    background_gradient: Option<&LinearGradient>,
     gradients: &[(ObjectId, LinearGradient)],
     glyph_runs: &[(ObjectId, GlyphRunPaint)],
     font_bytes: &[u8],
@@ -673,6 +674,25 @@ fn paint_scene(
     let scene = build_scene_with_kinds_and_scale(resolved, kinds, scale_fx);
     let mut backend = TinySkiaBackend::default();
     backend.begin(w, h, background)?;
+    // `p:bg/p:bgPr/a:gradFill` (`xenon_core::theme::
+    // resolve_slide_background_gradient`, SPEC-04's own background chain
+    // asked for the gradient choice instead of the solid-color one) —
+    // painted over the whole canvas immediately after `begin`'s own
+    // solid `background`, and *before* `background_image` so the
+    // documented layer order stays "solid, then whichever richer
+    // background fill the winning `p:bg` level actually declared".
+    // The two are mutually exclusive in practice: `p:bgPr`'s
+    // `EG_FillProperties` is a choice group, so a level declaring
+    // `a:gradFill` cannot also declare `a:blipFill`, and the resolver
+    // stops at the first level that declares either.
+    if let Some(grad) = background_gradient {
+        #[allow(clippy::cast_precision_loss)]
+        let (w_f32, h_f32) = (w as f32, h as f32);
+        let full_canvas = QuadPath {
+            corners: [(0.0, 0.0), (w_f32, 0.0), (w_f32, h_f32), (0.0, h_f32)],
+        };
+        backend.fill_quad_gradient(&full_canvas, grad);
+    }
     // `p:bg/p:bgPr/a:blipFill` (`xenon_core::image::
     // resolve_slide_background_image`, SPEC-04's own background chain
     // applied to the picture-fill choice instead of the solid-color
@@ -1915,6 +1935,7 @@ fn render_scene_png_core(
         styles,
         scale_fx,
         background,
+        None,
         gradients,
         glyph_runs,
         font_bytes,
@@ -1958,6 +1979,7 @@ fn render_scene_jpeg_core(
         styles,
         scale_fx,
         background,
+        None,
         gradients,
         glyph_runs,
         font_bytes,
@@ -2025,6 +2047,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         styles,
         scale_fx,
         background,
+        None,
         gradients,
         glyph_runs,
         font_bytes,
@@ -2071,6 +2094,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         styles,
         scale_fx,
         background,
+        None,
         gradients,
         glyph_runs,
         font_bytes,
@@ -2172,6 +2196,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         styles,
         scale_fx,
         background,
+        None,
         gradients,
         glyph_runs,
         font_bytes,
@@ -2220,6 +2245,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         styles,
         scale_fx,
         background,
+        None,
         gradients,
         glyph_runs,
         font_bytes,
@@ -2267,6 +2293,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
     styles: &[(ObjectId, StrokeStyle)],
     scale_fx: i64,
     background: Rgba8,
+    background_gradient: Option<&LinearGradient>,
     gradients: &[(ObjectId, LinearGradient)],
     glyph_runs: &[(ObjectId, GlyphRunPaint)],
     font_bytes: &[u8],
@@ -2288,6 +2315,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         styles,
         scale_fx,
         background,
+        background_gradient,
         gradients,
         glyph_runs,
         font_bytes,
@@ -2318,6 +2346,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
     styles: &[(ObjectId, StrokeStyle)],
     scale_fx: i64,
     background: Rgba8,
+    background_gradient: Option<&LinearGradient>,
     gradients: &[(ObjectId, LinearGradient)],
     glyph_runs: &[(ObjectId, GlyphRunPaint)],
     font_bytes: &[u8],
@@ -2339,6 +2368,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         styles,
         scale_fx,
         background,
+        background_gradient,
         gradients,
         glyph_runs,
         font_bytes,
