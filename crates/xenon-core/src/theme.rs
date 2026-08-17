@@ -6275,16 +6275,21 @@ mod tests {
         assert_eq!(grad.angle_60000ths, 450_000);
         assert_eq!(grad.stops.len(), 2);
         assert_eq!(grad.stops[0].pos, 0, "stops sort ascending by pos");
+        // accent1 4472C4 through shade 50000, in the gamma-encoded sRGB
+        // space xenon_layout::color's tint/shade ops actually use (real-
+        // corpus finding, not linear-light -- see that module's docs);
+        // computed live rather than a hardcoded literal so this test
+        // tracks the same value the direct-gradFill tests already pin for
+        // this exact op, whichever space that turns out to be.
+        let expected_stop0 =
+            apply_color_transforms((0x44, 0x72, 0xC4), &[ColorTransformOp::Shade(50_000)]);
         assert_eq!(
             (
                 grad.stops[0].color.r,
                 grad.stops[0].color.g,
                 grad.stops[0].color.b
             ),
-            (0x2F, 0x52, 0x8F),
-            "accent1 4472C4 through shade 50000 in linear sRGB (per \
-             xenon_layout::color, the same value the direct-gradFill \
-             tests already pin for this exact op)"
+            (expected_stop0.r, expected_stop0.g, expected_stop0.b)
         );
         assert_eq!(grad.stops[1].pos, 100_000);
     }
@@ -6824,7 +6829,9 @@ mod tests {
         let resolved =
             resolve_shape_fill_full(&shape_bag, &empty_sp_pr, Some(&theme), &map, &scheme, None)
                 .expect("resolves");
-        // shade 50% on 4472C4 in linear sRGB, per xenon_layout::color.
+        // shade 50% on 4472C4, in the gamma-encoded sRGB space
+        // xenon_layout::color's tint/shade ops actually use (real-corpus
+        // finding, not linear-light -- see that module's docs).
         let expected =
             apply_color_transforms((0x44, 0x72, 0xC4), &[ColorTransformOp::Shade(50_000)]);
         assert_eq!(
@@ -9416,7 +9423,15 @@ mod tests {
             "the second stop's own bg1 shaded 46275% must resolve through the same \
              apply_color_transforms path a shape's own gradient stops already use \
              (a:gamma/a:invGamma silently skipped, same disclosed scope gap as \
-             every other color-bearing element in this module)"
+             every other color-bearing element in this module -- this gap turned out \
+             not to matter for the resulting color here, since a:gamma/a:invGamma are \
+             both no-op identity transforms around a:shade in real PowerPoint's own \
+             gamma-space reading; what *did* matter, and was the dominant real-world \
+             fidelity blocker for this fixture family (poi_45541_Footer/Header.pptx, \
+             poi_45545_Comment.pptx) until fixed, was apply_color_transforms itself \
+             computing a:shade in linear light instead of directly on gamma-encoded \
+             channel bytes -- see xenon_layout::color's module docs' \"gamma-space, \
+             not linear-light\" note for the corpus pixel evidence)"
         );
     }
 
