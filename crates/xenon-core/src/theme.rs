@@ -1375,6 +1375,48 @@ fn object_defaults_direct_fill(theme_tree: &RawTree) -> Option<FillRef> {
     color_ref_in(text)
 }
 
+/// [`shape_has_any_direct_fill`]'s `a:objectDefaults/a:spDef` sibling:
+/// does the theme's own default-shape `a:spPr` declare **any**
+/// `EG_FillProperties` child (`a:noFill`/`a:solidFill`/`a:gradFill`/
+/// `a:blipFill`/`a:pattFill`/`a:grpFill`)?
+///
+/// ECMA's precedence rule is the same at this tier as at the shape tier
+/// ([`shape_has_any_direct_fill`]'s own doc comment states it): a direct
+/// fill element -- **including `a:noFill`** -- fully determines the fill
+/// and the sibling `a:style/a:fillRef` style-matrix indirection must not
+/// be consulted at all. Real, pixel-verified bug this closes:
+/// `Test_Examples/pptx/poi_bug64693.pptx`'s own theme1 authors
+/// `<a:spDef><a:spPr><a:noFill/><a:ln><a:noFill/></a:ln></a:spPr>` **and**
+/// `<a:style><a:fillRef idx="1"><a:schemeClr val="accent1"/></a:fillRef>`;
+/// because [`object_defaults_direct_fill`] looks only for `a:solidFill`,
+/// [`resolve_object_defaults_fill`] skipped straight past that `a:noFill`
+/// to the style ref and painted slide1's fill-less `txBox="1"` text box
+/// in that theme's `accent1` (`E9002F`) -- a full-bleed red rectangle over
+/// most of the slide that real PowerPoint does not draw at all.
+fn object_defaults_sp_pr_has_any_fill(theme_tree: &RawTree) -> bool {
+    const FILL_KINDS: [&[u8]; 6] = [
+        b"noFill",
+        b"solidFill",
+        b"gradFill",
+        b"blipFill",
+        b"pattFill",
+        b"grpFill",
+    ];
+    let Some(sp_def) = object_defaults_sp_def_node(theme_tree) else {
+        return false;
+    };
+    let Some(sp_pr) = direct_child_by_local_name(theme_tree, sp_def, b"spPr") else {
+        return false;
+    };
+    let RawKind::Element { children, .. } = &theme_tree.node(sp_pr).kind else {
+        return false;
+    };
+    children.iter().copied().any(|c| {
+        matches!(&theme_tree.node(c).kind,
+            RawKind::Element { name, .. } if FILL_KINDS.contains(&local_tag(name)))
+    })
+}
+
 /// [`object_defaults_sp_def_node`]'s own `a:style/a:fillRef` -- the
 /// style-matrix index + `phClr`-substitute color reference every generic
 /// shape without any resolvable direct/style-ref fill of its own (and,
@@ -1429,6 +1471,16 @@ pub fn resolve_object_defaults_fill(
         if let Some(rgb) = resolve_fill_color_ref(&base, clr_map, scheme) {
             return Some(apply_color_transforms((rgb.r, rgb.g, rgb.b), &transforms));
         }
+    }
+    // ECMA's `EG_FillProperties` precedence, applied at this tier exactly
+    // as `resolve_shape_fill_full` already applies it at the shape tier:
+    // a direct fill child of `a:spDef/a:spPr` -- `a:noFill` very much
+    // included -- fully determines this default and blocks the sibling
+    // `a:style/a:fillRef` outright. See
+    // [`object_defaults_sp_pr_has_any_fill`]'s own doc comment for the
+    // real fixture this closes.
+    if object_defaults_sp_pr_has_any_fill(theme_tree) {
+        return None;
     }
     let style_ref = object_defaults_style_fill_ref(theme_tree)?;
     let entry_ops = fill_style_slot_phclr_ops(theme_tree, style_ref.idx)?;
@@ -6803,6 +6855,83 @@ mod tests {
     </a:spDef>
   </a:objectDefaults>
 </a:theme>"#;
+
+    /// `poi_bug64693.pptx`'s own theme1 shape, reduced: an explicit
+    /// `<a:noFill/>` in `a:spDef/a:spPr` next to an `a:style/a:fillRef`
+    /// pointing at `accent1`. ECMA's `EG_FillProperties` precedence makes
+    /// the `a:noFill` win outright.
+    const OBJECT_DEFAULTS_NO_FILL_AND_STYLE_REF_THEME: &[u8] =
+        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="t">
+  <a:themeElements>
+    <a:clrScheme name="t">
+      <a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>
+      <a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>
+      <a:dk2><a:srgbClr val="44546A"/></a:dk2>
+      <a:lt2><a:srgbClr val="E7E6E6"/></a:lt2>
+      <a:accent1><a:srgbClr val="E9002F"/></a:accent1>
+      <a:accent2><a:srgbClr val="ED7D31"/></a:accent2>
+      <a:accent3><a:srgbClr val="A5A5A5"/></a:accent3>
+      <a:accent4><a:srgbClr val="FFC000"/></a:accent4>
+      <a:accent5><a:srgbClr val="5B9BD5"/></a:accent5>
+      <a:accent6><a:srgbClr val="70AD47"/></a:accent6>
+      <a:hlink><a:srgbClr val="0563C1"/></a:hlink>
+      <a:folHlink><a:srgbClr val="954F72"/></a:folHlink>
+    </a:clrScheme>
+    <a:fmtScheme name="t">
+      <a:fillStyleLst>
+        <a:solidFill><a:schemeClr val="phClr"/></a:solidFill>
+      </a:fillStyleLst>
+    </a:fmtScheme>
+  </a:themeElements>
+  <a:objectDefaults>
+    <a:spDef>
+      <a:spPr><a:noFill/><a:ln><a:noFill/></a:ln></a:spPr>
+      <a:bodyPr/>
+      <a:lstStyle/>
+      <a:style>
+        <a:fillRef idx="1"><a:schemeClr val="accent1"/></a:fillRef>
+      </a:style>
+    </a:spDef>
+  </a:objectDefaults>
+</a:theme>"#;
+
+    /// The whole point of [`object_defaults_sp_pr_has_any_fill`]: a
+    /// theme-level `a:noFill` must block the sibling style-matrix ref,
+    /// exactly as a shape's own direct `a:noFill` already blocks its own
+    /// `p:style/a:fillRef`. Real fixture:
+    /// `Test_Examples/pptx/poi_bug64693.pptx` slide1, whose fill-less
+    /// `txBox="1"` shape painted a full-bleed `accent1` (E9002F) red
+    /// rectangle real PowerPoint does not draw (60.43% whole-slide diff
+    /// vs the real PowerPoint 16.0 COM export before this fix).
+    #[test]
+    fn resolve_object_defaults_fill_lets_a_no_fill_block_the_style_matrix_ref() {
+        let (scheme, map) = scheme_and_map();
+        let theme = RawTree::parse(
+            OBJECT_DEFAULTS_NO_FILL_AND_STYLE_REF_THEME,
+            &XmlLimits::default(),
+        )
+        .expect("parses");
+        assert!(
+            object_defaults_sp_pr_has_any_fill(&theme),
+            "the a:spDef/a:spPr's own <a:noFill/> must be seen as a real direct fill choice"
+        );
+        assert_eq!(
+            resolve_object_defaults_fill(&theme, &map, &scheme),
+            None,
+            "an a:spDef authoring <a:noFill/> must resolve to NO default fill -- never fall              through to its own a:style/a:fillRef accent color"
+        );
+        // The pre-existing style-ref-only theme (no direct fill element at
+        // all) must be completely unaffected by that new gate.
+        assert!(
+            !object_defaults_sp_pr_has_any_fill(&object_defaults_style_ref_theme_tree()),
+            "an empty <a:spPr/> declares no fill choice at all -- the style ref still applies"
+        );
+        assert!(
+            resolve_object_defaults_fill(&object_defaults_style_ref_theme_tree(), &map, &scheme)
+                .is_some()
+        );
+    }
 
     fn object_defaults_direct_and_style_ref_theme_tree() -> RawTree {
         RawTree::parse(
