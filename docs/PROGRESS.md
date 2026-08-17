@@ -149,7 +149,19 @@
   (`smiley_eye_fill_matches_the_real_powerpoint_exports_own_measured_
   eye_color`, `smiley_eye_fill_preserves_the_fills_own_alpha`,
   `local_rect_quad_follows_a_rotated_quad_rather_than_an_axis_aligned_
-  box`).
+  box`). Plus a **real-fixture** test in `crates/xenon-core/tests/
+  render_e2e.rs` (`real_world_theme_shapes_reference_slide1_paints_a_
+  cylinder_and_a_face_not_two_rectangles`) gated on
+  `test_examples_pptx_or_skip`, whose every expected value is the
+  corresponding pixel of the real PowerPoint export -- *not* a value read
+  back out of this engine: disk body `(204,216,231)` and face
+  `(165,181,146)` byte-identical, eyes within 1/255 of PowerPoint's own
+  `#859275`, all five sampled bounding-box corners white, and the two
+  stroke-only sub-paths found by scanning an 8-row window (deliberately
+  not pinned to one row, since the stroke-AA offset below is real).
+  Verified **both** ways: green with the fixture temporarily staged into
+  the worktree (`82 passed; 0 failed` for the whole `render_e2e` binary),
+  and taking its documented `SKIPPED:` path with it absent.
   Runs: `cargo test -p xenon-raster --lib` **207 passed, 0 failed**;
   `cargo test -p xenon-core` **all binaries ok, 0 failed** (note: in an
   isolated worktree the `Test_Examples/`-backed real-world tests take

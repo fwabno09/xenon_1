@@ -8168,3 +8168,132 @@ fn real_world_oxpt_pb001_input2_slide1_textbox15_resolves_its_five_wingdings_bul
         "this slide's own real content must paint real, non-blank ink"
     );
 }
+
+/// Round 8's confirmed bug, checked against the **real fixture** rather
+/// than a hand-built package (`preset_geometry_shapes_round7.rs` covers
+/// the hermetic side): `Test_Examples/pptx/lo_oox_ThemeShapesReference.
+/// pptx` slide 1 authors exactly three preset geometries —
+/// `flowChartMagneticDisk` ("Flowchart: Magnetic Disk 3", at
+/// `558678,246507` + `1197386x1021184` EMU), `smileyFace` ("Smiley Face
+/// 4", at `2666114,246507` + `1812367x1634247` EMU, `adj=4653`) and a
+/// `rect` picture. Before this round both of the first two fell through
+/// to the `PathKind::Rect` bounding-box fallback and painted as plain
+/// filled rectangles.
+///
+/// Every expected value below is the corresponding pixel of a **real
+/// PowerPoint 16.0 COM-automation export** of this same slide, rendered
+/// at the same `points * 96/72` = 1280x720 device size this test renders
+/// at — not a value read back out of this engine. The sample points are
+/// deliberately all in *solid interior* regions (or in background), so
+/// they are stable under the sub-pixel stroke-antialiasing difference
+/// that accounts for this slide's whole remaining diff against that
+/// export; the two stroke-only sub-paths are checked by scanning a small
+/// window instead of pinning one row, for exactly that reason.
+#[test]
+fn real_world_theme_shapes_reference_slide1_paints_a_cylinder_and_a_face_not_two_rectangles() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_oox_ThemeShapesReference.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let png_bytes = render_slide_png_with_theme(&bytes, &names[0], SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert_eq!(
+        (w, h),
+        (1280, 720),
+        "the same size the PowerPoint export uses"
+    );
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+
+    const WHITE: [u8; 4] = [255, 255, 255, 255];
+    // The disk's own resolved fill (accent6 lumMod 40000 lumOff 60000).
+    const DISK_FILL: [u8; 4] = [204, 216, 231, 255];
+    // The smiley's own resolved fill (plain accent1).
+    const FACE_FILL: [u8; 4] = [165, 181, 146, 255];
+
+    // --- flowChartMagneticDisk: device box x 58.7..184.4, y 25.9..133.1.
+    // Its top disk-face ellipse is centered (121.5, 43.75) with radii
+    // (62.9, 17.9), so the box's own corners fall outside the cylinder.
+    for (x, y, corner) in [
+        (62, 28, "top-left"),
+        (181, 28, "top-right"),
+        (62, 128, "bottom-left"),
+    ] {
+        assert_eq!(
+            px(x, y),
+            WHITE,
+            "disk: the {corner} corner of the shape's own bounding box \
+             must stay background -- PowerPoint leaves it white here, and \
+             the pre-fix Rect fallback filled it"
+        );
+    }
+    assert_eq!(
+        px(121, 90),
+        DISK_FILL,
+        "disk: the cylinder body is filled, byte-identical to the \
+         PowerPoint export's own pixel"
+    );
+    // The stroke-only lip arc crosses x=121 at y ~= 61.6. Scanned rather
+    // than pinned to one row: this engine antialiases a hairline across
+    // two rows where PowerPoint snaps it to one, a pre-existing
+    // whole-engine difference unrelated to this geometry.
+    assert!(
+        (58..=65).any(|y| {
+            let p = px(121, y);
+            u16::from(DISK_FILL[0]).abs_diff(u16::from(p[0])) > 20
+        }),
+        "disk: the stroke-only lip arc across the top face must be \
+         painted near y=61 at mid-width -- the line that makes this read \
+         as a drum instead of a rounded rectangle; a bounding-box \
+         fallback cannot draw it at all"
+    );
+
+    // --- smileyFace: device box x 279.9..470.2, y 25.9..197.5; the face
+    // is the inscribed ellipse, center (375.0, 111.7), radii (95.2, 85.8).
+    for (x, y, corner) in [(283, 29, "top-left"), (466, 196, "bottom-right")] {
+        assert_eq!(
+            px(x, y),
+            WHITE,
+            "smiley: the {corner} corner of the shape's own bounding box \
+             is outside the face ellipse and must stay background"
+        );
+    }
+    assert_eq!(px(375, 112), FACE_FILL, "smiley: the face itself is filled");
+    assert_eq!(
+        px(375, 86),
+        FACE_FILL,
+        "smiley: the gap between the two eyes is plain face fill, not one \
+         wide dark band"
+    );
+    // The eyes: `fill="darkenLess"`. PowerPoint's own export measures
+    // #859275 = (133, 146, 117) here; 1/255 of tolerance absorbs the
+    // last-bit rounding of this engine's linear-sRGB LUT.
+    for (x, side) in [(344u32, "left"), (405, "right")] {
+        let eye = px(x, 86);
+        for (got, want, ch) in [(eye[0], 133u8, 'r'), (eye[1], 146, 'g'), (eye[2], 117, 'b')] {
+            assert!(
+                u16::from(got).abs_diff(u16::from(want)) <= 1,
+                "smiley: the {side} eye's {ch} channel is {got}; the real \
+                 PowerPoint export measures {want} there"
+            );
+        }
+        assert!(
+            eye[0] < FACE_FILL[0] && eye[1] < FACE_FILL[1] && eye[2] < FACE_FILL[2],
+            "smiley: the {side} eye must be darker than the face on every \
+             channel: {eye:?}"
+        );
+    }
+    // The stroke-only mouth crosses x=375 at y ~= 164.6; scanned for the
+    // same antialiasing reason as the disk's lip.
+    assert!(
+        (161..=169).any(|y| {
+            let p = px(375, y);
+            u16::from(FACE_FILL[0]).abs_diff(u16::from(p[0])) > 20
+        }),
+        "smiley: the stroke-only mouth must be painted near y=164 at \
+         mid-width"
+    );
+}
