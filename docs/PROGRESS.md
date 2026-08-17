@@ -4,6 +4,105 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-twenty-ninth run** (branch `fidelity8/resample`, isolated
+  worktree): makes the image-sampling filter **scale-aware** --
+  `tiny_skia`'s `Bicubic` when the image→device map magnifies, the
+  existing `Bilinear` when it minifies -- in the one place this engine
+  samples images, `crates/xenon-raster/src/backend.rs`'s
+  `image_pattern_paint`, via a new `image_filter_quality(Transform)`.
+  Follow-on to the 128th run: with `a:fillRect` landed, `lo_sd_n821567`
+  slide1's residual vs real PowerPoint was pure sampling difference
+  (correct geometry, max channel error 49, differences only on text/UI
+  edges inside the one background image).
+  **Measured, not assumed.** Three full release builds (one per
+  `FilterQuality`) rendered every `Test_Examples` fixture that both
+  embeds a raster image and has a real PowerPoint 16.0 COM-automation
+  export, diffed per pixel against that export. Mean absolute channel
+  diff (lower is better; **bold** = winner):
+  | fixture (image scale)                  | Nearest | Bilinear | Bicubic | shipped |
+  |----------------------------------------|---------|----------|---------|---------|
+  | `lo_sd_n821567` (bg, 1.12x/1.21x up)   | 2.6381  | 0.9520   | **0.6457** | 0.6457 |
+  | `lo_sd_altdescription` (1.33x up)      | 1.5066  | 0.5401   | **0.3853** | 0.3853 |
+  | `python-pptx_test_slides` (mixed)      | 2.2101  | 2.1362   | 2.1242  | **2.1235** |
+  | `lo_oox_ThemeShapesReference` (0.64x)  | 0.9551  | 0.9133   | **0.9118** | 0.9133 |
+  | `lo_oox_Scene3d_cropped_image` (0.75x) | 7.8510  | **7.8343** | 7.8373 | 7.8343 |
+  | `lo_sd_mirrored-graphic` (0.44x)       | 0.2796  | **0.1310** | 0.1398 | 0.1310 |
+  | `lo_sd_tdf134174` (0.33x)              | 0.5245  | **0.3330** | 0.3570 | 0.3330 |
+  | `oxpt_PB001-Input2` (12 imgs, .26-.51x)| 11.4301 | **11.1608** | 11.1777 | 11.1608 |
+  | `lo_sd_narration` (0.20x)              | 0.0081  | **0.0075** | 0.0076 | 0.0075 |
+  | `lo_sd_tdf123684` (bg, magnified)      | 98.0792 | **96.7564** | 96.8546 | 96.8546 |
+  On `lo_sd_n821567` the fraction of pixels differing by more than 20/255
+  falls **0.3954% -> 0.0124%** (32x) and worst channel error 49 -> 30.
+  `Nearest` loses on every fixture; the `Bilinear`/`Bicubic` split is
+  entirely by *direction*, which is why the shipped predicate is
+  directional rather than a single global quality.
+  **Mechanism** (explains the direction, not just fits it): `tiny_skia`'s
+  `Bicubic` is a fixed 4-tap Mitchell kernel (`B = C = 1/3`,
+  `highp::bicubic_near`/`bicubic_far`) with support always ±2 *source*
+  texels. Magnifying, that wider smooth reconstruction tracks
+  PowerPoint's own high-order filter closely. Minifying, the kernel does
+  **not** widen to cover the source texels collapsing into one device
+  pixel, so it undersamples like the tent does *and* adds negative lobes;
+  PowerPoint evidently area-averages, and the tent's lack of ringing
+  lands closer. A true area/mip filter is the real fix for the downscale
+  side -- **not done here**: it needs a resampling dependency `tiny_skia`
+  does not provide, so it is left as a future ARCH-REQ-9 intake rather
+  than smuggled in. The downscale path is therefore byte-for-byte its
+  previous `Bilinear` self, not a regression.
+  **Blast radius is small and measured**: of the 16 image-bearing
+  fixtures, **12 render byte-identically** to before. Of the 4 that
+  change, restricting to only the pixels the change touched, 3 move
+  decisively toward PowerPoint (`lo_sd_n821567` 89.2% of changed pixels
+  closer, `lo_sd_altdescription` 81.7%, `python-pptx_test_slides` 84.9%)
+  and 1 moves away (`lo_sd_tdf123684`, 30.6% closer). That last one is
+  the honest regression, but it is noise on an already-broken fixture:
+  it differs from PowerPoint by mean 96.8/255 across 99.05% of pixels
+  under *every* filter, i.e. it is mis-rendered for reasons unrelated to
+  sampling, so "which of two wrong images is nearer a third" carries no
+  signal there. Flagged, not hidden.
+  **Determinism (RN-INV-1/LR-INV-2) reasoned and tested**: the predicate
+  is pure `f32` multiply/add/compare on the already-deterministic
+  transform -- squared axis lengths vs `1.0`, deliberately avoiding
+  `hypot`/`sqrt` so no `libm` enters; no table, no platform-conditional
+  branch. This workspace pins `tiny-skia =0.12.0` with
+  `default-features = false, features = ["std"]`, i.e. its `simd` feature
+  **off**, so `f32x4`/`f32x8` are the scalar array fallback on every
+  target rather than SSE2/NEON/WASM intrinsics, and Rust never contracts
+  `a*b + c` into a differently-rounded FMA. Both `Bilinear` and `Bicubic`
+  are `null_fn` in `tiny_skia`'s `lowp` stage table, so both already ran
+  the same `highp` `f32` pipeline -- only the tap count changed.
+  `crates/xenon-core/tests/determinism.rs` (SHA-256 of rendered PNG
+  bytes, run-to-run and process-to-process) stays green.
+  **Also learned and documented**: `tiny_skia` downgrades **any**
+  identity-or-translate-only pattern transform to `Nearest` *before*
+  honoring the requested quality (`shaders/pattern.rs`), so images
+  painted at native 1:1 -- notably the `a:tile` background grid
+  (`paint_tiled_background`) -- are unaffected by any of this.
+  Confirmed empirically: `poi_pptx2svg` slide1 is byte-identical under
+  all three qualities, so the tiled-texture case carries zero risk.
+  **Tests** (`crates/xenon-raster/src/backend.rs`, all new):
+  `image_filter_quality_picks_bicubic_only_when_the_map_magnifies_both_axes`
+  pins the enum directly, including the three easy regressions (a
+  mirrored map must classify by magnitude not sign; a 90° rotation must
+  not read as a collapse; an anisotropic map takes the safe `Bilinear`
+  branch).
+  `a_magnifying_image_paint_rings_past_its_own_texel_range_proving_bicubic_is_live`
+  proves `Bicubic` genuinely reaches `tiny_skia` by detecting Mitchell
+  **ringing** -- a magnified 64/192 step must overshoot outside
+  `[64, 192]`, which a 2-tap tent (a convex blend) and `Nearest` can
+  never do. Proven load-bearing by sabotage-then-revert: forcing
+  `image_filter_quality` to return `Bilinear` unconditionally makes it
+  fail with `undershoot None, overshoot None` while its minifying
+  companion
+  `a_minifying_image_paint_stays_inside_its_own_texel_range_proving_bilinear_is_live`
+  stays green -- that companion is what stops a future "just always use
+  Bicubic" edit from passing.
+  Green: `cargo test -p xenon-raster` 199 passed / 0 failed;
+  `cargo test -p xenon-core` (incl. `determinism.rs`) green. No existing
+  pinned-pixel test needed re-baselining -- none broke.
+  Next: the downscale side is the remaining known gap (area/mip
+  filtering, ARCH-REQ-9 intake required); `lo_sd_tdf123684`'s ~99%
+  divergence is a separate, unrelated defect worth its own run.
 - **Hundred-twenty-eighth run** (branch `fidelity7/fillrect-inset`, isolated
   worktree): implements ECMA-376 §20.1.8.55's `a:stretch/a:fillRect`
   destination-rect inset for slide background picture fills
