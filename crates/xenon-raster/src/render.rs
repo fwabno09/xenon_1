@@ -698,8 +698,16 @@ fn paint_scene(
         if let Some(image) =
             crate::image::decode_png(bg_bytes).or_else(|| crate::image::decode_jpeg(bg_bytes))
         {
-            let tiled = background_tile
-                .is_some_and(|tile| paint_tiled_background(&mut backend, w, h, &image, tile, scale_fx));
+            // One source pixel's own EMU footprint, from the image's own
+            // embedded density (`crate::image::png_native_pixel_emu`) --
+            // `a:tile`'s 100% tile is the picture's NATURAL size, which
+            // is pixels/DPI, not pixels-read-as-device-pixels. `None`
+            // (no density declared, or a JPEG) keeps the 96-DPI default.
+            let native_px_emu = crate::image::png_native_pixel_emu(bg_bytes)
+                .unwrap_or((EMU_PER_PX_AT_SCALE_1, EMU_PER_PX_AT_SCALE_1));
+            let tiled = background_tile.is_some_and(|tile| {
+                paint_tiled_background(&mut backend, w, h, &image, tile, scale_fx, native_px_emu)
+            });
             if !tiled {
                 #[allow(clippy::cast_precision_loss)]
                 let (w_f32, h_f32) = (w as f32, h as f32);
@@ -1808,42 +1816,60 @@ fn paint_tiled_background(
     image: &ImagePaint,
     tile: &BgTileInfo,
     scale_fx: i64,
+    native_px_emu: (i64, i64),
 ) -> bool {
-    let tile_w_px = tile_dim_px(image.width, tile.sx_pct1000, scale_fx);
-    let tile_h_px = tile_dim_px(image.height, tile.sy_pct1000, scale_fx);
-    if tile_w_px <= 0 || tile_h_px <= 0 {
-        return false;
+    let tile_w_f32 = tile_dim_px_f32(image.width, tile.sx_pct1000, scale_fx, native_px_emu.0);
+    let tile_h_f32 = tile_dim_px_f32(image.height, tile.sy_pct1000, scale_fx, native_px_emu.1);
+    // `< 0.5` rather than `<= 0.0` deliberately: this is exactly the set
+    // of tile sizes the previous integer formulation rejected (it tested
+    // the *rounded* device-pixel size against `<= 0`), so the degenerate
+    // -`sx`/`sy` fallback-to-stretch behaviour is unchanged.
+    if !(tile_w_f32 >= 0.5) || !(tile_h_f32 >= 0.5) {
+        return false; // also catches NaN, which `>=` reports as false
     }
 
-    let tx_px = emu_to_px_scaled(tile.tx_emu, scale_fx);
-    let ty_px = emu_to_px_scaled(tile.ty_emu, scale_fx);
+    #[allow(clippy::cast_precision_loss)]
+    let (tx_px, ty_px) = (
+        emu_to_px_scaled(tile.tx_emu, scale_fx) as f32,
+        emu_to_px_scaled(tile.ty_emu, scale_fx) as f32,
+    );
     // The first tile at or before the canvas origin: reducing the phase
     // into `[0, tile size)` first (`rem_euclid`, sign-symmetric — a
     // negative tx/ty lands at the same visual phase a positive one would)
     // then stepping back one full tile guarantees `start_x`/`start_y` are
     // always <= 0, so the grid below always fully covers `x=0`/`y=0`.
-    let start_x = tx_px.rem_euclid(tile_w_px) - tile_w_px;
-    let start_y = ty_px.rem_euclid(tile_h_px) - tile_h_px;
+    let start_x = tx_px.rem_euclid(tile_w_f32) - tile_w_f32;
+    let start_y = ty_px.rem_euclid(tile_h_f32) - tile_h_f32;
 
-    // Manual ceiling division (`i64::div_ceil` is still unstable for
-    // *signed* integers on this workspace's pinned toolchain, unlike the
-    // already-stable unsigned version) -- safe here since both the
-    // numerator (`w`/`h` already pixel-cap-checked positive, `start_x`/
-    // `start_y` always `<= 0`) and the divisor (`tile_w_px`/`tile_h_px`,
-    // already checked `> 0` just above) are positive.
-    let cols = (i64::from(w) - start_x + tile_w_px - 1) / tile_w_px;
-    let rows = (i64::from(h) - start_y + tile_h_px - 1) / tile_h_px;
+    #[allow(clippy::cast_precision_loss)]
+    let (w_f32, h_f32) = (w as f32, h as f32);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let cols = ((w_f32 - start_x) / tile_w_f32).ceil() as i64;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let rows = ((h_f32 - start_y) / tile_h_f32).ceil() as i64;
     if cols <= 0 || rows <= 0 || i128::from(cols) * i128::from(rows) > i128::from(MAX_BACKGROUND_TILES)
     {
         return false;
     }
 
-    #[allow(clippy::cast_precision_loss)]
-    let (tile_w_f32, tile_h_f32) = (tile_w_px as f32, tile_h_px as f32);
     for row in 0..rows {
         for col in 0..cols {
+            // Each tile's own origin is computed as a *multiple of the
+            // fractional tile size*, never by accumulating a rounded
+            // integer step. A 128x128px texture stamped 75 DPI tiles
+            // every 163.83 device px, and rounding that to 164 per tile
+            // drifts a further 0.17px every repeat — a full pixel of
+            // phase error by the 6th tile, which is exactly what made
+            // `poi_pptx2svg.pptx`'s background diverge from PowerPoint
+            // progressively left-to-right rather than uniformly. Same
+            // "keep it subpixel, the raster backend antialiases the
+            // remainder" posture `ShadowPaint`'s own doc comment states
+            // for shadow offsets.
             #[allow(clippy::cast_precision_loss)]
-            let (x0, y0) = ((start_x + col * tile_w_px) as f32, (start_y + row * tile_h_px) as f32);
+            let (x0, y0) = (
+                start_x + col as f32 * tile_w_f32,
+                start_y + row as f32 * tile_h_f32,
+            );
             let quad = QuadPath {
                 corners: [
                     (x0, y0),
@@ -1859,16 +1885,33 @@ fn paint_tiled_background(
 }
 
 /// One tile axis's own device-pixel size: `image_px` (the decoded
-/// image's own native width or height) at 100% is exactly `image_px`
-/// device pixels at render scale 1.0 (`EMU_PER_PX_AT_SCALE_1` is, by
-/// construction, "1 image pixel == 1 device pixel at scale 1.0"), scaled
+/// image's own native width or height) times `px_emu`, the EMU footprint
+/// of a single source pixel on this axis, is the tile's own natural size
+/// at 100% — ECMA-376's "a tiled fill repeats the picture at its natural
+/// size". `px_emu` normally comes from the image's own embedded density
+/// ([`crate::image::png_native_pixel_emu`]) and falls back to
+/// `EMU_PER_PX_AT_SCALE_1` ("1 image pixel == 1 device pixel at scale
+/// 1.0", i.e. 96 DPI) only when the file declares none. That fallback
+/// used to be unconditional, which repeated a 75-DPI texture every 128
+/// device px where PowerPoint repeats it every 164 — see
+/// `png_native_pixel_emu`'s own doc comment for the measured case.
+/// The natural size is then scaled
 /// by `pct1000` (a non-positive value — absent was already defaulted by
 /// `xenon_core::theme::bg_blip_fill_tile`, so `<= 0` here only ever means
 /// a genuinely authored zero/negative `sx`/`sy`, ECMA-nonsensical —
 /// falls back to `100_000` = 100% rather than producing a zero/negative
-/// tile), then converted to this render's own `scale_fx` via
-/// [`emu_to_px_scaled`], the same EMU pipeline every other quantity in
-/// this module already goes through.
+/// tile), then converted to this render's own `scale_fx`.
+///
+/// **Returned as fractional device px, not rounded.** A tile size is a
+/// *step*, applied once per repeat across the whole canvas, so rounding
+/// it to whole pixels does not cost half a pixel once — it costs the
+/// rounding error again on every repeat. Rounding 163.83 to 164 puts the
+/// 6th tile a full pixel away from where PowerPoint draws it. The caller
+/// multiplies this by the tile index and hands the raster backend a
+/// subpixel quad, the same "keep it subpixel, let the backend
+/// antialias" posture `ShadowPaint`'s own doc comment states for shadow
+/// offsets — this is not a `round_emu` site, it is a device-space
+/// quantity being handed straight to the paint layer.
 ///
 /// All intermediate arithmetic is `i128` specifically so a large,
 /// adversarial `pct1000` (parsed as a bare `i32`, so up to ~2.1 billion,
@@ -1879,16 +1922,27 @@ fn paint_tiled_background(
 /// such a degenerate input, at which point the resulting tile is already
 /// far larger than any reachable canvas edge (`MAX_RENDER_EDGE_PX`), so
 /// clamping changes no real, in-range result.
-fn tile_dim_px(image_px: u32, pct1000: i32, scale_fx: i64) -> i64 {
+#[allow(clippy::cast_precision_loss)]
+fn tile_dim_px_f32(image_px: u32, pct1000: i32, scale_fx: i64, px_emu: i64) -> f32 {
     let pct1000 = if pct1000 > 0 {
         i128::from(pct1000)
     } else {
         100_000
     };
-    let native_emu = i128::from(image_px) * i128::from(EMU_PER_PX_AT_SCALE_1);
+    let px_emu = if px_emu > 0 {
+        i128::from(px_emu)
+    } else {
+        i128::from(EMU_PER_PX_AT_SCALE_1)
+    };
+    let native_emu = i128::from(image_px) * px_emu;
     let scaled_emu = native_emu * pct1000 / 100_000;
     let scaled_emu = i64::try_from(scaled_emu).unwrap_or(i64::MAX);
-    emu_to_px_scaled(scaled_emu, scale_fx)
+    // The same `emu * scale_fx / (EMU_PER_PX * SCALE_FX_ONE)` ratio
+    // `emu_to_px_scaled` computes, evaluated in f32 instead of rounded
+    // to an integer -- see this function's own "returned as fractional
+    // device px" note above for why the rounding must not happen here.
+    (scaled_emu as f64 * scale_fx as f64
+        / (EMU_PER_PX_AT_SCALE_1 as f64 * SCALE_FX_ONE as f64)) as f32
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6486,6 +6540,13 @@ mod tests {
     /// `background_tile` parameter -- decodes the result back to raw
     /// RGBA8 for per-pixel assertions.
     fn render_bg_tile_test_canvas(tile: Option<&BgTileInfo>) -> Vec<u8> {
+        render_bg_tile_test_canvas_with(tile, &red_corner_2x2_png())
+    }
+
+    /// [`render_bg_tile_test_canvas`] with the background PNG supplied by
+    /// the caller, so a test can vary the image's own embedded `pHYs`
+    /// density (the one thing that changes a 100%-scale tile's size).
+    fn render_bg_tile_test_canvas_with(tile: Option<&BgTileInfo>, png_source: &[u8]) -> Vec<u8> {
         let resolved = ResolvedScene {
             slide_w_emu: 76_200, // 8px
             slide_h_emu: 76_200, // 8px
@@ -6507,7 +6568,7 @@ mod tests {
                 &[],
                 &[],
                 &[],
-                Some(&red_corner_2x2_png()),
+                Some(png_source),
                 tile,
                 &[],
             )
@@ -6585,6 +6646,112 @@ mod tests {
             &RED,
             "sanity: the canvas's own true top-left corner still samples the \
              source image's own red corner either way"
+        );
+    }
+
+    /// [`red_corner_2x2_png`] carrying an explicit `pHYs` chunk of
+    /// `ppm` pixels per metre, so a test can pin how the image's own
+    /// declared physical density changes a 100%-scale tile's size.
+    fn red_corner_2x2_png_at(ppm: u32) -> Vec<u8> {
+        let mut png_bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png_bytes, 2, 2);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_pixel_dims(Some(png::PixelDimensions {
+                xppu: ppm,
+                yppu: ppm,
+                unit: png::Unit::Meter,
+            }));
+            let mut writer = encoder.write_header().expect("valid header");
+            #[rustfmt::skip]
+            let pixels: [u8; 16] = [
+                255, 0, 0, 255,      255, 255, 255, 255,
+                255, 255, 255, 255,  255, 255, 255, 255,
+            ];
+            writer.write_image_data(&pixels).expect("valid image data");
+        }
+        png_bytes
+    }
+
+    /// The second half of `poi_pptx2svg.pptx`'s background bug: an
+    /// `a:tile` at `sx="100000"` repeats the picture at its **natural**
+    /// size, which is pixels/DPI -- not pixels read as device pixels.
+    /// That deck's own 128x128 texture is stamped 2953 px/m (75 DPI), so
+    /// PowerPoint repeats it every 164 device px while Xenon repeated it
+    /// every 128 (measured by template-matching the tile against both
+    /// renders).
+    ///
+    /// Here the same effect is pinned exactly: a 2x2 source at 1890 px/m
+    /// (48 DPI) has a 19047-EMU pixel, so one tile is 38094 EMU = 4
+    /// device px, twice the 2 px the old 96-DPI-always code produced.
+    /// `(2, 0)` is the discriminating sample -- the *second* tile's own
+    /// red corner under the old behaviour, still inside the *first*
+    /// tile's white region under the correct one.
+    #[test]
+    fn background_tile_honors_the_source_image_dpi_for_its_natural_size() {
+        let tile = BgTileInfo {
+            sx_pct1000: 100_000,
+            sy_pct1000: 100_000,
+            tx_emu: 0,
+            ty_emu: 0,
+        };
+        // The arithmetic itself, pinned directly: 36_000_000 EMU/m over
+        // 1890 px/m is a 19047-EMU source pixel, so a 2px-wide tile is
+        // 38094 EMU = 3.999 device px -- twice the 2.0 px the old
+        // 96-DPI-always path produced from the same image.
+        let dpi_aware = tile_dim_px_f32(2, 100_000, SCALE_FX_ONE, 19047);
+        let ninety_six = tile_dim_px_f32(2, 100_000, SCALE_FX_ONE, EMU_PER_PX_AT_SCALE_1);
+        assert!(
+            (dpi_aware - 3.999).abs() < 0.01,
+            "48-DPI source: one 2px tile spans ~4 device px, got {dpi_aware}"
+        );
+        assert!(
+            (ninety_six - 2.0).abs() < 0.001,
+            "96-DPI source: unchanged at 2 device px, got {ninety_six}"
+        );
+
+        let buf = render_bg_tile_test_canvas_with(Some(&tile), &red_corner_2x2_png_at(1890));
+        assert_eq!(
+            px(&buf, 0, 0),
+            &RED,
+            "every tile still starts with the source's own red corner pixel"
+        );
+        // `(2, 2)` is the discriminating sample. Under the pre-fix
+        // 96-DPI-always tile size the grid repeated every 2 device px, so
+        // this was the *second* tile's own pure-red corner. At the correct
+        // ~4px period it is deep inside the first tile's own white
+        // three-quarters, so it must read as essentially white. (An exact
+        // `== WHITE` would be wrong to assert: the source is being
+        // upsampled 2x, so the backend's own bilinear sampler blends a
+        // few percent of the red corner in.)
+        let far = px(&buf, 2, 2);
+        assert!(
+            far[1] > 200 && far[2] > 200,
+            "at the correct ~4px tile period (2,2) is inside the first tile's \
+             white region; under the old 2px period it was the next tile's \
+             pure red corner ([255,0,0]). Got {far:?}"
+        );
+    }
+
+    /// The complement of the test above: a PNG that declares **no**
+    /// physical density at all must keep the pre-existing "1 image pixel
+    /// == 1 device pixel at scale 1.0" behaviour exactly, so the DPI fix
+    /// changes nothing for the overwhelmingly common case (and for
+    /// JPEGs, whose density this crate deliberately does not read).
+    #[test]
+    fn background_tile_without_any_declared_dpi_keeps_the_96_dpi_default() {
+        let tile = BgTileInfo {
+            sx_pct1000: 100_000,
+            sy_pct1000: 100_000,
+            tx_emu: 0,
+            ty_emu: 0,
+        };
+        let buf = render_bg_tile_test_canvas(Some(&tile));
+        assert_eq!(
+            px(&buf, 2, 0),
+            &RED,
+            "no pHYs chunk: the 2x2 source still tiles every 2 device px"
         );
     }
 
