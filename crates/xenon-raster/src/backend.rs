@@ -1541,7 +1541,7 @@ fn quad_curve_path(quad: &QuadPath, local_points: &[(f32, f32)]) -> Option<tiny_
 /// independently re-derived here, just reused for
 /// [`quad_round_rect_path`]'s own hand-built corner arcs, which need a
 /// *per-axis* radius `push_oval` itself has no parameter for.
-const QUARTER_ARC_KAPPA: f32 = 0.552_284_75;
+pub(crate) const QUARTER_ARC_KAPPA: f32 = 0.552_284_75;
 
 /// A closed rounded-rectangle path inscribed in `quad`'s true
 /// parallelogram: axis-aligned in the same centered `[-1,1]^2` local
