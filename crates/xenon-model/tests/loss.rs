@@ -12,14 +12,15 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use xenon_model::edit::{
-    delete_paragraph_and_reserialize, delete_run_and_reserialize, delete_shape_and_reserialize,
-    insert_paragraph_and_reserialize, insert_run_and_reserialize,
-    set_paragraph_alignment_and_reserialize, set_paragraph_bullet_and_reserialize,
-    set_run_color_and_reserialize, set_run_style_and_reserialize, set_run_text_and_reserialize,
-    set_shape_fill_and_reserialize, set_shape_line_and_reserialize,
-    set_shape_shadow_and_reserialize, set_shape_transform_and_reserialize,
-    set_slide_background_and_reserialize, ParagraphBulletEdit, RunStyleEdit, ShapeFillEdit,
-    ShapeLineEdit, ShapeShadowEdit, ShapeTransformEdit, SlideBackgroundEdit,
+    add_shape_and_reserialize, add_title_and_reserialize, delete_paragraph_and_reserialize,
+    delete_run_and_reserialize, delete_shape_and_reserialize, insert_paragraph_and_reserialize,
+    insert_run_and_reserialize, set_paragraph_alignment_and_reserialize,
+    set_paragraph_bullet_and_reserialize, set_run_color_and_reserialize,
+    set_run_style_and_reserialize, set_run_text_and_reserialize, set_shape_fill_and_reserialize,
+    set_shape_line_and_reserialize, set_shape_shadow_and_reserialize,
+    set_shape_transform_and_reserialize, set_slide_background_and_reserialize, NewShapeKind,
+    NewShapeSpec, ParagraphBulletEdit, RunStyleEdit, ShapeFillEdit, ShapeLineEdit, ShapeShadowEdit,
+    ShapeTransformEdit, SlideBackgroundEdit,
 };
 use xenon_model::loss::{detect_losses, DeltaKind, EditOpKind, EditTarget, LossDetectError};
 use xenon_model::object_id::ObjectId;
@@ -2500,5 +2501,208 @@ fn detects_an_unsupported_pre_existing_bg_fill_removal_as_unexplained() {
             .any(|r| matches!(&r.kind, DeltaKind::ElementInserted { tag } if tag == "a:solidFill")),
         "the fresh a:solidFill must still be explained: {:?}",
         summary.explained
+    );
+}
+
+// ------------------------------------------------- add-shape/add-title tests
+//
+// EditOpKind::ShapeInserted / EditOpKind::TitlePlaceholderInserted --
+// closing the "no PRE-EXISTING identity to anchor against" obstacle for
+// `add_shape_and_reserialize`/`add_title_and_reserialize`'s own fresh-insert
+// branch. See each variant's own doc comment in `src/loss.rs` for the full
+// contract this exercises.
+
+/// A layout carrying its own title placeholder, `cNvPr id="2"`, no `idx`
+/// attribute -- the same fixture shape
+/// `crates/xenon-model/tests/edit.rs`'s own `TITLE_SLIDE_LAYOUT_XML`
+/// already establishes for `add_title_and_reserialize`'s own tests,
+/// duplicated here per this file's own top-of-file "duplicating this small,
+/// already-proven... scaffolding" convention.
+const TITLE_LAYOUT_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x="914400" y="457200"/><a:ext cx="10363200" cy="1143000"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:p><a:endParaRPr lang="en-US"/></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sldLayout>"#;
+
+/// A slide with NO shapes at all -- `at_sp_index: 0` is the simplest
+/// possible fresh-`p:sp` case for [`EditOpKind::TitlePlaceholderInserted`].
+const SLIDE_NO_SHAPES_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld></p:sld>"#;
+
+/// `ppt/slides/_rels/slide1.xml.rels`: slide 1's own `slideLayout`
+/// relationship, pointing at `ppt/slideLayouts/slideLayout1.xml` -- mirrors
+/// `crates/xenon-model/tests/edit.rs`'s own `SLIDE1_RELS_TO_LAYOUT1_XML`.
+const SLIDE1_RELS_TO_LAYOUT1_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/></Relationships>"#;
+
+/// Like [`CT_XML`], plus an `Override` for
+/// `ppt/slideLayouts/slideLayout1.xml`'s own real content type -- needed
+/// because `Package::open`'s own role/content-type cross-check rejects
+/// [`CT_XML`]'s blanket `Default Extension="xml"` for a part that is the
+/// NAVIGABLE TARGET of a `slideLayout`-typed relationship (mirrors
+/// `crates/xenon-model/tests/edit.rs`'s own `CT_XML_WITH_SLIDE_LAYOUT` doc
+/// comment).
+const CT_XML_WITH_SLIDE_LAYOUT: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>
+</Types>"#;
+
+/// Like `run_fixture_pkg`/`sppr_fixture_pkg`, but with a slide-layout
+/// relationship chain attached -- `add_title_and_reserialize` is the one
+/// entry point this file's own tests exercise that needs it.
+fn title_layout_fixture_pkg() -> Vec<u8> {
+    build_zip(&[
+        ("[Content_Types].xml", CT_XML_WITH_SLIDE_LAYOUT),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", SLIDE_NO_SHAPES_XML),
+        (
+            "ppt/slides/_rels/slide1.xml.rels",
+            SLIDE1_RELS_TO_LAYOUT1_XML,
+        ),
+        ("ppt/slideLayouts/slideLayout1.xml", TITLE_LAYOUT_XML),
+    ])
+}
+
+/// **Positive path.** `run_fixture_pkg()`'s own slide carries 11 top-level
+/// `p:sp` shapes (`cNvPr id="2"..="12"`, checked by direct count before
+/// writing this, not assumed) -- `add_shape_and_reserialize` always
+/// appends, so `at_sp_index: 11` is the correct pin.
+#[test]
+fn shape_inserted_trailing_is_explained() {
+    let original = run_fixture_pkg();
+    let spec = NewShapeSpec {
+        kind: NewShapeKind::TextBox,
+        off: (100, 200),
+        ext: (300, 400),
+        text: Some("Fresh Shape".to_string()),
+        name: None,
+    };
+    let (edited, _new_id) =
+        add_shape_and_reserialize(&original, SLIDE_PART, spec).expect("add_shape must succeed");
+
+    let summary = detect_losses(
+        &original,
+        &edited,
+        SLIDE_PART,
+        Some(EditTarget::Part),
+        &[EditOpKind::ShapeInserted { at_sp_index: 11 }],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(summary.unexplained.is_empty(), "{:?}", summary.unexplained);
+    assert!(
+        summary
+            .explained
+            .iter()
+            .any(|r| matches!(&r.kind, DeltaKind::ElementInserted { tag } if tag == "p:sp")),
+        "expected the inserted p:sp among explained rows: {:?}",
+        summary.explained
+    );
+    assert!(
+        summary.explained.iter().any(
+            |r| matches!(&r.kind, DeltaKind::TextChanged { after, .. } if after == "Fresh Shape")
+        ),
+        "expected the fresh a:t's own text among explained rows: {:?}",
+        summary.explained
+    );
+}
+
+/// A REAL trailing `add_shape_and_reserialize` call (the true pre-existing
+/// `p:sp` count is 11) claimed against the WRONG `at_sp_index` (`0`) --
+/// proves this contract's own `#k`-pinned path anchoring actually
+/// discriminates on the payload value, the shape-insertion counterpart of
+/// `detects_a_wrong_at_index_claim_for_paragraph_inserted_as_unexplained`.
+#[test]
+fn detects_a_wrong_at_sp_index_claim_for_shape_inserted_as_unexplained() {
+    let original = run_fixture_pkg();
+    let spec = NewShapeSpec {
+        kind: NewShapeKind::Rectangle,
+        off: (0, 0),
+        ext: (1, 1),
+        text: None,
+        name: None,
+    };
+    let (edited, _new_id) =
+        add_shape_and_reserialize(&original, SLIDE_PART, spec).expect("add_shape must succeed");
+
+    let summary = detect_losses(
+        &original,
+        &edited,
+        SLIDE_PART,
+        Some(EditTarget::Part),
+        &[EditOpKind::ShapeInserted { at_sp_index: 0 }],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(
+        !summary.unexplained.is_empty(),
+        "a claimed at_sp_index that does not match the real pre-existing p:sp \
+         count must not explain the real delta: {:?}",
+        summary.unexplained
+    );
+}
+
+/// **Positive path.** `title_layout_fixture_pkg()`'s own slide carries NO
+/// pre-existing shapes at all, so `at_sp_index: 0` pins the fresh title
+/// placeholder correctly.
+#[test]
+fn title_placeholder_inserted_trailing_is_explained() {
+    let original = title_layout_fixture_pkg();
+    let (edited, _shape_id) =
+        add_title_and_reserialize(&original, SLIDE_PART, "Fresh Title".to_string())
+            .expect("layout has a title placeholder; slide has none yet -- must succeed");
+
+    let summary = detect_losses(
+        &original,
+        &edited,
+        SLIDE_PART,
+        Some(EditTarget::Part),
+        &[EditOpKind::TitlePlaceholderInserted { at_sp_index: 0 }],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(summary.unexplained.is_empty(), "{:?}", summary.unexplained);
+    assert!(
+        summary
+            .explained
+            .iter()
+            .any(|r| matches!(&r.kind, DeltaKind::ElementInserted { tag } if tag == "p:ph")),
+        "expected the inserted p:ph among explained rows: {:?}",
+        summary.explained
+    );
+    assert!(
+        summary.explained.iter().any(
+            |r| matches!(&r.kind, DeltaKind::TextChanged { after, .. } if after == "Fresh Title")
+        ),
+        "expected the fresh a:t's own text among explained rows: {:?}",
+        summary.explained
+    );
+}
+
+/// A REAL trailing `add_title_and_reserialize` call (the true pre-existing
+/// `p:sp` count is 0) claimed against the WRONG `at_sp_index` (`3`) -- the
+/// title-placeholder counterpart of
+/// `detects_a_wrong_at_sp_index_claim_for_shape_inserted_as_unexplained`.
+#[test]
+fn detects_a_wrong_at_sp_index_claim_for_title_placeholder_inserted_as_unexplained() {
+    let original = title_layout_fixture_pkg();
+    let (edited, _shape_id) =
+        add_title_and_reserialize(&original, SLIDE_PART, "Fresh Title".to_string())
+            .expect("layout has a title placeholder; slide has none yet -- must succeed");
+
+    let summary = detect_losses(
+        &original,
+        &edited,
+        SLIDE_PART,
+        Some(EditTarget::Part),
+        &[EditOpKind::TitlePlaceholderInserted { at_sp_index: 3 }],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(
+        !summary.unexplained.is_empty(),
+        "a claimed at_sp_index that does not match the real pre-existing p:sp \
+         count must not explain the real delta: {:?}",
+        summary.unexplained
     );
 }
