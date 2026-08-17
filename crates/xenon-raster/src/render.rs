@@ -6913,7 +6913,9 @@ mod tests {
     /// catch nondeterminism introduced by this diff's own new per-pixel
     /// arithmetic (`crate::image::decode_png`'s integer premultiplication,
     /// `quad_image_transform`'s affine build, or `tiny_skia::Pattern`
-    /// with `FilterQuality::Bilinear` at the backend).
+    /// with the scale-chosen `FilterQuality` at the backend --
+    /// `crate::backend::image_filter_quality`, whose own doc comment
+    /// records why neither branch can vary across runs or machines).
     #[test]
     fn rendering_twice_with_a_resolved_image_is_byte_identical() {
         let id = ObjectId::from_key("a#1");
@@ -6930,7 +6932,7 @@ mod tests {
             encoder.set_depth(png::BitDepth::Eight);
             let mut writer = encoder.write_header().expect("valid header");
             // 3x3, varied per-pixel colors/alphas -- not a flat fill, so
-            // the bilinear filter and premultiplication both have real,
+            // the sampling filter and premultiplication both have real,
             // non-trivial work to do identically on each call.
             let pixels: Vec<u8> = (0..9)
                 .flat_map(|i| [(i * 25) as u8, (255 - i * 20) as u8, 128, (i * 28) as u8])
