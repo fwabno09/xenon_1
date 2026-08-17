@@ -279,6 +279,23 @@ pub struct ResolvedTextRun {
     /// this module's own doc comment, and its cross-run-kerning tradeoff
     /// note).
     pub glyphs_emu: Vec<ShapedGlyphEmu>,
+    /// `true` exactly when this entry is an `a:br` hard line break
+    /// ([`xenon_model::tree::RunKind::LineBreak`]) rather than a real
+    /// `a:r`/`a:fld` text run -- ECMA-376's `EG_TextRun` choice group
+    /// makes `a:br` a *run*, so it already occupied its own (empty-text,
+    /// zero-glyph) slot in [`Self::run_index`]'s dense sequence; this
+    /// flag is what lets a caller tell it apart from a genuinely empty
+    /// `a:r`, whose `text` is likewise `""` but which must NOT start a
+    /// new line. [`crate::render::build_glyph_runs`] splits a
+    /// paragraph's own run sequence at exactly these entries.
+    ///
+    /// Real-file motivation: `Test_Examples/pptx/
+    /// lo_oox_testTdf157019_objPlaceholderCustomShape.pptx` slide1's one
+    /// paragraph is `HELLO` + `<a:br/>` + `LIBREOFFICE`; without this
+    /// distinction both runs shared one line and painted as
+    /// "HELLOLIBREOFFICE", overflowing the roundRect that PowerPoint
+    /// fills with two centered lines.
+    pub hard_break: bool,
 }
 
 /// One run's own resolved bold/italic authoring (`a:rPr@b`/`@i`, SPEC-01
@@ -2677,6 +2694,7 @@ fn resolve_paragraph_text_runs(
                 sz_centipt,
                 color,
                 glyphs_emu,
+                hard_break: run.kind == xenon_model::tree::RunKind::LineBreak,
             })
         })
         .collect()
