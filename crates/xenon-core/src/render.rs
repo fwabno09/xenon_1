@@ -46,7 +46,10 @@ use crate::shape_kind::{
     slide_ole_object_ids, slide_path_kinds, slide_tables, slide_unpaintable_ids,
 };
 use crate::table::RawTable;
-use crate::table_style::{read_table_style_list_for_presentation, resolve_cell_fill, CellPosition};
+use crate::table_style::{
+    read_table_style_list_for_presentation, resolve_cell_border, resolve_cell_fill, CellBorder,
+    CellPosition,
+};
 use crate::text::{
     default_line_pitch_emu, resolve_slide_paragraph_aligns_with_chain,
     resolve_slide_paragraph_bullets_with_chain, resolve_slide_paragraph_spacing,
@@ -715,6 +718,17 @@ pub struct SlideSceneWithFills {
     /// unresolvable `schemeClr`, …) — the same "absent = no paint"
     /// posture [`Self::fills`] already has for ordinary shapes.
     pub table_cell_fills: Vec<(ObjectId, ResolvedColor)>,
+    /// `(synthetic cell id, resolved [`CellBorder`])` for every table
+    /// cell whose own table style states an `a:wholeTbl/a:tcBdr` opinion
+    /// -- [`Self::table_cell_fills`]'s border sibling, resolved in the
+    /// same pass and keyed by the identical synthetic ids. A cell absent
+    /// here has no style-derived border opinion at all (no table style,
+    /// or a style whose `a:wholeTbl` authors no `a:tcBdr`), which
+    /// `table_cell_paint_additions` reads as "keep the plain black
+    /// hairline this engine drew before borders resolved at all" -- the
+    /// right answer for an unstyled table, whose grid real PowerPoint
+    /// also draws as thin black lines.
+    pub table_cell_borders: Vec<(ObjectId, CellBorder)>,
     /// `(connector id, resolved [`LineEndArrows`])` for every `p:cxnSp`
     /// whose own `a:ln/a:headEnd`/`a:tailEnd` authors at least one
     /// paintable arrowhead ([`crate::theme::resolve_slide_stroke_arrow_
@@ -1183,14 +1197,8 @@ pub fn resolve_slide_scene_with_theme(
     // above shares, and `Option` for the same graceful-degrade reason: a
     // deck with no resolvable theme still resolves every literal
     // `a:solidFill` table-style layer.
-    let table_cell_fills = resolve_table_cell_fills(
-        &tables,
-        &package,
-        &xml_limits,
-        theme_raw,
-        &clr_map,
-        &scheme,
-    );
+    let (table_cell_fills, table_cell_borders) =
+        resolve_table_cell_fills(&tables, &package, &xml_limits, theme_raw, &clr_map, &scheme);
 
     Ok(SlideSceneWithFills {
         scene,
@@ -1217,6 +1225,7 @@ pub fn resolve_slide_scene_with_theme(
         soft_edges,
         tables,
         table_cell_fills,
+        table_cell_borders,
         line_ends,
         diagrams,
     })
@@ -1525,8 +1534,7 @@ fn resolve_inherited_background_shapes(
     let soft_edges = resolve_slide_soft_edges(&bg_tree, theme_raw);
     let line_ends = resolve_slide_stroke_arrow_ends(&bg_tree);
     let tables = slide_tables(&bg_tree);
-    let gradients =
-        resolve_gradients_for(&bg_tree, None, chain_master, theme_raw, clr_map, scheme);
+    let gradients = resolve_gradients_for(&bg_tree, None, chain_master, theme_raw, clr_map, scheme);
     let unpaintable = slide_unpaintable_ids(&bg_tree);
     let ole_objects = slide_ole_object_ids(&bg_tree);
     let text_runs = resolve_slide_text_runs_with_chain(
@@ -1781,7 +1789,7 @@ fn resolve_slide_render_inputs(
         fills,
         kinds,
         strokes,
-        widths,
+        mut widths,
         styles,
         background,
         gradients,
@@ -1801,6 +1809,7 @@ fn resolve_slide_render_inputs(
         soft_edges,
         tables,
         table_cell_fills,
+        table_cell_borders,
         line_ends,
         diagrams,
     } = resolve_slide_scene_with_theme(pptx_bytes, part_name)?;
@@ -1882,27 +1891,34 @@ fn resolve_slide_render_inputs(
         .collect();
     let soft_edges: Vec<(ObjectId, SoftEdgePaint)> = soft_edges
         .into_iter()
-        .map(|(id, se)| (id, SoftEdgePaint { rad_emu: se.rad_emu }))
+        .map(|(id, se)| {
+            (
+                id,
+                SoftEdgePaint {
+                    rad_emu: se.rad_emu,
+                },
+            )
+        })
         .collect();
-    let mut glyph_runs: Vec<(ObjectId, GlyphRunPaint)> =
-        build_glyph_runs(
-            text_runs,
-            &run_styles,
-            &paragraph_aligns,
-            &text_insets,
-            &paragraph_spacing,
-            &paragraph_bullets,
-            &scene,
-        );
+    let mut glyph_runs: Vec<(ObjectId, GlyphRunPaint)> = build_glyph_runs(
+        text_runs,
+        &run_styles,
+        &paragraph_aligns,
+        &text_insets,
+        &paragraph_spacing,
+        &paragraph_bullets,
+        &scene,
+    );
     // Table cells: brand-new synthetic shapes/strokes/glyph runs, appended
     // (never replacing anything already resolved above) -- see
     // `table_cell_paint_additions`'s own doc comment for the exact v1
     // scope (grid + plain hairline border + plain black top-left text,
     // no banding/merge/per-cell fill/vertical alignment).
-    let (cell_shapes, cell_strokes, cell_glyph_runs) =
-        table_cell_paint_additions(&tables, &scene);
+    let (cell_shapes, cell_strokes, cell_widths, cell_glyph_runs) =
+        table_cell_paint_additions(&tables, &scene, &table_cell_borders);
     scene.shapes.extend(cell_shapes);
     strokes.extend(cell_strokes);
+    widths.extend(cell_widths);
     glyph_runs.extend(cell_glyph_runs);
     // SmartArt dsp fallbacks: the same synthetic-shape append mechanism
     // as table cells, one shape per `dsp:sp` (plus its own fill/stroke/
@@ -1969,13 +1985,15 @@ fn resolve_table_cell_fills(
     theme_tree: Option<&RawTree>,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
-) -> Vec<(ObjectId, ResolvedColor)> {
+) -> (Vec<(ObjectId, ResolvedColor)>, Vec<(ObjectId, CellBorder)>) {
     if tables.is_empty() {
-        return Vec::new(); // skip the ppt/tableStyles.xml lookup entirely -- nothing to resolve
+        // Skip the ppt/tableStyles.xml lookup entirely -- nothing to resolve.
+        return (Vec::new(), Vec::new());
     }
     let style_list = read_table_style_list_for_presentation(package, xml_limits);
 
     let mut fills = Vec::new();
+    let mut borders = Vec::new();
     for (frame_id, table) in tables {
         let style = style_list
             .as_ref()
@@ -1997,6 +2015,7 @@ fn resolve_table_cell_fills(
                     band_row_flag: table.tbl_pr.band_row,
                     band_col_flag: table.tbl_pr.band_col,
                 };
+                let cell_id = frame_id.child_key(&format!(":tr{row_idx}:tc{col_idx}"));
                 if let Some(color) = resolve_cell_fill(
                     style,
                     cell.direct_fill.as_ref(),
@@ -2005,13 +2024,23 @@ fn resolve_table_cell_fills(
                     clr_map,
                     scheme,
                 ) {
-                    let cell_id = frame_id.child_key(&format!(":tr{row_idx}:tc{col_idx}"));
-                    fills.push((cell_id, color));
+                    fills.push((cell_id.clone(), color));
+                }
+                // A cell's border comes from the style's own `a:wholeTbl/
+                // a:tcBdr` alone (see `resolve_cell_border`'s doc comment
+                // for why the more specific parts are deliberately not
+                // layered in for a uniform per-cell stroke). `None` here
+                // -- no style at all, or a style with no `a:tcBdr` --
+                // leaves the cell out of this table entirely, which
+                // `table_cell_paint_additions` reads as "keep the legacy
+                // plain black hairline".
+                if let Some(border) = resolve_cell_border(style, theme_tree, clr_map, scheme) {
+                    borders.push((cell_id, border));
                 }
             }
         }
     }
-    fills
+    (fills, borders)
 }
 
 /// Turn every real, parseable table on this slide ([`SlideSceneWithFills::
@@ -2055,18 +2084,27 @@ fn resolve_table_cell_fills(
 /// whose frame never resolved a `p:xfrm` at all (absent from `scene`)
 /// contributes nothing.
 ///
-/// **Border** (task scope item 2): a plain black stroke, **no `widths`/
-/// `styles` entry at all** — every cell id is deliberately left absent
-/// from both vectors so `xenon_raster::render::paint_scene`'s own
-/// existing default-hairline-width (`EMU_PER_PX_AT_SCALE_1`, "1px at
-/// scale 1.0") and default `StrokeStyle` apply completely unchanged, the
-/// exact "1px hairline, matching this engine's own existing default-
-/// stroke conventions" the task asks for. Still no `a:tblStyle`-derived
-/// border color/width per side (`a:tcBdr`) — only the cell's own *fill*
-/// resolves the table style now ([`resolve_table_cell_fills`]'s own doc
-/// comment), borders stay this flat plain-black-hairline default
-/// regardless of `firstRow`/`bandRow`; wiring `a:tcBdr` is a disclosed
-/// follow-up of its own.
+/// **Border**: driven by `borders` (the resolved
+/// [`SlideSceneWithFills::table_cell_borders`] table, keyed by the same
+/// synthetic cell ids this function derives):
+///
+/// * [`CellBorder::Line`] — that color, plus a `widths` entry carrying
+///   the authored `a:ln@w`. A zero/absent width contributes no `widths`
+///   entry, so `xenon_raster::render::paint_scene`'s own default
+///   hairline (`EMU_PER_PX_AT_SCALE_1`, "1px at scale 1.0") applies.
+/// * [`CellBorder::None`] — no stroke entry at all, so nothing is drawn.
+/// * absent from `borders` — the pre-existing plain black hairline. That
+///   is the *unstyled* table case (no `a:tableStyleId`, or a style with
+///   no `a:tcBdr`), and real PowerPoint does draw an unstyled table's
+///   grid as thin black lines, so this fallback is the correct answer
+///   rather than merely the old one.
+///
+/// Still one uniform stroke around each cell's whole box: per-side
+/// borders (`a:tcBdr`'s six sides differing, `a:firstRow`'s thicker
+/// bottom rule, `insideH`/`insideV` set to `a:noFill`) need a per-side
+/// paint path and stay a disclosed follow-up — see
+/// [`crate::table_style::resolve_cell_border`]. No `styles` entry is
+/// contributed either way, so the default `StrokeStyle` applies.
 ///
 /// **Text** (task scope item 3): plain black, top-left, one line per
 /// paragraph (never wrapped — no cell is measured against its own column
@@ -2099,13 +2137,16 @@ fn resolve_table_cell_fills(
 fn table_cell_paint_additions(
     tables: &[(ObjectId, RawTable)],
     scene: &ResolvedScene,
+    borders: &[(ObjectId, CellBorder)],
 ) -> (
     Vec<ResolvedShape>,
     Vec<(ObjectId, Rgba8)>,
+    Vec<(ObjectId, i64)>,
     Vec<(ObjectId, GlyphRunPaint)>,
 ) {
     let mut shapes = Vec::new();
     let mut strokes = Vec::new();
+    let mut widths = Vec::new();
     let mut glyph_runs = Vec::new();
 
     for (frame_id, table) in tables {
@@ -2146,7 +2187,23 @@ fn table_cell_paint_additions(
                     flip_h: false,
                     flip_v: false,
                 });
-                strokes.push((cell_id, Rgba8::BLACK));
+                match borders
+                    .iter()
+                    .find(|(id, _)| *id == cell_id)
+                    .map(|(_, b)| *b)
+                {
+                    // An explicit "no border" from the table style.
+                    Some(CellBorder::None) => {}
+                    Some(CellBorder::Line { color, width_emu }) => {
+                        strokes.push((cell_id.clone(), resolved_color_to_rgba8(color)));
+                        if width_emu > 0 {
+                            widths.push((cell_id.clone(), width_emu));
+                        }
+                    }
+                    // No style-derived opinion: the unstyled-table default,
+                    // which is what real PowerPoint draws too.
+                    None => strokes.push((cell_id.clone(), Rgba8::BLACK)),
+                }
 
                 for (para_idx, paragraph) in cell.paragraphs.iter().enumerate() {
                     let line_index = u32::try_from(para_idx).unwrap_or(u32::MAX);
@@ -2182,7 +2239,7 @@ fn table_cell_paint_additions(
         }
     }
 
-    (shapes, strokes, glyph_runs)
+    (shapes, strokes, widths, glyph_runs)
 }
 
 /// Turn every resolved SmartArt dsp fallback on this slide
@@ -2275,9 +2332,7 @@ fn diagram_paint_additions(
                 kinds.push((id, dsp.kind));
             }
 
-            let text_color = dsp
-                .text_color
-                .map_or(Rgba8::BLACK, resolved_color_to_rgba8);
+            let text_color = dsp.text_color.map_or(Rgba8::BLACK, resolved_color_to_rgba8);
             for (para_idx, paragraph) in dsp.paragraphs.iter().enumerate() {
                 let line_index = u32::try_from(para_idx).unwrap_or(u32::MAX);
                 for run in paragraph {
@@ -2398,7 +2453,12 @@ fn resolve_run_style(
 /// `host_face` returns `None` unless `XENON_HOST_FONTS` is set (see
 /// [`crate::fonts::host_fonts_enabled`] for exactly why that tier is
 /// opt-in and what it trades away).
-fn run_font_bytes(typeface: Option<&str>, family: FontFamily, bold: bool, italic: bool) -> &'static [u8] {
+fn run_font_bytes(
+    typeface: Option<&str>,
+    family: FontFamily,
+    bold: bool,
+    italic: bool,
+) -> &'static [u8] {
     typeface
         .and_then(|name| crate::fonts::host_face(name, bold, italic))
         .unwrap_or_else(|| resolve_face(family, bold, italic))
@@ -2757,7 +2817,13 @@ fn build_glyph_runs(
                         .iter()
                         .map(|run| text_run_to_glyph_run(run.clone(), run_styles))
                         .collect();
-                    apply_paragraph_alignment(&mut line_entries, align, shape_width_emu, true, insets);
+                    apply_paragraph_alignment(
+                        &mut line_entries,
+                        align,
+                        shape_width_emu,
+                        true,
+                        insets,
+                    );
                     for (id, mut glyph_run) in line_entries {
                         glyph_run.line_index = line_index;
                         out.push((id, glyph_run));
@@ -2918,8 +2984,7 @@ fn build_glyph_runs(
             // the identical target baseline -- the raster only ever
             // evaluates the line-starting entry's, but no entry is left
             // carrying a value that would place it anywhere else.
-            let own_index_advance_emu =
-                (i64::from(g.line_index) + 1).saturating_mul(own_sz_emu);
+            let own_index_advance_emu = (i64::from(g.line_index) + 1).saturating_mul(own_sz_emu);
             g.line_top_offset_emu = base_top_offset
                 .saturating_add(current_gap_emu)
                 .saturating_add(running_baseline_emu)
@@ -3179,9 +3244,8 @@ fn build_glyph_runs(
         let target_baseline_emu = (i64::from(first_line_index) + 1)
             .saturating_mul(reference_sz_emu)
             .saturating_add(reference_top_offset_emu);
-        let bullet_top_offset_emu = target_baseline_emu.saturating_sub(
-            (i64::from(next_bullet_line_index) + 1).saturating_mul(bullet_sz_emu),
-        );
+        let bullet_top_offset_emu = target_baseline_emu
+            .saturating_sub((i64::from(next_bullet_line_index) + 1).saturating_mul(bullet_sz_emu));
         // A fixed, modest gap to the left of where this line's own text
         // normally starts -- one full em of the bullet's own resolved
         // size, a reasonable "bullet + a little breathing room" region in
@@ -3392,8 +3456,7 @@ fn apply_paragraph_alignment(
         .sum();
     match align {
         AlignKind::Center => {
-            let offset =
-                insets.l + round_emu(i128::from(content_width_emu - line_width_emu), 2);
+            let offset = insets.l + round_emu(i128::from(content_width_emu - line_width_emu), 2);
             for (_, g) in entries.iter_mut() {
                 g.line_start_offset_emu = offset;
             }
@@ -4888,7 +4951,15 @@ mod build_glyph_runs_wrapping_tests {
         let combined_width_emu = total_advance(&run0.glyphs_emu) + total_advance(&run1.glyphs_emu);
         let scene = scene_with_shape_width(shape_id, combined_width_emu + 1_000_000);
 
-        let glyph_runs = build_glyph_runs(vec![run0.clone(), run1.clone()], &[], &[], &[], &[], &[], &scene);
+        let glyph_runs = build_glyph_runs(
+            vec![run0.clone(), run1.clone()],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &scene,
+        );
 
         assert_eq!(
             glyph_runs.len(),
@@ -4919,7 +4990,15 @@ mod build_glyph_runs_wrapping_tests {
         let narrow_width_emu = combined_width_emu / 8;
 
         let scene = scene_with_shape_width(shape_id, narrow_width_emu);
-        let glyph_runs = build_glyph_runs(vec![run0.clone(), run1.clone()], &[], &[], &[], &[], &[], &scene);
+        let glyph_runs = build_glyph_runs(
+            vec![run0.clone(), run1.clone()],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &scene,
+        );
 
         assert_eq!(
             glyph_runs.len(),
@@ -4949,7 +5028,15 @@ mod build_glyph_runs_wrapping_tests {
             shapes: vec![],
             notes: vec![],
         };
-        let glyph_runs = build_glyph_runs(vec![run0.clone(), run1.clone()], &[], &[], &[], &[], &[], &empty_scene);
+        let glyph_runs = build_glyph_runs(
+            vec![run0.clone(), run1.clone()],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &empty_scene,
+        );
         assert_eq!(
             glyph_runs.len(),
             2,
@@ -5008,7 +5095,8 @@ mod build_glyph_runs_wrapping_tests {
         let shape_width_emu = word_bold_emu + space_regular_emu + 1000;
 
         let scene = scene_with_shape_width(shape_id, shape_width_emu);
-        let glyph_runs = build_glyph_runs(vec![run0, run1], &run_styles, &[], &[], &[], &[], &scene);
+        let glyph_runs =
+            build_glyph_runs(vec![run0, run1], &run_styles, &[], &[], &[], &[], &scene);
 
         assert_eq!(
             glyph_runs.len(),
@@ -5093,7 +5181,8 @@ mod build_glyph_runs_wrapping_tests {
         let shape_width_emu = first_word_emu + 10;
 
         let scene = scene_with_shape_width(shape_id, shape_width_emu);
-        let glyph_runs = build_glyph_runs(vec![run0, run1], &run_styles, &[], &[], &[], &[], &scene);
+        let glyph_runs =
+            build_glyph_runs(vec![run0, run1], &run_styles, &[], &[], &[], &[], &scene);
 
         assert_eq!(
             glyph_runs.len(),
@@ -5153,8 +5242,15 @@ mod build_glyph_runs_wrapping_tests {
         let following_run = run_with_text(shape_id, 1, 0, "Next paragraph", sz_centipt);
 
         let scene = scene_with_shape_width(shape_id, shape_width_emu);
-        let glyph_runs =
-            build_glyph_runs(vec![wrapping_run, following_run.clone()], &[], &[], &[], &[], &[], &scene);
+        let glyph_runs = build_glyph_runs(
+            vec![wrapping_run, following_run.clone()],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &scene,
+        );
 
         assert_eq!(
             glyph_runs.len(),
@@ -5808,7 +5904,11 @@ mod build_glyph_runs_wrapping_tests {
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &spacing, &[], &scene);
 
-        assert_eq!(glyph_runs.len(), 2, "must wrap into exactly two lines: {glyph_runs:?}");
+        assert_eq!(
+            glyph_runs.len(),
+            2,
+            "must wrap into exactly two lines: {glyph_runs:?}"
+        );
         let sz_emu = i64::from(sz_centipt) * 127;
         let expected_extra_per_line_emu = sz_emu / 2; // 150% - 100% = +50% of one line
         let delta = glyph_runs[1].1.line_top_offset_emu - glyph_runs[0].1.line_top_offset_emu;
@@ -5851,7 +5951,11 @@ mod build_glyph_runs_wrapping_tests {
         // authored anywhere" case.
         let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &[], &[], &scene);
 
-        assert_eq!(glyph_runs.len(), 2, "must wrap into exactly two lines: {glyph_runs:?}");
+        assert_eq!(
+            glyph_runs.len(),
+            2,
+            "must wrap into exactly two lines: {glyph_runs:?}"
+        );
         let sz_emu = i64::from(sz_centipt) * 127;
         // The raster paints line n at `(line_index + 1) * own-em +
         // line_top_offset_emu`; with both lines the same size, an offset
@@ -6012,8 +6116,7 @@ mod build_glyph_runs_wrapping_tests {
     /// `a:lnSpc`, some don't; both kinds sit under the one shape-level
     /// `a:normAutofit`).
     #[test]
-    fn build_glyph_runs_reduces_an_explicit_a_ln_spc_by_an_authored_normautofit_ln_spc_reduction(
-    ) {
+    fn build_glyph_runs_reduces_an_explicit_a_ln_spc_by_an_authored_normautofit_ln_spc_reduction() {
         let shape_id = ObjectId::from_key("lnspcreduction_combo#1");
         let sz_centipt = 1600;
         let run = run_with_text(
@@ -6041,7 +6144,11 @@ mod build_glyph_runs_wrapping_tests {
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &spacing, &[], &scene);
 
-        assert_eq!(glyph_runs.len(), 2, "must wrap into exactly two lines: {glyph_runs:?}");
+        assert_eq!(
+            glyph_runs.len(),
+            2,
+            "must wrap into exactly two lines: {glyph_runs:?}"
+        );
         let sz_emu = i64::from(sz_centipt) * 127;
         // base_line_height = 150% of one flat line; lnSpcReduction=10%
         // knocks that down to 90% of the 150% base -- i.e. 135% of one
@@ -6082,7 +6189,11 @@ mod build_glyph_runs_wrapping_tests {
         let scene = scene_with_shape_width(shape_id, 9_144_000);
         let glyph_runs = build_glyph_runs(runs, &[], &[], &[], &[], &[], &scene);
 
-        assert_eq!(glyph_runs.len(), 5, "five single-line paragraphs: {glyph_runs:?}");
+        assert_eq!(
+            glyph_runs.len(),
+            5,
+            "five single-line paragraphs: {glyph_runs:?}"
+        );
         let baselines: Vec<i64> = glyph_runs.iter().map(|(_, g)| baseline_emu(g)).collect();
         for pair in baselines.windows(2) {
             assert!(
@@ -6163,7 +6274,11 @@ mod build_glyph_runs_wrapping_tests {
     // unpainted, a documented narrower-than-ECMA first slice -- see
     // `build_glyph_runs`'s own doc comment above its bullet-painting pass) --
 
-    fn char_bullet_for(shape_id: ObjectId, paragraph_index: u32, glyph: &str) -> ResolvedParagraphBullet {
+    fn char_bullet_for(
+        shape_id: ObjectId,
+        paragraph_index: u32,
+        glyph: &str,
+    ) -> ResolvedParagraphBullet {
         ResolvedParagraphBullet {
             shape_id,
             paragraph_index,
@@ -6200,7 +6315,10 @@ mod build_glyph_runs_wrapping_tests {
         );
         let real = &glyph_runs[0].1;
         let bullet = &glyph_runs[1].1;
-        assert_eq!(real.glyphs, run.glyphs_emu, "the real run's own glyphs must be untouched");
+        assert_eq!(
+            real.glyphs, run.glyphs_emu,
+            "the real run's own glyphs must be untouched"
+        );
         assert_eq!(
             bullet.glyphs,
             shape_glyphs_emu("\u{2726}", sz_centipt, CARLITO_REGULAR),
@@ -6422,7 +6540,11 @@ mod build_glyph_runs_wrapping_tests {
             font_typeface: None,
         }];
         let glyph_runs = build_glyph_runs(vec![run.clone()], &[], &[], &[], &[], &bullets, &scene);
-        assert_eq!(glyph_runs.len(), 1, "kind: None must paint nothing extra: {glyph_runs:?}");
+        assert_eq!(
+            glyph_runs.len(),
+            1,
+            "kind: None must paint nothing extra: {glyph_runs:?}"
+        );
 
         // Absent from `paragraph_bullets` entirely (the common no-bullets-
         // anywhere case every other test in this module already exercises)

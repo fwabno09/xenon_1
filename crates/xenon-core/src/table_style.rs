@@ -84,8 +84,9 @@ use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::{RawKind, RawTree};
 
 use crate::theme::{
-    color_transform_ops_from_children, fill_style_slot_phclr_ops, parse_hex_rgb, preset_color_rgb,
-    resolve_scheme_color_name, ClrMap, ColorScheme, FillColorRef, FillRef,
+    color_transform_ops_from_children, fill_style_slot_phclr_ops, line_style_slot_phclr_ops,
+    line_style_slot_width, parse_hex_rgb, preset_color_rgb, resolve_scheme_color_name, ClrMap,
+    ColorScheme, FillColorRef, FillRef,
 };
 
 /// One table-style "part"'s own resolved fill opinion — [`None`] means
@@ -122,12 +123,48 @@ pub enum CellFillChoice {
     },
 }
 
-/// One `a:tblStyle` child part (`a:wholeTbl`, `a:band1H`, …) — this
-/// slice's narrow scope is just its fill choice; `a:tcTxStyle`/`a:tcBdr`
-/// are not read (out of scope, see module doc comment).
+/// One table-style part's own **border** opinion, unresolved — the
+/// `a:tcStyle/a:tcBdr` sibling of [`CellFillChoice`]. `None` (the
+/// enclosing `Option`) again means "this part says nothing about
+/// borders", distinct from [`Self::NoLine`]'s explicit "draw none".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CellBorderChoice {
+    /// `a:ln/a:noFill`, or `a:lnRef idx="0"` (the style matrix's own
+    /// "no line" column) — an explicit "this cell has no border".
+    NoLine,
+    /// A literal `a:ln`: its own `@w` (EMU, `0` when absent — ECMA's own
+    /// hairline default) and its `a:solidFill` color.
+    Ln { width_emu: i64, color: FillRef },
+    /// `a:lnRef@idx` into the theme's `a:fmtScheme/a:lnStyleLst`, with
+    /// the color its own child declares substituting for that entry's
+    /// `phClr` — the line-side twin of [`CellFillChoice::StyleMatrix`].
+    LnRef { idx: u32, color: FillRef },
+}
+
+/// One cell's own fully resolved border.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellBorder {
+    /// Explicitly no border at all.
+    None,
+    /// A real line to stroke the cell's own box with.
+    Line {
+        /// Resolved stroke color.
+        color: ResolvedColor,
+        /// `a:ln@w` in EMU, or the style-matrix entry's own width. `0`
+        /// means "unspecified" — the caller should fall back to its own
+        /// default hairline rather than a zero-width stroke.
+        width_emu: i64,
+    },
+}
+
+/// One `a:tblStyle` child part (`a:wholeTbl`, `a:band1H`, …) — its
+/// `a:tcStyle/a:fill` (or `a:fillRef`) choice and its
+/// `a:tcStyle/a:tcBdr` border choice. `a:tcTxStyle` is still not read
+/// (out of scope, see module doc comment).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct TableStylePart {
     fill: Option<CellFillChoice>,
+    border: Option<CellBorderChoice>,
 }
 
 /// One `a:tblStyle`'s thirteen named parts (ECMA's own fixed set — a
@@ -483,52 +520,152 @@ fn read_table_style_entry(tree: &RawTree, tbl_style_node: usize) -> TableStyleEn
     entry
 }
 
-/// One named part (`a:wholeTbl`, …) -> its own `a:tcStyle/a:fill` choice,
-/// if any.
+/// One named part (`a:wholeTbl`, …) -> its own `a:tcStyle/a:fill`(`Ref`)
+/// choice and its own `a:tcStyle/a:tcBdr` border choice, if any.
 fn read_table_style_part(tree: &RawTree, part_node: usize) -> TableStylePart {
     let mut result = TableStylePart::default();
     let Some(tc_style) = direct_child_by_local_name(tree, part_node, b"tcStyle") else {
         return result;
     };
-    // `a:tcStyle`'s fill is a CHOICE of `a:fill` (a literal
-    // EG_FillProperties) or `a:fillRef` (a style-matrix reference).
-    // Checking the `a:fillRef` branch first costs nothing when it is
-    // absent, which is the common case.
+    result.fill = read_tc_style_fill(tree, tc_style);
+    result.border = read_tc_bdr(tree, tc_style);
+    result
+}
+
+/// `a:tcStyle`'s own fill half: a CHOICE of `a:fill` (a literal
+/// EG_FillProperties) or `a:fillRef` (a style-matrix reference).
+/// Checking the `a:fillRef` branch first costs nothing when it is absent,
+/// which is the common case.
+fn read_tc_style_fill(tree: &RawTree, tc_style: usize) -> Option<CellFillChoice> {
     if let Some(fill_ref_node) = direct_child_by_local_name(tree, tc_style, b"fillRef") {
         let RawKind::Element { attrs, .. } = &tree.node(fill_ref_node).kind else {
-            return result;
+            return None;
         };
-        let idx = attr_str(attrs, b"idx").and_then(|s| s.parse::<u32>().ok());
         // A `fillRef` with an unparseable/absent `@idx`, or no color
-        // child of its own, is malformed: leave this part with no fill
-        // opinion (falls through to the lower layer), never a guess.
-        if let (Some(idx), Some(fill)) = (idx, fill_ref_from_solid_fill_node(tree, fill_ref_node)) {
-            result.fill = Some(CellFillChoice::StyleMatrix { idx, fill });
-        }
-        return result;
+        // child of its own, is malformed: no fill opinion (falls through
+        // to the lower layer), never a guess.
+        let idx = attr_str(attrs, b"idx").and_then(|s| s.parse::<u32>().ok())?;
+        let fill = fill_ref_from_solid_fill_node(tree, fill_ref_node)?;
+        return Some(CellFillChoice::StyleMatrix { idx, fill });
     }
-    let Some(fill_node) = direct_child_by_local_name(tree, tc_style, b"fill") else {
-        return result;
-    };
+    let fill_node = direct_child_by_local_name(tree, tc_style, b"fill")?;
     let RawKind::Element { children, .. } = &tree.node(fill_node).kind else {
-        return result;
+        return None;
     };
     for &child in children {
         let RawKind::Element { name, .. } = &tree.node(child).kind else {
             continue;
         };
-        result.fill = match local_tag(name) {
+        return match local_tag(name) {
             b"solidFill" => fill_ref_from_solid_fill_node(tree, child).map(CellFillChoice::Solid),
             b"noFill" => Some(CellFillChoice::NoFill),
             // gradFill/blipFill/pattFill/grpFill -- recognized EG_FillProperties
             // choice, not a solid color this module resolves (module doc
-            // comment's own disclosed scope): leave `result.fill` at `None`,
-            // same as if no fill child were authored at all.
+            // comment's own disclosed scope): no fill opinion, same as if
+            // no fill child were authored at all.
             _ => None,
-        };
-        break; // EG_FillProperties is a choice group -- exactly one child
+        }; // EG_FillProperties is a choice group -- exactly one child
     }
-    result
+    None
+}
+
+/// `a:tcStyle/a:tcBdr`'s own **left** side, read as this part's whole
+/// border opinion.
+///
+/// **Uniform-border v1, disclosed.** `a:tcBdr` has six side children
+/// (`a:left`/`a:right`/`a:top`/`a:bottom`/`a:insideH`/`a:insideV`) and
+/// this reads only `a:left`, applying it to all four sides of every cell
+/// the part covers. That is exact for the `a:wholeTbl` part of every
+/// built-in Office table style, which authors the same line on all four
+/// outer sides (and, for the "Medium Style" family, on `insideH`/
+/// `insideV` too). It is an approximation wherever a style varies its
+/// sides — "Light Style 2 - Accent 1" authors `a:noFill` on
+/// `insideH`/`insideV`, and several styles give `a:firstRow` a thicker
+/// `a:bottom` rule only. Per-side and per-edge (shared-edge) borders
+/// need a per-side paint path rather than one stroke per cell box, which
+/// is a follow-up of its own; see [`resolve_cell_border`] for why only
+/// `a:wholeTbl` is consulted at all.
+fn read_tc_bdr(tree: &RawTree, tc_style: usize) -> Option<CellBorderChoice> {
+    let tc_bdr = direct_child_by_local_name(tree, tc_style, b"tcBdr")?;
+    let side = direct_child_by_local_name(tree, tc_bdr, b"left")?;
+    // Each side is a CHOICE of `a:ln` (literal) or `a:lnRef` (style
+    // matrix), the exact line-side twin of the fill half above.
+    if let Some(ln_ref) = direct_child_by_local_name(tree, side, b"lnRef") {
+        let RawKind::Element { attrs, .. } = &tree.node(ln_ref).kind else {
+            return None;
+        };
+        let idx = attr_str(attrs, b"idx").and_then(|s| s.parse::<u32>().ok())?;
+        if idx == 0 {
+            return Some(CellBorderChoice::NoLine); // matrix column 0 == no line
+        }
+        let color = fill_ref_from_solid_fill_node(tree, ln_ref)?;
+        return Some(CellBorderChoice::LnRef { idx, color });
+    }
+    let ln = direct_child_by_local_name(tree, side, b"ln")?;
+    if direct_child_by_local_name(tree, ln, b"noFill").is_some() {
+        return Some(CellBorderChoice::NoLine);
+    }
+    let solid = direct_child_by_local_name(tree, ln, b"solidFill")?;
+    let color = fill_ref_from_solid_fill_node(tree, solid)?;
+    let RawKind::Element { attrs, .. } = &tree.node(ln).kind else {
+        return None;
+    };
+    let width_emu = attr_str(attrs, b"w")
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|w| *w > 0)
+        .unwrap_or(0); // absent/invalid `@w`: ECMA's own hairline default
+    Some(CellBorderChoice::Ln { width_emu, color })
+}
+
+/// Resolve one cell's own effective border from its table style.
+///
+/// `None` means "this style says nothing about borders" (or there is no
+/// style at all) — the caller keeps whatever default it already drew.
+/// [`CellBorder::None`] is the different, explicit "draw no border".
+///
+/// **Only `a:wholeTbl` is consulted**, deliberately, unlike
+/// [`resolve_cell_fill`]'s full thirteen-part layering. The more specific
+/// parts state *partial* `a:tcBdr`s — `a:firstRow` in "Medium Style 2 -
+/// Accent 1" authors only `<a:bottom>` (a 3pt rule under the header) —
+/// and this v1 paints one uniform stroke around a cell's whole box, so
+/// layering such a part in would wrap the entire header cell in a 3pt
+/// border rather than underlining it: visibly worse than not layering it.
+/// Honouring those needs per-side border painting, the same follow-up
+/// [`read_tc_bdr`]'s own doc comment names.
+#[must_use]
+pub fn resolve_cell_border(
+    style: Option<&TableStyleEntry>,
+    theme_tree: Option<&RawTree>,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<CellBorder> {
+    let choice = style?.whole_tbl.border.as_ref()?;
+    let resolve_base = |fill_ref: &FillRef| -> Option<(u8, u8, u8)> {
+        let rgb = match &fill_ref.base {
+            FillColorRef::Srgb(rgb) => *rgb,
+            FillColorRef::Scheme(name) => resolve_scheme_color_name(name, clr_map, scheme)?,
+        };
+        Some((rgb.r, rgb.g, rgb.b))
+    };
+    match choice {
+        CellBorderChoice::NoLine => Some(CellBorder::None),
+        CellBorderChoice::Ln { width_emu, color } => Some(CellBorder::Line {
+            color: apply_color_transforms(resolve_base(color)?, &color.transforms),
+            width_emu: *width_emu,
+        }),
+        CellBorderChoice::LnRef { idx, color } => {
+            // Same reference-ops-then-slot-ops composition the fill side
+            // uses, against `a:lnStyleLst` instead of `a:fillStyleLst`.
+            let theme_tree = theme_tree?;
+            let slot_ops = line_style_slot_phclr_ops(theme_tree, *idx)?;
+            let mut ops = color.transforms.clone();
+            ops.extend(slot_ops);
+            Some(CellBorder::Line {
+                color: apply_color_transforms(resolve_base(color)?, &ops),
+                width_emu: line_style_slot_width(theme_tree, *idx).unwrap_or(0),
+            })
+        }
+    }
 }
 
 /// [`crate::theme::color_ref_in`]'s structural sibling: the same
@@ -971,5 +1108,93 @@ mod tests {
             ),
             None
         );
+    }
+    /// `a:tcStyle/a:tcBdr` is now read: "Medium Style 2 - Accent 1"'s own
+    /// `a:wholeTbl` authors `<a:left><a:ln w="12700" cmpd="sng">
+    /// <a:solidFill><a:schemeClr val="lt1"/></a:solidFill></a:ln></a:left>`,
+    /// i.e. a 1pt WHITE cell border.
+    ///
+    /// Before this resolved, `crate::render::table_cell_paint_additions`
+    /// stroked every cell plain black unconditionally. On
+    /// `Test_Examples/pptx/poi_present1.pptx` (a single-cell table on that
+    /// style over a white slide) PowerPoint's border is invisible and only
+    /// shaves half a pixel off the accent1 fill; Xenon drew a hard black
+    /// rectangle around it.
+    #[test]
+    fn resolve_cell_border_reads_the_real_fixtures_white_1pt_whole_tbl_line() {
+        let style = real_fixture_style();
+        let (clr_map, scheme) = accent1_scheme();
+        let border = resolve_cell_border(Some(&style), None, &clr_map, &scheme)
+            .expect("wholeTbl authors an a:tcBdr");
+        match border {
+            CellBorder::Line { color, width_emu } => {
+                assert_eq!((color.r, color.g, color.b), (0xFF, 0xFF, 0xFF));
+                assert_eq!(width_emu, 12_700, "a:ln@w, 1pt in EMU");
+            }
+            CellBorder::None => panic!("expected a real line, got None"),
+        }
+    }
+
+    /// `a:ln/a:noFill` and `a:lnRef idx="0"` are both the explicit
+    /// "this cell has no border" statement, distinct from a style that
+    /// simply says nothing (which keeps the caller's own default).
+    #[test]
+    fn resolve_cell_border_reads_an_explicit_no_line() {
+        let (clr_map, scheme) = accent1_scheme();
+        for xml in [
+            &br#"<a:tblStyleLst xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" def="{A}"><a:tblStyle styleId="{A}" styleName="x"><a:wholeTbl><a:tcStyle><a:tcBdr><a:left><a:ln><a:noFill/></a:ln></a:left></a:tcBdr></a:tcStyle></a:wholeTbl></a:tblStyle></a:tblStyleLst>"#[..],
+            &br#"<a:tblStyleLst xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" def="{A}"><a:tblStyle styleId="{A}" styleName="x"><a:wholeTbl><a:tcStyle><a:tcBdr><a:left><a:lnRef idx="0"/></a:left></a:tcBdr></a:tcStyle></a:wholeTbl></a:tblStyle></a:tblStyleLst>"#[..],
+        ] {
+            let tree = RawTree::parse(xml, &XmlLimits::default()).unwrap();
+            let list = read_table_style_list(&tree).unwrap();
+            let style = list.style_for(Some("{A}")).unwrap();
+            assert_eq!(
+                resolve_cell_border(Some(style), None, &clr_map, &scheme),
+                Some(CellBorder::None)
+            );
+        }
+    }
+
+    /// A style with no `a:tcBdr` at all, and no style at all, both leave
+    /// the caller's own default border in place (`None`, not
+    /// `CellBorder::None`) — the distinction the unstyled-table case
+    /// depends on.
+    #[test]
+    fn resolve_cell_border_none_when_the_style_says_nothing() {
+        let (clr_map, scheme) = accent1_scheme();
+        assert_eq!(resolve_cell_border(None, None, &clr_map, &scheme), None);
+        let xml = br#"<a:tblStyleLst xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" def="{A}"><a:tblStyle styleId="{A}" styleName="x"><a:wholeTbl><a:tcStyle><a:fill><a:noFill/></a:fill></a:tcStyle></a:wholeTbl></a:tblStyle></a:tblStyleLst>"#;
+        let tree = RawTree::parse(xml, &XmlLimits::default()).unwrap();
+        let list = read_table_style_list(&tree).unwrap();
+        assert_eq!(
+            resolve_cell_border(list.style_for(Some("{A}")), None, &clr_map, &scheme),
+            None
+        );
+    }
+
+    /// A border stated as `a:lnRef` resolves through the theme's own
+    /// `a:fmtScheme/a:lnStyleLst` — colour composed reference-ops-first,
+    /// width taken from the slot's own `a:ln@w`. "Light Style 2 - Accent
+    /// 1" (`poi_table-with-theme.pptx`) states its `a:wholeTbl` outer
+    /// borders exactly this way.
+    #[test]
+    fn resolve_cell_border_reads_a_style_matrix_ln_ref() {
+        let styles_xml = br#"<a:tblStyleLst xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" def="{A}"><a:tblStyle styleId="{A}" styleName="Light Style 2 - Accent 1"><a:wholeTbl><a:tcStyle><a:tcBdr><a:left><a:lnRef idx="1"><a:schemeClr val="accent1"/></a:lnRef></a:left></a:tcBdr></a:tcStyle></a:wholeTbl></a:tblStyle></a:tblStyleLst>"#;
+        let tree = RawTree::parse(styles_xml, &XmlLimits::default()).unwrap();
+        let list = read_table_style_list(&tree).unwrap();
+        let style = list.style_for(Some("{A}")).unwrap();
+        let (clr_map, scheme) = accent1_scheme();
+        let theme_xml = br#"<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:themeElements><a:fmtScheme name="Office"><a:lnStyleLst><a:ln w="6350"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln></a:lnStyleLst></a:fmtScheme></a:themeElements></a:theme>"#;
+        let theme = RawTree::parse(theme_xml, &XmlLimits::default()).unwrap();
+
+        match resolve_cell_border(Some(style), Some(&theme), &clr_map, &scheme)
+            .expect("lnRef must resolve")
+        {
+            CellBorder::Line { color, width_emu } => {
+                assert_eq!((color.r, color.g, color.b), (0x4F, 0x81, 0xBD));
+                assert_eq!(width_emu, 6_350, "the lnStyleLst slot's own a:ln@w");
+            }
+            CellBorder::None => panic!("expected a real line"),
+        }
     }
 }
