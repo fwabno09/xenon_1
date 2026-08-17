@@ -82,6 +82,24 @@ pub fn slide_size_emu(package: &Package, limits: &XmlLimits) -> Option<(i64, i64
     Some((size.cx, size.cy))
 }
 
+/// [`office_document_tree`]'s own raw tree, exposed directly (no
+/// `lift_presentation` step) for callers that need to walk one of
+/// `p:presentation`'s children `xenon_model::tree::LiftedPresentation`
+/// does not mine into a typed field -- today, `xenon_core::text`'s
+/// `p:defaultTextStyle` paragraph-alignment tier, ECMA-376's actual
+/// terminal fallback for paragraph alignment (`CT_TextListStyle`, the
+/// same shape [`crate::text::master_tx_style_algn`]'s master `p:txStyles`
+/// lists already read, minus their type-keyed `{title,body,other}Style`
+/// selection -- `p:defaultTextStyle` is one unkeyed `a:lvl1pPr`..
+/// `a:lvl9pPr` ladder that applies regardless of placeholder type, or to a
+/// shape with none). Same `None` gating as [`slide_size_emu`] (missing
+/// officeDocument rel, unresolvable part, or unparseable XML) -- no new
+/// failure mode.
+#[must_use]
+pub fn presentation_raw_tree<'p>(package: &'p Package, limits: &XmlLimits) -> Option<&'p RawTree> {
+    office_document_tree(package, limits).map(|(_, tree)| tree)
+}
+
 /// Does `node` have a *direct* child element whose local name (after any
 /// `prefix:`) is exactly `local`? Presence-only — no attribute parsing, no
 /// recursion into descendants — kept solely so [`slide_order`] can

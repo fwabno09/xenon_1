@@ -982,8 +982,11 @@ fn resolve_shape_paragraph_aligns(shape: &Shape) -> Vec<ResolvedParagraphAlign> 
 /// absent at that level, not a chain-stopper), else the master
 /// `p:txStyles` tier ([`master_tx_style_algn`] — the tier this function
 /// originally shipped with, for `Test_Examples/pptx/
-/// poi_2411-Performance_Up.pptx` slide13's own centered title), else
-/// [`AlignKind::Left`].
+/// poi_2411-Performance_Up.pptx` slide13's own centered title), else the
+/// presentation-level `p:defaultTextStyle` tier
+/// ([`default_text_style_algn`] — ECMA-376's actual terminal fallback,
+/// consulted for EVERY shape, placeholder or not, unlike every tier
+/// above it), else [`AlignKind::Left`].
 ///
 /// **The real fixture bug the placeholder tiers close**
 /// (`Test_Examples/pptx/poi_bug58144-headers-footers-2007.pptx` slide1,
@@ -1001,8 +1004,17 @@ fn resolve_shape_paragraph_aligns(shape: &Shape) -> Vec<ResolvedParagraphAlign> 
 /// `p:txStyles` `otherStyle` tier below would have said `algn="l"`,
 /// proving the placeholder tier must sit ABOVE `p:txStyles`, not below.
 ///
+/// **The real fixture bug the `defaultTextStyle` tier closes**
+/// ([`default_text_style_algn`]'s own doc comment has the full pixel
+/// evidence): `poi_45541_Footer.pptx` slide1's two non-placeholder text
+/// boxes author no `algn` anywhere in their own chain, yet both are
+/// `a:xfrm`-centered on the slide and real PowerPoint renders both
+/// centered — matching only the presentation's own `p:defaultTextStyle`,
+/// a tier no non-placeholder shape could reach before this one (every
+/// tier above it is placeholder-gated).
+///
 /// Every `None` argument skips exactly that tier's lookup, so
-/// `(tree, None, None, None)` degrades to
+/// `(tree, None, None, None, None)` degrades to
 /// [`resolve_slide_paragraph_aligns`] plus the own-`a:lstStyle` tier
 /// (which needs no chain input at all — it reads the shape's own body).
 #[must_use]
@@ -1011,6 +1023,7 @@ pub fn resolve_slide_paragraph_aligns_with_chain(
     layout_tree: Option<&ShapeTree>,
     master_shape_tree: Option<&ShapeTree>,
     master_tree: Option<&RawTree>,
+    presentation_tree: Option<&RawTree>,
 ) -> Vec<ResolvedParagraphAlign> {
     let mut out = Vec::new();
     collect_paragraph_aligns_with_chain(
@@ -1018,6 +1031,7 @@ pub fn resolve_slide_paragraph_aligns_with_chain(
         layout_tree,
         master_shape_tree,
         master_tree,
+        presentation_tree,
         &mut out,
     );
     out
@@ -1028,6 +1042,7 @@ fn collect_paragraph_aligns_with_chain(
     layout_tree: Option<&ShapeTree>,
     master_shape_tree: Option<&ShapeTree>,
     master_tree: Option<&RawTree>,
+    presentation_tree: Option<&RawTree>,
     out: &mut Vec<ResolvedParagraphAlign>,
 ) {
     for node in nodes {
@@ -1038,6 +1053,7 @@ fn collect_paragraph_aligns_with_chain(
                     layout_tree,
                     master_shape_tree,
                     master_tree,
+                    presentation_tree,
                 ));
             }
             ShapeNode::Group(g) => {
@@ -1046,6 +1062,7 @@ fn collect_paragraph_aligns_with_chain(
                     layout_tree,
                     master_shape_tree,
                     master_tree,
+                    presentation_tree,
                     out,
                 );
             }
@@ -1059,6 +1076,7 @@ fn resolve_shape_paragraph_aligns_with_chain(
     layout_tree: Option<&ShapeTree>,
     master_shape_tree: Option<&ShapeTree>,
     master_tree: Option<&RawTree>,
+    presentation_tree: Option<&RawTree>,
 ) -> Vec<ResolvedParagraphAlign> {
     let Some(body) = shape.body.as_ref() else {
         return Vec::new();
@@ -1096,6 +1114,11 @@ fn resolve_shape_paragraph_aligns_with_chain(
                             master_tx_style_algn(mt, ph.ph_type.as_deref(), level)
                         })
                     })
+                    // ECMA's actual terminal fallback, tried for EVERY
+                    // shape (placeholder or not) -- see
+                    // `default_text_style_algn`'s own doc comment for the
+                    // real non-placeholder fixture bug this closes.
+                    .or_else(|| presentation_tree.and_then(|pt| default_text_style_algn(pt, level)))
                     .unwrap_or(AlignKind::Left);
             Some(ResolvedParagraphAlign {
                 shape_id: shape.id,
@@ -2588,6 +2611,58 @@ fn master_tx_style_bullet(
         }
     }
     (kind, font_typeface)
+}
+
+/// The presentation-level `p:defaultTextStyle` chain's own paragraph-
+/// ALIGNMENT tier -- ECMA-376's actual terminal fallback for paragraph
+/// alignment, previously never consulted anywhere in this crate (an
+/// exhaustive grep of `crates/` for `defaultTextStyle`/`default_text_
+/// style` before this reader existed found exactly one hit: a doc
+/// comment on `xenon_model::tree::LiftedPresentation` recording that
+/// `p:defaultTextStyle` is preserved wholesale in that type's own
+/// catch-all `unknown` bag, round-tripped as bytes but never mined into
+/// queryable data). `ppt/presentation.xml`'s `p:defaultTextStyle` is one
+/// `CT_TextListStyle` -- the same shape as each of the master `p:txStyles`
+/// lists [`master_tx_style_algn`] already reads -- but unkeyed: no
+/// `{title,body,other}Style`-style type selection, so this reader (unlike
+/// [`master_tx_style_lvl_node`]) needs no `ph_type` argument at all and
+/// applies identically regardless of placeholder type, or to a shape with
+/// none.
+///
+/// **The real, pixel-verified gap**: `Test_Examples/pptx/
+/// poi_45541_Footer.pptx` slide1's own two non-placeholder text boxes
+/// (`Rectangle 4`/`Text Box 8`, ids 584708/584712) author no `algn`
+/// anywhere in their own chain (no direct `a:pPr@algn`, an empty own
+/// `<a:lstStyle/>`) -- both are non-placeholder shapes (`p:nvPr` is
+/// present but empty, no `p:ph` child), so neither the placeholder-
+/// `a:lstStyle` tier nor [`master_tx_style_algn`] above ever even
+/// attempts a lookup for them (both gated on `shape.ph`). Both shapes'
+/// own `a:xfrm` centers them exactly on the slide (`off.x + ext.cx/2 ==
+/// slide_width/2`, independently, for both), and real PowerPoint renders
+/// both centered. The only node in the slide -> layout -> master ->
+/// presentation chain naming `algn="ctr"` for either is this deck's own
+/// `p:defaultTextStyle/a:lvl1pPr` -- the master's own `p:otherStyle`
+/// (the tier a genuinely non-placeholder shape would fall to, were that
+/// tier ever reachable for one) says `algn="l"` instead, so a future
+/// change reusing this fixture cannot pass by accident from that tier.
+///
+/// `None` at any missing step (no `p:defaultTextStyle` at all, no entry
+/// at this exact level, no `@algn`), or an authored `@algn` outside the
+/// recognized 7 ([`align_kind_from_str`]) -- never fabricated.
+fn default_text_style_algn(presentation_tree: &RawTree, level: u8) -> Option<AlignKind> {
+    let root = presentation_tree.root_index();
+    let default_text_style =
+        find_first_by_local_name(presentation_tree, root, b"defaultTextStyle")?;
+    let lvl_tag = lvl_ppr_tag(level);
+    let lvl_node = find_first_by_local_name(presentation_tree, default_text_style, &lvl_tag)?;
+    let RawKind::Element { attrs, .. } = &presentation_tree.node(lvl_node).kind else {
+        return None;
+    };
+    attrs
+        .iter()
+        .find(|a| a.name.as_slice() == b"algn")
+        .and_then(|a| std::str::from_utf8(&a.value_raw).ok())
+        .and_then(align_kind_from_str)
 }
 
 #[allow(clippy::too_many_arguments)] // four more than the base 6 (title-aware terminal default + FIX-PLAN-001 §3.3's placeholder_sz_centipt + resolve_run_color_full's slide_tree + this run's own placeholder_color, folded in alongside the shape reference that replaced the bare shape_id)
@@ -4836,7 +4911,8 @@ mod tests {
         let master = master_tree_with_tx_styles(
             r#"<p:txStyles><p:titleStyle><a:lvl1pPr algn="ctr"><a:defRPr/></a:lvl1pPr></p:titleStyle></p:txStyles>"#,
         );
-        let aligns = resolve_slide_paragraph_aligns_with_chain(&tree, None, None, Some(&master));
+        let aligns =
+            resolve_slide_paragraph_aligns_with_chain(&tree, None, None, Some(&master), None);
         assert_eq!(aligns.len(), 1);
         assert_eq!(aligns[0].align, AlignKind::Center);
     }
@@ -4862,7 +4938,8 @@ mod tests {
         let master = master_tree_with_tx_styles(
             r#"<p:txStyles><p:titleStyle><a:lvl1pPr algn="ctr"><a:defRPr/></a:lvl1pPr></p:titleStyle></p:txStyles>"#,
         );
-        let aligns = resolve_slide_paragraph_aligns_with_chain(&tree, None, None, Some(&master));
+        let aligns =
+            resolve_slide_paragraph_aligns_with_chain(&tree, None, None, Some(&master), None);
         assert_eq!(aligns[0].align, AlignKind::Right);
     }
 
@@ -4878,7 +4955,8 @@ mod tests {
         let master = master_tree_with_tx_styles(
             r#"<p:txStyles><p:titleStyle><a:lvl1pPr algn="ctr"><a:defRPr/></a:lvl1pPr></p:titleStyle></p:txStyles>"#,
         );
-        let aligns = resolve_slide_paragraph_aligns_with_chain(&tree, None, None, Some(&master));
+        let aligns =
+            resolve_slide_paragraph_aligns_with_chain(&tree, None, None, Some(&master), None);
         assert_eq!(aligns[0].align, AlignKind::Left);
     }
 
@@ -4893,8 +4971,120 @@ mod tests {
                 "Title", None,
             )])])),
         )]);
-        let aligns = resolve_slide_paragraph_aligns_with_chain(&tree, None, None, None);
+        let aligns = resolve_slide_paragraph_aligns_with_chain(&tree, None, None, None, None);
         assert_eq!(aligns[0].align, AlignKind::Left);
+    }
+
+    // -- resolve_slide_paragraph_aligns_with_chain (presentation-level
+    // p:defaultTextStyle algn tier -- ECMA's actual terminal fallback,
+    // ppt/presentation.xml's own `<p:defaultTextStyle>`, consulted for
+    // EVERY shape, not just placeholders) --
+
+    /// [`master_tree_with_tx_styles`]'s `p:presentation`/
+    /// `p:defaultTextStyle` counterpart -- same minimal-wrapper shape, for
+    /// this tier's own tests.
+    fn presentation_tree_with_default_text_style(default_text_style_xml: &str) -> RawTree {
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">{default_text_style_xml}</p:presentation>"#
+        );
+        RawTree::parse(xml.as_bytes(), &xenon_xml::guard::XmlLimits::default()).expect("parses")
+    }
+
+    /// A non-placeholder shape must never consult the master `p:txStyles`
+    /// tier ([`resolve_slide_paragraph_aligns_with_chain_does_not_
+    /// fabricate_for_a_non_placeholder_shape`] above already pins that),
+    /// but it MUST consult `p:defaultTextStyle` -- the one tier in this
+    /// chain that is not placeholder-gated at all.
+    #[test]
+    fn resolve_slide_paragraph_aligns_with_chain_falls_through_to_the_default_text_style_algn_tier_for_a_non_placeholder_shape(
+    ) {
+        let tree = shape_tree_of(vec![shape_with_body(
+            "a#1",
+            Some(text_body(vec![para_with_runs(vec![run_with("X", None)])])),
+        )]);
+        let presentation = presentation_tree_with_default_text_style(
+            r#"<p:defaultTextStyle><a:lvl1pPr algn="ctr"><a:defRPr/></a:lvl1pPr></p:defaultTextStyle>"#,
+        );
+        let aligns = resolve_slide_paragraph_aligns_with_chain(
+            &tree,
+            None,
+            None,
+            None,
+            Some(&presentation),
+        );
+        assert_eq!(aligns[0].align, AlignKind::Center);
+    }
+
+    /// The real fixture: `Test_Examples/pptx/poi_45541_Footer.pptx`
+    /// slide1's own non-placeholder "Rectangle 4"/"Text Box 8" text boxes
+    /// (ids 584708/584712) author no `algn` anywhere in their own chain;
+    /// both are `a:xfrm`-centered on the slide and real PowerPoint renders
+    /// both centered. The deck's own master `p:otherStyle` says `algn="l"`
+    /// (the tier a non-placeholder shape would fall to, were that tier
+    /// ever reachable for one) -- included here, deliberately contrary, so
+    /// this test cannot pass by accidentally reaching that tier instead.
+    /// Only the presentation's own `p:defaultTextStyle` (`algn="ctr"` in
+    /// the real file) names the real PowerPoint answer.
+    #[test]
+    fn resolve_slide_paragraph_aligns_with_chain_default_text_style_tier_matches_the_poi_45541_footer_fixture(
+    ) {
+        let tree = shape_tree_of(vec![shape_with_body(
+            "a#1",
+            Some(text_body(vec![para_with_runs(vec![run_with(
+                "Antonio Vives",
+                None,
+            )])])),
+        )]);
+        let master = master_tree_with_tx_styles(
+            r#"<p:txStyles><p:otherStyle><a:lvl1pPr algn="l"><a:defRPr/></a:lvl1pPr></p:otherStyle></p:txStyles>"#,
+        );
+        let presentation = presentation_tree_with_default_text_style(
+            r#"<p:defaultTextStyle><a:lvl1pPr algn="ctr"><a:defRPr/></a:lvl1pPr></p:defaultTextStyle>"#,
+        );
+        let aligns = resolve_slide_paragraph_aligns_with_chain(
+            &tree,
+            None,
+            None,
+            Some(&master),
+            Some(&presentation),
+        );
+        assert_eq!(
+            aligns[0].align,
+            AlignKind::Center,
+            "a non-placeholder shape must resolve the presentation's own \
+             defaultTextStyle, not the unreachable master otherStyle"
+        );
+    }
+
+    /// `p:defaultTextStyle` is the chain's terminal fallback -- it must
+    /// sit BELOW the master `p:txStyles` tier, not above it, so a
+    /// placeholder shape that already resolves through `p:txStyles` must
+    /// never reach it.
+    #[test]
+    fn resolve_slide_paragraph_aligns_with_chain_master_txstyles_tier_beats_the_default_text_style_tier(
+    ) {
+        let tree = shape_tree_of(vec![shape_with_body_and_ph_type(
+            "a#1",
+            "title",
+            Some(text_body(vec![para_with_runs(vec![run_with(
+                "Title", None,
+            )])])),
+        )]);
+        let master = master_tree_with_tx_styles(
+            r#"<p:txStyles><p:titleStyle><a:lvl1pPr algn="r"><a:defRPr/></a:lvl1pPr></p:titleStyle></p:txStyles>"#,
+        );
+        let presentation = presentation_tree_with_default_text_style(
+            r#"<p:defaultTextStyle><a:lvl1pPr algn="ctr"><a:defRPr/></a:lvl1pPr></p:defaultTextStyle>"#,
+        );
+        let aligns = resolve_slide_paragraph_aligns_with_chain(
+            &tree,
+            None,
+            None,
+            Some(&master),
+            Some(&presentation),
+        );
+        assert_eq!(aligns[0].align, AlignKind::Right);
     }
 
     // -- the placeholder-`a:lstStyle` alignment/size/bullet/anchor tiers
@@ -4966,6 +5156,7 @@ mod tests {
             Some(&layout_tree),
             None,
             Some(&master),
+            None,
         );
         assert_eq!(
             aligns[0].align,
@@ -5018,6 +5209,7 @@ mod tests {
             Some(&layout_tree),
             Some(&master_shapes),
             Some(&master),
+            None,
         );
         assert_eq!(
             aligns[0].align,
@@ -5049,8 +5241,13 @@ mod tests {
                 br#"<a:lstStyle><a:lvl1pPr algn="ctr"><a:defRPr/></a:lvl1pPr></a:lstStyle>"#,
             )),
         )]);
-        let aligns =
-            resolve_slide_paragraph_aligns_with_chain(&tree, Some(&layout_tree), None, None);
+        let aligns = resolve_slide_paragraph_aligns_with_chain(
+            &tree,
+            Some(&layout_tree),
+            None,
+            None,
+            None,
+        );
         assert_eq!(aligns[0].align, AlignKind::Right);
     }
 
