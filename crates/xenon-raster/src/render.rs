@@ -817,6 +817,11 @@ fn paint_scene(
         // `PathKind::Rect` still uses unconditionally (`fill_quad_image`'s
         // own doc comment names it as the one kind with no narrower
         // outline to clip to).
+        // `true` when `image` below resolved to the *synthetic* metafile
+        // hatch rather than real decoded pixels -- read only by the OLE
+        // gate further down, which must not treat "one placeholder
+        // instead of another" as a reason to abandon its own.
+        let mut image_is_metafile_placeholder = false;
         let image = images
             .iter()
             .find(|(id, _, _)| *id == src.id)
@@ -844,8 +849,10 @@ fn paint_scene(
                         img
                     })
                     .or_else(|| {
-                        crate::placeholder::sniff_metafile(raw_bytes)
-                            .map(|_kind| crate::placeholder::metafile_placeholder())
+                        crate::placeholder::sniff_metafile(raw_bytes).map(|_kind| {
+                            image_is_metafile_placeholder = true;
+                            crate::placeholder::metafile_placeholder()
+                        })
                     })
             });
         // SPEC-17 OLE/embedded-object "framed placeholder", checked
@@ -854,7 +861,15 @@ fn paint_scene(
         // (`xenon_core::theme::ole_fallback_blip_rid`) paints THAT
         // picture instead of the hatch, which is what ECMA-376 Part 3's
         // own MCE fallback rule requires and what real PowerPoint does.
-        // When no such image resolved, this is exactly the pre-existing
+        // **Only a real decode counts** (`image_is_metafile_placeholder`):
+        // a fallback `p:pic` whose bytes are themselves an undecodable
+        // EMF/WMF resolves to the metafile hatch, and swapping SPEC-17's
+        // OLE hatch for the metafile one buys no fidelity at all --
+        // `Test_Examples/pptx/poi_bug54570.pptx`'s own pivot-chart frame
+        // is exactly that case (its fallback picture is a `.wmf`), and
+        // measured strictly worse against the real PowerPoint export
+        // (49.49% -> 49.81%) until this gate was narrowed.
+        // When no usable image resolved, this is exactly the pre-existing
         // paint: the hatch replaces every one of
         // `fill`/`gradient`/`stroke`/`glyph_runs` for this node and
         // `continue` skips the rest of the loop body outright -- a
@@ -865,7 +880,9 @@ fn paint_scene(
         // this point paints; `fill`/`gradient`/`stroke`/`style` are pure
         // lookups, so moving the check down past them is behavior-
         // preserving for the no-image case.
-        if image.is_none() && ole_placeholders.contains(&src.id) {
+        if (image.is_none() || image_is_metafile_placeholder)
+            && ole_placeholders.contains(&src.id)
+        {
             backend.fill_quad_image(&quad, &crate::placeholder::ole_object_placeholder());
             continue;
         }
