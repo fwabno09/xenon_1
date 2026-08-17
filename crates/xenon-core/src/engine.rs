@@ -4,10 +4,10 @@
 //! [`Engine::open`], [`Engine::slide_count`], [`Engine::slide_size_emu`],
 //! [`Engine::render_png`], [`Engine::thumbnail_png`], [`Engine::verify`],
 //! [`Engine::model_view`], and [`Engine::compile_timeline`] exist so far.
-//! `model_view` answers the `"meta"`, `"document"`, and `"diagnostics"`
-//! query kinds so far (API-REQ-4/5's other four named kinds parse but
-//! return a documented "recognized, not yet implemented" `E_QUERY`; see
-//! `crate::model_view`'s own module doc comment). `verify` runs the real detector set
+//! `model_view` answers the `"meta"`, `"document"`, `"slide"`, and
+//! `"diagnostics"` query kinds so far (API-REQ-4/5's other three named
+//! kinds parse but return a documented "recognized, not yet implemented"
+//! `E_QUERY`; see `crate::model_view`'s own module doc comment). `verify` runs the real detector set
 //! `crate::verify` ships —
 //! one of SPEC-06's nine diagnostic classes, with all three oracles
 //! `not_run`; see [`Engine::verify`]'s own doc comment for the exact scope
@@ -962,24 +962,28 @@ impl Engine {
             .map_err(|e| map_render_slide_error("thumbnail_png", &e))
     }
 
-    /// API-REQ-4/5's `model_view`: this run answers three of the seven
+    /// API-REQ-4/5's `model_view`: this run answers four of the seven
     /// named query kinds — the read-only `"meta"` kind ("versions, slide
     /// size", spec07.tex's own wording), `"document"` (App L C.6.2's
     /// "counts, sizes, part inventory summary"; see
     /// [`crate::model_view::document_response_json`]'s own doc comment for
     /// exactly how that prose maps to real fields, and what it deliberately
-    /// omits), and `"diagnostics"` (App L C.6.2's "filter by
+    /// omits), `"slide"` (App L C.6.2's "shape tree with ObjectIds,
+    /// resolved bounds if layout has run, authored properties"; see
+    /// [`crate::model_view::slide_response_json`]'s own doc comment for the
+    /// same reading, including why "resolved bounds" is always absent in
+    /// this slice), and `"diagnostics"` (App L C.6.2's "filter by
     /// class/severity/slide (last verify's list)"; see
     /// [`Engine::model_view_diagnostics`]'s own doc comment for the filter
     /// semantics and the documented empty-before-`verify` behavior).
-    /// `query_json`'s grammar and the other four kinds' handling (parsed
+    /// `query_json`'s grammar and the other three kinds' handling (parsed
     /// but reported as recognized-not-yet-implemented, vs. a truly unknown
     /// kind string) both live in [`crate::model_view`] — see that module's
     /// own doc comment for the full reasoning. `&mut self` matches the Rust
     /// surface listing's signature exactly even though no handler in this
     /// slice needs mutable access (no lazy layout is triggered by a
-    /// slide-count/slide-size/part-inventory/diagnostics-filter read) — a
-    /// future kind that does trigger layout (`shape`/`text`) can land
+    /// slide-count/slide-size/part-inventory/shape-tree/diagnostics-filter
+    /// read) — a future kind that does trigger layout (`text`) can land
     /// without a signature break.
     ///
     /// # Errors
@@ -993,6 +997,7 @@ impl Engine {
         match kind.as_str() {
             "meta" => Ok(self.model_view_meta()),
             "document" => Ok(self.model_view_document()),
+            "slide" => self.model_view_slide(query_json),
             "diagnostics" => self.model_view_diagnostics(query_json),
             "shape" => self.model_view_shape(query_json),
             other if crate::model_view::SUPPORTED_KINDS.contains(&other) => {
@@ -1285,6 +1290,87 @@ impl Engine {
             self.slide_count(),
             self.slide_size_emu(),
         )
+    }
+
+    /// The `"slide"` query kind's response body (App L C.6.2). Assembly —
+    /// the exact field mapping from the spec's three-clause prose, and what
+    /// is deliberately left out and why — lives in
+    /// [`crate::model_view::slide_response_json`]'s own doc comment; this
+    /// method's job is gathering the real inputs that function needs, each
+    /// obtained the way an existing `Engine` method already obtains it, not
+    /// re-derived:
+    /// - the requested index, parsed and range-checked by
+    ///   [`crate::model_view::parse_slide_index`] (`E_QUERY`) then this
+    ///   method (`E_RANGE`);
+    /// - the slide's own part name, from
+    ///   [`Engine::ordered_slide_part_names`] — the identical list
+    ///   [`Engine::slide_count`]/[`Engine::thumbnail_png`]/
+    ///   [`Engine::compile_timeline`] already index against, so a
+    ///   `"slide"` response and `Engine::slide_count()` can never silently
+    ///   disagree about which real slide index N names;
+    /// - its resolved layout reference, via
+    ///   [`crate::presentation::typed_slide_order`] (already-public,
+    ///   already-tested; not a second, independently-written rel-graph
+    ///   walk);
+    /// - its shape tree, lifted the exact way
+    ///   [`Engine::resolve_shape_target`] already lifts every slide part to
+    ///   search it (`xenon_model::lift::lift_part`, under
+    ///   [`Engine::xml_limits`] — API-REQ-19, the same ceilings this engine
+    ///   was opened with, not a fresh default set);
+    /// - the deck's own size, via [`Engine::slide_size_emu`] itself, not a
+    ///   re-derived pair — see
+    ///   [`crate::model_view::slide_response_json`]'s own doc comment for
+    ///   why a deck-wide fact is still worth restating on a per-slide
+    ///   response.
+    ///
+    /// A slide part that is missing from the package, fails to re-parse, or
+    /// lifts to no `p:cSld/p:spTree` at all is **not** an error here — the
+    /// same "malformed optional parts never fail an operation" posture
+    /// [`Engine::compile_timeline`]'s own doc comment already states for
+    /// the identical situation, and App L C.6.2's own error list for
+    /// `model_view` (`E_QUERY`, `E_UNKNOWN_OBJECT`, `E_RANGE`) has no
+    /// `E_MALFORMED_REQUIRED` column to report it through. The response is
+    /// emitted with an empty `"shapes"` array and a `null` `"layout_ref"`
+    /// instead, exactly as a real, structurally-empty slide would answer.
+    ///
+    /// # Errors
+    /// [`crate::model_view::parse_slide_index`]'s own `E_QUERY` cases (a
+    /// missing, non-integer, or negative `"index"` field), or `E_RANGE`
+    /// (with `details.slide_count`, [`slide_index_range_error`]) when
+    /// `index` is a well-formed non-negative integer but outside the deck —
+    /// including every index on a deck with no slide-typed parts at all.
+    fn model_view_slide(&self, query_json: &str) -> Result<String, XnError> {
+        let index = crate::model_view::parse_slide_index(query_json)?;
+        let names = self.ordered_slide_part_names();
+        let idx = usize::try_from(index).unwrap_or(usize::MAX);
+        let part_name = names
+            .get(idx)
+            .ok_or_else(|| slide_index_range_error("model_view", index, names.len()))?;
+
+        let object_id = ObjectId::derive_part(part_name);
+        let layout_ref = crate::presentation::typed_slide_order(&self.package, &self.xml_limits)
+            .and_then(|slides| slides.into_iter().find(|s| &s.part_name == part_name))
+            .and_then(|s| s.layout_ref);
+
+        let shapes = self
+            .package
+            .part(part_name)
+            .and_then(|part| part.xml(&self.xml_limits).ok())
+            .and_then(|tree| {
+                let mut diags = Vec::new();
+                lift_part(tree, part_name, &mut diags).ok().flatten()
+            })
+            .map(|lifted| lifted.tree.shapes)
+            .unwrap_or_default();
+
+        Ok(crate::model_view::slide_response_json(
+            index,
+            &object_id.to_hex(),
+            part_name,
+            self.slide_size_emu(),
+            layout_ref.as_ref(),
+            &shapes,
+        ))
     }
 
     /// The `"diagnostics"` query kind's response body (App L C.6.2:
@@ -2596,6 +2682,225 @@ mod tests {
         );
     }
 
+    // -------------------------------------------------------- "slide" kind
+
+    /// Real end-to-end proof of `model_view`'s `"slide"` query kind (App L
+    /// C.6.2), against the real two-slide `corpus/00_smoke/anim-timing.pptx`
+    /// fixture: slide 1 authors two real shapes (`p:cNvPr id="2"` "Title 1",
+    /// `id="3"` "Rectangle 2"), slide 2 authors one (`id="2"` "Title 1"
+    /// again — a *different* shape, since the derivation key includes the
+    /// owning part name) — read directly out of
+    /// `tools/fixture-src` is not needed here: the `p:cNvPr` ids/order are
+    /// quoted from the real archive member bytes above. This is the
+    /// "cross-check slide count/dimensions against what
+    /// `Engine::slide_count`/`slide_size_emu` already report" proof: every
+    /// value asserted below is read from the same `Engine` handle's own
+    /// accessors, or derived via the identical
+    /// [`xenon_model::object_id::ObjectId::derive_shape`]/`derive_part`
+    /// formula every other real-fixture identity test in this file already
+    /// uses (never a hand-typed hash literal) — an exact string match, the
+    /// same posture `model_view_document_reports_exact_json_for_minimal_
+    /// fixture` already established, so field order is pinned too.
+    ///
+    /// **Real index-0/index-1 order confirmed against the archive, not
+    /// assumed from file names.** `anim-timing.pptx`'s own
+    /// `ppt/presentation.xml` authors `p:sldIdLst` as `[r:id="rId3",
+    /// r:id="rId2"]`, and `ppt/_rels/presentation.xml.rels` resolves
+    /// `rId3 -> slides/slide2.xml`, `rId2 -> slides/slide1.xml` — so real
+    /// index 0 is `slide2.xml` (one shape) and real index 1 is `slide1.xml`
+    /// (two shapes), the *reverse* of filename order. This is exactly the
+    /// "presentation order, not lexicographic part-name order" case
+    /// [`Engine::ordered_slide_part_names`]'s own doc comment calls out,
+    /// and the reason this fixture — not a same-order one — was chosen:
+    /// a `"slide"` handler that quietly indexed by filename instead of by
+    /// `Engine::ordered_slide_part_names()` would still pass a same-order
+    /// fixture and only fail here.
+    #[test]
+    fn model_view_slide_matches_real_two_slide_fixture_content_across_indices() {
+        let mut engine = open_real_fixture("anim-timing.pptx");
+        assert_eq!(
+            engine.slide_count(),
+            2,
+            "fixture assumption for this test"
+        );
+        let (cx, cy) = engine.slide_size_emu();
+
+        let slide1_part = "/ppt/slides/slide1.xml";
+        let slide2_part = "/ppt/slides/slide2.xml";
+        let layout_part = "/ppt/slideLayouts/slideLayout1.xml";
+        let slide1_id = ObjectId::derive_part(slide1_part).to_hex();
+        let slide2_id = ObjectId::derive_part(slide2_part).to_hex();
+        let layout_id = ObjectId::derive_part(layout_part).to_hex();
+        let title_on_slide1 = ObjectId::derive_shape(slide1_part, 2).to_hex();
+        let rect_on_slide1 = ObjectId::derive_shape(slide1_part, 3).to_hex();
+        let title_on_slide2 = ObjectId::derive_shape(slide2_part, 2).to_hex();
+
+        // Real presentation order, index 0: slide2.xml ("No animation
+        // here"), one real shape.
+        let json0 = engine
+            .model_view(r#"{"kind":"slide","index":0}"#)
+            .expect("slide query for a real in-range index must succeed");
+        assert_eq!(
+            json0,
+            format!(
+                "{{\"modelview_version\":\"0.1\",\"kind\":\"slide\",\"index\":0,\
+                 \"object_id\":\"{slide2_id}\",\"part_name\":\"{slide2_part}\",\
+                 \"slide_size_emu\":{{\"cx\":{cx},\"cy\":{cy}}},\
+                 \"layout_ref\":{{\"object_id\":\"{layout_id}\",\"part_name\":\"{layout_part}\"}},\
+                 \"shapes\":[{{\"object_id\":\"{title_on_slide2}\",\"node_kind\":\"sp\"}}]}}"
+            ),
+            "slide 0 is really slide2.xml (presentation order), its own one-shape tree"
+        );
+
+        // Real presentation order, index 1: slide1.xml ("Animated title"),
+        // two real shapes in document order.
+        let json1 = engine
+            .model_view(r#"{"kind":"slide","index":1}"#)
+            .expect("slide query for the deck's last real index must succeed");
+        assert_eq!(
+            json1,
+            format!(
+                "{{\"modelview_version\":\"0.1\",\"kind\":\"slide\",\"index\":1,\
+                 \"object_id\":\"{slide1_id}\",\"part_name\":\"{slide1_part}\",\
+                 \"slide_size_emu\":{{\"cx\":{cx},\"cy\":{cy}}},\
+                 \"layout_ref\":{{\"object_id\":\"{layout_id}\",\"part_name\":\"{layout_part}\"}},\
+                 \"shapes\":[{{\"object_id\":\"{title_on_slide1}\",\"node_kind\":\"sp\"}},\
+                 {{\"object_id\":\"{rect_on_slide1}\",\"node_kind\":\"sp\"}}]}}"
+            ),
+            "slide 1 is really slide1.xml (presentation order), Title 1 then Rectangle 2"
+        );
+
+        // The two slides' same-named "Title 1" shapes must derive to
+        // *different* ObjectIds (the part name is part of the derivation
+        // key) — the real cross-slide-identity proof the fixture exists to
+        // exercise, not just two strings that happen to differ.
+        assert_ne!(title_on_slide1, title_on_slide2);
+    }
+
+    /// App L C.6.2's `slide{index}` error list is `E_QUERY`,
+    /// `E_UNKNOWN_OBJECT`, `E_RANGE`. This is the `E_RANGE` case, proved as
+    /// a real, typed error (not a panic) against a real three-slide
+    /// fixture, with the boundary exercised on both sides: every real index
+    /// `0..slide_count` succeeds, and `slide_count` itself — one past the
+    /// last real slide — is the first index to fail, carrying
+    /// `details.slide_count` equal to `Engine::slide_count()`'s own real
+    /// value (the "two surfaces can't silently disagree" cross-check).
+    #[test]
+    fn model_view_slide_out_of_range_index_is_a_real_e_range_error_not_a_panic() {
+        let mut engine = open_real_fixture("three-slides.pptx");
+        let slide_count = engine.slide_count();
+        assert_eq!(slide_count, 3, "fixture assumption for this test");
+
+        for index in 0..slide_count {
+            engine
+                .model_view(&format!(r#"{{"kind":"slide","index":{index}}}"#))
+                .unwrap_or_else(|e| panic!("real in-range index {index} must succeed: {e:?}"));
+        }
+
+        let err = engine
+            .model_view(&format!(r#"{{"kind":"slide","index":{slide_count}}}"#))
+            .expect_err("one past the last real slide must be a real error, not a panic");
+        assert_eq!(err.code(), 6);
+        assert_eq!(err.name(), "E_RANGE");
+        assert!(
+            err.record()
+                .contains(&format!("\"slide_count\":{slide_count}")),
+            "E_RANGE details must echo Engine::slide_count()'s real value, not a stale/guessed one: {}",
+            err.record()
+        );
+
+        // A large, still-in-`u32` out-of-range index must be the identical
+        // real error, not a panic from index arithmetic overflowing.
+        let err_far = engine
+            .model_view(r#"{"kind":"slide","index":4294967295}"#)
+            .expect_err("a large out-of-range index must not panic");
+        assert_eq!(err_far.code(), 6);
+        assert_eq!(err_far.name(), "E_RANGE");
+    }
+
+    /// A missing, non-integer, or negative `"index"` is a malformed-params
+    /// case (App L C.6.2: `E_QUERY` for "unknown kind/params"), the same
+    /// catalog code — not `E_RANGE`, since none of these ever named a real
+    /// number of slides to compare against.
+    #[test]
+    fn model_view_slide_rejects_a_missing_non_integer_or_negative_index_as_e_query() {
+        let mut engine = open_real_fixture("one-title.pptx");
+        for query in [
+            r#"{"kind":"slide"}"#,
+            r#"{"kind":"slide","index":"0"}"#,
+            r#"{"kind":"slide","index":1.5}"#,
+            r#"{"kind":"slide","index":-1}"#,
+            r#"{"kind":"slide","index":null}"#,
+        ] {
+            let err = engine
+                .model_view(query)
+                .expect_err(&format!("{query} must be rejected, not silently accepted"));
+            assert_eq!(err.code(), 11, "{query}");
+            assert_eq!(err.name(), "E_QUERY", "{query}");
+        }
+    }
+
+    /// Forward-compatible envelope (API-REQ-28), mirroring `"document"`'s
+    /// own test: an extra caller field alongside `"kind":"slide"` and the
+    /// real `"index"` must not change the response at all.
+    #[test]
+    fn model_view_slide_ignores_unrelated_envelope_fields() {
+        let mut engine = open_real_fixture("one-title.pptx");
+        let json = engine
+            .model_view(r#"{"kind":"slide","index":0,"future_option":{"nested":[1,2,3]}}"#)
+            .expect("slide query with extra fields must still succeed");
+        assert!(json.starts_with(r#"{"modelview_version":"0.1","kind":"slide","index":0,"#));
+        assert!(json.contains(r#""node_kind":"sp""#));
+    }
+
+    /// Real end-to-end proof against the real single-shape, single-slide
+    /// `corpus/00_smoke/one-title.pptx` fixture: exact JSON, field order and
+    /// every value pinned (not a `.contains` check), the same posture
+    /// `model_view_document_reports_exact_json_for_minimal_fixture` already
+    /// established for `"document"`.
+    #[test]
+    fn model_view_slide_reports_exact_json_for_one_title_fixture() {
+        let mut engine = open_real_fixture("one-title.pptx");
+        let json = engine
+            .model_view(r#"{"kind":"slide","index":0}"#)
+            .expect("slide query must succeed");
+        let slide_id = ObjectId::derive_part("/ppt/slides/slide1.xml").to_hex();
+        let layout_id = ObjectId::derive_part("/ppt/slideLayouts/slideLayout1.xml").to_hex();
+        let title_id = ObjectId::derive_shape("/ppt/slides/slide1.xml", 2).to_hex();
+        assert_eq!(
+            json,
+            format!(
+                "{{\"modelview_version\":\"0.1\",\"kind\":\"slide\",\"index\":0,\
+                 \"object_id\":\"{slide_id}\",\"part_name\":\"/ppt/slides/slide1.xml\",\
+                 \"slide_size_emu\":{{\"cx\":12192000,\"cy\":6858000}},\
+                 \"layout_ref\":{{\"object_id\":\"{layout_id}\",\
+                 \"part_name\":\"/ppt/slideLayouts/slideLayout1.xml\"}},\
+                 \"shapes\":[{{\"object_id\":\"{title_id}\",\"node_kind\":\"sp\"}}]}}"
+            )
+        );
+    }
+
+    /// A slide with a real, structurally-empty `p:spTree` (`three-
+    /// slides.pptx`'s own slides, an authored zero-shape spine, not a
+    /// missing/broken part) must answer a real, empty `"shapes":[]`, not an
+    /// error — App L C.6.2's `model_view` error list has no
+    /// `E_MALFORMED_REQUIRED` column, and an empty shape tree is not itself
+    /// an anomaly.
+    #[test]
+    fn model_view_slide_with_no_shapes_reports_an_empty_shapes_array() {
+        let mut engine = open_real_fixture("three-slides.pptx");
+        let json = engine
+            .model_view(r#"{"kind":"slide","index":0}"#)
+            .expect("slide query on a real, shape-empty slide must still succeed");
+        assert!(json.contains(r#""shapes":[]}"#), "{json}");
+        // Still a real, resolved layout reference — an empty shape tree is
+        // not the same fact as a missing layout.
+        assert!(
+            json.contains(r#""layout_ref":{"object_id":""#),
+            "{json}"
+        );
+    }
+
     /// A hand-built [`xenon_verify::report::Report`] carrying one
     /// diagnostic of every [`xenon_verify::diagnostic::Severity`], on three
     /// different `slide` numbers (`0` = document-level, `1`, `2`) and two
@@ -2771,12 +3076,15 @@ mod tests {
     /// A kind string that *is* one of the six named in the spec, but that
     /// this Engine slice does not yet answer, is still `E_QUERY` (the
     /// catalog has no separate "not implemented" code) but with a message
-    /// distinguishable from the truly-unknown case.
+    /// distinguishable from the truly-unknown case. Probes `"fonts"` — not
+    /// `"slide"`, now implemented this run (see `model_view_slide_*`
+    /// below for its own real coverage) — for a kind this `Engine` slice
+    /// still genuinely does not answer.
     #[test]
     fn model_view_reports_a_recognized_but_unimplemented_kind_distinctly() {
         let mut engine = open_real_fixture("minimal.pptx");
         let err = engine
-            .model_view(r#"{"kind":"slide"}"#)
+            .model_view(r#"{"kind":"fonts"}"#)
             .expect_err("an unimplemented kind must still fail, honestly");
         assert_eq!(err.code(), 11);
         assert_eq!(err.name(), "E_QUERY");

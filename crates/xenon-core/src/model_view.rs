@@ -76,6 +76,7 @@
 
 use crate::error::{json_string, XnCode, XnError};
 use crate::json::{parse_string, skip_container, skip_value, skip_ws};
+use crate::presentation::SlideLayout;
 use xenon_model::package::Package;
 use xenon_model::tree::{PhRef, Shape, ShapeNode};
 use xenon_verify::diagnostic::{Diagnostic, DiagnosticClass, Severity};
@@ -441,6 +442,179 @@ pub(crate) fn validate_options_object(opts_json: &str) -> Result<(), String> {
         return Err("trailing content after the top-level options object".to_string());
     }
     Ok(())
+}
+
+// ----------------------------------------------------------- "slide" kind
+
+/// Parse and validate the `"slide"` query kind's own required field
+/// (App L C.6.2: `slide{index}`) out of `query_json` (already known to name
+/// `"kind":"slide"` by the time [`crate::engine::Engine::model_view`] calls
+/// this — this function does not re-check `"kind"` itself). Unlike every
+/// `"diagnostics"` filter field ([`parse_diagnostics_filter`]), `"index"` is
+/// not optional — `slide{index}` names it as the kind's one positional
+/// parameter, not a filter with a sensible default — so a missing field is
+/// itself a malformed-params case, the same `E_QUERY` catalog code
+/// [`query_error`] already gives a missing/wrong-typed field (App L C.6.2's
+/// own error list for `model_view` reads "`E_QUERY` (unknown kind/params —
+/// `details.supported` lists them)"; a required param that never arrived is
+/// the "unknown ... params" half of that same case). A present-but-negative
+/// `"index"` is a value, not a type error — [`extract_top_level_integer`]
+/// hands it back rather than failing to parse, exactly as it already does
+/// for `"diagnostics"`'s `slide`/`offset`/`limit` fields — and is rejected
+/// here with the same `E_QUERY` code rather than being reinterpreted or
+/// silently clamped to `0`.
+///
+/// **Not `E_RANGE` even though the field is a slide index.** A negative or
+/// absent `"index"` never named a real number of slides to compare against
+/// (there is nothing to be "out of range" *of* yet); `E_RANGE`, with its
+/// `details.slide_count` shape, is reserved for a well-formed non-negative
+/// index that is merely too large for *this* deck — that check needs the
+/// real slide count and so is
+/// [`crate::engine::Engine::model_view_slide`]'s own job, once this
+/// function has handed back a genuine `u32`.
+pub(crate) fn parse_slide_index(query_json: &str) -> Result<u32, XnError> {
+    match extract_top_level_integer(query_json, "index").map_err(|r| query_error(&r))? {
+        None => Err(query_error(
+            "\"index\" is required for the \"slide\" query kind",
+        )),
+        Some(n) => u32::try_from(n).map_err(|_| {
+            query_error(&format!(
+                "\"index\" must fit a non-negative 32-bit slide index, got {n}"
+            ))
+        }),
+    }
+}
+
+/// The `"slide"` query kind's response body (App L C.6.2: "`slide` \{index\}
+/// (shape tree with ObjectIds, resolved bounds if layout has run, authored
+/// properties)"), the second of API-REQ-4/5's six named kinds this `Engine`
+/// slice answers.
+///
+/// **Reading the three-clause spec prose into real fields, the same way
+/// [`document_response_json`]'s own doc comment reads "counts, sizes, part
+/// inventory summary":**
+/// - **"shape tree with ObjectIds"** -> `shapes`: one entry per top-level
+///   [`ShapeNode`] on the slide, each carrying its own derived
+///   [`xenon_model::object_id::ObjectId`] (hex) and its OOXML element name
+///   (`node_kind`: `"sp"`/`"pic"`/`"grpSp"`/`"cxnSp"`/`"graphicFrame"` — the
+///   B.3 row names `xenon_model::tree`'s own doc comments already use
+///   throughout). `p:grpSp` nodes additionally carry their own `children`
+///   array, built the same way recursively, so a group nested inside a
+///   group still round-trips as a real tree instead of being flattened one
+///   level deep. **This is deliberately the address list, not the
+///   per-shape record**: xfrm, fill, geometry, placeholder linkage, and
+///   text presence are the `"shape"` query kind's own job (App L C.6.2's
+///   own next-named kind, and Appendix F's "Reading a ModelView response"
+///   walk names those exact fields for it) — duplicating them here would
+///   give a caller two homes for the same fact the day either one changes,
+///   which is exactly the trap [`document_response_json`]'s own doc comment
+///   already avoided for `"meta"`/`"document"`'s shared
+///   `slide_count`/`slide_size_emu` pair.
+/// - **"resolved bounds if layout has run"** -> omitted entirely, always,
+///   by this slice. App L C.6.2's own `model_view` Notes state
+///   "`model_view` never triggers layout except `kind:"text"` with
+///   `resolved:true`", and this `Engine` retains no layout cache from any
+///   *other* call that could have populated one first
+///   ([`crate::engine::Engine::compile_timeline`]'s own doc comment: "There
+///   is no cache — every call recompiles"). "If layout has run" therefore
+///   never holds anywhere in this `Engine` today, so the honest response
+///   omits the field rather than inventing a `null`/`false` placeholder for
+///   a condition that cannot currently be true — the same "no fabricated
+///   placeholder fields" posture [`document_response_json`]'s own doc
+///   comment already states.
+/// - **"authored properties"** -> `layout_ref`: the slide's own authored
+///   `p:sldLayout` relationship, `null` when the edge is absent or does not
+///   resolve ([`crate::presentation::Slide::layout_ref`]'s own doc comment:
+///   three distinct dangling reasons collapse to `None` there, and DM-A2
+///   step 2's own dedicated diagnostics are how a caller tells them apart —
+///   not this kind, the same "diagnostics live in their own home" posture
+///   `"diagnostics"` itself exists for).
+///
+/// `object_id`/`part_name` are the slide's own identity — the same
+/// [`xenon_model::object_id::ObjectId::derive_part`] every other per-part
+/// identity in this crate uses ([`crate::presentation::Slide::id`] is
+/// derived identically), so a caller that already has this slide's id from
+/// `"document"` or from `typed_slide_order` reads the identical hex string
+/// back here.
+///
+/// `slide_size_emu` is **not** a per-slide fact (OOXML has no `p:sldSz`
+/// override at the slide level — one `p:sldSz`, deck-wide), but is included
+/// anyway, the same reasoning [`document_response_json`]'s own doc comment
+/// already gives for restating it alongside `"meta"`: it is obtained by the
+/// caller handing this function the exact value
+/// [`crate::engine::Engine::slide_size_emu`] itself returns, never
+/// re-derived here, so a caller reading `Engine::slide_size_emu()` directly
+/// and one reading it out of a `"slide"` response can never be told two
+/// different numbers — the identical non-divergence argument, extended to a
+/// third call site.
+///
+/// Field order and shape are pinned exactly by this module's and
+/// `crate::engine`'s own tests, the same posture every other
+/// `model_view` response in this module already documents.
+pub(crate) fn slide_response_json(
+    index: u32,
+    object_id_hex: &str,
+    part_name: &str,
+    slide_size_emu: (i64, i64),
+    layout_ref: Option<&SlideLayout>,
+    shapes: &[ShapeNode],
+) -> String {
+    let (cx, cy) = slide_size_emu;
+    let layout_ref_json = match layout_ref {
+        Some(layout) => format!(
+            "{{\"object_id\":{},\"part_name\":{}}}",
+            json_string(&layout.id.to_hex()),
+            json_string(&layout.part_name)
+        ),
+        None => "null".to_string(),
+    };
+    let mut shapes_json = String::new();
+    for (i, node) in shapes.iter().enumerate() {
+        if i > 0 {
+            shapes_json.push(',');
+        }
+        shapes_json.push_str(&shape_node_summary_json(node));
+    }
+    format!(
+        "{{\"modelview_version\":\"0.1\",\"kind\":\"slide\",\"index\":{index},\
+         \"object_id\":{},\"part_name\":{},\"slide_size_emu\":{{\"cx\":{cx},\"cy\":{cy}}},\
+         \"layout_ref\":{layout_ref_json},\"shapes\":[{shapes_json}]}}",
+        json_string(object_id_hex),
+        json_string(part_name)
+    )
+}
+
+/// One `"shapes"` entry — see [`slide_response_json`]'s own doc comment for
+/// why this is deliberately an address (id + OOXML element name + real tree
+/// structure for groups), not a per-shape record. Recurses into each
+/// [`ShapeNode::Group`]'s own `children` in document order, the same
+/// depth-first descent into `p:grpSp` `crate::engine`'s own (private)
+/// `find_shape_by_hex` already uses to resolve transaction targets — not a
+/// second traversal that could disagree about ordering.
+fn shape_node_summary_json(node: &ShapeNode) -> String {
+    let object_id = json_string(&node.id().to_hex());
+    match node {
+        ShapeNode::Shape(_) => format!("{{\"object_id\":{object_id},\"node_kind\":\"sp\"}}"),
+        ShapeNode::Picture(_) => format!("{{\"object_id\":{object_id},\"node_kind\":\"pic\"}}"),
+        ShapeNode::Connector(_) => {
+            format!("{{\"object_id\":{object_id},\"node_kind\":\"cxnSp\"}}")
+        }
+        ShapeNode::GraphicFrame(_) => {
+            format!("{{\"object_id\":{object_id},\"node_kind\":\"graphicFrame\"}}")
+        }
+        ShapeNode::Group(group) => {
+            let mut children_json = String::new();
+            for (i, child) in group.children.iter().enumerate() {
+                if i > 0 {
+                    children_json.push(',');
+                }
+                children_json.push_str(&shape_node_summary_json(child));
+            }
+            format!(
+                "{{\"object_id\":{object_id},\"node_kind\":\"grpSp\",\"children\":[{children_json}]}}"
+            )
+        }
+    }
 }
 
 // ---------------------------------------------------- "diagnostics" kind
