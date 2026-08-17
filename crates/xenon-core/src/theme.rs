@@ -3830,6 +3830,45 @@ fn grad_style_entry_stops_and_angle(
     parse_gs_lst_and_lin(text)
 }
 
+/// A shape's own `p:spPr/a:gradFill` that carries **no `a:gsLst` at
+/// all** -- the authoring form PowerPoint writes when the user keeps a
+/// themed shape's style-matrix gradient but changes only its direction:
+///
+/// ```xml
+/// <a:gradFill flip="none" rotWithShape="1">
+///   <a:lin ang="2700000" scaled="1"/><a:tileRect/>
+/// </a:gradFill>
+/// <p:style>...<a:fillRef idx="3"><a:schemeClr val="accent1"/></a:fillRef>...
+/// ```
+///
+/// (verbatim from `Test_Examples/pptx/poi_63200.pptx` slide 1's "Oval
+/// 5"). The element declares an *axis* and nothing else; the colors
+/// still come from the `a:fillRef` style-matrix slot. Returns
+/// `Some(Some(ang))` when such an element exists and carries an
+/// `a:lin@ang`, `Some(None)` when it exists with no readable angle, and
+/// `None` when there is no `a:gradFill` at all **or** it has a real stop
+/// list of its own (in which case [`resolve_shape_gradient_fill`] has
+/// already fully resolved it and this override never applies).
+///
+/// **Why the `a:gsLst`-presence test and not "fewer than two stops"**:
+/// `parse_gs_lst` also returns `None` for a *malformed* one-stop list,
+/// and treating that as "inherit the theme's stops" would silently
+/// fabricate colors the document never authored. Only a genuinely absent
+/// stop list means "defer to the style matrix".
+fn shape_grad_fill_axis_only(sp_pr_bag: &UnknownBag) -> Option<Option<i64>> {
+    let grad_bytes = sp_pr_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"gradFill".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    let text = std::str::from_utf8(grad_bytes).ok()?;
+    if find_tag_start(text, "gsLst").is_some() {
+        return None;
+    }
+    let lin_start = find_tag_start(text, "lin")?;
+    Some(extract_own_attr(text, lin_start, "ang").and_then(|s| s.parse().ok()))
+}
+
 /// Fully resolve a shape's gradient fill: its own direct `p:spPr/
 /// a:gradFill` first ([`resolve_shape_gradient_fill`], direct properties
 /// always win), falling back to `p:style/a:fillRef` when the referenced
@@ -3859,7 +3898,12 @@ pub fn resolve_shape_gradient_fill_full(
     if let Some(g) = resolve_shape_gradient_fill(sp_pr_bag, clr_map, scheme) {
         return Some(g);
     }
-    if shape_has_any_direct_fill(sp_pr_bag) {
+    // A **stop-less** direct `a:gradFill` is the one direct-fill shape
+    // that does *not* fully determine the fill on its own: it is
+    // PowerPoint's own "keep the themed gradient, change only its
+    // direction" authoring form (see [`shape_grad_fill_axis_only`]).
+    let axis_only = shape_grad_fill_axis_only(sp_pr_bag);
+    if axis_only.is_none() && shape_has_any_direct_fill(sp_pr_bag) {
         // See shape_has_any_direct_fill's own doc comment: a direct
         // a:solidFill/a:blipFill/a:pattFill/a:noFill still fully
         // determines this shape's fill -- p:style/a:fillRef must not be
@@ -3867,7 +3911,15 @@ pub fn resolve_shape_gradient_fill_full(
         return None;
     }
     let style_ref = shape_style_fill_ref(shape_bag)?;
-    let (raw_stops, angle_60000ths) = grad_style_entry_stops_and_angle(theme_tree, style_ref.idx)?;
+    let (raw_stops, style_angle_60000ths) =
+        grad_style_entry_stops_and_angle(theme_tree, style_ref.idx)?;
+    // The shape's own axis wins when it authored one; the style entry's
+    // own `a:lin@ang` is the fallback (and the only source at all for the
+    // ordinary no-direct-`a:gradFill` case, where `axis_only` is `None`).
+    let angle_60000ths = match axis_only {
+        Some(Some(shape_angle)) => shape_angle,
+        Some(None) | None => style_angle_60000ths,
+    };
     let mut stops: Vec<ResolvedGradientStop> = raw_stops
         .iter()
         .map(|s| {

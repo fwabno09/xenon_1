@@ -639,6 +639,35 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
 /// richest `..._line_ends_and_shadows` entry points below (extended in
 /// place, same posture as `soft_edges` just above) pass a real list.
 #[allow(clippy::too_many_arguments)]
+/// A painted quad's own **pre-rotation** width/height, recovered as the
+/// lengths of its top and left edges — `quad.corners` is always
+/// `[top-left, top-right, bottom-right, bottom-left]` *of the shape's own
+/// local box*, so `|tr - tl|` and `|bl - tl|` are that box's width and
+/// height with every ancestor group's (possibly non-uniform) scale and
+/// the render `scale_fx` folded in, and with rotation/flips folded out
+/// (neither changes an edge length).
+///
+/// Returned in 1/256-px units so a small shape keeps sub-pixel precision
+/// through the `i64` signature `PathKind::arrow_points` and its siblings
+/// use; those functions read only the *ratio* of the two, so the unit is
+/// arbitrary as long as both share it. `None` for a degenerate
+/// (zero-area or non-finite) quad, so callers can fall back to
+/// `ResolvedShape::local_ext` rather than divide by zero.
+fn quad_edge_extent(quad: &QuadPath) -> Option<(i64, i64)> {
+    let [(tlx, tly), (trx, try_), _, (blx, bly)] = quad.corners;
+    let w = ((trx - tlx).powi(2) + (try_ - tly).powi(2)).sqrt();
+    let h = ((blx - tlx).powi(2) + (bly - tly).powi(2)).sqrt();
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let (w, h) = ((w * 256.0).round() as i64, (h * 256.0).round() as i64);
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    Some((w, h))
+}
+
 fn paint_scene(
     resolved: &ResolvedScene,
     fills: &[(ObjectId, Rgba8)],
@@ -1089,7 +1118,29 @@ fn paint_scene(
                 // point list, painting nothing, same "degrade, don't
                 // panic" posture the polygon arm's own empty-slice
                 // fallback above already has.
-                let (w, h) = src.local_ext;
+                //
+                // **`quad`'s own edge lengths, not `src.local_ext`**
+                // (confirmed bug, `Test_Examples/pptx/poi_63200.pptx`
+                // slide 1's "Right Arrow 6"): these two presets are the
+                // aspect-ratio-dependent ones — `arrow_points`' own `k =
+                // ss/w` term is built on `ss = min(w, h)`, which is *not*
+                // preserved by a non-uniform scale. That shape sits in a
+                // `p:grpSp` whose `chExt -> ext` remap scales x by 14.86
+                // and y by 10.17, so its authored `local_ext`
+                // (353445x243949 EMU, `ss/w` = 0.690) and its real
+                // on-slide box (551x260 px, `ss/w` = 0.472) disagree
+                // about where the arrowhead starts — 1077px vs 1137px,
+                // and PowerPoint's own export puts it at 1137. Real
+                // PowerPoint folds each ancestor group's remap into the
+                // child's effective box *before* evaluating the preset's
+                // guide formulas; `quad`'s own edge lengths are exactly
+                // that effective box. Rotation and flips are folded into
+                // `quad` too but change neither edge length, so this
+                // keeps the property `local_ext` was originally chosen
+                // for, and for an ungrouped shape (a uniform `scale_fx`)
+                // the two agree exactly — `arrow_points` reads only the
+                // *ratio* `w`/`h`, as its own doc comment states.
+                let (w, h) = quad_edge_extent(&quad).unwrap_or(src.local_ext);
                 let points = kind.arrow_points(w, h).unwrap_or([(0.0, 0.0); 7]);
                 if let Some(image) = &image {
                     // The arrow outline inscribed in `quad`, not the full
@@ -6018,6 +6069,7 @@ mod tests {
                 &[],
                 SCALE_FX_ONE,
                 Rgba8::WHITE,
+                None,
                 &[],
                 &[],
                 &[],
@@ -6168,6 +6220,7 @@ mod tests {
                     &[],
                     SCALE_FX_ONE,
                     Rgba8::WHITE,
+                    None,
                     &[],
                     &[],
                     &[],
@@ -6280,6 +6333,7 @@ mod tests {
                     &[],
                     SCALE_FX_ONE,
                     Rgba8::WHITE,
+                    None,
                     &[],
                     &[],
                     &[],
@@ -6392,6 +6446,7 @@ mod tests {
                 &[],
                 SCALE_FX_ONE,
                 Rgba8::WHITE,
+                None,
                 &[],
                 &[],
                 &[],
@@ -6465,6 +6520,7 @@ mod tests {
                 &[],
                 SCALE_FX_ONE,
                 Rgba8::WHITE,
+                None,
                 &[],
                 &[],
                 &[],
