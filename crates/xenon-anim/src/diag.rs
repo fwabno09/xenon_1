@@ -59,6 +59,25 @@ pub enum Diagnostic {
         /// The raw authored text, verbatim.
         raw: String,
     },
+    /// AC-REQ-11's third clause: a clock value authored as a percentage
+    /// (e.g. `"50%"`) whose immediate parent has no concretely resolved
+    /// duration to resolve the percentage against — the parent's own
+    /// `dur` was never authored, resolved to `"indefinite"`, or is itself
+    /// raw-preserved (unparseable or an unresolved percentage in turn).
+    /// Spec text, verbatim: "percentage-of-parent times resolve against
+    /// the parent's normalized duration where defined, **else compile
+    /// opaque**" — this slice's answer to "compile opaque" for a clock
+    /// value is [`crate::time::ClockValue::Raw`] (kept verbatim, never
+    /// guessed), with this diagnostic pushed alongside it. Distinct from
+    /// [`Diagnostic::UnparseableClockValue`]: the percentage syntax itself
+    /// parsed just fine here — it is the *resolution* that has nothing
+    /// concrete to resolve against.
+    UnresolvedPercentageClockValue {
+        /// Which attribute (e.g. `"p:cTn@dur"`).
+        context: String,
+        /// The raw authored percentage text, verbatim (e.g. `"50%"`).
+        raw: String,
+    },
     /// The extracted `p:timing` bytes themselves failed the SEC-REQ-2
     /// guard or quick-xml's own well-formedness check — includes the
     /// SEC-REQ-7 256-deep nesting ceiling case. See

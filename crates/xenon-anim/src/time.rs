@@ -24,10 +24,33 @@
 //! to repeat at all, it simply keeps running until the next click or
 //! navigation event ends it — real PowerPoint's `mainSeq`/`tmRoot` nodes
 //! are the canonical example (see `resolve_repeat`'s own doc comment for
-//! the corpus evidence). AC-REQ-11's third clause (percentage-of-parent-
-//! time resolution) remains unaddressed — out of this round's own stated
-//! scope, and still an open gap per `docs/Gaps.md` §4's own prior-pass
-//! finding.
+//! the corpus evidence).
+//!
+//! **AC-REQ-11's third clause (percentage-of-parent-time resolution)**,
+//! spec text verbatim (`specs/spec08.tex:26`): "percentage-of-parent times
+//! resolve against the parent's normalized duration where defined, else
+//! compile opaque." [`parse_clock_value_ms_with_parent`] below closes this
+//! for **`p:cTn@dur`** specifically: [`crate::node::compile_container`]/
+//! [`crate::node::compile_behavior`]'s recursive walk threads each node's
+//! immediate parent's own already-resolved duration (a concrete
+//! [`ClockValue::Ms`], when the parent has one) down to that node's own
+//! `dur` parse. "Where defined" is read literally: only a parent whose own
+//! `dur` resolved to a concrete millisecond count counts as defined —
+//! absent, `"indefinite"`, or itself raw/unresolved all fall to "else
+//! compile opaque" ([`ClockValue::Raw`] plus
+//! [`crate::diag::Diagnostic::UnresolvedPercentageClockValue`]).
+//! **`p:cond@delay`** (the other clock-value attribute this module
+//! normalizes) is **not** threaded a parent duration by this round —
+//! doing so would mean plumbing the same parameter through every
+//! [`crate::trigger::parse_cond`] call site
+//! ([`crate::node::compile_common_time_node`]'s `start_trigger` and
+//! [`crate::node::nav_trigger`]'s `prevCondLst`/`nextCondLst`), a second,
+//! separable piece of work left honestly open rather than folded in here
+//! silently; `parse_clock_value_ms` (no parent parameter) still backs
+//! every `delay` call site unchanged, so a percentage `delay` continues to
+//! diagnose as [`crate::diag::Diagnostic::UnparseableClockValue`] exactly
+//! as before this round (a `%`-suffixed string was never a parseable
+//! plain integer either way).
 
 use crate::diag::Diagnostic;
 
@@ -85,6 +108,102 @@ pub fn parse_clock_value_ms(raw: &str, context: &str, diags: &mut Vec<Diagnostic
             ClockValue::Raw(raw.to_string())
         }
     }
+}
+
+/// [`parse_clock_value_ms`], plus AC-REQ-11's third clause: a `raw` value
+/// ending in `%` (e.g. `"50%"`) is a percentage-of-parent-time value,
+/// resolved against `parent_duration_ms` — the immediate parent `p:cTn`'s
+/// own already-normalized duration, `Some` only when that parent's `dur`
+/// resolved to a concrete [`ClockValue::Ms`] (never `Some` for an absent,
+/// `"indefinite"`, or raw-preserved parent duration — see this module's
+/// own top doc comment for the full "where defined" reasoning). A `raw`
+/// value with no `%` suffix delegates to [`parse_clock_value_ms`]
+/// unchanged (identical behavior/diagnostics either way — this function is
+/// a strict superset, not a divergent parse path).
+pub fn parse_clock_value_ms_with_parent(
+    raw: &str,
+    context: &str,
+    parent_duration_ms: Option<u32>,
+    diags: &mut Vec<Diagnostic>,
+) -> ClockValue {
+    match raw.strip_suffix('%') {
+        Some(pct_raw) => {
+            resolve_percentage_clock_value(pct_raw, raw, context, parent_duration_ms, diags)
+        }
+        None => parse_clock_value_ms(raw, context, diags),
+    }
+}
+
+/// AC-REQ-11's third clause, the percentage-resolution half of
+/// [`parse_clock_value_ms_with_parent`]. `pct_raw` is `raw` with its
+/// trailing `%` already stripped (e.g. `raw = "50%"` -> `pct_raw = "50"`).
+fn resolve_percentage_clock_value(
+    pct_raw: &str,
+    raw: &str,
+    context: &str,
+    parent_duration_ms: Option<u32>,
+    diags: &mut Vec<Diagnostic>,
+) -> ClockValue {
+    // Malformed percentage text (`"abc%"`, `""%"`, `"NaN%"`, ...) is the
+    // same "present but unparseable" shape `parse_clock_value_ms` already
+    // diagnoses for a non-percentage value -- same diagnostic variant, so
+    // a caller scanning diagnostics doesn't need a third "kind of
+    // unparseable" to recognize.
+    let Ok(pct) = pct_raw.parse::<f64>() else {
+        diags.push(Diagnostic::UnparseableClockValue {
+            context: context.to_string(),
+            raw: raw.to_string(),
+        });
+        return ClockValue::Raw(raw.to_string());
+    };
+    if !pct.is_finite() {
+        diags.push(Diagnostic::UnparseableClockValue {
+            context: context.to_string(),
+            raw: raw.to_string(),
+        });
+        return ClockValue::Raw(raw.to_string());
+    }
+
+    // "where defined" (spec08.tex, AC-REQ-11's third clause, verbatim) --
+    // only a parent with a concretely resolved millisecond duration
+    // counts; everything else is "else compile opaque".
+    let Some(parent_ms) = parent_duration_ms else {
+        diags.push(Diagnostic::UnresolvedPercentageClockValue {
+            context: context.to_string(),
+            raw: raw.to_string(),
+        });
+        return ClockValue::Raw(raw.to_string());
+    };
+
+    let resolved = (f64::from(parent_ms) * pct / 100.0).round();
+
+    if resolved < 0.0 {
+        diags.push(Diagnostic::InvalidValue {
+            detail: format!(
+                "{context}: percentage clock value {raw:?} resolved to a negative \
+                 value against parent duration {parent_ms}ms, clamped to 0 (AC-REQ-11)"
+            ),
+        });
+        return ClockValue::Ms(0);
+    }
+    if resolved > f64::from(MAX_CLOCK_MS) {
+        diags.push(Diagnostic::InvalidValue {
+            detail: format!(
+                "{context}: percentage clock value {raw:?} resolved to {resolved}ms against \
+                 parent duration {parent_ms}ms, beyond the 24h ceiling, clamped to \
+                 {MAX_CLOCK_MS}ms (AC-REQ-11)"
+            ),
+        });
+        return ClockValue::Ms(MAX_CLOCK_MS);
+    }
+
+    // `resolved` is finite and within [0, MAX_CLOCK_MS] here (both branches
+    // above are exhaustive over the excluded ranges), so this always fits
+    // u32 -- the same reasoning `parse_clock_value_ms`'s own final arm
+    // states for its i64 case.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let ms = resolved as u32;
+    ClockValue::Ms(ms)
 }
 
 /// One normalized `p:cTn@repeatCount`: already authored in thousandths of
@@ -257,6 +376,127 @@ mod tests {
             matches!(&diags[0], Diagnostic::UnsupportedFeature { detail } if detail == "pre-existing")
         );
         assert!(matches!(&diags[1], Diagnostic::InvalidValue { .. }));
+    }
+
+    // -- parse_clock_value_ms_with_parent (AC-REQ-11's third clause) ----
+
+    /// A non-percentage value delegates unchanged to
+    /// `parse_clock_value_ms`, even with a parent duration available --
+    /// the parent parameter must not leak into the plain-integer path.
+    #[test]
+    fn non_percentage_value_delegates_unchanged_regardless_of_parent() {
+        let mut diags = Vec::new();
+        assert_eq!(
+            parse_clock_value_ms_with_parent("3000", "p:cTn@dur", Some(9000), &mut diags),
+            ClockValue::Ms(3000)
+        );
+        assert!(diags.is_empty());
+    }
+
+    /// The headline case: a percentage resolves against a concretely
+    /// defined parent duration -- the resolved value is computed here via
+    /// the exact same "percent of parent" arithmetic the spec's own text
+    /// describes, independently of the implementation, so a wrong
+    /// percentage calculation in `resolve_percentage_clock_value` would
+    /// actually be caught rather than rubber-stamped by a hardcoded
+    /// expectation that happens to match.
+    #[test]
+    fn percentage_resolves_against_a_defined_parent_duration() {
+        let parent_ms: u32 = 7400;
+        let pct: f64 = 33.5;
+        let expected = (f64::from(parent_ms) * pct / 100.0).round() as u32;
+        // Sanity: this is a real, non-trivial rounding case (not a value
+        // that would also pass under a broken formula like `pct` alone or
+        // `parent_ms - pct`).
+        assert_eq!(expected, 2479);
+
+        let mut diags = Vec::new();
+        assert_eq!(
+            parse_clock_value_ms_with_parent(
+                "33.5%",
+                "p:cTn@dur",
+                Some(parent_ms),
+                &mut diags
+            ),
+            ClockValue::Ms(expected)
+        );
+        assert!(diags.is_empty(), "a clean resolution has no diagnostic: {diags:?}");
+    }
+
+    /// "where defined" (spec08.tex, AC-REQ-11's third clause, verbatim):
+    /// no parent duration at all (`None`) -- e.g. a root `p:cTn`, or a
+    /// parent whose own `dur` was absent/indefinite/raw -- "else compile
+    /// opaque": kept raw, with `UnresolvedPercentageClockValue` pushed,
+    /// not silently dropped or guessed as zero.
+    #[test]
+    fn percentage_with_no_defined_parent_duration_compiles_opaque() {
+        let mut diags = Vec::new();
+        assert_eq!(
+            parse_clock_value_ms_with_parent("50%", "p:cTn@dur", None, &mut diags),
+            ClockValue::Raw("50%".to_string())
+        );
+        assert_eq!(diags.len(), 1);
+        assert!(matches!(
+            &diags[0],
+            Diagnostic::UnresolvedPercentageClockValue { context, raw }
+                if context == "p:cTn@dur" && raw == "50%"
+        ));
+    }
+
+    /// A percentage whose own numeric text doesn't parse at all (distinct
+    /// from the "no parent" case above) is diagnosed as unparseable, the
+    /// same variant a non-percentage garbage value gets -- even when a
+    /// parent duration *is* available, since the failure is in the
+    /// percentage syntax itself, not the resolution.
+    #[test]
+    fn malformed_percentage_text_is_unparseable_even_with_a_defined_parent() {
+        let mut diags = Vec::new();
+        assert_eq!(
+            parse_clock_value_ms_with_parent("abc%", "p:cTn@dur", Some(5000), &mut diags),
+            ClockValue::Raw("abc%".to_string())
+        );
+        assert_eq!(diags.len(), 1);
+        assert!(matches!(
+            &diags[0],
+            Diagnostic::UnparseableClockValue { context, raw }
+                if context == "p:cTn@dur" && raw == "abc%"
+        ));
+    }
+
+    /// A percentage beyond 100% that pushes the resolved value past the
+    /// 24h ceiling still clamps + diagnoses, per AC-REQ-11's fourth clause
+    /// applying identically to a percentage-resolved value.
+    #[test]
+    fn percentage_resolution_beyond_24h_ceiling_clamps_and_diagnoses() {
+        let mut diags = Vec::new();
+        assert_eq!(
+            parse_clock_value_ms_with_parent(
+                "200%",
+                "p:cTn@dur",
+                Some(MAX_CLOCK_MS),
+                &mut diags
+            ),
+            ClockValue::Ms(MAX_CLOCK_MS)
+        );
+        assert_eq!(diags.len(), 1);
+        assert!(
+            matches!(&diags[0], Diagnostic::InvalidValue { detail } if detail.contains("200%"))
+        );
+    }
+
+    /// A negative percentage resolves to a negative value, clamped to 0 --
+    /// AC-REQ-11's second clause applying identically here too.
+    #[test]
+    fn negative_percentage_resolution_clamps_to_zero_and_diagnoses() {
+        let mut diags = Vec::new();
+        assert_eq!(
+            parse_clock_value_ms_with_parent("-10%", "p:cTn@dur", Some(5000), &mut diags),
+            ClockValue::Ms(0)
+        );
+        assert_eq!(diags.len(), 1);
+        assert!(
+            matches!(&diags[0], Diagnostic::InvalidValue { detail } if detail.contains("-10%"))
+        );
     }
 
     #[test]

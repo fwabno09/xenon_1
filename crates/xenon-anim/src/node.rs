@@ -22,7 +22,7 @@ use crate::diag::Diagnostic;
 use crate::raw;
 use crate::target::resolve_spid;
 use crate::time::{
-    parse_clock_value_ms, parse_repeat_count, resolve_repeat, ClockValue, RepeatCount,
+    parse_clock_value_ms_with_parent, parse_repeat_count, resolve_repeat, ClockValue, RepeatCount,
 };
 use crate::trigger::{parse_cond, Trigger};
 use xenon_model::object_id::ObjectId;
@@ -57,7 +57,13 @@ pub struct CommonTimeNode {
     /// slice's scope; see [`crate::trigger::Trigger::NodeBegin`]'s own
     /// doc comment).
     pub id: Option<u32>,
-    /// `p:cTn@dur`, time-normalized (AC-REQ-11).
+    /// `p:cTn@dur`, time-normalized (AC-REQ-11) -- including its third
+    /// clause, percentage-of-parent resolution: a `dur="N%"` value is
+    /// resolved against this node's own immediate parent's already-
+    /// resolved duration when that parent duration is concretely defined,
+    /// else kept [`ClockValue::Raw`] ("compile opaque") -- see
+    /// [`compile_node`]'s own `parent_duration_ms` doc comment for exactly
+    /// how the parent value is threaded down the recursive walk.
     pub dur_ms: Option<ClockValue>,
     /// `p:cTn@repeatCount`, normalized (thousandths-of-a-repeat units) —
     /// or, when that attribute was never authored at all and `dur_ms`
@@ -333,15 +339,29 @@ pub fn compile_timing_bytes(
     let timing_root = tree.root_index();
     let tn_lst = raw::find_child(&tree, timing_root, b"tnLst")?;
     let root_child = *raw::element_children(&tree, tn_lst).first()?;
-    Some(compile_node(&tree, root_child, part_name, shapes, diags))
+    // The tree root has no parent of its own -- AC-REQ-11's third clause
+    // "where defined" is never satisfied for a root-level percentage `dur`
+    // (see `compile_node`'s own `parent_duration_ms` doc comment).
+    Some(compile_node(&tree, root_child, part_name, shapes, diags, None))
 }
 
+/// Compile one timing element. `parent_duration_ms` is this node's
+/// *immediate parent* `p:cTn`'s own already-resolved duration -- `Some`
+/// only when that parent's `dur` resolved to a concrete
+/// [`ClockValue::Ms`] (`None` for the tree root, an absent parent `dur`,
+/// `"indefinite"`, or a parent `dur` that is itself raw/unresolved) --
+/// AC-REQ-11's third clause, "percentage-of-parent times resolve against
+/// the parent's normalized duration where defined" (see
+/// [`crate::time`]'s own top doc comment for the full reasoning). Threaded
+/// down so this node's own `dur`, if authored as a percentage, has
+/// something real to resolve against.
 fn compile_node(
     tree: &RawTree,
     idx: usize,
     part_name: &str,
     shapes: &ShapeTree,
     diags: &mut Vec<Diagnostic>,
+    parent_duration_ms: Option<u32>,
 ) -> TimingNode {
     let tag = String::from_utf8_lossy(raw::tag_local_name(tree, idx)).into_owned();
     match tag.as_str() {
@@ -353,6 +373,7 @@ fn compile_node(
             part_name,
             shapes,
             diags,
+            parent_duration_ms,
         )),
         "seq" => TimingNode::Container(compile_container(
             tree,
@@ -362,6 +383,7 @@ fn compile_node(
             part_name,
             shapes,
             diags,
+            parent_duration_ms,
         )),
         "excl" => {
             diags.push(Diagnostic::UnsupportedFeature {
@@ -376,11 +398,18 @@ fn compile_node(
                 part_name,
                 shapes,
                 diags,
+                parent_duration_ms,
             ))
         }
-        t if BEHAVIOR_TAGS.contains(&t) => {
-            TimingNode::Behavior(compile_behavior(tree, idx, &tag, part_name, shapes, diags))
-        }
+        t if BEHAVIOR_TAGS.contains(&t) => TimingNode::Behavior(compile_behavior(
+            tree,
+            idx,
+            &tag,
+            part_name,
+            shapes,
+            diags,
+            parent_duration_ms,
+        )),
         _ => {
             diags.push(Diagnostic::UnsupportedFeature {
                 detail: format!("unmapped timing element p:{tag}"),
@@ -390,6 +419,11 @@ fn compile_node(
     }
 }
 
+#[allow(clippy::too_many_arguments)] // one more than the existing 7 (this
+// round's own `parent_duration_ms` -- AC-REQ-11's third clause, see
+// `compile_node`'s own doc comment); same posture this codebase already
+// takes elsewhere (e.g. `xenon-core/src/theme.rs:4271`) rather than
+// bundling into a context struct for one extra parameter.
 fn compile_container(
     tree: &RawTree,
     idx: usize,
@@ -398,17 +432,35 @@ fn compile_container(
     part_name: &str,
     shapes: &ShapeTree,
     diags: &mut Vec<Diagnostic>,
+    parent_duration_ms: Option<u32>,
 ) -> TimingContainer {
     let ctn_idx = raw::find_child(tree, idx, b"cTn");
     let ctn = ctn_idx
-        .map(|c| compile_common_time_node(tree, c, part_name, shapes, diags))
+        .map(|c| compile_common_time_node(tree, c, part_name, shapes, diags, parent_duration_ms))
         .unwrap_or_default();
+
+    // This container's own resolved duration -- passed down as *its*
+    // children's `parent_duration_ms`, so a chain of nested percentages
+    // (grandparent concrete -> parent "50%" -> child "50%") resolves each
+    // level against the previous level's own already-resolved value, not
+    // the raw grandparent value.
+    let own_duration_ms = match &ctn.dur_ms {
+        Some(ClockValue::Ms(v)) => Some(*v),
+        _ => None,
+    };
 
     let mut children = Vec::new();
     if let Some(c) = ctn_idx {
         if let Some(child_tn_lst) = raw::find_child(tree, c, b"childTnLst") {
             for child in raw::element_children(tree, child_tn_lst) {
-                children.push(compile_node(tree, child, part_name, shapes, diags));
+                children.push(compile_node(
+                    tree,
+                    child,
+                    part_name,
+                    shapes,
+                    diags,
+                    own_duration_ms,
+                ));
             }
         }
     }
@@ -452,6 +504,7 @@ fn compile_behavior(
     part_name: &str,
     shapes: &ShapeTree,
     diags: &mut Vec<Diagnostic>,
+    parent_duration_ms: Option<u32>,
 ) -> BehaviorNode {
     // `p:cBhvr` (set/anim/animEffect/animMotion/animRot/animScale/cmd) or
     // `p:cMediaNode` (audio/video) -- both wrap the identical `p:cTn` +
@@ -461,7 +514,7 @@ fn compile_behavior(
 
     let ctn = wrapper
         .and_then(|w| raw::find_child(tree, w, b"cTn"))
-        .map(|c| compile_common_time_node(tree, c, part_name, shapes, diags))
+        .map(|c| compile_common_time_node(tree, c, part_name, shapes, diags, parent_duration_ms))
         .unwrap_or_default();
 
     let target = wrapper
@@ -497,10 +550,11 @@ fn compile_common_time_node(
     part_name: &str,
     shapes: &ShapeTree,
     diags: &mut Vec<Diagnostic>,
+    parent_duration_ms: Option<u32>,
 ) -> CommonTimeNode {
     let id = raw::attr(tree, ctn_idx, b"id").and_then(|v| v.parse::<u32>().ok());
-    let dur_ms =
-        raw::attr(tree, ctn_idx, b"dur").map(|v| parse_clock_value_ms(&v, "p:cTn@dur", diags));
+    let dur_ms = raw::attr(tree, ctn_idx, b"dur")
+        .map(|v| parse_clock_value_ms_with_parent(&v, "p:cTn@dur", parent_duration_ms, diags));
     let repeat = raw::attr(tree, ctn_idx, b"repeatCount").map(|v| parse_repeat_count(&v, diags));
     // AC-REQ-11's fourth clause: "indefinite durations map to
     // repeat.until_next_click" — a real repeatCount, when authored, is
@@ -852,6 +906,231 @@ mod tests {
         };
         assert_eq!(innermost_par.ctn.id, Some(3));
         assert_eq!(innermost_par.ctn.dur_ms, Some(ClockValue::Ms(500)));
+    }
+
+    // -- AC-REQ-11's third clause: percentage-of-parent-time resolution,
+    // exercised through the full recursive walk (not just the isolated
+    // `time` module function) ------------------------------------------
+
+    /// The headline case: a child `p:cTn@dur` authored as a percentage
+    /// resolves against its immediate parent's own concretely-resolved
+    /// duration. The expected value is computed here independently, via
+    /// the same "percent of parent" formula the spec text describes,
+    /// rather than a hardcoded literal that happens to match whatever the
+    /// implementation currently does -- a wrong percentage calculation in
+    /// `resolve_percentage_clock_value` would make this assertion fail.
+    #[test]
+    fn child_dur_percentage_resolves_against_parents_concrete_duration() {
+        let parent_dur_ms: u32 = 4000;
+        let pct: f64 = 62.5;
+        let expected_child_ms = (f64::from(parent_dur_ms) * pct / 100.0).round() as u32;
+        assert_eq!(expected_child_ms, 2500, "a real, non-trivial percentage");
+
+        let timing = format!(
+            "<p:timing><p:tnLst><p:par><p:cTn id=\"1\" dur=\"{parent_dur_ms}\">\
+             <p:childTnLst>\
+               <p:seq><p:cTn id=\"2\" dur=\"{pct}%\"/></p:seq>\
+             </p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>"
+        );
+        let xml = slide_xml("", &timing);
+        let lifted = lift(&xml);
+        let mut diags = Vec::new();
+        let root = compile_timing(
+            &lifted.root_unknown,
+            PART_NAME,
+            &lifted.tree,
+            &XmlLimits::default(),
+            &mut diags,
+        )
+        .expect("compiles");
+        assert!(diags.is_empty(), "a clean resolution has no diagnostic: {diags:?}");
+
+        let TimingNode::Container(outer_par) = root else {
+            panic!("expected outer Par");
+        };
+        assert_eq!(outer_par.ctn.dur_ms, Some(ClockValue::Ms(parent_dur_ms)));
+        let TimingNode::Container(inner_seq) = &outer_par.children[0] else {
+            panic!("expected nested Seq");
+        };
+        assert_eq!(
+            inner_seq.ctn.dur_ms,
+            Some(ClockValue::Ms(expected_child_ms)),
+            "child dur=\"{pct}%\" must resolve against the parent's own \
+             {parent_dur_ms}ms, not be left unresolved or misclassified"
+        );
+    }
+
+    /// Two-level chain: a grandparent's concrete duration resolves the
+    /// parent's own percentage `dur`, and the *parent's resolved value*
+    /// (not the grandparent's raw value) is what the child's own
+    /// percentage resolves against -- proves the walk threads each node's
+    /// own freshly-resolved duration one level down, not a single
+    /// snapshot from the root.
+    #[test]
+    fn nested_percentage_durations_resolve_against_each_immediate_parent_in_turn() {
+        let grandparent_ms: u32 = 8000;
+        // parent = 25% of grandparent
+        let parent_ms = (f64::from(grandparent_ms) * 25.0 / 100.0).round() as u32;
+        // child = 50% of parent's own resolved value (NOT of grandparent)
+        let child_ms = (f64::from(parent_ms) * 50.0 / 100.0).round() as u32;
+        assert_eq!(parent_ms, 2000);
+        assert_eq!(child_ms, 1000);
+        // A wrong implementation that resolved every percentage against
+        // the grandparent instead of the immediate parent would compute
+        // child = 50% of 8000 = 4000, a different, distinguishable value.
+        assert_ne!(child_ms, 4000);
+
+        let timing = format!(
+            "<p:timing><p:tnLst><p:par><p:cTn id=\"1\" dur=\"{grandparent_ms}\">\
+             <p:childTnLst>\
+               <p:seq><p:cTn id=\"2\" dur=\"25%\">\
+                 <p:childTnLst>\
+                   <p:par><p:cTn id=\"3\" dur=\"50%\"/></p:par>\
+                 </p:childTnLst>\
+               </p:cTn></p:seq>\
+             </p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>"
+        );
+        let xml = slide_xml("", &timing);
+        let lifted = lift(&xml);
+        let mut diags = Vec::new();
+        let root = compile_timing(
+            &lifted.root_unknown,
+            PART_NAME,
+            &lifted.tree,
+            &XmlLimits::default(),
+            &mut diags,
+        )
+        .expect("compiles");
+        assert!(diags.is_empty(), "clean input: {diags:?}");
+
+        let TimingNode::Container(grandparent) = root else {
+            panic!("expected Container(Par)");
+        };
+        let TimingNode::Container(parent) = &grandparent.children[0] else {
+            panic!("expected nested Seq");
+        };
+        assert_eq!(parent.ctn.dur_ms, Some(ClockValue::Ms(parent_ms)));
+        let TimingNode::Container(child) = &parent.children[0] else {
+            panic!("expected doubly-nested Par");
+        };
+        assert_eq!(child.ctn.dur_ms, Some(ClockValue::Ms(child_ms)));
+    }
+
+    /// "where defined" (spec08.tex, AC-REQ-11's third clause, verbatim):
+    /// a root `p:cTn@dur="N%"` has no parent at all, so it "else compile
+    /// opaque[s]" -- kept raw, with `UnresolvedPercentageClockValue`
+    /// pushed, exactly per [`crate::time::parse_clock_value_ms_with_parent`]'s
+    /// own doc comment.
+    #[test]
+    fn root_level_percentage_dur_has_no_parent_and_compiles_opaque() {
+        let timing = "<p:timing><p:tnLst><p:par><p:cTn id=\"1\" dur=\"50%\"/></p:par>\
+                       </p:tnLst></p:timing>";
+        let xml = slide_xml("", timing);
+        let lifted = lift(&xml);
+        let mut diags = Vec::new();
+        let root = compile_timing(
+            &lifted.root_unknown,
+            PART_NAME,
+            &lifted.tree,
+            &XmlLimits::default(),
+            &mut diags,
+        )
+        .expect("compiles");
+        let TimingNode::Container(par) = root else {
+            panic!("expected Container(Par)");
+        };
+        assert_eq!(par.ctn.dur_ms, Some(ClockValue::Raw("50%".to_string())));
+        assert_eq!(diags.len(), 1);
+        assert!(matches!(
+            &diags[0],
+            Diagnostic::UnresolvedPercentageClockValue { context, raw }
+                if context == "p:cTn@dur" && raw == "50%"
+        ));
+    }
+
+    /// A parent whose own `dur="indefinite"` is a real, authored duration
+    /// -- but not a *concrete millisecond* one. "where defined" excludes
+    /// it: the child's percentage still compiles opaque, the same as an
+    /// entirely absent parent duration, not silently treated as some
+    /// default numeric value.
+    #[test]
+    fn child_percentage_with_an_indefinite_parent_duration_compiles_opaque() {
+        let timing = "<p:timing><p:tnLst><p:par><p:cTn id=\"1\" dur=\"indefinite\">\
+             <p:childTnLst>\
+               <p:seq><p:cTn id=\"2\" dur=\"50%\"/></p:seq>\
+             </p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>";
+        let xml = slide_xml("", timing);
+        let lifted = lift(&xml);
+        let mut diags = Vec::new();
+        let root = compile_timing(
+            &lifted.root_unknown,
+            PART_NAME,
+            &lifted.tree,
+            &XmlLimits::default(),
+            &mut diags,
+        )
+        .expect("compiles");
+        let TimingNode::Container(par) = root else {
+            panic!("expected Container(Par)");
+        };
+        assert_eq!(par.ctn.dur_ms, Some(ClockValue::Indefinite));
+        let TimingNode::Container(seq) = &par.children[0] else {
+            panic!("expected nested Seq");
+        };
+        assert_eq!(
+            seq.ctn.dur_ms,
+            Some(ClockValue::Raw("50%".to_string())),
+            "an indefinite parent duration is not a concrete Ms -- \"where \
+             defined\" is not satisfied, so this must compile opaque too"
+        );
+        assert!(diags
+            .iter()
+            .any(|d| matches!(d, Diagnostic::UnresolvedPercentageClockValue { .. })));
+    }
+
+    /// Sibling isolation: two sibling children of the same parent, one
+    /// with a concrete `dur` and one with a percentage `dur`, must each
+    /// resolve independently against the *shared parent* -- not against
+    /// each other, and the concrete sibling's own value must be
+    /// unaffected by the percentage machinery existing at all.
+    #[test]
+    fn sibling_percentage_and_concrete_durations_each_resolve_independently() {
+        let timing = "<p:timing><p:tnLst><p:par><p:cTn id=\"1\" dur=\"1000\">\
+             <p:childTnLst>\
+               <p:seq><p:cTn id=\"2\" dur=\"250\"/></p:seq>\
+               <p:seq><p:cTn id=\"3\" dur=\"25%\"/></p:seq>\
+             </p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>";
+        let xml = slide_xml("", timing);
+        let lifted = lift(&xml);
+        let mut diags = Vec::new();
+        let root = compile_timing(
+            &lifted.root_unknown,
+            PART_NAME,
+            &lifted.tree,
+            &XmlLimits::default(),
+            &mut diags,
+        )
+        .expect("compiles");
+        assert!(diags.is_empty(), "clean input: {diags:?}");
+        let TimingNode::Container(par) = root else {
+            panic!("expected Container(Par)");
+        };
+        let TimingNode::Container(first) = &par.children[0] else {
+            panic!("expected first Seq");
+        };
+        assert_eq!(
+            first.ctn.dur_ms,
+            Some(ClockValue::Ms(250)),
+            "the concrete sibling's own dur is untouched"
+        );
+        let TimingNode::Container(second) = &par.children[1] else {
+            panic!("expected second Seq");
+        };
+        assert_eq!(
+            second.ctn.dur_ms,
+            Some(ClockValue::Ms(250)),
+            "25% of the shared parent's 1000ms is 250ms"
+        );
     }
 
     #[test]

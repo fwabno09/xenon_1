@@ -414,6 +414,13 @@ fn push_diagnostic(d: &Diagnostic, out: &mut String) {
             "invalid-value",
             format!("{context}: unparseable clock value {raw:?}"),
         ),
+        Diagnostic::UnresolvedPercentageClockValue { context, raw } => (
+            "invalid-value",
+            format!(
+                "{context}: percentage clock value {raw:?} has no concretely resolved \
+                 parent duration to resolve against (AC-REQ-11)"
+            ),
+        ),
         Diagnostic::InvalidStructure { detail } => ("invalid-structure", detail.clone()),
         Diagnostic::DanglingNodeReference { evt } => (
             "unsupported-feature",
