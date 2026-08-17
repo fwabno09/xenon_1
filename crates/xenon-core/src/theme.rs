@@ -2794,6 +2794,48 @@ pub struct BgTileInfo {
     pub ty_emu: i64,
 }
 
+/// [`bg_blip_fill_tile`]'s own `a:stretch` sibling: a background
+/// `a:blipFill`'s `a:stretch/a:fillRect` inset (ECMA-376 §20.1.8.55's
+/// `a:fillRect`, `CT_RelativeRect`) -- the "backend-agnostic local type,
+/// read verbatim from the XML" shape [`BgTileInfo`]'s own doc comment
+/// already establishes the posture for; `crate::image`'s own private
+/// `to_bg_fill_rect` helper converts it field-by-field into
+/// `xenon_raster::backend::BgFillRect` at the caller boundary, same split.
+///
+/// **Not [`xenon_model::tree::SrcRect`]'s own kind of inset**: `a:srcRect`
+/// crops the *source image's own pixel bounds* before it is stretched;
+/// `a:fillRect` (this type) insets the *destination rectangle* the image
+/// is stretched into -- see `xenon_raster::backend::BgFillRect`'s own doc
+/// comment for the full distinction and [`crate::render::paint_scene`]'s
+/// own consuming branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BgFillRect {
+    /// `a:fillRect@l`, `ST_Percentage`/Pct1000 (`100_000` = 100%),
+    /// defaulting to `0` when absent, unparsable, or negative (`a:fillRect`'s
+    /// own `ST_Percentage` domain is non-negative, unlike `a:srcRect`'s
+    /// deliberately-signed decal insets -- see [`parse_fill_rect_from_span`]'s
+    /// own doc comment for the exact clamping this field goes through).
+    pub l_pct1000: i32,
+    /// `a:fillRect@t`, the same `l_pct1000` shape for the top edge.
+    pub t_pct1000: i32,
+    /// `a:fillRect@r`, the same `l_pct1000` shape for the right edge.
+    pub r_pct1000: i32,
+    /// `a:fillRect@b`, the same `l_pct1000` shape for the bottom edge.
+    pub b_pct1000: i32,
+}
+
+impl BgFillRect {
+    /// No inset -- every side `0` -- ECMA's own default when `a:fillRect`
+    /// itself (or its whole `a:stretch` parent, or the whole `a:blipFill`
+    /// fill-mode child) is absent: a plain full-canvas stretch.
+    pub const ZERO: Self = Self {
+        l_pct1000: 0,
+        t_pct1000: 0,
+        r_pct1000: 0,
+        b_pct1000: 0,
+    };
+}
+
 /// [`bg_blip_fill`]'s own `a:blipFill`, further resolved for its own
 /// `EG_FillModeProperties` choice child (`a:tile` | `a:stretch`; ECMA-376
 /// §20.1.8.55's own stated default when *neither* is present is
@@ -2860,6 +2902,95 @@ fn parse_tile_info_from_span(text: &str) -> Option<BgTileInfo> {
         tx_emu,
         ty_emu,
     })
+}
+
+/// [`bg_blip_fill`]'s own `a:blipFill`, further resolved for its own
+/// `EG_FillModeProperties` choice child's `a:stretch/a:fillRect` inset --
+/// [`bg_blip_fill_tile`]'s `a:tile` sibling, but for the *other* branch of
+/// that same choice. Unlike [`bg_blip_fill_tile`] (`None` whenever the
+/// authored child isn't `a:tile`), this always returns `Some` once a
+/// `blipFill` is present at all: `a:fillRect`'s own four attributes each
+/// have a real ECMA-specified default (`0`, no inset), so "no `a:fillRect`
+/// element", "an empty `<a:fillRect/>`", "`<a:stretch/>` with no
+/// `a:fillRect` child", and "no `a:stretch` (or `a:tile`) child at all"
+/// all correctly resolve to the identical [`BgFillRect::ZERO`] -- the
+/// pre-existing, unconditional full-canvas stretch every background
+/// image without an authored inset must keep rendering as. A caller only
+/// consults this when the *other* branch of the same choice
+/// ([`bg_blip_fill_tile`]) is `None` (`a:tile` and `a:stretch` are
+/// mutually exclusive per `EG_FillModeProperties`), so returning a
+/// meaningful `Some(ZERO)` rather than `None` for the tile case costs
+/// nothing in practice.
+///
+/// Confirmed against this run's own real motivating fixture,
+/// `Test_Examples/pptx/lo_sd_n821567.pptx` slide1: `<p:bg><p:bgPr>
+/// <a:blipFill dpi="0" rotWithShape="1"><a:blip r:embed="rId2"><a:lum/>
+/// </a:blip><a:srcRect/><a:stretch><a:fillRect t="10000" b="10000"/>
+/// </a:stretch></a:blipFill><a:effectLst/></p:bgPr></p:bg>` -- `l`/`r`
+/// genuinely absent (confirmed directly against this raw XML, not
+/// assumed), so only the vertical axis insets; `<a:srcRect/>` is a
+/// separate, empty/no-op sibling mechanism this function does not read at
+/// all (see [`BgFillRect`]'s own doc comment for why the two are not the
+/// same crop).
+#[must_use]
+pub fn bg_blip_fill_fill_rect(tree: &RawTree) -> Option<BgFillRect> {
+    let csld = find_first_by_local_name(tree, tree.root_index(), b"cSld")?;
+    let bg = find_first_by_local_name(tree, csld, b"bg")?;
+    let bg_pr = find_first_by_local_name(tree, bg, b"bgPr")?;
+    let blip_fill = direct_child_by_local_name(tree, bg_pr, b"blipFill")?;
+    let text = std::str::from_utf8(tree.bytes(tree.node(blip_fill).span)).ok()?;
+    Some(parse_fill_rect_from_span(text))
+}
+
+/// [`bg_blip_fill_fill_rect`]'s own `a:fillRect`-attribute-extraction
+/// body, shared with [`bg_style_slot_blip_fill_rect`] (the style-matrix-
+/// indirection counterpart, [`parse_tile_info_from_span`]'s own exact
+/// "one parse, two callers" shape) -- never returns `None`; a missing
+/// `<a:fillRect>` tag (or a missing attribute on one that is present)
+/// simply defaults that value to `0`, ECMA's own stated default.
+///
+/// **Clamping (REL-REQ-5: never a negative-size or panicking rect for any
+/// input, adversarial or authored)**: each of the four raw attribute
+/// values is independently clamped to `[0, 100_000]` first -- a negative
+/// percentage (syntactically legal on this attribute's own
+/// `ST_Percentage` type, but not a meaningful inset the way `a:srcRect`'s
+/// deliberately-signed decal insets are) floors to `0`, an over-100%
+/// value ceils to `100_000`. Then, independently per axis, a jointly
+/// degenerate pair -- `l + r >= 100_000` or `t + b >= 100_000`, each
+/// individually in-range but together leaving zero or negative width/
+/// height for the stretch destination rect -- resets *both* sides of
+/// *that* axis back to `0` rather than clamping one side down to fit: a
+/// "sane non-negative rect" (this run's own scope note) that falls back to
+/// "no inset on this axis" rather than fabricating an arbitrary nonzero
+/// split between `l`/`r` (or `t`/`b`) the authored XML never actually
+/// specified. The other axis, if it independently resolves fine, is left
+/// alone -- a degenerate `t`/`b` pair does not also reset `l`/`r`.
+fn parse_fill_rect_from_span(text: &str) -> BgFillRect {
+    let Some(rect_start) = find_tag_start(text, "fillRect") else {
+        return BgFillRect::ZERO;
+    };
+    let raw = |attr: &str| -> i32 {
+        extract_own_attr(text, rect_start, attr)
+            .and_then(|s| s.parse::<i32>().ok())
+            .unwrap_or(0)
+            .clamp(0, 100_000)
+    };
+    let (mut l, mut r) = (raw("l"), raw("r"));
+    if l + r >= 100_000 {
+        l = 0;
+        r = 0;
+    }
+    let (mut t, mut b) = (raw("t"), raw("b"));
+    if t + b >= 100_000 {
+        t = 0;
+        b = 0;
+    }
+    BgFillRect {
+        l_pct1000: l,
+        t_pct1000: t,
+        r_pct1000: r,
+        b_pct1000: b,
+    }
 }
 
 /// `node`'s first *direct* child (not a recursive descendant, unlike
@@ -2998,6 +3129,27 @@ pub fn bg_style_slot_blip_tile(theme_tree: &RawTree, idx: u32) -> Option<BgTileI
     }?;
     let text = std::str::from_utf8(theme_tree.bytes(theme_tree.node(node).span)).ok()?;
     parse_tile_info_from_span(text)
+}
+
+/// [`bg_style_slot_blip_tile`]'s own `a:stretch/a:fillRect` sibling --
+/// [`bg_blip_fill_fill_rect`]'s style-matrix-indirection counterpart
+/// ([`parse_fill_rect_from_span`], the exact same parse both share, same
+/// "one parse, two callers" shape [`bg_style_slot_blip_tile`] already has
+/// relative to [`bg_blip_fill_tile`]). `None` only when `idx` addresses
+/// anything other than a `blipFill` entry (no such entry to read a
+/// fill-rect inset from at all); otherwise always `Some`, same
+/// "`a:fillRect`'s own defaults make every absent-element case a
+/// meaningful zero-inset value, not a missing one" posture
+/// [`bg_blip_fill_fill_rect`]'s own doc comment already establishes.
+#[must_use]
+pub fn bg_style_slot_blip_fill_rect(theme_tree: &RawTree, idx: u32) -> Option<BgFillRect> {
+    let node = if idx > 1000 {
+        find_style_list_blip_node(theme_tree, b"bgFillStyleLst", idx - 1000)
+    } else {
+        find_style_list_blip_node(theme_tree, b"fillStyleLst", idx)
+    }?;
+    let text = std::str::from_utf8(theme_tree.bytes(theme_tree.node(node).span)).ok()?;
+    Some(parse_fill_rect_from_span(text))
 }
 
 /// Fully resolve one background-bearing level's fill color: `p:bgPr`'s
@@ -8505,6 +8657,171 @@ mod tests {
         assert_eq!(bg_blip_fill_tile(&parse_bytes(&solid_xml)), None);
     }
 
+    // ---- p:bgPr/a:blipFill/a:stretch/a:fillRect (the same background
+    // blipFill's own destination-rect inset) -------------------------------
+
+    /// `Test_Examples/pptx/lo_sd_n821567.pptx` slide1's own real, exact
+    /// `a:fillRect` -- root-caused against a real PowerPoint COM-automation
+    /// export (43% whole-slide pixel diff before this fix): only `t`/`b`
+    /// authored, `l`/`r` genuinely absent (confirmed directly against this
+    /// fixture's own raw XML, not assumed) -- horizontal must stay `0`.
+    #[test]
+    fn bg_blip_fill_fill_rect_reads_the_real_lo_sd_n821567_fixtures_own_vertical_only_inset() {
+        let xml = sld_with_bg(
+            r#"<p:bg><p:bgPr><a:blipFill dpi="0" rotWithShape="1">
+               <a:blip r:embed="rId2"><a:lum/></a:blip><a:srcRect/>
+               <a:stretch><a:fillRect t="10000" b="10000"/></a:stretch>
+               </a:blipFill><a:effectLst/></p:bgPr></p:bg>"#,
+        );
+        assert_eq!(
+            bg_blip_fill_fill_rect(&parse_bytes(&xml)),
+            Some(BgFillRect {
+                l_pct1000: 0,
+                t_pct1000: 10_000,
+                r_pct1000: 0,
+                b_pct1000: 10_000,
+            })
+        );
+    }
+
+    /// A non-default, all-four-sides authored inset -- confirms every one
+    /// of the four fields (not just the real file's own vertical-only
+    /// case above) is actually read, not hardcoded.
+    #[test]
+    fn bg_blip_fill_fill_rect_reads_all_four_sides_when_authored() {
+        let xml = sld_with_bg(
+            r#"<p:bg><p:bgPr><a:blipFill><a:blip r:embed="rId2"/>
+               <a:stretch><a:fillRect l="5000" t="10000" r="15000" b="20000"/></a:stretch>
+               </a:blipFill></p:bgPr></p:bg>"#,
+        );
+        assert_eq!(
+            bg_blip_fill_fill_rect(&parse_bytes(&xml)),
+            Some(BgFillRect {
+                l_pct1000: 5_000,
+                t_pct1000: 10_000,
+                r_pct1000: 15_000,
+                b_pct1000: 20_000,
+            })
+        );
+    }
+
+    /// `<a:fillRect/>` with no attributes of its own, `<a:stretch/>` with
+    /// no `a:fillRect` child at all, and no fill-mode child whatsoever
+    /// (ECMA's own stretch-to-fill default) all resolve identically to
+    /// [`BgFillRect::ZERO`] -- a real, meaningful "no inset" value, not
+    /// `None`, since the `blipFill` itself is genuinely present in every
+    /// case (see this function's own doc comment for why that distinction
+    /// matters).
+    #[test]
+    fn bg_blip_fill_fill_rect_defaults_to_zero_when_absent_at_any_level() {
+        let empty_fill_rect = sld_with_bg(
+            r#"<p:bg><p:bgPr><a:blipFill><a:blip r:embed="rId2"/>
+               <a:stretch><a:fillRect/></a:stretch></a:blipFill></p:bgPr></p:bg>"#,
+        );
+        assert_eq!(
+            bg_blip_fill_fill_rect(&parse_bytes(&empty_fill_rect)),
+            Some(BgFillRect::ZERO)
+        );
+        let no_fill_rect_child = sld_with_bg(
+            r#"<p:bg><p:bgPr><a:blipFill><a:blip r:embed="rId2"/>
+               <a:stretch/></a:blipFill></p:bgPr></p:bg>"#,
+        );
+        assert_eq!(
+            bg_blip_fill_fill_rect(&parse_bytes(&no_fill_rect_child)),
+            Some(BgFillRect::ZERO)
+        );
+        let tile_xml = sld_with_bg(
+            r#"<p:bg><p:bgPr><a:blipFill><a:blip r:embed="rId2"/><a:tile/></a:blipFill></p:bgPr></p:bg>"#,
+        );
+        assert_eq!(
+            bg_blip_fill_fill_rect(&parse_bytes(&tile_xml)),
+            Some(BgFillRect::ZERO),
+            "a:tile has no fillRect of its own -- still Some(ZERO), not None, since the \
+             blipFill itself is present (the paint step only ever consults this when the \
+             sibling a:tile branch is None, so this value is simply never used in that case)"
+        );
+    }
+
+    #[test]
+    fn bg_blip_fill_fill_rect_none_for_no_bg_or_solid_fill() {
+        assert_eq!(bg_blip_fill_fill_rect(&parse_bytes(&sld_with_bg(""))), None);
+        let solid_xml = sld_with_bg(
+            r#"<p:bg><p:bgPr><a:solidFill><a:srgbClr val="336699"/></a:solidFill></p:bgPr></p:bg>"#,
+        );
+        assert_eq!(bg_blip_fill_fill_rect(&parse_bytes(&solid_xml)), None);
+    }
+
+    /// A negative value floors to `0` and an out-of-range (`>100_000`)
+    /// value ceils to `100_000`, each independently -- `r`/`b` stay small
+    /// enough here that neither axis sum reaches the jointly-degenerate
+    /// `>= 100_000` threshold, isolating the plain per-attribute clamp
+    /// from the joint-pair reset the next test exercises. Note this also
+    /// implies a real structural fact worth spelling out: a lone side that
+    /// itself ceils to exactly `100_000` can *never* survive as `100_000`
+    /// once paired with any other, already-non-negative side on the same
+    /// axis (their sum is then trivially `>= 100_000`) -- so this test
+    /// deliberately keeps every raw value comfortably inside `(0,
+    /// 100_000)` after clamping, and the next test is what actually covers
+    /// the `>= 100_000` collapse.
+    #[test]
+    fn bg_blip_fill_fill_rect_clamps_negative_and_out_of_range_percentages() {
+        let xml = sld_with_bg(
+            r#"<p:bg><p:bgPr><a:blipFill><a:blip r:embed="rId2"/>
+               <a:stretch><a:fillRect l="-5000" r="30000" t="90000" b="-1"/></a:stretch>
+               </a:blipFill></p:bgPr></p:bg>"#,
+        );
+        assert_eq!(
+            bg_blip_fill_fill_rect(&parse_bytes(&xml)),
+            Some(BgFillRect {
+                l_pct1000: 0, // negative floors to 0; l+r = 30_000, not degenerate
+                t_pct1000: 90_000,
+                r_pct1000: 30_000,
+                b_pct1000: 0, // negative floors to 0; t+b = 90_000, not degenerate
+            })
+        );
+    }
+
+    /// REL-REQ-5: a jointly degenerate `l + r`/`t + b >= 100_000` pair
+    /// (each side individually a syntactically valid, in-range percentage
+    /// -- this is the ticket's own "authored, not adversarial" degenerate
+    /// case, e.g. a typo'd `l="60000" r="60000"`) must never produce a
+    /// negative- or zero-width/height destination rect -- both sides of
+    /// *that* axis reset to `0` (falling back to "no inset on this axis")
+    /// rather than fabricating an arbitrary nonzero split, per axis
+    /// independently: a degenerate horizontal pair does not also reset a
+    /// perfectly fine vertical one, and vice versa.
+    #[test]
+    fn bg_blip_fill_fill_rect_resets_a_jointly_degenerate_axis_to_zero_independently() {
+        let vertical_degenerate = sld_with_bg(
+            r#"<p:bg><p:bgPr><a:blipFill><a:blip r:embed="rId2"/>
+               <a:stretch><a:fillRect l="10000" t="70000" r="20000" b="40000"/></a:stretch>
+               </a:blipFill></p:bgPr></p:bg>"#,
+        );
+        assert_eq!(
+            bg_blip_fill_fill_rect(&parse_bytes(&vertical_degenerate)),
+            Some(BgFillRect {
+                l_pct1000: 10_000, // horizontal axis untouched (l+r = 30_000)
+                t_pct1000: 0,      // vertical axis reset: 70_000 + 40_000 >= 100_000
+                r_pct1000: 20_000,
+                b_pct1000: 0,
+            })
+        );
+        let horizontal_degenerate = sld_with_bg(
+            r#"<p:bg><p:bgPr><a:blipFill><a:blip r:embed="rId2"/>
+               <a:stretch><a:fillRect l="60000" r="60000" t="10000" b="20000"/></a:stretch>
+               </a:blipFill></p:bgPr></p:bg>"#,
+        );
+        assert_eq!(
+            bg_blip_fill_fill_rect(&parse_bytes(&horizontal_degenerate)),
+            Some(BgFillRect {
+                l_pct1000: 0, // horizontal axis reset: 60_000 + 60_000 >= 100_000
+                t_pct1000: 10_000,
+                r_pct1000: 0,
+                b_pct1000: 20_000, // vertical axis untouched
+            })
+        );
+    }
+
     // ---- p:bgRef (style-matrix background indirection, the 1000-offset
     // bgFillStyleLst convention) -----------------------------------------
 
@@ -8610,6 +8927,25 @@ mod tests {
     fn bg_style_slot_blip_tile_is_none_for_the_fixtures_own_stretch_entry() {
         let theme = RawTree::parse(BG_FILL_STYLE_THEME, &XmlLimits::default()).expect("parses");
         assert_eq!(bg_style_slot_blip_tile(&theme, 1003), None);
+    }
+
+    /// [`bg_style_slot_blip_tile`]'s own `a:fillRect` sibling: the
+    /// fixture's own slot 1003 entry authors a bare `<a:stretch/>` with no
+    /// `a:fillRect` child at all, so [`BgFillRect::ZERO`] is the correct,
+    /// fixture-accurate result -- same "`Some`, meaningfully zero, not
+    /// `None`" posture [`bg_blip_fill_fill_rect`]'s own doc comment
+    /// establishes for the direct (non-indirected) reader.
+    #[test]
+    fn bg_style_slot_blip_fill_rect_is_zero_for_the_fixtures_own_bare_stretch_entry() {
+        let theme = RawTree::parse(BG_FILL_STYLE_THEME, &XmlLimits::default()).expect("parses");
+        assert_eq!(
+            bg_style_slot_blip_fill_rect(&theme, 1003),
+            Some(BgFillRect::ZERO)
+        );
+        // idx == 0 / a non-blipFill slot: no entry to read a fill-rect
+        // inset from at all.
+        assert_eq!(bg_style_slot_blip_fill_rect(&theme, 0), None);
+        assert_eq!(bg_style_slot_blip_fill_rect(&theme, 1001), None); // solidFill, not blipFill
     }
 
     /// [`find_attrs_end`]'s own real-file-motivated regression case,

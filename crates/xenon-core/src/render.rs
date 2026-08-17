@@ -19,7 +19,7 @@ use xenon_model::package::{Package, PackageError};
 use xenon_model::tree::{AlignKind, AnchorKind, BulletKind, PctOrPts, ShapeNode, ShapeTree};
 use xenon_opc::container::OpcLimits;
 use xenon_raster::backend::{
-    BgTileInfo, FillToRect as RasterFillToRect, GlyphRunPaint,
+    BgFillRect, BgTileInfo, FillToRect as RasterFillToRect, GlyphRunPaint,
     GradientPathKind as RasterGradientPathKind, GradientStop, ImageCrop, LineEndArrows,
     LinearGradient, PathGradient, Rgba8, ShadowPaint, SoftEdgePaint, StrokeStyle,
 };
@@ -656,6 +656,28 @@ pub struct SlideSceneWithFills {
     /// see [`crate::theme::BgTileInfo`]'s own doc comment for the full
     /// disclosed scope.
     pub background_tile: Option<BgTileInfo>,
+    /// [`Self::background_image`]'s own further-resolved paint-mode
+    /// detail, `background_tile`'s own `a:stretch/a:fillRect` sibling
+    /// (mutually exclusive per `EG_FillModeProperties` — a level's
+    /// `a:blipFill` fill-mode child is either `a:tile` or `a:stretch`,
+    /// never both, so a real `background_tile: Some(_)` and a non-`ZERO`
+    /// `background_fill_rect` never both apply at once in practice, though
+    /// nothing here enforces that as an invariant) — the winning level's
+    /// own `a:fillRect` destination-rect inset
+    /// ([`crate::image::resolve_slide_background_image`]'s own doc
+    /// comment). Unlike `background_tile`, always a concrete value, not a
+    /// further `Option`: [`BgFillRect::ZERO`] (every side `0`) is itself
+    /// the meaningful "no inset, full-canvas stretch" default — the same
+    /// "concrete default, not an optional capability" posture
+    /// [`ImageCrop::NONE`] already has for the sibling `a:srcRect` crop —
+    /// so this field is simply irrelevant, not absent, whenever
+    /// [`Self::background_image`] itself is `None`.
+    /// [`render_slide_png_with_theme`]/[`render_slide_jpeg_with_theme`]
+    /// pass it through to [`xenon_raster::render::bg_fill_rect_quad`],
+    /// which shrinks the full-canvas quad the image stretches into by
+    /// this rect's own four percentages, leaving the outer margin showing
+    /// [`Self::background`]'s own solid fill underneath.
+    pub background_fill_rect: BgFillRect,
     /// `(shape id, resolved outer drop shadow)` for every shape that
     /// resolves one ([`crate::theme::resolve_slide_shadows`]: a direct
     /// `p:spPr/a:effectLst/a:outerShdw`, or the theme's
@@ -912,20 +934,21 @@ pub fn resolve_slide_scene_with_theme(
     // reuses the same already-parsed `tree`/`layout_raw`/`master_raw` and
     // `layout_name`/`master_name` part-name strings the solid-color chain
     // just above already computed, no new part lookup or lift.
-    let (background_image, background_tile) = match resolve_slide_background_image(
-        tree,
-        part_name,
-        layout_raw,
-        layout_name.as_deref(),
-        master_raw,
-        master_name.as_deref(),
-        theme_raw,
-        theme_name.as_deref(),
-        &package,
-    ) {
-        Some((bytes, tile)) => (Some(bytes), tile),
-        None => (None, None),
-    };
+    let (background_image, background_tile, background_fill_rect) =
+        match resolve_slide_background_image(
+            tree,
+            part_name,
+            layout_raw,
+            layout_name.as_deref(),
+            master_raw,
+            master_name.as_deref(),
+            theme_raw,
+            theme_name.as_deref(),
+            &package,
+        ) {
+            Some((bytes, tile, fill_rect)) => (Some(bytes), tile, fill_rect),
+            None => (None, None, BgFillRect::ZERO),
+        };
 
     // Direct a:gradFill, a p:style/a:fillRef pointing at a gradFill
     // style-list slot, or (absent both) the matching layout/master
@@ -1199,6 +1222,7 @@ pub fn resolve_slide_scene_with_theme(
         paragraph_bullets,
         background_image,
         background_tile,
+        background_fill_rect,
         shadows,
         soft_edges,
         tables,
@@ -1623,6 +1647,7 @@ pub fn render_slide_png_with_theme(
         &inputs.ole_objects,
         inputs.background_image.as_deref(),
         inputs.background_tile.as_ref(),
+        Some(&inputs.background_fill_rect),
         &inputs.line_ends,
         &inputs.shadows,
         &inputs.soft_edges,
@@ -1676,6 +1701,7 @@ pub fn render_slide_jpeg_with_theme(
         &inputs.ole_objects,
         inputs.background_image.as_deref(),
         inputs.background_tile.as_ref(),
+        Some(&inputs.background_fill_rect),
         &inputs.line_ends,
         &inputs.shadows,
         &inputs.soft_edges,
@@ -1728,6 +1754,12 @@ struct SlideRenderInputs {
     /// unchanged — `background_image`'s own further-resolved paint-mode
     /// detail, same "whole-slide concept, no per-shape `ObjectId`" shape.
     background_tile: Option<BgTileInfo>,
+    /// [`SlideSceneWithFills::background_fill_rect`], carried straight
+    /// through unchanged — `background_tile`'s own `a:stretch/a:fillRect`
+    /// sibling, same "whole-slide concept, no per-shape `ObjectId`" shape,
+    /// always a concrete [`BgFillRect`] value (see that field's own doc
+    /// comment for why it is never itself wrapped in `Option`).
+    background_fill_rect: BgFillRect,
     /// [`SlideSceneWithFills::shadows`], converted to the raster
     /// backend's own [`ShadowPaint`] (color through the same
     /// [`resolved_color_to_rgba8`] every other color field uses; the
@@ -1771,6 +1803,7 @@ fn resolve_slide_render_inputs(
         paragraph_bullets,
         background_image,
         background_tile,
+        background_fill_rect,
         shadows,
         soft_edges,
         tables,
@@ -1905,6 +1938,7 @@ fn resolve_slide_render_inputs(
         ole_objects,
         background_image,
         background_tile,
+        background_fill_rect,
         shadows,
         soft_edges,
         line_ends,

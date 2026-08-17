@@ -108,7 +108,7 @@ fn real_world_poi_pptx2svg_slide1_background_blip_fill_resolves_the_real_media_p
         .expect("lifts without an internal-invariant error")
         .expect("shape-bearing part");
 
-    let (resolved, _tile) = resolve_slide_background_image(
+    let (resolved, _tile, _fill_rect) = resolve_slide_background_image(
         slide_tree,
         part_name,
         None,
@@ -280,7 +280,7 @@ fn real_world_lo_sd_tdf123684_slide1_background_bg_ref_resolves_the_theme_bg_fil
         .xml(&xml_limits)
         .expect("valid theme xml");
 
-    let (resolved, _tile) = resolve_slide_background_image(
+    let (resolved, _tile, _fill_rect) = resolve_slide_background_image(
         slide_tree,
         slide_name,
         Some(layout_tree),
@@ -367,4 +367,156 @@ fn real_world_lo_sd_tdf123684_slide1_renders_a_non_white_background_corner_pixel
          that slideMaster1's p:bgRef-indirected background image paints as the \
          canvas's own base layer -- got {corner:?}"
     );
+}
+
+/// `Test_Examples/pptx/lo_sd_n821567.pptx` slide1's own `a:stretch/
+/// a:fillRect` destination-rect inset -- root-caused by rendering this
+/// exact slide through both this engine's own CLI and a real PowerPoint
+/// COM-automation export and diffing the pixels (a 43% whole-slide pixel
+/// diff before this fix): the slide's own `p:spTree` is entirely empty
+/// (no shapes at all), so its whole visible content *is* this one
+/// background image. Its own raw XML (confirmed by direct inspection,
+/// not assumed): `<p:bg><p:bgPr><a:blipFill dpi="0" rotWithShape="1">
+/// <a:blip r:embed="rId2"><a:lum/></a:blip><a:srcRect/><a:stretch>
+/// <a:fillRect t="10000" b="10000"/></a:stretch></a:blipFill>
+/// <a:effectLst/></p:bgPr></p:bg>` -- `l`/`r` genuinely absent (default
+/// `0`), only `t`/`b` authored (10% each). Real PowerPoint insets the
+/// image 10% from the slide's own top and bottom edges, leaving the
+/// slide's own solid background color (slideMaster1's `p:bgRef idx="1001"`
+/// -> `a:schemeClr val="bg1"` -> `p:clrMap bg1="lt1"` -> theme1's own
+/// `a:lt1` -> `a:sysClr val="window" lastClr="FFFFFF"`, i.e. plain white)
+/// showing through both margins -- this engine, pre-fix, ignored
+/// `a:fillRect` entirely and stretched the image edge-to-edge over the
+/// full canvas, painting image content in what should be blank margins.
+mod lo_sd_n821567_fill_rect_inset {
+    use super::{decode_png, test_examples_pptx_or_skip};
+    use xenon_core::image::resolve_slide_background_image;
+    use xenon_core::render::render_slide_png_with_theme;
+    use xenon_layout::math::SCALE_FX_ONE;
+    use xenon_model::lift::lift_part;
+    use xenon_model::package::Package;
+    use xenon_opc::container::OpcLimits;
+    use xenon_raster::backend::BgFillRect;
+    use xenon_xml::guard::XmlLimits;
+
+    /// The resolver-level check: [`resolve_slide_background_image`]'s own
+    /// third tuple element must carry the real, authored `10000`/`10000`
+    /// vertical inset, with `l`/`r` both defaulting to `0` -- confirming
+    /// the new reader actually reaches this real fixture's own XML, not
+    /// just a synthetic unit-test fixture.
+    #[test]
+    fn resolver_reads_the_real_fixtures_own_vertical_only_fill_rect_inset() {
+        let Some(pptx_bytes) = test_examples_pptx_or_skip("lo_sd_n821567.pptx") else {
+            return;
+        };
+        let opc_limits = OpcLimits::default();
+        let xml_limits = XmlLimits::default();
+        let package =
+            Package::open(&pptx_bytes, &opc_limits, &xml_limits).expect("package opens");
+        let part_name = "/ppt/slides/slide1.xml";
+        let part = package.part(part_name).expect("slide1 part exists");
+        let slide_tree = part.xml(&xml_limits).expect("valid slide xml");
+        let mut diags = Vec::new();
+        lift_part(slide_tree, part_name, &mut diags)
+            .expect("lifts without an internal-invariant error")
+            .expect("shape-bearing part");
+
+        let (_bytes, tile, fill_rect) = resolve_slide_background_image(
+            slide_tree,
+            part_name,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &package,
+        )
+        .expect("the slide's own direct p:bg/p:bgPr/a:blipFill must resolve");
+
+        assert_eq!(
+            tile, None,
+            "this fixture authors a:stretch, not a:tile -- background_tile must stay None"
+        );
+        assert_eq!(
+            fill_rect,
+            BgFillRect {
+                l_pct1000: 0,
+                t_pct1000: 10_000,
+                r_pct1000: 0,
+                b_pct1000: 10_000,
+            },
+            "a:fillRect t=\"10000\" b=\"10000\" with l/r genuinely absent from this \
+             fixture's own raw XML"
+        );
+    }
+
+    /// The full end-to-end raster check: rendering this real slide through
+    /// [`render_slide_png_with_theme`] must show the background image
+    /// inset from the top and bottom -- blank (solid white) margins above
+    /// and below a middle band of real image content, matching real
+    /// PowerPoint's own rendering of this fixture and no longer the
+    /// pre-fix edge-to-edge full-canvas stretch.
+    ///
+    /// This slide is `9144000 x 6858000` EMU (4:3, `sldSz type="screen4x3"`)
+    /// -> `960 x 720` device px at scale 1.0, so the authored 10% vertical
+    /// inset is an exact, round `72` device px on each edge (`720 * 0.10`)
+    /// -- no rounding ambiguity at the sample points chosen below.
+    #[test]
+    fn renders_the_real_slide_with_blank_top_and_bottom_margins_and_image_in_the_middle_band() {
+        let Some(pptx_bytes) = test_examples_pptx_or_skip("lo_sd_n821567.pptx") else {
+            return;
+        };
+        let png_bytes =
+            render_slide_png_with_theme(&pptx_bytes, "/ppt/slides/slide1.xml", SCALE_FX_ONE)
+                .expect("renders");
+        let (width, height, pixels) = decode_png(&png_bytes);
+        assert_eq!(
+            (width, height),
+            (960, 720),
+            "4:3 slide at scale 1.0 per its own sldSz (9144000 x 6858000 EMU)"
+        );
+
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * width + x) * 4) as usize;
+            [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+        };
+
+        // Top margin: y in [0, 72) device px is outside the inset image
+        // rect entirely (10% of 720 = 72). No shape exists on this
+        // fixture's own (empty) spTree to paint anything else here, so
+        // this pixel can only be the slide's own solid background color
+        // -- plain white on this fixture (slideMaster1's own bgRef ->
+        // bg1 -> lt1 -> window -> FFFFFF, see this module's own doc
+        // comment) -- once the fillRect inset is honored.
+        assert_eq!(
+            px(480, 10),
+            [255, 255, 255, 255],
+            "top margin (y=10, inside the authored 10% top inset) must be the slide's \
+             own plain white solid background, not the background image stretched \
+             edge-to-edge over it"
+        );
+
+        // Bottom margin: y in [648, 720) is the mirror case on the other
+        // edge (720 - 72 = 648).
+        assert_eq!(
+            px(480, 710),
+            [255, 255, 255, 255],
+            "bottom margin (y=710, inside the authored 10% bottom inset) must likewise \
+             be plain white, not image content"
+        );
+
+        // Inset band: y=360 (the canvas's own vertical center) sits well
+        // inside [72, 648), the region the image *should* still stretch
+        // into -- must still be real image content (i.e. not the solid
+        // white background color), proving this fix insets the image
+        // rather than simply hiding it.
+        assert_ne!(
+            px(480, 360),
+            [255, 255, 255, 255],
+            "the inset band (y=360, inside the surviving 80% middle strip) must still \
+             show the background image's own content, not blank white -- the fillRect \
+             inset must shrink the image's destination rect, not delete the image"
+        );
+    }
 }

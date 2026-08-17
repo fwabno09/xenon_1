@@ -28,12 +28,13 @@
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
 use xenon_model::tree::{Picture, Shape, ShapeNode, ShapeTree, SrcRect};
-use xenon_raster::backend::{BgTileInfo as RasterBgTileInfo, ImageCrop};
+use xenon_raster::backend::{BgFillRect as RasterBgFillRect, BgTileInfo as RasterBgTileInfo, ImageCrop};
 use xenon_xml::rawtree::RawTree;
 
 use crate::theme::{
-    bg_blip_fill, bg_blip_fill_tile, bg_style_ref, bg_style_slot_blip_embed,
-    bg_style_slot_blip_tile, shape_blip_fill_grayscl, shape_blip_fill_rid, BgTileInfo,
+    bg_blip_fill, bg_blip_fill_fill_rect, bg_blip_fill_tile, bg_style_ref, bg_style_slot_blip_embed,
+    bg_style_slot_blip_fill_rect, bg_style_slot_blip_tile, shape_blip_fill_grayscl,
+    shape_blip_fill_rid, BgFillRect, BgTileInfo,
 };
 
 /// [`SrcRect`] (`xenon-model`'s own mined `p:blipFill/a:srcRect`) plus a
@@ -68,6 +69,22 @@ fn to_bg_tile_info(info: BgTileInfo) -> RasterBgTileInfo {
         sy_pct1000: info.sy_pct1000,
         tx_emu: info.tx_emu,
         ty_emu: info.ty_emu,
+    }
+}
+
+/// [`to_bg_tile_info`]'s own sibling for the background `a:stretch/
+/// a:fillRect` case: [`crate::theme::BgFillRect`] (this crate's own "read
+/// verbatim from the XML" shape) -> [`xenon_raster::backend::BgFillRect`]
+/// (the raster crate's own identically-shaped, identically-named paint-
+/// parameter copy) — a plain field-by-field copy, both types already
+/// agreeing on units (Pct1000 for every field), nothing to convert, only
+/// the crate boundary to cross.
+fn to_bg_fill_rect(info: BgFillRect) -> RasterBgFillRect {
+    RasterBgFillRect {
+        l_pct1000: info.l_pct1000,
+        t_pct1000: info.t_pct1000,
+        r_pct1000: info.r_pct1000,
+        b_pct1000: info.b_pct1000,
     }
 }
 
@@ -275,6 +292,34 @@ fn resolve_embed_bytes(package: &Package, part_name: &str, rid: &str) -> Option<
 /// [`crate::theme::bg_style_slot_blip_embed`]'s own doc comment states.
 /// A real, disclosed improvement over the prior fully-blank background,
 /// not a complete fix of this fixture's exact appearance.
+///
+/// **`a:stretch/a:fillRect` inset, this run**: the returned triple's own
+/// third element ([`RasterBgFillRect`]) is the winning level's own
+/// `a:fillRect` destination-rect inset (`crate::theme::
+/// bg_blip_fill_fill_rect`/`bg_style_slot_blip_fill_rect`, whichever branch
+/// above actually resolved the bytes — same "never mixed across levels"
+/// posture `tile` already has), defaulting to [`RasterBgFillRect::ZERO`]
+/// (a plain full-canvas stretch, this function's entire pre-existing
+/// behavior) whenever that level's own reader itself returns `None` — see
+/// `bg_blip_fill_fill_rect`'s own doc comment for why the two readers this
+/// run adds return a meaningful `Some(ZERO)` in every real case, so this
+/// `unwrap_or` fallback is in practice unreachable except as a defensive
+/// default. Unlike `tile`, this is **not** wrapped in a further `Option`:
+/// a fill-rect inset always has a well-defined value (ECMA's own default,
+/// zero on every side), the same "concrete default, not an optional
+/// capability" posture [`ImageCrop::NONE`] already establishes for the
+/// sibling `a:srcRect` crop, rather than [`Option<RasterBgTileInfo>`]'s
+/// own "genuinely absent unless specifically tiled" shape. Root-caused
+/// against `Test_Examples/pptx/lo_sd_n821567.pptx` slide1 (a real
+/// PowerPoint 16.0 COM-automation export diff, 43% whole-slide pixel
+/// difference before this fix): its own `p:spTree` is entirely empty, so
+/// the slide's whole visible content *is* this `p:bg/p:bgPr/a:blipFill`
+/// with `<a:stretch><a:fillRect t="10000" b="10000"/></a:stretch>` —
+/// real PowerPoint insets the image 10% from the top and bottom (leaving
+/// the slide's own solid background color, plain white on this fixture,
+/// showing through both margins), where this engine previously ignored
+/// `a:fillRect` entirely and stretched the image edge-to-edge over the
+/// whole canvas.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_slide_background_image(
@@ -287,7 +332,7 @@ pub fn resolve_slide_background_image(
     theme_tree: Option<&RawTree>,
     theme_part_name: Option<&str>,
     package: &Package,
-) -> Option<(Vec<u8>, Option<RasterBgTileInfo>)> {
+) -> Option<(Vec<u8>, Option<RasterBgTileInfo>, RasterBgFillRect)> {
     let levels: [(Option<&RawTree>, Option<&str>); 3] = [
         (Some(slide_tree), Some(slide_part_name)),
         (layout_tree, layout_part_name),
@@ -304,11 +349,14 @@ pub fn resolve_slide_background_image(
             if let Some(rid) = bg_blip_fill(t) {
                 let bytes = resolve_embed_bytes(package, part_name?, &rid)?;
                 // Same tree/level `bytes` itself just resolved from — a
-                // level's own tile info is only ever meaningful paired
-                // with that same level's own image, never mixed across
-                // levels.
+                // level's own tile info/fill-rect inset is only ever
+                // meaningful paired with that same level's own image,
+                // never mixed across levels.
                 let tile = bg_blip_fill_tile(t).map(to_bg_tile_info);
-                return Some((bytes, tile));
+                let fill_rect = bg_blip_fill_fill_rect(t)
+                    .map(to_bg_fill_rect)
+                    .unwrap_or(RasterBgFillRect::ZERO);
+                return Some((bytes, tile, fill_rect));
             }
             // `bg_blip_fill` found nothing at this level — either this
             // level's own `p:bg` is absent, or (`EG_BackgroundProperties`
@@ -322,7 +370,10 @@ pub fn resolve_slide_background_image(
             let rid = bg_style_slot_blip_embed(theme_t, style_ref.idx)?;
             let bytes = resolve_embed_bytes(package, theme_name, &rid)?;
             let tile = bg_style_slot_blip_tile(theme_t, style_ref.idx).map(to_bg_tile_info);
-            Some((bytes, tile))
+            let fill_rect = bg_style_slot_blip_fill_rect(theme_t, style_ref.idx)
+                .map(to_bg_fill_rect)
+                .unwrap_or(RasterBgFillRect::ZERO);
+            Some((bytes, tile, fill_rect))
         })();
         if resolved.is_some() {
             return resolved;

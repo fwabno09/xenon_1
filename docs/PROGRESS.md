@@ -4,6 +4,149 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-twenty-eighth run** (branch `fidelity7/fillrect-inset`, isolated
+  worktree): implements ECMA-376 §20.1.8.55's `a:stretch/a:fillRect`
+  destination-rect inset for slide background picture fills
+  (`p:bg/p:bgPr/a:blipFill`) -- a real bug on `Test_Examples/pptx/
+  lo_sd_n821567.pptx` slide1, root-caused by rendering this engine's own
+  CLI output against a real PowerPoint 16.0 COM-automation export and
+  diffing pixels.
+  **Confirmed bug, against the real fixture's own raw XML, not assumed**:
+  slide1's own `p:spTree` is entirely empty (no shapes at all) -- its
+  whole visible content is one background image, authored `<p:bg>
+  <p:bgPr><a:blipFill dpi="0" rotWithShape="1"><a:blip r:embed="rId2">
+  <a:lum/></a:blip><a:srcRect/><a:stretch><a:fillRect t="10000"
+  b="10000"/></a:stretch></a:blipFill><a:effectLst/></p:bgPr></p:bg>`.
+  `l`/`r` genuinely absent (confirmed directly against this XML, not
+  assumed) -- only a 10% vertical inset on each edge. Real PowerPoint
+  insets the image 10% from the top and bottom, leaving the slide's own
+  solid background color (slideMaster1's `p:bgRef idx="1001"` ->
+  `a:schemeClr val="bg1"` -> `p:clrMap bg1="lt1"` -> theme1's own `a:lt1`
+  `a:sysClr val="window" lastClr="FFFFFF"`, i.e. plain white) showing
+  through both margins.
+  **Root cause traced in code, not assumed**: `crates/xenon-raster/src/
+  render.rs`'s `paint_scene` (the background-image branch) painted the
+  decoded image onto an unconditional full-canvas `QuadPath` --
+  `a:fillRect`'s own `l`/`t`/`r`/`b` attributes were never read anywhere
+  in this codebase at all before this run (confirmed: neither
+  `xenon-core`'s `theme.rs`/`image.rs` nor `xenon-raster`'s `backend.rs`/
+  `render.rs` had any `fillRect`-reading code; the element's own name
+  appeared only in doc-comment cross-references to `a:srcRect`, a
+  completely different, already-implemented *source*-crop mechanism this
+  run does not touch).
+  **Fix, threaded end to end, mirroring the existing `a:tile`
+  (`BgTileInfo`) plumbing**:
+  - `crates/xenon-core/src/theme.rs` gains `BgFillRect` (the "read
+    verbatim from XML" local type) + `bg_blip_fill_fill_rect`/
+    `bg_style_slot_blip_fill_rect` (the direct-`p:bgPr`/style-matrix-
+    indirected pair, mirroring `bg_blip_fill_tile`/
+    `bg_style_slot_blip_tile`), sharing one `parse_fill_rect_from_span`
+    helper. Each of the four attributes defaults to `0` independently
+    (ECMA's own default); REL-REQ-5 clamping: negative floors to `0`,
+    over-100% ceils to `100_000`, and a jointly degenerate `l+r`/
+    `t+b >= 100_000` pair resets *that axis* back to `0`/`0` (never a
+    negative-size or panicking rect), each axis independent of the
+    other.
+  - `crates/xenon-core/src/image.rs`: `resolve_slide_background_image`
+    now returns a 3-tuple `(bytes, tile, fill_rect)` instead of 2 -- the
+    fill-rect inset resolves from the *same winning level* the image
+    bytes themselves resolved from (never mixed across slide/layout/
+    master/theme-indirected levels, same posture `tile` already had).
+  - `crates/xenon-raster/src/backend.rs` gains the raster crate's own
+    `BgFillRect` copy (+ `ZERO` constant) -- documented as a
+    *destination*-rect inset, explicitly distinguished from `ImageCrop`'s
+    *source*-rect crop at every layer's own doc comment, since the two
+    are easy to conflate.
+  - `crates/xenon-raster/src/render.rs` gains `bg_fill_rect_quad` (shrinks
+    the full-canvas quad by the fill-rect's own percentages, defensively
+    re-clamped so `x1`/`y1` never fall below `x0`/`y0` even for a
+    hand-built `BgFillRect`) and threads `background_fill_rect:
+    Option<&BgFillRect>` through `paint_scene` and its four
+    background-image-capable public wrappers, defaulting to `None`/
+    `BgFillRect::ZERO` (today's pre-existing full-canvas stretch)
+    everywhere else -- same "new parameter lives one layer down, existing
+    callers pass the identity default" posture `background_tile`/
+    `ole_placeholders`/`shadows` already established. All 12 internal
+    `paint_scene` call sites (8 in this file, 3 in `xenon-core`'s
+    `render_e2e.rs`, plus the 2 production entry points) updated.
+  - `crates/xenon-core/src/render.rs`: `SlideSceneWithFills`/
+    `SlideRenderInputs` both gain a `background_fill_rect: BgFillRect`
+    field (concrete, not `Option` -- `BgFillRect::ZERO` is itself the
+    meaningful "no inset" default, same posture `ImageCrop::NONE` already
+    has), threaded through `render_slide_png_with_theme`/
+    `render_slide_jpeg_with_theme`.
+  **Scope discipline, per this run's own ticket**: shape-fill (`p:sp`/
+  `p:pic` `a:blipFill`) `a:fillRect` insets were not touched -- the fix
+  lives entirely in the background-image resolver/paint path
+  (`resolve_slide_background_image`, `paint_scene`'s background branch),
+  which shares no code with `to_image_crop`/`ImagePaint::crop`'s own
+  shape-fill path; extending shape fills would be new, unrequested scope.
+  `a:srcRect` (the sibling source-crop mechanism -- this fixture's own
+  `<a:srcRect/>` is empty/no-op, confirmed) was left untouched.
+  **Verified**: new unit tests in `theme.rs`
+  (`bg_blip_fill_fill_rect_reads_the_real_lo_sd_n821567_fixtures_own_
+  vertical_only_inset` transcribing the real fixture's exact XML, plus
+  `..._reads_all_four_sides_when_authored`, `..._defaults_to_zero_when_
+  absent_at_any_level`, `..._none_for_no_bg_or_solid_fill`, `..._clamps_
+  negative_and_out_of_range_percentages`, `..._resets_a_jointly_
+  degenerate_axis_to_zero_independently`, `bg_style_slot_blip_fill_rect_
+  is_zero_for_the_fixtures_own_bare_stretch_entry`) and a new
+  `lo_sd_n821567_fill_rect_inset` module in `crates/xenon-core/tests/
+  render_bg_image_e2e.rs` with a resolver-level test (confirms the real
+  fixture's own `10000`/`10000`/`0`/`0` inset resolves) and a full raster
+  e2e test sampling three device-pixel points on the real rendered PNG
+  (960x720 at scale 1.0): `(480, 10)` and `(480, 710)` (inside the 72px
+  top/bottom margins) now equal `[255,255,255,255]` (the slide's own
+  solid white background, previously image content before this fix),
+  while `(480, 360)` (inside the surviving middle band) still shows real
+  image content (`assert_ne!` against white) -- confirming the fix insets
+  the image rather than deleting it.
+  **Real pixel-diff numbers, self-measured against a fresh PowerPoint
+  16.0 COM-automation export of this same fixture/slide** (`New-Object
+  -ComObject PowerPoint.Application`, `Slide.Export(..., "PNG", 960,
+  720)`; `Get-Process POWERPNT` confirmed no leftover process afterward),
+  computed with a hand-rolled PNG decoder (byte-exact RGBA8 comparison,
+  no tolerance/threshold): the **before-fix** state (rebuilt by
+  `git stash`-ing this run's own crate changes, rendering, then
+  `git stash pop`-ing back -- confirmed via `git diff --stat` the
+  round-trip changed nothing) differs from the real PowerPoint export at
+  **663,420 / 691,200 pixels (95.981%)**, mean per-channel abs diff
+  **32.27/255**. **After** this fix: **131,366 / 691,200 pixels
+  (19.005%)**, mean per-channel abs diff **0.714/255** -- broken down by
+  region, the top margin (`y=0..72`) and bottom margin (`y=648..720`) are
+  now **byte-exact, 0.0% diff** against real PowerPoint in both regions;
+  100% of the remaining diff is confined to the inset image band itself
+  (`y=72..648`, 23.757% diff there, mean 0.8925/255) -- a real, disclosed,
+  separate gap this run does not take on (`<a:blip><a:lum/></a:blip>`'s
+  own luminance-adjustment effect is not applied anywhere in this engine
+  -- confirmed by grep, `a:lum` appears nowhere in `xenon-core`/
+  `xenon-raster` source outside this run's own new doc comments/tests;
+  whether any *other* fixture in the untracked `Test_Examples/` corpus
+  also authors it is not checked here, only this worktree's own single
+  copied fixture). Full
+  workspace verification, real command output (not summarized): `cargo
+  build --workspace` -- green, `Finished` dev profile, only pre-existing
+  warnings in files this run never touched (`xenon-model/src/lift.rs`
+  dead-code x4, `xenon-core/src/engine.rs`/`container_loss.rs` unused-
+  `Result` x4). `cargo test -p xenon-core --lib theme::`: 194 passed, 0
+  failed (7 new). `cargo test -p xenon-raster --lib`: 196 passed, 0
+  failed. `cargo test -p xenon-core --test render_bg_image_e2e`: 8
+  passed, 0 failed (2 new against the real fixture, confirmed genuinely
+  executed via `--nocapture` -- no `SKIPPED` line for either, unlike this
+  file's other 6 tests, which legitimately skip in this isolated
+  worktree's own copy of `Test_Examples/` -- only this run's single
+  fixture was copied in, the other two real files this suite also covers
+  were not). `cargo test -p xenon-core --test render_e2e`: 81 passed, 0
+  failed, including the pinned `cli_example_calls_the_current_richest_
+  render_entry_point` test. `cargo test --workspace`: every one of 106
+  test binaries (unit + integration, across all 12 crates) plus all 12
+  crates' own doc-tests reports `0 failed` -- grepped the full
+  ~2,944-line stdout log for
+  `FAILED`/`panicked at`/`error[E`/`could not compile`: zero matches,
+  exit code 0. Unlike several earlier runs' own documented experience,
+  this worktree carried none of the concurrent-session untracked-file
+  artifacts that previously forced partial/unclean full-suite runs --
+  this one completed 100% clean end to end.
 - **Hundred-twenty-third run**: closes the master `p:txStyles` gap for
   three text-property categories (color, paragraph alignment, bullets) --
   a real, user-reported bug on `Test_Examples/pptx/poi_2411-
