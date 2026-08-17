@@ -24,9 +24,38 @@
 //! `reserialize_unedited` below is that path end to end) or freshly
 //! Deflate-6-compressed rewritten/new content (App K B.5 write side — not
 //! wired up yet; that needs the model-level dirty tracking and
-//! `emit_children`, both out of scope for this skeleton). ZIP64 output is
-//! NOT implemented: sizes/offsets must fit u32, which the 00_smoke corpus
-//! satisfies; a real 4-GiB+ deck would need a follow-up ticket.
+//! `emit_children`, both out of scope for this skeleton).
+//!
+//! ZIP64 output (spec03's "ZIP64 specifics" section): emitted *per field*,
+//! only when that field's classic 32/16-bit slot cannot hold the real
+//! value — never gratuitously, since a needless ZIP64 record still changes
+//! bytes for no fidelity gain. Three independent triggers, each handled at
+//! the point the classic field would overflow:
+//!   - a member's compressed/uncompressed size >= 0xFFFF_FFFF: that
+//!     member's local header AND central-directory entry carry a ZIP64
+//!     extra field (id `0x0001`) with the real 64-bit size(s); the local
+//!     header always carries both sizes together when triggered (APPNOTE
+//!     4.5.3's "MUST include BOTH" rule), the central-directory entry only
+//!     the field(s) that actually overflowed, in the fixed field order
+//!     (uncompressed, compressed, local-header-offset) the read side
+//!     (`container.rs`'s CD walk) already expects;
+//!   - a member's local-header offset >= 0xFFFF_FFFF: that member's
+//!     central-directory entry gets the offset field added to its ZIP64
+//!     extra (local headers don't carry an offset field, so this is a
+//!     central-directory-only concern);
+//!   - member count >= 0xFFFF, or the central directory's own size/offset
+//!     >= 0xFFFF_FFFF: a ZIP64 end-of-central-directory record + locator
+//!     are emitted ahead of the classic EOCD, whose own sentinel fields
+//!     (`0xFFFF`/`0xFFFF_FFFF`) then point a ZIP64-aware reader at them —
+//!     precisely the trigger `container.rs::validate_eocd` already scans
+//!     for on read. Every other field (count/size/offset that DOES fit)
+//!     keeps its real classic value even when the ZIP64 EOCD is present,
+//!     matching APPNOTE 4.4.24's "if one of the fields... is too small"
+//!     per-field phrasing rather than an all-or-nothing switch.
+//! None of this touches a package that stays under every classic limit:
+//! every conditional above is false, so the bytes emitted are pixel-for-
+//! pixel what the pre-ZIP64 writer produced (`unedited_roundtrip_is_byte_
+//! identical` pins that for the checked-in 00_smoke corpus).
 
 use crate::container::{read_member_raw_bytes, ContainerError, MemberEntry, OpcLimits};
 
@@ -55,14 +84,22 @@ pub struct RawMember {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriteError {
     Read(ContainerError),
-    /// More members than a non-ZIP64 EOCD can record (`entries_total` is a
-    /// u16 field; 0xFFFF itself is the ZIP64 sentinel).
+    /// Retained for the `E_SERIALIZE` catalog mapping
+    /// (`xenon_core::error::map_write_error`) and as a defensive fallback;
+    /// `write_zip` itself no longer returns this. A member count >= 0xFFFF
+    /// (`entries_total`'s u16 field; 0xFFFF itself is the ZIP64 sentinel)
+    /// now emits a real ZIP64 end-of-central-directory record + locator
+    /// instead of failing — see the module doc's "ZIP64 output" section.
     TooManyMembers,
     NameTooLong {
         len: usize,
     },
-    /// A size or offset does not fit the u32 fields this skeleton emits;
-    /// ZIP64 output is not implemented.
+    /// Retained for the `E_SERIALIZE` catalog mapping and as a defensive
+    /// fallback; `write_zip` itself no longer returns this. A size or
+    /// offset that doesn't fit the classic u32 field now gets a real
+    /// ZIP64 extra field (local header and/or central-directory entry, per
+    /// field) instead of failing — see the module doc's "ZIP64 output"
+    /// section.
     Requires64 {
         detail: &'static str,
     },
@@ -98,6 +135,27 @@ impl std::error::Error for WriteError {}
 const LOCAL_HEADER_SIG: [u8; 4] = [b'P', b'K', 0x03, 0x04];
 const CD_ENTRY_SIG: [u8; 4] = [b'P', b'K', 0x01, 0x02];
 const EOCD_SIG: [u8; 4] = [b'P', b'K', 0x05, 0x06];
+/// ZIP64 end-of-central-directory record signature (APPNOTE 4.3.14),
+/// matching `container.rs`'s own `ZIP64_EOCD_SIG` read-side constant.
+const ZIP64_EOCD_SIG: [u8; 4] = [b'P', b'K', 0x06, 0x06];
+/// ZIP64 end-of-central-directory locator signature (APPNOTE 4.3.15),
+/// matching `container.rs`'s own `ZIP64_LOCATOR_SIG` read-side constant.
+const ZIP64_LOCATOR_SIG: [u8; 4] = [b'P', b'K', 0x06, 0x07];
+/// ZIP64 extended-information extra-field id (APPNOTE 4.5.3).
+const ZIP64_EXTRA_ID: u16 = 0x0001;
+/// The classic 16/32-bit field sentinel: a value at or above this can no
+/// longer be told apart from "ZIP64 extra field applies", so it always
+/// routes through ZIP64 even in the (impossible in practice) case the real
+/// value is exactly `0xFFFF_FFFF`.
+const ZIP64_SENTINEL_U32: u32 = 0xFFFF_FFFF;
+const ZIP64_SENTINEL_U16: u16 = 0xFFFF;
+/// version-needed-to-extract for any record touched by ZIP64 (APPNOTE
+/// 4.4.3.2: "4.5 - File uses ZIP64 format extensions").
+const VERSION_ZIP64: u16 = 45;
+/// Fixed size of the ZIP64 EOCD record's "size of remaining record" field
+/// (APPNOTE 4.3.14.1): the record is 56 bytes total, minus the leading
+/// 12 bytes (4-byte signature + this 8-byte size field itself).
+const ZIP64_EOCD_REMAINING_LEN: u64 = 56 - 12;
 const METHOD_STORED: u16 = 0;
 const METHOD_DEFLATE: u16 = 8;
 /// IO-REQ-24 "deflate level fixed at 6" convention, already used for
@@ -155,11 +213,25 @@ const VERSION_MADE_BY: u16 = 20;
 /// UTF-8 filename flag bit (general-purpose bit 11), IO-REQ-24 amended.
 const FLAG_UTF8_NAME: u16 = 0x0800;
 
-fn version_needed(method: u16) -> u16 {
-    if method == METHOD_STORED {
+fn version_needed(method: u16, zip64: bool) -> u16 {
+    if zip64 {
+        VERSION_ZIP64
+    } else if method == METHOD_STORED {
         10
     } else {
         20
+    }
+}
+
+/// version-made-by mirrors `version_needed`'s ZIP64 bump ("to match" per
+/// the module doc's rationale for the classic case) so a ZIP64-bearing
+/// record never claims a lower version made it than the version actually
+/// needed to read it back.
+fn version_made_by(zip64: bool) -> u16 {
+    if zip64 {
+        VERSION_ZIP64
+    } else {
+        VERSION_MADE_BY
     }
 }
 
@@ -171,84 +243,180 @@ fn gp_flags(name: &[u8]) -> u16 {
     }
 }
 
-fn u32_field(v: u64, detail: &'static str) -> Result<u32, WriteError> {
-    u32::try_from(v).map_err(|_| WriteError::Requires64 { detail })
+/// True when `v` cannot be told apart from the ZIP64 sentinel in a classic
+/// 32-bit field (i.e. `v >= 0xFFFF_FFFF`, not just `> u32::MAX`: the value
+/// `0xFFFF_FFFF` itself is reserved to mean "see the ZIP64 extra field").
+fn needs_zip64_u32(v: u64) -> bool {
+    v >= u64::from(ZIP64_SENTINEL_U32)
+}
+
+/// Writes `v` as the classic 32-bit field: the real value if it fits,
+/// otherwise the ZIP64 sentinel (the extra field carries the real value
+/// separately).
+fn classic_u32_field(v: u64) -> u32 {
+    if needs_zip64_u32(v) {
+        ZIP64_SENTINEL_U32
+    } else {
+        v as u32
+    }
 }
 
 /// Assemble a ZIP/OPC container from `members`, in exactly the given order,
 /// under the SPEC-03 pinned writer settings. See module docs for the field
-/// pins; this is the whole IO-A7 "assembly" step (`ZipWriter::fixed_settings`
-/// in the spec's pseudocode) for the non-ZIP64 case.
+/// pins, including the ZIP64 per-field rules. This is the whole IO-A7
+/// "assembly" step (`ZipWriter::fixed_settings` in the spec's pseudocode).
+///
+/// ZIP64 records are emitted only for the specific field(s) that actually
+/// overflow a classic 16/32-bit slot (member count, a member's size(s), a
+/// member's local-header offset, or the central directory's own size/
+/// offset) — every other field keeps its normal classic value even in an
+/// otherwise-ZIP64 archive. A package that stays under every classic limit
+/// takes none of these branches, so its output bytes are unchanged from
+/// the pre-ZIP64 writer.
 pub fn write_zip(members: &[RawMember]) -> Result<Vec<u8>, WriteError> {
-    if members.len() >= 0xFFFF {
-        return Err(WriteError::TooManyMembers);
-    }
-
     let mut out = Vec::new();
-    let mut local_header_offsets = Vec::with_capacity(members.len());
+    let mut local_header_offsets: Vec<u64> = Vec::with_capacity(members.len());
 
     for m in members {
         if m.name.len() > u16::MAX as usize {
             return Err(WriteError::NameTooLong { len: m.name.len() });
         }
-        local_header_offsets.push(u32_field(out.len() as u64, "local header offset > 4 GiB")?);
+        let lho = out.len() as u64;
+        local_header_offsets.push(lho);
 
-        let compressed_len =
-            u32_field(m.compressed.len() as u64, "member compressed size > 4 GiB")?;
-        let uncompressed_len = u32_field(m.uncompressed_size, "member uncompressed size > 4 GiB")?;
+        let compressed_len = m.compressed.len() as u64;
+        let uncompressed_len = m.uncompressed_size;
+        // APPNOTE 4.5.3: "when the Zip64 extended information extra field
+        // is used, the Local header MUST include BOTH original and
+        // compressed file size fields" — so this member's LH ZIP64-ness is
+        // one combined decision, not two independent ones.
+        let lh_zip64 = needs_zip64_u32(compressed_len) || needs_zip64_u32(uncompressed_len);
 
         out.extend_from_slice(&LOCAL_HEADER_SIG);
-        out.extend_from_slice(&version_needed(m.method).to_le_bytes());
+        out.extend_from_slice(&version_needed(m.method, lh_zip64).to_le_bytes());
         out.extend_from_slice(&gp_flags(&m.name).to_le_bytes());
         out.extend_from_slice(&m.method.to_le_bytes());
         out.extend_from_slice(&DOS_TIME_MIDNIGHT.to_le_bytes());
         out.extend_from_slice(&DOS_DATE_1980_01_01.to_le_bytes());
         out.extend_from_slice(&m.crc32.to_le_bytes());
-        out.extend_from_slice(&compressed_len.to_le_bytes());
-        out.extend_from_slice(&uncompressed_len.to_le_bytes());
+        if lh_zip64 {
+            out.extend_from_slice(&ZIP64_SENTINEL_U32.to_le_bytes());
+            out.extend_from_slice(&ZIP64_SENTINEL_U32.to_le_bytes());
+        } else {
+            out.extend_from_slice(&(compressed_len as u32).to_le_bytes());
+            out.extend_from_slice(&(uncompressed_len as u32).to_le_bytes());
+        }
         out.extend_from_slice(&(m.name.len() as u16).to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes()); // extra field length: none emitted
+        out.extend_from_slice(&(if lh_zip64 { 20u16 } else { 0u16 }).to_le_bytes());
         out.extend_from_slice(&m.name);
+        if lh_zip64 {
+            // id, data-size(16), original size, compressed size — fixed
+            // order, both fields always present together (see above).
+            out.extend_from_slice(&ZIP64_EXTRA_ID.to_le_bytes());
+            out.extend_from_slice(&16u16.to_le_bytes());
+            out.extend_from_slice(&uncompressed_len.to_le_bytes());
+            out.extend_from_slice(&compressed_len.to_le_bytes());
+        }
         out.extend_from_slice(&m.compressed);
     }
 
-    let cd_start = u32_field(out.len() as u64, "central directory offset > 4 GiB")?;
+    let cd_start = out.len() as u64;
     for (m, &lho) in members.iter().zip(&local_header_offsets) {
-        let compressed_len =
-            u32_field(m.compressed.len() as u64, "member compressed size > 4 GiB")?;
-        let uncompressed_len = u32_field(m.uncompressed_size, "member uncompressed size > 4 GiB")?;
+        let compressed_len = m.compressed.len() as u64;
+        let uncompressed_len = m.uncompressed_size;
+
+        let unc_over = needs_zip64_u32(uncompressed_len);
+        let comp_over = needs_zip64_u32(compressed_len);
+        let lho_over = needs_zip64_u32(lho);
+        let cd_zip64 = unc_over || comp_over || lho_over;
 
         out.extend_from_slice(&CD_ENTRY_SIG);
-        out.extend_from_slice(&VERSION_MADE_BY.to_le_bytes());
-        out.extend_from_slice(&version_needed(m.method).to_le_bytes());
+        out.extend_from_slice(&version_made_by(cd_zip64).to_le_bytes());
+        out.extend_from_slice(&version_needed(m.method, cd_zip64).to_le_bytes());
         out.extend_from_slice(&gp_flags(&m.name).to_le_bytes());
         out.extend_from_slice(&m.method.to_le_bytes());
         out.extend_from_slice(&DOS_TIME_MIDNIGHT.to_le_bytes());
         out.extend_from_slice(&DOS_DATE_1980_01_01.to_le_bytes());
         out.extend_from_slice(&m.crc32.to_le_bytes());
-        out.extend_from_slice(&compressed_len.to_le_bytes());
-        out.extend_from_slice(&uncompressed_len.to_le_bytes());
+        out.extend_from_slice(&classic_u32_field(compressed_len).to_le_bytes());
+        out.extend_from_slice(&classic_u32_field(uncompressed_len).to_le_bytes());
         out.extend_from_slice(&(m.name.len() as u16).to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes()); // extra field length
+
+        // Fixed field order (APPNOTE 4.5.3): uncompressed, compressed,
+        // local-header-offset — only the field(s) that actually overflowed
+        // are present, matching `container.rs`'s CD-walk parser exactly.
+        let mut zip64_extra_data = Vec::with_capacity(24);
+        if unc_over {
+            zip64_extra_data.extend_from_slice(&uncompressed_len.to_le_bytes());
+        }
+        if comp_over {
+            zip64_extra_data.extend_from_slice(&compressed_len.to_le_bytes());
+        }
+        if lho_over {
+            zip64_extra_data.extend_from_slice(&lho.to_le_bytes());
+        }
+        let cd_extra_len = if cd_zip64 {
+            4 + zip64_extra_data.len() as u16
+        } else {
+            0
+        };
+
+        out.extend_from_slice(&cd_extra_len.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes()); // file comment length
         out.extend_from_slice(&0u16.to_le_bytes()); // disk number start
         out.extend_from_slice(&0u16.to_le_bytes()); // internal file attributes
         out.extend_from_slice(&0u32.to_le_bytes()); // external file attributes
-        out.extend_from_slice(&lho.to_le_bytes());
+        out.extend_from_slice(&classic_u32_field(lho).to_le_bytes());
         out.extend_from_slice(&m.name);
+        if cd_zip64 {
+            out.extend_from_slice(&ZIP64_EXTRA_ID.to_le_bytes());
+            out.extend_from_slice(&(zip64_extra_data.len() as u16).to_le_bytes());
+            out.extend_from_slice(&zip64_extra_data);
+        }
     }
-    let cd_size = u32_field(
-        out.len() as u64 - cd_start as u64,
-        "central directory size > 4 GiB",
-    )?;
+    let cd_size = out.len() as u64 - cd_start;
+
+    let entries_total = members.len() as u64;
+    let needs_zip64_eocd = entries_total >= u64::from(ZIP64_SENTINEL_U16)
+        || needs_zip64_u32(cd_size)
+        || needs_zip64_u32(cd_start);
+
+    if needs_zip64_eocd {
+        let zip64_eocd_offset = out.len() as u64;
+        out.extend_from_slice(&ZIP64_EOCD_SIG);
+        out.extend_from_slice(&ZIP64_EOCD_REMAINING_LEN.to_le_bytes());
+        out.extend_from_slice(&VERSION_ZIP64.to_le_bytes()); // version made by
+        out.extend_from_slice(&VERSION_ZIP64.to_le_bytes()); // version needed
+        out.extend_from_slice(&0u32.to_le_bytes()); // number of this disk
+        out.extend_from_slice(&0u32.to_le_bytes()); // disk with CD start
+        out.extend_from_slice(&entries_total.to_le_bytes()); // entries, this disk
+        out.extend_from_slice(&entries_total.to_le_bytes()); // entries, total
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_start.to_le_bytes());
+
+        out.extend_from_slice(&ZIP64_LOCATOR_SIG);
+        out.extend_from_slice(&0u32.to_le_bytes()); // disk with the ZIP64 EOCD
+        out.extend_from_slice(&zip64_eocd_offset.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes()); // total number of disks
+    }
+
+    // The classic EOCD is always emitted (ZIP64-aware or not), with
+    // per-field sentinels only where the real value doesn't fit —
+    // `container.rs::validate_eocd` keys its ZIP64-locator lookup off
+    // exactly this sentinel pattern.
+    let eocd_entries_field = if entries_total >= u64::from(ZIP64_SENTINEL_U16) {
+        ZIP64_SENTINEL_U16
+    } else {
+        entries_total as u16
+    };
 
     out.extend_from_slice(&EOCD_SIG);
     out.extend_from_slice(&0u16.to_le_bytes()); // disk number
     out.extend_from_slice(&0u16.to_le_bytes()); // disk with CD start
-    out.extend_from_slice(&(members.len() as u16).to_le_bytes()); // entries, this disk
-    out.extend_from_slice(&(members.len() as u16).to_le_bytes()); // entries, total
-    out.extend_from_slice(&cd_size.to_le_bytes());
-    out.extend_from_slice(&cd_start.to_le_bytes());
+    out.extend_from_slice(&eocd_entries_field.to_le_bytes()); // entries, this disk
+    out.extend_from_slice(&eocd_entries_field.to_le_bytes()); // entries, total
+    out.extend_from_slice(&classic_u32_field(cd_size).to_le_bytes());
+    out.extend_from_slice(&classic_u32_field(cd_start).to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes()); // archive comment length: none
 
     Ok(out)
