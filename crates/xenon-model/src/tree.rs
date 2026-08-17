@@ -1910,6 +1910,22 @@ pub struct NotesMasterIdRef {
 /// `p:sldMasterIdLst`/`p:notesMasterIdLst` themselves are included in
 /// that same bag, not excluded from it).
 ///
+/// **`p:defaultTextStyle` specifically stays unqueryable through *this*
+/// type**, but is no longer unqueryable crate-wide: `xenon_core::text::
+/// default_text_style_algn` now reads it for paragraph-alignment
+/// resolution (the `Test_Examples/pptx/poi_45541_Footer.pptx` slide1
+/// non-placeholder-shape fixture bug its own doc comment has the pixel
+/// evidence for) — via a direct `RawTree` walk over the officeDocument
+/// part's own tree (`xenon_core::presentation::presentation_raw_tree`),
+/// never through this lift. Same posture the master `p:txStyles` tiers
+/// (`xenon_core::text::master_tx_style_algn` and siblings) already have:
+/// also never lifted into a typed `xenon-model` field, also read by a
+/// direct `RawTree` walk from `xenon-core` instead. `p:defaultTextStyle`
+/// would still be a reasonable future addition to this type's own field
+/// table, mirroring `p:txStyles`, if a caller ever needs more of it than
+/// alignment (size/font/color, the same narrow slice `ResolvedRunStyle`'s
+/// own doc comment already discloses as unread for the master tier too).
+///
 /// **Deliberately narrower than the full SPEC-01 `Document`/`Presentation`
 /// object graph** (the §4 reference listing's `masters: Vec<MasterId>`/
 /// `notes_masters: Vec<NotesMasterId>` as real identity types resolved

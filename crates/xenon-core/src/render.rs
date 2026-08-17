@@ -40,7 +40,9 @@ use crate::fonts::{
     FontFamily, CARLITO_REGULAR,
 };
 use crate::image::{resolve_slide_background_image, resolve_slide_images};
-use crate::presentation::{slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU};
+use crate::presentation::{
+    presentation_raw_tree, slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU,
+};
 use crate::shape_kind::{
     slide_ole_object_ids, slide_path_kinds, slide_tables, slide_unpaintable_ids,
 };
@@ -858,6 +860,15 @@ pub fn resolve_slide_scene_with_theme(
         .as_deref()
         .and_then(|n| package.part(n))
         .and_then(|p| p.xml(&xml_limits).ok());
+    // The officeDocument part's own raw tree -- `ppt/presentation.xml`'s
+    // `p:defaultTextStyle`, the paragraph-alignment chain's own terminal
+    // fallback tier (`crate::text::default_text_style_algn`'s own doc
+    // comment has the real fixture gap this closes). Resolved via
+    // the rel graph exactly like `slide_size_emu` above (never hardcoded
+    // to `/ppt/presentation.xml`); an unresolvable officeDocument rel
+    // degrades this tier to a no-op, same best-effort posture as
+    // `master_raw`/`theme_raw`.
+    let presentation_raw = presentation_raw_tree(&package, &xml_limits);
 
     let mut fills = resolve_slide_fills_with_chain(
         &lifted.tree,
@@ -1042,11 +1053,19 @@ pub fn resolve_slide_scene_with_theme(
     // bullets; `poi_bug58144-headers-footers-2007.pptx` slide1's
     // layout-centered subtitle, master-centered footer, and
     // ctr-anchored title). No new part lookup or lift for any of them.
+    // `presentation_raw` (computed above alongside `master_raw`/
+    // `theme_raw`) is `paragraph_aligns`' own one EXTRA source, not shared
+    // with `run_styles`/`paragraph_bullets`/`text_insets`: the `p:
+    // defaultTextStyle` tier it feeds is alignment-only (`crate::text::
+    // default_text_style_algn`'s own doc comment has the real
+    // `poi_45541_Footer.pptx` non-placeholder-shape fixture bug it
+    // closes).
     let mut paragraph_aligns = resolve_slide_paragraph_aligns_with_chain(
         &lifted.tree,
         layout_tree.as_ref(),
         master_tree.as_ref(),
         master_raw,
+        presentation_raw,
     );
     let mut text_insets = resolve_slide_text_insets_with_chain(
         &lifted.tree,
@@ -1105,6 +1124,7 @@ pub fn resolve_slide_scene_with_theme(
                 &package,
                 slide_w,
                 slide_h,
+                presentation_raw,
             ) {
                 // Layout shapes paint behind the slide's own (but the
                 // master block below will prepend still further back).
@@ -1171,6 +1191,7 @@ pub fn resolve_slide_scene_with_theme(
                 &package,
                 slide_w,
                 slide_h,
+                presentation_raw,
             ) {
                 // Master shapes paint first (furthest back): prepend to
                 // the slide's own already-resolved geometry, preserving
@@ -1514,6 +1535,16 @@ struct InheritedBackgroundShapes {
 /// `(None, None)`: only placeholders inherit geometry, and every
 /// candidate here is placeholder-free by construction.
 ///
+/// **`presentation_raw` -- unlike every other argument here, not part of
+/// this tier's own inheritance chain**: it is `paragraph_aligns`' own
+/// `p:defaultTextStyle` source, the same officeDocument-part raw tree
+/// [`resolve_slide_scene_with_theme`] already resolves once and passes
+/// through unchanged (never re-looked-up per tier) -- see this
+/// function's own `paragraph_aligns` call for why that tier alone needs
+/// it: every candidate shape here is placeholder-free, and
+/// `p:defaultTextStyle` is the one alignment tier that still applies to a
+/// placeholder-free shape.
+///
 /// Returns `None` -- a fast no-op, never an error -- whenever there is
 /// nothing to composite: the tier's own top-level spTree has no non-
 /// placeholder shapes at all (by far the common case: every plain
@@ -1538,6 +1569,7 @@ fn resolve_inherited_background_shapes(
     package: &Package,
     slide_w_emu: i64,
     slide_h_emu: i64,
+    presentation_raw: Option<&RawTree>,
 ) -> Option<InheritedBackgroundShapes> {
     let bg_shapes: Vec<ShapeNode> = tree
         .shapes
@@ -1591,8 +1623,18 @@ fn resolve_inherited_background_shapes(
     // tiers never fire anyway; what this buys is the own-`a:lstStyle`
     // tier (a layout decoration CAN author its own `a:lstStyle` alignment/
     // bullet) and the own-`a:bodyPr@anchor` read, both direct authoring.
-    let paragraph_aligns =
-        resolve_slide_paragraph_aligns_with_chain(&bg_tree, None, chain_master, None);
+    // `paragraph_aligns` alone also gets `presentation_raw`: unlike every
+    // tier above, the `p:defaultTextStyle` tier it feeds is NOT
+    // placeholder-gated, so it fires for these placeholder-free decorative
+    // shapes exactly as it would for any other non-placeholder shape
+    // (`crate::text::default_text_style_algn`'s own doc comment).
+    let paragraph_aligns = resolve_slide_paragraph_aligns_with_chain(
+        &bg_tree,
+        None,
+        chain_master,
+        None,
+        presentation_raw,
+    );
     let text_insets = resolve_slide_text_insets_with_chain(&bg_tree, None, chain_master);
     let paragraph_spacing = resolve_slide_paragraph_spacing(&bg_tree);
     let paragraph_bullets =
