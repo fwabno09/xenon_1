@@ -1801,6 +1801,69 @@ pub fn spacing_to_emu(spec: PctOrPts, reference_sz_centipt: i32) -> i64 {
     emu.max(0)
 }
 
+/// `(OS/2.usWinAscent + OS/2.usWinDescent) / unitsPerEm` as Pct1000
+/// (100_000 = 1.0em) — one line's own height for this font, i.e. the
+/// basis `a:lnSpc/a:spcPct` is a percentage *of* ([`line_spacing_to_emu`];
+/// SPEC-04 LR-A3 step 4's `ascent + descent + lineGap`, read off the same
+/// `OS/2` winAscent/winDescent pair [`win_ascent_descent_ratios_pct1000`]
+/// already established as the metric real PowerPoint agrees with for
+/// first-baseline placement and vertical anchoring, rather than a second,
+/// differently-sourced ascent).
+///
+/// For the bundled Carlito this is `(1950 + 550) / 2048 = 1.2207em`, which
+/// is exactly the ratio a real PowerPoint export steps its baselines by —
+/// see [`line_spacing_to_emu`]'s own doc comment for the measurement.
+/// `None` for bytes that fail to parse or carry no `OS/2`/`head` table,
+/// the same degrade-never-panic posture (REL-REQ-5) as the sibling this
+/// delegates to.
+#[must_use]
+pub fn font_line_height_ratio_pct1000(font_bytes: &[u8]) -> Option<i64> {
+    let (asc_pct1000, desc_pct1000) = win_ascent_descent_ratios_pct1000(font_bytes)?;
+    Some(asc_pct1000.saturating_add(desc_pct1000))
+}
+
+/// [`spacing_to_emu`]'s `a:lnSpc`-specific sibling: the same `Pts`
+/// handling, but a `Pct` is a percentage of **one line's own height for
+/// the paragraph's own font** ([`font_line_height_ratio_pct1000`] x the
+/// line's size) rather than of the bare em — the basis
+/// [`spacing_to_emu`]'s own doc comment already names as the real one
+/// (SPEC-04 LR-A3 step 4) but could not reach without per-run font
+/// metrics.
+///
+/// **Measured, not assumed**: `Test_Examples/pptx/lo_sd_group.pptx`
+/// slide1's "TextShape 2" authors `<a:lnSpc><a:spcPct val="100000"/></
+/// a:lnSpc>` on 28pt Calibri runs. A real PowerPoint 960x720 PNG export
+/// steps that shape's two lines by **46px** (ink tops at rows 203 and
+/// 249); the bare-em basis this replaces yields `28pt = 37.3px` — a
+/// 9px-per-line undershoot that compounds down every multi-line paragraph
+/// on the slide. Carlito's own line-height ratio (1.2207) gives
+/// `28 x 1.2207 x 96/72 = 45.6px`, which rounds to exactly the measured
+/// 46.
+///
+/// `font_bytes: None` (should-never-happen in production — every
+/// `GlyphRunPaint` resolves a face via `render::run_font_bytes`) degrades
+/// to the historical bare-em basis bit-for-bit, never a fabricated ratio.
+#[must_use]
+pub fn line_spacing_to_emu(
+    spec: PctOrPts,
+    reference_sz_centipt: i32,
+    font_bytes: Option<&[u8]>,
+) -> i64 {
+    match spec {
+        // Absolute already — a `spcPts` line height is a real point
+        // measurement, never scaled by any font metric.
+        PctOrPts::Pts(_) => spacing_to_emu(spec, reference_sz_centipt),
+        PctOrPts::Pct(pct1000) => {
+            let sz_emu = i64::from(reference_sz_centipt) * 127;
+            let ratio_pct1000 = font_bytes
+                .and_then(font_line_height_ratio_pct1000)
+                .unwrap_or(100_000);
+            let one_line_emu = round_emu(i128::from(sz_emu) * i128::from(ratio_pct1000), 100_000);
+            round_emu(i128::from(one_line_emu) * i128::from(pct1000), 100_000).max(0)
+        }
+    }
+}
+
 /// The engine's default single-line baseline-to-baseline advance
 /// ("pitch"), in EMU, for a line whose paragraph authors no `a:lnSpc`
 /// anywhere: **1.2em of the line's own size** (`sz_centipt * 127 * 6/5`,
@@ -2692,6 +2755,61 @@ mod tests {
         RunProps, SpPr, TextBody,
     };
     use xenon_xml::emit::UnknownBag;
+
+    /// **Regression, `Test_Examples/pptx/lo_sd_group.pptx` slide1**:
+    /// `a:lnSpc/a:spcPct val="100000"` on a 28pt run must advance by one
+    /// real Carlito line height (1.2207em = 45.6px at 96dpi, the 46px a
+    /// real PowerPoint export measures), not by the bare em (28pt =
+    /// 37.3px) the pre-fix `spacing_to_emu` basis produced.
+    #[test]
+    fn line_spacing_to_emu_uses_the_fonts_own_line_height_not_the_bare_em() {
+        let sz_centipt = 2800;
+        let em_emu = i64::from(sz_centipt) * 127;
+        let got = line_spacing_to_emu(PctOrPts::Pct(100_000), sz_centipt, Some(CARLITO_REGULAR));
+
+        // Carlito: (winAscent 1950 + winDescent 550) / 2048 upem.
+        let ratio = font_line_height_ratio_pct1000(CARLITO_REGULAR).expect("bundled font has OS/2");
+        assert_eq!(ratio, 122_070, "Carlito's own line-height ratio, Pct1000");
+        assert_eq!(got, round_emu(i128::from(em_emu) * i128::from(ratio), 100_000));
+        assert!(
+            got > em_emu,
+            "100% line spacing must exceed one bare em -- the exact defect \
+             this replaced (got {got}, em {em_emu})"
+        );
+
+        // 96dpi device pixels, the unit the fixture was measured in.
+        let px = f64::from(i32::try_from(got).unwrap()) / 9525.0;
+        assert!(
+            (45.0..46.5).contains(&px),
+            "must land on PowerPoint's measured 46px step, got {px}px"
+        );
+    }
+
+    /// `a:lnSpc/a:spcPts` is an absolute point measurement and must stay
+    /// completely untouched by the font's own line height — only the `Pct`
+    /// arm changed.
+    #[test]
+    fn line_spacing_to_emu_leaves_an_absolute_spc_pts_alone() {
+        for sz in [1000, 1800, 2800] {
+            assert_eq!(
+                line_spacing_to_emu(PctOrPts::Pts(3000), sz, Some(CARLITO_REGULAR)),
+                spacing_to_emu(PctOrPts::Pts(3000), sz),
+                "a Pts line height must not depend on the font or the size"
+            );
+        }
+    }
+
+    /// Absent font bytes (should never happen in production) degrade to
+    /// the historical bare-em basis exactly, never to a fabricated ratio.
+    #[test]
+    fn line_spacing_to_emu_without_font_bytes_degrades_to_the_bare_em_basis() {
+        for pct in [50_000, 100_000, 150_000] {
+            assert_eq!(
+                line_spacing_to_emu(PctOrPts::Pct(pct), 2800, None),
+                spacing_to_emu(PctOrPts::Pct(pct), 2800)
+            );
+        }
+    }
 
     fn at() -> ChildRef {
         ChildRef {
