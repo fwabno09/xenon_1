@@ -4,6 +4,117 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-twenty-ninth run** (branch `fidelity8/tableborder`, isolated
+  worktree): fixes a **one-device-pixel border placement offset** affecting
+  every 1px hairline stroke in the engine (tables were simply where it was
+  caught), root-caused by rendering this engine's own CLI output against a
+  real PowerPoint 16.0 COM-automation PNG export of `Test_Examples/pptx/
+  lo_oox_table-shadow.pptx` slide 1 and diffing pixels.
+  **Measured, per-edge, against the fixture's own raw XML** (`ppt/slides/
+  slide1.xml`: `p:graphicFrame/p:xfrm/a:off x="2032000" y="719666"`, two
+  `a:gridCol w="4064000"`, one `a:tr h="370840"` -- read directly, not
+  assumed). Exact 96-DPI device coordinates are `emu / 9525`; PowerPoint
+  antialiases a 1px line across two columns, this engine paints a crisp
+  one, so the comparison is "which pixel holds the ink":
+
+  | border            | EMU        | exact px | PowerPoint      | was  | now  |
+  |-------------------|------------|----------|-----------------|------|------|
+  | left vertical     | 2 032 000  | 213.333  | 213 (88%)       | 213  | 213  |
+  | divider vertical  | 6 096 000  | 640.000  | 639/640 (50/50) | 640  | 640  |
+  | right vertical    | 10 160 000 | 1066.667 | **1066 (75%)**  | 1067 | 1066 |
+  | top horizontal    | 719 666    | 75.556   | **75 (75%)**    | 76   | 75   |
+  | bottom horizontal | 1 090 506  | 114.489  | **114 (100%)**  | 114  | 114  |
+
+  The *pattern* is the root-cause proof: not a uniform shift, not a
+  half-pixel stroke-centering artifact (the divider at an exactly integral
+  640.0 was always right), not a row/column accumulation drift (one row,
+  two columns, and the error does not grow). It is exactly and only the
+  edges whose fractional part is `>= 0.5`.
+  **Root cause traced in code, not assumed**: table cells are ordinary
+  synthetic `ResolvedShape`s and already went through the *same* path as
+  every other shape (`xenon_layout::math::emu_to_px_scaled` ->
+  `xenon_raster::backend::snap_hairline_quad`) -- the table path was **not**
+  divergent, so the ticket's "bring the table in line with the correct
+  shape convention" premise did not hold: the shared convention was the bug.
+  `emu_to_px_scaled` rounds half-away-from-zero to the nearest pixel *grid
+  line*; `snap_hairline_quad`'s `hairline_pixel_center` then applied
+  `floor(v) + 0.5` to pick the pixel *cell*. Composed, `floor(round(c))`
+  collapses to `round(c)`, but the cell a 1px stroke centered at `c` fills
+  is `floor(c)` -- the two differ by one exactly when `frac(c) >= 0.5`.
+  That function's own doc comment had asserted the two conventions were the
+  same; they are not, and the comment is now corrected in place.
+  **Fix (no fudge, no compensating `+1`, one rounding site preserved)**:
+  - `crates/xenon-layout/src/math.rs` gains `emu_to_px_cell_scaled` -- the
+    half-open `[n, n+1)` pixel-*cell* index, i.e. exact `floor` of the same
+    rational `emu_to_px_scaled` rounds. It is **not** a second rounding
+    rule: it routes through `round_emu` itself via the identity
+    `floor(num/den) == round_half_away(( 2*num - den + 1) / (2*den))`,
+    pinned by tests over `0`, exact integers, exact halves and negatives
+    (ARCH-REQ-18 / App K B.46's "one rounding site" holds).
+  - `crates/xenon-raster/src/scene.rs`: `SceneNode::Path` gains
+    `hairline_quad_px`, the same four corners in the same perimeter order
+    mapped through the cell rule, computed at drawable construction so
+    RN-INV-2's "EMU->px applied exactly once, at scene build" still holds
+    for both quantities (nothing is re-derived from EMU downstream).
+  - `crates/xenon-raster/src/render.rs`: new `hairline_stroke_quad` +
+    `axis_aligned_box_px`; `paint_scene`'s single `stroke_quad` call site
+    strokes the cell corners **only** when the width really is a hairline
+    (`backend::is_hairline_width_px`, now `pub(crate)` so there is one
+    definition of "hairline", not two) **and** both quads are axis-aligned
+    boxes (a rotated quad is deliberately left un-snapped downstream, so it
+    must keep `quad_px`). Every fill/image/gradient/shadow step still uses
+    `quad_px` -- an *extent*'s edge genuinely does want the nearest grid
+    line; only a one-pixel-wide *stroke* wants the containing cell.
+  **Verification** (`lo_oox_table-shadow.pptx` slide 1 vs the real
+  PowerPoint export, measured both ways -- **the differing-pixel *count* is
+  the wrong metric here and barely moves: 6113 -> 6114**. That is expected
+  and not a disappointment: PowerPoint antialiases its 1px border across
+  *two* columns, this engine paints one crisp column, so a perfectly placed
+  crisp line still "differs" from both of PowerPoint's AA'd columns. What a
+  placement fix can move is the error *magnitude*:
+
+  | metric (vs real PowerPoint)   | before    | after     | change |
+  |-------------------------------|-----------|-----------|--------|
+  | total abs channel error       | 2 527 938 | 1 851 207 | -26.8% |
+  | abs error off the shadow      | 1 251 897 |   576 054 | -54.0% |
+  | per-channel error, moved edge |       191 |        64 |  -66%  |
+
+  All five borders now sit in PowerPoint's own dominant-ink pixel
+  (`y=[75,114]`, `x=[213,640,1066]`). The residual 64/channel on those
+  edges is the irreducible crisp-vs-antialiased convention difference under
+  this engine's integer-device-pixel architecture, not a misplacement.
+  Determinism (LR-INV-2) re-checked: two renders byte-identical.
+  New e2e test
+  `real_world_table_borders_land_in_the_pixel_cell_powerpoint_puts_them_in`
+  (`crates/xenon-core/tests/render_e2e.rs`) pins all five borders as crisp
+  single columns/rows at **scales 1.0 and 1.25**, chosen because `round`
+  and `floor` disagree on *different edges* at each (1.0: right + top;
+  1.25: left alone), so no constant per-edge nudge can pass both. It also
+  pins **scale 2.0**, where the default border genuinely measures 2px and
+  is therefore not a hairline: the cell substitution correctly does *not*
+  engage and the band stays centered on the rounded grid line (rows
+  150+151) -- a leak of the cell rule into non-hairline strokes would fail
+  that assertion.
+  **One existing test's pinned coordinates moved by one row**:
+  `real_world_table_cells_resolve_and_paint_their_own_tablestyle_fill`
+  asserted black border ink at `px(150,436)`/`px(150,475)` on
+  `python-pptx_test_slides.pptx`; that fixture's own authored
+  `a:off y="4149080"` + `a:tr h="370840"` put those edges at 435.599 and
+  474.585, i.e. both `frac >= 0.5`, so they are exactly the case this run
+  corrects and are now 435/474. The test's own subject (a resolved cell
+  fill painting *underneath* its border) and all four of its fill samples
+  are untouched. Note real PowerPoint cannot adjudicate that fixture's
+  black-vs-435/436 question at all -- its "Medium Style 2 - Accent 1"
+  draws no black gridlines (COM export shows accent1 fill meeting a white
+  gap); those hairlines are this engine's own documented flat-black
+  `a:tcBdr`-less default.
+  **Disclosed, deliberately NOT fixed here (separate scope)**: that
+  fixture's `a:tblPr/a:effectLst/a:outerShdw` (red, `dist="127000"`,
+  `dir="2700000"`) table drop shadow is not painted at all -- a table's
+  `a:tblPr` effect list is never read, and since the cells author
+  `<a:noFill/>` the shadow PowerPoint draws is a red 1px outline tracing
+  the borders ~9.4px down-right. That is 100% of the remaining 3620-pixel
+  residual and wants its own ticket.
 - **Hundred-twenty-eighth run** (branch `fidelity7/fillrect-inset`, isolated
   worktree): implements ECMA-376 §20.1.8.55's `a:stretch/a:fillRect`
   destination-rect inset for slide background picture fills

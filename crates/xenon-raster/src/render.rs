@@ -752,7 +752,11 @@ fn paint_scene(
     }
     for node in paint_order(&scene) {
         let SceneNode::Path {
-            quad_px, src, kind, ..
+            quad_px,
+            hairline_quad_px,
+            src,
+            kind,
+            ..
         } = node
         else {
             continue; // no other node kind is ever built in this slice
@@ -948,7 +952,18 @@ fn paint_scene(
                     backend.fill_quad(&quad, fill);
                 }
                 if let Some(stroke) = stroke {
-                    backend.stroke_quad(&quad, stroke, width_px, style);
+                    // A 1-px hairline border paints exactly one pixel
+                    // column/row per edge, so it must be positioned by the
+                    // pixel *cell* each edge falls inside, not by the
+                    // nearest pixel *grid line* `quad` rounds to -- see
+                    // `crate::scene::SceneNode::Path::hairline_quad_px` and
+                    // `xenon_layout::math::emu_to_px_cell_scaled` for the
+                    // measured real-PowerPoint offset this closes. Every
+                    // other paint step above keeps `quad`: an extent's edge
+                    // genuinely does want the nearest grid line.
+                    let stroke_quad = hairline_stroke_quad(quad_px, hairline_quad_px, width_px)
+                        .map_or(quad, |corners| QuadPath { corners });
+                    backend.stroke_quad(&stroke_quad, stroke, width_px, style);
                     // Connector arrowheads (`a:ln/a:headEnd`/`a:tailEnd`,
                     // [`LineEndArrows`]'s own v1 scope) -- only reachable
                     // here, `PathKind::Rect`, since that is the only kind
@@ -2899,6 +2914,73 @@ fn quad_f32(quad_px: &[(i64, i64); 4]) -> Option<[(f32, f32); 4]> {
         out[i] = (i64_to_f32(x)?, i64_to_f32(y)?);
     }
     Some(out)
+}
+
+/// Is this integer device-pixel quad an axis-aligned box — every corner's
+/// `x` at the box's own `min_x` or `max_x`, and likewise for `y`?
+///
+/// The integer counterpart of [`crate::backend::snap_hairline_quad`]'s own
+/// f32 axis-alignment gate, and deliberately **exact**: that one needs an
+/// epsilon only to absorb `f32` round-trip noise, whereas these corners are
+/// integers straight out of the scene builder, so an equality test is both
+/// correct and stricter. A degenerate box (a `p:cxnSp` connector whose
+/// `cx`/`cy` collapsed to zero, so `min == max` on that axis) passes, the
+/// same as it does there.
+fn axis_aligned_box_px(quad_px: &[(i64, i64); 4]) -> bool {
+    let (min_x, max_x) = quad_px
+        .iter()
+        .fold((i64::MAX, i64::MIN), |(lo, hi), &(x, _)| {
+            (lo.min(x), hi.max(x))
+        });
+    let (min_y, max_y) = quad_px
+        .iter()
+        .fold((i64::MAX, i64::MIN), |(lo, hi), &(_, y)| {
+            (lo.min(y), hi.max(y))
+        });
+    quad_px
+        .iter()
+        .all(|&(x, y)| (x == min_x || x == max_x) && (y == min_y || y == max_y))
+}
+
+/// The corner set [`paint_scene`] should stroke with, as `f32` device
+/// pixels — `Some(cell corners)` when this really is an axis-aligned 1-px
+/// hairline border, `None` ("keep using `quad_px`") otherwise.
+///
+/// **Why a hairline needs different corners at all**: a 1-px stroke covers
+/// exactly one pixel column/row per edge, so it has to be placed by *which
+/// pixel cell the true edge falls inside*
+/// ([`xenon_layout::math::emu_to_px_cell_scaled`], `floor`), not by *which
+/// pixel grid line the edge is nearest*
+/// ([`xenon_layout::math::emu_to_px_scaled`], round-half-away-from-zero).
+/// Those disagree by exactly one pixel whenever the exact coordinate's
+/// fractional part is `>= 0.5`, which is what put table and shape borders
+/// one pixel late against real PowerPoint. An *extent* — every fill,
+/// image, gradient and shadow step in [`paint_scene`] — genuinely does want
+/// the nearest grid line, so none of those switch.
+///
+/// **Both gates are load-bearing**:
+/// - [`crate::backend::is_hairline_width_px`] (shared with the backend, one
+///   definition of "hairline"): a 2px+ or sub-1px stroke is centered on its
+///   true edge by design and is never grid-snapped downstream, so handing
+///   it cell corners would silently shift it.
+/// - [`axis_aligned_box_px`] on **both** quads: `snap_hairline_quad`
+///   deliberately leaves a rotated/diagonal quad un-snapped, so a rotated
+///   shape would paint these cell corners verbatim rather than ignoring
+///   them. Checking the cell quad too (not just `quad_px`) covers the
+///   near-axis-aligned case where the two rounding rules could disagree
+///   about whether the box is square-on.
+fn hairline_stroke_quad(
+    quad_px: &[(i64, i64); 4],
+    hairline_quad_px: &[(i64, i64); 4],
+    width_px: f32,
+) -> Option<[(f32, f32); 4]> {
+    if !crate::backend::is_hairline_width_px(width_px) {
+        return None;
+    }
+    if !axis_aligned_box_px(quad_px) || !axis_aligned_box_px(hairline_quad_px) {
+        return None;
+    }
+    quad_f32(hairline_quad_px)
 }
 
 /// [`arrowhead_triangle_points`]'s own arrowhead length, in multiples of

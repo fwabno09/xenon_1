@@ -141,6 +141,55 @@ pub fn emu_to_px_scaled(emu: i64, scale_fx: i64) -> i64 {
     )
 }
 
+/// The device-pixel **cell index** an EMU coordinate falls *inside* — the
+/// pixel column/row whose half-open span `[n, n + 1)` contains the exact
+/// rational `emu * scale_fx / (9525 * 65536)`.
+///
+/// This is a different question from [`emu_to_px_scaled`]'s, and the two
+/// must never be substituted for one another:
+///
+/// - [`emu_to_px_scaled`] answers *"which grid line is this edge nearest?"*
+///   — the right question for a **filled** extent, whose edge should land
+///   on the closest pixel boundary.
+/// - This function answers *"which pixel does this coordinate sit inside?"*
+///   — the right question for a 1-px **hairline stroke** centered on the
+///   coordinate, which covers exactly one pixel column/row and must cover
+///   the one the true coordinate actually falls in.
+///
+/// The two differ by exactly 1 whenever the exact value's fractional part
+/// is `>= 0.5`. *Composing* them — taking `floor` of an already-rounded
+/// grid-line value, which is what `xenon_raster::backend`'s hairline snap
+/// used to do — collapses to plain `emu_to_px_scaled` and so places such a
+/// hairline one pixel past the pixel it belongs in. That was the measured
+/// root cause of the one-pixel table/shape border offset against real
+/// PowerPoint (`Test_Examples/pptx/lo_oox_table-shadow.pptx`: the table's
+/// right edge at `10160000` EMU = px 1066.667 and its top edge at `719666`
+/// EMU = px 75.556 both landed one pixel late, while the edges whose
+/// fractional part was below 0.5 were already correct).
+///
+/// **Still exactly one rounding site** (ARCH-REQ-18 / App K B.46, this
+/// module's own opening rule): this is not a second rounding *rule*, it is
+/// `floor` of the same exact rational, expressed through [`round_emu`]
+/// itself via the identity
+///
+/// ```text
+/// floor(num / den) == round_half_away_from_zero((2*num - den + 1) / (2*den))
+/// ```
+///
+/// which holds for every sign of `num` and every positive `den` (the `+1`
+/// is a last-place nudge that makes the tie at each half-integer resolve
+/// downward, turning "round" into "floor" — it is *not* a pixel fudge, and
+/// this module's own tests pin the identity against a hand-computed table
+/// including `0`, exact integers, exact halves and negatives). All integer
+/// arithmetic in `i128`; no floor division, no floats, no per-call-site
+/// rounding decision.
+#[must_use]
+pub fn emu_to_px_cell_scaled(emu: i64, scale_fx: i64) -> i64 {
+    let num = i128::from(emu) * i128::from(scale_fx);
+    let den = i128::from(EMU_PER_PX_AT_SCALE_1) * i128::from(SCALE_FX_ONE);
+    round_emu(2 * num - den + 1, 2 * den)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -277,5 +326,78 @@ mod tests {
         assert_eq!(emu_to_px(4763), 1); // 0.50008... -> 1
         assert_eq!(emu_to_px(-4762), 0);
         assert_eq!(emu_to_px(-4763), -1);
+    }
+
+    /// `emu_to_px_cell_scaled` really is exact `floor` of the same rational
+    /// `emu_to_px_scaled` rounds — the identity its doc comment claims,
+    /// pinned against a hand-computed table rather than trusted. The
+    /// boundary cases that make the `+1` last-place nudge necessary are the
+    /// point: exact `0`, exact integers, exact half-pixels, and negatives
+    /// (a naive "round the leading edge `c - 1/2`" formulation without the
+    /// nudge gets `0` and every exact negative integer wrong).
+    #[test]
+    fn emu_to_px_cell_scaled_is_exact_floor_including_zero_and_negatives() {
+        let px = EMU_PER_PX_AT_SCALE_1; // 9525
+        let cases: &[(i64, i64)] = &[
+            (0, 0),             // exactly 0.0 -> cell 0, NOT -1
+            (1, 0),             // 0.0001 -> 0
+            (px - 1, 0),        // 0.9998 -> 0
+            (px, 1),            // exactly 1.0 -> cell 1
+            (px + px / 2, 1),   // exactly 1.5 -> cell 1
+            (px * 2 - 1, 1),    // 1.9998 -> 1
+            (px * 2, 2),        // exactly 2.0 -> cell 2
+            (-1, -1),           // -0.0001 -> -1
+            (-px, -1),          // exactly -1.0 -> cell -1
+            (-px - 1, -2),      // -1.0001 -> -2
+            (-px - px / 2, -2), // exactly -1.5 -> cell -2
+            (-px * 2, -2),      // exactly -2.0 -> cell -2
+        ];
+        for &(emu, expected) in cases {
+            assert_eq!(
+                emu_to_px_cell_scaled(emu, SCALE_FX_ONE),
+                expected,
+                "emu={emu} must land in pixel cell {expected}"
+            );
+        }
+    }
+
+    /// The one-pixel border-offset bug this mapping closes, stated as the
+    /// two mappings' own disagreement on `Test_Examples/pptx/
+    /// lo_oox_table-shadow.pptx`'s real authored table geometry (frame
+    /// `a:off x=2032000 y=719666`, `a:gridCol w=4064000` x2, `a:tr h=370840`
+    /// — read from that fixture's own `ppt/slides/slide1.xml`). Real
+    /// PowerPoint puts each border's ink in the `floor` cell; the two edges
+    /// whose fractional part is `>= 0.5` are exactly the two that used to
+    /// paint one pixel late.
+    #[test]
+    fn emu_to_px_cell_scaled_disagrees_with_rounding_exactly_on_the_offset_edges() {
+        // (emu, exact px, nearest grid line, containing cell)
+        let cases: &[(i64, i64, i64)] = &[
+            (2_032_000, 213, 213),    // 213.333 - frac < 0.5, already agreed
+            (6_096_000, 640, 640),    // 640.000 - exact, always agreed
+            (10_160_000, 1067, 1066), // 1066.667 - frac >= 0.5: THE BUG
+            (719_666, 76, 75),        // 75.556  - frac >= 0.5: THE BUG
+            (1_090_506, 114, 114),    // 114.489 - frac < 0.5, already agreed
+        ];
+        for &(emu, nearest, cell) in cases {
+            assert_eq!(emu_to_px_scaled(emu, SCALE_FX_ONE), nearest, "emu={emu}");
+            assert_eq!(emu_to_px_cell_scaled(emu, SCALE_FX_ONE), cell, "emu={emu}");
+        }
+    }
+
+    /// Scale-correctness: the cell mapping is a real function of the exact
+    /// scaled coordinate, never a fixed per-edge nudge. At scale 2.0 the
+    /// fixture's own top edge lands in cell 151 — which is `2 * 75 + 1`,
+    /// not `2 * 75` — so any implementation that "fixed" scale 1.0 by
+    /// subtracting a constant pixel would fail here.
+    #[test]
+    fn emu_to_px_cell_scaled_is_scale_correct_not_a_fixed_nudge() {
+        let two = 2 * SCALE_FX_ONE;
+        assert_eq!(emu_to_px_cell_scaled(719_666, SCALE_FX_ONE), 75);
+        assert_eq!(emu_to_px_cell_scaled(719_666, two), 151); // 151.111, not 150
+        assert_eq!(emu_to_px_cell_scaled(10_160_000, SCALE_FX_ONE), 1066);
+        assert_eq!(emu_to_px_cell_scaled(10_160_000, two), 2133); // 2133.333
+        assert_eq!(emu_to_px_cell_scaled(6_096_000, two), 1280); // exact 1280.0
+        assert_eq!(emu_to_px_cell_scaled(1_090_506, two), 228); // 228.978
     }
 }
