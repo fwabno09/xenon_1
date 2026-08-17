@@ -22,6 +22,7 @@ use xenon_raster::backend::{
     BgTileInfo, FillToRect as RasterFillToRect, GlyphRunPaint,
     GradientPathKind as RasterGradientPathKind, GradientStop, ImageCrop, LineEndArrows,
     LinearGradient, PathGradient, Rgba8, ShadowPaint, SoftEdgePaint, StrokeStyle,
+    TileRect as RasterTileRect,
 };
 use xenon_raster::render::{
     render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows,
@@ -63,7 +64,7 @@ use crate::theme::{
     resolve_slide_stroke_styles, resolve_slide_stroke_widths, resolve_slide_strokes_with_chain,
     show_master_sp, ClrMap, ColorScheme, FillToRect as ThemeFillToRect, FontScheme,
     GradientPathKind as ThemeGradientPathKind, ResolvedGradient, ResolvedOuterShadow,
-    ResolvedPathGradient, ResolvedSoftEdge,
+    ResolvedPathGradient, ResolvedSoftEdge, TileRect as ThemeTileRect,
 };
 
 /// How many evenly spaced samples [`densify_gradient_stops`] generates
@@ -1325,12 +1326,24 @@ fn densify_resolved_path_gradients(
                 ThemeGradientPathKind::Shape => RasterGradientPathKind::Shape,
             };
             let ThemeFillToRect { l, t, r, b } = grad.fill_to_rect;
+            let ThemeTileRect {
+                l: tl,
+                t: tt,
+                r: tr,
+                b: tb,
+            } = grad.tile_rect;
             (
                 id,
                 PathGradient {
                     stops,
                     path_kind,
                     fill_to_rect: RasterFillToRect { l, t, r, b },
+                    tile_rect: RasterTileRect {
+                        l: tl,
+                        t: tt,
+                        r: tr,
+                        b: tb,
+                    },
                 },
             )
         })

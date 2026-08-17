@@ -4017,13 +4017,38 @@ pub struct FillToRect {
     pub b: i64,
 }
 
+/// `a:gradFill/a:tileRect`, unresolved raw percentages -- [`FillToRect`]'s
+/// outer-edge sibling, parsed with the identical `CT_RelativeRect`
+/// inset grammar. Where `a:fillToRect` is the rectangle the gradient's
+/// **first** stop collapses onto, `a:tileRect` is the rectangle its
+/// **last** stop expands out to; both default to every edge `0` (i.e.
+/// the shape's own bounding box) when absent.
+///
+/// **Negative insets are the interesting case and are deliberately kept
+/// as authored**: PowerPoint's own "radial gradient anchored at one
+/// corner" emits `<a:tileRect r="-100000" b="-100000"/>` alongside
+/// `<a:fillToRect l="100000" t="100000"/>`, which expands the outer
+/// rectangle to twice the shape's own width and height so the gradient
+/// keeps growing well past the shape's own edge. Dropping the element
+/// (this engine's behaviour before this type existed) shrinks the last
+/// stop's ring to the shape box and visibly mis-sizes the rings -- see
+/// [`crate::render`]'s own path-gradient regression test citing
+/// `Test_Examples/pptx/poi_minimal-gradient-fill-issue.pptx`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TileRect {
+    pub l: i64,
+    pub t: i64,
+    pub r: i64,
+    pub b: i64,
+}
+
 /// Scan `text` (an `<a:gradFill>...</a:gradFill>` span) for its `a:path`
 /// child's `@path` kind plus its own `a:fillToRect` child (if any).
 /// `None` when there is no `a:path` at all (this shape's own choice is
 /// `a:lin`, [`parse_gs_lst_and_lin`]'s own kind instead), or `@path`
 /// itself is absent/unrecognized (a malformed document this function
 /// does not guess at).
-fn parse_path_and_fill_to_rect(text: &str) -> Option<(GradientPathKind, FillToRect)> {
+fn parse_path_and_fill_to_rect(text: &str) -> Option<(GradientPathKind, FillToRect, TileRect)> {
     let path_start = find_tag_start(text, "path")?; // a:lin: not this function's own kind
     let path_kind = match extract_own_attr(text, path_start, "path").as_deref() {
         Some("circle") => GradientPathKind::Circle,
@@ -4050,7 +4075,27 @@ fn parse_path_and_fill_to_rect(text: &str) -> Option<(GradientPathKind, FillToRe
         },
         None => FillToRect::default(),
     };
-    Some((path_kind, fill_to_rect))
+    // `a:tileRect` is a *sibling* of `a:path` under `a:gradFill` (not a
+    // child of it), so it is looked up against the whole gradFill span
+    // rather than `path_span`.
+    let tile_rect = match find_tag_start(text, "tileRect") {
+        Some(rect_start) => TileRect {
+            l: extract_own_attr(text, rect_start, "l")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0),
+            t: extract_own_attr(text, rect_start, "t")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0),
+            r: extract_own_attr(text, rect_start, "r")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0),
+            b: extract_own_attr(text, rect_start, "b")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0),
+        },
+        None => TileRect::default(),
+    };
+    Some((path_kind, fill_to_rect, tile_rect))
 }
 
 /// A shape's own `p:spPr/a:gradFill` when it uses `a:path` (unresolved):
@@ -4066,6 +4111,8 @@ pub struct PathGradientFill {
     pub path_kind: GradientPathKind,
     /// `a:path/a:fillToRect`, or every edge `0` when absent.
     pub fill_to_rect: FillToRect,
+    /// `a:gradFill/a:tileRect`, or every edge `0` when absent.
+    pub tile_rect: TileRect,
 }
 
 /// Scan a shape's `p:spPr` [`UnknownBag`] for its `a:gradFill` child and
@@ -4084,7 +4131,7 @@ pub fn shape_path_grad_fill(sp_pr_bag: &UnknownBag) -> Option<PathGradientFill> 
         .map(|e| e.bytes.as_slice())?;
     let text = std::str::from_utf8(grad_bytes).ok()?;
     let stops = parse_gs_lst(text)?;
-    let (path_kind, fill_to_rect) = parse_path_and_fill_to_rect(text)?;
+    let (path_kind, fill_to_rect, tile_rect) = parse_path_and_fill_to_rect(text)?;
     if path_kind != GradientPathKind::Circle {
         return None; // rect/shape: recognized, not yet given real geometry
     }
@@ -4092,6 +4139,7 @@ pub fn shape_path_grad_fill(sp_pr_bag: &UnknownBag) -> Option<PathGradientFill> 
         stops,
         path_kind,
         fill_to_rect,
+        tile_rect,
     })
 }
 
@@ -4111,6 +4159,8 @@ pub struct ResolvedPathGradient {
     pub path_kind: GradientPathKind,
     /// `a:path/a:fillToRect`, or every edge `0` when absent.
     pub fill_to_rect: FillToRect,
+    /// `a:gradFill/a:tileRect`, or every edge `0` when absent.
+    pub tile_rect: TileRect,
 }
 
 /// Fully resolve a shape's `path="circle"` gradient ([`shape_path_grad_fill`]):
@@ -4142,6 +4192,7 @@ pub fn resolve_shape_path_gradient_fill(
         stops,
         path_kind: grad.path_kind,
         fill_to_rect: grad.fill_to_rect,
+        tile_rect: grad.tile_rect,
     })
 }
 
