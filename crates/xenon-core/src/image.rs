@@ -25,16 +25,21 @@
 //! anything neither format recognizes (see that module's own doc
 //! comment).
 
+use xenon_layout::color::ResolvedColor;
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
 use xenon_model::tree::{Picture, Shape, ShapeNode, ShapeTree, SrcRect};
-use xenon_raster::backend::{BgFillRect as RasterBgFillRect, BgTileInfo as RasterBgTileInfo, ImageCrop};
+use xenon_raster::backend::{
+    BgFillRect as RasterBgFillRect, BgTileInfo as RasterBgTileInfo, Duotone as RasterDuotone,
+    ImageCrop, Rgba8,
+};
 use xenon_xml::rawtree::RawTree;
 
 use crate::theme::{
-    bg_blip_fill, bg_blip_fill_fill_rect, bg_blip_fill_tile, bg_style_ref, bg_style_slot_blip_embed,
-    bg_style_slot_blip_fill_rect, bg_style_slot_blip_tile, shape_blip_fill_grayscl,
-    shape_blip_fill_rid, BgFillRect, BgTileInfo,
+    bg_blip_fill, bg_blip_fill_fill_rect, bg_blip_fill_tile, bg_style_ref,
+    bg_style_slot_blip_duotone, bg_style_slot_blip_embed, bg_style_slot_blip_fill_rect,
+    bg_style_slot_blip_tile, shape_blip_fill_grayscl, shape_blip_fill_rid, BgFillRect, BgTileInfo,
+    ClrMap, ColorScheme, ResolvedDuotone,
 };
 
 /// [`SrcRect`] (`xenon-model`'s own mined `p:blipFill/a:srcRect`) plus a
@@ -85,6 +90,26 @@ fn to_bg_fill_rect(info: BgFillRect) -> RasterBgFillRect {
         t_pct1000: info.t_pct1000,
         r_pct1000: info.r_pct1000,
         b_pct1000: info.b_pct1000,
+    }
+}
+
+/// [`to_bg_fill_rect`]'s own sibling for the `a:blip/a:duotone` case:
+/// [`crate::theme::ResolvedDuotone`] (this crate's own fully-resolved
+/// two-endpoint shape, all `phClr` substitution and every color-transform
+/// op already applied) -> [`RasterDuotone`] (the raster crate's own
+/// identically-shaped paint-parameter copy) — a plain field-by-field
+/// copy across the crate boundary, both endpoints already plain 8-bit
+/// sRGB + alpha, nothing left to resolve or convert.
+fn to_duotone(d: ResolvedDuotone) -> RasterDuotone {
+    let to_rgba = |c: ResolvedColor| Rgba8 {
+        r: c.r,
+        g: c.g,
+        b: c.b,
+        a: c.a,
+    };
+    RasterDuotone {
+        color1: to_rgba(d.color1),
+        color2: to_rgba(d.color2),
     }
 }
 
@@ -285,13 +310,35 @@ fn resolve_embed_bytes(package: &Package, part_name: &str, rid: &str) -> Option<
 /// missing/unresolvable theme still lets the pre-existing direct-`bgPr`
 /// path above resolve exactly as before.
 ///
-/// **`a:duotone` is not applied**: the motivating fixture's own
-/// `a:blipFill` wraps its `a:blip` in `<a:duotone>` (a two-color,
-/// `phClr`-substituted recolor effect) — this function returns the raw,
-/// un-recolored image bytes regardless, same disclosed scope as
-/// [`crate::theme::bg_style_slot_blip_embed`]'s own doc comment states.
-/// A real, disclosed improvement over the prior fully-blank background,
-/// not a complete fix of this fixture's exact appearance.
+/// **`a:duotone` recolor, this run**: the returned tuple's own fourth
+/// element is the style-matrix-indirected `a:blip/a:duotone` effect
+/// (ECMA-376 §20.1.8.23), fully resolved to its two endpoint colors by
+/// [`crate::theme::bg_style_slot_blip_duotone`] against the `p:bgRef`'s
+/// own color child as the `phClr` substitution source — which is why this
+/// function now takes `clr_map`/`scheme` (the same two total-with-defaults
+/// values the caller already computed for the solid-color background
+/// chain; a duotone's colors resolve through exactly the same scheme
+/// lookup every other color in this deck does). `None` whenever that blip
+/// authors no `a:duotone` at all — the overwhelmingly common case, in
+/// which the decoded image paints unrecolored exactly as before.
+///
+/// This closes the gap the previous run disclosed here. The motivating
+/// fixture's own `a:blipFill` wraps its `a:blip` in an `<a:duotone>`
+/// whose two `phClr` children substitute `p:bgRef`'s `<a:schemeClr
+/// val="bg2"/>` (-> `p:clrMap` `bg2="dk2"` -> theme1's `a:dk2`
+/// `#1E5155`); real PowerPoint paints that slide's background as a dark
+/// navy field with a lighter diagonal-edged highlight, where this engine
+/// painted the raw, light/neutral source JPEG — 99.01% of pixels
+/// differing on a real PowerPoint 16.0 COM-automation export diff, the
+/// single largest remaining whole-slide gap in this corpus. The pixel
+/// half is `xenon_raster::image::apply_duotone`.
+///
+/// Scope, unchanged and still disclosed: only the *style-matrix-
+/// indirected* background path reads a duotone. A duotone on a direct
+/// `p:bgPr/a:blipFill`, on a shape's own `a:blipFill`, or on a `p:pic`'s
+/// blip is still not read, and no other `a:blip` effect child
+/// (`a:alphaModFix`, `a:biLevel`, `a:clrChange`, `a:lum`, ...) is read
+/// anywhere.
 ///
 /// **`a:stretch/a:fillRect` inset, this run**: the returned triple's own
 /// third element ([`RasterBgFillRect`]) is the winning level's own
@@ -332,7 +379,14 @@ pub fn resolve_slide_background_image(
     theme_tree: Option<&RawTree>,
     theme_part_name: Option<&str>,
     package: &Package,
-) -> Option<(Vec<u8>, Option<RasterBgTileInfo>, RasterBgFillRect)> {
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<(
+    Vec<u8>,
+    Option<RasterBgTileInfo>,
+    RasterBgFillRect,
+    Option<RasterDuotone>,
+)> {
     let levels: [(Option<&RawTree>, Option<&str>); 3] = [
         (Some(slide_tree), Some(slide_part_name)),
         (layout_tree, layout_part_name),
@@ -356,7 +410,12 @@ pub fn resolve_slide_background_image(
                 let fill_rect = bg_blip_fill_fill_rect(t)
                     .map(to_bg_fill_rect)
                     .unwrap_or(RasterBgFillRect::ZERO);
-                return Some((bytes, tile, fill_rect));
+                // A *direct* `p:bgPr/a:blipFill` has no `p:bgRef` and so
+                // no `phClr` substitution source at all -- a duotone here
+                // would need its own literal-color-only contract, a
+                // disclosed gap (this function's own doc comment), never
+                // a silently mis-substituted color.
+                return Some((bytes, tile, fill_rect, None));
             }
             // `bg_blip_fill` found nothing at this level — either this
             // level's own `p:bg` is absent, or (`EG_BackgroundProperties`
@@ -373,7 +432,22 @@ pub fn resolve_slide_background_image(
             let fill_rect = bg_style_slot_blip_fill_rect(theme_t, style_ref.idx)
                 .map(to_bg_fill_rect)
                 .unwrap_or(RasterBgFillRect::ZERO);
-            Some((bytes, tile, fill_rect))
+            // ECMA-376 §20.1.8.23 `a:blip/a:duotone`, resolved against
+            // this same `p:bgRef`'s own color child (`style_ref.fill`) as
+            // the `phClr` substitution source -- the same winning level's
+            // own style-matrix entry `bytes` itself just resolved from,
+            // never mixed across levels, exactly the posture `tile` and
+            // `fill_rect` already have. `None` (no `a:duotone` authored)
+            // paints the decoded image unrecolored, as before.
+            let duotone = bg_style_slot_blip_duotone(
+                theme_t,
+                style_ref.idx,
+                &style_ref.fill,
+                clr_map,
+                scheme,
+            )
+            .map(to_duotone);
+            Some((bytes, tile, fill_rect, duotone))
         })();
         if resolved.is_some() {
             return resolved;

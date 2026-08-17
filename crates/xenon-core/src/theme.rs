@@ -2214,6 +2214,101 @@ fn outer_shadow_attrs(attrs: &[RawAttr]) -> (i64, i64, i64) {
     (attr_i64(b"blurRad"), attr_i64(b"dist"), attr_i64(b"dir"))
 }
 
+/// Those of `children` that are an ECMA-376 `EG_ColorChoice` member, in
+/// document order — the same four members this module resolves anywhere
+/// else (`a:schemeClr`/`a:srgbClr`/`a:sysClr`/`a:prstClr`; `a:hslClr`/
+/// `a:scrgbClr` remain unresolved everywhere in this crate, unchanged).
+/// Most `EG_ColorChoice`-bearing parents (`a:outerShdw`, `a:solidFill`)
+/// permit exactly one; [`bg_style_slot_blip_duotone`]'s own `a:duotone`
+/// is the one parent that requires exactly **two**, which is why this
+/// returns the whole ordered list rather than just the first match.
+fn color_choice_children(tree: &RawTree, children: &[usize]) -> Vec<usize> {
+    children
+        .iter()
+        .copied()
+        .filter(|&c| {
+            matches!(&tree.node(c).kind, RawKind::Element { name, .. }
+                if matches!(local_tag(name), b"schemeClr" | b"srgbClr" | b"sysClr" | b"prstClr"))
+        })
+        .collect()
+}
+
+/// Resolve one already-located `EG_ColorChoice` element node that sits
+/// inside a *theme* style-matrix entry, performing the `phClr`
+/// substitution against `ref_color` (the referencing site's own color
+/// child — a shape's `a:effectRef`/`a:fillRef` color, or a background's
+/// `p:bgRef` color). When the node is `<a:schemeClr val="phClr">`,
+/// substituting `phClr` means substituting the **entire** reference: its
+/// base color, its own transform ops first, then this node's own
+/// transform-child ops on top — one ordered chain, the exact composition
+/// this module's own top doc comment states and that
+/// [`resolve_shape_line_color_full`]/[`resolve_bg_full`] already use for
+/// the fill and line categories. A literal `srgbClr`/`sysClr`/`prstClr`,
+/// or a non-`phClr` `schemeClr`, resolves entirely on its own and
+/// `ref_color` goes unused.
+///
+/// `None` for a node that is not one of the four resolvable
+/// `EG_ColorChoice` members, a missing/malformed `@val`/`@lastClr`, an
+/// unknown `a:prstClr` name, or a base color that does not resolve
+/// through `clr_map`/`scheme` — an honest unresolved, never a guess.
+///
+/// Extracted from [`effect_style_slot_outer_shadow`] (its sole original
+/// home) when [`bg_style_slot_blip_duotone`] needed the identical
+/// `phClr`-substituting resolution for each of an `a:duotone`'s own two
+/// color children — one resolver, two callers, rather than a second
+/// parallel copy of the substitution rule.
+fn resolve_phclr_color_node(
+    tree: &RawTree,
+    color_node: usize,
+    ref_color: &FillRef,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedColor> {
+    let RawKind::Element {
+        name: color_name,
+        attrs: color_attrs,
+        ..
+    } = &tree.node(color_node).kind
+    else {
+        return None;
+    };
+    let attr_str = |name: &[u8]| -> Option<String> {
+        color_attrs
+            .iter()
+            .find(|a| a.name.as_slice() == name)
+            .and_then(|a| std::str::from_utf8(&a.value_raw).ok())
+            .map(str::to_string)
+    };
+    let entry_ops = color_transform_ops_from_children(tree, color_node);
+    let (base, ops) = match local_tag(color_name) {
+        b"schemeClr" => {
+            let val = attr_str(b"val")?;
+            if val == "phClr" {
+                let mut ops = ref_color.transforms.clone();
+                ops.extend(entry_ops);
+                (ref_color.base.clone(), ops)
+            } else {
+                (FillColorRef::Scheme(val), entry_ops)
+            }
+        }
+        b"srgbClr" => (
+            FillColorRef::Srgb(parse_hex_rgb(&attr_str(b"val")?)?),
+            entry_ops,
+        ),
+        b"sysClr" => (
+            FillColorRef::Srgb(parse_hex_rgb(&attr_str(b"lastClr")?)?),
+            entry_ops,
+        ),
+        b"prstClr" => (
+            FillColorRef::Srgb(preset_color_rgb(&attr_str(b"val")?)?),
+            entry_ops,
+        ),
+        _ => return None,
+    };
+    let rgb = resolve_fill_color_ref(&base, clr_map, scheme)?;
+    Some(apply_color_transforms((rgb.r, rgb.g, rgb.b), &ops))
+}
+
 /// If `a:fmtScheme/a:effectStyleLst`'s `idx`-th entry authors an
 /// `a:effectLst/a:outerShdw`, resolve it fully against `ref_color` (the
 /// shape's own `a:effectRef` child color): parse `blurRad`/`dist`/`dir`
@@ -2250,57 +2345,8 @@ pub fn effect_style_slot_outer_shadow(
     let (blur_emu, dist, dir) = outer_shadow_attrs(attrs);
     // The a:outerShdw's own EG_ColorChoice child (required by schema;
     // absent -> unresolvable, not defaulted).
-    let color_node = children.iter().copied().find(|&c| {
-        matches!(&theme_tree.node(c).kind, RawKind::Element { name, .. }
-            if matches!(local_tag(name), b"schemeClr" | b"srgbClr" | b"sysClr" | b"prstClr"))
-    })?;
-    let RawKind::Element {
-        name: color_name,
-        attrs: color_attrs,
-        ..
-    } = &theme_tree.node(color_node).kind
-    else {
-        return None;
-    };
-    let attr_str = |name: &[u8]| -> Option<String> {
-        color_attrs
-            .iter()
-            .find(|a| a.name.as_slice() == name)
-            .and_then(|a| std::str::from_utf8(&a.value_raw).ok())
-            .map(str::to_string)
-    };
-    let entry_ops = color_transform_ops_from_children(theme_tree, color_node);
-    let (base, ops) = match local_tag(color_name) {
-        b"schemeClr" => {
-            let val = attr_str(b"val")?;
-            if val == "phClr" {
-                // Substituting phClr means substituting the entire
-                // effectRef color reference: its base, its own ops
-                // first, then the entry's own ops on top (the module
-                // docs' composition note, same as fill/line).
-                let mut ops = ref_color.transforms.clone();
-                ops.extend(entry_ops);
-                (ref_color.base.clone(), ops)
-            } else {
-                (FillColorRef::Scheme(val), entry_ops)
-            }
-        }
-        b"srgbClr" => (
-            FillColorRef::Srgb(parse_hex_rgb(&attr_str(b"val")?)?),
-            entry_ops,
-        ),
-        b"sysClr" => (
-            FillColorRef::Srgb(parse_hex_rgb(&attr_str(b"lastClr")?)?),
-            entry_ops,
-        ),
-        b"prstClr" => (
-            FillColorRef::Srgb(preset_color_rgb(&attr_str(b"val")?)?),
-            entry_ops,
-        ),
-        _ => return None,
-    };
-    let rgb = resolve_fill_color_ref(&base, clr_map, scheme)?;
-    let color = apply_color_transforms((rgb.r, rgb.g, rgb.b), &ops);
+    let color_node = *color_choice_children(theme_tree, children).first()?;
+    let color = resolve_phclr_color_node(theme_tree, color_node, ref_color, clr_map, scheme)?;
     let (dx_emu, dy_emu) = shadow_offset_emu(dist, dir);
     Some(ResolvedOuterShadow {
         color,
@@ -3127,12 +3173,13 @@ pub fn bg_style_slot_phclr_ops(theme_tree: &RawTree, idx: u32) -> Option<Vec<Col
 /// job, not this function's), same present-but-wrong-kind posture as
 /// that sibling.
 ///
-/// **`a:duotone` (or any other blip-effect child) is deliberately not
-/// read or applied here at all** -- a `phClr`-substituted two-color
-/// recolor of the raw image, a real, separate, disclosed gap (see this
-/// module's own top doc comment / `docs/PROGRESS.md`'s entry for this
-/// run): the caller paints the raw, un-recolored image bytes, a real
-/// improvement over the prior fully-blank background even without it.
+/// This function reads only the `r:embed` id; the same `a:blip`'s own
+/// `a:duotone` recolor child is [`bg_style_slot_blip_duotone`]'s job (a
+/// dedicated, independent sibling reader, the same one-reader-per-
+/// parameter split [`bg_style_slot_blip_tile`]/
+/// [`bg_style_slot_blip_fill_rect`] already have). Other `a:blip` effect
+/// children (`a:alphaModFix`, `a:biLevel`, `a:clrChange`, `a:lum`, ...)
+/// remain deliberately unread -- disclosed gaps, unchanged by this run.
 #[must_use]
 pub fn bg_style_slot_blip_embed(theme_tree: &RawTree, idx: u32) -> Option<String> {
     let node = if idx > 1000 {
@@ -3143,6 +3190,109 @@ pub fn bg_style_slot_blip_embed(theme_tree: &RawTree, idx: u32) -> Option<String
     let text = std::str::from_utf8(theme_tree.bytes(theme_tree.node(node).span)).ok()?;
     let blip_start = find_tag_start(text, "blip")?;
     extract_own_attr(text, blip_start, "r:embed")
+}
+
+/// An `a:duotone` blip effect fully resolved to its own two endpoint
+/// colors -- ECMA-376 §20.1.8.23. `a:duotone` maps the source image's
+/// own *luminance* onto a two-color ramp: a pixel of luminance 0 (black)
+/// paints [`ResolvedDuotone::color1`], a pixel of luminance 1 (white)
+/// paints [`ResolvedDuotone::color2`], and every value between
+/// interpolates linearly, per channel. It is a recolor of the whole
+/// image, not a tint applied over it -- the source image's own hues are
+/// discarded entirely, only its luminance survives.
+///
+/// Resolution happens here, at the theme layer, so the raster layer
+/// receives two plain sRGB colors and never needs a color resolver of its
+/// own -- the same "resolve in core, carry a typed value, apply at paint
+/// time" split [`crate::theme::shape_blip_fill_grayscl`] ->
+/// `xenon_raster::image::apply_grayscale` already established for
+/// `a:grayscl`. `xenon_raster::image::apply_duotone` is the pixel half.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedDuotone {
+    /// The `a:duotone`'s **first** color child, fully resolved -- the
+    /// color a fully *black* source pixel (luminance 0) paints.
+    pub color1: ResolvedColor,
+    /// The `a:duotone`'s **second** color child, fully resolved -- the
+    /// color a fully *white* source pixel (luminance 255) paints.
+    pub color2: ResolvedColor,
+}
+
+/// [`bg_style_slot_blip_embed`]'s own `a:duotone` sibling: the same
+/// resolved style-matrix `blipFill` entry's `a:blip/a:duotone` recolor
+/// effect, both of its color children fully resolved against
+/// `ref_color` (the `p:bgRef`'s own color child, the `phClr` substitution
+/// source) via [`resolve_phclr_color_node`] -- the identical
+/// `phClr`-substitution + transform-op composition
+/// [`effect_style_slot_outer_shadow`] performs for the effect category,
+/// literally the same function, not a parallel copy.
+///
+/// The motivating real fixture is `Test_Examples/pptx/
+/// lo_sd_tdf123684.pptx`, whose `slideMaster1.xml` authors `<p:bgRef
+/// idx="1003"><a:schemeClr val="bg2"/></p:bgRef>` against a theme whose
+/// `a:bgFillStyleLst`'s third entry is the `a:blipFill` whose blip reads
+/// (confirmed verbatim against that file's own `ppt/theme/theme1.xml`,
+/// not assumed):
+///
+/// ```xml
+/// <a:blip r:embed="rId1"><a:duotone>
+///   <a:schemeClr val="phClr"><a:shade val="69000"/><a:hueMod val="108000"/>
+///     <a:satMod val="164000"/><a:lumMod val="74000"/></a:schemeClr>
+///   <a:schemeClr val="phClr"><a:tint val="96000"/><a:hueMod val="88000"/>
+///     <a:satMod val="140000"/><a:lumMod val="132000"/></a:schemeClr>
+/// </a:duotone></a:blip>
+/// ```
+///
+/// Both children are `phClr`, so both substitute that `p:bgRef`'s own
+/// `<a:schemeClr val="bg2"/>` -> `p:clrMap` `bg2="dk2"` -> theme1's own
+/// `a:dk2` `<a:srgbClr val="1E5155"/>`, each then running its own
+/// four-op chain. Before this run the raw, un-recolored JPEG painted
+/// instead, which is why that slide differed from real PowerPoint on
+/// essentially every pixel even though its geometry was already right.
+///
+/// `None` when `idx` addresses a non-`blipFill` entry, when that entry's
+/// blip authors no `a:duotone` at all (the overwhelmingly common case --
+/// paint the decoded image unrecolored, exactly as before), when the
+/// `a:duotone` carries fewer than two resolvable `EG_ColorChoice`
+/// children (schema requires exactly two; a malformed one is an honest
+/// unresolved, never a half-applied recolor), or when either color fails
+/// to resolve.
+///
+/// **Scope**: the style-matrix-indirected *background* path only. A
+/// duotone on a direct `p:bgPr/a:blipFill`, on a shape's own
+/// `a:blipFill`, or on a `p:pic`'s blip is not read here -- disclosed,
+/// unchanged gaps (a direct, non-style-matrix site also has no `phClr`
+/// substitution source at all, so it would need its own literal-color-only
+/// contract rather than this function's).
+#[must_use]
+pub fn bg_style_slot_blip_duotone(
+    theme_tree: &RawTree,
+    idx: u32,
+    ref_color: &FillRef,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedDuotone> {
+    let node = if idx > 1000 {
+        find_style_list_blip_node(theme_tree, b"bgFillStyleLst", idx - 1000)
+    } else {
+        find_style_list_blip_node(theme_tree, b"fillStyleLst", idx)
+    }?;
+    // `a:blip` is a direct child of `a:blipFill`, and `a:duotone` a
+    // direct child of that -- direct-child lookups (not a recursive
+    // descent) so a sibling fill mode's own nested colors can never be
+    // mistaken for the duotone's.
+    let blip = element_child_by_local_name(theme_tree, node, b"blip")?;
+    let duotone = element_child_by_local_name(theme_tree, blip, b"duotone")?;
+    let RawKind::Element { children, .. } = &theme_tree.node(duotone).kind else {
+        return None;
+    };
+    let colors = color_choice_children(theme_tree, children);
+    // Exactly two, in document order: first = luminance 0, second =
+    // luminance 1. Fewer than two cannot be interpolated between.
+    let (&n1, &n2) = (colors.first()?, colors.get(1)?);
+    Some(ResolvedDuotone {
+        color1: resolve_phclr_color_node(theme_tree, n1, ref_color, clr_map, scheme)?,
+        color2: resolve_phclr_color_node(theme_tree, n2, ref_color, clr_map, scheme)?,
+    })
 }
 
 /// [`bg_style_slot_blip_embed`]'s own `a:tile` sibling -- the same

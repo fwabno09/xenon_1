@@ -40,7 +40,7 @@
 //! progressive-JPEG scan-count DoS vector, rather than disabling it (see
 //! [`decode_jpeg`]'s own doc comment for the full account).
 
-use crate::backend::{ImageCrop, ImagePaint};
+use crate::backend::{Duotone, ImageCrop, ImagePaint};
 
 /// MEDIA-REQ-4(e)'s own stated default pixel-count budget.
 pub const MAX_DECODED_PIXELS: u64 = 100_000_000;
@@ -736,10 +736,90 @@ pub(crate) fn apply_grayscale(premultiplied_rgba: &mut [u8]) {
     }
 }
 
+/// `a:blip/a:duotone` (ECMA-376 §20.1.8.23) — recolor every pixel of an
+/// already-decoded [`crate::backend::ImagePaint::premultiplied_rgba`]
+/// buffer in place onto the two-color ramp `duotone` carries
+/// (`xenon_core::theme::bg_style_slot_blip_duotone`, which has already
+/// done all `phClr` substitution and every `a:shade`/`a:tint`/`a:hueMod`/
+/// `a:satMod`/`a:lumMod` transform — this function resolves no colors).
+///
+/// The source pixel's own **luminance** is the only thing that survives:
+/// `out = color1 + (y / 255) * (color2 - color1)` per channel, so a black
+/// source pixel paints `color1` exactly, a white one paints `color2`
+/// exactly, and mid-grays interpolate linearly. The image's own hues are
+/// discarded — this is a recolor, not a tint laid over the original.
+///
+/// `y` is the **same ITU-R BT.601 integer luma [`apply_grayscale`] uses**,
+/// `y = (299*r + 587*g + 114*b + 500) / 1000`, deliberately the identical
+/// formula so the two blip recolor effects stay mutually consistent (a
+/// duotone between pure black and pure white is exactly `a:grayscl`).
+/// All arithmetic is integer; each `/255` divide rounds half-up via the
+/// doubled `(v * 2 + 255) / 510` form (255 is odd, so unlike
+/// [`apply_grayscale`]'s own `+500)/1000` there is no integer half to add
+/// directly). No `f32`/`f64` anywhere, same as every other paint-time
+/// pixel path in this module.
+///
+/// **Premultiplied-alpha handling**: unlike [`apply_grayscale`] (which
+/// documents computing luma straight off the already-alpha-scaled
+/// channels), this un-premultiplies to straight sRGB8 *before* taking
+/// luma and re-premultiplies by the untouched source alpha afterward, so
+/// a partially-transparent source recolors by its own true color rather
+/// than by an alpha-darkened one. For a fully opaque pixel (`a == 255`)
+/// the round trip is the exact identity, so the two effects agree
+/// bit-for-bit on every opaque image — including this feature's own
+/// motivating fixture, whose background is a JPEG and therefore has no
+/// alpha channel at all ([`decode_jpeg`]'s own doc comment). A fully
+/// transparent pixel (`a == 0`) is left untouched: its premultiplied
+/// channels are already `0`, it has no recoverable color to recolor, and
+/// it must stay invisible.
+///
+/// The source alpha is **preserved exactly**. A duotone endpoint color
+/// carrying its own `a:alpha` transform is not composed into pixel
+/// coverage here — a disclosed, narrower scope (no fixture in this corpus
+/// authors one; the motivating theme's own two colors carry only
+/// `shade`/`tint`/`hueMod`/`satMod`/`lumMod`), not a correctness claim.
+pub(crate) fn apply_duotone(premultiplied_rgba: &mut [u8], duotone: &Duotone) {
+    // Round-half-up integer divide by 255, via doubling (255 is odd).
+    let div255 = |v: u32| -> u32 { (v * 2 + 255) / 510 };
+    let (c1, c2) = (duotone.color1, duotone.color2);
+    // The ramp depends only on `y`, and `y` has just 256 possible values,
+    // so the whole per-channel interpolation is precomputed once per
+    // call rather than per pixel (a full-canvas background is millions of
+    // pixels; this is 256 iterations). Deterministic and allocation-free
+    // in the hot loop.
+    let mut ramp = [[0u8; 3]; 256];
+    for (y, out) in ramp.iter_mut().enumerate() {
+        let y = u32::try_from(y).unwrap_or(0);
+        // e0 + y*(e1-e0)/255, kept non-negative by weighting both
+        // endpoints instead of subtracting: (e0*(255-y) + e1*y) / 255.
+        // The result is always <= 255, so the u8 narrowing cannot lose.
+        let lerp = |e0: u8, e1: u8| -> u8 {
+            u8::try_from(div255(u32::from(e0) * (255 - y) + u32::from(e1) * y)).unwrap_or(u8::MAX)
+        };
+        *out = [lerp(c1.r, c2.r), lerp(c1.g, c2.g), lerp(c1.b, c2.b)];
+    }
+    for px in premultiplied_rgba.chunks_exact_mut(4) {
+        let a = u32::from(px[3]);
+        if a == 0 {
+            continue; // fully transparent: no color to recolor, stays invisible
+        }
+        // Un-premultiply to straight sRGB8 (exact identity when a == 255).
+        let straight = |c: u8| -> u32 { ((u32::from(c) * 255 + a / 2) / a).min(255) };
+        let (r, g, b) = (straight(px[0]), straight(px[1]), straight(px[2]));
+        let y = (299 * r + 587 * g + 114 * b + 500) / 1000;
+        let mapped = ramp[usize::try_from(y).unwrap_or(0).min(255)];
+        // Re-premultiply by the source alpha, which this effect preserves.
+        for i in 0..3 {
+            px[i] = u8::try_from(div255(u32::from(mapped[i]) * a)).unwrap_or(u8::MAX);
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::backend::Rgba8;
 
     /// Hand-encodes a tiny PNG in memory (via the already-approved `png`
     /// encoder this crate's own `render.rs` already uses for output) so
@@ -1177,6 +1257,165 @@ mod tests {
         apply_grayscale(&mut pixels);
         assert_eq!(&pixels[0..4], &[255, 255, 255, 255]);
         assert_eq!(&pixels[4..8], &[0, 0, 0, 255]);
+    }
+
+    // ---- apply_duotone -----------------------------------------------
+
+    /// `a:duotone`'s two defining endpoints, the only two values ECMA-376
+    /// §20.1.8.23 fixes exactly: a fully **black** source pixel
+    /// (luminance 0) must paint the first color verbatim, a fully
+    /// **white** one (luminance 255) the second color verbatim -- no
+    /// blending, no off-by-one, for any endpoint pair. Uses two
+    /// deliberately unrelated, non-gray colors so a channel swap or a
+    /// reversed ramp cannot pass.
+    #[test]
+    fn apply_duotone_maps_black_to_color1_and_white_to_color2_exactly() {
+        let duotone = Duotone {
+            color1: Rgba8 {
+                r: 13,
+                g: 41,
+                b: 46,
+                a: 255,
+            },
+            color2: Rgba8 {
+                r: 231,
+                g: 246,
+                b: 247,
+                a: 255,
+            },
+        };
+        let mut pixels = vec![
+            0, 0, 0, 255, // black -> color1
+            255, 255, 255, 255, // white -> color2
+        ];
+        apply_duotone(&mut pixels, &duotone);
+        assert_eq!(
+            &pixels[0..4],
+            &[13, 41, 46, 255],
+            "black -> color1 verbatim"
+        );
+        assert_eq!(
+            &pixels[4..8],
+            &[231, 246, 247, 255],
+            "white -> color2 verbatim"
+        );
+    }
+
+    /// The ramp's midpoint, independently hand-computed rather than
+    /// re-derived from the function's own arithmetic. A mid-gray source
+    /// pixel `(128,128,128)` has BT.601 luma
+    /// `y = (299*128 + 587*128 + 114*128 + 500)/1000 = (128000 + 500)/1000
+    /// = 128`. Interpolating black->white endpoints `0`/`200` at `y=128`:
+    /// `(0*(255-128) + 200*128) / 255 = 25600/255 = 100.39...`, which the
+    /// documented round-half-up divide takes to `100`
+    /// (`(25600*2 + 255)/510 = 51455/510 = 100`). All three channels use
+    /// the same `y`, so an endpoint pair of `(0,0,0)`/`(200,120,40)` must
+    /// give `(100, 60, 20)`: `(120*128*2+255)/510 = 30975/510 = 60` and
+    /// `(40*128*2+255)/510 = 10495/510 = 20`.
+    #[test]
+    fn apply_duotone_interpolates_a_mid_gray_pixel_at_the_hand_computed_ramp_position() {
+        let duotone = Duotone {
+            color1: Rgba8 {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 255,
+            },
+            color2: Rgba8 {
+                r: 200,
+                g: 120,
+                b: 40,
+                a: 255,
+            },
+        };
+        let mut pixels = vec![128, 128, 128, 255];
+        apply_duotone(&mut pixels, &duotone);
+        assert_eq!(pixels, vec![100, 60, 20, 255]);
+    }
+
+    /// A duotone whose endpoints are pure black and pure white is, by
+    /// definition, exactly [`apply_grayscale`] -- the identity that keeps
+    /// the two blip recolor effects mutually consistent (both use the same
+    /// ITU-R BT.601 integer luma, see [`apply_duotone`]'s own doc
+    /// comment). Checked over a *real* decoded photo, every pixel, not a
+    /// hand-picked few: any divergence in the luma formula or the ramp
+    /// arithmetic between the two functions breaks this.
+    #[test]
+    fn apply_duotone_between_black_and_white_equals_apply_grayscale_on_a_real_photo() {
+        let black_to_white = Duotone {
+            color1: Rgba8 {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 255,
+            },
+            color2: Rgba8 {
+                r: 255,
+                g: 255,
+                b: 255,
+                a: 255,
+            },
+        };
+        let mut via_duotone = decode_jpeg(REAL_JPEG_FIXTURE).expect("a real JPEG must decode");
+        let mut via_grayscale = decode_jpeg(REAL_JPEG_FIXTURE).expect("a real JPEG must decode");
+        apply_duotone(&mut via_duotone.premultiplied_rgba, &black_to_white);
+        apply_grayscale(&mut via_grayscale.premultiplied_rgba);
+        assert_eq!(
+            via_duotone.premultiplied_rgba, via_grayscale.premultiplied_rgba,
+            "a black->white duotone must be bit-for-bit identical to a:grayscl"
+        );
+    }
+
+    /// Alpha handling, the silent-edge-darkening trap: the source alpha
+    /// must survive untouched, a fully transparent pixel must stay fully
+    /// transparent with its premultiplied channels still `0` (never
+    /// resurrected to `color1` -- which is what a naive implementation
+    /// that ignores alpha does, producing a visible halo), and a
+    /// partially transparent pixel must come back *premultiplied* by its
+    /// own alpha.
+    ///
+    /// Hand-computed for the half-transparent case: the input pixel is
+    /// premultiplied `(64,64,64)` at `a=128`, i.e. straight
+    /// `(64*255 + 64)/128 = 16384/128 = 128` per channel -- a mid-gray,
+    /// luma `128` exactly as above. Against black->white endpoints that
+    /// maps to straight `128`, which re-premultiplied by `a=128` is
+    /// `(128*128*2 + 255)/510 = 33023/510 = 64`. So the pixel must come
+    /// back unchanged at `(64,64,64,128)` -- proving the un-premultiply/
+    /// re-premultiply round trip is consistent rather than silently
+    /// darkening.
+    #[test]
+    fn apply_duotone_preserves_alpha_and_leaves_fully_transparent_pixels_untouched() {
+        let black_to_white = Duotone {
+            color1: Rgba8 {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 255,
+            },
+            color2: Rgba8 {
+                r: 255,
+                g: 255,
+                b: 255,
+                a: 255,
+            },
+        };
+        let mut pixels = vec![
+            0, 0, 0, 0, // fully transparent -- must stay all-zero
+            64, 64, 64, 128, // half-transparent mid-gray (see doc comment)
+            0, 0, 0, 255, // opaque black -- must reach color1
+        ];
+        apply_duotone(&mut pixels, &black_to_white);
+        assert_eq!(
+            &pixels[0..4],
+            &[0, 0, 0, 0],
+            "a fully transparent pixel has no color to recolor and must stay invisible"
+        );
+        assert_eq!(
+            &pixels[4..8],
+            &[64, 64, 64, 128],
+            "half-transparent mid-gray must round-trip unchanged, alpha included"
+        );
+        assert_eq!(&pixels[8..12], &[0, 0, 0, 255]);
     }
 
     /// A non-primary, non-tie mixed color, independently hand-computed:
