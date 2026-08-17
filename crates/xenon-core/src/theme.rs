@@ -556,6 +556,56 @@ pub fn shape_blip_fill_rid(sp_pr_bag: &UnknownBag) -> Option<String> {
     extract_own_attr(text, blip_start, "r:embed")
 }
 
+/// A `p:graphicFrame`'s own `a:graphic/a:graphicData/mc:AlternateContent/
+/// mc:Fallback` picture blip (`p:pic/p:blipFill/a:blip@r:embed`), read
+/// straight out of the frame's [`UnknownBag`] the same way
+/// [`shape_blip_fill_rid`] reads a shape's own `a:blipFill`.
+///
+/// **Why this exists**: ECMA-376 Part 3's Markup Compatibility and
+/// Extensibility rules say a consumer that does not understand an
+/// `mc:Choice`'s own `Requires` namespace **must** process the
+/// `mc:Fallback` instead. Real decks embed an OLE object (`p:oleObj`,
+/// `progId="Photoshop.Image.8"`, …) inside an `mc:Choice
+/// Requires="v"` (VML) and put a plain, fully-renderable `p:pic` in the
+/// sibling `mc:Fallback` — which is exactly what real PowerPoint paints
+/// when it cannot activate the object. Before this reader, SPEC-17's
+/// "OLE/embedded objects" row painted its deterministic hatch
+/// (`xenon_raster::placeholder::ole_object_placeholder`) over that
+/// authored picture even though the picture was right there, fully
+/// decodable, in the same part. `Test_Examples/pptx/
+/// poi_alterman_security.pptx` slideLayout1 has two such frames (the
+/// FPKIPA wordmark and the large grey key watermark), both painted as
+/// hatch, together ~31% of that slide's own pixels.
+///
+/// This reads **only** the fallback's `r:embed` rel id — never the OLE
+/// payload itself, which stays preserved-opaque exactly as SPEC-17's own
+/// asset-class table requires ("never from parsing the payload"). A
+/// frame with no `mc:Fallback`, a fallback with no `p:pic`/`a:blip`, or
+/// a blip with no `r:embed` (an `r:link`-only external picture) all
+/// return `None` and keep the placeholder paint unchanged.
+#[must_use]
+pub fn ole_fallback_blip_rid(graphic_frame_bag: &UnknownBag) -> Option<String> {
+    let graphic_bytes = graphic_frame_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"graphic".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    let text = std::str::from_utf8(graphic_bytes).ok()?;
+    // Scoped to the `mc:Fallback` span specifically: the sibling
+    // `mc:Choice` may itself carry an `a:blip` (a VML/oleObj preview
+    // image), and picking that one up would silently render the wrong
+    // branch of the alternate-content choice.
+    let fallback_start = find_tag_start(text, "Fallback")?;
+    let fallback_end = find_tag_close(text, fallback_start, "Fallback")?;
+    let fallback = &text[fallback_start..fallback_end];
+    // Require a real `p:pic` in the fallback -- a fallback that is not a
+    // picture at all (some other renderable markup) is out of this
+    // reader's scope and must keep the placeholder.
+    find_tag_start(fallback, "pic")?;
+    let blip_start = find_tag_start(fallback, "blip")?;
+    extract_own_attr(fallback, blip_start, "r:embed")
+}
+
 /// [`shape_blip_fill_rid`]'s own sibling: does a shape's direct `p:spPr/
 /// a:blipFill/a:blip` carry a direct `<a:grayscl/>` child — the same
 /// `EG_ColorTransform` presence check [`xenon_model::lift::

@@ -735,10 +735,6 @@ fn paint_scene(
         // `crate::shape_kind::slide_unpaintable_ids`'s own doc comment
         // already established for why a `GraphicFrame` must never reach
         // the ordinary per-shape paint logic unfiltered.
-        if ole_placeholders.contains(&src.id) {
-            backend.fill_quad_image(&quad, &crate::placeholder::ole_object_placeholder());
-            continue;
-        }
         let fill = fills.iter().find(|(id, _)| *id == src.id).map(|&(_, f)| f);
         // `EG_FillProperties` is a choice group — a shape's fill is never
         // both a solid color and a gradient — so a `gradients` entry, if
@@ -852,6 +848,27 @@ fn paint_scene(
                             .map(|_kind| crate::placeholder::metafile_placeholder())
                     })
             });
+        // SPEC-17 OLE/embedded-object "framed placeholder", checked
+        // here -- after `image` is resolved, so an OLE frame whose own
+        // `mc:Fallback` carries a real, decodable `p:pic`
+        // (`xenon_core::theme::ole_fallback_blip_rid`) paints THAT
+        // picture instead of the hatch, which is what ECMA-376 Part 3's
+        // own MCE fallback rule requires and what real PowerPoint does.
+        // When no such image resolved, this is exactly the pre-existing
+        // paint: the hatch replaces every one of
+        // `fill`/`gradient`/`stroke`/`glyph_runs` for this node and
+        // `continue` skips the rest of the loop body outright -- a
+        // `p:graphicFrame` (the only node type ever placed in
+        // `ole_placeholders`, `xenon_core::shape_kind::
+        // slide_ole_object_ids`) has no `p:spPr` at all, so there is no
+        // legitimate fallback paint step to run afterward. Nothing above
+        // this point paints; `fill`/`gradient`/`stroke`/`style` are pure
+        // lookups, so moving the check down past them is behavior-
+        // preserving for the no-image case.
+        if image.is_none() && ole_placeholders.contains(&src.id) {
+            backend.fill_quad_image(&quad, &crate::placeholder::ole_object_placeholder());
+            continue;
+        }
         // Outer drop shadow (`a:outerShdw`): painted immediately BEFORE
         // this shape's own image/fill/stroke, so the opaque shape covers
         // the ring stack's inner half — PowerPoint-equivalent occlusion
