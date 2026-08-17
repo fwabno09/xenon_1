@@ -47,7 +47,7 @@ use crate::shape_kind::{
 use crate::table::RawTable;
 use crate::table_style::{read_table_style_list_for_presentation, resolve_cell_fill, CellPosition};
 use crate::text::{
-    default_line_pitch_emu, resolve_slide_paragraph_aligns_with_chain,
+    default_line_pitch_emu, line_spacing_to_emu, resolve_slide_paragraph_aligns_with_chain,
     resolve_slide_paragraph_bullets_with_chain, resolve_slide_paragraph_spacing,
     resolve_slide_run_styles, resolve_slide_text_insets_with_chain,
     resolve_slide_text_runs_with_chain, shape_line_top_offset_emu, spacing_to_emu,
@@ -2582,6 +2582,20 @@ fn build_glyph_runs(
             .find(|(id, _)| *id == shape_id)
             .map_or(TextInsets::ZERO, |&(_, i)| i);
 
+        // This paragraph's own face, resolved exactly the way its glyph
+        // runs' own faces are (`run_font_bytes` -- host face first, then
+        // the bundled family), off its FIRST run's style. Needed here
+        // because `a:lnSpc/a:spcPct` is a percentage of one line's own
+        // height *for this font* (`crate::text::line_spacing_to_emu`), not
+        // of the bare em -- and this first pass is where an authored
+        // `a:lnSpc` is converted to an absolute advance. A paragraph's
+        // later runs may resolve a different face; the first run's is the
+        // same "paragraph reference style" convention `reference_sz` below
+        // already uses for `spcBef`/`spcAft`.
+        let (para_bold, para_italic, _, _, _, para_family, para_typeface) =
+            resolve_run_style(shape_id, paragraph_index, text_runs[i].run_index, run_styles);
+        let para_font_bytes = run_font_bytes(para_typeface, para_family, para_bold, para_italic);
+
         // Every run-less paragraph skipped over between the previously
         // emitted paragraph and this one folds its own full blank-line
         // advance (plus its own authored spcBef/spcAft) into the
@@ -2621,7 +2635,12 @@ fn build_glyph_runs(
             let blank_reduction = blank.and_then(|s| s.ln_spc_reduction_pct1000);
             let blank_pitch_emu = blank
                 .and_then(|s| s.line_spacing)
-                .map(|v| reduce_by_ln_spc_reduction(spacing_to_emu(v, blank_sz), blank_reduction))
+                .map(|v| {
+                    reduce_by_ln_spc_reduction(
+                        line_spacing_to_emu(v, blank_sz, Some(para_font_bytes)),
+                        blank_reduction,
+                    )
+                })
                 .unwrap_or_else(|| {
                     reduce_by_ln_spc_reduction(
                         scaled_default_line_pitch_emu(blank_sz, insets.line_spacing_pct1000),
@@ -2672,7 +2691,10 @@ fn build_glyph_runs(
         // `ln_spc_reduction_pct1000` column carried alongside).
         let ln_spc_reduction_pct1000 = spacing.and_then(|s| s.ln_spc_reduction_pct1000);
         let authored_line_height_emu = spacing.and_then(|s| s.line_spacing).map(|v| {
-            reduce_by_ln_spc_reduction(spacing_to_emu(v, reference_sz), ln_spc_reduction_pct1000)
+            reduce_by_ln_spc_reduction(
+                line_spacing_to_emu(v, reference_sz, Some(para_font_bytes)),
+                ln_spc_reduction_pct1000,
+            )
         });
         para_gaps.push((
             shape_id,
@@ -3362,16 +3384,31 @@ fn apply_paragraph_alignment(
         .iter()
         .map(|(_, g)| g.glyphs.iter().map(|glyph| glyph.x_advance).sum::<i64>())
         .sum();
+    // `Center`/`Right` measure the line's own **visible** width: trailing
+    // spaces hang past the alignment box rather than pushing the ink back
+    // off-centre. Measured on `Test_Examples/pptx/lo_sd_group.pptx`
+    // slide1, whose real PowerPoint export centres the two paragraphs that
+    // end in a literal trailing space (`<a:t>IT Transformation </a:t>`,
+    // `<a:t>CIO Academy </a:t>`) on the shape's own axis, while the
+    // pre-this-change full-width measurement pulled their ink 5.0px and
+    // 4.5px left respectively -- almost exactly half a 28pt Carlito space
+    // (0.228em x 37.33px / 2 = 4.3px) -- and left the two sibling
+    // paragraphs with no trailing space correct to within 1px. Justified
+    // alignments keep the full width: their deficit is distributed at the
+    // spaces themselves, and a paragraph's own last line (the only line
+    // that can still carry authored trailing space after wrapping) is
+    // already excluded from justification entirely.
+    let visible_width_emu = line_width_emu.saturating_sub(trailing_space_advance_emu(entries));
     match align {
         AlignKind::Center => {
             let offset =
-                insets.l + round_emu(i128::from(content_width_emu - line_width_emu), 2);
+                insets.l + round_emu(i128::from(content_width_emu - visible_width_emu), 2);
             for (_, g) in entries.iter_mut() {
                 g.line_start_offset_emu = offset;
             }
         }
         AlignKind::Right => {
-            let offset = insets.l + content_width_emu - line_width_emu;
+            let offset = insets.l + content_width_emu - visible_width_emu;
             for (_, g) in entries.iter_mut() {
                 g.line_start_offset_emu = offset;
             }
@@ -3386,6 +3423,39 @@ fn apply_paragraph_alignment(
             }
         }
     }
+}
+
+/// The summed `x_advance` of the run of literal U+0020 space glyphs at
+/// the very **end** of one already-assembled line — the amount
+/// [`apply_paragraph_alignment`]'s own `Center`/`Right` arithmetic must
+/// not count as visible width (see that function's own measured note).
+///
+/// Walks the line's entries back-to-front, and each entry's own glyphs
+/// back-to-front, stopping at the first glyph that is not this entry's own
+/// font's space glyph — so only a genuinely *trailing* space run is ever
+/// subtracted, never an interior one. "Is a space" is the identical test
+/// [`justify_line`] already uses ([`space_glyph_id`]: the font's own shaped
+/// glyph id for a lone U+0020), applied per entry because a line's entries
+/// may each resolve a different face. An entry whose own
+/// [`GlyphRunPaint::font_bytes`] is `None`, or whose font does not shape a
+/// lone space to exactly one glyph, contributes no identifiable space
+/// glyph and therefore stops the walk — degrading to the pre-existing
+/// full-width measurement for that line rather than guessing (REL-REQ-5).
+fn trailing_space_advance_emu(entries: &[(ObjectId, GlyphRunPaint)]) -> i64 {
+    let mut total = 0i64;
+    for (_, g) in entries.iter().rev() {
+        let Some(space_id) = g.font_bytes.and_then(space_glyph_id) else {
+            return total;
+        };
+        for glyph in g.glyphs.iter().rev() {
+            if glyph.glyph_id == space_id {
+                total = total.saturating_add(glyph.x_advance);
+            } else {
+                return total;
+            }
+        }
+    }
+    total
 }
 
 /// LR-REQ-8's own "distribute deficit at spaces only, largest-remainder
@@ -5281,9 +5351,24 @@ mod build_glyph_runs_wrapping_tests {
              widths, or this test cannot distinguish per-line from \
              whole-paragraph offset computation"
         );
+        // `Center` measures each line's own **visible** width: line 0 ends
+        // in the very space the wrap broke at, which hangs past the
+        // alignment box rather than shifting the ink left
+        // (`trailing_space_advance_emu`); line 1 ("short") has no trailing
+        // space, so its offset is the plain full-width one.
+        let line0_trailing_emu = trailing_space_advance_emu(&glyph_runs[0..1]);
+        assert!(
+            line0_trailing_emu > 0,
+            "sanity: the wrapped first line must end in the space it broke \
+             at, or this test cannot exercise trailing-space exclusion"
+        );
+        assert_eq!(trailing_space_advance_emu(&glyph_runs[1..2]), 0);
         assert_eq!(
             glyph_runs[0].1.line_start_offset_emu,
-            round_emu(i128::from(shape_width_emu - line0_width_emu), 2)
+            round_emu(
+                i128::from(shape_width_emu - (line0_width_emu - line0_trailing_emu)),
+                2
+            )
         );
         assert_eq!(
             glyph_runs[1].1.line_start_offset_emu,
@@ -5293,6 +5378,67 @@ mod build_glyph_runs_wrapping_tests {
             glyph_runs[0].1.line_start_offset_emu, glyph_runs[1].1.line_start_offset_emu,
             "two differently-wide lines of the same centered paragraph must \
              resolve two different offsets, not one shared value"
+        );
+    }
+
+    /// **Regression, `Test_Examples/pptx/lo_sd_group.pptx` slide1**: a
+    /// centered paragraph whose text ends in an authored trailing space
+    /// (`<a:t>IT Transformation </a:t>`) must centre its *visible* ink on
+    /// the shape's own axis, exactly as the real PowerPoint export does.
+    /// Counting the trailing space as line width pulled that fixture's two
+    /// such paragraphs 5.0px and 4.5px left -- almost exactly half a 28pt
+    /// Carlito space -- while its two sibling paragraphs without a trailing
+    /// space were already correct. Asserted as an *equality between two
+    /// runs of the same visible text*, one with the trailing space and one
+    /// without, so it pins the rule rather than a magic offset.
+    #[test]
+    fn build_glyph_runs_centers_on_visible_width_ignoring_an_authored_trailing_space() {
+        let sz_centipt = 2800;
+        let shape_width_emu = 4_038_120; // the real fixture's own shape width
+
+        let with_space = ObjectId::from_key("trailing_space#1");
+        let without_space = ObjectId::from_key("trailing_space#2");
+        let runs = vec![
+            run_with_text(with_space, 0, 0, "IT Transformation ", sz_centipt),
+            run_with_text(without_space, 0, 0, "IT Transformation", sz_centipt),
+        ];
+        let mut scene = scene_with_shape_width(with_space, shape_width_emu);
+        let other = scene_with_shape_width(without_space, shape_width_emu)
+            .shapes
+            .remove(0);
+        scene.shapes.push(other);
+        let aligns = [
+            ResolvedParagraphAlign {
+                shape_id: with_space,
+                paragraph_index: 0,
+                align: AlignKind::Center,
+            },
+            ResolvedParagraphAlign {
+                shape_id: without_space,
+                paragraph_index: 0,
+                align: AlignKind::Center,
+            },
+        ];
+        let glyph_runs = build_glyph_runs(runs, &[], &aligns, &[], &[], &[], &scene);
+        assert_eq!(glyph_runs.len(), 2, "neither line may wrap: {glyph_runs:?}");
+
+        let offset_with = glyph_runs
+            .iter()
+            .find(|(id, _)| *id == with_space)
+            .expect("trailing-space shape emitted a run")
+            .1
+            .line_start_offset_emu;
+        let offset_without = glyph_runs
+            .iter()
+            .find(|(id, _)| *id == without_space)
+            .expect("no-trailing-space shape emitted a run")
+            .1
+            .line_start_offset_emu;
+        assert_eq!(
+            offset_with, offset_without,
+            "an authored trailing space must not shift a centered line: the \
+             same visible text must land at the same start offset with and \
+             without it"
         );
     }
 
@@ -5745,11 +5891,14 @@ mod build_glyph_runs_wrapping_tests {
         );
     }
 
-    /// The `Pct` sibling of the `Pts` test above: `a:lnSpc/a:spcPct`
-    /// scales the flat default rather than overriding it outright, using
-    /// the paragraph's own first run size as the one-line-height
-    /// reference (the same posture `spacing_to_emu`'s own doc comment
-    /// documents for `a:spcBef`/`a:spcAft`).
+    /// The `Pct` sibling of the `Pts` test above: `a:lnSpc/a:spcPct` is a
+    /// percentage of **one line's own height for the paragraph's own
+    /// font** (`crate::text::line_spacing_to_emu` — winAscent+winDescent x
+    /// the size, `1.2207em` for the bundled Carlito), not of the bare em.
+    /// Asserted through that same helper rather than against a
+    /// hand-computed constant, so the test pins the *rule* (150% of a real
+    /// line height, minus the raster's own one-em index advance) and can
+    /// never silently re-encode a stale ratio.
     #[test]
     fn build_glyph_runs_widens_the_gap_between_a_paragraphs_own_wrapped_lines_by_an_authored_a_ln_spc_pct(
     ) {
@@ -5782,12 +5931,27 @@ mod build_glyph_runs_wrapping_tests {
 
         assert_eq!(glyph_runs.len(), 2, "must wrap into exactly two lines: {glyph_runs:?}");
         let sz_emu = i64::from(sz_centipt) * 127;
-        let expected_extra_per_line_emu = sz_emu / 2; // 150% - 100% = +50% of one line
+        // 150% of one real Carlito line height (1.2207em), minus the one-em
+        // advance the raster's own `(line_index + 1) * own-em` already
+        // applies -- the identical `line_height - sz_emu` shape the `Pts`
+        // sibling above asserts.
+        let expected_line_height_emu = crate::text::line_spacing_to_emu(
+            xenon_model::tree::PctOrPts::Pct(150_000),
+            sz_centipt,
+            Some(CARLITO_REGULAR),
+        );
+        let expected_extra_per_line_emu = expected_line_height_emu - sz_emu;
+        assert!(
+            expected_line_height_emu > sz_emu * 3 / 2,
+            "150% of a >1em line height must exceed 150% of the bare em -- \
+             otherwise this test would still pass under the old em-basis \
+             model it exists to rule out"
+        );
         let delta = glyph_runs[1].1.line_top_offset_emu - glyph_runs[0].1.line_top_offset_emu;
         assert_eq!(
             delta, expected_extra_per_line_emu,
-            "150% line spacing must add exactly half of one flat line's own \
-             height between the two wrapped lines: {glyph_runs:?}"
+            "150% line spacing must advance the second wrapped line by 150% \
+             of one real line height for the paragraph's own font: {glyph_runs:?}"
         );
     }
 
@@ -6015,17 +6179,29 @@ mod build_glyph_runs_wrapping_tests {
 
         assert_eq!(glyph_runs.len(), 2, "must wrap into exactly two lines: {glyph_runs:?}");
         let sz_emu = i64::from(sz_centipt) * 127;
-        // base_line_height = 150% of one flat line; lnSpcReduction=10%
-        // knocks that down to 90% of the 150% base -- i.e. 135% of one
-        // flat line overall -- so the per-line delta beyond the flat
-        // default is 35%, not the un-reduced 50%.
-        let expected_extra_per_line_emu = (sz_emu * 35) / 100;
+        // base_line_height = 150% of one real line height for the
+        // paragraph's own font (`line_spacing_to_emu`); lnSpcReduction=10%
+        // knocks that down to 90% of it. The per-line delta is that
+        // reduced height minus the one-em advance the raster's own
+        // `(line_index + 1) * own-em` already applies.
+        let base_line_height_emu = crate::text::line_spacing_to_emu(
+            xenon_model::tree::PctOrPts::Pct(150_000),
+            sz_centipt,
+            Some(CARLITO_REGULAR),
+        );
+        let reduced_line_height_emu = reduce_by_ln_spc_reduction(base_line_height_emu, Some(10_000));
+        let expected_extra_per_line_emu = reduced_line_height_emu - sz_emu;
+        assert!(
+            reduced_line_height_emu < base_line_height_emu,
+            "the reduction must actually shrink the authored height, else \
+             this test could not distinguish reduced from un-reduced"
+        );
         let delta = glyph_runs[1].1.line_top_offset_emu - glyph_runs[0].1.line_top_offset_emu;
         assert_eq!(
             delta, expected_extra_per_line_emu,
-            "lnSpcReduction=10% must reduce an explicit a:lnSpc=150% down \
-             to 135% of one flat line (90% of the 150% base), not leave \
-             the un-reduced 150%/+50%-delta untouched: {glyph_runs:?}"
+            "lnSpcReduction=10% must reduce an explicit a:lnSpc=150% to 90% \
+             of itself, applied to a real line height rather than the bare \
+             em, not leave the un-reduced value untouched: {glyph_runs:?}"
         );
     }
 
