@@ -1232,11 +1232,31 @@ const HAIRLINE_WIDTH_EPSILON_PX: f32 = 0.05;
 const AXIS_ALIGN_EPSILON_PX: f32 = 0.01;
 
 /// Snap a device-pixel coordinate to the center of the pixel row/column it
-/// falls in (`[n, n+1)` half-open convention, the same convention
-/// `xenon_layout::math::emu_to_px_scaled`'s own EMU -> px rounding already
-/// commits this crate to elsewhere): `100.0` (exactly on the row-99/
-/// row-100 boundary) and `100.7` (already inside row 100) both snap to
-/// `100.5`, row 100's own center.
+/// falls in (`[n, n+1)` half-open convention): `100.0` (exactly on the
+/// row-99/row-100 boundary) and `100.7` (already inside row 100) both snap
+/// to `100.5`, row 100's own center.
+///
+/// **Corrected claim (this was the bug).** An earlier version of this doc
+/// comment asserted that the half-open `[n, n+1)` convention was "the same
+/// convention `xenon_layout::math::emu_to_px_scaled`'s own EMU -> px
+/// rounding already commits this crate to". It is not, and that mistaken
+/// equivalence is exactly what produced a one-pixel border offset against
+/// real PowerPoint: `emu_to_px_scaled` rounds *half-away-from-zero to the
+/// nearest grid line*, which is a different question from *which pixel cell
+/// contains the coordinate*. Composing the two — `floor` of an
+/// already-rounded value, which is what this function received when its
+/// caller passed a `quad_px` corner — collapses to plain
+/// `emu_to_px_scaled`, so every edge whose exact device coordinate had a
+/// fractional part `>= 0.5` painted one pixel late.
+///
+/// The fix is upstream, not here: [`crate::render::paint_scene`] now hands
+/// the stroke path `SceneNode::Path::hairline_quad_px`, whose corners come
+/// from [`xenon_layout::math::emu_to_px_cell_scaled`] (exact `floor` of the
+/// same rational, still via the one canonical `round_emu` site). This
+/// function stays exactly as it was and is *idempotent* on such a corner —
+/// an integer cell index `n` maps to `n + 0.5`, the center of cell `n` —
+/// so the `RectPath` caller ([`TinySkiaBackend::stroke_shape`]), which has
+/// no cell-mapped corners to offer, keeps its existing behavior unchanged.
 fn hairline_pixel_center(v: f32) -> f32 {
     v.floor() + 0.5
 }
@@ -1279,10 +1299,25 @@ fn hairline_pixel_center(v: f32) -> f32 {
 /// completely unconditionally, exactly this bug's own stated scope
 /// boundary.
 fn snap_hairline_axis(min: f32, max: f32, width_px: f32) -> (f32, f32) {
-    if (width_px - 1.0).abs() > HAIRLINE_WIDTH_EPSILON_PX {
+    if !is_hairline_width_px(width_px) {
         return (min, max);
     }
     (hairline_pixel_center(min), hairline_pixel_center(max))
+}
+
+/// Is `width_px` a **hairline** — within [`HAIRLINE_WIDTH_EPSILON_PX`] of
+/// exactly 1.0 device pixel, the only width [`snap_hairline_axis`] snaps
+/// onto the pixel grid at all?
+///
+/// `pub(crate)` so [`crate::render::paint_scene`] can gate its choice of
+/// *which* corner set to hand this module (a
+/// `SceneNode::Path::hairline_quad_px` pixel-cell corner vs. `quad_px`'s
+/// nearest-grid-line corner) on the identical predicate this module then
+/// re-checks — one definition of "hairline", never two that could drift
+/// apart and leave a stroke snapped against corners chosen for the other
+/// rule.
+pub(crate) fn is_hairline_width_px(width_px: f32) -> bool {
+    (width_px - 1.0).abs() <= HAIRLINE_WIDTH_EPSILON_PX
 }
 
 /// [`snap_hairline_axis`] applied to a whole [`QuadPath`], gated on the

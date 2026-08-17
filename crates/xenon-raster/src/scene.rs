@@ -276,7 +276,7 @@
 //! (see [`Self::snip_points`]'s own doc comment for exactly where that
 //! clamp is applied).
 
-use xenon_layout::math::{emu_to_px_scaled, SCALE_FX_ONE};
+use xenon_layout::math::{emu_to_px_cell_scaled, emu_to_px_scaled, SCALE_FX_ONE};
 use xenon_layout::scene::{ObjectId, ResolvedScene};
 
 /// Which `prstGeom` this slice can tell apart and paint distinctly (App
@@ -1136,6 +1136,29 @@ pub enum SceneNode {
         /// corners when the shape (and every ancestor group) carries no
         /// rotation/flip; the true rotated quad otherwise.
         quad_px: [(i64, i64); 4],
+        /// The same four corners as [`Self::Path::quad_px`], in the same
+        /// perimeter order, but mapped through
+        /// [`xenon_layout::math::emu_to_px_cell_scaled`] — the pixel
+        /// **cell** each corner falls inside, rather than the nearest pixel
+        /// **grid line** `quad_px` rounds to. The two differ by exactly one
+        /// pixel on any edge whose exact device coordinate has a fractional
+        /// part `>= 0.5`.
+        ///
+        /// Consumed *only* by the 1-px hairline stroke path
+        /// (`crate::render::paint_scene` -> `crate::backend::
+        /// snap_hairline_quad`), which paints exactly one pixel column/row
+        /// per edge and therefore needs the cell the true edge sits in;
+        /// every fill/image/gradient consumer keeps using `quad_px`, whose
+        /// nearest-grid-line rounding is the right rule for an extent.
+        /// Computed here, at drawable construction, so RN-INV-2's "the
+        /// EMU-to-pixel mapping is applied exactly once, at scene build"
+        /// still holds for both quantities — neither is re-derived from EMU
+        /// downstream.
+        ///
+        /// See `xenon_layout::math::emu_to_px_cell_scaled`'s own doc comment
+        /// for the measured real-PowerPoint border offset that made the
+        /// distinction necessary.
+        hairline_quad_px: [(i64, i64); 4],
         /// The originating shape's identity (RN-REQ-3 diagnostics
         /// correlation).
         src: xenon_layout::scene::ResolvedShape,
@@ -1216,6 +1239,29 @@ pub fn build_scene_with_kinds_and_scale(
                     emu_to_px_scaled(raw[2].1, scale_fx),
                 ),
             ];
+            // Same four corners, same perimeter order, mapped through the
+            // pixel-*cell* rule instead of the nearest-grid-line rule --
+            // see `SceneNode::Path::hairline_quad_px`'s own doc comment for
+            // who consumes this and why a hairline stroke cannot reuse
+            // `quad_px`.
+            let hairline_quad_px = [
+                (
+                    emu_to_px_cell_scaled(raw[0].0, scale_fx),
+                    emu_to_px_cell_scaled(raw[0].1, scale_fx),
+                ),
+                (
+                    emu_to_px_cell_scaled(raw[1].0, scale_fx),
+                    emu_to_px_cell_scaled(raw[1].1, scale_fx),
+                ),
+                (
+                    emu_to_px_cell_scaled(raw[3].0, scale_fx),
+                    emu_to_px_cell_scaled(raw[3].1, scale_fx),
+                ),
+                (
+                    emu_to_px_cell_scaled(raw[2].0, scale_fx),
+                    emu_to_px_cell_scaled(raw[2].1, scale_fx),
+                ),
+            ];
             let kind = kinds
                 .iter()
                 .find(|(id, _)| *id == shape.id)
@@ -1223,6 +1269,7 @@ pub fn build_scene_with_kinds_and_scale(
             SceneNode::Path {
                 rect_px: (x, y, w, h),
                 quad_px,
+                hairline_quad_px,
                 src: *shape,
                 kind,
             }

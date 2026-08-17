@@ -8270,14 +8270,36 @@ fn real_world_table_cells_resolve_and_paint_their_own_tablestyle_fill() {
     let data_rgba = [data_expected.r, data_expected.g, data_expected.b, data_expected.a];
     assert_eq!(px(240, 495), data_rgba, "data col0 interior pixel");
     assert_eq!(px(450, 495), data_rgba, "data col1 interior pixel");
+    // Border rows 435/474 (not 436/475): this fixture's own authored table
+    // geometry is `p:xfrm/a:off y="4149080"` + two `a:tr h="370840"`, so
+    // the top border's exact device row is 4149080/9525 = 435.599 and the
+    // header/data divider's is 4519920/9525 = 474.585. Both have a
+    // fractional part >= 0.5, which is exactly the case the hundred-
+    // twenty-ninth run's one-pixel hairline offset fix corrects: a 1px
+    // border now paints in the pixel *cell* its true edge falls inside
+    // (`floor`, `xenon_layout::math::emu_to_px_cell_scaled`) rather than
+    // one row later at the nearest grid *line* (`round`). The rows below
+    // moved by one for that reason and that reason only -- this test's own
+    // subject (a resolved cell fill painting *underneath* its border, never
+    // over it) is unchanged and still asserted, as are every fill sample
+    // above, which are unaffected because a filled extent still rounds.
+    //
+    // Real PowerPoint cannot adjudicate 435-vs-436 on *this* fixture: its
+    // "Medium Style 2 - Accent 1" draws no black gridlines at all (its own
+    // COM export shows accent1 fill meeting a white gap), so these black
+    // hairlines are this engine's own documented flat-black default
+    // (`xenon_core::render::table_cell_paint_additions` -- no `a:tcBdr`
+    // yet). The fix itself was measured against a fixture where PowerPoint
+    // *does* draw black table borders; see
+    // `real_world_table_borders_land_in_the_pixel_cell_powerpoint_puts_them_in`.
     assert_eq!(
-        px(150, 436),
+        px(150, 435),
         [0, 0, 0, 255],
         "the table's own top border must still be black -- the fill must \
          paint underneath it, never over it"
     );
     assert_eq!(
-        px(150, 475),
+        px(150, 474),
         [0, 0, 0, 255],
         "the header/data row divider border must still be black"
     );
@@ -8372,5 +8394,162 @@ fn real_world_oxpt_pb001_input2_slide1_textbox15_resolves_its_five_wingdings_bul
     assert!(
         non_white_bbox(w, h, &pixels).is_some(),
         "this slide's own real content must paint real, non-blank ink"
+    );
+}
+
+/// **The confirmed bug this run fixes**, root-caused by rendering this
+/// engine's own CLI output against a real PowerPoint 16.0 COM-automation
+/// PNG export of `Test_Examples/pptx/lo_oox_table-shadow.pptx` slide 1 and
+/// diffing pixels: the table's borders landed **one device pixel late on
+/// exactly the edges whose exact device coordinate had a fractional part
+/// `>= 0.5`**, and were already correct everywhere else.
+///
+/// That fixture's own authored geometry (read from its real
+/// `ppt/slides/slide1.xml`, not assumed -- `p:graphicFrame/p:xfrm/a:off
+/// x="2032000" y="719666"`, two `a:gridCol w="4064000"`, one
+/// `a:tr h="370840"`) puts the five borders at these exact 96-DPI device
+/// coordinates (`emu / 9525`), against which real PowerPoint's own ink and
+/// this engine's own ink were measured pixel by pixel:
+///
+/// | border            | EMU        | exact px | PowerPoint ink | was | now |
+/// |-------------------|------------|----------|----------------|-----|-----|
+/// | left vertical     | 2_032_000  | 213.333  | 212 12% **213 88%** | 213 | 213 |
+/// | divider vertical  | 6_096_000  | 640.000  | 639 50% / 640 50%   | 640 | 640 |
+/// | right vertical    | 10_160_000 | 1066.667 | **1066 75%** 1067 25% | 1067 | 1066 |
+/// | top horizontal    | 719_666    | 75.556   | **75 75%** 76 25%   | 76  | 75  |
+/// | bottom horizontal | 1_090_506  | 114.489  | **114 100%**        | 114 | 114 |
+///
+/// The pattern is the proof of the root cause: not a uniform shift, not a
+/// half-pixel stroke-centering artifact (this engine's hairlines are crisp
+/// single-pixel lines, and the divider at an exactly-integral 640.0 was
+/// always right), and not a row/column accumulation drift. It is precisely
+/// the two edges with `frac >= 0.5`, which is exactly where
+/// `emu_to_px_scaled`'s nearest-*grid-line* rounding and
+/// `emu_to_px_cell_scaled`'s pixel-*cell* `floor` disagree. See
+/// `xenon_layout::math::emu_to_px_cell_scaled` for the fix.
+///
+/// Checked at **three render scales**, which is what makes this a test of
+/// the mapping rather than of one zoom level:
+/// - 1.0 and 1.25, where the default border is still a 1px hairline, so
+///   the pixel-cell path is engaged. `round` and `floor` disagree on
+///   *different edges* at these two scales (1.0: `right` + `top`; 1.25:
+///   `left` only), so no constant per-edge nudge can pass both.
+/// - 2.0, where the same default border genuinely measures 2px
+///   (`round(9525 * 2 / 9525)`) and so is *not* a hairline at all. The
+///   pixel-cell substitution deliberately does not engage there, and the
+///   border correctly paints as a 2px band centered on the rounded grid
+///   line. That boundary is asserted too, so a future change that let the
+///   cell rule leak into non-hairline strokes would be caught.
+///
+/// Deliberately **not** asserted here: this fixture also authors an
+/// `a:tblPr/a:effectLst/a:outerShdw` red table drop shadow that this engine
+/// does not paint at all (a separate, disclosed gap -- see
+/// `docs/PROGRESS.md`), so the test pins border *placement* only and never
+/// claims the slide matches PowerPoint overall.
+#[test]
+fn real_world_table_borders_land_in_the_pixel_cell_powerpoint_puts_them_in() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_oox_table-shadow.pptx") else {
+        return;
+    };
+    let names = slide_part_names(&open_package(&bytes));
+    let slide1 = names
+        .iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("lo_oox_table-shadow.pptx has a slide1.xml part");
+
+    // (scale_fx, canvas_w, canvas_h, left, divider, right, top, bottom).
+    // Every expected coordinate is `floor(emu * scale / 9525)` of the
+    // authored EMU above, recomputed per scale -- never the scale-1.0
+    // answer scaled.
+    //
+    // **The two rows discriminate against a hardcoded nudge**, because
+    // `round` and `floor` disagree on *different edges* at each scale:
+    // at 1.0 it is `right` (1067 vs 1066) and `top` (76 vs 75), while at
+    // 1.25 it is `left` alone (267 vs 266) and the other four already
+    // agreed. No constant per-edge pixel offset can satisfy both rows;
+    // only actually computing the containing cell can.
+    //
+    // 1.25 is exactly representable in Q16.16 (`81920 = 1.25 * 65536`), so
+    // this row carries no fixed-point approximation of its own, and the
+    // default hairline still measures 1px there (`round(9525 * 1.25 /
+    // 9525)`), which is what keeps the hairline path engaged at all -- see
+    // the separate scale-2.0 assertion below for the boundary.
+    let cases: [(i64, u32, u32, u32, u32, u32, u32, u32); 2] = [
+        (SCALE_FX_ONE, 1280, 720, 213, 640, 1066, 75, 114),
+        (SCALE_FX_ONE * 5 / 4, 1600, 900, 266, 800, 1333, 94, 143),
+    ];
+
+    for (scale_fx, cw, ch, left, divider, right, top, bottom) in cases {
+        let png = render_slide_png_with_theme(&bytes, slide1, scale_fx).expect("renders");
+        let (w, h, pixels) = decode_png(&png);
+        assert_eq!((w, h), (cw, ch), "canvas at scale_fx={scale_fx}");
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * w + x) * 4) as usize;
+            [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+        };
+        let dark = |x: u32, y: u32| -> bool { px(x, y)[0] < 128 };
+
+        // A scanline row/column comfortably inside the table's own single
+        // row and away from the "A1"/"B1" cell text, so only border ink can
+        // be found there.
+        let scan_y = (top + bottom) / 2;
+        let scan_x = left + (divider - left) / 2;
+
+        for (name, x) in [("left", left), ("divider", divider), ("right", right)] {
+            assert!(
+                dark(x, scan_y),
+                "scale_fx={scale_fx}: the {name} vertical border's own dark \
+                 column must be x={x} (row {scan_y})"
+            );
+            assert!(
+                !dark(x - 1, scan_y) && !dark(x + 1, scan_y),
+                "scale_fx={scale_fx}: the {name} vertical border must be a \
+                 crisp single column at x={x} -- x={} and x={} must be cell \
+                 fill, not border ink (a one-pixel-late border is exactly \
+                 what this test pins)",
+                x - 1,
+                x + 1
+            );
+        }
+        for (name, y) in [("top", top), ("bottom", bottom)] {
+            assert!(
+                dark(scan_x, y),
+                "scale_fx={scale_fx}: the {name} horizontal border's own dark \
+                 row must be y={y} (column {scan_x})"
+            );
+            assert!(
+                !dark(scan_x, y - 1) && !dark(scan_x, y + 1),
+                "scale_fx={scale_fx}: the {name} horizontal border must be a \
+                 crisp single row at y={y} -- y={} and y={} must be cell \
+                 fill, not border ink",
+                y - 1,
+                y + 1
+            );
+        }
+    }
+
+    // Scale 2.0: the hairline gate's own boundary. The default border width
+    // is `EMU_PER_PX_AT_SCALE_1`, which measures 2px here, so this is no
+    // longer a hairline -- `xenon_raster::render::hairline_stroke_quad`
+    // must decline to substitute pixel-cell corners, leaving a 2px band
+    // centered on the *rounded* grid line (top edge 151.111 -> centered on
+    // 151 -> rows 150 and 151). Pinning this stops the cell rule from
+    // silently leaking into strokes that are centered on their true edge by
+    // design.
+    let png = render_slide_png_with_theme(&bytes, slide1, 2 * SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png);
+    assert_eq!((w, h), (2560, 1440), "canvas at scale 2.0");
+    let dark2 = |x: u32, y: u32| -> bool { pixels[((y * w + x) * 4) as usize] < 128 };
+    assert!(
+        dark2(800, 150) && dark2(800, 151),
+        "at scale 2.0 the top border is a 2px band on rows 150+151, not a hairline"
+    );
+    assert!(
+        !dark2(800, 149) && !dark2(800, 152),
+        "the scale-2.0 top border band must be exactly 2px wide (rows 149 and 152 clear)"
+    );
+    assert!(
+        dark2(426, 190) && dark2(427, 190) && !dark2(425, 190) && !dark2(428, 190),
+        "at scale 2.0 the left border is likewise a 2px band on columns 426+427"
     );
 }
