@@ -434,6 +434,43 @@ pub fn lerp_srgb8_linear_light(a: (u8, u8, u8), b: (u8, u8, u8), t_fx: i64) -> (
     (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
 }
 
+/// [`lerp_srgb8_linear_light`]'s **gamma-space** sibling: the same two
+/// sRGB8 endpoints blended at `t_fx` (Q16.16, clamped to `[0, FX_ONE]`)
+/// with no linearize/delinearize round trip at all -- a plain per-channel
+/// interpolation of the encoded 8-bit values, rounded through the one
+/// [`round_emu`] site like every other numeric step in this module.
+/// `t_fx = 0` returns `a` exactly, `t_fx = FX_ONE` returns `b` exactly.
+///
+/// **Why this exists alongside the linear-light one** (FIDELITY, measured
+/// against real PowerPoint's own renderer): spec05.tex's gradient section
+/// prescribes the linear-light space, but PowerPoint's actual gradient
+/// rasterizer demonstrably interpolates the *encoded* channels. Measured
+/// on `Test_Examples/pptx/lo_oox_Scene3d_cropped_image.pptx`, whose
+/// slideMaster background is a four-stop vertical `a:gradFill`: sampling
+/// PowerPoint's own PNG export at the quarter/half/three-quarter points
+/// of the `pos=61000 -> pos=100000` segment (endpoints `E2F0D9` and
+/// `548236` as exported) gives `BFD5B0` / `9BB987` / `789E5E`, which this
+/// gamma blend reproduces to within one 8-bit level on every channel,
+/// while the linear-light blend lands 15-30 levels lighter per channel
+/// (`CADBC0` / `AEC3A3` / `8BA67C`). The same holds on that file's
+/// `pos=0 -> pos=51000` segment. Only the gradient sampler
+/// ([`sample_gradient_at`]) switched; [`lerp_srgb8_linear_light`] itself
+/// is unchanged and still pins spec05.tex's own worked example, so the
+/// B.7 space decision documented for `tint`/`shade`/`lumMod` is
+/// untouched -- this is a gradient-interpolation-only correction.
+#[must_use]
+pub fn lerp_srgb8_gamma(a: (u8, u8, u8), b: (u8, u8, u8), t_fx: i64) -> (u8, u8, u8) {
+    let t_fx = clamp_fx(t_fx);
+    let mix = |ca: u8, cb: u8| -> u8 {
+        round_emu(
+            i128::from(ca) * i128::from(FX_ONE - t_fx) + i128::from(cb) * i128::from(t_fx),
+            i128::from(FX_ONE),
+        )
+        .clamp(0, 255) as u8
+    };
+    (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
+}
+
 /// One gradient color stop after resolution: `a:gs@pos` (`ST_Percentage`,
 /// Pct1000, `0..=100000` in a conformant document) plus its own resolved
 /// color. Resolving *which* base color a stop's `schemeClr`/`srgbClr`/
@@ -548,7 +585,10 @@ fn sample_gradient_at(stops: &[ResolvedGradientStop], pos: u32) -> ResolvedGradi
     }
     let span = i128::from(b.pos - a.pos);
     let t_fx = round_emu(i128::from(pos - a.pos) * i128::from(FX_ONE), span);
-    let (r, g, bl) = lerp_srgb8_linear_light(
+    // Gamma space, not linear light -- see [`lerp_srgb8_gamma`]'s own doc
+    // comment for the measured real-PowerPoint evidence behind this
+    // choice, and why it is scoped to the gradient sampler alone.
+    let (r, g, bl) = lerp_srgb8_gamma(
         (a.color.r, a.color.g, a.color.b),
         (b.color.r, b.color.g, b.color.b),
         t_fx,
@@ -853,15 +893,62 @@ mod tests {
     }
 
     #[test]
-    fn densify_midpoint_matches_the_gradient_worked_example() {
+    fn densify_midpoint_matches_a_direct_gamma_space_lerp() {
         let stops = [stop(0, 0x44, 0x72, 0xC4), stop(100_000, 0xFF, 0xFF, 0xFF)];
-        // steps=2 puts one sample exactly at pos=50000, the spec's own
-        // worked-example midpoint -- must match lerp_srgb8_linear_light
-        // called directly at t=FX_ONE/2 (the two-stop, single-segment
-        // case makes this an exact cross-check, not just a sanity bound).
+        // steps=2 puts one sample exactly at pos=50000 -- must match
+        // `lerp_srgb8_gamma` called directly at t=FX_ONE/2 (the two-stop,
+        // single-segment case makes this an exact cross-check, not just a
+        // sanity bound). Formerly pinned to spec05.tex's own linear-light
+        // worked example (`C0C9E4`); see `lerp_srgb8_gamma`'s own doc
+        // comment for the measured real-PowerPoint evidence that moved
+        // the *gradient sampler* (and only it) to gamma space.
         let dense = densify_gradient_stops(&stops, 2);
         assert_eq!(dense[1].pos, 50_000);
-        assert_eq!(hex(dense[1].color), "C0C9E4");
+        let direct = lerp_srgb8_gamma((0x44, 0x72, 0xC4), (0xFF, 0xFF, 0xFF), FX_ONE / 2);
+        assert_eq!(
+            hex(dense[1].color),
+            format!("{:02X}{:02X}{:02X}", direct.0, direct.1, direct.2)
+        );
+        assert_eq!(hex(dense[1].color), "A2B9E2");
+    }
+
+    /// FIDELITY regression: PowerPoint's own gradient rasterizer
+    /// interpolates the *encoded* sRGB channels, so a mid-segment sample
+    /// must be the plain arithmetic mean of its bracketing stops, not the
+    /// (markedly lighter) linear-light blend. Pinned against the real
+    /// numbers measured off PowerPoint's own PNG export of
+    /// `lo_oox_Scene3d_cropped_image.pptx`'s slideMaster background --
+    /// see `lerp_srgb8_gamma`'s own doc comment.
+    #[test]
+    fn densify_reproduces_powerpoints_measured_gradient_midtones() {
+        // The pos=61000 -> pos=100000 segment of that deck's background,
+        // as PowerPoint itself exported the two endpoints.
+        let stops = [stop(0, 0xE2, 0xF0, 0xD9), stop(100_000, 0x54, 0x82, 0x36)];
+        let dense = densify_gradient_stops(&stops, 4);
+        // PowerPoint's own exported pixels at those three points. An
+        // exact match is not claimed (its rasterizer's own rounding is
+        // not observable from a PNG); one 8-bit level is the tolerance,
+        // versus the 15-30 levels the linear-light blend was off by.
+        for (sample, want, label) in [
+            (dense[1].color, (0xBF, 0xD5, 0xB0), "quarter point"),
+            (dense[2].color, (0x9B, 0xB9, 0x87), "midpoint"),
+            (dense[3].color, (0x78, 0x9E, 0x5E), "three-quarter point"),
+        ] {
+            let got = (sample.r, sample.g, sample.b);
+            for (g, w) in [(got.0, want.0), (got.1, want.1), (got.2, want.2)] {
+                assert!(
+                    i32::from(g).abs_diff(i32::from(w)) <= 1,
+                    "{label}: {got:?} is not within one level of PowerPoint's {want:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gamma_lerp_endpoints_are_exact() {
+        let (a, b) = ((0x12, 0x34, 0x56), (0xAB, 0xCD, 0xEF));
+        assert_eq!(lerp_srgb8_gamma(a, b, 0), a);
+        assert_eq!(lerp_srgb8_gamma(a, b, FX_ONE), b);
     }
 
     #[test]

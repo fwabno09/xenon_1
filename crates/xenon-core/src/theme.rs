@@ -3117,6 +3117,113 @@ pub fn resolve_slide_background(
     }
 }
 
+/// [`bg_solid_fill`]'s `EG_FillProperties` sibling for the **gradient**
+/// fill choice: `p:cSld/p:bg/p:bgPr/a:gradFill`, read with exactly the
+/// same direct-child-only lookup (and for the same reason its solid
+/// sibling documents -- `p:bgPr`'s `EG_FillProperties` choice is exactly
+/// one direct child) and then parsed by the identical
+/// [`parse_gs_lst_and_lin`] grammar [`shape_grad_fill`] already uses for
+/// a shape's own `p:spPr/a:gradFill`. `None` when there is no `p:bg`/
+/// `p:bgPr` at all, `p:bg` uses `p:bgRef` instead, `p:bgPr`'s choice is
+/// some other fill (`a:solidFill`/`a:blipFill`/`a:pattFill`/`a:noFill`),
+/// or the `a:gradFill` has fewer than two parseable stops / uses
+/// `a:path` instead of `a:lin` (same deliberately narrow linear-only
+/// scope [`shape_grad_fill`]'s own doc comment states).
+#[must_use]
+pub fn bg_grad_fill(tree: &RawTree) -> Option<GradientFill> {
+    let csld = find_first_by_local_name(tree, tree.root_index(), b"cSld")?;
+    let bg = find_first_by_local_name(tree, csld, b"bg")?;
+    let bg_pr = find_first_by_local_name(tree, bg, b"bgPr")?;
+    let grad_fill = direct_child_by_local_name(tree, bg_pr, b"gradFill")?;
+    let text = std::str::from_utf8(tree.bytes(tree.node(grad_fill).span)).ok()?;
+    let (stops, angle_60000ths) = parse_gs_lst_and_lin(text)?;
+    Some(GradientFill {
+        stops,
+        angle_60000ths,
+    })
+}
+
+/// One level's fully resolved background gradient: [`bg_grad_fill`]'s
+/// stop list with every stop's color reference run through the same
+/// [`resolve_fill_color_ref`] + [`apply_color_transforms`] two-step (and
+/// the same stable sort by `pos`) [`resolve_shape_gradient_fill`] uses
+/// for a shape's own gradient -- the background category's exact
+/// counterpart of that function. `None` under [`bg_grad_fill`]'s own
+/// conditions, or when any stop's base color fails to resolve.
+#[must_use]
+pub fn resolve_bg_gradient(
+    tree: &RawTree,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedGradient> {
+    let grad = bg_grad_fill(tree)?;
+    let mut stops: Vec<ResolvedGradientStop> = grad
+        .stops
+        .iter()
+        .map(|s| {
+            let rgb = resolve_fill_color_ref(&s.fill.base, clr_map, scheme)?;
+            Some(ResolvedGradientStop {
+                pos: s.pos,
+                color: apply_color_transforms((rgb.r, rgb.g, rgb.b), &s.fill.transforms),
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    stops.sort_by_key(|s| s.pos);
+    Some(ResolvedGradient {
+        stops,
+        angle_60000ths: grad.angle_60000ths,
+    })
+}
+
+/// [`resolve_slide_background`]'s `a:gradFill` sibling: SPEC-04's exact
+/// same "slide `p:bg` -> layout `p:bg` -> master `p:bg`" chain, walked
+/// with the identical per-level [`effective_clr_map`], returning the
+/// **first** level's background gradient -- and, crucially, `None` (not
+/// a further walk) as soon as a level resolves a plain *color*
+/// background instead, since `p:bgPr`'s `EG_FillProperties` is a choice
+/// group: whichever level wins the chain wins it outright, so a slide
+/// with its own `a:solidFill` background must not inherit its master's
+/// `a:gradFill` underneath it.
+///
+/// Unlike [`resolve_slide_background`] this one is *not* total -- `None`
+/// means "this deck's winning background level is not a linear
+/// gradient", in which case the caller paints [`resolve_slide_background`]'s
+/// own solid color exactly as before. The two are therefore
+/// complementary, never competing: at most one of them describes any
+/// given deck's background paint.
+#[must_use]
+pub fn resolve_slide_background_gradient(
+    slide_tree: &RawTree,
+    layout_tree: Option<&RawTree>,
+    master_tree: Option<&RawTree>,
+    theme_tree: Option<&RawTree>,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedGradient> {
+    let clr_map_slide = effective_clr_map(Some(slide_tree), clr_map);
+    let clr_map_layout = effective_clr_map(layout_tree, clr_map);
+    let levels: [(Option<&RawTree>, &ClrMap); 3] = [
+        (Some(slide_tree), &clr_map_slide),
+        (layout_tree, &clr_map_layout),
+        (master_tree, clr_map),
+    ];
+    for (tree, level_map) in levels {
+        let Some(tree) = tree else { continue };
+        if let Some(grad) = resolve_bg_gradient(tree, level_map, scheme) {
+            return Some(grad);
+        }
+        // This level authored a real *color* background (direct
+        // `p:bgPr/a:solidFill` or a `p:bgRef` style-matrix slot): the
+        // choice group is settled here, so no lower level's gradient
+        // applies -- exactly the precedence `resolve_slide_background`
+        // itself walks, just observed from the gradient side.
+        if resolve_bg_full(tree, theme_tree, level_map, scheme).is_some() {
+            return None;
+        }
+    }
+    None
+}
+
 /// Like [`resolve_slide_strokes`], but with line/stroke color
 /// **inheritance** through the placeholder chain â€” the exact `resolve_
 /// slide_fills_with_chain` sibling for the line/stroke category

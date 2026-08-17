@@ -4770,6 +4770,7 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
             &[],
             &[],
             &[],
+            None,
         )
         .expect("renders")
     };
@@ -5224,6 +5225,7 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
             &[],
             &[],
             &[],
+            None,
         )
         .expect("renders")
     };
@@ -6064,6 +6066,7 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
             &[],
             &[],
             &[],
+            None,
         )
         .expect("renders")
     };
