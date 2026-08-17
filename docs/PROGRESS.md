@@ -4,6 +4,118 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-twenty-ninth run** (branch `fidelity8/gradstop`, isolated
+  worktree): makes **coincident gradient stop positions render as the
+  hard step they are** instead of a blend band -- a real bug on
+  `Test_Examples/pptx/poi_minimal-gradient-fill-issue.pptx` slide1,
+  root-caused by rendering this engine's own CLI output against a real
+  PowerPoint 16.0 COM-automation export and diffing pixels.
+  **Confirmed bug, against the real fixture's own raw XML, not assumed**:
+  slide1 is a deliberate degenerate-gradient torture grid -- six shapes
+  (three `a:lin` labelled "linear / 2 steps @ 1 / @ 0 / @ .5", three
+  `a:path path="circle"` labelled the same for "radial"), and **every one
+  of the twelve `a:gs` pairs shares one `pos`** (`0` twice, `50000`
+  twice, `100000` twice; confirmed directly against the extracted
+  `ppt/slides/slide1.xml`). ECMA-376's `a:gsLst` places no distinctness
+  requirement on `a:gs@pos`, and coincident stops author a
+  *discontinuity*: strictly before that `pos` the first stop's color, at
+  and after it the second's.
+  **Root cause traced in code, not assumed**:
+  `xenon_layout::color::densify_gradient_stops` resampled every gradient
+  onto a uniform `GRADIENT_LUT_STEPS = 64`-step ladder, and uniform point
+  sampling cannot represent a discontinuity -- the step at `pos=50000`
+  fell between two adjacent LUT samples and `tiny_skia`'s own
+  stop-to-stop interpolation smeared it into a `100000/64 = 1.5625`%-of-
+  extent ramp. There was no divide-by-zero and no NaN anywhere (the
+  existing `if a.pos == b.pos` guard in `sample_gradient_at` already
+  prevented that); the defect was purely that the LUT had no way to
+  *express* a step. `tiny_skia` 0.12.0 itself turned out to support hard
+  stops fine -- `Gradient::push_stages` skips zero-width spans and
+  deliberately avoids its clamping fast path, commenting that clamping
+  "ruins hard stops at 0 and/or 1" -- so the fix belongs at the densify
+  layer only, and `xenon-raster` needed no change at all.
+  **Fix, in `crates/xenon-layout/src/color.rs` only**:
+  - `hard_steps` (new, private): groups the sorted stop list into runs of
+    equal `pos`, returning `(pos, before_color, at_and_after_color)` per
+    run -- the run's *first* stop's color on the low side, its *last*
+    stop's on the high side, so a 3+-stop run correctly drops its
+    zero-width middle. Only *adjacent* equal positions group, so an
+    unsorted list degrades rather than panicking (REL-REQ-5). Every
+    caller already sorts with the **stable** `sort_by_key`, which is what
+    makes "document order decides which side wins" deterministic
+    (LR-INV-2 byte-identical PNGs).
+  - `push_hard_step` (new, private): emits each run as its own coincident
+    LUT pair, **clipped to the `[0, 100000]` domain** -- a step at `0`
+    has no "before" side of positive width and a step at `100000` no
+    "at and after" side, so each boundary case collapses to its single
+    visible one-sided limit. This is load-bearing, not cosmetic: the
+    backend pads with the outermost stop's color, and for an `a:path`
+    radial that padded region is a large visible area, so emitting the
+    collapsed side would repaint most of the shape. Both boundary rules
+    were **verified against the PowerPoint export**, which renders each
+    "@ 0" shape as a flat sheet of the second stop's color and each
+    "@ 1" shape as a flat sheet of the first's, with no trace of the
+    other anywhere in either.
+  - `densify_gradient_stops`: splices those pairs into the uniform ladder
+    in ascending `pos` order and drops the now-redundant uniform sample
+    that lands on a step. A gradient with **no** coincident positions
+    takes the old code path byte-for-byte unchanged, so no existing
+    golden or smooth-gradient test moves.
+  Per-stop alpha is carried through verbatim on both sides (the fixture's
+  low-side stop authors `<a:alpha val="80000"/>` -> `a=204`); nothing is
+  forced opaque.
+  **Measured, real PowerPoint pixel diff** (`xenon render ... --slide 1
+  --scale 1.0` vs the 1280x720 COM export, before/after built from
+  separately-compiled binaries): whole slide mean channel diff
+  0.9341 -> 0.9315, pixels differing 7.0341% -> 6.9936%, pixels with
+  channel diff > 8 1.2721% -> 1.2424%. Per shape, `linear @ .5` mean
+  5.4787 -> 4.9155 and diff>8 8.5552% -> 7.2772% (in a text-free band,
+  diff>8 2.857% -> 1.369%, i.e. **halved**); the two `@ 1` shapes are
+  **byte-identical** before and after (the boundary-collapse rule holding
+  exactly as intended -- had the collapsed side been emitted, `radial @ 1`
+  would have flipped wholesale). The decisive per-pixel evidence is edge
+  sharpness on a scanline across `linear @ .5`: PowerPoint 1 blended
+  pixel, Xenon **4 before -> 0 after**; and on a ray across `radial @ .5`:
+  PowerPoint 0, Xenon **2 before -> 0 after**.
+  **Disclosed, out of scope, deliberately NOT fixed here**: the radial
+  shapes also carry `<a:tileRect r="-100000" b="-100000"/>`, which
+  `xenon-raster`'s `radial_gradient_shader` does not implement -- it puts
+  the `pos=100000` ring at the AABB *edge* distance where the doubled
+  tile puts it at the AABB *diagonal*. Measured on this fixture, the
+  `radial @ .5` arc therefore sits at radius ~71px where PowerPoint puts
+  it at ~101px in a 144px box. This run makes that arc *hard* (which it
+  now is, 0 blended pixels) but cannot move it, so `radial @ .5`'s own
+  region diff is essentially flat and marginally worse by the mean metric
+  (18.4192 -> 18.8891, diff>8 23.6834% -> 23.7220%) -- a crisp edge in the
+  wrong place scores slightly worse than a blurred one that averages
+  toward the right answer. Closing that gap needs its own `a:tileRect`
+  work and is a separate defect, not a regression from this run.
+  **Tests added**: nine unit tests in `crates/xenon-layout/src/color.rs`
+  (`densify_without_coincident_stops_emits_only_the_uniform_ladder`,
+  `densify_coincident_stops_at_the_midpoint_emit_a_real_hard_step`,
+  `densify_coincident_stops_at_zero_collapse_to_the_after_color`,
+  `densify_coincident_stops_at_one_collapse_to_the_before_color`,
+  `densify_three_coincident_stops_keep_only_the_outer_pair`,
+  `densify_hard_step_between_samples_splices_in_monotonically`,
+  `densify_hard_step_preserves_each_side_own_alpha`,
+  `densify_unsorted_stops_do_not_panic_and_stay_deterministic`,
+  `densify_out_of_range_hard_step_clamps_into_the_domain`) plus one real-
+  fixture end-to-end test in `crates/xenon-core/tests/render_e2e.rs`
+  (`real_world_coincident_gradient_stops_paint_a_hard_step_not_a_blend_
+  band`, gated on `test_examples_pptx_or_skip`). Red-then-green was
+  **proven**, not assumed: with the `color.rs` fix stashed and the test
+  kept, it fails with `left: 0 right: 1563` -- the color change spanning
+  two different positions, i.e. exactly the one-LUT-bucket blend band.
+  **Green**: `cargo test -p xenon-layout --lib` 179 passed / 0 failed;
+  `cargo test -p xenon-core --test render_e2e` 82 passed / 0 failed;
+  `cargo test -p xenon-raster` 196 passed / 0 failed;
+  `cargo clippy -p xenon-layout --all-targets` clean. Targeted per-crate
+  runs rather than `cargo test --workspace`, which has the known
+  pre-existing unrelated failures (untracked `edit_*.rs` against an older
+  `EditError` API, and `real_world_poi_pptx2svg_slide1_background_
+  repeats_every_128px_not_stretched_once`). `cargo fmt --check` has 99
+  pre-existing dirty sites repo-wide at HEAD; this run adds **zero** new
+  ones (verified by re-running with the changes stashed).
 - **Hundred-twenty-eighth run** (branch `fidelity7/fillrect-inset`, isolated
   worktree): implements ECMA-376 §20.1.8.55's `a:stretch/a:fillRect`
   destination-rect inset for slide background picture fills

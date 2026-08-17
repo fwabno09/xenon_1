@@ -3097,6 +3097,209 @@ fn real_world_shape_path_gradient_fill_paints_a_genuine_corner_to_corner_transit
     );
 }
 
+/// Every LUT stop in `stops` must be one of at most the two authored
+/// colors, and any color change between adjacent stops must happen at a
+/// **single coincident `pos`** -- i.e. a genuine hard step, never a ramp
+/// spread across a span. A third, in-between color anywhere in the list
+/// is exactly the blend-band defect
+/// [`real_world_coincident_gradient_stops_paint_a_hard_step_not_a_blend_band`]
+/// pins.
+fn assert_hard_step_lut(stops: &[xenon_raster::backend::GradientStop], what: &str) {
+    let mut distinct: Vec<xenon_raster::backend::Rgba8> = Vec::new();
+    for s in stops {
+        if !distinct.contains(&s.color) {
+            distinct.push(s.color);
+        }
+    }
+    assert!(
+        distinct.len() <= 2,
+        "{what}: both authored stops share one pos, so the densified LUT \
+         must carry at most those two colors -- every extra color is a \
+         sample from a blend band that should not exist. got {distinct:?}"
+    );
+    let changes: Vec<usize> = stops
+        .windows(2)
+        .enumerate()
+        .filter(|(_, w)| w[0].color != w[1].color)
+        .map(|(i, _)| i)
+        .collect();
+    assert!(
+        changes.len() <= 1,
+        "{what}: at most one color change in the whole LUT, got {changes:?}"
+    );
+    if let Some(&i) = changes.first() {
+        assert_eq!(
+            stops[i].pos,
+            stops[i + 1].pos,
+            "{what}: the color change must sit at one coincident position \
+             (a hard step); a change across two different positions is the \
+             blend band"
+        );
+    }
+}
+
+/// `Test_Examples/pptx/poi_minimal-gradient-fill-issue.pptx` slide1 is a
+/// deliberate degenerate-gradient torture grid: six shapes, each a
+/// two-stop `a:gradFill` whose **both `a:gs` share one `pos`** -- three
+/// `a:lin` (labelled "linear / 2 steps @ 1 / @ 0 / @ .5") and three
+/// `a:path path="circle"` (the same three for "radial"). Coincident stop
+/// positions are legal in `a:gsLst` and author a *discontinuity*: strictly
+/// before that `pos` the first stop's color, at and after it the second's.
+///
+/// **The confirmed bug this pins** (root-caused by pixel-diffing this
+/// engine's own CLI output against a real PowerPoint 16.0 COM-automation
+/// export of this exact file): `xenon_layout::color::
+/// densify_gradient_stops` resampled every gradient onto a uniform
+/// `GRADIENT_LUT_STEPS`-step ladder, and uniform point sampling cannot
+/// represent a discontinuity -- the step at `pos=50000` landed between two
+/// adjacent LUT samples and the backend's own stop-to-stop interpolation
+/// smeared it into a `100000/64 = 1.5625%`-of-extent ramp. On the two
+/// "@ .5" shapes that showed up as a soft diagonal band (linear) and a
+/// soft quarter-arc (radial) where PowerPoint paints a clean edge. The
+/// "@ 0" and "@ 1" shapes hid the same defect: their step sits on a domain
+/// boundary, where a naive answer happens to coincide with the right one
+/// (the "@ 1" case) or is confined to one LUT bucket at the very edge (the
+/// "@ 0" case).
+///
+/// Real PowerPoint renders each "@ 0" shape as a flat sheet of the
+/// *second* stop's color and each "@ 1" shape as a flat sheet of the
+/// *first* stop's -- the boundary-collapse rule `push_hard_step`
+/// implements, verified against that export rather than assumed.
+///
+/// **Out of scope, disclosed, deliberately not asserted here**: the
+/// radial shapes also carry `<a:tileRect r="-100000" b="-100000"/>`,
+/// which `xenon-raster`'s own `radial_gradient_shader` does not implement
+/// -- it places the `pos=100000` ring at the AABB *edge* distance, where
+/// the doubled tile puts it at the AABB *diagonal*. Measured against the
+/// PowerPoint export, that leaves the radial "@ .5" arc at radius ~71px
+/// instead of ~101px in a 144px box. This test therefore asserts the
+/// radial step is *hard*, never where it sits; the radius gap is a
+/// separate defect needing its own `a:tileRect` work.
+#[test]
+fn real_world_coincident_gradient_stops_paint_a_hard_step_not_a_blend_band() {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_minimal-gradient-fill-issue.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = names
+        .iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("slide1 present");
+    let scene = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
+
+    assert_eq!(
+        scene.gradients.len(),
+        3,
+        "three a:lin shapes on this slide (linear @ 1 / @ 0 / @ .5)"
+    );
+    assert_eq!(
+        scene.path_gradients.len(),
+        3,
+        "three a:path path=\"circle\" shapes (radial @ 1 / @ 0 / @ .5)"
+    );
+    for (id, grad) in &scene.gradients {
+        assert_hard_step_lut(&grad.stops, &format!("a:lin shape {id:?}"));
+    }
+    for (id, grad) in &scene.path_gradients {
+        assert_eq!(grad.path_kind, GradientPathKind::Circle);
+        assert_hard_step_lut(&grad.stops, &format!("a:path shape {id:?}"));
+    }
+
+    // Exactly one of the three a:lin shapes steps at 50000; the other two
+    // step on a domain boundary and so collapse to a single flat color.
+    let stepping: Vec<&(ObjectId, xenon_raster::backend::LinearGradient)> = scene
+        .gradients
+        .iter()
+        .filter(|(_, g)| g.stops.windows(2).any(|w| w[0].color != w[1].color))
+        .collect();
+    assert_eq!(
+        stepping.len(),
+        1,
+        "only the \"linear / 2 steps @ .5\" shape has an interior step; \
+         \"@ 0\" and \"@ 1\" collapse to one flat color each"
+    );
+    let (step_id, step_grad) = stepping[0];
+    let boundary = step_grad
+        .stops
+        .windows(2)
+        .find(|w| w[0].color != w[1].color)
+        .expect("a color change exists");
+    assert_eq!(
+        (boundary[0].pos, boundary[1].pos),
+        (50_000, 50_000),
+        "the hard step sits exactly at the authored pos=50000"
+    );
+    assert_eq!(
+        boundary[0].color.a, 204,
+        "the pos=50000 stop authors <a:alpha val=\"80000\"/> -- 80% of 255 \
+         rounds to 204, and the hard step must carry that per-stop alpha \
+         through verbatim rather than forcing either side opaque"
+    );
+    assert_eq!(
+        (
+            boundary[1].color.r,
+            boundary[1].color.g,
+            boundary[1].color.b,
+            boundary[1].color.a
+        ),
+        (0x51, 0x7C, 0xFC, 255),
+        "the other side is a bare <a:srgbClr val=\"517CFC\"/>, fully opaque"
+    );
+
+    // Real-pixel proof: scan a text-free row across the stepping shape and
+    // count pixels that are neither side's color. A hard edge leaves at
+    // most an antialiasing pixel or two; the pre-fix blend band left a run
+    // of them (measured 4 on this row, against PowerPoint's 1).
+    let shape = scene
+        .scene
+        .shapes
+        .iter()
+        .find(|s| s.id == *step_id)
+        .expect("the stepping shape resolves geometry");
+    let (min_x, min_y, max_x, _max_y) = shape.device_aabb();
+    let png_bytes = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+    let x0 = xenon_layout::math::emu_to_px(min_x) as u32;
+    let x1 = xenon_layout::math::emu_to_px(max_x) as u32;
+    // 8px below the shape's own top edge: inside the fill, clear of both
+    // the border and the text label lower down.
+    let row = xenon_layout::math::emu_to_px(min_y) as u32 + 8;
+    assert!(x1 < w && row < h, "sampled row lies inside the canvas");
+    let near = |a: [u8; 4], r: u8, g: u8, b: u8| {
+        i32::from(a[0]).abs_diff(i32::from(r)) <= 6
+            && i32::from(a[1]).abs_diff(i32::from(g)) <= 6
+            && i32::from(a[2]).abs_diff(i32::from(b)) <= 6
+    };
+    let mut in_between = Vec::new();
+    for x in (x0 + 2)..(x1 - 2) {
+        let p = px(x, row);
+        // The dark side composites over white to ~(65,68,73) at 80% alpha.
+        let is_dark = near(p, 65, 68, 73);
+        let is_blue = near(p, 0x51, 0x7C, 0xFC);
+        if !is_dark && !is_blue {
+            in_between.push((x, p));
+        }
+    }
+    assert!(
+        in_between.len() <= 2,
+        "a hard step must leave at most an antialiasing pixel or two \
+         between the two colors on this row, not a blend band: {in_between:?}"
+    );
+    assert!(
+        (x0 + 2..x1 - 2).any(|x| near(px(x, row), 65, 68, 73)),
+        "the dark side really is painted on this row"
+    );
+    assert!(
+        (x0 + 2..x1 - 2).any(|x| near(px(x, row), 0x51, 0x7C, 0xFC)),
+        "the blue side really is painted on this row"
+    );
+}
+
 /// `Test_Examples/pptx/python-pptx_test_slides.pptx` slide1's "Rounded
 /// Rectangle 11" (`cNvPr id="12"`, text "Box 1"): its `p:spPr` has **no**
 /// direct fill of any kind (hand-verified against the raw XML -- just
