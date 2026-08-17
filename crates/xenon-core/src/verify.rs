@@ -93,10 +93,29 @@
 //! different and heavier thing than the plain authored text string this
 //! detector itemizes).
 //!
+//! **This round's own addition: `unsupported-feature`, `p:animEffect`
+//! sub-case only.** spec06.tex's own registry row reads "construct
+//! carried opaque/approximated (SPEC-15 grid, SPEC-05 RN-REQ-1a/1b,
+//! SPEC-08 AC-REQ-4/6)" -- three independent sub-cases. This round closes
+//! only the AC-REQ-4/6 one: `xenon_anim::node::compile_timing` (the same
+//! timing compiler [`crate::engine::Engine::compile_timeline`] already
+//! calls, reused here directly rather than re-implemented) is called over
+//! each slide's already-lifted `root_unknown`/`tree`, and
+//! [`collect_unsupported_anim_effects`] walks the returned tree for every
+//! `p:animEffect` whose `filter` classified opaque (outside
+//! `effects_set_v0`) AND whose `p:spTgt@spid` resolved to a real shape,
+//! reporting one real `DiagnosticClass::UnsupportedFeature` record per
+//! such behavior -- the same "detection site is upstream (`xenon-anim`),
+//! reporting contract lives here" split [`map_broken_reference`]'s own
+//! doc comment already documents for `broken-reference`. The SPEC-15 grid
+//! sub-case and the SPEC-05 RN-REQ-1a/1b image-poster sub-case are not
+//! touched by this round at all -- no detector for either exists yet.
+//!
 //! **What is still honestly missing** (this run's own scope line, not a
-//! silent gap): 4 of the 9 v0.1 detector classes (`off-slide`,
-//! `broken-reference`, `collision`, `reading-order`, and now
-//! `unsupported-script` are the five landed so far; `overflow` in
+//! silent gap): 3 of the 9 v0.1 detector classes (`off-slide`,
+//! `broken-reference`, `collision`, `reading-order`, `unsupported-script`,
+//! and now `unsupported-feature` (animEffect-filter sub-case only) are
+//! the six landed so far; `overflow` in
 //! particular is *blocked*, not merely
 //! unstarted -- its registry rule thresholds a "recorded overflow extent
 //! ... after autofit" that no part of this workspace computes, since
@@ -109,7 +128,9 @@
 //! edges* are mapped for `broken-reference` -- DX-A5's other named
 //! sub-checks (timing/`spid` targets, notes-slide links specifically, the
 //! `anim_target_missing`/`external_never_fetched` detail modes) are not;
-//! every oracle (`semantic`/`geometry`/`perceptual` all report
+//! the `unsupported-feature` SPEC-15 grid and SPEC-05 RN-REQ-1a/1b
+//! sub-cases named above; every oracle (`semantic`/`geometry`/
+//! `perceptual` all report
 //! `not_run: not_implemented` -- never a fabricated `ran` result);
 //! `fontset_fp`/the input document's real SHA-256 (both hardcoded
 //! `"unset"` -- SPEC-03's real IO-REQ-23 fingerprint already exists in
@@ -123,6 +144,7 @@
 
 use std::collections::BTreeMap;
 
+use xenon_anim::node::{compile_timing, EffectClassification, TimingNode};
 use xenon_layout::geometry::{resolve_shape_rects, ResolvedRect};
 use xenon_model::diag::Diagnostic as ModelDiagnostic;
 use xenon_model::lift::lift_part;
@@ -244,6 +266,60 @@ fn map_broken_reference(
     )
     .with_detail(detail)
     .with_hint(hint)
+}
+
+/// The `unsupported-feature` registry row's `p:animEffect@filter`
+/// sub-case (spec06.tex: "construct carried opaque/approximated (...
+/// SPEC-08 AC-REQ-4/6)"). `xenon_anim::node::classify_anim_effect`
+/// already decides, per `p:animEffect`, whether its `filter` base name
+/// falls inside `effects_set_v0`; this function walks the compiled
+/// timing tree [`verify_package_cancellable`] gets from
+/// [`compile_timing`] and re-reports every [`EffectClassification::
+/// Opaque`] leaf as a real [`DiagnosticClass::UnsupportedFeature`]
+/// record here, the same "detection site is upstream, reporting
+/// contract lives here" split [`map_broken_reference`]'s own doc
+/// comment documents for `broken-reference`.
+///
+/// A behavior whose target `p:spTgt@spid` did not resolve (`target ==
+/// None` -- `xenon_anim` already pushed its own `BrokenTarget`
+/// diagnostic for that, which this pass does not duplicate) is skipped
+/// outright: DX-INV-2 requires every diagnostic be addressable by a
+/// real [`ObjectId`], and there is no real one to fabricate here.
+///
+/// Only `p:animEffect` behaviors are in scope (`classification` is
+/// `None` for every other behavior kind -- `set`/`anim`/`animMotion`/
+/// `animRot`/`animScale`/`cmd`/`audio`/`video` -- so those never match
+/// here); `p:excl`-as-`p:par` folding and unmapped `p:childTnLst`
+/// elements are `xenon_anim`'s own, separate `UnsupportedFeature`
+/// emissions and are out of this function's scope by construction (its
+/// match only ever looks at [`TimingNode::Behavior`]).
+fn collect_unsupported_anim_effects(
+    node: &TimingNode,
+    slide_number: u32,
+    out: &mut Vec<Diagnostic>,
+) {
+    match node {
+        TimingNode::Container(container) => {
+            for child in &container.children {
+                collect_unsupported_anim_effects(child, slide_number, out);
+            }
+        }
+        TimingNode::Behavior(behavior) => {
+            if let (Some(EffectClassification::Opaque { reason }), Some(object_id)) =
+                (&behavior.classification, behavior.target)
+            {
+                out.push(Diagnostic::new(
+                    DiagnosticClass::UnsupportedFeature,
+                    Severity::Info,
+                    slide_number,
+                    object_id,
+                    None,
+                    reason.clone(),
+                ));
+            }
+        }
+        TimingNode::Unmapped { .. } => {}
+    }
 }
 
 /// The per-shape facts the two geometry detectors need but
@@ -692,6 +768,26 @@ pub fn verify_package_cancellable(
                 continue;
             }
         };
+        // SPEC-08 AC-REQ-4/6's animEffect-filter sub-case of the
+        // `unsupported-feature` registry row: reuse `xenon_anim`'s own
+        // timing compiler (the same one `Engine::compile_timeline` calls
+        // via `compile_slide_timing`) over this slide's *already-lifted*
+        // `root_unknown`/`tree`, so this pass costs no second lift. Its
+        // own diagnostics list is intentionally not merged into this
+        // report -- `collect_unsupported_anim_effects` re-derives exactly
+        // the record shape this class needs from the returned tree
+        // instead (see that function's own doc comment).
+        let mut anim_diags = Vec::new();
+        if let Some(timing_root) = compile_timing(
+            &lifted.root_unknown,
+            name,
+            &lifted.tree,
+            xml_limits,
+            &mut anim_diags,
+        ) {
+            collect_unsupported_anim_effects(&timing_root, slide_number, &mut diagnostics);
+        }
+
         let rects = resolve_shape_rects(&lifted.tree);
         diagnostics.extend(detect_off_slide(&rects, slide_cx, slide_cy, slide_number));
         run_geometry_detectors(&lifted.tree, &rects, slide_number, &mut diagnostics);
