@@ -8,17 +8,23 @@
 //! grammar ("`model_view` query kinds v0.1: `document`, `slide` {index},
 //! `shape` {object_id}, `text` {object_id}, `diagnostics` {filters},
 //! `fonts`, and the read-only `meta` kind ... unknown kinds return
-//! `E_QUERY` with the supported list in the error detail"), plus the two
+//! `E_QUERY` with the supported list in the error detail"), plus the three
 //! query kinds [`crate::engine::Engine::model_view`] actually answers as of
-//! this run: `meta` and `document` (the latter's response assembled by
+//! this run: `meta`, `document` (the latter's response assembled by
 //! [`document_response_json`] in this module, from real `Package` data —
 //! see that function's own doc comment for the exact field mapping and
-//! scope line). The other five kinds parse fine (this module doesn't care
-//! what "index"/"object_id"/"filters" values, if present, actually are —
-//! it only needs the outer `"kind"` field) but `Engine::model_view` itself
-//! reports them as a *documented, not-yet-implemented* case, distinct from
-//! a truly unrecognized string — see [`not_yet_implemented_error`]'s own
-//! doc comment for why both still map to the same `E_QUERY` catalog code.
+//! scope line), and `diagnostics` (filtered/paginated over
+//! [`crate::engine::Engine`]'s own retained last [`xenon_verify::report::
+//! Report`]; response assembled by [`diagnostics_response_json`], filters
+//! parsed and validated by [`parse_diagnostics_filter`] — see both
+//! functions' own doc comments). The other four kinds parse fine (this
+//! module doesn't care what "index"/"object_id" values, if present,
+//! actually are — it only needs the outer `"kind"` field, or for
+//! `diagnostics`, the three filter fields plus the shared pagination pair)
+//! but `Engine::model_view` itself reports them as a *documented,
+//! not-yet-implemented* case, distinct from a truly unrecognized string —
+//! see [`not_yet_implemented_error`]'s own doc comment for why both still
+//! map to the same `E_QUERY` catalog code.
 //!
 //! **Deliberately not a general-purpose JSON library.** The scanner this
 //! module drives ([`crate::json`]) *does* walk arbitrarily nested
@@ -71,6 +77,7 @@
 use crate::error::{json_string, XnCode, XnError};
 use crate::json::{parse_string, skip_container, skip_value, skip_ws};
 use xenon_model::package::Package;
+use xenon_verify::diagnostic::{Diagnostic, DiagnosticClass, Severity};
 
 /// API-REQ-4/5's own six-kinds-plus-`meta` list, spec order (the spec
 /// text's own enumeration order: "`document`, `slide` ..., `shape` ...,
@@ -125,7 +132,8 @@ pub(crate) fn unknown_kind_error(kind: &str) -> XnError {
 
 /// A `"kind"` string that *is* one of [`SUPPORTED_KINDS`] per the spec
 /// text, but that this `Engine` slice does not yet answer (every kind
-/// except `"meta"` and `"document"`, as of this run). Honesty over silence:
+/// except `"meta"`, `"document"`, and `"diagnostics"`, as of this run).
+/// Honesty over silence:
 /// the spec's own six-kind grammar is real and the string was recognized as
 /// belonging to it — this is not the same failure as a typo'd or made-up
 /// kind string, even though the frozen v0.1 catalog has no separate code to
@@ -342,6 +350,28 @@ pub(crate) fn extract_top_level_kind(query_json: &str) -> Result<Option<String>,
     }
 }
 
+/// [`extract_top_level_raw`], generalized from [`extract_top_level_kind`]
+/// to an arbitrary field name — the shape the `"diagnostics"` query kind's
+/// own `class`/`min_severity` filter fields need (App L C.6.2:
+/// `diagnostics{slide?, class?, min_severity?}`), and that `extract_top_
+/// level_kind` could itself have been expressed in terms of; left as two
+/// separate functions rather than folding `extract_top_level_kind` into a
+/// one-line wrapper around this one so `extract_top_level_kind`'s own
+/// error message (`"\"kind\" must be a JSON string"`, asserted verbatim by
+/// this module's own tests) stays exactly as it already was rather than
+/// picking up this function's more generic, key-parameterized wording.
+pub(crate) fn extract_top_level_string(json: &str, key: &str) -> Result<Option<String>, String> {
+    match extract_top_level_raw(json, key)? {
+        None => Ok(None),
+        Some(raw) => {
+            let raw_chars: Vec<char> = raw.chars().collect();
+            parse_string(&raw_chars, 0)
+                .map(|(value, _)| Some(value))
+                .map_err(|_| format!("field {key:?} must be a JSON string"))
+        }
+    }
+}
+
 /// [`extract_top_level_raw`] typed as a JSON **integer** — the shape
 /// [`crate::engine::Engine::thumbnail_png`]'s `max_edge` option needs
 /// (SPEC-05 RN-REQ-8's "`max_edge` $\le$ 0 is `E_INVALID_ARG`" is the
@@ -409,6 +439,168 @@ pub(crate) fn validate_options_object(opts_json: &str) -> Result<(), String> {
         return Err("trailing content after the top-level options object".to_string());
     }
     Ok(())
+}
+
+// ---------------------------------------------------- "diagnostics" kind
+
+/// The `"diagnostics"` query kind's parsed, validated filters (App L
+/// C.6.2: `diagnostics{slide?, class?, min_severity?}`) plus the
+/// pagination pair every list-shaped `model_view` response shares
+/// (spec07.tex API-REQ-4/5: "pagination \{offset, limit\} -> \{items,
+/// total\} on list-shaped responses" — `offset`/`limit` are siblings of
+/// `kind` in the envelope, not nested inside the kind-specific filters, so
+/// they are read the same way for every future list kind, not just this
+/// one).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DiagnosticsFilter {
+    /// Matched against [`xenon_verify::diagnostic::Diagnostic::slide`]
+    /// **as that field itself is numbered**: real slides 1-based in
+    /// presentation order, `0` for a document-level finding
+    /// ([`xenon_verify::diagnostic::Diagnostic`]'s own doc comment; see
+    /// [`crate::engine::Engine::model_view_diagnostics`]'s doc comment for
+    /// why this deliberately does *not* follow API-REQ-4/5's "indexes are
+    /// 0-based everywhere" rule that governs the `"slide"` *query kind*
+    /// instead).
+    pub(crate) slide: Option<u32>,
+    pub(crate) class: Option<DiagnosticClass>,
+    /// Inclusive severity floor: a diagnostic passes when its own
+    /// severity is *at least as severe* as this one. [`Severity`]'s
+    /// derived `Ord` is `Error < Warning < Info` (declared most-severe
+    /// first, DX-REQ-8's own scale), so "at least as severe as
+    /// `min_severity`" is `diagnostic.severity <= min_severity` — e.g.
+    /// `min_severity:"warning"` keeps `warning` and `error` records and
+    /// drops `info` ones. Documented here because spec07.tex/App L C.6.2
+    /// name the field but do not spell out its comparison direction.
+    pub(crate) min_severity: Option<Severity>,
+    pub(crate) offset: usize,
+    /// `None` when the caller supplied no `"limit"` at all — distinct from
+    /// `Some(0)`, a caller that explicitly asked for zero items (a valid
+    /// "just tell me the total" request). See
+    /// [`crate::engine::Engine::model_view_diagnostics`]'s own doc comment
+    /// for what the response's own echoed `"limit"` field reports in the
+    /// `None` case.
+    pub(crate) limit: Option<usize>,
+}
+
+/// [`Severity::as_str`]'s inverse — no `FromStr`/registry exists on
+/// [`Severity`] itself (it is a 3-variant enum in `xenon-verify`, not a
+/// table this crate owns), so the three wire spellings are matched here,
+/// literally, once.
+fn severity_from_str(s: &str) -> Option<Severity> {
+    match s {
+        "error" => Some(Severity::Error),
+        "warning" => Some(Severity::Warning),
+        "info" => Some(Severity::Info),
+        _ => None,
+    }
+}
+
+/// Parse and validate the `"diagnostics"` query kind's own fields out of
+/// `query_json` (already known to name `"kind":"diagnostics"` by the time
+/// [`crate::engine::Engine::model_view`] calls this — this function does
+/// not re-check `"kind"` itself). Every field is optional; a present-but-
+/// wrong-shaped field (a non-string `"class"`, an unrecognized class or
+/// severity spelling, a negative `"slide"`/`"offset"`/`"limit"`) is a
+/// caller mistake, not a silent filter that would just match nothing — App
+/// L C.6.2's own error list for `model_view` is `E_QUERY` (unknown
+/// kind/params), `E_UNKNOWN_OBJECT`, `E_RANGE`; an unrecognized *param
+/// value* is the "unknown ... params" half of that `E_QUERY` case, so it
+/// reuses [`query_error`] exactly as a malformed envelope or an
+/// unrecognized `"kind"` string already does.
+pub(crate) fn parse_diagnostics_filter(query_json: &str) -> Result<DiagnosticsFilter, XnError> {
+    let slide = match extract_top_level_integer(query_json, "slide").map_err(|r| query_error(&r))?
+    {
+        None => None,
+        Some(n) => Some(u32::try_from(n).map_err(|_| {
+            query_error(&format!(
+                "\"slide\" must fit a non-negative 32-bit slide number, got {n}"
+            ))
+        })?),
+    };
+
+    let class = match extract_top_level_string(query_json, "class").map_err(|r| query_error(&r))?
+    {
+        None => None,
+        Some(s) => Some(
+            DiagnosticClass::ALL
+                .into_iter()
+                .find(|c| c.as_str() == s)
+                .ok_or_else(|| {
+                    query_error(&format!(
+                        "\"class\" {s:?} is not a recognized diagnostic class"
+                    ))
+                })?,
+        ),
+    };
+
+    let min_severity = match extract_top_level_string(query_json, "min_severity")
+        .map_err(|r| query_error(&r))?
+    {
+        None => None,
+        Some(s) => Some(severity_from_str(&s).ok_or_else(|| {
+            query_error(&format!(
+                "\"min_severity\" {s:?} is not a recognized severity"
+            ))
+        })?),
+    };
+
+    let offset =
+        match extract_top_level_integer(query_json, "offset").map_err(|r| query_error(&r))? {
+            None => 0,
+            Some(n) => usize::try_from(n).map_err(|_| {
+                query_error(&format!("\"offset\" must be a non-negative integer, got {n}"))
+            })?,
+        };
+
+    let limit =
+        match extract_top_level_integer(query_json, "limit").map_err(|r| query_error(&r))? {
+            None => None,
+            Some(n) => Some(usize::try_from(n).map_err(|_| {
+                query_error(&format!("\"limit\" must be a non-negative integer, got {n}"))
+            })?),
+        };
+
+    Ok(DiagnosticsFilter {
+        slide,
+        class,
+        min_severity,
+        offset,
+        limit,
+    })
+}
+
+/// The `"diagnostics"` query kind's response body (App L C.6.2: list kinds
+/// return `{items,total,offset,limit}`, alongside the `modelview_version`/
+/// `kind` envelope every response carries). `items` is already the
+/// caller's requested page — this function paginates nothing itself, it
+/// only serializes: each item is [`Diagnostic::to_json`]'s own Appendix E
+/// per-record shape (canonicalized via [`xenon_verify::json::JsonValue::
+/// to_canonical_string`], the same writer `Report::to_json_string` uses),
+/// so a record read out of this response and the same record read out of
+/// `Engine::verify`'s own report JSON are byte-identical.
+///
+/// `total` is the count *after* filtering, *before* `offset`/`limit` were
+/// applied (so a caller can page through the full filtered set); `offset`
+/// and `limit` echo back what was actually applied — see
+/// [`crate::engine::Engine::model_view_diagnostics`]'s own doc comment for
+/// what `limit` reports when the caller supplied none.
+pub(crate) fn diagnostics_response_json(
+    items: &[&Diagnostic],
+    total: usize,
+    offset: usize,
+    limit: usize,
+) -> String {
+    let mut items_json = String::new();
+    for (i, diag) in items.iter().enumerate() {
+        if i > 0 {
+            items_json.push(',');
+        }
+        items_json.push_str(&diag.to_json().to_canonical_string());
+    }
+    format!(
+        "{{\"modelview_version\":\"0.1\",\"kind\":\"diagnostics\",\"items\":[{items_json}],\
+         \"total\":{total},\"offset\":{offset},\"limit\":{limit}}}"
+    )
 }
 
 /// [`extract_top_level_kind`], mapped to the [`XnError`] the caller-facing

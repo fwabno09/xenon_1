@@ -4,10 +4,10 @@
 //! [`Engine::open`], [`Engine::slide_count`], [`Engine::slide_size_emu`],
 //! [`Engine::render_png`], [`Engine::thumbnail_png`], [`Engine::verify`],
 //! [`Engine::model_view`], and [`Engine::compile_timeline`] exist so far.
-//! `model_view` answers the `"meta"` and `"document"` query kinds so far
-//! (API-REQ-4/5's other five named kinds parse but return a documented
-//! "recognized, not yet implemented" `E_QUERY`; see `crate::model_view`'s
-//! own module doc comment). `verify` runs the real detector set
+//! `model_view` answers the `"meta"`, `"document"`, and `"diagnostics"`
+//! query kinds so far (API-REQ-4/5's other four named kinds parse but
+//! return a documented "recognized, not yet implemented" `E_QUERY`; see
+//! `crate::model_view`'s own module doc comment). `verify` runs the real detector set
 //! `crate::verify` ships —
 //! one of SPEC-06's nine diagnostic classes, with all three oracles
 //! `not_run`; see [`Engine::verify`]'s own doc comment for the exact scope
@@ -264,6 +264,31 @@ pub struct Engine {
     /// and [`Engine::serialize`] each snapshot their own at entry, in
     /// addition to [`crate::render::render_all_slides_cancellable`].
     cancel: CancelHandle,
+    /// The [`xenon_verify::report::Report`] produced by this `Engine`'s
+    /// most recent successful [`Engine::verify`] call, retained so
+    /// [`Engine::model_view`]'s `"diagnostics"` query kind (App L C.6.2:
+    /// "`diagnostics` \{filter by class/severity/slide\} (last verify's
+    /// list)") has something to filter — before this field existed,
+    /// `verify` computed a `Report`, serialized it, and discarded it, so no
+    /// other method could ever see a diagnostic without re-running
+    /// verification itself. `None` until the first successful `verify` on
+    /// this handle (never on a failed one — a cancelled or erroring verify
+    /// leaves whatever was retained from an earlier call untouched, rather
+    /// than clobbering it with nothing); see
+    /// [`Engine::model_view_diagnostics`]'s own doc comment for the exact,
+    /// deliberate behavior this drives when a caller queries
+    /// `"diagnostics"` before ever calling `verify`.
+    ///
+    /// **Not invalidated by mutation or [`Engine::reset_mutations`].** No
+    /// other cached-from-a-prior-call state on this `Engine` is either (see
+    /// [`Engine::compile_timeline`]'s own doc comment: "there is nothing
+    /// yet to invalidate against, because `Engine` has no mutation-
+    /// invalidation surface at all") — adding that machinery is a larger,
+    /// separate change this field does not attempt. A caller that mutates
+    /// the document and then queries `"diagnostics"` without calling
+    /// `verify` again sees the pre-mutation report, which is stated here
+    /// rather than silently true.
+    last_report: Option<xenon_verify::report::Report>,
 }
 
 /// SPEC-05 §"Thumbnails & output" (RN-REQ-9..12, "defaults 96 DPI /
@@ -674,6 +699,7 @@ impl Engine {
             changeset: ChangeSet::new(),
             xml_limits: opts.xml_limits,
             cancel: CancelHandle::new(),
+            last_report: None,
         })
     }
 
@@ -867,31 +893,38 @@ impl Engine {
             .map_err(|e| map_render_slide_error("thumbnail_png", &e))
     }
 
-    /// API-REQ-4/5's `model_view`: this run answers two of the seven named
-    /// query kinds — the read-only `"meta"` kind ("versions, slide size",
-    /// spec07.tex's own wording) and `"document"` (App L C.6.2's "counts,
-    /// sizes, part inventory summary"; see
+    /// API-REQ-4/5's `model_view`: this run answers three of the seven
+    /// named query kinds — the read-only `"meta"` kind ("versions, slide
+    /// size", spec07.tex's own wording), `"document"` (App L C.6.2's
+    /// "counts, sizes, part inventory summary"; see
     /// [`crate::model_view::document_response_json`]'s own doc comment for
     /// exactly how that prose maps to real fields, and what it deliberately
-    /// omits). `query_json`'s grammar and the other five kinds' handling
-    /// (parsed but reported as recognized-not-yet-implemented, vs. a truly
-    /// unknown kind string) both live in [`crate::model_view`] — see that
-    /// module's own doc comment for the full reasoning. `&mut self` matches
-    /// the Rust surface listing's signature exactly even though neither
-    /// handler in this slice needs mutable access (no lazy layout is
-    /// triggered by a slide-count/slide-size/part-inventory read) — a
+    /// omits), and `"diagnostics"` (App L C.6.2's "filter by
+    /// class/severity/slide (last verify's list)"; see
+    /// [`Engine::model_view_diagnostics`]'s own doc comment for the filter
+    /// semantics and the documented empty-before-`verify` behavior).
+    /// `query_json`'s grammar and the other four kinds' handling (parsed
+    /// but reported as recognized-not-yet-implemented, vs. a truly unknown
+    /// kind string) both live in [`crate::model_view`] — see that module's
+    /// own doc comment for the full reasoning. `&mut self` matches the Rust
+    /// surface listing's signature exactly even though no handler in this
+    /// slice needs mutable access (no lazy layout is triggered by a
+    /// slide-count/slide-size/part-inventory/diagnostics-filter read) — a
     /// future kind that does trigger layout (`shape`/`text`) can land
     /// without a signature break.
     ///
     /// # Errors
     /// `E_QUERY` when `query_json` fails to parse, names no `"kind"`
-    /// field, names a kind outside API-REQ-4/5's six-kind grammar, or names
-    /// a real kind this slice does not yet answer.
+    /// field, names a kind outside API-REQ-4/5's six-kind grammar, names a
+    /// real kind this slice does not yet answer, or (for `"diagnostics"`)
+    /// names a filter field with the wrong JSON type or an unrecognized
+    /// `class`/`min_severity` value.
     pub fn model_view(&mut self, query_json: &str) -> Result<String, XnError> {
         let kind = crate::model_view::parse_query_kind(query_json)?;
         match kind.as_str() {
             "meta" => Ok(self.model_view_meta()),
             "document" => Ok(self.model_view_document()),
+            "diagnostics" => self.model_view_diagnostics(query_json),
             other if crate::model_view::SUPPORTED_KINDS.contains(&other) => {
                 Err(crate::model_view::not_yet_implemented_error(other))
             }
@@ -956,6 +989,13 @@ impl Engine {
     /// method only ever reads. Same posture as
     /// [`Engine::model_view`]'s own `&mut self`.
     ///
+    /// **This run**: a successful call also retains the computed
+    /// [`xenon_verify::report::Report`] on `self` (the [`Engine::
+    /// last_report`] field), so [`Engine::model_view`]'s `"diagnostics"`
+    /// query kind (App L C.6.2: "last verify's list") has real data to
+    /// filter. A failed call (`E_INVALID_ARG`, `E_CANCELLED`) leaves
+    /// whatever was retained from an earlier successful call untouched.
+    ///
     /// # Errors
     /// `E_INVALID_ARG` when `opts_json` is not exactly one well-formed
     /// JSON object. Every fatal class verify could otherwise hit
@@ -984,7 +1024,15 @@ impl Engine {
         let token = self.cancel_handle().token();
         let report =
             crate::verify::verify_package_cancellable(&self.package, &xml_limits, &token)?;
-        Ok(report.to_json_string())
+        let json = report.to_json_string();
+        // Retained for `model_view`'s `"diagnostics"` query kind (see
+        // `last_report`'s own doc comment) — computed from `report` after
+        // `to_json_string()` has already consumed it by shared reference,
+        // so this is a move, not a clone: the JSON string returned to the
+        // caller and the `Report` retained on `self` are never two
+        // separately-produced copies that could drift apart.
+        self.last_report = Some(report);
+        Ok(json)
     }
 
     /// API-REQ-18 / App L C.2's `compile_timeline`: parse this slide's
@@ -1167,6 +1215,75 @@ impl Engine {
             self.slide_count(),
             self.slide_size_emu(),
         )
+    }
+
+    /// The `"diagnostics"` query kind's response body (App L C.6.2:
+    /// `diagnostics{slide?, class?, min_severity?}`, filtering "last
+    /// verify's list"). Filters and pagination are parsed by
+    /// [`crate::model_view::parse_diagnostics_filter`]; the filtered,
+    /// paginated slice is then handed to
+    /// [`crate::model_view::diagnostics_response_json`] for serialization —
+    /// the same input-gathering/output-formatting split
+    /// [`Engine::model_view_document`] already uses.
+    ///
+    /// **Filtering is applied to [`Engine::last_report`]'s diagnostics —
+    /// this method never runs verification itself.** App L C.6.2's own
+    /// `model_view` notes: "Responses are assembled from the model +
+    /// sidecars only"; a report is exactly such a sidecar, produced by a
+    /// prior [`Engine::verify`] call, not something `model_view` computes
+    /// on demand.
+    ///
+    /// **Documented choice: `verify` never called on this handle.**
+    /// [`Engine::last_report`] is `None` until the first successful
+    /// `verify`. Rather than treating that as an error (there is no
+    /// obviously-correct `E_*` catalog code for "you haven't called a
+    /// different method yet", and App L C.6.2 lists none for this kind),
+    /// this returns the same shape a real, empty result set would:
+    /// `items:[]`, `total:0`. A caller that never verified sees an *empty*
+    /// diagnostics list, not a report describing a clean document — those
+    /// are different claims, and the empty-list one is the honest one to
+    /// make from data that was simply never computed.
+    ///
+    /// **Pagination.** `offset` defaults to `0` and is clamped to `total`
+    /// (an `offset` past the end returns an empty page, not an error, the
+    /// same "page past the end" tolerance most list APIs give). `limit`,
+    /// when the caller supplies one, caps the returned page and is echoed
+    /// back verbatim in the response's own `"limit"` field. When the
+    /// caller supplies none, spec07.tex names no default page size for
+    /// this surface (contrast [`Engine::thumbnail_png`]'s `max_edge`,
+    /// which SPEC-05 RN-REQ-8 pins at 256), and
+    /// [`xenon_verify::report::MAX_DIAGNOSTICS_TOTAL`] (50,000) already
+    /// bounds how large a retained [`Engine::last_report`] can ever be —
+    /// so the documented choice here is "no limit" means every matching
+    /// record past `offset` is returned in one page, and the response's
+    /// own `"limit"` field then echoes the count actually returned (never
+    /// a sentinel or `null`), which keeps every response the same shape
+    /// (`limit` a plain JSON integer) whether or not the caller named one.
+    fn model_view_diagnostics(&self, query_json: &str) -> Result<String, XnError> {
+        let filter = crate::model_view::parse_diagnostics_filter(query_json)?;
+        let all: &[xenon_verify::diagnostic::Diagnostic] = self
+            .last_report
+            .as_ref()
+            .map_or(&[], |report| report.diagnostics.as_slice());
+        let matched: Vec<&xenon_verify::diagnostic::Diagnostic> = all
+            .iter()
+            .filter(|d| filter.slide.map_or(true, |slide| d.slide == slide))
+            .filter(|d| filter.class.map_or(true, |class| d.class == class))
+            .filter(|d| filter.min_severity.map_or(true, |min| d.severity <= min))
+            .collect();
+        let total = matched.len();
+        let offset = filter.offset.min(total);
+        let page: Vec<&xenon_verify::diagnostic::Diagnostic> = match filter.limit {
+            Some(limit) => matched[offset..].iter().copied().take(limit).collect(),
+            None => matched[offset..].to_vec(),
+        };
+        let effective_limit = filter.limit.unwrap_or(page.len());
+        Ok(crate::model_view::diagnostics_response_json(
+            &page,
+            total,
+            offset,
+            effective_limit,
+        ))
     }
 
     /// API-REQ-1's `render_png`: "render = full pipeline per slide". This
@@ -2154,6 +2271,165 @@ mod tests {
             json,
             r#"{"modelview_version":"0.1","kind":"document","slide_count":1,"part_count":11,"slide_size_emu":{"cx":12192000,"cy":6858000},"total_part_bytes":7724,"parts":[{"name":"/[Content_Types].xml","content_type":"application/xml","bytes":998},{"name":"/_rels/.rels","content_type":"application/vnd.openxmlformats-package.relationships+xml","bytes":306},{"name":"/ppt/_rels/presentation.xml.rels","content_type":"application/vnd.openxmlformats-package.relationships+xml","bytes":448},{"name":"/ppt/presentation.xml","content_type":"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml","bytes":542},{"name":"/ppt/slideLayouts/_rels/slideLayout1.xml.rels","content_type":"application/vnd.openxmlformats-package.relationships+xml","bytes":315},{"name":"/ppt/slideLayouts/slideLayout1.xml","content_type":"application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml","bytes":558},{"name":"/ppt/slideMasters/_rels/slideMaster1.xml.rels","content_type":"application/vnd.openxmlformats-package.relationships+xml","bytes":453},{"name":"/ppt/slideMasters/slideMaster1.xml","content_type":"application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml","bytes":959},{"name":"/ppt/slides/_rels/slide1.xml.rels","content_type":"application/vnd.openxmlformats-package.relationships+xml","bytes":315},{"name":"/ppt/slides/slide1.xml","content_type":"application/vnd.openxmlformats-officedocument.presentationml.slide+xml","bytes":533},{"name":"/ppt/theme/theme1.xml","content_type":"application/vnd.openxmlformats-officedocument.theme+xml","bytes":2297}]}"#
         );
+    }
+
+    /// A hand-built [`xenon_verify::report::Report`] carrying one
+    /// diagnostic of every [`xenon_verify::diagnostic::Severity`], on three
+    /// different `slide` numbers (`0` = document-level, `1`, `2`) and two
+    /// different classes — real production types, assembled the same way
+    /// [`Engine::verify`] itself would, and installed directly on
+    /// `last_report` (this module can reach that private field because
+    /// `tests` is `engine`'s own child module).
+    ///
+    /// **Why hand-built rather than a real `verify()` call, here
+    /// specifically.** [`crate::verify::verify_package_cancellable`]'s only
+    /// detector, `off-slide`, only ever emits `DiagnosticClass::OffSlide` at
+    /// `Severity::Error` (`xenon_verify::off_slide`'s own detector body) —
+    /// there is no real corpus fixture or injected defect that could put a
+    /// `Warning` or `Info` diagnostic into a genuine report today. The
+    /// `min_severity` *narrowing* case (a floor that actually excludes a
+    /// less-severe record) is real production logic
+    /// (`Engine::model_view_diagnostics`'s own filter chain) that this
+    /// workspace's current detector set cannot exercise end-to-end; this
+    /// fixture exercises that exact code path with real, correctly-shaped
+    /// domain objects instead of leaving it unpinned.
+    /// `crates/xenon-core/tests/model_view_diagnostics_e2e.rs` covers the
+    /// slide/class filters (and the `min_severity`-does-not-drop-a-real-
+    /// error case) against a genuine `verify()` call on a real corpus
+    /// fixture; this fixture is this crate's complement for the one
+    /// dimension that requires severities the real pipeline cannot yet
+    /// produce.
+    fn engine_with_synthetic_diagnostics_of_every_severity() -> Engine {
+        use xenon_verify::diagnostic::{Diagnostic, DiagnosticClass, ObjectId, Severity};
+        use xenon_verify::report::{DeterminismEnvelope, DocumentInfo, OracleSection, Oracles, Report};
+
+        let mut engine = open_real_fixture("three-slides.pptx");
+        let mut report = Report::new(
+            "xenon-test".to_string(),
+            DeterminismEnvelope {
+                engine: "xenon-test".to_string(),
+                fontset_fp: "test".to_string(),
+                coverage_version: "0.1".to_string(),
+                tolerances_version: "0.1".to_string(),
+            },
+            DocumentInfo {
+                slide_count: 3,
+                kind: "pptx",
+                sha256: "unset".to_string(),
+            },
+            Oracles {
+                semantic: OracleSection::not_run("test fixture"),
+                geometry: OracleSection::not_run("test fixture"),
+                perceptual: OracleSection::not_run("test fixture"),
+            },
+        );
+        report.set_diagnostics(vec![
+            Diagnostic::new(
+                DiagnosticClass::OffSlide,
+                Severity::Error,
+                1,
+                ObjectId::from_key("shape-error-slide1"),
+                None,
+                "an error on slide 1",
+            ),
+            Diagnostic::new(
+                DiagnosticClass::Overflow,
+                Severity::Warning,
+                2,
+                ObjectId::from_key("shape-warning-slide2"),
+                None,
+                "a warning on slide 2",
+            ),
+            Diagnostic::new(
+                DiagnosticClass::FontSubstitution,
+                Severity::Info,
+                0,
+                ObjectId::from_key("doc-level-info"),
+                None,
+                "a document-level info finding",
+            ),
+        ]);
+        engine.last_report = Some(report);
+        engine
+    }
+
+    /// `min_severity` is an inclusive floor: `diagnostic.severity <=
+    /// min_severity` on [`xenon_verify::diagnostic::Severity`]'s own
+    /// `Error < Warning < Info` scale (documented on
+    /// [`crate::model_view::DiagnosticsFilter::min_severity`]). Each floor
+    /// below is asserted against the exact expected surviving count so a
+    /// reversed comparison (`>=` instead of `<=`) or an off-by-one variant
+    /// boundary would be caught, not just "some" narrowing.
+    #[test]
+    fn model_view_diagnostics_min_severity_narrows_by_severity_floor_on_synthetic_data() {
+        let mut engine = engine_with_synthetic_diagnostics_of_every_severity();
+
+        let error_floor = engine
+            .model_view(r#"{"kind":"diagnostics","min_severity":"error"}"#)
+            .expect("min_severity=error must be accepted");
+        assert!(
+            error_floor.contains(r#""total":1,"offset":0,"limit":1}"#),
+            "only the Error record is at least as severe as the error floor: {error_floor}"
+        );
+        assert!(error_floor.contains(r#""severity":"error""#), "{error_floor}");
+
+        let warning_floor = engine
+            .model_view(r#"{"kind":"diagnostics","min_severity":"warning"}"#)
+            .expect("min_severity=warning must be accepted");
+        assert!(
+            warning_floor.contains(r#""total":2,"offset":0,"limit":2}"#),
+            "Error and Warning both qualify at the warning floor, Info does not: {warning_floor}"
+        );
+        assert!(!warning_floor.contains(r#""severity":"info""#), "{warning_floor}");
+
+        let info_floor = engine
+            .model_view(r#"{"kind":"diagnostics","min_severity":"info"}"#)
+            .expect("min_severity=info must be accepted");
+        assert!(
+            info_floor.contains(r#""total":3,"offset":0,"limit":3}"#),
+            "every severity qualifies at the least restrictive floor: {info_floor}"
+        );
+    }
+
+    /// `slide` filtering, including the `0` = document-level convention
+    /// [`xenon_verify::diagnostic::Diagnostic::slide`] itself uses (real
+    /// off-slide/attribution data never carries `slide:0` today, so this
+    /// case is only reachable via the synthetic fixture, not the real-deck
+    /// e2e suite).
+    #[test]
+    fn model_view_diagnostics_slide_filter_finds_the_document_level_record() {
+        let mut engine = engine_with_synthetic_diagnostics_of_every_severity();
+        let response = engine
+            .model_view(r#"{"kind":"diagnostics","slide":0}"#)
+            .expect("slide:0 must be accepted");
+        assert!(response.contains(r#""total":1,"offset":0,"limit":1}"#), "{response}");
+        assert!(response.contains(r#""class":"font-substitution""#), "{response}");
+        assert!(response.contains(r#""slide":0,"#), "{response}");
+    }
+
+    /// Two filters together must both apply (a logical AND, not either one
+    /// alone deciding the result) — the class matches two records here, but
+    /// only one of those two also clears the severity floor.
+    #[test]
+    fn model_view_diagnostics_combines_class_and_severity_filters() {
+        let mut engine = engine_with_synthetic_diagnostics_of_every_severity();
+        let response = engine
+            .model_view(r#"{"kind":"diagnostics","class":"overflow","min_severity":"error"}"#)
+            .expect("combined filters must be accepted");
+        // "overflow" matches only the Warning record; "min_severity:error"
+        // (the strictest floor) then excludes it too, so the intersection
+        // is empty even though each filter alone would have matched
+        // something in this fixture.
+        assert_eq!(
+            response,
+            r#"{"modelview_version":"0.1","kind":"diagnostics","items":[],"total":0,"offset":0,"limit":0}"#
+        );
+
+        let response = engine
+            .model_view(r#"{"kind":"diagnostics","class":"overflow","min_severity":"warning"}"#)
+            .expect("combined filters must be accepted");
+        assert!(response.contains(r#""total":1,"offset":0,"limit":1}"#), "{response}");
+        assert!(response.contains(r#""class":"overflow""#), "{response}");
     }
 
     /// A kind string outside API-REQ-4/5's six-kind grammar entirely is
