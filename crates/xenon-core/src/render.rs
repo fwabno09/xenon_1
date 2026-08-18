@@ -2298,17 +2298,99 @@ fn diagram_paint_additions(
             let text_color = dsp
                 .text_color
                 .map_or(Rgba8::BLACK, resolved_color_to_rgba8);
+            // `dsp:txBody`'s own `a:bodyPr@anchor`/`@?Ins` and first
+            // `a:pPr@algn` (`ResolvedDiagramShape::anchor`/`align`/
+            // `insets`). PowerPoint's diagram-drawing fallback authors
+            // `anchor="ctr"` + `algn="ctr"` + large explicit insets on
+            // every node shape, and painting them at a flat top-left
+            // inset instead was the entire visible defect on
+            // `Test_Examples/pptx/lo_oox_smartart-groupshape.pptx`
+            // slide1 (its "A"/"B" labels sat in each box's top-left
+            // corner where PowerPoint centres them both ways).
+            //
+            // Deliberately narrow, matching what this whole diagram
+            // slice already discloses: one line per paragraph (no soft
+            // wrapping inside a diagram label), the block's own height
+            // measured as `paragraph count x default pitch` of the FIRST
+            // run's size, and no `a:lnSpc` handling -- a diagram label is
+            // a short single line in every drawing part PowerPoint
+            // emits. Everything degrades to the previous top-left
+            // behaviour when the authored values are the defaults.
+            let (ins_l, ins_t, ins_r, ins_b) = dsp.insets;
+            let inner_w_emu = dsp.ext_emu.0.saturating_sub(ins_l).saturating_sub(ins_r);
+            let inner_h_emu = dsp.ext_emu.1.saturating_sub(ins_t).saturating_sub(ins_b);
+            let first_sz_centipt = dsp
+                .paragraphs
+                .iter()
+                .flatten()
+                .next()
+                .and_then(|r| r.sz_centipt)
+                .unwrap_or(DEFAULT_SZ_CENTIPT);
+            let line_count = i64::try_from(dsp.paragraphs.len()).unwrap_or(1).max(1);
+            // The block's own height, measured exactly the way this
+            // module's ordinary-shape vertical-anchor pass measures it
+            // (see its own doc comment): the text's real ink cell is
+            // `winAscent + winDescent` of the font, not the 1.2em line
+            // pitch, plus one pitch for each line past the first. Using
+            // the pitch for the single-line case put this fixture's
+            // labels a measured 5-6px low.
+            let first_sz_emu = i64::from(first_sz_centipt) * 127;
+            let cell_h_emu = win_ascent_descent_ratios_pct1000(CARLITO_REGULAR)
+                .map_or(first_sz_emu, |(asc, desc)| {
+                    round_emu(i128::from(first_sz_emu) * i128::from(asc + desc), 100_000)
+                });
+            let block_h_emu = cell_h_emu.saturating_add(
+                (line_count - 1)
+                    .saturating_mul(crate::text::default_line_pitch_emu(first_sz_centipt)),
+            );
+            let anchor_shift_emu = match dsp.anchor {
+                AnchorKind::Center => (inner_h_emu - block_h_emu) / 2,
+                AnchorKind::Bottom => inner_h_emu - block_h_emu,
+                _ => 0,
+            };
+            let dsp_insets = TextInsets {
+                l: ins_l,
+                t: ins_t,
+                r: ins_r,
+                b: ins_b,
+                ..TextInsets::default()
+            };
             for (para_idx, paragraph) in dsp.paragraphs.iter().enumerate() {
                 let line_index = u32::try_from(para_idx).unwrap_or(u32::MAX);
+                // This paragraph's own painted width, so `ctr`/`r` can be
+                // measured against the shape's own inner box -- summed
+                // over every run, the same "sum the advances" measure
+                // `apply_paragraph_alignment` uses for an ordinary shape.
+                let line_w_emu: i64 = paragraph
+                    .iter()
+                    .map(|run| {
+                        let sz = run.sz_centipt.unwrap_or(DEFAULT_SZ_CENTIPT);
+                        reshape_glyphs(&run.text, sz, CARLITO_REGULAR)
+                            .unwrap_or_default()
+                            .iter()
+                            .map(|g| g.x_advance)
+                            .sum::<i64>()
+                    })
+                    .sum();
+                let align_offset_emu = match dsp.align {
+                    AlignKind::Center => (inner_w_emu - line_w_emu) / 2,
+                    AlignKind::Right => inner_w_emu - line_w_emu,
+                    _ => 0,
+                };
+                let mut pen_emu = ins_l.saturating_add(align_offset_emu);
                 for run in paragraph {
                     let sz_centipt = run.sz_centipt.unwrap_or(DEFAULT_SZ_CENTIPT);
                     let glyphs =
                         reshape_glyphs(&run.text, sz_centipt, CARLITO_REGULAR).unwrap_or_default();
+                    let run_w_emu: i64 = glyphs.iter().map(|g| g.x_advance).sum();
+                    let line_start_offset_emu = pen_emu;
+                    pen_emu = pen_emu.saturating_add(run_w_emu);
                     let line_top_offset_emu = shape_line_top_offset_emu(
-                        TextInsets::default(),
+                        dsp_insets,
                         sz_centipt,
                         Some(CARLITO_REGULAR),
-                    );
+                    )
+                    .saturating_add(anchor_shift_emu);
                     glyph_runs.push((
                         id,
                         GlyphRunPaint {
@@ -2321,7 +2403,7 @@ fn diagram_paint_additions(
                             underline: xenon_raster::backend::TextDecoration::None,
                             strike: xenon_raster::backend::TextDecoration::None,
                             baseline_shift_pct1000: 0,
-                            line_start_offset_emu: DEFAULT_INSET_L_EMU,
+                            line_start_offset_emu,
                             line_top_offset_emu,
                             glyphs,
                         },
@@ -2578,7 +2660,6 @@ fn build_glyph_runs(
     let mut para_gaps: Vec<(ObjectId, ParaAdvance)> = Vec::new();
     let mut cumulative_gap_emu: i64 = 0;
     let mut prev_space_after_emu: i64 = 0;
-    let mut is_first_para_in_shape = true;
     let mut prev_emitted_paragraph_index: Option<u32> = None;
     // `(shape_id, paragraph_index, first_line_index)` for every paragraph
     // this loop actually produces at least one line for -- a run-less
@@ -2608,7 +2689,6 @@ fn build_glyph_runs(
             next_line_index = 0;
             cumulative_gap_emu = 0;
             prev_space_after_emu = 0;
-            is_first_para_in_shape = true;
             prev_emitted_paragraph_index = None;
         }
 
@@ -2679,7 +2759,6 @@ fn build_glyph_runs(
             prev_space_after_emu = blank
                 .and_then(|s| s.space_after)
                 .map_or(0, |v| spacing_to_emu(v, blank_sz));
-            is_first_para_in_shape = false;
         }
         prev_emitted_paragraph_index = Some(paragraph_index);
 
@@ -2738,7 +2817,6 @@ fn build_glyph_runs(
         prev_space_after_emu = spacing
             .and_then(|s| s.space_after)
             .map_or(0, |v| spacing_to_emu(v, reference_sz));
-        is_first_para_in_shape = false;
 
         let align = resolved_paragraph_align(shape_id, paragraph_index, paragraph_aligns);
         let shape_width_emu = scene
