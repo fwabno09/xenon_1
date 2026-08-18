@@ -165,6 +165,20 @@ pub struct RawTableRun {
     /// or the flat engine default," the same posture the task's own scope
     /// note states for cell text generally.
     pub sz_centipt: Option<i32>,
+    /// This run's own directly-authored `a:rPr@b`, or `None` when absent
+    /// — an authored value outranks the table style's own
+    /// `a:tcTxStyle@b` ([`crate::table_style::resolve_cell_text_style`]),
+    /// ECMA's ordinary "direct properties win" precedence.
+    pub bold: Option<bool>,
+    /// This run's own directly-authored `a:rPr@i`, same posture as
+    /// [`Self::bold`].
+    pub italic: Option<bool>,
+    /// This run's own directly-authored `a:rPr/a:solidFill` color
+    /// reference (unresolved — the caller resolves it against the
+    /// slide's own `p:clrMap`/theme scheme, the same two-step every other
+    /// [`crate::theme::FillRef`] in this engine goes through). Outranks
+    /// the table style's own `a:tcTxStyle` color.
+    pub color: Option<crate::theme::FillRef>,
 }
 
 /// Scan a `p:graphicFrame`'s own [`UnknownBag`] (`xenon_model::tree::
@@ -417,13 +431,49 @@ fn parse_runs(p_text: &str) -> Vec<RawTableRun> {
             break;
         };
         let r_text = &rest[r_start..r_end];
-        let sz_centipt = find_tag_start(r_text, "rPr")
-            .and_then(|rpr_start| extract_own_attr(r_text, rpr_start, "sz"))
+        let rpr_start = find_tag_start(r_text, "rPr");
+        let sz_centipt = rpr_start
+            .and_then(|start| extract_own_attr(r_text, start, "sz"))
             .and_then(|s| s.parse().ok());
+        // ST_OnOff: ECMA permits "1"/"true"/"on" for true and
+        // "0"/"false"/"off" for false; anything else is treated as
+        // unauthored rather than guessed at.
+        let on_off = |attr: &str| -> Option<bool> {
+            match rpr_start
+                .and_then(|start| extract_own_attr(r_text, start, attr))?
+                .as_str()
+            {
+                "1" | "true" | "on" => Some(true),
+                "0" | "false" | "off" => Some(false),
+                _ => None,
+            }
+        };
+        let bold = on_off("b");
+        let italic = on_off("i");
+        // The color is scoped to `a:rPr`'s own `a:solidFill` child
+        // specifically -- scanning the whole run would also see an
+        // `a:highlight`/`a:ln` color, and scanning `a:rPr` as a whole
+        // would see `a:latin`-adjacent color-bearing elements in decks
+        // that author them. A self-closing `<a:rPr .../>` has no
+        // children at all and yields `None` via `find_tag_close`.
+        let color = rpr_start
+            .and_then(|start| find_tag_close(r_text, start, "rPr").map(|end| (start, end)))
+            .and_then(|(start, end)| {
+                let rpr_text = r_text.get(start..end)?;
+                let fill_start = find_tag_start(rpr_text, "solidFill")?;
+                let fill_end = find_tag_close(rpr_text, fill_start, "solidFill")?;
+                color_ref_in(rpr_text.get(fill_start..fill_end)?)
+            });
         let text = find_tag_start(r_text, "t")
             .map(|t_start| element_text_in(r_text, t_start, "t"))
             .unwrap_or_default();
-        runs.push(RawTableRun { text, sz_centipt });
+        runs.push(RawTableRun {
+            text,
+            sz_centipt,
+            bold,
+            italic,
+            color,
+        });
         rest = &rest[r_end..];
     }
     runs
@@ -774,5 +824,51 @@ mod tests {
         assert_eq!(text_at(1, 0), "A2");
         assert_eq!(text_at(1, 1), "B2");
         assert_eq!(text_at(1, 2), "C2");
+    }
+    /// A table cell run's own directly-authored `a:rPr` colour, `@b` and
+    /// `@i` are lifted alongside `@sz`.
+    ///
+    /// Byte-for-byte the shape
+    /// `Test_Examples/pptx/poi_table-with-different-font-colors.pptx`
+    /// authors: most runs carry a bare `<a:rPr dirty="0" lang="en-US"/>`
+    /// (nothing to lift), while "Text 3" carries
+    /// `<a:rPr b="0" ...><a:solidFill><a:srgbClr val="00B050"/>` — a
+    /// green, explicitly-not-bold run. PowerPoint renders that run green;
+    /// before this lift existed `crate::render`'s table-cell paint path
+    /// hardcoded every cell run to plain black, non-bold.
+    #[test]
+    fn table_run_lifts_its_own_direct_rpr_color_bold_and_italic() {
+        let xml = br#"<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblGrid><a:gridCol w="100"/></a:tblGrid><a:tr h="50"><a:tc><a:txBody><a:p><a:r><a:rPr b="0" dirty="0" lang="en-US"><a:solidFill><a:srgbClr val="00B050"/></a:solidFill></a:rPr><a:t>Text 3</a:t></a:r><a:r><a:rPr dirty="0" lang="en-US"/><a:t>plain</a:t></a:r><a:r><a:rPr b="1" i="1" lang="en-US"><a:solidFill><a:schemeClr val="accent2"/></a:solidFill></a:rPr><a:t>bi</a:t></a:r></a:p></a:txBody></a:tc></a:tr></a:tbl></a:graphicData></a:graphic>"#;
+        let bag = bag_with(xml);
+        let table = table_in_graphic_frame_bag(&bag).expect("parses");
+        let runs = &table.rows[0].cells[0].paragraphs[0];
+        assert_eq!(runs.len(), 3);
+
+        assert_eq!(runs[0].text, "Text 3");
+        assert_eq!(runs[0].bold, Some(false), "b=\"0\" is an authored FALSE");
+        assert_eq!(runs[0].italic, None, "no @i authored at all");
+        let color = runs[0].color.as_ref().expect("a:rPr/a:solidFill lifted");
+        assert!(
+            matches!(&color.base, crate::theme::FillColorRef::Srgb(rgb)
+                if (rgb.r, rgb.g, rgb.b) == (0x00, 0xB0, 0x50)),
+            "got {:?}",
+            color.base
+        );
+
+        // A bare `<a:rPr .../>` is self-closing: no children to scan, and
+        // nothing authored -- all three must stay `None`, never a guess.
+        assert_eq!(runs[1].bold, None);
+        assert_eq!(runs[1].italic, None);
+        assert_eq!(runs[1].color, None);
+
+        assert_eq!(runs[2].bold, Some(true));
+        assert_eq!(runs[2].italic, Some(true));
+        assert!(
+            matches!(
+                runs[2].color.as_ref().map(|c| &c.base),
+                Some(crate::theme::FillColorRef::Scheme(name)) if name == "accent2"
+            ),
+            "a schemeClr run colour is lifted unresolved, same as every other FillRef"
+        );
     }
 }

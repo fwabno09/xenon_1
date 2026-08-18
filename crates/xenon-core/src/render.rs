@@ -47,8 +47,8 @@ use crate::shape_kind::{
 };
 use crate::table::RawTable;
 use crate::table_style::{
-    read_table_style_list_for_presentation, resolve_cell_border, resolve_cell_fill, CellBorder,
-    CellPosition,
+    read_table_style_list_for_presentation, resolve_cell_border, resolve_cell_fill,
+    resolve_run_color, CellBorder, CellPosition,
 };
 use crate::text::{
     default_line_pitch_emu, resolve_slide_paragraph_aligns_with_chain,
@@ -398,6 +398,21 @@ pub fn render_slide_png_with_chain(
 /// module's scope notes for what is and is not resolved) and its
 /// `prstGeom`-derived [`PathKind`] (`crate::shape_kind` — `rect`/`ellipse`
 /// only, App K B.9's tiny opening corner).
+/// One table-cell run's own fully resolved text style -- the narrow
+/// slice of run formatting this module's synthetic table-cell paint path
+/// actually consumes. Not a general text-run style: no size (that stays
+/// on [`crate::table::RawTableRun::sz_centipt`]), no typeface, no
+/// underline/strike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableRunStyle {
+    /// Resolved text colour.
+    pub color: ResolvedColor,
+    /// Effective bold flag.
+    pub bold: bool,
+    /// Effective italic flag.
+    pub italic: bool,
+}
+
 pub struct SlideSceneWithFills {
     /// The resolved geometry (placeholder-chain-aware).
     pub scene: ResolvedScene,
@@ -729,6 +744,15 @@ pub struct SlideSceneWithFills {
     /// right answer for an unstyled table, whose grid real PowerPoint
     /// also draws as thin black lines.
     pub table_cell_borders: Vec<(ObjectId, CellBorder)>,
+    /// `(synthetic cell id, paragraph index, run index, resolved
+    /// [`TableRunStyle`])` for every table-cell run that authors its own
+    /// `a:rPr` colour/`@b`/`@i` -- [`Self::table_cell_fills`]'s text
+    /// sibling, resolved in the same pass. Directly-authored run
+    /// properties only: the table style's own `a:tcTxStyle` tier is
+    /// deliberately not applied (see `crate::table_style`'s module doc
+    /// comment). A run absent here keeps this engine's flat
+    /// "black, non-bold, non-italic" cell-text default.
+    pub table_cell_run_styles: Vec<(ObjectId, usize, usize, TableRunStyle)>,
     /// `(connector id, resolved [`LineEndArrows`])` for every `p:cxnSp`
     /// whose own `a:ln/a:headEnd`/`a:tailEnd` authors at least one
     /// paintable arrowhead ([`crate::theme::resolve_slide_stroke_arrow_
@@ -1197,7 +1221,7 @@ pub fn resolve_slide_scene_with_theme(
     // above shares, and `Option` for the same graceful-degrade reason: a
     // deck with no resolvable theme still resolves every literal
     // `a:solidFill` table-style layer.
-    let (table_cell_fills, table_cell_borders) =
+    let (table_cell_fills, table_cell_borders, table_cell_run_styles) =
         resolve_table_cell_fills(&tables, &package, &xml_limits, theme_raw, &clr_map, &scheme);
 
     Ok(SlideSceneWithFills {
@@ -1226,6 +1250,7 @@ pub fn resolve_slide_scene_with_theme(
         tables,
         table_cell_fills,
         table_cell_borders,
+        table_cell_run_styles,
         line_ends,
         diagrams,
     })
@@ -1810,6 +1835,7 @@ fn resolve_slide_render_inputs(
         tables,
         table_cell_fills,
         table_cell_borders,
+        table_cell_run_styles,
         line_ends,
         diagrams,
     } = resolve_slide_scene_with_theme(pptx_bytes, part_name)?;
@@ -1915,7 +1941,7 @@ fn resolve_slide_render_inputs(
     // scope (grid + plain hairline border + plain black top-left text,
     // no banding/merge/per-cell fill/vertical alignment).
     let (cell_shapes, cell_strokes, cell_widths, cell_glyph_runs) =
-        table_cell_paint_additions(&tables, &scene, &table_cell_borders);
+        table_cell_paint_additions(&tables, &scene, &table_cell_borders, &table_cell_run_styles);
     scene.shapes.extend(cell_shapes);
     strokes.extend(cell_strokes);
     widths.extend(cell_widths);
@@ -1985,15 +2011,20 @@ fn resolve_table_cell_fills(
     theme_tree: Option<&RawTree>,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
-) -> (Vec<(ObjectId, ResolvedColor)>, Vec<(ObjectId, CellBorder)>) {
+) -> (
+    Vec<(ObjectId, ResolvedColor)>,
+    Vec<(ObjectId, CellBorder)>,
+    Vec<(ObjectId, usize, usize, TableRunStyle)>,
+) {
     if tables.is_empty() {
         // Skip the ppt/tableStyles.xml lookup entirely -- nothing to resolve.
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     }
     let style_list = read_table_style_list_for_presentation(package, xml_limits);
 
     let mut fills = Vec::new();
     let mut borders = Vec::new();
+    let mut run_styles = Vec::new();
     for (frame_id, table) in tables {
         let style = style_list
             .as_ref()
@@ -2035,12 +2066,47 @@ fn resolve_table_cell_fills(
                 // `table_cell_paint_additions` reads as "keep the legacy
                 // plain black hairline".
                 if let Some(border) = resolve_cell_border(style, theme_tree, clr_map, scheme) {
-                    borders.push((cell_id, border));
+                    borders.push((cell_id.clone(), border));
+                }
+                // Text: each run's own directly-authored `a:rPr` colour/
+                // `@b`/`@i` only. The table style's own `a:tcTxStyle`
+                // tier is deliberately not consulted -- see
+                // `crate::table_style`'s module doc comment for the
+                // PowerPoint render that rules it out. A run that
+                // authors nothing is simply not recorded, so the
+                // caller's own black/non-bold default stands.
+                for (para_idx, paragraph) in cell.paragraphs.iter().enumerate() {
+                    for (run_idx, run) in paragraph.iter().enumerate() {
+                        let color = run
+                            .color
+                            .as_ref()
+                            .and_then(|f| resolve_run_color(f, clr_map, scheme));
+                        let bold = run.bold;
+                        let italic = run.italic;
+                        if color.is_none() && bold.is_none() && italic.is_none() {
+                            continue;
+                        }
+                        run_styles.push((
+                            cell_id.clone(),
+                            para_idx,
+                            run_idx,
+                            TableRunStyle {
+                                color: color.unwrap_or(ResolvedColor {
+                                    r: 0,
+                                    g: 0,
+                                    b: 0,
+                                    a: 255,
+                                }),
+                                bold: bold.unwrap_or(false),
+                                italic: italic.unwrap_or(false),
+                            },
+                        ));
+                    }
                 }
             }
         }
     }
-    (fills, borders)
+    (fills, borders, run_styles)
 }
 
 /// Turn every real, parseable table on this slide ([`SlideSceneWithFills::
@@ -2106,10 +2172,20 @@ fn resolve_table_cell_fills(
 /// [`crate::table_style::resolve_cell_border`]. No `styles` entry is
 /// contributed either way, so the default `StrokeStyle` applies.
 ///
-/// **Text** (task scope item 3): plain black, top-left, one line per
-/// paragraph (never wrapped — no cell is measured against its own column
-/// width), shaped against [`CARLITO_REGULAR`] via the same [`reshape_glyphs`]
-/// helper [`text_run_to_glyph_run`] itself uses. `sz_centipt` is the
+/// **Text**: colour/bold/italic come from `run_styles` (the resolved
+/// [`SlideSceneWithFills::table_cell_run_styles`] table, keyed by the
+/// same synthetic cell id plus the paragraph/run indices this function
+/// walks) — each run's own directly-authored `a:rPr`. A run absent from
+/// that table keeps the pre-existing flat black, non-bold, non-italic
+/// default; the table style's own `a:tcTxStyle` tier is deliberately not
+/// applied (see `crate::table_style`'s module doc comment).
+/// `bold`/`italic` reach the raster backend as its own faux-bold/faux-
+/// italic flags rather than a selected weight, since this path always
+/// shapes against [`CARLITO_REGULAR`]; no per-part `a:fontRef` typeface
+/// is honoured. Still top-left anchored, one line per paragraph (never
+/// wrapped — no cell is measured against its own column width), shaped
+/// via the same [`reshape_glyphs`] helper [`text_run_to_glyph_run`]
+/// itself uses. `sz_centipt` is the
 /// run's own directly-authored `a:rPr@sz` when present, else
 /// [`DEFAULT_SZ_CENTIPT`] — no chain resolution (`p:lstStyle`/theme/
 /// placeholder), matching [`crate::table::RawTableRun::sz_centipt`]'s own
@@ -2138,6 +2214,7 @@ fn table_cell_paint_additions(
     tables: &[(ObjectId, RawTable)],
     scene: &ResolvedScene,
     borders: &[(ObjectId, CellBorder)],
+    run_styles: &[(ObjectId, usize, usize, TableRunStyle)],
 ) -> (
     Vec<ResolvedShape>,
     Vec<(ObjectId, Rgba8)>,
@@ -2207,7 +2284,15 @@ fn table_cell_paint_additions(
 
                 for (para_idx, paragraph) in cell.paragraphs.iter().enumerate() {
                     let line_index = u32::try_from(para_idx).unwrap_or(u32::MAX);
-                    for run in paragraph {
+                    for (run_idx, run) in paragraph.iter().enumerate() {
+                        // The resolved `a:tcTxStyle` + direct-`a:rPr` text
+                        // style for exactly this run, if anything resolved
+                        // one; otherwise this engine's flat black,
+                        // non-bold, non-italic cell-text default.
+                        let style = run_styles
+                            .iter()
+                            .find(|(id, p, r, _)| *id == cell_id && *p == para_idx && *r == run_idx)
+                            .map(|(_, _, _, st)| *st);
                         let sz_centipt = run.sz_centipt.unwrap_or(DEFAULT_SZ_CENTIPT);
                         let glyphs = reshape_glyphs(&run.text, sz_centipt, CARLITO_REGULAR)
                             .unwrap_or_default();
@@ -2217,13 +2302,14 @@ fn table_cell_paint_additions(
                             Some(CARLITO_REGULAR),
                         );
                         glyph_runs.push((
-                            cell_id,
+                            cell_id.clone(),
                             GlyphRunPaint {
                                 line_index,
                                 sz_centipt,
-                                color: Rgba8::BLACK,
-                                bold: false,
-                                italic: false,
+                                color: style
+                                    .map_or(Rgba8::BLACK, |st| resolved_color_to_rgba8(st.color)),
+                                bold: style.is_some_and(|st| st.bold),
+                                italic: style.is_some_and(|st| st.italic),
                                 font_bytes: None,
                                 underline: xenon_raster::backend::TextDecoration::None,
                                 strike: xenon_raster::backend::TextDecoration::None,

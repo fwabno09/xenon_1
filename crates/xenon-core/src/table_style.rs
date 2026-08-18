@@ -64,6 +64,26 @@
 //! exercises it, and leaving the existing behaviour alone keeps this
 //! change to the one case that has real evidence behind it.
 //!
+//! **`a:tcTxStyle` (per-part text colour/bold) is deliberately still not
+//! read**, and the reason is now measured rather than assumed. It was
+//! implemented and then withdrawn: real PowerPoint does **not** use the
+//! `ppt/tableStyles.xml` part's own content for a **built-in** table
+//! style GUID — it uses its own baked-in definition and treats the part
+//! as a cache. `Test_Examples/pptx/poi_table-with-different-font-colors
+//! .pptx` proves it: its part authors
+//! `<a:wholeTbl><a:tcTxStyle>…<a:srgbClr val="777777"/>` and
+//! `<a:firstRow><a:tcTxStyle b="on">…<a:srgbClr val="FFFF00"/>` (grey
+//! body text, YELLOW header text) under styleId
+//! `{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}` = "Medium Style 2 - Accent
+//! 1", and PowerPoint renders that deck with plain black body text and
+//! WHITE header text — its own built-in colours, not the file's.
+//! Honouring the part therefore moved that fixture *away* from
+//! PowerPoint (1.99% -> 2.14% differing pixels) for a fraction of a
+//! percent gained elsewhere. Closing this properly needs the built-in
+//! style table itself, not more parsing. The cell fill/border sides are
+//! unaffected: no fixture in this workspace disagrees with PowerPoint on
+//! those.
+//!
 //! **Solid-fill color resolution** reuses this crate's existing
 //! `schemeClr`/`srgbClr`/`sysClr`/`prstClr` + LR-A2 transform-chain
 //! machinery ([`crate::theme::resolve_scheme_color_name`] +
@@ -158,9 +178,8 @@ pub enum CellBorder {
 }
 
 /// One `a:tblStyle` child part (`a:wholeTbl`, `a:band1H`, …) — its
-/// `a:tcStyle/a:fill` (or `a:fillRef`) choice and its
-/// `a:tcStyle/a:tcBdr` border choice. `a:tcTxStyle` is still not read
-/// (out of scope, see module doc comment).
+/// `a:tcStyle/a:fill` (or `a:fillRef`) choice, its `a:tcStyle/a:tcBdr`
+/// border choice, and its `a:tcTxStyle` text choice.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct TableStylePart {
     fill: Option<CellFillChoice>,
@@ -615,6 +634,29 @@ fn read_tc_bdr(tree: &RawTree, tc_style: usize) -> Option<CellBorderChoice> {
         .filter(|w| *w > 0)
         .unwrap_or(0); // absent/invalid `@w`: ECMA's own hairline default
     Some(CellBorderChoice::Ln { width_emu, color })
+}
+
+/// Resolve one directly-authored `a:rPr/a:solidFill` colour reference
+/// (`crate::table::RawTableRun::color`) against the slide's own
+/// `p:clrMap` and theme scheme. Exposed here rather than in
+/// `crate::render` so the whole `FillRef` -> `ResolvedColor` two-step
+/// (scheme-name mapping then LR-A2 transform chain) stays in the one
+/// module that already owns it for table cells. `None` for an
+/// unresolvable `schemeClr`, never a fabricated colour.
+#[must_use]
+pub fn resolve_run_color(
+    fill_ref: &FillRef,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedColor> {
+    let rgb = match &fill_ref.base {
+        FillColorRef::Srgb(rgb) => *rgb,
+        FillColorRef::Scheme(name) => resolve_scheme_color_name(name, clr_map, scheme)?,
+    };
+    Some(apply_color_transforms(
+        (rgb.r, rgb.g, rgb.b),
+        &fill_ref.transforms,
+    ))
 }
 
 /// Resolve one cell's own effective border from its table style.
