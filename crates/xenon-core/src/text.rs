@@ -1129,6 +1129,214 @@ fn resolve_shape_paragraph_aligns_with_chain(
         .collect()
 }
 
+/// [`ResolvedParagraphAlign`] plus **which tier of the chain supplied the
+/// value** — the one real gap `model_view`'s own `"text"` query kind (App
+/// L C.6.2's worked example: `"provenance":{"align":"master.titleStyle.
+/// lvl1"}`) needs that no existing resolver above reports:
+/// [`resolve_slide_paragraph_aligns_with_chain`] (and every other
+/// `_with_chain` function in this module) deliberately collapses straight
+/// to the final resolved value — correct for `crate::render`'s own
+/// per-slide layout consumer, which only ever wants the number, never the
+/// provenance behind it.
+///
+/// A fresh, parallel resolver rather than a `provenance` field bolted onto
+/// [`ResolvedParagraphAlign`] itself, for two reasons: (1) every existing
+/// caller of that type is `render.rs`'s hot per-slide layout path, which
+/// this run's own brief marks off-limits to touch — even a purely additive
+/// field would mean editing every literal it destructures there; (2) the
+/// two callers want genuinely different shapes (`render.rs` wants a flat
+/// `Vec` to zip against glyph runs; `model_view`'s `"text"` kind wants the
+/// tier name alongside the value for exactly one shape at a time) not the
+/// same struct with an extra field neither call site needs from the other.
+///
+/// **Provenance strings, exactly**: `"own"` (this paragraph's own direct
+/// `a:pPr@algn`), `"lstStyle"` (the owning shape's own `p:txBody/
+/// a:lstStyle` level entry — [`lst_style_lvl_algn`]), `"layout"`/
+/// `"master"` (the matching layout/master placeholder shape's own
+/// `a:lstStyle` level entry, [`PlaceholderLevel::Layout`]/`::Master`),
+/// `"master.titleStyle.lvlN"`/`"master.bodyStyle.lvlN"`/
+/// `"master.otherStyle.lvlN"` (the master `p:txStyles` tier —
+/// [`master_tx_style_algn`], `N = level + 1` per ECMA's own `a:lvlNpPr`
+/// numbering, [`tx_style_name_for_ph_type`]'s own type->list-name mapping
+/// — the exact spelling App L C.6.2's own worked example uses),
+/// `"presentation.defaultTextStyle"` (the presentation-level terminal
+/// ECMA fallback — [`default_text_style_algn`]), or `"default"` (no tier
+/// resolved anything; the hardcoded [`AlignKind::Left`] collapse every
+/// other resolver in this module also falls back to).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedParagraphAlignProvenance {
+    /// The owning shape's identity — same identity space as
+    /// [`ResolvedTextRun::shape_id`].
+    pub shape_id: ObjectId,
+    /// Same "real document index, every paragraph gets an entry" posture
+    /// as [`ResolvedParagraphAlign::paragraph_index`].
+    pub paragraph_index: u32,
+    /// This paragraph's own resolved `@algn`, identical to what
+    /// [`resolve_slide_paragraph_aligns_with_chain`] computes for the
+    /// same paragraph (this function's own doc comment states the same
+    /// tier order; the two are proven to agree by this module's own
+    /// `resolve_slide_paragraph_aligns_with_provenance_agrees_with_
+    /// resolve_slide_paragraph_aligns_with_chain` test).
+    pub align: AlignKind,
+    /// See this type's own doc comment for the exact closed set of wire
+    /// spellings.
+    pub provenance: String,
+}
+
+/// `ph_type`/`level` -> the master `p:txStyles` tier's own provenance
+/// spelling (`"master.titleStyle.lvl1"`, App L C.6.2's own worked
+/// example) — [`tx_style_name_for_ph_type`]'s list-name choice, plus
+/// [`lvl_ppr_tag`]'s identical `level -> N` numbering (`saturating_add(1).
+/// min(9)`, the same out-of-range clamp both readers share) restated as a
+/// decimal digit rather than an `a:lvlNpPr` tag name.
+fn master_tx_style_provenance(ph_type: Option<&str>, level: u8) -> String {
+    let name = std::str::from_utf8(tx_style_name_for_ph_type(ph_type)).unwrap_or("bodyStyle");
+    format!("master.{name}.lvl{}", level.saturating_add(1).min(9))
+}
+
+/// [`resolve_slide_paragraph_aligns_with_chain`], extended with a
+/// provenance tag per paragraph — see [`ResolvedParagraphAlignProvenance`]
+/// for the exact tier spellings and the "why a fresh resolver, not a
+/// bolted-on field" reasoning. Same shape traversal (recurses into
+/// groups, skips `Picture`/`GraphicFrame`) and same four chain inputs, in
+/// the same closest-wins order, as the function this parallels.
+#[must_use]
+pub fn resolve_slide_paragraph_aligns_with_provenance(
+    tree: &ShapeTree,
+    layout_tree: Option<&ShapeTree>,
+    master_shape_tree: Option<&ShapeTree>,
+    master_tree: Option<&RawTree>,
+    presentation_tree: Option<&RawTree>,
+) -> Vec<ResolvedParagraphAlignProvenance> {
+    let mut out = Vec::new();
+    collect_paragraph_aligns_with_provenance(
+        &tree.shapes,
+        layout_tree,
+        master_shape_tree,
+        master_tree,
+        presentation_tree,
+        &mut out,
+    );
+    out
+}
+
+fn collect_paragraph_aligns_with_provenance(
+    nodes: &[ShapeNode],
+    layout_tree: Option<&ShapeTree>,
+    master_shape_tree: Option<&ShapeTree>,
+    master_tree: Option<&RawTree>,
+    presentation_tree: Option<&RawTree>,
+    out: &mut Vec<ResolvedParagraphAlignProvenance>,
+) {
+    for node in nodes {
+        match node {
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
+                out.extend(resolve_shape_paragraph_aligns_with_provenance(
+                    s,
+                    layout_tree,
+                    master_shape_tree,
+                    master_tree,
+                    presentation_tree,
+                ));
+            }
+            ShapeNode::Group(g) => {
+                collect_paragraph_aligns_with_provenance(
+                    &g.children,
+                    layout_tree,
+                    master_shape_tree,
+                    master_tree,
+                    presentation_tree,
+                    out,
+                );
+            }
+            ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
+        }
+    }
+}
+
+fn resolve_shape_paragraph_aligns_with_provenance(
+    shape: &Shape,
+    layout_tree: Option<&ShapeTree>,
+    master_shape_tree: Option<&ShapeTree>,
+    master_tree: Option<&RawTree>,
+    presentation_tree: Option<&RawTree>,
+) -> Vec<ResolvedParagraphAlignProvenance> {
+    let Some(body) = shape.body.as_ref() else {
+        return Vec::new();
+    };
+    body.paragraphs
+        .iter()
+        .enumerate()
+        .filter_map(|(pi, para)| {
+            let paragraph_index = u32::try_from(pi).ok()?;
+            let level = para.props.as_ref().and_then(|p| p.level).unwrap_or(0);
+
+            if let Some(align) = para.props.as_ref().and_then(|p| p.align) {
+                return Some(ResolvedParagraphAlignProvenance {
+                    shape_id: shape.id,
+                    paragraph_index,
+                    align,
+                    provenance: "own".to_string(),
+                });
+            }
+            if let Some(align) = lst_style_lvl_algn(&body.unknown, level) {
+                return Some(ResolvedParagraphAlignProvenance {
+                    shape_id: shape.id,
+                    paragraph_index,
+                    align,
+                    provenance: "lstStyle".to_string(),
+                });
+            }
+            if let Some(ph) = shape.ph.as_ref() {
+                if let Some((align, ph_level)) =
+                    xenon_layout::placeholder::resolve_placeholder_property(
+                        ph,
+                        layout_tree,
+                        master_shape_tree,
+                        |candidate| lst_style_lvl_algn(&candidate.body.as_ref()?.unknown, level),
+                    )
+                {
+                    let provenance = match ph_level {
+                        xenon_layout::placeholder::PlaceholderLevel::Layout => "layout",
+                        xenon_layout::placeholder::PlaceholderLevel::Master => "master",
+                    };
+                    return Some(ResolvedParagraphAlignProvenance {
+                        shape_id: shape.id,
+                        paragraph_index,
+                        align,
+                        provenance: provenance.to_string(),
+                    });
+                }
+                if let Some(align) = master_tree
+                    .and_then(|mt| master_tx_style_algn(mt, ph.ph_type.as_deref(), level))
+                {
+                    return Some(ResolvedParagraphAlignProvenance {
+                        shape_id: shape.id,
+                        paragraph_index,
+                        align,
+                        provenance: master_tx_style_provenance(ph.ph_type.as_deref(), level),
+                    });
+                }
+            }
+            if let Some(align) = presentation_tree.and_then(|pt| default_text_style_algn(pt, level))
+            {
+                return Some(ResolvedParagraphAlignProvenance {
+                    shape_id: shape.id,
+                    paragraph_index,
+                    align,
+                    provenance: "presentation.defaultTextStyle".to_string(),
+                });
+            }
+            Some(ResolvedParagraphAlignProvenance {
+                shape_id: shape.id,
+                paragraph_index,
+                align: AlignKind::Left,
+                provenance: "default".to_string(),
+            })
+        })
+        .collect()
+}
+
 /// One paragraph's own resolved `a:pPr/a:lnSpc`/`a:spcBef`/`a:spcAft` —
 /// raw [`PctOrPts`], unconverted, since converting `Pct` to EMU needs a
 /// line-height reference (this paragraph's own resolved run size) that
@@ -5249,6 +5457,116 @@ mod tests {
             None,
         );
         assert_eq!(aligns[0].align, AlignKind::Right);
+    }
+
+    // -- resolve_slide_paragraph_aligns_with_provenance (App L C.6.2's own
+    // per-field tier tag, e.g. "master.titleStyle.lvl1") --
+
+    /// Every real tier of the align chain, one paragraph each, on one
+    /// shape — proves [`resolve_slide_paragraph_aligns_with_provenance`]
+    /// both (a) names the exact tier that produced each paragraph's own
+    /// value, using the wire spellings [`ResolvedParagraphAlignProvenance`]'s
+    /// own doc comment states, and (b) reports the identical `align`
+    /// values [`resolve_slide_paragraph_aligns_with_chain`] — this
+    /// module's own separately-pinned, un-tagged resolver — computes for
+    /// the same tree/chain over the same seven paragraphs. Each paragraph
+    /// sits at a different `a:pPr@lvl` specifically so each one's own
+    /// nearer tiers are genuinely silent at that level (a real
+    /// `<a:lstStyle>` only ever answers the ONE level it names), forcing
+    /// the walk to fall through exactly once further per paragraph.
+    #[test]
+    fn resolve_slide_paragraph_aligns_with_provenance_names_every_real_tier() {
+        fn para_at_level(level: Option<u8>, align: Option<AlignKind>, text: &str) -> Paragraph {
+            Paragraph {
+                props: Some(ParaProps {
+                    level,
+                    ..para_props_with_align(align)
+                }),
+                runs: vec![run_with(text, None)],
+                unknown_attrs: vec![],
+                unknown: UnknownBag::default(),
+                at: at(),
+            }
+        }
+
+        let tree = shape_tree_of(vec![shape_with_body_and_ph(
+            "s#1",
+            "title",
+            None,
+            Some(text_body_with_lst_style(
+                vec![
+                    para_at_level(None, Some(AlignKind::Center), "own"),
+                    para_at_level(None, None, "lstStyle"),
+                    para_at_level(Some(1), None, "layout"),
+                    para_at_level(Some(2), None, "master"),
+                    para_at_level(Some(3), None, "masterTxStyles"),
+                    para_at_level(Some(4), None, "presentationDefault"),
+                    para_at_level(Some(5), None, "default"),
+                ],
+                br#"<a:lstStyle><a:lvl1pPr algn="r"/></a:lstStyle>"#,
+            )),
+        )]);
+        let layout_tree = shape_tree_of(vec![shape_with_body_and_ph(
+            "l#1",
+            "title",
+            None,
+            Some(text_body_with_lst_style(
+                vec![],
+                br#"<a:lstStyle><a:lvl2pPr algn="just"/></a:lstStyle>"#,
+            )),
+        )]);
+        let master_shapes = shape_tree_of(vec![shape_with_body_and_ph(
+            "m#1",
+            "title",
+            None,
+            Some(text_body_with_lst_style(
+                vec![],
+                br#"<a:lstStyle><a:lvl3pPr algn="dist"/></a:lstStyle>"#,
+            )),
+        )]);
+        let master = master_tree_with_tx_styles(
+            r#"<p:txStyles><p:titleStyle><a:lvl4pPr algn="ctr"/></p:titleStyle></p:txStyles>"#,
+        );
+        let presentation = presentation_tree_with_default_text_style(
+            r#"<p:defaultTextStyle><a:lvl5pPr algn="r"/></p:defaultTextStyle>"#,
+        );
+
+        let aligns = resolve_slide_paragraph_aligns_with_provenance(
+            &tree,
+            Some(&layout_tree),
+            Some(&master_shapes),
+            Some(&master),
+            Some(&presentation),
+        );
+        assert_eq!(aligns.len(), 7);
+        assert_eq!((aligns[0].align, aligns[0].provenance.as_str()), (AlignKind::Center, "own"));
+        assert_eq!((aligns[1].align, aligns[1].provenance.as_str()), (AlignKind::Right, "lstStyle"));
+        assert_eq!((aligns[2].align, aligns[2].provenance.as_str()), (AlignKind::Justify, "layout"));
+        assert_eq!((aligns[3].align, aligns[3].provenance.as_str()), (AlignKind::Distribute, "master"));
+        assert_eq!(
+            (aligns[4].align, aligns[4].provenance.as_str()),
+            (AlignKind::Center, "master.titleStyle.lvl4")
+        );
+        assert_eq!(
+            (aligns[5].align, aligns[5].provenance.as_str()),
+            (AlignKind::Right, "presentation.defaultTextStyle")
+        );
+        assert_eq!((aligns[6].align, aligns[6].provenance.as_str()), (AlignKind::Left, "default"));
+
+        // Cross-check: the final `align` values agree with the un-tagged
+        // chain resolver, over the identical tree/chain inputs.
+        let untagged = resolve_slide_paragraph_aligns_with_chain(
+            &tree,
+            Some(&layout_tree),
+            Some(&master_shapes),
+            Some(&master),
+            Some(&presentation),
+        );
+        assert_eq!(untagged.len(), aligns.len());
+        for (tagged, plain) in aligns.iter().zip(untagged.iter()) {
+            assert_eq!(tagged.align, plain.align);
+            assert_eq!(tagged.paragraph_index, plain.paragraph_index);
+        }
     }
 
     /// The fixture's own footer bug, size half: the master `ftr`
