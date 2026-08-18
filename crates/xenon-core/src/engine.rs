@@ -3308,27 +3308,47 @@ mod tests {
     ///
     /// This report is also the honest scope line in machine-readable
     /// form: all three oracle sections `not_run` with a real reason, never
-    /// a fabricated `ran`; `fontset_fp`/`sha256` still `"unset"`. See
-    /// [`Engine::verify`]'s doc comment for the eight unimplemented
-    /// diagnostic classes this clean report does *not* speak for.
+    /// a fabricated `ran`; `fontset_fp` still `"unset"`. `document.sha256`
+    /// is the real IO-REQ-23 fingerprint of this fixture's own input
+    /// bytes -- independently recomputed here via a fresh `sha2::Sha256`
+    /// call over the same bytes `open_real_fixture` reads (not just
+    /// trusted from `Package::input_sha256`, the same "recompute, don't
+    /// just trust" posture `fonts.rs`'s own pin tests already take), so a
+    /// wrong-hash regression (e.g. hashing something other than the raw
+    /// input, or a stale/truncated digest) would actually fail this
+    /// assertion rather than surviving behind a non-`"unset"` sanity
+    /// check. See [`Engine::verify`]'s doc comment for the eight
+    /// unimplemented diagnostic classes this clean report does *not*
+    /// speak for.
     #[test]
     fn engine_verify_reports_the_exact_spec06_report_json_for_a_real_clean_fixture() {
+        let fixture_bytes = fs::read(corpus_path("ascii-text.pptx")).expect("read fixture");
+        let expected_sha256: String = {
+            use sha2::{Digest, Sha256};
+            let mut hasher = Sha256::new();
+            hasher.update(&fixture_bytes);
+            hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
+        };
+
         let mut engine = open_real_fixture("ascii-text.pptx");
         let json = engine
             .verify("{}")
             .expect("verify a real, well-formed deck");
         assert_eq!(
             json,
-            concat!(
-                r#"{"report_version":"0.1","engine":"0.1.0","#,
-                r#""determinism_envelope":{"engine":"0.1.0","fontset_fp":"unset","#,
-                r#""coverage_version":"0.1","tolerances_version":"unset"},"#,
-                r#""document":{"slide_count":1,"kind":"pptx","sha256":"unset"},"#,
-                r#""summary":{"errors":0,"warnings":0,"infos":0,"abstentions":0,"truncated":false},"#,
-                r#""oracles":{"semantic":{"status":"not_run","reason":"not_implemented"},"#,
-                r#""geometry":{"status":"not_run","reason":"not_implemented"},"#,
-                r#""perceptual":{"status":"not_run","reason":"raster:false"}},"#,
-                r#""skipped_detectors":[],"diagnostics":[],"risk_notes":[]}"#
+            format!(
+                concat!(
+                    r#"{{"report_version":"0.1","engine":"0.1.0","#,
+                    r#""determinism_envelope":{{"engine":"0.1.0","fontset_fp":"unset","#,
+                    r#""coverage_version":"0.1","tolerances_version":"unset"}},"#,
+                    r#""document":{{"slide_count":1,"kind":"pptx","sha256":"{expected_sha256}"}},"#,
+                    r#""summary":{{"errors":0,"warnings":0,"infos":0,"abstentions":0,"truncated":false}},"#,
+                    r#""oracles":{{"semantic":{{"status":"not_run","reason":"not_implemented"}},"#,
+                    r#""geometry":{{"status":"not_run","reason":"not_implemented"}},"#,
+                    r#""perceptual":{{"status":"not_run","reason":"raster:false"}}}},"#,
+                    r#""skipped_detectors":[],"diagnostics":[],"risk_notes":[]}}"#
+                ),
+                expected_sha256 = expected_sha256
             )
         );
     }
