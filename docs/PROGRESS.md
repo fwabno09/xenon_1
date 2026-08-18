@@ -4,6 +4,142 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-thirtieth run** (branch `fix/render-e2e-regressions-r1`,
+  isolated worktree off `9939375`): root-caused and fixed the `crates/
+  xenon-core/tests/render_e2e.rs` failures a downstream request named by
+  test name (7 tests, confirmed via a from-scratch worktree at that
+  request's own `aca25dd` baseline). Found an 8th failure the request's
+  own survey never saw: `real_world_scheme_color_with_lummod_lumoff_
+  alpha_chain_resolves_and_paints`, confirmed **not** present at `aca25dd`
+  (passes there) -- broken by `687b864` (`p:bg/p:bgPr/a:gradFill`
+  slide-background rendering, one of six commits between `aca25dd` and
+  this run's own starting `HEAD`), whose real gradient background this
+  test's own "composites over plain white" assumption never accounted
+  for. **5 of these 8 now fixed and green**; the remaining 3 (all from
+  the original 7) are dramatically improved -- own-canvas mismatch down
+  from 27-48% to 5-11%, all now visually imperceptible on decoded PNG
+  inspection -- but not yet byte-exact, disclosed below rather than
+  chased further this run given the remaining gap's own real scope.
+
+  **Five distinct root causes, each evidence-based (real pixel diffs,
+  real fixture XML, real git history), not assumed**:
+  - `real_world_ellipse_renders_as_a_true_ellipse_not_a_bounding_box`:
+    test bug, not a rendering bug. It asserted `SlideSceneWithFills::
+    kinds.len() == 1` ("exactly one ellipse shape") but that field holds
+    *every* non-`Rect` `PathKind` on the slide, not ellipses specifically
+    -- `435f0c8d` (2026-08-11) legitimately taught `crate::shape_kind` to
+    classify `rightArrow`/`leftArrow` as their own real `PathKind`,
+    correctly adding a 2nd non-`Rect` entry (`poi_shapes.pptx` slide3's
+    real "Right Arrow 3") this test's own count was never updated for.
+    Fixed by filtering the count to `PathKind::Ellipse` specifically.
+  - `real_world_graphicframe_resolves_geometry_with_no_fabricated_pixels`:
+    test staleness, not a rendering bug. Its "graphicFrame paints
+    nothing" premise was true and verified when written (`c4146b0`,
+    2026-07-30) but `cee0629` (2026-08-11) landed real `a:tbl` rendering
+    12 days later (`crate::table`/`table_cell_paint_additions`, wired
+    only into `render_slide_png_with_theme`) -- this fixture's
+    graphicFrame wraps a real table, so its grid/text now legitimately
+    paints. Fixed by asserting the canvas is non-blank *and* every
+    painted pixel stays within the table's own resolved bounds (+-1px AA
+    slop), replacing the blanket "must stay blank" check -- the frame-
+    level no-fabricated-fill/stroke assertions this test already had stay
+    unchanged and still guard the real regression class.
+  - `real_world_scheme_color_with_lummod_lumoff_alpha_chain_resolves_and_
+    paints` (the 8th, newly found): test staleness, not a rendering bug
+    -- see above. Fixed by revealing the shape's own real underlying
+    pixel (render the same real inputs through the same low-level raster
+    entry point with just this one shape's own fill alpha forced to `0`)
+    instead of assuming a blank white canvas underneath.
+  - `real_world_lnstylelst_entrys_own_ops_compose_with_the_lnrefs_
+    substituted_color` / `real_world_style_ref_only_lnref_resolves_
+    through_the_phclr_slot_and_transform_chain`: both asserted a 50/50
+    fill/stroke antialiasing blend at a shape's own top-edge device pixel
+    -- the exact same stale assumption `placeholder_with_no_own_line_
+    color_inherits_its_layout_placeholders_line_color` (same file,
+    already fixed) documents: `xenon-raster`'s own `5723e1a` ("pixel-snap
+    hairline strokes to fix boundary-AA dilution") made a boundary-
+    aligned ~1px stroke paint one crisp, fully-opaque row of its own pure
+    color, not a diluted blend -- these two were never updated alongside
+    that fix. A full-row pixel scan (every column across each shape's own
+    width) confirmed zero deviation from the pure stroke color except at
+    the lnRef test's own exact geometric midpoint column, which coincides
+    with a real text glyph's antialiased tip; fixed by asserting the pure
+    stroke color and (for that one test) sampling the shape's own
+    quarter-width point instead of its midpoint.
+  - The three "hand-reconstruct production's real bytes" tests (`real_
+    world_lo_sd_tdf114848_slide1_bold_wordart_...`, `real_world_poi_
+    alterman_security_slide1_subtitle_italic_...`, `real_world_poi_
+    pptx2svg_slide1_underline_and_strike_...`) each mirror several of
+    `xenon_core::render`'s own private functions by hand (documented,
+    deliberate posture -- no public seam exists for them) to prove their
+    own bold/italic/underline/strike ink comparison exercises the real
+    production path, not an artificial rig. That mirror had drifted stale
+    in four separate ways as production grew real capability the mirror
+    was never updated for: (1) `line_ends`/`shadows`/`soft_edges`/`path_
+    gradients` hardcoded to empty instead of threaded from the resolved
+    scene (confirmed real motivation: `lo_sd_tdf114848.pptx` slide1's own
+    "Subtitle 2" placeholder authors a real `a:gradFill path="circle"`,
+    already `SlideSceneWithFills::path_gradients`'s own documented real-
+    file motivation); (2) each test's own initial `scene.shapes.retain`
+    used a plain `!unpaintable.contains` instead of `resolve_slide_
+    render_inputs`'s own three-exception version (`ole_objects`/`tables`/
+    `diagrams`), silently stripping a layout-inherited OLE graphicFrame's
+    own geometry before it could ever be anchored against (real-file
+    case: `poi_alterman_security.pptx`'s own `slideLayout1.xml` --
+    `showMasterSp="0"` only suppresses *master* shapes, not layout ones --
+    carries two real embedded-Photoshop-image OLE objects the slide
+    itself never authors); (3) the italic test's own closure never called
+    `apply_paragraph_alignment_for_test` at all, hardcoding every line to
+    `AlignKind::Left` regardless of what `paragraph_aligns` (itself
+    already correctly placeholder-chain-resolved, `resolve_slide_
+    paragraph_aligns_with_chain`) resolved -- invisible on an already-
+    left-aligned deck, a real divergence on this one's real `algn="ctr"`
+    layout-inherited title/subtitle; (4) font selection always called
+    `carlito_face(bold, italic)`, ignoring `ResolvedRunStyle::family`/
+    `typeface` entirely (real-file case: `lo_sd_tdf114848.pptx`'s own
+    body-text runs resolve a non-Carlito family) -- **and**, found while
+    fixing (4), a real garbled-glyph-id bug in the fix itself: the
+    reshape-or-reuse condition was `bold || italic`, reusing `glyphs_emu`
+    (always Carlito-shaped) against a *different* family's own font bytes
+    whenever a run was plain-weight but non-Carlito, painting wrong
+    glyphs entirely (garbled text, confirmed visually) rather than a
+    subtle metric drift -- fixed to match `text_run_to_glyph_run`'s own
+    `selected_is_the_shaping_font` pointer check exactly. All four fixed;
+    two more root causes identified but **not** attempted this run given
+    their own real scope -- disclosed, not guessed at: `build_glyph_runs`
+    also threads `paragraph_bullets` (real char-bullet painting, Wingdings
+    substitution, autonum skip) and `paragraph_spacing` (`a:lnSpc` points/
+    percent, normAutofit reduction, blank-line-advance skipping) through
+    to production's own vertical layout, neither of which these tests'
+    hand-rolled mirror has ever threaded through -- confirmed the real
+    remaining cause for the underline/strike test specifically (visual
+    diff: missing bullet glyphs + colliding paragraph spacing) via
+    decoded-PNG inspection, not assumed. The bold test's own small
+    remaining residual (isolated entirely to one WordArt title whose runs
+    author a per-run `a:rPr/a:gradFill`+`a:effectLst/a:outerShdw`+`a:ln`
+    that `GlyphRunPaint` has no field to represent at all) and the italic
+    test's own (isolated to AA-level noise across a dense OLE-placeholder
+    grid pattern) are both far smaller and visually imperceptible, but
+    likewise not chased to byte-exact this run.
+
+  **Verified, not assumed**: `cargo test -p xenon-core --test render_e2e`
+  78 passed / 3 failed (was 73/8 at this run's own start, real fixtures
+  present via a `Test_Examples/` junction into this worktree -- the
+  corpus is untracked, so a fresh `git worktree add` never carries it,
+  the same trap that made an initial no-fixtures run of this same suite
+  falsely report 81/0). `cargo build --workspace` and `cargo test
+  --workspace` both run clean except two pre-existing, unrelated,
+  out-of-scope failures this run did not touch or investigate further
+  (confirmed present at the same `aca25dd` baseline, byte-identical
+  failure numbers both places): `crates/xenon-core/tests/edit_e2e.rs`'s
+  own `real_file_edit_moves_and_resizes_a_shape_...` (`before=7089
+  after=7089`, expected strictly less) and `real_file_edit_sets_font_
+  size_...` (`before=407190 after=410400`, expected strictly fewer) --
+  both look like real edit-then-render bugs (a shape move/resize and a
+  font-size shrink each failing to actually reduce painted ink), flagged
+  here, not chased, since they are unrelated to any `render_e2e.rs`
+  fixture or code path this run touched.
+
 - **Hundred-twenty-eighth run** (branch `fidelity7/fillrect-inset`, isolated
   worktree): implements ECMA-376 §20.1.8.55's `a:stretch/a:fillRect`
   destination-rect inset for slide background picture fills
