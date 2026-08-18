@@ -628,6 +628,109 @@
   **no architectural change to the path system** -- the multi-sub-path
   question was resolved by issuing several existing backend calls per
   arm, with zero new `RasterBackend` methods.
+- **Hundred-thirty-fourth run** (branch `fidelity8/shade-evidence`, isolated
+  worktree): adjudicates the `a:shade` color-space conflict left by
+  `7b40c3e`/`9939375` and resolves it by implementing `a:gamma`/`a:invGamma`
+  instead of changing `a:shade`'s space. **Reverts `a:shade` to linear-light
+  (B.7's literal text) and reads the two wrapper ops that were previously
+  skipped.** Net: 3 corpus fixtures improved, 0 regressed, and the fixture
+  the previous two commits were built on is held **byte-identical**.
+  **The conflict.** `7b40c3e` made `a:shade` a direct gamma-space multiply
+  on the evidence of `Test_Examples/pptx/poi_45541_Footer.pptx`, where real
+  PowerPoint's shaded stops fit `c_out = c_in * v` (RMS 6.6/255) far better
+  than linear-light (RMS 18.0/255). That measurement reproduces and is
+  correct. But it made `python-pptx_test_slides.pptx` slide 1 materially
+  worse: 1.869% -> 2.832% of pixels differing (max-channel-diff > 20)
+  against a real PowerPoint 16.0 COM export, concentrated in the "Box 1"/
+  "Box 2" rounded rectangles (region x593-899 y579-673: 6.515% -> 29.085%).
+  Both numbers reproduced here before any code was touched.
+  **Root cause: the attribution was wrong, not the measurement.** Every
+  shaded color in `poi_45541_Footer.pptx`'s shared `slideMaster1` is
+  authored as the legacy triple `<a:schemeClr val="bg1"><a:gamma/><a:shade
+  val="46275"/><a:invGamma/></a:schemeClr>` -- confirmed against the raw
+  XML for all four sites (background `p:bgPr` 46275, "Rectangle 2" 61961,
+  "Rectangle 4" 46275 on `hlink`, "Rectangle 5" 15294), which is the idiom
+  PowerPoint's own binary-`.ppt` -> `.pptx` converter emits to reproduce
+  PowerPoint 97-2003 gamma-space shading. `xenon-layout`'s
+  `ColorTransformOp` had only B.7's nine ops, so `a:gamma`/`a:invGamma`
+  were silently dropped by `color_transform_ops`. With a **linear-light**
+  `Shade` and those two ops applied, the triple collapses algebraically to
+  exactly the measured multiply: `L(D(L(D(c))*v)) = L(D(c*v)) = c*v`.
+  So that fixture **cannot discriminate** the two hypotheses -- "bare
+  `shade` is gamma-space" and "`shade` is linear-light wrapped in
+  gamma/invGamma" predict identical pixels there. `theme.rs`'s own test had
+  asserted the wrappers were "no-op identity transforms around a:shade in
+  real PowerPoint's own gamma-space reading", which assumed the conclusion.
+  **The discriminating measurement** is a *bare* `a:shade` over a large
+  flat area. `python-pptx_test_slides.pptx`'s Box 1/Box 2 take
+  `<a:fillRef idx="3">` -> the stock Office theme `a:fillStyleLst`'s third
+  `a:gradFill`, stops `<a:shade val="51000"/><a:satMod val="130000"/>` on
+  `accent1` `4F81BD`, no wrapper. Closed-form predictions vs the real
+  PowerPoint export, sampled at x=641:
+
+  | stop | linear-light | gamma-space | real PowerPoint |
+  |---|---|---|---|
+  | `pos=0` (shade 51%, satMod 130%) | `(43.8, 92.9, 151.8)` | `(31.9, 65.0, 104.8)` | `(44.4, 94.0, 154.0)` |
+  | `pos=100000` (shade 94%, satMod 135%) | `(57.9, 123.7, 202.6)` | `(56.2, 119.6, 195.8)` | `(58.6, 124.0, 202.4)` |
+
+  Linear-light matches within ~1-2/255; gamma-space is off by ~50/255 on
+  blue at the dark stop. The mirror check on `poi_45541_Footer.pptx`'s
+  gamma-wrapped "Rectangle 5" (`bg1` -> `clrMap bg1="dk2"` -> `0066CC`,
+  v=0.15294): `c*v` predicts `(0, 15.6, 31.2)`, real PowerPoint measures
+  `(0, 16.2, 31.4)` at the shaded end, bare-linear-light predicts
+  `(0, 39.0, 85.7)`. One rule -- linear-light `shade` plus real
+  `gamma`/`invGamma` -- fits both fixtures; gamma-space `shade` fits only
+  the wrapped one.
+  **Three-model measurement table** (max-channel-diff > 20 vs real
+  PowerPoint 16.0 COM exports at `points * 96/72`; X = master `9939375`,
+  Y = plain revert of `shade` to linear-light, Z = this run):
+
+  | fixture | X (gamma) | Y (linear only) | Z (linear + gamma/invGamma) |
+  |---|---|---|---|
+  | `python-pptx_test_slides.pptx` | 2.832% | 1.869% | **1.869%** |
+  | ...Box1/Box2 region only | 29.085% | 6.515% | **6.515%** |
+  | `poi_45541_Footer.pptx` | 14.229% | 57.752% | **14.229%** (byte-identical to X) |
+
+  Y is why a plain revert was not the answer: it fixes one fixture and
+  destroys the other. Z gets both. Across all 29 corpus fixtures with real
+  PowerPoint references on hand: **3 improved, 0 regressed, 26 unchanged**
+  (mean 10.351% -> 10.303%) -- `python-pptx_test_slides` -0.963,
+  `lo_sd_tdf160591` 0.493% -> 0.261%, `lo_oox_connectorConnection` 0.586%
+  -> 0.388%; exactly 3 of 29 renders differ byte-wise at all.
+  Note the two fixtures `9939375` cited as corroborating gamma-space
+  `shade` (`lo_sd_n821567.pptx`, `lo_oox_Scene3d_cropped_image.pptx`) are
+  **byte-identical** between X and Z here, i.e. they have zero sensitivity
+  to `shade`'s color space at current master and cannot support either
+  model (`lo_sd_n821567`'s own fidelity was fixed by `b1d0ad5`'s
+  `a:fillRect` inset work, not by a color change).
+  **Changes** (2 files, deliberately no `cargo fmt` sweep -- pristine
+  master already has 99 rustfmt-dirty hunks from other in-flight work, so
+  formatting was done by hand to keep the diff at 2 files):
+  - `crates/xenon-layout/src/color.rs`: `Shade` reverts to the
+    `linearize_fx`/`delinearize_fx` round-trip; new
+    `ColorTransformOp::Gamma`/`InvGamma` (no `val`) applying
+    `delinearize_fx`/`linearize_fx`; module docs rewritten to record the
+    corrected attribution and the discriminating table; the
+    `srgbClr 808080 + shade 50000` spec vector returns to `5C5C5C`
+    (spec04's table says `5A5A5A`; still unreproduced by any formula, and
+    the gamma reading's `404040` was *further* away, not closer).
+  - `crates/xenon-core/src/theme.rs`: `color_transform_ops` and
+    `color_transform_ops_from_children` now emit `Gamma`/`InvGamma` --
+    both had gated every child on a `@val` attribute, which these two
+    elements do not carry; module doc's "silently skipped" list updated;
+    `resolve_slide_background_gradient_resolves_the_real_poi_45541_master_gradient_through_the_full_chain`
+    now expects the full 3-op chain and pins its collapse to `(0,0x2F,0x5E)`.
+  **Tests**: `cargo test -p xenon-layout -p xenon-core -p xenon-raster
+  --lib` = 1103 passed, 0 failed (734 + 173 + 196), up 3 from 1100 --
+  `gamma_and_inv_gamma_round_trip_to_the_input_color`,
+  `gamma_wrapped_shade_collapses_to_a_gamma_space_multiply`,
+  `bare_shade_is_linear_light_not_the_wrapped_multiply`.
+  **Still open / not chased**: whether real PowerPoint's `satMod` expects
+  gamma or linear input when it follows `shade`/`tint` on the same base
+  color. Box 1/Box 2 exercises that chain and fits well under the current
+  gamma-HSL `satMod`, but that is one fixture, not an isolation of
+  `satMod`. Also unverified: `lerp_srgb8_linear_light`'s gradient-stop
+  interpolation space. Not merged, not pushed.
 - **Hundred-twenty-eighth run** (branch `fidelity7/fillrect-inset`, isolated
   worktree): implements ECMA-376 §20.1.8.55's `a:stretch/a:fillRect`
   destination-rect inset for slide background picture fills
