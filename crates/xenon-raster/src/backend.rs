@@ -446,6 +446,56 @@ pub struct BgTileInfo {
     pub ty_emu: i64,
 }
 
+/// A slide background `a:blipFill`'s own `a:stretch/a:fillRect` inset —
+/// ECMA-376 §20.1.8.55's `a:fillRect` (`CT_RelativeRect`), resolved by
+/// `xenon_core::theme::bg_blip_fill_fill_rect`/`bg_style_slot_blip_fill_rect`
+/// (that crate's own identically-shaped, identically-named type; the same
+/// "backend-agnostic local type, converted field-by-field at the caller
+/// boundary" copy [`BgTileInfo`]'s own doc comment already establishes the
+/// posture for, since this crate sits below `xenon-core` in the locked
+/// layering, ARCH-REQ-1, and cannot depend on it directly).
+///
+/// **Not [`ImageCrop`]'s own kind of inset**: `a:srcRect` (`ImageCrop`)
+/// crops the *source image's own pixel bounds* before that already-cropped
+/// window is stretched to fill the destination. This type insets the
+/// **destination rectangle** itself — the canvas's own bounding box shrinks
+/// by these four percentages first, and then the *entire, uncropped*
+/// (decoded) image stretches to fill whatever is left, leaving the outer
+/// margin showing whatever was already painted underneath (this struct's
+/// one real caller, [`crate::render::paint_scene`]'s own background-image
+/// branch, has already painted that margin with the slide's own solid
+/// `background` color by the time this runs). See
+/// [`crate::render::bg_fill_rect_quad`] for the exact quad this shrinks to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BgFillRect {
+    /// `a:fillRect@l`, `ST_Percentage`/Pct1000 (`100_000` = 100%) inset
+    /// from the destination rect's own left edge, defaulting to `0`.
+    pub l_pct1000: i32,
+    /// `a:fillRect@t`, the same `l_pct1000` shape for the top edge.
+    pub t_pct1000: i32,
+    /// `a:fillRect@r`, the same `l_pct1000` shape for the right edge.
+    pub r_pct1000: i32,
+    /// `a:fillRect@b`, the same `l_pct1000` shape for the bottom edge.
+    pub b_pct1000: i32,
+}
+
+impl BgFillRect {
+    /// No inset — every side `0` — reproduces this crate's pre-existing,
+    /// unconditional full-canvas background-image stretch exactly. Also
+    /// what a degenerate/adversarial input (e.g. `l + r >= 100_000`)
+    /// normalizes back to, both at `xenon_core::theme::
+    /// bg_blip_fill_fill_rect` (the common real-file path) and defensively
+    /// again inside [`crate::render::bg_fill_rect_quad`] itself (REL-REQ-5:
+    /// never a negative-size or panicking rect, for any caller that builds
+    /// a [`BgFillRect`] directly rather than through that resolver).
+    pub const ZERO: Self = Self {
+        l_pct1000: 0,
+        t_pct1000: 0,
+        r_pct1000: 0,
+        b_pct1000: 0,
+    };
+}
+
 /// One shape's resolved outer drop shadow (`a:outerShdw`, whether authored
 /// directly in `p:spPr/a:effectLst` or reached through `p:style/
 /// a:effectRef` into the theme's `a:effectStyleLst` — resolved by

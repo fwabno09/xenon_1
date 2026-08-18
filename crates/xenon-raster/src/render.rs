@@ -13,10 +13,10 @@ use xenon_layout::math::{emu_to_px_scaled, EMU_PER_PX_AT_SCALE_1, SCALE_FX_ONE};
 use xenon_layout::scene::{ObjectId, ResolvedScene};
 
 use crate::backend::{
-    quad_polygon_device_points, ArrowKind, ArrowMarker, ArrowSize, BgTileInfo, GlyphRunPaint,
-    ImageCrop, ImagePaint, LineEndArrows, LineEndMarkers, LinearGradient, PathGradient, QuadPath,
-    RasterBackend, RectPath, Rgba8, RgbaBuf, ShadowPaint, SoftEdgePaint, StrokeStyle,
-    TextDecoration, TinySkiaBackend,
+    quad_polygon_device_points, ArrowKind, ArrowMarker, ArrowSize, BgFillRect, BgTileInfo,
+    GlyphRunPaint, ImageCrop, ImagePaint, LineEndArrows, LineEndMarkers, LinearGradient,
+    PathGradient, QuadPath, RasterBackend, RectPath, Rgba8, RgbaBuf, ShadowPaint, SoftEdgePaint,
+    StrokeStyle, TextDecoration, TinySkiaBackend,
 };
 use crate::raster::RasterError;
 use crate::scene::{build_scene_with_kinds_and_scale, paint_order, PathKind, SceneNode};
@@ -656,6 +656,7 @@ fn paint_scene(
     ole_placeholders: &[ObjectId],
     background_image: Option<&[u8]>,
     background_tile: Option<&BgTileInfo>,
+    background_fill_rect: Option<&BgFillRect>,
     line_ends: &[(ObjectId, LineEndArrows)],
     shadows: &[(ObjectId, ShadowPaint)],
     soft_edges: &[(ObjectId, SoftEdgePaint)],
@@ -721,10 +722,16 @@ fn paint_scene(
     // comment for the full account (`tl`-alignment only, `flip` ignored,
     // a defensive tile-count cap). `paint_tiled_background` itself falls
     // back to `false` on any degenerate input (zero/negative tile size,
-    // too many tiles), in which case this still runs the pre-existing
-    // full-canvas stretch below — `fill_quad_image`'s own full-canvas-quad
-    // affine map is exactly ECMA-376's "stretch to fill" background
-    // semantics (`a:stretch/a:fillRect`).
+    // too many tiles), in which case this still runs the stretch branch
+    // below — `fill_quad_image`'s own affine map onto [`bg_fill_rect_quad`]'s
+    // own resolved quad is exactly ECMA-376's "stretch to fill" background
+    // semantics (`a:stretch/a:fillRect`), including that element's own
+    // `l`/`t`/`r`/`b` inset (`background_fill_rect`,
+    // `xenon_core::theme::bg_blip_fill_fill_rect`/
+    // `bg_style_slot_blip_fill_rect`, `None`/absent defaulting to
+    // [`BgFillRect::ZERO`] — the pre-existing, unconditional full-canvas
+    // stretch, unchanged for every background that authors no `a:fillRect`
+    // inset at all).
     if let Some(bg_bytes) = background_image {
         if let Some(image) =
             crate::image::decode_png(bg_bytes).or_else(|| crate::image::decode_jpeg(bg_bytes))
@@ -732,12 +739,16 @@ fn paint_scene(
             let tiled = background_tile
                 .is_some_and(|tile| paint_tiled_background(&mut backend, w, h, &image, tile, scale_fx));
             if !tiled {
-                #[allow(clippy::cast_precision_loss)]
-                let (w_f32, h_f32) = (w as f32, h as f32);
-                let full_canvas = QuadPath {
-                    corners: [(0.0, 0.0), (w_f32, 0.0), (w_f32, h_f32), (0.0, h_f32)],
-                };
-                backend.fill_quad_image(&full_canvas, &image);
+                // ECMA-376 `a:stretch/a:fillRect` (`background_fill_rect`,
+                // `None`/absent defaulting to `BgFillRect::ZERO`, exactly
+                // this crate's own pre-existing unconditional full-canvas
+                // stretch): the whole, uncropped image stretches to fill
+                // the canvas shrunk by `fill_rect`'s own four percentages,
+                // not the full canvas itself -- see [`bg_fill_rect_quad`]'s
+                // own doc comment for the exact quad and clamping.
+                let fill_rect = background_fill_rect.copied().unwrap_or(BgFillRect::ZERO);
+                let quad = bg_fill_rect_quad(w, h, &fill_rect);
+                backend.fill_quad_image(&quad, &image);
             }
         }
     }
@@ -1810,6 +1821,46 @@ fn paint_soft_edge_fill(
     }
 }
 
+/// [`paint_scene`]'s own `background_fill_rect` branch: ECMA-376
+/// `a:stretch/a:fillRect`'s destination-rect inset (see [`BgFillRect`]'s
+/// own doc comment for how this differs from [`ImageCrop`]'s source-rect
+/// crop), applied to the full `(0, 0)..(w, h)` canvas quad the pre-existing
+/// unconditional stretch used unconditionally. `fill_rect.l_pct1000`/
+/// `t_pct1000`/`r_pct1000`/`b_pct1000` are each *device-pixel-space*
+/// percentages of `w`/`h` respectively (the canvas is already in device
+/// pixels by the time this runs, unlike `paint_tiled_background`'s own
+/// EMU-space `tx_emu`/`ty_emu`, which still needs `scale_fx` — a fill-rect
+/// inset is a plain fraction of whatever box it insets, no EMU quantity
+/// involved at all).
+///
+/// Clamped defensively so the result is never a negative- or zero-width/
+/// height rect regardless of what the caller passes (REL-REQ-5): each raw
+/// percentage is first clamped to `[0, 100_000]` (rejecting a negative
+/// value outright, unlike [`ImageCrop`]'s own deliberately-signed decal
+/// insets — `a:fillRect`'s own real-world authored values are never
+/// negative, and ECMA's `ST_Percentage` domain for this element is
+/// `[0, 100_000]`), then `x1`/`y1` is floored at `x0`/`y0` so an
+/// individually-in-range-but-jointly-degenerate pair (`l + r >= 100_000`)
+/// collapses that axis to a single point (a zero-width paint, not an
+/// inverted or panicking one) rather than swapping the quad's own corners.
+/// `xenon_core::theme::bg_blip_fill_fill_rect` already normalizes this
+/// exact degenerate case back to `0`/`0` before it ever reaches here (see
+/// that function's own doc comment) — this is an independent, cheaper
+/// second guard for any other caller that builds a [`BgFillRect`] by hand.
+fn bg_fill_rect_quad(w: u32, h: u32, fill_rect: &BgFillRect) -> QuadPath {
+    #[allow(clippy::cast_precision_loss)]
+    let (w_f32, h_f32) = (w as f32, h as f32);
+    #[allow(clippy::cast_precision_loss)]
+    let pct = |v: i32| v.clamp(0, 100_000) as f32 / 100_000.0;
+    let x0 = w_f32 * pct(fill_rect.l_pct1000);
+    let y0 = h_f32 * pct(fill_rect.t_pct1000);
+    let x1 = (w_f32 * (1.0 - pct(fill_rect.r_pct1000))).max(x0);
+    let y1 = (h_f32 * (1.0 - pct(fill_rect.b_pct1000))).max(y0);
+    QuadPath {
+        corners: [(x0, y0), (x1, y0), (x1, y1), (x0, y1)],
+    }
+}
+
 /// A pathological `a:tile@sx`/`@sy` (far below 100%, adversarial or
 /// authored) tiling a large canvas with tiny tiles could otherwise demand
 /// an unbounded number of [`RasterBackend::fill_quad_image`] calls —
@@ -1984,6 +2035,7 @@ fn render_scene_png_core(
         &[],
         None,
         None,
+        None,
         &[],
         &[],
         &[],
@@ -2027,6 +2079,7 @@ fn render_scene_jpeg_core(
         font_bytes,
         images,
         &[],
+        None,
         None,
         None,
         &[],
@@ -2098,6 +2151,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         ole_placeholders,
         None,
         None,
+        None,
         &[],
         &[],
         &[],
@@ -2144,6 +2198,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         font_bytes,
         images,
         ole_placeholders,
+        None,
         None,
         None,
         &[],
@@ -2231,6 +2286,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
     ole_placeholders: &[ObjectId],
     background_image: Option<&[u8]>,
     background_tile: Option<&BgTileInfo>,
+    background_fill_rect: Option<&BgFillRect>,
     line_ends: &[(ObjectId, LineEndArrows)],
 ) -> Result<Vec<u8>, RasterError> {
     let buf = paint_scene(
@@ -2249,6 +2305,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         ole_placeholders,
         background_image,
         background_tile,
+        background_fill_rect,
         line_ends,
         &[],
         &[],
@@ -2281,6 +2338,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
     ole_placeholders: &[ObjectId],
     background_image: Option<&[u8]>,
     background_tile: Option<&BgTileInfo>,
+    background_fill_rect: Option<&BgFillRect>,
     line_ends: &[(ObjectId, LineEndArrows)],
 ) -> Result<Vec<u8>, RasterError> {
     let buf = paint_scene(
@@ -2299,6 +2357,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         ole_placeholders,
         background_image,
         background_tile,
+        background_fill_rect,
         line_ends,
         &[],
         &[],
@@ -2360,6 +2419,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
     ole_placeholders: &[ObjectId],
     background_image: Option<&[u8]>,
     background_tile: Option<&BgTileInfo>,
+    background_fill_rect: Option<&BgFillRect>,
     line_ends: &[(ObjectId, LineEndArrows)],
     shadows: &[(ObjectId, ShadowPaint)],
     soft_edges: &[(ObjectId, SoftEdgePaint)],
@@ -2382,6 +2442,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         ole_placeholders,
         background_image,
         background_tile,
+        background_fill_rect,
         line_ends,
         shadows,
         soft_edges,
@@ -2414,6 +2475,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
     ole_placeholders: &[ObjectId],
     background_image: Option<&[u8]>,
     background_tile: Option<&BgTileInfo>,
+    background_fill_rect: Option<&BgFillRect>,
     line_ends: &[(ObjectId, LineEndArrows)],
     shadows: &[(ObjectId, ShadowPaint)],
     soft_edges: &[(ObjectId, SoftEdgePaint)],
@@ -2436,6 +2498,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         ole_placeholders,
         background_image,
         background_tile,
+        background_fill_rect,
         line_ends,
         shadows,
         soft_edges,
@@ -2520,6 +2583,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         ole_placeholders,
         background_image,
         background_tile,
+        None,
         line_ends,
         shadows,
         soft_edges,
@@ -2573,6 +2637,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         ole_placeholders,
         background_image,
         background_tile,
+        None,
         line_ends,
         shadows,
         soft_edges,
@@ -3735,7 +3800,7 @@ mod tests {
         let render = |line_ends: &[(ObjectId, LineEndArrows)]| {
             let bytes = render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_background_image(
                 &resolved, &[], &[], &strokes, &widths, &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[],
-                &[], &[], &[], None, None, line_ends,
+                &[], &[], &[], None, None, None, line_ends,
             )
             .expect("render succeeds");
             decode_png(&bytes).expect("valid PNG")
@@ -3844,7 +3909,7 @@ mod tests {
 
         let bytes = render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_background_image(
             &resolved, &[], &kinds, &strokes, &widths, &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[],
-            &[], &[], &[], None, None, &line_ends,
+            &[], &[], &[], None, None, None, &line_ends,
         )
         .expect("render succeeds");
         let img = decode_png(&bytes).expect("valid PNG");
@@ -3966,7 +4031,7 @@ mod tests {
         let widths = [(ObjectId::from_key("cxn#1"), 4 * emu)];
         let legacy_bytes = render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_background_image(
             &resolved, &[], &[], &strokes, &widths, &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[],
-            &[], &[], &[], None, None, &legacy_line_ends,
+            &[], &[], &[], None, None, None, &legacy_line_ends,
         )
         .expect("legacy render succeeds");
         let legacy = crate::image::decode_png(&legacy_bytes).expect("valid PNG");
@@ -6791,6 +6856,7 @@ mod tests {
                 &[],
                 None,
                 None,
+                None,
                 &[],
             )
             .expect("renders without shadows");
@@ -6809,6 +6875,7 @@ mod tests {
                 &[],
                 &[],
                 &[],
+                None,
                 None,
                 None,
                 &[],
@@ -6962,6 +7029,7 @@ mod tests {
                     &[],
                     None,
                     None,
+                    None,
                     &[],
                     shadows,
                     &[],
@@ -7073,6 +7141,7 @@ mod tests {
                     &[],
                     &[],
                     &[],
+                    None,
                     None,
                     None,
                     &[],
@@ -7188,6 +7257,7 @@ mod tests {
                 &[],
                 None,
                 None,
+                None,
                 &[],
                 &[],
                 &[(id, SoftEdgePaint { rad_emu })],
@@ -7262,6 +7332,7 @@ mod tests {
                 &[],
                 None,
                 None,
+                None,
                 &[],
                 &[],
                 soft_edges,
@@ -7330,6 +7401,7 @@ mod tests {
                 &[],
                 Some(&red_corner_2x2_png()),
                 tile,
+                None,
                 &[],
             )
             .expect("renders");
