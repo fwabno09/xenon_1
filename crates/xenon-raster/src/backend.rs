@@ -496,6 +496,33 @@ impl BgFillRect {
     };
 }
 
+/// An `a:blip/a:duotone` recolor effect, already fully resolved to its own
+/// two endpoint sRGB colors — ECMA-376 §20.1.8.23, resolved by
+/// `xenon_core::theme::bg_style_slot_blip_duotone` (that crate's own
+/// `ResolvedDuotone`; this is the "backend-agnostic local type, converted
+/// field-by-field at the caller boundary" copy [`BgTileInfo`]/
+/// [`BgFillRect`] already establish the posture for, since this crate sits
+/// below `xenon-core` in the locked layering, ARCH-REQ-1, and cannot
+/// depend on it directly). All `phClr` substitution and the whole
+/// `a:shade`/`a:tint`/`a:hueMod`/`a:satMod`/`a:lumMod` transform chain
+/// have already run by the time a value of this type exists — this crate
+/// never resolves a color.
+///
+/// **Not [`ImageCrop`]'s own kind of parameter, despite both being
+/// per-instance image paint state**: `ImageCrop::grayscale` is a bare
+/// presence bit for `a:grayscl`, whose output is fully determined by the
+/// source pixel alone. A duotone additionally needs two authored colors,
+/// which is why it travels as its own typed value rather than as another
+/// `ImageCrop` field. The two effects share their *luminance* definition
+/// exactly (one BT.601 integer formula, see [`crate::image::apply_duotone`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Duotone {
+    /// The color a source pixel of luminance `0` (black) paints.
+    pub color1: Rgba8,
+    /// The color a source pixel of luminance `255` (white) paints.
+    pub color2: Rgba8,
+}
+
 /// One shape's resolved outer drop shadow (`a:outerShdw`, whether authored
 /// directly in `p:spPr/a:effectLst` or reached through `p:style/
 /// a:effectRef` into the theme's `a:effectStyleLst` — resolved by

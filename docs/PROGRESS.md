@@ -4,6 +4,118 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-twenty-ninth run** (branch `fidelity8/duotone`, isolated
+  worktree): implements ECMA-376 §20.1.8.23's `a:blip/a:duotone` — the
+  two-color luminance recolor applied to a slide background picture
+  fill — closing the exact gap the previous run's own
+  `bg_style_slot_blip_embed` doc comment disclosed as "deliberately not
+  read or applied here at all".
+  **Confirmed bug, measured against a real PowerPoint 16.0
+  COM-automation export of the same slide, not assumed**:
+  `Test_Examples/pptx/lo_sd_tdf123684.pptx` slide1 rendered with
+  **99.05% of pixels differing, mean |channel diff| 96.8/255** — the
+  single largest remaining whole-slide gap in the corpus. A prior run
+  had already fixed the *resolution* half (`p:bgRef idx="1003"` ->
+  theme1 `a:bgFillStyleLst[3]` `a:blipFill` -> `ppt/media/image1.jpeg`,
+  resolved through the *theme part's own* rels), so the image loaded and
+  painted; what remained was that same `a:blip`'s own `<a:duotone>`
+  recolor child.
+  **Root cause traced in code and against the fixture's own raw XML**:
+  theme1's `a:bgFillStyleLst`'s third entry authors (verbatim,
+  confirmed by direct inspection) `<a:blip r:embed="rId1"><a:duotone>
+  <a:schemeClr val="phClr"><a:shade val="69000"/><a:hueMod val="108000"/>
+  <a:satMod val="164000"/><a:lumMod val="74000"/></a:schemeClr>
+  <a:schemeClr val="phClr"><a:tint val="96000"/><a:hueMod val="88000"/>
+  <a:satMod val="140000"/><a:lumMod val="132000"/></a:schemeClr>
+  </a:duotone></a:blip>`. No code in this workspace read `a:duotone`
+  anywhere at all before this run. The source image is a 696-byte
+  LibreOffice default — a black field carrying a white folded-corner
+  page shape — so the un-recolored render painted near-black with a
+  white diagonal-edged region, where real PowerPoint paints a dark navy
+  field with a lighter teal diagonal-edged highlight.
+  **Fix, threaded end to end, mirroring the existing `a:grayscl`
+  (`ImageCrop::grayscale` -> `apply_grayscale`) plumbing**:
+  - `crates/xenon-core/src/theme.rs`: `bg_style_slot_blip_duotone`
+    (resolver) + `ResolvedDuotone` (its two fully-resolved endpoints).
+    Both `phClr` children substitute the `p:bgRef`'s own `<a:schemeClr
+    val="bg2"/>` -> `p:clrMap` `bg2="dk2"` -> theme1's `a:dk2`
+    `#1E5155`, each then running its own authored four-op chain.
+    **No new color resolver was written**: the `phClr`-substitution +
+    transform-op composition was *extracted* from
+    `effect_style_slot_outer_shadow` into a shared
+    `resolve_phclr_color_node` (plus `color_choice_children`, which
+    `a:duotone` needs because it is the one `EG_ColorChoice`-bearing
+    parent requiring exactly **two** children), and both now call it —
+    one resolver, two callers.
+  - `crates/xenon-raster/src/backend.rs`: `Duotone` (the raster crate's
+    own backend-agnostic two-`Rgba8` copy, same crate-boundary posture
+    `BgTileInfo`/`BgFillRect` already have — ARCH-REQ-1 forbids
+    depending on `xenon-core`).
+  - `crates/xenon-raster/src/image.rs`: `apply_duotone`, the pixel half.
+    Uses the **same ITU-R BT.601 integer luma** `apply_grayscale` does
+    (`y = (299r + 587g + 114b + 500)/1000`) so the two blip recolor
+    effects stay mutually consistent — pinned by a test asserting a
+    black->white duotone is bit-for-bit identical to `a:grayscl` over a
+    real decoded photo. All-integer (`/255` rounds half-up via the
+    doubled `(v*2 + 255)/510` form, 255 being odd); the 256-entry ramp
+    is precomputed once per call, not per pixel. Unlike
+    `apply_grayscale`, it un-premultiplies before taking luma and
+    re-premultiplies by the untouched source alpha, so a
+    partially-transparent source cannot silently darken (exact identity
+    at `a == 255`, so the two still agree bit-for-bit on every opaque
+    image); `a == 0` pixels are left untouched rather than resurrected
+    to `color1`.
+  - `crates/xenon-core/src/image.rs`: `resolve_slide_background_image`
+    now returns a 4-tuple (adds `Option<Duotone>`) and takes
+    `clr_map`/`scheme` (a duotone's colors resolve through the same
+    scheme lookup every other color does). The duotone resolves from
+    the *same winning level* the bytes did, never mixed across levels —
+    same posture `tile`/`fill_rect` already had.
+  - `crates/xenon-core/src/render.rs`: `SlideSceneWithFills::
+    background_duotone`; `crates/xenon-raster/src/render.rs`:
+    `background_duotone` param on `paint_scene` + the four richest entry
+    points, applied once immediately after decode and *before* either
+    the stretch or the tile paint branch, so both recolor identically
+    and each decoded pixel is transformed exactly once.
+  **Measured result** (same real PowerPoint 16.0 COM export, both
+  renders at `--scale 1.0`): **99.05% -> 35.99% of pixels differing,
+  mean |channel diff| 96.756 -> 0.994** (a ~97x reduction). Sampled
+  background pixels now match PowerPoint's own **exactly**: device
+  (2,2) `(6,45,64)` and (600,400) `(76,141,123)` in both, where this
+  engine previously painted the raw JPEG's pure black `(0,0,0)` and
+  pure white `(255,255,255)` at those same points. The residual 36%
+  differ by ~1/255 — JPEG/scaling/antialias noise — plus this fixture's
+  own *text* color, an unrelated and still-open gap (PowerPoint renders
+  the "Test" runs white, this engine black) deliberately not touched
+  here.
+  **Scope, disclosed and unchanged**: only the style-matrix-indirected
+  *background* path reads a duotone. A duotone on a direct
+  `p:bgPr/a:blipFill`, on a shape's own `a:blipFill`, or on a `p:pic`'s
+  blip is still not read — a direct, non-style-matrix site has no
+  `phClr` substitution source at all, so it needs its own
+  literal-color-only contract rather than this one. No other `a:blip`
+  effect child (`a:alphaModFix`, `a:biLevel`, `a:clrChange`, `a:lum`)
+  is read anywhere. A duotone endpoint carrying its own `a:alpha` is
+  not composed into pixel coverage (no fixture in this corpus authors
+  one).
+  **Tests added**: `crates/xenon-raster/src/image.rs` — four
+  `apply_duotone_*` unit tests (exact black->color1/white->color2
+  endpoints, a hand-computed mid-ramp interpolation, the
+  grayscale-equivalence identity over a real photo, and the
+  alpha/transparency round trip). `crates/xenon-core/tests/
+  render_bg_image_e2e.rs` — `real_world_lo_sd_tdf123684_theme_blip_
+  duotone_resolves_both_phclr_endpoints` (pins both resolved sRGB
+  endpoints, cross-checked against an independent floating-point model
+  of the authored op chains), `..._scene_carries_the_resolved_
+  background_duotone` (plumbing), and `..._renders_the_duotone_
+  recolored_background_not_the_raw_jpeg` (samples two background-only
+  device pixels and asserts each takes its own ramp endpoint).
+  **Note on formatting**: `cargo fmt` reflows large amounts of
+  pre-existing code in this repo (master is not rustfmt-clean, and
+  several sources are CRLF). Unrelated reflow was reverted from every
+  file, and stripped via a 3-way merge from `theme.rs` and
+  `xenon-core/src/render.rs`; `xenon-raster/src/render.rs` retains some
+  because the reflow overlapped this run's own edits.
 - **Hundred-twenty-eighth run** (branch `fidelity7/fillrect-inset`, isolated
   worktree): implements ECMA-376 §20.1.8.55's `a:stretch/a:fillRect`
   destination-rect inset for slide background picture fills
