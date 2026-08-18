@@ -564,7 +564,9 @@ pub struct ResolvedGradientStop {
 /// -- the caller's job; spec05.tex's own gradient-rendering step 1:
 /// "stops sorted by pos (ties: document order)"), two-or-more-stop
 /// authored gradient into `steps + 1` evenly spaced samples covering the
-/// full `[0, 100000]` `pos` range, each sample's color computed via
+/// full `[0, 100000]` `pos` range (plus one spliced-in coincident pair
+/// per authored hard step -- see the dedicated paragraph below), each
+/// sample's color computed via
 /// [`lerp_srgb8_linear_light`] between its bracketing pair of authored
 /// stops (a position at or beyond an end stop clamps to that stop's own
 /// color -- `ST_Percentage` gradient stops are not required to span the
@@ -586,6 +588,18 @@ pub struct ResolvedGradientStop {
 /// density" precedent [`LINEARIZE_LUT`]'s own 256-entry table already
 /// established for this workspace, applied one level up.
 ///
+/// **Hard steps (coincident `pos`) survive the resampling.** Uniform
+/// point sampling on its own cannot represent a discontinuity: two stops
+/// sharing one `pos` (see [`hard_steps`]) would land between two adjacent
+/// LUT samples and get smeared by the backend's own stop-to-stop
+/// interpolation into a `100000 / steps`-wide ramp -- a visible band
+/// where the author asked for a clean edge. So every such run is spliced
+/// into the output verbatim as its own coincident pair
+/// ([`push_hard_step`]), and the uniform sample that would have landed on
+/// it is dropped as redundant. A gradient with no coincident positions
+/// takes the plain uniform ladder unchanged, exactly as this function has
+/// always emitted it.
+///
 /// # Panics
 /// If `stops` has fewer than two entries, or `steps` is zero -- both are
 /// caller invariants (every real call site builds this from an
@@ -597,12 +611,109 @@ pub fn densify_gradient_stops(
 ) -> Vec<ResolvedGradientStop> {
     assert!(stops.len() >= 2, "a gradient needs at least two stops");
     assert!(steps >= 1, "at least one step is required");
-    (0..=steps)
-        .map(|i| {
-            let pos = round_emu(100_000i128 * i128::from(i), i128::from(steps)) as u32;
-            sample_gradient_at(stops, pos)
-        })
-        .collect()
+    let runs = hard_steps(stops);
+    let mut out = Vec::with_capacity(
+        usize::try_from(steps)
+            .unwrap_or(0)
+            .saturating_add(1)
+            .saturating_add(runs.len().saturating_mul(2)),
+    );
+    let mut next_run = 0usize;
+    for i in 0..=steps {
+        let pos = round_emu(100_000i128 * i128::from(i), i128::from(steps)) as u32;
+        // Every hard step at or before this sample's own position is
+        // emitted first, keeping `out` non-decreasing in `pos`.
+        let mut sample_is_redundant = false;
+        while let Some(&run) = runs.get(next_run) {
+            if run.0 > pos {
+                break;
+            }
+            sample_is_redundant |= run.0 == pos;
+            push_hard_step(&mut out, run);
+            next_run += 1;
+        }
+        if !sample_is_redundant {
+            out.push(sample_gradient_at(stops, pos));
+        }
+    }
+    // Hard steps authored beyond `100000` (non-conformant, but real files
+    // do it) never match a sample position; flush them rather than drop
+    // them silently.
+    while let Some(&run) = runs.get(next_run) {
+        push_hard_step(&mut out, run);
+        next_run += 1;
+    }
+    out
+}
+
+/// Every **hard step** in an authored stop list: a run of two or more
+/// stops sharing one `pos`. ECMA-376's `a:gsLst` places no distinctness
+/// requirement on `a:gs@pos`, and real decks use coincident stops
+/// deliberately to author a *discontinuity* rather than a blend --
+/// everything strictly before `pos` takes the run's **first** stop's
+/// color, everything at and after it the run's **last** stop's (any stop
+/// between those two occupies zero width and is therefore invisible,
+/// which is why a 3+-stop run collapses to just its outer pair).
+///
+/// Returned as `(pos, before_color, at_and_after_color)` per run, in the
+/// order the runs occur. Document order is what decides which color wins
+/// on each side, so the caller's sort must be **stable** (every call site
+/// uses `sort_by_key`, which is): an unstable sort could swap the two
+/// sides of a step and make output non-deterministic, breaking LR-INV-2's
+/// byte-identical-PNG guarantee.
+///
+/// Only *adjacent* equal positions group, so an unsorted list (illegal
+/// per this module's own caller contract, but never a reason to abort)
+/// yields a merely-incomplete answer rather than a panic -- REL-REQ-5.
+fn hard_steps(stops: &[ResolvedGradientStop]) -> Vec<(u32, ResolvedColor, ResolvedColor)> {
+    let mut runs = Vec::new();
+    let mut i = 0usize;
+    while let Some(&start) = stops.get(i) {
+        let mut last = i;
+        while stops.get(last + 1).is_some_and(|s| s.pos == start.pos) {
+            last += 1;
+        }
+        if let Some(&end) = stops.get(last).filter(|_| last > i) {
+            runs.push((start.pos, start.color, end.color));
+        }
+        i = last + 1;
+    }
+    runs
+}
+
+/// Emit one [`hard_steps`] run as the coincident LUT pair that reproduces
+/// its discontinuity, **clipped to the `[0, 100000]` gradient domain**: a
+/// step at `0` has no "before" side of positive width, and a step at
+/// `100000` no "at and after" side, so each boundary case collapses to
+/// the single one-sided limit that the shape can actually show.
+///
+/// Emitting the collapsed side anyway would be a real rendering error,
+/// not merely a redundant stop, because the backend pads with the
+/// *outermost* stop's own color for every sample outside the domain --
+/// and for an `a:path` radial fill that outside-the-domain region is a
+/// large visible area (every pixel farther from the focus than the last
+/// ring), not a hairline. Both boundary cases are pinned against real
+/// PowerPoint's own rendering of
+/// `Test_Examples/pptx/poi_minimal-gradient-fill-issue.pptx`, whose
+/// `pos="0"`-twice shapes render as a flat sheet of the *second* stop's
+/// color and whose `pos="100000"`-twice shapes as a flat sheet of the
+/// *first* stop's, with no trace of the other anywhere in either.
+fn push_hard_step(
+    out: &mut Vec<ResolvedGradientStop>,
+    (pos, before, at_and_after): (u32, ResolvedColor, ResolvedColor),
+) {
+    if pos > 0 {
+        out.push(ResolvedGradientStop {
+            pos: pos.min(100_000),
+            color: before,
+        });
+    }
+    if pos < 100_000 {
+        out.push(ResolvedGradientStop {
+            pos,
+            color: at_and_after,
+        });
+    }
 }
 
 fn sample_gradient_at(stops: &[ResolvedGradientStop], pos: u32) -> ResolvedGradientStop {
@@ -1063,5 +1174,212 @@ mod tests {
     fn densify_panics_on_fewer_than_two_stops() {
         let stops = [stop(0, 0, 0, 0)];
         let _ = densify_gradient_stops(&stops, 4);
+    }
+
+    // ------------------------------------------ hard steps (coincident pos)
+    //
+    // Ground truth for every boundary case below is real PowerPoint 16.0's
+    // own rendering of Test_Examples/pptx/poi_minimal-gradient-fill-issue
+    // .pptx, a deliberate torture-test grid of six degenerate gradients
+    // (linear and radial, each with both stops at pos 0, at 50000, and at
+    // 100000). See `push_hard_step`'s own doc comment.
+
+    /// A gradient with no coincident positions must come out of the
+    /// densifier as exactly the plain uniform ladder it always has --
+    /// the hard-step splice is strictly additive, never a change to the
+    /// ordinary smooth-gradient path (which real goldens depend on).
+    #[test]
+    fn densify_without_coincident_stops_emits_only_the_uniform_ladder() {
+        let stops = [
+            stop(0, 255, 0, 0),
+            stop(60_000, 0, 255, 0),
+            stop(100_000, 0, 0, 255),
+        ];
+        let dense = densify_gradient_stops(&stops, 8);
+        assert_eq!(dense.len(), 9, "steps + 1 samples, nothing spliced in");
+        let positions: Vec<u32> = dense.iter().map(|s| s.pos).collect();
+        assert_eq!(
+            positions,
+            vec![0, 12_500, 25_000, 37_500, 50_000, 62_500, 75_000, 87_500, 100_000]
+        );
+    }
+
+    /// The confirmed bug: two stops sharing `pos=50000` author a hard
+    /// step, and uniform point sampling alone smears it into a
+    /// `100000/steps`-wide ramp. The densified list must instead carry a
+    /// genuine coincident pair at 50000 -- A on the low side, B at and
+    /// above -- with no intermediate blend anywhere.
+    #[test]
+    fn densify_coincident_stops_at_the_midpoint_emit_a_real_hard_step() {
+        let a = stop(50_000, 0x41, 0x44, 0x48);
+        let b = stop(50_000, 0x51, 0x7C, 0xFC);
+        let dense = densify_gradient_stops(&[a, b], 4);
+        let got: Vec<(u32, String)> = dense.iter().map(|s| (s.pos, hex(s.color))).collect();
+        assert_eq!(
+            got,
+            vec![
+                (0, "414448".to_string()),
+                (25_000, "414448".to_string()),
+                (50_000, "414448".to_string()),
+                (50_000, "517CFC".to_string()),
+                (75_000, "517CFC".to_string()),
+                (100_000, "517CFC".to_string()),
+            ],
+            "one coincident pair at 50000, and not a single blended sample"
+        );
+    }
+
+    /// A hard step at `pos=0` has no "before" side of positive width:
+    /// real PowerPoint renders such a shape as a flat sheet of the
+    /// *second* stop's color, with no trace of the first. Emitting the
+    /// collapsed side anyway would tint the padded region.
+    #[test]
+    fn densify_coincident_stops_at_zero_collapse_to_the_after_color() {
+        let a = stop(0, 0x41, 0x44, 0x48);
+        let b = stop(0, 0x51, 0x7C, 0xFC);
+        let dense = densify_gradient_stops(&[a, b], 4);
+        assert_eq!(dense.len(), 5, "the dropped side leaves the ladder length");
+        for s in &dense {
+            assert_eq!(hex(s.color), "517CFC", "every sample is the after-color");
+        }
+    }
+
+    /// The mirror image: a hard step at `pos=100000` has no "at and
+    /// after" side of positive width, and real PowerPoint renders it as a
+    /// flat sheet of the *first* stop's color. This case matters most --
+    /// the backend pads beyond the last stop, and for a radial fill that
+    /// padded region is a large visible area, so emitting the collapsed
+    /// side here would repaint most of the shape.
+    #[test]
+    fn densify_coincident_stops_at_one_collapse_to_the_before_color() {
+        let a = stop(100_000, 0x41, 0x44, 0x48);
+        let b = stop(100_000, 0x51, 0x7C, 0xFC);
+        let dense = densify_gradient_stops(&[a, b], 4);
+        assert_eq!(dense.len(), 5);
+        for s in &dense {
+            assert_eq!(hex(s.color), "414448", "every sample is the before-color");
+        }
+    }
+
+    /// Three-plus coincident stops are legal; the middle one occupies
+    /// zero width and must simply never appear, without panicking.
+    #[test]
+    fn densify_three_coincident_stops_keep_only_the_outer_pair() {
+        let stops = [
+            stop(0, 255, 255, 255),
+            stop(50_000, 255, 0, 0),
+            stop(50_000, 0, 255, 0),
+            stop(50_000, 0, 0, 255),
+            stop(100_000, 0, 0, 0),
+        ];
+        let dense = densify_gradient_stops(&stops, 4);
+        let at_step: Vec<String> = dense
+            .iter()
+            .filter(|s| s.pos == 50_000)
+            .map(|s| hex(s.color))
+            .collect();
+        assert_eq!(
+            at_step,
+            vec!["FF0000".to_string(), "0000FF".to_string()],
+            "the run's outer pair only -- the zero-width middle stop is invisible"
+        );
+        assert!(
+            dense.iter().all(|s| hex(s.color) != "00FF00"),
+            "the middle coincident stop must not reach any sample"
+        );
+    }
+
+    /// A hard step whose `pos` falls between two uniform sample
+    /// positions still has to be spliced in at the right place, leaving
+    /// the emitted `pos` sequence non-decreasing (the backend's own
+    /// shader requires monotonic stops).
+    #[test]
+    fn densify_hard_step_between_samples_splices_in_monotonically() {
+        let stops = [
+            stop(0, 255, 255, 255),
+            stop(30_000, 255, 0, 0),
+            stop(30_000, 0, 0, 255),
+            stop(100_000, 0, 0, 0),
+        ];
+        let dense = densify_gradient_stops(&stops, 4);
+        let positions: Vec<u32> = dense.iter().map(|s| s.pos).collect();
+        assert_eq!(
+            positions,
+            vec![0, 25_000, 30_000, 30_000, 50_000, 75_000, 100_000],
+            "the pair lands between the 25000 and 50000 samples"
+        );
+        assert!(
+            positions.windows(2).all(|w| w[0] <= w[1]),
+            "emitted stop positions stay non-decreasing"
+        );
+    }
+
+    /// One side of the confirmed-bug fixture's own step carries
+    /// `<a:alpha val="80000"/>`. A hard step must carry each side's own
+    /// resolved alpha through verbatim -- never blend them, never force
+    /// either side opaque.
+    #[test]
+    fn densify_hard_step_preserves_each_side_own_alpha() {
+        let translucent = ResolvedGradientStop {
+            pos: 50_000,
+            color: ResolvedColor {
+                r: 0x41,
+                g: 0x44,
+                b: 0x48,
+                a: 204,
+            },
+        };
+        let opaque = stop(50_000, 0x51, 0x7C, 0xFC);
+        let dense = densify_gradient_stops(&[translucent, opaque], 4);
+        let alphas: Vec<u8> = dense
+            .iter()
+            .filter(|s| s.pos == 50_000)
+            .map(|s| s.color.a)
+            .collect();
+        assert_eq!(alphas, vec![204, 255], "each side keeps its own alpha");
+        assert!(
+            dense.iter().all(|s| s.color.a == 204 || s.color.a == 255),
+            "no sample anywhere blends the two alphas"
+        );
+    }
+
+    /// Stops handed over out of ascending order violate this module's
+    /// caller contract, but must still never panic (REL-REQ-5). The
+    /// answer degrades (only adjacent ties group into a run); it does not
+    /// abort, and it stays deterministic.
+    #[test]
+    fn densify_unsorted_stops_do_not_panic_and_stay_deterministic() {
+        let stops = [
+            stop(100_000, 0, 0, 0),
+            stop(50_000, 255, 0, 0),
+            stop(0, 255, 255, 255),
+            stop(50_000, 0, 0, 255),
+        ];
+        let first = densify_gradient_stops(&stops, 4);
+        let second = densify_gradient_stops(&stops, 4);
+        assert!(!first.is_empty());
+        assert_eq!(first, second, "same input, same output, every time");
+    }
+
+    /// A hard step authored past the legal `100000` ceiling (real files
+    /// do it) must be clamped into the domain rather than dropped or
+    /// allowed to break the non-decreasing `pos` sequence.
+    #[test]
+    fn densify_out_of_range_hard_step_clamps_into_the_domain() {
+        let stops = [
+            stop(0, 255, 255, 255),
+            stop(140_000, 255, 0, 0),
+            stop(140_000, 0, 0, 255),
+        ];
+        let dense = densify_gradient_stops(&stops, 4);
+        let positions: Vec<u32> = dense.iter().map(|s| s.pos).collect();
+        assert!(
+            positions.windows(2).all(|w| w[0] <= w[1]),
+            "positions stay non-decreasing: {positions:?}"
+        );
+        assert!(
+            positions.iter().all(|&p| p <= 100_000),
+            "no emitted position escapes the domain: {positions:?}"
+        );
     }
 }
