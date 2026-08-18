@@ -66,12 +66,18 @@
 //! single-part primitives" paragraph used to name for both;
 //! `add_title_and_reserialize`'s own OTHER branch, replacing an
 //! already-existing title in place, remains un-contracted — see each
-//! variant's own doc comment)) is
+//! variant's own doc comment), and
+//! [`crate::edit::reorder_shape_z_order_and_reserialize`]
+//! ([`EditOpKind::ShapesReordered`] — a LATER round's own addition, closing
+//! the z-order obstacle this paragraph used to name via a soundness
+//! argument genuinely different from every op above it; see that variant's
+//! own doc comment for why, and the "closing the z-order obstacle"
+//! paragraph further below for the full reasoning)) is
 //! **part-granularity clean/dirty** (CLAUDE.md's own iron rule): exactly
-//! ONE part is ever touched per call (each of the seventeen ends in the
+//! ONE part is ever touched per call (each of the eighteen ends in the
 //! same `reassemble_with_edited_part` tail — grepped, not assumed); every
 //! other part is raw-copied, byte-identical, unconditionally. `crate::edit`
-//! ships write primitives BEYOND those seventeen, and two of them are
+//! ships write primitives BEYOND those eighteen, and two of them are
 //! architecturally outside this narrowing rather than merely un-contracted:
 //! `set_run_hyperlink_and_reserialize` writes the target part AND its own
 //! `_rels` part in one call (that function's own doc comment; it reaches
@@ -84,8 +90,7 @@
 //!
 //! **The remaining single-part primitives this module still does not
 //! contract** (`duplicate_shape_and_reserialize`,
-//! `reorder_shape_z_order_and_reserialize`, `group_shapes_and_reserialize`,
-//! `ungroup_shapes_and_reserialize`) share a
+//! `group_shapes_and_reserialize`, `ungroup_shapes_and_reserialize`) share a
 //! DIFFERENT real obstacle from the two above, worth naming rather than
 //! leaving as an unexplained gap in this list: [`align_children`]'s own
 //! sibling-matching signature ([`ChildSig`]) keys purely on TAG NAME, not
@@ -164,7 +169,7 @@
 //! boundary rather than silently folded into
 //! [`EditOpKind::TitlePlaceholderInserted`]'s own contract.
 //!
-//! The other four primitives in this paragraph's own opening list each
+//! The other three primitives in this paragraph's own opening list each
 //! have a DIFFERENT further obstacle beyond mere trailing-position
 //! pinning, stated plainly rather than lumped together:
 //! `duplicate_shape_and_reserialize`'s clone DOES have an anchor (the
@@ -174,15 +179,41 @@
 //! [`crate::emit::synthesize_new_paragraph_xml`]/
 //! [`crate::emit::synthesize_new_run_xml`]/
 //! [`crate::emit::synthesize_new_shape_xml`]'s own fixed shapes allow;
-//! `reorder_shape_z_order_and_reserialize` inserts no fresh element at all
-//! (a REPOSITION, not a CREATE) and hits [`align_children`]'s own
-//! same-tag-ambiguity problem even at the trailing extreme, since the
-//! shapes it shifts PAST are themselves unchanged content colliding with
-//! the moved shape's identity, not a genuinely fresh subtree; `group_shapes_
-//! and_reserialize`/`ungroup_shapes_and_reserialize` splice at "the position
-//! of the earliest target," never the trailing position (that function's
-//! own doc comment). All four are left for that future work rather than
-//! force-fit here.
+//! `group_shapes_and_reserialize`/`ungroup_shapes_and_reserialize` splice at
+//! "the position of the earliest target," never the trailing position (that
+//! function's own doc comment). All three are left for that future work
+//! rather than force-fit here.
+//!
+//! **A LATER round closes the z-order obstacle this paragraph used to name
+//! for `reorder_shape_z_order_and_reserialize`** — via a soundness argument
+//! genuinely DIFFERENT in kind from every trailing-position argument above,
+//! not a fourth instance of it. [`align_children`]'s own same-tag-ambiguity
+//! problem (this paragraph's own opening reasoning) is real for a reorder at
+//! ANY position, trailing included: the shapes a moved shape is swapped
+//! PAST are themselves unchanged, ALREADY-EXISTING content, not a genuinely
+//! fresh subtree an insertion's own trailing-splice argument can lean on, so
+//! no position-based argument closes this primitive the way it closes
+//! [`EditOpKind::RunDeleted`]/[`EditOpKind::ParagraphDeleted`]/
+//! [`EditOpKind::ShapeDeleted`]/[`EditOpKind::ParagraphInserted`]/
+//! [`EditOpKind::RunInserted`]. [`EditOpKind::ShapesReordered`] instead
+//! proves soundness WITHOUT ever asking [`align_children`] to establish
+//! per-child identity at all: [`crate::edit::reorder_shape_z_order_and_reserialize`]'s
+//! own doc comment guarantees every affected sibling's own bytes are reused
+//! 100% verbatim — only which array position each one's already-existing
+//! span gets concatenated at changes — so the affected container's direct
+//! children form the same byte-span MULTISET before and after, order
+//! aside. [`detect_losses`] checks exactly that multiset equality directly
+//! (sorted `Vec<&[u8]>` comparison, [`container_children_multiset_equal`]),
+//! and only when it holds does it skip [`align_children`] for that ONE
+//! container's own children entirely — a targeted bypass of the flawed
+//! mechanism, not a smarter replacement for it, and one that only ever
+//! SUPPRESSES a diff it has independently proven byte-identical, never
+//! hides a real one (a failed multiset check falls through to the ordinary,
+//! still-flawed-for-this-case walk, which is the honest, unexplained-loss
+//! answer for a genuine concurrent edit — see
+//! [`EditOpKind::ShapesReordered`]'s own doc comment for the full argument
+//! and `crates/xenon-model/tests/loss.rs`'s own negative-case test for the
+//! proof this is not over-forgiving).
 //!
 //! This module reads IO-A4's generic
 //! "join part sets, byte-compare common parts" steps (2-3) through that
@@ -1035,6 +1066,106 @@ pub enum EditOpKind {
         /// plays.
         at_sp_index: u32,
     },
+    /// [`crate::edit::reorder_shape_z_order_and_reserialize`] -- a LATER
+    /// round's own addition, and a genuinely DIFFERENT shape of contract
+    /// from every op above: every other variant in this enum is verified by
+    /// [`contract_covers`] matching individual [`Delta`] rows against a
+    /// resolved `target_path` breadcrumb; this one is instead verified by
+    /// [`detect_losses`] itself, BEFORE any [`Delta`] row for the affected
+    /// sibling list is ever produced (this module's own doc comment, "A
+    /// LATER round closes the z-order obstacle" paragraph, states the full
+    /// reasoning -- summarized here against this variant specifically).
+    ///
+    /// **Why [`align_children`] cannot verify a reorder, restated concretely
+    /// against this op.** [`align_children`]'s own [`ChildSig`] keys purely
+    /// on tag name. A same-tag z-order permutation, e.g. `[A,B,C] ->
+    /// [A,C,B]`, still has an IDENTICAL `ChildSig` sequence before and after
+    /// (`[p:sp, p:sp, p:sp]`, since every sibling shares one tag) --
+    /// [`align_children`]'s greedy LCS backtrack matches `b_sigs[1]`
+    /// (originally `B`) against `a_sigs[1]` (now `C`) purely because both
+    /// carry the same tag, then [`diff_element`] recurses INTO that pairing
+    /// as if it were "the same element, content changed" -- cascading
+    /// spurious `AttributeChanged`/`TextChanged` deltas (a `p:cNvPr@id`
+    /// "changing" from `B`'s id to `C`'s, `B`'s own text "changing" to
+    /// `C`'s own text, ...) for what is actually two unrelated, individually
+    /// UNCHANGED shapes. Unlike [`EditOpKind::RunDeleted`]/
+    /// [`EditOpKind::ParagraphDeleted`]/[`EditOpKind::ShapeDeleted`]/
+    /// [`EditOpKind::ParagraphInserted`]/[`EditOpKind::RunInserted`]'s own
+    /// trailing-position soundness argument (only the LAST same-tag sibling
+    /// is immune, since nothing after it shifts), a reorder has no
+    /// equivalent safe position at all: EVERY sibling the moved shape
+    /// crosses is itself pre-existing, unchanged content that collides with
+    /// the moved shape's own identity under a tag-only signature, trailing
+    /// position included.
+    ///
+    /// **The real soundness argument: byte-span multiset equality, not
+    /// positional matching.** [`crate::edit::reorder_shape_z_order_and_reserialize`]'s
+    /// own doc comment guarantees every affected sibling's own bytes are
+    /// reused 100% verbatim -- a reorder never touches a single byte
+    /// belonging to any shape's own content, only which array position
+    /// each one's already-existing span gets concatenated at. That means
+    /// the affected container's (the moved shape's own immediate parent --
+    /// `p:spTree`, or one `p:grpSp`'s own `children`) direct children form
+    /// the exact same MULTISET of raw byte spans (start-tag through
+    /// end-tag, or a self-closing element's own whole span, for an element
+    /// child; a leaf node's own full span otherwise) before and after --
+    /// only their ORDER differs. That is checkable WITHOUT establishing any
+    /// per-child identity at all, sidestepping [`align_children`] entirely
+    /// rather than trying to out-smart it.
+    ///
+    /// **Mechanism**: [`detect_losses`] locates `shape_id`'s own immediate
+    /// parent container in both the before- and after-tree
+    /// ([`find_shape_container`], built on the same walk
+    /// [`find_shape_node`] already performs to locate the shape itself, one
+    /// level up), collects each container's own direct children's outer
+    /// spans ([`element_outer_content`]), sorts and compares the two
+    /// `Vec<&[u8]>`s ([`container_children_multiset_equal`]) -- all of this
+    /// BEFORE the generic [`diff_element`] walk over the whole part even
+    /// starts. Only when the multiset check holds does [`diff_element`]
+    /// skip descending into that ONE container's own children entirely
+    /// (the container's own attributes, and everything OUTSIDE that one
+    /// container, still diff normally, completely unaffected); when it does
+    /// NOT hold, no suppression happens at all and the ordinary,
+    /// still-[`align_children`]-limited walk runs -- a pure safety net that
+    /// only ever SUPPRESSES a diff it has independently proven
+    /// byte-identical, never hides a real one. Concretely: a genuine
+    /// concurrent edit landing on one of the reordered siblings' own
+    /// content (this variant's own contract does not, and structurally
+    /// cannot, launder that) breaks the multiset equality, so no
+    /// suppression occurs and whatever [`align_children`] produces is left
+    /// to fall through to [`LossSummary::unexplained`] exactly as
+    /// undecorated as it would be with no `EditOpKind` at all -- see
+    /// `shapes_reordered_with_corrupted_content_still_reports_loss` in
+    /// `crates/xenon-model/tests/loss.rs` for the real, executed proof this
+    /// is not over-forgiving.
+    ///
+    /// **Contract in [`contract_covers`]**: this variant's own arm always
+    /// returns `false`. That is not an oversight -- by the time a [`Delta`]
+    /// row ever reaches [`contract_covers`], the multiset-equality case has
+    /// ALREADY produced zero rows for the affected container (nothing left
+    /// to explain there), and the multiset-INEQUALITY case is exactly the
+    /// negative test above, which this contract must NOT explain away by
+    /// broadly accepting "anything under this container" -- doing so would
+    /// silently swallow the one real-loss case this whole mechanism exists
+    /// to catch. This variant's entire soundness argument lives in
+    /// [`detect_losses`]'s own pre-check, never in a per-delta pattern
+    /// match; the `false` arm exists solely so [`contract_covers`]'s own
+    /// documented EXHAUSTIVE match still compiles for this variant.
+    ///
+    /// **Scope, matching [`find_shape_container`]'s own reach**: this
+    /// contract only ever verifies a reorder whose moved shape is a `p:sp`/
+    /// `p:cxnSp`, at any `p:grpSp` nesting depth -- the same reach
+    /// [`find_shape_node`] already has (see that function's own doc
+    /// comment). A reorder of a `p:pic`/`p:graphicFrame`/`p:grpSp` shape
+    /// itself is a real gap this variant does not close (`find_shape_node`'s
+    /// own pre-existing limitation, not a new one introduced here) -- stated
+    /// honestly rather than silently assumed to work.
+    ShapesReordered {
+        /// The moved shape's own identity -- [`find_shape_container`]'s own
+        /// lookup key, resolved against `touched_part` the same way every
+        /// other [`ObjectId`]-carrying variant in this enum resolves it.
+        shape_id: ObjectId,
+    },
 }
 
 /// Where in `touched_part`'s own shape tree an edit's own delta contracts
@@ -1359,6 +1490,39 @@ pub fn detect_losses(
             error,
         })?;
 
+    // EditOpKind::ShapesReordered's own pre-check, BEFORE the generic
+    // diff_element walk below ever runs -- see that variant's own doc
+    // comment, and the module doc comment's "closes the z-order obstacle"
+    // paragraph, for the full soundness argument this establishes. For
+    // every ShapesReordered op among applied_ops whose moved shape's own
+    // immediate-parent container resolves on BOTH sides and whose direct
+    // children form the same byte-span multiset on both sides
+    // (container_children_multiset_equal), that container's own
+    // BEFORE-tree node index is recorded here so diff_element skips
+    // descending into its children entirely -- an op whose container does
+    // not resolve, or whose multiset check fails, contributes nothing to
+    // this list, so the ordinary walk covers it exactly as it would with no
+    // ShapesReordered op present at all (the honest, unexplained-loss
+    // answer for a genuine concurrent edit).
+    let mut suppress_children_of: Vec<usize> = Vec::new();
+    for op in applied_ops {
+        if let EditOpKind::ShapesReordered { shape_id } = op {
+            if let (Some((b_container, _)), Some((a_container, _))) = (
+                find_shape_container(&before_tree, touched_part, *shape_id),
+                find_shape_container(&after_tree, touched_part, *shape_id),
+            ) {
+                if container_children_multiset_equal(
+                    &before_tree,
+                    b_container,
+                    &after_tree,
+                    a_container,
+                ) {
+                    suppress_children_of.push(b_container);
+                }
+            }
+        }
+    }
+
     let mut raw_deltas = Vec::new();
     let b_root = before_tree.root_index();
     let a_root = after_tree.root_index();
@@ -1376,6 +1540,7 @@ pub fn detect_losses(
             &after_tree,
             a_root,
             &root_path(&before_tree),
+            &suppress_children_of,
             &mut raw_deltas,
         );
     } else {
@@ -1836,6 +2001,17 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
                 || (delta.path == ttl_r && inserted_tag("a:t"))
                 || (delta.path == ttl_t && matches!(&delta.kind, DeltaKind::TextChanged { .. }))
         }
+        // EditOpKind::ShapesReordered's own contract is established
+        // entirely by detect_losses's own pre-check (multiset equality of
+        // the affected container's own direct children, checked BEFORE any
+        // Delta row for that container is ever produced) -- never by a
+        // per-delta pattern match here. Always false: the multiset-equal
+        // case already leaves nothing under this op's own container for
+        // this arm to see, and the multiset-UNEQUAL case (the negative
+        // test's own hand-corrupted byte) must NOT be explained away by
+        // broadly accepting "anything under this container" -- see this
+        // variant's own doc comment for the full reasoning.
+        EditOpKind::ShapesReordered { .. } => false,
     }
 }
 
@@ -1994,6 +2170,57 @@ fn find_shape_in(
     None
 }
 
+/// [`EditOpKind::ShapesReordered`]'s own locate step: `shape_id`'s own
+/// IMMEDIATE PARENT container (the `p:spTree`/`p:grpSp` element whose direct
+/// children list `shape_id` is a member of), not the shape itself --
+/// [`find_shape_node`] already returns the shape's own node, which is one
+/// level too deep for a caller that needs to enumerate the shape's own
+/// SIBLINGS ([`container_children_multiset_equal`]'s own need). Same walk,
+/// same reach and the same stated `p:sp`/`p:cxnSp`-only limitation
+/// [`find_shape_node`]'s own doc comment already states (never modified
+/// here -- this is a parallel, differently-shaped return, not an edit to
+/// that function or [`find_shape_in`]), just returning the PARENT `node`
+/// once a match is found among its own direct children instead of the
+/// matched child itself.
+fn find_shape_container(
+    tree: &RawTree,
+    part_name: &str,
+    shape_id: ObjectId,
+) -> Option<(usize, String)> {
+    let (sp_tree, sp_tree_path) =
+        find_by_tag_suffix(tree, tree.root_index(), &root_path(tree), b"spTree")?;
+    find_shape_container_in(tree, sp_tree, &sp_tree_path, part_name, shape_id)
+}
+
+/// [`find_shape_container`]'s own recursive step -- mirrors [`find_shape_in`]
+/// exactly, except a match returns `(node, path)` (the PARENT currently
+/// being scanned) rather than `(child, child_path)` (the matched shape
+/// itself).
+fn find_shape_container_in(
+    tree: &RawTree,
+    node: usize,
+    path: &str,
+    part_name: &str,
+    shape_id: ObjectId,
+) -> Option<(usize, String)> {
+    for (child, child_path) in child_paths(tree, node, path) {
+        if has_tag(tree, child, b"p:sp") || has_tag(tree, child, b"p:cxnSp") {
+            if let Some(id) = cnvpr_id(tree, child) {
+                if ObjectId::derive_shape(part_name, id) == shape_id {
+                    return Some((node, path.to_string()));
+                }
+            }
+        } else if has_tag(tree, child, b"p:grpSp") {
+            if let Some(found) =
+                find_shape_container_in(tree, child, &child_path, part_name, shape_id)
+            {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
 /// A `p:sp`/`p:cxnSp` element's own authored `cNvPr@id`, read straight from
 /// its `p:nvSpPr`/`p:nvCxnSpPr` child's own `p:cNvPr` grandchild — the raw
 /// counterpart of what [`crate::lift`] captures into the typed model, read
@@ -2119,12 +2346,23 @@ struct Delta {
 /// text-content compare (see the module doc comment's "Text-content
 /// comparison" section) when neither side has any Element-kind child, or a
 /// child-by-child structural alignment via [`align_children`] otherwise.
+///
+/// `suppress_children_of` -- [`EditOpKind::ShapesReordered`]'s own bypass:
+/// a set of BEFORE-tree node indices whose own children this walk must
+/// never descend into (attrs are still diffed normally either way; only the
+/// children-alignment step below is skipped). [`detect_losses`] populates
+/// this, before this function is ever first called, with exactly the
+/// containers whose direct-children-multiset it has already independently
+/// proven equal ([`container_children_multiset_equal`]) -- empty for every
+/// other caller and every other [`EditOpKind`], so this parameter is a
+/// total no-op for the rest of this module's own existing contracts.
 fn diff_element(
     before: &RawTree,
     b_node: usize,
     after: &RawTree,
     a_node: usize,
     path: &str,
+    suppress_children_of: &[usize],
     rows: &mut Vec<Delta>,
 ) {
     let (Some(b_attrs), Some(a_attrs)) =
@@ -2133,6 +2371,17 @@ fn diff_element(
         return; // caller only ever pairs two elements; defensive (REL-REQ-5)
     };
     diff_attrs(b_attrs, a_attrs, path, rows);
+
+    if suppress_children_of.contains(&b_node) {
+        // EditOpKind::ShapesReordered's own bypass: this container's own
+        // direct children already independently proven to form the same
+        // byte-span multiset before and after (detect_losses's own
+        // pre-check) -- skip align_children/diff_element descent entirely
+        // rather than let its tag-only ChildSig matching manufacture
+        // spurious deltas out of a same-tag permutation. The container's
+        // own attrs (just above) are NOT skipped -- only ITS children are.
+        return;
+    }
 
     let b_children = element_children(before, b_node);
     let a_children = element_children(after, a_node);
@@ -2169,7 +2418,15 @@ fn diff_element(
                         .find(|(i, _)| *i == ai)
                         .map(|(_, p)| p.clone())
                         .unwrap_or_else(|| path.to_string());
-                    diff_element(before, bi, after, ai, &child_path, rows);
+                    diff_element(
+                        before,
+                        bi,
+                        after,
+                        ai,
+                        &child_path,
+                        suppress_children_of,
+                        rows,
+                    );
                 }
                 (RawKind::Text, RawKind::Text) => {
                     let bt = before.bytes(before.node(bi).span);
@@ -2485,6 +2742,68 @@ fn element_inner_content(tree: &RawTree, node: usize) -> &[u8] {
         }
         _ => &[],
     }
+}
+
+/// [`EditOpKind::ShapesReordered`]'s own multiset ingredient -- mirrors
+/// [`element_inner_content`] one level WIDER: the element's own start tag
+/// through its own end tag INCLUDING both tags themselves (or, for a
+/// self-closing element, the whole `<name .../>` span), rather than only
+/// what sits strictly between them. Also exact, with no per-kind branch
+/// needed at all, for any NON-element node
+/// ([`RawKind::Text`]/[`RawKind::Comment`]/[`RawKind::CData`]/...): every
+/// [`xenon_xml::rawtree::RawNode::span`] already covers that node's own full extent by
+/// construction ([`RawTree::parse`]'s own per-kind push -- an element's
+/// `span` is specifically patched to the end-tag's own end once its
+/// closing event arrives, exactly reproducing "start tag through end tag";
+/// a leaf node's `span` is set once, directly, to its own full extent, no
+/// patch needed). So this helper needs no per-kind match at all to be
+/// exact for every direct child [`container_children_multiset_equal`]
+/// compares -- element siblings AND any interstitial text/whitespace
+/// sibling alike.
+fn element_outer_content(tree: &RawTree, node: usize) -> &[u8] {
+    tree.bytes(tree.node(node).span)
+}
+
+/// [`EditOpKind::ShapesReordered`]'s own soundness check: are `b_container`'s
+/// (in `before`) and `a_container`'s (in `after`) own DIRECT children the
+/// same MULTISET of raw byte spans, order aside? Every direct child
+/// (element or not -- [`element_outer_content`]'s own doc comment) is
+/// included, not only [`is_element`] ones: a text/whitespace sibling
+/// anchored to a reordered shape travels WITH it
+/// ([`crate::emit`]'s own top-of-file doc comment, "first REORDER path"
+/// paragraph: "an unknown sibling anchored `AfterTyped(k)` follows
+/// whichever surviving child originally carried ordinal `k` to that
+/// child's NEW array position"), so restricting this check to element
+/// children alone would still be sound for a LEGITIMATE reorder, but
+/// checking every direct child instead is the more conservative, more
+/// literal reading of "the container's direct children form the same
+/// multiset" -- it also catches a hand-corrupted byte landing in
+/// interstitial whitespace, not only inside a shape's own tags, at no
+/// extra cost (this whole check is already `O(n log n)` in one container's
+/// own sibling count, not the whole part).
+///
+/// Sorting before comparing is what makes this ORDER-INDEPENDENT --
+/// [`std::vec::Vec::sort_unstable`] is a fine choice here since `&[u8]` has
+/// no equal-but-distinguishable elements this check would need to keep
+/// stable between (two identical byte spans really are interchangeable for
+/// this purpose).
+fn container_children_multiset_equal(
+    before: &RawTree,
+    b_container: usize,
+    after: &RawTree,
+    a_container: usize,
+) -> bool {
+    let mut b_spans: Vec<&[u8]> = element_children(before, b_container)
+        .iter()
+        .map(|&c| element_outer_content(before, c))
+        .collect();
+    let mut a_spans: Vec<&[u8]> = element_children(after, a_container)
+        .iter()
+        .map(|&c| element_outer_content(after, c))
+        .collect();
+    b_spans.sort_unstable();
+    a_spans.sort_unstable();
+    b_spans == a_spans
 }
 
 /// Byte-exact name/tag comparison — a single named helper (rather than ad

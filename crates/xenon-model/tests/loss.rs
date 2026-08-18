@@ -14,13 +14,14 @@
 use xenon_model::edit::{
     add_shape_and_reserialize, add_title_and_reserialize, delete_paragraph_and_reserialize,
     delete_run_and_reserialize, delete_shape_and_reserialize, insert_paragraph_and_reserialize,
-    insert_run_and_reserialize, set_paragraph_alignment_and_reserialize,
-    set_paragraph_bullet_and_reserialize, set_run_color_and_reserialize,
-    set_run_style_and_reserialize, set_run_text_and_reserialize, set_shape_fill_and_reserialize,
-    set_shape_line_and_reserialize, set_shape_shadow_and_reserialize,
-    set_shape_transform_and_reserialize, set_slide_background_and_reserialize, NewShapeKind,
-    NewShapeSpec, ParagraphBulletEdit, RunStyleEdit, ShapeFillEdit, ShapeLineEdit, ShapeShadowEdit,
-    ShapeTransformEdit, SlideBackgroundEdit,
+    insert_run_and_reserialize, reorder_shape_z_order_and_reserialize,
+    set_paragraph_alignment_and_reserialize, set_paragraph_bullet_and_reserialize,
+    set_run_color_and_reserialize, set_run_style_and_reserialize, set_run_text_and_reserialize,
+    set_shape_fill_and_reserialize, set_shape_line_and_reserialize,
+    set_shape_shadow_and_reserialize, set_shape_transform_and_reserialize,
+    set_slide_background_and_reserialize, NewShapeKind, NewShapeSpec, ParagraphBulletEdit,
+    RunStyleEdit, ShapeFillEdit, ShapeLineEdit, ShapeShadowEdit, ShapeTransformEdit,
+    SlideBackgroundEdit, ZOrderMove,
 };
 use xenon_model::loss::{detect_losses, DeltaKind, EditOpKind, EditTarget, LossDetectError};
 use xenon_model::object_id::ObjectId;
@@ -120,6 +121,25 @@ fn run_fixture_pkg() -> Vec<u8> {
         ("_rels/.rels", PKG_RELS),
         ("ppt/presentation.xml", PRESENTATION_XML),
         ("ppt/slides/slide1.xml", SLIDE_RUN_XML),
+    ])
+}
+
+/// Three top-level shapes for [`EditOpKind::ShapesReordered`]'s own tests:
+/// `id=101`/`102`/`103` ("First"/"Second"/"Third"), each with its own
+/// DISTINCT text -- unlike `SLIDE_RUN_XML`'s many identical-content
+/// "Hello" shapes, this fixture makes a same-tag z-order permutation among
+/// its three `p:sp` siblings unambiguous to verify byte-for-byte (which
+/// exact shape landed where) without any risk of a marker string matching
+/// more than one shape.
+const SLIDE_ZORDER_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="101" name="First"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>First</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="102" name="Second"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>Second</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="103" name="Third"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>Third</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+
+fn zorder_fixture_pkg() -> Vec<u8> {
+    build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", SLIDE_ZORDER_XML),
     ])
 }
 
@@ -2703,6 +2723,121 @@ fn detects_a_wrong_at_sp_index_claim_for_title_placeholder_inserted_as_unexplain
         !summary.unexplained.is_empty(),
         "a claimed at_sp_index that does not match the real pre-existing p:sp \
          count must not explain the real delta: {:?}",
+        summary.unexplained
+    );
+}
+
+// --------------------------------------------------- EditOpKind::ShapesReordered
+//
+// crate::edit::reorder_shape_z_order_and_reserialize -- see that variant's
+// own doc comment in `src/loss.rs` for the full "byte-span multiset
+// equality, not align_children" soundness argument these two tests
+// exercise against real, executed calls.
+
+/// **Positive path.** A REAL `reorder_shape_z_order_and_reserialize` call
+/// (`Second` swaps forward past `Third`, `[First,Second,Third] ->
+/// [First,Third,Second]`) against `zorder_fixture_pkg`'s own three
+/// distinct-text siblings must be reported fully clean -- no false loss --
+/// by [`EditOpKind::ShapesReordered`] alone. Without the multiset bypass,
+/// `align_children`'s own tag-only `ChildSig` would instead pair `Second`
+/// (before, index 1) against `Third` (after, index 1) as "the same element,
+/// content changed" (both `p:sp`), manufacturing spurious
+/// `AttributeChanged`/`TextChanged` deltas no existing contract would
+/// explain -- this test's own clean `unexplained` is the proof that never
+/// happens.
+#[test]
+fn shapes_reordered_is_explained_with_no_false_loss() {
+    let original = zorder_fixture_pkg();
+    let edited = reorder_shape_z_order_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id(102),
+        ZOrderMove::Forward,
+    )
+    .expect("edit must succeed");
+
+    let summary = detect_losses(
+        &original,
+        &edited,
+        SLIDE_PART,
+        Some(shape_target(102)),
+        &[EditOpKind::ShapesReordered {
+            shape_id: shape_id(102),
+        }],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(summary.unexplained.is_empty(), "{:?}", summary.unexplained);
+}
+
+/// **Negative path -- proves the multiset check does not over-forgive.** The
+/// SAME real reorder as the positive test above, but with ONE byte then
+/// hand-corrupted inside `Third`'s own reordered content afterward --
+/// simulating an undetected concurrent edit landing on one of the reordered
+/// siblings. The corruption is applied to the part's OWN decompressed
+/// bytes (`read_member_bytes`, so it survives regardless of `touched_part`'s
+/// compression method) and re-packaged with the test's own `build_zip`
+/// (Stored, so no compression round-trip can mask a single-byte change).
+/// Because the corrupted sibling's own outer byte span no longer matches
+/// ANY span on the before-side, `container_children_multiset_equal` must
+/// fail, `detect_losses` must NOT suppress that container's own children,
+/// and the corruption must surface as a real, unexplained loss.
+#[test]
+fn shapes_reordered_with_corrupted_content_still_reports_loss() {
+    let original = zorder_fixture_pkg();
+    let edited = reorder_shape_z_order_and_reserialize(
+        &original,
+        SLIDE_PART,
+        shape_id(102),
+        ZOrderMove::Forward,
+    )
+    .expect("edit must succeed");
+
+    let opc_limits = OpcLimits::default();
+    let inv = read_inventory(&edited, &opc_limits).expect("edited bytes must parse as OPC");
+    let entry = inv
+        .members
+        .iter()
+        .find(|m| m.part_name().as_deref() == Some(SLIDE_PART))
+        .expect("slide part must be present in the edited package");
+    let slide_bytes = read_member_bytes(&edited, entry, &opc_limits)
+        .expect("slide member must read")
+        .bytes;
+
+    let marker = b"Third";
+    let marker_off = slide_bytes
+        .windows(marker.len())
+        .position(|w| w == marker)
+        .expect("the reordered slide must still carry Third's own marker text");
+    let mut corrupted_slide = slide_bytes.clone();
+    corrupted_slide[marker_off] = b'X'; // "Third" -> "Xhird": one byte, same length
+    assert_ne!(
+        corrupted_slide, slide_bytes,
+        "the corruption must actually change something"
+    );
+
+    let corrupted = build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", &corrupted_slide),
+    ]);
+
+    let summary = detect_losses(
+        &original,
+        &corrupted,
+        SLIDE_PART,
+        Some(shape_target(102)),
+        &[EditOpKind::ShapesReordered {
+            shape_id: shape_id(102),
+        }],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(
+        !summary.unexplained.is_empty(),
+        "a hand-corrupted byte inside a reordered sibling's own content must \
+         NOT be silently forgiven by the multiset check: {:?}",
         summary.unexplained
     );
 }
