@@ -1012,7 +1012,19 @@ pub fn resolve_slide_scene_with_theme(
     // (both slots `None`), which reproduces the pre-theme-awareness
     // Carlito fallback exactly, same best-effort posture as `scheme`.
     let font_scheme = theme_raw.map(read_font_scheme).unwrap_or_default();
-    let mut run_styles = resolve_slide_run_styles(&lifted.tree, &font_scheme);
+    // `@b`/`@i` now walk the same placeholder chain `text_runs`'s own
+    // size/colour tiers do, reusing the identical already-lifted
+    // `layout_tree`/`master_tree` pair and `master_raw` -- see
+    // `resolve_slide_run_styles_with_chain`'s own doc comment for the
+    // real fixture (poi_WithMaster.pptx slide 1's layout-bold-italic
+    // subtitle) this closes. No new part lookup or lift.
+    let mut run_styles = crate::text::resolve_slide_run_styles_with_chain(
+        &lifted.tree,
+        layout_tree.as_ref(),
+        master_tree.as_ref(),
+        master_raw,
+        &font_scheme,
+    );
     // `master_raw` doubles as the master `p:txStyles` alignment/bullet
     // chain's own source too (the same reuse `text_runs` above already
     // documents for the sibling size tier), and `layout_tree`/
