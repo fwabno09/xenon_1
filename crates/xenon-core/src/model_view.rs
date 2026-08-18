@@ -78,7 +78,8 @@ use crate::error::{json_string, XnCode, XnError};
 use crate::json::{parse_string, skip_container, skip_value, skip_ws};
 use crate::presentation::SlideLayout;
 use xenon_model::package::Package;
-use xenon_model::tree::{PhRef, Shape, ShapeNode};
+use xenon_model::tree::{AlignKind, PhRef, Shape, ShapeNode};
+use xenon_raster::backend::TextDecoration;
 use xenon_verify::diagnostic::{Diagnostic, DiagnosticClass, Severity};
 use xenon_xml::emit::UnknownBag;
 
@@ -1186,6 +1187,162 @@ pub(crate) fn shape_response_json(
     )
 }
 
+// ----------------------------------------------------------- "text" kind
+
+/// Parse the `"text"` query kind's own `object_id` field (App L C.6.2:
+/// `text{object_id}`) out of `query_json` — identical grammar and error
+/// posture to [`parse_shape_query`] (a missing/non-string `object_id` is
+/// the "malformed ... params" half of `E_QUERY`), restated as its own
+/// function — not a shared helper parameterized by kind name — so this
+/// kind's own error message names `"text"`, not `"shape"` (this module's
+/// own tests below assert on the exact wording, and a caller debugging a
+/// malformed request benefits from the message naming the query they
+/// actually sent).
+pub(crate) fn parse_text_query(query_json: &str) -> Result<String, XnError> {
+    match extract_top_level_string(query_json, "object_id").map_err(|r| query_error(&r))? {
+        None => Err(query_error(
+            "\"text\" query requires an \"object_id\" field",
+        )),
+        Some(id) => Ok(id),
+    }
+}
+
+/// [`AlignKind`] -> App L C.6.2's own wire spelling (its worked example's
+/// `"align":"ctr"`) — ECMA's `ST_TextAlignType` lexical space, the same
+/// seven-value table [`crate::text`]'s own (private) `align_kind_from_str`
+/// inverts for parsing. Duplicated here on the write side rather than
+/// shared across the crate-internal module boundary — the same "read and
+/// write never share one match arm" posture `xenon_model::lift`'s own
+/// `align_kind`/`xenon_model::emit`'s own `align_kind_str` pair already
+/// establishes one crate over, and this module's own [`xml_local_element_
+/// name`]/`shape_kind::element_local_name` pair establishes in this crate.
+pub(crate) fn align_kind_wire_str(kind: AlignKind) -> &'static str {
+    match kind {
+        AlignKind::Left => "l",
+        AlignKind::Center => "ctr",
+        AlignKind::Right => "r",
+        AlignKind::Justify => "just",
+        AlignKind::JustifyLow => "justLow",
+        AlignKind::Distribute => "dist",
+        AlignKind::ThaiDistribute => "thaiDist",
+    }
+}
+
+/// [`TextDecoration`] -> this response's own `u`/`strike` wire spelling —
+/// both properties share the identical already-collapsed `{none, single,
+/// double}` set ([`crate::text::ResolvedRunStyle::underline`]'s own doc
+/// comment), so one mapping serves both fields.
+pub(crate) fn text_decoration_wire_str(d: TextDecoration) -> &'static str {
+    match d {
+        TextDecoration::None => "none",
+        TextDecoration::Single => "single",
+        TextDecoration::Double => "double",
+    }
+}
+
+/// One run's own resolved properties for the `"text"` query kind's
+/// response (App L C.6.2's worked example: `key`, `text`, `props.
+/// {sz_centipt,b,...}`) — a plain value bag [`crate::engine::Engine::
+/// model_view_text`] fills in from two already-resolved sources:
+/// [`crate::text::ResolvedTextRun`] (`text`/`sz_centipt`/`color`) and
+/// [`crate::text::ResolvedRunStyle`] (`bold`/`italic`/`underline`/
+/// `strike`), plus the run's own `(shape_id, paragraph_index, run_index)`
+/// triple formatted as the identical `"<hex>:pN:rN"` transaction-target
+/// grammar [`crate::transaction`]'s own `parse_run_target` parses back —
+/// App L C.6.2's own "the read surface and the mutation surface share the
+/// same addressing by construction".
+///
+/// **`font` is deliberately absent from this view, and from the emitted
+/// JSON — not merely `null`.** App L C.6.2's own worked example shows a
+/// `font:{requested,used,provenance}` object naming which *installed*
+/// face a caller's requested typeface substituted to. This run's own task
+/// scope draws font-substitution provenance as explicitly out of scope —
+/// "not something to build" — and this crate has no font-set/
+/// substitution-decision state anywhere to answer it honestly from:
+/// [`crate::text::ResolvedRunStyle::family`]'s own doc comment documents
+/// the bundled-family *resolution* that exists, but which host/bundled
+/// face a caller-visible `used` name would report, and under what
+/// `provenance` string, is a decision this engine slice never makes or
+/// records anywhere. Fabricating a `used` name or a `provenance` string
+/// neither this crate nor its caller could stand behind would be strictly
+/// worse than the gap being visible — the same "no fabricated placeholder
+/// fields" posture [`document_response_json`]'s own doc comment already
+/// states for `"document"`'s own omitted `role` column.
+pub(crate) struct TextRunView {
+    pub(crate) key: String,
+    pub(crate) text: String,
+    pub(crate) sz_centipt: i32,
+    pub(crate) bold: bool,
+    pub(crate) italic: bool,
+    pub(crate) underline: &'static str,
+    pub(crate) strike: &'static str,
+    pub(crate) color: (u8, u8, u8, u8),
+}
+
+/// One paragraph's own resolved alignment plus its full run list — App L
+/// C.6.2's worked example's `paragraphs[].{props.{align,provenance},
+/// runs}` shape. `index` is the paragraph's own real document index
+/// ([`crate::text::ResolvedParagraphAlignProvenance::paragraph_index`]'s
+/// own doc comment — every paragraph gets an entry, including one with an
+/// empty `runs` array, so a caller can always tell which real `a:p` in the
+/// document a given entry came from).
+pub(crate) struct TextParagraphView {
+    pub(crate) index: u32,
+    pub(crate) align: &'static str,
+    pub(crate) align_provenance: String,
+    pub(crate) runs: Vec<TextRunView>,
+}
+
+/// The `"text"` query kind's response body (App L C.6.2: `text{object_id}`
+/// -> "paragraphs/runs with resolved props + provenance and per-run
+/// source keys ... for transaction targeting"), alongside the
+/// `modelview_version`/`kind` envelope every response carries. Every
+/// input is already resolved by the caller
+/// ([`crate::engine::Engine::model_view_text`]) — this function only
+/// formats, the same "input-gathering/output-formatting split"
+/// [`document_response_json`]'s own doc comment already names.
+///
+/// Field order and shape are pinned exactly by this module's and
+/// `crate::engine`'s own tests, the same posture every other
+/// `model_view` response in this module already documents.
+pub(crate) fn text_response_json(object_id_hex: &str, paragraphs: &[TextParagraphView]) -> String {
+    let mut paragraphs_json = String::new();
+    for (i, p) in paragraphs.iter().enumerate() {
+        if i > 0 {
+            paragraphs_json.push(',');
+        }
+        let mut runs_json = String::new();
+        for (j, r) in p.runs.iter().enumerate() {
+            if j > 0 {
+                runs_json.push(',');
+            }
+            let (cr, cg, cb, ca) = r.color;
+            runs_json.push_str(&format!(
+                "{{\"key\":{},\"text\":{},\"props\":{{\"sz_centipt\":{},\"b\":{},\"i\":{},\
+                 \"u\":{},\"strike\":{},\"color\":{{\"kind\":\"solid\",\"srgb\":{},\"alpha\":{ca}}}}}}}",
+                json_string(&r.key),
+                json_string(&r.text),
+                r.sz_centipt,
+                r.bold,
+                r.italic,
+                json_string(r.underline),
+                json_string(r.strike),
+                json_string(&format!("{cr:02X}{cg:02X}{cb:02X}")),
+            ));
+        }
+        paragraphs_json.push_str(&format!(
+            "{{\"index\":{},\"props\":{{\"align\":{},\"provenance\":{{\"align\":{}}}}},\"runs\":[{runs_json}]}}",
+            p.index,
+            json_string(p.align),
+            json_string(&p.align_provenance),
+        ));
+    }
+    format!(
+        "{{\"modelview_version\":\"0.1\",\"kind\":\"text\",\"object_id\":{},\"paragraphs\":[{paragraphs_json}]}}",
+        json_string(object_id_hex),
+    )
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -1847,5 +2004,121 @@ mod tests {
              \"diagnostic_ids\":[\"9900aabb00000000000000000000000\"],\
              \"source\":{\"part\":\"/ppt/slides/slide1.xml\"}}"
         );
+    }
+
+    // -------------------------------------------------------- "text" kind
+
+    #[test]
+    fn parse_text_query_extracts_object_id() {
+        assert_eq!(
+            parse_text_query(r#"{"kind":"text","object_id":"abc123"}"#).unwrap(),
+            "abc123"
+        );
+    }
+
+    #[test]
+    fn parse_text_query_requires_object_id() {
+        let err = parse_text_query(r#"{"kind":"text"}"#).unwrap_err();
+        assert_eq!(err.code(), 11);
+        assert_eq!(err.name(), "E_QUERY");
+        assert!(err.message().contains("\"text\""));
+        assert!(err.message().contains("object_id"));
+    }
+
+    #[test]
+    fn parse_text_query_rejects_a_non_string_object_id() {
+        assert!(parse_text_query(r#"{"object_id":5}"#).is_err());
+    }
+
+    #[test]
+    fn align_kind_wire_str_matches_the_ecma_lexical_space() {
+        assert_eq!(align_kind_wire_str(AlignKind::Left), "l");
+        assert_eq!(align_kind_wire_str(AlignKind::Center), "ctr");
+        assert_eq!(align_kind_wire_str(AlignKind::Right), "r");
+        assert_eq!(align_kind_wire_str(AlignKind::Justify), "just");
+        assert_eq!(align_kind_wire_str(AlignKind::JustifyLow), "justLow");
+        assert_eq!(align_kind_wire_str(AlignKind::Distribute), "dist");
+        assert_eq!(align_kind_wire_str(AlignKind::ThaiDistribute), "thaiDist");
+    }
+
+    #[test]
+    fn text_decoration_wire_str_matches_the_three_way_collapse() {
+        assert_eq!(text_decoration_wire_str(TextDecoration::None), "none");
+        assert_eq!(text_decoration_wire_str(TextDecoration::Single), "single");
+        assert_eq!(text_decoration_wire_str(TextDecoration::Double), "double");
+    }
+
+    #[test]
+    fn text_response_json_reports_exact_field_shape_for_one_paragraph_one_run() {
+        let json = text_response_json(
+            "a3f09c1e5b7d2246889a0c4d1e2f3a4b",
+            &[TextParagraphView {
+                index: 0,
+                align: "ctr",
+                align_provenance: "master.titleStyle.lvl1".to_string(),
+                runs: vec![TextRunView {
+                    key: "a3f09c1e5b7d2246889a0c4d1e2f3a4b:p0:r0".to_string(),
+                    text: "Quarterly Review".to_string(),
+                    sz_centipt: 4400,
+                    bold: true,
+                    italic: false,
+                    underline: "none",
+                    strike: "none",
+                    color: (0, 0, 0, 255),
+                }],
+            }],
+        );
+        assert_eq!(
+            json,
+            "{\"modelview_version\":\"0.1\",\"kind\":\"text\",\
+             \"object_id\":\"a3f09c1e5b7d2246889a0c4d1e2f3a4b\",\"paragraphs\":[\
+             {\"index\":0,\"props\":{\"align\":\"ctr\",\"provenance\":{\"align\":\"master.titleStyle.lvl1\"}},\
+             \"runs\":[{\"key\":\"a3f09c1e5b7d2246889a0c4d1e2f3a4b:p0:r0\",\
+             \"text\":\"Quarterly Review\",\"props\":{\"sz_centipt\":4400,\"b\":true,\"i\":false,\
+             \"u\":\"none\",\"strike\":\"none\",\
+             \"color\":{\"kind\":\"solid\",\"srgb\":\"000000\",\"alpha\":255}}}]}]}"
+        );
+        assert!(
+            !json.contains("\"font\""),
+            "font-substitution provenance is out of scope this run and must not be fabricated: {json}"
+        );
+    }
+
+    #[test]
+    fn text_response_json_reports_an_empty_runs_array_for_a_run_less_paragraph() {
+        let json = text_response_json(
+            "00000000000000000000000000000000",
+            &[TextParagraphView {
+                index: 0,
+                align: "l",
+                align_provenance: "default".to_string(),
+                runs: vec![],
+            }],
+        );
+        assert!(json.contains("\"runs\":[]"), "{json}");
+    }
+
+    #[test]
+    fn text_response_json_reports_multiple_paragraphs_in_order() {
+        let json = text_response_json(
+            "00000000000000000000000000000000",
+            &[
+                TextParagraphView {
+                    index: 0,
+                    align: "l",
+                    align_provenance: "own".to_string(),
+                    runs: vec![],
+                },
+                TextParagraphView {
+                    index: 1,
+                    align: "ctr",
+                    align_provenance: "lstStyle".to_string(),
+                    runs: vec![],
+                },
+            ],
+        );
+        let first = json.find("\"index\":0").expect("first paragraph present");
+        let second = json.find("\"index\":1").expect("second paragraph present");
+        assert!(first < second, "paragraphs must stay in document order: {json}");
     }
 }
