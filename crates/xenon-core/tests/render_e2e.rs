@@ -8162,3 +8162,65 @@ fn real_world_oxpt_pb001_input2_slide1_textbox15_resolves_its_five_wingdings_bul
         "this slide's own real content must paint real, non-blank ink"
     );
 }
+
+// ---------------------------------------------------------------------
+// Synthetic child shapes (table cells, SmartArt `dsp:sp`) must paint at
+// their own frame's paint position, not on top of everything.
+// ---------------------------------------------------------------------
+
+/// `Test_Examples/pptx/lo_sd_tablescale.pptx` slide1 (`12195175x6858000`
+/// EMU -> 1280x720 device px): its `p:spTree` is a table
+/// `p:graphicFrame` ("Tabelle 85", `cNvPr id="86"`) followed, in document
+/// order, by two `p:sp` ellipses (`cNvPr id="7"` and `id="8"`,
+/// `prstGeom prst="ellipse"`, `a:solidFill/a:srgbClr val="82C836"`) that
+/// deliberately overlap the table's second and third rows -- markers a
+/// human placed on top of the table.
+///
+/// `table_cell_paint_additions` synthesizes one `ResolvedShape` per cell,
+/// each carrying the cell's own opaque resolved fill. Those shapes did
+/// not exist when the slide's own `p:spTree` order was established, so
+/// they used to be `Vec::extend`ed onto the end of `scene.shapes` --
+/// which `xenon_raster::render::paint_scene` paints in order, so every
+/// cell landed *on top of* both ellipses and hid them completely.
+/// `splice_frame_children` puts each frame's own children back
+/// immediately after that frame instead, restoring `p:spTree` order.
+///
+/// The two assertion points are the ellipse centres, derived here rather
+/// than hardcoded: ellipse `id="7"` is off `(1259308,1511795)` ext
+/// `(144000,144000)`, ellipse `id="8"` off `(1267493,1794235)` same ext,
+/// and the canvas is exactly `slide_cx/9525` wide, so a centre in EMU
+/// maps to `(off + ext/2) * px / emu`. Both must read the authored green,
+/// never a cell grey.
+#[test]
+fn real_world_table_cells_paint_under_shapes_authored_after_the_frame() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_tablescale.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = &names[0];
+
+    let png_bytes = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert_eq!((w, h), (1280, 720), "this deck's own 1280x720 canvas");
+
+    // (off_x, off_y) of each ellipse; both are 144000x144000 EMU.
+    const ELLIPSE_EXT_EMU: i64 = 144_000;
+    const SLIDE_CX_EMU: i64 = 12_195_175;
+    const SLIDE_CY_EMU: i64 = 6_858_000;
+    const GREEN: [u8; 3] = [0x82, 0xC8, 0x36];
+    for (off_x, off_y) in [(1_259_308_i64, 1_511_795_i64), (1_267_493, 1_794_235)] {
+        let cx_emu = off_x + ELLIPSE_EXT_EMU / 2;
+        let cy_emu = off_y + ELLIPSE_EXT_EMU / 2;
+        let px = usize::try_from(cx_emu * i64::from(w) / SLIDE_CX_EMU).expect("on canvas");
+        let py = usize::try_from(cy_emu * i64::from(h) / SLIDE_CY_EMU).expect("on canvas");
+        let i = (py * usize::try_from(w).expect("u32 fits") + px) * 4;
+        let got = [pixels[i], pixels[i + 1], pixels[i + 2]];
+        assert_eq!(
+            got, GREEN,
+            "the ellipse centred at EMU ({cx_emu},{cy_emu}) -> device ({px},{py}) is \
+             authored after the table's p:graphicFrame in p:spTree, so it must paint on \
+             top of the table's synthesized cells, not under them"
+        );
+    }
+}

@@ -1868,14 +1868,17 @@ fn resolve_slide_render_inputs(
             &paragraph_bullets,
             &scene,
         );
-    // Table cells: brand-new synthetic shapes/strokes/glyph runs, appended
-    // (never replacing anything already resolved above) -- see
+    // Table cells: brand-new synthetic shapes/strokes/glyph runs (never
+    // replacing anything already resolved above) -- see
     // `table_cell_paint_additions`'s own doc comment for the exact v1
     // scope (grid + plain hairline border + plain black top-left text,
-    // no banding/merge/per-cell fill/vertical alignment).
+    // no banding/merge/per-cell fill/vertical alignment). Spliced in at
+    // each table's own paint position rather than appended, so a shape
+    // authored after the table in `p:spTree` order still paints on top of
+    // it (`splice_frame_children`'s own doc comment has the fixture).
     let (cell_shapes, cell_strokes, cell_glyph_runs) =
         table_cell_paint_additions(&tables, &scene);
-    scene.shapes.extend(cell_shapes);
+    splice_frame_children(&mut scene.shapes, cell_shapes);
     strokes.extend(cell_strokes);
     glyph_runs.extend(cell_glyph_runs);
     // SmartArt dsp fallbacks: the same synthetic-shape append mechanism
@@ -1885,7 +1888,7 @@ fn resolve_slide_render_inputs(
     let mut kinds = kinds;
     let (dsp_shapes, dsp_fills, dsp_strokes, dsp_kinds, dsp_glyph_runs) =
         diagram_paint_additions(&diagrams, &scene);
-    scene.shapes.extend(dsp_shapes);
+    splice_frame_children(&mut scene.shapes, dsp_shapes);
     fills.extend(dsp_fills);
     strokes.extend(dsp_strokes);
     kinds.extend(dsp_kinds);
@@ -2072,7 +2075,7 @@ fn table_cell_paint_additions(
     tables: &[(ObjectId, RawTable)],
     scene: &ResolvedScene,
 ) -> (
-    Vec<ResolvedShape>,
+    Vec<(ObjectId, Vec<ResolvedShape>)>,
     Vec<(ObjectId, Rgba8)>,
     Vec<(ObjectId, GlyphRunPaint)>,
 ) {
@@ -2085,6 +2088,11 @@ fn table_cell_paint_additions(
             continue; // frame never resolved a p:xfrm -- nothing to anchor cells to
         };
         let (origin_x, origin_y, _, _) = frame_shape.device_aabb();
+        // Grouped per frame (rather than one flat list) so
+        // `splice_frame_children` can put this table's own cells back at
+        // the table's own paint position -- see that function's own doc
+        // comment for the real fixture a flat append broke.
+        let mut frame_shapes = Vec::new();
 
         let mut col_x = Vec::with_capacity(table.col_widths_emu.len() + 1);
         col_x.push(origin_x);
@@ -2109,7 +2117,7 @@ fn table_cell_paint_additions(
                 let y1 = row_y[row_idx + 1];
                 let cell_id = frame_id.child_key(&format!(":tr{row_idx}:tc{col_idx}"));
 
-                shapes.push(ResolvedShape {
+                frame_shapes.push(ResolvedShape {
                     id: cell_id,
                     transform: Affine2Fx::IDENTITY,
                     local_off: (x0, y0),
@@ -2152,9 +2160,48 @@ fn table_cell_paint_additions(
                 }
             }
         }
+        shapes.push((*frame_id, frame_shapes));
     }
 
     (shapes, strokes, glyph_runs)
+}
+
+/// Insert each frame's own synthetic child shapes back into the scene
+/// **immediately after that frame**, rather than appending them all at the
+/// end of the shape list.
+///
+/// `xenon_raster::render::paint_scene` paints `scene.shapes` in order, so
+/// a flat append put every synthesized table cell and `dsp:sp` on top of
+/// every real shape authored *after* its own frame in `p:spTree` document
+/// order. Measured on `Test_Examples/pptx/lo_sd_tablescale.pptx` slide1,
+/// whose two green `prstGeom prst="ellipse"` markers (`srgbClr 82C836`)
+/// are authored after the table's `p:graphicFrame` and sit on top of it in
+/// the real PowerPoint export: Xenon painted the table's opaque cell fills
+/// over them, leaving the ellipse centres reading the cell greys
+/// (229,229,229) and (242,242,242) instead of the marker green
+/// (130,200,54).
+///
+/// A frame whose id is not in `shapes` (it never resolved a `p:xfrm`, so
+/// the additions could not have been anchored either) falls back to
+/// appending — the pre-existing behaviour, never a dropped shape. Each
+/// group re-finds its own frame by id, so earlier splices shifting later
+/// indices is harmless.
+fn splice_frame_children(
+    shapes: &mut Vec<ResolvedShape>,
+    groups: Vec<(ObjectId, Vec<ResolvedShape>)>,
+) {
+    for (frame_id, children) in groups {
+        if children.is_empty() {
+            continue;
+        }
+        match shapes.iter().position(|s| s.id == frame_id) {
+            Some(idx) => {
+                let at = idx + 1;
+                shapes.splice(at..at, children);
+            }
+            None => shapes.extend(children),
+        }
+    }
 }
 
 /// Turn every resolved SmartArt dsp fallback on this slide
@@ -2205,7 +2252,7 @@ fn diagram_paint_additions(
     diagrams: &[(ObjectId, Vec<ResolvedDiagramShape>)],
     scene: &ResolvedScene,
 ) -> (
-    Vec<ResolvedShape>,
+    Vec<(ObjectId, Vec<ResolvedShape>)>,
     Vec<(ObjectId, Rgba8)>,
     Vec<(ObjectId, Rgba8)>,
     Vec<(ObjectId, PathKind)>,
@@ -2222,10 +2269,13 @@ fn diagram_paint_additions(
             continue; // frame never resolved a p:xfrm -- nothing to anchor to
         };
         let (origin_x, origin_y, _, _) = frame_shape.device_aabb();
+        // Grouped per frame for `splice_frame_children`, same reason table
+        // cells are (that function's own doc comment).
+        let mut frame_shapes = Vec::new();
 
         for (i, dsp) in dsp_shapes.iter().enumerate() {
             let id = frame_id.child_key(&format!(":dsp{i}"));
-            shapes.push(ResolvedShape {
+            frame_shapes.push(ResolvedShape {
                 id,
                 transform: Affine2Fx::IDENTITY,
                 local_off: (
@@ -2281,6 +2331,7 @@ fn diagram_paint_additions(
                 }
             }
         }
+        shapes.push((*frame_id, frame_shapes));
     }
 
     (shapes, fills, strokes, kinds, glyph_runs)
