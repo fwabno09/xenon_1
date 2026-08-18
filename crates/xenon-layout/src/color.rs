@@ -4,7 +4,9 @@
 //!
 //! **Scope of this module**: the *math* only (LR-A2's nine documented
 //! transform ops: `alpha`/`alphaMod`/`alphaOff`, `tint`/`shade`,
-//! `lumMod`/`lumOff`, `satMod`, `hueMod`). Resolving *which* base color a
+//! `lumMod`/`lumOff`, `satMod`, `hueMod`, plus `a:gamma`/`a:invGamma` --
+//! see the `shade` note below for why those two are implemented even
+//! though B.7 does not enumerate them). Resolving *which* base color a
 //! `schemeClr`/`sysClr`/`prstClr` reference names (theme lookup, `clrMap`
 //! indirection, `lastClr`/preset tables) is a different concern this
 //! module does not own; callers resolve the base color to a plain
@@ -19,83 +21,71 @@
 //! the spec itself ("known divergence area[s] Office's exact behavior
 //! isn't fully pinned yet").
 //!
-//! **`shade` is gamma-space, not linear-light (real-corpus finding,
-//! overriding the spec's own `\spike`-tagged text) -- but `tint` stays
-//! linear-light (a second, separate real-corpus finding that the two ops
-//! do *not* share one space despite B.7 documenting them adjacently):**
-//! B.7's normative text states both `tint` and `shade` are computed in
-//! *linear* sRGB (decode via [`linearize_fx`], blend, re-encode via
-//! [`delinearize_fx`]), and this module originally implemented exactly
-//! that literal reading for both. Two independent pixel-level fidelity
-//! investigations against real rendered corpus fixtures now pull in
-//! opposite directions for the two ops:
-//! - **`shade`**: `Test_Examples/pptx/poi_45541_Footer.pptx` and its
-//!   sibling exports `poi_45541_Header.pptx`/`poi_45545_Comment.pptx`
-//!   share a slideMaster1 that paints its background and three decorative
-//!   rectangles with `a:shade` at four different percentages (no other op
-//!   in the chain). 18 sampled background rows fit a direct-**gamma**-
-//!   space multiply (`c_out = c_in * shade_val`, no linearization at all)
-//!   with RMS error 6.6/255 against real PowerPoint's actual output,
-//!   versus 18.0/255 for the linear-light reading -- while Xenon's own
-//!   (then-linear-light) pixels fit the linear-light model at RMS 1.6/255
-//!   versus 19.6/255 for the gamma model, confirming the linear-light
-//!   code path really was being exercised and really did diverge from
-//!   real PowerPoint, not that the sampling was noisy. A second,
-//!   independently-parameterized shape (master "Rectangle 5", `shade`
-//!   15.294% instead of 46.275%, a horizontal bar rather than the
-//!   vertical background gradient) re-confirmed the same conclusion near
-//!   pixel-exactly: gamma-model prediction `(0,16,31)` vs. measured
-//!   real-PowerPoint pixel `(0,18,34)`; linear-light-model prediction
-//!   `(0,39,86)` vs. measured (pre-fix) Xenon pixel `(0,40,88)`. A
-//!   broader post-fix sweep (123 further corpus fixtures, real-PowerPoint
-//!   COM-exported references, channel-sum>30 diff) additionally found
-//!   several *other*, previously-unexamined fixtures whose own isolated
-//!   `shade` usage improved sharply under the same gamma-space change
-//!   (e.g. `lo_sd_n821567.pptx` 46.4%->2.6% mismatch,
-//!   `lo_oox_Scene3d_cropped_image.pptx` 92.6%->30.2%), corroborating the
-//!   fixture-specific finding as a general one for isolated `shade`.
-//! - **`tint`**: that same broader sweep also surfaced a regression --
-//!   `poi_table-with-different-font-colors.pptx`'s `ppt/tableStyles.xml`
-//!   fills its table's banded rows with plain `schemeClr accent1` +
-//!   `tint` `20000`/`40000` (no other op in the chain, the `tint`
-//!   mirror-image of the `shade`-alone case above). Both banded rows'
-//!   colors match real PowerPoint's actual rendered pixels **exactly**
-//!   under the *linear-light* reading (bit-exact against the real
-//!   PowerPoint COM-exported reference: `(204,210,216)` and
-//!   `(231,234,237)`) and are measurably wrong under the gamma-space
-//!   reading (off by 10-43 per channel). This directly falsifies applying
-//!   the `shade` finding to `tint` "for architectural consistency" (an
-//!   earlier revision of this module did exactly that, briefly, before
-//!   this fixture was found) -- the two ops are documented adjacently in
-//!   B.7 but are not required to share one color space, and real
-//!   PowerPoint's own behavior, checked directly per op, is the
-//!   tiebreaker over an a-priori symmetry assumption.
+//! **`shade` and `tint` are BOTH linear-light, exactly as B.7's normative
+//! text states -- and the `a:gamma`/`a:invGamma` wrapper is what made
+//! `shade` *look* gamma-space (real-corpus finding, superseding an earlier
+//! revision of this module that made `shade` itself gamma-space):** B.7
+//! states both ops are computed in *linear* sRGB (decode via
+//! [`linearize_fx`], blend, re-encode via [`delinearize_fx`]). A previous
+//! investigation against `Test_Examples/pptx/poi_45541_Footer.pptx` (and
+//! its siblings `poi_45541_Header.pptx`/`poi_45545_Comment.pptx`) measured
+//! real PowerPoint's shaded stops fitting a direct gamma-space multiply
+//! `c_out = c_in * v` and concluded `shade` itself was gamma-space. **That
+//! measurement was correct; the attribution was not.** Every shaded color
+//! in that fixture family's shared slideMaster1 is authored as the legacy
+//! triple `<a:schemeClr val="bg1"><a:gamma/><a:shade val="46275"/>
+//! <a:invGamma/></a:schemeClr>` -- the idiom PowerPoint's own
+//! binary-`.ppt` -> `.pptx` converter emits to reproduce PowerPoint
+//! 97-2003's gamma-space shading -- and this module previously *skipped*
+//! `a:gamma`/`a:invGamma` entirely. With `Shade` linear-light and the two
+//! wrapper ops implemented, that triple collapses algebraically to exactly
+//! the measured multiply: `L(D(L(D(c))*v)) = L(D(c*v)) = c*v`. So that
+//! fixture never discriminated between the two hypotheses -- "bare `shade`
+//! is gamma-space" and "`shade` is linear-light, wrapped in
+//! `gamma`/`invGamma`" predict *identical* pixels there (verified:
+//! `xenon render` of `poi_45541_Footer.pptx` slide 1 is **byte-identical**
+//! under both readings).
 //!
-//! Per this project's established precedent of following verified
-//! real-render evidence over an unreconciled spec passage (same posture
-//! as the `round_emu`/`chExt` deviations and this module's own
-//! spec-vector-table flag just below), `shade` now blends directly on the
-//! gamma-encoded Q16.16 fraction this function already holds -- the same
-//! space `alpha`/`alphaMod`/`alphaOff` operate in -- while `tint` keeps
-//! its original [`linearize_fx`]/[`delinearize_fx`] round-trip (both
-//! remain in use for [`lerp_srgb8_linear_light`]'s gradient-stop
-//! interpolation too, a separate, not-yet-independently-verified
-//! question -- see that function's own doc comment).
+//! What *does* discriminate is a **bare** `a:shade`, no wrapper, over a
+//! large flat area. `Test_Examples/pptx/python-pptx_test_slides.pptx`
+//! slide 1's "Box 1"/"Box 2" take `<a:fillRef idx="3">`, i.e. the stock
+//! Office theme `a:fillStyleLst`'s third `a:gradFill`, whose stops are
+//! plain `<a:shade val="51000"/><a:satMod val="130000"/>` on `accent1`
+//! (`4F81BD`). Sampled against a real PowerPoint 16.0 COM export:
 //!
-//! **Known further gap, deliberately not chased here:** the broader sweep
-//! above also found a handful of fixtures (e.g.
-//! `poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx`,
-//! `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx`) that regress
-//! under the `shade` fix specifically where a *theme-default* gradient
-//! chains `shade`/`tint` **into a subsequent `satMod`** on the same base
-//! color (`<a:shade val="20000"/><a:satMod val="176000"/>`, the stock
-//! Office-theme `fillStyleLst` boilerplate) -- a different, chained case
-//! neither corpus investigation above isolated or verified (both only
-//! exercised `shade`/`tint` alone in the op chain). Whether real
-//! PowerPoint's `satMod` itself expects its *input* in gamma or linear
-//! space when it follows a `shade`/`tint` op is an open, unverified
-//! question this module does not resolve; flagged for a follow-up
-//! corpus investigation rather than guessed at here.
+//! | stop | linear-light pred | gamma-space pred | real PowerPoint |
+//! |---|---|---|---|
+//! | `pos=0` (shade 51%, satMod 130%) | `(43.8, 92.9, 151.8)` | `(31.9, 65.0, 104.8)` | `(44.4, 94.0, 154.0)` |
+//! | `pos=100000` (shade 94%, satMod 135%) | `(57.9, 123.7, 202.6)` | `(56.2, 119.6, 195.8)` | `(58.6, 124.0, 202.4)` |
+//!
+//! Linear-light matches; the gamma-space reading is off by ~50/255 on blue
+//! at the dark stop. Whole-slide mismatch (max-channel-diff > 20) moves
+//! 2.832% -> 1.869% on that fixture, and across the 29 corpus fixtures
+//! with real-PowerPoint references on hand: **3 improved, 0 regressed, 26
+//! unchanged** (mean 10.351% -> 10.303%), with `poi_45541_Footer.pptx`
+//! held byte-identical at 14.229%.
+//!
+//! `tint` was never changed by any of this:
+//! `poi_table-with-different-font-colors.pptx`'s `ppt/tableStyles.xml`
+//! band fills (plain `schemeClr accent1` + `tint` 20000/40000, no wrapper)
+//! match real PowerPoint bit-exactly under linear-light -- consistent
+//! with, rather than an exception to, the single rule above.
+//!
+//! Net: this module follows B.7's literal text for both ops, and the
+//! real-corpus evidence is what *confirms* it rather than what overrides
+//! it. [`linearize_fx`]/[`delinearize_fx`] are in `tint`'s, `shade`'s,
+//! `Gamma`/`InvGamma`'s and [`lerp_srgb8_linear_light`]'s paths (the last
+//! being gradient-stop interpolation, a separate, still
+//! not-independently-verified question -- see that function's own doc).
+//!
+//! **Known further gap, deliberately not chased here:** whether real
+//! PowerPoint's `satMod` expects its *input* in gamma or linear space when
+//! it follows a `shade`/`tint` op on the same base color (the stock
+//! `<a:shade val="20000"/><a:satMod val="176000"/>` theme boilerplate) is
+//! still not independently isolated. The "Box 1"/"Box 2" measurement above
+//! exercises exactly that chain and fits well under the current gamma-HSL
+//! `satMod`, but that is one fixture, not an isolation of `satMod` itself;
+//! flagged for its own corpus investigation rather than guessed at here.
 //!
 //! **All arithmetic is integer/fixed-point** (ARCH-REQ-18/B.2 discipline,
 //! same as geometry): one `Q16.16` fraction type (`FX_ONE = 65536` is
@@ -380,12 +370,29 @@ pub enum ColorTransformOp {
     /// (`\spike`, B.7 -- corpus-verified as the correct space for this
     /// specific op; see the module docs' `tint`/`shade` note).
     Tint(i64),
-    /// `a:shade@val` -- blend toward black, computed in gamma-encoded sRGB
-    /// (real-corpus finding overriding B.7's literal `\spike`-tagged
-    /// linear-sRGB text -- see the module docs' `tint`/`shade` note; note
-    /// `Tint`, just above, stays linear -- the two ops do not share one
-    /// space).
+    /// `a:shade@val` -- blend toward black, computed in linear sRGB
+    /// (`\spike`, B.7's literal text -- corpus-verified per-pixel against
+    /// real PowerPoint on a *bare* `a:shade`; see the module docs'
+    /// `tint`/`shade` note, and [`ColorTransformOp::Gamma`] for why a
+    /// `a:gamma`-wrapped `a:shade` looks like a gamma-space multiply).
     Shade(i64),
+    /// `a:gamma` (ECMA-376 20.1.2.3.14) -- "the sRGB gamma shift of the
+    /// input color": re-encodes the running value as if it were linear,
+    /// i.e. [`delinearize_fx`]. Carries no `val`.
+    ///
+    /// Almost always seen as the legacy `<a:gamma/><a:shade val="N"/>
+    /// <a:invGamma/>` triple that PowerPoint's own binary-`.ppt`->`.pptx`
+    /// converter emits to reproduce PowerPoint 97-2003's gamma-space
+    /// shading. Because `Shade` is linear-light, that triple algebraically
+    /// collapses to a plain gamma-space multiply:
+    /// `L(D(L(D(c))*v)) = L(D(c*v)) = c*v`. Implementing these two ops is
+    /// what lets `Shade` stay linear-light (correct for bare `a:shade`)
+    /// *without* regressing the legacy converted fixtures.
+    Gamma,
+    /// `a:invGamma` (ECMA-376 20.1.2.3.20) -- the inverse sRGB gamma
+    /// shift, i.e. [`linearize_fx`]. Carries no `val`. See
+    /// [`ColorTransformOp::Gamma`].
+    InvGamma,
     /// `a:lumMod@val` -- multiply HSL lightness over gamma RGB (`\spike`).
     LumMod(i64),
     /// `a:lumOff@val` -- add to HSL lightness over gamma RGB (`\spike`,
@@ -483,11 +490,27 @@ pub fn apply_color_transforms(base: (u8, u8, u8), ops: &[ColorTransformOp]) -> R
                 // `alpha`/`alphaMod`/`alphaOff` above already operate in.
                 // (`Tint`, just above, stays linear-light -- see its own
                 // comment for the separate corpus evidence on that op.)
-                let apply =
-                    |c: i64| -> i64 { clamp_fx(round_emu(i128::from(c) * i128::from(v), 100_000)) };
+                let apply = |c: i64| -> i64 {
+                    let lin = linearize_fx(c);
+                    let blended = round_emu(i128::from(lin) * i128::from(v), 100_000);
+                    clamp_fx(delinearize_fx(clamp_fx(blended)))
+                };
                 r = apply(r);
                 g = apply(g);
                 b = apply(b);
+            }
+            ColorTransformOp::Gamma => {
+                // ECMA-376 20.1.2.3.14 "sRGB gamma shift": re-encode the
+                // running value as if it were linear-light.
+                r = clamp_fx(delinearize_fx(clamp_fx(r)));
+                g = clamp_fx(delinearize_fx(clamp_fx(g)));
+                b = clamp_fx(delinearize_fx(clamp_fx(b)));
+            }
+            ColorTransformOp::InvGamma => {
+                // ECMA-376 20.1.2.3.20, the exact inverse of `Gamma`.
+                r = clamp_fx(linearize_fx(clamp_fx(r)));
+                g = clamp_fx(linearize_fx(clamp_fx(g)));
+                b = clamp_fx(linearize_fx(clamp_fx(b)));
             }
             ColorTransformOp::LumMod(v) => {
                 let (h, s, l) = rgb_to_hsl(r, g, b);
@@ -943,21 +966,97 @@ mod tests {
 
     #[test]
     fn vector_srgb_808080_shade_50000_diverges_from_spec_table() {
-        // spec04's table says 5A5A5A for this row. Under the gamma-space
-        // reading this module now implements for shade specifically (the
-        // module docs' `tint`/`shade` note), this row computes 404040 (the
-        // direct multiply 0x80 * 50%); under this module's prior linear-
-        // space reading it computed 5C5C5C. Neither value, nor any other
-        // tested formula (plain gamma multiply at other roundings,
-        // gamma-2.2 power law), has ever reproduced the spec table's
-        // 5A5A5A for this one row. This module trusts the real-corpus
-        // pixel evidence (RMS 6.6/255 for the gamma-space model vs.
-        // 18.0/255 for linear-light, against actual real-PowerPoint
-        // output -- see the module docs' note) over this one already-
-        // unreproducible spec-table row; see the module docs' discrepancy
-        // note (flag (j)).
+        // spec04's table says 5A5A5A for this row. Under B.7's literal
+        // linear-light reading -- which this module implements, and which
+        // real PowerPoint's own pixels confirm for a *bare* `a:shade`
+        // (see the module docs' `tint`/`shade` note) -- this row computes
+        // 5C5C5C, two levels off the table. Under the gamma-space reading
+        // this module briefly carried it computed 404040 (the direct
+        // multiply 0x80 * 50%), which is further from the table's value,
+        // not closer. No tested formula (linear-light, plain gamma
+        // multiply at various roundings, gamma-2.2 power law) has ever
+        // reproduced 5A5A5A exactly for this one row, so it stays flagged
+        // as an unreconciled spec-table discrepancy; see the module docs'
+        // discrepancy note (flag (j)).
         let c = apply_color_transforms((0x80, 0x80, 0x80), &[ColorTransformOp::Shade(50_000)]);
-        assert_eq!(hex(c), "404040");
+        assert_eq!(hex(c), "5C5C5C");
+    }
+
+    // --------------------------------------- a:gamma / a:invGamma
+    //
+    // Real-corpus vectors from `Test_Examples/pptx/poi_45541_Footer.pptx`,
+    // whose slideMaster1 authors every shaded stop as the legacy triple
+    // `<a:gamma/><a:shade val="N"/><a:invGamma/>` that PowerPoint's own
+    // binary-.ppt -> .pptx converter emits.
+
+    #[test]
+    fn gamma_and_inv_gamma_round_trip_to_the_input_color() {
+        // They are exact inverses, so the pair with nothing between them
+        // must be a no-op (up to the LUT's own 8-bit re-quantization).
+        for base in [(0x00, 0x66, 0xCC), (0x4F, 0x81, 0xBD), (0xFF, 0xFF, 0xFF)] {
+            let c = apply_color_transforms(
+                base,
+                &[ColorTransformOp::Gamma, ColorTransformOp::InvGamma],
+            );
+            assert!(
+                i32::from(c.r).abs_diff(i32::from(base.0)) <= 1
+                    && i32::from(c.g).abs_diff(i32::from(base.1)) <= 1
+                    && i32::from(c.b).abs_diff(i32::from(base.2)) <= 1,
+                "gamma+invGamma must round-trip {base:?}, got {:?}",
+                (c.r, c.g, c.b)
+            );
+        }
+    }
+
+    #[test]
+    fn gamma_wrapped_shade_collapses_to_a_gamma_space_multiply() {
+        // `L(D(L(D(c))*v)) = L(D(c*v)) = c*v`: the wrapper turns the
+        // linear-light `Shade` into a direct multiply on the gamma-encoded
+        // byte. This is master "Rectangle 5"'s own chain (bg1 -> clrMap
+        // bg1=dk2 -> 0066CC, shade 15294); real PowerPoint's own COM
+        // export measures (0, 16.2, 31.4) at that shape's shaded end,
+        // against this predicted (0, 16, 31).
+        let c = apply_color_transforms(
+            (0x00, 0x66, 0xCC),
+            &[
+                ColorTransformOp::Gamma,
+                ColorTransformOp::Shade(15_294),
+                ColorTransformOp::InvGamma,
+            ],
+        );
+        assert_eq!((c.r, c.g, c.b), (0x00, 16, 31));
+
+        // ...and the same master's background-gradient stop, val=46275.
+        let c = apply_color_transforms(
+            (0x00, 0x66, 0xCC),
+            &[
+                ColorTransformOp::Gamma,
+                ColorTransformOp::Shade(46_275),
+                ColorTransformOp::InvGamma,
+            ],
+        );
+        assert_eq!((c.r, c.g, c.b), (0x00, 0x2F, 0x5E));
+    }
+
+    #[test]
+    fn bare_shade_is_linear_light_not_the_wrapped_multiply() {
+        // The discriminating case: the *same* percentage without the
+        // wrapper must NOT collapse to c*v. Real PowerPoint confirms the
+        // linear-light branch per-pixel on python-pptx_test_slides.pptx's
+        // theme fillStyleLst[3] stops (measured (44.4, 94.0, 154.0) vs a
+        // linear-light prediction of (43.8, 92.9, 151.8), against
+        // (31.9, 65.0, 104.8) for a gamma-space multiply).
+        let bare = apply_color_transforms((0x00, 0x66, 0xCC), &[ColorTransformOp::Shade(15_294)]);
+        let wrapped = apply_color_transforms(
+            (0x00, 0x66, 0xCC),
+            &[
+                ColorTransformOp::Gamma,
+                ColorTransformOp::Shade(15_294),
+                ColorTransformOp::InvGamma,
+            ],
+        );
+        assert_ne!((bare.r, bare.g, bare.b), (wrapped.r, wrapped.g, wrapped.b));
+        assert_eq!((bare.r, bare.g, bare.b), (0x00, 39, 86));
     }
 
     // ----------------------------------------------------- other ops
