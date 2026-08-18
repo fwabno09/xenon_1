@@ -132,9 +132,11 @@
 //! sub-cases named above; every oracle (`semantic`/`geometry`/
 //! `perceptual` all report
 //! `not_run: not_implemented` -- never a fabricated `ran` result);
-//! `fontset_fp`/the input document's real SHA-256 (both hardcoded
-//! `"unset"` -- SPEC-03's real IO-REQ-23 fingerprint already exists in
-//! `xenon-opc`, this slice just does not wire it through yet); and A16
+//! `fontset_fp` (still hardcoded `"unset"` -- no fontset-fingerprint
+//! computation exists anywhere in this workspace yet); the input
+//! document's real SHA-256 is now wired through via
+//! [`xenon_model::package::Package::input_sha256`] (IO-REQ-23's
+//! fingerprint, computed at open time); and A16
 //! truncation. A per-slide XML-parse or lift failure degrades that one
 //! slide to a `skipped_detectors` entry rather than failing the whole
 //! document (see [`verify_document`]'s own doc comment) -- no real
@@ -804,7 +806,7 @@ pub fn verify_package_cancellable(
         DocumentInfo {
             slide_count: u32::try_from(names.len()).unwrap_or(u32::MAX),
             kind: "pptx",
-            sha256: "unset".to_string(),
+            sha256: package.input_sha256().to_string(),
         },
         Oracles {
             semantic: OracleSection::not_run("not_implemented"),

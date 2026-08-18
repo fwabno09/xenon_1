@@ -84,6 +84,23 @@ fn real_fixture_shape_is_on_slide_zero_off_slide_diagnostics_and_a_clean_report_
         "a real, well-formed, fully-on-slide fixture must not false-positive: {findings:?}"
     );
 
+    // IO-REQ-23's real input fingerprint, independently recomputed here --
+    // a fresh `sha2::Sha256` call over the same fixture bytes
+    // `ascii_text_slide_rects_and_slide_size` already opened `Package::
+    // open` with -- rather than a hardcoded placeholder, so this report
+    // envelope matches what `xenon_core::verify::verify_package` itself
+    // now produces (see `crate::verify`'s own doc comment).
+    let expected_sha256: String = {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(corpus_pptx("ascii-text.pptx"));
+        hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+
     // Assemble a real Report envelope around the (empty) findings -- this
     // proves the detector-to-envelope wiring end to end, not just the
     // detector alone in isolation.
@@ -98,7 +115,7 @@ fn real_fixture_shape_is_on_slide_zero_off_slide_diagnostics_and_a_clean_report_
         DocumentInfo {
             slide_count: 1,
             kind: "pptx",
-            sha256: "unset".to_string(),
+            sha256: expected_sha256.clone(),
         },
         Oracles {
             semantic: OracleSection::not_run("not_implemented"),
@@ -110,9 +127,13 @@ fn real_fixture_shape_is_on_slide_zero_off_slide_diagnostics_and_a_clean_report_
     assert_eq!(report.summary.errors, 0);
     assert_eq!(report.summary.warnings, 0);
     assert!(report.diagnostics.is_empty());
-    assert!(report
-        .to_json_string()
-        .starts_with("{\"report_version\":\"0.1\""));
+    let json = report.to_json_string();
+    assert!(json.starts_with("{\"report_version\":\"0.1\""));
+    assert!(
+        json.contains(&format!("\"sha256\":\"{expected_sha256}\"")),
+        "document.sha256 must be the real IO-REQ-23 fingerprint of this \
+         fixture's own input bytes, not a placeholder: {json}"
+    );
 }
 
 #[test]
