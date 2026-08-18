@@ -111,11 +111,57 @@
 //! sub-case and the SPEC-05 RN-REQ-1a/1b image-poster sub-case are not
 //! touched by this round at all -- no detector for either exists yet.
 //!
+//! **This round's own addition: `contrast`/min-size (DX-A3).**
+//! `xenon_verify::contrast::detect_contrast` was already complete and
+//! fully tested (its own module doc comment records the WCAG math and the
+//! three spec self-contradictions it had to pick a reading for) but,
+//! before this round, called from nowhere in production -- the same
+//! "built but unwired" gap this module's own earlier rounds already
+//! closed for `collision`/`reading-order`/`unsupported-script`. Wired
+//! through [`collect_contrast_runs`], a *new*, separate per-slide call
+//! site (not folded into [`run_geometry_detectors`]: contrast is run-keyed,
+//! not rect-keyed, and needs a fact no other detector here does -- the
+//! slide's own resolved theme/color-scheme chain) that assembles one
+//! [`xenon_verify::contrast::ContrastRun`] per non-empty text run from data
+//! this crate already has real resolvers for: [`crate::text::
+//! resolve_slide_text_runs`] for each run's own resolved color/size (the
+//! same resolver [`crate::render::resolve_slide_scene_with_theme`] already
+//! calls for painting), [`crate::text::resolve_slide_run_styles`] for the
+//! matching run's own direct `a:rPr@b` (bold selects DX-REQ-9's relaxed
+//! large-text threshold), the already-resolved `rects` this slide's own
+//! [`resolve_shape_rects`] call produced (a rect-less run -- no `a:xfrm`,
+//! same boundary [`run_geometry_detectors`]'s own doc comment already
+//! states -- is skipped, never fabricated), and [`shape_background_fill`]
+//! for the run's own owning shape's direct fill, resolved against the
+//! slide's real theme (via [`resolve_shape_fill_full`]/
+//! [`resolve_shape_gradient_fill`]) rather than merely classified the
+//! opacity-only way [`shape_opacity`] does for collision. DX-REQ-15's own
+//! walk order is `background = [shape fill, then this slide's own total
+//! [`resolve_slide_background`] result]` -- **the group-fill tier is
+//! deliberately not resolved** (an authored `a:grpFill` shape's own
+//! background layer degrades to [`BackgroundFill::None`], falling straight
+//! through to the slide background, the same "not yet, honestly absent"
+//! narrowing [`crate::theme::collect_fills`]'s own doc comment already
+//! takes for the identical tier), a real, named scope gap, not a silent
+//! one. `theme`/`clr_map`/`scheme` are resolved once per slide via a local
+//! [`find_rel_target`] (a small, deliberate duplicate of
+//! `crate::render`'s own private helper of the same name and behavior --
+//! `render.rs` cannot be edited to make it `pub(crate)` this round, the
+//! same "duplicated rather than reused across a module boundary that
+//! cannot be crossed" posture `xenon_verify::contrast`'s own
+//! `LINEARIZE_LUT` doc comment already documents for an analogous
+//! cross-crate case) rather than the full layout/master placeholder-chain
+//! machinery [`crate::render::resolve_slide_scene_with_theme`] uses for
+//! painting -- a deliberately narrower, "direct properties resolved
+//! against the real theme, no placeholder-chain inheritance" slice,
+//! matching the scope every other detector wired through this module
+//! already keeps.
+//!
 //! **What is still honestly missing** (this run's own scope line, not a
 //! silent gap): 3 of the 9 v0.1 detector classes (`off-slide`,
 //! `broken-reference`, `collision`, `reading-order`, `unsupported-script`,
-//! and now `unsupported-feature` (animEffect-filter sub-case only) are
-//! the six landed so far; `overflow` in
+//! `unsupported-feature` (animEffect-filter sub-case only), and now
+//! `contrast`/min-size are the seven landed so far; `overflow` in
 //! particular is *blocked*, not merely
 //! unstarted -- its registry rule thresholds a "recorded overflow extent
 //! ... after autofit" that no part of this workspace computes, since
@@ -147,6 +193,7 @@
 use std::collections::BTreeMap;
 
 use xenon_anim::node::{compile_timing, EffectClassification, TimingNode};
+use xenon_layout::color::ResolvedColor;
 use xenon_layout::geometry::{resolve_shape_rects, ResolvedRect};
 use xenon_model::diag::Diagnostic as ModelDiagnostic;
 use xenon_model::lift::lift_part;
@@ -154,6 +201,7 @@ use xenon_model::package::Package;
 use xenon_model::tree::{Shape, ShapeNode, ShapeTree};
 use xenon_opc::container::OpcLimits;
 use xenon_verify::collision::{detect_collision, CollisionShape, Opacity};
+use xenon_verify::contrast::{detect_contrast, BackgroundFill, ContrastRun};
 use xenon_verify::diagnostic::{Diagnostic, DiagnosticClass, Hint, HintAction, ObjectId, Severity};
 use xenon_verify::json::JsonValue;
 use xenon_verify::off_slide::detect_off_slide;
@@ -161,12 +209,18 @@ use xenon_verify::reading_order::{detect_reading_order, ReadingOrderShape};
 use xenon_verify::report::{DeterminismEnvelope, DocumentInfo, OracleSection, Oracles, Report};
 use xenon_verify::unsupported_script::{detect_unsupported_script, TextShape};
 use xenon_xml::guard::XmlLimits;
+use xenon_xml::rawtree::RawTree;
 
 use crate::cancel::CancelToken;
 use crate::error::{map_package_error, XnError};
 use crate::presentation::{slide_order, slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU};
 use crate::render::slide_part_names;
-use crate::theme::element_local_name;
+use crate::text::{resolve_slide_run_styles, resolve_slide_text_runs};
+use crate::theme::{
+    effective_clr_map, element_local_name, read_clr_map, read_color_scheme,
+    resolve_shape_fill_full, resolve_shape_gradient_fill, resolve_slide_background, ClrMap,
+    ColorScheme, FontScheme,
+};
 
 /// Best-effort `kind` classification for a broken-reference detail record
 /// (Appendix E's own broken-reference detail dictionary: closed enum
@@ -619,6 +673,217 @@ fn run_geometry_detectors(
     ));
 }
 
+// --------------------------------------------------------- contrast (DX-A3)
+
+/// Relationship-type URI suffixes IO-A1's edges use to find a slide's own
+/// layout/master/theme chain -- the identical literals `crate::render`'s
+/// own private `SLIDE_LAYOUT_REL_SUFFIX`/`SLIDE_MASTER_REL_SUFFIX`/
+/// `THEME_REL_SUFFIX` already declare. Duplicated here rather than
+/// imported: those constants (and [`find_rel_target`]'s own original) are
+/// module-private to `render.rs`, which this round cannot edit to make
+/// them `pub(crate)` -- see [`find_rel_target`]'s own doc comment for the
+/// full "cannot cross this module boundary" reasoning.
+const SLIDE_LAYOUT_REL_SUFFIX: &str = "/slideLayout";
+/// See [`SLIDE_LAYOUT_REL_SUFFIX`].
+const SLIDE_MASTER_REL_SUFFIX: &str = "/slideMaster";
+/// See [`SLIDE_LAYOUT_REL_SUFFIX`].
+const THEME_REL_SUFFIX: &str = "/theme";
+
+/// The target part name of the first edge from `source` whose relationship
+/// `Type` URI ends with `suffix` and that actually navigates
+/// (`RelEdge::navigable_target` -- dangling/self-loop/external excluded).
+///
+/// A deliberate duplicate of `crate::render`'s own private function of the
+/// identical name and behavior, not a new algorithm: `render.rs` is this
+/// round's own explicitly out-of-bounds file (a concurrent session owns
+/// its hot edits this round), so its private `find_rel_target` cannot be
+/// promoted to `pub(crate)` and imported here even though the two call
+/// sites want the exact same lookup. The same "duplicated rather than
+/// reused because the original is a different module's private
+/// implementation detail this module cannot import" posture
+/// `xenon_verify::contrast`'s own `LINEARIZE_LUT` doc comment already
+/// documents for an analogous cross-*crate* case.
+fn find_rel_target(package: &Package, source: &str, suffix: &str) -> Option<String> {
+    package
+        .rel_graph()
+        .edges_from(source)
+        .into_iter()
+        .find(|e| e.type_uri.ends_with(suffix))
+        .and_then(|e| e.navigable_target())
+        .map(String::from)
+}
+
+/// One shape's own DX-REQ-15 "shape fill" layer: its direct `p:spPr`
+/// fill child, classified and resolved against the slide's real theme --
+/// the [`BackgroundFill`] analog of [`shape_opacity`]'s identical
+/// element-scan (same [`element_local_name`]-over-`sp_pr.unknown.entries()`
+/// idiom), except this function resolves an actual color/gradient rather
+/// than only an opaque/transparent/unknown tri-state, since DX-A3's walk
+/// needs a color to score against, not just a paint-or-not verdict.
+///
+/// * `a:noFill`, or no direct fill child at all (the common placeholder
+///   case, same as [`shape_opacity`]'s own final `Unknown` arm) ->
+///   [`BackgroundFill::None`] -- DX-REQ-15's walk falls through to the
+///   next lower layer either way.
+/// * `a:solidFill` -> [`resolve_shape_fill_full`] (direct color, full
+///   LR-A2 transform chain, then `p:style/a:fillRef` style-matrix
+///   indirection) -- [`BackgroundFill::Solid`] on success, else
+///   [`BackgroundFill::None`] (an unresolvable base, e.g. an unmapped
+///   `schemeClr` slot, degrades to "no opaque color found here", never a
+///   fabricated one).
+/// * `a:gradFill` -> [`resolve_shape_gradient_fill`] (direct-fill stops
+///   only, no style-matrix tier -- DX-REQ-15's own gradient-mean rule
+///   only needs concrete stop colors, not a style-ref indirection this
+///   slice has no other need to resolve) -> [`BackgroundFill::Gradient`]
+///   on success, else `None` (fewer than one resolvable stop).
+/// * `a:blipFill` -> [`BackgroundFill::Image`] (always abstains --
+///   [`crate::verify::run_geometry_detectors`]'s own DX-A2 opacity
+///   classifier takes the identical "picture header not sniffed" stance).
+/// * `a:pattFill` -> [`BackgroundFill::Pattern`] (always abstains).
+/// * `a:grpFill` -> [`BackgroundFill::None`]. A real, named scope gap:
+///   DX-REQ-15's walk order has a *group fill* tier between "shape fill"
+///   and "slide background", which this function does not resolve (it
+///   only ever sees one shape at a time, with no parent-group context
+///   threaded in) -- the same "not yet, honestly absent" narrowing
+///   `crate::theme::collect_fills`'s own `parent_group_fill` doc comment
+///   already takes for the identical tier. A `grpFill` shape's own
+///   background layer therefore falls straight through to the slide
+///   background here, same as `noFill`.
+fn shape_background_fill(
+    shape: &Shape,
+    theme_tree: Option<&RawTree>,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> BackgroundFill {
+    let Some(sp_pr) = shape.sp_pr.as_ref() else {
+        return BackgroundFill::None;
+    };
+    for entry in sp_pr.unknown.entries() {
+        match element_local_name(&entry.bytes) {
+            Some(b"noFill") => return BackgroundFill::None,
+            Some(b"solidFill") => {
+                return resolve_shape_fill_full(
+                    &shape.unknown,
+                    &sp_pr.unknown,
+                    theme_tree,
+                    clr_map,
+                    scheme,
+                    None,
+                )
+                .map_or(BackgroundFill::None, BackgroundFill::Solid);
+            }
+            Some(b"gradFill") => {
+                return resolve_shape_gradient_fill(&sp_pr.unknown, clr_map, scheme)
+                    .map_or(BackgroundFill::None, |g| BackgroundFill::Gradient(g.stops));
+            }
+            Some(b"blipFill") => return BackgroundFill::Image,
+            Some(b"pattFill") => return BackgroundFill::Pattern,
+            Some(b"grpFill") => return BackgroundFill::None,
+            _ => {}
+        }
+    }
+    BackgroundFill::None
+}
+
+/// [`shape_background_fill`] over every shape in `tree` (groups included,
+/// at any depth -- the same walk shape [`collect_shape_facts`] already
+/// uses, minus the group/picture/graphicFrame exclusions that function's
+/// own doc comment explains: a `p:pic`/`p:graphicFrame` never owns a text
+/// run, so it never needs a background-fill entry here, and a `p:grpSp`
+/// node itself paints nothing of its own).
+fn collect_shape_background_fills(
+    tree: &ShapeTree,
+    theme_tree: Option<&RawTree>,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> BTreeMap<ObjectId, BackgroundFill> {
+    fn walk(
+        nodes: &[ShapeNode],
+        theme_tree: Option<&RawTree>,
+        clr_map: &ClrMap,
+        scheme: &ColorScheme,
+        out: &mut BTreeMap<ObjectId, BackgroundFill>,
+    ) {
+        for node in nodes {
+            match node {
+                ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
+                    out.entry(s.id)
+                        .or_insert_with(|| shape_background_fill(s, theme_tree, clr_map, scheme));
+                }
+                ShapeNode::Group(g) => walk(&g.children, theme_tree, clr_map, scheme, out),
+                ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(&tree.shapes, theme_tree, clr_map, scheme, &mut out);
+    out
+}
+
+/// Assemble one [`ContrastRun`] per real, non-empty text run on this
+/// slide -- DX-A3's own real input, built entirely from already-real
+/// resolvers this crate ships (see this module's own top-of-file doc
+/// comment for the full accounting of which resolver supplies which
+/// field).
+///
+/// A run whose text is `""` (an `a:br` line-break run, or a shape with
+/// only an `a:endParaRPr`, which never reaches [`resolve_slide_text_runs`]
+/// at all) is skipped -- there is no rendered glyph for DX-A3 to score.
+/// A run whose owning shape has no entry in `rects` (no `a:xfrm` of its
+/// own -- [`run_geometry_detectors`]'s own doc comment names the identical
+/// boundary for collision/reading-order) is also skipped, for the same
+/// reason: no real, resolved rect to attach the finding to, and DX-INV-2
+/// forbids fabricating one.
+///
+/// `background` is always exactly two layers: this run's own shape's
+/// direct fill ([`shape_background_fill`]), then `slide_bg` (this slide's
+/// own total, always-resolves [`resolve_slide_background`] result) --
+/// DX-REQ-15's walk order with the group-fill tier omitted (see
+/// [`shape_background_fill`]'s own doc comment). `gradient_span` is
+/// `(0, 100_000)` throughout -- the whole-gradient default
+/// [`ContrastRun::gradient_span`]'s own doc comment names as safe absent
+/// finer per-run axis geometry, which this crate does not compute.
+fn collect_contrast_runs(
+    tree: &ShapeTree,
+    rects: &[ResolvedRect],
+    theme_tree: Option<&RawTree>,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+    slide_bg: ResolvedColor,
+) -> Vec<ContrastRun> {
+    let rect_by_id: BTreeMap<ObjectId, ResolvedRect> = rects.iter().map(|r| (r.id, *r)).collect();
+    let shape_fills = collect_shape_background_fills(tree, theme_tree, clr_map, scheme);
+    let bold_by_key: BTreeMap<(ObjectId, u32, u32), bool> =
+        resolve_slide_run_styles(tree, &FontScheme::default())
+            .into_iter()
+            .map(|s| ((s.shape_id, s.paragraph_index, s.run_index), s.bold))
+            .collect();
+
+    resolve_slide_text_runs(tree, clr_map, scheme)
+        .into_iter()
+        .filter(|r| !r.text.is_empty())
+        .filter_map(|r| {
+            let rect = rect_by_id.get(&r.shape_id).copied()?;
+            let bold = bold_by_key
+                .get(&(r.shape_id, r.paragraph_index, r.run_index))
+                .copied()
+                .unwrap_or(false);
+            let shape_fill = shape_fills
+                .get(&r.shape_id)
+                .cloned()
+                .unwrap_or(BackgroundFill::None);
+            Some(ContrastRun {
+                rect,
+                color: r.color,
+                size_centipt: i64::from(r.sz_centipt),
+                bold,
+                background: vec![shape_fill, BackgroundFill::Solid(slide_bg)],
+                gradient_span: (0, 100_000),
+            })
+        })
+        .collect()
+}
+
 /// SPEC-06's own "Rust sketch" `verify()`: open `pptx_bytes`, resolve
 /// geometry for every slide-typed part in presentation order, run every
 /// detector this slice has (today: off-slide, DX-A1's sibling, plus the
@@ -793,6 +1058,55 @@ pub fn verify_package_cancellable(
         let rects = resolve_shape_rects(&lifted.tree);
         diagnostics.extend(detect_off_slide(&rects, slide_cx, slide_cy, slide_number));
         run_geometry_detectors(&lifted.tree, &rects, slide_number, &mut diagnostics);
+
+        // DX-A3's contrast/min-size detector: resolve this slide's own
+        // real layout->master->theme chain (the same rel-graph walk
+        // `crate::render::resolve_slide_scene_with_theme` uses, via this
+        // module's own duplicated `find_rel_target` -- see that function's
+        // own doc comment for why it is a duplicate, not an import), then
+        // hand `detect_contrast` the real `ContrastRun`s
+        // `collect_contrast_runs` assembles from resolvers this crate
+        // already ships. A missing/unresolvable layout or master degrades
+        // `clr_map`/`scheme` to their own empty defaults (still lets direct,
+        // non-schemeClr colors resolve) and `slide_bg` to
+        // `resolve_slide_background`'s own opaque-white total default --
+        // graceful degrade, never a skipped slide, matching every other
+        // best-effort lookup this module and `crate::theme` already take.
+        let layout_name = find_rel_target(package, name, SLIDE_LAYOUT_REL_SUFFIX);
+        let master_name = layout_name
+            .as_deref()
+            .and_then(|ln| find_rel_target(package, ln, SLIDE_MASTER_REL_SUFFIX));
+        let theme_name = master_name
+            .as_deref()
+            .and_then(|mn| find_rel_target(package, mn, THEME_REL_SUFFIX));
+        let layout_raw = layout_name
+            .as_deref()
+            .and_then(|n| package.part(n))
+            .and_then(|p| p.xml(xml_limits).ok());
+        let master_raw = master_name
+            .as_deref()
+            .and_then(|n| package.part(n))
+            .and_then(|p| p.xml(xml_limits).ok());
+        let theme_raw = theme_name
+            .as_deref()
+            .and_then(|n| package.part(n))
+            .and_then(|p| p.xml(xml_limits).ok());
+
+        let master_clr_map = master_raw.and_then(read_clr_map).unwrap_or_default();
+        let clr_map = effective_clr_map(Some(tree), &master_clr_map);
+        let scheme = theme_raw.and_then(read_color_scheme).unwrap_or_default();
+        let slide_bg =
+            resolve_slide_background(tree, layout_raw, master_raw, theme_raw, &clr_map, &scheme);
+
+        let contrast_runs = collect_contrast_runs(
+            &lifted.tree,
+            &rects,
+            theme_raw,
+            &clr_map,
+            &scheme,
+            slide_bg,
+        );
+        diagnostics.extend(detect_contrast(&contrast_runs, slide_number));
     }
 
     let mut report = Report::new(
