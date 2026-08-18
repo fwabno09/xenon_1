@@ -271,6 +271,26 @@ pub struct ResolvedTextRun {
     /// which `ColorValue` variants this module reaches) — resolved **per
     /// run** now, not hoisted from the paragraph's first run.
     pub color: ResolvedColor,
+    /// This run's own resolved `a:rPr/a:highlight` background colour
+    /// ([`xenon_model::tree::RunProps::highlight`]), or `None` when the
+    /// run authors no highlight — the overwhelmingly common case, and
+    /// deliberately **not** collapsed to an opaque white or to the
+    /// slide background, which would paint a real rectangle where the
+    /// deck asks for nothing at all. Resolved through the identical
+    /// [`resolve_run_color_full`] chain as [`Self::color`] (same
+    /// `ColorSpec` shape, so `a:srgbClr`/`a:schemeClr` and their whole
+    /// transform-op chain all work here unchanged), simply against the
+    /// highlight spec rather than the `a:solidFill` one.
+    ///
+    /// **The real fixture bug this closes** (`Test_Examples/pptx/
+    /// poi_highlight-test-case.pptx` slide1, pixel-verified against its
+    /// real PowerPoint 1280x720 export): the deck's whole purpose is
+    /// `a:highlight`, and every one of its highlighted runs -- the green
+    /// `a`/`highl` spans, the yellow `as`/`ase` spans and the navy span
+    /// inside the table cell -- painted with no background at all,
+    /// because `RunProps::highlight` was lifted by `xenon-model` and then
+    /// read by nothing downstream.
+    pub highlight: Option<ResolvedColor>,
     /// This run's own glyphs, shaped independently against
     /// [`CARLITO_REGULAR`] at this run's own [`Self::sz_centipt`]
     /// ([`xenon_layout::shape::ShapedGlyph::to_emu`], SPEC-04 LR-A3 step
@@ -2930,6 +2950,18 @@ fn resolve_paragraph_text_runs(
                 resolve_run_color_full(color_spec, slide_tree, &shape.unknown, clr_map, scheme)
                     .or(placeholder_color)
                     .unwrap_or(DEFAULT_TEXT_COLOR);
+            // `a:highlight` runs the identical resolution chain as the
+            // fill colour just above, but with NO placeholder fallback
+            // and NO terminal default: an unauthored highlight is a real
+            // "paint no background here", not a colour to be defaulted
+            // (see `ResolvedTextRun::highlight`'s own doc comment).
+            let highlight = resolve_run_color_full(
+                run.r_pr.as_ref().and_then(|p| p.highlight.as_ref()),
+                slide_tree,
+                &shape.unknown,
+                clr_map,
+                scheme,
+            );
             // Real, bundled font bytes always parse (proven by
             // `crate::fonts`'s own tests) -- `?` here is REL-REQ-5
             // discipline, not an expected path, the same posture
@@ -2951,6 +2983,7 @@ fn resolve_paragraph_text_runs(
                 text: run.text.clone(),
                 sz_centipt,
                 color,
+                highlight,
                 glyphs_emu,
                 is_line_break: matches!(run.kind, RunKind::LineBreak),
             })
@@ -3733,6 +3766,49 @@ mod tests {
         let runs = resolve_slide_text_runs(&tree, &clr_map, &scheme);
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].shape_id, ObjectId::from_key("a#1"));
+    }
+
+    #[test]
+    /// The real fixture bug (`Test_Examples/pptx/
+    /// poi_highlight-test-case.pptx` slide1): `a:rPr/a:highlight` was
+    /// lifted onto [`xenon_model::tree::RunProps::highlight`] and read by
+    /// nothing downstream, so every highlighted run painted with no
+    /// background at all. Resolution runs the same chain as the run's
+    /// own fill colour, and an unauthored highlight must stay `None` --
+    /// never defaulted to white or to the text colour, either of which
+    /// would paint a real band where the deck asks for none.
+    #[test]
+    fn resolve_slide_text_runs_resolves_a_runs_own_highlight_and_leaves_it_none_when_unauthored() {
+        let (clr_map, scheme) = empty_clr_map_and_scheme();
+        let mut highlighted = r_pr_with_sz_and_color(None, None);
+        highlighted.highlight = Some(ColorSpec {
+            value: ColorValue::Srgb("00FF00".to_string()),
+            at: at(),
+        });
+        let body = text_body(vec![para_with_runs(vec![
+            run_with("plain", None),
+            run_with("lit", Some(highlighted)),
+        ])]);
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body("a#1", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let runs = resolve_slide_text_runs(&tree, &clr_map, &scheme);
+        assert_eq!(runs.len(), 2);
+        assert!(
+            runs[0].highlight.is_none(),
+            "a run authoring no a:highlight must resolve None, not a fabricated band colour"
+        );
+        let lit = runs[1]
+            .highlight
+            .expect("the authored a:highlight must resolve");
+        assert_eq!(
+            (lit.r, lit.g, lit.b, lit.a),
+            (0x00, 0xFF, 0x00, 255),
+            "a:highlight must resolve through the same colour chain as the run's own fill"
+        );
     }
 
     #[test]

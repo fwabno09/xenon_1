@@ -207,6 +207,23 @@ pub struct GlyphRunPaint {
     pub sz_centipt: i32,
     /// The run's own resolved paint color.
     pub color: Rgba8,
+    /// This run's own resolved `a:rPr/a:highlight` background colour
+    /// (`xenon_core::text::ResolvedTextRun::highlight`), or `None` for a
+    /// run that authors no highlight — the common case, which paints
+    /// nothing at all and is byte-identical to this type's
+    /// pre-highlight behavior.
+    ///
+    /// `Some(rgba)` fills one rectangle behind this run's glyphs
+    /// **before** they are painted, so the glyphs land on top of it.
+    /// The rect spans the run's own advance width horizontally and, per
+    /// ECMA's own "highlight the text's line box" semantics, the
+    /// bundled font's own ascent-to-descent band vertically
+    /// ([`crate::glyph::decoration_metrics`]' own `ascent`/`descent`,
+    /// the same metrics source [`Self::underline`]/[`Self::strike`]
+    /// already position their rects from) rather than the glyphs' own
+    /// tight ink box — a highlight behind "case" must be the same
+    /// height as one behind "CASE", which an ink-box rect would not be.
+    pub highlight: Option<Rgba8>,
     /// The paragraph's own resolved `a:rPr@b`
     /// (`xenon_core::text::ResolvedRunStyle::bold`) — triggers **either**
     /// real bold-weight selection **or** a faux-bold fallback, depending on

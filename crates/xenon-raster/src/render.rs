@@ -2620,6 +2620,39 @@ fn paint_glyph_run(
     // re-applying it here would double-count it (see `GlyphRunPaint::
     // line_start_offset_emu`'s own doc comment).
     let run_start_x = start_pen_x.unwrap_or(line_start_x);
+    // `a:rPr/a:highlight`: one filled band behind this run's glyphs,
+    // painted BEFORE the glyph loop so the glyphs land on top of it
+    // rather than under it. The band spans this run's own total advance
+    // horizontally and the font's own ascent-to-descent extent
+    // vertically (`GlyphRunPaint::highlight`'s own doc comment for why
+    // the line box, not the glyphs' tight ink box). The advance is
+    // summed up front here rather than reusing the loop's own `pen_x`,
+    // which is only final after the loop has already painted.
+    if let Some(highlight) = run.highlight {
+        #[allow(clippy::cast_precision_loss)]
+        let advance_px: f32 = run
+            .glyphs
+            .iter()
+            .map(|glyph| emu_to_px_scaled(glyph.x_advance, scale_fx) as f32)
+            .sum();
+        if advance_px > 0.0 {
+            if let Some((ascent, descent)) =
+                crate::glyph::vertical_metrics(resolved_font_bytes, ppem)
+            {
+                if let Some(device_quad) = crate::backend::quad_from_local_rect(
+                    &quad,
+                    &RectPath {
+                        x: run_start_x,
+                        y: glyph_baseline_y - ascent,
+                        w: advance_px,
+                        h: ascent + descent,
+                    },
+                ) {
+                    backend.fill_quad(&device_quad, highlight);
+                }
+            }
+        }
+    }
     let mut pen_x = run_start_x;
     for glyph in &run.glyphs {
         #[allow(clippy::cast_precision_loss)]
@@ -3908,6 +3941,7 @@ mod tests {
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
+            highlight: None,
             bold: false,
             italic: false,
             font_bytes: None,
@@ -4036,6 +4070,7 @@ mod tests {
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
+            highlight: None,
             bold: false,
             italic: false,
             font_bytes: None,
@@ -4153,6 +4188,7 @@ mod tests {
             line_index,
             sz_centipt,
             color: Rgba8::BLACK,
+            highlight: None,
             bold: false,
             italic: false,
             font_bytes: None,
@@ -4242,6 +4278,7 @@ mod tests {
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
+            highlight: None,
             bold: false,
             italic: false,
             font_bytes: None,
@@ -4336,6 +4373,7 @@ mod tests {
             line_index,
             sz_centipt,
             color: Rgba8::BLACK,
+            highlight: None,
             bold: false,
             italic: false,
             font_bytes: None,
@@ -4445,6 +4483,7 @@ mod tests {
             line_index,
             sz_centipt,
             color: Rgba8::BLACK,
+            highlight: None,
             bold: false,
             italic: false,
             font_bytes: None,
@@ -4520,6 +4559,7 @@ mod tests {
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
+            highlight: None,
             bold: false,
             italic: false,
             font_bytes: None,
@@ -4616,6 +4656,7 @@ mod tests {
             line_index,
             sz_centipt,
             color: Rgba8::BLACK,
+            highlight: None,
             bold: false,
             italic: false,
             font_bytes: None,
@@ -4731,6 +4772,7 @@ mod tests {
             line_index: 2,
             sz_centipt: small_sz_centipt,
             color: Rgba8::BLACK,
+            highlight: None,
             bold: false,
             italic: false,
             font_bytes: None,
@@ -4745,6 +4787,7 @@ mod tests {
             line_index: 2,
             sz_centipt: large_sz_centipt,
             color: Rgba8::BLACK,
+            highlight: None,
             bold: false,
             italic: false,
             font_bytes: None,
@@ -4851,6 +4894,7 @@ mod tests {
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
+            highlight: None,
             bold,
             italic: false,
             font_bytes: None,
@@ -4933,6 +4977,7 @@ mod tests {
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
+            highlight: None,
             bold: false,
             italic,
             font_bytes: None,
@@ -5079,6 +5124,7 @@ mod tests {
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
+            highlight: None,
             bold: false,
             italic: false,
             font_bytes,
@@ -5202,6 +5248,7 @@ mod tests {
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
+            highlight: None,
             bold,
             italic,
             // A real override present in both renders -- the property
@@ -5296,6 +5343,7 @@ mod tests {
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
+            highlight: None,
             bold: false,
             italic: false,
             font_bytes: None,
@@ -5340,6 +5388,97 @@ mod tests {
         );
     }
 
+    /// [`GlyphRunPaint::highlight`]'s own whole-pipeline discriminating
+    /// test (`a:rPr/a:highlight`, the real gap `Test_Examples/pptx/
+    /// poi_highlight-test-case.pptx` exposes): a run carrying a highlight
+    /// must paint a real band of exactly that colour behind its glyphs,
+    /// and the identical run with `highlight: None` must paint none of
+    /// it. Counting the highlight colour specifically (not just "more
+    /// ink") is what makes this discriminate the band from the glyphs —
+    /// a green-band regression that painted black, or painted nothing,
+    /// both fail here.
+    #[test]
+    fn glyph_run_highlight_paints_a_band_of_its_own_colour_behind_the_glyphs() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 1_905_000, // 200px
+            slide_h_emu: 1_905_000, // 200px
+            shapes: vec![shape("a#1", (0, 0), (1_905_000, 1_905_000))],
+            notes: vec![],
+        };
+        let (upem, _glyph_count) =
+            crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
+        let sz_centipt = 4000i32; // 40pt
+        let glyph = xenon_layout::shape::ShapedGlyphEmu {
+            glyph_id: 0,
+            x_advance: xenon_layout::shape::advance_to_emu(
+                i64::from(upem),
+                i64::from(sz_centipt),
+                upem,
+            ),
+            y_advance: 0,
+            x_offset: 0,
+            y_offset: 0,
+        };
+        let green = Rgba8 {
+            r: 0,
+            g: 255,
+            b: 0,
+            a: 255,
+        };
+        let run_with = |highlight: Option<Rgba8>| GlyphRunPaint {
+            line_index: 0,
+            sz_centipt,
+            color: Rgba8::BLACK,
+            highlight,
+            bold: false,
+            italic: false,
+            font_bytes: None,
+            underline: TextDecoration::None,
+            strike: TextDecoration::None,
+            baseline_shift_pct1000: 0,
+            line_start_offset_emu: 0,
+            line_top_offset_emu: 0,
+            glyphs: vec![glyph],
+        };
+        let count_green = |png_bytes: &[u8]| -> usize {
+            let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            reader.next_frame(&mut buf).expect("decode frame");
+            buf.chunks_exact(4)
+                .filter(|p| p[0] == 0 && p[1] == 255 && p[2] == 0)
+                .count()
+        };
+        let render_with = |highlight: Option<Rgba8>| {
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
+                &resolved,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                &[(id, run_with(highlight))],
+                font_test_data::AHEM,
+            )
+            .expect("renders")
+        };
+        let without = count_green(&render_with(None));
+        let with = count_green(&render_with(Some(green)));
+        assert_eq!(
+            without, 0,
+            "a run with highlight == None must paint no highlight band at all"
+        );
+        assert!(
+            with > 0,
+            "GlyphRunPaint::highlight must paint a real band in its own \
+             colour behind the run's glyphs, got {with} green pixels"
+        );
+    }
+
     /// [`GlyphRunPaint::strike`]'s own sibling of the underline test above
     /// — same discriminating posture, different resolved field.
     #[test]
@@ -5369,6 +5508,7 @@ mod tests {
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
+            highlight: None,
             bold: false,
             italic: false,
             font_bytes: None,
@@ -5447,6 +5587,7 @@ mod tests {
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
+            highlight: None,
             bold: false,
             italic: false,
             font_bytes: None,
@@ -5572,6 +5713,7 @@ mod tests {
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
+            highlight: None,
             bold: false,
             italic: false,
             font_bytes: None,
@@ -5685,6 +5827,7 @@ mod tests {
             line_index: 1, // away from row 0 so a downward (subscript) shift has room too
             sz_centipt,
             color: Rgba8::BLACK,
+            highlight: None,
             bold: false,
             italic: false,
             font_bytes: None,
@@ -5782,6 +5925,7 @@ mod tests {
             line_index: 1,
             sz_centipt,
             color: Rgba8::BLACK,
+            highlight: None,
             bold: false,
             italic: false,
             font_bytes: None,

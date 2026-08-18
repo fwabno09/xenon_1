@@ -2144,6 +2144,17 @@ fn table_cell_paint_additions(
                                 line_index,
                                 sz_centipt,
                                 color: Rgba8::BLACK,
+                                // A table cell's own run model carries no
+                                // `a:rPr/a:highlight` yet (this path
+                                // resolves neither colour nor bold/italic
+                                // either -- see the flat `Rgba8::BLACK`
+                                // and `false`s alongside), so no band is
+                                // painted for cell text. A real gap, and
+                                // `poi_highlight-test-case.pptx`'s own
+                                // table cell does author one; closing it
+                                // needs cell run properties resolved
+                                // first, not just this field threaded.
+                                highlight: None,
                                 bold: false,
                                 italic: false,
                                 font_bytes: None,
@@ -2272,6 +2283,10 @@ fn diagram_paint_additions(
                             line_index,
                             sz_centipt,
                             color: text_color,
+                            // Diagram (`dgm`) shape text resolves no
+                            // per-run properties here either, same scope
+                            // note as the table-cell path above.
+                            highlight: None,
                             bold: false,
                             italic: false,
                             font_bytes: None,
@@ -3185,6 +3200,12 @@ fn build_glyph_runs(
                 line_index: next_bullet_line_index,
                 sz_centipt: bullet_sz_centipt,
                 color: reference_color,
+                // A bullet glyph is never highlighted: `a:highlight` is a
+                // run property and the bullet is not one of the
+                // paragraph's runs, so PowerPoint leaves the marker
+                // outside the highlighted band even when the paragraph's
+                // own text carries one.
+                highlight: None,
                 bold: false,
                 italic: false,
                 font_bytes: Some(bullet_font_bytes),
@@ -3653,6 +3674,10 @@ fn wrap_single_run_paragraph(
                     line_index: 0, // overwritten by build_glyph_runs
                     sz_centipt: run.sz_centipt,
                     color: resolved_color_to_rgba8(run.color),
+                    // Each wrapped visual line of a highlighted run keeps
+                    // the highlight, so the band follows the text across
+                    // the wrap instead of stopping at the first line.
+                    highlight: run.highlight.map(resolved_color_to_rgba8),
                     bold,
                     italic,
                     font_bytes: Some(font_bytes),
@@ -3887,6 +3912,9 @@ fn wrap_multi_run_paragraph(
                         line_index: 0, // overwritten by build_glyph_runs
                         sz_centipt: run.sz_centipt,
                         color: resolved_color_to_rgba8(run.color),
+                        // Same per-visual-line carry-through as the
+                        // single-run wrap path above.
+                        highlight: run.highlight.map(resolved_color_to_rgba8),
                         bold,
                         italic,
                         font_bytes: Some(font_bytes),
@@ -4099,6 +4127,9 @@ fn text_run_to_glyph_run(
             line_index: run.paragraph_index,
             sz_centipt: run.sz_centipt,
             color: resolved_color_to_rgba8(run.color),
+            // `a:rPr/a:highlight` — `None` stays `None` all the way to
+            // the backend, which paints no band at all for it.
+            highlight: run.highlight.map(resolved_color_to_rgba8),
             bold,
             italic,
             // font-intake-002/003's own real-weight-file wiring: always
@@ -4176,6 +4207,7 @@ mod glyph_run_conversion_tests {
                 b: 30,
                 a: 255,
             },
+            highlight: None,
             glyphs_emu: vec![],
             is_line_break: false,
         }
@@ -4713,6 +4745,7 @@ mod build_glyph_runs_wrapping_tests {
                 b: 30,
                 a: 255,
             },
+            highlight: None,
             glyphs_emu: shape_glyphs_emu(text, sz_centipt, CARLITO_REGULAR),
             is_line_break: false,
         }
@@ -6603,6 +6636,7 @@ mod justify_line_tests {
                     b: 0,
                     a: 255,
                 },
+                highlight: None,
                 bold: false,
                 italic: false,
                 font_bytes: Some(crate::fonts::CARLITO_REGULAR),
