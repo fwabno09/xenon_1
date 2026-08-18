@@ -19,7 +19,7 @@ use xenon_model::package::{Package, PackageError};
 use xenon_model::tree::{AlignKind, AnchorKind, BulletKind, PctOrPts, ShapeNode, ShapeTree};
 use xenon_opc::container::OpcLimits;
 use xenon_raster::backend::{
-    BgFillRect, BgTileInfo, FillToRect as RasterFillToRect, GlyphRunPaint,
+    BgFillRect, BgTileInfo, Duotone, FillToRect as RasterFillToRect, GlyphRunPaint,
     GradientPathKind as RasterGradientPathKind, GradientStop, ImageCrop, LineEndArrows,
     LinearGradient, PathGradient, Rgba8, ShadowPaint, SoftEdgePaint, StrokeStyle,
 };
@@ -41,7 +41,9 @@ use crate::fonts::{
     family_for_typeface, host_face, known_symbol_font_bullet_glyph_substitute, resolve_face,
     FontFamily, CARLITO_REGULAR,
 };
-use crate::image::{resolve_slide_background_image, resolve_slide_images};
+use crate::image::{
+    resolve_slide_background_image, resolve_slide_images, resolve_slide_ole_preview_images,
+};
 use crate::presentation::{
     presentation_raw_tree, slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU,
 };
@@ -568,6 +570,17 @@ pub struct SlideSceneWithFills {
     /// bytes; a shape whose bytes fail to decode as PNG at the raster
     /// layer (e.g. a real JPEG — not yet supported, see the intake note)
     /// simply paints nothing for that shape.
+    ///
+    /// **Also carries [`Self::ole_objects`]' own resolved legacy-VML
+    /// previews, this round** ([`crate::image::
+    /// resolve_slide_ole_preview_images`], merged in right after the
+    /// `p:pic` resolution above) — an `ole_objects` id with a real entry
+    /// here paints that resolved picture exactly like a `p:pic` would
+    /// instead of `xenon_raster::placeholder::ole_object_placeholder`'s
+    /// deterministic grid tile; an `ole_objects` id with no entry here
+    /// (no `vmlDrawing` relationship, no matching `<v:shape>`/
+    /// `<v:imagedata>`, or an unresolvable `o:relid`) still paints that
+    /// placeholder exactly as before this addition.
     pub images: Vec<(ObjectId, Vec<u8>, ImageCrop)>,
     /// Every shape's own resolved every-**run** bold/italic authoring
     /// ([`crate::text::resolve_slide_run_styles`], `a:rPr@b`/`@i`, SPEC-01
@@ -683,6 +696,30 @@ pub struct SlideSceneWithFills {
     /// this rect's own four percentages, leaving the outer margin showing
     /// [`Self::background`]'s own solid fill underneath.
     pub background_fill_rect: BgFillRect,
+    /// [`Self::background_image`]'s own further-resolved *recolor*
+    /// detail — ECMA-376 §20.1.8.23's `a:blip/a:duotone`, already fully
+    /// resolved to its two endpoint sRGB colors
+    /// ([`crate::theme::bg_style_slot_blip_duotone`], all `phClr`
+    /// substitution and every `a:shade`/`a:tint`/`a:hueMod`/`a:satMod`/
+    /// `a:lumMod` transform applied here, in `xenon-core`, so the raster
+    /// layer never resolves a color).
+    ///
+    /// Unlike `background_tile`/`background_fill_rect` (which are *paint-
+    /// mode* details — where the image goes), this changes the image's own
+    /// **pixels**: each source pixel's BT.601 luminance interpolates
+    /// between the two colors, discarding the source's own hues entirely.
+    /// `None` — the overwhelmingly common case — paints the decoded image
+    /// unrecolored, exactly as before. Always `None` when
+    /// [`Self::background_image`] is `None` (no image to recolor), and
+    /// `None` for a direct `p:bgPr/a:blipFill` even if it authors a
+    /// duotone (no `p:bgRef`, so no `phClr` substitution source — see
+    /// [`crate::image::resolve_slide_background_image`]'s own doc comment
+    /// for that disclosed scope).
+    /// [`render_slide_png_with_theme`]/[`render_slide_jpeg_with_theme`]
+    /// pass it through to `xenon_raster::image::apply_duotone`, applied
+    /// once to the decoded buffer before either the stretch or tile paint
+    /// branch runs.
+    pub background_duotone: Option<Duotone>,
     /// The slide's own resolved background **gradient**
     /// ([`crate::theme::resolve_slide_background_gradient`], [`Self::background`]'s
     /// own `a:gradFill` sibling -- a *separate*, independent chain from the
@@ -971,7 +1008,7 @@ pub fn resolve_slide_scene_with_theme(
     // reuses the same already-parsed `tree`/`layout_raw`/`master_raw` and
     // `layout_name`/`master_name` part-name strings the solid-color chain
     // just above already computed, no new part lookup or lift.
-    let (background_image, background_tile, background_fill_rect) =
+    let (background_image, background_tile, background_fill_rect, background_duotone) =
         match resolve_slide_background_image(
             tree,
             part_name,
@@ -982,9 +1019,11 @@ pub fn resolve_slide_scene_with_theme(
             theme_raw,
             theme_name.as_deref(),
             &package,
+            &clr_map,
+            &scheme,
         ) {
-            Some((bytes, tile, fill_rect)) => (Some(bytes), tile, fill_rect),
-            None => (None, None, BgFillRect::ZERO),
+            Some((bytes, tile, fill_rect, duotone)) => (Some(bytes), tile, fill_rect, duotone),
+            None => (None, None, BgFillRect::ZERO, None),
         };
 
     // `background`'s own *gradient*-fill sibling (`p:bg/p:bgPr/a:gradFill`,
@@ -1107,6 +1146,27 @@ pub fn resolve_slide_scene_with_theme(
     );
 
     let mut images = resolve_slide_images(&lifted.tree, &package, part_name);
+
+    // SPEC-17 MEDIA-REQ-3's legacy-VML OLE-preview escape hatch
+    // (`xenon_core::vml`'s own module doc comment has the full mechanism,
+    // `resolve_slide_ole_preview_images`'s own doc comment has the exact
+    // "why merge into `images`" reasoning) -- appended, never replacing
+    // any `p:pic` entry `resolve_slide_images` just resolved: an OLE
+    // frame's own `ObjectId` never collides with a `p:pic`/direct-
+    // blipFill shape's (`slide_ole_object_ids`'s own doc comment: OLE
+    // frame ids are always `GraphicFrame` ids, disjoint from every other
+    // shape kind's), so this can never overwrite or shadow an unrelated
+    // shape's own resolved image. `xenon_raster::render::paint_scene`'s
+    // own `ole_placeholders`-gated lookup is what actually prefers a
+    // resolved entry here over its deterministic grid placeholder -- nothing
+    // upstream of that needs to know an OLE frame's `images` entry is any
+    // different in kind from a `p:pic`'s.
+    images.extend(resolve_slide_ole_preview_images(
+        &lifted.tree,
+        &package,
+        part_name,
+        &xml_limits,
+    ));
 
     // `a:fillOverlay` gradients over blip-filled shapes (the v1
     // image-slot substitution `apply_fill_overlay_gradients`'s own doc
@@ -1288,6 +1348,7 @@ pub fn resolve_slide_scene_with_theme(
         background_image,
         background_tile,
         background_fill_rect,
+        background_duotone,
         background_gradient,
         shadows,
         soft_edges,
@@ -1784,6 +1845,7 @@ pub(crate) fn render_slide_png_with_theme_traced(
         inputs.background_image.as_deref(),
         inputs.background_tile.as_ref(),
         Some(&inputs.background_fill_rect),
+        inputs.background_duotone.as_ref(),
         &inputs.line_ends,
         &inputs.shadows,
         &inputs.soft_edges,
@@ -1862,6 +1924,7 @@ pub(crate) fn render_slide_jpeg_with_theme_traced(
         inputs.background_image.as_deref(),
         inputs.background_tile.as_ref(),
         Some(&inputs.background_fill_rect),
+        inputs.background_duotone.as_ref(),
         &inputs.line_ends,
         &inputs.shadows,
         &inputs.soft_edges,
@@ -1924,6 +1987,10 @@ struct SlideRenderInputs {
     /// always a concrete [`BgFillRect`] value (see that field's own doc
     /// comment for why it is never itself wrapped in `Option`).
     background_fill_rect: BgFillRect,
+    /// [`SlideSceneWithFills::background_duotone`], carried straight
+    /// through unchanged -- the `a:blip/a:duotone` recolor applied to
+    /// `background_image`'s own decoded pixels at paint time.
+    background_duotone: Option<Duotone>,
     /// [`SlideSceneWithFills::background_gradient`], carried straight
     /// through unchanged — already densified/converted to [`Rgba8`] at
     /// that struct's own construction, same posture as `gradients`/
@@ -2005,6 +2072,7 @@ fn resolve_slide_render_inputs(
         background_image,
         background_tile,
         background_fill_rect,
+        background_duotone,
         background_gradient,
         shadows,
         soft_edges,
@@ -2159,6 +2227,7 @@ fn resolve_slide_render_inputs(
         background_image,
         background_tile,
         background_fill_rect,
+        background_duotone,
         background_gradient,
         shadows,
         soft_edges,
@@ -2401,6 +2470,12 @@ fn table_cell_paint_additions(
                                 line_start_offset_emu: DEFAULT_INSET_L_EMU,
                                 line_top_offset_emu,
                                 glyphs,
+                                // Synthetic table-cell text -- no `a:rPr`
+                                // of its own to author a shadow with, the
+                                // same "no rich formatting" posture this
+                                // whole construction already takes for
+                                // bold/italic/underline/strike.
+                                shadow: None,
                             },
                         ));
                     }
@@ -2531,6 +2606,11 @@ fn diagram_paint_additions(
                             line_start_offset_emu: DEFAULT_INSET_L_EMU,
                             line_top_offset_emu,
                             glyphs,
+                            // Synthetic SmartArt dsp text -- same "no
+                            // a:rPr to author a shadow with" posture as
+                            // table_cell_paint_additions's own identical
+                            // construction just above.
+                            shadow: None,
                         },
                     ));
                 }
@@ -2552,6 +2632,27 @@ fn resolved_color_to_rgba8(rgb: ResolvedColor) -> Rgba8 {
         g: rgb.g,
         b: rgb.b,
         a: rgb.a,
+    }
+}
+
+/// [`xenon_core::theme::ResolvedOuterShadow`] (this crate's own resolved
+/// run-shadow type, resolved against a real theme/color-scheme) ->
+/// [`ShadowPaint`] (the raster backend's own backend-agnostic paint
+/// parameter type) — the identical field-by-field mapping this module's
+/// own shape-level shadow conversion already performs in [`resolve_slide_
+/// render_inputs`] (`color` through [`resolved_color_to_rgba8`];
+/// `dx_emu`/`dy_emu`/`blur_emu` carried through untouched, still EMU so
+/// the render scale applies at paint time, [`ShadowPaint`]'s own doc
+/// comment). Named (like [`resolved_color_to_rgba8`] itself) so every one
+/// of [`text_run_to_glyph_run`]/[`wrap_single_run_paragraph`]/
+/// [`wrap_multi_run_paragraph`]'s own `run.shadow.map(...)` call sites
+/// share one conversion, not three independent copies.
+fn resolved_shadow_to_paint(shadow: ResolvedOuterShadow) -> ShadowPaint {
+    ShadowPaint {
+        color: resolved_color_to_rgba8(shadow.color),
+        dx_emu: shadow.dx_emu,
+        dy_emu: shadow.dy_emu,
+        blur_emu: shadow.blur_emu,
     }
 }
 
@@ -3435,6 +3536,13 @@ fn build_glyph_runs(
                 line_start_offset_emu: bullet_line_start_offset_emu,
                 line_top_offset_emu: bullet_top_offset_emu,
                 glyphs,
+                // The bullet MARK itself, not the paragraph's own text
+                // run -- ECMA has no `a:rPr/a:effectLst` authoring site on
+                // a bullet, so there is no shadow to resolve here, the
+                // same narrower scope this construction already has for
+                // every other per-run rich-text property (it hardcodes
+                // `bold`/`italic`/underline/strike too).
+                shadow: None,
             },
         ));
     }
@@ -3904,6 +4012,7 @@ fn wrap_single_run_paragraph(
                     line_start_offset_emu: 0,
                     line_top_offset_emu: 0,
                     glyphs: glyphs_emu,
+                    shadow: run.shadow.map(resolved_shadow_to_paint),
                 },
             ));
         }
@@ -4110,6 +4219,7 @@ fn wrap_multi_run_paragraph(
                         line_start_offset_emu: 0,
                         line_top_offset_emu: 0,
                         glyphs: glyphs_emu,
+                        shadow: run.shadow.map(resolved_shadow_to_paint),
                     },
                 ));
             }
@@ -4195,7 +4305,7 @@ fn measure_paragraph_tokens(
 /// one token.
 fn measure_substring_emu(s: &str, sz_centipt: i32, font_bytes: &[u8], upem: u16) -> i64 {
     xenon_layout::shape::RustybuzzShaper
-        .shape(font_bytes, s)
+        .shape(font_bytes, &xenon_layout::shape::shapeable_text(s))
         .map(|shaped| {
             shaped
                 .glyphs
@@ -4323,6 +4433,7 @@ fn text_run_to_glyph_run(
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
             glyphs: glyphs_emu,
+            shadow: run.shadow.map(resolved_shadow_to_paint),
         },
     )
 }
@@ -4351,7 +4462,8 @@ fn reshape_glyphs(
     font_bytes: &[u8],
 ) -> Option<Vec<xenon_layout::shape::ShapedGlyphEmu>> {
     let (upem, _glyph_count) = xenon_raster::glyph::font_summary(font_bytes)?;
-    let shaped = xenon_layout::shape::RustybuzzShaper.shape(font_bytes, text)?;
+    let shaped = xenon_layout::shape::RustybuzzShaper
+        .shape(font_bytes, &xenon_layout::shape::shapeable_text(text))?;
     Some(
         shaped
             .glyphs
@@ -4384,6 +4496,7 @@ mod glyph_run_conversion_tests {
                 a: 255,
             },
             glyphs_emu: vec![],
+            shadow: None,
         }
     }
 
@@ -4920,6 +5033,7 @@ mod build_glyph_runs_wrapping_tests {
                 a: 255,
             },
             glyphs_emu: shape_glyphs_emu(text, sz_centipt, CARLITO_REGULAR),
+            shadow: None,
         }
     }
 
@@ -6698,6 +6812,7 @@ mod justify_line_tests {
                 line_start_offset_emu: 0,
                 line_top_offset_emu: 0,
                 glyphs,
+                shadow: None,
             },
         )
     }

@@ -4,7 +4,9 @@
 //!
 //! **Scope of this module**: the *math* only (LR-A2's nine documented
 //! transform ops: `alpha`/`alphaMod`/`alphaOff`, `tint`/`shade`,
-//! `lumMod`/`lumOff`, `satMod`, `hueMod`). Resolving *which* base color a
+//! `lumMod`/`lumOff`, `satMod`, `hueMod`, plus `a:gamma`/`a:invGamma` --
+//! see the `shade` note below for why those two are implemented even
+//! though B.7 does not enumerate them). Resolving *which* base color a
 //! `schemeClr`/`sysClr`/`prstClr` reference names (theme lookup, `clrMap`
 //! indirection, `lastClr`/preset tables) is a different concern this
 //! module does not own; callers resolve the base color to a plain
@@ -19,83 +21,71 @@
 //! the spec itself ("known divergence area[s] Office's exact behavior
 //! isn't fully pinned yet").
 //!
-//! **`shade` is gamma-space, not linear-light (real-corpus finding,
-//! overriding the spec's own `\spike`-tagged text) -- but `tint` stays
-//! linear-light (a second, separate real-corpus finding that the two ops
-//! do *not* share one space despite B.7 documenting them adjacently):**
-//! B.7's normative text states both `tint` and `shade` are computed in
-//! *linear* sRGB (decode via [`linearize_fx`], blend, re-encode via
-//! [`delinearize_fx`]), and this module originally implemented exactly
-//! that literal reading for both. Two independent pixel-level fidelity
-//! investigations against real rendered corpus fixtures now pull in
-//! opposite directions for the two ops:
-//! - **`shade`**: `Test_Examples/pptx/poi_45541_Footer.pptx` and its
-//!   sibling exports `poi_45541_Header.pptx`/`poi_45545_Comment.pptx`
-//!   share a slideMaster1 that paints its background and three decorative
-//!   rectangles with `a:shade` at four different percentages (no other op
-//!   in the chain). 18 sampled background rows fit a direct-**gamma**-
-//!   space multiply (`c_out = c_in * shade_val`, no linearization at all)
-//!   with RMS error 6.6/255 against real PowerPoint's actual output,
-//!   versus 18.0/255 for the linear-light reading -- while Xenon's own
-//!   (then-linear-light) pixels fit the linear-light model at RMS 1.6/255
-//!   versus 19.6/255 for the gamma model, confirming the linear-light
-//!   code path really was being exercised and really did diverge from
-//!   real PowerPoint, not that the sampling was noisy. A second,
-//!   independently-parameterized shape (master "Rectangle 5", `shade`
-//!   15.294% instead of 46.275%, a horizontal bar rather than the
-//!   vertical background gradient) re-confirmed the same conclusion near
-//!   pixel-exactly: gamma-model prediction `(0,16,31)` vs. measured
-//!   real-PowerPoint pixel `(0,18,34)`; linear-light-model prediction
-//!   `(0,39,86)` vs. measured (pre-fix) Xenon pixel `(0,40,88)`. A
-//!   broader post-fix sweep (123 further corpus fixtures, real-PowerPoint
-//!   COM-exported references, channel-sum>30 diff) additionally found
-//!   several *other*, previously-unexamined fixtures whose own isolated
-//!   `shade` usage improved sharply under the same gamma-space change
-//!   (e.g. `lo_sd_n821567.pptx` 46.4%->2.6% mismatch,
-//!   `lo_oox_Scene3d_cropped_image.pptx` 92.6%->30.2%), corroborating the
-//!   fixture-specific finding as a general one for isolated `shade`.
-//! - **`tint`**: that same broader sweep also surfaced a regression --
-//!   `poi_table-with-different-font-colors.pptx`'s `ppt/tableStyles.xml`
-//!   fills its table's banded rows with plain `schemeClr accent1` +
-//!   `tint` `20000`/`40000` (no other op in the chain, the `tint`
-//!   mirror-image of the `shade`-alone case above). Both banded rows'
-//!   colors match real PowerPoint's actual rendered pixels **exactly**
-//!   under the *linear-light* reading (bit-exact against the real
-//!   PowerPoint COM-exported reference: `(204,210,216)` and
-//!   `(231,234,237)`) and are measurably wrong under the gamma-space
-//!   reading (off by 10-43 per channel). This directly falsifies applying
-//!   the `shade` finding to `tint` "for architectural consistency" (an
-//!   earlier revision of this module did exactly that, briefly, before
-//!   this fixture was found) -- the two ops are documented adjacently in
-//!   B.7 but are not required to share one color space, and real
-//!   PowerPoint's own behavior, checked directly per op, is the
-//!   tiebreaker over an a-priori symmetry assumption.
+//! **`shade` and `tint` are BOTH linear-light, exactly as B.7's normative
+//! text states -- and the `a:gamma`/`a:invGamma` wrapper is what made
+//! `shade` *look* gamma-space (real-corpus finding, superseding an earlier
+//! revision of this module that made `shade` itself gamma-space):** B.7
+//! states both ops are computed in *linear* sRGB (decode via
+//! [`linearize_fx`], blend, re-encode via [`delinearize_fx`]). A previous
+//! investigation against `Test_Examples/pptx/poi_45541_Footer.pptx` (and
+//! its siblings `poi_45541_Header.pptx`/`poi_45545_Comment.pptx`) measured
+//! real PowerPoint's shaded stops fitting a direct gamma-space multiply
+//! `c_out = c_in * v` and concluded `shade` itself was gamma-space. **That
+//! measurement was correct; the attribution was not.** Every shaded color
+//! in that fixture family's shared slideMaster1 is authored as the legacy
+//! triple `<a:schemeClr val="bg1"><a:gamma/><a:shade val="46275"/>
+//! <a:invGamma/></a:schemeClr>` -- the idiom PowerPoint's own
+//! binary-`.ppt` -> `.pptx` converter emits to reproduce PowerPoint
+//! 97-2003's gamma-space shading -- and this module previously *skipped*
+//! `a:gamma`/`a:invGamma` entirely. With `Shade` linear-light and the two
+//! wrapper ops implemented, that triple collapses algebraically to exactly
+//! the measured multiply: `L(D(L(D(c))*v)) = L(D(c*v)) = c*v`. So that
+//! fixture never discriminated between the two hypotheses -- "bare `shade`
+//! is gamma-space" and "`shade` is linear-light, wrapped in
+//! `gamma`/`invGamma`" predict *identical* pixels there (verified:
+//! `xenon render` of `poi_45541_Footer.pptx` slide 1 is **byte-identical**
+//! under both readings).
 //!
-//! Per this project's established precedent of following verified
-//! real-render evidence over an unreconciled spec passage (same posture
-//! as the `round_emu`/`chExt` deviations and this module's own
-//! spec-vector-table flag just below), `shade` now blends directly on the
-//! gamma-encoded Q16.16 fraction this function already holds -- the same
-//! space `alpha`/`alphaMod`/`alphaOff` operate in -- while `tint` keeps
-//! its original [`linearize_fx`]/[`delinearize_fx`] round-trip (both
-//! remain in use for [`lerp_srgb8_linear_light`]'s gradient-stop
-//! interpolation too, a separate, not-yet-independently-verified
-//! question -- see that function's own doc comment).
+//! What *does* discriminate is a **bare** `a:shade`, no wrapper, over a
+//! large flat area. `Test_Examples/pptx/python-pptx_test_slides.pptx`
+//! slide 1's "Box 1"/"Box 2" take `<a:fillRef idx="3">`, i.e. the stock
+//! Office theme `a:fillStyleLst`'s third `a:gradFill`, whose stops are
+//! plain `<a:shade val="51000"/><a:satMod val="130000"/>` on `accent1`
+//! (`4F81BD`). Sampled against a real PowerPoint 16.0 COM export:
 //!
-//! **Known further gap, deliberately not chased here:** the broader sweep
-//! above also found a handful of fixtures (e.g.
-//! `poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx`,
-//! `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx`) that regress
-//! under the `shade` fix specifically where a *theme-default* gradient
-//! chains `shade`/`tint` **into a subsequent `satMod`** on the same base
-//! color (`<a:shade val="20000"/><a:satMod val="176000"/>`, the stock
-//! Office-theme `fillStyleLst` boilerplate) -- a different, chained case
-//! neither corpus investigation above isolated or verified (both only
-//! exercised `shade`/`tint` alone in the op chain). Whether real
-//! PowerPoint's `satMod` itself expects its *input* in gamma or linear
-//! space when it follows a `shade`/`tint` op is an open, unverified
-//! question this module does not resolve; flagged for a follow-up
-//! corpus investigation rather than guessed at here.
+//! | stop | linear-light pred | gamma-space pred | real PowerPoint |
+//! |---|---|---|---|
+//! | `pos=0` (shade 51%, satMod 130%) | `(43.8, 92.9, 151.8)` | `(31.9, 65.0, 104.8)` | `(44.4, 94.0, 154.0)` |
+//! | `pos=100000` (shade 94%, satMod 135%) | `(57.9, 123.7, 202.6)` | `(56.2, 119.6, 195.8)` | `(58.6, 124.0, 202.4)` |
+//!
+//! Linear-light matches; the gamma-space reading is off by ~50/255 on blue
+//! at the dark stop. Whole-slide mismatch (max-channel-diff > 20) moves
+//! 2.832% -> 1.869% on that fixture, and across the 29 corpus fixtures
+//! with real-PowerPoint references on hand: **3 improved, 0 regressed, 26
+//! unchanged** (mean 10.351% -> 10.303%), with `poi_45541_Footer.pptx`
+//! held byte-identical at 14.229%.
+//!
+//! `tint` was never changed by any of this:
+//! `poi_table-with-different-font-colors.pptx`'s `ppt/tableStyles.xml`
+//! band fills (plain `schemeClr accent1` + `tint` 20000/40000, no wrapper)
+//! match real PowerPoint bit-exactly under linear-light -- consistent
+//! with, rather than an exception to, the single rule above.
+//!
+//! Net: this module follows B.7's literal text for both ops, and the
+//! real-corpus evidence is what *confirms* it rather than what overrides
+//! it. [`linearize_fx`]/[`delinearize_fx`] are in `tint`'s, `shade`'s,
+//! `Gamma`/`InvGamma`'s and [`lerp_srgb8_linear_light`]'s paths (the last
+//! being gradient-stop interpolation, a separate, still
+//! not-independently-verified question -- see that function's own doc).
+//!
+//! **Known further gap, deliberately not chased here:** whether real
+//! PowerPoint's `satMod` expects its *input* in gamma or linear space when
+//! it follows a `shade`/`tint` op on the same base color (the stock
+//! `<a:shade val="20000"/><a:satMod val="176000"/>` theme boilerplate) is
+//! still not independently isolated. The "Box 1"/"Box 2" measurement above
+//! exercises exactly that chain and fits well under the current gamma-HSL
+//! `satMod`, but that is one fixture, not an isolation of `satMod` itself;
+//! flagged for its own corpus investigation rather than guessed at here.
 //!
 //! **All arithmetic is integer/fixed-point** (ARCH-REQ-18/B.2 discipline,
 //! same as geometry): one `Q16.16` fraction type (`FX_ONE = 65536` is
@@ -380,12 +370,29 @@ pub enum ColorTransformOp {
     /// (`\spike`, B.7 -- corpus-verified as the correct space for this
     /// specific op; see the module docs' `tint`/`shade` note).
     Tint(i64),
-    /// `a:shade@val` -- blend toward black, computed in gamma-encoded sRGB
-    /// (real-corpus finding overriding B.7's literal `\spike`-tagged
-    /// linear-sRGB text -- see the module docs' `tint`/`shade` note; note
-    /// `Tint`, just above, stays linear -- the two ops do not share one
-    /// space).
+    /// `a:shade@val` -- blend toward black, computed in linear sRGB
+    /// (`\spike`, B.7's literal text -- corpus-verified per-pixel against
+    /// real PowerPoint on a *bare* `a:shade`; see the module docs'
+    /// `tint`/`shade` note, and [`ColorTransformOp::Gamma`] for why a
+    /// `a:gamma`-wrapped `a:shade` looks like a gamma-space multiply).
     Shade(i64),
+    /// `a:gamma` (ECMA-376 20.1.2.3.14) -- "the sRGB gamma shift of the
+    /// input color": re-encodes the running value as if it were linear,
+    /// i.e. [`delinearize_fx`]. Carries no `val`.
+    ///
+    /// Almost always seen as the legacy `<a:gamma/><a:shade val="N"/>
+    /// <a:invGamma/>` triple that PowerPoint's own binary-`.ppt`->`.pptx`
+    /// converter emits to reproduce PowerPoint 97-2003's gamma-space
+    /// shading. Because `Shade` is linear-light, that triple algebraically
+    /// collapses to a plain gamma-space multiply:
+    /// `L(D(L(D(c))*v)) = L(D(c*v)) = c*v`. Implementing these two ops is
+    /// what lets `Shade` stay linear-light (correct for bare `a:shade`)
+    /// *without* regressing the legacy converted fixtures.
+    Gamma,
+    /// `a:invGamma` (ECMA-376 20.1.2.3.20) -- the inverse sRGB gamma
+    /// shift, i.e. [`linearize_fx`]. Carries no `val`. See
+    /// [`ColorTransformOp::Gamma`].
+    InvGamma,
     /// `a:lumMod@val` -- multiply HSL lightness over gamma RGB (`\spike`).
     LumMod(i64),
     /// `a:lumOff@val` -- add to HSL lightness over gamma RGB (`\spike`,
@@ -483,11 +490,27 @@ pub fn apply_color_transforms(base: (u8, u8, u8), ops: &[ColorTransformOp]) -> R
                 // `alpha`/`alphaMod`/`alphaOff` above already operate in.
                 // (`Tint`, just above, stays linear-light -- see its own
                 // comment for the separate corpus evidence on that op.)
-                let apply =
-                    |c: i64| -> i64 { clamp_fx(round_emu(i128::from(c) * i128::from(v), 100_000)) };
+                let apply = |c: i64| -> i64 {
+                    let lin = linearize_fx(c);
+                    let blended = round_emu(i128::from(lin) * i128::from(v), 100_000);
+                    clamp_fx(delinearize_fx(clamp_fx(blended)))
+                };
                 r = apply(r);
                 g = apply(g);
                 b = apply(b);
+            }
+            ColorTransformOp::Gamma => {
+                // ECMA-376 20.1.2.3.14 "sRGB gamma shift": re-encode the
+                // running value as if it were linear-light.
+                r = clamp_fx(delinearize_fx(clamp_fx(r)));
+                g = clamp_fx(delinearize_fx(clamp_fx(g)));
+                b = clamp_fx(delinearize_fx(clamp_fx(b)));
+            }
+            ColorTransformOp::InvGamma => {
+                // ECMA-376 20.1.2.3.20, the exact inverse of `Gamma`.
+                r = clamp_fx(linearize_fx(clamp_fx(r)));
+                g = clamp_fx(linearize_fx(clamp_fx(g)));
+                b = clamp_fx(linearize_fx(clamp_fx(b)));
             }
             ColorTransformOp::LumMod(v) => {
                 let (h, s, l) = rgb_to_hsl(r, g, b);
@@ -564,7 +587,9 @@ pub struct ResolvedGradientStop {
 /// -- the caller's job; spec05.tex's own gradient-rendering step 1:
 /// "stops sorted by pos (ties: document order)"), two-or-more-stop
 /// authored gradient into `steps + 1` evenly spaced samples covering the
-/// full `[0, 100000]` `pos` range, each sample's color computed via
+/// full `[0, 100000]` `pos` range (plus one spliced-in coincident pair
+/// per authored hard step -- see the dedicated paragraph below), each
+/// sample's color computed via
 /// [`lerp_srgb8_linear_light`] between its bracketing pair of authored
 /// stops (a position at or beyond an end stop clamps to that stop's own
 /// color -- `ST_Percentage` gradient stops are not required to span the
@@ -586,6 +611,18 @@ pub struct ResolvedGradientStop {
 /// density" precedent [`LINEARIZE_LUT`]'s own 256-entry table already
 /// established for this workspace, applied one level up.
 ///
+/// **Hard steps (coincident `pos`) survive the resampling.** Uniform
+/// point sampling on its own cannot represent a discontinuity: two stops
+/// sharing one `pos` (see [`hard_steps`]) would land between two adjacent
+/// LUT samples and get smeared by the backend's own stop-to-stop
+/// interpolation into a `100000 / steps`-wide ramp -- a visible band
+/// where the author asked for a clean edge. So every such run is spliced
+/// into the output verbatim as its own coincident pair
+/// ([`push_hard_step`]), and the uniform sample that would have landed on
+/// it is dropped as redundant. A gradient with no coincident positions
+/// takes the plain uniform ladder unchanged, exactly as this function has
+/// always emitted it.
+///
 /// # Panics
 /// If `stops` has fewer than two entries, or `steps` is zero -- both are
 /// caller invariants (every real call site builds this from an
@@ -597,12 +634,109 @@ pub fn densify_gradient_stops(
 ) -> Vec<ResolvedGradientStop> {
     assert!(stops.len() >= 2, "a gradient needs at least two stops");
     assert!(steps >= 1, "at least one step is required");
-    (0..=steps)
-        .map(|i| {
-            let pos = round_emu(100_000i128 * i128::from(i), i128::from(steps)) as u32;
-            sample_gradient_at(stops, pos)
-        })
-        .collect()
+    let runs = hard_steps(stops);
+    let mut out = Vec::with_capacity(
+        usize::try_from(steps)
+            .unwrap_or(0)
+            .saturating_add(1)
+            .saturating_add(runs.len().saturating_mul(2)),
+    );
+    let mut next_run = 0usize;
+    for i in 0..=steps {
+        let pos = round_emu(100_000i128 * i128::from(i), i128::from(steps)) as u32;
+        // Every hard step at or before this sample's own position is
+        // emitted first, keeping `out` non-decreasing in `pos`.
+        let mut sample_is_redundant = false;
+        while let Some(&run) = runs.get(next_run) {
+            if run.0 > pos {
+                break;
+            }
+            sample_is_redundant |= run.0 == pos;
+            push_hard_step(&mut out, run);
+            next_run += 1;
+        }
+        if !sample_is_redundant {
+            out.push(sample_gradient_at(stops, pos));
+        }
+    }
+    // Hard steps authored beyond `100000` (non-conformant, but real files
+    // do it) never match a sample position; flush them rather than drop
+    // them silently.
+    while let Some(&run) = runs.get(next_run) {
+        push_hard_step(&mut out, run);
+        next_run += 1;
+    }
+    out
+}
+
+/// Every **hard step** in an authored stop list: a run of two or more
+/// stops sharing one `pos`. ECMA-376's `a:gsLst` places no distinctness
+/// requirement on `a:gs@pos`, and real decks use coincident stops
+/// deliberately to author a *discontinuity* rather than a blend --
+/// everything strictly before `pos` takes the run's **first** stop's
+/// color, everything at and after it the run's **last** stop's (any stop
+/// between those two occupies zero width and is therefore invisible,
+/// which is why a 3+-stop run collapses to just its outer pair).
+///
+/// Returned as `(pos, before_color, at_and_after_color)` per run, in the
+/// order the runs occur. Document order is what decides which color wins
+/// on each side, so the caller's sort must be **stable** (every call site
+/// uses `sort_by_key`, which is): an unstable sort could swap the two
+/// sides of a step and make output non-deterministic, breaking LR-INV-2's
+/// byte-identical-PNG guarantee.
+///
+/// Only *adjacent* equal positions group, so an unsorted list (illegal
+/// per this module's own caller contract, but never a reason to abort)
+/// yields a merely-incomplete answer rather than a panic -- REL-REQ-5.
+fn hard_steps(stops: &[ResolvedGradientStop]) -> Vec<(u32, ResolvedColor, ResolvedColor)> {
+    let mut runs = Vec::new();
+    let mut i = 0usize;
+    while let Some(&start) = stops.get(i) {
+        let mut last = i;
+        while stops.get(last + 1).is_some_and(|s| s.pos == start.pos) {
+            last += 1;
+        }
+        if let Some(&end) = stops.get(last).filter(|_| last > i) {
+            runs.push((start.pos, start.color, end.color));
+        }
+        i = last + 1;
+    }
+    runs
+}
+
+/// Emit one [`hard_steps`] run as the coincident LUT pair that reproduces
+/// its discontinuity, **clipped to the `[0, 100000]` gradient domain**: a
+/// step at `0` has no "before" side of positive width, and a step at
+/// `100000` no "at and after" side, so each boundary case collapses to
+/// the single one-sided limit that the shape can actually show.
+///
+/// Emitting the collapsed side anyway would be a real rendering error,
+/// not merely a redundant stop, because the backend pads with the
+/// *outermost* stop's own color for every sample outside the domain --
+/// and for an `a:path` radial fill that outside-the-domain region is a
+/// large visible area (every pixel farther from the focus than the last
+/// ring), not a hairline. Both boundary cases are pinned against real
+/// PowerPoint's own rendering of
+/// `Test_Examples/pptx/poi_minimal-gradient-fill-issue.pptx`, whose
+/// `pos="0"`-twice shapes render as a flat sheet of the *second* stop's
+/// color and whose `pos="100000"`-twice shapes as a flat sheet of the
+/// *first* stop's, with no trace of the other anywhere in either.
+fn push_hard_step(
+    out: &mut Vec<ResolvedGradientStop>,
+    (pos, before, at_and_after): (u32, ResolvedColor, ResolvedColor),
+) {
+    if pos > 0 {
+        out.push(ResolvedGradientStop {
+            pos: pos.min(100_000),
+            color: before,
+        });
+    }
+    if pos < 100_000 {
+        out.push(ResolvedGradientStop {
+            pos,
+            color: at_and_after,
+        });
+    }
 }
 
 fn sample_gradient_at(stops: &[ResolvedGradientStop], pos: u32) -> ResolvedGradientStop {
@@ -832,21 +966,97 @@ mod tests {
 
     #[test]
     fn vector_srgb_808080_shade_50000_diverges_from_spec_table() {
-        // spec04's table says 5A5A5A for this row. Under the gamma-space
-        // reading this module now implements for shade specifically (the
-        // module docs' `tint`/`shade` note), this row computes 404040 (the
-        // direct multiply 0x80 * 50%); under this module's prior linear-
-        // space reading it computed 5C5C5C. Neither value, nor any other
-        // tested formula (plain gamma multiply at other roundings,
-        // gamma-2.2 power law), has ever reproduced the spec table's
-        // 5A5A5A for this one row. This module trusts the real-corpus
-        // pixel evidence (RMS 6.6/255 for the gamma-space model vs.
-        // 18.0/255 for linear-light, against actual real-PowerPoint
-        // output -- see the module docs' note) over this one already-
-        // unreproducible spec-table row; see the module docs' discrepancy
-        // note (flag (j)).
+        // spec04's table says 5A5A5A for this row. Under B.7's literal
+        // linear-light reading -- which this module implements, and which
+        // real PowerPoint's own pixels confirm for a *bare* `a:shade`
+        // (see the module docs' `tint`/`shade` note) -- this row computes
+        // 5C5C5C, two levels off the table. Under the gamma-space reading
+        // this module briefly carried it computed 404040 (the direct
+        // multiply 0x80 * 50%), which is further from the table's value,
+        // not closer. No tested formula (linear-light, plain gamma
+        // multiply at various roundings, gamma-2.2 power law) has ever
+        // reproduced 5A5A5A exactly for this one row, so it stays flagged
+        // as an unreconciled spec-table discrepancy; see the module docs'
+        // discrepancy note (flag (j)).
         let c = apply_color_transforms((0x80, 0x80, 0x80), &[ColorTransformOp::Shade(50_000)]);
-        assert_eq!(hex(c), "404040");
+        assert_eq!(hex(c), "5C5C5C");
+    }
+
+    // --------------------------------------- a:gamma / a:invGamma
+    //
+    // Real-corpus vectors from `Test_Examples/pptx/poi_45541_Footer.pptx`,
+    // whose slideMaster1 authors every shaded stop as the legacy triple
+    // `<a:gamma/><a:shade val="N"/><a:invGamma/>` that PowerPoint's own
+    // binary-.ppt -> .pptx converter emits.
+
+    #[test]
+    fn gamma_and_inv_gamma_round_trip_to_the_input_color() {
+        // They are exact inverses, so the pair with nothing between them
+        // must be a no-op (up to the LUT's own 8-bit re-quantization).
+        for base in [(0x00, 0x66, 0xCC), (0x4F, 0x81, 0xBD), (0xFF, 0xFF, 0xFF)] {
+            let c = apply_color_transforms(
+                base,
+                &[ColorTransformOp::Gamma, ColorTransformOp::InvGamma],
+            );
+            assert!(
+                i32::from(c.r).abs_diff(i32::from(base.0)) <= 1
+                    && i32::from(c.g).abs_diff(i32::from(base.1)) <= 1
+                    && i32::from(c.b).abs_diff(i32::from(base.2)) <= 1,
+                "gamma+invGamma must round-trip {base:?}, got {:?}",
+                (c.r, c.g, c.b)
+            );
+        }
+    }
+
+    #[test]
+    fn gamma_wrapped_shade_collapses_to_a_gamma_space_multiply() {
+        // `L(D(L(D(c))*v)) = L(D(c*v)) = c*v`: the wrapper turns the
+        // linear-light `Shade` into a direct multiply on the gamma-encoded
+        // byte. This is master "Rectangle 5"'s own chain (bg1 -> clrMap
+        // bg1=dk2 -> 0066CC, shade 15294); real PowerPoint's own COM
+        // export measures (0, 16.2, 31.4) at that shape's shaded end,
+        // against this predicted (0, 16, 31).
+        let c = apply_color_transforms(
+            (0x00, 0x66, 0xCC),
+            &[
+                ColorTransformOp::Gamma,
+                ColorTransformOp::Shade(15_294),
+                ColorTransformOp::InvGamma,
+            ],
+        );
+        assert_eq!((c.r, c.g, c.b), (0x00, 16, 31));
+
+        // ...and the same master's background-gradient stop, val=46275.
+        let c = apply_color_transforms(
+            (0x00, 0x66, 0xCC),
+            &[
+                ColorTransformOp::Gamma,
+                ColorTransformOp::Shade(46_275),
+                ColorTransformOp::InvGamma,
+            ],
+        );
+        assert_eq!((c.r, c.g, c.b), (0x00, 0x2F, 0x5E));
+    }
+
+    #[test]
+    fn bare_shade_is_linear_light_not_the_wrapped_multiply() {
+        // The discriminating case: the *same* percentage without the
+        // wrapper must NOT collapse to c*v. Real PowerPoint confirms the
+        // linear-light branch per-pixel on python-pptx_test_slides.pptx's
+        // theme fillStyleLst[3] stops (measured (44.4, 94.0, 154.0) vs a
+        // linear-light prediction of (43.8, 92.9, 151.8), against
+        // (31.9, 65.0, 104.8) for a gamma-space multiply).
+        let bare = apply_color_transforms((0x00, 0x66, 0xCC), &[ColorTransformOp::Shade(15_294)]);
+        let wrapped = apply_color_transforms(
+            (0x00, 0x66, 0xCC),
+            &[
+                ColorTransformOp::Gamma,
+                ColorTransformOp::Shade(15_294),
+                ColorTransformOp::InvGamma,
+            ],
+        );
+        assert_ne!((bare.r, bare.g, bare.b), (wrapped.r, wrapped.g, wrapped.b));
+        assert_eq!((bare.r, bare.g, bare.b), (0x00, 39, 86));
     }
 
     // ----------------------------------------------------- other ops
@@ -1063,5 +1273,212 @@ mod tests {
     fn densify_panics_on_fewer_than_two_stops() {
         let stops = [stop(0, 0, 0, 0)];
         let _ = densify_gradient_stops(&stops, 4);
+    }
+
+    // ------------------------------------------ hard steps (coincident pos)
+    //
+    // Ground truth for every boundary case below is real PowerPoint 16.0's
+    // own rendering of Test_Examples/pptx/poi_minimal-gradient-fill-issue
+    // .pptx, a deliberate torture-test grid of six degenerate gradients
+    // (linear and radial, each with both stops at pos 0, at 50000, and at
+    // 100000). See `push_hard_step`'s own doc comment.
+
+    /// A gradient with no coincident positions must come out of the
+    /// densifier as exactly the plain uniform ladder it always has --
+    /// the hard-step splice is strictly additive, never a change to the
+    /// ordinary smooth-gradient path (which real goldens depend on).
+    #[test]
+    fn densify_without_coincident_stops_emits_only_the_uniform_ladder() {
+        let stops = [
+            stop(0, 255, 0, 0),
+            stop(60_000, 0, 255, 0),
+            stop(100_000, 0, 0, 255),
+        ];
+        let dense = densify_gradient_stops(&stops, 8);
+        assert_eq!(dense.len(), 9, "steps + 1 samples, nothing spliced in");
+        let positions: Vec<u32> = dense.iter().map(|s| s.pos).collect();
+        assert_eq!(
+            positions,
+            vec![0, 12_500, 25_000, 37_500, 50_000, 62_500, 75_000, 87_500, 100_000]
+        );
+    }
+
+    /// The confirmed bug: two stops sharing `pos=50000` author a hard
+    /// step, and uniform point sampling alone smears it into a
+    /// `100000/steps`-wide ramp. The densified list must instead carry a
+    /// genuine coincident pair at 50000 -- A on the low side, B at and
+    /// above -- with no intermediate blend anywhere.
+    #[test]
+    fn densify_coincident_stops_at_the_midpoint_emit_a_real_hard_step() {
+        let a = stop(50_000, 0x41, 0x44, 0x48);
+        let b = stop(50_000, 0x51, 0x7C, 0xFC);
+        let dense = densify_gradient_stops(&[a, b], 4);
+        let got: Vec<(u32, String)> = dense.iter().map(|s| (s.pos, hex(s.color))).collect();
+        assert_eq!(
+            got,
+            vec![
+                (0, "414448".to_string()),
+                (25_000, "414448".to_string()),
+                (50_000, "414448".to_string()),
+                (50_000, "517CFC".to_string()),
+                (75_000, "517CFC".to_string()),
+                (100_000, "517CFC".to_string()),
+            ],
+            "one coincident pair at 50000, and not a single blended sample"
+        );
+    }
+
+    /// A hard step at `pos=0` has no "before" side of positive width:
+    /// real PowerPoint renders such a shape as a flat sheet of the
+    /// *second* stop's color, with no trace of the first. Emitting the
+    /// collapsed side anyway would tint the padded region.
+    #[test]
+    fn densify_coincident_stops_at_zero_collapse_to_the_after_color() {
+        let a = stop(0, 0x41, 0x44, 0x48);
+        let b = stop(0, 0x51, 0x7C, 0xFC);
+        let dense = densify_gradient_stops(&[a, b], 4);
+        assert_eq!(dense.len(), 5, "the dropped side leaves the ladder length");
+        for s in &dense {
+            assert_eq!(hex(s.color), "517CFC", "every sample is the after-color");
+        }
+    }
+
+    /// The mirror image: a hard step at `pos=100000` has no "at and
+    /// after" side of positive width, and real PowerPoint renders it as a
+    /// flat sheet of the *first* stop's color. This case matters most --
+    /// the backend pads beyond the last stop, and for a radial fill that
+    /// padded region is a large visible area, so emitting the collapsed
+    /// side here would repaint most of the shape.
+    #[test]
+    fn densify_coincident_stops_at_one_collapse_to_the_before_color() {
+        let a = stop(100_000, 0x41, 0x44, 0x48);
+        let b = stop(100_000, 0x51, 0x7C, 0xFC);
+        let dense = densify_gradient_stops(&[a, b], 4);
+        assert_eq!(dense.len(), 5);
+        for s in &dense {
+            assert_eq!(hex(s.color), "414448", "every sample is the before-color");
+        }
+    }
+
+    /// Three-plus coincident stops are legal; the middle one occupies
+    /// zero width and must simply never appear, without panicking.
+    #[test]
+    fn densify_three_coincident_stops_keep_only_the_outer_pair() {
+        let stops = [
+            stop(0, 255, 255, 255),
+            stop(50_000, 255, 0, 0),
+            stop(50_000, 0, 255, 0),
+            stop(50_000, 0, 0, 255),
+            stop(100_000, 0, 0, 0),
+        ];
+        let dense = densify_gradient_stops(&stops, 4);
+        let at_step: Vec<String> = dense
+            .iter()
+            .filter(|s| s.pos == 50_000)
+            .map(|s| hex(s.color))
+            .collect();
+        assert_eq!(
+            at_step,
+            vec!["FF0000".to_string(), "0000FF".to_string()],
+            "the run's outer pair only -- the zero-width middle stop is invisible"
+        );
+        assert!(
+            dense.iter().all(|s| hex(s.color) != "00FF00"),
+            "the middle coincident stop must not reach any sample"
+        );
+    }
+
+    /// A hard step whose `pos` falls between two uniform sample
+    /// positions still has to be spliced in at the right place, leaving
+    /// the emitted `pos` sequence non-decreasing (the backend's own
+    /// shader requires monotonic stops).
+    #[test]
+    fn densify_hard_step_between_samples_splices_in_monotonically() {
+        let stops = [
+            stop(0, 255, 255, 255),
+            stop(30_000, 255, 0, 0),
+            stop(30_000, 0, 0, 255),
+            stop(100_000, 0, 0, 0),
+        ];
+        let dense = densify_gradient_stops(&stops, 4);
+        let positions: Vec<u32> = dense.iter().map(|s| s.pos).collect();
+        assert_eq!(
+            positions,
+            vec![0, 25_000, 30_000, 30_000, 50_000, 75_000, 100_000],
+            "the pair lands between the 25000 and 50000 samples"
+        );
+        assert!(
+            positions.windows(2).all(|w| w[0] <= w[1]),
+            "emitted stop positions stay non-decreasing"
+        );
+    }
+
+    /// One side of the confirmed-bug fixture's own step carries
+    /// `<a:alpha val="80000"/>`. A hard step must carry each side's own
+    /// resolved alpha through verbatim -- never blend them, never force
+    /// either side opaque.
+    #[test]
+    fn densify_hard_step_preserves_each_side_own_alpha() {
+        let translucent = ResolvedGradientStop {
+            pos: 50_000,
+            color: ResolvedColor {
+                r: 0x41,
+                g: 0x44,
+                b: 0x48,
+                a: 204,
+            },
+        };
+        let opaque = stop(50_000, 0x51, 0x7C, 0xFC);
+        let dense = densify_gradient_stops(&[translucent, opaque], 4);
+        let alphas: Vec<u8> = dense
+            .iter()
+            .filter(|s| s.pos == 50_000)
+            .map(|s| s.color.a)
+            .collect();
+        assert_eq!(alphas, vec![204, 255], "each side keeps its own alpha");
+        assert!(
+            dense.iter().all(|s| s.color.a == 204 || s.color.a == 255),
+            "no sample anywhere blends the two alphas"
+        );
+    }
+
+    /// Stops handed over out of ascending order violate this module's
+    /// caller contract, but must still never panic (REL-REQ-5). The
+    /// answer degrades (only adjacent ties group into a run); it does not
+    /// abort, and it stays deterministic.
+    #[test]
+    fn densify_unsorted_stops_do_not_panic_and_stay_deterministic() {
+        let stops = [
+            stop(100_000, 0, 0, 0),
+            stop(50_000, 255, 0, 0),
+            stop(0, 255, 255, 255),
+            stop(50_000, 0, 0, 255),
+        ];
+        let first = densify_gradient_stops(&stops, 4);
+        let second = densify_gradient_stops(&stops, 4);
+        assert!(!first.is_empty());
+        assert_eq!(first, second, "same input, same output, every time");
+    }
+
+    /// A hard step authored past the legal `100000` ceiling (real files
+    /// do it) must be clamped into the domain rather than dropped or
+    /// allowed to break the non-decreasing `pos` sequence.
+    #[test]
+    fn densify_out_of_range_hard_step_clamps_into_the_domain() {
+        let stops = [
+            stop(0, 255, 255, 255),
+            stop(140_000, 255, 0, 0),
+            stop(140_000, 0, 0, 255),
+        ];
+        let dense = densify_gradient_stops(&stops, 4);
+        let positions: Vec<u32> = dense.iter().map(|s| s.pos).collect();
+        assert!(
+            positions.windows(2).all(|w| w[0] <= w[1]),
+            "positions stay non-decreasing: {positions:?}"
+        );
+        assert!(
+            positions.iter().all(|&p| p <= 100_000),
+            "no emitted position escapes the domain: {positions:?}"
+        );
     }
 }

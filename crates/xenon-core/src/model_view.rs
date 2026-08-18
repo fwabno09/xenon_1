@@ -1705,6 +1705,7 @@ mod tests {
             xfrm: None,
             graphic_ref: None,
             table: None,
+            ole_spid: None,
             unknown_attrs: vec![],
             unknown: UnknownBag::default(),
             at: at(),

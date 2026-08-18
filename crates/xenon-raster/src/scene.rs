@@ -276,6 +276,8 @@
 //! (see [`Self::snip_points`]'s own doc comment for exactly where that
 //! clamp is applied).
 
+use crate::backend::QUARTER_ARC_KAPPA;
+use xenon_layout::affine::{sincos_60kdeg, FX_ONE};
 use xenon_layout::math::{emu_to_px_scaled, SCALE_FX_ONE};
 use xenon_layout::scene::{ObjectId, ResolvedScene};
 
@@ -577,6 +579,107 @@ pub enum PathKind {
         /// symmetric), unclamped for the identical reason.
         adj2: i32,
     },
+    /// `prstGeom prst="flowChartMagneticDisk"` (the "Magnetic Disk"
+    /// flowchart symbol — a cylinder/drum seen slightly from above) —
+    /// round 8's addition, and this enum's first kind whose real
+    /// `<a:pathLst>` has **more than one sub-path**. No `avLst` at all
+    /// (like [`Self::Diamond`]), so its geometry is a fixed formula, not
+    /// a per-shape adjustment.
+    ///
+    /// Its own fetched `<a:pathLst>` (`presetShapeDefinitions.xml`, see
+    /// [`Self::disk_points`] for the exact source) declares three
+    /// sub-paths in a `w="6" h="6"` local box:
+    /// 1. `stroke="false"` — the **filled** cylinder silhouette (top
+    ///    half-ellipse, right side, bottom half-ellipse, closed by the
+    ///    left side).
+    /// 2. `fill="none"` — a **stroke-only** open half-ellipse arc: the
+    ///    near lip of the top disk face, the line that makes the shape
+    ///    read as a drum rather than a rounded rectangle.
+    /// 3. `fill="none"` — the silhouette again, supplying its stroke.
+    ///
+    /// Sub-paths 1 and 3 are byte-identical geometry (fill vs. stroke
+    /// role only), so this engine paints them from one point list
+    /// ([`Self::disk_points`]) via the existing `fill_quad_polygon*` /
+    /// `stroke_quad_polygon` pair, and sub-path 2 from
+    /// [`Self::disk_lip_points`] via the existing `stroke_quad_curve`
+    /// — the same "one `match` arm may issue several backend calls"
+    /// technique `PathKind::Rect`'s own connector-arrowhead branch
+    /// already uses. **Disclosed approximation**: this crate's path
+    /// builders each emit exactly one sub-path (`crate::backend`), so
+    /// the silhouette's two half-ellipses are painted as a *flattened
+    /// polygon* rather than as true conic arcs — see
+    /// [`Self::disk_points`] for the segment count and the exact
+    /// resulting deviation bound.
+    ///
+    /// Every guide is a plain fraction of `w` or of `h` independently
+    /// (the `w="6" h="6"` path box and the arc radii `wR="3" hR="1"`
+    /// are all pure path-space integers; the preset's only `<a:gdLst>`
+    /// entry, `y3 = */ h 5 6`, feeds the text `<a:rect>`, not the
+    /// outline) — verified: **no `ss = min(w, h)` cross-dimension term
+    /// anywhere**, the same safety bar [`Self::Dodecagon`]'s own doc
+    /// comment states, so a single fixed local-frame fraction per point
+    /// is exact at every aspect ratio (unlike [`Self::RightArrow`]/
+    /// [`Self::Snip1Rect`], which genuinely need the shape's `w`/`h`).
+    FlowChartMagneticDisk,
+    /// `prstGeom prst="smileyFace"` — round 8's addition, and this
+    /// enum's first kind painted from *disjoint* pieces (a face, two
+    /// eyes, and a mouth) rather than one outline. One `avLst` guide
+    /// (`adj`, default `4653`, this preset's own fetched
+    /// `<a:avLst><a:gd name="adj" fmla="val 4653"/>`) controlling the
+    /// mouth's curvature only — clamped `-4653..=4653` by the preset's
+    /// own fetched `<a:gdLst><a:gd name="a" fmla="pin -4653 adj
+    /// 4653"/>` (confirmed against its own fetched `<a:ahLst>` handle
+    /// range `minY="-4653" maxY="4653"`). A **negative** `adj` is
+    /// meaningful and fully supported: it flips the mouth's control
+    /// point above its endpoints, i.e. a frown — which is why the
+    /// stored field is a plain `i32` and the clamp is symmetric about
+    /// zero, unlike [`Self::Snip1Rect`]'s own `pin 0 adj 50000`.
+    ///
+    /// Its own fetched `<a:pathLst>` declares four sub-paths (no
+    /// `w`/`h` on any `<a:path>`, i.e. the shape's own `[0,w]x[0,h]`
+    /// box, the same convention [`Self::curve_points`] already uses):
+    /// 1. `stroke="false"` — the **filled** face: `moveTo (l,vc)` +
+    ///    `arcTo wR="wd2" hR="hd2" stAng="cd2" swAng="21600000"`, i.e.
+    ///    exactly the full inscribed ellipse [`Self::Ellipse`] already
+    ///    paints.
+    /// 2. `fill="darkenLess"` — the two **eyes**, two full ellipses of
+    ///    radii `wR = w*1125/21600`, `hR = h*1125/21600` (this is the
+    ///    sub-path with two `moveTo`s in one `<a:path>`).
+    /// 3. `fill="none"` — the **mouth**, one stroke-only
+    ///    `quadBezTo`.
+    /// 4. `fill="none"` — the face ellipse again, supplying its stroke.
+    ///
+    /// This engine paints (1)+(4) with the existing
+    /// `fill_quad_ellipse*`/`stroke_quad_ellipse` pair on the shape's
+    /// own quad, (2) with the same pair on each eye's own *sub-quad*
+    /// (`crate::render`'s `local_rect_quad`, an affine sub-rectangle of
+    /// the shape's true possibly-rotated parallelogram — so the eyes
+    /// rotate/flip with the face, RN-REQ-16), and (3) with the existing
+    /// `stroke_quad_curve`. See [`Self::smiley_eye_local_rects`] and
+    /// [`Self::smiley_mouth_points`].
+    ///
+    /// **Disclosed approximation**: ECMA-376's `ST_PathFillMode`
+    /// `darkenLess` (sub-path 2) is specified only qualitatively — no
+    /// numeric factor is given anywhere in the standard. See
+    /// `crate::render`'s own `SMILEY_EYE_DARKEN_LESS_SHADE` for the
+    /// measured constant this engine uses and exactly how it was
+    /// obtained.
+    ///
+    /// Every guide is a plain fraction of `w` or of `h` independently
+    /// — verified: no `ss = min(w, h)` cross-dimension term reaches the
+    /// `<a:pathLst>` (the preset's `idx`/`idy`/`il`/`ir`/`it`/`ib`
+    /// guides, its only trigonometric ones, feed the text `<a:rect>`
+    /// only) — so, like [`Self::FlowChartMagneticDisk`], fixed
+    /// local-frame fractions are exact at every aspect ratio and this
+    /// kind needs no `w`/`h` argument.
+    SmileyFace {
+        /// The shape's own resolved `adj` guide (default `4653`),
+        /// unclamped — [`Self::smiley_mouth_points`] applies the
+        /// preset's own `pin -4653 adj 4653` guide constraint, mirroring
+        /// [`Self::RoundRect`]/[`Self::Snip1Rect`]'s own "raw field,
+        /// clamp at evaluation" split.
+        adj: i32,
+    },
     /// An `a:custGeom` (NOT a preset — this enum's first non-`prstGeom`
     /// kind) whose own `<a:pathLst>` is a single straight-line sub-path:
     /// one `a:moveTo` followed only by `a:lnTo`s and an optional trailing
@@ -622,6 +725,45 @@ pub enum PathKind {
 /// plain `(ObjectId, PathKind)` tables) stays cheap to copy.
 pub const CUSTOM_POLYGON_MAX_POINTS: usize = 12;
 
+/// How many straight chords [`PathKind::disk_points`] flattens each of
+/// `flowChartMagneticDisk`'s two half-ellipses into. `60` splits `180°`
+/// into exact `3°` steps ([`DISK_ARC_STEP_60K`]) — an exact multiple of
+/// the `0.25°` granularity of `xenon_layout::affine`'s own pinned
+/// 1440-step integer sine table, so every vertex is a *table* entry
+/// rather than an interpolated or `f32::sin`-derived value, and the
+/// outline is bit-identical on every platform (the same determinism
+/// posture `crate::backend`'s own gradient-axis code states when it
+/// reaches for `sincos_60kdeg` instead of a runtime trig call).
+/// [`PathKind::disk_points`]'s doc comment states the resulting
+/// deviation bound.
+const DISK_ARC_SEGMENTS: i32 = 60;
+
+/// `3°` in ECMA-376's own 60000ths-of-a-degree unit — the per-chord step
+/// [`DISK_ARC_SEGMENTS`] implies (`180° / 60`).
+const DISK_ARC_STEP_60K: i32 = 180_000;
+
+/// `smileyFace`'s own `pin -4653 adj 4653` guide bound (symmetric about
+/// zero: a negative `adj` is a frown, not an error — see
+/// [`PathKind::smiley_mouth_points`]).
+const SMILEY_ADJ_LIMIT: i32 = 4_653;
+
+/// `smileyFace`'s eye radius `wR`/`hR` (`*/ w 1125 21600` and `*/ h 1125
+/// 21600`), in the preset's own 21600ths-of-the-box unit.
+const SMILEY_EYE_R_21600: i32 = 1_125;
+
+/// `smileyFace`'s eye-center row, `y1 = */ h 7570 21600`.
+const SMILEY_EYE_CY_21600: i32 = 7_570;
+
+/// `smileyFace`'s left eye center: `x2 + wR = 6215 + 1125`
+/// ([`PathKind::smiley_eye_local_rects`] explains why the center is one
+/// `wR` right of the sub-path's own `moveTo`).
+const SMILEY_EYE_L_CX_21600: i32 = 6_215 + SMILEY_EYE_R_21600;
+
+/// `smileyFace`'s right eye center: `x3 + wR = 13135 + 1125` (which sums
+/// with [`SMILEY_EYE_L_CX_21600`] to exactly `21600`, i.e. the pair is
+/// symmetric about the face's own vertical center line).
+const SMILEY_EYE_R_CX_21600: i32 = 13_135 + SMILEY_EYE_R_21600;
+
 impl PathKind {
     /// This kind's straight-edge polygon vertices, in the shared centered
     /// `[-1,1]^2` local frame this type's own doc comment describes —
@@ -656,6 +798,8 @@ impl PathKind {
             | PathKind::CurvedConnector5 { .. }
             | PathKind::Snip1Rect { .. }
             | PathKind::Snip2SameRect { .. }
+            | PathKind::FlowChartMagneticDisk
+            | PathKind::SmileyFace { .. }
             | PathKind::CustomPolygon { .. } => None,
             // Top, right, bottom, left edge midpoints, in that order.
             PathKind::Diamond => Some(&[(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)]),
@@ -1072,6 +1216,257 @@ impl PathKind {
             }
             _ => None,
         }
+    }
+
+    /// [`Self::FlowChartMagneticDisk`]'s own closed cylinder silhouette
+    /// — the geometry of *both* its filled sub-path 1 and its stroking
+    /// sub-path 3 (byte-identical in the source, see that variant's own
+    /// doc comment) — as a flattened polygon in the same centered
+    /// `[-1,1]^2` local frame [`Self::polygon_points`]/
+    /// [`Self::snip_points`] already share. `None` for every other kind.
+    ///
+    /// Takes no `w`/`h`: every coordinate below is a fixed fraction of
+    /// `w` or of `h` independently (that variant's own doc comment
+    /// records the verification), so unlike [`Self::snip_points`] this
+    /// outline is exact at every aspect ratio with no per-shape formula.
+    ///
+    /// Source (`presetShapeDefinitions.xml`, `flowChartMagneticDisk`'s
+    /// own `<a:pathLst>` sub-path 1, `<a:path stroke="false"
+    /// extrusionOk="false" w="6" h="6">`, restated verbatim): `moveTo
+    /// (0,1)`; `arcTo wR="3" hR="1" stAng="cd2" swAng="cd2"`; `lnTo
+    /// (6,5)`; `arcTo wR="3" hR="1" stAng="0" swAng="cd2"`; `close`.
+    ///
+    /// Resolving DrawingML's own `arcTo` rule (the ellipse's center is
+    /// placed so the *current* point sits at `stAng` on it, then the pen
+    /// sweeps `swAng` from there; `cd2` = 180 degrees; y grows
+    /// downward):
+    /// - first `arcTo`: current `(0,1)` at `180°`, so center `(3,1)`,
+    ///   radii `(3,1)`; sweeping `+180°` runs `180°→360°` through `270°`
+    ///   = `(3,0)`, i.e. the **top** half of the disk-face ellipse,
+    ///   ending at `(6,1)`.
+    /// - `lnTo (6,5)`: the cylinder's right side.
+    /// - second `arcTo`: current `(6,5)` at `0°`, so center `(3,5)`,
+    ///   same radii; sweeping `+180°` runs `0°→180°` through `90°` =
+    ///   `(3,6)`, i.e. the **bottom** half of the base ellipse, ending
+    ///   at `(0,5)`.
+    /// - `close`: the cylinder's left side, back up to `(0,1)`.
+    ///
+    /// Converted from that `w=6,h=6` path box into this module's shared
+    /// `[-1,1]^2` frame via `lf_x = 2x/6 - 1`, `lf_y = 2y/6 - 1` (the
+    /// identical conversion [`Self::curve_points`]'s own doc comment
+    /// establishes, with the declared path box's `w`/`h` in place of the
+    /// shape's), the two arc centers become `(0, -2/3)` and `(0, 2/3)`,
+    /// both with local radii `(1, 1/3)`. So a point at ellipse parameter
+    /// `θ` on the top arc is `(cos θ, (sin θ - 2)/3)` and on the bottom
+    /// arc `(-cos θ, (2 - sin θ)/3)` — the negation being the
+    /// half-turn that runs the base arc right-to-left, matching the
+    /// source's own traversal direction, so the whole outline stays one
+    /// simple non-self-intersecting closed loop in a single consistent
+    /// winding (what `crate::backend`'s nonzero-winding fill needs).
+    ///
+    /// **Disclosed approximation.** Each half-ellipse is emitted as
+    /// [`DISK_ARC_SEGMENTS`] straight chords rather than as true conic
+    /// arcs, because every path builder in `crate::backend` emits a
+    /// single sub-path and none accepts a *closed curved* outline
+    /// (`stroke_quad_curve`, the one curve primitive, is deliberately
+    /// open and has no fill counterpart — see its own doc comment).
+    /// At `3°` per chord the flattened outline deviates from the true
+    /// arc by at most `1 - cos 1.5° = 3.43e-4` of that arc's own radius
+    /// — under `0.22` device px even for a disk spanning a full
+    /// 1280-px-wide canvas, and under `0.03` px at the size the driving
+    /// fixture (`Test_Examples/pptx/lo_oox_ThemeShapesReference.pptx`
+    /// slide 1, `1197386 x 1021184` EMU) authors. A sub-pixel
+    /// flattening, not a different shape — but it *is* an
+    /// approximation, and this is the disclosure.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn disk_points(self) -> Option<Vec<(f32, f32)>> {
+        if self != PathKind::FlowChartMagneticDisk {
+            return None;
+        }
+        // Sweeps 180 degrees in exact 3-degree steps: `10_800_000` is
+        // `cd2` (180 deg) and `180_000` is 3 deg, both in ECMA's own
+        // 60000ths-of-a-degree unit `sincos_60kdeg` takes. Every step is
+        // an exact multiple of that table's own 0.25-degree granularity,
+        // so no entry is rounded to a neighbour.
+        let arc = |from_60k: i32, map: fn(f32, f32) -> (f32, f32)| -> Vec<(f32, f32)> {
+            (0..=DISK_ARC_SEGMENTS)
+                .map(|k| {
+                    let (sin_fx, cos_fx) = sincos_60kdeg(from_60k + k * DISK_ARC_STEP_60K);
+                    let inv = 1.0 / FX_ONE as f32;
+                    map(cos_fx as f32 * inv, sin_fx as f32 * inv)
+                })
+                .collect()
+        };
+        // Top arc, left `(0, h/6)` -> top `(w/2, 0)` -> right `(w, h/6)`.
+        let mut points = arc(10_800_000, |c, s| (c, (s - 2.0) / 3.0));
+        // Bottom arc, right `(w, 5h/6)` -> bottom `(w/2, h)` -> left
+        // `(0, 5h/6)`. Its first vertex is the far end of the source's
+        // own `lnTo (6,5)` (the cylinder's right side), and the closing
+        // edge back to `points[0]` is the left side -- neither straight
+        // edge needs its own entry.
+        points.extend(arc(10_800_000, |c, s| (-c, (2.0 - s) / 3.0)));
+        Some(points)
+    }
+
+    /// [`Self::FlowChartMagneticDisk`]'s own **stroke-only** near lip of
+    /// the top disk face — its fetched `<a:pathLst>` sub-path 2, `<a:path
+    /// fill="none" extrusionOk="false" w="6" h="6">`: `moveTo (6,1)`;
+    /// `arcTo wR="3" hR="1" stAng="0" swAng="cd2"`. In the same
+    /// `[moveTo, (control1, control2, end)*]` cubic layout
+    /// [`Self::curve_points`] uses, so it paints through the identical
+    /// `stroke_quad_curve` primitive. `None` for every other kind.
+    ///
+    /// Resolved the same way [`Self::disk_points`]'s own doc comment
+    /// resolves `arcTo`: current `(6,1)` at `0°` puts the center at
+    /// `(3,1)` with radii `(3,1)`, and sweeping `+180°` runs `0°→180°`
+    /// through `90°` = `(3,2)` — the half of the disk-face ellipse that
+    /// bulges *downward, into* the cylinder body, i.e. the visible front
+    /// rim of the top face. (Sub-path 1's own first `arcTo` traced the
+    /// other, upward half of that same ellipse; together they close the
+    /// disk face, which is why this one is drawn but never filled.)
+    ///
+    /// Emitted as the two kappa quarter-arc cubics `quad_round_rect_path`
+    /// already builds its own corners from, in this module's `[-1,1]^2`
+    /// frame where that ellipse is centered `(0, -2/3)` with radii
+    /// `(1, 1/3)`: unlike [`Self::disk_points`] this arc is *open*, so
+    /// the exact-cubic primitive fits it directly and no flattening
+    /// approximation is involved (a cubic quarter-arc's own radial error
+    /// is ~`2.7e-4` of the radius, an order below the chord flattening).
+    #[must_use]
+    pub fn disk_lip_points(self) -> Option<Vec<(f32, f32)>> {
+        if self != PathKind::FlowChartMagneticDisk {
+            return None;
+        }
+        // Ellipse center `(0, cy)`, local radii `(1, ry)`.
+        let (cy, ry) = (-2.0 / 3.0, 1.0 / 3.0);
+        let (kx, ky) = (QUARTER_ARC_KAPPA, QUARTER_ARC_KAPPA * ry);
+        Some(vec![
+            (1.0, cy),
+            // Right rim -> bottom of the rim ellipse.
+            (1.0, cy + ky),
+            (kx, cy + ry),
+            (0.0, cy + ry),
+            // Bottom of the rim ellipse -> left rim.
+            (-kx, cy + ry),
+            (-1.0, cy + ky),
+            (-1.0, cy),
+        ])
+    }
+
+    /// [`Self::SmileyFace`]'s own two eyes, each as an axis-aligned
+    /// `[x0, y0, x1, y1]` rectangle in this module's shared `[-1,1]^2`
+    /// local frame — the *bounding box of the eye ellipse*, which
+    /// `crate::render` maps through the shape's own quad into a device
+    /// sub-parallelogram and inscribes an ellipse in (so the eyes
+    /// rotate, flip and shear with the face, RN-REQ-16). `None` for
+    /// every other kind. Independent of `adj`, which touches only the
+    /// mouth.
+    ///
+    /// Source (`presetShapeDefinitions.xml`, `smileyFace`'s own
+    /// `<a:pathLst>` sub-path 2, `<a:path fill="darkenLess"
+    /// extrusionOk="false">`, no `w`/`h` so the shape's own
+    /// `[0,w]x[0,h]` box): `moveTo (x2,y1)`, `arcTo wR="wR" hR="hR"
+    /// stAng="cd2" swAng="21600000"`, `moveTo (x3,y1)`, `arcTo` the
+    /// same. `swAng="21600000"` is a full 360 degrees, so each `arcTo`
+    /// is a complete ellipse; starting at `stAng = cd2` (180°) puts the
+    /// pen on its *left* extreme, so the center is `(moveTo.x + wR,
+    /// y1)`, one `wR` to the right, not at the `moveTo` itself.
+    ///
+    /// The preset's own fetched `<a:gdLst>` values, verbatim: `x2 = */ w
+    /// 6215 21600`, `x3 = */ w 13135 21600`, `y1 = */ h 7570 21600`,
+    /// `wR = */ w 1125 21600`, `hR = */ h 1125 21600`. So in `21600ths`
+    /// of the box the eye centers are `6215+1125 = 7340` and
+    /// `13135+1125 = 14260` across (symmetric: they sum to `21600`) and
+    /// `7570` down, with half-extents `1125` on each axis — and
+    /// `lf = 2n/21600 - 1` converts each to this module's frame.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn smiley_eye_local_rects(self) -> Option<[[f32; 4]; 2]> {
+        if !matches!(self, PathKind::SmileyFace { .. }) {
+            return None;
+        }
+        // `n` in the preset's own 21600ths-of-the-box unit -> `[-1,1]`.
+        let lf = |n: i32| 2.0 * (f64::from(n) / 21_600.0) - 1.0;
+        // A half-extent is a *length*, so it scales by 2 without the
+        // `-1` recentering term the point conversion carries.
+        let r = |n: i32| 2.0 * (f64::from(n) / 21_600.0);
+        let (rx, ry) = (r(SMILEY_EYE_R_21600), r(SMILEY_EYE_R_21600));
+        let cy = lf(SMILEY_EYE_CY_21600);
+        let eye = |cx_21600: i32| {
+            let cx = lf(cx_21600);
+            [
+                (cx - rx) as f32,
+                (cy - ry) as f32,
+                (cx + rx) as f32,
+                (cy + ry) as f32,
+            ]
+        };
+        Some([eye(SMILEY_EYE_L_CX_21600), eye(SMILEY_EYE_R_CX_21600)])
+    }
+
+    /// [`Self::SmileyFace`]'s own **stroke-only** mouth, in the same
+    /// `[moveTo, (control1, control2, end)*]` cubic layout
+    /// [`Self::curve_points`]/[`Self::disk_lip_points`] use (one
+    /// segment, four points). `None` for every other kind.
+    ///
+    /// Source (`presetShapeDefinitions.xml`, `smileyFace`'s own
+    /// `<a:pathLst>` sub-path 3, `<a:path fill="none"
+    /// extrusionOk="false">`): `moveTo (x1,y2)`, `quadBezTo (hc,y5)
+    /// (x4,y2)` — a **quadratic** Bezier, the only one either of round
+    /// 8's presets uses. Its exact cubic equivalent (not an
+    /// approximation: every quadratic is a cubic) is the standard
+    /// degree elevation `c1 = p0 + 2/3 (q - p0)`, `c2 = p2 + 2/3 (q -
+    /// p2)`.
+    ///
+    /// The preset's own fetched guide chain, verbatim and unsimplified:
+    /// `a = pin -4653 adj 4653`; `x1 = */ w 4969 21699`; `x4 = */ w
+    /// 16640 21600`; `y3 = */ h 16515 21600`; `dy2 = */ h a 100000`;
+    /// `y2 = +- y3 0 dy2` (i.e. `y3 - dy2`); `y4 = +- y3 dy2 0`; `dy3 =
+    /// */ h a 50000`; `y5 = +- y4 dy3 0` (i.e. `y3 + dy2 + dy3`, so
+    /// `y5 = y3 + 3a/100000` since `dy3 = 2*dy2`); `hc = w/2`.
+    ///
+    /// `x1`'s denominator really is **`21699`**, not the `21600` every
+    /// sibling guide uses — that asymmetry is present in the source
+    /// definition itself (and in ECMA-376's own listing of this preset)
+    /// and is reproduced here deliberately rather than "corrected", so
+    /// this engine's mouth matches what real PowerPoint draws. It makes
+    /// the mouth's left end sit `~0.05%` of the width further left than
+    /// a symmetric reading would put it.
+    ///
+    /// At the default `adj = 4653` this is a smile (control point below
+    /// both endpoints, y down); at `adj < 0` — which the `pin -4653 adj
+    /// 4653` clamp explicitly allows — `dy2`/`dy3` go negative, lifting
+    /// the control point above the endpoints, and the same formula
+    /// draws a **frown**. No special-casing is needed for that, and
+    /// none is done.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn smiley_mouth_points(self) -> Option<Vec<(f32, f32)>> {
+        let PathKind::SmileyFace { adj } = self else {
+            return None;
+        };
+        // `pin -4653 adj 4653` -- the preset's own `<a:gdLst>` guide
+        // constraint, applied here rather than on the stored field, per
+        // this variant's own doc comment.
+        let a = f64::from(adj.clamp(-SMILEY_ADJ_LIMIT, SMILEY_ADJ_LIMIT));
+        let y3 = 16_515.0 / 21_600.0;
+        let dy2 = a / 100_000.0;
+        let y2 = y3 - dy2;
+        let y5 = y3 + 3.0 * dy2; // = y4 + dy3, dy3 = 2*dy2
+        let lf = |f: f64| 2.0 * f - 1.0;
+        let (p0x, p0y) = (lf(4_969.0 / 21_699.0), lf(y2));
+        let (p2x, p2y) = (lf(16_640.0 / 21_600.0), lf(y2));
+        let (qx, qy) = (0.0, lf(y5));
+        // Quadratic -> cubic degree elevation (exact).
+        let c1 = (p0x + 2.0 / 3.0 * (qx - p0x), p0y + 2.0 / 3.0 * (qy - p0y));
+        let c2 = (p2x + 2.0 / 3.0 * (qx - p2x), p2y + 2.0 / 3.0 * (qy - p2y));
+        Some(vec![
+            (p0x as f32, p0y as f32),
+            (c1.0 as f32, c1.1 as f32),
+            (c2.0 as f32, c2.1 as f32),
+            (p2x as f32, p2y as f32),
+        ])
     }
 
     /// [`Self::CustomPolygon`]'s own per-shape vertices, converted from
@@ -2035,6 +2430,304 @@ mod tests {
             "a rotated shape's true quad must diverge from its bounding box's own \
              corners: quad_px = {quad_px:?}, aabb corners = {aabb_corners:?}"
         );
+    }
+
+    /// Round 8: neither new preset is a *polygon* kind in the
+    /// `polygon_points` sense (a `'static` vertex list) -- both compute
+    /// their own geometry through dedicated methods, so they must sit in
+    /// that method's own `None` group, exactly like the arrow/curve/snip
+    /// kinds already do.
+    #[test]
+    fn round8_kinds_are_not_static_polygon_kinds() {
+        assert_eq!(PathKind::FlowChartMagneticDisk.polygon_points(), None);
+        assert_eq!(PathKind::SmileyFace { adj: 4_653 }.polygon_points(), None);
+    }
+
+    /// `flowChartMagneticDisk`'s silhouette, checked against the four
+    /// coordinates its own fetched `<a:pathLst>` pins exactly (the arc
+    /// endpoints and apexes), converted from the preset's own `w=6,h=6`
+    /// path box into the shared `[-1,1]^2` frame: `(0,1)` -> `(-1,-2/3)`,
+    /// `(3,0)` -> `(0,-1)`, `(6,1)` -> `(1,-2/3)`, `(6,5)` -> `(1,2/3)`,
+    /// `(3,6)` -> `(0,1)`, `(0,5)` -> `(-1,2/3)`. Everything between
+    /// those is the flattening this method discloses, so only the pinned
+    /// points are asserted exactly; the rest is bounded.
+    #[test]
+    fn disk_points_trace_the_cylinder_silhouette_not_its_bounding_box() {
+        let got = PathKind::FlowChartMagneticDisk
+            .disk_points()
+            .expect("the magnetic disk has silhouette points");
+        let n = usize::try_from(DISK_ARC_SEGMENTS).expect("small") + 1;
+        assert_eq!(
+            got.len(),
+            2 * n,
+            "one vertex per chord endpoint on each of the two arcs; the \
+             two straight sides need no vertices of their own"
+        );
+        let close =
+            |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 1e-5 && (a.1 - b.1).abs() < 1e-5;
+        let two_thirds = 2.0 / 3.0;
+        assert!(
+            close(got[0], (-1.0, -two_thirds)),
+            "top arc starts at the box's own left edge, h/6 down: {:?}",
+            got[0]
+        );
+        assert!(
+            close(got[n / 2], (0.0, -1.0)),
+            "top arc's apex touches the box's own top edge: {:?}",
+            got[n / 2]
+        );
+        assert!(
+            close(got[n - 1], (1.0, -two_thirds)),
+            "top arc ends at the right edge, h/6 down: {:?}",
+            got[n - 1]
+        );
+        assert!(
+            close(got[n], (1.0, two_thirds)),
+            "base arc starts at the right edge, 5h/6 down -- the far end \
+             of the source's own `lnTo (6,5)` right side: {:?}",
+            got[n]
+        );
+        assert!(
+            close(got[n + n / 2], (0.0, 1.0)),
+            "base arc's apex touches the box's own bottom edge: {:?}",
+            got[n + n / 2]
+        );
+        assert!(
+            close(got[2 * n - 1], (-1.0, two_thirds)),
+            "base arc ends at the left edge, 5h/6 down; the closing edge \
+             back to got[0] is the cylinder's left side: {:?}",
+            got[2 * n - 1]
+        );
+        // The whole outline stays inside the shape's own box, and its
+        // corners are genuinely cut away -- the actual bug. At |x| >=
+        // 0.9 no silhouette vertex may come within 0.15 of the box's own
+        // top/bottom edge (the true arc there is at |y| <= 1 - (1 -
+        // sqrt(1-0.81))/3 = 0.813).
+        for &(x, y) in &got {
+            assert!(
+                (-1.001..=1.001).contains(&x) && (-1.001..=1.001).contains(&y),
+                "vertex {:?} escapes the shape's own box",
+                (x, y)
+            );
+            if x.abs() >= 0.9 {
+                assert!(
+                    y.abs() <= 0.85,
+                    "near the box's own left/right edge the outline must \
+                     stay well clear of its top/bottom edge -- that empty \
+                     corner is precisely what the Rect fallback filled \
+                     in: {:?}",
+                    (x, y)
+                );
+            }
+        }
+    }
+
+    /// The stroke-only lip arc: one open, two-segment cubic
+    /// (`1 + 3*2 = 7` points) running from the disk face's right rim,
+    /// through the point directly below its center, to its left rim --
+    /// the *downward* half of the same ellipse whose upward half
+    /// `disk_points` already traced.
+    #[test]
+    fn disk_lip_points_are_an_open_two_segment_cubic_across_the_disk_face() {
+        let got = PathKind::FlowChartMagneticDisk
+            .disk_lip_points()
+            .expect("the magnetic disk has a lip arc");
+        assert_eq!(got.len(), 7, "moveTo + two cubic segments");
+        let two_thirds = 2.0 / 3.0;
+        assert!((got[0].0 - 1.0).abs() < 1e-6 && (got[0].1 + two_thirds).abs() < 1e-6);
+        assert!(
+            (got[3].0).abs() < 1e-6 && (got[3].1 + 1.0 / 3.0).abs() < 1e-6,
+            "the first segment ends directly below the ellipse's own \
+             center, at cy + ry = -2/3 + 1/3: {:?}",
+            got[3]
+        );
+        assert!((got[6].0 + 1.0).abs() < 1e-6 && (got[6].1 + two_thirds).abs() < 1e-6);
+        // It bows *down*, into the cylinder body -- an arc drawn the
+        // other way would trace the silhouette's own top edge and be
+        // invisible.
+        assert!(
+            got[3].1 > got[0].1,
+            "the lip must bow toward the body, not away from it"
+        );
+        // Both endpoints coincide with the silhouette's own top-arc
+        // endpoints, so the lip closes the disk face exactly.
+        let outline = PathKind::FlowChartMagneticDisk
+            .disk_points()
+            .expect("points");
+        let n = usize::try_from(DISK_ARC_SEGMENTS).expect("small") + 1;
+        assert!((got[0].0 - outline[n - 1].0).abs() < 1e-5);
+        assert!((got[0].1 - outline[n - 1].1).abs() < 1e-5);
+        assert!((got[6].0 - outline[0].0).abs() < 1e-5);
+        assert!((got[6].1 - outline[0].1).abs() < 1e-5);
+    }
+
+    /// The eyes: two equal-size ellipse boxes, on one row, mirrored about
+    /// the face's own vertical center line (the preset's own `x2 + wR`
+    /// and `x3 + wR` sum to exactly `21600`, i.e. the full box width),
+    /// both strictly inside the face and clear of each other.
+    #[test]
+    fn smiley_eye_local_rects_are_a_symmetric_pair_inside_the_face() {
+        let [left, right] = PathKind::SmileyFace { adj: 4_653 }
+            .smiley_eye_local_rects()
+            .expect("the smiley has eyes");
+        // Same row, same size.
+        assert!((left[1] - right[1]).abs() < 1e-6 && (left[3] - right[3]).abs() < 1e-6);
+        assert!(((left[2] - left[0]) - (right[2] - right[0])).abs() < 1e-6);
+        // Mirrored about x = 0.
+        assert!(
+            (left[0] + right[2]).abs() < 1e-6 && (left[2] + right[0]).abs() < 1e-6,
+            "left {left:?} / right {right:?} must mirror about the face's \
+             own center line"
+        );
+        // Disjoint, left-then-right, and both above the face's center
+        // (eyes sit in the upper half: y1 = 7570/21600 < 1/2).
+        assert!(left[2] < right[0], "the two eyes must not overlap");
+        assert!(
+            left[3] < 0.0,
+            "both eyes sit above the face's own horizontal center line"
+        );
+        // Every corner strictly inside the unit ellipse (the face), so
+        // an eye can never poke outside the head.
+        for r in [left, right] {
+            for (x, y) in [(r[0], r[1]), (r[2], r[1]), (r[0], r[3]), (r[2], r[3])] {
+                assert!(
+                    x * x + y * y < 1.0,
+                    "eye corner {:?} escapes the face ellipse",
+                    (x, y)
+                );
+            }
+        }
+        assert_eq!(
+            PathKind::SmileyFace { adj: -4_653 }.smiley_eye_local_rects(),
+            Some([left, right]),
+            "`adj` moves the mouth only -- the eyes must not shift with it"
+        );
+        assert_eq!(PathKind::Ellipse.smiley_eye_local_rects(), None);
+    }
+
+    /// The mouth at the preset's own default `adj = 4653`: one cubic
+    /// segment (the degree-elevated `quadBezTo`), horizontally symmetric
+    /// to within the source's own `21699`-denominator quirk, with both
+    /// endpoints level and the curve bowing *downward* -- a smile.
+    #[test]
+    fn smiley_mouth_points_bow_downward_at_the_default_adj() {
+        let got = PathKind::SmileyFace { adj: 4_653 }
+            .smiley_mouth_points()
+            .expect("the smiley has a mouth");
+        assert_eq!(got.len(), 4, "moveTo + one cubic segment");
+        assert!(
+            (got[0].1 - got[3].1).abs() < 1e-6,
+            "both mouth ends sit on the same row (`y2`): {got:?}"
+        );
+        assert!(
+            got[0].0 < 0.0 && got[3].0 > 0.0,
+            "the mouth spans the center"
+        );
+        // Both control points pull downward (y grows down), which is what
+        // makes it a smile rather than a frown.
+        assert!(
+            got[1].1 > got[0].1 && got[2].1 > got[3].1,
+            "control points must sit below the endpoints: {got:?}"
+        );
+        // The source's own `x1 = */ w 4969 21699` vs `x4 = */ w 16640
+        // 21600` asymmetry: the left end is very slightly further from
+        // the center than the right one. Reproduced deliberately -- see
+        // this method's own doc comment -- so this test pins that it is
+        // NOT silently "corrected" to a symmetric pair.
+        assert!(
+            got[0].0.abs() > got[3].0.abs(),
+            "the deliberate 21699/21600 denominator asymmetry must \
+             survive: {got:?}"
+        );
+        assert!(
+            (got[0].0.abs() - got[3].0.abs()) < 0.01,
+            "...but only just -- it is a ~0.05% offset, not a real skew"
+        );
+    }
+
+    /// The same formula at a negative `adj` draws a frown: the control
+    /// points flip to *above* the endpoints, and the whole figure is the
+    /// mirror of the default smile about the endpoints' own row.
+    #[test]
+    fn smiley_mouth_points_bow_upward_at_a_negative_adj() {
+        let smile = PathKind::SmileyFace { adj: 4_653 }
+            .smiley_mouth_points()
+            .expect("mouth");
+        let frown = PathKind::SmileyFace { adj: -4_653 }
+            .smiley_mouth_points()
+            .expect("mouth");
+        assert!(
+            frown[1].1 < frown[0].1 && frown[2].1 < frown[3].1,
+            "at adj < 0 the control points sit ABOVE the endpoints: \
+             {frown:?}"
+        );
+        // Same x's (adj is purely vertical), and the two curves are
+        // reflections of each other about `y3` (the row `y2`/`y4` sit
+        // symmetrically around).
+        for i in 0..4 {
+            assert!((smile[i].0 - frown[i].0).abs() < 1e-6);
+        }
+        let y3 = 2.0 * (16_515.0 / 21_600.0) - 1.0;
+        for i in 0..4 {
+            assert!(
+                ((smile[i].1 - y3) + (frown[i].1 - y3)).abs() < 1e-5,
+                "point {i} must mirror about y3: smile {:?} frown {:?}",
+                smile[i],
+                frown[i]
+            );
+        }
+    }
+
+    /// `smileyFace`'s own `pin -4653 adj 4653` guide constraint is
+    /// applied at evaluation (not on the stored field), symmetrically --
+    /// an out-of-range value in either direction resolves identically to
+    /// that end of the range, and never inverts the mouth by accident.
+    #[test]
+    fn smiley_mouth_points_clamp_adj_to_the_presets_own_symmetric_pin_range() {
+        let at_max = PathKind::SmileyFace { adj: 4_653 }.smiley_mouth_points();
+        let past_max = PathKind::SmileyFace { adj: 999_999 }.smiley_mouth_points();
+        assert_eq!(past_max, at_max, "clamps to +4653");
+        let at_min = PathKind::SmileyFace { adj: -4_653 }.smiley_mouth_points();
+        let past_min = PathKind::SmileyFace { adj: -999_999 }.smiley_mouth_points();
+        assert_eq!(past_min, at_min, "clamps to -4653");
+        assert_ne!(at_max, at_min, "the two ends are genuinely different");
+        // adj = 0 degenerates to a flat line, not a panic or a NaN.
+        let flat = PathKind::SmileyFace { adj: 0 }
+            .smiley_mouth_points()
+            .expect("mouth");
+        assert!(
+            flat.iter().all(|p| (p.1 - flat[0].1).abs() < 1e-6),
+            "adj=0 gives a straight mouth: {flat:?}"
+        );
+    }
+
+    /// Every round-8 geometry accessor is `None` for kinds it does not
+    /// own -- the same `None`-split discipline `arrow_points`/
+    /// `curve_points`/`snip_points` already keep, so a future variant
+    /// can never silently pick up another preset's outline.
+    #[test]
+    fn round8_geometry_accessors_are_none_for_other_kinds() {
+        for other in [
+            PathKind::Rect,
+            PathKind::Ellipse,
+            PathKind::Diamond,
+            PathKind::RightArrow,
+            PathKind::CurvedConnector2,
+            PathKind::Snip1Rect { adj: 16_667 },
+        ] {
+            assert_eq!(other.disk_points(), None);
+            assert_eq!(other.disk_lip_points(), None);
+            assert_eq!(other.smiley_eye_local_rects(), None);
+            assert_eq!(other.smiley_mouth_points(), None);
+        }
+        // ...and cross-wise between the two round-8 kinds themselves.
+        assert_eq!(PathKind::SmileyFace { adj: 4_653 }.disk_points(), None);
+        assert_eq!(PathKind::SmileyFace { adj: 4_653 }.disk_lip_points(), None);
+        assert_eq!(
+            PathKind::FlowChartMagneticDisk.smiley_eye_local_rects(),
+            None
+        );
+        assert_eq!(PathKind::FlowChartMagneticDisk.smiley_mouth_points(), None);
     }
 
     /// [`PathKind::CustomPolygon`]'s stored x100_000 path-box fractions

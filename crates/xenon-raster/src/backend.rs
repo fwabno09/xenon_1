@@ -332,6 +332,26 @@ pub struct GlyphRunPaint {
     /// Every glyph, in shaped (visual) order, EMU-space advances/offsets
     /// (`xenon_layout::shape::ShapedGlyph::to_emu`).
     pub glyphs: Vec<ShapedGlyphEmu>,
+    /// This run's own resolved `a:rPr/a:effectLst/a:outerShdw` text
+    /// shadow (`xenon_core::text::ResolvedTextRun::shadow`, authored
+    /// directly on the run or inherited through the placeholder/master
+    /// text-style chain — that field's own doc comment has the full
+    /// three-tier account), or `None` for the overwhelmingly common case
+    /// of a run with no shadow at all. Reuses [`ShadowPaint`] verbatim —
+    /// the identical backend-agnostic, still-EMU paint-parameter shape
+    /// [`Self`]'s own shape-level sibling (`crate::render::paint_scene`'s
+    /// own `shadows` parameter) already established, not a new type: a
+    /// run-level `a:outerShdw` and a shape-level one share the exact same
+    /// ECMA element and the exact same `color`/`dx_emu`/`dy_emu`/
+    /// `blur_emu` shape, so painting one is `crate::render::
+    /// paint_glyph_run`'s own per-glyph sibling of `crate::render::
+    /// paint_outer_shadow`, not a parallel mechanism. `crate::render::
+    /// paint_glyph_run` paints this immediately BEFORE this glyph's own
+    /// real fill, the identical "shadow under the real content" ordering
+    /// `paint_outer_shadow`'s own doc comment already establishes for
+    /// shapes. `None` paints nothing extra, byte-identical to this type's
+    /// pre-shadow behavior.
+    pub shadow: Option<ShadowPaint>,
 }
 
 /// A decoded raster image ready to paint into a shape's own resolved
@@ -494,6 +514,33 @@ impl BgFillRect {
         r_pct1000: 0,
         b_pct1000: 0,
     };
+}
+
+/// An `a:blip/a:duotone` recolor effect, already fully resolved to its own
+/// two endpoint sRGB colors — ECMA-376 §20.1.8.23, resolved by
+/// `xenon_core::theme::bg_style_slot_blip_duotone` (that crate's own
+/// `ResolvedDuotone`; this is the "backend-agnostic local type, converted
+/// field-by-field at the caller boundary" copy [`BgTileInfo`]/
+/// [`BgFillRect`] already establish the posture for, since this crate sits
+/// below `xenon-core` in the locked layering, ARCH-REQ-1, and cannot
+/// depend on it directly). All `phClr` substitution and the whole
+/// `a:shade`/`a:tint`/`a:hueMod`/`a:satMod`/`a:lumMod` transform chain
+/// have already run by the time a value of this type exists — this crate
+/// never resolves a color.
+///
+/// **Not [`ImageCrop`]'s own kind of parameter, despite both being
+/// per-instance image paint state**: `ImageCrop::grayscale` is a bare
+/// presence bit for `a:grayscl`, whose output is fully determined by the
+/// source pixel alone. A duotone additionally needs two authored colors,
+/// which is why it travels as its own typed value rather than as another
+/// `ImageCrop` field. The two effects share their *luminance* definition
+/// exactly (one BT.601 integer formula, see [`crate::image::apply_duotone`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Duotone {
+    /// The color a source pixel of luminance `0` (black) paints.
+    pub color1: Rgba8,
+    /// The color a source pixel of luminance `255` (white) paints.
+    pub color2: Rgba8,
 }
 
 /// One shape's resolved outer drop shadow (`a:outerShdw`, whether authored
@@ -1648,7 +1695,7 @@ fn quad_curve_path(quad: &QuadPath, local_points: &[(f32, f32)]) -> Option<tiny_
 /// independently re-derived here, just reused for
 /// [`quad_round_rect_path`]'s own hand-built corner arcs, which need a
 /// *per-axis* radius `push_oval` itself has no parameter for.
-const QUARTER_ARC_KAPPA: f32 = 0.552_284_75;
+pub(crate) const QUARTER_ARC_KAPPA: f32 = 0.552_284_75;
 
 /// A closed rounded-rectangle path inscribed in `quad`'s true
 /// parallelogram: axis-aligned in the same centered `[-1,1]^2` local
@@ -1954,8 +2001,8 @@ pub(crate) fn quad_polygon_device_points(
 /// [`TinySkiaBackend::fill_quad_ellipse_image`] — the two differ only in
 /// which clip path they fill it through ([`quad_path`] vs
 /// [`quad_ellipse_path`]), so this factors out the identical image-
-/// sampling half (the affine corner map, `Pattern`/`FilterQuality::
-/// Bilinear`, anti-aliasing). Borrows `image`'s own pixel bytes for the
+/// sampling half (the affine corner map, `Pattern`/[`image_filter_quality`],
+/// anti-aliasing). Borrows `image`'s own pixel bytes for the
 /// returned `Paint`'s own lifetime (`PixmapRef::from_bytes` is a
 /// reference, not a copy) — unlike [`linear_gradient_shader`]'s owned
 /// `Shader<'static>`, which never needed one. `None` on a zero-sized
@@ -1966,13 +2013,13 @@ fn image_pattern_paint<'a>(quad: &QuadPath, image: &'a ImagePaint) -> Option<Pai
     let transform = cropped_image_transform(quad, image.width, image.height, image.crop)?;
     // `Pad` stays even now that `fill_quad_image` clips a negative
     // crop's overhang away entirely ([`image_decal_subquad`]): sub-pixel
-    // bilinear sampling right at the image's own edge still wants
+    // filtered sampling right at the image's own edge still wants
     // nearest-edge clamping, and with the overhang never painted the
     // clamp can no longer smear an edge row/column across it.
     let shader = Pattern::new(
         image_ref,
         SpreadMode::Pad,
-        FilterQuality::Bilinear,
+        image_filter_quality(transform),
         1.0,
         transform,
     );
@@ -1982,6 +2029,87 @@ fn image_pattern_paint<'a>(quad: &QuadPath, image: &'a ImagePaint) -> Option<Pai
     };
     paint.anti_alias = true;
     Some(paint)
+}
+
+/// Which `tiny_skia` sampling filter [`image_pattern_paint`] hands to
+/// `Pattern::new` for a given image→device `transform`: **`Bicubic` when
+/// the map magnifies, `Bilinear` when it minifies**.
+///
+/// **This split is measured, not assumed** (RN-REQ-18 fidelity). Rendering
+/// this workspace's own CLI against real PowerPoint 16.0 COM-automation
+/// exports of the same slides and diffing pixels, over every
+/// `Test_Examples` fixture that both embeds a raster image and has a
+/// PowerPoint export, mean absolute channel diff moved like this:
+///
+/// | fixture (image scale)                | Nearest | Bilinear | Bicubic |
+/// |--------------------------------------|---------|----------|---------|
+/// | `lo_sd_n821567` (bg, 1.12x/1.21x up) | 2.6381  | 0.9520   | **0.6457** |
+/// | `lo_sd_altdescription` (1.33x up)    | 1.5066  | 0.5401   | **0.3853** |
+/// | `lo_sd_mirrored-graphic` (0.44x down)| 0.2796  | **0.1310** | 0.1398 |
+/// | `lo_sd_tdf134174` (0.33x down)       | 0.5245  | **0.3330** | 0.3570 |
+/// | `oxpt_PB001-Input2` (0.26–0.51x down)| 11.4301 | **11.1608** | 11.1777 |
+/// | `lo_sd_narration` (0.20x down)       | 0.0081  | **0.0075** | 0.0076 |
+///
+/// `Nearest` loses on every fixture, so it is never chosen. Between the
+/// other two the split is entirely by direction: on `lo_sd_n821567` the
+/// fraction of pixels differing from PowerPoint by more than 20/255 falls
+/// from 0.3954% to 0.0124% (a 32x reduction) and the worst channel error
+/// from 49 to 30, while on each minifying fixture Bicubic is slightly
+/// worse than Bilinear.
+///
+/// The mechanism explains the direction. `tiny_skia`'s `Bicubic` is a
+/// fixed 4-tap Mitchell kernel (`B = C = 1/3`, `highp::bicubic_near`/
+/// `bicubic_far`) whose support is always ±2 *source* texels. Magnifying,
+/// that wider, smoother reconstruction is much closer to PowerPoint's own
+/// high-order filter than a 2-tap tent. Minifying, the kernel does *not*
+/// widen to cover the source texels collapsing into one destination
+/// pixel, so it undersamples exactly like the tent does but adds negative
+/// lobes on top — PowerPoint evidently area-averages instead, and the
+/// tent's lack of ringing lands closer to that. Widening the kernel on
+/// minification (a true area/mip filter) is the real fix for the
+/// downscale side and would need a resampling dependency `tiny_skia` does
+/// not provide; that is deliberately **not** done here (ARCH-REQ-9 — see
+/// `docs/PROGRESS.md`), leaving the downscale path exactly at its
+/// previous `Bilinear` behavior rather than regressing it.
+///
+/// **Determinism (RN-INV-1 / LR-INV-2)** is unaffected. The predicate is
+/// pure `f32` multiply/add/compare on the already-deterministic
+/// `transform` — no `libm` call (`hypot`/`sqrt` are deliberately avoided
+/// by comparing *squared* axis lengths against `1.0`), no table, no
+/// platform-conditional path. `tiny_skia` is a software rasterizer this
+/// workspace pins at `=0.12.0` with `default-features = false, features =
+/// ["std"]`, i.e. its own `simd` feature **off**, so `f32x4`/`f32x8`
+/// resolve to the scalar array fallback on every target rather than
+/// SSE2/NEON/WASM intrinsics, and Rust never contracts `a * b + c` into a
+/// differently-rounded FMA. Both `Bilinear` and `Bicubic` are `null_fn`
+/// in `tiny_skia`'s `lowp` stage table, so both already ran through the
+/// same `highp` `f32` pipeline before this change — the arithmetic
+/// *kind* is unchanged, only the tap count.
+///
+/// Note `tiny_skia` itself downgrades **any** identity-or-translate-only
+/// pattern transform to `Nearest` before consulting this value
+/// (`shaders/pattern.rs`), so images painted at native 1:1 — notably the
+/// `a:tile` background grid ([`crate::render::paint_tiled_background`]) —
+/// are sampled identically whatever this returns. Confirmed empirically:
+/// `poi_pptx2svg` slide 1 renders **byte-identical** under all three
+/// qualities.
+fn image_filter_quality(transform: Transform) -> FilterQuality {
+    // Columns of the linear part: the image's own unit x/y basis vectors
+    // mapped into device space. `Transform` applies
+    // `x' = sx*x + kx*y + tx`, `y' = ky*x + sy*y + ty`, so image-local
+    // (1,0) lands on (sx, ky) and (0,1) on (kx, sy). Their squared
+    // lengths against 1.0 answer "does one source texel cover at least
+    // one device pixel on this axis" without a `sqrt`, and stay correct
+    // under rotation/flip (a mirrored image has a negative component but
+    // the same length, so `lo_sd_mirrored-graphic` classifies by its true
+    // 0.44x minification, not by its sign).
+    let x_axis_len_sq = transform.sx * transform.sx + transform.ky * transform.ky;
+    let y_axis_len_sq = transform.kx * transform.kx + transform.sy * transform.sy;
+    if x_axis_len_sq >= 1.0 && y_axis_len_sq >= 1.0 {
+        FilterQuality::Bicubic
+    } else {
+        FilterQuality::Bilinear
+    }
 }
 
 /// [`quad_image_transform`], extended to map the **cropped** sub-rect of
@@ -3484,6 +3612,175 @@ mod tests {
             br[0] > br[2] && br[1] > br[2],
             "bottom-right quadrant must be yellow (red+green high, blue low): {br:?}"
         );
+    }
+
+    /// [`image_filter_quality`]'s own contract, asserted directly on the
+    /// returned `FilterQuality` rather than inferred from pixels: a
+    /// magnifying image→device map gets `Bicubic`, a minifying one gets
+    /// `Bilinear`, and `Nearest` is never returned (it lost to both on
+    /// every measured fixture — see that function's own doc comment).
+    ///
+    /// The axis-length test is deliberately *squared* and per-axis, so
+    /// this pins the three properties that are easy to regress: a
+    /// mirrored (negative-determinant) map must classify by its true
+    /// magnitude and not its sign; a rotation must not be mistaken for a
+    /// minification; and an anisotropic map that magnifies on one axis
+    /// while minifying on the other must take the safe `Bilinear` branch.
+    #[test]
+    fn image_filter_quality_picks_bicubic_only_when_the_map_magnifies_both_axes() {
+        // Pure 2x magnification (lo_sd_n821567's own upscale case).
+        assert_eq!(
+            image_filter_quality(Transform::from_row(2.0, 0.0, 0.0, 2.0, 0.0, 0.0)),
+            FilterQuality::Bicubic,
+        );
+        // Exactly 1:1 counts as magnifying (>= 1.0); tiny_skia itself then
+        // downgrades a translate-only map to Nearest anyway.
+        assert_eq!(
+            image_filter_quality(Transform::from_row(1.0, 0.0, 0.0, 1.0, 7.0, 9.0)),
+            FilterQuality::Bicubic,
+        );
+        // Pure minification (oxpt_PB001-Input2 / lo_sd_tdf134174 case).
+        assert_eq!(
+            image_filter_quality(Transform::from_row(0.44, 0.0, 0.0, 0.44, 0.0, 0.0)),
+            FilterQuality::Bilinear,
+        );
+        // Mirrored 0.5x: negative sx, but the axis is still half-length,
+        // so it must minify-classify (lo_sd_mirrored-graphic).
+        assert_eq!(
+            image_filter_quality(Transform::from_row(-0.5, 0.0, 0.0, 0.5, 0.0, 0.0)),
+            FilterQuality::Bilinear,
+        );
+        // Mirrored 2x: negative sx, full-length axes -> still magnifying.
+        assert_eq!(
+            image_filter_quality(Transform::from_row(-2.0, 0.0, 0.0, 2.0, 0.0, 0.0)),
+            FilterQuality::Bicubic,
+        );
+        // 90-degree rotation at 1:1 — both axes are still unit length, so
+        // the squared-length test must not read the zeroed sx/sy as a
+        // collapse to nothing.
+        assert_eq!(
+            image_filter_quality(Transform::from_row(0.0, 1.0, -1.0, 0.0, 0.0, 0.0)),
+            FilterQuality::Bicubic,
+        );
+        // Anisotropic: magnifies in x, minifies in y -> Bilinear.
+        assert_eq!(
+            image_filter_quality(Transform::from_row(4.0, 0.0, 0.0, 0.25, 0.0, 0.0)),
+            FilterQuality::Bilinear,
+        );
+    }
+
+    /// The end-to-end proof that `Bicubic` genuinely reaches `tiny_skia`
+    /// on a magnifying paint, not just that [`image_filter_quality`]
+    /// returns the enum: **ringing**. A Mitchell kernel has negative
+    /// lobes, so magnifying a step edge overshoots past both plateau
+    /// values; a 2-tap tent is a convex combination of its two taps and
+    /// therefore can *never* leave the `[64, 192]` interval this image's
+    /// own texels span, and `Nearest` only ever reproduces one of them.
+    /// So a single pixel outside that interval is reachable under
+    /// `Bicubic` alone.
+    ///
+    /// Proven load-bearing by sabotage-then-revert: forcing
+    /// `image_filter_quality` to return `FilterQuality::Bilinear`
+    /// unconditionally makes this exact assertion fail (the scan finds no
+    /// out-of-range pixel at all) while leaving the minifying companion
+    /// test below green.
+    #[test]
+    fn a_magnifying_image_paint_rings_past_its_own_texel_range_proving_bicubic_is_live() {
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(64, 8, Rgba8::WHITE).expect("alloc ok");
+        // 4x1 gray step: 64, 64, 192, 192. Gray keeps every channel
+        // identical so the scan below is channel-agnostic, and staying
+        // well inside [0, 255] means tiny_skia's own Clamp0/ClampA stages
+        // cannot hide the overshoot the way a 0-or-255 plateau would.
+        let image = ImagePaint {
+            width: 4,
+            height: 1,
+            premultiplied_rgba: vec![
+                64, 64, 64, 255, //
+                64, 64, 64, 255, //
+                192, 192, 192, 255, //
+                192, 192, 192, 255, //
+            ],
+            crop: ImageCrop {
+                l_pct1000: 0,
+                t_pct1000: 0,
+                r_pct1000: 0,
+                b_pct1000: 0,
+                grayscale: false,
+            },
+        };
+        // 4 -> 64 px wide: a 16x magnification, unambiguously Bicubic.
+        let quad = QuadPath {
+            corners: [(0.0, 0.0), (64.0, 0.0), (64.0, 8.0), (0.0, 8.0)],
+        };
+        backend.fill_quad_image(&quad, &image);
+        let buf = backend.end().expect("end ok");
+        let row = 4u32;
+        let mut undershoot = None;
+        let mut overshoot = None;
+        for x in 0..64u32 {
+            let i = ((row * buf.width + x) * 4) as usize;
+            let v = buf.pixels[i];
+            if v < 64 {
+                undershoot = Some((x, v));
+            }
+            if v > 192 {
+                overshoot = Some((x, v));
+            }
+        }
+        assert!(
+            undershoot.is_some() && overshoot.is_some(),
+            "a magnified step edge must ring past [64, 192] under the Mitchell \
+             kernel -- got undershoot {undershoot:?}, overshoot {overshoot:?}; \
+             neither is reachable under Bilinear or Nearest, so their absence \
+             means Bicubic never reached tiny_skia",
+        );
+    }
+
+    /// The companion negative control: the *same* step image **minified**
+    /// must not ring, because [`image_filter_quality`] hands tiny_skia
+    /// `Bilinear` there. This is what pins the split as a split rather
+    /// than letting a future "just always use Bicubic" edit pass — that
+    /// edit was measured to be slightly *worse* than Bilinear on every
+    /// minifying fixture in this workspace's PowerPoint-diff corpus.
+    #[test]
+    fn a_minifying_image_paint_stays_inside_its_own_texel_range_proving_bilinear_is_live() {
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(16, 8, Rgba8::WHITE).expect("alloc ok");
+        // 64x1 gray step (32 texels of 64, then 32 of 192), painted into
+        // a 16px-wide quad: a 0.25x minification.
+        let mut premultiplied_rgba = Vec::with_capacity(64 * 4);
+        for x in 0..64u32 {
+            let v = if x < 32 { 64u8 } else { 192u8 };
+            premultiplied_rgba.extend_from_slice(&[v, v, v, 255]);
+        }
+        let image = ImagePaint {
+            width: 64,
+            height: 1,
+            premultiplied_rgba,
+            crop: ImageCrop {
+                l_pct1000: 0,
+                t_pct1000: 0,
+                r_pct1000: 0,
+                b_pct1000: 0,
+                grayscale: false,
+            },
+        };
+        let quad = QuadPath {
+            corners: [(0.0, 0.0), (16.0, 0.0), (16.0, 8.0), (0.0, 8.0)],
+        };
+        backend.fill_quad_image(&quad, &image);
+        let buf = backend.end().expect("end ok");
+        let row = 4u32;
+        for x in 0..16u32 {
+            let i = ((row * buf.width + x) * 4) as usize;
+            let v = buf.pixels[i];
+            assert!(
+                (64..=192).contains(&v),
+                "minified paint must not ring outside [64, 192] (Bilinear is a \
+                 convex blend of its two taps); pixel x={x} was {v}",
+            );
+        }
     }
 
     /// The discriminating property for `a:srcRect` cropping

@@ -189,13 +189,17 @@
 //! stays the existing hardcoded 1px hairline default regardless); of
 //! LR-A2/App K B.7's
 //! nine documented color-transform ops, all nine are read and applied
-//! ([`xenon_layout::color::ColorTransformOp`]) â€” but a transform-child
-//! element outside that documented nine (`a:satOff`, `a:hueOff`,
-//! `a:gamma`, `a:invGamma`, `a:comp`, `a:gray`, `a:red`/`a:redMod`/
-//! `a:redOff` and the green/blue equivalents â€” real ECMA-376 elements,
-//! just outside v0.1's documented math) is silently skipped by
-//! [`color_transform_ops`], not diagnosed: a documented scope gap, not a
-//! parse failure.
+//! ([`xenon_layout::color::ColorTransformOp`]), as are `a:gamma` and
+//! `a:invGamma` â€” the latter two sit outside B.7's documented nine but
+//! are read here anyway because PowerPoint's own binary-`.ppt` converter
+//! wraps legacy `a:shade` in them, and skipping them silently turns a
+//! linear-light `a:shade` into a visibly wrong color (see
+//! `xenon_layout::color`'s module docs). A transform-child element
+//! outside those eleven (`a:satOff`, `a:hueOff`, `a:comp`, `a:gray`,
+//! `a:red`/`a:redMod`/`a:redOff` and the green/blue equivalents â€” real
+//! ECMA-376 elements, just outside v0.1's documented math) is still
+//! silently skipped by [`color_transform_ops`], not diagnosed: a
+//! documented scope gap, not a parse failure.
 
 use xenon_layout::color::{
     apply_color_transforms, ColorTransformOp, ResolvedColor, ResolvedGradientStop,
@@ -682,6 +686,14 @@ fn color_transform_ops(text: &str, tag_start: usize, tag_end: usize) -> Vec<Colo
             break;
         };
         let child_end = child_start + child_end_rel;
+        // `a:gamma`/`a:invGamma` carry no `@val` at all, so they must be
+        // matched before the `val`-bearing arm below (which `continue`s
+        // past any child without one).
+        match local {
+            "gamma" => ops.push(ColorTransformOp::Gamma),
+            "invGamma" => ops.push(ColorTransformOp::InvGamma),
+            _ => {}
+        }
         if let Some(v) = extract_own_attr(text, child_start, "val").and_then(|s| s.parse().ok()) {
             let op = match local {
                 "alpha" => Some(ColorTransformOp::Alpha(v)),
@@ -738,6 +750,20 @@ pub(crate) fn color_transform_ops_from_children(
         let RawKind::Element { name, attrs, .. } = &tree.node(child).kind else {
             continue;
         };
+        // `a:gamma`/`a:invGamma` carry no `@val`, so they are matched
+        // before the `val`-bearing arm below (which `continue`s past any
+        // child without one).
+        match local_tag(name) {
+            b"gamma" => {
+                ops.push(ColorTransformOp::Gamma);
+                continue;
+            }
+            b"invGamma" => {
+                ops.push(ColorTransformOp::InvGamma);
+                continue;
+            }
+            _ => {}
+        }
         let Some(v) = attrs
             .iter()
             .find(|a| a.name.as_slice() == b"val")
@@ -2214,6 +2240,101 @@ fn outer_shadow_attrs(attrs: &[RawAttr]) -> (i64, i64, i64) {
     (attr_i64(b"blurRad"), attr_i64(b"dist"), attr_i64(b"dir"))
 }
 
+/// Those of `children` that are an ECMA-376 `EG_ColorChoice` member, in
+/// document order — the same four members this module resolves anywhere
+/// else (`a:schemeClr`/`a:srgbClr`/`a:sysClr`/`a:prstClr`; `a:hslClr`/
+/// `a:scrgbClr` remain unresolved everywhere in this crate, unchanged).
+/// Most `EG_ColorChoice`-bearing parents (`a:outerShdw`, `a:solidFill`)
+/// permit exactly one; [`bg_style_slot_blip_duotone`]'s own `a:duotone`
+/// is the one parent that requires exactly **two**, which is why this
+/// returns the whole ordered list rather than just the first match.
+fn color_choice_children(tree: &RawTree, children: &[usize]) -> Vec<usize> {
+    children
+        .iter()
+        .copied()
+        .filter(|&c| {
+            matches!(&tree.node(c).kind, RawKind::Element { name, .. }
+                if matches!(local_tag(name), b"schemeClr" | b"srgbClr" | b"sysClr" | b"prstClr"))
+        })
+        .collect()
+}
+
+/// Resolve one already-located `EG_ColorChoice` element node that sits
+/// inside a *theme* style-matrix entry, performing the `phClr`
+/// substitution against `ref_color` (the referencing site's own color
+/// child — a shape's `a:effectRef`/`a:fillRef` color, or a background's
+/// `p:bgRef` color). When the node is `<a:schemeClr val="phClr">`,
+/// substituting `phClr` means substituting the **entire** reference: its
+/// base color, its own transform ops first, then this node's own
+/// transform-child ops on top — one ordered chain, the exact composition
+/// this module's own top doc comment states and that
+/// [`resolve_shape_line_color_full`]/[`resolve_bg_full`] already use for
+/// the fill and line categories. A literal `srgbClr`/`sysClr`/`prstClr`,
+/// or a non-`phClr` `schemeClr`, resolves entirely on its own and
+/// `ref_color` goes unused.
+///
+/// `None` for a node that is not one of the four resolvable
+/// `EG_ColorChoice` members, a missing/malformed `@val`/`@lastClr`, an
+/// unknown `a:prstClr` name, or a base color that does not resolve
+/// through `clr_map`/`scheme` — an honest unresolved, never a guess.
+///
+/// Extracted from [`effect_style_slot_outer_shadow`] (its sole original
+/// home) when [`bg_style_slot_blip_duotone`] needed the identical
+/// `phClr`-substituting resolution for each of an `a:duotone`'s own two
+/// color children — one resolver, two callers, rather than a second
+/// parallel copy of the substitution rule.
+fn resolve_phclr_color_node(
+    tree: &RawTree,
+    color_node: usize,
+    ref_color: &FillRef,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedColor> {
+    let RawKind::Element {
+        name: color_name,
+        attrs: color_attrs,
+        ..
+    } = &tree.node(color_node).kind
+    else {
+        return None;
+    };
+    let attr_str = |name: &[u8]| -> Option<String> {
+        color_attrs
+            .iter()
+            .find(|a| a.name.as_slice() == name)
+            .and_then(|a| std::str::from_utf8(&a.value_raw).ok())
+            .map(str::to_string)
+    };
+    let entry_ops = color_transform_ops_from_children(tree, color_node);
+    let (base, ops) = match local_tag(color_name) {
+        b"schemeClr" => {
+            let val = attr_str(b"val")?;
+            if val == "phClr" {
+                let mut ops = ref_color.transforms.clone();
+                ops.extend(entry_ops);
+                (ref_color.base.clone(), ops)
+            } else {
+                (FillColorRef::Scheme(val), entry_ops)
+            }
+        }
+        b"srgbClr" => (
+            FillColorRef::Srgb(parse_hex_rgb(&attr_str(b"val")?)?),
+            entry_ops,
+        ),
+        b"sysClr" => (
+            FillColorRef::Srgb(parse_hex_rgb(&attr_str(b"lastClr")?)?),
+            entry_ops,
+        ),
+        b"prstClr" => (
+            FillColorRef::Srgb(preset_color_rgb(&attr_str(b"val")?)?),
+            entry_ops,
+        ),
+        _ => return None,
+    };
+    let rgb = resolve_fill_color_ref(&base, clr_map, scheme)?;
+    Some(apply_color_transforms((rgb.r, rgb.g, rgb.b), &ops))
+}
+
 /// If `a:fmtScheme/a:effectStyleLst`'s `idx`-th entry authors an
 /// `a:effectLst/a:outerShdw`, resolve it fully against `ref_color` (the
 /// shape's own `a:effectRef` child color): parse `blurRad`/`dist`/`dir`
@@ -2250,57 +2371,8 @@ pub fn effect_style_slot_outer_shadow(
     let (blur_emu, dist, dir) = outer_shadow_attrs(attrs);
     // The a:outerShdw's own EG_ColorChoice child (required by schema;
     // absent -> unresolvable, not defaulted).
-    let color_node = children.iter().copied().find(|&c| {
-        matches!(&theme_tree.node(c).kind, RawKind::Element { name, .. }
-            if matches!(local_tag(name), b"schemeClr" | b"srgbClr" | b"sysClr" | b"prstClr"))
-    })?;
-    let RawKind::Element {
-        name: color_name,
-        attrs: color_attrs,
-        ..
-    } = &theme_tree.node(color_node).kind
-    else {
-        return None;
-    };
-    let attr_str = |name: &[u8]| -> Option<String> {
-        color_attrs
-            .iter()
-            .find(|a| a.name.as_slice() == name)
-            .and_then(|a| std::str::from_utf8(&a.value_raw).ok())
-            .map(str::to_string)
-    };
-    let entry_ops = color_transform_ops_from_children(theme_tree, color_node);
-    let (base, ops) = match local_tag(color_name) {
-        b"schemeClr" => {
-            let val = attr_str(b"val")?;
-            if val == "phClr" {
-                // Substituting phClr means substituting the entire
-                // effectRef color reference: its base, its own ops
-                // first, then the entry's own ops on top (the module
-                // docs' composition note, same as fill/line).
-                let mut ops = ref_color.transforms.clone();
-                ops.extend(entry_ops);
-                (ref_color.base.clone(), ops)
-            } else {
-                (FillColorRef::Scheme(val), entry_ops)
-            }
-        }
-        b"srgbClr" => (
-            FillColorRef::Srgb(parse_hex_rgb(&attr_str(b"val")?)?),
-            entry_ops,
-        ),
-        b"sysClr" => (
-            FillColorRef::Srgb(parse_hex_rgb(&attr_str(b"lastClr")?)?),
-            entry_ops,
-        ),
-        b"prstClr" => (
-            FillColorRef::Srgb(preset_color_rgb(&attr_str(b"val")?)?),
-            entry_ops,
-        ),
-        _ => return None,
-    };
-    let rgb = resolve_fill_color_ref(&base, clr_map, scheme)?;
-    let color = apply_color_transforms((rgb.r, rgb.g, rgb.b), &ops);
+    let color_node = *color_choice_children(theme_tree, children).first()?;
+    let color = resolve_phclr_color_node(theme_tree, color_node, ref_color, clr_map, scheme)?;
     let (dx_emu, dy_emu) = shadow_offset_emu(dist, dir);
     Some(ResolvedOuterShadow {
         color,
@@ -2359,6 +2431,36 @@ fn shape_direct_outer_shadow(
         .find(|e| element_local_name(&e.bytes) == Some(b"effectLst".as_slice()))
         .map(|e| e.bytes.as_slice())?;
     let text = std::str::from_utf8(effect_lst_bytes).ok()?;
+    outer_shadow_in_effect_lst_text(text, clr_map, scheme)
+}
+
+/// The shared tail every direct (non-style-matrix) `a:effectLst` reader in
+/// this module runs once it has located that element's own text span:
+/// find its `a:outerShdw` child, read `blurRad`/`dist`/`dir` off the
+/// child's own start tag ([`extract_own_attr`]), and resolve its own
+/// `EG_ColorChoice` color child ([`color_ref_in`]) -- the exact body
+/// [`shape_direct_outer_shadow`] always ran inline, now shared with three
+/// more direct-`a:effectLst` contexts that differ only in how they locate
+/// the `a:effectLst` span itself, never in what happens once it is found:
+/// a run's own `a:rPr/a:effectLst` (`xenon_core::text`'s run-shadow tier
+/// 1, via [`run_direct_outer_shadow`]), a placeholder shape's own
+/// `a:lstStyle` level `a:defRPr/a:effectLst` ([`lst_style_level_outer_
+/// shadow`], tier 2), and the master `p:txStyles` level `a:defRPr/
+/// a:effectLst` ([`master_tx_style_outer_shadow`], tier 3) -- the same
+/// three-tier placeholder/master chain [`resolve_lst_style_level_color`]/
+/// [`resolve_master_tx_style_color`] already ride for text color, one
+/// property category over. `None` when `text` has no `a:outerShdw` at all
+/// (including the schema-legal empty `<a:effectLst/>`) or its color
+/// doesn't resolve -- never fabricated, same posture every sibling reader
+/// in this module already takes. A `phClr` color here does not resolve
+/// (there is no style-matrix substitution source at any of these four
+/// direct-authoring sites) -- an honest unresolved, not a guess, the same
+/// note [`shape_direct_outer_shadow`]'s own doc comment already makes.
+fn outer_shadow_in_effect_lst_text(
+    text: &str,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedOuterShadow> {
     let shdw_start = find_tag_start(text, "outerShdw")?;
     let shdw_end = find_tag_close(text, shdw_start, "outerShdw")?;
     let attr_i64 = |name: &str| -> i64 {
@@ -2377,6 +2479,145 @@ fn shape_direct_outer_shadow(
         dy_emu,
         blur_emu,
     })
+}
+
+/// A run's own direct `a:rPr/a:effectLst/a:outerShdw`, fully resolved --
+/// [`shape_direct_outer_shadow`]'s run-level sibling, tier 1 of
+/// `xenon_core::text`'s run-shadow placeholder/master chain (that module's
+/// own doc comment has the full three-tier account). `r_pr_bag` is a
+/// run's own [`xenon_model::tree::RunProps::unknown`] bag -- that field's
+/// own doc comment already lists `a:effectLst`/`a:effectDag` among the
+/// unmodeled children preserved there verbatim, exactly the same
+/// "unlifted, byte-preserved" posture [`shape_direct_outer_shadow`]'s own
+/// `sp_pr_bag` argument already has for a shape's `p:spPr`. Scanned the
+/// same way: find the bag's own `a:effectLst` entry, then [`outer_shadow_
+/// in_effect_lst_text`]. `None` when the run authors no `a:effectLst` at
+/// all, an effect list with no `a:outerShdw` (including the schema-legal
+/// empty `<a:effectLst/>`), or an unresolvable color.
+///
+/// `pub(crate)`, not `pub`: only `xenon_core::text`'s own run-shadow
+/// resolver calls this, the identical cross-module-but-same-crate
+/// visibility [`color_ref_in`] already has for its own callers one module
+/// over.
+#[must_use]
+pub(crate) fn run_direct_outer_shadow(
+    r_pr_bag: &UnknownBag,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedOuterShadow> {
+    let effect_lst_bytes = r_pr_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"effectLst".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    let text = std::str::from_utf8(effect_lst_bytes).ok()?;
+    outer_shadow_in_effect_lst_text(text, clr_map, scheme)
+}
+
+/// [`lst_style_level_solid_fill`]'s effect-category sibling: a
+/// placeholder shape's own bag-preserved `a:lstStyle`'s `a:lvlNpPr/
+/// a:defRPr/a:effectLst/a:outerShdw` at `level`, fully resolved -- tier 2
+/// of `xenon_core::text`'s run-shadow placeholder/master chain (reached
+/// only when a run's own direct `a:rPr/a:effectLst`,
+/// [`run_direct_outer_shadow`], resolves nothing), walked through the
+/// identical [`xenon_layout::placeholder::resolve_placeholder_property`]
+/// layout-then-master matching walk the text-COLOR tier
+/// ([`resolve_lst_style_level_color`]) already rides. Same nested
+/// [`find_tag_start`]/[`find_tag_close`] navigation as [`lst_style_level_
+/// solid_fill`] down to the level entry's own `a:defRPr`, with [`outer_
+/// shadow_in_effect_lst_text`] standing in for that function's own
+/// trailing `a:solidFill`/[`color_ref_in`] step. `None` under the same
+/// conditions [`lst_style_level_solid_fill`]'s own doc comment lists (no
+/// `a:lstStyle`, no entry at this level, no `a:defRPr/a:effectLst/
+/// a:outerShdw` there, or an unresolvable color).
+#[must_use]
+pub fn lst_style_level_outer_shadow(
+    body_bag: &UnknownBag,
+    level: u8,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedOuterShadow> {
+    let lst_style_bytes = body_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"lstStyle".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    let text = std::str::from_utf8(lst_style_bytes).ok()?;
+    let lvl_tag = lvl_ppr_tag_name(level);
+    let lvl_start = find_tag_start(text, &lvl_tag)?;
+    let lvl_end = find_tag_close(text, lvl_start, &lvl_tag)?;
+    let lvl_text = &text[lvl_start..lvl_end];
+    let def_rpr_start = find_tag_start(lvl_text, "defRPr")?;
+    let def_rpr_end = find_tag_close(lvl_text, def_rpr_start, "defRPr")?;
+    let def_rpr_text = &lvl_text[def_rpr_start..def_rpr_end];
+    let effect_lst_start = find_tag_start(def_rpr_text, "effectLst")?;
+    let effect_lst_end = find_tag_close(def_rpr_text, effect_lst_start, "effectLst")?;
+    outer_shadow_in_effect_lst_text(
+        &def_rpr_text[effect_lst_start..effect_lst_end],
+        clr_map,
+        scheme,
+    )
+}
+
+/// [`master_tx_style_solid_fill`]'s effect-category sibling: the master
+/// `p:txStyles` chain's own text-SHADOW tier -- tier 3, and the terminal
+/// tier, of `xenon_core::text`'s run-shadow placeholder/master chain,
+/// reached only when neither a run's own direct `a:rPr/a:effectLst`
+/// ([`run_direct_outer_shadow`]) nor the matching layout/master
+/// placeholder SHAPE's own `a:lstStyle` ([`lst_style_level_outer_shadow`])
+/// resolves anything.
+///
+/// **The real, pixel-verified gap this tier closes**: `Test_Examples/
+/// pptx/poi_45541_Footer.pptx` slide1's own title run (`"Removing
+/// financing obstacles through project structuring"`) authors no
+/// `a:rPr/a:effectLst` of its own, and its slide/layout/master title
+/// placeholder's own `a:lstStyle` is empty at every level too -- yet real
+/// PowerPoint still renders the same soft drop shadow behind it that the
+/// slide's own directly-shadowed attribution runs (`"Antonio Vives"` and
+/// its siblings, each with a real `a:rPr/a:effectLst/a:outerShdw` of their
+/// own) already show, because that shadow lives one tier further out
+/// still, on the slideMaster's own `<p:txStyles><p:titleStyle>
+/// <a:lvl1pPr><a:defRPr><a:effectLst><a:outerShdw blurRad="38100"
+/// dist="38100" dir="2700000".../></a:effectLst></a:defRPr></a:lvl1pPr>`
+/// -- the identical `blurRad`/`dist`/`dir` triple the direct runs author,
+/// confirming this is the same shadow, inherited rather than re-authored.
+///
+/// Scans `master_tree`'s own source bytes exactly like [`master_tx_style_
+/// solid_fill`] (`p:txStyles` -> the matching `{title,body,other}Style`
+/// list -> that list's own `a:lvlNpPr` entry at `level` -> that level's
+/// own `a:defRPr`), with [`outer_shadow_in_effect_lst_text`] standing in
+/// for that function's own trailing `a:solidFill`/[`color_ref_in`] step.
+/// `None` at any missing step -- never fabricated.
+#[must_use]
+pub fn master_tx_style_outer_shadow(
+    master_tree: &RawTree,
+    ph_type: Option<&str>,
+    level: u8,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedOuterShadow> {
+    let text = std::str::from_utf8(master_tree.src()).ok()?;
+    let tx_styles_start = find_tag_start(text, "txStyles")?;
+    let tx_styles_end = find_tag_close(text, tx_styles_start, "txStyles")?;
+    let tx_styles_text = &text[tx_styles_start..tx_styles_end];
+    let style_tag = tx_style_tag_name(ph_type);
+    let style_start = find_tag_start(tx_styles_text, style_tag)?;
+    let style_end = find_tag_close(tx_styles_text, style_start, style_tag)?;
+    let style_text = &tx_styles_text[style_start..style_end];
+    let lvl_tag = lvl_ppr_tag_name(level);
+    let lvl_start = find_tag_start(style_text, &lvl_tag)?;
+    let lvl_end = find_tag_close(style_text, lvl_start, &lvl_tag)?;
+    let lvl_text = &style_text[lvl_start..lvl_end];
+    let def_rpr_start = find_tag_start(lvl_text, "defRPr")?;
+    let def_rpr_end = find_tag_close(lvl_text, def_rpr_start, "defRPr")?;
+    let def_rpr_text = &lvl_text[def_rpr_start..def_rpr_end];
+    let effect_lst_start = find_tag_start(def_rpr_text, "effectLst")?;
+    let effect_lst_end = find_tag_close(def_rpr_text, effect_lst_start, "effectLst")?;
+    outer_shadow_in_effect_lst_text(
+        &def_rpr_text[effect_lst_start..effect_lst_end],
+        clr_map,
+        scheme,
+    )
 }
 
 /// Fully resolve a shape's outer drop shadow: its own direct
@@ -3127,12 +3368,13 @@ pub fn bg_style_slot_phclr_ops(theme_tree: &RawTree, idx: u32) -> Option<Vec<Col
 /// job, not this function's), same present-but-wrong-kind posture as
 /// that sibling.
 ///
-/// **`a:duotone` (or any other blip-effect child) is deliberately not
-/// read or applied here at all** -- a `phClr`-substituted two-color
-/// recolor of the raw image, a real, separate, disclosed gap (see this
-/// module's own top doc comment / `docs/PROGRESS.md`'s entry for this
-/// run): the caller paints the raw, un-recolored image bytes, a real
-/// improvement over the prior fully-blank background even without it.
+/// This function reads only the `r:embed` id; the same `a:blip`'s own
+/// `a:duotone` recolor child is [`bg_style_slot_blip_duotone`]'s job (a
+/// dedicated, independent sibling reader, the same one-reader-per-
+/// parameter split [`bg_style_slot_blip_tile`]/
+/// [`bg_style_slot_blip_fill_rect`] already have). Other `a:blip` effect
+/// children (`a:alphaModFix`, `a:biLevel`, `a:clrChange`, `a:lum`, ...)
+/// remain deliberately unread -- disclosed gaps, unchanged by this run.
 #[must_use]
 pub fn bg_style_slot_blip_embed(theme_tree: &RawTree, idx: u32) -> Option<String> {
     let node = if idx > 1000 {
@@ -3143,6 +3385,109 @@ pub fn bg_style_slot_blip_embed(theme_tree: &RawTree, idx: u32) -> Option<String
     let text = std::str::from_utf8(theme_tree.bytes(theme_tree.node(node).span)).ok()?;
     let blip_start = find_tag_start(text, "blip")?;
     extract_own_attr(text, blip_start, "r:embed")
+}
+
+/// An `a:duotone` blip effect fully resolved to its own two endpoint
+/// colors -- ECMA-376 §20.1.8.23. `a:duotone` maps the source image's
+/// own *luminance* onto a two-color ramp: a pixel of luminance 0 (black)
+/// paints [`ResolvedDuotone::color1`], a pixel of luminance 1 (white)
+/// paints [`ResolvedDuotone::color2`], and every value between
+/// interpolates linearly, per channel. It is a recolor of the whole
+/// image, not a tint applied over it -- the source image's own hues are
+/// discarded entirely, only its luminance survives.
+///
+/// Resolution happens here, at the theme layer, so the raster layer
+/// receives two plain sRGB colors and never needs a color resolver of its
+/// own -- the same "resolve in core, carry a typed value, apply at paint
+/// time" split [`crate::theme::shape_blip_fill_grayscl`] ->
+/// `xenon_raster::image::apply_grayscale` already established for
+/// `a:grayscl`. `xenon_raster::image::apply_duotone` is the pixel half.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedDuotone {
+    /// The `a:duotone`'s **first** color child, fully resolved -- the
+    /// color a fully *black* source pixel (luminance 0) paints.
+    pub color1: ResolvedColor,
+    /// The `a:duotone`'s **second** color child, fully resolved -- the
+    /// color a fully *white* source pixel (luminance 255) paints.
+    pub color2: ResolvedColor,
+}
+
+/// [`bg_style_slot_blip_embed`]'s own `a:duotone` sibling: the same
+/// resolved style-matrix `blipFill` entry's `a:blip/a:duotone` recolor
+/// effect, both of its color children fully resolved against
+/// `ref_color` (the `p:bgRef`'s own color child, the `phClr` substitution
+/// source) via [`resolve_phclr_color_node`] -- the identical
+/// `phClr`-substitution + transform-op composition
+/// [`effect_style_slot_outer_shadow`] performs for the effect category,
+/// literally the same function, not a parallel copy.
+///
+/// The motivating real fixture is `Test_Examples/pptx/
+/// lo_sd_tdf123684.pptx`, whose `slideMaster1.xml` authors `<p:bgRef
+/// idx="1003"><a:schemeClr val="bg2"/></p:bgRef>` against a theme whose
+/// `a:bgFillStyleLst`'s third entry is the `a:blipFill` whose blip reads
+/// (confirmed verbatim against that file's own `ppt/theme/theme1.xml`,
+/// not assumed):
+///
+/// ```xml
+/// <a:blip r:embed="rId1"><a:duotone>
+///   <a:schemeClr val="phClr"><a:shade val="69000"/><a:hueMod val="108000"/>
+///     <a:satMod val="164000"/><a:lumMod val="74000"/></a:schemeClr>
+///   <a:schemeClr val="phClr"><a:tint val="96000"/><a:hueMod val="88000"/>
+///     <a:satMod val="140000"/><a:lumMod val="132000"/></a:schemeClr>
+/// </a:duotone></a:blip>
+/// ```
+///
+/// Both children are `phClr`, so both substitute that `p:bgRef`'s own
+/// `<a:schemeClr val="bg2"/>` -> `p:clrMap` `bg2="dk2"` -> theme1's own
+/// `a:dk2` `<a:srgbClr val="1E5155"/>`, each then running its own
+/// four-op chain. Before this run the raw, un-recolored JPEG painted
+/// instead, which is why that slide differed from real PowerPoint on
+/// essentially every pixel even though its geometry was already right.
+///
+/// `None` when `idx` addresses a non-`blipFill` entry, when that entry's
+/// blip authors no `a:duotone` at all (the overwhelmingly common case --
+/// paint the decoded image unrecolored, exactly as before), when the
+/// `a:duotone` carries fewer than two resolvable `EG_ColorChoice`
+/// children (schema requires exactly two; a malformed one is an honest
+/// unresolved, never a half-applied recolor), or when either color fails
+/// to resolve.
+///
+/// **Scope**: the style-matrix-indirected *background* path only. A
+/// duotone on a direct `p:bgPr/a:blipFill`, on a shape's own
+/// `a:blipFill`, or on a `p:pic`'s blip is not read here -- disclosed,
+/// unchanged gaps (a direct, non-style-matrix site also has no `phClr`
+/// substitution source at all, so it would need its own literal-color-only
+/// contract rather than this function's).
+#[must_use]
+pub fn bg_style_slot_blip_duotone(
+    theme_tree: &RawTree,
+    idx: u32,
+    ref_color: &FillRef,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedDuotone> {
+    let node = if idx > 1000 {
+        find_style_list_blip_node(theme_tree, b"bgFillStyleLst", idx - 1000)
+    } else {
+        find_style_list_blip_node(theme_tree, b"fillStyleLst", idx)
+    }?;
+    // `a:blip` is a direct child of `a:blipFill`, and `a:duotone` a
+    // direct child of that -- direct-child lookups (not a recursive
+    // descent) so a sibling fill mode's own nested colors can never be
+    // mistaken for the duotone's.
+    let blip = element_child_by_local_name(theme_tree, node, b"blip")?;
+    let duotone = element_child_by_local_name(theme_tree, blip, b"duotone")?;
+    let RawKind::Element { children, .. } = &theme_tree.node(duotone).kind else {
+        return None;
+    };
+    let colors = color_choice_children(theme_tree, children);
+    // Exactly two, in document order: first = luminance 0, second =
+    // luminance 1. Fewer than two cannot be interpolated between.
+    let (&n1, &n2) = (colors.first()?, colors.get(1)?);
+    Some(ResolvedDuotone {
+        color1: resolve_phclr_color_node(theme_tree, n1, ref_color, clr_map, scheme)?,
+        color2: resolve_phclr_color_node(theme_tree, n2, ref_color, clr_map, scheme)?,
+    })
 }
 
 /// [`bg_style_slot_blip_embed`]'s own `a:tile` sibling -- the same
@@ -7884,6 +8229,157 @@ mod tests {
         );
     }
 
+    // -- run_direct_outer_shadow / lst_style_level_outer_shadow /
+    //    master_tx_style_outer_shadow (the run-level text-shadow chain) --
+
+    /// `Test_Examples/pptx/poi_45541_Footer.pptx` slide1's own attribution
+    /// run (`"Antonio Vives"`, and every sibling run in that text box)
+    /// carries this exact `a:rPr/a:effectLst` verbatim -- tier 1 of the
+    /// run-shadow chain, and the real fixture proof for
+    /// [`run_direct_outer_shadow`] itself.
+    #[test]
+    fn run_direct_outer_shadow_reads_the_real_poi_45541_footer_attribution_run_entry() {
+        let (scheme, map) = scheme_and_map();
+        let bag = bag_with(
+            br#"<a:effectLst><a:outerShdw blurRad="38100" dist="38100" dir="2700000" algn="tl"><a:srgbClr val="000000"/></a:outerShdw></a:effectLst>"#,
+        );
+        let shadow = run_direct_outer_shadow(&bag, &map, &scheme)
+            .expect("the run's own direct a:effectLst resolves");
+        assert_eq!(
+            (shadow.color.r, shadow.color.g, shadow.color.b, shadow.color.a),
+            (0, 0, 0, 255),
+            "opaque black, the real fixture's own literal srgbClr"
+        );
+        // Cross-checked against the same trusted trig primitive every
+        // other shadow reader in this module already delegates to, not
+        // hand-rounded -- dir=2700000 (45 degrees) has no exact integer
+        // decomposition, unlike the dir=0/dir=5400000 fixtures this
+        // module's other shadow tests use.
+        assert_eq!(
+            (shadow.dx_emu, shadow.dy_emu, shadow.blur_emu),
+            (
+                shadow_offset_emu(38_100, 2_700_000).0,
+                shadow_offset_emu(38_100, 2_700_000).1,
+                38_100
+            )
+        );
+    }
+
+    /// A run whose `a:rPr` bag has no `a:effectLst` entry at all (the real
+    /// fixture's own title run, `"Removing financing obstacles..."`, whose
+    /// `a:rPr` authors only `a:solidFill`/`a:cs`) -- `None`, "nothing
+    /// authored here", not a fabricated shadow; this is exactly the case
+    /// the placeholder/master chain (`xenon_core::text`) must fall through
+    /// on.
+    #[test]
+    fn run_direct_outer_shadow_none_when_the_run_authors_no_effectlst() {
+        let (scheme, map) = scheme_and_map();
+        let bag = bag_with(
+            br#"<a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:cs typeface="Times New Roman"/>"#,
+        );
+        assert_eq!(run_direct_outer_shadow(&bag, &map, &scheme), None);
+    }
+
+    /// An authored-but-empty `<a:effectLst/>` is a real, explicit "no
+    /// effects" declaration -- `None`, same posture
+    /// [`shape_direct_outer_shadow`]'s own empty-list case already takes,
+    /// and (unlike the no-`a:effectLst`-at-all case above) this one must
+    /// NOT let the placeholder/master chain continue past it once threaded
+    /// through `xenon_core::text` -- direct properties win full stop.
+    #[test]
+    fn run_direct_outer_shadow_none_for_an_explicit_empty_effectlst() {
+        let (scheme, map) = scheme_and_map();
+        let bag = bag_with(br#"<a:effectLst/>"#);
+        assert_eq!(run_direct_outer_shadow(&bag, &map, &scheme), None);
+    }
+
+    #[test]
+    fn lst_style_level_outer_shadow_reads_a_placeholder_lst_style_level_entry() {
+        let (scheme, map) = scheme_and_map();
+        let bag = bag_with(
+            br#"<a:lstStyle><a:lvl1pPr><a:defRPr><a:effectLst><a:outerShdw blurRad="12700" dist="10000" dir="0"><a:srgbClr val="FF0000"><a:alpha val="50000"/></a:srgbClr></a:outerShdw></a:effectLst></a:defRPr></a:lvl1pPr></a:lstStyle>"#,
+        );
+        let shadow = lst_style_level_outer_shadow(&bag, 0, &map, &scheme)
+            .expect("the placeholder's own lstStyle level entry resolves");
+        assert_eq!(
+            (
+                shadow.color.r,
+                shadow.color.g,
+                shadow.color.b,
+                shadow.color.a,
+                shadow.dx_emu,
+                shadow.dy_emu,
+                shadow.blur_emu
+            ),
+            (255, 0, 0, 128, 10_000, 0, 12_700),
+            "dir=0 decomposes dist=10000 to (+10000, 0), same as this module's own \
+             shape-level outerShdw tests"
+        );
+    }
+
+    /// A level with no matching `a:lvlNpPr` entry resolves `None` --
+    /// "nothing to inherit at this level", the identical posture every
+    /// sibling `lst_style_level_*` reader in this module already takes.
+    #[test]
+    fn lst_style_level_outer_shadow_none_when_the_level_has_no_entry() {
+        let (scheme, map) = scheme_and_map();
+        let bag = bag_with(
+            br#"<a:lstStyle><a:lvl1pPr><a:defRPr><a:effectLst><a:outerShdw blurRad="100" dist="100" dir="0"><a:srgbClr val="111111"/></a:outerShdw></a:effectLst></a:defRPr></a:lvl1pPr></a:lstStyle>"#,
+        );
+        assert_eq!(lst_style_level_outer_shadow(&bag, 1, &map, &scheme), None);
+    }
+
+    /// `Test_Examples/pptx/poi_45541_Footer.pptx` slide1's own title run
+    /// (`"Removing financing obstacles through project structuring"`)
+    /// authors no `a:rPr/a:effectLst` of its own, and its slide/layout/
+    /// master title placeholder's own `a:lstStyle` is empty at every
+    /// level -- yet real PowerPoint still renders the same shadow behind
+    /// it as the slide's own directly-shadowed attribution runs, because
+    /// this exact `<p:titleStyle><a:lvl1pPr><a:defRPr><a:effectLst>` entry
+    /// (verbatim from the real `ppt/slideMasters/slideMaster1.xml`, same
+    /// `blurRad`/`dist`/`dir` triple the direct runs author) is where it
+    /// actually lives. The real, pixel-verified root cause this whole
+    /// chain closes.
+    #[test]
+    fn master_tx_style_outer_shadow_reads_the_real_poi_45541_footer_title_style_entry() {
+        let (scheme, map) = scheme_and_map();
+        let master = master_tree_with(
+            br#"<p:txStyles><p:titleStyle><a:lvl1pPr algn="ctr"><a:defRPr sz="4400"><a:effectLst><a:outerShdw blurRad="38100" dist="38100" dir="2700000" algn="tl"><a:srgbClr val="000000"/></a:outerShdw></a:effectLst></a:defRPr></a:lvl1pPr></p:titleStyle><p:bodyStyle/><p:otherStyle/></p:txStyles>"#,
+        );
+        let shadow = master_tx_style_outer_shadow(&master, Some("title"), 0, &map, &scheme)
+            .expect("the master titleStyle's own lvl1 entry resolves");
+        assert_eq!(
+            (shadow.color.r, shadow.color.g, shadow.color.b, shadow.color.a),
+            (0, 0, 0, 255)
+        );
+        assert_eq!(shadow.blur_emu, 38_100);
+        // A `ctrTitle`-typed placeholder shares the same `titleStyle`
+        // list (LR-A1's own type-equivalence class) -- `body` must not.
+        assert_eq!(
+            master_tx_style_outer_shadow(&master, Some("ctrTitle"), 0, &map, &scheme)
+                .map(|s| s.blur_emu),
+            Some(38_100)
+        );
+        assert_eq!(
+            master_tx_style_outer_shadow(&master, Some("body"), 0, &map, &scheme),
+            None,
+            "bodyStyle authors no effectLst in this fixture -- must not leak titleStyle's"
+        );
+    }
+
+    /// A master with no `p:txStyles` element at all resolves `None`, never
+    /// a panic -- the identical posture [`master_tx_style_solid_fill_none_
+    /// when_no_txstyles_at_all`] already establishes for the color tier.
+    #[test]
+    fn master_tx_style_outer_shadow_none_when_no_txstyles_at_all() {
+        let (scheme, map) = scheme_and_map();
+        let master = master_tree_with(b"");
+        assert_eq!(
+            master_tx_style_outer_shadow(&master, Some("title"), 0, &map, &scheme),
+            None
+        );
+    }
+
     // ---- soft edge (a:softEdge@rad direct / p:style/a:effectRef) ----
 
     /// A dedicated `a:effectStyleLst` fixture for the soft-edge tests below
@@ -9407,8 +9903,34 @@ mod tests {
             "the first stop's own bg1, unshaded, must resolve to dk2's 0066CC"
         );
         assert_eq!(resolved.stops[1].pos, 100_000);
-        let expected_second_stop =
-            apply_color_transforms((0x00, 0x66, 0xCC), &[ColorTransformOp::Shade(46_275)]);
+        // The master authors this stop as the legacy triple
+        // `<a:gamma/><a:shade val="46275"/><a:invGamma/>`, so all three
+        // ops must survive into the resolved chain in document order --
+        // `a:gamma`/`a:invGamma` are NOT no-ops around a linear-light
+        // `a:shade`; they are exactly what makes this stop render as a
+        // plain gamma-space multiply (`L(D(L(D(c))*v)) = c*v`). See
+        // xenon_layout::color's module docs.
+        let expected_second_stop = apply_color_transforms(
+            (0x00, 0x66, 0xCC),
+            &[
+                ColorTransformOp::Gamma,
+                ColorTransformOp::Shade(46_275),
+                ColorTransformOp::InvGamma,
+            ],
+        );
+        // ...and that net effect is the direct gamma-space multiply real
+        // PowerPoint's own export shows at this stop (measured
+        // (0, 16.2, 31.4) at the shaded end of master "Rectangle 5",
+        // whose identically-shaped chain uses val=15294).
+        assert_eq!(
+            (
+                expected_second_stop.r,
+                expected_second_stop.g,
+                expected_second_stop.b
+            ),
+            (0x00, 0x2F, 0x5E),
+            "gamma+shade+invGamma must collapse to c*v = (0, 102*0.46275, 204*0.46275)"
+        );
         assert_eq!(
             (
                 resolved.stops[1].color.r,
@@ -9422,15 +9944,17 @@ mod tests {
             ),
             "the second stop's own bg1 shaded 46275% must resolve through the same \
              apply_color_transforms path a shape's own gradient stops already use \
-             (a:gamma/a:invGamma silently skipped, same disclosed scope gap as \
-             every other color-bearing element in this module -- this gap turned out \
-             not to matter for the resulting color here, since a:gamma/a:invGamma are \
-             both no-op identity transforms around a:shade in real PowerPoint's own \
-             gamma-space reading; what *did* matter, and was the dominant real-world \
-             fidelity blocker for this fixture family (poi_45541_Footer/Header.pptx, \
-             poi_45545_Comment.pptx) until fixed, was apply_color_transforms itself \
-             computing a:shade in linear light instead of directly on gamma-encoded \
-             channel bytes -- see xenon_layout::color's module docs' \"gamma-space, \
+             with a:gamma/a:invGamma now READ and APPLIED rather than skipped. \
+             Those two ops are the whole reason this fixture family \
+             (poi_45541_Footer/Header.pptx, poi_45545_Comment.pptx) renders its \
+             shaded stops as a plain gamma-space multiply: a:shade itself is \
+             linear-light (B.7's literal text, confirmed per-pixel against real \
+             PowerPoint on a *bare* a:shade in python-pptx_test_slides.pptx), and \
+             the legacy <a:gamma/>...<a:invGamma/> wrapper PowerPoint's own \
+             binary-.ppt converter emits collapses it to c*v. Treating the wrapper \
+             as a no-op and making a:shade itself gamma-space reproduces this \
+             fixture byte-identically but breaks every bare a:shade in the corpus \
+             -- see xenon_layout::color's module docs' \"gamma-space, \
              not linear-light\" note for the corpus pixel evidence)"
         );
     }

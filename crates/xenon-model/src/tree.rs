@@ -1793,6 +1793,33 @@ pub struct GraphicFrame {
     /// kept as-is rather than switched over in this slice — see that
     /// module's own doc comment).
     pub table: Option<Table>,
+    /// `p:graphicFrame/a:graphic/a:graphicData/p:oleObj@spid`, mined
+    /// separately from [`Self::graphic_ref`] rather than folded into
+    /// [`GraphicRef`] itself — that struct's own doc comment explains why
+    /// it deliberately stays kind-agnostic (`uri` only): `spid` is
+    /// `CT_OleObject`'s own attribute (ECMA-376 §19.3.2.4), meaningful
+    /// only for the one OLE/embedded-object sub-kind, not something every
+    /// `a:graphicData` child has an equivalent of. `None` covers both "not
+    /// an OLE frame at all" (a chart/table/SmartArt/unrecognized
+    /// extension — `p:oleObj` only ever exists inside an OLE-classified
+    /// `a:graphicData` to begin with, so this is `None` for every other
+    /// kind unconditionally, not a case this field's own reader needs to
+    /// gate on) and "an OLE frame whose own `p:oleObj` has no `spid`, or
+    /// an undecodable one" (rare — every real `Test_Examples/pptx/
+    /// poi_45541_Footer.pptx`-family fixture authors one).
+    ///
+    /// PowerPoint's own bridge from this value to a renderable preview
+    /// picture is the pre-OOXML VML compatibility layer: a slide's own
+    /// `vmlDrawing` relationship, when present, authors a `<v:shape
+    /// id="…">` whose `id` matches this `spid` verbatim, wrapping a
+    /// `<v:imagedata o:relid="…">` that resolves — through the VML part's
+    /// OWN separate `.rels` file — to the real image PowerPoint shows in
+    /// this frame's place (`p:oleObj`'s own `p:embed`/`p:link`/`r:id`
+    /// name only the opaque OLE payload itself, never a renderable
+    /// picture). See `xenon_core::vml`'s own module doc comment for the
+    /// full mechanism and `xenon_core::image::resolve_slide_ole_preview_images`
+    /// for where this field is actually consumed.
+    pub ole_spid: Option<String>,
     /// Unmodeled attributes.
     pub unknown_attrs: Vec<RawAttr>,
     /// Unmodeled children (`p:nvGraphicFramePr`, `a:graphic` in full, …),

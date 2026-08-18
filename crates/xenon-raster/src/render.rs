@@ -9,12 +9,13 @@
 //! parameter, not a new node kind" posture `gradients`/`styles` already
 //! established).
 
+use xenon_layout::color::{apply_color_transforms, ColorTransformOp};
 use xenon_layout::math::{emu_to_px_scaled, EMU_PER_PX_AT_SCALE_1, SCALE_FX_ONE};
 use xenon_layout::scene::{ObjectId, ResolvedScene};
 
 use crate::backend::{
     quad_polygon_device_points, ArrowKind, ArrowMarker, ArrowSize, BgFillRect, BgTileInfo,
-    GlyphRunPaint, ImageCrop, ImagePaint, LineEndArrows, LineEndMarkers, LinearGradient,
+    Duotone, GlyphRunPaint, ImageCrop, ImagePaint, LineEndArrows, LineEndMarkers, LinearGradient,
     PathGradient, QuadPath, RasterBackend, RectPath, Rgba8, RgbaBuf, ShadowPaint, SoftEdgePaint,
     StrokeStyle, TextDecoration, TinySkiaBackend,
 };
@@ -544,6 +545,45 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
     )
 }
 
+/// The shared "raw, still-encoded shape bytes -> paintable [`ImagePaint`]"
+/// decode dispatch, factored out of what used to be [`paint_scene`]'s own
+/// per-shape `images` lookup closure so its own OLE/embedded-object
+/// preview branch (see that branch's own comment on why it needs this
+/// exact chain, not a drifting second copy) can decode a resolved
+/// legacy-VML preview identically to how any ordinary `p:pic` decodes.
+/// PNG first, then, only on PNG failure, JPEG, then, only if both of
+/// those fail, GIF (`media-intake-004-gif-raster-decode.md`'s own
+/// dispatch order) on the same raw bytes — no format sniffing/magic-byte
+/// detection for any of those three, just the decoders in sequence. Only
+/// if *all three* fail does a fourth, distinct check run: SPEC-17
+/// MEDIA-REQ-3's metafile placeholder — a recognized EMF/WMF signature
+/// paints the fixed deterministic hatch instead of leaving the shape
+/// blank; anything still unrecognized returns `None`, painting nothing
+/// for the caller's own per-shape fallback logic to decide.
+///
+/// `crop`'s `l`/`t`/`r`/`b` insets apply to every one of the three real-
+/// decode arms (`a:srcRect` only ever describes a real decoded image's
+/// own bounds), never to the synthetic metafile hatch fallback (that
+/// placeholder's own doc comment: it is never cropped); `crop.grayscale`
+/// applies once, to freshly-decoded pixels only, the same real-decode-
+/// arms-only scope.
+fn decode_paintable_image(raw_bytes: &[u8], crop: ImageCrop) -> Option<ImagePaint> {
+    crate::image::decode_png(raw_bytes)
+        .or_else(|| crate::image::decode_jpeg(raw_bytes))
+        .or_else(|| crate::image::decode_gif(raw_bytes))
+        .map(|mut img| {
+            img.crop = crop;
+            if crop.grayscale {
+                crate::image::apply_grayscale(&mut img.premultiplied_rgba);
+            }
+            img
+        })
+        .or_else(|| {
+            crate::placeholder::sniff_metafile(raw_bytes)
+                .map(|_kind| crate::placeholder::metafile_placeholder())
+        })
+}
+
 /// Runs the whole paint pipeline (geometry resolution through every
 /// shape's own fill/gradient/stroke/glyph-run/image paint, RN-REQ-17
 /// z-order) and hands back the finalized straight-alpha RGBA8 pixel
@@ -657,6 +697,7 @@ fn paint_scene(
     background_image: Option<&[u8]>,
     background_tile: Option<&BgTileInfo>,
     background_fill_rect: Option<&BgFillRect>,
+    background_duotone: Option<&Duotone>,
     line_ends: &[(ObjectId, LineEndArrows)],
     shadows: &[(ObjectId, ShadowPaint)],
     soft_edges: &[(ObjectId, SoftEdgePaint)],
@@ -733,11 +774,30 @@ fn paint_scene(
     // stretch, unchanged for every background that authors no `a:fillRect`
     // inset at all).
     if let Some(bg_bytes) = background_image {
-        if let Some(image) =
+        if let Some(mut image) =
             crate::image::decode_png(bg_bytes).or_else(|| crate::image::decode_jpeg(bg_bytes))
         {
-            let tiled = background_tile
-                .is_some_and(|tile| paint_tiled_background(&mut backend, w, h, &image, tile, scale_fx));
+            // `a:blip/a:duotone` (ECMA-376 §20.1.8.23, resolved to its own
+            // two endpoint colors by `xenon_core::theme::
+            // bg_style_slot_blip_duotone`) — a whole-image recolor onto the
+            // source's own luminance ramp, applied once here, immediately
+            // after decode and *before* either paint branch below, so the
+            // stretch and tile paths recolor identically and each decoded
+            // pixel is transformed exactly once regardless of how many
+            // tiles it is later painted into. This is the exact call-site
+            // shape `ImageCrop::grayscale` -> `apply_grayscale` already has
+            // for a picture shape's own `a:grayscl` (further down this same
+            // function's paint loop): resolve in `xenon-core`, carry a
+            // typed value, apply to the decoded premultiplied buffer at
+            // paint time. `None` — the overwhelmingly common case, every
+            // background whose blip authors no `a:duotone` at all — leaves
+            // the decoded pixels untouched, REL-REQ-5.
+            if let Some(duotone) = background_duotone {
+                crate::image::apply_duotone(&mut image.premultiplied_rgba, duotone);
+            }
+            let tiled = background_tile.is_some_and(|tile| {
+                paint_tiled_background(&mut backend, w, h, &image, tile, scale_fx)
+            });
             if !tiled {
                 // ECMA-376 `a:stretch/a:fillRect` (`background_fill_rect`,
                 // `None`/absent defaulting to `BgFillRect::ZERO`, exactly
@@ -777,8 +837,33 @@ fn paint_scene(
         // `crate::shape_kind::slide_unpaintable_ids`'s own doc comment
         // already established for why a `GraphicFrame` must never reach
         // the ordinary per-shape paint logic unfiltered.
+        //
+        // **A resolved legacy-VML preview wins over the deterministic
+        // grid tile, this round** (SPEC-17 MEDIA-REQ-3's own "poster
+        // honesty" placeholder, scoped correctly to the genuinely-no-
+        // preview case): `images` now carries a real entry for exactly
+        // the OLE frames `xenon_core::image::
+        // resolve_slide_ole_preview_images` resolved a `vmlDrawing`
+        // preview for (that function's own doc comment has the full
+        // mechanism) — checked here, via the identical
+        // [`decode_paintable_image`] dispatch an ordinary `p:pic` decodes
+        // through (a real WMF-format legacy preview, `Test_Examples/pptx/
+        // poi_45541_Footer.pptx` slide8's own `ppt/media/image2.wmf`,
+        // must reach the same metafile-hatch fallback a plain `p:pic`
+        // with identical bytes would, not some OLE-specific alternative).
+        // An id in `ole_placeholders` with no `images` entry at all, or
+        // one whose bytes [`decode_paintable_image`] itself cannot make
+        // sense of, still falls through to `ole_object_placeholder`'s
+        // grid tile exactly as before this addition.
         if ole_placeholders.contains(&src.id) {
-            backend.fill_quad_image(&quad, &crate::placeholder::ole_object_placeholder());
+            let preview = images
+                .iter()
+                .find(|(id, _, _)| *id == src.id)
+                .and_then(|(_, raw_bytes, crop)| decode_paintable_image(raw_bytes, *crop));
+            match &preview {
+                Some(image) => backend.fill_quad_image(&quad, image),
+                None => backend.fill_quad_image(&quad, &crate::placeholder::ole_object_placeholder()),
+            }
             continue;
         }
         let fill = fills.iter().find(|(id, _)| *id == src.id).map(|&(_, f)| f);
@@ -825,75 +910,35 @@ fn paint_scene(
         // Painted before fill/stroke (a picture's own image content sits
         // where a shape's `fill` would; its own stroke, if any, is still
         // a border painted on top by the `match kind` block below) —
-        // decoded here, per shape, from the shape's own raw bytes (see
-        // this function's own sibling entry point's doc comment for why
-        // decode happens at this layer, not upstream). Tries PNG first,
-        // then, only on PNG failure, JPEG, then, only if both of those
-        // fail, GIF (`media-intake-004-gif-raster-decode.md`'s own named
-        // dispatch choice, extending `media-intake-002-jpeg-raster-
-        // decode.md`'s original "try PNG, then JPEG" shape by one more
-        // link) on the same raw bytes — no format sniffing/magic-byte
-        // detection for any of those three, just the decoders in
-        // sequence. Only if *all three* fail does a fourth, distinct
-        // check run: SPEC-17 MEDIA-REQ-3's metafile placeholder (see this
-        // function's own sibling entry point's doc comment for the full
-        // account) — a recognized EMF/WMF signature paints the fixed
-        // deterministic hatch instead of leaving the shape blank; anything
-        // still unrecognized falls through to `None`, painting nothing,
-        // exactly as before this addition. `image` then gates `fill`/
-        // `gradient` below out
-        // entirely wherever it is `Some`: today a shape's `images`/
-        // `fills`/`gradients` entries never actually coexist in practice
-        // (`xenon-core::theme`'s own fill/gradient collectors explicitly
-        // skip `ShapeNode::Picture`, and gate a direct `a:blipFill` shape
-        // out of fill/gradient resolution too), but that is an invariant
-        // enforced in a *different crate*, not by this function's own
-        // logic — this explicit skip makes "an image (real or
-        // placeholder), if resolved, always wins over a fill/gradient
-        // for the same shape" a real property of this code, not merely
-        // an accident of what today's only caller happens to ever
-        // supply. Decoded once, painted per-`PathKind` arm below (not
-        // eagerly here) so `PathKind::Ellipse` can route to
-        // [`RasterBackend::fill_quad_ellipse_image`], every straight-edge
-        // polygon/arrow kind can route to
-        // [`RasterBackend::fill_quad_polygon_image`], and
-        // `PathKind::RoundRect` can route to
-        // [`RasterBackend::fill_quad_round_rect_image`], instead of the
-        // always-rectangular [`RasterBackend::fill_quad_image`] that only
-        // `PathKind::Rect` still uses unconditionally (`fill_quad_image`'s
-        // own doc comment names it as the one kind with no narrower
-        // outline to clip to).
+        // decoded here, per shape, from the shape's own raw bytes via the
+        // shared [`decode_paintable_image`] dispatch (see this function's
+        // own sibling entry point's doc comment for why decode happens at
+        // this layer, not upstream, and that helper's own doc comment for
+        // the exact PNG/JPEG/GIF/metafile-hatch dispatch order). `image`
+        // then gates `fill`/`gradient` below out entirely wherever it is
+        // `Some`: today a shape's `images`/`fills`/`gradients` entries
+        // never actually coexist in practice (`xenon-core::theme`'s own
+        // fill/gradient collectors explicitly skip `ShapeNode::Picture`,
+        // and gate a direct `a:blipFill` shape out of fill/gradient
+        // resolution too), but that is an invariant enforced in a
+        // *different crate*, not by this function's own logic — this
+        // explicit skip makes "an image (real or placeholder), if
+        // resolved, always wins over a fill/gradient for the same shape"
+        // a real property of this code, not merely an accident of what
+        // today's only caller happens to ever supply. Decoded once,
+        // painted per-`PathKind` arm below (not eagerly here) so
+        // `PathKind::Ellipse` can route to [`RasterBackend::
+        // fill_quad_ellipse_image`], every straight-edge polygon/arrow
+        // kind can route to [`RasterBackend::fill_quad_polygon_image`],
+        // and `PathKind::RoundRect` can route to [`RasterBackend::
+        // fill_quad_round_rect_image`], instead of the always-rectangular
+        // [`RasterBackend::fill_quad_image`] that only `PathKind::Rect`
+        // still uses unconditionally (`fill_quad_image`'s own doc comment
+        // names it as the one kind with no narrower outline to clip to).
         let image = images
             .iter()
             .find(|(id, _, _)| *id == src.id)
-            .and_then(|(_, raw_bytes, crop)| {
-                // `a:srcRect` only ever describes a real decoded image's
-                // own bounds -- applied to the three real-decode arms,
-                // never to the synthetic metafile hatch fallback (see that
-                // placeholder's own doc comment: it is never cropped).
-                crate::image::decode_png(raw_bytes)
-                    .or_else(|| crate::image::decode_jpeg(raw_bytes))
-                    .or_else(|| crate::image::decode_gif(raw_bytes))
-                    .map(|mut img| {
-                        img.crop = *crop;
-                        // `a:blip/a:grayscl`: applied once, here, to this
-                        // shape's own freshly-decoded pixels -- never to
-                        // the synthetic metafile hatch fallback below
-                        // (same "real-decode arms only" scope `a:srcRect`
-                        // just above already has), and never baked into
-                        // the shared decode functions themselves (the
-                        // same raw bytes may back another shape with
-                        // `grayscale: false`).
-                        if crop.grayscale {
-                            crate::image::apply_grayscale(&mut img.premultiplied_rgba);
-                        }
-                        img
-                    })
-                    .or_else(|| {
-                        crate::placeholder::sniff_metafile(raw_bytes)
-                            .map(|_kind| crate::placeholder::metafile_placeholder())
-                    })
-            });
+            .and_then(|(_, raw_bytes, crop)| decode_paintable_image(raw_bytes, *crop));
         // Outer drop shadow (`a:outerShdw`): painted immediately BEFORE
         // this shape's own image/fill/stroke, so the opaque shape covers
         // the ring stack's inner half — PowerPoint-equivalent occlusion
@@ -939,7 +984,14 @@ fn paint_scene(
                 // so this renders identically to the old rect path in
                 // that (common) case and correctly slanted otherwise.
                 if let Some((fill, rad_emu)) = soft_edge_fill {
-                    paint_soft_edge_fill(&mut backend, &quad.corners, fill, rad_emu, scale_fx, false);
+                    paint_soft_edge_fill(
+                        &mut backend,
+                        &quad.corners,
+                        fill,
+                        rad_emu,
+                        scale_fx,
+                        false,
+                    );
                 } else if let Some(image) = &image {
                     backend.fill_quad_image(&quad, image);
                 } else if let Some(gradient) = gradient {
@@ -1025,7 +1077,14 @@ fn paint_scene(
                 // identically to the old bounding-box-only ellipse path
                 // in that (common) case and correctly slanted otherwise.
                 if let Some((fill, rad_emu)) = soft_edge_fill {
-                    paint_soft_edge_fill(&mut backend, &quad.corners, fill, rad_emu, scale_fx, true);
+                    paint_soft_edge_fill(
+                        &mut backend,
+                        &quad.corners,
+                        fill,
+                        rad_emu,
+                        scale_fx,
+                        true,
+                    );
                 } else if let Some(image) = &image {
                     backend.fill_quad_ellipse_image(&quad, image);
                 } else if let Some(gradient) = gradient {
@@ -1067,7 +1126,14 @@ fn paint_scene(
                     // e.g. a diamond's soft edge follows its own diagonal
                     // silhouette, not a rectangular approximation of it.
                     let device_points = quad_polygon_device_points(&quad, points);
-                    paint_soft_edge_fill(&mut backend, &device_points, fill, rad_emu, scale_fx, false);
+                    paint_soft_edge_fill(
+                        &mut backend,
+                        &device_points,
+                        fill,
+                        rad_emu,
+                        scale_fx,
+                        false,
+                    );
                 } else if let Some(image) = &image {
                     // The straight-edge polygon inscribed in `quad`, not
                     // the full rectangular quad — closes the "picture fill
@@ -1282,6 +1348,105 @@ fn paint_scene(
                     backend.stroke_quad_polygon(&quad, &points, stroke, width_px, style);
                 }
             }
+            PathKind::FlowChartMagneticDisk => {
+                // Round 8's confirmed bug (`Test_Examples/pptx/
+                // lo_oox_ThemeShapesReference.pptx` slide 1's "Flowchart:
+                // Magnetic Disk 3"): the real cylinder silhouette, not
+                // the `PathKind::Rect` bounding-box fallback this preset
+                // previously fell through to. Unlike every arm above,
+                // this preset's own `<a:pathLst>` has *three* sub-paths
+                // — and this arm paints all three, by issuing several
+                // backend calls from one arm (the technique the
+                // `PathKind::Rect` arm's own connector-arrowhead branch
+                // already uses), not by teaching any single path builder
+                // to emit multiple contours.
+                //
+                // Needs no `local_ext`: every coordinate is a fixed
+                // fraction of `w` or of `h` independently, with no `ss =
+                // min(w, h)` cross term (verified against the fetched
+                // definition — `PathKind::FlowChartMagneticDisk`'s own
+                // doc comment), so unlike the arrow/curve/snip arms above
+                // there is no per-shape formula to evaluate.
+                let points = kind.disk_points().unwrap_or_default();
+                if let Some(image) = &image {
+                    backend.fill_quad_polygon_image(&quad, &points, image);
+                } else if let Some(gradient) = gradient {
+                    backend.fill_quad_polygon_gradient(&quad, &points, gradient);
+                } else if let Some(fill) = fill {
+                    backend.fill_quad_polygon(&quad, &points, fill);
+                }
+                if let Some(stroke) = stroke {
+                    // Sub-path 3: the silhouette's own stroke, the same
+                    // geometry just filled.
+                    backend.stroke_quad_polygon(&quad, &points, stroke, width_px, style);
+                    // Sub-path 2: the stroke-only near lip of the top
+                    // disk face — an *open* curve, so it routes through
+                    // `stroke_quad_curve` (the primitive
+                    // `curvedConnector*` already uses) rather than the
+                    // closing `stroke_quad_polygon` above. Without it the
+                    // shape reads as a rounded rectangle, not a drum.
+                    if let Some(lip) = kind.disk_lip_points() {
+                        backend.stroke_quad_curve(&quad, &lip, stroke, width_px, style);
+                    }
+                }
+            }
+            PathKind::SmileyFace { .. } => {
+                // Round 8's confirmed bug (`Test_Examples/pptx/
+                // lo_oox_ThemeShapesReference.pptx` slide 1's "Smiley
+                // Face 4"): a real face — inscribed ellipse, two eyes, a
+                // curved mouth — not the `PathKind::Rect` bounding-box
+                // fallback this preset previously fell through to. Like
+                // the disk arm above, several backend calls from one arm
+                // stand in for the preset's own four-sub-path
+                // `<a:pathLst>`.
+                //
+                // Sub-paths 1 and 4 (the filled face and its stroke) are
+                // exactly the inscribed ellipse, so they reuse the
+                // `PathKind::Ellipse` arm's own primitives verbatim,
+                // including its image/gradient variants — RN-REQ-16 comes
+                // along for free (a rotated smiley gets a truly rotated
+                // face, not one inscribed in its unrotated AABB).
+                if let Some(image) = &image {
+                    backend.fill_quad_ellipse_image(&quad, image);
+                } else if let Some(gradient) = gradient {
+                    backend.fill_quad_ellipse_gradient(&quad, gradient);
+                } else if let Some(path_gradient) = path_gradient {
+                    backend.fill_quad_ellipse_path_gradient(&quad, path_gradient);
+                } else if let Some(fill) = fill {
+                    backend.fill_quad_ellipse(&quad, fill);
+                }
+                if let Some(stroke) = stroke {
+                    backend.stroke_quad_ellipse(&quad, stroke, width_px, style);
+                }
+                // Sub-path 2: the two eyes. Each eye's own local-frame
+                // bounding rect is mapped through this shape's *own*
+                // quad (`local_rect_quad`), so an eye is inscribed in a
+                // true sub-parallelogram of the possibly-rotated/flipped
+                // face — never an axis-aligned box bolted onto a rotated
+                // shape. `fill="darkenLess"` resolves through
+                // `smiley_eye_fill`; the sub-path carries no
+                // `stroke="false"`, so it is stroked too, in the shape's
+                // own line color, exactly like the face.
+                if let Some(rects) = kind.smiley_eye_local_rects() {
+                    for rect in rects {
+                        let eye_quad = local_rect_quad(&quad, rect);
+                        if let Some(fill) = fill {
+                            backend.fill_quad_ellipse(&eye_quad, smiley_eye_fill(fill));
+                        }
+                        if let Some(stroke) = stroke {
+                            backend.stroke_quad_ellipse(&eye_quad, stroke, width_px, style);
+                        }
+                    }
+                }
+                // Sub-path 3: the stroke-only mouth (a `quadBezTo`,
+                // degree-elevated to the exact cubic `stroke_quad_curve`
+                // takes). Painted last so it sits over the face fill.
+                if let Some(stroke) = stroke {
+                    if let Some(mouth) = kind.smiley_mouth_points() {
+                        backend.stroke_quad_curve(&quad, &mouth, stroke, width_px, style);
+                    }
+                }
+            }
             PathKind::CustomPolygon { .. } => {
                 // An `a:custGeom` straight-line freeform's own authored
                 // vertices (`PathKind::CustomPolygon`'s doc comment;
@@ -1423,7 +1588,11 @@ fn emu_to_px_subpixel(emu: i64, scale_fx: i64) -> f32 {
 /// the only variant real Office themes author. `blurRad = 0` degrades
 /// to the exact hard-edged offset silhouette at full peak alpha (one
 /// quad, no rings).
-#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
 fn paint_outer_shadow(
     backend: &mut TinySkiaBackend,
     quad: &QuadPath,
@@ -1515,8 +1684,13 @@ fn paint_outer_shadow(
     };
     let fill_ring = |backend: &mut TinySkiaBackend, ring_quad: &QuadPath, paint: Rgba8| {
         // Rect rings for every polygon kind (v1 scope, see the doc
-        // comment); only a true ellipse gets elliptical rings.
-        if kind == PathKind::Ellipse {
+        // comment); only a true ellipse gets elliptical rings —
+        // including `smileyFace`, whose *silhouette* is exactly the
+        // inscribed ellipse `PathKind::Ellipse` paints (its eyes and
+        // mouth sit strictly inside that outline and cast no separate
+        // shadow of their own), so it belongs on this side of the split
+        // rather than falling to the rectangular default.
+        if kind == PathKind::Ellipse || matches!(kind, PathKind::SmileyFace { .. }) {
             backend.fill_quad_ellipse(ring_quad, paint);
         } else {
             backend.fill_quad(ring_quad, paint);
@@ -1652,7 +1826,10 @@ fn polygon_offset_geometry(points: &[(f32, f32)]) -> Option<PolygonOffsetGeometr
         }
         miter[i] = ((n_prev.0 + n_next.0) / denom, (n_prev.1 + n_next.1) / denom);
     }
-    Some(PolygonOffsetGeometry { miter, min_edge_dist })
+    Some(PolygonOffsetGeometry {
+        miter,
+        min_edge_dist,
+    })
 }
 
 /// Offset every vertex of `points` by `inflate` along its own
@@ -1750,7 +1927,11 @@ fn offset_polygon(points: &[(f32, f32)], miter: &[(f32, f32)], inflate: f32) -> 
 /// a ring deflated past the polygon's own tightest edge) skips that one
 /// ring (or, for the vertex list itself, the whole shape) rather than ever
 /// painting a self-intersecting spike (REL-REQ-5).
-#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
 fn paint_soft_edge_fill(
     backend: &mut TinySkiaBackend,
     points: &[(f32, f32)],
@@ -1768,7 +1949,12 @@ fn paint_soft_edge_fill(
     let fill_ring = |backend: &mut TinySkiaBackend, ring_points: &[(f32, f32)], paint: Rgba8| {
         if ellipse {
             if let [a, b, c, d] = *ring_points {
-                backend.fill_quad_ellipse(&QuadPath { corners: [a, b, c, d] }, paint);
+                backend.fill_quad_ellipse(
+                    &QuadPath {
+                        corners: [a, b, c, d],
+                    },
+                    paint,
+                );
             }
         } else {
             backend.fill_polygon(ring_points, paint);
@@ -1796,7 +1982,11 @@ fn paint_soft_edge_fill(
         // fill: anything at or past the innermost ring's own footprint
         // must reach true 100% coverage (real PowerPoint's own unblurred
         // interior), not visibly asymptote just short of it.
-        let cum = if k == last_ring { peak } else { peak * cum_weight };
+        let cum = if k == last_ring {
+            peak
+        } else {
+            peak * cum_weight
+        };
         let alpha = (cum - prev_cum) / (1.0 - prev_cum);
         prev_cum = cum;
         // See `PolygonOffsetGeometry::min_edge_dist`'s own doc comment.
@@ -1946,7 +2136,9 @@ fn paint_tiled_background(
     // already checked `> 0` just above) are positive.
     let cols = (i64::from(w) - start_x + tile_w_px - 1) / tile_w_px;
     let rows = (i64::from(h) - start_y + tile_h_px - 1) / tile_h_px;
-    if cols <= 0 || rows <= 0 || i128::from(cols) * i128::from(rows) > i128::from(MAX_BACKGROUND_TILES)
+    if cols <= 0
+        || rows <= 0
+        || i128::from(cols) * i128::from(rows) > i128::from(MAX_BACKGROUND_TILES)
     {
         return false;
     }
@@ -1956,7 +2148,10 @@ fn paint_tiled_background(
     for row in 0..rows {
         for col in 0..cols {
             #[allow(clippy::cast_precision_loss)]
-            let (x0, y0) = ((start_x + col * tile_w_px) as f32, (start_y + row * tile_h_px) as f32);
+            let (x0, y0) = (
+                (start_x + col * tile_w_px) as f32,
+                (start_y + row * tile_h_px) as f32,
+            );
             let quad = QuadPath {
                 corners: [
                     (x0, y0),
@@ -2036,6 +2231,7 @@ fn render_scene_png_core(
         None,
         None,
         None,
+        None,
         &[],
         &[],
         &[],
@@ -2079,6 +2275,7 @@ fn render_scene_jpeg_core(
         font_bytes,
         images,
         &[],
+        None,
         None,
         None,
         None,
@@ -2152,6 +2349,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         None,
         None,
         None,
+        None,
         &[],
         &[],
         &[],
@@ -2198,6 +2396,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         font_bytes,
         images,
         ole_placeholders,
+        None,
         None,
         None,
         None,
@@ -2287,6 +2486,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
     background_image: Option<&[u8]>,
     background_tile: Option<&BgTileInfo>,
     background_fill_rect: Option<&BgFillRect>,
+    background_duotone: Option<&Duotone>,
     line_ends: &[(ObjectId, LineEndArrows)],
 ) -> Result<Vec<u8>, RasterError> {
     let buf = paint_scene(
@@ -2306,6 +2506,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         background_image,
         background_tile,
         background_fill_rect,
+        background_duotone,
         line_ends,
         &[],
         &[],
@@ -2339,6 +2540,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
     background_image: Option<&[u8]>,
     background_tile: Option<&BgTileInfo>,
     background_fill_rect: Option<&BgFillRect>,
+    background_duotone: Option<&Duotone>,
     line_ends: &[(ObjectId, LineEndArrows)],
 ) -> Result<Vec<u8>, RasterError> {
     let buf = paint_scene(
@@ -2358,6 +2560,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         background_image,
         background_tile,
         background_fill_rect,
+        background_duotone,
         line_ends,
         &[],
         &[],
@@ -2420,6 +2623,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
     background_image: Option<&[u8]>,
     background_tile: Option<&BgTileInfo>,
     background_fill_rect: Option<&BgFillRect>,
+    background_duotone: Option<&Duotone>,
     line_ends: &[(ObjectId, LineEndArrows)],
     shadows: &[(ObjectId, ShadowPaint)],
     soft_edges: &[(ObjectId, SoftEdgePaint)],
@@ -2443,6 +2647,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         background_image,
         background_tile,
         background_fill_rect,
+        background_duotone,
         line_ends,
         shadows,
         soft_edges,
@@ -2476,6 +2681,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
     background_image: Option<&[u8]>,
     background_tile: Option<&BgTileInfo>,
     background_fill_rect: Option<&BgFillRect>,
+    background_duotone: Option<&Duotone>,
     line_ends: &[(ObjectId, LineEndArrows)],
     shadows: &[(ObjectId, ShadowPaint)],
     soft_edges: &[(ObjectId, SoftEdgePaint)],
@@ -2499,6 +2705,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         background_image,
         background_tile,
         background_fill_rect,
+        background_duotone,
         line_ends,
         shadows,
         soft_edges,
@@ -2584,6 +2791,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         background_image,
         background_tile,
         None,
+        None,
         line_ends,
         shadows,
         soft_edges,
@@ -2637,6 +2845,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         ole_placeholders,
         background_image,
         background_tile,
+        None,
         None,
         line_ends,
         shadows,
@@ -2779,6 +2988,133 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
 /// Returns `(this run's own final pen position, the baseline_y actually
 /// used)` so a caller can chain both into the next same-line run's own
 /// `start_pen_x`/`shared_baseline_y`.
+/// Paint one glyph's resolved run-level text shadow (`GlyphRunPaint::
+/// shadow`, a run's own `a:rPr/a:effectLst/a:outerShdw` authored directly
+/// or inherited through the placeholder/master text-style chain) as a
+/// stack of [`SHADOW_RING_COUNT`] concentric copies of the SAME glyph
+/// outline, offset by the shadow's own `(dx, dy)` -- [`paint_outer_
+/// shadow`]'s own onion-skin gaussian-CDF-approximation *technique*
+/// ([`SHADOW_RING_CUMULATIVE`], `sigma = blur_px / 2.5`), reused, but
+/// adapted from that function's quad-corner miter inflation (only
+/// well-defined for a convex quadrilateral) to [`RasterBackend::
+/// fill_glyph_path`]'s own `bold_stroke_width_px` dilation instead: a
+/// glyph outline is routinely concave and holed (the counter in
+/// `"o"`/`"e"`/`"a"`), for which an inflated *silhouette* is not even
+/// well-defined the way it is for a rectangle/ellipse, but stroking the
+/// *unmodified* real outline with a growing width is -- [`GlyphRunPaint::
+/// bold`]'s own faux-bold mechanism already relies on exactly this
+/// "stroke to dilate" property one call up (thickening every stem,
+/// correctly narrowing `"o"`'s own hole as the stroke widens, not just
+/// smearing the whole glyph sideways); this reuses it per ring instead of
+/// once.
+///
+/// Ring `k`'s own outward dilation is `2 * inflate_k` (`fill_glyph_path`'s
+/// width is a full stroke width straddling the path, so growing the
+/// outline by `inflate_k` on every side needs a `2 * inflate_k`-wide
+/// stroke) at ring `k`'s own [`SHADOW_RING_CUMULATIVE`]-derived partial
+/// alpha, painted outermost-first exactly like [`paint_outer_shadow`]'s
+/// own loop, so nested source-over compositing accumulates the identical
+/// cumulative-alpha chain. **`inflate` is clamped to `>= 0.0`** before
+/// becoming a stroke width -- unlike a quad's own miter offset,
+/// stroke-based dilation has no inward-erosion counterpart, so
+/// [`paint_outer_shadow`]'s own inward/deflated half of the ring stack
+/// (`k` past the `inflate == 0` midpoint) collapses here to repeated
+/// unstroked fills of the shadow's own true silhouette; by source-over
+/// compositing's own associativity for identical repeated paints, this
+/// still reaches the chain's correct final cumulative alpha
+/// (`peak * SHADOW_RING_CUMULATIVE[7]`, ~97.7% of peak) at every point
+/// inside that silhouette -- the same small, harmless-when-covered
+/// shortfall [`paint_outer_shadow`]'s own doc comment already accepts for
+/// shapes (a real opaque shape/glyph is painted on top immediately after,
+/// covering whatever this ring stack's own interior does not reach), and
+/// the outward falloff band (where `inflate > 0`, the only part normally
+/// left visible once the real glyph is painted at its own unshifted
+/// position) is unaffected by the clamp -- it is exactly [`paint_outer_
+/// shadow`]'s own math, just realized via stroke width instead of miter
+/// offset.
+///
+/// Computed once per glyph via a single [`crate::glyph::glyph_path_at`]
+/// call at the shadow's own shifted origin (`origin + (dx_px, dy_px)`),
+/// then re-painted [`SHADOW_RING_COUNT`] times at growing stroke widths --
+/// the outline itself never needs re-deriving per ring, only the paint
+/// call's own color/width. `italic` is the identical flag the real glyph
+/// paints with (an italic run's shadow shears the same way its own real
+/// glyph does). **Disclosed, narrower than [`GlyphRunPaint::bold`]'s own
+/// faux-bold stroke**: this never additionally combines with
+/// `bold_stroke_width_px` -- a bold *and* shadowed faux-style run's shadow
+/// is not quite as thick as its own real glyph, a minor, cosmetic gap, not
+/// pursued here. `blur_emu <= 0` degrades to one hard-edged, unstroked
+/// fill at the shadow's own peak alpha, [`paint_outer_shadow`]'s own
+/// `blur_px <= 0.0` case mirrored exactly. `shadow.color.a == 0` (fully
+/// transparent) paints nothing, same early-out as [`paint_outer_shadow`].
+#[allow(
+    clippy::too_many_arguments,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation
+)]
+fn paint_glyph_shadow(
+    backend: &mut TinySkiaBackend,
+    quad: &QuadPath,
+    font_bytes: &[u8],
+    glyph_id: u16,
+    ppem: f32,
+    origin_x: f32,
+    origin_y: f32,
+    italic: bool,
+    shadow: &ShadowPaint,
+    scale_fx: i64,
+) {
+    if shadow.color.a == 0 {
+        return;
+    }
+    let dx = emu_to_px_subpixel(shadow.dx_emu, scale_fx);
+    let dy = emu_to_px_subpixel(shadow.dy_emu, scale_fx);
+    let blur_px = emu_to_px_subpixel(shadow.blur_emu, scale_fx);
+    let Some(local_path) = crate::glyph::glyph_path_at(
+        font_bytes,
+        glyph_id,
+        ppem,
+        origin_x + dx,
+        origin_y + dy,
+        italic,
+    ) else {
+        return;
+    };
+    let Some(device_path) = crate::backend::transform_glyph_path_into_quad(quad, &local_path)
+    else {
+        return;
+    };
+    if blur_px <= 0.0 {
+        backend.fill_glyph_path(&device_path, shadow.color, None);
+        return;
+    }
+    let sigma = blur_px / 2.5;
+    let peak = f32::from(shadow.color.a) / 255.0;
+    let mut prev_cum = 0.0f32;
+    for (k, &cum_weight) in SHADOW_RING_CUMULATIVE.iter().enumerate() {
+        let inflate = 2.0 * sigma * (1.0 - 2.0 * (k as f32) / 7.0);
+        let cum = peak * cum_weight;
+        let alpha = (cum - prev_cum) / (1.0 - prev_cum);
+        prev_cum = cum;
+        let a_byte = (alpha * 255.0).round() as u8;
+        if a_byte == 0 {
+            continue;
+        }
+        let ring_color = Rgba8 {
+            r: shadow.color.r,
+            g: shadow.color.g,
+            b: shadow.color.b,
+            a: a_byte,
+        };
+        // See this function's own doc comment: a non-positive inflate has
+        // no stroke-based erosion counterpart, so it clamps to an
+        // unstroked fill of the same true silhouette rather than
+        // attempting to shrink it.
+        let stroke_width = (inflate > 0.0).then_some(2.0 * inflate);
+        backend.fill_glyph_path(&device_path, ring_color, stroke_width);
+    }
+}
+
 fn paint_glyph_run(
     backend: &mut TinySkiaBackend,
     quad_px: &[(i64, i64); 4],
@@ -2887,6 +3223,24 @@ fn paint_glyph_run(
         #[allow(clippy::cast_precision_loss)]
         let y_offset_px = emu_to_px_scaled(glyph.y_offset, scale_fx) as f32;
         if let Ok(glyph_id) = u16::try_from(glyph.glyph_id) {
+            // Painted immediately before this glyph's own real fill --
+            // the identical "shadow under the real content" ordering
+            // `paint_outer_shadow`'s own doc comment already establishes
+            // for shapes (see `GlyphRunPaint::shadow`'s own doc comment).
+            if let Some(shadow) = run.shadow.as_ref() {
+                paint_glyph_shadow(
+                    backend,
+                    &quad,
+                    resolved_font_bytes,
+                    glyph_id,
+                    ppem,
+                    pen_x + x_offset_px,
+                    glyph_baseline_y - y_offset_px,
+                    apply_faux_italic,
+                    shadow,
+                    scale_fx,
+                );
+            }
             if let Some(local_path) = crate::glyph::glyph_path_at(
                 resolved_font_bytes,
                 glyph_id,
@@ -3067,6 +3421,70 @@ fn i64_to_f32(v: i64) -> Option<f32> {
     } else {
         None
     }
+}
+
+/// The shade factor this engine paints `smileyFace`'s eyes with —
+/// ECMA-376's `ST_PathFillMode` value `darkenLess`, which its own
+/// sub-path 2 declares (`crate::scene::PathKind::SmileyFace`).
+///
+/// **Disclosed: this constant is measured, not quoted.** ECMA-376
+/// describes `darkenLess` only qualitatively (a slightly darker shade of
+/// the shape's fill) and gives no numeric factor anywhere, so there is
+/// no spec number to transcribe. This value was obtained by measuring a
+/// real PowerPoint 16.0 COM-automation export of the driving fixture
+/// (`Test_Examples/pptx/lo_oox_ThemeShapesReference.pptx` slide 1, whose
+/// "Smiley Face 4" fills with plain `accent1` = `#A5B592`): PowerPoint
+/// paints that shape's eyes `#859275`, which an `a:shade` of exactly
+/// this value reproduces to within 1/255 on all three channels — pinned
+/// by `tests::smiley_eye_fill_matches_the_real_powerpoint_exports_own_
+/// measured_eye_color`. It is deliberately routed through
+/// `xenon_layout::color`'s own already-tested, float-free,
+/// linear-sRGB `Shade` op rather than a bespoke darkening formula, so
+/// the color space matches every other shade in this engine.
+const SMILEY_EYE_DARKEN_LESS_SHADE: i64 = 62_500;
+
+/// `smileyFace`'s eye fill: the shape's own resolved fill, darkened per
+/// [`SMILEY_EYE_DARKEN_LESS_SHADE`]. The fill's own alpha is carried
+/// through unchanged — `darkenLess` is a *shade*, and shading never
+/// touches coverage (`apply_color_transforms` would otherwise report the
+/// opaque default, silently making a semi-transparent smiley's eyes
+/// solid).
+fn smiley_eye_fill(fill: Rgba8) -> Rgba8 {
+    let shaded = apply_color_transforms(
+        (fill.r, fill.g, fill.b),
+        &[ColorTransformOp::Shade(SMILEY_EYE_DARKEN_LESS_SHADE)],
+    );
+    Rgba8 {
+        r: shaded.r,
+        g: shaded.g,
+        b: shaded.b,
+        a: fill.a,
+    }
+}
+
+/// The device-space quad of an axis-aligned `[x0, y0, x1, y1]`
+/// sub-rectangle of the shared centered `[-1,1]^2` local frame, mapped
+/// through `quad`'s own local-to-device affine — i.e. a true
+/// sub-parallelogram of a possibly-rotated/flipped/sheared shape, not an
+/// axis-aligned box (RN-REQ-16). Used for `smileyFace`'s eyes, each of
+/// which is an ellipse inscribed in one of these.
+///
+/// Reuses `quad_polygon_device_points`, the identical mapping every
+/// polygon-painting arm already goes through, so an eye can never drift
+/// out of alignment with the face it sits on. Corners are emitted in the
+/// same TL, TR, BR, BL perimeter order [`QuadPath`] documents.
+fn local_rect_quad(quad: &QuadPath, rect: [f32; 4]) -> QuadPath {
+    let [x0, y0, x1, y1] = rect;
+    let mapped = quad_polygon_device_points(quad, &[(x0, y0), (x1, y0), (x1, y1), (x0, y1)]);
+    // Exactly four in, four out (`quad_polygon_device_points` is
+    // order- and length-preserving), but written as a zip rather than
+    // four index expressions so a future change can never panic here
+    // (REL-REQ-5).
+    let mut corners = [(0.0_f32, 0.0_f32); 4];
+    for (dst, src) in corners.iter_mut().zip(mapped) {
+        *dst = src;
+    }
+    QuadPath { corners }
 }
 
 /// [`i64_to_f32`] applied to all four corners of a device-pixel quad;
@@ -3800,7 +4218,7 @@ mod tests {
         let render = |line_ends: &[(ObjectId, LineEndArrows)]| {
             let bytes = render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_background_image(
                 &resolved, &[], &[], &strokes, &widths, &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[],
-                &[], &[], &[], None, None, None, line_ends,
+                &[], &[], &[], None, None, None, None, line_ends,
             )
             .expect("render succeeds");
             decode_png(&bytes).expect("valid PNG")
@@ -3909,7 +4327,7 @@ mod tests {
 
         let bytes = render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_background_image(
             &resolved, &[], &kinds, &strokes, &widths, &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[],
-            &[], &[], &[], None, None, None, &line_ends,
+            &[], &[], &[], None, None, None, None, &line_ends,
         )
         .expect("render succeeds");
         let img = decode_png(&bytes).expect("valid PNG");
@@ -4031,7 +4449,7 @@ mod tests {
         let widths = [(ObjectId::from_key("cxn#1"), 4 * emu)];
         let legacy_bytes = render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_background_image(
             &resolved, &[], &[], &strokes, &widths, &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[],
-            &[], &[], &[], None, None, None, &legacy_line_ends,
+            &[], &[], &[], None, None, None, None, &legacy_line_ends,
         )
         .expect("legacy render succeeds");
         let legacy = crate::image::decode_png(&legacy_bytes).expect("valid PNG");
@@ -4490,6 +4908,104 @@ mod tests {
         );
     }
 
+    /// Round 8's one *measured* constant, pinned against its own source
+    /// of truth. `smileyFace`'s eye sub-path declares ECMA-376's
+    /// `ST_PathFillMode` value `darkenLess`, for which the standard
+    /// supplies no numeric factor at all (see
+    /// [`SMILEY_EYE_DARKEN_LESS_SHADE`]'s doc comment). The numbers below
+    /// come from a real PowerPoint 16.0 COM-automation export of
+    /// `Test_Examples/pptx/lo_oox_ThemeShapesReference.pptx` slide 1,
+    /// whose "Smiley Face 4" fills with plain `accent1` = `#A5B592`
+    /// `(165, 181, 146)` and whose eyes PowerPoint paints `#859275`
+    /// `(133, 146, 117)`. A 1/255 tolerance absorbs the last-bit rounding
+    /// of this engine's own pinned linear-sRGB LUT versus the reference
+    /// implementation -- it is not slack for a wrong constant: the
+    /// neighbouring shade values (`60000`, `65000`) miss by 2-3 counts
+    /// per channel and would fail this.
+    #[test]
+    fn smiley_eye_fill_matches_the_real_powerpoint_exports_own_measured_eye_color() {
+        let face = Rgba8 {
+            r: 165,
+            g: 181,
+            b: 146,
+            a: 255,
+        };
+        let eye = smiley_eye_fill(face);
+        for (got, want, ch) in [(eye.r, 133u8, 'r'), (eye.g, 146, 'g'), (eye.b, 117, 'b')] {
+            assert!(
+                u16::from(got).abs_diff(u16::from(want)) <= 1,
+                "eye channel {ch}: engine gave {got}, real PowerPoint \
+                 export measured {want}"
+            );
+        }
+        assert!(
+            eye.r < face.r && eye.g < face.g && eye.b < face.b,
+            "`darkenLess` must darken every channel: {eye:?} vs {face:?}"
+        );
+    }
+
+    /// A shade never touches coverage, so a semi-transparent smiley's
+    /// eyes must stay exactly as transparent as its face -- guarding the
+    /// one thing `apply_color_transforms` would otherwise reset (it
+    /// reports the opaque default when no alpha op is in the chain).
+    #[test]
+    fn smiley_eye_fill_preserves_the_fills_own_alpha() {
+        let translucent = Rgba8 {
+            r: 200,
+            g: 100,
+            b: 50,
+            a: 77,
+        };
+        assert_eq!(smiley_eye_fill(translucent).a, 77);
+        // Pure black has nothing left to darken: the op must be a no-op
+        // there rather than underflowing.
+        let black = Rgba8 {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 255,
+        };
+        assert_eq!(smiley_eye_fill(black), black);
+    }
+
+    /// `local_rect_quad` maps a local-frame sub-rectangle through the
+    /// shape's own quad -- including a genuinely rotated one (RN-REQ-16).
+    /// A 90-degree-rotated square quad must send the local frame's own
+    /// top-left sub-box to the *device* top-right region, which is
+    /// exactly what keeps a rotated smiley's eyes on its face.
+    #[test]
+    fn local_rect_quad_follows_a_rotated_quad_rather_than_an_axis_aligned_box() {
+        // Unrotated 100x100 box at the origin: corners TL, TR, BR, BL.
+        let upright = QuadPath {
+            corners: [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)],
+        };
+        // The local frame's whole extent maps back to the whole quad.
+        let full = local_rect_quad(&upright, [-1.0, -1.0, 1.0, 1.0]);
+        for (got, want) in full.corners.iter().zip(upright.corners.iter()) {
+            assert!((got.0 - want.0).abs() < 1e-3 && (got.1 - want.1).abs() < 1e-3);
+        }
+        // The upper-left local quarter maps to device x,y in [0,50].
+        let quarter = local_rect_quad(&upright, [-1.0, -1.0, 0.0, 0.0]);
+        assert!((quarter.corners[0].0).abs() < 1e-3 && (quarter.corners[0].1).abs() < 1e-3);
+        assert!(
+            (quarter.corners[2].0 - 50.0).abs() < 1e-3
+                && (quarter.corners[2].1 - 50.0).abs() < 1e-3
+        );
+        // Same quad rotated 90 degrees clockwise about its center: the
+        // local frame's top-left corner now lives at device (100, 0).
+        let rotated = QuadPath {
+            corners: [(100.0, 0.0), (100.0, 100.0), (0.0, 100.0), (0.0, 0.0)],
+        };
+        let rotated_quarter = local_rect_quad(&rotated, [-1.0, -1.0, 0.0, 0.0]);
+        assert!(
+            (rotated_quarter.corners[0].0 - 100.0).abs() < 1e-3
+                && (rotated_quarter.corners[0].1).abs() < 1e-3,
+            "a rotated shape's own sub-rectangle must rotate with it, \
+             not stay axis-aligned: {:?}",
+            rotated_quarter.corners
+        );
+    }
+
     /// The whole-pipeline discriminating test: a filled shape marked
     /// `PathKind::Ellipse` must leave its bounding box's corner pixel
     /// white (filled by neither the ellipse nor the background-only
@@ -4764,6 +5280,7 @@ mod tests {
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
+            shadow: None,
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -4900,6 +5417,7 @@ mod tests {
             // actually discriminates the two behaviors (confirmed via this
             // test's own sabotage-then-revert check, not assumed).
             glyphs: vec![glyph; 6],
+            shadow: None,
         };
         let png_bytes =
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -5009,6 +5527,7 @@ mod tests {
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
+            shadow: None,
         };
         let render_with_line = |line_index: u32| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -5098,6 +5617,7 @@ mod tests {
             line_start_offset_emu,
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
+            shadow: None,
         };
         let render_with_offset = |line_start_offset_emu: i64| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -5192,6 +5712,7 @@ mod tests {
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
+            shadow: None,
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -5301,6 +5822,7 @@ mod tests {
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
+            shadow: None,
         };
         let entries = [(id, run_at(0)), (id, run_at(2))];
         let render_once = || {
@@ -5376,6 +5898,7 @@ mod tests {
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
+            shadow: None,
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -5472,6 +5995,7 @@ mod tests {
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
+            shadow: None,
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -5587,6 +6111,7 @@ mod tests {
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
             glyphs: vec![glyph_at(small_sz_centipt)],
+            shadow: None,
         };
         let large_run = GlyphRunPaint {
             line_index: 2,
@@ -5601,6 +6126,7 @@ mod tests {
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
             glyphs: vec![glyph_at(large_sz_centipt)],
+            shadow: None,
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -5707,6 +6233,7 @@ mod tests {
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
+            shadow: None,
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -5738,6 +6265,210 @@ mod tests {
             bold > plain,
             "GlyphRunPaint::bold must paint strictly more ink than the identical \
              run with bold == false: plain={plain} bold={bold}"
+        );
+    }
+
+    /// The whole-pipeline discriminating test for the run-level text-
+    /// shadow fix (`Test_Examples/pptx/poi_45541_Footer.pptx` slide1's
+    /// title/attribution text, previously painted completely flat):
+    /// [`GlyphRunPaint::shadow`] reaching the real public entry point
+    /// must paint strictly more ink than the identical run with
+    /// `shadow: None` -- the same "more dark pixels" discriminating
+    /// posture [`glyph_run_bold_paints_strictly_more_ink_than_the_same_run_without_bold`]
+    /// already establishes for its own resolved quantity, applied here to
+    /// prove [`paint_glyph_shadow`] actually reaches
+    /// [`RasterBackend::fill_glyph_path`], not merely that it compiles.
+    #[test]
+    fn glyph_run_shadow_paints_strictly_more_ink_than_the_same_run_without_a_shadow() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 952_500, // 100px at scale 1.0
+            slide_h_emu: 952_500,
+            shapes: vec![shape("a#1", (0, 0), (952_500, 952_500))],
+            notes: vec![],
+        };
+        let (upem, _glyph_count) =
+            crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
+        let sz_centipt = 4000i32; // 40pt
+        let glyph = xenon_layout::shape::ShapedGlyphEmu {
+            glyph_id: 0,
+            x_advance: xenon_layout::shape::advance_to_emu(
+                i64::from(upem),
+                i64::from(sz_centipt),
+                upem,
+            ),
+            y_advance: 0,
+            x_offset: 0,
+            y_offset: 0,
+        };
+        // A real, non-degenerate shadow -- the exact blurRad/dist/dir
+        // triple `Test_Examples/pptx/poi_45541_Footer.pptx` slide1
+        // authors, offset far enough (dist=38100 EMU =~ 4px at scale 1.0)
+        // that its own ring stack extends visibly past the real glyph's
+        // own footprint, not just repainting pixels the real glyph
+        // already covers.
+        let shadow = ShadowPaint {
+            color: Rgba8 {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 255,
+            },
+            dx_emu: 27_000,
+            dy_emu: 27_000,
+            blur_emu: 38_100,
+        };
+        let run_with = |shadow: Option<ShadowPaint>| GlyphRunPaint {
+            line_index: 0,
+            sz_centipt,
+            color: Rgba8::BLACK,
+            bold: false,
+            italic: false,
+            font_bytes: None,
+            underline: TextDecoration::None,
+            strike: TextDecoration::None,
+            baseline_shift_pct1000: 0,
+            line_start_offset_emu: 0,
+            line_top_offset_emu: 0,
+            glyphs: vec![glyph],
+            shadow,
+        };
+        let count_dark = |png_bytes: &[u8]| -> usize {
+            let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            reader.next_frame(&mut buf).expect("decode frame");
+            buf.chunks_exact(4).filter(|p| p[0] < 255).count()
+        };
+        let render_with = |shadow: Option<ShadowPaint>| {
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
+                &resolved,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                &[(id, run_with(shadow))],
+                font_test_data::AHEM,
+            )
+            .expect("renders")
+        };
+        let plain = count_dark(&render_with(None));
+        let shadowed = count_dark(&render_with(Some(shadow)));
+        assert!(plain > 0, "sanity: the plain run must paint real ink");
+        assert!(
+            shadowed > plain,
+            "GlyphRunPaint::shadow must paint strictly more ink than the identical \
+             run with shadow == None: plain={plain} shadowed={shadowed}"
+        );
+    }
+
+    /// [`paint_glyph_shadow`] must actually apply the shadow's own
+    /// `(dx, dy)` offset, not just blur the glyph in place: painted alone
+    /// (no real glyph on top to occlude it), a shadow offset hard right
+    /// must extend the rightmost dark column strictly further right than
+    /// the un-shadowed glyph's own rightmost column.
+    #[test]
+    fn glyph_run_shadow_extends_ink_toward_its_own_offset_direction() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 1_905_000, // 200px at scale 1.0 -- room for the glyph to shift into
+            slide_h_emu: 952_500,
+            shapes: vec![shape("a#1", (0, 0), (1_905_000, 952_500))],
+            notes: vec![],
+        };
+        let (upem, _glyph_count) =
+            crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
+        let sz_centipt = 4000i32; // 40pt
+        let glyph = xenon_layout::shape::ShapedGlyphEmu {
+            glyph_id: 0,
+            x_advance: xenon_layout::shape::advance_to_emu(
+                i64::from(upem),
+                i64::from(sz_centipt),
+                upem,
+            ),
+            y_advance: 0,
+            x_offset: 0,
+            y_offset: 0,
+        };
+        // Painted with `shadow.color.a == 0` (a real color, but the run's
+        // own real glyph -- rather than the shadow -- is what must be
+        // suppressed for this test's own "shadow ink only" measurement):
+        // rendered with a fully transparent *foreground* run color and a
+        // fully opaque black shadow offset hard right, only the shadow's
+        // own ink should be visible at all.
+        let shadow = ShadowPaint {
+            color: Rgba8 {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 255,
+            },
+            dx_emu: 476_250, // 50px at scale 1.0 -- large, unmissable
+            dy_emu: 0,
+            blur_emu: 0, // hard-edged: one exact offset copy, easiest to localize
+        };
+        let run = GlyphRunPaint {
+            line_index: 0,
+            sz_centipt,
+            color: Rgba8 {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 0,
+            },
+            bold: false,
+            italic: false,
+            font_bytes: None,
+            underline: TextDecoration::None,
+            strike: TextDecoration::None,
+            baseline_shift_pct1000: 0,
+            line_start_offset_emu: 0,
+            line_top_offset_emu: 0,
+            glyphs: vec![glyph],
+            shadow: Some(shadow),
+        };
+        let png_bytes =
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
+                &resolved,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                &[(id, run)],
+                font_test_data::AHEM,
+            )
+            .expect("renders");
+        let decoder = png::Decoder::new(std::io::Cursor::new(&png_bytes));
+        let mut reader = decoder.read_info().expect("valid PNG");
+        let width = reader.info().width as usize;
+        let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+        reader.next_frame(&mut buf).expect("decode frame");
+        let rightmost_dark_x = buf
+            .chunks_exact(4)
+            .enumerate()
+            .filter(|(_, p)| p[0] < 255)
+            .map(|(i, _)| i % width)
+            .max()
+            .expect("the offset shadow must paint some real ink");
+        // Ahem's own `.notdef` at 40pt/upem-scaled ppem spans roughly one
+        // em (~53px at this size); a 50px rightward shadow offset with no
+        // blur must land its own rightmost ink measurably past where the
+        // un-shadowed glyph's own rightmost column would sit (its left
+        // edge starts at local x=0 -- device x=0 too, this shape's own
+        // origin) -- comfortably inside this 200px-wide canvas but well
+        // past a same-position glyph's own footprint.
+        assert!(
+            rightmost_dark_x > 60,
+            "the shadow's own 50px rightward offset must move its ink well past the \
+             glyph's own un-shifted ~53px-wide footprint: rightmost_dark_x={rightmost_dark_x}"
         );
     }
 
@@ -5789,6 +6520,7 @@ mod tests {
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
+            shadow: None,
         };
         let render_with = |italic: bool| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -5935,6 +6667,7 @@ mod tests {
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
             glyphs: vec![glyph_for(font_bytes.unwrap_or(font_test_data::AHEM))],
+            shadow: None,
         };
         // The shared `font_bytes` parameter is deliberately AHEM in both
         // calls -- only the per-run `GlyphRunPaint::font_bytes` override
@@ -6062,6 +6795,7 @@ mod tests {
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
+            shadow: None,
         };
         let render_with = |bold: bool, italic: bool| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -6152,6 +6886,7 @@ mod tests {
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
+            shadow: None,
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -6225,6 +6960,7 @@ mod tests {
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
+            shadow: None,
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -6303,6 +7039,7 @@ mod tests {
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
+            shadow: None,
         };
         let render_with = |underline: TextDecoration| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -6428,6 +7165,7 @@ mod tests {
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
+            shadow: None,
         };
         let no_underline = run_with(TextDecoration::None);
         let underlined = run_with(TextDecoration::Single);
@@ -6541,6 +7279,7 @@ mod tests {
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
+            shadow: None,
         };
         let render_with = |baseline_shift_pct1000: i32| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -6638,6 +7377,7 @@ mod tests {
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
+            shadow: None,
         };
         let mut superscripted_run = plain_run.clone();
         superscripted_run.baseline_shift_pct1000 = 50_000; // +50%, a large, unmissable shift
@@ -6817,8 +7557,8 @@ mod tests {
     fn outer_shadow_paints_a_soft_offset_ramp_below_the_shape_and_never_tints_it() {
         let id = ObjectId::from_key("shadowed#1");
         let resolved = ResolvedScene {
-            slide_w_emu: 381_000, // 40px
-            slide_h_emu: 381_000, // 40px
+            slide_w_emu: 381_000,                                                    // 40px
+            slide_h_emu: 381_000,                                                    // 40px
             shapes: vec![shape("shadowed#1", (95_250, 95_250), (190_500, 190_500))], // (10,10) 20x20px
             notes: vec![],
         };
@@ -6856,7 +7596,7 @@ mod tests {
                 &[],
                 None,
                 None,
-                None,
+                None, None,
                 &[],
             )
             .expect("renders without shadows");
@@ -6877,7 +7617,7 @@ mod tests {
                 &[],
                 None,
                 None,
-                None,
+                None, None,
                 &[],
                 &[(id, shadow)],
                 &[],
@@ -7029,7 +7769,7 @@ mod tests {
                     &[],
                     None,
                     None,
-                    None,
+                    None, None,
                     &[],
                     shadows,
                     &[],
@@ -7113,8 +7853,8 @@ mod tests {
     fn soft_edge_fill_feathers_a_rects_own_edge_inward_never_bleeding_outward() {
         let id = ObjectId::from_key("softedge#1");
         let resolved = ResolvedScene {
-            slide_w_emu: 571_500, // 60px
-            slide_h_emu: 571_500, // 60px
+            slide_w_emu: 571_500,                                                    // 60px
+            slide_h_emu: 571_500,                                                    // 60px
             shapes: vec![shape("softedge#1", (95_250, 95_250), (381_000, 381_000))], // (10,10) 40x40px
             notes: vec![],
         };
@@ -7143,7 +7883,7 @@ mod tests {
                     &[],
                     None,
                     None,
-                    None,
+                    None, None,
                     &[],
                     &[],
                     soft_edges,
@@ -7257,7 +7997,7 @@ mod tests {
                 &[],
                 None,
                 None,
-                None,
+                None, None,
                 &[],
                 &[],
                 &[(id, SoftEdgePaint { rad_emu })],
@@ -7306,7 +8046,11 @@ mod tests {
         let resolved = ResolvedScene {
             slide_w_emu: 381_000,
             slide_h_emu: 381_000,
-            shapes: vec![shape("softedge_zero#1", (95_250, 95_250), (190_500, 190_500))],
+            shapes: vec![shape(
+                "softedge_zero#1",
+                (95_250, 95_250),
+                (190_500, 190_500),
+            )],
             notes: vec![],
         };
         let fill = Rgba8 {
@@ -7332,7 +8076,7 @@ mod tests {
                 &[],
                 None,
                 None,
-                None,
+                None, None,
                 &[],
                 &[],
                 soft_edges,
@@ -7401,7 +8145,7 @@ mod tests {
                 &[],
                 Some(&red_corner_2x2_png()),
                 tile,
-                None,
+                None, None,
                 &[],
             )
             .expect("renders");
@@ -7597,7 +8341,9 @@ mod tests {
     /// catch nondeterminism introduced by this diff's own new per-pixel
     /// arithmetic (`crate::image::decode_png`'s integer premultiplication,
     /// `quad_image_transform`'s affine build, or `tiny_skia::Pattern`
-    /// with `FilterQuality::Bilinear` at the backend).
+    /// with the scale-chosen `FilterQuality` at the backend --
+    /// `crate::backend::image_filter_quality`, whose own doc comment
+    /// records why neither branch can vary across runs or machines).
     #[test]
     fn rendering_twice_with_a_resolved_image_is_byte_identical() {
         let id = ObjectId::from_key("a#1");
@@ -7614,7 +8360,7 @@ mod tests {
             encoder.set_depth(png::BitDepth::Eight);
             let mut writer = encoder.write_header().expect("valid header");
             // 3x3, varied per-pixel colors/alphas -- not a flat fill, so
-            // the bilinear filter and premultiplication both have real,
+            // the sampling filter and premultiplication both have real,
             // non-trivial work to do identically on each call.
             let pixels: Vec<u8> = (0..9)
                 .flat_map(|i| [(i * 25) as u8, (255 - i * 20) as u8, 128, (i * 28) as u8])
@@ -8263,6 +9009,175 @@ mod tests {
             colors.len() >= 2,
             "the overwriting placeholder must still be the genuine \
              structured hatch, not a flat color: {colors:?}"
+        );
+    }
+
+    /// The core discriminating test for this round's own addition
+    /// (SPEC-17 MEDIA-REQ-3's OLE "poster honesty" placeholder, now
+    /// correctly scoped to the genuinely-no-preview case): an id in
+    /// `ole_placeholders` with a real, resolvable `images` entry
+    /// (mirroring `xenon_core::image::resolve_slide_ole_preview_images`'s
+    /// own output shape — a legacy VML preview decoded through the exact
+    /// same `p:pic`-style bytes) must paint that real picture, not
+    /// [`crate::placeholder::ole_object_placeholder`]'s deterministic
+    /// grid tile — while the identical shape with no `images` entry at
+    /// all still falls back to the grid exactly as before this addition.
+    #[test]
+    fn ole_placeholder_id_with_a_resolved_image_entry_paints_the_real_picture_not_the_grid() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 381_000, // 40px
+            slide_h_emu: 381_000, // 40px
+            shapes: vec![shape("a#1", (0, 0), (381_000, 381_000))],
+            notes: vec![],
+        };
+        // A real, small, encoded PNG (2x2, solid opaque red) -- the same
+        // "real encoder round-trip, not a hand-built ImagePaint" posture
+        // `image_reaches_the_backend_through_the_richest_entry_point_and_
+        // paints_real_pixels`'s own doc comment states, standing in for
+        // `resolve_slide_ole_preview_images`'s own resolved VML-preview
+        // bytes.
+        let mut png_bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png_bytes, 2, 2);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().expect("valid header");
+            let red_pixels = [255u8, 0, 0, 255].repeat(4);
+            writer
+                .write_image_data(&red_pixels)
+                .expect("valid image data");
+        }
+
+        let without_images = render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_and_ole_placeholders(
+            &resolved, &[], &[], &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[], &[],
+            &[], &[id],
+        )
+        .expect("renders with no images entry at all");
+        let with_resolved_image = render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_and_ole_placeholders(
+            &resolved, &[], &[], &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[], &[],
+            &[(id, png_bytes, ImageCrop::NONE)], &[id],
+        )
+        .expect("renders with a resolved image entry for the OLE-placeholder id");
+
+        let decode = |bytes: &[u8]| -> (u32, u32, Vec<u8>) {
+            let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let (w, h) = (reader.info().width, reader.info().height);
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            reader.next_frame(&mut buf).expect("decode frame");
+            (w, h, buf)
+        };
+        let (w, h, without_buf) = decode(&without_images);
+        let (_, _, with_buf) = decode(&with_resolved_image);
+        let without_colors = distinct_interior_colors(w, h, &without_buf, 4);
+        let with_colors = distinct_interior_colors(w, h, &with_buf, 4);
+
+        assert!(
+            without_colors.len() >= 2,
+            "sanity: with no images entry, an OLE-placeholder id must \
+             still paint the real, genuinely structured grid placeholder, \
+             unchanged from before this round: {without_colors:?}"
+        );
+        assert_eq!(
+            with_colors,
+            std::collections::BTreeSet::from([round16([255, 0, 0, 255])]),
+            "a resolved images entry must paint the real decoded picture \
+             (flat solid red, stretched from the 2x2 source) across the \
+             whole interior and nothing else -- not the grid placeholder, \
+             not a blend of the two: {with_colors:?}"
+        );
+        assert_ne!(
+            with_colors, without_colors,
+            "a resolved image entry must change what paints at this id \
+             relative to the no-preview baseline"
+        );
+    }
+
+    /// The mechanism-preserving case a real WMF-format legacy OLE preview
+    /// exercises (`Test_Examples/pptx/poi_45541_Footer.pptx` slide8's own
+    /// `ppt/media/image2.wmf`, reached through its own `vmlDrawing2.vml`):
+    /// an `ole_placeholders` id whose own `images` entry is real WMF
+    /// bytes (not PNG/JPEG/GIF) must reach [`crate::placeholder::
+    /// metafile_placeholder`]'s hatch — the identical fallback an
+    /// ordinary, non-OLE `p:pic` with the same bytes already reaches —
+    /// never [`crate::placeholder::ole_object_placeholder`]'s own grid.
+    /// [`decode_paintable_image`]'s own doc comment states this
+    /// precedence as its whole reason for existing; this pins it as an
+    /// observable property of the real public entry point, byte-for-byte,
+    /// not just that one internal function's own contract.
+    #[test]
+    fn ole_placeholder_id_with_a_wmf_backed_images_entry_paints_the_metafile_hatch_not_the_ole_grid(
+    ) {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 381_000,
+            slide_h_emu: 381_000,
+            shapes: vec![shape("a#1", (0, 0), (381_000, 381_000))],
+            notes: vec![],
+        };
+        let wmf_bytes = REAL_BARE_WMF_PREFIX.to_vec();
+
+        let ole_with_wmf = render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_and_ole_placeholders(
+            &resolved, &[], &[], &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[], &[],
+            &[(id, wmf_bytes.clone(), ImageCrop::NONE)], &[id],
+        )
+        .expect("renders an OLE-placeholder id with a WMF-backed images entry");
+        let plain_shape_with_wmf =
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
+                &resolved, &[], &[], &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[], &[],
+                &[(id, wmf_bytes, ImageCrop::NONE)],
+            )
+            .expect("renders an ordinary (non-OLE) shape with the identical WMF-backed images entry");
+
+        assert_eq!(
+            ole_with_wmf, plain_shape_with_wmf,
+            "an OLE-placeholder id with a WMF-backed images entry must \
+             render byte-identical output to an ordinary shape given the \
+             identical entry -- both must reach the same metafile-hatch \
+             fallback, never some OLE-specific alternative"
+        );
+    }
+
+    /// The regression guard: an `ole_placeholders` id whose own `images`
+    /// entry is present but undecodable by every recognized format (not
+    /// PNG/JPEG/GIF, and not a recognized EMF/WMF signature either) must
+    /// still fall back to [`crate::placeholder::ole_object_placeholder`]'s
+    /// grid tile, byte-identical to having no `images` entry for that id
+    /// at all — proving [`decode_paintable_image`]'s own `None` case (not
+    /// just its `Some` case) is wired correctly into the OLE branch's own
+    /// fallback, never silently left blank.
+    #[test]
+    fn ole_placeholder_id_with_an_undecodable_images_entry_still_falls_back_to_the_grid() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 381_000,
+            slide_h_emu: 381_000,
+            shapes: vec![shape("a#1", (0, 0), (381_000, 381_000))],
+            notes: vec![],
+        };
+        let bmp_like: Vec<u8> = b"BM".iter().chain([0u8; 32].iter()).copied().collect();
+        assert!(crate::image::decode_png(&bmp_like).is_none());
+        assert!(crate::image::decode_jpeg(&bmp_like).is_none());
+        assert!(crate::image::decode_gif(&bmp_like).is_none());
+        assert!(crate::placeholder::sniff_metafile(&bmp_like).is_none());
+
+        let no_images_entry = render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_and_ole_placeholders(
+            &resolved, &[], &[], &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[], &[],
+            &[], &[id],
+        )
+        .expect("renders with no images entry at all");
+        let with_undecodable_entry = render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_and_ole_placeholders(
+            &resolved, &[], &[], &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[], &[],
+            &[(id, bmp_like, ImageCrop::NONE)], &[id],
+        )
+        .expect("renders with an undecodable images entry for the OLE-placeholder id");
+
+        assert_eq!(
+            no_images_entry, with_undecodable_entry,
+            "an undecodable images entry must fall back to the exact same \
+             grid placeholder as having no images entry at all -- never \
+             blank, and never a crash"
         );
     }
 }

@@ -4,8 +4,761 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-thirty-fourth run** (branch `fix/render-e2e-regressions-r1`,
+  isolated worktree off `9939375`): root-caused and fixed the `crates/
+  xenon-core/tests/render_e2e.rs` failures a downstream request named by
+  test name (7 tests, confirmed via a from-scratch worktree at that
+  request's own `aca25dd` baseline). Found an 8th failure the request's
+  own survey never saw: `real_world_scheme_color_with_lummod_lumoff_
+  alpha_chain_resolves_and_paints`, confirmed **not** present at `aca25dd`
+  (passes there) -- broken by `687b864` (`p:bg/p:bgPr/a:gradFill`
+  slide-background rendering, one of six commits between `aca25dd` and
+  this run's own starting `HEAD`), whose real gradient background this
+  test's own "composites over plain white" assumption never accounted
+  for. **5 of these 8 now fixed and green**; the remaining 3 (all from
+  the original 7) are dramatically improved -- own-canvas mismatch down
+  from 27-48% to 5-11%, all now visually imperceptible on decoded PNG
+  inspection -- but not yet byte-exact, disclosed below rather than
+  chased further this run given the remaining gap's own real scope.
+
+  **Five distinct root causes, each evidence-based (real pixel diffs,
+  real fixture XML, real git history), not assumed**:
+  - `real_world_ellipse_renders_as_a_true_ellipse_not_a_bounding_box`:
+    test bug, not a rendering bug. It asserted `SlideSceneWithFills::
+    kinds.len() == 1` ("exactly one ellipse shape") but that field holds
+    *every* non-`Rect` `PathKind` on the slide, not ellipses specifically
+    -- `435f0c8d` (2026-08-11) legitimately taught `crate::shape_kind` to
+    classify `rightArrow`/`leftArrow` as their own real `PathKind`,
+    correctly adding a 2nd non-`Rect` entry (`poi_shapes.pptx` slide3's
+    real "Right Arrow 3") this test's own count was never updated for.
+    Fixed by filtering the count to `PathKind::Ellipse` specifically.
+  - `real_world_graphicframe_resolves_geometry_with_no_fabricated_pixels`:
+    test staleness, not a rendering bug. Its "graphicFrame paints
+    nothing" premise was true and verified when written (`c4146b0`,
+    2026-07-30) but `cee0629` (2026-08-11) landed real `a:tbl` rendering
+    12 days later (`crate::table`/`table_cell_paint_additions`, wired
+    only into `render_slide_png_with_theme`) -- this fixture's
+    graphicFrame wraps a real table, so its grid/text now legitimately
+    paints. Fixed by asserting the canvas is non-blank *and* every
+    painted pixel stays within the table's own resolved bounds (+-1px AA
+    slop), replacing the blanket "must stay blank" check -- the frame-
+    level no-fabricated-fill/stroke assertions this test already had stay
+    unchanged and still guard the real regression class.
+  - `real_world_scheme_color_with_lummod_lumoff_alpha_chain_resolves_and_
+    paints` (the 8th, newly found): test staleness, not a rendering bug
+    -- see above. Fixed by revealing the shape's own real underlying
+    pixel (render the same real inputs through the same low-level raster
+    entry point with just this one shape's own fill alpha forced to `0`)
+    instead of assuming a blank white canvas underneath.
+  - `real_world_lnstylelst_entrys_own_ops_compose_with_the_lnrefs_
+    substituted_color` / `real_world_style_ref_only_lnref_resolves_
+    through_the_phclr_slot_and_transform_chain`: both asserted a 50/50
+    fill/stroke antialiasing blend at a shape's own top-edge device pixel
+    -- the exact same stale assumption `placeholder_with_no_own_line_
+    color_inherits_its_layout_placeholders_line_color` (same file,
+    already fixed) documents: `xenon-raster`'s own `5723e1a` ("pixel-snap
+    hairline strokes to fix boundary-AA dilution") made a boundary-
+    aligned ~1px stroke paint one crisp, fully-opaque row of its own pure
+    color, not a diluted blend -- these two were never updated alongside
+    that fix. A full-row pixel scan (every column across each shape's own
+    width) confirmed zero deviation from the pure stroke color except at
+    the lnRef test's own exact geometric midpoint column, which coincides
+    with a real text glyph's antialiased tip; fixed by asserting the pure
+    stroke color and (for that one test) sampling the shape's own
+    quarter-width point instead of its midpoint.
+  - The three "hand-reconstruct production's real bytes" tests (`real_
+    world_lo_sd_tdf114848_slide1_bold_wordart_...`, `real_world_poi_
+    alterman_security_slide1_subtitle_italic_...`, `real_world_poi_
+    pptx2svg_slide1_underline_and_strike_...`) each mirror several of
+    `xenon_core::render`'s own private functions by hand (documented,
+    deliberate posture -- no public seam exists for them) to prove their
+    own bold/italic/underline/strike ink comparison exercises the real
+    production path, not an artificial rig. That mirror had drifted stale
+    in four separate ways as production grew real capability the mirror
+    was never updated for: (1) `line_ends`/`shadows`/`soft_edges`/`path_
+    gradients` hardcoded to empty instead of threaded from the resolved
+    scene (confirmed real motivation: `lo_sd_tdf114848.pptx` slide1's own
+    "Subtitle 2" placeholder authors a real `a:gradFill path="circle"`,
+    already `SlideSceneWithFills::path_gradients`'s own documented real-
+    file motivation); (2) each test's own initial `scene.shapes.retain`
+    used a plain `!unpaintable.contains` instead of `resolve_slide_
+    render_inputs`'s own three-exception version (`ole_objects`/`tables`/
+    `diagrams`), silently stripping a layout-inherited OLE graphicFrame's
+    own geometry before it could ever be anchored against (real-file
+    case: `poi_alterman_security.pptx`'s own `slideLayout1.xml` --
+    `showMasterSp="0"` only suppresses *master* shapes, not layout ones --
+    carries two real embedded-Photoshop-image OLE objects the slide
+    itself never authors); (3) the italic test's own closure never called
+    `apply_paragraph_alignment_for_test` at all, hardcoding every line to
+    `AlignKind::Left` regardless of what `paragraph_aligns` (itself
+    already correctly placeholder-chain-resolved, `resolve_slide_
+    paragraph_aligns_with_chain`) resolved -- invisible on an already-
+    left-aligned deck, a real divergence on this one's real `algn="ctr"`
+    layout-inherited title/subtitle; (4) font selection always called
+    `carlito_face(bold, italic)`, ignoring `ResolvedRunStyle::family`/
+    `typeface` entirely (real-file case: `lo_sd_tdf114848.pptx`'s own
+    body-text runs resolve a non-Carlito family) -- **and**, found while
+    fixing (4), a real garbled-glyph-id bug in the fix itself: the
+    reshape-or-reuse condition was `bold || italic`, reusing `glyphs_emu`
+    (always Carlito-shaped) against a *different* family's own font bytes
+    whenever a run was plain-weight but non-Carlito, painting wrong
+    glyphs entirely (garbled text, confirmed visually) rather than a
+    subtle metric drift -- fixed to match `text_run_to_glyph_run`'s own
+    `selected_is_the_shaping_font` pointer check exactly. All four fixed;
+    two more root causes identified but **not** attempted this run given
+    their own real scope -- disclosed, not guessed at: `build_glyph_runs`
+    also threads `paragraph_bullets` (real char-bullet painting, Wingdings
+    substitution, autonum skip) and `paragraph_spacing` (`a:lnSpc` points/
+    percent, normAutofit reduction, blank-line-advance skipping) through
+    to production's own vertical layout, neither of which these tests'
+    hand-rolled mirror has ever threaded through -- confirmed the real
+    remaining cause for the underline/strike test specifically (visual
+    diff: missing bullet glyphs + colliding paragraph spacing) via
+    decoded-PNG inspection, not assumed. The bold test's own small
+    remaining residual (isolated entirely to one WordArt title whose runs
+    author a per-run `a:rPr/a:gradFill`+`a:effectLst/a:outerShdw`+`a:ln`
+    that `GlyphRunPaint` has no field to represent at all) and the italic
+    test's own (isolated to AA-level noise across a dense OLE-placeholder
+    grid pattern) are both far smaller and visually imperceptible, but
+    likewise not chased to byte-exact this run.
+
+  **Verified, not assumed**: `cargo test -p xenon-core --test render_e2e`
+  78 passed / 3 failed (was 73/8 at this run's own start, real fixtures
+  present via a `Test_Examples/` junction into this worktree -- the
+  corpus is untracked, so a fresh `git worktree add` never carries it,
+  the same trap that made an initial no-fixtures run of this same suite
+  falsely report 81/0). `cargo build --workspace` and `cargo test
+  --workspace` both run clean except two pre-existing, unrelated,
+  out-of-scope failures this run did not touch or investigate further
+  (confirmed present at the same `aca25dd` baseline, byte-identical
+  failure numbers both places): `crates/xenon-core/tests/edit_e2e.rs`'s
+  own `real_file_edit_moves_and_resizes_a_shape_...` (`before=7089
+  after=7089`, expected strictly less) and `real_file_edit_sets_font_
+  size_...` (`before=407190 after=410400`, expected strictly fewer) --
+  both look like real edit-then-render bugs (a shape move/resize and a
+  font-size shrink each failing to actually reduce painted ink), flagged
+  here, not chased, since they are unrelated to any `render_e2e.rs`
+  fixture or code path this run touched.
+
+- **Hundred-twenty-ninth run** (branch `fidelity8/duotone`, isolated
+  worktree): implements ECMA-376 §20.1.8.23's `a:blip/a:duotone` — the
+  two-color luminance recolor applied to a slide background picture
+  fill — closing the exact gap the previous run's own
+  `bg_style_slot_blip_embed` doc comment disclosed as "deliberately not
+  read or applied here at all".
+  **Confirmed bug, measured against a real PowerPoint 16.0
+  COM-automation export of the same slide, not assumed**:
+  `Test_Examples/pptx/lo_sd_tdf123684.pptx` slide1 rendered with
+  **99.05% of pixels differing, mean |channel diff| 96.8/255** — the
+  single largest remaining whole-slide gap in the corpus. A prior run
+  had already fixed the *resolution* half (`p:bgRef idx="1003"` ->
+  theme1 `a:bgFillStyleLst[3]` `a:blipFill` -> `ppt/media/image1.jpeg`,
+  resolved through the *theme part's own* rels), so the image loaded and
+  painted; what remained was that same `a:blip`'s own `<a:duotone>`
+  recolor child.
+  **Root cause traced in code and against the fixture's own raw XML**:
+  theme1's `a:bgFillStyleLst`'s third entry authors (verbatim,
+  confirmed by direct inspection) `<a:blip r:embed="rId1"><a:duotone>
+  <a:schemeClr val="phClr"><a:shade val="69000"/><a:hueMod val="108000"/>
+  <a:satMod val="164000"/><a:lumMod val="74000"/></a:schemeClr>
+  <a:schemeClr val="phClr"><a:tint val="96000"/><a:hueMod val="88000"/>
+  <a:satMod val="140000"/><a:lumMod val="132000"/></a:schemeClr>
+  </a:duotone></a:blip>`. No code in this workspace read `a:duotone`
+  anywhere at all before this run. The source image is a 696-byte
+  LibreOffice default — a black field carrying a white folded-corner
+  page shape — so the un-recolored render painted near-black with a
+  white diagonal-edged region, where real PowerPoint paints a dark navy
+  field with a lighter teal diagonal-edged highlight.
+  **Fix, threaded end to end, mirroring the existing `a:grayscl`
+  (`ImageCrop::grayscale` -> `apply_grayscale`) plumbing**:
+  - `crates/xenon-core/src/theme.rs`: `bg_style_slot_blip_duotone`
+    (resolver) + `ResolvedDuotone` (its two fully-resolved endpoints).
+    Both `phClr` children substitute the `p:bgRef`'s own `<a:schemeClr
+    val="bg2"/>` -> `p:clrMap` `bg2="dk2"` -> theme1's `a:dk2`
+    `#1E5155`, each then running its own authored four-op chain.
+    **No new color resolver was written**: the `phClr`-substitution +
+    transform-op composition was *extracted* from
+    `effect_style_slot_outer_shadow` into a shared
+    `resolve_phclr_color_node` (plus `color_choice_children`, which
+    `a:duotone` needs because it is the one `EG_ColorChoice`-bearing
+    parent requiring exactly **two** children), and both now call it —
+    one resolver, two callers.
+  - `crates/xenon-raster/src/backend.rs`: `Duotone` (the raster crate's
+    own backend-agnostic two-`Rgba8` copy, same crate-boundary posture
+    `BgTileInfo`/`BgFillRect` already have — ARCH-REQ-1 forbids
+    depending on `xenon-core`).
+  - `crates/xenon-raster/src/image.rs`: `apply_duotone`, the pixel half.
+    Uses the **same ITU-R BT.601 integer luma** `apply_grayscale` does
+    (`y = (299r + 587g + 114b + 500)/1000`) so the two blip recolor
+    effects stay mutually consistent — pinned by a test asserting a
+    black->white duotone is bit-for-bit identical to `a:grayscl` over a
+    real decoded photo. All-integer (`/255` rounds half-up via the
+    doubled `(v*2 + 255)/510` form, 255 being odd); the 256-entry ramp
+    is precomputed once per call, not per pixel. Unlike
+    `apply_grayscale`, it un-premultiplies before taking luma and
+    re-premultiplies by the untouched source alpha, so a
+    partially-transparent source cannot silently darken (exact identity
+    at `a == 255`, so the two still agree bit-for-bit on every opaque
+    image); `a == 0` pixels are left untouched rather than resurrected
+    to `color1`.
+  - `crates/xenon-core/src/image.rs`: `resolve_slide_background_image`
+    now returns a 4-tuple (adds `Option<Duotone>`) and takes
+    `clr_map`/`scheme` (a duotone's colors resolve through the same
+    scheme lookup every other color does). The duotone resolves from
+    the *same winning level* the bytes did, never mixed across levels —
+    same posture `tile`/`fill_rect` already had.
+  - `crates/xenon-core/src/render.rs`: `SlideSceneWithFills::
+    background_duotone`; `crates/xenon-raster/src/render.rs`:
+    `background_duotone` param on `paint_scene` + the four richest entry
+    points, applied once immediately after decode and *before* either
+    the stretch or the tile paint branch, so both recolor identically
+    and each decoded pixel is transformed exactly once.
+  **Measured result** (same real PowerPoint 16.0 COM export, both
+  renders at `--scale 1.0`): **99.05% -> 35.99% of pixels differing,
+  mean |channel diff| 96.756 -> 0.994** (a ~97x reduction). Sampled
+  background pixels now match PowerPoint's own **exactly**: device
+  (2,2) `(6,45,64)` and (600,400) `(76,141,123)` in both, where this
+  engine previously painted the raw JPEG's pure black `(0,0,0)` and
+  pure white `(255,255,255)` at those same points. The residual 36%
+  differ by ~1/255 — JPEG/scaling/antialias noise — plus this fixture's
+  own *text* color, an unrelated and still-open gap (PowerPoint renders
+  the "Test" runs white, this engine black) deliberately not touched
+  here.
+  **Scope, disclosed and unchanged**: only the style-matrix-indirected
+  *background* path reads a duotone. A duotone on a direct
+  `p:bgPr/a:blipFill`, on a shape's own `a:blipFill`, or on a `p:pic`'s
+  blip is still not read — a direct, non-style-matrix site has no
+  `phClr` substitution source at all, so it needs its own
+  literal-color-only contract rather than this one. No other `a:blip`
+  effect child (`a:alphaModFix`, `a:biLevel`, `a:clrChange`, `a:lum`)
+  is read anywhere. A duotone endpoint carrying its own `a:alpha` is
+  not composed into pixel coverage (no fixture in this corpus authors
+  one).
+  **Tests added**: `crates/xenon-raster/src/image.rs` — four
+  `apply_duotone_*` unit tests (exact black->color1/white->color2
+  endpoints, a hand-computed mid-ramp interpolation, the
+  grayscale-equivalence identity over a real photo, and the
+  alpha/transparency round trip). `crates/xenon-core/tests/
+  render_bg_image_e2e.rs` — `real_world_lo_sd_tdf123684_theme_blip_
+  duotone_resolves_both_phclr_endpoints` (pins both resolved sRGB
+  endpoints, cross-checked against an independent floating-point model
+  of the authored op chains), `..._scene_carries_the_resolved_
+  background_duotone` (plumbing), and `..._renders_the_duotone_
+  recolored_background_not_the_raw_jpeg` (samples two background-only
+  device pixels and asserts each takes its own ramp endpoint).
+  **Note on formatting**: `cargo fmt` reflows large amounts of
+  pre-existing code in this repo (master is not rustfmt-clean, and
+  several sources are CRLF). Unrelated reflow was reverted from every
+  file, and stripped via a 3-way merge from `theme.rs` and
+  `xenon-core/src/render.rs`; `xenon-raster/src/render.rs` retains some
+  because the reflow overlapped this run's own edits.
+- **Hundred-thirtieth run** (branch `fidelity8/gradstop`, isolated
+  worktree): makes **coincident gradient stop positions render as the
+  hard step they are** instead of a blend band -- a real bug on
+  `Test_Examples/pptx/poi_minimal-gradient-fill-issue.pptx` slide1,
+  root-caused by rendering this engine's own CLI output against a real
+  PowerPoint 16.0 COM-automation export and diffing pixels.
+  **Confirmed bug, against the real fixture's own raw XML, not assumed**:
+  slide1 is a deliberate degenerate-gradient torture grid -- six shapes
+  (three `a:lin` labelled "linear / 2 steps @ 1 / @ 0 / @ .5", three
+  `a:path path="circle"` labelled the same for "radial"), and **every one
+  of the twelve `a:gs` pairs shares one `pos`** (`0` twice, `50000`
+  twice, `100000` twice; confirmed directly against the extracted
+  `ppt/slides/slide1.xml`). ECMA-376's `a:gsLst` places no distinctness
+  requirement on `a:gs@pos`, and coincident stops author a
+  *discontinuity*: strictly before that `pos` the first stop's color, at
+  and after it the second's.
+  **Root cause traced in code, not assumed**:
+  `xenon_layout::color::densify_gradient_stops` resampled every gradient
+  onto a uniform `GRADIENT_LUT_STEPS = 64`-step ladder, and uniform point
+  sampling cannot represent a discontinuity -- the step at `pos=50000`
+  fell between two adjacent LUT samples and `tiny_skia`'s own
+  stop-to-stop interpolation smeared it into a `100000/64 = 1.5625`%-of-
+  extent ramp. There was no divide-by-zero and no NaN anywhere (the
+  existing `if a.pos == b.pos` guard in `sample_gradient_at` already
+  prevented that); the defect was purely that the LUT had no way to
+  *express* a step. `tiny_skia` 0.12.0 itself turned out to support hard
+  stops fine -- `Gradient::push_stages` skips zero-width spans and
+  deliberately avoids its clamping fast path, commenting that clamping
+  "ruins hard stops at 0 and/or 1" -- so the fix belongs at the densify
+  layer only, and `xenon-raster` needed no change at all.
+  **Fix, in `crates/xenon-layout/src/color.rs` only**:
+  - `hard_steps` (new, private): groups the sorted stop list into runs of
+    equal `pos`, returning `(pos, before_color, at_and_after_color)` per
+    run -- the run's *first* stop's color on the low side, its *last*
+    stop's on the high side, so a 3+-stop run correctly drops its
+    zero-width middle. Only *adjacent* equal positions group, so an
+    unsorted list degrades rather than panicking (REL-REQ-5). Every
+    caller already sorts with the **stable** `sort_by_key`, which is what
+    makes "document order decides which side wins" deterministic
+    (LR-INV-2 byte-identical PNGs).
+  - `push_hard_step` (new, private): emits each run as its own coincident
+    LUT pair, **clipped to the `[0, 100000]` domain** -- a step at `0`
+    has no "before" side of positive width and a step at `100000` no
+    "at and after" side, so each boundary case collapses to its single
+    visible one-sided limit. This is load-bearing, not cosmetic: the
+    backend pads with the outermost stop's color, and for an `a:path`
+    radial that padded region is a large visible area, so emitting the
+    collapsed side would repaint most of the shape. Both boundary rules
+    were **verified against the PowerPoint export**, which renders each
+    "@ 0" shape as a flat sheet of the second stop's color and each
+    "@ 1" shape as a flat sheet of the first's, with no trace of the
+    other anywhere in either.
+  - `densify_gradient_stops`: splices those pairs into the uniform ladder
+    in ascending `pos` order and drops the now-redundant uniform sample
+    that lands on a step. A gradient with **no** coincident positions
+    takes the old code path byte-for-byte unchanged, so no existing
+    golden or smooth-gradient test moves.
+  Per-stop alpha is carried through verbatim on both sides (the fixture's
+  low-side stop authors `<a:alpha val="80000"/>` -> `a=204`); nothing is
+  forced opaque.
+  **Measured, real PowerPoint pixel diff** (`xenon render ... --slide 1
+  --scale 1.0` vs the 1280x720 COM export, before/after built from
+  separately-compiled binaries): whole slide mean channel diff
+  0.9341 -> 0.9315, pixels differing 7.0341% -> 6.9936%, pixels with
+  channel diff > 8 1.2721% -> 1.2424%. Per shape, `linear @ .5` mean
+  5.4787 -> 4.9155 and diff>8 8.5552% -> 7.2772% (in a text-free band,
+  diff>8 2.857% -> 1.369%, i.e. **halved**); the two `@ 1` shapes are
+  **byte-identical** before and after (the boundary-collapse rule holding
+  exactly as intended -- had the collapsed side been emitted, `radial @ 1`
+  would have flipped wholesale). The decisive per-pixel evidence is edge
+  sharpness on a scanline across `linear @ .5`: PowerPoint 1 blended
+  pixel, Xenon **4 before -> 0 after**; and on a ray across `radial @ .5`:
+  PowerPoint 0, Xenon **2 before -> 0 after**.
+  **Disclosed, out of scope, deliberately NOT fixed here**: the radial
+  shapes also carry `<a:tileRect r="-100000" b="-100000"/>`, which
+  `xenon-raster`'s `radial_gradient_shader` does not implement -- it puts
+  the `pos=100000` ring at the AABB *edge* distance where the doubled
+  tile puts it at the AABB *diagonal*. Measured on this fixture, the
+  `radial @ .5` arc therefore sits at radius ~71px where PowerPoint puts
+  it at ~101px in a 144px box. This run makes that arc *hard* (which it
+  now is, 0 blended pixels) but cannot move it, so `radial @ .5`'s own
+  region diff is essentially flat and marginally worse by the mean metric
+  (18.4192 -> 18.8891, diff>8 23.6834% -> 23.7220%) -- a crisp edge in the
+  wrong place scores slightly worse than a blurred one that averages
+  toward the right answer. Closing that gap needs its own `a:tileRect`
+  work and is a separate defect, not a regression from this run.
+  **Tests added**: nine unit tests in `crates/xenon-layout/src/color.rs`
+  (`densify_without_coincident_stops_emits_only_the_uniform_ladder`,
+  `densify_coincident_stops_at_the_midpoint_emit_a_real_hard_step`,
+  `densify_coincident_stops_at_zero_collapse_to_the_after_color`,
+  `densify_coincident_stops_at_one_collapse_to_the_before_color`,
+  `densify_three_coincident_stops_keep_only_the_outer_pair`,
+  `densify_hard_step_between_samples_splices_in_monotonically`,
+  `densify_hard_step_preserves_each_side_own_alpha`,
+  `densify_unsorted_stops_do_not_panic_and_stay_deterministic`,
+  `densify_out_of_range_hard_step_clamps_into_the_domain`) plus one real-
+  fixture end-to-end test in `crates/xenon-core/tests/render_e2e.rs`
+  (`real_world_coincident_gradient_stops_paint_a_hard_step_not_a_blend_
+  band`, gated on `test_examples_pptx_or_skip`). Red-then-green was
+  **proven**, not assumed: with the `color.rs` fix stashed and the test
+  kept, it fails with `left: 0 right: 1563` -- the color change spanning
+  two different positions, i.e. exactly the one-LUT-bucket blend band.
+  **Green**: `cargo test -p xenon-layout --lib` 179 passed / 0 failed;
+  `cargo test -p xenon-core --test render_e2e` 82 passed / 0 failed;
+  `cargo test -p xenon-raster` 196 passed / 0 failed;
+  `cargo clippy -p xenon-layout --all-targets` clean. Targeted per-crate
+  runs rather than `cargo test --workspace`, which has the known
+  pre-existing unrelated failures (untracked `edit_*.rs` against an older
+  `EditError` API, and `real_world_poi_pptx2svg_slide1_background_
+  repeats_every_128px_not_stretched_once`). `cargo fmt --check` has 99
+  pre-existing dirty sites repo-wide at HEAD; this run adds **zero** new
+  ones (verified by re-running with the changes stashed).
+- **Hundred-thirty-first run** (branch `fidelity8/resample`, isolated
+  worktree): makes the image-sampling filter **scale-aware** --
+  `tiny_skia`'s `Bicubic` when the image→device map magnifies, the
+  existing `Bilinear` when it minifies -- in the one place this engine
+  samples images, `crates/xenon-raster/src/backend.rs`'s
+  `image_pattern_paint`, via a new `image_filter_quality(Transform)`.
+  Follow-on to the 128th run: with `a:fillRect` landed, `lo_sd_n821567`
+  slide1's residual vs real PowerPoint was pure sampling difference
+  (correct geometry, max channel error 49, differences only on text/UI
+  edges inside the one background image).
+  **Measured, not assumed.** Three full release builds (one per
+  `FilterQuality`) rendered every `Test_Examples` fixture that both
+  embeds a raster image and has a real PowerPoint 16.0 COM-automation
+  export, diffed per pixel against that export. Mean absolute channel
+  diff (lower is better; **bold** = winner):
+  | fixture (image scale)                  | Nearest | Bilinear | Bicubic | shipped |
+  |----------------------------------------|---------|----------|---------|---------|
+  | `lo_sd_n821567` (bg, 1.12x/1.21x up)   | 2.6381  | 0.9520   | **0.6457** | 0.6457 |
+  | `lo_sd_altdescription` (1.33x up)      | 1.5066  | 0.5401   | **0.3853** | 0.3853 |
+  | `python-pptx_test_slides` (mixed)      | 2.2101  | 2.1362   | 2.1242  | **2.1235** |
+  | `lo_oox_ThemeShapesReference` (0.64x)  | 0.9551  | 0.9133   | **0.9118** | 0.9133 |
+  | `lo_oox_Scene3d_cropped_image` (0.75x) | 7.8510  | **7.8343** | 7.8373 | 7.8343 |
+  | `lo_sd_mirrored-graphic` (0.44x)       | 0.2796  | **0.1310** | 0.1398 | 0.1310 |
+  | `lo_sd_tdf134174` (0.33x)              | 0.5245  | **0.3330** | 0.3570 | 0.3330 |
+  | `oxpt_PB001-Input2` (12 imgs, .26-.51x)| 11.4301 | **11.1608** | 11.1777 | 11.1608 |
+  | `lo_sd_narration` (0.20x)              | 0.0081  | **0.0075** | 0.0076 | 0.0075 |
+  | `lo_sd_tdf123684` (bg, magnified)      | 98.0792 | **96.7564** | 96.8546 | 96.8546 |
+  On `lo_sd_n821567` the fraction of pixels differing by more than 20/255
+  falls **0.3954% -> 0.0124%** (32x) and worst channel error 49 -> 30.
+  `Nearest` loses on every fixture; the `Bilinear`/`Bicubic` split is
+  entirely by *direction*, which is why the shipped predicate is
+  directional rather than a single global quality.
+  **Mechanism** (explains the direction, not just fits it): `tiny_skia`'s
+  `Bicubic` is a fixed 4-tap Mitchell kernel (`B = C = 1/3`,
+  `highp::bicubic_near`/`bicubic_far`) with support always ±2 *source*
+  texels. Magnifying, that wider smooth reconstruction tracks
+  PowerPoint's own high-order filter closely. Minifying, the kernel does
+  **not** widen to cover the source texels collapsing into one device
+  pixel, so it undersamples like the tent does *and* adds negative lobes;
+  PowerPoint evidently area-averages, and the tent's lack of ringing
+  lands closer. A true area/mip filter is the real fix for the downscale
+  side -- **not done here**: it needs a resampling dependency `tiny_skia`
+  does not provide, so it is left as a future ARCH-REQ-9 intake rather
+  than smuggled in. The downscale path is therefore byte-for-byte its
+  previous `Bilinear` self, not a regression.
+  **Blast radius is small and measured**: of the 16 image-bearing
+  fixtures, **12 render byte-identically** to before. Of the 4 that
+  change, restricting to only the pixels the change touched, 3 move
+  decisively toward PowerPoint (`lo_sd_n821567` 89.2% of changed pixels
+  closer, `lo_sd_altdescription` 81.7%, `python-pptx_test_slides` 84.9%)
+  and 1 moves away (`lo_sd_tdf123684`, 30.6% closer). That last one is
+  the honest regression, but it is noise on an already-broken fixture:
+  it differs from PowerPoint by mean 96.8/255 across 99.05% of pixels
+  under *every* filter, i.e. it is mis-rendered for reasons unrelated to
+  sampling, so "which of two wrong images is nearer a third" carries no
+  signal there. Flagged, not hidden.
+  **Determinism (RN-INV-1/LR-INV-2) reasoned and tested**: the predicate
+  is pure `f32` multiply/add/compare on the already-deterministic
+  transform -- squared axis lengths vs `1.0`, deliberately avoiding
+  `hypot`/`sqrt` so no `libm` enters; no table, no platform-conditional
+  branch. This workspace pins `tiny-skia =0.12.0` with
+  `default-features = false, features = ["std"]`, i.e. its `simd` feature
+  **off**, so `f32x4`/`f32x8` are the scalar array fallback on every
+  target rather than SSE2/NEON/WASM intrinsics, and Rust never contracts
+  `a*b + c` into a differently-rounded FMA. Both `Bilinear` and `Bicubic`
+  are `null_fn` in `tiny_skia`'s `lowp` stage table, so both already ran
+  the same `highp` `f32` pipeline -- only the tap count changed.
+  `crates/xenon-core/tests/determinism.rs` (SHA-256 of rendered PNG
+  bytes, run-to-run and process-to-process) stays green.
+  **Also learned and documented**: `tiny_skia` downgrades **any**
+  identity-or-translate-only pattern transform to `Nearest` *before*
+  honoring the requested quality (`shaders/pattern.rs`), so images
+  painted at native 1:1 -- notably the `a:tile` background grid
+  (`paint_tiled_background`) -- are unaffected by any of this.
+  Confirmed empirically: `poi_pptx2svg` slide1 is byte-identical under
+  all three qualities, so the tiled-texture case carries zero risk.
+  **Tests** (`crates/xenon-raster/src/backend.rs`, all new):
+  `image_filter_quality_picks_bicubic_only_when_the_map_magnifies_both_axes`
+  pins the enum directly, including the three easy regressions (a
+  mirrored map must classify by magnitude not sign; a 90° rotation must
+  not read as a collapse; an anisotropic map takes the safe `Bilinear`
+  branch).
+  `a_magnifying_image_paint_rings_past_its_own_texel_range_proving_bicubic_is_live`
+  proves `Bicubic` genuinely reaches `tiny_skia` by detecting Mitchell
+  **ringing** -- a magnified 64/192 step must overshoot outside
+  `[64, 192]`, which a 2-tap tent (a convex blend) and `Nearest` can
+  never do. Proven load-bearing by sabotage-then-revert: forcing
+  `image_filter_quality` to return `Bilinear` unconditionally makes it
+  fail with `undershoot None, overshoot None` while its minifying
+  companion
+  `a_minifying_image_paint_stays_inside_its_own_texel_range_proving_bilinear_is_live`
+  stays green -- that companion is what stops a future "just always use
+  Bicubic" edit from passing.
+  Green: `cargo test -p xenon-raster` 199 passed / 0 failed;
+  `cargo test -p xenon-core` (incl. `determinism.rs`) green. No existing
+  pinned-pixel test needed re-baselining -- none broke.
+  Next: the downscale side is the remaining known gap (area/mip
+  filtering, ARCH-REQ-9 intake required); `lo_sd_tdf123684`'s ~99%
+  divergence is a separate, unrelated defect worth its own run.
+- **Hundred-thirty-second run** (branch `fidelity8/presets2`, isolated
+  worktree): implements the `flowChartMagneticDisk` and `smileyFace`
+  `prstGeom` presets (App K B.9, RN-REQ-16) -- a real bug on
+  `Test_Examples/pptx/lo_oox_ThemeShapesReference.pptx` slide 1,
+  root-caused by rendering this engine's own CLI output against a real
+  PowerPoint 16.0 COM-automation export and diffing pixels.
+  **Confirmed bug, against the real fixture's own raw XML, not
+  assumed**: slide 1's `p:spTree` authors exactly three preset
+  geometries -- `prst="flowChartMagneticDisk"` ("Flowchart: Magnetic
+  Disk 3", `<a:avLst/>`, ext `1197386x1021184`), `prst="smileyFace"`
+  ("Smiley Face 4", `<a:avLst><a:gd name="adj" fmla="val 4653"/>`, ext
+  `1812367x1634247`) and `prst="rect"` (a `p:pic`). Neither of the first
+  two was in `xenon_core::shape_kind::preset_name_kind`'s match arms, so
+  both fell through to the `PathKind::Rect` bounding-box fallback and
+  painted as plain filled rectangles -- the identical "unrecognized
+  preset, silent `Rect` fallback" failure mode runs 117/118 (`rightArrow`
+  /`leftArrow`, `curvedConnector2`-`5`) and the `snip1Rect`/
+  `snip2SameRect` run already closed for other presets.
+  **Geometry derived from Apache POI's own vendored copy of
+  `presetShapeDefinitions.xml`** (`poi/src/main/resources/org/apache/
+  poi/sl/draw/geom/`, `trunk`, fetched via `curl` -- Apache-2.0, the
+  same license-compatible source runs 117/118 cite; **not** bulk-
+  vendored into this repo, both presets transcribed individually, as
+  those runs did). `flowChartMagneticDisk` at lines 7858-7918 of the
+  fetched copy, `smileyFace` at 15951-16066.
+  **Both presets are this engine's first genuinely multi-sub-path
+  ones**, and that -- not the outline alone -- is what the fix is about:
+  - `flowChartMagneticDisk` (`<a:path w="6" h="6">`, three sub-paths):
+    a `stroke="false"` filled cylinder silhouette (`moveTo (0,1)`,
+    `arcTo wR=3 hR=1 stAng=cd2 swAng=cd2`, `lnTo (6,5)`, `arcTo wR=3
+    hR=1 stAng=0 swAng=cd2`, `close`), a `fill="none"` **stroke-only**
+    half-ellipse lip arc across the top disk face (`moveTo (6,1)`,
+    `arcTo wR=3 hR=1 stAng=0 swAng=cd2`) -- the line that makes it read
+    as a drum rather than a rounded rectangle -- and a `fill="none"`
+    repeat of the silhouette supplying its stroke. Resolving DrawingML's
+    own `arcTo` rule (center placed so the *current* point sits at
+    `stAng`) puts the two arc centers at local `(0,-2/3)`/`(0,2/3)`,
+    both radii `(1,1/3)`. No `<a:avLst>` at all; its only `<a:gdLst>`
+    entry (`y3 = */ h 5 6`) feeds the text `<a:rect>`, not the outline.
+  - `smileyFace` (four sub-paths, `<a:path>` attribute-free so the
+    shape's own `[0,w]x[0,h]` box): a `stroke="false"` filled face that
+    is *exactly* the inscribed ellipse `PathKind::Ellipse` already
+    paints; a `fill="darkenLess"` pair of eyes (radii `w*1125/21600` /
+    `h*1125/21600`, centers `(6215+1125)/21600` and `(13135+1125)/21600`
+    across -- which sum to exactly `21600`, i.e. symmetric); a
+    `fill="none"` stroke-only `quadBezTo` mouth; and a `fill="none"`
+    repeat of the face for its stroke. One signed `adj` (default `4653`,
+    `pin -4653 adj 4653`) driving the mouth only -- **a negative `adj`
+    legitimately draws a frown** and is supported, not clamped away.
+    The mouth's `x1 = */ w 4969 21699` denominator quirk (`21699`, not
+    the `21600` every sibling guide uses) is reproduced deliberately
+    rather than "corrected", and pinned by a test.
+  **Fix**:
+  - `crates/xenon-raster/src/scene.rs`: two new `PathKind` variants,
+    `FlowChartMagneticDisk` (no fields) and `SmileyFace { adj: i32 }`
+    (raw, clamped at evaluation -- the same split `RoundRect`/
+    `Snip1Rect` already use), plus four new evaluation methods:
+    `disk_points` (closed silhouette), `disk_lip_points` (open cubic
+    lip), `smiley_eye_local_rects` (the two eyes as local-frame boxes)
+    and `smiley_mouth_points` (the `quadBezTo`, degree-elevated to its
+    exact cubic equivalent). All four are **`w`/`h`-free**: verified
+    that every guide reaching either `<a:pathLst>` is a plain fraction
+    of `w` or of `h` independently with **no `ss = min(w,h)` cross-
+    dimension term** (`smileyFace`'s only trigonometric guides,
+    `idx`/`idy`/`il`/`ir`/`it`/`ib`, feed the text `<a:rect>` only), so
+    fixed local-frame fractions are exact at every aspect ratio -- the
+    `Dodecagon` posture, not the `RightArrow`/`Snip1Rect` one.
+  - `crates/xenon-core/src/shape_kind.rs`: the two new match arms +
+    `SMILEY_FACE_DEFAULT_ADJ = 4_653`.
+  - `crates/xenon-raster/src/render.rs`: two new `paint_scene` arms.
+    Each issues **several backend calls** to stand in for the presets'
+    multiple sub-paths -- the technique `PathKind::Rect`'s own
+    connector-arrowhead branch already uses -- with **no new
+    `RasterBackend` method and no change to the path system**: the disk
+    reuses `fill_quad_polygon*`/`stroke_quad_polygon` + the existing
+    open-curve `stroke_quad_curve` for its lip; the smiley reuses the
+    `Ellipse` arm's own `fill_quad_ellipse*`/`stroke_quad_ellipse` for
+    the face, the same pair on each eye's own device **sub-quad** (new
+    `local_rect_quad` helper, built on the existing
+    `quad_polygon_device_points`, so eyes rotate/flip/shear with the
+    face -- RN-REQ-16), and `stroke_quad_curve` for the mouth. Also
+    routes `smileyFace` onto `paint_outer_shadow`'s elliptical-ring
+    branch, since its silhouette *is* the inscribed ellipse.
+  - `crates/xenon-raster/src/backend.rs`: `QUARTER_ARC_KAPPA` widened
+    from private to `pub(crate)` so `disk_lip_points` reuses the exact
+    same constant `quad_round_rect_path`'s own corner arcs do, rather
+    than duplicating the literal. **One-character change, nothing else
+    in that file.**
+  **Two disclosed approximations, both stated in the code's own doc
+  comments and neither silently under-delivered**:
+  1. *Silhouette flattening.* Every path builder in `crate::backend`
+     emits a single sub-path and none accepts a **closed curved**
+     outline (`stroke_quad_curve` is deliberately open and has no fill
+     counterpart -- its own doc comment says so). So the disk's two
+     half-ellipses are painted as `DISK_ARC_SEGMENTS = 60` straight
+     chords per arc rather than true conics. `60` splits `180°` into
+     exact `3°` steps -- an exact multiple of the `0.25°` granularity of
+     `xenon_layout::affine::sincos_60kdeg`, this project's own pinned
+     integer sine table, so **every vertex is a table entry, never an
+     `f32::sin` call**, and the outline is bit-identical across
+     platforms (the determinism posture `backend.rs`'s own gradient-axis
+     code already states). Deviation from the true arc: `1 - cos 1.5° =
+     3.43e-4` of the arc's radius -- under `0.22` device px even for a
+     disk spanning a full 1280px canvas, under `0.03` px at the driving
+     fixture's own size. The lip arc, being *open*, needs no flattening
+     and uses exact kappa cubics.
+  2. *`darkenLess`.* ECMA-376's `ST_PathFillMode` value `darkenLess`
+     (the smiley's eye sub-path) is specified only qualitatively -- the
+     standard gives **no numeric factor anywhere**, so there is no spec
+     number to transcribe. `SMILEY_EYE_DARKEN_LESS_SHADE = 62_500` was
+     **measured**, not invented: real PowerPoint paints this fixture's
+     eyes `#859275` over an `accent1` = `#A5B592` face, which an
+     `a:shade` of exactly `62500` reproduces to within 1/255 on all
+     three channels (the neighbouring `60000`/`65000` miss by 2-3
+     counts and fail the test). Routed through
+     `xenon_layout::color`'s own already-tested, float-free, integer
+     linear-sRGB `Shade` op rather than a bespoke darkening formula.
+  **Verified, red-then-green, with real command output**: new hermetic
+  e2e `crates/xenon-core/tests/preset_geometry_shapes_round7.rs`
+  (`real_pptx_bytes_render_magnetic_disk_and_smiley_face_as_their_true_
+  geometry`) -- real `.pptx` bytes through `render_slide_png_with_theme`,
+  four 120x80px shapes (a deliberately **non-square** 3:2 box) on a
+  560x80 slide: a `rect` control, the disk, `smileyFace` at `adj=4653`
+  and `smileyFace` at `adj=-4653`. Every "must be white" sample point
+  sits *inside* the shape's own bounding box, so a regression to `Rect`
+  flips it red; every "must be line-colored" point (blue 4px `a:ln` over
+  a red fill) proves a stroke-only sub-path a bounding-box fallback
+  cannot draw at all. **Proved red**: with the two match arms
+  temporarily renamed, the test fails at the disk's top-left corner with
+  `left: [255,0,0,255] right: [255,255,255,255]` -- the literal
+  bounding-box fill. Plus new unit tests: `shape_kind.rs` x4
+  (`prst_geom_kind_reads_flow_chart_magnetic_disk_as_its_own_kind_not_
+  rect`, `..._reads_smiley_face_with_the_authored_adj`, `..._with_no_
+  override_as_the_ecma_default_4653`, `..._carries_a_negative_smiley_
+  face_adj_through_unclamped`); `scene.rs` x7 (`disk_points_trace_the_
+  cylinder_silhouette_not_its_bounding_box`, `disk_lip_points_are_an_
+  open_two_segment_cubic_across_the_disk_face`, `smiley_eye_local_rects_
+  are_a_symmetric_pair_inside_the_face`, `smiley_mouth_points_bow_
+  downward_at_the_default_adj`, `..._bow_upward_at_a_negative_adj`,
+  `..._clamp_adj_to_the_presets_own_symmetric_pin_range`,
+  `round8_geometry_accessors_are_none_for_other_kinds`,
+  `round8_kinds_are_not_static_polygon_kinds`); `render.rs` x3
+  (`smiley_eye_fill_matches_the_real_powerpoint_exports_own_measured_
+  eye_color`, `smiley_eye_fill_preserves_the_fills_own_alpha`,
+  `local_rect_quad_follows_a_rotated_quad_rather_than_an_axis_aligned_
+  box`). Plus a **real-fixture** test in `crates/xenon-core/tests/
+  render_e2e.rs` (`real_world_theme_shapes_reference_slide1_paints_a_
+  cylinder_and_a_face_not_two_rectangles`) gated on
+  `test_examples_pptx_or_skip`, whose every expected value is the
+  corresponding pixel of the real PowerPoint export -- *not* a value read
+  back out of this engine: disk body `(204,216,231)` and face
+  `(165,181,146)` byte-identical, eyes within 1/255 of PowerPoint's own
+  `#859275`, all five sampled bounding-box corners white, and the two
+  stroke-only sub-paths found by scanning an 8-row window (deliberately
+  not pinned to one row, since the stroke-AA offset below is real).
+  Verified **both** ways: green with the fixture temporarily staged into
+  the worktree (`82 passed; 0 failed` for the whole `render_e2e` binary),
+  and taking its documented `SKIPPED:` path with it absent.
+  Runs: `cargo test -p xenon-raster --lib` **207 passed, 0 failed**;
+  `cargo test -p xenon-core` **all binaries ok, 0 failed** (note: in an
+  isolated worktree the `Test_Examples/`-backed real-world tests take
+  their documented `SKIPPED:` path, since that corpus is untracked and
+  lives only in the primary checkout); `cargo clippy -p xenon-raster -p
+  xenon-core --all-targets` **0 errors**, no new warning in any touched
+  file.
+  **Pixel evidence** -- `xenon render Test_Examples/pptx/
+  lo_oox_ThemeShapesReference.pptx --slide 1 --scale 1.0` vs the real
+  PowerPoint 16.0 COM export (1280x720, `points * 96/72`), whole slide:
+  differing px `15541 (1.6863%) -> 8775 (0.9521%)`; at max-channel-diff
+  `>8`, `11290 (1.2250%) -> 3841 (0.4168%)`; at `>32`, `9343 (1.0138%)
+  -> 1635 (0.1774%)`. Per shape at `>8`: disk `1598 -> 1228`, smiley
+  `8536 -> 1457`. Under a +-1px-shift-tolerant comparison (which
+  discounts sub-pixel stroke placement) at `>32`: whole slide `8398
+  (0.9112%) -> 337 (0.0366%)`, smiley `7173 -> 41`, disk `1224 -> 295`.
+  **The entire remaining residual on both shapes is stroke
+  antialiasing, not geometry**, and is *pre-existing engine-wide*: real
+  PowerPoint snaps a hairline onto one pixel column (e.g. disk left
+  edge, `x=59`: `(52,78,109)` with white either side) while this engine
+  antialiases it across two (`x=58 (154,167,182)`, `x=59
+  (128,147,170)`) -- the identical signature appears on the smiley's
+  face outline, which goes through the untouched `PathKind::Ellipse`
+  stroke path. Not this ticket's bug and deliberately not chased here.
+  The remaining `5133` differing px in the slide's lower third are the
+  `p:pic` JPEG (max channel diff `36`), untouched and out of scope.
+  **Scope discipline, per this run's own ticket**: only these two
+  presets. No other preset added speculatively, no bulk import of
+  `presetShapeDefinitions.xml`, no WordArt/SmartArt/chart/3D work, and
+  **no architectural change to the path system** -- the multi-sub-path
+  question was resolved by issuing several existing backend calls per
+  arm, with zero new `RasterBackend` methods.
+- **Hundred-thirty-third run** (branch `fidelity8/shade-evidence`, isolated
+  worktree): adjudicates the `a:shade` color-space conflict left by
+  `7b40c3e`/`9939375` and resolves it by implementing `a:gamma`/`a:invGamma`
+  instead of changing `a:shade`'s space. **Reverts `a:shade` to linear-light
+  (B.7's literal text) and reads the two wrapper ops that were previously
+  skipped.** Net: 3 corpus fixtures improved, 0 regressed, and the fixture
+  the previous two commits were built on is held **byte-identical**.
+  **The conflict.** `7b40c3e` made `a:shade` a direct gamma-space multiply
+  on the evidence of `Test_Examples/pptx/poi_45541_Footer.pptx`, where real
+  PowerPoint's shaded stops fit `c_out = c_in * v` (RMS 6.6/255) far better
+  than linear-light (RMS 18.0/255). That measurement reproduces and is
+  correct. But it made `python-pptx_test_slides.pptx` slide 1 materially
+  worse: 1.869% -> 2.832% of pixels differing (max-channel-diff > 20)
+  against a real PowerPoint 16.0 COM export, concentrated in the "Box 1"/
+  "Box 2" rounded rectangles (region x593-899 y579-673: 6.515% -> 29.085%).
+  Both numbers reproduced here before any code was touched.
+  **Root cause: the attribution was wrong, not the measurement.** Every
+  shaded color in `poi_45541_Footer.pptx`'s shared `slideMaster1` is
+  authored as the legacy triple `<a:schemeClr val="bg1"><a:gamma/><a:shade
+  val="46275"/><a:invGamma/></a:schemeClr>` -- confirmed against the raw
+  XML for all four sites (background `p:bgPr` 46275, "Rectangle 2" 61961,
+  "Rectangle 4" 46275 on `hlink`, "Rectangle 5" 15294), which is the idiom
+  PowerPoint's own binary-`.ppt` -> `.pptx` converter emits to reproduce
+  PowerPoint 97-2003 gamma-space shading. `xenon-layout`'s
+  `ColorTransformOp` had only B.7's nine ops, so `a:gamma`/`a:invGamma`
+  were silently dropped by `color_transform_ops`. With a **linear-light**
+  `Shade` and those two ops applied, the triple collapses algebraically to
+  exactly the measured multiply: `L(D(L(D(c))*v)) = L(D(c*v)) = c*v`.
+  So that fixture **cannot discriminate** the two hypotheses -- "bare
+  `shade` is gamma-space" and "`shade` is linear-light wrapped in
+  gamma/invGamma" predict identical pixels there. `theme.rs`'s own test had
+  asserted the wrappers were "no-op identity transforms around a:shade in
+  real PowerPoint's own gamma-space reading", which assumed the conclusion.
+  **The discriminating measurement** is a *bare* `a:shade` over a large
+  flat area. `python-pptx_test_slides.pptx`'s Box 1/Box 2 take
+  `<a:fillRef idx="3">` -> the stock Office theme `a:fillStyleLst`'s third
+  `a:gradFill`, stops `<a:shade val="51000"/><a:satMod val="130000"/>` on
+  `accent1` `4F81BD`, no wrapper. Closed-form predictions vs the real
+  PowerPoint export, sampled at x=641:
+
+  | stop | linear-light | gamma-space | real PowerPoint |
+  |---|---|---|---|
+  | `pos=0` (shade 51%, satMod 130%) | `(43.8, 92.9, 151.8)` | `(31.9, 65.0, 104.8)` | `(44.4, 94.0, 154.0)` |
+  | `pos=100000` (shade 94%, satMod 135%) | `(57.9, 123.7, 202.6)` | `(56.2, 119.6, 195.8)` | `(58.6, 124.0, 202.4)` |
+
+  Linear-light matches within ~1-2/255; gamma-space is off by ~50/255 on
+  blue at the dark stop. The mirror check on `poi_45541_Footer.pptx`'s
+  gamma-wrapped "Rectangle 5" (`bg1` -> `clrMap bg1="dk2"` -> `0066CC`,
+  v=0.15294): `c*v` predicts `(0, 15.6, 31.2)`, real PowerPoint measures
+  `(0, 16.2, 31.4)` at the shaded end, bare-linear-light predicts
+  `(0, 39.0, 85.7)`. One rule -- linear-light `shade` plus real
+  `gamma`/`invGamma` -- fits both fixtures; gamma-space `shade` fits only
+  the wrapped one.
+  **Three-model measurement table** (max-channel-diff > 20 vs real
+  PowerPoint 16.0 COM exports at `points * 96/72`; X = master `9939375`,
+  Y = plain revert of `shade` to linear-light, Z = this run):
+
+  | fixture | X (gamma) | Y (linear only) | Z (linear + gamma/invGamma) |
+  |---|---|---|---|
+  | `python-pptx_test_slides.pptx` | 2.832% | 1.869% | **1.869%** |
+  | ...Box1/Box2 region only | 29.085% | 6.515% | **6.515%** |
+  | `poi_45541_Footer.pptx` | 14.229% | 57.752% | **14.229%** (byte-identical to X) |
+
+  Y is why a plain revert was not the answer: it fixes one fixture and
+  destroys the other. Z gets both. Across all 29 corpus fixtures with real
+  PowerPoint references on hand: **3 improved, 0 regressed, 26 unchanged**
+  (mean 10.351% -> 10.303%) -- `python-pptx_test_slides` -0.963,
+  `lo_sd_tdf160591` 0.493% -> 0.261%, `lo_oox_connectorConnection` 0.586%
+  -> 0.388%; exactly 3 of 29 renders differ byte-wise at all.
+  Note the two fixtures `9939375` cited as corroborating gamma-space
+  `shade` (`lo_sd_n821567.pptx`, `lo_oox_Scene3d_cropped_image.pptx`) are
+  **byte-identical** between X and Z here, i.e. they have zero sensitivity
+  to `shade`'s color space at current master and cannot support either
+  model (`lo_sd_n821567`'s own fidelity was fixed by `b1d0ad5`'s
+  `a:fillRect` inset work, not by a color change).
+  **Changes** (2 files, deliberately no `cargo fmt` sweep -- pristine
+  master already has 99 rustfmt-dirty hunks from other in-flight work, so
+  formatting was done by hand to keep the diff at 2 files):
+  - `crates/xenon-layout/src/color.rs`: `Shade` reverts to the
+    `linearize_fx`/`delinearize_fx` round-trip; new
+    `ColorTransformOp::Gamma`/`InvGamma` (no `val`) applying
+    `delinearize_fx`/`linearize_fx`; module docs rewritten to record the
+    corrected attribution and the discriminating table; the
+    `srgbClr 808080 + shade 50000` spec vector returns to `5C5C5C`
+    (spec04's table says `5A5A5A`; still unreproduced by any formula, and
+    the gamma reading's `404040` was *further* away, not closer).
+  - `crates/xenon-core/src/theme.rs`: `color_transform_ops` and
+    `color_transform_ops_from_children` now emit `Gamma`/`InvGamma` --
+    both had gated every child on a `@val` attribute, which these two
+    elements do not carry; module doc's "silently skipped" list updated;
+    `resolve_slide_background_gradient_resolves_the_real_poi_45541_master_gradient_through_the_full_chain`
+    now expects the full 3-op chain and pins its collapse to `(0,0x2F,0x5E)`.
+  **Tests**: `cargo test -p xenon-layout -p xenon-core -p xenon-raster
+  --lib` = 1103 passed, 0 failed (734 + 173 + 196), up 3 from 1100 --
+  `gamma_and_inv_gamma_round_trip_to_the_input_color`,
+  `gamma_wrapped_shade_collapses_to_a_gamma_space_multiply`,
+  `bare_shade_is_linear_light_not_the_wrapped_multiply`.
+  **Still open / not chased**: whether real PowerPoint's `satMod` expects
+  gamma or linear input when it follows `shade`/`tint` on the same base
+  color. Box 1/Box 2 exercises that chain and fits well under the current
+  gamma-HSL `satMod`, but that is one fixture, not an isolation of
+  `satMod`. Also unverified: `lerp_srgb8_linear_light`'s gradient-stop
+  interpolation space. Not merged, not pushed.
 - **Hundred-twenty-eighth run** (branch `fidelity7/fillrect-inset`, isolated
   worktree): implements ECMA-376 §20.1.8.55's `a:stretch/a:fillRect`
+  destination-rect inset for slide background picture fills
   destination-rect inset for slide background picture fills
   (`p:bg/p:bgPr/a:blipFill`) -- a real bug on `Test_Examples/pptx/
   lo_sd_n821567.pptx` slide1, root-caused by rendering this engine's own

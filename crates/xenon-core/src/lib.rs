@@ -191,3 +191,8 @@ pub(crate) mod transaction;
 /// own doc comment for exactly what real-file wiring lands here and what
 /// (most of the taxonomy, all three oracles) honestly still does not.
 pub mod verify;
+/// Legacy VML preview-image lookup for `p:oleObj` graphic frames — the
+/// narrow `<v:shape id>` -> `<v:imagedata o:relid>` reader
+/// [`image::resolve_slide_ole_preview_images`] drives. See the module's
+/// own doc comment for the full `vmlDrawing`-relationship mechanism.
+pub(crate) mod vml;

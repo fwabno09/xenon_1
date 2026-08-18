@@ -853,6 +853,28 @@ fn mine_table_paragraph(tree: &RawTree, ctx: &Ctx<'_>, p: usize) -> Vec<TableRun
     runs
 }
 
+/// [`mine_graphic_uri`]'s own one-level-deeper sibling: `p:graphicFrame/
+/// a:graphic/a:graphicData/p:oleObj@spid` (`p:`-namespaced — `CT_OleObject`
+/// is a PresentationML type, ECMA-376 §19.3.2.4), same node-walk-then-
+/// attr-read shape, feeding [`crate::tree::GraphicFrame::ole_spid`] (see
+/// that field's own doc comment for why this is not folded into
+/// [`mine_graphic_uri`]/[`GraphicRef`] itself). `None` whenever `p:oleObj`
+/// is absent at this frame at all (every non-OLE graphic-data kind) or
+/// present without a decodable `spid` — never a diagnostic of its own:
+/// unlike `uri` (required by the lift table), `spid` is this reader's own
+/// best-effort extra, an absent/malformed one just means no VML preview
+/// can ever be looked up for this frame, not a lift-table violation.
+fn mine_ole_spid(tree: &RawTree, ctx: &Ctx<'_>, frame: usize) -> Option<String> {
+    let graphic = find_child(tree, &ctx.ns, frame, Family::Dml, b"graphic")?;
+    let graphic_data = find_child(tree, &ctx.ns, graphic, Family::Dml, b"graphicData")?;
+    let ole_obj = find_child(tree, &ctx.ns, graphic_data, Family::Pml, b"oleObj")?;
+    let (attrs, _) = elem_parts(tree, ole_obj)?;
+    match attr_decoded(attrs, b"spid") {
+        Some(Some(spid)) => Some(spid),
+        _ => None,
+    }
+}
+
 // ---------------------------------------------------------------- trials
 
 /// Cheap shape-candidate trial (no construction, no id allocation): is
@@ -2894,6 +2916,7 @@ fn build_graphic_frame(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Optio
         }
     };
     let table = mine_table(tree, ctx, at.node);
+    let ole_spid = mine_ole_spid(tree, ctx, at.node);
     let mut claimed = false;
     let cap = {
         let ns = &ctx.ns;
@@ -2929,6 +2952,7 @@ fn build_graphic_frame(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Optio
         xfrm,
         graphic_ref,
         table,
+        ole_spid,
         unknown_attrs: attrs.to_vec(),
         unknown: cap.bag,
         at,

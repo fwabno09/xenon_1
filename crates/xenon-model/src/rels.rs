@@ -81,6 +81,19 @@ pub const SLIDE_RELATIONSHIP_TYPE: &str =
 /// type in this module already shares as its own path prefix).
 pub const HYPERLINK_RELATIONSHIP_TYPE: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink";
+/// Transitional `vmlDrawing` relationship type (ECMA-376) — the `Type` URI
+/// a slide's (or, identically, a worksheet's/document's) own rels part
+/// uses to link the pre-OOXML legacy VML compatibility drawing part real
+/// PowerPoint still writes alongside an OLE/embedded-object graphic
+/// frame's own opaque `p:oleObj` payload. Confirmed against every one of
+/// `Test_Examples/pptx/poi_45541_Footer.pptx`/`poi_45541_Header.pptx`/
+/// `poi_45545_Comment.pptx`'s own `ppt/slides/_rels/slide1.xml.rels`
+/// (each authors exactly one `Relationship` row of this `Type`, targeting
+/// `../drawings/vmlDrawing1.vml`) — read-side only so far
+/// (`xenon_core::image::resolve_slide_ole_preview_images`'s own lookup);
+/// no write call site authors this relationship type.
+pub const VML_DRAWING_RELATIONSHIP_TYPE: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/vmlDrawing";
 
 /// `TargetMode` of an edge (SPEC-03 RelEdge.mode).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

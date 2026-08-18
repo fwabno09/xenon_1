@@ -236,9 +236,42 @@ pub fn preset_name_kind(prst: &str, av_lst_text: &str) -> PathKind {
             adj1: extract_named_adj_guide_value(text, "adj1").unwrap_or(SNIP_DEFAULT_ADJ),
             adj2: extract_named_adj_guide_value(text, "adj2").unwrap_or(SNIP2SAME_DEFAULT_ADJ2),
         },
+        // Round 8 (`Test_Examples/pptx/lo_oox_ThemeShapesReference.pptx`
+        // slide 1's own confirmed bug): both of that slide's non-`rect`
+        // shapes -- "Flowchart: Magnetic Disk 3"
+        // (`prst="flowChartMagneticDisk"`, no `avLst`) and "Smiley Face 4"
+        // (`prst="smileyFace"`, authoring `<a:gd name="adj" fmla="val
+        // 4653"/>`, its own default restated explicitly) -- were absent
+        // from this match and so silently fell through to the
+        // bounding-box `PathKind::Rect` below, the identical failure mode
+        // rounds 5-7 already closed for `rightArrow`/`leftArrow`,
+        // `curvedConnector2`-`5` and `snip1Rect`/`snip2SameRect`.
+        // `flowChartMagneticDisk` carries no `<a:avLst>` at all (like
+        // `diamond`), so it needs no guide extraction; `smileyFace`'s
+        // single `adj` is stored raw here, its own `pin -4653 adj 4653`
+        // clamp applied at evaluation -- same split every adjustable
+        // preset above already uses. See
+        // `xenon_raster::scene::PathKind::FlowChartMagneticDisk`/
+        // `::SmileyFace` for the full fetched-formula account of both,
+        // including the two disclosed approximations.
+        "flowChartMagneticDisk" => PathKind::FlowChartMagneticDisk,
+        "smileyFace" => PathKind::SmileyFace {
+            adj: extract_adj_guide_value(text).unwrap_or(SMILEY_FACE_DEFAULT_ADJ),
+        },
         _ => PathKind::Rect,
     }
 }
+
+/// ECMA-376's own documented default `adj` guide value for `smileyFace`
+/// (`<a:avLst><a:gd name="adj" fmla="val 4653"/></a:avLst>` in the
+/// preset's own real fetched `presetShapeDefinitions.xml` entry) — the
+/// mouth curvature a shape whose `<a:avLst>` omits the guide rests at.
+/// Unlike every other default in this module the guide it feeds is
+/// *signed*: `smileyFace`'s own `pin -4653 adj 4653` constraint is
+/// symmetric about zero, and a negative authored `adj` legitimately
+/// draws a frown (see `xenon_raster::scene::PathKind::
+/// smiley_mouth_points`).
+const SMILEY_FACE_DEFAULT_ADJ: i32 = 4_653;
 
 /// ECMA-376's own documented default `adj`/`adj1` guide value shared by
 /// `snip1Rect`'s own single `adj` and `snip2SameRect`'s own `adj1`
@@ -1266,6 +1299,104 @@ mod tests {
         );
     }
 
+    /// Round-8 addition, the confirmed bug's first half:
+    /// `flowChartMagneticDisk` must resolve to its own kind, never the
+    /// silent `PathKind::Rect` bounding-box fallback it used to get.
+    /// Exercised with the *exact* `<a:prstGeom prst="flowChartMagneticDisk">
+    /// <a:avLst/></a:prstGeom>` the real fixture (`Test_Examples/pptx/
+    /// lo_oox_ThemeShapesReference.pptx` slide 1, "Flowchart: Magnetic
+    /// Disk 3") authors, plus the entirely-absent-`avLst` spelling --
+    /// this preset declares no `<a:avLst>` of its own at all, so neither
+    /// form has any guide to read.
+    #[test]
+    fn prst_geom_kind_reads_flow_chart_magnetic_disk_as_its_own_kind_not_rect() {
+        let fixture_form =
+            bag_with(br#"<a:prstGeom prst="flowChartMagneticDisk"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(
+            prst_geom_kind(&fixture_form),
+            Some(PathKind::FlowChartMagneticDisk),
+            "the real fixture's own authored spelling must not fall \
+             through to the Rect bounding-box fallback"
+        );
+        let bare = bag_with(br#"<a:prstGeom prst="flowChartMagneticDisk"/>"#);
+        assert_eq!(prst_geom_kind(&bare), Some(PathKind::FlowChartMagneticDisk));
+        assert_ne!(
+            prst_geom_kind(&fixture_form),
+            Some(PathKind::Rect),
+            "pre-fix behaviour, pinned so a regression is loud"
+        );
+    }
+
+    /// Round-8 addition, the confirmed bug's second half: `smileyFace`
+    /// must resolve to its own kind carrying the authored `adj`.
+    /// The first case is the real fixture's own authored shape
+    /// (`Test_Examples/pptx/lo_oox_ThemeShapesReference.pptx` slide 1,
+    /// "Smiley Face 4"), which restates the preset's own default
+    /// `4653` explicitly rather than omitting the guide.
+    #[test]
+    fn prst_geom_kind_reads_smiley_face_with_the_authored_adj() {
+        let fixture_form = bag_with(
+            br#"<a:prstGeom prst="smileyFace"><a:avLst><a:gd name="adj" fmla="val 4653"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(
+            prst_geom_kind(&fixture_form),
+            Some(PathKind::SmileyFace { adj: 4_653 })
+        );
+        let non_default = bag_with(
+            br#"<a:prstGeom prst="smileyFace"><a:avLst><a:gd name="adj" fmla="val 1200"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(
+            prst_geom_kind(&non_default),
+            Some(PathKind::SmileyFace { adj: 1_200 }),
+            "a non-default value proves the guide is genuinely read, not \
+             hard-coded to the default"
+        );
+    }
+
+    /// Round-8 addition: `smileyFace` with no `adj` override falls back
+    /// to ECMA-376's own documented default for this preset (`4653`) --
+    /// deliberately not any of the other presets' defaults (`16667`,
+    /// `50000`, `0`).
+    #[test]
+    fn prst_geom_kind_reads_smiley_face_with_no_override_as_the_ecma_default_4653() {
+        for xml in [
+            &br#"<a:prstGeom prst="smileyFace"><a:avLst/></a:prstGeom>"#[..],
+            &br#"<a:prstGeom prst="smileyFace"/>"#[..],
+        ] {
+            assert_eq!(
+                prst_geom_kind(&bag_with(xml)),
+                Some(PathKind::SmileyFace { adj: 4_653 }),
+                "absent guide must resolve to this preset's own default"
+            );
+        }
+    }
+
+    /// Round-8 addition: `smileyFace`'s `adj` is the one guide in this
+    /// module whose legal range is *signed* (`pin -4653 adj 4653`), and a
+    /// negative value is meaningful (a frown). It must survive parsing
+    /// intact -- stored raw here, clamped only at evaluation, the same
+    /// split `roundRect`/`snip1Rect` already use.
+    #[test]
+    fn prst_geom_kind_carries_a_negative_smiley_face_adj_through_unclamped() {
+        let frown = bag_with(
+            br#"<a:prstGeom prst="smileyFace"><a:avLst><a:gd name="adj" fmla="val -4653"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(
+            prst_geom_kind(&frown),
+            Some(PathKind::SmileyFace { adj: -4_653 })
+        );
+        let past_the_pin = bag_with(
+            br#"<a:prstGeom prst="smileyFace"><a:avLst><a:gd name="adj" fmla="val -9999"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(
+            prst_geom_kind(&past_the_pin),
+            Some(PathKind::SmileyFace { adj: -9_999 }),
+            "out-of-range values are stored verbatim here; \
+             `PathKind::smiley_mouth_points` applies the preset's own \
+             `pin -4653 adj 4653` constraint"
+        );
+    }
+
     #[test]
     fn prst_geom_kind_none_without_a_prst_geom_element() {
         let bag = bag_with(br#"<a:custGeom><a:avLst/></a:custGeom>"#);
@@ -1542,6 +1673,7 @@ mod tests {
             xfrm: None,
             graphic_ref: uri.map(|u| xenon_model::tree::GraphicRef { uri: u.to_string() }),
             table: None,
+            ole_spid: None,
             unknown_attrs: vec![],
             unknown: UnknownBag::default(),
             at: at(),
@@ -1676,6 +1808,7 @@ mod tests {
                 uri: uri.to_string(),
             }),
             table: None,
+            ole_spid: None,
             unknown_attrs: vec![],
             unknown,
             at: at(),
