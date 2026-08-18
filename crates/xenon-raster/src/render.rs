@@ -7458,4 +7458,76 @@ mod tests {
              structured hatch, not a flat color: {colors:?}"
         );
     }
+
+    /// Fidelity-drive regression (`Test_Examples/pptx/poi_63200.pptx`
+    /// slide 1's "Right Arrow 6"). `PathKind::arrow_points`' own
+    /// `k = ss/w` term is built on `ss = min(w, h)`, which a NON-uniform
+    /// scale does not preserve -- so the arrow arm must feed it the
+    /// shape's *effective* on-slide box (the painted quad's own edge
+    /// lengths) rather than `ResolvedShape::local_ext`, the authored
+    /// pre-group extent. That shape's group remaps `chExt -> ext` by
+    /// 14.86x horizontally and 10.17x vertically.
+    #[test]
+    fn quad_edge_extent_recovers_the_effective_box_a_non_uniform_group_scale_produced() {
+        // The real fixture's own numbers, rounded to whole device px.
+        let quad = QuadPath {
+            corners: [
+                (715.77, 406.27),
+                (1267.22, 406.27),
+                (1267.22, 666.76),
+                (715.77, 666.76),
+            ],
+        };
+        let (w, h) = quad_edge_extent(&quad).expect("a non-degenerate quad");
+        // 1/256-px units; the ratio is what `arrow_points` actually reads.
+        assert_eq!(w, (551.45f32 * 256.0).round() as i64);
+        assert_eq!(h, (260.49f32 * 256.0).round() as i64);
+        let effective = PathKind::RightArrow
+            .arrow_points(w, h)
+            .expect("resolves for a positive box");
+        // Authored (pre-group) EMU extent of the same shape.
+        let authored = PathKind::RightArrow
+            .arrow_points(353_445, 243_949)
+            .expect("resolves for a positive box");
+        // Vertex 1 is the arrowhead's own start (`x1 = r - dx1`), the
+        // whole point of the fix: local-frame 1 - ss/w.
+        assert!(
+            (effective[1].0 - 0.5276).abs() < 0.002,
+            "effective box must put the head at 1 - 260.5/551.5, got {}",
+            effective[1].0
+        );
+        assert!(
+            (authored[1].0 - 0.3098).abs() < 0.002,
+            "the authored extent's own (wrong, pre-fix) answer, kept here to \
+             pin that the two genuinely differ: got {}",
+            authored[1].0
+        );
+    }
+
+    /// A degenerate quad must fall back (`None`), never divide by zero --
+    /// the caller then uses `local_ext` exactly as before.
+    #[test]
+    fn quad_edge_extent_is_none_for_a_degenerate_quad() {
+        let flat = QuadPath {
+            corners: [(10.0, 10.0), (10.0, 10.0), (10.0, 20.0), (10.0, 20.0)],
+        };
+        assert_eq!(quad_edge_extent(&flat), None);
+    }
+
+    /// A rotation folded into the quad must not change either edge
+    /// length -- the property that lets this replace `local_ext` without
+    /// reintroducing the rotated-AABB error `local_ext` was chosen to
+    /// avoid. 90 degrees about the box centre swaps which screen axis
+    /// each edge runs along, but `corners` still lists the *local* box's
+    /// top-left/top-right/bottom-right/bottom-left in order.
+    #[test]
+    fn quad_edge_extent_is_invariant_under_rotation_folded_into_the_quad() {
+        let upright = QuadPath {
+            corners: [(0.0, 0.0), (400.0, 0.0), (400.0, 100.0), (0.0, 100.0)],
+        };
+        let rotated = QuadPath {
+            corners: [(0.0, 0.0), (0.0, 400.0), (-100.0, 400.0), (-100.0, 0.0)],
+        };
+        assert_eq!(quad_edge_extent(&upright), quad_edge_extent(&rotated));
+    }
 }

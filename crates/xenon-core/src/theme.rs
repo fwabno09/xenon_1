@@ -10346,4 +10346,211 @@ mod tests {
             "the picture's own a:ln solidFill must win over the inherited placeholder line color"
         );
     }
+
+    // ------------------------------------------------------------------
+    // Fidelity-drive regressions (poi_45541_Footer.pptx / poi_63200.pptx /
+    // poi_KEY02.pptx), each measured against a real PowerPoint COM PNG
+    // export of the deck's own first slide.
+
+    /// `poi_45541_Footer.pptx`'s slideMaster verbatim: the whole slide
+    /// rendered white because `p:bgPr`'s `a:gradFill` choice had no
+    /// reader at all -- `bg_solid_fill` looks only at `a:solidFill` (by
+    /// design, its own comment says so), so every level of SPEC-04's
+    /// chain fell through to the documented white default.
+    #[test]
+    fn bg_grad_fill_reads_the_gradient_choice_bg_solid_fill_deliberately_skips() {
+        let xml = sld_with_bg(concat!(
+            r#"<p:bg><p:bgPr><a:gradFill rotWithShape="0"><a:gsLst>"#,
+            r#"<a:gs pos="0"><a:schemeClr val="bg1"/></a:gs>"#,
+            r#"<a:gs pos="100000"><a:schemeClr val="bg1">"#,
+            r#"<a:gamma/><a:shade val="46275"/><a:invGamma/></a:schemeClr></a:gs>"#,
+            r#"</a:gsLst><a:lin ang="5400000" scaled="1"/></a:gradFill></p:bgPr></p:bg>"#,
+        ));
+        let tree = parse_bytes(&xml);
+        assert_eq!(
+            bg_solid_fill(&tree),
+            None,
+            "the solid reader must still decline a gradient background"
+        );
+        let grad = bg_grad_fill(&tree).expect("the gradient choice resolves");
+        assert_eq!(grad.stops.len(), 2);
+        assert_eq!(grad.stops[0].pos, 0);
+        assert_eq!(grad.stops[1].pos, 100_000);
+        assert_eq!(grad.angle_60000ths, 5_400_000);
+    }
+
+    /// The same background, walked through SPEC-04's slide -> layout ->
+    /// master chain and fully colour-resolved. The end stop's
+    /// `a:gamma`/`a:shade`/`a:invGamma` triple must collapse to a plain
+    /// multiply in gamma space -- 255 * 0.46275 = 118, NOT the ~172 a
+    /// bare linear-space shade produces.
+    #[test]
+    fn resolve_slide_background_gradient_walks_the_chain_and_collapses_the_gamma_shade_triple() {
+        let (scheme, map) = scheme_and_map();
+        let master = parse_bytes(&sld_with_bg(concat!(
+            r#"<p:bg><p:bgPr><a:gradFill rotWithShape="0"><a:gsLst>"#,
+            r#"<a:gs pos="0"><a:schemeClr val="bg1"/></a:gs>"#,
+            r#"<a:gs pos="100000"><a:schemeClr val="bg1">"#,
+            r#"<a:gamma/><a:shade val="46275"/><a:invGamma/></a:schemeClr></a:gs>"#,
+            r#"</a:gsLst><a:lin ang="5400000" scaled="1"/></a:gradFill></p:bgPr></p:bg>"#,
+        )));
+        let slide = parse_bytes(&sld_with_bg(""));
+        let grad =
+            resolve_slide_background_gradient(&slide, None, Some(&master), None, &map, &scheme)
+                .expect("the master level resolves a gradient");
+        let first = grad.stops[0].color;
+        let last = grad.stops[1].color;
+        assert_eq!((first.r, first.g, first.b), (255, 255, 255));
+        assert_eq!(
+            (last.r, last.g, last.b),
+            (118, 118, 118),
+            "gamma/shade/invGamma must collapse to a plain gamma-space multiply"
+        );
+    }
+
+    /// A level whose own `p:bg` resolves a *solid* colour already won
+    /// SPEC-04's chain, so the gradient resolver must stop there rather
+    /// than reach past it to a deeper level's gradient -- otherwise the
+    /// two functions would disagree about which level won and the master
+    /// gradient would paint on top of the slide's own solid colour.
+    #[test]
+    fn resolve_slide_background_gradient_stops_at_a_level_that_won_with_a_solid_colour() {
+        let (scheme, map) = scheme_and_map();
+        let slide = parse_bytes(&sld_with_bg(
+            r#"<p:bg><p:bgPr><a:solidFill><a:srgbClr val="336699"/></a:solidFill></p:bgPr></p:bg>"#,
+        ));
+        let master = parse_bytes(&sld_with_bg(concat!(
+            r#"<p:bg><p:bgPr><a:gradFill><a:gsLst>"#,
+            r#"<a:gs pos="0"><a:schemeClr val="bg1"/></a:gs>"#,
+            r#"<a:gs pos="100000"><a:schemeClr val="accent1"/></a:gs>"#,
+            r#"</a:gsLst><a:lin ang="0"/></a:gradFill></p:bgPr></p:bg>"#,
+        )));
+        assert_eq!(
+            resolve_slide_background_gradient(&slide, None, Some(&master), None, &map, &scheme),
+            None
+        );
+    }
+
+    /// `poi_63200.pptx` slide 1's "Oval 5" verbatim: a direct
+    /// `a:gradFill` carrying only an axis and no `a:gsLst`. It must NOT
+    /// suppress `p:style/a:fillRef` (the shape rendered unfilled before),
+    /// and its own `a:lin@ang` must override the style entry's.
+    #[test]
+    fn a_stop_less_grad_fill_defers_its_stops_to_the_style_ref_but_keeps_its_own_axis() {
+        let (scheme, map) = scheme_and_map();
+        // A local theme, not the shared `fmt_scheme_theme_tree`: that
+        // fixture's own gradient slot deliberately carries a single stop
+        // (too few for `parse_gs_lst`), which is the wrong shape for the
+        // real-world "the style matrix supplies the stops" case here.
+        let theme = parse_bytes(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="t">"#,
+                r#"<a:themeElements><a:fmtScheme name="t"><a:fillStyleLst>"#,
+                r#"<a:solidFill><a:schemeClr val="phClr"/></a:solidFill>"#,
+                r#"<a:gradFill rotWithShape="1"><a:gsLst>"#,
+                r#"<a:gs pos="0"><a:schemeClr val="phClr"><a:tint val="94000"/></a:schemeClr></a:gs>"#,
+                r#"<a:gs pos="100000"><a:schemeClr val="phClr"><a:shade val="78000"/></a:schemeClr></a:gs>"#,
+                r#"</a:gsLst><a:lin ang="5400000" scaled="0"/></a:gradFill>"#,
+                r#"</a:fillStyleLst></a:fmtScheme></a:themeElements></a:theme>"#,
+            )
+            .as_bytes(),
+        );
+        let sp_pr = bag_with(
+            br#"<a:gradFill flip="none" rotWithShape="1"><a:lin ang="2700000" scaled="1"/><a:tileRect/></a:gradFill>"#,
+        );
+        assert_eq!(
+            shape_grad_fill(&sp_pr),
+            None,
+            "no stop list of its own to resolve"
+        );
+        assert_eq!(shape_grad_fill_axis_only(&sp_pr), Some(Some(2_700_000)));
+        let shape = bag_with(
+            br#"<p:style><a:fillRef idx="2"><a:schemeClr val="accent1"/></a:fillRef></p:style>"#,
+        );
+        let resolved = resolve_shape_gradient_fill_full(&shape, &sp_pr, &theme, &map, &scheme)
+            .expect("falls through to the style-matrix gradient entry");
+        assert!(resolved.stops.len() >= 2);
+        assert_eq!(
+            resolved.angle_60000ths, 2_700_000,
+            "the shape's own a:lin@ang must override the style entry's own"
+        );
+    }
+
+    /// The narrowing that keeps the case above from becoming a general
+    /// "any unresolvable gradient inherits theme colours" hole: a real
+    /// `a:gsLst` that simply fails to parse (one stop) must still fully
+    /// determine the shape's fill, never fabricate theme stops.
+    #[test]
+    fn a_grad_fill_with_a_real_but_unusable_gs_lst_is_not_treated_as_axis_only() {
+        let sp_pr = bag_with(
+            concat!(
+                r#"<a:gradFill><a:gsLst><a:gs pos="0"><a:srgbClr val="FF0000"/></a:gs></a:gsLst>"#,
+                r#"<a:lin ang="2700000"/></a:gradFill>"#
+            )
+            .as_bytes(),
+        );
+        assert_eq!(shape_grad_fill_axis_only(&sp_pr), None);
+    }
+
+    /// `poi_KEY02.pptx`'s slideMaster `p:titleStyle` verbatim: text
+    /// coloured by a degenerate `a:gradFill` (both stops the same
+    /// `schemeClr`) instead of `a:solidFill`. Reading only `a:solidFill`
+    /// returned None at every tier and every run fell to the engine's
+    /// terminal black default on a photographic background.
+    #[test]
+    fn master_tx_style_colour_reads_a_grad_fill_defrpr_not_only_solid_fill() {
+        let (scheme, map) = scheme_and_map();
+        let master = parse_bytes(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" "#,
+                r#"xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">"#,
+                r#"<p:txStyles><p:titleStyle><a:lvl1pPr><a:defRPr sz="4800">"#,
+                r#"<a:ln w="3175"><a:noFill/></a:ln>"#,
+                r#"<a:gradFill flip="none" rotWithShape="1"><a:gsLst>"#,
+                r#"<a:gs pos="0"><a:schemeClr val="accent1"/></a:gs>"#,
+                r#"<a:gs pos="86000"><a:schemeClr val="accent1"/></a:gs>"#,
+                r#"</a:gsLst><a:lin ang="5400000" scaled="0"/><a:tileRect/></a:gradFill>"#,
+                r#"</a:defRPr></a:lvl1pPr></p:titleStyle></p:txStyles></p:sldMaster>"#,
+            )
+            .as_bytes(),
+        );
+        let colour = resolve_master_tx_style_color(&master, Some("ctrTitle"), 0, &map, &scheme)
+            .expect("the gradient branch resolves the pos=0 stop");
+        assert_eq!((colour.r, colour.g, colour.b), (0x44, 0x72, 0xC4));
+    }
+
+    /// The same widening on the placeholder-`a:lstStyle` tier (the real
+    /// deck's slideLayout1 `subTitle` uses the identical authoring form),
+    /// and the guarantee that `a:solidFill` still wins when both exist.
+    #[test]
+    fn lst_style_colour_prefers_solid_fill_but_falls_back_to_the_gradients_first_stop() {
+        let (scheme, map) = scheme_and_map();
+        let grad_only = bag_with(
+            concat!(
+                r#"<a:lstStyle><a:lvl1pPr><a:defRPr><a:gradFill><a:gsLst>"#,
+                r#"<a:gs pos="0"><a:schemeClr val="accent1"/></a:gs>"#,
+                r#"<a:gs pos="100000"><a:srgbClr val="000000"/></a:gs>"#,
+                r#"</a:gsLst><a:lin ang="5400000"/></a:gradFill></a:defRPr></a:lvl1pPr></a:lstStyle>"#,
+            )
+            .as_bytes(),
+        );
+        let c = resolve_lst_style_level_color(&grad_only, 0, &map, &scheme)
+            .expect("gradient branch resolves");
+        assert_eq!((c.r, c.g, c.b), (0x44, 0x72, 0xC4), "the pos=0 stop");
+        let both = bag_with(
+            concat!(
+                r#"<a:lstStyle><a:lvl1pPr><a:defRPr>"#,
+                r#"<a:solidFill><a:srgbClr val="112233"/></a:solidFill>"#,
+                r#"<a:gradFill><a:gsLst>"#,
+                r#"<a:gs pos="0"><a:schemeClr val="accent1"/></a:gs>"#,
+                r#"<a:gs pos="100000"><a:srgbClr val="000000"/></a:gs>"#,
+                r#"</a:gsLst><a:lin ang="0"/></a:gradFill></a:defRPr></a:lvl1pPr></a:lstStyle>"#,
+            )
+            .as_bytes(),
+        );
+        let c = resolve_lst_style_level_color(&both, 0, &map, &scheme).expect("solid branch wins");
+        assert_eq!((c.r, c.g, c.b), (0x11, 0x22, 0x33));
+    }
 }
