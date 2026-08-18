@@ -225,11 +225,15 @@
 //!   already-documented gap `open` and `inspect` have (no such schema is
 //!   published anywhere in this workspace); a failed run prints a
 //!   human-readable, `E_*`-leading line on stderr in both modes.
-//! - **Seven of SPEC-06's nine diagnostic classes do not exist**
-//!   (`xenon_core::verify`'s own module doc comment: "7 of the 9 v0.1
-//!   detector classes ... `broken-reference` and `off-slide` are the two
-//!   landed so far"), so a clean report from this command means "the two
-//!   detectors that exist found nothing", not "this deck is clean". The
+//! - **Three of SPEC-06's nine diagnostic classes do not exist**
+//!   (`xenon_core::verify`'s own module doc comment records which: as of
+//!   this writing, `off-slide`, `collision` (DX-A2), `reading-order`
+//!   (DX-A4), `broken-reference` (DX-A5), `unsupported-script`, and
+//!   `unsupported-feature` (the `p:animEffect` sub-case) are landed;
+//!   `overflow` (DX-A1, blocked on autofit), `contrast` (DX-A3), and the
+//!   remaining sub-cases of `unsupported-feature` are not), so a clean
+//!   report from this command means "the landed detectors found nothing",
+//!   not "this deck is clean". The
 //!   report cannot say so itself either: `Engine::verify`'s own doc
 //!   comment records that `skipped_detectors[]` lists only per-slide
 //!   degradations, never the unimplemented classes, so
