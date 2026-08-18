@@ -480,6 +480,80 @@ pub fn resolve_slide_run_styles(
     out
 }
 
+/// [`resolve_slide_run_styles`], but with **placeholder-chain
+/// inheritance for `a:rPr@b`/`@i`** -- the same four tiers every other
+/// chained category walks (the run's own `a:rPr`, the shape's own
+/// `a:lstStyle`, the matching layout/master placeholder's `a:lstStyle`,
+/// the master `p:txStyles` entry), closest wins, the two attributes
+/// resolved independently. Everything else about each entry
+/// (underline/strike/baseline shift/typeface/family) is exactly what
+/// [`resolve_slide_run_styles`] already produced -- this post-processes
+/// its output rather than duplicating the traversal, the same shape
+/// [`resolve_slide_paragraph_spacing_with_chain`] uses.
+///
+/// A run that authors `b="0"` explicitly keeps `false`: the model's
+/// `Option<bool>` already distinguishes "authored off" from "absent",
+/// and only the absent case walks outward.
+#[must_use]
+pub fn resolve_slide_run_styles_with_chain(
+    tree: &ShapeTree,
+    layout_tree: Option<&ShapeTree>,
+    master_shape_tree: Option<&ShapeTree>,
+    master_tree: Option<&RawTree>,
+    font_scheme: &FontScheme,
+) -> Vec<ResolvedRunStyle> {
+    let mut out = resolve_slide_run_styles(tree, font_scheme);
+    for entry in &mut out {
+        let Some(shape) = find_shape_by_id(&tree.shapes, entry.shape_id) else {
+            continue;
+        };
+        let Some(body) = shape.body.as_ref() else {
+            continue;
+        };
+        let Some(para) = body.paragraphs.get(entry.paragraph_index as usize) else {
+            continue;
+        };
+        let run = para.runs.get(entry.run_index as usize);
+        let level = para.props.as_ref().and_then(|p| p.level).unwrap_or(0);
+        let inherited = |attr: &str| -> Option<bool> {
+            lst_style_lvl_def_rpr_bool(&body.unknown, level, attr)
+                .or_else(|| {
+                    shape.ph.as_ref().and_then(|ph| {
+                        xenon_layout::placeholder::resolve_placeholder_property(
+                            ph,
+                            layout_tree,
+                            master_shape_tree,
+                            |candidate| {
+                                lst_style_lvl_def_rpr_bool(
+                                    &candidate.body.as_ref()?.unknown,
+                                    level,
+                                    attr,
+                                )
+                            },
+                        )
+                        .map(|(value, _level)| value)
+                    })
+                })
+                .or_else(|| {
+                    shape.ph.as_ref().zip(master_tree).and_then(|(ph, mt)| {
+                        master_tx_style_def_rpr_bool(mt, ph.ph_type.as_deref(), level, attr)
+                    })
+                })
+        };
+        if run.and_then(|r| r.r_pr.as_ref()).and_then(|p| p.bold).is_none() {
+            entry.bold = inherited("b").unwrap_or(false);
+        }
+        if run
+            .and_then(|r| r.r_pr.as_ref())
+            .and_then(|p| p.italic)
+            .is_none()
+        {
+            entry.italic = inherited("i").unwrap_or(false);
+        }
+    }
+    out
+}
+
 fn collect_run_styles(
     nodes: &[ShapeNode],
     font_scheme: &FontScheme,
@@ -1659,6 +1733,53 @@ fn lst_style_lvl_def_rpr_sz(body_bag: &UnknownBag, level: u8) -> Option<i32> {
     let lvl_text = &text[start..end];
     let def_rpr_start = find_tag_start(lvl_text, "defRPr")?;
     extract_own_attr(lvl_text, def_rpr_start, "sz")?.parse().ok()
+}
+
+/// A bag-preserved `a:lstStyle`'s own `a:lvlNpPr/a:defRPr@b` (or `@i`)
+/// at `level` -- the placeholder-chain **bold/italic** tier's per-shape
+/// extraction, the exact sibling of [`lst_style_lvl_def_rpr_sz`] for the
+/// two boolean run-style attributes, with the same attribute-level
+/// fallthrough (a level entry whose `a:defRPr` exists but carries no
+/// `@b` resolves `None`, so the walk continues outward).
+fn lst_style_lvl_def_rpr_bool(body_bag: &UnknownBag, level: u8, attr: &str) -> Option<bool> {
+    let (text, start, end) = lst_style_lvl_span(body_bag, level)?;
+    let lvl_text = &text[start..end];
+    let def_rpr_start = find_tag_start(lvl_text, "defRPr")?;
+    extract_own_attr(lvl_text, def_rpr_start, attr).map(|s| attr_is_on(&s))
+}
+
+/// The master `p:txStyles` chain's own bold/italic tier -- the exact
+/// sibling of [`master_tx_style_sz_centipt`] for `a:defRPr@b`/`@i`.
+/// Real, pixel-verified gap: `Test_Examples/pptx/
+/// lo_oox_shape-text-adjust-left.pptx` slide1's title placeholder
+/// authors a bare `<a:rPr lang="de-DE"/>`, yet its master's
+/// `<p:titleStyle><a:lvl1pPr><a:defRPr sz="2900" b="1">` is what real
+/// PowerPoint paints it with -- Xenon already inherited that entry's
+/// `@sz` and its `a:solidFill` colour through this same chain, but never
+/// its `@b`, so the title rendered in regular weight.
+fn master_tx_style_def_rpr_bool(
+    master_tree: &RawTree,
+    ph_type: Option<&str>,
+    level: u8,
+    attr: &str,
+) -> Option<bool> {
+    let lvl_node = master_tx_style_lvl_node(master_tree, ph_type, level)?;
+    let def_rpr = find_first_by_local_name(master_tree, lvl_node, b"defRPr")?;
+    let RawKind::Element { attrs, .. } = &master_tree.node(def_rpr).kind else {
+        return None;
+    };
+    attrs
+        .iter()
+        .find(|a| a.name.as_slice() == attr.as_bytes())
+        .and_then(|a| std::str::from_utf8(&a.value_raw).ok())
+        .map(attr_is_on)
+}
+
+/// ECMA `xsd:boolean`'s own lexical space as OOXML actually authors it
+/// (`1`/`0`, `true`/`false`, and PowerPoint's own `on`/`off`) -- shared
+/// by the two `a:defRPr@b`/`@i` readers above.
+fn attr_is_on(s: &str) -> bool {
+    matches!(s, "1" | "true" | "on")
 }
 
 /// A bag-preserved `a:lstStyle`'s own `a:lvlNpPr` **bullet-kind** element
@@ -4480,6 +4601,53 @@ mod tests {
         assert_eq!(styles[0].run_index, 0);
         assert!(styles[0].bold, "a:rPr@b=\"1\" must resolve to bold == true");
         assert!(!styles[0].italic, "no @i authored -> italic == false");
+    }
+
+    #[test]
+    fn resolve_slide_run_styles_with_chain_inherits_bold_from_the_master_titlestyle() {
+        let tree = shape_tree_of(vec![shape_with_body_and_ph_type(
+            "a#1",
+            "title",
+            Some(text_body(vec![para_with_runs(vec![run_with("Title", None)])])),
+        )]);
+        let master = master_tree_with_tx_styles(
+            r#"<p:txStyles><p:titleStyle><a:lvl1pPr><a:defRPr sz="2900" b="1"/></a:lvl1pPr></p:titleStyle></p:txStyles>"#,
+        );
+        let styles = resolve_slide_run_styles_with_chain(
+            &tree,
+            None,
+            None,
+            Some(&master),
+            &FontScheme::default(),
+        );
+        assert_eq!(styles.len(), 1);
+        assert!(
+            styles[0].bold,
+            "a bare a:rPr must inherit the master titleStyle's own b=\"1\": {styles:?}"
+        );
+        assert!(!styles[0].italic, "nothing authors italic anywhere");
+    }
+
+    /// A non-placeholder shape never consults the chain, so this stays a
+    /// strict superset of the direct-only resolver.
+    #[test]
+    fn resolve_slide_run_styles_with_chain_does_not_fabricate_for_a_non_placeholder_shape() {
+        let tree = shape_tree_of(vec![shape_with_body(
+            "a#1",
+            Some(text_body(vec![para_with_runs(vec![run_with("Body", None)])])),
+        )]);
+        let master = master_tree_with_tx_styles(
+            r#"<p:txStyles><p:bodyStyle><a:lvl1pPr><a:defRPr b="1"/></a:lvl1pPr></p:bodyStyle></p:txStyles>"#,
+        );
+        let styles = resolve_slide_run_styles_with_chain(
+            &tree,
+            None,
+            None,
+            Some(&master),
+            &FontScheme::default(),
+        );
+        assert_eq!(styles.len(), 1);
+        assert!(!styles[0].bold);
     }
 
     #[test]
