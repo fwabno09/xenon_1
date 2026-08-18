@@ -49,6 +49,7 @@ use crate::table_style::{read_table_style_list_for_presentation, resolve_cell_fi
 use crate::text::{
     default_line_pitch_emu, resolve_slide_paragraph_aligns_with_chain,
     resolve_slide_paragraph_bullets_with_chain, resolve_slide_paragraph_spacing,
+    resolve_slide_paragraph_spacing_with_chain,
     resolve_slide_run_styles, resolve_slide_text_insets_with_chain,
     resolve_slide_text_runs_with_chain, shape_line_top_offset_emu, spacing_to_emu,
     win_ascent_descent_ratios_pct1000, ResolvedParagraphAlign, ResolvedParagraphBullet,
@@ -1040,7 +1041,12 @@ pub fn resolve_slide_scene_with_theme(
         layout_tree.as_ref(),
         master_tree.as_ref(),
     );
-    let mut paragraph_spacing = resolve_slide_paragraph_spacing(&lifted.tree);
+    let mut paragraph_spacing = resolve_slide_paragraph_spacing_with_chain(
+        &lifted.tree,
+        layout_tree.as_ref(),
+        master_tree.as_ref(),
+        master_raw,
+    );
     let mut paragraph_bullets = resolve_slide_paragraph_bullets_with_chain(
         &lifted.tree,
         layout_tree.as_ref(),
@@ -2648,13 +2654,9 @@ fn build_glyph_runs(
             let blank_sz = blank
                 .and_then(|s| s.empty_line_sz_centipt)
                 .unwrap_or(DEFAULT_SZ_CENTIPT);
-            let blank_space_before_emu = if is_first_para_in_shape {
-                0
-            } else {
-                blank
-                    .and_then(|s| s.space_before)
-                    .map_or(0, |v| spacing_to_emu(v, blank_sz))
-            };
+            let blank_space_before_emu = blank
+                .and_then(|s| s.space_before)
+                .map_or(0, |v| spacing_to_emu(v, blank_sz));
             // The blank line's own advance: its own authored `a:lnSpc`
             // (lnSpcReduction-reduced) when present, else the default
             // pitch of its own size -- the identical
@@ -2690,13 +2692,20 @@ fn build_glyph_runs(
             .iter()
             .find(|s| s.shape_id == shape_id && s.paragraph_index == paragraph_index);
         let reference_sz = text_runs[i].sz_centipt;
-        let space_before_emu = if is_first_para_in_shape {
-            0
-        } else {
-            spacing
-                .and_then(|s| s.space_before)
-                .map_or(0, |v| spacing_to_emu(v, reference_sz))
-        };
+        // FIDELITY correction: a shape's own FIRST paragraph does receive
+        // its `a:spcBef`. Measured on PowerPoint's own PNG export of
+        // `Test_Examples/pptx/
+        // lo_oox_testTdf157019_objPlaceholderCustomShape.pptx` slide1,
+        // whose master `p:bodyStyle/a:lvl1pPr` authors `<a:spcBef>
+        // <a:spcPts val="1000"/>` (10pt) and nothing else vertical: that
+        // shape's first (and only) paragraph paints exactly 13px -- 10pt
+        // at 96dpi -- below where the no-leading-gap model puts it. The
+        // earlier "a shape's own first paragraph never receives spcBef"
+        // rule was an authoring-tool convention assumption, never a
+        // measurement, and PowerPoint (unlike Word) does not follow it.
+        let space_before_emu = spacing
+            .and_then(|s| s.space_before)
+            .map_or(0, |v| spacing_to_emu(v, reference_sz));
         cumulative_gap_emu = cumulative_gap_emu
             .saturating_add(prev_space_after_emu)
             .saturating_add(space_before_emu);
@@ -5885,7 +5894,14 @@ mod build_glyph_runs_wrapping_tests {
 
         assert_eq!(glyph_runs.len(), 2, "must wrap into exactly two lines: {glyph_runs:?}");
         let sz_emu = i64::from(sz_centipt) * 127;
-        let expected_extra_per_line_emu = sz_emu / 2; // 150% - 100% = +50% of one line
+        // `a:lnSpc` percentages are of ONE LINE's height
+        // (`default_line_pitch_emu`, the measured 1.2em), not of the bare
+        // em -- see `spacing_to_emu`'s own Pct branch for the measured
+        // correction. So 150% is an absolute 1.8em line height, and the
+        // delta beyond the raster's own `(line_index + 1) * own-em`
+        // stacking that this pass has to add is `pitch - em` = 0.8em.
+        let expected_extra_per_line_emu =
+            crate::text::default_line_pitch_emu(sz_centipt) * 3 / 2 - sz_emu;
         let delta = glyph_runs[1].1.line_top_offset_emu - glyph_runs[0].1.line_top_offset_emu;
         assert_eq!(
             delta, expected_extra_per_line_emu,
@@ -6118,11 +6134,13 @@ mod build_glyph_runs_wrapping_tests {
 
         assert_eq!(glyph_runs.len(), 2, "must wrap into exactly two lines: {glyph_runs:?}");
         let sz_emu = i64::from(sz_centipt) * 127;
-        // base_line_height = 150% of one flat line; lnSpcReduction=10%
-        // knocks that down to 90% of the 150% base -- i.e. 135% of one
-        // flat line overall -- so the per-line delta beyond the flat
-        // default is 35%, not the un-reduced 50%.
-        let expected_extra_per_line_emu = (sz_emu * 35) / 100;
+        // base_line_height = 150% of ONE LINE (`default_line_pitch_emu`,
+        // the measured 1.2em -- see `spacing_to_emu`'s own Pct branch);
+        // lnSpcReduction=10% knocks that down to 90% of the 150% base --
+        // i.e. 135% of one line overall -- so the per-line delta beyond
+        // the raster's own per-index em advance is `pitch - em`.
+        let reduced_pitch_emu = crate::text::default_line_pitch_emu(sz_centipt) * 3 / 2 * 9 / 10;
+        let expected_extra_per_line_emu = reduced_pitch_emu - sz_emu;
         let delta = glyph_runs[1].1.line_top_offset_emu - glyph_runs[0].1.line_top_offset_emu;
         assert_eq!(
             delta, expected_extra_per_line_emu,

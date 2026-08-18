@@ -1123,6 +1123,93 @@ fn resolve_shape_paragraph_aligns_with_chain(
         .collect()
 }
 
+/// Which of `a:pPr`'s three `CT_TextSpacing` children a spacing reader is
+/// after. Each is the identical `<a:X><a:spcPct val="..."/></a:X>` /
+/// `<a:X><a:spcPts val="..."/></a:X>` shape, so one parameterized reader
+/// serves all three rather than three near-copies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpacingSlot {
+    /// `a:lnSpc`.
+    LineSpacing,
+    /// `a:spcBef`.
+    SpaceBefore,
+    /// `a:spcAft`.
+    SpaceAfter,
+}
+
+impl SpacingSlot {
+    fn tag(self) -> &'static str {
+        match self {
+            SpacingSlot::LineSpacing => "lnSpc",
+            SpacingSlot::SpaceBefore => "spcBef",
+            SpacingSlot::SpaceAfter => "spcAft",
+        }
+    }
+}
+
+/// Parse one `CT_TextSpacing` element's own span (`<a:lnSpc>...</a:lnSpc>`
+/// and friends) into a [`PctOrPts`], taking whichever of `a:spcPct` /
+/// `a:spcPts` appears first in document order -- the identical
+/// "first recognized child wins" rule `xenon_model::lift`'s own
+/// `spacing_wrapper_value` applies to the typed `a:pPr` path, restated
+/// here because the placeholder-chain tiers below read *bag-preserved*
+/// spans (`a:lstStyle`) and `RawTree` nodes (master `p:txStyles`), neither
+/// of which ever goes through that typed lift.
+fn spacing_value_in(span: &str) -> Option<PctOrPts> {
+    let pct = find_tag_start(span, "spcPct");
+    let pts = find_tag_start(span, "spcPts");
+    match (pct, pts) {
+        (Some(a), Some(b)) if b < a => {
+            extract_own_attr(span, b, "val")?.parse().ok().map(PctOrPts::Pts)
+        }
+        (Some(a), _) => extract_own_attr(span, a, "val")?.parse().ok().map(PctOrPts::Pct),
+        (None, Some(b)) => extract_own_attr(span, b, "val")?.parse().ok().map(PctOrPts::Pts),
+        (None, None) => None,
+    }
+}
+
+/// A bag-preserved `a:lstStyle`'s own `a:lvlNpPr/a:lnSpc|a:spcBef|a:spcAft`
+/// at `level` -- the placeholder-chain **paragraph-spacing** tier's
+/// per-shape extraction, the exact sibling of [`lst_style_lvl_algn`]/
+/// [`lst_style_lvl_def_rpr_sz`] for the spacing category, with the same
+/// attribute-level-fallthrough posture (a level entry that authors, say,
+/// `a:spcBef` but not `a:lnSpc` resolves `None` for `a:lnSpc`, letting the
+/// walk continue to the next tier).
+fn lst_style_lvl_spacing(body_bag: &UnknownBag, level: u8, slot: SpacingSlot) -> Option<PctOrPts> {
+    let (text, start, end) = lst_style_lvl_span(body_bag, level)?;
+    let lvl_text = &text[start..end];
+    let tag_start = find_tag_start(lvl_text, slot.tag())?;
+    let tag_end = find_tag_close(lvl_text, tag_start, slot.tag())?;
+    spacing_value_in(&lvl_text[tag_start..tag_end])
+}
+
+/// The master `p:txStyles` chain's own paragraph-SPACING tier -- the
+/// exact sibling of [`master_tx_style_algn`] for the spacing category.
+/// Real, pixel-verified gap: `Test_Examples/pptx/
+/// lo_oox_testTdf157019_objPlaceholderCustomShape.pptx` slide1's one body
+/// placeholder authors no `a:lnSpc`/`a:spcBef` of its own, yet the
+/// matching master `<p:bodyStyle><a:lvl1pPr><a:lnSpc><a:spcPct
+/// val="90000"/>` + `<a:spcBef><a:spcPts val="1000"/>` are exactly what
+/// PowerPoint lays that shape out with (measured off its own PNG export:
+/// a 41px baseline-to-baseline step at 28pt where the unscaled default
+/// gives 44px, and the whole two-line block sitting 13px -- one 10pt
+/// `spcBef` -- lower than an unspaced first paragraph would put it).
+/// Unlike `@algn`, these are `a:lvlNpPr`'s own **children**, so the span
+/// is taken off the level node itself and re-scanned as text, the same
+/// posture [`master_tx_style_bullet`] already uses for `a:buChar`.
+fn master_tx_style_spacing(
+    master_tree: &RawTree,
+    ph_type: Option<&str>,
+    level: u8,
+    slot: SpacingSlot,
+) -> Option<PctOrPts> {
+    let lvl_node = master_tx_style_lvl_node(master_tree, ph_type, level)?;
+    let span = std::str::from_utf8(master_tree.bytes(master_tree.node(lvl_node).span)).ok()?;
+    let tag_start = find_tag_start(span, slot.tag())?;
+    let tag_end = find_tag_close(span, tag_start, slot.tag())?;
+    spacing_value_in(&span[tag_start..tag_end])
+}
+
 /// One paragraph's own resolved `a:pPr/a:lnSpc`/`a:spcBef`/`a:spcAft` —
 /// raw [`PctOrPts`], unconverted, since converting `Pct` to EMU needs a
 /// line-height reference (this paragraph's own resolved run size) that
@@ -1228,6 +1315,114 @@ pub fn resolve_slide_paragraph_spacing(tree: &ShapeTree) -> Vec<ResolvedParagrap
     let mut out = Vec::new();
     collect_paragraph_spacing(&tree.shapes, &mut out);
     out
+}
+
+/// [`resolve_slide_paragraph_spacing`], but with **placeholder-chain
+/// inheritance** for the three `CT_TextSpacing` children -- the exact
+/// sibling of [`resolve_slide_paragraph_aligns_with_chain`] for the
+/// spacing category, walking the identical four tiers, closest wins,
+/// per property independently:
+///
+/// 1. the paragraph's own `a:pPr/a:lnSpc|a:spcBef|a:spcAft`;
+/// 2. the shape's own `a:lstStyle/a:lvlNpPr` at this paragraph's level;
+/// 3. the matching layout, then master, placeholder shape's own
+///    `a:lstStyle/a:lvlNpPr` ([`xenon_layout::placeholder::
+///    resolve_placeholder_property`], the same LR-REQ-23 matching every
+///    other chained category uses);
+/// 4. the master `p:txStyles/{title,body,other}Style/a:lvlNpPr`.
+///
+/// Per *property*, not per tier as a block: a level entry that authors
+/// `a:spcBef` but no `a:lnSpc` contributes only its `a:spcBef` and lets
+/// the `a:lnSpc` walk continue, the same attribute-level fallthrough
+/// [`lst_style_lvl_algn`]'s own doc comment records. A non-placeholder
+/// shape resolves tiers 1-2 only, exactly as before -- so this function
+/// is a strict superset of [`resolve_slide_paragraph_spacing`], never a
+/// behaviour change for a deck that authors its spacing directly.
+///
+/// Real fixture proof: `Test_Examples/pptx/
+/// lo_oox_testTdf157019_objPlaceholderCustomShape.pptx` slide1 -- see
+/// [`master_tx_style_spacing`]'s own doc comment for the measured
+/// numbers.
+#[must_use]
+pub fn resolve_slide_paragraph_spacing_with_chain(
+    tree: &ShapeTree,
+    layout_tree: Option<&ShapeTree>,
+    master_shape_tree: Option<&ShapeTree>,
+    master_tree: Option<&RawTree>,
+) -> Vec<ResolvedParagraphSpacing> {
+    let mut out = resolve_slide_paragraph_spacing(tree);
+    for entry in &mut out {
+        let Some(shape) = find_shape_by_id(&tree.shapes, entry.shape_id) else {
+            continue;
+        };
+        let Some(body) = shape.body.as_ref() else {
+            continue;
+        };
+        let Some(para) = body.paragraphs.get(entry.paragraph_index as usize) else {
+            continue;
+        };
+        let level = para.props.as_ref().and_then(|p| p.level).unwrap_or(0);
+        let inherited = |slot: SpacingSlot| -> Option<PctOrPts> {
+            lst_style_lvl_spacing(&body.unknown, level, slot)
+                .or_else(|| {
+                    shape.ph.as_ref().and_then(|ph| {
+                        xenon_layout::placeholder::resolve_placeholder_property(
+                            ph,
+                            layout_tree,
+                            master_shape_tree,
+                            |candidate| {
+                                lst_style_lvl_spacing(
+                                    &candidate.body.as_ref()?.unknown,
+                                    level,
+                                    slot,
+                                )
+                            },
+                        )
+                        .map(|(value, _level)| value)
+                    })
+                })
+                .or_else(|| {
+                    shape.ph.as_ref().zip(master_tree).and_then(|(ph, mt)| {
+                        master_tx_style_spacing(mt, ph.ph_type.as_deref(), level, slot)
+                    })
+                })
+        };
+        if entry.line_spacing.is_none() {
+            entry.line_spacing = inherited(SpacingSlot::LineSpacing);
+        }
+        if entry.space_before.is_none() {
+            entry.space_before = inherited(SpacingSlot::SpaceBefore);
+        }
+        if entry.space_after.is_none() {
+            entry.space_after = inherited(SpacingSlot::SpaceAfter);
+        }
+    }
+    out
+}
+
+/// Depth-first lookup of one shape by [`ObjectId`] across a whole
+/// [`ShapeTree`], groups included -- the same traversal
+/// [`collect_paragraph_spacing`] performs, expressed as a lookup so
+/// [`resolve_slide_paragraph_spacing_with_chain`] can post-process
+/// [`resolve_slide_paragraph_spacing`]'s own flat output without
+/// duplicating the whole collect/resolve walk.
+fn find_shape_by_id(nodes: &[ShapeNode], id: ObjectId) -> Option<&Shape> {
+    for node in nodes {
+        match node {
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
+                if s.id == id {
+                    return Some(s);
+                }
+            }
+            ShapeNode::Group(g) => {
+                if let Some(found) = find_shape_by_id(&g.children, id) {
+                    return Some(found);
+                }
+            }
+            ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
+        }
+    }
+    None
 }
 
 fn collect_paragraph_spacing(nodes: &[ShapeNode], out: &mut Vec<ResolvedParagraphSpacing>) {
@@ -1792,7 +1987,9 @@ fn resolve_shape_paragraph_bullets_with_chain(
 /// this resolver's layer without per-run font metrics; `Pct` values are
 /// authored far less often than `Pts` in real decks, so this narrower
 /// approximation is the pragmatic first slice, not a claimed-exact
-/// match). Negative results (a pathological negative `Pts`) clamp to
+/// match); see the Pct branch's own inline comment for the measured
+/// correction that moved that basis from the bare em to
+/// [`default_line_pitch_emu`]. Negative results (a pathological negative `Pts`) clamp to
 /// zero -- REL-REQ-5: spacing must never push a line *upward* past its
 /// predecessor.
 ///
@@ -1811,8 +2008,21 @@ pub fn spacing_to_emu(spec: PctOrPts, reference_sz_centipt: i32) -> i64 {
     let emu = match spec {
         PctOrPts::Pts(centipt) => i64::from(centipt) * 127,
         PctOrPts::Pct(pct1000) => {
-            let sz_emu = i64::from(reference_sz_centipt) * 127;
-            round_emu(i128::from(sz_emu) * i128::from(pct1000), 100_000)
+            // FIDELITY correction: a percentage of ONE LINE's height,
+            // which this module models as `default_line_pitch_emu` (the
+            // measured 1.2em), not of the bare em. An earlier slice used
+            // the bare `ppem`, which rendered a 90% `a:lnSpc` as a 33px
+            // baseline step at 28pt where PowerPoint's own PNG export of
+            // `Test_Examples/pptx/
+            // lo_oox_testTdf157019_objPlaceholderCustomShape.pptx`
+            // slide1 (whose master `p:bodyStyle/a:lvl1pPr` authors
+            // exactly `<a:lnSpc><a:spcPct val="90000"/>`) steps 41px --
+            // i.e. 90% of a ~45px single line, not 90% of the 37.3px em.
+            // Routing through `default_line_pitch_emu` gives 40px, within
+            // a pixel, and keeps ONE definition of "one line" shared by
+            // the authored and unauthored cases.
+            let line_emu = default_line_pitch_emu(reference_sz_centipt);
+            round_emu(i128::from(line_emu) * i128::from(pct1000), 100_000)
         }
     };
     emu.max(0)
@@ -4857,6 +5067,49 @@ mod tests {
         let aligns = resolve_slide_paragraph_aligns_with_chain(&tree, None, None, Some(&master));
         assert_eq!(aligns.len(), 1);
         assert_eq!(aligns[0].align, AlignKind::Center);
+    }
+
+    /// FIDELITY regression (`Test_Examples/pptx/
+    /// lo_oox_testTdf157019_objPlaceholderCustomShape.pptx` slide1): a
+    /// body placeholder that authors no `a:lnSpc`/`a:spcBef` of its own
+    /// must inherit them from the matching master `p:txStyles/
+    /// p:bodyStyle/a:lvl1pPr`, exactly as `@algn` already did.
+    #[test]
+    fn resolve_slide_paragraph_spacing_with_chain_inherits_the_master_txstyles_lnspc_and_spcbef() {
+        let tree = shape_tree_of(vec![shape_with_body_and_ph_type(
+            "a#1",
+            "body",
+            Some(text_body(vec![para_with_runs(vec![run_with("Body", None)])])),
+        )]);
+        let master = master_tree_with_tx_styles(
+            r#"<p:txStyles><p:bodyStyle><a:lvl1pPr><a:lnSpc><a:spcPct val="90000"/></a:lnSpc><a:spcBef><a:spcPts val="1000"/></a:spcBef><a:defRPr/></a:lvl1pPr></p:bodyStyle></p:txStyles>"#,
+        );
+        let spacing = resolve_slide_paragraph_spacing_with_chain(&tree, None, None, Some(&master));
+        assert_eq!(spacing.len(), 1);
+        assert_eq!(spacing[0].line_spacing, Some(PctOrPts::Pct(90_000)));
+        assert_eq!(spacing[0].space_before, Some(PctOrPts::Pts(1_000)));
+        assert_eq!(
+            spacing[0].space_after, None,
+            "a tier that says nothing about spcAft must not fabricate one"
+        );
+    }
+
+    /// The chain is walked per *property*, and a non-placeholder shape
+    /// never consults it at all -- so this resolver stays a strict
+    /// superset of the direct-only one.
+    #[test]
+    fn resolve_slide_paragraph_spacing_with_chain_does_not_fabricate_for_a_non_placeholder_shape() {
+        let tree = shape_tree_of(vec![shape_with_body(
+            "a#1",
+            Some(text_body(vec![para_with_runs(vec![run_with("Body", None)])])),
+        )]);
+        let master = master_tree_with_tx_styles(
+            r#"<p:txStyles><p:bodyStyle><a:lvl1pPr><a:lnSpc><a:spcPct val="90000"/></a:lnSpc><a:defRPr/></a:lvl1pPr></p:bodyStyle></p:txStyles>"#,
+        );
+        let spacing = resolve_slide_paragraph_spacing_with_chain(&tree, None, None, Some(&master));
+        assert_eq!(spacing.len(), 1);
+        assert_eq!(spacing[0].line_spacing, None);
+        assert_eq!(spacing[0].space_before, None);
     }
 
     /// A paragraph's own direct `a:pPr@algn` always wins, even when the
