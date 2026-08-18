@@ -30,6 +30,20 @@
 //! (itemization/BiDi, line breaking, justification, tab stops, vertical
 //! stacking — steps 1-2 and 4-7) are unimplemented; this module covers
 //! only step 3.
+//!
+//! One narrow carve-out of step 4's own "tab stops" gap:
+//! [`shapeable_text`] strips a run's own literal Tab (U+0009) characters
+//! before they ever reach [`RustybuzzShaper::shape`]. Real tab-STOP-aware
+//! horizontal advancement (consuming `a:pPr`'s own tab-list properties to
+//! actually place the next glyph at the next stop) is still that
+//! unimplemented step 4, unchanged; this only stops a tab from shaping to
+//! a paintable notdef box, the real, pixel-verified bug
+//! `Test_Examples/pptx/poi_45541_Footer.pptx` slide1's body placeholder
+//! exposes (a paragraph whose sole run is three literal tab characters,
+//! which Carlito's own cmap has no entry for, so it resolves to glyph 0 --
+//! notdef, a real drawn box outline in this font -- where real
+//! PowerPoint, which never draws a glyph for a whitespace/control
+//! character, paints nothing at all).
 
 use xenon_model::tree::FontFace;
 
@@ -107,6 +121,45 @@ impl Shaper for RustybuzzShaper {
             .collect();
         Some(ShapedRun { glyphs })
     }
+}
+
+/// The text a caller should actually hand to [`Shaper::shape`] -- `text`
+/// itself, unless it contains a literal Tab (U+0009), in which case every
+/// Tab is dropped (never replaced with a space or anything else) before
+/// shaping. rustybuzz shapes whatever codepoints it is given against the
+/// font's own cmap; a font with no cmap entry for U+0009 (Carlito, the
+/// bundled default, is one -- verified directly against its own cmap
+/// table) resolves it to glyph 0, `.notdef`, and a real font's `.notdef`
+/// is routinely a real, paintable outline (a box, in Carlito's case), not
+/// an empty one. Real PowerPoint never draws a glyph for a whitespace/
+/// control character at all, so a raw, unfiltered Tab reaching the shaper
+/// produces a visible "tofu box" no real render ever shows -- the exact,
+/// pixel-verified bug `Test_Examples/pptx/poi_45541_Footer.pptx` slide1's
+/// body placeholder exposes: its third paragraph's sole run is three
+/// literal Tab characters (`<a:t>\t\t\t</a:t>`), painting three empty
+/// boxes side by side where real PowerPoint paints nothing.
+///
+/// **Deliberately narrower than real tab-stop handling**: this never
+/// advances the pen to the next tab stop (`a:pPr`'s own tab-list
+/// properties, LR-A3 step 4, still unimplemented anywhere in this crate --
+/// this module's own doc comment) -- it only ensures a Tab never becomes a
+/// paintable mark, by removing it before it can become one at all. A
+/// caller after real tab-stop-aware horizontal placement still needs that
+/// separate, larger feature; this is the minimal, honestly-scoped fix for
+/// the narrower "never paint a visible box for a control character" bug.
+/// Deliberately scoped to Tab alone, not every C0 control character --
+/// Tab is the one this engine has real fixture evidence for; guessing at
+/// the rest is not this function's job.
+///
+/// Returns a borrowed [`Cow`] unchanged for the overwhelmingly common
+/// no-Tab case (no allocation), an owned, Tab-stripped copy only when
+/// `text` actually contains one.
+#[must_use]
+pub fn shapeable_text(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('\t') {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    std::borrow::Cow::Owned(text.chars().filter(|&c| c != '\t').collect())
 }
 
 /// `a:latin`/`a:ea`/`a:cs`'s own mined `typeface` string (SPEC-01 §16's
@@ -375,5 +428,40 @@ mod tests {
             "Ahem: every glyph is exactly one em wide, so every converted EMU advance \
              must be identical too: {emus:?}"
         );
+    }
+
+    #[test]
+    fn shapeable_text_returns_the_input_borrowed_unchanged_when_it_has_no_tab() {
+        let text = "Removing financing obstacles";
+        match shapeable_text(text) {
+            std::borrow::Cow::Borrowed(s) => assert_eq!(s, text),
+            std::borrow::Cow::Owned(_) => {
+                panic!("a tab-free string must not allocate an owned copy")
+            }
+        }
+    }
+
+    #[test]
+    fn shapeable_text_strips_every_tab_and_preserves_every_other_character_in_order() {
+        // The exact real fixture case: Test_Examples/pptx/poi_45541_Footer.pptx
+        // slide1's body placeholder third paragraph, `<a:t>\t\t\t</a:t>`.
+        assert_eq!(shapeable_text("\t\t\t").as_ref(), "");
+        assert_eq!(shapeable_text("a\tb\tc").as_ref(), "abc");
+        assert_eq!(
+            shapeable_text("\tleading and trailing\t").as_ref(),
+            "leading and trailing"
+        );
+        // A literal space is not a Tab -- it must survive untouched.
+        assert_eq!(shapeable_text("a b\tc d").as_ref(), "a bc d");
+    }
+
+    #[test]
+    fn shapeable_text_owned_case_still_allocates_only_when_a_tab_is_actually_present() {
+        match shapeable_text("has\ta tab") {
+            std::borrow::Cow::Owned(s) => assert_eq!(s, "hasa tab"),
+            std::borrow::Cow::Borrowed(_) => {
+                panic!("a tab-containing string must return an owned, filtered copy")
+            }
+        }
     }
 }

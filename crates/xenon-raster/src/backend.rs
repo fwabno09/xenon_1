@@ -332,6 +332,26 @@ pub struct GlyphRunPaint {
     /// Every glyph, in shaped (visual) order, EMU-space advances/offsets
     /// (`xenon_layout::shape::ShapedGlyph::to_emu`).
     pub glyphs: Vec<ShapedGlyphEmu>,
+    /// This run's own resolved `a:rPr/a:effectLst/a:outerShdw` text
+    /// shadow (`xenon_core::text::ResolvedTextRun::shadow`, authored
+    /// directly on the run or inherited through the placeholder/master
+    /// text-style chain — that field's own doc comment has the full
+    /// three-tier account), or `None` for the overwhelmingly common case
+    /// of a run with no shadow at all. Reuses [`ShadowPaint`] verbatim —
+    /// the identical backend-agnostic, still-EMU paint-parameter shape
+    /// [`Self`]'s own shape-level sibling (`crate::render::paint_scene`'s
+    /// own `shadows` parameter) already established, not a new type: a
+    /// run-level `a:outerShdw` and a shape-level one share the exact same
+    /// ECMA element and the exact same `color`/`dx_emu`/`dy_emu`/
+    /// `blur_emu` shape, so painting one is `crate::render::
+    /// paint_glyph_run`'s own per-glyph sibling of `crate::render::
+    /// paint_outer_shadow`, not a parallel mechanism. `crate::render::
+    /// paint_glyph_run` paints this immediately BEFORE this glyph's own
+    /// real fill, the identical "shadow under the real content" ordering
+    /// `paint_outer_shadow`'s own doc comment already establishes for
+    /// shapes. `None` paints nothing extra, byte-identical to this type's
+    /// pre-shadow behavior.
+    pub shadow: Option<ShadowPaint>,
 }
 
 /// A decoded raster image ready to paint into a shape's own resolved

@@ -116,7 +116,7 @@
 
 use xenon_layout::color::{apply_color_transforms, ColorTransformOp, ResolvedColor};
 use xenon_layout::math::round_emu;
-use xenon_layout::shape::{RustybuzzShaper, ShapedGlyphEmu, Shaper};
+use xenon_layout::shape::{shapeable_text, RustybuzzShaper, ShapedGlyphEmu, Shaper};
 use xenon_model::object_id::ObjectId;
 use xenon_model::tree::{
     AlignKind, AnchorKind, Autofit, AutofitKind, BodyPr, BulletKind, ColorSpec, ColorValue,
@@ -129,9 +129,10 @@ use xenon_xml::rawtree::{RawKind, RawTree};
 
 use crate::fonts::{family_for_typeface, FontFamily, CARLITO_REGULAR};
 use crate::theme::{
-    color_transform_ops_from_children, parse_hex_rgb, preset_color_rgb,
-    resolve_lst_style_level_color, resolve_master_tx_style_color, resolve_scheme_color_name,
-    resolve_shape_font_ref_color, ClrMap, ColorScheme, FontScheme,
+    color_transform_ops_from_children, lst_style_level_outer_shadow, master_tx_style_outer_shadow,
+    parse_hex_rgb, preset_color_rgb, resolve_lst_style_level_color, resolve_master_tx_style_color,
+    resolve_scheme_color_name, resolve_shape_font_ref_color, run_direct_outer_shadow, ClrMap,
+    ColorScheme, FontScheme, ResolvedOuterShadow,
 };
 
 /// ECMA's own `a:rPr@sz` terminal default (`spec01.tex`'s `a:rPr` table:
@@ -279,6 +280,27 @@ pub struct ResolvedTextRun {
     /// this module's own doc comment, and its cross-run-kerning tradeoff
     /// note).
     pub glyphs_emu: Vec<ShapedGlyphEmu>,
+    /// This run's own resolved `a:effectLst/a:outerShdw` text shadow, or
+    /// `None` when nothing in the chain resolves one -- unlike
+    /// [`Self::color`], there is no fabricated default here: "no shadow"
+    /// is a real, common, correct answer for the overwhelming majority of
+    /// runs, not a degraded fallback. Resolved through the identical
+    /// closest-wins three-tier chain [`Self::color`] itself rides (see
+    /// this module's own doc comment): (1) the run's own direct
+    /// `a:rPr/a:effectLst` ([`run_direct_outer_shadow`]); (2) absent that,
+    /// the matching layout-then-master placeholder shape's own
+    /// `a:lstStyle` level entry ([`lst_style_level_outer_shadow`]); (3)
+    /// absent that too, the master `p:txStyles` entry
+    /// ([`master_tx_style_outer_shadow`]). Real, pixel-verified fixture
+    /// this chain's tier 3 closes: `Test_Examples/pptx/
+    /// poi_45541_Footer.pptx` slide1's own title run authors no
+    /// `a:effectLst` anywhere in its own placeholder chain, yet real
+    /// PowerPoint still paints it with the same soft drop shadow the
+    /// slide's own directly-shadowed attribution runs show, because the
+    /// slideMaster's own `<p:txStyles><p:titleStyle><a:lvl1pPr><a:defRPr>`
+    /// carries the identical `a:effectLst/a:outerShdw` as a placeholder
+    /// default.
+    pub shadow: Option<ResolvedOuterShadow>,
 }
 
 /// One run's own resolved bold/italic authoring (`a:rPr@b`/`@i`, SPEC-01
@@ -2309,6 +2331,53 @@ fn resolve_shape_text_runs(
                         )
                     })
                 });
+            // This run's own placeholder-chain text-SHADOW tier --
+            // [`ResolvedTextRun::shadow`]'s own doc comment has the full
+            // three-tier account and the real fixture this tier 2/3 pair
+            // closes. Computed once per paragraph, same "level can differ
+            // paragraph-to-paragraph" reasoning as `placeholder_color`
+            // just above, consulted only after a run's own direct
+            // `a:rPr/a:effectLst` ([`run_direct_outer_shadow`]) resolves
+            // nothing (see `resolve_paragraph_text_runs`).
+            let placeholder_shadow = shape
+                .ph
+                .as_ref()
+                .and_then(|ph| {
+                    placeholder_lst_style_shadow(
+                        ph,
+                        level,
+                        layout_tree,
+                        master_shape_tree,
+                        clr_map,
+                        scheme,
+                    )
+                })
+                .or_else(|| {
+                    // The master `p:txStyles` chain's own SHADOW tier --
+                    // `resolve_master_tx_style_color`'s effect-category
+                    // sibling, reached only when the placeholder SHAPE's
+                    // own `a:lstStyle` (just above, at every level)
+                    // resolves nothing either. This is the tier
+                    // `Test_Examples/pptx/poi_45541_Footer.pptx` slide1's
+                    // own title run actually resolves through -- its
+                    // `<p:spPr/>` (no direct effectLst) and empty
+                    // `<a:lstStyle/>` at every placeholder level leave
+                    // this whole chain up to here still resolving
+                    // nothing, yet real PowerPoint renders the shadow
+                    // from the master's own
+                    // `<p:txStyles><p:titleStyle>` entry, one tier
+                    // further out than any placeholder SHAPE's own
+                    // `a:lstStyle` ever reaches.
+                    shape.ph.as_ref().zip(master_tree).and_then(|(ph, mt)| {
+                        master_tx_style_outer_shadow(
+                            mt,
+                            ph.ph_type.as_deref(),
+                            level,
+                            clr_map,
+                            scheme,
+                        )
+                    })
+                });
             resolve_paragraph_text_runs(
                 shape,
                 slide_tree,
@@ -2321,6 +2390,7 @@ fn resolve_shape_text_runs(
                 default_sz_centipt,
                 placeholder_sz_centipt,
                 placeholder_color,
+                placeholder_shadow,
             )
         })
         .collect()
@@ -2360,6 +2430,37 @@ fn placeholder_lst_style_color(
         },
     )
     .map(|(color, _level)| color)
+}
+
+/// [`placeholder_lst_style_color`]'s text-SHADOW sibling: `ph`'s matching
+/// placeholder shape's own `p:txBody/a:lstStyle` level entry, tried on
+/// `layout_tree` first, then `master_shape_tree`
+/// ([`xenon_layout::placeholder::resolve_placeholder_property`]'s own
+/// layout-then-master walk, reused unmodified) -- tier 2 of the run-shadow
+/// chain [`ResolvedTextRun::shadow`]'s own doc comment describes. The
+/// per-shape extraction closure is [`crate::theme::lst_style_level_outer_
+/// shadow`], applied to the matched candidate's own `p:txBody`'s
+/// `UnknownBag` -- a candidate with no `p:txBody` at all simply has
+/// nothing to extract, same "skip this level" treatment
+/// [`placeholder_lst_style_color`] already gives that case.
+fn placeholder_lst_style_shadow(
+    ph: &PhRef,
+    level: u8,
+    layout_tree: Option<&ShapeTree>,
+    master_shape_tree: Option<&ShapeTree>,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedOuterShadow> {
+    xenon_layout::placeholder::resolve_placeholder_property(
+        ph,
+        layout_tree,
+        master_shape_tree,
+        |candidate| {
+            let body = candidate.body.as_ref()?;
+            lst_style_level_outer_shadow(&body.unknown, level, clr_map, scheme)
+        },
+    )
+    .map(|(shadow, _level)| shadow)
 }
 
 /// **FIX-PLAN-001 §3.3**: which of `p:txStyles`' three lists a
@@ -2665,7 +2766,7 @@ fn default_text_style_algn(presentation_tree: &RawTree, level: u8) -> Option<Ali
         .and_then(align_kind_from_str)
 }
 
-#[allow(clippy::too_many_arguments)] // four more than the base 6 (title-aware terminal default + FIX-PLAN-001 §3.3's placeholder_sz_centipt + resolve_run_color_full's slide_tree + this run's own placeholder_color, folded in alongside the shape reference that replaced the bare shape_id)
+#[allow(clippy::too_many_arguments)] // five more than the base 6 (title-aware terminal default + FIX-PLAN-001 §3.3's placeholder_sz_centipt + resolve_run_color_full's slide_tree + this run's own placeholder_color + placeholder_shadow, folded in alongside the shape reference that replaced the bare shape_id)
 fn resolve_paragraph_text_runs(
     shape: &Shape,
     slide_tree: Option<&RawTree>,
@@ -2678,6 +2779,7 @@ fn resolve_paragraph_text_runs(
     default_sz_centipt: i32,
     placeholder_sz_centipt: Option<i32>,
     placeholder_color: Option<ResolvedColor>,
+    placeholder_shadow: Option<ResolvedOuterShadow>,
 ) -> Vec<ResolvedTextRun> {
     para.runs
         .iter()
@@ -2730,6 +2832,21 @@ fn resolve_paragraph_text_runs(
                 resolve_run_color_full(color_spec, slide_tree, &shape.unknown, clr_map, scheme)
                     .or(placeholder_color)
                     .unwrap_or(DEFAULT_TEXT_COLOR);
+            // [`ResolvedTextRun::shadow`]'s own three-tier chain: (1) this
+            // run's own direct `a:rPr/a:effectLst`
+            // ([`run_direct_outer_shadow`], reading straight off the run's
+            // own `RunProps::unknown` bag -- `a:effectLst` is unmodeled at
+            // lift, same as every other property category's own direct
+            // tier reads its raw bag); (2)/(3) `placeholder_shadow`,
+            // computed once per paragraph by the caller (see
+            // [`placeholder_lst_style_shadow`]). Unlike `color`, there is
+            // no terminal fabricated default -- `None` (no shadow) is
+            // itself the correct, common answer, not a degraded one.
+            let shadow = run
+                .r_pr
+                .as_ref()
+                .and_then(|p| run_direct_outer_shadow(&p.unknown, clr_map, scheme))
+                .or(placeholder_shadow);
             // Real, bundled font bytes always parse (proven by
             // `crate::fonts`'s own tests) -- `?` here is REL-REQ-5
             // discipline, not an expected path, the same posture
@@ -2738,7 +2855,11 @@ fn resolve_paragraph_text_runs(
             // shapes to `Some` with an empty glyph list, not `None` --
             // it still contributes its own entry, occupying its own
             // (zero-width) slot in `run_index`'s dense sequence.
-            let shaped = RustybuzzShaper.shape(CARLITO_REGULAR, &run.text)?;
+            // `shapeable_text` strips any literal Tab before shaping (see
+            // its own doc comment) -- `run.text` itself, stored on
+            // `ResolvedTextRun::text` below, stays the real, unfiltered
+            // decoded text; only what reaches the shaper is narrowed.
+            let shaped = RustybuzzShaper.shape(CARLITO_REGULAR, &shapeable_text(&run.text))?;
             let glyphs_emu = shaped
                 .glyphs
                 .iter()
@@ -2752,6 +2873,7 @@ fn resolve_paragraph_text_runs(
                 sz_centipt,
                 color,
                 glyphs_emu,
+                shadow,
             })
         })
         .collect()

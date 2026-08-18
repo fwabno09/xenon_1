@@ -2806,6 +2806,133 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
 /// Returns `(this run's own final pen position, the baseline_y actually
 /// used)` so a caller can chain both into the next same-line run's own
 /// `start_pen_x`/`shared_baseline_y`.
+/// Paint one glyph's resolved run-level text shadow (`GlyphRunPaint::
+/// shadow`, a run's own `a:rPr/a:effectLst/a:outerShdw` authored directly
+/// or inherited through the placeholder/master text-style chain) as a
+/// stack of [`SHADOW_RING_COUNT`] concentric copies of the SAME glyph
+/// outline, offset by the shadow's own `(dx, dy)` -- [`paint_outer_
+/// shadow`]'s own onion-skin gaussian-CDF-approximation *technique*
+/// ([`SHADOW_RING_CUMULATIVE`], `sigma = blur_px / 2.5`), reused, but
+/// adapted from that function's quad-corner miter inflation (only
+/// well-defined for a convex quadrilateral) to [`RasterBackend::
+/// fill_glyph_path`]'s own `bold_stroke_width_px` dilation instead: a
+/// glyph outline is routinely concave and holed (the counter in
+/// `"o"`/`"e"`/`"a"`), for which an inflated *silhouette* is not even
+/// well-defined the way it is for a rectangle/ellipse, but stroking the
+/// *unmodified* real outline with a growing width is -- [`GlyphRunPaint::
+/// bold`]'s own faux-bold mechanism already relies on exactly this
+/// "stroke to dilate" property one call up (thickening every stem,
+/// correctly narrowing `"o"`'s own hole as the stroke widens, not just
+/// smearing the whole glyph sideways); this reuses it per ring instead of
+/// once.
+///
+/// Ring `k`'s own outward dilation is `2 * inflate_k` (`fill_glyph_path`'s
+/// width is a full stroke width straddling the path, so growing the
+/// outline by `inflate_k` on every side needs a `2 * inflate_k`-wide
+/// stroke) at ring `k`'s own [`SHADOW_RING_CUMULATIVE`]-derived partial
+/// alpha, painted outermost-first exactly like [`paint_outer_shadow`]'s
+/// own loop, so nested source-over compositing accumulates the identical
+/// cumulative-alpha chain. **`inflate` is clamped to `>= 0.0`** before
+/// becoming a stroke width -- unlike a quad's own miter offset,
+/// stroke-based dilation has no inward-erosion counterpart, so
+/// [`paint_outer_shadow`]'s own inward/deflated half of the ring stack
+/// (`k` past the `inflate == 0` midpoint) collapses here to repeated
+/// unstroked fills of the shadow's own true silhouette; by source-over
+/// compositing's own associativity for identical repeated paints, this
+/// still reaches the chain's correct final cumulative alpha
+/// (`peak * SHADOW_RING_CUMULATIVE[7]`, ~97.7% of peak) at every point
+/// inside that silhouette -- the same small, harmless-when-covered
+/// shortfall [`paint_outer_shadow`]'s own doc comment already accepts for
+/// shapes (a real opaque shape/glyph is painted on top immediately after,
+/// covering whatever this ring stack's own interior does not reach), and
+/// the outward falloff band (where `inflate > 0`, the only part normally
+/// left visible once the real glyph is painted at its own unshifted
+/// position) is unaffected by the clamp -- it is exactly [`paint_outer_
+/// shadow`]'s own math, just realized via stroke width instead of miter
+/// offset.
+///
+/// Computed once per glyph via a single [`crate::glyph::glyph_path_at`]
+/// call at the shadow's own shifted origin (`origin + (dx_px, dy_px)`),
+/// then re-painted [`SHADOW_RING_COUNT`] times at growing stroke widths --
+/// the outline itself never needs re-deriving per ring, only the paint
+/// call's own color/width. `italic` is the identical flag the real glyph
+/// paints with (an italic run's shadow shears the same way its own real
+/// glyph does). **Disclosed, narrower than [`GlyphRunPaint::bold`]'s own
+/// faux-bold stroke**: this never additionally combines with
+/// `bold_stroke_width_px` -- a bold *and* shadowed faux-style run's shadow
+/// is not quite as thick as its own real glyph, a minor, cosmetic gap, not
+/// pursued here. `blur_emu <= 0` degrades to one hard-edged, unstroked
+/// fill at the shadow's own peak alpha, [`paint_outer_shadow`]'s own
+/// `blur_px <= 0.0` case mirrored exactly. `shadow.color.a == 0` (fully
+/// transparent) paints nothing, same early-out as [`paint_outer_shadow`].
+#[allow(
+    clippy::too_many_arguments,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation
+)]
+fn paint_glyph_shadow(
+    backend: &mut TinySkiaBackend,
+    quad: &QuadPath,
+    font_bytes: &[u8],
+    glyph_id: u16,
+    ppem: f32,
+    origin_x: f32,
+    origin_y: f32,
+    italic: bool,
+    shadow: &ShadowPaint,
+    scale_fx: i64,
+) {
+    if shadow.color.a == 0 {
+        return;
+    }
+    let dx = emu_to_px_subpixel(shadow.dx_emu, scale_fx);
+    let dy = emu_to_px_subpixel(shadow.dy_emu, scale_fx);
+    let blur_px = emu_to_px_subpixel(shadow.blur_emu, scale_fx);
+    let Some(local_path) = crate::glyph::glyph_path_at(
+        font_bytes,
+        glyph_id,
+        ppem,
+        origin_x + dx,
+        origin_y + dy,
+        italic,
+    ) else {
+        return;
+    };
+    let Some(device_path) = crate::backend::transform_glyph_path_into_quad(quad, &local_path)
+    else {
+        return;
+    };
+    if blur_px <= 0.0 {
+        backend.fill_glyph_path(&device_path, shadow.color, None);
+        return;
+    }
+    let sigma = blur_px / 2.5;
+    let peak = f32::from(shadow.color.a) / 255.0;
+    let mut prev_cum = 0.0f32;
+    for (k, &cum_weight) in SHADOW_RING_CUMULATIVE.iter().enumerate() {
+        let inflate = 2.0 * sigma * (1.0 - 2.0 * (k as f32) / 7.0);
+        let cum = peak * cum_weight;
+        let alpha = (cum - prev_cum) / (1.0 - prev_cum);
+        prev_cum = cum;
+        let a_byte = (alpha * 255.0).round() as u8;
+        if a_byte == 0 {
+            continue;
+        }
+        let ring_color = Rgba8 {
+            r: shadow.color.r,
+            g: shadow.color.g,
+            b: shadow.color.b,
+            a: a_byte,
+        };
+        // See this function's own doc comment: a non-positive inflate has
+        // no stroke-based erosion counterpart, so it clamps to an
+        // unstroked fill of the same true silhouette rather than
+        // attempting to shrink it.
+        let stroke_width = (inflate > 0.0).then_some(2.0 * inflate);
+        backend.fill_glyph_path(&device_path, ring_color, stroke_width);
+    }
+}
+
 fn paint_glyph_run(
     backend: &mut TinySkiaBackend,
     quad_px: &[(i64, i64); 4],
@@ -2914,6 +3041,24 @@ fn paint_glyph_run(
         #[allow(clippy::cast_precision_loss)]
         let y_offset_px = emu_to_px_scaled(glyph.y_offset, scale_fx) as f32;
         if let Ok(glyph_id) = u16::try_from(glyph.glyph_id) {
+            // Painted immediately before this glyph's own real fill --
+            // the identical "shadow under the real content" ordering
+            // `paint_outer_shadow`'s own doc comment already establishes
+            // for shapes (see `GlyphRunPaint::shadow`'s own doc comment).
+            if let Some(shadow) = run.shadow.as_ref() {
+                paint_glyph_shadow(
+                    backend,
+                    &quad,
+                    resolved_font_bytes,
+                    glyph_id,
+                    ppem,
+                    pen_x + x_offset_px,
+                    glyph_baseline_y - y_offset_px,
+                    apply_faux_italic,
+                    shadow,
+                    scale_fx,
+                );
+            }
             if let Some(local_path) = crate::glyph::glyph_path_at(
                 resolved_font_bytes,
                 glyph_id,
@@ -4366,6 +4511,7 @@ mod tests {
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
+            shadow: None,
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -4502,6 +4648,7 @@ mod tests {
             // actually discriminates the two behaviors (confirmed via this
             // test's own sabotage-then-revert check, not assumed).
             glyphs: vec![glyph; 6],
+            shadow: None,
         };
         let png_bytes =
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -4611,6 +4758,7 @@ mod tests {
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
+            shadow: None,
         };
         let render_with_line = |line_index: u32| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -4700,6 +4848,7 @@ mod tests {
             line_start_offset_emu,
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
+            shadow: None,
         };
         let render_with_offset = |line_start_offset_emu: i64| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -4794,6 +4943,7 @@ mod tests {
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
+            shadow: None,
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -4903,6 +5053,7 @@ mod tests {
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
+            shadow: None,
         };
         let entries = [(id, run_at(0)), (id, run_at(2))];
         let render_once = || {
@@ -4978,6 +5129,7 @@ mod tests {
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
+            shadow: None,
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -5074,6 +5226,7 @@ mod tests {
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
+            shadow: None,
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -5189,6 +5342,7 @@ mod tests {
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
             glyphs: vec![glyph_at(small_sz_centipt)],
+            shadow: None,
         };
         let large_run = GlyphRunPaint {
             line_index: 2,
@@ -5203,6 +5357,7 @@ mod tests {
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
             glyphs: vec![glyph_at(large_sz_centipt)],
+            shadow: None,
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -5309,6 +5464,7 @@ mod tests {
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
+            shadow: None,
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -5340,6 +5496,210 @@ mod tests {
             bold > plain,
             "GlyphRunPaint::bold must paint strictly more ink than the identical \
              run with bold == false: plain={plain} bold={bold}"
+        );
+    }
+
+    /// The whole-pipeline discriminating test for the run-level text-
+    /// shadow fix (`Test_Examples/pptx/poi_45541_Footer.pptx` slide1's
+    /// title/attribution text, previously painted completely flat):
+    /// [`GlyphRunPaint::shadow`] reaching the real public entry point
+    /// must paint strictly more ink than the identical run with
+    /// `shadow: None` -- the same "more dark pixels" discriminating
+    /// posture [`glyph_run_bold_paints_strictly_more_ink_than_the_same_run_without_bold`]
+    /// already establishes for its own resolved quantity, applied here to
+    /// prove [`paint_glyph_shadow`] actually reaches
+    /// [`RasterBackend::fill_glyph_path`], not merely that it compiles.
+    #[test]
+    fn glyph_run_shadow_paints_strictly_more_ink_than_the_same_run_without_a_shadow() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 952_500, // 100px at scale 1.0
+            slide_h_emu: 952_500,
+            shapes: vec![shape("a#1", (0, 0), (952_500, 952_500))],
+            notes: vec![],
+        };
+        let (upem, _glyph_count) =
+            crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
+        let sz_centipt = 4000i32; // 40pt
+        let glyph = xenon_layout::shape::ShapedGlyphEmu {
+            glyph_id: 0,
+            x_advance: xenon_layout::shape::advance_to_emu(
+                i64::from(upem),
+                i64::from(sz_centipt),
+                upem,
+            ),
+            y_advance: 0,
+            x_offset: 0,
+            y_offset: 0,
+        };
+        // A real, non-degenerate shadow -- the exact blurRad/dist/dir
+        // triple `Test_Examples/pptx/poi_45541_Footer.pptx` slide1
+        // authors, offset far enough (dist=38100 EMU =~ 4px at scale 1.0)
+        // that its own ring stack extends visibly past the real glyph's
+        // own footprint, not just repainting pixels the real glyph
+        // already covers.
+        let shadow = ShadowPaint {
+            color: Rgba8 {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 255,
+            },
+            dx_emu: 27_000,
+            dy_emu: 27_000,
+            blur_emu: 38_100,
+        };
+        let run_with = |shadow: Option<ShadowPaint>| GlyphRunPaint {
+            line_index: 0,
+            sz_centipt,
+            color: Rgba8::BLACK,
+            bold: false,
+            italic: false,
+            font_bytes: None,
+            underline: TextDecoration::None,
+            strike: TextDecoration::None,
+            baseline_shift_pct1000: 0,
+            line_start_offset_emu: 0,
+            line_top_offset_emu: 0,
+            glyphs: vec![glyph],
+            shadow,
+        };
+        let count_dark = |png_bytes: &[u8]| -> usize {
+            let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            reader.next_frame(&mut buf).expect("decode frame");
+            buf.chunks_exact(4).filter(|p| p[0] < 255).count()
+        };
+        let render_with = |shadow: Option<ShadowPaint>| {
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
+                &resolved,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                &[(id, run_with(shadow))],
+                font_test_data::AHEM,
+            )
+            .expect("renders")
+        };
+        let plain = count_dark(&render_with(None));
+        let shadowed = count_dark(&render_with(Some(shadow)));
+        assert!(plain > 0, "sanity: the plain run must paint real ink");
+        assert!(
+            shadowed > plain,
+            "GlyphRunPaint::shadow must paint strictly more ink than the identical \
+             run with shadow == None: plain={plain} shadowed={shadowed}"
+        );
+    }
+
+    /// [`paint_glyph_shadow`] must actually apply the shadow's own
+    /// `(dx, dy)` offset, not just blur the glyph in place: painted alone
+    /// (no real glyph on top to occlude it), a shadow offset hard right
+    /// must extend the rightmost dark column strictly further right than
+    /// the un-shadowed glyph's own rightmost column.
+    #[test]
+    fn glyph_run_shadow_extends_ink_toward_its_own_offset_direction() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 1_905_000, // 200px at scale 1.0 -- room for the glyph to shift into
+            slide_h_emu: 952_500,
+            shapes: vec![shape("a#1", (0, 0), (1_905_000, 952_500))],
+            notes: vec![],
+        };
+        let (upem, _glyph_count) =
+            crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
+        let sz_centipt = 4000i32; // 40pt
+        let glyph = xenon_layout::shape::ShapedGlyphEmu {
+            glyph_id: 0,
+            x_advance: xenon_layout::shape::advance_to_emu(
+                i64::from(upem),
+                i64::from(sz_centipt),
+                upem,
+            ),
+            y_advance: 0,
+            x_offset: 0,
+            y_offset: 0,
+        };
+        // Painted with `shadow.color.a == 0` (a real color, but the run's
+        // own real glyph -- rather than the shadow -- is what must be
+        // suppressed for this test's own "shadow ink only" measurement):
+        // rendered with a fully transparent *foreground* run color and a
+        // fully opaque black shadow offset hard right, only the shadow's
+        // own ink should be visible at all.
+        let shadow = ShadowPaint {
+            color: Rgba8 {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 255,
+            },
+            dx_emu: 476_250, // 50px at scale 1.0 -- large, unmissable
+            dy_emu: 0,
+            blur_emu: 0, // hard-edged: one exact offset copy, easiest to localize
+        };
+        let run = GlyphRunPaint {
+            line_index: 0,
+            sz_centipt,
+            color: Rgba8 {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 0,
+            },
+            bold: false,
+            italic: false,
+            font_bytes: None,
+            underline: TextDecoration::None,
+            strike: TextDecoration::None,
+            baseline_shift_pct1000: 0,
+            line_start_offset_emu: 0,
+            line_top_offset_emu: 0,
+            glyphs: vec![glyph],
+            shadow: Some(shadow),
+        };
+        let png_bytes =
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
+                &resolved,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                &[(id, run)],
+                font_test_data::AHEM,
+            )
+            .expect("renders");
+        let decoder = png::Decoder::new(std::io::Cursor::new(&png_bytes));
+        let mut reader = decoder.read_info().expect("valid PNG");
+        let width = reader.info().width as usize;
+        let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+        reader.next_frame(&mut buf).expect("decode frame");
+        let rightmost_dark_x = buf
+            .chunks_exact(4)
+            .enumerate()
+            .filter(|(_, p)| p[0] < 255)
+            .map(|(i, _)| i % width)
+            .max()
+            .expect("the offset shadow must paint some real ink");
+        // Ahem's own `.notdef` at 40pt/upem-scaled ppem spans roughly one
+        // em (~53px at this size); a 50px rightward shadow offset with no
+        // blur must land its own rightmost ink measurably past where the
+        // un-shadowed glyph's own rightmost column would sit (its left
+        // edge starts at local x=0 -- device x=0 too, this shape's own
+        // origin) -- comfortably inside this 200px-wide canvas but well
+        // past a same-position glyph's own footprint.
+        assert!(
+            rightmost_dark_x > 60,
+            "the shadow's own 50px rightward offset must move its ink well past the \
+             glyph's own un-shifted ~53px-wide footprint: rightmost_dark_x={rightmost_dark_x}"
         );
     }
 
@@ -5391,6 +5751,7 @@ mod tests {
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
+            shadow: None,
         };
         let render_with = |italic: bool| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -5537,6 +5898,7 @@ mod tests {
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
             glyphs: vec![glyph_for(font_bytes.unwrap_or(font_test_data::AHEM))],
+            shadow: None,
         };
         // The shared `font_bytes` parameter is deliberately AHEM in both
         // calls -- only the per-run `GlyphRunPaint::font_bytes` override
@@ -5664,6 +6026,7 @@ mod tests {
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
+            shadow: None,
         };
         let render_with = |bold: bool, italic: bool| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -5754,6 +6117,7 @@ mod tests {
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
+            shadow: None,
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -5827,6 +6191,7 @@ mod tests {
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
+            shadow: None,
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -5905,6 +6270,7 @@ mod tests {
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
+            shadow: None,
         };
         let render_with = |underline: TextDecoration| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -6030,6 +6396,7 @@ mod tests {
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
+            shadow: None,
         };
         let no_underline = run_with(TextDecoration::None);
         let underlined = run_with(TextDecoration::Single);
@@ -6143,6 +6510,7 @@ mod tests {
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
+            shadow: None,
         };
         let render_with = |baseline_shift_pct1000: i32| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -6240,6 +6608,7 @@ mod tests {
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
+            shadow: None,
         };
         let mut superscripted_run = plain_run.clone();
         superscripted_run.baseline_shift_pct1000 = 50_000; // +50%, a large, unmissable shift

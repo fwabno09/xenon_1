@@ -318,8 +318,6 @@ fn wrap_single_run_paragraph_for_test(
     strike: xenon_raster::backend::TextDecoration,
     baseline_shift_pct1000: i32,
     color: xenon_raster::backend::Rgba8,
-    family: xenon_core::fonts::FontFamily,
-    typeface: Option<&str>,
     scene: &xenon_layout::scene::ResolvedScene,
 ) -> Option<Vec<(ObjectId, GlyphRunPaint)>> {
     use xenon_layout::shape::Shaper;
@@ -328,7 +326,7 @@ fn wrap_single_run_paragraph_for_test(
     if unwrapped_width_emu <= shape_width_emu {
         return None;
     }
-    let font_bytes = run_font_bytes_for_test(typeface, family, bold, italic);
+    let font_bytes = xenon_core::fonts::carlito_face(bold, italic);
     let (upem, _glyph_count) = xenon_raster::glyph::font_summary(font_bytes)?;
     let segmentation = xenon_layout::segment::segment_text(text, None);
     let tokens = xenon_layout::fill::measure_segmentation(text, &segmentation, |s| {
@@ -391,53 +389,10 @@ struct MultiRunTestInput {
     strike: xenon_raster::backend::TextDecoration,
     baseline_shift_pct1000: i32,
     color: xenon_raster::backend::Rgba8,
-    /// This run's own resolved bundled-family axis
-    /// ([`xenon_core::text::ResolvedRunStyle::family`]) -- orthogonal to
-    /// `bold`/`italic`'s own *weight* axis (see that field's own doc
-    /// comment): picks *which* of Carlito/Tinos/Cousine/Caladea, not
-    /// which of that one family's four weight files. Reading `bold`/
-    /// `italic` alone and always selecting via [`xenon_core::fonts::
-    /// carlito_face`] -- this struct's own original shape, before this
-    /// field existed -- silently repaints any run whose resolved family
-    /// isn't Carlito (a real `a:latin typeface` naming e.g. "Times New
-    /// Roman"/"Courier New"/"Cambria", or a theme font-scheme slot
-    /// resolving to one) in the wrong typeface entirely: real, visibly
-    /// wrong glyph outlines, not a subtle metric drift.
-    family: xenon_core::fonts::FontFamily,
-    /// This run's own resolved typeface **name** before bundled-family
-    /// substitution ([`xenon_core::text::ResolvedRunStyle::typeface`]) --
-    /// kept alongside `family` for the same reason that field's own doc
-    /// comment gives: the opt-in host-font tier
-    /// ([`xenon_core::fonts::host_face`]) needs the exact unsubstituted
-    /// name, which `family` alone cannot reconstruct.
-    typeface: Option<String>,
     /// `ResolvedTextRun::glyphs_emu` (always `CARLITO_REGULAR`-shaped) --
     /// kept so the `None` (no wrap) fallback can reuse it exactly the way
     /// `text_run_to_glyph_run` itself does for a non-bold/italic run.
     glyphs_emu: Vec<xenon_layout::shape::ShapedGlyphEmu>,
-}
-
-/// Mirrors `xenon_core::render::run_font_bytes` (private to that crate)
-/// exactly -- the run's own real font bytes: the real installed face
-/// naming exactly this run's own resolved typeface when the **opt-in**
-/// host tier is active ([`xenon_core::fonts::host_face`]), else this
-/// engine's bundled metric-compatible substitute ([`xenon_core::fonts::
-/// resolve_face`]), which is also always the answer in an ordinary test
-/// run, since `host_face` returns `None` unless `XENON_HOST_FONTS` is
-/// set. Every `carlito_face(bold, italic)` call this file's own `_for_
-/// test` helpers made before this function existed was silently assuming
-/// `family == FontFamily::Carlito` always -- true often enough not to be
-/// caught immediately, false for any run whose own `a:latin`/theme-font-
-/// scheme-slot resolves to a different bundled family.
-fn run_font_bytes_for_test(
-    typeface: Option<&str>,
-    family: xenon_core::fonts::FontFamily,
-    bold: bool,
-    italic: bool,
-) -> &'static [u8] {
-    typeface
-        .and_then(|name| xenon_core::fonts::host_face(name, bold, italic))
-        .unwrap_or_else(|| xenon_core::fonts::resolve_face(family, bold, italic))
 }
 
 /// Mirrors `xenon_core::render::wrap_multi_run_paragraph` (private to that
@@ -460,8 +415,7 @@ fn wrap_multi_run_paragraph_for_test(
 
     let mut font_bytes_upem = Vec::with_capacity(runs.len());
     for r in runs {
-        let font_bytes =
-            run_font_bytes_for_test(r.typeface.as_deref(), r.family, r.bold, r.italic);
+        let font_bytes = xenon_core::fonts::carlito_face(r.bold, r.italic);
         let (upem, _glyph_count) = xenon_raster::glyph::font_summary(font_bytes)?;
         font_bytes_upem.push((font_bytes, upem));
     }
@@ -577,217 +531,6 @@ fn wrap_multi_run_paragraph_for_test(
         out.push(entries);
     }
     Some(out)
-}
-
-/// Mirrors `xenon_core::render::table_cell_paint_additions` (private to
-/// that crate) exactly -- same "re-derive a private production algorithm
-/// by hand because there is no public seam for it" posture every other
-/// `_for_test` helper above already established. Only called by tests
-/// whose fixture's slide carries a real `a:tbl`/SmartArt diagram alongside
-/// whatever text/style feature the test itself targets: `resolve_slide_
-/// scene_with_theme` (what every real-file test in this file calls)
-/// resolves `SlideSceneWithFills::tables`/`diagrams` as raw data, but the
-/// *synthetic per-cell/per-dsp-shape paint parameters* (brand-new
-/// `ResolvedShape`s + parallel fill/stroke/kind/glyph-run entries) are
-/// only ever produced by this function and its sibling
-/// [`diagram_paint_additions_for_test`], both otherwise reachable only
-/// through the private `resolve_slide_render_inputs` -- so a manual
-/// reconstruction that never called this would silently omit real,
-/// legitimately-painted content whenever a fixture happens to carry a
-/// table, diverging from `render_slide_png_with_theme`'s own real bytes
-/// for a reason having nothing to do with what the test actually targets.
-fn table_cell_paint_additions_for_test(
-    tables: &[(ObjectId, xenon_core::table::RawTable)],
-    scene: &xenon_layout::scene::ResolvedScene,
-) -> (
-    Vec<xenon_layout::scene::ResolvedShape>,
-    Vec<(ObjectId, xenon_raster::backend::Rgba8)>,
-    Vec<(ObjectId, GlyphRunPaint)>,
-) {
-    let mut shapes = Vec::new();
-    let mut strokes = Vec::new();
-    let mut glyph_runs = Vec::new();
-
-    for (frame_id, table) in tables {
-        let Some(frame_shape) = scene.shapes.iter().find(|s| s.id == *frame_id) else {
-            continue;
-        };
-        let (origin_x, origin_y, _, _) = frame_shape.device_aabb();
-
-        let mut col_x = Vec::with_capacity(table.col_widths_emu.len() + 1);
-        col_x.push(origin_x);
-        for w in &table.col_widths_emu {
-            let prev = *col_x.last().unwrap_or(&origin_x);
-            col_x.push(prev.saturating_add(*w));
-        }
-
-        let mut row_y = Vec::with_capacity(table.rows.len() + 1);
-        row_y.push(origin_y);
-        for row in &table.rows {
-            let prev = *row_y.last().unwrap_or(&origin_y);
-            row_y.push(prev.saturating_add(row.height_emu));
-        }
-
-        for (row_idx, row) in table.rows.iter().enumerate() {
-            let col_count = table.col_widths_emu.len().min(row.cells.len());
-            for (col_idx, cell) in row.cells.iter().take(col_count).enumerate() {
-                let x0 = col_x[col_idx];
-                let x1 = col_x[col_idx + 1];
-                let y0 = row_y[row_idx];
-                let y1 = row_y[row_idx + 1];
-                let cell_id = frame_id.child_key(&format!(":tr{row_idx}:tc{col_idx}"));
-
-                shapes.push(xenon_layout::scene::ResolvedShape {
-                    id: cell_id,
-                    transform: xenon_layout::affine::Affine2Fx::IDENTITY,
-                    local_off: (x0, y0),
-                    local_ext: (x1 - x0, y1 - y0),
-                    rot_60kdeg: 0,
-                    flip_h: false,
-                    flip_v: false,
-                });
-                strokes.push((cell_id, xenon_raster::backend::Rgba8::BLACK));
-
-                for (para_idx, paragraph) in cell.paragraphs.iter().enumerate() {
-                    let line_index = u32::try_from(para_idx).unwrap_or(u32::MAX);
-                    for run in paragraph {
-                        let sz_centipt =
-                            run.sz_centipt.unwrap_or(xenon_core::text::DEFAULT_SZ_CENTIPT);
-                        let glyphs = reshape_glyphs_for_test(
-                            &run.text,
-                            sz_centipt,
-                            xenon_core::fonts::CARLITO_REGULAR,
-                        )
-                        .unwrap_or_default();
-                        let line_top_offset_emu = xenon_core::text::shape_line_top_offset_emu(
-                            xenon_core::text::TextInsets::default(),
-                            sz_centipt,
-                            Some(xenon_core::fonts::CARLITO_REGULAR),
-                        );
-                        glyph_runs.push((
-                            cell_id,
-                            GlyphRunPaint {
-                                line_index,
-                                sz_centipt,
-                                color: xenon_raster::backend::Rgba8::BLACK,
-                                bold: false,
-                                italic: false,
-                                font_bytes: None,
-                                underline: xenon_raster::backend::TextDecoration::None,
-                                strike: xenon_raster::backend::TextDecoration::None,
-                                baseline_shift_pct1000: 0,
-                                line_start_offset_emu: xenon_core::text::DEFAULT_INSET_L_EMU,
-                                line_top_offset_emu,
-                                glyphs,
-                            },
-                        ));
-                    }
-                }
-            }
-        }
-    }
-
-    (shapes, strokes, glyph_runs)
-}
-
-/// Mirrors `xenon_core::render::diagram_paint_additions` (private to that
-/// crate) exactly -- [`table_cell_paint_additions_for_test`]'s own doc
-/// comment has the full "why this needs to exist at all" account; this is
-/// its SmartArt-diagram sibling, applied to a diagram's own pre-laid-out
-/// `dsp:sp` shapes instead of a table's derived cell grid.
-fn diagram_paint_additions_for_test(
-    diagrams: &[(ObjectId, Vec<xenon_core::diagram::ResolvedDiagramShape>)],
-    scene: &xenon_layout::scene::ResolvedScene,
-) -> (
-    Vec<xenon_layout::scene::ResolvedShape>,
-    Vec<(ObjectId, xenon_raster::backend::Rgba8)>,
-    Vec<(ObjectId, xenon_raster::backend::Rgba8)>,
-    Vec<(ObjectId, xenon_raster::scene::PathKind)>,
-    Vec<(ObjectId, GlyphRunPaint)>,
-) {
-    let mut shapes = Vec::new();
-    let mut fills = Vec::new();
-    let mut strokes = Vec::new();
-    let mut kinds = Vec::new();
-    let mut glyph_runs = Vec::new();
-
-    let to_rgba8 = |c: xenon_layout::color::ResolvedColor| xenon_raster::backend::Rgba8 {
-        r: c.r,
-        g: c.g,
-        b: c.b,
-        a: c.a,
-    };
-
-    for (frame_id, dsp_shapes) in diagrams {
-        let Some(frame_shape) = scene.shapes.iter().find(|s| s.id == *frame_id) else {
-            continue;
-        };
-        let (origin_x, origin_y, _, _) = frame_shape.device_aabb();
-
-        for (i, dsp) in dsp_shapes.iter().enumerate() {
-            let id = frame_id.child_key(&format!(":dsp{i}"));
-            shapes.push(xenon_layout::scene::ResolvedShape {
-                id,
-                transform: xenon_layout::affine::Affine2Fx::IDENTITY,
-                local_off: (
-                    origin_x.saturating_add(dsp.off_emu.0),
-                    origin_y.saturating_add(dsp.off_emu.1),
-                ),
-                local_ext: dsp.ext_emu,
-                rot_60kdeg: 0,
-                flip_h: false,
-                flip_v: false,
-            });
-            if let Some(fill) = dsp.fill {
-                fills.push((id, to_rgba8(fill)));
-            }
-            if let Some(line) = dsp.line {
-                strokes.push((id, to_rgba8(line)));
-            }
-            if dsp.kind != xenon_raster::scene::PathKind::Rect {
-                kinds.push((id, dsp.kind));
-            }
-
-            let text_color = dsp.text_color.map_or(xenon_raster::backend::Rgba8::BLACK, to_rgba8);
-            for (para_idx, paragraph) in dsp.paragraphs.iter().enumerate() {
-                let line_index = u32::try_from(para_idx).unwrap_or(u32::MAX);
-                for run in paragraph {
-                    let sz_centipt =
-                        run.sz_centipt.unwrap_or(xenon_core::text::DEFAULT_SZ_CENTIPT);
-                    let glyphs = reshape_glyphs_for_test(
-                        &run.text,
-                        sz_centipt,
-                        xenon_core::fonts::CARLITO_REGULAR,
-                    )
-                    .unwrap_or_default();
-                    let line_top_offset_emu = xenon_core::text::shape_line_top_offset_emu(
-                        xenon_core::text::TextInsets::default(),
-                        sz_centipt,
-                        Some(xenon_core::fonts::CARLITO_REGULAR),
-                    );
-                    glyph_runs.push((
-                        id,
-                        GlyphRunPaint {
-                            line_index,
-                            sz_centipt,
-                            color: text_color,
-                            bold: false,
-                            italic: false,
-                            font_bytes: None,
-                            underline: xenon_raster::backend::TextDecoration::None,
-                            strike: xenon_raster::backend::TextDecoration::None,
-                            baseline_shift_pct1000: 0,
-                            line_start_offset_emu: xenon_core::text::DEFAULT_INSET_L_EMU,
-                            line_top_offset_emu,
-                            glyphs,
-                        },
-                    ));
-                }
-            }
-        }
-    }
-
-    (shapes, fills, strokes, kinds, glyph_runs)
 }
 
 // ---------------------------------------------------------------------
@@ -2024,8 +1767,7 @@ fn real_world_scheme_color_with_lummod_lumoff_alpha_chain_resolves_and_paints() 
     {
         assert!(
             (i16::from(got) - i16::from(want)).abs() <= 4,
-            "channel {ch}: got {got}, expected ~{want} (+-4 AA/compositing tolerance; \
-             resolved background-gradient pixel at this point was {bg_pixel:?})"
+            "channel {ch}: got {got}, expected ~{want} (+-4 AA/compositing tolerance)"
         );
     }
 }
@@ -2059,24 +1801,10 @@ fn real_world_ellipse_renders_as_a_true_ellipse_not_a_bounding_box() {
         .expect("slide3 exists");
 
     let with_fills = resolve_slide_scene_with_theme(&bytes, slide3).expect("resolves");
-    // Counts ellipse-kind shapes specifically, not `kinds.len()` as a
-    // whole: `kinds` holds every shape whose resolved `PathKind` differs
-    // from the default `Rect` (`SlideSceneWithFills::kinds`'s own doc
-    // comment), which today also includes non-ellipse presets like
-    // `rightArrow` (`crate::shape_kind`'s own preset table keeps growing).
-    // This slide's "Right Arrow 3" legitimately resolves to
-    // `PathKind::RightArrow` -- a real, correct classification, not a bug
-    // -- so a whole-`kinds` count would be a moving target as more presets
-    // gain real classification; scoping to `Ellipse` keeps this test
-    // pinned to what it actually documents.
-    let ellipse_count = with_fills
-        .kinds
-        .iter()
-        .filter(|(_, k)| *k == xenon_raster::scene::PathKind::Ellipse)
-        .count();
     assert_eq!(
-        ellipse_count, 1,
-        "exactly one ellipse-kind shape on this slide"
+        with_fills.kinds.len(),
+        1,
+        "exactly one ellipse-prstGeom shape on this slide"
     );
 
     let png_bytes = render_slide_png_with_theme(&bytes, slide3, SCALE_FX_ONE).expect("renders");
@@ -2540,14 +2268,11 @@ fn real_world_style_ref_only_lnref_resolves_through_the_phclr_slot_and_transform
          same xenon_layout::color function this crate's fill category uses"
     );
 
-    assert!(
-        with_fills.fills.iter().any(|(id, _)| *id == stroke_id),
-        "the same shape also resolves a fillRef-based fill (its own value \
-         pinned by the sibling real_world_style_ref_only_fillref_resolves_\
-         through_the_phclr_slot_with_no_ops test) -- no longer needed here \
-         for the blend math below, since the snapped hairline stroke paints \
-         its own pure color, not a fill/stroke blend"
-    );
+    let (_, fill) = *with_fills
+        .fills
+        .iter()
+        .find(|(id, _)| *id == stroke_id)
+        .expect("the same shape also resolves a fillRef-based fill");
 
     let shape = with_fills
         .scene
@@ -2557,14 +2282,7 @@ fn real_world_style_ref_only_lnref_resolves_through_the_phclr_slot_and_transform
         .expect("the stroked shape is also geometry-resolved");
     let (min_x, min_y, max_x, _) = shape.device_aabb();
     let top_row = xenon_layout::math::emu_to_px(min_y) as u32;
-    // Off-center, not `(min_x + max_x) / 2`: this fixture's own shape has
-    // a horizontally-centered (`algn="ctr"`) text run sitting close enough
-    // to the shape's top edge that its own antialiased glyph tip
-    // contaminates the exact geometric midpoint column -- confirmed by a
-    // full-row scan (every column, only the two miter-joined corners and
-    // the exact midpoint column deviate from the pure stroke color).
-    // Quarter-width stays clear of the text and inside the stroke.
-    let mid_col = xenon_layout::math::emu_to_px(min_x + (max_x - min_x) / 4) as u32;
+    let mid_col = xenon_layout::math::emu_to_px((min_x + max_x) / 2) as u32;
 
     let png_bytes = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
     let (w, h, pixels) = decode_png(&png_bytes);
@@ -2575,22 +2293,18 @@ fn real_world_style_ref_only_lnref_resolves_through_the_phclr_slot_and_transform
     let idx = ((top_row * w + mid_col) * 4) as usize;
     let got = &pixels[idx..idx + 4];
 
-    // This was a 50/50 fill/stroke AA blend before `xenon-raster`'s own
-    // `5723e1a` ("pixel-snap hairline strokes to fix boundary-AA
-    // dilution") -- see `placeholder_with_no_own_line_color_inherits_its_
-    // layout_placeholders_line_color`'s own identical comment for the
-    // full account: `snap_hairline_axis`/`snap_hairline_quad` now snap a
-    // ~1px stroke's geometry so a boundary-aligned edge paints one crisp,
-    // fully opaque row of the stroke's own pure color, not a diluted
-    // blend with the fill underneath. This test (and its lnStyleLst
-    // sibling below) were two more instances of the same now-stale
-    // expectation that fix left behind, never updated alongside it.
-    let expected: [u8; 3] = [stroke.r, stroke.g, stroke.b];
+    // Same 50/50 top-edge hairline-stroke-over-fill reasoning as the
+    // direct-a:ln test above.
+    let expected: [u8; 3] = [
+        ((u16::from(fill.r) + u16::from(stroke.r)) / 2) as u8,
+        ((u16::from(fill.g) + u16::from(stroke.g)) / 2) as u8,
+        ((u16::from(fill.b) + u16::from(stroke.b)) / 2) as u8,
+    ];
     for (ch, (&g, &e)) in got[..3].iter().zip(expected.iter()).enumerate() {
         assert!(
             (i16::from(g) - i16::from(e)).abs() <= 4,
-            "channel {ch}: got {g}, expected ~{e} (snapped hairline stroke's own \
-             pure, unblended color, +-4 AA tolerance) -- pixels: {got:?}"
+            "channel {ch}: got {g}, expected ~{e} (fill/resolved-stroke \
+             50/50 AA blend, +-4 tolerance) -- pixels: {got:?}"
         );
     }
 }
@@ -2790,23 +2504,20 @@ fn real_world_lnstylelst_entrys_own_ops_compose_with_the_lnrefs_substituted_colo
     let idx = ((top_row * w + mid_col) * 4) as usize;
     let got = &pixels[idx..idx + 4];
 
-    // This was a 50/50 fill/stroke AA blend before `xenon-raster`'s own
-    // `5723e1a` ("pixel-snap hairline strokes to fix boundary-AA
-    // dilution") -- see `placeholder_with_no_own_line_color_inherits_its_
-    // layout_placeholders_line_color`'s own identical comment for the
-    // full account: this shape's own stroke width (9525 EMU) resolves to
-    // exactly one device pixel, and `snap_hairline_axis`/
-    // `snap_hairline_quad` now snap that boundary-aligned edge to paint
-    // one crisp, fully opaque row of the composed stroke's own pure
-    // color, not a diluted blend with the fill underneath (confirmed by a
-    // full-row scan: every sampled column across the shape's own width
-    // matches the pure stroke color exactly, zero deviation).
-    let expected: [u8; 3] = [stroke.r, stroke.g, stroke.b];
+    // Same 50/50 top-edge hairline-stroke-over-fill reasoning as this
+    // file's other real-world stroke tests: the shape's top edge sits on
+    // an integer device-pixel boundary, so the hairline stroke blends
+    // ~50/50 with the fill immediately below it.
+    let expected: [u8; 3] = [
+        ((u16::from(fill.r) + u16::from(stroke.r)) / 2) as u8,
+        ((u16::from(fill.g) + u16::from(stroke.g)) / 2) as u8,
+        ((u16::from(fill.b) + u16::from(stroke.b)) / 2) as u8,
+    ];
     for (ch, (&g, &e)) in got[..3].iter().zip(expected.iter()).enumerate() {
         assert!(
             (i16::from(g) - i16::from(e)).abs() <= 4,
-            "channel {ch}: got {g}, expected ~{e} (snapped hairline stroke's own \
-             pure, unblended composed color, +-4 AA tolerance) -- pixels: {got:?}"
+            "channel {ch}: got {g}, expected ~{e} (fill/composed-stroke \
+             50/50 AA blend, +-4 tolerance) -- pixels: {got:?}"
         );
     }
 }
@@ -4308,20 +4019,9 @@ fn real_world_scene3d_camera_revolution_substitutes_for_xfrm_rot_on_both_fixture
 /// it never even entered `ShapeTree::shapes`. This is the slide's *only*
 /// shape, so it also proves the honest half of the claim: a `GraphicFrame`
 /// has no `p:spPr` at all (see [`xenon_model::tree::ShapeNode::
-/// GraphicFrame`]'s own doc comment), so nothing paints for it at the
-/// *shape* level -- no fabricated fill/stroke/outline on the frame's own
-/// id, confirmed below.
-///
-/// **The canvas itself is no longer expected to be blank** (a real,
-/// separate feature landed after this test was first written): this
-/// fixture's graphicFrame wraps a real `a:tbl`
-/// (`crate::table`/`table_cell_paint_additions`, wired into
-/// [`render_slide_png_with_theme`] only, via [`resolve_slide_render_inputs`]),
-/// which synthesizes real per-cell shapes/hairline borders/text -- so the
-/// table's own grid and cell text now legitimately paint, confined to the
-/// frame's own resolved bounding box. What still must never happen is a
-/// fabricated fill/stroke/outline on the *frame's own id* (asserted above)
-/// or any paint outside the table's own resolved bounds.
+/// GraphicFrame`]'s own doc comment), so nothing paints for it -- the
+/// canvas must resolve real geometry yet stay blank, not gain a
+/// fabricated outline just because the shape is now "supported".
 #[test]
 fn real_world_graphicframe_resolves_geometry_with_no_fabricated_pixels() {
     let Some(bytes) = test_examples_google_slides_or_skip("gslides_004_table_heavy_3sl.pptx")
@@ -4358,49 +4058,16 @@ fn real_world_graphicframe_resolves_geometry_with_no_fabricated_pixels() {
     );
 
     // Render for real through the actual CLI entry point: geometry
-    // resolves (proven above), and this fixture's graphicFrame wraps a
-    // real table, so the canvas now legitimately paints -- but only
-    // *inside* the table's own resolved bounds (device px, same
-    // `emu_to_px_scaled` conversion every other real-file test in this
-    // file uses), never outside it (which would mean a fabricated
-    // fill/stroke/outline on the frame's own id, or content leaking past
-    // its own geometry).
-    let (emu_min_x, emu_min_y, emu_max_x, emu_max_y) = resolved.device_aabb();
-    let px = |emu: i64| -> i64 { xenon_layout::math::emu_to_px_scaled(emu, SCALE_FX_ONE) };
-    let (min_x, min_y, max_x, max_y) = (px(emu_min_x), px(emu_min_y), px(emu_max_x), px(emu_max_y));
-
+    // resolves (proven above), but since this slide's only shape paints
+    // nothing, the canvas must stay genuinely blank.
     let png_bytes = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
     let (w, h, pixels) = decode_png(&png_bytes);
     assert_eq!((w, h), (1280, 720));
     assert!(
-        !all_pixels_white(&pixels),
-        "this slide's only shape is a graphicFrame wrapping a real table -- its grid/\
-         text must now paint something (table rendering, landed after this test was \
-         first written -- see this test's own doc comment)"
+        all_pixels_white(&pixels),
+        "this slide's only shape is a graphicFrame, which paints nothing -- the canvas \
+         must stay blank, not gain a fabricated outline"
     );
-    // +-1px slop on each side: a hairline border running exactly along the
-    // frame's own device-px boundary can antialias a faint half-coverage
-    // pixel just outside it (ordinary AA, not fabricated content) -- the
-    // same "AA tolerance, not a golden pixel pin" posture this file's own
-    // pixel-sampling tests already take (e.g. the +-4/255 channel checks).
-    const AA_SLOP_PX: i64 = 1;
-    for y in 0..h {
-        for x in 0..w {
-            let i = ((y * w + x) * 4) as usize;
-            if pixels[i..i + 4] != [255, 255, 255, 255] {
-                assert!(
-                    i64::from(x) >= min_x - AA_SLOP_PX
-                        && i64::from(x) < max_x + AA_SLOP_PX
-                        && i64::from(y) >= min_y - AA_SLOP_PX
-                        && i64::from(y) < max_y + AA_SLOP_PX,
-                    "non-white pixel at ({x},{y}) falls outside the table's own \
-                     resolved bounds ({min_x},{min_y})-({max_x},{max_y}) (+-{AA_SLOP_PX}px AA \
-                     slop) -- a fabricated fill/stroke/outline on the graphicFrame itself, or \
-                     content leaking past its own geometry"
-                );
-            }
-        }
-    }
 }
 
 /// Same fixture and same "this slide's only shape is a graphicFrame, so
@@ -5068,31 +4735,10 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
     let rectangle_id = ObjectId::derive_shape(slide1, 4); // "Rectangle 3", the bold one
 
     let mut resolved = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
-    // Mirrors `resolve_slide_render_inputs`'s own retain filter exactly,
-    // not just `!unpaintable.contains` -- that function preserves three
-    // deliberate exceptions (`ole_objects`, `tables`, `diagrams`: each a
-    // subset of `unpaintable` whose own geometry must stay in `scene` to
-    // anchor the raster backend's dedicated OLE-placeholder painting, or
-    // this file's own `table_cell_paint_additions_for_test`/`diagram_
-    // paint_additions_for_test` synthetic-shape anchoring, respectively).
-    // A plain `!unpaintable.contains` here would silently strip any such
-    // frame's geometry before either mechanism ever runs -- on a fixture
-    // whose *layout* (not just its own slide) carries one (real-file
-    // case: an OLE `p:graphicFrame` inherited from the slide layout,
-    // `showMasterSp="0"` only suppresses *master* shapes, not layout
-    // ones), that fabricates a real, silent divergence from `render_
-    // slide_png_with_theme`'s own real bytes for a reason having nothing
-    // to do with what the test actually targets.
-    let unpaintable = resolved.unpaintable.clone();
-    let ole_objects = resolved.ole_objects.clone();
-    let tables = resolved.tables.clone();
-    let diagrams = resolved.diagrams.clone();
-    resolved.scene.shapes.retain(|s| {
-        !unpaintable.contains(&s.id)
-            || ole_objects.contains(&s.id)
-            || tables.iter().any(|(id, _)| *id == s.id)
-            || diagrams.iter().any(|(id, _)| *id == s.id)
-    });
+    resolved
+        .scene
+        .shapes
+        .retain(|s| !resolved.unpaintable.contains(&s.id));
     assert!(
         resolved
             .run_styles
@@ -5103,7 +4749,7 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
          wrong reason"
     );
 
-    let mut fills: Vec<(ObjectId, xenon_raster::backend::Rgba8)> = resolved
+    let fills: Vec<(ObjectId, xenon_raster::backend::Rgba8)> = resolved
         .fills
         .iter()
         .map(|&(id, c)| {
@@ -5118,7 +4764,7 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
             )
         })
         .collect();
-    let mut strokes: Vec<(ObjectId, xenon_raster::backend::Rgba8)> = resolved
+    let strokes: Vec<(ObjectId, xenon_raster::backend::Rgba8)> = resolved
         .strokes
         .iter()
         .map(|&(id, c)| {
@@ -5139,76 +4785,6 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
         b: resolved.background.b,
         a: resolved.background.a,
     };
-    // Mirrors `resolve_slide_render_inputs`'s own `ResolvedOuterShadow` ->
-    // `ShadowPaint` / `ResolvedSoftEdge` -> `SoftEdgePaint` conversion
-    // exactly (that function is private, so this test file's own manual
-    // join re-derives it by hand, same posture as every other field it
-    // reconstructs) -- `resolved.shadows`/`resolved.soft_edges` are
-    // core-level types, not the raster backend's own paint-ready structs,
-    // so a bare `&resolved.shadows` would not type-check against the real
-    // production entry point's own call below.
-    let shadows: Vec<(ObjectId, xenon_raster::backend::ShadowPaint)> = resolved
-        .shadows
-        .iter()
-        .map(|&(id, sh)| {
-            (
-                id,
-                xenon_raster::backend::ShadowPaint {
-                    color: xenon_raster::backend::Rgba8 {
-                        r: sh.color.r,
-                        g: sh.color.g,
-                        b: sh.color.b,
-                        a: sh.color.a,
-                    },
-                    dx_emu: sh.dx_emu,
-                    dy_emu: sh.dy_emu,
-                    blur_emu: sh.blur_emu,
-                },
-            )
-        })
-        .collect();
-    let soft_edges: Vec<(ObjectId, xenon_raster::backend::SoftEdgePaint)> = resolved
-        .soft_edges
-        .iter()
-        .map(|&(id, se)| {
-            (
-                id,
-                xenon_raster::backend::SoftEdgePaint {
-                    rad_emu: se.rad_emu,
-                },
-            )
-        })
-        .collect();
-    // Table cells + SmartArt dsp fallbacks: brand-new synthetic shapes/
-    // fills/strokes/kinds/glyph runs, the exact same append (never
-    // replacing anything already resolved above) `resolve_slide_render_
-    // inputs` performs -- see `table_cell_paint_additions_for_test`'s own
-    // doc comment for why a fixture with either, even one wholly
-    // unrelated to what this test targets, would otherwise make this
-    // test's own manual reconstruction diverge from the real production
-    // bytes for a reason having nothing to do with bold/italic/underline.
-    fills.extend(resolved.table_cell_fills.iter().map(|&(id, c)| {
-        (
-            id,
-            xenon_raster::backend::Rgba8 {
-                r: c.r,
-                g: c.g,
-                b: c.b,
-                a: c.a,
-            },
-        )
-    }));
-    let mut kinds: Vec<(ObjectId, xenon_raster::scene::PathKind)> = resolved.kinds.clone();
-    let (table_shapes, table_strokes, table_glyph_runs) =
-        table_cell_paint_additions_for_test(&resolved.tables, &resolved.scene);
-    resolved.scene.shapes.extend(table_shapes);
-    strokes.extend(table_strokes);
-    let (dsp_shapes, dsp_fills, dsp_strokes, dsp_kinds, dsp_glyph_runs) =
-        diagram_paint_additions_for_test(&resolved.diagrams, &resolved.scene);
-    resolved.scene.shapes.extend(dsp_shapes);
-    fills.extend(dsp_fills);
-    strokes.extend(dsp_strokes);
-    kinds.extend(dsp_kinds);
 
     // The exact same `(shape_id, paragraph_index)` grouping + per-group
     // wrap decision `xenon_core::render::build_glyph_runs` performs
@@ -5232,29 +4808,24 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
                 && s.paragraph_index == run.paragraph_index
                 && s.run_index == run.run_index
         });
-        let (mut bold, italic, underline, strike, baseline_shift_pct1000, family, typeface) =
-            style.map_or(
+        let (mut bold, italic, underline, strike, baseline_shift_pct1000) = style.map_or(
+            (
+                false,
+                false,
+                xenon_raster::backend::TextDecoration::None,
+                xenon_raster::backend::TextDecoration::None,
+                0,
+            ),
+            |s| {
                 (
-                    false,
-                    false,
-                    xenon_raster::backend::TextDecoration::None,
-                    xenon_raster::backend::TextDecoration::None,
-                    0,
-                    xenon_core::fonts::FontFamily::Carlito,
-                    None,
-                ),
-                |s| {
-                    (
-                        s.bold,
-                        s.italic,
-                        s.underline,
-                        s.strike,
-                        s.baseline_shift_pct1000,
-                        s.family,
-                        s.typeface.clone(),
-                    )
-                },
-            );
+                    s.bold,
+                    s.italic,
+                    s.underline,
+                    s.strike,
+                    s.baseline_shift_pct1000,
+                )
+            },
+        );
         if run.shape_id == rectangle_id {
             if let Some(forced) = bold_override {
                 bold = forced;
@@ -5268,8 +4839,6 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
             underline,
             strike,
             baseline_shift_pct1000,
-            family,
-            typeface,
             color: xenon_raster::backend::Rgba8 {
                 r: run.color.r,
                 g: run.color.g,
@@ -5285,28 +4854,12 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
     // re-shapes bold/italic runs against it instead of leaving `font_bytes`
     // `None` and `glyphs` shaped against `CARLITO_REGULAR` unconditionally.
     let unwrapped_paint_for = |input: &MultiRunTestInput| -> GlyphRunPaint {
-        let selected_font_bytes =
-            run_font_bytes_for_test(input.typeface.as_deref(), input.family, input.bold, input.italic);
-        // Mirrors `text_run_to_glyph_run`'s own `selected_is_the_shaping_
-        // font` check exactly (production doc comment: "a bold/italic
-        // weight file, a different bundled family, or a real host face --
-        // in one condition") -- `input.bold || input.italic` alone (this
-        // closure's own original condition) is wrong the moment `family`
-        // exists at all: a non-bold, non-italic run whose family isn't
-        // Carlito still needs re-shaping, since `input.glyphs_emu` is
-        // always Carlito-shaped (`ResolvedTextRun::glyphs_emu`'s own
-        // invariant) and a different family's glyph ids/advances are not
-        // meaningful against it -- reusing them paints garbled glyphs,
-        // not merely a metric drift.
-        let selected_is_the_shaping_font = std::ptr::eq(
-            selected_font_bytes.as_ptr(),
-            xenon_core::fonts::CARLITO_REGULAR.as_ptr(),
-        );
-        let glyphs_emu = if selected_is_the_shaping_font {
-            input.glyphs_emu.clone()
-        } else {
+        let selected_font_bytes = xenon_core::fonts::carlito_face(input.bold, input.italic);
+        let glyphs_emu = if input.bold || input.italic {
             reshape_glyphs_for_test(&input.text, input.sz_centipt, selected_font_bytes)
                 .unwrap_or_else(|| input.glyphs_emu.clone())
+        } else {
+            input.glyphs_emu.clone()
         };
         GlyphRunPaint {
             line_index: 0, // every call site below overwrites this
@@ -5426,8 +4979,6 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
                     input.strike,
                     input.baseline_shift_pct1000,
                     input.color,
-                    input.family,
-                    input.typeface.as_deref(),
                     &resolved.scene,
                 );
                 match wrapped {
@@ -5497,20 +5048,17 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
     };
 
     let render_with = |bold_override: Option<bool>| -> Vec<u8> {
-        let mut all_glyph_runs = glyph_runs_with(bold_override);
-        all_glyph_runs.extend(table_glyph_runs.iter().cloned());
-        all_glyph_runs.extend(dsp_glyph_runs.iter().cloned());
         xenon_raster::render::render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows(
             &resolved.scene,
             &fills,
-            &kinds,
+            &resolved.kinds,
             &strokes,
             &resolved.widths,
             &resolved.styles,
             SCALE_FX_ONE,
             background,
             &resolved.gradients,
-            &all_glyph_runs,
+            &glyph_runs_with(bold_override),
             xenon_core::fonts::CARLITO_REGULAR,
             &resolved.images,
             &resolved.ole_objects,
@@ -5518,10 +5066,10 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
             resolved.background_tile.as_ref(),
             Some(&resolved.background_fill_rect),
             resolved.background_duotone.as_ref(),
-            &resolved.line_ends,
-            &shadows,
-            &soft_edges,
-            &resolved.path_gradients,
+            &[],
+            &[],
+            &[],
+            &[],
             resolved.background_gradient.as_ref(),
         )
         .expect("renders")
@@ -5640,31 +5188,10 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
     let subtitle_id = ObjectId::derive_shape(slide1, 2051); // "Rectangle 3", the italic subtitle
 
     let mut resolved = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
-    // Mirrors `resolve_slide_render_inputs`'s own retain filter exactly,
-    // not just `!unpaintable.contains` -- that function preserves three
-    // deliberate exceptions (`ole_objects`, `tables`, `diagrams`: each a
-    // subset of `unpaintable` whose own geometry must stay in `scene` to
-    // anchor the raster backend's dedicated OLE-placeholder painting, or
-    // this file's own `table_cell_paint_additions_for_test`/`diagram_
-    // paint_additions_for_test` synthetic-shape anchoring, respectively).
-    // A plain `!unpaintable.contains` here would silently strip any such
-    // frame's geometry before either mechanism ever runs -- on a fixture
-    // whose *layout* (not just its own slide) carries one (real-file
-    // case: an OLE `p:graphicFrame` inherited from the slide layout,
-    // `showMasterSp="0"` only suppresses *master* shapes, not layout
-    // ones), that fabricates a real, silent divergence from `render_
-    // slide_png_with_theme`'s own real bytes for a reason having nothing
-    // to do with what the test actually targets.
-    let unpaintable = resolved.unpaintable.clone();
-    let ole_objects = resolved.ole_objects.clone();
-    let tables = resolved.tables.clone();
-    let diagrams = resolved.diagrams.clone();
-    resolved.scene.shapes.retain(|s| {
-        !unpaintable.contains(&s.id)
-            || ole_objects.contains(&s.id)
-            || tables.iter().any(|(id, _)| *id == s.id)
-            || diagrams.iter().any(|(id, _)| *id == s.id)
-    });
+    resolved
+        .scene
+        .shapes
+        .retain(|s| !resolved.unpaintable.contains(&s.id));
     let subtitle_styles: Vec<_> = resolved
         .run_styles
         .iter()
@@ -5682,7 +5209,7 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
          pass for the wrong reason: {subtitle_styles:?}"
     );
 
-    let mut fills: Vec<(ObjectId, xenon_raster::backend::Rgba8)> = resolved
+    let fills: Vec<(ObjectId, xenon_raster::backend::Rgba8)> = resolved
         .fills
         .iter()
         .map(|&(id, c)| {
@@ -5697,7 +5224,7 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
             )
         })
         .collect();
-    let mut strokes: Vec<(ObjectId, xenon_raster::backend::Rgba8)> = resolved
+    let strokes: Vec<(ObjectId, xenon_raster::backend::Rgba8)> = resolved
         .strokes
         .iter()
         .map(|&(id, c)| {
@@ -5718,76 +5245,6 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
         b: resolved.background.b,
         a: resolved.background.a,
     };
-    // Mirrors `resolve_slide_render_inputs`'s own `ResolvedOuterShadow` ->
-    // `ShadowPaint` / `ResolvedSoftEdge` -> `SoftEdgePaint` conversion
-    // exactly (that function is private, so this test file's own manual
-    // join re-derives it by hand, same posture as every other field it
-    // reconstructs) -- `resolved.shadows`/`resolved.soft_edges` are
-    // core-level types, not the raster backend's own paint-ready structs,
-    // so a bare `&resolved.shadows` would not type-check against the real
-    // production entry point's own call below.
-    let shadows: Vec<(ObjectId, xenon_raster::backend::ShadowPaint)> = resolved
-        .shadows
-        .iter()
-        .map(|&(id, sh)| {
-            (
-                id,
-                xenon_raster::backend::ShadowPaint {
-                    color: xenon_raster::backend::Rgba8 {
-                        r: sh.color.r,
-                        g: sh.color.g,
-                        b: sh.color.b,
-                        a: sh.color.a,
-                    },
-                    dx_emu: sh.dx_emu,
-                    dy_emu: sh.dy_emu,
-                    blur_emu: sh.blur_emu,
-                },
-            )
-        })
-        .collect();
-    let soft_edges: Vec<(ObjectId, xenon_raster::backend::SoftEdgePaint)> = resolved
-        .soft_edges
-        .iter()
-        .map(|&(id, se)| {
-            (
-                id,
-                xenon_raster::backend::SoftEdgePaint {
-                    rad_emu: se.rad_emu,
-                },
-            )
-        })
-        .collect();
-    // Table cells + SmartArt dsp fallbacks: brand-new synthetic shapes/
-    // fills/strokes/kinds/glyph runs, the exact same append (never
-    // replacing anything already resolved above) `resolve_slide_render_
-    // inputs` performs -- see `table_cell_paint_additions_for_test`'s own
-    // doc comment for why a fixture with either, even one wholly
-    // unrelated to what this test targets, would otherwise make this
-    // test's own manual reconstruction diverge from the real production
-    // bytes for a reason having nothing to do with bold/italic/underline.
-    fills.extend(resolved.table_cell_fills.iter().map(|&(id, c)| {
-        (
-            id,
-            xenon_raster::backend::Rgba8 {
-                r: c.r,
-                g: c.g,
-                b: c.b,
-                a: c.a,
-            },
-        )
-    }));
-    let mut kinds: Vec<(ObjectId, xenon_raster::scene::PathKind)> = resolved.kinds.clone();
-    let (table_shapes, table_strokes, table_glyph_runs) =
-        table_cell_paint_additions_for_test(&resolved.tables, &resolved.scene);
-    resolved.scene.shapes.extend(table_shapes);
-    strokes.extend(table_strokes);
-    let (dsp_shapes, dsp_fills, dsp_strokes, dsp_kinds, dsp_glyph_runs) =
-        diagram_paint_additions_for_test(&resolved.diagrams, &resolved.scene);
-    resolved.scene.shapes.extend(dsp_shapes);
-    fills.extend(dsp_fills);
-    strokes.extend(dsp_strokes);
-    kinds.extend(dsp_kinds);
 
     // Same manual `(shape_id, paragraph_index, run_index)` join as the bold
     // test's own `glyph_runs_with` (`text_run_to_glyph_run` is private to
@@ -5833,86 +5290,42 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
                 next_line_index = 0;
             }
 
-            // Mirrors `xenon_core::render::build_glyph_runs`'s own
-            // `resolved_paragraph_align`/`apply_paragraph_alignment` join
-            // exactly -- same posture as the bold/underline-strike tests'
-            // own identical join (see their shared comment). Missing this
-            // entirely (as this closure originally did) silently
-            // hardcodes every line to `AlignKind::Left`'s zero offset
-            // regardless of what `paragraph_aligns` itself resolved --
-            // invisible on a deck that happens to be left-aligned
-            // already, but a real, silent divergence from `render_slide_
-            // png_with_theme`'s own real bytes on any deck (like this
-            // one) whose placeholder-chain-inherited `a:lstStyle` actually
-            // authors `algn="ctr"`.
-            let align = resolved
-                .paragraph_aligns
-                .iter()
-                .find(|a| a.shape_id == shape_id && a.paragraph_index == paragraph_index)
-                .map_or(xenon_model::tree::AlignKind::Left, |a| a.align);
-            let shape_width_emu = resolved
-                .scene
-                .shapes
-                .iter()
-                .find(|s| s.id == shape_id)
-                .map(|s| s.local_ext.0);
-            let insets = resolved
-                .text_insets
-                .iter()
-                .find(|(id, _)| *id == shape_id)
-                .map_or_else(xenon_core::text::TextInsets::default, |&(_, i)| i);
-
             let style_with_override = |run_index: u32| -> (
                 bool,
                 bool,
                 xenon_raster::backend::TextDecoration,
                 xenon_raster::backend::TextDecoration,
                 i32,
-                xenon_core::fonts::FontFamily,
-                Option<String>,
             ) {
                 let style = resolved.run_styles.iter().find(|s| {
                     s.shape_id == shape_id
                         && s.paragraph_index == paragraph_index
                         && s.run_index == run_index
                 });
-                let (bold, mut italic, underline, strike, baseline_shift_pct1000, family, typeface) =
-                    style.map_or(
+                let (bold, mut italic, underline, strike, baseline_shift_pct1000) = style.map_or(
+                    (
+                        false,
+                        false,
+                        xenon_raster::backend::TextDecoration::None,
+                        xenon_raster::backend::TextDecoration::None,
+                        0,
+                    ),
+                    |s| {
                         (
-                            false,
-                            false,
-                            xenon_raster::backend::TextDecoration::None,
-                            xenon_raster::backend::TextDecoration::None,
-                            0,
-                            xenon_core::fonts::FontFamily::Carlito,
-                            None,
-                        ),
-                        |s| {
-                            (
-                                s.bold,
-                                s.italic,
-                                s.underline,
-                                s.strike,
-                                s.baseline_shift_pct1000,
-                                s.family,
-                                s.typeface.clone(),
-                            )
-                        },
-                    );
+                            s.bold,
+                            s.italic,
+                            s.underline,
+                            s.strike,
+                            s.baseline_shift_pct1000,
+                        )
+                    },
+                );
                 if shape_id == subtitle_id {
                     if let Some(forced) = italic_override {
                         italic = forced;
                     }
                 }
-                (
-                    bold,
-                    italic,
-                    underline,
-                    strike,
-                    baseline_shift_pct1000,
-                    family,
-                    typeface,
-                )
+                (bold, italic, underline, strike, baseline_shift_pct1000)
             };
 
             // Mirrors `xenon_core::render::text_run_to_glyph_run`'s own
@@ -5928,23 +5341,14 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
                              italic: bool,
                              underline: xenon_raster::backend::TextDecoration,
                              strike: xenon_raster::backend::TextDecoration,
-                             baseline_shift_pct1000: i32,
-                             family: xenon_core::fonts::FontFamily,
-                             typeface: Option<&str>|
+                             baseline_shift_pct1000: i32|
              -> GlyphRunPaint {
-                let selected_font_bytes = run_font_bytes_for_test(typeface, family, bold, italic);
-                // See the bold/underline-strike tests' own identical
-                // `selected_is_the_shaping_font` comment: `bold || italic`
-                // alone is not sufficient once `family` exists.
-                let selected_is_the_shaping_font = std::ptr::eq(
-                    selected_font_bytes.as_ptr(),
-                    xenon_core::fonts::CARLITO_REGULAR.as_ptr(),
-                );
-                let glyphs_emu = if selected_is_the_shaping_font {
-                    run.glyphs_emu.clone()
-                } else {
+                let selected_font_bytes = xenon_core::fonts::carlito_face(bold, italic);
+                let glyphs_emu = if bold || italic {
                     reshape_glyphs_for_test(&run.text, run.sz_centipt, selected_font_bytes)
                         .unwrap_or_else(|| run.glyphs_emu.clone())
+                } else {
+                    run.glyphs_emu.clone()
                 };
                 GlyphRunPaint {
                     line_index: 0, // every call site below overwrites this
@@ -5980,7 +5384,7 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
                 let group: Vec<MultiRunTestInput> = runs[i..j]
                     .iter()
                     .map(|run| {
-                        let (bold, italic, underline, strike, baseline_shift_pct1000, family, typeface) =
+                        let (bold, italic, underline, strike, baseline_shift_pct1000) =
                             style_with_override(run.run_index);
                         MultiRunTestInput {
                             text: run.text.clone(),
@@ -5996,23 +5400,13 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
                                 b: run.color.b,
                                 a: run.color.a,
                             },
-                            family,
-                            typeface,
                             glyphs_emu: run.glyphs_emu.clone(),
                         }
                     })
                     .collect();
                 match wrap_multi_run_paragraph_for_test(shape_id, &group, &resolved.scene) {
                     Some(lines) => {
-                        let last_idx = lines.len() - 1;
-                        for (idx, mut line_entries) in lines.into_iter().enumerate() {
-                            apply_paragraph_alignment_for_test(
-                                &mut line_entries,
-                                align,
-                                shape_width_emu,
-                                idx == last_idx,
-                                insets,
-                            );
+                        for line_entries in lines {
                             let line_index = next_line_index;
                             for (id, mut paint) in line_entries {
                                 paint.line_index = line_index;
@@ -6023,42 +5417,24 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
                     }
                     None => {
                         let line_index = next_line_index;
-                        let mut line_entries: Vec<(ObjectId, GlyphRunPaint)> = runs[i..j]
-                            .iter()
-                            .zip(&group)
-                            .map(|(run, input)| {
-                                (
-                                    shape_id,
-                                    paint_for(
-                                        run,
-                                        input.bold,
-                                        input.italic,
-                                        input.underline,
-                                        input.strike,
-                                        input.baseline_shift_pct1000,
-                                        input.family,
-                                        input.typeface.as_deref(),
-                                    ),
-                                )
-                            })
-                            .collect();
-                        apply_paragraph_alignment_for_test(
-                            &mut line_entries,
-                            align,
-                            shape_width_emu,
-                            true,
-                            insets,
-                        );
-                        for (id, mut paint) in line_entries {
+                        for (run, input) in runs[i..j].iter().zip(&group) {
+                            let mut paint = paint_for(
+                                run,
+                                input.bold,
+                                input.italic,
+                                input.underline,
+                                input.strike,
+                                input.baseline_shift_pct1000,
+                            );
                             paint.line_index = line_index;
-                            out.push((id, paint));
+                            out.push((shape_id, paint));
                         }
                         next_line_index += 1;
                     }
                 }
             } else {
                 let run = &runs[i];
-                let (bold, italic, underline, strike, baseline_shift_pct1000, family, typeface) =
+                let (bold, italic, underline, strike, baseline_shift_pct1000) =
                     style_with_override(run.run_index);
                 let color = xenon_raster::backend::Rgba8 {
                     r: run.color.r,
@@ -6077,53 +5453,22 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
                     strike,
                     baseline_shift_pct1000,
                     color,
-                    family,
-                    typeface.as_deref(),
                     &resolved.scene,
                 );
                 match wrapped {
                     Some(lines) => {
-                        let last_idx = lines.len() - 1;
-                        for (idx, (id, paint)) in lines.into_iter().enumerate() {
-                            let mut single = vec![(id, paint)];
-                            apply_paragraph_alignment_for_test(
-                                &mut single,
-                                align,
-                                shape_width_emu,
-                                idx == last_idx,
-                                insets,
-                            );
-                            let (id, mut paint) = single.remove(0);
+                        for (id, mut paint) in lines {
                             paint.line_index = next_line_index;
                             next_line_index += 1;
                             out.push((id, paint));
                         }
                     }
                     None => {
-                        let mut single = vec![(
-                            shape_id,
-                            paint_for(
-                                run,
-                                bold,
-                                italic,
-                                underline,
-                                strike,
-                                baseline_shift_pct1000,
-                                family,
-                                typeface.as_deref(),
-                            ),
-                        )];
-                        apply_paragraph_alignment_for_test(
-                            &mut single,
-                            align,
-                            shape_width_emu,
-                            true,
-                            insets,
-                        );
-                        let (id, mut paint) = single.remove(0);
+                        let mut paint =
+                            paint_for(run, bold, italic, underline, strike, baseline_shift_pct1000);
                         paint.line_index = next_line_index;
                         next_line_index += 1;
-                        out.push((id, paint));
+                        out.push((shape_id, paint));
                     }
                 }
             }
@@ -6160,20 +5505,17 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
     };
 
     let render_with = |italic_override: Option<bool>| -> Vec<u8> {
-        let mut all_glyph_runs = glyph_runs_with(italic_override);
-        all_glyph_runs.extend(table_glyph_runs.iter().cloned());
-        all_glyph_runs.extend(dsp_glyph_runs.iter().cloned());
         xenon_raster::render::render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows(
             &resolved.scene,
             &fills,
-            &kinds,
+            &resolved.kinds,
             &strokes,
             &resolved.widths,
             &resolved.styles,
             SCALE_FX_ONE,
             background,
             &resolved.gradients,
-            &all_glyph_runs,
+            &glyph_runs_with(italic_override),
             xenon_core::fonts::CARLITO_REGULAR,
             &resolved.images,
             &resolved.ole_objects,
@@ -6181,10 +5523,10 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
             resolved.background_tile.as_ref(),
             Some(&resolved.background_fill_rect),
             resolved.background_duotone.as_ref(),
-            &resolved.line_ends,
-            &shadows,
-            &soft_edges,
-            &resolved.path_gradients,
+            &[],
+            &[],
+            &[],
+            &[],
             resolved.background_gradient.as_ref(),
         )
         .expect("renders")
@@ -6699,31 +6041,10 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
     let content_id = ObjectId::derive_shape(slide1, 5); // "Content Placeholder 4"
 
     let mut resolved = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
-    // Mirrors `resolve_slide_render_inputs`'s own retain filter exactly,
-    // not just `!unpaintable.contains` -- that function preserves three
-    // deliberate exceptions (`ole_objects`, `tables`, `diagrams`: each a
-    // subset of `unpaintable` whose own geometry must stay in `scene` to
-    // anchor the raster backend's dedicated OLE-placeholder painting, or
-    // this file's own `table_cell_paint_additions_for_test`/`diagram_
-    // paint_additions_for_test` synthetic-shape anchoring, respectively).
-    // A plain `!unpaintable.contains` here would silently strip any such
-    // frame's geometry before either mechanism ever runs -- on a fixture
-    // whose *layout* (not just its own slide) carries one (real-file
-    // case: an OLE `p:graphicFrame` inherited from the slide layout,
-    // `showMasterSp="0"` only suppresses *master* shapes, not layout
-    // ones), that fabricates a real, silent divergence from `render_
-    // slide_png_with_theme`'s own real bytes for a reason having nothing
-    // to do with what the test actually targets.
-    let unpaintable = resolved.unpaintable.clone();
-    let ole_objects = resolved.ole_objects.clone();
-    let tables = resolved.tables.clone();
-    let diagrams = resolved.diagrams.clone();
-    resolved.scene.shapes.retain(|s| {
-        !unpaintable.contains(&s.id)
-            || ole_objects.contains(&s.id)
-            || tables.iter().any(|(id, _)| *id == s.id)
-            || diagrams.iter().any(|(id, _)| *id == s.id)
-    });
+    resolved
+        .scene
+        .shapes
+        .retain(|s| !resolved.unpaintable.contains(&s.id));
     assert!(
         resolved.run_styles.iter().any(|s| s.shape_id == content_id
             && s.paragraph_index == 3
@@ -6734,7 +6055,7 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
          for the wrong reason"
     );
 
-    let mut fills: Vec<(ObjectId, xenon_raster::backend::Rgba8)> = resolved
+    let fills: Vec<(ObjectId, xenon_raster::backend::Rgba8)> = resolved
         .fills
         .iter()
         .map(|&(id, c)| {
@@ -6749,7 +6070,7 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
             )
         })
         .collect();
-    let mut strokes: Vec<(ObjectId, xenon_raster::backend::Rgba8)> = resolved
+    let strokes: Vec<(ObjectId, xenon_raster::backend::Rgba8)> = resolved
         .strokes
         .iter()
         .map(|&(id, c)| {
@@ -6770,76 +6091,6 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
         b: resolved.background.b,
         a: resolved.background.a,
     };
-    // Mirrors `resolve_slide_render_inputs`'s own `ResolvedOuterShadow` ->
-    // `ShadowPaint` / `ResolvedSoftEdge` -> `SoftEdgePaint` conversion
-    // exactly (that function is private, so this test file's own manual
-    // join re-derives it by hand, same posture as every other field it
-    // reconstructs) -- `resolved.shadows`/`resolved.soft_edges` are
-    // core-level types, not the raster backend's own paint-ready structs,
-    // so a bare `&resolved.shadows` would not type-check against the real
-    // production entry point's own call below.
-    let shadows: Vec<(ObjectId, xenon_raster::backend::ShadowPaint)> = resolved
-        .shadows
-        .iter()
-        .map(|&(id, sh)| {
-            (
-                id,
-                xenon_raster::backend::ShadowPaint {
-                    color: xenon_raster::backend::Rgba8 {
-                        r: sh.color.r,
-                        g: sh.color.g,
-                        b: sh.color.b,
-                        a: sh.color.a,
-                    },
-                    dx_emu: sh.dx_emu,
-                    dy_emu: sh.dy_emu,
-                    blur_emu: sh.blur_emu,
-                },
-            )
-        })
-        .collect();
-    let soft_edges: Vec<(ObjectId, xenon_raster::backend::SoftEdgePaint)> = resolved
-        .soft_edges
-        .iter()
-        .map(|&(id, se)| {
-            (
-                id,
-                xenon_raster::backend::SoftEdgePaint {
-                    rad_emu: se.rad_emu,
-                },
-            )
-        })
-        .collect();
-    // Table cells + SmartArt dsp fallbacks: brand-new synthetic shapes/
-    // fills/strokes/kinds/glyph runs, the exact same append (never
-    // replacing anything already resolved above) `resolve_slide_render_
-    // inputs` performs -- see `table_cell_paint_additions_for_test`'s own
-    // doc comment for why a fixture with either, even one wholly
-    // unrelated to what this test targets, would otherwise make this
-    // test's own manual reconstruction diverge from the real production
-    // bytes for a reason having nothing to do with bold/italic/underline.
-    fills.extend(resolved.table_cell_fills.iter().map(|&(id, c)| {
-        (
-            id,
-            xenon_raster::backend::Rgba8 {
-                r: c.r,
-                g: c.g,
-                b: c.b,
-                a: c.a,
-            },
-        )
-    }));
-    let mut kinds: Vec<(ObjectId, xenon_raster::scene::PathKind)> = resolved.kinds.clone();
-    let (table_shapes, table_strokes, table_glyph_runs) =
-        table_cell_paint_additions_for_test(&resolved.tables, &resolved.scene);
-    resolved.scene.shapes.extend(table_shapes);
-    strokes.extend(table_strokes);
-    let (dsp_shapes, dsp_fills, dsp_strokes, dsp_kinds, dsp_glyph_runs) =
-        diagram_paint_additions_for_test(&resolved.diagrams, &resolved.scene);
-    resolved.scene.shapes.extend(dsp_shapes);
-    fills.extend(dsp_fills);
-    strokes.extend(dsp_strokes);
-    kinds.extend(dsp_kinds);
 
     // Same `(shape_id, paragraph_index)` grouping + per-group wrap decision
     // as the bold/italic tests' own `glyph_runs_with` (see the bold test's
@@ -6858,29 +6109,24 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
                 && s.paragraph_index == run.paragraph_index
                 && s.run_index == run.run_index
         });
-        let (bold, italic, mut underline, mut strike, baseline_shift_pct1000, family, typeface) =
-            style.map_or(
+        let (bold, italic, mut underline, mut strike, baseline_shift_pct1000) = style.map_or(
+            (
+                false,
+                false,
+                xenon_raster::backend::TextDecoration::None,
+                xenon_raster::backend::TextDecoration::None,
+                0,
+            ),
+            |s| {
                 (
-                    false,
-                    false,
-                    xenon_raster::backend::TextDecoration::None,
-                    xenon_raster::backend::TextDecoration::None,
-                    0,
-                    xenon_core::fonts::FontFamily::Carlito,
-                    None,
-                ),
-                |s| {
-                    (
-                        s.bold,
-                        s.italic,
-                        s.underline,
-                        s.strike,
-                        s.baseline_shift_pct1000,
-                        s.family,
-                        s.typeface.clone(),
-                    )
-                },
-            );
+                    s.bold,
+                    s.italic,
+                    s.underline,
+                    s.strike,
+                    s.baseline_shift_pct1000,
+                )
+            },
+        );
         if force_decorations_off
             && run.shape_id == content_id
             && run.paragraph_index == 3
@@ -6897,8 +6143,6 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
             underline,
             strike,
             baseline_shift_pct1000,
-            family,
-            typeface,
             color: xenon_raster::backend::Rgba8 {
                 r: run.color.r,
                 g: run.color.g,
@@ -6914,28 +6158,12 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
     // re-shapes bold/italic runs against it instead of leaving `font_bytes`
     // `None` and `glyphs` shaped against `CARLITO_REGULAR` unconditionally.
     let unwrapped_paint_for = |input: &MultiRunTestInput| -> GlyphRunPaint {
-        let selected_font_bytes =
-            run_font_bytes_for_test(input.typeface.as_deref(), input.family, input.bold, input.italic);
-        // Mirrors `text_run_to_glyph_run`'s own `selected_is_the_shaping_
-        // font` check exactly (production doc comment: "a bold/italic
-        // weight file, a different bundled family, or a real host face --
-        // in one condition") -- `input.bold || input.italic` alone (this
-        // closure's own original condition) is wrong the moment `family`
-        // exists at all: a non-bold, non-italic run whose family isn't
-        // Carlito still needs re-shaping, since `input.glyphs_emu` is
-        // always Carlito-shaped (`ResolvedTextRun::glyphs_emu`'s own
-        // invariant) and a different family's glyph ids/advances are not
-        // meaningful against it -- reusing them paints garbled glyphs,
-        // not merely a metric drift.
-        let selected_is_the_shaping_font = std::ptr::eq(
-            selected_font_bytes.as_ptr(),
-            xenon_core::fonts::CARLITO_REGULAR.as_ptr(),
-        );
-        let glyphs_emu = if selected_is_the_shaping_font {
-            input.glyphs_emu.clone()
-        } else {
+        let selected_font_bytes = xenon_core::fonts::carlito_face(input.bold, input.italic);
+        let glyphs_emu = if input.bold || input.italic {
             reshape_glyphs_for_test(&input.text, input.sz_centipt, selected_font_bytes)
                 .unwrap_or_else(|| input.glyphs_emu.clone())
+        } else {
+            input.glyphs_emu.clone()
         };
         GlyphRunPaint {
             line_index: 0, // every call site below overwrites this
@@ -7051,8 +6279,6 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
                     input.strike,
                     input.baseline_shift_pct1000,
                     input.color,
-                    input.family,
-                    input.typeface.as_deref(),
                     &resolved.scene,
                 );
                 match wrapped {
@@ -7122,20 +6348,17 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
     };
 
     let render_with = |force_decorations_off: bool| -> Vec<u8> {
-        let mut all_glyph_runs = glyph_runs_with(force_decorations_off);
-        all_glyph_runs.extend(table_glyph_runs.iter().cloned());
-        all_glyph_runs.extend(dsp_glyph_runs.iter().cloned());
         xenon_raster::render::render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows(
             &resolved.scene,
             &fills,
-            &kinds,
+            &resolved.kinds,
             &strokes,
             &resolved.widths,
             &resolved.styles,
             SCALE_FX_ONE,
             background,
             &resolved.gradients,
-            &all_glyph_runs,
+            &glyph_runs_with(force_decorations_off),
             xenon_core::fonts::CARLITO_REGULAR,
             &resolved.images,
             &resolved.ole_objects,
@@ -7143,10 +6366,10 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
             resolved.background_tile.as_ref(),
             Some(&resolved.background_fill_rect),
             resolved.background_duotone.as_ref(),
-            &resolved.line_ends,
-            &shadows,
-            &soft_edges,
-            &resolved.path_gradients,
+            &[],
+            &[],
+            &[],
+            &[],
             resolved.background_gradient.as_ref(),
         )
         .expect("renders")
@@ -7163,6 +6386,16 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
     if as_authored_png != real_entry_point_png {
         let (w1, h1, p1) = decode_png(&as_authored_png);
         let (w2, h2, p2) = decode_png(&real_entry_point_png);
+        eprintln!("DEBUG dims: manual=({w1},{h1}) real=({w2},{h2})");
+        eprintln!(
+            "DEBUG families: {:?}",
+            resolved
+                .run_styles
+                .iter()
+                .filter(|s| s.shape_id == content_id)
+                .map(|s| (format!("{:?}", s.family), s.typeface.clone()))
+                .collect::<Vec<_>>()
+        );
         if (w1, h1) == (w2, h2) {
             let mut first = None;
             let mut count = 0;
