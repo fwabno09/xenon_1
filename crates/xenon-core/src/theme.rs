@@ -189,13 +189,17 @@
 //! stays the existing hardcoded 1px hairline default regardless); of
 //! LR-A2/App K B.7's
 //! nine documented color-transform ops, all nine are read and applied
-//! ([`xenon_layout::color::ColorTransformOp`]) â€” but a transform-child
-//! element outside that documented nine (`a:satOff`, `a:hueOff`,
-//! `a:gamma`, `a:invGamma`, `a:comp`, `a:gray`, `a:red`/`a:redMod`/
-//! `a:redOff` and the green/blue equivalents â€” real ECMA-376 elements,
-//! just outside v0.1's documented math) is silently skipped by
-//! [`color_transform_ops`], not diagnosed: a documented scope gap, not a
-//! parse failure.
+//! ([`xenon_layout::color::ColorTransformOp`]), as are `a:gamma` and
+//! `a:invGamma` â€” the latter two sit outside B.7's documented nine but
+//! are read here anyway because PowerPoint's own binary-`.ppt` converter
+//! wraps legacy `a:shade` in them, and skipping them silently turns a
+//! linear-light `a:shade` into a visibly wrong color (see
+//! `xenon_layout::color`'s module docs). A transform-child element
+//! outside those eleven (`a:satOff`, `a:hueOff`, `a:comp`, `a:gray`,
+//! `a:red`/`a:redMod`/`a:redOff` and the green/blue equivalents â€” real
+//! ECMA-376 elements, just outside v0.1's documented math) is still
+//! silently skipped by [`color_transform_ops`], not diagnosed: a
+//! documented scope gap, not a parse failure.
 
 use xenon_layout::color::{
     apply_color_transforms, ColorTransformOp, ResolvedColor, ResolvedGradientStop,
@@ -682,6 +686,14 @@ fn color_transform_ops(text: &str, tag_start: usize, tag_end: usize) -> Vec<Colo
             break;
         };
         let child_end = child_start + child_end_rel;
+        // `a:gamma`/`a:invGamma` carry no `@val` at all, so they must be
+        // matched before the `val`-bearing arm below (which `continue`s
+        // past any child without one).
+        match local {
+            "gamma" => ops.push(ColorTransformOp::Gamma),
+            "invGamma" => ops.push(ColorTransformOp::InvGamma),
+            _ => {}
+        }
         if let Some(v) = extract_own_attr(text, child_start, "val").and_then(|s| s.parse().ok()) {
             let op = match local {
                 "alpha" => Some(ColorTransformOp::Alpha(v)),
@@ -738,6 +750,20 @@ pub(crate) fn color_transform_ops_from_children(
         let RawKind::Element { name, attrs, .. } = &tree.node(child).kind else {
             continue;
         };
+        // `a:gamma`/`a:invGamma` carry no `@val`, so they are matched
+        // before the `val`-bearing arm below (which `continue`s past any
+        // child without one).
+        match local_tag(name) {
+            b"gamma" => {
+                ops.push(ColorTransformOp::Gamma);
+                continue;
+            }
+            b"invGamma" => {
+                ops.push(ColorTransformOp::InvGamma);
+                continue;
+            }
+            _ => {}
+        }
         let Some(v) = attrs
             .iter()
             .find(|a| a.name.as_slice() == b"val")
@@ -9407,8 +9433,34 @@ mod tests {
             "the first stop's own bg1, unshaded, must resolve to dk2's 0066CC"
         );
         assert_eq!(resolved.stops[1].pos, 100_000);
-        let expected_second_stop =
-            apply_color_transforms((0x00, 0x66, 0xCC), &[ColorTransformOp::Shade(46_275)]);
+        // The master authors this stop as the legacy triple
+        // `<a:gamma/><a:shade val="46275"/><a:invGamma/>`, so all three
+        // ops must survive into the resolved chain in document order --
+        // `a:gamma`/`a:invGamma` are NOT no-ops around a linear-light
+        // `a:shade`; they are exactly what makes this stop render as a
+        // plain gamma-space multiply (`L(D(L(D(c))*v)) = c*v`). See
+        // xenon_layout::color's module docs.
+        let expected_second_stop = apply_color_transforms(
+            (0x00, 0x66, 0xCC),
+            &[
+                ColorTransformOp::Gamma,
+                ColorTransformOp::Shade(46_275),
+                ColorTransformOp::InvGamma,
+            ],
+        );
+        // ...and that net effect is the direct gamma-space multiply real
+        // PowerPoint's own export shows at this stop (measured
+        // (0, 16.2, 31.4) at the shaded end of master "Rectangle 5",
+        // whose identically-shaped chain uses val=15294).
+        assert_eq!(
+            (
+                expected_second_stop.r,
+                expected_second_stop.g,
+                expected_second_stop.b
+            ),
+            (0x00, 0x2F, 0x5E),
+            "gamma+shade+invGamma must collapse to c*v = (0, 102*0.46275, 204*0.46275)"
+        );
         assert_eq!(
             (
                 resolved.stops[1].color.r,
@@ -9422,15 +9474,17 @@ mod tests {
             ),
             "the second stop's own bg1 shaded 46275% must resolve through the same \
              apply_color_transforms path a shape's own gradient stops already use \
-             (a:gamma/a:invGamma silently skipped, same disclosed scope gap as \
-             every other color-bearing element in this module -- this gap turned out \
-             not to matter for the resulting color here, since a:gamma/a:invGamma are \
-             both no-op identity transforms around a:shade in real PowerPoint's own \
-             gamma-space reading; what *did* matter, and was the dominant real-world \
-             fidelity blocker for this fixture family (poi_45541_Footer/Header.pptx, \
-             poi_45545_Comment.pptx) until fixed, was apply_color_transforms itself \
-             computing a:shade in linear light instead of directly on gamma-encoded \
-             channel bytes -- see xenon_layout::color's module docs' \"gamma-space, \
+             with a:gamma/a:invGamma now READ and APPLIED rather than skipped. \
+             Those two ops are the whole reason this fixture family \
+             (poi_45541_Footer/Header.pptx, poi_45545_Comment.pptx) renders its \
+             shaded stops as a plain gamma-space multiply: a:shade itself is \
+             linear-light (B.7's literal text, confirmed per-pixel against real \
+             PowerPoint on a *bare* a:shade in python-pptx_test_slides.pptx), and \
+             the legacy <a:gamma/>...<a:invGamma/> wrapper PowerPoint's own \
+             binary-.ppt converter emits collapses it to c*v. Treating the wrapper \
+             as a no-op and making a:shade itself gamma-space reproduces this \
+             fixture byte-identically but breaks every bare a:shade in the corpus \
+             -- see xenon_layout::color's module docs' \"gamma-space, \
              not linear-light\" note for the corpus pixel evidence)"
         );
     }
