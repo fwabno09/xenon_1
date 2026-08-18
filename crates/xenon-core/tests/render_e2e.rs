@@ -1646,23 +1646,118 @@ fn real_world_scheme_color_with_lummod_lumoff_alpha_chain_resolves_and_paints() 
         &[255, 255, 255, 255],
         "the shape's own resolved-AABB center must not be blank white"
     );
-    // Straight-alpha compositing over the opaque white background (RN-A1/
-    // App K B.10 source-over): the pixel a viewer sees is the resolved
-    // color blended with white by its own alpha, not the resolved color
-    // verbatim. +-4/255 per channel tolerance for tiny-skia's own
-    // analytic-AA/compositing rounding at the sampled point (a documented
-    // wiring-sanity tolerance, not a golden pixel pin -- same posture as
-    // this file's other real-world pixel checks).
-    let over_white = |c: u8, a: u8| -> u8 {
+
+    // This fixture's slide2 authors its own direct `p:bg/p:bgPr/a:gradFill`
+    // (4 stops, `a:lin ang="2700000"`), so the real backdrop behind the
+    // title's semi-transparent fill is that resolved gradient's own color
+    // at this exact pixel, not opaque white. Nearby-pixel sampling isn't
+    // safe here (tried and measured: even the closer of the title's own
+    // row/column neighbors still drifted past the +-4/255 tolerance
+    // below, since the gradient's projected axis doesn't move in
+    // lockstep with plain device-pixel distance) -- so this instead
+    // mirrors `xenon_raster::backend::linear_gradient_shader`'s own
+    // full-canvas-quad projection formula exactly (same AABB center,
+    // same `sincos_60kdeg` axis direction, same corner-span start/end
+    // derivation) against `with_fills.background_gradient`, the same
+    // already-densified, straight-`Rgba8` stop list
+    // `xenon_raster::render::paint_scene` itself hands to tiny-skia, to
+    // compute that shader's own color at (cx, cy) directly instead of
+    // approximating it.
+    let bg_gradient = with_fills
+        .background_gradient
+        .as_ref()
+        .expect("slide2's own direct p:bg/p:bgPr/a:gradFill must resolve");
+    let (w_f32, h_f32) = (w as f32, h as f32);
+    let (cxg, cyg) = (w_f32 / 2.0, h_f32 / 2.0);
+    let (sin_fx, cos_fx) =
+        xenon_layout::affine::sincos_60kdeg(i32::try_from(bg_gradient.angle_60000ths).unwrap_or(0));
+    let dx = cos_fx as f32 / xenon_layout::affine::FX_ONE as f32;
+    let dy = sin_fx as f32 / xenon_layout::affine::FX_ONE as f32;
+    let corners = [(0.0, 0.0), (w_f32, 0.0), (w_f32, h_f32), (0.0, h_f32)];
+    let (mut t_min, mut t_max) = (f32::MAX, f32::MIN);
+    for &(x, y) in &corners {
+        let t = (x - cxg) * dx + (y - cyg) * dy;
+        t_min = t_min.min(t);
+        t_max = t_max.max(t);
+    }
+    let start = (cxg + dx * t_min, cyg + dy * t_min);
+    let end = (cxg + dx * t_max, cyg + dy * t_max);
+    let (ex, ey) = (end.0 - start.0, end.1 - start.1);
+    let len_sq = ex * ex + ey * ey;
+    // tiny-skia samples a shader at each device pixel's own center.
+    let (px, py) = (cx as f32 + 0.5, cy as f32 + 0.5);
+    let s = if len_sq > 0.0 {
+        (((px - start.0) * ex + (py - start.1) * ey) / len_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let pos = (s * 100_000.0).round() as u32;
+    // `bg_gradient.stops` is sorted ascending by `pos` (struct invariant)
+    // and evenly spaced (`densify_gradient_stops`'s own LUT), so a
+    // straight bracket + per-channel lerp between the two samples either
+    // side of `pos` reconstructs the same value tiny-skia's own (already
+    // fine-grained) stop-to-stop interpolation would paint.
+    let stops = &bg_gradient.stops;
+    let bracket = stops
+        .windows(2)
+        .find(|w| pos >= w[0].pos && pos <= w[1].pos);
+    let bg_pixel: [u8; 4] = match bracket {
+        Some(w) => {
+            let span = (w[1].pos - w[0].pos) as f32;
+            let t = if span > 0.0 {
+                (pos - w[0].pos) as f32 / span
+            } else {
+                0.0
+            };
+            let lerp =
+                |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8;
+            [
+                lerp(w[0].color.r, w[1].color.r),
+                lerp(w[0].color.g, w[1].color.g),
+                lerp(w[0].color.b, w[1].color.b),
+                lerp(w[0].color.a, w[1].color.a),
+            ]
+        }
+        // Only reachable if `pos` somehow fell outside every window's own
+        // closed `[w[0].pos, w[1].pos]` span -- can't happen for a LUT
+        // that covers `0..=100_000` end to end, kept as a defined
+        // fallback rather than an unreachable panic (same posture
+        // `xenon_layout::color::sample_gradient_at`'s own doc comment
+        // already states for its identical bracket search).
+        None => {
+            let edge = if pos <= stops[0].pos {
+                &stops[0]
+            } else {
+                &stops[stops.len() - 1]
+            };
+            [edge.color.r, edge.color.g, edge.color.b, edge.color.a]
+        }
+    };
+    assert_eq!(
+        bg_pixel[3], 255,
+        "the resolved background gradient's own color at this pixel must \
+         itself be fully opaque -- this fixture's gradient stops carry no \
+         alpha op of their own, so nothing beneath the gradient should \
+         still show through"
+    );
+
+    // Straight-alpha compositing over that real backdrop (RN-A1/App K
+    // B.10 source-over): the pixel a viewer sees is the resolved color
+    // blended with the *actual* sampled background by its own alpha, not
+    // the resolved color verbatim. +-4/255 per channel tolerance for
+    // tiny-skia's own analytic-AA/compositing rounding at the sampled
+    // point (a documented wiring-sanity tolerance, not a golden pixel pin
+    // -- same posture as this file's other real-world pixel checks).
+    let over = |fg: u8, bg: u8, a: u8| -> u8 {
         xenon_layout::math::round_emu(
-            i128::from(c) * i128::from(a) + 255 * i128::from(255 - a),
+            i128::from(fg) * i128::from(a) + i128::from(bg) * i128::from(255 - a),
             255,
         ) as u8
     };
     let expected_pixel = [
-        over_white(expected.r, expected.a),
-        over_white(expected.g, expected.a),
-        over_white(expected.b, expected.a),
+        over(expected.r, bg_pixel[0], expected.a),
+        over(expected.g, bg_pixel[1], expected.a),
+        over(expected.b, bg_pixel[2], expected.a),
         255,
     ];
     for (ch, (&got, &want)) in pixels[idx..idx + 4]
