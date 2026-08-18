@@ -52,8 +52,8 @@ use crate::text::{
     resolve_slide_run_styles, resolve_slide_text_insets_with_chain,
     resolve_slide_text_runs_with_chain, shape_line_top_offset_emu, spacing_to_emu,
     win_ascent_descent_ratios_pct1000, ResolvedParagraphAlign, ResolvedParagraphBullet,
-    ResolvedParagraphSpacing, ResolvedRunStyle, ResolvedTextRun, TextInsets, DEFAULT_INSET_L_EMU,
-    DEFAULT_SZ_CENTIPT,
+    ResolvedParagraphSpacing, ResolvedRunStyle, ResolvedTextRun, TextInsets, DEFAULT_INSET_B_EMU,
+    DEFAULT_INSET_L_EMU, DEFAULT_INSET_R_EMU, DEFAULT_INSET_T_EMU, DEFAULT_SZ_CENTIPT,
 };
 use crate::theme::{
     read_clr_map, read_color_scheme, read_font_scheme, resolve_slide_background,
@@ -2128,42 +2128,124 @@ fn table_cell_paint_additions(
                 });
                 strokes.push((cell_id, Rgba8::BLACK));
 
+                // This cell's own `a:tcPr` insets/anchor, falling back to
+                // ECMA's own `CT_TableCellProperties` defaults -- which
+                // are numerically the same four `a:bodyPr` defaults
+                // `TextInsets::default()` already carries, so a cell that
+                // authors no `a:tcPr` at all renders byte-identically to
+                // before this slice.
+                let insets = TextInsets {
+                    l: cell.margins_emu.l.unwrap_or(DEFAULT_INSET_L_EMU),
+                    t: cell.margins_emu.t.unwrap_or(DEFAULT_INSET_T_EMU),
+                    r: cell.margins_emu.r.unwrap_or(DEFAULT_INSET_R_EMU),
+                    b: cell.margins_emu.b.unwrap_or(DEFAULT_INSET_B_EMU),
+                    line_spacing_pct1000: 100_000,
+                    anchor: cell.anchor.unwrap_or(AnchorKind::Top),
+                };
+                // Collected per cell rather than pushed straight into
+                // `glyph_runs`, so the vertical-anchor pass below can
+                // shift this cell's own whole line stack by one delta.
+                let mut cell_runs: Vec<GlyphRunPaint> = Vec::new();
                 for (para_idx, paragraph) in cell.paragraphs.iter().enumerate() {
                     let line_index = u32::try_from(para_idx).unwrap_or(u32::MAX);
                     for run in paragraph {
                         let sz_centipt = run.sz_centipt.unwrap_or(DEFAULT_SZ_CENTIPT);
                         let glyphs = reshape_glyphs(&run.text, sz_centipt, CARLITO_REGULAR)
                             .unwrap_or_default();
-                        let line_top_offset_emu = shape_line_top_offset_emu(
-                            TextInsets::default(),
+                        let line_top_offset_emu =
+                            shape_line_top_offset_emu(insets, sz_centipt, Some(CARLITO_REGULAR));
+                        cell_runs.push(GlyphRunPaint {
+                            line_index,
                             sz_centipt,
-                            Some(CARLITO_REGULAR),
-                        );
-                        glyph_runs.push((
-                            cell_id,
-                            GlyphRunPaint {
-                                line_index,
-                                sz_centipt,
-                                color: Rgba8::BLACK,
-                                bold: false,
-                                italic: false,
-                                font_bytes: None,
-                                underline: xenon_raster::backend::TextDecoration::None,
-                                strike: xenon_raster::backend::TextDecoration::None,
-                                baseline_shift_pct1000: 0,
-                                line_start_offset_emu: DEFAULT_INSET_L_EMU,
-                                line_top_offset_emu,
-                                glyphs,
-                            },
-                        ));
+                            color: Rgba8::BLACK,
+                            bold: false,
+                            italic: false,
+                            font_bytes: None,
+                            underline: xenon_raster::backend::TextDecoration::None,
+                            strike: xenon_raster::backend::TextDecoration::None,
+                            baseline_shift_pct1000: 0,
+                            line_start_offset_emu: insets.l,
+                            line_top_offset_emu,
+                            glyphs,
+                        });
                     }
                 }
+                anchor_cell_runs(&mut cell_runs, insets, y1 - y0);
+                glyph_runs.extend(cell_runs.into_iter().map(|g| (cell_id, g)));
             }
         }
         shapes.push((*frame_id, frame_shapes));
     }
 
     (shapes, strokes, glyph_runs)
+}
+
+/// Re-anchor one table cell's own already-built line stack for
+/// `a:tcPr@anchor="ctr"`/`"b"`, the same computation
+/// [`build_glyph_runs`]'s own `a:bodyPr@anchor` pass runs for an ordinary
+/// shape — reproduced here rather than shared because that pass operates
+/// on the finished per-shape `out` slice with `para_gaps`/running-baseline
+/// state a synthesized cell has none of (a cell's every paragraph is one
+/// line at its own size, no `a:lnSpc`, no `a:spcBef`).
+///
+/// The block's own extent is measured off the finalized baselines: top =
+/// first baseline minus the first line's full (unscaled) winAscent,
+/// bottom = last baseline plus the last line's full winDescent; the block
+/// is then placed `(inner_h - block_h) * f` below the top inset (`f` =
+/// 1/2 for `ctr`, 1 for `b`, `inner_h` = the cell's own row height minus
+/// both vertical insets). `Top` shifts nothing, so a cell that authors no
+/// `@anchor` is byte-identical to the pre-anchor render. Font bytes
+/// without usable `OS/2` metrics skip the shift entirely (REL-REQ-5:
+/// degrade to the historical top-anchored placement, never a
+/// half-computed one), and an overflowing block still re-anchors, the
+/// same way that shape-level pass documents.
+fn anchor_cell_runs(runs: &mut [GlyphRunPaint], insets: TextInsets, cell_h_emu: i64) {
+    if !matches!(insets.anchor, AnchorKind::Center | AnchorKind::Bottom) {
+        return;
+    }
+    let (Some(first), Some(last)) = (runs.first(), runs.last()) else {
+        return;
+    };
+    let baseline_of = |g: &GlyphRunPaint| {
+        (i64::from(g.line_index) + 1)
+            .saturating_mul(i64::from(g.sz_centipt) * 127)
+            .saturating_add(g.line_top_offset_emu)
+    };
+    // Every synthesized cell run is shaped against CARLITO_REGULAR (see
+    // the caller), so both ends read that one face's own metrics.
+    let Some((asc_pct1000, desc_pct1000)) = win_ascent_descent_ratios_pct1000(CARLITO_REGULAR)
+    else {
+        return;
+    };
+    let b_first = baseline_of(first);
+    let b_last = baseline_of(last);
+    let ascent_emu = round_emu(
+        i128::from(i64::from(first.sz_centipt) * 127) * i128::from(asc_pct1000),
+        100_000,
+    );
+    let descent_emu = round_emu(
+        i128::from(i64::from(last.sz_centipt) * 127) * i128::from(desc_pct1000),
+        100_000,
+    );
+    let inner_h_emu = cell_h_emu - insets.t - insets.b;
+    let block_h_emu = (b_last - b_first)
+        .saturating_add(ascent_emu)
+        .saturating_add(descent_emu);
+    let free_emu = inner_h_emu.saturating_sub(block_h_emu);
+    let block_top_emu = match insets.anchor {
+        AnchorKind::Center => round_emu(i128::from(free_emu), 2),
+        _ => free_emu,
+    };
+    let delta_emu = insets
+        .t
+        .saturating_add(block_top_emu)
+        .saturating_add(ascent_emu)
+        .saturating_sub(b_first);
+    if delta_emu != 0 {
+        for g in runs.iter_mut() {
+            g.line_top_offset_emu = g.line_top_offset_emu.saturating_add(delta_emu);
+        }
+    }
 }
 
 /// Insert each frame's own synthetic child shapes back into the scene

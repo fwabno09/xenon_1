@@ -8224,3 +8224,92 @@ fn real_world_table_cells_paint_under_shapes_authored_after_the_frame() {
         );
     }
 }
+
+/// Same fixture and same first-row cell as
+/// `real_world_table_cells_paint_under_shapes_authored_after_the_frame`
+/// above, asserting the *other* half of that cell: its own `a:tcPr`
+/// `marL="72000"` and `anchor="ctr"`, which the synthesized cell-text
+/// paint used to ignore in favour of the flat `a:bodyPr` defaults
+/// (`DEFAULT_INSET_L_EMU` = 91440, top-anchored).
+///
+/// Measured against the real PowerPoint 1280x720 export of this slide,
+/// the header cell's "xxx" ink used to land at `x 114..131, y 132..138`
+/// where PowerPoint puts it at `x 111..130, y 134..141` -- ~2.5px right
+/// and ~2.5px high. Both offsets are derived here rather than asserted as
+/// magic numbers: the table frame is off `(988828,1152201)` ext
+/// `(776177,2016280)`, its single grid column is the frame's full width,
+/// and row 0 is `h="288040"`, so the cell box and its authored insets
+/// give the expected ink edges directly. A generous +/-2px window keeps
+/// this a placement assertion (Carlito standing in for the deck's own
+/// Arial theme font changes glyph outlines, never the pen origin), while
+/// still failing on either pre-fix offset.
+#[test]
+fn real_world_table_cell_text_honors_its_own_tc_pr_inset_and_anchor() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_tablescale.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = &names[0];
+
+    let png_bytes = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert_eq!((w, h), (1280, 720));
+
+    const SLIDE_CX_EMU: i64 = 12_195_175;
+    const SLIDE_CY_EMU: i64 = 6_858_000;
+    const FRAME_OFF_X_EMU: i64 = 988_828;
+    const FRAME_OFF_Y_EMU: i64 = 1_152_201;
+    const ROW0_H_EMU: i64 = 288_040;
+    const MAR_L_EMU: i64 = 72_000;
+    let to_px_x = |emu: i64| emu * i64::from(w) / SLIDE_CX_EMU;
+    let to_px_y = |emu: i64| emu * i64::from(h) / SLIDE_CY_EMU;
+
+    // Ink bbox of the header cell's own text, searched strictly inside
+    // row 0's own box so no border or neighbouring row can contribute.
+    let y0 = to_px_y(FRAME_OFF_Y_EMU) + 2;
+    let y1 = to_px_y(FRAME_OFF_Y_EMU + ROW0_H_EMU) - 2;
+    let x0 = to_px_x(FRAME_OFF_X_EMU) + 2;
+    let x1 = to_px_x(FRAME_OFF_X_EMU + 776_177) - 2;
+    let mut ink_min_x = i64::MAX;
+    let mut ink_min_y = i64::MAX;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let i = (usize::try_from(y).expect("on canvas")
+                * usize::try_from(w).expect("u32 fits")
+                + usize::try_from(x).expect("on canvas"))
+                * 4;
+            // The header cell's own fill is a mid grey; only real glyph
+            // ink is this dark.
+            let lum = u32::from(pixels[i]) + u32::from(pixels[i + 1]) + u32::from(pixels[i + 2]);
+            if lum < 450 {
+                ink_min_x = ink_min_x.min(x);
+                ink_min_y = ink_min_y.min(y);
+            }
+        }
+    }
+    assert!(
+        ink_min_x != i64::MAX,
+        "the header cell must paint real glyph ink to measure"
+    );
+
+    // marL is measured from the cell's own left edge, not the default
+    // 91440 the pre-fix paint used.
+    let expected_left = to_px_x(FRAME_OFF_X_EMU + MAR_L_EMU);
+    assert!(
+        (ink_min_x - expected_left).abs() <= 2,
+        "cell text must start at the authored marL={MAR_L_EMU} EMU \
+         (device x~{expected_left}), got {ink_min_x} -- the flat \
+         DEFAULT_INSET_L_EMU=91440 would put it ~2px further right"
+    );
+
+    // anchor="ctr": a single 10.5pt line centred in a 288040 EMU row
+    // sits well below the marT=36000 top inset a top-anchored cell uses.
+    let top_anchored = to_px_y(FRAME_OFF_Y_EMU + 36_000);
+    assert!(
+        ink_min_y > top_anchored + 1,
+        "cell text must be vertically centred by a:tcPr@anchor=\"ctr\" \
+         (ink top {ink_min_y}), not top-anchored at the marT inset \
+         (~{top_anchored})"
+    );
+}
