@@ -847,6 +847,16 @@ pub fn resolve_slide_scene_with_theme(
         .as_deref()
         .and_then(|n| package.part(n))
         .and_then(|p| p.xml(&xml_limits).ok());
+    // ECMA-376 SS19.2.1.9's presentation-wide `p:defaultTextStyle` -- the
+    // outermost tier of the paragraph-alignment chain, and the only one a
+    // plain `txBox="1"` shape (no `p:ph` link, so nothing to inherit from
+    // any layout or master) can reach at all. Same best-effort
+    // `Option<&RawTree>` posture as `master_raw`/`theme_raw` above: an
+    // absent or unparseable presentation part simply leaves that tier
+    // silent, and alignment falls to ECMA's own `AlignKind::Left`.
+    let presentation_raw = package
+        .part("/ppt/presentation.xml")
+        .and_then(|p| p.xml(&xml_limits).ok());
 
     let mut fills = resolve_slide_fills_with_chain(
         &lifted.tree,
@@ -1039,11 +1049,12 @@ pub fn resolve_slide_scene_with_theme(
     // bullets; `poi_bug58144-headers-footers-2007.pptx` slide1's
     // layout-centered subtitle, master-centered footer, and
     // ctr-anchored title). No new part lookup or lift for any of them.
-    let mut paragraph_aligns = resolve_slide_paragraph_aligns_with_chain(
+    let mut paragraph_aligns = crate::text::resolve_slide_paragraph_aligns_with_chain_and_defaults(
         &lifted.tree,
         layout_tree.as_ref(),
         master_tree.as_ref(),
         master_raw,
+        presentation_raw,
     );
     let mut text_insets = resolve_slide_text_insets_with_chain(
         &lifted.tree,

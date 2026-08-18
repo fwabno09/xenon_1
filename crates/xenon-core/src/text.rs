@@ -1094,12 +1094,35 @@ pub fn resolve_slide_paragraph_aligns_with_chain(
     master_shape_tree: Option<&ShapeTree>,
     master_tree: Option<&RawTree>,
 ) -> Vec<ResolvedParagraphAlign> {
+    resolve_slide_paragraph_aligns_with_chain_and_defaults(
+        tree,
+        layout_tree,
+        master_shape_tree,
+        master_tree,
+        None,
+    )
+}
+
+/// [`resolve_slide_paragraph_aligns_with_chain`] plus the outermost tier
+/// of all: `ppt/presentation.xml`'s own `p:defaultTextStyle`
+/// ([`default_text_style_algn`], which carries the real fixture bug this
+/// closes). `pres_tree` is that already-parsed part; `None` reproduces
+/// the four-argument function's own behaviour exactly.
+#[must_use]
+pub fn resolve_slide_paragraph_aligns_with_chain_and_defaults(
+    tree: &ShapeTree,
+    layout_tree: Option<&ShapeTree>,
+    master_shape_tree: Option<&ShapeTree>,
+    master_tree: Option<&RawTree>,
+    pres_tree: Option<&RawTree>,
+) -> Vec<ResolvedParagraphAlign> {
     let mut out = Vec::new();
     collect_paragraph_aligns_with_chain(
         &tree.shapes,
         layout_tree,
         master_shape_tree,
         master_tree,
+        pres_tree,
         &mut out,
     );
     out
@@ -1110,6 +1133,7 @@ fn collect_paragraph_aligns_with_chain(
     layout_tree: Option<&ShapeTree>,
     master_shape_tree: Option<&ShapeTree>,
     master_tree: Option<&RawTree>,
+    pres_tree: Option<&RawTree>,
     out: &mut Vec<ResolvedParagraphAlign>,
 ) {
     for node in nodes {
@@ -1120,6 +1144,7 @@ fn collect_paragraph_aligns_with_chain(
                     layout_tree,
                     master_shape_tree,
                     master_tree,
+                    pres_tree,
                 ));
             }
             ShapeNode::Group(g) => {
@@ -1128,6 +1153,7 @@ fn collect_paragraph_aligns_with_chain(
                     layout_tree,
                     master_shape_tree,
                     master_tree,
+                    pres_tree,
                     out,
                 );
             }
@@ -1141,6 +1167,7 @@ fn resolve_shape_paragraph_aligns_with_chain(
     layout_tree: Option<&ShapeTree>,
     master_shape_tree: Option<&ShapeTree>,
     master_tree: Option<&RawTree>,
+    pres_tree: Option<&RawTree>,
 ) -> Vec<ResolvedParagraphAlign> {
     let Some(body) = shape.body.as_ref() else {
         return Vec::new();
@@ -1177,6 +1204,23 @@ fn resolve_shape_paragraph_aligns_with_chain(
                         shape.ph.as_ref().zip(master_tree).and_then(|(ph, mt)| {
                             master_tx_style_algn(mt, ph.ph_type.as_deref(), level)
                         })
+                    })
+                    // ECMA-376 SS19.2.1.9's presentation-wide default,
+                    // the outermost tier and the only one a shape with
+                    // NO `p:ph` link can reach -- see
+                    // `default_text_style_algn`'s own doc comment for the
+                    // real fixture (poi_45541_Footer.pptx's six
+                    // plain-text-box lines, centered by PowerPoint and
+                    // flush left here). Deliberately scoped to
+                    // non-placeholder shapes: a placeholder already has
+                    // its own layout/master chain above, and letting this
+                    // part override that chain would invert LR-A1's own
+                    // closest-wins order.
+                    .or_else(|| {
+                        if shape.ph.is_some() {
+                            return None;
+                        }
+                        pres_tree.and_then(|pt| default_text_style_algn(pt, level))
                     })
                     .unwrap_or(AlignKind::Left);
             Some(ResolvedParagraphAlign {
@@ -2678,6 +2722,39 @@ fn master_tx_style_algn(
 ) -> Option<AlignKind> {
     let lvl_node = master_tx_style_lvl_node(master_tree, ph_type, level)?;
     let RawKind::Element { attrs, .. } = &master_tree.node(lvl_node).kind else {
+        return None;
+    };
+    attrs
+        .iter()
+        .find(|a| a.name.as_slice() == b"algn")
+        .and_then(|a| std::str::from_utf8(&a.value_raw).ok())
+        .and_then(align_kind_from_str)
+}
+
+/// `ppt/presentation.xml`'s own `p:defaultTextStyle/a:lvlNpPr@algn` —
+/// ECMA-376 §19.2.1.9's presentation-wide default paragraph style, the
+/// outermost tier of the alignment chain and the ONLY tier that applies
+/// to a shape with **no `p:ph` link at all** (a plain `txBox="1"` text
+/// box, which by definition inherits nothing from any layout or master
+/// placeholder).
+///
+/// **The real bug this closes** (`Test_Examples/pptx/poi_45541_Footer.
+/// pptx` slide 1, and its two byte-identical siblings `poi_45541_Header.
+/// pptx` / `poi_45545_Comment.pptx`): "Access to Finance for Local
+/// Governments", "IV World Water Forum", "March 17, 2006", "Antonio
+/// Vives" and the three lines under it all live in plain `Text Box`
+/// shapes whose `a:p` authors no `a:pPr` whatsoever. Real PowerPoint
+/// renders every one of them CENTERED, because that deck's
+/// `presentation.xml` declares `<p:defaultTextStyle><a:lvl1pPr
+/// algn="ctr" ...>`. Xenon had no tier for this part at all, so all six
+/// lines fell through to `AlignKind::Left`'s bare ECMA default and
+/// rendered flush left, visibly displaced by up to a third of the slide.
+fn default_text_style_algn(pres_tree: &RawTree, level: u8) -> Option<AlignKind> {
+    let root = pres_tree.root_index();
+    let default_style = find_first_by_local_name(pres_tree, root, b"defaultTextStyle")?;
+    let lvl_tag = lvl_ppr_tag(level);
+    let lvl_node = find_first_by_local_name(pres_tree, default_style, &lvl_tag)?;
+    let RawKind::Element { attrs, .. } = &pres_tree.node(lvl_node).kind else {
         return None;
     };
     attrs
@@ -6159,5 +6236,153 @@ mod tests {
         assert_eq!(parse_xsd_bool("false"), Some(false));
         assert_eq!(parse_xsd_bool("True"), None);
         assert_eq!(parse_xsd_bool(""), None);
+    }
+
+    // ------------------------------------------- p:defaultTextStyle tier
+    // (fidelity drive, Test_Examples/pptx/poi_45541_Footer.pptx slide 1
+    // and its two byte-identical siblings).
+
+    /// That deck's own `presentation.xml`, minimally. Every one of the six
+    /// visibly-misplaced lines lives in a plain `txBox="1"` shape with no
+    /// `a:pPr` and no `p:ph`, so this part is the ONLY tier that can
+    /// answer for them.
+    fn presentation_raw_with_ctr_default() -> RawTree {
+        RawTree::parse(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" "#,
+                r#"xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">"#,
+                r#"<p:defaultTextStyle><a:defPPr><a:defRPr lang="en-US"/></a:defPPr>"#,
+                r#"<a:lvl1pPr algn="ctr" rtl="0" fontAlgn="base"><a:defRPr sz="2400"/></a:lvl1pPr>"#,
+                r#"<a:lvl2pPr marL="457200" algn="ctr"><a:defRPr sz="2400"/></a:lvl2pPr>"#,
+                r#"</p:defaultTextStyle></p:presentation>"#,
+            )
+            .as_bytes(),
+            &xenon_xml::guard::XmlLimits::default(),
+        )
+        .expect("parses")
+    }
+
+    /// The fixture's own bug: a plain text box, no `a:pPr`, no `p:ph`.
+    /// PowerPoint centers it from `p:defaultTextStyle`; Xenon rendered it
+    /// flush left because no tier of the chain read that part.
+    #[test]
+    fn paragraph_aligns_read_the_presentation_default_text_style_for_a_non_placeholder_shape() {
+        let pres = presentation_raw_with_ctr_default();
+        let tree = shape_tree_of(vec![shape_with_body(
+            "s#1",
+            Some(text_body(vec![para_with_runs(vec![run_with(
+                "Access to Finance for Local Governments",
+                None,
+            )])])),
+        )]);
+        let aligns = resolve_slide_paragraph_aligns_with_chain_and_defaults(
+            &tree,
+            None,
+            None,
+            None,
+            Some(&pres),
+        );
+        assert_eq!(aligns.len(), 1);
+        assert_eq!(aligns[0].align, AlignKind::Center);
+    }
+
+    /// The paragraph's own `a:pPr@algn` still wins over the part -- the
+    /// tier is a *default*, not an override.
+    #[test]
+    fn paragraph_aligns_let_the_paragraphs_own_algn_beat_the_presentation_default() {
+        let pres = presentation_raw_with_ctr_default();
+        let mut para = para_with_runs(vec![run_with("flush right", None)]);
+        para.props = Some(para_props_with_align(Some(AlignKind::Right)));
+        let tree = shape_tree_of(vec![shape_with_body("s#1", Some(text_body(vec![para])))]);
+        let aligns = resolve_slide_paragraph_aligns_with_chain_and_defaults(
+            &tree,
+            None,
+            None,
+            None,
+            Some(&pres),
+        );
+        assert_eq!(aligns[0].align, AlignKind::Right);
+    }
+
+    /// **The scoping property that keeps this tier from inverting LR-A1's
+    /// closest-wins order**: a PLACEHOLDER shape must keep its own
+    /// layout/master answer, not have it overridden by the
+    /// presentation-wide default. Here the layout says left and the
+    /// presentation part says center -- the layout must win.
+    #[test]
+    fn presentation_default_text_style_never_overrides_a_placeholders_own_layout_algn() {
+        let pres = presentation_raw_with_ctr_default();
+        let layout_tree = shape_tree_of(vec![shape_with_body_and_ph(
+            "l#1",
+            "body",
+            Some(1),
+            Some(text_body_with_lst_style(
+                vec![],
+                br#"<a:lstStyle><a:lvl1pPr algn="l"><a:defRPr/></a:lvl1pPr></a:lstStyle>"#,
+            )),
+        )]);
+        let tree = shape_tree_of(vec![shape_with_body_and_ph(
+            "s#1",
+            "body",
+            Some(1),
+            Some(text_body(vec![para_with_runs(vec![run_with("body", None)])])),
+        )]);
+        let aligns = resolve_slide_paragraph_aligns_with_chain_and_defaults(
+            &tree,
+            Some(&layout_tree),
+            None,
+            None,
+            Some(&pres),
+        );
+        assert_eq!(
+            aligns[0].align,
+            AlignKind::Left,
+            "the layout placeholder's own algn must beat p:defaultTextStyle"
+        );
+    }
+
+    /// A presentation part with no `p:defaultTextStyle` at all leaves the
+    /// tier silent -- ECMA's own `AlignKind::Left` still applies, and the
+    /// four-argument entry point stays behaviour-identical to its old self.
+    #[test]
+    fn paragraph_aligns_fall_back_to_left_when_the_presentation_part_says_nothing() {
+        let pres = RawTree::parse(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"/>"#,
+            )
+            .as_bytes(),
+            &xenon_xml::guard::XmlLimits::default(),
+        )
+        .expect("parses");
+        let tree = shape_tree_of(vec![shape_with_body(
+            "s#1",
+            Some(text_body(vec![para_with_runs(vec![run_with("x", None)])])),
+        )]);
+        let with_pres = resolve_slide_paragraph_aligns_with_chain_and_defaults(
+            &tree,
+            None,
+            None,
+            None,
+            Some(&pres),
+        );
+        let without = resolve_slide_paragraph_aligns_with_chain(&tree, None, None, None);
+        assert_eq!(with_pres[0].align, AlignKind::Left);
+        assert_eq!(with_pres[0].align, without[0].align);
+    }
+
+    /// The tier is indexed by the paragraph's own `a:pPr@lvl`, same as
+    /// every other level-keyed reader here.
+    #[test]
+    fn presentation_default_text_style_algn_reads_the_requested_level() {
+        let pres = presentation_raw_with_ctr_default();
+        assert_eq!(default_text_style_algn(&pres, 0), Some(AlignKind::Center));
+        assert_eq!(default_text_style_algn(&pres, 1), Some(AlignKind::Center));
+        assert_eq!(
+            default_text_style_algn(&pres, 4),
+            None,
+            "no a:lvl5pPr entry exists, so this tier stays silent"
+        );
     }
 }
