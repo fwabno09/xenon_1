@@ -9,6 +9,7 @@
 //! parameter, not a new node kind" posture `gradients`/`styles` already
 //! established).
 
+use xenon_layout::color::{apply_color_transforms, ColorTransformOp};
 use xenon_layout::math::{emu_to_px_scaled, EMU_PER_PX_AT_SCALE_1, SCALE_FX_ONE};
 use xenon_layout::scene::{ObjectId, ResolvedScene};
 
@@ -1314,6 +1315,105 @@ fn paint_scene(
                     backend.stroke_quad_polygon(&quad, &points, stroke, width_px, style);
                 }
             }
+            PathKind::FlowChartMagneticDisk => {
+                // Round 8's confirmed bug (`Test_Examples/pptx/
+                // lo_oox_ThemeShapesReference.pptx` slide 1's "Flowchart:
+                // Magnetic Disk 3"): the real cylinder silhouette, not
+                // the `PathKind::Rect` bounding-box fallback this preset
+                // previously fell through to. Unlike every arm above,
+                // this preset's own `<a:pathLst>` has *three* sub-paths
+                // — and this arm paints all three, by issuing several
+                // backend calls from one arm (the technique the
+                // `PathKind::Rect` arm's own connector-arrowhead branch
+                // already uses), not by teaching any single path builder
+                // to emit multiple contours.
+                //
+                // Needs no `local_ext`: every coordinate is a fixed
+                // fraction of `w` or of `h` independently, with no `ss =
+                // min(w, h)` cross term (verified against the fetched
+                // definition — `PathKind::FlowChartMagneticDisk`'s own
+                // doc comment), so unlike the arrow/curve/snip arms above
+                // there is no per-shape formula to evaluate.
+                let points = kind.disk_points().unwrap_or_default();
+                if let Some(image) = &image {
+                    backend.fill_quad_polygon_image(&quad, &points, image);
+                } else if let Some(gradient) = gradient {
+                    backend.fill_quad_polygon_gradient(&quad, &points, gradient);
+                } else if let Some(fill) = fill {
+                    backend.fill_quad_polygon(&quad, &points, fill);
+                }
+                if let Some(stroke) = stroke {
+                    // Sub-path 3: the silhouette's own stroke, the same
+                    // geometry just filled.
+                    backend.stroke_quad_polygon(&quad, &points, stroke, width_px, style);
+                    // Sub-path 2: the stroke-only near lip of the top
+                    // disk face — an *open* curve, so it routes through
+                    // `stroke_quad_curve` (the primitive
+                    // `curvedConnector*` already uses) rather than the
+                    // closing `stroke_quad_polygon` above. Without it the
+                    // shape reads as a rounded rectangle, not a drum.
+                    if let Some(lip) = kind.disk_lip_points() {
+                        backend.stroke_quad_curve(&quad, &lip, stroke, width_px, style);
+                    }
+                }
+            }
+            PathKind::SmileyFace { .. } => {
+                // Round 8's confirmed bug (`Test_Examples/pptx/
+                // lo_oox_ThemeShapesReference.pptx` slide 1's "Smiley
+                // Face 4"): a real face — inscribed ellipse, two eyes, a
+                // curved mouth — not the `PathKind::Rect` bounding-box
+                // fallback this preset previously fell through to. Like
+                // the disk arm above, several backend calls from one arm
+                // stand in for the preset's own four-sub-path
+                // `<a:pathLst>`.
+                //
+                // Sub-paths 1 and 4 (the filled face and its stroke) are
+                // exactly the inscribed ellipse, so they reuse the
+                // `PathKind::Ellipse` arm's own primitives verbatim,
+                // including its image/gradient variants — RN-REQ-16 comes
+                // along for free (a rotated smiley gets a truly rotated
+                // face, not one inscribed in its unrotated AABB).
+                if let Some(image) = &image {
+                    backend.fill_quad_ellipse_image(&quad, image);
+                } else if let Some(gradient) = gradient {
+                    backend.fill_quad_ellipse_gradient(&quad, gradient);
+                } else if let Some(path_gradient) = path_gradient {
+                    backend.fill_quad_ellipse_path_gradient(&quad, path_gradient);
+                } else if let Some(fill) = fill {
+                    backend.fill_quad_ellipse(&quad, fill);
+                }
+                if let Some(stroke) = stroke {
+                    backend.stroke_quad_ellipse(&quad, stroke, width_px, style);
+                }
+                // Sub-path 2: the two eyes. Each eye's own local-frame
+                // bounding rect is mapped through this shape's *own*
+                // quad (`local_rect_quad`), so an eye is inscribed in a
+                // true sub-parallelogram of the possibly-rotated/flipped
+                // face — never an axis-aligned box bolted onto a rotated
+                // shape. `fill="darkenLess"` resolves through
+                // `smiley_eye_fill`; the sub-path carries no
+                // `stroke="false"`, so it is stroked too, in the shape's
+                // own line color, exactly like the face.
+                if let Some(rects) = kind.smiley_eye_local_rects() {
+                    for rect in rects {
+                        let eye_quad = local_rect_quad(&quad, rect);
+                        if let Some(fill) = fill {
+                            backend.fill_quad_ellipse(&eye_quad, smiley_eye_fill(fill));
+                        }
+                        if let Some(stroke) = stroke {
+                            backend.stroke_quad_ellipse(&eye_quad, stroke, width_px, style);
+                        }
+                    }
+                }
+                // Sub-path 3: the stroke-only mouth (a `quadBezTo`,
+                // degree-elevated to the exact cubic `stroke_quad_curve`
+                // takes). Painted last so it sits over the face fill.
+                if let Some(stroke) = stroke {
+                    if let Some(mouth) = kind.smiley_mouth_points() {
+                        backend.stroke_quad_curve(&quad, &mouth, stroke, width_px, style);
+                    }
+                }
+            }
             PathKind::CustomPolygon { .. } => {
                 // An `a:custGeom` straight-line freeform's own authored
                 // vertices (`PathKind::CustomPolygon`'s doc comment;
@@ -1551,8 +1651,13 @@ fn paint_outer_shadow(
     };
     let fill_ring = |backend: &mut TinySkiaBackend, ring_quad: &QuadPath, paint: Rgba8| {
         // Rect rings for every polygon kind (v1 scope, see the doc
-        // comment); only a true ellipse gets elliptical rings.
-        if kind == PathKind::Ellipse {
+        // comment); only a true ellipse gets elliptical rings —
+        // including `smileyFace`, whose *silhouette* is exactly the
+        // inscribed ellipse `PathKind::Ellipse` paints (its eyes and
+        // mouth sit strictly inside that outline and cast no separate
+        // shadow of their own), so it belongs on this side of the split
+        // rather than falling to the rectangular default.
+        if kind == PathKind::Ellipse || matches!(kind, PathKind::SmileyFace { .. }) {
             backend.fill_quad_ellipse(ring_quad, paint);
         } else {
             backend.fill_quad(ring_quad, paint);
@@ -2991,6 +3096,70 @@ fn i64_to_f32(v: i64) -> Option<f32> {
     }
 }
 
+/// The shade factor this engine paints `smileyFace`'s eyes with —
+/// ECMA-376's `ST_PathFillMode` value `darkenLess`, which its own
+/// sub-path 2 declares (`crate::scene::PathKind::SmileyFace`).
+///
+/// **Disclosed: this constant is measured, not quoted.** ECMA-376
+/// describes `darkenLess` only qualitatively (a slightly darker shade of
+/// the shape's fill) and gives no numeric factor anywhere, so there is
+/// no spec number to transcribe. This value was obtained by measuring a
+/// real PowerPoint 16.0 COM-automation export of the driving fixture
+/// (`Test_Examples/pptx/lo_oox_ThemeShapesReference.pptx` slide 1, whose
+/// "Smiley Face 4" fills with plain `accent1` = `#A5B592`): PowerPoint
+/// paints that shape's eyes `#859275`, which an `a:shade` of exactly
+/// this value reproduces to within 1/255 on all three channels — pinned
+/// by `tests::smiley_eye_fill_matches_the_real_powerpoint_exports_own_
+/// measured_eye_color`. It is deliberately routed through
+/// `xenon_layout::color`'s own already-tested, float-free,
+/// linear-sRGB `Shade` op rather than a bespoke darkening formula, so
+/// the color space matches every other shade in this engine.
+const SMILEY_EYE_DARKEN_LESS_SHADE: i64 = 62_500;
+
+/// `smileyFace`'s eye fill: the shape's own resolved fill, darkened per
+/// [`SMILEY_EYE_DARKEN_LESS_SHADE`]. The fill's own alpha is carried
+/// through unchanged — `darkenLess` is a *shade*, and shading never
+/// touches coverage (`apply_color_transforms` would otherwise report the
+/// opaque default, silently making a semi-transparent smiley's eyes
+/// solid).
+fn smiley_eye_fill(fill: Rgba8) -> Rgba8 {
+    let shaded = apply_color_transforms(
+        (fill.r, fill.g, fill.b),
+        &[ColorTransformOp::Shade(SMILEY_EYE_DARKEN_LESS_SHADE)],
+    );
+    Rgba8 {
+        r: shaded.r,
+        g: shaded.g,
+        b: shaded.b,
+        a: fill.a,
+    }
+}
+
+/// The device-space quad of an axis-aligned `[x0, y0, x1, y1]`
+/// sub-rectangle of the shared centered `[-1,1]^2` local frame, mapped
+/// through `quad`'s own local-to-device affine — i.e. a true
+/// sub-parallelogram of a possibly-rotated/flipped/sheared shape, not an
+/// axis-aligned box (RN-REQ-16). Used for `smileyFace`'s eyes, each of
+/// which is an ellipse inscribed in one of these.
+///
+/// Reuses `quad_polygon_device_points`, the identical mapping every
+/// polygon-painting arm already goes through, so an eye can never drift
+/// out of alignment with the face it sits on. Corners are emitted in the
+/// same TL, TR, BR, BL perimeter order [`QuadPath`] documents.
+fn local_rect_quad(quad: &QuadPath, rect: [f32; 4]) -> QuadPath {
+    let [x0, y0, x1, y1] = rect;
+    let mapped = quad_polygon_device_points(quad, &[(x0, y0), (x1, y0), (x1, y1), (x0, y1)]);
+    // Exactly four in, four out (`quad_polygon_device_points` is
+    // order- and length-preserving), but written as a zip rather than
+    // four index expressions so a future change can never panic here
+    // (REL-REQ-5).
+    let mut corners = [(0.0_f32, 0.0_f32); 4];
+    for (dst, src) in corners.iter_mut().zip(mapped) {
+        *dst = src;
+    }
+    QuadPath { corners }
+}
+
 /// [`i64_to_f32`] applied to all four corners of a device-pixel quad;
 /// `None` (skip the shape) if any coordinate is out of the exact range —
 /// the same defensive posture as the rect path, never a silent precision
@@ -3822,6 +3991,104 @@ mod tests {
             left[0] < right[0],
             "left({left:?}) must be darker than right({right:?}) — a real gradient, \
              not a flat fill"
+        );
+    }
+
+    /// Round 8's one *measured* constant, pinned against its own source
+    /// of truth. `smileyFace`'s eye sub-path declares ECMA-376's
+    /// `ST_PathFillMode` value `darkenLess`, for which the standard
+    /// supplies no numeric factor at all (see
+    /// [`SMILEY_EYE_DARKEN_LESS_SHADE`]'s doc comment). The numbers below
+    /// come from a real PowerPoint 16.0 COM-automation export of
+    /// `Test_Examples/pptx/lo_oox_ThemeShapesReference.pptx` slide 1,
+    /// whose "Smiley Face 4" fills with plain `accent1` = `#A5B592`
+    /// `(165, 181, 146)` and whose eyes PowerPoint paints `#859275`
+    /// `(133, 146, 117)`. A 1/255 tolerance absorbs the last-bit rounding
+    /// of this engine's own pinned linear-sRGB LUT versus the reference
+    /// implementation -- it is not slack for a wrong constant: the
+    /// neighbouring shade values (`60000`, `65000`) miss by 2-3 counts
+    /// per channel and would fail this.
+    #[test]
+    fn smiley_eye_fill_matches_the_real_powerpoint_exports_own_measured_eye_color() {
+        let face = Rgba8 {
+            r: 165,
+            g: 181,
+            b: 146,
+            a: 255,
+        };
+        let eye = smiley_eye_fill(face);
+        for (got, want, ch) in [(eye.r, 133u8, 'r'), (eye.g, 146, 'g'), (eye.b, 117, 'b')] {
+            assert!(
+                u16::from(got).abs_diff(u16::from(want)) <= 1,
+                "eye channel {ch}: engine gave {got}, real PowerPoint \
+                 export measured {want}"
+            );
+        }
+        assert!(
+            eye.r < face.r && eye.g < face.g && eye.b < face.b,
+            "`darkenLess` must darken every channel: {eye:?} vs {face:?}"
+        );
+    }
+
+    /// A shade never touches coverage, so a semi-transparent smiley's
+    /// eyes must stay exactly as transparent as its face -- guarding the
+    /// one thing `apply_color_transforms` would otherwise reset (it
+    /// reports the opaque default when no alpha op is in the chain).
+    #[test]
+    fn smiley_eye_fill_preserves_the_fills_own_alpha() {
+        let translucent = Rgba8 {
+            r: 200,
+            g: 100,
+            b: 50,
+            a: 77,
+        };
+        assert_eq!(smiley_eye_fill(translucent).a, 77);
+        // Pure black has nothing left to darken: the op must be a no-op
+        // there rather than underflowing.
+        let black = Rgba8 {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 255,
+        };
+        assert_eq!(smiley_eye_fill(black), black);
+    }
+
+    /// `local_rect_quad` maps a local-frame sub-rectangle through the
+    /// shape's own quad -- including a genuinely rotated one (RN-REQ-16).
+    /// A 90-degree-rotated square quad must send the local frame's own
+    /// top-left sub-box to the *device* top-right region, which is
+    /// exactly what keeps a rotated smiley's eyes on its face.
+    #[test]
+    fn local_rect_quad_follows_a_rotated_quad_rather_than_an_axis_aligned_box() {
+        // Unrotated 100x100 box at the origin: corners TL, TR, BR, BL.
+        let upright = QuadPath {
+            corners: [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)],
+        };
+        // The local frame's whole extent maps back to the whole quad.
+        let full = local_rect_quad(&upright, [-1.0, -1.0, 1.0, 1.0]);
+        for (got, want) in full.corners.iter().zip(upright.corners.iter()) {
+            assert!((got.0 - want.0).abs() < 1e-3 && (got.1 - want.1).abs() < 1e-3);
+        }
+        // The upper-left local quarter maps to device x,y in [0,50].
+        let quarter = local_rect_quad(&upright, [-1.0, -1.0, 0.0, 0.0]);
+        assert!((quarter.corners[0].0).abs() < 1e-3 && (quarter.corners[0].1).abs() < 1e-3);
+        assert!(
+            (quarter.corners[2].0 - 50.0).abs() < 1e-3
+                && (quarter.corners[2].1 - 50.0).abs() < 1e-3
+        );
+        // Same quad rotated 90 degrees clockwise about its center: the
+        // local frame's top-left corner now lives at device (100, 0).
+        let rotated = QuadPath {
+            corners: [(100.0, 0.0), (100.0, 100.0), (0.0, 100.0), (0.0, 0.0)],
+        };
+        let rotated_quarter = local_rect_quad(&rotated, [-1.0, -1.0, 0.0, 0.0]);
+        assert!(
+            (rotated_quarter.corners[0].0 - 100.0).abs() < 1e-3
+                && (rotated_quarter.corners[0].1).abs() < 1e-3,
+            "a rotated shape's own sub-rectangle must rotate with it, \
+             not stay axis-aligned: {:?}",
+            rotated_quarter.corners
         );
     }
 
