@@ -39,7 +39,9 @@ use crate::fonts::{
     family_for_typeface, host_face, known_symbol_font_bullet_glyph_substitute, resolve_face,
     FontFamily, CARLITO_REGULAR,
 };
-use crate::image::{resolve_slide_background_image, resolve_slide_images};
+use crate::image::{
+    resolve_slide_background_image, resolve_slide_images, resolve_slide_ole_preview_images,
+};
 use crate::presentation::{
     presentation_raw_tree, slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU,
 };
@@ -565,6 +567,17 @@ pub struct SlideSceneWithFills {
     /// bytes; a shape whose bytes fail to decode as PNG at the raster
     /// layer (e.g. a real JPEG — not yet supported, see the intake note)
     /// simply paints nothing for that shape.
+    ///
+    /// **Also carries [`Self::ole_objects`]' own resolved legacy-VML
+    /// previews, this round** ([`crate::image::
+    /// resolve_slide_ole_preview_images`], merged in right after the
+    /// `p:pic` resolution above) — an `ole_objects` id with a real entry
+    /// here paints that resolved picture exactly like a `p:pic` would
+    /// instead of `xenon_raster::placeholder::ole_object_placeholder`'s
+    /// deterministic grid tile; an `ole_objects` id with no entry here
+    /// (no `vmlDrawing` relationship, no matching `<v:shape>`/
+    /// `<v:imagedata>`, or an unresolvable `o:relid`) still paints that
+    /// placeholder exactly as before this addition.
     pub images: Vec<(ObjectId, Vec<u8>, ImageCrop)>,
     /// Every shape's own resolved every-**run** bold/italic authoring
     /// ([`crate::text::resolve_slide_run_styles`], `a:rPr@b`/`@i`, SPEC-01
@@ -1104,6 +1117,27 @@ pub fn resolve_slide_scene_with_theme(
     );
 
     let mut images = resolve_slide_images(&lifted.tree, &package, part_name);
+
+    // SPEC-17 MEDIA-REQ-3's legacy-VML OLE-preview escape hatch
+    // (`xenon_core::vml`'s own module doc comment has the full mechanism,
+    // `resolve_slide_ole_preview_images`'s own doc comment has the exact
+    // "why merge into `images`" reasoning) -- appended, never replacing
+    // any `p:pic` entry `resolve_slide_images` just resolved: an OLE
+    // frame's own `ObjectId` never collides with a `p:pic`/direct-
+    // blipFill shape's (`slide_ole_object_ids`'s own doc comment: OLE
+    // frame ids are always `GraphicFrame` ids, disjoint from every other
+    // shape kind's), so this can never overwrite or shadow an unrelated
+    // shape's own resolved image. `xenon_raster::render::paint_scene`'s
+    // own `ole_placeholders`-gated lookup is what actually prefers a
+    // resolved entry here over its deterministic grid placeholder -- nothing
+    // upstream of that needs to know an OLE frame's `images` entry is any
+    // different in kind from a `p:pic`'s.
+    images.extend(resolve_slide_ole_preview_images(
+        &lifted.tree,
+        &package,
+        part_name,
+        &xml_limits,
+    ));
 
     // `a:fillOverlay` gradients over blip-filled shapes (the v1
     // image-slot substitution `apply_fill_overlay_gradients`'s own doc

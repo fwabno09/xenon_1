@@ -27,8 +27,10 @@
 
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
+use xenon_model::rels::VML_DRAWING_RELATIONSHIP_TYPE;
 use xenon_model::tree::{Picture, Shape, ShapeNode, ShapeTree, SrcRect};
 use xenon_raster::backend::{BgFillRect as RasterBgFillRect, BgTileInfo as RasterBgTileInfo, ImageCrop};
+use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::RawTree;
 
 use crate::theme::{
@@ -36,6 +38,7 @@ use crate::theme::{
     bg_style_slot_blip_fill_rect, bg_style_slot_blip_tile, shape_blip_fill_grayscl,
     shape_blip_fill_rid, BgFillRect, BgTileInfo,
 };
+use crate::vml::vml_preview_relid;
 
 /// [`SrcRect`] (`xenon-model`'s own mined `p:blipFill/a:srcRect`) plus a
 /// `p:pic`'s own mined [`Picture::grayscale`] bit -> [`ImageCrop`]
@@ -144,6 +147,86 @@ fn collect_images(
             }
             ShapeNode::Group(g) => collect_images(&g.children, package, part_name, out),
             ShapeNode::Connector(_) | ShapeNode::GraphicFrame(_) => {}
+        }
+    }
+}
+
+/// [`resolve_slide_images`]'s own sibling for the OLE/embedded-object
+/// legacy-VML preview case (`xenon_core::vml`'s own module doc comment
+/// has the full mechanism): every `ShapeNode::GraphicFrame` on this slide
+/// whose own [`xenon_model::tree::GraphicFrame::ole_spid`] is `Some` AND
+/// whose slide authors a `vmlDrawing` relationship whose own VML part
+/// authors a `<v:shape id="spid">/<v:imagedata o:relid="…">` that itself
+/// resolves — through the VML part's OWN separate rels file — to a media
+/// part actually present in the package.
+///
+/// Returned in the exact same `(ObjectId, Vec<u8>, ImageCrop)` shape
+/// [`resolve_slide_images`] already returns its own `p:pic` bytes in
+/// (`ImageCrop::NONE` always — a VML legacy preview authors no
+/// `a:srcRect`/grayscale of its own to carry), so a caller can simply
+/// `extend` this straight into that same list: `xenon_raster::render::
+/// paint_scene`'s own `images` lookup then finds real bytes for exactly
+/// the OLE frames this resolves a preview for, painting them the same way
+/// a `p:pic` paints instead of falling through to `xenon_raster::
+/// placeholder::ole_object_placeholder`'s deterministic grid tile (that
+/// placeholder stays the correct paint for every OLE frame this function
+/// finds nothing for — a genuinely-no-preview frame, or one this reader's
+/// own disclosed narrow VML scope does not reach).
+///
+/// One `vmlDrawing` relationship is looked up once per slide (real
+/// fixtures author at most one per slide, shared across every OLE frame
+/// that slide has), not once per frame — a slide with no `vmlDrawing`
+/// relationship at all (no OLE content, or every OLE frame on it predates
+/// PowerPoint ever writing one) short-circuits before touching a single
+/// `GraphicFrame`.
+#[must_use]
+pub fn resolve_slide_ole_preview_images(
+    tree: &ShapeTree,
+    package: &Package,
+    part_name: &str,
+    xml_limits: &XmlLimits,
+) -> Vec<(ObjectId, Vec<u8>, ImageCrop)> {
+    let mut out = Vec::new();
+    let Some(vml_part_name) = package
+        .rel_graph()
+        .edges_from(part_name)
+        .into_iter()
+        .find(|e| e.type_uri == VML_DRAWING_RELATIONSHIP_TYPE)
+        .and_then(|e| e.navigable_target())
+    else {
+        return out;
+    };
+    let Some(vml_tree) = package.part(vml_part_name).and_then(|p| p.xml(xml_limits).ok()) else {
+        return out;
+    };
+    collect_ole_preview_images(&tree.shapes, package, vml_part_name, vml_tree, &mut out);
+    out
+}
+
+fn collect_ole_preview_images(
+    nodes: &[ShapeNode],
+    package: &Package,
+    vml_part_name: &str,
+    vml_tree: &RawTree,
+    out: &mut Vec<(ObjectId, Vec<u8>, ImageCrop)>,
+) {
+    for node in nodes {
+        match node {
+            ShapeNode::GraphicFrame(gf) => {
+                let Some(spid) = gf.ole_spid.as_deref() else {
+                    continue;
+                };
+                let Some(relid) = vml_preview_relid(vml_tree, spid) else {
+                    continue;
+                };
+                if let Some(bytes) = resolve_embed_bytes(package, vml_part_name, &relid) {
+                    out.push((gf.id, bytes, ImageCrop::NONE));
+                }
+            }
+            ShapeNode::Group(g) => {
+                collect_ole_preview_images(&g.children, package, vml_part_name, vml_tree, out);
+            }
+            ShapeNode::Shape(_) | ShapeNode::Connector(_) | ShapeNode::Picture(_) => {}
         }
     }
 }
@@ -485,6 +568,7 @@ mod tests {
   <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
   <Default Extension="xml" ContentType="application/xml"/>
   <Default Extension="png" ContentType="image/png"/>
+  <Default Extension="vml" ContentType="application/vnd.openxmlformats-officedocument.vmlDrawing"/>
 </Types>"#;
 
     const PKG_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -667,5 +751,198 @@ mod tests {
         assert_eq!(images.len(), 1);
         assert_eq!(images[0].0, ObjectId::from_key("a#1"));
         assert_eq!(images[0].1, media_bytes);
+    }
+
+    // ---------------------------------------------- OLE legacy-VML preview
+
+    fn graphic_frame_node_with_ole_spid(id_key: &str, ole_spid: Option<&str>) -> ShapeNode {
+        ShapeNode::GraphicFrame(xenon_model::tree::GraphicFrame {
+            id: ObjectId::from_key(id_key),
+            cnvpr_id: 1,
+            name: String::new(),
+            ph: None,
+            xfrm: None,
+            graphic_ref: Some(xenon_model::tree::GraphicRef {
+                uri: crate::shape_kind::OLE_OBJECT_GRAPHIC_DATA_URI.to_string(),
+            }),
+            ole_spid: ole_spid.map(str::to_string),
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        })
+    }
+
+    /// A real, minimal, in-memory `.pptx`-shaped OPC package carrying the
+    /// full `vmlDrawing` chain [`resolve_slide_ole_preview_images`]'s own
+    /// doc comment describes: the slide's own `vmlDrawing` relationship
+    /// -> `ppt/drawings/vmlDrawing1.vml`'s own `<v:shape id="…">/
+    /// <v:imagedata o:relid="rId1">` -> that VML part's OWN separate
+    /// rels file -> `ppt/media/image1.png`. `shape_id` is the exact
+    /// string the VML part's own `<v:shape id="…">` authors — a caller's
+    /// `GraphicFrame::ole_spid` need not match it, letting
+    /// [`resolve_slide_ole_preview_images_is_empty_when_the_spid_matches_no_vshape`]
+    /// reuse this same package with a deliberately different one.
+    fn package_with_one_ole_preview(shape_id: &str, preview_bytes: &[u8]) -> (Package, &'static str) {
+        let slide_rels = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+             <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n\
+             \x20 <Relationship Id=\"rId1\" Type=\"{VML_DRAWING_RELATIONSHIP_TYPE}\" \
+             Target=\"../drawings/vmlDrawing1.vml\"/>\n\
+             </Relationships>"
+        );
+        let vml_drawing = format!(
+            "<xml xmlns:v=\"urn:schemas-microsoft-com:vml\" \
+             xmlns:o=\"urn:schemas-microsoft-com:office:office\">\n\
+             \x20<v:shape id=\"{shape_id}\"><v:imagedata o:relid=\"rId1\"/></v:shape>\n\
+             </xml>"
+        );
+        let vml_rels: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image1.png"/>
+</Relationships>"#;
+        let members: Vec<(&str, &[u8])> = vec![
+            ("[Content_Types].xml", CT_XML),
+            ("_rels/.rels", PKG_RELS),
+            ("ppt/presentation.xml", b"<x/>"),
+            ("ppt/slides/slide1.xml", b"<x/>"),
+            ("ppt/slides/_rels/slide1.xml.rels", slide_rels.as_bytes()),
+            ("ppt/drawings/vmlDrawing1.vml", vml_drawing.as_bytes()),
+            ("ppt/drawings/_rels/vmlDrawing1.vml.rels", vml_rels),
+            ("ppt/media/image1.png", preview_bytes),
+        ];
+        let bytes = build_zip(&members);
+        let package = Package::open(
+            &bytes,
+            &xenon_opc::container::OpcLimits::default(),
+            &xenon_xml::guard::XmlLimits::default(),
+        )
+        .expect("a minimal, well-formed package must open");
+        (package, "/ppt/slides/slide1.xml")
+    }
+
+    /// The full-chain success proof: a `GraphicFrame` whose own
+    /// `ole_spid` matches the slide's `vmlDrawing` part's own `<v:shape
+    /// id="…">`, whose own `<v:imagedata o:relid="…">` resolves through
+    /// that VML part's OWN separate rels file to a real media part —
+    /// every link real, every id used exactly once for its own purpose
+    /// (never the slide's own rels file resolving the image directly).
+    #[test]
+    fn resolve_slide_ole_preview_images_resolves_the_real_bytes_through_the_full_vmldrawing_chain(
+    ) {
+        let preview_bytes = b"not really a png, just raw bytes to round-trip".to_vec();
+        let (package, part_name) = package_with_one_ole_preview("_x0000_s1", &preview_bytes);
+        let tree = ShapeTree {
+            shapes: vec![graphic_frame_node_with_ole_spid("a#1", Some("_x0000_s1"))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let xml_limits = xenon_xml::guard::XmlLimits::default();
+        let images = resolve_slide_ole_preview_images(&tree, &package, part_name, &xml_limits);
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].0, ObjectId::from_key("a#1"));
+        assert_eq!(
+            images[0].1, preview_bytes,
+            "the resolved bytes must be the VML-preview media part's own \
+             raw content, byte-for-byte, not re-encoded or otherwise altered"
+        );
+        assert_eq!(
+            images[0].2,
+            ImageCrop::NONE,
+            "a VML legacy preview authors no a:srcRect/grayscale of its \
+             own to carry"
+        );
+    }
+
+    #[test]
+    fn resolve_slide_ole_preview_images_is_empty_when_the_slide_has_no_vmldrawing_relationship_at_all(
+    ) {
+        // The exact package `resolve_slide_images`' own tests already use
+        // -- a real, openable package with an image rel, but never a
+        // `vmlDrawing`-typed one -- reused here rather than a fresh
+        // fixture, since the point is proving the *absence* of that
+        // relationship type short-circuits cleanly, not that some other
+        // part of the package is malformed.
+        let (package, part_name) = package_with_one_image(b"unused");
+        let tree = ShapeTree {
+            shapes: vec![graphic_frame_node_with_ole_spid("a#1", Some("_x0000_s1"))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let xml_limits = xenon_xml::guard::XmlLimits::default();
+        assert!(
+            resolve_slide_ole_preview_images(&tree, &package, part_name, &xml_limits).is_empty(),
+            "a slide with no vmlDrawing relationship at all must contribute \
+             no OLE-preview entry, never panic or fabricate bytes"
+        );
+    }
+
+    #[test]
+    fn resolve_slide_ole_preview_images_is_empty_when_the_spid_matches_no_vshape() {
+        let (package, part_name) =
+            package_with_one_ole_preview("_x0000_s1", b"unused preview bytes");
+        let tree = ShapeTree {
+            // The VML part's own <v:shape> authors id "_x0000_s1"; this
+            // frame's own ole_spid deliberately names a different value.
+            shapes: vec![graphic_frame_node_with_ole_spid("a#1", Some("_x0000_s999"))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let xml_limits = xenon_xml::guard::XmlLimits::default();
+        assert!(
+            resolve_slide_ole_preview_images(&tree, &package, part_name, &xml_limits).is_empty(),
+            "an ole_spid with no matching <v:shape id> in the resolved \
+             vmlDrawing part must contribute no entry"
+        );
+    }
+
+    #[test]
+    fn resolve_slide_ole_preview_images_skips_a_graphic_frame_with_no_ole_spid() {
+        // A chart-classified (or any non-OLE) GraphicFrame: ole_spid is
+        // always None for these (mine_ole_spid only ever finds a real
+        // p:oleObj inside an OLE-classified a:graphicData) -- proven here
+        // at this layer too, not just by construction at the lift layer,
+        // so a future change to this function cannot silently start
+        // resolving previews for frames that were never OLE at all.
+        let (package, part_name) = package_with_one_ole_preview("_x0000_s1", b"unused");
+        let tree = ShapeTree {
+            shapes: vec![graphic_frame_node_with_ole_spid("a#1", None)],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let xml_limits = xenon_xml::guard::XmlLimits::default();
+        assert!(
+            resolve_slide_ole_preview_images(&tree, &package, part_name, &xml_limits).is_empty()
+        );
+    }
+
+    #[test]
+    fn resolve_slide_ole_preview_images_descends_into_groups() {
+        let preview_bytes = b"grouped ole preview bytes".to_vec();
+        let (package, part_name) = package_with_one_ole_preview("_x0000_s1", &preview_bytes);
+        let group = ShapeNode::Group(GroupShape {
+            id: ObjectId::from_key("g#1"),
+            cnvpr_id: 1,
+            name: String::new(),
+            grp_sp_pr: None,
+            children: vec![graphic_frame_node_with_ole_spid("a#1", Some("_x0000_s1"))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        });
+        let tree = ShapeTree {
+            shapes: vec![group],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let xml_limits = xenon_xml::guard::XmlLimits::default();
+        let images = resolve_slide_ole_preview_images(&tree, &package, part_name, &xml_limits);
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].0, ObjectId::from_key("a#1"));
+        assert_eq!(images[0].1, preview_bytes);
     }
 }

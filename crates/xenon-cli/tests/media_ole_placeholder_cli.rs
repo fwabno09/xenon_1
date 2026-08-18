@@ -28,11 +28,66 @@
 //! `p:graphicFrame`/`a:graphicData`/`p:oleObj` added to the slide's own
 //! `p:spTree`, the same "hand-built but real-OPC-shaped" posture this
 //! workspace's own test helpers already establish.
+//!
+//! **This file's one exception to that posture, and why**: legacy-VML
+//! OLE-preview resolution (`xenon_core::vml`) is reachable only through a
+//! slide's own `vmlDrawing` relationship -> a `ppt/drawings/vmlDrawingN.
+//! vml` part -> that part's OWN separate `.rels` file -> a media part —
+//! a four-part chain a hand-built fixture could reproduce, but
+//! `Test_Examples/pptx/poi_45541_Footer.pptx` slide1 already authors
+//! exactly this chain, for real, as the genuine PowerPoint-authored file
+//! this whole round's fix was investigated against in the first place.
+//! [`xenon_render_paints_the_real_vml_preview_picture_for_a_real_ole_fixture`]
+//! reads it directly rather than transcribing a synthetic stand-in, via
+//! [`test_examples_pptx_path_or_skip`] (see its own doc comment for the
+//! graceful-skip contract every `Test_Examples/`-dependent test in this
+//! workspace shares).
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+}
+
+/// `Test_Examples/pptx/{name}`'s own resolved path — or, if the file
+/// isn't present on this machine, prints a clear `SKIPPED:` reason and
+/// returns `None` instead of panicking. A path, not bytes (unlike the
+/// `test_examples_pptx_or_skip`/`test_examples_file_or_skip` precedent
+/// `crates/xenon-core/tests/render_e2e.rs` already establishes for this
+/// exact corpus): this file's own `run_xenon` drives the compiled binary
+/// against a real on-disk path directly, with no need to first round-trip
+/// the (real, ~300KB) fixture's bytes through a scratch-dir copy of its
+/// own.
+///
+/// `Test_Examples/` is an ad hoc, untracked, NOT-rights-cleared local
+/// corpus (see `Test_Examples/README.md`): real-world files pulled from
+/// other projects' test suites for manual/local verification, explicitly
+/// kept out of git because their redistribution rights were never cleared
+/// for this project's own repo. A fresh `git clone` (and CI) never has
+/// it, so a test reading one of its files must degrade to a graceful,
+/// loudly-announced skip rather than fail the whole suite — the same
+/// "hermetic on a fresh checkout, fully exercised locally" contract
+/// `render_e2e.rs`'s own helper already established, independently
+/// duplicated here rather than shared across crates (this file's own
+/// module doc comment already states the "no shared `tests/common`
+/// module across separate integration-test compilation units" reason).
+fn test_examples_pptx_path_or_skip(name: &str) -> Option<PathBuf> {
+    let path = repo_root().join("Test_Examples").join("pptx").join(name);
+    if !path.exists() {
+        println!(
+            "SKIPPED: Test_Examples/pptx/{name} not present (ad hoc, untracked, \
+             not-rights-cleared local corpus -- see Test_Examples/README.md; \
+             this test only runs on a machine that has that folder populated)"
+        );
+        return None;
+    }
+    Some(path)
+}
 
 fn scratch_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("xenon-cli-test-{name}-{}", std::process::id()));
@@ -546,8 +601,74 @@ fn xenon_render_still_leaves_a_non_ole_graphic_frame_completely_blank() {
     );
 }
 
-// This file's own two render tests prove the placeholder paints (and is
-// correctly scoped to OLE only); they do **not** prove preservation on
+/// The real-world, real-fixture proof: `Test_Examples/pptx/
+/// poi_45541_Footer.pptx` slide1's own `p:oleObj spid="_x0000_s584709"
+/// r:id="rId4"` frame (`p:xfrm` off=(4038600,3733800) ext=(1066800,
+/// 1295400) EMU -> device px (424,392)-(536,528) at this file's own
+/// 9144000x6858000 EMU slide size and the CLI's default unscaled render)
+/// resolves, through its slide's own `vmlDrawing` relationship ->
+/// `ppt/drawings/vmlDrawing1.vml`'s own `<v:shape id="_x0000_s584709">/
+/// <v:imagedata o:relid="rId1">` -> that VML part's OWN separate rels
+/// file -> `ppt/media/image1.png` (confirmed by direct inspection: a
+/// real 324x389 PNG, the IADB globe emblem PowerPoint itself shows in
+/// this exact frame), to the real decoded picture — not
+/// `ole_object_placeholder`'s deterministic grid, and not a crash on a
+/// genuine, unmodified, real-world PowerPoint-authored file.
+#[test]
+fn xenon_render_paints_the_real_vml_preview_picture_for_a_real_ole_fixture() {
+    let Some(fixture) = test_examples_pptx_path_or_skip("poi_45541_Footer.pptx") else {
+        return;
+    };
+    let dir = scratch_dir("real_ole_preview");
+    let out = dir.join("out.png");
+
+    let output = run_xenon(&[
+        "render",
+        fixture.to_str().expect("utf8 path"),
+        "-o",
+        out.to_str().expect("utf8 path"),
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(out.exists());
+
+    let (w, h, rgba) = decode_png_file(&out);
+    assert_eq!(
+        (w, h),
+        (960, 720),
+        "the declared 9144000x6858000 EMU slide size at default scale"
+    );
+
+    // A 4px margin inside the frame's own exact (424,392)-(536,528) bounds.
+    let inside = distinct_colors_in_rect(w, &rgba, 428, 396, 532, 524);
+
+    // `ole_object_placeholder`'s own deterministic grid is exactly two
+    // colors (`xenon_raster::placeholder`'s own `GRID_LINE_RGBA`/
+    // `GRID_BACKGROUND_RGBA` constants) -- a real decoded photograph
+    // resolves to far more than that across a 100px+ interior, so this
+    // alone distinguishes "painted the real picture" from "painted the
+    // grid" without needing to replicate this engine's own image-
+    // resampling math to compare exact pixel values.
+    let grid_colors: std::collections::BTreeSet<[u8; 4]> = std::collections::BTreeSet::from([
+        round16([70, 110, 165, 255]),
+        round16([225, 230, 236, 255]),
+    ]);
+    assert!(
+        inside.len() > grid_colors.len() + 2 && !inside.is_subset(&grid_colors),
+        "the frame's interior must show a real decoded photograph's own \
+         many distinct colors, not the OLE grid placeholder's own two: \
+         {inside:?}"
+    );
+}
+
+// This file's own three render tests -- the first two proving the
+// placeholder paints and is correctly scoped to OLE only, the third
+// proving a real, resolvable legacy-VML preview paints the genuine
+// picture instead of that placeholder -- do **not** prove preservation on
 // their own -- a render call never touches the OPC/write layer at all.
 // The real byte-preservation proof (open a fixture carrying a real OLE
 // embeddings part, rewrite it via the actual OPC writer, reopen the

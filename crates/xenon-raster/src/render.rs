@@ -543,6 +543,45 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
     )
 }
 
+/// The shared "raw, still-encoded shape bytes -> paintable [`ImagePaint`]"
+/// decode dispatch, factored out of what used to be [`paint_scene`]'s own
+/// per-shape `images` lookup closure so its own OLE/embedded-object
+/// preview branch (see that branch's own comment on why it needs this
+/// exact chain, not a drifting second copy) can decode a resolved
+/// legacy-VML preview identically to how any ordinary `p:pic` decodes.
+/// PNG first, then, only on PNG failure, JPEG, then, only if both of
+/// those fail, GIF (`media-intake-004-gif-raster-decode.md`'s own
+/// dispatch order) on the same raw bytes — no format sniffing/magic-byte
+/// detection for any of those three, just the decoders in sequence. Only
+/// if *all three* fail does a fourth, distinct check run: SPEC-17
+/// MEDIA-REQ-3's metafile placeholder — a recognized EMF/WMF signature
+/// paints the fixed deterministic hatch instead of leaving the shape
+/// blank; anything still unrecognized returns `None`, painting nothing
+/// for the caller's own per-shape fallback logic to decide.
+///
+/// `crop`'s `l`/`t`/`r`/`b` insets apply to every one of the three real-
+/// decode arms (`a:srcRect` only ever describes a real decoded image's
+/// own bounds), never to the synthetic metafile hatch fallback (that
+/// placeholder's own doc comment: it is never cropped); `crop.grayscale`
+/// applies once, to freshly-decoded pixels only, the same real-decode-
+/// arms-only scope.
+fn decode_paintable_image(raw_bytes: &[u8], crop: ImageCrop) -> Option<ImagePaint> {
+    crate::image::decode_png(raw_bytes)
+        .or_else(|| crate::image::decode_jpeg(raw_bytes))
+        .or_else(|| crate::image::decode_gif(raw_bytes))
+        .map(|mut img| {
+            img.crop = crop;
+            if crop.grayscale {
+                crate::image::apply_grayscale(&mut img.premultiplied_rgba);
+            }
+            img
+        })
+        .or_else(|| {
+            crate::placeholder::sniff_metafile(raw_bytes)
+                .map(|_kind| crate::placeholder::metafile_placeholder())
+        })
+}
+
 /// Runs the whole paint pipeline (geometry resolution through every
 /// shape's own fill/gradient/stroke/glyph-run/image paint, RN-REQ-17
 /// z-order) and hands back the finalized straight-alpha RGBA8 pixel
@@ -775,8 +814,33 @@ fn paint_scene(
         // `crate::shape_kind::slide_unpaintable_ids`'s own doc comment
         // already established for why a `GraphicFrame` must never reach
         // the ordinary per-shape paint logic unfiltered.
+        //
+        // **A resolved legacy-VML preview wins over the deterministic
+        // grid tile, this round** (SPEC-17 MEDIA-REQ-3's own "poster
+        // honesty" placeholder, scoped correctly to the genuinely-no-
+        // preview case): `images` now carries a real entry for exactly
+        // the OLE frames `xenon_core::image::
+        // resolve_slide_ole_preview_images` resolved a `vmlDrawing`
+        // preview for (that function's own doc comment has the full
+        // mechanism) — checked here, via the identical
+        // [`decode_paintable_image`] dispatch an ordinary `p:pic` decodes
+        // through (a real WMF-format legacy preview, `Test_Examples/pptx/
+        // poi_45541_Footer.pptx` slide8's own `ppt/media/image2.wmf`,
+        // must reach the same metafile-hatch fallback a plain `p:pic`
+        // with identical bytes would, not some OLE-specific alternative).
+        // An id in `ole_placeholders` with no `images` entry at all, or
+        // one whose bytes [`decode_paintable_image`] itself cannot make
+        // sense of, still falls through to `ole_object_placeholder`'s
+        // grid tile exactly as before this addition.
         if ole_placeholders.contains(&src.id) {
-            backend.fill_quad_image(&quad, &crate::placeholder::ole_object_placeholder());
+            let preview = images
+                .iter()
+                .find(|(id, _, _)| *id == src.id)
+                .and_then(|(_, raw_bytes, crop)| decode_paintable_image(raw_bytes, *crop));
+            match &preview {
+                Some(image) => backend.fill_quad_image(&quad, image),
+                None => backend.fill_quad_image(&quad, &crate::placeholder::ole_object_placeholder()),
+            }
             continue;
         }
         let fill = fills.iter().find(|(id, _)| *id == src.id).map(|&(_, f)| f);
@@ -823,75 +887,35 @@ fn paint_scene(
         // Painted before fill/stroke (a picture's own image content sits
         // where a shape's `fill` would; its own stroke, if any, is still
         // a border painted on top by the `match kind` block below) —
-        // decoded here, per shape, from the shape's own raw bytes (see
-        // this function's own sibling entry point's doc comment for why
-        // decode happens at this layer, not upstream). Tries PNG first,
-        // then, only on PNG failure, JPEG, then, only if both of those
-        // fail, GIF (`media-intake-004-gif-raster-decode.md`'s own named
-        // dispatch choice, extending `media-intake-002-jpeg-raster-
-        // decode.md`'s original "try PNG, then JPEG" shape by one more
-        // link) on the same raw bytes — no format sniffing/magic-byte
-        // detection for any of those three, just the decoders in
-        // sequence. Only if *all three* fail does a fourth, distinct
-        // check run: SPEC-17 MEDIA-REQ-3's metafile placeholder (see this
-        // function's own sibling entry point's doc comment for the full
-        // account) — a recognized EMF/WMF signature paints the fixed
-        // deterministic hatch instead of leaving the shape blank; anything
-        // still unrecognized falls through to `None`, painting nothing,
-        // exactly as before this addition. `image` then gates `fill`/
-        // `gradient` below out
-        // entirely wherever it is `Some`: today a shape's `images`/
-        // `fills`/`gradients` entries never actually coexist in practice
-        // (`xenon-core::theme`'s own fill/gradient collectors explicitly
-        // skip `ShapeNode::Picture`, and gate a direct `a:blipFill` shape
-        // out of fill/gradient resolution too), but that is an invariant
-        // enforced in a *different crate*, not by this function's own
-        // logic — this explicit skip makes "an image (real or
-        // placeholder), if resolved, always wins over a fill/gradient
-        // for the same shape" a real property of this code, not merely
-        // an accident of what today's only caller happens to ever
-        // supply. Decoded once, painted per-`PathKind` arm below (not
-        // eagerly here) so `PathKind::Ellipse` can route to
-        // [`RasterBackend::fill_quad_ellipse_image`], every straight-edge
-        // polygon/arrow kind can route to
-        // [`RasterBackend::fill_quad_polygon_image`], and
-        // `PathKind::RoundRect` can route to
-        // [`RasterBackend::fill_quad_round_rect_image`], instead of the
-        // always-rectangular [`RasterBackend::fill_quad_image`] that only
-        // `PathKind::Rect` still uses unconditionally (`fill_quad_image`'s
-        // own doc comment names it as the one kind with no narrower
-        // outline to clip to).
+        // decoded here, per shape, from the shape's own raw bytes via the
+        // shared [`decode_paintable_image`] dispatch (see this function's
+        // own sibling entry point's doc comment for why decode happens at
+        // this layer, not upstream, and that helper's own doc comment for
+        // the exact PNG/JPEG/GIF/metafile-hatch dispatch order). `image`
+        // then gates `fill`/`gradient` below out entirely wherever it is
+        // `Some`: today a shape's `images`/`fills`/`gradients` entries
+        // never actually coexist in practice (`xenon-core::theme`'s own
+        // fill/gradient collectors explicitly skip `ShapeNode::Picture`,
+        // and gate a direct `a:blipFill` shape out of fill/gradient
+        // resolution too), but that is an invariant enforced in a
+        // *different crate*, not by this function's own logic — this
+        // explicit skip makes "an image (real or placeholder), if
+        // resolved, always wins over a fill/gradient for the same shape"
+        // a real property of this code, not merely an accident of what
+        // today's only caller happens to ever supply. Decoded once,
+        // painted per-`PathKind` arm below (not eagerly here) so
+        // `PathKind::Ellipse` can route to [`RasterBackend::
+        // fill_quad_ellipse_image`], every straight-edge polygon/arrow
+        // kind can route to [`RasterBackend::fill_quad_polygon_image`],
+        // and `PathKind::RoundRect` can route to [`RasterBackend::
+        // fill_quad_round_rect_image`], instead of the always-rectangular
+        // [`RasterBackend::fill_quad_image`] that only `PathKind::Rect`
+        // still uses unconditionally (`fill_quad_image`'s own doc comment
+        // names it as the one kind with no narrower outline to clip to).
         let image = images
             .iter()
             .find(|(id, _, _)| *id == src.id)
-            .and_then(|(_, raw_bytes, crop)| {
-                // `a:srcRect` only ever describes a real decoded image's
-                // own bounds -- applied to the three real-decode arms,
-                // never to the synthetic metafile hatch fallback (see that
-                // placeholder's own doc comment: it is never cropped).
-                crate::image::decode_png(raw_bytes)
-                    .or_else(|| crate::image::decode_jpeg(raw_bytes))
-                    .or_else(|| crate::image::decode_gif(raw_bytes))
-                    .map(|mut img| {
-                        img.crop = *crop;
-                        // `a:blip/a:grayscl`: applied once, here, to this
-                        // shape's own freshly-decoded pixels -- never to
-                        // the synthetic metafile hatch fallback below
-                        // (same "real-decode arms only" scope `a:srcRect`
-                        // just above already has), and never baked into
-                        // the shared decode functions themselves (the
-                        // same raw bytes may back another shape with
-                        // `grayscale: false`).
-                        if crop.grayscale {
-                            crate::image::apply_grayscale(&mut img.premultiplied_rgba);
-                        }
-                        img
-                    })
-                    .or_else(|| {
-                        crate::placeholder::sniff_metafile(raw_bytes)
-                            .map(|_kind| crate::placeholder::metafile_placeholder())
-                    })
-            });
+            .and_then(|(_, raw_bytes, crop)| decode_paintable_image(raw_bytes, *crop));
         // Outer drop shadow (`a:outerShdw`): painted immediately BEFORE
         // this shape's own image/fill/stroke, so the opaque shape covers
         // the ring stack's inner half — PowerPoint-equivalent occlusion
@@ -7496,6 +7520,175 @@ mod tests {
             colors.len() >= 2,
             "the overwriting placeholder must still be the genuine \
              structured hatch, not a flat color: {colors:?}"
+        );
+    }
+
+    /// The core discriminating test for this round's own addition
+    /// (SPEC-17 MEDIA-REQ-3's OLE "poster honesty" placeholder, now
+    /// correctly scoped to the genuinely-no-preview case): an id in
+    /// `ole_placeholders` with a real, resolvable `images` entry
+    /// (mirroring `xenon_core::image::resolve_slide_ole_preview_images`'s
+    /// own output shape — a legacy VML preview decoded through the exact
+    /// same `p:pic`-style bytes) must paint that real picture, not
+    /// [`crate::placeholder::ole_object_placeholder`]'s deterministic
+    /// grid tile — while the identical shape with no `images` entry at
+    /// all still falls back to the grid exactly as before this addition.
+    #[test]
+    fn ole_placeholder_id_with_a_resolved_image_entry_paints_the_real_picture_not_the_grid() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 381_000, // 40px
+            slide_h_emu: 381_000, // 40px
+            shapes: vec![shape("a#1", (0, 0), (381_000, 381_000))],
+            notes: vec![],
+        };
+        // A real, small, encoded PNG (2x2, solid opaque red) -- the same
+        // "real encoder round-trip, not a hand-built ImagePaint" posture
+        // `image_reaches_the_backend_through_the_richest_entry_point_and_
+        // paints_real_pixels`'s own doc comment states, standing in for
+        // `resolve_slide_ole_preview_images`'s own resolved VML-preview
+        // bytes.
+        let mut png_bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png_bytes, 2, 2);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().expect("valid header");
+            let red_pixels = [255u8, 0, 0, 255].repeat(4);
+            writer
+                .write_image_data(&red_pixels)
+                .expect("valid image data");
+        }
+
+        let without_images = render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_and_ole_placeholders(
+            &resolved, &[], &[], &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[], &[],
+            &[], &[id],
+        )
+        .expect("renders with no images entry at all");
+        let with_resolved_image = render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_and_ole_placeholders(
+            &resolved, &[], &[], &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[], &[],
+            &[(id, png_bytes, ImageCrop::NONE)], &[id],
+        )
+        .expect("renders with a resolved image entry for the OLE-placeholder id");
+
+        let decode = |bytes: &[u8]| -> (u32, u32, Vec<u8>) {
+            let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let (w, h) = (reader.info().width, reader.info().height);
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            reader.next_frame(&mut buf).expect("decode frame");
+            (w, h, buf)
+        };
+        let (w, h, without_buf) = decode(&without_images);
+        let (_, _, with_buf) = decode(&with_resolved_image);
+        let without_colors = distinct_interior_colors(w, h, &without_buf, 4);
+        let with_colors = distinct_interior_colors(w, h, &with_buf, 4);
+
+        assert!(
+            without_colors.len() >= 2,
+            "sanity: with no images entry, an OLE-placeholder id must \
+             still paint the real, genuinely structured grid placeholder, \
+             unchanged from before this round: {without_colors:?}"
+        );
+        assert_eq!(
+            with_colors,
+            std::collections::BTreeSet::from([round16([255, 0, 0, 255])]),
+            "a resolved images entry must paint the real decoded picture \
+             (flat solid red, stretched from the 2x2 source) across the \
+             whole interior and nothing else -- not the grid placeholder, \
+             not a blend of the two: {with_colors:?}"
+        );
+        assert_ne!(
+            with_colors, without_colors,
+            "a resolved image entry must change what paints at this id \
+             relative to the no-preview baseline"
+        );
+    }
+
+    /// The mechanism-preserving case a real WMF-format legacy OLE preview
+    /// exercises (`Test_Examples/pptx/poi_45541_Footer.pptx` slide8's own
+    /// `ppt/media/image2.wmf`, reached through its own `vmlDrawing2.vml`):
+    /// an `ole_placeholders` id whose own `images` entry is real WMF
+    /// bytes (not PNG/JPEG/GIF) must reach [`crate::placeholder::
+    /// metafile_placeholder`]'s hatch — the identical fallback an
+    /// ordinary, non-OLE `p:pic` with the same bytes already reaches —
+    /// never [`crate::placeholder::ole_object_placeholder`]'s own grid.
+    /// [`decode_paintable_image`]'s own doc comment states this
+    /// precedence as its whole reason for existing; this pins it as an
+    /// observable property of the real public entry point, byte-for-byte,
+    /// not just that one internal function's own contract.
+    #[test]
+    fn ole_placeholder_id_with_a_wmf_backed_images_entry_paints_the_metafile_hatch_not_the_ole_grid(
+    ) {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 381_000,
+            slide_h_emu: 381_000,
+            shapes: vec![shape("a#1", (0, 0), (381_000, 381_000))],
+            notes: vec![],
+        };
+        let wmf_bytes = REAL_BARE_WMF_PREFIX.to_vec();
+
+        let ole_with_wmf = render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_and_ole_placeholders(
+            &resolved, &[], &[], &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[], &[],
+            &[(id, wmf_bytes.clone(), ImageCrop::NONE)], &[id],
+        )
+        .expect("renders an OLE-placeholder id with a WMF-backed images entry");
+        let plain_shape_with_wmf =
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
+                &resolved, &[], &[], &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[], &[],
+                &[(id, wmf_bytes, ImageCrop::NONE)],
+            )
+            .expect("renders an ordinary (non-OLE) shape with the identical WMF-backed images entry");
+
+        assert_eq!(
+            ole_with_wmf, plain_shape_with_wmf,
+            "an OLE-placeholder id with a WMF-backed images entry must \
+             render byte-identical output to an ordinary shape given the \
+             identical entry -- both must reach the same metafile-hatch \
+             fallback, never some OLE-specific alternative"
+        );
+    }
+
+    /// The regression guard: an `ole_placeholders` id whose own `images`
+    /// entry is present but undecodable by every recognized format (not
+    /// PNG/JPEG/GIF, and not a recognized EMF/WMF signature either) must
+    /// still fall back to [`crate::placeholder::ole_object_placeholder`]'s
+    /// grid tile, byte-identical to having no `images` entry for that id
+    /// at all — proving [`decode_paintable_image`]'s own `None` case (not
+    /// just its `Some` case) is wired correctly into the OLE branch's own
+    /// fallback, never silently left blank.
+    #[test]
+    fn ole_placeholder_id_with_an_undecodable_images_entry_still_falls_back_to_the_grid() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 381_000,
+            slide_h_emu: 381_000,
+            shapes: vec![shape("a#1", (0, 0), (381_000, 381_000))],
+            notes: vec![],
+        };
+        let bmp_like: Vec<u8> = b"BM".iter().chain([0u8; 32].iter()).copied().collect();
+        assert!(crate::image::decode_png(&bmp_like).is_none());
+        assert!(crate::image::decode_jpeg(&bmp_like).is_none());
+        assert!(crate::image::decode_gif(&bmp_like).is_none());
+        assert!(crate::placeholder::sniff_metafile(&bmp_like).is_none());
+
+        let no_images_entry = render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_and_ole_placeholders(
+            &resolved, &[], &[], &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[], &[],
+            &[], &[id],
+        )
+        .expect("renders with no images entry at all");
+        let with_undecodable_entry = render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_and_ole_placeholders(
+            &resolved, &[], &[], &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[], &[],
+            &[(id, bmp_like, ImageCrop::NONE)], &[id],
+        )
+        .expect("renders with an undecodable images entry for the OLE-placeholder id");
+
+        assert_eq!(
+            no_images_entry, with_undecodable_entry,
+            "an undecodable images entry must fall back to the exact same \
+             grid placeholder as having no images entry at all -- never \
+             blank, and never a crash"
         );
     }
 }
