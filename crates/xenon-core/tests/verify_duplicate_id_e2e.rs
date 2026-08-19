@@ -181,7 +181,17 @@ fn verify_document_finds_a_real_duplicate_cnvpr_id_on_the_correct_slide() {
 
     let report = verify_document(&derived_bytes).expect("verify the derived, still-valid deck");
     assert_eq!(report.document.slide_count, 3);
-    assert!(report.skipped_detectors.is_empty());
+    // A sibling round wired the `checks` filter and made skipped_detectors[]
+    // always name the two genuinely-unimplemented classes (overflow,
+    // font-substitution), independent of any filter -- duplicate-id itself
+    // has a real detector and ran, so it must NOT appear here.
+    assert_eq!(
+        report.skipped_detectors,
+        vec![
+            "overflow:not_implemented".to_string(),
+            "font-substitution:not_implemented".to_string(),
+        ],
+    );
 
     let dup: Vec<_> = report
         .diagnostics

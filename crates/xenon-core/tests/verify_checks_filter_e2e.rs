@@ -215,6 +215,12 @@ fn checks_limited_to_collision_reports_only_collision_and_names_every_other_clas
     );
 
     // --- every other class is named in skipped_detectors[], `:filtered` ---
+    // Includes the 4 Appendix E semantic-oracle classes a sibling round
+    // widened DiagnosticClass with (invalid-value, placeholder-orphan,
+    // duplicate-id, autofit-mismatch) -- duplicate-id now has a real
+    // detector, but `checks: ["collision"]` still excludes it, so it is
+    // correctly `:filtered` here too, same as every other non-requested
+    // class, real detector or not.
     for class in [
         "off-slide",
         "contrast",
@@ -222,6 +228,10 @@ fn checks_limited_to_collision_reports_only_collision_and_names_every_other_clas
         "broken-reference",
         "unsupported-script",
         "unsupported-feature",
+        "invalid-value",
+        "placeholder-orphan",
+        "duplicate-id",
+        "autofit-mismatch",
     ] {
         assert!(
             json.contains(&format!("\"{class}:filtered\"")),
@@ -252,9 +262,10 @@ fn checks_limited_to_collision_reports_only_collision_and_names_every_other_clas
         "report_json: {json}"
     );
 
-    // exactly 8 skipped_detectors entries: the 6 filtered classes above +
-    // the 2 always-unimplemented classes -- no per-slide degradation
-    // entries, since this deck opens and lifts cleanly.
+    // exactly 12 skipped_detectors entries: the 10 filtered classes above
+    // (6 original + 4 Appendix E semantic-oracle classes) + the 2
+    // always-unimplemented classes -- no per-slide degradation entries,
+    // since this deck opens and lifts cleanly.
     let skipped_start = json
         .find("\"skipped_detectors\":[")
         .expect("skipped_detectors field present");
@@ -265,8 +276,8 @@ fn checks_limited_to_collision_reports_only_collision_and_names_every_other_clas
     let skipped_segment = &json[skipped_start..=skipped_end];
     assert_eq!(
         skipped_segment.matches(',').count() + 1,
-        8,
-        "skipped_detectors[] must name exactly 8 classes: {skipped_segment}"
+        12,
+        "skipped_detectors[] must name exactly 12 classes: {skipped_segment}"
     );
 }
 
