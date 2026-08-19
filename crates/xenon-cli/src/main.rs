@@ -74,22 +74,20 @@
 //! `xenon-core` for the same ARCH-REQ-1 reason `render`'s own module doc
 //! comment already states -- this crate cannot reach `xenon-model`
 //! directly) and reports the three-fact summary, human-readable by default
-//! or as a single JSON object with `--json`. Narrower than SPEC-11's own
-//! "Self-contained machine-output contract" section in one documented way:
-//! that section says a failed operation's error record belongs on
-//! **stdout** as its own JSON document under `--json` (`"the error-0.1
-//! record on exit 2"`). At the time this paragraph was first written, this
-//! codebase had no published `error-0.1` schema at all; as of `xenon
-//! schema --kind error` (landed a later run, see this module's own
-//! top-of-file doc comment) that is no longer true -- a derived
-//! `error-0.1.schema.json` document now exists and [`XnError::record`]
-//! already builds the exact shape it describes. `open`'s own error path is
-//! left as it was regardless (a human-readable message to stderr in both
-//! modes, `--json` or not): wiring `open --json`'s failure case onto
-//! stdout's error record is a real, separable change to this command's own
-//! behavior, out of scope for the schema-publication work that closed the
-//! other half of this gap, and not attempted here rather than done
-//! partially. `-` for `FILE` reads the package from stdin (CLI-REQ-9,
+//! or as a single JSON object with `--json`. SPEC-11's own "Self-contained
+//! machine-output contract" section says a failed operation's error record
+//! belongs on **stdout** as its own JSON document under `--json` (`"the
+//! error-0.1 record on exit 2"`); this paragraph used to record that gap as
+//! open in two halves (no published `error-0.1` schema at all, and even
+//! after `xenon schema --kind error` published one, `open --json`'s own
+//! failure branch still not wired onto it). Both halves are closed now: a
+//! derived `error-0.1.schema.json` document exists, [`XnError::record`]
+//! already builds the exact shape it describes, and a failed `open --json`
+//! now prints that record ([`xenon_core::open::CliOpenError::record`], via
+//! this module's own [`emit_json_error_record`]) to stdout in addition to
+//! the unchanged, still-human-readable stderr line -- `--json` or not, the
+//! stderr line and the exit code are byte-for-byte what they were before
+//! this closed. `-` for `FILE` reads the package from stdin (CLI-REQ-9,
 //! landed a later run via the shared [`read_input_bytes`] helper) --
 //! `render`, `inspect`, `verify`, `thumbnails`, `serialize`, and `edit`
 //! (its own `FILE` argument, not `--txn`) share the identical support.
@@ -135,13 +133,13 @@
 //! module follows the v1.9 `inspect` name, per this run's own assignment
 //! and the "Self-contained machine-output contract" section's own
 //! single-document-commands list (which names `inspect`, not `read`).
-//! Narrower than SPEC-11's full citation in the same two documented ways
-//! `open` already has: `inspect --json` still prints a human-readable
-//! message to stderr on failure rather than an `error-0.1` record on
-//! stdout (see `open`'s own paragraph above for why -- unchanged by
-//! `xenon schema --kind error` landing later -- for the same reason), and
-//! no `--query`/`--kind`/`--paginate` selection surface (always the full
-//! slide/master/notes-master list, no NDJSON streaming).
+//! Narrower than SPEC-11's full citation in one remaining documented way
+//! (a second, the `error-0.1` stdout record on failure, was closed the same
+//! run as `open`'s own -- `inspect --json` prints
+//! [`xenon_core::inspect::CliInspectError::record`] to stdout on failure
+//! now, identically to `open`): no `--query`/`--kind`/`--paginate`
+//! selection surface (always the full slide/master/notes-master list, no
+//! NDJSON streaming).
 //!
 //! `inspect`'s own `--json` shape embeds real, package-authored part names
 //! verbatim (unlike `open`'s own `{slides,parts,variant}` shape, where
@@ -234,10 +232,12 @@
 //!   tolerances or limits-profile registry, and `--bundle`'s job is
 //!   already done by the separate `xenon debug-bundle --op verify`
 //!   command that landed earlier.
-//! - **No `error-0.1` record on stdout for exit 2** -- the identical,
-//!   already-documented gap `open` and `inspect` have (no such schema is
-//!   published anywhere in this workspace); a failed run prints a
-//!   human-readable, `E_*`-leading line on stderr in both modes.
+//! - ~~No `error-0.1` record on stdout for exit 2~~ -- closed: the identical
+//!   gap `open`/`inspect` also had is closed for all three the same run
+//!   ([`emit_json_error_record`], this module's own top-of-file doc
+//!   comment). A failed `verify --json` run now prints
+//!   [`XnError::record`]'s own bytes to stdout in addition to the
+//!   unchanged, still-human-readable `E_*`-leading stderr line.
 //! - **Three of SPEC-06's nine diagnostic classes do not exist**
 //!   (`xenon_core::verify`'s own module doc comment records which: as of
 //!   this writing, `off-slide`, `collision` (DX-A2), `reading-order`
@@ -808,7 +808,12 @@ fn run_open(args: &[String]) -> ExitCode {
             // `CliOpenError`'s own `Display` already does this (it wraps
             // `PackageError`, whose `Display` emits `E_MALFORMED_REQUIRED`
             // or the container layer's own `E_NOT_OPC`/`E_ENCRYPTED`/
-            // `E_RESOURCE`).
+            // `E_RESOURCE`). Under `--json`, the same failure's API-REQ-27
+            // record also goes to stdout (SPEC-11's own "Self-contained
+            // machine-output contract" -- see this module's top-of-file
+            // doc comment, `open`'s own paragraph, for the gap this
+            // closes); the stderr line above is unchanged either way.
+            emit_json_error_record(parsed.json, &e.record());
             eprintln!("xenon open: {e}");
             return ExitCode::from(2);
         }
@@ -916,7 +921,10 @@ fn run_inspect(args: &[String]) -> ExitCode {
         Ok(v) => v,
         Err(e) => {
             // CLI-REQ-2: exit-2 failures name an E_* code on stderr, same
-            // as `run_open`'s own identical handling.
+            // as `run_open`'s own identical handling -- including the
+            // `--json` error-0.1 record now closing the identical gap
+            // `run_open` itself just closed.
+            emit_json_error_record(parsed.json, &e.record());
             eprintln!("xenon inspect: {e}");
             return ExitCode::from(2);
         }
@@ -1168,7 +1176,10 @@ fn run_verify(args: &[String]) -> ExitCode {
             // crate naming the type (which is why the grep-claim in
             // `xenon_core::error`'s own test doc comment -- "xenon-cli
             // never names XnError" -- stays true after this command
-            // landed).
+            // landed). Under `--json`, the same `XnError`'s own
+            // pre-built API-REQ-27 record also goes to stdout -- the
+            // identical gap `open`/`inspect` just closed, closed here too.
+            emit_json_error_record(parsed.json, e.record());
             eprintln!("xenon verify: {e}");
             return ExitCode::from(2);
         }
@@ -1666,25 +1677,48 @@ fn xn_error_exit_code(e: &XnError) -> u8 {
     }
 }
 
+/// SPEC-11's own "Self-contained machine-output contract" (quoted in this
+/// module's top-of-file doc comment, `open`'s own paragraph: "the error-0.1
+/// record on exit 2"): under `--json`, a failed operation's error record
+/// belongs on stdout as its own JSON document. `record` is always an
+/// already-built API-REQ-27 record -- [`XnError::record`] itself, or one of
+/// [`xenon_core::open::CliOpenError::record`]/
+/// [`xenon_core::inspect::CliInspectError::record`]'s identical-shape
+/// equivalent for the two commands whose failure type isn't `XnError`
+/// directly -- never reshaped here (CLI-REQ-3/CLI-REQ-10).
+///
+/// This is additive only: it prints to stdout when (and only when) `json`
+/// is true, and never touches the existing human-readable stderr line or
+/// the exit code every call site already had -- both stay exactly what
+/// they were before this helper existed, `--json` or not.
+fn emit_json_error_record(json: bool, record: &str) {
+    if json {
+        println!("{record}");
+    }
+}
+
 /// Open one `.pptx` byte blob as an [`Engine`], with the API-REQ-28
 /// attachment grammar spelled the one way this CLI ever spells it
 /// (`blobs[0].name == "document"`, no further attachments, no open
-/// options). Shared by `thumbnails` and `serialize` so the two cannot
-/// drift apart on the envelope. `command` is only used to prefix the
-/// stderr line.
-fn open_engine_for(command: &str, bytes: &[u8]) -> Result<Engine, u8> {
+/// options). Shared by `thumbnails`/`serialize`/`edit`/`timeline` so the
+/// four cannot drift apart on the envelope.
+///
+/// Returns the engine's own [`XnError`] on failure rather than printing or
+/// picking an exit code itself: three of the four callers (`serialize`,
+/// `edit`, `timeline`) also need to gate an `error-0.1` record on their own
+/// `--json` flag ([`emit_json_error_record`]), which this shared helper has
+/// no way to know about without a parameter every non-`--json` caller
+/// (`thumbnails`) would have to pass as a constant `false` -- returning the
+/// typed error and letting each of the four call sites print it themselves
+/// matches every other failure branch in this file already, and keeps this
+/// helper's contract (\"open the blob, or hand back why not\") unchanged by
+/// a flag it does not itself own.
+fn open_engine_for(bytes: &[u8]) -> Result<Engine, XnError> {
     let blobs = [Blob {
         name: "document",
         bytes,
     }];
-    Engine::open(&blobs, "{}").map_err(|e| {
-        // CLI-REQ-2: an exit-2 failure names its `E_*` code on stderr --
-        // `XnError`'s own `Display` is `"{name} ({stage}): {message}"`, so
-        // the catalog symbol is already in the text.
-        let code = xn_error_exit_code(&e);
-        eprintln!("xenon {command}: {e}");
-        code
-    })
+    Engine::open(&blobs, "{}")
 }
 
 struct ThumbnailArgs {
@@ -1821,9 +1855,18 @@ fn run_thumbnails(args: &[String]) -> ExitCode {
         }
     };
 
-    let mut engine = match open_engine_for("thumbnails", &bytes) {
+    let mut engine = match open_engine_for(&bytes) {
         Ok(e) => e,
-        Err(code) => return ExitCode::from(code),
+        Err(e) => {
+            // CLI-REQ-2: an exit-2 failure names its `E_*` code on stderr.
+            // `thumbnails` has no `--json` mode at all (this module's own
+            // top-of-file doc comment), so there is no error-0.1 record to
+            // gate here -- unlike the identical open-failure branch in
+            // `serialize`/`edit`/`timeline` below.
+            let code = xn_error_exit_code(&e);
+            eprintln!("xenon thumbnails: {e}");
+            return ExitCode::from(code);
+        }
     };
 
     // The ONE index conversion in this command. SPEC-11's CLI surface is
@@ -1995,11 +2038,13 @@ fn parse_serialize_args(args: &[String]) -> Result<SerializeArgs, String> {
 ///
 /// Exit codes: 0 the round trip completed (**not** "the deck is clean" --
 /// see the caveat); 2 the engine said no (package will not open; an
-/// `E_SERIALIZE`/`E_RESOURCE`/`E_NOT_OPC` from the writer); 3 usage; 4 the
-/// input could not be read or `-o` could not be written. Exit 1 is
-/// unreachable from this command today, deliberately -- the spec's own
-/// exit-1 trigger is `unexplained > 0`, and no detector produces findings
-/// to count.
+/// `E_SERIALIZE`/`E_RESOURCE`/`E_NOT_OPC` from the writer -- under
+/// `--json`, the failing `XnError`'s own API-REQ-27 record goes to stdout,
+/// [`emit_json_error_record`], the identical gap `open`/`inspect`/`verify`
+/// already closed); 3 usage; 4 the input could not be read or `-o` could
+/// not be written. Exit 1 is unreachable from this command today,
+/// deliberately -- the spec's own exit-1 trigger is `unexplained > 0`, and
+/// no detector produces findings to count.
 fn run_serialize(args: &[String]) -> ExitCode {
     let parsed = match parse_serialize_args(args) {
         Ok(p) => p,
@@ -2017,15 +2062,21 @@ fn run_serialize(args: &[String]) -> ExitCode {
         }
     };
 
-    let mut engine = match open_engine_for("serialize", &bytes) {
+    let mut engine = match open_engine_for(&bytes) {
         Ok(e) => e,
-        Err(code) => return ExitCode::from(code),
+        Err(e) => {
+            let code = xn_error_exit_code(&e);
+            emit_json_error_record(parsed.json, e.record());
+            eprintln!("xenon serialize: {e}");
+            return ExitCode::from(code);
+        }
     };
 
     let (out_bytes, loss_json) = match engine.serialize() {
         Ok(pair) => pair,
         Err(e) => {
             let code = xn_error_exit_code(&e);
+            emit_json_error_record(parsed.json, e.record());
             eprintln!("xenon serialize: {e}");
             return ExitCode::from(code);
         }
@@ -2218,7 +2269,11 @@ fn parse_edit_args(args: &[String]) -> Result<EditArgs, String> {
 /// `E_INVALID_ARG` at its own `apply_transaction` stage -- a malformed
 /// `--txn` file is the caller's mistake, not the document's, the same
 /// `render`-established precedent [`xn_error_exit_code`] already encodes);
-/// 4 `FILE`/`--txn` could not be read, or `-o` could not be written.
+/// 4 `FILE`/`--txn` could not be read, or `-o` could not be written. Under
+/// `--json`, any failed `apply_transaction` call (exit 1 or 2 alike) also
+/// puts the engine's own API-REQ-27 record on stdout
+/// ([`emit_json_error_record`]) -- the identical gap `open`/`inspect`/
+/// `verify`/`serialize` already closed.
 fn run_edit(args: &[String]) -> ExitCode {
     let parsed = match parse_edit_args(args) {
         Ok(p) => p,
@@ -2244,9 +2299,14 @@ fn run_edit(args: &[String]) -> ExitCode {
         }
     };
 
-    let mut engine = match open_engine_for("edit", &bytes) {
+    let mut engine = match open_engine_for(&bytes) {
         Ok(e) => e,
-        Err(code) => return ExitCode::from(code),
+        Err(e) => {
+            let code = xn_error_exit_code(&e);
+            emit_json_error_record(parsed.json, e.record());
+            eprintln!("xenon edit: {e}");
+            return ExitCode::from(code);
+        }
     };
 
     let result_json = match engine.apply_transaction(&txn_json) {
@@ -2256,7 +2316,12 @@ fn run_edit(args: &[String]) -> ExitCode {
             // same convention as every other command in this file. No
             // "per-op table (C.6.6)" exists to print instead -- see this
             // module's own top-of-file doc comment for why that citation
-            // cannot be honestly implemented.
+            // cannot be honestly implemented. Under `--json`, the same
+            // `XnError`'s own API-REQ-27 record also goes to stdout --
+            // regardless of which exit code below actually fires, since
+            // every one of them represents this same real
+            // `apply_transaction` failure.
+            emit_json_error_record(parsed.json, e.record());
             eprintln!("xenon edit: {e}");
             if parsed.out.is_none() {
                 // SPEC-11's own edit-citation sentence: "rejection ...
@@ -2631,12 +2696,19 @@ struct TimelineArgs {
     /// `--slide` flag in this file uses. Converted to the engine's 0-based
     /// index exactly once, in [`run_timeline`].
     slide_1based: u32,
+    /// Still a no-op for a *successful* compile ([`run_timeline`]'s own doc
+    /// comment states why), but no longer discarded: a FAILED compile now
+    /// gates its `error-0.1` record on this flag, the identical
+    /// `--json`-gated stdout behavior every other command in this file
+    /// already has on its own failure path.
+    json: bool,
 }
 
 /// Hand-rolled flag parsing, same posture as [`parse_render_args`]'s own
-/// doc comment. `--json` is accepted and silently ignored -- see
-/// [`run_timeline`]'s own doc comment for why this command has only one
-/// output shape to print in either mode.
+/// doc comment. `--json` no longer parses to nothing -- see
+/// [`run_timeline`]'s own doc comment for the one place it now matters
+/// (the failure path) and the one place it still does not (a successful
+/// compile's single output shape).
 ///
 /// `--slide 0` is rejected here as a usage error, the same posture
 /// [`parse_thumbnails_args`] already takes and for the same reason
@@ -2644,6 +2716,7 @@ struct TimelineArgs {
 fn parse_timeline_args(args: &[String]) -> Result<TimelineArgs, String> {
     let mut file: Option<String> = None;
     let mut slide: Option<u32> = None;
+    let mut json = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -2658,7 +2731,7 @@ fn parse_timeline_args(args: &[String]) -> Result<TimelineArgs, String> {
                     .map_err(|_| format!("--slide value {v:?} is not a non-negative integer"))?;
                 slide = Some(n);
             }
-            "--json" => {}
+            "--json" => json = true,
             other if other.starts_with('-') => {
                 return Err(format!("unrecognized flag {other:?}"));
             }
@@ -2680,7 +2753,11 @@ fn parse_timeline_args(args: &[String]) -> Result<TimelineArgs, String> {
                 .to_string(),
         );
     }
-    Ok(TimelineArgs { file, slide_1based })
+    Ok(TimelineArgs {
+        file,
+        slide_1based,
+        json,
+    })
 }
 
 /// `xenon timeline FILE [--slide N] [--json]` (SPEC-11's own command
@@ -2689,17 +2766,24 @@ fn parse_timeline_args(args: &[String]) -> Result<TimelineArgs, String> {
 /// (App L C.2 / API-REQ-18), which owns the whole `xenon-anim` compile;
 /// this file adds no compilation capability of its own (CLI-INV-1).
 ///
-/// **`--json` is accepted but changes nothing.** Unlike `verify`/`inspect`/
-/// `serialize`, whose SPEC-11 rows literally say "... JSON (`--json`) or
-/// human summary", this row's own "Output/exit" column names exactly one
-/// shape -- "IR JSON" -- with no alternate human form documented anywhere.
-/// So this command prints the same thing in either mode:
-/// `Engine::compile_timeline`'s own JSON document, verbatim, on stdout,
-/// nothing else (CLI-REQ-3/8). `--json` is still parsed and accepted --
-/// CLI-REQ-8 lists `timeline` among the "single-document commands", so a
-/// script that always passes the flag must not be refused -- it is simply
-/// a no-op here, unlike its meaningful use in `open`/`inspect`/`verify`/
-/// `serialize` above.
+/// **`--json` changes nothing about a SUCCESSFUL compile's output.** Unlike
+/// `verify`/`inspect`/`serialize`, whose SPEC-11 rows literally say "...
+/// JSON (`--json`) or human summary", this row's own "Output/exit" column
+/// names exactly one shape -- "IR JSON" -- with no alternate human form
+/// documented anywhere. So a successful run prints the same thing in either
+/// mode: `Engine::compile_timeline`'s own JSON document, verbatim, on
+/// stdout, nothing else (CLI-REQ-3/8). `--json` is still parsed and
+/// accepted -- CLI-REQ-8 lists `timeline` among the "single-document
+/// commands", so a script that always passes the flag must not be refused.
+///
+/// **`--json` DOES gate the failure path**, same as every other command in
+/// this file: SPEC-11's own "Self-contained machine-output contract"
+/// names this as a real, separate half of the same contract, not tied to
+/// whether a command has an alternate human success shape to switch away
+/// from -- a failed compile under `--json` now puts the engine's own
+/// API-REQ-27 error record on stdout ([`emit_json_error_record`]) in
+/// addition to the unchanged stderr line, the identical gap `open`/
+/// `inspect`/`verify`/`serialize`/`edit` already closed.
 ///
 /// **The honesty this command is required to carry**, per this run's own
 /// brief: [`TIMELINE_PARTIAL_IR_CAVEAT`] goes to stderr on every successful
@@ -2731,9 +2815,14 @@ fn run_timeline(args: &[String]) -> ExitCode {
         }
     };
 
-    let mut engine = match open_engine_for("timeline", &bytes) {
+    let mut engine = match open_engine_for(&bytes) {
         Ok(e) => e,
-        Err(code) => return ExitCode::from(code),
+        Err(e) => {
+            let code = xn_error_exit_code(&e);
+            emit_json_error_record(parsed.json, e.record());
+            eprintln!("xenon timeline: {e}");
+            return ExitCode::from(code);
+        }
     };
 
     // The ONE index conversion in this command -- see
@@ -2745,6 +2834,7 @@ fn run_timeline(args: &[String]) -> ExitCode {
         Ok(doc) => doc,
         Err(e) => {
             let code = xn_error_exit_code(&e);
+            emit_json_error_record(parsed.json, e.record());
             eprintln!("xenon timeline: {e}");
             if e.code() == XnCode::Range.as_i32() {
                 eprintln!(

@@ -126,6 +126,24 @@ impl core::fmt::Display for CliInspectError {
 
 impl std::error::Error for CliInspectError {}
 
+impl CliInspectError {
+    /// The API-REQ-27 `error-0.1` JSON record for this failure -- identical
+    /// rationale to [`crate::open::CliOpenError::record`] (this type's own
+    /// doc comment already states this is the same shape/reason
+    /// `CliOpenError` wraps `PackageError`). Stage `"inspect"`, not
+    /// `"open"`: the same stage-naming convention
+    /// [`crate::verify::verify_document`]'s own `map_package_error("verify",
+    /// ...)` call already establishes for a `Package::open` failure reached
+    /// from a non-`open` command -- the stage names the command the caller
+    /// actually ran, not the internal call that happened to fail.
+    #[must_use]
+    pub fn record(&self) -> String {
+        crate::error::map_package_error("inspect", &self.0)
+            .record()
+            .to_string()
+    }
+}
+
 /// Open `pptx_bytes` and compute [`InspectView`] -- the entire `xenon
 /// inspect` composition; `xenon-cli`'s own `run_inspect` does nothing but
 /// call this, map `Ok`/`Err` to an exit code, and format the result

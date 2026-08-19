@@ -303,6 +303,51 @@ fn a_non_opc_input_is_an_engine_error_naming_its_catalog_code() {
     );
 }
 
+/// SPEC-11's own "Self-contained machine-output contract": under `--json`,
+/// a failed operation's error record belongs on stdout as its own JSON
+/// document -- the identical gap `open_cli.rs`/`inspect_cli.rs`/
+/// `verify_cli.rs` each pin closed, checked here for `serialize`'s own
+/// `open_engine_for` failure branch. `a_non_opc_input_is_an_engine_error_
+/// naming_its_catalog_code` above (no `--json`) already pins the
+/// unchanged stderr line and exit code.
+#[test]
+fn json_mode_non_opc_input_emits_an_error_0_1_record_on_stdout_exit_2() {
+    let fixture = repo_root().join("Cargo.toml");
+    let output = run_xenon(&[
+        "serialize",
+        fixture.to_str().expect("utf8 path"),
+        "--check",
+        "--json",
+    ]);
+    assert_eq!(exit_code(&output), 2);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("E_NOT_OPC"),
+        "CLI-REQ-2: exit-2 failures must still name the E_* code on stderr, got: {stderr:?}"
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "CLI-REQ-8: --json stdout must carry exactly one document even on \
+         failure, got: {stdout:?}"
+    );
+    let doc = lines[0];
+    assert!(
+        doc.starts_with(r#"{"error_version":"0.1","code":"#),
+        "must be the real error-0.1 envelope, got: {doc:?}"
+    );
+    assert!(doc.contains(r#""name":"E_NOT_OPC""#), "got: {doc:?}");
+    // Stage is `"open"`, not `"serialize"`: this failure is
+    // `open_engine_for`'s shared `Engine::open` call, whose own
+    // `map_package_error("open", ...)` call site names the stage --
+    // `crates/xenon-core/src/engine.rs`'s own `Engine::open`.
+    assert!(doc.contains(r#""stage":"open""#), "got: {doc:?}");
+    assert!(doc.ends_with(r#""details":{}}"#), "got: {doc:?}");
+}
+
 /// v1.9 exit-code matrix, slot 4: the input could not be read at all, so
 /// the engine never saw it.
 #[test]

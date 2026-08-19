@@ -149,6 +149,66 @@ fn open_corrupt_package_is_an_operation_error_exit_2_naming_an_e_star_code() {
     );
 }
 
+/// SPEC-11's own "Self-contained machine-output contract": under `--json`,
+/// a failed operation's error record belongs on stdout as its own JSON
+/// document (`"the error-0.1 record on exit 2"`). Checked against the real
+/// compiled binary's stdout, not just that the crate compiles: the record
+/// must be exactly one line, must be the real API-REQ-27 shape (the same
+/// six top-level keys `xenon_core::error::XnError::record`'s own test
+/// pins), and must name the real catalog code this exact failure produces
+/// -- while the previously-existing stderr line and exit code stay
+/// byte-for-byte what `open_corrupt_package_is_an_operation_error_exit_2_
+/// naming_an_e_star_code` (this file, no `--json`) already pins them to.
+#[test]
+fn open_json_corrupt_package_emits_an_error_0_1_record_on_stdout_exit_2() {
+    let dir = scratch_dir("open_json_corrupt_package");
+    let bogus = dir.join("bogus.pptx");
+    fs::write(&bogus, b"this is not a zip/opc container").expect("write bogus input");
+
+    let output = run_xenon(&["open", "--json", bogus.to_str().expect("utf8 path")]);
+    assert_eq!(
+        exit_code(&output),
+        2,
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // stderr is unchanged from the non-`--json` failure path: still the
+    // human-readable `E_*`-leading line, nothing removed or reshaped.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("E_NOT_OPC") || stderr.contains("E_MALFORMED_REQUIRED"),
+        "CLI-REQ-2: exit-2 failures must still name an E_* code on stderr, got: {stderr:?}"
+    );
+
+    // stdout now carries exactly one JSON document: the error-0.1 record,
+    // not the old empty stdout the non-`--json` failure path still has.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "CLI-REQ-8: --json stdout must carry exactly one document even on \
+         failure, got: {stdout:?}"
+    );
+    let doc = lines[0];
+    assert!(
+        doc.starts_with(r#"{"error_version":"0.1","code":"#),
+        "must be the real error-0.1 envelope, in API-REQ-27's own field \
+         order, got: {doc:?}"
+    );
+    assert!(
+        doc.contains(r#""name":"E_NOT_OPC""#) || doc.contains(r#""name":"E_MALFORMED_REQUIRED""#),
+        "the record's own name field must name the real catalog code this \
+         failure produced, got: {doc:?}"
+    );
+    assert!(
+        doc.contains(r#""stage":"open""#),
+        "got: {doc:?}"
+    );
+    assert!(doc.ends_with(r#""details":{}}"#), "got: {doc:?}");
+}
+
 #[test]
 fn open_missing_file_argument_is_a_usage_error_exit_3() {
     let output = run_xenon(&["open"]);

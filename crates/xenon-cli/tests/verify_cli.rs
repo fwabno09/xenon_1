@@ -636,6 +636,48 @@ fn verify_non_opc_input_is_an_operation_error_exit_2_naming_an_e_star_code() {
     );
 }
 
+/// SPEC-11's own "Self-contained machine-output contract": under `--json`,
+/// a failed operation's error record belongs on stdout as its own JSON
+/// document. `verify_non_opc_input_is_an_operation_error_exit_2_naming_an_
+/// e_star_code` above (no `--json`) already pins that the non-`--json`
+/// failure path's stderr line and exit code, and that stdout stays empty;
+/// this is the same failure with `--json` added, pinning that stdout now
+/// carries the real `XnError::record()` bytes instead, while stderr and
+/// the exit code are unchanged.
+#[test]
+fn verify_json_non_opc_input_emits_an_error_0_1_record_on_stdout_exit_2() {
+    let dir = scratch_dir("non-opc-json");
+    let bogus = write_deck(&dir, "bogus.pptx", b"this is not a zip/opc container");
+    let output = run_xenon(&["verify", "--json", bogus.to_str().expect("utf8 path")]);
+
+    assert_eq!(exit_code(&output), 2);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("E_NOT_OPC") || stderr.contains("E_MALFORMED_REQUIRED"),
+        "CLI-REQ-2: exit-2 failures must still name an E_* code on stderr, got: {stderr:?}"
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "CLI-REQ-8: --json stdout must carry exactly one document even on \
+         failure, got: {stdout:?}"
+    );
+    let doc = lines[0];
+    assert!(
+        doc.starts_with(r#"{"error_version":"0.1","code":"#),
+        "must be the real error-0.1 envelope, got: {doc:?}"
+    );
+    assert!(
+        doc.contains(r#""name":"E_NOT_OPC""#) || doc.contains(r#""name":"E_MALFORMED_REQUIRED""#),
+        "got: {doc:?}"
+    );
+    assert!(doc.contains(r#""stage":"verify""#), "got: {doc:?}");
+    assert!(doc.ends_with(r#""details":{}}"#), "got: {doc:?}");
+}
+
 /// A file this process could not read never reached the engine, so it is
 /// I/O (4), not an engine finding (2) -- the v1.9 exit-code matrix's own
 /// category 4 ("file unreadable"), the same reading `open`/`inspect`
