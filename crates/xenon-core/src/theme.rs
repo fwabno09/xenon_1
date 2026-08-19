@@ -1104,6 +1104,98 @@ pub fn resolve_master_tx_style_color(
     ))
 }
 
+/// [`crate::text::default_text_style_algn`]'s own text-COLOR sibling --
+/// `ppt/presentation.xml`'s `p:defaultTextStyle`, scanned the identical
+/// `a:lvlNpPr` -> `a:defRPr` -> `a:solidFill` -> [`color_ref_in`] way
+/// [`master_tx_style_solid_fill`] scans a master `p:txStyles` list, minus
+/// that function's own leading `{title,body,other}Style` selection step --
+/// `p:defaultTextStyle` is one unkeyed `CT_TextListStyle`, not three lists
+/// keyed by placeholder type, the same "no `ph_type` argument at all"
+/// shape [`default_text_style_algn`]'s own doc comment already establishes
+/// for alignment. `None` at any missing step (no `p:defaultTextStyle` at
+/// all, no entry at this exact level, no `a:defRPr/a:solidFill` there, an
+/// unsupported color kind, or an unresolvable scheme name) -- every one of
+/// those is "nothing to inherit at this tier", never fabricated, the same
+/// posture every other reader in this chain already takes.
+#[must_use]
+pub fn default_text_style_solid_fill(presentation_tree: &RawTree, level: u8) -> Option<FillRef> {
+    let text = std::str::from_utf8(presentation_tree.src()).ok()?;
+    let style_start = find_tag_start(text, "defaultTextStyle")?;
+    let style_end = find_tag_close(text, style_start, "defaultTextStyle")?;
+    let style_text = &text[style_start..style_end];
+    let lvl_tag = lvl_ppr_tag_name(level);
+    let lvl_start = find_tag_start(style_text, &lvl_tag)?;
+    let lvl_end = find_tag_close(style_text, lvl_start, &lvl_tag)?;
+    let lvl_text = &style_text[lvl_start..lvl_end];
+    let def_rpr_start = find_tag_start(lvl_text, "defRPr")?;
+    let def_rpr_end = find_tag_close(lvl_text, def_rpr_start, "defRPr")?;
+    let def_rpr_text = &lvl_text[def_rpr_start..def_rpr_end];
+    let solid_fill_start = find_tag_start(def_rpr_text, "solidFill")?;
+    let solid_fill_end = find_tag_close(def_rpr_text, solid_fill_start, "solidFill")?;
+    color_ref_in(&def_rpr_text[solid_fill_start..solid_fill_end])
+}
+
+/// Fully resolve [`default_text_style_solid_fill`]'s own base color +
+/// LR-A2 transform chain -- the `p:defaultTextStyle` analog of
+/// [`resolve_master_tx_style_color`]. `None` under the same conditions
+/// that function's own doc comment lists.
+///
+/// **ECMA-376's actual terminal color fallback, reached only when a run's
+/// own direct color, its shape's `p:style/a:fontRef`, the matching
+/// placeholder shape's own `a:lstStyle` chain, AND
+/// [`resolve_master_tx_style_color`] all resolve nothing** -- applies
+/// identically regardless of placeholder type, or to a shape with none at
+/// all ([`crate::text::resolve_shape_text_runs`]'s own `placeholder_color`
+/// computation reaches this tier unconditionally, not gated on
+/// `shape.ph`, the same "not placeholder-gated" shape
+/// [`default_text_style_algn`]'s own doc comment already establishes for
+/// alignment).
+///
+/// **Why this tier, not [`resolve_master_tx_style_color`]'s own
+/// `otherStyle`, is the one a genuinely non-placeholder shape must fall
+/// through to**: already proven, independently, by
+/// [`default_text_style_algn`]'s own fixture
+/// (`Test_Examples/pptx/poi_45541_Footer.pptx` slide1) -- that deck's
+/// master `p:otherStyle` names `algn="l"` while its own
+/// `p:defaultTextStyle` names `algn="ctr"`, and real PowerPoint renders
+/// centered, proving a shape with no `p:ph` at all never reaches
+/// `p:txStyles`, master-tier or not. `crate::text`'s own
+/// `resolve_slide_text_runs_with_chain_does_not_fabricate_a_master_txstyles_color_for_a_non_placeholder_shape`
+/// test pins the color half of that same rule directly (asserting
+/// [`DEFAULT_TEXT_COLOR`]-equivalent behavior, not a master `otherStyle`
+/// color, for exactly this shape).
+///
+/// **The real, pixel-verified gap this tier itself closes**:
+/// `Test_Examples/pptx/lo_sd_tdf123684.pptx` slide1's own "TextBox 3" -- a
+/// genuinely non-placeholder shape (`<p:cNvSpPr txBox="1"/>`, no `p:ph`
+/// child at all) whose six runs are bare `<a:rPr lang="en-US" .../>`, no
+/// color anywhere in their own chain. Real PowerPoint renders them white;
+/// this deck's own `ppt/presentation.xml`'s
+/// `p:defaultTextStyle/a:lvl1pPr/a:defRPr/a:solidFill` names
+/// `<a:schemeClr val="tx1"/>`, which this slide's inverted `p:clrMap`
+/// (`bg1="dk1" tx1="lt1"`) resolves to the deck's own "Ion" theme `lt1`
+/// slot (`FFFFFF`) -- the exact color real PowerPoint renders. (This
+/// fixture's own master `p:otherStyle` happens to name the identical
+/// `tx1`/`sz="1800"` pair, so a fix routed through that tier instead would
+/// have passed this one deck by coincidence while still failing the
+/// general, `poi_45541_Footer.pptx`-proven rule above -- see
+/// [`crate::text::default_text_style_sz_centipt`]'s own doc comment for
+/// the size-tier half of that same coincidence.)
+#[must_use]
+pub fn default_text_style_color(
+    presentation_tree: &RawTree,
+    level: u8,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedColor> {
+    let fill_ref = default_text_style_solid_fill(presentation_tree, level)?;
+    let rgb = resolve_fill_color_ref(&fill_ref.base, clr_map, scheme)?;
+    Some(apply_color_transforms(
+        (rgb.r, rgb.g, rgb.b),
+        &fill_ref.transforms,
+    ))
+}
+
 /// `a:fmtScheme/a:fillStyleLst`'s `idx`-th entry (1-based, ECMA's
 /// convention â€” `idx == 0` always means "no fill" and is never looked up
 /// here), as the arena index of its `<a:schemeClr val="phClr">` color
@@ -6309,6 +6401,128 @@ mod tests {
                 a: 255
             },
             "a real 50% tint must actually lighten black, not resolve to the untransformed base"
+        );
+    }
+
+    // -- default_text_style_solid_fill / default_text_style_color --
+
+    /// [`master_tree_with`]'s `p:presentation`/`p:defaultTextStyle`
+    /// counterpart -- same minimal-wrapper shape, for this tier's own
+    /// tests (`crate::text::tests::presentation_tree_with_default_text_style`
+    /// duplicates this again, one module-privacy boundary further out --
+    /// same tradeoff `master_tree_with`'s own doc comment already takes).
+    fn presentation_tree_with(default_text_style_xml: &[u8]) -> RawTree {
+        let mut xml: Vec<u8> = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">"#
+            .to_vec();
+        xml.extend_from_slice(default_text_style_xml);
+        xml.extend_from_slice(b"</p:presentation>");
+        RawTree::parse(&xml, &XmlLimits::default()).expect("parses")
+    }
+
+    /// `Test_Examples/pptx/lo_sd_tdf123684.pptx`'s own real
+    /// `ppt/presentation.xml` `<p:defaultTextStyle><a:lvl1pPr algn="l">
+    /// <a:defRPr sz="1800"><a:solidFill><a:schemeClr val="tx1"/>` verbatim
+    /// (minus the sibling `a:lvl2pPr`..`a:lvl9pPr` entries, irrelevant at
+    /// level 0) -- this deck's own non-placeholder `TextBox 3` color,
+    /// previously unreachable by any resolver in this crate (see this
+    /// function's own doc comment for the full root-cause account).
+    #[test]
+    fn default_text_style_solid_fill_reads_the_real_lo_sd_tdf123684_entry() {
+        let presentation = presentation_tree_with(
+            br#"<p:defaultTextStyle><a:lvl1pPr marL="0" algn="l"><a:defRPr sz="1800" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill></a:defRPr></a:lvl1pPr></p:defaultTextStyle>"#,
+        );
+        assert_eq!(
+            default_text_style_solid_fill(&presentation, 0),
+            Some(FillRef {
+                base: FillColorRef::Scheme("tx1".to_string()),
+                transforms: vec![],
+            })
+        );
+    }
+
+    /// A presentation part with no `p:defaultTextStyle` element at all (a
+    /// real, common case -- most decks in this corpus never explicitly
+    /// override PowerPoint's own built-in default) resolves `None`, never
+    /// a panic on the missing top-level search -- same posture
+    /// [`master_tx_style_solid_fill_none_when_no_txstyles_at_all`] already
+    /// establishes for its own master-tier sibling.
+    #[test]
+    fn default_text_style_solid_fill_none_when_no_default_text_style_at_all() {
+        let presentation = presentation_tree_with(b"");
+        assert_eq!(default_text_style_solid_fill(&presentation, 0), None);
+    }
+
+    /// A level with no matching `a:lvlNpPr` entry (level 1 requested, only
+    /// `a:lvl1pPr` authored) resolves `None` -- "nothing to inherit at
+    /// this level", same posture
+    /// [`master_tx_style_solid_fill_none_when_the_level_has_no_entry`]
+    /// already establishes for its own master-tier sibling.
+    #[test]
+    fn default_text_style_solid_fill_none_when_the_level_has_no_entry() {
+        let presentation = presentation_tree_with(
+            br#"<p:defaultTextStyle><a:lvl1pPr><a:defRPr><a:solidFill><a:srgbClr val="111111"/></a:solidFill></a:defRPr></a:lvl1pPr></p:defaultTextStyle>"#,
+        );
+        assert_eq!(default_text_style_solid_fill(&presentation, 1), None);
+    }
+
+    #[test]
+    fn default_text_style_color_applies_the_transform_chain_end_to_end() {
+        let (scheme, map) = scheme_and_map();
+        let presentation = presentation_tree_with(
+            br#"<p:defaultTextStyle><a:lvl1pPr><a:defRPr><a:solidFill><a:schemeClr val="tx1"><a:tint val="50000"/></a:schemeClr></a:solidFill></a:defRPr></a:lvl1pPr></p:defaultTextStyle>"#,
+        );
+        let expected = apply_color_transforms((0, 0, 0), &[ColorTransformOp::Tint(50_000)]);
+        assert_eq!(
+            default_text_style_color(&presentation, 0, &map, &scheme),
+            Some(expected)
+        );
+        assert_ne!(
+            expected,
+            ResolvedColor {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 255
+            },
+            "a real 50% tint must actually lighten black, not resolve to the untransformed base"
+        );
+    }
+
+    /// The real fixture, end to end: `Test_Examples/pptx/
+    /// lo_sd_tdf123684.pptx` slide1's own `p:defaultTextStyle` color
+    /// (`<a:schemeClr val="tx1"/>`, no transform), resolved through this
+    /// deck's own real, inverted `p:clrMap` (`bg1="dk1" tx1="lt1"` --
+    /// [`read_clr_map_reads_a_dark_slide_style_remapping`]'s own identical
+    /// mapping) and its "Ion" theme's own `lt1` slot (`FFFFFF`) -- white,
+    /// the exact color real PowerPoint renders this slide's six "Test"
+    /// runs. Deliberately NOT `tx1`'s usual dk1/black
+    /// ([`default_text_style_color_applies_the_transform_chain_end_to_end`]'s
+    /// own `scheme_and_map` mapping) -- this test's whole point is the
+    /// inverted mapping still resolving correctly through this tier.
+    #[test]
+    fn default_text_style_color_matches_the_lo_sd_tdf123684_fixture() {
+        let mut scheme = ColorScheme::default();
+        scheme.rgb[1] = Some(Rgb {
+            r: 0xFF,
+            g: 0xFF,
+            b: 0xFF,
+        }); // lt1 (the Ion theme's own real value)
+        let mut map = ClrMap::default();
+        map.target_slot[1] = Some("lt1"); // tx1 -> lt1, this deck's own inverted mapping
+        let presentation = presentation_tree_with(
+            br#"<p:defaultTextStyle><a:lvl1pPr algn="l"><a:defRPr sz="1800"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill></a:defRPr></a:lvl1pPr></p:defaultTextStyle>"#,
+        );
+        assert_eq!(
+            default_text_style_color(&presentation, 0, &map, &scheme),
+            Some(ResolvedColor {
+                r: 0xFF,
+                g: 0xFF,
+                b: 0xFF,
+                a: 255
+            }),
+            "tx1, through this deck's own inverted clrMap, must resolve white -- \
+             the real fixture's own previously-black \"Test\" runs"
         );
     }
 

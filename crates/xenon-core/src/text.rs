@@ -129,10 +129,10 @@ use xenon_xml::rawtree::{RawKind, RawTree};
 
 use crate::fonts::{family_for_typeface, FontFamily, CARLITO_REGULAR};
 use crate::theme::{
-    color_transform_ops_from_children, lst_style_level_outer_shadow, master_tx_style_outer_shadow,
-    parse_hex_rgb, preset_color_rgb, resolve_lst_style_level_color, resolve_master_tx_style_color,
-    resolve_scheme_color_name, resolve_shape_font_ref_color, run_direct_outer_shadow, ClrMap,
-    ColorScheme, FontScheme, ResolvedOuterShadow,
+    color_transform_ops_from_children, default_text_style_color, lst_style_level_outer_shadow,
+    master_tx_style_outer_shadow, parse_hex_rgb, preset_color_rgb, resolve_lst_style_level_color,
+    resolve_master_tx_style_color, resolve_scheme_color_name, resolve_shape_font_ref_color,
+    run_direct_outer_shadow, ClrMap, ColorScheme, FontScheme, ResolvedOuterShadow,
 };
 
 /// ECMA's own `a:rPr@sz` terminal default (`spec01.tex`'s `a:rPr` table:
@@ -2038,7 +2038,7 @@ pub fn resolve_slide_text_runs(
     clr_map: &ClrMap,
     scheme: &ColorScheme,
 ) -> Vec<ResolvedTextRun> {
-    resolve_slide_text_runs_inner(tree, None, None, None, None, clr_map, scheme)
+    resolve_slide_text_runs_inner(tree, None, None, None, None, None, clr_map, scheme)
 }
 
 /// [`resolve_slide_text_runs`], but with **placeholder text-size
@@ -2094,13 +2094,32 @@ pub fn resolve_slide_text_runs(
 /// categories already share). Either argument `None` simply skips that
 /// level's lookup (graceful degrade, same posture `master_tree: None`
 /// already has for the size tier) — never a panic or a fabricated color.
+///
+/// **Also threads `presentation_tree`** (`ppt/presentation.xml`'s own
+/// already-parsed [`RawTree`] — the same tree [`crate::render::
+/// resolve_slide_scene_with_theme`] already resolves once, via
+/// `presentation_raw_tree`, and passes to [`resolve_slide_paragraph_
+/// aligns_with_chain`] for its own `p:defaultTextStyle` alignment tier)
+/// down to [`crate::theme::default_text_style_color`]/
+/// [`default_text_style_sz_centipt`] — ECMA-376's actual terminal color/
+/// size fallback, tried for EVERY shape (placeholder or not), reached only
+/// when every tier above (including the master `p:txStyles` one) resolves
+/// nothing. `None` degrades both new tiers to a no-op, same graceful-
+/// degrade posture every other `Option` argument here already has. See
+/// [`crate::theme::default_text_style_color`]'s own doc comment for the
+/// real, pixel-verified gap this tier closes (`Test_Examples/pptx/
+/// lo_sd_tdf123684.pptx` slide1's own non-placeholder "TextBox 3") and why
+/// it is not instead routed through [`resolve_master_tx_style_color`]'s
+/// own `otherStyle`.
 #[must_use]
+#[allow(clippy::too_many_arguments)] // presentation_tree is the eighth -- see this function's own doc comment for why it's needed alongside the existing seven
 pub fn resolve_slide_text_runs_with_chain(
     tree: &ShapeTree,
     layout_tree: Option<&ShapeTree>,
     master_shape_tree: Option<&ShapeTree>,
     master_tree: Option<&RawTree>,
     slide_tree: Option<&RawTree>,
+    presentation_tree: Option<&RawTree>,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
 ) -> Vec<ResolvedTextRun> {
@@ -2110,6 +2129,7 @@ pub fn resolve_slide_text_runs_with_chain(
         master_shape_tree,
         master_tree,
         slide_tree,
+        presentation_tree,
         clr_map,
         scheme,
     )
@@ -2122,6 +2142,7 @@ fn resolve_slide_text_runs_inner(
     master_shape_tree: Option<&ShapeTree>,
     master_tree: Option<&RawTree>,
     slide_tree: Option<&RawTree>,
+    presentation_tree: Option<&RawTree>,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
 ) -> Vec<ResolvedTextRun> {
@@ -2136,6 +2157,7 @@ fn resolve_slide_text_runs_inner(
         master_shape_tree,
         master_tree,
         slide_tree,
+        presentation_tree,
         clr_map,
         scheme,
         upem,
@@ -2151,6 +2173,7 @@ fn collect_text_runs(
     master_shape_tree: Option<&ShapeTree>,
     master_tree: Option<&RawTree>,
     slide_tree: Option<&RawTree>,
+    presentation_tree: Option<&RawTree>,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
     upem: u16,
@@ -2165,6 +2188,7 @@ fn collect_text_runs(
                     master_shape_tree,
                     master_tree,
                     slide_tree,
+                    presentation_tree,
                     clr_map,
                     scheme,
                     upem,
@@ -2177,6 +2201,7 @@ fn collect_text_runs(
                     master_shape_tree,
                     master_tree,
                     slide_tree,
+                    presentation_tree,
                     clr_map,
                     scheme,
                     upem,
@@ -2216,13 +2241,14 @@ fn shape_normal_autofit_pct1000(body_pr: Option<&BodyPr>) -> Option<(i32, i32)> 
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // presentation_tree folded in alongside the existing 8 -- this run's own defaultTextStyle terminal-fallback source, see its two call sites below for why
 fn resolve_shape_text_runs(
     shape: &Shape,
     layout_tree: Option<&ShapeTree>,
     master_shape_tree: Option<&ShapeTree>,
     master_tree: Option<&RawTree>,
     slide_tree: Option<&RawTree>,
+    presentation_tree: Option<&RawTree>,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
     upem: u16,
@@ -2284,6 +2310,16 @@ fn resolve_shape_text_runs(
                     shape.ph.as_ref().zip(master_tree).and_then(|(ph, mt)| {
                         master_tx_style_sz_centipt(mt, ph.ph_type.as_deref(), level)
                     })
+                })
+                .or_else(|| {
+                    // ECMA-376's actual terminal size fallback, tried for
+                    // EVERY shape (placeholder or not) -- unlike every
+                    // tier above, not gated on `shape.ph` at all. See
+                    // [`default_text_style_sz_centipt`]'s own doc comment
+                    // for why this tier sits below (not instead of) the
+                    // master `p:txStyles` one just above.
+                    presentation_tree
+                        .and_then(|pt| default_text_style_sz_centipt(pt, level))
                 });
             // This run's own placeholder-chain text-color tier -- see
             // [`placeholder_lst_style_color`]'s own doc comment. Computed
@@ -2330,6 +2366,40 @@ fn resolve_shape_text_runs(
                             scheme,
                         )
                     })
+                })
+                .or_else(|| {
+                    // ECMA-376's actual terminal color fallback
+                    // (`ppt/presentation.xml`'s own `p:defaultTextStyle`)
+                    // -- tried for EVERY shape (placeholder or not),
+                    // unlike every tier above (all gated on `shape.ph`).
+                    //
+                    // **Real, pixel-verified gap**: `Test_Examples/pptx/
+                    // lo_sd_tdf123684.pptx` slide1's own "TextBox 3" -- a
+                    // genuinely non-placeholder shape (`shape.ph ==
+                    // None`), so neither tier above it ever even attempts
+                    // a lookup. Its six runs are bare `<a:rPr .../>`, no
+                    // color anywhere in their own chain, yet real
+                    // PowerPoint renders them white (this deck's own
+                    // `p:defaultTextStyle` names `<a:schemeClr
+                    // val="tx1"/>`, which its inverted `p:clrMap`
+                    // resolves to white) -- not opaque black, this whole
+                    // chain's previous terminal answer.
+                    //
+                    // **Deliberately not routed through
+                    // [`resolve_master_tx_style_color`]'s own `otherStyle`
+                    // tier just above, even though that tier's `ph_type:
+                    // None` would reach it just as easily**: see
+                    // [`crate::theme::default_text_style_color`]'s own doc
+                    // comment for the independent, already-pixel-verified
+                    // proof (`poi_45541_Footer.pptx`, `crate::text::
+                    // default_text_style_algn`'s own fixture) that a
+                    // genuinely non-placeholder shape never reaches
+                    // `p:txStyles` at all, master-tier or not -- and this
+                    // file's own `resolve_slide_text_runs_with_chain_does_
+                    // not_fabricate_a_master_txstyles_color_for_a_non_
+                    // placeholder_shape` test, which pins exactly that.
+                    presentation_tree
+                        .and_then(|pt| default_text_style_color(pt, level, clr_map, scheme))
                 });
             // This run's own placeholder-chain text-SHADOW tier --
             // [`ResolvedTextRun::shadow`]'s own doc comment has the full
@@ -2764,6 +2834,46 @@ fn default_text_style_algn(presentation_tree: &RawTree, level: u8) -> Option<Ali
         .find(|a| a.name.as_slice() == b"algn")
         .and_then(|a| std::str::from_utf8(&a.value_raw).ok())
         .and_then(align_kind_from_str)
+}
+
+/// [`default_text_style_algn`]'s own text-SIZE sibling -- the
+/// `p:defaultTextStyle` analog of [`master_tx_style_sz_centipt`], minus
+/// that function's own leading `ph_type`-keyed style-list selection step
+/// (same "one unkeyed `CT_TextListStyle`" shape [`default_text_style_algn`]'s
+/// own doc comment already establishes; [`crate::theme::default_text_style_color`]'s
+/// own doc comment has this reader's full "why not
+/// [`master_tx_style_sz_centipt`]'s own `otherStyle`" rationale, its color-
+/// tier sibling). `None` at any missing step (no `p:defaultTextStyle` at
+/// all, no entry at this exact level, no `defRPr`, no `@sz`, or an
+/// unparseable `@sz`) -- never fabricated, same posture
+/// [`master_tx_style_sz_centipt`] already takes.
+///
+/// **The analogous size-tier gap `crate::theme::default_text_style_color`'s
+/// own doc comment flags but cannot itself demonstrate**: `Test_Examples/
+/// pptx/lo_sd_tdf123684.pptx` slide1's own master `otherStyle` and its
+/// `ppt/presentation.xml` own `p:defaultTextStyle` happen to name the
+/// identical `sz="1800"` at level 0, so that one fixture's own pixels
+/// cannot distinguish this tier from the (wrong, for a non-placeholder
+/// shape) master one -- this reader exists so a future deck whose two
+/// sizes actually differ still resolves the real PowerPoint answer, the
+/// same "keep size and color on the identical tier chain" consistency
+/// [`resolve_shape_text_runs`]'s own `placeholder_sz_centipt`/
+/// `placeholder_color` pair already maintains for every earlier tier.
+fn default_text_style_sz_centipt(presentation_tree: &RawTree, level: u8) -> Option<i32> {
+    let root = presentation_tree.root_index();
+    let default_text_style =
+        find_first_by_local_name(presentation_tree, root, b"defaultTextStyle")?;
+    let lvl_tag = lvl_ppr_tag(level);
+    let lvl_node = find_first_by_local_name(presentation_tree, default_text_style, &lvl_tag)?;
+    let def_rpr = find_first_by_local_name(presentation_tree, lvl_node, b"defRPr")?;
+    let RawKind::Element { attrs, .. } = &presentation_tree.node(def_rpr).kind else {
+        return None;
+    };
+    attrs
+        .iter()
+        .find(|a| a.name.as_slice() == b"sz")
+        .and_then(|a| std::str::from_utf8(&a.value_raw).ok())
+        .and_then(|s| s.parse().ok())
 }
 
 #[allow(clippy::too_many_arguments)] // five more than the base 6 (title-aware terminal default + FIX-PLAN-001 §3.3's placeholder_sz_centipt + resolve_run_color_full's slide_tree + this run's own placeholder_color + placeholder_shadow, folded in alongside the shape reference that replaced the bare shape_id)
@@ -4063,7 +4173,16 @@ mod tests {
         let scheme = fixture_theme_scheme();
         let clr_map = fixture_clr_map();
         let runs =
-            resolve_slide_text_runs_with_chain(&tree, None, None, None, Some(&raw_tree), &clr_map, &scheme);
+            resolve_slide_text_runs_with_chain(
+                &tree,
+                None,
+                None,
+                None,
+                Some(&raw_tree),
+                None,
+                &clr_map,
+                &scheme,
+            );
         let brown = runs
             .iter()
             .find(|r| r.text == "brown")
@@ -4098,7 +4217,16 @@ mod tests {
         let scheme = fixture_theme_scheme();
         let clr_map = fixture_clr_map();
         let runs =
-            resolve_slide_text_runs_with_chain(&tree, None, None, None, Some(&raw_tree), &clr_map, &scheme);
+            resolve_slide_text_runs_with_chain(
+                &tree,
+                None,
+                None,
+                None,
+                Some(&raw_tree),
+                None,
+                &clr_map,
+                &scheme,
+            );
         let poi = runs
             .iter()
             .find(|r| r.text == "POI")
@@ -4209,6 +4337,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             &clr_map,
             &scheme,
         );
@@ -4258,6 +4387,7 @@ mod tests {
             &tree,
             Some(&layout_tree),
             Some(&master_tree),
+            None,
             None,
             None,
             &clr_map,
@@ -4310,6 +4440,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             &clr_map,
             &scheme,
         );
@@ -4351,6 +4482,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             &clr_map,
             &scheme,
         );
@@ -4384,6 +4516,7 @@ mod tests {
             None,
             None,
             Some(&master_tree),
+            None,
             None,
             &clr_map,
             &scheme,
@@ -4426,10 +4559,168 @@ mod tests {
             None,
             Some(&master_tree),
             None,
+            None,
             &clr_map,
             &scheme,
         );
         assert_eq!(runs[0].color, DEFAULT_TEXT_COLOR);
+    }
+
+    /// The presentation-level `p:defaultTextStyle` color tier -- ECMA's
+    /// actual terminal color fallback, consulted for EVERY shape, not just
+    /// placeholders, unlike [`resolve_master_tx_style_color`]'s own
+    /// `otherStyle` tier just above (which
+    /// [`resolve_slide_text_runs_with_chain_does_not_fabricate_a_master_
+    /// txstyles_color_for_a_non_placeholder_shape`] just above already
+    /// pins as unreachable for this exact shape). Mirrors
+    /// `resolve_slide_paragraph_aligns_with_chain_falls_through_to_the_
+    /// default_text_style_algn_tier_for_a_non_placeholder_shape` one
+    /// property category over.
+    #[test]
+    fn resolve_slide_text_runs_with_chain_falls_through_to_the_default_text_style_color_tier_for_a_non_placeholder_shape(
+    ) {
+        let (clr_map, scheme) = empty_clr_map_and_scheme();
+        let tree = shape_tree_of(vec![shape_with_body(
+            "s#1",
+            Some(text_body(vec![para_with_runs(vec![run_with("X", None)])])),
+        )]);
+        let presentation = presentation_tree_with_default_text_style(
+            r#"<p:defaultTextStyle><a:lvl1pPr><a:defRPr><a:solidFill><a:srgbClr val="778899"/></a:solidFill></a:defRPr></a:lvl1pPr></p:defaultTextStyle>"#,
+        );
+        let runs = resolve_slide_text_runs_with_chain(
+            &tree,
+            None,
+            None,
+            None,
+            None,
+            Some(&presentation),
+            &clr_map,
+            &scheme,
+        );
+        assert_eq!(
+            runs[0].color,
+            ResolvedColor {
+                r: 0x77,
+                g: 0x88,
+                b: 0x99,
+                a: 255,
+            },
+            "a non-placeholder shape must still resolve the presentation's own \
+             defaultTextStyle color, not fall all the way to the hardcoded \
+             terminal default"
+        );
+    }
+
+    /// `Test_Examples/pptx/lo_sd_tdf123684.pptx` slide1's own real
+    /// `ppt/theme/theme1.xml` `a:clrScheme` ("Ion": `lt1` = `sysClr window
+    /// lastClr FFFFFF`) and `ppt/slideMasters/slideMaster1.xml` `p:clrMap`
+    /// (`bg1="dk1" tx1="lt1" ...`) verbatim -- the identical inverted
+    /// mapping [`read_clr_map_reads_a_dark_slide_style_remapping`]
+    /// (`xenon_core::theme`'s own test module) already covers in
+    /// isolation, reused here end to end.
+    fn lo_sd_tdf123684_scheme_and_clr_map() -> (ColorScheme, ClrMap) {
+        let scheme_xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="Ion"><a:themeElements><a:clrScheme name="Ion"><a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1><a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1><a:dk2><a:srgbClr val="1E5155"/></a:dk2><a:lt2><a:srgbClr val="EBEBEB"/></a:lt2><a:accent1><a:srgbClr val="B01513"/></a:accent1><a:accent2><a:srgbClr val="EA6312"/></a:accent2><a:accent3><a:srgbClr val="E6B729"/></a:accent3><a:accent4><a:srgbClr val="6AAC90"/></a:accent4><a:accent5><a:srgbClr val="54849A"/></a:accent5><a:accent6><a:srgbClr val="9E5E9B"/></a:accent6><a:hlink><a:srgbClr val="58C1BA"/></a:hlink><a:folHlink><a:srgbClr val="9DFFCB"/></a:folHlink></a:clrScheme></a:themeElements></a:theme>"#;
+        let scheme_tree =
+            RawTree::parse(scheme_xml, &xenon_xml::guard::XmlLimits::default()).expect("parses");
+        let scheme = crate::theme::read_color_scheme(&scheme_tree).expect("clrScheme present");
+        let clr_map_xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:clrMap bg1="dk1" tx1="lt1" bg2="dk2" tx2="lt2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/></p:sldMaster>"#;
+        let clr_map_tree =
+            RawTree::parse(clr_map_xml, &xenon_xml::guard::XmlLimits::default()).expect("parses");
+        let clr_map = crate::theme::read_clr_map(&clr_map_tree).expect("clrMap present");
+        (scheme, clr_map)
+    }
+
+    /// The real fixture, end to end: `Test_Examples/pptx/
+    /// lo_sd_tdf123684.pptx` slide1's own non-placeholder "TextBox 3" (six
+    /// bare `<a:rPr lang="en-US" .../>` runs, no color anywhere in their
+    /// own chain). The deck's own master `p:otherStyle` names the same
+    /// `tx1`/`sz="1800"` pair its `p:defaultTextStyle` does -- included
+    /// here anyway, deliberately, so this test cannot pass by accident
+    /// from that unreachable tier; see [`crate::theme::
+    /// default_text_style_color`]'s own doc comment for the
+    /// `poi_45541_Footer.pptx`-proven reason it truly is unreachable for a
+    /// shape like this one. Only the presentation's own
+    /// `p:defaultTextStyle`, resolved through this slide's own real,
+    /// inverted `p:clrMap` (`bg1="dk1" tx1="lt1"`), names the real
+    /// PowerPoint answer: white.
+    #[test]
+    fn resolve_slide_text_runs_with_chain_default_text_style_tier_matches_the_lo_sd_tdf123684_fixture(
+    ) {
+        let (scheme, clr_map) = lo_sd_tdf123684_scheme_and_clr_map();
+        let master_tree = master_tree_with_tx_styles(
+            r#"<p:txStyles><p:otherStyle><a:lvl1pPr marL="0" algn="l"><a:defRPr sz="1800"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill></a:defRPr></a:lvl1pPr></p:otherStyle></p:txStyles>"#,
+        );
+        let presentation = presentation_tree_with_default_text_style(
+            r#"<p:defaultTextStyle><a:lvl1pPr marL="0" algn="l"><a:defRPr sz="1800"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill></a:defRPr></a:lvl1pPr></p:defaultTextStyle>"#,
+        );
+        let tree = shape_tree_of(vec![shape_with_body(
+            "s#1",
+            Some(text_body(vec![para_with_runs(vec![run_with("Test", None)])])),
+        )]);
+        let runs = resolve_slide_text_runs_with_chain(
+            &tree,
+            None,
+            None,
+            Some(&master_tree),
+            None,
+            Some(&presentation),
+            &clr_map,
+            &scheme,
+        );
+        assert_eq!(
+            runs[0].color,
+            ResolvedColor {
+                r: 0xFF,
+                g: 0xFF,
+                b: 0xFF,
+                a: 255,
+            },
+            "a non-placeholder TextBox with no color anywhere in its own chain \
+             must resolve white via this deck's own tx1/inverted-clrMap \
+             defaultTextStyle, not the hardcoded opaque-black terminal default"
+        );
+    }
+
+    /// [`default_text_style_sz_centipt`]'s own non-placeholder-shape proof
+    /// -- [`master_tx_style_sz_centipt`]'s own `otherStyle` tier names a
+    /// deliberately DIFFERENT size (`sz="1400"`) than `p:defaultTextStyle`
+    /// (`sz="2600"`) here, unlike `Test_Examples/pptx/
+    /// lo_sd_tdf123684.pptx`'s own fixture (where the two coincide at
+    /// `sz="1800"` -- see [`default_text_style_sz_centipt`]'s own doc
+    /// comment) -- so this test alone proves the tier selection, not
+    /// merely a value that happens to match either tier by coincidence.
+    #[test]
+    fn resolve_slide_text_runs_with_chain_falls_through_to_the_default_text_style_sz_tier_for_a_non_placeholder_shape(
+    ) {
+        let (clr_map, scheme) = empty_clr_map_and_scheme();
+        let tree = shape_tree_of(vec![shape_with_body(
+            "s#1",
+            Some(text_body(vec![para_with_runs(vec![run_with("X", None)])])),
+        )]);
+        let master_tree = master_tree_with_tx_styles(
+            r#"<p:txStyles><p:otherStyle><a:lvl1pPr><a:defRPr sz="1400"/></a:lvl1pPr></p:otherStyle></p:txStyles>"#,
+        );
+        let presentation = presentation_tree_with_default_text_style(
+            r#"<p:defaultTextStyle><a:lvl1pPr><a:defRPr sz="2600"/></a:lvl1pPr></p:defaultTextStyle>"#,
+        );
+        let runs = resolve_slide_text_runs_with_chain(
+            &tree,
+            None,
+            None,
+            Some(&master_tree),
+            None,
+            Some(&presentation),
+            &clr_map,
+            &scheme,
+        );
+        assert_eq!(
+            runs[0].sz_centipt, 2600,
+            "a non-placeholder shape must resolve the presentation's own \
+             defaultTextStyle size (2600), not the unreachable master \
+             otherStyle size (1400) nor the flat terminal default (1800)"
+        );
     }
 
     #[test]
@@ -5418,6 +5709,7 @@ mod tests {
             Some(&layout_tree),
             Some(&master_shapes),
             Some(&master),
+            None,
             None,
             &clr_map,
             &scheme,

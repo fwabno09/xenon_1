@@ -1084,13 +1084,22 @@ pub fn resolve_slide_scene_with_theme(
     // geometry chain, `resolve_scene_with_chain`'s own two arguments) are
     // reused unchanged as the placeholder text-COLOR chain's own
     // `a:lstStyle` source (`placeholder_lst_style_color`) -- no new part
-    // lookup or lift needed here either.
+    // lookup or lift needed here either. `presentation_raw` (computed
+    // above, alongside `master_raw`/`theme_raw` -- see this function's own
+    // earlier comment on that `let`) doubles as this chain's own
+    // `p:defaultTextStyle` color/size terminal-fallback source, for a
+    // non-placeholder shape (or a placeholder one whose own chain up
+    // through the master resolves nothing either) -- see
+    // `crate::theme::default_text_style_color`'s own doc comment for the
+    // real fixture bug it closes (`lo_sd_tdf123684.pptx` slide1's own
+    // non-placeholder "TextBox 3").
     let mut text_runs = resolve_slide_text_runs_with_chain(
         &lifted.tree,
         layout_tree.as_ref(),
         master_tree.as_ref(),
         master_raw,
         Some(tree),
+        presentation_raw,
         &clr_map,
         &scheme,
     );
@@ -1116,12 +1125,13 @@ pub fn resolve_slide_scene_with_theme(
     // layout-centered subtitle, master-centered footer, and
     // ctr-anchored title). No new part lookup or lift for any of them.
     // `presentation_raw` (computed above alongside `master_raw`/
-    // `theme_raw`) is `paragraph_aligns`' own one EXTRA source, not shared
-    // with `run_styles`/`paragraph_bullets`/`text_insets`: the `p:
-    // defaultTextStyle` tier it feeds is alignment-only (`crate::text::
-    // default_text_style_algn`'s own doc comment has the real
-    // `poi_45541_Footer.pptx` non-placeholder-shape fixture bug it
-    // closes).
+    // `theme_raw`, already reused once above for `text_runs`' own
+    // `p:defaultTextStyle` color/size tier) is `paragraph_aligns`' own one
+    // EXTRA source here, not shared with `run_styles`/`paragraph_bullets`/
+    // `text_insets`: the `p:defaultTextStyle` tier IT feeds is alignment-
+    // only (`crate::text::default_text_style_algn`'s own doc comment has
+    // the real `poi_45541_Footer.pptx` non-placeholder-shape fixture bug
+    // it closes).
     let mut paragraph_aligns = resolve_slide_paragraph_aligns_with_chain(
         &lifted.tree,
         layout_tree.as_ref(),
@@ -1621,14 +1631,14 @@ struct InheritedBackgroundShapes {
 /// candidate here is placeholder-free by construction.
 ///
 /// **`presentation_raw` -- unlike every other argument here, not part of
-/// this tier's own inheritance chain**: it is `paragraph_aligns`' own
-/// `p:defaultTextStyle` source, the same officeDocument-part raw tree
-/// [`resolve_slide_scene_with_theme`] already resolves once and passes
-/// through unchanged (never re-looked-up per tier) -- see this
-/// function's own `paragraph_aligns` call for why that tier alone needs
-/// it: every candidate shape here is placeholder-free, and
-/// `p:defaultTextStyle` is the one alignment tier that still applies to a
-/// placeholder-free shape.
+/// this tier's own inheritance chain**: it is `text_runs`'/
+/// `paragraph_aligns`' own `p:defaultTextStyle` source, the same
+/// officeDocument-part raw tree [`resolve_slide_scene_with_theme`] already
+/// resolves once and passes through unchanged (never re-looked-up per
+/// tier) -- see this function's own `text_runs`/`paragraph_aligns` calls
+/// for why those two tiers alone need it: every candidate shape here is
+/// placeholder-free, and `p:defaultTextStyle` is the one color/size/
+/// alignment tier that still applies to a placeholder-free shape.
 ///
 /// Returns `None` -- a fast no-op, never an error -- whenever there is
 /// nothing to composite: the tier's own top-level spTree has no non-
@@ -1696,6 +1706,7 @@ fn resolve_inherited_background_shapes(
         chain_master,
         None,
         Some(raw),
+        presentation_raw,
         clr_map,
         scheme,
     );
@@ -1708,11 +1719,12 @@ fn resolve_inherited_background_shapes(
     // tiers never fire anyway; what this buys is the own-`a:lstStyle`
     // tier (a layout decoration CAN author its own `a:lstStyle` alignment/
     // bullet) and the own-`a:bodyPr@anchor` read, both direct authoring.
-    // `paragraph_aligns` alone also gets `presentation_raw`: unlike every
-    // tier above, the `p:defaultTextStyle` tier it feeds is NOT
-    // placeholder-gated, so it fires for these placeholder-free decorative
-    // shapes exactly as it would for any other non-placeholder shape
-    // (`crate::text::default_text_style_algn`'s own doc comment).
+    // `text_runs` and `paragraph_aligns` alone also get `presentation_raw`:
+    // unlike every tier above, the `p:defaultTextStyle` tier each feeds is
+    // NOT placeholder-gated, so it fires for these placeholder-free
+    // decorative shapes exactly as it would for any other non-placeholder
+    // shape (`crate::theme::default_text_style_color`'s own doc comment,
+    // `crate::text::default_text_style_algn`'s own alignment-tier sibling).
     let paragraph_aligns = resolve_slide_paragraph_aligns_with_chain(
         &bg_tree,
         None,
