@@ -175,6 +175,187 @@ fn real_fixture_edited_slide_is_unexplained_without_touch_and_explained_with_it(
     assert!(report_covered.is_zero_silent_loss());
 }
 
+/// Same shape as [`build_edited_output`] but replaces an arbitrary number
+/// of parts at once (needed for the step-5 test below, which edits
+/// `[Content_Types].xml` and a `.rels` part together in one output
+/// package).
+fn build_edited_output_multi(
+    original: &[u8],
+    inventory: &PartInventory,
+    limits: &OpcLimits,
+    replacements: &[(&str, &[u8])],
+) -> Vec<u8> {
+    let mut members: Vec<RawMember> = Vec::new();
+    for entry in &inventory.members {
+        let part_name = entry.part_name();
+        if let Some((_, new_content)) = replacements
+            .iter()
+            .find(|(target, _)| part_name.as_deref() == Some(*target))
+        {
+            members.push(compress_member(entry.name_raw.clone(), new_content));
+            continue;
+        }
+        let raw = read_member_raw_bytes(original, entry, limits).expect("read_member_raw_bytes");
+        members.push(RawMember {
+            name: entry.name_raw.clone(),
+            method: entry.method,
+            crc32: entry.crc32,
+            compressed: raw.bytes,
+            uncompressed_size: entry.uncompressed_size,
+        });
+    }
+    write_zip(&members).expect("write_zip")
+}
+
+/// IO-A4 step 5's real-fixture test: a real edit to `[Content_Types].xml`
+/// (renaming one `Override` row's `PartName`, its `ContentType` held
+/// fixed) and a real edit to `ppt/_rels/presentation.xml.rels` (adding one
+/// new `Relationship` row), applied together against the real
+/// `three-slides.pptx` fixture, assembled through the crate's own real
+/// writer path (never hand-fabricated bytes). The row-level semantic diff
+/// must name both changes precisely — `ContentTypeOverrideRenamed` and
+/// `RelEdgeAdded` — not merely report that the two parts' bytes differ,
+/// and a byte-identical pair (the real unedited round-trip) must report
+/// neither finding kind at all.
+#[test]
+fn real_fixture_content_type_rename_and_rel_add_are_named_semantically() {
+    let limits = OpcLimits::default();
+    let original = fixture_bytes();
+    let inventory = read_inventory(&original, &limits).expect("read_inventory");
+
+    let content_types_entry = inventory
+        .members
+        .iter()
+        .find(|m| m.part_name().as_deref() == Some("/[Content_Types].xml"))
+        .expect("fixture has [Content_Types].xml");
+    let original_content_types =
+        xenon_opc::container::read_member_bytes(&original, content_types_entry, &limits)
+            .expect("decompress [Content_Types].xml")
+            .bytes;
+    let original_content_types_str =
+        String::from_utf8(original_content_types.clone()).expect("utf8");
+    assert!(
+        original_content_types_str.contains(r#"PartName="/ppt/theme/theme1.xml""#),
+        "fixture must really carry this Override row"
+    );
+    let edited_content_types_str = original_content_types_str.replace(
+        r#"PartName="/ppt/theme/theme1.xml""#,
+        r#"PartName="/ppt/theme/theme9.xml""#,
+    );
+    assert_ne!(edited_content_types_str, original_content_types_str);
+    let edited_content_types = edited_content_types_str.into_bytes();
+
+    let rels_entry = inventory
+        .members
+        .iter()
+        .find(|m| m.part_name().as_deref() == Some("/ppt/_rels/presentation.xml.rels"))
+        .expect("fixture has ppt/_rels/presentation.xml.rels");
+    let original_rels = xenon_opc::container::read_member_bytes(&original, rels_entry, &limits)
+        .expect("decompress presentation.xml.rels")
+        .bytes;
+    let original_rels_str = String::from_utf8(original_rels.clone()).expect("utf8");
+    assert!(
+        !original_rels_str.contains("rId9"),
+        "fixture must not already carry rId9 -- the id this test adds"
+    );
+    let edited_rels_str = original_rels_str.replace(
+        "</Relationships>",
+        concat!(
+            r#"<Relationship Id="rId9" "#,
+            r#"Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesMaster" "#,
+            r#"Target="notesMasters/notesMaster1.xml"/></Relationships>"#,
+        ),
+    );
+    assert_ne!(edited_rels_str, original_rels_str);
+    let edited_rels = edited_rels_str.into_bytes();
+
+    let output = build_edited_output_multi(
+        &original,
+        &inventory,
+        &limits,
+        &[
+            ("/[Content_Types].xml", &edited_content_types),
+            ("/ppt/_rels/presentation.xml.rels", &edited_rels),
+        ],
+    );
+
+    let report = detect_package_losses(&original, &inventory, &output, &ChangeSet::new(), &limits)
+        .expect("detect_package_losses");
+
+    // The row-level rename must be named precisely -- not a raw
+    // PartContentChanged finding for [Content_Types].xml.
+    assert!(
+        report
+            .unexplained
+            .contains(&PackageLossFinding::ContentTypeOverrideRenamed {
+                from_part_name: "/ppt/theme/theme1.xml".to_string(),
+                to_part_name: "/ppt/theme/theme9.xml".to_string(),
+                content_type: "application/vnd.openxmlformats-officedocument.theme+xml".to_string(),
+            }),
+        "expected a semantic ContentTypeOverrideRenamed finding, got: {:#?}",
+        report.unexplained
+    );
+    assert!(
+        !report.unexplained.iter().any(|f| matches!(
+            f,
+            PackageLossFinding::PartContentChanged { part, .. } if part == "/[Content_Types].xml"
+        )),
+        "[Content_Types].xml must NOT fall back to a raw byte finding once the semantic diff explains it: {:#?}",
+        report.unexplained
+    );
+
+    // The added relationship edge must be named precisely.
+    assert!(
+        report
+            .unexplained
+            .contains(&PackageLossFinding::RelEdgeAdded {
+            rels_part: "/ppt/_rels/presentation.xml.rels".to_string(),
+            id: "rId9".to_string(),
+            type_uri:
+                "http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesMaster"
+                    .to_string(),
+            target: "notesMasters/notesMaster1.xml".to_string(),
+            target_mode: None,
+        }),
+        "expected a semantic RelEdgeAdded finding, got: {:#?}",
+        report.unexplained
+    );
+    assert!(
+        !report.unexplained.iter().any(|f| matches!(
+            f,
+            PackageLossFinding::PartContentChanged { part, .. } if part == "/ppt/_rels/presentation.xml.rels"
+        )),
+        "presentation.xml.rels must NOT fall back to a raw byte finding once the semantic diff explains it: {:#?}",
+        report.unexplained
+    );
+
+    // Exactly these findings -- nothing else in this 15-part fixture
+    // moved. The Override rename reports 4, not 2: `ContentTypeOverrideRenamed`
+    // is emitted IN ADDITION TO the raw removed/added pair it was derived
+    // from (the same "both raw classifications retained" convention
+    // `PartRenamed` already uses one level up -- see
+    // `identical_content_dropped_and_added_is_reported_as_rename_plus_raw_pair`
+    // in `package_loss.rs`'s own unit tests), plus the one `RelEdgeAdded`.
+    assert_eq!(
+        report.unexplained.len(),
+        4,
+        "expected the Override removed+added+renamed triple plus the added edge, got: {:#?}",
+        report.unexplained
+    );
+    assert!(report.explained.is_empty());
+
+    // No false positive: a byte-identical pair (the real, unedited
+    // round-trip) must report neither new finding kind -- or anything else.
+    let unedited =
+        reserialize_unedited(&original, &inventory.members, &limits).expect("reserialize_unedited");
+    let clean_report =
+        detect_package_losses(&original, &inventory, &unedited, &ChangeSet::new(), &limits)
+            .expect("detect_package_losses");
+    assert!(clean_report.explained.is_empty());
+    assert!(clean_report.unexplained.is_empty());
+    assert!(clean_report.is_zero_silent_loss());
+}
+
 /// Silently dropping a whole real part (`ppt/slides/slide3.xml`) from the
 /// output with no covering `ChangeSet` record is caught as unexplained;
 /// the same drop with a `record_part_removed` call is explained. Every
