@@ -250,8 +250,8 @@ pub struct BehaviorNode {
     /// A `p:tgtEl` naming a kind other than `p:spTgt` (`p:inkTgt`,
     /// `p:sldTgt`, or any other kind this slice doesn't model) also
     /// resolves `None`, but with a distinct [`Diagnostic::
-    /// UnsupportedFeature`] pushed instead — see [`compile_behavior`]'s
-    /// own `p:tgtEl` handling.
+    /// UnsupportedFeature`] pushed instead — see this crate's own private
+    /// `compile_behavior`'s `p:tgtEl` handling (this module).
     pub target: Option<ObjectId>,
     /// [`EffectClassification`], populated only when `element ==
     /// "animEffect"` — `None` for every other behavior kind (`set`,
