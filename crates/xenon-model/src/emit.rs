@@ -238,24 +238,28 @@
 //! **This module's first DUPLICATE (clone-as-sibling) path**, paired with
 //! delete immediately above:
 //! [`emit_part_with_duplicated_shape`]/[`emit_sp_tree_with_duplicated_shape`]
-//! insert an already-cloned [`RawTypedChild`] ([`clone_shape_with_new_id`]'s
-//! own output, built separately, BEFORE this path ever runs -- the same
-//! "caller hands this path already-finished bytes to splice in" division
-//! of labor [`emit_part_with_appended_shape`] already established for its
-//! own `new_shape_bytes` parameter) immediately after the original's own
+//! insert an already-cloned [`RawTypedChild`] (one of
+//! [`clone_shape_with_new_id`]'s/[`clone_picture_with_new_id`]'s/
+//! [`clone_graphic_frame_with_new_id`]'s own output, built separately,
+//! BEFORE this path ever runs -- the same "caller hands this path
+//! already-finished bytes to splice in" division of labor
+//! [`emit_part_with_appended_shape`] already established for its own
+//! `new_shape_bytes` parameter) immediately after the original's own
 //! array entry -- `ordinal: None` (a fresh child, same "new children never
 //! attract anchors" posture the append path already established), array
 //! POSITION (not the ordinal value) being what actually places it as the
 //! original's own next sibling in the output, since [`emit_children`]
 //! emits typed children in exactly the array order it is handed. Scoped
-//! to TOP-LEVEL `p:sp`/`p:cxnSp` only, deliberately narrower than delete's
-//! own all-five-kinds/any-depth reach -- see
+//! to TOP-LEVEL `p:sp`/`p:cxnSp`/`p:pic`/`p:graphicFrame` only,
+//! deliberately narrower than delete's own all-five-kinds/any-depth reach
+//! (`p:grpSp` remains the one kind still open) -- see
 //! [`crate::edit::duplicate_shape_and_reserialize`]'s own doc comment for
 //! the full v1 scope statement and the reasoning behind that asymmetry.
-//! [`clone_shape_with_new_id`] itself is a direct SOURCE-SPAN splice, not
-//! a walk through this module's own typed-child/anchor machinery at all --
-//! see that function's own doc comment for why (`p:cNvPr` is not a typed
-//! child at any level this crate's model captures with a [`ChildRef`]).
+//! [`clone_shape_with_new_id`]/[`clone_graphic_frame_with_new_id`] are
+//! each a direct SOURCE-SPAN splice, not a walk through this module's own
+//! typed-child/anchor machinery at all -- see either function's own doc
+//! comment for why (`p:cNvPr` is not a typed child at any level this
+//! crate's model captures with a [`ChildRef`]).
 //!
 //! **This module's first PARAGRAPH-lifecycle path** (as of this slice),
 //! one level DOWN from every shape-level path above it: [`ParagraphOp`]/
@@ -431,6 +435,13 @@ use crate::tree::{
     AlignKind, ChildRef, ColorValue, GroupShape, LiftedPart, LnProps, ParaProps, Paragraph,
     Picture, Run, RunProps, Shape, ShapeNode, ShapeTree, SpPr, TextBody, UnderlineKind, Xfrm,
 };
+// Own cluster, own line -- same posture this file's own established
+// clusters already state the reasoning for (e.g. the bullet/hyperlink
+// clusters in `crate::edit`): avoids editing the shared block above
+// mid-line while this same file is under concurrent extension.
+// [`GraphicFrame`] is [`clone_graphic_frame_with_new_id`]'s own new
+// parameter type, this slice's own addition.
+use crate::tree::GraphicFrame;
 
 /// What (if anything) one edit did to a run's `RunProps::color` --
 /// threaded down through every level between [`emit_edited_part`] and
@@ -4140,12 +4151,85 @@ pub(crate) fn clone_picture_with_new_id(
     Some(out)
 }
 
+/// Clones one `p:graphicFrame`'s own complete byte span verbatim,
+/// substituting only its `p:cNvPr@id` attribute for `new_cnvpr_id` --
+/// [`crate::edit::duplicate_shape_and_reserialize`]'s own `p:graphicFrame`
+/// arm, this slice's own addition alongside the pre-existing `p:sp`/
+/// `p:cxnSp`/`p:pic` targets. `p:nvGraphicFramePr`/`p:cNvPr` sit in the
+/// identical "first element child of the first element child" position
+/// `CT_GraphicalObjectFrame`'s own fixed sequence gives
+/// (`p:nvGraphicFramePr` unconditionally first; `p:cNvPr`
+/// unconditionally `CT_GraphicalObjectFrameNonVisual`'s own first child,
+/// ahead of `p:cNvGraphicFramePr`/`p:nvPr`) -- the same shape
+/// [`first_element_child`]'s own doc comment already leans on for
+/// `p:cNvPr` under `p:sp`/`p:pic` alike -- so this reuses the exact SAME
+/// single-splice mechanism [`clone_shape_with_new_id`] already
+/// established two functions above, just against a [`GraphicFrame`]
+/// rather than a [`Shape`]. A dedicated function rather than
+/// generalizing [`clone_shape_with_new_id`] itself over a bare node
+/// index: this module's own established precedent is one small clone fn
+/// per shape KIND ([`clone_shape_with_new_id`] for `p:sp`/`p:cxnSp`,
+/// [`clone_picture_with_new_id`] for `p:pic`), each typed to its own
+/// caller's actual [`ShapeNode`] variant rather than one generalized
+/// helper every caller threads a raw index through.
+///
+/// **No second splice, unlike [`clone_picture_with_new_id`].** A
+/// `p:graphicFrame` mints no relationship of its own here -- its
+/// internals (`a:graphic/a:graphicData`, including whatever `r:id`s a
+/// chart/SmartArt/OLE payload nests inside it) stay entirely
+/// bag-preserved and untouched, reproduced byte-for-byte exactly like
+/// `p:pic`'s own `p:blipFill` is when `new_embed_rid` is `None` -- see
+/// [`crate::edit::duplicate_shape_and_reserialize`]'s own doc comment for
+/// why a `p:graphicFrame` target never touches a `.rels` file at all
+/// (unlike `p:pic`'s own single, well-precedented `a:blip@r:embed` case,
+/// a graphic frame's relationship shape varies per kind with no single
+/// well-defined extraction this crate's own P0 subset types -- so this
+/// primitive does not attempt one, the same "clone verbatim, mint
+/// nothing you cannot name" posture as every other unaddressed child).
+///
+/// `None` only when [`first_element_child`] fails to reach a real
+/// `p:cNvPr` start tag at all -- the same honest, adversarial-input-only
+/// limitation [`clone_shape_with_new_id`]'s own doc comment states; never
+/// expected against a frame the model already typed as
+/// [`ShapeNode::GraphicFrame`].
+pub(crate) fn clone_graphic_frame_with_new_id(
+    tree: &RawTree,
+    frame: &GraphicFrame,
+    new_cnvpr_id: u32,
+) -> Option<Vec<u8>> {
+    let nv_node = first_element_child(tree, frame.at.node)?;
+    let cnvpr_node = first_element_child(tree, nv_node)?;
+
+    let start_tag = build_cnvpr_start_tag(tree, cnvpr_node, new_cnvpr_id);
+    let content = original_run_props_content(tree, cnvpr_node);
+    let new_cnvpr_bytes = wrap_run_props(tree, cnvpr_node, &start_tag, &content);
+
+    let frame_span = tree.node(frame.at.node).span;
+    let cnvpr_span = tree.node(cnvpr_node).span;
+    let before = tree.bytes(Span {
+        start: frame_span.start,
+        end: cnvpr_span.start,
+    });
+    let after = tree.bytes(Span {
+        start: cnvpr_span.end,
+        end: frame_span.end,
+    });
+
+    let mut out = Vec::with_capacity(before.len() + new_cnvpr_bytes.len() + after.len());
+    out.extend_from_slice(before);
+    out.extend_from_slice(&new_cnvpr_bytes);
+    out.extend_from_slice(after);
+    Some(out)
+}
+
 /// `p:spTree` (duplicate-insert path): every existing top-level shape,
 /// wrapped verbatim in original document order, plus `new_shape_bytes`
-/// (the already-cloned sibling, [`clone_shape_with_new_id`]'s own output)
-/// inserted immediately after the ORIGINAL `p:sp`/`p:cxnSp` identified by
-/// `shape_id` -- `ordinal: None` on the inserted [`RawTypedChild`] ("new
-/// children never attract anchors", the same shape
+/// (the already-cloned sibling, one of [`clone_shape_with_new_id`]'s/
+/// [`clone_picture_with_new_id`]'s/[`clone_graphic_frame_with_new_id`]'s
+/// own output, matching whichever kind `shape_id` resolved to) inserted
+/// immediately after the ORIGINAL element identified by `shape_id` --
+/// `ordinal: None` on the inserted [`RawTypedChild`] ("new children never
+/// attract anchors", the same shape
 /// [`emit_sp_tree_with_appended_shape`]'s own single `items.push` already
 /// uses); the difference here is ARRAY POSITION, not the ordinal value
 /// itself -- [`emit_children`] emits typed children in exactly the array
@@ -4156,15 +4240,15 @@ pub(crate) fn clone_picture_with_new_id(
 ///
 /// **v1 scope boundary** (see
 /// [`crate::edit::duplicate_shape_and_reserialize`]'s own doc comment):
-/// TOP-LEVEL `p:sp`/`p:cxnSp`/`p:pic` only, as of the slice that added
-/// `p:pic` alongside the original two -- this function never looks inside
-/// any `p:grpSp` at all, so a `shape_id` that only resolves nested inside
-/// a group (or to a `p:grpSp`/`p:graphicFrame` itself, top-level or not --
-/// still open, see that function's own doc comment) is `None` here,
-/// exactly like "not found".
+/// TOP-LEVEL `p:sp`/`p:cxnSp`/`p:pic`/`p:graphicFrame` only, as of the
+/// slice that added `p:graphicFrame` alongside the pre-existing three --
+/// this function never looks inside any `p:grpSp` at all, so a `shape_id`
+/// that only resolves nested inside a group (or to a `p:grpSp` itself,
+/// top-level or not -- still open, see that function's own doc comment)
+/// is `None` here, exactly like "not found".
 ///
 /// `None` when `shape_id` does not resolve to a top-level `Shape`/
-/// `Connector`/`Picture` node.
+/// `Connector`/`Picture`/`GraphicFrame` node.
 fn emit_sp_tree_with_duplicated_shape(
     tree: &RawTree,
     shape_tree: &ShapeTree,
@@ -4174,6 +4258,7 @@ fn emit_sp_tree_with_duplicated_shape(
     let after = shape_tree.shapes.iter().position(|node| {
         matches!(node, ShapeNode::Shape(s) | ShapeNode::Connector(s) if s.id == shape_id)
             || matches!(node, ShapeNode::Picture(p) if p.id == shape_id)
+            || matches!(node, ShapeNode::GraphicFrame(gf) if gf.id == shape_id)
     })?;
     let mut items: Vec<RawTypedChild> = shape_tree
         .shapes
