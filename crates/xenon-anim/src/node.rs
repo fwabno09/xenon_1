@@ -342,7 +342,9 @@ pub fn compile_timing_bytes(
     // The tree root has no parent of its own -- AC-REQ-11's third clause
     // "where defined" is never satisfied for a root-level percentage `dur`
     // (see `compile_node`'s own `parent_duration_ms` doc comment).
-    Some(compile_node(&tree, root_child, part_name, shapes, diags, None))
+    Some(compile_node(
+        &tree, root_child, part_name, shapes, diags, None,
+    ))
 }
 
 /// Compile one timing element. `parent_duration_ms` is this node's
@@ -420,10 +422,10 @@ fn compile_node(
 }
 
 #[allow(clippy::too_many_arguments)] // one more than the existing 7 (this
-// round's own `parent_duration_ms` -- AC-REQ-11's third clause, see
-// `compile_node`'s own doc comment); same posture this codebase already
-// takes elsewhere (e.g. `xenon-core/src/theme.rs:4271`) rather than
-// bundling into a context struct for one extra parameter.
+                                     // round's own `parent_duration_ms` -- AC-REQ-11's third clause, see
+                                     // `compile_node`'s own doc comment); same posture this codebase already
+                                     // takes elsewhere (e.g. `xenon-core/src/theme.rs:4271`) rather than
+                                     // bundling into a context struct for one extra parameter.
 fn compile_container(
     tree: &RawTree,
     idx: usize,
@@ -974,7 +976,10 @@ mod tests {
             &mut diags,
         )
         .expect("compiles");
-        assert!(diags.is_empty(), "a clean resolution has no diagnostic: {diags:?}");
+        assert!(
+            diags.is_empty(),
+            "a clean resolution has no diagnostic: {diags:?}"
+        );
 
         let TimingNode::Container(outer_par) = root else {
             panic!("expected outer Par");
@@ -1201,7 +1206,10 @@ mod tests {
             &mut diags,
         )
         .expect("compiles");
-        assert!(diags.is_empty(), "a clean resolution has no diagnostic: {diags:?}");
+        assert!(
+            diags.is_empty(),
+            "a clean resolution has no diagnostic: {diags:?}"
+        );
 
         let TimingNode::Container(outer_par) = root else {
             panic!("expected outer Par");
@@ -1251,7 +1259,10 @@ mod tests {
             &mut diags,
         )
         .expect("compiles");
-        assert!(diags.is_empty(), "a clean resolution has no diagnostic: {diags:?}");
+        assert!(
+            diags.is_empty(),
+            "a clean resolution has no diagnostic: {diags:?}"
+        );
         let TimingNode::Container(outer_par) = root else {
             panic!("expected outer Par");
         };

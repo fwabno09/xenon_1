@@ -452,12 +452,22 @@ mod tests {
         let empty = lift(&slide_xml("", ""));
         let mut diags = Vec::new();
         assert_eq!(
-            parse_cond(&tree, cond, PART_NAME, &empty.tree, Some(parent_ms), &mut diags),
+            parse_cond(
+                &tree,
+                cond,
+                PART_NAME,
+                &empty.tree,
+                Some(parent_ms),
+                &mut diags
+            ),
             Trigger::Auto {
                 delay_ms: expected_ms
             }
         );
-        assert!(diags.is_empty(), "a clean resolution has no diagnostic: {diags:?}");
+        assert!(
+            diags.is_empty(),
+            "a clean resolution has no diagnostic: {diags:?}"
+        );
     }
 
     /// "Where defined" (AC-REQ-11's third clause, verbatim): no parent

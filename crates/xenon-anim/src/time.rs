@@ -413,15 +413,13 @@ mod tests {
 
         let mut diags = Vec::new();
         assert_eq!(
-            parse_clock_value_ms_with_parent(
-                "33.5%",
-                "p:cTn@dur",
-                Some(parent_ms),
-                &mut diags
-            ),
+            parse_clock_value_ms_with_parent("33.5%", "p:cTn@dur", Some(parent_ms), &mut diags),
             ClockValue::Ms(expected)
         );
-        assert!(diags.is_empty(), "a clean resolution has no diagnostic: {diags:?}");
+        assert!(
+            diags.is_empty(),
+            "a clean resolution has no diagnostic: {diags:?}"
+        );
     }
 
     /// "where defined" (spec08.tex, AC-REQ-11's third clause, verbatim):
@@ -471,12 +469,7 @@ mod tests {
     fn percentage_resolution_beyond_24h_ceiling_clamps_and_diagnoses() {
         let mut diags = Vec::new();
         assert_eq!(
-            parse_clock_value_ms_with_parent(
-                "200%",
-                "p:cTn@dur",
-                Some(MAX_CLOCK_MS),
-                &mut diags
-            ),
+            parse_clock_value_ms_with_parent("200%", "p:cTn@dur", Some(MAX_CLOCK_MS), &mut diags),
             ClockValue::Ms(MAX_CLOCK_MS)
         );
         assert_eq!(diags.len(), 1);
