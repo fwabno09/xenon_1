@@ -43,8 +43,8 @@
 //! normalizes) is now threaded a parent duration too, reusing this exact
 //! function rather than a second mechanism: every
 //! [`crate::trigger::parse_cond`] call site
-//! ([`crate::node::compile_common_time_node`]'s `start_trigger` and
-//! [`crate::node::nav_trigger`]'s `prevCondLst`/`nextCondLst`) now passes
+//! ([`crate::node::compile_common_time_node`]'s `start_triggers` and
+//! [`crate::node::nav_conds`]'s `prevCondLst`/`nextCondLst`) now passes
 //! down the same `parent_duration_ms` already threaded to that call site's
 //! own sibling `dur` resolution — see [`crate::trigger::parse_cond`]'s own
 //! doc comment for exactly which value each call site passes and why. A

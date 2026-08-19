@@ -53,7 +53,13 @@
 //! slice cannot fill), `ctn_id`/`fill`/`node_type` (the authored
 //! `p:cTn@id`/`@fill`/`@nodeType`), `nav_triggers` (a `p:seq`'s own
 //! `prevCondLst`/`nextCondLst`, which the v1.9 mapping table says to
-//! record but Appendix E gives no field for), `approx` (the v1.9 mapping
+//! record but Appendix E gives no field for), `start_triggers` (a node's
+//! own full `p:stCondLst` OR-list, verbatim and in document order, when it
+//! carries more than one `p:cond` — Appendix E's own `trigger` slot is a
+//! single object, so it is filled from whichever listed condition actually
+//! governs, [`xenon_anim::node::CommonTimeNode::effective_start_trigger`],
+//! and the full list survives alongside it under this name rather than
+//! being silently narrowed to one entry), `approx` (the v1.9 mapping
 //! table's own `approx:"excl_as_par"`/`approx:"unmapped_element"` marks),
 //! `from_ctn_id` (see below), and `diagnostics` (which Appendix E §3 omits
 //! but spec08.tex's own "Worked IR example" shows at the document level,
@@ -262,10 +268,10 @@ fn push_node(node: &FlatNode, part_name: &str, first: &mut bool, out: &mut Strin
 }
 
 /// The `p:cTn`-derived keys every node kind shares, in fixed order:
-/// `ctn_id`, `fill`, `node_type`, `duration_ms`, `repeat`, `trigger`.
-/// Each is emitted only when the source authored it (an absent attribute
-/// stays absent — this emitter never invents a default, so a consumer can
-/// tell "authored 0" from "not authored").
+/// `ctn_id`, `fill`, `node_type`, `duration_ms`, `repeat`, `trigger`,
+/// `start_triggers`. Each is emitted only when the source authored it (an
+/// absent attribute stays absent — this emitter never invents a default,
+/// so a consumer can tell "authored 0" from "not authored").
 fn push_common_time_node(ctn: &CommonTimeNode, out: &mut String) {
     if let Some(id) = ctn.id {
         out.push_str(",\"ctn_id\":");
@@ -287,9 +293,31 @@ fn push_common_time_node(ctn: &CommonTimeNode, out: &mut String) {
         out.push_str(",\"repeat\":");
         push_repeat(repeat, out);
     }
-    if let Some(trigger) = &ctn.start_trigger {
+    // Appendix E's own `trigger` slot on a node is a single object, not an
+    // array -- `p:stCondLst` is an OR-list (`xenon_anim::node::
+    // CommonTimeNode::start_triggers`), so the schema-compatible singular
+    // key is filled from whichever listed condition actually governs
+    // (`effective_start_trigger` -- see that method's own doc comment for
+    // why a proven-dead broken click target does not get to shadow a
+    // later, real, satisfiable condition). When the OR-list carries more
+    // than one entry, the full list also survives, verbatim and in
+    // document order, under the named extension key `start_triggers` (same
+    // "never drop what the compiler saw" posture as this module's own
+    // pre-existing `nav_triggers` extension) -- so a consumer that wants
+    // every authored condition, not just the effective one, still can.
+    if let Some(trigger) = ctn.effective_start_trigger() {
         out.push_str(",\"trigger\":");
         push_trigger(trigger, out);
+    }
+    if ctn.start_triggers.len() > 1 {
+        out.push_str(",\"start_triggers\":[");
+        for (i, t) in ctn.start_triggers.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            push_trigger(t, out);
+        }
+        out.push(']');
     }
 }
 
