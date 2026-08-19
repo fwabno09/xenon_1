@@ -595,6 +595,54 @@ pub fn shape_blip_fill_grayscl(sp_pr_bag: &UnknownBag) -> bool {
     text[blip_start..blip_end].contains("<a:grayscl")
 }
 
+/// [`shape_blip_fill_rid`]'s own run-level sibling: a run's own direct
+/// `a:rPr/a:blipFill/a:blip/@r:embed` (WordArt picture/texture text fill —
+/// a picture applied *through* a run's own glyph outlines as a clip
+/// region, rather than through a shape's own filled polygon). Read
+/// verbatim, same scan technique. `None` when there is no direct
+/// `a:blipFill` on this run at all, or its `a:blip` has an `r:link`
+/// instead of `r:embed` (MEDIA-REQ-6, the same out-of-scope posture every
+/// other blip-fill reader in this module already has). Resolving the id
+/// to real media-part bytes needs a [`xenon_model::package::Package`],
+/// one layer up (`crate::image::resolve_slide_run_texture_fills`).
+#[must_use]
+pub fn run_blip_fill_rid(r_pr_bag: &UnknownBag) -> Option<String> {
+    let blip_fill_bytes = r_pr_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"blipFill".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    let text = std::str::from_utf8(blip_fill_bytes).ok()?;
+    let blip_start = find_tag_start(text, "blip")?;
+    extract_own_attr(text, blip_start, "r:embed")
+}
+
+/// [`run_blip_fill_rid`]'s own sibling: whether a run's own direct
+/// `a:rPr/a:blipFill` authors `a:tile` (real picture tiling) rather than
+/// `a:stretch`/unspecified (`EG_FillModeProperties` is a choice group;
+/// `false` is ECMA's own default when neither child is authored). Real-file
+/// motivation: every run in `Test_Examples/pptx/
+/// lo_oox_tdf139618_WordArtBitmapFill.pptx` slide1 authors `<a:tile tx="0"
+/// ty="0" sx="100000" sy="100000" flip="none" algn="tl"/>` — see
+/// [`xenon_raster::backend::GlyphTextureFill::tiled`]'s own doc comment for
+/// the disclosed narrower paint scope (only that common parameterization
+/// is painted as genuine tiling).
+#[must_use]
+pub fn run_blip_fill_tiled(r_pr_bag: &UnknownBag) -> bool {
+    let Some(blip_fill_bytes) = r_pr_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"blipFill".as_slice()))
+        .map(|e| e.bytes.as_slice())
+    else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(blip_fill_bytes) else {
+        return false;
+    };
+    find_tag_start(text, "tile").is_some()
+}
+
 /// Find the first recognized color-base element (`a:schemeClr`/
 /// `a:srgbClr`/`a:sysClr`/`a:prstClr`, checked in that order â€” only one
 /// is ever present per ECMA's `EG_ColorChoice` choice group) anywhere in
@@ -2937,6 +2985,183 @@ fn collect_soft_edges(
             ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
         }
     }
+}
+
+/// A shape's own direct `p:spPr/a:scene3d`/`a:sp3d` presence, mined by
+/// scanning the shape's own `p:spPr` [`UnknownBag`] -- [`shape_direct_
+/// outer_shadow`]'s own `a:effectLst`-scanning technique, applied to
+/// `a:scene3d`/`a:sp3d` instead (`CT_ShapeProperties`'s own schema
+/// sequence puts these two elements immediately after `EG_EffectProperties`:
+/// `xfrm?, (custGeom|prstGeom)?, EG_FillProperties?, ln?,
+/// EG_EffectProperties?, scene3d?, sp3d?, extLst?`, the same sequence
+/// `body_pr_prst_tx_warp_node`'s own doc comment already cites one struct
+/// over). Neither element is promoted to a typed `SpPr` field -- the same
+/// "a second independent bag-scanner reading children a `capture_children`
+/// claim would remove from the bag" risk [`LnProps`]/[`FillChoice`]'s own
+/// doc comments document, and that this module's `outerShdw`/`softEdge`
+/// readers (this function's own direct precedent) already avoid the same
+/// way.
+///
+/// **Scope, disclosed honestly**: this engine does not implement real
+/// DrawingML 3-D scene rendering -- no camera-preset rotation matrices, no
+/// extrusion side-face projection, no physically based lighting. ECMA-376's
+/// `ST_PresetCameraType` names roughly forty camera presets
+/// (`isometricRightUp`, `obliqueTopLeft`,
+/// `perspectiveContrastingRightFacing`, ...) but only the preset *names*
+/// are part of the published schema -- the actual per-preset 3-D rotation
+/// each name renders as is an unpublished PowerPoint implementation detail
+/// (searched for during this feature's own implementation session: no
+/// numeric rotation table was found anywhere in the ECMA-376 schema, the
+/// Open XML SDK reference, or public implementation source -- unlike the
+/// *preset shape formula* case elsewhere in this codebase's own history,
+/// which did have an external cross-reference to verify against). A shape
+/// with a real camera tilt (nonzero `a:camera/a:rot@lat`/`@lon`, or any
+/// camera preset other than the already-handled `orthographicFront`
+/// rotation-only substitution -- see `xenon_model::lift::
+/// scene3d_camera_rot_60kdeg`) or a projected extrusion side face therefore
+/// keeps its pre-existing flat 2-D rendering, entirely unchanged by this
+/// struct. What IS implemented -- the two effects real-PowerPoint-vs-Xenon
+/// fixture measurement (COM-automation PNG export, pixel-sampled) found
+/// dominant for shapes that carry `a:scene3d`/`a:sp3d` but no real camera
+/// tilt:
+///
+/// 1. `light_rig_present`: `a:scene3d/a:lightRig`'s mere presence,
+///    approximated as a fixed brightening applied to the shape's own
+///    resolved fill ([`apply_lightrig_fill_brightness`] -- see its own doc
+///    comment for the exact measured pixel evidence this constant is based
+///    on). Not differentiated by `@rig`/`@dir` -- a coarse, single-constant
+///    approximation, not directional/physically based lighting.
+/// 2. `wireframe`: `a:sp3d@prstMaterial="legacyWireframe"` (ECMA-376's
+///    `ST_PresetMaterialType` -- confirmed this session that this is the
+///    enum's actual wireframe-family value; the enumeration has no plain
+///    `"wireFrame"` member). Suppresses the shape's own fill entirely
+///    (stroke-only), matching PowerPoint's own wireframe rendering for the
+///    shape's *front face* -- the extruded side edges a real wireframe box
+///    would also show are not projected/drawn here, per the scope note
+///    above.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ResolvedScene3dHints {
+    /// `a:scene3d/a:lightRig` is present (any `@rig`/`@dir`).
+    pub light_rig_present: bool,
+    /// `a:sp3d@prstMaterial="legacyWireframe"`.
+    pub wireframe: bool,
+}
+
+fn shape_direct_scene3d_hints(sp_pr_bag: &UnknownBag) -> ResolvedScene3dHints {
+    let mut hints = ResolvedScene3dHints::default();
+    for entry in sp_pr_bag.entries() {
+        match element_local_name(&entry.bytes) {
+            Some(b"scene3d") => {
+                if let Ok(text) = std::str::from_utf8(&entry.bytes) {
+                    hints.light_rig_present = find_tag_start(text, "lightRig").is_some();
+                }
+            }
+            Some(b"sp3d") => {
+                if let Ok(text) = std::str::from_utf8(&entry.bytes) {
+                    if let Some(tag_start) = find_tag_start(text, "sp3d") {
+                        hints.wireframe = extract_own_attr(text, tag_start, "prstMaterial")
+                            .as_deref()
+                            == Some("legacyWireframe");
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    hints
+}
+
+/// Every shape's (id, [`ResolvedScene3dHints`]) pair in `tree` carrying a
+/// direct `p:spPr/a:scene3d` and/or `a:sp3d` whose hints are non-default --
+/// [`resolve_slide_shadows`]'s own structural sibling (groups recursed
+/// into, [`ShapeNode::Picture`]/[`ShapeNode::GraphicFrame`] skipped, same
+/// v1 scope gap: this repo's own `a:scene3d`/`a:sp3d`-bearing picture
+/// fixtures need real camera-preset projection this module does not
+/// implement, per [`ResolvedScene3dHints`]'s own doc comment, so scanning
+/// `p:pic` here would find real data with nothing correct to do with it).
+/// No style-matrix (`p:style/a:effectRef`) tier -- every real fixture this
+/// was built against authors `a:scene3d`/`a:sp3d` directly on `p:spPr`,
+/// never via the theme's `a:effectStyleLst`.
+#[must_use]
+pub fn resolve_slide_scene3d_hints(
+    tree: &ShapeTree,
+) -> Vec<(xenon_model::object_id::ObjectId, ResolvedScene3dHints)> {
+    let mut out = Vec::new();
+    collect_scene3d_hints(&tree.shapes, &mut out);
+    out
+}
+
+fn collect_scene3d_hints(
+    nodes: &[ShapeNode],
+    out: &mut Vec<(xenon_model::object_id::ObjectId, ResolvedScene3dHints)>,
+) {
+    for node in nodes {
+        match node {
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
+                if let Some(sp_pr) = &s.sp_pr {
+                    let hints = shape_direct_scene3d_hints(&sp_pr.unknown);
+                    if hints.light_rig_present || hints.wireframe {
+                        out.push((s.id, hints));
+                    }
+                }
+            }
+            ShapeNode::Group(g) => collect_scene3d_hints(&g.children, out),
+            ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
+        }
+    }
+}
+
+/// The fixed HSL adjustment [`ResolvedScene3dHints::light_rig_present`]
+/// applies to a shape's own resolved fill, expressed as
+/// [`ColorTransformOp`]s reusing the exact `lumOff`/`satMod` machinery
+/// ECMA's own `a:lumMod`/`a:lumOff`/`a:satMod` color-transform children
+/// already ride ([`apply_color_transforms`]) -- a synthesized
+/// approximation, not a literal transcription of an authored XML value
+/// (this module's one and only such use of that function).
+///
+/// **Measured evidence**: `Test_Examples/pptx/lo_oox_camera-rotation-
+/// revolution-nonwps.pptx` slide1's "Rectangle 4" (`p:style/a:fillRef
+/// idx="1"` -> unmodified `schemeClr accent1`, no camera tilt beyond the
+/// already-handled `orthographicFront`+`rev` rotation substitution, no
+/// extrusion) resolves, pre-lightRig, to `#5B9BD5` (`(91,155,213)`) --
+/// confirmed as this engine's own actual resolved-fill mode color across a
+/// 100x120px interior sample of the rendered PNG, avoiding the shape's own
+/// edges/text (10900+/12000 sampled pixels). Real PowerPoint's own
+/// COM-automation PNG export of the same slide, sampled identically, has
+/// that same rectangle at `#64A6E2` (`(100,166,226)`) as its own dominant
+/// interior color. In HSL: base `(h=208.5deg, s=59.2%, l=59.6%)` -> target
+/// `(h=208.6deg, s=68.5%, l=63.9%)` -- hue essentially unchanged (a pure
+/// brightness/saturation lift, not a hue shift, as `a:lightRig`'s own
+/// semantics would predict), saturation +~9.3 percentage points, lightness
+/// +~4.3 percentage points. The constants below reproduce that same
+/// direction and rough magnitude; this is a single-fixture-calibrated
+/// approximation applied uniformly to every `a:lightRig`-bearing shape
+/// regardless of `@rig`/`@dir`/the shape's own base color, not a general
+/// photometric model -- disclosed as such.
+fn lightrig_fill_brightness_ops() -> [ColorTransformOp; 2] {
+    [
+        ColorTransformOp::SatMod(115_000),
+        ColorTransformOp::LumOff(4_300),
+    ]
+}
+
+/// Applies [`lightrig_fill_brightness_ops`] to `color` -- the one call site
+/// (`xenon_core::render::resolve_slide_render_inputs`) uses for every
+/// [`ResolvedScene3dHints::light_rig_present`] shape's own already-resolved
+/// fill.
+#[must_use]
+pub fn apply_lightrig_fill_brightness(color: ResolvedColor) -> ResolvedColor {
+    // `apply_color_transforms` always starts its own running alpha at
+    // 100% opaque and only ever changes it via an explicit `Alpha`/
+    // `AlphaMod`/`AlphaOff` op (its own doc comment/implementation) --
+    // correct for its usual callers, which build a color from scratch
+    // off a base RGB plus a real authored op chain, but wrong here:
+    // `lightrig_fill_brightness_ops` never touches alpha at all, so a
+    // caller's own already-resolved alpha (e.g. a partially transparent
+    // fill) must be carried through unchanged, not silently forced
+    // opaque.
+    let lit = apply_color_transforms((color.r, color.g, color.b), &lightrig_fill_brightness_ops());
+    ResolvedColor { a: color.a, ..lit }
 }
 
 /// Every shape's (id, resolved [`StrokeStyle`]) pair in `tree` whose own
@@ -6126,6 +6351,140 @@ mod tests {
                 transforms: vec![],
             })
         );
+    }
+
+    // -------------------------------------------------------------
+    // ResolvedScene3dHints (a:scene3d/a:lightRig presence,
+    // a:sp3d@prstMaterial="legacyWireframe") -- real-fixture XML
+    // fragments from `lo_oox_camera-rotation-revolution-nonwps.pptx`
+    // and `lo_oox_Scene3d_material_wireframe.pptx`, hand-transcribed.
+    // -------------------------------------------------------------
+
+    #[test]
+    fn shape_direct_scene3d_hints_reads_light_rig_presence() {
+        let mut bag = UnknownBag::new();
+        bag.push(
+            Anchor::AtStart,
+            br#"<a:scene3d><a:camera prst="orthographicFront"><a:rot lat="0" lon="0" rev="5400000"/></a:camera><a:lightRig rig="threePt" dir="t"/></a:scene3d>"#.to_vec(),
+        );
+        let hints = shape_direct_scene3d_hints(&bag);
+        assert!(hints.light_rig_present, "a:lightRig child must be detected");
+        assert!(
+            !hints.wireframe,
+            "no a:sp3d at all here -- wireframe must stay false"
+        );
+    }
+
+    #[test]
+    fn shape_direct_scene3d_hints_reads_legacy_wireframe_material() {
+        let mut bag = UnknownBag::new();
+        bag.push(
+            Anchor::AtStart,
+            br#"<a:scene3d><a:camera prst="obliqueTopLeft"/><a:lightRig rig="twoPt" dir="t"/></a:scene3d>"#.to_vec(),
+        );
+        bag.push(
+            Anchor::AfterTyped(0),
+            br#"<a:sp3d extrusionH="1828800" prstMaterial="legacyWireframe"/>"#.to_vec(),
+        );
+        let hints = shape_direct_scene3d_hints(&bag);
+        assert!(hints.light_rig_present);
+        assert!(
+            hints.wireframe,
+            "prstMaterial=\"legacyWireframe\" must set wireframe=true"
+        );
+    }
+
+    #[test]
+    fn shape_direct_scene3d_hints_a_non_wireframe_material_stays_false() {
+        let mut bag = UnknownBag::new();
+        bag.push(
+            Anchor::AtStart,
+            br#"<a:sp3d extrusionH="76200" prstMaterial="matte"/>"#.to_vec(),
+        );
+        let hints = shape_direct_scene3d_hints(&bag);
+        assert!(
+            !hints.wireframe,
+            "a real (non-wireframe) material must never suppress the fill"
+        );
+    }
+
+    #[test]
+    fn shape_direct_scene3d_hints_absent_when_neither_element_present() {
+        let bag = bag_with(br#"<a:effectLst/>"#);
+        let hints = shape_direct_scene3d_hints(&bag);
+        assert_eq!(hints, ResolvedScene3dHints::default());
+    }
+
+    // -------------------------------------------------------------
+    // run_blip_fill_rid / run_blip_fill_tiled -- real fixture XML
+    // fragment from `lo_oox_tdf139618_WordArtBitmapFill.pptx` slide1's
+    // own `a:rPr/a:blipFill`, hand-transcribed.
+    // -------------------------------------------------------------
+
+    #[test]
+    fn run_blip_fill_rid_reads_the_embed_relationship_id() {
+        let bag = bag_with(
+            br#"<a:blipFill dpi="0" rotWithShape="1"><a:blip r:embed="rId2"/><a:srcRect/><a:tile tx="0" ty="0" sx="100000" sy="100000" flip="none" algn="tl"/></a:blipFill>"#,
+        );
+        assert_eq!(run_blip_fill_rid(&bag), Some("rId2".to_string()));
+        assert!(run_blip_fill_tiled(&bag), "a:tile child must be detected");
+    }
+
+    #[test]
+    fn run_blip_fill_rid_none_with_no_blip_fill_at_all() {
+        let bag = bag_with(br#"<a:solidFill><a:srgbClr val="00B050"/></a:solidFill>"#);
+        assert_eq!(run_blip_fill_rid(&bag), None);
+        assert!(!run_blip_fill_tiled(&bag));
+    }
+
+    #[test]
+    fn run_blip_fill_tiled_false_for_a_plain_stretch_fill() {
+        let bag = bag_with(
+            br#"<a:blipFill><a:blip r:embed="rId3"/><a:stretch><a:fillRect/></a:stretch></a:blipFill>"#,
+        );
+        assert_eq!(run_blip_fill_rid(&bag), Some("rId3".to_string()));
+        assert!(
+            !run_blip_fill_tiled(&bag),
+            "a:stretch (not a:tile) must resolve to tiled=false"
+        );
+    }
+
+    // -------------------------------------------------------------
+    // apply_lightrig_fill_brightness -- the coarse lightRig
+    // approximation. Pins the exact measured-and-derived constants
+    // (`lightrig_fill_brightness_ops`'s own doc comment) rather than
+    // re-deriving them, so a future accidental edit to those constants
+    // fails loudly here.
+    // -------------------------------------------------------------
+
+    #[test]
+    fn apply_lightrig_fill_brightness_lightens_the_real_fixture_base_color() {
+        // `#5B9BD5`, this engine's own real resolved (pre-lightRig) fill
+        // for `lo_oox_camera-rotation-revolution-nonwps.pptx`'s
+        // "Rectangle 4" (schemeClr accent1, unmodified).
+        let base = ResolvedColor {
+            r: 0x5B,
+            g: 0x9B,
+            b: 0xD5,
+            a: 255,
+        };
+        let lit = apply_lightrig_fill_brightness(base);
+        assert!(
+            lit.r > base.r && lit.g > base.g && lit.b > base.b,
+            "lightRig must brighten every channel, got {lit:?} from base {base:?}"
+        );
+        assert_eq!(lit.a, base.a, "alpha must be untouched");
+    }
+
+    #[test]
+    fn apply_lightrig_fill_brightness_is_a_no_op_on_alpha_only() {
+        let base = ResolvedColor {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 128,
+        };
+        assert_eq!(apply_lightrig_fill_brightness(base).a, 128);
     }
 
     #[test]

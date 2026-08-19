@@ -352,6 +352,45 @@ pub struct GlyphRunPaint {
     /// shapes. `None` paints nothing extra, byte-identical to this type's
     /// pre-shadow behavior.
     pub shadow: Option<ShadowPaint>,
+    /// This run's own resolved `a:rPr/a:blipFill` (WordArt picture/texture
+    /// text fill -- a picture painted *through* this run's own glyph
+    /// outlines as a clip region, not a flat color). `None` for the
+    /// overwhelmingly common flat-color case, byte-identical to this
+    /// type's pre-texture behavior. `Some` overrides [`Self::color`]
+    /// entirely for this run's own glyphs -- see `crate::render::
+    /// paint_glyph_run`'s own doc comment for the exact paint mechanism
+    /// (reuses `crate::backend::image_pattern_paint`'s existing shape-fill
+    /// machinery against each glyph's own outline path, rather than
+    /// inventing a new one).
+    pub texture_fill: Option<GlyphTextureFill>,
+}
+
+/// [`GlyphRunPaint::texture_fill`]'s own payload: a run's own direct
+/// `a:rPr/a:blipFill`, still ENCODED raw bytes -- [`ImagePaint`]'s own
+/// "not yet decoded" predecessor, carried across the `xenon-core` ->
+/// `xenon-raster` crate boundary the same way a `p:pic`'s own image bytes
+/// already are (the `images: Vec<(ObjectId, Vec<u8>, ImageCrop)>`
+/// parameter every `render_scene_png_with_..._and_images` entry point
+/// already threads through) -- decode happens at paint time
+/// (`crate::render::decode_paintable_image`), not in `xenon-core`, the
+/// same "resolve bytes there, decode/paint here" split that parameter
+/// already establishes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlyphTextureFill {
+    /// Still-encoded (PNG/JPEG) raw bytes of the referenced media part.
+    pub image_bytes: Vec<u8>,
+    /// The run authored `a:tile` (real picture tiling) rather than
+    /// `a:stretch`/unspecified (ECMA's own default, fit-to-region). See
+    /// `crate::render::paint_glyph_run`'s own doc comment for the
+    /// disclosed narrow scope: only the common 100%/100%-scale,
+    /// top-left-anchored, zero-offset `a:tile` case (the real corpus
+    /// fixture this was built against, `Test_Examples/pptx/
+    /// lo_oox_tdf139618_WordArtBitmapFill.pptx`, authors exactly that) is
+    /// painted as genuine tiling; any other `a:tile` parameterization
+    /// paints the same way (not yet distinguished), and `a:stretch`/
+    /// unspecified (`false`) paints the whole run's own device-space
+    /// bounding quad stretched to fit, single-copy, no tiling.
+    pub tiled: bool,
 }
 
 /// A decoded raster image ready to paint into a shape's own resolved
@@ -890,6 +929,35 @@ pub trait RasterBackend {
         path: &GlyphPath,
         paint: Rgba8,
         bold_stroke_width_px: Option<f32>,
+    );
+    /// [`Self::fill_glyph_path`]'s own picture/texture-fill sibling
+    /// ([`GlyphRunPaint::texture_fill`] — WordArt `a:rPr/a:blipFill`): the
+    /// same glyph outline, filled with `image` through
+    /// [`image_pattern_paint`]/a tiling variant of it instead of a flat
+    /// [`Rgba8`]. `quad` is the *shape's own* device-space parallelogram
+    /// (not the glyph's own bounds) — reused across every glyph in the
+    /// run so the pattern's own image-to-device transform is one
+    /// continuous map for the whole shape, the same "the texture is
+    /// applied through the glyphs as a clip region, not re-tiled fresh
+    /// per glyph" real-WordArt behavior. `tiled == true` repeats `image`
+    /// at 1 source px = 1 device px (`SpreadMode::Repeat`, [`crate::render::
+    /// glyph_frame_transform`]... — see this trait's own implementation for
+    /// the disclosed narrow `a:tile` scope: only the common 100%/100%-scale,
+    /// top-left-anchored, zero-offset case). `tiled == false` stretches
+    /// `image` to fill the *whole shape's own* quad once ([`quad_image_
+    /// transform`], `a:stretch` semantics) — every glyph in the run then
+    /// shows through as a window onto that one shared stretched image,
+    /// not its own independent copy. `bold_stroke_width_px` has no effect
+    /// here (a textured glyph's faux-bold stroke would need its own
+    /// pattern paint too; not modeled — the overwhelmingly common WordArt-
+    /// texture case is a decorative display face, never used with a
+    /// synthetic bold fallback in this engine's own real corpus).
+    fn fill_glyph_path_image(
+        &mut self,
+        path: &GlyphPath,
+        quad: &QuadPath,
+        image: &ImagePaint,
+        tiled: bool,
     );
     /// Stroke a quadrilateral's outline, same hairline-default posture
     /// as [`Self::stroke_path`]. `style` maps `a:ln@cap`/`a:ln`'s join
@@ -1993,6 +2061,46 @@ fn image_pattern_paint<'a>(quad: &QuadPath, image: &'a ImagePaint) -> Option<Pai
     Some(paint)
 }
 
+/// [`image_pattern_paint`]'s own real-tiling sibling ([`RasterBackend::
+/// fill_glyph_path_image`]'s `tiled == true` case — `a:tile`, WordArt
+/// picture/texture text fill): `image` repeats (`SpreadMode::Repeat`)
+/// rather than clamping to `quad`'s own edges, at exactly 1 source px = 1
+/// device px, anchored at `quad`'s own top-left corner and following its
+/// own rotation — [`glyph_frame_transform`]'s existing "shape-local
+/// pen-space frame, already device px, already rotation-aware" map is
+/// *exactly* that transform (its own doc comment: local `(1, 0)`/`(0, 1)`
+/// are already unit device-px steps along `quad`'s own possibly-rotated
+/// axes), reused verbatim rather than re-derived.
+///
+/// **Disclosed narrow scope**: this is only correct for the common
+/// `a:tile@sx="100000" @sy="100000" @tx="0" @ty="0" @algn="tl"` case (100%
+/// scale, top-left anchor, zero offset) — the real corpus fixture this was
+/// built against (`Test_Examples/pptx/lo_oox_tdf139618_
+/// WordArtBitmapFill.pptx`) authors exactly that on every run.
+/// `GlyphTextureFill::tiled` does not carry `sx`/`sy`/`tx`/`ty`/`algn` at
+/// all yet ([`crate::backend::GlyphTextureFill`]'s own doc comment), so
+/// any other tile parameterization paints identically to this one (not
+/// yet distinguished) rather than failing closed. `None` on a degenerate
+/// (zero-width/zero-height) `quad`, the same case [`glyph_frame_transform`]
+/// itself already returns `None` for.
+fn tiled_image_pattern_paint<'a>(quad: &QuadPath, image: &'a ImagePaint) -> Option<Paint<'a>> {
+    let image_ref = PixmapRef::from_bytes(&image.premultiplied_rgba, image.width, image.height)?;
+    let transform = glyph_frame_transform(quad)?;
+    let shader = Pattern::new(
+        image_ref,
+        SpreadMode::Repeat,
+        image_filter_quality(transform),
+        1.0,
+        transform,
+    );
+    let mut paint = Paint {
+        shader,
+        ..Paint::default()
+    };
+    paint.anti_alias = true;
+    Some(paint)
+}
+
 /// Which `tiny_skia` sampling filter [`image_pattern_paint`] hands to
 /// `Pattern::new` for a given image→device `transform`: **`Bicubic` when
 /// the map magnifies, `Bilinear` when it minifies**.
@@ -2406,6 +2514,29 @@ impl RasterBackend for TinySkiaBackend {
                 pixmap.stroke_path(&sk_path, &sk_paint, &stroke, Transform::identity(), None);
             }
         }
+    }
+
+    fn fill_glyph_path_image(
+        &mut self,
+        path: &GlyphPath,
+        quad: &QuadPath,
+        image: &ImagePaint,
+        tiled: bool,
+    ) {
+        let Some(pixmap) = self.pixmap.as_mut() else {
+            return;
+        };
+        let Some(sk_path) = glyph_sk_path(path) else {
+            return;
+        };
+        let Some(paint) = (if tiled {
+            tiled_image_pattern_paint(quad, image)
+        } else {
+            image_pattern_paint(quad, image)
+        }) else {
+            return;
+        };
+        pixmap.fill_path(&sk_path, &paint, FillRule::Winding, Transform::identity(), None);
     }
 
     fn stroke_quad(&mut self, quad: &QuadPath, paint: Rgba8, width_px: f32, style: StrokeStyle) {
@@ -3246,6 +3377,119 @@ mod tests {
             [0, 0, 0, 255],
             "a point well inside the triangle's own contour is filled"
         );
+    }
+
+    /// [`RasterBackend::fill_glyph_path_image`]'s own real-tiling ground
+    /// truth: an 8x8 red/blue-striped source image (columns 0-3 red,
+    /// columns 4-7 blue), tiled (`tiled: true`) across a big axis-aligned
+    /// rectangle glyph path on an axis-aligned `quad` (so `glyph_frame_
+    /// transform` degenerates to the identity, the same "no rotation
+    /// anywhere" baseline [`transform_glyph_path_into_quad_is_the_
+    /// identity_on_an_axis_aligned_matching_quad`] already establishes one
+    /// test up). Samples well inside same-colored 4px bands (never at a
+    /// color boundary, so bicubic/bilinear filtering can't blend two
+    /// different source texels into the sampled pixel) at two different
+    /// tile repeats (x=2/x=10 both red, x=6/x=14 both blue) — proving both
+    /// that the real image colors reach the canvas (not a flat single
+    /// color) AND that the pattern genuinely repeats (`SpreadMode::Repeat`)
+    /// rather than clamping to one edge color past the source image's own
+    /// 8px width.
+    #[test]
+    fn fill_glyph_path_image_tiles_the_real_texture_not_a_flat_color() {
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(20, 10, Rgba8::WHITE).expect("alloc ok");
+        let rect = GlyphPath {
+            commands: vec![
+                GlyphPathCommand::MoveTo(0.0, 0.0),
+                GlyphPathCommand::LineTo(20.0, 0.0),
+                GlyphPathCommand::LineTo(20.0, 10.0),
+                GlyphPathCommand::LineTo(0.0, 10.0),
+                GlyphPathCommand::Close,
+            ],
+        };
+        let quad = QuadPath {
+            corners: [(0.0, 0.0), (20.0, 0.0), (20.0, 10.0), (0.0, 10.0)],
+        };
+        let mut pixels = Vec::with_capacity(8 * 8 * 4);
+        for _y in 0..8 {
+            for x in 0..8u32 {
+                if x < 4 {
+                    pixels.extend_from_slice(&[255, 0, 0, 255]); // red
+                } else {
+                    pixels.extend_from_slice(&[0, 0, 255, 255]); // blue
+                }
+            }
+        }
+        let image = ImagePaint {
+            width: 8,
+            height: 8,
+            premultiplied_rgba: pixels,
+            crop: ImageCrop::NONE,
+        };
+        backend.fill_glyph_path_image(&rect, &quad, &image, true);
+        let buf = backend.end().expect("end ok");
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * buf.width + x) * 4) as usize;
+            [
+                buf.pixels[i],
+                buf.pixels[i + 1],
+                buf.pixels[i + 2],
+                buf.pixels[i + 3],
+            ]
+        };
+        assert_eq!(px(2, 5), [255, 0, 0, 255], "tile 1, red band");
+        assert_eq!(px(6, 5), [0, 0, 255, 255], "tile 1, blue band");
+        assert_eq!(
+            px(10, 5),
+            [255, 0, 0, 255],
+            "tile 2 (past the source image's own 8px width) must repeat \
+             the red band, not clamp to the last (blue) column"
+        );
+        assert_eq!(px(14, 5), [0, 0, 255, 255], "tile 2, blue band");
+    }
+
+    /// [`fill_glyph_path_image`]'s own `tiled: false` (stretch) branch —
+    /// [`image_pattern_paint`]'s existing shape-fill behavior, reused
+    /// verbatim: the whole 2x1 source image stretches to fill the whole
+    /// `quad` once (no repetition at all), so the left half of the painted
+    /// region samples the image's own left (red) pixel and the right half
+    /// samples its own right (blue) pixel, with no second red band
+    /// reappearing past the quad's own right edge.
+    #[test]
+    fn fill_glyph_path_image_stretches_once_when_not_tiled() {
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(20, 10, Rgba8::WHITE).expect("alloc ok");
+        let rect = GlyphPath {
+            commands: vec![
+                GlyphPathCommand::MoveTo(0.0, 0.0),
+                GlyphPathCommand::LineTo(20.0, 0.0),
+                GlyphPathCommand::LineTo(20.0, 10.0),
+                GlyphPathCommand::LineTo(0.0, 10.0),
+                GlyphPathCommand::Close,
+            ],
+        };
+        let quad = QuadPath {
+            corners: [(0.0, 0.0), (20.0, 0.0), (20.0, 10.0), (0.0, 10.0)],
+        };
+        let image = ImagePaint {
+            width: 2,
+            height: 1,
+            premultiplied_rgba: vec![255, 0, 0, 255, 0, 0, 255, 255],
+            crop: ImageCrop::NONE,
+        };
+        backend.fill_glyph_path_image(&rect, &quad, &image, false);
+        let buf = backend.end().expect("end ok");
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * buf.width + x) * 4) as usize;
+            [
+                buf.pixels[i],
+                buf.pixels[i + 1],
+                buf.pixels[i + 2],
+                buf.pixels[i + 3],
+            ]
+        };
+        assert_eq!(px(2, 5), [255, 0, 0, 255], "left quarter stretches from the source's red pixel");
+        assert_eq!(px(17, 5), [0, 0, 255, 255], "right quarter stretches from the source's blue pixel");
     }
 
     /// [`transform_glyph_path_into_quad`]'s regression guard for the

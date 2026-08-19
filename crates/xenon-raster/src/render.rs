@@ -3068,6 +3068,21 @@ fn paint_glyph_run(
     // re-applying it here would double-count it (see `GlyphRunPaint::
     // line_start_offset_emu`'s own doc comment).
     let run_start_x = start_pen_x.unwrap_or(line_start_x);
+    // `GlyphRunPaint::texture_fill`'s own doc comment: decoded ONCE per
+    // run (not per glyph) so every glyph in the run shares one continuous
+    // image-to-device transform, the same "one shared pattern behind
+    // every glyph" real-WordArt-texture behavior `fill_glyph_path_image`'s
+    // own doc comment describes. `ImageCrop::NONE` -- a run-level
+    // `a:blipFill` has no modeled `a:srcRect` at this layer yet, the same
+    // narrow-scope crop-less posture `crate::image::
+    // resolve_shape_blip_fill_bytes`'s own doc comment already states for
+    // a shape-level direct `a:blipFill`. `None` (undecodable bytes, or no
+    // texture at all) falls back to the ordinary flat-color path below,
+    // never a panic or a blank glyph.
+    let decoded_texture = run
+        .texture_fill
+        .as_ref()
+        .and_then(|t| decode_paintable_image(&t.image_bytes, ImageCrop::NONE));
     let mut pen_x = run_start_x;
     for glyph in &run.glyphs {
         #[allow(clippy::cast_precision_loss)]
@@ -3104,7 +3119,15 @@ fn paint_glyph_run(
                 if let Some(device_path) =
                     crate::backend::transform_glyph_path_into_quad(&quad, &local_path)
                 {
-                    backend.fill_glyph_path(&device_path, run.color, bold_stroke_width_px);
+                    match &decoded_texture {
+                        Some(image) => {
+                            let tiled = run.texture_fill.as_ref().is_some_and(|t| t.tiled);
+                            backend.fill_glyph_path_image(&device_path, &quad, image, tiled);
+                        }
+                        None => {
+                            backend.fill_glyph_path(&device_path, run.color, bold_stroke_width_px);
+                        }
+                    }
                 }
             }
         }
@@ -4569,6 +4592,7 @@ mod tests {
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
             shadow: None,
+            texture_fill: None,
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -4706,6 +4730,7 @@ mod tests {
             // test's own sabotage-then-revert check, not assumed).
             glyphs: vec![glyph; 6],
             shadow: None,
+            texture_fill: None,
         };
         let png_bytes =
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -4816,6 +4841,7 @@ mod tests {
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
             shadow: None,
+            texture_fill: None,
         };
         let render_with_line = |line_index: u32| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -4906,6 +4932,7 @@ mod tests {
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
             shadow: None,
+            texture_fill: None,
         };
         let render_with_offset = |line_start_offset_emu: i64| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -5001,6 +5028,7 @@ mod tests {
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
             shadow: None,
+            texture_fill: None,
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -5111,6 +5139,7 @@ mod tests {
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
             shadow: None,
+            texture_fill: None,
         };
         let entries = [(id, run_at(0)), (id, run_at(2))];
         let render_once = || {
@@ -5187,6 +5216,7 @@ mod tests {
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
             shadow: None,
+            texture_fill: None,
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -5284,6 +5314,7 @@ mod tests {
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
             shadow: None,
+            texture_fill: None,
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -5400,6 +5431,7 @@ mod tests {
             line_top_offset_emu: 0,
             glyphs: vec![glyph_at(small_sz_centipt)],
             shadow: None,
+            texture_fill: None,
         };
         let large_run = GlyphRunPaint {
             line_index: 2,
@@ -5415,6 +5447,7 @@ mod tests {
             line_top_offset_emu: 0,
             glyphs: vec![glyph_at(large_sz_centipt)],
             shadow: None,
+            texture_fill: None,
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -5522,6 +5555,7 @@ mod tests {
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
             shadow: None,
+            texture_fill: None,
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -5620,6 +5654,7 @@ mod tests {
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
             shadow,
+            texture_fill: None,
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -5718,6 +5753,7 @@ mod tests {
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
             shadow: Some(shadow),
+            texture_fill: None,
         };
         let png_bytes =
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -5809,6 +5845,7 @@ mod tests {
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
             shadow: None,
+            texture_fill: None,
         };
         let render_with = |italic: bool| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -5956,6 +5993,7 @@ mod tests {
             line_top_offset_emu: 0,
             glyphs: vec![glyph_for(font_bytes.unwrap_or(font_test_data::AHEM))],
             shadow: None,
+            texture_fill: None,
         };
         // The shared `font_bytes` parameter is deliberately AHEM in both
         // calls -- only the per-run `GlyphRunPaint::font_bytes` override
@@ -6084,6 +6122,7 @@ mod tests {
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
             shadow: None,
+            texture_fill: None,
         };
         let render_with = |bold: bool, italic: bool| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -6175,6 +6214,7 @@ mod tests {
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
             shadow: None,
+            texture_fill: None,
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -6249,6 +6289,7 @@ mod tests {
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
             shadow: None,
+            texture_fill: None,
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -6328,6 +6369,7 @@ mod tests {
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
             shadow: None,
+            texture_fill: None,
         };
         let render_with = |underline: TextDecoration| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -6454,6 +6496,7 @@ mod tests {
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
             shadow: None,
+            texture_fill: None,
         };
         let no_underline = run_with(TextDecoration::None);
         let underlined = run_with(TextDecoration::Single);
@@ -6568,6 +6611,7 @@ mod tests {
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
             shadow: None,
+            texture_fill: None,
         };
         let render_with = |baseline_shift_pct1000: i32| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -6666,6 +6710,7 @@ mod tests {
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
             shadow: None,
+            texture_fill: None,
         };
         let mut superscripted_run = plain_run.clone();
         superscripted_run.baseline_shift_pct1000 = 50_000; // +50%, a large, unmissable shift

@@ -122,7 +122,7 @@ use xenon_model::tree::{
     AlignKind, AnchorKind, Autofit, AutofitKind, BodyPr, BulletKind, ColorSpec, ColorValue,
     Paragraph, PctOrPts, PhRef, Shape, ShapeNode, ShapeTree, StrikeKind, UnderlineKind,
 };
-use xenon_raster::backend::TextDecoration;
+use xenon_raster::backend::{GlyphTextureFill, TextDecoration};
 use xenon_raster::glyph::font_summary;
 use xenon_xml::emit::UnknownBag;
 use xenon_xml::rawtree::{RawKind, RawTree};
@@ -301,6 +301,23 @@ pub struct ResolvedTextRun {
     /// carries the identical `a:effectLst/a:outerShdw` as a placeholder
     /// default.
     pub shadow: Option<ResolvedOuterShadow>,
+    /// This run's own resolved `a:rPr/a:blipFill` (WordArt picture/texture
+    /// text fill: a picture painted *through* this run's own glyph
+    /// outlines as a clip region, e.g. `Test_Examples/pptx/
+    /// lo_oox_tdf139618_WordArtBitmapFill.pptx`'s "Happy"/"Birthday"
+    /// confetti-textured WordArt). Unlike every other field on this
+    /// struct, this one is **not** resolved by this module at all —
+    /// `resolve_paragraph_text_runs` (this struct's sole production
+    /// constructor) always leaves it `None`; `crate::render::
+    /// resolve_slide_scene_with_theme` fills it in afterward as a
+    /// package-aware post-pass (`crate::image::
+    /// resolve_slide_run_texture_fills`), joined on this same
+    /// `(shape_id, paragraph_index, run_index)` triple — this module has
+    /// no [`xenon_model::package::Package`] access to resolve a relationship
+    /// id to real media bytes itself (see that resolver's own doc
+    /// comment). `None` paints exactly as this type's pre-texture
+    /// behavior (flat [`Self::color`]).
+    pub texture_fill: Option<GlyphTextureFill>,
 }
 
 /// One run's own resolved bold/italic authoring (`a:rPr@b`/`@i`, SPEC-01
@@ -2984,6 +3001,10 @@ fn resolve_paragraph_text_runs(
                 color,
                 glyphs_emu,
                 shadow,
+                // See `Self::texture_fill`'s own doc comment: this module
+                // has no `Package` access to resolve it itself; filled in
+                // by a package-aware post-pass one layer up.
+                texture_fill: None,
             })
         })
         .collect()

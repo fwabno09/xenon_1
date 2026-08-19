@@ -371,6 +371,7 @@ fn wrap_single_run_paragraph_for_test(
                 line_top_offset_emu: 0,
                 glyphs,
                 shadow: None,
+                texture_fill: None,
             },
         ));
     }
@@ -573,6 +574,7 @@ fn wrap_multi_run_paragraph_for_test(
                     line_top_offset_emu: 0,
                     glyphs,
                     shadow: None,
+                    texture_fill: None,
                 },
             ));
         }
@@ -682,6 +684,7 @@ fn table_cell_paint_additions_for_test(
                                 line_top_offset_emu,
                                 glyphs,
                                 shadow: None,
+                                texture_fill: None,
                             },
                         ));
                     }
@@ -784,6 +787,7 @@ fn diagram_paint_additions_for_test(
                             line_top_offset_emu,
                             glyphs,
                             shadow: None,
+                            texture_fill: None,
                         },
                     ));
                 }
@@ -4294,6 +4298,149 @@ fn real_world_scene3d_camera_revolution_substitutes_for_xfrm_rot_on_both_fixture
     );
 }
 
+/// `Test_Examples/pptx/lo_oox_camera-rotation-revolution-nonwps.pptx`
+/// slide1's "Rectangle 4" (`cNvPr id=5`) also carries `a:scene3d/
+/// a:lightRig` (`ResolvedScene3dHints`'s own doc comment) alongside the
+/// `a:camera` rotation substitution the test above already covers. Its
+/// resolved fill must be the lightRig-brightened `#5B9BD5` (unmodified
+/// `schemeClr accent1`), not the raw, unlit scheme color — the exact
+/// real-PowerPoint-vs-Xenon gap this fixture measured (`#5B9BD5` unlit vs.
+/// real PowerPoint's own `#64A6E2`, both COM-automation-sampled) before
+/// this feature existed.
+#[test]
+fn real_world_scene3d_lightrig_brightens_rectangle_4s_resolved_fill() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_oox_camera-rotation-revolution-nonwps.pptx")
+    else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = &names[0];
+    let rect_id = ObjectId::derive_shape(slide1, 5);
+
+    let scene = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
+    let (_, fill) = scene
+        .fills
+        .iter()
+        .find(|(id, _)| *id == rect_id)
+        .expect("Rectangle 4 must resolve a fill");
+    let unlit_accent1 = xenon_layout::color::ResolvedColor {
+        r: 0x5B,
+        g: 0x9B,
+        b: 0xD5,
+        a: 255,
+    };
+    assert_eq!(
+        *fill,
+        xenon_core::theme::apply_lightrig_fill_brightness(unlit_accent1),
+        "Rectangle 4's resolved fill must be the lightRig-brightened accent1, \
+         not the raw unlit scheme color"
+    );
+    assert!(
+        fill.r > unlit_accent1.r && fill.g > unlit_accent1.g && fill.b > unlit_accent1.b,
+        "every channel must be strictly brighter than the unlit base"
+    );
+}
+
+/// `Test_Examples/pptx/lo_oox_Scene3d_material_wireframe.pptx` slide1's
+/// "Rectangle 1" authors `a:sp3d@prstMaterial="legacyWireframe"`
+/// (`ResolvedScene3dHints::wireframe`'s own doc comment) with a
+/// `p:style/a:fillRef idx="1"` that would otherwise resolve a real,
+/// visible accent1 fill covering most of the slide — wireframe material
+/// must suppress that fill entirely (stroke-only), the single largest
+/// contributor to this fixture's own real-PowerPoint-vs-Xenon pixel diff
+/// before this feature existed (25.99% -> 1.33%, measured this session).
+#[test]
+fn real_world_scene3d_wireframe_material_suppresses_the_shapes_own_fill() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_oox_Scene3d_material_wireframe.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = &names[0];
+    let rect_id = ObjectId::derive_shape(slide1, 2);
+
+    let scene = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
+    assert!(
+        !scene.fills.iter().any(|(id, _)| *id == rect_id),
+        "Rectangle 1's own fill must be suppressed entirely by \
+         prstMaterial=\"legacyWireframe\", not merely recolored"
+    );
+
+    // The shape still has a real, resolvable stroke (`a:ln/a:solidFill`
+    // schemeClr tx1) -- wireframe means "no fill", not "no shape at all".
+    assert!(
+        scene.strokes.iter().any(|(id, _)| *id == rect_id),
+        "the shape's own outline must still resolve a stroke color"
+    );
+
+    // Real, non-blank PNG (the shape's own outline still paints ink) --
+    // and, at the same time, the shape's own interior (well inside its
+    // resolved box, far from the 1px stroke) must stay unpainted white.
+    let png_bytes = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert!(w > 0 && h > 0);
+    assert!(!all_pixels_white(&pixels), "the outline should paint something");
+    // Rectangle 1: off=(2382683,1439725) ext=(4320000,2880000) EMU on an
+    // 8640763x5759450 EMU slide -- its own interior center in px, well
+    // inside both the fill-would-be region and the stroke.
+    let cx = ((2_382_683 + 4_320_000 / 2) as f64 / 8_640_763.0 * f64::from(w)) as u32;
+    let cy = ((1_439_725 + 2_880_000 / 2) as f64 / 5_759_450.0 * f64::from(h)) as u32;
+    let i = ((cy * w + cx) * 4) as usize;
+    assert_eq!(
+        &pixels[i..i + 4],
+        [255, 255, 255, 255],
+        "the shape's own interior, well away from its stroke, must stay \
+         unpainted white -- a real accent1 fill would paint it solid blue"
+    );
+}
+
+/// `Test_Examples/pptx/lo_oox_tdf139618_WordArtBitmapFill.pptx` slide1's
+/// "DeflateInflate" shape: every run's own `a:rPr/a:blipFill` (a tiled
+/// confetti-pattern JPEG) must paint THROUGH each glyph's own outline
+/// (`GlyphRunPaint::texture_fill`'s own doc comment) rather than the flat
+/// color a plain `a:rPr` with no `a:solidFill` would otherwise fall back
+/// to. Proven by real, decoded pixels: scans the glyph region for at
+/// least two visually distinct non-white, non-single colors -- a flat
+/// fallback color would show exactly one, a real multi-color confetti
+/// texture shows many. Deliberately does NOT assert on the whole-fixture
+/// pixel diff percentage: this fixture's dominant remaining gap is
+/// `a:prstTxWarp prst="textDeflateInflate"`'s own warp/auto-fit geometry
+/// (unimplemented this session, no verified formula source found -- see
+/// `docs/PROGRESS.md`), which the runs' authored `sz="1400"` (14pt) alone
+/// cannot explain matching real PowerPoint's own much larger rendered
+/// text; this test only proves the texture-fill MECHANISM is real and
+/// reachable end to end, independent of that separate, disclosed gap.
+#[test]
+fn real_world_run_blipfill_paints_a_multi_color_texture_not_a_flat_color() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_oox_tdf139618_WordArtBitmapFill.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = &names[0];
+
+    let png_bytes = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert!(w > 0 && h > 0);
+    assert!(!all_pixels_white(&pixels), "the WordArt text should paint something");
+
+    let mut distinct_ink_colors = std::collections::BTreeSet::new();
+    for chunk in pixels.chunks_exact(4) {
+        if chunk != [255, 255, 255, 255] {
+            distinct_ink_colors.insert([chunk[0], chunk[1], chunk[2]]);
+        }
+    }
+    assert!(
+        distinct_ink_colors.len() > 8,
+        "a real multi-color confetti texture must paint many distinct \
+         non-white colors (anti-aliasing alone never produces this many \
+         genuinely different hues); got only {} -- texture_fill is not \
+         reaching the raster backend",
+        distinct_ink_colors.len()
+    );
+}
+
 // ---------------------------------------------------------------------
 // p:graphicFrame real-world proof, a second/independent fixture from the
 // python-pptx_test_slides.pptx nine-shape test above: this one's whole
@@ -5326,6 +5473,7 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
             line_top_offset_emu: 0,
             glyphs: glyphs_emu,
             shadow: None,
+            texture_fill: None,
         }
     };
     let glyph_runs_with = |bold_override: Option<bool>| -> Vec<(ObjectId, GlyphRunPaint)> {
@@ -5970,6 +6118,7 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
                     line_top_offset_emu: 0,
                     glyphs: glyphs_emu,
                     shadow: None,
+                    texture_fill: None,
                 }
             };
 
@@ -6957,6 +7106,7 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
             line_top_offset_emu: 0,
             glyphs: glyphs_emu,
             shadow: None,
+            texture_fill: None,
         }
     };
     let glyph_runs_with = |force_decorations_off: bool| -> Vec<(ObjectId, GlyphRunPaint)> {

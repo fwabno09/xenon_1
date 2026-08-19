@@ -20,8 +20,8 @@ use xenon_model::tree::{AlignKind, AnchorKind, BulletKind, PctOrPts, ShapeNode, 
 use xenon_opc::container::OpcLimits;
 use xenon_raster::backend::{
     BgFillRect, BgTileInfo, Duotone, FillToRect as RasterFillToRect, GlyphRunPaint,
-    GradientPathKind as RasterGradientPathKind, GradientStop, ImageCrop, LineEndArrows,
-    LinearGradient, PathGradient, Rgba8, ShadowPaint, SoftEdgePaint, StrokeStyle,
+    GlyphTextureFill, GradientPathKind as RasterGradientPathKind, GradientStop, ImageCrop,
+    LineEndArrows, LinearGradient, PathGradient, Rgba8, ShadowPaint, SoftEdgePaint, StrokeStyle,
 };
 use xenon_raster::render::{
     render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows,
@@ -41,6 +41,7 @@ use crate::fonts::{
 };
 use crate::image::{
     resolve_slide_background_image, resolve_slide_images, resolve_slide_ole_preview_images,
+    resolve_slide_run_texture_fills,
 };
 use crate::presentation::{
     presentation_raw_tree, slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU,
@@ -60,14 +61,16 @@ use crate::text::{
     DEFAULT_SZ_CENTIPT,
 };
 use crate::theme::{
-    read_clr_map, read_color_scheme, read_font_scheme, resolve_slide_background,
-    resolve_slide_background_gradient, resolve_slide_fill_overlay_gradients,
-    resolve_slide_fills_with_chain, resolve_slide_gradient_fills_with_chain,
-    resolve_slide_path_gradient_fills, resolve_slide_shadows, resolve_slide_soft_edges,
+    apply_lightrig_fill_brightness, read_clr_map, read_color_scheme, read_font_scheme,
+    resolve_slide_background, resolve_slide_background_gradient,
+    resolve_slide_fill_overlay_gradients, resolve_slide_fills_with_chain,
+    resolve_slide_gradient_fills_with_chain, resolve_slide_path_gradient_fills,
+    resolve_slide_scene3d_hints, resolve_slide_shadows, resolve_slide_soft_edges,
     resolve_slide_stroke_arrow_ends, resolve_slide_stroke_styles, resolve_slide_stroke_widths,
     resolve_slide_strokes_with_chain, show_master_sp, ClrMap, ColorScheme,
     FillToRect as ThemeFillToRect, FontScheme, GradientPathKind as ThemeGradientPathKind,
-    ResolvedGradient, ResolvedOuterShadow, ResolvedPathGradient, ResolvedSoftEdge,
+    ResolvedGradient, ResolvedOuterShadow, ResolvedPathGradient, ResolvedScene3dHints,
+    ResolvedSoftEdge,
 };
 
 /// How many evenly spaced samples [`densify_gradient_stops`] generates
@@ -763,6 +766,15 @@ pub struct SlideSceneWithFills {
     /// disclosed v1 scope (softEdge only, no placeholder-chain
     /// inheritance, Picture/GraphicFrame excluded).
     pub soft_edges: Vec<(ObjectId, ResolvedSoftEdge)>,
+    /// `(shape id, [`ResolvedScene3dHints`])` for every shape carrying a
+    /// direct `p:spPr/a:scene3d`/`a:sp3d` whose hints are non-default
+    /// ([`crate::theme::resolve_slide_scene3d_hints`]). See that
+    /// resolver's own doc comment for the disclosed scope: a coarse
+    /// `a:lightRig`-presence fill-brightness approximation and
+    /// `prstMaterial="legacyWireframe"` fill suppression only — no camera-
+    /// preset 3-D projection, no extrusion geometry, Picture/GraphicFrame
+    /// excluded.
+    pub scene3d_hints: Vec<(ObjectId, ResolvedScene3dHints)>,
     /// Every real, parseable `a:tbl` table on this slide
     /// ([`crate::shape_kind::slide_tables`], `(graphic-frame id,
     /// RawTable)` pairs) — [`resolve_slide_render_inputs`] is what
@@ -960,6 +972,11 @@ pub fn resolve_slide_scene_with_theme(
     // all (a:softEdge has no color tier to resolve).
     let mut soft_edges = resolve_slide_soft_edges(&lifted.tree, theme_raw);
 
+    // `soft_edges`' own scene/material-category sibling (direct
+    // `p:spPr/a:scene3d`/`a:sp3d` only -- see `ResolvedScene3dHints`'s own
+    // doc comment for the disclosed lightRig/wireframe-only scope).
+    let scene3d_hints = resolve_slide_scene3d_hints(&lifted.tree);
+
     // Same "direct properties only, no style-matrix indirection" posture
     // as `styles`/`shadows` above -- `a:headEnd`/`a:tailEnd` have no
     // `p:style`-level fallback in ECMA-376 at all.
@@ -1103,6 +1120,30 @@ pub fn resolve_slide_scene_with_theme(
         &clr_map,
         &scheme,
     );
+    // Run-level `a:rPr/a:blipFill` (WordArt picture/texture text fill) --
+    // `crate::image::resolve_slide_images`'s own run-scoped sibling (that
+    // module's own doc comment has the exact disclosed scope: `r:embed`
+    // only, no `r:link`, common `a:tile` case only). Folded onto each
+    // matching `text_runs` entry's own [`ResolvedTextRun::texture_fill`]
+    // right here (a package-aware post-pass) rather than threading a new
+    // parameter through `build_glyph_runs`/`text_run_to_glyph_run` and
+    // every one of their own many existing test call sites -- the same
+    // "small N, clarity over a HashMap" linear join `run_styles` below
+    // already performs, on the identical `(shape_id, paragraph_index,
+    // run_index)` triple.
+    let run_texture_fills = resolve_slide_run_texture_fills(&lifted.tree, &package, part_name);
+    if !run_texture_fills.is_empty() {
+        for run in &mut text_runs {
+            if let Some((_, _, _, bytes, tiled)) = run_texture_fills.iter().find(|(id, p, r, _, _)| {
+                *id == run.shape_id && *p == run.paragraph_index && *r == run.run_index
+            }) {
+                run.texture_fill = Some(GlyphTextureFill {
+                    image_bytes: bytes.clone(),
+                    tiled: *tiled,
+                });
+            }
+        }
+    }
     // LR-A1 step 6's theme font slots (`+mj-lt`/`+mn-lt`) -- reuses the
     // same already-parsed `theme_raw` every other theme-backed resolver
     // above uses. An unresolvable theme degrades to `FontScheme::default`
@@ -1359,6 +1400,7 @@ pub fn resolve_slide_scene_with_theme(
         background_gradient,
         shadows,
         soft_edges,
+        scene3d_hints,
         tables,
         table_cell_fills,
         line_ends,
@@ -2010,6 +2052,7 @@ fn resolve_slide_render_inputs(
         background_gradient,
         shadows,
         soft_edges,
+        scene3d_hints,
         tables,
         table_cell_fills,
         line_ends,
@@ -2055,9 +2098,51 @@ fn resolve_slide_render_inputs(
                 || diagrams.iter().any(|(id, _)| *id == s.id)
         });
     }
+    // `ResolvedScene3dHints`'s own doc comment has the full disclosed
+    // scope. Small-N linear lookup, not a `HashMap` -- this file's own
+    // established "clarity over a HashMap" posture for exactly this shape
+    // of per-shape id lookup (see e.g. `resolve_run_style`'s own doc
+    // comment).
+    let scene3d_hint_for = |id: ObjectId| -> Option<ResolvedScene3dHints> {
+        scene3d_hints
+            .iter()
+            .find(|(hid, _)| *hid == id)
+            .map(|(_, h)| *h)
+    };
+    let wireframe_ids: Vec<ObjectId> = scene3d_hints
+        .iter()
+        .filter(|(_, h)| h.wireframe)
+        .map(|(id, _)| *id)
+        .collect();
+    // `ResolvedScene3dHints::wireframe`'s own doc comment: suppress the
+    // shape's own fill entirely (stroke-only) -- every fill-category
+    // vector, not just the plain-solid-color one just below, since
+    // `EG_FillProperties` is a choice group (a wireframe shape could in
+    // principle author any one of them, even though every real fixture
+    // this was built against uses a plain style-ref solid fill).
+    let gradients: Vec<(ObjectId, LinearGradient)> = gradients
+        .into_iter()
+        .filter(|(id, _)| !wireframe_ids.contains(id))
+        .collect();
+    let path_gradients: Vec<(ObjectId, PathGradient)> = path_gradients
+        .into_iter()
+        .filter(|(id, _)| !wireframe_ids.contains(id))
+        .collect();
+    let images: Vec<(ObjectId, Vec<u8>, ImageCrop)> = images
+        .into_iter()
+        .filter(|(id, _, _)| !wireframe_ids.contains(id))
+        .collect();
     let mut fills: Vec<(ObjectId, Rgba8)> = fills
         .into_iter()
-        .map(|(id, c)| (id, resolved_color_to_rgba8(c)))
+        .map(|(id, c)| {
+            let c = if scene3d_hint_for(id).is_some_and(|h| h.light_rig_present) {
+                apply_lightrig_fill_brightness(c)
+            } else {
+                c
+            };
+            (id, resolved_color_to_rgba8(c))
+        })
+        .filter(|(id, _)| !wireframe_ids.contains(id))
         .collect();
     // Table cell fills (`SlideSceneWithFills::table_cell_fills`'s own doc
     // comment) -- already keyed by the exact synthetic cell ids
@@ -2429,6 +2514,7 @@ fn table_cell_paint_additions(
                                 // whole construction already takes for
                                 // bold/italic/underline/strike.
                                 shadow: None,
+                                texture_fill: None,
                             },
                         ));
                     }
@@ -2609,6 +2695,7 @@ fn diagram_paint_additions(
                             // table_cell_paint_additions's own identical
                             // construction just above.
                             shadow: None,
+                            texture_fill: None,
                         },
                     ));
                 }
@@ -3541,6 +3628,7 @@ fn build_glyph_runs(
                 // every other per-run rich-text property (it hardcodes
                 // `bold`/`italic`/underline/strike too).
                 shadow: None,
+                texture_fill: None,
             },
         ));
     }
@@ -4011,6 +4099,7 @@ fn wrap_single_run_paragraph(
                     line_top_offset_emu: 0,
                     glyphs: glyphs_emu,
                     shadow: run.shadow.map(resolved_shadow_to_paint),
+                    texture_fill: None,
                 },
             ));
         }
@@ -4218,6 +4307,7 @@ fn wrap_multi_run_paragraph(
                         line_top_offset_emu: 0,
                         glyphs: glyphs_emu,
                         shadow: run.shadow.map(resolved_shadow_to_paint),
+                        texture_fill: None,
                     },
                 ));
             }
@@ -4408,6 +4498,11 @@ fn text_run_to_glyph_run(
     } else {
         reshape_glyphs(&run.text, run.sz_centipt, selected_font_bytes).unwrap_or(run.glyphs_emu)
     };
+    // `run.texture_fill` is already resolved (`ResolvedTextRun::
+    // texture_fill`'s own doc comment) -- a plain field carry, not a fresh
+    // lookup, the same "resolve once upstream, hand the caller the
+    // resolved value" posture `Self::color`/`Self::shadow` already take.
+    let texture_fill = run.texture_fill;
     (
         run.shape_id,
         GlyphRunPaint {
@@ -4432,6 +4527,7 @@ fn text_run_to_glyph_run(
             line_top_offset_emu: 0,
             glyphs: glyphs_emu,
             shadow: run.shadow.map(resolved_shadow_to_paint),
+            texture_fill,
         },
     )
 }
@@ -4495,6 +4591,7 @@ mod glyph_run_conversion_tests {
             },
             glyphs_emu: vec![],
             shadow: None,
+            texture_fill: None,
         }
     }
 
@@ -5032,6 +5129,7 @@ mod build_glyph_runs_wrapping_tests {
             },
             glyphs_emu: shape_glyphs_emu(text, sz_centipt, CARLITO_REGULAR),
             shadow: None,
+            texture_fill: None,
         }
     }
 
@@ -6811,6 +6909,7 @@ mod justify_line_tests {
                 line_top_offset_emu: 0,
                 glyphs,
                 shadow: None,
+                texture_fill: None,
             },
         )
     }
