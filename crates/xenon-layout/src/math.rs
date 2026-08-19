@@ -141,6 +141,61 @@ pub fn emu_to_px_scaled(emu: i64, scale_fx: i64) -> i64 {
     )
 }
 
+/// Sub-pixel units per device pixel for [`emu_to_subpx_scaled`]: 256,
+/// i.e. a 1/256-px quantum. A power of two on purpose — the consumer
+/// divides by this constant to reach `f32`, and dividing an integer
+/// below 2^24 by a power of two is *exact* in IEEE-754 binary32 (no
+/// rounding, no platform-dependent result), which is what keeps
+/// LR-INV-2's byte-identical determinism intact once these values reach
+/// a float rasterizer. 1/256 px is also finer than any visible
+/// antialiasing step (coverage is quantized to 1/255 in an 8-bit
+/// channel), so the quantum itself can never be the limiting factor in
+/// output fidelity.
+pub const SUBPX_UNITS_PER_PX: i64 = 256;
+
+/// Convert one EMU coordinate to a device position in 1/256-px units
+/// (RN-INV-2's mapping at a finer quantum): `subpx = round_emu(emu *
+/// scale_fx * 256, 9525 * 65536)`.
+///
+/// **Why this exists, and why it does not violate the single-rounding-
+/// site rule (ARCH-REQ-18 / App K B.46).** Real PowerPoint paints a 1px
+/// (hairline) stroke *antialiased across two pixel columns at the
+/// stroke's true fractional position* — measured directly against a
+/// PowerPoint 16.0 COM export of `Test_Examples/pptx/
+/// lo_oox_table-shadow.pptx` slide 1: that table's centre divider lands
+/// at exactly 640.000 device px and PowerPoint splits it 50/50 across
+/// x=639 and x=640 (`(127,127,127)` in both), i.e. a 1px-wide stroke
+/// centred on 640.0 covering `[639.5, 640.5]` with box-filter coverage.
+/// Its left vertical edge lands at 213.333 px and PowerPoint paints
+/// x=212 `(223,223,223)` / x=213 `(32,32,32)` — again a fractional
+/// centreline, not a snapped one. [`emu_to_px_scaled`] rounds that
+/// 213.333 to the integer 213 before any float exists, so the true
+/// centreline is destroyed upstream of the rasterizer and no amount of
+/// downstream work can recover it.
+///
+/// The alternative — making [`emu_to_px_scaled`] itself fractional —
+/// was rejected: whole-pixel device extents are exactly what fills,
+/// image blits, canvas sizing, glyph origins and every pinned test
+/// expectation want, and changing that mapping globally would move
+/// every one of them for the sake of one primitive. This function is a
+/// deliberately *parallel* mapping, used only by stroke geometry
+/// ([`crate::scene::ResolvedShape`] corners -> `xenon_raster`'s stroke
+/// quad), leaving [`emu_to_px_scaled`] and all of its callers untouched.
+///
+/// The rule it must not break is that no *other* function performs its
+/// own division-based rounding on an output-affecting value — and it
+/// does not: the single rounding decision here is made by [`round_emu`],
+/// the one rounding site, in exact i128 rational arithmetic, exactly as
+/// [`emu_to_px_scaled`] makes it. Only the denominator differs (a finer
+/// quantum), not the arithmetic, the tie rule, or the site.
+#[must_use]
+pub fn emu_to_subpx_scaled(emu: i64, scale_fx: i64) -> i64 {
+    round_emu(
+        i128::from(emu) * i128::from(scale_fx) * i128::from(SUBPX_UNITS_PER_PX),
+        i128::from(EMU_PER_PX_AT_SCALE_1) * i128::from(SCALE_FX_ONE),
+    )
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -277,5 +332,71 @@ mod tests {
         assert_eq!(emu_to_px(4763), 1); // 0.50008... -> 1
         assert_eq!(emu_to_px(-4762), 0);
         assert_eq!(emu_to_px(-4763), -1);
+    }
+
+    /// The real fixture that drove [`emu_to_subpx_scaled`] into existence
+    /// (`Test_Examples/pptx/lo_oox_table-shadow.pptx` slide 1, whose
+    /// PowerPoint 16.0 export is this mapping's ground truth): its table
+    /// origin `a:off x="2032000"`, two `a:gridCol w="4064000"` and one
+    /// `a:tr h="370840"` under `a:off y="719666"`. The whole point is
+    /// that the fractional part survives, so these are pinned against
+    /// hand arithmetic on the exact ratio, not against `emu_to_px_scaled`.
+    #[test]
+    fn emu_to_subpx_scaled_keeps_the_table_fixtures_fractional_edges() {
+        // 2032000/9525 = 213.3333... px; * 256 = 54613.33... -> 54613.
+        assert_eq!(emu_to_subpx_scaled(2_032_000, SCALE_FX_ONE), 54_613);
+        // The divider: 2032000 + 4064000 = 6096000 EMU = exactly 640 px.
+        assert_eq!(
+            emu_to_subpx_scaled(6_096_000, SCALE_FX_ONE),
+            640 * SUBPX_UNITS_PER_PX
+        );
+        // 719666/9525 = 75.5555... px; * 256 = 19342.2... -> 19342.
+        assert_eq!(emu_to_subpx_scaled(719_666, SCALE_FX_ONE), 19_342);
+    }
+
+    /// A whole-pixel EMU value must land on an exact multiple of the
+    /// quantum (no drift), and the mapping must stay sign-symmetric —
+    /// the same half-away-from-zero rule [`round_emu`] gives every other
+    /// caller, since this function only changes the denominator.
+    #[test]
+    fn emu_to_subpx_scaled_is_exact_on_whole_pixels_and_sign_symmetric() {
+        for px in [0i64, 1, 2, 640, 1280, -1, -640] {
+            assert_eq!(
+                emu_to_subpx_scaled(px * EMU_PER_PX_AT_SCALE_1, SCALE_FX_ONE),
+                px * SUBPX_UNITS_PER_PX
+            );
+        }
+        for emu in [1i64, 2032000, 719_666, 4763, 12_192_000] {
+            assert_eq!(
+                emu_to_subpx_scaled(emu, SCALE_FX_ONE),
+                -emu_to_subpx_scaled(-emu, SCALE_FX_ONE)
+            );
+        }
+    }
+
+    /// The render-scale knob applies exactly as it does for
+    /// [`emu_to_px_scaled`] (`k` before the division, one [`round_emu`]
+    /// call): at scale 1.5 the 213.333 px edge above becomes 320.0 px.
+    #[test]
+    fn emu_to_subpx_scaled_applies_the_render_scale() {
+        let scale_fx = parse_scale_fx("1.5").expect("valid scale");
+        assert_eq!(
+            emu_to_subpx_scaled(2_032_000, scale_fx),
+            320 * SUBPX_UNITS_PER_PX
+        );
+    }
+
+    /// Determinism/precision contract [`SUBPX_UNITS_PER_PX`]'s own doc
+    /// comment claims: dividing these integers by the quantum is exact in
+    /// `f32` for every coordinate a real slide can produce (|subpx| <
+    /// 2^24 covers +-65536 px, far beyond any renderable canvas), so the
+    /// float value is bit-identical on every platform.
+    #[test]
+    fn subpx_to_f32_division_is_exact_for_renderable_coordinates() {
+        #[allow(clippy::cast_precision_loss)]
+        for subpx in [0i64, 1, 255, 54_613, 163_840, -54_613, 16_777_215] {
+            let f = subpx as f32 / SUBPX_UNITS_PER_PX as f32;
+            assert_eq!((f * SUBPX_UNITS_PER_PX as f32) as i64, subpx);
+        }
     }
 }

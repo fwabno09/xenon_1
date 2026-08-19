@@ -1976,7 +1976,9 @@ fn resolve_slide_render_inputs(
         kinds,
         strokes,
         widths,
-        styles,
+        // `mut`: the table grid lines appended below contribute their own
+        // `StrokeStyle` entries (subpixel positioning).
+        mut styles,
         background,
         gradients,
         path_gradients,
@@ -2096,10 +2098,14 @@ fn resolve_slide_render_inputs(
     // `table_cell_paint_additions`'s own doc comment for the exact v1
     // scope (grid + plain hairline border + plain black top-left text,
     // no banding/merge/per-cell fill/vertical alignment).
-    let (cell_shapes, cell_strokes, cell_glyph_runs) =
+    let (cell_shapes, cell_strokes, cell_styles, cell_glyph_runs) =
         table_cell_paint_additions(&tables, &scene);
     scene.shapes.extend(cell_shapes);
     strokes.extend(cell_strokes);
+    // The table grid lines' own `StrokeStyle` (subpixel positioning --
+    // see `table_cell_paint_additions`' own doc comment); no other
+    // synthetic addition contributes a style entry.
+    styles.extend(cell_styles);
     glyph_runs.extend(cell_glyph_runs);
     // SmartArt dsp fallbacks: the same synthetic-shape append mechanism
     // as table cells, one shape per `dsp:sp` (plus its own fill/stroke/
@@ -2253,18 +2259,38 @@ fn resolve_table_cell_fills(
 /// whose frame never resolved a `p:xfrm` at all (absent from `scene`)
 /// contributes nothing.
 ///
-/// **Border** (task scope item 2): a plain black stroke, **no `widths`/
-/// `styles` entry at all** — every cell id is deliberately left absent
-/// from both vectors so `xenon_raster::render::paint_scene`'s own
-/// existing default-hairline-width (`EMU_PER_PX_AT_SCALE_1`, "1px at
-/// scale 1.0") and default `StrokeStyle` apply completely unchanged, the
-/// exact "1px hairline, matching this engine's own existing default-
-/// stroke conventions" the task asks for. Still no `a:tblStyle`-derived
-/// border color/width per side (`a:tcBdr`) — only the cell's own *fill*
-/// resolves the table style now ([`resolve_table_cell_fills`]'s own doc
-/// comment), borders stay this flat plain-black-hairline default
-/// regardless of `firstRow`/`bandRow`; wiring `a:tcBdr` is a disclosed
-/// follow-up of its own.
+/// **Border** (task scope item 2): a plain black hairline stroke, with
+/// **no `widths` entry at all** — every id is deliberately left absent
+/// from that vector so `xenon_raster::render::paint_scene`'s own existing
+/// default-hairline-width (`EMU_PER_PX_AT_SCALE_1`, "1px at scale 1.0")
+/// applies completely unchanged, the exact "1px hairline, matching this
+/// engine's own existing default-stroke conventions" the task asks for.
+/// Still no `a:tblStyle`-derived border color/width per side (`a:tcBdr`)
+/// — only the cell's own *fill* resolves the table style now
+/// ([`resolve_table_cell_fills`]'s own doc comment), borders stay this
+/// flat plain-black-hairline default regardless of `firstRow`/`bandRow`;
+/// wiring `a:tcBdr` is a disclosed follow-up of its own.
+///
+/// The border is **not** painted as each cell's own rectangle outline.
+/// Every interior grid line is shared by two cells, so per-cell outlines
+/// painted it twice — invisible while a hairline was snapped to full
+/// opacity, but plainly wrong once it is antialiased (two 50%-coverage
+/// passes composite to 75%: the `lo_oox_table-shadow` divider came out
+/// `(64,64,64)` where PowerPoint paints `(127,127,127)`). Instead each
+/// grid line is emitted **once**, as its own degenerate zero-width /
+/// zero-height [`ResolvedShape`] spanning the whole table — the same
+/// collapsed-box representation a `p:cxnSp` straight connector already
+/// resolves to, so it needs no new raster primitive — appended after
+/// every cell so the lines paint on top of every cell fill.
+///
+/// Those grid-line shapes are the engine's only users of
+/// [`StrokeStyle::subpixel_position`]: PowerPoint paints a table's grid
+/// at its true fractional device position with antialiasing, unlike an
+/// ordinary shape outline, which it snaps to whole pixels (both
+/// behaviours are measured from real PowerPoint 16.0 exports — see that
+/// field's own doc comment for the pixel evidence). The cells themselves
+/// stay absent from `styles`, and keep their default (snapped) posture,
+/// since they no longer stroke anything at all.
 ///
 /// **Text** (task scope item 3): plain black, top-left, one line per
 /// paragraph (never wrapped — no cell is measured against its own column
@@ -2300,11 +2326,21 @@ fn table_cell_paint_additions(
 ) -> (
     Vec<ResolvedShape>,
     Vec<(ObjectId, Rgba8)>,
+    Vec<(ObjectId, StrokeStyle)>,
     Vec<(ObjectId, GlyphRunPaint)>,
 ) {
     let mut shapes = Vec::new();
     let mut strokes = Vec::new();
+    let mut styles = Vec::new();
     let mut glyph_runs = Vec::new();
+    // Every grid line this function emits paints at its true fractional
+    // device position rather than snapped to the pixel grid (see this
+    // function's own doc comment, and `StrokeStyle::subpixel_position`,
+    // for the real-PowerPoint measurements behind that choice).
+    let grid_line_style = StrokeStyle {
+        subpixel_position: true,
+        ..StrokeStyle::default()
+    };
 
     for (frame_id, table) in tables {
         let Some(frame_shape) = scene.shapes.iter().find(|s| s.id == *frame_id) else {
@@ -2344,7 +2380,10 @@ fn table_cell_paint_additions(
                     flip_h: false,
                     flip_v: false,
                 });
-                strokes.push((cell_id, Rgba8::BLACK));
+                // No `strokes` entry: the cell box carries this cell's
+                // fill and text only. Its border is part of the shared
+                // grid emitted once, below (see this function's own doc
+                // comment for why a per-cell outline is wrong).
 
                 for (para_idx, paragraph) in cell.paragraphs.iter().enumerate() {
                     let line_index = u32::try_from(para_idx).unwrap_or(u32::MAX);
@@ -2384,9 +2423,54 @@ fn table_cell_paint_additions(
                 }
             }
         }
+
+        // The grid itself: one shape per boundary line, each emitted
+        // exactly once (no shared edge is painted twice) and appended
+        // after every cell of this table so the lines sit on top of the
+        // cell fills. A vertical line is a zero-*width* box spanning the
+        // table's full height and a horizontal one a zero-*height* box
+        // spanning its full width -- the collapsed-box shape
+        // `xenon_layout::scene::ResolvedShape::device_corners` already
+        // produces for a `cy="0"`/`cx="0"` `p:cxnSp` connector, so
+        // `xenon_raster`'s existing quad stroke paints them with no new
+        // primitive.
+        let (Some(&left), Some(&right)) = (col_x.first(), col_x.last()) else {
+            continue; // a `tblGrid` with no parseable column: nothing to draw
+        };
+        let (Some(&top), Some(&bottom)) = (row_y.first(), row_y.last()) else {
+            continue; // no rows: same
+        };
+        for (i, &x) in col_x.iter().enumerate() {
+            let id = frame_id.child_key(&format!(":gridv{i}"));
+            shapes.push(ResolvedShape {
+                id,
+                transform: Affine2Fx::IDENTITY,
+                local_off: (x, top),
+                local_ext: (0, bottom - top),
+                rot_60kdeg: 0,
+                flip_h: false,
+                flip_v: false,
+            });
+            strokes.push((id, Rgba8::BLACK));
+            styles.push((id, grid_line_style));
+        }
+        for (j, &y) in row_y.iter().enumerate() {
+            let id = frame_id.child_key(&format!(":gridh{j}"));
+            shapes.push(ResolvedShape {
+                id,
+                transform: Affine2Fx::IDENTITY,
+                local_off: (left, y),
+                local_ext: (right - left, 0),
+                rot_60kdeg: 0,
+                flip_h: false,
+                flip_v: false,
+            });
+            strokes.push((id, Rgba8::BLACK));
+            styles.push((id, grid_line_style));
+        }
     }
 
-    (shapes, strokes, glyph_runs)
+    (shapes, strokes, styles, glyph_runs)
 }
 
 /// Turn every resolved SmartArt dsp fallback on this slide

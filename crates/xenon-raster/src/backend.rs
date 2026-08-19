@@ -697,6 +697,33 @@ pub struct StrokeStyle {
     /// The dash preset (`a:prstDash@val`), `Solid` (no dashing) by
     /// default.
     pub dash: DashPattern,
+    /// Paint this stroke at its **true fractional device position**
+    /// (antialiased across the two pixel rows/columns it straddles)
+    /// instead of snapping it onto the pixel grid — see
+    /// [`snap_hairline_quad`] for the snap this disables and *why the
+    /// snap is still the default*.
+    ///
+    /// `false` (the default) reproduces what real PowerPoint does to an
+    /// ordinary shape outline: measured against a PowerPoint 16.0 export
+    /// of `Test_Examples/pptx/poi_sample_pptx_grouping_issues.pptx`
+    /// slide 1, "Rectangle 6"'s hairline border — whose exact device
+    /// edges are x 627.833/942.333 and y 236.167/352.500 — paints as
+    /// four *fully opaque single-pixel* lines at x=628/942, y=236/353,
+    /// i.e. each edge rounded half-away-from-zero to a whole pixel and
+    /// filled crisply. (That 352.500 -> 353 is a real half-away-from-zero
+    /// tie, matching `xenon_layout::math::round_emu`'s own rule.)
+    ///
+    /// `true` reproduces what the same PowerPoint build does to a
+    /// **table's grid lines**, which is measurably *not* the same thing:
+    /// in `Test_Examples/pptx/lo_oox_table-shadow.pptx` slide 1 the
+    /// divider at exactly 640.000 px paints `(127,127,127)` in *both*
+    /// x=639 and x=640, and the left edge at 213.333 px paints
+    /// `(223,223,223)`/`(32,32,32)` across x=212/213 — an unsnapped 1px
+    /// stroke on its true centreline, antialiased. PowerPoint renders
+    /// table grids through a different path than shape outlines, and
+    /// this flag is how a caller says which of the two it wants; only
+    /// `xenon_core::render`'s synthetic table grid lines set it today.
+    pub subpixel_position: bool,
 }
 
 /// `a:ln`'s `a:headEnd`/`a:tailEnd` (`CT_LineEndProperties`, ECMA-376
@@ -1408,6 +1435,48 @@ impl TinySkiaBackend {
             pixmap.stroke_path(&sk_path, &sk_paint, &stroke, Transform::identity(), None);
         }
     }
+}
+
+/// [`quad_path`]'s stroke-side sibling: the same closed polygon for an
+/// ordinary box, but a **single open segment** for a quad that has
+/// collapsed onto a line (zero width or zero height — a `p:cxnSp`
+/// straight connector, or one of `xenon_core::render`'s synthetic table
+/// grid lines).
+///
+/// A collapsed box still has four corners, so the closed path
+/// [`quad_path`] builds walks the same segment out and back and strokes
+/// it **twice**. With the hairline pixel-grid snap that was invisible:
+/// both passes were fully opaque, and opaque over opaque is opaque. The
+/// moment a stroke paints antialiased at a fractional position
+/// ([`StrokeStyle::subpixel_position`]) the second pass is plainly
+/// visible — two 50%-coverage passes composite to 75%, so a line
+/// PowerPoint paints as `(127,127,127)` came out `(64,64,64)`. The same
+/// double-paint also darkens any semi-transparent connector, snapped or
+/// not, which is why this is fixed here for every caller rather than
+/// gated behind the subpixel flag.
+///
+/// A fully collapsed quad (a point: both axes zero) keeps the closed
+/// path — there is no segment to draw, and `PathBuilder::finish` already
+/// rejects it.
+fn quad_stroke_path(quad: &QuadPath) -> Option<tiny_skia::Path> {
+    let xs = quad.corners.map(|(x, _)| x);
+    let ys = quad.corners.map(|(_, y)| y);
+    let min_x = xs.iter().copied().fold(f32::INFINITY, f32::min);
+    let max_x = xs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let min_y = ys.iter().copied().fold(f32::INFINITY, f32::min);
+    let max_y = ys.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let flat_x = min_x == max_x;
+    let flat_y = min_y == max_y;
+    if flat_x == flat_y {
+        // Neither axis collapsed (an ordinary box) or both (a point):
+        // the closed path is right in the first case and harmless in the
+        // second.
+        return quad_path(quad);
+    }
+    let mut pb = PathBuilder::new();
+    pb.move_to(min_x, min_y);
+    pb.line_to(max_x, max_y);
+    pb.finish()
 }
 
 /// Build a closed polygon path visiting `quad`'s four corners in order.
@@ -2349,8 +2418,23 @@ impl RasterBackend for TinySkiaBackend {
         // comment for the full account) — a no-op for a rotated/diagonal
         // quad or any non-hairline width, so this never changes a
         // diagonal connector's or a thick border's existing AA'd render.
-        let snapped = snap_hairline_quad(quad, width_px);
-        if let Some(sk_path) = quad_path(&snapped) {
+        //
+        // `style.subpixel_position` opts a caller out of the snap
+        // entirely, painting `quad` exactly where it was handed over
+        // (that field's own doc comment carries the real-PowerPoint pixel
+        // evidence for both behaviours). The caller that sets it also
+        // hands this method a *fractional* quad
+        // (`crate::render`'s `stroke_quad_path`, from
+        // `SceneNode::Path::quad_subpx`) — the two halves are useless
+        // apart: snapping would discard the fractional position, and a
+        // fractional position handed to the snap would land half a pixel
+        // off where either PowerPoint behaviour puts it.
+        let snapped = if style.subpixel_position {
+            *quad
+        } else {
+            snap_hairline_quad(quad, width_px)
+        };
+        if let Some(sk_path) = quad_stroke_path(&snapped) {
             pixmap.stroke_path(&sk_path, &sk_paint, &stroke, Transform::identity(), None);
         }
     }
@@ -2817,6 +2901,7 @@ mod tests {
                 cap: LineCap::Round,
                 join: LineJoin::Round,
                 dash: DashPattern::Solid,
+                subpixel_position: false,
             },
         );
         assert_eq!(s.line_cap, tiny_skia::LineCap::Round);
@@ -2829,6 +2914,7 @@ mod tests {
                 cap: LineCap::Square,
                 join: LineJoin::Bevel,
                 dash: DashPattern::Solid,
+                subpixel_position: false,
             },
         );
         assert_eq!(s.line_cap, tiny_skia::LineCap::Square);
@@ -2850,6 +2936,7 @@ mod tests {
                 cap: LineCap::Butt,
                 join: LineJoin::Miter,
                 dash: DashPattern::Dash,
+                subpixel_position: false,
             },
         );
         assert_eq!(
@@ -2864,6 +2951,7 @@ mod tests {
                 cap: LineCap::Butt,
                 join: LineJoin::Miter,
                 dash: DashPattern::SysDashDotDot,
+                subpixel_position: false,
             },
         );
         assert_eq!(
@@ -2881,6 +2969,7 @@ mod tests {
                 cap: LineCap::Butt,
                 join: LineJoin::Miter,
                 dash: DashPattern::Solid,
+                subpixel_position: false,
             },
         );
         assert_eq!(s.dash, None);
@@ -4039,6 +4128,118 @@ mod tests {
         }
     }
 
+    /// [`StrokeStyle::subpixel_position`]'s own core case, and the exact
+    /// behaviour real PowerPoint shows for a **table grid line** (as
+    /// opposed to the shape outline the two tests above pin): the same
+    /// boundary-hugging vertical hairline, painted with the flag set,
+    /// must *not* snap — it must split its coverage evenly across the
+    /// two columns it straddles.
+    ///
+    /// Transcribed from the real measurement this run was built on: in a
+    /// PowerPoint 16.0 export of `Test_Examples/pptx/
+    /// lo_oox_table-shadow.pptx` slide 1 the table's centre divider sits
+    /// at exactly 640.000 device px and paints `(127,127,127)` in *both*
+    /// x=639 and x=640. `~127` is also the value that proves the
+    /// collapsed quad is stroked exactly **once** ([`quad_stroke_path`]):
+    /// two passes at 50% coverage would composite to 75% (`~64`), which
+    /// is what this same fixture rendered before that fix.
+    #[test]
+    fn stroke_quad_with_subpixel_position_splits_a_boundary_hairline_evenly_across_both_columns() {
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(10, 10, Rgba8::WHITE).expect("alloc ok");
+        let line = QuadPath {
+            corners: [(5.0, 2.0), (5.0, 2.0), (5.0, 8.0), (5.0, 8.0)],
+        };
+        let style = StrokeStyle {
+            subpixel_position: true,
+            ..StrokeStyle::default()
+        };
+        backend.stroke_quad(&line, Rgba8::BLACK, 1.0, style);
+        let buf = backend.end().expect("end ok");
+        for y in 4..7 {
+            for x in [4u32, 5] {
+                let v = i32::from(px(&buf, x, y)[0]);
+                assert!(
+                    (v - 127).abs() <= 2,
+                    "column {x} at y={y} must carry half the stroke's own \
+                     coverage (~127, PowerPoint's own value), got {v}; \
+                     ~64 would mean the collapsed quad was stroked twice, \
+                     0 or 255 that it was snapped onto the pixel grid"
+                );
+            }
+        }
+    }
+
+    /// The same flag on a genuinely *fractional* centreline — the case
+    /// integer device coordinates cannot express at all, and the reason
+    /// `xenon_layout::math::emu_to_subpx_scaled` exists. The same real
+    /// fixture's left table edge sits at 213.333 px and PowerPoint paints
+    /// x=212 `(223,223,223)` / x=213 `(32,32,32)`; a 1px stroke centred
+    /// on `5.333` here covers `[4.833, 5.833]`, i.e. 16.7% of column 4
+    /// and 83.3% of column 5, so the engine's own model predicts ~212 and
+    /// ~43 — within ~11/255 of PowerPoint on both, and nowhere near the
+    /// crisp single column snapping would give.
+    #[test]
+    fn stroke_quad_with_subpixel_position_keeps_a_fractional_centreline() {
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(10, 10, Rgba8::WHITE).expect("alloc ok");
+        let x = 5.0 + 1.0 / 3.0;
+        let line = QuadPath {
+            corners: [(x, 2.0), (x, 2.0), (x, 8.0), (x, 8.0)],
+        };
+        let style = StrokeStyle {
+            subpixel_position: true,
+            ..StrokeStyle::default()
+        };
+        backend.stroke_quad(&line, Rgba8::BLACK, 1.0, style);
+        let buf = backend.end().expect("end ok");
+        for y in 4..7 {
+            let light = i32::from(px(&buf, 4, y)[0]);
+            let dark = i32::from(px(&buf, 5, y)[0]);
+            assert!(
+                (light - 212).abs() <= 2,
+                "column 4 takes the smaller (16.7%) share at y={y}: \
+                 expected ~212, got {light}"
+            );
+            assert!(
+                (dark - 43).abs() <= 2,
+                "column 5 takes the larger (83.3%) share at y={y}: \
+                 expected ~43, got {dark}"
+            );
+        }
+    }
+
+    /// [`quad_stroke_path`]'s own reason to exist, isolated from the
+    /// subpixel flag: a collapsed (zero-height) quad still has four
+    /// corners, so the closed path [`quad_path`] builds walks its single
+    /// segment out and back. With a **semi-transparent** stroke that
+    /// double pass is visible even when snapped — `alpha = 128` over
+    /// white composites to ~127 once, but to ~64 twice.
+    #[test]
+    fn stroke_quad_paints_a_collapsed_line_once_not_twice() {
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(10, 10, Rgba8::WHITE).expect("alloc ok");
+        let line = QuadPath {
+            corners: [(2.0, 5.0), (8.0, 5.0), (8.0, 5.0), (2.0, 5.0)],
+        };
+        let half_black = Rgba8 {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 128,
+        };
+        backend.stroke_quad(&line, half_black, 1.0, StrokeStyle::default());
+        let buf = backend.end().expect("end ok");
+        for x in 4..7 {
+            let v = i32::from(px(&buf, x, 5)[0]);
+            assert!(
+                (v - 127).abs() <= 2,
+                "row 5 at x={x} must show one 50%-alpha pass (~127), not \
+                 two (~64); got {v}"
+            );
+        }
+    }
+
     /// The discriminating property that proves dashing is genuinely
     /// applied to the painted pixels, not just carried as unused
     /// metadata: `stroke_quad`'s top edge (`quad.corners[0]` ->
@@ -4083,6 +4284,7 @@ mod tests {
                 cap: LineCap::Butt,
                 join: LineJoin::Miter,
                 dash: DashPattern::Solid,
+                subpixel_position: false,
             },
         );
         let solid_buf = solid_backend.end().expect("end ok");
@@ -4102,6 +4304,7 @@ mod tests {
                 cap: LineCap::Butt,
                 join: LineJoin::Miter,
                 dash: DashPattern::Dash,
+                subpixel_position: false,
             },
         );
         let dash_buf = dash_backend.end().expect("end ok");

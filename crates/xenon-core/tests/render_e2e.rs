@@ -370,6 +370,7 @@ fn wrap_single_run_paragraph_for_test(
                 line_start_offset_emu: 0,
                 line_top_offset_emu: 0,
                 glyphs,
+                shadow: None,
             },
         ));
     }
@@ -571,6 +572,7 @@ fn wrap_multi_run_paragraph_for_test(
                     line_start_offset_emu: 0,
                     line_top_offset_emu: 0,
                     glyphs,
+                    shadow: None,
                 },
             ));
         }
@@ -679,6 +681,7 @@ fn table_cell_paint_additions_for_test(
                                 line_start_offset_emu: xenon_core::text::DEFAULT_INSET_L_EMU,
                                 line_top_offset_emu,
                                 glyphs,
+                                shadow: None,
                             },
                         ));
                     }
@@ -780,6 +783,7 @@ fn diagram_paint_additions_for_test(
                             line_start_offset_emu: xenon_core::text::DEFAULT_INSET_L_EMU,
                             line_top_offset_emu,
                             glyphs,
+                            shadow: None,
                         },
                     ));
                 }
@@ -5321,6 +5325,7 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
             glyphs: glyphs_emu,
+            shadow: None,
         }
     };
     let glyph_runs_with = |bold_override: Option<bool>| -> Vec<(ObjectId, GlyphRunPaint)> {
@@ -5964,6 +5969,7 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
                     line_start_offset_emu: 0,
                     line_top_offset_emu: 0,
                     glyphs: glyphs_emu,
+                    shadow: None,
                 }
             };
 
@@ -6950,6 +6956,7 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
             glyphs: glyphs_emu,
+            shadow: None,
         }
     };
     let glyph_runs_with = |force_decorations_off: bool| -> Vec<(ObjectId, GlyphRunPaint)> {
@@ -9109,9 +9116,11 @@ fn real_world_table_cells_resolve_and_paint_their_own_tablestyle_fill() {
     // (independently confirmed against the actual rendered PNG -- each of
     // "Col head 1"/"Col head 2"/"Cell text 1"/"Cell text 2" is short
     // enough that a point in the right ~10% of its own 215px-wide cell
-    // never overlaps a glyph) and a border pixel (must stay pure black --
-    // the task's own explicit "fill painted over the borders" regression
-    // this guards against).
+    // never overlaps a glyph) and the border pixels (the task's own
+    // explicit "fill painted over the borders" regression this guards
+    // against -- see the border block further down for what those pixels
+    // look like now that a table's grid paints at its true subpixel
+    // position, and why the guarded property survives that change).
     let png = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
     let (w, h, pixels) = decode_png(&png);
     assert_eq!((w, h), (960, 720));
@@ -9132,17 +9141,59 @@ fn real_world_table_cells_resolve_and_paint_their_own_tablestyle_fill() {
     let data_rgba = [data_expected.r, data_expected.g, data_expected.b, data_expected.a];
     assert_eq!(px(240, 495), data_rgba, "data col0 interior pixel");
     assert_eq!(px(450, 495), data_rgba, "data col1 interior pixel");
+    // Borders: this pair of assertions used to demand one *pure black*
+    // pixel per border (`px(150, 436)` / `px(150, 475)` == `[0,0,0,255]`),
+    // which was correct while every hairline was snapped onto the pixel
+    // grid. Updated deliberately -- not re-baselined -- for the run that
+    // gave table grid lines their true subpixel position
+    // (`xenon_raster::backend::StrokeStyle::subpixel_position`; real
+    // PowerPoint antialiases a table's grid rather than snapping it, see
+    // that field's own doc comment for the measured pixels). This table's
+    // own top edge resolves to y = 435.599 device px, so a 1px border
+    // centred there covers 90.1% of row 435 and 9.9% of row 436, and the
+    // header/data divider at y = 474.53 covers 97% of row 474 and 3% of
+    // row 475. The arithmetic is checkable by hand from the values below,
+    // which is the point: each pixel is exactly `border over whatever was
+    // already there`, at that coverage.
+    //
+    // **The property this test actually guards -- "the fill must paint
+    // underneath the border, never over it" -- is preserved and, if
+    // anything, checked harder**: every one of these four pixels is
+    // strictly darker than the fill it sits on, which can only happen if
+    // the border's ink went down last.
+    assert_eq!(
+        px(150, 435),
+        [24, 24, 24, 255],
+        "top border, majority share (90.1% coverage over the white above \
+         the table): near-black"
+    );
     assert_eq!(
         px(150, 436),
-        [0, 0, 0, 255],
-        "the table's own top border must still be black -- the fill must \
-         paint underneath it, never over it"
+        [72, 117, 171, 255],
+        "top border, minority share (9.9%) composited over the header \
+         fill 0x4F81BD -- darker than that fill, so the border painted \
+         over it, not under it"
+    );
+    assert_eq!(
+        px(150, 474),
+        [3, 5, 6, 255],
+        "row divider, majority share (97%) over the header fill"
     );
     assert_eq!(
         px(150, 475),
-        [0, 0, 0, 255],
-        "the header/data row divider border must still be black"
+        [201, 209, 224, 255],
+        "row divider, minority share (3%) over the data-row fill 0xD0D8E8 \
+         -- again strictly darker than that fill"
     );
+    for (x, y, fill) in [(150u32, 436u32, [0x4F, 0x81, 0xBD]), (150, 475, [0xD0, 0xD8, 0xE8])] {
+        let got = px(x, y);
+        assert!(
+            got[0] < fill[0] && got[1] < fill[1] && got[2] < fill[2],
+            "border pixel ({x},{y}) must be strictly darker than the cell \
+             fill {fill:?} underneath it (fill painted over the border \
+             would make them equal); got {got:?}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------
