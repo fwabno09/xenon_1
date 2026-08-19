@@ -5827,6 +5827,151 @@ fn duplicate_shape_works_on_a_top_level_p_cxn_sp_too_not_just_p_sp() {
     );
 }
 
+/// [`SLIDE_MIXED_KINDS_XML`]'s own `p:pic` (`cNvPr id="3"`,
+/// `a:blip@r:embed="rId1"`) paired with a REAL, resolvable `.rels` file
+/// this time -- `rId1` resolving to a real `ppt/media/image1.png` member
+/// via a genuine `.../relationships/image` relationship. Exercises
+/// [`duplicate_shape_and_reserialize`]'s own `p:pic` "mint a fresh
+/// relationship row, cloning the original's own Type/Target" path for
+/// real -- [`tiny_pkg_with_mixed_kinds_slide`]'s own package has no
+/// `.rels` file at all, so `rId1` there is a deliberately dangling
+/// reference (the OTHER branch, exercised by
+/// `duplicate_shape_of_a_p_pic_with_no_rels_file_leaves_the_dangling_embed_id_untouched`
+/// below).
+const SLIDE_PIC_RELS_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image1.png"/>
+</Relationships>"#;
+
+const SLIDE_PIC_RELS_PART: &str = "/ppt/slides/_rels/slide1.xml.rels";
+
+/// Adds a `png` `Default` entry to [`CT_XML`]'s own base set -- the real
+/// `ppt/media/image1.png` member [`tiny_pkg_with_pic_rels_slide`] adds
+/// needs a real content type, the same reason [`CT_XML_WITH_SLIDE_LAYOUT`]'s
+/// own `Override` exists for ITS added part, one cluster up.
+const CT_XML_WITH_MEDIA: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Default Extension="png" ContentType="image/png"/>
+</Types>"#;
+
+fn tiny_pkg_with_pic_rels_slide() -> Vec<u8> {
+    build_zip(&[
+        ("[Content_Types].xml", CT_XML_WITH_MEDIA),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", SLIDE_MIXED_KINDS_XML),
+        ("ppt/slides/_rels/slide1.xml.rels", SLIDE_PIC_RELS_XML),
+        (
+            "ppt/media/image1.png",
+            b"\x89PNG\r\n\x1a\nnot a real png -- contents are never inspected by this primitive",
+        ),
+    ])
+}
+
+#[test]
+fn duplicate_shape_works_on_a_top_level_p_pic_too_mints_a_fresh_relationship_and_clones_the_row() {
+    let original = tiny_pkg_with_pic_rels_slide();
+    let pic = zid(3); // "Picture1", a:blip@r:embed="rId1"
+
+    let (edited, new_id) = duplicate_shape_and_reserialize(&original, SLIDE_PART, pic)
+        .expect("duplicate of a top-level p:pic with a resolvable a:blip@r:embed must succeed");
+
+    assert_eq!(
+        new_id,
+        zid(5),
+        "the fixture's own existing max cNvPr id is 4 (the p:cxnSp, id=4)"
+    );
+    assert_eq!(
+        resolve_top_level_shape_order(&edited, SLIDE_PART),
+        vec![zid(2), pic, new_id, zid(4)],
+        "the cloned picture must land immediately after the original picture, ahead of the \
+         untouched p:cxnSp"
+    );
+
+    let clone_node = resolve_shape_node_at_any_depth(&edited, SLIDE_PART, new_id);
+    let ShapeNode::Picture(clone) = &clone_node else {
+        panic!("expected ShapeNode::Picture for the freshly-duplicated shape");
+    };
+    assert_eq!(clone.cnvpr_id, 5);
+    assert_eq!(
+        clone.name, "Picture1",
+        "p:cNvPr@name is preserved verbatim, unlike @id -- same posture as the p:sp/p:cxnSp path"
+    );
+    assert_eq!(
+        clone.image_rel.as_deref(),
+        Some("rId2"),
+        "a FRESH relationship id must be minted (rId1 already taken by the original)"
+    );
+
+    let original_node = resolve_shape_node_at_any_depth(&edited, SLIDE_PART, pic);
+    let ShapeNode::Picture(original_pic) = &original_node else {
+        panic!("expected ShapeNode::Picture for the original shape");
+    };
+    assert_eq!(
+        original_pic.image_rel.as_deref(),
+        Some("rId1"),
+        "the ORIGINAL picture's own relationship id must be untouched by the clone's own mint"
+    );
+
+    let package = Package::open(&edited, &OpcLimits::default(), &XmlLimits::default())
+        .expect("edited bytes must open");
+    let graph = package.rel_graph();
+    let original_edge = graph
+        .edge(SLIDE_PART, "rId1")
+        .expect("rId1 must still resolve");
+    let cloned_edge = graph
+        .edge(SLIDE_PART, "rId2")
+        .expect("the freshly-minted rId2 must resolve");
+    assert_eq!(cloned_edge.mode, RelMode::Internal);
+    assert_eq!(
+        cloned_edge.type_uri, original_edge.type_uri,
+        "the cloned relationship must carry the SAME Type as the original"
+    );
+    assert_eq!(
+        cloned_edge.target_raw, original_edge.target_raw,
+        "the cloned relationship must point at the SAME Target as the original -- a fresh id \
+         pointing at shared media, never a new media file and never the original id shared \
+         between two shapes"
+    );
+    assert_ne!(
+        cloned_edge.id, original_edge.id,
+        "two independent relationship rows, never the same id shared between the two now- \
+         independent pictures"
+    );
+
+    assert_only_named_parts_changed(&original, &edited, &[SLIDE_PART, SLIDE_PIC_RELS_PART]);
+}
+
+#[test]
+fn duplicate_shape_of_a_p_pic_with_no_rels_file_leaves_the_dangling_embed_id_untouched() {
+    // tiny_pkg_with_mixed_kinds_slide's own package has NO
+    // ppt/slides/_rels/slide1.xml.rels at all -- rId1 is a pre-existing,
+    // dangling reference this primitive did not create and must not
+    // fabricate a relationship row for.
+    let original = tiny_pkg_with_mixed_kinds_slide();
+    let pic = zid(3);
+
+    let (edited, new_id) = duplicate_shape_and_reserialize(&original, SLIDE_PART, pic)
+        .expect("duplicate of a p:pic with a dangling a:blip@r:embed must still succeed");
+
+    let clone_node = resolve_shape_node_at_any_depth(&edited, SLIDE_PART, new_id);
+    let ShapeNode::Picture(clone) = &clone_node else {
+        panic!("expected ShapeNode::Picture for the freshly-duplicated shape");
+    };
+    assert_eq!(
+        clone.image_rel.as_deref(),
+        Some("rId1"),
+        "with no .rels file to clone a real row from, the clone keeps the SAME (already- \
+         dangling) id -- nothing real to mint from, so nothing is fabricated"
+    );
+
+    // No second part was ever touched -- no .rels file existed before and
+    // none was created.
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
 // ------------------------------------------ shape-fill/shape-line round trip
 
 /// A slide with several shapes, each set up to exercise one distinct

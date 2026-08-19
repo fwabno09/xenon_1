@@ -88,11 +88,22 @@
 //! here, and stated rather than silently implied by an unqualified "every
 //! write primitive".
 //!
-//! **The remaining single-part primitives this module still does not
-//! contract** (`duplicate_shape_and_reserialize`,
-//! `group_shapes_and_reserialize`, `ungroup_shapes_and_reserialize`) share a
-//! DIFFERENT real obstacle from the two above, worth naming rather than
-//! leaving as an unexplained gap in this list: [`align_children`]'s own
+//! **The remaining primitives this module still does not contract**
+//! (`duplicate_shape_and_reserialize`, `group_shapes_and_reserialize`,
+//! `ungroup_shapes_and_reserialize`) share a DIFFERENT real obstacle from
+//! the two above, worth naming rather than leaving as an unexplained gap in
+//! this list -- **but first, a narrower factual correction of its own**:
+//! `duplicate_shape_and_reserialize` is no longer unconditionally
+//! single-part either, as of the slice that extended it past `p:sp`/
+//! `p:cxnSp` to `p:pic` -- a `p:pic` target with a RESOLVABLE
+//! `a:blip@r:embed` mints a fresh relationship row into the part's own
+//! `.rels` file too, the identical up-to-TWO-parts shape
+//! `set_run_hyperlink_and_reserialize`'s own paragraph above already
+//! documents (that function's own doc comment); every other target
+//! (`p:sp`/`p:cxnSp`, or a `p:pic` whose `a:blip@r:embed` is absent or
+//! unresolvable) stays genuinely single-part, unchanged.
+//! `group_shapes_and_reserialize`/`ungroup_shapes_and_reserialize` remain
+//! genuinely single-part throughout. [`align_children`]'s own
 //! sibling-matching signature ([`ChildSig`]) keys purely on TAG NAME, not
 //! content, so once more than one same-tag sibling is in play, matching a
 //! caller-arbitrary SPLICE POSITION (an insert/duplicate/reorder at an

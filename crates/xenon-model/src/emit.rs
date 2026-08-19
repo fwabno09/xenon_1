@@ -428,8 +428,8 @@ use xenon_xml::text::escape_text;
 
 use crate::object_id::ObjectId;
 use crate::tree::{
-    AlignKind, ChildRef, ColorValue, GroupShape, LiftedPart, LnProps, ParaProps, Paragraph, Run,
-    RunProps, Shape, ShapeNode, ShapeTree, SpPr, TextBody, UnderlineKind, Xfrm,
+    AlignKind, ChildRef, ColorValue, GroupShape, LiftedPart, LnProps, ParaProps, Paragraph,
+    Picture, Run, RunProps, Shape, ShapeNode, ShapeTree, SpPr, TextBody, UnderlineKind, Xfrm,
 };
 
 /// What (if anything) one edit did to a run's `RunProps::color` --
@@ -3856,58 +3856,78 @@ fn first_element_child(tree: &RawTree, node: usize) -> Option<usize> {
         .find(|&c| matches!(tree.node(c).kind, RawKind::Element { .. }))
 }
 
-/// Rebuild `p:cNvPr`'s own START-TAG bytes around a substituted `id`
-/// attribute -- [`crate::edit::duplicate_shape_and_reserialize`]'s own
-/// attribute-rewrite, the same mechanism [`build_run_props_start_tag`]/
-/// [`build_xfrm_start_tag`] already establish (walk the ORIGINAL
-/// element's own attrs in document order, substitute the one being
-/// changed, pass every other attribute through unchanged in its original
-/// position; a touched attribute not found among the original attrs at
-/// all would be appended at the end -- moot here in practice, since every
-/// conformant `p:cNvPr` always authors `@id`, but kept for the same
-/// totality reason those two functions keep their own equivalent
-/// fallback). `name` is read straight back out of the ORIGINAL element's
-/// own tag-name bytes (`RawKind::Element::name`), never hardcoded --
-/// correct even under a non-default namespace-prefix binding for the
-/// presentationml namespace, not just the conventional `p:`. See
-/// [`build_run_props_start_tag`]'s own doc comment for the shared
-/// double-quoting/no-per-attribute-span caveats, which apply here
+/// Rebuild one element's own START-TAG bytes around a single substituted
+/// attribute (`attr_name` -> `new_value`) -- the generalized form of what
+/// used to be `build_cnvpr_start_tag`'s own hardcoded-to-`id` body, pulled
+/// out once a second caller ([`clone_picture_with_new_id`]'s own
+/// `a:blip@r:embed` rewrite, the shape-lifecycle duplicate path's own
+/// p:pic slice) needed the IDENTICAL "walk the ORIGINAL element's own
+/// attrs in document order, substitute the one being changed, pass every
+/// other attribute through unchanged in its original position; a touched
+/// attribute not found among the original attrs at all is appended at the
+/// end" mechanism against a DIFFERENT attribute name -- the same posture
+/// [`build_run_props_start_tag`]/[`build_xfrm_start_tag`] already
+/// establish for their own, differently-shaped attribute sets. `name` is
+/// read straight back out of the ORIGINAL element's own tag-name bytes
+/// (`RawKind::Element::name`), never hardcoded -- correct even under a
+/// non-default namespace-prefix binding, not just the conventional `p:`/
+/// `r:`. See [`build_run_props_start_tag`]'s own doc comment for the
+/// shared double-quoting/no-per-attribute-span caveats, which apply here
 /// unchanged.
 ///
-/// `@name` is deliberately NOT among the substituted attributes -- see
+/// Every attribute OTHER than `attr_name` is passed through byte-for-byte
+/// untouched -- for [`build_cnvpr_start_tag`]'s own `p:cNvPr@id` rewrite
+/// this is what keeps `@name` verbatim (see
 /// [`crate::edit::duplicate_shape_and_reserialize`]'s own doc comment for
-/// why the clone keeps its original `p:cNvPr@name` verbatim, untouched by
-/// this function, unlike `@id`.
+/// why the clone keeps its original `p:cNvPr@name`, unlike `@id`); for
+/// [`clone_picture_with_new_id`]'s own `a:blip@r:embed` rewrite this is
+/// what keeps `@cstate`/any other authored `a:blip` attribute untouched
+/// too.
 ///
 /// Always produces a tag ending in a bare `>` (never self-closing `/>`)
 /// -- same contract as [`build_run_props_start_tag`]/
 /// [`build_xfrm_start_tag`], for the same reason ([`wrap_run_props`]'s
 /// own caller has its own separate, correct answer for the closing
 /// convention).
-fn build_cnvpr_start_tag(tree: &RawTree, elem_node: usize, new_id: u32) -> Vec<u8> {
+fn build_start_tag_with_replaced_attr(
+    tree: &RawTree,
+    elem_node: usize,
+    attr_name: &[u8],
+    new_value: &[u8],
+) -> Vec<u8> {
     let RawKind::Element { attrs, name, .. } = &tree.node(elem_node).kind else {
         // Not an element -- unreachable on any node index this module is
         // ever handed (same defensive posture as wrap_element's own
         // branch), but total rather than panicking (REL-REQ-5).
         return Vec::new();
     };
-    let mut seen_id = false;
+    let mut seen = false;
     let mut out = Vec::with_capacity(64);
     out.push(b'<');
     out.extend_from_slice(name);
     for attr in attrs {
-        if attr.name == b"id" {
-            seen_id = true;
-            push_attr(&mut out, b"id", new_id.to_string().as_bytes());
+        if attr.name == attr_name {
+            seen = true;
+            push_attr(&mut out, attr_name, new_value);
         } else {
             push_attr(&mut out, &attr.name, &attr.value_raw);
         }
     }
-    if !seen_id {
-        push_attr(&mut out, b"id", new_id.to_string().as_bytes());
+    if !seen {
+        push_attr(&mut out, attr_name, new_value);
     }
     out.push(b'>');
     out
+}
+
+/// Rebuild `p:cNvPr`'s own START-TAG bytes around a substituted `id`
+/// attribute -- [`crate::edit::duplicate_shape_and_reserialize`]'s own
+/// attribute-rewrite. Thin, `id`-specific wrapper over
+/// [`build_start_tag_with_replaced_attr`] -- see that function's own doc
+/// comment for the shared mechanism this and [`clone_picture_with_new_id`]'s
+/// own `a:blip@r:embed` rewrite both build on.
+fn build_cnvpr_start_tag(tree: &RawTree, elem_node: usize, new_id: u32) -> Vec<u8> {
+    build_start_tag_with_replaced_attr(tree, elem_node, b"id", new_id.to_string().as_bytes())
 }
 
 /// Clones one `p:sp`/`p:cxnSp`'s own complete byte span verbatim,
@@ -3976,6 +3996,150 @@ pub(crate) fn clone_shape_with_new_id(
     Some(out)
 }
 
+/// The SECOND element child of `node` -- [`first_element_child`]'s own
+/// "skip whitespace-only text/comments/PIs" reasoning, one position
+/// further. [`clone_picture_with_new_id`]'s own sole caller: ECMA's fixed
+/// `CT_Picture` sequence (`p:nvPicPr, p:blipFill, p:spPr, p:style?,
+/// p:extLst?` -- `p:nvPicPr` unconditionally first, no preceding choice
+/// group, same shape [`first_element_child`]'s own doc comment already
+/// leans on for `p:cNvPr`) makes `p:blipFill` unconditionally the second
+/// element child of a schema-conformant `p:pic`, without needing a
+/// namespace-aware search any more than `first_element_child` itself does.
+fn second_element_child(tree: &RawTree, node: usize) -> Option<usize> {
+    let RawKind::Element { children, .. } = &tree.node(node).kind else {
+        return None;
+    };
+    children
+        .iter()
+        .copied()
+        .filter(|&c| matches!(tree.node(c).kind, RawKind::Element { .. }))
+        .nth(1)
+}
+
+/// Clones one `p:pic`'s own complete byte span verbatim, substituting its
+/// `p:cNvPr@id` for `new_cnvpr_id` (the identical mechanism
+/// [`clone_shape_with_new_id`] already established one function above --
+/// `p:nvPicPr`/`p:cNvPr` sit in the same "first element child of the
+/// first element child" position `CT_PictureNonVisual`/
+/// `CT_ShapeNonVisual` alike both fix) and, when `new_embed_rid` is
+/// `Some`, ALSO substituting `p:blipFill/a:blip@r:embed` for that freshly
+/// minted relationship id -- see
+/// [`crate::edit::duplicate_shape_and_reserialize`]'s own doc comment for
+/// exactly when a caller passes `Some` (a real, resolvable prior
+/// relationship row this crate can clone) vs. `None` (no `a:blip@r:embed`
+/// at all, or one that does not resolve in the part's own `.rels` file --
+/// nothing real to mint from, so the clone keeps the ORIGINAL, unchanged
+/// id, exactly like every other untouched byte in its own span).
+///
+/// **Every other byte of the picture -- `p:cNvPicPr`/`p:nvPr`,
+/// `p:blipFill`'s own `@cstate`/`a:grayscl`/`a:srcRect`/fill-mode
+/// children, `p:spPr`, `p:style`, everything -- is reproduced byte-for-
+/// byte from the original, whether or not `new_embed_rid` is `Some`.**
+/// The `r:embed` rewrite reuses [`build_start_tag_with_replaced_attr`]
+/// against `a:blip`'s own attribute list directly, so `a:blip`'s other
+/// attributes (`cstate`, …) and children (`a:grayscl`, …) survive
+/// untouched, the same "substitute exactly one attribute, keep everything
+/// else" contract [`build_cnvpr_start_tag`] already keeps for `p:cNvPr`.
+///
+/// **Honest limitation, stated plainly**: the `r:embed` lookup matches the
+/// literal attribute name bytes `r:embed` -- the conventional
+/// `xmlns:r="…/relationships"` prefix binding every real `corpus/
+/// 00_smoke/*.pptx` fixture and this crate's own [`build_hlink_click_bytes`]
+/// already assume elsewhere in this exact module, not a full namespace-
+/// aware resolution the way [`crate::lift::mine_blip_rels`]'s own READ-side
+/// lookup performs. A `p:pic` whose `a:blip` binds the relationships
+/// namespace to some OTHER prefix would have its `r:embed`-shaped
+/// attribute reproduced untouched (not rewritten) rather than mis-rewritten
+/// -- inert on the rare adversarial input this could ever matter for, not
+/// silently wrong, but real enough to name rather than silently assume
+/// away.
+///
+/// `None` only when [`first_element_child`] fails to reach a real
+/// `p:cNvPr` start tag, or (only when `new_embed_rid` is `Some`)
+/// [`second_element_child`]/[`first_element_child`] fail to reach a real
+/// `a:blip` start tag under `p:blipFill` -- the same honest,
+/// adversarial-input-only limitation [`clone_shape_with_new_id`]'s own
+/// doc comment already states for `p:cNvPr`; never expected against a
+/// picture the model already typed as [`ShapeNode::Picture`] with a
+/// mined `image_rel` in the first place.
+pub(crate) fn clone_picture_with_new_id(
+    tree: &RawTree,
+    picture: &Picture,
+    new_cnvpr_id: u32,
+    new_embed_rid: Option<&str>,
+) -> Option<Vec<u8>> {
+    let nv_node = first_element_child(tree, picture.at.node)?;
+    let cnvpr_node = first_element_child(tree, nv_node)?;
+
+    let cnvpr_start_tag = build_cnvpr_start_tag(tree, cnvpr_node, new_cnvpr_id);
+    let cnvpr_content = original_run_props_content(tree, cnvpr_node);
+    let new_cnvpr_bytes = wrap_run_props(tree, cnvpr_node, &cnvpr_start_tag, &cnvpr_content);
+
+    let pic_span = tree.node(picture.at.node).span;
+    let cnvpr_span = tree.node(cnvpr_node).span;
+
+    let Some(fresh_rid) = new_embed_rid else {
+        // Single splice -- p:cNvPr@id alone, exactly clone_shape_with_new_id's
+        // own one-splice shape.
+        let before = tree.bytes(Span {
+            start: pic_span.start,
+            end: cnvpr_span.start,
+        });
+        let after = tree.bytes(Span {
+            start: cnvpr_span.end,
+            end: pic_span.end,
+        });
+        let mut out = Vec::with_capacity(before.len() + new_cnvpr_bytes.len() + after.len());
+        out.extend_from_slice(before);
+        out.extend_from_slice(&new_cnvpr_bytes);
+        out.extend_from_slice(after);
+        return Some(out);
+    };
+
+    // Two independent splices this round -- p:cNvPr@id (under p:nvPicPr,
+    // p:pic's own FIRST child) and a:blip@r:embed (under p:blipFill,
+    // p:pic's own SECOND child) -- p:cNvPr always precedes a:blip in
+    // document order, so the final byte layout is a fixed five-way
+    // concatenation: before-cnvpr / new-cnvpr / between / new-blip /
+    // after-blip.
+    let blip_fill_node = second_element_child(tree, picture.at.node)?;
+    let blip_node = first_element_child(tree, blip_fill_node)?;
+
+    let blip_start_tag =
+        build_start_tag_with_replaced_attr(tree, blip_node, b"r:embed", fresh_rid.as_bytes());
+    let blip_content = original_run_props_content(tree, blip_node);
+    let new_blip_bytes = wrap_run_props(tree, blip_node, &blip_start_tag, &blip_content);
+
+    let blip_span = tree.node(blip_node).span;
+
+    let before_cnvpr = tree.bytes(Span {
+        start: pic_span.start,
+        end: cnvpr_span.start,
+    });
+    let between = tree.bytes(Span {
+        start: cnvpr_span.end,
+        end: blip_span.start,
+    });
+    let after_blip = tree.bytes(Span {
+        start: blip_span.end,
+        end: pic_span.end,
+    });
+
+    let mut out = Vec::with_capacity(
+        before_cnvpr.len()
+            + new_cnvpr_bytes.len()
+            + between.len()
+            + new_blip_bytes.len()
+            + after_blip.len(),
+    );
+    out.extend_from_slice(before_cnvpr);
+    out.extend_from_slice(&new_cnvpr_bytes);
+    out.extend_from_slice(between);
+    out.extend_from_slice(&new_blip_bytes);
+    out.extend_from_slice(after_blip);
+    Some(out)
+}
+
 /// `p:spTree` (duplicate-insert path): every existing top-level shape,
 /// wrapped verbatim in original document order, plus `new_shape_bytes`
 /// (the already-cloned sibling, [`clone_shape_with_new_id`]'s own output)
@@ -3992,22 +4156,25 @@ pub(crate) fn clone_shape_with_new_id(
 ///
 /// **v1 scope boundary** (see
 /// [`crate::edit::duplicate_shape_and_reserialize`]'s own doc comment):
-/// TOP-LEVEL `p:sp`/`p:cxnSp` only -- this function never looks inside
+/// TOP-LEVEL `p:sp`/`p:cxnSp`/`p:pic` only, as of the slice that added
+/// `p:pic` alongside the original two -- this function never looks inside
 /// any `p:grpSp` at all, so a `shape_id` that only resolves nested inside
-/// a group (or to a `p:grpSp`/`p:pic`/`p:graphicFrame` itself, top-level
-/// or not) is `None` here, exactly like "not found".
+/// a group (or to a `p:grpSp`/`p:graphicFrame` itself, top-level or not --
+/// still open, see that function's own doc comment) is `None` here,
+/// exactly like "not found".
 ///
 /// `None` when `shape_id` does not resolve to a top-level `Shape`/
-/// `Connector` node.
+/// `Connector`/`Picture` node.
 fn emit_sp_tree_with_duplicated_shape(
     tree: &RawTree,
     shape_tree: &ShapeTree,
     shape_id: ObjectId,
     new_shape_bytes: Vec<u8>,
 ) -> Option<Vec<u8>> {
-    let after = shape_tree.shapes.iter().position(
-        |node| matches!(node, ShapeNode::Shape(s) | ShapeNode::Connector(s) if s.id == shape_id),
-    )?;
+    let after = shape_tree.shapes.iter().position(|node| {
+        matches!(node, ShapeNode::Shape(s) | ShapeNode::Connector(s) if s.id == shape_id)
+            || matches!(node, ShapeNode::Picture(p) if p.id == shape_id)
+    })?;
     let mut items: Vec<RawTypedChild> = shape_tree
         .shapes
         .iter()
