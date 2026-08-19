@@ -40,8 +40,8 @@ use xenon_xml::rawtree::RawTree;
 use crate::theme::{
     bg_blip_fill, bg_blip_fill_fill_rect, bg_blip_fill_tile, bg_style_ref,
     bg_style_slot_blip_duotone, bg_style_slot_blip_embed, bg_style_slot_blip_fill_rect,
-    bg_style_slot_blip_tile, shape_blip_fill_grayscl, shape_blip_fill_rid, BgFillRect, BgTileInfo,
-    ClrMap, ColorScheme, ResolvedDuotone,
+    bg_style_slot_blip_tile, run_blip_fill_rid, run_blip_fill_tiled, shape_blip_fill_grayscl,
+    shape_blip_fill_rid, BgFillRect, BgTileInfo, ClrMap, ColorScheme, ResolvedDuotone,
 };
 use crate::vml::vml_preview_relid;
 
@@ -172,6 +172,66 @@ fn collect_images(
             }
             ShapeNode::Group(g) => collect_images(&g.children, package, part_name, out),
             ShapeNode::Connector(_) | ShapeNode::GraphicFrame(_) => {}
+        }
+    }
+}
+
+/// [`resolve_slide_images`]'s own RUN-level sibling: `a:rPr/a:blipFill`
+/// (WordArt picture/texture text fill — a picture painted *through* a
+/// run's own glyph outlines as a clip region, e.g. `Test_Examples/pptx/
+/// lo_oox_tdf139618_WordArtBitmapFill.pptx`'s confetti-textured "Happy
+/// Birthday" WordArt). Returns `(shape id, paragraph index, run index, raw
+/// still-encoded image bytes, tiled)` — the same `(shape_id,
+/// paragraph_index, run_index)` triple `crate::text::
+/// resolve_slide_run_styles`'s own `ResolvedRunStyle` entries already key
+/// on, so a caller can join this onto [`crate::text::ResolvedTextRun`] the
+/// identical way. Same descent convention as [`resolve_slide_images`]
+/// (groups recursed into); only [`ShapeNode::Shape`] is scanned — a
+/// `p:cxnSp`/`p:pic`/`p:graphicFrame` never carries an `a:txBody` with
+/// runs of its own. A run with no direct `a:blipFill`, an `r:link`-only
+/// blip, a dangling/self-loop/external-mode rel, or a resolved target part
+/// the package doesn't actually contain contributes no entry — never
+/// fabricated bytes, same posture [`resolve_slide_images`] already has.
+#[must_use]
+pub fn resolve_slide_run_texture_fills(
+    tree: &ShapeTree,
+    package: &Package,
+    part_name: &str,
+) -> Vec<(ObjectId, u32, u32, Vec<u8>, bool)> {
+    let mut out = Vec::new();
+    collect_run_texture_fills(&tree.shapes, package, part_name, &mut out);
+    out
+}
+
+fn collect_run_texture_fills(
+    nodes: &[ShapeNode],
+    package: &Package,
+    part_name: &str,
+    out: &mut Vec<(ObjectId, u32, u32, Vec<u8>, bool)>,
+) {
+    for node in nodes {
+        match node {
+            ShapeNode::Shape(s) => {
+                let Some(body) = &s.body else { continue };
+                for (p_idx, para) in body.paragraphs.iter().enumerate() {
+                    for (r_idx, run) in para.runs.iter().enumerate() {
+                        let Some(r_pr) = &run.r_pr else { continue };
+                        let Some(rid) = run_blip_fill_rid(&r_pr.unknown) else {
+                            continue;
+                        };
+                        let Some(bytes) = resolve_embed_bytes(package, part_name, &rid) else {
+                            continue;
+                        };
+                        let (Ok(p_idx), Ok(r_idx)) = (u32::try_from(p_idx), u32::try_from(r_idx))
+                        else {
+                            continue;
+                        };
+                        out.push((s.id, p_idx, r_idx, bytes, run_blip_fill_tiled(&r_pr.unknown)));
+                    }
+                }
+            }
+            ShapeNode::Group(g) => collect_run_texture_fills(&g.children, package, part_name, out),
+            ShapeNode::Connector(_) | ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
         }
     }
 }

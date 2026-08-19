@@ -499,6 +499,183 @@
   entry could otherwise reach `Vec::with_capacity` with an attacker-
   controlled `u32`).
 
+- **Hundred-thirty-sixth run** (branch `subsystem/3d-wordart-geom`,
+  isolated worktree off `b7a5b93`): three-area fidelity sweep --
+  `a:scene3d`/`a:sp3d` 3-D lighting/material, WordArt `a:rPr/a:blipFill`
+  run-level texture fill, and a custGeom/prstGeom survey. Measured
+  against real PowerPoint 16.0 COM-automation slide-1 PNG exports of the
+  10 named fixtures, same `pct = 100*(abs(ref-xen).sum(axis=2)>20).sum()/size`
+  metric this file's own prior fidelity rounds use.
+
+  **Area 1 landed (partial, disclosed scope)**: `crates/xenon-core/src/theme.rs`
+  gains `ResolvedScene3dHints`/`shape_direct_scene3d_hints`/
+  `resolve_slide_scene3d_hints` -- a bag-scan reader (NOT a typed `SpPr`
+  field, following the `LnProps`/`FillChoice` postmortem's own precedent
+  and matching `shape_direct_outer_shadow`'s existing technique) detecting
+  two things only: `a:scene3d/a:lightRig` presence, and
+  `a:sp3d@prstMaterial="legacyWireframe"` (confirmed this session: ECMA-376's
+  `ST_PresetMaterialType` has no plain `"wireFrame"` value, only
+  `legacyWireframe`). `apply_lightrig_fill_brightness` approximates lightRig
+  as a fixed `SatMod(115000)`+`LumOff(4300)` brighten on the shape's own
+  resolved fill (`ColorTransformOp`/`apply_color_transforms` reused
+  verbatim), calibrated against `lo_oox_camera-rotation-revolution-nonwps.pptx`'s
+  real measured gap (Xenon's unlit `#5B9BD5` vs real PowerPoint's `#64A6E2`
+  -- this corrects the originating task brief's own attribution, which had
+  the two swapped; verified fresh against the real fixture per the brief's
+  own instruction to do so). Wireframe suppresses `fills`/`gradients`/
+  `path_gradients`/`images` entirely for the flagged shape id in
+  `xenon-core/src/render.rs`'s `resolve_slide_render_inputs` (stroke-only
+  paint). `SlideSceneWithFills` gains a `scene3d_hints` field threaded
+  through both call sites.
+
+  **Explicitly NOT implemented, with reasoning**: real camera-preset 3-D
+  projection (`isometricRightUp`/`obliqueTopLeft`/
+  `perspectiveContrastingRightFacing`/etc.) and extrusion side-face
+  geometry. Searched this session (WebSearch/WebFetch against the Open XML
+  SDK reference and for LibreOffice/POI source) for a numeric per-preset
+  rotation table; none exists publicly -- ECMA-376's `ST_PresetCameraType`
+  publishes only the ~40 preset *names*, not the underlying rotation matrix
+  each one renders as (confirmed: MS Learn's own `PresetCameraValues` enum
+  page lists names only, no angles). This is the same "not in the schema,
+  no external cross-reference available" situation the *preset shape*
+  formulas needed Apache POI for elsewhere in this project's history --
+  except no equivalent source was found here for camera presets.
+  `lo_oox_Scene3d_cropped_image.pptx`/`lo_oox_Scene3d_pureImage.pptx` both
+  need exactly this (genuine 3-D tilt camera presets on `p:pic` shapes)
+  and are NOT improved by this run -- `ShapeNode::Picture` is deliberately
+  left unscanned (finding real scene3d/sp3d data on a picture with nothing
+  correct to do about the camera tilt would be worse than not looking).
+
+  **Measured before/after** (COM-automation PNG export vs `xenon render`,
+  same metric):
+  | fixture | before | after |
+  |---|---|---|
+  | `lo_oox_Scene3d_material_wireframe.pptx` | 25.99% | **1.33%** |
+  | `lo_oox_camera-rotation-revolution-nonwps.pptx` | 8.23% | **0.62%** |
+  | `lo_oox_Scene3d_cropped_image.pptx` | 34.69% (re-measured fresh -- NOT ~3-7% as originally assumed) | unchanged (out of scope, see above) |
+  | `lo_oox_Scene3d_pureImage.pptx` | 37.93% (re-measured fresh -- NOT ~3-7%) | unchanged (out of scope) |
+
+  The "was ~3-7% after the gradient fix" recollection for the two picture
+  fixtures was stale/wrong -- re-verified fresh per explicit instruction to
+  do so before assuming. Root cause: both are `p:pic` shapes with real
+  `a:camera` tilts (`isometricRightUp` lat/lon/rev;
+  `perspectiveContrastingRightFacing` fov) plus real extrusion
+  (`a:sp3d@extrusionH` with an `a:extrusionClr`) -- genuine 3-D perspective
+  reshaping the picture's own outline into a non-rectangular
+  parallelogram/trapezoid, confirmed by eye against the real PNG export.
+
+  **Area 2 landed**: run-level `a:rPr/a:blipFill` (WordArt picture/texture
+  text fill) now paints through each glyph's own outline instead of
+  falling back to flat color.
+  - `xenon-core/src/theme.rs`: `run_blip_fill_rid`/`run_blip_fill_tiled`
+    (bag-scan, mirrors `shape_blip_fill_rid`).
+  - `xenon-core/src/image.rs`: `resolve_slide_run_texture_fills` (new,
+    `resolve_slide_images`'s run-scoped sibling; reuses the existing
+    `resolve_embed_bytes` rel-graph lookup).
+  - `xenon-core/src/text.rs`: `ResolvedTextRun::texture_fill: Option<GlyphTextureFill>`
+    (new field, always `None` from `resolve_paragraph_text_runs` itself --
+    that module has no `Package` access; filled in by a package-aware
+    post-pass in `render.rs`'s `resolve_slide_scene_with_theme`, joined on
+    the same `(shape_id, paragraph_index, run_index)` triple `run_styles`
+    already uses -- chosen specifically to avoid threading a new parameter
+    through `build_glyph_runs`/`text_run_to_glyph_run` and their ~40
+    existing test call sites).
+  - `xenon-raster/src/backend.rs`: new `GlyphTextureFill` type (still-
+    encoded image bytes + `tiled` bool) on `GlyphRunPaint`; new
+    `RasterBackend::fill_glyph_path_image` trait method +
+    `TinySkiaBackend` impl; new `tiled_image_pattern_paint` (reuses the
+    existing `glyph_frame_transform` -- already exactly "1 local unit = 1
+    device px, shape-rotation-aware" -- with `SpreadMode::Repeat`) beside
+    the existing `image_pattern_paint` (reused verbatim for the
+    `tiled=false`/stretch fallback).
+  - `xenon-raster/src/render.rs`'s `paint_glyph_run`: decodes the run's
+    texture once (not per glyph), dispatches to `fill_glyph_path_image`
+    vs. `fill_glyph_path` per glyph.
+
+  **Verified two ways**: (1) unit tests --
+  `fill_glyph_path_image_tiles_the_real_texture_not_a_flat_color`/
+  `..._stretches_once_when_not_tiled` (backend.rs), `run_blip_fill_rid_*`/
+  `run_blip_fill_tiled_*` (theme.rs); (2) real fixture --
+  `lo_oox_tdf139618_WordArtBitmapFill.pptx` rendered and zoomed 4x by
+  hand: confetti-colored pixels genuinely appear inside each glyph
+  outline, matching the real PowerPoint reference's own visible texture
+  pattern (not a placeholder single color).
+
+  **Whole-fixture diff barely moves** (21.98% -> 21.97%) despite the
+  mechanism working correctly -- disclosed, root-caused, not glossed over:
+  this fixture's dominant visible defect is that real PowerPoint renders
+  its `sz="1400"` (14pt) WordArt text at several INCHES tall, spanning
+  nearly the whole slide -- classic WordArt "fit text to shape" behavior
+  tied to `a:prstTxWarp`'s own auto-scale mechanism, which this session
+  does NOT implement (see below), so Xenon's own correctly-textured text
+  still paints at its literal tiny 14pt size. The texture-fill mechanism
+  itself is real and correctly wired end to end; a separate, larger, also-
+  disclosed gap swamps its visible impact on this one fixture.
+
+  **`a:prstTxWarp` warp geometry explicitly NOT implemented, with
+  reasoning**: investigated `crates/xenon-model/src/{tree,lift}.rs`'s own
+  doc comments (`BodyPr`'s "SPEC-01's own table marks this row `U
+  (declared A-row)`" and `body_pr_prst_tx_warp_node`'s matching note) and
+  `specs/spec01.tex:364`/`specs/spec15.tex`'s U/A/M grid-state promotion
+  mechanics -- promoting this row is a legitimate, anticipated path (not
+  a gap the spec left behind), but doing so responsibly needs a real
+  warp-geometry implementation, which needs the per-preset path formula.
+  Searched this session (general web search, then specifically for an
+  Apache POI `presetTextWarpDefinitions.xml`-shaped resource mirroring the
+  preset-*shape* cross-reference this project's own history already used)
+  -- confirmed only that ECMA-376 defines ~40 `prstTxWarp` presets as a
+  two-path (top/bottom envelope) text-warp mechanism, with no accessible
+  formula catalog for any individual preset found (POI's own WordArt
+  support does not appear to implement warp rendering either). Left
+  `BodyPr`'s doc comments and the spec01.tex grid row UNCHANGED (still `U`)
+  rather than claim a promotion not actually done.
+  `lo_oox_tdf125085_WordArtFontTheme.pptx` (2.53%, the other named WordArt
+  fixture) needs none of this anyway -- its own `a:prstTxWarp
+  prst="textPlain"` is the identity/no-op preset; its real gap is Hebrew
+  RTL/font-substitution-shaped, unrelated, untouched this run
+  (re-measured fresh: 0.43%, an even smaller residual than originally
+  assumed -- essentially noise-floor already).
+
+  **Area 3: investigated only, not implemented (bonus, ran out of runway
+  after areas 1/2)**. A read-only research pass confirmed: `a:custGeom`
+  is entirely UnknownBag-opaque (no typed `PathLst`/`GdLst`/formula-AST
+  anywhere); `custgeom_polygon_e2e.rs`'s own existing coverage is real but
+  narrow (straight `moveTo`/`lnTo`/`close` only, no `gdLst` formula
+  evaluation); no general `ST_GeomGuideFormula` interpreter exists for
+  either custGeom or the majority of still-unhandled `prstGeom` presets
+  (each handled by hand-derived Rust, not a shared engine); no fill-
+  capable curved-path raster primitive exists yet either. A full general
+  evaluator is a genuinely large, well-scoped undertaking, correctly out
+  of reach in the time this run had left. One real finding worth
+  recording: `lo_oox_ThemeShapesReference.pptx`'s two named presets
+  (`smileyFace`, `flowChartMagneticDisk`) are ALREADY fully covered by the
+  existing hand-derived `shape_kind.rs` evaluator -- this fixture measured
+  0.43% fresh this run (vs. ~1.24% originally assumed), i.e. already
+  effectively solved, no work needed. `poi_shapes.pptx`/
+  `poi_customGeo.pptx` measured 4.46%/6.78% fresh (no prior baseline
+  given) -- both untouched, both genuinely custGeom-shaped gaps for a
+  future session with the runway for the full evaluator.
+
+  **Verification**: `cargo build --workspace` clean throughout (only
+  pre-existing, unrelated warnings). `cargo test -p xenon-core -p
+  xenon-raster`: 771 + 224 passed, 0 failed (one real bug this run's own
+  new tests caught and fixed: `apply_lightrig_fill_brightness` was
+  silently forcing every fill opaque, discarding the caller's real alpha
+  -- `apply_color_transforms` starts alpha at 100% unless an explicit
+  alpha op is present, which `lightrig_fill_brightness_ops` never
+  authors; fixed by carrying `color.a` through explicitly). `cargo test
+  --workspace`: every one of 24 test binaries green, 0 failures anywhere.
+  New tests: 8 in `theme.rs` (scene3d hints, run blip-fill rid/tiled,
+  lightrig brightness incl. the alpha-preservation regression), 2 in
+  `backend.rs` (glyph texture tiling/stretch ground-truth), 3 real-fixture
+  e2e in `render_e2e.rs` (skip-gracefully when `Test_Examples/` is absent,
+  same established convention every other real-fixture test in this file
+  already follows).
+
+  **Files touched**: `crates/xenon-core/src/{theme,render,text,image}.rs`,
+  `crates/xenon-core/tests/render_e2e.rs`,
+  `crates/xenon-raster/src/{backend,render}.rs`. Commit `3cd07e2` on
+  `subsystem/3d-wordart-geom`.
 - **Hundred-thirty-fifth run** (branch `fidelity9/subpixel-strokes`,
   isolated worktree off `beab63a`): subpixel stroke positioning, driven
   by a downstream request whose premise was "PowerPoint antialiases a 1px
