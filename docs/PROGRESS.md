@@ -4,6 +4,108 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **SmartArt dsp:sp fill/gradient/shadow/rotation reuse** (branch
+  `subsystem/smartart`, isolated worktree off `b7a5b93`, 2026-08-19 — a
+  downstream request naming six SmartArt fixtures still badly broken
+  after `crate::diagram`'s original v1 slice landed, not the numbered
+  `/loop` sequence): `crate::diagram::resolve_slide_diagrams`'s v1 slice
+  only ever read a `dsp:sp`'s bare `a:schemeClr` fill/line and
+  `dsp:style/a:fontRef` text color — `a:srgbClr`, any color-transform
+  child (`a:shade`/`a:tint`/`a:lumMod`/`a:alpha`/...), `a:gradFill`,
+  `a:effectLst/a:outerShdw`, `a:xfrm@rot`, and `dsp:txXfrm` were all
+  either silently dropped or (rotation) hardcoded to `0`.
+  **Diagnosed precisely before fixing** (per the request's own explicit
+  ask: distinguish a paint-time gap from a missing-layout-algorithm gap):
+  - `Test_Examples/pptx/lo_sd_tdf125551.pptx`,
+    `poi_smartart-simple.pptx`, `poi_smartart-rotated-text.pptx` all
+    carry a **fully populated** `dsp:spTree` (real pre-computed `dsp:sp`
+    positions) — a pure paint-time gap, tractable.
+  - `lo_sd_table-list.pptx` and `lo_sd_smartart-linear-rule-vert.pptx`
+    both carry a real `.../diagramDrawing` relationship and a
+    `drawing1.xml` part, but that part's own `dsp:spTree` is completely
+    empty (`<dsp:spTree><dsp:nvGrpSpPr>.../><dsp:grpSpPr/></dsp:spTree>`,
+    zero `dsp:sp` children) — LibreOffice (both fixtures' producer)
+    writes the relationship without ever populating the fallback.
+  - `lo_sd_smartart-org-chart2.pptx` carries no `diagramDrawing`
+    relationship at all (absent from `slide1.xml.rels`, no `drawing1.xml`
+    part on disk).
+  - All three of the last group are the **genuine "no pre-computed
+    layout" case**: real PowerPoint recomputes the `layout1.xml`
+    algorithm itself for these (linear-list distribution for the first
+    two, hierarchical org-chart layout + connector routing for the
+    third) rather than reading a cached fallback that was never written.
+    Implementing that family of algorithms is a materially larger, more
+    speculative undertaking (each SmartArt layout category is its own
+    constraint-solving engine per MS-ODRAWXML) and was **not attempted**
+    — left disclosed here and in `crate::diagram`'s own module doc
+    comment rather than shipped as a fragile approximation.
+  **Fix** (the three paint-time-gap fixtures): rather than re-deriving
+  color/effect resolution from scratch, `crate::diagram` now builds two
+  `UnknownBag`s per `dsp:sp` (its own direct children, and its `spPr`'s —
+  `unknown_bag_from_children`, new) and hands them straight to
+  `crate::theme`'s already-corpus-verified per-shape resolvers
+  (`resolve_shape_fill_full`, `resolve_shape_gradient_fill_full`,
+  `resolve_shape_line_color_full`, `resolve_shape_effect_shadow_full`,
+  `resolve_shape_font_ref_color`) — safe because `dsp:spPr`'s children
+  are byte-identical ECMA fill/line/effect vocabulary to an ordinary
+  `p:spPr`'s own, only the `dsp:`/`a:` wrapper differs. Also new:
+  `dsp:txXfrm`'s own off (when it differs from the shape's own `a:xfrm`,
+  e.g. a rotated node whose text stays upright) offsets the synthetic
+  glyph run; a run's own direct `a:rPr/a:solidFill` now wins over the
+  shape's `dsp:style/a:fontRef` fallback (previously only the
+  shape-level fallback existed at all, at any tier); `ResolvedShape`'s
+  own `transform` is now built via `xenon_layout::affine::
+  shape_local_transform` (identical to `resolve_leaf_xfrm`'s own
+  top-level-shape construction) so a rotated dsp shape's
+  `device_aabb`/`device_corners` are actually rotated, not just carrying
+  an unread `rot_60kdeg` scalar — bit-for-bit `Affine2Fx::IDENTITY` at
+  `rot_60kdeg == 0`, so every unrotated shape (the pre-existing common
+  case) is unaffected.
+  **Measured** (real PowerPoint 16.0 COM export vs this branch's own
+  `render_slide` example, `pct = 100*(abs(ref-xen).sum(axis=2)>20).sum()/
+  size`, RGB channels):
+  - `lo_sd_tdf125551.pptx`: **43.12% -> 13.12%** (mean channel diff 25.06
+    -> 10.04) — the biggest fixture, four separate diagrams on one
+    slide, all four now painting real srgbClr fills + shade transforms +
+    outer shadows + run colors instead of ~empty.
+  - `poi_smartart-simple.pptx`: **35.68% -> 32.30%** (mean 31.54 ->
+    19.03) — one of the four circle nodes has a direct `a:gradFill`, now
+    painted; a second has a direct `a:blipFill` (photographic fill),
+    still unpainted — resolving that needs the same embedded-relationship
+    + image-decode wiring `crate::image::resolve_slide_shape_fill_images`
+    already has for ordinary shapes, threaded through for `dsp:sp` too, a
+    materially separate follow-up not attempted this round.
+  - `poi_smartart-rotated-text.pptx`: **7.47% -> 7.15%** (mean 7.38 ->
+    6.57) — three plain `rect` nodes now rotate correctly; six `hexagon`
+    nodes still fall back to `PathKind::Rect` (axis-aligned bounding
+    box), since `crate::shape_kind::preset_name_kind` has no `hexagon`/
+    `blockArc` entry yet — that table's own concern, not this module's,
+    and a real fix needs the verified ECMA `hexagon` path formula (two
+    guides, `adj`/`vf`), not attempted this round.
+  - `lo_sd_table-list.pptx` / `lo_sd_smartart-linear-rule-vert.pptx` /
+    `lo_sd_smartart-org-chart2.pptx`: **unchanged** (37.55% / 30.71% /
+    18.40%) — the disclosed no-pre-computed-layout case above; nothing a
+    paint-time fix can reach.
+  **Tests**: 6 new/updated unit tests in `crate::diagram` (rotation +
+  `dsp:txXfrm` raw parsing off the same mini-drawing fixture; direct
+  `a:srgbClr`+`a:shade` fill resolution against the shared shade math,
+  cross-checked to `(47,82,143)`; `dsp:style/a:fillRef` fallback when no
+  direct fill; direct `a:gradFill`; direct `a:effectLst/a:outerShdw`
+  cross-checked to the real `dx/dy/blur/alpha` decomposition; run-color-
+  wins-over-`dsp:style/a:fontRef` precedence) plus the 4 pre-existing
+  ones (updated for the new raw-shape/bag shape) — `cargo test -p
+  xenon-core --lib`: **767 passed, 0 failed**. The pre-existing real-file
+  `diagram_dsp_e2e.rs` regression test (`lo_oox_smartart-groupshape.pptx`,
+  the original v1 fixture) still passes unchanged.
+  **Pre-existing, not caused by this round** (reproduced identically on
+  this branch's own `b7a5b93` base, confirmed via `git stash`): `edit_e2e.rs`'s
+  `real_file_edit_moves_and_resizes_a_shape_...`/`real_file_edit_sets_
+  font_size_...` (same `before=7089 after=7089`/`before=407190
+  after=410400` numbers the Hundred-thirty-fifth run's own entry already
+  disclosed); `render_e2e.rs`'s four hand-reconstructed-mirror tests
+  (`tdf114848` bold wordart, `poi_alterman` italic, `poi_pptx2svg`
+  underline/strike, `clr_map_ovr_present_but_inert`), same disclosed
+  list. `cargo build --workspace`: clean. Commit `eec4645`.
 - **Hundred-thirty-fifth run** (branch `fidelity9/subpixel-strokes`,
   isolated worktree off `beab63a`): subpixel stroke positioning, driven
   by a downstream request whose premise was "PowerPoint antialiases a 1px
