@@ -478,6 +478,16 @@ pub fn map_package_error(stage: &str, e: &PackageError) -> XnError {
 ///   between "that object does not exist" and "that ordinal is outside the
 ///   collection".
 /// * `Write` is `E_SERIALIZE`: the ZIP assembly itself failed.
+/// * `ChangeSet` is `E_INVALID_ARG`: Appendix H A17's ChangeSet-flood
+///   ceiling breach (`xenon_opc::changeset::ChangeSetError::LimitExceeded`,
+///   reached through the same recording `?` every one of the three
+///   mutation methods already routes through). A17's own mitigation
+///   column names `E_INVALID_ARG` for this specific ceiling, not `E_RESOURCE`
+///   — the distinction the catalog draws: the container ceilings bound
+///   what a hostile *document* can make the engine allocate, whereas this
+///   one bounds what a caller's own API traffic can (A17's attacker column:
+///   "T1-adjacent integrator"). See `ChangeSetError`'s own doc comment,
+///   which named this exact mapping before this arm existed to honor it.
 #[must_use]
 pub fn map_edit_error(stage: &str, e: &EditError) -> XnError {
     match e {
@@ -504,6 +514,11 @@ pub fn map_edit_error(stage: &str, e: &EditError) -> XnError {
             XnError::new(XnCode::Internal, stage, format!("E_INTERNAL: {e}"))
         }
         EditError::Write(_) => XnError::new(XnCode::Serialize, stage, format!("E_SERIALIZE: {e}")),
+        EditError::ChangeSet(inner) => XnError::new(
+            XnCode::InvalidArg,
+            stage,
+            format!("E_INVALID_ARG: {inner}"),
+        ),
         // Reachable through `Engine` today: ShapeHasNoTextBody,
         // ShapeHasNoSpPr, InvalidExtent, NoTransformChangeRequested,
         // InvalidRunText, PresentationHasNoSldIdLst,
@@ -1169,5 +1184,49 @@ mod tests {
         assert!(e
             .record()
             .contains(r#""last_error":"face \"Foo\" rejected""#));
+    }
+
+    /// Appendix H A17: a real ChangeSet-flood breach
+    /// (`EditError::ChangeSet`) must map to `E_INVALID_ARG` (code 1), not
+    /// the `E_MUTATION_REJECTED` (code 8) catch-all every other
+    /// not-yet-promoted `EditError` variant falls to. `appendix/appH.tex`'s
+    /// own A17 row names `E_INVALID_ARG` in its mitigation column; this
+    /// pins `map_edit_error` to that text, not to the `E_RESOURCE` an
+    /// container-ceiling-shaped reading could otherwise suggest.
+    ///
+    /// The breach is real, not fabricated: it is produced by driving
+    /// `xenon_opc::changeset::ChangeSet`'s own `admit()` choke point past
+    /// `MAX_CHANGESET_RECORDS` the same way `xenon-opc`'s own
+    /// `singular_record_path_refuses_the_record_past_the_ceiling` test
+    /// does, then handed to `map_edit_error` through the real
+    /// `From<ChangeSetError> for EditError` conversion every recording
+    /// primitive in `xenon_model::edit` already uses via `?`.
+    #[test]
+    fn map_edit_error_changeset_flood_maps_to_invalid_arg_not_mutation_rejected() {
+        use xenon_opc::changeset::{ChangeSet, MAX_CHANGESET_RECORDS};
+
+        let mut cs = ChangeSet::new();
+        for i in 0..MAX_CHANGESET_RECORDS {
+            cs.record_touch("/ppt/slides/slide1.xml", Some(format!("p[{i}]")))
+                .expect("every record up to the ceiling must be admitted");
+        }
+        let breach = cs
+            .record_touch("/ppt/slides/slide1.xml", Some("one-too-many".into()))
+            .expect_err("the record past the ceiling must be refused");
+
+        let edit_err: EditError = breach.into();
+        assert!(
+            matches!(edit_err, EditError::ChangeSet(_)),
+            "the real From<ChangeSetError> for EditError conversion must yield ChangeSet"
+        );
+
+        let mapped = map_edit_error("edit.set_run_text", &edit_err);
+        assert_eq!(
+            mapped.code(),
+            1,
+            "A17 flood must map to E_INVALID_ARG (1), not E_MUTATION_REJECTED (8): got {}",
+            mapped.record()
+        );
+        assert_eq!(mapped.name(), "E_INVALID_ARG");
     }
 }

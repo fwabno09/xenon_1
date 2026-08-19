@@ -97,15 +97,17 @@ pub const MAX_CHANGESET_RECORDS: usize = 65_536;
 /// `NotOpc` carries `scanned_tail_bytes` — the number that makes a refusal
 /// diagnosable rather than merely reported.
 ///
-/// **Error-catalog mapping.** At the xenon-core boundary this is intended to
-/// map to SPEC-07/Appendix D code 1 `E_INVALID_ARG`, *not* code 4
-/// `E_RESOURCE`, because A17's mitigation column names `E_INVALID_ARG` for
-/// this specific ceiling. The distinction the catalog is drawing: the
-/// container ceilings bound what a hostile *document* can make the engine
-/// allocate, whereas this one bounds what a caller's own API traffic can,
-/// and A17's attacker column says exactly that — "T1-adjacent integrator".
-/// That mapping site lives in xenon-core and is NOT wired up by this
-/// change (see this type's tests for what is actually proven here).
+/// **Error-catalog mapping.** At the xenon-core boundary this maps to
+/// SPEC-07/Appendix D code 1 `E_INVALID_ARG`, *not* code 4 `E_RESOURCE`,
+/// because A17's mitigation column names `E_INVALID_ARG` for this specific
+/// ceiling. The distinction the catalog is drawing: the container ceilings
+/// bound what a hostile *document* can make the engine allocate, whereas
+/// this one bounds what a caller's own API traffic can, and A17's attacker
+/// column says exactly that — "T1-adjacent integrator". That mapping site
+/// lives in xenon-core (`xenon_core::error::map_edit_error`'s
+/// `EditError::ChangeSet` arm) and is wired up there (see this type's own
+/// tests for what is proven at this crate's boundary, and
+/// `xenon-core/src/error.rs`'s own tests for the cross-boundary mapping).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChangeSetError {
     /// [`MAX_CHANGESET_RECORDS`] would have been exceeded. Nothing was
