@@ -4,6 +4,144 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-thirty-sixth run** (branch `fidelity10/empty-gradfill`,
+  isolated worktree off `b7a5b93`): a shape's own direct `a:gradFill`
+  whose `a:gsLst` is absent or has fewer than two stops is a **partial**
+  override, not "no fill" -- root-caused against a real PowerPoint 16.0
+  export, not assumed.
+
+  **The bug**: `Test_Examples/pptx/poi_63200.pptx` slide1 "Oval 5" (inside
+  "Group 4") authors `<p:spPr><a:gradFill flip="none" rotWithShape="1">
+  <a:lin ang="2700000" scaled="1"/><a:tileRect/></a:gradFill>` -- an axis
+  angle and an empty tile rect, but **no `a:gsLst`/`a:gs` at all** --
+  alongside `<p:style><a:fillRef idx="3"><a:schemeClr val="accent1"/>
+  </a:fillRef>...`, whose slot 3 in this file's own real theme is a
+  genuine 3-stop `phClr` gradient. Pre-fix, `crate::theme::
+  shape_has_any_direct_fill` saw the direct (but stop-less) `a:gradFill`
+  tag and suppressed the `p:style/a:fillRef` fallback entirely inside
+  `resolve_shape_gradient_fill_full` -- this shape rendered as a pure
+  empty outline (measured: 31.260% of slide1's pixels differed from the
+  real PowerPoint export by more than 20 on any channel, mean abs channel
+  diff 39.841).
+
+  **ECMA verification, not assumed**: real PowerPoint paints Oval 5 with
+  a *diagonal* gradient (top-left lighter, bottom-right darker) --
+  confirmed by sampling the real export at both diagonal corners plus the
+  center of the shape's true on-screen extent (`device_aabb`, which
+  required composing "Group 4"'s own `a:xfrm`'s `chOff`/`chExt`
+  child-space scale, not just Oval 5's own local `off`/`ext` -- a first
+  hand-computed pixel check that skipped this scaling landed on the wrong
+  ~48x48px box and gave misleadingly small color deltas). fillStyleLst[3]
+  itself authors `<a:lin ang="5400000"/>` (90°, vertical) on **both** of
+  the theme's two `gradFill` slots; the shape's own authored angle is
+  `2700000` (45°). PowerPoint's own render matches the shape's own 45°,
+  not the theme's native 90° -- direct geometric parameters (`a:lin@ang`)
+  win even when the color stops themselves are inherited. "Right Arrow 6"
+  (same slide, identical `<p:style><a:fillRef idx="3">`, but no direct
+  `a:gradFill` of its own at all) already rendered correctly pre-fix via
+  the plain "no direct fill -> style-ref" path, and keeps
+  fillStyleLst[3]'s own native 90° -- proving the two code paths really
+  do diverge only on locally-authored geometry, not on which stops they
+  use.
+
+  **Fix** (`crates/xenon-core/src/theme.rs`,
+  `resolve_shape_gradient_fill_full`): two new helpers --
+  `direct_grad_fill_is_path_shaped` (keeps the merge scoped to `a:lin`;
+  an `a:path`-shaped direct override with no usable `a:gsLst` is
+  `shape_path_grad_fill`'s own separate, still-not-style-ref-aware
+  territory, untouched) and `shape_grad_fill_local_lin_angle` (the
+  direct element's own `a:lin@ang` when present, `Some(None)` when the
+  direct `a:gradFill` authors no `a:lin` at all -- a genuinely empty
+  `<a:gradFill/>`, ECMA-legal since `EG_ShadeProperties` is optional --
+  falling back to the style-ref's own angle in that case too, `None` when
+  there is no direct `a:gradFill` element whatsoever). The stop-
+  substitution arithmetic (`phClr` -> `fillRef`'s color + composed ops)
+  was pulled out of the existing "no direct fill" branch into a new
+  shared `compose_style_ref_gradient_stops`, used by both that branch and
+  the new merge branch -- no duplicated logic. `shape_grad_fill`/
+  `resolve_shape_gradient_fill` (the direct-with-real-stops path) and
+  `shape_has_any_direct_fill` (the solid/blip/pattern/noFill suppression
+  guard) are both untouched; the merge sits as a new middle branch
+  between "direct resolves fully" and "any other direct fill suppresses
+  the style-ref".
+
+  **Shadow, verified not touched**: Oval 5 also carries a direct
+  `<a:effectLst><a:outerShdw .../></a:effectLst>`, and it was *also*
+  invisible pre-fix (pure white where the real export shows gray, e.g.
+  `(255,255,255)` vs `(215..239,...)` a few px below the shape's bottom
+  edge) -- not a separate shadow bug. `xenon-raster/src/render.rs`'s own
+  `paint_outer_shadow` call (already existing, already documented) is
+  deliberately gated on the shape painting *some* interior of its own
+  (`image.is_some() || gradient.is_some() || path_gradient.is_some() ||
+  fill.is_some()`) so an outline-only shape's shadow rings don't show
+  through its own transparent interior, which real PowerPoint never does.
+  With no code changes to shadow resolution or painting, restoring the
+  gradient resolution alone made the pre-existing, correct shadow code
+  paint -- confirming the fix is scoped to the fill resolver only.
+
+  **Corpus scan**: grepped all 134 readable `Test_Examples/pptx/*.pptx`
+  slide XML (`poi_Divino_Revelado.pptx` is not a valid zip, pre-existing
+  and unrelated) for `<a:gradFill` spans with no `<a:gs` before their
+  close, plus the same scan over every `slideLayout`/`slideMaster` part.
+  `poi_63200.pptx` slide1 is the **only** hit anywhere in the corpus --
+  this is a single-fixture fix, not a corpus-wide regression risk.
+
+  **Before -> after** (`poi_63200.pptx` slide1, scale 1.0, ground truth =
+  real PowerPoint 16.0 export): % pixels with max channel diff > 20:
+  **31.260% -> 1.745%**; mean abs channel diff: **39.841 -> 2.280**. Every
+  sampled point inside the ellipse (diagonal corners + center) now
+  matches the real export within single-digit RGB units.
+
+  **Tests**: `crates/xenon-core/src/theme.rs` unit tests --
+  `shape_grad_fill_local_lin_angle_{reads_the_angle_when_gs_lst_is_absent,
+  some_none_for_a_gradfill_with_no_lin_of_its_own,
+  none_for_no_direct_gradfill_or_a_path_shaped_one}`,
+  `direct_grad_fill_is_path_shaped_true_only_for_an_a_path_child`,
+  `resolve_shape_gradient_fill_full_{empty_gs_lst_inherits_stops_from_
+  style_but_keeps_its_own_angle, a_fully_empty_gradfill_falls_back_to_the_
+  styles_own_angle_too, a_path_shaped_direct_override_does_not_merge_with_
+  the_style_ref}` (7 new, all passing; full `theme::` module 218 passed).
+  `crates/xenon-core/tests/render_e2e.rs`:
+  `real_world_poi_63200_oval5_empty_gs_lst_gradfill_inherits_style_stops_
+  but_keeps_its_own_diagonal_angle` -- resolves both slide shapes'
+  gradients (told apart by their own resolved angle, 2700000 vs 5400000,
+  since `device_aabb` for a group-nested shape is harder to hand-derive
+  byte-exact than for a top-level one), cross-checks the composed
+  first/last stop colors against `apply_color_transforms` directly, then
+  a real-pixel proof through the actual PNG: the shape's center is no
+  longer pure white, and its top-left corner is strictly lighter (all
+  three channels) than its bottom-right -- the diagonal-angle proof, not
+  just "some fill resolved".
+
+  `cargo test -p xenon-core --lib --release`: **769 passed, 0 failed**.
+  `cargo test -p xenon-core --test render_e2e --release --no-fail-fast`:
+  **80 passed, 4 failed** -- all 4
+  (`real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_
+  the_same_shape_would_unbolded`,
+  `real_world_clr_map_ovr_present_but_inert_on_the_only_real_file_close_
+  to_exercising_it`,
+  `real_world_poi_alterman_security_slide1_subtitle_italic_paints_
+  differently_than_the_same_shape_would_unitalicized`,
+  `real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_
+  than_forced_off`) reproduced identically (0 passed, 4 failed) on the
+  clean base with this run's own patch reverted via `git apply -R`
+  (never `git stash` -- this worktree's own stash holds other concurrent
+  sessions' quarantined entries) -- pre-existing, already disclosed by
+  the Hundred-thirty-fifth run's own entry above, untouched by this fix.
+
+  **Process note, disclosed**: partway through this run, several `Edit`
+  calls were misdirected at the shared `C:\Code\Xenon` checkout (a live
+  working tree other concurrent sessions edit directly, not this run's
+  own isolated worktree) instead of this worktree's own path. Caught
+  before any build/commit touched it; the four edits were reversed
+  surgically (exact old_string/new_string swaps, not a blanket file
+  revert, since that shared tree already carried *other* sessions' own
+  uncommitted work in `fonts.rs`/`render.rs`/`text.rs`/
+  `render_bg_image_e2e.rs`/`theme.rs` that a blind revert would have
+  destroyed) and verified byte-clean (`git diff` on that tree afterward
+  showed only the pre-existing unrelated line-ending diff that was there
+  before this run touched anything). The real fix then landed correctly
+  in this run's own worktree, from scratch.
 - **Hundred-thirty-fifth run** (branch `fidelity9/subpixel-strokes`,
   isolated worktree off `beab63a`): subpixel stroke positioning, driven
   by a downstream request whose premise was "PowerPoint antialiases a 1px
