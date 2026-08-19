@@ -506,6 +506,103 @@ fn a_non_opc_input_is_an_engine_error_naming_its_catalog_code() {
     );
 }
 
+/// SPEC-11's own "Self-contained machine-output contract": under `--json`,
+/// a failed operation's error record belongs on stdout as its own JSON
+/// document -- the identical gap `open_cli.rs`/`inspect_cli.rs`/
+/// `verify_cli.rs`/`serialize_cli.rs` each pin closed, checked here for
+/// `edit`'s own `open_engine_for` failure branch (the `Package::open`
+/// failure, not the later `apply_transaction` rejection covered by
+/// `a_rejected_transaction_exits_2_normally_but_1_under_dry_run` below).
+/// `a_non_opc_input_is_an_engine_error_naming_its_catalog_code` below (no
+/// `--json`) already pins the unchanged stderr line and exit code.
+#[test]
+fn json_mode_non_opc_input_emits_an_error_0_1_record_on_stdout_exit_2() {
+    let dir = scratch_dir("non_opc_input_json");
+    let fixture = repo_root().join("Cargo.toml");
+    let txn_json = r#"{"ops":[{"reset_all":{}}]}"#;
+    let txn_path = write_txn(&dir, "txn.json", txn_json);
+
+    let output = run_xenon(&[
+        "edit",
+        fixture.to_str().expect("utf8 path"),
+        "--txn",
+        txn_path.to_str().expect("utf8 path"),
+        "--dry-run",
+        "--json",
+    ]);
+    assert_eq!(exit_code(&output), 2);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("E_NOT_OPC"),
+        "CLI-REQ-2: exit-2 failures must still name the E_* code on stderr, got: {stderr:?}"
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "CLI-REQ-8: --json stdout must carry exactly one document even on \
+         failure, got: {stdout:?}"
+    );
+    let doc = lines[0];
+    assert!(
+        doc.starts_with(r#"{"error_version":"0.1","code":"#),
+        "must be the real error-0.1 envelope, got: {doc:?}"
+    );
+    assert!(doc.contains(r#""name":"E_NOT_OPC""#), "got: {doc:?}");
+    assert!(doc.contains(r#""stage":"open""#), "got: {doc:?}");
+    assert!(doc.ends_with(r#""details":{}}"#), "got: {doc:?}");
+}
+
+/// The identical error-0.1-on-stdout gap, but for the SECOND `edit`
+/// failure branch -- a real `apply_transaction` rejection, past a
+/// successfully opened package. Uses the same rejected-target fixture
+/// `a_rejected_transaction_exits_2_normally_but_1_under_dry_run` already
+/// establishes is a real `E_MUTATION_REJECTED` rejection, checked non-
+/// -dry-run (exit 2) here since that is the general mapping every other
+/// command's own `--json` error record test in this branch checks against.
+#[test]
+fn json_mode_rejected_transaction_emits_an_error_0_1_record_on_stdout_exit_2() {
+    let dir = scratch_dir("rejected_json");
+    let fixture = corpus_fixture("one-title.pptx");
+    let txn_json = r#"{"ops":[{"set_run_text":{"target":"00000000000000000000000000000000:p0:r0","text":"nope"}}]}"#;
+    let txn_path = write_txn(&dir, "txn.json", txn_json);
+    let out = dir.join("never-written.pptx");
+
+    let output = run_xenon(&[
+        "edit",
+        fixture.to_str().expect("utf8 path"),
+        "--txn",
+        txn_path.to_str().expect("utf8 path"),
+        "-o",
+        out.to_str().expect("utf8 path"),
+        "--json",
+    ]);
+    assert_eq!(exit_code(&output), 2);
+    assert!(!out.exists());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("E_MUTATION_REJECTED"),
+        "got: {stderr:?}"
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "CLI-REQ-8: --json stdout must carry exactly one document even on \
+         failure, got: {stdout:?}"
+    );
+    let doc = lines[0];
+    assert!(
+        doc.starts_with(r#"{"error_version":"0.1","code":"#),
+        "must be the real error-0.1 envelope, got: {doc:?}"
+    );
+    assert!(doc.contains(r#""name":"E_MUTATION_REJECTED""#), "got: {doc:?}");
+}
+
 /// v1.9 exit-code matrix, slot 4: `FILE` itself could not be read, so the
 /// engine never saw it.
 #[test]

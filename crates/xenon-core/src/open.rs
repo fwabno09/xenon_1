@@ -108,6 +108,27 @@ impl core::fmt::Display for CliOpenError {
 
 impl std::error::Error for CliOpenError {}
 
+impl CliOpenError {
+    /// The API-REQ-27 `error-0.1` JSON record for this failure (SPEC-11's
+    /// own "Self-contained machine-output contract": under `--json`, a
+    /// failed operation's error record belongs on stdout as its own JSON
+    /// document -- this module's own top-of-file doc comment used to name
+    /// that as a real, separately-tracked gap for `xenon open --json`
+    /// specifically, before this method existed to close it). Goes through
+    /// the same [`crate::error::map_package_error`] catalog mapping every
+    /// other `Package::open` failure in this crate already uses
+    /// ([`crate::engine::Engine::open`], [`crate::verify::verify_document`]),
+    /// stage `"open"` since this failure IS `Package::open`'s own -- the
+    /// same stage string `Engine::open`'s own call site already uses for
+    /// the identical failure.
+    #[must_use]
+    pub fn record(&self) -> String {
+        crate::error::map_package_error("open", &self.0)
+            .record()
+            .to_string()
+    }
+}
+
 /// Open `pptx_bytes` and compute [`OpenSummary`] -- the entire `xenon open`
 /// composition; `xenon-cli`'s own `run_open` does nothing but call this,
 /// map `Ok`/`Err` to an exit code, and format the result (CLI-INV-1).

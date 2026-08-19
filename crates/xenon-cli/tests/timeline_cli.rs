@@ -210,6 +210,88 @@ fn timeline_out_of_range_slide_exits_2_and_names_e_range() {
     );
 }
 
+/// SPEC-11's own "Self-contained machine-output contract": under `--json`,
+/// a failed operation's error record belongs on stdout as its own JSON
+/// document -- the identical gap `open_cli.rs`/`inspect_cli.rs`/
+/// `verify_cli.rs`/`serialize_cli.rs`/`edit_cli.rs` each pin closed, checked
+/// here for `timeline`. This is the one command whose own doc comment
+/// (`run_timeline`, `crates/xenon-cli/src/main.rs`) says `--json` is a
+/// no-op for a SUCCESSFUL compile -- `timeline_json_flag_does_not_change_
+/// stdout` above pins that half unchanged -- but the FAILURE path is a
+/// separate half of the same SPEC-11 contract and is wired here exactly
+/// like every other command's. `timeline_out_of_range_slide_exits_2_and_
+/// names_e_range` above (no `--json`) already pins the unchanged stderr
+/// line and exit code for the identical failure.
+#[test]
+fn timeline_json_out_of_range_slide_emits_an_error_0_1_record_on_stdout_exit_2() {
+    let fixture = corpus_fixture("anim-timing.pptx");
+    let output = run_xenon(&[
+        "timeline",
+        fixture.to_str().expect("utf8 path"),
+        "--slide",
+        "3",
+        "--json",
+    ]);
+    assert_eq!(exit_code(&output), 2);
+    let stderr = stderr_str(&output);
+    assert!(
+        stderr.contains("E_RANGE"),
+        "CLI-REQ-2: exit-2 failures must still name the catalog code on \
+         stderr, got: {stderr:?}"
+    );
+
+    let stdout = stdout_str(&output);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "CLI-REQ-8: --json stdout must carry exactly one document even on \
+         failure, got: {stdout:?}"
+    );
+    let doc = lines[0];
+    assert!(
+        doc.starts_with(r#"{"error_version":"0.1","code":"#),
+        "must be the real error-0.1 envelope, got: {doc:?}"
+    );
+    assert!(doc.contains(r#""name":"E_RANGE""#), "got: {doc:?}");
+    // Unlike the other error-0.1 tests in this branch, `details` here is
+    // NOT the empty-object default: `Engine::compile_timeline`'s own
+    // `E_RANGE` construction is `XnError::with_details(..., "slide_count")`
+    // (`crates/xenon-core/src/engine.rs`), so the real record carries the
+    // deck's actual slide count rather than `{}`.
+    assert!(
+        doc.contains(r#""details":{"slide_count":2}"#),
+        "anim-timing.pptx is a real two-slide deck (compile_timeline_e2e.rs's \
+         own slide_count() == 2 assertion); got: {doc:?}"
+    );
+}
+
+/// The identical error-0.1-on-stdout gap for `timeline`'s FIRST failure
+/// branch, `open_engine_for`'s own `Package::open` refusal, distinct from
+/// the `compile_timeline`-stage `E_RANGE` case above.
+#[test]
+fn timeline_json_non_opc_input_emits_an_error_0_1_record_on_stdout_exit_2() {
+    let bogus = repo_root().join("Cargo.toml");
+    let output = run_xenon(&["timeline", bogus.to_str().expect("utf8 path"), "--json"]);
+    assert_eq!(exit_code(&output), 2);
+    let stderr = stderr_str(&output);
+    assert!(
+        stderr.contains("E_NOT_OPC"),
+        "got: {stderr:?}"
+    );
+
+    let stdout = stdout_str(&output);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 1, "got: {stdout:?}");
+    let doc = lines[0];
+    assert!(
+        doc.starts_with(r#"{"error_version":"0.1","code":"#),
+        "got: {doc:?}"
+    );
+    assert!(doc.contains(r#""name":"E_NOT_OPC""#), "got: {doc:?}");
+    assert!(doc.contains(r#""stage":"open""#), "got: {doc:?}");
+}
+
 /// A file that does not exist at all is an invocation/IO problem the
 /// engine never got to look at -- exit 4, the same v1.9-exit-code-matrix
 /// precedent every other command in this file already follows.
