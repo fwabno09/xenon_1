@@ -80,8 +80,10 @@
 //! stdout's error record is a real, separable change to this command's own
 //! behavior, out of scope for the schema-publication work that closed the
 //! other half of this gap, and not attempted here rather than done
-//! partially. No stdin (`-` for `FILE`) support yet either (CLI-REQ-9), the
-//! same omission `render` already has.
+//! partially. `-` for `FILE` reads the package from stdin (CLI-REQ-9,
+//! landed a later run via the shared [`read_input_bytes`] helper) --
+//! `render`, `inspect`, `verify`, `thumbnails`, `serialize`, and `edit`
+//! (its own `FILE` argument, not `--txn`) share the identical support.
 //!
 //! **Exit codes.** SPEC-11 has two textually different exit-code
 //! descriptions: CLI-REQ-2's "v1.5 retained" paragraph names only three
@@ -204,8 +206,10 @@
 //! entirely (always exit 0 on a successful run); `info` gates on any
 //! diagnostic at all.
 //!
-//! Narrower than SPEC-11's full `verify` citation in five documented
-//! ways, none of them silent:
+//! Narrower than SPEC-11's full `verify` citation in four documented
+//! ways, none of them silent (a fifth, no stdin support for `-` as `FILE`,
+//! closed in a later run via the shared [`read_input_bytes`] helper --
+//! CLI-REQ-9):
 //!
 //! - **No `--no-raster`** -- and deliberately not accepted as a no-op.
 //!   The engine has no perceptual oracle to switch off: every report this
@@ -240,8 +244,6 @@
 //!   absence-of-finding and absence-of-looking are not yet
 //!   distinguishable downstream. That is SPEC-06's gap to close, not
 //!   something this wiring can paper over.
-//! - **No stdin (`-` for `FILE`)**, the same CLI-REQ-9 omission every
-//!   other command here already has.
 //!
 //! **`xenon thumbnails FILE [--slide N] [--px PX] -o OUT.png` landed this
 //! run** (SPEC-11's own command-reference row: `xenon thumbnails <file>`
@@ -430,9 +432,13 @@
 //! on `xenon-core` only (ARCH-REQ-1's edge set, enforced by
 //! `crates/xenon-core/tests/layer_check.rs` against dev-dependencies too).
 //!
-//! Narrower than SPEC-11's full `edit` citation in one more documented
-//! way: no stdin (`-` for `FILE` or `--txn`), the same CLI-REQ-9 omission
-//! every other command here already has.
+//! Narrower than SPEC-11's full `edit` citation in one more documented way:
+//! `-` for `FILE` reads the package from stdin (CLI-REQ-9, via the shared
+//! [`read_input_bytes`] helper, landed a later run), but `--txn` does not --
+//! it is still always a real file path, never stdin, since SPEC-11's own
+//! citation for this flag (`--txn TXN.json`) names a file and there is no
+//! second stdin stream to give a `-` there a distinct meaning from `FILE`'s
+//! own.
 //!
 //! **`xenon timeline FILE [--slide N] [--json]` landed this run**
 //! (`docs/Gaps.md` §3's "`timeline`: **Absent** -- Consistent with
@@ -479,6 +485,7 @@
 
 use std::env;
 use std::fs;
+use std::io::{self, Read};
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -512,7 +519,10 @@ usage:
     xenon schema --kind report|modelview|ir|changeset|lossreport|frames-metadata|version|error [--json]
     xenon version
 
-    FILE           path to a .pptx package
+    FILE           path to a .pptx package, or \"-\" to read it from stdin
+                   (render/open/inspect/verify/thumbnails/serialize/edit
+                   only -- CLI-REQ-9; debug-bundle/repro/timeline still
+                   require a real path)
     --slide N      1-based slide index (default: 1, the first slide)
     --all          render every slide (mutually exclusive with --slide);
                    with --format pdf, combines every slide into ONE
@@ -685,6 +695,33 @@ fn run_version() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// CLI-REQ-9: `-` as a `FILE` argument means "read the package from stdin"
+/// instead of opening a named path. Shared by every subcommand whose `FILE`
+/// argument names a `.pptx` package to read (`render`, `open`, `inspect`,
+/// `verify`, `thumbnails`, `serialize`, `edit`) so the stdin-vs-path branch
+/// exists in exactly one place rather than drifting across seven
+/// near-identical copies of it.
+///
+/// Returns the exact same `io::Result<Vec<u8>>` shape `fs::read` already
+/// does, so every existing call site's `match fs::read(&parsed.file) { Ok(b)
+/// => ..., Err(e) => ... }` arm needs no change beyond the function name --
+/// an I/O failure reading stdin reaches the identical "cannot read {file:?}:
+/// {e}" / exit-4 path a not-found file already takes, not a new ad hoc one.
+/// Empty or malformed stdin is not an I/O error at all here: `read_to_end`
+/// still returns `Ok` with a short/garbage byte vector, and that vector
+/// fails later at the same engine-level open/parse call a corrupt on-disk
+/// file would, with the same `E_*` diagnostic -- this function has no
+/// opinion on package validity, exactly like `fs::read` never did.
+fn read_input_bytes(path: &str) -> io::Result<Vec<u8>> {
+    if path == "-" {
+        let mut buf = Vec::new();
+        io::stdin().read_to_end(&mut buf)?;
+        Ok(buf)
+    } else {
+        fs::read(path)
+    }
+}
+
 struct OpenArgs {
     file: String,
     json: bool,
@@ -699,6 +736,15 @@ fn parse_open_args(args: &[String]) -> Result<OpenArgs, String> {
     for arg in args {
         match arg.as_str() {
             "--json" => json = true,
+            // CLI-REQ-9: a literal "-" names stdin, not a flag -- caught
+            // here, before the generic `starts_with('-')` flag-rejection
+            // arm below would otherwise swallow it as an unrecognized
+            // flag (a real bug this exact ordering fixes: a bare "-"
+            // starts with '-' too). Guarded on `file.is_none()` so a
+            // SECOND bare "-" (FILE already set) still falls through to
+            // the same "extra argument" rejection every other repeated
+            // positional gets.
+            "-" if file.is_none() => file = Some("-".to_string()),
             other if other.starts_with('-') => {
                 return Err(format!("unrecognized flag {other:?}"));
             }
@@ -729,7 +775,7 @@ fn run_open(args: &[String]) -> ExitCode {
         }
     };
 
-    let bytes = match fs::read(&parsed.file) {
+    let bytes = match read_input_bytes(&parsed.file) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("xenon open: cannot read {:?}: {e}", parsed.file);
@@ -808,6 +854,9 @@ fn parse_inspect_args(args: &[String]) -> Result<InspectArgs, String> {
     for arg in args {
         match arg.as_str() {
             "--json" => json = true,
+            // CLI-REQ-9: same "-" carve-out as `parse_open_args`'s own --
+            // see that function's comment for why the ordering matters.
+            "-" if file.is_none() => file = Some("-".to_string()),
             other if other.starts_with('-') => {
                 return Err(format!("unrecognized flag {other:?}"));
             }
@@ -837,7 +886,7 @@ fn run_inspect(args: &[String]) -> ExitCode {
         }
     };
 
-    let bytes = match fs::read(&parsed.file) {
+    let bytes = match read_input_bytes(&parsed.file) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("xenon inspect: cannot read {:?}: {e}", parsed.file);
@@ -1018,6 +1067,9 @@ fn parse_verify_args(args: &[String]) -> Result<VerifyArgs, String> {
                     .ok_or_else(|| "--fail-on requires a value".to_string())?;
                 fail_on = Some(parse_fail_on(v)?);
             }
+            // CLI-REQ-9: same "-" carve-out as `parse_open_args`'s own --
+            // see that function's comment for why the ordering matters.
+            "-" if file.is_none() => file = Some("-".to_string()),
             other if other.starts_with('-') => {
                 return Err(format!("unrecognized flag {other:?}"));
             }
@@ -1081,7 +1133,7 @@ fn run_verify(args: &[String]) -> ExitCode {
         }
     };
 
-    let bytes = match fs::read(&parsed.file) {
+    let bytes = match read_input_bytes(&parsed.file) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("xenon verify: cannot read {:?}: {e}", parsed.file);
@@ -1232,6 +1284,11 @@ fn parse_render_args(args: &[String]) -> Result<RenderArgs, String> {
                     .ok_or_else(|| "-o/--out requires a value".to_string())?;
                 out = Some(v.clone());
             }
+            // CLI-REQ-9: same "-" carve-out as `parse_open_args`'s own --
+            // see that function's comment for why the ordering matters.
+            "-" if file.is_none() => {
+                file = Some("-".to_string());
+            }
             other if other.starts_with('-') => {
                 return Err(format!("unrecognized flag {other:?}"));
             }
@@ -1294,7 +1351,7 @@ fn run_render_dispatch(args: &[String]) -> u8 {
         }
     };
 
-    let bytes = match fs::read(&parsed.file) {
+    let bytes = match read_input_bytes(&parsed.file) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("xenon render: cannot read {:?}: {e}", parsed.file);
@@ -1631,6 +1688,11 @@ fn parse_thumbnails_args(args: &[String]) -> Result<ThumbnailArgs, String> {
                     .ok_or_else(|| "-o/--out requires a value".to_string())?;
                 out = Some(v.clone());
             }
+            // CLI-REQ-9: same "-" carve-out as `parse_open_args`'s own --
+            // see that function's comment for why the ordering matters.
+            "-" if file.is_none() => {
+                file = Some("-".to_string());
+            }
             other if other.starts_with('-') => {
                 return Err(format!("unrecognized flag {other:?}"));
             }
@@ -1684,7 +1746,7 @@ fn run_thumbnails(args: &[String]) -> ExitCode {
         }
     };
 
-    let bytes = match fs::read(&parsed.file) {
+    let bytes = match read_input_bytes(&parsed.file) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("xenon thumbnails: cannot read {:?}: {e}", parsed.file);
@@ -1823,6 +1885,11 @@ fn parse_serialize_args(args: &[String]) -> Result<SerializeArgs, String> {
                     .ok_or_else(|| "-o/--out requires a value".to_string())?;
                 out = Some(v.clone());
             }
+            // CLI-REQ-9: same "-" carve-out as `parse_open_args`'s own --
+            // see that function's comment for why the ordering matters.
+            "-" if file.is_none() => {
+                file = Some("-".to_string());
+            }
             other if other.starts_with('-') => {
                 return Err(format!("unrecognized flag {other:?}"));
             }
@@ -1875,7 +1942,7 @@ fn run_serialize(args: &[String]) -> ExitCode {
         }
     };
 
-    let bytes = match fs::read(&parsed.file) {
+    let bytes = match read_input_bytes(&parsed.file) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("xenon serialize: cannot read {:?}: {e}", parsed.file);
@@ -2025,6 +2092,14 @@ fn parse_edit_args(args: &[String]) -> Result<EditArgs, String> {
                         .to_string(),
                 );
             }
+            // CLI-REQ-9: same "-" carve-out as `parse_open_args`'s own --
+            // see that function's comment for why the ordering matters.
+            // `FILE` only: `--txn`'s own value is consumed unconditionally
+            // by that flag's own arm above regardless of leading '-', so
+            // this arm can only ever bind the positional `FILE`.
+            "-" if file.is_none() => {
+                file = Some("-".to_string());
+            }
             other if other.starts_with('-') => {
                 return Err(format!("unrecognized flag {other:?}"));
             }
@@ -2086,7 +2161,7 @@ fn run_edit(args: &[String]) -> ExitCode {
         }
     };
 
-    let bytes = match fs::read(&parsed.file) {
+    let bytes = match read_input_bytes(&parsed.file) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("xenon edit: cannot read {:?}: {e}", parsed.file);
