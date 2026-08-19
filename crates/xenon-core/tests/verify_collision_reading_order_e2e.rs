@@ -301,9 +301,15 @@ fn verify_document_reports_the_collision_and_reading_order_findings_of_a_real_de
     let report = verify_document(&pptx).expect("a real, well-formed deck must verify");
 
     assert_eq!(report.document.slide_count, 1);
-    assert!(
-        report.skipped_detectors.is_empty(),
-        "no detector input was unusable: {:?}",
+    // No `checks` filter (bytes-in entry point) and no unusable detector
+    // input -- only the two always-unimplemented classes are named.
+    assert_eq!(
+        report.skipped_detectors,
+        vec![
+            "overflow:not_implemented",
+            "font-substitution:not_implemented"
+        ],
+        "{:?}",
         report.skipped_detectors
     );
     assert!(

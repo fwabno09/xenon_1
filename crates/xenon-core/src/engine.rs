@@ -1025,51 +1025,65 @@ impl Engine {
     /// crate's real detector set over the document this `Engine` already
     /// holds open and return SPEC-06's Report as canonical JSON
     /// ([`xenon_verify::report::Report::to_json_string`]). The work itself
-    /// is [`crate::verify::verify_package`] — the same code
-    /// [`crate::verify::verify_document`] has run since its own round, on
-    /// the same `Package`, in the same presentation order. Nothing is
-    /// re-opened and nothing is mutated (App. L C.6.4: "Never mutates").
+    /// is [`crate::verify::verify_package_cancellable`] (the `checks`-aware
+    /// sibling [`crate::verify::verify_package`] wraps unconditionally, and
+    /// which [`crate::verify::verify_document`] also reaches through that
+    /// wrapper) — the same `Package`, in the same presentation order.
+    /// Nothing is re-opened and nothing is mutated (App. L C.6.4: "Never
+    /// mutates").
     ///
     /// **What this actually checks, stated plainly.** SPEC-06's diagnostic
     /// class registry is nine classes wide (`overflow`, `collision`,
     /// `off-slide`, `contrast`, `reading-order`, `broken-reference`,
     /// `font-substitution`, `unsupported-script`, `unsupported-feature`).
-    /// `verify_package` implements exactly one of them, `off-slide`, and
-    /// all three oracle sections report `not_run` rather than any
-    /// fabricated `ran` result. Exposing `verify` here does not change
-    /// that and does not claim otherwise: this method makes the existing
-    /// subset *reachable*, it does not widen it. Worse — and worth saying
-    /// out loud, because App. L C.6.4's own note demands the distinction
-    /// ("absence-of-finding vs absence-of-looking must be distinguishable
-    /// downstream") — the report's `skipped_detectors[]` today lists only
-    /// per-slide degradations (a part that would not parse or lift), not
-    /// the eight unimplemented classes, so a consumer reading a clean
-    /// report from this method cannot yet tell "eight detectors looked and
-    /// found nothing" from "eight detectors do not exist". That gap is
-    /// SPEC-06's to close in `crate::verify`/`xenon-verify`, not something
-    /// this wiring can honestly paper over from the `Engine` side.
+    /// `crate::verify` implements seven of the nine today; only `overflow`
+    /// and `font-substitution` have no detector at all in this workspace,
+    /// and all three oracle sections still report `not_run` rather than
+    /// any fabricated `ran` result. Both unimplemented classes are named
+    /// in the returned report's own `skipped_detectors[]` (a
+    /// `"<class>:not_implemented"` entry each, *every* call, `checks` or
+    /// not) — App. L C.6.4's own note ("absence-of-finding vs
+    /// absence-of-looking must be distinguishable downstream") is honored
+    /// structurally now rather than left as a known gap; a consumer
+    /// reading a clean report from this method can tell "looked and found
+    /// nothing" from "no detector exists" for every one of the nine
+    /// classes, not just seven of them.
     ///
-    /// **`opts_json` is validated but not honored.** App. L C.6.4's
-    /// `VerifyOptions` are `{raster?, reference?, tolerances_version?,
-    /// checks?}`; none of the four is read here. `raster` cannot be: no
-    /// perceptual oracle exists to switch on, and the report's perceptual
-    /// section is already the unconditional `not_run`/`"raster:false"`
-    /// pair that C.6.4's own partial-report rule prescribes for exactly
-    /// that case — so this engine behaves as `{"raster":false}` whatever a
-    /// caller asks for, which is honest about capability rather than
-    /// silently reporting a comparison it never ran. `checks` cannot be
-    /// either: filtering a one-detector set is meaningless, and C.6.4
-    /// requires a filtered-out detector to be *named* in
-    /// `skipped_detectors[]`, which is the same accounting the paragraph
-    /// above says does not exist yet. Every field is therefore skipped
-    /// under API-REQ-28's "Unknown JSON option fields are ignored" rule —
-    /// but the envelope's *shape* is still checked pre-dispatch (SPEC-07
-    /// Security: "every argument validated pre-dispatch"), so a caller who
-    /// passes something that is not an options object at all learns that
-    /// immediately instead of having it silently swallowed. This is
-    /// deliberately stricter than [`Engine::open`], which ignores its own
-    /// `opts_json` without even a shape check; that asymmetry is `open`'s
-    /// gap, and tightening `open` is not this method's ticket.
+    /// **`opts_json`'s `checks` field is now honored** — meaningless
+    /// against the one-detector set this method used to wrap, meaningful
+    /// against seven. App. L C.6.4's `VerifyOptions` are `{raster?,
+    /// reference?, tolerances_version?, checks?}`. `raster` and
+    /// `reference` still are not honored: no perceptual or
+    /// geometry-vs-reference oracle exists to switch on, so those two
+    /// sections stay the unconditional `not_run` C.6.4's own
+    /// partial-report rule prescribes for exactly that case — honest
+    /// about capability rather than silently reporting a comparison never
+    /// run. `tolerances_version` likewise has no registry to pin against
+    /// yet. `checks`, by contrast, is parsed and validated here
+    /// (`crate::verify`'s own `parse_checks_filter`, called before
+    /// dispatch) and then honored for real:
+    /// [`crate::verify::verify_package_cancellable`] runs only the named
+    /// classes, gating each detector's own call site independently rather
+    /// than discarding findings after the fact. Every class this call
+    /// does not run — because `checks` excluded it, or because no
+    /// detector exists for it — is named in the returned report's
+    /// `skipped_detectors[]`, tagged `"<class>:filtered"` or
+    /// `"<class>:not_implemented"` respectively, so the two absences
+    /// stay distinguishable downstream exactly as C.6.4 requires. An
+    /// unrecognized class name inside `checks` is a caller mistake, not a
+    /// silently-empty filter: this method surfaces `E_INVALID_ARG` naming
+    /// every recognized class, matching App. L C.6.4's own Errors line
+    /// verbatim ("`E_INVALID_ARG` (unknown check names — listed)"). The
+    /// remaining unread fields (`raster`, `reference`,
+    /// `tolerances_version`) still fall under API-REQ-28's "Unknown JSON
+    /// option fields are ignored" rule; the envelope's *shape* is still
+    /// checked pre-dispatch regardless (SPEC-07 Security: "every argument
+    /// validated pre-dispatch"), so a caller who passes something that is
+    /// not an options object at all learns that immediately instead of
+    /// having it silently swallowed. This is deliberately stricter than
+    /// [`Engine::open`], which ignores its own `opts_json` without even a
+    /// shape check; that asymmetry is `open`'s gap, and tightening `open`
+    /// is not this method's ticket.
     ///
     /// `&mut self` matches the Rust surface listing's frozen signature
     /// exactly even though nothing here mutates — App. L C.6.4's
@@ -1087,8 +1101,12 @@ impl Engine {
     ///
     /// # Errors
     /// `E_INVALID_ARG` when `opts_json` is not exactly one well-formed
-    /// JSON object. Every fatal class verify could otherwise hit
-    /// (`E_NOT_OPC`, `E_ENCRYPTED`, `E_MALFORMED_REQUIRED`) was already
+    /// JSON object, or when its `checks` field (if present) is not an
+    /// array of strings, or names an unrecognized class — the message
+    /// lists every recognized [`xenon_verify::diagnostic::DiagnosticClass`]
+    /// wire spelling, matching App. L C.6.4's own Errors line ("unknown
+    /// check names — listed"). Every fatal class verify could otherwise
+    /// hit (`E_NOT_OPC`, `E_ENCRYPTED`, `E_MALFORMED_REQUIRED`) was already
     /// discharged by [`Engine::open`] before this `Engine` existed, and
     /// problems found *in* the document are diagnostics rather than errors
     /// by construction (API-REQ-16, restated by C.6.4: "content problems
@@ -1109,10 +1127,16 @@ impl Engine {
                 format!("malformed verify opts_json: {reason}"),
             )
         })?;
+        let checks = crate::verify::parse_checks_filter(opts_json)
+            .map_err(|reason| XnError::new(XnCode::InvalidArg, "verify", reason))?;
         let xml_limits = XmlLimits::default();
         let token = self.cancel_handle().token();
-        let report =
-            crate::verify::verify_package_cancellable(&self.package, &xml_limits, &token)?;
+        let report = crate::verify::verify_package_cancellable(
+            &self.package,
+            &xml_limits,
+            &token,
+            checks.as_deref(),
+        )?;
         let json = report.to_json_string();
         // Retained for `model_view`'s `"diagnostics"` query kind (see
         // `last_report`'s own doc comment) — computed from `report` after
@@ -3545,9 +3569,9 @@ mod tests {
     /// wrong-hash regression (e.g. hashing something other than the raw
     /// input, or a stale/truncated digest) would actually fail this
     /// assertion rather than surviving behind a non-`"unset"` sanity
-    /// check. See [`Engine::verify`]'s doc comment for the eight
-    /// unimplemented diagnostic classes this clean report does *not*
-    /// speak for.
+    /// check. `skipped_detectors[]` names the two classes
+    /// ([`crate::verify`]'s own `UNIMPLEMENTED_CLASSES`) this clean report
+    /// does *not* speak for -- see [`Engine::verify`]'s doc comment.
     #[test]
     fn engine_verify_reports_the_exact_spec06_report_json_for_a_real_clean_fixture() {
         let fixture_bytes = fs::read(corpus_path("ascii-text.pptx")).expect("read fixture");
@@ -3574,7 +3598,8 @@ mod tests {
                     r#""oracles":{{"semantic":{{"status":"not_run","reason":"not_implemented"}},"#,
                     r#""geometry":{{"status":"not_run","reason":"not_implemented"}},"#,
                     r#""perceptual":{{"status":"not_run","reason":"raster:false"}}}},"#,
-                    r#""skipped_detectors":[],"diagnostics":[],"risk_notes":[]}}"#
+                    r#""skipped_detectors":["overflow:not_implemented","font-substitution:not_implemented"],"#,
+                    r#""diagnostics":[],"risk_notes":[]}}"#
                 ),
                 expected_sha256 = expected_sha256
             )
@@ -3623,16 +3648,21 @@ mod tests {
     }
 
     /// API-REQ-28's "Unknown JSON option fields are ignored": a caller
-    /// spelling out every App. L C.6.4 `VerifyOptions` field must get the
-    /// exact same report as `{}` — this slice honors none of them, and
-    /// says so rather than pretending (see `Engine::verify`'s doc
-    /// comment).
+    /// spelling out every `VerifyOptions` field this slice still does not
+    /// honor (`raster`, `reference`, `tolerances_version` -- see
+    /// `Engine::verify`'s doc comment) must get the exact same report as
+    /// `{}`. `checks` is deliberately **not** in this list any more: it
+    /// is now honored for real, so an `engine_verify_*` test naming it
+    /// here would assert the opposite of the current, correct behavior --
+    /// see `checks_limited_to_collision_reports_only_collision_and_names_
+    /// every_other_class_filtered` (`tests/verify_checks_filter_e2e.rs`)
+    /// for that field's own coverage instead.
     #[test]
     fn engine_verify_ignores_every_not_yet_honored_option_field() {
         let mut engine = open_real_fixture("three-slides.pptx");
         let baseline = engine.verify("{}").expect("baseline verify");
         let with_opts = engine
-            .verify(r#"{"raster":true,"checks":["off-slide"],"tolerances_version":"0.1"}"#)
+            .verify(r#"{"raster":true,"reference":{"blob_names":[]},"tolerances_version":"0.1"}"#)
             .expect("options this slice ignores must not fail the call");
         assert_eq!(baseline, with_opts);
     }

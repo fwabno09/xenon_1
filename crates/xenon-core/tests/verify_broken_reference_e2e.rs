@@ -151,7 +151,15 @@ fn verify_document_finds_a_real_broken_slide_layout_reference_on_the_correct_sli
     // a different relationship entirely) or wake up the off-slide
     // detector.
     assert_eq!(report.document.slide_count, 3);
-    assert!(report.skipped_detectors.is_empty());
+    // No `checks` filter (bytes-in entry point) -- every implemented
+    // class ran, so only the two always-unimplemented classes are named.
+    assert_eq!(
+        report.skipped_detectors,
+        vec![
+            "overflow:not_implemented",
+            "font-substitution:not_implemented"
+        ]
+    );
 
     assert_eq!(
         report.diagnostics.len(),
