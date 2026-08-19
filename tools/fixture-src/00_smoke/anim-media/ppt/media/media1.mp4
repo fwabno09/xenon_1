@@ -1,0 +1,2 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<xenon-fixture-placeholder note="not a real mp4 -- tools/build_smoke_fixtures.ps1's own well-formedness gate validates every fixture-src file as XML regardless of extension, so this part's bytes are XML rather than a real MPEG-4 container; xenon never decodes media bytes anyway (SPEC-17 MEDIA-REQ-1), so this is a faithful stand-in for the byte-preservation path this fixture exercises"/>

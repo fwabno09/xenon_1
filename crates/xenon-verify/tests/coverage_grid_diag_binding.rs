@@ -131,13 +131,19 @@ fn real_grid_with_no_run_data_yields_no_verdicts_not_a_green_tick() {
     );
     assert_eq!(
         result.not_observed.len(),
-        1,
+        2,
         "not_observed: {:?}",
         result.not_observed
     );
     assert!(
         result.not_observed[0].contains("animation-timing-and-transitions")
             && result.not_observed[0].contains("00_smoke/anim-timing"),
+        "not_observed: {:?}",
+        result.not_observed
+    );
+    assert!(
+        result.not_observed[1].contains("animation-timing-and-transitions")
+            && result.not_observed[1].contains("00_smoke/anim-media"),
         "not_observed: {:?}",
         result.not_observed
     );
@@ -160,7 +166,21 @@ fn real_grid_row_is_satisfied_by_an_emission_carrying_a_claimed_class() {
     )];
     let result = check_emitted_diagnostics(&grid, &emissions);
     assert_eq!(result.violations, Vec::<String>::new());
-    assert_eq!(result.not_observed, Vec::<String>::new());
+    // The row's other fixture (00_smoke/anim-media) received no emission in
+    // this test, so it stays an honest unknown rather than counting as
+    // verified by association with its sibling fixture.
+    assert_eq!(
+        result.not_observed.len(),
+        1,
+        "not_observed: {:?}",
+        result.not_observed
+    );
+    assert!(
+        result.not_observed[0].contains("animation-timing-and-transitions")
+            && result.not_observed[0].contains("00_smoke/anim-media"),
+        "not_observed: {:?}",
+        result.not_observed
+    );
     assert_eq!(result.verified.len(), 1, "verified: {:?}", result.verified);
     assert!(result.verified[0].contains("animation-timing-and-transitions"));
 }
@@ -244,11 +264,12 @@ fn real_no_claim_rows_are_unaffected_by_run_data_for_their_fixtures() {
         "a row promising no diagnostic cannot be contradicted by silence"
     );
     assert_eq!(result.verified, Vec::<String>::new());
-    // The one claim-bearing row's own fixture was not among the supplied
-    // emissions, so it stays an honest unknown.
+    // The one claim-bearing row's own two fixtures (00_smoke/anim-timing,
+    // 00_smoke/anim-media) were not among the supplied emissions, so both
+    // stay an honest unknown.
     assert_eq!(
         result.not_observed.len(),
-        1,
+        2,
         "not_observed: {:?}",
         result.not_observed
     );

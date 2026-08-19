@@ -102,4 +102,23 @@ pub enum Diagnostic {
         /// The triggering event (`"onBegin"` or `"onEnd"`), verbatim.
         evt: String,
     },
+    /// AC-REQ-9 edge case ("Media trigger to absent part"): a `p:audio`/
+    /// `p:video` behavior's own target shape names a media-file
+    /// relationship id (`a:videoFile`/`a:audioFile@r:link`/`@r:embed`)
+    /// that does not resolve to a real, present part -- either the id has
+    /// no matching `Relationship` row at all in the owning part's own
+    /// rels, or the row exists but its `Target` is a dangling reference
+    /// (spec text, verbatim: "broken-reference; `media_deps` still lists
+    /// the name" -- see [`crate::media::collect_media_deps`]'s own doc
+    /// comment for exactly which name survives into `media_deps` for each
+    /// of those two broken shapes). The owning `p:audio`/`p:video` node is
+    /// kept regardless (this crate's own standing "never drop a node it
+    /// parsed" posture, same as [`Diagnostic::BrokenTarget`]).
+    BrokenMediaReference {
+        /// The `r:link`/`r:embed` relationship id, verbatim.
+        rid: String,
+        /// The name [`crate::media::collect_media_deps`] still recorded
+        /// into `media_deps` for this broken reference.
+        name: String,
+    },
 }

@@ -34,6 +34,7 @@ use xenon_verify::coverage::{
 };
 
 const ANIM_TIMING_FIXTURE_ID: &str = "00_smoke/anim-timing";
+const ANIM_MEDIA_FIXTURE_ID: &str = "00_smoke/anim-media";
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -86,28 +87,32 @@ fn diagnostic_classes_from_ir_json(ir_json: &str) -> Vec<String> {
         .collect()
 }
 
-/// The deliverable: run the real fixture through the real
-/// `Engine::compile_timeline` pipeline, build a [`FixtureEmission`] from
-/// what it *actually* emitted (parsed out of the real IR JSON, not a
-/// hand-typed literal), and prove `check_emitted_diagnostics` calls the
-/// real `animation-timing-and-transitions` grid row `verified` -- not
-/// `not_observed`, the honest-unknown bucket every claim sits in today
-/// because no real corpus-run producer exists anywhere else in this
-/// workspace (see [`xenon_verify::coverage::OOXML_REQ_4_UNWIRED_PRODUCER`]).
+/// The deliverable: run both of the real grid row's fixtures through the
+/// real `Engine::compile_timeline` pipeline, build a [`FixtureEmission`]
+/// for each from what it *actually* emitted (parsed out of the real IR
+/// JSON, not a hand-typed literal), and prove `check_emitted_diagnostics`
+/// calls the real `animation-timing-and-transitions` grid row fully
+/// `verified` -- not `not_observed`, the honest-unknown bucket every claim
+/// sits in today because no real corpus-run producer exists anywhere else
+/// in this workspace (see
+/// [`xenon_verify::coverage::OOXML_REQ_4_UNWIRED_PRODUCER`]). The row
+/// cites two fixtures (`00_smoke/anim-timing`, `00_smoke/anim-media` --
+/// `tools/coverage-grid.json`'s own `fixtures` array), so `not_observed`
+/// only clears when both, not just one, have a real emission on record.
 #[test]
 fn real_pipeline_run_verifies_the_animation_timing_grid_row() {
-    let bytes = corpus_bytes("anim-timing.pptx");
-    let mut engine = open_fixture(&bytes);
+    let anim_timing_bytes = corpus_bytes("anim-timing.pptx");
+    let mut anim_timing_engine = open_fixture(&anim_timing_bytes);
 
     // Presentation-order slide index 1 is the animated slide (the
     // fixture's p:sldIdLst is deliberately reversed in file order -- see
     // compile_timeline_e2e.rs's own doc comment); this is a genuine
     // pipeline call, not a stub or a pre-baked string.
-    let ir_json = engine
+    let anim_timing_ir_json = anim_timing_engine
         .compile_timeline(1)
         .expect("slide index 1 is in range and compiles");
 
-    let classes = diagnostic_classes_from_ir_json(&ir_json);
+    let anim_timing_classes = diagnostic_classes_from_ir_json(&anim_timing_ir_json);
     // Sanity anchor on the real run, independent of the cross-check below:
     // compile_timeline_e2e.rs pins this fixture's exact two diagnostics
     // byte-for-byte as part of the full IR JSON. If a future xenon-anim
@@ -115,19 +120,41 @@ fn real_pipeline_run_verifies_the_animation_timing_grid_row() {
     // the cross-check assertion further down) is what should catch it
     // first, and with a clearer message about which layer regressed.
     assert_eq!(
-        classes,
+        anim_timing_classes,
         vec![
             "unsupported-feature".to_string(),
             "broken-reference".to_string()
         ],
-        "real IR JSON diagnostics[] for anim-timing.pptx slide 1 changed shape: {ir_json}"
+        "real IR JSON diagnostics[] for anim-timing.pptx slide 1 changed shape: {anim_timing_ir_json}"
     );
+    let anim_timing_class_refs: Vec<&str> =
+        anim_timing_classes.iter().map(String::as_str).collect();
+    let anim_timing_emission =
+        FixtureEmission::new(ANIM_TIMING_FIXTURE_ID, &anim_timing_class_refs);
 
-    let class_refs: Vec<&str> = classes.iter().map(String::as_str).collect();
-    let emission = FixtureEmission::new(ANIM_TIMING_FIXTURE_ID, &class_refs);
+    let anim_media_bytes = corpus_bytes("anim-media.pptx");
+    let mut anim_media_engine = open_fixture(&anim_media_bytes);
+
+    // Presentation-order slide index 0 is the media-triggering slide --
+    // compile_timeline_e2e.rs's own
+    // `compile_timeline_populates_media_deps_for_a_resolvable_and_a_broken_media_reference`
+    // pins this fixture's exact single `broken-reference` diagnostic (the
+    // dangling `p:audio` relationship; the resolvable `p:video` produces
+    // none) as part of the full IR JSON.
+    let anim_media_ir_json = anim_media_engine
+        .compile_timeline(0)
+        .expect("slide index 0 is in range and compiles");
+    let anim_media_classes = diagnostic_classes_from_ir_json(&anim_media_ir_json);
+    assert_eq!(
+        anim_media_classes,
+        vec!["broken-reference".to_string()],
+        "real IR JSON diagnostics[] for anim-media.pptx slide 0 changed shape: {anim_media_ir_json}"
+    );
+    let anim_media_class_refs: Vec<&str> = anim_media_classes.iter().map(String::as_str).collect();
+    let anim_media_emission = FixtureEmission::new(ANIM_MEDIA_FIXTURE_ID, &anim_media_class_refs);
 
     let grid = load_grid();
-    let result = check_emitted_diagnostics(&grid, &[emission]);
+    let result = check_emitted_diagnostics(&grid, &[anim_timing_emission, anim_media_emission]);
 
     assert_eq!(
         result.violations,
@@ -138,23 +165,30 @@ fn real_pipeline_run_verifies_the_animation_timing_grid_row() {
     assert_eq!(
         result.not_observed,
         Vec::<String>::new(),
-        "supplying a real emission for the row's only fixture must clear not_observed entirely: {:?}",
+        "supplying a real emission for both of the row's fixtures must clear not_observed entirely: {:?}",
         result.not_observed
     );
     assert_eq!(
         result.verified.len(),
-        1,
-        "expected exactly one verified row/fixture pair from the real run: {:?}",
+        2,
+        "expected exactly two verified row/fixture pairs from the real run: {:?}",
         result.verified
     );
-    assert!(
-        result.verified[0].contains("animation-timing-and-transitions"),
-        "the verified entry must name the real grid row: {:?}",
-        result.verified
-    );
+    for verified_entry in &result.verified {
+        assert!(
+            verified_entry.contains("animation-timing-and-transitions"),
+            "every verified entry must name the real grid row: {:?}",
+            result.verified
+        );
+    }
     assert!(
         result.verified[0].contains(ANIM_TIMING_FIXTURE_ID),
-        "the verified entry must name the real fixture id: {:?}",
+        "the first verified entry must name the anim-timing fixture id: {:?}",
+        result.verified
+    );
+    assert!(
+        result.verified[1].contains(ANIM_MEDIA_FIXTURE_ID),
+        "the second verified entry must name the anim-media fixture id: {:?}",
         result.verified
     );
 }

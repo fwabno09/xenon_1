@@ -953,7 +953,7 @@ fn c_abi_compile_timeline_returns_the_exact_ir_json_for_a_real_animated_slide() 
             r#"],"diagnostics":["#,
             r#"{{"class":"unsupported-feature","detail":"unmapped timing element p:animClr"}},"#,
             r#"{{"class":"broken-reference","detail":"p:spTgt@spid=99 does not resolve to a shape on this slide"}}"#,
-            r#"]}}"#
+            r#"],"requires_media_runtime":false,"media_deps":[]}}"#
         ),
         shape2 = ANIM_SHAPE2_HEX,
         shape3 = ANIM_SHAPE3_HEX,
@@ -970,7 +970,7 @@ fn c_abi_compile_timeline_returns_the_exact_ir_json_for_a_real_animated_slide() 
     assert_eq!(unsafe { xn_compile_timeline(handle, 0, &mut out0) }, XN_OK);
     assert_eq!(
         read_buf(&out0),
-        r#"{"ir_version":"0.1","slide":0,"span_end_ms":null,"nodes":[],"diagnostics":[]}"#
+        r#"{"ir_version":"0.1","slide":0,"span_end_ms":null,"nodes":[],"diagnostics":[],"requires_media_runtime":false,"media_deps":[]}"#
     );
     unsafe { xn_free_buf(out0) };
 
