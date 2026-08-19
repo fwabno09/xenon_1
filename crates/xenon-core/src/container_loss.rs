@@ -42,12 +42,12 @@
 //! explained; else unexplained").
 //!
 //! IO-A4 step 5 (content-type map / relationship edge-set comparison as
-//! their own semantic graphs) is out of scope here for the same reason
-//! `xenon_opc::package_loss`'s own module doc comment already states: no
-//! `ContentTypeMap`/`RelEdge` model exists in `xenon-opc` yet.
-//! `[Content_Types].xml` and every `*.rels` part are still covered, but
-//! only as ordinary ZIP members subject to the same byte-comparison every
-//! other part gets.
+//! their own semantic graphs) is handled by `xenon_opc::package_loss`
+//! itself now (`xenon_opc::content_rel_model`'s row-level diff — see that
+//! crate's own module doc comments for the model and the fallback rule);
+//! [`describe_finding`] below just needs its own match arm for each of the
+//! nine additional [`PackageLossFinding`] variants that diff can report, on
+//! top of the four whole-part ones this module already described.
 
 use xenon_opc::changeset::ChangeSet;
 use xenon_opc::container::{read_inventory, OpcLimits};
@@ -77,6 +77,83 @@ fn describe_finding(finding: &PackageLossFinding) -> String {
         } => format!(
             "part content changed: {part} (first byte differs at offset \
              {first_diff_offset}, {input_len} -> {output_len} bytes)"
+        ),
+        // IO-A4 step 5: [Content_Types].xml's own Default/Override row
+        // deltas, and one .rels part's own Relationship row deltas — see
+        // `xenon_opc::package_loss`'s own module doc comment for why these
+        // nine variants exist alongside the four whole-part ones above.
+        PackageLossFinding::ContentTypeDefaultAdded {
+            extension,
+            content_type,
+        } => format!("content-type default added: .{extension} -> {content_type}"),
+        PackageLossFinding::ContentTypeDefaultRemoved {
+            extension,
+            content_type,
+        } => format!("content-type default removed: .{extension} -> {content_type}"),
+        PackageLossFinding::ContentTypeDefaultRenamed {
+            from_extension,
+            to_extension,
+            content_type,
+        } => format!(
+            "content-type default renamed: .{from_extension} -> .{to_extension} \
+             ({content_type})"
+        ),
+        PackageLossFinding::ContentTypeOverrideAdded {
+            part_name,
+            content_type,
+        } => format!("content-type override added: {part_name} -> {content_type}"),
+        PackageLossFinding::ContentTypeOverrideRemoved {
+            part_name,
+            content_type,
+        } => format!("content-type override removed: {part_name} -> {content_type}"),
+        PackageLossFinding::ContentTypeOverrideRenamed {
+            from_part_name,
+            to_part_name,
+            content_type,
+        } => format!(
+            "content-type override renamed: {from_part_name} -> {to_part_name} \
+             ({content_type})"
+        ),
+        PackageLossFinding::RelEdgeAdded {
+            rels_part,
+            id,
+            type_uri,
+            target,
+            target_mode,
+        } => format!(
+            "relationship edge added in {rels_part}: {id} ({type_uri} -> {target}{})",
+            target_mode
+                .as_deref()
+                .map(|m| format!(", TargetMode={m}"))
+                .unwrap_or_default()
+        ),
+        PackageLossFinding::RelEdgeRemoved {
+            rels_part,
+            id,
+            type_uri,
+            target,
+            target_mode,
+        } => format!(
+            "relationship edge removed from {rels_part}: {id} ({type_uri} -> {target}{})",
+            target_mode
+                .as_deref()
+                .map(|m| format!(", TargetMode={m}"))
+                .unwrap_or_default()
+        ),
+        PackageLossFinding::RelEdgeRenamed {
+            rels_part,
+            from_id,
+            to_id,
+            type_uri,
+            target,
+            target_mode,
+        } => format!(
+            "relationship edge id renamed in {rels_part}: {from_id} -> {to_id} \
+             ({type_uri} -> {target}{})",
+            target_mode
+                .as_deref()
+                .map(|m| format!(", TargetMode={m}"))
+                .unwrap_or_default()
         ),
     }
 }

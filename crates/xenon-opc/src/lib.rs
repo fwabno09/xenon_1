@@ -24,14 +24,22 @@
 //! `EditOpKind`-specific mechanism `crates/xenon-model/src/loss.rs`
 //! already uses for today's three frozen ops (see that module's own doc
 //! comment for the relationship). `package_loss` consumes a `ChangeSet`
-//! to run IO-A4 steps 1-4 at the container/byte layer over two whole OPC
+//! to run IO-A4 steps 1-5 at the container/byte layer over two whole OPC
 //! packages — again a distinct, complementary piece from
 //! `xenon_model::loss::detect_losses`'s XML-structural one, not a
 //! replacement for it.
+//!
+//! `content_rel_model` is step 5's own self-contained model: a narrow,
+//! `xenon-opc`-only `[Content_Types].xml`/`*.rels` row reader plus the
+//! added/removed/renamed diff over those rows, standing in for SPEC-03's
+//! `ContentTypeMap`/`RelEdge` types (which live one layer up, out of
+//! `xenon-opc`'s reach under ARCH-REQ-1 — see that module's own doc
+//! comment for why).
 #![forbid(unsafe_code)]
 
 pub mod changeset;
 pub mod container;
+pub mod content_rel_model;
 pub mod fingerprint;
 pub mod package_loss;
 pub mod writer;

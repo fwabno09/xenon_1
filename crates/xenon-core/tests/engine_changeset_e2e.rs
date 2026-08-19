@@ -159,9 +159,14 @@ fn one_mutations_log_does_not_explain_a_different_mutations_bytes() {
         msg.contains("/ppt/presentation.xml"),
         "the rewritten presentation part must be reported unexplained: {msg}"
     );
+    // IO-A4 step 5's semantic row diff (`xenon_opc::content_rel_model`)
+    // now explains this delta as its own precise
+    // `ContentTypeOverrideAdded` finding rather than folding it into a raw
+    // `[Content_Types].xml` byte-content finding — so the message names
+    // the added Override row itself, not the literal part name.
     assert!(
-        msg.contains("/[Content_Types].xml"),
-        "the rewritten content-types part must be reported unexplained: {msg}"
+        msg.contains("content-type override added: /ppt/slides/slide2.xml"),
+        "the new slide's content-type override must be reported unexplained: {msg}"
     );
 
     // And the reverse direction, which is not symmetric: `add_slide`'s log

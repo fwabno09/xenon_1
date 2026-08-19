@@ -422,6 +422,35 @@ impl ChangeSet {
             matches!(s, StructureChange::PartRenamed { from: f, to: t } if f == from && t == to)
         })
     }
+
+    /// IO-A4 step 5's coverage lookup, relationship-edge-added half: is
+    /// there a `RelAdded` record naming this exact `(part, rel_id)` pair?
+    /// `part` is the `.rels` part's own name (see
+    /// [`ChangeSet::record_rel_added`]'s own doc comment for that
+    /// convention), not a resolved owning part.
+    pub fn covers_rel_added(&self, part: &str, rel_id: &str) -> bool {
+        self.structure.iter().any(|s| {
+            matches!(s, StructureChange::RelAdded { part: p, rel_id: r } if p == part && r == rel_id)
+        })
+    }
+
+    /// IO-A4 step 5's coverage lookup, relationship-edge-removed half:
+    /// the `RelRemoved` counterpart to [`ChangeSet::covers_rel_added`].
+    pub fn covers_rel_removed(&self, part: &str, rel_id: &str) -> bool {
+        self.structure.iter().any(|s| {
+            matches!(s, StructureChange::RelRemoved { part: p, rel_id: r } if p == part && r == rel_id)
+        })
+    }
+
+    /// IO-A4 step 5's coverage lookup, content-type-map half: is there a
+    /// `ContentTypeChanged` record naming this `key` (a `Default` row's
+    /// `extension`, or an `Override` row's `part_name` — whichever
+    /// [`crate::package_loss`]'s own content-type finding is about)?
+    pub fn covers_content_type_changed(&self, key: &str) -> bool {
+        self.structure
+            .iter()
+            .any(|s| matches!(s, StructureChange::ContentTypeChanged { key: k } if k == key))
+    }
 }
 
 #[cfg(test)]

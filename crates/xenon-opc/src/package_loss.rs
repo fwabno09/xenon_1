@@ -17,24 +17,31 @@
 //! replacement for it, and the two are not wired together — see
 //! `changeset.rs`'s own module doc for the full scope statement.
 //!
-//! **What this slice does NOT do (steps 5-6 read literally, honestly
-//! scoped out):** step 5 (content-type map and relationship edge-set
-//! comparison as their own semantic graphs) needs a `ContentTypeMap`/
-//! `RelEdge` model that does not exist anywhere in `xenon-opc` today (see
-//! `crate` root docs); `[Content_Types].xml` and every `*.rels` file are
-//! still covered here, but only as ordinary ZIP members subject to the
-//! same byte-comparison this module gives every other part (SPEC-03's own
-//! "even `[Content_Types].xml` obeys the dirty-part rule — it is a part,
-//! not metadata" backs treating it this way, though a real edge-set diff
-//! is strictly more precise and remains future work). Step 6's
-//! `E_SERIALIZE` API-level wiring (no bytes emitted, engine state
-//! unchanged) is SPEC-07/engine-choke-point work, not this container
-//! module's.
+//! **Step 5 — "Compare content-type map and relationship edge sets; deltas
+//! classified likewise" (SPEC-03 §"Algorithm IO-A4").** For any common
+//! `[Content_Types].xml`/`*.rels` part whose bytes differ, both sides are
+//! parsed with [`crate::content_rel_model`] (a second, `xenon-opc`-only
+//! model — see that module's own doc comment for why this crate cannot
+//! reuse `xenon_model::content_types::ContentTypeMap`/`xenon_model::rels`
+//! under ARCH-REQ-1) and the row sets diffed added/removed/renamed, the
+//! same three-way shape steps 2-3 already give whole parts. When either
+//! side fails to parse, or the row diff comes back empty despite the bytes
+//! differing (a delta this narrower model cannot explain), the plain
+//! [`PackageLossFinding::PartContentChanged`] byte-level finding is
+//! reported instead — falling back to the old behavior rather than ever
+//! silently reporting nothing (see `semantic_content_type_diff`/
+//! `semantic_rel_diff`'s own doc comments). Every *other* part kind keeps
+//! the byte-comparison this module always gave it.
+//!
+//! **What this slice does NOT do:** step 6's `E_SERIALIZE` API-level
+//! wiring (no bytes emitted, engine state unchanged) is SPEC-07/
+//! engine-choke-point work, not this container module's.
 
 use crate::changeset::ChangeSet;
 use crate::container::{
     read_inventory, read_member_bytes, ContainerError, MemberEntry, OpcLimits, PartInventory,
 };
+use crate::content_rel_model;
 
 /// One classified delta between an input and output package (IO-A4 steps
 /// 2-3). `PartRenamed` is reported *in addition to* the underlying
@@ -56,12 +63,80 @@ pub enum PackageLossFinding {
     /// "For common parts: byte-compare content; on difference, record
     /// (part, first-diff offset, lengths)" (IO-A4 step 3). Lengths are the
     /// *decompressed* content lengths (`Part.bytes`'s own definition:
-    /// "original decompressed content").
+    /// "original decompressed content"). Also the step-5 fallback: emitted
+    /// for a `[Content_Types].xml`/`*.rels` byte delta the semantic row
+    /// diff below could not explain (see module docs).
     PartContentChanged {
         part: String,
         first_diff_offset: usize,
         input_len: u64,
         output_len: u64,
+    },
+    // ------------------------------------------------------------------
+    // IO-A4 step 5: "Compare content-type map ... deltas classified
+    // likewise" — the same added/removed/renamed shape as the whole-part
+    // findings above, one level down, over `[Content_Types].xml`'s own
+    // `Default`/`Override` rows. A renamed row is reported IN ADDITION TO
+    // the raw removed/added pair it was derived from, mirroring
+    // `PartRenamed`'s own "both raw classifications retained" rule.
+    // ------------------------------------------------------------------
+    ContentTypeDefaultAdded {
+        extension: String,
+        content_type: String,
+    },
+    ContentTypeDefaultRemoved {
+        extension: String,
+        content_type: String,
+    },
+    ContentTypeDefaultRenamed {
+        from_extension: String,
+        to_extension: String,
+        content_type: String,
+    },
+    ContentTypeOverrideAdded {
+        part_name: String,
+        content_type: String,
+    },
+    ContentTypeOverrideRemoved {
+        part_name: String,
+        content_type: String,
+    },
+    ContentTypeOverrideRenamed {
+        from_part_name: String,
+        to_part_name: String,
+        content_type: String,
+    },
+    // ------------------------------------------------------------------
+    // IO-A4 step 5, the relationship-edge-set half: one `*.rels` part's
+    // own `Relationship` rows, same added/removed/renamed shape.
+    // `rels_part` is the `.rels` part's own name (e.g.
+    // "/ppt/_rels/presentation.xml.rels"), the same convention
+    // `ChangeSet::record_rel_added`'s own `part` parameter already uses —
+    // not a resolved "owning part" name (SPEC-03's `RelEdge.source`),
+    // which this container-layer detector has no graph-resolution logic
+    // to compute (that is xenon-model's IO-A1, a distinct algorithm).
+    // ------------------------------------------------------------------
+    RelEdgeAdded {
+        rels_part: String,
+        id: String,
+        type_uri: String,
+        target: String,
+        target_mode: Option<String>,
+    },
+    RelEdgeRemoved {
+        rels_part: String,
+        id: String,
+        type_uri: String,
+        target: String,
+        target_mode: Option<String>,
+    },
+    RelEdgeRenamed {
+        rels_part: String,
+        from_id: String,
+        to_id: String,
+        type_uri: String,
+        target: String,
+        target_mode: Option<String>,
     },
 }
 
@@ -141,6 +216,136 @@ fn first_difference(a: &[u8], b: &[u8]) -> usize {
     (0..min_len).find(|&i| a[i] != b[i]).unwrap_or(min_len)
 }
 
+/// `[Content_Types].xml`'s own OPC part-name lookup form (leading `/`,
+/// verbatim byte-exact bracket-name — `MemberEntry::part_name`'s own
+/// format), the step-5 dispatch key in the loop below.
+const CONTENT_TYPES_PART: &str = "/[Content_Types].xml";
+
+/// Is `part` a relationships part (package-level `/_rels/.rels` or any
+/// per-part `.../_rels/whatever.rels`)? OPC names every rels part with
+/// this suffix; no other part kind ever carries it.
+fn is_rels_part(part: &str) -> bool {
+    part.ends_with(".rels")
+}
+
+/// IO-A4 step 5, `[Content_Types].xml` arm: parse both sides with
+/// [`content_rel_model`] and diff the `Default`/`Override` row sets.
+/// `None` — meaning "fall back to the plain byte finding" — when either
+/// side fails to parse (see `content_rel_model::parse_content_types`'s own
+/// doc comment for exactly when that is), or when the row-level diff
+/// comes back completely empty despite the caller already having
+/// established the bytes differ: a delta this narrower model cannot
+/// explain (attribute reordering, whitespace, a duplicate-row edge this
+/// module's multiset diff genuinely resolves to "no net change" yet the
+/// bytes still moved, anything unanticipated) must never silently vanish
+/// instead of being reported at all.
+fn semantic_content_type_diff(input: &[u8], output: &[u8]) -> Option<Vec<PackageLossFinding>> {
+    let in_rows = content_rel_model::parse_content_types(input)?;
+    let out_rows = content_rel_model::parse_content_types(output)?;
+
+    let defaults = content_rel_model::diff_defaults(&in_rows.defaults, &out_rows.defaults);
+    let overrides = content_rel_model::diff_overrides(&in_rows.overrides, &out_rows.overrides);
+
+    let mut findings = Vec::new();
+    findings.extend(defaults.removed.into_iter().map(|r| {
+        PackageLossFinding::ContentTypeDefaultRemoved {
+            extension: r.extension,
+            content_type: r.content_type,
+        }
+    }));
+    findings.extend(defaults.added.into_iter().map(|a| {
+        PackageLossFinding::ContentTypeDefaultAdded {
+            extension: a.extension,
+            content_type: a.content_type,
+        }
+    }));
+    findings.extend(defaults.renamed.into_iter().map(|(from, to)| {
+        PackageLossFinding::ContentTypeDefaultRenamed {
+            from_extension: from.extension,
+            to_extension: to.extension,
+            content_type: to.content_type,
+        }
+    }));
+    findings.extend(overrides.removed.into_iter().map(|r| {
+        PackageLossFinding::ContentTypeOverrideRemoved {
+            part_name: r.part_name,
+            content_type: r.content_type,
+        }
+    }));
+    findings.extend(overrides.added.into_iter().map(|a| {
+        PackageLossFinding::ContentTypeOverrideAdded {
+            part_name: a.part_name,
+            content_type: a.content_type,
+        }
+    }));
+    findings.extend(overrides.renamed.into_iter().map(|(from, to)| {
+        PackageLossFinding::ContentTypeOverrideRenamed {
+            from_part_name: from.part_name,
+            to_part_name: to.part_name,
+            content_type: to.content_type,
+        }
+    }));
+
+    if findings.is_empty() {
+        None
+    } else {
+        Some(findings)
+    }
+}
+
+/// IO-A4 step 5, relationship-edge arm: same shape as
+/// `semantic_content_type_diff`, one `.rels` part's own `Relationship`
+/// rows. Same `None` = "explains nothing, fall back" rule.
+fn semantic_rel_diff(
+    rels_part: &str,
+    input: &[u8],
+    output: &[u8],
+) -> Option<Vec<PackageLossFinding>> {
+    let in_rows = content_rel_model::parse_relationships(input)?;
+    let out_rows = content_rel_model::parse_relationships(output)?;
+    let diff = content_rel_model::diff_relationships(&in_rows, &out_rows);
+
+    let mut findings = Vec::new();
+    findings.extend(
+        diff.removed
+            .into_iter()
+            .map(|r| PackageLossFinding::RelEdgeRemoved {
+                rels_part: rels_part.to_string(),
+                id: r.id,
+                type_uri: r.type_uri,
+                target: r.target,
+                target_mode: r.target_mode,
+            }),
+    );
+    findings.extend(
+        diff.added
+            .into_iter()
+            .map(|a| PackageLossFinding::RelEdgeAdded {
+                rels_part: rels_part.to_string(),
+                id: a.id,
+                type_uri: a.type_uri,
+                target: a.target,
+                target_mode: a.target_mode,
+            }),
+    );
+    findings.extend(diff.renamed.into_iter().map(|(from, to)| {
+        PackageLossFinding::RelEdgeRenamed {
+            rels_part: rels_part.to_string(),
+            from_id: from.id,
+            to_id: to.id,
+            type_uri: to.type_uri,
+            target: to.target,
+            target_mode: to.target_mode,
+        }
+    }));
+
+    if findings.is_empty() {
+        None
+    } else {
+        Some(findings)
+    }
+}
+
 /// IO-A4, steps 1-4, at the container/byte layer: does `output_bytes`
 /// (freshly re-parsed here, step 1) explain every delta against
 /// `input_bytes`/`input_inventory` through `changeset`'s touch and
@@ -189,12 +394,26 @@ pub fn detect_package_losses(
                 let in_bytes = read(input_bytes, name, in_entry)?;
                 let out_bytes = read(output_bytes, name, out_entry)?;
                 if in_bytes.bytes != out_bytes.bytes {
-                    content_changes.push(PackageLossFinding::PartContentChanged {
-                        part: name.clone(),
-                        first_diff_offset: first_difference(&in_bytes.bytes, &out_bytes.bytes),
-                        input_len: in_bytes.bytes.len() as u64,
-                        output_len: out_bytes.bytes.len() as u64,
-                    });
+                    // Step 5: try the semantic row diff for the two part
+                    // kinds it covers; anything else (or a semantic diff
+                    // that could not explain the delta) keeps the plain
+                    // byte-level finding every other part gets.
+                    let semantic = if name == CONTENT_TYPES_PART {
+                        semantic_content_type_diff(&in_bytes.bytes, &out_bytes.bytes)
+                    } else if is_rels_part(name) {
+                        semantic_rel_diff(name, &in_bytes.bytes, &out_bytes.bytes)
+                    } else {
+                        None
+                    };
+                    match semantic {
+                        Some(mut findings) => content_changes.append(&mut findings),
+                        None => content_changes.push(PackageLossFinding::PartContentChanged {
+                            part: name.clone(),
+                            first_diff_offset: first_difference(&in_bytes.bytes, &out_bytes.bytes),
+                            input_len: in_bytes.bytes.len() as u64,
+                            output_len: out_bytes.bytes.len() as u64,
+                        }),
+                    }
                 }
             }
         }
@@ -268,6 +487,52 @@ fn is_covered(changeset: &ChangeSet, finding: &PackageLossFinding) -> bool {
         }
         PackageLossFinding::PartContentChanged { part, .. } => {
             changeset.covers_part_content_change(part)
+        }
+        // Step 5's own coverage lookup, keyed the same way
+        // `ChangeSet::record_content_type_changed`/`record_rel_added`/
+        // `record_rel_removed` already are (see those methods' own doc
+        // comments and call sites) — a rename needs BOTH endpoints
+        // declared, mirroring `PartRenamed`'s
+        // `covers_part_removed(from) && covers_part_added(to)` fallback
+        // arm one level up.
+        PackageLossFinding::ContentTypeDefaultAdded { extension, .. }
+        | PackageLossFinding::ContentTypeDefaultRemoved { extension, .. } => {
+            changeset.covers_content_type_changed(extension)
+        }
+        PackageLossFinding::ContentTypeDefaultRenamed {
+            from_extension,
+            to_extension,
+            ..
+        } => {
+            changeset.covers_content_type_changed(from_extension)
+                && changeset.covers_content_type_changed(to_extension)
+        }
+        PackageLossFinding::ContentTypeOverrideAdded { part_name, .. }
+        | PackageLossFinding::ContentTypeOverrideRemoved { part_name, .. } => {
+            changeset.covers_content_type_changed(part_name)
+        }
+        PackageLossFinding::ContentTypeOverrideRenamed {
+            from_part_name,
+            to_part_name,
+            ..
+        } => {
+            changeset.covers_content_type_changed(from_part_name)
+                && changeset.covers_content_type_changed(to_part_name)
+        }
+        PackageLossFinding::RelEdgeAdded { rels_part, id, .. } => {
+            changeset.covers_rel_added(rels_part, id)
+        }
+        PackageLossFinding::RelEdgeRemoved { rels_part, id, .. } => {
+            changeset.covers_rel_removed(rels_part, id)
+        }
+        PackageLossFinding::RelEdgeRenamed {
+            rels_part,
+            from_id,
+            to_id,
+            ..
+        } => {
+            changeset.covers_rel_removed(rels_part, from_id)
+                && changeset.covers_rel_added(rels_part, to_id)
         }
     }
 }
