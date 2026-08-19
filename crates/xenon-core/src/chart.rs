@@ -36,7 +36,16 @@
 //! chases `c:externalData`/`r:id` to a linked or embedded workbook —
 //! every real fixture's own cache is complete for all five target chart
 //! families, and the task this module exists for explicitly scopes to
-//! cached data only.
+//! cached data only. ECMA's own `CT_NumDataSource`/`CT_AxDataSource` are
+//! each a choice between a formula reference plus its cache
+//! (`c:numRef/c:numCache`, `c:strRef/c:strCache` — every one of this
+//! task's own five single-chart driving fixtures) and a bare inline
+//! literal with no formula at all (`c:numLit`, `c:strLit` — confirmed
+//! against `Test_Examples/pptx/oxpt_CU018-Chart-Cached-Data-41.pptx`'s
+//! own real chart1.xml, whose every series authors the literal form);
+//! this module reads both, since `c:numLit`/`c:strLit` share the
+//! identical `c:ptCount`/`c:pt[@idx]/c:v` inner shape their `*Cache`
+//! counterparts already have.
 //!
 //! 1. chart kind: `c:barChart` (`c:barDir` `bar`/`col`), `c:lineChart`,
 //!    `c:pieChart`, `c:scatterChart`, `c:radarChart` — the first
@@ -464,15 +473,27 @@ fn parse_ser_common(tree: &RawTree, ser: usize) -> (Option<String>, Option<FillC
     (name, color)
 }
 
-/// `ser`'s `child_name` (`c:val` or `c:yVal`) -> `c:numRef/c:numCache` ->
-/// [`num_cache_dense`]'s own dense values, each blank/missing point
-/// defaulted `0` (this function's own contract, unlike
-/// [`num_cache_dense`]'s sparse `Option` — see [`RawChartSeries::values`]'s
-/// own doc comment for why).
+/// `ser`'s `child_name` (`c:val` or `c:yVal`) -> dense values, each
+/// blank/missing point defaulted `0` (this function's own contract,
+/// unlike [`num_cache_dense`]'s sparse `Option` — see
+/// [`RawChartSeries::values`]'s own doc comment for why). ECMA's
+/// `CT_NumDataSource` is a choice: `c:numRef/c:numCache` (a formula
+/// reference plus its own cached snapshot — every one of this task's own
+/// five single-chart driving fixtures) *or* `c:numLit` directly (an
+/// inline literal with no formula at all — confirmed against
+/// `oxpt_CU018-Chart-Cached-Data-41.pptx`'s own real chart1.xml, whose
+/// every series authors `c:val/c:numLit`, not `c:numRef`). Both share the
+/// identical `c:ptCount`/`c:pt[@idx]/c:v` inner shape
+/// [`num_cache_dense`] already reads, so this just widens which element
+/// it is handed.
 fn value_child_dense(tree: &RawTree, ser: usize, child_name: &[u8]) -> Vec<i64> {
-    direct_child_by_local(tree, ser, child_name)
-        .and_then(|v| direct_child_by_local(tree, v, b"numRef"))
+    let Some(v) = direct_child_by_local(tree, ser, child_name) else {
+        return Vec::new();
+    };
+    let cache = direct_child_by_local(tree, v, b"numRef")
         .and_then(|nr| direct_child_by_local(tree, nr, b"numCache"))
+        .or_else(|| direct_child_by_local(tree, v, b"numLit"));
+    cache
         .map(|cache| {
             num_cache_dense(tree, cache)
                 .into_iter()
@@ -482,33 +503,42 @@ fn value_child_dense(tree: &RawTree, ser: usize, child_name: &[u8]) -> Vec<i64> 
         .unwrap_or_default()
 }
 
-/// `c:xVal` -> a real numeric series, only when every cached point is
-/// present and parseable (see [`RawChartSeries::x_values`]'s own doc
-/// comment for the all-or-nothing rule and its real-fixture rationale).
+/// `c:xVal` -> a real numeric series, only when every point is present
+/// and parseable (see [`RawChartSeries::x_values`]'s own doc comment for
+/// the all-or-nothing rule and its real-fixture rationale). Same
+/// `c:numRef/c:numCache` **or** `c:numLit` choice as [`value_child_dense`].
 fn x_values_of(tree: &RawTree, ser: usize) -> Option<Vec<i64>> {
-    let cache = direct_child_by_local(tree, ser, b"xVal")
-        .and_then(|xv| direct_child_by_local(tree, xv, b"numRef"))
-        .and_then(|nr| direct_child_by_local(tree, nr, b"numCache"))?;
+    let xv = direct_child_by_local(tree, ser, b"xVal")?;
+    let cache = direct_child_by_local(tree, xv, b"numRef")
+        .and_then(|nr| direct_child_by_local(tree, nr, b"numCache"))
+        .or_else(|| direct_child_by_local(tree, xv, b"numLit"))?;
     num_cache_dense(tree, cache).into_iter().collect()
 }
 
-/// `c:cat` -> dense category labels: a `c:strRef/c:strCache` used
-/// verbatim, or a `c:numRef/c:numCache` reformatted per
-/// [`format_value_micros`] (numeric categories — module doc comment item
-/// 3's own disclosed "reasonable, not exact" formatting). Empty for any
-/// other/absent `c:cat` shape (e.g. `c:multiLvlStrRef`, unsupported).
+/// `c:cat` -> dense category labels: a `c:strRef/c:strCache` or direct
+/// `c:strLit` used verbatim, or a `c:numRef/c:numCache`/`c:numLit`
+/// reformatted per [`format_value_micros`] (numeric categories — module
+/// doc comment item 3's own disclosed "reasonable, not exact"
+/// formatting). `c:strLit`/`c:numLit` are ECMA's own inline-literal
+/// alternative to the formula-reference-plus-cache shape (same
+/// `oxpt_CU018-Chart-Cached-Data-41.pptx` real-fixture evidence
+/// [`value_child_dense`]'s own doc comment cites — that file's every
+/// `c:cat` is a `c:strLit`, not `c:strRef`). Empty for any other/absent
+/// `c:cat` shape (e.g. `c:multiLvlStrRef`, unsupported).
 fn categories_of(tree: &RawTree, ser: usize) -> Vec<String> {
     let Some(cat) = direct_child_by_local(tree, ser, b"cat") else {
         return Vec::new();
     };
-    if let Some(cache) = direct_child_by_local(tree, cat, b"strRef")
+    let str_cache = direct_child_by_local(tree, cat, b"strRef")
         .and_then(|sr| direct_child_by_local(tree, sr, b"strCache"))
-    {
+        .or_else(|| direct_child_by_local(tree, cat, b"strLit"));
+    if let Some(cache) = str_cache {
         return str_cache_dense(tree, cache);
     }
-    if let Some(cache) = direct_child_by_local(tree, cat, b"numRef")
+    let num_cache = direct_child_by_local(tree, cat, b"numRef")
         .and_then(|nr| direct_child_by_local(tree, nr, b"numCache"))
-    {
+        .or_else(|| direct_child_by_local(tree, cat, b"numLit"));
+    if let Some(cache) = num_cache {
         return num_cache_dense(tree, cache)
             .into_iter()
             .map(|v| v.map(format_value_micros).unwrap_or_default())
@@ -962,6 +992,46 @@ mod tests {
         let chart = parse_chart_space(&tree).expect("parses");
         assert_eq!(chart.categories, vec!["A", "", "C"]);
         assert_eq!(chart.series[0].values, vec![1_000_000, 0, 3_000_000]);
+    }
+
+    /// Byte-for-byte the shape of `oxpt_CU018-Chart-Cached-Data-41.pptx`'s
+    /// own real `c:ser` (trimmed to one series): `c:tx/c:v` (direct,
+    /// already covered elsewhere), `c:cat/c:strLit`, `c:val/c:numLit` --
+    /// the inline-literal `CT_AxDataSource`/`CT_NumDataSource` choice,
+    /// with no `c:strRef`/`c:numRef`/`c:f` formula anywhere in the file.
+    /// Confirmed real bug this test locks in: before `value_child_dense`/
+    /// `categories_of` read `c:numLit`/`c:strLit`, this fixture's own
+    /// bars/gridlines/categories silently resolved to nothing (only the
+    /// legend, built from `c:tx/c:v`, painted) -- found by rendering the
+    /// real fixture and looking, not by a prior test (none of the other
+    /// nine driving fixtures use the literal form).
+    #[test]
+    fn parse_chart_space_reads_inline_literal_cat_and_val() {
+        let xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:tx><c:v>Car</c:v></c:tx><c:spPr><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></c:spPr><c:cat><c:strLit><c:ptCount val="4"/><c:pt idx="0"><c:v>Q1</c:v></c:pt><c:pt idx="1"><c:v>Q2</c:v></c:pt><c:pt idx="2"><c:v>Q3</c:v></c:pt><c:pt idx="3"><c:v>Q4</c:v></c:pt></c:strLit></c:cat><c:val><c:numLit><c:formatCode>General</c:formatCode><c:ptCount val="4"/><c:pt idx="0"><c:v>320</c:v></c:pt><c:pt idx="1"><c:v>310</c:v></c:pt><c:pt idx="2"><c:v>320</c:v></c:pt><c:pt idx="3"><c:v>330</c:v></c:pt></c:numLit></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>"#;
+        let tree = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
+        let chart = parse_chart_space(&tree).expect("real fixture shape must parse");
+        assert_eq!(chart.categories, vec!["Q1", "Q2", "Q3", "Q4"]);
+        assert_eq!(chart.series[0].name.as_deref(), Some("Car"));
+        assert_eq!(
+            chart.series[0].values,
+            vec![320_000_000, 310_000_000, 320_000_000, 330_000_000]
+        );
+        assert_eq!(
+            chart.series[0].color,
+            Some(FillColorRef::Scheme("accent1".to_string()))
+        );
+    }
+
+    /// The identical `c:numLit` literal form, this time on a scatter
+    /// series' own `c:xVal` (mirroring [`x_values_of`]'s own `c:numRef`
+    /// coverage in `parse_chart_space_reads_scatter_with_numeric_x_as_some`).
+    #[test]
+    fn parse_chart_space_reads_scatter_xval_as_inline_literal() {
+        let xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:plotArea><c:scatterChart><c:ser><c:idx val="0"/><c:order val="0"/><c:xVal><c:numLit><c:ptCount val="2"/><c:pt idx="0"><c:v>1.5</c:v></c:pt><c:pt idx="1"><c:v>2.5</c:v></c:pt></c:numLit></c:xVal><c:yVal><c:numLit><c:ptCount val="2"/><c:pt idx="0"><c:v>10</c:v></c:pt><c:pt idx="1"><c:v>20</c:v></c:pt></c:numLit></c:yVal></c:ser></c:scatterChart></c:plotArea></c:chart></c:chartSpace>"#;
+        let tree = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
+        let chart = parse_chart_space(&tree).expect("parses");
+        assert_eq!(chart.series[0].x_values, Some(vec![1_500_000, 2_500_000]));
+        assert_eq!(chart.series[0].values, vec![10_000_000, 20_000_000]);
     }
 
     #[test]
