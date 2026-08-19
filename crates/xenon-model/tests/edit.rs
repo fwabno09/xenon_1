@@ -44,6 +44,12 @@ use xenon_model::edit::set_run_hyperlink_and_reserialize;
 use xenon_model::rels::RelMode;
 use xenon_model::tree::HlinkClick;
 use xenon_opc::container::{read_inventory, read_member_raw_bytes};
+// Same posture as the bullet/hyperlink clusters above: this cluster's own
+// new import, own line -- the p:graphicFrame duplicate-target tests' own
+// [`DeltaKind`] need (the `GraphicFrame` variant itself is reached
+// through `ShapeNode::GraphicFrame(..)` pattern matching, never the bare
+// type name, so no separate `tree::GraphicFrame` import is needed here).
+use xenon_model::loss::DeltaKind;
 
 // ------------------------------------------------------- setter unit tests
 
@@ -5970,6 +5976,202 @@ fn duplicate_shape_of_a_p_pic_with_no_rels_file_leaves_the_dangling_embed_id_unt
     // No second part was ever touched -- no .rels file existed before and
     // none was created.
     assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+}
+
+/// A plain top-level `p:sp` (`id="2"`) plus a top-level `p:graphicFrame`
+/// (`id="3"`, `Chart1`) wrapping a minimal, non-table `a:graphicData` (a
+/// chart-shaped `uri`, no `a:tbl` -- this section never exercises table
+/// mining, only the clone-as-sibling mechanism itself, so the graphic's
+/// own internals are the minimal schema-shaped form
+/// `crates/xenon-model/tests/lift_p0.rs`'s own "graphicFrame non-table
+/// graphicData" fixture already establishes for the identical reason: a
+/// real `a:graphic/a:graphicData@uri` this crate's `mine_graphic_uri`
+/// resolves without a diagnostic). A brand-new fixture, not
+/// `SLIDE_MIXED_KINDS_XML`/`SLIDE_GROUP_XML` above -- both are already
+/// relied on by many tests, not fixtures to risk editing for an unrelated
+/// kind. The `p:graphicFrame` is deliberately the LAST top-level shape
+/// (a trailing same-tag position, the one splice position this module's
+/// own `assert_loss_detection_...` test below leans on -- see that
+/// test's own doc comment for why).
+const SLIDE_GRAPHIC_FRAME_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="PlainShape"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>PlainShape</a:t></a:r></a:p></p:txBody></p:sp><p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="3" name="Chart1"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="100" y="200"/><a:ext cx="300" cy="400"/></p:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" r:id="rId1"/></a:graphicData></a:graphic></p:graphicFrame></p:spTree></p:cSld></p:sld>"#;
+
+fn tiny_pkg_with_graphic_frame_slide() -> Vec<u8> {
+    build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", SLIDE_GRAPHIC_FRAME_XML),
+    ])
+}
+
+#[test]
+fn duplicate_shape_works_on_a_top_level_p_graphic_frame_too_no_relationship_ever_minted() {
+    let original = tiny_pkg_with_graphic_frame_slide();
+    let frame = zid(3); // "Chart1"
+
+    let (edited, new_id) = duplicate_shape_and_reserialize(&original, SLIDE_PART, frame)
+        .expect("duplicate of a top-level p:graphicFrame must succeed");
+
+    assert_eq!(
+        new_id,
+        zid(4),
+        "the fixture's own existing max cNvPr id is 3 (the p:graphicFrame itself)"
+    );
+    assert_eq!(
+        resolve_top_level_shape_order(&edited, SLIDE_PART),
+        vec![zid(2), frame, new_id],
+        "the cloned graphic frame must land immediately after the original, as the new LAST \
+         top-level shape"
+    );
+
+    let clone_node = resolve_shape_node_at_any_depth(&edited, SLIDE_PART, new_id);
+    let ShapeNode::GraphicFrame(clone) = &clone_node else {
+        panic!("expected ShapeNode::GraphicFrame for the freshly-duplicated shape, got {clone_node:?}");
+    };
+    assert_eq!(clone.cnvpr_id, 4);
+    assert_eq!(
+        clone.name, "Chart1",
+        "p:cNvPr@name is preserved verbatim, unlike @id -- same posture as every other kind \
+         this primitive clones"
+    );
+    let clone_xfrm = clone.xfrm.as_ref().expect("clone still has p:xfrm");
+    assert_eq!(clone_xfrm.off_emu().x, 100);
+    assert_eq!(clone_xfrm.off_emu().y, 200);
+    assert_eq!(clone_xfrm.ext_emu().cx, 300);
+    assert_eq!(clone_xfrm.ext_emu().cy, 400);
+    assert_eq!(
+        clone.graphic_ref.as_ref().map(|g| g.uri.as_str()),
+        Some("http://schemas.openxmlformats.org/drawingml/2006/chart"),
+        "the graphic's own a:graphicData@uri must survive the clone verbatim"
+    );
+
+    let original_node = resolve_shape_node_at_any_depth(&edited, SLIDE_PART, frame);
+    let ShapeNode::GraphicFrame(original_frame) = &original_node else {
+        panic!("expected ShapeNode::GraphicFrame for the original shape");
+    };
+    assert_eq!(
+        original_frame.cnvpr_id, 3,
+        "the ORIGINAL frame's own id must be untouched by the clone's own mint"
+    );
+
+    // The defining difference from the p:pic path: a p:graphicFrame never
+    // mints a relationship, whatever its own internals reference (this
+    // function's own doc comment, "Relationship handling") -- so only
+    // SLIDE_PART itself changes, no .rels file is created or touched.
+    assert_only_named_part_changed(&original, &edited, SLIDE_PART);
+
+    // Direct byte-content proof of the "clone and original SHARE the
+    // untouched r:id" consequence that same doc comment states plainly --
+    // the c:chart's own r:id="rId1" must appear exactly TWICE post-clone
+    // (once per graphicFrame), never rewritten to a fresh id on either
+    // side.
+    let package = Package::open(&edited, &OpcLimits::default(), &XmlLimits::default())
+        .expect("edited bytes open");
+    let edited_part_bytes = package.part(SLIDE_PART).expect("part present").bytes();
+    let text = String::from_utf8_lossy(edited_part_bytes);
+    assert_eq!(
+        text.matches(r#"r:id="rId1""#).count(),
+        2,
+        "both the original and the clone must still carry the SAME, untouched r:id=\"rId1\" -- \
+         got: {text}"
+    );
+}
+
+/// **Loss-detection coverage for the new `p:graphicFrame` arm.**
+/// `duplicate_shape_and_reserialize` is one of the primitives this
+/// crate's own `xenon_model::loss` module doc comment explicitly leaves
+/// UN-contracted (no dedicated `EditOpKind` -- its clone content is an
+/// unbounded copy of whatever the original happens to carry, not a small
+/// fixed shape any contract could enumerate; see that module's own doc
+/// comment, "The remaining primitives this module still does not
+/// contract"). So a duplicated `p:graphicFrame` "fits the existing
+/// duplicate coverage" rather than needing its own `EditOpKind`, exactly
+/// like the pre-existing `p:sp`/`p:cxnSp`/`p:pic` targets -- this test
+/// proves `detect_losses` still correctly CHARACTERIZES the change even
+/// though nothing claims to explain it away: with `applied_ops: &[]`,
+/// every delta inside `SLIDE_PART` lands in `unexplained`.
+///
+/// **What "correctly explains" means for an un-contracted primitive**:
+/// not one collapsed row -- `detect_losses` recurses INTO a freshly
+/// inserted subtree exactly the way
+/// `shape_inserted_trailing_is_explained`'s own `explained` rows already
+/// prove it does for `add_shape_and_reserialize`'s fresh `p:sp` (one
+/// `ElementInserted` row for the element itself, PLUS one more for every
+/// descendant element/attribute inside it) -- confirmed here directly:
+/// this clone's own `p:cNvPr@id`/`@name`, `p:xfrm`/`a:off`/`a:ext`, and
+/// `a:graphic/a:graphicData@uri`/`c:chart@r:id` each surface as their own
+/// row. The real soundness property this test proves is narrower and
+/// more important than a row COUNT: every single row is scoped inside the
+/// fresh clone's own subtree (anchored `p:graphicFrame#1`, the SECOND
+/// `p:graphicFrame` in document order) or is the clone's own top-level
+/// insertion itself -- NOTHING targets the untouched `p:sp` sibling or
+/// the untouched ORIGINAL `p:graphicFrame` (`p:graphicFrame#0`). That
+/// clean localization depends on `SLIDE_GRAPHIC_FRAME_XML`'s own
+/// deliberately TRAILING `p:graphicFrame` position (this crate's own
+/// documented same-tag-ambiguity limitation, `xenon_model::loss`'s own
+/// module doc comment: only a trailing same-tag splice is immune to
+/// `align_children` mis-pairing an unrelated sibling against the fresh
+/// clone).
+#[test]
+fn duplicate_shape_of_a_p_graphic_frame_is_explained_as_one_clean_insertion() {
+    let original = tiny_pkg_with_graphic_frame_slide();
+    let frame = zid(3);
+
+    let (edited, _new_id) = duplicate_shape_and_reserialize(&original, SLIDE_PART, frame)
+        .expect("duplicate of a top-level p:graphicFrame must succeed");
+
+    let summary = detect_losses(&original, &edited, SLIDE_PART, None, &[])
+        .expect("detect_losses must not error on these well-formed fixtures");
+
+    assert!(
+        summary.explained.is_empty(),
+        "duplicate_shape_and_reserialize is deliberately un-contracted -- with applied_ops: \
+         &[], nothing should ever land in `explained`: {:?}",
+        summary.explained
+    );
+    assert!(
+        !summary.unexplained.is_empty(),
+        "the clone's own insertion must be DETECTED, not silently missed"
+    );
+
+    const SP_TREE_PATH: &str = "p:sld#0/p:cSld#0/p:spTree#0";
+    const CLONE_SUBTREE_PREFIX: &str = "p:sld#0/p:cSld#0/p:spTree#0/p:graphicFrame#1";
+
+    for row in &summary.unexplained {
+        assert_eq!(
+            row.part, SLIDE_PART,
+            "every delta must concern the one part actually touched: {row:?}"
+        );
+        assert!(
+            row.path == SP_TREE_PATH || row.path.starts_with(CLONE_SUBTREE_PREFIX),
+            "every delta must be either the clone's own top-level insertion at p:spTree, or \
+             scoped strictly inside the clone's own subtree (p:graphicFrame#1) -- never against \
+             the untouched p:sp sibling or the untouched ORIGINAL p:graphicFrame \
+             (p:graphicFrame#0): {row:?}"
+        );
+    }
+
+    let top_level_inserts: Vec<_> = summary
+        .unexplained
+        .iter()
+        .filter(|r| r.path == SP_TREE_PATH)
+        .collect();
+    assert_eq!(
+        top_level_inserts.len(),
+        1,
+        "expected exactly one row anchored at p:spTree itself (the clone's own top-level \
+         insertion), not the untouched original re-flagged too: {:?}",
+        summary.unexplained
+    );
+    assert!(
+        matches!(
+            &top_level_inserts[0].kind,
+            DeltaKind::ElementInserted { tag } if tag == "p:graphicFrame"
+        ),
+        "the one p:spTree-anchored row must be the inserted p:graphicFrame itself: {:?}",
+        top_level_inserts[0]
+    );
 }
 
 // ------------------------------------------ shape-fill/shape-line round trip

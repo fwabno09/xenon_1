@@ -285,20 +285,25 @@
 //! node at any `p:grpSp` depth" concern [`add_shape_and_reserialize`]'s
 //! own append path never needed (it only ever appends at the slide's own
 //! top level). Unlike delete, duplicate is deliberately NARROWER:
-//! TOP-LEVEL `p:sp`/`p:cxnSp` only — see that function's own "Scope,
-//! precisely" section for why cloning a `p:grpSp` (which would mean
-//! recursively re-minting a fresh id for every one of its own
+//! TOP-LEVEL `p:sp`/`p:cxnSp`/`p:pic`/`p:graphicFrame` only, as of the
+//! slice that closed out `p:graphicFrame` alongside the three kinds
+//! landed earlier — `p:grpSp` alone remains open — see that function's
+//! own "Scope, precisely" section for why cloning a `p:grpSp` (which
+//! would mean recursively re-minting a fresh id for every one of its own
 //! descendants too) is a deliberately separate, later concern, not an
 //! oversight. Clones the target's own complete byte span verbatim except
-//! its own freshly-minted `p:cNvPr@id`
-//! ([`crate::emit::clone_shape_with_new_id`] — a direct source-span
-//! splice, not a walk through [`crate::emit`]'s own typed-child/anchor
-//! machinery, since `p:cNvPr` is not itself a typed child at any level
-//! this crate's model captures), inserts it as the target's own new next
-//! sibling, and returns the newly-minted shape's own [`ObjectId`]
-//! alongside the new package bytes — the same "caller has nothing to
-//! address until this call returns" shape [`add_shape_and_reserialize`]'s
-//! own doc comment already establishes for its own CREATE primitive.
+//! its own freshly-minted `p:cNvPr@id` (one of
+//! [`crate::emit::clone_shape_with_new_id`]/
+//! [`crate::emit::clone_picture_with_new_id`]/
+//! [`crate::emit::clone_graphic_frame_with_new_id`], matching the
+//! target's own kind — each a direct source-span splice, not a walk
+//! through [`crate::emit`]'s own typed-child/anchor machinery, since
+//! `p:cNvPr` is not itself a typed child at any level this crate's model
+//! captures), inserts it as the target's own new next sibling, and
+//! returns the newly-minted shape's own [`ObjectId`] alongside the new
+//! package bytes — the same "caller has nothing to address until this
+//! call returns" shape [`add_shape_and_reserialize`]'s own doc comment
+//! already establishes for its own CREATE primitive.
 
 //!
 //! [`insert_run_and_reserialize`]/[`delete_run_and_reserialize`] are two
@@ -482,6 +487,14 @@ use crate::tree::{
     AlignKind, FillChoiceKind, Paragraph, Picture, PointEmu, Run, RunProps, Shape, ShapeNode,
     ShapeTree, SizeEmu, Xfrm,
 };
+// Own cluster, own line -- same "avoid editing an existing, actively
+// shared import list mid-line" posture the bullet/hyperlink/ChangeSet
+// clusters below already state for themselves. [`GraphicFrame`] and
+// [`clone_graphic_frame_with_new_id`] are
+// [`duplicate_shape_and_reserialize`]'s own new `p:graphicFrame` arm,
+// this slice's own addition.
+use crate::emit::clone_graphic_frame_with_new_id;
+use crate::tree::GraphicFrame;
 // Separate use block (own cluster, own line) rather than folded into the
 // block above -- avoids editing an existing, actively shared import list
 // mid-line while several other clusters extend this same file concurrently.
@@ -4513,18 +4526,21 @@ pub fn delete_shape_and_reserialize(
 /// Opens `pptx_bytes` as an OPC container, decompresses and lifts exactly
 /// the named part (the same pipeline shape every other entry point in
 /// this module already uses), locates `shape_id` among the part's own
-/// TOP-LEVEL `p:sp`/`p:cxnSp` nodes ONLY (`lifted.tree.shapes`, no
-/// descent into any `p:grpSp` at all — see "Scope, precisely" below),
-/// mints a fresh `p:cNvPr@id` strictly greater than every `cNvPr@id`
-/// already present anywhere in the part's shape tree
-/// ([`mint_next_cnvpr_id`] — the same minting
+/// TOP-LEVEL `p:sp`/`p:cxnSp`/`p:pic`/`p:graphicFrame` nodes ONLY
+/// (`lifted.tree.shapes`, no descent into any `p:grpSp` at all — see
+/// "Scope, precisely" below), mints a fresh `p:cNvPr@id` strictly greater
+/// than every `cNvPr@id` already present anywhere in the part's shape
+/// tree ([`mint_next_cnvpr_id`] — the same minting
 /// [`add_shape_and_reserialize`] already established, reused as-is, at
 /// any `p:grpSp` nesting depth, not just top-level), clones the target's
-/// own complete byte span with only that minted id substituted in
-/// ([`crate::emit::clone_shape_with_new_id`] — see that function's own
-/// doc comment for why this is a direct source-span splice, not a walk
-/// through this crate's own typed-child machinery), inserts the clone as
-/// the target's own new NEXT SIBLING
+/// own complete byte span with only that minted id substituted in (one of
+/// [`crate::emit::clone_shape_with_new_id`]/
+/// [`crate::emit::clone_picture_with_new_id`]/
+/// [`crate::emit::clone_graphic_frame_with_new_id`], matching the
+/// target's own kind — see each function's own doc comment for why this
+/// is a direct source-span splice, not a walk through this crate's own
+/// typed-child machinery), inserts the clone as the target's own new NEXT
+/// SIBLING
 /// ([`crate::emit::emit_part_with_duplicated_shape`]), and reassembles
 /// the whole package ([`reassemble_with_edited_part`] — identical
 /// reassembly discipline to every other entry point in this module).
@@ -4563,23 +4579,27 @@ pub fn delete_shape_and_reserialize(
 /// dropped, matching every other module in this crate's own "narrower
 /// than the full addressable surface" posture)
 ///
-/// - **`p:sp`/`p:cxnSp`/`p:pic` only, as of the slice that added `p:pic`
-///   alongside the original two** — `p:grpSp`/`p:graphicFrame` remain
-///   never a valid duplicate target, at any depth, left open for a later
-///   slice (unlike [`delete_shape_and_reserialize`], which accepts all
-///   five). `p:pic` was chosen first among the three
-///   [`delete_shape_and_reserialize`]-only kinds precisely BECAUSE its own
-///   extra obstacle — the `a:blip@r:embed` relationship id a byte-for-byte
-///   clone would otherwise duplicate verbatim — is a single, local,
-///   already-well-precedented problem ([`crate::rels::append_relationship`]/
-///   [`mint_fresh_relationship_id`], the same machinery
-///   [`set_run_hyperlink_and_reserialize`] already established for its own
-///   relationship-minting need), unlike `p:grpSp`'s recursive
-///   every-descendant-needs-a-fresh-id obstacle (this list's own next
-///   bullet) or `p:graphicFrame`'s opaque, kind-varying internals
-///   ([`crate::tree::GraphicFrame`]'s own doc comment: chart/SmartArt/OLE
-///   each nest a differently-shaped relationship reference, with no single
-///   well-defined extraction this crate's own P0 subset already types).
+/// - **`p:sp`/`p:cxnSp`/`p:pic`/`p:graphicFrame` only, as of the slice
+///   that added `p:graphicFrame` alongside the pre-existing three** —
+///   `p:grpSp` remains never a valid duplicate target, at any depth, left
+///   open for a later slice (unlike [`delete_shape_and_reserialize`],
+///   which accepts all five). `p:pic` was chosen before `p:graphicFrame`
+///   among the three [`delete_shape_and_reserialize`]-only kinds
+///   precisely BECAUSE its own extra obstacle — the `a:blip@r:embed`
+///   relationship id a byte-for-byte clone would otherwise duplicate
+///   verbatim — is a single, local, already-well-precedented problem
+///   ([`crate::rels::append_relationship`]/[`mint_fresh_relationship_id`],
+///   the same machinery [`set_run_hyperlink_and_reserialize`] already
+///   established for its own relationship-minting need). `p:graphicFrame`
+///   turned out to need the SAME "single, local" treatment `p:sp`/
+///   `p:cxnSp` already got, not `p:pic`'s: unlike `p:pic`, this primitive
+///   never attempts to mint anything on a `p:graphicFrame`'s own behalf —
+///   see this list's own "Relationship handling" paragraph below for why
+///   that is a deliberate, narrower-than-`p:pic` choice, not an
+///   oversight. `p:grpSp` alone remains open, for the genuinely different
+///   reason this list's own next bullet gives — a recursive
+///   every-descendant-needs-a-fresh-id obstacle no other kind in this
+///   enum shares.
 ///   **Relationship handling**: a duplicated `p:pic` with a resolvable
 ///   `a:blip@r:embed` gets a FRESH relationship id, minted into the
 ///   part's own `.rels` file as a new row pointing at the SAME
@@ -4603,16 +4623,31 @@ pub fn delete_shape_and_reserialize(
 ///   (`image_rel: None` — the lift table's own required-field diagnostic
 ///   already flagged this on read) is cloned with its `p:blipFill`
 ///   reproduced byte-for-byte, untouched, same as every other unaddressed
-///   child.
+///   child. A duplicated `p:graphicFrame`, by contrast, NEVER mints a
+///   relationship row at all, whatever its own `a:graphic/a:graphicData`
+///   internals happen to reference — [`crate::tree::GraphicFrame`]'s own
+///   doc comment states why: chart/SmartArt/OLE each nest a
+///   differently-shaped relationship reference (`c:chart r:id`, four
+///   separate `dgm:relIds` attributes, `p:oleObj`'s own `r:id`/`r:link`,
+///   …), with no single well-defined "the" rel id this crate's own P0
+///   subset types generically the way `p:pic`'s single `a:blip@r:embed`
+///   already is — so a duplicated `p:graphicFrame`'s entire
+///   `a:graphic` subtree, whatever it references, is reproduced
+///   byte-for-byte untouched, same as every other unaddressed child; the
+///   clone and the original END UP SHARING whatever relationship id(s)
+///   the original's internals happened to carry, a real, stated
+///   consequence of not attempting a mint this crate cannot generically
+///   perform, not a silently-dropped one.
 /// - **TOP-LEVEL only, deliberately.** Explicitly does NOT attempt
-///   duplicating a `p:grpSp`, or a `p:sp`/`p:cxnSp`/`p:pic` nested inside
-///   one, even though [`delete_shape_and_reserialize`] (and every
-///   MUTATE-in-place entry point above it) already reaches any `p:grpSp`
-///   nesting depth: a real, deliberate v1 narrowing, not an oversight —
-///   cloning a group would mean recursively re-minting a fresh id for
-///   every one of its own descendants too (each of THEIR ids must also
-///   stay collision-safe), a materially bigger primitive than a
-///   single-node byte-span clone; left for a later slice.
+///   duplicating a `p:grpSp`, or a `p:sp`/`p:cxnSp`/`p:pic`/
+///   `p:graphicFrame` nested inside one, even though
+///   [`delete_shape_and_reserialize`] (and every MUTATE-in-place entry
+///   point above it) already reaches any `p:grpSp` nesting depth: a real,
+///   deliberate v1 narrowing, not an oversight — cloning a group would
+///   mean recursively re-minting a fresh id for every one of its own
+///   descendants too (each of THEIR ids must also stay collision-safe), a
+///   materially bigger primitive than a single-node byte-span clone; left
+///   for a later slice.
 /// - **No fill/line/text is regenerated or reasoned about at all** — the
 ///   clone is a literal byte copy of the original's own `p:spPr`/
 ///   `p:txBody`/`p:style`/everything else, so whatever the original
@@ -4628,12 +4663,13 @@ pub fn delete_shape_and_reserialize(
 /// [`EditError::PartNotFound`]/[`EditError::PartNotShapeBearing`] for an
 /// identity failure on `part_name` itself (unchanged meaning from every
 /// other entry point in this module); [`EditError::ShapeNotFound`] when
-/// `shape_id` does not resolve to a TOP-LEVEL `p:sp`/`p:cxnSp`/`p:pic`
-/// under this function's own (narrower-than-usual) target-kind/depth rules
-/// above — see that variant's own doc comment. [`EditError::Internal`] on
-/// a detected mismatch between this function's own locate step and either
-/// [`crate::emit::clone_shape_with_new_id`]'s,
-/// [`crate::emit::clone_picture_with_new_id`]'s, or
+/// `shape_id` does not resolve to a TOP-LEVEL `p:sp`/`p:cxnSp`/`p:pic`/
+/// `p:graphicFrame` under this function's own (narrower-than-usual)
+/// target-kind/depth rules above — see that variant's own doc comment.
+/// [`EditError::Internal`] on a detected mismatch between this function's
+/// own locate step and any of [`crate::emit::clone_shape_with_new_id`]'s,
+/// [`crate::emit::clone_picture_with_new_id`]'s,
+/// [`crate::emit::clone_graphic_frame_with_new_id`]'s, or
 /// [`crate::emit::emit_part_with_duplicated_shape`]'s own independent
 /// re-walk, never expected to fire in practice.
 pub fn duplicate_shape_and_reserialize(
@@ -4661,13 +4697,14 @@ pub fn duplicate_shape_and_reserialize(
             name: part_name.to_string(),
         })?;
 
-    // Top-level Shape/Connector/Picture only -- v1 scope (this function's
-    // own doc comment). Any other kind, or a match nested inside a
-    // p:grpSp, is not found here at all and falls through to
-    // ShapeNotFound below.
+    // Top-level Shape/Connector/Picture/GraphicFrame only -- v1 scope
+    // (this function's own doc comment). A p:grpSp itself, or a match
+    // nested inside one at any depth, is not found here at all and falls
+    // through to ShapeNotFound below.
     enum DupTarget<'a> {
         SpOrCxn(&'a Shape),
         Pic(&'a Picture),
+        GraphicFrame(&'a GraphicFrame),
     }
     let target = lifted
         .tree
@@ -4678,6 +4715,9 @@ pub fn duplicate_shape_and_reserialize(
                 Some(DupTarget::SpOrCxn(s))
             }
             ShapeNode::Picture(p) if p.id == shape_id => Some(DupTarget::Pic(p)),
+            ShapeNode::GraphicFrame(gf) if gf.id == shape_id => {
+                Some(DupTarget::GraphicFrame(gf))
+            }
             _ => None,
         })
         .ok_or(EditError::ShapeNotFound { shape_id })?;
@@ -4686,8 +4726,8 @@ pub fn duplicate_shape_and_reserialize(
 
     // A duplicated p:pic MAY also mint a fresh `.rels` row -- see this
     // function's own doc comment, "Relationship handling". Every other
-    // target kind (p:sp/p:cxnSp) never touches a second part at all, so
-    // this stays `None` on that path unconditionally.
+    // target kind (p:sp/p:cxnSp/p:graphicFrame) never touches a second
+    // part at all, so this stays `None` on that path unconditionally.
     let rels_name = rels_part_name(part_name);
     let mut new_rels_bytes: Option<Vec<u8>> = None;
 
@@ -4740,6 +4780,13 @@ pub fn duplicate_shape_and_reserialize(
                     ),
                 })?
         }
+        DupTarget::GraphicFrame(frame) => clone_graphic_frame_with_new_id(&tree, frame, minted_id)
+            .ok_or_else(|| EditError::Internal {
+                detail: format!(
+                    "{part_name}: shape {} resolved but its p:cNvPr could not be re-located to clone",
+                    shape_id.to_hex()
+                ),
+            })?,
     };
 
     let new_part_bytes = emit_part_with_duplicated_shape(&tree, &lifted, shape_id, new_shape_bytes)
