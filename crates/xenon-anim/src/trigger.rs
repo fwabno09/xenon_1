@@ -13,7 +13,7 @@
 use crate::diag::Diagnostic;
 use crate::raw;
 use crate::target::resolve_spid;
-use crate::time::{parse_clock_value_ms, ClockValue};
+use crate::time::{parse_clock_value_ms_with_parent, ClockValue};
 use xenon_model::object_id::ObjectId;
 use xenon_model::tree::{RawTree, ShapeTree};
 
@@ -93,11 +93,26 @@ pub enum Trigger {
 
 /// Parse one `p:cond` element into a [`Trigger`]. `part_name`/`shapes`
 /// back the `onClick`+`spTgt` row's own target resolution.
+/// `parent_duration_ms` is AC-REQ-11's third clause threaded down to this
+/// `p:cond@delay`'s own percentage resolution (see
+/// [`crate::time::parse_clock_value_ms_with_parent`]'s own doc comment for
+/// the "where defined, else compile opaque" rule) — each caller passes the
+/// exact same value it already threads to its own sibling `p:cTn@dur`
+/// resolution: [`crate::node::compile_common_time_node`] passes down its
+/// own `parent_duration_ms` parameter unchanged (this `p:cond` lives in
+/// that same `p:cTn`'s own `p:stCondLst`, a sibling of `dur`, not a child
+/// of it — so it shares `dur`'s own parent, not the `p:cTn`'s own
+/// resolved duration); [`crate::node::nav_trigger`] does the same for a
+/// `p:seq@prevCondLst`/`nextCondLst` cond, which lives directly under the
+/// `p:seq` element itself (a sibling of that seq's own `p:cTn`, not nested
+/// inside it) — so it too shares the seq's own parent duration, not the
+/// seq's own resolved value.
 pub fn parse_cond(
     tree: &RawTree,
     cond: usize,
     part_name: &str,
     shapes: &ShapeTree,
+    parent_duration_ms: Option<u32>,
     diags: &mut Vec<Diagnostic>,
 ) -> Trigger {
     let evt = raw::attr(tree, cond, b"evt");
@@ -123,14 +138,27 @@ pub fn parse_cond(
     }
 
     if let Some(delay_raw) = delay.as_deref() {
-        return match parse_clock_value_ms(delay_raw, "p:cond@delay", diags) {
+        return match parse_clock_value_ms_with_parent(
+            delay_raw,
+            "p:cond@delay",
+            parent_duration_ms,
+            diags,
+        ) {
             ClockValue::Indefinite if evt.is_none() => Trigger::Click,
             ClockValue::Ms(ms) => Trigger::Auto { delay_ms: ms },
             ClockValue::Indefinite => Trigger::Unrecognized {
                 raw: format!("evt={evt:?} delay=indefinite"),
             },
+            // `raw_delay` reaches here either genuinely unparseable (a
+            // `Diagnostic::UnparseableClockValue` was already pushed) or a
+            // syntactically valid percentage with nothing concrete to
+            // resolve against (a `Diagnostic::UnresolvedPercentageClockValue`
+            // was already pushed instead) -- the diagnostic already pushed
+            // (by `parse_clock_value_ms_with_parent`) distinguishes the two
+            // precisely; this label just says "not resolved to a concrete
+            // ms value", not which of the two reasons.
             ClockValue::Raw(raw_delay) => Trigger::Unrecognized {
-                raw: format!("delay={raw_delay:?} (unparseable)"),
+                raw: format!("delay={raw_delay:?} (raw, not resolved to ms)"),
             },
         };
     }
@@ -221,7 +249,7 @@ mod tests {
         let empty = lift(&slide_xml("", ""));
         let mut diags = Vec::new();
         assert_eq!(
-            parse_cond(&tree, cond, PART_NAME, &empty.tree, &mut diags),
+            parse_cond(&tree, cond, PART_NAME, &empty.tree, None, &mut diags),
             Trigger::Auto { delay_ms: 0 }
         );
         assert!(diags.is_empty());
@@ -234,7 +262,7 @@ mod tests {
         let empty = lift(&slide_xml("", ""));
         let mut diags = Vec::new();
         assert_eq!(
-            parse_cond(&tree, cond, PART_NAME, &empty.tree, &mut diags),
+            parse_cond(&tree, cond, PART_NAME, &empty.tree, None, &mut diags),
             Trigger::Click
         );
         assert!(diags.is_empty());
@@ -251,7 +279,7 @@ mod tests {
         let empty = lift(&slide_xml("", ""));
         let mut diags = Vec::new();
         assert_eq!(
-            parse_cond(&tree, cond, PART_NAME, &empty.tree, &mut diags),
+            parse_cond(&tree, cond, PART_NAME, &empty.tree, None, &mut diags),
             Trigger::NavPrev
         );
     }
@@ -263,7 +291,7 @@ mod tests {
         let empty = lift(&slide_xml("", ""));
         let mut diags = Vec::new();
         assert_eq!(
-            parse_cond(&tree, cond, PART_NAME, &empty.tree, &mut diags),
+            parse_cond(&tree, cond, PART_NAME, &empty.tree, None, &mut diags),
             Trigger::NavNext
         );
     }
@@ -277,7 +305,7 @@ mod tests {
         let with_shape = lift(&slide_xml(&sp(4), ""));
         let mut diags = Vec::new();
         assert_eq!(
-            parse_cond(&tree, cond, PART_NAME, &with_shape.tree, &mut diags),
+            parse_cond(&tree, cond, PART_NAME, &with_shape.tree, None, &mut diags),
             Trigger::ClickTarget {
                 target: Some(ObjectId::derive_shape(PART_NAME, 4))
             }
@@ -294,7 +322,7 @@ mod tests {
         let empty = lift(&slide_xml("", ""));
         let mut diags = Vec::new();
         assert_eq!(
-            parse_cond(&tree, cond, PART_NAME, &empty.tree, &mut diags),
+            parse_cond(&tree, cond, PART_NAME, &empty.tree, None, &mut diags),
             Trigger::ClickTarget { target: None }
         );
         assert_eq!(diags, vec![Diagnostic::BrokenTarget { spid: 999 }]);
@@ -307,7 +335,7 @@ mod tests {
         let empty = lift(&slide_xml("", ""));
         let mut diags = Vec::new();
         assert_eq!(
-            parse_cond(&tree, cond, PART_NAME, &empty.tree, &mut diags),
+            parse_cond(&tree, cond, PART_NAME, &empty.tree, None, &mut diags),
             Trigger::NodeBegin { ctn_id: 7 }
         );
         assert!(diags.is_empty());
@@ -320,7 +348,7 @@ mod tests {
         let empty = lift(&slide_xml("", ""));
         let mut diags = Vec::new();
         assert_eq!(
-            parse_cond(&tree, cond, PART_NAME, &empty.tree, &mut diags),
+            parse_cond(&tree, cond, PART_NAME, &empty.tree, None, &mut diags),
             Trigger::NodeEnd { ctn_id: 9 }
         );
     }
@@ -331,7 +359,7 @@ mod tests {
         let cond = raw::find_child(&tree, tree.root_index(), b"cond").unwrap();
         let empty = lift(&slide_xml("", ""));
         let mut diags = Vec::new();
-        let trigger = parse_cond(&tree, cond, PART_NAME, &empty.tree, &mut diags);
+        let trigger = parse_cond(&tree, cond, PART_NAME, &empty.tree, None, &mut diags);
         assert!(matches!(trigger, Trigger::Unrecognized { .. }));
         assert_eq!(
             diags,
@@ -347,7 +375,7 @@ mod tests {
         let cond = raw::find_child(&tree, tree.root_index(), b"cond").unwrap();
         let empty = lift(&slide_xml("", ""));
         let mut diags = Vec::new();
-        let trigger = parse_cond(&tree, cond, PART_NAME, &empty.tree, &mut diags);
+        let trigger = parse_cond(&tree, cond, PART_NAME, &empty.tree, None, &mut diags);
         assert!(matches!(trigger, Trigger::Unrecognized { .. }));
         assert!(
             diags.is_empty(),
@@ -368,7 +396,7 @@ mod tests {
         let empty = lift(&slide_xml("", ""));
         let mut diags = Vec::new();
         assert_eq!(
-            parse_cond(&tree, cond, PART_NAME, &empty.tree, &mut diags),
+            parse_cond(&tree, cond, PART_NAME, &empty.tree, None, &mut diags),
             Trigger::Auto { delay_ms: 0 }
         );
     }
@@ -380,7 +408,7 @@ mod tests {
         let empty = lift(&slide_xml("", ""));
         let mut diags = Vec::new();
         assert!(matches!(
-            parse_cond(&tree, cond, PART_NAME, &empty.tree, &mut diags),
+            parse_cond(&tree, cond, PART_NAME, &empty.tree, None, &mut diags),
             Trigger::Unrecognized { .. }
         ));
     }
@@ -395,10 +423,65 @@ mod tests {
         let empty = lift(&slide_xml("", ""));
         let mut diags = Vec::new();
         assert_eq!(
-            parse_cond(&tree, cond, PART_NAME, &empty.tree, &mut diags),
+            parse_cond(&tree, cond, PART_NAME, &empty.tree, None, &mut diags),
             Trigger::Auto { delay_ms: 0 }
         );
         assert_eq!(diags.len(), 1);
         assert!(matches!(&diags[0], Diagnostic::InvalidValue { .. }));
+    }
+
+    // -- AC-REQ-11's third clause reaching `p:cond@delay` through the
+    // trigger path (this round's own closed gap) -----------------------
+
+    /// The headline case: `delay="50%"` resolves against a real,
+    /// concretely-defined parent duration, reusing the exact same
+    /// "percent of parent" arithmetic AC-REQ-11's third clause already
+    /// uses for `p:cTn@dur` (see [`crate::time::
+    /// parse_clock_value_ms_with_parent`]) -- the expected value is
+    /// computed here independently, not hardcoded, so a wrong percentage
+    /// calculation would actually fail this assertion.
+    #[test]
+    fn percentage_delay_resolves_against_a_real_parent_duration() {
+        let parent_ms: u32 = 9000;
+        let pct: f64 = 50.0;
+        let expected_ms = (f64::from(parent_ms) * pct / 100.0).round() as u32;
+        assert_eq!(expected_ms, 4500);
+
+        let tree = cond_tree("<p:cond delay=\"50%\"/>");
+        let cond = raw::find_child(&tree, tree.root_index(), b"cond").unwrap();
+        let empty = lift(&slide_xml("", ""));
+        let mut diags = Vec::new();
+        assert_eq!(
+            parse_cond(&tree, cond, PART_NAME, &empty.tree, Some(parent_ms), &mut diags),
+            Trigger::Auto {
+                delay_ms: expected_ms
+            }
+        );
+        assert!(diags.is_empty(), "a clean resolution has no diagnostic: {diags:?}");
+    }
+
+    /// "Where defined" (AC-REQ-11's third clause, verbatim): no parent
+    /// duration threaded at all (`None` -- e.g. a root-level `p:cond`, or
+    /// a parent whose own `dur` never resolved to a concrete ms value)
+    /// "else compile[s] opaque" -- kept as `Unrecognized`, with
+    /// `UnresolvedPercentageClockValue` pushed, not silently guessed as
+    /// zero or dropped.
+    #[test]
+    fn percentage_delay_with_no_parent_duration_compiles_opaque() {
+        let tree = cond_tree("<p:cond delay=\"50%\"/>");
+        let cond = raw::find_child(&tree, tree.root_index(), b"cond").unwrap();
+        let empty = lift(&slide_xml("", ""));
+        let mut diags = Vec::new();
+        let trigger = parse_cond(&tree, cond, PART_NAME, &empty.tree, None, &mut diags);
+        assert!(
+            matches!(&trigger, Trigger::Unrecognized { raw } if raw.contains("50%")),
+            "got {trigger:?}"
+        );
+        assert_eq!(diags.len(), 1);
+        assert!(matches!(
+            &diags[0],
+            Diagnostic::UnresolvedPercentageClockValue { context, raw }
+                if context == "p:cond@delay" && raw == "50%"
+        ));
     }
 }
