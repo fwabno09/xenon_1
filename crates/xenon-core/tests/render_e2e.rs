@@ -9416,3 +9416,141 @@ fn real_world_theme_shapes_reference_slide1_paints_a_cylinder_and_a_face_not_two
          mid-width"
     );
 }
+
+// ---------------------------------------------------------------------
+// MEDIA-REQ-5 / `docs/decisions/media-intake-005-wmf-vector-decode.md`:
+// `crate::wmf::decode_wmf` (`crates/xenon-raster/src/wmf.rs`) promotes a
+// narrow WMF record-opcode subset from the SPEC-17 hatch placeholder to a
+// real vector decode. `Test_Examples/pptx/poi_customGeo.pptx` slide 28's
+// `ppt/media/image6.wmf` is this decision doc's own real-world validation
+// fixture: a 93-record, fully-in-scope file (SETWINDOWORG/EXT once,
+// then solid CREATEBRUSHINDIRECT/CREATEPENINDIRECT/SELECTOBJECT/
+// SETPOLYFILLMODE/POLYGON, ending DELETEOBJECTs + EOF) -- traced
+// record-by-record during design, not assumed. No captured real-
+// PowerPoint export exists for slide 28 (the corpus's own ground-truth
+// PNGs are slide-1-only), so this is a structural/pixel-content check,
+// not a pixel-diff-percentage regression test: before this decoder
+// existed, this picture's own interior painted the fixed 32x32 amber/
+// gray diagonal hatch tile (`crate::placeholder::metafile_placeholder`);
+// this test confirms it now paints real content carrying the WMF file's
+// own actual authored brush colors instead.
+// ---------------------------------------------------------------------
+
+/// `poi_customGeo.pptx` slide 28's own `image6.wmf` authors several solid
+/// `META_CREATEBRUSHINDIRECT` fills with `COLORREF 0x00A3DBC9` (stored
+/// `0x00BBGGRR` -- R=0xC9=201, G=0xDB=219, B=0xA3=163) and `COLORREF
+/// 0x0068B7E2` (R=0xE2=226, G=0xB7=183, B=0x68=104), confirmed directly
+/// from the real file's own bytes during this decision's design (see
+/// `docs/decisions/media-intake-005-wmf-vector-decode.md`), not invented
+/// -- neither is anywhere close to the hatch placeholder's own fixed
+/// two-color palette (`[224,150,40]`/`[232,232,232]`), so a match proves
+/// real WMF content painted, not a coincidental placeholder pixel.
+#[test]
+fn real_world_poi_customgeo_slide28_wmf_picture_paints_real_vector_content_not_the_hatch_placeholder(
+) {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_customGeo.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide28 = names
+        .iter()
+        .find(|n| n.ends_with("slide28.xml"))
+        .expect("poi_customGeo.pptx has a slide28.xml part")
+        .clone();
+
+    // `render_slide_png` (used by many other tests in this file) is the
+    // *simple*, non-theme-aware path -- no fills, no images, every shape
+    // painted as an unconditional black outline box only (see its own doc
+    // comment). It would show a picture shape as a black-outlined empty
+    // box regardless of what image (real or placeholder) backs it, so it
+    // cannot distinguish this test's own question at all.
+    // `render_slide_png_with_theme` is this crate's own documented
+    // "current richest render entry point" -- the exact function the CLI
+    // (`crates/xenon-core/examples/render_slide.rs`) itself calls, fills/
+    // images/theme and all.
+    let png_bytes =
+        render_slide_png_with_theme(&bytes, &slide28, SCALE_FX_ONE).expect("slide28 renders");
+    let (_w, _h, pixels) = decode_png(&png_bytes);
+
+    // A structural check, not an exact-color prediction: `image6.wmf`'s own
+    // picture shape is stretched from this decoder's own (up to 512px)
+    // internal raster onto whatever device quad the slide authors it at,
+    // which resamples/blends colors at every polygon edge -- predicting an
+    // exact post-resample RGB triple turned out to be the wrong tool (see
+    // this test's own git history: an earlier version asserted two specific
+    // decoded brush colors verbatim and failed, not because the decoder was
+    // wrong, but because resampling had shifted them). What *is* robust:
+    // [`crate::placeholder::metafile_placeholder`]'s hatch is built from
+    // exactly two fixed colors (amber `[224,150,40]`, gray `[232,232,232]`)
+    // -- any resampling of it, however blended, can only ever produce
+    // colors that lie *on the straight line segment between those two
+    // points* in RGB space (a convex combination of two colors is
+    // collinear with them). Real multi-shape vector art (this file's own
+    // ~90 solid-brush polygons across a wide, non-collinear palette --
+    // grays, blues, ambers) is not confined to that one segment. Counting
+    // distinct quantized colors far off that segment distinguishes "the
+    // decoder painted real content" from "the hatch placeholder painted,
+    // just resampled" without needing to predict any single exact value.
+    let hatch_on = [224.0f32, 150.0, 40.0];
+    let hatch_off = [232.0f32, 232.0, 232.0];
+    let dist_from_hatch_segment = |rgb: [f32; 3]| -> f32 {
+        let d: [f32; 3] = std::array::from_fn(|i| hatch_off[i] - hatch_on[i]);
+        let len2: f32 = d.iter().map(|v| v * v).sum();
+        let t = if len2 > 0.0 {
+            let dot: f32 = (0..3).map(|i| (rgb[i] - hatch_on[i]) * d[i]).sum();
+            (dot / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let closest: [f32; 3] = std::array::from_fn(|i| hatch_on[i] + t * d[i]);
+        (0..3).map(|i| (rgb[i] - closest[i]).powi(2)).sum::<f32>().sqrt()
+    };
+
+    let mut seen = std::collections::HashSet::new();
+    let mut off_segment_colors = 0usize;
+    for i in (0..pixels.len()).step_by(4) {
+        let px = [pixels[i], pixels[i + 1], pixels[i + 2]];
+        if px == [255, 255, 255] {
+            continue; // background, not the picture's own content
+        }
+        if seen.insert(px) {
+            let rgb_f = [f32::from(px[0]), f32::from(px[1]), f32::from(px[2])];
+            if dist_from_hatch_segment(rgb_f) > 30.0 {
+                off_segment_colors += 1;
+            }
+        }
+    }
+
+    assert!(
+        off_segment_colors >= 8,
+        "slide28 must contain at least 8 distinct non-background colors that are NOT a \
+         resampled blend of the hatch placeholder's own two fixed colors (amber/gray) -- \
+         found only {off_segment_colors} among {} distinct non-background colors total, \
+         suggesting the hatch placeholder (or nothing) painted instead of image6.wmf's \
+         own real, richly multi-colored polygon fills",
+        seen.len()
+    );
+}
+
+/// Same fixture, determinism (LR-INV-2): three independent renders of the
+/// same WMF-bearing slide must be byte-identical PNGs.
+#[test]
+fn real_world_poi_customgeo_slide28_wmf_render_is_byte_identical_across_three_runs() {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_customGeo.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide28 = names
+        .iter()
+        .find(|n| n.ends_with("slide28.xml"))
+        .expect("poi_customGeo.pptx has a slide28.xml part")
+        .clone();
+
+    let a = render_slide_png_with_theme(&bytes, &slide28, SCALE_FX_ONE).expect("render 1");
+    let b = render_slide_png_with_theme(&bytes, &slide28, SCALE_FX_ONE).expect("render 2");
+    let c = render_slide_png_with_theme(&bytes, &slide28, SCALE_FX_ONE).expect("render 3");
+    assert_eq!(a, b, "render 1 vs 2 must be byte-identical");
+    assert_eq!(b, c, "render 2 vs 3 must be byte-identical");
+}

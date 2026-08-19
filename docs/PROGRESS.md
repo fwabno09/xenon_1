@@ -4,6 +4,211 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-thirty-sixth run** (branch `fidelity10/wmf-decode`, isolated
+  worktree off `b7a5b93`): narrow real WMF (Windows Metafile) vector
+  decode, MEDIA-REQ-5's own "subset-rasterization of the actual metafile
+  record stream" follow-up to the existing SPEC-17 hatch placeholder
+  (`crates/xenon-raster/src/placeholder.rs`). Full record: `docs/
+  decisions/media-intake-005-wmf-vector-decode.md`.
+
+  **Corpus survey first, as instructed, and it changed the plan**:
+  `Test_Examples/pptx/` (135 files) has 13 fixtures with `.wmf` media and
+  7 with `.emf`, zero overlap. The starting ticket's own "confirmed
+  opportunity" (`poi_alterman_security.pptx` slide 1, 31.389% diff,
+  attributed to a WMF-backed hatch placeholder) **does not hold up on
+  direct inspection**: that fixture's real WMF (`image5.wmf`, the FPKIPA
+  logo) is referenced only from `slide16.xml.rels`, never slide 1;
+  `slide1.xml` itself has no picture at all, just two text placeholders.
+  The FPKIPA logo real PowerPoint *does* show on slide 1 comes from two
+  `p:graphicFrame`/OLE objects on the slide's own *layout*, each wrapped
+  in `mc:AlternateContent`/`mc:Fallback` around a plain PNG `p:pic` --
+  confirmed (via a dedicated read-only `Explore` agent pass) that this
+  engine parses `mc:AlternateContent`/`mc:Fallback` nowhere at all, and
+  that `resolve_slide_images`/`collect_images` never look inside a
+  `GraphicFrame` regardless. **Tracing every WMF reference in the corpus
+  by real XML ancestry (not just counting)** found this is the corpus-wide
+  pattern, not a one-off: every single WMF reference is either (a) a
+  plain, directly-reachable `p:pic` in a slide's own `spTree` (4
+  references, 3 fixtures -- `poi_aascu.org_hbcu_leadershipsummit_cooper_`
+  slide 11, `poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1` slide 10,
+  `poi_alterman_security` slide 16, `poi_customGeo` slide 28 -- none of
+  which is slide 1, so none has captured ground truth) or (b) wrapped in
+  `mc:AlternateContent`/`mc:Fallback` (ActiveX `p:controls` previews in
+  `lo_sd_activex_fontproperties`/`lo_sd_activex_picture`/`lo_sd_control_
+  background_color`, or OLE-object `p:graphicFrame` fallbacks in
+  `poi_bug62513`/`poi_bug64693`/`poi_tika-2605`) -- **unreachable today
+  regardless of any WMF decoder**, the same gap the `poi_alterman_
+  security` correction above already names. Disclosed plainly, per this
+  ticket's own explicit "it is a fully legitimate outcome to conclude the
+  narrow slice doesn't move the needle" allowance: **none of this
+  corpus's 19 ground-truth-bearing WMF/EMF fixtures changes slide-1 pixel
+  diff as a result of this round** -- measured directly (`xenon.exe
+  render --slide 1 --scale 1.0`, before/after this decoder, all 19 rows
+  byte-for-byte identical percentages); `poi_alterman_security` itself
+  measured 31.389% both before and after, confirming the ticket's own
+  number was real but its cause was not this gap.
+
+  **Built the decoder anyway** -- it has real, verified value on the four
+  reachable non-slide-1 fixtures, and latent value the moment a future
+  round closes the `mc:AlternateContent`/OLE/`p:controls` gap this run
+  surfaces but does not attempt. `crates/xenon-raster/src/wmf.rs`,
+  `decode_wmf`: a hand-rolled (crates.io audit done first -- `wmf-core`/
+  `emfsdk` both exist but are 2-3-weeks-old with mismatched footprint
+  (SVG-conversion / full EMF+EMF+ bundling this ticket doesn't want);
+  full reasoning in the decision doc, no `Cargo.toml` line added) parser
+  + rasterizer for a narrow, explicitly disclosed WMF record-opcode
+  allowlist: `META_SAVEDC`/`RESTOREDC` (`-1` form only),
+  `SETWINDOWORG`/`SETWINDOWEXT` (the device-independent coordinate
+  mapping -- both verified against the real MS-WMF spec pages to use
+  reversed `(Y,X)` parameter order, a documented quirk, not assumed from
+  memory), `SETMAPMODE`/`SETPOLYFILLMODE`/`SETROP2` (`R2_COPYPEN` only),
+  `MOVETO`/`LINETO`, `RECTANGLE`/`ELLIPSE` (`(Bottom,Right,Top,Left)`
+  order, also spec-verified), `POLYGON`/`POLYLINE`/`POLYPOLYGON` (normal
+  `(X,Y)` `PointS` order, also verified), `CREATEPENINDIRECT`/
+  `CREATEBRUSHINDIRECT` (solid or null only -- no hatch/dash/pattern),
+  `SELECTOBJECT`/`DELETEOBJECT` (GDI's own documented "smallest free
+  index" object-table reuse rule, implemented and unit-tested), and
+  `ESCAPE` (unconditionally ignored -- MS-WMF's own documented behavior
+  for an unrecognized escape function, not a guess). **All-or-nothing
+  contract, stronger than the ticket strictly required**: the moment any
+  record/parameter falls outside this allowlist, `decode_wmf` returns
+  `None` and discards everything painted so far -- never a partial
+  canvas, because a confidently-wrong partial vector rendering is exactly
+  the "worse than the honest hatch" failure mode a crash-free-but-
+  incomplete render would still risk. Rasterizes via this crate's own
+  already-pinned `tiny-skia` (`=0.12.0`, no simd, scalar highp -- the
+  same determinism foundation the Hundred-thirty-fifth run's own
+  subpixel-stroke work already proved for this exact crate), not a
+  hand-rolled scanline filler -- correct fill-rule (`ALTERNATE`/
+  `WINDING`) support and antialiasing for free. The one output-affecting
+  integer rounding decision (canvas pixel size from a possibly-*negative*
+  `window_ext` -- GDI's own well-defined "Y-up logical space" mechanism)
+  goes through a new `round_ratio` wrapper that sign-normalizes before
+  calling `xenon_layout::math::round_emu` -- ARCH-REQ-18's single
+  rounding site, not a second rule.
+
+  **Corpus opcode calibration before finalizing scope** (per the ticket's
+  own "search the corpus yourself... before committing to scope"): a
+  byte-level opcode histogram over all 13 real WMF fixtures. Confirms
+  `META_ESCAPE`/`SAVEDC`/`SETPOLYFILLMODE`/`SETROP2` earn their place (real
+  files call them before any drawing) and that `META_PATBLT` (the 4th most
+  common opcode corpus-wide, 353 occurrences) was correctly left out of
+  scope this round since its only real users are the already-unreachable
+  ActiveX fixtures. **`poi_customGeo/image6.wmf` (93 records) decodes
+  fully** under this scope and is this round's real validation case --
+  its own negative `window_ext.y` (`(871,-1004)`) is the worked example
+  that grounded the coordinate-mapping formula, reproducing the file's own
+  Aldus Placeable Header bounding box exactly on both axes with no
+  special-casing for the sign. The ticket's own flagship `poi_alterman_
+  security/image5.wmf` was traced record-by-record too and does **not**
+  fully decode under this scope (bails at record #10, an opcode `0x00F7`
+  outside the allowlist) -- disclosed, not hidden, even though it would
+  not have mattered anyway (wrong slide).
+
+  **Wired in** exactly where the ticket asked: `crates/xenon-raster/src/
+  render.rs`'s `decode_paintable_image` dispatch chain extended from
+  `decode_png -> decode_jpeg -> decode_gif -> sniff_metafile` to insert
+  `decode_wmf` as a fourth real-decode attempt before the hatch fallback
+  -- tried first, `sniff_metafile`/`metafile_placeholder` only reached
+  when `decode_wmf` itself declines (EMF always; a WMF using an
+  unsupported record). EMF is untouched, exactly as scoped.
+
+  **Real-fixture visual evidence** (no captured ground truth exists for
+  non-slide-1 slide numbers, so this is structural/pixel-content
+  evidence, not a pixel-diff percentage): `poi_customGeo` slide 28
+  before/after -- confirmed, by actually reverting and restoring the one-
+  line `render.rs` dispatch wiring via a saved patch (not `git stash`,
+  the shared-worktree hazard this repo's own discipline warns against)
+  and rebuilding both ways, that the rendered picture goes from **exactly
+  2 distinct non-background colors** (the hatch placeholder's own fixed
+  amber/gray palette, confirmed) to **501 distinct, non-collinear
+  colors** (grays from black to white plus genuine blues) once
+  `decode_wmf` is wired in -- a real, concrete, reproduced-both-ways
+  before/after, not just logical inference. **Own test-authoring bug
+  caught mid-round**: the first draft of the two new `render_e2e.rs`
+  tests used `render_slide_png` -- discovered, only once its result
+  stubbornly kept showing exactly 2 colors even with `decode_wmf`
+  correctly wired in, to be a *different*, simpler test-only helper
+  (`crate::render`'s own doc comment: "never meant to reproduce a
+  slide's real appearance", every shape an unconditional black-outline
+  box, no fills/images resolved at all) -- not the bug I first assumed
+  was in the decoder. Fixed by switching both new tests to
+  `render_slide_png_with_theme`, this crate's own documented "current
+  richest render entry point," the exact function the CLI itself calls.
+  Root-caused before changing the decoder itself on the strength of a
+  false lead, not after -- worth recording since it is exactly the kind
+  of self-correction this project's own honesty norms ask for.
+
+  **Determinism (LR-INV-2)**: `cargo test -p xenon-raster --lib wmf::`,
+  9/9 passing, including `decoding_the_same_bytes_three_times_is_byte_
+  identical` (hashes-equivalent field-for-field `ImagePaint` comparison)
+  and a real-fixture sibling in `crates/xenon-core/tests/render_e2e.rs`,
+  `real_world_poi_customgeo_slide28_wmf_render_is_byte_identical_across_
+  three_runs` (three full slide renders of the real corpus file, byte-
+  identical PNG output) -- both green.
+
+  **Tests added**: 9 unit tests in `crates/xenon-raster/src/wmf.rs`
+  (`decodes_a_solid_rectangle_and_paints_its_own_brush_color_in_the_
+  interior`, `a_corner_outside_the_rectangle_stays_transparent`,
+  `decoding_the_same_bytes_three_times_is_byte_identical`,
+  `bails_on_a_hatched_brush_style_rather_than_guessing`,
+  `bails_on_a_text_record_rather_than_rendering_a_partial_canvas`,
+  `object_table_reuses_the_lowest_freed_index_per_gdi_semantics`,
+  `negative_window_extent_flips_the_y_axis_without_special_casing`, plus
+  2 signature-rejection tests), a hand-built minimal WMF byte stream per
+  test following the `crate::placeholder`/`crate::image::decode_gif`
+  established pattern (`build_minimal_emf`-style helpers). 2 new e2e
+  tests in `crates/xenon-core/tests/render_e2e.rs` against the real
+  `poi_customGeo.pptx` fixture (`test_examples_pptx_or_skip` pattern):
+  the color-diversity/hatch-absence structural check above, and the
+  three-render determinism check.
+
+  **Own resource-ceiling bug found and fixed before landing**: the first
+  draft of `read_point_list`/`read_poly_polygon` called
+  `Vec::with_capacity` from attacker-controlled declared point counts
+  *before* validating those counts against the record's own actual byte
+  length -- individually cheap (`i16`/`u16` max), but `POLYPOLYGON`'s
+  nested structure (up to 65,535 sub-polygons, each independently up to
+  32,767 points) could have compounded into a large upfront allocation a
+  hostile file's own bytes never actually backed. Fixed by validating
+  each declared count's exact byte cost against `params.len()` before any
+  `with_capacity` call (MEDIA-REQ-4(e)) -- caught by self-review, not a
+  test failure, disclosed here per this project's honesty norms.
+
+  Full `cargo test -p xenon-raster --lib`: **231 passed, 0 failed**
+  (222 pre-existing + 9 new `wmf::` tests, all green). Full `cargo test
+  -p xenon-core --test render_e2e`: **81 passed, 4 failed** -- every one
+  of the 4 failures (`real_world_clr_map_ovr_present_but_inert_...`,
+  `real_world_lo_sd_tdf114848_..._bold_wordart_...`,
+  `real_world_poi_alterman_security_..._italic_...`,
+  `real_world_poi_pptx2svg_..._underline_and_strike_...`) matches, by
+  exact name, the pre-existing failures the Hundred-thirty-fourth/
+  -thirty-fifth run entries already disclosed as not byte-exact --
+  reproduced here unchanged, not introduced by this round; the two new
+  WMF tests are both in the 81 passing. (One previously-listed pre-
+  existing failure, `real_world_poi_pptx2svg_..._background_blip_fill_...`,
+  no longer appears -- fixed by some other concurrent session between
+  that run and this worktree's own `b7a5b93` base, not this round's own
+  work; noted, not claimed.) `cargo build --release -p xenon-cli` clean.
+  Zero new warnings from this round's own code (the pre-existing
+  `xenon-model`/`xenon-core` dead-code and unused-`Result` warnings
+  observed during this run's own builds are unrelated and pre-existing,
+  not touched).
+
+  **Determinism, proven at the CLI level too, not just the Rust test
+  level**: `poi_customGeo` slide 28 rendered three times via
+  `target/release/xenon.exe render ... -o run{1,2,3}.png`, sha256
+  identical across all three
+  (`b0d393001f315fc0a03ced3819b9f145b81fb5bea5ae1309d6730a02391b5d96`).
+  All 19 of this corpus's own WMF/EMF ground-truth fixtures rendered
+  twice each (slide 1, `--scale 1.0`): every pair sha256-identical.
+
+  **Scope discipline honored**: EMF untouched, `META_PATBLT`/text/
+  embedded-raster/clipping/dash-patterns/hatch-brushes all explicitly out
+  of scope and bail correctly rather than approximate; the `mc:
+  AlternateContent`/ActiveX-`p:controls`/layout-OLE-inheritance gap this
+  run surfaces is disclosed as a real, separate, larger follow-up, not
+  attempted.
 - **Hundred-thirty-fifth run** (branch `fidelity9/subpixel-strokes`,
   isolated worktree off `beab63a`): subpixel stroke positioning, driven
   by a downstream request whose premise was "PowerPoint antialiases a 1px

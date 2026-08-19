@@ -23,7 +23,15 @@
 //! left this list when `crate::image::decode_gif` promoted it to a real
 //! decoder, `docs/decisions/media-intake-004-gif-raster-decode.md`; see
 //! [`sniff_metafile`]'s own doc comment for why only EMF/WMF are
-//! recognized here).
+//! recognized here). **WMF (only — not EMF) has since gained a real,
+//! narrow-subset decode too**: `crate::wmf::decode_wmf`,
+//! `docs/decisions/media-intake-005-wmf-vector-decode.md`, tried before
+//! this module's own fallback at `xenon_raster::render`'s dispatch site.
+//! This module's own `metafile_placeholder` hatch remains the correct,
+//! unchanged behavior for every EMF (unconditionally) and for any WMF
+//! `decode_wmf` itself declines (a record type or parameter outside its
+//! own disclosed allowlist) — nothing in this file changed to make that
+//! true, `decode_wmf` simply now runs first in the chain.
 //!
 //! **Scope, stated plainly, same posture as [`crate::image`]'s own doc
 //! comment**: this module never parses a single metafile *record* — no
