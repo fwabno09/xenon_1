@@ -713,6 +713,135 @@
   stroke work were not touched at all, and did not need to be -- this
   fixture's remaining diff is a fill/background-luminance question, not
   a stroke-geometry one.
+- **Hundred-fortieth run** (branch `fidelity10/abr-linebreak`,
+  isolated worktree off `b7a5b93`): `a:br` (ECMA-376 §21.1.2.2.1
+  `CT_TextLineBreak`) as a real forced line break, driven by a real-file
+  bug report on `Test_Examples/pptx/
+  poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx` slide1's title (`<a:r>
+  Math 260</a:r><a:br/><a:r>Foundations of Geometry</a:r>`): Xenon
+  concatenated the two runs with no space or break at all
+  ("Math 260Foundations of Geometry") and wrapped it wherever the greedy
+  line-filler landed, not at the authored break.
+
+  **Root cause was NOT at lift** — contrary to this ticket's own initial
+  hypothesis, `crates/xenon-model/src/lift.rs`'s `run_fields` already
+  typed `a:br` as `RunKind::LineBreak` (tested,
+  `crates/xenon-model/tests/lift_p0.rs::field_and_break_runs_lift`). The
+  real gap was two layers downstream: `xenon_core::text::ResolvedTextRun`
+  carried no field recording which run was a break, so `xenon_core::
+  render::build_glyph_runs`/`wrap_multi_run_paragraph` silently
+  concatenated every run's text (including the break's own `""`) into one
+  `para_text` with no delimiter at all.
+
+  **Landed** (`crates/xenon-core/src/text.rs`, `crates/xenon-core/src/
+  render.rs`):
+  - `ResolvedTextRun::is_line_break: bool`, set in
+    `resolve_paragraph_text_runs` from `RunKind::LineBreak` — `false` for
+    every `a:r`/`a:fld`, including empty-text ones (not a reliable
+    line-break test on its own).
+  - `build_glyph_runs` now splits each paragraph's own run group into
+    `a:br`-delimited **segments** before either wrap function ever sees
+    it: the break run stays as the trailing (already-zero-width) entry of
+    the segment it closes, so a paragraph with no `a:br` at all yields
+    exactly one segment identical to the whole group (strict
+    generalization, not a fork — full corpus/unit coverage below backs
+    this). Each segment still wraps normally via the existing
+    `wrap_multi_run_paragraph`/`wrap_single_run_paragraph` machinery if
+    it's too wide, but a break itself always starts a new line regardless
+    of remaining width (proven directly by
+    `build_glyph_runs_a_hard_break_forces_a_new_line_even_when_the_whole_paragraph_easily_fits_the_shape_width`).
+    A trailing `a:br` (paragraph's own last run) still yields one further
+    blank final segment, backfilled with a clone of the break's own
+    already-resolved `ResolvedTextRun` (real `a:rPr`-resolved size/color,
+    ECMA's "properties for text typed after the break" convention — not a
+    fabricated fallback). `is_last_line` (justification) is scoped to the
+    paragraph's own *last* segment, not each segment's own last line — an
+    earlier segment's line still gets justified because the paragraph
+    keeps going past its own break. `a:pPr/a:spcBef`/`a:spcAft` (resolved
+    once per true paragraph, outside the split) never applies between two
+    segments of the same paragraph, matching ECMA's line-break/
+    paragraph-break distinction.
+  - Autofit interaction (ticket's own open question): confirmed
+    **separate, pre-existing, out-of-scope** — `xenon_layout::autofit::
+    recompute_font_scale` is not wired into any render entry point (that
+    module's own doc comment already says so), and this fixture's
+    `<a:normAutofit/>` has no cached `@fontScale`, so Xenon renders it
+    fully unscaled both before and after this fix. The ticket's own
+    "noticeably smaller font" description was not reproduced at the
+    resolved-`sz_centipt` level (unchanged by this fix either way);
+    disclosed, not fixed here (scope discipline: this ticket is `a:br`
+    only).
+
+  **Measured** (`target/release/xenon.exe render --slide 1`, mean abs
+  channel diff / % pixels max-channel-diff > 20, vs real PowerPoint 16.0
+  COM exports in `Test_Examples/pptx/`; corpus search found 8 fixtures
+  with `<a:br` in slide1.xml):
+
+  | fixture | before | after |
+  |---|---|---|
+  | poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1 (ticket fixture) | 13.732 / 34.674% | 13.381 / 34.152% |
+  | lo_oox_testTdf157019_objPlaceholderCustomShape | 0.956 / 0.703% | 0.846 / 0.639% |
+  | lo_sd_tdf114848 | 15.871 / 23.744% | 15.993 / 23.765% |
+  | poi_KEY02 | 3.894 / 5.812% | 3.583 / 5.405% |
+  | poi_aascu.org_hbcu_leadershipsummit_cooper_ | 4.394 / 4.838% | 3.748 / 4.312% |
+  | poi_aptia | 5.737 / 4.670% | 5.778 / 4.699% |
+  | poi_smartart-simple | 23.654 / 34.808% | 23.231 / 34.274% |
+  | poi_with_japanese | 1.846 / 1.692% | 1.846 / 1.692% |
+
+  The ticket fixture's whole-image % barely moves despite the fix being
+  visibly, structurally correct (hand-cropped visual check: "Math 260" /
+  "Foundations of Geometry" on two right-aligned lines, matching the real
+  export exactly) — that slide's canvas is a busy scanned-manuscript photo
+  background that dominates the pixel-diff metric regardless of title-text
+  correctness. `lo_sd_tdf114848` and `poi_aptia` show a small (<0.03
+  percentage point) uptick despite also being visibly, structurally
+  correct after the fix (hand-verified crops) — both interact with
+  pre-existing, out-of-scope issues (WordArt gradient-fill text not
+  rendered; font-substitution width variance), not a defect in the `a:br`
+  logic itself, reported honestly rather than hidden.
+
+  **Tests added**: `crates/xenon-model/tests/lift_p0.rs::
+  run_break_run_lifts_with_a_hard_break_strictly_between_two_text_runs`
+  (the exact real-file `a:r`/`a:br`/`a:r` pattern, lift level);
+  `crates/xenon-core/src/text.rs::tests::
+  resolve_slide_text_runs_flags_an_a_br_run_as_a_hard_line_break`
+  (`is_line_break` resolution); three tests in `crates/xenon-core/src/
+  render.rs::build_glyph_runs_wrapping_tests` (hard break forces a new
+  line despite fitting width; trailing break reserves a blank final line;
+  justification scoped to the paragraph's own last segment); real-fixture
+  pixel test `crates/xenon-core/tests/render_e2e.rs::
+  geomlec1_title_a_br_paints_two_distinct_lines_not_one_merged_run` (exact
+  resolved text color sampled from the real theme chain, row-banded
+  against the actual rendered PNG — 2 distinct ink bands with a real gap,
+  second band width > 1.5x the first, ruling out both "still merged" and
+  "wrapped at the wrong point").
+
+  **Regression check**: `cargo test -p xenon-core --test render_e2e
+  --no-fail-fast` — 80 passed, 4 failed (+ 1 new test of mine passing).
+  All 4 failures reproduced identically on clean `HEAD` with this ticket's
+  changes fully reverted (`real_world_lo_sd_tdf114848_slide1_bold_wordart_
+  paints_more_ink_than_the_same_shape_would_unbolded`,
+  `real_world_clr_map_ovr_present_but_inert_on_the_only_real_file_close_
+  to_exercising_it`, `real_world_poi_alterman_security_slide1_subtitle_
+  italic_paints_differently_than_the_same_shape_would_unitalicized`,
+  `real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_
+  than_forced_off`) — confirmed pre-existing, not caused by this change.
+  `cargo test -p xenon-model --lib` (3/3) and `--test lift_p0` (60/60,
+  including the new test above) both green; `cargo test -p xenon-core
+  --lib` 766/766 green (including all 4 new unit tests above, explicitly
+  re-run by name to confirm).
+
+  **Process note for whoever reads this next**: mid-session, several Edit
+  calls were mistakenly targeted at the shared `C:\Code\Xenon` checkout
+  instead of this isolated worktree (twice) — caught and fully recovered
+  (patch-extracted into this worktree; shared checkout restored to exactly
+  its prior state, including surgically preserving a different concurrent
+  session's own in-flight `defaultTextStyle` shadow-fallback edit to
+  `xenon-core/src/text.rs` that had landed there in the interim). Verified
+  by diffing this worktree against `C:\Code\Xenon` file-by-file before and
+  after cleanup. No other session's work was lost; flagging this here in
+  case any residue surfaces later.
+
 - **Hundred-thirty-fifth run** (branch `fidelity9/subpixel-strokes`,
   isolated worktree off `beab63a`): subpixel stroke positioning, driven
   by a downstream request whose premise was "PowerPoint antialiases a 1px

@@ -120,7 +120,7 @@ use xenon_layout::shape::{shapeable_text, RustybuzzShaper, ShapedGlyphEmu, Shape
 use xenon_model::object_id::ObjectId;
 use xenon_model::tree::{
     AlignKind, AnchorKind, Autofit, AutofitKind, BodyPr, BulletKind, ColorSpec, ColorValue,
-    Paragraph, PctOrPts, PhRef, Shape, ShapeNode, ShapeTree, StrikeKind, UnderlineKind,
+    Paragraph, PctOrPts, PhRef, RunKind, Shape, ShapeNode, ShapeTree, StrikeKind, UnderlineKind,
 };
 use xenon_raster::backend::TextDecoration;
 use xenon_raster::glyph::font_summary;
@@ -257,6 +257,26 @@ pub struct ResolvedTextRun {
     /// zero-advance) slot rather than vanishing from [`Self::run_index`]'s
     /// own dense sequence.
     pub text: String,
+    /// Whether this run is `a:br` (ECMA-376 §21.1.2.2.1 `CT_TextLineBreak`,
+    /// [`xenon_model::tree::RunKind::LineBreak`]) — a **forced line break
+    /// within this paragraph**, not a paragraph boundary and not an
+    /// ordinary greedy-wrap point. `false` for every `a:r`/`a:fld` run
+    /// (including one with empty text). [`Self::text`] is always `""` when
+    /// this is `true` (`RunKind::LineBreak` never carries a character —
+    /// see that variant's own doc comment), but the reverse is not a
+    /// reliable test: an ordinary `a:r` can just as well decode to `""`.
+    /// `xenon_core::render::build_glyph_runs` reads this to split one
+    /// paragraph's own run group into hard-break-delimited segments, each
+    /// wrapped independently — see that function's own doc comment for the
+    /// full mechanics. [`Self::sz_centipt`]/[`Self::color`]/[`Self::shadow`]
+    /// still resolve normally for a break run, off its own `a:rPr` exactly
+    /// like any other run (ECMA's "properties for text typed after the
+    /// break" convention, the same one `a:endParaRPr` uses at a true
+    /// paragraph boundary) — a caller that needs to size a blank line
+    /// immediately following a break (e.g. a trailing `a:br` with no run
+    /// after it) reads those fields off this same entry rather than
+    /// guessing a fallback size.
+    pub is_line_break: bool,
     /// This run's own `a:rPr@sz`, or [`DEFAULT_SZ_CENTIPT`] when absent —
     /// resolved **per run** now, not hoisted from the paragraph's first
     /// run onto every later one. When the owning shape's own `a:bodyPr`
@@ -2980,6 +3000,7 @@ fn resolve_paragraph_text_runs(
                 paragraph_index,
                 run_index,
                 text: run.text.clone(),
+                is_line_break: matches!(run.kind, RunKind::LineBreak),
                 sz_centipt,
                 color,
                 glyphs_emu,
@@ -3011,6 +3032,23 @@ mod tests {
         Run {
             kind: RunKind::Text,
             text: text.to_string(),
+            t: None,
+            r_pr,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        }
+    }
+
+    /// An `a:br` (`RunKind::LineBreak`) stand-in -- always empty text (that
+    /// invariant is enforced upstream at lift, not re-checked here), same
+    /// shape as [`run_with`] otherwise, including a real `r_pr` so a test
+    /// can exercise the ECMA "properties for text typed after the break"
+    /// convention a break's own `a:rPr` carries.
+    fn line_break_run_with(r_pr: Option<RunProps>) -> Run {
+        Run {
+            kind: RunKind::LineBreak,
+            text: String::new(),
             t: None,
             r_pr,
             unknown_attrs: vec![],
@@ -3984,6 +4022,52 @@ mod tests {
             runs[1].glyphs_emu.is_empty(),
             "an empty-text run must shape to zero glyphs, not fabricate any"
         );
+    }
+
+    /// The real `Test_Examples/pptx/
+    /// poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx` slide1 title
+    /// pattern: `<a:r>Math 260</a:r><a:br><a:rPr sz="..."/></a:br><a:r>
+    /// Foundations of Geometry</a:r>` in one paragraph. Before
+    /// [`ResolvedTextRun::is_line_break`] existed, an `a:br` run resolved
+    /// indistinguishably from an ordinary empty-text `a:r` (the previous
+    /// test above), so nothing downstream could tell the two apart -- this
+    /// pins the field this fix adds.
+    #[test]
+    fn resolve_slide_text_runs_flags_an_a_br_run_as_a_hard_line_break() {
+        let (clr_map, scheme) = empty_clr_map_and_scheme();
+        let break_rpr = r_pr_with_sz_and_color(Some(2000), None);
+        let body = text_body(vec![para_with_runs(vec![
+            run_with("Math 260", None),
+            line_break_run_with(Some(break_rpr)),
+            run_with("Foundations of Geometry", None),
+        ])]);
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body("a#1", Some(body))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let runs = resolve_slide_text_runs(&tree, &clr_map, &scheme);
+        assert_eq!(runs.len(), 3, "text/break/text -- none merged, none dropped");
+        assert_eq!(runs[0].text, "Math 260");
+        assert!(
+            !runs[0].is_line_break,
+            "an ordinary a:r must never be flagged as a hard break"
+        );
+        assert_eq!(runs[1].text, "", "a:br always decodes to empty text");
+        assert!(
+            runs[1].is_line_break,
+            "the middle run is RunKind::LineBreak and must be flagged"
+        );
+        assert_eq!(
+            runs[1].sz_centipt, 2000,
+            "a break's own a:rPr@sz still resolves normally, off the same \
+             chain any other run's size does -- ECMA's \"properties for \
+             text typed after the break\" convention, relevant to a \
+             caller sizing a blank line immediately after a trailing break"
+        );
+        assert_eq!(runs[2].text, "Foundations of Geometry");
+        assert!(!runs[2].is_line_break);
     }
 
     #[test]
