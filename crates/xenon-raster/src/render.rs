@@ -1478,6 +1478,20 @@ fn paint_scene(
                     }
                 }
             }
+            PathKind::ChartLineSegment { .. } => {
+                // `xenon_core::chart`'s own line/scatter series connecting
+                // segments — one straight diagonal of this shape's own
+                // box, stroke-only (a segment has no interior to fill).
+                // Reuses `stroke_quad_curve` with a degenerate (straight)
+                // cubic rather than adding a dedicated polyline primitive
+                // — see `PathKind::chart_line_segment_curve_points`'s own
+                // doc comment.
+                if let Some(stroke) = stroke {
+                    if let Some(points) = kind.chart_line_segment_curve_points() {
+                        backend.stroke_quad_curve(&quad, &points, stroke, width_px, style);
+                    }
+                }
+            }
         }
         // Painted last, on top of this shape's own fill/stroke (RN-REQ-17
         // — within one shape, not across shapes). A shape may have
