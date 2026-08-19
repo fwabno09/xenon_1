@@ -10,6 +10,23 @@
 //! **not** done here; that is a second, separate integration slice this
 //! run leaves honestly open, not silently folded in.
 //!
+//! **Later widening**: [`DiagnosticClass`] grew four more variants
+//! (`InvalidValue`, `PlaceholderOrphan`, `DuplicateId`,
+//! `AutofitMismatch`) from Appendix E's own "Detail-field dictionaries
+//! (per class, normative)" section -- the taxonomy slots the
+//! semantic-oracle's 42-check battery (spec06.tex "Semantic-oracle check
+//! enumeration") needs. That same round closed the "second, separate
+//! integration slice" named above for exactly one of these upstream-
+//! sourced classes: `xenon_core::verify::map_duplicate_id` now maps
+//! `xenon_model::diag::Diagnostic::DuplicateId` into a real
+//! `DiagnosticClass::DuplicateId` record. `invalid-value`'s own upstream
+//! diagnostic (`xenon_model::diag::Diagnostic::InvalidValue`) remains
+//! unmapped, and `placeholder-orphan`/`autofit-mismatch` have no upstream
+//! detector at all yet -- see each variant's own doc comment for its
+//! exact wired/unwired state, the same "taxonomy first, detector later"
+//! precedent `DiagnosticClass::UnsupportedFeature` already set before its
+//! own detector landed.
+//!
 //! **Spec self-contradictions this module had to pick a reading for**
 //! (recorded here, not just in the PROGRESS.md entry, since the reading
 //! is load-bearing for every field name below):
@@ -88,9 +105,28 @@ impl Severity {
 }
 
 /// The nine v0.1 diagnostic classes (spec06.tex "Diagnostic class
-/// registry (normative; full)"). Declared in the registry table's own
-/// row order so the derived [`Ord`] *is* the "class enum order" the
-/// "Report assembly order" section sorts by.
+/// registry (normative; full)"), plus four more from Appendix E's own
+/// "Detail-field dictionaries (per class, normative)" section
+/// (`appendix/appE.tex:346-367`) that this later widening adds. Declared
+/// in the registry table's own row order for the first nine so the
+/// derived [`Ord`] *is* the "class enum order" the "Report assembly
+/// order" section sorts by; the four additions are appended after in the
+/// order that dictionary section itself lists them (`invalid-value` on
+/// its own, then the bundled "placeholder-orphan / duplicate-id /
+/// autofit-mismatch" subsection, in that literal order) -- a documented
+/// choice, not a normative one, since no registry-table row order exists
+/// yet for classes the registry table itself predates (DX-INV-1: additive
+/// with a schema-minor bump, so their relative sort position is new
+/// territory, not a restatement of an existing rule).
+///
+/// **This widening's own provenance**: spec06.tex's "Semantic-oracle
+/// check enumeration (the 42)" section names `duplicate-id` (sem-11),
+/// `invalid-value` (sem-14..42's dominant failure class),
+/// `placeholder-orphan` (sem-08..10), and `autofit-mismatch` (sem-28..30)
+/// among the 42 checks that battery owns -- these four variants are the
+/// taxonomy slots that battery's own failure classes need and did not
+/// have before this widening. See each variant's own doc comment for its
+/// detail-field dictionary and severity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DiagnosticClass {
     Overflow,
@@ -102,6 +138,99 @@ pub enum DiagnosticClass {
     FontSubstitution,
     UnsupportedScript,
     UnsupportedFeature,
+    /// SPEC-01 §"Part-name normalization & classification" / Appendix E's
+    /// `invalid-value` detail dictionary (`appendix/appE.tex:362-363`): a
+    /// value that parses but is not usable as declared -- absorbed
+    /// safely, never escalated. `detail` is a closed set: `attr`
+    /// (required; element/attr path), `raw` (required; capped 256 bytes,
+    /// escaped), `handling` (required;
+    /// `"attribute_ignored_default_used"|"clamped"|"element_skipped"`),
+    /// `clamped_to` (required only when `handling == "clamped"`).
+    /// Severity is fixed `info` (Appendix E's "Severity policy rationale":
+    /// "the producer's bug, absorbed safely; escalation would punish the
+    /// wrong party").
+    ///
+    /// Sourced upstream by
+    /// [`xenon_model::diag::Diagnostic::InvalidValue`] (already pushed at
+    /// lift time for several DM-A1/DM-A2 anomalies) and named by
+    /// several of the semantic-oracle's 42 checks (sem-14..sem-30,
+    /// sem-37..sem-42) as their dominant failure class. **Taxonomy only
+    /// in this slice** -- no mapping pass from the upstream diagnostic is
+    /// wired yet (mirrors [`DiagnosticClass::UnsupportedFeature`]'s own
+    /// pre-wiring state before its detector landed).
+    InvalidValue,
+    /// SPEC-01 DM-A2 / Appendix E's `placeholder-orphan` detail
+    /// dictionary (`appendix/appE.tex:364-365`): a slide placeholder
+    /// (`p:ph`) whose `idx`/`type` has no matching layout placeholder, so
+    /// the master chain is used instead (semantic-oracle checks
+    /// sem-08..sem-10: "orphan placeholders flagged"). `detail` is a
+    /// closed, fully required set: `ph_type`, `ph_idx`,
+    /// `layout_has_match` (Appendix E's own dictionary: "Presence rules
+    /// for all three [classes] are total (every listed field required)").
+    ///
+    /// **Severity is an unresolved spec self-contradiction, recorded
+    /// rather than silently picked** (unlike this file's other picked
+    /// contradictions, no detector reads this yet, so nothing on the wire
+    /// depends on the answer today): Appendix E's own worked example
+    /// (`appendix/appE.tex:306-308`) labels this class `(info)`, but the
+    /// same appendix's "Class quick-reference" card
+    /// (`appendix/appE.tex:376`) labels it `(warning)`, and its "Severity
+    /// policy rationale" section (`appendix/appE.tex:367`) omits
+    /// `placeholder-orphan` entirely -- unlike every other class in that
+    /// section, which each get an explicit argued reason. A future
+    /// detector for this class must pick a reading and document it here,
+    /// the same way this file's own top-of-file comment already had to
+    /// for `contrast`.
+    ///
+    /// **Taxonomy only in this slice** -- no detector wired (mirrors
+    /// [`DiagnosticClass::UnsupportedFeature`]'s own pre-wiring state).
+    PlaceholderOrphan,
+    /// SPEC-01 §5 / B.4 / DM-A1 step 4 -- Appendix E's `duplicate-id`
+    /// detail dictionary (`appendix/appE.tex:364-365`): a `p:cNvPr@id`
+    /// value repeated within one part; the first occurrence keeps its
+    /// derived [`ObjectId`], every later one takes a deterministic
+    /// `:dup<ordinal>` suffix (semantic-oracle check sem-11: "cNvPr ids
+    /// unique per part (else :dup path taken)"). `detail` is a closed,
+    /// fully required set: `cnvpr_id` (the repeated authored id),
+    /// `ordinal` (1-based; the first duplicate is `1`), `suffix` (the
+    /// literal string `:dup<ordinal>` actually assigned). Severity is
+    /// fixed `warning` (Appendix E's "Severity policy rationale":
+    /// "identity ambiguity threatens agent addressing").
+    ///
+    /// **Real detector wired this round** (see
+    /// `xenon_core::verify::map_duplicate_id`): the detection itself
+    /// already existed at the model/lift layer
+    /// ([`xenon_model::diag::Diagnostic::DuplicateId`], pushed by
+    /// `xenon_model::lift::Ctx::alloc_id` since DM-A1 was first
+    /// implemented) but its per-part local list was never read past lift
+    /// time before this round -- exactly the "detection site is
+    /// upstream, the reporting contract lives here" split
+    /// `xenon_core::verify::map_broken_reference`'s own doc comment
+    /// already established for `broken-reference`, applied here to the
+    /// case spec06.tex's own DX-A6 paragraph names for `duplicate-id`
+    /// specifically.
+    DuplicateId,
+    /// SPEC-04 LR-A5 / Appendix E's `autofit-mismatch` detail dictionary
+    /// (`appendix/appE.tex:364-365`): a shape's stored `a:normAutofit`
+    /// scale disagrees with the scale this engine would recompute from
+    /// the shape's current text/box -- evidence the file's own stored
+    /// claim is stale after an edit (semantic-oracle checks sem-28..30
+    /// cover the adjacent `normAutofit`/`spAutoFit` structural checks;
+    /// this class is the *value* divergence, not a *presence* conflict).
+    /// `detail` is a closed, fully required set: `stored_font_scale`,
+    /// `recomputed_font_scale` (both thousandths-of-percent integers,
+    /// matching `a:normAutofit@fontScale`'s own units), `note`
+    /// (free-form context, e.g. `"text_mutated_this_session"`). Severity
+    /// is fixed `warning` (Appendix E's "Severity policy rationale":
+    /// "stored-vs-recomputed divergence after edits means the file's own
+    /// claim is stale").
+    ///
+    /// **Taxonomy only in this slice** -- no detector wired. Blocked on
+    /// the same gap `xenon_core::verify`'s own top-of-file doc comment
+    /// already names for `overflow`: recomputing an autofit scale needs
+    /// `xenon-layout`'s autofit bisection, which that crate's own doc
+    /// comment lists among its unimplemented pieces.
+    AutofitMismatch,
 }
 
 impl DiagnosticClass {
@@ -126,13 +255,20 @@ impl DiagnosticClass {
         DiagnosticClass::FontSubstitution,
         DiagnosticClass::UnsupportedScript,
         DiagnosticClass::UnsupportedFeature,
+        DiagnosticClass::InvalidValue,
+        DiagnosticClass::PlaceholderOrphan,
+        DiagnosticClass::DuplicateId,
+        DiagnosticClass::AutofitMismatch,
     ];
 
-    /// The frozen v0.1 class count (spec06.tex "Diagnostic class registry
-    /// (normative; full)" -- nine rows). Additions are additive with a
+    /// The v0.1 class count widened to thirteen: the original nine
+    /// (spec06.tex "Diagnostic class registry (normative; full)") plus
+    /// the four Appendix E adds in its "Detail-field dictionaries (per
+    /// class, normative)" section (`InvalidValue`, `PlaceholderOrphan`,
+    /// `DuplicateId`, `AutofitMismatch`). Additions are additive with a
     /// schema minor bump (DX-INV-1), so this widening is a deliberate,
     /// visible edit, never an inferred one.
-    pub const COUNT: usize = 9;
+    pub const COUNT: usize = 13;
 
     /// This class's slot in [`DiagnosticClass::ALL`]. Written as an
     /// explicit `match` rather than a `position()` search so the mapping
@@ -151,6 +287,10 @@ impl DiagnosticClass {
             DiagnosticClass::FontSubstitution => 6,
             DiagnosticClass::UnsupportedScript => 7,
             DiagnosticClass::UnsupportedFeature => 8,
+            DiagnosticClass::InvalidValue => 9,
+            DiagnosticClass::PlaceholderOrphan => 10,
+            DiagnosticClass::DuplicateId => 11,
+            DiagnosticClass::AutofitMismatch => 12,
         }
     }
 
@@ -175,6 +315,10 @@ impl DiagnosticClass {
             DiagnosticClass::FontSubstitution => "font-substitution",
             DiagnosticClass::UnsupportedScript => "unsupported-script",
             DiagnosticClass::UnsupportedFeature => "unsupported-feature",
+            DiagnosticClass::InvalidValue => "invalid-value",
+            DiagnosticClass::PlaceholderOrphan => "placeholder-orphan",
+            DiagnosticClass::DuplicateId => "duplicate-id",
+            DiagnosticClass::AutofitMismatch => "autofit-mismatch",
         }
     }
 }
@@ -451,6 +595,68 @@ mod tests {
                 w[1]
             );
         }
+    }
+
+    #[test]
+    fn widened_classes_sort_after_every_original_registry_table_class() {
+        // The four widening additions are appended after the original
+        // nine (this file's own top-of-file "Later widening" note): no
+        // registry-table row order exists for them, but they must still
+        // sort strictly after the whole original set, never interleaved
+        // -- an interleaved `Ord` would silently reorder the original
+        // nine's own already-pinned "Report assembly order" positions.
+        let originals = [
+            DiagnosticClass::Overflow,
+            DiagnosticClass::Collision,
+            DiagnosticClass::OffSlide,
+            DiagnosticClass::Contrast,
+            DiagnosticClass::ReadingOrder,
+            DiagnosticClass::BrokenReference,
+            DiagnosticClass::FontSubstitution,
+            DiagnosticClass::UnsupportedScript,
+            DiagnosticClass::UnsupportedFeature,
+        ];
+        let widened = [
+            DiagnosticClass::InvalidValue,
+            DiagnosticClass::PlaceholderOrphan,
+            DiagnosticClass::DuplicateId,
+            DiagnosticClass::AutofitMismatch,
+        ];
+        for &orig in &originals {
+            for &new in &widened {
+                assert!(
+                    orig < new,
+                    "{orig:?} (original nine) must sort before {new:?} (widened four)"
+                );
+            }
+        }
+        for w in widened.windows(2) {
+            assert!(
+                w[0] < w[1],
+                "{:?} must sort before {:?} (this file's own declared widening order)",
+                w[0],
+                w[1]
+            );
+        }
+    }
+
+    #[test]
+    fn widened_classes_wire_strings_match_appendix_e(
+    ) {
+        // Appendix E's own worked examples (`appendix/appE.tex:299-325`)
+        // and Detail-field dictionaries section spell all four plainly,
+        // with no three-way disagreement like `contrast`'s -- pinned here
+        // so a future edit cannot silently rename the wire id.
+        assert_eq!(DiagnosticClass::InvalidValue.as_str(), "invalid-value");
+        assert_eq!(
+            DiagnosticClass::PlaceholderOrphan.as_str(),
+            "placeholder-orphan"
+        );
+        assert_eq!(DiagnosticClass::DuplicateId.as_str(), "duplicate-id");
+        assert_eq!(
+            DiagnosticClass::AutofitMismatch.as_str(),
+            "autofit-mismatch"
+        );
     }
 
     #[test]

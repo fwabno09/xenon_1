@@ -157,6 +157,28 @@
 //! matching the scope every other detector wired through this module
 //! already keeps.
 //!
+//! **This round's own addition: `duplicate-id` (sem-11 of spec06.tex's
+//! "Semantic-oracle check enumeration (the 42)"), the widened
+//! [`xenon_verify::diagnostic::DiagnosticClass`]'s first wired class.**
+//! [`map_duplicate_id`] maps every `xenon_model::diag::Diagnostic::
+//! DuplicateId` the per-slide lift pass already pushes into
+//! `lift_diags` (real since DM-A1 was first implemented -- `xenon_model
+//! ::lift::Ctx::alloc_id`, unread past lift time before this round) into
+//! a real `DiagnosticClass::DuplicateId` record, reconstructing the
+//! Appendix E detail dictionary's `ordinal`/`suffix` fields from a local
+//! per-part counter (see that function's own doc comment for why the
+//! reconstruction is provably exact, not a guess). This does **not**
+//! flip `oracles.semantic.status` to `ran`: that status has no partial
+//! form, and 1 real check out of the named battery's 42 is not "the
+//! oracle ran" by any reading of DX-REQ-19 -- the `reason` string states
+//! the honest fraction instead (see the `Oracles` construction below),
+//! matching the "no fabricated `ran` result" discipline every earlier
+//! round already kept even while landing real geometry/taxonomy
+//! detectors of its own. `invalid-value`, `placeholder-orphan`, and
+//! `autofit-mismatch` -- the other three classes this round's own enum
+//! widening added -- get no detector here: see each variant's own doc
+//! comment in `xenon_verify::diagnostic` for its exact unwired state.
+//!
 //! **What is still honestly missing** (this run's own scope line, not a
 //! silent gap): 3 of the 9 v0.1 detector classes (`off-slide`,
 //! `broken-reference`, `collision`, `reading-order`, `unsupported-script`,
@@ -175,9 +197,11 @@
 //! sub-checks (timing/`spid` targets, notes-slide links specifically, the
 //! `anim_target_missing`/`external_never_fetched` detail modes) are not;
 //! the `unsupported-feature` SPEC-15 grid and SPEC-05 RN-REQ-1a/1b
-//! sub-cases named above; every oracle (`semantic`/`geometry`/
-//! `perceptual` all report
-//! `not_run: not_implemented` -- never a fabricated `ran` result);
+//! sub-cases named above; every oracle still reports `status: not_run`
+//! (`geometry`/`perceptual` both still plain `not_implemented`/
+//! `raster:false`; `semantic` now names its real 1-of-42 fraction in its
+//! own `reason` string -- see this round's own addition, above -- but
+//! stays `not_run`, never a fabricated `ran`);
 //! `fontset_fp` (still hardcoded `"unset"` -- no fontset-fingerprint
 //! computation exists anywhere in this workspace yet); the input
 //! document's real SHA-256 is now wired through via
@@ -322,6 +346,66 @@ fn map_broken_reference(
     )
     .with_detail(detail)
     .with_hint(hint)
+}
+
+/// Map one upstream, already-computed
+/// [`xenon_model::diag::Diagnostic::DuplicateId`] into this crate's own
+/// SPEC-06 `DiagnosticClass::DuplicateId` taxonomy record (Appendix E's
+/// own detail dictionary -- `cnvpr_id`/`ordinal`/`suffix`, all required,
+/// `appendix/appE.tex:364-365`). This is the "second, separate
+/// integration slice" `xenon_verify::diagnostic`'s own top-of-file doc
+/// comment already named for `duplicate-id` specifically: the detection
+/// site ([`xenon_model::lift::Ctx::alloc_id`], at per-part lift time) and
+/// the reporting contract (this function) are deliberately different
+/// layers -- the same "detection site is upstream, reporting contract
+/// lives here" split [`map_broken_reference`]'s own doc comment already
+/// documents for `broken-reference`, applied here to the exact case
+/// spec06.tex's own DX-A6 paragraph names for `duplicate-id`, and to
+/// sem-11 of the "Semantic-oracle check enumeration (the 42)" battery
+/// ("cNvPr ids unique per part (else :dup path taken)").
+///
+/// `ordinal`/`suffix` are not carried by the upstream
+/// [`ModelDiagnostic::DuplicateId`] record itself (only `part` and
+/// `cnvpr_id` are) -- the caller ([`verify_package_cancellable`]'s own
+/// per-slide loop) reconstructs `ordinal` by counting, in the document
+/// order `lift_diags` itself preserves, how many `DuplicateId` records
+/// this same part has already carried for this exact `cnvpr_id`. That
+/// running count is guaranteed to equal [`Ctx::alloc_id`]'s own `*count`
+/// value at push time: both start at zero for a fresh `cnvpr_id` and
+/// increment once per occurrence, in the identical document order the
+/// lift pass itself walks (`Ctx::dup` is a fresh `BTreeMap` per
+/// [`lift_part`] call, matching the fresh counter the caller keeps per
+/// part, per slide). `object_id` uses the identical
+/// [`ObjectId::derive_shape_dup`] formula the lift pass itself already
+/// used to key the duplicate shape -- the same id an `xenon inspect`
+/// consumer already addresses that exact shape by, so this diagnostic is
+/// addressable by a real, already-live [`ObjectId`], never a fabricated
+/// one (DX-INV-2).
+///
+/// Severity is fixed `warning` (Appendix E's "Severity policy rationale":
+/// "identity ambiguity threatens agent addressing"); no `hint` (the
+/// Appendix E "Class quick-reference" card lists `duplicate-id`'s own
+/// hint action as `none`).
+fn map_duplicate_id(part: &str, cnvpr_id: u32, ordinal: u32, slide_number: u32) -> Diagnostic {
+    let suffix = format!(":dup{ordinal}");
+    let object_id = ObjectId::derive_shape_dup(part, cnvpr_id, ordinal);
+    let message = format!(
+        "duplicate cNvPr id {cnvpr_id} in {part}; deterministic {suffix} identity assigned"
+    );
+    let detail = vec![
+        ("cnvpr_id".to_string(), JsonValue::Int(i64::from(cnvpr_id))),
+        ("ordinal".to_string(), JsonValue::Int(i64::from(ordinal))),
+        ("suffix".to_string(), JsonValue::str(suffix)),
+    ];
+    Diagnostic::new(
+        DiagnosticClass::DuplicateId,
+        Severity::Warning,
+        slide_number,
+        object_id,
+        None,
+        message,
+    )
+    .with_detail(detail)
 }
 
 /// The `unsupported-feature` registry row's `p:animEffect@filter`
@@ -1035,6 +1119,24 @@ pub fn verify_package_cancellable(
                 continue;
             }
         };
+        // sem-11 / DX-A6's `duplicate-id`: every `Diagnostic::DuplicateId`
+        // this part's own lift pass already pushed into `lift_diags`
+        // (see `map_duplicate_id`'s own doc comment for the full
+        // "detection upstream, reporting contract here" split), mapped
+        // into this crate's own taxonomy. `dup_ordinal` reconstructs each
+        // record's 1-based ordinal by counting, in the same document
+        // order `lift_diags` preserves, how many times this exact
+        // `cnvpr_id` has already been seen -- see `map_duplicate_id`'s own
+        // doc comment for why that count provably matches `Ctx::alloc_id`'s
+        // own counter.
+        let mut dup_ordinal: BTreeMap<u32, u32> = BTreeMap::new();
+        for d in &lift_diags {
+            if let ModelDiagnostic::DuplicateId { part, cnvpr_id } = d {
+                let ordinal = dup_ordinal.entry(*cnvpr_id).or_insert(0);
+                *ordinal += 1;
+                diagnostics.push(map_duplicate_id(part, *cnvpr_id, *ordinal, slide_number));
+            }
+        }
         // SPEC-08 AC-REQ-4/6's animEffect-filter sub-case of the
         // `unsupported-feature` registry row: reuse `xenon_anim`'s own
         // timing compiler (the same one `Engine::compile_timeline` calls
@@ -1123,7 +1225,21 @@ pub fn verify_package_cancellable(
             sha256: package.input_sha256().to_string(),
         },
         Oracles {
-            semantic: OracleSection::not_run("not_implemented"),
+            // `status` stays `not_run`, not `ran`: `OracleSection::ran`
+            // has no partial form (no fraction field, no per-check list --
+            // `ran(findings)` asserts the *whole* battery ran), and
+            // flipping it here would claim all 42 of spec06.tex's
+            // "Semantic-oracle check enumeration" checks executed when
+            // only sem-11 (`duplicate-id`, via `map_duplicate_id`) is
+            // real. The same "no fabricated `ran` result" discipline this
+            // module's own top-of-file doc comment already states for
+            // every oracle, even after seven real geometry/taxonomy
+            // detectors landed with no `ran` flip -- this widening keeps
+            // that precedent rather than breaking it for one more class.
+            // The `reason` string is the honest fraction, not a fixed
+            // enum value from Appendix E's own (stale, pre-widening)
+            // condensed schema.
+            semantic: OracleSection::not_run("not_implemented:1/42 (sem-11 duplicate-id wired)"),
             geometry: OracleSection::not_run("not_implemented"),
             perceptual: OracleSection::not_run("raster:false"),
         },
