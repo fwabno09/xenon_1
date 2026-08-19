@@ -3503,10 +3503,28 @@ fn real_world_clr_map_ovr_present_but_inert_on_the_only_real_file_close_to_exerc
     );
     let png_bytes = render_slide_png_with_theme(&bytes, slide9, SCALE_FX_ONE).expect("renders");
     let (_w, _h, pixels) = decode_png(&png_bytes);
+    // The corner pixel is NOT white, and was not white before this
+    // assertion was updated either -- it is whatever the layout's own
+    // `bgRef idx=1003` blipFill paints. That slot's `a:blip` carries an
+    // `a:duotone`, so since duotone support landed the corner reads this
+    // theme's own resolved highlight color instead of the raw image's
+    // white point.
+    //
+    // **Neither value is right, and this assertion does not claim
+    // otherwise.** A real PowerPoint 960x720 export of this exact slide
+    // was measured while updating this: its own corner is `(100,85,77)`,
+    // a dark warm brown, and the whole slide differs from Xenon's render
+    // by 99.95% of pixels before the duotone change and 99.44% after --
+    // this slide is dominated by unrelated open gaps, `p:clrMapOvr` (the
+    // very thing this test documents as unapplied, which is what decides
+    // what `bg2` even means here) among them. The assertion is a
+    // non-regression anchor on a known-wrong render, pinned so a future
+    // change to the background chain has to notice this slide, not a
+    // correctness claim about either number.
     assert_eq!(
         &pixels[0..4],
-        &[255, 255, 255, 255],
-        "the actual CLI entry point's own top-left corner pixel, real file, real PNG bytes"
+        &[255, 241, 200, 255],
+        "the actual CLI entry point's own top-left corner pixel, real file, real PNG          bytes -- the layout bgRef's own blipFill slot, a:duotone applied"
     );
 }
 
@@ -4770,6 +4788,7 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
             &[],
             &[],
             &[],
+            None,
         )
         .expect("renders")
     };
@@ -5224,6 +5243,7 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
             &[],
             &[],
             &[],
+            None,
         )
         .expect("renders")
     };
@@ -6064,6 +6084,7 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
             &[],
             &[],
             &[],
+            None,
         )
         .expect("renders")
     };
@@ -8311,5 +8332,95 @@ fn real_world_table_cell_text_honors_its_own_tc_pr_inset_and_anchor() {
         "cell text must be vertically centred by a:tcPr@anchor=\"ctr\" \
          (ink top {ink_min_y}), not top-anchored at the marT inset \
          (~{top_anchored})"
+    );
+}
+
+// ---------------------------------------------------------------------
+// Theme background `a:duotone` recolor, and the `p:otherStyle` text-color
+// tier a non-placeholder text box inherits.
+// ---------------------------------------------------------------------
+
+/// `Test_Examples/pptx/lo_sd_tdf123684.pptx` slide1 (1280x720), the "Ion"
+/// theme. Two independent color-resolution chains meet on this one slide,
+/// and both used to end in a hardcoded fallback:
+///
+/// 1. **Background duotone.** The master's `p:bg` is `<p:bgRef
+///    idx="1003"><a:schemeClr val="bg2"/></p:bgRef>`; the theme's
+///    `a:bgFillStyleLst[3]` is an `a:blipFill` of `ppt/media/image1.jpeg`
+///    (a 64x64 tile) whose `a:blip` wraps an `a:duotone` of two
+///    `phClr`-based colors. Xenon resolved and painted the blip but
+///    ignored the duotone, so the raw near-monochrome JPEG painted
+///    straight — canvas corner `(0,0,0)` where PowerPoint has `(6,45,64)`,
+///    and the image's big light polygon `(255,255,255)` where PowerPoint
+///    has `(76,141,123)`. Those two reference values are the *whole*
+///    chain's output — `bg2` -> `clrMap bg2="dk2"` -> `1E5155`, then each
+///    duotone child's own `shade`/`tint`/`hueMod`/`satMod`/`lumMod` — so
+///    asserting them end to end pins every link at once.
+/// 2. **`p:otherStyle` text color.** The slide's only shape is a
+///    `<p:sp useBgFill="1">` text box with no `p:ph` at all, and its six
+///    runs author no color. The master's `p:txStyles/p:otherStyle` names
+///    `<a:schemeClr val="tx1"/>` and that master's `p:clrMap` is the
+///    inverted `tx1="lt1"` kind, so PowerPoint paints the text white; with
+///    no `otherStyle` tier the runs fell through to
+///    `xenon_core::text::DEFAULT_TEXT_COLOR` and painted black.
+///
+/// The remaining diff on this slide (~0.45%) is the Century Gothic ->
+/// Carlito glyph substitution plus the 20x JPEG upscale's own resampling
+/// kernel, neither of which these assertions touch.
+#[test]
+fn real_world_theme_background_duotone_and_other_style_text_color() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_tdf123684.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = &names[0];
+
+    let png_bytes = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert_eq!((w, h), (1280, 720));
+    let px = |x: usize, y: usize| {
+        let i = (y * usize::try_from(w).expect("u32 fits") + x) * 4;
+        [pixels[i], pixels[i + 1], pixels[i + 2]]
+    };
+
+    // The duotone's SHADOW end: a canvas corner, where the source JPEG is
+    // at its darkest.
+    assert_eq!(
+        px(5, 5),
+        [6, 45, 64],
+        "the theme background blip's a:duotone shadow color (phClr = bg2 -> dk2 1E5155, \
+         shade/hueMod/satMod/lumMod applied) must replace the raw image's black point"
+    );
+    // The duotone's HIGHLIGHT end: the middle of the source image's own
+    // large light polygon.
+    assert_eq!(
+        px(640, 360),
+        [76, 141, 123],
+        "the a:duotone highlight color must replace the raw image's white point -- an \
+         un-recolored blip paints pure white here"
+    );
+
+    // The text box's own runs: white, from the master p:otherStyle tier.
+    // Searched over the first line's own band rather than a single pixel,
+    // since glyph ink is sparse; a black-text render would leave this
+    // band's maximum at the duotone highlight (76,141,123) instead.
+    let mut brightest = [0u8; 3];
+    for y in 145..170 {
+        for x in 235..300 {
+            let p = px(x, y);
+            if u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2])
+                > u32::from(brightest[0]) + u32::from(brightest[1]) + u32::from(brightest[2])
+            {
+                brightest = p;
+            }
+        }
+    }
+    assert_eq!(
+        brightest,
+        [255, 255, 255],
+        "this text box authors no run color and is not a placeholder, so its runs inherit \
+         the master's p:txStyles/p:otherStyle a:schemeClr val=\"tx1\", which that master's \
+         inverted p:clrMap (tx1=\"lt1\") maps to white"
     );
 }

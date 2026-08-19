@@ -130,7 +130,7 @@ use xenon_xml::rawtree::{RawKind, RawTree};
 use crate::fonts::{family_for_typeface, FontFamily, CARLITO_REGULAR};
 use crate::theme::{
     color_transform_ops_from_children, parse_hex_rgb, preset_color_rgb,
-    resolve_lst_style_level_color, resolve_master_tx_style_color, resolve_scheme_color_name,
+    resolve_lst_style_level_color, resolve_master_tx_style_color, resolve_other_tx_style_color, resolve_scheme_color_name,
     resolve_shape_font_ref_color, ClrMap, ColorScheme, FontScheme,
 };
 
@@ -2348,6 +2348,21 @@ fn resolve_shape_text_runs(
                             scheme,
                         )
                     })
+                })
+                .or_else(|| {
+                    // The same master `p:txStyles` tier for a shape that
+                    // is NOT a placeholder at all: ECMA-376 gives those
+                    // `p:otherStyle`, which no `ph`-gated branch above can
+                    // ever reach (they all start from `shape.ph`). See
+                    // `crate::theme::resolve_other_tx_style_color`'s own
+                    // doc comment for the real fixture and why it cannot
+                    // just call `resolve_master_tx_style_color` with
+                    // `ph_type: None` (that maps to `bodyStyle`).
+                    if shape.ph.is_some() {
+                        return None;
+                    }
+                    master_tree
+                        .and_then(|mt| resolve_other_tx_style_color(mt, level, clr_map, scheme))
                 });
             resolve_paragraph_text_runs(
                 shape,
@@ -4324,14 +4339,28 @@ mod tests {
         );
     }
 
-    /// A non-placeholder shape must never consult the master `p:txStyles`
-    /// tier either, same "never fabricate for a non-placeholder shape"
-    /// posture [`resolve_slide_text_runs_with_chain_does_not_fabricate_a_
-    /// color_for_a_non_placeholder_shape`] already proves for the
-    /// placeholder-SHAPE `a:lstStyle` tier one level in.
+    /// A non-placeholder shape consults the master `p:txStyles` tier at
+    /// **`p:otherStyle`** -- ECMA-376's own style list for exactly this
+    /// case (`crate::theme::resolve_other_tx_style_color`).
+    ///
+    /// This test previously asserted the opposite (`DEFAULT_TEXT_COLOR`),
+    /// codifying a then-open gap under a "never fabricate for a
+    /// non-placeholder shape" reading. Real PowerPoint disagrees, and a
+    /// real export proves it: `Test_Examples/pptx/lo_sd_tdf123684.pptx`
+    /// slide1's only shape is a `<p:sp useBgFill="1">` text box with no
+    /// `p:ph` and no authored run color, and PowerPoint paints its runs
+    /// WHITE -- the master's own `p:otherStyle` `<a:schemeClr val="tx1"/>`
+    /// through that master's inverted `p:clrMap` (`tx1="lt1"`). Reading
+    /// `p:otherStyle` here is not fabrication; it is the tier ECMA
+    /// specifies, and skipping it is what fabricated a color (black) the
+    /// deck never authored. The placeholder-SHAPE `a:lstStyle` tier's own
+    /// "never fabricate for a non-placeholder shape" rule
+    /// ([`resolve_slide_text_runs_with_chain_does_not_fabricate_a_color_for_a_non_placeholder_shape`])
+    /// is unaffected -- a non-placeholder shape still matches no
+    /// placeholder in any layout/master, so that tier still contributes
+    /// nothing.
     #[test]
-    fn resolve_slide_text_runs_with_chain_does_not_fabricate_a_master_txstyles_color_for_a_non_placeholder_shape(
-    ) {
+    fn resolve_slide_text_runs_with_chain_reads_other_style_for_a_non_placeholder_shape() {
         let (clr_map, scheme) = empty_clr_map_and_scheme();
         let tree = shape_tree_of(vec![shape_with_body(
             "s#1",
@@ -4350,7 +4379,17 @@ mod tests {
             &clr_map,
             &scheme,
         );
-        assert_eq!(runs[0].color, DEFAULT_TEXT_COLOR);
+        assert_eq!(
+            runs[0].color,
+            ResolvedColor {
+                r: 0x44,
+                g: 0x55,
+                b: 0x66,
+                a: 255
+            },
+            "a non-placeholder shape's runs inherit the master's own              p:txStyles/p:otherStyle color, not DEFAULT_TEXT_COLOR: {:?}",
+            runs[0]
+        );
     }
 
     #[test]

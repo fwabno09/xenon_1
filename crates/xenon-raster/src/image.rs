@@ -40,7 +40,7 @@
 //! progressive-JPEG scan-count DoS vector, rather than disabling it (see
 //! [`decode_jpeg`]'s own doc comment for the full account).
 
-use crate::backend::{ImageCrop, ImagePaint};
+use crate::backend::{ImageCrop, ImagePaint, Rgba8};
 
 /// MEDIA-REQ-4(e)'s own stated default pixel-count budget.
 pub const MAX_DECODED_PIXELS: u64 = 100_000_000;
@@ -726,6 +726,69 @@ pub(crate) fn premultiply(straight_rgba: &[u8]) -> Vec<u8> {
 /// first — a documented, narrower scope than a literal "convert straight,
 /// then premultiply" round trip, not a correctness claim beyond the
 /// fully-opaque case.
+/// `a:blip/a:duotone`: recolor every pixel of an already-decoded
+/// [`crate::backend::ImagePaint::premultiplied_rgba`] buffer in place by
+/// mapping its own luminance onto the segment between two resolved
+/// colors -- `shadow` replaces the image's black point, `highlight` its
+/// white point, and every value in between is the linear interpolation
+/// `shadow + (highlight - shadow) * y / 255`, per channel, with `y` the
+/// same ITU-R BT.601 integer luma [`apply_grayscale`] just above
+/// computes (a duotone *is* a grayscale followed by a two-color ramp, so
+/// reusing one luma definition rather than introducing a second is
+/// deliberate). Alpha is untouched.
+///
+/// **Same premultiplied-buffer caveat as [`apply_grayscale`]**, for the
+/// same reason (no straight buffer survives decode) -- exact wherever
+/// alpha is 255, which covers this feature's own real-fixture need:
+/// `Test_Examples/pptx/lo_sd_tdf123684.pptx`'s theme background is
+/// `ppt/media/image1.jpeg`, and `crate::image::decode_jpeg`'s own doc
+/// comment records that a JPEG has no alpha channel at all. Unlike
+/// grayscale, the ramp is *not* linear in the premultiplied domain, so a
+/// partially transparent pixel is scaled toward `shadow`; the alpha-255
+/// fast path is checked explicitly and the general path un-premultiplies
+/// first, so that case stays correct rather than merely documented.
+///
+/// The two colors themselves are resolved one crate up
+/// (`xenon_core::theme::bg_style_slot_blip_duotone` plus the `phClr`
+/// substitution `xenon_core::image::resolve_slide_background_image`
+/// performs) -- this crate sits below `xenon-model`/`xenon-core` in the
+/// locked layering and never resolves a theme color itself.
+pub(crate) fn apply_duotone(premultiplied_rgba: &mut [u8], shadow: Rgba8, highlight: Rgba8) {
+    let ramp = |lo: u8, hi: u8, y: u32| -> u32 {
+        let (lo, hi) = (u32::from(lo), u32::from(hi));
+        // Signed-free lerp: works whether hi >= lo or not, and rounds to
+        // nearest rather than truncating, matching `apply_grayscale`'s
+        // own `+500` rounding posture.
+        if hi >= lo {
+            lo + (hi - lo) * y / 255
+        } else {
+            lo - (lo - hi) * y / 255
+        }
+    };
+    for px in premultiplied_rgba.chunks_exact_mut(4) {
+        let a = u32::from(px[3]);
+        if a == 0 {
+            continue; // fully transparent: no color to recolor
+        }
+        let (r, g, b) = if a == 255 {
+            (u32::from(px[0]), u32::from(px[1]), u32::from(px[2]))
+        } else {
+            let un = |c: u8| (u32::from(c) * 255 + a / 2) / a;
+            (un(px[0]), un(px[1]), un(px[2]))
+        };
+        let y = (299 * r + 587 * g + 114 * b + 500) / 1000;
+        let y = y.min(255);
+        let out = [
+            ramp(shadow.r, highlight.r, y),
+            ramp(shadow.g, highlight.g, y),
+            ramp(shadow.b, highlight.b, y),
+        ];
+        for (i, c) in out.into_iter().enumerate() {
+            px[i] = u8::try_from(if a == 255 { c } else { (c * a + 127) / 255 }).unwrap_or(255);
+        }
+    }
+}
+
 pub(crate) fn apply_grayscale(premultiplied_rgba: &mut [u8]) {
     for px in premultiplied_rgba.chunks_exact_mut(4) {
         let (r, g, b) = (u32::from(px[0]), u32::from(px[1]), u32::from(px[2]));

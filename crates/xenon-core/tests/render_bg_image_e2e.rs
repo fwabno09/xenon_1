@@ -36,6 +36,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use xenon_core::image::resolve_slide_background_image;
+use xenon_core::theme::{ClrMap, ColorScheme};
 use xenon_core::render::{render_slide_png_with_theme, resolve_slide_scene_with_theme};
 use xenon_layout::math::SCALE_FX_ONE;
 use xenon_model::lift::lift_part;
@@ -108,7 +109,7 @@ fn real_world_poi_pptx2svg_slide1_background_blip_fill_resolves_the_real_media_p
         .expect("lifts without an internal-invariant error")
         .expect("shape-bearing part");
 
-    let (resolved, _tile) = resolve_slide_background_image(
+    let (resolved, _tile, _duotone) = resolve_slide_background_image(
         slide_tree,
         part_name,
         None,
@@ -118,6 +119,8 @@ fn real_world_poi_pptx2svg_slide1_background_blip_fill_resolves_the_real_media_p
         None,
         None,
         &package,
+        &ClrMap::default(),
+        &ColorScheme::default(),
     )
     .expect(
         "the slide's own direct p:bg/p:bgPr/a:blipFill must resolve without needing \
@@ -280,7 +283,7 @@ fn real_world_lo_sd_tdf123684_slide1_background_bg_ref_resolves_the_theme_bg_fil
         .xml(&xml_limits)
         .expect("valid theme xml");
 
-    let (resolved, _tile) = resolve_slide_background_image(
+    let (resolved, _tile, _duotone) = resolve_slide_background_image(
         slide_tree,
         slide_name,
         Some(layout_tree),
@@ -290,6 +293,8 @@ fn real_world_lo_sd_tdf123684_slide1_background_bg_ref_resolves_the_theme_bg_fil
         Some(theme_tree),
         Some(theme_name),
         &package,
+        &ClrMap::default(),
+        &ColorScheme::default(),
     )
     .expect(
         "slideMaster1's own p:bgRef idx=1003 must resolve through theme1's own \

@@ -656,6 +656,16 @@ pub struct SlideSceneWithFills {
     /// see [`crate::theme::BgTileInfo`]'s own doc comment for the full
     /// disclosed scope.
     pub background_tile: Option<BgTileInfo>,
+    /// [`Self::background_image`]'s own `a:blip/a:duotone` recolor, both
+    /// ends already resolved through the `p:bgRef`'s own `phClr`
+    /// substitution ([`crate::image::resolve_slide_background_image`]'s
+    /// own doc comment has the exact composition): `(shadow, highlight)`,
+    /// the colors that replace the decoded image's black and white points
+    /// respectively. Always `None` whenever [`Self::background_image`] is
+    /// `None`, and `None` too for the ordinary un-recolored background
+    /// image (no `a:duotone` authored, or the direct `p:bgPr/a:blipFill`
+    /// path, which this run does not read a duotone from).
+    pub background_duotone: Option<(xenon_raster::backend::Rgba8, xenon_raster::backend::Rgba8)>,
     /// `(shape id, resolved outer drop shadow)` for every shape that
     /// resolves one ([`crate::theme::resolve_slide_shadows`]: a direct
     /// `p:spPr/a:effectLst/a:outerShdw`, or the theme's
@@ -912,7 +922,7 @@ pub fn resolve_slide_scene_with_theme(
     // reuses the same already-parsed `tree`/`layout_raw`/`master_raw` and
     // `layout_name`/`master_name` part-name strings the solid-color chain
     // just above already computed, no new part lookup or lift.
-    let (background_image, background_tile) = match resolve_slide_background_image(
+    let (background_image, background_tile, background_duotone) = match resolve_slide_background_image(
         tree,
         part_name,
         layout_raw,
@@ -922,9 +932,11 @@ pub fn resolve_slide_scene_with_theme(
         theme_raw,
         theme_name.as_deref(),
         &package,
+        &clr_map,
+        &scheme,
     ) {
-        Some((bytes, tile)) => (Some(bytes), tile),
-        None => (None, None),
+        Some((bytes, tile, duotone)) => (Some(bytes), tile, duotone),
+        None => (None, None, None),
     };
 
     // Direct a:gradFill, a p:style/a:fillRef pointing at a gradFill
@@ -1199,6 +1211,7 @@ pub fn resolve_slide_scene_with_theme(
         paragraph_bullets,
         background_image,
         background_tile,
+        background_duotone,
         shadows,
         soft_edges,
         tables,
@@ -1627,6 +1640,7 @@ pub fn render_slide_png_with_theme(
         &inputs.shadows,
         &inputs.soft_edges,
         &inputs.path_gradients,
+        inputs.background_duotone,
     )
     .map_err(|e| RenderSlideError::Raster(e.to_string()))
 }
@@ -1680,6 +1694,7 @@ pub fn render_slide_jpeg_with_theme(
         &inputs.shadows,
         &inputs.soft_edges,
         &inputs.path_gradients,
+        inputs.background_duotone,
     )
     .map_err(|e| RenderSlideError::Raster(e.to_string()))
 }
@@ -1728,6 +1743,7 @@ struct SlideRenderInputs {
     /// unchanged — `background_image`'s own further-resolved paint-mode
     /// detail, same "whole-slide concept, no per-shape `ObjectId`" shape.
     background_tile: Option<BgTileInfo>,
+    background_duotone: Option<(xenon_raster::backend::Rgba8, xenon_raster::backend::Rgba8)>,
     /// [`SlideSceneWithFills::shadows`], converted to the raster
     /// backend's own [`ShadowPaint`] (color through the same
     /// [`resolved_color_to_rgba8`] every other color field uses; the
@@ -1771,6 +1787,7 @@ fn resolve_slide_render_inputs(
         paragraph_bullets,
         background_image,
         background_tile,
+        background_duotone,
         shadows,
         soft_edges,
         tables,
@@ -1908,6 +1925,7 @@ fn resolve_slide_render_inputs(
         ole_objects,
         background_image,
         background_tile,
+        background_duotone,
         shadows,
         soft_edges,
         line_ends,

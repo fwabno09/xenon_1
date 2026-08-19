@@ -659,6 +659,7 @@ fn paint_scene(
     shadows: &[(ObjectId, ShadowPaint)],
     soft_edges: &[(ObjectId, SoftEdgePaint)],
     path_gradients: &[(ObjectId, PathGradient)],
+    background_duotone: Option<(Rgba8, Rgba8)>,
 ) -> Result<RgbaBuf, RasterError> {
     let w = px_dimension(resolved.slide_w_emu, scale_fx).ok_or(RasterError::InvalidDimensions)?;
     let h = px_dimension(resolved.slide_h_emu, scale_fx).ok_or(RasterError::InvalidDimensions)?;
@@ -695,9 +696,18 @@ fn paint_scene(
     // affine map is exactly ECMA-376's "stretch to fill" background
     // semantics (`a:stretch/a:fillRect`).
     if let Some(bg_bytes) = background_image {
-        if let Some(image) =
+        if let Some(mut image) =
             crate::image::decode_png(bg_bytes).or_else(|| crate::image::decode_jpeg(bg_bytes))
         {
+            // `a:blip/a:duotone` on the resolved background fill, both
+            // ends already `phClr`-substituted one crate up
+            // (`xenon_core::image::resolve_slide_background_image`).
+            // Applied to the decoded pixels before any paint, so the
+            // stretch and tile paths below both get the recolored image
+            // -- see [`crate::image::apply_duotone`]'s own doc comment.
+            if let Some((shadow, highlight)) = background_duotone {
+                crate::image::apply_duotone(&mut image.premultiplied_rgba, shadow, highlight);
+            }
             let tiled = background_tile
                 .is_some_and(|tile| paint_tiled_background(&mut backend, w, h, &image, tile, scale_fx));
             if !tiled {
@@ -1926,6 +1936,7 @@ fn render_scene_png_core(
         &[],
         &[],
         &[],
+        None,
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -1969,6 +1980,7 @@ fn render_scene_jpeg_core(
         &[],
         &[],
         &[],
+        None,
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
 }
@@ -2036,6 +2048,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         &[],
         &[],
         &[],
+        None,
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -2082,6 +2095,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         &[],
         &[],
         &[],
+        None,
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
 }
@@ -2183,6 +2197,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         &[],
         &[],
         &[],
+        None,
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -2231,6 +2246,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         &[],
         &[],
         &[],
+        None,
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
 }
@@ -2278,6 +2294,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
     shadows: &[(ObjectId, ShadowPaint)],
     soft_edges: &[(ObjectId, SoftEdgePaint)],
     path_gradients: &[(ObjectId, PathGradient)],
+    background_duotone: Option<(Rgba8, Rgba8)>,
 ) -> Result<Vec<u8>, RasterError> {
     let buf = paint_scene(
         resolved,
@@ -2299,6 +2316,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         shadows,
         soft_edges,
         path_gradients,
+        background_duotone,
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -2329,6 +2347,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
     shadows: &[(ObjectId, ShadowPaint)],
     soft_edges: &[(ObjectId, SoftEdgePaint)],
     path_gradients: &[(ObjectId, PathGradient)],
+    background_duotone: Option<(Rgba8, Rgba8)>,
 ) -> Result<Vec<u8>, RasterError> {
     let buf = paint_scene(
         resolved,
@@ -2350,6 +2369,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         shadows,
         soft_edges,
         path_gradients,
+        background_duotone,
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
 }
@@ -5999,6 +6019,7 @@ mod tests {
                 &[(id, shadow)],
                 &[],
                 &[],
+            None,
             )
             .expect("renders with a shadow");
         let decode = |bytes: &[u8]| -> Vec<u8> {
@@ -6149,6 +6170,7 @@ mod tests {
                     shadows,
                     &[],
                     &[],
+            None,
                 )
                 .expect("renders");
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes.as_slice()));
@@ -6261,6 +6283,7 @@ mod tests {
                     &[],
                     soft_edges,
                     &[],
+            None,
                 )
                 .expect("renders");
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes.as_slice()));
@@ -6373,6 +6396,7 @@ mod tests {
                 &[],
                 &[(id, SoftEdgePaint { rad_emu })],
                 &[],
+            None,
             )
             .expect("renders");
         let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes.as_slice()));
@@ -6446,6 +6470,7 @@ mod tests {
                 &[],
                 soft_edges,
                 &[],
+            None,
             )
             .expect("renders")
         };

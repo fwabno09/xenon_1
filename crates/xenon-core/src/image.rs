@@ -31,9 +31,13 @@ use xenon_model::tree::{Picture, Shape, ShapeNode, ShapeTree, SrcRect};
 use xenon_raster::backend::{BgTileInfo as RasterBgTileInfo, ImageCrop};
 use xenon_xml::rawtree::RawTree;
 
+use xenon_layout::color::apply_color_transforms;
+use xenon_raster::backend::Rgba8;
+
 use crate::theme::{
-    bg_blip_fill, bg_blip_fill_tile, bg_style_ref, bg_style_slot_blip_embed,
-    bg_style_slot_blip_tile, shape_blip_fill_grayscl, shape_blip_fill_rid, BgTileInfo,
+    bg_blip_fill, bg_blip_fill_tile, bg_style_ref, bg_style_slot_blip_duotone,
+    bg_style_slot_blip_embed, bg_style_slot_blip_tile, resolve_fill_color_ref,
+    shape_blip_fill_grayscl, shape_blip_fill_rid, BgTileInfo, ClrMap, ColorScheme, FillRef,
 };
 
 /// [`SrcRect`] (`xenon-model`'s own mined `p:blipFill/a:srcRect`) plus a
@@ -268,13 +272,22 @@ fn resolve_embed_bytes(package: &Package, part_name: &str, rid: &str) -> Option<
 /// missing/unresolvable theme still lets the pre-existing direct-`bgPr`
 /// path above resolve exactly as before.
 ///
-/// **`a:duotone` is not applied**: the motivating fixture's own
-/// `a:blipFill` wraps its `a:blip` in `<a:duotone>` (a two-color,
-/// `phClr`-substituted recolor effect) — this function returns the raw,
-/// un-recolored image bytes regardless, same disclosed scope as
-/// [`crate::theme::bg_style_slot_blip_embed`]'s own doc comment states.
-/// A real, disclosed improvement over the prior fully-blank background,
-/// not a complete fix of this fixture's exact appearance.
+/// **`a:duotone` is applied** (third tuple element): when the winning
+/// style-matrix `blipFill` entry's own `a:blip` wraps a `<a:duotone>`,
+/// its two color children ([`crate::theme::bg_style_slot_blip_duotone`])
+/// are resolved here — each one's `phClr`, when that is its base,
+/// substituted by the `p:bgRef`'s own color with the `bgRef`'s own
+/// transform chain applied first and the duotone child's own second,
+/// exactly the composition [`crate::theme::resolve_bg_full`] performs for
+/// the solid-fill slot — and handed to
+/// `xenon_raster::image::apply_duotone`, which does the per-pixel recolor.
+/// `None` whenever the entry authors no `a:duotone`, when either end
+/// fails to resolve, or on the *direct* `p:bgPr/a:blipFill` path (a
+/// direct background blip's own `a:duotone` is a separate, still-unread
+/// case — no fixture in this corpus authors one).
+///
+/// Any other blip-effect child (`a:biLevel`, `a:alphaModFix`, …) remains
+/// unread and unapplied at every level.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_slide_background_image(
@@ -287,7 +300,9 @@ pub fn resolve_slide_background_image(
     theme_tree: Option<&RawTree>,
     theme_part_name: Option<&str>,
     package: &Package,
-) -> Option<(Vec<u8>, Option<RasterBgTileInfo>)> {
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<(Vec<u8>, Option<RasterBgTileInfo>, Option<(Rgba8, Rgba8)>)> {
     let levels: [(Option<&RawTree>, Option<&str>); 3] = [
         (Some(slide_tree), Some(slide_part_name)),
         (layout_tree, layout_part_name),
@@ -308,7 +323,7 @@ pub fn resolve_slide_background_image(
                 // with that same level's own image, never mixed across
                 // levels.
                 let tile = bg_blip_fill_tile(t).map(to_bg_tile_info);
-                return Some((bytes, tile));
+                return Some((bytes, tile, None));
             }
             // `bg_blip_fill` found nothing at this level — either this
             // level's own `p:bg` is absent, or (`EG_BackgroundProperties`
@@ -322,13 +337,62 @@ pub fn resolve_slide_background_image(
             let rid = bg_style_slot_blip_embed(theme_t, style_ref.idx)?;
             let bytes = resolve_embed_bytes(package, theme_name, &rid)?;
             let tile = bg_style_slot_blip_tile(theme_t, style_ref.idx).map(to_bg_tile_info);
-            Some((bytes, tile))
+            let duotone = bg_style_slot_blip_duotone(theme_t, style_ref.idx).and_then(
+                |(shadow, highlight)| {
+                    Some((
+                        resolve_duotone_end(&shadow, &style_ref.fill, clr_map, scheme)?,
+                        resolve_duotone_end(&highlight, &style_ref.fill, clr_map, scheme)?,
+                    ))
+                },
+            );
+            Some((bytes, tile, duotone))
         })();
         if resolved.is_some() {
             return resolved;
         }
     }
     None
+}
+
+/// One end of an `a:duotone` pair -> a concrete [`Rgba8`].
+///
+/// A theme's duotone children are always `<a:schemeClr val="phClr">` in
+/// practice, so the ordinary path is the `phClr` substitution: the base
+/// color comes from the `p:bgRef`'s own color reference (`bg_ref`), and
+/// the transform chain is the `bgRef`'s own ops followed by this
+/// child's — the same order, and the same
+/// [`apply_color_transforms`] driver, [`crate::theme::resolve_bg_full`]
+/// uses for the solid-fill slot. A child that names a real color of its
+/// own instead (legal per `EG_ColorChoice`, unseen in this corpus)
+/// resolves directly through its own base and ops, with the `bgRef`
+/// contributing nothing — a `phClr` placeholder is the *only* thing the
+/// `bgRef` is there to fill in.
+///
+/// Alpha is dropped: [`Rgba8`] here feeds a per-pixel image recolor whose
+/// own alpha comes from the image, not from the duotone endpoints (no
+/// theme in this corpus authors an `a:alpha` on a duotone child).
+fn resolve_duotone_end(
+    end: &FillRef,
+    bg_ref: &FillRef,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<Rgba8> {
+    let is_ph_clr = matches!(&end.base, crate::theme::FillColorRef::Scheme(s) if s == "phClr");
+    let (base, ops) = if is_ph_clr {
+        let mut ops = bg_ref.transforms.clone();
+        ops.extend(end.transforms.iter().copied());
+        (&bg_ref.base, ops)
+    } else {
+        (&end.base, end.transforms.clone())
+    };
+    let rgb = resolve_fill_color_ref(base, clr_map, scheme)?;
+    let out = apply_color_transforms((rgb.r, rgb.g, rgb.b), &ops);
+    Some(Rgba8 {
+        r: out.r,
+        g: out.g,
+        b: out.b,
+        a: 255,
+    })
 }
 
 #[cfg(test)]

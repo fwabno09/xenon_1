@@ -768,7 +768,7 @@ pub(crate) fn color_transform_ops_from_children(
 /// Resolve a [`FillColorRef`] base color to a concrete [`Rgb`] (scheme
 /// names go through [`resolve_scheme_color_name`]; `Srgb` is already
 /// concrete).
-fn resolve_fill_color_ref(
+pub(crate) fn resolve_fill_color_ref(
     base: &FillColorRef,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
@@ -1056,6 +1056,62 @@ pub fn master_tx_style_solid_fill(
     let solid_fill_start = find_tag_start(def_rpr_text, "solidFill")?;
     let solid_fill_end = find_tag_close(def_rpr_text, solid_fill_start, "solidFill")?;
     color_ref_in(&def_rpr_text[solid_fill_start..solid_fill_end])
+}
+
+/// [`resolve_master_tx_style_color`]'s **non-placeholder** sibling: the
+/// master `p:txStyles/p:otherStyle` entry a plain text box's runs inherit
+/// when they author no color of their own.
+///
+/// [`tx_style_tag_name`] maps `ph_type: None` to `bodyStyle`, which is
+/// correct for its own callers (there, `None` means "a placeholder that
+/// authors no `@type`", and ECMA's own default for that is `body`) but is
+/// exactly wrong for a shape that is not a placeholder at all — ECMA-376
+/// gives those `p:otherStyle`. This function therefore addresses
+/// `otherStyle` directly rather than routing through that mapping, and
+/// takes no `ph_type` at all so a caller cannot pass one by accident.
+///
+/// Real, pixel-verified gap: `Test_Examples/pptx/lo_sd_tdf123684.pptx`
+/// slide1's only shape is a `<p:sp useBgFill="1">` text box (`p:cNvSpPr
+/// txBox="1"`, empty `p:nvPr` — no `p:ph`), whose six runs author no
+/// `a:solidFill`. Its master's `p:otherStyle/a:lvl1pPr/a:defRPr` names
+/// `<a:schemeClr val="tx1"/>`, and that master's own `p:clrMap` is the
+/// inverted `tx1="lt1"` kind, so real PowerPoint paints the text WHITE.
+/// With no `otherStyle` tier in the chain, every run fell through to
+/// `crate::text::DEFAULT_TEXT_COLOR` and painted black on the deck's dark
+/// teal background.
+///
+/// `None` under the same conditions [`resolve_master_tx_style_color`]'s
+/// own doc comment lists (no `p:txStyles`, no `p:otherStyle`, no entry at
+/// this level, no `a:defRPr/a:solidFill`, or an unresolvable color).
+#[must_use]
+pub fn resolve_other_tx_style_color(
+    master_tree: &RawTree,
+    level: u8,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedColor> {
+    let text = std::str::from_utf8(master_tree.src()).ok()?;
+    let tx_styles_start = find_tag_start(text, "txStyles")?;
+    let tx_styles_end = find_tag_close(text, tx_styles_start, "txStyles")?;
+    let tx_styles_text = &text[tx_styles_start..tx_styles_end];
+    let style_start = find_tag_start(tx_styles_text, "otherStyle")?;
+    let style_end = find_tag_close(tx_styles_text, style_start, "otherStyle")?;
+    let style_text = &tx_styles_text[style_start..style_end];
+    let lvl_tag = lvl_ppr_tag_name(level);
+    let lvl_start = find_tag_start(style_text, &lvl_tag)?;
+    let lvl_end = find_tag_close(style_text, lvl_start, &lvl_tag)?;
+    let lvl_text = &style_text[lvl_start..lvl_end];
+    let def_rpr_start = find_tag_start(lvl_text, "defRPr")?;
+    let def_rpr_end = find_tag_close(lvl_text, def_rpr_start, "defRPr")?;
+    let def_rpr_text = &lvl_text[def_rpr_start..def_rpr_end];
+    let solid_fill_start = find_tag_start(def_rpr_text, "solidFill")?;
+    let solid_fill_end = find_tag_close(def_rpr_text, solid_fill_start, "solidFill")?;
+    let fill_ref = color_ref_in(&def_rpr_text[solid_fill_start..solid_fill_end])?;
+    let rgb = resolve_fill_color_ref(&fill_ref.base, clr_map, scheme)?;
+    Some(apply_color_transforms(
+        (rgb.r, rgb.g, rgb.b),
+        &fill_ref.transforms,
+    ))
 }
 
 /// Fully resolve [`master_tx_style_solid_fill`]'s own base color + LR-A2
@@ -2959,12 +3015,10 @@ pub fn bg_style_slot_phclr_ops(theme_tree: &RawTree, idx: u32) -> Option<Vec<Col
 /// job, not this function's), same present-but-wrong-kind posture as
 /// that sibling.
 ///
-/// **`a:duotone` (or any other blip-effect child) is deliberately not
-/// read or applied here at all** -- a `phClr`-substituted two-color
-/// recolor of the raw image, a real, separate, disclosed gap (see this
-/// module's own top doc comment / `docs/PROGRESS.md`'s entry for this
-/// run): the caller paints the raw, un-recolored image bytes, a real
-/// improvement over the prior fully-blank background even without it.
+/// **`a:duotone` is read by [`bg_style_slot_blip_duotone`], not here** --
+/// this function returns only the rel id. Any *other* blip-effect child
+/// (`a:biLevel`, `a:alphaModFix`, ...) is still deliberately neither read
+/// nor applied at any level.
 #[must_use]
 pub fn bg_style_slot_blip_embed(theme_tree: &RawTree, idx: u32) -> Option<String> {
     let node = if idx > 1000 {
@@ -2975,6 +3029,76 @@ pub fn bg_style_slot_blip_embed(theme_tree: &RawTree, idx: u32) -> Option<String
     let text = std::str::from_utf8(theme_tree.bytes(theme_tree.node(node).span)).ok()?;
     let blip_start = find_tag_start(text, "blip")?;
     extract_own_attr(text, blip_start, "r:embed")
+}
+
+/// [`bg_style_slot_blip_embed`]'s own `a:duotone` sibling: the two color
+/// references a style-matrix `blipFill` entry's `a:blip/a:duotone`
+/// authors, in document order (shadow first, highlight second -- ECMA-376
+/// `CT_DuotoneEffect` is an ordered pair of `EG_ColorChoice`s, the first
+/// replacing the image's black point and the second its white point).
+///
+/// Returned **unresolved**, as raw [`FillRef`]s, exactly the way
+/// [`bg_style_ref`] returns the `p:bgRef`'s own color: in every real
+/// theme both children are `<a:schemeClr val="phClr">` carrying their own
+/// transform chain, so the caller still has to substitute the `bgRef`'s
+/// own color for `phClr` and compose the two transform chains -- the
+/// identical composition [`resolve_bg_full`] already performs for the
+/// solid-fill slot. Doing that here would need a `ClrMap`/`ColorScheme`
+/// this function has no reason to take.
+///
+/// `None` when `idx` addresses a non-`blipFill` entry, when that entry's
+/// `a:blip` authors no `a:duotone` at all (the ordinary case -- an
+/// un-recolored background image), or when fewer than two color children
+/// parse. Never a one-color half-result: a duotone with one usable end is
+/// not a duotone, and painting the raw image is the honest degrade.
+#[must_use]
+pub fn bg_style_slot_blip_duotone(theme_tree: &RawTree, idx: u32) -> Option<(FillRef, FillRef)> {
+    let node = if idx > 1000 {
+        find_style_list_blip_node(theme_tree, b"bgFillStyleLst", idx - 1000)
+    } else {
+        find_style_list_blip_node(theme_tree, b"fillStyleLst", idx)
+    }?;
+    let text = std::str::from_utf8(theme_tree.bytes(theme_tree.node(node).span)).ok()?;
+    let duo_start = find_tag_start(text, "duotone")?;
+    let duo_end = find_tag_close(text, duo_start, "duotone")?;
+    let span = &text[duo_start..duo_end];
+    let (shadow, after_shadow) = first_color_ref_with_end(span)?;
+    let (highlight, _) = first_color_ref_with_end(&span[after_shadow..])?;
+    Some((shadow, highlight))
+}
+
+/// [`color_ref_in`] plus the byte offset just past the color element it
+/// matched, so a caller holding a span with *several* sibling color
+/// elements (`a:duotone`'s ordered pair) can walk them in document order
+/// instead of always re-matching the first.
+///
+/// [`color_ref_in`] itself tries its four recognized tag names in a fixed
+/// priority order and returns the first that matches anywhere in the
+/// span, which for a two-child span would return the same child twice if
+/// both children use the same tag name. This picks the **earliest-
+/// positioned** match across all four names instead, which is what
+/// "document order" actually means, and hands back its end offset.
+fn first_color_ref_with_end(text: &str) -> Option<(FillRef, usize)> {
+    let mut best: Option<(usize, usize)> = None;
+    for tag in ["schemeClr", "srgbClr", "sysClr", "prstClr"] {
+        let Some(start) = find_tag_start(text, tag) else {
+            continue;
+        };
+        let Some(end) = find_tag_close(text, start, tag) else {
+            continue;
+        };
+        if best.is_none_or(|(best_start, _)| start < best_start) {
+            best = Some((start, end));
+        }
+    }
+    let (start, end) = best?;
+    // `find_tag_start` returns the offset of the tag *name*, one byte
+    // past its own `<`; `color_ref_in` re-scans whatever span it is given
+    // with that same helper, so it needs the `<` back or it would match
+    // the first *child* element instead (e.g. `a:shade`, which is not a
+    // color tag at all, making the whole lookup silently resolve `None`).
+    let fill = color_ref_in(&text[start.saturating_sub(1)..end])?;
+    Some((fill, end))
 }
 
 /// [`bg_style_slot_blip_embed`]'s own `a:tile` sibling -- the same
@@ -8594,6 +8718,30 @@ mod tests {
         // resolve nothing either.
         assert_eq!(bg_style_slot_blip_embed(&theme, 0), None);
         assert_eq!(bg_style_slot_blip_embed(&theme, 1), None);
+    }
+
+    /// [`bg_style_slot_blip_embed`]'s own `a:duotone` sibling, against the
+    /// same `BG_FILL_STYLE_THEME` slot -- whose `a:blip` wraps exactly the
+    /// ordered `<a:duotone><a:schemeClr val="phClr"><a:shade val="69000"/>
+    /// ...</a:schemeClr><a:schemeClr val="phClr"><a:tint val="96000"/>
+    /// ...</a:schemeClr></a:duotone>` pair `Test_Examples/pptx/
+    /// lo_sd_tdf123684.pptx`'s own theme1 authors. Both children share the
+    /// `schemeClr` tag name, so this also pins the document-order walk:
+    /// returning `color_ref_in`'s own first-match twice (a `Shade` pair)
+    /// would be the regression.
+    #[test]
+    fn bg_style_slot_blip_duotone_reads_both_ends_in_document_order() {
+        let theme = RawTree::parse(BG_FILL_STYLE_THEME, &XmlLimits::default()).expect("parses");
+        let (shadow, highlight) = bg_style_slot_blip_duotone(&theme, 1003).expect("slot 3 duotone");
+        assert_eq!(shadow.base, FillColorRef::Scheme("phClr".to_string()));
+        assert_eq!(shadow.transforms, vec![ColorTransformOp::Shade(69_000)]);
+        assert_eq!(highlight.base, FillColorRef::Scheme("phClr".to_string()));
+        assert_eq!(highlight.transforms, vec![ColorTransformOp::Tint(96_000)]);
+        // Slots 1/2 are a solidFill and a gradFill -- present but the
+        // wrong entry kind, same posture bg_style_slot_blip_embed has.
+        assert_eq!(bg_style_slot_blip_duotone(&theme, 1001), None);
+        assert_eq!(bg_style_slot_blip_duotone(&theme, 1002), None);
+        assert_eq!(bg_style_slot_blip_duotone(&theme, 0), None);
     }
 
     /// [`bg_style_slot_blip_embed`]'s own `a:tile` sibling -- the
