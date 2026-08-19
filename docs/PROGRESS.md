@@ -299,6 +299,206 @@
   (`tdf114848` bold wordart, `poi_alterman` italic, `poi_pptx2svg`
   underline/strike, `clr_map_ovr_present_but_inert`), same disclosed
   list. `cargo build --workspace`: clean. Commit `eec4645`.
+- **SPEC-17 MEDIA-REQ-5 (EMF/WMF metafile record-stream rasterization) +
+  ActiveX `p:controls` rendering** (branch `subsystem/emf-activex`,
+  isolated worktree off `b7a5b93`, 2026-08-19): closes two related
+  render-fidelity gaps (task brief: "EMF/WMF metafile fallback previews
+  for embedded OLE objects" and "ActiveX form controls"). Measured
+  against real PowerPoint 16.0 COM-automation PNG exports of the
+  specific slide each gap actually lives on, same
+  `pct = 100*(abs(ref-xen).sum(axis=2)>20).sum()/size` metric prior
+  fidelity rounds in this file use.
+
+  **New `xenon_raster::metafile` module** (`crates/xenon-raster/src/
+  metafile/{mod,wmf,emf,dib,text}.rs`): a real WMF (`[MS-WMF]`) and EMF
+  (`[MS-EMF]`) record-stream parser + rasterizer (`tiny-skia`-backed),
+  wired into `xenon_raster::render::decode_paintable_image` ahead of the
+  pre-existing hatch placeholder fallback (`crate::placeholder::
+  metafile_placeholder`, kept as the graceful-degrade floor for anything
+  this parser doesn't understand). Every record field layout was checked
+  against the real Microsoft Open Specifications pages
+  (`learn.microsoft.com/openspecs/windows_protocols/ms-wmf`/`ms-emf`),
+  not reconstructed from memory — two real WMF gotchas found and
+  verified against this project's own real fixture bytes before being
+  trusted (`Y`-before-`X` point fields on state records; reversed
+  `Bottom,Right,Top,Left` rect fields on drawing records — both cited in
+  full in `wmf.rs`'s own module doc comment), and one real EMF
+  complication (explicit `ihObject`-style object handles unlike WMF's
+  implicit lowest-free-index rule; a real `XFORM` world-transform
+  composition, load-bearing for `poi_bug54570.pptx`'s own EMF: 193
+  `EMR_MODIFYWORLDTRANSFORM` + 113 `EMR_SETWORLDTRANSFORM` records out of
+  1247 total).
+  - Implemented: rectangle/ellipse/polygon/polyline/polypolygon vector
+    fills+strokes, `PatBlt` solid fills, pie wedges (WMF), a small solid
+    pen/brush/font object table, `SaveDC`/`RestoreDC`, window/viewport
+    coordinate mapping (+ world transform for EMF), best-effort
+    single-run text (`EXTTEXTOUT`/`EMR_EXTTEXTOUTW`) via a second
+    vendored Carlito-Regular copy (`crates/xenon-raster/assets/fonts/
+    carlito/` — `xenon-raster` cannot depend on `xenon-core`'s own copy,
+    locked crate layering, SPEC-02) + `skrifa` charmap/glyph-outline
+    lookup (no shaping engine, no symbol-font remapping — every glyph
+    goes through Carlito's own Latin cmap regardless of the metafile's
+    own declared face name), and a shared bounded `BI_RGB`-only DIB
+    decoder (`metafile/dib.rs`) for inline bitmap records
+    (`META_DIBBITBLT`/`DIBSTRETCHBLT`/`STRETCHDIB`, `EMR_STRETCHDIBITS`).
+    Every other record type (regions, palettes, `META_ESCAPE`, EMF+/GDI+
+    comment sub-records, compressed DIBs, `EMR_BITBLT` — see below) is
+    skipped by declared size, never aborting the rest of the stream
+    (REL-REQ-5).
+  - **A real bug found and fixed against the authoritative spec, not
+    just "made something render"**: `MWT_LEFTMULTIPLY`/
+    `MWT_RIGHTMULTIPLY` were initially implemented backwards (checked,
+    post-fix, against Win32's own `ModifyWorldTransform` docs verbatim:
+    "the data in the XFORM structure becomes the left/right
+    multiplicand" + `XFORM`'s own row-vector convention — the left
+    matrix factor is the transform applied to a point *first*).
+    `emf.rs`'s own `T_MODIFYWORLDTRANSFORM` match arm now cites the
+    derivation in full. Independently confirmed correct by hand (a new
+    unit test, `xform_compose_left_multiply_matches_hand_computed_
+    translation_then_scale`) — this did not change `poi_bug54570.pptx`'s
+    own measured diff number (see below, and why, in the same entry) but
+    is a real correctness fix for any future EMF whose visible content
+    (unlike this one) isn't gated behind EMF+.
+  - **`EMR_BITBLT` recognized but deliberately not decoded**: an earlier
+    draft assumed it shared `EMR_STRETCHDIBITS`'s own trailing
+    `xDest..cyDest` field shape at a different base offset; re-checking
+    against the confirmed `EMR_STRETCHDIBITS` field order showed this
+    isn't actually true (`EMR_BITBLT` has no separate source-width/
+    height pair and carries a leading `XFORM`/`BkColorSrc` block
+    `EMR_STRETCHDIBITS` does not) — removed rather than shipped
+    un-re-verified; `emf::paint_stretchdibits`'s own doc comment has the
+    full account. One real fixture record (`poi_bug54570.pptx`) is
+    simply skipped by size now, same REL-REQ-5 graceful-degrade posture
+    as every other unimplemented record.
+  - **Root cause found for `poi_bug54570.pptx`'s own remaining gap**:
+    its EMF's actual chart content (bars/gridlines/axis text — the
+    dominant visible pixels) is drawn via **EMF+ (GDI+) sub-records**
+    embedded inside `EMR_GDICOMMENT` wrappers (confirmed byte-for-byte:
+    83 of its 101 `EMR_GDICOMMENT` records carry a literal `"EMF+"`
+    ASCII signature at their own data start) — a separate, substantially
+    larger spec (`[MS-EMFPLUS]`) layered on top of classic EMF, and
+    genuinely out of this round's scope (a whole second binary format,
+    not a missing record type within the one already implemented). What
+    *is* classic-EMF content on this same fixture (the frame border, a
+    handful of small `EMR_STRETCHDIBITS` UI-chrome icons) does render.
+  - Known gaps, disclosed: EMF stroke widths do not scale under an
+    active world transform — position does (`DcState::map_point`), width
+    does not (`DcState::map_length`'s own doc comment: decomposing an
+    arbitrary affine into an isotropic length scale is a real
+    undertaking of its own, left as a known limitation). `META_PIE`'s
+    wedge sweep direction (`wmf::pie_points`) was implemented from the
+    documented GDI-default-direction convention but not independently
+    re-verified against a real render — no real fixture in this round's
+    own corpus turned out to depend on it being exactly right (visually
+    confirmed against `poi_45541_Footer.pptx` slide 8's real bar-chart
+    content, which contains no pie wedges). Text rendering ignores the
+    metafile's own declared `Dx` inter-character spacing, `Escapement`/
+    rotation (visible as unrotated overlapping column headers in the
+    `poi_45541_Footer.pptx` slide 8 comparison — real PowerPoint rotates
+    them 90°), symbol-font glyph remapping (Wingdings-style bullet glyphs
+    render as their literal Latin-cmap character instead), and any
+    weight/face other than Carlito Regular (no faux-bold).
+  - **`lo_oox_graphic-stroke.pptx` investigated, found unrelated to this
+    round's work, NOT touched**: its own "`ppt/media/image1.emf`" is a
+    **mislabeled PNG** (real signature bytes `\x89PNG\r\n\x1a\n...`, a
+    real `IHDR` chunk following), not a metafile at all — confirmed by
+    direct byte inspection, per the task brief's own instruction to
+    verify before assuming. `xenon_raster::placeholder::sniff_metafile`
+    already correctly rejects it (byte-signature check, not extension),
+    so it already decodes via the ordinary PNG path; its own 27.4%
+    corpus gap has a different, unidentified root cause.
+
+  **`crate::activex` (xenon-core, new)**: `p:cSld/p:controls`
+  (`CT_ControlList`) was entirely unmodeled before this round —
+  `xenon_model::lift::LiftedPart::csld_unknown`'s own doc comment names
+  it explicitly among the children that stay in that bag. `p:controls`
+  is `p:spTree`'s own **sibling**, never a descendant, so a slide whose
+  only content is ActiveX controls (`lo_sd_activex_picture.pptx` slide
+  1: zero shapes in its own `p:spTree`, `p:nvGrpSpPr`/`p:grpSpPr` only)
+  rendered **completely blank** before this round, not merely
+  placeholder-wrong — `xenon_layout::scene::resolve_scene_with_chain`
+  only ever walks `ShapeTree::shapes`, which had nothing in it.
+  `crates/xenon-core/src/activex.rs` mines each control's own
+  `mc:Fallback/p:control/p:pic` (a real, already-positioned `p:pic` with
+  a direct `a:blip@r:embed` every real fixture in this corpus authors —
+  the *Choice* branch is VML-`spid`-only and meaningless without a
+  `vmlDrawing` part this module never reads) via bounded, fixed-depth
+  raw-XML lookup — never touching `xenon_model::lift`, the `ax:ocx`
+  properties part, or the compiled `.ocx`/`.bin` binary at all (the
+  task's own explicit "do NOT parse/execute the compiled OCX" boundary,
+  satisfied by simply never reading that relationship).
+  `xenon_core::render::resolve_slide_scene_with_theme` synthesizes a
+  `ResolvedShape` (top-level, `Affine2Fx::IDENTITY`, from the fallback
+  picture's own authored `a:xfrm`) + an `images` entry per control,
+  appended last to `scene.shapes` (paints above ordinary slide content,
+  matching real PowerPoint's own ActiveX-controls-on-top layering).
+
+  **`crate::ole_fallback` (xenon-core, new)**: a second, newer OLE-
+  preview path alongside the pre-existing VML-chain one (`crate::vml`)
+  — `mc:AlternateContent/mc:Fallback/p:oleObj/p:pic/a:blip@r:embed`,
+  resolved against the slide's own rels directly (no `vmlDrawing` part,
+  no `spid` matching needed — the officially-sanctioned Markup-
+  Compatibility fallback, not a heuristic). Real fixture gap:
+  `poi_bug54570.pptx` slide 1's own OLE frame (an embedded
+  `Excel.Sheet.12` worksheet) is wrapped in `mc:AlternateContent`;
+  `xenon_model::lift::mine_ole_spid` only looks for a *direct*
+  `a:graphicData/p:oleObj` child, never through an intervening
+  `mc:Choice`, so `GraphicFrame::ole_spid` came back `None` and the
+  existing VML-chain resolver (gated on that same field) found nothing
+  either — this fixture's own EMF preview was unreachable by ANY path
+  before this round, painting only the OLE grid placeholder (not even
+  the metafile hatch). `crates/xenon-core/src/ole_fallback.rs` closes
+  this the same "read-only, render-support-only, raw-XML" way
+  `crate::vml` closes its own — it does not touch `xenon_model::lift` or
+  `GraphicFrame::ole_spid` at all.
+
+  **Measured, real PowerPoint 16.0 COM-automation PNG export vs
+  `xenon render` (same fixture, same slide, `--slide N`, native
+  96 dpi export size)**:
+  | fixture | slide | before | after |
+  |---|---|---|---|
+  | `poi_45541_Footer.pptx` | 8 | 99.91% | **19.76%** |
+  | `poi_45541_Header.pptx` | 8 | 99.91% | **19.76%** |
+  | `poi_45545_Comment.pptx` | 8 | 99.91% | **19.76%** |
+  | `poi_bug54570.pptx` | 1 | 49.55% | **7.99%** |
+  | `lo_sd_activex_picture.pptx` | 1 | 36.31% | **3.09%** |
+  | `lo_sd_control_background_color.pptx` | 1 | 28.54% | **2.39%** |
+  | `lo_sd_activex_fontproperties.pptx` | 1 | 1.11% | 1.20% |
+
+  The task brief's own "~28.5% diff" characterization of the
+  `poi_45541`/`poi_45545` family turns out to describe a different slide
+  than the one this round's own investigation found the actual WMF gap
+  on (slide 8, the `PowerPoint.Slide.8`-`progId` embedded-slide-preview
+  `p:oleObj`, not slide 1's own `Photo Editor Photo` one, which resolves
+  to a PNG via the pre-existing VML-chain path and was never broken) —
+  slide 8's own before-number (99.91%) reflects that its entire visible
+  content is that one full-canvas OLE frame. `lo_sd_activex_
+  fontproperties.pptx` was already small before this round (1.11%, not
+  the task brief's recalled "~0.79%") and stays small after (1.20%,
+  within measurement noise for a corpus this size — not a real
+  regression: its own controls are a handful of small, mostly-blank
+  fallback WMFs whose absence/presence barely moves whole-slide pixel
+  counts either way).
+
+  **Tests**: `crates/xenon-raster/src/metafile/{mod,wmf,emf,dib,
+  text}.rs` own `#[cfg(test)]` modules (44 tests: byte-level record-
+  layout unit tests against hand-derived expected values, synthetic-
+  record-stream rasterize integration tests, DIB row-order/palette
+  tests, truncated/adversarial-input graceful-degrade tests, a hand-
+  verified `XFORM` composition test). `crates/xenon-core/src/
+  {activex,ole_fallback}.rs` own tests (5 tests: raw-XML mining against
+  real-fixture-shaped trimmed XML, byte-for-byte the real structures
+  `poi_bug54570.pptx`/`lo_sd_control_background_color.pptx` author).
+  REL-REQ-5 hardening found and fixed during this round's own self-
+  review (not merely asserted): a DIB output-buffer size cap
+  independent of the source-bytes cap (`dib::decode_dib`'s own doc
+  comment — a low-bit-depth DIB can claim a `width` demanding a much
+  larger RGBA8 output than its own compact source data would suggest),
+  and a per-polygon point-count cap on `EMR_POLYPOLYGON16`/
+  `POLYPOLYLINE16` (`emf::read_polypoly16` — a hostile `aPolyCounts`
+  entry could otherwise reach `Vec::with_capacity` with an attacker-
+  controlled `u32`).
+
 - **Hundred-thirty-fifth run** (branch `fidelity9/subpixel-strokes`,
   isolated worktree off `beab63a`): subpixel stroke positioning, driven
   by a downstream request whose premise was "PowerPoint antialiases a 1px

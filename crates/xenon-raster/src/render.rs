@@ -564,25 +564,43 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
 ///
 /// `crop`'s `l`/`t`/`r`/`b` insets apply to every one of the three real-
 /// decode arms (`a:srcRect` only ever describes a real decoded image's
-/// own bounds), never to the synthetic metafile hatch fallback (that
-/// placeholder's own doc comment: it is never cropped); `crop.grayscale`
-/// applies once, to freshly-decoded pixels only, the same real-decode-
-/// arms-only scope.
+/// own bounds) **and**, new this round, to a real metafile-record
+/// rasterization (`crate::metafile::rasterize`'s own output is exactly
+/// as much a "real decoded image" as the others, once it succeeds) —
+/// never to the synthetic metafile hatch fallback (that placeholder's
+/// own doc comment: it is never cropped, since it has no real authored
+/// bounds to crop *of*); `crop.grayscale` applies to whichever of those
+/// four arms actually produced pixels.
 fn decode_paintable_image(raw_bytes: &[u8], crop: ImageCrop) -> Option<ImagePaint> {
-    crate::image::decode_png(raw_bytes)
+    let decoded = crate::image::decode_png(raw_bytes)
         .or_else(|| crate::image::decode_jpeg(raw_bytes))
         .or_else(|| crate::image::decode_gif(raw_bytes))
-        .map(|mut img| {
+        .or_else(|| {
+            // SPEC-17 MEDIA-REQ-5: try a real record-stream parse +
+            // rasterize first (`crate::metafile::rasterize`, the module's
+            // own doc comment has the full disclosed record-type scope);
+            // only a metafile this narrower interpreter genuinely cannot
+            // make sense of (an unrecognized/corrupt record stream, or
+            // one whose entire content falls outside the implemented
+            // record subset -- `crate::metafile::rasterize`'s own `None`
+            // contract) falls through to `None` here, one level below.
+            let kind = crate::placeholder::sniff_metafile(raw_bytes)?;
+            crate::metafile::rasterize(raw_bytes, kind)
+        });
+    match decoded {
+        Some(mut img) => {
             img.crop = crop;
             if crop.grayscale {
                 crate::image::apply_grayscale(&mut img.premultiplied_rgba);
             }
-            img
-        })
-        .or_else(|| {
-            crate::placeholder::sniff_metafile(raw_bytes)
-                .map(|_kind| crate::placeholder::metafile_placeholder())
-        })
+            Some(img)
+        }
+        // Nothing above understood these bytes as real content: the
+        // deterministic hatch placeholder is the one arm that
+        // deliberately never goes through `crop`/`grayscale` (it has no
+        // real authored image to crop or recolor).
+        None => crate::placeholder::sniff_metafile(raw_bytes).map(|_kind| crate::placeholder::metafile_placeholder()),
+    }
 }
 
 /// Runs the whole paint pipeline (geometry resolution through every

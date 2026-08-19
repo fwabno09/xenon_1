@@ -124,6 +124,7 @@
 //! cannot drift from the real record shape it describes.
 #![forbid(unsafe_code)]
 
+pub(crate) mod activex;
 pub mod bundle;
 /// Chart rendering (`c:chart`) — the fourth `p:graphicFrame` sub-kind
 /// carved out of the blanket unpaintable filter (after OLE placeholders,
@@ -148,6 +149,7 @@ pub mod inspect;
 pub(crate) mod json;
 pub(crate) mod model_view;
 pub mod obs;
+pub(crate) mod ole_fallback;
 pub mod open;
 pub(crate) mod open_options;
 pub mod pdf;

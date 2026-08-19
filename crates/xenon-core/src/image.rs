@@ -298,7 +298,7 @@ fn resolve_picture_bytes(pic: &Picture, package: &Package, part_name: &str) -> O
 /// real call sites needed the identical `rel_graph().edge().
 /// navigable_target()` -> `package.part().bytes()` chain, rather than
 /// duplicating it a second time.
-fn resolve_embed_bytes(package: &Package, part_name: &str, rid: &str) -> Option<Vec<u8>> {
+pub(crate) fn resolve_embed_bytes(package: &Package, part_name: &str, rid: &str) -> Option<Vec<u8>> {
     let target = package
         .rel_graph()
         .edge(part_name, rid)?
