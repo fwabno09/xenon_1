@@ -50,6 +50,7 @@ use crate::text::{
     default_line_pitch_emu, line_spacing_to_emu, resolve_slide_paragraph_aligns_with_chain,
     resolve_slide_paragraph_bullets_with_chain, resolve_slide_paragraph_spacing,
     resolve_slide_run_styles, resolve_slide_text_insets_with_chain,
+    resolve_slide_text_insets_with_chain_and_master_tx_styles,
     resolve_slide_text_runs_with_chain, shape_line_top_offset_emu, spacing_to_emu,
     win_ascent_descent_ratios_pct1000, ResolvedParagraphAlign, ResolvedParagraphBullet,
     ResolvedParagraphSpacing, ResolvedRunStyle, ResolvedTextRun, TextInsets, DEFAULT_INSET_B_EMU,
@@ -1019,10 +1020,11 @@ pub fn resolve_slide_scene_with_theme(
         master_tree.as_ref(),
         master_raw,
     );
-    let mut text_insets = resolve_slide_text_insets_with_chain(
+    let mut text_insets = resolve_slide_text_insets_with_chain_and_master_tx_styles(
         &lifted.tree,
         layout_tree.as_ref(),
         master_tree.as_ref(),
+        master_raw,
     );
     let mut paragraph_spacing = resolve_slide_paragraph_spacing(&lifted.tree);
     let mut paragraph_bullets = resolve_slide_paragraph_bullets_with_chain(
