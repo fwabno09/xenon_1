@@ -436,6 +436,7 @@ fn independently_resolve(pptx_bytes: &[u8], slide_part: &str) -> IndependentReso
         master_shape_tree.as_ref(),
         master_raw,
         Some(slide_tree),
+        presentation_raw,
         &clr_map,
         &scheme,
     );

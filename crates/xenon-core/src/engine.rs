@@ -1970,6 +1970,7 @@ impl Engine {
                 master_tree.as_ref(),
                 master_raw,
                 Some(slide_raw),
+                presentation_raw,
                 &clr_map,
                 &scheme,
             );
