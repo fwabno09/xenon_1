@@ -278,7 +278,7 @@
 
 use crate::backend::QUARTER_ARC_KAPPA;
 use xenon_layout::affine::{sincos_60kdeg, FX_ONE};
-use xenon_layout::math::{emu_to_px_scaled, SCALE_FX_ONE};
+use xenon_layout::math::{emu_to_px_scaled, emu_to_subpx_scaled, SCALE_FX_ONE};
 use xenon_layout::scene::{ObjectId, ResolvedScene};
 
 /// Which `prstGeom` this slice can tell apart and paint distinctly (App
@@ -1531,6 +1531,25 @@ pub enum SceneNode {
         /// corners when the shape (and every ancestor group) carries no
         /// rotation/flip; the true rotated quad otherwise.
         quad_px: [(i64, i64); 4],
+        /// The same four corners in the same perimeter order, but in
+        /// 1/256-px sub-pixel units
+        /// ([`xenon_layout::math::emu_to_subpx_scaled`],
+        /// [`xenon_layout::math::SUBPX_UNITS_PER_PX`]) — i.e. `quad_px`
+        /// *without* the EMU->px integer rounding.
+        ///
+        /// Exists for **stroke geometry only**. Real PowerPoint paints a
+        /// 1px stroke antialiased across two pixel columns at its true
+        /// fractional centreline (measured against a PowerPoint 16.0
+        /// export of `Test_Examples/pptx/lo_oox_table-shadow.pptx` slide
+        /// 1 — see `emu_to_subpx_scaled`'s own doc comment for the pixel
+        /// evidence); `quad_px`'s integer rounding destroys that
+        /// centreline before the rasterizer ever sees it. Fills, images,
+        /// gradients, glyph runs, shadows and the canvas itself keep
+        /// using `rect_px`/`quad_px` — whole-device-pixel extents are
+        /// what those actually want, and this field deliberately does
+        /// not change them (a disclosed narrow slice, not a global move
+        /// to fractional device space).
+        quad_subpx: [(i64, i64); 4],
         /// The originating shape's identity (RN-REQ-3 diagnostics
         /// correlation).
         src: xenon_layout::scene::ResolvedShape,
@@ -1611,6 +1630,31 @@ pub fn build_scene_with_kinds_and_scale(
                     emu_to_px_scaled(raw[2].1, scale_fx),
                 ),
             ];
+            // The identical corners and identical perimeter reorder, at
+            // the 1/256-px quantum instead of whole pixels (see
+            // `SceneNode::Path::quad_subpx`): same single rounding site
+            // (`round_emu`, via `emu_to_subpx_scaled`), same `scale_fx`,
+            // only a finer denominator — so this can never disagree with
+            // `quad_px` about *which* corner is which, only about the
+            // sub-pixel remainder `quad_px` throws away.
+            let quad_subpx = [
+                (
+                    emu_to_subpx_scaled(raw[0].0, scale_fx),
+                    emu_to_subpx_scaled(raw[0].1, scale_fx),
+                ),
+                (
+                    emu_to_subpx_scaled(raw[1].0, scale_fx),
+                    emu_to_subpx_scaled(raw[1].1, scale_fx),
+                ),
+                (
+                    emu_to_subpx_scaled(raw[3].0, scale_fx),
+                    emu_to_subpx_scaled(raw[3].1, scale_fx),
+                ),
+                (
+                    emu_to_subpx_scaled(raw[2].0, scale_fx),
+                    emu_to_subpx_scaled(raw[2].1, scale_fx),
+                ),
+            ];
             let kind = kinds
                 .iter()
                 .find(|(id, _)| *id == shape.id)
@@ -1618,6 +1662,7 @@ pub fn build_scene_with_kinds_and_scale(
             SceneNode::Path {
                 rect_px: (x, y, w, h),
                 quad_px,
+                quad_subpx,
                 src: *shape,
                 kind,
             }

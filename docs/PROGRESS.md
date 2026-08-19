@@ -4,6 +4,144 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-thirty-fifth run** (branch `fidelity9/subpixel-strokes`,
+  isolated worktree off `beab63a`): subpixel stroke positioning, driven
+  by a downstream request whose premise was "PowerPoint antialiases a 1px
+  stroke across two pixels at its true fractional position; Xenon snaps
+  it to one crisp pixel, which is wrong". Measured against **29 real
+  PowerPoint 16.0 slide-1 PNG exports** (the `Test_Examples/pptx`
+  fixtures that have one), metric per fixture: % of pixels with max
+  channel diff > 20, plus mean absolute channel diff.
+
+  **The premise is half right, and the half matters.** Real PowerPoint
+  does *both*, depending on what is being stroked -- measured, not
+  assumed:
+  - **Shape outlines snap.** `poi_sample_pptx_grouping_issues.pptx`
+    slide 1 "Rectangle 6" is a hairline-bordered rect whose exact device
+    edges are x 627.833/942.333 and y 236.167/352.500. PowerPoint paints
+    four *fully opaque single-pixel* lines, at x=628/942 and y=236/353 --
+    each edge rounded half-away-from-zero to a whole pixel (that
+    352.500 -> 353 is a real tie, resolved exactly as `round_emu` does).
+    Same for the `oxpt_PB001-Input2` master's "Line 32" at y=115.835 ->
+    crisp row 116. **This is precisely what `emu_to_px_scaled` +
+    `backend::snap_hairline_quad` already produce**, so the existing
+    behaviour was correct and the requested change would have broken it.
+  - **Table grid lines do not snap.** `lo_oox_table-shadow.pptx` slide 1:
+    the divider at exactly 640.000 px is `(127,127,127)` in *both* x=639
+    and x=640; the left edge at 213.333 px is `(223,223,223)`/`(32,32,32)`
+    across x=212/213. That is an unsnapped 1px stroke on its true
+    centreline, antialiased.
+
+  Applying subpixel positioning to *every* stroke (tried first, measured,
+  discarded) is **net-negative corpus-wide**: 6.959% -> 7.041% count,
+  6.806 -> 6.866 mean, worse on 8 of 29 fixtures. What landed instead is
+  the evidence-shaped slice: subpixel positioning **only for table grid
+  lines**, opt-in per stroke.
+
+  **Landed** (`crates/xenon-layout/src/math.rs`,
+  `crates/xenon-raster/src/{scene,render,backend}.rs`,
+  `crates/xenon-core/src/{render,theme}.rs`):
+  - `math::emu_to_subpx_scaled` + `SUBPX_UNITS_PER_PX` (256): the same
+    RN-INV-2 mapping at a 1/256-px quantum. **The single-rounding-site
+    rule (ARCH-REQ-18/B.46) is intact**: the one rounding decision is
+    still made by `round_emu` in exact i128 rational arithmetic; only the
+    denominator differs. `emu_to_px_scaled` and every one of its callers
+    are untouched -- whole-pixel extents are what fills, images, canvas
+    sizing and glyph origins actually want.
+  - `SceneNode::Path::quad_subpx` carries the same four corners in that
+    quantum, alongside the existing integer `quad_px`.
+    `crate::render::quad_subpx_f32` divides by 256 (a power of two, so
+    exact in binary32) -- used for stroke geometry only.
+  - `StrokeStyle::subpixel_position` (default `false`) selects which
+    behaviour a stroke gets; `backend::stroke_quad` skips the hairline
+    snap only when it is set. `snap_hairline_axis`/`snap_hairline_quad`
+    and their tests stay exactly as they were -- they are the *correct*
+    model for shape outlines.
+  - `backend::quad_stroke_path`: a collapsed (zero-width/height) quad is
+    stroked as one open segment instead of a closed 4-corner path that
+    walked the same line out and back. That double pass was invisible
+    while every hairline was snapped to full opacity; antialiased it is
+    not (two 50% passes composite to 75%: the divider rendered
+    `(64,64,64)` instead of `(127,127,127)`). It also silently darkened
+    every semi-transparent connector, so this is fixed for all callers.
+  - `render::table_cell_paint_additions` now emits each grid line
+    **once**, as its own degenerate shape spanning the table (a cell no
+    longer strokes its own box), appended after every cell so lines paint
+    over cell fills, and marked `subpixel_position: true`.
+
+  **Corpus result (29 fixtures, before -> after)**: 26 of 29 renders are
+  **byte-identical** to master; the change is that tightly scoped.
+  Averages: count **6.959% -> 6.961%** (+0.002pp, worse) and mean
+  **6.806 -> 6.798** (-0.009, better). Per fixture:
+  `lo_oox_table-shadow` 0.657% -> 0.641% and 0.914 -> 0.647 (better on
+  both); `oxpt_PB001-Input2` +0.001pp / +0.000 (6 pixels, at the two ends
+  of the master's lines, where the removed double pass used to add ink);
+  `python-pptx_test_slides` 1.857% -> 1.926% and 2.123 -> 2.140.
+  **Disclosed honestly: the count metric is marginally net-negative, and
+  the whole of it is `python-pptx_test_slides`** -- whose table style
+  (`{5C22544A-...}`) paints no black grid at all in PowerPoint, while
+  this engine still hardcodes a black hairline per cell (the pre-existing
+  `a:tcBdr`/table-style-border gap already disclosed under Known gaps).
+  Spreading a line that should not be there across two pixels instead of
+  one doubles its bad-pixel count. Resolving real table borders is the
+  fix, and is the natural follow-up ticket.
+
+  **Acceptance readings** (`lo_oox_table-shadow` slide 1, scale 1.0):
+  divider `(128,128,128)`/`(127,127,127)` at x=639/640 vs PowerPoint
+  `(127,127,127)`/`(127,127,127)`; left vertical `(212,...)`/`(43,...)`
+  at x=212/213 vs PowerPoint `(223,...)`/`(32,...)` (within 11/255);
+  top horizontal 10/245 vs PowerPoint 64/191 -- PowerPoint's own top
+  border sits ~0.19px below the authored EMU there (its verticals match
+  ours to within 0.04px), an unexplained residual recorded, not chased.
+
+  **Determinism (LR-INV-2)**: three independent full renders of all 29
+  fixtures are byte-identical (sha256 per file, all three sets equal).
+  No `sqrt`/`hypot`/trig added; tiny-skia stays pinned `=0.12.0`,
+  `default-features = false, features = ["std"]` (no `simd`, scalar
+  `highp` everywhere).
+
+  **Tests**: new `emu_to_subpx_scaled` vectors in `xenon-layout`
+  (`math.rs`, incl. the real fixture's 2032000/6096000/719666 EMU edges
+  and an f32-exactness proof); three new `xenon-raster` backend tests
+  (`stroke_quad_with_subpixel_position_splits_a_boundary_hairline_evenly_
+  across_both_columns`, `..._keeps_a_fractional_centreline`,
+  `stroke_quad_paints_a_collapsed_line_once_not_twice`). **No existing
+  pixel expectation was re-baselined** -- the snap is still the default,
+  so `snap_hairline_*` and the connector crispness tests pass unchanged;
+  the only edits to existing tests are the mechanical
+  `subpixel_position: false` field added to 16 `StrokeStyle` literals.
+  Also repaired a **pre-existing** compile break in
+  `crates/xenon-core/tests/render_e2e.rs` (7 `GlyphRunPaint` literals
+  missing the `shadow` field `581fbd4` added; the file was restored
+  without it in `beab63a`), which had made that whole test binary
+  unbuildable on master. One existing pixel pin in that file did have to
+  move: `real_world_table_cells_resolve_and_paint_their_own_tablestyle_
+  fill` demanded one *pure black* pixel per table border. Updated
+  deliberately, with the arithmetic written out at the call site (that
+  table's top edge resolves to y=435.599, so the border covers 90.1% of
+  row 435 and 9.9% of row 436; the divider at y=474.53 covers 97%/3% of
+  rows 474/475) and the property it actually guards -- "the fill must
+  paint underneath the border, never over it" -- re-expressed as an
+  explicit "strictly darker than the fill underneath" check that is
+  harder to pass by accident than the old equality was.
+
+  `cargo test --workspace --no-fail-fast`: **2233 passed, 8 failed**.
+  Seven of the eight are pre-existing and were **reproduced on the clean
+  base** (implementation reverted with `git apply -R` -- patch files, not
+  `git stash`; that worktree's stash is shared): `real_file_edit_moves_
+  and_resizes_a_shape_...` and `real_file_edit_sets_font_size_...`
+  (`edit_e2e.rs`, and this file's own earlier entries already record them
+  with byte-identical numbers -- `before=7089 after=7089`,
+  `before=407190 after=410400`), `real_world_poi_pptx2svg_slide1_
+  background_blip_fill_...`, `real_world_lo_sd_tdf114848_..._bold_
+  wordart_...`, `real_world_poi_alterman_..._italic_...`,
+  `real_world_poi_pptx2svg_..._underline_and_strike_...` (the three
+  hand-reconstructed-mirror tests the Hundred-thirty-fourth run left
+  disclosed as still not byte-exact), and `real_world_clr_map_ovr_
+  present_but_inert_...`. The eighth is the table pin above: it fails
+  with the implementation reverted and passes with it applied, which is
+  exactly the evidence that the pin tracks this change rather than
+  papering over it.
 - **Hundred-thirty-fourth run** (branch `fix/render-e2e-regressions-r1`,
   isolated worktree off `9939375`): root-caused and fixed the `crates/
   xenon-core/tests/render_e2e.rs` failures a downstream request named by

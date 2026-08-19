@@ -1682,7 +1682,16 @@ pub fn shape_ln_style(sp_pr_bag: &UnknownBag) -> Option<StrokeStyle> {
         LineJoin::Miter
     };
     let dash = shape_ln_dash_in(text);
-    Some(StrokeStyle { cap, join, dash })
+    Some(StrokeStyle {
+        cap,
+        join,
+        dash,
+        // An authored `a:ln` is an ordinary shape outline: PowerPoint
+        // snaps those onto the pixel grid, so this stays `false` (only
+        // synthetic table grid lines opt in -- see that field's own doc
+        // comment).
+        subpixel_position: false,
+    })
 }
 
 /// `a:prstDash@val` -> [`DashPattern`], read from an `a:ln` element's own
@@ -7630,6 +7639,7 @@ mod tests {
                 cap: LineCap::Round,
                 join: LineJoin::Round,
                 dash: DashPattern::Solid,
+                subpixel_position: false,
             })
         );
 
@@ -7640,6 +7650,7 @@ mod tests {
                 cap: LineCap::Square,
                 join: LineJoin::Bevel,
                 dash: DashPattern::Solid,
+                subpixel_position: false,
             })
         );
 
@@ -7650,6 +7661,7 @@ mod tests {
                 cap: LineCap::Butt,
                 join: LineJoin::Miter,
                 dash: DashPattern::Solid,
+                subpixel_position: false,
             }),
             "the miter limit itself is a fixed engine policy, not read from @lim"
         );
@@ -7665,6 +7677,7 @@ mod tests {
                 cap: LineCap::Butt,
                 join: LineJoin::Miter,
                 dash: DashPattern::Solid,
+                subpixel_position: false,
             })
         );
     }
@@ -8811,6 +8824,7 @@ mod tests {
                     cap: LineCap::Round,
                     join: LineJoin::Round,
                     dash: DashPattern::Solid,
+                    subpixel_position: false,
                 }
             )],
             "a picture's own direct a:ln cap/join resolves: {styles:?}"
@@ -8923,6 +8937,7 @@ mod tests {
                     cap: LineCap::Round,
                     join: LineJoin::Round,
                     dash: DashPattern::Solid,
+                    subpixel_position: false,
                 }
             )],
             "only the shape with its own a:ln gets an entry: {styles:?}"
@@ -8959,6 +8974,7 @@ mod tests {
                     cap: LineCap::Butt,
                     join: LineJoin::Miter,
                     dash: DashPattern::Dash,
+                    subpixel_position: false,
                 }
             )],
             "a direct a:ln/a:prstDash resolves through to the styles table: {styles:?}"
@@ -9008,6 +9024,7 @@ mod tests {
                     cap: LineCap::Butt,
                     join: LineJoin::Miter,
                     dash: DashPattern::LgDashDotDot,
+                    subpixel_position: false,
                 }
             )],
             "a picture's own direct a:ln/a:prstDash resolves through to the styles table, not just its cap/join: {styles:?}"

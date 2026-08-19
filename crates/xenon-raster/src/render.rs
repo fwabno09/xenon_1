@@ -10,7 +10,9 @@
 //! established).
 
 use xenon_layout::color::{apply_color_transforms, ColorTransformOp};
-use xenon_layout::math::{emu_to_px_scaled, EMU_PER_PX_AT_SCALE_1, SCALE_FX_ONE};
+use xenon_layout::math::{
+    emu_to_px_scaled, EMU_PER_PX_AT_SCALE_1, SCALE_FX_ONE, SUBPX_UNITS_PER_PX,
+};
 use xenon_layout::scene::{ObjectId, ResolvedScene};
 
 use crate::backend::{
@@ -812,7 +814,11 @@ fn paint_scene(
     }
     for node in paint_order(&scene) {
         let SceneNode::Path {
-            quad_px, src, kind, ..
+            quad_px,
+            quad_subpx,
+            src,
+            kind,
+            ..
         } = node
         else {
             continue; // no other node kind is ever built in this slice
@@ -821,6 +827,15 @@ fn paint_scene(
             continue; // degenerate/out-of-range coordinates
         };
         let quad = QuadPath { corners };
+        // The same box at its true fractional device position, used for
+        // *stroke* geometry and only when the shape's own resolved
+        // [`StrokeStyle::subpixel_position`] asks for it (see that
+        // field's doc comment for the real-PowerPoint evidence, and
+        // [`quad_subpx_f32`] for the conversion). Falls back to the
+        // whole-pixel `quad` if any coordinate is out of f32's exact
+        // range — the same defensive posture `quad_f32` itself takes,
+        // never a silently imprecise stroke.
+        let subpixel_quad = quad_subpx_f32(quad_subpx).map_or(quad, |c| QuadPath { corners: c });
         // SPEC-17 OLE/embedded-object "framed placeholder": checked
         // before any of `fill`/`gradient`/`images`/`stroke`/`glyph_runs`
         // and, when it matches, replaces every one of them for this node
@@ -905,6 +920,18 @@ fn paint_scene(
             .iter()
             .find(|(id, _)| *id == src.id)
             .map_or(StrokeStyle::default(), |&(_, s)| s);
+        // Which geometry this shape's *stroke* paints on: the whole-pixel
+        // `quad` (the default — real PowerPoint snaps an ordinary shape
+        // outline onto the pixel grid) or the fractional `subpixel_quad`
+        // (what PowerPoint does to a table's grid lines). See
+        // [`StrokeStyle::subpixel_position`] for the measured evidence
+        // behind both. Fills, images, gradients, text and shadows are
+        // unaffected either way — they keep the whole-pixel `quad`.
+        let stroke_quad_path = if style.subpixel_position {
+            subpixel_quad
+        } else {
+            quad
+        };
         // Painted before fill/stroke (a picture's own image content sits
         // where a shape's `fill` would; its own stroke, if any, is still
         // a border painted on top by the `match kind` block below) —
@@ -1000,7 +1027,14 @@ fn paint_scene(
                     backend.fill_quad(&quad, fill);
                 }
                 if let Some(stroke) = stroke {
-                    backend.stroke_quad(&quad, stroke, width_px, style);
+                    // `stroke_quad_path`, not `quad`: a stroke paints at
+                    // its true fractional device position (this run's
+                    // subpixel-stroke slice — see `quad_subpx_f32`). The
+                    // fill above deliberately keeps the whole-pixel
+                    // `quad`; the two differ by at most half a device
+                    // pixel, which a >=1px stroke centred on the true
+                    // edge covers either way.
+                    backend.stroke_quad(&stroke_quad_path, stroke, width_px, style);
                     // Connector arrowheads (`a:ln/a:headEnd`/`a:tailEnd`,
                     // [`LineEndArrows`]'s own v1 scope) -- only reachable
                     // here, `PathKind::Rect`, since that is the only kind
@@ -3317,6 +3351,28 @@ fn quad_f32(quad_px: &[(i64, i64); 4]) -> Option<[(f32, f32); 4]> {
     Some(out)
 }
 
+/// [`quad_f32`]'s sub-pixel sibling: the same four corners carried in
+/// 1/256-px units ([`SceneNode::Path::quad_subpx`],
+/// [`xenon_layout::math::emu_to_subpx_scaled`]) divided down to device
+/// pixels, so a stroke keeps its true fractional centreline instead of
+/// the whole-pixel one [`quad_f32`] necessarily produces.
+///
+/// The division is by [`SUBPX_UNITS_PER_PX`] — 256, a power of two — and
+/// the numerator is range-checked by [`i64_to_f32`] to be exactly
+/// representable, so the result is exact in binary32 on every platform:
+/// no accumulated float error, and nothing here that could make two runs
+/// (or two machines) disagree (LR-INV-2). `None` for an out-of-range
+/// coordinate, exactly like [`quad_f32`].
+fn quad_subpx_f32(quad_subpx: &[(i64, i64); 4]) -> Option<[(f32, f32); 4]> {
+    #[allow(clippy::cast_precision_loss)] // 256 is exact in f32
+    let unit = SUBPX_UNITS_PER_PX as f32;
+    let mut out = [(0.0f32, 0.0f32); 4];
+    for (i, &(x, y)) in quad_subpx.iter().enumerate() {
+        out[i] = (i64_to_f32(x)? / unit, i64_to_f32(y)? / unit);
+    }
+    Some(out)
+}
+
 /// [`arrowhead_triangle_points`]'s own arrowhead length, in multiples of
 /// the line's own resolved stroke width — v1's single fixed size (`a:ln/
 /// a:headEnd`/`a:tailEnd@w`/`@len`, ECMA's own three-value-each size
@@ -4039,6 +4095,7 @@ mod tests {
                 cap: LineCap::Round,
                 join: LineJoin::Round,
                 dash: DashPattern::Solid,
+                subpixel_position: false,
             },
         )];
         let png_bytes =
