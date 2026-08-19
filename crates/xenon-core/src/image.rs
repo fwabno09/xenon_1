@@ -297,8 +297,15 @@ fn resolve_picture_bytes(pic: &Picture, package: &Package, part_name: &str) -> O
 /// [`resolve_slide_background_image`] reduce to — factored out once two
 /// real call sites needed the identical `rel_graph().edge().
 /// navigable_target()` -> `package.part().bytes()` chain, rather than
-/// duplicating it a second time.
-fn resolve_embed_bytes(package: &Package, part_name: &str, rid: &str) -> Option<Vec<u8>> {
+/// duplicating it a second time. `pub(crate)` (not private) since
+/// [`crate::diagram::load_dsp_shapes`] is now a third caller: a `dsp:sp`'s
+/// own `a:blipFill/a:blip@r:embed` resolves through the *drawing part's
+/// own* rels (never the slide's — the same owning-part posture
+/// [`resolve_slide_background_image`]'s own doc comment already
+/// establishes for `p:bgRef`), which is exactly this function's own
+/// `(part_name, rid)` contract — reused verbatim rather than a fourth
+/// copy of the identical two-hop chain.
+pub(crate) fn resolve_embed_bytes(package: &Package, part_name: &str, rid: &str) -> Option<Vec<u8>> {
     let target = package
         .rel_graph()
         .edge(part_name, rid)?

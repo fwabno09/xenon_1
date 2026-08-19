@@ -4,6 +4,199 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-thirty-sixth run** (branch `fidelity10/smartart-blipfill`,
+  isolated worktree off `b7a5b93`): `a:blipFill` (picture fill) support
+  for SmartArt `dsp:sp` shapes -- extends the existing `dsp:drawing`
+  pre-rendered-fallback diagram renderer (`crates/xenon-core/src/
+  diagram.rs`'s own module doc comment), which already resolved
+  `a:solidFill/a:schemeClr` for a `dsp:sp`'s fill but had never read
+  `a:blipFill` at all (fell straight through to "no fill entry",
+  painting nothing).
+
+  **Root-caused directly against real bytes, not assumed**:
+  `Test_Examples/pptx/poi_smartart-simple.pptx` slide 1's `ppt/diagrams/
+  drawing1.xml` has four direct `dsp:sp` children in document order --
+  "abc" (`a:solidFill/a:schemeClr val="accent4"`), "def"
+  (`a:gradFill`, a **separate, still-disclosed gap, out of this
+  ticket's scope**), "ghi" (`a:solidFill/a:schemeClr val="accent4"`
+  with color-transform offsets), and a fourth, **unlabeled** ellipse
+  whose `dsp:spPr` direct fill child is `a:blipFill/a:blip
+  r:embed="rId1"` -- confirmed via `ppt/diagrams/_rels/drawing1.xml.rels`
+  (`rId1 -> ../media/image1.jpeg`, a real JPEG). The ticket's own
+  framing called this "the middle circle ('def')"; real PowerPoint's
+  own export (`sweep_r6/ppt_png/poi_smartart-simple.png`) shows it is
+  actually the fourth, separate, unlabeled circle (positioned left of
+  center, overlapping "abc"/"def") -- `def` really does use `a:gradFill`
+  (also unhandled, and left that way: gradient-fill-on-diagram-shape is
+  a distinct, separate gap this ticket does not take on). Disclosing the
+  mislabel rather than silently reinterpreting the ticket.
+
+  **Reused the existing ordinary-shape blipFill machinery directly**,
+  per the ticket's own instruction, rather than a parallel
+  implementation:
+  - `crates/xenon-core/src/image.rs`'s `resolve_embed_bytes` (the shared
+    `(source part name, rel id) -> target media part's raw bytes`
+    rel-graph lookup already used by `resolve_picture_bytes`/
+    `resolve_slide_background_image`) is now `pub(crate)` instead of
+    private, and called a third time from `crate::diagram::
+    load_dsp_shapes` -- zero duplicated rel-graph-walking logic.
+  - The resolved `(ObjectId, Vec<u8>, ImageCrop)` triple for a picture-
+    filled `dsp:sp` is pushed into the *exact same* `images` vector
+    `crate::image::resolve_slide_images` already populates for an
+    ordinary `p:pic`/`p:sp` blipFill, consumed by `xenon_raster::
+    render::paint_scene`'s existing per-shape `images.iter().find`
+    lookup (`crates/xenon-raster/src/render.rs`, unmodified) -- no new
+    raster primitive, no new decode path, no new precedence rule.
+    `ImageCrop::NONE` + the shape's own `a:blip/a:grayscl` bit, the
+    identical narrow scope (`a:stretch/a:fillRect` insets and
+    `a:srcRect` not read) `resolve_shape_blip_fill_bytes`'s own doc
+    comment already discloses for a plain shape's direct `a:blipFill`
+    -- not a new gap this slice introduces.
+
+  **Owning-part rels, verified the precedent this ticket named**: the
+  `dsp:sp`'s own `r:embed` resolves against `ppt/diagrams/_rels/
+  drawing1.xml.rels` (the DRAWING part's own rels), never the slide's --
+  `load_dsp_shapes` already computed `drawing_part_name` locally (for
+  the two-hop `r:dm` -> data part -> `dsp:dataModelExt@relId` -> drawing
+  part chain); it now also threads that name into `dsp_shapes_in_
+  drawing`/`read_dsp_sp` so the blip's own rel resolves against it, the
+  same "the part that authors the relationship owns the rels file that
+  resolves it" posture `resolve_slide_background_image` already
+  established for `p:bgRef`. A new unit test constructs a package where
+  the SLIDE has no rels at all (only the drawing part's own `_rels/
+  drawing1.xml.rels` carries `rId1`) to prove this, not just assert it.
+
+  **Files/functions changed**:
+  - `crates/xenon-core/src/diagram.rs`: `RawDspShape`/
+    `ResolvedDiagramShape` gain `fill_image_bytes: Option<Vec<u8>>` +
+    `fill_image_grayscale: bool`; `read_dsp_sp` extracts `dsp:spPr`'s
+    direct `a:blipFill/a:blip@r:embed` + `a:grayscl` presence and
+    resolves bytes immediately (needs `package`+`drawing_part_name`,
+    both already in scope there -- no clr_map/scheme dependency the way
+    `fill_scheme`/`line_scheme` have, so no reason to defer resolution
+    to `resolve_slide_diagrams` the way those are); `load_dsp_shapes`/
+    `dsp_shapes_in_drawing`/`read_dsp_sp` signatures thread `package`/
+    `drawing_part_name` through. Module doc comment's disclosed-scope
+    list gets a new `a:blipFill` bullet.
+  - `crates/xenon-core/src/image.rs`: `resolve_embed_bytes`
+    private -> `pub(crate)`.
+  - `crates/xenon-core/src/render.rs`: `diagram_paint_additions` gains a
+    sixth return value, `Vec<(ObjectId, Vec<u8>, ImageCrop)>`, pushed
+    when `dsp.fill_image_bytes` is `Some`; `resolve_slide_render_inputs`
+    extends its own `images` (now `mut`) with it, alongside every other
+    picture source.
+  - `crates/xenon-core/tests/render_e2e.rs`: `diagram_paint_additions_
+    for_test` (the private-function test mirror `table_cell_paint_
+    additions_for_test`'s own doc comment explains the need for) kept in
+    sync the same way, at all three existing call sites, plus one new
+    real-fixture test (below).
+
+  **Corpus survey** (all 135 `Test_Examples/pptx/*.pptx`, by direct
+  `zipfile`+regex inspection, not assumed): **13** fixtures have a `ppt/
+  diagrams/drawing*.xml` `dsp:drawing` part (not just the ticket's named
+  ones): `lo_oox_smartart-groupshape`, `lo_sd_bnc862510_5`, `lo_sd_
+  smartart-linear-rule-vert`, `lo_sd_table-list`, `lo_sd_tdf125551`
+  (4 drawing parts), `oxpt_Presentation`, `poi_60810` (4), `poi_Divino_
+  Revelado` (no ground truth), `poi_SmartArt`, `poi_ae.ac.uaeu.faculty_
+  nafaachbili_GeomLec1`, `poi_customGeo` (10 drawing parts, 164 `dsp:sp`
+  total), `poi_smartart-rotated-text`, and `poi_smartart-simple`.
+  **`poi_smartart-simple` is the only one of the 13 whose drawing part
+  has any `dsp:sp` with a direct `a:blipFill`** (1 of its 4 shapes) --
+  every other fixture's `dsp:sp` shapes (over 250 combined, across the
+  other 12) use `a:solidFill`/`a:gradFill`/no fill, confirmed by regex
+  over each `dsp:spPr` span, not sampled. Two fixtures (`lo_sd_
+  smartart-linear-rule-vert`, `lo_sd_table-list`) have a `dsp:drawing`
+  part with an entirely empty `dsp:spTree` (436 bytes, no shapes at
+  all) -- a pre-existing, unrelated "nothing to paint" case, unchanged.
+  This fix is therefore, by direct construction (the new code path is
+  strictly conditional on a real `a:blipFill` match `read_dsp_sp` never
+  finds in the other 12), a no-op for every fixture except
+  `poi_smartart-simple` -- confirmed at the source level via the corpus
+  grep above, and spot-rendered without a crash/panic for 4 of them
+  (`lo_oox_smartart-groupshape`, `poi_smartart-rotated-text`, `lo_sd_
+  smartart-linear-rule-vert`, `poi_SmartArt`) with the post-fix binary
+  (plus `lo_sd_smartart-org-chart2`, which has no `dsp:drawing` part at
+  all -- see below -- also spot-rendered clean); full pre/post
+  byte-diffing of all 13 was not additionally run (the source-level
+  guarantee already rules out any behavior change, and this machine's
+  shared build contention makes a from-scratch pre-fix rebuild costly)
+  -- disclosed, not silently skipped.
+
+  Of the ticket's five named fixtures needing individual disposition:
+  `poi_smartart-rotated-text` and `lo_oox_smartart-groupshape` have
+  `dsp:drawing` parts with zero blipFill (confirmed, unaffected).
+  `lo_sd_smartart-linear-rule-vert` has a `dsp:drawing` part but an
+  empty `dsp:spTree` (confirmed, unaffected either way). `lo_sd_
+  smartart-org-chart2` exists but has **no** `dsp:drawing` part at all
+  (only `data1.xml`/`layout1.xml`/`quickStyle1.xml`/`colors1.xml`) --
+  a producer that emitted no pre-rendered fallback, the pre-existing
+  "dsp-only, no fallback = unpainted, unchanged" disclosed limit, a
+  genuinely different and separate gap, correctly out of this ticket's
+  scope. `poi_smartart-org-chart2` **does not exist** in this corpus at
+  all (checked directly; only `lo_sd_smartart-org-chart2` does) --
+  flagging rather than silently ignoring the mismatch.
+
+  **Before/after** (`poi_smartart-simple.pptx` slide 1, scale 1.0, vs
+  the real PowerPoint 16.0 export at `sweep_r6/ppt_png/poi_smartart-
+  simple.png`, same metric as prior runs): **34.808% -> 29.901%** of
+  pixels with max channel diff > 20; mean absolute channel diff
+  **31.539 -> 25.627**. Visually confirmed (cropped/upscaled both
+  renders): before, the picture-filled ellipse's own device box was
+  100% pure white (`(255,255,255)` -- the fill fell all the way through
+  to nothing, not a flat solid-color guess as the ticket's own framing
+  speculated might be happening); after, real sand/beach photo detail
+  paints there, closely matching PowerPoint pixel-for-pixel in most
+  sampled points (e.g. one sampled pixel: ground truth `(144,161,171)`
+  vs this fix `(144,160,166)`). The residual 29.901% is `def`'s own
+  separate `a:gradFill` gap plus this renderer's pre-existing disclosed
+  text-centering/anchor-inset simplifications on the other three shapes
+  -- not touched by this ticket.
+
+  **Tests**: `crates/xenon-core/src/diagram.rs`'s own test module gains
+  five new cases (`dsp_shapes_in_drawing_resolves_a_blip_fills_bytes_
+  against_the_drawing_parts_own_rels`, `dsp_shapes_blip_fill_grayscl_
+  is_read_when_authored`, `dsp_shapes_blip_fill_with_a_dangling_rid_
+  resolves_to_no_image_never_fabricated`, plus the two pre-existing
+  `dsp_shapes_in_drawing_reads_geometry_colors_and_text`/`dsp_shapes_
+  skip_an_sp_with_no_xfrm` updated for the new `package`/
+  `drawing_part_name` parameters) -- `cargo test -p xenon-core --lib
+  diagram::`: **8 passed, 0 failed**. `crates/xenon-core/tests/
+  render_e2e.rs` gains `real_world_poi_smartart_simple_slide1_diagram_
+  ellipse_paints_its_blip_fill_photo_not_blank_or_a_solid_guess`,
+  which renders via the real, full production path
+  (`render_slide_png_with_theme`, the exact function the CLI calls) and
+  checks actual painted pixel content (a 3x3 sample grid inside the
+  resolved device box: not blank white, and pixel-to-pixel variation
+  proving real photographic detail rather than a fabricated flat
+  solid-color guess) -- `cargo test -p xenon-core --test render_e2e
+  real_world_poi_smartart_simple`: **1 passed, 0 failed**.
+  `cargo test --workspace --no-fail-fast` (this heavily-loaded shared
+  machine -- concurrent contention from other sessions' own builds
+  slowed compilation to 17m39s alone -- eventually killed the
+  background process after a long wall-clock run, partway through
+  `xenon-model`'s own test suite, well past every `xenon-core`/
+  `xenon-cli` test binary this change could possibly reach):
+  **1905 passed, 7 failed** at the point it was killed. **All 7
+  failures are byte-identical, by name, to 7 of the 8 the
+  Hundred-thirty-fifth run's own entry above already disclosed as
+  pre-existing**: `real_file_edit_moves_and_resizes_a_
+  shape_...`/`real_file_edit_sets_font_size_...` (`edit_e2e.rs`),
+  `real_world_poi_pptx2svg_slide1_background_blip_fill_resolves_the_
+  real_media_part_bytes` (`render_bg_image_e2e.rs`),
+  `real_world_lo_sd_tdf114848_..._bold_wordart_...`, `real_world_poi_
+  alterman_..._italic_...`, `real_world_poi_pptx2svg_..._underline_
+  and_strike_...`, `real_world_clr_map_ovr_present_but_inert_...`
+  (`render_e2e.rs`: **80 passed, 4 failed** in that one binary, the 4
+  being exactly these -- this run's own new blipFill test is among the
+  80 passing). Zero new failures anywhere. The
+  remaining crates the killed run never reached (`xenon-layout`/
+  `xenon-raster`/`xenon-verify`/`xenon-anim`/`xenon-opc`/`xenon-xml`/
+  `tools/*`) are all *below* `xenon-core` in the locked layering
+  (SPEC-02: `opc <- model <- layout <- raster; core on top`) or
+  entirely separate from it -- none depend on the four files this
+  change touches, so their pass/fail status cannot be affected by it
+  either way and was not re-verified end to end this run.
+
 - **Hundred-thirty-fifth run** (branch `fidelity9/subpixel-strokes`,
   isolated worktree off `beab63a`): subpixel stroke positioning, driven
   by a downstream request whose premise was "PowerPoint antialiases a 1px
