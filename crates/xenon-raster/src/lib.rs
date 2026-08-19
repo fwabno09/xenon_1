@@ -19,6 +19,7 @@
 pub mod backend;
 pub mod glyph;
 pub mod image;
+pub mod metafile;
 pub mod placeholder;
 pub mod raster;
 pub mod render;

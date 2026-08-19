@@ -1175,6 +1175,64 @@ pub fn resolve_slide_scene_with_theme(
         &xml_limits,
     ));
 
+    // `crate::ole_fallback`'s own sibling escape hatch: an OLE frame
+    // authored with the newer `mc:AlternateContent` shape (`mc:Choice`'s
+    // own VML-`spid` branch, `mc:Fallback`'s own plain `p:pic/a:blip`
+    // branch) that the VML-chain resolver just above cannot reach at all
+    // -- `GraphicFrame::ole_spid` mining only looks for a *direct*
+    // `a:graphicData/p:oleObj` child, never through an intervening
+    // `mc:AlternateContent/mc:Choice` (`ole_fallback`'s own module doc
+    // comment has the full real-fixture account,
+    // `Test_Examples/pptx/poi_bug54570.pptx`). Same disjoint-id, additive
+    // `extend` posture as the VML-chain call just above: a frame the VML
+    // chain already resolved a preview for is vanishingly unlikely to
+    // also match here (real fixtures author one preview mechanism or the
+    // other, never both), but even if one somehow did, `images` is a
+    // plain `Vec` scanned by equality at paint time
+    // (`xenon_raster::render::paint_scene`'s own `images.iter().find`) --
+    // the first matching entry wins, never a silent overwrite.
+    images.extend(crate::ole_fallback::resolve_slide_ole_fallback_images(
+        tree, part_name, &package,
+    ));
+
+    // `p:cSld/p:controls` (ActiveX form controls) -- `crate::activex`'s
+    // own module doc comment has the full "why this is a gap, why the
+    // fallback picture is the right source" account. `p:controls` is
+    // `p:spTree`'s own SIBLING (never a descendant), so
+    // `resolve_scene_with_chain` above -- which only ever walks
+    // `lifted.tree.shapes`, itself sourced from `p:spTree` alone -- can
+    // never produce a `ResolvedShape` for one of these on its own; both
+    // halves (a paintable `images` entry AND the `scene.shapes` quad
+    // `xenon_raster::render::paint_scene` actually iterates to find that
+    // entry at all) are synthesized here, from the fallback `p:pic`'s own
+    // already-authored `a:xfrm`, treated exactly like any other slide-
+    // level (never grouped) shape's own position: `Affine2Fx::IDENTITY`,
+    // the same top-level transform every ungrouped `p:spTree` shape
+    // resolves through (`xenon_layout::scene::resolve_scene`'s own `walk`
+    // entry call). Appended, never prepended: real PowerPoint paints
+    // ActiveX controls above the slide's own ordinary shape content, and
+    // appending here keeps that true even after the layout/master
+    // background tiers below this point prepend their own shapes ahead
+    // of everything already in `scene.shapes` (append/prepend order
+    // composes correctly regardless of which runs first, since each only
+    // ever touches its own end of the list).
+    for control in crate::activex::slide_activex_control_pictures(part_name, tree) {
+        scene.shapes.push(ResolvedShape {
+            id: control.id,
+            transform: Affine2Fx::IDENTITY,
+            local_off: control.off,
+            local_ext: control.ext,
+            rot_60kdeg: 0,
+            flip_h: false,
+            flip_v: false,
+        });
+        if let Some(rid) = control.image_rel.as_deref() {
+            if let Some(bytes) = crate::image::resolve_embed_bytes(&package, part_name, rid) {
+                images.push((control.id, bytes, ImageCrop::NONE));
+            }
+        }
+    }
+
     // `a:fillOverlay` gradients over blip-filled shapes (the v1
     // image-slot substitution `apply_fill_overlay_gradients`'s own doc
     // comment discloses) -- after `images`/`gradients` both exist, before

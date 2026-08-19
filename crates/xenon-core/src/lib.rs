@@ -124,6 +124,7 @@
 //! cannot drift from the real record shape it describes.
 #![forbid(unsafe_code)]
 
+pub(crate) mod activex;
 pub mod bundle;
 /// SPEC-03 IO-A4's container-level zero-silent-loss detector, wired into
 /// its first real (non-test) call site: see the module's own doc comment
@@ -143,6 +144,7 @@ pub mod inspect;
 pub(crate) mod json;
 pub(crate) mod model_view;
 pub mod obs;
+pub(crate) mod ole_fallback;
 pub mod open;
 pub(crate) mod open_options;
 pub mod pdf;
