@@ -139,9 +139,44 @@
 //! `open` already has: `inspect --json` still prints a human-readable
 //! message to stderr on failure rather than an `error-0.1` record on
 //! stdout (see `open`'s own paragraph above for why -- unchanged by
-//! `xenon schema --kind error` landing later -- for the same reason), and
-//! no `--query`/`--kind`/`--paginate` selection surface (always the full
-//! slide/master/notes-master list, no NDJSON streaming).
+//! `xenon schema --kind error` landing later -- for the same reason).
+//!
+//! **`--kind K` / `--query JSON` landed a later run** (this file's own
+//! gap note above, closed): the fixed slide/master/notes-master view is
+//! now the true no-flag fallback, not the only mode. Either flag switches
+//! `inspect` to a real, thin [`xenon_core::engine::Engine::model_view`]
+//! passthrough -- `--kind K` builds the one-field envelope `{"kind":K}`;
+//! `--query JSON` forwards the caller's own JSON verbatim, unparsed and
+//! unvalidated by this file (the engine's own `model_view` is the sole
+//! validator, same posture `run_schema`'s `schema_document` call already
+//! takes). The two are mutually exclusive per SPEC-11's own grammar line
+//! (`--query JSON | --kind K ...`), enforced in `parse_inspect_args`. In
+//! this mode the engine's JSON prints verbatim on stdout in *either*
+//! `--json` mode -- same "no separate human form exists to switch away
+//! from" posture `run_timeline`'s and `run_schema`'s own doc comments
+//! already establish for their own single-shape outputs; SPEC-11's
+//! `inspect` row names no human form for the `model_view` passthrough
+//! either. **`K` is not validated against the six-kind list here** --
+//! `Engine::model_view` already returns `E_QUERY` (with the supported
+//! list in its detail) for an unknown or not-yet-implemented kind, so
+//! duplicating that check in this file would be a second, driftable copy
+//! of the same list. **No `--index`/`--object-id`/filter flags were
+//! added for `slide`/`shape`/`text`/`diagnostics`** -- SPEC-11's grammar
+//! line names only `--kind K`, not any kind-specific parameter flags;
+//! `--query JSON` is the documented escape hatch for those four kinds'
+//! required fields, and inventing an undocumented per-kind flag shape is
+//! exactly the scope creep this module's own top-of-file doc comment
+//! argues against everywhere else. **`--paginate` remains unimplemented,
+//! stated rather than silently dropped**: SPEC-11's own text ("streams
+//! NDJSON pages ... for large decks") names a framing, CLI-REQ-8's own
+//! NDJSON shape, but not the page-boundary semantics (what "large" means,
+//! how a page maps onto any one `model_view` kind's response shape --
+//! `document`/`diagnostics` are list-shaped, `meta`/`slide`/`shape`/
+//! `text` are not) -- guessing that shape risks a paginated contract this
+//! codebase would then have to break to fix, so `--paginate` is left as
+//! an ordinary unrecognized flag (exit 3) rather than a fabricated
+//! feature. A future run that wants it should specify the page shape
+//! per kind first.
 //!
 //! `inspect`'s own `--json` shape embeds real, package-authored part names
 //! verbatim (unlike `open`'s own `{slides,parts,variant}` shape, where
@@ -520,6 +555,8 @@ usage:
     xenon serialize FILE [-o OUT.pptx] [--check] [--json]
     xenon open FILE [--json]
     xenon inspect FILE [--json]
+    xenon inspect FILE --kind K [--json]
+    xenon inspect FILE --query JSON [--json]
     xenon verify FILE [--json] [--fail-on error|warning|info|never]
     xenon debug-bundle FILE [--op render|verify] [--slide N] [--scale S] [--format F] [--include-input] -o OUT.zip
     xenon repro BUNDLE.zip [--input FILE] [--force]
@@ -615,6 +652,20 @@ usage:
                    kind prints a checked reason to stderr and exits 2
                    (xenon_core::schema's own module doc comment has the
                    full repository-wide search behind this)
+    --kind K       (inspect only) switches to the Engine::model_view
+                   passthrough, sending the query {\"kind\":K}; K is one of
+                   API-REQ-4/5's six kinds (document/slide/shape/text/
+                   diagnostics/fonts) or \"meta\" -- the engine, not this
+                   CLI, validates K and reports E_QUERY with the supported
+                   list for anything else; mutually exclusive with --query;
+                   ABSENT (with --query also absent) keeps today's fixed
+                   slide/master/notes-master view
+    --query JSON   (inspect only) switches to the same Engine::model_view
+                   passthrough as --kind, sending JSON verbatim and
+                   unvalidated by this file -- the only way to reach
+                   \"slide\"/\"shape\"/\"text\"'s required index/object_id
+                   or \"diagnostics\"' filters, none of which this CLI adds
+                   dedicated flags for; mutually exclusive with --kind
 
 `debug-bundle --op verify` covers SPEC-19 OBS-REQ-7's `report.json` member
 (a real xenon_core::verify::verify_document run); `debug-bundle --op render`
@@ -862,16 +913,43 @@ fn json_escape_string(s: &str) -> String {
 struct InspectArgs {
     file: String,
     json: bool,
+    /// `--kind K` (SPEC-11 v1.9 EXPANSION: `--query JSON | --kind K ...`).
+    /// `Some` switches `run_inspect` to the `Engine::model_view`
+    /// passthrough; mutually exclusive with `query`, enforced below.
+    kind: Option<String>,
+    /// `--query JSON` -- the other half of the same alternative; the
+    /// caller's raw JSON, kept as typed (not parsed here at all).
+    query: Option<String>,
 }
 
-/// Hand-rolled flag parsing, identical shape to [`parse_open_args`].
+/// Hand-rolled flag parsing, same value-taking-flag shape
+/// [`parse_timeline_args`]/[`parse_schema_args`] already use (an indexed
+/// `while` loop, since `--kind`/`--query` each consume a second `args[]`
+/// slot `parse_open_args`'s simpler `for` loop never needed).
 fn parse_inspect_args(args: &[String]) -> Result<InspectArgs, String> {
     let mut file: Option<String> = None;
     let mut json = false;
+    let mut kind: Option<String> = None;
+    let mut query: Option<String> = None;
 
-    for arg in args {
-        match arg.as_str() {
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
             "--json" => json = true,
+            "--kind" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "--kind requires a value".to_string())?;
+                kind = Some(v.clone());
+            }
+            "--query" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "--query requires a value".to_string())?;
+                query = Some(v.clone());
+            }
             // CLI-REQ-9: same "-" carve-out as `parse_open_args`'s own --
             // see that function's comment for why the ordering matters.
             "-" if file.is_none() => file = Some("-".to_string()),
@@ -881,20 +959,57 @@ fn parse_inspect_args(args: &[String]) -> Result<InspectArgs, String> {
             positional if file.is_none() => file = Some(positional.to_string()),
             extra => return Err(format!("unexpected extra argument {extra:?}")),
         }
+        i += 1;
     }
 
     let file = file.ok_or_else(|| "missing required FILE argument".to_string())?;
-    Ok(InspectArgs { file, json })
+    if kind.is_some() && query.is_some() {
+        // SPEC-11's own grammar line spells this as an alternative
+        // (`--query JSON | --kind K ...`), not a combinable pair.
+        return Err(
+            "--kind and --query are mutually exclusive (SPEC-11: `--query JSON | --kind K`)"
+                .to_string(),
+        );
+    }
+    Ok(InspectArgs {
+        file,
+        json,
+        kind,
+        query,
+    })
 }
 
-/// `xenon inspect FILE [--json]` (SPEC-11 v1.9 expansion's own command
-/// reference row) -- see [`xenon_core::inspect`]'s own module doc comment
-/// and this module's own top-of-file doc comment for the exact scope this
-/// covers and does not. Exit codes: 0 (opens cleanly), 2 (`Package::open`
-/// failed -- an `E_*`-named engine finding), 3 (usage: missing/extra args,
-/// unrecognized flag), 4 (the input file itself could not be read -- the
-/// identical v1.9-exit-code-matrix precedent `run_open`'s own doc comment
-/// already applies).
+/// The `query_json` this invocation's `--kind`/`--query` flags resolve to,
+/// or `None` when neither was given -- [`run_inspect`]'s own cue to fall
+/// back to the pre-existing fixed slide/master/notes-master view instead
+/// of the `Engine::model_view` passthrough. `--kind K` becomes the
+/// one-field envelope `{"kind":K}` (escaped through the same
+/// [`json_escape_string`] `run_inspect`'s own fixed-view JSON already
+/// uses); `--query JSON` passes through verbatim, unparsed and
+/// unvalidated here -- `Engine::model_view` is the sole validator for
+/// both, so this function never needs to know the six-kind list itself.
+fn inspect_query_json(parsed: &InspectArgs) -> Option<String> {
+    match (&parsed.kind, &parsed.query) {
+        (Some(kind), None) => Some(format!("{{\"kind\":\"{}\"}}", json_escape_string(kind))),
+        (None, Some(query)) => Some(query.clone()),
+        (None, None) => None,
+        // Unreachable: `parse_inspect_args` already rejects this combination.
+        (Some(_), Some(_)) => unreachable!("--kind and --query are mutually exclusive"),
+    }
+}
+
+/// `xenon inspect FILE [--json]` / `xenon inspect FILE [--query JSON |
+/// --kind K]` (SPEC-11 v1.9 expansion's own command reference row) -- see
+/// [`xenon_core::inspect`]'s own module doc comment and this module's own
+/// top-of-file doc comment (both the original gap note and the later
+/// entry closing it) for the exact scope this covers and does not. Exit
+/// codes: 0 (opens cleanly / `model_view` answered), 2 (`Package::open`
+/// failed, or -- `--kind`/`--query` only -- `Engine::model_view` itself
+/// returned `E_QUERY`; both are `E_*`-named engine findings), 3 (usage:
+/// missing/extra args, unrecognized flag, `--kind`/`--query` both given),
+/// 4 (the input file itself could not be read -- the identical
+/// v1.9-exit-code-matrix precedent `run_open`'s own doc comment already
+/// applies).
 fn run_inspect(args: &[String]) -> ExitCode {
     let parsed = match parse_inspect_args(args) {
         Ok(p) => p,
@@ -903,6 +1018,41 @@ fn run_inspect(args: &[String]) -> ExitCode {
             return ExitCode::from(3);
         }
     };
+
+    // SPEC-11 v1.9 EXPANSION's `--query JSON | --kind K` alternative: a
+    // thin `Engine::model_view` passthrough, dispatched here and returned
+    // from before this function's own pre-existing fixed-view code path
+    // below -- which stays byte-for-byte unchanged beneath this branch, so
+    // today's no-flag behavior cannot regress.
+    if let Some(query_json) = inspect_query_json(&parsed) {
+        let bytes = match read_input_bytes(&parsed.file) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("xenon inspect: cannot read {:?}: {e}", parsed.file);
+                return ExitCode::from(4);
+            }
+        };
+        let mut engine = match open_engine_for("inspect", &bytes) {
+            Ok(e) => e,
+            Err(code) => return ExitCode::from(code),
+        };
+        return match engine.model_view(&query_json) {
+            Ok(doc) => {
+                // Verbatim engine JSON, one document, nothing else
+                // (CLI-REQ-3/8) -- same "no separate human form exists"
+                // posture `run_timeline`/`run_schema` already take for
+                // their own single-shape outputs; unconditional on
+                // `parsed.json`, for the same reason.
+                println!("{doc}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                let code = xn_error_exit_code(&e);
+                eprintln!("xenon inspect: {e}");
+                ExitCode::from(code)
+            }
+        };
+    }
 
     let bytes = match read_input_bytes(&parsed.file) {
         Ok(b) => b,
