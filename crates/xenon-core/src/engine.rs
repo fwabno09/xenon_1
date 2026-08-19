@@ -372,6 +372,85 @@ fn thumbnail_scale_fx(slide_w_emu: i64, slide_h_emu: i64, max_edge_px: i64) -> i
     scale_fx.clamp(1, SCALE_FX_ONE)
 }
 
+/// Convert a Q16.16 scale factor produced by [`thumbnail_scale_fx`] back
+/// to the exact decimal string [`xenon_layout::math::parse_scale_fx`]
+/// re-parses to that same integer. This is a true round trip, not an
+/// approximation: [`SCALE_FX_ONE`] is `2^16`, which divides `10^16`
+/// evenly (`10^16 = 2^16 * 5^16`), so the fractional remainder `r =
+/// scale_fx % SCALE_FX_ONE` (always in `0..SCALE_FX_ONE` since
+/// [`thumbnail_scale_fx`]'s own clamp keeps `scale_fx` in
+/// `1..=SCALE_FX_ONE`) has an exact, terminating decimal expansion `r *
+/// 5^16` over `10^16` — at most 16 digits, always `< 10^16` since `r <
+/// SCALE_FX_ONE` — with no rounding left for [`parse_scale_fx`]'s own
+/// [`round_emu`] call to perform when it parses this string back.
+///
+/// [`parse_scale_fx`]: xenon_layout::math::parse_scale_fx
+fn scale_fx_to_decimal_string(scale_fx: i64) -> String {
+    let int_part = scale_fx / SCALE_FX_ONE;
+    let rem = scale_fx % SCALE_FX_ONE;
+    if rem == 0 {
+        return int_part.to_string();
+    }
+    // 5^16 = 152_587_890_625; rem < SCALE_FX_ONE (65_536), so frac_num <
+    // 65_536 * 152_587_890_625 < 10^16 -- always fits the 16-digit
+    // zero-padded field below with no truncation.
+    let frac_num = i128::from(rem) * 5i128.pow(16);
+    let frac_digits = format!("{frac_num:016}");
+    let trimmed = frac_digits.trim_end_matches('0');
+    format!("{int_part}.{trimmed}")
+}
+
+/// `xenon render --thumb-edge PX` resolution (SPEC-11's own `[--scale S |
+/// --thumb-edge PX]`, mutually exclusive, citation): turns a longest-edge
+/// pixel target into the exact decimal-string `--scale` grammar
+/// ([`xenon_layout::math::parse_scale_fx`]) that
+/// [`crate::render::render_slide_by_index`]/
+/// [`crate::render::render_all_slides`]/[`crate::pdf::render_all_slides_pdf`]
+/// already accept via their own `scale: Option<&str>` parameter — so
+/// `xenon-cli`'s `render` subcommand can resolve `--thumb-edge` to a
+/// `--scale`-shaped string up front and dispatch through the exact same
+/// call sites `--scale` itself already uses, unchanged.
+///
+/// Reuses [`thumbnail_scale_fx`] — the identical longest-edge arithmetic
+/// [`Engine::thumbnail_png`] already applies for the `thumbnails`
+/// command — against the deck-level `p:sldSz`
+/// ([`crate::presentation::slide_size_emu`], same 16:9 default fallback
+/// `thumbnail_png` itself falls back to), never a per-slide size:
+/// `thumbnail_png` does not vary its own scale by the slide index it is
+/// given either, so `render`'s own `--slide`/`--all` selection is free to
+/// run afterward against whichever scale this resolves to, exactly as it
+/// already does for a literal `--scale` value.
+///
+/// This is CLI-only wiring, not a new scaling rule: `xenon-cli` cannot
+/// perform this arithmetic itself (`crates/xenon-core/tests/
+/// layer_check.rs`'s ARCH-REQ-1 edge set keeps package-opening in
+/// `xenon-core`, the same reason [`crate::render::CliRenderError`] itself
+/// lives here rather than in `xenon-cli` — see that type's own doc
+/// comment), so this function is one new thin public entry point over
+/// two already-existing pieces.
+///
+/// # Errors
+/// [`crate::render::CliRenderError::Package`] if
+/// [`xenon_model::package::Package::open`] fails — the identical failure
+/// and message `render_slide_by_index`/`render_all_slides` would
+/// themselves report for this input (this function opens the package a
+/// second time so the scale can be resolved before either of those runs;
+/// see the call site in `crates/xenon-cli/src/main.rs`).
+pub fn resolve_thumb_edge_scale(
+    pptx_bytes: &[u8],
+    thumb_edge_px: i64,
+) -> Result<String, crate::render::CliRenderError> {
+    let xml_limits = XmlLimits::default();
+    let package = Package::open(pptx_bytes, &OpcLimits::default(), &xml_limits)
+        .map_err(crate::render::CliRenderError::Package)?;
+    let (cx, cy) = crate::presentation::slide_size_emu(&package, &xml_limits).unwrap_or((
+        crate::presentation::DEFAULT_SLIDE_W_EMU,
+        crate::presentation::DEFAULT_SLIDE_H_EMU,
+    ));
+    let scale_fx = thumbnail_scale_fx(cx, cy, thumb_edge_px);
+    Ok(scale_fx_to_decimal_string(scale_fx))
+}
+
 /// `opts_json` -> the validated `max_edge` pixel target for
 /// [`Engine::thumbnail_png`].
 ///

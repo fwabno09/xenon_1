@@ -39,12 +39,21 @@
 //! but has no additional effect in this combination: a combined multi-page
 //! PDF already has nothing "continue past a failing slide" could mean
 //! (see that design doc's own §7), so the first per-slide failure always
-//! aborts the whole `--all --format pdf` call, `--fail-fast` or not. This
-//! is still a **narrow subset** of SPEC-11's full `xenon
+//! aborts the whole `--all --format pdf` call, `--fail-fast` or not.
+//! **`--thumb-edge PX` added**: SPEC-11's own `[--scale S | --thumb-edge
+//! PX]` citation (line 12 above) is now fully wired, not just named --
+//! `run_render_dispatch` resolves it to the exact `--scale` decimal-string
+//! grammar up front, via
+//! [`xenon_core::engine::resolve_thumb_edge_scale`] (the same
+//! `thumbnail_scale_fx` arithmetic `xenon thumbnails`' own `--px` already
+//! uses), before either the single-slide or `--all` dispatch path runs --
+//! so nothing downstream of that one resolution step needed to change,
+//! `--scale`'s own three call sites included. Rejected together with
+//! `--scale` as a usage error (exit 3), the same posture
+//! `--all`/`--slide` already established for their own mutual exclusion.
+//! This is still a **narrow subset** of SPEC-11's full `xenon
 //! render` reference, not the whole command:
 //!
-//! - **No `--thumb-edge`** (the scale/thumb-edge choice SPEC-11 names as
-//!   mutually exclusive with `--scale` -- only `--scale` exists).
 //! - **No `--json`/`--dpi`/`--config`/`XENON_LOG`/NDJSON streaming** --
 //!   none of CLI-REQ-3/4/7/8/9/10's machine-output surface exists yet (no
 //!   published JSON schemas to emit per CLI-REQ-10; no config-file
@@ -498,8 +507,8 @@ use xenon_core::verify::verify_document;
 
 const USAGE: &str = "\
 usage:
-    xenon render FILE [--slide N] [--scale S] [--format png|jpeg|pdf] -o OUT
-    xenon render FILE --all [--fail-fast] [--scale S] [--format png|jpeg|pdf] -o OUTDIR|OUT.pdf
+    xenon render FILE [--slide N] [--scale S | --thumb-edge PX] [--format png|jpeg|pdf] -o OUT
+    xenon render FILE --all [--fail-fast] [--scale S | --thumb-edge PX] [--format png|jpeg|pdf] -o OUTDIR|OUT.pdf
     xenon thumbnails FILE [--slide N] [--px PX] -o OUT.png
     xenon serialize FILE [-o OUT.pptx] [--check] [--json]
     xenon open FILE [--json]
@@ -523,7 +532,16 @@ usage:
                    --all; has no additional effect with --format pdf,
                    which already always stops at the first failure --
                    see crates/xenon-cli/src/main.rs's own doc comment)
-    --scale S      render-scale k as a decimal string, e.g. \"1.5\" (default: \"1.0\")
+    --scale S      render-scale k as a decimal string, e.g. \"1.5\" (default:
+                   \"1.0\"); mutually exclusive with --thumb-edge
+    --thumb-edge PX  (render only) longest-edge target in device pixels;
+                   resolved to the equivalent --scale decimal string up
+                   front via the same thumbnail_scale_fx arithmetic
+                   \"xenon thumbnails\"' own --px already uses (deck-level
+                   p:sldSz, no-upscale floor at one Q16.16 tick -- see
+                   xenon_core::engine::resolve_thumb_edge_scale's own doc
+                   comment); mutually exclusive with --scale; must be a
+                   positive pixel count (SPEC-05 RN-REQ-8)
     --format F     output encode format, \"png\", \"jpeg\", or \"pdf\" (default:
                    \"png\" -- every invocation that never passes this flag
                    renders exactly as before this flag existed)
@@ -1176,6 +1194,13 @@ struct RenderArgs {
     all: bool,
     fail_fast: bool,
     scale: Option<String>,
+    /// `--thumb-edge PX`, mutually exclusive with `scale` (SPEC-11's own
+    /// `[--scale S | --thumb-edge PX]` citation). Resolved to an
+    /// equivalent `scale` decimal string in [`run_render_dispatch`] via
+    /// [`xenon_core::engine::resolve_thumb_edge_scale`] before either of
+    /// the `--all`/single-slide dispatch paths runs, so nothing
+    /// downstream of that point needs to know this flag exists.
+    thumb_edge: Option<i64>,
     format: Option<String>,
     out: String,
 }
@@ -1189,6 +1214,7 @@ fn parse_render_args(args: &[String]) -> Result<RenderArgs, String> {
     let mut all = false;
     let mut fail_fast = false;
     let mut scale: Option<String> = None;
+    let mut thumb_edge: Option<i64> = None;
     let mut format: Option<String> = None;
     let mut out: Option<String> = None;
 
@@ -1217,6 +1243,16 @@ fn parse_render_args(args: &[String]) -> Result<RenderArgs, String> {
                     .get(i)
                     .ok_or_else(|| "--scale requires a value".to_string())?;
                 scale = Some(v.clone());
+            }
+            "--thumb-edge" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "--thumb-edge requires a value".to_string())?;
+                let n: i64 = v
+                    .parse()
+                    .map_err(|_| format!("--thumb-edge value {v:?} is not an integer"))?;
+                thumb_edge = Some(n);
             }
             "--format" => {
                 i += 1;
@@ -1253,12 +1289,23 @@ fn parse_render_args(args: &[String]) -> Result<RenderArgs, String> {
     if fail_fast && !all {
         return Err("--fail-fast only applies to --all".to_string());
     }
+    if scale.is_some() && thumb_edge.is_some() {
+        return Err("--scale and --thumb-edge are mutually exclusive".to_string());
+    }
+    if let Some(edge) = thumb_edge {
+        if edge <= 0 {
+            return Err(format!(
+                "--thumb-edge must be a positive pixel count (SPEC-05 RN-REQ-8), got {edge}"
+            ));
+        }
+    }
     Ok(RenderArgs {
         file,
         slide,
         all,
         fail_fast,
         scale,
+        thumb_edge,
         format,
         out,
     })
@@ -1286,7 +1333,7 @@ fn run_render(args: &[String]) -> ExitCode {
 }
 
 fn run_render_dispatch(args: &[String]) -> u8 {
-    let parsed = match parse_render_args(args) {
+    let mut parsed = match parse_render_args(args) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("xenon render: {e}\n{USAGE}");
@@ -1301,6 +1348,26 @@ fn run_render_dispatch(args: &[String]) -> u8 {
             return 4;
         }
     };
+
+    // `--thumb-edge` resolves to the exact `--scale` decimal-string
+    // grammar up front, via the same `thumbnail_scale_fx` primitive
+    // `xenon thumbnails` already uses (see
+    // `xenon_core::engine::resolve_thumb_edge_scale`'s own doc comment)
+    // -- `parsed.scale` is `None` at this point whenever `--thumb-edge`
+    // was given (`parse_render_args` already rejected both together), so
+    // this cannot silently override an explicit `--scale`. Every dispatch
+    // path below this point is unchanged: it only ever sees
+    // `parsed.scale`, exactly as it did before `--thumb-edge` existed.
+    if let Some(edge) = parsed.thumb_edge {
+        match xenon_core::engine::resolve_thumb_edge_scale(&bytes, edge) {
+            Ok(s) => parsed.scale = Some(s),
+            Err(e) => {
+                let code = cli_render_error_exit_code(&e);
+                eprintln!("xenon render: {e}");
+                return code;
+            }
+        }
+    }
 
     if parsed.all {
         // `--all --format pdf` is the one combination that produces a
