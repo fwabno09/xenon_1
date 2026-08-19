@@ -460,9 +460,10 @@
 //! own rows). **The honesty this command is required to carry**: the IR
 //! document this prints is a real, computed compile of the slide's
 //! `p:timing` block, but `xenon_core::timeline`'s own module doc comment
-//! states plainly that its emitter fills only seven of Appendix E §3's
-//! roughly thirty leaf fields (no `transition`/`edges`/`media_deps`/
-//! `effect`/`class`/... -- the compiler behind it does not model them).
+//! states plainly that its emitter fills only nine of Appendix E §3's
+//! roughly thirty leaf fields plus one v1.9-only extension (no
+//! `transition`/`edges`/`effect`/`class`/... -- the compiler behind it
+//! does not model them; `media_deps`/`requires_media_runtime` ARE real).
 //! [`TIMELINE_PARTIAL_IR_CAVEAT`] carries that same statement to stderr on
 //! every successful run, `--json` or not -- the same posture
 //! [`SERIALIZE_LOSS_CAVEAT`] already established above for `serialize`'s
@@ -644,10 +645,11 @@ an unrecognized flag (exit 3) -- see crates/xenon-cli/src/main.rs's own
 doc comment for why.
 
 `timeline`'s IR document is PARTIAL: xenon-anim's compiler does not model
-transitions, edges, media dependencies, or per-node effect/class
-classification, so those fields never appear regardless of what the slide
-actually authors. The full statement is printed to stderr on every
-successful `timeline` run.
+transitions, edges, or per-node effect/class classification, so those
+fields never appear regardless of what the slide actually authors.
+media_deps[]/requires_media_runtime ARE real (populated from p:audio/
+p:video media triggers, including broken ones). The full statement is
+printed to stderr on every successful `timeline` run.
 
 `schema --kind K` publishes exactly one kind today, `error` -- every other
 kind SPEC-11/CLI-REQ-10 name (report, modelview, ir, changeset, lossreport,
@@ -2616,14 +2618,17 @@ fn run_repro(args: &[String]) -> ExitCode {
 const TIMELINE_PARTIAL_IR_CAVEAT: &str = "\
 xenon timeline: NOTE -- this IR document is PARTIAL, not the full Appendix E
   section 3 schema. xenon-anim's compiler does not model transitions, edges,
-  media dependencies, or per-node effect/class classification, so this
-  document never carries \"transition\", \"edges\", \"media_deps\", \"effect\",
-  \"class\", \"delay_ms\", \"dir\", \"iterate\", or \"autoreverse\" -- not because
-  this slide lacks them, but because nothing in this build computes them yet.
+  or per-node effect/class classification, so this document never carries
+  \"transition\", \"edges\", \"effect\", \"class\", \"delay_ms\", \"dir\",
+  \"iterate\", or \"autoreverse\" -- not because this slide lacks them, but
+  because nothing in this build computes them yet.
   What IS real: node identity, kind, target object, duration, children,
   triggers, and reasons for every timing node this build understands, in
-  AC-REQ-10's own id order. See xenon_core::timeline's own module doc
-  comment for the exact field-by-field account this note summarizes.";
+  AC-REQ-10's own id order -- plus media_deps[] and requires_media_runtime,
+  populated from every p:audio/p:video media trigger this slide authors
+  (a broken one still lists its own name, per AC-REQ-9). See
+  xenon_core::timeline's own module doc comment for the exact
+  field-by-field account this note summarizes.";
 
 struct TimelineArgs {
     file: String,

@@ -24,19 +24,24 @@
 //! `source.part`/`source.path` as one), and 4 on an edge (`edge`, `from`,
 //! `relation`, `delay_ms`) — about thirty in total.
 //!
-//! **This emitter fills seven of them**: `ir_version`, `slide`, `nodes`,
-//! and per node `id`, `kind`, `target.object_id`, `duration_ms`,
-//! `repeat`, `children`, `trigger`, `reason`, `source.part`. It does
-//! **not** emit `transition`, `edges`, `media_deps`, `effect`, `class`,
-//! `delay_ms`, `dir`, `iterate`, or `autoreverse`, and it cannot: the
-//! compiler behind it models none of them (see `xenon_anim`'s own
-//! top-level "What this slice deliberately does NOT do" list — typed
-//! effect classification against `effects_set_v0`, `p:transition`,
-//! `p:bldLst`, `media_deps` collection, and keyframe/`tavLst` parsing are
-//! all still absent). Emitting a `"class":"entrance"` or an
-//! `"effect":"fade"` here would be this layer inventing a classification
-//! no layer below it performed — exactly the kind of fabricated breadth
-//! this codebase's own scope notes exist to prevent.
+//! **This emitter fills nine of the ~thirty**: `ir_version`, `slide`,
+//! `nodes`, `media_deps`, and per node `id`, `kind`, `target.object_id`,
+//! `duration_ms`, `repeat`, `children`, `trigger`, `reason`,
+//! `source.part` — plus the v1.9-only `requires_media_runtime` envelope
+//! field (`specs/spec08.tex:124`; Appendix E §3's own document-level table
+//! has no row for it at all, so it is emitted as a named extension field,
+//! same posture as `span_end_ms` below). It does **not** emit
+//! `transition`, `edges`, `effect`, `class`, `delay_ms`, `dir`, `iterate`,
+//! or `autoreverse`, and it cannot: the compiler behind it models none of
+//! them (see `xenon_anim`'s own top-level "What this slice deliberately
+//! does NOT do" list — typed effect classification against
+//! `effects_set_v0`, `p:transition`, `p:bldLst`, and keyframe/`tavLst`
+//! parsing are all still absent; `media_deps` collection closed as of
+//! `xenon_anim::media::collect_media_deps`, this round). Emitting a
+//! `"class":"entrance"` or an `"effect":"fade"` here would be this layer
+//! inventing a classification no layer below it performed — exactly the
+//! kind of fabricated breadth this codebase's own scope notes exist to
+//! prevent.
 //!
 //! ## Extension fields (named, not smuggled)
 //!
@@ -55,10 +60,13 @@
 //! `prevCondLst`/`nextCondLst`, which the v1.9 mapping table says to
 //! record but Appendix E gives no field for), `approx` (the v1.9 mapping
 //! table's own `approx:"excl_as_par"`/`approx:"unmapped_element"` marks),
-//! `from_ctn_id` (see below), and `diagnostics` (which Appendix E §3 omits
+//! `from_ctn_id` (see below), `diagnostics` (which Appendix E §3 omits
 //! but spec08.tex's own "Worked IR example" shows at the document level,
-//! `"diagnostics":[]`). The schema declares no `additionalProperties:
-//! false`, so a 0.1-pinned consumer still parses this document.
+//! `"diagnostics":[]`), and `requires_media_runtime` (named only by the
+//! v1.9 "Self-contained core reference" envelope listing, not by Appendix
+//! E §3's own document-level field table). The schema declares no
+//! `additionalProperties: false`, so a 0.1-pinned consumer still parses
+//! this document.
 //!
 //! **`from_ctn_id`, not `from`.** Appendix E's `edge` definition says
 //! `from` "resolves to a node id or the edge compiles opaque". An
@@ -126,11 +134,23 @@ pub(crate) const IR_VERSION: &str = "0.1";
 /// rather than read off the nodes because `xenon_anim::flatten::
 /// FlatUnmapped` records no part of its own (every node in one call comes
 /// from one part by construction).
+///
+/// `media_deps`/`requires_media_runtime` are `xenon_anim::media::
+/// collect_media_deps`'s own return value, verbatim — already AC-REQ-10-
+/// sorted and deduplicated by that function, so this emitter does no
+/// further ordering work on them (same "the field-owning layer sorts;
+/// this layer just prints" division `push_node`'s own pre-order walk
+/// already relies on for `nodes[]`). Both stay present (`[]`/`false`,
+/// never a missing key) on the "no `p:timing`" path too — the same
+/// "absence is empty, not null" posture `nodes`/`diagnostics` already
+/// take.
 pub(crate) fn timeline_ir_json(
     slide_index: u32,
     part_name: &str,
     root: Option<&FlatNode>,
     span_end: Option<u32>,
+    media_deps: &[String],
+    requires_media_runtime: bool,
     diags: &[Diagnostic],
 ) -> String {
     let mut out = String::new();
@@ -151,6 +171,15 @@ pub(crate) fn timeline_ir_json(
             out.push(',');
         }
         push_diagnostic(d, &mut out);
+    }
+    out.push_str("],\"requires_media_runtime\":");
+    out.push_str(if requires_media_runtime { "true" } else { "false" });
+    out.push_str(",\"media_deps\":[");
+    for (i, name) in media_deps.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&json_string(name));
     }
     out.push_str("]}");
     out
@@ -426,6 +455,10 @@ fn push_diagnostic(d: &Diagnostic, out: &mut String) {
             "unsupported-feature",
             format!("evt={evt:?}: no usable p:tn@val node reference"),
         ),
+        Diagnostic::BrokenMediaReference { rid, name } => (
+            "broken-reference",
+            format!("media relationship {rid:?} does not resolve to a present part (media_deps still lists {name:?})"),
+        ),
     };
     out.push_str("{\"class\":");
     out.push_str(&json_string(class));
@@ -453,8 +486,8 @@ mod tests {
     #[test]
     fn absent_timing_tree_serializes_to_an_empty_but_versioned_document() {
         assert_eq!(
-            timeline_ir_json(4, "/ppt/slides/slide5.xml", None, None, &[]),
-            r#"{"ir_version":"0.1","slide":4,"span_end_ms":null,"nodes":[],"diagnostics":[]}"#
+            timeline_ir_json(4, "/ppt/slides/slide5.xml", None, None, &[], false, &[]),
+            r#"{"ir_version":"0.1","slide":4,"span_end_ms":null,"nodes":[],"diagnostics":[],"requires_media_runtime":false,"media_deps":[]}"#
         );
     }
 
@@ -481,9 +514,13 @@ mod tests {
             Diagnostic::DanglingNodeReference {
                 evt: "onBegin".to_string(),
             },
+            Diagnostic::BrokenMediaReference {
+                rid: "rId9".to_string(),
+                name: "../media/media9.mp4".to_string(),
+            },
         ];
         assert_eq!(
-            timeline_ir_json(0, "/ppt/slides/slide1.xml", None, None, &diags),
+            timeline_ir_json(0, "/ppt/slides/slide1.xml", None, None, &[], false, &diags),
             concat!(
                 r#"{"ir_version":"0.1","slide":0,"span_end_ms":null,"nodes":[],"diagnostics":["#,
                 r#"{"class":"broken-reference","detail":"p:spTgt@spid=99 does not resolve to a shape on this slide"},"#,
@@ -491,8 +528,30 @@ mod tests {
                 r#"{"class":"invalid-value","detail":"clamped"},"#,
                 r#"{"class":"invalid-value","detail":"p:cTn@dur: unparseable clock value \"3s\""},"#,
                 r#"{"class":"invalid-structure","detail":"bad"},"#,
-                r#"{"class":"unsupported-feature","detail":"evt=\"onBegin\": no usable p:tn@val node reference"}"#,
-                r#"]}"#
+                r#"{"class":"unsupported-feature","detail":"evt=\"onBegin\": no usable p:tn@val node reference"},"#,
+                r#"{"class":"broken-reference","detail":"media relationship \"rId9\" does not resolve to a present part (media_deps still lists \"../media/media9.mp4\")"}"#,
+                r#"],"requires_media_runtime":false,"media_deps":[]}"#
+            )
+        );
+    }
+
+    /// `media_deps`/`requires_media_runtime` are emitted verbatim, already
+    /// sorted by the caller (`xenon_anim::media::collect_media_deps`'s own
+    /// contract — this emitter does no ordering work of its own): this
+    /// pins the exact key placement (after `diagnostics`) and that
+    /// `requires_media_runtime` is a bare JSON boolean, never a quoted
+    /// string.
+    #[test]
+    fn media_deps_and_requires_media_runtime_are_emitted_verbatim_after_diagnostics() {
+        let media_deps = vec![
+            "/ppt/media/media1.mp4".to_string(),
+            "/ppt/media/media2.mp3".to_string(),
+        ];
+        assert_eq!(
+            timeline_ir_json(2, "/ppt/slides/slide3.xml", None, None, &media_deps, true, &[]),
+            concat!(
+                r#"{"ir_version":"0.1","slide":2,"span_end_ms":null,"nodes":[],"diagnostics":[],"#,
+                r#""requires_media_runtime":true,"media_deps":["/ppt/media/media1.mp4","/ppt/media/media2.mp3"]}"#
             )
         );
     }
@@ -523,7 +582,7 @@ mod tests {
                 detail: "first".to_string(),
             },
         ];
-        let json = timeline_ir_json(0, "/ppt/slides/slide1.xml", None, None, &diags);
+        let json = timeline_ir_json(0, "/ppt/slides/slide1.xml", None, None, &[], false, &diags);
         let second = json.find("second").expect("both diagnostics present");
         let first = json.find("first").expect("both diagnostics present");
         assert!(

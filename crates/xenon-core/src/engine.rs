@@ -137,6 +137,7 @@ use xenon_model::edit::{
 use xenon_model::lift::lift_part;
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
+use xenon_model::rels::RelEdge;
 use xenon_model::tree::{ShapeNode, ShapeTree};
 use xenon_opc::changeset::{ChangeSet, StructureChange};
 use xenon_opc::container::{read_inventory, OpcLimits};
@@ -1296,12 +1297,23 @@ impl Engine {
 
         let mut diags: Vec<xenon_anim::diag::Diagnostic> = Vec::new();
         let flat = self.compile_slide_timing(&part_name, &xml_limits, &mut diags);
-        let (root, span_end) = match &flat {
-            Some((node, span_end)) => (Some(node), *span_end),
-            None => (None, None),
+        let (root, span_end, media_deps, requires_media_runtime) = match &flat {
+            Some((node, span_end, media_deps, requires_media_runtime)) => (
+                Some(node),
+                *span_end,
+                media_deps.as_slice(),
+                *requires_media_runtime,
+            ),
+            None => (None, None, [].as_slice(), false),
         };
         Ok(crate::timeline::timeline_ir_json(
-            slide, &part_name, root, span_end, &diags,
+            slide,
+            &part_name,
+            root,
+            span_end,
+            media_deps,
+            requires_media_runtime,
+            &diags,
         ))
     }
 
@@ -1313,12 +1325,27 @@ impl Engine {
     /// two are anomalies, and both push an `invalid-structure` diagnostic
     /// rather than failing the call (see [`Engine::compile_timeline`]'s
     /// own `# Errors` note for why an `Err` is not available here).
+    ///
+    /// The returned tuple's last two fields are [`xenon_anim::media::
+    /// collect_media_deps`]'s own return value (`media_deps`,
+    /// `requires_media_runtime`) — computed here, alongside `flatten`,
+    /// from the identical `root`/`lifted.tree` this function already has
+    /// in scope, against `self.package.rel_graph().edges_from(part_name)`
+    /// (cloned into owned [`RelEdge`]s: `xenon-anim`'s own ARCH-REQ-1 edge
+    /// stops at `xenon-model`, so it takes a plain `&[RelEdge]` rather
+    /// than the `Package`-only-constructible `RelGraph` itself — see
+    /// `xenon_anim::media`'s own top doc comment for the full reasoning).
     fn compile_slide_timing(
         &self,
         part_name: &str,
         xml_limits: &XmlLimits,
         diags: &mut Vec<xenon_anim::diag::Diagnostic>,
-    ) -> Option<(xenon_anim::flatten::FlatNode, Option<u32>)> {
+    ) -> Option<(
+        xenon_anim::flatten::FlatNode,
+        Option<u32>,
+        Vec<String>,
+        bool,
+    )> {
         let Some(part) = self.package.part(part_name) else {
             diags.push(xenon_anim::diag::Diagnostic::InvalidStructure {
                 detail: format!("slide part {part_name} is named by the presentation but absent"),
@@ -1357,7 +1384,17 @@ impl Engine {
             xml_limits,
             diags,
         )?;
-        Some(xenon_anim::flatten::flatten(&root))
+        let (flat, span_end) = xenon_anim::flatten::flatten(&root);
+        let rels: Vec<RelEdge> = self
+            .package
+            .rel_graph()
+            .edges_from(part_name)
+            .into_iter()
+            .cloned()
+            .collect();
+        let (media_deps, requires_media_runtime) =
+            xenon_anim::media::collect_media_deps(&root, &lifted.tree, &rels, xml_limits, diags);
+        Some((flat, span_end, media_deps, requires_media_runtime))
     }
 
     /// The `"meta"` query kind's response body: `modelview_version` (every

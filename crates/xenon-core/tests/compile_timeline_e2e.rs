@@ -129,7 +129,7 @@ fn compile_timeline_emits_exact_ir_json_for_the_real_animated_slide() {
             r#"],"diagnostics":["#,
             r#"{{"class":"unsupported-feature","detail":"unmapped timing element p:animClr"}},"#,
             r#"{{"class":"broken-reference","detail":"p:spTgt@spid=99 does not resolve to a shape on this slide"}}"#,
-            r#"]}}"#
+            r#"],"requires_media_runtime":false,"media_deps":[]}}"#
         ),
         // Explicit named arguments: `format_args!` cannot capture from the
         // surrounding scope when the format string is itself expanded from
@@ -143,6 +143,53 @@ fn compile_timeline_emits_exact_ir_json_for_the_real_animated_slide() {
         .compile_timeline(1)
         .expect("slide index 1 is in range and compiles");
     assert_eq!(json, expected);
+}
+
+/// AC-REQ-9/AC-REQ-10 through the real `Engine::compile_timeline` entry
+/// point: `corpus/00_smoke/anim-media.pptx` (see that fixture's own
+/// manifest `notes` field) authors one `p:video` targeting a shape whose
+/// own `a:videoFile@r:link` resolves to a real, present `ppt/media/
+/// media1.mp4` part, and one `p:audio` targeting a shape whose own
+/// `a:audioFile@r:link` names a `Relationship` row (`rId3`) whose own
+/// `Target` (`ppt/media/media2.mp4`) is never actually included in the
+/// package — a genuine dangling reference (SPEC-17's "missing media
+/// part"), not merely a missing relationship row. Asserts, all at once:
+/// `requires_media_runtime` flips `true`; `media_deps` lists **both**
+/// names, lexicographically sorted (`"../media/media2.mp4"` before
+/// `"/ppt/media/media1.mp4"` — `.` is `0x2E`, `/` is `0x2F`); and the
+/// broken one produces a real `broken-reference` diagnostic naming the
+/// dangling relationship, never a silent drop.
+#[test]
+fn compile_timeline_populates_media_deps_for_a_resolvable_and_a_broken_media_reference() {
+    let bytes = corpus_bytes("anim-media.pptx");
+    let mut engine = open_fixture(&bytes);
+    let json = engine
+        .compile_timeline(0)
+        .expect("slide index 0 is in range");
+
+    assert!(
+        json.contains(r#""requires_media_runtime":true"#),
+        "two real media triggers must set requires_media_runtime: {json}"
+    );
+    assert!(
+        json.contains(r#""media_deps":["../media/media2.mp4","/ppt/media/media1.mp4"]"#),
+        "media_deps must list both names, lexicographically sorted: {json}"
+    );
+    assert!(
+        json.contains(
+            r#"{"class":"broken-reference","detail":"media relationship \"rId3\" does not resolve to a present part (media_deps still lists \"../media/media2.mp4\")"}"#
+        ),
+        "the dangling audio reference must be diagnosed, not silently dropped: {json}"
+    );
+    // The resolvable video reference must NOT itself have produced a
+    // second, spurious broken-reference diagnostic -- exactly one
+    // BrokenMediaReference in the whole diagnostics array.
+    assert_eq!(
+        json.matches(r#""class":"broken-reference","detail":"media relationship"#)
+            .count(),
+        1,
+        "only the dangling reference is broken, not the resolvable one: {json}"
+    );
 }
 
 /// spec08.tex's own edge-case table, first row: "Empty `p:timing` -> IR
@@ -160,7 +207,7 @@ fn compile_timeline_emits_an_empty_but_versioned_ir_for_a_slide_without_timing()
         .expect("slide index 0 is in range");
     assert_eq!(
         json,
-        r#"{"ir_version":"0.1","slide":0,"span_end_ms":null,"nodes":[],"diagnostics":[]}"#
+        r#"{"ir_version":"0.1","slide":0,"span_end_ms":null,"nodes":[],"diagnostics":[],"requires_media_runtime":false,"media_deps":[]}"#
     );
 }
 

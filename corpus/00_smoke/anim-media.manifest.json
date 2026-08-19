@@ -1,0 +1,21 @@
+{
+  "id": "00_smoke/anim-media",
+  "sha256": "7e2ce8cb4f56005cf8cf44a625fe3e4ef84787b88aaa3eb487b49239a8a326af",
+  "bucket": "00_smoke",
+  "source": { "kind": "synthetic", "ref": "tools/fixture-src/00_smoke/anim-media (hand-authored per App K B.31; built by tools/build_smoke_fixtures.ps1)" },
+  "licence": { "spdx": "Apache-2.0", "terms_ref": "workspace licence (Cargo.toml [workspace.package])" },
+  "redistributable": true,
+  "sensitivity": "none",
+  "oracle": "invariant",
+  "feature_tags": ["p-timing", "animation", "media", "p-audio", "p-video", "media-deps", "broken-media-reference", "requires-media-runtime"],
+  "expected": { "behavior_ref": "SPEC-08 AC-REQ-9/10 (media_deps[] population + lexicographic sort) + SPEC-07 API-REQ-18 (Engine::compile_timeline); consumed by crates/xenon-core/tests/compile_timeline_e2e.rs" },
+  "added": "2026-08-19",
+  "intake": { "reviewer": "pending (authored-for-project synthetic; human intake sign-off outstanding per CORPUS-REQ-1)", "date": "2026-08-19" },
+  "intent": {
+    "question": "When a real .pptx's <p:timing> block authors p:video/p:audio media triggers whose target shapes carry a:videoFile/a:audioFile relationship references -- one resolvable, one pointing at a media part that does not physically exist in the package -- does Engine::compile_timeline's Timeline IR populate media_deps[] with both parts' names (sorted lexicographically), set requires_media_runtime, and diagnose the broken one as broken-reference without silently dropping it?",
+    "observable": "slide index 0's IR carries requires_media_runtime:true, media_deps:[\"../media/media2.mp4\",\"/ppt/media/media1.mp4\"] (lexicographic: '.' sorts before '/'), and one broken-reference diagnostic naming the dangling rId3/media2.mp4 reference",
+    "anchor": "SPEC-08 AC-REQ-9 (media trigger to absent part -> broken-reference; media_deps still lists the name), AC-REQ-10 (media_deps[] sorted lexicographically); SPEC-17 MEDIA-REQ-6 (missing media part / dangling rel)",
+    "expect": []
+  },
+  "notes": "Deliberate design choices. (1) The video shape (cNvPr id=2, r:link=rId2) resolves to a real, present part ppt/media/media1.mp4 -- the AC-REQ-9 'resolvable' half. (2) The audio shape (cNvPr id=3, r:link=rId3) points at ppt/media/media2.mp4, a Relationship row that is authored in ppt/slides/_rels/slide1.xml.rels but whose Target part is never actually included in the package -- a genuine dangling reference (SPEC-17's 'missing media part' case), not a missing relationship row. (3) ppt/media/media1.mp4 is XML content despite its .mp4 extension: tools/build_smoke_fixtures.ps1's own well-formedness gate parses every fixture-src file as XML regardless of extension, and xenon never decodes media bytes in any case (SPEC-17 MEDIA-REQ-1), so a placeholder byte-preservation stand-in is faithful to what this fixture actually exercises. Validation status 2026-08-19: XML well-formedness (DTD prohibited), same-machine double-build byte-identity, and zip round-open byte-comparison verified by tools/build_smoke_fixtures.ps1. NOT yet validated: ECMA-376 schema conformance, PowerPoint acceptance, engine round-trip (B.31's serialize --check gate)."
+}
