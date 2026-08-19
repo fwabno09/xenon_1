@@ -46,6 +46,7 @@ use xenon_model::tree::{ShapeNode, ShapeTree};
 use xenon_raster::scene::{PathKind, CUSTOM_POLYGON_MAX_POINTS};
 use xenon_xml::emit::UnknownBag;
 
+use crate::chart::chart_rel_id_in_graphic_frame_bag;
 use crate::diagram::diagram_data_rel_id_in_graphic_frame_bag;
 use crate::table::{table_in_graphic_frame_bag, RawTable};
 
@@ -863,6 +864,62 @@ fn collect_diagram_frames(nodes: &[ShapeNode], out: &mut Vec<(ObjectId, String)>
                 }
             }
             ShapeNode::Group(g) => collect_diagram_frames(&g.children, out),
+            ShapeNode::Shape(_) | ShapeNode::Connector(_) | ShapeNode::Picture(_) => {}
+        }
+    }
+}
+
+/// Recognized `a:graphicData@uri` for `c:chart`-bearing chart graphic
+/// frames (ECMA-376's own registered graphic-type URI for a DrawingML
+/// chart) — the *fourth* [`GraphicFrame`] "unpaintable" sub-kind (see
+/// [`slide_unpaintable_ids`]'s own doc comment), mirroring
+/// [`DIAGRAM_GRAPHIC_DATA_URI`]'s/[`TABLE_GRAPHIC_DATA_URI`]'s exact
+/// precedent. Real value confirmed against this project's own
+/// `Test_Examples/pptx/poi_bar-chart.pptx` slide1 "Chart 1" frame's raw
+/// XML (see `crate::chart`'s own module doc comment for the full fixture
+/// account).
+///
+/// [`GraphicFrame`]: xenon_model::tree::GraphicFrame
+pub const CHART_GRAPHIC_DATA_URI: &str =
+    "http://schemas.openxmlformats.org/drawingml/2006/chart";
+
+/// Every chart frame on `tree` (descending into groups) paired with its
+/// own `c:chart@r:id` relationship id: the [`CHART_GRAPHIC_DATA_URI`]
+/// classification (URI-only, from the already-mined `graphic_ref`, same
+/// posture as [`slide_table_frame_ids`]), joined against
+/// [`crate::chart::chart_rel_id_in_graphic_frame_bag`]'s scan of each
+/// matching frame's `unknown` bag — the exact "classification here,
+/// content extraction in the sibling module" split
+/// [`slide_diagram_frames`]/[`crate::diagram`] already established (a
+/// chart's own content lives in a *separate part*, just like a diagram's,
+/// unlike a table's embedded-inline `a:tbl`). A chart-URI frame with no
+/// scannable `r:id` (nothing to chase into the package) contributes
+/// nothing and keeps today's pre-existing "resolved geometry, never
+/// painted" behavior — the same graceful degrade
+/// [`crate::render::resolve_slide_charts`] applies at every later step of
+/// the chain too.
+#[must_use]
+pub fn slide_chart_frames(tree: &ShapeTree) -> Vec<(ObjectId, String)> {
+    let mut out = Vec::new();
+    collect_chart_frames(&tree.shapes, &mut out);
+    out
+}
+
+fn collect_chart_frames(nodes: &[ShapeNode], out: &mut Vec<(ObjectId, String)>) {
+    for node in nodes {
+        match node {
+            ShapeNode::GraphicFrame(gf) => {
+                let is_chart = gf
+                    .graphic_ref
+                    .as_ref()
+                    .is_some_and(|r| r.uri == CHART_GRAPHIC_DATA_URI);
+                if is_chart {
+                    if let Some(rid) = chart_rel_id_in_graphic_frame_bag(&gf.unknown) {
+                        out.push((gf.id, rid));
+                    }
+                }
+            }
+            ShapeNode::Group(g) => collect_chart_frames(&g.children, out),
             ShapeNode::Shape(_) | ShapeNode::Connector(_) | ShapeNode::Picture(_) => {}
         }
     }
