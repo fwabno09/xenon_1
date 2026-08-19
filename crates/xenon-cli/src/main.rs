@@ -1039,9 +1039,14 @@ fn run_inspect(args: &[String]) -> ExitCode {
                 return ExitCode::from(4);
             }
         };
-        let mut engine = match open_engine_for("inspect", &bytes) {
+        let mut engine = match open_engine_for(&bytes) {
             Ok(e) => e,
-            Err(code) => return ExitCode::from(code),
+            Err(e) => {
+                let code = xn_error_exit_code(&e);
+                emit_json_error_record(parsed.json, e.record());
+                eprintln!("xenon inspect: {e}");
+                return ExitCode::from(code);
+            }
         };
         return match engine.model_view(&query_json) {
             Ok(doc) => {
