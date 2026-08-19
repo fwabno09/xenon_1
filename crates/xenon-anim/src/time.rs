@@ -40,17 +40,18 @@
 //! compile opaque" ([`ClockValue::Raw`] plus
 //! [`crate::diag::Diagnostic::UnresolvedPercentageClockValue`]).
 //! **`p:cond@delay`** (the other clock-value attribute this module
-//! normalizes) is **not** threaded a parent duration by this round —
-//! doing so would mean plumbing the same parameter through every
+//! normalizes) is now threaded a parent duration too, reusing this exact
+//! function rather than a second mechanism: every
 //! [`crate::trigger::parse_cond`] call site
 //! ([`crate::node::compile_common_time_node`]'s `start_trigger` and
-//! [`crate::node::nav_trigger`]'s `prevCondLst`/`nextCondLst`), a second,
-//! separable piece of work left honestly open rather than folded in here
-//! silently; `parse_clock_value_ms` (no parent parameter) still backs
-//! every `delay` call site unchanged, so a percentage `delay` continues to
-//! diagnose as [`crate::diag::Diagnostic::UnparseableClockValue`] exactly
-//! as before this round (a `%`-suffixed string was never a parseable
-//! plain integer either way).
+//! [`crate::node::nav_trigger`]'s `prevCondLst`/`nextCondLst`) now passes
+//! down the same `parent_duration_ms` already threaded to that call site's
+//! own sibling `dur` resolution — see [`crate::trigger::parse_cond`]'s own
+//! doc comment for exactly which value each call site passes and why. A
+//! percentage `delay` (e.g. `"50%"`) resolves through the identical
+//! "where defined, else compile opaque" rule `dur` already used; a
+//! non-percentage `delay` is unaffected (this function delegates to
+//! [`parse_clock_value_ms`] unchanged for those).
 
 use crate::diag::Diagnostic;
 
@@ -412,15 +413,13 @@ mod tests {
 
         let mut diags = Vec::new();
         assert_eq!(
-            parse_clock_value_ms_with_parent(
-                "33.5%",
-                "p:cTn@dur",
-                Some(parent_ms),
-                &mut diags
-            ),
+            parse_clock_value_ms_with_parent("33.5%", "p:cTn@dur", Some(parent_ms), &mut diags),
             ClockValue::Ms(expected)
         );
-        assert!(diags.is_empty(), "a clean resolution has no diagnostic: {diags:?}");
+        assert!(
+            diags.is_empty(),
+            "a clean resolution has no diagnostic: {diags:?}"
+        );
     }
 
     /// "where defined" (spec08.tex, AC-REQ-11's third clause, verbatim):
@@ -470,12 +469,7 @@ mod tests {
     fn percentage_resolution_beyond_24h_ceiling_clamps_and_diagnoses() {
         let mut diags = Vec::new();
         assert_eq!(
-            parse_clock_value_ms_with_parent(
-                "200%",
-                "p:cTn@dur",
-                Some(MAX_CLOCK_MS),
-                &mut diags
-            ),
+            parse_clock_value_ms_with_parent("200%", "p:cTn@dur", Some(MAX_CLOCK_MS), &mut diags),
             ClockValue::Ms(MAX_CLOCK_MS)
         );
         assert_eq!(diags.len(), 1);

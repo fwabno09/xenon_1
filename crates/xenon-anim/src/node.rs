@@ -342,7 +342,9 @@ pub fn compile_timing_bytes(
     // The tree root has no parent of its own -- AC-REQ-11's third clause
     // "where defined" is never satisfied for a root-level percentage `dur`
     // (see `compile_node`'s own `parent_duration_ms` doc comment).
-    Some(compile_node(&tree, root_child, part_name, shapes, diags, None))
+    Some(compile_node(
+        &tree, root_child, part_name, shapes, diags, None,
+    ))
 }
 
 /// Compile one timing element. `parent_duration_ms` is this node's
@@ -420,10 +422,10 @@ fn compile_node(
 }
 
 #[allow(clippy::too_many_arguments)] // one more than the existing 7 (this
-// round's own `parent_duration_ms` -- AC-REQ-11's third clause, see
-// `compile_node`'s own doc comment); same posture this codebase already
-// takes elsewhere (e.g. `xenon-core/src/theme.rs:4271`) rather than
-// bundling into a context struct for one extra parameter.
+                                     // round's own `parent_duration_ms` -- AC-REQ-11's third clause, see
+                                     // `compile_node`'s own doc comment); same posture this codebase already
+                                     // takes elsewhere (e.g. `xenon-core/src/theme.rs:4271`) rather than
+                                     // bundling into a context struct for one extra parameter.
 fn compile_container(
     tree: &RawTree,
     idx: usize,
@@ -467,10 +469,26 @@ fn compile_container(
 
     let mut nav_triggers = Vec::new();
     if matches!(kind, ContainerKind::Seq) {
-        if let Some(t) = nav_trigger(tree, idx, b"prevCondLst", part_name, shapes, diags) {
+        if let Some(t) = nav_trigger(
+            tree,
+            idx,
+            b"prevCondLst",
+            part_name,
+            shapes,
+            parent_duration_ms,
+            diags,
+        ) {
             nav_triggers.push(t);
         }
-        if let Some(t) = nav_trigger(tree, idx, b"nextCondLst", part_name, shapes, diags) {
+        if let Some(t) = nav_trigger(
+            tree,
+            idx,
+            b"nextCondLst",
+            part_name,
+            shapes,
+            parent_duration_ms,
+            diags,
+        ) {
             nav_triggers.push(t);
         }
     }
@@ -484,17 +502,32 @@ fn compile_container(
     }
 }
 
+/// `parent_duration_ms` is the enclosing `p:seq`'s own immediate parent's
+/// resolved duration (the exact same value [`compile_container`] already
+/// threads to that `p:seq`'s own `p:cTn@dur` resolution) — a
+/// `prevCondLst`/`nextCondLst` `p:cond` lives directly under the `p:seq`
+/// element itself, a sibling of that seq's own `p:cTn`, not nested inside
+/// it, so its own `delay="N%"` shares the seq's parent, not the seq's own
+/// resolved value (see [`parse_cond`]'s own doc comment).
 fn nav_trigger(
     tree: &RawTree,
     seq_idx: usize,
     list_local: &[u8],
     part_name: &str,
     shapes: &ShapeTree,
+    parent_duration_ms: Option<u32>,
     diags: &mut Vec<Diagnostic>,
 ) -> Option<Trigger> {
     let list = raw::find_child(tree, seq_idx, list_local)?;
     let cond = raw::find_child(tree, list, b"cond")?;
-    Some(parse_cond(tree, cond, part_name, shapes, diags))
+    Some(parse_cond(
+        tree,
+        cond,
+        part_name,
+        shapes,
+        parent_duration_ms,
+        diags,
+    ))
 }
 
 fn compile_behavior(
@@ -564,7 +597,7 @@ fn compile_common_time_node(
     let node_type = raw::attr(tree, ctn_idx, b"nodeType");
     let start_trigger = raw::find_child(tree, ctn_idx, b"stCondLst")
         .and_then(|list| raw::find_child(tree, list, b"cond"))
-        .map(|cond| parse_cond(tree, cond, part_name, shapes, diags));
+        .map(|cond| parse_cond(tree, cond, part_name, shapes, parent_duration_ms, diags));
 
     CommonTimeNode {
         id,
@@ -943,7 +976,10 @@ mod tests {
             &mut diags,
         )
         .expect("compiles");
-        assert!(diags.is_empty(), "a clean resolution has no diagnostic: {diags:?}");
+        assert!(
+            diags.is_empty(),
+            "a clean resolution has no diagnostic: {diags:?}"
+        );
 
         let TimingNode::Container(outer_par) = root else {
             panic!("expected outer Par");
@@ -1131,6 +1167,147 @@ mod tests {
             Some(ClockValue::Ms(250)),
             "25% of the shared parent's 1000ms is 250ms"
         );
+    }
+
+    // -- AC-REQ-11's third clause reaching `p:cond@delay` through the
+    // full recursive walk (not just the isolated `trigger`-module
+    // function) -- this round's own closed gap ---------------------------
+
+    /// The headline case: a `p:stCondLst/p:cond@delay="N%"` on a *child*
+    /// `p:cTn` resolves against that child's own immediate parent's
+    /// concretely-resolved duration -- the same parent value already
+    /// threaded to that child's own sibling `dur` attribute. The expected
+    /// value is computed here independently (not hardcoded), so a wrong
+    /// percentage calculation would actually fail this assertion, not be
+    /// rubber-stamped by a literal that happens to match.
+    #[test]
+    fn cond_delay_percentage_resolves_against_the_real_parent_duration() {
+        let parent_dur_ms: u32 = 4000;
+        let pct: f64 = 62.5;
+        let expected_delay_ms = (f64::from(parent_dur_ms) * pct / 100.0).round() as u32;
+        assert_eq!(expected_delay_ms, 2500, "a real, non-trivial percentage");
+
+        let timing = format!(
+            "<p:timing><p:tnLst><p:par><p:cTn id=\"1\" dur=\"{parent_dur_ms}\">\
+             <p:childTnLst>\
+               <p:seq><p:cTn id=\"2\"><p:stCondLst>\
+                 <p:cond delay=\"{pct}%\"/>\
+               </p:stCondLst></p:cTn></p:seq>\
+             </p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>"
+        );
+        let xml = slide_xml("", &timing);
+        let lifted = lift(&xml);
+        let mut diags = Vec::new();
+        let root = compile_timing(
+            &lifted.root_unknown,
+            PART_NAME,
+            &lifted.tree,
+            &XmlLimits::default(),
+            &mut diags,
+        )
+        .expect("compiles");
+        assert!(
+            diags.is_empty(),
+            "a clean resolution has no diagnostic: {diags:?}"
+        );
+
+        let TimingNode::Container(outer_par) = root else {
+            panic!("expected outer Par");
+        };
+        assert_eq!(outer_par.ctn.dur_ms, Some(ClockValue::Ms(parent_dur_ms)));
+        let TimingNode::Container(inner_seq) = &outer_par.children[0] else {
+            panic!("expected nested Seq");
+        };
+        assert_eq!(
+            inner_seq.ctn.start_trigger,
+            Some(Trigger::Auto {
+                delay_ms: expected_delay_ms
+            }),
+            "child cond delay=\"{pct}%\" must resolve against the parent's own \
+             {parent_dur_ms}ms, not be left unresolved or misclassified"
+        );
+    }
+
+    /// A `p:seq@prevCondLst`/`nextCondLst` `p:cond@delay="N%"` shares the
+    /// *seq's own parent* duration (not the seq's own resolved value) --
+    /// these conditions live directly under `p:seq`, a sibling of that
+    /// seq's own `p:cTn`, not nested inside it (see `nav_trigger`'s own
+    /// doc comment).
+    #[test]
+    fn nav_trigger_cond_delay_percentage_resolves_against_the_seqs_own_parent() {
+        let parent_dur_ms: u32 = 8000;
+        let pct: f64 = 12.5;
+        let expected_delay_ms = (f64::from(parent_dur_ms) * pct / 100.0).round() as u32;
+        assert_eq!(expected_delay_ms, 1000);
+
+        let timing = format!(
+            "<p:timing><p:tnLst><p:par><p:cTn id=\"1\" dur=\"{parent_dur_ms}\">\
+             <p:childTnLst>\
+               <p:seq><p:cTn id=\"2\" dur=\"indefinite\"/>\
+                 <p:nextCondLst><p:cond delay=\"{pct}%\"/></p:nextCondLst>\
+               </p:seq>\
+             </p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>"
+        );
+        let xml = slide_xml("", &timing);
+        let lifted = lift(&xml);
+        let mut diags = Vec::new();
+        let root = compile_timing(
+            &lifted.root_unknown,
+            PART_NAME,
+            &lifted.tree,
+            &XmlLimits::default(),
+            &mut diags,
+        )
+        .expect("compiles");
+        assert!(
+            diags.is_empty(),
+            "a clean resolution has no diagnostic: {diags:?}"
+        );
+        let TimingNode::Container(outer_par) = root else {
+            panic!("expected outer Par");
+        };
+        let TimingNode::Container(inner_seq) = &outer_par.children[0] else {
+            panic!("expected nested Seq");
+        };
+        assert_eq!(
+            inner_seq.nav_triggers,
+            vec![Trigger::Auto {
+                delay_ms: expected_delay_ms
+            }],
+            "nextCondLst delay=\"{pct}%\" must resolve against the seq's own \
+             parent ({parent_dur_ms}ms), not its own indefinite dur"
+        );
+    }
+
+    /// "Where defined" (AC-REQ-11's third clause): a root-level `p:cond`
+    /// has no parent duration to resolve against at all -- "else compile
+    /// opaque", not silently guessed.
+    #[test]
+    fn root_level_cond_delay_percentage_has_no_parent_and_compiles_opaque() {
+        let timing = "<p:timing><p:tnLst><p:par><p:cTn id=\"1\"><p:stCondLst>\
+             <p:cond delay=\"50%\"/></p:stCondLst></p:cTn></p:par></p:tnLst></p:timing>";
+        let xml = slide_xml("", timing);
+        let lifted = lift(&xml);
+        let mut diags = Vec::new();
+        let root = compile_timing(
+            &lifted.root_unknown,
+            PART_NAME,
+            &lifted.tree,
+            &XmlLimits::default(),
+            &mut diags,
+        )
+        .expect("compiles");
+        let TimingNode::Container(par) = root else {
+            panic!("expected Container(Par)");
+        };
+        assert!(
+            matches!(&par.ctn.start_trigger, Some(Trigger::Unrecognized { raw }) if raw.contains("50%")),
+            "got {:?}",
+            par.ctn.start_trigger
+        );
+        assert!(diags
+            .iter()
+            .any(|d| matches!(d, Diagnostic::UnresolvedPercentageClockValue { .. })));
     }
 
     #[test]
