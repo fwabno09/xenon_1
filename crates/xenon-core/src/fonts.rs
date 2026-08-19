@@ -309,6 +309,15 @@ pub const fn resolve_face(family: FontFamily, bold: bool, italic: bool) -> &'sta
 /// round" section for the full account of that specific blocker. Do not
 /// add an `"Arial" => FontFamily::Arimo`-shaped arm here without first
 /// landing that separate, dedicated variable-font-instancing work.
+/// **Re-checked live against `github.com/google/fonts` on 2026-08-19
+/// (`docs/decisions/font-intake-004-latin-substitute-audit.md`) — still
+/// variable-only upstream, still blocked, not stale.** That same audit
+/// also tallied every other typeface this corpus's fixtures actually
+/// author and found no other family with a genuine OFL/Apache-2.0,
+/// Google-Fonts-hosted, metrically-compatible *static* substitute either
+/// (literal Noto Sans hits the identical variable-only blocker; Verdana/
+/// Segoe UI/Century Gothic have no genuine metric-compatible Google Fonts
+/// substitute at all, only visually-similar look-alikes).
 ///
 /// **This is a flat, exact-name match only** — not fuzzy, not a prefix
 /// match, not a CSS-font-stack-aware fallback chain (`"Arial, Helvetica,

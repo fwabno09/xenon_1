@@ -21062,6 +21062,41 @@ real-file-proven, via the CLI render above.
    B.1 amendment.
 
 ## Blockers / flags for humans
+- **NEWEST, 2026-08-19 — font-family completion round: this font family
+  audit was added following the already-established Carlito precedent
+  (same license class, same source, metric-compatible substitute for a
+  widely-used commercial font) — a human should do a final look at this
+  batch, same as the original Carlito review.** Concretely, though, **zero
+  new font files were actually fetched or vendored this round** — this is
+  a real, rigorous *null result*, not a placeholder, and it is flagged with
+  the same prominence a real addition would get precisely because the
+  reasoning behind a null result is exactly the kind of thing that's easy
+  to get wrong silently. Summary: a full corpus tally (all 135
+  `Test_Examples/pptx/*.pptx` fixtures, every `a:latin`/`a:ea`/`a:cs`
+  typeface) found Arial as by far the largest uncovered family (2,154
+  occurrences, 43 of 135 fixtures) with a real, genuine Croscore substitute
+  (Arimo) — but Arimo is still published upstream as a variable-font-only
+  file (`Arimo[wght].ttf`, no static per-weight TTF), re-confirmed live
+  against `github.com/google/fonts` today, 2026-08-19, not assumed stale
+  from `font-intake-003`'s own 2026-08-03 finding. This engine's font
+  pipeline has no variable-font axis-instancing support, so there is
+  nothing to `include_bytes!`. The same blocker also independently hit a
+  second candidate found this round (literal `Noto Sans`, authored directly
+  by one fixture, also now variable-font-only upstream). Every other
+  uncovered family checked (DejaVu Sans for Verdana — wrong licence, not on
+  Google Fonts; Segoe UI, Century Gothic — no genuine Google-Fonts-hosted
+  metric clone exists at all, only visually-similar look-alikes) was
+  disqualified on its own separate, individually-checked grounds. Full
+  reasoning, the complete corpus tally, and every web/API check performed:
+  `docs/decisions/font-intake-004-latin-substitute-audit.md`. **Human
+  action suggested, not required**: this round's own live re-verification
+  of the Arimo blocker is itself worth a second pair of eyes given how much
+  weight the "still blocked" conclusion carries (it is the reason nothing
+  was added at all) — and separately, variable-font axis-instancing support
+  is now a clearly-identified, high-value, currently-nonexistent engine
+  capability (it is the single blocker standing between this engine and
+  covering its single most-requested uncovered typeface); a human may want
+  to scope that as its own dedicated ticket independent of font intake.
 - **NEWEST, 2026-07-31 seventieth run — informational, not blocking:
   three new real font files exist on disk, not yet committed as of this
   run's own end.** `crates/xenon-core/assets/fonts/carlito/{Carlito-
