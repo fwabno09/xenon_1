@@ -465,22 +465,22 @@ use xenon_xml::rawtree::{RawKind, RawTree, XmlError};
 
 use crate::content_types;
 use crate::emit::{
-    clone_shape_with_new_id, emit_edited_part, emit_part_with_appended_shape, emit_part_with_bg,
-    emit_part_with_deleted_shape, emit_part_with_duplicated_shape, emit_part_with_new_group,
-    emit_part_with_paragraph_op, emit_part_with_reordered_shape,
-    emit_part_with_replaced_top_level_shape, emit_part_with_run_op, emit_part_with_ungrouped_group,
-    emit_shape_with_replaced_txbody, shape_or_subtree_contains, synthesize_bg_pr_xml,
-    synthesize_new_paragraph_xml, synthesize_new_run_xml, synthesize_new_shape_xml,
-    synthesize_new_title_placeholder_xml, synthesize_new_txbody_xml, ColorEdit, EditKind,
-    FillWrite, LnWrite, ParagraphOp, RunOp, ShadowWrite, TextEdit, XfrmAttrsEdit, XfrmChildEdit,
-    XfrmEdit,
+    clone_picture_with_new_id, clone_shape_with_new_id, emit_edited_part,
+    emit_part_with_appended_shape, emit_part_with_bg, emit_part_with_deleted_shape,
+    emit_part_with_duplicated_shape, emit_part_with_new_group, emit_part_with_paragraph_op,
+    emit_part_with_reordered_shape, emit_part_with_replaced_top_level_shape,
+    emit_part_with_run_op, emit_part_with_ungrouped_group, emit_shape_with_replaced_txbody,
+    shape_or_subtree_contains, synthesize_bg_pr_xml, synthesize_new_paragraph_xml,
+    synthesize_new_run_xml, synthesize_new_shape_xml, synthesize_new_title_placeholder_xml,
+    synthesize_new_txbody_xml, ColorEdit, EditKind, FillWrite, LnWrite, ParagraphOp, RunOp,
+    ShadowWrite, TextEdit, XfrmAttrsEdit, XfrmChildEdit, XfrmEdit,
 };
 use crate::lift::{lift_part, LiftError, NS_PML, NS_REL};
 use crate::object_id::ObjectId;
 use crate::rels;
 use crate::tree::{
-    AlignKind, FillChoiceKind, Paragraph, PointEmu, Run, RunProps, Shape, ShapeNode, ShapeTree,
-    SizeEmu, Xfrm,
+    AlignKind, FillChoiceKind, Paragraph, Picture, PointEmu, Run, RunProps, Shape, ShapeNode,
+    ShapeTree, SizeEmu, Xfrm,
 };
 // Separate use block (own cluster, own line) rather than folded into the
 // block above -- avoids editing an existing, actively shared import list
@@ -4563,13 +4563,50 @@ pub fn delete_shape_and_reserialize(
 /// dropped, matching every other module in this crate's own "narrower
 /// than the full addressable surface" posture)
 ///
-/// - **`p:sp`/`p:cxnSp` only** — the same two kinds every MUTATE-in-place
-///   entry point in this module targets; `p:pic`/`p:grpSp`/
-///   `p:graphicFrame` are never a valid duplicate target, at any depth
-///   (unlike [`delete_shape_and_reserialize`], which accepts all five).
+/// - **`p:sp`/`p:cxnSp`/`p:pic` only, as of the slice that added `p:pic`
+///   alongside the original two** — `p:grpSp`/`p:graphicFrame` remain
+///   never a valid duplicate target, at any depth, left open for a later
+///   slice (unlike [`delete_shape_and_reserialize`], which accepts all
+///   five). `p:pic` was chosen first among the three
+///   [`delete_shape_and_reserialize`]-only kinds precisely BECAUSE its own
+///   extra obstacle — the `a:blip@r:embed` relationship id a byte-for-byte
+///   clone would otherwise duplicate verbatim — is a single, local,
+///   already-well-precedented problem ([`crate::rels::append_relationship`]/
+///   [`mint_fresh_relationship_id`], the same machinery
+///   [`set_run_hyperlink_and_reserialize`] already established for its own
+///   relationship-minting need), unlike `p:grpSp`'s recursive
+///   every-descendant-needs-a-fresh-id obstacle (this list's own next
+///   bullet) or `p:graphicFrame`'s opaque, kind-varying internals
+///   ([`crate::tree::GraphicFrame`]'s own doc comment: chart/SmartArt/OLE
+///   each nest a differently-shaped relationship reference, with no single
+///   well-defined extraction this crate's own P0 subset already types).
+///   **Relationship handling**: a duplicated `p:pic` with a resolvable
+///   `a:blip@r:embed` gets a FRESH relationship id, minted into the
+///   part's own `.rels` file as a new row pointing at the SAME
+///   `Type`/`Target` the original relationship already authored (never a
+///   new media file, never the ORIGINAL id shared between two now-
+///   independent shapes) — the same "always mint fresh, never share, even
+///   on what could structurally get away with reuse" posture
+///   [`set_run_hyperlink_and_reserialize`]'s own doc comment already
+///   states for its own hyperlink-replace case, chosen here for the
+///   identical reason: two shapes sharing one relationship id would
+///   entangle their future lifecycles (e.g. a later "prune this shape's
+///   own now-unreferenced relationship on delete" primitive would have no
+///   way to tell whether some OTHER shape still needs that same id) for no
+///   real benefit over minting a second row at the same target. A `p:pic`
+///   whose `a:blip@r:embed` does not resolve in the part's own `.rels`
+///   file at all (no `.rels` file, or an id absent from it — a
+///   pre-existing dangling reference this primitive did not create) is
+///   left exactly as authored: the clone keeps the SAME (already-dangling)
+///   id, and no `.rels` write happens at all — nothing real to clone from,
+///   so nothing is fabricated. A `p:pic` with no `a:blip@r:embed` at all
+///   (`image_rel: None` — the lift table's own required-field diagnostic
+///   already flagged this on read) is cloned with its `p:blipFill`
+///   reproduced byte-for-byte, untouched, same as every other unaddressed
+///   child.
 /// - **TOP-LEVEL only, deliberately.** Explicitly does NOT attempt
-///   duplicating a `p:grpSp`, or a `p:sp`/`p:cxnSp` nested inside one,
-///   even though [`delete_shape_and_reserialize`] (and every
+///   duplicating a `p:grpSp`, or a `p:sp`/`p:cxnSp`/`p:pic` nested inside
+///   one, even though [`delete_shape_and_reserialize`] (and every
 ///   MUTATE-in-place entry point above it) already reaches any `p:grpSp`
 ///   nesting depth: a real, deliberate v1 narrowing, not an oversight —
 ///   cloning a group would mean recursively re-minting a fresh id for
@@ -4583,18 +4620,20 @@ pub fn delete_shape_and_reserialize(
 ///   identically. There is nothing to configure here the way
 ///   [`NewShapeSpec`] configures a freshly-synthesized shape's own
 ///   initial state — a clone's initial state IS the original's current
-///   state, by construction.
+///   state, by construction (the `a:blip@r:embed` id is the one deliberate
+///   exception, per this list's own `p:pic` bullet above).
 ///
 /// # Errors
 ///
 /// [`EditError::PartNotFound`]/[`EditError::PartNotShapeBearing`] for an
 /// identity failure on `part_name` itself (unchanged meaning from every
 /// other entry point in this module); [`EditError::ShapeNotFound`] when
-/// `shape_id` does not resolve to a TOP-LEVEL `p:sp`/`p:cxnSp` under this
-/// function's own (narrower-than-usual) target-kind/depth rules above —
-/// see that variant's own doc comment. [`EditError::Internal`] on a
-/// detected mismatch between this function's own locate step and either
-/// [`crate::emit::clone_shape_with_new_id`]'s or
+/// `shape_id` does not resolve to a TOP-LEVEL `p:sp`/`p:cxnSp`/`p:pic`
+/// under this function's own (narrower-than-usual) target-kind/depth rules
+/// above — see that variant's own doc comment. [`EditError::Internal`] on
+/// a detected mismatch between this function's own locate step and either
+/// [`crate::emit::clone_shape_with_new_id`]'s,
+/// [`crate::emit::clone_picture_with_new_id`]'s, or
 /// [`crate::emit::emit_part_with_duplicated_shape`]'s own independent
 /// re-walk, never expected to fire in practice.
 pub fn duplicate_shape_and_reserialize(
@@ -4622,28 +4661,86 @@ pub fn duplicate_shape_and_reserialize(
             name: part_name.to_string(),
         })?;
 
-    // Top-level Shape/Connector only -- v1 scope (this function's own doc
-    // comment). Any other kind, or a match nested inside a p:grpSp, is
-    // not found here at all and falls through to ShapeNotFound below.
-    let shape = lifted
+    // Top-level Shape/Connector/Picture only -- v1 scope (this function's
+    // own doc comment). Any other kind, or a match nested inside a
+    // p:grpSp, is not found here at all and falls through to
+    // ShapeNotFound below.
+    enum DupTarget<'a> {
+        SpOrCxn(&'a Shape),
+        Pic(&'a Picture),
+    }
+    let target = lifted
         .tree
         .shapes
         .iter()
         .find_map(|node| match node {
-            ShapeNode::Shape(s) | ShapeNode::Connector(s) if s.id == shape_id => Some(s),
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) if s.id == shape_id => {
+                Some(DupTarget::SpOrCxn(s))
+            }
+            ShapeNode::Picture(p) if p.id == shape_id => Some(DupTarget::Pic(p)),
             _ => None,
         })
         .ok_or(EditError::ShapeNotFound { shape_id })?;
 
     let minted_id = mint_next_cnvpr_id(&lifted.tree.shapes);
 
-    let new_shape_bytes =
-        clone_shape_with_new_id(&tree, shape, minted_id).ok_or_else(|| EditError::Internal {
-            detail: format!(
-                "{part_name}: shape {} resolved but its p:cNvPr could not be re-located to clone",
-                shape_id.to_hex()
-            ),
-        })?;
+    // A duplicated p:pic MAY also mint a fresh `.rels` row -- see this
+    // function's own doc comment, "Relationship handling". Every other
+    // target kind (p:sp/p:cxnSp) never touches a second part at all, so
+    // this stays `None` on that path unconditionally.
+    let rels_name = rels_part_name(part_name);
+    let mut new_rels_bytes: Option<Vec<u8>> = None;
+
+    let new_shape_bytes = match target {
+        DupTarget::SpOrCxn(shape) => {
+            clone_shape_with_new_id(&tree, shape, minted_id).ok_or_else(|| EditError::Internal {
+                detail: format!(
+                    "{part_name}: shape {} resolved but its p:cNvPr could not be re-located to clone",
+                    shape_id.to_hex()
+                ),
+            })?
+        }
+        DupTarget::Pic(picture) => {
+            // Only a RESOLVABLE a:blip@r:embed earns a freshly-minted
+            // relationship row -- `image_rel: None`, or an id absent from
+            // the part's own (possibly nonexistent) .rels file, is left
+            // exactly as authored (this function's own doc comment states
+            // why: nothing real to clone from, so nothing is fabricated).
+            let mut fresh_rid: Option<String> = None;
+            if let Some(old_rid) = &picture.image_rel {
+                let existing_rels_bytes: Option<Vec<u8>> = inventory
+                    .members
+                    .iter()
+                    .find(|m| m.part_name().as_deref() == Some(rels_name.as_str()))
+                    .map(|entry| read_member_bytes(pptx_bytes, entry, &opc_limits))
+                    .transpose()?
+                    .map(|m| m.bytes);
+                if let Some(bytes) = &existing_rels_bytes {
+                    let rels_tree = RawTree::parse(bytes, &xml_limits)?;
+                    let mut mint_diags = Vec::new();
+                    let rows = rels::parse_rels_tree(&rels_tree, part_name, &mut mint_diags);
+                    if let Some(row) = rows.iter().find(|r| &r.id == old_rid) {
+                        let minted_rid = mint_fresh_relationship_id(&rows);
+                        new_rels_bytes = Some(rels::append_relationship(
+                            &rels_tree,
+                            &minted_rid,
+                            &row.type_uri,
+                            &row.target_raw,
+                        ));
+                        fresh_rid = Some(minted_rid);
+                    }
+                }
+            }
+
+            clone_picture_with_new_id(&tree, picture, minted_id, fresh_rid.as_deref())
+                .ok_or_else(|| EditError::Internal {
+                    detail: format!(
+                        "{part_name}: shape {} resolved but its p:cNvPr could not be re-located to clone",
+                        shape_id.to_hex()
+                    ),
+                })?
+        }
+    };
 
     let new_part_bytes = emit_part_with_duplicated_shape(&tree, &lifted, shape_id, new_shape_bytes)
         .ok_or_else(|| EditError::Internal {
@@ -4652,13 +4749,24 @@ pub fn duplicate_shape_and_reserialize(
             ),
         })?;
 
-    let final_bytes = reassemble_with_edited_part(
-        pptx_bytes,
-        &inventory,
-        &opc_limits,
-        part_name,
-        &new_part_bytes,
-    )?;
+    let final_bytes = match &new_rels_bytes {
+        Some(rels_bytes) => reassemble_with_edited_parts(
+            pptx_bytes,
+            &inventory,
+            &opc_limits,
+            &[
+                (part_name, new_part_bytes.as_slice()),
+                (rels_name.as_str(), rels_bytes.as_slice()),
+            ],
+        )?,
+        None => reassemble_with_edited_part(
+            pptx_bytes,
+            &inventory,
+            &opc_limits,
+            part_name,
+            &new_part_bytes,
+        )?,
+    };
 
     Ok((final_bytes, ObjectId::derive_shape(part_name, minted_id)))
 }
