@@ -858,7 +858,7 @@
   radar (`c:radarChart`).
 
   **Landed**:
-  - `crates/xenon-core/src/chart.rs` (new, ~975 lines incl. 16 unit
+  - `crates/xenon-core/src/chart.rs` (new, ~1025 lines incl. 18 unit
     tests): `c:chart` part parsing via a `RawTree` walk (the exact
     `crate::diagram` precedent — chart content lives in a *separate*
     part, chased through the slide's own rels via `c:chart@r:id`, unlike
@@ -953,7 +953,7 @@
   duplicated or missing). Combo charts (>1 chart-type element in one plot
   area) plot only the first recognized type.
 
-  **Verification**: 16 unit tests in `chart.rs` (parsing, red-then-green
+  **Verification**: 18 unit tests in `chart.rs` (parsing, red-then-green
   against literal real-fixture-derived XML snippets, incl. `nice_ceil`/
   `nice_step` geometry math implicitly verified via the axis-value
   assertions above) + `crates/xenon-core/tests/chart_e2e.rs` (new, 7
@@ -977,11 +977,30 @@
   | poi_chart-slide-bg | 59.93% | 59.39% |
   | poi_chart-texture-bg | 53.10% | 50.09% |
   | poi_chart-picture-bg | 53.10% | 50.05% |
-  | oxpt_CU018-Chart-Cached-Data-41 | 9.99% | 10.24% |
+  | oxpt_CU018-Chart-Cached-Data-41 | 9.99% | **8.55%** |
   | oxpt_CU019-Chart-Embedded-Xlsx-41 | 7.96% | 9.54% |
 
-  **Honestly, four of ten fixtures show a flat-or-slightly-worse pixel
-  count despite an unambiguous visual improvement** (blank frame ->
+  **A second real, measured bug, also found by rendering and looking**:
+  `oxpt_CU018-Chart-Cached-Data-41.pptx`'s own real chart1.xml authors
+  every series' category/value data as an inline **literal**
+  (`c:cat/c:strLit`, `c:val/c:numLit` — no `c:f` formula anywhere in the
+  file), ECMA's own alternate `CT_AxDataSource`/`CT_NumDataSource` choice
+  to the formula-reference-plus-cache shape
+  (`c:strRef/c:strCache`/`c:numRef/c:numCache`) every other driving
+  fixture uses — this module only read the latter at first, so this one
+  fixture's own bars/gridlines/categories silently resolved to nothing
+  (only its legend, built from `c:tx/c:v`, painted at all) despite
+  `parse_chart_space` returning a real, well-formed `RawChart`. Fixed by
+  reading `c:numLit`/`c:strLit` too (identical inner `c:ptCount`/
+  `c:pt[@idx]/c:v` shape their `*Cache` counterparts already have); two
+  new unit tests (`parse_chart_space_reads_inline_literal_cat_and_val`,
+  `..._reads_scatter_xval_as_inline_literal`) lock it in. This fixture's
+  own diff improves past even its blank-chart baseline (9.99% -> 8.55%)
+  now that the bars are real.
+
+  **Honestly, three of the remaining nine fixtures still show a flat-or-
+  slightly-worse pixel count despite an unambiguous visual improvement**
+  (blank frame ->
   correctly-shaped, correctly-colored, correctly-labeled chart) — a real,
   understood limitation of a strict per-pixel threshold diff applied to a
   presence-vs-absence change: a large area of new, mostly-but-not-
@@ -1000,8 +1019,8 @@
 
   `cargo build --workspace`: green. `cargo test --workspace
   --no-fail-fast` (lib + every integration test file + doctests, every
-  crate): **2464 passed, 0 failed** — no regression anywhere in the
-  workspace, chart tests included (16 in `chart.rs`, 7 in
+  crate): **2466 passed, 0 failed** — no regression anywhere in the
+  workspace, chart tests included (18 in `chart.rs`, 7 in
   `chart_e2e.rs`).
 
   **Not implemented / not covered** — stated plainly: exact per-chart-
