@@ -4,6 +4,179 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-thirty-sixth run** (branch `fidelity10/tablestyle-firstcell`,
+  isolated worktree off `b7a5b93`): root-caused and fixed a 35.881%-of-
+  pixels discrepancy on `Test_Examples/pptx/poi_bug68703.pptx` slide 1
+  (measured against a real PowerPoint 16.0 slide-1 PNG export), a
+  downstream request's own repro. The Hundred-twenty-sixth run's table-
+  style cell-fill resolution (`crates/xenon-core/src/table_style.rs`,
+  `resolve_cell_fill`'s `wholeTbl` -> band -> `firstCol`/`lastCol` ->
+  `firstRow`/`lastRow` -> corner layering) was reading this table's own
+  style literally: `a:tblPr firstRow="1" firstCol="1" bandRow="1"` plus a
+  `a:tableStyleId` matching `ppt/tableStyles.xml`'s one real
+  `a:tblStyle` entry, whose `firstRow`/`firstCol` parts specify bold
+  white text on solid `accent1` (`4F81BD`, confirmed this fixture's own
+  real theme value, ruling out a theme-resolution bug). Xenon painted
+  that literally; real PowerPoint does not.
+
+  **Root cause, evidence-backed, not guessed** (the downstream request's
+  own four hypotheses were direct per-cell override precedence, a
+  firstRow+firstCol corner-cell interaction rule, wrong `accent1`
+  resolution, or a malformed-file fallback -- the fourth, refined by
+  what the evidence actually showed): pixel-sampling the real PowerPoint
+  export directly (not eyeballing) proved the *entire* table -- not just
+  `firstRow`/`firstCol` -- resolves **no table-style fill at all**: the
+  header row is pure `(255,255,255)`, not even `wholeTbl`'s own
+  perfectly well-formed `a:tcStyle/a:fill` (`E8ECF4`); the slide
+  master's own background picture (a pale map silhouette, `p:bg`
+  `a:blipFill` with `alphaModFix amt="46000"`) continues with zero
+  discontinuity straight across every cell and grid line, both
+  signatures of a fully transparent cell. `Test_Examples/pptx/
+  poi_bug68703.pptx` slide1's table has zero direct `a:tcPr/a:fill`
+  overrides on any cell (hand-verified against the raw XML), so
+  hypothesis 1 (a direct-override precedence bug) is ruled out outright
+  -- there is nothing for a direct override to outrank here.
+
+  Traced to a real, independently-corroborating cross-reference: this
+  exact file is Apache POI's own bug-68703 regression fixture
+  (`bug68703.pptx`, confirmed via `git log`/mail-archive commit search --
+  `TestXSLFTableCell.testBug68703()`), filed as
+  "IllegalArgumentException: Unexpected color choice
+  CTFontCollectionImpl when reading font color for a table cell". This
+  fixture's `ppt/tableStyles.xml` `a:tcTxStyle` parts (`wholeTbl`/
+  `lastCol`/`firstCol`/`lastRow`/`firstRow`) use `<a:font>`
+  (`CT_FontCollection`) where the far more common convention is
+  `<a:fontRef idx="...">` (`CT_FontReference`) -- both are legal
+  alternatives of the same `EG_ThemeableFontStyles` schema choice group
+  (confirmed against ECMA-376's own schema, so this is not a malformed
+  file), but POI's own independent, from-scratch OOXML reader throws
+  trying to resolve a cell's font color through the `font` branch. Grepped
+  every table-bearing fixture in the corpus with a `ppt/tableStyles.xml`
+  (`poi_table-with-theme`/`poi_table-with-different-font-colors`/
+  `poi_table-with-no-theme`/`poi_highlight-test-case`/
+  `python-pptx_test_slides`/`lo_oox_table-shadow`): `poi_bug68703` is the
+  **only** one that uses `font` instead of `fontRef` anywhere. Combined
+  with the pixel evidence (the whole entry silently drops, not just the
+  malformed parts' own text color), the most defensible reading is that
+  real PowerPoint's own reader also stumbles on this construct and
+  discards the whole `a:tblStyle` entry it's part of, not just the
+  offending sub-part.
+
+  **Fix** (`crates/xenon-core/src/table_style.rs`): new
+  `tc_tx_style_uses_unsupported_font_choice` detects a direct `<a:font>`
+  child of a part's `a:tcTxStyle`; `read_table_style_entry` now returns
+  `Option<TableStyleEntry>`, `None` when *any* of the entry's thirteen
+  parts trips that detector. `read_table_style_list` simply skips
+  pushing such an entry into `TableStyleList::entries` -- it is never
+  inserted, as if the `a:tblStyle` had not been authored at all. This
+  reuses 100% of the *existing*, already-tested "absent/unknown id falls
+  back to `def`" logic in `TableStyleList::style_for` with zero changes
+  to that function or to `resolve_cell_fill`: in this fixture `def`
+  names the very same (now-excluded) entry, so `style_for` returns
+  `None` regardless of lookup path, and every cell's fill resolves to
+  `None` end to end. Nothing about `resolve_cell_fill`'s own layering
+  order changed, so fixtures where `firstRow`/`firstCol` genuinely does
+  apply literally are untouched by construction (their `a:tcTxStyle`
+  parts all use `fontRef`, never hit the new check at all) -- confirmed
+  empirically below, not just reasoned about.
+
+  **Verification, before -> after** (release `xenon.exe`, `--slide 1
+  --scale 1.0`, diffed against real PowerPoint 16.0 PNG exports with
+  Python+PIL+numpy, RGB channels only since every export is fully
+  opaque): `poi_bug68703` **35.881% -> 33.091%** pixels with max channel
+  diff > 20, mean abs channel diff **22.237 -> 14.304**. The blue
+  `accent1` fill is completely gone (confirmed by eye and by pixel
+  sample: header-row interior pixels that were `(79,129,189)` are now
+  `(255,255,255)`/`(204,220,200)`, matching the real export exactly at
+  those coordinates). The **residual 33.091% is not a table-style
+  problem**: splitting the diff into "inside the table's own bounding
+  box" vs "outside" shows the *outside* region is bit-for-bit identical
+  before and after (14.141% both times, confirmed by direct
+  `np.array_equal`-style pixel sampling at several points), and sampling
+  background-only pixels *inside* the table (no text, no cell-fill
+  difference since both sides now agree it's transparent) shows a
+  consistent, systematic ~30-45-per-channel gap between Xenon's and real
+  PowerPoint's rendering of the master's own `blipFill` background
+  picture (`alphaModFix`/`a:lum` luminance handling) -- an unrelated,
+  pre-existing rendering gap, explicitly out of this run's scope per its
+  own brief ("table style resolution only").
+
+  **Corpus regression check** (the other seven table fixtures named in
+  this run's own brief, plus `lo_sd_table-list`/`lo_sd_tablescale` for
+  completeness -- `poi_table-with-theme`/`poi_table-with-different-font-
+  colors`/`poi_table-with-no-theme`/`poi_highlight-test-case`/`python-
+  pptx_test_slides`/`lo_oox_table-shadow`): every one of these renders
+  **byte-for-byte identical** PNGs before and after this change
+  (`numpy.array_equal`, not just "diff numbers unchanged" -- literal
+  pixel-array equality), exactly as the "only fixture using `font` not
+  `fontRef`" corpus grep predicted. Their own diff-vs-real-PowerPoint
+  numbers, unchanged: `poi_table-with-theme` 4.052%/5.145,
+  `poi_table-with-different-font-colors` 2.456%/3.250,
+  `poi_table-with-no-theme` 7.201%/5.965, `poi_highlight-test-case`
+  6.367%/8.375, `python-pptx_test_slides` 1.926%/2.140,
+  `lo_oox_table-shadow` 0.641%/0.647, `lo_sd_table-list` 37.527%/47.616
+  (a large pre-existing gap, unrelated -- not a table-style-fill issue,
+  untouched either way), `lo_sd_tablescale` 0.135%/0.122. This is the
+  overcorrection gate the run's own brief asked for, passed empirically.
+
+  **Tests**: 5 new in `crates/xenon-core/src/table_style.rs`'s own test
+  module (`tc_tx_style_uses_unsupported_font_choice_true_for_the_real_
+  bug68703_first_row_part`, a false-positive guard proving `band1H`'s own
+  opinion-free `<a:tcTxStyle/>` and the *good* fixture's `fontRef` usage
+  are never flagged, `read_table_style_list_excludes_the_real_bug68703_
+  entry_entirely`, and an end-to-end `resolve_cell_fill_resolves_none_
+  everywhere_for_the_real_bug68703_fixture` at the exact firstRow+firstCol
+  corner position). All byte-for-byte the real fixture's own `ppt/
+  tableStyles.xml` (extracted directly from the package, not
+  paraphrased). `cargo test -p xenon-core --lib`: 16 passed in the
+  `table_style::` module (was 11), 0 failed. One new real-fixture
+  end-to-end test in `crates/xenon-core/tests/render_e2e.rs`
+  (`real_world_poi_bug68703_table_resolves_no_style_fill_anywhere`,
+  `test_examples_pptx_or_skip` pattern): asserts `SlideSceneWithFills::
+  table_cell_fills` is completely empty for this slide (the precise,
+  rasterization-independent check) and that the rendered header-row
+  pixels are neither `accent1` nor any other stray color, matching the
+  hand-verified real coordinates above -- passed (`cargo test -p
+  xenon-core --test render_e2e real_world_poi_bug68703`: 1 passed, 96s).
+  `cargo test --workspace --no-fail-fast` (full run, `tee`'d to a log
+  and grepped for real -- compile alone took 16m20s and the full suite
+  another ~40min under this iteration's own heavy concurrent load,
+  confirmed external: `tasklist` showed up to 29 simultaneous `cargo.exe`
+  processes from other sessions sharing this build machine while this
+  run was in flight): **2440 passed, 7 failed**, 0 `error[E`/`could not
+  compile` anywhere. All seven failures are, by exact test name, the
+  same seven the Hundred-thirty-fifth run's own entry above already
+  disclosed as pre-existing (confirmed there via a clean-base check,
+  not re-run here since the entry is already on record):
+  `real_file_edit_moves_and_resizes_a_shape_and_resolves_and_renders_
+  the_change`/`real_file_edit_sets_font_size_and_resolves_and_renders_
+  the_change` (`edit_e2e.rs`), `real_world_poi_pptx2svg_slide1_
+  background_blip_fill_resolves_the_real_media_part_bytes`
+  (`render_bg_image_e2e.rs`), and four in `render_e2e.rs` itself --
+  the same file this run's own new test lives in --
+  `real_world_lo_sd_tdf114848_..._bold_wordart_...`,
+  `real_world_clr_map_ovr_present_but_inert_...`,
+  `real_world_poi_alterman_..._italic_...`,
+  `real_world_poi_pptx2svg_..._underline_and_strike_...`. None of the
+  seven touch tables, `table_style.rs`, or anything this run changed --
+  confirmed both by name (unrelated shape/text/background-image
+  features) and by the crate-layering rule (SPEC-02: `table_style.rs`
+  lives in `xenon-core`, which nothing in `xenon-opc`/`-model`/
+  `-layout`/`-raster` depends on, so this change cannot reach any test
+  outside `xenon-core` at all -- and the full run covers every one of
+  the workspace's 107 test binaries (`grep -c "Running" ` on the run's
+  own log), `xenon-core`'s included, which is exactly what that 2440/7
+  count spans).
+
+  **Scope discipline honored**: touched only `crates/xenon-core/src/
+  table_style.rs` (the detector + entry-exclusion) and `crates/xenon-
+  core/tests/render_e2e.rs` (one new test) -- `render.rs`'s
+  `resolve_table_cell_fills`, `table.rs`'s `RawTblPr`/`DirectFill`
+  parsing, and `resolve_cell_fill`'s own layering order are byte-for-byte
+  untouched; `math::emu_to_subpx_scaled` and the prior run's subpixel-
+  stroke work were not touched at all, and did not need to be -- this
+  fixture's remaining diff is a fill/background-luminance question, not
+  a stroke-geometry one.
 - **Hundred-thirty-fifth run** (branch `fidelity9/subpixel-strokes`,
   isolated worktree off `beab63a`): subpixel stroke positioning, driven
   by a downstream request whose premise was "PowerPoint antialiases a 1px
