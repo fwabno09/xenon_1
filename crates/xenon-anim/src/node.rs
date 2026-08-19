@@ -20,7 +20,7 @@
 
 use crate::diag::Diagnostic;
 use crate::raw;
-use crate::target::resolve_spid;
+use crate::target::{resolve_spid, tgtel_child_kind};
 use crate::time::{
     parse_clock_value_ms_with_parent, parse_repeat_count, resolve_repeat, ClockValue, RepeatCount,
 };
@@ -244,9 +244,14 @@ pub struct BehaviorNode {
     pub element: String,
     pub ctn: CommonTimeNode,
     /// The behavior's own `p:tgtEl/p:spTgt@spid`, resolved (`None` when
-    /// absent — a `p:cmd`/media node targeting only `p:sldTgt`, say — or
-    /// unresolvable, in which case a [`Diagnostic::BrokenTarget`] was
-    /// already pushed).
+    /// `p:tgtEl` itself is absent entirely — a `p:cmd`/media node with no
+    /// target at all — or when a present `p:spTgt@spid` is unresolvable,
+    /// in which case a [`Diagnostic::BrokenTarget`] was already pushed).
+    /// A `p:tgtEl` naming a kind other than `p:spTgt` (`p:inkTgt`,
+    /// `p:sldTgt`, or any other kind this slice doesn't model) also
+    /// resolves `None`, but with a distinct [`Diagnostic::
+    /// UnsupportedFeature`] pushed instead — see this crate's own private
+    /// `compile_behavior`'s `p:tgtEl` handling (this module).
     pub target: Option<ObjectId>,
     /// [`EffectClassification`], populated only when `element ==
     /// "animEffect"` — `None` for every other behavior kind (`set`,
@@ -550,8 +555,9 @@ fn compile_behavior(
         .map(|c| compile_common_time_node(tree, c, part_name, shapes, diags, parent_duration_ms))
         .unwrap_or_default();
 
-    let target = wrapper
-        .and_then(|w| raw::find_child(tree, w, b"tgtEl"))
+    let tgt_el = wrapper.and_then(|w| raw::find_child(tree, w, b"tgtEl"));
+
+    let target = tgt_el
         .and_then(|t| raw::find_child(tree, t, b"spTgt"))
         .and_then(|sp| raw::attr(tree, sp, b"spid"))
         .and_then(|v| v.parse::<u32>().ok())
@@ -562,6 +568,27 @@ fn compile_behavior(
             }
             resolved
         });
+
+    // A `p:tgtEl` naming a kind other than `p:spTgt` (`p:inkTgt`,
+    // `p:sldTgt`, or any other kind this slice doesn't model) is a
+    // different case from a genuinely broken `spTgt` -- v1.9's own
+    // node-mapping table: "p:tgtEl/inkTgt etc.: unmodeled target kinds:
+    // raw + approx mark". Only reached when `target` is still `None`
+    // *and* `p:tgtEl` has no `p:spTgt` child at all, so an actually
+    // present-but-unresolvable `spTgt` (already diagnosed above as
+    // `BrokenTarget`) is never double-counted here.
+    if target.is_none() {
+        if let Some(t) = tgt_el {
+            let has_sptgt = raw::find_child(tree, t, b"spTgt").is_some();
+            if !has_sptgt {
+                if let Some(kind) = tgtel_child_kind(tree, t) {
+                    diags.push(Diagnostic::UnsupportedFeature {
+                        detail: format!("unmodeled p:tgtEl target kind: p:{kind}"),
+                    });
+                }
+            }
+        }
+    }
 
     let classification = if tag == "animEffect" {
         Some(classify_anim_effect(tree, idx, diags))
@@ -787,6 +814,115 @@ mod tests {
         // AC-REQ-2: the node is *kept*, target is None, not dropped.
         assert_eq!(set_node.target, None);
         assert_eq!(diags, vec![Diagnostic::BrokenTarget { spid: 999 }]);
+    }
+
+    /// v1.9 node-mapping table: `p:tgtEl/inkTgt` (a non-`spTgt` target
+    /// kind) must produce a real diagnostic marking, not silently resolve
+    /// to `None` with nothing recorded -- distinct from the `spid`-
+    /// unresolvable `BrokenTarget` case above.
+    #[test]
+    fn tgtel_with_a_non_sptgt_kind_is_kept_with_an_unsupported_feature_diagnostic() {
+        let timing = "<p:timing><p:tnLst><p:par><p:cTn id=\"1\">\
+             <p:childTnLst>\
+               <p:set><p:cBhvr><p:cTn id=\"2\" dur=\"1\"/>\
+                 <p:tgtEl><p:inkTgt spid=\"11\"/></p:tgtEl></p:cBhvr></p:set>\
+             </p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>";
+        let xml = slide_xml(&sp(11), timing);
+        let lifted = lift(&xml);
+        let mut diags = Vec::new();
+        let root = compile_timing(
+            &lifted.root_unknown,
+            PART_NAME,
+            &lifted.tree,
+            &XmlLimits::default(),
+            &mut diags,
+        )
+        .expect("timing tree still compiles");
+        let TimingNode::Container(par) = root else {
+            panic!("expected Container(Par)");
+        };
+        let TimingNode::Behavior(set_node) = &par.children[0] else {
+            panic!("expected Behavior(set)");
+        };
+        // The node is kept, target is None -- but *not* silently: a real
+        // diagnostic distinct from BrokenTarget was pushed.
+        assert_eq!(set_node.target, None);
+        assert_eq!(
+            diags,
+            vec![Diagnostic::UnsupportedFeature {
+                detail: "unmodeled p:tgtEl target kind: p:inkTgt".to_string()
+            }]
+        );
+    }
+
+    /// Same non-`spTgt`-kind case, but with `p:sldTgt` (the kind actually
+    /// named in this task's own gap report) instead of `p:inkTgt` --
+    /// confirms the marking isn't accidentally specific to one tag name.
+    #[test]
+    fn tgtel_with_sldtgt_kind_is_kept_with_an_unsupported_feature_diagnostic() {
+        let timing = "<p:timing><p:tnLst><p:par><p:cTn id=\"1\">\
+             <p:childTnLst>\
+               <p:set><p:cBhvr><p:cTn id=\"2\" dur=\"1\"/>\
+                 <p:tgtEl><p:sldTgt/></p:tgtEl></p:cBhvr></p:set>\
+             </p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>";
+        let xml = slide_xml("", timing);
+        let lifted = lift(&xml);
+        let mut diags = Vec::new();
+        let root = compile_timing(
+            &lifted.root_unknown,
+            PART_NAME,
+            &lifted.tree,
+            &XmlLimits::default(),
+            &mut diags,
+        )
+        .expect("timing tree still compiles");
+        let TimingNode::Container(par) = root else {
+            panic!("expected Container(Par)");
+        };
+        let TimingNode::Behavior(set_node) = &par.children[0] else {
+            panic!("expected Behavior(set)");
+        };
+        assert_eq!(set_node.target, None);
+        assert_eq!(
+            diags,
+            vec![Diagnostic::UnsupportedFeature {
+                detail: "unmodeled p:tgtEl target kind: p:sldTgt".to_string()
+            }]
+        );
+    }
+
+    /// Regression check (unchanged behavior): a genuinely broken `spTgt`
+    /// (spid names no shape in the tree) must still push exactly
+    /// `BrokenTarget`, never the new `UnsupportedFeature` marking --
+    /// pinned again here alongside the new non-`spTgt`-kind tests so a
+    /// future change to the `p:tgtEl` branch can't quietly conflate the
+    /// two cases.
+    #[test]
+    fn broken_sptgt_still_produces_broken_target_not_unsupported_feature() {
+        let timing = "<p:timing><p:tnLst><p:par><p:cTn id=\"1\">\
+             <p:childTnLst>\
+               <p:set><p:cBhvr><p:cTn id=\"2\" dur=\"1\"/>\
+                 <p:tgtEl><p:spTgt spid=\"777\"/></p:tgtEl></p:cBhvr></p:set>\
+             </p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>";
+        let xml = slide_xml("", timing); // no shapes at all -- spid=777 never existed
+        let lifted = lift(&xml);
+        let mut diags = Vec::new();
+        let root = compile_timing(
+            &lifted.root_unknown,
+            PART_NAME,
+            &lifted.tree,
+            &XmlLimits::default(),
+            &mut diags,
+        )
+        .expect("timing tree still compiles");
+        let TimingNode::Container(par) = root else {
+            panic!("expected Container(Par)");
+        };
+        let TimingNode::Behavior(set_node) = &par.children[0] else {
+            panic!("expected Behavior(set)");
+        };
+        assert_eq!(set_node.target, None);
+        assert_eq!(diags, vec![Diagnostic::BrokenTarget { spid: 777 }]);
     }
 
     #[test]

@@ -5,8 +5,9 @@
 //! node (never dropped) with a `broken-reference` diagnostic and the
 //! target itself `null`/`None`.
 
+use crate::raw;
 use xenon_model::object_id::ObjectId;
-use xenon_model::tree::{ShapeNode, ShapeTree};
+use xenon_model::tree::{RawTree, ShapeNode, ShapeTree};
 
 /// Every `cNvPr@id` authored anywhere in `nodes`, walked recursively
 /// through group shapes — a `p:spTgt@spid` can name a shape nested inside
@@ -54,6 +55,26 @@ pub fn resolve_spid(part_name: &str, spid: u32, tree: &ShapeTree) -> Option<Obje
     } else {
         None
     }
+}
+
+/// The local name of `p:tgtEl`'s own first element child (e.g.
+/// `"spTgt"`, `"inkTgt"`, `"sldTgt"`, or any other kind PowerPoint may
+/// author there) — `None` only when `p:tgtEl` itself carries no element
+/// child at all (nothing to classify; the caller's own long-standing
+/// "absent" case, unchanged by this function).
+///
+/// Callers use this only *after* already checking specifically for an
+/// `spTgt` child (see `crate::node::compile_behavior`'s own `p:tgtEl`
+/// handling): this answers "what did we actually find instead", feeding
+/// the v1.9 node-mapping table's `p:tgtEl/inkTgt` etc. row — "unmodeled
+/// target kinds: raw + approx mark" — a real diagnostic distinct from
+/// [`crate::diag::Diagnostic::BrokenTarget`], which stays reserved for a
+/// present-but-unresolvable `spTgt@spid`.
+#[must_use]
+pub fn tgtel_child_kind(tree: &RawTree, tgtel_idx: usize) -> Option<String> {
+    raw::element_children(tree, tgtel_idx)
+        .first()
+        .map(|&c| String::from_utf8_lossy(raw::tag_local_name(tree, c)).into_owned())
 }
 
 #[cfg(test)]
