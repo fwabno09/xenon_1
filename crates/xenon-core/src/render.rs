@@ -1997,7 +1997,11 @@ fn resolve_slide_render_inputs(
         unpaintable,
         ole_objects,
         text_runs,
-        images,
+        // `mut`: a `dsp:sp`'s own `a:blipFill` (`diagram_paint_additions`
+        // below) extends this with its own synthetic-id entries, the
+        // same way `mut styles` above already does for the table grid
+        // lines' subpixel-positioning entries.
+        mut images,
         run_styles,
         paragraph_aligns,
         text_insets,
@@ -2124,13 +2128,18 @@ fn resolve_slide_render_inputs(
     // kind/glyph-run entries) -- see `diagram_paint_additions`'s own doc
     // comment for the exact v1 scope.
     let mut kinds = kinds;
-    let (dsp_shapes, dsp_fills, dsp_strokes, dsp_kinds, dsp_glyph_runs) =
+    let (dsp_shapes, dsp_fills, dsp_strokes, dsp_kinds, dsp_glyph_runs, dsp_images) =
         diagram_paint_additions(&diagrams, &scene);
     scene.shapes.extend(dsp_shapes);
     fills.extend(dsp_fills);
     strokes.extend(dsp_strokes);
     kinds.extend(dsp_kinds);
     glyph_runs.extend(dsp_glyph_runs);
+    // A `dsp:sp`'s own `a:blipFill` (`diagram_paint_additions`'s own doc
+    // comment) -- extended into the same `images` vector every other
+    // picture source (`p:pic`, an ordinary shape's own direct
+    // `a:blipFill`, an OLE preview) already populates above.
+    images.extend(dsp_images);
     Ok(SlideRenderInputs {
         scene,
         fills,
@@ -2515,6 +2524,31 @@ fn table_cell_paint_additions(
 /// Rect`] preset contributes a `kinds` entry through the same
 /// absent-means-Rect convention as [`slide_path_kinds`].
 ///
+/// **Picture fill**: a shape whose `dsp:spPr` authored `a:blipFill`
+/// instead of `a:solidFill` ([`ResolvedDiagramShape::fill_image_bytes`],
+/// already-resolved still-encoded bytes) contributes an `images` entry
+/// keyed by that same synthetic id — the *exact* mechanism an ordinary
+/// `p:sp`/`p:pic` blipFill already uses
+/// ([`crate::image::resolve_slide_images`]'s own entries, consumed by
+/// `xenon_raster::render::paint_scene`'s per-shape `images.iter().find`
+/// lookup, unmodified by this addition): no new raster primitive, no new
+/// decode path, just a new source of `(ObjectId, Vec<u8>, ImageCrop)`
+/// rows in the same slice that function already scans. `ImageCrop::NONE`
+/// plus the shape's own `fill_image_grayscale` bit — the identical
+/// narrow scope [`crate::image::resolve_shape_blip_fill_bytes`]'s own doc
+/// comment already discloses for a plain shape's direct `a:blipFill`
+/// (`a:stretch/a:fillRect` insets and `a:srcRect` crop are not read at
+/// this layer for either shape kind), not a new gap this slice
+/// introduces. A shape with `fill_image_bytes` also never has a `fills`
+/// entry (`a:solidFill`/`a:blipFill` are mutually exclusive per ECMA's
+/// `EG_FillProperties` choice group — [`crate::diagram::
+/// ResolvedDiagramShape::fill`]'s own doc comment), so there is no
+/// image-vs-fill precedence to adjudicate here; `paint_scene`'s own
+/// `image.is_some()` gate (unchanged) is what makes an image win over a
+/// fill on the rare shape kind where both a real `fills` and a real
+/// `images` entry ever do coexist for the same id (an ordinary
+/// `p:pic`/`p:sp`'s theme-style default fill, never a diagram shape).
+///
 /// **Text**: mostly identical to table cells — top-left inset
 /// ([`DEFAULT_INSET_L_EMU`]/[`TextInsets::default`]'s ECMA constants),
 /// one line per paragraph, never wrapped, shaped against
@@ -2538,12 +2572,14 @@ fn diagram_paint_additions(
     Vec<(ObjectId, Rgba8)>,
     Vec<(ObjectId, PathKind)>,
     Vec<(ObjectId, GlyphRunPaint)>,
+    Vec<(ObjectId, Vec<u8>, ImageCrop)>,
 ) {
     let mut shapes = Vec::new();
     let mut fills = Vec::new();
     let mut strokes = Vec::new();
     let mut kinds = Vec::new();
     let mut glyph_runs = Vec::new();
+    let mut images = Vec::new();
 
     for (frame_id, dsp_shapes) in diagrams {
         let Some(frame_shape) = scene.shapes.iter().find(|s| s.id == *frame_id) else {
@@ -2567,6 +2603,23 @@ fn diagram_paint_additions(
             });
             if let Some(fill) = dsp.fill {
                 fills.push((id, resolved_color_to_rgba8(fill)));
+            }
+            // `a:blipFill` (mutually exclusive with `dsp.fill` above --
+            // see this function's own doc comment): pushed into the same
+            // `(ObjectId, Vec<u8>, ImageCrop)` shape
+            // `crate::image::resolve_slide_images` already produces for
+            // an ordinary shape's own blipFill, so the caller can just
+            // `Vec::extend` it into `SlideRenderInputs::images` alongside
+            // every other source of that vector.
+            if let Some(bytes) = &dsp.fill_image_bytes {
+                images.push((
+                    id,
+                    bytes.clone(),
+                    ImageCrop {
+                        grayscale: dsp.fill_image_grayscale,
+                        ..ImageCrop::NONE
+                    },
+                ));
             }
             if let Some(line) = dsp.line {
                 strokes.push((id, resolved_color_to_rgba8(line)));
@@ -2616,7 +2669,7 @@ fn diagram_paint_additions(
         }
     }
 
-    (shapes, fills, strokes, kinds, glyph_runs)
+    (shapes, fills, strokes, kinds, glyph_runs, images)
 }
 
 /// [`ResolvedColor`] (this crate's own, alpha-bearing resolved-color

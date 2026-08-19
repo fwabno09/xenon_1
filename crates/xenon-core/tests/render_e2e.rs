@@ -707,12 +707,14 @@ fn diagram_paint_additions_for_test(
     Vec<(ObjectId, xenon_raster::backend::Rgba8)>,
     Vec<(ObjectId, xenon_raster::scene::PathKind)>,
     Vec<(ObjectId, GlyphRunPaint)>,
+    Vec<(ObjectId, Vec<u8>, xenon_raster::backend::ImageCrop)>,
 ) {
     let mut shapes = Vec::new();
     let mut fills = Vec::new();
     let mut strokes = Vec::new();
     let mut kinds = Vec::new();
     let mut glyph_runs = Vec::new();
+    let mut images = Vec::new();
 
     let to_rgba8 = |c: xenon_layout::color::ResolvedColor| xenon_raster::backend::Rgba8 {
         r: c.r,
@@ -743,6 +745,20 @@ fn diagram_paint_additions_for_test(
             });
             if let Some(fill) = dsp.fill {
                 fills.push((id, to_rgba8(fill)));
+            }
+            // Mirrors production's own `a:blipFill` -> `images` entry
+            // (`xenon_core::render::diagram_paint_additions`'s own doc
+            // comment) -- see this function's own doc comment for why a
+            // manual reconstruction needs to reproduce this too.
+            if let Some(bytes) = &dsp.fill_image_bytes {
+                images.push((
+                    id,
+                    bytes.clone(),
+                    xenon_raster::backend::ImageCrop {
+                        grayscale: dsp.fill_image_grayscale,
+                        ..xenon_raster::backend::ImageCrop::NONE
+                    },
+                ));
             }
             if let Some(line) = dsp.line {
                 strokes.push((id, to_rgba8(line)));
@@ -791,7 +807,7 @@ fn diagram_paint_additions_for_test(
         }
     }
 
-    (shapes, fills, strokes, kinds, glyph_runs)
+    (shapes, fills, strokes, kinds, glyph_runs, images)
 }
 
 // ---------------------------------------------------------------------
@@ -5366,12 +5382,20 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
         table_cell_paint_additions_for_test(&resolved.tables, &resolved.scene);
     resolved.scene.shapes.extend(table_shapes);
     strokes.extend(table_strokes);
-    let (dsp_shapes, dsp_fills, dsp_strokes, dsp_kinds, dsp_glyph_runs) =
+    let (dsp_shapes, dsp_fills, dsp_strokes, dsp_kinds, dsp_glyph_runs, dsp_images) =
         diagram_paint_additions_for_test(&resolved.diagrams, &resolved.scene);
     resolved.scene.shapes.extend(dsp_shapes);
     fills.extend(dsp_fills);
     strokes.extend(dsp_strokes);
     kinds.extend(dsp_kinds);
+    // A `dsp:sp`'s own `a:blipFill` -- extended into the same
+    // `resolved.images` field every other picture source already
+    // populates, mirroring production's own `images.extend(dsp_images)`
+    // in `resolve_slide_render_inputs` (see `diagram_paint_additions_
+    // for_test`'s own doc comment for why this mirror must stay faithful
+    // even for a fixture unrelated to blipFill: an empty `dsp_images`
+    // here is a no-op extend).
+    resolved.images.extend(dsp_images);
 
     // The exact same `(shape_id, paragraph_index)` grouping + per-group
     // wrap decision `xenon_core::render::build_glyph_runs` performs
@@ -5946,12 +5970,20 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
         table_cell_paint_additions_for_test(&resolved.tables, &resolved.scene);
     resolved.scene.shapes.extend(table_shapes);
     strokes.extend(table_strokes);
-    let (dsp_shapes, dsp_fills, dsp_strokes, dsp_kinds, dsp_glyph_runs) =
+    let (dsp_shapes, dsp_fills, dsp_strokes, dsp_kinds, dsp_glyph_runs, dsp_images) =
         diagram_paint_additions_for_test(&resolved.diagrams, &resolved.scene);
     resolved.scene.shapes.extend(dsp_shapes);
     fills.extend(dsp_fills);
     strokes.extend(dsp_strokes);
     kinds.extend(dsp_kinds);
+    // A `dsp:sp`'s own `a:blipFill` -- extended into the same
+    // `resolved.images` field every other picture source already
+    // populates, mirroring production's own `images.extend(dsp_images)`
+    // in `resolve_slide_render_inputs` (see `diagram_paint_additions_
+    // for_test`'s own doc comment for why this mirror must stay faithful
+    // even for a fixture unrelated to blipFill: an empty `dsp_images`
+    // here is a no-op extend).
+    resolved.images.extend(dsp_images);
 
     // Same manual `(shape_id, paragraph_index, run_index)` join as the bold
     // test's own `glyph_runs_with` (`text_run_to_glyph_run` is private to
@@ -6999,12 +7031,20 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
         table_cell_paint_additions_for_test(&resolved.tables, &resolved.scene);
     resolved.scene.shapes.extend(table_shapes);
     strokes.extend(table_strokes);
-    let (dsp_shapes, dsp_fills, dsp_strokes, dsp_kinds, dsp_glyph_runs) =
+    let (dsp_shapes, dsp_fills, dsp_strokes, dsp_kinds, dsp_glyph_runs, dsp_images) =
         diagram_paint_additions_for_test(&resolved.diagrams, &resolved.scene);
     resolved.scene.shapes.extend(dsp_shapes);
     fills.extend(dsp_fills);
     strokes.extend(dsp_strokes);
     kinds.extend(dsp_kinds);
+    // A `dsp:sp`'s own `a:blipFill` -- extended into the same
+    // `resolved.images` field every other picture source already
+    // populates, mirroring production's own `images.extend(dsp_images)`
+    // in `resolve_slide_render_inputs` (see `diagram_paint_additions_
+    // for_test`'s own doc comment for why this mirror must stay faithful
+    // even for a fixture unrelated to blipFill: an empty `dsp_images`
+    // here is a no-op extend).
+    resolved.images.extend(dsp_images);
 
     // Same `(shape_id, paragraph_index)` grouping + per-group wrap decision
     // as the bold/italic tests' own `glyph_runs_with` (see the bold test's
@@ -9573,5 +9613,147 @@ fn real_world_theme_shapes_reference_slide1_paints_a_cylinder_and_a_face_not_two
         }),
         "smiley: the stroke-only mouth must be painted near y=164 at \
          mid-width"
+    );
+}
+
+/// `Test_Examples/pptx/poi_smartart-simple.pptx` slide 1's SmartArt
+/// diagram (`ppt/diagrams/drawing1.xml`, the `dsp:drawing` pre-rendered
+/// fallback): confirmed by hand against the real fixture's raw XML that
+/// its fourth `dsp:sp` (an unlabeled ellipse, `modelId="{B0DF3F4E-...}"`)
+/// authors `a:blipFill` directly on `dsp:spPr` instead of `a:solidFill`
+/// (`r:embed="rId1"`, resolved through the DRAWING part's own
+/// `ppt/diagrams/_rels/drawing1.xml.rels` -- `rId1 -> ../media/
+/// image1.jpeg`, a real JPEG photo -- never the slide's rels, which
+/// carries no such id at all). Before this round, `crate::diagram::
+/// read_dsp_sp` only ever read a shape's *direct* `a:solidFill` child
+/// (see that function's own pre-existing doc comment); a `dsp:sp` whose
+/// direct fill was `a:blipFill` matched nothing and resolved no fill at
+/// all, painting fully transparent (the slide's own white background
+/// showing through) for this shape's entire device box -- measured
+/// directly against a real PowerPoint 16.0 COM-export PNG of this same
+/// fixture/slide: 34.808% of pixels differed by more than 20 on some
+/// channel before this fix, 29.901% after (the residual is `def`'s own
+/// separate, disclosed `a:gradFill` gap, out of this ticket's scope).
+///
+/// This test exercises the real, full production path
+/// (`render_slide_png_with_theme`, the exact function `xenon-cli`'s own
+/// `render` subcommand calls) end to end, not a hand-reconstructed
+/// mirror, and checks actual painted pixel *content* inside the shape's
+/// own resolved device box -- not merely "doesn't panic": real
+/// photographic detail (pixel-to-pixel variation), not blank white and
+/// not a fabricated flat solid-color guess either.
+#[test]
+fn real_world_poi_smartart_simple_slide1_diagram_ellipse_paints_its_blip_fill_photo_not_blank_or_a_solid_guess(
+) {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_smartart-simple.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = names
+        .iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("slide1 present");
+
+    let scene = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
+    assert_eq!(
+        scene.diagrams.len(),
+        1,
+        "sanity: exactly one SmartArt diagram frame on this slide -- \
+         otherwise this test would trivially pass for the wrong reason"
+    );
+    let (frame_id, dsp_shapes) = &scene.diagrams[0];
+    assert_eq!(
+        dsp_shapes.len(),
+        4,
+        "sanity: the drawing part's own dsp:spTree has four direct dsp:sp \
+         children (abc/def/ghi + the unlabeled blipFill ellipse)"
+    );
+    let blip_shape = dsp_shapes
+        .iter()
+        .find(|s| s.fill_image_bytes.is_some())
+        .expect(
+            "sanity: exactly one of the four dsp:sp shapes must resolve a \
+             real a:blipFill -- if this fails, the regression this test \
+             guards against has come back",
+        );
+    assert!(
+        !blip_shape
+            .fill_image_bytes
+            .as_ref()
+            .expect("checked Some above")
+            .is_empty(),
+        "the resolved bytes must be the real embedded JPEG, not an empty \
+         placeholder"
+    );
+    assert!(
+        blip_shape.fill.is_none(),
+        "a:blipFill and a:solidFill are mutually exclusive per ECMA's \
+         EG_FillProperties choice group -- this shape must not also carry \
+         a resolved solid fill"
+    );
+
+    let frame_shape = scene
+        .scene
+        .shapes
+        .iter()
+        .find(|s| s.id == *frame_id)
+        .expect("the diagram frame itself resolves geometry");
+    let (origin_x, origin_y, _, _) = frame_shape.device_aabb();
+    let shape_x0 = origin_x + blip_shape.off_emu.0;
+    let shape_y0 = origin_y + blip_shape.off_emu.1;
+    let shape_x1 = shape_x0 + blip_shape.ext_emu.0;
+    let shape_y1 = shape_y0 + blip_shape.ext_emu.1;
+
+    let png_bytes = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+
+    let x0 = xenon_layout::math::emu_to_px(shape_x0).max(0) as u32;
+    let x1 = xenon_layout::math::emu_to_px(shape_x1).max(0) as u32;
+    let y0 = xenon_layout::math::emu_to_px(shape_y0).max(0) as u32;
+    let y1 = xenon_layout::math::emu_to_px(shape_y1).max(0) as u32;
+    assert!(
+        x1 <= w && y1 <= h && x0 + 4 < x1 && y0 + 4 < y1,
+        "the shape's own device box ({x0},{y0})-({x1},{y1}) must lie \
+         inside the {w}x{h} canvas and be wide/tall enough to sample"
+    );
+
+    // A 3x3 grid spanning the inner half of the ellipse's own bounding
+    // square -- clear of the outer border/antialiasing ring and of the
+    // "abc"/"def" circles' own overlap slivers (both confirmed, by direct
+    // visual inspection of this fixture's real PowerPoint export, to only
+    // clip this shape's own outer edge, never its center).
+    let margin_x = (x1 - x0) / 4;
+    let margin_y = (y1 - y0) / 4;
+    let inner_w = (x1 - x0).saturating_sub(2 * margin_x);
+    let inner_h = (y1 - y0).saturating_sub(2 * margin_y);
+    let mut samples = Vec::new();
+    for gy in 0..3u32 {
+        for gx in 0..3u32 {
+            let x = x0 + margin_x + gx * inner_w / 2;
+            let y = y0 + margin_y + gy * inner_h / 2;
+            samples.push(px(x.min(w - 1), y.min(h - 1)));
+        }
+    }
+    assert!(
+        samples.iter().any(|p| *p != [255, 255, 255, 255]),
+        "not every sampled interior pixel is blank white -- the pre-fix \
+         regression (no images entry at all for a dsp:sp blipFill) \
+         painted 100% white here: {samples:?}"
+    );
+    let first = samples[0];
+    assert!(
+        samples.iter().any(|p| {
+            i32::from(p[0]).abs_diff(i32::from(first[0])) > 8
+                || i32::from(p[1]).abs_diff(i32::from(first[1])) > 8
+                || i32::from(p[2]).abs_diff(i32::from(first[2])) > 8
+        }),
+        "real photographic content varies pixel-to-pixel across this 3x3 \
+         grid spanning most of the shape's own box -- a fabricated flat \
+         solid-fill guess would not vary at all: {samples:?}"
     );
 }
