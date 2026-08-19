@@ -6,7 +6,7 @@
 //! ticket; this module exists so `examples/render_slide.rs` and this
 //! iteration's corpus tests have one real, tested call site to share.
 
-use xenon_layout::affine::Affine2Fx;
+use xenon_layout::affine::{normalize_rot_60k, shape_local_transform, Affine2Fx};
 use xenon_layout::fill::{
     greedy_fill_lines, justify_deltas, measure_segmentation, visual_line_token_runs,
 };
@@ -813,21 +813,32 @@ pub struct SlideSceneWithFills {
     /// ([`crate::diagram::resolve_slide_diagrams`] — the frame's
     /// `dgm:relIds@r:dm` data part's `dsp:dataModelExt@relId`, resolved
     /// against this slide's own rels, walked into per-shape
-    /// frame-relative geometry with scheme colors already resolved
-    /// through this slide's clrMap/scheme). Consumed by
+    /// frame-relative geometry with fill/gradient/line/shadow/rotation/
+    /// run-color already fully resolved through this slide's theme/
+    /// clrMap/scheme, via the identical [`crate::theme`] resolvers an
+    /// ordinary shape uses — see [`crate::diagram`]'s own module doc
+    /// comment, "Round 2: reuse, not reimplement"). Consumed by
     /// [`resolve_slide_render_inputs`] exactly the way [`Self::tables`]
     /// is: the frame id stays in the scene as the geometry anchor (the
     /// *third* carve-out from the `unpaintable` retain-filter), and
     /// `diagram_paint_additions` synthesizes brand-new per-`dsp:sp`
-    /// [`ResolvedShape`]s/fills/strokes/kinds/glyph runs keyed by
-    /// `frame_id.child_key(":dsp{i}")` — see that function's own doc
-    /// comment for the disclosed v1 scope (1:1 authored EMU, no
-    /// dsp-canvas rescale, plain top-left text). A diagram frame with no
-    /// resolvable dsp fallback contributes nothing here and keeps the
-    /// pre-existing "resolved geometry, never painted" behavior. Slide
-    /// tree only — the layout/master inherited-background tiers do not
-    /// resolve diagrams (none exists in any known real deck's decorative
-    /// background).
+    /// [`ResolvedShape`]s/fills/gradients/strokes/shadows/kinds/glyph
+    /// runs keyed by `frame_id.child_key(":dsp{i}")` — see that
+    /// function's own doc comment for the disclosed v1 scope (1:1
+    /// authored EMU, no dsp-canvas rescale, plain top-left text still not
+    /// re-centered even though `dsp:txXfrm`'s own *origin* is now
+    /// honored). A diagram frame with no resolvable dsp fallback
+    /// contributes nothing here and keeps the pre-existing "resolved
+    /// geometry, never painted" behavior — confirmed this round to be the
+    /// genuine state of `Test_Examples/pptx/lo_sd_table-list.pptx`/
+    /// `lo_sd_smartart-linear-rule-vert.pptx` (an authored-but-empty
+    /// `dsp:spTree`) and `lo_sd_smartart-org-chart2.pptx` (no
+    /// diagramDrawing relationship at all): real PowerPoint recomputes
+    /// the `layout1.xml` algorithm itself for these, which this engine
+    /// does not implement (see `crate::diagram`'s own module doc comment
+    /// and `docs/PROGRESS.md`). Slide tree only — the layout/master
+    /// inherited-background tiers do not resolve diagrams (none exists in
+    /// any known real deck's decorative background).
     pub diagrams: Vec<(ObjectId, Vec<ResolvedDiagramShape>)>,
 }
 
@@ -977,6 +988,7 @@ pub fn resolve_slide_scene_with_theme(
         &package,
         part_name,
         &xml_limits,
+        theme_raw,
         &clr_map,
         &scheme,
     );
@@ -1992,7 +2004,12 @@ fn resolve_slide_render_inputs(
         // `StrokeStyle` entries (subpixel positioning).
         mut styles,
         background,
-        gradients,
+        // `mut`: `diagram_paint_additions` below contributes each
+        // resolved `dsp:sp` gradient fill, already densified to
+        // `LinearGradient` at that function's own construction (the
+        // identical "convert once, early" posture every other gradient
+        // source in this struct already follows).
+        mut gradients,
         path_gradients,
         unpaintable,
         ole_objects,
@@ -2077,7 +2094,12 @@ fn resolve_slide_render_inputs(
         .into_iter()
         .map(|(id, c)| (id, resolved_color_to_rgba8(c)))
         .collect();
-    let shadows: Vec<(ObjectId, ShadowPaint)> = shadows
+    // `mut`: `diagram_paint_additions` below contributes each resolved
+    // `dsp:sp` outer shadow, already converted to `ShadowPaint` at that
+    // function's own construction (the identical "convert once, early"
+    // posture `fills`/`strokes` above already follow for their own
+    // `dsp_fills`/`dsp_strokes` extension).
+    let mut shadows: Vec<(ObjectId, ShadowPaint)> = shadows
         .into_iter()
         .map(|(id, sh)| {
             (
@@ -2124,13 +2146,15 @@ fn resolve_slide_render_inputs(
     // kind/glyph-run entries) -- see `diagram_paint_additions`'s own doc
     // comment for the exact v1 scope.
     let mut kinds = kinds;
-    let (dsp_shapes, dsp_fills, dsp_strokes, dsp_kinds, dsp_glyph_runs) =
+    let (dsp_shapes, dsp_fills, dsp_strokes, dsp_kinds, dsp_glyph_runs, dsp_gradients, dsp_shadows) =
         diagram_paint_additions(&diagrams, &scene);
     scene.shapes.extend(dsp_shapes);
     fills.extend(dsp_fills);
     strokes.extend(dsp_strokes);
     kinds.extend(dsp_kinds);
     glyph_runs.extend(dsp_glyph_runs);
+    gradients.extend(dsp_gradients);
+    shadows.extend(dsp_shadows);
     Ok(SlideRenderInputs {
         scene,
         fills,
@@ -2502,48 +2526,65 @@ fn table_cell_paint_additions(
 /// post-generation frame resize (dsp canvas != frame ext) and no
 /// ancestor-group scale composition; `crate::diagram`'s own module doc
 /// comment carries both disclosed limits (the driving fixture is
-/// identity on both counts). Synthetic ids are
-/// `frame_id.child_key(":dsp{i}")` (document order), the same SPEC-01
-/// §5.1 parent-relative scheme table cells' `:tr{r}:tc{c}` uses.
+/// identity on both counts). `rot_60kdeg` is now the shape's own
+/// resolved `dsp.rot_60kdeg` (previously hardcoded `0`). Synthetic ids
+/// are `frame_id.child_key(":dsp{i}")` (document order), the same
+/// SPEC-01 §5.1 parent-relative scheme table cells' `:tr{r}:tc{c}` uses.
 ///
-/// **Paint**: fill and stroke are the shape's own already-resolved
-/// scheme colors ([`crate::diagram::ResolvedDiagramShape`] — absent =
+/// **Paint**: fill/gradient/stroke/shadow are the shape's own already-
+/// resolved values ([`crate::diagram::ResolvedDiagramShape`] — absent =
 /// no entry = nothing painted, never a fabricated default), converted
-/// through the same [`resolved_color_to_rgba8`] as every other color;
-/// no `widths`/`styles` entry (the raster default hairline applies —
-/// the authored `a:ln@w` is not read in this slice); a non-[`PathKind::
-/// Rect`] preset contributes a `kinds` entry through the same
-/// absent-means-Rect convention as [`slide_path_kinds`].
+/// through the same [`resolved_color_to_rgba8`]/[`densify_resolved_
+/// gradients`]/[`resolved_shadow_to_paint`] every other shape's own
+/// paint parameters already go through; no `widths`/`styles` entry (the
+/// raster default hairline applies — the authored `a:ln@w` is not read
+/// in this slice); a non-[`PathKind::Rect`] preset contributes a
+/// `kinds` entry through the same absent-means-Rect convention as
+/// [`slide_path_kinds`].
 ///
 /// **Text**: mostly identical to table cells — top-left inset
 /// ([`DEFAULT_INSET_L_EMU`]/[`TextInsets::default`]'s ECMA constants),
-/// one line per paragraph, never wrapped, shaped against
+/// further offset by the delta between `dsp:txXfrm`'s own off (when
+/// authored) and the shape's own `a:xfrm` off — a rotated shape's text
+/// box commonly sits at a different frame-relative origin than its own
+/// geometry — one line per paragraph, never wrapped, shaped against
 /// [`CARLITO_REGULAR`]; the authored `anchor="ctr"`/`algn="ctr"`
-/// centering is still a disclosed first-slice gap (`crate::diagram`'s
-/// module doc comment). Character color is `dsp.text_color`
-/// ([`crate::diagram::ResolvedDiagramShape::text_color`], the shape's
-/// own `dsp:style/a:fontRef` scheme color) when resolved, else plain
-/// black — the same "resolved-or-honest-default" posture every other
-/// color in this function already has, not the flat black the v1 slice
-/// originally shipped.
+/// centering is still a disclosed gap (`crate::diagram`'s module doc
+/// comment). Character color is a per-run tier-1/tier-2/tier-3 chain:
+/// `run.color` (the run's own direct `a:rPr/a:solidFill`) first, else
+/// `dsp.text_color` ([`crate::diagram::ResolvedDiagramShape::
+/// text_color`], the shape's own `dsp:style/a:fontRef` color), else
+/// plain black — the same "resolved-or-honest-default" posture every
+/// other color in this function already has.
 ///
 /// A diagram whose frame never resolved a `p:xfrm` (absent from
 /// `scene`) contributes nothing — same skip as tables'.
-fn diagram_paint_additions(
-    diagrams: &[(ObjectId, Vec<ResolvedDiagramShape>)],
-    scene: &ResolvedScene,
-) -> (
+/// [`diagram_paint_additions`]'s own return bundle: synthetic shapes plus
+/// every one of their parallel paint tables (fills, strokes, kinds,
+/// glyph runs, gradients, shadows) — named only to keep
+/// `clippy::type_complexity` quiet, the same convention
+/// [`ResolvedRunFont`] already establishes for this file.
+type DiagramPaintAdditions = (
     Vec<ResolvedShape>,
     Vec<(ObjectId, Rgba8)>,
     Vec<(ObjectId, Rgba8)>,
     Vec<(ObjectId, PathKind)>,
     Vec<(ObjectId, GlyphRunPaint)>,
-) {
+    Vec<(ObjectId, LinearGradient)>,
+    Vec<(ObjectId, ShadowPaint)>,
+);
+
+fn diagram_paint_additions(
+    diagrams: &[(ObjectId, Vec<ResolvedDiagramShape>)],
+    scene: &ResolvedScene,
+) -> DiagramPaintAdditions {
     let mut shapes = Vec::new();
     let mut fills = Vec::new();
     let mut strokes = Vec::new();
     let mut kinds = Vec::new();
     let mut glyph_runs = Vec::new();
+    let mut raw_gradients: Vec<(ObjectId, ResolvedGradient)> = Vec::new();
+    let mut shadows: Vec<(ObjectId, ShadowPaint)> = Vec::new();
 
     for (frame_id, dsp_shapes) in diagrams {
         let Some(frame_shape) = scene.shapes.iter().find(|s| s.id == *frame_id) else {
@@ -2553,31 +2594,67 @@ fn diagram_paint_additions(
 
         for (i, dsp) in dsp_shapes.iter().enumerate() {
             let id = frame_id.child_key(&format!(":dsp{i}"));
+            let local_off = (
+                origin_x.saturating_add(dsp.off_emu.0),
+                origin_y.saturating_add(dsp.off_emu.1),
+            );
+            // A dsp shape has no ancestor group chain of its own (its
+            // frame-relative off is already flattened into `local_off`
+            // above, the same "authored EMU, never reconciled" posture
+            // this module's own doc comment already states) -- so its
+            // `transform` is built directly from its own off/ext/rot the
+            // identical way `xenon_layout::scene::resolve_leaf_xfrm`
+            // builds a *top-level* (no incoming transform) shape's own:
+            // `shape_local_transform` rotates/flips around the shape's
+            // own center, leaving it fixed, exactly what `device_corners`
+            // needs to turn `local_off`/`local_ext` into the true rotated
+            // quad. At `rot_60kdeg == 0` this is bit-for-bit
+            // `Affine2Fx::IDENTITY` (a=1,b=0,c=0,d=1,e=0,f=0), so every
+            // unrotated dsp shape (the pre-existing common case) renders
+            // byte-identical to before this field started being threaded
+            // through.
+            let transform = shape_local_transform(
+                local_off.0,
+                local_off.1,
+                dsp.ext_emu.0,
+                dsp.ext_emu.1,
+                dsp.rot_60kdeg,
+                false,
+                false,
+            );
             shapes.push(ResolvedShape {
                 id,
-                transform: Affine2Fx::IDENTITY,
-                local_off: (
-                    origin_x.saturating_add(dsp.off_emu.0),
-                    origin_y.saturating_add(dsp.off_emu.1),
-                ),
+                transform,
+                local_off,
                 local_ext: dsp.ext_emu,
-                rot_60kdeg: 0,
+                rot_60kdeg: normalize_rot_60k(dsp.rot_60kdeg),
                 flip_h: false,
                 flip_v: false,
             });
             if let Some(fill) = dsp.fill {
                 fills.push((id, resolved_color_to_rgba8(fill)));
             }
+            if let Some(grad) = dsp.gradient.clone() {
+                raw_gradients.push((id, grad));
+            }
             if let Some(line) = dsp.line {
                 strokes.push((id, resolved_color_to_rgba8(line)));
+            }
+            if let Some(shadow) = dsp.shadow {
+                shadows.push((id, resolved_shadow_to_paint(shadow)));
             }
             if dsp.kind != PathKind::Rect {
                 kinds.push((id, dsp.kind));
             }
 
-            let text_color = dsp
-                .text_color
-                .map_or(Rgba8::BLACK, resolved_color_to_rgba8);
+            // dsp:txXfrm's own off, minus the shape's own a:xfrm off --
+            // (0, 0) when no dsp:txXfrm was authored (the common case),
+            // so the inset below degrades to exactly the pre-existing
+            // top-left-inset behavior.
+            let tx_delta_emu = dsp
+                .tx_off_emu
+                .map_or((0, 0), |(tx, ty)| (tx - dsp.off_emu.0, ty - dsp.off_emu.1));
+
             for (para_idx, paragraph) in dsp.paragraphs.iter().enumerate() {
                 let line_index = u32::try_from(para_idx).unwrap_or(u32::MAX);
                 for run in paragraph {
@@ -2588,23 +2665,34 @@ fn diagram_paint_additions(
                         TextInsets::default(),
                         sz_centipt,
                         Some(CARLITO_REGULAR),
-                    );
+                    )
+                    .saturating_add(tx_delta_emu.1);
+                    // Tier 1 (run's own direct color) -> tier 2 (shape's
+                    // dsp:style/a:fontRef) -> tier 3 (plain black) -- see
+                    // this function's own doc comment.
+                    let color = run
+                        .color
+                        .or(dsp.text_color)
+                        .map_or(Rgba8::BLACK, resolved_color_to_rgba8);
                     glyph_runs.push((
                         id,
                         GlyphRunPaint {
                             line_index,
                             sz_centipt,
-                            color: text_color,
+                            color,
                             bold: false,
                             italic: false,
                             font_bytes: None,
                             underline: xenon_raster::backend::TextDecoration::None,
                             strike: xenon_raster::backend::TextDecoration::None,
                             baseline_shift_pct1000: 0,
-                            line_start_offset_emu: DEFAULT_INSET_L_EMU,
+                            line_start_offset_emu: DEFAULT_INSET_L_EMU
+                                .saturating_add(tx_delta_emu.0),
                             line_top_offset_emu,
                             glyphs,
-                            // Synthetic SmartArt dsp text -- same "no
+                            // Synthetic SmartArt dsp text -- runs carry a
+                            // fill color but never their own effectLst in
+                            // any driving fixture seen so far, same "no
                             // a:rPr to author a shadow with" posture as
                             // table_cell_paint_additions's own identical
                             // construction just above.
@@ -2616,7 +2704,10 @@ fn diagram_paint_additions(
         }
     }
 
-    (shapes, fills, strokes, kinds, glyph_runs)
+    let gradients = densify_resolved_gradients(raw_gradients);
+    (
+        shapes, fills, strokes, kinds, glyph_runs, gradients, shadows,
+    )
 }
 
 /// [`ResolvedColor`] (this crate's own, alpha-bearing resolved-color
