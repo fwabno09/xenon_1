@@ -13,15 +13,15 @@
 
 use xenon_model::edit::{
     add_shape_and_reserialize, add_title_and_reserialize, delete_paragraph_and_reserialize,
-    delete_run_and_reserialize, delete_shape_and_reserialize, insert_paragraph_and_reserialize,
-    insert_run_and_reserialize, reorder_shape_z_order_and_reserialize,
-    set_paragraph_alignment_and_reserialize, set_paragraph_bullet_and_reserialize,
-    set_run_color_and_reserialize, set_run_style_and_reserialize, set_run_text_and_reserialize,
-    set_shape_fill_and_reserialize, set_shape_line_and_reserialize,
-    set_shape_shadow_and_reserialize, set_shape_transform_and_reserialize,
-    set_slide_background_and_reserialize, NewShapeKind, NewShapeSpec, ParagraphBulletEdit,
-    RunStyleEdit, ShapeFillEdit, ShapeLineEdit, ShapeShadowEdit, ShapeTransformEdit,
-    SlideBackgroundEdit, ZOrderMove,
+    delete_run_and_reserialize, delete_shape_and_reserialize, group_shapes_and_reserialize,
+    insert_paragraph_and_reserialize, insert_run_and_reserialize,
+    reorder_shape_z_order_and_reserialize, set_paragraph_alignment_and_reserialize,
+    set_paragraph_bullet_and_reserialize, set_run_color_and_reserialize,
+    set_run_style_and_reserialize, set_run_text_and_reserialize, set_shape_fill_and_reserialize,
+    set_shape_line_and_reserialize, set_shape_shadow_and_reserialize,
+    set_shape_transform_and_reserialize, set_slide_background_and_reserialize, NewShapeKind,
+    NewShapeSpec, ParagraphBulletEdit, RunStyleEdit, ShapeFillEdit, ShapeLineEdit,
+    ShapeShadowEdit, ShapeTransformEdit, SlideBackgroundEdit, ZOrderMove,
 };
 use xenon_model::loss::{detect_losses, DeltaKind, EditOpKind, EditTarget, LossDetectError};
 use xenon_model::object_id::ObjectId;
@@ -2838,6 +2838,118 @@ fn shapes_reordered_with_corrupted_content_still_reports_loss() {
         !summary.unexplained.is_empty(),
         "a hand-corrupted byte inside a reordered sibling's own content must \
          NOT be silently forgiven by the multiset check: {:?}",
+        summary.unexplained
+    );
+}
+
+// ----------------------------------------------------- EditOpKind::ShapesGrouped
+//
+// crate::edit::group_shapes_and_reserialize -- see that variant's own doc
+// comment in `src/loss.rs` for the full two-level, "unwrap the new group"
+// byte-span multiset argument these two tests exercise against real,
+// executed calls. Reuses `zorder_fixture_pkg`'s own three distinct-text
+// top-level shapes (`101`/`102`/`103`) for the same reason
+// `shapes_reordered_is_explained_with_no_false_loss` does: distinct marker
+// text makes "which exact shape landed where" unambiguous to verify.
+
+/// **Positive path.** A REAL `group_shapes_and_reserialize` call grouping
+/// `First` (101) and `Third` (103), leaving `Second` (102) an untouched
+/// top-level bystander, must be reported fully clean -- no false loss -- by
+/// [`EditOpKind::ShapesGrouped`] alone. Without the two-level multiset
+/// bypass, `align_children`'s own tag-only `ChildSig` would instead pair
+/// the fresh `p:grpSp` insertion and the two `p:sp` removals against
+/// whatever `p:spTree`'s own naive LCS backtrack happens to land on,
+/// manufacturing spurious deltas no existing contract would explain --
+/// this test's own clean `unexplained` is the proof that never happens.
+#[test]
+fn shapes_grouped_is_explained_with_no_false_loss() {
+    let original = zorder_fixture_pkg();
+    let (edited, group_id) =
+        group_shapes_and_reserialize(&original, SLIDE_PART, &[shape_id(101), shape_id(103)])
+            .expect("edit must succeed");
+
+    let summary = detect_losses(
+        &original,
+        &edited,
+        SLIDE_PART,
+        Some(EditTarget::Part),
+        &[EditOpKind::ShapesGrouped {
+            shape_ids: vec![shape_id(101), shape_id(103)],
+            group_id,
+        }],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(summary.unexplained.is_empty(), "{:?}", summary.unexplained);
+}
+
+/// **Negative path -- proves the two-level multiset check does not
+/// over-forgive.** The SAME real group as the positive test above, but with
+/// ONE byte then hand-corrupted inside `Third`'s own relocated content
+/// afterward -- simulating an undetected concurrent edit landing on one of
+/// the grouped shapes, now living inside the fresh `p:grpSp`. The
+/// corruption is applied to the part's OWN decompressed bytes
+/// (`read_member_bytes`, so it survives regardless of `touched_part`'s
+/// compression method) and re-packaged with the test's own `build_zip`
+/// (Stored, so no compression round-trip can mask a single-byte change).
+/// Because the corrupted child's own outer byte span no longer matches ANY
+/// span on the before-side,
+/// `container_children_multiset_equal_with_group_unwrapped` must fail,
+/// `detect_losses` must NOT suppress `p:spTree`'s own children, and the
+/// corruption must surface as a real, unexplained loss.
+#[test]
+fn shapes_grouped_with_corrupted_content_still_reports_loss() {
+    let original = zorder_fixture_pkg();
+    let (edited, group_id) =
+        group_shapes_and_reserialize(&original, SLIDE_PART, &[shape_id(101), shape_id(103)])
+            .expect("edit must succeed");
+
+    let opc_limits = OpcLimits::default();
+    let inv = read_inventory(&edited, &opc_limits).expect("edited bytes must parse as OPC");
+    let entry = inv
+        .members
+        .iter()
+        .find(|m| m.part_name().as_deref() == Some(SLIDE_PART))
+        .expect("slide part must be present in the edited package");
+    let slide_bytes = read_member_bytes(&edited, entry, &opc_limits)
+        .expect("slide member must read")
+        .bytes;
+
+    let marker = b"Third";
+    let marker_off = slide_bytes
+        .windows(marker.len())
+        .position(|w| w == marker)
+        .expect("the grouped slide must still carry Third's own marker text");
+    let mut corrupted_slide = slide_bytes.clone();
+    corrupted_slide[marker_off] = b'X'; // "Third" -> "Xhird": one byte, same length
+    assert_ne!(
+        corrupted_slide, slide_bytes,
+        "the corruption must actually change something"
+    );
+
+    let corrupted = build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", &corrupted_slide),
+    ]);
+
+    let summary = detect_losses(
+        &original,
+        &corrupted,
+        SLIDE_PART,
+        Some(EditTarget::Part),
+        &[EditOpKind::ShapesGrouped {
+            shape_ids: vec![shape_id(101), shape_id(103)],
+            group_id,
+        }],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(
+        !summary.unexplained.is_empty(),
+        "a hand-corrupted byte inside a grouped shape's own relocated content \
+         must NOT be silently forgiven by the multiset check: {:?}",
         summary.unexplained
     );
 }
