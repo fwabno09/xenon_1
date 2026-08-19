@@ -77,12 +77,54 @@ pub struct CommonTimeNode {
     pub fill: Option<String>,
     /// `p:cTn@nodeType`, raw (unmapped in this slice).
     pub node_type: Option<String>,
-    /// The **first** `p:stCondLst/p:cond` child, normalized
-    /// (multi-condition OR-lists are not specially modeled in this slice
-    /// — every real fixture this run found authors exactly one `p:cond`
-    /// per list; a documented simplification, not a claim that OOXML
-    /// never authors more).
-    pub start_trigger: Option<Trigger>,
+    /// Every `p:stCondLst/p:cond` child, normalized, in document order.
+    /// OOXML's own `stCondLst` is an OR-list: the node's start fires the
+    /// first time *any* listed condition is satisfied — real fixtures do
+    /// author more than one (e.g. `Test_Examples/pptx/lo_sd_narration.pptx`'s
+    /// own `<p:cond delay="indefinite"/><p:cond evt="onBegin" delay="0">
+    /// <p:tn val="2"/></p:cond>` pair: "on click, OR when node 2 begins").
+    /// Empty when `p:stCondLst` is absent (or present with no `p:cond`
+    /// children at all) — the pre-existing "no `start_trigger` authored"
+    /// case, unchanged.
+    pub start_triggers: Vec<Trigger>,
+}
+
+impl CommonTimeNode {
+    /// Pick the one condition, among [`Self::start_triggers`]'s own
+    /// OR-list, that actually governs this node's own start — real
+    /// ECMA-376 semantics: the node starts the first time *any* listed
+    /// condition is satisfied, so a condition this compiler can *prove*
+    /// can never itself be satisfied does not get to shadow a later
+    /// condition that can (this crate's own closed "read only the first
+    /// `p:cond`" gap).
+    ///
+    /// The one shape this crate can prove dead outright is
+    /// [`Trigger::ClickTarget`] with `target: None` — AC-REQ-2's own
+    /// "target resolved or diagnosed" contract already establishes that an
+    /// unresolvable `p:spTgt@spid` never refers to a real shape on the
+    /// slide (a [`Diagnostic::BrokenTarget`] was pushed at parse time), so
+    /// a click gated on it can never fire: there is nothing to click.
+    /// Every other trigger kind (including [`Trigger::Unrecognized`],
+    /// whose real-world firing behavior this slice simply does not
+    /// understand) is left alone — skipping it would be *guessing* it
+    /// never fires, not proving it, and this crate's own standing posture
+    /// (see this crate's own top-level doc comment) is to disclose what it
+    /// doesn't know rather than paper over it with an invented judgment
+    /// call.
+    ///
+    /// Returns the first non-provably-dead trigger in document order, or
+    /// (when every listed condition is provably dead, or the list holds
+    /// exactly one entry, or is empty) the same "just look at what's
+    /// there" behavior this crate already had before OR-lists were
+    /// modeled at all — `None` for an empty list, the sole entry
+    /// otherwise.
+    #[must_use]
+    pub fn effective_start_trigger(&self) -> Option<&Trigger> {
+        self.start_triggers
+            .iter()
+            .find(|t| !matches!(t, Trigger::ClickTarget { target: None }))
+            .or_else(|| self.start_triggers.first())
+    }
 }
 
 /// One `p:par`/`p:seq` (or `p:excl`, folded in) container.
@@ -94,11 +136,11 @@ pub struct TimingContainer {
     /// pushed per instance, at the point this container was built).
     pub excl_as_par: bool,
     pub ctn: CommonTimeNode,
-    /// `Seq` only: `p:prevCondLst`'s own first `p:cond`, then
-    /// `p:nextCondLst`'s own first `p:cond`, in that order (empty for
-    /// `Par`, and for a `Seq` that authors neither list; each list
-    /// present contributes at most one entry — same "first `p:cond`
-    /// only" simplification as [`CommonTimeNode::start_trigger`]).
+    /// `Seq` only: every `p:prevCondLst/p:cond`, in document order, then
+    /// every `p:nextCondLst/p:cond`, in document order (empty for `Par`,
+    /// and for a `Seq` that authors neither list) — same per-list OR-list
+    /// semantics as [`CommonTimeNode::start_triggers`], grouped
+    /// prev-then-next rather than merged.
     pub nav_triggers: Vec<Trigger>,
     /// `p:childTnLst`'s own children, in document order.
     pub children: Vec<TimingNode>,
@@ -474,7 +516,7 @@ fn compile_container(
 
     let mut nav_triggers = Vec::new();
     if matches!(kind, ContainerKind::Seq) {
-        if let Some(t) = nav_trigger(
+        nav_triggers.extend(nav_conds(
             tree,
             idx,
             b"prevCondLst",
@@ -482,10 +524,8 @@ fn compile_container(
             shapes,
             parent_duration_ms,
             diags,
-        ) {
-            nav_triggers.push(t);
-        }
-        if let Some(t) = nav_trigger(
+        ));
+        nav_triggers.extend(nav_conds(
             tree,
             idx,
             b"nextCondLst",
@@ -493,9 +533,7 @@ fn compile_container(
             shapes,
             parent_duration_ms,
             diags,
-        ) {
-            nav_triggers.push(t);
-        }
+        ));
     }
 
     TimingContainer {
@@ -514,7 +552,10 @@ fn compile_container(
 /// element itself, a sibling of that seq's own `p:cTn`, not nested inside
 /// it, so its own `delay="N%"` shares the seq's parent, not the seq's own
 /// resolved value (see [`parse_cond`]'s own doc comment).
-fn nav_trigger(
+/// Every `p:cond` child of the named list element (`p:prevCondLst`/
+/// `p:nextCondLst`) directly under `seq_idx`'s own `p:seq`, in document
+/// order — empty when the list itself is absent, or present but childless.
+fn nav_conds(
     tree: &RawTree,
     seq_idx: usize,
     list_local: &[u8],
@@ -522,17 +563,14 @@ fn nav_trigger(
     shapes: &ShapeTree,
     parent_duration_ms: Option<u32>,
     diags: &mut Vec<Diagnostic>,
-) -> Option<Trigger> {
-    let list = raw::find_child(tree, seq_idx, list_local)?;
-    let cond = raw::find_child(tree, list, b"cond")?;
-    Some(parse_cond(
-        tree,
-        cond,
-        part_name,
-        shapes,
-        parent_duration_ms,
-        diags,
-    ))
+) -> Vec<Trigger> {
+    let Some(list) = raw::find_child(tree, seq_idx, list_local) else {
+        return Vec::new();
+    };
+    raw::find_children(tree, list, b"cond")
+        .into_iter()
+        .map(|cond| parse_cond(tree, cond, part_name, shapes, parent_duration_ms, diags))
+        .collect()
 }
 
 fn compile_behavior(
@@ -622,9 +660,14 @@ fn compile_common_time_node(
     let repeat = resolve_repeat(dur_ms.as_ref(), repeat);
     let fill = raw::attr(tree, ctn_idx, b"fill");
     let node_type = raw::attr(tree, ctn_idx, b"nodeType");
-    let start_trigger = raw::find_child(tree, ctn_idx, b"stCondLst")
-        .and_then(|list| raw::find_child(tree, list, b"cond"))
-        .map(|cond| parse_cond(tree, cond, part_name, shapes, parent_duration_ms, diags));
+    let start_triggers = raw::find_child(tree, ctn_idx, b"stCondLst")
+        .map(|list| {
+            raw::find_children(tree, list, b"cond")
+                .into_iter()
+                .map(|cond| parse_cond(tree, cond, part_name, shapes, parent_duration_ms, diags))
+                .collect()
+        })
+        .unwrap_or_default();
 
     CommonTimeNode {
         id,
@@ -632,7 +675,7 @@ fn compile_common_time_node(
         repeat,
         fill,
         node_type,
-        start_trigger,
+        start_triggers,
     }
 }
 
@@ -1012,6 +1055,194 @@ mod tests {
         );
     }
 
+    // -- Multi-condition OR-lists (this round's own closed gap): every
+    // `p:cond` in a `p:stCondLst`/`p:prevCondLst`/`p:nextCondLst`, not
+    // just the first -----------------------------------------------------
+
+    /// Multi-condition OR-list, `p:stCondLst`: the real shape
+    /// `Test_Examples/pptx/lo_sd_narration.pptx` authors (and several
+    /// `poi_*.pptx` fixtures repeat verbatim) — `<p:cond
+    /// delay="indefinite"/>` **then** `<p:cond evt="onBegin"><p:tn
+    /// val="2"/></p:cond>` on the same `p:stCondLst`: "start on click, OR
+    /// when node 2 begins". Both conditions must be kept, in document
+    /// order — not just the first (this module's own prior simplification)
+    /// and not e.g. the second silently overwriting the first.
+    #[test]
+    fn multi_condition_st_cond_lst_keeps_every_cond_in_document_order() {
+        let timing = "<p:timing><p:tnLst><p:par><p:cTn id=\"1\">\
+             <p:stCondLst><p:cond delay=\"indefinite\"/>\
+             <p:cond evt=\"onBegin\" delay=\"0\"><p:tn val=\"2\"/></p:cond></p:stCondLst>\
+             </p:cTn></p:par></p:tnLst></p:timing>";
+        let xml = slide_xml("", timing);
+        let lifted = lift(&xml);
+        let mut diags = Vec::new();
+        let root = compile_timing(
+            &lifted.root_unknown,
+            PART_NAME,
+            &lifted.tree,
+            &XmlLimits::default(),
+            &mut diags,
+        )
+        .expect("compiles");
+        let TimingNode::Container(par) = root else {
+            panic!("expected Container(Par)");
+        };
+        assert_eq!(
+            par.ctn.start_triggers,
+            vec![Trigger::Click, Trigger::NodeBegin { ctn_id: 2 }],
+            "both OR-list conditions kept, in document order"
+        );
+        assert!(diags.is_empty(), "clean input: {diags:?}");
+    }
+
+    /// The reverse authoring order round-trips too — a swap check proving
+    /// this isn't coincidentally passing because of some fixed internal
+    /// ordering rather than actual document order.
+    #[test]
+    fn multi_condition_st_cond_lst_preserves_order_when_conds_are_swapped() {
+        let timing = "<p:timing><p:tnLst><p:par><p:cTn id=\"1\">\
+             <p:stCondLst><p:cond evt=\"onBegin\" delay=\"0\"><p:tn val=\"2\"/></p:cond>\
+             <p:cond delay=\"indefinite\"/></p:stCondLst>\
+             </p:cTn></p:par></p:tnLst></p:timing>";
+        let xml = slide_xml("", timing);
+        let lifted = lift(&xml);
+        let mut diags = Vec::new();
+        let root = compile_timing(
+            &lifted.root_unknown,
+            PART_NAME,
+            &lifted.tree,
+            &XmlLimits::default(),
+            &mut diags,
+        )
+        .expect("compiles");
+        let TimingNode::Container(par) = root else {
+            panic!("expected Container(Par)");
+        };
+        assert_eq!(
+            par.ctn.start_triggers,
+            vec![Trigger::NodeBegin { ctn_id: 2 }, Trigger::Click],
+            "swapped authoring order flips the compiled order too"
+        );
+    }
+
+    #[test]
+    fn absent_st_cond_lst_yields_an_empty_start_triggers_vec() {
+        let timing = "<p:timing><p:tnLst><p:par><p:cTn id=\"1\" dur=\"500\"/></p:par></p:tnLst>\
+                       </p:timing>";
+        let xml = slide_xml("", timing);
+        let lifted = lift(&xml);
+        let mut diags = Vec::new();
+        let root = compile_timing(
+            &lifted.root_unknown,
+            PART_NAME,
+            &lifted.tree,
+            &XmlLimits::default(),
+            &mut diags,
+        )
+        .expect("compiles");
+        let TimingNode::Container(par) = root else {
+            panic!("expected Container(Par)");
+        };
+        assert_eq!(par.ctn.start_triggers, Vec::new());
+    }
+
+    /// `p:prevCondLst`/`p:nextCondLst` are OR-lists too — two conds each,
+    /// all four kept, prev-list's own document order first, then
+    /// next-list's own document order (not merged/interleaved/sorted).
+    #[test]
+    fn seq_nav_cond_lists_each_keep_every_cond_in_document_order() {
+        let timing = "<p:timing><p:tnLst><p:seq>\
+             <p:cTn id=\"1\" dur=\"indefinite\"/>\
+             <p:prevCondLst>\
+               <p:cond evt=\"onPrev\" delay=\"0\"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond>\
+               <p:cond delay=\"0\"/>\
+             </p:prevCondLst>\
+             <p:nextCondLst>\
+               <p:cond evt=\"onNext\" delay=\"0\"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond>\
+               <p:cond delay=\"indefinite\"/>\
+             </p:nextCondLst>\
+             </p:seq></p:tnLst></p:timing>";
+        let xml = slide_xml("", timing);
+        let lifted = lift(&xml);
+        let mut diags = Vec::new();
+        let root = compile_timing(
+            &lifted.root_unknown,
+            PART_NAME,
+            &lifted.tree,
+            &XmlLimits::default(),
+            &mut diags,
+        )
+        .expect("compiles");
+        let TimingNode::Container(seq) = root else {
+            panic!("expected Container(Seq)");
+        };
+        assert_eq!(
+            seq.nav_triggers,
+            vec![
+                Trigger::NavPrev,
+                Trigger::Auto { delay_ms: 0 },
+                Trigger::NavNext,
+                Trigger::Click,
+            ],
+            "both prevCondLst conds (in order), then both nextCondLst conds (in order)"
+        );
+    }
+
+    /// The real, satisfiability-sensitive case: a `p:stCondLst` whose
+    /// *first* `p:cond` is an `onClick` gated on a `p:spTgt@spid` that does
+    /// **not** resolve to any real shape on this slide (AC-REQ-2's own
+    /// proven "broken reference" case — a `Diagnostic::BrokenTarget` is
+    /// pushed, and [`Trigger::ClickTarget`]'s own `target` comes back
+    /// `None`), with a *second* `p:cond` that resolves to a real,
+    /// clickable shape. Under the old "first `p:cond` only" simplification
+    /// this whole node's compiled `start_trigger` would have been the
+    /// broken one, with the second condition's own real, working target
+    /// silently dropped. This round's own fix keeps both, in order — the
+    /// downstream consumer that decides which one actually governs (see
+    /// `crate::flatten::own_delay_ms`'s own "effective trigger" doc
+    /// comment) is exercised end-to-end in `flatten.rs`'s own test of the
+    /// identical shape.
+    #[test]
+    fn multi_condition_or_list_keeps_a_broken_click_target_alongside_a_real_one() {
+        let timing = "<p:timing><p:tnLst><p:par><p:cTn id=\"1\">\
+             <p:stCondLst>\
+               <p:cond evt=\"onClick\" delay=\"0\"><p:tgtEl><p:spTgt spid=\"999\"/></p:tgtEl></p:cond>\
+               <p:cond evt=\"onClick\" delay=\"0\"><p:tgtEl><p:spTgt spid=\"11\"/></p:tgtEl></p:cond>\
+             </p:stCondLst>\
+             </p:cTn></p:par></p:tnLst></p:timing>";
+        let xml = slide_xml(&sp(11), timing);
+        let lifted = lift(&xml);
+        let mut diags = Vec::new();
+        let root = compile_timing(
+            &lifted.root_unknown,
+            PART_NAME,
+            &lifted.tree,
+            &XmlLimits::default(),
+            &mut diags,
+        )
+        .expect("compiles");
+        let TimingNode::Container(par) = root else {
+            panic!("expected Container(Par)");
+        };
+        assert_eq!(
+            par.ctn.start_triggers,
+            vec![
+                Trigger::ClickTarget { target: None },
+                Trigger::ClickTarget {
+                    target: Some(ObjectId::derive_shape(PART_NAME, 11))
+                },
+            ],
+            "the first (broken-target) cond is kept, not silently replaced by, \
+             or dropped in favor of, the second (real-target) one -- both survive, \
+             in document order"
+        );
+        assert_eq!(
+            diags,
+            vec![Diagnostic::BrokenTarget { spid: 999 }],
+            "only the first cond's own unresolvable spid=999 is diagnosed"
+        );
+    }
+
     #[test]
     fn unmapped_element_is_kept_with_a_diagnostic() {
         let timing = "<p:timing><p:tnLst><p:par><p:cTn id=\"1\">\
@@ -1355,10 +1586,10 @@ mod tests {
             panic!("expected nested Seq");
         };
         assert_eq!(
-            inner_seq.ctn.start_trigger,
-            Some(Trigger::Auto {
+            inner_seq.ctn.start_triggers,
+            vec![Trigger::Auto {
                 delay_ms: expected_delay_ms
-            }),
+            }],
             "child cond delay=\"{pct}%\" must resolve against the parent's own \
              {parent_dur_ms}ms, not be left unresolved or misclassified"
         );
@@ -1437,9 +1668,9 @@ mod tests {
             panic!("expected Container(Par)");
         };
         assert!(
-            matches!(&par.ctn.start_trigger, Some(Trigger::Unrecognized { raw }) if raw.contains("50%")),
+            matches!(par.ctn.start_triggers.as_slice(), [Trigger::Unrecognized { raw }] if raw.contains("50%")),
             "got {:?}",
-            par.ctn.start_trigger
+            par.ctn.start_triggers
         );
         assert!(diags
             .iter()

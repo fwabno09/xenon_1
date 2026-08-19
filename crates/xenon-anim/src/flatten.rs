@@ -84,8 +84,14 @@
 //! spec's own restated formula leaves open:
 //!
 //! - **What is "`child.delay`"?** Read from the child's own
-//!   [`crate::node::CommonTimeNode::start_trigger`]: absent (no
-//!   `p:stCondLst/p:cond` authored at all) is delay `0`;
+//!   [`crate::node::CommonTimeNode::start_triggers`] — an OR-list, per
+//!   `p:stCondLst`'s own real ECMA-376 semantics: the node starts the
+//!   first time *any* listed condition is satisfied, so this pass must
+//!   pick the one that actually governs rather than blindly reading
+//!   position `[0]` (this round's own closed gap — see
+//!   [`crate::node::CommonTimeNode::effective_start_trigger`]'s own doc
+//!   comment for the exact selection rule). Absent (an empty list
+//!   — no `p:stCondLst/p:cond` authored at all) is delay `0`;
 //!   [`Trigger::Auto`] is that delay, verbatim; every other trigger kind
 //!   ([`Trigger::Click`], [`Trigger::ClickTarget`], [`Trigger::NavPrev`]/
 //!   [`Trigger::NavNext`], [`Trigger::NodeBegin`]/[`Trigger::NodeEnd`],
@@ -130,7 +136,7 @@
 //!   operation, whatever the spec's own shared wording for both might
 //!   suggest.
 //! - **A residual gap, disclosed rather than silently patched: `Seq`
-//!   does not itself consult a child's own `start_trigger`.** The
+//!   does not itself consult a child's own `start_triggers`.** The
 //!   literal restated formula is `t = assign(child, t)` for `Seq` — no
 //!   `+ child.delay` term at all (that term appears only in the `Par`
 //!   row). Followed literally (as this module does), a `Seq` child whose
@@ -349,7 +355,7 @@ fn assign_par_children(
 /// `Seq`: a left fold, `t = assign(child, t)`, starting from `t0` -- each
 /// child starts exactly where the previous one's own span ended (see
 /// this module's own top doc comment for why a child's own
-/// `start_trigger` is *not* separately consulted here, unlike `Par`).
+/// `start_triggers` is *not* separately consulted here, unlike `Par`).
 /// Once any child's own span end is `None`, every later sibling's own
 /// start (and hence span) is `None` too -- an unknown midpoint genuinely
 /// blocks knowing what comes after it. An empty `p:seq` spans exactly
@@ -406,15 +412,18 @@ fn duration_ms(dur: &Option<ClockValue>) -> Option<u32> {
 
 /// A node's own start delay relative to whatever reference point its
 /// *container* (a `Par`, specifically -- see [`assign_par_children`])
-/// hands it, derived from the node's own `start_trigger` (see this
-/// module's own top doc comment for the per-[`Trigger`]-variant policy).
+/// hands it, derived from the node's own `start_triggers` OR-list via
+/// [`CommonTimeNode::effective_start_trigger`] (see this module's own top
+/// doc comment for the per-[`Trigger`]-variant policy, and that method's
+/// own doc comment for how a multi-condition list picks the one entry
+/// that governs).
 fn own_delay_ms(node: &TimingNode) -> Option<u32> {
-    let trigger = match node {
-        TimingNode::Container(c) => c.ctn.start_trigger.as_ref(),
-        TimingNode::Behavior(b) => b.ctn.start_trigger.as_ref(),
-        TimingNode::Unmapped { .. } => None,
+    let ctn = match node {
+        TimingNode::Container(c) => &c.ctn,
+        TimingNode::Behavior(b) => &b.ctn,
+        TimingNode::Unmapped { .. } => return Some(0),
     };
-    match trigger {
+    match ctn.effective_start_trigger() {
         None => Some(0),
         Some(Trigger::Auto { delay_ms }) => Some(*delay_ms),
         Some(
@@ -668,6 +677,146 @@ mod tests {
         );
     }
 
+    // -- Multi-condition OR-lists reaching `own_delay_ms`/`effective_
+    // trigger` (this round's own closed gap) -----------------------------
+
+    /// The headline case, and the real test this round's own fix exists
+    /// for: a `p:stCondLst` OR-list whose *first* `p:cond` is an
+    /// `onClick` gated on a `p:spTgt@spid` that resolves to **no real
+    /// shape on the slide** (spid="999" -- never authored anywhere in
+    /// this fixture, so `Diagnostic::BrokenTarget` fires and
+    /// `Trigger::ClickTarget{target:None}` comes back) -- a condition
+    /// that, by construction, can never itself be satisfied, since there
+    /// is no such shape to click. The *second* `p:cond` is a plain
+    /// `delay="750"` -- deterministically satisfiable, and (since the
+    /// first condition is provably dead) the one that actually governs
+    /// this node's own start.
+    ///
+    /// Under the old "read only the first `p:cond`" simplification, this
+    /// node's compiled `start_trigger` would have been the broken
+    /// `ClickTarget` alone, `own_delay_ms` would have returned `None`
+    /// (an interactive trigger, unresolvable at compile time), and this
+    /// node's own `start_ms` would have come out `None` -- silently wrong,
+    /// since the node in fact deterministically starts 750ms after its
+    /// container's own reference point (the broken click condition can
+    /// never preempt it). This fix must produce `Some(750)` instead.
+    #[test]
+    fn par_child_with_a_broken_click_gate_falls_through_to_a_later_satisfiable_delay() {
+        let timing = "<p:timing><p:tnLst><p:par><p:cTn id=\"1\">\
+             <p:childTnLst>\
+               <p:set><p:cBhvr><p:cTn id=\"2\" dur=\"1\">\
+                 <p:stCondLst>\
+                   <p:cond evt=\"onClick\" delay=\"0\"><p:tgtEl><p:spTgt spid=\"999\"/></p:tgtEl></p:cond>\
+                   <p:cond delay=\"750\"/>\
+                 </p:stCondLst>\
+               </p:cTn></p:cBhvr></p:set>\
+             </p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>";
+        let xml = slide_xml("", timing); // no shapes at all -- spid=999 never existed
+        let lifted = lift(&xml);
+        let mut diags = Vec::new();
+        let root = compile_timing_bytes(
+            timing.as_bytes(),
+            PART_NAME,
+            &lifted.tree,
+            &XmlLimits::default(),
+            &mut diags,
+        )
+        .expect("compiles");
+        assert_eq!(
+            diags,
+            vec![Diagnostic::BrokenTarget { spid: 999 }],
+            "the first cond's own unresolvable spid=999 is diagnosed, and nothing else"
+        );
+
+        let (flat, _span) = flatten(&root);
+        let par = as_container(&flat);
+        let gated = as_behavior(&par.children[0]);
+        assert_eq!(
+            gated.start_ms,
+            Some(750),
+            "the first cond can never fire (no such shape to click) -- the second, \
+             real, satisfiable delay=\"750\" cond is the one that actually governs \
+             this node's own start, not the first"
+        );
+    }
+
+    /// Sanity companion to the test above, proving the assertion is really
+    /// exercising OR-list *selection* and not some other effect: with the
+    /// exact same two conditions but the *plain, satisfiable* delay
+    /// authored *first* and the broken click gate authored *second*, the
+    /// result must be identical (`Some(750)`) -- selection is order-
+    /// independent (it always finds the one non-dead entry), not a
+    /// "first-wins-when-valid, otherwise-fall-through" coincidence that
+    /// only happens to work in document order.
+    #[test]
+    fn par_child_with_a_broken_click_gate_authored_second_still_resolves_to_750() {
+        let timing = "<p:timing><p:tnLst><p:par><p:cTn id=\"1\">\
+             <p:childTnLst>\
+               <p:set><p:cBhvr><p:cTn id=\"2\" dur=\"1\">\
+                 <p:stCondLst>\
+                   <p:cond delay=\"750\"/>\
+                   <p:cond evt=\"onClick\" delay=\"0\"><p:tgtEl><p:spTgt spid=\"999\"/></p:tgtEl></p:cond>\
+                 </p:stCondLst>\
+               </p:cTn></p:cBhvr></p:set>\
+             </p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>";
+        let xml = slide_xml("", timing);
+        let lifted = lift(&xml);
+        let mut diags = Vec::new();
+        let root = compile_timing_bytes(
+            timing.as_bytes(),
+            PART_NAME,
+            &lifted.tree,
+            &XmlLimits::default(),
+            &mut diags,
+        )
+        .expect("compiles");
+
+        let (flat, _span) = flatten(&root);
+        let par = as_container(&flat);
+        let gated = as_behavior(&par.children[0]);
+        assert_eq!(gated.start_ms, Some(750));
+    }
+
+    /// The conservative flip side: when *every* listed condition is
+    /// provably dead (both `p:cond`s target a nonexistent shape), this
+    /// pass has no real, satisfiable condition to fall through to --
+    /// `effective_trigger` falls back to the first entry (matching this
+    /// module's own pre-existing single-trigger behavior for an
+    /// unresolvable trigger), so the start stays honestly unknown
+    /// (`None`), not fabricated as `Some(0)`.
+    #[test]
+    fn par_child_with_every_cond_broken_still_has_no_computable_start() {
+        let timing = "<p:timing><p:tnLst><p:par><p:cTn id=\"1\">\
+             <p:childTnLst>\
+               <p:set><p:cBhvr><p:cTn id=\"2\" dur=\"1\">\
+                 <p:stCondLst>\
+                   <p:cond evt=\"onClick\" delay=\"0\"><p:tgtEl><p:spTgt spid=\"997\"/></p:tgtEl></p:cond>\
+                   <p:cond evt=\"onClick\" delay=\"0\"><p:tgtEl><p:spTgt spid=\"998\"/></p:tgtEl></p:cond>\
+                 </p:stCondLst>\
+               </p:cTn></p:cBhvr></p:set>\
+             </p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>";
+        let xml = slide_xml("", timing);
+        let lifted = lift(&xml);
+        let mut diags = Vec::new();
+        let root = compile_timing_bytes(
+            timing.as_bytes(),
+            PART_NAME,
+            &lifted.tree,
+            &XmlLimits::default(),
+            &mut diags,
+        )
+        .expect("compiles");
+        assert_eq!(diags.len(), 2, "both broken spids are diagnosed: {diags:?}");
+
+        let (flat, _span) = flatten(&root);
+        let par = as_container(&flat);
+        let gated = as_behavior(&par.children[0]);
+        assert_eq!(
+            gated.start_ms, None,
+            "no real, satisfiable condition anywhere in the list -- honestly unknown"
+        );
+    }
+
     /// Deterministic ids (AC-REQ-10, this module's own resolved reading):
     /// a monotonic pre-order counter shared across every node kind
     /// (container, behavior, *and* unmapped), parent before children,
@@ -762,7 +911,7 @@ mod tests {
         assert!(original_ctn.repeat.is_some());
         assert!(original_ctn.fill.is_some());
         assert!(original_ctn.node_type.is_some());
-        assert!(original_ctn.start_trigger.is_some());
+        assert!(!original_ctn.start_triggers.is_empty());
 
         let (flat, _span) = flatten(&root);
         let par = as_container(&flat);
