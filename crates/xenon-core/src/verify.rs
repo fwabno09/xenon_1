@@ -237,6 +237,7 @@ use xenon_xml::rawtree::RawTree;
 
 use crate::cancel::CancelToken;
 use crate::error::{map_package_error, XnError};
+use crate::json::{array_elements, object_fields, parse_string, skip_ws};
 use crate::presentation::{slide_order, slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU};
 use crate::render::slide_part_names;
 use crate::text::{resolve_slide_run_styles, resolve_slide_text_runs};
@@ -705,56 +706,75 @@ fn collect_shape_facts(tree: &ShapeTree) -> BTreeMap<ObjectId, ShapeFacts> {
 /// [`detect_off_slide`]'s existing call site already lives with, not a
 /// new one -- `corpus/00_smoke/one-title.pptx`'s single title placeholder
 /// is precisely such a shape, and this is why that fixture stays clean.
+///
+/// **This round's own addition: `checks` honored per class.** `checks` is
+/// App L C.6.4's own already-validated, already-parsed filter
+/// ([`wants`]'s own doc comment); each of the three classes here is gated
+/// independently on its own [`wants`] check, so a caller who asked for
+/// only `collision` gets exactly the `CollisionShape` list built and
+/// [`detect_collision`] run -- `reading-order`'s and `unsupported-script`'s
+/// own input assembly is skipped outright, not merely their findings
+/// discarded after the fact. [`collect_shape_facts`]'s own walk still runs
+/// once regardless (all three classes that might want it share the one
+/// result, and a fourth caller state -- "none of the three wanted" -- is
+/// not worth a fourth branch to special-case away).
 fn run_geometry_detectors(
     tree: &ShapeTree,
     rects: &[ResolvedRect],
     slide_number: u32,
+    checks: Option<&[DiagnosticClass]>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     let facts = collect_shape_facts(tree);
 
-    let collision_shapes: Vec<CollisionShape> = rects
-        .iter()
-        .filter_map(|rect| {
-            facts.get(&rect.id).map(|f| CollisionShape {
-                rect: *rect,
-                content_bearing: f.content_bearing,
-                opacity: f.opacity,
+    if wants(checks, DiagnosticClass::Collision) {
+        let collision_shapes: Vec<CollisionShape> = rects
+            .iter()
+            .filter_map(|rect| {
+                facts.get(&rect.id).map(|f| CollisionShape {
+                    rect: *rect,
+                    content_bearing: f.content_bearing,
+                    opacity: f.opacity,
+                })
             })
-        })
-        .collect();
-    diagnostics.extend(detect_collision(&collision_shapes, slide_number));
+            .collect();
+        diagnostics.extend(detect_collision(&collision_shapes, slide_number));
+    }
 
-    let reading_order_shapes: Vec<ReadingOrderShape> = rects
-        .iter()
-        .filter_map(|rect| {
-            facts
-                .get(&rect.id)
-                .filter(|f| f.text_bearing)
-                .map(|f| ReadingOrderShape {
-                    rect: *rect,
-                    rtl: f.rtl,
-                })
-        })
-        .collect();
-    diagnostics.extend(detect_reading_order(&reading_order_shapes, slide_number));
+    if wants(checks, DiagnosticClass::ReadingOrder) {
+        let reading_order_shapes: Vec<ReadingOrderShape> = rects
+            .iter()
+            .filter_map(|rect| {
+                facts
+                    .get(&rect.id)
+                    .filter(|f| f.text_bearing)
+                    .map(|f| ReadingOrderShape {
+                        rect: *rect,
+                        rtl: f.rtl,
+                    })
+            })
+            .collect();
+        diagnostics.extend(detect_reading_order(&reading_order_shapes, slide_number));
+    }
 
-    let unsupported_script_shapes: Vec<TextShape> = rects
-        .iter()
-        .filter_map(|rect| {
-            facts
-                .get(&rect.id)
-                .filter(|f| f.text_bearing)
-                .map(|f| TextShape {
-                    rect: *rect,
-                    text: f.text.clone(),
-                })
-        })
-        .collect();
-    diagnostics.extend(detect_unsupported_script(
-        &unsupported_script_shapes,
-        slide_number,
-    ));
+    if wants(checks, DiagnosticClass::UnsupportedScript) {
+        let unsupported_script_shapes: Vec<TextShape> = rects
+            .iter()
+            .filter_map(|rect| {
+                facts
+                    .get(&rect.id)
+                    .filter(|f| f.text_bearing)
+                    .map(|f| TextShape {
+                        rect: *rect,
+                        text: f.text.clone(),
+                    })
+            })
+            .collect();
+        diagnostics.extend(detect_unsupported_script(
+            &unsupported_script_shapes,
+            slide_number,
+        ));
+    }
 }
 
 // --------------------------------------------------------- contrast (DX-A3)
@@ -968,6 +988,111 @@ fn collect_contrast_runs(
         .collect()
 }
 
+// --------------------------------------------- checks filter (App L C.6.4)
+
+/// The v0.1 diagnostic classes with **no detector implementation at all**
+/// in this workspace, independent of any caller's own `checks` filter --
+/// `overflow` (blocked on the autofit/vertical-line-stacking gap this
+/// module's own top-of-file doc comment names) and `font-substitution` (no
+/// fontset-fingerprint/substitution computation exists anywhere in this
+/// workspace yet, same doc comment). Neither has a
+/// `xenon_verify::<name>::detect_*` module backing it the way
+/// `collision`/`contrast`/`off_slide`/`reading_order`/`unsupported_script`
+/// all do -- checked once here, as a real fact about this crate's own
+/// dependency list, rather than re-derived per call.
+///
+/// `unsupported-feature` is deliberately **not** in this list even though
+/// this module's own top-of-file doc comment records real, named sub-cases
+/// still missing (the SPEC-15 grid, the SPEC-05 RN-REQ-1a/1b image-poster
+/// case): the class itself has a real, running detector
+/// ([`collect_unsupported_anim_effects`]) that does produce real
+/// diagnostics for the one sub-case it does cover, so it belongs in
+/// `skipped_detectors[]` only when a caller's own `checks` excludes it --
+/// exactly like every other implemented class -- never unconditionally.
+const UNIMPLEMENTED_CLASSES: [DiagnosticClass; 2] =
+    [DiagnosticClass::Overflow, DiagnosticClass::FontSubstitution];
+
+/// Whether `class` should run under `checks` -- App L C.6.4's own filter
+/// semantics, and the one gate every detector call site in
+/// [`verify_package_cancellable`]/[`run_geometry_detectors`] checks before
+/// doing any work for its own class. `None` (the caller named no
+/// `"checks"` field at all, [`parse_checks_filter`]'s own `Ok(None)`)
+/// means every class this slice can produce a diagnostic for -- the
+/// default behavior this method had before `checks` existed, unchanged.
+/// `Some(list)` means exactly the classes `list` names, however many of
+/// them this slice can actually honor: an unimplemented class named in
+/// `list` still never runs (see [`UNIMPLEMENTED_CLASSES`]) -- asking for
+/// it is not an error ([`parse_checks_filter`] validates only that the
+/// name is a *recognized* class, not that this slice has a detector for
+/// it yet), it is simply also pointless.
+fn wants(checks: Option<&[DiagnosticClass]>, class: DiagnosticClass) -> bool {
+    checks.map_or(true, |list| list.contains(&class))
+}
+
+/// Parse and validate App L C.6.4's `checks?:[class filter]` `opts_json`
+/// field. `Ok(None)` when the field is absent (run every class this slice
+/// can produce a diagnostic for). `Ok(Some(classes))` for a caller's own
+/// real filter, `classes` containing only recognized [`DiagnosticClass`]
+/// wire spellings ([`DiagnosticClass::as_str`]), in the caller's own order
+/// (duplicates and reorderings kept -- [`wants`] only ever tests
+/// membership, so nothing downstream needs `classes` deduplicated or
+/// sorted).
+///
+/// **Rejects, rather than silently ignoring, an unrecognized class name.**
+/// This is deliberately *not* API-REQ-28's "unknown JSON option fields are
+/// ignored" rule: `checks` itself is a recognized field, and an
+/// unrecognized *value inside* it is a different case -- the same
+/// distinction [`crate::model_view::parse_diagnostics_filter`]'s own
+/// `"class"` query filter already draws for the identical wire spelling
+/// (an unrecognized `class` there is a typed error, not a filter that
+/// silently matches nothing). App L C.6.4's own Errors line spells this
+/// out for `verify` by name: `"E_INVALID_ARG (unknown check names --
+/// listed)"` -- so [`crate::engine::Engine::verify`] maps this function's
+/// `Err` to exactly that code, with every recognized name listed in the
+/// message text.
+///
+/// A present-but-wrong-shaped `"checks"` (not a JSON array, or an array
+/// holding a non-string element) is the same kind of caller mistake and
+/// also an `Err` here, never a value silently coerced or dropped.
+pub(crate) fn parse_checks_filter(opts_json: &str) -> Result<Option<Vec<DiagnosticClass>>, String> {
+    let fields = object_fields(opts_json)?;
+    let mut result = None;
+    for (key, value) in fields {
+        if key != "checks" {
+            continue;
+        }
+        let elements = array_elements(&value)?;
+        let mut classes = Vec::with_capacity(elements.len());
+        for element in elements {
+            let chars: Vec<char> = element.chars().collect();
+            let (name, next) = parse_string(&chars, 0)
+                .map_err(|_| format!("\"checks\" entries must be JSON strings, got {element:?}"))?;
+            if skip_ws(&chars, next) != chars.len() {
+                return Err(format!(
+                    "\"checks\" entries must be JSON strings, got {element:?}"
+                ));
+            }
+            let class = DiagnosticClass::ALL
+                .into_iter()
+                .find(|c| c.as_str() == name.as_str())
+                .ok_or_else(|| {
+                    let valid: Vec<&str> =
+                        DiagnosticClass::ALL.iter().map(|c| c.as_str()).collect();
+                    format!(
+                        "\"checks\" names an unrecognized class {name:?}; \
+                         recognized classes are {valid:?}"
+                    )
+                })?;
+            classes.push(class);
+        }
+        // Last `"checks"` key wins on a duplicate, the same rule
+        // `object_fields`'s own doc comment already fixes for every
+        // repeated-key case in this crate.
+        result = Some(classes);
+    }
+    Ok(result)
+}
+
 /// SPEC-06's own "Rust sketch" `verify()`: open `pptx_bytes`, resolve
 /// geometry for every slide-typed part in presentation order, run every
 /// detector this slice has (today: off-slide, DX-A1's sibling, plus the
@@ -991,9 +1116,12 @@ fn collect_contrast_runs(
 /// This is the bytes-in entry point, for callers that hold `.pptx` bytes
 /// and nothing else (`crate::verify`'s own tests, and any future CLI
 /// `xenon verify`). A caller that already has an open document -- notably
-/// [`crate::engine::Engine::verify`] -- calls [`verify_package`] directly
-/// instead, so the document is opened exactly once rather than re-read
-/// from a retained second copy of its bytes.
+/// [`crate::engine::Engine::verify`] -- calls [`verify_package_cancellable`]
+/// directly instead, so the document is opened exactly once rather than
+/// re-read from a retained second copy of its bytes, and so a `checks`
+/// filter parsed from that caller's own `opts_json` can reach the real
+/// per-class gates (this free function has no `opts_json` and always
+/// runs unfiltered, via [`verify_package`]'s own `None`).
 pub fn verify_document(pptx_bytes: &[u8]) -> Result<Report, XnError> {
     let opc_limits = OpcLimits::default();
     let xml_limits = XmlLimits::default();
@@ -1031,12 +1159,18 @@ pub fn verify_document(pptx_bytes: &[u8]) -> Result<Report, XnError> {
 /// caller that opened the package is the one that knows them.
 ///
 /// A thin, infallible wrapper over [`verify_package_cancellable`] with
-/// [`CancelToken::never`] -- the same `plain`/`_cancellable` split already
+/// [`CancelToken::never`] and no `checks` filter (`None`: every class this
+/// slice can run) -- the same `plain`/`_cancellable` split already
 /// established by [`crate::render::render_all_slides`] over
-/// [`crate::render::render_all_slides_cancellable`].
+/// [`crate::render::render_all_slides_cancellable`]. `checks` filtering is
+/// reachable through [`crate::engine::Engine::verify`] (which parses it
+/// from `opts_json` via [`parse_checks_filter`] and calls
+/// [`verify_package_cancellable`] directly); this free function has no
+/// `opts_json` to parse one from, so it always runs the unfiltered set,
+/// matching its own pre-`checks`-filter behavior exactly.
 #[must_use]
 pub fn verify_package(package: &Package, xml_limits: &XmlLimits) -> Report {
-    match verify_package_cancellable(package, xml_limits, &CancelToken::never()) {
+    match verify_package_cancellable(package, xml_limits, &CancelToken::never(), None) {
         Ok(report) => report,
         Err(_) => unreachable!(
             "CancelToken::never() can never observe a cancel: its epoch counter is \
@@ -1054,6 +1188,20 @@ pub fn verify_package(package: &Package, xml_limits: &XmlLimits) -> Report {
 /// [`crate::render::render_all_slides_cancellable`] already uses for its own
 /// per-slide poll, and the same stage-naming convention (`<op>.<boundary>`).
 ///
+/// `checks` is App L C.6.4's own already-parsed-and-validated class filter
+/// ([`parse_checks_filter`]'s `Ok` value -- this function trusts it rather
+/// than re-validating, the same "validated at the boundary, trusted past
+/// it" split [`crate::model_view::parse_diagnostics_filter`] and its own
+/// callers already use). `None` runs every class this slice can produce a
+/// diagnostic for (this function's own pre-`checks`-filter behavior,
+/// unchanged); `Some(list)` runs only the classes `list` names, gated per
+/// call site through [`wants`]. Every class this call does *not* run for
+/// either reason -- filtered out by `checks`, or [`UNIMPLEMENTED_CLASSES`]
+/// -- is named in the returned report's own `skipped_detectors[]`, tagged
+/// `"<class>:filtered"` or `"<class>:not_implemented"` respectively (App L
+/// C.6.4: "a filtered-out detector [is] named" in that field; "absence-of-
+/// finding vs absence-of-looking must be distinguishable downstream").
+///
 /// # Errors
 /// The catalog's `E_CANCELLED` (code 5) when `token` observes the shared
 /// cancel epoch move before or during this call; see [`CancelToken::check`]
@@ -1062,6 +1210,7 @@ pub fn verify_package_cancellable(
     package: &Package,
     xml_limits: &XmlLimits,
     token: &CancelToken,
+    checks: Option<&[DiagnosticClass]>,
 ) -> Result<Report, XnError> {
     let (slide_cx, slide_cy) =
         slide_size_emu(package, xml_limits).unwrap_or((DEFAULT_SLIDE_W_EMU, DEFAULT_SLIDE_H_EMU));
@@ -1079,15 +1228,17 @@ pub fn verify_package_cancellable(
     // DX-A5's "rels: dangling targets" row: every dangling internal rel
     // edge Package::open already found, package-wide, mapped into this
     // crate's own taxonomy (see map_broken_reference's own doc comment).
-    for d in package.diagnostics() {
-        if let ModelDiagnostic::BrokenReference { source, id, target } = d {
-            diagnostics.push(map_broken_reference(
-                &package,
-                source,
-                id,
-                target,
-                &slide_of_part,
-            ));
+    if wants(checks, DiagnosticClass::BrokenReference) {
+        for d in package.diagnostics() {
+            if let ModelDiagnostic::BrokenReference { source, id, target } = d {
+                diagnostics.push(map_broken_reference(
+                    &package,
+                    source,
+                    id,
+                    target,
+                    &slide_of_part,
+                ));
+            }
         }
     }
 
@@ -1146,20 +1297,24 @@ pub fn verify_package_cancellable(
         // report -- `collect_unsupported_anim_effects` re-derives exactly
         // the record shape this class needs from the returned tree
         // instead (see that function's own doc comment).
-        let mut anim_diags = Vec::new();
-        if let Some(timing_root) = compile_timing(
-            &lifted.root_unknown,
-            name,
-            &lifted.tree,
-            xml_limits,
-            &mut anim_diags,
-        ) {
-            collect_unsupported_anim_effects(&timing_root, slide_number, &mut diagnostics);
+        if wants(checks, DiagnosticClass::UnsupportedFeature) {
+            let mut anim_diags = Vec::new();
+            if let Some(timing_root) = compile_timing(
+                &lifted.root_unknown,
+                name,
+                &lifted.tree,
+                xml_limits,
+                &mut anim_diags,
+            ) {
+                collect_unsupported_anim_effects(&timing_root, slide_number, &mut diagnostics);
+            }
         }
 
         let rects = resolve_shape_rects(&lifted.tree);
-        diagnostics.extend(detect_off_slide(&rects, slide_cx, slide_cy, slide_number));
-        run_geometry_detectors(&lifted.tree, &rects, slide_number, &mut diagnostics);
+        if wants(checks, DiagnosticClass::OffSlide) {
+            diagnostics.extend(detect_off_slide(&rects, slide_cx, slide_cy, slide_number));
+        }
+        run_geometry_detectors(&lifted.tree, &rects, slide_number, checks, &mut diagnostics);
 
         // DX-A3's contrast/min-size detector: resolve this slide's own
         // real layout->master->theme chain (the same rel-graph walk
@@ -1174,41 +1329,65 @@ pub fn verify_package_cancellable(
         // `resolve_slide_background`'s own opaque-white total default --
         // graceful degrade, never a skipped slide, matching every other
         // best-effort lookup this module and `crate::theme` already take.
-        let layout_name = find_rel_target(package, name, SLIDE_LAYOUT_REL_SUFFIX);
-        let master_name = layout_name
-            .as_deref()
-            .and_then(|ln| find_rel_target(package, ln, SLIDE_MASTER_REL_SUFFIX));
-        let theme_name = master_name
-            .as_deref()
-            .and_then(|mn| find_rel_target(package, mn, THEME_REL_SUFFIX));
-        let layout_raw = layout_name
-            .as_deref()
-            .and_then(|n| package.part(n))
-            .and_then(|p| p.xml(xml_limits).ok());
-        let master_raw = master_name
-            .as_deref()
-            .and_then(|n| package.part(n))
-            .and_then(|p| p.xml(xml_limits).ok());
-        let theme_raw = theme_name
-            .as_deref()
-            .and_then(|n| package.part(n))
-            .and_then(|p| p.xml(xml_limits).ok());
+        if wants(checks, DiagnosticClass::Contrast) {
+            let layout_name = find_rel_target(package, name, SLIDE_LAYOUT_REL_SUFFIX);
+            let master_name = layout_name
+                .as_deref()
+                .and_then(|ln| find_rel_target(package, ln, SLIDE_MASTER_REL_SUFFIX));
+            let theme_name = master_name
+                .as_deref()
+                .and_then(|mn| find_rel_target(package, mn, THEME_REL_SUFFIX));
+            let layout_raw = layout_name
+                .as_deref()
+                .and_then(|n| package.part(n))
+                .and_then(|p| p.xml(xml_limits).ok());
+            let master_raw = master_name
+                .as_deref()
+                .and_then(|n| package.part(n))
+                .and_then(|p| p.xml(xml_limits).ok());
+            let theme_raw = theme_name
+                .as_deref()
+                .and_then(|n| package.part(n))
+                .and_then(|p| p.xml(xml_limits).ok());
 
-        let master_clr_map = master_raw.and_then(read_clr_map).unwrap_or_default();
-        let clr_map = effective_clr_map(Some(tree), &master_clr_map);
-        let scheme = theme_raw.and_then(read_color_scheme).unwrap_or_default();
-        let slide_bg =
-            resolve_slide_background(tree, layout_raw, master_raw, theme_raw, &clr_map, &scheme);
+            let master_clr_map = master_raw.and_then(read_clr_map).unwrap_or_default();
+            let clr_map = effective_clr_map(Some(tree), &master_clr_map);
+            let scheme = theme_raw.and_then(read_color_scheme).unwrap_or_default();
+            let slide_bg = resolve_slide_background(
+                tree, layout_raw, master_raw, theme_raw, &clr_map, &scheme,
+            );
 
-        let contrast_runs = collect_contrast_runs(
-            &lifted.tree,
-            &rects,
-            theme_raw,
-            &clr_map,
-            &scheme,
-            slide_bg,
-        );
-        diagnostics.extend(detect_contrast(&contrast_runs, slide_number));
+            let contrast_runs =
+                collect_contrast_runs(&lifted.tree, &rects, theme_raw, &clr_map, &scheme, slide_bg);
+            diagnostics.extend(detect_contrast(&contrast_runs, slide_number));
+        }
+    }
+
+    // App L C.6.4: "a filtered-out detector [is] named" in
+    // `skipped_detectors[]`, and its own doc note distinguishes
+    // absence-of-finding from absence-of-looking. Two distinct reasons a
+    // class produced no diagnostics above, named once each here (a
+    // report-wide fact, unlike the per-slide degradations pushed inside
+    // the loop) rather than per slide -- `checks` is a whole-call filter,
+    // not a per-slide one:
+    //   - a class the caller's own `checks` excluded (only when `checks`
+    //     is `Some`; `None` means every implemented class ran, so nothing
+    //     to name here);
+    //   - a class this slice has no detector for at all
+    //     ([`UNIMPLEMENTED_CLASSES`]), independent of `checks` -- named
+    //     even when `checks` never mentioned it, so a caller cannot
+    //     mistake "not implemented" for "implemented, found nothing".
+    // The two are mutually exclusive tags: an unimplemented class asked
+    // for via `checks` is `not_implemented`, never also `filtered`.
+    if let Some(list) = checks {
+        for class in DiagnosticClass::ALL {
+            if !UNIMPLEMENTED_CLASSES.contains(&class) && !list.contains(&class) {
+                skipped_detectors.push(format!("{}:filtered", class.as_str()));
+            }
+        }
+    }
+    for class in UNIMPLEMENTED_CLASSES {
+        skipped_detectors.push(format!("{}:not_implemented", class.as_str()));
     }
 
     let mut report = Report::new(
@@ -1271,7 +1450,10 @@ mod tests {
 
     /// Real end-to-end proof, single-slide fixture: the one real,
     /// on-slide shape produces zero diagnostics and the envelope reports
-    /// the correct real slide count.
+    /// the correct real slide count. `verify_document` has no `checks` to
+    /// parse (see its own doc comment), so every implemented class ran;
+    /// `skipped_detectors[]` therefore names only the two classes this
+    /// workspace has no detector for at all, never a `:filtered` entry.
     #[test]
     fn verify_document_real_ascii_text_fixture_is_clean() {
         let bytes = corpus_pptx("ascii-text.pptx");
@@ -1279,20 +1461,35 @@ mod tests {
         assert_eq!(report.document.slide_count, 1);
         assert!(report.diagnostics.is_empty());
         assert_eq!(report.summary.errors, 0);
-        assert!(report.skipped_detectors.is_empty());
+        assert_eq!(
+            report.skipped_detectors,
+            vec![
+                "overflow:not_implemented",
+                "font-substitution:not_implemented"
+            ]
+        );
     }
 
     /// Real end-to-end proof, the shapeless multi-slide fixture: proves
     /// `verify_document` actually iterates every presentation-order slide
     /// (not just the first), reporting the real `document.slide_count`
-    /// even when every slide is empty.
+    /// even when every slide is empty. Same unfiltered
+    /// `skipped_detectors[]` shape as the single-slide fixture above --
+    /// the two always-unimplemented classes, named once each, regardless
+    /// of how many slides were walked.
     #[test]
     fn verify_document_real_three_slide_fixture_reports_three_slides_and_stays_clean() {
         let bytes = corpus_pptx("three-slides.pptx");
         let report = verify_document(&bytes).expect("verify a real, well-formed fixture");
         assert_eq!(report.document.slide_count, 3);
         assert!(report.diagnostics.is_empty());
-        assert!(report.skipped_detectors.is_empty());
+        assert_eq!(
+            report.skipped_detectors,
+            vec![
+                "overflow:not_implemented",
+                "font-substitution:not_implemented"
+            ]
+        );
     }
 
     /// `Package::open`'s own fatal class (garbage, non-ZIP bytes) must
@@ -1415,7 +1612,7 @@ mod tests {
         assert_eq!(rects.len(), 2);
 
         let mut diagnostics = Vec::new();
-        run_geometry_detectors(&tree, &rects, 1, &mut diagnostics);
+        run_geometry_detectors(&tree, &rects, 1, None, &mut diagnostics);
 
         let unsupported: Vec<&Diagnostic> = diagnostics
             .iter()

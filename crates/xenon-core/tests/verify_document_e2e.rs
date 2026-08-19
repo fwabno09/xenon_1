@@ -136,9 +136,16 @@ fn verify_document_finds_a_real_off_slide_shape_on_the_correct_slide_of_a_real_m
     // in the assertion right below via `.expect`).
     let report = verify_document(&derived_bytes).expect("verify the derived, still-valid deck");
     assert_eq!(report.document.slide_count, 3);
-    assert!(
-        report.skipped_detectors.is_empty(),
-        "the derived deck's every part must still parse/lift cleanly: {:?}",
+    // The derived deck's every part must still parse/lift cleanly, and
+    // (bytes-in entry point, no `checks` filter) every implemented class
+    // ran -- only the two always-unimplemented classes are named.
+    assert_eq!(
+        report.skipped_detectors,
+        vec![
+            "overflow:not_implemented",
+            "font-substitution:not_implemented"
+        ],
+        "{:?}",
         report.skipped_detectors
     );
 
