@@ -8424,3 +8424,45 @@ fn real_world_theme_background_duotone_and_other_style_text_color() {
          inverted p:clrMap (tx1=\"lt1\") maps to white"
     );
 }
+
+/// `Test_Examples/pptx/lo_sd_tdf134210.pptx` slide1: its only shape is a
+/// `prstGeom prst="ellipse"` whose `p:spPr` carries a direct
+/// `a:blipFill` with `<a:stretch><a:fillRect t="-26000" b="-26000"/>
+/// </a:stretch>` — a *destination*-rect inset that magnifies the 156x238
+/// source portrait vertically by 52% so the sitter's head fills the
+/// circle. It was read by nothing, so the whole photo was squashed into
+/// the 81x81px shape box (his tie visible where PowerPoint shows only his
+/// chin), a measured 0.605% of the slide differing at a mean per-pixel
+/// delta of 0.916 against the real PowerPoint export; folding the rect
+/// into the crop takes that to 0.344% at a mean of 0.253.
+///
+/// Asserted on the resolved [`ImageCrop`] rather than on pixels: the
+/// conversion is exact integer arithmetic
+/// (`0.26 / 1.52 = 0.171052… -> 17105` Pct1000), where the remaining
+/// pixel diff is the unrelated resampling-kernel floor. Before the fix
+/// this shape's crop was `ImageCrop::NONE`.
+#[test]
+fn real_world_shape_blip_fill_stretch_rect_becomes_the_images_crop() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_tdf134210.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = &names[0];
+    let tree = lift_part_tree(&bytes, slide1);
+
+    let images = xenon_core::image::resolve_slide_images(&tree, &package, slide1);
+    assert_eq!(images.len(), 1, "this slide has exactly one blip-filled shape");
+    let (_id, _bytes, crop) = &images[0];
+    assert_eq!(
+        (
+            crop.l_pct1000,
+            crop.t_pct1000,
+            crop.r_pct1000,
+            crop.b_pct1000
+        ),
+        (0, 17_105, 0, 17_105),
+        "a:fillRect t/b=-26000 must resolve to a 0.26/1.52 = 17105 Pct1000 top and bottom \
+         source crop; (0,0,0,0) is the pre-fix ImageCrop::NONE"
+    );
+}

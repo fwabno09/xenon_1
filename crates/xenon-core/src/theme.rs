@@ -556,6 +556,52 @@ pub fn shape_blip_fill_rid(sp_pr_bag: &UnknownBag) -> Option<String> {
     extract_own_attr(text, blip_start, "r:embed")
 }
 
+/// A shape's own `p:spPr/a:blipFill/a:stretch/a:fillRect` -- the
+/// **destination** rect the image is stretched onto, as four
+/// `CT_RelativeRect` insets (Pct1000, `100_000` = 100%) measured inward
+/// from each side of the shape's own fill area. Negative values push that
+/// side *outward*, so the image overflows the shape and is clipped by it.
+///
+/// Returned verbatim as `[l, t, r, b]`, `0` for any absent attribute
+/// (ECMA's own default, and what a bare `<a:fillRect/>` means). `None`
+/// when the shape has no `a:blipFill`, that fill authors no `a:stretch`,
+/// or the `a:stretch` has no `a:fillRect` child -- all three meaning
+/// "stretch to exactly the fill area", which needs no adjustment at all,
+/// so callers can skip their own work entirely rather than composing an
+/// identity.
+///
+/// Same `UnknownBag`-scanning mechanism as [`shape_blip_fill_grayscl`]
+/// just below and [`shape_blip_fill_rid`] -- a shape's `a:blipFill` is
+/// not modeled at the `xenon-model` layer beyond its rel id, so this
+/// reads the preserved raw bytes.
+///
+/// Real, pixel-verified gap this closes: `Test_Examples/pptx/
+/// lo_sd_tdf134210.pptx` slide1's only shape is a `prstGeom
+/// prst="ellipse"` with `<a:stretch><a:fillRect t="-26000" b="-26000"/>
+/// </a:stretch>`, which magnifies a 156x238 portrait vertically by 52%
+/// so the head fills the circle; ignoring it squashed the whole photo
+/// into the 81x81px box (the sitter's tie visible where PowerPoint shows
+/// only his chin).
+#[must_use]
+pub fn shape_blip_fill_stretch_rect(sp_pr_bag: &UnknownBag) -> Option<[i32; 4]> {
+    let blip_fill_bytes = sp_pr_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"blipFill".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    let text = std::str::from_utf8(blip_fill_bytes).ok()?;
+    let stretch_start = find_tag_start(text, "stretch")?;
+    let stretch_end = find_tag_close(text, stretch_start, "stretch")?;
+    let stretch_text = &text[stretch_start..stretch_end];
+    let rect_start = find_tag_start(stretch_text, "fillRect")?;
+    let side = |name: &str| {
+        extract_own_attr(stretch_text, rect_start, name)
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .unwrap_or(0)
+    };
+    Some([side("l"), side("t"), side("r"), side("b")])
+}
+
 /// [`shape_blip_fill_rid`]'s own sibling: does a shape's direct `p:spPr/
 /// a:blipFill/a:blip` carry a direct `<a:grayscl/>` child — the same
 /// `EG_ColorTransform` presence check [`xenon_model::lift::
