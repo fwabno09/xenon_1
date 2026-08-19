@@ -4469,44 +4469,81 @@ fn grad_style_entry_stops_and_angle(
     parse_gs_lst_and_lin(text)
 }
 
-/// Fully resolve a shape's gradient fill: its own direct `p:spPr/
-/// a:gradFill` first ([`resolve_shape_gradient_fill`], direct properties
-/// always win), falling back to `p:style/a:fillRef` when the referenced
-/// style-matrix slot is a `gradFill` entry
-/// ([`grad_style_entry_stops_and_angle`]) -- [`resolve_shape_fill_full`]'s
-/// gradient-category sibling, same composition: for each of the entry's
-/// own stops whose color is the `phClr` placeholder, the `fillRef`'s own
-/// base color + transform ops substitute in, with the entry's own ops on
-/// that stop applied *after* (composed, not replaced) -- a stop whose
-/// own color is **not** `phClr` (a literal/scheme color the entry
-/// authored directly on that one stop, schema-legal though rare in
-/// practice) resolves on its own, the `fillRef`'s color never applying
-/// to it. The style-ref path is skipped entirely (not just "no direct
-/// gradient") when the shape has *any other* direct fill of its own
-/// ([`shape_has_any_direct_fill`] -- a direct `a:solidFill` still fully
-/// determines the shape's fill even though it isn't a gradient). `None`
-/// if neither the direct nor style-ref path resolves, or any stop's base
-/// color fails to resolve.
-#[must_use]
-pub fn resolve_shape_gradient_fill_full(
-    shape_bag: &UnknownBag,
-    sp_pr_bag: &UnknownBag,
-    theme_tree: &RawTree,
+/// Whether a shape's own direct `p:spPr/a:gradFill` -- if present at all --
+/// authors an `a:path` shade (radial/rectangular/shape-following), i.e. is
+/// *not* [`shape_grad_fill`]'s own `a:lin` kind. Used to keep the
+/// empty-`gsLst` merge below ([`resolve_shape_gradient_fill_full`]) scoped
+/// to linear gradients only -- an `a:path`-shaped direct override (with or
+/// without its own usable `a:gsLst`) is [`shape_path_grad_fill`]'s territory,
+/// a deliberately separate resolver that (per its own doc comment) does not
+/// consult `p:style/a:fillRef` at all yet.
+fn direct_grad_fill_is_path_shaped(sp_pr_bag: &UnknownBag) -> bool {
+    let Some(grad_bytes) = sp_pr_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"gradFill".as_slice()))
+        .map(|e| e.bytes.as_slice())
+    else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(grad_bytes) else {
+        return false;
+    };
+    find_tag_start(text, "path").is_some()
+}
+
+/// A shape's own direct, `a:lin`-shaped `p:spPr/a:gradFill`'s local
+/// `a:lin@ang`, when that direct element is present -- regardless of
+/// whether its own `a:gsLst` has enough stops to resolve on its own. This
+/// is the geometry half of the empty-`gsLst` merge
+/// ([`resolve_shape_gradient_fill_full`]'s own doc comment has the ECMA
+/// rationale): `Some(None)` when the direct `a:gradFill` is present but
+/// authors no `a:lin` of its own at all (a genuinely empty `<a:gradFill/>`,
+/// or one carrying only e.g. `<a:tileRect/>`) -- geometry then falls back
+/// to the style-ref's own angle, exactly as the stops do; `Some(Some(ang))`
+/// when it authors `a:lin` (with or without its own `@ang`, which itself
+/// defaults to `0` per ECMA); `None` when there is no direct `a:gradFill`
+/// at all, or it is `a:path`-shaped ([`direct_grad_fill_is_path_shaped`] --
+/// out of this merge's scope).
+fn shape_grad_fill_local_lin_angle(sp_pr_bag: &UnknownBag) -> Option<Option<i64>> {
+    let grad_bytes = sp_pr_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"gradFill".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    let text = std::str::from_utf8(grad_bytes).ok()?;
+    if direct_grad_fill_is_path_shaped(sp_pr_bag) {
+        return None; // a:path-shaped: shape_path_grad_fill's own kind
+    }
+    let angle = find_tag_start(text, "lin").map(|lin_start| {
+        extract_own_attr(text, lin_start, "ang")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0)
+    });
+    Some(angle)
+}
+
+/// Compose a theme `a:fillStyleLst` gradient entry's own stops
+/// ([`grad_style_entry_stops_and_angle`]) with a `p:style/a:fillRef`'s
+/// substituted color: for each stop whose color is the `phClr` placeholder,
+/// the `fillRef`'s own base color + transform ops substitute in, with the
+/// entry's own ops on that stop applied *after* (composed, not replaced) --
+/// a stop whose own color is **not** `phClr` (a literal/scheme color the
+/// entry authored directly on that one stop, schema-legal though rare in
+/// practice) resolves on its own, the `fillRef`'s color never applying to
+/// it. Shared by [`resolve_shape_gradient_fill_full`]'s two style-ref
+/// call sites (no direct gradient at all, and the empty-`gsLst` merge) --
+/// same stop-substitution arithmetic either way, only where the angle
+/// comes from differs between the two callers. `None` if any stop's base
+/// color fails to resolve. Sorted by `pos` (stable, so document-order ties
+/// are preserved -- spec05.tex's own step 1, same as
+/// [`resolve_shape_gradient_fill`]).
+fn compose_style_ref_gradient_stops(
+    raw_stops: &[GradientStop],
+    style_ref: &StyleFillRef,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
-) -> Option<ResolvedGradient> {
-    if let Some(g) = resolve_shape_gradient_fill(sp_pr_bag, clr_map, scheme) {
-        return Some(g);
-    }
-    if shape_has_any_direct_fill(sp_pr_bag) {
-        // See shape_has_any_direct_fill's own doc comment: a direct
-        // a:solidFill/a:blipFill/a:pattFill/a:noFill still fully
-        // determines this shape's fill -- p:style/a:fillRef must not be
-        // consulted, even though it happens to point at a gradFill slot.
-        return None;
-    }
-    let style_ref = shape_style_fill_ref(shape_bag)?;
-    let (raw_stops, angle_60000ths) = grad_style_entry_stops_and_angle(theme_tree, style_ref.idx)?;
+) -> Option<Vec<ResolvedGradientStop>> {
     let mut stops: Vec<ResolvedGradientStop> = raw_stops
         .iter()
         .map(|s| {
@@ -4526,6 +4563,85 @@ pub fn resolve_shape_gradient_fill_full(
         })
         .collect::<Option<Vec<_>>>()?;
     stops.sort_by_key(|s| s.pos);
+    Some(stops)
+}
+
+/// Fully resolve a shape's gradient fill: its own direct `p:spPr/
+/// a:gradFill` first ([`resolve_shape_gradient_fill`], direct properties
+/// always win), falling back to `p:style/a:fillRef` when the referenced
+/// style-matrix slot is a `gradFill` entry
+/// ([`grad_style_entry_stops_and_angle`]) -- [`resolve_shape_fill_full`]'s
+/// gradient-category sibling, stop-substitution composed by
+/// [`compose_style_ref_gradient_stops`]. The style-ref path is skipped
+/// entirely (not just "no direct gradient") when the shape has *any other*
+/// direct fill of its own ([`shape_has_any_direct_fill`] -- a direct
+/// `a:solidFill` still fully determines the shape's fill even though it
+/// isn't a gradient). `None` if neither the direct nor style-ref path
+/// resolves, or any stop's base color fails to resolve.
+///
+/// **Empty-`gsLst` partial override** (real-file-caught:
+/// `poi_63200.pptx` slide1 "Oval 5" -- direct `<a:gradFill flip="none"
+/// rotWithShape="1"><a:lin ang="2700000" scaled="1"/><a:tileRect/>
+/// </a:gradFill>`, no `a:gsLst`/`a:gs` at all, alongside `<p:style>
+/// <a:fillRef idx="3"><a:schemeClr val="accent1"/></a:fillRef>...`
+/// whose slot 3 is a real 3-stop `phClr` gradient): ECMA's
+/// `CT_GradientFillProperties` makes `a:gsLst` and the `a:lin`/`a:path`
+/// shade choice **independently optional** children, and this shape's
+/// own rendering in real PowerPoint is a solid mid-blue gradient, not an
+/// empty outline -- confirming an absent/short `a:gsLst` on a *direct*
+/// override is a **partial** override, not "no fill" (which is what
+/// [`shape_has_any_direct_fill`]'s blanket "any direct fill tag present
+/// suppresses the style-ref" rule previously produced here: the direct
+/// `a:gradFill` element existed, so the whole shape resolved to no fill
+/// at all). The fix: when a direct `a:lin`-shaped `a:gradFill` is present
+/// ([`shape_grad_fill_local_lin_angle`]) but [`resolve_shape_gradient_fill`]
+/// itself returned `None` (meaning that direct element's own `a:gsLst` is
+/// absent or has fewer than two stops), resolve stops from the style-ref
+/// exactly as the "no direct fill at all" path does, but use the
+/// *direct* element's own `a:lin@ang` for geometry -- falling back to the
+/// style-ref's own angle only when the direct element authors no `a:lin`
+/// of its own either (a genuinely empty `<a:gradFill/>`, ECMA-legal since
+/// the shade choice is optional there too). A direct `a:path`-shaped
+/// `a:gradFill` is excluded from this merge
+/// ([`direct_grad_fill_is_path_shaped`]/[`shape_grad_fill_local_lin_angle`]'s
+/// own `None` case) -- out of this ticket's scope, see
+/// [`shape_path_grad_fill`]'s own doc comment.
+#[must_use]
+pub fn resolve_shape_gradient_fill_full(
+    shape_bag: &UnknownBag,
+    sp_pr_bag: &UnknownBag,
+    theme_tree: &RawTree,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedGradient> {
+    if let Some(g) = resolve_shape_gradient_fill(sp_pr_bag, clr_map, scheme) {
+        return Some(g);
+    }
+    if let Some(local_angle) = shape_grad_fill_local_lin_angle(sp_pr_bag) {
+        // A direct a:lin-shaped a:gradFill is present but its own gsLst
+        // didn't resolve above -- partial override, see this function's
+        // own doc comment. Stops come from the style-ref; geometry from
+        // the direct element's own a:lin (or the style-ref's, if that
+        // direct element authors none).
+        let style_ref = shape_style_fill_ref(shape_bag)?;
+        let (raw_stops, style_angle) =
+            grad_style_entry_stops_and_angle(theme_tree, style_ref.idx)?;
+        let stops = compose_style_ref_gradient_stops(&raw_stops, &style_ref, clr_map, scheme)?;
+        return Some(ResolvedGradient {
+            stops,
+            angle_60000ths: local_angle.unwrap_or(style_angle),
+        });
+    }
+    if shape_has_any_direct_fill(sp_pr_bag) {
+        // See shape_has_any_direct_fill's own doc comment: a direct
+        // a:solidFill/a:blipFill/a:pattFill/a:noFill still fully
+        // determines this shape's fill -- p:style/a:fillRef must not be
+        // consulted, even though it happens to point at a gradFill slot.
+        return None;
+    }
+    let style_ref = shape_style_fill_ref(shape_bag)?;
+    let (raw_stops, angle_60000ths) = grad_style_entry_stops_and_angle(theme_tree, style_ref.idx)?;
+    let stops = compose_style_ref_gradient_stops(&raw_stops, &style_ref, clr_map, scheme)?;
     Some(ResolvedGradient {
         stops,
         angle_60000ths,
@@ -7058,6 +7174,53 @@ mod tests {
     }
 
     #[test]
+    fn shape_grad_fill_local_lin_angle_reads_the_angle_when_gs_lst_is_absent() {
+        let sp_pr_bag = bag_with(
+            br#"<a:gradFill flip="none" rotWithShape="1"><a:lin ang="2700000" scaled="1"/><a:tileRect/></a:gradFill>"#,
+        );
+        assert_eq!(
+            shape_grad_fill_local_lin_angle(&sp_pr_bag),
+            Some(Some(2_700_000))
+        );
+    }
+
+    #[test]
+    fn shape_grad_fill_local_lin_angle_some_none_for_a_gradfill_with_no_lin_of_its_own() {
+        let sp_pr_bag = bag_with(br#"<a:gradFill/>"#);
+        assert_eq!(
+            shape_grad_fill_local_lin_angle(&sp_pr_bag),
+            Some(None),
+            "present but no a:lin at all -- caller falls back to the style-ref's own angle"
+        );
+    }
+
+    #[test]
+    fn shape_grad_fill_local_lin_angle_none_for_no_direct_gradfill_or_a_path_shaped_one() {
+        assert_eq!(
+            shape_grad_fill_local_lin_angle(&UnknownBag::new()),
+            None,
+            "no direct a:gradFill at all"
+        );
+        let path_bag = bag_with(br#"<a:gradFill><a:path path="circle"/></a:gradFill>"#);
+        assert_eq!(
+            shape_grad_fill_local_lin_angle(&path_bag),
+            None,
+            "a:path-shaped: shape_path_grad_fill's own kind, out of this merge's scope"
+        );
+    }
+
+    #[test]
+    fn direct_grad_fill_is_path_shaped_true_only_for_an_a_path_child() {
+        assert!(!direct_grad_fill_is_path_shaped(&UnknownBag::new()));
+        assert!(!direct_grad_fill_is_path_shaped(&bag_with(
+            br#"<a:gradFill><a:lin ang="0"/></a:gradFill>"#
+        )));
+        assert!(direct_grad_fill_is_path_shaped(&bag_with(
+            br#"<a:gradFill><a:path path="circle"/></a:gradFill>"#
+        )));
+    }
+
+    #[test]
     fn resolve_shape_gradient_fill_full_substitutes_phclr_and_composes_ops_from_a_style_ref() {
         let (scheme, map) = scheme_and_map(); // accent1 = 4472C4
         let theme = grad_style_theme_tree();
@@ -7146,6 +7309,95 @@ mod tests {
                 grad.stops[1].color.b
             ),
             (0x44, 0x72, 0xC4)
+        );
+    }
+
+    /// Real-file-caught: `poi_63200.pptx` slide1 "Oval 5" -- direct
+    /// `<a:gradFill flip="none" rotWithShape="1"><a:lin ang="2700000"
+    /// scaled="1"/><a:tileRect/></a:gradFill>`, no `a:gsLst` at all,
+    /// alongside `<p:style><a:fillRef idx="2">...`. Before this fix,
+    /// `shape_has_any_direct_fill` saw the direct `a:gradFill` tag and
+    /// suppressed the style-ref path entirely, so this shape resolved to
+    /// no fill at all (an empty outline) even though real PowerPoint
+    /// paints the style-ref's own gradient with the shape's own angle.
+    #[test]
+    fn resolve_shape_gradient_fill_full_empty_gs_lst_inherits_stops_from_style_but_keeps_its_own_angle(
+    ) {
+        let (scheme, map) = scheme_and_map(); // accent1 = 4472C4
+        let theme = grad_style_theme_tree(); // slot 2: 3-stop phClr gradient, a:lin ang=16200000
+        let shape_bag = bag_with(
+            br#"<p:style><a:fillRef idx="2"><a:schemeClr val="accent1"/></a:fillRef></p:style>"#,
+        );
+        let sp_pr_bag = bag_with(
+            br#"<a:gradFill flip="none" rotWithShape="1"><a:lin ang="2700000" scaled="1"/><a:tileRect/></a:gradFill>"#,
+        );
+        let grad = resolve_shape_gradient_fill_full(&shape_bag, &sp_pr_bag, &theme, &map, &scheme)
+            .expect("merges the style-ref's stops with the direct element's own angle");
+        assert_eq!(
+            grad.angle_60000ths, 2_700_000,
+            "the direct a:lin@ang overrides the style-ref's own 16200000"
+        );
+        assert_eq!(
+            grad.stops.len(),
+            3,
+            "stops come from the style-ref's 3-stop entry, not the empty direct gsLst"
+        );
+        // Same stop-substitution arithmetic as the plain style-ref test
+        // (resolve_shape_gradient_fill_full_substitutes_phclr_and_composes_ops_from_a_style_ref)
+        // -- only the angle differs between the two.
+        let expected = apply_color_transforms(
+            (0x44, 0x72, 0xC4),
+            &[
+                ColorTransformOp::Tint(50_000),
+                ColorTransformOp::SatMod(300_000),
+            ],
+        );
+        assert_eq!(grad.stops[0].color, expected);
+    }
+
+    /// Edge case flagged in the ticket: a direct `<a:gradFill/>` with
+    /// *no* `a:lin`/`a:path` of its own at all (not even an empty one) --
+    /// geometry then falls back to the style-ref's own angle too, exactly
+    /// as if there had been no direct override, while the direct
+    /// element's mere presence still (correctly) routes through the
+    /// style-ref rather than `resolve_shape_gradient_fill`'s own `None`.
+    #[test]
+    fn resolve_shape_gradient_fill_full_a_fully_empty_gradfill_falls_back_to_the_styles_own_angle_too(
+    ) {
+        let (scheme, map) = scheme_and_map();
+        let theme = grad_style_theme_tree(); // slot 2: a:lin ang=16200000
+        let shape_bag = bag_with(
+            br#"<p:style><a:fillRef idx="2"><a:schemeClr val="accent1"/></a:fillRef></p:style>"#,
+        );
+        let sp_pr_bag = bag_with(br#"<a:gradFill/>"#);
+        let grad = resolve_shape_gradient_fill_full(&shape_bag, &sp_pr_bag, &theme, &map, &scheme)
+            .expect("still resolves via the style-ref's stops");
+        assert_eq!(
+            grad.angle_60000ths, 16_200_000,
+            "no local a:lin at all -- angle falls back to the style-ref's own"
+        );
+        assert_eq!(grad.stops.len(), 3);
+    }
+
+    /// The empty-`gsLst` merge is scoped to `a:lin`-shaped direct
+    /// overrides only ([`direct_grad_fill_is_path_shaped`]'s own doc
+    /// comment): a direct `a:path`-shaped `a:gradFill` with no usable
+    /// `a:gsLst` must NOT merge with the style-ref here -- that shade
+    /// kind is `shape_path_grad_fill`'s own separate, deliberately
+    /// non-style-ref-aware resolver, out of this ticket's scope.
+    #[test]
+    fn resolve_shape_gradient_fill_full_a_path_shaped_direct_override_does_not_merge_with_the_style_ref(
+    ) {
+        let (scheme, map) = scheme_and_map();
+        let theme = grad_style_theme_tree();
+        let shape_bag = bag_with(
+            br#"<p:style><a:fillRef idx="2"><a:schemeClr val="accent1"/></a:fillRef></p:style>"#,
+        );
+        let sp_pr_bag = bag_with(br#"<a:gradFill><a:path path="circle"/></a:gradFill>"#);
+        assert_eq!(
+            resolve_shape_gradient_fill_full(&shape_bag, &sp_pr_bag, &theme, &map, &scheme),
+            None,
+            "a:path-shaped direct overrides stay out of this merge's scope"
         );
     }
 

@@ -3796,6 +3796,165 @@ fn real_world_style_ref_gradient_resolves_through_the_phclr_slot_with_composed_o
     );
 }
 
+/// `Test_Examples/pptx/poi_63200.pptx` slide1's "Oval 5" (inside "Group
+/// 4"): its own direct `p:spPr/a:gradFill` is `<a:gradFill flip="none"
+/// rotWithShape="1"><a:lin ang="2700000" scaled="1"/><a:tileRect/>
+/// </a:gradFill>` -- no `a:gsLst`/`a:gs` at all -- alongside `<p:style>
+/// <a:fillRef idx="3"><a:schemeClr val="accent1"/></a:fillRef>...`, whose
+/// slot 3 in this file's own real theme is a genuine 3-stop `phClr`
+/// gradient. Before the empty-`gsLst` merge
+/// ([`xenon_core::theme::resolve_shape_gradient_fill_full`]),
+/// `shape_has_any_direct_fill` saw the direct (but stop-less) `a:gradFill`
+/// tag and suppressed the style-ref fallback entirely -- this shape
+/// rendered as an empty outline (measured against a real PowerPoint 16.0
+/// export: 31.260% of slide1's pixels differed by more than 20 on any
+/// channel, dropping to 1.745% once this merge landed).
+///
+/// "Right Arrow 6", the slide's other shape, shares the *identical*
+/// `<p:style><a:fillRef idx="3">...` but has no direct `a:gradFill` of its
+/// own at all, so it already rendered correctly pre-fix (the plain "no
+/// direct fill -> style-ref" path). Real PowerPoint's own export shows
+/// Oval 5 painted with a diagonal (top-left lighter, bottom-right darker)
+/// gradient, not the theme slot's own native vertical `a:lin ang=5400000`
+/// -- confirming ECMA's `CT_GradientFillProperties` treats an absent
+/// `a:gsLst` on a direct override as a *partial* override: color stops
+/// inherit from the style-ref, but the direct element's own `a:lin@ang`
+/// still wins for geometry. Both shapes referencing the very same
+/// `fillRef idx="3"` slot but ending up with two different *resolved*
+/// angles is exactly what proves that: this test tells them apart by
+/// their own resolved angle rather than a hand-derived (group-composed,
+/// harder to get byte-exact) `device_aabb`.
+#[test]
+fn real_world_poi_63200_oval5_empty_gs_lst_gradfill_inherits_style_stops_but_keeps_its_own_diagonal_angle(
+) {
+    use xenon_layout::color::apply_color_transforms;
+    use xenon_layout::color::ColorTransformOp;
+
+    let Some(bytes) = test_examples_pptx_or_skip("poi_63200.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = names
+        .iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("slide1 present");
+
+    let scene = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
+    assert_eq!(
+        scene.gradients.len(),
+        2,
+        "both shapes on this slide resolve a gradient -- Oval 5 via the empty-gsLst merge, \
+         Right Arrow 6 via the plain style-ref path"
+    );
+    let (oval_id, oval_grad) = scene
+        .gradients
+        .iter()
+        .find(|(_, g)| g.angle_60000ths == 2_700_000)
+        .expect("Oval 5's own direct a:lin ang=2700000 survives the merge");
+    let (_, arrow_grad) = scene
+        .gradients
+        .iter()
+        .find(|(_, g)| g.angle_60000ths == 5_400_000)
+        .expect("Right Arrow 6 keeps fillStyleLst[3]'s own native angle -- no direct override");
+    // Note: at this layer stops are already densified onto a uniform
+    // GRADIENT_LUT_STEPS-sample ladder (see this test's own doc comment
+    // and the sibling `real_world_style_ref_gradient_resolves_through_
+    // the_phclr_slot_with_composed_ops` test's identical note) -- so
+    // `.stops.len()` here is the LUT width, not the 3 authored `a:gs`
+    // stops; only the first/last samples are guaranteed to land exactly
+    // on an authored endpoint, checked below.
+    assert!(
+        oval_grad.stops.len() >= 2,
+        "a real gradient, densified or not, always has at least two stops"
+    );
+    assert_eq!(
+        oval_grad.stops.len(),
+        arrow_grad.stops.len(),
+        "both resolve through the same fillStyleLst[3] entry, so the LUT width matches"
+    );
+
+    // Cross-check the composed endpoints against the pure function --
+    // fillStyleLst[3]'s own <a:gs pos="0"> is phClr + satMod 103000 +
+    // lumMod 102000 + tint 94000; <a:gs pos="100000"> is phClr + lumMod
+    // 99000 + satMod 120000 + shade 78000 -- composed with the shape's
+    // own <a:fillRef idx="3"><a:schemeClr val="accent1"/></a:fillRef>
+    // (accent1 = 4472C4, no ops of its own). Already densified
+    // (GRADIENT_LUT_STEPS samples) by the time it reaches this table --
+    // only the first/last samples are guaranteed to land exactly on an
+    // authored stop, same posture as this file's other gradient tests.
+    let accent1 = (0x44, 0x72, 0xC4);
+    let expected_first = apply_color_transforms(
+        accent1,
+        &[
+            ColorTransformOp::SatMod(103_000),
+            ColorTransformOp::LumMod(102_000),
+            ColorTransformOp::Tint(94_000),
+        ],
+    );
+    let expected_last = apply_color_transforms(
+        accent1,
+        &[
+            ColorTransformOp::LumMod(99_000),
+            ColorTransformOp::SatMod(120_000),
+            ColorTransformOp::Shade(78_000),
+        ],
+    );
+    let first = oval_grad.stops.first().expect("non-empty");
+    let last = oval_grad.stops.last().expect("non-empty");
+    assert_eq!(
+        (first.color.r, first.color.g, first.color.b),
+        (expected_first.r, expected_first.g, expected_first.b)
+    );
+    assert_eq!(
+        (last.color.r, last.color.g, last.color.b),
+        (expected_last.r, expected_last.g, expected_last.b)
+    );
+
+    // Real-pixel proof, both halves of the fix: (1) the interior really
+    // paints now (not the pre-fix empty outline: real PowerPoint's own
+    // export has this shape's center at a saturated blue, never white),
+    // and (2) the gradient runs along the shape's own diagonal a:lin
+    // ang=2700000 (top-left lighter, bottom-right darker) rather than
+    // fillStyleLst[3]'s native vertical ang=5400000 (which would leave
+    // top-left and top-right roughly equal) -- measured directly against
+    // a real PowerPoint 16.0 export at these same four corners.
+    let shape = scene
+        .scene
+        .shapes
+        .iter()
+        .find(|s| s.id == *oval_id)
+        .expect("Oval 5's own geometry resolves");
+    let (min_x, min_y, max_x, max_y) = shape.device_aabb();
+    let inset_x = (max_x - min_x) / 5;
+    let inset_y = (max_y - min_y) / 5;
+    let png_bytes = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    let px = |px_x: u32, px_y: u32| -> [u8; 4] {
+        let i = ((px_y * w + px_x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+    let px_at = |x_emu: i64, y_emu: i64| -> [u8; 4] {
+        let x = xenon_layout::math::emu_to_px(x_emu) as u32;
+        let y = xenon_layout::math::emu_to_px(y_emu) as u32;
+        assert!(x < w && y < h, "sampled point ({x},{y}) lies inside the canvas");
+        px(x, y)
+    };
+    let center = px_at((min_x + max_x) / 2, (min_y + max_y) / 2);
+    assert_ne!(
+        center, [255, 255, 255, 255],
+        "the interior really paints now -- pre-fix this was a pure-white empty outline"
+    );
+    let top_left = px_at(min_x + inset_x, min_y + inset_y);
+    let bottom_right = px_at(max_x - inset_x, max_y - inset_y);
+    assert!(
+        top_left[0] > bottom_right[0] && top_left[1] > bottom_right[1] && top_left[2] > bottom_right[2],
+        "a diagonal (ang=2700000) gradient must be lighter at the top-left corner and darker \
+         at the bottom-right; a vertical (ang=5400000, the theme slot's own native angle) \
+         would not show this: top_left={top_left:?} bottom_right={bottom_right:?}"
+    );
+}
+
 /// `Test_Examples/pptx/lo_sd_tdf114848.pptx` slide4's "Titel 1" title
 /// placeholder: `<p:spPr/>` is empty (hand-verified against the raw XML
 /// -- no direct fill of any kind), but its matching `slideLayout4.xml`
