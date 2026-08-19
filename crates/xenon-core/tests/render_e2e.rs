@@ -9416,3 +9416,168 @@ fn real_world_theme_shapes_reference_slide1_paints_a_cylinder_and_a_face_not_two
          mid-width"
     );
 }
+
+/// Real-fixture, real-pixel proof for the `a:br` forced-line-break fix
+/// (ECMA-376 §21.1.2.2.1 `CT_TextLineBreak`). `Test_Examples/pptx/
+/// poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx` slide1's title
+/// placeholder ("Rectangle 2", `p:ph type="ctrTitle"`, `<p:cNvPr
+/// id="2051"/>`, hand-verified directly against the raw slide XML) authors
+/// one paragraph as `<a:r>Math 260</a:r><a:br><a:rPr .../></a:br><a:r>
+/// Foundations of Geometry</a:r>`. Real PowerPoint (hand-verified 16.0 COM
+/// export) renders this as two lines, "Math 260" then "Foundations of
+/// Geometry", right-aligned. Before this fix, Xenon's `ResolvedTextRun`
+/// dropped which run was `a:br` entirely, so `build_glyph_runs` /
+/// `wrap_multi_run_paragraph` silently concatenated all three runs into
+/// one string with no space or break at all ("Math 260Foundations of
+/// Geometry") and wrapped it wherever `greedy_fill_lines` happened to land
+/// -- not at the authored break.
+#[test]
+fn geomlec1_title_a_br_paints_two_distinct_lines_not_one_merged_run() {
+    let Some(bytes) =
+        test_examples_pptx_or_skip("poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx")
+    else {
+        return;
+    };
+    let part_name = "/ppt/slides/slide1.xml";
+    let title_id = ObjectId::derive_shape(part_name, 2051);
+
+    let scene = resolve_slide_scene_with_theme(&bytes, part_name).expect("resolves");
+
+    // Model/resolve layers: this paragraph must lift/resolve to exactly
+    // the three runs the raw XML authors, in document order, with the
+    // middle one correctly flagged as a hard break -- the
+    // `ResolvedTextRun::is_line_break` plumbing this fix adds.
+    let title_runs: Vec<_> = scene
+        .text_runs
+        .iter()
+        .filter(|r| r.shape_id == title_id && r.paragraph_index == 0)
+        .collect();
+    assert_eq!(
+        title_runs.len(),
+        3,
+        "title paragraph must resolve to exactly 3 runs (text/break/text): {title_runs:?}"
+    );
+    assert_eq!(title_runs[0].text, "Math 260");
+    assert!(!title_runs[0].is_line_break);
+    assert_eq!(title_runs[1].text, "");
+    assert!(
+        title_runs[1].is_line_break,
+        "the middle run is the paragraph's own <a:br/>: {:?}",
+        title_runs[1]
+    );
+    assert_eq!(title_runs[2].text, "Foundations of Geometry");
+    assert!(!title_runs[2].is_line_break);
+
+    let color = title_runs[0].color;
+    assert_eq!(
+        title_runs[2].color, color,
+        "both text runs share one resolved color (same rPr chain, no \
+         direct color authored on either) -- sanity check before using it \
+         as a pixel signature below"
+    );
+
+    let shape = scene
+        .scene
+        .shapes
+        .iter()
+        .find(|s| s.id == title_id)
+        .expect("title shape is part of the resolved scene");
+    let (emu_min_x, emu_min_y, emu_max_x, emu_max_y) = shape.device_aabb();
+    let px = |emu: i64| -> i64 { xenon_layout::math::emu_to_px_scaled(emu, SCALE_FX_ONE) };
+    let (min_x, min_y, max_x, max_y) =
+        (px(emu_min_x), px(emu_min_y), px(emu_max_x), px(emu_max_y));
+
+    let png_bytes =
+        render_slide_png_with_theme(&bytes, part_name, SCALE_FX_ONE).expect("renders");
+    let (width, height, pixels) = decode_png(&png_bytes);
+
+    // Row-by-row ink profile, restricted to the title shape's own resolved
+    // box: a row "has ink" when at least 3 of its own pixels there are an
+    // *exact* match for the run's own resolved (opaque) text color -- real,
+    // not a fuzzy background-vs-text heuristic, because a full-coverage
+    // glyph-interior pixel composites to precisely `src_rgb` at
+    // `src_a == 255` (standard alpha-over), and this fixture's own
+    // background is a busy scanned-manuscript photo that a fuzzy
+    // "non-background" test would trip on constantly.
+    let row_ink_count = |y: i64| -> u32 {
+        if y < 0 || y >= i64::from(height) {
+            return 0;
+        }
+        let mut count = 0u32;
+        for x in min_x.max(0)..max_x.min(i64::from(width)) {
+            let i = ((y as u32 * width + x as u32) * 4) as usize;
+            let p = &pixels[i..i + 4];
+            if p[0] == color.r && p[1] == color.g && p[2] == color.b && p[3] == color.a {
+                count += 1;
+            }
+        }
+        count
+    };
+
+    // Contiguous ink rows, merging across small (<=3px) internal gaps so
+    // one text line's own descenders/crossbars (real per-row gaps inside a
+    // single line of glyphs) don't fracture it into spurious extra bands --
+    // only a real inter-line gap survives as a band boundary.
+    let mut bands: Vec<(i64, i64)> = Vec::new();
+    let mut gap = 0i64;
+    for y in min_y..=max_y {
+        if row_ink_count(y) >= 3 {
+            match bands.last_mut() {
+                Some(last) if gap <= 3 => last.1 = y,
+                _ => bands.push((y, y)),
+            }
+            gap = 0;
+        } else {
+            gap += 1;
+        }
+    }
+
+    assert_eq!(
+        bands.len(),
+        2,
+        "the real rendered PNG must show exactly two distinct rows of this \
+         run's own resolved text color inside the title shape's own box -- \
+         one merged run (the pre-fix bug) collapses to a different band \
+         count here (the width check below also independently catches a \
+         wrong split point that happened to still land on 2 bands): \
+         bands={bands:?} box=({min_x},{min_y})-({max_x},{max_y}) \
+         color={color:?}"
+    );
+    let line_gap = bands[1].0 - bands[0].1;
+    assert!(
+        line_gap > 5,
+        "the two lines must be separated by a real inter-line gap, not \
+         merely adjacent glyph rows of one wrapped line: {line_gap}px \
+         (bands={bands:?})"
+    );
+
+    // The split point itself: "Math 260" is a much shorter string than
+    // "Foundations of Geometry", so the first line's own ink must be
+    // meaningfully narrower than the second's -- this is what actually
+    // rules out "wrapped into 2 lines, but at the wrong character" (a bug
+    // that would also produce exactly 2 bands with a real gap between
+    // them).
+    let band_width = |y0: i64, y1: i64| -> i64 {
+        let mut lo = i64::MAX;
+        let mut hi = i64::MIN;
+        for y in y0.max(0)..=y1.min(i64::from(height) - 1) {
+            for x in min_x.max(0)..max_x.min(i64::from(width)) {
+                let i = ((y as u32 * width + x as u32) * 4) as usize;
+                let p = &pixels[i..i + 4];
+                if p[0] == color.r && p[1] == color.g && p[2] == color.b && p[3] == color.a {
+                    lo = lo.min(x);
+                    hi = hi.max(x);
+                }
+            }
+        }
+        (hi - lo).max(0)
+    };
+    let width0 = band_width(bands[0].0, bands[0].1);
+    let width1 = band_width(bands[1].0, bands[1].1);
+    assert!(
+        width1 > width0 * 3 / 2,
+        "\"Foundations of Geometry\" (line 2, {width1}px) must be \
+         meaningfully wider than \"Math 260\" (line 1, {width0}px) -- a \
+         wrong split point would not reproduce this ratio"
+    );
+}
