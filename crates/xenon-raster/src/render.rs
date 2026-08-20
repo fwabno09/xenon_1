@@ -603,6 +603,35 @@ fn decode_paintable_image(raw_bytes: &[u8], crop: ImageCrop) -> Option<ImagePain
     }
 }
 
+/// A painted quad's own **pre-rotation** width/height, recovered as the
+/// lengths of its top and left edges — `quad.corners` is always
+/// `[top-left, top-right, bottom-right, bottom-left]` *of the shape's own
+/// local box*, so `|tr - tl|` and `|bl - tl|` are that box's width and
+/// height with every ancestor group's (possibly non-uniform) scale and
+/// the render `scale_fx` folded in, and with rotation/flips folded out
+/// (neither changes an edge length).
+///
+/// Returned in 1/256-px units so a small shape keeps sub-pixel precision
+/// through the `i64` signature `PathKind::arrow_points` and its siblings
+/// use; those functions read only the *ratio* of the two, so the unit is
+/// arbitrary as long as both share it. `None` for a degenerate
+/// (zero-area or non-finite) quad, so callers can fall back to
+/// `ResolvedShape::local_ext` rather than divide by zero.
+fn quad_edge_extent(quad: &QuadPath) -> Option<(i64, i64)> {
+    let [(tlx, tly), (trx, try_), _, (blx, bly)] = quad.corners;
+    let w = ((trx - tlx).powi(2) + (try_ - tly).powi(2)).sqrt();
+    let h = ((blx - tlx).powi(2) + (bly - tly).powi(2)).sqrt();
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let (w, h) = ((w * 256.0).round() as i64, (h * 256.0).round() as i64);
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    Some((w, h))
+}
+
 /// Runs the whole paint pipeline (geometry resolution through every
 /// shape's own fill/gradient/stroke/glyph-run/image paint, RN-REQ-17
 /// z-order) and hands back the finalized straight-alpha RGBA8 pixel
@@ -699,35 +728,6 @@ fn decode_paintable_image(raw_bytes: &[u8], crop: ImageCrop) -> Option<ImagePain
 /// richest `..._line_ends_and_shadows` entry points below (extended in
 /// place, same posture as `soft_edges` just above) pass a real list.
 #[allow(clippy::too_many_arguments)]
-/// A painted quad's own **pre-rotation** width/height, recovered as the
-/// lengths of its top and left edges — `quad.corners` is always
-/// `[top-left, top-right, bottom-right, bottom-left]` *of the shape's own
-/// local box*, so `|tr - tl|` and `|bl - tl|` are that box's width and
-/// height with every ancestor group's (possibly non-uniform) scale and
-/// the render `scale_fx` folded in, and with rotation/flips folded out
-/// (neither changes an edge length).
-///
-/// Returned in 1/256-px units so a small shape keeps sub-pixel precision
-/// through the `i64` signature `PathKind::arrow_points` and its siblings
-/// use; those functions read only the *ratio* of the two, so the unit is
-/// arbitrary as long as both share it. `None` for a degenerate
-/// (zero-area or non-finite) quad, so callers can fall back to
-/// `ResolvedShape::local_ext` rather than divide by zero.
-fn quad_edge_extent(quad: &QuadPath) -> Option<(i64, i64)> {
-    let [(tlx, tly), (trx, try_), _, (blx, bly)] = quad.corners;
-    let w = ((trx - tlx).powi(2) + (try_ - tly).powi(2)).sqrt();
-    let h = ((blx - tlx).powi(2) + (bly - tly).powi(2)).sqrt();
-    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
-        return None;
-    }
-    #[allow(clippy::cast_possible_truncation)]
-    let (w, h) = ((w * 256.0).round() as i64, (h * 256.0).round() as i64);
-    if w <= 0 || h <= 0 {
-        return None;
-    }
-    Some((w, h))
-}
-
 fn paint_scene(
     resolved: &ResolvedScene,
     fills: &[(ObjectId, Rgba8)],
@@ -2214,6 +2214,11 @@ fn paint_tiled_background(
     // of tile sizes the previous integer formulation rejected (it tested
     // the *rounded* device-pixel size against `<= 0`), so the degenerate
     // -`sx`/`sy` fallback-to-stretch behaviour is unchanged.
+    // `#[allow]`ed deliberately: the negated `>=` is what makes NaN fall
+    // into the `return false` arm (every comparison against NaN is false,
+    // so `!(x >= 0.5)` is true for NaN while `x < 0.5` is not). Clippy's
+    // suggested rewrite would silently let a NaN tile size through.
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
     if !(tile_w_f32 >= 0.5) || !(tile_h_f32 >= 0.5) {
         return false; // also catches NaN, which `>=` reports as false
     }

@@ -1278,7 +1278,7 @@ mod tests {
             let got = (sample.r, sample.g, sample.b);
             for (g, w) in [(got.0, want.0), (got.1, want.1), (got.2, want.2)] {
                 assert!(
-                    i32::from(g).abs_diff(i32::from(w)) <= 1,
+                    i32::from(g).abs_diff(w) <= 1,
                     "{label}: {got:?} is not within one level of PowerPoint's {want:?}"
                 );
             }
@@ -1607,7 +1607,12 @@ mod tests {
     /// exact rather than approximate.
     #[test]
     fn gamma_and_inv_gamma_round_trip_to_the_input_colour() {
-        for base in [(0u8, 0u8, 0u8), (0x00, 0x66, 0xCC), (255, 255, 255), (17, 200, 90)] {
+        for base in [
+            (0u8, 0u8, 0u8),
+            (0x00, 0x66, 0xCC),
+            (255, 255, 255),
+            (17, 200, 90),
+        ] {
             let out = apply_color_transforms(
                 base,
                 &[ColorTransformOp::Gamma, ColorTransformOp::InvGamma],

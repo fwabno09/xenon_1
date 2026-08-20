@@ -62,13 +62,14 @@ use crate::table_style::{
 };
 use crate::text::{
     default_line_pitch_emu, line_spacing_to_emu, resolve_slide_paragraph_aligns_with_chain,
-    resolve_slide_paragraph_bullets_with_chain, resolve_slide_paragraph_spacing_with_chain, resolve_slide_run_styles,
-    resolve_slide_run_styles_with_chain, resolve_slide_text_insets_with_chain,
-    resolve_slide_text_insets_with_chain_and_master_tx_styles,
-    resolve_slide_text_runs_with_chain, shape_line_top_offset_emu, spacing_to_emu,
-    win_ascent_descent_ratios_pct1000, ResolvedParagraphAlign, ResolvedParagraphBullet,
-    ResolvedParagraphSpacing, ResolvedRunStyle, ResolvedTextRun, TextInsets, DEFAULT_INSET_B_EMU,
-    DEFAULT_INSET_L_EMU, DEFAULT_INSET_R_EMU, DEFAULT_INSET_T_EMU, DEFAULT_SZ_CENTIPT,
+    resolve_slide_paragraph_bullets_with_chain, resolve_slide_paragraph_spacing_with_chain,
+    resolve_slide_run_styles, resolve_slide_run_styles_with_chain,
+    resolve_slide_text_insets_with_chain,
+    resolve_slide_text_insets_with_chain_and_master_tx_styles, resolve_slide_text_runs_with_chain,
+    shape_line_top_offset_emu, spacing_to_emu, win_ascent_descent_ratios_pct1000,
+    ResolvedParagraphAlign, ResolvedParagraphBullet, ResolvedParagraphSpacing, ResolvedRunStyle,
+    ResolvedTextRun, TextInsets, DEFAULT_INSET_B_EMU, DEFAULT_INSET_L_EMU, DEFAULT_INSET_R_EMU,
+    DEFAULT_INSET_T_EMU, DEFAULT_SZ_CENTIPT,
 };
 use crate::theme::{
     apply_lightrig_fill_brightness, read_clr_map, read_color_scheme, read_font_scheme,
@@ -2383,16 +2384,15 @@ fn resolve_slide_render_inputs(
             )
         })
         .collect();
-    let mut glyph_runs: Vec<(ObjectId, GlyphRunPaint)> =
-        build_glyph_runs(
-            text_runs,
-            &run_styles,
-            &paragraph_aligns,
-            &text_insets,
-            &paragraph_spacing,
-            &paragraph_bullets,
-            &scene,
-        );
+    let mut glyph_runs: Vec<(ObjectId, GlyphRunPaint)> = build_glyph_runs(
+        text_runs,
+        &run_styles,
+        &paragraph_aligns,
+        &text_insets,
+        &paragraph_spacing,
+        &paragraph_bullets,
+        &scene,
+    );
     // Table cells: brand-new synthetic shapes/strokes/glyph runs (never
     // replacing anything already resolved above) -- see
     // `table_cell_paint_additions`'s own doc comment for the exact v1

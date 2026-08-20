@@ -4,6 +4,149 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Fidelity-drive integration** (branch `fidelity-drive/integration`,
+  isolated worktree off `b7a5b93`, 2026-08-20): merged all ten of this
+  session's feature branches into one branch for the 135-fixture
+  re-measurement. **No new functionality** — every feature was already
+  built and individually verified against real PowerPoint on its own
+  branch; this run only combines them correctly.
+
+  **Merge order** (subsystems first, then the fidelity shards, one at a
+  time, `cargo build --workspace` green after each): `subsystem/charts`,
+  `subsystem/smartart`, `subsystem/emf-activex`,
+  `subsystem/3d-wordart-geom`, `subsystem/fonts-and-skipped`,
+  `fidelity-drive/shard1`..`shard5`.
+
+  **Clean or near-clean**: `subsystem/charts` (auto-merge, no
+  conflicts), `subsystem/fonts-and-skipped` (docs only, clean),
+  `subsystem/emf-activex` (only `docs/PROGRESS.md` conflicted). Its
+  vendored second copy of the Carlito assets under
+  `crates/xenon-raster/assets/fonts/` is preserved deliberately, per that
+  branch's own layering rationale.
+
+  **Two branches had their line endings clobbered by tooling.**
+  `fidelity-drive/shard4` rewrote `xenon-core/src/render.rs`,
+  `xenon-core/src/theme.rs` and `xenon-raster/src/render.rs` LF-only, and
+  `shard5` did the same to `xenon-core/src/render.rs`, where their own
+  merge base `aca25dd` and every sibling branch use CRLF. Every line then
+  differs byte-for-byte and the three-way merge degenerates into a single
+  whole-file conflict with no reviewable content diff. Fixed by
+  re-CRLF'ing those files on two fixup branches
+  (`fidelity-drive/shard4-crlf`, `fidelity-drive/shard5-crlf`, one
+  no-functional-change commit each) and merging *those*, which reduced
+  shard4 to 25 real hunks and shard5 to 20.
+
+  **The five fidelity shards all branched from `aca25dd`, 27 commits
+  behind this integration base**, and several of the things they
+  implement had independently landed on master in that window. That
+  produced a class of merge hazard worth recording: git auto-merged both
+  implementations side by side, syntactically valid, semantically wrong.
+  Caught and fixed: a duplicated, shadowed `background_gradient` binding
+  and duplicate struct fields/parameters in `render.rs` (shard1 and
+  shard3 each re-added what `687b864` already had); duplicate
+  `bg_grad_fill`/`resolve_slide_background_gradient` in `theme.rs`;
+  duplicate `apply_duotone` in `xenon-raster/src/image.rs`, spliced
+  *between* `apply_grayscale`'s doc comment and its own definition;
+  duplicate `Gamma`/`InvGamma` enum variants plus unreachable match arms
+  in `xenon-layout/src/color.rs`; duplicate `SpacingSlot` +
+  `lst_style_lvl_spacing` + `master_tx_style_spacing` sets in `text.rs`;
+  two stray duplicated `#[test]` attributes and one silently *lost*
+  `#[test]` (a test that had stopped running).
+
+  **Genuine same-function overlaps, resolved by reading both sides**:
+
+  - *Slide-background gradient chain*. shard1's version closes a gap the
+    base's own doc comment discloses: a level whose `p:bg` resolves a
+    plain colour now ends the walk (`p:bgPr`'s `EG_FillProperties` is a
+    choice group), instead of letting a deeper level's gradient paint
+    over a shallower level's solid fill. Kept the base's richer
+    documentation, adopted shard1's blocking rule, threaded `theme_raw`
+    through for the `p:bgRef` half of it.
+  - *Bold/italic inheritance* (shard1 vs shard3, flagged as a likely
+    duplicate — it was). shard1 covered the master `p:txStyles` tier and
+    the `on`/`off` lexical forms but mapped any unrecognized spelling to
+    a fabricated `false`; shard3 returned `Option` (unparseable keeps the
+    walk going) but knew only `1`/`0`/`true`/`false`. The merged
+    `parse_xsd_bool` is shard3's non-fabricating contract over shard1's
+    fuller lexical space, and shard1's own-`a:lstStyle` tier 0 was folded
+    into shard3's resolve-at-source walk so a non-placeholder shape still
+    reaches it.
+  - *Paragraph spacing chain* (shard1 vs shard4, same shape). Kept
+    shard4's resolve-at-source walk, dropped shard1's redundant
+    post-pass, and folded shard1's document-order `spcPct`/`spcPts` rule
+    (which matches `xenon_model::lift`'s typed path) into the survivor.
+  - *`a:lnSpc` percentage basis*. The base reads a `spcPct` as a
+    percentage of the flat measured 1.2em pitch; shard2 sharpened that to
+    the paragraph font's own real line height. Both kept, composed:
+    `line_spacing_to_emu` uses per-font metrics when the font is known
+    and now degrades to `spacing_to_emu`'s 1.2em pitch (not the bare em)
+    when it is not, so there is still exactly one definition of "one
+    line". Three test expectations were re-derived through the helper
+    rather than re-encoding a stale constant.
+  - *Table cell borders*. Two incompatible models: `664052e` replaced
+    per-cell stroking with one shared grid line per boundary at its true
+    subpixel position; shard5 resolves a real per-cell border opinion
+    from `a:tcStyle/a:tcBdr` (the only way a table asking for NO border
+    renders correctly). Applying both would paint every border twice, so
+    they are composed **by regime**: a table where any cell resolves a
+    style-derived opinion takes shard5's per-cell strokes (carrying the
+    base's subpixel `StrokeStyle`) and suppresses the shared grid; a
+    table with no such opinion keeps the base's grid byte-identical.
+  - *`a:br` hard breaks* (shard1 `hard_break` vs shard4 `is_line_break`):
+    the same field twice, unified on `hard_break`.
+  - *Superseded, not merged*: shard2's `p:otherStyle` colour tier for
+    non-placeholder shapes. The integration base's own `b7a5b93`
+    re-measured that same fixture (`lo_sd_tdf123684.pptx`) and found the
+    colour comes from `p:defaultTextStyle`, not `p:otherStyle`; shard2
+    had replaced the test pinning that, so the base's test was restored
+    with an integration note. Likewise shard2's raw-`FillRef` duotone
+    design lost to the base's already-resolved `ResolvedDuotone`, with
+    shard2's document-order regression test adapted to the surviving
+    signature rather than deleted.
+
+  **Also merged as ordinary unions** (both sides additive, verified by
+  reading the merged result rather than trusting the absence of
+  markers): chart + SmartArt synthetic-shape appends in
+  `resolve_slide_render_inputs`; `GlyphTextureFill`/`highlight`/`shadow`
+  fields across every synthetic `GlyphRunPaint` construction site;
+  SmartArt `dsp:txXfrm` offset composed with shard1's `a:bodyPr`
+  anchor/align/insets (independent contributions to one origin, not
+  alternatives); the `a:tile` native-DPI step composed with the
+  background `a:duotone` recolor.
+
+  **Verification**: `cargo build --workspace --all-targets` clean (no
+  warnings beyond the four pre-existing `xenon-model/src/lift.rs`
+  dead-code ones); `cargo test --workspace` **2596 passed, 0 failed**
+  across 120 suites.
+
+  **Clippy/fmt gates are NOT green, and were not green at `b7a5b93`
+  either** — `clippy.toml` and `rustfmt.toml` both still carry their
+  "component is not yet installed on this machine ... do not claim the
+  gate green until a real run" notes, and this is that first real run.
+  What it found, all of it pre-existing rather than merge-induced:
+  `cargo clippy --workspace --all-targets -- -D warnings` reports 4
+  dead-code functions in `xenon-model/src/lift.rs` (definition-only at
+  `b7a5b93` too) plus 18 lints in `xenon-raster` — 5 in `backend.rs`, 3
+  in `scene.rs`, 1 in `render.rs`, all on source lines byte-identical to
+  `b7a5b93`, and 8 in the brand-new `metafile/` module exactly as
+  `subsystem/emf-activex` authored it. Fixed here, because they were in
+  files this run actually conflict-resolved: a **lost
+  `#[allow(clippy::too_many_arguments)]` on `paint_scene`** (the merge
+  spliced `quad_edge_extent` in between that attribute and the function
+  it annotates, so `paint_scene` silently lost its doc comment too — both
+  restored), a `useless_conversion` in a shard3 test, and shard5's
+  deliberate `!(x >= 0.5)` NaN guard (annotated with its reason rather
+  than rewritten, since clippy's suggestion would let NaN through).
+  `cargo fmt --check` cannot be green at all while the tree is CRLF:
+  `rustfmt.toml` pins `newline_style = "Unix"`, so rustfmt rewrites any
+  file it touches end-to-end. Formatting was therefore fixed by hand only
+  where this run's own conflict resolution introduced it (three sites);
+  the rest is branch-authored style, deliberately left rather than
+  triggering the exact whole-file LF churn that made shard4/shard5
+  unmergeable. **Resolving the CRLF-vs-`newline_style` contradiction is
+  its own task and should be done before the fmt gate is enforced.**
+
+  Next: re-measure the full 135-fixture corpus against this branch.
 - **Hundred-thirty-sixth run** (branch `subsystem/charts`, isolated
   worktree off `b7a5b93`): real chart rendering
   (`p:graphicFrame`/`a:graphicData uri=".../drawingml/2006/chart"`,
