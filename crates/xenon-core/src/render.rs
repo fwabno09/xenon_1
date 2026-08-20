@@ -59,7 +59,9 @@ use crate::table_style::{read_table_style_list_for_presentation, resolve_cell_fi
 use crate::text::{
     default_line_pitch_emu, resolve_slide_paragraph_aligns_with_chain,
     resolve_slide_paragraph_bullets_with_chain, resolve_slide_paragraph_spacing,
-    resolve_slide_run_styles, resolve_slide_text_insets_with_chain,
+    resolve_slide_paragraph_spacing_with_chain,
+    resolve_slide_run_styles, resolve_slide_run_styles_with_chain,
+    resolve_slide_text_insets_with_chain,
     resolve_slide_text_runs_with_chain, shape_line_top_offset_emu, spacing_to_emu,
     win_ascent_descent_ratios_pct1000, ResolvedParagraphAlign, ResolvedParagraphBullet,
     ResolvedParagraphSpacing, ResolvedRunStyle, ResolvedTextRun, TextInsets, DEFAULT_INSET_L_EMU,
@@ -1070,6 +1072,30 @@ pub fn resolve_slide_scene_with_theme(
     // hoisted above for `fills`/`strokes`.
     let background =
         resolve_slide_background(tree, layout_raw, master_raw, theme_raw, &clr_map, &scheme);
+    // `background`'s own *gradient*-fill sibling (`p:bg/p:bgPr/a:gradFill`,
+    // [`SlideSceneWithFills::background_gradient`]'s own doc comment) --
+    // a third, independent chain alongside the solid-color one just above
+    // and `background_image`'s own picture chain, reusing the identical
+    // already-parsed `tree`/`layout_raw`/`master_raw` and the
+    // already-computed total-with-defaults `clr_map`/`scheme`. `theme_raw`
+    // is threaded in for the choice-group blocking rule only (a level
+    // whose own `p:bg` resolves a plain *color* -- including through a
+    // `p:bgRef` style-matrix slot, which is the one part that needs the
+    // theme -- ends the walk with `None` rather than letting a deeper
+    // level's gradient paint over it); the gradient's own stops remain
+    // direct `p:bgPr` properties with no style-matrix indirection of
+    // their own ([`resolve_slide_background_gradient`]'s own doc
+    // comment). Densified through exactly the same
+    // `densify_resolved_gradient` every shape gradient goes through
+    // (`densify_resolved_gradients` is that same function mapped over an
+    // id-keyed list), never a second copy of that conversion, and
+    // converted to the raster backend's own straight-`Rgba8` form
+    // immediately -- the same "convert once, early" posture the per-shape
+    // `gradients` below already has.
+    let background_gradient: Option<LinearGradient> = resolve_slide_background_gradient(
+        tree, layout_raw, master_raw, theme_raw, &clr_map, &scheme,
+    )
+    .map(densify_resolved_gradient);
     // `background`'s own picture-fill sibling (`p:bg/p:bgPr/a:blipFill`,
     // [`SlideSceneWithFills::background_image`]'s own doc comment) --
     // reuses the same already-parsed `tree`/`layout_raw`/`master_raw` and
@@ -1092,24 +1118,6 @@ pub fn resolve_slide_scene_with_theme(
             Some((bytes, tile, fill_rect, duotone)) => (Some(bytes), tile, fill_rect, duotone),
             None => (None, None, BgFillRect::ZERO, None),
         };
-
-    // `background`'s own *gradient*-fill sibling (`p:bg/p:bgPr/a:gradFill`,
-    // [`SlideSceneWithFills::background_gradient`]'s own doc comment) --
-    // a third, independent chain alongside the solid-color one just above
-    // and `background_image`'s own picture chain, reusing the identical
-    // already-parsed `tree`/`layout_raw`/`master_raw` and the
-    // already-computed total-with-defaults `clr_map`/`scheme`. Needs no
-    // theme tree at all (unlike the per-shape `gradients` below): a
-    // background gradient's own stops are direct `p:bgPr` properties only,
-    // no `p:style/a:fillRef` style-matrix indirection yet
-    // ([`resolve_slide_background_gradient`]'s own doc comment), so there
-    // is no theme-dependent tier here to degrade. Densified and converted
-    // to the raster backend's own straight-`Rgba8` form immediately,
-    // the same "convert once, early" posture the per-shape `gradients`
-    // below already has.
-    let background_gradient: Option<LinearGradient> =
-        resolve_slide_background_gradient(tree, layout_raw, master_raw, &clr_map, &scheme)
-            .map(densify_resolved_background_gradient);
 
     // Direct a:gradFill, a p:style/a:fillRef pointing at a gradFill
     // style-list slot, or (absent both) the matching layout/master
@@ -1203,7 +1211,13 @@ pub fn resolve_slide_scene_with_theme(
     // (both slots `None`), which reproduces the pre-theme-awareness
     // Carlito fallback exactly, same best-effort posture as `scheme`.
     let font_scheme = theme_raw.map(read_font_scheme).unwrap_or_default();
-    let mut run_styles = resolve_slide_run_styles(&lifted.tree, &font_scheme);
+    let mut run_styles = resolve_slide_run_styles_with_chain(
+        &lifted.tree,
+        layout_tree.as_ref(),
+        master_tree.as_ref(),
+        master_raw,
+        &font_scheme,
+    );
     // `master_raw` doubles as the master `p:txStyles` alignment/bullet
     // chain's own source too (the same reuse `text_runs` above already
     // documents for the sibling size tier), and `layout_tree`/
@@ -1238,7 +1252,12 @@ pub fn resolve_slide_scene_with_theme(
         layout_tree.as_ref(),
         master_tree.as_ref(),
     );
-    let mut paragraph_spacing = resolve_slide_paragraph_spacing(&lifted.tree);
+    let mut paragraph_spacing = resolve_slide_paragraph_spacing_with_chain(
+        &lifted.tree,
+        layout_tree.as_ref(),
+        master_tree.as_ref(),
+        master_raw,
+    );
     let mut paragraph_bullets = resolve_slide_paragraph_bullets_with_chain(
         &lifted.tree,
         layout_tree.as_ref(),
@@ -1568,40 +1587,17 @@ fn densify_resolved_gradients(
     list: Vec<(ObjectId, ResolvedGradient)>,
 ) -> Vec<(ObjectId, LinearGradient)> {
     list.into_iter()
-        .map(|(id, grad)| {
-            let dense = densify_gradient_stops(&grad.stops, GRADIENT_LUT_STEPS);
-            let stops = dense
-                .into_iter()
-                .map(|s| GradientStop {
-                    pos: s.pos,
-                    color: Rgba8 {
-                        r: s.color.r,
-                        g: s.color.g,
-                        b: s.color.b,
-                        a: s.color.a,
-                    },
-                })
-                .collect();
-            (
-                id,
-                LinearGradient {
-                    stops,
-                    angle_60000ths: grad.angle_60000ths,
-                },
-            )
-        })
+        .map(|(id, grad)| (id, densify_resolved_gradient(grad)))
         .collect()
 }
 
-/// [`densify_resolved_gradients`]'s own singular sibling for the slide
-/// **background** gradient ([`SlideSceneWithFills::background_gradient`],
-/// [`resolve_slide_background_gradient`]'s own resolved output) — the
-/// identical densify-then-convert-to-straight-[`Rgba8`] step, minus the
-/// `(ObjectId, _)` pairing every per-shape gradient list carries: a
-/// canvas-wide background gradient has no owning shape id to pair with,
-/// so this takes and returns one bare [`ResolvedGradient`]/[`LinearGradient`]
-/// rather than a `Vec` of them.
-fn densify_resolved_background_gradient(grad: ResolvedGradient) -> LinearGradient {
+/// [`densify_resolved_gradients`]' own single-gradient core, split out so
+/// the whole-slide background gradient
+/// ([`SlideSceneWithFills::background_gradient`] -- one gradient, with no
+/// `ObjectId` to key it by, since a background is not a shape) runs the
+/// identical densify + straight-alpha conversion rather than a second
+/// copy that could drift from the per-shape one.
+fn densify_resolved_gradient(grad: ResolvedGradient) -> LinearGradient {
     let dense = densify_gradient_stops(&grad.stops, GRADIENT_LUT_STEPS);
     let stops = dense
         .into_iter()
@@ -2867,18 +2863,106 @@ fn diagram_paint_additions(
                 .tx_off_emu
                 .map_or((0, 0), |(tx, ty)| (tx - dsp.off_emu.0, ty - dsp.off_emu.1));
 
+            // `dsp:txBody`'s own `a:bodyPr@anchor`/`@?Ins` and first
+            // `a:pPr@algn` (`ResolvedDiagramShape::anchor`/`align`/
+            // `insets`). PowerPoint's diagram-drawing fallback authors
+            // `anchor="ctr"` + `algn="ctr"` + large explicit insets on
+            // every node shape, and painting them at a flat top-left
+            // inset instead was the entire visible defect on
+            // `Test_Examples/pptx/lo_oox_smartart-groupshape.pptx`
+            // slide1 (its "A"/"B" labels sat in each box's top-left
+            // corner where PowerPoint centres them both ways).
+            //
+            // Deliberately narrow, matching what this whole diagram
+            // slice already discloses: one line per paragraph (no soft
+            // wrapping inside a diagram label), the block's own height
+            // measured as `paragraph count x default pitch` of the FIRST
+            // run's size, and no `a:lnSpc` handling -- a diagram label is
+            // a short single line in every drawing part PowerPoint
+            // emits. Everything degrades to the previous top-left
+            // behaviour when the authored values are the defaults.
+            let (ins_l, ins_t, ins_r, ins_b) = dsp.insets;
+            let inner_w_emu = dsp.ext_emu.0.saturating_sub(ins_l).saturating_sub(ins_r);
+            let inner_h_emu = dsp.ext_emu.1.saturating_sub(ins_t).saturating_sub(ins_b);
+            let first_sz_centipt = dsp
+                .paragraphs
+                .iter()
+                .flatten()
+                .next()
+                .and_then(|r| r.sz_centipt)
+                .unwrap_or(DEFAULT_SZ_CENTIPT);
+            let line_count = i64::try_from(dsp.paragraphs.len()).unwrap_or(1).max(1);
+            // The block's own height, measured exactly the way this
+            // module's ordinary-shape vertical-anchor pass measures it
+            // (see its own doc comment): the text's real ink cell is
+            // `winAscent + winDescent` of the font, not the 1.2em line
+            // pitch, plus one pitch for each line past the first. Using
+            // the pitch for the single-line case put this fixture's
+            // labels a measured 5-6px low.
+            let first_sz_emu = i64::from(first_sz_centipt) * 127;
+            let cell_h_emu = win_ascent_descent_ratios_pct1000(CARLITO_REGULAR)
+                .map_or(first_sz_emu, |(asc, desc)| {
+                    round_emu(i128::from(first_sz_emu) * i128::from(asc + desc), 100_000)
+                });
+            let block_h_emu = cell_h_emu.saturating_add(
+                (line_count - 1)
+                    .saturating_mul(crate::text::default_line_pitch_emu(first_sz_centipt)),
+            );
+            let anchor_shift_emu = match dsp.anchor {
+                AnchorKind::Center => (inner_h_emu - block_h_emu) / 2,
+                AnchorKind::Bottom => inner_h_emu - block_h_emu,
+                _ => 0,
+            };
+            let dsp_insets = TextInsets {
+                l: ins_l,
+                t: ins_t,
+                r: ins_r,
+                b: ins_b,
+                ..TextInsets::default()
+            };
             for (para_idx, paragraph) in dsp.paragraphs.iter().enumerate() {
                 let line_index = u32::try_from(para_idx).unwrap_or(u32::MAX);
+                // This paragraph's own painted width, so `ctr`/`r` can be
+                // measured against the shape's own inner box -- summed
+                // over every run, the same "sum the advances" measure
+                // `apply_paragraph_alignment` uses for an ordinary shape.
+                let line_w_emu: i64 = paragraph
+                    .iter()
+                    .map(|run| {
+                        let sz = run.sz_centipt.unwrap_or(DEFAULT_SZ_CENTIPT);
+                        reshape_glyphs(&run.text, sz, CARLITO_REGULAR)
+                            .unwrap_or_default()
+                            .iter()
+                            .map(|g| g.x_advance)
+                            .sum::<i64>()
+                    })
+                    .sum();
+                let align_offset_emu = match dsp.align {
+                    AlignKind::Center => (inner_w_emu - line_w_emu) / 2,
+                    AlignKind::Right => inner_w_emu - line_w_emu,
+                    _ => 0,
+                };
+                let mut pen_emu = ins_l.saturating_add(align_offset_emu);
                 for run in paragraph {
                     let sz_centipt = run.sz_centipt.unwrap_or(DEFAULT_SZ_CENTIPT);
                     let glyphs =
                         reshape_glyphs(&run.text, sz_centipt, CARLITO_REGULAR).unwrap_or_default();
-                    let line_top_offset_emu = shape_line_top_offset_emu(
-                        TextInsets::default(),
-                        sz_centipt,
-                        Some(CARLITO_REGULAR),
-                    )
-                    .saturating_add(tx_delta_emu.1);
+                    let run_w_emu: i64 = glyphs.iter().map(|g| g.x_advance).sum();
+                    // Horizontal pen: the shape's own authored left inset
+                    // plus this paragraph's alignment offset (shard1),
+                    // shifted again by any `dsp:txXfrm` re-anchoring
+                    // (smartart) -- the two are independent contributions
+                    // to the same origin, never alternatives.
+                    let line_start_offset_emu = pen_emu.saturating_add(tx_delta_emu.0);
+                    pen_emu = pen_emu.saturating_add(run_w_emu);
+                    // Vertical origin, same two independent contributions:
+                    // the inset-aware first-baseline drop, plus the
+                    // `a:bodyPr@anchor` block shift (shard1), plus the
+                    // `dsp:txXfrm` delta (smartart).
+                    let line_top_offset_emu =
+                        shape_line_top_offset_emu(dsp_insets, sz_centipt, Some(CARLITO_REGULAR))
+                            .saturating_add(anchor_shift_emu)
+                            .saturating_add(tx_delta_emu.1);
                     // Tier 1 (run's own direct color) -> tier 2 (shape's
                     // dsp:style/a:fontRef) -> tier 3 (plain black) -- see
                     // this function's own doc comment.
@@ -2898,8 +2982,7 @@ fn diagram_paint_additions(
                             underline: xenon_raster::backend::TextDecoration::None,
                             strike: xenon_raster::backend::TextDecoration::None,
                             baseline_shift_pct1000: 0,
-                            line_start_offset_emu: DEFAULT_INSET_L_EMU
-                                .saturating_add(tx_delta_emu.0),
+                            line_start_offset_emu,
                             line_top_offset_emu,
                             glyphs,
                             // Synthetic SmartArt dsp text -- runs carry a
@@ -4524,7 +4607,6 @@ fn build_glyph_runs(
     let mut para_gaps: Vec<(ObjectId, ParaAdvance)> = Vec::new();
     let mut cumulative_gap_emu: i64 = 0;
     let mut prev_space_after_emu: i64 = 0;
-    let mut is_first_para_in_shape = true;
     let mut prev_emitted_paragraph_index: Option<u32> = None;
     // `(shape_id, paragraph_index, first_line_index)` for every paragraph
     // this loop actually produces at least one line for -- a run-less
@@ -4554,7 +4636,6 @@ fn build_glyph_runs(
             next_line_index = 0;
             cumulative_gap_emu = 0;
             prev_space_after_emu = 0;
-            is_first_para_in_shape = true;
             prev_emitted_paragraph_index = None;
         }
 
@@ -4600,13 +4681,9 @@ fn build_glyph_runs(
             let blank_sz = blank
                 .and_then(|s| s.empty_line_sz_centipt)
                 .unwrap_or(DEFAULT_SZ_CENTIPT);
-            let blank_space_before_emu = if is_first_para_in_shape {
-                0
-            } else {
-                blank
-                    .and_then(|s| s.space_before)
-                    .map_or(0, |v| spacing_to_emu(v, blank_sz))
-            };
+            let blank_space_before_emu = blank
+                .and_then(|s| s.space_before)
+                .map_or(0, |v| spacing_to_emu(v, blank_sz));
             // The blank line's own advance: its own authored `a:lnSpc`
             // (lnSpcReduction-reduced) when present, else the default
             // pitch of its own size -- the identical
@@ -4629,7 +4706,6 @@ fn build_glyph_runs(
             prev_space_after_emu = blank
                 .and_then(|s| s.space_after)
                 .map_or(0, |v| spacing_to_emu(v, blank_sz));
-            is_first_para_in_shape = false;
         }
         prev_emitted_paragraph_index = Some(paragraph_index);
 
@@ -4642,13 +4718,20 @@ fn build_glyph_runs(
             .iter()
             .find(|s| s.shape_id == shape_id && s.paragraph_index == paragraph_index);
         let reference_sz = text_runs[i].sz_centipt;
-        let space_before_emu = if is_first_para_in_shape {
-            0
-        } else {
-            spacing
-                .and_then(|s| s.space_before)
-                .map_or(0, |v| spacing_to_emu(v, reference_sz))
-        };
+        // FIDELITY correction: a shape's own FIRST paragraph does receive
+        // its `a:spcBef`. Measured on PowerPoint's own PNG export of
+        // `Test_Examples/pptx/
+        // lo_oox_testTdf157019_objPlaceholderCustomShape.pptx` slide1,
+        // whose master `p:bodyStyle/a:lvl1pPr` authors `<a:spcBef>
+        // <a:spcPts val="1000"/>` (10pt) and nothing else vertical: that
+        // shape's first (and only) paragraph paints exactly 13px -- 10pt
+        // at 96dpi -- below where the no-leading-gap model puts it. The
+        // earlier "a shape's own first paragraph never receives spcBef"
+        // rule was an authoring-tool convention assumption, never a
+        // measurement, and PowerPoint (unlike Word) does not follow it.
+        let space_before_emu = spacing
+            .and_then(|s| s.space_before)
+            .map_or(0, |v| spacing_to_emu(v, reference_sz));
         cumulative_gap_emu = cumulative_gap_emu
             .saturating_add(prev_space_after_emu)
             .saturating_add(space_before_emu);
@@ -4681,7 +4764,6 @@ fn build_glyph_runs(
         prev_space_after_emu = spacing
             .and_then(|s| s.space_after)
             .map_or(0, |v| spacing_to_emu(v, reference_sz));
-        is_first_para_in_shape = false;
 
         let align = resolved_paragraph_align(shape_id, paragraph_index, paragraph_aligns);
         let shape_width_emu = scene
@@ -4690,20 +4772,92 @@ fn build_glyph_runs(
             .find(|s| s.id == shape_id)
             .map(|s| s.local_ext.0);
 
-        if j - i > 1 {
-            let group = &text_runs[i..j];
-            match wrap_multi_run_paragraph(group, run_styles, scene) {
-                Some(lines) => {
-                    let last_idx = lines.len() - 1;
-                    for (idx, mut line_entries) in lines.into_iter().enumerate() {
+        // `a:br` hard line breaks (`ResolvedTextRun::hard_break`,
+        // `xenon_model::tree::RunKind::LineBreak`): ECMA-376's own
+        // `EG_TextRun` choice group makes `a:br` a *run*, so it arrives
+        // here inline among this paragraph's own `a:r` runs, carrying
+        // empty text and no glyphs. Before this pass it was simply laid
+        // out as a zero-width run on the *same* line as its neighbours,
+        // so `HELLO<a:br/>LIBREOFFICE` painted as one overflowing
+        // "HELLOLIBREOFFICE" line instead of two (`Test_Examples/pptx/
+        // lo_oox_testTdf157019_objPlaceholderCustomShape.pptx` slide1,
+        // the real file that exposed it). Splitting the paragraph's own
+        // run slice at every such run -- and laying each resulting
+        // segment out through the identical single-/multi-run wrap path
+        // below, each starting its own `next_line_index` -- is the whole
+        // fix: soft wrapping inside a segment, `a:pPr` alignment, the
+        // `para_gaps` line-spacing bookkeeping and the vertical-anchor
+        // pass all keep working unchanged, since every one of them is
+        // keyed on emitted lines rather than on paragraph boundaries.
+        //
+        // A segment that comes out *empty* (two `a:br` in a row, or one
+        // at either end of the paragraph) still consumes a line index,
+        // matching PowerPoint's own blank line; it contributes no
+        // `GlyphRunPaint`, so -- exactly like a run-less paragraph --
+        // the second pass below accumulates no pitch for it. Giving an
+        // empty hard-break line its own real vertical advance is left to
+        // the same future slice that owns run-less paragraphs' own
+        // `blank_pitch_emu` handling above.
+        let para = &text_runs[i..j];
+        let mut segment_bounds: Vec<(usize, usize)> = Vec::new();
+        let mut segment_start = 0usize;
+        for (offset, entry) in para.iter().enumerate() {
+            if entry.hard_break {
+                segment_bounds.push((segment_start, offset));
+                segment_start = offset + 1;
+            }
+        }
+        segment_bounds.push((segment_start, para.len()));
+        let segment_count = segment_bounds.len();
+        for (segment_index, (segment_lo, segment_hi)) in segment_bounds.into_iter().enumerate() {
+            // Justification (`apply_paragraph_alignment`'s own
+            // `is_last_line`) is a *paragraph*-final property, so only
+            // the final segment's own final line may claim it.
+            let is_last_segment = segment_index + 1 == segment_count;
+            let group = &para[segment_lo..segment_hi];
+            if group.is_empty() {
+                next_line_index = next_line_index.saturating_add(1);
+                continue;
+            }
+            if group.len() > 1 {
+                match wrap_multi_run_paragraph(group, run_styles, scene) {
+                    Some(lines) => {
+                        let last_idx = lines.len() - 1;
+                        for (idx, mut line_entries) in lines.into_iter().enumerate() {
+                            apply_paragraph_alignment(
+                                &mut line_entries,
+                                align,
+                                shape_width_emu,
+                                is_last_segment && idx == last_idx,
+                                insets,
+                            );
+                            let line_index = next_line_index;
+                            for (id, mut glyph_run) in line_entries {
+                                glyph_run.line_index = line_index;
+                                out.push((id, glyph_run));
+                            }
+                            next_line_index = next_line_index.saturating_add(1);
+                        }
+                    }
+                    None => {
+                        // Fits already, or one of wrap_multi_run_paragraph's
+                        // own documented fallback cases: one shared
+                        // line_index, `text_run_to_glyph_run` unchanged, same
+                        // pre-wrapping behavior -- and this paragraph's own
+                        // only line, hence its own last (see this function's
+                        // own doc comment's `is_last_line` note).
+                        let line_index = next_line_index;
+                        let mut line_entries: Vec<(ObjectId, GlyphRunPaint)> = group
+                            .iter()
+                            .map(|run| text_run_to_glyph_run(run.clone(), run_styles))
+                            .collect();
                         apply_paragraph_alignment(
                             &mut line_entries,
                             align,
                             shape_width_emu,
-                            idx == last_idx,
+                            is_last_segment,
                             insets,
                         );
-                        let line_index = next_line_index;
                         for (id, mut glyph_run) in line_entries {
                             glyph_run.line_index = line_index;
                             out.push((id, glyph_run));
@@ -4711,60 +4865,47 @@ fn build_glyph_runs(
                         next_line_index = next_line_index.saturating_add(1);
                     }
                 }
-                None => {
-                    // Fits already, or one of wrap_multi_run_paragraph's
-                    // own documented fallback cases: one shared
-                    // line_index, `text_run_to_glyph_run` unchanged, same
-                    // pre-wrapping behavior -- and this paragraph's own
-                    // only line, hence its own last (see this function's
-                    // own doc comment's `is_last_line` note).
-                    let line_index = next_line_index;
-                    let mut line_entries: Vec<(ObjectId, GlyphRunPaint)> = group
-                        .iter()
-                        .map(|run| text_run_to_glyph_run(run.clone(), run_styles))
-                        .collect();
-                    apply_paragraph_alignment(&mut line_entries, align, shape_width_emu, true, insets);
-                    for (id, mut glyph_run) in line_entries {
-                        glyph_run.line_index = line_index;
+            } else {
+                let run = group[0].clone();
+                match wrap_single_run_paragraph(&run, run_styles, scene) {
+                    Some(lines) => {
+                        // Same shape, same loop as the multi-run `Some` arm
+                        // just below: as of this pass, both wrap functions
+                        // return one `Vec` of entries *per line* (a BiDi-
+                        // reordered line may need more than one), not one
+                        // bare entry per line — see `wrap_single_run_
+                        // paragraph`'s own doc comment for why.
+                        let last_idx = lines.len() - 1;
+                        for (idx, mut line_entries) in lines.into_iter().enumerate() {
+                            apply_paragraph_alignment(
+                                &mut line_entries,
+                                align,
+                                shape_width_emu,
+                                is_last_segment && idx == last_idx,
+                                insets,
+                            );
+                            let line_index = next_line_index;
+                            for (id, mut glyph_run) in line_entries {
+                                glyph_run.line_index = line_index;
+                                out.push((id, glyph_run));
+                            }
+                            next_line_index = next_line_index.saturating_add(1);
+                        }
+                    }
+                    None => {
+                        let mut single = vec![text_run_to_glyph_run(run, run_styles)];
+                        apply_paragraph_alignment(
+                            &mut single,
+                            align,
+                            shape_width_emu,
+                            is_last_segment,
+                            insets,
+                        );
+                        let (id, mut glyph_run) = single.remove(0);
+                        glyph_run.line_index = next_line_index;
+                        next_line_index = next_line_index.saturating_add(1);
                         out.push((id, glyph_run));
                     }
-                    next_line_index = next_line_index.saturating_add(1);
-                }
-            }
-        } else {
-            let run = text_runs[i].clone();
-            match wrap_single_run_paragraph(&run, run_styles, scene) {
-                Some(lines) => {
-                    // Same shape, same loop as the multi-run `Some` arm
-                    // just below: as of this pass, both wrap functions
-                    // return one `Vec` of entries *per line* (a BiDi-
-                    // reordered line may need more than one), not one
-                    // bare entry per line — see `wrap_single_run_
-                    // paragraph`'s own doc comment for why.
-                    let last_idx = lines.len() - 1;
-                    for (idx, mut line_entries) in lines.into_iter().enumerate() {
-                        apply_paragraph_alignment(
-                            &mut line_entries,
-                            align,
-                            shape_width_emu,
-                            idx == last_idx,
-                            insets,
-                        );
-                        let line_index = next_line_index;
-                        for (id, mut glyph_run) in line_entries {
-                            glyph_run.line_index = line_index;
-                            out.push((id, glyph_run));
-                        }
-                        next_line_index = next_line_index.saturating_add(1);
-                    }
-                }
-                None => {
-                    let mut single = vec![text_run_to_glyph_run(run, run_styles)];
-                    apply_paragraph_alignment(&mut single, align, shape_width_emu, true, insets);
-                    let (id, mut glyph_run) = single.remove(0);
-                    glyph_run.line_index = next_line_index;
-                    next_line_index = next_line_index.saturating_add(1);
-                    out.push((id, glyph_run));
                 }
             }
         }
@@ -6145,6 +6286,7 @@ mod glyph_run_conversion_tests {
             glyphs_emu: vec![],
             shadow: None,
             texture_fill: None,
+            hard_break: false,
         }
     }
 
@@ -6683,6 +6825,7 @@ mod build_glyph_runs_wrapping_tests {
             glyphs_emu: shape_glyphs_emu(text, sz_centipt, CARLITO_REGULAR),
             shadow: None,
             texture_fill: None,
+            hard_break: false,
         }
     }
 
@@ -7800,7 +7943,14 @@ mod build_glyph_runs_wrapping_tests {
 
         assert_eq!(glyph_runs.len(), 2, "must wrap into exactly two lines: {glyph_runs:?}");
         let sz_emu = i64::from(sz_centipt) * 127;
-        let expected_extra_per_line_emu = sz_emu / 2; // 150% - 100% = +50% of one line
+        // `a:lnSpc` percentages are of ONE LINE's height
+        // (`default_line_pitch_emu`, the measured 1.2em), not of the bare
+        // em -- see `spacing_to_emu`'s own Pct branch for the measured
+        // correction. So 150% is an absolute 1.8em line height, and the
+        // delta beyond the raster's own `(line_index + 1) * own-em`
+        // stacking that this pass has to add is `pitch - em` = 0.8em.
+        let expected_extra_per_line_emu =
+            crate::text::default_line_pitch_emu(sz_centipt) * 3 / 2 - sz_emu;
         let delta = glyph_runs[1].1.line_top_offset_emu - glyph_runs[0].1.line_top_offset_emu;
         assert_eq!(
             delta, expected_extra_per_line_emu,
@@ -8033,11 +8183,13 @@ mod build_glyph_runs_wrapping_tests {
 
         assert_eq!(glyph_runs.len(), 2, "must wrap into exactly two lines: {glyph_runs:?}");
         let sz_emu = i64::from(sz_centipt) * 127;
-        // base_line_height = 150% of one flat line; lnSpcReduction=10%
-        // knocks that down to 90% of the 150% base -- i.e. 135% of one
-        // flat line overall -- so the per-line delta beyond the flat
-        // default is 35%, not the un-reduced 50%.
-        let expected_extra_per_line_emu = (sz_emu * 35) / 100;
+        // base_line_height = 150% of ONE LINE (`default_line_pitch_emu`,
+        // the measured 1.2em -- see `spacing_to_emu`'s own Pct branch);
+        // lnSpcReduction=10% knocks that down to 90% of the 150% base --
+        // i.e. 135% of one line overall -- so the per-line delta beyond
+        // the raster's own per-index em advance is `pitch - em`.
+        let reduced_pitch_emu = crate::text::default_line_pitch_emu(sz_centipt) * 3 / 2 * 9 / 10;
+        let expected_extra_per_line_emu = reduced_pitch_emu - sz_emu;
         let delta = glyph_runs[1].1.line_top_offset_emu - glyph_runs[0].1.line_top_offset_emu;
         assert_eq!(
             delta, expected_extra_per_line_emu,
@@ -8398,6 +8550,57 @@ mod build_glyph_runs_wrapping_tests {
     }
 
     #[test]
+    /// FIDELITY regression (`Test_Examples/pptx/
+    /// lo_oox_testTdf157019_objPlaceholderCustomShape.pptx` slide1): an
+    /// `a:br` between two runs of one paragraph must start a new line,
+    /// not lay the following run out on the same line as the preceding
+    /// one. Before `ResolvedTextRun::hard_break` existed the two runs
+    /// shared a `line_index` and painted as one joined
+    /// "HELLOLIBREOFFICE" string.
+    #[test]
+    fn build_glyph_runs_starts_a_new_line_at_an_a_br_hard_break() {
+        let shape_id = ObjectId::from_key("a#1");
+        let mut before = run_with_text(shape_id, 0, 0, "HELLO", 2800);
+        let mut brk = run_with_text(shape_id, 0, 1, "", 2800);
+        brk.hard_break = true;
+        brk.glyphs_emu = vec![];
+        let after = run_with_text(shape_id, 0, 2, "LIBREOFFICE", 2800);
+        before.glyphs_emu = shape_glyphs_emu("HELLO", 2800, CARLITO_REGULAR);
+        let scene = scene_with_shape_width(shape_id, 10_000_000);
+        let out = build_glyph_runs(
+            vec![before, brk, after],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &scene,
+        );
+        assert_eq!(out.len(), 2, "the a:br itself paints nothing: {out:?}");
+        assert_eq!(out[0].1.line_index, 0);
+        assert_eq!(
+            out[1].1.line_index, 1,
+            "the run after the a:br must start its own line: {out:?}"
+        );
+    }
+
+    /// The same paragraph without the `a:br` must keep its two runs on
+    /// one shared line — the guard that the split above is driven by
+    /// `hard_break` alone and not by, say, a run's empty text.
+    #[test]
+    fn build_glyph_runs_keeps_two_ordinary_runs_of_one_paragraph_on_one_line() {
+        let shape_id = ObjectId::from_key("a#1");
+        let a = run_with_text(shape_id, 0, 0, "HELLO", 2800);
+        let empty = run_with_text(shape_id, 0, 1, "", 2800);
+        let b = run_with_text(shape_id, 0, 2, "LIBREOFFICE", 2800);
+        let scene = scene_with_shape_width(shape_id, 10_000_000);
+        let out = build_glyph_runs(vec![a, empty, b], &[], &[], &[], &[], &[], &scene);
+        assert!(
+            out.iter().all(|(_, g)| g.line_index == 0),
+            "an empty a:r is not a line break: {out:?}"
+        );
+    }
+
     fn build_glyph_runs_paints_no_bullet_when_kind_is_none_or_absent() {
         let shape_id = ObjectId::from_key("bullet_none#1");
         let sz_centipt = 1800;

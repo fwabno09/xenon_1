@@ -705,6 +705,56 @@ pub enum PathKind {
     /// [`Self::custom_polygon_local_points`] for the conversion into the
     /// shared centered `[-1,1]^2` local frame every polygon kind paints
     /// through.
+    /// `prstGeom prst="bentConnector2"` -- the straight-segment cousin
+    /// of [`Self::CurvedConnector2`]: same open, never-filled posture
+    /// (its own fetched `<a:path fill="none">`), same `[start, then whole
+    /// cubic triples]` [`Self::curve_points`] output, only every segment
+    /// is a *line*, expressed as a cubic whose two control points sit at
+    /// the one-third and two-thirds points of that line (an exactly
+    /// straight cubic that still has a well-defined, non-degenerate
+    /// endpoint tangent, which the arrowhead orientation in
+    /// `crate::render` reads off `points[1]`/`points[len - 2]`). No
+    /// `avLst` at all: `moveTo (l,t)`, `lnTo (r,t)`, `lnTo (r,b)`.
+    BentConnector2,
+    /// `prstGeom prst="bentConnector3"` -- one `avLst` guide (`adj1`,
+    /// default `50000`), `x1 = w*adj1/100000`: `moveTo (l,t)`, `lnTo
+    /// (x1,t)`, `lnTo (x1,b)`, `lnTo (r,b)`. Same deliberately unclamped
+    /// `i32` guide posture [`Self::CurvedConnector3`]'s own doc comment
+    /// argues for -- a real deck routes a bend outside the shape's own
+    /// nominal box (`Test_Examples/pptx/lo_oox_connectorConnection.pptx`
+    /// slide1's own `bentConnector5` authors `adj1=-10489` and
+    /// `adj3=110489`, both outside `0..=100000`).
+    BentConnector3 {
+        /// The shape's own resolved `adj1` guide (default `50000`).
+        adj1: i32,
+    },
+    /// `prstGeom prst="bentConnector4"` -- two `avLst` guides (`adj1`,
+    /// `adj2`, both default `50000`), `x1 = w*adj1/100000`, `y2 =
+    /// h*adj2/100000`: `moveTo (l,t)`, `lnTo (x1,t)`, `lnTo (x1,y2)`,
+    /// `lnTo (r,y2)`, `lnTo (r,b)`.
+    BentConnector4 {
+        /// The shape's own resolved `adj1` guide (default `50000`).
+        adj1: i32,
+        /// The shape's own resolved `adj2` guide (default `50000`).
+        adj2: i32,
+    },
+    /// `prstGeom prst="bentConnector5"` -- three `avLst` guides (`adj1`,
+    /// `adj2`, `adj3`, all default `50000`), `x1 = w*adj1/100000`, `x3 =
+    /// w*adj3/100000`, `y2 = h*adj2/100000`: `moveTo (l,t)`, `lnTo
+    /// (x1,t)`, `lnTo (x1,y2)`, `lnTo (x3,y2)`, `lnTo (x3,b)`, `lnTo
+    /// (r,b)`. The preset `Test_Examples/pptx/
+    /// lo_oox_connectorConnection.pptx` slide1's one `p:cxnSp` authors,
+    /// and the confirmed bug this variant fixes: it previously fell
+    /// through to [`Self::Rect`], painting the connector's own bounding
+    /// *rectangle outline* instead of its five-segment elbow route.
+    BentConnector5 {
+        /// The shape's own resolved `adj1` guide (default `50000`).
+        adj1: i32,
+        /// The shape's own resolved `adj2` guide (default `50000`).
+        adj2: i32,
+        /// The shape's own resolved `adj3` guide (default `50000`).
+        adj3: i32,
+    },
     CustomPolygon {
         /// The path's own vertices as `(x, y)` fractions of its declared
         /// `w`/`h` local box, x100_000 (`0..=100_000` for a point inside
@@ -820,6 +870,10 @@ impl PathKind {
             | PathKind::CurvedConnector3 { .. }
             | PathKind::CurvedConnector4 { .. }
             | PathKind::CurvedConnector5 { .. }
+            | PathKind::BentConnector2
+            | PathKind::BentConnector3 { .. }
+            | PathKind::BentConnector4 { .. }
+            | PathKind::BentConnector5 { .. }
             | PathKind::Snip1Rect { .. }
             | PathKind::Snip2SameRect { .. }
             | PathKind::FlowChartMagneticDisk
@@ -1136,6 +1190,53 @@ impl PathKind {
                     lf(x7, h),
                     lf(w, h),
                 ])
+            }
+            PathKind::BentConnector2
+            | PathKind::BentConnector3 { .. }
+            | PathKind::BentConnector4 { .. }
+            | PathKind::BentConnector5 { .. } => {
+                // Every `bentConnector*` path is a pure `moveTo` +
+                // `lnTo*` polyline (each preset's own fetched
+                // `<a:pathLst><a:path fill="none">`), so its vertices go
+                // out through this same `[start, then whole cubic
+                // triples]` channel as *straight* cubics: control points
+                // at the one-third and two-thirds points of each segment.
+                // That is exactly a straight line, and -- unlike placing
+                // both controls on the endpoints -- it leaves the
+                // endpoint tangents non-degenerate, which is what
+                // `crate::render`'s connector-arrowhead orientation reads
+                // off `points[1]` / `points[len - 2]`.
+                let g = |v: i32| f64::from(v) / 100_000.0;
+                let vertices: Vec<(f64, f64)> = match self {
+                    PathKind::BentConnector2 => vec![(0.0, 0.0), (w, 0.0), (w, h)],
+                    PathKind::BentConnector3 { adj1 } => {
+                        let x1 = w * g(adj1);
+                        vec![(0.0, 0.0), (x1, 0.0), (x1, h), (w, h)]
+                    }
+                    PathKind::BentConnector4 { adj1, adj2 } => {
+                        let (x1, y2) = (w * g(adj1), h * g(adj2));
+                        vec![(0.0, 0.0), (x1, 0.0), (x1, y2), (w, y2), (w, h)]
+                    }
+                    PathKind::BentConnector5 { adj1, adj2, adj3 } => {
+                        let (x1, x3, y2) = (w * g(adj1), w * g(adj3), h * g(adj2));
+                        vec![(0.0, 0.0), (x1, 0.0), (x1, y2), (x3, y2), (x3, h), (w, h)]
+                    }
+                    _ => vec![],
+                };
+                let (&first, rest) = vertices.split_first()?;
+                let mut points = Vec::with_capacity(vertices.len() * 3);
+                points.push(lf(first.0, first.1));
+                let mut prev = first;
+                for &(x, y) in rest {
+                    points.push(lf(prev.0 + (x - prev.0) / 3.0, prev.1 + (y - prev.1) / 3.0));
+                    points.push(lf(
+                        prev.0 + 2.0 * (x - prev.0) / 3.0,
+                        prev.1 + 2.0 * (y - prev.1) / 3.0,
+                    ));
+                    points.push(lf(x, y));
+                    prev = (x, y);
+                }
+                Some(points)
             }
             _ => None,
         }
@@ -2149,6 +2250,71 @@ mod tests {
             "the hourglass's own repeated center vertex must survive \
              verbatim, not get deduplicated"
         );
+    }
+
+    /// FIDELITY addition (`Test_Examples/pptx/
+    /// lo_oox_connectorConnection.pptx` slide1's `bentConnector5`): the
+    /// bent-connector family emits its polyline through the same
+    /// `[start, then whole cubic triples]` channel as the curved family,
+    /// with each segment's two control points at its own one-third and
+    /// two-thirds points. This pins both halves: the *vertices* land
+    /// where the fetched preset's `gdLst` says, and every intermediate
+    /// control point is exactly collinear with its segment (so the
+    /// "cubic" really is a straight line, and neither endpoint tangent is
+    /// degenerate).
+    #[test]
+    fn bent_connector5_curve_points_are_straight_cubics_through_the_preset_vertices() {
+        let (w, h) = (200i64, 100i64);
+        let points = PathKind::BentConnector5 {
+            adj1: -10_489,
+            adj2: 50_000,
+            adj3: 110_489,
+        }
+        .curve_points(w, h)
+        .expect("a positive box resolves");
+        // moveTo + five lnTo, each three entries.
+        assert_eq!(points.len(), 1 + 5 * 3);
+        // Local-frame `lf(x, y) = (2x/w - 1, 2y/h - 1)`; x1 = 200 *
+        // -0.10489 = -20.978, x3 = 200 * 1.10489 = 220.978, y2 = 50.
+        let lf = |x: f64, y: f64| {
+            (
+                (2.0 * x / f64::from(u32::try_from(w).unwrap()) - 1.0) as f32,
+                (2.0 * y / f64::from(u32::try_from(h).unwrap()) - 1.0) as f32,
+            )
+        };
+        let (x1, x3, y2) = (-20.978, 220.978, 50.0);
+        let want_vertices = [
+            lf(0.0, 0.0),
+            lf(x1, 0.0),
+            lf(x1, y2),
+            lf(x3, y2),
+            lf(x3, f64::from(u32::try_from(h).unwrap())),
+            lf(f64::from(u32::try_from(w).unwrap()), f64::from(u32::try_from(h).unwrap())),
+        ];
+        let close = |a: (f32, f32), b: (f32, f32)| {
+            (a.0 - b.0).abs() < 1e-4 && (a.1 - b.1).abs() < 1e-4
+        };
+        assert!(close(points[0], want_vertices[0]), "start: {:?}", points[0]);
+        for (seg, want) in want_vertices[1..].iter().enumerate() {
+            let end = points[1 + seg * 3 + 2];
+            assert!(close(end, *want), "segment {seg} end: {end:?} != {want:?}");
+        }
+        // Every control point is exactly collinear with (and strictly
+        // between) its own segment's endpoints -- a straight cubic.
+        for seg in 0..5 {
+            let a = if seg == 0 { points[0] } else { points[seg * 3] };
+            let b = points[1 + seg * 3 + 2];
+            for c in [points[1 + seg * 3], points[1 + seg * 3 + 1]] {
+                let cross = (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
+                assert!(cross.abs() < 1e-4, "segment {seg} control {c:?} is not collinear");
+            }
+            assert_ne!(
+                points[1 + seg * 3],
+                a,
+                "segment {seg}: a control point coincident with its start would \
+                 leave the arrowhead tangent degenerate"
+            );
+        }
     }
 
     /// `curve_points` degenerate-input contract: `None` for a non-positive

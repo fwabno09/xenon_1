@@ -4039,13 +4039,23 @@ fn resolve_bg_gradient_full(
 /// last/topmost; this gradient next; the total-with-defaults flat color
 /// underneath everything -- never more than one of the three *replacing*
 /// the others at this level, matching how `background_image` already
-/// layers over `background`) rather than this function itself trying to
-/// out-rank a shallower level's own solid `p:bg`. Making a real, present
-/// `p:bg` at any fill kind fully block a deeper level's inheritance the
-/// way ECMA-376 actually specifies (regardless of whether *this*
-/// codebase's resolver recognizes that particular fill kind) is that same
-/// pre-existing, separate, disclosed gap -- not a new one this function
-/// introduces.
+/// layers over `background`).
+///
+/// **The one thing this chain *does* out-rank (fidelity-drive/shard1,
+/// merged into this same function this round)**: a level that resolves a
+/// real solid *color* background of its own (`resolve_bg_full` — direct
+/// `p:bgPr/a:solidFill`, or `p:bgRef`'s style-matrix indirection) ends
+/// the walk with `None` instead of letting a *deeper* level's gradient
+/// keep looking. `p:bgPr`'s `EG_FillProperties` is a choice group:
+/// whichever level wins the background chain wins it outright, so a
+/// slide (or layout) that authors its own `a:solidFill` must not have
+/// its master's `a:gradFill` painted over the top of it. Without this,
+/// the caller's fixed image/gradient/color layering would composite the
+/// two together — the shallower level's solid color underneath, the
+/// deeper level's gradient covering it — which is exactly backwards.
+/// Blocking on a fill kind whose resolver this codebase does *not*
+/// recognize at all (`a:pattFill`, say) remains the same pre-existing,
+/// separate, disclosed gap.
 ///
 /// **`p:bgRef` style-matrix indirection to a gradient style-list entry is
 /// out of scope here**, same "direct properties first, style-ref later"
@@ -4076,6 +4086,7 @@ pub fn resolve_slide_background_gradient(
     slide_tree: &RawTree,
     layout_tree: Option<&RawTree>,
     master_tree: Option<&RawTree>,
+    theme_tree: Option<&RawTree>,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
 ) -> Option<ResolvedGradient> {
@@ -4090,6 +4101,14 @@ pub fn resolve_slide_background_gradient(
         let Some(tree) = tree else { continue };
         if let Some(grad) = resolve_bg_gradient_full(tree, level_map, scheme) {
             return Some(grad);
+        }
+        // This level authored a real *color* background (direct
+        // `p:bgPr/a:solidFill` or a `p:bgRef` style-matrix slot): the
+        // choice group is settled here, so no lower level's gradient
+        // applies -- exactly the precedence `resolve_slide_background`
+        // itself walks, just observed from the gradient side.
+        if resolve_bg_full(tree, theme_tree, level_map, scheme).is_some() {
+            return None;
         }
     }
     None
@@ -10413,7 +10432,7 @@ mod tests {
             r#"</a:gsLst><a:lin ang="0"/></a:gradFill></p:bgPr></p:bg>"#,
         )));
         let resolved =
-            resolve_slide_background_gradient(&slide, Some(&layout), None, &map, &scheme)
+            resolve_slide_background_gradient(&slide, Some(&layout), None, None, &map, &scheme)
                 .expect("the slide's own direct gradFill resolves");
         assert_eq!(
             (resolved.stops[0].color.r, resolved.stops[0].color.g, resolved.stops[0].color.b),
@@ -10427,7 +10446,7 @@ mod tests {
         let (scheme, map) = scheme_and_map();
         let slide = parse_bytes(&sld_with_bg(""));
         assert_eq!(
-            resolve_slide_background_gradient(&slide, None, None, &map, &scheme),
+            resolve_slide_background_gradient(&slide, None, None, None, &map, &scheme),
             None,
             "unlike resolve_slide_background, this chain has no white-default -- \
              None here correctly leaves SlideSceneWithFills::background_gradient \
@@ -10475,6 +10494,7 @@ mod tests {
             &slide,
             Some(&layout),
             Some(&master),
+            None,
             &map,
             &scheme,
         )

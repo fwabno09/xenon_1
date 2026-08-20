@@ -131,6 +131,7 @@
 //! [`crate::table::table_in_graphic_frame_bag`] established.
 
 use xenon_layout::color::ResolvedColor;
+use xenon_model::tree::{AlignKind, AnchorKind};
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
 use xenon_model::tree::ShapeTree;
@@ -219,6 +220,28 @@ pub struct ResolvedDiagramShape {
     /// `dsp:txBody/a:p*`, each paragraph its own `a:r*` runs, document
     /// order — same shape as [`crate::table::RawTableCell::paragraphs`].
     pub paragraphs: Vec<Vec<DiagramRun>>,
+    /// `dsp:txBody/a:bodyPr@anchor`, mapped through the same
+    /// [`AnchorKind`] every ordinary shape's `a:bodyPr` resolves to.
+    /// PowerPoint's own diagram-drawing fallback authors `anchor="ctr"`
+    /// on essentially every node shape, so leaving this unread painted
+    /// every diagram label hard against its box's top inset -- see
+    /// [`crate::render`]'s diagram paint additions for where it applies.
+    pub anchor: AnchorKind,
+    /// The first paragraph's own `a:pPr@algn` (diagram node labels are
+    /// single-paragraph in every real drawing part; a later paragraph's
+    /// own differing `algn` is a disclosed narrowing, not read here),
+    /// mapped through the same [`AlignKind`] an ordinary `a:pPr`
+    /// resolves to. Same motivation as [`Self::anchor`]: the fallback
+    /// drawing part authors `algn="ctr"`.
+    pub align: AlignKind,
+    /// `dsp:txBody/a:bodyPr@lIns/@tIns/@rIns/@bIns`, EMU, each falling
+    /// back to ECMA-376's own documented default (91440/45720/91440/
+    /// 45720) when absent -- the same four-inset shape
+    /// [`crate::text::TextInsets`] carries for an ordinary shape. Real
+    /// diagram parts author large explicit insets (247650 EMU on all
+    /// four sides in this fixture), which materially move the centered
+    /// text box.
+    pub insets: (i64, i64, i64, i64),
 }
 
 /// One `a:r` of a `dsp:txBody` paragraph — text, the directly-authored
@@ -373,6 +396,13 @@ fn resolve_dsp_shape(
         shadow,
         text_color,
         tx_off_emu: s.tx_off_emu,
+        // `dsp:txBody/a:bodyPr`'s own anchor/insets and the first
+        // `a:p/a:pPr@algn` — read verbatim by `load_dsp_shapes` (no
+        // theme tier of their own to resolve through, unlike every
+        // color above), carried straight across.
+        anchor: s.anchor,
+        align: s.align,
+        insets: s.insets,
         paragraphs,
     }
 }
@@ -381,6 +411,9 @@ fn resolve_dsp_shape(
 /// extracts, private to this module — [`resolve_dsp_shape`] is the only
 /// consumer and resolves it immediately.
 struct RawDspShape {
+    anchor: AnchorKind,
+    align: AlignKind,
+    insets: (i64, i64, i64, i64),
     off_emu: (i64, i64),
     ext_emu: (i64, i64),
     rot_60kdeg: i32,
@@ -508,11 +541,43 @@ fn read_dsp_sp(tree: &RawTree, sp: usize) -> Option<RawDspShape> {
         ))
     });
 
-    let paragraphs = direct_child_by_local(tree, sp, b"txBody")
+    let tx_body = direct_child_by_local(tree, sp, b"txBody");
+    let paragraphs = tx_body
         .map(|tx| read_txbody_paragraphs(tree, tx))
         .unwrap_or_default();
+    // `dsp:txBody/a:bodyPr`'s own anchor + insets, and the first
+    // paragraph's own `a:pPr@algn` -- PowerPoint's diagram-drawing
+    // fallback authors `anchor="ctr"`, `algn="ctr"` and explicit large
+    // insets on every node shape, and painting them top-left-inset
+    // instead was the whole visible defect on
+    // `Test_Examples/pptx/lo_oox_smartart-groupshape.pptx` slide1.
+    let body_pr = tx_body.and_then(|tx| direct_child_by_local(tree, tx, b"bodyPr"));
+    let anchor = body_pr
+        .and_then(|n| element_attr_utf8(tree, n, b"anchor"))
+        .and_then(|s| anchor_kind_from_str(&s))
+        .unwrap_or(AnchorKind::Top);
+    let inset = |name: &[u8], default: i64| {
+        body_pr
+            .and_then(|n| element_attr_i64(tree, n, name))
+            .unwrap_or(default)
+    };
+    let insets = (
+        inset(b"lIns", DEFAULT_INS_LR_EMU),
+        inset(b"tIns", DEFAULT_INS_TB_EMU),
+        inset(b"rIns", DEFAULT_INS_LR_EMU),
+        inset(b"bIns", DEFAULT_INS_TB_EMU),
+    );
+    let align = tx_body
+        .and_then(|tx| direct_child_by_local(tree, tx, b"p"))
+        .and_then(|para| direct_child_by_local(tree, para, b"pPr"))
+        .and_then(|n| element_attr_utf8(tree, n, b"algn"))
+        .and_then(|s| align_kind_from_str(&s))
+        .unwrap_or(AlignKind::Left);
 
     Some(RawDspShape {
+        anchor,
+        align,
+        insets,
         off_emu,
         ext_emu,
         rot_60kdeg,
@@ -544,6 +609,43 @@ fn unknown_bag_from_children(tree: &RawTree, node: usize) -> UnknownBag {
         }
     }
     bag
+}
+
+/// ECMA-376's own default `a:bodyPr@lIns`/`@rIns` (0.1 inch) and
+/// `@tIns`/`@bIns` (0.05 inch), in EMU -- the same two constants
+/// [`crate::text`] applies to an ordinary shape's `a:bodyPr`, restated
+/// here so the diagram reader has no dependency on that module's own
+/// (private) inset defaults.
+const DEFAULT_INS_LR_EMU: i64 = 91_440;
+const DEFAULT_INS_TB_EMU: i64 = 45_720;
+
+/// `ST_TextAnchoringType` -> [`AnchorKind`]. `just`/`dist` are ECMA's
+/// two distributed variants; both behave as top-anchored here, the same
+/// collapse [`crate::text`]'s own `a:bodyPr` reader applies.
+fn anchor_kind_from_str(s: &str) -> Option<AnchorKind> {
+    Some(match s {
+        "t" | "just" | "dist" => AnchorKind::Top,
+        "ctr" => AnchorKind::Center,
+        "b" => AnchorKind::Bottom,
+        _ => return None,
+    })
+}
+
+/// `ST_TextAlignType` -> [`AlignKind`], the full seven-value lexical
+/// space (the same mapping `crate::text`'s own private `align_kind_from_
+/// str` performs; duplicated across the module boundary for the same
+/// reason that one duplicates `xenon_model::lift`'s).
+fn align_kind_from_str(s: &str) -> Option<AlignKind> {
+    Some(match s {
+        "l" => AlignKind::Left,
+        "ctr" => AlignKind::Center,
+        "r" => AlignKind::Right,
+        "just" => AlignKind::Justify,
+        "justLow" => AlignKind::JustifyLow,
+        "dist" => AlignKind::Distribute,
+        "thaiDist" => AlignKind::ThaiDistribute,
+        _ => return None,
+    })
 }
 
 /// `dsp:txBody`'s direct `a:p` children, each its own direct `a:r` runs
@@ -744,6 +846,30 @@ mod tests {
     /// `dsp:txXfrm` sibling that must NOT be misread as the shape xfrm.
     const MINI_DRAWING_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <dsp:drawing xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" xmlns:dsp="http://schemas.microsoft.com/office/drawing/2008/diagram" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><dsp:spTree><dsp:nvGrpSpPr><dsp:cNvPr id="0" name=""/><dsp:cNvGrpSpPr/></dsp:nvGrpSpPr><dsp:grpSpPr/><dsp:sp modelId="{X}"><dsp:nvSpPr><dsp:cNvPr id="0" name=""/><dsp:cNvSpPr/></dsp:nvSpPr><dsp:spPr><a:xfrm rot="2700000"><a:off x="100" y="200"/><a:ext cx="300" cy="400"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:schemeClr val="accent1"><a:hueOff val="0"/></a:schemeClr></a:solidFill><a:ln w="12700"><a:solidFill><a:schemeClr val="lt1"/></a:solidFill></a:ln></dsp:spPr><dsp:style><a:lnRef idx="2"><a:scrgbClr r="0" g="0" b="0"/></a:lnRef><a:fillRef idx="1"><a:scrgbClr r="0" g="0" b="0"/></a:fillRef><a:effectRef idx="0"><a:scrgbClr r="0" g="0" b="0"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="lt1"/></a:fontRef></dsp:style><dsp:txBody><a:bodyPr anchor="ctr"/><a:lstStyle/><a:p><a:pPr algn="ctr"/><a:r><a:rPr lang="en-US" sz="6500"/><a:t>A</a:t></a:r></a:p></dsp:txBody><dsp:txXfrm><a:off x="999" y="888"/><a:ext cx="9" cy="9"/></dsp:txXfrm></dsp:sp><dsp:sp modelId="{Y}"><dsp:nvSpPr><dsp:cNvPr id="0" name=""/><dsp:cNvSpPr/></dsp:nvSpPr><dsp:spPr><a:xfrm><a:off x="100" y="700"/><a:ext cx="300" cy="400"/></a:xfrm><a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="112233"/></a:solidFill><a:effectLst><a:outerShdw blurRad="40000" dist="10000" dir="5400000"><a:srgbClr val="000000"><a:alpha val="35000"/></a:srgbClr></a:outerShdw></a:effectLst></dsp:spPr><dsp:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US"><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></a:rPr><a:t>B</a:t></a:r></a:p></dsp:txBody></dsp:sp></dsp:spTree></dsp:drawing>"#;
+
+    /// FIDELITY regression (`Test_Examples/pptx/
+    /// lo_oox_smartart-groupshape.pptx` slide1): a `dsp:sp`'s own
+    /// `dsp:txBody/a:bodyPr@anchor`, `@?Ins` and first `a:pPr@algn` are
+    /// read, so `crate::render` can centre the label instead of pinning
+    /// it to the box's top-left inset. The sample drawing part's first
+    /// shape authors `anchor="ctr"` + `algn="ctr"` and no explicit
+    /// insets; its second authors a bare `a:bodyPr` and no `a:pPr`, so
+    /// both must fall to the ECMA defaults.
+    #[test]
+    fn dsp_shapes_read_body_anchor_alignment_and_insets() {
+        let tree = RawTree::parse(MINI_DRAWING_XML, &XmlLimits::default()).expect("parses");
+        let shapes = dsp_shapes_in_drawing(&tree);
+        assert_eq!(shapes.len(), 2);
+        assert_eq!(shapes[0].anchor, AnchorKind::Center);
+        assert_eq!(shapes[0].align, AlignKind::Center);
+        assert_eq!(
+            shapes[0].insets,
+            (91_440, 45_720, 91_440, 45_720),
+            "an a:bodyPr with no explicit insets falls to the ECMA defaults"
+        );
+        assert_eq!(shapes[1].anchor, AnchorKind::Top);
+        assert_eq!(shapes[1].align, AlignKind::Left);
+    }
 
     #[test]
     fn dsp_shapes_in_drawing_reads_geometry_rotation_txxfrm_and_bags() {

@@ -1251,7 +1251,11 @@ fn paint_scene(
             PathKind::CurvedConnector2
             | PathKind::CurvedConnector3 { .. }
             | PathKind::CurvedConnector4 { .. }
-            | PathKind::CurvedConnector5 { .. } => {
+            | PathKind::CurvedConnector5 { .. }
+            | PathKind::BentConnector2
+            | PathKind::BentConnector3 { .. }
+            | PathKind::BentConnector4 { .. }
+            | PathKind::BentConnector5 { .. } => {
                 // The confirmed bug this round fixes (`Test_Examples/pptx/
                 // lo_oox_curvedConnectors.pptx` slide1's two `p:cxnSp`
                 // connectors): real per-shape cubic-Bezier control points
