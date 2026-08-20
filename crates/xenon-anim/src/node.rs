@@ -87,6 +87,26 @@ pub struct CommonTimeNode {
     /// children at all) — the pre-existing "no `start_trigger` authored"
     /// case, unchanged.
     pub start_triggers: Vec<Trigger>,
+    /// Every `p:endCondLst/p:cond` child, normalized, in document order —
+    /// the end-condition mirror of [`Self::start_triggers`] (SPEC-08's own
+    /// "Trigger & condition mapping (expanded)" table, row 7: "repeat + end
+    /// conditions | `{repeat_x1000, end:trigger?}` | `endSync` recorded
+    /// verbatim (consumer semantics)"). Same OR-list semantics as
+    /// `stCondLst`: OOXML fires the node's end the first time *any* listed
+    /// condition is satisfied. Empty when `p:endCondLst` is absent (or
+    /// present with no `p:cond` children at all).
+    pub end_triggers: Vec<Trigger>,
+    /// `p:cTn@endSync`, raw (unmapped in this slice) — the same table row's
+    /// own "`endSync` recorded verbatim (consumer semantics)" directive,
+    /// taken at face value: this slice makes no attempt to classify or
+    /// interpret the authored value (it names a sibling `p:cTn@id` per real
+    /// ECMA-376 `ST_TLTriggerRuntimeNode`/`p:cTn` semantics, a back-
+    /// reference this slice does not resolve, matching
+    /// [`Trigger::NodeBegin`]/[`Trigger::NodeEnd`]'s own "not yet an IR
+    /// node id" posture), same raw-field precedent as [`Self::fill`]/
+    /// [`Self::node_type`] rather than a new enum. `None` when the
+    /// attribute was never authored.
+    pub end_sync: Option<String>,
 }
 
 impl CommonTimeNode {
@@ -668,6 +688,15 @@ fn compile_common_time_node(
                 .collect()
         })
         .unwrap_or_default();
+    let end_triggers = raw::find_child(tree, ctn_idx, b"endCondLst")
+        .map(|list| {
+            raw::find_children(tree, list, b"cond")
+                .into_iter()
+                .map(|cond| parse_cond(tree, cond, part_name, shapes, parent_duration_ms, diags))
+                .collect()
+        })
+        .unwrap_or_default();
+    let end_sync = raw::attr(tree, ctn_idx, b"endSync");
 
     CommonTimeNode {
         id,
@@ -676,6 +705,8 @@ fn compile_common_time_node(
         fill,
         node_type,
         start_triggers,
+        end_triggers,
+        end_sync,
     }
 }
 
@@ -1941,5 +1972,101 @@ mod tests {
             second.classification
         );
         assert_eq!(diags.len(), 1, "only the second sibling is unsupported");
+    }
+
+    // -- End conditions (`p:cTn@endSync` / `p:endCondLst`) -- this round's
+    // own closed gap: spec08.tex's own "Trigger & condition mapping
+    // (expanded)" table, row 7 ("repeat + end conditions |
+    // `{repeat_x1000, end:trigger?}` | `endSync` recorded verbatim
+    // (consumer semantics)") -------------------------------------------
+
+    /// Multi-condition OR-list, `p:endCondLst`: same shape/semantics proof
+    /// as `multi_condition_st_cond_lst_keeps_every_cond_in_document_order`
+    /// above, mirrored onto the end-condition list -- both `p:cond`
+    /// children kept, in document order, not just the first.
+    #[test]
+    fn multi_condition_end_cond_lst_keeps_every_cond_in_document_order() {
+        let timing = "<p:timing><p:tnLst><p:par><p:cTn id=\"1\">\
+             <p:endCondLst><p:cond evt=\"onNext\" delay=\"0\"/>\
+             <p:cond evt=\"onBegin\" delay=\"0\"><p:tn val=\"2\"/></p:cond></p:endCondLst>\
+             </p:cTn></p:par></p:tnLst></p:timing>";
+        let xml = slide_xml("", timing);
+        let lifted = lift(&xml);
+        let mut diags = Vec::new();
+        let root = compile_timing(
+            &lifted.root_unknown,
+            PART_NAME,
+            &lifted.tree,
+            &XmlLimits::default(),
+            &mut diags,
+        )
+        .expect("compiles");
+        let TimingNode::Container(par) = root else {
+            panic!("expected Container(Par)");
+        };
+        assert_eq!(
+            par.ctn.end_triggers,
+            vec![Trigger::NavNext, Trigger::NodeBegin { ctn_id: 2 }],
+            "both endCondLst OR-list conditions kept, in document order"
+        );
+        assert!(diags.is_empty(), "clean input: {diags:?}");
+        // Sanity: reading endCondLst must not disturb the unrelated
+        // stCondLst-derived field (both default-empty here, but pinned so a
+        // future implementation that accidentally aliased the two fields
+        // would fail this).
+        assert_eq!(par.ctn.start_triggers, Vec::new());
+    }
+
+    /// `p:cTn@endSync` present: captured raw/verbatim, per the spec table's
+    /// own "recorded verbatim (consumer semantics)" directive -- no
+    /// classification, just the authored string carried through unchanged.
+    #[test]
+    fn end_sync_attribute_is_captured_verbatim() {
+        let timing = "<p:timing><p:tnLst><p:par>\
+             <p:cTn id=\"1\" endSync=\"2\"/>\
+             </p:par></p:tnLst></p:timing>";
+        let xml = slide_xml("", timing);
+        let lifted = lift(&xml);
+        let mut diags = Vec::new();
+        let root = compile_timing(
+            &lifted.root_unknown,
+            PART_NAME,
+            &lifted.tree,
+            &XmlLimits::default(),
+            &mut diags,
+        )
+        .expect("compiles");
+        let TimingNode::Container(par) = root else {
+            panic!("expected Container(Par)");
+        };
+        assert_eq!(par.ctn.end_sync.as_deref(), Some("2"));
+    }
+
+    /// Absent case: neither `p:endCondLst` nor `@endSync` authored --
+    /// `end_triggers` stays an empty `Vec`, `end_sync` stays `None`, the
+    /// same "no `start_trigger` authored" quiet-default posture
+    /// `absent_st_cond_lst_yields_an_empty_start_triggers_vec` already pins
+    /// for the start-condition side.
+    #[test]
+    fn absent_end_cond_lst_and_end_sync_yield_quiet_defaults() {
+        let timing = "<p:timing><p:tnLst><p:par><p:cTn id=\"1\" dur=\"500\"/></p:par></p:tnLst>\
+                       </p:timing>";
+        let xml = slide_xml("", timing);
+        let lifted = lift(&xml);
+        let mut diags = Vec::new();
+        let root = compile_timing(
+            &lifted.root_unknown,
+            PART_NAME,
+            &lifted.tree,
+            &XmlLimits::default(),
+            &mut diags,
+        )
+        .expect("compiles");
+        let TimingNode::Container(par) = root else {
+            panic!("expected Container(Par)");
+        };
+        assert_eq!(par.ctn.end_triggers, Vec::new());
+        assert_eq!(par.ctn.end_sync, None);
+        assert!(diags.is_empty());
     }
 }
