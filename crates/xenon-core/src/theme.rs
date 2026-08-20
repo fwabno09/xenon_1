@@ -560,6 +560,52 @@ pub fn shape_blip_fill_rid(sp_pr_bag: &UnknownBag) -> Option<String> {
     extract_own_attr(text, blip_start, "r:embed")
 }
 
+/// A shape's own `p:spPr/a:blipFill/a:stretch/a:fillRect` -- the
+/// **destination** rect the image is stretched onto, as four
+/// `CT_RelativeRect` insets (Pct1000, `100_000` = 100%) measured inward
+/// from each side of the shape's own fill area. Negative values push that
+/// side *outward*, so the image overflows the shape and is clipped by it.
+///
+/// Returned verbatim as `[l, t, r, b]`, `0` for any absent attribute
+/// (ECMA's own default, and what a bare `<a:fillRect/>` means). `None`
+/// when the shape has no `a:blipFill`, that fill authors no `a:stretch`,
+/// or the `a:stretch` has no `a:fillRect` child -- all three meaning
+/// "stretch to exactly the fill area", which needs no adjustment at all,
+/// so callers can skip their own work entirely rather than composing an
+/// identity.
+///
+/// Same `UnknownBag`-scanning mechanism as [`shape_blip_fill_grayscl`]
+/// just below and [`shape_blip_fill_rid`] -- a shape's `a:blipFill` is
+/// not modeled at the `xenon-model` layer beyond its rel id, so this
+/// reads the preserved raw bytes.
+///
+/// Real, pixel-verified gap this closes: `Test_Examples/pptx/
+/// lo_sd_tdf134210.pptx` slide1's only shape is a `prstGeom
+/// prst="ellipse"` with `<a:stretch><a:fillRect t="-26000" b="-26000"/>
+/// </a:stretch>`, which magnifies a 156x238 portrait vertically by 52%
+/// so the head fills the circle; ignoring it squashed the whole photo
+/// into the 81x81px box (the sitter's tie visible where PowerPoint shows
+/// only his chin).
+#[must_use]
+pub fn shape_blip_fill_stretch_rect(sp_pr_bag: &UnknownBag) -> Option<[i32; 4]> {
+    let blip_fill_bytes = sp_pr_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"blipFill".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    let text = std::str::from_utf8(blip_fill_bytes).ok()?;
+    let stretch_start = find_tag_start(text, "stretch")?;
+    let stretch_end = find_tag_close(text, stretch_start, "stretch")?;
+    let stretch_text = &text[stretch_start..stretch_end];
+    let rect_start = find_tag_start(stretch_text, "fillRect")?;
+    let side = |name: &str| {
+        extract_own_attr(stretch_text, rect_start, name)
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .unwrap_or(0)
+    };
+    Some([side("l"), side("t"), side("r"), side("b")])
+}
+
 /// [`shape_blip_fill_rid`]'s own sibling: does a shape's direct `p:spPr/
 /// a:blipFill/a:blip` carry a direct `<a:grayscl/>` child — the same
 /// `EG_ColorTransform` presence check [`xenon_model::lift::
@@ -842,7 +888,7 @@ pub(crate) fn color_transform_ops_from_children(
 /// Resolve a [`FillColorRef`] base color to a concrete [`Rgb`] (scheme
 /// names go through [`resolve_scheme_color_name`]; `Srgb` is already
 /// concrete).
-fn resolve_fill_color_ref(
+pub(crate) fn resolve_fill_color_ref(
     base: &FillColorRef,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
@@ -1130,6 +1176,62 @@ pub fn master_tx_style_solid_fill(
     let solid_fill_start = find_tag_start(def_rpr_text, "solidFill")?;
     let solid_fill_end = find_tag_close(def_rpr_text, solid_fill_start, "solidFill")?;
     color_ref_in(&def_rpr_text[solid_fill_start..solid_fill_end])
+}
+
+/// [`resolve_master_tx_style_color`]'s **non-placeholder** sibling: the
+/// master `p:txStyles/p:otherStyle` entry a plain text box's runs inherit
+/// when they author no color of their own.
+///
+/// [`tx_style_tag_name`] maps `ph_type: None` to `bodyStyle`, which is
+/// correct for its own callers (there, `None` means "a placeholder that
+/// authors no `@type`", and ECMA's own default for that is `body`) but is
+/// exactly wrong for a shape that is not a placeholder at all — ECMA-376
+/// gives those `p:otherStyle`. This function therefore addresses
+/// `otherStyle` directly rather than routing through that mapping, and
+/// takes no `ph_type` at all so a caller cannot pass one by accident.
+///
+/// Real, pixel-verified gap: `Test_Examples/pptx/lo_sd_tdf123684.pptx`
+/// slide1's only shape is a `<p:sp useBgFill="1">` text box (`p:cNvSpPr
+/// txBox="1"`, empty `p:nvPr` — no `p:ph`), whose six runs author no
+/// `a:solidFill`. Its master's `p:otherStyle/a:lvl1pPr/a:defRPr` names
+/// `<a:schemeClr val="tx1"/>`, and that master's own `p:clrMap` is the
+/// inverted `tx1="lt1"` kind, so real PowerPoint paints the text WHITE.
+/// With no `otherStyle` tier in the chain, every run fell through to
+/// `crate::text::DEFAULT_TEXT_COLOR` and painted black on the deck's dark
+/// teal background.
+///
+/// `None` under the same conditions [`resolve_master_tx_style_color`]'s
+/// own doc comment lists (no `p:txStyles`, no `p:otherStyle`, no entry at
+/// this level, no `a:defRPr/a:solidFill`, or an unresolvable color).
+#[must_use]
+pub fn resolve_other_tx_style_color(
+    master_tree: &RawTree,
+    level: u8,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedColor> {
+    let text = std::str::from_utf8(master_tree.src()).ok()?;
+    let tx_styles_start = find_tag_start(text, "txStyles")?;
+    let tx_styles_end = find_tag_close(text, tx_styles_start, "txStyles")?;
+    let tx_styles_text = &text[tx_styles_start..tx_styles_end];
+    let style_start = find_tag_start(tx_styles_text, "otherStyle")?;
+    let style_end = find_tag_close(tx_styles_text, style_start, "otherStyle")?;
+    let style_text = &tx_styles_text[style_start..style_end];
+    let lvl_tag = lvl_ppr_tag_name(level);
+    let lvl_start = find_tag_start(style_text, &lvl_tag)?;
+    let lvl_end = find_tag_close(style_text, lvl_start, &lvl_tag)?;
+    let lvl_text = &style_text[lvl_start..lvl_end];
+    let def_rpr_start = find_tag_start(lvl_text, "defRPr")?;
+    let def_rpr_end = find_tag_close(lvl_text, def_rpr_start, "defRPr")?;
+    let def_rpr_text = &lvl_text[def_rpr_start..def_rpr_end];
+    let solid_fill_start = find_tag_start(def_rpr_text, "solidFill")?;
+    let solid_fill_end = find_tag_close(def_rpr_text, solid_fill_start, "solidFill")?;
+    let fill_ref = color_ref_in(&def_rpr_text[solid_fill_start..solid_fill_end])?;
+    let rgb = resolve_fill_color_ref(&fill_ref.base, clr_map, scheme)?;
+    Some(apply_color_transforms(
+        (rgb.r, rgb.g, rgb.b),
+        &fill_ref.transforms,
+    ))
 }
 
 /// Fully resolve [`master_tx_style_solid_fill`]'s own base color + LR-A2
@@ -10178,6 +10280,63 @@ mod tests {
         // resolve nothing either.
         assert_eq!(bg_style_slot_blip_embed(&theme, 0), None);
         assert_eq!(bg_style_slot_blip_embed(&theme, 1), None);
+    }
+
+    /// [`bg_style_slot_blip_embed`]'s own `a:duotone` sibling, against the
+    /// same `BG_FILL_STYLE_THEME` slot -- whose `a:blip` wraps exactly the
+    /// ordered `<a:duotone><a:schemeClr val="phClr"><a:shade val="69000"/>
+    /// ...</a:schemeClr><a:schemeClr val="phClr"><a:tint val="96000"/>
+    /// ...</a:schemeClr></a:duotone>` pair `Test_Examples/pptx/
+    /// lo_sd_tdf123684.pptx`'s own theme1 authors. Both children share the
+    /// `schemeClr` tag name, so this also pins the document-order walk:
+    /// returning `color_ref_in`'s own first-match twice (a `Shade` pair)
+    /// would be the regression.
+    #[test]
+    fn bg_style_slot_blip_duotone_reads_both_ends_in_document_order() {
+        let theme = RawTree::parse(BG_FILL_STYLE_THEME, &XmlLimits::default()).expect("parses");
+        let (scheme, map) = scheme_and_map();
+        // A plain mid-grey as the `p:bgRef`'s own color, so both `phClr`
+        // children substitute the same base and the only thing that can
+        // make the two ends differ is each one's own transform chain.
+        let bg_ref = FillRef {
+            base: FillColorRef::Srgb(Rgb {
+                r: 0x80,
+                g: 0x80,
+                b: 0x80,
+            }),
+            transforms: vec![],
+        };
+        let duo =
+            bg_style_slot_blip_duotone(&theme, 1003, &bg_ref, &map, &scheme).expect("slot 3 duotone");
+        // The first child carries `a:shade val="69000"` (darker than the
+        // base), the second `a:tint val="96000"` (lighter). Both children
+        // share the `schemeClr` tag name, so this still pins the
+        // document-order walk: resolving the first match twice would make
+        // the two ends equal, which is exactly the regression it guards.
+        assert!(
+            duo.color1.r < 0x80,
+            "the first end's own a:shade must darken the substituted base, got {:?}",
+            duo.color1
+        );
+        assert!(
+            duo.color2.r > 0x80,
+            "the second end's own a:tint must lighten the substituted base, got {:?}",
+            duo.color2
+        );
+        // Slots 1/2 are a solidFill and a gradFill -- present but the
+        // wrong entry kind, same posture bg_style_slot_blip_embed has.
+        assert_eq!(
+            bg_style_slot_blip_duotone(&theme, 1001, &bg_ref, &map, &scheme),
+            None
+        );
+        assert_eq!(
+            bg_style_slot_blip_duotone(&theme, 1002, &bg_ref, &map, &scheme),
+            None
+        );
+        assert_eq!(
+            bg_style_slot_blip_duotone(&theme, 0, &bg_ref, &map, &scheme),
+            None
+        );
     }
 
     /// [`bg_style_slot_blip_embed`]'s own `a:tile` sibling -- the

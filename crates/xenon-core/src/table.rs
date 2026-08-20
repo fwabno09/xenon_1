@@ -38,12 +38,17 @@
 //!    needs a real direct-children walk rather than this module's usual
 //!    "search anywhere in the span" idiom.
 //!
+//! 5. a cell's own `a:tcPr@marL/@marT/@marR/@marB` and `@anchor`
+//!    ([`RawTableCellMargins`] on [`RawTableCell::margins_emu`], and
+//!    [`RawTableCell::anchor`]) — the text insets and vertical anchoring
+//!    the paint call site used to substitute a plain fixed default for;
+//!    see [`tc_pr_margins_and_anchor`].
+//!
 //! **Still explicitly not read here** (all deliberate, all documented at
 //! their own would-be call site rather than silently absent):
-//! - `a:tcPr` otherwise — no borders-per-side (`a:lnL/R/T/B`), no
-//!   vertical anchor (`@anchor`), no cell margins (`@marL/R/T/B` — a
-//!   plain fixed default is used at the paint call site instead, see
-//!   [`crate::render`]'s own table paint code).
+//! - `a:tcPr` otherwise — no borders-per-side (`a:lnL/R/T/B`: neither
+//!   their color nor their `@w`, so every cell edge still paints the
+//!   scaled hairline default).
 //! - `gridSpan`/`rowSpan`/`hMerge`/`vMerge` — merged cells are read as
 //!   however many plain `a:tc` elements are actually present; no cell
 //!   spans multiple grid positions.
@@ -62,6 +67,7 @@
 //! [`element_text_in`]'s own naive inner-text search; PowerPoint never
 //! authors `a:t` as CDATA in practice).
 
+use xenon_model::tree::AnchorKind;
 use xenon_xml::emit::UnknownBag;
 
 use crate::table_style::CellFillChoice;
@@ -145,6 +151,38 @@ pub struct RawTableCell {
     /// no `EG_FillProperties` child at all, or that child is a fill kind
     /// [`tc_pr_direct_fill`] doesn't resolve.
     pub direct_fill: Option<DirectFill>,
+    /// This cell's own `a:tcPr@marL/@marT/@marR/@marB` (EMU), each `None`
+    /// when the attribute is absent or unparseable — callers fall back to
+    /// ECMA's own `CT_TableCellProperties` defaults, which are the same
+    /// four values [`crate::text::DEFAULT_INSET_L_EMU`] and its siblings
+    /// already carry for `a:bodyPr`. Never a fabricated non-`None`
+    /// default here (REL-REQ-5 posture, same as
+    /// [`RawTableRow::height_emu`]): "absent" and "authored 0" stay
+    /// distinguishable at this layer.
+    pub margins_emu: RawTableCellMargins,
+    /// This cell's own `a:tcPr@anchor` (vertical text anchoring), or
+    /// `None` when absent/unrecognized. Only `t`/`ctr`/`b` are recognized
+    /// — `just`/`dist` are anchor values `a:bodyPr` allows that
+    /// `a:tcPr@anchor` (`ST_TextAnchoringType`) also names but which this
+    /// engine treats as top-anchored anyway
+    /// ([`crate::render::build_glyph_runs`]'s own anchor pass says the
+    /// same), so they lift as [`crate::text::AnchorKind::Top`].
+    pub anchor: Option<AnchorKind>,
+}
+
+/// One `a:tc/a:tcPr`'s own four text-inset attributes, EMU. Each is
+/// `None` when the attribute is absent or unparseable — see
+/// [`RawTableCell::margins_emu`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RawTableCellMargins {
+    /// `@marL`.
+    pub l: Option<i64>,
+    /// `@marT`.
+    pub t: Option<i64>,
+    /// `@marR`.
+    pub r: Option<i64>,
+    /// `@marB`.
+    pub b: Option<i64>,
 }
 
 /// One `a:r` inside a table cell's paragraph.
@@ -307,13 +345,61 @@ fn parse_cells(tr_text: &str) -> Vec<RawTableCell> {
         let tc_text = &rest[tc_start..tc_end];
         let paragraphs = parse_txbody_paragraphs(tc_text);
         let direct_fill = tc_pr_direct_fill(tc_text);
+        let (margins_emu, anchor) = tc_pr_margins_and_anchor(tc_text);
         cells.push(RawTableCell {
             paragraphs,
             direct_fill,
+            margins_emu,
+            anchor,
         });
         rest = &rest[tc_end..];
     }
     cells
+}
+
+/// `a:tc/a:tcPr`'s own four text-inset attributes and its vertical
+/// anchor, both read straight off `a:tcPr`'s own start tag.
+///
+/// Unlike [`tc_pr_direct_fill`] just below, this needs no direct-child
+/// walk: these are *attributes of `a:tcPr` itself*, and
+/// [`extract_own_attr`] reads only the named element's own start tag, so
+/// a nested `a:lnL`/`a:lnR` (the elements that forced that function's
+/// child walk) can never contribute one. `a:tcPr` is a direct child of
+/// `a:tc` and no element nested anywhere inside an `a:tc` is named
+/// `tcPr`, so [`find_tag_start`]'s ordinary "search this span" idiom is
+/// safe for locating it.
+///
+/// Every field degrades independently: an absent or unparseable
+/// attribute stays `None` rather than becoming a fabricated default, so
+/// the caller's own fallback (ECMA's `CT_TableCellProperties` defaults)
+/// stays visible at the call site instead of being baked in here.
+fn tc_pr_margins_and_anchor(tc_text: &str) -> (RawTableCellMargins, Option<AnchorKind>) {
+    let Some(tcpr_start) = find_tag_start(tc_text, "tcPr") else {
+        return (RawTableCellMargins::default(), None);
+    };
+    let emu = |attr: &str| {
+        extract_own_attr(tc_text, tcpr_start, attr).and_then(|s| s.trim().parse::<i64>().ok())
+    };
+    let margins = RawTableCellMargins {
+        l: emu("marL"),
+        t: emu("marT"),
+        r: emu("marR"),
+        b: emu("marB"),
+    };
+    let anchor = extract_own_attr(tc_text, tcpr_start, "anchor").and_then(|s| {
+        match s.trim() {
+            "t" => Some(AnchorKind::Top),
+            "ctr" => Some(AnchorKind::Center),
+            "b" => Some(AnchorKind::Bottom),
+            // `just`/`dist` are legal ST_TextAnchoringType values this
+            // engine renders top-anchored anyway -- lifted as Top so the
+            // caller never has to re-decide, and anything unrecognized
+            // stays None (absent), never a silently coerced value.
+            "just" | "dist" => Some(AnchorKind::Top),
+            _ => None,
+        }
+    });
+    (margins, anchor)
 }
 
 /// `a:tc/a:tcPr`'s own direct fill choice — this cell's directly-authored
@@ -659,6 +745,54 @@ mod tests {
         let bag = bag_with(xml);
         let table = table_in_graphic_frame_bag(&bag).unwrap();
         assert_eq!(table.rows[0].cells[0].direct_fill, None);
+    }
+
+    /// `a:tcPr@marL/@marT/@marR/@marB` and `@anchor` are read straight
+    /// off `a:tcPr`'s own start tag. This cell also authors an `a:lnL`
+    /// carrying its own `@w` -- a nested attribute of the same name a
+    /// naive scan could pick up -- so it proves the read is start-tag
+    /// scoped, not a span search.
+    #[test]
+    fn tc_pr_reads_its_own_margins_and_anchor() {
+        let xml = br#"<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblGrid><a:gridCol w="100"/></a:tblGrid><a:tr h="50"><a:tc><a:txBody><a:p><a:r><a:t>Hi</a:t></a:r></a:p></a:txBody><a:tcPr marL="72000" marR="36000" marT="36000" marB="36000" anchor="ctr"><a:lnL w="12700"><a:solidFill><a:srgbClr val="0000FF"/></a:solidFill></a:lnL></a:tcPr></a:tc></a:tr></a:tbl></a:graphicData></a:graphic>"#;
+        let bag = bag_with(xml);
+        let table = table_in_graphic_frame_bag(&bag).unwrap();
+        let cell = &table.rows[0].cells[0];
+        assert_eq!(
+            cell.margins_emu,
+            RawTableCellMargins {
+                l: Some(72_000),
+                t: Some(36_000),
+                r: Some(36_000),
+                b: Some(36_000),
+            }
+        );
+        assert_eq!(cell.anchor, Some(AnchorKind::Center));
+    }
+
+    /// Absent attributes stay `None` (never a fabricated default), and an
+    /// unrecognized `@anchor` value degrades to `None` rather than being
+    /// coerced -- REL-REQ-5, the same posture `direct_fill` has.
+    #[test]
+    fn tc_pr_margins_and_anchor_are_none_when_absent_or_unrecognized() {
+        let xml = br#"<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblGrid><a:gridCol w="100"/></a:tblGrid><a:tr h="50"><a:tc><a:txBody><a:p><a:r><a:t>Hi</a:t></a:r></a:p></a:txBody><a:tcPr marL="0" anchor="sideways"/></a:tc><a:tc><a:txBody><a:p/></a:txBody></a:tc></a:tr></a:tbl></a:graphicData></a:graphic>"#;
+        let bag = bag_with(xml);
+        let table = table_in_graphic_frame_bag(&bag).unwrap();
+        let authored_zero = &table.rows[0].cells[0];
+        assert_eq!(
+            authored_zero.margins_emu,
+            RawTableCellMargins {
+                l: Some(0),
+                t: None,
+                r: None,
+                b: None,
+            },
+            "an authored 0 stays distinguishable from an absent attribute"
+        );
+        assert_eq!(authored_zero.anchor, None, "\"sideways\" is not a ST_TextAnchoringType value");
+        let no_tc_pr = &table.rows[0].cells[1];
+        assert_eq!(no_tc_pr.margins_emu, RawTableCellMargins::default());
+        assert_eq!(no_tc_pr.anchor, None);
     }
 
     #[test]

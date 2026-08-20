@@ -4098,10 +4098,28 @@ fn real_world_clr_map_ovr_present_but_inert_on_the_only_real_file_close_to_exerc
     );
     let png_bytes = render_slide_png_with_theme(&bytes, slide9, SCALE_FX_ONE).expect("renders");
     let (_w, _h, pixels) = decode_png(&png_bytes);
+    // The corner pixel is NOT white, and was not white before this
+    // assertion was updated either -- it is whatever the layout's own
+    // `bgRef idx=1003` blipFill paints. That slot's `a:blip` carries an
+    // `a:duotone`, so since duotone support landed the corner reads this
+    // theme's own resolved highlight color instead of the raw image's
+    // white point.
+    //
+    // **Neither value is right, and this assertion does not claim
+    // otherwise.** A real PowerPoint 960x720 export of this exact slide
+    // was measured while updating this: its own corner is `(100,85,77)`,
+    // a dark warm brown, and the whole slide differs from Xenon's render
+    // by 99.95% of pixels before the duotone change and 99.44% after --
+    // this slide is dominated by unrelated open gaps, `p:clrMapOvr` (the
+    // very thing this test documents as unapplied, which is what decides
+    // what `bg2` even means here) among them. The assertion is a
+    // non-regression anchor on a known-wrong render, pinned so a future
+    // change to the background chain has to notice this slide, not a
+    // correctness claim about either number.
     assert_eq!(
         &pixels[0..4],
-        &[255, 255, 255, 255],
-        "the actual CLI entry point's own top-left corner pixel, real file, real PNG bytes"
+        &[255, 241, 200, 255],
+        "the actual CLI entry point's own top-left corner pixel, real file, real PNG          bytes -- the layout bgRef's own blipFill slot, a:duotone applied"
     );
 }
 
@@ -9564,5 +9582,290 @@ fn real_world_theme_shapes_reference_slide1_paints_a_cylinder_and_a_face_not_two
         }),
         "smiley: the stroke-only mouth must be painted near y=164 at \
          mid-width"
+    );
+}
+
+
+
+// ---------------------------------------------------------------------
+// Synthetic child shapes (table cells, SmartArt `dsp:sp`) must paint at
+// their own frame's paint position, not on top of everything.
+// ---------------------------------------------------------------------
+
+/// `Test_Examples/pptx/lo_sd_tablescale.pptx` slide1 (`12195175x6858000`
+/// EMU -> 1280x720 device px): its `p:spTree` is a table
+/// `p:graphicFrame` ("Tabelle 85", `cNvPr id="86"`) followed, in document
+/// order, by two `p:sp` ellipses (`cNvPr id="7"` and `id="8"`,
+/// `prstGeom prst="ellipse"`, `a:solidFill/a:srgbClr val="82C836"`) that
+/// deliberately overlap the table's second and third rows -- markers a
+/// human placed on top of the table.
+///
+/// `table_cell_paint_additions` synthesizes one `ResolvedShape` per cell,
+/// each carrying the cell's own opaque resolved fill. Those shapes did
+/// not exist when the slide's own `p:spTree` order was established, so
+/// they used to be `Vec::extend`ed onto the end of `scene.shapes` --
+/// which `xenon_raster::render::paint_scene` paints in order, so every
+/// cell landed *on top of* both ellipses and hid them completely.
+/// `splice_frame_children` puts each frame's own children back
+/// immediately after that frame instead, restoring `p:spTree` order.
+///
+/// The two assertion points are the ellipse centres, derived here rather
+/// than hardcoded: ellipse `id="7"` is off `(1259308,1511795)` ext
+/// `(144000,144000)`, ellipse `id="8"` off `(1267493,1794235)` same ext,
+/// and the canvas is exactly `slide_cx/9525` wide, so a centre in EMU
+/// maps to `(off + ext/2) * px / emu`. Both must read the authored green,
+/// never a cell grey.
+#[test]
+fn real_world_table_cells_paint_under_shapes_authored_after_the_frame() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_tablescale.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = &names[0];
+
+    let png_bytes = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert_eq!((w, h), (1280, 720), "this deck's own 1280x720 canvas");
+
+    // (off_x, off_y) of each ellipse; both are 144000x144000 EMU.
+    const ELLIPSE_EXT_EMU: i64 = 144_000;
+    const SLIDE_CX_EMU: i64 = 12_195_175;
+    const SLIDE_CY_EMU: i64 = 6_858_000;
+    const GREEN: [u8; 3] = [0x82, 0xC8, 0x36];
+    for (off_x, off_y) in [(1_259_308_i64, 1_511_795_i64), (1_267_493, 1_794_235)] {
+        let cx_emu = off_x + ELLIPSE_EXT_EMU / 2;
+        let cy_emu = off_y + ELLIPSE_EXT_EMU / 2;
+        let px = usize::try_from(cx_emu * i64::from(w) / SLIDE_CX_EMU).expect("on canvas");
+        let py = usize::try_from(cy_emu * i64::from(h) / SLIDE_CY_EMU).expect("on canvas");
+        let i = (py * usize::try_from(w).expect("u32 fits") + px) * 4;
+        let got = [pixels[i], pixels[i + 1], pixels[i + 2]];
+        assert_eq!(
+            got, GREEN,
+            "the ellipse centred at EMU ({cx_emu},{cy_emu}) -> device ({px},{py}) is \
+             authored after the table's p:graphicFrame in p:spTree, so it must paint on \
+             top of the table's synthesized cells, not under them"
+        );
+    }
+}
+
+/// Same fixture and same first-row cell as
+/// `real_world_table_cells_paint_under_shapes_authored_after_the_frame`
+/// above, asserting the *other* half of that cell: its own `a:tcPr`
+/// `marL="72000"` and `anchor="ctr"`, which the synthesized cell-text
+/// paint used to ignore in favour of the flat `a:bodyPr` defaults
+/// (`DEFAULT_INSET_L_EMU` = 91440, top-anchored).
+///
+/// Measured against the real PowerPoint 1280x720 export of this slide,
+/// the header cell's "xxx" ink used to land at `x 114..131, y 132..138`
+/// where PowerPoint puts it at `x 111..130, y 134..141` -- ~2.5px right
+/// and ~2.5px high. Both offsets are derived here rather than asserted as
+/// magic numbers: the table frame is off `(988828,1152201)` ext
+/// `(776177,2016280)`, its single grid column is the frame's full width,
+/// and row 0 is `h="288040"`, so the cell box and its authored insets
+/// give the expected ink edges directly. A generous +/-2px window keeps
+/// this a placement assertion (Carlito standing in for the deck's own
+/// Arial theme font changes glyph outlines, never the pen origin), while
+/// still failing on either pre-fix offset.
+#[test]
+fn real_world_table_cell_text_honors_its_own_tc_pr_inset_and_anchor() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_tablescale.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = &names[0];
+
+    let png_bytes = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert_eq!((w, h), (1280, 720));
+
+    const SLIDE_CX_EMU: i64 = 12_195_175;
+    const SLIDE_CY_EMU: i64 = 6_858_000;
+    const FRAME_OFF_X_EMU: i64 = 988_828;
+    const FRAME_OFF_Y_EMU: i64 = 1_152_201;
+    const ROW0_H_EMU: i64 = 288_040;
+    const MAR_L_EMU: i64 = 72_000;
+    let to_px_x = |emu: i64| emu * i64::from(w) / SLIDE_CX_EMU;
+    let to_px_y = |emu: i64| emu * i64::from(h) / SLIDE_CY_EMU;
+
+    // Ink bbox of the header cell's own text, searched strictly inside
+    // row 0's own box so no border or neighbouring row can contribute.
+    let y0 = to_px_y(FRAME_OFF_Y_EMU) + 2;
+    let y1 = to_px_y(FRAME_OFF_Y_EMU + ROW0_H_EMU) - 2;
+    let x0 = to_px_x(FRAME_OFF_X_EMU) + 2;
+    let x1 = to_px_x(FRAME_OFF_X_EMU + 776_177) - 2;
+    let mut ink_min_x = i64::MAX;
+    let mut ink_min_y = i64::MAX;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let i = (usize::try_from(y).expect("on canvas")
+                * usize::try_from(w).expect("u32 fits")
+                + usize::try_from(x).expect("on canvas"))
+                * 4;
+            // The header cell's own fill is a mid grey; only real glyph
+            // ink is this dark.
+            let lum = u32::from(pixels[i]) + u32::from(pixels[i + 1]) + u32::from(pixels[i + 2]);
+            if lum < 450 {
+                ink_min_x = ink_min_x.min(x);
+                ink_min_y = ink_min_y.min(y);
+            }
+        }
+    }
+    assert!(
+        ink_min_x != i64::MAX,
+        "the header cell must paint real glyph ink to measure"
+    );
+
+    // marL is measured from the cell's own left edge, not the default
+    // 91440 the pre-fix paint used.
+    let expected_left = to_px_x(FRAME_OFF_X_EMU + MAR_L_EMU);
+    assert!(
+        (ink_min_x - expected_left).abs() <= 2,
+        "cell text must start at the authored marL={MAR_L_EMU} EMU \
+         (device x~{expected_left}), got {ink_min_x} -- the flat \
+         DEFAULT_INSET_L_EMU=91440 would put it ~2px further right"
+    );
+
+    // anchor="ctr": a single 10.5pt line centred in a 288040 EMU row
+    // sits well below the marT=36000 top inset a top-anchored cell uses.
+    let top_anchored = to_px_y(FRAME_OFF_Y_EMU + 36_000);
+    assert!(
+        ink_min_y > top_anchored + 1,
+        "cell text must be vertically centred by a:tcPr@anchor=\"ctr\" \
+         (ink top {ink_min_y}), not top-anchored at the marT inset \
+         (~{top_anchored})"
+    );
+}
+
+// ---------------------------------------------------------------------
+// Theme background `a:duotone` recolor, and the `p:otherStyle` text-color
+// tier a non-placeholder text box inherits.
+// ---------------------------------------------------------------------
+
+/// `Test_Examples/pptx/lo_sd_tdf123684.pptx` slide1 (1280x720), the "Ion"
+/// theme. Two independent color-resolution chains meet on this one slide,
+/// and both used to end in a hardcoded fallback:
+///
+/// 1. **Background duotone.** The master's `p:bg` is `<p:bgRef
+///    idx="1003"><a:schemeClr val="bg2"/></p:bgRef>`; the theme's
+///    `a:bgFillStyleLst[3]` is an `a:blipFill` of `ppt/media/image1.jpeg`
+///    (a 64x64 tile) whose `a:blip` wraps an `a:duotone` of two
+///    `phClr`-based colors. Xenon resolved and painted the blip but
+///    ignored the duotone, so the raw near-monochrome JPEG painted
+///    straight — canvas corner `(0,0,0)` where PowerPoint has `(6,45,64)`,
+///    and the image's big light polygon `(255,255,255)` where PowerPoint
+///    has `(76,141,123)`. Those two reference values are the *whole*
+///    chain's output — `bg2` -> `clrMap bg2="dk2"` -> `1E5155`, then each
+///    duotone child's own `shade`/`tint`/`hueMod`/`satMod`/`lumMod` — so
+///    asserting them end to end pins every link at once.
+/// 2. **`p:otherStyle` text color.** The slide's only shape is a
+///    `<p:sp useBgFill="1">` text box with no `p:ph` at all, and its six
+///    runs author no color. The master's `p:txStyles/p:otherStyle` names
+///    `<a:schemeClr val="tx1"/>` and that master's `p:clrMap` is the
+///    inverted `tx1="lt1"` kind, so PowerPoint paints the text white; with
+///    no `otherStyle` tier the runs fell through to
+///    `xenon_core::text::DEFAULT_TEXT_COLOR` and painted black.
+///
+/// The remaining diff on this slide (~0.45%) is the Century Gothic ->
+/// Carlito glyph substitution plus the 20x JPEG upscale's own resampling
+/// kernel, neither of which these assertions touch.
+#[test]
+fn real_world_theme_background_duotone_and_other_style_text_color() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_tdf123684.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = &names[0];
+
+    let png_bytes = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert_eq!((w, h), (1280, 720));
+    let px = |x: usize, y: usize| {
+        let i = (y * usize::try_from(w).expect("u32 fits") + x) * 4;
+        [pixels[i], pixels[i + 1], pixels[i + 2]]
+    };
+
+    // The duotone's SHADOW end: a canvas corner, where the source JPEG is
+    // at its darkest.
+    assert_eq!(
+        px(5, 5),
+        [6, 45, 64],
+        "the theme background blip's a:duotone shadow color (phClr = bg2 -> dk2 1E5155, \
+         shade/hueMod/satMod/lumMod applied) must replace the raw image's black point"
+    );
+    // The duotone's HIGHLIGHT end: the middle of the source image's own
+    // large light polygon.
+    assert_eq!(
+        px(640, 360),
+        [76, 141, 123],
+        "the a:duotone highlight color must replace the raw image's white point -- an \
+         un-recolored blip paints pure white here"
+    );
+
+    // The text box's own runs: white, from the master p:otherStyle tier.
+    // Searched over the first line's own band rather than a single pixel,
+    // since glyph ink is sparse; a black-text render would leave this
+    // band's maximum at the duotone highlight (76,141,123) instead.
+    let mut brightest = [0u8; 3];
+    for y in 145..170 {
+        for x in 235..300 {
+            let p = px(x, y);
+            if u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2])
+                > u32::from(brightest[0]) + u32::from(brightest[1]) + u32::from(brightest[2])
+            {
+                brightest = p;
+            }
+        }
+    }
+    assert_eq!(
+        brightest,
+        [255, 255, 255],
+        "this text box authors no run color and is not a placeholder, so its runs inherit \
+         the master's p:txStyles/p:otherStyle a:schemeClr val=\"tx1\", which that master's \
+         inverted p:clrMap (tx1=\"lt1\") maps to white"
+    );
+}
+
+/// `Test_Examples/pptx/lo_sd_tdf134210.pptx` slide1: its only shape is a
+/// `prstGeom prst="ellipse"` whose `p:spPr` carries a direct
+/// `a:blipFill` with `<a:stretch><a:fillRect t="-26000" b="-26000"/>
+/// </a:stretch>` — a *destination*-rect inset that magnifies the 156x238
+/// source portrait vertically by 52% so the sitter's head fills the
+/// circle. It was read by nothing, so the whole photo was squashed into
+/// the 81x81px shape box (his tie visible where PowerPoint shows only his
+/// chin), a measured 0.605% of the slide differing at a mean per-pixel
+/// delta of 0.916 against the real PowerPoint export; folding the rect
+/// into the crop takes that to 0.344% at a mean of 0.253.
+///
+/// Asserted on the resolved [`ImageCrop`] rather than on pixels: the
+/// conversion is exact integer arithmetic
+/// (`0.26 / 1.52 = 0.171052… -> 17105` Pct1000), where the remaining
+/// pixel diff is the unrelated resampling-kernel floor. Before the fix
+/// this shape's crop was `ImageCrop::NONE`.
+#[test]
+fn real_world_shape_blip_fill_stretch_rect_becomes_the_images_crop() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_tdf134210.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = &names[0];
+    let tree = lift_part_tree(&bytes, slide1);
+
+    let images = xenon_core::image::resolve_slide_images(&tree, &package, slide1);
+    assert_eq!(images.len(), 1, "this slide has exactly one blip-filled shape");
+    let (_id, _bytes, crop) = &images[0];
+    assert_eq!(
+        (
+            crop.l_pct1000,
+            crop.t_pct1000,
+            crop.r_pct1000,
+            crop.b_pct1000
+        ),
+        (0, 17_105, 0, 17_105),
+        "a:fillRect t/b=-26000 must resolve to a 0.26/1.52 = 17105 Pct1000 top and bottom \
+         source crop; (0,0,0,0) is the pre-fix ImageCrop::NONE"
     );
 }

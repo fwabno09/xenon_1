@@ -57,15 +57,15 @@ use crate::shape_kind::{
 use crate::table::RawTable;
 use crate::table_style::{read_table_style_list_for_presentation, resolve_cell_fill, CellPosition};
 use crate::text::{
-    default_line_pitch_emu, resolve_slide_paragraph_aligns_with_chain,
+    default_line_pitch_emu, line_spacing_to_emu, resolve_slide_paragraph_aligns_with_chain,
     resolve_slide_paragraph_bullets_with_chain, resolve_slide_paragraph_spacing,
-    resolve_slide_paragraph_spacing_with_chain,
-    resolve_slide_run_styles, resolve_slide_run_styles_with_chain,
-    resolve_slide_text_insets_with_chain,
+    resolve_slide_paragraph_spacing_with_chain, resolve_slide_run_styles,
+    resolve_slide_run_styles_with_chain, resolve_slide_text_insets_with_chain,
+    resolve_slide_text_insets_with_chain_and_master_tx_styles,
     resolve_slide_text_runs_with_chain, shape_line_top_offset_emu, spacing_to_emu,
     win_ascent_descent_ratios_pct1000, ResolvedParagraphAlign, ResolvedParagraphBullet,
-    ResolvedParagraphSpacing, ResolvedRunStyle, ResolvedTextRun, TextInsets, DEFAULT_INSET_L_EMU,
-    DEFAULT_SZ_CENTIPT,
+    ResolvedParagraphSpacing, ResolvedRunStyle, ResolvedTextRun, TextInsets, DEFAULT_INSET_B_EMU,
+    DEFAULT_INSET_L_EMU, DEFAULT_INSET_R_EMU, DEFAULT_INSET_T_EMU, DEFAULT_SZ_CENTIPT,
 };
 use crate::theme::{
     apply_lightrig_fill_brightness, read_clr_map, read_color_scheme, read_font_scheme,
@@ -1247,10 +1247,11 @@ pub fn resolve_slide_scene_with_theme(
         master_raw,
         presentation_raw,
     );
-    let mut text_insets = resolve_slide_text_insets_with_chain(
+    let mut text_insets = resolve_slide_text_insets_with_chain_and_master_tx_styles(
         &lifted.tree,
         layout_tree.as_ref(),
         master_tree.as_ref(),
+        master_raw,
     );
     let mut paragraph_spacing = resolve_slide_paragraph_spacing_with_chain(
         &lifted.tree,
@@ -2321,14 +2322,17 @@ fn resolve_slide_render_inputs(
             &paragraph_bullets,
             &scene,
         );
-    // Table cells: brand-new synthetic shapes/strokes/glyph runs, appended
-    // (never replacing anything already resolved above) -- see
+    // Table cells: brand-new synthetic shapes/strokes/glyph runs (never
+    // replacing anything already resolved above) -- see
     // `table_cell_paint_additions`'s own doc comment for the exact v1
     // scope (grid + plain hairline border + plain black top-left text,
-    // no banding/merge/per-cell fill/vertical alignment).
+    // no banding/merge/per-cell fill/vertical alignment). Spliced in at
+    // each table's own paint position rather than appended, so a shape
+    // authored after the table in `p:spTree` order still paints on top of
+    // it (`splice_frame_children`'s own doc comment has the fixture).
     let (cell_shapes, cell_strokes, cell_styles, cell_glyph_runs) =
         table_cell_paint_additions(&tables, &scene);
-    scene.shapes.extend(cell_shapes);
+    splice_frame_children(&mut scene.shapes, cell_shapes);
     strokes.extend(cell_strokes);
     // The table grid lines' own `StrokeStyle` (subpixel positioning --
     // see `table_cell_paint_additions`' own doc comment); no other
@@ -2342,7 +2346,7 @@ fn resolve_slide_render_inputs(
     let mut kinds = kinds;
     let (dsp_shapes, dsp_fills, dsp_strokes, dsp_kinds, dsp_glyph_runs, dsp_gradients, dsp_shadows) =
         diagram_paint_additions(&diagrams, &scene);
-    scene.shapes.extend(dsp_shapes);
+    splice_frame_children(&mut scene.shapes, dsp_shapes);
     fills.extend(dsp_fills);
     strokes.extend(dsp_strokes);
     kinds.extend(dsp_kinds);
@@ -2567,7 +2571,7 @@ fn table_cell_paint_additions(
     tables: &[(ObjectId, RawTable)],
     scene: &ResolvedScene,
 ) -> (
-    Vec<ResolvedShape>,
+    Vec<(ObjectId, Vec<ResolvedShape>)>,
     Vec<(ObjectId, Rgba8)>,
     Vec<(ObjectId, StrokeStyle)>,
     Vec<(ObjectId, GlyphRunPaint)>,
@@ -2590,6 +2594,11 @@ fn table_cell_paint_additions(
             continue; // frame never resolved a p:xfrm -- nothing to anchor cells to
         };
         let (origin_x, origin_y, _, _) = frame_shape.device_aabb();
+        // Grouped per frame (rather than one flat list) so
+        // `splice_frame_children` can put this table's own cells back at
+        // the table's own paint position -- see that function's own doc
+        // comment for the real fixture a flat append broke.
+        let mut frame_shapes = Vec::new();
 
         let mut col_x = Vec::with_capacity(table.col_widths_emu.len() + 1);
         col_x.push(origin_x);
@@ -2614,7 +2623,7 @@ fn table_cell_paint_additions(
                 let y1 = row_y[row_idx + 1];
                 let cell_id = frame_id.child_key(&format!(":tr{row_idx}:tc{col_idx}"));
 
-                shapes.push(ResolvedShape {
+                frame_shapes.push(ResolvedShape {
                     id: cell_id,
                     transform: Affine2Fx::IDENTITY,
                     local_off: (x0, y0),
@@ -2628,43 +2637,58 @@ fn table_cell_paint_additions(
                 // grid emitted once, below (see this function's own doc
                 // comment for why a per-cell outline is wrong).
 
+                // This cell's own `a:tcPr` insets/anchor, falling back to
+                // ECMA's own `CT_TableCellProperties` defaults -- which
+                // are numerically the same four `a:bodyPr` defaults
+                // `TextInsets::default()` already carries, so a cell that
+                // authors no `a:tcPr` at all renders byte-identically to
+                // before this slice.
+                let insets = TextInsets {
+                    l: cell.margins_emu.l.unwrap_or(DEFAULT_INSET_L_EMU),
+                    t: cell.margins_emu.t.unwrap_or(DEFAULT_INSET_T_EMU),
+                    r: cell.margins_emu.r.unwrap_or(DEFAULT_INSET_R_EMU),
+                    b: cell.margins_emu.b.unwrap_or(DEFAULT_INSET_B_EMU),
+                    line_spacing_pct1000: 100_000,
+                    anchor: cell.anchor.unwrap_or(AnchorKind::Top),
+                };
+                // Collected per cell rather than pushed straight into
+                // `glyph_runs`, so the vertical-anchor pass below can
+                // shift this cell's own whole line stack by one delta.
+                let mut cell_runs: Vec<GlyphRunPaint> = Vec::new();
                 for (para_idx, paragraph) in cell.paragraphs.iter().enumerate() {
                     let line_index = u32::try_from(para_idx).unwrap_or(u32::MAX);
                     for run in paragraph {
                         let sz_centipt = run.sz_centipt.unwrap_or(DEFAULT_SZ_CENTIPT);
                         let glyphs = reshape_glyphs(&run.text, sz_centipt, CARLITO_REGULAR)
                             .unwrap_or_default();
-                        let line_top_offset_emu = shape_line_top_offset_emu(
-                            TextInsets::default(),
+                        let line_top_offset_emu =
+                            shape_line_top_offset_emu(insets, sz_centipt, Some(CARLITO_REGULAR));
+                        cell_runs.push(GlyphRunPaint {
+                            line_index,
                             sz_centipt,
-                            Some(CARLITO_REGULAR),
-                        );
-                        glyph_runs.push((
-                            cell_id,
-                            GlyphRunPaint {
-                                line_index,
-                                sz_centipt,
-                                color: Rgba8::BLACK,
-                                bold: false,
-                                italic: false,
-                                font_bytes: None,
-                                underline: xenon_raster::backend::TextDecoration::None,
-                                strike: xenon_raster::backend::TextDecoration::None,
-                                baseline_shift_pct1000: 0,
-                                line_start_offset_emu: DEFAULT_INSET_L_EMU,
-                                line_top_offset_emu,
-                                glyphs,
-                                // Synthetic table-cell text -- no `a:rPr`
-                                // of its own to author a shadow with, the
-                                // same "no rich formatting" posture this
-                                // whole construction already takes for
-                                // bold/italic/underline/strike.
-                                shadow: None,
-                                texture_fill: None,
-                            },
-                        ));
+                            color: Rgba8::BLACK,
+                            bold: false,
+                            italic: false,
+                            font_bytes: None,
+                            underline: xenon_raster::backend::TextDecoration::None,
+                            strike: xenon_raster::backend::TextDecoration::None,
+                            baseline_shift_pct1000: 0,
+                            line_start_offset_emu: insets.l,
+                            line_top_offset_emu,
+                            glyphs,
+                            // Synthetic table-cell text -- no `a:rPr` of
+                            // its own to author a shadow or a WordArt
+                            // texture with, the same "no rich run
+                            // formatting" posture this whole construction
+                            // already takes for bold/italic/underline/
+                            // strike.
+                            shadow: None,
+                            texture_fill: None,
+                        });
                     }
                 }
+                anchor_cell_runs(&mut cell_runs, insets, y1 - y0);
+                glyph_runs.extend(cell_runs.into_iter().map(|g| (cell_id, g)));
             }
         }
 
@@ -2686,7 +2710,7 @@ fn table_cell_paint_additions(
         };
         for (i, &x) in col_x.iter().enumerate() {
             let id = frame_id.child_key(&format!(":gridv{i}"));
-            shapes.push(ResolvedShape {
+            frame_shapes.push(ResolvedShape {
                 id,
                 transform: Affine2Fx::IDENTITY,
                 local_off: (x, top),
@@ -2700,7 +2724,7 @@ fn table_cell_paint_additions(
         }
         for (j, &y) in row_y.iter().enumerate() {
             let id = frame_id.child_key(&format!(":gridh{j}"));
-            shapes.push(ResolvedShape {
+            frame_shapes.push(ResolvedShape {
                 id,
                 transform: Affine2Fx::IDENTITY,
                 local_off: (left, y),
@@ -2712,9 +2736,116 @@ fn table_cell_paint_additions(
             strokes.push((id, Rgba8::BLACK));
             styles.push((id, grid_line_style));
         }
+        shapes.push((*frame_id, frame_shapes));
     }
 
     (shapes, strokes, styles, glyph_runs)
+}
+
+/// Re-anchor one table cell's own already-built line stack for
+/// `a:tcPr@anchor="ctr"`/`"b"`, the same computation
+/// [`build_glyph_runs`]'s own `a:bodyPr@anchor` pass runs for an ordinary
+/// shape — reproduced here rather than shared because that pass operates
+/// on the finished per-shape `out` slice with `para_gaps`/running-baseline
+/// state a synthesized cell has none of (a cell's every paragraph is one
+/// line at its own size, no `a:lnSpc`, no `a:spcBef`).
+///
+/// The block's own extent is measured off the finalized baselines: top =
+/// first baseline minus the first line's full (unscaled) winAscent,
+/// bottom = last baseline plus the last line's full winDescent; the block
+/// is then placed `(inner_h - block_h) * f` below the top inset (`f` =
+/// 1/2 for `ctr`, 1 for `b`, `inner_h` = the cell's own row height minus
+/// both vertical insets). `Top` shifts nothing, so a cell that authors no
+/// `@anchor` is byte-identical to the pre-anchor render. Font bytes
+/// without usable `OS/2` metrics skip the shift entirely (REL-REQ-5:
+/// degrade to the historical top-anchored placement, never a
+/// half-computed one), and an overflowing block still re-anchors, the
+/// same way that shape-level pass documents.
+fn anchor_cell_runs(runs: &mut [GlyphRunPaint], insets: TextInsets, cell_h_emu: i64) {
+    if !matches!(insets.anchor, AnchorKind::Center | AnchorKind::Bottom) {
+        return;
+    }
+    let (Some(first), Some(last)) = (runs.first(), runs.last()) else {
+        return;
+    };
+    let baseline_of = |g: &GlyphRunPaint| {
+        (i64::from(g.line_index) + 1)
+            .saturating_mul(i64::from(g.sz_centipt) * 127)
+            .saturating_add(g.line_top_offset_emu)
+    };
+    // Every synthesized cell run is shaped against CARLITO_REGULAR (see
+    // the caller), so both ends read that one face's own metrics.
+    let Some((asc_pct1000, desc_pct1000)) = win_ascent_descent_ratios_pct1000(CARLITO_REGULAR)
+    else {
+        return;
+    };
+    let b_first = baseline_of(first);
+    let b_last = baseline_of(last);
+    let ascent_emu = round_emu(
+        i128::from(i64::from(first.sz_centipt) * 127) * i128::from(asc_pct1000),
+        100_000,
+    );
+    let descent_emu = round_emu(
+        i128::from(i64::from(last.sz_centipt) * 127) * i128::from(desc_pct1000),
+        100_000,
+    );
+    let inner_h_emu = cell_h_emu - insets.t - insets.b;
+    let block_h_emu = (b_last - b_first)
+        .saturating_add(ascent_emu)
+        .saturating_add(descent_emu);
+    let free_emu = inner_h_emu.saturating_sub(block_h_emu);
+    let block_top_emu = match insets.anchor {
+        AnchorKind::Center => round_emu(i128::from(free_emu), 2),
+        _ => free_emu,
+    };
+    let delta_emu = insets
+        .t
+        .saturating_add(block_top_emu)
+        .saturating_add(ascent_emu)
+        .saturating_sub(b_first);
+    if delta_emu != 0 {
+        for g in runs.iter_mut() {
+            g.line_top_offset_emu = g.line_top_offset_emu.saturating_add(delta_emu);
+        }
+    }
+}
+
+/// Insert each frame's own synthetic child shapes back into the scene
+/// **immediately after that frame**, rather than appending them all at the
+/// end of the shape list.
+///
+/// `xenon_raster::render::paint_scene` paints `scene.shapes` in order, so
+/// a flat append put every synthesized table cell and `dsp:sp` on top of
+/// every real shape authored *after* its own frame in `p:spTree` document
+/// order. Measured on `Test_Examples/pptx/lo_sd_tablescale.pptx` slide1,
+/// whose two green `prstGeom prst="ellipse"` markers (`srgbClr 82C836`)
+/// are authored after the table's `p:graphicFrame` and sit on top of it in
+/// the real PowerPoint export: Xenon painted the table's opaque cell fills
+/// over them, leaving the ellipse centres reading the cell greys
+/// (229,229,229) and (242,242,242) instead of the marker green
+/// (130,200,54).
+///
+/// A frame whose id is not in `shapes` (it never resolved a `p:xfrm`, so
+/// the additions could not have been anchored either) falls back to
+/// appending — the pre-existing behaviour, never a dropped shape. Each
+/// group re-finds its own frame by id, so earlier splices shifting later
+/// indices is harmless.
+fn splice_frame_children(
+    shapes: &mut Vec<ResolvedShape>,
+    groups: Vec<(ObjectId, Vec<ResolvedShape>)>,
+) {
+    for (frame_id, children) in groups {
+        if children.is_empty() {
+            continue;
+        }
+        match shapes.iter().position(|s| s.id == frame_id) {
+            Some(idx) => {
+                let at = idx + 1;
+                shapes.splice(at..at, children);
+            }
+            None => shapes.extend(children),
+        }
+    }
 }
 
 /// Turn every resolved SmartArt dsp fallback on this slide
@@ -2773,7 +2904,7 @@ fn table_cell_paint_additions(
 /// `clippy::type_complexity` quiet, the same convention
 /// [`ResolvedRunFont`] already establishes for this file.
 type DiagramPaintAdditions = (
-    Vec<ResolvedShape>,
+    Vec<(ObjectId, Vec<ResolvedShape>)>,
     Vec<(ObjectId, Rgba8)>,
     Vec<(ObjectId, Rgba8)>,
     Vec<(ObjectId, PathKind)>,
@@ -2799,6 +2930,9 @@ fn diagram_paint_additions(
             continue; // frame never resolved a p:xfrm -- nothing to anchor to
         };
         let (origin_x, origin_y, _, _) = frame_shape.device_aabb();
+        // Grouped per frame for `splice_frame_children`, same reason table
+        // cells are (that function's own doc comment).
+        let mut frame_shapes = Vec::new();
 
         for (i, dsp) in dsp_shapes.iter().enumerate() {
             let id = frame_id.child_key(&format!(":dsp{i}"));
@@ -2830,7 +2964,7 @@ fn diagram_paint_additions(
                 false,
                 false,
             );
-            shapes.push(ResolvedShape {
+            frame_shapes.push(ResolvedShape {
                 id,
                 transform,
                 local_off,
@@ -2998,6 +3132,7 @@ fn diagram_paint_additions(
                 }
             }
         }
+        shapes.push((*frame_id, frame_shapes));
     }
 
     let gradients = densify_resolved_gradients(raw_gradients);
@@ -4657,6 +4792,20 @@ fn build_glyph_runs(
             .find(|(id, _)| *id == shape_id)
             .map_or(TextInsets::ZERO, |&(_, i)| i);
 
+        // This paragraph's own face, resolved exactly the way its glyph
+        // runs' own faces are (`run_font_bytes` -- host face first, then
+        // the bundled family), off its FIRST run's style. Needed here
+        // because `a:lnSpc/a:spcPct` is a percentage of one line's own
+        // height *for this font* (`crate::text::line_spacing_to_emu`), not
+        // of the bare em -- and this first pass is where an authored
+        // `a:lnSpc` is converted to an absolute advance. A paragraph's
+        // later runs may resolve a different face; the first run's is the
+        // same "paragraph reference style" convention `reference_sz` below
+        // already uses for `spcBef`/`spcAft`.
+        let (para_bold, para_italic, _, _, _, para_family, para_typeface) =
+            resolve_run_style(shape_id, paragraph_index, text_runs[i].run_index, run_styles);
+        let para_font_bytes = run_font_bytes(para_typeface, para_family, para_bold, para_italic);
+
         // Every run-less paragraph skipped over between the previously
         // emitted paragraph and this one folds its own full blank-line
         // advance (plus its own authored spcBef/spcAft) into the
@@ -4692,7 +4841,12 @@ fn build_glyph_runs(
             let blank_reduction = blank.and_then(|s| s.ln_spc_reduction_pct1000);
             let blank_pitch_emu = blank
                 .and_then(|s| s.line_spacing)
-                .map(|v| reduce_by_ln_spc_reduction(spacing_to_emu(v, blank_sz), blank_reduction))
+                .map(|v| {
+                    reduce_by_ln_spc_reduction(
+                        line_spacing_to_emu(v, blank_sz, Some(para_font_bytes)),
+                        blank_reduction,
+                    )
+                })
                 .unwrap_or_else(|| {
                     reduce_by_ln_spc_reduction(
                         scaled_default_line_pitch_emu(blank_sz, insets.line_spacing_pct1000),
@@ -4749,7 +4903,10 @@ fn build_glyph_runs(
         // `ln_spc_reduction_pct1000` column carried alongside).
         let ln_spc_reduction_pct1000 = spacing.and_then(|s| s.ln_spc_reduction_pct1000);
         let authored_line_height_emu = spacing.and_then(|s| s.line_spacing).map(|v| {
-            reduce_by_ln_spc_reduction(spacing_to_emu(v, reference_sz), ln_spc_reduction_pct1000)
+            reduce_by_ln_spc_reduction(
+                line_spacing_to_emu(v, reference_sz, Some(para_font_bytes)),
+                ln_spc_reduction_pct1000,
+            )
         });
         para_gaps.push((
             shape_id,
@@ -5505,16 +5662,31 @@ fn apply_paragraph_alignment(
         .iter()
         .map(|(_, g)| g.glyphs.iter().map(|glyph| glyph.x_advance).sum::<i64>())
         .sum();
+    // `Center`/`Right` measure the line's own **visible** width: trailing
+    // spaces hang past the alignment box rather than pushing the ink back
+    // off-centre. Measured on `Test_Examples/pptx/lo_sd_group.pptx`
+    // slide1, whose real PowerPoint export centres the two paragraphs that
+    // end in a literal trailing space (`<a:t>IT Transformation </a:t>`,
+    // `<a:t>CIO Academy </a:t>`) on the shape's own axis, while the
+    // pre-this-change full-width measurement pulled their ink 5.0px and
+    // 4.5px left respectively -- almost exactly half a 28pt Carlito space
+    // (0.228em x 37.33px / 2 = 4.3px) -- and left the two sibling
+    // paragraphs with no trailing space correct to within 1px. Justified
+    // alignments keep the full width: their deficit is distributed at the
+    // spaces themselves, and a paragraph's own last line (the only line
+    // that can still carry authored trailing space after wrapping) is
+    // already excluded from justification entirely.
+    let visible_width_emu = line_width_emu.saturating_sub(trailing_space_advance_emu(entries));
     match align {
         AlignKind::Center => {
             let offset =
-                insets.l + round_emu(i128::from(content_width_emu - line_width_emu), 2);
+                insets.l + round_emu(i128::from(content_width_emu - visible_width_emu), 2);
             for (_, g) in entries.iter_mut() {
                 g.line_start_offset_emu = offset;
             }
         }
         AlignKind::Right => {
-            let offset = insets.l + content_width_emu - line_width_emu;
+            let offset = insets.l + content_width_emu - visible_width_emu;
             for (_, g) in entries.iter_mut() {
                 g.line_start_offset_emu = offset;
             }
@@ -5529,6 +5701,39 @@ fn apply_paragraph_alignment(
             }
         }
     }
+}
+
+/// The summed `x_advance` of the run of literal U+0020 space glyphs at
+/// the very **end** of one already-assembled line — the amount
+/// [`apply_paragraph_alignment`]'s own `Center`/`Right` arithmetic must
+/// not count as visible width (see that function's own measured note).
+///
+/// Walks the line's entries back-to-front, and each entry's own glyphs
+/// back-to-front, stopping at the first glyph that is not this entry's own
+/// font's space glyph — so only a genuinely *trailing* space run is ever
+/// subtracted, never an interior one. "Is a space" is the identical test
+/// [`justify_line`] already uses ([`space_glyph_id`]: the font's own shaped
+/// glyph id for a lone U+0020), applied per entry because a line's entries
+/// may each resolve a different face. An entry whose own
+/// [`GlyphRunPaint::font_bytes`] is `None`, or whose font does not shape a
+/// lone space to exactly one glyph, contributes no identifiable space
+/// glyph and therefore stops the walk — degrading to the pre-existing
+/// full-width measurement for that line rather than guessing (REL-REQ-5).
+fn trailing_space_advance_emu(entries: &[(ObjectId, GlyphRunPaint)]) -> i64 {
+    let mut total = 0i64;
+    for (_, g) in entries.iter().rev() {
+        let Some(space_id) = g.font_bytes.and_then(space_glyph_id) else {
+            return total;
+        };
+        for glyph in g.glyphs.iter().rev() {
+            if glyph.glyph_id == space_id {
+                total = total.saturating_add(glyph.x_advance);
+            } else {
+                return total;
+            }
+        }
+    }
+    total
 }
 
 /// LR-REQ-8's own "distribute deficit at spaces only, largest-remainder
@@ -7442,9 +7647,24 @@ mod build_glyph_runs_wrapping_tests {
              widths, or this test cannot distinguish per-line from \
              whole-paragraph offset computation"
         );
+        // `Center` measures each line's own **visible** width: line 0 ends
+        // in the very space the wrap broke at, which hangs past the
+        // alignment box rather than shifting the ink left
+        // (`trailing_space_advance_emu`); line 1 ("short") has no trailing
+        // space, so its offset is the plain full-width one.
+        let line0_trailing_emu = trailing_space_advance_emu(&glyph_runs[0..1]);
+        assert!(
+            line0_trailing_emu > 0,
+            "sanity: the wrapped first line must end in the space it broke \
+             at, or this test cannot exercise trailing-space exclusion"
+        );
+        assert_eq!(trailing_space_advance_emu(&glyph_runs[1..2]), 0);
         assert_eq!(
             glyph_runs[0].1.line_start_offset_emu,
-            round_emu(i128::from(shape_width_emu - line0_width_emu), 2)
+            round_emu(
+                i128::from(shape_width_emu - (line0_width_emu - line0_trailing_emu)),
+                2
+            )
         );
         assert_eq!(
             glyph_runs[1].1.line_start_offset_emu,
@@ -7454,6 +7674,67 @@ mod build_glyph_runs_wrapping_tests {
             glyph_runs[0].1.line_start_offset_emu, glyph_runs[1].1.line_start_offset_emu,
             "two differently-wide lines of the same centered paragraph must \
              resolve two different offsets, not one shared value"
+        );
+    }
+
+    /// **Regression, `Test_Examples/pptx/lo_sd_group.pptx` slide1**: a
+    /// centered paragraph whose text ends in an authored trailing space
+    /// (`<a:t>IT Transformation </a:t>`) must centre its *visible* ink on
+    /// the shape's own axis, exactly as the real PowerPoint export does.
+    /// Counting the trailing space as line width pulled that fixture's two
+    /// such paragraphs 5.0px and 4.5px left -- almost exactly half a 28pt
+    /// Carlito space -- while its two sibling paragraphs without a trailing
+    /// space were already correct. Asserted as an *equality between two
+    /// runs of the same visible text*, one with the trailing space and one
+    /// without, so it pins the rule rather than a magic offset.
+    #[test]
+    fn build_glyph_runs_centers_on_visible_width_ignoring_an_authored_trailing_space() {
+        let sz_centipt = 2800;
+        let shape_width_emu = 4_038_120; // the real fixture's own shape width
+
+        let with_space = ObjectId::from_key("trailing_space#1");
+        let without_space = ObjectId::from_key("trailing_space#2");
+        let runs = vec![
+            run_with_text(with_space, 0, 0, "IT Transformation ", sz_centipt),
+            run_with_text(without_space, 0, 0, "IT Transformation", sz_centipt),
+        ];
+        let mut scene = scene_with_shape_width(with_space, shape_width_emu);
+        let other = scene_with_shape_width(without_space, shape_width_emu)
+            .shapes
+            .remove(0);
+        scene.shapes.push(other);
+        let aligns = [
+            ResolvedParagraphAlign {
+                shape_id: with_space,
+                paragraph_index: 0,
+                align: AlignKind::Center,
+            },
+            ResolvedParagraphAlign {
+                shape_id: without_space,
+                paragraph_index: 0,
+                align: AlignKind::Center,
+            },
+        ];
+        let glyph_runs = build_glyph_runs(runs, &[], &aligns, &[], &[], &[], &scene);
+        assert_eq!(glyph_runs.len(), 2, "neither line may wrap: {glyph_runs:?}");
+
+        let offset_with = glyph_runs
+            .iter()
+            .find(|(id, _)| *id == with_space)
+            .expect("trailing-space shape emitted a run")
+            .1
+            .line_start_offset_emu;
+        let offset_without = glyph_runs
+            .iter()
+            .find(|(id, _)| *id == without_space)
+            .expect("no-trailing-space shape emitted a run")
+            .1
+            .line_start_offset_emu;
+        assert_eq!(
+            offset_with, offset_without,
+            "an authored trailing space must not shift a centered line: the \
+             same visible text must land at the same start offset with and \
+             without it"
         );
     }
 
@@ -7906,11 +8187,14 @@ mod build_glyph_runs_wrapping_tests {
         );
     }
 
-    /// The `Pct` sibling of the `Pts` test above: `a:lnSpc/a:spcPct`
-    /// scales the flat default rather than overriding it outright, using
-    /// the paragraph's own first run size as the one-line-height
-    /// reference (the same posture `spacing_to_emu`'s own doc comment
-    /// documents for `a:spcBef`/`a:spcAft`).
+    /// The `Pct` sibling of the `Pts` test above: `a:lnSpc/a:spcPct` is a
+    /// percentage of **one line's own height for the paragraph's own
+    /// font** (`crate::text::line_spacing_to_emu` — winAscent+winDescent x
+    /// the size, `1.2207em` for the bundled Carlito), not of the bare em.
+    /// Asserted through that same helper rather than against a
+    /// hand-computed constant, so the test pins the *rule* (150% of a real
+    /// line height, minus the raster's own one-em index advance) and can
+    /// never silently re-encode a stale ratio.
     #[test]
     fn build_glyph_runs_widens_the_gap_between_a_paragraphs_own_wrapped_lines_by_an_authored_a_ln_spc_pct(
     ) {
@@ -7943,19 +8227,31 @@ mod build_glyph_runs_wrapping_tests {
 
         assert_eq!(glyph_runs.len(), 2, "must wrap into exactly two lines: {glyph_runs:?}");
         let sz_emu = i64::from(sz_centipt) * 127;
-        // `a:lnSpc` percentages are of ONE LINE's height
-        // (`default_line_pitch_emu`, the measured 1.2em), not of the bare
-        // em -- see `spacing_to_emu`'s own Pct branch for the measured
-        // correction. So 150% is an absolute 1.8em line height, and the
-        // delta beyond the raster's own `(line_index + 1) * own-em`
-        // stacking that this pass has to add is `pitch - em` = 0.8em.
-        let expected_extra_per_line_emu =
-            crate::text::default_line_pitch_emu(sz_centipt) * 3 / 2 - sz_emu;
+        // `a:lnSpc` percentages are of ONE LINE's height, not of the bare
+        // em (`spacing_to_emu`'s own Pct branch has the measured
+        // correction) -- and, when the paragraph's own font is known,
+        // that line height is *that font's* real one
+        // (`line_spacing_to_emu`, winAscent+winDescent = 1.2207em for
+        // Carlito), not the font-independent 1.2em fallback. 150% of it,
+        // minus the one-em advance the raster's own `(line_index + 1) *
+        // own-em` stacking already applies, is what this pass has to add.
+        let expected_line_height_emu = crate::text::line_spacing_to_emu(
+            xenon_model::tree::PctOrPts::Pct(150_000),
+            sz_centipt,
+            Some(CARLITO_REGULAR),
+        );
+        assert!(
+            expected_line_height_emu > sz_emu * 3 / 2,
+            "150% of a >1em line height must exceed 150% of the bare em -- \
+             otherwise this test would still pass under the old em-basis \
+             model it exists to rule out"
+        );
+        let expected_extra_per_line_emu = expected_line_height_emu - sz_emu;
         let delta = glyph_runs[1].1.line_top_offset_emu - glyph_runs[0].1.line_top_offset_emu;
         assert_eq!(
             delta, expected_extra_per_line_emu,
-            "150% line spacing must add exactly half of one flat line's own \
-             height between the two wrapped lines: {glyph_runs:?}"
+            "150% line spacing must advance the second wrapped line by 150% \
+             of one real line height for the paragraph's own font: {glyph_runs:?}"
         );
     }
 
@@ -8183,19 +8479,32 @@ mod build_glyph_runs_wrapping_tests {
 
         assert_eq!(glyph_runs.len(), 2, "must wrap into exactly two lines: {glyph_runs:?}");
         let sz_emu = i64::from(sz_centipt) * 127;
-        // base_line_height = 150% of ONE LINE (`default_line_pitch_emu`,
-        // the measured 1.2em -- see `spacing_to_emu`'s own Pct branch);
-        // lnSpcReduction=10% knocks that down to 90% of the 150% base --
-        // i.e. 135% of one line overall -- so the per-line delta beyond
-        // the raster's own per-index em advance is `pitch - em`.
-        let reduced_pitch_emu = crate::text::default_line_pitch_emu(sz_centipt) * 3 / 2 * 9 / 10;
-        let expected_extra_per_line_emu = reduced_pitch_emu - sz_emu;
+        // base_line_height = 150% of one real line height for the
+        // paragraph's own font (`line_spacing_to_emu` -- see
+        // `spacing_to_emu`'s own Pct branch for why a percentage is of a
+        // LINE, and `line_spacing_to_emu`'s own for why that line is the
+        // font's real one when the font is known); lnSpcReduction=10%
+        // knocks that down to 90% of it. The per-line delta is that
+        // reduced height minus the one-em advance the raster's own
+        // `(line_index + 1) * own-em` already applies.
+        let base_line_height_emu = crate::text::line_spacing_to_emu(
+            xenon_model::tree::PctOrPts::Pct(150_000),
+            sz_centipt,
+            Some(CARLITO_REGULAR),
+        );
+        let reduced_line_height_emu = reduce_by_ln_spc_reduction(base_line_height_emu, Some(10_000));
+        assert!(
+            reduced_line_height_emu < base_line_height_emu,
+            "the reduction must actually shrink the authored height, else \
+             this test could not distinguish reduced from un-reduced"
+        );
+        let expected_extra_per_line_emu = reduced_line_height_emu - sz_emu;
         let delta = glyph_runs[1].1.line_top_offset_emu - glyph_runs[0].1.line_top_offset_emu;
         assert_eq!(
             delta, expected_extra_per_line_emu,
-            "lnSpcReduction=10% must reduce an explicit a:lnSpc=150% down \
-             to 135% of one flat line (90% of the 150% base), not leave \
-             the un-reduced 150%/+50%-delta untouched: {glyph_runs:?}"
+            "lnSpcReduction=10% must reduce an explicit a:lnSpc=150% to 90% \
+             of itself, applied to a real line height rather than the bare \
+             em, not leave the un-reduced value untouched: {glyph_runs:?}"
         );
     }
 

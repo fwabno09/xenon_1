@@ -799,6 +799,112 @@ impl TextInsets {
 /// [`TextInsets::line_spacing_pct1000`]).
 pub const TITLE_LINE_SPACING_PCT1000: i64 = 85_000;
 
+/// The factor [`shape_line_top_offset_emu`] scales a shape's first-line
+/// ascent by ([`TextInsets::line_spacing_pct1000`]), resolved instead of
+/// hardcoded.
+///
+/// Order, closest-wins:
+/// 1. the matching master `p:txStyles` entry's own
+///    `a:lvl1pPr/a:lnSpc/a:spcPct` ([`master_tx_style_ln_spc_pct1000`]),
+///    when the deck's master authors such an entry at all;
+/// 2. `100_000` when it authors the entry but no `a:lnSpc` -- ECMA's own
+///    default, not a carried-over built-in;
+/// 3. only when the master authors **no** `p:txStyles` entry for this
+///    placeholder kind (or there is no master to read): PowerPoint's own
+///    built-in style, which for a title/`ctrTitle` is
+///    [`TITLE_LINE_SPACING_PCT1000`] (85%) and 100% otherwise.
+///
+/// A shape that is not a placeholder never consults the master tier and
+/// stays at `100_000`, exactly as before.
+///
+/// **Why this replaced an unconditional 85% for every title.** Two real
+/// PowerPoint exports, measured while making this change:
+/// - `Test_Examples/pptx/lo_sd_tdf160591.pptx` slide1's `title`
+///   placeholder is top-anchored, its master authors a `p:titleStyle`
+///   with **no** `a:lnSpc`, and its ink sits a measured 8px below where
+///   the 85% model puts it. The theme font is Century Gothic, whose
+///   installed `OS/2 usWinAscent` is `1989/2048 = 0.9712` against
+///   Carlito's `0.9502`, so the font substitution accounts for at most
+///   ~1.2px of that 8px -- the rest is the 85%. Rule 2 lands the ink
+///   within ~1px (slide-wide diff 0.2677% -> 0.2284%).
+/// - `Test_Examples/pptx/lo_sd_slide-sections.pptx` slide1's `title`
+///   placeholder's master `p:titleStyle` authors `<a:lnSpc><a:spcPct
+///   val="90000"/></a:lnSpc>`, and its ink centre sits exactly midway
+///   between the 85% and 100% predictions (3.5px below the first, 3.5px
+///   above the second) -- which is what rule 1's 90% resolves to.
+///
+/// The fixture the unconditional 85% was originally justified against,
+/// `poi_bug58144-headers-footers-2007.pptx` slide1, renders
+/// byte-identically under both models: its title is `anchor="ctr"`, and
+/// `crate::render::build_glyph_runs`' own anchor pass deliberately
+/// re-anchors such a block off unscaled metrics, so that fixture never
+/// exercised this factor at all.
+fn first_baseline_line_spacing_pct1000(shape: &Shape, master_tx_styles: Option<&RawTree>) -> i64 {
+    let ph = shape.ph.as_ref();
+    if let (Some(ph), Some(master)) = (ph, master_tx_styles) {
+        let ph_type = ph.ph_type.as_deref();
+        if master_tx_style_lvl_node(master, ph_type, 0).is_some() {
+            return master_tx_style_ln_spc_pct1000(master, ph_type, 0).unwrap_or(100_000);
+        }
+    }
+    if is_title_placeholder(shape) {
+        TITLE_LINE_SPACING_PCT1000
+    } else {
+        100_000
+    }
+}
+
+/// The matching master `p:txStyles` entry's own
+/// `a:lvlNpPr/a:lnSpc/a:spcPct@val` (Pct1000), or `None` when there is no
+/// such entry, it authors no `a:lnSpc`, or that `a:lnSpc` carries
+/// `a:spcPts` (an absolute point height) rather than `a:spcPct`.
+///
+/// `a:lnSpc` is a **child** of `a:lvlNpPr` (a sibling of `a:defRPr`), so
+/// this walks [`master_tx_style_lvl_node`]'s own direct children, the
+/// same scan [`master_tx_style_bullet`] uses for `a:buChar` and for the
+/// same reason -- never a `find_first_by_local_name` DFS that could reach
+/// into `a:defRPr`'s own subtree.
+///
+/// The `a:spcPts` case is deliberately unresolved rather than converted:
+/// an absolute line height is not a percentage of the font's own ascent,
+/// so folding it into this factor would misplace the first baseline by
+/// however far the authored height differs from the font's metrics.
+fn master_tx_style_ln_spc_pct1000(
+    master_tree: &RawTree,
+    ph_type: Option<&str>,
+    level: u8,
+) -> Option<i64> {
+    let lvl_node = master_tx_style_lvl_node(master_tree, ph_type, level)?;
+    let RawKind::Element { children, .. } = &master_tree.node(lvl_node).kind else {
+        return None;
+    };
+    for &child in children {
+        let RawKind::Element {
+            name, children: gc, ..
+        } = &master_tree.node(child).kind
+        else {
+            continue;
+        };
+        if local_tag(name) != b"lnSpc" {
+            continue;
+        }
+        for &g in gc {
+            let RawKind::Element { name, attrs, .. } = &master_tree.node(g).kind else {
+                continue;
+            };
+            if local_tag(name) != b"spcPct" {
+                continue;
+            }
+            return attrs
+                .iter()
+                .find(|a| a.name.as_slice() == b"val")
+                .and_then(|a| std::str::from_utf8(&a.value_raw).ok())
+                .and_then(|v| v.trim().parse::<i64>().ok());
+        }
+    }
+    None
+}
+
 /// A shape's own resolved vertical text offset, in EMU — added to a
 /// shape's first line's own baseline (`crate::render::build_glyph_runs`'s
 /// own vertical-origin pass; [`xenon_raster::backend::GlyphRunPaint::
@@ -950,8 +1056,39 @@ pub fn resolve_slide_text_insets_with_chain(
     layout_tree: Option<&ShapeTree>,
     master_shape_tree: Option<&ShapeTree>,
 ) -> Vec<(ObjectId, TextInsets)> {
+    resolve_slide_text_insets_with_chain_and_master_tx_styles(
+        tree,
+        layout_tree,
+        master_shape_tree,
+        None,
+    )
+}
+
+/// [`resolve_slide_text_insets_with_chain`], extended with the master
+/// part's own **`p:txStyles` line-spacing tier** for
+/// [`TextInsets::line_spacing_pct1000`] -- the factor the first
+/// baseline's own ascent is scaled by ([`shape_line_top_offset_emu`]).
+///
+/// See [`first_baseline_line_spacing_pct1000`]'s own doc comment for the
+/// resolution order and the two real-export measurements behind it.
+/// `master_tx_styles: None` degrades to exactly the previous behavior
+/// (PowerPoint's built-in 85% for a title placeholder, 100% for
+/// everything else), so the three-argument wrapper above is unchanged.
+#[must_use]
+pub fn resolve_slide_text_insets_with_chain_and_master_tx_styles(
+    tree: &ShapeTree,
+    layout_tree: Option<&ShapeTree>,
+    master_shape_tree: Option<&ShapeTree>,
+    master_tx_styles: Option<&RawTree>,
+) -> Vec<(ObjectId, TextInsets)> {
     let mut out = Vec::new();
-    collect_text_insets(&tree.shapes, layout_tree, master_shape_tree, &mut out);
+    collect_text_insets(
+        &tree.shapes,
+        layout_tree,
+        master_shape_tree,
+        master_tx_styles,
+        &mut out,
+    );
     out
 }
 
@@ -959,6 +1096,7 @@ fn collect_text_insets(
     nodes: &[ShapeNode],
     layout_tree: Option<&ShapeTree>,
     master_shape_tree: Option<&ShapeTree>,
+    master_tx_styles: Option<&RawTree>,
     out: &mut Vec<(ObjectId, TextInsets)>,
 ) {
     for node in nodes {
@@ -967,11 +1105,7 @@ fn collect_text_insets(
                 let Some(body) = s.body.as_ref() else {
                     continue;
                 };
-                let line_spacing_pct1000 = if is_title_placeholder(s) {
-                    TITLE_LINE_SPACING_PCT1000
-                } else {
-                    100_000
-                };
+                let line_spacing_pct1000 = first_baseline_line_spacing_pct1000(s, master_tx_styles);
                 let d = TextInsets::default();
                 let mut insets = body.body_pr.as_ref().map_or(d, |bp| TextInsets {
                     l: bp.inset_l.unwrap_or(d.l),
@@ -1005,7 +1139,13 @@ fn collect_text_insets(
                 out.push((s.id, insets));
             }
             ShapeNode::Group(g) => {
-                collect_text_insets(&g.children, layout_tree, master_shape_tree, out);
+                collect_text_insets(
+                    &g.children,
+                    layout_tree,
+                    master_shape_tree,
+                    master_tx_styles,
+                    out,
+                );
             }
             ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
         }
@@ -2211,6 +2351,77 @@ pub fn spacing_to_emu(spec: PctOrPts, reference_sz_centipt: i32) -> i64 {
     emu.max(0)
 }
 
+/// `(OS/2.usWinAscent + OS/2.usWinDescent) / unitsPerEm` as Pct1000
+/// (100_000 = 1.0em) — one line's own height for this font, i.e. the
+/// basis `a:lnSpc/a:spcPct` is a percentage *of* ([`line_spacing_to_emu`];
+/// SPEC-04 LR-A3 step 4's `ascent + descent + lineGap`, read off the same
+/// `OS/2` winAscent/winDescent pair [`win_ascent_descent_ratios_pct1000`]
+/// already established as the metric real PowerPoint agrees with for
+/// first-baseline placement and vertical anchoring, rather than a second,
+/// differently-sourced ascent).
+///
+/// For the bundled Carlito this is `(1950 + 550) / 2048 = 1.2207em`, which
+/// is exactly the ratio a real PowerPoint export steps its baselines by —
+/// see [`line_spacing_to_emu`]'s own doc comment for the measurement.
+/// `None` for bytes that fail to parse or carry no `OS/2`/`head` table,
+/// the same degrade-never-panic posture (REL-REQ-5) as the sibling this
+/// delegates to.
+#[must_use]
+pub fn font_line_height_ratio_pct1000(font_bytes: &[u8]) -> Option<i64> {
+    let (asc_pct1000, desc_pct1000) = win_ascent_descent_ratios_pct1000(font_bytes)?;
+    Some(asc_pct1000.saturating_add(desc_pct1000))
+}
+
+/// [`spacing_to_emu`]'s `a:lnSpc`-specific sibling: the same `Pts`
+/// handling, but a `Pct` is a percentage of **one line's own height for
+/// the paragraph's own font** ([`font_line_height_ratio_pct1000`] x the
+/// line's size) rather than of the bare em — the basis
+/// [`spacing_to_emu`]'s own doc comment already names as the real one
+/// (SPEC-04 LR-A3 step 4) but could not reach without per-run font
+/// metrics.
+///
+/// **Measured, not assumed**: `Test_Examples/pptx/lo_sd_group.pptx`
+/// slide1's "TextShape 2" authors `<a:lnSpc><a:spcPct val="100000"/></
+/// a:lnSpc>` on 28pt Calibri runs. A real PowerPoint 960x720 PNG export
+/// steps that shape's two lines by **46px** (ink tops at rows 203 and
+/// 249); the bare-em basis this replaces yields `28pt = 37.3px` — a
+/// 9px-per-line undershoot that compounds down every multi-line paragraph
+/// on the slide. Carlito's own line-height ratio (1.2207) gives
+/// `28 x 1.2207 x 96/72 = 45.6px`, which rounds to exactly the measured
+/// 46.
+///
+/// `font_bytes: None` (should-never-happen in production — every
+/// `GlyphRunPaint` resolves a face via `render::run_font_bytes`) degrades
+/// to [`spacing_to_emu`]'s own font-independent reading of "one line"
+/// (the flat measured 1.2em [`default_line_pitch_emu`]) bit-for-bit,
+/// never a fabricated ratio and never a *second*, disagreeing definition
+/// of one line. That fallback is deliberately the 1.2em pitch rather than
+/// the bare em: `spacing_to_emu`'s own `Pct` branch documents the real
+/// PowerPoint export measurement behind treating a `spcPct` as a
+/// percentage of a line rather than of an em, and this function only
+/// *sharpens* that same reading with real per-font metrics when it has
+/// them — it does not disagree with it when it does not.
+#[must_use]
+pub fn line_spacing_to_emu(
+    spec: PctOrPts,
+    reference_sz_centipt: i32,
+    font_bytes: Option<&[u8]>,
+) -> i64 {
+    match spec {
+        // Absolute already — a `spcPts` line height is a real point
+        // measurement, never scaled by any font metric.
+        PctOrPts::Pts(_) => spacing_to_emu(spec, reference_sz_centipt),
+        PctOrPts::Pct(pct1000) => {
+            let Some(ratio_pct1000) = font_bytes.and_then(font_line_height_ratio_pct1000) else {
+                return spacing_to_emu(spec, reference_sz_centipt);
+            };
+            let sz_emu = i64::from(reference_sz_centipt) * 127;
+            let one_line_emu = round_emu(i128::from(sz_emu) * i128::from(ratio_pct1000), 100_000);
+            round_emu(i128::from(one_line_emu) * i128::from(pct1000), 100_000).max(0)
+        }
+    }
+}
+
 /// The engine's default single-line baseline-to-baseline advance
 /// ("pitch"), in EMU, for a line whose paragraph authors no `a:lnSpc`
 /// anywhere: **1.2em of the line's own size** (`sz_centipt * 127 * 6/5`,
@@ -3369,6 +3580,63 @@ mod tests {
         RunProps, SpPr, TextBody,
     };
     use xenon_xml::emit::UnknownBag;
+
+    /// **Regression, `Test_Examples/pptx/lo_sd_group.pptx` slide1**:
+    /// `a:lnSpc/a:spcPct val="100000"` on a 28pt run must advance by one
+    /// real Carlito line height (1.2207em = 45.6px at 96dpi, the 46px a
+    /// real PowerPoint export measures), not by the bare em (28pt =
+    /// 37.3px) the pre-fix `spacing_to_emu` basis produced.
+    #[test]
+    fn line_spacing_to_emu_uses_the_fonts_own_line_height_not_the_bare_em() {
+        let sz_centipt = 2800;
+        let em_emu = i64::from(sz_centipt) * 127;
+        let got = line_spacing_to_emu(PctOrPts::Pct(100_000), sz_centipt, Some(CARLITO_REGULAR));
+
+        // Carlito: (winAscent 1950 + winDescent 550) / 2048 upem.
+        let ratio = font_line_height_ratio_pct1000(CARLITO_REGULAR).expect("bundled font has OS/2");
+        assert_eq!(ratio, 122_070, "Carlito's own line-height ratio, Pct1000");
+        assert_eq!(got, round_emu(i128::from(em_emu) * i128::from(ratio), 100_000));
+        assert!(
+            got > em_emu,
+            "100% line spacing must exceed one bare em -- the exact defect \
+             this replaced (got {got}, em {em_emu})"
+        );
+
+        // 96dpi device pixels, the unit the fixture was measured in.
+        let px = f64::from(i32::try_from(got).unwrap()) / 9525.0;
+        assert!(
+            (45.0..46.5).contains(&px),
+            "must land on PowerPoint's measured 46px step, got {px}px"
+        );
+    }
+
+    /// `a:lnSpc/a:spcPts` is an absolute point measurement and must stay
+    /// completely untouched by the font's own line height — only the `Pct`
+    /// arm changed.
+    #[test]
+    fn line_spacing_to_emu_leaves_an_absolute_spc_pts_alone() {
+        for sz in [1000, 1800, 2800] {
+            assert_eq!(
+                line_spacing_to_emu(PctOrPts::Pts(3000), sz, Some(CARLITO_REGULAR)),
+                spacing_to_emu(PctOrPts::Pts(3000), sz),
+                "a Pts line height must not depend on the font or the size"
+            );
+        }
+    }
+
+    /// Absent font bytes (should never happen in production) degrade to
+    /// [`spacing_to_emu`]'s own font-independent "one line" reading
+    /// exactly, never to a fabricated ratio and never to a second,
+    /// disagreeing definition of one line.
+    #[test]
+    fn line_spacing_to_emu_without_font_bytes_degrades_to_the_bare_em_basis() {
+        for pct in [50_000, 100_000, 150_000] {
+            assert_eq!(
+                line_spacing_to_emu(PctOrPts::Pct(pct), 2800, None),
+                spacing_to_emu(PctOrPts::Pct(pct), 2800)
+            );
+        }
+    }
 
     fn at() -> ChildRef {
         ChildRef {
@@ -4911,6 +5179,21 @@ mod tests {
     /// posture [`resolve_slide_text_runs_with_chain_does_not_fabricate_a_
     /// color_for_a_non_placeholder_shape`] already proves for the
     /// placeholder-SHAPE `a:lstStyle` tier one level in.
+    ///
+    /// **Integration note (fidelity-drive/shard2)**: that branch replaced
+    /// this test with its own `..._reads_other_style_for_a_non_
+    /// placeholder_shape`, asserting the master's `p:otherStyle` color
+    /// resolves here instead. That reading is superseded: `b7a5b93`
+    /// ("resolve non-placeholder shape text color/size via presentation
+    /// defaultTextStyle, **not** master otherStyle") re-measured the same
+    /// driving fixture (`Test_Examples/pptx/lo_sd_tdf123684.pptx`
+    /// slide1's non-placeholder "TextBox 3") and found the white
+    /// PowerPoint actually paints comes from `ppt/presentation.xml`'s own
+    /// `p:defaultTextStyle`, not from `p:otherStyle` -- see
+    /// [`crate::theme::default_text_style_color`]'s own doc comment, and
+    /// [`resolve_slide_text_runs_with_chain_falls_through_to_the_default_
+    /// text_style_color_tier_for_a_non_placeholder_shape`] just below,
+    /// which pins the tier that really does close that gap.
     #[test]
     fn resolve_slide_text_runs_with_chain_does_not_fabricate_a_master_txstyles_color_for_a_non_placeholder_shape(
     ) {
@@ -6829,11 +7112,13 @@ mod tests {
         assert_eq!(insets[0].1.b, DEFAULT_INSET_B_EMU);
     }
 
-    /// The title-placeholder line-spacing carve-out
-    /// ([`TITLE_LINE_SPACING_PCT1000`], PowerPoint's own built-in
-    /// titleStyle 85% — see `TextInsets::line_spacing_pct1000`'s doc
-    /// comment for the real-export measurement): a title resolves 85%, a
-    /// plain shape 100%.
+    /// The built-in fallback in [`first_baseline_line_spacing_pct1000`]'s
+    /// rule 3: with no master `p:txStyles` to read (this tree has no
+    /// master at all), a title placeholder resolves PowerPoint's own
+    /// built-in [`TITLE_LINE_SPACING_PCT1000`] 85% and a plain shape
+    /// 100%. The master-authored tiers are covered by
+    /// `text_insets_title_placeholder_reads_the_master_tx_styles_own_ln_spc`
+    /// just below.
     #[test]
     fn text_insets_title_placeholder_carries_the_85pct_line_spacing() {
         let title = text_body(vec![para_with_runs(vec![run_with("T", None)])]);
@@ -6850,6 +7135,70 @@ mod tests {
         let insets = resolve_slide_text_insets(&tree);
         assert_eq!(insets[0].1.line_spacing_pct1000, TITLE_LINE_SPACING_PCT1000);
         assert_eq!(insets[1].1.line_spacing_pct1000, 100_000);
+    }
+
+    /// Rules 1 and 2: when the deck's master DOES author a `p:titleStyle`
+    /// entry, that entry decides -- its own `a:lnSpc/a:spcPct` when
+    /// authored (here 90%, the value
+    /// `Test_Examples/pptx/lo_sd_slide-sections.pptx`'s own master
+    /// authors), and ECMA's plain 100% when it is silent (the value
+    /// `lo_sd_tdf160591.pptx`'s master leaves it at, and the one a real
+    /// PowerPoint export of that slide measures). The built-in 85% must
+    /// NOT survive either case.
+    #[test]
+    fn text_insets_title_placeholder_reads_the_master_tx_styles_own_ln_spc() {
+        let body = || text_body(vec![para_with_runs(vec![run_with("T", None)])]);
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body_and_ph_type("a#1", "title", Some(body()))],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let with_ln_spc = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree/></p:cSld><p:txStyles><p:titleStyle><a:lvl1pPr><a:lnSpc><a:spcPct val="90000"/></a:lnSpc><a:defRPr sz="3600"/></a:lvl1pPr></p:titleStyle></p:txStyles></p:sldMaster>"#;
+        let silent = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree/></p:cSld><p:txStyles><p:titleStyle><a:lvl1pPr><a:defRPr sz="4200"/></a:lvl1pPr></p:titleStyle></p:txStyles></p:sldMaster>"#;
+        for (xml, expected) in [(&with_ln_spc[..], 90_000i64), (&silent[..], 100_000)] {
+            let master =
+                RawTree::parse(xml, &xenon_xml::guard::XmlLimits::default()).expect("parses");
+            let insets = resolve_slide_text_insets_with_chain_and_master_tx_styles(
+                &tree,
+                None,
+                None,
+                Some(&master),
+            );
+            assert_eq!(
+                insets[0].1.line_spacing_pct1000, expected,
+                "the master's own p:titleStyle entry decides, never the built-in 85%"
+            );
+        }
+    }
+
+    /// A NON-placeholder shape never consults the master `p:txStyles`
+    /// tier for this factor, even when the master authors a `p:bodyStyle`
+    /// with its own `a:lnSpc` -- unchanged from before this resolution
+    /// existed.
+    #[test]
+    fn text_insets_non_placeholder_ignores_the_master_tx_styles_ln_spc() {
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body(
+                "a#1",
+                Some(text_body(vec![para_with_runs(vec![run_with("B", None)])])),
+            )],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree/></p:cSld><p:txStyles><p:bodyStyle><a:lvl1pPr><a:lnSpc><a:spcPct val="70000"/></a:lnSpc></a:lvl1pPr></p:bodyStyle></p:txStyles></p:sldMaster>"#;
+        let master = RawTree::parse(xml, &xenon_xml::guard::XmlLimits::default()).expect("parses");
+        let insets = resolve_slide_text_insets_with_chain_and_master_tx_styles(
+            &tree,
+            None,
+            None,
+            Some(&master),
+        );
+        assert_eq!(insets[0].1.line_spacing_pct1000, 100_000);
     }
 
     #[test]

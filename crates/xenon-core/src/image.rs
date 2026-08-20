@@ -37,11 +37,14 @@ use xenon_raster::backend::{
 use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::RawTree;
 
+use xenon_layout::math::round_emu;
+
 use crate::theme::{
     bg_blip_fill, bg_blip_fill_fill_rect, bg_blip_fill_tile, bg_style_ref,
     bg_style_slot_blip_duotone, bg_style_slot_blip_embed, bg_style_slot_blip_fill_rect,
     bg_style_slot_blip_tile, run_blip_fill_rid, run_blip_fill_tiled, shape_blip_fill_grayscl,
-    shape_blip_fill_rid, BgFillRect, BgTileInfo, ClrMap, ColorScheme, ResolvedDuotone,
+    shape_blip_fill_rid, shape_blip_fill_stretch_rect, BgFillRect, BgTileInfo, ClrMap, ColorScheme,
+    ResolvedDuotone,
 };
 use crate::vml::vml_preview_relid;
 
@@ -160,14 +163,17 @@ fn collect_images(
                         .sp_pr
                         .as_ref()
                         .is_some_and(|sp_pr| shape_blip_fill_grayscl(&sp_pr.unknown));
-                    out.push((
-                        s.id,
-                        bytes,
-                        ImageCrop {
-                            grayscale,
-                            ..ImageCrop::NONE
-                        },
-                    ));
+                    // `a:stretch/a:fillRect`, folded into the crop rather
+                    // than plumbed as a second, destination-side concept
+                    // -- see [`fill_rect_as_crop`]'s own doc comment for
+                    // the equivalence and the algebra.
+                    let crop = s
+                        .sp_pr
+                        .as_ref()
+                        .and_then(|sp_pr| shape_blip_fill_stretch_rect(&sp_pr.unknown))
+                        .and_then(fill_rect_as_crop)
+                        .unwrap_or(ImageCrop::NONE);
+                    out.push((s.id, bytes, ImageCrop { grayscale, ..crop }));
                 }
             }
             ShapeNode::Group(g) => collect_images(&g.children, package, part_name, out),
@@ -599,6 +605,66 @@ pub fn resolve_slide_background_image(
     None
 }
 
+/// `a:stretch/a:fillRect` (a **destination**-rect inset, four Pct1000
+/// values `[l, t, r, b]` measured inward from the shape's own fill area)
+/// re-expressed as the equivalent **source**-rect crop, so it can ride
+/// the [`ImageCrop`] path the raster backend already implements instead
+/// of needing a second, parallel destination-side transform.
+///
+/// **Why the two are equivalent.** `a:stretch` maps the whole source
+/// image linearly onto the destination rect `D`, and the shape then clips
+/// to its own fill area `S`. What is actually visible is therefore the
+/// part of the image covering `S`. With `l`/`r` as fractions of `S`'s own
+/// width, `D.x0 = S.x0 + l*S.w` and `D.w = S.w * (1 - l - r)`, so the
+/// visible source fraction cut off on the left is
+/// `(S.x0 - D.x0) / D.w = -l / (1 - l - r)` -- exactly an `a:srcRect`
+/// left inset. Same for the other three sides. A negative `fillRect`
+/// inset (the image overflowing the shape) therefore becomes a *positive*
+/// crop, and a positive one becomes a negative crop, which
+/// [`ImageCrop`]'s own negative-inset handling (`image_decal_subquad`)
+/// already paints as a letterboxed image rather than a stretched one.
+///
+/// Worked on the motivating fixture, `Test_Examples/pptx/
+/// lo_sd_tdf134210.pptx`: `t = b = -26000` gives
+/// `-(-0.26) / (1 + 0.26 + 0.26) = 0.171`, i.e. a `17105`-Pct1000 top and
+/// bottom crop of the 156x238 source -- the head-and-shoulders framing
+/// PowerPoint paints, against the whole squashed portrait Xenon painted
+/// while this was unread.
+///
+/// `None` for the identity (`[0, 0, 0, 0]` -- a bare `<a:fillRect/>`,
+/// which means "exactly the fill area" and needs no crop at all) and for
+/// a degenerate authored rect whose own denominator `1 - l - r` or
+/// `1 - t - b` is zero or negative (a `>=100%` combined inset collapses
+/// the destination to nothing; REL-REQ-5 -- resolve nothing rather than
+/// divide by zero or fabricate a rect).
+fn fill_rect_as_crop(fill_rect: [i32; 4]) -> Option<ImageCrop> {
+    let [l, t, r, b] = fill_rect;
+    if l == 0 && t == 0 && r == 0 && b == 0 {
+        return None;
+    }
+    // Pct1000 throughout; `round_emu` is this workspace's single rounding
+    // site (App K B.2), used here exactly as every other Pct1000 scale in
+    // this crate uses it.
+    let span = |near: i32, far: i32| -> Option<(i32, i32)> {
+        let denom = 100_000i128 - i128::from(near) - i128::from(far);
+        if denom <= 0 {
+            return None;
+        }
+        let one = i32::try_from(round_emu(-i128::from(near) * 100_000, denom)).ok()?;
+        let two = i32::try_from(round_emu(-i128::from(far) * 100_000, denom)).ok()?;
+        Some((one, two))
+    };
+    let (l_pct1000, r_pct1000) = span(l, r)?;
+    let (t_pct1000, b_pct1000) = span(t, b)?;
+    Some(ImageCrop {
+        l_pct1000,
+        t_pct1000,
+        r_pct1000,
+        b_pct1000,
+        grayscale: false,
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -637,6 +703,56 @@ mod tests {
             unknown: UnknownBag::default(),
             at: at(),
         })
+    }
+
+    /// The identity (`<a:fillRect/>` with no attributes, or none at all)
+    /// resolves `None` -- there is nothing to crop, and returning a
+    /// zero-crop would make every stretched image pay the crop path.
+    #[test]
+    fn fill_rect_as_crop_none_for_the_identity() {
+        assert_eq!(fill_rect_as_crop([0, 0, 0, 0]), None);
+    }
+
+    /// The motivating fixture's own rect, worked by hand:
+    /// `t = b = -26000` (Pct1000) means the destination is
+    /// `1 + 0.26 + 0.26 = 1.52` shape-heights tall, so the shape sees the
+    /// middle `1/1.52` of the image and crops `0.26/1.52 = 0.171052...`
+    /// off each of top and bottom -- `17105` in Pct1000, rounded to
+    /// nearest by `round_emu`. The horizontal pair authors nothing and
+    /// must stay exactly zero, not pick up the vertical value.
+    #[test]
+    fn fill_rect_as_crop_converts_the_real_fixtures_negative_vertical_inset() {
+        assert_eq!(
+            fill_rect_as_crop([0, -26_000, 0, -26_000]),
+            Some(ImageCrop {
+                l_pct1000: 0,
+                t_pct1000: 17_105,
+                r_pct1000: 0,
+                b_pct1000: 17_105,
+                grayscale: false,
+            })
+        );
+    }
+
+    /// A POSITIVE inset is the mirror case -- the image is painted
+    /// *smaller* than the fill area, which is a NEGATIVE crop
+    /// (`ImageCrop`'s own letterboxing path), never a clamp to zero.
+    #[test]
+    fn fill_rect_as_crop_turns_a_positive_inset_into_a_negative_crop() {
+        // l = 25000 (25%) -> -0.25 / (1 - 0.25) = -0.3333 -> -33333.
+        let crop = fill_rect_as_crop([25_000, 0, 0, 0]).expect("non-identity");
+        assert_eq!(crop.l_pct1000, -33_333);
+        assert_eq!(crop.r_pct1000, 0);
+        assert_eq!((crop.t_pct1000, crop.b_pct1000), (0, 0));
+    }
+
+    /// A degenerate rect whose own insets sum to >= 100% collapses the
+    /// destination, so there is no finite source rect to map -- resolve
+    /// nothing rather than divide by zero (REL-REQ-5).
+    #[test]
+    fn fill_rect_as_crop_none_for_a_degenerate_hundred_percent_inset() {
+        assert_eq!(fill_rect_as_crop([50_000, 0, 50_000, 0]), None);
+        assert_eq!(fill_rect_as_crop([60_000, 0, 60_000, 0]), None);
     }
 
     /// Deterministic stored-only single-disk ZIP -- copied verbatim from
