@@ -19,9 +19,10 @@ use xenon_model::edit::{
     set_paragraph_bullet_and_reserialize, set_run_color_and_reserialize,
     set_run_style_and_reserialize, set_run_text_and_reserialize, set_shape_fill_and_reserialize,
     set_shape_line_and_reserialize, set_shape_shadow_and_reserialize,
-    set_shape_transform_and_reserialize, set_slide_background_and_reserialize, NewShapeKind,
-    NewShapeSpec, ParagraphBulletEdit, RunStyleEdit, ShapeFillEdit, ShapeLineEdit,
-    ShapeShadowEdit, ShapeTransformEdit, SlideBackgroundEdit, ZOrderMove,
+    set_shape_transform_and_reserialize, set_slide_background_and_reserialize,
+    ungroup_shapes_and_reserialize, NewShapeKind, NewShapeSpec, ParagraphBulletEdit, RunStyleEdit,
+    ShapeFillEdit, ShapeLineEdit, ShapeShadowEdit, ShapeTransformEdit, SlideBackgroundEdit,
+    ZOrderMove,
 };
 use xenon_model::loss::{detect_losses, DeltaKind, EditOpKind, EditTarget, LossDetectError};
 use xenon_model::object_id::ObjectId;
@@ -2950,6 +2951,151 @@ fn shapes_grouped_with_corrupted_content_still_reports_loss() {
         !summary.unexplained.is_empty(),
         "a hand-corrupted byte inside a grouped shape's own relocated content \
          must NOT be silently forgiven by the multiset check: {:?}",
+        summary.unexplained
+    );
+}
+
+// --------------------------------------------------- EditOpKind::ShapesUngrouped
+//
+// crate::edit::ungroup_shapes_and_reserialize -- see that variant's own doc
+// comment in `src/loss.rs` for the full "positional splice-congruence, not
+// a byte-span multiset" soundness argument these two tests exercise against
+// real, executed calls.
+
+/// A top-level bystander (`TopSibling`, `id=2`), plus a real, unrotated,
+/// uniformly-scaled `p:grpSp` (`id=10`, the SAME `off`/`ext`/`chOff`/
+/// `chExt` numbers `crates/xenon-model/tests/edit.rs`'s own
+/// `UNGROUP_SLIDE_XML` already establishes as exact-dividing -- reused
+/// here for the identical reason, no rounding ambiguity in this fixture's
+/// own chosen numbers) containing TWO children of two DIFFERENT
+/// [`crate::tree::ShapeNode`] kinds: `ChildA` (`id=11`, a plain `p:sp`,
+/// exercising [`EditOpKind::ShapesUngrouped`]'s own `p:spPr`-wrapped
+/// `a:xfrm` branch) and `NestedGroup` (`id=13`, a `p:grpSp` in its own
+/// right, carrying an explicit `rot="2700000"` on its own `p:grpSpPr/a:xfrm`
+/// -- ungroup never touches `rot`/`flipH`/`flipV` at all, so this value must
+/// survive byte-for-byte, and the negative test below corrupts exactly this
+/// byte -- exercising the `p:grpSpPr`-wrapped `a:xfrm` branch). `NestedGroup`
+/// itself carries one further child (`NestedChild`, `id=14`) with its own
+/// small `a:xfrm`, entirely untouched by dissolving the OUTER group
+/// (`crate::emit::emit_group_child_with_rewritten_xfrm`'s own `Group` arm:
+/// a nested group's own children are copied verbatim) -- proving the
+/// positional-pairing precheck correctly descends two levels deep without
+/// manufacturing spurious deltas out of content that never changed.
+const UNGROUP_LOSS_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="TopSibling"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>TopSibling</a:t></a:r></a:p></p:txBody></p:sp><p:grpSp><p:nvGrpSpPr><p:cNvPr id="10" name="TestGroup"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="100000" y="200000"/><a:ext cx="400000" cy="300000"/><a:chOff x="0" y="0"/><a:chExt cx="800000" cy="600000"/></a:xfrm></p:grpSpPr><p:sp><p:nvSpPr><p:cNvPr id="11" name="ChildA"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="200000" cy="150000"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>ChildA</a:t></a:r></a:p></p:txBody></p:sp><p:grpSp><p:nvGrpSpPr><p:cNvPr id="13" name="NestedGroup"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm rot="2700000"><a:off x="400000" y="0"/><a:ext cx="400000" cy="600000"/><a:chOff x="0" y="0"/><a:chExt cx="400000" cy="600000"/></a:xfrm></p:grpSpPr><p:sp><p:nvSpPr><p:cNvPr id="14" name="NestedChild"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="10" y="20"/><a:ext cx="30" cy="40"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>NestedChild</a:t></a:r></a:p></p:txBody></p:sp></p:grpSp></p:grpSp></p:spTree></p:cSld></p:sld>"#;
+
+fn ungroup_loss_fixture_pkg() -> Vec<u8> {
+    build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", UNGROUP_LOSS_XML),
+    ])
+}
+
+/// **Positive path.** A REAL `ungroup_shapes_and_reserialize` call
+/// dissolving `TestGroup` (`id=10`) -- promoting `ChildA` (a plain `p:sp`)
+/// and `NestedGroup` (a `p:grpSp` in its own right) to top-level `p:spTree`
+/// children, `TopSibling` left an untouched bystander -- must be reported
+/// fully clean -- no false loss -- by [`EditOpKind::ShapesUngrouped`] alone.
+/// Without the positional-splice-congruence precheck, `align_children`'s
+/// own tag-only `ChildSig` would instead pair the `p:grpSp` removal and the
+/// `p:sp`/`p:grpSp` insertions against whatever its own naive LCS backtrack
+/// happens to land on, manufacturing spurious deltas no existing contract
+/// would explain -- this test's own clean `unexplained` is the proof that
+/// never happens, AND that the real `a:off`/`a:ext` rewrites on both
+/// promoted children are correctly explained rather than merely suppressed.
+#[test]
+fn shapes_ungrouped_is_explained_with_no_false_loss() {
+    let original = ungroup_loss_fixture_pkg();
+    let edited = ungroup_shapes_and_reserialize(&original, SLIDE_PART, shape_id(10))
+        .expect("edit must succeed");
+
+    let summary = detect_losses(
+        &original,
+        &edited,
+        SLIDE_PART,
+        Some(EditTarget::Part),
+        &[EditOpKind::ShapesUngrouped {
+            group_id: shape_id(10),
+            child_ids: vec![shape_id(11), shape_id(13)],
+        }],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(summary.unexplained.is_empty(), "{:?}", summary.unexplained);
+}
+
+/// **Negative path -- proves the positional-splice-congruence check does
+/// not over-forgive.** The SAME real ungroup as the positive test above,
+/// but with the promoted `NestedGroup`'s own `p:grpSpPr/a:xfrm@rot`
+/// hand-corrupted afterward (`"2700000"` -> `"9700000"`, one digit) --
+/// simulating an undetected concurrent edit that rotated the nested group
+/// further. `ungroup_shapes_and_reserialize` never touches `rot`/`flipH`/
+/// `flipV` at all (only `a:off`/`a:ext`), so this byte must survive
+/// byte-for-byte through a real ungroup -- landing squarely on content
+/// [`EditOpKind::ShapesUngrouped`]'s own xfrm-only per-child contract
+/// deliberately does not cover. The corruption is applied to the part's OWN
+/// decompressed bytes (`read_member_bytes`, so it survives regardless of
+/// `touched_part`'s compression method) and re-packaged with the test's own
+/// `build_zip` (Stored, so no compression round-trip can mask a single-byte
+/// change). Because one of the per-pair deltas this precheck collects (the
+/// `rot` attribute change) does not conform to
+/// `ungroup_child_delta_conforms`'s own narrow contract, the WHOLE op's own
+/// contribution must be aborted -- no suppression, nothing pre-explained --
+/// and the corruption must surface as a real, unexplained loss.
+#[test]
+fn shapes_ungrouped_with_corrupted_content_still_reports_loss() {
+    let original = ungroup_loss_fixture_pkg();
+    let edited = ungroup_shapes_and_reserialize(&original, SLIDE_PART, shape_id(10))
+        .expect("edit must succeed");
+
+    let opc_limits = OpcLimits::default();
+    let inv = read_inventory(&edited, &opc_limits).expect("edited bytes must parse as OPC");
+    let entry = inv
+        .members
+        .iter()
+        .find(|m| m.part_name().as_deref() == Some(SLIDE_PART))
+        .expect("slide part must be present in the edited package");
+    let slide_bytes = read_member_bytes(&edited, entry, &opc_limits)
+        .expect("slide member must read")
+        .bytes;
+
+    let marker = br#"rot="2700000""#;
+    let marker_off = slide_bytes
+        .windows(marker.len())
+        .position(|w| w == marker)
+        .expect("the ungrouped slide must still carry NestedGroup's own rot byte-for-byte");
+    let mut corrupted_slide = slide_bytes.clone();
+    corrupted_slide[marker_off + 5] = b'9'; // rot="2700000" -> rot="9700000"
+    assert_ne!(
+        corrupted_slide, slide_bytes,
+        "the corruption must actually change something"
+    );
+
+    let corrupted = build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", &corrupted_slide),
+    ]);
+
+    let summary = detect_losses(
+        &original,
+        &corrupted,
+        SLIDE_PART,
+        Some(EditTarget::Part),
+        &[EditOpKind::ShapesUngrouped {
+            group_id: shape_id(10),
+            child_ids: vec![shape_id(11), shape_id(13)],
+        }],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(
+        !summary.unexplained.is_empty(),
+        "a hand-corrupted byte inside a promoted nested group's own a:rot \
+         must NOT be silently forgiven by the xfrm-only contract: {:?}",
         summary.unexplained
     );
 }

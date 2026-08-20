@@ -3937,7 +3937,16 @@ pub fn group_shapes_and_reserialize(
 
 /// **Mathematical inverse of [`group_shapes_and_reserialize`]** — see this
 /// module's own doc comment for the full arithmetic reasoning and stated
-/// v1 scope.
+/// v1 scope. [`crate::loss::EditOpKind::ShapesUngrouped`] is this
+/// primitive's own loss-detector contract — a positional
+/// splice-congruence argument, not the byte-span multiset
+/// [`crate::loss::EditOpKind::ShapesGrouped`] uses for the CREATE
+/// direction one level up (that variant's own doc comment states plainly
+/// why the multiset argument does not extend to this function: dissolving
+/// a group genuinely rewrites every promoted child's own `a:off`/`a:ext`,
+/// see this doc comment's own paragraph below for exactly how) — see
+/// [`crate::loss::EditOpKind::ShapesUngrouped`]'s own doc comment for the
+/// full argument.
 ///
 /// Opens `pptx_bytes` as an OPC container, decompresses and lifts exactly
 /// the named part (the same pipeline every other entry point in this
