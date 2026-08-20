@@ -111,6 +111,24 @@
 //! sub-case and the SPEC-05 RN-REQ-1a/1b image-poster sub-case are not
 //! touched by this round at all -- no detector for either exists yet.
 //!
+//! **A later round's own addition: `unsupported-feature`'s SPEC-05
+//! RN-REQ-1a/1b image-poster sub-case (SPEC-17 MEDIA-REQ-3's own "poster
+//! honesty").** The gap the paragraph just above named -- an EMF/WMF-
+//! backed `p:pic` (or shape-own `a:blipFill`) whose bytes fall back to
+//! [`xenon_raster::placeholder::metafile_placeholder`]'s deterministic
+//! hatch left zero diagnostic trail -- is closed by
+//! [`collect_media_poster_diagnostics`]: it reuses
+//! [`crate::image::resolve_slide_images`] (the identical per-shape raw-
+//! bytes resolution `crate::render`'s own production entry points already
+//! call) and [`xenon_raster::render::classify_image_bytes`] (a small,
+//! drift-guarded public wrapper around the *exact* PNG/JPEG/GIF/metafile
+//! dispatch `xenon_raster::render::paint_scene`'s own per-shape decode
+//! already runs -- see that function's own doc comment) to ask, per
+//! `p:pic`, whether this exact slide's real render would paint the
+//! metafile placeholder, without running the raster backend at all. The
+//! SPEC-15 grid sub-case remains untouched -- no detector for it exists
+//! yet.
+//!
 //! **This round's own addition: `contrast`/min-size (DX-A3).**
 //! `xenon_verify::contrast::detect_contrast` was already complete and
 //! fully tested (its own module doc comment records the WCAG math and the
@@ -196,8 +214,10 @@
 //! edges* are mapped for `broken-reference` -- DX-A5's other named
 //! sub-checks (timing/`spid` targets, notes-slide links specifically, the
 //! `anim_target_missing`/`external_never_fetched` detail modes) are not;
-//! the `unsupported-feature` SPEC-15 grid and SPEC-05 RN-REQ-1a/1b
-//! sub-cases named above; every oracle still reports `status: not_run`
+//! the `unsupported-feature` SPEC-15 grid sub-case (the SPEC-05
+//! RN-REQ-1a/1b image-poster sub-case named above is now closed, see
+//! [`collect_media_poster_diagnostics`]); every oracle still reports
+//! `status: not_run`
 //! (`geometry`/`perceptual` both still plain `not_implemented`/
 //! `raster:false`; `semantic` now names its real 1-of-42 fraction in its
 //! own `reason` string -- see this round's own addition, above -- but
@@ -226,7 +246,12 @@ use xenon_model::tree::{Shape, ShapeNode, ShapeTree};
 use xenon_opc::container::OpcLimits;
 use xenon_verify::collision::{detect_collision, CollisionShape, Opacity};
 use xenon_verify::contrast::{detect_contrast, BackgroundFill, ContrastRun};
-use xenon_verify::diagnostic::{Diagnostic, DiagnosticClass, Hint, HintAction, ObjectId, Severity};
+use xenon_raster::backend::ImageCrop;
+use xenon_raster::placeholder::MetafileKind;
+use xenon_raster::render::{classify_image_bytes, ImageBytesClass};
+use xenon_verify::diagnostic::{
+    Diagnostic, DiagnosticClass, GeometryEmu, Hint, HintAction, ObjectId, Severity,
+};
 use xenon_verify::json::JsonValue;
 use xenon_verify::off_slide::detect_off_slide;
 use xenon_verify::reading_order::{detect_reading_order, ReadingOrderShape};
@@ -237,6 +262,7 @@ use xenon_xml::rawtree::RawTree;
 
 use crate::cancel::CancelToken;
 use crate::error::{map_package_error, XnError};
+use crate::image::resolve_slide_images;
 use crate::json::{array_elements, object_fields, parse_string, skip_ws};
 use crate::presentation::{slide_order, slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU};
 use crate::render::slide_part_names;
@@ -460,6 +486,103 @@ fn collect_unsupported_anim_effects(
             }
         }
         TimingNode::Unmapped { .. } => {}
+    }
+}
+
+/// The `unsupported-feature` registry row's SPEC-05 RN-REQ-1a/1b / SPEC-17
+/// MEDIA-REQ-3 "poster honesty" sub-case -- the one this module's own
+/// top-of-file doc comment previously named as untouched
+/// ("the ... SPEC-05 RN-REQ-1a/1b image-poster sub-case are not touched by
+/// this round at all -- no detector for ... exists yet"). A `p:pic` (or a
+/// plain shape's own direct `a:blipFill`) whose raw image bytes recognize
+/// as an EMF/WMF metafile container is exactly the one case
+/// `xenon_raster::render::paint_scene` actually paints a placeholder
+/// (`crate::placeholder::metafile_placeholder`'s deterministic hatch,
+/// reached through [`xenon_raster::render::classify_image_bytes`]'s own
+/// `Metafile` arm -- see that function's own doc comment for why it is a
+/// thin, drift-guarded wrapper around the *exact* dispatch
+/// `paint_scene`'s own per-shape decode already runs, not a second,
+/// independently-derived copy of that decision) instead of leaving the
+/// shape's interior blank. Before this addition, a rendered frame could
+/// show that placeholder with zero diagnostic trail naming it -- this
+/// closes that gap.
+///
+/// `images` is [`crate::image::resolve_slide_images`]'s own already-
+/// resolved `(ObjectId, raw bytes, ImageCrop)` list -- the identical
+/// per-shape raw bytes `xenon_raster::render::paint_scene`'s own `images`
+/// parameter would receive were this slide actually rendered, so this
+/// detector asks exactly the question the raster layer would answer,
+/// without running the raster backend at all (no `TinySkiaBackend`, no
+/// pixel buffer, no scale/background/fills -- only the byte
+/// classification [`xenon_raster::render::classify_image_bytes`] already
+/// does in one small, pure, public step).
+///
+/// A shape whose bytes classify [`ImageBytesClass::Unrecognized`] emits
+/// nothing here: spec17.tex's own "Diagnostics binding" completeness rule
+/// is "every poster placeholder in a rendered frame corresponds to
+/// exactly one unsupported-feature diagnostic" -- a shape whose bytes
+/// neither real-decode nor recognize as a metafile paints **nothing at
+/// all** today (`paint_scene`'s own doc comment: "nothing painted, never
+/// a panic, never a fabricated placeholder for a format this function
+/// does not actually recognize"), so there is no placeholder paint for a
+/// diagnostic to honestly mark yet; emitting one here would over-report
+/// relative to what the rendered frame actually shows. Likewise a shape
+/// whose bytes classify [`ImageBytesClass::Decoded`] emits nothing -- a
+/// real decode is not a placeholder, and MEDIA-REQ-3 marks only the
+/// present-but-not-rendered case.
+///
+/// A shape absent from `rects` (no resolvable `a:xfrm` at this shape's own
+/// level -- [`resolve_shape_rects`]'s documented boundary,
+/// [`run_geometry_detectors`]'s own doc comment states the identical
+/// scope note for the same reason) is skipped outright: MEDIA-REQ-3 itself
+/// asks for "class **and bounds**" -- there is no real bounds to report
+/// for such a shape, so no diagnostic is fabricated with one missing,
+/// matching DX-INV-2's "every diagnostic addressable by ObjectId + EMU
+/// geometry" posture every other geometry-carrying detector in this module
+/// already follows.
+///
+/// `detail`'s `feature` key/value shape (`"metafile:emf"`/`"metafile:wmf"`)
+/// follows spec17.tex's own "Diagnostics binding (per class)" table row
+/// verbatim ("metafile present -> unsupported-feature info ->
+/// `feature:"metafile:emf|wmf"`"), the one place this workspace's specs
+/// pin an exact detail-field shape for this registry row's own sub-cases.
+fn collect_media_poster_diagnostics(
+    images: &[(ObjectId, Vec<u8>, ImageCrop)],
+    rects: &[ResolvedRect],
+    slide_number: u32,
+    out: &mut Vec<Diagnostic>,
+) {
+    for (object_id, raw_bytes, _crop) in images {
+        let ImageBytesClass::Metafile(kind) = classify_image_bytes(raw_bytes) else {
+            continue;
+        };
+        let Some(rect) = rects.iter().find(|r| r.id == *object_id) else {
+            continue;
+        };
+        let geometry = GeometryEmu {
+            x: rect.off_x,
+            y: rect.off_y,
+            cx: rect.ext_cx,
+            cy: rect.ext_cy,
+        };
+        let feature = match kind {
+            MetafileKind::Emf => "metafile:emf",
+            MetafileKind::Wmf => "metafile:wmf",
+        };
+        out.push(
+            Diagnostic::new(
+                DiagnosticClass::UnsupportedFeature,
+                Severity::Info,
+                slide_number,
+                *object_id,
+                Some(geometry),
+                format!(
+                    "media instance present-but-not-rendered: {feature} recognized; \
+                     the deterministic metafile placeholder painted instead of a real decode"
+                ),
+            )
+            .with_detail(vec![("feature".to_string(), JsonValue::str(feature))]),
+        );
     }
 }
 
@@ -1315,6 +1438,18 @@ pub fn verify_package_cancellable(
             diagnostics.extend(detect_off_slide(&rects, slide_cx, slide_cy, slide_number));
         }
         run_geometry_detectors(&lifted.tree, &rects, slide_number, checks, &mut diagnostics);
+
+        // SPEC-05 RN-REQ-1a/1b / SPEC-17 MEDIA-REQ-3's own "poster
+        // honesty" sub-case of the `unsupported-feature` registry row --
+        // see `collect_media_poster_diagnostics`'s own doc comment for the
+        // full account. Reuses `crate::image::resolve_slide_images`, the
+        // exact same per-shape raw-bytes resolution `crate::render`'s own
+        // production render entry points already call, so this asks the
+        // identical question a real render of this slide would answer.
+        if wants(checks, DiagnosticClass::UnsupportedFeature) {
+            let images = resolve_slide_images(&lifted.tree, package, name);
+            collect_media_poster_diagnostics(&images, &rects, slide_number, &mut diagnostics);
+        }
 
         // DX-A3's contrast/min-size detector: resolve this slide's own
         // real layout->master->theme chain (the same rel-graph walk

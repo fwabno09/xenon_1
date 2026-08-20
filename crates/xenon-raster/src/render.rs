@@ -586,6 +586,55 @@ fn decode_paintable_image(raw_bytes: &[u8], crop: ImageCrop) -> Option<ImagePain
         })
 }
 
+/// SPEC-17 MEDIA-REQ-3's own "class" fact about a shape's raw image bytes
+/// -- which of [`decode_paintable_image`]'s three possible outcomes this
+/// exact byte sequence would take, *without* actually running the raster
+/// backend or holding a decoded pixel buffer. [`decode_paintable_image`]
+/// only ever tells a caller *whether something paints* (`Option<
+/// ImagePaint>`), collapsing "a real photo decoded" and "an EMF/WMF
+/// metafile placeholder painted instead" into the same `Some` -- exactly
+/// the distinction MEDIA-REQ-3's own "poster honesty" report half needs
+/// (`xenon_core::verify`'s own media-poster diagnostic collector, the
+/// production caller of [`classify_image_bytes`]) and [`ImagePaint`]
+/// itself cannot carry (it has no "how was this produced" tag of its
+/// own). Reuses exactly [`crate::image::decode_png`]/`decode_jpeg`/
+/// `decode_gif`/[`crate::placeholder::sniff_metafile`] -- the identical
+/// four calls [`decode_paintable_image`] itself makes, in the identical
+/// order -- so the two functions cannot silently disagree about which
+/// bytes fall into which bucket; pinned by this module's own
+/// `classify_image_bytes_agrees_with_decode_paintable_image_on_every_arm`
+/// test below rather than merely asserted here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageBytesClass {
+    /// A real PNG/JPEG/GIF decode succeeded — [`decode_paintable_image`]
+    /// paints the real decoded pixels, no placeholder involved.
+    Decoded,
+    /// Every real decoder failed, but the bytes were recognized as an
+    /// EMF/WMF metafile container — [`decode_paintable_image`] paints
+    /// [`crate::placeholder::metafile_placeholder`]'s deterministic hatch
+    /// instead of the shape's own real content.
+    Metafile(crate::placeholder::MetafileKind),
+    /// Neither a real decode nor a recognized metafile signature —
+    /// [`decode_paintable_image`] returns `None`; nothing paints for this
+    /// shape at all (the pre-MEDIA-REQ-3, still-unchanged behavior for
+    /// every asset class this pipeline does not yet recognize).
+    Unrecognized,
+}
+
+#[must_use]
+pub fn classify_image_bytes(raw_bytes: &[u8]) -> ImageBytesClass {
+    if crate::image::decode_png(raw_bytes).is_some()
+        || crate::image::decode_jpeg(raw_bytes).is_some()
+        || crate::image::decode_gif(raw_bytes).is_some()
+    {
+        ImageBytesClass::Decoded
+    } else if let Some(kind) = crate::placeholder::sniff_metafile(raw_bytes) {
+        ImageBytesClass::Metafile(kind)
+    } else {
+        ImageBytesClass::Unrecognized
+    }
+}
+
 /// Runs the whole paint pipeline (geometry resolution through every
 /// shape's own fill/gradient/stroke/glyph-run/image paint, RN-REQ-17
 /// z-order) and hands back the finalized straight-alpha RGBA8 pixel
@@ -8992,6 +9041,85 @@ mod tests {
              to having no images entry at all -- it must never be treated \
              as a recognized-but-undecodable metafile"
         );
+    }
+
+    /// [`classify_image_bytes`]'s own consistency proof: for every one of
+    /// the byte samples this file's own render-level tests already use
+    /// (real PNG-shaped bytes via [`crate::image::decode_png`] behavior,
+    /// the real minimal EMF, the real WMF prefix, and the unrecognized
+    /// BMP-like blob above), the classification must agree with what
+    /// [`decode_paintable_image`] actually does with the identical bytes
+    /// -- `Decoded`/`Metafile` both paint (`decode_paintable_image`
+    /// returns `Some`), `Unrecognized` paints nothing (`None`), and the
+    /// `Metafile` arm specifically must match
+    /// [`decode_paintable_image`]'s own output pixel-for-pixel against
+    /// [`crate::placeholder::metafile_placeholder`] (proving it really is
+    /// the placeholder path, not merely "some `Some` value"). This is the
+    /// drift guard [`classify_image_bytes`]'s own doc comment promises
+    /// rather than merely asserts.
+    #[test]
+    fn classify_image_bytes_agrees_with_decode_paintable_image_on_every_arm() {
+        // A real, valid PNG (round-tripped through this crate's own
+        // encoder further up this same test module) -- must classify
+        // `Decoded`, and `decode_paintable_image` must return real
+        // decoded pixels (not the metafile placeholder tile).
+        let real_png = {
+            let mut out = Vec::new();
+            let mut enc = png::Encoder::new(&mut out, 2, 2);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().expect("header");
+            writer.write_image_data(&[10u8; 2 * 2 * 4]).expect("data");
+            drop(writer);
+            out
+        };
+        assert_eq!(classify_image_bytes(&real_png), ImageBytesClass::Decoded);
+        let decoded = decode_paintable_image(&real_png, ImageCrop::NONE)
+            .expect("a real PNG must still decode through decode_paintable_image");
+        assert_ne!(
+            decoded.premultiplied_rgba,
+            crate::placeholder::metafile_placeholder().premultiplied_rgba,
+            "a real decode must not accidentally equal the placeholder tile"
+        );
+
+        // A real, structurally self-consistent EMF -- must classify
+        // `Metafile(Emf)`, and `decode_paintable_image` must return
+        // exactly `metafile_placeholder()`'s own pixels.
+        let emf_bytes = build_minimal_emf();
+        assert_eq!(
+            classify_image_bytes(&emf_bytes),
+            ImageBytesClass::Metafile(crate::placeholder::MetafileKind::Emf)
+        );
+        assert_eq!(
+            decode_paintable_image(&emf_bytes, ImageCrop::NONE)
+                .expect("a real EMF must still paint through decode_paintable_image")
+                .premultiplied_rgba,
+            crate::placeholder::metafile_placeholder().premultiplied_rgba
+        );
+
+        // A real bare-WMF header prefix -- must classify `Metafile(Wmf)`,
+        // same placeholder-pixel proof as the EMF arm above.
+        let wmf_bytes = REAL_BARE_WMF_PREFIX.to_vec();
+        assert_eq!(
+            classify_image_bytes(&wmf_bytes),
+            ImageBytesClass::Metafile(crate::placeholder::MetafileKind::Wmf)
+        );
+        assert_eq!(
+            decode_paintable_image(&wmf_bytes, ImageCrop::NONE)
+                .expect("a real WMF must still paint through decode_paintable_image")
+                .premultiplied_rgba,
+            crate::placeholder::metafile_placeholder().premultiplied_rgba
+        );
+
+        // The unrecognized BMP-like blob -- must classify `Unrecognized`,
+        // and `decode_paintable_image` must return `None` (nothing
+        // paints), never the placeholder.
+        let bmp_like: Vec<u8> = b"BM".iter().chain([0u8; 32].iter()).copied().collect();
+        assert_eq!(
+            classify_image_bytes(&bmp_like),
+            ImageBytesClass::Unrecognized
+        );
+        assert!(decode_paintable_image(&bmp_like, ImageCrop::NONE).is_none());
     }
 
     /// The "overwriting an already-populated value" case this project's
