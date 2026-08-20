@@ -174,10 +174,33 @@
 //! the honest fraction instead (see the `Oracles` construction below),
 //! matching the "no fabricated `ran` result" discipline every earlier
 //! round already kept even while landing real geometry/taxonomy
-//! detectors of its own. `invalid-value`, `placeholder-orphan`, and
-//! `autofit-mismatch` -- the other three classes this round's own enum
-//! widening added -- get no detector here: see each variant's own doc
-//! comment in `xenon_verify::diagnostic` for its exact unwired state.
+//! detectors of its own. `invalid-value` and `autofit-mismatch` -- two of
+//! the other three classes this round's own enum widening added -- get no
+//! detector here: see each variant's own doc comment in
+//! `xenon_verify::diagnostic` for its exact unwired state.
+//!
+//! **A later round's own addition: `placeholder-orphan` (sem-08..10 of
+//! spec06.tex's "Semantic-oracle check enumeration (the 42)")**, the
+//! third of the widened `DiagnosticClass` variants to get a real detector.
+//! Unlike `duplicate-id`, this is **not** an upstream-mapping pass -- no
+//! `xenon_model::diag::Diagnostic` variant carries this fact, because
+//! LR-REQ-23 placeholder-chain matching itself has never run before
+//! verify time. [`detect_placeholder_orphans`] is the real detection: it
+//! walks a slide's own top-level placeholder shapes and asks
+//! `xenon-layout`'s own [`resolve_placeholder_property`] (LR-A1 step 3's
+//! generic matching/level-walk, already real and shipped for the geometry
+//! category) whether each one matches a placeholder on the slide's own
+//! *layout* (`master_tree: None` -- see that function's own doc comment
+//! for exactly why only the layout level is asked, not the full chain).
+//! The layout part itself is resolved and lifted the same two-step way
+//! `contrast`'s own block does ([`find_rel_target`] +
+//! [`try_lift_named_part`], the latter a fresh duplicate of `render.rs`'s
+//! own private helper of the same name, the same "cannot cross this
+//! module boundary this round" reasoning [`find_rel_target`]'s own doc
+//! comment already gives for its own duplication). See
+//! [`xenon_verify::diagnostic::DiagnosticClass::PlaceholderOrphan`]'s own
+//! doc comment for the severity self-contradiction this addition had to
+//! resolve (picked `info`, with the reasoning recorded there).
 //!
 //! **What is still honestly missing** (this run's own scope line, not a
 //! silent gap): 3 of the 9 v0.1 detector classes (`off-slide`,
@@ -219,6 +242,7 @@ use std::collections::BTreeMap;
 use xenon_anim::node::{compile_timing, EffectClassification, TimingNode};
 use xenon_layout::color::ResolvedColor;
 use xenon_layout::geometry::{resolve_shape_rects, ResolvedRect};
+use xenon_layout::placeholder::resolve_placeholder_property;
 use xenon_model::diag::Diagnostic as ModelDiagnostic;
 use xenon_model::lift::lift_part;
 use xenon_model::package::Package;
@@ -226,7 +250,9 @@ use xenon_model::tree::{Shape, ShapeNode, ShapeTree};
 use xenon_opc::container::OpcLimits;
 use xenon_verify::collision::{detect_collision, CollisionShape, Opacity};
 use xenon_verify::contrast::{detect_contrast, BackgroundFill, ContrastRun};
-use xenon_verify::diagnostic::{Diagnostic, DiagnosticClass, Hint, HintAction, ObjectId, Severity};
+use xenon_verify::diagnostic::{
+    Diagnostic, DiagnosticClass, GeometryEmu, Hint, HintAction, ObjectId, Severity,
+};
 use xenon_verify::json::JsonValue;
 use xenon_verify::off_slide::detect_off_slide;
 use xenon_verify::reading_order::{detect_reading_order, ReadingOrderShape};
@@ -988,6 +1014,154 @@ fn collect_contrast_runs(
         .collect()
 }
 
+// ------------------------------------------- placeholder-orphan (sem-08..10)
+
+/// Best-effort lift of a shape-bearing part by name: `None` on any failure
+/// (missing part, parse error, no `p:cSld/p:spTree` spine, or the
+/// internal-invariant lift error) rather than propagating -- a missing or
+/// malformed layout must degrade this detector, not fail the whole slide.
+///
+/// A deliberate duplicate of `crate::render`'s own private function of the
+/// identical name and behavior (`render.rs:287-299`), not a new algorithm:
+/// the same "`render.rs` is this round's own explicitly out-of-bounds
+/// file" reasoning [`find_rel_target`]'s own doc comment already gives for
+/// duplicating that function applies here too -- both functions live in
+/// the one module `render.rs`'s own private items cannot be promoted out
+/// of without editing a file a concurrent session owns this round.
+fn try_lift_named_part(
+    package: &Package,
+    part_name: &str,
+    xml_limits: &XmlLimits,
+) -> Option<ShapeTree> {
+    let part = package.part(part_name)?;
+    let tree = part.xml(xml_limits).ok()?;
+    let mut diags = Vec::new();
+    lift_part(tree, part_name, &mut diags)
+        .ok()
+        .flatten()
+        .map(|lifted| lifted.tree)
+}
+
+/// sem-08..10 of spec06.tex's "Semantic-oracle check enumeration (the 42)"
+/// battery ("orphan placeholders flagged") / Appendix E's
+/// `placeholder-orphan` detail dictionary (`appendix/appE.tex:364-365`).
+/// A slide placeholder (`p:ph`) whose `idx`/`type` finds no matching
+/// placeholder on the slide's own layout is flagged -- LR-REQ-23's
+/// idx-first/type-fallback matching rule, via
+/// [`resolve_placeholder_property`] (LR-A1 step 3's own generic
+/// matching/level-walk function, already real and shipped for the
+/// geometry category -- see that function's own module doc comment for
+/// the exact rule quoted from `specs/spec04.tex`).
+///
+/// **Only the layout level is queried, `master_tree` is always `None`.**
+/// Appendix E's own worked example detail field is named `layout_has_match`
+/// specifically -- not `master_has_match` or `chain_has_match` -- and its
+/// own message ("placeholder has no matching layout placeholder; master
+/// chain used") states outright that when the layout match fails, LR-A1's
+/// own chain still falls through to the master for whatever properties the
+/// master itself can supply; this diagnostic's job is to *name* the
+/// layout-level miss, not to re-decide whether the whole slide->layout->
+/// master chain resolved to nothing. Passing `master_tree: None` makes
+/// [`resolve_placeholder_property`]'s own two-level walk degenerate to
+/// exactly that one question -- "does `layout_tree`'s own top-level
+/// placeholder set contain an LR-REQ-23 match" -- with no separate
+/// re-implementation of the matching rule needed here. `extract` is the
+/// trivial `|_| Some(())`: this call only ever wants the *level* (matched
+/// or not), never any property value off the matched shape, so the `()`
+/// marker return type deliberately carries no information beyond that
+/// (the module doc comment's own "any future property category ... should
+/// do the same" invitation, exercised here for a "property" that is
+/// simply presence).
+///
+/// A placeholder that *does* match its layout produces no diagnostic at
+/// all -- sem-08..10's own rule is "orphan placeholders flagged", not
+/// "every placeholder's match status flagged" -- so `layout_has_match` is
+/// `false` in every record this function actually emits (the field is
+/// still written, matching Appendix E's own closed/required detail shape,
+/// even though its value is a constant across every real record: schema
+/// stability for the field wins over the local redundancy of a
+/// same-answer-every-time boolean).
+///
+/// **Scope, matching this module's existing narrowing for placeholder
+/// matching**: only top-level `p:sp`/`p:cxnSp` shapes are checked --
+/// [`ShapeNode::Group`] is never walked into, mirroring
+/// `xenon_layout::placeholder`'s own documented "placeholders ... never
+/// nested inside a `p:grpSp`" scope note (placeholders are direct
+/// `p:spTree` children per the ECMA-376 schema). `p:pic`/`p:graphicFrame`
+/// placeholders also carry a `p:ph` in the lifted model
+/// ([`xenon_model::tree::Picture::ph`], [`xenon_model::tree::
+/// GraphicFrame::ph`]) but are not queried here: `xenon_layout::
+/// placeholder`'s own matching-candidate side
+/// (`placeholder_candidates`) only ever considers `ShapeNode::Shape` as a
+/// *candidate* to match against, so a picture/graphicFrame-side query
+/// could only ever match a `p:sp` layout placeholder anyway -- a named,
+/// narrower slice of the full sem-08..10 surface, not a silent omission.
+///
+/// `geometry` is the placeholder's own resolved rect from `rects` when it
+/// authored a direct `a:xfrm` of its own (rare for an orphan -- the common
+/// case is exactly a shape *without* one, inheriting a chain that just
+/// failed at the layout level), `None` otherwise -- the same
+/// best-effort-when-resolvable, never-fabricated posture
+/// [`map_broken_reference`]/[`map_duplicate_id`] already take for their
+/// own `geometry: None` calls, except here a real rect sometimes *is*
+/// available and is not thrown away when it is.
+fn detect_placeholder_orphans(
+    tree: &ShapeTree,
+    layout_tree: Option<&ShapeTree>,
+    rects: &[ResolvedRect],
+    slide_number: u32,
+) -> Vec<Diagnostic> {
+    let rect_by_id: BTreeMap<ObjectId, ResolvedRect> = rects.iter().map(|r| (r.id, *r)).collect();
+    let mut out = Vec::new();
+    for node in &tree.shapes {
+        let (object_id, ph) = match node {
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) => match s.ph.as_ref() {
+                Some(ph) => (s.id, ph),
+                None => continue,
+            },
+            ShapeNode::Group(_) | ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => continue,
+        };
+        let matched =
+            resolve_placeholder_property(ph, layout_tree, None, |_: &Shape| Some(())).is_some();
+        if matched {
+            continue;
+        }
+        let ph_type = ph.ph_type.clone().unwrap_or_else(|| "body".to_string());
+        let idx_suffix = ph.idx.map_or_else(String::new, |idx| format!(" idx={idx}"));
+        let message = format!(
+            "placeholder (type {ph_type:?}{idx_suffix}) has no matching layout placeholder; \
+             master chain used"
+        );
+        let detail = vec![
+            ("ph_type".to_string(), JsonValue::str(ph_type)),
+            (
+                "ph_idx".to_string(),
+                ph.idx
+                    .map_or(JsonValue::Null, |idx| JsonValue::Int(i64::from(idx))),
+            ),
+            ("layout_has_match".to_string(), JsonValue::Bool(false)),
+        ];
+        let geometry = rect_by_id.get(&object_id).map(|r| GeometryEmu {
+            x: r.off_x,
+            y: r.off_y,
+            cx: r.ext_cx,
+            cy: r.ext_cy,
+        });
+        out.push(
+            Diagnostic::new(
+                DiagnosticClass::PlaceholderOrphan,
+                Severity::Info,
+                slide_number,
+                object_id,
+                geometry,
+                message,
+            )
+            .with_detail(detail),
+        );
+    }
+    out
+}
+
 // --------------------------------------------- checks filter (App L C.6.4)
 
 /// The v0.1 diagnostic classes with **no detector implementation at all**
@@ -1315,6 +1489,32 @@ pub fn verify_package_cancellable(
             diagnostics.extend(detect_off_slide(&rects, slide_cx, slide_cy, slide_number));
         }
         run_geometry_detectors(&lifted.tree, &rects, slide_number, checks, &mut diagnostics);
+
+        // sem-08..10's `placeholder-orphan` (see `detect_placeholder_
+        // orphans`'s own doc comment for the full rule): resolve this
+        // slide's own layout part via the same rel-graph
+        // `find_rel_target` walk the contrast block below uses (a
+        // separate lookup, not shared with it -- `checks` may ask for
+        // one class without the other), lift it best-effort via
+        // `try_lift_named_part`, and run the real detector over the
+        // slide's already-lifted tree and already-resolved `rects`. A
+        // missing/unresolvable layout degrades `layout_tree` to `None`,
+        // under which every placeholder is unconditionally orphaned (`
+        // resolve_placeholder_property` with no layout tree at all always
+        // returns `None`) -- an honest consequence of there being no
+        // layout to match against, not a special case this call needs to
+        // detect itself.
+        if wants(checks, DiagnosticClass::PlaceholderOrphan) {
+            let layout_name = find_rel_target(package, name, SLIDE_LAYOUT_REL_SUFFIX);
+            let layout_tree =
+                layout_name.and_then(|n| try_lift_named_part(package, &n, xml_limits));
+            diagnostics.extend(detect_placeholder_orphans(
+                &lifted.tree,
+                layout_tree.as_ref(),
+                &rects,
+                slide_number,
+            ));
+        }
 
         // DX-A3's contrast/min-size detector: resolve this slide's own
         // real layout->master->theme chain (the same rel-graph walk

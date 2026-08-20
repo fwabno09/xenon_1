@@ -42,6 +42,20 @@ pub enum JsonValue {
     /// Use [`JsonValue::object_sorted`] for free-form maps that need
     /// canonical (sorted) key order instead.
     Object(Vec<(String, JsonValue)>),
+    /// This module's own top-of-file doc comment already scoped the writer
+    /// to "object/array/string/int/bool/null" -- `null` was named from the
+    /// start but had no caller until `placeholder-orphan`'s own
+    /// `ph_idx` detail field (`xenon_core::verify::detect_placeholder_orphans`):
+    /// Appendix E's detail dictionary marks `ph_idx` required
+    /// (`appendix/appE.tex:364-365`, "Presence rules for all three
+    /// [classes] are total"), but a real placeholder's own `p:ph@idx` is
+    /// legitimately absent (a title placeholder, most commonly), and this
+    /// enum has no other variant that can honestly represent "the key is
+    /// present, the value is absent" -- `Int(0)` would collide with the
+    /// real, distinct `idx="0"` case
+    /// ([`xenon_layout::placeholder`]'s own module docs: "idx=0 is a real
+    /// idx (distinct from absent)"), so it was never a safe stand-in.
+    Null,
 }
 
 impl JsonValue {
@@ -98,6 +112,7 @@ impl JsonValue {
                 }
                 out.push('}');
             }
+            JsonValue::Null => out.push_str("null"),
         }
     }
 }
@@ -136,6 +151,18 @@ mod tests {
         assert_eq!(JsonValue::Int(0).to_canonical_string(), "0");
         assert_eq!(JsonValue::Int(-91_440).to_canonical_string(), "-91440");
         assert_eq!(JsonValue::str("hi").to_canonical_string(), "\"hi\"");
+        assert_eq!(JsonValue::Null.to_canonical_string(), "null");
+    }
+
+    #[test]
+    fn null_is_distinct_from_int_zero_in_an_object() {
+        // The exact case `JsonValue::Null`'s own doc comment names:
+        // `ph_idx` absent must never collide with the real `idx="0"` case.
+        let absent = JsonValue::Object(vec![("ph_idx".to_string(), JsonValue::Null)]);
+        let present_zero = JsonValue::Object(vec![("ph_idx".to_string(), JsonValue::Int(0))]);
+        assert_eq!(absent.to_canonical_string(), r#"{"ph_idx":null}"#);
+        assert_eq!(present_zero.to_canonical_string(), r#"{"ph_idx":0}"#);
+        assert_ne!(absent, present_zero);
     }
 
     #[test]
