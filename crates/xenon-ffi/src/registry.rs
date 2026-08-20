@@ -54,10 +54,13 @@
 //! observationally identical from a caller's side (every handle it held
 //! reports `E_INVALID_HANDLE`) and avoids a table that fills up
 //! permanently. The bounded close-wait for a `BUSY` slot (App L C.1's
-//! 50 ms poll invariant) is NOT implemented: `xn_close` on a busy slot
-//! returns `E_BUSY` immediately, and `xn_close` itself still does not bump
-//! the cancel epoch before that (also unimplemented) wait — see
-//! [`crate::abi::xn_close`]'s own doc comment. The atomics below are
+//! 50 ms poll invariant) IS implemented: [`release`] on a busy slot bumps
+//! the same [`Slot::cancel`] epoch [`cancel`] does, then polls for the
+//! slot to leave `BUSY`, bounded by [`CLOSE_POLL_BOUND`]; a slot that
+//! clears within that bound closes normally, one that does not reports
+//! `E_BUSY` — see [`release`]'s own doc comment for the exact loop and
+//! the reasoning behind reusing `E_BUSY` for the timed-out case. The
+//! atomics below are
 //! written for the multi-threaded contract, but the ASan/TSan
 //! state-machine battery App L C.6.8 names is not part of this slice — the
 //! tests that exist are single-threaded (aside from [`Slot::cancel`]'s own
@@ -69,6 +72,7 @@
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 use xenon_core::cancel::CancelHandle;
 use xenon_core::engine::Engine;
@@ -109,6 +113,38 @@ const POISONED: u8 = 3;
 /// property the ABA argument leans on (a reallocated table would move
 /// slots), so this is deliberately not a `Vec` that pushes.
 const SLOT_COUNT: usize = 256;
+
+/// App L C.1's poll-interval invariant, restated at this call site because
+/// it is what bounds [`release`]'s wait on a `BUSY` slot: "no stage may
+/// run longer than 50 ms of work between polls; this bounds both
+/// cancellation latency and `xn_close` wait time." A well-behaved
+/// operation (one that actually polls a [`CancelHandle`]-derived token —
+/// today `Engine::verify` and `Engine::serialize`; see `xenon_core::
+/// cancel`'s own module doc comment for the current, narrower list) is
+/// therefore guaranteed to observe [`release`]'s cancel bump and exit
+/// within one interval of this length. An operation that polls nothing
+/// (`render_png`, `compile_timeline`, `apply_transaction` as of that same
+/// list) is not bounded by anything [`release`] does — it will not have
+/// cleared `BUSY` when this deadline passes, and [`release`] reports
+/// `E_BUSY` exactly as it did before this wait existed (App L C.7's own
+/// `xn_close` comment: "`E_BUSY` if called from inside the op thread" is
+/// the same outcome for the same reason — that caller's own thread is the
+/// one that would have to clear `BUSY`, so it never can).
+const CLOSE_POLL_BOUND: Duration = Duration::from_millis(50);
+
+/// How often [`release`]'s wait loop re-checks a `BUSY` slot's state,
+/// bounded overall by [`CLOSE_POLL_BOUND`]. Short enough that the loop's
+/// own granularity is negligible against the 50 ms bound (worst case, one
+/// missed interval's slop on top of it); a real sleep rather than a bare
+/// spin so the wait does not hammer the atomic and contend with the
+/// in-flight operation for CPU while it is trying to finish — the same
+/// choice, for the same reason, `tests/cancel.rs`'s own busy-slot test
+/// documents for its identical polling sleep. The exact interval is an
+/// implementation choice the spec does not fix (only the overall 50 ms
+/// bound is normative); 1 ms is short enough that the loop's own latency
+/// is not observable against that bound while still being a real sleep,
+/// not a spin.
+const CLOSE_POLL_INTERVAL: Duration = Duration::from_millis(1);
 
 struct Slot {
     /// Bumped on allocate and on release; odd = live, even = free.
@@ -531,16 +567,65 @@ pub fn cancel(handle: XnHandle) -> Result<(), i32> {
 /// `E_INTERNAL` until `close`" — `close` is the one call that has to be
 /// the exception, or a poisoned handle could never be freed at all. The
 /// `fetch_update` below accepts either starting state and claims the slot
-/// by moving it to `BUSY`; anything else (only `BUSY` itself, since `FREE`
-/// is unreachable here — [`resolve`] already rejected it) still reports
-/// `E_BUSY`, matching the existing double-close-while-busy behavior.
+/// by moving it to `BUSY`; the only other reachable state is `BUSY` itself
+/// (`FREE` is unreachable here — [`resolve`] already rejected it), which
+/// is where the bounded wait below comes in.
+///
+/// **`BUSY`: cancel, then wait, bounded — App L C.6.8's "cancel + bounded
+/// wait + generation bump + drop".** The immediate `fetch_update` above
+/// fails when another operation currently owns the slot; rather than
+/// reporting `E_BUSY` on the spot (this function's entire behavior before
+/// this wait existed), `close` now does what API-REQ-24 specifies: bump
+/// the slot's cancel epoch through the exact same [`Slot::cancel`] cell
+/// [`cancel`] uses (so a caller does not have to call `xn_cancel` itself
+/// first to get graceful teardown — see this module's own doc comment for
+/// the previous gap this closes), then retry the `IDLE`/`POISONED`-to-
+/// `BUSY` transition in a loop, sleeping [`CLOSE_POLL_INTERVAL`] between
+/// attempts, until either it succeeds or [`CLOSE_POLL_BOUND`] has elapsed
+/// — App L C.1's "no stage may run longer than 50 ms of work between
+/// polls; this bounds both cancellation latency and `xn_close` wait time".
+/// A well-behaved operation notices the epoch bump at its next poll point
+/// and exits (`E_CANCELLED`, back to `IDLE`) well inside that bound; one
+/// that never polls (see [`CLOSE_POLL_BOUND`]'s own doc comment for which
+/// operations still do not) will not have cleared when the deadline
+/// passes, and the bound being *exceeded* reports `E_BUSY` — the same
+/// code this function has always reported for a busy slot, App L C.7's
+/// own `xn_close` comment naming exactly this outcome ("`E_BUSY` if called
+/// from inside the op thread", a slot that structurally can never clear
+/// before the deadline). This is a judgment call the spec text does not
+/// pin down explicitly by name (API-REQ-24 and C.6.8 both say a *bounded*
+/// wait for `BUSY` to clear, but do not spell out the return code once
+/// that bound is exceeded); reading `E_BUSY` off App L C.7's own
+/// reentrant-close comment, rather than inventing a new code, keeps this
+/// function's contract exactly what every existing caller of `xn_close`
+/// already handles.
 pub fn release(handle: XnHandle) -> Result<(), i32> {
     let slot = resolve(handle)?;
-    slot.state
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
-            (current == IDLE || current == POISONED).then_some(BUSY)
-        })
-        .map_err(|_| XnCode::Busy.as_i32())?;
+    let claim = |current: &u8| (*current == IDLE || *current == POISONED).then_some(BUSY);
+    if slot
+        .state
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |c| claim(&c))
+        .is_err()
+    {
+        // Busy: cancel it, the same epoch bump `cancel` performs (App L
+        // C.6.8: "cancel + bounded wait ..."), then wait — bounded — for
+        // it to clear.
+        lock_cancel(slot).cancel();
+        let deadline = Instant::now() + CLOSE_POLL_BOUND;
+        loop {
+            if slot
+                .state
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |c| claim(&c))
+                .is_ok()
+            {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(XnCode::Busy.as_i32());
+            }
+            std::thread::sleep(CLOSE_POLL_INTERVAL);
+        }
+    }
     let engine = lock_slot(slot).take();
     drop(engine);
     slot.generation.fetch_add(1, Ordering::SeqCst);

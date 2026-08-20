@@ -626,14 +626,23 @@ pub unsafe extern "C" fn xn_open(
 /// `deny` rather than `allow`: it means every exported symbol has to be
 /// declared here on purpose.
 ///
-/// **Not implemented from C.6.8's contract**: the bounded wait for a busy
-/// slot (App L C.1's 50 ms poll invariant). A `BUSY` slot returns `E_BUSY`
-/// immediately instead of waiting. [`crate::registry`] now has a real
-/// per-slot cancel epoch (see [`xn_cancel`]), but this function does not
-/// reach for it — `xn_close` itself still does not bump the epoch before
-/// its (also unimplemented) wait, so a caller that wants a graceful
-/// cancel-then-close today calls [`xn_cancel`] first and `xn_close` second,
-/// rather than getting that sequencing from `xn_close` alone.
+/// **C.6.8's "cancel + bounded wait + generation bump + drop" is now real.**
+/// On a `BUSY` slot, [`crate::registry::release`] bumps the same per-slot
+/// cancel epoch [`xn_cancel`] does (so a caller no longer has to call
+/// [`xn_cancel`] itself first to get graceful teardown — that used to be
+/// the only way), then polls for the slot to leave `BUSY`, bounded by App
+/// L C.1's 50 ms poll invariant ("no stage may run longer than 50 ms of
+/// work between polls; this bounds both cancellation latency and
+/// `xn_close` wait time"). A well-behaved in-flight operation notices the
+/// bump at its next poll point and exits well inside that bound, and
+/// `xn_close` then proceeds with the drop/generation-bump/free sequence
+/// normally; an operation that polls nothing (see `xenon_core::cancel`'s
+/// own module doc comment for which ones still don't) will not have
+/// cleared `BUSY` by the deadline, and `xn_close` reports `E_BUSY` once
+/// the bound is exceeded — the same code this function has always
+/// returned for a busy slot. See [`crate::registry::release`]'s own doc
+/// comment for the exact wait loop and the reasoning behind reporting
+/// `E_BUSY` (rather than a new code) once the bound is exceeded.
 #[allow(unsafe_code)] // `#[no_mangle]` itself trips the lint; see the doc comment above.
 #[no_mangle]
 pub extern "C" fn xn_close(h: XnHandle) -> i32 {

@@ -58,17 +58,19 @@
 //! member) is cancellable only at slide/member granularity. Threading a
 //! token through `xenon-model`'s lift, `xenon-layout`'s layout, and
 //! `xenon-raster`'s backend is what finer granularity would take, and none
-//! of those crates has a cancellation parameter yet. Likewise, SPEC-07's
-//! FFI slot registry (generations,
-//! `IDLE`/`BUSY`/`CANCEL_REQUESTED`/`POISONED`/`CLOSED`, `close`'s
-//! bounded wait) does not exist in any crate: [`CancelHandle`] is the
-//! Rust-surface half of API-REQ-24 only. `crates/xenon-ffi/src/registry.rs`
-//! does hold one real per-slot `CancelHandle` clone (see that module's own
-//! doc comment) and `xn_cancel` bumps the identical epoch
-//! [`crate::engine::Engine::cancel_handle`] hands out, so an `xn_verify` or
-//! `xn_serialize` call racing an `xn_cancel` on the same handle now really
-//! can come back `E_CANCELLED` end to end through the C ABI, not just from
-//! Rust.
+//! of those crates has a cancellation parameter yet. [`CancelHandle`] is
+//! the Rust-surface half of API-REQ-24; the FFI-side half, SPEC-07's slot
+//! registry (generations, `IDLE`/`BUSY`/`POISONED`/`FREE`, `close`'s
+//! bounded wait), lives in `crates/xenon-ffi/src/registry.rs`, not in this
+//! crate — see that module's own doc comment for its own honest scope
+//! note (`CANCEL_REQUESTED` specifically is still unmodeled as a slot
+//! *state* there, even though the epoch it would name is real). That
+//! registry holds one real per-slot `CancelHandle` clone, and `xn_cancel`
+//! bumps the identical epoch [`crate::engine::Engine::cancel_handle`]
+//! hands out, so an `xn_verify` or `xn_serialize` call racing an
+//! `xn_cancel` on the same handle can come back `E_CANCELLED` end to end
+//! through the C ABI, not just from Rust; `xn_close` bumps the same epoch
+//! on a `BUSY` slot too, before its own bounded wait for `BUSY` to clear.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
