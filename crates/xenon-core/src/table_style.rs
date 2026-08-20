@@ -40,17 +40,49 @@
 //!
 //! **`a:tableStyleId` resolution** ([`TableStyleList::style_for`]): a
 //! table references its style by GUID (`a:tblPr/a:tableStyleId`'s own
-//! text content); `a:tblStyleLst@def` is the list's own documented
-//! fallback default. This module treats `def` as the resolution target
-//! both when `a:tableStyleId` is absent entirely and when it names an id
-//! the list doesn't contain — ECMA does not spell out the "absent"
-//! case explicitly, but `def`'s own stated purpose ("the default table
-//! style for this list") reads naturally as covering exactly that case
-//! too, and it is the only reading that lets a `a:tblPr` with no
-//! `a:tableStyleId` at all still resolve *some* style, matching real
-//! PowerPoint's own visible behavior (an inserted table is never
-//! unstyled). Recorded here as a documented judgement call, not an ECMA
-//! quotation.
+//! text content). An **absent** `a:tableStyleId` means the table has no
+//! style at all — `a:tblStyleLst@def` is *not* applied.
+//!
+//! This reverses an earlier judgement call in this module, which read
+//! `def`'s own name ("the default table style for this list") as also
+//! covering the absent case, reasoning that "an inserted table is never
+//! unstyled" in the PowerPoint UI. That reasoning conflates authoring
+//! with rendering, and a real PowerPoint render disproves it directly:
+//! `Test_Examples/pptx/poi_table-with-no-theme.pptx` authors
+//! `<a:tblPr firstRow="1" bandRow="1"/>` with **no** `a:tableStyleId`,
+//! while its own `ppt/tableStyles.xml` carries
+//! `def="{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}"` (Medium Style 2 -
+//! Accent 1, a heavily blue banded style). PowerPoint renders that table
+//! completely unstyled — white cells, thin black grid lines — not blue.
+//! `def` is the style the UI assigns to a table it is about to create;
+//! it is not a render-time fallback for a table that already exists
+//! without one.
+//!
+//! An id that *is* authored but names an entry the list does not contain
+//! still falls back to `def`. That case is a malformed reference rather
+//! than a deliberate "no style" statement, no fixture in this workspace
+//! exercises it, and leaving the existing behaviour alone keeps this
+//! change to the one case that has real evidence behind it.
+//!
+//! **`a:tcTxStyle` (per-part text colour/bold) is deliberately still not
+//! read**, and the reason is now measured rather than assumed. It was
+//! implemented and then withdrawn: real PowerPoint does **not** use the
+//! `ppt/tableStyles.xml` part's own content for a **built-in** table
+//! style GUID — it uses its own baked-in definition and treats the part
+//! as a cache. `Test_Examples/pptx/poi_table-with-different-font-colors
+//! .pptx` proves it: its part authors
+//! `<a:wholeTbl><a:tcTxStyle>…<a:srgbClr val="777777"/>` and
+//! `<a:firstRow><a:tcTxStyle b="on">…<a:srgbClr val="FFFF00"/>` (grey
+//! body text, YELLOW header text) under styleId
+//! `{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}` = "Medium Style 2 - Accent
+//! 1", and PowerPoint renders that deck with plain black body text and
+//! WHITE header text — its own built-in colours, not the file's.
+//! Honouring the part therefore moved that fixture *away* from
+//! PowerPoint (1.99% -> 2.14% differing pixels) for a fraction of a
+//! percent gained elsewhere. Closing this properly needs the built-in
+//! style table itself, not more parsing. The cell fill/border sides are
+//! unaffected: no fixture in this workspace disagrees with PowerPoint on
+//! those.
 //!
 //! **Solid-fill color resolution** reuses this crate's existing
 //! `schemeClr`/`srgbClr`/`sysClr`/`prstClr` + LR-A2 transform-chain
@@ -72,8 +104,9 @@ use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::{RawKind, RawTree};
 
 use crate::theme::{
-    color_transform_ops_from_children, parse_hex_rgb, preset_color_rgb, resolve_scheme_color_name,
-    ClrMap, ColorScheme, FillColorRef, FillRef,
+    color_transform_ops_from_children, fill_style_slot_phclr_ops, line_style_slot_phclr_ops,
+    line_style_slot_width, parse_hex_rgb, preset_color_rgb, resolve_scheme_color_name, ClrMap,
+    ColorScheme, FillColorRef, FillRef,
 };
 
 /// One table-style "part"'s own resolved fill opinion — [`None`] means
@@ -90,14 +123,67 @@ pub enum CellFillChoice {
     /// lower layer resolved" instruction, distinct from "this layer has
     /// no opinion" (`None`, above).
     NoFill,
+    /// `a:tcStyle/a:fillRef` — a style-matrix reference rather than a
+    /// literal fill: `@idx` selects an entry of the theme's own
+    /// `a:fmtScheme/a:fillStyleLst`, and the element's own color child is
+    /// the value that substitutes for that entry's `phClr` placeholder.
+    /// Exactly the `p:style/a:fillRef` mechanism shape fills already
+    /// resolve through ([`crate::theme::resolve_shape_fill_full`]),
+    /// appearing here because `a:tcStyle`'s content model is a *choice*
+    /// of `a:fill` or `a:fillRef` — the built-in "Light Style 2 - Accent
+    /// 1" table style states its own first-row fill this way, and reading
+    /// only the `a:fill` branch left such a table with no fill at all.
+    StyleMatrix {
+        /// `a:fillRef@idx`, a 1-based `ST_StyleMatrixColumnIndex` (`0`
+        /// is the matrix convention's own "no fill").
+        idx: u32,
+        /// The color the `a:fillRef`'s own child declares, substituting
+        /// for the style-list entry's `phClr`.
+        fill: FillRef,
+    },
 }
 
-/// One `a:tblStyle` child part (`a:wholeTbl`, `a:band1H`, …) — this
-/// slice's narrow scope is just its fill choice; `a:tcTxStyle`/`a:tcBdr`
-/// are not read (out of scope, see module doc comment).
+/// One table-style part's own **border** opinion, unresolved — the
+/// `a:tcStyle/a:tcBdr` sibling of [`CellFillChoice`]. `None` (the
+/// enclosing `Option`) again means "this part says nothing about
+/// borders", distinct from [`Self::NoLine`]'s explicit "draw none".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CellBorderChoice {
+    /// `a:ln/a:noFill`, or `a:lnRef idx="0"` (the style matrix's own
+    /// "no line" column) — an explicit "this cell has no border".
+    NoLine,
+    /// A literal `a:ln`: its own `@w` (EMU, `0` when absent — ECMA's own
+    /// hairline default) and its `a:solidFill` color.
+    Ln { width_emu: i64, color: FillRef },
+    /// `a:lnRef@idx` into the theme's `a:fmtScheme/a:lnStyleLst`, with
+    /// the color its own child declares substituting for that entry's
+    /// `phClr` — the line-side twin of [`CellFillChoice::StyleMatrix`].
+    LnRef { idx: u32, color: FillRef },
+}
+
+/// One cell's own fully resolved border.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellBorder {
+    /// Explicitly no border at all.
+    None,
+    /// A real line to stroke the cell's own box with.
+    Line {
+        /// Resolved stroke color.
+        color: ResolvedColor,
+        /// `a:ln@w` in EMU, or the style-matrix entry's own width. `0`
+        /// means "unspecified" — the caller should fall back to its own
+        /// default hairline rather than a zero-width stroke.
+        width_emu: i64,
+    },
+}
+
+/// One `a:tblStyle` child part (`a:wholeTbl`, `a:band1H`, …) — its
+/// `a:tcStyle/a:fill` (or `a:fillRef`) choice, its `a:tcStyle/a:tcBdr`
+/// border choice, and its `a:tcTxStyle` text choice.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct TableStylePart {
     fill: Option<CellFillChoice>,
+    border: Option<CellBorderChoice>,
 }
 
 /// One `a:tblStyle`'s thirteen named parts (ECMA's own fixed set — a
@@ -130,16 +216,21 @@ pub struct TableStyleList {
 
 impl TableStyleList {
     /// Resolve `style_id` (`a:tblPr/a:tableStyleId`'s own text content,
-    /// already decoded) to its `a:tblStyle` entry: an exact `styleId`
-    /// match if the list has one, else [`Self::def_style_id`]'s own entry
-    /// — the module doc comment's own "absent or unknown both fall back
-    /// to `def`" judgement call, expressed directly in this lookup chain
-    /// (`Option::and_then` on a `None` `style_id` short-circuits straight
-    /// to the `or_else` without ever attempting the exact-match lookup).
+    /// already decoded) to its `a:tblStyle` entry.
+    ///
+    /// A `None` `style_id` — no `a:tableStyleId` element authored at all
+    /// — resolves to `None`: **the table has no style**, and
+    /// [`Self::def_style_id`] is deliberately not consulted. See the
+    /// module doc comment for the PowerPoint render that pins this
+    /// (`poi_table-with-no-theme.pptx` renders unstyled despite a `def`
+    /// naming a blue banded style). An authored id the list does not
+    /// contain still falls back to `def`, the one remaining case.
     #[must_use]
     pub fn style_for(&self, style_id: Option<&str>) -> Option<&TableStyleEntry> {
-        style_id
-            .and_then(|id| self.entries.iter().find(|(sid, _)| sid == id))
+        let id = style_id?;
+        self.entries
+            .iter()
+            .find(|(sid, _)| sid == id)
             .or_else(|| {
                 let def = self.def_style_id.as_deref()?;
                 self.entries.iter().find(|(sid, _)| sid == def)
@@ -206,11 +297,12 @@ pub fn resolve_cell_fill(
     style: Option<&TableStyleEntry>,
     direct: Option<&CellFillChoice>,
     pos: CellPosition,
+    theme_tree: Option<&RawTree>,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
 ) -> Option<ResolvedColor> {
     if let Some(direct) = direct {
-        return resolve_cell_fill_choice(direct, clr_map, scheme);
+        return resolve_cell_fill_choice(direct, theme_tree, clr_map, scheme);
     }
     let style = style?;
 
@@ -277,25 +369,50 @@ pub fn resolve_cell_fill(
         current = style.se_cell.fill.as_ref();
     }
 
-    current.and_then(|choice| resolve_cell_fill_choice(choice, clr_map, scheme))
+    current.and_then(|choice| resolve_cell_fill_choice(choice, theme_tree, clr_map, scheme))
 }
 
+/// Resolve one layer's own fill choice to a color.
+///
+/// `theme_tree` is only consulted by the
+/// [`CellFillChoice::StyleMatrix`] branch (which genuinely needs
+/// `a:fmtScheme/a:fillStyleLst`); a deck whose theme is missing or
+/// unresolvable still resolves every literal `a:solidFill` layer, the
+/// same graceful-degrade posture
+/// [`crate::theme::resolve_shape_fill_full`] documents for its own
+/// `p:style/a:fillRef` tier.
 fn resolve_cell_fill_choice(
     choice: &CellFillChoice,
+    theme_tree: Option<&RawTree>,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
 ) -> Option<ResolvedColor> {
+    let resolve_base = |fill_ref: &FillRef| -> Option<(u8, u8, u8)> {
+        let rgb = match &fill_ref.base {
+            FillColorRef::Srgb(rgb) => *rgb,
+            FillColorRef::Scheme(name) => resolve_scheme_color_name(name, clr_map, scheme)?,
+        };
+        Some((rgb.r, rgb.g, rgb.b))
+    };
     match choice {
         CellFillChoice::NoFill => None,
-        CellFillChoice::Solid(fill_ref) => {
-            let rgb = match &fill_ref.base {
-                FillColorRef::Srgb(rgb) => *rgb,
-                FillColorRef::Scheme(name) => resolve_scheme_color_name(name, clr_map, scheme)?,
-            };
-            Some(apply_color_transforms(
-                (rgb.r, rgb.g, rgb.b),
-                &fill_ref.transforms,
-            ))
+        CellFillChoice::Solid(fill_ref) => Some(apply_color_transforms(
+            resolve_base(fill_ref)?,
+            &fill_ref.transforms,
+        )),
+        CellFillChoice::StyleMatrix { idx, fill } => {
+            // Same composition rule `resolve_shape_fill_full` applies for
+            // `p:style/a:fillRef`: the reference's OWN ops run first
+            // (they produce the value substituted for `phClr`), then the
+            // style-list entry's own ops on that `phClr` placeholder run
+            // on top -- one ordered chain, one `apply_color_transforms`.
+            // A slot that is not a plain `phClr` solid fill (a gradient
+            // or pattern entry) resolves nothing rather than guessing a
+            // representative color, matching that function's own scope.
+            let slot_ops = fill_style_slot_phclr_ops(theme_tree?, *idx)?;
+            let mut ops = fill.transforms.clone();
+            ops.extend(slot_ops);
+            Some(apply_color_transforms(resolve_base(fill)?, &ops))
         }
     }
 }
@@ -415,42 +532,182 @@ fn read_table_style_entry(tree: &RawTree, tbl_style_node: usize) -> TableStyleEn
             b"swCell" => entry.sw_cell = part,
             b"seCell" => entry.se_cell = part,
             _ => {} // unrecognized/future part name (e.g. a:tcTxStyle
-                     // lives one level up, never here) -- ignored, never a
-                     // panic (REL-REQ-5).
+                    // lives one level up, never here) -- ignored, never a
+                    // panic (REL-REQ-5).
         }
     }
     entry
 }
 
-/// One named part (`a:wholeTbl`, …) -> its own `a:tcStyle/a:fill` choice,
-/// if any.
+/// One named part (`a:wholeTbl`, …) -> its own `a:tcStyle/a:fill`(`Ref`)
+/// choice and its own `a:tcStyle/a:tcBdr` border choice, if any.
 fn read_table_style_part(tree: &RawTree, part_node: usize) -> TableStylePart {
     let mut result = TableStylePart::default();
     let Some(tc_style) = direct_child_by_local_name(tree, part_node, b"tcStyle") else {
         return result;
     };
-    let Some(fill_node) = direct_child_by_local_name(tree, tc_style, b"fill") else {
-        return result;
-    };
+    result.fill = read_tc_style_fill(tree, tc_style);
+    result.border = read_tc_bdr(tree, tc_style);
+    result
+}
+
+/// `a:tcStyle`'s own fill half: a CHOICE of `a:fill` (a literal
+/// EG_FillProperties) or `a:fillRef` (a style-matrix reference).
+/// Checking the `a:fillRef` branch first costs nothing when it is absent,
+/// which is the common case.
+fn read_tc_style_fill(tree: &RawTree, tc_style: usize) -> Option<CellFillChoice> {
+    if let Some(fill_ref_node) = direct_child_by_local_name(tree, tc_style, b"fillRef") {
+        let RawKind::Element { attrs, .. } = &tree.node(fill_ref_node).kind else {
+            return None;
+        };
+        // A `fillRef` with an unparseable/absent `@idx`, or no color
+        // child of its own, is malformed: no fill opinion (falls through
+        // to the lower layer), never a guess.
+        let idx = attr_str(attrs, b"idx").and_then(|s| s.parse::<u32>().ok())?;
+        let fill = fill_ref_from_solid_fill_node(tree, fill_ref_node)?;
+        return Some(CellFillChoice::StyleMatrix { idx, fill });
+    }
+    let fill_node = direct_child_by_local_name(tree, tc_style, b"fill")?;
     let RawKind::Element { children, .. } = &tree.node(fill_node).kind else {
-        return result;
+        return None;
     };
     for &child in children {
         let RawKind::Element { name, .. } = &tree.node(child).kind else {
             continue;
         };
-        result.fill = match local_tag(name) {
+        return match local_tag(name) {
             b"solidFill" => fill_ref_from_solid_fill_node(tree, child).map(CellFillChoice::Solid),
             b"noFill" => Some(CellFillChoice::NoFill),
             // gradFill/blipFill/pattFill/grpFill -- recognized EG_FillProperties
             // choice, not a solid color this module resolves (module doc
-            // comment's own disclosed scope): leave `result.fill` at `None`,
-            // same as if no fill child were authored at all.
+            // comment's own disclosed scope): no fill opinion, same as if
+            // no fill child were authored at all.
             _ => None,
-        };
-        break; // EG_FillProperties is a choice group -- exactly one child
+        }; // EG_FillProperties is a choice group -- exactly one child
     }
-    result
+    None
+}
+
+/// `a:tcStyle/a:tcBdr`'s own **left** side, read as this part's whole
+/// border opinion.
+///
+/// **Uniform-border v1, disclosed.** `a:tcBdr` has six side children
+/// (`a:left`/`a:right`/`a:top`/`a:bottom`/`a:insideH`/`a:insideV`) and
+/// this reads only `a:left`, applying it to all four sides of every cell
+/// the part covers. That is exact for the `a:wholeTbl` part of every
+/// built-in Office table style, which authors the same line on all four
+/// outer sides (and, for the "Medium Style" family, on `insideH`/
+/// `insideV` too). It is an approximation wherever a style varies its
+/// sides — "Light Style 2 - Accent 1" authors `a:noFill` on
+/// `insideH`/`insideV`, and several styles give `a:firstRow` a thicker
+/// `a:bottom` rule only. Per-side and per-edge (shared-edge) borders
+/// need a per-side paint path rather than one stroke per cell box, which
+/// is a follow-up of its own; see [`resolve_cell_border`] for why only
+/// `a:wholeTbl` is consulted at all.
+fn read_tc_bdr(tree: &RawTree, tc_style: usize) -> Option<CellBorderChoice> {
+    let tc_bdr = direct_child_by_local_name(tree, tc_style, b"tcBdr")?;
+    let side = direct_child_by_local_name(tree, tc_bdr, b"left")?;
+    // Each side is a CHOICE of `a:ln` (literal) or `a:lnRef` (style
+    // matrix), the exact line-side twin of the fill half above.
+    if let Some(ln_ref) = direct_child_by_local_name(tree, side, b"lnRef") {
+        let RawKind::Element { attrs, .. } = &tree.node(ln_ref).kind else {
+            return None;
+        };
+        let idx = attr_str(attrs, b"idx").and_then(|s| s.parse::<u32>().ok())?;
+        if idx == 0 {
+            return Some(CellBorderChoice::NoLine); // matrix column 0 == no line
+        }
+        let color = fill_ref_from_solid_fill_node(tree, ln_ref)?;
+        return Some(CellBorderChoice::LnRef { idx, color });
+    }
+    let ln = direct_child_by_local_name(tree, side, b"ln")?;
+    if direct_child_by_local_name(tree, ln, b"noFill").is_some() {
+        return Some(CellBorderChoice::NoLine);
+    }
+    let solid = direct_child_by_local_name(tree, ln, b"solidFill")?;
+    let color = fill_ref_from_solid_fill_node(tree, solid)?;
+    let RawKind::Element { attrs, .. } = &tree.node(ln).kind else {
+        return None;
+    };
+    let width_emu = attr_str(attrs, b"w")
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|w| *w > 0)
+        .unwrap_or(0); // absent/invalid `@w`: ECMA's own hairline default
+    Some(CellBorderChoice::Ln { width_emu, color })
+}
+
+/// Resolve one directly-authored `a:rPr/a:solidFill` colour reference
+/// (`crate::table::RawTableRun::color`) against the slide's own
+/// `p:clrMap` and theme scheme. Exposed here rather than in
+/// `crate::render` so the whole `FillRef` -> `ResolvedColor` two-step
+/// (scheme-name mapping then LR-A2 transform chain) stays in the one
+/// module that already owns it for table cells. `None` for an
+/// unresolvable `schemeClr`, never a fabricated colour.
+#[must_use]
+pub fn resolve_run_color(
+    fill_ref: &FillRef,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedColor> {
+    let rgb = match &fill_ref.base {
+        FillColorRef::Srgb(rgb) => *rgb,
+        FillColorRef::Scheme(name) => resolve_scheme_color_name(name, clr_map, scheme)?,
+    };
+    Some(apply_color_transforms(
+        (rgb.r, rgb.g, rgb.b),
+        &fill_ref.transforms,
+    ))
+}
+
+/// Resolve one cell's own effective border from its table style.
+///
+/// `None` means "this style says nothing about borders" (or there is no
+/// style at all) — the caller keeps whatever default it already drew.
+/// [`CellBorder::None`] is the different, explicit "draw no border".
+///
+/// **Only `a:wholeTbl` is consulted**, deliberately, unlike
+/// [`resolve_cell_fill`]'s full thirteen-part layering. The more specific
+/// parts state *partial* `a:tcBdr`s — `a:firstRow` in "Medium Style 2 -
+/// Accent 1" authors only `<a:bottom>` (a 3pt rule under the header) —
+/// and this v1 paints one uniform stroke around a cell's whole box, so
+/// layering such a part in would wrap the entire header cell in a 3pt
+/// border rather than underlining it: visibly worse than not layering it.
+/// Honouring those needs per-side border painting, the same follow-up
+/// [`read_tc_bdr`]'s own doc comment names.
+#[must_use]
+pub fn resolve_cell_border(
+    style: Option<&TableStyleEntry>,
+    theme_tree: Option<&RawTree>,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<CellBorder> {
+    let choice = style?.whole_tbl.border.as_ref()?;
+    let resolve_base = |fill_ref: &FillRef| -> Option<(u8, u8, u8)> {
+        let rgb = match &fill_ref.base {
+            FillColorRef::Srgb(rgb) => *rgb,
+            FillColorRef::Scheme(name) => resolve_scheme_color_name(name, clr_map, scheme)?,
+        };
+        Some((rgb.r, rgb.g, rgb.b))
+    };
+    match choice {
+        CellBorderChoice::NoLine => Some(CellBorder::None),
+        CellBorderChoice::Ln { width_emu, color } => Some(CellBorder::Line {
+            color: apply_color_transforms(resolve_base(color)?, &color.transforms),
+            width_emu: *width_emu,
+        }),
+        CellBorderChoice::LnRef { idx, color } => {
+            // Same reference-ops-then-slot-ops composition the fill side
+            // uses, against `a:lnStyleLst` instead of `a:fillStyleLst`.
+            let theme_tree = theme_tree?;
+            let slot_ops = line_style_slot_phclr_ops(theme_tree, *idx)?;
+            let mut ops = color.transforms.clone();
+            ops.extend(slot_ops);
+            Some(CellBorder::Line {
+                color: apply_color_transforms(resolve_base(color)?, &ops),
+                width_emu: line_style_slot_width(theme_tree, *idx).unwrap_or(0),
+            })
+        }
+    }
 }
 
 /// [`crate::theme::color_ref_in`]'s structural sibling: the same
@@ -558,17 +815,28 @@ mod tests {
             .is_some());
     }
 
+    /// An **absent** `a:tableStyleId` means no style, not `def`.
+    ///
+    /// `Test_Examples/pptx/poi_table-with-no-theme.pptx` is the file that
+    /// settles this: `<a:tblPr firstRow="1" bandRow="1"/>` with no
+    /// `a:tableStyleId`, over a `ppt/tableStyles.xml` whose `def` is
+    /// `{5C22544A-…}` "Medium Style 2 - Accent 1". Real PowerPoint
+    /// renders that table white with thin black grid lines; applying
+    /// `def` painted it with a blue header and a blue banded second row
+    /// (7.15% of the frame differing from PowerPoint's own render).
+    /// An id that IS authored but unknown to the list still falls back to
+    /// `def` — a malformed reference, deliberately left as it was.
     #[test]
-    fn style_for_falls_back_to_def_when_the_referenced_id_is_absent_or_unknown() {
+    fn style_for_ignores_def_when_no_table_style_id_is_authored() {
         let tree = RawTree::parse(&real_fixture_table_styles_xml(), &XmlLimits::default()).unwrap();
         let list = read_table_style_list(&tree).unwrap();
         let def_entry = list
             .style_for(Some("{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}"))
             .unwrap();
 
-        // No a:tableStyleId authored at all.
-        assert_eq!(list.style_for(None), Some(def_entry));
-        // An id that isn't in the list.
+        // No a:tableStyleId authored at all: no style, NOT `def`.
+        assert_eq!(list.style_for(None), None);
+        // An id that isn't in the list: still `def`.
         assert_eq!(
             list.style_for(Some("{00000000-0000-0000-0000-000000000000}")),
             Some(def_entry)
@@ -674,6 +942,7 @@ mod tests {
             Some(&style),
             None,
             pos(0, 0, 2, 2, true, true),
+            None,
             &clr_map,
             &scheme,
         )
@@ -692,14 +961,13 @@ mod tests {
             Some(&style),
             None,
             pos(1, 0, 2, 2, true, true),
+            None,
             &clr_map,
             &scheme,
         )
         .expect("band1H must resolve a fill");
-        let expected = apply_color_transforms(
-            (0x4F, 0x81, 0xBD),
-            &[ColorTransformOp::Tint(40_000)],
-        );
+        let expected =
+            apply_color_transforms((0x4F, 0x81, 0xBD), &[ColorTransformOp::Tint(40_000)]);
         assert_eq!(
             (resolved.r, resolved.g, resolved.b),
             (expected.r, expected.g, expected.b)
@@ -707,10 +975,8 @@ mod tests {
         // And it must genuinely differ from wholeTbl's own tint 20000 --
         // proving band1H really did override, not just "some accent1
         // shade happened to match."
-        let whole_tbl_only = apply_color_transforms(
-            (0x4F, 0x81, 0xBD),
-            &[ColorTransformOp::Tint(20_000)],
-        );
+        let whole_tbl_only =
+            apply_color_transforms((0x4F, 0x81, 0xBD), &[ColorTransformOp::Tint(20_000)]);
         assert_ne!(resolved.r, whole_tbl_only.r);
     }
 
@@ -730,6 +996,7 @@ mod tests {
             Some(&style),
             Some(&direct),
             pos(0, 0, 2, 2, true, true),
+            None,
             &clr_map,
             &scheme,
         )
@@ -744,6 +1011,7 @@ mod tests {
                 None,
                 None,
                 pos(0, 0, 1, 1, false, false),
+                None,
                 &ClrMap::default(),
                 &ColorScheme::default(),
             ),
@@ -764,10 +1032,211 @@ mod tests {
                 Some(&style),
                 None,
                 pos(0, 0, 2, 2, false, false),
+                None,
                 &clr_map,
                 &scheme,
             ),
             None
         );
+    }
+    /// A theme whose `a:fmtScheme/a:fillStyleLst` slot 1 is the ordinary
+    /// bare-`phClr` solid fill every built-in Office theme ships, so an
+    /// `a:fillRef idx="1"` resolves to exactly the color the reference's
+    /// own child names, with no extra slot ops composed on top.
+    fn phclr_slot_theme() -> RawTree {
+        let xml = br#"<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:themeElements><a:fmtScheme name="Office"><a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"><a:tint val="50000"/></a:schemeClr></a:solidFill></a:fillStyleLst></a:fmtScheme></a:themeElements></a:theme>"#;
+        RawTree::parse(xml, &XmlLimits::default()).expect("theme parses")
+    }
+
+    /// `a:tcStyle` states its fill as a CHOICE of `a:fill` (literal) or
+    /// `a:fillRef` (style-matrix reference). Reading only the `a:fill`
+    /// branch left every `a:fillRef` part with no fill opinion at all.
+    ///
+    /// The real file: `Test_Examples/pptx/poi_table-with-theme.pptx`
+    /// selects `{69012ECD-51FC-41F1-AA8D-1B2483CD663E}` ("Light Style 2 -
+    /// Accent 1"), whose `a:firstRow` is
+    /// `<a:tcStyle><a:tcBdr/><a:fillRef idx="1"><a:schemeClr
+    /// val="accent1"/></a:fillRef></a:tcStyle>`. PowerPoint paints that
+    /// header row solid accent1; Xenon painted it unfilled white (3.99% of
+    /// the frame differing, dropping to 0.69% once this resolved).
+    #[test]
+    fn resolve_cell_fill_reads_a_style_matrix_fill_ref_not_just_a_literal_fill() {
+        let styles_xml = br#"<a:tblStyleLst xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" def="{A}"><a:tblStyle styleId="{A}" styleName="Light Style 2 - Accent 1"><a:wholeTbl><a:tcStyle><a:tcBdr/><a:fill><a:noFill/></a:fill></a:tcStyle></a:wholeTbl><a:firstRow><a:tcStyle><a:tcBdr/><a:fillRef idx="1"><a:schemeClr val="accent1"/></a:fillRef></a:tcStyle></a:firstRow></a:tblStyle></a:tblStyleLst>"#;
+        let tree = RawTree::parse(styles_xml, &XmlLimits::default()).unwrap();
+        let list = read_table_style_list(&tree).unwrap();
+        let style = list.style_for(Some("{A}")).unwrap();
+        let (clr_map, scheme) = accent1_scheme();
+        let theme = phclr_slot_theme();
+
+        let resolved = resolve_cell_fill(
+            Some(style),
+            None,
+            pos(0, 0, 2, 1, true, false),
+            Some(&theme),
+            &clr_map,
+            &scheme,
+        )
+        .expect("firstRow's a:fillRef must resolve a fill");
+        assert_eq!(
+            (resolved.r, resolved.g, resolved.b),
+            (0x4F, 0x81, 0xBD),
+            "slot 1 is a bare phClr solid, so the reference's own accent1 \
+             comes through unmodified"
+        );
+
+        // The data row falls through to wholeTbl's own explicit a:noFill.
+        assert_eq!(
+            resolve_cell_fill(
+                Some(style),
+                None,
+                pos(1, 0, 2, 1, true, false),
+                Some(&theme),
+                &clr_map,
+                &scheme,
+            ),
+            None
+        );
+    }
+
+    /// The style-matrix slot's own ops compose *after* the reference's
+    /// own, exactly as `resolve_shape_fill_full` already documents for
+    /// `p:style/a:fillRef`: slot 2 of [`phclr_slot_theme`] tints its
+    /// `phClr` 50%, so an `a:fillRef idx="2"` naming accent1 must land on
+    /// tinted accent1, not raw accent1.
+    #[test]
+    fn resolve_cell_fill_composes_the_style_matrix_slots_own_ops_after_the_refs() {
+        let styles_xml = br#"<a:tblStyleLst xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" def="{A}"><a:tblStyle styleId="{A}" styleName="x"><a:wholeTbl><a:tcStyle><a:fillRef idx="2"><a:schemeClr val="accent1"/></a:fillRef></a:tcStyle></a:wholeTbl></a:tblStyle></a:tblStyleLst>"#;
+        let tree = RawTree::parse(styles_xml, &XmlLimits::default()).unwrap();
+        let list = read_table_style_list(&tree).unwrap();
+        let style = list.style_for(Some("{A}")).unwrap();
+        let (clr_map, scheme) = accent1_scheme();
+        let theme = phclr_slot_theme();
+
+        let resolved = resolve_cell_fill(
+            Some(style),
+            None,
+            pos(0, 0, 1, 1, false, false),
+            Some(&theme),
+            &clr_map,
+            &scheme,
+        )
+        .expect("wholeTbl's a:fillRef must resolve");
+        let expected =
+            apply_color_transforms((0x4F, 0x81, 0xBD), &[ColorTransformOp::Tint(50_000)]);
+        assert_eq!(
+            (resolved.r, resolved.g, resolved.b),
+            (expected.r, expected.g, expected.b)
+        );
+    }
+
+    /// Graceful degrade: no theme tree at all means the style-matrix tier
+    /// simply resolves nothing (the literal-`a:solidFill` tiers still
+    /// work), never a fabricated color.
+    #[test]
+    fn resolve_cell_fill_style_matrix_without_a_theme_resolves_nothing() {
+        let styles_xml = br#"<a:tblStyleLst xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" def="{A}"><a:tblStyle styleId="{A}" styleName="x"><a:wholeTbl><a:tcStyle><a:fillRef idx="1"><a:schemeClr val="accent1"/></a:fillRef></a:tcStyle></a:wholeTbl></a:tblStyle></a:tblStyleLst>"#;
+        let tree = RawTree::parse(styles_xml, &XmlLimits::default()).unwrap();
+        let list = read_table_style_list(&tree).unwrap();
+        let style = list.style_for(Some("{A}")).unwrap();
+        let (clr_map, scheme) = accent1_scheme();
+        assert_eq!(
+            resolve_cell_fill(
+                Some(style),
+                None,
+                pos(0, 0, 1, 1, false, false),
+                None,
+                &clr_map,
+                &scheme,
+            ),
+            None
+        );
+    }
+    /// `a:tcStyle/a:tcBdr` is now read: "Medium Style 2 - Accent 1"'s own
+    /// `a:wholeTbl` authors `<a:left><a:ln w="12700" cmpd="sng">
+    /// <a:solidFill><a:schemeClr val="lt1"/></a:solidFill></a:ln></a:left>`,
+    /// i.e. a 1pt WHITE cell border.
+    ///
+    /// Before this resolved, `crate::render::table_cell_paint_additions`
+    /// stroked every cell plain black unconditionally. On
+    /// `Test_Examples/pptx/poi_present1.pptx` (a single-cell table on that
+    /// style over a white slide) PowerPoint's border is invisible and only
+    /// shaves half a pixel off the accent1 fill; Xenon drew a hard black
+    /// rectangle around it.
+    #[test]
+    fn resolve_cell_border_reads_the_real_fixtures_white_1pt_whole_tbl_line() {
+        let style = real_fixture_style();
+        let (clr_map, scheme) = accent1_scheme();
+        let border = resolve_cell_border(Some(&style), None, &clr_map, &scheme)
+            .expect("wholeTbl authors an a:tcBdr");
+        match border {
+            CellBorder::Line { color, width_emu } => {
+                assert_eq!((color.r, color.g, color.b), (0xFF, 0xFF, 0xFF));
+                assert_eq!(width_emu, 12_700, "a:ln@w, 1pt in EMU");
+            }
+            CellBorder::None => panic!("expected a real line, got None"),
+        }
+    }
+
+    /// `a:ln/a:noFill` and `a:lnRef idx="0"` are both the explicit
+    /// "this cell has no border" statement, distinct from a style that
+    /// simply says nothing (which keeps the caller's own default).
+    #[test]
+    fn resolve_cell_border_reads_an_explicit_no_line() {
+        let (clr_map, scheme) = accent1_scheme();
+        for xml in [
+            &br#"<a:tblStyleLst xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" def="{A}"><a:tblStyle styleId="{A}" styleName="x"><a:wholeTbl><a:tcStyle><a:tcBdr><a:left><a:ln><a:noFill/></a:ln></a:left></a:tcBdr></a:tcStyle></a:wholeTbl></a:tblStyle></a:tblStyleLst>"#[..],
+            &br#"<a:tblStyleLst xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" def="{A}"><a:tblStyle styleId="{A}" styleName="x"><a:wholeTbl><a:tcStyle><a:tcBdr><a:left><a:lnRef idx="0"/></a:left></a:tcBdr></a:tcStyle></a:wholeTbl></a:tblStyle></a:tblStyleLst>"#[..],
+        ] {
+            let tree = RawTree::parse(xml, &XmlLimits::default()).unwrap();
+            let list = read_table_style_list(&tree).unwrap();
+            let style = list.style_for(Some("{A}")).unwrap();
+            assert_eq!(
+                resolve_cell_border(Some(style), None, &clr_map, &scheme),
+                Some(CellBorder::None)
+            );
+        }
+    }
+
+    /// A style with no `a:tcBdr` at all, and no style at all, both leave
+    /// the caller's own default border in place (`None`, not
+    /// `CellBorder::None`) — the distinction the unstyled-table case
+    /// depends on.
+    #[test]
+    fn resolve_cell_border_none_when_the_style_says_nothing() {
+        let (clr_map, scheme) = accent1_scheme();
+        assert_eq!(resolve_cell_border(None, None, &clr_map, &scheme), None);
+        let xml = br#"<a:tblStyleLst xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" def="{A}"><a:tblStyle styleId="{A}" styleName="x"><a:wholeTbl><a:tcStyle><a:fill><a:noFill/></a:fill></a:tcStyle></a:wholeTbl></a:tblStyle></a:tblStyleLst>"#;
+        let tree = RawTree::parse(xml, &XmlLimits::default()).unwrap();
+        let list = read_table_style_list(&tree).unwrap();
+        assert_eq!(
+            resolve_cell_border(list.style_for(Some("{A}")), None, &clr_map, &scheme),
+            None
+        );
+    }
+
+    /// A border stated as `a:lnRef` resolves through the theme's own
+    /// `a:fmtScheme/a:lnStyleLst` — colour composed reference-ops-first,
+    /// width taken from the slot's own `a:ln@w`. "Light Style 2 - Accent
+    /// 1" (`poi_table-with-theme.pptx`) states its `a:wholeTbl` outer
+    /// borders exactly this way.
+    #[test]
+    fn resolve_cell_border_reads_a_style_matrix_ln_ref() {
+        let styles_xml = br#"<a:tblStyleLst xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" def="{A}"><a:tblStyle styleId="{A}" styleName="Light Style 2 - Accent 1"><a:wholeTbl><a:tcStyle><a:tcBdr><a:left><a:lnRef idx="1"><a:schemeClr val="accent1"/></a:lnRef></a:left></a:tcBdr></a:tcStyle></a:wholeTbl></a:tblStyle></a:tblStyleLst>"#;
+        let tree = RawTree::parse(styles_xml, &XmlLimits::default()).unwrap();
+        let list = read_table_style_list(&tree).unwrap();
+        let style = list.style_for(Some("{A}")).unwrap();
+        let (clr_map, scheme) = accent1_scheme();
+        let theme_xml = br#"<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:themeElements><a:fmtScheme name="Office"><a:lnStyleLst><a:ln w="6350"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln></a:lnStyleLst></a:fmtScheme></a:themeElements></a:theme>"#;
+        let theme = RawTree::parse(theme_xml, &XmlLimits::default()).unwrap();
+
+        match resolve_cell_border(Some(style), Some(&theme), &clr_map, &scheme)
+            .expect("lnRef must resolve")
+        {
+            CellBorder::Line { color, width_emu } => {
+                assert_eq!((color.r, color.g, color.b), (0x4F, 0x81, 0xBD));
+                assert_eq!(width_emu, 6_350, "the lnStyleLst slot's own a:ln@w");
+            }
+            CellBorder::None => panic!("expected a real line"),
+        }
     }
 }

@@ -8860,7 +8860,7 @@ fn master_background_shapes_are_suppressed_when_show_master_sp_is_explicitly_zer
     assert_eq!(with_fills.fills[0].0, slide_shape_id);
 
     let png = render_slide_png_with_theme(&bytes, slide_name, SCALE_FX_ONE).expect("renders");
-    let (w, h, pixels) = decode_png(&png);
+    let (w, _h, pixels) = decode_png(&png);
     let px = |x: u32, y: u32| -> [u8; 4] {
         let i = ((y * w + x) * 4) as usize;
         [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]

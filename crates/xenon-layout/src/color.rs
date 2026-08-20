@@ -532,16 +532,6 @@ pub fn apply_color_transforms(base: (u8, u8, u8), ops: &[ColorTransformOp]) -> R
                 let h2 = round_emu(i128::from(h) * i128::from(v), 100_000).rem_euclid(DEG360_MILLI);
                 (r, g, b) = hsl_to_rgb(h2, s, l);
             }
-            ColorTransformOp::Gamma => {
-                r = clamp_fx(delinearize_fx(r));
-                g = clamp_fx(delinearize_fx(g));
-                b = clamp_fx(delinearize_fx(b));
-            }
-            ColorTransformOp::InvGamma => {
-                r = clamp_fx(linearize_fx(r));
-                g = clamp_fx(linearize_fx(g));
-                b = clamp_fx(linearize_fx(b));
-            }
         }
     }
 

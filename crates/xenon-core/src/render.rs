@@ -24,6 +24,7 @@ use xenon_raster::backend::{
     BgFillRect, BgTileInfo, Duotone, FillToRect as RasterFillToRect, GlyphRunPaint,
     GlyphTextureFill, GradientPathKind as RasterGradientPathKind, GradientStop, ImageCrop,
     LineEndArrows, LinearGradient, PathGradient, Rgba8, ShadowPaint, SoftEdgePaint, StrokeStyle,
+    TileRect as RasterTileRect,
 };
 use xenon_raster::render::{
     render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows,
@@ -55,11 +56,13 @@ use crate::shape_kind::{
     slide_chart_frames, slide_ole_object_ids, slide_path_kinds, slide_tables, slide_unpaintable_ids,
 };
 use crate::table::RawTable;
-use crate::table_style::{read_table_style_list_for_presentation, resolve_cell_fill, CellPosition};
+use crate::table_style::{
+    read_table_style_list_for_presentation, resolve_cell_border, resolve_cell_fill,
+    resolve_run_color, CellBorder, CellPosition,
+};
 use crate::text::{
     default_line_pitch_emu, line_spacing_to_emu, resolve_slide_paragraph_aligns_with_chain,
-    resolve_slide_paragraph_bullets_with_chain, resolve_slide_paragraph_spacing,
-    resolve_slide_paragraph_spacing_with_chain, resolve_slide_run_styles,
+    resolve_slide_paragraph_bullets_with_chain, resolve_slide_paragraph_spacing_with_chain, resolve_slide_run_styles,
     resolve_slide_run_styles_with_chain, resolve_slide_text_insets_with_chain,
     resolve_slide_text_insets_with_chain_and_master_tx_styles,
     resolve_slide_text_runs_with_chain, shape_line_top_offset_emu, spacing_to_emu,
@@ -77,7 +80,7 @@ use crate::theme::{
     resolve_slide_strokes_with_chain, show_master_sp, ClrMap, ColorScheme, FillColorRef,
     FillToRect as ThemeFillToRect, FontScheme, GradientPathKind as ThemeGradientPathKind,
     ResolvedGradient, ResolvedOuterShadow, ResolvedPathGradient, ResolvedScene3dHints,
-    ResolvedSoftEdge,
+    ResolvedSoftEdge, TileRect as ThemeTileRect,
 };
 
 /// How many evenly spaced samples [`densify_gradient_stops`] generates
@@ -408,6 +411,21 @@ pub fn render_slide_png_with_chain(
 /// module's scope notes for what is and is not resolved) and its
 /// `prstGeom`-derived [`PathKind`] (`crate::shape_kind` — `rect`/`ellipse`
 /// only, App K B.9's tiny opening corner).
+/// One table-cell run's own fully resolved text style -- the narrow
+/// slice of run formatting this module's synthetic table-cell paint path
+/// actually consumes. Not a general text-run style: no size (that stays
+/// on [`crate::table::RawTableRun::sz_centipt`]), no typeface, no
+/// underline/strike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableRunStyle {
+    /// Resolved text colour.
+    pub color: ResolvedColor,
+    /// Effective bold flag.
+    pub bold: bool,
+    /// Effective italic flag.
+    pub italic: bool,
+}
+
 pub struct SlideSceneWithFills {
     /// The resolved geometry (placeholder-chain-aware).
     pub scene: ResolvedScene,
@@ -817,6 +835,26 @@ pub struct SlideSceneWithFills {
     /// unresolvable `schemeClr`, …) — the same "absent = no paint"
     /// posture [`Self::fills`] already has for ordinary shapes.
     pub table_cell_fills: Vec<(ObjectId, ResolvedColor)>,
+    /// `(synthetic cell id, resolved [`CellBorder`])` for every table
+    /// cell whose own table style states an `a:wholeTbl/a:tcBdr` opinion
+    /// -- [`Self::table_cell_fills`]'s border sibling, resolved in the
+    /// same pass and keyed by the identical synthetic ids. A cell absent
+    /// here has no style-derived border opinion at all (no table style,
+    /// or a style whose `a:wholeTbl` authors no `a:tcBdr`), which
+    /// `table_cell_paint_additions` reads as "keep the plain black
+    /// hairline this engine drew before borders resolved at all" -- the
+    /// right answer for an unstyled table, whose grid real PowerPoint
+    /// also draws as thin black lines.
+    pub table_cell_borders: Vec<(ObjectId, CellBorder)>,
+    /// `(synthetic cell id, paragraph index, run index, resolved
+    /// [`TableRunStyle`])` for every table-cell run that authors its own
+    /// `a:rPr` colour/`@b`/`@i` -- [`Self::table_cell_fills`]'s text
+    /// sibling, resolved in the same pass. Directly-authored run
+    /// properties only: the table style's own `a:tcTxStyle` tier is
+    /// deliberately not applied (see `crate::table_style`'s module doc
+    /// comment). A run absent here keeps this engine's flat
+    /// "black, non-bold, non-italic" cell-text default.
+    pub table_cell_run_styles: Vec<(ObjectId, usize, usize, TableRunStyle)>,
     /// `(connector id, resolved [`LineEndArrows`])` for every `p:cxnSp`
     /// whose own `a:ln/a:headEnd`/`a:tailEnd` authors at least one
     /// paintable arrowhead ([`crate::theme::resolve_slide_stroke_arrow_
@@ -1503,8 +1541,14 @@ pub fn resolve_slide_scene_with_theme(
     // same values `fills`/`strokes`/`background` above already resolved
     // through -- no new part lookup except `ppt/tableStyles.xml` itself
     // (one lookup, reused for every table on the slide).
-    let table_cell_fills =
-        resolve_table_cell_fills(&tables, &package, &xml_limits, &clr_map, &scheme);
+    // `theme_raw` joins the argument list for `a:tcStyle/a:fillRef`'s own
+    // style-matrix tier (`crate::table_style::CellFillChoice::StyleMatrix`)
+    // -- the same already-parsed tree every other theme-backed resolver
+    // above shares, and `Option` for the same graceful-degrade reason: a
+    // deck with no resolvable theme still resolves every literal
+    // `a:solidFill` table-style layer.
+    let (table_cell_fills, table_cell_borders, table_cell_run_styles) =
+        resolve_table_cell_fills(&tables, &package, &xml_limits, theme_raw, &clr_map, &scheme);
 
     Ok(SlideSceneWithFills {
         scene,
@@ -1535,6 +1579,8 @@ pub fn resolve_slide_scene_with_theme(
         scene3d_hints,
         tables,
         table_cell_fills,
+        table_cell_borders,
+        table_cell_run_styles,
         line_ends,
         diagrams,
         charts,
@@ -1665,12 +1711,24 @@ fn densify_resolved_path_gradients(
                 ThemeGradientPathKind::Shape => RasterGradientPathKind::Shape,
             };
             let ThemeFillToRect { l, t, r, b } = grad.fill_to_rect;
+            let ThemeTileRect {
+                l: tl,
+                t: tt,
+                r: tr,
+                b: tb,
+            } = grad.tile_rect;
             (
                 id,
                 PathGradient {
                     stops,
                     path_kind,
                     fill_to_rect: RasterFillToRect { l, t, r, b },
+                    tile_rect: RasterTileRect {
+                        l: tl,
+                        t: tt,
+                        r: tr,
+                        b: tb,
+                    },
                 },
             )
         })
@@ -2141,9 +2199,12 @@ fn resolve_slide_render_inputs(
         fills,
         kinds,
         strokes,
-        widths,
+        // `mut`: a style-derived table cell border contributes its own
+        // `a:tcBdr` line width (`fidelity-drive/shard5`).
+        mut widths,
         // `mut`: the table grid lines appended below contribute their own
-        // `StrokeStyle` entries (subpixel positioning).
+        // `StrokeStyle` entries (subpixel positioning), as do the
+        // per-cell border strokes that replace them on a styled table.
         mut styles,
         background,
         // Bound immutably here and rebound `mut` further down: the
@@ -2172,6 +2233,8 @@ fn resolve_slide_render_inputs(
         scene3d_hints,
         tables,
         table_cell_fills,
+        table_cell_borders,
+        table_cell_run_styles,
         line_ends,
         diagrams,
         charts,
@@ -2338,14 +2401,18 @@ fn resolve_slide_render_inputs(
     // each table's own paint position rather than appended, so a shape
     // authored after the table in `p:spTree` order still paints on top of
     // it (`splice_frame_children`'s own doc comment has the fixture).
-    let (cell_shapes, cell_strokes, cell_styles, cell_glyph_runs) =
-        table_cell_paint_additions(&tables, &scene);
+    let (cell_shapes, cell_strokes, cell_styles, cell_widths, cell_glyph_runs) =
+        table_cell_paint_additions(&tables, &scene, &table_cell_borders, &table_cell_run_styles);
     splice_frame_children(&mut scene.shapes, cell_shapes);
     strokes.extend(cell_strokes);
-    // The table grid lines' own `StrokeStyle` (subpixel positioning --
-    // see `table_cell_paint_additions`' own doc comment); no other
-    // synthetic addition contributes a style entry.
+    // The table grid lines' (or, on a styled table, the per-cell borders')
+    // own `StrokeStyle` (subpixel positioning -- see
+    // `table_cell_paint_additions`' own doc comment); no other synthetic
+    // addition contributes a style entry.
     styles.extend(cell_styles);
+    // A style-derived `a:tcBdr` line width; an unstyled table contributes
+    // nothing here and keeps the raster backend's own default hairline.
+    widths.extend(cell_widths);
     glyph_runs.extend(cell_glyph_runs);
     // SmartArt dsp fallbacks: the same synthetic-shape append mechanism
     // as table cells, one shape per `dsp:sp` (plus its own fill/stroke/
@@ -2427,15 +2494,23 @@ fn resolve_table_cell_fills(
     tables: &[(ObjectId, RawTable)],
     package: &Package,
     xml_limits: &XmlLimits,
+    theme_tree: Option<&RawTree>,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
-) -> Vec<(ObjectId, ResolvedColor)> {
+) -> (
+    Vec<(ObjectId, ResolvedColor)>,
+    Vec<(ObjectId, CellBorder)>,
+    Vec<(ObjectId, usize, usize, TableRunStyle)>,
+) {
     if tables.is_empty() {
-        return Vec::new(); // skip the ppt/tableStyles.xml lookup entirely -- nothing to resolve
+        // Skip the ppt/tableStyles.xml lookup entirely -- nothing to resolve.
+        return (Vec::new(), Vec::new(), Vec::new());
     }
     let style_list = read_table_style_list_for_presentation(package, xml_limits);
 
     let mut fills = Vec::new();
+    let mut borders = Vec::new();
+    let mut run_styles = Vec::new();
     for (frame_id, table) in tables {
         let style = style_list
             .as_ref()
@@ -2457,16 +2532,67 @@ fn resolve_table_cell_fills(
                     band_row_flag: table.tbl_pr.band_row,
                     band_col_flag: table.tbl_pr.band_col,
                 };
-                if let Some(color) =
-                    resolve_cell_fill(style, cell.direct_fill.as_ref(), pos, clr_map, scheme)
-                {
-                    let cell_id = frame_id.child_key(&format!(":tr{row_idx}:tc{col_idx}"));
-                    fills.push((cell_id, color));
+                let cell_id = frame_id.child_key(&format!(":tr{row_idx}:tc{col_idx}"));
+                if let Some(color) = resolve_cell_fill(
+                    style,
+                    cell.direct_fill.as_ref(),
+                    pos,
+                    theme_tree,
+                    clr_map,
+                    scheme,
+                ) {
+                    fills.push((cell_id.clone(), color));
+                }
+                // A cell's border comes from the style's own `a:wholeTbl/
+                // a:tcBdr` alone (see `resolve_cell_border`'s doc comment
+                // for why the more specific parts are deliberately not
+                // layered in for a uniform per-cell stroke). `None` here
+                // -- no style at all, or a style with no `a:tcBdr` --
+                // leaves the cell out of this table entirely, which
+                // `table_cell_paint_additions` reads as "keep the legacy
+                // plain black hairline".
+                if let Some(border) = resolve_cell_border(style, theme_tree, clr_map, scheme) {
+                    borders.push((cell_id.clone(), border));
+                }
+                // Text: each run's own directly-authored `a:rPr` colour/
+                // `@b`/`@i` only. The table style's own `a:tcTxStyle`
+                // tier is deliberately not consulted -- see
+                // `crate::table_style`'s module doc comment for the
+                // PowerPoint render that rules it out. A run that
+                // authors nothing is simply not recorded, so the
+                // caller's own black/non-bold default stands.
+                for (para_idx, paragraph) in cell.paragraphs.iter().enumerate() {
+                    for (run_idx, run) in paragraph.iter().enumerate() {
+                        let color = run
+                            .color
+                            .as_ref()
+                            .and_then(|f| resolve_run_color(f, clr_map, scheme));
+                        let bold = run.bold;
+                        let italic = run.italic;
+                        if color.is_none() && bold.is_none() && italic.is_none() {
+                            continue;
+                        }
+                        run_styles.push((
+                            cell_id.clone(),
+                            para_idx,
+                            run_idx,
+                            TableRunStyle {
+                                color: color.unwrap_or(ResolvedColor {
+                                    r: 0,
+                                    g: 0,
+                                    b: 0,
+                                    a: 255,
+                                }),
+                                bold: bold.unwrap_or(false),
+                                italic: italic.unwrap_or(false),
+                            },
+                        ));
+                    }
                 }
             }
         }
     }
-    fills
+    (fills, borders, run_styles)
 }
 
 /// Turn every real, parseable table on this slide ([`SlideSceneWithFills::
@@ -2542,11 +2668,42 @@ fn resolve_table_cell_fills(
 /// field's own doc comment for the pixel evidence). The cells themselves
 /// stay absent from `styles`, and keep their default (snapped) posture,
 /// since they no longer stroke anything at all.
+/// **Border**: driven by `borders` (the resolved
+/// [`SlideSceneWithFills::table_cell_borders`] table, keyed by the same
+/// synthetic cell ids this function derives):
 ///
-/// **Text** (task scope item 3): plain black, top-left, one line per
-/// paragraph (never wrapped — no cell is measured against its own column
-/// width), shaped against [`CARLITO_REGULAR`] via the same [`reshape_glyphs`]
-/// helper [`text_run_to_glyph_run`] itself uses. `sz_centipt` is the
+/// * [`CellBorder::Line`] — that color, plus a `widths` entry carrying
+///   the authored `a:ln@w`. A zero/absent width contributes no `widths`
+///   entry, so `xenon_raster::render::paint_scene`'s own default
+///   hairline (`EMU_PER_PX_AT_SCALE_1`, "1px at scale 1.0") applies.
+/// * [`CellBorder::None`] — no stroke entry at all, so nothing is drawn.
+/// * absent from `borders` — the pre-existing plain black hairline. That
+///   is the *unstyled* table case (no `a:tableStyleId`, or a style with
+///   no `a:tcBdr`), and real PowerPoint does draw an unstyled table's
+///   grid as thin black lines, so this fallback is the correct answer
+///   rather than merely the old one.
+///
+/// Still one uniform stroke around each cell's whole box: per-side
+/// borders (`a:tcBdr`'s six sides differing, `a:firstRow`'s thicker
+/// bottom rule, `insideH`/`insideV` set to `a:noFill`) need a per-side
+/// paint path and stay a disclosed follow-up — see
+/// [`crate::table_style::resolve_cell_border`]. No `styles` entry is
+/// contributed either way, so the default `StrokeStyle` applies.
+///
+/// **Text**: colour/bold/italic come from `run_styles` (the resolved
+/// [`SlideSceneWithFills::table_cell_run_styles`] table, keyed by the
+/// same synthetic cell id plus the paragraph/run indices this function
+/// walks) — each run's own directly-authored `a:rPr`. A run absent from
+/// that table keeps the pre-existing flat black, non-bold, non-italic
+/// default; the table style's own `a:tcTxStyle` tier is deliberately not
+/// applied (see `crate::table_style`'s module doc comment).
+/// `bold`/`italic` reach the raster backend as its own faux-bold/faux-
+/// italic flags rather than a selected weight, since this path always
+/// shapes against [`CARLITO_REGULAR`]; no per-part `a:fontRef` typeface
+/// is honoured. Still top-left anchored, one line per paragraph (never
+/// wrapped — no cell is measured against its own column width), shaped
+/// via the same [`reshape_glyphs`] helper [`text_run_to_glyph_run`]
+/// itself uses. `sz_centipt` is the
 /// run's own directly-authored `a:rPr@sz` when present, else
 /// [`DEFAULT_SZ_CENTIPT`] — no chain resolution (`p:lstStyle`/theme/
 /// placeholder), matching [`crate::table::RawTableRun::sz_centipt`]'s own
@@ -2574,15 +2731,19 @@ fn resolve_table_cell_fills(
 fn table_cell_paint_additions(
     tables: &[(ObjectId, RawTable)],
     scene: &ResolvedScene,
+    borders: &[(ObjectId, CellBorder)],
+    run_styles: &[(ObjectId, usize, usize, TableRunStyle)],
 ) -> (
     Vec<(ObjectId, Vec<ResolvedShape>)>,
     Vec<(ObjectId, Rgba8)>,
     Vec<(ObjectId, StrokeStyle)>,
+    Vec<(ObjectId, i64)>,
     Vec<(ObjectId, GlyphRunPaint)>,
 ) {
     let mut shapes = Vec::new();
     let mut strokes = Vec::new();
     let mut styles = Vec::new();
+    let mut widths = Vec::new();
     let mut glyph_runs = Vec::new();
     // Every grid line this function emits paints at its true fractional
     // device position rather than snapped to the pixel grid (see this
@@ -2603,6 +2764,11 @@ fn table_cell_paint_additions(
         // the table's own paint position -- see that function's own doc
         // comment for the real fixture a flat append broke.
         let mut frame_shapes = Vec::new();
+        // Set by the per-cell border pass below the moment ANY cell of
+        // this table resolves a style-derived border opinion -- see that
+        // pass's own integration note for why the shared grid and the
+        // per-cell strokes are mutually exclusive per table.
+        let mut styled_borders = false;
 
         let mut col_x = Vec::with_capacity(table.col_widths_emu.len() + 1);
         col_x.push(origin_x);
@@ -2636,10 +2802,49 @@ fn table_cell_paint_additions(
                     flip_h: false,
                     flip_v: false,
                 });
-                // No `strokes` entry: the cell box carries this cell's
-                // fill and text only. Its border is part of the shared
-                // grid emitted once, below (see this function's own doc
-                // comment for why a per-cell outline is wrong).
+                // Border, INTEGRATION NOTE -- two branches landed two
+                // different border models on top of the same code, and
+                // this composes them by regime rather than stacking them:
+                //
+                //   * `fidelity-drive/shard5` resolves a real per-cell
+                //     border opinion from the table style
+                //     (`a:tcStyle/a:tcBdr`, `CellBorder`), which is the
+                //     only way a table that asks for NO border, or for a
+                //     colored/thicker one, can render correctly;
+                //   * the integration base (`664052e`) replaced the older
+                //     unconditional per-cell black stroke with one shared
+                //     grid line per boundary, at its true fractional
+                //     device position (`grid_line_style`), so a shared
+                //     edge is never stroked twice.
+                //
+                // Applying both to the same table would paint every
+                // border twice. So: a cell WITH a style-derived opinion
+                // takes shard5's per-cell stroke and suppresses this
+                // table's shared grid (`styled_borders`); a table where
+                // no cell has one keeps the base's shared subpixel grid,
+                // emitted below, byte-identical to before this merge.
+                // Per-cell strokes carry `grid_line_style` too, so the
+                // subpixel positioning the base measured applies in both
+                // regimes.
+                match borders
+                    .iter()
+                    .find(|(id, _)| *id == cell_id)
+                    .map(|(_, b)| *b)
+                {
+                    // An explicit "no border" from the table style.
+                    Some(CellBorder::None) => styled_borders = true,
+                    Some(CellBorder::Line { color, width_emu }) => {
+                        styled_borders = true;
+                        strokes.push((cell_id.clone(), resolved_color_to_rgba8(color)));
+                        styles.push((cell_id.clone(), grid_line_style));
+                        if width_emu > 0 {
+                            widths.push((cell_id.clone(), width_emu));
+                        }
+                    }
+                    // No style-derived opinion: leave this cell unstroked
+                    // and let the shared grid below carry the default.
+                    None => {}
+                }
 
                 // This cell's own `a:tcPr` insets/anchor, falling back to
                 // ECMA's own `CT_TableCellProperties` defaults -- which
@@ -2661,7 +2866,15 @@ fn table_cell_paint_additions(
                 let mut cell_runs: Vec<GlyphRunPaint> = Vec::new();
                 for (para_idx, paragraph) in cell.paragraphs.iter().enumerate() {
                     let line_index = u32::try_from(para_idx).unwrap_or(u32::MAX);
-                    for run in paragraph {
+                    for (run_idx, run) in paragraph.iter().enumerate() {
+                        // The resolved `a:tcTxStyle` + direct-`a:rPr` text
+                        // style for exactly this run, if anything resolved
+                        // one; otherwise this engine's flat black,
+                        // non-bold, non-italic cell-text default.
+                        let style = run_styles
+                            .iter()
+                            .find(|(id, p, r, _)| *id == cell_id && *p == para_idx && *r == run_idx)
+                            .map(|(_, _, _, st)| *st);
                         let sz_centipt = run.sz_centipt.unwrap_or(DEFAULT_SZ_CENTIPT);
                         let glyphs = reshape_glyphs(&run.text, sz_centipt, CARLITO_REGULAR)
                             .unwrap_or_default();
@@ -2670,26 +2883,31 @@ fn table_cell_paint_additions(
                         cell_runs.push(GlyphRunPaint {
                             line_index,
                             sz_centipt,
-                            color: Rgba8::BLACK,
-                            bold: false,
-                            italic: false,
+                            // `fidelity-drive/shard5`: this run's own
+                            // resolved `a:tcTxStyle`/`a:rPr` colour and
+                            // weight, falling back to the flat black,
+                            // non-bold default only when nothing resolved.
+                            color: style
+                                .map_or(Rgba8::BLACK, |st| resolved_color_to_rgba8(st.color)),
+                            bold: style.is_some_and(|st| st.bold),
+                            italic: style.is_some_and(|st| st.italic),
                             font_bytes: None,
                             underline: xenon_raster::backend::TextDecoration::None,
                             strike: xenon_raster::backend::TextDecoration::None,
                             baseline_shift_pct1000: 0,
+                            // `fidelity-drive/shard2`: the cell's own
+                            // authored `a:tcPr@marL`, not the fixed
+                            // `a:bodyPr` default.
                             line_start_offset_emu: insets.l,
                             line_top_offset_emu,
                             glyphs,
                             // Synthetic table-cell text -- no `a:rPr` of
-                            // its own to author a shadow or a WordArt
-                            // texture with, the same "no rich run
-                            // formatting" posture this whole construction
-                            // already takes for bold/italic/underline/
-                            // strike.
+                            // its own to author a shadow, a WordArt
+                            // texture or a highlight with; the cell run
+                            // style above is the only rich formatting
+                            // this path resolves.
                             shadow: None,
                             texture_fill: None,
-                            // Nor an `a:rPr/a:highlight` -- same scope
-                            // note as `shadow`/`texture_fill` above.
                             highlight: None,
                         });
                     }
@@ -2699,20 +2917,28 @@ fn table_cell_paint_additions(
             }
         }
 
-        // The grid itself: one shape per boundary line, each emitted
-        // exactly once (no shared edge is painted twice) and appended
-        // after every cell of this table so the lines sit on top of the
-        // cell fills. A vertical line is a zero-*width* box spanning the
+        // The grid itself -- ONLY for a table no cell of which resolved
+        // a style-derived border opinion (see the per-cell border pass's
+        // own integration note above): one shape per boundary line, each
+        // emitted exactly once (no shared edge is painted twice) and
+        // appended after every cell of this table so the lines sit on top
+        // of the cell fills. A vertical line is a zero-*width* box spanning the
         // table's full height and a horizontal one a zero-*height* box
         // spanning its full width -- the collapsed-box shape
         // `xenon_layout::scene::ResolvedShape::device_corners` already
         // produces for a `cy="0"`/`cx="0"` `p:cxnSp` connector, so
         // `xenon_raster`'s existing quad stroke paints them with no new
         // primitive.
+        if styled_borders {
+            shapes.push((*frame_id, frame_shapes));
+            continue; // this table's borders are already painted per cell
+        }
         let (Some(&left), Some(&right)) = (col_x.first(), col_x.last()) else {
+            shapes.push((*frame_id, frame_shapes));
             continue; // a `tblGrid` with no parseable column: nothing to draw
         };
         let (Some(&top), Some(&bottom)) = (row_y.first(), row_y.last()) else {
+            shapes.push((*frame_id, frame_shapes));
             continue; // no rows: same
         };
         for (i, &x) in col_x.iter().enumerate() {
@@ -2746,7 +2972,7 @@ fn table_cell_paint_additions(
         shapes.push((*frame_id, frame_shapes));
     }
 
-    (shapes, strokes, styles, glyph_runs)
+    (shapes, strokes, styles, widths, glyph_runs)
 }
 
 /// Re-anchor one table cell's own already-built line stack for

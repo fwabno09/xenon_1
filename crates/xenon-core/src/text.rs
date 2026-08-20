@@ -120,7 +120,7 @@ use xenon_layout::shape::{shapeable_text, RustybuzzShaper, ShapedGlyphEmu, Shape
 use xenon_model::object_id::ObjectId;
 use xenon_model::tree::{
     AlignKind, AnchorKind, Autofit, AutofitKind, BodyPr, BulletKind, ColorSpec, ColorValue,
-    Paragraph, PctOrPts, PhRef, RunKind, Shape, ShapeNode, ShapeTree, StrikeKind, UnderlineKind,
+    Paragraph, PctOrPts, PhRef, Shape, ShapeNode, ShapeTree, StrikeKind, UnderlineKind,
 };
 use xenon_raster::backend::{GlyphTextureFill, TextDecoration};
 use xenon_raster::glyph::font_summary;

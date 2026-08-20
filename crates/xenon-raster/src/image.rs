@@ -105,6 +105,78 @@ pub fn decode_png(png_bytes: &[u8]) -> Option<ImagePaint> {
     })
 }
 
+/// EMU per meter, exactly: an EMU is defined as 1/360000 cm, so one
+/// metre is 100 cm = 36_000_000 EMU with no rounding anywhere. Used to
+/// turn a PNG `pHYs` chunk's pixels-per-*metre* into an EMU footprint
+/// per source pixel.
+const EMU_PER_METER: i128 = 36_000_000;
+
+/// The EMU footprint of **one source pixel** of `bytes`, read from the
+/// image's own embedded physical-density metadata, or `None` when the
+/// image declares none.
+///
+/// This is what makes `a:tile` at `sx="100000"` the size PowerPoint
+/// actually draws it. ECMA-376 defines a tiled blip fill's own 100% tile
+/// as the picture's *natural* size, and a picture's natural size is its
+/// pixel count divided by its own DPI — not its pixel count read as
+/// device pixels. Ignoring the density (this crate's behaviour before
+/// this function existed) silently assumes every image is 96 DPI, which
+/// is right for the common case and visibly wrong otherwise:
+/// `Test_Examples/pptx/poi_pptx2svg.pptx` backs its slide background
+/// with a 128x128 px paper texture stamped `pHYs` 2953 px/m
+/// (= 75.006 DPI), so PowerPoint repeats it every `128 * 96/75 = 163.84`
+/// device px while Xenon repeated it every 128 px — a wrong-period tile
+/// grid over the whole canvas (measured: template-matching the tile
+/// against PowerPoint's own render peaks at period 164, against Xenon's
+/// at 128).
+///
+/// **PNG only, deliberately.** The `png` crate surfaces `pHYs` as part
+/// of the header info it already parses, so this costs one extra header
+/// read and no new parsing surface on untrusted bytes. JPEG's own JFIF
+/// APP0 density fields are *not* read: the pinned `zune-jpeg` decoder
+/// does not surface them, and hand-walking JPEG segment headers to
+/// recover them would add exactly the kind of bespoke parsing of
+/// untrusted bytes MEDIA-REQ-4's sandboxing posture exists to avoid. A
+/// JPEG tile therefore still falls back to the 96-DPI assumption, which
+/// is what callers get from `None`.
+///
+/// `unit == Unspecified` is a genuine "aspect ratio only, no physical
+/// size" declaration in the PNG spec, and is reported as `None` rather
+/// than guessed at. Non-positive or absurd densities (a density so low
+/// that one pixel would exceed a 100 m footprint) are also rejected
+/// rather than propagated into a tile-size computation.
+#[must_use]
+pub fn png_native_pixel_emu(bytes: &[u8]) -> Option<(i64, i64)> {
+    // `read_info`, not `read_header_info`: the latter stops as soon as
+    // the IHDR is complete, and `pHYs` is an *ancillary* chunk that the
+    // PNG spec only requires to precede the first `IDAT` -- it is
+    // routinely written after IHDR, so a header-only read reports
+    // `pixel_dims == None` even for a file that plainly declares one
+    // (`poi_pptx2svg.pptx`'s own background texture is exactly such a
+    // file). `read_info` consumes every chunk up to the first IDAT,
+    // which is precisely the window `pHYs` is guaranteed to live in.
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_limits(png::Limits {
+        bytes: MAX_DECODE_BYTES,
+    });
+    let reader = decoder.read_info().ok()?;
+    let dims = reader.info().pixel_dims?;
+    if dims.unit != png::Unit::Meter {
+        return None; // aspect-ratio-only: no physical size declared
+    }
+    let per_px = |ppu: u32| -> Option<i64> {
+        if ppu == 0 {
+            return None;
+        }
+        let emu = EMU_PER_METER / i128::from(ppu);
+        let emu = i64::try_from(emu).ok()?;
+        // 100 m for a single pixel is already far past any sane image;
+        // reject rather than feed a nonsense tile size downstream.
+        (emu > 0 && emu <= 3_600_000_000).then_some(emu)
+    };
+    Some((per_px(dims.xppu)?, per_px(dims.yppu)?))
+}
+
 /// Decode `jpeg_bytes` into premultiplied RGBA8, the direct JPEG sibling
 /// of [`decode_png`] — same module, same [`MAX_DECODED_PIXELS`] budget
 /// (shared, not duplicated per format), same [`ImagePaint`] output type,

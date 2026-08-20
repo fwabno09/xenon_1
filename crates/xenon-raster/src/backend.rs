@@ -877,6 +877,22 @@ pub struct FillToRect {
     pub b: i64,
 }
 
+/// `a:gradFill/a:tileRect`, backend-agnostic mirror of
+/// `xenon_core::theme::TileRect`: edge insets (`ST_Percentage`, Pct1000)
+/// from the shape's own bounding box on each side, every field
+/// defaulting to `0` (i.e. the shape box itself). Negative insets --
+/// PowerPoint's own corner-anchored-radial idiom emits
+/// `r="-100000" b="-100000"` -- expand the rectangle outward and are
+/// carried through as authored; see [`radial_gradient_shader`] for how
+/// the outer ring is derived from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TileRect {
+    pub l: i64,
+    pub t: i64,
+    pub r: i64,
+    pub b: i64,
+}
+
 /// A shape's resolved `a:gradFill`/`a:path` gradient fill --
 /// [`LinearGradient`]'s `a:path` sibling (App K's `EG_ShadeProperties`
 /// choice's other branch). Backend-agnostic, same posture as
@@ -891,6 +907,8 @@ pub struct PathGradient {
     pub path_kind: GradientPathKind,
     /// `a:path/a:fillToRect`, or every edge `0` when absent.
     pub fill_to_rect: FillToRect,
+    /// `a:gradFill/a:tileRect`, or every edge `0` when absent.
+    pub tile_rect: TileRect,
 }
 
 /// RN-REQ-18's backend trait (see module docs for the adaptation note).
@@ -2360,35 +2378,48 @@ fn linear_gradient_shader(quad: &QuadPath, gradient: &LinearGradient) -> Option<
 /// [`GradientPathKind::Circle`] (`Rect`/`Shape`: no real geometry yet,
 /// see [`PathGradient`]'s own doc comment).
 ///
-/// **Geometry, v1 approximation, disclosed**: `a:fillToRect`'s own
-/// `l`/`t`/`r`/`b` edge insets (percent of `quad`'s own device-space
-/// **axis-aligned bounding box** -- the same AABB-not-true-rotated-quad
+/// **Geometry**: ECMA's `path="circle"` gradient grows a family of
+/// concentric rings that interpolate between two `CT_RelativeRect`s, both
+/// expressed as edge insets against `quad`'s own device-space
+/// **axis-aligned bounding box** (the same AABB-not-true-rotated-quad
 /// scope [`linear_gradient_shader`] already uses for `a:lin`, not a new
-/// narrowing this function introduces) locate a center point: the
-/// midpoint of the inset sub-rectangle's own left/right and top/bottom
-/// edges. The gradient's first stop (`pos=0`) sits at that center; the
-/// radius in each axis is the farthest distance from the center to the
-/// AABB's own edge on that axis, so the ellipse fully covers the shape
-/// by the last stop (`pos=100_000`) — `SpreadMode::Pad` repeats that
-/// last stop's own color past it, matching real PowerPoint's own
-/// "solid past the outermost ring" look for an off-center focus. This
-/// is a genuine, disclosed **approximation** of ECMA's own true
-/// concentric-rings `path="circle"` geometry (which grows self-similar
-/// rings matching the *shape's* own outline, not a plain ellipse) — not
-/// a pixel-exact reproduction, the same "narrower, honestly labeled v1
-/// slice" posture `xenon-core::theme::shape_path_grad_fill`'s own doc
-/// comment states for why `rect`/`shape` stay unresolved rather than
-/// guessed at further.
+/// narrowing this function introduces):
 ///
-/// Implementation technique: a unit circle (center `(0, 0)`, radius `1`)
-/// defined in the shader's own local space, stretched into the target
-/// (generally non-circular) ellipse via `tiny_skia::RadialGradient::new`'s
-/// own `transform` parameter — the identical "define a unit shape, place
-/// it with an explicit affine transform" technique `quad_ellipse_transform`
-/// already uses elsewhere in this crate for true-rotated-ellipse geometry,
-/// applied here to the gradient *shader* itself (a plain scale + translate
-/// only, since this v1 slice's own AABB-anchored, non-rotation-aware scope
-/// never needs a shear/rotation term).
+/// * the **inner** rect is `a:path/a:fillToRect` — where the first stop
+///   (`pos=0`) collapses to;
+/// * the **outer** rect is `a:gradFill/a:tileRect` — where the last stop
+///   (`pos=100_000`) expands to, defaulting to the shape box itself.
+///
+/// The ring at parameter `t` is the ellipse **circumscribing**
+/// `lerp(fillToRect, tileRect, t)` — i.e. it passes through that
+/// interpolated rectangle's own corners, not through its edge midpoints.
+/// Both facts (interpolate-toward-`tileRect`, circumscribe-not-inscribe)
+/// were measured against real PowerPoint renders rather than inferred:
+/// see this module's own `radial_gradient_*` unit tests and
+/// `xenon-core`'s `poi_minimal-gradient-fill-issue.pptx` end-to-end
+/// regression test, which pin the three independent reference points
+/// (corner focus with the `r="-100000" b="-100000"` tileRect PowerPoint
+/// itself emits, the same corner focus with no tileRect, and a centered
+/// focus with no tileRect).
+///
+/// Because both the center and the radius vary linearly in `t`, this is
+/// exactly a two-point conical gradient, which
+/// `tiny_skia::RadialGradient::new`'s own `(start, start_radius, end,
+/// end_radius)` signature expresses directly — no per-ring
+/// approximation. `SpreadMode::Pad` repeats the last stop's own color
+/// past the outer ring, matching real PowerPoint's "solid past the
+/// outermost ring" look.
+///
+/// Anisotropy is handled by working in a **local unit-square space**
+/// (the AABB mapped to `0..1` on both axes) and pushing the box's own
+/// width/height back out through `RadialGradient::new`'s `transform`
+/// parameter — the identical "define a unit shape, place it with an
+/// explicit affine transform" technique `quad_ellipse_transform` already
+/// uses elsewhere in this crate. That is what makes the rings
+/// self-similar to the shape's own box (PowerPoint's actual behaviour)
+/// rather than true circles on a non-square shape. Still an
+/// approximation for `rect`/`shape` path kinds, which this function
+/// declines outright — see `xenon-core::theme::shape_path_grad_fill`.
 fn radial_gradient_shader(quad: &QuadPath, gradient: &PathGradient) -> Option<Shader<'static>> {
     if gradient.stops.len() < 2 {
         return None;
@@ -2418,32 +2449,48 @@ fn radial_gradient_shader(quad: &QuadPath, gradient: &PathGradient) -> Option<Sh
     let h = (max_y - min_y).max(1.0);
 
     // Generous clamp, not a strict `0..=100_000` validation: a handful of
-    // real-world files author slightly-out-of-range or negative insets,
-    // and clamping keeps the center inside a sane multiple of the box
-    // rather than producing an off-screen or degenerate shader for those.
+    // real-world files author slightly-out-of-range insets, and PowerPoint
+    // itself authors *negative* ones on `a:tileRect` (the corner-anchored
+    // radial idiom), so clamping only keeps a pathological value inside a
+    // sane multiple of the box rather than producing an off-screen or
+    // degenerate shader.
     let frac = |v: i64| (v as f32 / 100_000.0).clamp(-4.0, 4.0);
-    let left = frac(gradient.fill_to_rect.l);
-    let top = frac(gradient.fill_to_rect.t);
-    let right = 1.0 - frac(gradient.fill_to_rect.r);
-    let bottom = 1.0 - frac(gradient.fill_to_rect.b);
-    let center_x = min_x + ((left + right) / 2.0) * w;
-    let center_y = min_y + ((top + bottom) / 2.0) * h;
+    // Both rects in local unit-square space: (center_u, center_v, half-diagonal).
+    let ring = |l: i64, t: i64, r: i64, b: i64| {
+        let (l, t) = (frac(l), frac(t));
+        let (r, b) = (1.0 - frac(r), 1.0 - frac(b));
+        let (half_w, half_h) = (((r - l) / 2.0).abs(), ((b - t) / 2.0).abs());
+        (
+            (l + r) / 2.0,
+            (t + b) / 2.0,
+            half_w.hypot(half_h), // circumscribing, i.e. through the corners
+        )
+    };
+    let (inner_u, inner_v, inner_r) = ring(
+        gradient.fill_to_rect.l,
+        gradient.fill_to_rect.t,
+        gradient.fill_to_rect.r,
+        gradient.fill_to_rect.b,
+    );
+    let (outer_u, outer_v, outer_r) = ring(
+        gradient.tile_rect.l,
+        gradient.tile_rect.t,
+        gradient.tile_rect.r,
+        gradient.tile_rect.b,
+    );
 
-    let radius_x = (center_x - min_x)
-        .abs()
-        .max((max_x - center_x).abs())
-        .max(0.5);
-    let radius_y = (center_y - min_y)
-        .abs()
-        .max((max_y - center_y).abs())
-        .max(0.5);
+    // A degenerate outer ring (an authored tileRect that collapses onto
+    // the focus) has no gradient to draw; tiny-skia rejects it too, and
+    // returning `None` lets the caller fall back the same way it does for
+    // a one-stop gradient.
+    let outer_r = outer_r.max(inner_r + f32::EPSILON);
 
-    let transform = Transform::from_row(radius_x, 0.0, 0.0, radius_y, center_x, center_y);
+    let transform = Transform::from_row(w, 0.0, 0.0, h, min_x, min_y);
     tiny_skia::RadialGradient::new(
-        Point::from_xy(0.0, 0.0),
-        0.0,
-        Point::from_xy(0.0, 0.0),
-        1.0,
+        Point::from_xy(inner_u, inner_v),
+        inner_r,
+        Point::from_xy(outer_u, outer_v),
+        outer_r,
         sk_stops,
         SpreadMode::Pad,
         transform,
@@ -5465,6 +5512,150 @@ mod tests {
             "a rotated quad's own rounded-corner image clip must differ \
              from the rounded-corner image clip painted in its own \
              unrotated bounding box"
+        );
+    }
+
+    /// Paint a 144x144 `path="circle"` gradient whose two stops both sit
+    /// at `pos=50000` (so the painted result is a hard black/white split
+    /// exactly on the `t=0.5` ring) and report, for the bottom row and
+    /// the horizontal centre row, the first x at which the *inner* stop's
+    /// color starts. Shared by the three
+    /// `radial_gradient_ring_*` tests below.
+    fn ring_probe(fill_to_rect: FillToRect, tile_rect: TileRect) -> (Option<u32>, Option<u32>) {
+        let gradient = PathGradient {
+            stops: vec![
+                GradientStop {
+                    pos: 50_000,
+                    color: Rgba8 {
+                        r: 0,
+                        g: 0,
+                        b: 0,
+                        a: 255,
+                    },
+                },
+                GradientStop {
+                    pos: 50_000,
+                    color: Rgba8 {
+                        r: 255,
+                        g: 255,
+                        b: 255,
+                        a: 255,
+                    },
+                },
+            ],
+            path_kind: GradientPathKind::Circle,
+            fill_to_rect,
+            tile_rect,
+        };
+        let quad = QuadPath {
+            corners: [(0.0, 0.0), (144.0, 0.0), (144.0, 144.0), (0.0, 144.0)],
+        };
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(144, 144, Rgba8::WHITE).expect("alloc ok");
+        backend.fill_quad_path_gradient(&quad, &gradient);
+        let buf = backend.end().expect("end ok");
+        let first_dark_in_row = |y: u32| -> Option<u32> {
+            (0..144).find(|&x| {
+                let i = ((y * 144 + x) * 4) as usize;
+                buf.pixels[i] < 128
+            })
+        };
+        (first_dark_in_row(143), first_dark_in_row(72))
+    }
+
+    /// Reference point 1 of 3 for `radial_gradient_shader`'s geometry,
+    /// measured off a real PowerPoint render of
+    /// `Test_Examples/pptx/poi_minimal-gradient-fill-issue.pptx`'s own
+    /// "Radial 2 steps @ .5" shape (a 144x144 px box on a 1280x720
+    /// slide): the corner-anchored idiom PowerPoint itself authors,
+    /// `<a:fillToRect l="100000" t="100000"/>` together with
+    /// `<a:tileRect r="-100000" b="-100000"/>`.
+    ///
+    /// PowerPoint puts the `t=0.5` ring's own bottom-row crossing at
+    /// x=42, i.e. an outer radius of `144*sqrt(2) = 203.6` px centred on
+    /// the shape's own bottom-right corner — the tileRect doubles the
+    /// box on both axes, and the ring **circumscribes** that doubled
+    /// rectangle. Before the fix this test guards, `a:tileRect` was not
+    /// parsed at all and the radius came out at a flat 144 px (crossing
+    /// at x=71), visibly shrinking the dark disc.
+    #[test]
+    fn radial_gradient_ring_matches_powerpoint_for_a_corner_focus_with_a_doubling_tile_rect() {
+        let (bottom, mid) = ring_probe(
+            FillToRect {
+                l: 100_000,
+                t: 100_000,
+                r: 0,
+                b: 0,
+            },
+            TileRect {
+                l: 0,
+                t: 0,
+                r: -100_000,
+                b: -100_000,
+            },
+        );
+        assert!(
+            matches!(bottom, Some(x) if (41..=43).contains(&x)),
+            "PowerPoint crosses the bottom row at x=42 (outer radius \
+             144*sqrt(2) about the bottom-right corner); got {bottom:?}"
+        );
+        assert!(
+            matches!(mid, Some(x) if (72..=76).contains(&x)),
+            "centre row crossing follows from the same circle: \
+             144 - sqrt(203.6^2 - 72^2) = 53.4 ... clipped to the shape, \
+             so the first dark pixel is at the box's own midpoint; \
+             got {mid:?}"
+        );
+    }
+
+    /// Reference point 2 of 3: the *same* corner focus with **no**
+    /// `a:tileRect` at all, measured off a PowerPoint render of a probe
+    /// deck built by deleting only that one element. PowerPoint's ring
+    /// then crosses the bottom row at x=71 — outer radius `144/sqrt(2) *
+    /// sqrt(2) / 2`... concretely, the ring circumscribes
+    /// `lerp(point(144,144), box(0,0,144,144), 0.5)` = the 72x72 square
+    /// anchored at the bottom-right corner, so it is centred at
+    /// (108, 108) with radius `72*sqrt(2)/2 = 50.9`.
+    #[test]
+    fn radial_gradient_ring_matches_powerpoint_for_a_corner_focus_with_no_tile_rect() {
+        let (bottom, _mid) = ring_probe(
+            FillToRect {
+                l: 100_000,
+                t: 100_000,
+                r: 0,
+                b: 0,
+            },
+            TileRect::default(),
+        );
+        assert!(
+            matches!(bottom, Some(x) if (69..=72).contains(&x)),
+            "PowerPoint crosses the bottom row at x=71; got {bottom:?}"
+        );
+    }
+
+    /// Reference point 3 of 3: a centred focus
+    /// (`<a:fillToRect l="50000" t="50000" r="50000" b="50000"/>`) with
+    /// no `a:tileRect`, again measured off a PowerPoint render of a probe
+    /// deck. The dark disc spans x=21..122 on the centre row, i.e. radius
+    /// 50.9 = `72*sqrt(2)/2` — the ring passes through the *corners* of
+    /// the half-size box, not through its edge midpoints (radius 36),
+    /// which is the "circumscribe, don't inscribe" half of the rule.
+    #[test]
+    fn radial_gradient_ring_matches_powerpoint_for_a_centred_focus() {
+        let (_bottom, mid) = ring_probe(
+            FillToRect {
+                l: 50_000,
+                t: 50_000,
+                r: 50_000,
+                b: 50_000,
+            },
+            TileRect::default(),
+        );
+        assert!(
+            matches!(mid, Some(x) if (20..=23).contains(&x)),
+            "PowerPoint's dark disc starts at x=21 on the centre row \
+             (radius 50.9, not the inscribed-ring radius 36 that would \
+              start at x=36); got {mid:?}"
         );
     }
 }
