@@ -3743,13 +3743,21 @@ fn resolve_paragraph_text_runs(
             // and NO terminal default: an unauthored highlight is a real
             // "paint no background here", not a colour to be defaulted
             // (see `ResolvedTextRun::highlight`'s own doc comment).
-            let highlight = resolve_run_color_full(
-                run.r_pr.as_ref().and_then(|p| p.highlight.as_ref()),
-                slide_tree,
-                &shape.unknown,
-                clr_map,
-                scheme,
-            );
+            // `resolve_run_color_full`'s `None`-spec branch is fill-only
+            // behavior (it falls back to the shape's own `p:style/
+            // a:fontRef`, correct for a run's text colour but never a
+            // real ECMA-376 fallback for `a:highlight`) — so it must
+            // only ever be called here when a real `a:highlight` spec
+            // exists; a bare `.and_then` (not this guard) would silently
+            // resolve the shape's fontRef colour as a fabricated
+            // highlight on every run with no direct highlight authored.
+            let highlight = run
+                .r_pr
+                .as_ref()
+                .and_then(|p| p.highlight.as_ref())
+                .and_then(|spec| {
+                    resolve_run_color_full(Some(spec), slide_tree, &shape.unknown, clr_map, scheme)
+                });
             // Real, bundled font bytes always parse (proven by
             // `crate::fonts`'s own tests) -- `?` here is REL-REQ-5
             // discipline, not an expected path, the same posture
