@@ -96,6 +96,18 @@
 //! is assumed to contain no literal, unescaped `</` byte sequence (true
 //! for every real numCache/strCache this project has seen — PowerPoint
 //! always entity-escapes and never authors these as CDATA).
+//!
+//! **Requirements.** This module implements SPEC-23 (Native Chart
+//! Rendering): CHT-REQ-1 (the v1 plot-type set this module recognizes),
+//! CHT-REQ-3 (the resolution chain and its graceful degrade at every
+//! link — every `None` returned here is that requirement), CHT-REQ-4
+//! (both `c:numRef`/`c:numCache` and `c:numLit`/`c:strLit` data sources;
+//! `c:externalData` never followed) and CHT-REQ-5 (the single
+//! value-scaling boundary, [`VALUE_MICROS_SCALE`]). The exclusions
+//! listed above are not incidental gaps: each is a row of SPEC-23 § 5's
+//! normative deferral table, tracked under CHT-REQ-2. SPEC-17's
+//! preservation posture for the `c:chart` part is untouched by anything
+//! here — this module only reads (CHT-REQ-11).
 
 use xenon_model::package::Package;
 use xenon_xml::emit::UnknownBag;
@@ -117,12 +129,20 @@ use crate::theme::{parse_hex_rgb, FillColorRef};
 /// [`crate::render::chart_paint_additions`] — is exact `i64`/`i128`
 /// arithmetic, the same "cross once, then stay exact" shape `round_emu`
 /// itself has for EMU).
+///
+/// Implements CHT-REQ-5 (SPEC-23 § 4): the one decimal-to-integer
+/// crossing, after which the chart geometry path is exact integer
+/// arithmetic (CHT-REQ-10).
 pub const VALUE_MICROS_SCALE: i64 = 1_000_000;
 
 /// Which `c:plotArea` chart-type element this frame's own chart data
 /// authors — see the module doc comment's item 1 for the exact selection
 /// rule (first recognized child, combo charts narrowed to their first
 /// plotted type).
+///
+/// The variant set is exactly CHT-REQ-1's v1 plot-type set; the
+/// first-type-only narrowing for combo charts is CHT-REQ-2's deferral
+/// row, not an oversight.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChartKind {
     /// `c:barChart`. `horizontal` is `c:barDir@val == "bar"` (categories
@@ -199,7 +219,8 @@ pub enum LegendPos {
 }
 
 /// One chart frame's own narrowly-lifted content (see the module's own
-/// doc comment for the exact scope).
+/// doc comment for the exact scope) — the typed model of CHT-REQ-1 /
+/// CHT-REQ-4, stage 2 of CHT-REQ-3's pipeline.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RawChart {
     /// The plotted chart type.
@@ -265,6 +286,8 @@ pub struct RawChart {
 /// [`crate::shape_kind::CHART_GRAPHIC_DATA_URI`] before calling this —
 /// same "caller already classified it" posture as every other bag scanner
 /// in this crate.
+///
+/// Stage 1-to-2 hand-off of CHT-REQ-3's resolution chain.
 #[must_use]
 pub fn chart_rel_id_in_graphic_frame_bag(bag: &UnknownBag) -> Option<String> {
     let graphic_bytes = bag
@@ -290,6 +313,10 @@ pub fn chart_rel_id_in_graphic_frame_bag(bag: &UnknownBag) -> Option<String> {
 /// [`crate::diagram::load_dsp_shapes`] already uses (a dangling/external/
 /// self-loop edge, a missing part, or unparseable XML all resolve `None`
 /// here, same graceful degrade).
+///
+/// Stage 2 of CHT-REQ-3's resolution chain; the refusal to chase
+/// `c:externalData` into a linked or embedded workbook is CHT-REQ-4
+/// (and SEC-REQ-4 for the network half).
 #[must_use]
 pub fn load_chart(
     package: &Package,
@@ -311,7 +338,8 @@ pub fn load_chart(
 /// element has zero `c:ser` children — nothing to lay geometry out with,
 /// the same "never a half-built value" posture
 /// [`crate::table::table_in_graphic_frame_bag`] already has for a
-/// gridCol-less `a:tblGrid`.
+/// gridCol-less `a:tblGrid`. Each `None` route here is a CHT-REQ-3
+/// degrade path; the data-source handling is CHT-REQ-4.
 #[must_use]
 pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
     let chart = direct_child_by_local(tree, tree.root_index(), b"chart")?;
@@ -778,6 +806,7 @@ mod tests {
 
     // --------------------------------------------------- chart rel id scan
 
+    /// REQ: CHT-REQ-3 (rel id scan on a real frame)
     #[test]
     fn chart_rel_id_reads_the_real_fixtures_r_id() {
         // Byte-for-byte `poi_bar-chart.pptx` slide1's own `a:graphic`
@@ -790,6 +819,7 @@ mod tests {
         );
     }
 
+    /// REQ: CHT-REQ-3 (no r:id means no paint, never an error)
     #[test]
     fn chart_rel_id_none_without_a_graphic_entry_or_chart_element() {
         assert_eq!(chart_rel_id_in_graphic_frame_bag(&UnknownBag::new()), None);
@@ -809,6 +839,7 @@ mod tests {
         br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:title><c:layout/><c:overlay val="0"/></c:title><c:autoTitleDeleted val="0"/><c:plotArea><c:layout/><c:barChart><c:barDir val="bar"/><c:grouping val="clustered"/><c:varyColors val="0"/><c:ser><c:idx val="0"/><c:order val="0"/><c:tx><c:strRef><c:f>Sheet1!$B$1</c:f><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>Sales</c:v></c:pt></c:strCache></c:strRef></c:tx><c:invertIfNegative val="0"/><c:cat><c:strRef><c:f>Sheet1!$A$2:$A$5</c:f><c:strCache><c:ptCount val="4"/><c:pt idx="0"><c:v>1st Qtr</c:v></c:pt><c:pt idx="1"><c:v>2nd Qtr</c:v></c:pt><c:pt idx="2"><c:v>3rd Qtr</c:v></c:pt><c:pt idx="3"><c:v>4th Qtr</c:v></c:pt></c:strCache></c:strRef></c:cat><c:val><c:numRef><c:f>Sheet1!$B$2:$B$5</c:f><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val="4"/><c:pt idx="0"><c:v>8.200000000000001</c:v></c:pt><c:pt idx="1"><c:v>3.2</c:v></c:pt><c:pt idx="2"><c:v>1.4</c:v></c:pt><c:pt idx="3"><c:v>1.2</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser><c:dLbls><c:showLegendKey val="0"/></c:dLbls><c:gapWidth val="100"/><c:axId val="-1884094432"/><c:axId val="-1884097184"/></c:barChart><c:valAx><c:axId val="-1884097184"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="b"/><c:majorGridlines/><c:majorTickMark val="out"/><c:minorTickMark val="none"/><c:tickLblPos val="nextTo"/><c:crossAx val="-1884094432"/><c:crossBetween val="between"/></c:valAx><c:catAx><c:axId val="-1884094432"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="l"/><c:numFmt formatCode="General" sourceLinked="1"/><c:majorTickMark val="out"/><c:minorTickMark val="none"/><c:tickLblPos val="nextTo"/><c:crossAx val="-1884097184"/><c:auto val="1"/><c:lblAlgn val="ctr"/><c:lblOffset val="100"/><c:noMultiLvlLbl val="0"/></c:catAx></c:plotArea><c:legend><c:legendPos val="r"/><c:layout/><c:overlay val="0"/></c:legend><c:plotVisOnly val="1"/><c:dispBlanksAs val="gap"/><c:showDLblsOverMax val="0"/></c:chart><c:txPr><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr sz="1800"/></a:pPr><a:endParaRPr lang="en-US"/></a:p></c:txPr><c:externalData r:id="rId1"><c:autoUpdate val="0"/></c:externalData></c:chartSpace>"#.to_vec()
     }
 
+    /// REQ: CHT-REQ-1, CHT-REQ-4 (real fixture lift)
     #[test]
     fn parse_chart_space_reads_the_real_bar_chart_fixture() {
         let tree = RawTree::parse(&bar_chart_xml(), &XmlLimits::default()).expect("parses");
@@ -841,6 +872,7 @@ mod tests {
 
     /// A `c:title/c:tx/c:rich` with real run text overrides the caller's
     /// own single-series-name auto-title fallback.
+    /// REQ: CHT-REQ-9 (c:title/c:tx/c:rich text)
     #[test]
     fn parse_chart_space_reads_an_explicit_title() {
         let xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:title><c:tx><c:rich><a:bodyPr/><a:p><a:r><a:t>Quarterly </a:t></a:r><a:r><a:t>Sales</a:t></a:r></a:p></c:rich></c:tx><c:overlay val="0"/></c:title><c:autoTitleDeleted val="0"/><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:cat><c:strRef><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>A</c:v></c:pt></c:strCache></c:strRef></c:cat><c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>"#;
@@ -850,6 +882,7 @@ mod tests {
         assert!(!chart.auto_title_deleted);
     }
 
+    /// REQ: CHT-REQ-9 (c:autoTitleDeleted suppresses the auto title)
     #[test]
     fn parse_chart_space_reads_auto_title_deleted() {
         let xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:autoTitleDeleted val="1"/><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:cat><c:strRef><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>A</c:v></c:pt></c:strCache></c:strRef></c:cat><c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>"#;
@@ -859,6 +892,7 @@ mod tests {
         assert!(chart.auto_title_deleted);
     }
 
+    /// REQ: CHT-REQ-1 (c:barDir col vs bar)
     #[test]
     fn parse_chart_space_reads_col_bar_dir_as_not_horizontal() {
         let xml_text = String::from_utf8(bar_chart_xml()).expect("valid utf8");
@@ -871,6 +905,7 @@ mod tests {
     /// Byte-for-byte `poi_chart-slide-bg.pptx`'s own two-series `c:ser`
     /// pair (trimmed to the minimum this test needs) — proves per-series
     /// direct `c:spPr/a:solidFill/a:schemeClr` colors resolve distinctly.
+    /// REQ: CHT-REQ-6 (direct c:spPr/a:solidFill overrides the accent cycle)
     #[test]
     fn parse_chart_space_reads_two_series_own_direct_scheme_colors() {
         let xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:tx><c:strRef><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>Series 1</c:v></c:pt></c:strCache></c:strRef></c:tx><c:spPr><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></c:spPr><c:cat><c:strRef><c:strCache><c:ptCount val="2"/><c:pt idx="0"><c:v>Category 1</c:v></c:pt><c:pt idx="1"><c:v>Category 2</c:v></c:pt></c:strCache></c:strRef></c:cat><c:val><c:numRef><c:numCache><c:ptCount val="2"/><c:pt idx="0"><c:v>4.3</c:v></c:pt><c:pt idx="1"><c:v>2.5</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser><c:ser><c:idx val="1"/><c:order val="1"/><c:tx><c:strRef><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>Series 2</c:v></c:pt></c:strCache></c:strRef></c:tx><c:spPr><a:solidFill><a:schemeClr val="accent2"/></a:solidFill></c:spPr><c:cat><c:strRef><c:strCache><c:ptCount val="2"/><c:pt idx="0"><c:v>Category 1</c:v></c:pt><c:pt idx="1"><c:v>Category 2</c:v></c:pt></c:strCache></c:strRef></c:cat><c:val><c:numRef><c:numCache><c:ptCount val="2"/><c:pt idx="0"><c:v>1.1</c:v></c:pt><c:pt idx="1"><c:v>2.2</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>"#;
@@ -892,6 +927,7 @@ mod tests {
     /// pie kind, `c:firstSliceAng` neighbor element does not confuse
     /// parsing, and a chart with no `c:valAx`/`c:catAx`/gridlines at all
     /// (pie charts author neither) degrades those fields to `false`.
+    /// REQ: CHT-REQ-1, CHT-REQ-4 (real fixture lift)
     #[test]
     fn parse_chart_space_reads_the_real_pie_chart_fixture() {
         let xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:plotArea><c:layout/><c:pieChart><c:varyColors val="1"/><c:ser><c:idx val="0"/><c:order val="0"/><c:tx><c:strRef><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>Sales</c:v></c:pt></c:strCache></c:strRef></c:tx><c:cat><c:strRef><c:strCache><c:ptCount val="4"/><c:pt idx="0"><c:v>1st Qtr</c:v></c:pt><c:pt idx="1"><c:v>2nd Qtr</c:v></c:pt><c:pt idx="2"><c:v>3rd Qtr</c:v></c:pt><c:pt idx="3"><c:v>4th Qtr</c:v></c:pt></c:strCache></c:strRef></c:cat><c:val><c:numRef><c:numCache><c:ptCount val="4"/><c:pt idx="0"><c:v>8.1999999999999993</c:v></c:pt><c:pt idx="1"><c:v>3.2</c:v></c:pt><c:pt idx="2"><c:v>1.4</c:v></c:pt><c:pt idx="3"><c:v>1.2</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser><c:firstSliceAng val="0"/></c:pieChart></c:plotArea><c:legend><c:legendPos val="r"/></c:legend></c:chart></c:chartSpace>"#;
@@ -906,6 +942,7 @@ mod tests {
     /// Byte-for-byte `poi_scatter-chart.pptx`'s own `c:scatterChart` --
     /// proves `c:xVal` as a `c:strRef` (not numeric) resolves
     /// `x_values: None`, and `c:yVal` feeds `values`.
+    /// REQ: CHT-REQ-3 (degrade rather than fabricate an x axis)
     #[test]
     fn parse_chart_space_reads_scatter_with_non_numeric_x_as_none() {
         let xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:plotArea><c:scatterChart><c:scatterStyle val="lineMarker"/><c:ser><c:idx val="0"/><c:order val="0"/><c:tx><c:strRef><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>Sales</c:v></c:pt></c:strCache></c:strRef></c:tx><c:xVal><c:strRef><c:strCache><c:ptCount val="4"/><c:pt idx="0"><c:v>1st Qtr</c:v></c:pt><c:pt idx="1"><c:v>2nd Qtr</c:v></c:pt><c:pt idx="2"><c:v>3rd Qtr</c:v></c:pt><c:pt idx="3"><c:v>4th Qtr</c:v></c:pt></c:strCache></c:strRef></c:xVal><c:yVal><c:numRef><c:numCache><c:ptCount val="4"/><c:pt idx="0"><c:v>8.200000000000001</c:v></c:pt><c:pt idx="1"><c:v>3.2</c:v></c:pt><c:pt idx="2"><c:v>1.4</c:v></c:pt><c:pt idx="3"><c:v>1.2</c:v></c:pt></c:numCache></c:numRef></c:yVal></c:ser></c:scatterChart></c:plotArea></c:chart></c:chartSpace>"#;
@@ -921,6 +958,7 @@ mod tests {
 
     /// A scatter series whose `c:xVal` IS a real `c:numRef` with every
     /// point present resolves `Some` numeric x values.
+    /// REQ: CHT-REQ-1, CHT-REQ-4 (scatter x/y pair lift)
     #[test]
     fn parse_chart_space_reads_scatter_with_numeric_x_as_some() {
         let xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:plotArea><c:scatterChart><c:ser><c:idx val="0"/><c:order val="0"/><c:xVal><c:numRef><c:numCache><c:ptCount val="2"/><c:pt idx="0"><c:v>1.5</c:v></c:pt><c:pt idx="1"><c:v>2.5</c:v></c:pt></c:numCache></c:numRef></c:xVal><c:yVal><c:numRef><c:numCache><c:ptCount val="2"/><c:pt idx="0"><c:v>10</c:v></c:pt><c:pt idx="1"><c:v>20</c:v></c:pt></c:numCache></c:numRef></c:yVal></c:ser></c:scatterChart></c:plotArea></c:chart></c:chartSpace>"#;
@@ -935,6 +973,7 @@ mod tests {
     /// `radar_filled: false`, and `c:catAx`'s own `c:majorGridlines`
     /// (radar's concentric-polygon axis lines) is read distinctly from
     /// the value axis's.
+    /// REQ: CHT-REQ-1, CHT-REQ-4 (real fixture lift)
     #[test]
     fn parse_chart_space_reads_the_real_radar_chart_fixture() {
         let xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:plotArea><c:radarChart><c:radarStyle val="marker"/><c:ser><c:idx val="0"/><c:order val="0"/><c:tx><c:strRef><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>Sales</c:v></c:pt></c:strCache></c:strRef></c:tx><c:marker><c:symbol val="none"/></c:marker><c:cat><c:strRef><c:strCache><c:ptCount val="4"/><c:pt idx="0"><c:v>1st Qtr</c:v></c:pt><c:pt idx="1"><c:v>2nd Qtr</c:v></c:pt><c:pt idx="2"><c:v>3rd Qtr</c:v></c:pt><c:pt idx="3"><c:v>4th Qtr</c:v></c:pt></c:strCache></c:strRef></c:cat><c:val><c:numRef><c:numCache><c:ptCount val="4"/><c:pt idx="0"><c:v>8.2</c:v></c:pt><c:pt idx="1"><c:v>3.2</c:v></c:pt><c:pt idx="2"><c:v>1.4</c:v></c:pt><c:pt idx="3"><c:v>1.2</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser><c:axId val="1"/><c:axId val="2"/></c:radarChart><c:valAx><c:axId val="2"/><c:majorGridlines/></c:valAx><c:catAx><c:axId val="1"/><c:majorGridlines/></c:catAx></c:plotArea></c:chart></c:chartSpace>"#;
@@ -946,6 +985,7 @@ mod tests {
         assert!(chart.category_axis_gridlines);
     }
 
+    /// REQ: CHT-REQ-1 (radar is in the v1 plot-type set)
     #[test]
     fn parse_chart_space_reads_radar_style_filled() {
         let xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:plotArea><c:radarChart><c:radarStyle val="filled"/><c:ser><c:idx val="0"/><c:order val="0"/><c:cat><c:strRef><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>A</c:v></c:pt></c:strCache></c:strRef></c:cat><c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:radarChart></c:plotArea></c:chart></c:chartSpace>"#;
@@ -954,6 +994,7 @@ mod tests {
         assert!(chart.radar_filled);
     }
 
+    /// REQ: CHT-REQ-3 (graceful degrade at every link)
     #[test]
     fn parse_chart_space_none_without_a_chart_or_plot_area_or_recognized_type() {
         assert_eq!(
@@ -976,6 +1017,7 @@ mod tests {
         );
     }
 
+    /// REQ: CHT-REQ-3 (never a half-built value)
     #[test]
     fn parse_chart_space_none_with_a_recognized_type_but_zero_series() {
         let xml = br#"<c:chartSpace><c:chart><c:plotArea><c:barChart><c:barDir val="col"/></c:barChart></c:plotArea></c:chart></c:chartSpace>"#;
@@ -985,6 +1027,7 @@ mod tests {
         );
     }
 
+    /// REQ: CHT-REQ-4 (sparse c:pt@idx to dense series)
     #[test]
     fn num_cache_dense_defaults_a_missing_point_to_none_then_the_caller_zero_fills() {
         let xml = br#"<c:chartSpace><c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:cat><c:strRef><c:strCache><c:ptCount val="3"/><c:pt idx="0"><c:v>A</c:v></c:pt><c:pt idx="2"><c:v>C</c:v></c:pt></c:strCache></c:strRef></c:cat><c:val><c:numRef><c:numCache><c:ptCount val="3"/><c:pt idx="0"><c:v>1</c:v></c:pt><c:pt idx="2"><c:v>3</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>"#;
@@ -1005,6 +1048,7 @@ mod tests {
     /// legend, built from `c:tx/c:v`, painted) -- found by rendering the
     /// real fixture and looking, not by a prior test (none of the other
     /// nine driving fixtures use the literal form).
+    /// REQ: CHT-REQ-4 (c:numLit/c:strLit inline literal data source)
     #[test]
     fn parse_chart_space_reads_inline_literal_cat_and_val() {
         let xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:tx><c:v>Car</c:v></c:tx><c:spPr><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></c:spPr><c:cat><c:strLit><c:ptCount val="4"/><c:pt idx="0"><c:v>Q1</c:v></c:pt><c:pt idx="1"><c:v>Q2</c:v></c:pt><c:pt idx="2"><c:v>Q3</c:v></c:pt><c:pt idx="3"><c:v>Q4</c:v></c:pt></c:strLit></c:cat><c:val><c:numLit><c:formatCode>General</c:formatCode><c:ptCount val="4"/><c:pt idx="0"><c:v>320</c:v></c:pt><c:pt idx="1"><c:v>310</c:v></c:pt><c:pt idx="2"><c:v>320</c:v></c:pt><c:pt idx="3"><c:v>330</c:v></c:pt></c:numLit></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>"#;
@@ -1025,6 +1069,7 @@ mod tests {
     /// The identical `c:numLit` literal form, this time on a scatter
     /// series' own `c:xVal` (mirroring [`x_values_of`]'s own `c:numRef`
     /// coverage in `parse_chart_space_reads_scatter_with_numeric_x_as_some`).
+    /// REQ: CHT-REQ-4 (literal c:xVal source)
     #[test]
     fn parse_chart_space_reads_scatter_xval_as_inline_literal() {
         let xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:plotArea><c:scatterChart><c:ser><c:idx val="0"/><c:order val="0"/><c:xVal><c:numLit><c:ptCount val="2"/><c:pt idx="0"><c:v>1.5</c:v></c:pt><c:pt idx="1"><c:v>2.5</c:v></c:pt></c:numLit></c:xVal><c:yVal><c:numLit><c:ptCount val="2"/><c:pt idx="0"><c:v>10</c:v></c:pt><c:pt idx="1"><c:v>20</c:v></c:pt></c:numLit></c:yVal></c:ser></c:scatterChart></c:plotArea></c:chart></c:chartSpace>"#;
@@ -1034,6 +1079,7 @@ mod tests {
         assert_eq!(chart.series[0].values, vec![10_000_000, 20_000_000]);
     }
 
+    /// REQ: CHT-REQ-5 (the single value-scaling boundary's formatting side)
     #[test]
     fn format_value_micros_trims_trailing_zeros_and_handles_whole_numbers() {
         assert_eq!(format_value_micros(8_200_000), "8.2");

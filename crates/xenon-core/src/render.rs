@@ -2745,7 +2745,9 @@ fn diagram_paint_additions(
 /// chart-URI frame whose chain breaks anywhere (dangling rel, missing
 /// part, unparseable XML, no recognized chart-type element, zero series)
 /// contributes nothing — it keeps the pre-existing unpaintable-filter
-/// behavior, never a half-painted chart.
+/// behavior, never a half-painted chart: CHT-REQ-3's graceful degrade,
+/// which is also what preserves SPEC-17's placeholder posture
+/// (MEDIA-REQ-3 / CHT-REQ-12) for anything this slice declines to paint.
 #[must_use]
 pub fn resolve_slide_charts(
     tree: &ShapeTree,
@@ -2914,6 +2916,13 @@ const CHART_DEFAULT_PALETTE: [Rgba8; 6] = [
 /// in category order). [`CHART_DEFAULT_PALETTE`] is the final fallback,
 /// only reached if the theme itself fails to resolve even a plain
 /// `accentN` slot.
+/// Implements CHT-REQ-6 (SPEC-23 § 4)'s colour resolution order: a
+/// directly-authored `c:spPr/a:solidFill` wins; else the theme accent
+/// cycle `accent1..accent6` resolved through the effective colour map
+/// (so a chartSpace-level `a:clrMapOvr` is honoured — LR-REQ-16); else a
+/// fixed built-in palette so the chart still paints deterministically.
+/// Non-solid series fills (`a:gradFill`/`a:blipFill`/`a:pattFill`) fall
+/// through to the cycle by design — a CHT-REQ-2 deferral row.
 fn resolve_chart_color(
     direct: Option<&FillColorRef>,
     cycle_index: usize,
@@ -2961,6 +2970,13 @@ fn resolve_chart_color(
 /// heuristic is chart-type-sensitive in ways this single formula does
 /// not reproduce; disclosed, not chased further (the task's own stated
 /// tolerance: data geometry correct, exact axis cosmetics not required).
+///
+/// This is CHT-REQ-8 (SPEC-23 § 4 and its § 9 elaboration) in code: the
+/// rule is Hard for *determinism* (same data, same axis, every run and
+/// platform — DET-REQ-1/2) and explicitly makes no parity claim. The
+/// three measurements named above are the evidence for that split, and
+/// SPEC-23 § 9 records the preferred exit (read `c:scaling/c:min`/`max`
+/// where authored — currently a CHT-REQ-2 deferral row).
 fn nice_ceil(v: i64) -> i64 {
     if v <= 0 {
         return 0;
@@ -3352,6 +3368,11 @@ impl ChartPaintCtx<'_> {
 /// overflow it). `legend` reserves a wider right-hand column, sized for
 /// a short legend label plus its own swatch, not measured against the
 /// legend's own actual longest label.
+///
+/// The reserved-region half of CHT-REQ-9 (SPEC-23 § 4); the
+/// "proportional inset, not measured from authored text extents"
+/// approximation is disclosed in that requirement's own text rather than
+/// left for a reader to discover.
 fn chart_plot_rect(
     frame: (i64, i64, i64, i64),
     axis: bool,
@@ -3939,6 +3960,12 @@ fn paint_legend(
 /// chart-type function's own doc comment for its exact geometry scope. A
 /// chart whose frame never resolved a `p:xfrm` (absent from `scene`) or
 /// whose own resolved rect is degenerate contributes nothing.
+///
+/// Stage 3 of CHT-REQ-3's pipeline, and the home of CHT-REQ-7 (per-type
+/// plot geometry) and CHT-REQ-9 (legend/title placement). Everything it
+/// emits is an ordinary `ResolvedShape`, so the raster backend stays
+/// chart-agnostic and z-order remains the frame's own slide paint order
+/// (RN-REQ-17).
 fn chart_paint_additions(
     charts: &[(ObjectId, RawChart)],
     scene: &ResolvedScene,

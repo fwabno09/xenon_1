@@ -81,6 +81,7 @@ fn render_first_slide(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
 /// 1.0, hand-derived from the frame's own authored `p:xfrm` at 9525
 /// EMU/px) must now contain substantial non-white ink -- before this
 /// slice it was 100% background-colored.
+/// REQ: CHT-REQ-1, CHT-REQ-7, CHT-REQ-13 (bar/column geometry on a real fixture)
 #[test]
 fn real_bar_chart_fixture_paints_real_ink_inside_the_frame() {
     let Some(bytes) = test_examples_pptx_or_skip("poi_bar-chart.pptx") else {
@@ -98,6 +99,7 @@ fn real_bar_chart_fixture_paints_real_ink_inside_the_frame() {
     );
 }
 
+/// REQ: CHT-REQ-1, CHT-REQ-7, CHT-REQ-13 (pie wedge geometry on a real fixture)
 #[test]
 fn real_pie_chart_fixture_paints_real_ink_inside_the_frame() {
     let Some(bytes) = test_examples_pptx_or_skip("poi_pie-chart.pptx") else {
@@ -112,6 +114,7 @@ fn real_pie_chart_fixture_paints_real_ink_inside_the_frame() {
     );
 }
 
+/// REQ: CHT-REQ-1, CHT-REQ-7, CHT-REQ-13 (line geometry on a real fixture)
 #[test]
 fn real_line_chart_fixture_paints_real_ink_inside_the_frame() {
     let Some(bytes) = test_examples_pptx_or_skip("poi_line-chart.pptx") else {
@@ -122,6 +125,7 @@ fn real_line_chart_fixture_paints_real_ink_inside_the_frame() {
     assert!(ink > 200, "expected a real plotted line + axis + legend, got {ink} non-white px");
 }
 
+/// REQ: CHT-REQ-1, CHT-REQ-7, CHT-REQ-13 (scatter geometry on a real fixture)
 #[test]
 fn real_scatter_chart_fixture_paints_real_ink_inside_the_frame() {
     let Some(bytes) = test_examples_pptx_or_skip("poi_scatter-chart.pptx") else {
@@ -132,6 +136,7 @@ fn real_scatter_chart_fixture_paints_real_ink_inside_the_frame() {
     assert!(ink > 100, "expected real markers + axis + legend, got {ink} non-white px");
 }
 
+/// REQ: CHT-REQ-1, CHT-REQ-7, CHT-REQ-13 (radar geometry on a real fixture)
 #[test]
 fn real_radar_chart_fixture_paints_real_ink_inside_the_frame() {
     let Some(bytes) = test_examples_pptx_or_skip("poi_radar-chart.pptx") else {
@@ -145,6 +150,7 @@ fn real_radar_chart_fixture_paints_real_ink_inside_the_frame() {
 /// The three multi-shape fixtures (chart is a smaller part of a busier
 /// slide) -- proves the chart-shaped hole in each one is now painted,
 /// not that the whole slide is.
+/// REQ: CHT-REQ-3, CHT-REQ-7, CHT-REQ-13 (chart paints over a non-white slide background)
 #[test]
 fn real_chart_slide_bg_fixture_paints_the_chart_region() {
     let Some(bytes) = test_examples_pptx_or_skip("poi_chart-slide-bg.pptx") else {
@@ -161,6 +167,7 @@ fn real_chart_slide_bg_fixture_paints_the_chart_region() {
     );
 }
 
+/// REQ: CHT-REQ-3, CHT-REQ-13 (URI classification plus rel resolution finds exactly one frame)
 #[test]
 fn real_bar_chart_fixture_resolves_exactly_one_chart_frame() {
     let Some(bytes) = test_examples_pptx_or_skip("poi_bar-chart.pptx") else {

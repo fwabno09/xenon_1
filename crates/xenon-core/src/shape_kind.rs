@@ -880,6 +880,8 @@ fn collect_diagram_frames(nodes: &[ShapeNode], out: &mut Vec<(ObjectId, String)>
 /// account).
 ///
 /// [`GraphicFrame`]: xenon_model::tree::GraphicFrame
+/// Implements stage 1 of CHT-REQ-3 (SPEC-23 § 4): chart frames are
+/// classified by `a:graphicData@uri` alone.
 pub const CHART_GRAPHIC_DATA_URI: &str =
     "http://schemas.openxmlformats.org/drawingml/2006/chart";
 
@@ -897,7 +899,7 @@ pub const CHART_GRAPHIC_DATA_URI: &str =
 /// nothing and keeps today's pre-existing "resolved geometry, never
 /// painted" behavior — the same graceful degrade
 /// [`crate::render::resolve_slide_charts`] applies at every later step of
-/// the chain too.
+/// the chain too — the whole chain being CHT-REQ-3 (SPEC-23 § 4).
 #[must_use]
 pub fn slide_chart_frames(tree: &ShapeTree) -> Vec<(ObjectId, String)> {
     let mut out = Vec::new();

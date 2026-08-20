@@ -729,6 +729,10 @@ pub enum PathKind {
     /// coordinate data needs to be *stored* at all: a diagonal of that
     /// box's own four corners already connects the two endpoints exactly,
     /// and `tl_to_br` says which diagonal.
+    ///
+    /// The only raster-crate surface SPEC-23's v1 adds (CHT-REQ-7's line
+    /// and radar geometry); it stores no coordinates, so it introduces no
+    /// float and no new determinism surface (CHT-REQ-10).
     ChartLineSegment {
         /// `true`: the segment runs from the box's own top-left corner to
         /// its bottom-right (the endpoint with the smaller x also has the
