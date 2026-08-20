@@ -19,13 +19,18 @@
 //! integration slice" named above for exactly one of these upstream-
 //! sourced classes: `xenon_core::verify::map_duplicate_id` now maps
 //! `xenon_model::diag::Diagnostic::DuplicateId` into a real
-//! `DiagnosticClass::DuplicateId` record. `invalid-value`'s own upstream
+//! `DiagnosticClass::DuplicateId` record. A later round closed it a second
+//! time for `placeholder-orphan`: `xenon_core::verify::
+//! detect_placeholder_orphans` is a real detector (not an upstream
+//! mapping pass -- there is no upstream `xenon_model::diag::Diagnostic`
+//! variant for this class; the detection itself, LR-REQ-23 placeholder
+//! matching, happens at verify time). `invalid-value`'s own upstream
 //! diagnostic (`xenon_model::diag::Diagnostic::InvalidValue`) remains
-//! unmapped, and `placeholder-orphan`/`autofit-mismatch` have no upstream
-//! detector at all yet -- see each variant's own doc comment for its
-//! exact wired/unwired state, the same "taxonomy first, detector later"
-//! precedent `DiagnosticClass::UnsupportedFeature` already set before its
-//! own detector landed.
+//! unmapped, and `autofit-mismatch` has no detector at all yet -- see each
+//! variant's own doc comment for its exact wired/unwired state, the same
+//! "taxonomy first, detector later" precedent
+//! `DiagnosticClass::UnsupportedFeature` already set before its own
+//! detector landed.
 //!
 //! **Spec self-contradictions this module had to pick a reading for**
 //! (recorded here, not just in the PROGRESS.md entry, since the reading
@@ -161,29 +166,64 @@ pub enum DiagnosticClass {
     InvalidValue,
     /// SPEC-01 DM-A2 / Appendix E's `placeholder-orphan` detail
     /// dictionary (`appendix/appE.tex:364-365`): a slide placeholder
-    /// (`p:ph`) whose `idx`/`type` has no matching layout placeholder, so
-    /// the master chain is used instead (semantic-oracle checks
-    /// sem-08..sem-10: "orphan placeholders flagged"). `detail` is a
-    /// closed, fully required set: `ph_type`, `ph_idx`,
-    /// `layout_has_match` (Appendix E's own dictionary: "Presence rules
-    /// for all three [classes] are total (every listed field required)").
+    /// (`p:ph`) whose `idx`/`type` has no matching layout placeholder
+    /// (LR-REQ-23's idx-first/type-fallback rule, queried layout-only --
+    /// see `xenon_core::verify::detect_placeholder_orphans`'s own doc
+    /// comment for exactly why only the layout level is asked), so the
+    /// master chain is used instead (semantic-oracle checks sem-08..sem-10:
+    /// "orphan placeholders flagged"). `detail` is a closed, fully
+    /// required set: `ph_type`, `ph_idx`, `layout_has_match` (Appendix E's
+    /// own dictionary: "Presence rules for all three [classes] are total
+    /// (every listed field required)") -- `ph_idx` uses the newly added
+    /// [`crate::json::JsonValue::Null`] when the placeholder's own `idx`
+    /// is absent (a title placeholder, most commonly): the field is
+    /// "required" as a *key*, not as a guaranteed non-null *value*, the
+    /// same reading `broken-reference`'s own `expected_part`/`target`
+    /// "exactly one, by mode" pairing already takes for "required, but
+    /// which required field varies".
     ///
-    /// **Severity is an unresolved spec self-contradiction, recorded
-    /// rather than silently picked** (unlike this file's other picked
-    /// contradictions, no detector reads this yet, so nothing on the wire
-    /// depends on the answer today): Appendix E's own worked example
-    /// (`appendix/appE.tex:306-308`) labels this class `(info)`, but the
-    /// same appendix's "Class quick-reference" card
-    /// (`appendix/appE.tex:376`) labels it `(warning)`, and its "Severity
-    /// policy rationale" section (`appendix/appE.tex:367`) omits
-    /// `placeholder-orphan` entirely -- unlike every other class in that
-    /// section, which each get an explicit argued reason. A future
-    /// detector for this class must pick a reading and document it here,
-    /// the same way this file's own top-of-file comment already had to
-    /// for `contrast`.
+    /// **Severity: a three-way spec self-contradiction, resolved to
+    /// `info`, not silently picked.** Appendix E's own "Complete per-class
+    /// diagnostic examples (v1.9)" worked example
+    /// (`appendix/appE.tex:306-308`, the newer, dated, most-detailed
+    /// section) labels this class `(info)`. Its "Class quick-reference"
+    /// card (`appendix/appE.tex:376`) labels it `(warning)` instead, and
+    /// its "Severity policy rationale" subsection
+    /// (`appendix/appE.tex:367`, part of "Detail-field dictionaries (per
+    /// class, normative)") omits `placeholder-orphan` entirely -- unlike
+    /// every other class there, which each get an explicit argued reason.
+    /// This module follows the v1.9 worked example's `info` --
+    /// two independent reasons, not one:
+    /// (1) the same "newer, more detailed, internally-consistent section
+    /// wins over an older/thinner one" precedent this file's own
+    /// top-of-file doc comment already applies to `contrast`'s wire
+    /// spelling and the `geometry`/`geometry_emu` field-naming
+    /// contradiction; and
+    /// (2) the quick-reference card's own governing rule
+    /// (`appendix/appE.tex`, "Class quick-reference" section preamble)
+    /// states plainly that it is "intentionally redundant with the full
+    /// dictionaries above" -- a *projection* of the Severity-policy-
+    /// rationale subsection, not an independent normative source. Since
+    /// that source subsection never actually states a reason for
+    /// `placeholder-orphan` (the omission noted above), the quick-
+    /// reference's `warning` label has nothing underneath it to be a
+    /// projection *of* -- it is the one card entry the appendix's own
+    /// "redundant projection" self-description cannot actually back,
+    /// which further weakens it relative to the v1.9 example's concrete,
+    /// worked `(info)` case. `info` is also the more conservative
+    /// real-world reading: LR-A1 step 3's own "skip missing level" rule
+    /// means a layout-orphaned placeholder routinely still inherits real
+    /// geometry/formatting from the master (this module's own worked
+    /// example message: "master chain used") -- an advisory/provenance
+    /// fact (DX-REQ-8's own `info` definition) more often than a "visibly
+    /// defective" one (`warning`).
     ///
-    /// **Taxonomy only in this slice** -- no detector wired (mirrors
-    /// [`DiagnosticClass::UnsupportedFeature`]'s own pre-wiring state).
+    /// **Real detector wired**: `xenon_core::verify::
+    /// detect_placeholder_orphans`, over
+    /// [`xenon_layout::placeholder::resolve_placeholder_property`] (LR-A1
+    /// step 3's own generic matching/level-walk function, already real
+    /// for the geometry category) called with `master_tree: None` -- see
+    /// that function's own doc comment for the full wiring.
     PlaceholderOrphan,
     /// SPEC-01 §5 / B.4 / DM-A1 step 4 -- Appendix E's `duplicate-id`
     /// detail dictionary (`appendix/appE.tex:364-365`): a `p:cNvPr@id`
