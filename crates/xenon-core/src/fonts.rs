@@ -21,23 +21,30 @@
 //! Carlito, honestly documented on [`family_for_typeface`] itself, not
 //! silently).
 //!
-//! **Still not wired into rendering — a deliberately separate, later
-//! step, not an oversight**: `xenon_core::render`'s and
-//! `xenon_core::text`'s existing call sites still call [`carlito_face`]
-//! directly and unconditionally (`xenon_layout::shape::
-//! resolve_font_bytes_stub` also stays unconditionally `None`); nothing
-//! in this crate yet reads a run's own authored typeface name and
-//! threads a resolved [`FontFamily`] through to a [`resolve_face`] call.
-//! Every shape's text still renders in Carlito regardless of what the
-//! source `.pptx` actually names, the same honestly-stated posture this
-//! module doc comment has always taken for whatever the current gap is,
-//! until that follow-up lands (`font-intake-003`'s own "Consequences
-//! retired / still open" section). There is still no cmap union index,
-//! and still no Noto coverage set or Arimo (Arial's own Croscore
-//! substitute is blocked on an upstream variable-font-only publication
-//! this engine's font pipeline cannot instance yet — see
-//! [`family_for_typeface`]'s own doc comment and `font-intake-003`'s
-//! "Not adopted this round" section for the full account).
+//! **Wired into rendering, as of `font-intake-003`'s own follow-up
+//! landing**: `xenon_core::render`'s `run_font_bytes` and
+//! `xenon_core::text`'s `resolve_shape_run_styles`/
+//! `resolve_slide_run_styles` close the gap this module doc comment used
+//! to describe here — each run's own authored `a:latin` typeface (or,
+//! absent that, its shape's inherited theme major/minor font-scheme
+//! slot) is resolved through [`family_for_typeface`] into a real
+//! [`FontFamily`], threaded through `ResolvedRunStyle`, and rendered via
+//! [`resolve_face`] (after an optional host-font lookup, off by default
+//! per LR-REQ-24 — see [`host_face`]). A shape naming, say, `Times New
+//! Roman` genuinely renders in Tinos today, not [`carlito_face`]
+//! unconditionally. **Narrower, still-open remainder**:
+//! `xenon_layout::shape::resolve_font_bytes_stub` — a separate,
+//! lower-level seam in the `xenon-layout` crate, not on the call path
+//! either function above uses — still stays unconditionally `None`;
+//! nothing there resolves a typeface name to bytes on its own
+//! (`font-intake-003`'s own "Consequences retired / still open" section
+//! named this wiring as its immediate next step; this is that step,
+//! landed). There is still no cmap union index, and still no Noto
+//! coverage set or Arimo (Arial's own Croscore substitute is blocked on
+//! an upstream variable-font-only publication this engine's font
+//! pipeline cannot instance yet — see [`family_for_typeface`]'s own doc
+//! comment and `font-intake-003`'s "Not adopted this round" section for
+//! the full account).
 //!
 //! **[`FontSet`] (SPEC-04 §"FontSet and font resolution", LR-REQ-24..30;
 //! SPEC-16's FONT-A1/"Resolution & fallback"/fsType matrices) — added,

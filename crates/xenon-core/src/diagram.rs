@@ -43,8 +43,34 @@
 //!   [`crate::theme::resolve_scheme_color_name`] clrMap/scheme chain
 //!   every other scheme color uses; the `hueOff`/`satOff`/`lumOff`/
 //!   `alphaOff` child transforms dsp shapes carry (all authored `0` in
-//!   the fixture) are ignored, and a non-scheme fill (`a:srgbClr`, a
-//!   gradient, ...) resolves to `None` — absent, never fabricated.
+//!   the fixture) are ignored, and a non-scheme, non-picture fill
+//!   (`a:srgbClr`, `a:gradFill`, ...) resolves to `None` — absent, never
+//!   fabricated.
+//! - **`a:blipFill` picture fills** (confirmed against
+//!   `Test_Examples/pptx/poi_smartart-simple.pptx` slide 1's own
+//!   `ppt/diagrams/drawing1.xml`: one `dsp:sp` ellipse's direct `spPr`
+//!   child is `a:blipFill/a:blip@r:embed="rId1"`, not `a:solidFill`):
+//!   [`RawDspShape::fill_image_bytes`] is resolved eagerly, inside
+//!   [`load_dsp_shapes`], the one place that already holds both the
+//!   `Package` and the **drawing part's own name** in scope — the
+//!   `r:embed` id resolves against `ppt/diagrams/_rels/drawing1.xml.rels`
+//!   (that part's own rels file, confirmed to exist and carry exactly
+//!   this `rId1 -> ../media/image1.jpeg` edge), never the slide's, the
+//!   same "the part that authors the relationship owns the rels file
+//!   that resolves it" posture [`crate::image::resolve_slide_background_
+//!   image`] already established for `p:bgRef`. Reuses [`crate::image::
+//!   resolve_embed_bytes`] verbatim (made `pub(crate)` for this one new
+//!   caller) rather than a fourth copy of the same two-hop rel-graph
+//!   chain. `a:blip/a:grayscl` is read too ([`RawDspShape::
+//!   fill_image_grayscale`]), the same bit [`crate::theme::
+//!   shape_blip_fill_grayscl`] reads for an ordinary shape's own blip.
+//!   Still narrow: `a:blipFill`'s own `a:srcRect` crop / `a:stretch/
+//!   a:fillRect` insets / `a:tile` are not read (`ImageCrop::NONE` at
+//!   the paint-additions call site, [`crate::render::
+//!   diagram_paint_additions`]'s own doc comment) — the identical scope
+//!   limit [`crate::image::resolve_shape_blip_fill_bytes`]'s own doc
+//!   comment already discloses for a plain `p:sp`'s direct `a:blipFill`,
+//!   not a new gap this slice introduces.
 //! - **Text**: plain per-run text + directly-authored `a:rPr@sz` only,
 //!   painted by [`crate::render`]'s diagram paint additions the same
 //!   top-left-inset way table cell text is — **not** the authored
@@ -73,6 +99,7 @@ use xenon_xml::emit::UnknownBag;
 use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::{RawKind, RawTree};
 
+use crate::image::resolve_embed_bytes;
 use crate::shape_kind::{preset_name_kind, slide_diagram_frames};
 use crate::theme::{resolve_scheme_color_name, ClrMap, ColorScheme};
 
@@ -96,8 +123,29 @@ pub struct ResolvedDiagramShape {
     /// everywhere else.
     pub kind: PathKind,
     /// `dsp:spPr/a:solidFill/a:schemeClr@val`, resolved; `None` for an
-    /// absent/non-scheme/unresolvable fill (paints nothing).
+    /// absent/non-scheme/unresolvable fill (paints nothing) **and** for a
+    /// shape whose direct fill is [`Self::fill_image_bytes`] instead (the
+    /// two are mutually exclusive per ECMA's `EG_FillProperties` choice
+    /// group — a real fixture `dsp:sp` authors at most one of `spPr`'s
+    /// `a:solidFill`/`a:blipFill`/... direct children).
     pub fill: Option<ResolvedColor>,
+    /// `dsp:spPr/a:blipFill/a:blip@r:embed`, already resolved to the
+    /// target media part's raw, still-encoded bytes (via [`crate::image::
+    /// resolve_embed_bytes`], against the **drawing part's own** rels —
+    /// see the module doc comment). `None` for a shape with no direct
+    /// `a:blipFill`, an `r:link`-only blip, or a dangling/external/
+    /// self-loop/missing-part rel — same "absent, never fabricated"
+    /// posture as [`Self::fill`]. Takes priority over [`Self::fill`] at
+    /// paint time exactly the way [`crate::image::resolve_slide_images`]'s
+    /// own entries take priority over an ordinary shape's `fills` entry
+    /// (`xenon_raster::render::paint_scene`'s own per-shape `images`
+    /// lookup, unmodified by this addition).
+    pub fill_image_bytes: Option<Vec<u8>>,
+    /// `dsp:spPr/a:blipFill/a:blip/a:grayscl` presence, the same bit
+    /// [`crate::theme::shape_blip_fill_grayscl`] reads for an ordinary
+    /// shape's own blip — `false` (never applied) whenever
+    /// [`Self::fill_image_bytes`] is `None`.
+    pub fill_image_grayscale: bool,
     /// `dsp:spPr/a:ln/a:solidFill/a:schemeClr@val`, resolved; `None`
     /// paints no stroke (the raster default-hairline mechanism only
     /// engages for shapes with a stroke color entry).
@@ -205,6 +253,13 @@ pub fn resolve_slide_diagrams(
                             b: rgb.b,
                             a: 255,
                         }),
+                    // Already resolved to bytes back in `load_dsp_shapes`
+                    // (needs the drawing part's own name + `package`, not
+                    // `clr_map`/`scheme` — a plain field carry, not a
+                    // color-resolution step like `fill`/`line`/
+                    // `text_color` above/below).
+                    fill_image_bytes: s.fill_image_bytes,
+                    fill_image_grayscale: s.fill_image_grayscale,
                     line: s
                         .line_scheme
                         .as_deref()
@@ -235,12 +290,21 @@ pub fn resolve_slide_diagrams(
 
 /// The still-raw (scheme names, not colors) form [`load_dsp_shapes`]
 /// extracts, private to this module — [`resolve_slide_diagrams`] is the
-/// only consumer and resolves it immediately.
+/// only consumer and resolves it immediately. `fill_image_bytes`/
+/// `fill_image_grayscale` are the one exception to "still raw": unlike
+/// the scheme-name fields (which need `clr_map`/`scheme`, only in scope
+/// in [`resolve_slide_diagrams`]), a blip's `r:embed` needs the
+/// **drawing part's own name** plus the `Package` — both already in
+/// scope right here in [`load_dsp_shapes`]/[`read_dsp_sp`], so resolving
+/// eagerly avoids threading a third context value an extra layer out for
+/// no benefit.
 struct RawDspShape {
     off_emu: (i64, i64),
     ext_emu: (i64, i64),
     prst: Option<String>,
     fill_scheme: Option<String>,
+    fill_image_bytes: Option<Vec<u8>>,
+    fill_image_grayscale: bool,
     line_scheme: Option<String>,
     font_scheme: Option<String>,
     paragraphs: Vec<Vec<DiagramRun>>,
@@ -253,7 +317,11 @@ struct RawDspShape {
 /// [`crate::image`]'s `resolve_embed_bytes` already uses (dangling/
 /// external/self-loop edges all resolve `None` there). `None` anywhere
 /// degrades the whole frame to unpainted — see
-/// [`resolve_slide_diagrams`]'s own doc comment.
+/// [`resolve_slide_diagrams`]'s own doc comment. `drawing_part_name` is
+/// threaded into [`dsp_shapes_in_drawing`] so each `dsp:sp`'s own
+/// `a:blipFill@r:embed` (if any) resolves against **this part's own**
+/// rels file, not the slide's — see the module doc comment's blipFill
+/// section.
 fn load_dsp_shapes(
     package: &Package,
     slide_part_name: &str,
@@ -273,7 +341,11 @@ fn load_dsp_shapes(
         .edge(slide_part_name, &drawing_rid)?
         .navigable_target()?;
     let drawing_tree = package.part(drawing_part_name)?.xml(xml_limits).ok()?;
-    Some(dsp_shapes_in_drawing(drawing_tree))
+    Some(dsp_shapes_in_drawing(
+        drawing_tree,
+        package,
+        drawing_part_name,
+    ))
 }
 
 /// Walk `dsp:drawing/dsp:spTree`'s **direct** `dsp:sp` children (see the
@@ -281,7 +353,14 @@ fn load_dsp_shapes(
 /// with no parseable `a:xfrm` off+ext is skipped entirely — there is
 /// nothing to place it with (same "skipped rather than fabricated"
 /// posture as every other missing-transform site in this workspace).
-fn dsp_shapes_in_drawing(tree: &RawTree) -> Vec<RawDspShape> {
+/// `package`/`drawing_part_name` pass straight through to
+/// [`read_dsp_sp`], needed only for that function's own blipFill-bytes
+/// resolution.
+fn dsp_shapes_in_drawing(
+    tree: &RawTree,
+    package: &Package,
+    drawing_part_name: &str,
+) -> Vec<RawDspShape> {
     let Some(sp_tree) = find_first_by_local_name(tree, tree.root_index(), b"spTree") else {
         return Vec::new();
     };
@@ -296,7 +375,7 @@ fn dsp_shapes_in_drawing(tree: &RawTree) -> Vec<RawDspShape> {
         if local_tag(name) != b"sp" {
             continue;
         }
-        if let Some(shape) = read_dsp_sp(tree, child) {
+        if let Some(shape) = read_dsp_sp(tree, child, package, drawing_part_name) {
             out.push(shape);
         }
     }
@@ -304,8 +383,15 @@ fn dsp_shapes_in_drawing(tree: &RawTree) -> Vec<RawDspShape> {
 }
 
 /// One `dsp:sp` -> [`RawDspShape`]; `None` without a complete
-/// `spPr/a:xfrm` (off **and** ext).
-fn read_dsp_sp(tree: &RawTree, sp: usize) -> Option<RawDspShape> {
+/// `spPr/a:xfrm` (off **and** ext). `package`/`drawing_part_name` are
+/// used only for [`RawDspShape::fill_image_bytes`]'s own `r:embed` ->
+/// [`resolve_embed_bytes`] lookup.
+fn read_dsp_sp(
+    tree: &RawTree,
+    sp: usize,
+    package: &Package,
+    drawing_part_name: &str,
+) -> Option<RawDspShape> {
     let sp_pr = direct_child_by_local(tree, sp, b"spPr")?;
     let xfrm = direct_child_by_local(tree, sp_pr, b"xfrm")?;
     let off = direct_child_by_local(tree, xfrm, b"off")?;
@@ -327,6 +413,24 @@ fn read_dsp_sp(tree: &RawTree, sp: usize) -> Option<RawDspShape> {
     // whenever the fill choice is absent.
     let fill_scheme = direct_child_by_local(tree, sp_pr, b"solidFill")
         .and_then(|n| scheme_color_name_in(tree, n));
+    // Picture fill: spPr's own DIRECT blipFill child (mutually exclusive
+    // with `solidFill` above per ECMA's `EG_FillProperties` choice group —
+    // a real `dsp:sp` authors at most one). `a:blip@r:embed` resolves
+    // against `drawing_part_name`'s own rels (see this function's own doc
+    // comment); an `r:link`-only blip, or an embed rid that does not
+    // resolve to a real media part, leaves `fill_image_bytes` `None` —
+    // same "absent, never fabricated" posture as `fill_scheme`.
+    let blip_fill = direct_child_by_local(tree, sp_pr, b"blipFill");
+    let blip = blip_fill.and_then(|bf| direct_child_by_local(tree, bf, b"blip"));
+    let fill_image_bytes = blip
+        .and_then(|b| element_attr_utf8(tree, b, b"r:embed"))
+        .and_then(|rid| resolve_embed_bytes(package, drawing_part_name, &rid));
+    // `a:blip/a:grayscl` presence -- the same bit
+    // `crate::theme::shape_blip_fill_grayscl` reads for an ordinary
+    // shape's own blip, applied only when there is a real resolved image
+    // to apply it to.
+    let fill_image_grayscale = fill_image_bytes.is_some()
+        && blip.is_some_and(|b| direct_child_by_local(tree, b, b"grayscl").is_some());
     let line_scheme = direct_child_by_local(tree, sp_pr, b"ln")
         .and_then(|ln| direct_child_by_local(tree, ln, b"solidFill"))
         .and_then(|n| scheme_color_name_in(tree, n));
@@ -353,6 +457,8 @@ fn read_dsp_sp(tree: &RawTree, sp: usize) -> Option<RawDspShape> {
         ext_emu,
         prst,
         fill_scheme,
+        fill_image_bytes,
+        fill_image_grayscale,
         line_scheme,
         font_scheme,
         paragraphs,
@@ -515,6 +621,112 @@ mod tests {
         bag
     }
 
+    const CT_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Default Extension="png" ContentType="image/png"/>
+</Types>"#;
+
+    const PKG_RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>
+</Relationships>"#;
+
+    /// Deterministic stored-only single-disk ZIP -- copied verbatim from
+    /// `xenon-model/tests/package_read.rs`'s own `build_zip` (the
+    /// established, already-proven pattern every OPC-building test in
+    /// this workspace uses; there is no shared `tests/common` module to
+    /// import it from, since integration test files are separate crates
+    /// -- Rust's own limitation, not a decision to duplicate; the same
+    /// note `crate::image`'s own test-module copy already carries).
+    fn build_zip(members: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for (name, data) in members {
+            let lho = u32::try_from(out.len()).expect("small archive");
+            let size = u32::try_from(data.len()).expect("small member");
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // method 0 = Stored
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0x0021u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(data);
+            cd.extend_from_slice(b"PK\x01\x02");
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0x0021u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&size.to_le_bytes());
+            cd.extend_from_slice(&size.to_le_bytes());
+            cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&lho.to_le_bytes());
+            cd.extend_from_slice(name.as_bytes());
+        }
+        let cd_offset = u32::try_from(out.len()).expect("small archive");
+        let cd_size = u32::try_from(cd.len()).expect("small archive");
+        out.extend_from_slice(&cd);
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(members.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(members.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    /// A real, minimal, in-memory `.pptx`-shaped OPC package whose
+    /// **`ppt/diagrams/drawing1.xml`** part (not the slide) owns a rels
+    /// file linking `rId1` to a real media part -- opened through the
+    /// real `xenon_opc`/`xenon_model` machinery, the same "exercise real
+    /// rel-graph edges honestly" posture `crate::image`'s own
+    /// `package_with_one_image` test helper already documents. Deliberately
+    /// gives the SLIDE part no rels of its own at all (only `_rels/.rels`
+    /// exists package-wide besides the drawing's), so any test resolving
+    /// `rId1` successfully through this package's slide part name would be
+    /// proof of a real bug (resolving against the wrong part's rels) --
+    /// the exact confusion the module doc comment's blipFill section
+    /// warns against.
+    fn package_with_drawing_and_one_image(media_bytes: &[u8]) -> (Package, &'static str) {
+        let drawing_rels: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image1.png"/>
+</Relationships>"#;
+        let members: Vec<(&str, &[u8])> = vec![
+            ("[Content_Types].xml", CT_XML),
+            ("_rels/.rels", PKG_RELS),
+            ("ppt/presentation.xml", b"<x/>"),
+            ("ppt/diagrams/drawing1.xml", b"<x/>"),
+            ("ppt/diagrams/_rels/drawing1.xml.rels", drawing_rels),
+            ("ppt/media/image1.png", media_bytes),
+        ];
+        let bytes = build_zip(&members);
+        let package = Package::open(
+            &bytes,
+            &xenon_opc::container::OpcLimits::default(),
+            &XmlLimits::default(),
+        )
+        .expect("a minimal, well-formed package must open");
+        (package, "/ppt/diagrams/drawing1.xml")
+    }
+
     /// Byte-for-byte the driving fixture's own `a:graphic` subtree
     /// (`lo_oox_smartart-groupshape.pptx` slide1, "Diagram 3").
     const FIXTURE_GRAPHIC_XML: &[u8] = br#"<a:graphic>
@@ -559,7 +771,12 @@ mod tests {
     #[test]
     fn dsp_shapes_in_drawing_reads_geometry_colors_and_text() {
         let tree = RawTree::parse(MINI_DRAWING_XML, &XmlLimits::default()).expect("parses");
-        let shapes = dsp_shapes_in_drawing(&tree);
+        // Neither `dsp:sp` here authors a `blipFill`, so this test needs
+        // no real media part -- an empty-media package still exercises
+        // the real `package`/`drawing_part_name` plumbing the function
+        // signature now requires.
+        let (package, drawing_part_name) = package_with_drawing_and_one_image(b"unused");
+        let shapes = dsp_shapes_in_drawing(&tree, &package, drawing_part_name);
         assert_eq!(shapes.len(), 2);
 
         let a = &shapes[0];
@@ -595,6 +812,11 @@ mod tests {
         );
         assert_eq!(b.line_scheme, None, "no a:ln authored at all");
         assert_eq!(b.font_scheme, None, "no dsp:style authored at all");
+        assert_eq!(
+            b.fill_image_bytes, None,
+            "neither shape here authors a:blipFill at all"
+        );
+        assert!(!b.fill_image_grayscale);
         assert_eq!(b.paragraphs[0][0].text, "B");
         assert_eq!(b.paragraphs[0][0].sz_centipt, None);
     }
@@ -603,7 +825,73 @@ mod tests {
     fn dsp_shapes_skip_an_sp_with_no_xfrm() {
         let xml = br#"<dsp:drawing xmlns:dsp="urn:d" xmlns:a="urn:a"><dsp:spTree><dsp:sp><dsp:spPr/></dsp:sp></dsp:spTree></dsp:drawing>"#;
         let tree = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
-        assert!(dsp_shapes_in_drawing(&tree).is_empty());
+        let (package, drawing_part_name) = package_with_drawing_and_one_image(b"unused");
+        assert!(dsp_shapes_in_drawing(&tree, &package, drawing_part_name).is_empty());
+    }
+
+    /// Byte-for-byte the driving fixture's own fourth `dsp:sp` (the
+    /// unlabeled ellipse, `Test_Examples/pptx/poi_smartart-simple.pptx`
+    /// slide 1's own `ppt/diagrams/drawing1.xml`), confirming the exact
+    /// gap this ticket closes: `spPr`'s direct fill child is `a:blipFill`,
+    /// not `a:solidFill`.
+    const BLIP_FILL_DRAWING_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<dsp:drawing xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" xmlns:dsp="http://schemas.microsoft.com/office/drawing/2008/diagram" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><dsp:spTree><dsp:sp modelId="{B0DF3F4E-A375-EB49-AB27-EE2F66D1C44E}"><dsp:nvSpPr><dsp:cNvPr id="0" name=""/><dsp:cNvSpPr/></dsp:nvSpPr><dsp:spPr><a:xfrm><a:off x="259428" y="225551"/><a:ext cx="488696" cy="488696"/></a:xfrm><a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom><a:blipFill rotWithShape="0"><a:blip xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:embed="rId1"/><a:stretch><a:fillRect l="-25000" r="-25000"/></a:stretch></a:blipFill><a:ln w="12700"><a:solidFill><a:schemeClr val="lt1"/></a:solidFill></a:ln></dsp:spPr><dsp:txBody><a:bodyPr/><a:lstStyle/><a:p><a:endParaRPr lang="en-GB"/></a:p></dsp:txBody></dsp:sp></dsp:spTree></dsp:drawing>"#;
+
+    #[test]
+    fn dsp_shapes_in_drawing_resolves_a_blip_fills_bytes_against_the_drawing_parts_own_rels() {
+        let tree = RawTree::parse(BLIP_FILL_DRAWING_XML, &XmlLimits::default()).expect("parses");
+        let media_bytes = b"not really a jpeg, just raw bytes to round-trip".to_vec();
+        let (package, drawing_part_name) = package_with_drawing_and_one_image(&media_bytes);
+        let shapes = dsp_shapes_in_drawing(&tree, &package, drawing_part_name);
+        assert_eq!(shapes.len(), 1);
+        let s = &shapes[0];
+        assert_eq!(s.off_emu, (259428, 225551));
+        assert_eq!(s.prst.as_deref(), Some("ellipse"));
+        assert_eq!(
+            s.fill_scheme, None,
+            "a:blipFill is the direct fill child here, not a:solidFill -- \
+             the two are mutually exclusive"
+        );
+        assert_eq!(
+            s.fill_image_bytes.as_deref(),
+            Some(media_bytes.as_slice()),
+            "the blip's r:embed must resolve through the DRAWING part's \
+             own rels (this test's fixture package gives the slide no \
+             rels at all -- only ppt/diagrams/_rels/drawing1.xml.rels \
+             carries rId1)"
+        );
+        assert!(
+            !s.fill_image_grayscale,
+            "no a:grayscl authored on this blip"
+        );
+        assert_eq!(
+            s.line_scheme.as_deref(),
+            Some("lt1"),
+            "the a:ln-nested schemeClr is unaffected by the fill kind"
+        );
+    }
+
+    #[test]
+    fn dsp_shapes_blip_fill_grayscl_is_read_when_authored() {
+        let xml = br#"<dsp:drawing xmlns:dsp="urn:d" xmlns:a="urn:a"><dsp:spTree><dsp:sp><dsp:spPr><a:xfrm><a:off x="1" y="2"/><a:ext cx="3" cy="4"/></a:xfrm><a:blipFill><a:blip xmlns:r="urn:r" r:embed="rId1"><a:grayscl/></a:blip></a:blipFill></dsp:spPr></dsp:sp></dsp:spTree></dsp:drawing>"#;
+        let tree = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
+        let media_bytes = b"img".to_vec();
+        let (package, drawing_part_name) = package_with_drawing_and_one_image(&media_bytes);
+        let shapes = dsp_shapes_in_drawing(&tree, &package, drawing_part_name);
+        assert_eq!(shapes.len(), 1);
+        assert_eq!(shapes[0].fill_image_bytes.as_deref(), Some(media_bytes.as_slice()));
+        assert!(shapes[0].fill_image_grayscale);
+    }
+
+    #[test]
+    fn dsp_shapes_blip_fill_with_a_dangling_rid_resolves_to_no_image_never_fabricated() {
+        let xml = br#"<dsp:drawing xmlns:dsp="urn:d" xmlns:a="urn:a"><dsp:spTree><dsp:sp><dsp:spPr><a:xfrm><a:off x="1" y="2"/><a:ext cx="3" cy="4"/></a:xfrm><a:blipFill><a:blip xmlns:r="urn:r" r:embed="rIdNoSuchRel"/></a:blipFill></dsp:spPr></dsp:sp></dsp:spTree></dsp:drawing>"#;
+        let tree = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
+        let (package, drawing_part_name) = package_with_drawing_and_one_image(b"unused");
+        let shapes = dsp_shapes_in_drawing(&tree, &package, drawing_part_name);
+        assert_eq!(shapes.len(), 1);
+        assert_eq!(shapes[0].fill_image_bytes, None);
+        assert!(!shapes[0].fill_image_grayscale);
     }
 
     #[test]

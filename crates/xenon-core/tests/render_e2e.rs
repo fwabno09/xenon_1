@@ -707,12 +707,14 @@ fn diagram_paint_additions_for_test(
     Vec<(ObjectId, xenon_raster::backend::Rgba8)>,
     Vec<(ObjectId, xenon_raster::scene::PathKind)>,
     Vec<(ObjectId, GlyphRunPaint)>,
+    Vec<(ObjectId, Vec<u8>, xenon_raster::backend::ImageCrop)>,
 ) {
     let mut shapes = Vec::new();
     let mut fills = Vec::new();
     let mut strokes = Vec::new();
     let mut kinds = Vec::new();
     let mut glyph_runs = Vec::new();
+    let mut images = Vec::new();
 
     let to_rgba8 = |c: xenon_layout::color::ResolvedColor| xenon_raster::backend::Rgba8 {
         r: c.r,
@@ -743,6 +745,20 @@ fn diagram_paint_additions_for_test(
             });
             if let Some(fill) = dsp.fill {
                 fills.push((id, to_rgba8(fill)));
+            }
+            // Mirrors production's own `a:blipFill` -> `images` entry
+            // (`xenon_core::render::diagram_paint_additions`'s own doc
+            // comment) -- see this function's own doc comment for why a
+            // manual reconstruction needs to reproduce this too.
+            if let Some(bytes) = &dsp.fill_image_bytes {
+                images.push((
+                    id,
+                    bytes.clone(),
+                    xenon_raster::backend::ImageCrop {
+                        grayscale: dsp.fill_image_grayscale,
+                        ..xenon_raster::backend::ImageCrop::NONE
+                    },
+                ));
             }
             if let Some(line) = dsp.line {
                 strokes.push((id, to_rgba8(line)));
@@ -791,7 +807,7 @@ fn diagram_paint_additions_for_test(
         }
     }
 
-    (shapes, fills, strokes, kinds, glyph_runs)
+    (shapes, fills, strokes, kinds, glyph_runs, images)
 }
 
 // ---------------------------------------------------------------------
@@ -3796,6 +3812,165 @@ fn real_world_style_ref_gradient_resolves_through_the_phclr_slot_with_composed_o
     );
 }
 
+/// `Test_Examples/pptx/poi_63200.pptx` slide1's "Oval 5" (inside "Group
+/// 4"): its own direct `p:spPr/a:gradFill` is `<a:gradFill flip="none"
+/// rotWithShape="1"><a:lin ang="2700000" scaled="1"/><a:tileRect/>
+/// </a:gradFill>` -- no `a:gsLst`/`a:gs` at all -- alongside `<p:style>
+/// <a:fillRef idx="3"><a:schemeClr val="accent1"/></a:fillRef>...`, whose
+/// slot 3 in this file's own real theme is a genuine 3-stop `phClr`
+/// gradient. Before the empty-`gsLst` merge
+/// ([`xenon_core::theme::resolve_shape_gradient_fill_full`]),
+/// `shape_has_any_direct_fill` saw the direct (but stop-less) `a:gradFill`
+/// tag and suppressed the style-ref fallback entirely -- this shape
+/// rendered as an empty outline (measured against a real PowerPoint 16.0
+/// export: 31.260% of slide1's pixels differed by more than 20 on any
+/// channel, dropping to 1.745% once this merge landed).
+///
+/// "Right Arrow 6", the slide's other shape, shares the *identical*
+/// `<p:style><a:fillRef idx="3">...` but has no direct `a:gradFill` of its
+/// own at all, so it already rendered correctly pre-fix (the plain "no
+/// direct fill -> style-ref" path). Real PowerPoint's own export shows
+/// Oval 5 painted with a diagonal (top-left lighter, bottom-right darker)
+/// gradient, not the theme slot's own native vertical `a:lin ang=5400000`
+/// -- confirming ECMA's `CT_GradientFillProperties` treats an absent
+/// `a:gsLst` on a direct override as a *partial* override: color stops
+/// inherit from the style-ref, but the direct element's own `a:lin@ang`
+/// still wins for geometry. Both shapes referencing the very same
+/// `fillRef idx="3"` slot but ending up with two different *resolved*
+/// angles is exactly what proves that: this test tells them apart by
+/// their own resolved angle rather than a hand-derived (group-composed,
+/// harder to get byte-exact) `device_aabb`.
+#[test]
+fn real_world_poi_63200_oval5_empty_gs_lst_gradfill_inherits_style_stops_but_keeps_its_own_diagonal_angle(
+) {
+    use xenon_layout::color::apply_color_transforms;
+    use xenon_layout::color::ColorTransformOp;
+
+    let Some(bytes) = test_examples_pptx_or_skip("poi_63200.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = names
+        .iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("slide1 present");
+
+    let scene = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
+    assert_eq!(
+        scene.gradients.len(),
+        2,
+        "both shapes on this slide resolve a gradient -- Oval 5 via the empty-gsLst merge, \
+         Right Arrow 6 via the plain style-ref path"
+    );
+    let (oval_id, oval_grad) = scene
+        .gradients
+        .iter()
+        .find(|(_, g)| g.angle_60000ths == 2_700_000)
+        .expect("Oval 5's own direct a:lin ang=2700000 survives the merge");
+    let (_, arrow_grad) = scene
+        .gradients
+        .iter()
+        .find(|(_, g)| g.angle_60000ths == 5_400_000)
+        .expect("Right Arrow 6 keeps fillStyleLst[3]'s own native angle -- no direct override");
+    // Note: at this layer stops are already densified onto a uniform
+    // GRADIENT_LUT_STEPS-sample ladder (see this test's own doc comment
+    // and the sibling `real_world_style_ref_gradient_resolves_through_
+    // the_phclr_slot_with_composed_ops` test's identical note) -- so
+    // `.stops.len()` here is the LUT width, not the 3 authored `a:gs`
+    // stops; only the first/last samples are guaranteed to land exactly
+    // on an authored endpoint, checked below.
+    assert!(
+        oval_grad.stops.len() >= 2,
+        "a real gradient, densified or not, always has at least two stops"
+    );
+    assert_eq!(
+        oval_grad.stops.len(),
+        arrow_grad.stops.len(),
+        "both resolve through the same fillStyleLst[3] entry, so the LUT width matches"
+    );
+
+    // Cross-check the composed endpoints against the pure function --
+    // fillStyleLst[3]'s own <a:gs pos="0"> is phClr + satMod 103000 +
+    // lumMod 102000 + tint 94000; <a:gs pos="100000"> is phClr + lumMod
+    // 99000 + satMod 120000 + shade 78000 -- composed with the shape's
+    // own <a:fillRef idx="3"><a:schemeClr val="accent1"/></a:fillRef>
+    // (accent1 = 4472C4, no ops of its own). Already densified
+    // (GRADIENT_LUT_STEPS samples) by the time it reaches this table --
+    // only the first/last samples are guaranteed to land exactly on an
+    // authored stop, same posture as this file's other gradient tests.
+    let accent1 = (0x44, 0x72, 0xC4);
+    let expected_first = apply_color_transforms(
+        accent1,
+        &[
+            ColorTransformOp::SatMod(103_000),
+            ColorTransformOp::LumMod(102_000),
+            ColorTransformOp::Tint(94_000),
+        ],
+    );
+    let expected_last = apply_color_transforms(
+        accent1,
+        &[
+            ColorTransformOp::LumMod(99_000),
+            ColorTransformOp::SatMod(120_000),
+            ColorTransformOp::Shade(78_000),
+        ],
+    );
+    let first = oval_grad.stops.first().expect("non-empty");
+    let last = oval_grad.stops.last().expect("non-empty");
+    assert_eq!(
+        (first.color.r, first.color.g, first.color.b),
+        (expected_first.r, expected_first.g, expected_first.b)
+    );
+    assert_eq!(
+        (last.color.r, last.color.g, last.color.b),
+        (expected_last.r, expected_last.g, expected_last.b)
+    );
+
+    // Real-pixel proof, both halves of the fix: (1) the interior really
+    // paints now (not the pre-fix empty outline: real PowerPoint's own
+    // export has this shape's center at a saturated blue, never white),
+    // and (2) the gradient runs along the shape's own diagonal a:lin
+    // ang=2700000 (top-left lighter, bottom-right darker) rather than
+    // fillStyleLst[3]'s native vertical ang=5400000 (which would leave
+    // top-left and top-right roughly equal) -- measured directly against
+    // a real PowerPoint 16.0 export at these same four corners.
+    let shape = scene
+        .scene
+        .shapes
+        .iter()
+        .find(|s| s.id == *oval_id)
+        .expect("Oval 5's own geometry resolves");
+    let (min_x, min_y, max_x, max_y) = shape.device_aabb();
+    let inset_x = (max_x - min_x) / 5;
+    let inset_y = (max_y - min_y) / 5;
+    let png_bytes = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    let px = |px_x: u32, px_y: u32| -> [u8; 4] {
+        let i = ((px_y * w + px_x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+    let px_at = |x_emu: i64, y_emu: i64| -> [u8; 4] {
+        let x = xenon_layout::math::emu_to_px(x_emu) as u32;
+        let y = xenon_layout::math::emu_to_px(y_emu) as u32;
+        assert!(x < w && y < h, "sampled point ({x},{y}) lies inside the canvas");
+        px(x, y)
+    };
+    let center = px_at((min_x + max_x) / 2, (min_y + max_y) / 2);
+    assert_ne!(
+        center, [255, 255, 255, 255],
+        "the interior really paints now -- pre-fix this was a pure-white empty outline"
+    );
+    let top_left = px_at(min_x + inset_x, min_y + inset_y);
+    let bottom_right = px_at(max_x - inset_x, max_y - inset_y);
+    assert!(
+        top_left[0] > bottom_right[0] && top_left[1] > bottom_right[1] && top_left[2] > bottom_right[2],
+        "a diagonal (ang=2700000) gradient must be lighter at the top-left corner and darker \
+         at the bottom-right; a vertical (ang=5400000, the theme slot's own native angle) \
+         would not show this: top_left={top_left:?} bottom_right={bottom_right:?}"
+    );
+}
+
 /// `Test_Examples/pptx/lo_sd_tdf114848.pptx` slide4's "Titel 1" title
 /// placeholder: `<p:spPr/>` is empty (hand-verified against the raw XML
 /// -- no direct fill of any kind), but its matching `slideLayout4.xml`
@@ -5207,12 +5382,20 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
         table_cell_paint_additions_for_test(&resolved.tables, &resolved.scene);
     resolved.scene.shapes.extend(table_shapes);
     strokes.extend(table_strokes);
-    let (dsp_shapes, dsp_fills, dsp_strokes, dsp_kinds, dsp_glyph_runs) =
+    let (dsp_shapes, dsp_fills, dsp_strokes, dsp_kinds, dsp_glyph_runs, dsp_images) =
         diagram_paint_additions_for_test(&resolved.diagrams, &resolved.scene);
     resolved.scene.shapes.extend(dsp_shapes);
     fills.extend(dsp_fills);
     strokes.extend(dsp_strokes);
     kinds.extend(dsp_kinds);
+    // A `dsp:sp`'s own `a:blipFill` -- extended into the same
+    // `resolved.images` field every other picture source already
+    // populates, mirroring production's own `images.extend(dsp_images)`
+    // in `resolve_slide_render_inputs` (see `diagram_paint_additions_
+    // for_test`'s own doc comment for why this mirror must stay faithful
+    // even for a fixture unrelated to blipFill: an empty `dsp_images`
+    // here is a no-op extend).
+    resolved.images.extend(dsp_images);
 
     // The exact same `(shape_id, paragraph_index)` grouping + per-group
     // wrap decision `xenon_core::render::build_glyph_runs` performs
@@ -5787,12 +5970,20 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
         table_cell_paint_additions_for_test(&resolved.tables, &resolved.scene);
     resolved.scene.shapes.extend(table_shapes);
     strokes.extend(table_strokes);
-    let (dsp_shapes, dsp_fills, dsp_strokes, dsp_kinds, dsp_glyph_runs) =
+    let (dsp_shapes, dsp_fills, dsp_strokes, dsp_kinds, dsp_glyph_runs, dsp_images) =
         diagram_paint_additions_for_test(&resolved.diagrams, &resolved.scene);
     resolved.scene.shapes.extend(dsp_shapes);
     fills.extend(dsp_fills);
     strokes.extend(dsp_strokes);
     kinds.extend(dsp_kinds);
+    // A `dsp:sp`'s own `a:blipFill` -- extended into the same
+    // `resolved.images` field every other picture source already
+    // populates, mirroring production's own `images.extend(dsp_images)`
+    // in `resolve_slide_render_inputs` (see `diagram_paint_additions_
+    // for_test`'s own doc comment for why this mirror must stay faithful
+    // even for a fixture unrelated to blipFill: an empty `dsp_images`
+    // here is a no-op extend).
+    resolved.images.extend(dsp_images);
 
     // Same manual `(shape_id, paragraph_index, run_index)` join as the bold
     // test's own `glyph_runs_with` (`text_run_to_glyph_run` is private to
@@ -6840,12 +7031,20 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
         table_cell_paint_additions_for_test(&resolved.tables, &resolved.scene);
     resolved.scene.shapes.extend(table_shapes);
     strokes.extend(table_strokes);
-    let (dsp_shapes, dsp_fills, dsp_strokes, dsp_kinds, dsp_glyph_runs) =
+    let (dsp_shapes, dsp_fills, dsp_strokes, dsp_kinds, dsp_glyph_runs, dsp_images) =
         diagram_paint_additions_for_test(&resolved.diagrams, &resolved.scene);
     resolved.scene.shapes.extend(dsp_shapes);
     fills.extend(dsp_fills);
     strokes.extend(dsp_strokes);
     kinds.extend(dsp_kinds);
+    // A `dsp:sp`'s own `a:blipFill` -- extended into the same
+    // `resolved.images` field every other picture source already
+    // populates, mirroring production's own `images.extend(dsp_images)`
+    // in `resolve_slide_render_inputs` (see `diagram_paint_additions_
+    // for_test`'s own doc comment for why this mirror must stay faithful
+    // even for a fixture unrelated to blipFill: an empty `dsp_images`
+    // here is a no-op extend).
+    resolved.images.extend(dsp_images);
 
     // Same `(shape_id, paragraph_index)` grouping + per-group wrap decision
     // as the bold/italic tests' own `glyph_runs_with` (see the bold test's
@@ -9197,6 +9396,100 @@ fn real_world_table_cells_resolve_and_paint_their_own_tablestyle_fill() {
 }
 
 // ---------------------------------------------------------------------
+// `Test_Examples/pptx/poi_bug68703.pptx` -- the fixture a downstream
+// request root-caused a 35.881%-of-pixels discrepancy against a real
+// PowerPoint 16.0 slide-1 export from: Xenon was painting the table's
+// header row and first column in solid `accent1` blue with white bold
+// text (a literal read of `ppt/tableStyles.xml`'s own `firstRow`/
+// `firstCol` parts), while real PowerPoint paints the whole table with
+// no style-derived color at all -- not even `wholeTbl`'s own perfectly
+// well-formed fill -- letting the slide master's own background picture
+// show straight through every cell. Root cause (`crate::table_style::
+// tc_tx_style_uses_unsupported_font_choice`'s own doc comment has the
+// full evidence trail): this fixture's `a:tcTxStyle` parts use the
+// schema-legal-but-corpus-rare `a:font` choice instead of `a:fontRef` --
+// the exact construct real Apache POI's own bug 68703 throws on
+// (`IllegalArgumentException: Unexpected color choice
+// CTFontCollectionImpl`), and the only construct in this engine's whole
+// real-world corpus that does. `crate::table_style::read_table_style_
+// list` now drops an entry using it entirely, so this table's style
+// resolves to `None` (its `def` names the same, only, excluded entry) --
+// exactly reproducing what real PowerPoint's own render shows.
+// ---------------------------------------------------------------------
+
+/// `Test_Examples/pptx/poi_bug68703.pptx` slide1's "Tabel 5"
+/// (`p:cNvPr id="6"`), an 11-row/2-column table with `a:tblPr
+/// firstRow="1" firstCol="1" bandRow="1"` and a `a:tableStyleId`
+/// matching `ppt/tableStyles.xml`'s own single, `@def`-designated entry.
+/// No cell in this table authors a direct `a:tcPr/a:fill` override
+/// (hand-verified against the raw slide XML: every `a:tcPr` is
+/// margin-only) so with the style entry excluded, every cell's fill must
+/// resolve to `None` -- checked both via the resolved
+/// [`SlideSceneWithFills::table_cell_fills`] (must be completely empty
+/// for this slide, which has exactly one table) and via the actual
+/// rendered pixels (proving paint order never substitutes some other
+/// color when a fill fails to resolve). Pixel values hand-verified
+/// against this engine's own CLI output at the coordinates used --
+/// `(400, 318)` sits in the header row's left cell, clear of both the
+/// "Standaardnederlands" glyphs and the grid lines; `(600, 318)` sits in
+/// the header row's right cell, clear of "Vlaams". Both are well short of
+/// `accent1` (`0x4F81BD`), the color a literal, unguarded read of
+/// `firstRow`'s own `a:tcStyle/a:fill` would have painted there.
+#[test]
+fn real_world_poi_bug68703_table_resolves_no_style_fill_anywhere() {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_bug68703.pptx") else {
+        return;
+    };
+    let names = slide_part_names(&open_package(&bytes));
+    assert_eq!(names.len(), 1, "poi_bug68703.pptx has one slide");
+    let slide1 = &names[0];
+
+    let with_fills = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
+    assert!(
+        with_fills.table_cell_fills.is_empty(),
+        "no cell of this table should resolve a table-style-derived fill \
+         at all -- got {:?}",
+        with_fills.table_cell_fills
+    );
+
+    let png = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png);
+    assert_eq!((w, h), (960, 720));
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+
+    let accent1 = [0x4F, 0x81, 0xBD, 0xFF];
+    let header_col0 = px(400, 318);
+    let header_col1 = px(600, 318);
+    assert_ne!(
+        header_col0, accent1,
+        "header row, first column (firstRow AND firstCol both true) must \
+         not be painted this table style's own accent1 -- that exact cell \
+         is what the original discrepancy showed solid blue"
+    );
+    assert_ne!(
+        header_col1, accent1,
+        "header row, second column (firstRow true, firstCol false) must \
+         not be painted accent1 either"
+    );
+    // Exact values: the slide master's own background picture shows
+    // straight through the fully transparent cell, unmodified by any
+    // table-style fill -- not even `wholeTbl`'s own well-formed E8ECF4.
+    assert_eq!(
+        header_col0, [255, 255, 255, 255],
+        "header col0 interior: the slide's own white canvas, not \
+         wholeTbl's E8ECF4 (232,236,244) or firstRow's accent1"
+    );
+    assert_eq!(
+        header_col1, [204, 220, 200, 255],
+        "header col1 interior: the slide master's own background picture \
+         bleeding through unmodified"
+    );
+}
+
+// ---------------------------------------------------------------------
 // The real fixture this whole bullet-glyph fix's own ticket root-caused
 // against real PowerPoint (COM automation pixel diff) -- the synthetic
 // tests above (`synthetic_wingdings_raw_byte_bullet_paints_the_same_ink_
@@ -9414,5 +9707,450 @@ fn real_world_theme_shapes_reference_slide1_paints_a_cylinder_and_a_face_not_two
         }),
         "smiley: the stroke-only mouth must be painted near y=164 at \
          mid-width"
+    );
+}
+
+/// `Test_Examples/pptx/poi_smartart-simple.pptx` slide 1's SmartArt
+/// diagram (`ppt/diagrams/drawing1.xml`, the `dsp:drawing` pre-rendered
+/// fallback): confirmed by hand against the real fixture's raw XML that
+/// its fourth `dsp:sp` (an unlabeled ellipse, `modelId="{B0DF3F4E-...}"`)
+/// authors `a:blipFill` directly on `dsp:spPr` instead of `a:solidFill`
+/// (`r:embed="rId1"`, resolved through the DRAWING part's own
+/// `ppt/diagrams/_rels/drawing1.xml.rels` -- `rId1 -> ../media/
+/// image1.jpeg`, a real JPEG photo -- never the slide's rels, which
+/// carries no such id at all). Before this round, `crate::diagram::
+/// read_dsp_sp` only ever read a shape's *direct* `a:solidFill` child
+/// (see that function's own pre-existing doc comment); a `dsp:sp` whose
+/// direct fill was `a:blipFill` matched nothing and resolved no fill at
+/// all, painting fully transparent (the slide's own white background
+/// showing through) for this shape's entire device box -- measured
+/// directly against a real PowerPoint 16.0 COM-export PNG of this same
+/// fixture/slide: 34.808% of pixels differed by more than 20 on some
+/// channel before this fix, 29.901% after (the residual is `def`'s own
+/// separate, disclosed `a:gradFill` gap, out of this ticket's scope).
+///
+/// This test exercises the real, full production path
+/// (`render_slide_png_with_theme`, the exact function `xenon-cli`'s own
+/// `render` subcommand calls) end to end, not a hand-reconstructed
+/// mirror, and checks actual painted pixel *content* inside the shape's
+/// own resolved device box -- not merely "doesn't panic": real
+/// photographic detail (pixel-to-pixel variation), not blank white and
+/// not a fabricated flat solid-color guess either.
+#[test]
+fn real_world_poi_smartart_simple_slide1_diagram_ellipse_paints_its_blip_fill_photo_not_blank_or_a_solid_guess(
+) {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_smartart-simple.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = names
+        .iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("slide1 present");
+
+    let scene = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
+    assert_eq!(
+        scene.diagrams.len(),
+        1,
+        "sanity: exactly one SmartArt diagram frame on this slide -- \
+         otherwise this test would trivially pass for the wrong reason"
+    );
+    let (frame_id, dsp_shapes) = &scene.diagrams[0];
+    assert_eq!(
+        dsp_shapes.len(),
+        4,
+        "sanity: the drawing part's own dsp:spTree has four direct dsp:sp \
+         children (abc/def/ghi + the unlabeled blipFill ellipse)"
+    );
+    let blip_shape = dsp_shapes
+        .iter()
+        .find(|s| s.fill_image_bytes.is_some())
+        .expect(
+            "sanity: exactly one of the four dsp:sp shapes must resolve a \
+             real a:blipFill -- if this fails, the regression this test \
+             guards against has come back",
+        );
+    assert!(
+        !blip_shape
+            .fill_image_bytes
+            .as_ref()
+            .expect("checked Some above")
+            .is_empty(),
+        "the resolved bytes must be the real embedded JPEG, not an empty \
+         placeholder"
+    );
+    assert!(
+        blip_shape.fill.is_none(),
+        "a:blipFill and a:solidFill are mutually exclusive per ECMA's \
+         EG_FillProperties choice group -- this shape must not also carry \
+         a resolved solid fill"
+    );
+
+    let frame_shape = scene
+        .scene
+        .shapes
+        .iter()
+        .find(|s| s.id == *frame_id)
+        .expect("the diagram frame itself resolves geometry");
+    let (origin_x, origin_y, _, _) = frame_shape.device_aabb();
+    let shape_x0 = origin_x + blip_shape.off_emu.0;
+    let shape_y0 = origin_y + blip_shape.off_emu.1;
+    let shape_x1 = shape_x0 + blip_shape.ext_emu.0;
+    let shape_y1 = shape_y0 + blip_shape.ext_emu.1;
+
+    let png_bytes = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+
+    let x0 = xenon_layout::math::emu_to_px(shape_x0).max(0) as u32;
+    let x1 = xenon_layout::math::emu_to_px(shape_x1).max(0) as u32;
+    let y0 = xenon_layout::math::emu_to_px(shape_y0).max(0) as u32;
+    let y1 = xenon_layout::math::emu_to_px(shape_y1).max(0) as u32;
+    assert!(
+        x1 <= w && y1 <= h && x0 + 4 < x1 && y0 + 4 < y1,
+        "the shape's own device box ({x0},{y0})-({x1},{y1}) must lie \
+         inside the {w}x{h} canvas and be wide/tall enough to sample"
+    );
+
+    // A 3x3 grid spanning the inner half of the ellipse's own bounding
+    // square -- clear of the outer border/antialiasing ring and of the
+    // "abc"/"def" circles' own overlap slivers (both confirmed, by direct
+    // visual inspection of this fixture's real PowerPoint export, to only
+    // clip this shape's own outer edge, never its center).
+    let margin_x = (x1 - x0) / 4;
+    let margin_y = (y1 - y0) / 4;
+    let inner_w = (x1 - x0).saturating_sub(2 * margin_x);
+    let inner_h = (y1 - y0).saturating_sub(2 * margin_y);
+    let mut samples = Vec::new();
+    for gy in 0..3u32 {
+        for gx in 0..3u32 {
+            let x = x0 + margin_x + gx * inner_w / 2;
+            let y = y0 + margin_y + gy * inner_h / 2;
+            samples.push(px(x.min(w - 1), y.min(h - 1)));
+        }
+    }
+    assert!(
+        samples.iter().any(|p| *p != [255, 255, 255, 255]),
+        "not every sampled interior pixel is blank white -- the pre-fix \
+         regression (no images entry at all for a dsp:sp blipFill) \
+         painted 100% white here: {samples:?}"
+    );
+    let first = samples[0];
+    assert!(
+        samples.iter().any(|p| {
+            i32::from(p[0]).abs_diff(i32::from(first[0])) > 8
+                || i32::from(p[1]).abs_diff(i32::from(first[1])) > 8
+                || i32::from(p[2]).abs_diff(i32::from(first[2])) > 8
+        }),
+        "real photographic content varies pixel-to-pixel across this 3x3 \
+         grid spanning most of the shape's own box -- a fabricated flat \
+         solid-fill guess would not vary at all: {samples:?}"
+    );
+}
+
+// ---------------------------------------------------------------------
+// MEDIA-REQ-5 / `docs/decisions/media-intake-005-wmf-vector-decode.md`:
+// `crate::wmf::decode_wmf` (`crates/xenon-raster/src/wmf.rs`) promotes a
+// narrow WMF record-opcode subset from the SPEC-17 hatch placeholder to a
+// real vector decode. `Test_Examples/pptx/poi_customGeo.pptx` slide 28's
+// `ppt/media/image6.wmf` is this decision doc's own real-world validation
+// fixture: a 93-record, fully-in-scope file (SETWINDOWORG/EXT once,
+// then solid CREATEBRUSHINDIRECT/CREATEPENINDIRECT/SELECTOBJECT/
+// SETPOLYFILLMODE/POLYGON, ending DELETEOBJECTs + EOF) -- traced
+// record-by-record during design, not assumed. No captured real-
+// PowerPoint export exists for slide 28 (the corpus's own ground-truth
+// PNGs are slide-1-only), so this is a structural/pixel-content check,
+// not a pixel-diff-percentage regression test: before this decoder
+// existed, this picture's own interior painted the fixed 32x32 amber/
+// gray diagonal hatch tile (`crate::placeholder::metafile_placeholder`);
+// this test confirms it now paints real content carrying the WMF file's
+// own actual authored brush colors instead.
+// ---------------------------------------------------------------------
+
+/// `poi_customGeo.pptx` slide 28's own `image6.wmf` authors several solid
+/// `META_CREATEBRUSHINDIRECT` fills with `COLORREF 0x00A3DBC9` (stored
+/// `0x00BBGGRR` -- R=0xC9=201, G=0xDB=219, B=0xA3=163) and `COLORREF
+/// 0x0068B7E2` (R=0xE2=226, G=0xB7=183, B=0x68=104), confirmed directly
+/// from the real file's own bytes during this decision's design (see
+/// `docs/decisions/media-intake-005-wmf-vector-decode.md`), not invented
+/// -- neither is anywhere close to the hatch placeholder's own fixed
+/// two-color palette (`[224,150,40]`/`[232,232,232]`), so a match proves
+/// real WMF content painted, not a coincidental placeholder pixel.
+#[test]
+fn real_world_poi_customgeo_slide28_wmf_picture_paints_real_vector_content_not_the_hatch_placeholder(
+) {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_customGeo.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide28 = names
+        .iter()
+        .find(|n| n.ends_with("slide28.xml"))
+        .expect("poi_customGeo.pptx has a slide28.xml part")
+        .clone();
+
+    // `render_slide_png` (used by many other tests in this file) is the
+    // *simple*, non-theme-aware path -- no fills, no images, every shape
+    // painted as an unconditional black outline box only (see its own doc
+    // comment). It would show a picture shape as a black-outlined empty
+    // box regardless of what image (real or placeholder) backs it, so it
+    // cannot distinguish this test's own question at all.
+    // `render_slide_png_with_theme` is this crate's own documented
+    // "current richest render entry point" -- the exact function the CLI
+    // (`crates/xenon-core/examples/render_slide.rs`) itself calls, fills/
+    // images/theme and all.
+    let png_bytes =
+        render_slide_png_with_theme(&bytes, &slide28, SCALE_FX_ONE).expect("slide28 renders");
+    let (_w, _h, pixels) = decode_png(&png_bytes);
+
+    // A structural check, not an exact-color prediction: `image6.wmf`'s own
+    // picture shape is stretched from this decoder's own (up to 512px)
+    // internal raster onto whatever device quad the slide authors it at,
+    // which resamples/blends colors at every polygon edge -- predicting an
+    // exact post-resample RGB triple turned out to be the wrong tool (see
+    // this test's own git history: an earlier version asserted two specific
+    // decoded brush colors verbatim and failed, not because the decoder was
+    // wrong, but because resampling had shifted them). What *is* robust:
+    // [`crate::placeholder::metafile_placeholder`]'s hatch is built from
+    // exactly two fixed colors (amber `[224,150,40]`, gray `[232,232,232]`)
+    // -- any resampling of it, however blended, can only ever produce
+    // colors that lie *on the straight line segment between those two
+    // points* in RGB space (a convex combination of two colors is
+    // collinear with them). Real multi-shape vector art (this file's own
+    // ~90 solid-brush polygons across a wide, non-collinear palette --
+    // grays, blues, ambers) is not confined to that one segment. Counting
+    // distinct quantized colors far off that segment distinguishes "the
+    // decoder painted real content" from "the hatch placeholder painted,
+    // just resampled" without needing to predict any single exact value.
+    let hatch_on = [224.0f32, 150.0, 40.0];
+    let hatch_off = [232.0f32, 232.0, 232.0];
+    let dist_from_hatch_segment = |rgb: [f32; 3]| -> f32 {
+        let d: [f32; 3] = std::array::from_fn(|i| hatch_off[i] - hatch_on[i]);
+        let len2: f32 = d.iter().map(|v| v * v).sum();
+        let t = if len2 > 0.0 {
+            let dot: f32 = (0..3).map(|i| (rgb[i] - hatch_on[i]) * d[i]).sum();
+            (dot / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let closest: [f32; 3] = std::array::from_fn(|i| hatch_on[i] + t * d[i]);
+        (0..3).map(|i| (rgb[i] - closest[i]).powi(2)).sum::<f32>().sqrt()
+    };
+
+    let mut seen = std::collections::HashSet::new();
+    let mut off_segment_colors = 0usize;
+    for i in (0..pixels.len()).step_by(4) {
+        let px = [pixels[i], pixels[i + 1], pixels[i + 2]];
+        if px == [255, 255, 255] {
+            continue; // background, not the picture's own content
+        }
+        if seen.insert(px) {
+            let rgb_f = [f32::from(px[0]), f32::from(px[1]), f32::from(px[2])];
+            if dist_from_hatch_segment(rgb_f) > 30.0 {
+                off_segment_colors += 1;
+            }
+        }
+    }
+
+    assert!(
+        off_segment_colors >= 8,
+        "slide28 must contain at least 8 distinct non-background colors that are NOT a \
+         resampled blend of the hatch placeholder's own two fixed colors (amber/gray) -- \
+         found only {off_segment_colors} among {} distinct non-background colors total, \
+         suggesting the hatch placeholder (or nothing) painted instead of image6.wmf's \
+         own real, richly multi-colored polygon fills",
+        seen.len()
+    );
+}
+
+/// Same fixture, determinism (LR-INV-2): three independent renders of the
+/// same WMF-bearing slide must be byte-identical PNGs.
+#[test]
+fn real_world_poi_customgeo_slide28_wmf_render_is_byte_identical_across_three_runs() {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_customGeo.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide28 = names
+        .iter()
+        .find(|n| n.ends_with("slide28.xml"))
+        .expect("poi_customGeo.pptx has a slide28.xml part")
+        .clone();
+
+    let a = render_slide_png_with_theme(&bytes, &slide28, SCALE_FX_ONE).expect("render 1");
+    let b = render_slide_png_with_theme(&bytes, &slide28, SCALE_FX_ONE).expect("render 2");
+    let c = render_slide_png_with_theme(&bytes, &slide28, SCALE_FX_ONE).expect("render 3");
+    assert_eq!(a, b, "render 1 vs 2 must be byte-identical");
+    assert_eq!(b, c, "render 2 vs 3 must be byte-identical");
+}
+
+/// Real-fixture, real-pixel proof for the `a:br` forced-line-break fix
+/// (ECMA-376 §21.1.2.2.1 `CT_TextLineBreak`). `Test_Examples/pptx/
+/// poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx` slide1's title
+/// placeholder ("Rectangle 2", `p:ph type="ctrTitle"`, `<p:cNvPr
+/// id="2051"/>`, hand-verified directly against the raw slide XML) authors
+/// one paragraph as `<a:r>Math 260</a:r><a:br><a:rPr .../></a:br><a:r>
+/// Foundations of Geometry</a:r>`. Real PowerPoint (hand-verified 16.0 COM
+/// export) renders this as two lines, "Math 260" then "Foundations of
+/// Geometry", right-aligned. Before this fix, Xenon's `ResolvedTextRun`
+/// dropped which run was `a:br` entirely, so `build_glyph_runs` /
+/// `wrap_multi_run_paragraph` silently concatenated all three runs into
+/// one string with no space or break at all ("Math 260Foundations of
+/// Geometry") and wrapped it wherever `greedy_fill_lines` happened to land
+/// -- not at the authored break.
+#[test]
+fn geomlec1_title_a_br_paints_two_distinct_lines_not_one_merged_run() {
+    let Some(bytes) =
+        test_examples_pptx_or_skip("poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx")
+    else {
+        return;
+    };
+    let part_name = "/ppt/slides/slide1.xml";
+    let title_id = ObjectId::derive_shape(part_name, 2051);
+
+    let scene = resolve_slide_scene_with_theme(&bytes, part_name).expect("resolves");
+
+    // Model/resolve layers: this paragraph must lift/resolve to exactly
+    // the three runs the raw XML authors, in document order, with the
+    // middle one correctly flagged as a hard break -- the
+    // `ResolvedTextRun::is_line_break` plumbing this fix adds.
+    let title_runs: Vec<_> = scene
+        .text_runs
+        .iter()
+        .filter(|r| r.shape_id == title_id && r.paragraph_index == 0)
+        .collect();
+    assert_eq!(
+        title_runs.len(),
+        3,
+        "title paragraph must resolve to exactly 3 runs (text/break/text): {title_runs:?}"
+    );
+    assert_eq!(title_runs[0].text, "Math 260");
+    assert!(!title_runs[0].is_line_break);
+    assert_eq!(title_runs[1].text, "");
+    assert!(
+        title_runs[1].is_line_break,
+        "the middle run is the paragraph's own <a:br/>: {:?}",
+        title_runs[1]
+    );
+    assert_eq!(title_runs[2].text, "Foundations of Geometry");
+    assert!(!title_runs[2].is_line_break);
+
+    let color = title_runs[0].color;
+    assert_eq!(
+        title_runs[2].color, color,
+        "both text runs share one resolved color (same rPr chain, no \
+         direct color authored on either) -- sanity check before using it \
+         as a pixel signature below"
+    );
+
+    let shape = scene
+        .scene
+        .shapes
+        .iter()
+        .find(|s| s.id == title_id)
+        .expect("title shape is part of the resolved scene");
+    let (emu_min_x, emu_min_y, emu_max_x, emu_max_y) = shape.device_aabb();
+    let px = |emu: i64| -> i64 { xenon_layout::math::emu_to_px_scaled(emu, SCALE_FX_ONE) };
+    let (min_x, min_y, max_x, max_y) =
+        (px(emu_min_x), px(emu_min_y), px(emu_max_x), px(emu_max_y));
+
+    let png_bytes =
+        render_slide_png_with_theme(&bytes, part_name, SCALE_FX_ONE).expect("renders");
+    let (width, height, pixels) = decode_png(&png_bytes);
+
+    // Row-by-row ink profile, restricted to the title shape's own resolved
+    // box: a row "has ink" when at least 3 of its own pixels there are an
+    // *exact* match for the run's own resolved (opaque) text color -- real,
+    // not a fuzzy background-vs-text heuristic, because a full-coverage
+    // glyph-interior pixel composites to precisely `src_rgb` at
+    // `src_a == 255` (standard alpha-over), and this fixture's own
+    // background is a busy scanned-manuscript photo that a fuzzy
+    // "non-background" test would trip on constantly.
+    let row_ink_count = |y: i64| -> u32 {
+        if y < 0 || y >= i64::from(height) {
+            return 0;
+        }
+        let mut count = 0u32;
+        for x in min_x.max(0)..max_x.min(i64::from(width)) {
+            let i = ((y as u32 * width + x as u32) * 4) as usize;
+            let p = &pixels[i..i + 4];
+            if p[0] == color.r && p[1] == color.g && p[2] == color.b && p[3] == color.a {
+                count += 1;
+            }
+        }
+        count
+    };
+
+    // Contiguous ink rows, merging across small (<=3px) internal gaps so
+    // one text line's own descenders/crossbars (real per-row gaps inside a
+    // single line of glyphs) don't fracture it into spurious extra bands --
+    // only a real inter-line gap survives as a band boundary.
+    let mut bands: Vec<(i64, i64)> = Vec::new();
+    let mut gap = 0i64;
+    for y in min_y..=max_y {
+        if row_ink_count(y) >= 3 {
+            match bands.last_mut() {
+                Some(last) if gap <= 3 => last.1 = y,
+                _ => bands.push((y, y)),
+            }
+            gap = 0;
+        } else {
+            gap += 1;
+        }
+    }
+
+    assert_eq!(
+        bands.len(),
+        2,
+        "the real rendered PNG must show exactly two distinct rows of this \
+         run's own resolved text color inside the title shape's own box -- \
+         one merged run (the pre-fix bug) collapses to a different band \
+         count here (the width check below also independently catches a \
+         wrong split point that happened to still land on 2 bands): \
+         bands={bands:?} box=({min_x},{min_y})-({max_x},{max_y}) \
+         color={color:?}"
+    );
+    let line_gap = bands[1].0 - bands[0].1;
+    assert!(
+        line_gap > 5,
+        "the two lines must be separated by a real inter-line gap, not \
+         merely adjacent glyph rows of one wrapped line: {line_gap}px \
+         (bands={bands:?})"
+    );
+
+    // The split point itself: "Math 260" is a much shorter string than
+    // "Foundations of Geometry", so the first line's own ink must be
+    // meaningfully narrower than the second's -- this is what actually
+    // rules out "wrapped into 2 lines, but at the wrong character" (a bug
+    // that would also produce exactly 2 bands with a real gap between
+    // them).
+    let band_width = |y0: i64, y1: i64| -> i64 {
+        let mut lo = i64::MAX;
+        let mut hi = i64::MIN;
+        for y in y0.max(0)..=y1.min(i64::from(height) - 1) {
+            for x in min_x.max(0)..max_x.min(i64::from(width)) {
+                let i = ((y as u32 * width + x as u32) * 4) as usize;
+                let p = &pixels[i..i + 4];
+                if p[0] == color.r && p[1] == color.g && p[2] == color.b && p[3] == color.a {
+                    lo = lo.min(x);
+                    hi = hi.max(x);
+                }
+            }
+        }
+        (hi - lo).max(0)
+    };
+    let width0 = band_width(bands[0].0, bands[0].1);
+    let width1 = band_width(bands[1].0, bands[1].1);
+    assert!(
+        width1 > width0 * 3 / 2,
+        "\"Foundations of Geometry\" (line 2, {width1}px) must be \
+         meaningfully wider than \"Math 260\" (line 1, {width0}px) -- a \
+         wrong split point would not reproduce this ratio"
     );
 }

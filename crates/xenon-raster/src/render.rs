@@ -457,29 +457,38 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
 /// own **raw, still-encoded** bytes; this function tries
 /// `crate::image::decode_png` first, then, only if that returns `None`,
 /// `crate::image::decode_jpeg`, then, only if that also returns `None`,
-/// `crate::image::decode_gif`, all on the same raw bytes (decoded here, at
+/// `crate::image::decode_gif`, then, only if that also returns `None`,
+/// `crate::wmf::decode_wmf`, all on the same raw bytes (decoded here, at
 /// paint time, per shape — the same "resolve bytes upstream, decode/paint
 /// at this layer" split `glyph_runs`/`font_bytes` already establish for
 /// glyph outlines) — no format sniffing/magic-byte detection for any of
-/// the three attempts themselves, just "try PNG, then JPEG, then GIF," the
-/// dispatch shape `media-intake-002-jpeg-raster-decode.md`'s own "Not yet
-/// wired" section originally named, extended by one more link per
-/// `media-intake-004-gif-raster-decode.md`'s own "Wire it in" section.
+/// the four attempts themselves, just "try PNG, then JPEG, then GIF, then
+/// WMF," the dispatch shape `media-intake-002-jpeg-raster-decode.md`'s own
+/// "Not yet wired" section originally named, extended by one more link per
+/// `media-intake-004-gif-raster-decode.md`'s own "Wire it in" section, and
+/// again by `docs/decisions/media-intake-005-wmf-vector-decode.md`'s own
+/// "Wire it in" section.
 ///
-/// **SPEC-17 MEDIA-REQ-3**: if *all three* raster decoders fail, the same
-/// raw bytes are checked against [`crate::placeholder::sniff_metafile`] —
-/// a small, fixed, bounded header read (never a decode attempt)
-/// recognizing the EMF/WMF container signatures. When recognized,
+/// **SPEC-17 MEDIA-REQ-3 / MEDIA-REQ-5**: if *all four* decoders fail
+/// (`crate::wmf::decode_wmf` failing covers both "not a WMF at all" and "a
+/// WMF using a record the module's own disclosed allowlist does not
+/// cover" — see that module's own doc comment), the same raw bytes are
+/// checked against [`crate::placeholder::sniff_metafile`] — a small,
+/// fixed, bounded header read (never a decode attempt) recognizing the
+/// EMF/WMF container signatures. When recognized,
 /// [`crate::placeholder::metafile_placeholder`]'s deterministic hatch
 /// paints instead of nothing, closing the "poster honesty" gap MEDIA-REQ-3
-/// names: before that addition, an EMF/WMF-backed `p:pic` was byte-for-
-/// byte indistinguishable, in the rendered output, from a `p:pic` with no
-/// resolvable image at all — both painted a fully blank interior. Any
-/// other still-genuinely-unrecognized bytes (a truncated file, a BMP/TIFF/
-/// WebP raster sub-format not yet promoted past MEDIA-REQ-1's "not
-/// decoded" posture, or anything else) fall through exactly as before:
-/// nothing painted, never a panic, never a fabricated placeholder for a
-/// format this function does not actually recognize.
+/// names: before the first of these two additions, an EMF/WMF-backed
+/// `p:pic` was byte-for-byte indistinguishable, in the rendered output,
+/// from a `p:pic` with no resolvable image at all — both painted a fully
+/// blank interior. EMF is untouched by `decode_wmf` (a WMF-only decoder,
+/// by design — see that module's own doc comment for why EMF stays out of
+/// scope) and so still always reaches this hatch fallback. Any other
+/// still-genuinely-unrecognized bytes (a truncated file, a BMP/TIFF/WebP
+/// raster sub-format not yet promoted past MEDIA-REQ-1's "not decoded"
+/// posture, or anything else) fall through exactly as before: nothing
+/// painted, never a panic, never a fabricated placeholder for a format
+/// this function does not actually recognize.
 /// Always the resulting image's own full rectangular source rect mapped
 /// onto the shape's own resolved quad, regardless of `PathKind`/any
 /// `a:srcRect` crop — see [`RasterBackend::fill_quad_image`]'s own doc
@@ -587,6 +596,7 @@ fn decode_paintable_image(raw_bytes: &[u8], crop: ImageCrop, font_bytes: &[u8]) 
     crate::image::decode_png(raw_bytes)
         .or_else(|| crate::image::decode_jpeg(raw_bytes))
         .or_else(|| crate::image::decode_gif(raw_bytes))
+        .or_else(|| crate::wmf::decode_wmf(raw_bytes))
         .map(|mut img| {
             img.crop = crop;
             if crop.grayscale {

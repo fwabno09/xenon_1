@@ -1293,6 +1293,50 @@ fn field_and_break_runs_lift() {
     assert_emit_identity(&tree, &lp, "fld/br");
 }
 
+/// The exact real-world pattern `Test_Examples/pptx/
+/// poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx` slide1's title
+/// authors, `a:r`/`a:br`/`a:r` in one paragraph (`<a:r>Math 260</a:r>
+/// <a:br><a:rPr b="1"/></a:br><a:r>Foundations of Geometry</a:r>`),
+/// hand-verified directly against the real file's raw XML -- a forced
+/// line break sitting strictly between two ordinary text runs, not paired
+/// with an `a:fld` like the test above. Pins the exact run count/kind/text
+/// sequence `xenon_core::text::resolve_paragraph_text_runs` depends on to
+/// flag the middle run as a hard break rather than silently concatenating
+/// all three.
+#[test]
+fn run_break_run_lifts_with_a_hard_break_strictly_between_two_text_runs() {
+    let xml = slide_xml(concat!(
+        "<p:sp><p:nvSpPr><p:cNvPr id=\"7\" name=\"\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>",
+        "<p:spPr/><p:txBody><a:bodyPr/><a:p>",
+        "<a:r><a:rPr b=\"1\"/><a:t>Math 260</a:t></a:r>",
+        "<a:br><a:rPr b=\"1\"/></a:br>",
+        "<a:r><a:rPr b=\"1\"/><a:t>Foundations of Geometry</a:t></a:r>",
+        "</a:p></p:txBody></p:sp>"
+    ));
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+    let sp = only_shape(&lp);
+    let runs = &sp.body.as_ref().expect("body").paragraphs[0].runs;
+    assert_eq!(runs.len(), 3, "text/break/text -- none merged, none dropped");
+    assert_eq!(runs[0].kind, RunKind::Text);
+    assert_eq!(runs[0].text, "Math 260");
+    assert_eq!(
+        runs[1].kind,
+        RunKind::LineBreak,
+        "the middle run is a real forced line break, not another text run"
+    );
+    assert_eq!(runs[1].text, "", "a:br never carries a character");
+    assert!(
+        runs[1].r_pr.is_some(),
+        "the break's own a:rPr (formatting for text typed after it, ECMA's \
+         a:endParaRPr convention) must not be dropped"
+    );
+    assert_eq!(runs[2].kind, RunKind::Text);
+    assert_eq!(runs[2].text, "Foundations of Geometry");
+    assert_emit_identity(&tree, &lp, "r/br/r");
+}
+
 /// SPEC-01 TextBody invariants: `Run.text` is the decoded content —
 /// references resolved, never re-normalized.
 #[test]

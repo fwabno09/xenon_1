@@ -4,6 +4,844 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-thirty-sixth run** (branch `fidelity10/empty-gradfill`,
+  isolated worktree off `b7a5b93`): a shape's own direct `a:gradFill`
+  whose `a:gsLst` is absent or has fewer than two stops is a **partial**
+  override, not "no fill" -- root-caused against a real PowerPoint 16.0
+  export, not assumed.
+
+  **The bug**: `Test_Examples/pptx/poi_63200.pptx` slide1 "Oval 5" (inside
+  "Group 4") authors `<p:spPr><a:gradFill flip="none" rotWithShape="1">
+  <a:lin ang="2700000" scaled="1"/><a:tileRect/></a:gradFill>` -- an axis
+  angle and an empty tile rect, but **no `a:gsLst`/`a:gs` at all** --
+  alongside `<p:style><a:fillRef idx="3"><a:schemeClr val="accent1"/>
+  </a:fillRef>...`, whose slot 3 in this file's own real theme is a
+  genuine 3-stop `phClr` gradient. Pre-fix, `crate::theme::
+  shape_has_any_direct_fill` saw the direct (but stop-less) `a:gradFill`
+  tag and suppressed the `p:style/a:fillRef` fallback entirely inside
+  `resolve_shape_gradient_fill_full` -- this shape rendered as a pure
+  empty outline (measured: 31.260% of slide1's pixels differed from the
+  real PowerPoint export by more than 20 on any channel, mean abs channel
+  diff 39.841).
+
+  **ECMA verification, not assumed**: real PowerPoint paints Oval 5 with
+  a *diagonal* gradient (top-left lighter, bottom-right darker) --
+  confirmed by sampling the real export at both diagonal corners plus the
+  center of the shape's true on-screen extent (`device_aabb`, which
+  required composing "Group 4"'s own `a:xfrm`'s `chOff`/`chExt`
+  child-space scale, not just Oval 5's own local `off`/`ext` -- a first
+  hand-computed pixel check that skipped this scaling landed on the wrong
+  ~48x48px box and gave misleadingly small color deltas). fillStyleLst[3]
+  itself authors `<a:lin ang="5400000"/>` (90°, vertical) on **both** of
+  the theme's two `gradFill` slots; the shape's own authored angle is
+  `2700000` (45°). PowerPoint's own render matches the shape's own 45°,
+  not the theme's native 90° -- direct geometric parameters (`a:lin@ang`)
+  win even when the color stops themselves are inherited. "Right Arrow 6"
+  (same slide, identical `<p:style><a:fillRef idx="3">`, but no direct
+  `a:gradFill` of its own at all) already rendered correctly pre-fix via
+  the plain "no direct fill -> style-ref" path, and keeps
+  fillStyleLst[3]'s own native 90° -- proving the two code paths really
+  do diverge only on locally-authored geometry, not on which stops they
+  use.
+
+  **Fix** (`crates/xenon-core/src/theme.rs`,
+  `resolve_shape_gradient_fill_full`): two new helpers --
+  `direct_grad_fill_is_path_shaped` (keeps the merge scoped to `a:lin`;
+  an `a:path`-shaped direct override with no usable `a:gsLst` is
+  `shape_path_grad_fill`'s own separate, still-not-style-ref-aware
+  territory, untouched) and `shape_grad_fill_local_lin_angle` (the
+  direct element's own `a:lin@ang` when present, `Some(None)` when the
+  direct `a:gradFill` authors no `a:lin` at all -- a genuinely empty
+  `<a:gradFill/>`, ECMA-legal since `EG_ShadeProperties` is optional --
+  falling back to the style-ref's own angle in that case too, `None` when
+  there is no direct `a:gradFill` element whatsoever). The stop-
+  substitution arithmetic (`phClr` -> `fillRef`'s color + composed ops)
+  was pulled out of the existing "no direct fill" branch into a new
+  shared `compose_style_ref_gradient_stops`, used by both that branch and
+  the new merge branch -- no duplicated logic. `shape_grad_fill`/
+  `resolve_shape_gradient_fill` (the direct-with-real-stops path) and
+  `shape_has_any_direct_fill` (the solid/blip/pattern/noFill suppression
+  guard) are both untouched; the merge sits as a new middle branch
+  between "direct resolves fully" and "any other direct fill suppresses
+  the style-ref".
+
+  **Shadow, verified not touched**: Oval 5 also carries a direct
+  `<a:effectLst><a:outerShdw .../></a:effectLst>`, and it was *also*
+  invisible pre-fix (pure white where the real export shows gray, e.g.
+  `(255,255,255)` vs `(215..239,...)` a few px below the shape's bottom
+  edge) -- not a separate shadow bug. `xenon-raster/src/render.rs`'s own
+  `paint_outer_shadow` call (already existing, already documented) is
+  deliberately gated on the shape painting *some* interior of its own
+  (`image.is_some() || gradient.is_some() || path_gradient.is_some() ||
+  fill.is_some()`) so an outline-only shape's shadow rings don't show
+  through its own transparent interior, which real PowerPoint never does.
+  With no code changes to shadow resolution or painting, restoring the
+  gradient resolution alone made the pre-existing, correct shadow code
+  paint -- confirming the fix is scoped to the fill resolver only.
+
+  **Corpus scan**: grepped all 134 readable `Test_Examples/pptx/*.pptx`
+  slide XML (`poi_Divino_Revelado.pptx` is not a valid zip, pre-existing
+  and unrelated) for `<a:gradFill` spans with no `<a:gs` before their
+  close, plus the same scan over every `slideLayout`/`slideMaster` part.
+  `poi_63200.pptx` slide1 is the **only** hit anywhere in the corpus --
+  this is a single-fixture fix, not a corpus-wide regression risk.
+
+  **Before -> after** (`poi_63200.pptx` slide1, scale 1.0, ground truth =
+  real PowerPoint 16.0 export): % pixels with max channel diff > 20:
+  **31.260% -> 1.745%**; mean abs channel diff: **39.841 -> 2.280**. Every
+  sampled point inside the ellipse (diagonal corners + center) now
+  matches the real export within single-digit RGB units.
+
+  **Tests**: `crates/xenon-core/src/theme.rs` unit tests --
+  `shape_grad_fill_local_lin_angle_{reads_the_angle_when_gs_lst_is_absent,
+  some_none_for_a_gradfill_with_no_lin_of_its_own,
+  none_for_no_direct_gradfill_or_a_path_shaped_one}`,
+  `direct_grad_fill_is_path_shaped_true_only_for_an_a_path_child`,
+  `resolve_shape_gradient_fill_full_{empty_gs_lst_inherits_stops_from_
+  style_but_keeps_its_own_angle, a_fully_empty_gradfill_falls_back_to_the_
+  styles_own_angle_too, a_path_shaped_direct_override_does_not_merge_with_
+  the_style_ref}` (7 new, all passing; full `theme::` module 218 passed).
+  `crates/xenon-core/tests/render_e2e.rs`:
+  `real_world_poi_63200_oval5_empty_gs_lst_gradfill_inherits_style_stops_
+  but_keeps_its_own_diagonal_angle` -- resolves both slide shapes'
+  gradients (told apart by their own resolved angle, 2700000 vs 5400000,
+  since `device_aabb` for a group-nested shape is harder to hand-derive
+  byte-exact than for a top-level one), cross-checks the composed
+  first/last stop colors against `apply_color_transforms` directly, then
+  a real-pixel proof through the actual PNG: the shape's center is no
+  longer pure white, and its top-left corner is strictly lighter (all
+  three channels) than its bottom-right -- the diagonal-angle proof, not
+  just "some fill resolved".
+
+  `cargo test -p xenon-core --lib --release`: **769 passed, 0 failed**.
+  `cargo test -p xenon-core --test render_e2e --release --no-fail-fast`:
+  **80 passed, 4 failed** -- all 4
+  (`real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_
+  the_same_shape_would_unbolded`,
+  `real_world_clr_map_ovr_present_but_inert_on_the_only_real_file_close_
+  to_exercising_it`,
+  `real_world_poi_alterman_security_slide1_subtitle_italic_paints_
+  differently_than_the_same_shape_would_unitalicized`,
+  `real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_
+  than_forced_off`) reproduced identically (0 passed, 4 failed) on the
+  clean base with this run's own patch reverted via `git apply -R`
+  (never `git stash` -- this worktree's own stash holds other concurrent
+  sessions' quarantined entries) -- pre-existing, already disclosed by
+  the Hundred-thirty-fifth run's own entry above, untouched by this fix.
+
+  **Process note, disclosed**: partway through this run, several `Edit`
+  calls were misdirected at the shared `C:\Code\Xenon` checkout (a live
+  working tree other concurrent sessions edit directly, not this run's
+  own isolated worktree) instead of this worktree's own path. Caught
+  before any build/commit touched it; the four edits were reversed
+  surgically (exact old_string/new_string swaps, not a blanket file
+  revert, since that shared tree already carried *other* sessions' own
+  uncommitted work in `fonts.rs`/`render.rs`/`text.rs`/
+  `render_bg_image_e2e.rs`/`theme.rs` that a blind revert would have
+  destroyed) and verified byte-clean (`git diff` on that tree afterward
+  showed only the pre-existing unrelated line-ending diff that was there
+  before this run touched anything). The real fix then landed correctly
+  in this run's own worktree, from scratch.
+- **Hundred-thirty-seventh run** (branch `fidelity10/smartart-blipfill`,
+  isolated worktree off `b7a5b93`): `a:blipFill` (picture fill) support
+  for SmartArt `dsp:sp` shapes -- extends the existing `dsp:drawing`
+  pre-rendered-fallback diagram renderer (`crates/xenon-core/src/
+  diagram.rs`'s own module doc comment), which already resolved
+  `a:solidFill/a:schemeClr` for a `dsp:sp`'s fill but had never read
+  `a:blipFill` at all (fell straight through to "no fill entry",
+  painting nothing).
+
+  **Root-caused directly against real bytes, not assumed**:
+  `Test_Examples/pptx/poi_smartart-simple.pptx` slide 1's `ppt/diagrams/
+  drawing1.xml` has four direct `dsp:sp` children in document order --
+  "abc" (`a:solidFill/a:schemeClr val="accent4"`), "def"
+  (`a:gradFill`, a **separate, still-disclosed gap, out of this
+  ticket's scope**), "ghi" (`a:solidFill/a:schemeClr val="accent4"`
+  with color-transform offsets), and a fourth, **unlabeled** ellipse
+  whose `dsp:spPr` direct fill child is `a:blipFill/a:blip
+  r:embed="rId1"` -- confirmed via `ppt/diagrams/_rels/drawing1.xml.rels`
+  (`rId1 -> ../media/image1.jpeg`, a real JPEG). The ticket's own
+  framing called this "the middle circle ('def')"; real PowerPoint's
+  own export (`sweep_r6/ppt_png/poi_smartart-simple.png`) shows it is
+  actually the fourth, separate, unlabeled circle (positioned left of
+  center, overlapping "abc"/"def") -- `def` really does use `a:gradFill`
+  (also unhandled, and left that way: gradient-fill-on-diagram-shape is
+  a distinct, separate gap this ticket does not take on). Disclosing the
+  mislabel rather than silently reinterpreting the ticket.
+
+  **Reused the existing ordinary-shape blipFill machinery directly**,
+  per the ticket's own instruction, rather than a parallel
+  implementation:
+  - `crates/xenon-core/src/image.rs`'s `resolve_embed_bytes` (the shared
+    `(source part name, rel id) -> target media part's raw bytes`
+    rel-graph lookup already used by `resolve_picture_bytes`/
+    `resolve_slide_background_image`) is now `pub(crate)` instead of
+    private, and called a third time from `crate::diagram::
+    load_dsp_shapes` -- zero duplicated rel-graph-walking logic.
+  - The resolved `(ObjectId, Vec<u8>, ImageCrop)` triple for a picture-
+    filled `dsp:sp` is pushed into the *exact same* `images` vector
+    `crate::image::resolve_slide_images` already populates for an
+    ordinary `p:pic`/`p:sp` blipFill, consumed by `xenon_raster::
+    render::paint_scene`'s existing per-shape `images.iter().find`
+    lookup (`crates/xenon-raster/src/render.rs`, unmodified) -- no new
+    raster primitive, no new decode path, no new precedence rule.
+    `ImageCrop::NONE` + the shape's own `a:blip/a:grayscl` bit, the
+    identical narrow scope (`a:stretch/a:fillRect` insets and
+    `a:srcRect` not read) `resolve_shape_blip_fill_bytes`'s own doc
+    comment already discloses for a plain shape's direct `a:blipFill`
+    -- not a new gap this slice introduces.
+
+  **Owning-part rels, verified the precedent this ticket named**: the
+  `dsp:sp`'s own `r:embed` resolves against `ppt/diagrams/_rels/
+  drawing1.xml.rels` (the DRAWING part's own rels), never the slide's --
+  `load_dsp_shapes` already computed `drawing_part_name` locally (for
+  the two-hop `r:dm` -> data part -> `dsp:dataModelExt@relId` -> drawing
+  part chain); it now also threads that name into `dsp_shapes_in_
+  drawing`/`read_dsp_sp` so the blip's own rel resolves against it, the
+  same "the part that authors the relationship owns the rels file that
+  resolves it" posture `resolve_slide_background_image` already
+  established for `p:bgRef`. A new unit test constructs a package where
+  the SLIDE has no rels at all (only the drawing part's own `_rels/
+  drawing1.xml.rels` carries `rId1`) to prove this, not just assert it.
+
+  **Files/functions changed**:
+  - `crates/xenon-core/src/diagram.rs`: `RawDspShape`/
+    `ResolvedDiagramShape` gain `fill_image_bytes: Option<Vec<u8>>` +
+    `fill_image_grayscale: bool`; `read_dsp_sp` extracts `dsp:spPr`'s
+    direct `a:blipFill/a:blip@r:embed` + `a:grayscl` presence and
+    resolves bytes immediately (needs `package`+`drawing_part_name`,
+    both already in scope there -- no clr_map/scheme dependency the way
+    `fill_scheme`/`line_scheme` have, so no reason to defer resolution
+    to `resolve_slide_diagrams` the way those are); `load_dsp_shapes`/
+    `dsp_shapes_in_drawing`/`read_dsp_sp` signatures thread `package`/
+    `drawing_part_name` through. Module doc comment's disclosed-scope
+    list gets a new `a:blipFill` bullet.
+  - `crates/xenon-core/src/image.rs`: `resolve_embed_bytes`
+    private -> `pub(crate)`.
+  - `crates/xenon-core/src/render.rs`: `diagram_paint_additions` gains a
+    sixth return value, `Vec<(ObjectId, Vec<u8>, ImageCrop)>`, pushed
+    when `dsp.fill_image_bytes` is `Some`; `resolve_slide_render_inputs`
+    extends its own `images` (now `mut`) with it, alongside every other
+    picture source.
+  - `crates/xenon-core/tests/render_e2e.rs`: `diagram_paint_additions_
+    for_test` (the private-function test mirror `table_cell_paint_
+    additions_for_test`'s own doc comment explains the need for) kept in
+    sync the same way, at all three existing call sites, plus one new
+    real-fixture test (below).
+
+  **Corpus survey** (all 135 `Test_Examples/pptx/*.pptx`, by direct
+  `zipfile`+regex inspection, not assumed): **13** fixtures have a `ppt/
+  diagrams/drawing*.xml` `dsp:drawing` part (not just the ticket's named
+  ones): `lo_oox_smartart-groupshape`, `lo_sd_bnc862510_5`, `lo_sd_
+  smartart-linear-rule-vert`, `lo_sd_table-list`, `lo_sd_tdf125551`
+  (4 drawing parts), `oxpt_Presentation`, `poi_60810` (4), `poi_Divino_
+  Revelado` (no ground truth), `poi_SmartArt`, `poi_ae.ac.uaeu.faculty_
+  nafaachbili_GeomLec1`, `poi_customGeo` (10 drawing parts, 164 `dsp:sp`
+  total), `poi_smartart-rotated-text`, and `poi_smartart-simple`.
+  **`poi_smartart-simple` is the only one of the 13 whose drawing part
+  has any `dsp:sp` with a direct `a:blipFill`** (1 of its 4 shapes) --
+  every other fixture's `dsp:sp` shapes (over 250 combined, across the
+  other 12) use `a:solidFill`/`a:gradFill`/no fill, confirmed by regex
+  over each `dsp:spPr` span, not sampled. Two fixtures (`lo_sd_
+  smartart-linear-rule-vert`, `lo_sd_table-list`) have a `dsp:drawing`
+  part with an entirely empty `dsp:spTree` (436 bytes, no shapes at
+  all) -- a pre-existing, unrelated "nothing to paint" case, unchanged.
+  This fix is therefore, by direct construction (the new code path is
+  strictly conditional on a real `a:blipFill` match `read_dsp_sp` never
+  finds in the other 12), a no-op for every fixture except
+  `poi_smartart-simple` -- confirmed at the source level via the corpus
+  grep above, and spot-rendered without a crash/panic for 4 of them
+  (`lo_oox_smartart-groupshape`, `poi_smartart-rotated-text`, `lo_sd_
+  smartart-linear-rule-vert`, `poi_SmartArt`) with the post-fix binary
+  (plus `lo_sd_smartart-org-chart2`, which has no `dsp:drawing` part at
+  all -- see below -- also spot-rendered clean); full pre/post
+  byte-diffing of all 13 was not additionally run (the source-level
+  guarantee already rules out any behavior change, and this machine's
+  shared build contention makes a from-scratch pre-fix rebuild costly)
+  -- disclosed, not silently skipped.
+
+  Of the ticket's five named fixtures needing individual disposition:
+  `poi_smartart-rotated-text` and `lo_oox_smartart-groupshape` have
+  `dsp:drawing` parts with zero blipFill (confirmed, unaffected).
+  `lo_sd_smartart-linear-rule-vert` has a `dsp:drawing` part but an
+  empty `dsp:spTree` (confirmed, unaffected either way). `lo_sd_
+  smartart-org-chart2` exists but has **no** `dsp:drawing` part at all
+  (only `data1.xml`/`layout1.xml`/`quickStyle1.xml`/`colors1.xml`) --
+  a producer that emitted no pre-rendered fallback, the pre-existing
+  "dsp-only, no fallback = unpainted, unchanged" disclosed limit, a
+  genuinely different and separate gap, correctly out of this ticket's
+  scope. `poi_smartart-org-chart2` **does not exist** in this corpus at
+  all (checked directly; only `lo_sd_smartart-org-chart2` does) --
+  flagging rather than silently ignoring the mismatch.
+
+  **Before/after** (`poi_smartart-simple.pptx` slide 1, scale 1.0, vs
+  the real PowerPoint 16.0 export at `sweep_r6/ppt_png/poi_smartart-
+  simple.png`, same metric as prior runs): **34.808% -> 29.901%** of
+  pixels with max channel diff > 20; mean absolute channel diff
+  **31.539 -> 25.627**. Visually confirmed (cropped/upscaled both
+  renders): before, the picture-filled ellipse's own device box was
+  100% pure white (`(255,255,255)` -- the fill fell all the way through
+  to nothing, not a flat solid-color guess as the ticket's own framing
+  speculated might be happening); after, real sand/beach photo detail
+  paints there, closely matching PowerPoint pixel-for-pixel in most
+  sampled points (e.g. one sampled pixel: ground truth `(144,161,171)`
+  vs this fix `(144,160,166)`). The residual 29.901% is `def`'s own
+  separate `a:gradFill` gap plus this renderer's pre-existing disclosed
+  text-centering/anchor-inset simplifications on the other three shapes
+  -- not touched by this ticket.
+
+  **Tests**: `crates/xenon-core/src/diagram.rs`'s own test module gains
+  five new cases (`dsp_shapes_in_drawing_resolves_a_blip_fills_bytes_
+  against_the_drawing_parts_own_rels`, `dsp_shapes_blip_fill_grayscl_
+  is_read_when_authored`, `dsp_shapes_blip_fill_with_a_dangling_rid_
+  resolves_to_no_image_never_fabricated`, plus the two pre-existing
+  `dsp_shapes_in_drawing_reads_geometry_colors_and_text`/`dsp_shapes_
+  skip_an_sp_with_no_xfrm` updated for the new `package`/
+  `drawing_part_name` parameters) -- `cargo test -p xenon-core --lib
+  diagram::`: **8 passed, 0 failed**. `crates/xenon-core/tests/
+  render_e2e.rs` gains `real_world_poi_smartart_simple_slide1_diagram_
+  ellipse_paints_its_blip_fill_photo_not_blank_or_a_solid_guess`,
+  which renders via the real, full production path
+  (`render_slide_png_with_theme`, the exact function the CLI calls) and
+  checks actual painted pixel content (a 3x3 sample grid inside the
+  resolved device box: not blank white, and pixel-to-pixel variation
+  proving real photographic detail rather than a fabricated flat
+  solid-color guess) -- `cargo test -p xenon-core --test render_e2e
+  real_world_poi_smartart_simple`: **1 passed, 0 failed**.
+  `cargo test --workspace --no-fail-fast` (this heavily-loaded shared
+  machine -- concurrent contention from other sessions' own builds
+  slowed compilation to 17m39s alone -- eventually killed the
+  background process after a long wall-clock run, partway through
+  `xenon-model`'s own test suite, well past every `xenon-core`/
+  `xenon-cli` test binary this change could possibly reach):
+  **1905 passed, 7 failed** at the point it was killed. **All 7
+  failures are byte-identical, by name, to 7 of the 8 the
+  Hundred-thirty-fifth run's own entry above already disclosed as
+  pre-existing**: `real_file_edit_moves_and_resizes_a_
+  shape_...`/`real_file_edit_sets_font_size_...` (`edit_e2e.rs`),
+  `real_world_poi_pptx2svg_slide1_background_blip_fill_resolves_the_
+  real_media_part_bytes` (`render_bg_image_e2e.rs`),
+  `real_world_lo_sd_tdf114848_..._bold_wordart_...`, `real_world_poi_
+  alterman_..._italic_...`, `real_world_poi_pptx2svg_..._underline_
+  and_strike_...`, `real_world_clr_map_ovr_present_but_inert_...`
+  (`render_e2e.rs`: **80 passed, 4 failed** in that one binary, the 4
+  being exactly these -- this run's own new blipFill test is among the
+  80 passing). Zero new failures anywhere. The
+  remaining crates the killed run never reached (`xenon-layout`/
+  `xenon-raster`/`xenon-verify`/`xenon-anim`/`xenon-opc`/`xenon-xml`/
+  `tools/*`) are all *below* `xenon-core` in the locked layering
+  (SPEC-02: `opc <- model <- layout <- raster; core on top`) or
+  entirely separate from it -- none depend on the four files this
+  change touches, so their pass/fail status cannot be affected by it
+  either way and was not re-verified end to end this run.
+
+- **Hundred-thirty-eighth run** (branch `fidelity10/wmf-decode`, isolated
+  worktree off `b7a5b93`): narrow real WMF (Windows Metafile) vector
+  decode, MEDIA-REQ-5's own "subset-rasterization of the actual metafile
+  record stream" follow-up to the existing SPEC-17 hatch placeholder
+  (`crates/xenon-raster/src/placeholder.rs`). Full record: `docs/
+  decisions/media-intake-005-wmf-vector-decode.md`.
+
+  **Corpus survey first, as instructed, and it changed the plan**:
+  `Test_Examples/pptx/` (135 files) has 13 fixtures with `.wmf` media and
+  7 with `.emf`, zero overlap. The starting ticket's own "confirmed
+  opportunity" (`poi_alterman_security.pptx` slide 1, 31.389% diff,
+  attributed to a WMF-backed hatch placeholder) **does not hold up on
+  direct inspection**: that fixture's real WMF (`image5.wmf`, the FPKIPA
+  logo) is referenced only from `slide16.xml.rels`, never slide 1;
+  `slide1.xml` itself has no picture at all, just two text placeholders.
+  The FPKIPA logo real PowerPoint *does* show on slide 1 comes from two
+  `p:graphicFrame`/OLE objects on the slide's own *layout*, each wrapped
+  in `mc:AlternateContent`/`mc:Fallback` around a plain PNG `p:pic` --
+  confirmed (via a dedicated read-only `Explore` agent pass) that this
+  engine parses `mc:AlternateContent`/`mc:Fallback` nowhere at all, and
+  that `resolve_slide_images`/`collect_images` never look inside a
+  `GraphicFrame` regardless. **Tracing every WMF reference in the corpus
+  by real XML ancestry (not just counting)** found this is the corpus-wide
+  pattern, not a one-off: every single WMF reference is either (a) a
+  plain, directly-reachable `p:pic` in a slide's own `spTree` (4
+  references, 3 fixtures -- `poi_aascu.org_hbcu_leadershipsummit_cooper_`
+  slide 11, `poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1` slide 10,
+  `poi_alterman_security` slide 16, `poi_customGeo` slide 28 -- none of
+  which is slide 1, so none has captured ground truth) or (b) wrapped in
+  `mc:AlternateContent`/`mc:Fallback` (ActiveX `p:controls` previews in
+  `lo_sd_activex_fontproperties`/`lo_sd_activex_picture`/`lo_sd_control_
+  background_color`, or OLE-object `p:graphicFrame` fallbacks in
+  `poi_bug62513`/`poi_bug64693`/`poi_tika-2605`) -- **unreachable today
+  regardless of any WMF decoder**, the same gap the `poi_alterman_
+  security` correction above already names. Disclosed plainly, per this
+  ticket's own explicit "it is a fully legitimate outcome to conclude the
+  narrow slice doesn't move the needle" allowance: **none of this
+  corpus's 19 ground-truth-bearing WMF/EMF fixtures changes slide-1 pixel
+  diff as a result of this round** -- measured directly (`xenon.exe
+  render --slide 1 --scale 1.0`, before/after this decoder, all 19 rows
+  byte-for-byte identical percentages); `poi_alterman_security` itself
+  measured 31.389% both before and after, confirming the ticket's own
+  number was real but its cause was not this gap.
+
+  **Built the decoder anyway** -- it has real, verified value on the four
+  reachable non-slide-1 fixtures, and latent value the moment a future
+  round closes the `mc:AlternateContent`/OLE/`p:controls` gap this run
+  surfaces but does not attempt. `crates/xenon-raster/src/wmf.rs`,
+  `decode_wmf`: a hand-rolled (crates.io audit done first -- `wmf-core`/
+  `emfsdk` both exist but are 2-3-weeks-old with mismatched footprint
+  (SVG-conversion / full EMF+EMF+ bundling this ticket doesn't want);
+  full reasoning in the decision doc, no `Cargo.toml` line added) parser
+  + rasterizer for a narrow, explicitly disclosed WMF record-opcode
+  allowlist: `META_SAVEDC`/`RESTOREDC` (`-1` form only),
+  `SETWINDOWORG`/`SETWINDOWEXT` (the device-independent coordinate
+  mapping -- both verified against the real MS-WMF spec pages to use
+  reversed `(Y,X)` parameter order, a documented quirk, not assumed from
+  memory), `SETMAPMODE`/`SETPOLYFILLMODE`/`SETROP2` (`R2_COPYPEN` only),
+  `MOVETO`/`LINETO`, `RECTANGLE`/`ELLIPSE` (`(Bottom,Right,Top,Left)`
+  order, also spec-verified), `POLYGON`/`POLYLINE`/`POLYPOLYGON` (normal
+  `(X,Y)` `PointS` order, also verified), `CREATEPENINDIRECT`/
+  `CREATEBRUSHINDIRECT` (solid or null only -- no hatch/dash/pattern),
+  `SELECTOBJECT`/`DELETEOBJECT` (GDI's own documented "smallest free
+  index" object-table reuse rule, implemented and unit-tested), and
+  `ESCAPE` (unconditionally ignored -- MS-WMF's own documented behavior
+  for an unrecognized escape function, not a guess). **All-or-nothing
+  contract, stronger than the ticket strictly required**: the moment any
+  record/parameter falls outside this allowlist, `decode_wmf` returns
+  `None` and discards everything painted so far -- never a partial
+  canvas, because a confidently-wrong partial vector rendering is exactly
+  the "worse than the honest hatch" failure mode a crash-free-but-
+  incomplete render would still risk. Rasterizes via this crate's own
+  already-pinned `tiny-skia` (`=0.12.0`, no simd, scalar highp -- the
+  same determinism foundation the Hundred-thirty-fifth run's own
+  subpixel-stroke work already proved for this exact crate), not a
+  hand-rolled scanline filler -- correct fill-rule (`ALTERNATE`/
+  `WINDING`) support and antialiasing for free. The one output-affecting
+  integer rounding decision (canvas pixel size from a possibly-*negative*
+  `window_ext` -- GDI's own well-defined "Y-up logical space" mechanism)
+  goes through a new `round_ratio` wrapper that sign-normalizes before
+  calling `xenon_layout::math::round_emu` -- ARCH-REQ-18's single
+  rounding site, not a second rule.
+
+  **Corpus opcode calibration before finalizing scope** (per the ticket's
+  own "search the corpus yourself... before committing to scope"): a
+  byte-level opcode histogram over all 13 real WMF fixtures. Confirms
+  `META_ESCAPE`/`SAVEDC`/`SETPOLYFILLMODE`/`SETROP2` earn their place (real
+  files call them before any drawing) and that `META_PATBLT` (the 4th most
+  common opcode corpus-wide, 353 occurrences) was correctly left out of
+  scope this round since its only real users are the already-unreachable
+  ActiveX fixtures. **`poi_customGeo/image6.wmf` (93 records) decodes
+  fully** under this scope and is this round's real validation case --
+  its own negative `window_ext.y` (`(871,-1004)`) is the worked example
+  that grounded the coordinate-mapping formula, reproducing the file's own
+  Aldus Placeable Header bounding box exactly on both axes with no
+  special-casing for the sign. The ticket's own flagship `poi_alterman_
+  security/image5.wmf` was traced record-by-record too and does **not**
+  fully decode under this scope (bails at record #10, an opcode `0x00F7`
+  outside the allowlist) -- disclosed, not hidden, even though it would
+  not have mattered anyway (wrong slide).
+
+  **Wired in** exactly where the ticket asked: `crates/xenon-raster/src/
+  render.rs`'s `decode_paintable_image` dispatch chain extended from
+  `decode_png -> decode_jpeg -> decode_gif -> sniff_metafile` to insert
+  `decode_wmf` as a fourth real-decode attempt before the hatch fallback
+  -- tried first, `sniff_metafile`/`metafile_placeholder` only reached
+  when `decode_wmf` itself declines (EMF always; a WMF using an
+  unsupported record). EMF is untouched, exactly as scoped.
+
+  **Real-fixture visual evidence** (no captured ground truth exists for
+  non-slide-1 slide numbers, so this is structural/pixel-content
+  evidence, not a pixel-diff percentage): `poi_customGeo` slide 28
+  before/after -- confirmed, by actually reverting and restoring the one-
+  line `render.rs` dispatch wiring via a saved patch (not `git stash`,
+  the shared-worktree hazard this repo's own discipline warns against)
+  and rebuilding both ways, that the rendered picture goes from **exactly
+  2 distinct non-background colors** (the hatch placeholder's own fixed
+  amber/gray palette, confirmed) to **501 distinct, non-collinear
+  colors** (grays from black to white plus genuine blues) once
+  `decode_wmf` is wired in -- a real, concrete, reproduced-both-ways
+  before/after, not just logical inference. **Own test-authoring bug
+  caught mid-round**: the first draft of the two new `render_e2e.rs`
+  tests used `render_slide_png` -- discovered, only once its result
+  stubbornly kept showing exactly 2 colors even with `decode_wmf`
+  correctly wired in, to be a *different*, simpler test-only helper
+  (`crate::render`'s own doc comment: "never meant to reproduce a
+  slide's real appearance", every shape an unconditional black-outline
+  box, no fills/images resolved at all) -- not the bug I first assumed
+  was in the decoder. Fixed by switching both new tests to
+  `render_slide_png_with_theme`, this crate's own documented "current
+  richest render entry point," the exact function the CLI itself calls.
+  Root-caused before changing the decoder itself on the strength of a
+  false lead, not after -- worth recording since it is exactly the kind
+  of self-correction this project's own honesty norms ask for.
+
+  **Determinism (LR-INV-2)**: `cargo test -p xenon-raster --lib wmf::`,
+  9/9 passing, including `decoding_the_same_bytes_three_times_is_byte_
+  identical` (hashes-equivalent field-for-field `ImagePaint` comparison)
+  and a real-fixture sibling in `crates/xenon-core/tests/render_e2e.rs`,
+  `real_world_poi_customgeo_slide28_wmf_render_is_byte_identical_across_
+  three_runs` (three full slide renders of the real corpus file, byte-
+  identical PNG output) -- both green.
+
+  **Tests added**: 9 unit tests in `crates/xenon-raster/src/wmf.rs`
+  (`decodes_a_solid_rectangle_and_paints_its_own_brush_color_in_the_
+  interior`, `a_corner_outside_the_rectangle_stays_transparent`,
+  `decoding_the_same_bytes_three_times_is_byte_identical`,
+  `bails_on_a_hatched_brush_style_rather_than_guessing`,
+  `bails_on_a_text_record_rather_than_rendering_a_partial_canvas`,
+  `object_table_reuses_the_lowest_freed_index_per_gdi_semantics`,
+  `negative_window_extent_flips_the_y_axis_without_special_casing`, plus
+  2 signature-rejection tests), a hand-built minimal WMF byte stream per
+  test following the `crate::placeholder`/`crate::image::decode_gif`
+  established pattern (`build_minimal_emf`-style helpers). 2 new e2e
+  tests in `crates/xenon-core/tests/render_e2e.rs` against the real
+  `poi_customGeo.pptx` fixture (`test_examples_pptx_or_skip` pattern):
+  the color-diversity/hatch-absence structural check above, and the
+  three-render determinism check.
+
+  **Own resource-ceiling bug found and fixed before landing**: the first
+  draft of `read_point_list`/`read_poly_polygon` called
+  `Vec::with_capacity` from attacker-controlled declared point counts
+  *before* validating those counts against the record's own actual byte
+  length -- individually cheap (`i16`/`u16` max), but `POLYPOLYGON`'s
+  nested structure (up to 65,535 sub-polygons, each independently up to
+  32,767 points) could have compounded into a large upfront allocation a
+  hostile file's own bytes never actually backed. Fixed by validating
+  each declared count's exact byte cost against `params.len()` before any
+  `with_capacity` call (MEDIA-REQ-4(e)) -- caught by self-review, not a
+  test failure, disclosed here per this project's honesty norms.
+
+  Full `cargo test -p xenon-raster --lib`: **231 passed, 0 failed**
+  (222 pre-existing + 9 new `wmf::` tests, all green). Full `cargo test
+  -p xenon-core --test render_e2e`: **81 passed, 4 failed** -- every one
+  of the 4 failures (`real_world_clr_map_ovr_present_but_inert_...`,
+  `real_world_lo_sd_tdf114848_..._bold_wordart_...`,
+  `real_world_poi_alterman_security_..._italic_...`,
+  `real_world_poi_pptx2svg_..._underline_and_strike_...`) matches, by
+  exact name, the pre-existing failures the Hundred-thirty-fourth/
+  -thirty-fifth run entries already disclosed as not byte-exact --
+  reproduced here unchanged, not introduced by this round; the two new
+  WMF tests are both in the 81 passing. (One previously-listed pre-
+  existing failure, `real_world_poi_pptx2svg_..._background_blip_fill_...`,
+  no longer appears -- fixed by some other concurrent session between
+  that run and this worktree's own `b7a5b93` base, not this round's own
+  work; noted, not claimed.) `cargo build --release -p xenon-cli` clean.
+  Zero new warnings from this round's own code (the pre-existing
+  `xenon-model`/`xenon-core` dead-code and unused-`Result` warnings
+  observed during this run's own builds are unrelated and pre-existing,
+  not touched).
+
+  **Determinism, proven at the CLI level too, not just the Rust test
+  level**: `poi_customGeo` slide 28 rendered three times via
+  `target/release/xenon.exe render ... -o run{1,2,3}.png`, sha256
+  identical across all three
+  (`b0d393001f315fc0a03ced3819b9f145b81fb5bea5ae1309d6730a02391b5d96`).
+  All 19 of this corpus's own WMF/EMF ground-truth fixtures rendered
+  twice each (slide 1, `--scale 1.0`): every pair sha256-identical.
+
+  **Scope discipline honored**: EMF untouched, `META_PATBLT`/text/
+  embedded-raster/clipping/dash-patterns/hatch-brushes all explicitly out
+  of scope and bail correctly rather than approximate; the `mc:
+  AlternateContent`/ActiveX-`p:controls`/layout-OLE-inheritance gap this
+  run surfaces is disclosed as a real, separate, larger follow-up, not
+  attempted.
+- **Hundred-thirty-ninth run** (branch `fidelity10/tablestyle-firstcell`,
+  isolated worktree off `b7a5b93`): root-caused and fixed a 35.881%-of-
+  pixels discrepancy on `Test_Examples/pptx/poi_bug68703.pptx` slide 1
+  (measured against a real PowerPoint 16.0 slide-1 PNG export), a
+  downstream request's own repro. The Hundred-twenty-sixth run's table-
+  style cell-fill resolution (`crates/xenon-core/src/table_style.rs`,
+  `resolve_cell_fill`'s `wholeTbl` -> band -> `firstCol`/`lastCol` ->
+  `firstRow`/`lastRow` -> corner layering) was reading this table's own
+  style literally: `a:tblPr firstRow="1" firstCol="1" bandRow="1"` plus a
+  `a:tableStyleId` matching `ppt/tableStyles.xml`'s one real
+  `a:tblStyle` entry, whose `firstRow`/`firstCol` parts specify bold
+  white text on solid `accent1` (`4F81BD`, confirmed this fixture's own
+  real theme value, ruling out a theme-resolution bug). Xenon painted
+  that literally; real PowerPoint does not.
+
+  **Root cause, evidence-backed, not guessed** (the downstream request's
+  own four hypotheses were direct per-cell override precedence, a
+  firstRow+firstCol corner-cell interaction rule, wrong `accent1`
+  resolution, or a malformed-file fallback -- the fourth, refined by
+  what the evidence actually showed): pixel-sampling the real PowerPoint
+  export directly (not eyeballing) proved the *entire* table -- not just
+  `firstRow`/`firstCol` -- resolves **no table-style fill at all**: the
+  header row is pure `(255,255,255)`, not even `wholeTbl`'s own
+  perfectly well-formed `a:tcStyle/a:fill` (`E8ECF4`); the slide
+  master's own background picture (a pale map silhouette, `p:bg`
+  `a:blipFill` with `alphaModFix amt="46000"`) continues with zero
+  discontinuity straight across every cell and grid line, both
+  signatures of a fully transparent cell. `Test_Examples/pptx/
+  poi_bug68703.pptx` slide1's table has zero direct `a:tcPr/a:fill`
+  overrides on any cell (hand-verified against the raw XML), so
+  hypothesis 1 (a direct-override precedence bug) is ruled out outright
+  -- there is nothing for a direct override to outrank here.
+
+  Traced to a real, independently-corroborating cross-reference: this
+  exact file is Apache POI's own bug-68703 regression fixture
+  (`bug68703.pptx`, confirmed via `git log`/mail-archive commit search --
+  `TestXSLFTableCell.testBug68703()`), filed as
+  "IllegalArgumentException: Unexpected color choice
+  CTFontCollectionImpl when reading font color for a table cell". This
+  fixture's `ppt/tableStyles.xml` `a:tcTxStyle` parts (`wholeTbl`/
+  `lastCol`/`firstCol`/`lastRow`/`firstRow`) use `<a:font>`
+  (`CT_FontCollection`) where the far more common convention is
+  `<a:fontRef idx="...">` (`CT_FontReference`) -- both are legal
+  alternatives of the same `EG_ThemeableFontStyles` schema choice group
+  (confirmed against ECMA-376's own schema, so this is not a malformed
+  file), but POI's own independent, from-scratch OOXML reader throws
+  trying to resolve a cell's font color through the `font` branch. Grepped
+  every table-bearing fixture in the corpus with a `ppt/tableStyles.xml`
+  (`poi_table-with-theme`/`poi_table-with-different-font-colors`/
+  `poi_table-with-no-theme`/`poi_highlight-test-case`/
+  `python-pptx_test_slides`/`lo_oox_table-shadow`): `poi_bug68703` is the
+  **only** one that uses `font` instead of `fontRef` anywhere. Combined
+  with the pixel evidence (the whole entry silently drops, not just the
+  malformed parts' own text color), the most defensible reading is that
+  real PowerPoint's own reader also stumbles on this construct and
+  discards the whole `a:tblStyle` entry it's part of, not just the
+  offending sub-part.
+
+  **Fix** (`crates/xenon-core/src/table_style.rs`): new
+  `tc_tx_style_uses_unsupported_font_choice` detects a direct `<a:font>`
+  child of a part's `a:tcTxStyle`; `read_table_style_entry` now returns
+  `Option<TableStyleEntry>`, `None` when *any* of the entry's thirteen
+  parts trips that detector. `read_table_style_list` simply skips
+  pushing such an entry into `TableStyleList::entries` -- it is never
+  inserted, as if the `a:tblStyle` had not been authored at all. This
+  reuses 100% of the *existing*, already-tested "absent/unknown id falls
+  back to `def`" logic in `TableStyleList::style_for` with zero changes
+  to that function or to `resolve_cell_fill`: in this fixture `def`
+  names the very same (now-excluded) entry, so `style_for` returns
+  `None` regardless of lookup path, and every cell's fill resolves to
+  `None` end to end. Nothing about `resolve_cell_fill`'s own layering
+  order changed, so fixtures where `firstRow`/`firstCol` genuinely does
+  apply literally are untouched by construction (their `a:tcTxStyle`
+  parts all use `fontRef`, never hit the new check at all) -- confirmed
+  empirically below, not just reasoned about.
+
+  **Verification, before -> after** (release `xenon.exe`, `--slide 1
+  --scale 1.0`, diffed against real PowerPoint 16.0 PNG exports with
+  Python+PIL+numpy, RGB channels only since every export is fully
+  opaque): `poi_bug68703` **35.881% -> 33.091%** pixels with max channel
+  diff > 20, mean abs channel diff **22.237 -> 14.304**. The blue
+  `accent1` fill is completely gone (confirmed by eye and by pixel
+  sample: header-row interior pixels that were `(79,129,189)` are now
+  `(255,255,255)`/`(204,220,200)`, matching the real export exactly at
+  those coordinates). The **residual 33.091% is not a table-style
+  problem**: splitting the diff into "inside the table's own bounding
+  box" vs "outside" shows the *outside* region is bit-for-bit identical
+  before and after (14.141% both times, confirmed by direct
+  `np.array_equal`-style pixel sampling at several points), and sampling
+  background-only pixels *inside* the table (no text, no cell-fill
+  difference since both sides now agree it's transparent) shows a
+  consistent, systematic ~30-45-per-channel gap between Xenon's and real
+  PowerPoint's rendering of the master's own `blipFill` background
+  picture (`alphaModFix`/`a:lum` luminance handling) -- an unrelated,
+  pre-existing rendering gap, explicitly out of this run's scope per its
+  own brief ("table style resolution only").
+
+  **Corpus regression check** (the other seven table fixtures named in
+  this run's own brief, plus `lo_sd_table-list`/`lo_sd_tablescale` for
+  completeness -- `poi_table-with-theme`/`poi_table-with-different-font-
+  colors`/`poi_table-with-no-theme`/`poi_highlight-test-case`/`python-
+  pptx_test_slides`/`lo_oox_table-shadow`): every one of these renders
+  **byte-for-byte identical** PNGs before and after this change
+  (`numpy.array_equal`, not just "diff numbers unchanged" -- literal
+  pixel-array equality), exactly as the "only fixture using `font` not
+  `fontRef`" corpus grep predicted. Their own diff-vs-real-PowerPoint
+  numbers, unchanged: `poi_table-with-theme` 4.052%/5.145,
+  `poi_table-with-different-font-colors` 2.456%/3.250,
+  `poi_table-with-no-theme` 7.201%/5.965, `poi_highlight-test-case`
+  6.367%/8.375, `python-pptx_test_slides` 1.926%/2.140,
+  `lo_oox_table-shadow` 0.641%/0.647, `lo_sd_table-list` 37.527%/47.616
+  (a large pre-existing gap, unrelated -- not a table-style-fill issue,
+  untouched either way), `lo_sd_tablescale` 0.135%/0.122. This is the
+  overcorrection gate the run's own brief asked for, passed empirically.
+
+  **Tests**: 5 new in `crates/xenon-core/src/table_style.rs`'s own test
+  module (`tc_tx_style_uses_unsupported_font_choice_true_for_the_real_
+  bug68703_first_row_part`, a false-positive guard proving `band1H`'s own
+  opinion-free `<a:tcTxStyle/>` and the *good* fixture's `fontRef` usage
+  are never flagged, `read_table_style_list_excludes_the_real_bug68703_
+  entry_entirely`, and an end-to-end `resolve_cell_fill_resolves_none_
+  everywhere_for_the_real_bug68703_fixture` at the exact firstRow+firstCol
+  corner position). All byte-for-byte the real fixture's own `ppt/
+  tableStyles.xml` (extracted directly from the package, not
+  paraphrased). `cargo test -p xenon-core --lib`: 16 passed in the
+  `table_style::` module (was 11), 0 failed. One new real-fixture
+  end-to-end test in `crates/xenon-core/tests/render_e2e.rs`
+  (`real_world_poi_bug68703_table_resolves_no_style_fill_anywhere`,
+  `test_examples_pptx_or_skip` pattern): asserts `SlideSceneWithFills::
+  table_cell_fills` is completely empty for this slide (the precise,
+  rasterization-independent check) and that the rendered header-row
+  pixels are neither `accent1` nor any other stray color, matching the
+  hand-verified real coordinates above -- passed (`cargo test -p
+  xenon-core --test render_e2e real_world_poi_bug68703`: 1 passed, 96s).
+  `cargo test --workspace --no-fail-fast` (full run, `tee`'d to a log
+  and grepped for real -- compile alone took 16m20s and the full suite
+  another ~40min under this iteration's own heavy concurrent load,
+  confirmed external: `tasklist` showed up to 29 simultaneous `cargo.exe`
+  processes from other sessions sharing this build machine while this
+  run was in flight): **2440 passed, 7 failed**, 0 `error[E`/`could not
+  compile` anywhere. All seven failures are, by exact test name, the
+  same seven the Hundred-thirty-fifth run's own entry above already
+  disclosed as pre-existing (confirmed there via a clean-base check,
+  not re-run here since the entry is already on record):
+  `real_file_edit_moves_and_resizes_a_shape_and_resolves_and_renders_
+  the_change`/`real_file_edit_sets_font_size_and_resolves_and_renders_
+  the_change` (`edit_e2e.rs`), `real_world_poi_pptx2svg_slide1_
+  background_blip_fill_resolves_the_real_media_part_bytes`
+  (`render_bg_image_e2e.rs`), and four in `render_e2e.rs` itself --
+  the same file this run's own new test lives in --
+  `real_world_lo_sd_tdf114848_..._bold_wordart_...`,
+  `real_world_clr_map_ovr_present_but_inert_...`,
+  `real_world_poi_alterman_..._italic_...`,
+  `real_world_poi_pptx2svg_..._underline_and_strike_...`. None of the
+  seven touch tables, `table_style.rs`, or anything this run changed --
+  confirmed both by name (unrelated shape/text/background-image
+  features) and by the crate-layering rule (SPEC-02: `table_style.rs`
+  lives in `xenon-core`, which nothing in `xenon-opc`/`-model`/
+  `-layout`/`-raster` depends on, so this change cannot reach any test
+  outside `xenon-core` at all -- and the full run covers every one of
+  the workspace's 107 test binaries (`grep -c "Running" ` on the run's
+  own log), `xenon-core`'s included, which is exactly what that 2440/7
+  count spans).
+
+  **Scope discipline honored**: touched only `crates/xenon-core/src/
+  table_style.rs` (the detector + entry-exclusion) and `crates/xenon-
+  core/tests/render_e2e.rs` (one new test) -- `render.rs`'s
+  `resolve_table_cell_fills`, `table.rs`'s `RawTblPr`/`DirectFill`
+  parsing, and `resolve_cell_fill`'s own layering order are byte-for-byte
+  untouched; `math::emu_to_subpx_scaled` and the prior run's subpixel-
+  stroke work were not touched at all, and did not need to be -- this
+  fixture's remaining diff is a fill/background-luminance question, not
+  a stroke-geometry one.
+- **Hundred-fortieth run** (branch `fidelity10/abr-linebreak`,
+  isolated worktree off `b7a5b93`): `a:br` (ECMA-376 §21.1.2.2.1
+  `CT_TextLineBreak`) as a real forced line break, driven by a real-file
+  bug report on `Test_Examples/pptx/
+  poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx` slide1's title (`<a:r>
+  Math 260</a:r><a:br/><a:r>Foundations of Geometry</a:r>`): Xenon
+  concatenated the two runs with no space or break at all
+  ("Math 260Foundations of Geometry") and wrapped it wherever the greedy
+  line-filler landed, not at the authored break.
+
+  **Root cause was NOT at lift** — contrary to this ticket's own initial
+  hypothesis, `crates/xenon-model/src/lift.rs`'s `run_fields` already
+  typed `a:br` as `RunKind::LineBreak` (tested,
+  `crates/xenon-model/tests/lift_p0.rs::field_and_break_runs_lift`). The
+  real gap was two layers downstream: `xenon_core::text::ResolvedTextRun`
+  carried no field recording which run was a break, so `xenon_core::
+  render::build_glyph_runs`/`wrap_multi_run_paragraph` silently
+  concatenated every run's text (including the break's own `""`) into one
+  `para_text` with no delimiter at all.
+
+  **Landed** (`crates/xenon-core/src/text.rs`, `crates/xenon-core/src/
+  render.rs`):
+  - `ResolvedTextRun::is_line_break: bool`, set in
+    `resolve_paragraph_text_runs` from `RunKind::LineBreak` — `false` for
+    every `a:r`/`a:fld`, including empty-text ones (not a reliable
+    line-break test on its own).
+  - `build_glyph_runs` now splits each paragraph's own run group into
+    `a:br`-delimited **segments** before either wrap function ever sees
+    it: the break run stays as the trailing (already-zero-width) entry of
+    the segment it closes, so a paragraph with no `a:br` at all yields
+    exactly one segment identical to the whole group (strict
+    generalization, not a fork — full corpus/unit coverage below backs
+    this). Each segment still wraps normally via the existing
+    `wrap_multi_run_paragraph`/`wrap_single_run_paragraph` machinery if
+    it's too wide, but a break itself always starts a new line regardless
+    of remaining width (proven directly by
+    `build_glyph_runs_a_hard_break_forces_a_new_line_even_when_the_whole_paragraph_easily_fits_the_shape_width`).
+    A trailing `a:br` (paragraph's own last run) still yields one further
+    blank final segment, backfilled with a clone of the break's own
+    already-resolved `ResolvedTextRun` (real `a:rPr`-resolved size/color,
+    ECMA's "properties for text typed after the break" convention — not a
+    fabricated fallback). `is_last_line` (justification) is scoped to the
+    paragraph's own *last* segment, not each segment's own last line — an
+    earlier segment's line still gets justified because the paragraph
+    keeps going past its own break. `a:pPr/a:spcBef`/`a:spcAft` (resolved
+    once per true paragraph, outside the split) never applies between two
+    segments of the same paragraph, matching ECMA's line-break/
+    paragraph-break distinction.
+  - Autofit interaction (ticket's own open question): confirmed
+    **separate, pre-existing, out-of-scope** — `xenon_layout::autofit::
+    recompute_font_scale` is not wired into any render entry point (that
+    module's own doc comment already says so), and this fixture's
+    `<a:normAutofit/>` has no cached `@fontScale`, so Xenon renders it
+    fully unscaled both before and after this fix. The ticket's own
+    "noticeably smaller font" description was not reproduced at the
+    resolved-`sz_centipt` level (unchanged by this fix either way);
+    disclosed, not fixed here (scope discipline: this ticket is `a:br`
+    only).
+
+  **Measured** (`target/release/xenon.exe render --slide 1`, mean abs
+  channel diff / % pixels max-channel-diff > 20, vs real PowerPoint 16.0
+  COM exports in `Test_Examples/pptx/`; corpus search found 8 fixtures
+  with `<a:br` in slide1.xml):
+
+  | fixture | before | after |
+  |---|---|---|
+  | poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1 (ticket fixture) | 13.732 / 34.674% | 13.381 / 34.152% |
+  | lo_oox_testTdf157019_objPlaceholderCustomShape | 0.956 / 0.703% | 0.846 / 0.639% |
+  | lo_sd_tdf114848 | 15.871 / 23.744% | 15.993 / 23.765% |
+  | poi_KEY02 | 3.894 / 5.812% | 3.583 / 5.405% |
+  | poi_aascu.org_hbcu_leadershipsummit_cooper_ | 4.394 / 4.838% | 3.748 / 4.312% |
+  | poi_aptia | 5.737 / 4.670% | 5.778 / 4.699% |
+  | poi_smartart-simple | 23.654 / 34.808% | 23.231 / 34.274% |
+  | poi_with_japanese | 1.846 / 1.692% | 1.846 / 1.692% |
+
+  The ticket fixture's whole-image % barely moves despite the fix being
+  visibly, structurally correct (hand-cropped visual check: "Math 260" /
+  "Foundations of Geometry" on two right-aligned lines, matching the real
+  export exactly) — that slide's canvas is a busy scanned-manuscript photo
+  background that dominates the pixel-diff metric regardless of title-text
+  correctness. `lo_sd_tdf114848` and `poi_aptia` show a small (<0.03
+  percentage point) uptick despite also being visibly, structurally
+  correct after the fix (hand-verified crops) — both interact with
+  pre-existing, out-of-scope issues (WordArt gradient-fill text not
+  rendered; font-substitution width variance), not a defect in the `a:br`
+  logic itself, reported honestly rather than hidden.
+
+  **Tests added**: `crates/xenon-model/tests/lift_p0.rs::
+  run_break_run_lifts_with_a_hard_break_strictly_between_two_text_runs`
+  (the exact real-file `a:r`/`a:br`/`a:r` pattern, lift level);
+  `crates/xenon-core/src/text.rs::tests::
+  resolve_slide_text_runs_flags_an_a_br_run_as_a_hard_line_break`
+  (`is_line_break` resolution); three tests in `crates/xenon-core/src/
+  render.rs::build_glyph_runs_wrapping_tests` (hard break forces a new
+  line despite fitting width; trailing break reserves a blank final line;
+  justification scoped to the paragraph's own last segment); real-fixture
+  pixel test `crates/xenon-core/tests/render_e2e.rs::
+  geomlec1_title_a_br_paints_two_distinct_lines_not_one_merged_run` (exact
+  resolved text color sampled from the real theme chain, row-banded
+  against the actual rendered PNG — 2 distinct ink bands with a real gap,
+  second band width > 1.5x the first, ruling out both "still merged" and
+  "wrapped at the wrong point").
+
+  **Regression check**: `cargo test -p xenon-core --test render_e2e
+  --no-fail-fast` — 80 passed, 4 failed (+ 1 new test of mine passing).
+  All 4 failures reproduced identically on clean `HEAD` with this ticket's
+  changes fully reverted (`real_world_lo_sd_tdf114848_slide1_bold_wordart_
+  paints_more_ink_than_the_same_shape_would_unbolded`,
+  `real_world_clr_map_ovr_present_but_inert_on_the_only_real_file_close_
+  to_exercising_it`, `real_world_poi_alterman_security_slide1_subtitle_
+  italic_paints_differently_than_the_same_shape_would_unitalicized`,
+  `real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_
+  than_forced_off`) — confirmed pre-existing, not caused by this change.
+  `cargo test -p xenon-model --lib` (3/3) and `--test lift_p0` (60/60,
+  including the new test above) both green; `cargo test -p xenon-core
+  --lib` 766/766 green (including all 4 new unit tests above, explicitly
+  re-run by name to confirm).
+
+  **Process note for whoever reads this next**: mid-session, several Edit
+  calls were mistakenly targeted at the shared `C:\Code\Xenon` checkout
+  instead of this isolated worktree (twice) — caught and fully recovered
+  (patch-extracted into this worktree; shared checkout restored to exactly
+  its prior state, including surgically preserving a different concurrent
+  session's own in-flight `defaultTextStyle` shadow-fallback edit to
+  `xenon-core/src/text.rs` that had landed there in the interim). Verified
+  by diffing this worktree against `C:\Code\Xenon` file-by-file before and
+  after cleanup. No other session's work was lost; flagging this here in
+  case any residue surfaces later.
+
 - **Hundred-thirty-fifth run** (branch `fidelity9/subpixel-strokes`,
   isolated worktree off `beab63a`): subpixel stroke positioning, driven
   by a downstream request whose premise was "PowerPoint antialiases a 1px

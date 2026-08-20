@@ -2077,7 +2077,11 @@ fn resolve_slide_render_inputs(
         unpaintable,
         ole_objects,
         text_runs,
-        images,
+        // `mut`: a `dsp:sp`'s own `a:blipFill` (`diagram_paint_additions`
+        // below) extends this with its own synthetic-id entries, the
+        // same way `mut styles` above already does for the table grid
+        // lines' subpixel-positioning entries.
+        mut images,
         run_styles,
         paragraph_aligns,
         text_insets,
@@ -2219,13 +2223,18 @@ fn resolve_slide_render_inputs(
         // synthetic addition contributes a style entry.
         styles.extend(cell_styles);
         glyph_runs.extend(cell_glyph_runs);
-        let (dsp_shapes, dsp_fills, dsp_strokes, dsp_kinds, dsp_glyph_runs) =
+        let (dsp_shapes, dsp_fills, dsp_strokes, dsp_kinds, dsp_glyph_runs, dsp_images) =
             diagram_paint_additions(&diagrams, &scene);
         scene.shapes.extend(dsp_shapes);
         fills.extend(dsp_fills);
         strokes.extend(dsp_strokes);
         kinds.extend(dsp_kinds);
         glyph_runs.extend(dsp_glyph_runs);
+        // A `dsp:sp`'s own `a:blipFill` (`diagram_paint_additions`'s own doc
+        // comment) -- extended into the same `images` vector every other
+        // picture source (`p:pic`, an ordinary shape's own direct
+        // `a:blipFill`, an OLE preview) already populates above.
+        images.extend(dsp_images);
     });
     trace.counter("count", tables.len() as u64);
     trace.counter("shapes", scene.shapes.len() as u64);
@@ -2613,6 +2622,31 @@ fn table_cell_paint_additions(
 /// Rect`] preset contributes a `kinds` entry through the same
 /// absent-means-Rect convention as [`slide_path_kinds`].
 ///
+/// **Picture fill**: a shape whose `dsp:spPr` authored `a:blipFill`
+/// instead of `a:solidFill` ([`ResolvedDiagramShape::fill_image_bytes`],
+/// already-resolved still-encoded bytes) contributes an `images` entry
+/// keyed by that same synthetic id — the *exact* mechanism an ordinary
+/// `p:sp`/`p:pic` blipFill already uses
+/// ([`crate::image::resolve_slide_images`]'s own entries, consumed by
+/// `xenon_raster::render::paint_scene`'s per-shape `images.iter().find`
+/// lookup, unmodified by this addition): no new raster primitive, no new
+/// decode path, just a new source of `(ObjectId, Vec<u8>, ImageCrop)`
+/// rows in the same slice that function already scans. `ImageCrop::NONE`
+/// plus the shape's own `fill_image_grayscale` bit — the identical
+/// narrow scope [`crate::image::resolve_shape_blip_fill_bytes`]'s own doc
+/// comment already discloses for a plain shape's direct `a:blipFill`
+/// (`a:stretch/a:fillRect` insets and `a:srcRect` crop are not read at
+/// this layer for either shape kind), not a new gap this slice
+/// introduces. A shape with `fill_image_bytes` also never has a `fills`
+/// entry (`a:solidFill`/`a:blipFill` are mutually exclusive per ECMA's
+/// `EG_FillProperties` choice group — [`crate::diagram::
+/// ResolvedDiagramShape::fill`]'s own doc comment), so there is no
+/// image-vs-fill precedence to adjudicate here; `paint_scene`'s own
+/// `image.is_some()` gate (unchanged) is what makes an image win over a
+/// fill on the rare shape kind where both a real `fills` and a real
+/// `images` entry ever do coexist for the same id (an ordinary
+/// `p:pic`/`p:sp`'s theme-style default fill, never a diagram shape).
+///
 /// **Text**: mostly identical to table cells — top-left inset
 /// ([`DEFAULT_INSET_L_EMU`]/[`TextInsets::default`]'s ECMA constants),
 /// one line per paragraph, never wrapped, shaped against
@@ -2636,12 +2670,14 @@ fn diagram_paint_additions(
     Vec<(ObjectId, Rgba8)>,
     Vec<(ObjectId, PathKind)>,
     Vec<(ObjectId, GlyphRunPaint)>,
+    Vec<(ObjectId, Vec<u8>, ImageCrop)>,
 ) {
     let mut shapes = Vec::new();
     let mut fills = Vec::new();
     let mut strokes = Vec::new();
     let mut kinds = Vec::new();
     let mut glyph_runs = Vec::new();
+    let mut images = Vec::new();
 
     for (frame_id, dsp_shapes) in diagrams {
         let Some(frame_shape) = scene.shapes.iter().find(|s| s.id == *frame_id) else {
@@ -2665,6 +2701,23 @@ fn diagram_paint_additions(
             });
             if let Some(fill) = dsp.fill {
                 fills.push((id, resolved_color_to_rgba8(fill)));
+            }
+            // `a:blipFill` (mutually exclusive with `dsp.fill` above --
+            // see this function's own doc comment): pushed into the same
+            // `(ObjectId, Vec<u8>, ImageCrop)` shape
+            // `crate::image::resolve_slide_images` already produces for
+            // an ordinary shape's own blipFill, so the caller can just
+            // `Vec::extend` it into `SlideRenderInputs::images` alongside
+            // every other source of that vector.
+            if let Some(bytes) = &dsp.fill_image_bytes {
+                images.push((
+                    id,
+                    bytes.clone(),
+                    ImageCrop {
+                        grayscale: dsp.fill_image_grayscale,
+                        ..ImageCrop::NONE
+                    },
+                ));
             }
             if let Some(line) = dsp.line {
                 strokes.push((id, resolved_color_to_rgba8(line)));
@@ -2714,7 +2767,7 @@ fn diagram_paint_additions(
         }
     }
 
-    (shapes, fills, strokes, kinds, glyph_runs)
+    (shapes, fills, strokes, kinds, glyph_runs, images)
 }
 
 /// [`ResolvedColor`] (this crate's own, alpha-bearing resolved-color
@@ -2924,6 +2977,36 @@ fn run_font_bytes(typeface: Option<&str>, family: FontFamily, bold: bool, italic
 /// Both are documented, narrower-than-ECMA first-slice gaps, not silent
 /// ones — see this function's own bullet-painting pass, right before its
 /// final `out` return, for the exact mechanics.
+///
+/// **`a:br` forced line breaks** (ECMA-376 §21.1.2.2.1 `CT_TextLineBreak`,
+/// [`crate::text::ResolvedTextRun::is_line_break`]): before either wrap
+/// function ever sees a paragraph's own run group, this function first
+/// splits that group into break-delimited **segments** — the break run
+/// itself stays as the trailing entry of the segment before it (an
+/// already-supported zero-width/zero-text entry, same as any other
+/// empty-text run), so a paragraph with no `a:br` at all yields exactly one
+/// segment identical to the whole group, and every case below is unchanged
+/// for it. Each segment is then wrapped/painted through the exact same
+/// per-group logic a whole paragraph used to get (both wrap functions,
+/// `text_run_to_glyph_run`'s unwrapped fallback, `apply_paragraph_
+/// alignment`), just scoped to that one segment's own runs and sharing the
+/// same running `line_index`/`next_line_index` counter across segments —
+/// **a break always starts a new line regardless of remaining width**
+/// (unlike an ordinary greedy-wrap point), but a segment that is itself too
+/// wide still wraps normally inside its own span. `is_last_line` (for
+/// justification, see this doc comment's own note above) is true only for
+/// the last line of the paragraph's own *last* segment — every other
+/// segment-final line still gets justified, because the paragraph
+/// continues past its own forced break. Paragraph spacing
+/// (`a:pPr@spcBef`/`@spcAft`, resolved once above, outside this split)
+/// never applies between two segments of the same paragraph — only at a
+/// true `</a:p><a:p>` boundary — matching ECMA's own distinction between a
+/// line break and a paragraph break. A trailing `a:br` (the paragraph's own
+/// last run) still yields one further, empty, final segment — real
+/// PowerPoint reserves a visible blank line for it too — sized off that
+/// same break's own already-resolved `a:rPr` (`is_line_break`'s own doc
+/// comment: the ECMA convention that a break's `a:rPr` describes the
+/// formatting of a cursor positioned immediately after it).
 ///
 /// **Vertical anchor** (`a:bodyPr@anchor` via [`TextInsets::anchor`]): a
 /// `ctr`/`b`-anchored shape's whole finalized line stack is shifted by
@@ -3148,20 +3231,81 @@ fn build_glyph_runs(
             .find(|s| s.id == shape_id)
             .map(|s| s.local_ext.0);
 
-        if j - i > 1 {
-            let group = &text_runs[i..j];
-            match wrap_multi_run_paragraph(group, run_styles, scene) {
-                Some(lines) => {
-                    let last_idx = lines.len() - 1;
-                    for (idx, mut line_entries) in lines.into_iter().enumerate() {
+        // Split this paragraph's own run group into `a:br`-delimited
+        // segments -- see this function's own doc comment's "`a:br` forced
+        // line breaks" section for the full account. The break run itself
+        // is always pushed into `current` (so it becomes the trailing
+        // entry of the segment it closes) before the flush check, so a
+        // flushed segment can never be empty; the only segment that can
+        // ever end up empty is the final, unconditionally-pushed one, and
+        // only when the group's own last run was itself a break.
+        let group = &text_runs[i..j];
+        let mut segments: Vec<Vec<ResolvedTextRun>> = Vec::new();
+        let mut current: Vec<ResolvedTextRun> = Vec::new();
+        for run in group {
+            let is_break = run.is_line_break;
+            current.push(run.clone());
+            if is_break {
+                segments.push(std::mem::take(&mut current));
+            }
+        }
+        segments.push(current);
+        let seg_count = segments.len();
+        if seg_count >= 2 && segments[seg_count - 1].is_empty() {
+            // A trailing `a:br`: real PowerPoint still reserves one more,
+            // blank, line for it. Size that blank line off the very break
+            // that forced it -- the segment just before this one is
+            // guaranteed non-empty and to end with exactly that run (see
+            // the split loop above).
+            if let Some(break_run) = segments[seg_count - 2].last().cloned() {
+                segments[seg_count - 1].push(break_run);
+            }
+        }
+        let last_seg_idx = seg_count - 1;
+
+        for (seg_idx, seg_runs) in segments.into_iter().enumerate() {
+            let is_para_last_segment = seg_idx == last_seg_idx;
+            if seg_runs.len() > 1 {
+                match wrap_multi_run_paragraph(&seg_runs, run_styles, scene) {
+                    Some(lines) => {
+                        let last_idx = lines.len() - 1;
+                        for (idx, mut line_entries) in lines.into_iter().enumerate() {
+                            apply_paragraph_alignment(
+                                &mut line_entries,
+                                align,
+                                shape_width_emu,
+                                is_para_last_segment && idx == last_idx,
+                                insets,
+                            );
+                            let line_index = next_line_index;
+                            for (id, mut glyph_run) in line_entries {
+                                glyph_run.line_index = line_index;
+                                out.push((id, glyph_run));
+                            }
+                            next_line_index = next_line_index.saturating_add(1);
+                        }
+                    }
+                    None => {
+                        // Fits already, or one of wrap_multi_run_paragraph's
+                        // own documented fallback cases: one shared
+                        // line_index, `text_run_to_glyph_run` unchanged, same
+                        // pre-wrapping behavior -- and this segment's own
+                        // only line, hence the paragraph's own last exactly
+                        // when this is also the paragraph's own last segment
+                        // (see this function's own doc comment's
+                        // `is_last_line` note).
+                        let line_index = next_line_index;
+                        let mut line_entries: Vec<(ObjectId, GlyphRunPaint)> = seg_runs
+                            .iter()
+                            .map(|run| text_run_to_glyph_run(run.clone(), run_styles))
+                            .collect();
                         apply_paragraph_alignment(
                             &mut line_entries,
                             align,
                             shape_width_emu,
-                            idx == last_idx,
+                            is_para_last_segment,
                             insets,
                         );
-                        let line_index = next_line_index;
                         for (id, mut glyph_run) in line_entries {
                             glyph_run.line_index = line_index;
                             out.push((id, glyph_run));
@@ -3169,62 +3313,54 @@ fn build_glyph_runs(
                         next_line_index = next_line_index.saturating_add(1);
                     }
                 }
-                None => {
-                    // Fits already, or one of wrap_multi_run_paragraph's
-                    // own documented fallback cases: one shared
-                    // line_index, `text_run_to_glyph_run` unchanged, same
-                    // pre-wrapping behavior -- and this paragraph's own
-                    // only line, hence its own last (see this function's
-                    // own doc comment's `is_last_line` note).
-                    let line_index = next_line_index;
-                    let mut line_entries: Vec<(ObjectId, GlyphRunPaint)> = group
-                        .iter()
-                        .map(|run| text_run_to_glyph_run(run.clone(), run_styles))
-                        .collect();
-                    apply_paragraph_alignment(&mut line_entries, align, shape_width_emu, true, insets);
-                    for (id, mut glyph_run) in line_entries {
-                        glyph_run.line_index = line_index;
+            } else if let Some(run) = seg_runs.into_iter().next() {
+                match wrap_single_run_paragraph(&run, run_styles, scene) {
+                    Some(lines) => {
+                        // Same shape, same loop as the multi-run `Some` arm
+                        // just above: as of this pass, both wrap functions
+                        // return one `Vec` of entries *per line* (a BiDi-
+                        // reordered line may need more than one), not one
+                        // bare entry per line — see `wrap_single_run_
+                        // paragraph`'s own doc comment for why.
+                        let last_idx = lines.len() - 1;
+                        for (idx, mut line_entries) in lines.into_iter().enumerate() {
+                            apply_paragraph_alignment(
+                                &mut line_entries,
+                                align,
+                                shape_width_emu,
+                                is_para_last_segment && idx == last_idx,
+                                insets,
+                            );
+                            let line_index = next_line_index;
+                            for (id, mut glyph_run) in line_entries {
+                                glyph_run.line_index = line_index;
+                                out.push((id, glyph_run));
+                            }
+                            next_line_index = next_line_index.saturating_add(1);
+                        }
+                    }
+                    None => {
+                        let mut single = vec![text_run_to_glyph_run(run, run_styles)];
+                        apply_paragraph_alignment(
+                            &mut single,
+                            align,
+                            shape_width_emu,
+                            is_para_last_segment,
+                            insets,
+                        );
+                        let (id, mut glyph_run) = single.remove(0);
+                        glyph_run.line_index = next_line_index;
+                        next_line_index = next_line_index.saturating_add(1);
                         out.push((id, glyph_run));
                     }
-                    next_line_index = next_line_index.saturating_add(1);
                 }
             }
-        } else {
-            let run = text_runs[i].clone();
-            match wrap_single_run_paragraph(&run, run_styles, scene) {
-                Some(lines) => {
-                    // Same shape, same loop as the multi-run `Some` arm
-                    // just below: as of this pass, both wrap functions
-                    // return one `Vec` of entries *per line* (a BiDi-
-                    // reordered line may need more than one), not one
-                    // bare entry per line — see `wrap_single_run_
-                    // paragraph`'s own doc comment for why.
-                    let last_idx = lines.len() - 1;
-                    for (idx, mut line_entries) in lines.into_iter().enumerate() {
-                        apply_paragraph_alignment(
-                            &mut line_entries,
-                            align,
-                            shape_width_emu,
-                            idx == last_idx,
-                            insets,
-                        );
-                        let line_index = next_line_index;
-                        for (id, mut glyph_run) in line_entries {
-                            glyph_run.line_index = line_index;
-                            out.push((id, glyph_run));
-                        }
-                        next_line_index = next_line_index.saturating_add(1);
-                    }
-                }
-                None => {
-                    let mut single = vec![text_run_to_glyph_run(run, run_styles)];
-                    apply_paragraph_alignment(&mut single, align, shape_width_emu, true, insets);
-                    let (id, mut glyph_run) = single.remove(0);
-                    glyph_run.line_index = next_line_index;
-                    next_line_index = next_line_index.saturating_add(1);
-                    out.push((id, glyph_run));
-                }
-            }
+            // else: unreachable (see this block's own comment above --
+            // only the final segment can ever be empty, and it is always
+            // backfilled with a clone of the preceding break run before
+            // this loop starts), but REL-REQ-5 degrades to "paint nothing
+            // for this segment" rather than panicking on an invariant this
+            // function itself is responsible for maintaining.
         }
         i = j;
     }
@@ -4584,6 +4720,7 @@ mod glyph_run_conversion_tests {
             paragraph_index,
             run_index,
             text: "hello".to_string(),
+            is_line_break: false,
             sz_centipt,
             color: ResolvedColor {
                 r: 10,
@@ -5121,6 +5258,7 @@ mod build_glyph_runs_wrapping_tests {
             paragraph_index,
             run_index,
             text: text.to_string(),
+            is_line_break: false,
             sz_centipt,
             color: ResolvedColor {
                 r: 10,
@@ -5129,6 +5267,36 @@ mod build_glyph_runs_wrapping_tests {
                 a: 255,
             },
             glyphs_emu: shape_glyphs_emu(text, sz_centipt, CARLITO_REGULAR),
+            shadow: None,
+        }
+    }
+
+    /// An `a:br` (`RunKind::LineBreak`) stand-in — always empty text/zero
+    /// glyphs (`ResolvedTextRun::is_line_break`'s own doc comment: that
+    /// invariant is enforced upstream at lift, not re-checked here), but a
+    /// real `sz_centipt`/`color` resolved off its own `a:rPr` exactly like
+    /// [`run_with_text`]'s output, so a test can assert a blank line
+    /// immediately after a trailing break still sizes off it.
+    fn line_break_run(
+        shape_id: ObjectId,
+        paragraph_index: u32,
+        run_index: u32,
+        sz_centipt: i32,
+    ) -> ResolvedTextRun {
+        ResolvedTextRun {
+            shape_id,
+            paragraph_index,
+            run_index,
+            text: String::new(),
+            is_line_break: true,
+            sz_centipt,
+            color: ResolvedColor {
+                r: 10,
+                g: 20,
+                b: 30,
+                a: 255,
+            },
+            glyphs_emu: vec![],
             shadow: None,
         }
     }
@@ -5336,6 +5504,183 @@ mod build_glyph_runs_wrapping_tests {
         assert_eq!(glyph_runs[1].1.line_index, 0);
         assert_eq!(glyph_runs[0].1.glyphs, run0.glyphs_emu);
         assert_eq!(glyph_runs[1].1.glyphs, run1.glyphs_emu);
+    }
+
+    #[test]
+    fn build_glyph_runs_a_hard_break_forces_a_new_line_even_when_the_whole_paragraph_easily_fits_the_shape_width(
+    ) {
+        // The core `a:br` contract (ECMA-376 21.1.2.2.1 `CT_TextLineBreak`,
+        // the real `Test_Examples/pptx/
+        // poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx` slide1 title
+        // pattern): a forced line break always starts a new line,
+        // regardless of remaining width -- unlike an ordinary greedy-wrap
+        // point, which only ever breaks when a line would otherwise
+        // overflow. Both runs here are short and the shape is deliberately
+        // far wider than even their combined advance, so a width-driven
+        // wrap would never split this paragraph at all -- only the break
+        // itself can. Before this fix, `ResolvedTextRun` dropped which run
+        // was `a:br`, so the two runs concatenated into one string with no
+        // space or break, exactly the confirmed real-file bug.
+        let shape_id = ObjectId::from_key("hard_break_fits#1");
+        let run0 = run_with_text(shape_id, 0, 0, "Math 260", 1800);
+        let break_run = line_break_run(shape_id, 0, 1, 1800);
+        let run1 = run_with_text(shape_id, 0, 2, "Foundations of Geometry", 1800);
+        let combined_width_emu = total_advance(&run0.glyphs_emu) + total_advance(&run1.glyphs_emu);
+        let scene = scene_with_shape_width(shape_id, combined_width_emu * 4);
+
+        let glyph_runs = build_glyph_runs(
+            vec![run0.clone(), break_run, run1.clone()],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &scene,
+        );
+
+        let line_indices: Vec<u32> = glyph_runs.iter().map(|(_, g)| g.line_index).collect();
+        assert!(
+            line_indices.contains(&0) && line_indices.contains(&1),
+            "the break must force a second line even though nothing here \
+             needed to wrap for width: line_indices={line_indices:?}"
+        );
+        assert_eq!(
+            line_indices.iter().copied().max(),
+            Some(1),
+            "exactly two lines total, not more: {line_indices:?}"
+        );
+        // "Math 260" (plus its own trailing, zero-glyph break entry) is
+        // line 0; "Foundations of Geometry" alone is line 1 -- proving the
+        // split happened exactly at the break, not at a width-driven token
+        // boundary greedy_fill_lines picked (the pre-fix bug's own visible
+        // symptom).
+        let line0_glyphs: Vec<_> = glyph_runs
+            .iter()
+            .filter(|(_, g)| g.line_index == 0)
+            .flat_map(|(_, g)| g.glyphs.clone())
+            .collect();
+        assert_eq!(
+            line0_glyphs, run0.glyphs_emu,
+            "line 0's own glyphs must be exactly \"Math 260\"'s: {glyph_runs:?}"
+        );
+        let line1_glyphs: Vec<_> = glyph_runs
+            .iter()
+            .filter(|(_, g)| g.line_index == 1)
+            .flat_map(|(_, g)| g.glyphs.clone())
+            .collect();
+        assert_eq!(
+            line1_glyphs, run1.glyphs_emu,
+            "line 1's own glyphs must be exactly \"Foundations of \
+             Geometry\"'s, with no leftover text from line 0 and no \
+             merged/missing content: {glyph_runs:?}"
+        );
+    }
+
+    #[test]
+    fn build_glyph_runs_trailing_a_br_reserves_a_blank_final_line() {
+        // A paragraph whose own last run is `a:br` (nothing typed after
+        // it): real PowerPoint still reserves one further, empty, visible
+        // line for it. This exercises `build_glyph_runs`'s own "final
+        // segment can be empty" backfill -- the paragraph's own last
+        // segment, sized off the break's own already-resolved `a:rPr`
+        // (`ResolvedTextRun::is_line_break`'s own doc comment) -- not just
+        // the common two-real-segments case the test above covers.
+        let shape_id = ObjectId::from_key("trailing_break#1");
+        let run0 = run_with_text(shape_id, 0, 0, "Only line", 1800);
+        let break_run = line_break_run(shape_id, 0, 1, 1800);
+        let scene = scene_with_shape_width(shape_id, total_advance(&run0.glyphs_emu) * 4);
+
+        let glyph_runs =
+            build_glyph_runs(vec![run0, break_run], &[], &[], &[], &[], &[], &scene);
+
+        let max_line_index = glyph_runs
+            .iter()
+            .map(|(_, g)| g.line_index)
+            .max()
+            .expect("non-empty");
+        assert_eq!(
+            max_line_index, 1,
+            "a trailing a:br must still consume a real second line_index, \
+             even though it has no run after it: {glyph_runs:?}"
+        );
+        let blank_line: Vec<_> = glyph_runs
+            .iter()
+            .filter(|(_, g)| g.line_index == 1)
+            .collect();
+        assert_eq!(
+            blank_line.len(),
+            1,
+            "the blank line has exactly one (zero-glyph) entry: {glyph_runs:?}"
+        );
+        assert!(
+            blank_line[0].1.glyphs.is_empty(),
+            "the blank trailing line paints no glyphs: {glyph_runs:?}"
+        );
+        assert_eq!(
+            blank_line[0].1.sz_centipt, 1800,
+            "the blank line still sizes off the break's own a:rPr, not a \
+             fabricated fallback"
+        );
+    }
+
+    #[test]
+    fn build_glyph_runs_justifies_every_segment_except_the_paragraphs_own_final_one() {
+        // `apply_paragraph_alignment`'s own `is_last_line` contract, now
+        // scoped across a:br segments rather than just greedy-fill wrapped
+        // lines: a paragraph with a hard break in the middle still has
+        // exactly one "final line" for justification purposes -- the last
+        // line of its own LAST segment. An earlier segment's own line,
+        // even though it is that segment's own only/last line, must still
+        // get justified, because the paragraph keeps going past its own
+        // break.
+        let shape_id = ObjectId::from_key("justify_segments#1");
+        let run0 = run_with_text(shape_id, 0, 0, "a b", 1800);
+        let break_run = line_break_run(shape_id, 0, 1, 1800);
+        let run1 = run_with_text(shape_id, 0, 2, "c d", 1800);
+        // Deliberately wider than either segment's own natural width, so
+        // justification (not width-driven wrapping) is the only thing that
+        // could stretch a line.
+        let natural_width_emu =
+            total_advance(&run0.glyphs_emu).max(total_advance(&run1.glyphs_emu));
+        let shape_width_emu = natural_width_emu * 3;
+        let scene = scene_with_shape_width(shape_id, shape_width_emu);
+        let aligns = [ResolvedParagraphAlign {
+            shape_id,
+            paragraph_index: 0,
+            align: AlignKind::Justify,
+        }];
+
+        let glyph_runs = build_glyph_runs(
+            vec![run0.clone(), break_run, run1.clone()],
+            &[],
+            &aligns,
+            &[],
+            &[],
+            &[],
+            &scene,
+        );
+
+        let line_width = |line_index: u32| -> i64 {
+            glyph_runs
+                .iter()
+                .filter(|(_, g)| g.line_index == line_index)
+                .flat_map(|(_, g)| g.glyphs.iter().map(|gl| gl.x_advance))
+                .sum()
+        };
+        assert_eq!(
+            line_width(1),
+            total_advance(&run1.glyphs_emu),
+            "the paragraph's own true last line is never justified -- its \
+             own natural (unstretched) width"
+        );
+        assert!(
+            line_width(0) > total_advance(&run0.glyphs_emu),
+            "the segment BEFORE the break must still be justified, because \
+             the paragraph continues past its own hard break: \
+             line0_width={} natural_width={}",
+            line_width(0),
+            total_advance(&run0.glyphs_emu)
+        );
     }
 
     #[test]
