@@ -249,6 +249,27 @@
 //! on does not hold for that direction at all, not merely an unproven
 //! extension of it.
 //!
+//! **A LATER round closes that other half anyway** ([`EditOpKind::ShapesUngrouped`])
+//! — not by extending the byte-span-multiset argument the paragraph just
+//! above shows genuinely does not apply, but via a structurally different
+//! one: **positional splice-congruence**.
+//! [`crate::edit::ungroup_shapes_and_reserialize`]'s own writer behavior
+//! ([`crate::emit::emit_sp_tree_with_ungrouped_group`]'s own doc comment) is
+//! deterministic and stated plainly — every non-group sibling keeps its own
+//! exact position, and the dissolved group's own children are promoted, in
+//! their own original relative order, into exactly the group's former slot,
+//! nowhere else. That claim is not trusted blindly: [`detect_losses`]'s own
+//! precheck splices the group's own BEFORE-tree children into its own slot
+//! and requires the result to match `p:spTree`'s own REAL AFTER-tree
+//! children exactly, position for position (length and tag both), before
+//! ever pairing anything — a cheap, purely structural gate a genuine
+//! concurrent structural edit elsewhere in `p:spTree` cannot pass. Only once
+//! that holds does it pair each promoted child directly BY POSITION (no
+//! [`align_children`] guesswork at all) and run the ordinary
+//! [`diff_element`] walk on each pair, requiring every delta produced to
+//! match a narrow, per-child `a:xfrm`-only contract — see
+//! [`EditOpKind::ShapesUngrouped`]'s own doc comment for the full argument.
+//!
 //! This module reads IO-A4's generic
 //! "join part sets, byte-compare common parts" steps (2-3) through that
 //! lens rather than building a second, independent "are the other parts
@@ -1310,6 +1331,13 @@ pub enum EditOpKind {
     /// [`EditOpKind::ShapesReordered`] both depend on does not hold for
     /// that direction at all.
     ///
+    /// **A LATER round closes this direction too, via a different
+    /// argument.** The byte-span-multiset premise above genuinely does not
+    /// apply to dissolving a group — that reasoning stands unmodified.
+    /// [`EditOpKind::ShapesUngrouped`] closes ungrouping anyway, through
+    /// positional splice-congruence rather than a multiset: see that
+    /// variant's own doc comment for the full argument.
+    ///
     /// **Scope**: every target named by `shape_ids` must already be a
     /// TOP-LEVEL `p:spTree` child, per
     /// [`crate::edit::group_shapes_and_reserialize`]'s own v1 boundary --
@@ -1330,6 +1358,141 @@ pub enum EditOpKind {
         /// [`crate::edit::group_shapes_and_reserialize`]'s own returned
         /// `ObjectId`, [`find_direct_group_child`]'s own lookup key.
         group_id: ObjectId,
+    },
+    /// [`crate::edit::ungroup_shapes_and_reserialize`] -- the DISSOLVE
+    /// direction [`EditOpKind::ShapesGrouped`]'s own doc comment names, in
+    /// its own "Why this does NOT extend to
+    /// `ungroup_shapes_and_reserialize`" section, as genuinely out of reach
+    /// for a byte-span-multiset argument: dissolving a group REWRITES every
+    /// promoted child's own `a:off`/`a:ext` to compensate for the dissolved
+    /// group's own coordinate transform
+    /// (`ungroup_shapes_and_reserialize`'s own doc comment,
+    /// [`crate::tree::Xfrm::set_off`]/[`crate::tree::Xfrm::set_ext`]), so a
+    /// promoted child's own bytes are provably NOT identical to what the
+    /// group used to carry -- [`EditOpKind::ShapesReordered`]/
+    /// [`EditOpKind::ShapesGrouped`]'s shared premise (every affected
+    /// element's own bytes are reused 100% verbatim) does not hold for this
+    /// direction at all. This variant closes it anyway, through a
+    /// genuinely DIFFERENT soundness argument: **positional
+    /// splice-congruence**, not a byte-span multiset.
+    ///
+    /// **Why [`align_children`] still cannot verify this directly, restated
+    /// for THIS direction.** Dissolving a group is, like creating one, a
+    /// removal-plus-insertion at the `p:spTree` level (`p:spTree` loses the
+    /// dissolved `p:grpSp` and gains `child_ids.len()` freshly-promoted
+    /// top-level children at that same position) -- [`align_children`]'s own
+    /// tag-only [`ChildSig`] has the identical false-pairing risk
+    /// [`EditOpKind::ShapesGrouped`]'s own doc comment already proves for the
+    /// CREATE direction, one direction over. Worse here: EVERY promoted
+    /// child's own content genuinely DOES change (its own `a:off`/`a:ext`),
+    /// so even a correctly-identified pairing would still need its own
+    /// dedicated contract -- this variant supplies both the pairing AND the
+    /// contract, neither reusable from [`EditOpKind::ShapesGrouped`] as-is.
+    ///
+    /// **The real soundness argument: positional splice-congruence, derived
+    /// from the writer's own documented behavior, then independently
+    /// VERIFIED rather than trusted.**
+    /// [`crate::emit::emit_sp_tree_with_ungrouped_group`]'s own doc comment
+    /// states plainly: every `p:spTree` sibling other than the dissolved
+    /// group keeps its own exact position, unmodified; the group's own
+    /// children are promoted, in their own ORIGINAL RELATIVE ORDER, into
+    /// exactly the group's former slot, nowhere else. That is a
+    /// deterministic claim about what the real writer does -- not a guess
+    /// [`align_children`] would have to reconstruct after the fact, the way
+    /// it does for every op this module's own doc comment already lists as
+    /// vulnerable to the same-tag-sibling ambiguity. [`detect_losses`]'s own
+    /// precheck does not simply trust that claim: it SPLICES the dissolved
+    /// group's own BEFORE-tree children into its own before-slot among
+    /// `p:spTree`'s BEFORE-tree children
+    /// ([`splice_group_children_into_sp_tree`]), then requires the
+    /// resulting VIRTUAL list to match `p:spTree`'s own REAL AFTER-tree
+    /// children exactly, position for position, in both length and tag
+    /// ([`same_tag_sequence`]) -- a purely structural gate any genuine
+    /// concurrent structural edit elsewhere in `p:spTree` (a dropped/added/
+    /// reordered sibling, a corrupted tag) cannot pass. Only once that
+    /// congruence holds is virtual[i] paired against the real after-tree's
+    /// own child at position i DIRECTLY -- no [`align_children`]
+    /// tag-matching, no LCS backtrack, nothing left to guess, since the
+    /// congruence check just performed is the proof the pairing is correct.
+    ///
+    /// **Mechanism.** For each paired position, the ordinary [`diff_element`]
+    /// walk runs UNCHANGED (empty `suppress_children_of` for this one call --
+    /// a full structural descent is exactly what this precheck wants), and
+    /// every resulting [`Delta`] must match
+    /// [`ungroup_child_delta_conforms`]'s own narrow, per-child `a:xfrm`-only
+    /// contract, branched by the promoted child's own tag exactly the way
+    /// [`crate::emit::emit_group_child_with_rewritten_xfrm`]'s own match is
+    /// branched (`p:spPr`'s own `a:xfrm` for `p:sp`/`p:cxnSp`/`p:pic`, a
+    /// direct `p:xfrm` for `p:graphicFrame`, `p:grpSpPr`'s own `a:xfrm` for a
+    /// nested `p:grpSp` child). This works cleanly BECAUSE `diff_element`'s
+    /// own recursive descent needs no positional soundness argument at ALL
+    /// below the top pairing: within one already-correctly-paired shape's
+    /// own subtree, `a:xfrm`'s own children (`a:off`/`a:ext`/`a:chOff`/
+    /// `a:chExt`) each occur at most once, so [`align_children`]'s own
+    /// same-tag-sibling ambiguity never arises there, and a nested group's
+    /// own further children -- untouched, byte-identical, by
+    /// [`emit_group_child_with_rewritten_xfrm`]'s own `Group` arm -- diff to
+    /// nothing regardless of how [`align_children`] happens to pair
+    /// identical content. Only when EVERY delta from EVERY pair conforms
+    /// does this add `p:spTree`'s own BEFORE-tree node index to the SAME
+    /// `suppress_children_of` list [`EditOpKind::ShapesReordered`]/
+    /// [`EditOpKind::ShapesGrouped`] already populate (so the top-level
+    /// [`diff_element`] walk below never redescends into `p:spTree`'s own
+    /// children at all) AND stages every individual per-child [`Delta`]
+    /// directly into [`LossSummary::explained`] -- this op's own deltas are
+    /// never routed through [`contract_covers`] at all, unlike every
+    /// REPLACE/INSERT op earlier in this enum. Any failure at any step --
+    /// the group does not resolve as a `p:spTree` direct child, the count
+    /// mismatches, the tag sequence does not match position-for-position, or
+    /// even ONE delta among all the per-pair diffs fails to conform --
+    /// aborts the WHOLE op's own contribution: no suppression, nothing
+    /// pre-explained, so the ordinary, still-[`align_children`]-limited walk
+    /// covers it exactly as it would with no [`EditOpKind::ShapesUngrouped`]
+    /// op present at all -- the honest, unexplained-loss answer for a
+    /// genuine concurrent edit. See
+    /// `ungroup_with_corrupted_content_still_reports_loss` in
+    /// `crates/xenon-model/tests/loss.rs` for the real, executed proof this
+    /// is not over-forgiving.
+    ///
+    /// **Contract in [`contract_covers`]**: always `false`, for the
+    /// identical reason [`EditOpKind::ShapesReordered`]'s/
+    /// [`EditOpKind::ShapesGrouped`]'s own arms are -- by the time a
+    /// [`Delta`] row would reach [`contract_covers`], the sound case has
+    /// already left ZERO rows for `p:spTree`'s own children unexplained
+    /// (every one it DOES produce was pre-explained directly by the
+    /// mechanism above), and the unsound case must not be explained away by
+    /// broadly accepting "anything under `p:spTree`". This variant's entire
+    /// soundness argument lives in [`detect_losses`]'s own precheck; the
+    /// `false` arm exists solely so [`contract_covers`]'s own documented
+    /// EXHAUSTIVE match still compiles for this variant.
+    ///
+    /// **Scope, matching [`crate::edit::ungroup_shapes_and_reserialize`]'s
+    /// own v1 boundary**: `group_id` must resolve to a TOP-LEVEL `p:spTree`
+    /// direct child ([`find_direct_group_child`]'s own reach -- never
+    /// nested, the identical restriction [`EditOpKind::ShapesGrouped`]'s own
+    /// doc comment states for its CREATE direction); `rot`/`flipH`/`flipV`
+    /// are never touched by the real primitive and therefore never covered
+    /// by [`ungroup_child_delta_conforms`] either -- see
+    /// `ungroup_with_corrupted_content_still_reports_loss`'s own choice to
+    /// corrupt a nested group's own `a:rot` specifically, proving a
+    /// concurrent edit landing there is NOT silently absorbed.
+    ShapesUngrouped {
+        /// The dissolved group's own former identity --
+        /// [`crate::edit::ungroup_shapes_and_reserialize`]'s own `group_id`
+        /// parameter, [`find_direct_group_child`]'s own BEFORE-tree lookup
+        /// key (the AFTER-tree lookup [`EditOpKind::ShapesGrouped::group_id`]'s
+        /// own doc comment describes, one direction reversed).
+        group_id: ObjectId,
+        /// Every promoted child's own identity, as they existed inside the
+        /// dissolved group -- used only for the cheap non-wrapper child
+        /// COUNT early-bail
+        /// ([`splice_group_children_into_sp_tree`]'s own
+        /// `expected_child_count` parameter) before the positional-pairing
+        /// walk runs; the per-pair diff itself needs no per-id lookup, the
+        /// identical "count only" role
+        /// [`EditOpKind::ShapesGrouped::shape_ids`]'s own doc comment
+        /// already states one direction over.
+        child_ids: Vec<ObjectId>,
     },
 }
 
@@ -1748,6 +1911,134 @@ pub fn detect_losses(
         }
     }
 
+    // EditOpKind::ShapesUngrouped's own precheck, same slot as
+    // ShapesReordered's/ShapesGrouped's own just above -- but a genuinely
+    // DIFFERENT soundness argument from either (positional splice-
+    // congruence, not a byte-span multiset -- see that variant's own doc
+    // comment for the full argument, and the module doc comment's "A LATER
+    // round closes that other half anyway" paragraph for the short
+    // version). For every ShapesUngrouped op among applied_ops whose
+    // dissolved group resolves as one of p:spTree's own DIRECT BEFORE-tree
+    // children (find_direct_group_child, restricted to top-level --
+    // ungroup_shapes_and_reserialize's own v1 boundary, never nested) and
+    // whose own non-wrapper child count matches child_ids.len(), this
+    // splices that group's own BEFORE-tree children into its own slot among
+    // p:spTree's BEFORE-tree children (splice_group_children_into_sp_tree)
+    // and requires the resulting VIRTUAL list to match p:spTree's own REAL
+    // AFTER-tree children exactly, position for position, in both length
+    // AND tag (same_tag_sequence) -- a cheap, purely structural bail before
+    // the per-pair structural diff below ever runs. Only when that holds
+    // does this pair virtual[i] against real_after[i] directly BY POSITION
+    // (no LCS/tag-matching needed at all -- emit_sp_tree_with_ungrouped_group's
+    // own doc comment guarantees this exact order, verified rather than
+    // trusted by the congruence check just performed) and run the ordinary
+    // diff_element walk on each pair (empty suppress_children_of for this
+    // one call -- a full structural descent is exactly what this precheck
+    // wants), requiring every resulting Delta match
+    // ungroup_child_delta_conforms's own narrow xfrm-only contract, branched
+    // by the promoted child's own tag exactly the way
+    // emit_group_child_with_rewritten_xfrm's own match is branched. Only if
+    // EVERY pair's every delta conforms does this add p:spTree's own
+    // BEFORE-tree node index to suppress_children_of (so the generic
+    // diff_element walk below never descends into it at all -- the same
+    // targeted bypass ShapesReordered/ShapesGrouped already use) AND stage
+    // every individual per-child delta directly into `pre_explained` below,
+    // merged into `explained` once built (this op's contract does not route
+    // through contract_covers at all -- see that function's own
+    // ShapesUngrouped arm). Any failure at any step -- the group does not
+    // resolve, the count mismatches, the tag sequence does not match
+    // position-for-position, or even ONE delta among all the per-pair diffs
+    // fails to conform -- aborts the WHOLE op's own contribution: no
+    // suppression, no pre-explained rows, so the ordinary,
+    // still-align_children-limited walk covers it exactly as it would with
+    // no ShapesUngrouped op present at all (the honest, unexplained-loss
+    // answer for a genuine concurrent edit -- see
+    // ungroup_with_corrupted_content_still_reports_loss in
+    // crates/xenon-model/tests/loss.rs for the real, executed proof).
+    let mut pre_explained: Vec<LossRow> = Vec::new();
+    for op in applied_ops {
+        if let EditOpKind::ShapesUngrouped {
+            group_id,
+            child_ids,
+        } = op
+        {
+            let Some((b_sp_tree, _)) = find_by_tag_suffix(
+                &before_tree,
+                before_tree.root_index(),
+                &root_path(&before_tree),
+                b"spTree",
+            ) else {
+                continue;
+            };
+            let Some((a_sp_tree, a_sp_tree_path)) = find_by_tag_suffix(
+                &after_tree,
+                after_tree.root_index(),
+                &root_path(&after_tree),
+                b"spTree",
+            ) else {
+                continue;
+            };
+            let Some(b_group_node) =
+                find_direct_group_child(&before_tree, b_sp_tree, touched_part, *group_id)
+            else {
+                continue;
+            };
+            let Some(virtual_before) = splice_group_children_into_sp_tree(
+                &before_tree,
+                b_sp_tree,
+                b_group_node,
+                child_ids.len(),
+            ) else {
+                continue;
+            };
+            let after_paths = child_paths(&after_tree, a_sp_tree, &a_sp_tree_path);
+            let real_after: Vec<usize> = after_paths.iter().map(|(n, _)| *n).collect();
+            if !same_tag_sequence(&before_tree, &virtual_before, &after_tree, &real_after) {
+                continue;
+            }
+
+            let mut child_deltas: Vec<Delta> = Vec::new();
+            let mut conforms = true;
+            'pairs: for (i, (&b_node, &a_node)) in
+                virtual_before.iter().zip(real_after.iter()).enumerate()
+            {
+                let Some(child_tag) = tag_name(&before_tree, b_node) else {
+                    conforms = false;
+                    break 'pairs;
+                };
+                let child_path = &after_paths[i].1;
+                let mut pair_deltas: Vec<Delta> = Vec::new();
+                diff_element(
+                    &before_tree,
+                    b_node,
+                    &after_tree,
+                    a_node,
+                    child_path,
+                    &[],
+                    &mut pair_deltas,
+                );
+                for delta in &pair_deltas {
+                    if !ungroup_child_delta_conforms(child_tag, child_path, delta) {
+                        conforms = false;
+                        break 'pairs;
+                    }
+                }
+                child_deltas.extend(pair_deltas);
+            }
+
+            if conforms {
+                suppress_children_of.push(b_sp_tree);
+                for delta in child_deltas {
+                    pre_explained.push(LossRow {
+                        part: touched_part.to_string(),
+                        path: delta.path,
+                        kind: delta.kind,
+                    });
+                }
+            }
+        }
+    }
+
     let mut raw_deltas = Vec::new();
     let b_root = before_tree.root_index();
     let a_root = after_tree.root_index();
@@ -1803,6 +2094,16 @@ pub fn detect_losses(
             unexplained.push(row);
         }
     }
+    // EditOpKind::ShapesUngrouped's own precheck stages its own per-child
+    // rows directly here, bypassing contract_covers entirely (that
+    // variant's own doc comment) -- merged in only now, after the ordinary
+    // walk above has already run, so a row this precheck pre-explains can
+    // never accidentally shadow a genuine unexplained row the ordinary walk
+    // would otherwise have produced for the very same delta (the two sets
+    // are disjoint by construction: suppress_children_of already kept
+    // p:spTree's own children out of raw_deltas whenever pre_explained is
+    // non-empty for that container).
+    explained.extend(pre_explained);
 
     Ok(LossSummary {
         explained,
@@ -2250,6 +2551,21 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
         // broadly accepting "anything under p:spTree" -- see this
         // variant's own doc comment for the full reasoning.
         EditOpKind::ShapesGrouped { .. } => false,
+        // EditOpKind::ShapesUngrouped's own contract is likewise
+        // established entirely by detect_losses's own precheck (positional
+        // splice-congruence, checked BEFORE any Delta row for p:spTree is
+        // ever produced -- a genuinely different soundness argument from
+        // ShapesReordered's/ShapesGrouped's own byte-span multiset, see
+        // that variant's own doc comment) -- never by a per-delta pattern
+        // match here. Always false, for the identical reason
+        // EditOpKind::ShapesGrouped's own arm is: the sound case already
+        // leaves nothing under p:spTree for this arm to see (every
+        // per-child delta this op DOES produce is pre-explained directly by
+        // detect_losses's own precheck, via ungroup_child_delta_conforms,
+        // never routed through this function at all), and the unsound case
+        // must NOT be explained away by broadly accepting "anything under
+        // p:spTree" here either.
+        EditOpKind::ShapesUngrouped { .. } => false,
     }
 }
 
@@ -3147,6 +3463,148 @@ fn container_children_multiset_equal_with_group_unwrapped(
     b_spans.sort_unstable();
     a_spans.sort_unstable();
     b_spans == a_spans
+}
+
+/// [`EditOpKind::ShapesUngrouped`]'s own locate+splice step — the
+/// BEFORE-tree mirror of
+/// [`container_children_multiset_equal_with_group_unwrapped`]'s own
+/// AFTER-tree "unwrap the group" construction, but building an ORDERED LIST
+/// rather than an unordered multiset (see that variant's own doc comment
+/// for why the two directions need genuinely different checks: dissolving
+/// a group's own children are NOT byte-identical to what the group used to
+/// carry, so there is no multiset to compare here at all — only whether
+/// they land in the RIGHT POSITIONS).
+///
+/// Builds `sp_tree`'s own direct-children list as it would read if
+/// `group_node` (which must itself be one of `sp_tree`'s own direct
+/// children — every call site locates it via [`find_direct_group_child`],
+/// which only ever returns a direct child) had already been dissolved and
+/// its own real children promoted, in original relative order, into its
+/// exact former slot — [`crate::emit::emit_sp_tree_with_ungrouped_group`]'s
+/// own documented behavior, verified rather than assumed by the caller's
+/// own subsequent tag-sequence congruence check ([`same_tag_sequence`])
+/// against the REAL after-tree.
+///
+/// `group_node`'s own real (non-wrapper) children are its direct element
+/// children other than `p:nvGrpSpPr`/`p:grpSpPr` — the same filter
+/// [`EditOpKind::ShapesGrouped`]'s own precheck already uses one direction
+/// over (`moved_count`), reused here rather than re-derived. `None` when
+/// that count does not equal `expected_child_count` — the cheap early bail
+/// [`EditOpKind::ShapesGrouped`]'s own precheck already establishes the
+/// pattern for, one direction over.
+fn splice_group_children_into_sp_tree(
+    tree: &RawTree,
+    sp_tree: usize,
+    group_node: usize,
+    expected_child_count: usize,
+) -> Option<Vec<usize>> {
+    let group_children: Vec<usize> = element_children(tree, group_node)
+        .iter()
+        .copied()
+        .filter(|&gc| !(has_tag(tree, gc, b"p:nvGrpSpPr") || has_tag(tree, gc, b"p:grpSpPr")))
+        .collect();
+    if group_children.len() != expected_child_count {
+        return None;
+    }
+    let sp_tree_children = element_children(tree, sp_tree);
+    let mut out = Vec::with_capacity(sp_tree_children.len() + group_children.len());
+    for &c in sp_tree_children {
+        if c == group_node {
+            out.extend_from_slice(&group_children);
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
+}
+
+/// [`EditOpKind::ShapesUngrouped`]'s own cheap structural bail, run BEFORE
+/// the per-pair [`diff_element`] walk that follows it: do `b_ids` (in
+/// `before`) and `a_ids` (in `after`) name the exact same TAG at every
+/// position, length included? A pure position-for-position check,
+/// deliberately NOT a multiset ([`container_children_multiset_equal`]'s own
+/// sort-and-compare shape) — this variant's own positional-pairing
+/// argument depends on ORDER being preserved exactly
+/// ([`crate::emit::emit_sp_tree_with_ungrouped_group`]'s own documented
+/// behavior), so a permutation that happened to preserve the same MULTISET
+/// of tags would still be a real, WRONG pairing here, unlike
+/// [`EditOpKind::ShapesReordered`]/[`EditOpKind::ShapesGrouped`]'s own
+/// checks, for which order is exactly what changed and is therefore exactly
+/// what must be ignored.
+fn same_tag_sequence(before: &RawTree, b_ids: &[usize], after: &RawTree, a_ids: &[usize]) -> bool {
+    b_ids.len() == a_ids.len()
+        && b_ids.iter().zip(a_ids).all(|(&b, &a)| {
+            matches!(
+                (tag_name(before, b), tag_name(after, a)),
+                (Some(bn), Some(an)) if eq_bytes(bn, an)
+            )
+        })
+}
+
+/// [`EditOpKind::ShapesUngrouped`]'s own per-CHILD delta contract — the
+/// per-promoted-child counterpart of [`contract_covers`]'s own per-op
+/// formulas, called directly from [`detect_losses`]'s own precheck rather
+/// than through [`contract_covers`] itself (this op's own arm in that
+/// function is always `false` — see that variant's own doc comment). Keyed
+/// by the promoted child's own tag (never an [`EditTarget`] — this precheck
+/// has no per-child `EditTarget` to resolve against, and does not need one:
+/// `child_path` alone, resolved directly against the AFTER tree by the
+/// caller, already anchors it correctly), tracking
+/// [`crate::emit::emit_group_child_with_rewritten_xfrm`]'s own four-way
+/// match exactly: `p:spPr`'s own `a:xfrm` for `p:sp`/`p:cxnSp`/`p:pic`
+/// ([`crate::tree::ShapeNode::Shape`]/[`crate::tree::ShapeNode::Connector`]/
+/// [`crate::tree::ShapeNode::Picture`]), a DIRECT `p:xfrm` for
+/// `p:graphicFrame` ([`crate::tree::ShapeNode::GraphicFrame`] — no
+/// `p:spPr` wrapper at all, [`crate::tree::GraphicFrame`]'s own doc
+/// comment), `p:grpSpPr`'s own `a:xfrm` for a nested `p:grpSp` child
+/// ([`crate::tree::ShapeNode::Group`] — its own further children are
+/// copied verbatim, untouched, by
+/// [`crate::emit::emit_group_child_with_rewritten_xfrm`]'s own `Group` arm,
+/// so this function needs no recursive case at all, only the nested
+/// group's own ONE rewritten `a:xfrm`).
+///
+/// `ungroup_shapes_and_reserialize`'s own read-only validation pass already
+/// rejects every child with no PRE-EXISTING `a:xfrm`
+/// ([`crate::edit::EditError::UngroupChildHasNoXfrm`]) before ever mutating
+/// one — so, unlike [`EditOpKind::ShapeOffsetSet`]'s own contract one level
+/// up, this function never needs a "fresh `a:xfrm` insertion" clause:
+/// `a:xfrm` itself always already exists on this whole path, only its own
+/// `a:off`/`a:ext` CHILDREN are ever freshly inserted (when the
+/// pre-existing `a:xfrm` lacked one or the other) or have their own
+/// `@x`/`@y`/`@cx`/`@cy` value changed. `rot`/`flipH`/`flipV` are NEVER
+/// touched by this primitive
+/// (`ungroup_shapes_and_reserialize`'s own [`crate::emit::XfrmEdit::attrs`]
+/// is always built as [`crate::emit::XfrmAttrsEdit::default`]) — a delta
+/// touching any of the three is, correctly, never covered here. Only
+/// [`DeltaKind::AttributeAdded`]/[`DeltaKind::AttributeChanged`] are
+/// recognized for `@x`/`@y`/`@cx`/`@cy`, deliberately NOT
+/// [`DeltaKind::AttributeRemoved`] — [`crate::tree::Xfrm::set_off`]/
+/// [`crate::tree::Xfrm::set_ext`] always WRITE a value, never delete one,
+/// so a removal can never legitimately be this op's own doing.
+fn ungroup_child_delta_conforms(child_tag: &[u8], child_path: &str, delta: &Delta) -> bool {
+    let xfrm = if child_tag == b"p:graphicFrame" {
+        format!("{child_path}/p:xfrm#0")
+    } else if child_tag == b"p:grpSp" {
+        format!("{child_path}/p:grpSpPr#0/a:xfrm#0")
+    } else {
+        // p:sp / p:cxnSp / p:pic -- every other ShapeNode kind
+        // emit_group_child_with_rewritten_xfrm's own match recognizes.
+        format!("{child_path}/p:spPr#0/a:xfrm#0")
+    };
+    let off = format!("{xfrm}/a:off#0");
+    let ext = format!("{xfrm}/a:ext#0");
+    let inserted_tag =
+        |expect: &str| matches!(&delta.kind, DeltaKind::ElementInserted { tag } if tag == expect);
+    let attr_touch = |name: &str| {
+        matches!(
+            &delta.kind,
+            DeltaKind::AttributeAdded { attr, .. } | DeltaKind::AttributeChanged { attr, .. }
+                if attr == name
+        )
+    };
+    (delta.path == xfrm && (inserted_tag("a:off") || inserted_tag("a:ext")))
+        || (delta.path == off && (attr_touch("x") || attr_touch("y")))
+        || (delta.path == ext && (attr_touch("cx") || attr_touch("cy")))
 }
 
 /// Byte-exact name/tag comparison — a single named helper (rather than ad
