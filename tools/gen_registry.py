@@ -32,7 +32,8 @@ def main(path: str) -> int:
     if not m:
         print("enumeration table not found", file=sys.stderr); return 2
     body = m.group(1)
-    w = csv.writer(sys.stdout)
+    sys.stdout.reconfigure(newline="\n")
+    w = csv.writer(sys.stdout, lineterminator="\n")
     w.writerow(["id", "title", "source", "test_family", "phase", "gate"])
     n = 0
     for line in body.splitlines():
