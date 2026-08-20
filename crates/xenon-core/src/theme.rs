@@ -606,6 +606,56 @@ pub fn shape_blip_fill_stretch_rect(sp_pr_bag: &UnknownBag) -> Option<[i32; 4]> 
     Some([side("l"), side("t"), side("r"), side("b")])
 }
 
+/// A `p:graphicFrame`'s own `a:graphic/a:graphicData/mc:AlternateContent/
+/// mc:Fallback` picture blip (`p:pic/p:blipFill/a:blip@r:embed`), read
+/// straight out of the frame's [`UnknownBag`] the same way
+/// [`shape_blip_fill_rid`] reads a shape's own `a:blipFill`.
+///
+/// **Why this exists**: ECMA-376 Part 3's Markup Compatibility and
+/// Extensibility rules say a consumer that does not understand an
+/// `mc:Choice`'s own `Requires` namespace **must** process the
+/// `mc:Fallback` instead. Real decks embed an OLE object (`p:oleObj`,
+/// `progId="Photoshop.Image.8"`, …) inside an `mc:Choice
+/// Requires="v"` (VML) and put a plain, fully-renderable `p:pic` in the
+/// sibling `mc:Fallback` — which is exactly what real PowerPoint paints
+/// when it cannot activate the object. Before this reader, SPEC-17's
+/// "OLE/embedded objects" row painted its deterministic hatch
+/// (`xenon_raster::placeholder::ole_object_placeholder`) over that
+/// authored picture even though the picture was right there, fully
+/// decodable, in the same part. `Test_Examples/pptx/
+/// poi_alterman_security.pptx` slideLayout1 has two such frames (the
+/// FPKIPA wordmark and the large grey key watermark), both painted as
+/// hatch, together ~31% of that slide's own pixels.
+///
+/// This reads **only** the fallback's `r:embed` rel id — never the OLE
+/// payload itself, which stays preserved-opaque exactly as SPEC-17's own
+/// asset-class table requires ("never from parsing the payload"). A
+/// frame with no `mc:Fallback`, a fallback with no `p:pic`/`a:blip`, or
+/// a blip with no `r:embed` (an `r:link`-only external picture) all
+/// return `None` and keep the placeholder paint unchanged.
+#[must_use]
+pub fn ole_fallback_blip_rid(graphic_frame_bag: &UnknownBag) -> Option<String> {
+    let graphic_bytes = graphic_frame_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"graphic".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    let text = std::str::from_utf8(graphic_bytes).ok()?;
+    // Scoped to the `mc:Fallback` span specifically: the sibling
+    // `mc:Choice` may itself carry an `a:blip` (a VML/oleObj preview
+    // image), and picking that one up would silently render the wrong
+    // branch of the alternate-content choice.
+    let fallback_start = find_tag_start(text, "Fallback")?;
+    let fallback_end = find_tag_close(text, fallback_start, "Fallback")?;
+    let fallback = &text[fallback_start..fallback_end];
+    // Require a real `p:pic` in the fallback -- a fallback that is not a
+    // picture at all (some other renderable markup) is out of this
+    // reader's scope and must keep the placeholder.
+    find_tag_start(fallback, "pic")?;
+    let blip_start = find_tag_start(fallback, "blip")?;
+    extract_own_attr(fallback, blip_start, "r:embed")
+}
+
 /// [`shape_blip_fill_rid`]'s own sibling: does a shape's direct `p:spPr/
 /// a:blipFill/a:blip` carry a direct `<a:grayscl/>` child — the same
 /// `EG_ColorTransform` presence check [`xenon_model::lift::
@@ -1635,6 +1685,48 @@ fn object_defaults_direct_fill(theme_tree: &RawTree) -> Option<FillRef> {
     color_ref_in(text)
 }
 
+/// [`shape_has_any_direct_fill`]'s `a:objectDefaults/a:spDef` sibling:
+/// does the theme's own default-shape `a:spPr` declare **any**
+/// `EG_FillProperties` child (`a:noFill`/`a:solidFill`/`a:gradFill`/
+/// `a:blipFill`/`a:pattFill`/`a:grpFill`)?
+///
+/// ECMA's precedence rule is the same at this tier as at the shape tier
+/// ([`shape_has_any_direct_fill`]'s own doc comment states it): a direct
+/// fill element -- **including `a:noFill`** -- fully determines the fill
+/// and the sibling `a:style/a:fillRef` style-matrix indirection must not
+/// be consulted at all. Real, pixel-verified bug this closes:
+/// `Test_Examples/pptx/poi_bug64693.pptx`'s own theme1 authors
+/// `<a:spDef><a:spPr><a:noFill/><a:ln><a:noFill/></a:ln></a:spPr>` **and**
+/// `<a:style><a:fillRef idx="1"><a:schemeClr val="accent1"/></a:fillRef>`;
+/// because [`object_defaults_direct_fill`] looks only for `a:solidFill`,
+/// [`resolve_object_defaults_fill`] skipped straight past that `a:noFill`
+/// to the style ref and painted slide1's fill-less `txBox="1"` text box
+/// in that theme's `accent1` (`E9002F`) -- a full-bleed red rectangle over
+/// most of the slide that real PowerPoint does not draw at all.
+fn object_defaults_sp_pr_has_any_fill(theme_tree: &RawTree) -> bool {
+    const FILL_KINDS: [&[u8]; 6] = [
+        b"noFill",
+        b"solidFill",
+        b"gradFill",
+        b"blipFill",
+        b"pattFill",
+        b"grpFill",
+    ];
+    let Some(sp_def) = object_defaults_sp_def_node(theme_tree) else {
+        return false;
+    };
+    let Some(sp_pr) = direct_child_by_local_name(theme_tree, sp_def, b"spPr") else {
+        return false;
+    };
+    let RawKind::Element { children, .. } = &theme_tree.node(sp_pr).kind else {
+        return false;
+    };
+    children.iter().copied().any(|c| {
+        matches!(&theme_tree.node(c).kind,
+            RawKind::Element { name, .. } if FILL_KINDS.contains(&local_tag(name)))
+    })
+}
+
 /// [`object_defaults_sp_def_node`]'s own `a:style/a:fillRef` -- the
 /// style-matrix index + `phClr`-substitute color reference every generic
 /// shape without any resolvable direct/style-ref fill of its own (and,
@@ -1689,6 +1781,16 @@ pub fn resolve_object_defaults_fill(
         if let Some(rgb) = resolve_fill_color_ref(&base, clr_map, scheme) {
             return Some(apply_color_transforms((rgb.r, rgb.g, rgb.b), &transforms));
         }
+    }
+    // ECMA's `EG_FillProperties` precedence, applied at this tier exactly
+    // as `resolve_shape_fill_full` already applies it at the shape tier:
+    // a direct fill child of `a:spDef/a:spPr` -- `a:noFill` very much
+    // included -- fully determines this default and blocks the sibling
+    // `a:style/a:fillRef` outright. See
+    // [`object_defaults_sp_pr_has_any_fill`]'s own doc comment for the
+    // real fixture this closes.
+    if object_defaults_sp_pr_has_any_fill(theme_tree) {
+        return None;
     }
     let style_ref = object_defaults_style_fill_ref(theme_tree)?;
     let entry_ops = fill_style_slot_phclr_ops(theme_tree, style_ref.idx)?;
@@ -1851,14 +1953,67 @@ fn shape_ln_has_any_direct_fill(sp_pr_bag: &UnknownBag) -> bool {
 /// colorless line in an implicit default color, never omits it).
 #[must_use]
 fn shape_has_any_real_line(shape_bag: &UnknownBag, sp_pr_bag: &UnknownBag) -> bool {
-    let has_direct_ln = sp_pr_bag
-        .entries()
-        .iter()
-        .any(|e| element_local_name(&e.bytes) == Some(b"ln".as_slice()));
+    let has_direct_ln = sp_pr_bag.entries().iter().any(|e| {
+        element_local_name(&e.bytes) == Some(b"ln".as_slice()) && !ln_is_content_free(&e.bytes)
+    });
     if has_direct_ln {
         return true;
     }
     shape_style_line_ref(shape_bag).is_some_and(|r| r.idx != 0)
+}
+
+/// Whether an `a:ln` element carries **no authored content whatsoever** —
+/// a literal `<a:ln/>` (or `<a:ln></a:ln>`): no attributes, no child
+/// elements at all.
+///
+/// [`shape_has_any_real_line`]'s own doc comment is right that a bare
+/// `<a:ln w="19050"/>` counts as a real, authored line (a width is a
+/// deliberate authoring act, even with no fill child this engine can
+/// resolve a color from) — but a *completely empty* `a:ln` asserts
+/// nothing at all. ECMA-376's `CT_LineProperties` makes every attribute
+/// and every child optional, so `<a:ln/>` carries exactly as much line
+/// information as no `a:ln` at all; PowerPoint falls straight through to
+/// the shape's `p:style/a:lnRef` (and, with no `p:style`, to no line) and
+/// paints nothing.
+///
+/// Real, pixel-verified gap: `Test_Examples/pptx/poi_aptia.pptx` slide1's
+/// own "Rectangle 4" (`<p:spPr>…<a:noFill/><a:ln/></p:spPr>`, no
+/// `p:style`) — real PowerPoint paints no border; before this predicate,
+/// `shape_has_any_real_line` said "a real line exists" and
+/// [`IMPLICIT_LINE_COLOR`] painted a 1px pure-black rectangle around the
+/// deck's own subtitle text box, on a near-black background, where
+/// PowerPoint's export has none.
+fn ln_is_content_free(ln_bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(ln_bytes) else {
+        return false;
+    };
+    let Some(tag_start) = find_tag_start(text, "ln") else {
+        return false;
+    };
+    let after = &text[tag_start..];
+    let Some(name_end) = after.find([' ', '\t', '\n', '\r', '/', '>']) else {
+        return false;
+    };
+    let Some(attrs_end) = find_attrs_end(text, tag_start) else {
+        return false;
+    };
+    // Any real attribute at all (`w`, `cap`, `cmpd`, `algn`, …) makes this
+    // an authored line, same as the `<a:ln w="19050"/>` case above.
+    if !text[tag_start + name_end..attrs_end].trim().is_empty() {
+        return false;
+    }
+    if text.as_bytes().get(attrs_end) == Some(&b'/') {
+        return true; // `<a:ln/>`
+    }
+    let Some(close) = find_tag_close(text, tag_start, "ln") else {
+        return false;
+    };
+    // `<a:ln></a:ln>`: content-free exactly when nothing but whitespace
+    // sits between the open tag and its close (any `<` means a real child
+    // element -- `a:noFill`, `a:solidFill`, `a:prstDash`, `a:headEnd`, …).
+    let inner_start = attrs_end + 1;
+    let inner_end = text[..close].rfind("</").unwrap_or(inner_start);
+    inner_start >= inner_end || text[inner_start..inner_end].trim().is_empty()
 }
 
 /// **FIX-PLAN-001 \S2.3/\S2.4**: whether a shape's own `p:spPr/a:ln` is
@@ -8214,6 +8369,83 @@ mod tests {
   </a:objectDefaults>
 </a:theme>"#;
 
+    /// `poi_bug64693.pptx`'s own theme1 shape, reduced: an explicit
+    /// `<a:noFill/>` in `a:spDef/a:spPr` next to an `a:style/a:fillRef`
+    /// pointing at `accent1`. ECMA's `EG_FillProperties` precedence makes
+    /// the `a:noFill` win outright.
+    const OBJECT_DEFAULTS_NO_FILL_AND_STYLE_REF_THEME: &[u8] =
+        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="t">
+  <a:themeElements>
+    <a:clrScheme name="t">
+      <a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>
+      <a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>
+      <a:dk2><a:srgbClr val="44546A"/></a:dk2>
+      <a:lt2><a:srgbClr val="E7E6E6"/></a:lt2>
+      <a:accent1><a:srgbClr val="E9002F"/></a:accent1>
+      <a:accent2><a:srgbClr val="ED7D31"/></a:accent2>
+      <a:accent3><a:srgbClr val="A5A5A5"/></a:accent3>
+      <a:accent4><a:srgbClr val="FFC000"/></a:accent4>
+      <a:accent5><a:srgbClr val="5B9BD5"/></a:accent5>
+      <a:accent6><a:srgbClr val="70AD47"/></a:accent6>
+      <a:hlink><a:srgbClr val="0563C1"/></a:hlink>
+      <a:folHlink><a:srgbClr val="954F72"/></a:folHlink>
+    </a:clrScheme>
+    <a:fmtScheme name="t">
+      <a:fillStyleLst>
+        <a:solidFill><a:schemeClr val="phClr"/></a:solidFill>
+      </a:fillStyleLst>
+    </a:fmtScheme>
+  </a:themeElements>
+  <a:objectDefaults>
+    <a:spDef>
+      <a:spPr><a:noFill/><a:ln><a:noFill/></a:ln></a:spPr>
+      <a:bodyPr/>
+      <a:lstStyle/>
+      <a:style>
+        <a:fillRef idx="1"><a:schemeClr val="accent1"/></a:fillRef>
+      </a:style>
+    </a:spDef>
+  </a:objectDefaults>
+</a:theme>"#;
+
+    /// The whole point of [`object_defaults_sp_pr_has_any_fill`]: a
+    /// theme-level `a:noFill` must block the sibling style-matrix ref,
+    /// exactly as a shape's own direct `a:noFill` already blocks its own
+    /// `p:style/a:fillRef`. Real fixture:
+    /// `Test_Examples/pptx/poi_bug64693.pptx` slide1, whose fill-less
+    /// `txBox="1"` shape painted a full-bleed `accent1` (E9002F) red
+    /// rectangle real PowerPoint does not draw (60.43% whole-slide diff
+    /// vs the real PowerPoint 16.0 COM export before this fix).
+    #[test]
+    fn resolve_object_defaults_fill_lets_a_no_fill_block_the_style_matrix_ref() {
+        let (scheme, map) = scheme_and_map();
+        let theme = RawTree::parse(
+            OBJECT_DEFAULTS_NO_FILL_AND_STYLE_REF_THEME,
+            &XmlLimits::default(),
+        )
+        .expect("parses");
+        assert!(
+            object_defaults_sp_pr_has_any_fill(&theme),
+            "the a:spDef/a:spPr's own <a:noFill/> must be seen as a real direct fill choice"
+        );
+        assert_eq!(
+            resolve_object_defaults_fill(&theme, &map, &scheme),
+            None,
+            "an a:spDef authoring <a:noFill/> must resolve to NO default fill -- never fall              through to its own a:style/a:fillRef accent color"
+        );
+        // The pre-existing style-ref-only theme (no direct fill element at
+        // all) must be completely unaffected by that new gate.
+        assert!(
+            !object_defaults_sp_pr_has_any_fill(&object_defaults_style_ref_theme_tree()),
+            "an empty <a:spPr/> declares no fill choice at all -- the style ref still applies"
+        );
+        assert!(
+            resolve_object_defaults_fill(&object_defaults_style_ref_theme_tree(), &map, &scheme)
+                .is_some()
+        );
+    }
+
     fn object_defaults_direct_and_style_ref_theme_tree() -> RawTree {
         RawTree::parse(
             OBJECT_DEFAULTS_DIRECT_AND_STYLE_REF_THEME,
@@ -12137,6 +12369,56 @@ mod tests {
             "a direct (gradient-stroked, unsupported) a:ln fill must suppress line-color \
              inheritance (never the inherited accent1 color) but must still paint the \
              implicit default, not nothing: {strokes:?}"
+        );
+    }
+
+    /// [`ln_is_content_free`]'s own regression. A completely empty
+    /// `<a:ln/>` asserts nothing (ECMA's `CT_LineProperties` makes every
+    /// attribute and child optional), so it must NOT trigger
+    /// [`IMPLICIT_LINE_COLOR`] -- while `<a:ln w="19050"/>`, whose
+    /// authored width IS a deliberate line, still must. Real fixture:
+    /// `Test_Examples/pptx/poi_aptia.pptx` slide1's own "Rectangle 4"
+    /// (`<a:noFill/><a:ln/>`, no `p:style`), which painted a 1px pure-
+    /// black border real PowerPoint's export does not have.
+    #[test]
+    fn resolve_slide_strokes_an_empty_a_ln_paints_nothing_but_a_bare_width_only_a_ln_still_does() {
+        let (scheme, map) = scheme_and_map();
+        let theme = fmt_scheme_theme_tree();
+
+        for (label, ln_bytes) in [
+            ("self-closing", br#"<a:ln/>"#.as_slice()),
+            ("paired-empty", br#"<a:ln></a:ln>"#.as_slice()),
+            ("whitespace-only", b"<a:ln>
+  </a:ln>".as_slice()),
+        ] {
+            let slide = tree_of_shapes(vec![shape_node_with_ph(
+                "slide#box",
+                None,
+                None,
+                Some(ln_bytes),
+            )]);
+            let strokes =
+                resolve_slide_strokes_with_chain(&slide, None, None, Some(&theme), &map, &scheme);
+            assert!(
+                strokes.is_empty(),
+                "a content-free a:ln ({label}) must paint no stroke at all: {strokes:?}"
+            );
+        }
+
+        // The discriminating counter-case: an authored attribute makes it
+        // a real line again, implicit default color and all.
+        let slide = tree_of_shapes(vec![shape_node_with_ph(
+            "slide#box",
+            None,
+            None,
+            Some(br#"<a:ln w="19050"/>"#),
+        )]);
+        let strokes =
+            resolve_slide_strokes_with_chain(&slide, None, None, Some(&theme), &map, &scheme);
+        assert_eq!(
+            strokes,
+            vec![(ObjectId::from_key("slide#box"), IMPLICIT_LINE_COLOR)],
+            "an a:ln with a real authored width is still a real line: {strokes:?}"
         );
     }
 

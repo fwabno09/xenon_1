@@ -1503,7 +1503,8 @@ pub fn resolve_slide_scene_with_theme(
     // same values `fills`/`strokes`/`background` above already resolved
     // through -- no new part lookup except `ppt/tableStyles.xml` itself
     // (one lookup, reused for every table on the slide).
-    let table_cell_fills = resolve_table_cell_fills(&tables, &package, &xml_limits, &clr_map, &scheme);
+    let table_cell_fills =
+        resolve_table_cell_fills(&tables, &package, &xml_limits, &clr_map, &scheme);
 
     Ok(SlideSceneWithFills {
         scene,
@@ -1849,8 +1850,7 @@ fn resolve_inherited_background_shapes(
     let soft_edges = resolve_slide_soft_edges(&bg_tree, theme_raw);
     let line_ends = resolve_slide_stroke_arrow_ends(&bg_tree);
     let tables = slide_tables(&bg_tree);
-    let gradients =
-        resolve_gradients_for(&bg_tree, None, chain_master, theme_raw, clr_map, scheme);
+    let gradients = resolve_gradients_for(&bg_tree, None, chain_master, theme_raw, clr_map, scheme);
     let unpaintable = slide_unpaintable_ids(&bg_tree);
     let ole_objects = slide_ole_object_ids(&bg_tree);
     let text_runs = resolve_slide_text_runs_with_chain(
@@ -1886,7 +1886,8 @@ fn resolve_inherited_background_shapes(
         presentation_raw,
     );
     let text_insets = resolve_slide_text_insets_with_chain(&bg_tree, None, chain_master);
-    let paragraph_spacing = resolve_slide_paragraph_spacing(&bg_tree);
+    let paragraph_spacing =
+        resolve_slide_paragraph_spacing_with_chain(&bg_tree, None, chain_master, None);
     let paragraph_bullets =
         resolve_slide_paragraph_bullets_with_chain(&bg_tree, None, chain_master, None);
     let mut images = resolve_slide_images(&bg_tree, package, part_name);
@@ -2310,7 +2311,14 @@ fn resolve_slide_render_inputs(
         .collect();
     let soft_edges: Vec<(ObjectId, SoftEdgePaint)> = soft_edges
         .into_iter()
-        .map(|(id, se)| (id, SoftEdgePaint { rad_emu: se.rad_emu }))
+        .map(|(id, se)| {
+            (
+                id,
+                SoftEdgePaint {
+                    rad_emu: se.rad_emu,
+                },
+            )
+        })
         .collect();
     let mut glyph_runs: Vec<(ObjectId, GlyphRunPaint)> =
         build_glyph_runs(
@@ -2449,13 +2457,9 @@ fn resolve_table_cell_fills(
                     band_row_flag: table.tbl_pr.band_row,
                     band_col_flag: table.tbl_pr.band_col,
                 };
-                if let Some(color) = resolve_cell_fill(
-                    style,
-                    cell.direct_fill.as_ref(),
-                    pos,
-                    clr_map,
-                    scheme,
-                ) {
+                if let Some(color) =
+                    resolve_cell_fill(style, cell.direct_fill.as_ref(), pos, clr_map, scheme)
+                {
                     let cell_id = frame_id.child_key(&format!(":tr{row_idx}:tc{col_idx}"));
                     fills.push((cell_id, color));
                 }
@@ -2684,6 +2688,9 @@ fn table_cell_paint_additions(
                             // strike.
                             shadow: None,
                             texture_fill: None,
+                            // Nor an `a:rPr/a:highlight` -- same scope
+                            // note as `shadow`/`texture_fill` above.
+                            highlight: None,
                         });
                     }
                 }
@@ -3127,6 +3134,9 @@ fn diagram_paint_additions(
                             // construction just above.
                             shadow: None,
                             texture_fill: None,
+                            // Nor an `a:rPr/a:highlight` -- same scope
+                            // note as `shadow`/`texture_fill` above.
+                            highlight: None,
                         },
                     ));
                 }
@@ -3744,6 +3754,9 @@ impl ChartPaintCtx<'_> {
                 // formatting" posture this whole construction already
                 // takes for italic/underline/strike/shadow.
                 texture_fill: None,
+                // Nor an `a:rPr/a:highlight` -- same scope note as
+                // `shadow`/`texture_fill` above.
+                highlight: None,
             },
         ));
         id
@@ -4582,7 +4595,12 @@ fn resolve_run_style(
 /// `host_face` returns `None` unless `XENON_HOST_FONTS` is set (see
 /// [`crate::fonts::host_fonts_enabled`] for exactly why that tier is
 /// opt-in and what it trades away).
-fn run_font_bytes(typeface: Option<&str>, family: FontFamily, bold: bool, italic: bool) -> &'static [u8] {
+fn run_font_bytes(
+    typeface: Option<&str>,
+    family: FontFamily,
+    bold: bool,
+    italic: bool,
+) -> &'static [u8] {
     typeface
         .and_then(|name| crate::fonts::host_face(name, bold, italic))
         .unwrap_or_else(|| resolve_face(family, bold, italic))
@@ -5182,8 +5200,7 @@ fn build_glyph_runs(
             // the identical target baseline -- the raster only ever
             // evaluates the line-starting entry's, but no entry is left
             // carrying a value that would place it anywhere else.
-            let own_index_advance_emu =
-                (i64::from(g.line_index) + 1).saturating_mul(own_sz_emu);
+            let own_index_advance_emu = (i64::from(g.line_index) + 1).saturating_mul(own_sz_emu);
             g.line_top_offset_emu = base_top_offset
                 .saturating_add(current_gap_emu)
                 .saturating_add(running_baseline_emu)
@@ -5443,9 +5460,8 @@ fn build_glyph_runs(
         let target_baseline_emu = (i64::from(first_line_index) + 1)
             .saturating_mul(reference_sz_emu)
             .saturating_add(reference_top_offset_emu);
-        let bullet_top_offset_emu = target_baseline_emu.saturating_sub(
-            (i64::from(next_bullet_line_index) + 1).saturating_mul(bullet_sz_emu),
-        );
+        let bullet_top_offset_emu = target_baseline_emu
+            .saturating_sub((i64::from(next_bullet_line_index) + 1).saturating_mul(bullet_sz_emu));
         // A fixed, modest gap to the left of where this line's own text
         // normally starts -- one full em of the bullet's own resolved
         // size, a reasonable "bullet + a little breathing room" region in
@@ -5463,6 +5479,12 @@ fn build_glyph_runs(
                 line_index: next_bullet_line_index,
                 sz_centipt: bullet_sz_centipt,
                 color: reference_color,
+                // A bullet glyph is never highlighted: `a:highlight` is a
+                // run property and the bullet is not one of the
+                // paragraph's runs, so PowerPoint leaves the marker
+                // outside the highlighted band even when the paragraph's
+                // own text carries one.
+                highlight: None,
                 bold: false,
                 italic: false,
                 font_bytes: Some(bullet_font_bytes),
@@ -5988,6 +6010,10 @@ fn wrap_single_run_paragraph(
                     line_index: 0, // overwritten by build_glyph_runs
                     sz_centipt: run.sz_centipt,
                     color: resolved_color_to_rgba8(run.color),
+                    // Each wrapped visual line of a highlighted run keeps
+                    // the highlight, so the band follows the text across
+                    // the wrap instead of stopping at the first line.
+                    highlight: run.highlight.map(resolved_color_to_rgba8),
                     bold,
                     italic,
                     font_bytes: Some(font_bytes),
@@ -6142,9 +6168,29 @@ fn wrap_multi_run_paragraph(
     for run in runs {
         resolved.push(resolve_run_font(run, run_styles)?);
         let start = para_text.len();
-        para_text.push_str(&run.text);
+        // An `a:br` contributes a real U+000A to the paragraph-wide
+        // string rather than its own (always empty) `text`: UAX #14
+        // classifies LF as a **mandatory** break, so the existing
+        // `segment_text`/`greedy_fill_lines` path below then splits the
+        // line here for free, exactly as it already does for a wrap.
+        // Its `run_bounds` entry still covers that one byte, so the
+        // per-run slicing below stays a correct partition of `para_text`
+        // — the emit loop skips the break run itself instead of shaping
+        // the LF into a glyph (see `ResolvedTextRun::hard_break`).
+        if run.hard_break {
+            para_text.push('\n');
+        } else {
+            para_text.push_str(&run.text);
+        }
         run_bounds.push(start..para_text.len());
     }
+
+    // A hard break must split the paragraph even when its content would
+    // otherwise fit on one line — mandatory breaks are about content, not
+    // width (`xenon_layout::fill::greedy_fill_lines`'s own doc comment) —
+    // so the "already fits, nothing to do" shortcut below cannot apply to
+    // a paragraph that carries one.
+    let has_hard_break = runs.iter().any(|r| r.hard_break);
 
     let unwrapped_width_emu: i64 = runs
         .iter()
@@ -6153,7 +6199,7 @@ fn wrap_multi_run_paragraph(
             measure_substring_emu(&run.text, run.sz_centipt, font_bytes, upem)
         })
         .sum();
-    if unwrapped_width_emu <= shape_width_emu {
+    if unwrapped_width_emu <= shape_width_emu && !has_hard_break {
         return None;
     }
 
@@ -6180,6 +6226,14 @@ fn wrap_multi_run_paragraph(
             let seg_start = tokens[token_range.start].range.start;
             let seg_end = tokens[token_range.end - 1].range.end;
             for (k, bounds) in run_bounds.iter().enumerate() {
+                // The synthetic U+000A standing for an `a:br` is
+                // structure, not content: it paints nothing (real
+                // PowerPoint shows no glyph for a line break), so it
+                // contributes no entry rather than shaping an LF into
+                // whatever `.notdef` the bundled face happens to carry.
+                if runs[k].hard_break {
+                    continue;
+                }
                 let start = seg_start.max(bounds.start);
                 let end = seg_end.min(bounds.end);
                 if start >= end {
@@ -6196,6 +6250,9 @@ fn wrap_multi_run_paragraph(
                         line_index: 0, // overwritten by build_glyph_runs
                         sz_centipt: run.sz_centipt,
                         color: resolved_color_to_rgba8(run.color),
+                        // Same per-visual-line carry-through as the
+                        // single-run wrap path above.
+                        highlight: run.highlight.map(resolved_color_to_rgba8),
                         bold,
                         italic,
                         font_bytes: Some(font_bytes),
@@ -6238,6 +6295,13 @@ fn measure_paragraph_tokens(
     let measure = |range: std::ops::Range<usize>| -> i64 {
         let mut total = 0i64;
         for (k, bounds) in run_bounds.iter().enumerate() {
+            // A break run's own synthetic U+000A has no advance (same
+            // "structure, not content" reasoning as the emit loop in
+            // `wrap_multi_run_paragraph`); measuring it would inflate the
+            // line it closes by whatever an LF shapes to.
+            if runs[k].hard_break {
+                continue;
+            }
             let start = range.start.max(bounds.start);
             let end = range.end.min(bounds.end);
             if start < end {
@@ -6408,6 +6472,9 @@ fn text_run_to_glyph_run(
             line_index: run.paragraph_index,
             sz_centipt: run.sz_centipt,
             color: resolved_color_to_rgba8(run.color),
+            // `a:rPr/a:highlight` — `None` stays `None` all the way to
+            // the backend, which paints no band at all for it.
+            highlight: run.highlight.map(resolved_color_to_rgba8),
             bold,
             italic,
             // font-intake-002/003's own real-weight-file wiring: always
@@ -6488,6 +6555,7 @@ mod glyph_run_conversion_tests {
                 b: 30,
                 a: 255,
             },
+            highlight: None,
             glyphs_emu: vec![],
             shadow: None,
             texture_fill: None,
@@ -7027,6 +7095,7 @@ mod build_glyph_runs_wrapping_tests {
                 b: 30,
                 a: 255,
             },
+            highlight: None,
             glyphs_emu: shape_glyphs_emu(text, sz_centipt, CARLITO_REGULAR),
             shadow: None,
             texture_fill: None,
@@ -7226,7 +7295,15 @@ mod build_glyph_runs_wrapping_tests {
         let combined_width_emu = total_advance(&run0.glyphs_emu) + total_advance(&run1.glyphs_emu);
         let scene = scene_with_shape_width(shape_id, combined_width_emu + 1_000_000);
 
-        let glyph_runs = build_glyph_runs(vec![run0.clone(), run1.clone()], &[], &[], &[], &[], &[], &scene);
+        let glyph_runs = build_glyph_runs(
+            vec![run0.clone(), run1.clone()],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &scene,
+        );
 
         assert_eq!(
             glyph_runs.len(),
@@ -7237,6 +7314,52 @@ mod build_glyph_runs_wrapping_tests {
         assert_eq!(glyph_runs[1].1.line_index, 0);
         assert_eq!(glyph_runs[0].1.glyphs, run0.glyphs_emu);
         assert_eq!(glyph_runs[1].1.glyphs, run1.glyphs_emu);
+    }
+
+    /// [`ResolvedTextRun::hard_break`]'s own regression: an `a:br`
+    /// between two runs of a paragraph that *comfortably fits* its shape
+    /// must still split the line. Before this, the break run's always-
+    /// empty `text` concatenated to nothing at all, the fits-already
+    /// shortcut in [`wrap_multi_run_paragraph`] returned `None`, and
+    /// `Test_Examples/pptx/poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.
+    /// pptx` slide1's own `ctrTitle` painted
+    /// `"Math 260Foundations of Geometry"` on one run-on line.
+    #[test]
+    fn build_glyph_runs_splits_a_fitting_paragraph_at_an_a_br_hard_line_break() {
+        let shape_id = ObjectId::from_key("multi_hard_break#1");
+        let run0 = run_with_text(shape_id, 0, 0, "Math 260", 1800);
+        let mut brk = run_with_text(shape_id, 0, 1, "", 1800);
+        brk.hard_break = true;
+        let run2 = run_with_text(shape_id, 0, 2, "Foundations of Geometry", 1800);
+        let combined_width_emu = total_advance(&run0.glyphs_emu) + total_advance(&run2.glyphs_emu);
+        // Deliberately far WIDER than the whole paragraph: the split must
+        // come from the break itself, never from running out of width.
+        let scene = scene_with_shape_width(shape_id, combined_width_emu * 4);
+
+        let glyph_runs = build_glyph_runs(
+            vec![run0.clone(), brk, run2.clone()],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &scene,
+        );
+
+        assert_eq!(
+            glyph_runs.len(),
+            2,
+            "the break run itself must paint nothing, leaving exactly the \
+             two real runs: {glyph_runs:?}"
+        );
+        assert_eq!(glyph_runs[0].1.line_index, 0);
+        assert_eq!(
+            glyph_runs[1].1.line_index, 1,
+            "the run after an a:br must start a new line, not continue the \
+             first one: {glyph_runs:?}"
+        );
+        assert_eq!(glyph_runs[0].1.glyphs, run0.glyphs_emu);
+        assert_eq!(glyph_runs[1].1.glyphs, run2.glyphs_emu);
     }
 
     #[test]
@@ -7257,7 +7380,15 @@ mod build_glyph_runs_wrapping_tests {
         let narrow_width_emu = combined_width_emu / 8;
 
         let scene = scene_with_shape_width(shape_id, narrow_width_emu);
-        let glyph_runs = build_glyph_runs(vec![run0.clone(), run1.clone()], &[], &[], &[], &[], &[], &scene);
+        let glyph_runs = build_glyph_runs(
+            vec![run0.clone(), run1.clone()],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &scene,
+        );
 
         assert_eq!(
             glyph_runs.len(),
@@ -7287,7 +7418,15 @@ mod build_glyph_runs_wrapping_tests {
             shapes: vec![],
             notes: vec![],
         };
-        let glyph_runs = build_glyph_runs(vec![run0.clone(), run1.clone()], &[], &[], &[], &[], &[], &empty_scene);
+        let glyph_runs = build_glyph_runs(
+            vec![run0.clone(), run1.clone()],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &empty_scene,
+        );
         assert_eq!(
             glyph_runs.len(),
             2,
@@ -7346,7 +7485,8 @@ mod build_glyph_runs_wrapping_tests {
         let shape_width_emu = word_bold_emu + space_regular_emu + 1000;
 
         let scene = scene_with_shape_width(shape_id, shape_width_emu);
-        let glyph_runs = build_glyph_runs(vec![run0, run1], &run_styles, &[], &[], &[], &[], &scene);
+        let glyph_runs =
+            build_glyph_runs(vec![run0, run1], &run_styles, &[], &[], &[], &[], &scene);
 
         assert_eq!(
             glyph_runs.len(),
@@ -7431,7 +7571,8 @@ mod build_glyph_runs_wrapping_tests {
         let shape_width_emu = first_word_emu + 10;
 
         let scene = scene_with_shape_width(shape_id, shape_width_emu);
-        let glyph_runs = build_glyph_runs(vec![run0, run1], &run_styles, &[], &[], &[], &[], &scene);
+        let glyph_runs =
+            build_glyph_runs(vec![run0, run1], &run_styles, &[], &[], &[], &[], &scene);
 
         assert_eq!(
             glyph_runs.len(),
@@ -7491,8 +7632,15 @@ mod build_glyph_runs_wrapping_tests {
         let following_run = run_with_text(shape_id, 1, 0, "Next paragraph", sz_centipt);
 
         let scene = scene_with_shape_width(shape_id, shape_width_emu);
-        let glyph_runs =
-            build_glyph_runs(vec![wrapping_run, following_run.clone()], &[], &[], &[], &[], &[], &scene);
+        let glyph_runs = build_glyph_runs(
+            vec![wrapping_run, following_run.clone()],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &scene,
+        );
 
         assert_eq!(
             glyph_runs.len(),
@@ -8225,7 +8373,20 @@ mod build_glyph_runs_wrapping_tests {
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &spacing, &[], &scene);
 
-        assert_eq!(glyph_runs.len(), 2, "must wrap into exactly two lines: {glyph_runs:?}");
+        assert_eq!(
+            glyph_runs.len(),
+            2,
+            "must wrap into exactly two lines: {glyph_runs:?}"
+        );
+        // The reference is one LINE (`default_line_pitch_emu`'s measured
+        // 1.2em), not one bare em -- `spacing_to_emu`'s own doc comment
+        // has the two real-PowerPoint-export measurements behind that,
+        // plus the self-consistency argument: an authored 100% must
+        // render identically to no `a:lnSpc` at all, so the extra beyond
+        // the default for 150% is half a LINE, not half an em.
+        // `line_top_offset_emu` is a *correction* on top of the raster's
+        // own historical flat one-em-per-line stacking, so the expected
+        // delta is `authored line height - 1em`, not `authored - default`.
         let sz_emu = i64::from(sz_centipt) * 127;
         // `a:lnSpc` percentages are of ONE LINE's height, not of the bare
         // em (`spacing_to_emu`'s own Pct branch has the measured
@@ -8287,7 +8448,11 @@ mod build_glyph_runs_wrapping_tests {
         // authored anywhere" case.
         let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &[], &[], &scene);
 
-        assert_eq!(glyph_runs.len(), 2, "must wrap into exactly two lines: {glyph_runs:?}");
+        assert_eq!(
+            glyph_runs.len(),
+            2,
+            "must wrap into exactly two lines: {glyph_runs:?}"
+        );
         let sz_emu = i64::from(sz_centipt) * 127;
         // The raster paints line n at `(line_index + 1) * own-em +
         // line_top_offset_emu`; with both lines the same size, an offset
@@ -8448,8 +8613,7 @@ mod build_glyph_runs_wrapping_tests {
     /// `a:lnSpc`, some don't; both kinds sit under the one shape-level
     /// `a:normAutofit`).
     #[test]
-    fn build_glyph_runs_reduces_an_explicit_a_ln_spc_by_an_authored_normautofit_ln_spc_reduction(
-    ) {
+    fn build_glyph_runs_reduces_an_explicit_a_ln_spc_by_an_authored_normautofit_ln_spc_reduction() {
         let shape_id = ObjectId::from_key("lnspcreduction_combo#1");
         let sz_centipt = 1600;
         let run = run_with_text(
@@ -8477,7 +8641,17 @@ mod build_glyph_runs_wrapping_tests {
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &spacing, &[], &scene);
 
-        assert_eq!(glyph_runs.len(), 2, "must wrap into exactly two lines: {glyph_runs:?}");
+        assert_eq!(
+            glyph_runs.len(),
+            2,
+            "must wrap into exactly two lines: {glyph_runs:?}"
+        );
+        // base_line_height = 150% of one LINE (`default_line_pitch_emu`'s
+        // measured 1.2em -- see `spacing_to_emu`'s own doc comment);
+        // lnSpcReduction=10% knocks that down to 90% of the 150% base --
+        // i.e. 135% of one line overall. `line_top_offset_emu` is a
+        // correction on top of the raster's own flat one-em-per-line
+        // stacking, so the expected delta is that minus 1em.
         let sz_emu = i64::from(sz_centipt) * 127;
         // base_line_height = 150% of one real line height for the
         // paragraph's own font (`line_spacing_to_emu` -- see
@@ -8533,7 +8707,11 @@ mod build_glyph_runs_wrapping_tests {
         let scene = scene_with_shape_width(shape_id, 9_144_000);
         let glyph_runs = build_glyph_runs(runs, &[], &[], &[], &[], &[], &scene);
 
-        assert_eq!(glyph_runs.len(), 5, "five single-line paragraphs: {glyph_runs:?}");
+        assert_eq!(
+            glyph_runs.len(),
+            5,
+            "five single-line paragraphs: {glyph_runs:?}"
+        );
         let baselines: Vec<i64> = glyph_runs.iter().map(|(_, g)| baseline_emu(g)).collect();
         for pair in baselines.windows(2) {
             assert!(
@@ -8614,7 +8792,11 @@ mod build_glyph_runs_wrapping_tests {
     // unpainted, a documented narrower-than-ECMA first slice -- see
     // `build_glyph_runs`'s own doc comment above its bullet-painting pass) --
 
-    fn char_bullet_for(shape_id: ObjectId, paragraph_index: u32, glyph: &str) -> ResolvedParagraphBullet {
+    fn char_bullet_for(
+        shape_id: ObjectId,
+        paragraph_index: u32,
+        glyph: &str,
+    ) -> ResolvedParagraphBullet {
         ResolvedParagraphBullet {
             shape_id,
             paragraph_index,
@@ -8651,7 +8833,10 @@ mod build_glyph_runs_wrapping_tests {
         );
         let real = &glyph_runs[0].1;
         let bullet = &glyph_runs[1].1;
-        assert_eq!(real.glyphs, run.glyphs_emu, "the real run's own glyphs must be untouched");
+        assert_eq!(
+            real.glyphs, run.glyphs_emu,
+            "the real run's own glyphs must be untouched"
+        );
         assert_eq!(
             bullet.glyphs,
             shape_glyphs_emu("\u{2726}", sz_centipt, CARLITO_REGULAR),
@@ -8858,7 +9043,6 @@ mod build_glyph_runs_wrapping_tests {
         );
     }
 
-    #[test]
     /// FIDELITY regression (`Test_Examples/pptx/
     /// lo_oox_testTdf157019_objPlaceholderCustomShape.pptx` slide1): an
     /// `a:br` between two runs of one paragraph must start a new line,
@@ -8910,6 +9094,7 @@ mod build_glyph_runs_wrapping_tests {
         );
     }
 
+    #[test]
     fn build_glyph_runs_paints_no_bullet_when_kind_is_none_or_absent() {
         let shape_id = ObjectId::from_key("bullet_none#1");
         let sz_centipt = 1800;
@@ -8924,7 +9109,11 @@ mod build_glyph_runs_wrapping_tests {
             font_typeface: None,
         }];
         let glyph_runs = build_glyph_runs(vec![run.clone()], &[], &[], &[], &[], &bullets, &scene);
-        assert_eq!(glyph_runs.len(), 1, "kind: None must paint nothing extra: {glyph_runs:?}");
+        assert_eq!(
+            glyph_runs.len(),
+            1,
+            "kind: None must paint nothing extra: {glyph_runs:?}"
+        );
 
         // Absent from `paragraph_bullets` entirely (the common no-bullets-
         // anywhere case every other test in this module already exercises)
@@ -8964,6 +9153,7 @@ mod justify_line_tests {
                     b: 0,
                     a: 255,
                 },
+                highlight: None,
                 bold: false,
                 italic: false,
                 font_bytes: Some(crate::fonts::CARLITO_REGULAR),

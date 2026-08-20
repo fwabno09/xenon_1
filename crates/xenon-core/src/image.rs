@@ -29,7 +29,7 @@ use xenon_layout::color::ResolvedColor;
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
 use xenon_model::rels::VML_DRAWING_RELATIONSHIP_TYPE;
-use xenon_model::tree::{Picture, Shape, ShapeNode, ShapeTree, SrcRect};
+use xenon_model::tree::{GraphicFrame, Picture, Shape, ShapeNode, ShapeTree, SrcRect};
 use xenon_raster::backend::{
     BgFillRect as RasterBgFillRect, BgTileInfo as RasterBgTileInfo, Duotone as RasterDuotone,
     ImageCrop, Rgba8,
@@ -42,9 +42,9 @@ use xenon_layout::math::round_emu;
 use crate::theme::{
     bg_blip_fill, bg_blip_fill_fill_rect, bg_blip_fill_tile, bg_style_ref,
     bg_style_slot_blip_duotone, bg_style_slot_blip_embed, bg_style_slot_blip_fill_rect,
-    bg_style_slot_blip_tile, run_blip_fill_rid, run_blip_fill_tiled, shape_blip_fill_grayscl,
-    shape_blip_fill_rid, shape_blip_fill_stretch_rect, BgFillRect, BgTileInfo, ClrMap, ColorScheme,
-    ResolvedDuotone,
+    bg_style_slot_blip_tile, ole_fallback_blip_rid, run_blip_fill_rid, run_blip_fill_tiled,
+    shape_blip_fill_grayscl, shape_blip_fill_rid, shape_blip_fill_stretch_rect, BgFillRect,
+    BgTileInfo, ClrMap, ColorScheme, ResolvedDuotone,
 };
 use crate::vml::vml_preview_relid;
 
@@ -176,8 +176,19 @@ fn collect_images(
                     out.push((s.id, bytes, ImageCrop { grayscale, ..crop }));
                 }
             }
+            ShapeNode::GraphicFrame(gf) => {
+                // ECMA-376 Part 3 MCE: an OLE frame's own `mc:Fallback`
+                // picture is what a consumer that cannot activate the
+                // object must render -- and what real PowerPoint paints.
+                // See `crate::theme::ole_fallback_blip_rid`'s own doc
+                // comment; a frame with no such fallback contributes no
+                // entry here and keeps SPEC-17's placeholder hatch.
+                if let Some(bytes) = resolve_ole_fallback_pic_bytes(gf, package, part_name) {
+                    out.push((gf.id, bytes, ImageCrop::NONE));
+                }
+            }
             ShapeNode::Group(g) => collect_images(&g.children, package, part_name, out),
-            ShapeNode::Connector(_) | ShapeNode::GraphicFrame(_) => {}
+            ShapeNode::Connector(_) => {}
         }
     }
 }
@@ -344,6 +355,35 @@ fn resolve_shape_blip_fill_bytes(
         .navigable_target()?;
     let media_part = package.part(target)?;
     Some(media_part.bytes().to_vec())
+}
+
+/// A `p:graphicFrame`'s own `mc:Fallback` picture
+/// ([`crate::theme::ole_fallback_blip_rid`]) resolved to the target media
+/// part's raw, still-encoded bytes -- [`resolve_picture_bytes`]'s own
+/// `p:graphicFrame` sibling. Restricted to frames whose own
+/// `a:graphicData@uri` is exactly
+/// [`crate::shape_kind::OLE_OBJECT_GRAPHIC_DATA_URI`]: that is the one
+/// graphic kind SPEC-17 routes to a placeholder paint today, so it is the
+/// one this reader can improve on without silently changing what any
+/// other `GraphicFrame` sub-kind (chart, diagram, table) renders. Same
+/// `None` cases as every other blip resolution here: no fallback, a
+/// fallback that is not a picture, an `r:link`-only blip, a dangling/
+/// self-loop/external-mode rel, or a resolved target part the package
+/// doesn't actually contain.
+fn resolve_ole_fallback_pic_bytes(
+    frame: &GraphicFrame,
+    package: &Package,
+    part_name: &str,
+) -> Option<Vec<u8>> {
+    if !frame
+        .graphic_ref
+        .as_ref()
+        .is_some_and(|r| r.uri == crate::shape_kind::OLE_OBJECT_GRAPHIC_DATA_URI)
+    {
+        return None;
+    }
+    let rid = ole_fallback_blip_rid(&frame.unknown)?;
+    resolve_embed_bytes(package, part_name, &rid)
 }
 
 /// `pic`'s own `a:blip@r:embed` -> the target media part's raw bytes,
@@ -876,6 +916,110 @@ mod tests {
             images[0].1, media_bytes,
             "the resolved bytes must be the media part's own raw content, \
              byte-for-byte, not re-encoded or otherwise altered"
+        );
+    }
+
+    /// A `p:graphicFrame` whose `a:graphic` sits in the frame's own
+    /// `UnknownBag` exactly as `xenon_model::lift` leaves it, carrying the
+    /// real `mc:AlternateContent` shape every OLE-embedded picture in a
+    /// real deck has: an `mc:Choice Requires="v"` holding the `p:oleObj`,
+    /// and an `mc:Fallback` holding the plain `p:pic` a consumer that
+    /// cannot activate the object must render instead. Modeled directly on
+    /// `Test_Examples/pptx/poi_alterman_security.pptx` slideLayout1's own
+    /// two frames.
+    fn ole_graphic_frame_node(id_key: &str, uri: &str, fallback_embed: Option<&str>) -> ShapeNode {
+        let mut unknown = UnknownBag::new();
+        let fallback = fallback_embed.map_or_else(String::new, |rid| {
+            format!(
+                r#"<mc:Fallback><p:oleObj name="Image" r:id="rId3"><p:embed/><p:pic><p:nvPicPr/><p:blipFill><a:blip r:embed="{rid}"/><a:stretch><a:fillRect/></a:stretch></p:blipFill></p:pic></p:oleObj></mc:Fallback>"#
+            )
+        });
+        unknown.push(
+            xenon_xml::emit::Anchor::AtStart,
+            format!(
+                r#"<a:graphic><a:graphicData uri="{uri}"><mc:AlternateContent><mc:Choice Requires="v"><p:oleObj spid="_x0000_s1" r:id="rId3"><p:embed/></p:oleObj></mc:Choice>{fallback}</mc:AlternateContent></a:graphicData></a:graphic>"#
+            )
+            .into_bytes(),
+        );
+        ShapeNode::GraphicFrame(xenon_model::tree::GraphicFrame {
+            id: ObjectId::from_key(id_key),
+            cnvpr_id: 1,
+            name: String::new(),
+            ph: None,
+            xfrm: None,
+            graphic_ref: Some(xenon_model::tree::GraphicRef { uri: uri.to_string() }),
+            // This helper builds the `mc:AlternateContent` shape whose
+            // `p:oleObj` lives inside an `mc:Choice`, which is exactly
+            // the shape `GraphicFrame::ole_spid` mining does NOT reach
+            // (it only looks for a direct `a:graphicData/p:oleObj`
+            // child) -- see `crate::ole_fallback`'s own module doc
+            // comment. `None` here is that fact, not an omission.
+            ole_spid: None,
+            unknown_attrs: vec![],
+            unknown,
+            at: at(),
+        })
+    }
+
+    /// ECMA-376 Part 3's MCE fallback rule, pixel-verified against
+    /// `Test_Examples/pptx/poi_alterman_security.pptx` slide1: before
+    /// this, both of that deck's layout-level OLE frames painted
+    /// SPEC-17's hatch placeholder over the two pictures real PowerPoint
+    /// actually renders (31.60% whole-slide diff vs a real PowerPoint
+    /// 16.0 COM export; 9.92% after).
+    #[test]
+    fn resolve_slide_images_reads_an_ole_graphic_frames_mc_fallback_picture() {
+        let media_bytes = b"pretend png bytes".to_vec();
+        let (package, part_name) = package_with_one_image(&media_bytes);
+        let tree = ShapeTree {
+            shapes: vec![ole_graphic_frame_node(
+                "gf#1",
+                crate::shape_kind::OLE_OBJECT_GRAPHIC_DATA_URI,
+                Some("rId1"),
+            )],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let images = resolve_slide_images(&tree, &package, part_name);
+        assert_eq!(images.len(), 1, "the fallback picture must resolve: {images:?}");
+        assert_eq!(images[0].0, ObjectId::from_key("gf#1"));
+        assert_eq!(images[0].1, media_bytes);
+    }
+
+    /// The two "keep the placeholder" cases, so this reader can never
+    /// silently reclassify a graphic kind it has no business rendering.
+    #[test]
+    fn resolve_slide_images_skips_a_graphic_frame_with_no_fallback_and_one_of_another_graphic_kind() {
+        let media_bytes = b"pretend png bytes".to_vec();
+        let (package, part_name) = package_with_one_image(&media_bytes);
+        let no_fallback = ShapeTree {
+            shapes: vec![ole_graphic_frame_node(
+                "gf#1",
+                crate::shape_kind::OLE_OBJECT_GRAPHIC_DATA_URI,
+                None,
+            )],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        assert!(
+            resolve_slide_images(&no_fallback, &package, part_name).is_empty(),
+            "an OLE frame whose alternate content has no mc:Fallback picture must              keep SPEC-17's placeholder, not resolve some other blip"
+        );
+        let chart = ShapeTree {
+            shapes: vec![ole_graphic_frame_node(
+                "gf#2",
+                "http://schemas.openxmlformats.org/drawingml/2006/chart",
+                Some("rId1"),
+            )],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        assert!(
+            resolve_slide_images(&chart, &package, part_name).is_empty(),
+            "only the OLE graphic-data uri is in this reader's scope -- a chart/diagram              frame must keep its existing (unpainted) behavior"
         );
     }
 

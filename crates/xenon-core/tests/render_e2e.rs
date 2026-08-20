@@ -361,6 +361,7 @@ fn wrap_single_run_paragraph_for_test(
                 line_index: 0, // overwritten by every caller
                 sz_centipt,
                 color,
+                highlight: None,
                 bold,
                 italic,
                 font_bytes: Some(font_bytes),
@@ -564,6 +565,7 @@ fn wrap_multi_run_paragraph_for_test(
                     line_index: 0, // overwritten by every caller
                     sz_centipt: r.sz_centipt,
                     color: r.color,
+                    highlight: None,
                     bold: r.bold,
                     italic: r.italic,
                     font_bytes: Some(font_bytes),
@@ -685,6 +687,7 @@ fn table_cell_paint_additions_for_test(
                                 glyphs,
                                 shadow: None,
                                 texture_fill: None,
+                                highlight: None,
                             },
                         ));
                     }
@@ -788,6 +791,7 @@ fn diagram_paint_additions_for_test(
                             glyphs,
                             shadow: None,
                             texture_fill: None,
+                            highlight: None,
                         },
                     ));
                 }
@@ -5481,6 +5485,7 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
             line_index: 0, // every call site below overwrites this
             sz_centipt: input.sz_centipt,
             color: input.color,
+            highlight: None,
             bold: input.bold,
             italic: input.italic,
             font_bytes: Some(selected_font_bytes),
@@ -6126,6 +6131,7 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
                         b: run.color.b,
                         a: run.color.a,
                     },
+                    highlight: None,
                     bold,
                     italic,
                     font_bytes: Some(selected_font_bytes),
@@ -7114,6 +7120,7 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
             line_index: 0, // every call site below overwrites this
             sz_centipt: input.sz_centipt,
             color: input.color,
+            highlight: None,
             bold: input.bold,
             italic: input.italic,
             font_bytes: Some(selected_font_bytes),

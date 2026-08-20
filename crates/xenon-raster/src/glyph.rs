@@ -125,6 +125,29 @@ pub fn decoration_metrics(font_bytes: &[u8], ppem: f32) -> Option<TextDecoration
     })
 }
 
+/// The font's own ascent and descent at `ppem`, in device pixels and
+/// both returned **positive** (`ascent` measured up from the baseline,
+/// `descent` down from it — skrifa reports descent as a negative number,
+/// normalized here so callers never have to know that). This is the
+/// vertical band [`crate::render::paint_glyph_run`] fills for a run's
+/// own `a:rPr/a:highlight` background: ECMA highlights the text's line
+/// box, not its ink, so the band must be the same height behind "case"
+/// as behind "CASE".
+///
+/// Kept a separate call from [`decoration_metrics`] rather than folded
+/// into [`TextDecorationMetrics`] because ascent/descent are whole-font
+/// vertical metrics, not one more decoration-specific offset/thickness
+/// pair, and every existing caller of that function wants neither.
+/// `None` only for unparseable font bytes — the same REL-REQ-5 posture
+/// [`decoration_metrics`] already takes, never a fabricated fallback
+/// band.
+#[must_use]
+pub fn vertical_metrics(font_bytes: &[u8], ppem: f32) -> Option<(f32, f32)> {
+    let font = FontRef::new(font_bytes).ok()?;
+    let metrics = font.metrics(skrifa::instance::Size::new(ppem), LocationRef::default());
+    Some((metrics.ascent, metrics.descent.abs()))
+}
+
 /// [`OutlinePen`] impl collecting into [`GlyphPathCommand`]s instead of
 /// building a `tiny_skia::Path` directly -- the same callback shape the
 /// standalone proof-of-concept's `SkPen` used, ported here so the
