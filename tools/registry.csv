@@ -323,3 +323,17 @@ PILOT-REQ-9,pricing as experiments,sec IV.4,ledger records,2,P
 PILOT-REQ-10,support SLO + triage,sec IV.3,issue tracking,2,P
 PILOT-REQ-11,feedback-to-requirements loop,sec IV.7,proposal tagging,2,P
 PILOT-REQ-12,honesty in claims,sec IV.5/6,claims review,1,H
+CHT-REQ-1,v1 plot-type set (bar/line/pie/scatter/radar),D14,10_charts render,2,T
+CHT-REQ-2,deferral list is normative,D21,deferral cases,2,H
+CHT-REQ-3,frame resolution chain + graceful degrade,D4,chart e2e,2,H
+CHT-REQ-4,cache + literal sources; externalData never read,SEC,chart lift vectors,2,H
+CHT-REQ-5,single value-scaling boundary,D21,chart lift vectors,2,H
+CHT-REQ-6,"colour order: direct fill, then accent cycle",D15,chart-basic,2,T
+CHT-REQ-7,per-type plot geometry,D4,10_charts render,2,T
+CHT-REQ-8,"deterministic axis auto-scale, parity unclaimed",D21,TC-DET-1,2,H
+CHT-REQ-9,legend + title placement,D4,chart-basic,2,T
+CHT-REQ-10,determinism on the chart frame path,D21,TC-DET-1,2,H
+CHT-REQ-11,preservation unaffected by rendering,D2,TC-PRES-1,0,H
+CHT-REQ-12,not-painted marking honesty,D21,marking completeness,2,H
+CHT-REQ-13,real-fixture tests + pixel-diff metric,D19,chart e2e,2,T
+CHT-REQ-14,"10_charts family redefined, not duplicated",D19,manifest join,2,P
