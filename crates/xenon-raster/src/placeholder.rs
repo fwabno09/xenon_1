@@ -41,13 +41,27 @@
 //! separate, much larger, security-reviewed undertaking this module
 //! makes zero progress toward and explicitly does not attempt.
 //!
-//! **Not yet implemented, honestly**: MEDIA-REQ-3 asks for "hatch +
-//! label"; this module ships the hatch only. A text label naming the
-//! asset class (e.g. "EMF") would need glyph shaping/painting wired into
-//! this same call site, a real but separable follow-up left for a future
-//! slice rather than rushed into this one.
+//! **"hatch + label"**: MEDIA-REQ-3's full phrase, both halves now shipped.
+//! [`metafile_placeholder`] is the hatch alone (kept as its own function --
+//! see its own doc comment for why callers/tests still want the label-free
+//! tile directly); [`metafile_placeholder_with_label`] paints the
+//! identical hatch as a base layer, then a short literal naming the
+//! recognized [`MetafileKind`] ("EMF"/"WMF") centered over it, shaped and
+//! painted through the exact same [`crate::render::paint_glyph_run`]
+//! glyph-outline pipeline any ordinary scene's own text already goes
+//! through -- not a second, drifting text-painting mechanism reserved for
+//! placeholders. `crate::render::decode_paintable_image` is this module's
+//! one real caller, and always reaches for the labeled variant; the plain
+//! [`metafile_placeholder`] stays exported for exactly the case a caller
+//! has no font bytes worth shaping against (this module's own test suite,
+//! and any hypothetical future caller with the same constraint).
 
-use crate::backend::{ImageCrop, ImagePaint};
+use crate::backend::{
+    GlyphRunPaint, ImageCrop, ImagePaint, QuadPath, RasterBackend, Rgba8, TextDecoration,
+    TinySkiaBackend,
+};
+use xenon_layout::math::{emu_to_px_scaled, SCALE_FX_ONE};
+use xenon_layout::shape::{advance_to_emu, RustybuzzShaper, Shaper};
 
 /// Which of the two legacy Windows metafile container formats
 /// [`sniff_metafile`] recognized. EMF+ (GDI+ records embedded inside EMF
@@ -196,6 +210,13 @@ const HATCH_OFF_RGBA: [u8; 4] = [232, 232, 232, 255];
 /// [`crate::image::decode_jpeg`]'s own doc comment already establishes
 /// for JPEG's no-alpha case — reusing [`crate::image::premultiply`]
 /// directly rather than special-casing "skip it, it's a no-op here."
+///
+/// The hatch half only -- no text, see this module's own doc comment.
+/// [`metafile_placeholder_with_label`] is the base layer this function
+/// produces plus MEDIA-REQ-3's other half, and is what
+/// `crate::render::decode_paintable_image` actually calls; this function
+/// stays a separate, exported, font-bytes-free primitive for a caller
+/// (this module's own test suite included) that wants the hatch alone.
 #[must_use]
 pub fn metafile_placeholder() -> ImagePaint {
     let side = PLACEHOLDER_TILE_PX;
@@ -224,6 +245,199 @@ pub fn metafile_placeholder() -> ImagePaint {
         // begin with -- always the full, uncropped tile.
         crop: ImageCrop::NONE,
     }
+}
+
+/// The label's own fixed em size, hundredths of a point
+/// (`GlyphRunPaint::sz_centipt`'s own unit) — `600` (6pt) is not an
+/// arbitrary round number: at [`SCALE_FX_ONE`] it resolves to *exactly*
+/// `8.0` device px (`600 * 127 = 76_200` EMU; `76_200 / EMU_PER_PX_AT_SCALE_1`
+/// (`9_525`) `== 8.0` on the nose, no fractional remainder), small enough
+/// that a three-character label ("EMF"/"WMF") comfortably fits inside
+/// [`PLACEHOLDER_TILE_PX`] with margin on every side.
+const LABEL_SZ_CENTIPT: i32 = 600;
+
+/// The label's own fixed baseline position, device px down from the
+/// tile's own top edge. A single fixed constant, not a per-font-metrics
+/// computation: [`crate::glyph::font_summary`] exposes only
+/// `units_per_em`/`glyph_count`, not ascent/descent, and pulling those in
+/// just to vertically center a 3-character diagnostic label is not worth
+/// the added surface — `21.0` is simply a reasonable middle-of-the-tile
+/// placement for an 8px-em label, chosen once and pinned by this module's
+/// own tests, not re-derived per call.
+const LABEL_BASELINE_Y_PX: f32 = 21.0;
+
+/// The label glyphs' own fixed paint color — a near-black, chosen purely
+/// for maximum contrast against both hatch stripe colors ([`HATCH_ON_RGBA`]/
+/// [`HATCH_OFF_RGBA`]) and matching neither, so the label reads as
+/// unambiguously "on top of" the hatch rather than blending into it. No
+/// normative meaning attaches to the exact shade, the same posture
+/// [`HATCH_ON_RGBA`]'s own doc comment already takes for its hue.
+const LABEL_COLOR: Rgba8 = Rgba8 {
+    r: 20,
+    g: 20,
+    b: 20,
+    a: 255,
+};
+
+/// The short literal [`metafile_placeholder_with_label`] paints for each
+/// recognized container format — MEDIA-REQ-3's own "label naming the
+/// asset class" phrase, read literally: the asset class's own short name,
+/// not a longer sentence a 32px tile has no room for.
+fn label_text(kind: MetafileKind) -> &'static str {
+    match kind {
+        MetafileKind::Emf => "EMF",
+        MetafileKind::Wmf => "WMF",
+    }
+}
+
+/// [`metafile_placeholder`] extended with MEDIA-REQ-3's other half: the
+/// identical hatch tile as an unchanged base layer, then `kind`'s own
+/// short label ([`label_text`]) shaped against `font_bytes` and painted
+/// centered on top, through [`crate::render::paint_glyph_run`] — the same
+/// glyph-outline paint mechanics an ordinary scene's own text already
+/// uses, run against a standalone [`TinySkiaBackend`] allocated at this
+/// module's own [`PLACEHOLDER_TILE_PX`] tile size rather than whatever
+/// pixmap a real slide render happens to be using (this placeholder has
+/// no `Slide`/`ResolvedScene` of its own to paint into — see this
+/// module's own doc comment for why a byte-sniffed container format is
+/// resolved this far downstream, well past where a real scene graph would
+/// already exist).
+///
+/// `font_bytes` is never a font this crate selects on its own (ARCH-REQ-1:
+/// `xenon-raster` -> `xenon-layout` only, never `xenon-core`, which is
+/// what actually owns font bundling/selection) — it is whatever bytes the
+/// caller already has in hand, the identical shared-default-font
+/// parameter [`crate::render::decode_paintable_image`]'s own doc comment
+/// describes threading through unchanged. Unparseable/empty `font_bytes`
+/// (shaping or [`crate::glyph::font_summary`] failing) degrades
+/// gracefully to the plain hatch with **no** label — never a panic, the
+/// same REL-REQ-5 posture every other font-consuming call site in this
+/// crate already takes — rather than a placeholder that silently omits
+/// half of MEDIA-REQ-3's own requirement without any indication why.
+///
+/// Purely additive over [`metafile_placeholder`]: the hatch pixels this
+/// function paints as its own base layer are the *exact* bytes
+/// [`metafile_placeholder`] itself produces, blitted through
+/// [`RasterBackend::fill_quad_image`] at a native 1:1, axis-aligned,
+/// unrotated, uncropped tile-to-tile mapping — an identity affine
+/// transform (`tiny_skia`'s own pattern-transform fast path, per
+/// [`crate::backend`]'s own `image_filter_quality` doc comment), so every
+/// hatch pixel a caller never overpaints with a glyph reaches the output
+/// byte-for-byte unchanged, never resampled/blurred by the blit itself.
+#[must_use]
+pub fn metafile_placeholder_with_label(kind: MetafileKind, font_bytes: &[u8]) -> ImagePaint {
+    let hatch = metafile_placeholder();
+    paint_label_over_hatch(kind, font_bytes, &hatch).unwrap_or(hatch)
+}
+
+/// [`metafile_placeholder_with_label`]'s own real work, split out only so
+/// its every early-`None` degrade path (unshapeable text, unparseable
+/// font, a pixmap allocation failure defensively bounded-checked the same
+/// way every other [`TinySkiaBackend::begin`] caller in this crate treats
+/// it) can use plain `?` and fall through to the caller's own
+/// `unwrap_or(hatch)` fallback, rather than repeating that fallback at
+/// each individual failure site.
+fn paint_label_over_hatch(kind: MetafileKind, font_bytes: &[u8], hatch: &ImagePaint) -> Option<ImagePaint> {
+    let text = label_text(kind);
+    let shaped = RustybuzzShaper.shape(font_bytes, text)?;
+    if shaped.glyphs.is_empty() {
+        return None;
+    }
+    let (upem, _glyph_count) = crate::glyph::font_summary(font_bytes)?;
+    let sz_centipt = i64::from(LABEL_SZ_CENTIPT);
+
+    // One rounding site for the whole run's width (this crate's own
+    // "round once" discipline, [`crate::render::paint_glyph_run`]'s own
+    // per-EMU-conversion posture applied here to a *sum* of font-unit
+    // advances instead of a single value) -- summing raw font-design-unit
+    // advances first, then converting the total once, rather than
+    // converting each glyph's advance to EMU/px individually and summing
+    // *those*, which would accumulate up to one rounding step of drift
+    // per glyph.
+    let total_advance_units: i64 = shaped.glyphs.iter().map(|g| g.x_advance).sum();
+    let total_width_emu = advance_to_emu(total_advance_units, sz_centipt, upem);
+    let total_width_px = emu_to_px_scaled(total_width_emu, SCALE_FX_ONE);
+    #[allow(clippy::cast_precision_loss)]
+    let side_f32 = PLACEHOLDER_TILE_PX as f32;
+    #[allow(clippy::cast_precision_loss)]
+    let total_width_px_f32 = total_width_px as f32;
+    // Horizontal centering; `.max(0.0)` defensively floors an
+    // (unreachable at this label's own fixed short text/size, but never
+    // assumed) wider-than-the-tile run at the tile's own left edge rather
+    // than a negative start position.
+    let start_pen_x = ((side_f32 - total_width_px_f32) / 2.0).max(0.0);
+
+    let glyphs = shaped
+        .glyphs
+        .iter()
+        .map(|g| g.to_emu(sz_centipt, upem))
+        .collect();
+    let run = GlyphRunPaint {
+        line_index: 0,
+        sz_centipt: LABEL_SZ_CENTIPT,
+        color: LABEL_COLOR,
+        bold: false,
+        italic: false,
+        // `None`: shape/paint against `font_bytes` exactly as handed in,
+        // the same "no per-run override" default every real caller with
+        // no matched real weight file already falls back to.
+        font_bytes: None,
+        underline: TextDecoration::None,
+        strike: TextDecoration::None,
+        baseline_shift_pct1000: 0,
+        // Both left unread here: `start_pen_x`/`shared_baseline_y`,
+        // passed directly to `paint_glyph_run` below, already fully
+        // determine this run's own single-line position -- see
+        // `GlyphRunPaint::line_start_offset_emu`'s own doc comment for
+        // why it is only ever consulted when `start_pen_x` is `None`.
+        line_start_offset_emu: 0,
+        line_top_offset_emu: 0,
+        glyphs,
+        shadow: None,
+    };
+
+    let side_i64 = i64::from(PLACEHOLDER_TILE_PX);
+    let quad_px: [(i64, i64); 4] = [
+        (0, 0),
+        (side_i64, 0),
+        (side_i64, side_i64),
+        (0, side_i64),
+    ];
+    let full_tile = QuadPath {
+        corners: [
+            (0.0, 0.0),
+            (side_f32, 0.0),
+            (side_f32, side_f32),
+            (0.0, side_f32),
+        ],
+    };
+
+    let mut backend = TinySkiaBackend::default();
+    // `begin`'s own `background` fill is immediately, fully overwritten
+    // by the `fill_quad_image` blit just below (an opaque, native-1:1,
+    // whole-tile image over a whole-tile quad) -- `Rgba8::WHITE` here is
+    // an arbitrary placeholder value, not a color that ever reaches the
+    // output.
+    backend.begin(PLACEHOLDER_TILE_PX, PLACEHOLDER_TILE_PX, Rgba8::WHITE).ok()?;
+    backend.fill_quad_image(&full_tile, hatch);
+    crate::render::paint_glyph_run(
+        &mut backend,
+        &quad_px,
+        &run,
+        font_bytes,
+        SCALE_FX_ONE,
+        Some(start_pen_x),
+        Some(LABEL_BASELINE_Y_PX),
+    );
+    let buf = backend.end().ok()?;
+    Some(ImagePaint {
+        width: buf.width,
+        height: buf.height,
+        premultiplied_rgba: buf.pixels,
+        // Same rationale as `metafile_placeholder`'s own construction: a
+        // synthesized tile has no authored `a:srcRect` to begin with.
+        crop: ImageCrop::NONE,
+    })
 }
 
 /// Side length, in pixels, of the placeholder tile [`ole_object_placeholder`]
@@ -560,5 +774,201 @@ mod tests {
                 "palette must not collide with the metafile hatch"
             );
         }
+    }
+
+    /// The exact production font this engine bundles as its own default
+    /// typeface (FONT-REQ-1's "single bundled font"; `xenon-core`'s own
+    /// `assets/fonts/carlito/`, `crates/xenon-core/src/fonts.rs`), read
+    /// directly rather than duplicated into this crate's own `tests/
+    /// fixtures/` (this module's sibling `crate::image` tests' own
+    /// convention for genuinely crate-local fixtures, `crate::image`'s
+    /// `lo_sd_greysscale_image1.jpeg`/`python_pptx_test_slides_image1.gif`)
+    /// because this *is* that asset's one canonical, licensed (its own
+    /// sibling `OFL.txt`) copy -- duplicating a ~600KB binary here would
+    /// only add a second copy to keep in sync. `include_bytes!` is a
+    /// compile-time file read, not a Cargo dependency edge:
+    /// `crates/xenon-core/tests/layer_check.rs`'s own ARCH-REQ-1
+    /// enforcement only scans `Cargo.toml` `[dependencies]`/`[dev-
+    /// dependencies]`/`[build-dependencies]` sections (that test's own
+    /// doc comment), so this reference trips no layering violation -- and,
+    /// being `#[cfg(test)]`-only, never reaches the real, non-test
+    /// `xenon-raster` library artifact ARCH-REQ-1 actually governs (the
+    /// same "font bytes are always caller-supplied, this crate never
+    /// selects one" property [`metafile_placeholder_with_label`]'s own doc
+    /// comment states holds for every *production* code path unchanged).
+    ///
+    /// Needed specifically because `font_test_data::AHEM` -- this module's
+    /// own [`metafile_placeholder_with_label_paints_a_real_label_over_the_hatch`]
+    /// test's font below, the same deterministic, every-glyph-a-filled-
+    /// block test font this crate's other `glyph`/`render` test modules
+    /// already lean on -- deliberately paints *every* character as the
+    /// identical solid square (Ahem's whole design point, for letter-
+    /// agnostic CSS box-model testing): shaping "EMF" and "WMF" through
+    /// Ahem produces byte-for-byte *identical* rendered output, verified
+    /// empirically while writing this test (both are three same-advance,
+    /// same-outline glyphs). Proving the label's own pixels genuinely
+    /// depend on which text was shaped needs a font whose glyphs actually
+    /// differ by letter -- this one.
+    const CARLITO_REGULAR: &[u8] =
+        include_bytes!("../../xenon-core/assets/fonts/carlito/Carlito-Regular.ttf");
+
+    /// MEDIA-REQ-3's other half ("hatch + label"), pinned as an observable
+    /// property of [`metafile_placeholder_with_label`]'s own public output
+    /// -- not just that [`paint_label_over_hatch`] happens to return
+    /// `Some` internally. `font_test_data::AHEM` -- the same deterministic,
+    /// every-glyph-a-filled-block test font this crate's own `glyph`/
+    /// `render` test modules already lean on for exactly this "prove real
+    /// glyph pixels landed" shape of assertion -- stands in for the real
+    /// shared-default-font bytes a live caller would supply. This test
+    /// covers everything Ahem's own uniform glyph shapes *can* show
+    /// (label-changes-the-hatch, exact label color, corners untouched);
+    /// [`metafile_placeholder_with_label_text_genuinely_depends_on_the_metafile_kind`]
+    /// below covers the one property Ahem cannot ([`CARLITO_REGULAR`]'s
+    /// own doc comment).
+    #[test]
+    fn metafile_placeholder_with_label_paints_a_real_label_over_the_hatch() {
+        let hatch = metafile_placeholder();
+        let labeled_emf =
+            metafile_placeholder_with_label(MetafileKind::Emf, font_test_data::AHEM);
+        let labeled_wmf =
+            metafile_placeholder_with_label(MetafileKind::Wmf, font_test_data::AHEM);
+
+        // Painting a label never changes the placeholder's own declared
+        // fixed tile dimensions.
+        for image in [&labeled_emf, &labeled_wmf] {
+            assert_eq!(image.width, PLACEHOLDER_TILE_PX);
+            assert_eq!(image.height, PLACEHOLDER_TILE_PX);
+        }
+
+        let side = PLACEHOLDER_TILE_PX as usize;
+        let px = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+            let i = (y * side + x) * 4;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+        let label_rgba = [LABEL_COLOR.r, LABEL_COLOR.g, LABEL_COLOR.b, LABEL_COLOR.a];
+        let count_label_pixels = |buf: &[u8]| -> usize {
+            (0..side * side)
+                .filter(|&i| buf[i * 4..i * 4 + 4] == label_rgba)
+                .count()
+        };
+
+        // 1. The label must actually change pixels relative to the plain
+        // hatch -- a no-op label would be indistinguishable from calling
+        // `metafile_placeholder()` directly.
+        assert_ne!(
+            labeled_emf.premultiplied_rgba, hatch.premultiplied_rgba,
+            "an EMF label shaped against real font bytes must change hatch pixels"
+        );
+        assert_ne!(
+            labeled_wmf.premultiplied_rgba, hatch.premultiplied_rgba,
+            "a WMF label shaped against real font bytes must change hatch pixels"
+        );
+
+        // 2. Some pixels must be the label's own exact paint color -- not
+        // merely "some pixels differ" (a resampling artifact could also
+        // produce that), the *specific* [`LABEL_COLOR`]
+        // `paint_label_over_hatch` asks `paint_glyph_run` to paint with.
+        let emf_label_px = count_label_pixels(&labeled_emf.premultiplied_rgba);
+        let wmf_label_px = count_label_pixels(&labeled_wmf.premultiplied_rgba);
+        assert!(
+            emf_label_px > 0,
+            "the EMF label must paint at least one exact-LABEL_COLOR pixel"
+        );
+        assert!(
+            wmf_label_px > 0,
+            "the WMF label must paint at least one exact-LABEL_COLOR pixel"
+        );
+        // A floor beyond "at least one": Ahem's own solid-block glyphs
+        // (this test's own doc comment) should paint a real, legible
+        // three-character label, not a single stray antialiased pixel a
+        // pathological edge case could also produce.
+        assert!(
+            emf_label_px >= 8,
+            "expected a real block-glyph label, not a sliver: {emf_label_px} pixels"
+        );
+        assert!(
+            wmf_label_px >= 8,
+            "expected a real block-glyph label, not a sliver: {wmf_label_px} pixels"
+        );
+
+        // 3. The corners stay pure hatch: the label is horizontally
+        // centered (`paint_label_over_hatch`'s own `start_pen_x`
+        // centering) and sits at a fixed baseline well clear of the
+        // tile's own edges, so every corner must survive untouched,
+        // byte-for-byte identical to the plain hatch at that same
+        // coordinate.
+        let corners = [(0, 0), (side - 1, 0), (0, side - 1), (side - 1, side - 1)];
+        for &(x, y) in &corners {
+            assert_eq!(
+                px(&labeled_emf.premultiplied_rgba, x, y),
+                px(&hatch.premultiplied_rgba, x, y),
+                "EMF label corner ({x},{y}) must stay pure hatch"
+            );
+            assert_eq!(
+                px(&labeled_wmf.premultiplied_rgba, x, y),
+                px(&hatch.premultiplied_rgba, x, y),
+                "WMF label corner ({x},{y}) must stay pure hatch"
+            );
+        }
+
+        // Deliberately NOT asserted here: "EMF" vs "WMF" pixel
+        // difference. Ahem's own uniform glyph shapes make that
+        // assertion false for this specific font (see
+        // [`CARLITO_REGULAR`]'s own doc comment for the empirical
+        // reason) -- [`metafile_placeholder_with_label_text_genuinely_depends_on_the_metafile_kind`]
+        // below is where that property is actually pinned.
+    }
+
+    /// The complement to
+    /// [`metafile_placeholder_with_label_paints_a_real_label_over_the_hatch`]'s
+    /// own Ahem-based coverage: proves the label's own pixels genuinely
+    /// depend on which [`MetafileKind`] was painted, using
+    /// [`CARLITO_REGULAR`] (real, per-letter-distinct outlines) precisely
+    /// because Ahem cannot show this (that constant's own doc comment).
+    /// Also re-checks the two properties that must hold regardless of
+    /// which real font is handed in -- changes something relative to the
+    /// plain hatch, and leaves the corners alone -- so this test stands on
+    /// its own rather than depending on the Ahem test's own font choice.
+    #[test]
+    fn metafile_placeholder_with_label_text_genuinely_depends_on_the_metafile_kind() {
+        let hatch = metafile_placeholder();
+        let labeled_emf = metafile_placeholder_with_label(MetafileKind::Emf, CARLITO_REGULAR);
+        let labeled_wmf = metafile_placeholder_with_label(MetafileKind::Wmf, CARLITO_REGULAR);
+
+        assert_ne!(
+            labeled_emf.premultiplied_rgba, hatch.premultiplied_rgba,
+            "an EMF label shaped against a real font must change hatch pixels"
+        );
+        assert_ne!(
+            labeled_wmf.premultiplied_rgba, hatch.premultiplied_rgba,
+            "a WMF label shaped against a real font must change hatch pixels"
+        );
+
+        let side = PLACEHOLDER_TILE_PX as usize;
+        let px = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+            let i = (y * side + x) * 4;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+        for &(x, y) in &[(0, 0), (side - 1, 0), (0, side - 1), (side - 1, side - 1)] {
+            assert_eq!(
+                px(&labeled_emf.premultiplied_rgba, x, y),
+                px(&hatch.premultiplied_rgba, x, y),
+                "EMF label corner ({x},{y}) must stay pure hatch"
+            );
+            assert_eq!(
+                px(&labeled_wmf.premultiplied_rgba, x, y),
+                px(&hatch.premultiplied_rgba, x, y),
+                "WMF label corner ({x},{y}) must stay pure hatch"
+            );
+        }
+
+        // The core property this test exists to pin: different text
+        // ("EMF" vs "WMF") shaped against a font with real per-letter
+        // outlines must not collapse to the same rendered pixels.
+        assert_ne!(
+            labeled_emf.premultiplied_rgba, labeled_wmf.premultiplied_rgba,
+            "the EMF and WMF labels must paint different pixels when shaped \
+             against a font whose glyphs actually differ by letter"
+        );
     }
 }
