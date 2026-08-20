@@ -699,6 +699,35 @@ fn decode_paintable_image(raw_bytes: &[u8], crop: ImageCrop) -> Option<ImagePain
 /// richest `..._line_ends_and_shadows` entry points below (extended in
 /// place, same posture as `soft_edges` just above) pass a real list.
 #[allow(clippy::too_many_arguments)]
+/// A painted quad's own **pre-rotation** width/height, recovered as the
+/// lengths of its top and left edges — `quad.corners` is always
+/// `[top-left, top-right, bottom-right, bottom-left]` *of the shape's own
+/// local box*, so `|tr - tl|` and `|bl - tl|` are that box's width and
+/// height with every ancestor group's (possibly non-uniform) scale and
+/// the render `scale_fx` folded in, and with rotation/flips folded out
+/// (neither changes an edge length).
+///
+/// Returned in 1/256-px units so a small shape keeps sub-pixel precision
+/// through the `i64` signature `PathKind::arrow_points` and its siblings
+/// use; those functions read only the *ratio* of the two, so the unit is
+/// arbitrary as long as both share it. `None` for a degenerate
+/// (zero-area or non-finite) quad, so callers can fall back to
+/// `ResolvedShape::local_ext` rather than divide by zero.
+fn quad_edge_extent(quad: &QuadPath) -> Option<(i64, i64)> {
+    let [(tlx, tly), (trx, try_), _, (blx, bly)] = quad.corners;
+    let w = ((trx - tlx).powi(2) + (try_ - tly).powi(2)).sqrt();
+    let h = ((blx - tlx).powi(2) + (bly - tly).powi(2)).sqrt();
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let (w, h) = ((w * 256.0).round() as i64, (h * 256.0).round() as i64);
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    Some((w, h))
+}
+
 fn paint_scene(
     resolved: &ResolvedScene,
     fills: &[(ObjectId, Rgba8)],
@@ -1227,7 +1256,29 @@ fn paint_scene(
                 // point list, painting nothing, same "degrade, don't
                 // panic" posture the polygon arm's own empty-slice
                 // fallback above already has.
-                let (w, h) = src.local_ext;
+                //
+                // **`quad`'s own edge lengths, not `src.local_ext`**
+                // (confirmed bug, `Test_Examples/pptx/poi_63200.pptx`
+                // slide 1's "Right Arrow 6"): these two presets are the
+                // aspect-ratio-dependent ones — `arrow_points`' own `k =
+                // ss/w` term is built on `ss = min(w, h)`, which is *not*
+                // preserved by a non-uniform scale. That shape sits in a
+                // `p:grpSp` whose `chExt -> ext` remap scales x by 14.86
+                // and y by 10.17, so its authored `local_ext`
+                // (353445x243949 EMU, `ss/w` = 0.690) and its real
+                // on-slide box (551x260 px, `ss/w` = 0.472) disagree
+                // about where the arrowhead starts — 1077px vs 1137px,
+                // and PowerPoint's own export puts it at 1137. Real
+                // PowerPoint folds each ancestor group's remap into the
+                // child's effective box *before* evaluating the preset's
+                // guide formulas; `quad`'s own edge lengths are exactly
+                // that effective box. Rotation and flips are folded into
+                // `quad` too but change neither edge length, so this
+                // keeps the property `local_ext` was originally chosen
+                // for, and for an ungrouped shape (a uniform `scale_fx`)
+                // the two agree exactly — `arrow_points` reads only the
+                // *ratio* `w`/`h`, as its own doc comment states.
+                let (w, h) = quad_edge_extent(&quad).unwrap_or(src.local_ext);
                 let points = kind.arrow_points(w, h).unwrap_or([(0.0, 0.0); 7]);
                 if let Some(image) = &image {
                     // The arrow outline inscribed in `quad`, not the full
@@ -8548,5 +8599,77 @@ mod tests {
              grid placeholder as having no images entry at all -- never \
              blank, and never a crash"
         );
+    }
+
+    /// Fidelity-drive regression (`Test_Examples/pptx/poi_63200.pptx`
+    /// slide 1's "Right Arrow 6"). `PathKind::arrow_points`' own
+    /// `k = ss/w` term is built on `ss = min(w, h)`, which a NON-uniform
+    /// scale does not preserve -- so the arrow arm must feed it the
+    /// shape's *effective* on-slide box (the painted quad's own edge
+    /// lengths) rather than `ResolvedShape::local_ext`, the authored
+    /// pre-group extent. That shape's group remaps `chExt -> ext` by
+    /// 14.86x horizontally and 10.17x vertically.
+    #[test]
+    fn quad_edge_extent_recovers_the_effective_box_a_non_uniform_group_scale_produced() {
+        // The real fixture's own numbers, rounded to whole device px.
+        let quad = QuadPath {
+            corners: [
+                (715.77, 406.27),
+                (1267.22, 406.27),
+                (1267.22, 666.76),
+                (715.77, 666.76),
+            ],
+        };
+        let (w, h) = quad_edge_extent(&quad).expect("a non-degenerate quad");
+        // 1/256-px units; the ratio is what `arrow_points` actually reads.
+        assert_eq!(w, (551.45f32 * 256.0).round() as i64);
+        assert_eq!(h, (260.49f32 * 256.0).round() as i64);
+        let effective = PathKind::RightArrow
+            .arrow_points(w, h)
+            .expect("resolves for a positive box");
+        // Authored (pre-group) EMU extent of the same shape.
+        let authored = PathKind::RightArrow
+            .arrow_points(353_445, 243_949)
+            .expect("resolves for a positive box");
+        // Vertex 1 is the arrowhead's own start (`x1 = r - dx1`), the
+        // whole point of the fix: local-frame 1 - ss/w.
+        assert!(
+            (effective[1].0 - 0.5276).abs() < 0.002,
+            "effective box must put the head at 1 - 260.5/551.5, got {}",
+            effective[1].0
+        );
+        assert!(
+            (authored[1].0 - 0.3098).abs() < 0.002,
+            "the authored extent's own (wrong, pre-fix) answer, kept here to \
+             pin that the two genuinely differ: got {}",
+            authored[1].0
+        );
+    }
+
+    /// A degenerate quad must fall back (`None`), never divide by zero --
+    /// the caller then uses `local_ext` exactly as before.
+    #[test]
+    fn quad_edge_extent_is_none_for_a_degenerate_quad() {
+        let flat = QuadPath {
+            corners: [(10.0, 10.0), (10.0, 10.0), (10.0, 20.0), (10.0, 20.0)],
+        };
+        assert_eq!(quad_edge_extent(&flat), None);
+    }
+
+    /// A rotation folded into the quad must not change either edge
+    /// length -- the property that lets this replace `local_ext` without
+    /// reintroducing the rotated-AABB error `local_ext` was chosen to
+    /// avoid. 90 degrees about the box centre swaps which screen axis
+    /// each edge runs along, but `corners` still lists the *local* box's
+    /// top-left/top-right/bottom-right/bottom-left in order.
+    #[test]
+    fn quad_edge_extent_is_invariant_under_rotation_folded_into_the_quad() {
+        let upright = QuadPath {
+            corners: [(0.0, 0.0), (400.0, 0.0), (400.0, 100.0), (0.0, 100.0)],
+        };
+        let rotated = QuadPath {
+            corners: [(0.0, 0.0), (0.0, 400.0), (-100.0, 400.0), (-100.0, 0.0)],
+        };
+        assert_eq!(quad_edge_extent(&upright), quad_edge_extent(&rotated));
     }
 }

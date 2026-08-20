@@ -532,6 +532,16 @@ pub fn apply_color_transforms(base: (u8, u8, u8), ops: &[ColorTransformOp]) -> R
                 let h2 = round_emu(i128::from(h) * i128::from(v), 100_000).rem_euclid(DEG360_MILLI);
                 (r, g, b) = hsl_to_rgb(h2, s, l);
             }
+            ColorTransformOp::Gamma => {
+                r = clamp_fx(delinearize_fx(r));
+                g = clamp_fx(delinearize_fx(g));
+                b = clamp_fx(delinearize_fx(b));
+            }
+            ColorTransformOp::InvGamma => {
+                r = clamp_fx(linearize_fx(r));
+                g = clamp_fx(linearize_fx(g));
+                b = clamp_fx(linearize_fx(b));
+            }
         }
     }
 
@@ -1567,5 +1577,57 @@ mod tests {
             positions.iter().all(|&p| p <= 100_000),
             "no emitted position escapes the domain: {positions:?}"
         );
+    }
+    /// Fidelity-drive regression (`Test_Examples/pptx/poi_45541_Footer.pptx`'s
+    /// own slideMaster background gradient): legacy PowerPoint brackets a
+    /// `a:shade` with `a:gamma`/`a:invGamma`. Because `Shade` itself
+    /// linearizes, scales and delinearizes, the bracketed triple must
+    /// collapse EXACTLY to a plain multiply in gamma space. Real
+    /// PowerPoint renders that master's end stop as 0x002F5E from a
+    /// 0x0066CC base -- precisely `0x66 * 0.46275 = 47.2 -> 47, 0xCC * 0.46275 = 94.4 -> 94` -- while
+    /// dropping the two bracket ops (the prior behaviour: neither parsed
+    /// to anything) leaves a bare linear-space shade and a visibly
+    /// lighter 0x00419A.
+    #[test]
+    fn gamma_bracketed_shade_collapses_to_a_plain_gamma_space_multiply() {
+        let bracketed = apply_color_transforms(
+            (0x00, 0x66, 0xCC),
+            &[
+                ColorTransformOp::Gamma,
+                ColorTransformOp::Shade(46_275),
+                ColorTransformOp::InvGamma,
+            ],
+        );
+        assert_eq!(
+            (bracketed.r, bracketed.g, bracketed.b),
+            (0x00, 0x2F, 0x5E),
+            "gamma -> shade -> invGamma must equal c * v in gamma space"
+        );
+        let bare = apply_color_transforms((0x00, 0x66, 0xCC), &[ColorTransformOp::Shade(46_275)]);
+        assert_ne!(
+            (bare.r, bare.g, bare.b),
+            (0x00, 0x2F, 0x5E),
+            "an unbracketed shade is still the ECMA linear-space one, unchanged by this fix"
+        );
+    }
+
+    /// `a:gamma` and `a:invGamma` are exact inverses of each other, so a
+    /// pair with nothing between them is a no-op (up to the LUT's own
+    /// 8-bit round trip) -- the property that makes the collapse above
+    /// exact rather than approximate.
+    #[test]
+    fn gamma_and_inv_gamma_round_trip_to_the_input_colour() {
+        for base in [(0u8, 0u8, 0u8), (0x00, 0x66, 0xCC), (255, 255, 255), (17, 200, 90)] {
+            let out = apply_color_transforms(
+                base,
+                &[ColorTransformOp::Gamma, ColorTransformOp::InvGamma],
+            );
+            assert!(
+                (i32::from(out.r) - i32::from(base.0)).abs() <= 1
+                    && (i32::from(out.g) - i32::from(base.1)).abs() <= 1
+                    && (i32::from(out.b) - i32::from(base.2)).abs() <= 1,
+                "gamma/invGamma must round-trip {base:?}, got {out:?}"
+            );
+        }
     }
 }
