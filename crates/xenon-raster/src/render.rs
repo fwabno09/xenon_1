@@ -569,7 +569,21 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
 /// placeholder's own doc comment: it is never cropped); `crop.grayscale`
 /// applies once, to freshly-decoded pixels only, the same real-decode-
 /// arms-only scope.
-fn decode_paintable_image(raw_bytes: &[u8], crop: ImageCrop) -> Option<ImagePaint> {
+///
+/// `font_bytes` is the identical shared default-font parameter every
+/// caller of this function already has in scope (`paint_scene`'s own
+/// parameter of the same name, threaded from the same
+/// `render_scene_*_with_..._and_images` entry point a real glyph run with
+/// no per-run [`GlyphRunPaint::font_bytes`] override falls back to) — the
+/// metafile hatch's own "EMF"/"WMF" label
+/// ([`crate::placeholder::metafile_placeholder_with_label`]) shapes and
+/// paints against these same bytes, never a font this crate selects or
+/// bundles on its own (ARCH-REQ-1: `xenon-raster` depends on
+/// `xenon-layout` only, never `xenon-core`, which is what actually owns
+/// font *selection* — this function only ever consumes bytes a caller
+/// handed it, exactly as every other font-consuming call site in this
+/// crate already does).
+fn decode_paintable_image(raw_bytes: &[u8], crop: ImageCrop, font_bytes: &[u8]) -> Option<ImagePaint> {
     crate::image::decode_png(raw_bytes)
         .or_else(|| crate::image::decode_jpeg(raw_bytes))
         .or_else(|| crate::image::decode_gif(raw_bytes))
@@ -581,8 +595,9 @@ fn decode_paintable_image(raw_bytes: &[u8], crop: ImageCrop) -> Option<ImagePain
             img
         })
         .or_else(|| {
-            crate::placeholder::sniff_metafile(raw_bytes)
-                .map(|_kind| crate::placeholder::metafile_placeholder())
+            crate::placeholder::sniff_metafile(raw_bytes).map(|kind| {
+                crate::placeholder::metafile_placeholder_with_label(kind, font_bytes)
+            })
         })
 }
 
@@ -874,7 +889,7 @@ fn paint_scene(
             let preview = images
                 .iter()
                 .find(|(id, _, _)| *id == src.id)
-                .and_then(|(_, raw_bytes, crop)| decode_paintable_image(raw_bytes, *crop));
+                .and_then(|(_, raw_bytes, crop)| decode_paintable_image(raw_bytes, *crop, font_bytes));
             match &preview {
                 Some(image) => backend.fill_quad_image(&quad, image),
                 None => backend.fill_quad_image(&quad, &crate::placeholder::ole_object_placeholder()),
@@ -965,7 +980,7 @@ fn paint_scene(
         let image = images
             .iter()
             .find(|(id, _, _)| *id == src.id)
-            .and_then(|(_, raw_bytes, crop)| decode_paintable_image(raw_bytes, *crop));
+            .and_then(|(_, raw_bytes, crop)| decode_paintable_image(raw_bytes, *crop, font_bytes));
         // Outer drop shadow (`a:outerShdw`): painted immediately BEFORE
         // this shape's own image/fill/stroke, so the opaque shape covers
         // the ring stack's inner half — PowerPoint-equivalent occlusion
@@ -3157,7 +3172,13 @@ fn paint_glyph_shadow(
     }
 }
 
-fn paint_glyph_run(
+// `pub(crate)`, not private: [`crate::placeholder::metafile_placeholder_with_label`]
+// calls this directly to paint its own short "EMF"/"WMF" glyph run onto a
+// standalone tile-sized [`TinySkiaBackend`] — the identical glyph-outline
+// paint mechanics an ordinary scene's own text already goes through, not a
+// second, drifting glyph-painting implementation for the placeholder's own
+// label.
+pub(crate) fn paint_glyph_run(
     backend: &mut TinySkiaBackend,
     quad_px: &[(i64, i64); 4],
     run: &GlyphRunPaint,
