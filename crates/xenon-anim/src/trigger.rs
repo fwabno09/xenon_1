@@ -12,7 +12,7 @@
 
 use crate::diag::Diagnostic;
 use crate::raw;
-use crate::target::resolve_spid;
+use crate::target::{resolve_spid, tgtel_child_kind};
 use crate::time::{parse_clock_value_ms_with_parent, ClockValue};
 use xenon_model::object_id::ObjectId;
 use xenon_model::tree::{RawTree, ShapeTree};
@@ -33,9 +33,14 @@ pub enum Trigger {
     /// `cond/tgtEl + evt="onClick"` — an interactive trigger gated on a
     /// specific shape.
     ClickTarget {
-        /// `None` when the `spTgt@spid` didn't resolve (AC-REQ-2's own
-        /// "target resolved or diagnosed" — the caller has already pushed
-        /// a [`Diagnostic::BrokenTarget`] in that case).
+        /// `None` either when the `spTgt@spid` didn't resolve (AC-REQ-2's
+        /// own "target resolved or diagnosed" — a [`Diagnostic::
+        /// BrokenTarget`] was already pushed in that case) or when
+        /// `p:tgtEl` names a kind other than `p:spTgt` (`p:sldTgt`,
+        /// `p:inkTgt`, etc. — a [`Diagnostic::UnsupportedFeature`] was
+        /// already pushed instead; see [`click_target_trigger`]'s own doc
+        /// comment for the full breakdown of which case pushes which
+        /// diagnostic).
         target: Option<ObjectId>,
     },
     /// `evt="onPrev"`.
@@ -62,10 +67,12 @@ pub enum Trigger {
     /// A `p:cond` shape this slice's table doesn't map at all: an `evt`
     /// token outside the five this enum specially names, with **no**
     /// `delay` attribute either to fall back on (see this variant's own
-    /// "priority order" caveat below); an `onClick` whose own `tgtEl` is
-    /// `p:sldTgt` rather than `p:spTgt` and has no `delay` either; or a
-    /// `p:cond` with neither `delay` nor `evt` at all. Carried forward
-    /// verbatim rather than dropped or misclassified. Deliberately
+    /// "priority order" caveat below); an `onClick` with no `p:tgtEl` at
+    /// all and no `delay` either (an `onClick` whose own `tgtEl` names a
+    /// non-`spTgt` kind — `p:sldTgt`, `p:inkTgt`, etc. — no longer reaches
+    /// this variant at all: see [`click_target_trigger`]'s own doc
+    /// comment); or a `p:cond` with neither `delay` nor `evt` at all.
+    /// Carried forward verbatim rather than dropped or misclassified. Deliberately
     /// **not** diagnosed: an authored-but-unclassified shape is a real
     /// gap in this slice's own table coverage, not an anomaly in the
     /// *input* the way a broken target or an out-of-range clock value is
@@ -129,9 +136,12 @@ pub fn parse_cond(
             {
                 return target_trigger;
             }
-            // Falls through: `onClick` with no `spTgt` child (e.g. a
-            // `p:sldTgt`, or no `p:tgtEl` at all) isn't one of this
-            // slice's own named rows -- see `Trigger::Unrecognized`'s own
+            // Falls through only when `p:tgtEl` is absent entirely --
+            // isn't one of this slice's own named rows, see
+            // `Trigger::Unrecognized`'s own doc comment. A present
+            // `p:tgtEl` naming a non-`spTgt` kind (`p:sldTgt`, `p:inkTgt`,
+            // etc.) is now handled *inside* `click_target_trigger` itself
+            // (diagnosed, `Some(..)` returned) -- see that function's own
             // doc comment.
         }
         _ => {}
@@ -195,11 +205,38 @@ fn node_ref_trigger(
     }
 }
 
-/// `evt="onClick"` row: `Some(ClickTarget{..})` when a `p:tgtEl/p:spTgt`
-/// child is present (the row this slice's table actually names); `None`
-/// when it isn't, signalling the caller to fall through to the generic
-/// rows instead (an `onClick` with a `p:sldTgt`, or no `p:tgtEl` at all,
-/// isn't this row).
+/// `evt="onClick"` row: `Some(ClickTarget{..})` whenever `p:tgtEl` is
+/// present at all (the row this slice's table actually names); `None`
+/// only when `p:tgtEl` itself is absent entirely, signalling the caller to
+/// fall through to the generic rows instead.
+///
+/// Two sub-shapes reach `Some(ClickTarget{..})`:
+/// - `p:tgtEl/p:spTgt` present: `spid` resolved (or diagnosed as
+///   [`Diagnostic::BrokenTarget`] per AC-REQ-2's "target resolved or
+///   diagnosed" when it doesn't).
+/// - `p:tgtEl` present but naming a kind other than `p:spTgt`
+///   (`p:sldTgt`, `p:inkTgt`, or any other kind this slice doesn't model)
+///   — the exact sibling shape `node.rs`'s own `compile_behavior` already
+///   diagnoses for a *behavior's* own `p:tgtEl` (see that function's doc
+///   comment): `target: None`, plus [`Diagnostic::UnsupportedFeature`]
+///   pushed with the identical `"unmodeled p:tgtEl target kind: p:<kind>"`
+///   wording, per the v1.9 node-mapping table's own `p:tgtEl/inkTgt` etc.
+///   row ("unmodeled target kinds: raw + approx mark"). Previously this
+///   sub-shape silently fell through to the generic delay-based rows
+///   below and came out as `Auto`/`Click`/`Unrecognized` with the
+///   `onClick` intent dropped entirely and nothing diagnosed — this is
+///   the gap this function now closes, deliberately left open by the
+///   `compile_behavior` round that fixed the sibling case (see that
+///   commit's own message).
+///
+/// A `p:tgtEl` with no element child at all (nothing for
+/// [`tgtel_child_kind`] to name) still resolves `Some(ClickTarget{target:
+/// None})` here, but with no diagnostic — there is no kind to report, and
+/// unlike a `spTgt` this isn't a resolution failure either. Judgment call:
+/// the table's own "target resolved or diagnosed" language presumes a
+/// named target exists to resolve or diagnose; a `p:tgtEl` authored empty
+/// isn't a shape this crate has observed in a real fixture, so this is
+/// documented here rather than guessed at silently.
 fn click_target_trigger(
     tree: &RawTree,
     cond: usize,
@@ -208,16 +245,25 @@ fn click_target_trigger(
     diags: &mut Vec<Diagnostic>,
 ) -> Option<Trigger> {
     let tgt_el = raw::find_child(tree, cond, b"tgtEl")?;
-    let sp_tgt = raw::find_child(tree, tgt_el, b"spTgt")?;
-    let spid = raw::attr(tree, sp_tgt, b"spid").and_then(|v| v.parse::<u32>().ok());
-    let target = spid.and_then(|id| {
-        let resolved = resolve_spid(part_name, id, shapes);
-        if resolved.is_none() {
-            diags.push(Diagnostic::BrokenTarget { spid: id });
-        }
-        resolved
-    });
-    Some(Trigger::ClickTarget { target })
+
+    if let Some(sp_tgt) = raw::find_child(tree, tgt_el, b"spTgt") {
+        let spid = raw::attr(tree, sp_tgt, b"spid").and_then(|v| v.parse::<u32>().ok());
+        let target = spid.and_then(|id| {
+            let resolved = resolve_spid(part_name, id, shapes);
+            if resolved.is_none() {
+                diags.push(Diagnostic::BrokenTarget { spid: id });
+            }
+            resolved
+        });
+        return Some(Trigger::ClickTarget { target });
+    }
+
+    if let Some(kind) = tgtel_child_kind(tree, tgt_el) {
+        diags.push(Diagnostic::UnsupportedFeature {
+            detail: format!("unmodeled p:tgtEl target kind: p:{kind}"),
+        });
+    }
+    Some(Trigger::ClickTarget { target: None })
 }
 
 #[cfg(test)]
@@ -326,6 +372,74 @@ mod tests {
             Trigger::ClickTarget { target: None }
         );
         assert_eq!(diags, vec![Diagnostic::BrokenTarget { spid: 999 }]);
+    }
+
+    /// This round's own closed gap (the sibling of `node.rs`'s own
+    /// `compile_behavior` non-`spTgt`-kind fix, applied here to the
+    /// `onClick` trigger row): a `p:cond evt="onClick"` whose own
+    /// `p:tgtEl` names `p:sldTgt` rather than `p:spTgt` must not silently
+    /// fall through to a delay-based/`Unrecognized` trigger — it's still
+    /// `ClickTarget` (target `None`), with a real
+    /// [`Diagnostic::UnsupportedFeature`] pushed, matching
+    /// `compile_behavior`'s own diagnostic shape/wording exactly.
+    #[test]
+    fn on_click_with_sldtgt_kind_is_diagnosed_not_silently_dropped() {
+        let tree = cond_tree(
+            "<p:cond evt=\"onClick\" delay=\"0\"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond>",
+        );
+        let cond = raw::find_child(&tree, tree.root_index(), b"cond").unwrap();
+        let empty = lift(&slide_xml("", ""));
+        let mut diags = Vec::new();
+        assert_eq!(
+            parse_cond(&tree, cond, PART_NAME, &empty.tree, None, &mut diags),
+            Trigger::ClickTarget { target: None }
+        );
+        assert_eq!(
+            diags,
+            vec![Diagnostic::UnsupportedFeature {
+                detail: "unmodeled p:tgtEl target kind: p:sldTgt".to_string()
+            }]
+        );
+    }
+
+    /// Same non-`spTgt`-kind case, but with `p:inkTgt` instead of
+    /// `p:sldTgt` -- confirms the marking isn't accidentally specific to
+    /// one tag name, and (unlike the case above) with no `delay`
+    /// attribute at all, confirming the fix doesn't depend on a `delay`
+    /// being present alongside `evt="onClick"`.
+    #[test]
+    fn on_click_with_inktgt_kind_and_no_delay_is_diagnosed_not_silently_dropped() {
+        let tree = cond_tree("<p:cond evt=\"onClick\"><p:tgtEl><p:inkTgt/></p:tgtEl></p:cond>");
+        let cond = raw::find_child(&tree, tree.root_index(), b"cond").unwrap();
+        let empty = lift(&slide_xml("", ""));
+        let mut diags = Vec::new();
+        assert_eq!(
+            parse_cond(&tree, cond, PART_NAME, &empty.tree, None, &mut diags),
+            Trigger::ClickTarget { target: None }
+        );
+        assert_eq!(
+            diags,
+            vec![Diagnostic::UnsupportedFeature {
+                detail: "unmodeled p:tgtEl target kind: p:inkTgt".to_string()
+            }]
+        );
+    }
+
+    /// Regression check (unchanged behavior): an `onClick` with no
+    /// `p:tgtEl` at all still falls through to the generic delay-based
+    /// rows -- only a *present* `p:tgtEl` naming a non-`spTgt` kind is
+    /// affected by this round's fix.
+    #[test]
+    fn on_click_with_no_tgtel_at_all_still_falls_through_to_delay() {
+        let tree = cond_tree("<p:cond evt=\"onClick\" delay=\"0\"/>");
+        let cond = raw::find_child(&tree, tree.root_index(), b"cond").unwrap();
+        let empty = lift(&slide_xml("", ""));
+        let mut diags = Vec::new();
+        assert_eq!(
+            parse_cond(&tree, cond, PART_NAME, &empty.tree, None, &mut diags),
+            Trigger::Auto { delay_ms: 0 }
+        );
+        assert!(diags.is_empty());
     }
 
     #[test]
