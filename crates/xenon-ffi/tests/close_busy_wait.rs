@@ -179,29 +179,80 @@ fn wait_until_started(started: &AtomicBool) {
 /// real wait, because the slot is genuinely `BUSY` (proven by `started`,
 /// not merely about to be) at the moment `release` is called. Reverted,
 /// green again.
+/// **Why a bounded setup-retry loop (added after a real flake, not
+/// hypothetically).** `started == true` proves the slot was `BUSY` at the
+/// instant it was observed -- but nothing can prove it is STILL `BUSY` at
+/// the instant `release` executes, because the main thread can be
+/// descheduled between those two points for longer than the entire
+/// `HOLD_MS_SHORT` window. Observed for real on this shared build machine
+/// (six concurrent agent builds): the `!worker.is_finished()` guard below
+/// tripped in a full-workspace run, then the identical test passed clean
+/// on re-run. When that happens the ATTEMPT is unprovable, not the code
+/// wrong, so the honest response is to set up again -- each retry uses a
+/// fresh engine/handle, only an attempt whose precondition genuinely held
+/// gets asserted on, and [`MAX_SETUP_ATTEMPTS`] failures in a row still
+/// fail loudly (a machine THAT starved cannot prove anything either way).
+/// Detection power is not weakened: the sabotage shape quoted above
+/// returns `Err(12)` on the FIRST valid attempt (retry only triggers on a
+/// fast-`Ok`, never on an error), and a fast-`Ok` against a genuinely
+/// still-`BUSY` slot is structurally impossible (`Ok` requires winning the
+/// CAS `BUSY` excludes), so a fast-`Ok` really does mean "the slot had
+/// already cleared", i.e. a failed setup, not a passed wait.
 #[test]
 fn release_on_a_busy_slot_that_clears_within_the_bound_waits_then_succeeds() {
     const HOLD_MS_SHORT: u64 = 35; // comfortably under the 50 ms bound
-    let engine = open_minimal_engine();
-    let handle = registry::allocate(engine).expect("allocate must succeed on a fresh slot");
+    const MAX_SETUP_ATTEMPTS: u32 = 5;
 
-    let (worker, started) = hold_busy_for(handle, Duration::from_millis(HOLD_MS_SHORT));
-    wait_until_started(&started);
-    // `started == true` is itself the proof the slot is BUSY right now
-    // (see `hold_busy_for`'s own doc comment); this is an extra sanity
-    // check, not load-bearing on its own.
-    assert!(
-        !worker.is_finished(),
-        "the worker must still be holding the slot BUSY when release is called -- \
-         otherwise this test proves nothing about the wait path"
-    );
+    let mut attempt = 0;
+    let (result, elapsed) = loop {
+        attempt += 1;
+        assert!(
+            attempt <= MAX_SETUP_ATTEMPTS,
+            "scheduler too starved to keep a {HOLD_MS_SHORT} ms hold alive across \
+             {MAX_SETUP_ATTEMPTS} consecutive setup attempts -- nothing can be proven \
+             about the wait path on this machine right now"
+        );
+        let engine = open_minimal_engine();
+        let handle = registry::allocate(engine).expect("allocate must succeed on a fresh slot");
 
-    let start = Instant::now();
-    let result = registry::release(handle);
-    let elapsed = start.elapsed();
+        let (worker, started) = hold_busy_for(handle, Duration::from_millis(HOLD_MS_SHORT));
+        wait_until_started(&started);
+        if worker.is_finished() {
+            // Setup race, symptom one: the scheduler consumed the whole
+            // hold window between `started` and here, so racing `release`
+            // against this slot proves nothing -- it is already IDLE.
+            // Deterministic cleanup (worker joined first, no timing left),
+            // then a fresh attempt.
+            worker
+                .join()
+                .expect("worker thread must not panic")
+                .expect("the synthetic busy body must report success");
+            assert_eq!(
+                registry::release(handle),
+                Ok(()),
+                "cleanup release of an idle slot must succeed"
+            );
+            continue;
+        }
 
-    let body_result = worker.join().expect("worker thread must not panic");
-    assert_eq!(body_result, Ok(()), "the synthetic busy body must report success");
+        let start = Instant::now();
+        let result = registry::release(handle);
+        let elapsed = start.elapsed();
+
+        let body_result = worker.join().expect("worker thread must not panic");
+        assert_eq!(body_result, Ok(()), "the synthetic busy body must report success");
+
+        if result == Ok(()) && elapsed < Duration::from_millis(1) {
+            // Setup race, symptom two (the residual micro-window): the
+            // guard above passed, but the worker drained the rest of the
+            // hold before `release` executed, so `release` correctly found
+            // an IDLE slot and won its CAS instantly. Correct behavior,
+            // failed setup -- see this test's own doc comment for why this
+            // cannot mask a real regression. Fresh attempt.
+            continue;
+        }
+        break (result, elapsed);
+    };
 
     assert_eq!(
         result,
