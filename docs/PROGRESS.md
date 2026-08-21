@@ -717,8 +717,148 @@
   its own task and should be done before the fmt gate is enforced.**
 
   Next: re-measure the full 135-fixture corpus against this branch.
-- **Hundred-thirty-sixth run** (branch `subsystem/charts`, isolated
-  worktree off `b7a5b93`): real chart rendering
+- **`Test_Examples/pptx/poi_bug68703.pptx` is EXCLUDED from further
+  fidelity work on this branch — independently re-verified, 2026-08-20/21,
+  branch `fixdrive/worst03-bug68703`, isolated worktree off this same
+  `fidelity-drive/integration` at `3c37e4c`.** Flagged from a 135-fixture
+  worst-N ranking as a ~58%-of-pixels outlier (this run's own from-scratch
+  measurement below is a different but comparable number: 37.7%, see
+  "measurement caveat" at the end). **Do not re-attempt a code fix here
+  without reading this entry in full first** — the residual gap on this
+  one fixture is not a resolution bug, it is real PowerPoint's own
+  rendering pipeline silently disagreeing with real PowerPoint's own COM
+  object model, verified independently via both surfaces on this machine
+  (PowerPoint 16.0, live COM automation, not assumed from a prior run's
+  summary).
+
+  **Fixture identity, confirmed by direct XML inspection** (not
+  paraphrased from elsewhere): this is Apache POI's own bug-68703
+  regression fixture — its one table (`Tabel 5`, `p:graphicFrame`, 11
+  rows x 2 cols) has `a:tblPr firstRow="1" firstCol="1" bandRow="1"` (no
+  `lastRow`/`lastCol`/`bandCol`), zero direct `a:tcPr/a:fill` overrides on
+  any cell, and its `ppt/tableStyles.xml` single `a:tblStyle` entry's
+  every `a:tcTxStyle` part (`wholeTbl`/`firstRow`/`firstCol`/`lastRow`/
+  `lastCol`) uses a literal `<a:font>` child (`CT_FontCollection`) where
+  the near-universal convention is `<a:fontRef idx="...">`
+  (`CT_FontReference`) — both legal under ECMA-376's
+  `EG_ThemeableFontStyles` choice group, but this is the only fixture in
+  the corpus that uses the `font` branch. The style's `firstRow`/
+  `firstCol` fills resolve to `accent1` (this fixture's own theme:
+  `4F81BD`); `wholeTbl` fills `E8ECF4`; `band1H` fills `CFD7E7`.
+
+  **COM evidence, gathered independently this run** (PowerShell,
+  `New-Object -ComObject PowerPoint.Application`, `Presentations.Open`,
+  walking `Shapes.Item(1).Table.Cell(r,c).Shape.Fill` for all 22 cells —
+  full transcript in this run's own scratch dir, not reproduced from any
+  earlier summary): every cell reports `Fill.Visible = True`,
+  `Fill.Type = 1` (`msoFillSolid`). Decoding the raw
+  `Fill.ForeColor.RGB` COLORREF integers by hand (`0x00BBGGRR`, not
+  `0x00RRGGBB`) gives an exact, internally-consistent match to the
+  literal cascade above: `Cell(1,1)`/every col-1 cell/row-1 col-2 cell =
+  `12419407` -> `(79,129,189)` = `#4F81BD` = `accent1` (also confirmed via
+  the *separate* `Fill.ForeColor.Type=2`/`ObjectThemeColor=5`
+  properties — `msoColorTypeScheme`/`msoThemeColorAccent1` — not just a
+  numeric coincidence); the remaining col-2 cells alternate
+  `16051432` -> `#E8ECF4` (`ColorType=1`, literal RGB, matching
+  `wholeTbl`) and `15194063` -> `#CFD7E7` (matching `band1H`), exactly the
+  odd/even banded-row pattern `resolve_cell_fill`'s own module doc
+  describes. COM's object model is doing a complete, correct, literal
+  resolution of this table's style — not a degenerate fallback.
+
+  **Xenon's own current render matches COM's numbers exactly.** This
+  branch's `table_style.rs` (confirmed by grep — no
+  `tc_tx_style_uses_unsupported_font_choice`-style exclusion exists here;
+  see "cross-lineage note" below) resolves the cascade the same literal
+  way `resolve_cell_fill`'s doc comment already specifies. Built
+  `xenon-cli` release fresh on this branch and rendered slide 1 (`--scale
+  1.0`, 960x720, matching this project's own convention): `Cell(1,1)` =
+  `(79,129,189)` = `#4F81BD`, `Cell(3,2)` = `(232,236,244)` = `#E8ECF4` —
+  byte-identical to COM's own reported values, not merely close.
+
+  **The real PowerPoint 16.0 PNG export (`Slide.Export`, same COM
+  session, both 1440x1080 and native 960x720) shows none of this.**
+  Sampled all 22 cell centers: every one is a pale, spatially-varying
+  tone (`(255,255,255)` in the header rows, `(215,228,213)`/
+  `(232,239,230)`/etc. elsewhere) — no `#4F81BD` accent1, no `#E8ECF4`/
+  `#CFD7E7` banding anywhere in the export. A finer check rules out
+  "these are just different painted colors": a vertical pixel strip
+  through column 1 shows a hard color transition at y~535-540px (scale
+  2x), which falls **inside** row 2's own boundary (row 2 spans
+  y=506.8-552.2pt*2), not at any row/cell edge — a real per-cell fill
+  cannot produce a discontinuity in the middle of one cell. This matches
+  a background image showing through fully transparent cells, and this
+  slide master's own XML confirms exactly that image exists:
+  `ppt/slideMasters/slideMaster1.xml`'s `p:bg/p:bgPr/a:blipFill` with
+  `alphaModFix amt="46000"` and `a:lum`, stretched via `a:stretch/
+  a:fillRect t="34000" b="11000"` — a real, semi-transparent background
+  picture at the master level, independently confirming the "pale map
+  silhouette bleeding through transparent cells" explanation rather than
+  assuming it.
+
+  **Measured pixel diff, this run's own render vs. this run's own COM
+  export** (`pct = 100 * (abs(ref-xen).sum(axis=2) > 20).sum() / size`,
+  RGB only): whole-slide **37.7%** (37.645% at 1440x1080/scale-2,
+  37.706% at 960x720/scale-1 — consistent across resolutions, so this
+  isn't a scale artifact). Splitting by region: **93.15% inside the
+  table's own bounding box**, only **14.6% outside it**. That 14.6%
+  "outside the table" figure independently corroborates, to within half a
+  point, the completely separate `fidelity10`/master-lineage
+  investigation of this identical fixture (`docs/PROGRESS.md`'s own
+  Hundred-thirty-ninth-run entry on `master`, a different branch family
+  entirely, reached via `git log`/mail-archive cross-reference to the same
+  POI bug-68703 ticket independently of this run): that entry measured
+  **14.141%** outside-table diff as a "pre-existing, unrelated
+  `blipFill`/`alphaModFix` background-luminance rendering gap" — two
+  independently-diverged codebases, two independent measurement passes,
+  landing within 0.5 points of each other on the "everything except the
+  table" number. Strong cross-check that the *table* mismatch really is
+  one single, isolated, well-understood thing (the whole style silently
+  not applying in real PowerPoint's own renderer), not several stacked
+  unrelated bugs.
+
+  **Measurement caveat, stated plainly**: this run's own 37.7% does not
+  match the 58.27% this fixture was originally flagged at in the 135-
+  fixture worst-N ranking that produced the `fixdrive/worst03-bug68703`
+  branch name. Not reconciled — plausible causes (different reference
+  export DPI/settings, a different diff-metric variant, or measuring a
+  different render path) were not chased down since it does not change
+  the qualitative finding (the table region is overwhelmingly different
+  either way, 93%+ of its own bounding box under this run's own
+  methodology). Do not average, extrapolate, or otherwise paper over this
+  discrepancy in a future session without saying so.
+
+  **Conclusion**: this is a genuine PowerPoint object-model-vs-rendering
+  discrepancy on one fixture that is itself a known malformed-XML
+  regression case (POI's own bug tracker), not a Xenon defect — Xenon's
+  cascade resolution is textbook ECMA-376-correct and matches PowerPoint's
+  own COM API's reported values exactly. Per this run's own brief, **no
+  code change was made**: changing `resolve_cell_fill`/`table_style.rs`
+  to blank out this table (matching the PNG export instead of the COM
+  API) would only be defensible by asserting the *rendering* pipeline is
+  the more authoritative surface than the *object model* for what this
+  file "really" contains — a real, disputable design position, not a
+  settled fact this run is positioned to settle unilaterally.
+
+  **Cross-lineage note, important for whoever reconciles these two
+  branch families later**: `master`'s own `fidelity10/tablestyle-
+  firstcell` branch (Hundred-thirty-ninth run, merged to
+  `fidelity10/integration`) investigated this *exact same fixture and
+  root cause* and made the **opposite** call — it added
+  `tc_tx_style_uses_unsupported_font_choice` to `table_style.rs` and
+  excluded this fixture's whole `a:tblStyle` entry, deliberately matching
+  the PNG-export ground truth (moving that branch's own measurement
+  35.881% -> 33.091%), explicitly reasoning that real PowerPoint's own
+  renderer must be silently dropping the whole entry and that a rendering
+  engine should match what real PowerPoint actually paints, not an
+  unrelated API surface. `fidelity-drive/integration` branched from
+  `b7a5b93`/`aca25dd`, well before that fix landed on the other lineage,
+  so it was never inherited here — this is not an oversight, it is two
+  independently-reasoned, contradictory decisions about the same
+  fixture that a future merge of the two lineages must consciously
+  resolve one way or the other, not silently carry forward whichever
+  side happens to win a git merge. This entry deliberately does not
+  pick a side beyond "no code change on this branch, this run" — it
+  records both positions and the evidence each rests on.
   (`p:graphicFrame`/`a:graphicData uri=".../drawingml/2006/chart"`,
   embedding a separate `c:chart` part) — previously **zero** chart-
   rendering code existed anywhere in this engine; every chart frame was

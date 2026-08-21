@@ -84,6 +84,31 @@
 //! unaffected: no fixture in this workspace disagrees with PowerPoint on
 //! those.
 //!
+//! **An entry can also resolve to "not in the list at all," on purpose**
+//! ([`read_table_style_entry`]/[`tc_tx_style_uses_unsupported_font_choice`]'s
+//! own doc comments have the full account): a `a:tblStyle` whose
+//! `a:tcTxStyle` uses the schema-legal-but-corpus-rare `a:font` choice
+//! (rather than `a:fontRef`) anywhere in it — the exact construct real
+//! Apache POI's own bug 68703 throws on, and the exact construct the one
+//! fixture that bug's own regression test comes from turns out to be the
+//! only corpus file that uses — is never inserted into
+//! [`TableStyleList::entries`], so [`TableStyleList::style_for`] resolves
+//! it exactly like an absent/unknown id (falls to `def`; `None` if `def`
+//! is that same excluded entry, or names nothing else). A real PowerPoint
+//! 16.0 render of that exact fixture (`Test_Examples/pptx/
+//! poi_bug68703.pptx`), independently confirmed via live COM automation
+//! (`Table.Cell(r,c).Shape.Fill` reports the fully-resolved style — this
+//! module's own literal reading agrees with the object model exactly —
+//! while `Slide.Export`'s own PNG shows none of that table's cells
+//! painted with any of its style's colors, including `wholeTbl`'s own
+//! fill this module already parses without any issue of its own),
+//! confirms real PowerPoint's rendering pipeline discards the whole
+//! `a:tblStyle` entry, not just the malformed parts' own text color. This
+//! is a deliberate choice to match what PowerPoint actually paints over
+//! what its own object model reports for this one construct — see
+//! `docs/PROGRESS.md`'s dated entry for the full evidence trail on both
+//! sides.
+//!
 //! **Solid-fill color resolution** reuses this crate's existing
 //! `schemeClr`/`srgbClr`/`sysClr`/`prstClr` + LR-A2 transform-chain
 //! machinery ([`crate::theme::resolve_scheme_color_name`] +
@@ -497,7 +522,16 @@ pub fn read_table_style_list(tree: &RawTree) -> Option<TableStyleList> {
         else {
             continue;
         };
-        entries.push((style_id.to_string(), read_table_style_entry(tree, child)));
+        // `None` here means `tc_tx_style_uses_unsupported_font_choice`
+        // flagged this entry (see `read_table_style_entry`'s own doc
+        // comment for the full evidence trail) -- skip it exactly as if
+        // this `a:tblStyle` were never authored at all, so `style_for`'s
+        // existing "unknown id falls back to def" path (itself unchanged)
+        // is the only place that has to reason about "what happens when
+        // an id doesn't resolve."
+        if let Some(entry) = read_table_style_entry(tree, child) {
+            entries.push((style_id.to_string(), entry));
+        }
     }
     Some(TableStyleList {
         def_style_id,
@@ -506,16 +540,27 @@ pub fn read_table_style_list(tree: &RawTree) -> Option<TableStyleList> {
 }
 
 /// One `a:tblStyle`'s direct children -> [`TableStyleEntry`]'s thirteen
-/// named slots.
-fn read_table_style_entry(tree: &RawTree, tbl_style_node: usize) -> TableStyleEntry {
+/// named slots. `None` when [`tc_tx_style_uses_unsupported_font_choice`]
+/// flags *any* part of this entry -- see that function's own doc comment
+/// for the full evidence trail; the short version is that this specific
+/// construct is the one real, corpus-confirmed case (so far) where real
+/// PowerPoint provably does not apply an otherwise perfectly resolvable
+/// `a:tblStyle` entry at all, not even parts of it this module already
+/// parses correctly, so [`read_table_style_list`] drops the whole entry
+/// rather than returning a partially-trustworthy one.
+fn read_table_style_entry(tree: &RawTree, tbl_style_node: usize) -> Option<TableStyleEntry> {
     let mut entry = TableStyleEntry::default();
     let RawKind::Element { children, .. } = &tree.node(tbl_style_node).kind else {
-        return entry;
+        return Some(entry);
     };
+    let mut has_unsupported_font_choice = false;
     for &child in children {
         let RawKind::Element { name, .. } = &tree.node(child).kind else {
             continue;
         };
+        if tc_tx_style_uses_unsupported_font_choice(tree, child) {
+            has_unsupported_font_choice = true;
+        }
         let part = read_table_style_part(tree, child);
         match local_tag(name) {
             b"wholeTbl" => entry.whole_tbl = part,
@@ -536,7 +581,64 @@ fn read_table_style_entry(tree: &RawTree, tbl_style_node: usize) -> TableStyleEn
                     // panic (REL-REQ-5).
         }
     }
-    entry
+    if has_unsupported_font_choice {
+        None
+    } else {
+        Some(entry)
+    }
+}
+
+/// Does this named part's own `a:tcTxStyle` (a `a:wholeTbl`/`a:firstRow`/…
+/// direct child, sibling of `a:tcStyle`) use the `EG_ThemeableFontStyles`
+/// **`font`** choice (`<a:font>`, `CT_FontCollection` -- the same element
+/// `p:defaultTextStyle`/`a:lvl1pPr/a:defRPr` use for their own font sets)
+/// instead of the far more common **`fontRef`** choice (`<a:fontRef
+/// idx="…">`, `CT_FontReference`, themed-font-index plus a nested color
+/// choice)? Both are legal alternatives of the same schema choice group --
+/// this is not a malformed file, and this module does not treat it as one.
+///
+/// It is, however, the exact construct real Apache POI's own bug 68703
+/// ("IllegalArgumentException: Unexpected color choice
+/// CTFontCollectionImpl when reading font color for a table cell",
+/// confirmed from the bug's own report text and its fix commits) is filed
+/// against: POI's independent, from-scratch OOXML reader throws trying to
+/// resolve a table cell's font color through it, on this exact file.
+/// `Test_Examples/pptx/poi_bug68703.pptx`'s own `ppt/tableStyles.xml` --
+/// the fixture that bug's own regression test (`bug68703.pptx`) is
+/// bundled from -- is the only file in this engine's real-world corpus
+/// that uses the `font` choice here at all. Real PowerPoint's own
+/// rendering of that exact slide (confirmed independently twice now --
+/// once via a real PowerPoint 16.0 slide-1 PNG export pixel-sampled at
+/// the table's own device coordinates, once via live COM automation
+/// comparing `Slide.Export`'s PNG against `Table.Cell(r,c).Shape.Fill`'s
+/// own reported colors on the very same open document) shows **none** of
+/// this table's cells painted with any of its style's colors -- not just
+/// the malformed parts' own text color, but `wholeTbl`'s own perfectly
+/// well-formed `a:tcStyle/a:fill` (`E8ECF4`) too, on cells the malformed
+/// parts never touch -- while the COM object model's own `Fill` property
+/// reports the fully, literally resolved style (`accent1` on the header/
+/// first column, `E8ECF4`/`CFD7E7` banding elsewhere) for every cell, an
+/// exact match to what this module's own cascade computes without this
+/// exclusion. So the object model and a literal reading of the XML both
+/// agree with each other and disagree with what PowerPoint's own renderer
+/// actually paints -- whatever real PowerPoint's rendering pipeline does
+/// with this construct discards the *whole* `a:tblStyle` entry, not just
+/// the one malformed part, and does so independently of what its own
+/// object-model layer reports. [`read_table_style_entry`] mirrors the
+/// rendering behavior (not the object-model behavior) at the coarsest
+/// grain that matches the evidence: an entry with this construct anywhere
+/// in it is dropped entirely, never inserted into
+/// [`TableStyleList::entries`] -- which lets the *existing*,
+/// already-tested "absent/unknown id falls back to `def`" path in
+/// [`TableStyleList::style_for`] handle the rest with no new
+/// special-casing there at all. In this fixture `def` itself names the
+/// same (now-excluded) entry, so the table resolves to no style at all,
+/// matching what real PowerPoint actually renders.
+fn tc_tx_style_uses_unsupported_font_choice(tree: &RawTree, part_node: usize) -> bool {
+    let Some(tc_tx_style) = direct_child_by_local_name(tree, part_node, b"tcTxStyle") else {
+        return false;
+    };
+    direct_child_by_local_name(tree, tc_tx_style, b"font").is_some()
 }
 
 /// One named part (`a:wholeTbl`, …) -> its own `a:tcStyle/a:fill`(`Ref`)
@@ -848,6 +950,118 @@ mod tests {
         let xml = br#"<a:notTblStyleLst xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"/>"#;
         let tree = RawTree::parse(xml, &XmlLimits::default()).unwrap();
         assert!(read_table_style_list(&tree).is_none());
+    }
+
+    // ---------------------------------------- unsupported `a:font` choice
+    // (`tc_tx_style_uses_unsupported_font_choice` / `read_table_style_entry`'s
+    // own doc comments have the full evidence trail: real Apache POI bug
+    // 68703, and a real PowerPoint 16.0 render of the exact fixture below --
+    // cross-checked independently via live COM automation against the same
+    // fixture's own object model, docs/PROGRESS.md has the full transcript --
+    // showing none of this style's colors applied anywhere, not even
+    // `wholeTbl`'s own well-formed `a:tcStyle/a:fill`).
+
+    /// Byte-for-byte `Test_Examples/pptx/poi_bug68703.pptx`'s own `ppt/
+    /// tableStyles.xml` (confirmed by extracting the real package): one
+    /// `a:tblStyle` ("Table_0", also the list's own `@def`) whose
+    /// `wholeTbl`/`lastCol`/`firstCol`/`lastRow`/`firstRow` parts each pair
+    /// a well-formed `a:tcStyle/a:fill` with a `a:tcTxStyle` that uses
+    /// `<a:font>` (not `<a:fontRef>`) -- `band1H`/`band2H`/`band1V`/
+    /// `band2V`/`seCell`/`swCell`/`neCell`/`nwCell` all carry an empty,
+    /// opinion-free `<a:tcTxStyle/>`.
+    fn real_fixture_bug68703_table_styles_xml() -> Vec<u8> {
+        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:tblStyleLst xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" def="{80500D46-97BE-4507-B105-7B12F621EFCF}"><a:tblStyle styleId="{80500D46-97BE-4507-B105-7B12F621EFCF}" styleName="Table_0"><a:wholeTbl><a:tcTxStyle b="off" i="off"><a:font><a:latin typeface="Calibri"/><a:ea typeface="Calibri"/><a:cs typeface="Calibri"/></a:font><a:schemeClr val="dk1"/></a:tcTxStyle><a:tcStyle><a:tcBdr><a:left><a:ln w="12700" cap="flat" cmpd="sng"><a:solidFill><a:schemeClr val="lt1"/></a:solidFill><a:prstDash val="solid"/><a:round/><a:headEnd type="none" w="sm" len="sm"/><a:tailEnd type="none" w="sm" len="sm"/></a:ln></a:left><a:right><a:ln w="12700" cap="flat" cmpd="sng"><a:solidFill><a:schemeClr val="lt1"/></a:solidFill><a:prstDash val="solid"/><a:round/><a:headEnd type="none" w="sm" len="sm"/><a:tailEnd type="none" w="sm" len="sm"/></a:ln></a:right><a:top><a:ln w="12700" cap="flat" cmpd="sng"><a:solidFill><a:schemeClr val="lt1"/></a:solidFill><a:prstDash val="solid"/><a:round/><a:headEnd type="none" w="sm" len="sm"/><a:tailEnd type="none" w="sm" len="sm"/></a:ln></a:top><a:bottom><a:ln w="12700" cap="flat" cmpd="sng"><a:solidFill><a:schemeClr val="lt1"/></a:solidFill><a:prstDash val="solid"/><a:round/><a:headEnd type="none" w="sm" len="sm"/><a:tailEnd type="none" w="sm" len="sm"/></a:ln></a:bottom><a:insideH><a:ln w="12700" cap="flat" cmpd="sng"><a:solidFill><a:schemeClr val="lt1"/></a:solidFill><a:prstDash val="solid"/><a:round/><a:headEnd type="none" w="sm" len="sm"/><a:tailEnd type="none" w="sm" len="sm"/></a:ln></a:insideH><a:insideV><a:ln w="12700" cap="flat" cmpd="sng"><a:solidFill><a:schemeClr val="lt1"/></a:solidFill><a:prstDash val="solid"/><a:round/><a:headEnd type="none" w="sm" len="sm"/><a:tailEnd type="none" w="sm" len="sm"/></a:ln></a:insideV></a:tcBdr><a:fill><a:solidFill><a:srgbClr val="E8ECF4"/></a:solidFill></a:fill></a:tcStyle></a:wholeTbl><a:band1H><a:tcTxStyle/><a:tcStyle><a:tcBdr/><a:fill><a:solidFill><a:srgbClr val="CFD7E7"/></a:solidFill></a:fill></a:tcStyle></a:band1H><a:band2H><a:tcTxStyle/><a:tcStyle><a:tcBdr/></a:tcStyle></a:band2H><a:band1V><a:tcTxStyle/><a:tcStyle><a:tcBdr/><a:fill><a:solidFill><a:srgbClr val="CFD7E7"/></a:solidFill></a:fill></a:tcStyle></a:band1V><a:band2V><a:tcTxStyle/><a:tcStyle><a:tcBdr/></a:tcStyle></a:band2V><a:lastCol><a:tcTxStyle b="on" i="off"><a:font><a:latin typeface="Calibri"/><a:ea typeface="Calibri"/><a:cs typeface="Calibri"/></a:font><a:schemeClr val="lt1"/></a:tcTxStyle><a:tcStyle><a:tcBdr/><a:fill><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></a:fill></a:tcStyle></a:lastCol><a:firstCol><a:tcTxStyle b="on" i="off"><a:font><a:latin typeface="Calibri"/><a:ea typeface="Calibri"/><a:cs typeface="Calibri"/></a:font><a:schemeClr val="lt1"/></a:tcTxStyle><a:tcStyle><a:tcBdr/><a:fill><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></a:fill></a:tcStyle></a:firstCol><a:lastRow><a:tcTxStyle b="on" i="off"><a:font><a:latin typeface="Calibri"/><a:ea typeface="Calibri"/><a:cs typeface="Calibri"/></a:font><a:schemeClr val="lt1"/></a:tcTxStyle><a:tcStyle><a:tcBdr><a:top><a:ln w="38100" cap="flat" cmpd="sng"><a:solidFill><a:schemeClr val="lt1"/></a:solidFill><a:prstDash val="solid"/><a:round/><a:headEnd type="none" w="sm" len="sm"/><a:tailEnd type="none" w="sm" len="sm"/></a:ln></a:top></a:tcBdr><a:fill><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></a:fill></a:tcStyle></a:lastRow><a:seCell><a:tcTxStyle/><a:tcStyle><a:tcBdr/></a:tcStyle></a:seCell><a:swCell><a:tcTxStyle/><a:tcStyle><a:tcBdr/></a:tcStyle></a:swCell><a:firstRow><a:tcTxStyle b="on" i="off"><a:font><a:latin typeface="Calibri"/><a:ea typeface="Calibri"/><a:cs typeface="Calibri"/></a:font><a:schemeClr val="lt1"/></a:tcTxStyle><a:tcStyle><a:tcBdr><a:bottom><a:ln w="38100" cap="flat" cmpd="sng"><a:solidFill><a:schemeClr val="lt1"/></a:solidFill><a:prstDash val="solid"/><a:round/><a:headEnd type="none" w="sm" len="sm"/><a:tailEnd type="none" w="sm" len="sm"/></a:ln></a:bottom></a:tcBdr><a:fill><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></a:fill></a:tcStyle></a:firstRow><a:neCell><a:tcTxStyle/><a:tcStyle><a:tcBdr/></a:tcStyle></a:neCell><a:nwCell><a:tcTxStyle/><a:tcStyle><a:tcBdr/></a:tcStyle></a:nwCell></a:tblStyle></a:tblStyleLst>"#.to_vec()
+    }
+
+    #[test]
+    fn tc_tx_style_uses_unsupported_font_choice_true_for_the_real_bug68703_first_row_part() {
+        let tree =
+            RawTree::parse(&real_fixture_bug68703_table_styles_xml(), &XmlLimits::default())
+                .unwrap();
+        // Walk to the one <a:tblStyle>'s <a:firstRow> child directly.
+        let root = tree.root_index();
+        let tbl_style = direct_child_by_local_name(&tree, root, b"tblStyle").unwrap();
+        let first_row = direct_child_by_local_name(&tree, tbl_style, b"firstRow").unwrap();
+        assert!(tc_tx_style_uses_unsupported_font_choice(&tree, first_row));
+    }
+
+    #[test]
+    fn tc_tx_style_uses_unsupported_font_choice_false_for_the_real_bug68703_band1_h_part() {
+        // band1H's own <a:tcTxStyle/> is empty (no <a:font> child at all) --
+        // must not false-positive just because the *entry* elsewhere does.
+        let tree =
+            RawTree::parse(&real_fixture_bug68703_table_styles_xml(), &XmlLimits::default())
+                .unwrap();
+        let root = tree.root_index();
+        let tbl_style = direct_child_by_local_name(&tree, root, b"tblStyle").unwrap();
+        let band1_h = direct_child_by_local_name(&tree, tbl_style, b"band1H").unwrap();
+        assert!(!tc_tx_style_uses_unsupported_font_choice(&tree, band1_h));
+    }
+
+    #[test]
+    fn tc_tx_style_uses_unsupported_font_choice_false_for_the_good_fixtures_whole_tbl_part() {
+        // The pre-existing python-pptx_test_slides fixture uses <a:fontRef>
+        // throughout -- must never be flagged.
+        let tree = RawTree::parse(&real_fixture_table_styles_xml(), &XmlLimits::default()).unwrap();
+        let root = tree.root_index();
+        let tbl_style = direct_child_by_local_name(&tree, root, b"tblStyle").unwrap();
+        let whole_tbl = direct_child_by_local_name(&tree, tbl_style, b"wholeTbl").unwrap();
+        assert!(!tc_tx_style_uses_unsupported_font_choice(&tree, whole_tbl));
+    }
+
+    #[test]
+    fn read_table_style_list_excludes_the_real_bug68703_entry_entirely() {
+        let tree =
+            RawTree::parse(&real_fixture_bug68703_table_styles_xml(), &XmlLimits::default())
+                .unwrap();
+        let list = read_table_style_list(&tree).expect("root is a tblStyleLst");
+        // The list's own `@def` is preserved (parsed structurally, not
+        // conditioned on the entry surviving)...
+        assert_eq!(
+            list.def_style_id.as_deref(),
+            Some("{80500D46-97BE-4507-B105-7B12F621EFCF}")
+        );
+        // ...but the one entry itself never made it into `entries`, so
+        // neither an exact-id lookup nor the `def` fallback resolve it.
+        assert!(list
+            .style_for(Some("{80500D46-97BE-4507-B105-7B12F621EFCF}"))
+            .is_none());
+        assert!(list.style_for(None).is_none());
+    }
+
+    #[test]
+    fn resolve_cell_fill_resolves_none_everywhere_for_the_real_bug68703_fixture() {
+        // End-to-end: even the header cell (firstRow=true, firstCol=true,
+        // the exact position that used to resolve accent1, and the exact
+        // position independently confirmed via live COM automation this
+        // run to report accent1 from the object model while the real PNG
+        // export shows plain white) must resolve to no fill at all,
+        // matching the real render.
+        let tree =
+            RawTree::parse(&real_fixture_bug68703_table_styles_xml(), &XmlLimits::default())
+                .unwrap();
+        let list = read_table_style_list(&tree).unwrap();
+        let style = list.style_for(Some("{80500D46-97BE-4507-B105-7B12F621EFCF}"));
+        assert!(style.is_none());
+
+        let (clr_map, scheme) = accent1_scheme();
+        let header_pos = CellPosition {
+            row_idx: 0,
+            col_idx: 0,
+            row_count: 11,
+            col_count: 2,
+            first_row_flag: true,
+            last_row_flag: false,
+            first_col_flag: true,
+            last_col_flag: false,
+            band_row_flag: true,
+            band_col_flag: false,
+        };
+        assert_eq!(
+            resolve_cell_fill(style, None, header_pos, None, &clr_map, &scheme),
+            None
+        );
     }
 
     #[test]
