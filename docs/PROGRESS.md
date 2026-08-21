@@ -22570,3 +22570,135 @@ real-file-proven, via the CLI render above.
   changes (branched from a commit that already had the fix); this entry
   itself is committed on `fixdrive/worst06-n821567` as the run's own
   record.
+- **Worst-10 fidelity follow-up: `lo_sd_activex_picture.pptx`'s own
+  remaining ~3% residual, investigated to a real per-pixel root cause**
+  (branch `fixdrive/worst10-activexpicture`, isolated worktree off
+  `3c37e4c`): this fixture's ActiveX-controls support (this same file's
+  own entry above) had already taken it from 36.31% to 3.09% against real
+  PowerPoint. Re-measured fresh first (real PowerPoint 16.0 COM
+  automation, `AutomationSecurity = msoAutomationSecurityForceDisable` —
+  this fixture's ActiveX content can otherwise trigger a security
+  dialog): **3.0869%** (28,449 / 921,600 px at the `>20`-summed-channel-
+  diff threshold), confirming the prior number.
+
+  **Where the residual actually lives, found by heatmap + zoomed crop,
+  not guessed**: two components, roughly half each by differing-pixel
+  count.
+  1. **Every caption glyph's own edge pixels** (~13% of differing px,
+     dilated-neighborhood classification): real PowerPoint renders
+     ClearType-subpixel-fringed text (visible red/blue color fringing at
+     glyph edges in a zoomed crop); this engine's own metafile text path
+     (`crate::metafile::text`) paints plain grayscale antialiasing. Side-
+     by-side at 5x zoom, the letterforms themselves match almost exactly
+     — this is an antialiasing-*technique* mismatch (subpixel-RGB vs.
+     grayscale), not a wrong-glyph or wrong-position bug. Genuinely
+     unfixable within this engine's own rasterizer without implementing
+     ClearType-style subpixel rendering, a much larger and separately-
+     scoped undertaking with no guarantee of bit-matching a proprietary
+     technique — left as disclosed antialiasing noise, same posture as
+     every other rasterizer-noise finding in this file.
+  2. **Icon edges and a scattered black-speckle artifact** (~85% of
+     differing px): two sub-findings.
+     - **Filter-quality experiment, tried and reverted, evidence-based**:
+       hypothesized the small inline WMF DIB icons' own jagged/blocky
+       upscaled edges (`tiny_skia::PixmapPaint::default()`'s own
+       `FilterQuality::Nearest`) were the fixable culprit. Switching
+       `crate::metafile::Canvas::blit_rgba_stretch` to this crate's own
+       already-established scale-derived quality rule
+       (`crate::backend::image_filter_quality`, Bicubic magnifying) was
+       implemented, tested, and measured — and made the real-PowerPoint
+       diff *worse*, not better (3.09% -> 3.74% Bicubic / 3.43%
+       Bilinear, regression spread across nearly every one of the
+       fixture's 17 controls, confirmed twice). Root cause: this
+       canvas's own source DIB is a small LibreOffice-baked *preview*
+       bitmap; real PowerPoint isn't resampling that same source at all,
+       it renders the *live* ActiveX control from its own independently-
+       sourced bitmap — smoothing the wrong-resolution source doesn't
+       converge toward a target never derived from it. Reverted to
+       `Nearest`, the measured-better choice; the finding and both tried
+       alternatives' exact numbers are now documented directly on
+       `blit_rgba_stretch`'s own doc comment (`crates/xenon-raster/src/
+       metafile/mod.rs`) and locked in by a new regression test
+       (`blit_rgba_stretch_stays_nearest_neighbor_never_blending_
+       across_a_magnified_seam`) so a future attempt at this exact
+       "obvious" fix doesn't have to be re-discovered and re-measured
+       from scratch.
+     - **A real, fixed bug**: direct hex/record decode of this
+       fixture's own real `ppt/media/image*.wmf` files (13 of its 17
+       real ActiveX controls, confirmed by scanning every control's own
+       `META_DIBSTRETCHBLT` `RasterOperation` field) showed the classic
+       pre-alpha-channel two-blit icon-transparency technique: a 1bpp
+       `SRCAND` mask DIB (`D = S AND D`) immediately followed by a 24bpp
+       `SRCPAINT` color DIB (`D = S OR D`) to the identical destination
+       rect. This module has no real destination-dependent ROP
+       compositing (`paint_dibblt_no_stretch`'s own pre-existing doc
+       comment already disclosed "SrcCopy-only in effect" for every
+       ROP); direct decode of the real `image5.wmf` color bitmap showed
+       its own "background" texels are mostly near-white (blends in
+       fine painted opaque) but include scattered *exact* `(0,0,0)`
+       texels too — real GDI's own `OR` leaves those completely
+       invisible (identity element), this module's opaque-copy
+       approximation instead painted every one as a literal visible
+       black speck, exactly the scattered-speckle artifact a zoomed
+       real-PowerPoint-vs-Xenon crop comparison showed clearly (present
+       on all 13 affected controls, absent on the 4 that don't use this
+       technique). Two-part fix in `crates/xenon-raster/src/metafile/
+       wmf.rs`: (1) `paint_dibblt_no_stretch`/`paint_stretch_dib` both
+       now recognize `RasterOperation == SRCAND` and skip the blit
+       entirely (the mask's own bits are never meant to be visible
+       content, and the immediately-following `SRCPAINT` blit already
+       paints the real, definitive pixels over the identical rect
+       regardless of what the mask step did or didn't do first — proven
+       redundant, not merely assumed, by direct decode); (2) new
+       `punch_srcpaint_black_transparent` zeroes alpha on every
+       *exact*-black decoded texel specifically when
+       `RasterOperation == SRCPAINT`, leaving every other texel (the
+       real icon color content) an unaffected opaque paint. No off-black
+       tolerance — a real anti-aliased edge near true black is real
+       drawn content, not a masking sentinel, and real fixture evidence
+       only ever showed exact `(0,0,0)` as the sentinel value.
+
+  **Measured, real PowerPoint 16.0 COM-automation PNG export (native
+  1280x720 @ 96dpi) vs `xenon render --slide 1`, same fixture**:
+
+  | stage | whole-slide diff | differing px |
+  |---|---|---|
+  | starting point (re-measured) | 36.31% -> 3.0869% | 28,449 / 921,600 |
+  | + Bicubic/Bilinear filter experiment (reverted, not landed) | 3.43%-3.74% | worse, not landed |
+  | + SRCAND-skip + SRCPAINT-black-transparent fix | **3.0060%** | **27,703 / 921,600** |
+
+  A modest net whole-slide number (746 fewer differing px, 0.08
+  percentage points) because the speckle artifact's own individual dots
+  are small and scattered rather than one large contiguous region, but a
+  real, visually-confirmed structural fix (before/after crops of the
+  same real fixture WMF, `docs/PROGRESS.md`'s own commit — the scattered
+  black speckles around the icon are completely gone after the fix,
+  zero visible regression elsewhere) — not noise, not a rounding
+  artifact.
+
+  **What's left, disclosed plainly rather than chased further**: the
+  remaining ~3.0% is dominated by (a) ClearType-subpixel-vs-grayscale
+  text antialiasing (genuinely unfixable short of implementing subpixel
+  text rendering) and (b) the structural fact that Xenon paints a static
+  LibreOffice-baked WMF *preview* picture while real PowerPoint renders
+  the *live* ActiveX control from its own bitmap — different rendering
+  pipelines that will never bit-match regardless of resampling-filter
+  tuning on Xenon's own side (confirmed empirically, not assumed, by the
+  reverted filter-quality experiment above). Both are rasterizer/
+  pipeline noise in the same sense prior entries in this file use that
+  term, not tractable bugs.
+
+  **Tests**: `crates/xenon-raster/src/metafile/wmf.rs` — 4 new tests
+  (`dibstretchblt_with_srccopy_still_paints_its_dib_content`,
+  `dibstretchblt_with_srcand_mask_paints_nothing_instead_of_the_masks_
+  own_raw_bits`, `dibstretchblt_with_srcand_mask_does_not_cover_a_real_
+  shape_painted_after_it`,
+  `dibstretchblt_with_srcpaint_punches_only_the_exact_black_texels_
+  transparent`), synthetic hand-built WMF byte streams (real record
+  field order, `Builder`'s own existing test-helper convention).
+  `crates/xenon-raster/src/metafile/mod.rs` — 1 new test
+  (`blit_rgba_stretch_stays_nearest_neighbor_never_blending_across_a_
+  magnified_seam`) locking in the investigated-and-rejected filter-
+  quality finding. `cargo test -p xenon-raster --lib metafile::`: 36
+  passed, 0 failed (32 pre-existing + 5 new -1 temporary debug-only test
+  removed before landing = 36). `cargo build --workspace`: clean.
