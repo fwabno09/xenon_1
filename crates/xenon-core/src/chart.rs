@@ -218,6 +218,51 @@ pub enum LegendPos {
     TopRight,
 }
 
+/// `c:chartSpace/c:spPr` or `c:plotArea/c:spPr`'s own background fill —
+/// the chart's *own* background, distinct from its data geometry (series
+/// bars/wedges/lines) and distinct from the slide's own background behind
+/// the whole chart frame. Confirmed against this task's own real driving
+/// fixtures: `Test_Examples/pptx/poi_chart-picture-bg.pptx`'s
+/// `c:chartSpace/c:spPr` authors a bare `a:blipFill` (a photo stretched
+/// across the whole chart frame, `<a:stretch><a:fillRect/></a:stretch>`,
+/// no insets) with its `c:plotArea/c:spPr` left `a:noFill` — the picture
+/// shows through the axes/legend/title area too, not just the plot
+/// rectangle.
+///
+/// Only the two fill kinds every real fixture in this task's own scope
+/// authors are read — a directly-authored solid color
+/// ([`scheme_or_srgb_color_in`], the identical scheme-or-direct-RGB-only
+/// scope [`RawChartSeries::color`]'s own doc comment already discloses)
+/// or a picture fill. Gradient/pattern/group fills resolve `None` at the
+/// [`sp_pr_bg_fill`] call site, same disclosed narrowing.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChartBgFill {
+    /// `c:spPr/a:solidFill`'s own base color reference.
+    Solid(FillColorRef),
+    /// `c:spPr/a:blipFill`.
+    Picture {
+        /// `a:blip@r:embed`'s own relationship id, read verbatim — this
+        /// module stays raw-XML-only (no [`xenon_model::package::Package`]
+        /// reaches this far), so resolving it to real media-part bytes is
+        /// one layer up, in [`crate::render::
+        /// resolve_slide_chart_background_images`], the exact same
+        /// "resolve the raw rid here, chase it to bytes at the render
+        /// layer" split [`xenon_model::tree::Picture::image_rel`]/
+        /// [`crate::image::resolve_slide_images`] already establish for an
+        /// ordinary `p:pic`.
+        rid: String,
+        /// `a:stretch/a:fillRect`'s own `[l, t, r, b]` Pct1000 insets,
+        /// verbatim, `0` for any absent attribute — the identical
+        /// [`crate::theme::shape_blip_fill_stretch_rect`] convention
+        /// (that function's own doc comment has the exact sign/semantics
+        /// account). `[0, 0, 0, 0]` for a bare `<a:fillRect/>` or an
+        /// absent `a:stretch` altogether, both meaning "stretch to exactly
+        /// the fill area" — every real fixture in this task's own scope
+        /// authors exactly that.
+        stretch_rect: [i32; 4],
+    },
+}
+
 /// One chart frame's own narrowly-lifted content (see the module's own
 /// doc comment for the exact scope) — the typed model of CHT-REQ-1 /
 /// CHT-REQ-4, stage 2 of CHT-REQ-3's pipeline.
@@ -269,6 +314,17 @@ pub struct RawChart {
     /// (`false`, a title is shown). When `true`, no title paints at all,
     /// not even the auto-generated single-series-name fallback.
     pub auto_title_deleted: bool,
+    /// `c:chartSpace/c:spPr`'s own background fill — see [`ChartBgFill`]'s
+    /// own doc comment for the exact scope. `None` for `a:noFill`, an
+    /// absent `c:spPr`, or an unrecognized fill kind.
+    pub chart_space_bg: Option<ChartBgFill>,
+    /// `c:plotArea/c:spPr`'s own background fill — [`RawChart::
+    /// chart_space_bg`]'s own sibling, one level in. `None` for `a:noFill`
+    /// (every one of
+    /// this task's own five single-chart-type driving fixtures plus
+    /// `poi_chart-picture-bg.pptx` itself), an absent `c:spPr`, or an
+    /// unrecognized fill kind.
+    pub plot_area_bg: Option<ChartBgFill>,
 }
 
 /// Scan a `p:graphicFrame`'s own [`UnknownBag`] (`xenon_model::tree::
@@ -383,6 +439,12 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
     let legend = legend_of(tree, chart);
     let radar_filled = matches!(kind, ChartKind::Radar) && is_radar_filled(tree, type_node);
     let (explicit_title, auto_title_deleted) = title_of(tree, chart);
+    // `c:chartSpace/c:spPr` is a direct sibling of `c:chart` at the
+    // document root (this function's own test fixtures below, and every
+    // real chart part this crate has seen, both confirm `c:chartSpace` IS
+    // `tree.root_index()`); `c:plotArea/c:spPr` is one level into `chart`.
+    let chart_space_bg = sp_pr_bg_fill(tree, tree.root_index());
+    let plot_area_bg = sp_pr_bg_fill(tree, plot_area);
 
     Some(RawChart {
         kind,
@@ -394,7 +456,42 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
         radar_filled,
         explicit_title,
         auto_title_deleted,
+        chart_space_bg,
+        plot_area_bg,
     })
+}
+
+/// [`ChartBgFill`]'s own reader: `node`'s direct `c:spPr` child's own
+/// `a:solidFill` (-> [`ChartBgFill::Solid`], via the same
+/// [`scheme_or_srgb_color_in`] [`parse_ser_common`] already uses for a
+/// series' own color) or `a:blipFill` (-> [`ChartBgFill::Picture`], its
+/// own `a:blip@r:embed` plus `a:stretch/a:fillRect`'s insets, defaulting
+/// each side to `0` the identical way [`crate::theme::
+/// shape_blip_fill_stretch_rect`] does for an ordinary shape). `None` for
+/// `a:noFill`, an absent `c:spPr`, or any other fill kind (`a:gradFill`,
+/// `a:pattFill`, `a:grpFill`) — this reader's own disclosed narrowing,
+/// [`ChartBgFill`]'s own doc comment has the real-fixture scope it was
+/// sized to.
+fn sp_pr_bg_fill(tree: &RawTree, node: usize) -> Option<ChartBgFill> {
+    let sp_pr = direct_child_by_local(tree, node, b"spPr")?;
+    if let Some(solid_fill) = direct_child_by_local(tree, sp_pr, b"solidFill") {
+        return scheme_or_srgb_color_in(tree, solid_fill).map(ChartBgFill::Solid);
+    }
+    let blip_fill = direct_child_by_local(tree, sp_pr, b"blipFill")?;
+    let blip = direct_child_by_local(tree, blip_fill, b"blip")?;
+    let rid = element_attr_utf8(tree, blip, b"r:embed")?;
+    let stretch_rect = direct_child_by_local(tree, blip_fill, b"stretch")
+        .and_then(|stretch| direct_child_by_local(tree, stretch, b"fillRect"))
+        .map(|fill_rect| {
+            let side = |name: &[u8]| {
+                element_attr_utf8(tree, fill_rect, name)
+                    .and_then(|v| v.trim().parse::<i32>().ok())
+                    .unwrap_or(0)
+            };
+            [side(b"l"), side(b"t"), side(b"r"), side(b"b")]
+        })
+        .unwrap_or([0, 0, 0, 0]);
+    Some(ChartBgFill::Picture { rid, stretch_rect })
 }
 
 /// `c:chart/c:title/c:tx/c:rich`'s own concatenated `a:p/a:r/a:t` run
@@ -1086,5 +1183,79 @@ mod tests {
         assert_eq!(format_value_micros(4_000_000), "4");
         assert_eq!(format_value_micros(-1_500_000), "-1.5");
         assert_eq!(format_value_micros(0), "0");
+    }
+
+    // ------------------------------------------------------- chart bg fill
+
+    /// Byte-for-byte `poi_chart-picture-bg.pptx`'s own real `c:chartSpace/
+    /// c:spPr` (trimmed of the unrelated `a:ln`/`a:effectLst` siblings —
+    /// [`sp_pr_bg_fill`] only ever reaches into the fill itself) and
+    /// `c:plotArea/c:spPr` (real `a:noFill`). Confirmed real gap this
+    /// closes: before this reader, neither `c:spPr` was read at all, so
+    /// the chart kept a plain white background where real PowerPoint
+    /// shows a full-bleed photo (`docs/PROGRESS.md`'s own disclosed gap
+    /// note on this exact fixture).
+    #[test]
+    fn parse_chart_space_reads_the_real_picture_bg_fixtures_blip_fill() {
+        let xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><c:chart><c:plotArea><c:layout/><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart><c:spPr><a:noFill/><a:ln><a:noFill/></a:ln><a:effectLst/></c:spPr></c:plotArea></c:chart><c:spPr><a:blipFill><a:blip r:embed="rId3"/><a:stretch><a:fillRect/></a:stretch></a:blipFill><a:ln w="28575"><a:solidFill><a:schemeClr val="accent1"><a:lumMod val="75000"/></a:schemeClr></a:solidFill></a:ln><a:effectLst/></c:spPr></c:chartSpace>"#;
+        let tree = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
+        let chart = parse_chart_space(&tree).expect("real fixture must parse");
+        assert_eq!(
+            chart.chart_space_bg,
+            Some(ChartBgFill::Picture {
+                rid: "rId3".to_string(),
+                stretch_rect: [0, 0, 0, 0],
+            })
+        );
+        assert_eq!(chart.plot_area_bg, None);
+    }
+
+    #[test]
+    fn parse_chart_space_reads_a_solid_chart_space_background() {
+        let xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart><c:spPr><a:solidFill><a:srgbClr val="336699"/></a:solidFill></c:spPr></c:chartSpace>"#;
+        let tree = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
+        let chart = parse_chart_space(&tree).expect("parses");
+        assert_eq!(
+            chart.chart_space_bg,
+            Some(ChartBgFill::Solid(FillColorRef::Srgb(
+                parse_hex_rgb("336699").unwrap()
+            )))
+        );
+    }
+
+    #[test]
+    fn parse_chart_space_reads_a_picture_fill_with_authored_stretch_insets() {
+        let xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart><c:spPr><a:blipFill><a:blip r:embed="rId9"/><a:stretch><a:fillRect l="1000" t="-2000" r="3000" b="4000"/></a:stretch></a:blipFill></c:spPr></c:plotArea></c:chart></c:chartSpace>"#;
+        let tree = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
+        let chart = parse_chart_space(&tree).expect("parses");
+        assert_eq!(
+            chart.plot_area_bg,
+            Some(ChartBgFill::Picture {
+                rid: "rId9".to_string(),
+                stretch_rect: [1000, -2000, 3000, 4000],
+            })
+        );
+    }
+
+    #[test]
+    fn parse_chart_space_bg_is_none_for_nofill_and_for_a_gradient_fill() {
+        let no_fill = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart><c:spPr><a:noFill/></c:spPr></c:chartSpace>"#;
+        let tree = RawTree::parse(no_fill, &XmlLimits::default()).expect("parses");
+        assert_eq!(parse_chart_space(&tree).expect("parses").chart_space_bg, None);
+
+        let grad_fill = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart><c:spPr><a:gradFill><a:gsLst><a:gs pos="0"><a:srgbClr val="FFFFFF"/></a:gs></a:gsLst></a:gradFill></c:spPr></c:chartSpace>"#;
+        let tree = RawTree::parse(grad_fill, &XmlLimits::default()).expect("parses");
+        assert_eq!(parse_chart_space(&tree).expect("parses").chart_space_bg, None);
+    }
+
+    #[test]
+    fn parse_chart_space_bg_is_none_when_no_sppr_is_authored_at_all() {
+        // `bar_chart_xml()`'s own `c:chartSpace` authors no `c:spPr` at
+        // all (real `poi_bar-chart.pptx` shape) -- both fields must stay
+        // `None`, not a fabricated default.
+        let tree = RawTree::parse(&bar_chart_xml(), &XmlLimits::default()).expect("parses");
+        let chart = parse_chart_space(&tree).expect("real fixture must parse");
+        assert_eq!(chart.chart_space_bg, None);
+        assert_eq!(chart.plot_area_bg, None);
     }
 }

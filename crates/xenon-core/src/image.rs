@@ -26,6 +26,7 @@
 //! comment).
 
 use xenon_layout::color::ResolvedColor;
+use xenon_layout::math::round_emu;
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
 use xenon_model::rels::VML_DRAWING_RELATIONSHIP_TYPE;
@@ -719,6 +720,66 @@ pub fn resolve_slide_background_image(
         }
     }
     None
+}
+
+/// `a:stretch/a:fillRect` (a **destination**-rect inset, four Pct1000
+/// values `[l, t, r, b]` measured inward from the shape's own fill area)
+/// re-expressed as the equivalent **source**-rect crop, so it can ride
+/// the [`ImageCrop`] path the raster backend already implements instead
+/// of needing a second, parallel destination-side transform.
+///
+/// **Why the two are equivalent.** `a:stretch` maps the whole source
+/// image linearly onto the destination rect `D`, and the shape then clips
+/// to its own fill area `S`. What is actually visible is therefore the
+/// part of the image covering `S`. With `l`/`r` as fractions of `S`'s own
+/// width, `D.x0 = S.x0 + l*S.w` and `D.w = S.w * (1 - l - r)`, so the
+/// visible source fraction cut off on the left is
+/// `(S.x0 - D.x0) / D.w = -l / (1 - l - r)` -- exactly an `a:srcRect`
+/// left inset. Same for the other three sides. A negative `fillRect`
+/// inset (the image overflowing the shape) therefore becomes a *positive*
+/// crop, and a positive one becomes a negative crop, which
+/// [`ImageCrop`]'s own negative-inset handling (`image_decal_subquad`)
+/// already paints as a letterboxed image rather than a stretched one.
+///
+/// Worked on the motivating fixture, `Test_Examples/pptx/
+/// lo_sd_tdf134210.pptx`: `t = b = -26000` gives
+/// `-(-0.26) / (1 + 0.26 + 0.26) = 0.171`, i.e. a `17105`-Pct1000 top and
+/// bottom crop of the 156x238 source -- the head-and-shoulders framing
+/// PowerPoint paints, against the whole squashed portrait Xenon painted
+/// while this was unread.
+///
+/// `None` for the identity (`[0, 0, 0, 0]` -- a bare `<a:fillRect/>`,
+/// which means "exactly the fill area" and needs no crop at all) and for
+/// a degenerate authored rect whose own denominator `1 - l - r` or
+/// `1 - t - b` is zero or negative (a `>=100%` combined inset collapses
+/// the destination to nothing; REL-REQ-5 -- resolve nothing rather than
+/// divide by zero or fabricate a rect).
+pub(crate) fn fill_rect_as_crop(fill_rect: [i32; 4]) -> Option<ImageCrop> {
+    let [l, t, r, b] = fill_rect;
+    if l == 0 && t == 0 && r == 0 && b == 0 {
+        return None;
+    }
+    // Pct1000 throughout; `round_emu` is this workspace's single rounding
+    // site (App K B.2), used here exactly as every other Pct1000 scale in
+    // this crate uses it.
+    let span = |near: i32, far: i32| -> Option<(i32, i32)> {
+        let denom = 100_000i128 - i128::from(near) - i128::from(far);
+        if denom <= 0 {
+            return None;
+        }
+        let one = i32::try_from(round_emu(-i128::from(near) * 100_000, denom)).ok()?;
+        let two = i32::try_from(round_emu(-i128::from(far) * 100_000, denom)).ok()?;
+        Some((one, two))
+    };
+    let (l_pct1000, r_pct1000) = span(l, r)?;
+    let (t_pct1000, b_pct1000) = span(t, b)?;
+    Some(ImageCrop {
+        l_pct1000,
+        t_pct1000,
+        r_pct1000,
+        b_pct1000,
+        grayscale: false,
+    })
 }
 
 #[cfg(test)]
