@@ -91,7 +91,7 @@ fn with_engine_poisons_the_slot_on_a_caught_panic_and_short_circuits_until_close
     // ---- 1. Force a real panic through call_guarded_tagged, inside the
     // body with_engine runs -- App L C.3's "panic mid-output" scenario. ----
     let first = with_silenced_panic_hook(|| {
-        registry::with_engine(handle, |_engine| {
+        registry::with_engine(handle, "poison_test", |_engine| {
             outcome_of(call_guarded_tagged(
                 "poison_test",
                 || -> Result<(), XnError> {
@@ -112,7 +112,7 @@ fn with_engine_poisons_the_slot_on_a_caught_panic_and_short_circuits_until_close
     // and set `body_ran` would mean the slot fell into the generic E_BUSY
     // arm (or worse, IDLE) instead of being recognized as POISONED. ----
     let body_ran = Cell::new(false);
-    let second = registry::with_engine(handle, |_engine| {
+    let second = registry::with_engine(handle, "second_call", |_engine| {
         body_ran.set(true);
         BodyOutcome::Ok
     });
@@ -126,6 +126,48 @@ fn with_engine_poisons_the_slot_on_a_caught_panic_and_short_circuits_until_close
         "a POISONED slot must reject the call before body is ever invoked, not merely fail it"
     );
 
+    // ---- 2b. The API-REQ-27 record routing around POISONED, both halves
+    // of `with_engine`'s documented judgment call ("only if that cell is
+    // empty"). First half: the rejection in step 2 must NOT have clobbered
+    // the root-cause record — the slot's cell still holds the contained
+    // panic's own record (real stage, real panic message), not a generic
+    // rejection one. ----
+    let root_cause = registry::take_last_error(handle)
+        .expect("a poisoned handle must still resolve for take_last_error")
+        .expect("the contained panic must have left a record in the slot's cell");
+    assert!(
+        root_cause.contains("deliberate panic for the POISONED slot state test"),
+        "the record drained after a poisoned-slot rejection must still be the \
+         ORIGINAL panic's (root cause preserved, not clobbered by the rejection): {root_cause}"
+    );
+    assert!(
+        root_cause.contains("\"code\":99"),
+        "the panic record must carry E_INTERNAL's catalog code: {root_cause}"
+    );
+
+    // Second half: with the cell now drained, a FURTHER call on the still-
+    // poisoned handle must plant a fresh record (naming the poisoned
+    // state), so a caller that already retrieved the root cause never gets
+    // an empty buffer for a call that genuinely failed. ----
+    let third = registry::with_engine(handle, "third_call", |_engine| BodyOutcome::Ok);
+    assert_eq!(
+        third,
+        Err(XnCode::Internal.as_i32()),
+        "the slot must still be POISONED after its record was drained"
+    );
+    let rejection_record = registry::take_last_error(handle)
+        .expect("a poisoned handle must still resolve for take_last_error")
+        .expect("a poisoned-slot rejection against an EMPTY cell must plant a fresh record");
+    assert!(
+        rejection_record.contains("poisoned") && rejection_record.contains("third_call"),
+        "the fresh record must name the poisoned state and the rejected operation: \
+         {rejection_record}"
+    );
+    assert!(
+        rejection_record.contains("\"code\":99"),
+        "the rejection record must carry E_INTERNAL's catalog code: {rejection_record}"
+    );
+
     // ---- 3. close still succeeds from POISONED -- C.3's "until close". ----
     assert_eq!(
         registry::release(handle),
@@ -136,11 +178,21 @@ fn with_engine_poisons_the_slot_on_a_caught_panic_and_short_circuits_until_close
     // The slot is freed: the same handle value is retired (generation
     // bumped), so a further call against it is a plain E_INVALID_HANDLE,
     // not another E_INTERNAL -- proving close actually cleared POISONED
-    // rather than merely tolerating it.
-    let after_close = registry::with_engine(handle, |_engine| BodyOutcome::Ok);
+    // rather than merely tolerating it. Since this run, that rejection
+    // also parks an API-REQ-27 record in the thread-local channel (the
+    // spec's own handle-less list names E_INVALID_HANDLE); drained here
+    // so this test leaves nothing pending behind it.
+    let after_close = registry::with_engine(handle, "after_close", |_engine| BodyOutcome::Ok);
     assert_eq!(
         after_close,
         Err(XnCode::InvalidHandle.as_i32()),
         "the closed slot's handle must be retired, proving release() actually freed it"
+    );
+    let stale_record = registry::take_pending_error()
+        .expect("an E_INVALID_HANDLE rejection must park a thread-local record");
+    assert!(
+        stale_record.contains("\"code\":14") && stale_record.contains("after_close"),
+        "the parked record must carry E_INVALID_HANDLE's code and name the \
+         rejected operation: {stale_record}"
     );
 }

@@ -84,6 +84,24 @@ use xenon_core::error::{XnCode, XnError};
 /// before an operation runs.
 pub type XnHandle = u64;
 
+/// Appendix D's documented stage-tree name for an argument-validation
+/// failure (`appendix/appD.tex` "Per-code error-record examples": the
+/// `E_INVALID_ARG` worked example's own `"stage":"api.validate"`). Every
+/// raw precondition rejection in [`crate::abi`] — null pointer, non-UTF-8
+/// `const char*`, `xn_open`'s blob grammar — builds its API-REQ-27 record
+/// with this stage, so the stage string is App D's "stable documented
+/// prefix (machine-matchable)", not a per-symbol invention; the record's
+/// `message` is what names the symbol and argument.
+pub const STAGE_API_VALIDATE: &str = "api.validate";
+
+/// Appendix D's documented stage-tree name for a handle-dispatch failure
+/// (the `E_BUSY` and `E_INVALID_HANDLE` worked examples both carry
+/// `"stage":"api.dispatch"`). Used by [`with_engine`]'s own pre-`body`
+/// rejections and by [`crate::abi`]'s `xn_close`/`xn_cancel`/
+/// `xn_take_last_error` sites for the same reason
+/// [`STAGE_API_VALIDATE`]'s doc comment gives.
+pub const STAGE_API_DISPATCH: &str = "api.dispatch";
+
 /// Slot is unallocated and may be claimed by [`allocate`]. Generation is
 /// even in this state.
 const FREE: u8 = 0;
@@ -188,15 +206,18 @@ struct Slot {
     /// storage and drained by the same call with handle 0"). There is no
     /// slot to put a record in before a handle exists at all, so
     /// [`PENDING_ERROR`] is the separate channel for exactly that case.
-    /// Not every `xn_open` precondition failure populates
-    /// [`PENDING_ERROR`] either — only the ones already routed through a
-    /// real [`XnError`] (the `open_guarded` failure path and slot-table
-    /// exhaustion); the raw pointer/UTF-8/blob-grammar rejections in
-    /// [`crate::abi::xn_open`] return a bare catalog `i32` today and do not
-    /// yet build a record to store. `xn_take_last_error` after one of
-    /// those returns `XN_OK` with an empty (`len == 0`) buffer — a
-    /// documented gap, not a crash or a wrong answer, and consistent with
-    /// C.6.8's own "empty record (len 0) if none".
+    /// A previous revision of this comment named a real gap here — "the
+    /// raw pointer/UTF-8/blob-grammar rejections in [`crate::abi::xn_open`]
+    /// return a bare catalog `i32` today and do not yet build a record to
+    /// store" — and that gap is now closed: every raw precondition
+    /// rejection in [`crate::abi`] builds a real [`XnError`] and routes its
+    /// record through [`store_error_record`] (argument-validation failures
+    /// land in the passed handle's own cell when that handle resolves, in
+    /// [`PENDING_ERROR`] otherwise — `xn_open`'s always do, since no handle
+    /// exists yet), and [`with_engine`]'s own pre-`body` rejections store
+    /// theirs too (see its doc comment for the per-code routing). API-REQ-27's
+    /// "every failure also records a structured error" now holds across
+    /// this boundary, not just for engine-level failures.
     last_error: Mutex<Option<String>>,
     /// App L C.3's normative sketch puts `cancel_epoch: AtomicU64` directly
     /// on the `Slot`; this module instead stores a clone of the SLOT'S
@@ -232,15 +253,19 @@ struct Slot {
 
 thread_local! {
     /// App L C.1's handle-less half of the `xn_take_last_error` channel: a
-    /// failure that has no resolved [`Slot`] to record itself against
-    /// (today, only [`crate::abi::xn_open`]'s `open_guarded` failure path
-    /// and slot-table exhaustion in [`allocate`] — see [`Slot::
-    /// last_error`]'s own doc comment for what is and is not covered) is
-    /// parked here instead, keyed by the calling OS thread rather than
-    /// shared globally. `xn_take_last_error(0, ...)` drains this cell for
-    /// the calling thread; a `RefCell` (not a `Mutex`) is correct and
-    /// sufficient because a `thread_local!` cell is, by construction,
-    /// never observed from a second thread.
+    /// failure that has no resolved [`Slot`] to record itself against —
+    /// [`crate::abi::xn_open`]'s failures (nothing exists yet to store one
+    /// against: precondition rejections, the `open_guarded` failure path,
+    /// and slot-table exhaustion in [`allocate`] alike), every
+    /// `E_INVALID_HANDLE` (the handle names no live slot by definition),
+    /// and every `E_BUSY` (API-REQ-27 lists it with the handle-less
+    /// failures explicitly, so it is parked here even though the busy
+    /// handle itself is live) — is parked here instead, keyed by the
+    /// calling OS thread rather than shared globally.
+    /// `xn_take_last_error(0, ...)` drains this cell for the calling
+    /// thread; a `RefCell` (not a `Mutex`) is correct and sufficient
+    /// because a `thread_local!` cell is, by construction, never observed
+    /// from a second thread.
     static PENDING_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
@@ -258,6 +283,37 @@ pub fn set_pending_error(record: String) {
 /// that into `XN_OK` with an empty buffer, never an error of its own.
 pub fn take_pending_error() -> Option<String> {
     PENDING_ERROR.with(|cell| cell.borrow_mut().take())
+}
+
+/// Route one API-REQ-27 record (an [`XnError::record`] JSON string) to the
+/// channel `xn_take_last_error` will later drain it from: the slot
+/// `h_or_0` names when that handle resolves, the calling thread's
+/// [`PENDING_ERROR`] cell when it does not (including `h_or_0 == 0`, which
+/// [`resolve`] rejects by construction — see its doc comment).
+///
+/// This is the storage half of [`crate::abi`]'s raw precondition
+/// rejections (null pointers, non-UTF-8 `const char*` arguments,
+/// `xn_open`'s blob grammar). The routing rule follows API-REQ-27's own
+/// channel split rather than inventing one: the spec's handle-less list is
+/// exactly "(`open`, `E_INVALID_HANDLE`, `E_BUSY`)", so an `E_INVALID_ARG`
+/// validation failure on a handle-taking symbol belongs to that handle —
+/// the caller that passed a live handle and a bad argument drains the
+/// record with that same handle, like any other failure of that handle's
+/// operations. The fallback covers the corner the spec text leaves open
+/// (a bad argument AND an unresolvable handle in the same call, where the
+/// argument check fires first per App L C.3's precondition order): rather
+/// than dropping the record on the floor because its would-be slot does
+/// not exist, it is parked thread-locally, drainable with handle 0 — a
+/// judgment call, recorded here, preferring "retrievable somewhere
+/// defined" over "silently lost".
+///
+/// Overwrite semantics are App L C.1's "latest failure wins if two occur
+/// before retrieval", identical on both channels.
+pub fn store_error_record(h_or_0: XnHandle, record: String) {
+    match resolve(h_or_0) {
+        Ok(slot) => *lock_last_error(slot) = Some(record),
+        Err(_) => set_pending_error(record),
+    }
 }
 
 fn registry() -> &'static [Slot] {
@@ -427,23 +483,66 @@ pub enum BodyOutcome {
 /// ([`crate::abi::engine_bytes`]) plus [`crate::abi::xn_slide_count`]'s own
 /// direct call — and (b) decide `IDLE` vs `POISONED` on exit from the
 /// structural tag [`BodyOutcome`] carries, never from the numeric code (see
-/// [`BodyOutcome`]'s own doc comment for why that distinction matters). A
-/// registry-level rejection (`E_INVALID_HANDLE` from [`resolve`], `E_BUSY`
-/// or `E_INTERNAL` from the CAS below) returns before any slot-scoped
-/// storage is possible or before the slot's `inner` engine has been
-/// touched at all this call — both are the handle-less/no-record gap
-/// [`Slot::last_error`]'s own doc comment already names.
+/// [`BodyOutcome`]'s own doc comment for why that distinction matters).
+///
+/// **Registry-level rejections build API-REQ-27 records too** (this
+/// closes the "handle-less/no-record gap" a previous revision of this
+/// comment documented). `stage` — the same operation tag the caller hands
+/// [`crate::guard::call_guarded_tagged`], e.g. `"render_png"` — exists as
+/// a parameter for exactly these records' `message`s; the records' `stage`
+/// field itself is App D's [`STAGE_API_DISPATCH`], since none of these
+/// failures got past dispatch into the operation. Per-code routing:
+///
+/// * `E_INVALID_HANDLE` ([`resolve`] failure) and `E_BUSY` (the CAS below
+///   losing to a non-poisoned state): thread-local via
+///   [`set_pending_error`] — both are on API-REQ-27's own handle-less
+///   list ("handle-less failures (`open`, `E_INVALID_HANDLE`, `E_BUSY`)
+///   are held thread-locally and drained with handle 0"), `E_BUSY`
+///   deliberately included even though its handle is live, because the
+///   spec text puts it there explicitly.
+/// * `E_INTERNAL` (the CAS below finding [`POISONED`]): the slot's own
+///   [`Slot::last_error`] cell — the handle is live and resolvable, and
+///   E_INTERNAL is NOT on the spec's handle-less list — but **only if
+///   that cell is empty**. The cell usually still holds the original
+///   contained-panic record (stored by the [`BodyOutcome::Panicked`] arm
+///   the moment the slot was poisoned), which names the real stage and
+///   panic message; overwriting that root cause with a generic
+///   "slot is poisoned" record on every subsequent rejected call would
+///   destroy exactly the information API-REQ-27 exists to preserve. This
+///   is a deliberate, narrow exception to App L C.1's "latest failure
+///   wins" — the poisoned-rejection failure is *derived from* the record
+///   already in the cell, not independent of it — and the if-empty half
+///   guarantees a caller that already drained the panic record still gets
+///   a real record (naming the poisoned state) for every later rejection,
+///   never an empty buffer for a call that genuinely failed.
 ///
 /// The slot is restored to [`IDLE`] on every `Ok`/`Err` exit path,
 /// including `body` returning an error, and moved to [`POISONED`] on a
 /// [`BodyOutcome::Panicked`] exit; `body` is expected to have been wrapped
 /// in [`crate::guard::call_guarded`] by its caller so a panic cannot skip
 /// that transition by unwinding through here.
-pub fn with_engine<F>(handle: XnHandle, body: F) -> Result<(), i32>
+pub fn with_engine<F>(handle: XnHandle, stage: &str, body: F) -> Result<(), i32>
 where
     F: FnOnce(&mut Engine) -> BodyOutcome,
 {
-    let slot = resolve(handle)?;
+    let slot = match resolve(handle) {
+        Ok(slot) => slot,
+        Err(code) => {
+            // `resolve` fails only with E_INVALID_HANDLE (its own doc
+            // comment); the record is built here rather than inside
+            // `resolve` so it can carry the operation's name.
+            set_pending_error(
+                XnError::new(
+                    XnCode::InvalidHandle,
+                    STAGE_API_DISPATCH,
+                    format!("{stage}: stale or unknown handle"),
+                )
+                .record()
+                .to_string(),
+            );
+            return Err(code);
+        }
+    };
     match slot
         .state
         .compare_exchange(IDLE, BUSY, Ordering::SeqCst, Ordering::SeqCst)
@@ -453,9 +552,39 @@ where
         // reports E_INTERNAL (App L C.3: "every subsequent call returns
         // E_INTERNAL until close") and is not entered at all, rather than
         // falling into the generic E_BUSY arm every other non-IDLE state
-        // gets.
-        Err(POISONED) => return Err(XnCode::Internal.as_i32()),
-        Err(_) => return Err(XnCode::Busy.as_i32()),
+        // gets. Record routing for both arms: this function's own doc
+        // comment, "Registry-level rejections build API-REQ-27 records
+        // too".
+        Err(POISONED) => {
+            let mut cell = lock_last_error(slot);
+            if cell.is_none() {
+                *cell = Some(
+                    XnError::new(
+                        XnCode::Internal,
+                        STAGE_API_DISPATCH,
+                        format!(
+                            "{stage}: handle is poisoned by an earlier contained panic; \
+                             only xn_close will succeed"
+                        ),
+                    )
+                    .record()
+                    .to_string(),
+                );
+            }
+            return Err(XnCode::Internal.as_i32());
+        }
+        Err(_) => {
+            set_pending_error(
+                XnError::new(
+                    XnCode::Busy,
+                    STAGE_API_DISPATCH,
+                    format!("{stage}: handle has an operation in flight"),
+                )
+                .record()
+                .to_string(),
+            );
+            return Err(XnCode::Busy.as_i32());
+        }
     }
     let outcome = {
         let mut guard = lock_slot(slot);

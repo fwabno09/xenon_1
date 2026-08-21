@@ -311,7 +311,12 @@ pub extern "C" fn xn_version() -> *const c_char {
 #[no_mangle]
 pub unsafe extern "C" fn xn_get_library_info(out: *mut XnBuf) -> i32 {
     if out.is_null() {
-        return XnCode::InvalidArg.as_i32();
+        return reject(
+            0,
+            XnCode::InvalidArg,
+            registry::STAGE_API_VALIDATE,
+            "xn_get_library_info: out is NULL".to_string(),
+        );
     }
     // SAFETY: `out` is non-null by the check above and, by this function's
     // contract, points to writable, aligned `XnBuf` storage.
@@ -352,6 +357,43 @@ unsafe fn c_str_arg<'a>(ptr: *const c_char) -> Result<&'a str, i32> {
     cstr.to_str().map_err(|_| XnCode::InvalidArg.as_i32())
 }
 
+/// The one exit path every raw precondition rejection in this module takes:
+/// build the API-REQ-27 record the bare catalog `i32` alone cannot carry
+/// (spec07 API-REQ-27: "A status code alone is not actionable: every
+/// failure also records a structured error"), route it to the channel
+/// `xn_take_last_error` will drain it from, and hand back the `i32` the C
+/// ABI returns.
+///
+/// Until this function existed, every such rejection (null out-pointer,
+/// null blobs, non-UTF-8 `const char*`, `xn_open`'s blob grammar, plus the
+/// `xn_close`/`xn_cancel`/`xn_take_last_error` handle failures below)
+/// returned its code with no record built — `xn_take_last_error` after one
+/// of those was indistinguishable from "nothing has failed yet". That gap
+/// was documented, deliberately, in three doc comments (this module's
+/// [`xn_take_last_error`], `registry::Slot::last_error`,
+/// `registry::with_engine`), all rewritten the run this function landed.
+///
+/// **Channel routing** is [`registry::store_error_record`]'s and is
+/// documented there: `h_or_0` resolving to a live slot stores per-handle
+/// (an `E_INVALID_ARG` on a live handle is that handle's own failure to
+/// drain — API-REQ-27's handle-less list is only `open`/
+/// `E_INVALID_HANDLE`/`E_BUSY`); anything else — `xn_open`'s sites, which
+/// pass a literal `0`, and the genuinely handle-less codes, whose sites
+/// also pass `0` on purpose — lands in the calling thread's channel,
+/// drained with handle 0.
+///
+/// **Stage strings** are Appendix D's own two dispatch-layer names
+/// ([`registry::STAGE_API_VALIDATE`] / [`registry::STAGE_API_DISPATCH`] —
+/// see their doc comments), never the per-operation tags (`"render_png"`
+/// etc.) engine-level failures carry: a rejection here failed *before* the
+/// operation, and App D's worked examples for codes 1/12/14 use exactly
+/// these stages. The `message` names the symbol and argument instead.
+fn reject(h_or_0: XnHandle, code: XnCode, stage: &str, message: String) -> i32 {
+    let err = XnError::new(code, stage, message);
+    registry::store_error_record(h_or_0, err.record().to_string());
+    err.code()
+}
+
 /// The shared tail of every symbol that answers with an engine-owned
 /// [`XnBuf`]: resolve `h` against the registry, hold its slot `BUSY` for
 /// the duration of the work (App L C.3's "`IDLE` to `BUSY` transition or
@@ -384,7 +426,7 @@ where
     F: FnOnce(&mut Engine) -> Result<Vec<u8>, XnError>,
 {
     let mut produced: Option<Vec<u8>> = None;
-    registry::with_engine(h, |engine| {
+    registry::with_engine(h, stage, |engine| {
         match call_guarded_tagged(stage, || body(engine)) {
             Guarded::Ran(Ok(bytes)) => {
                 produced = Some(bytes);
@@ -430,7 +472,7 @@ where
     F: FnOnce(&mut Engine) -> Result<(Vec<u8>, String), XnError>,
 {
     let mut produced: Option<(Vec<u8>, Vec<u8>)> = None;
-    registry::with_engine(h, |engine| {
+    registry::with_engine(h, stage, |engine| {
         match call_guarded_tagged(stage, || body(engine)) {
             Guarded::Ran(Ok((primary, secondary_json))) => {
                 produced = Some((primary, secondary_json.into_bytes()));
@@ -505,24 +547,61 @@ pub unsafe extern "C" fn xn_open(
     opts_json: *const c_char,
     out: *mut XnHandle,
 ) -> i32 {
+    // Every rejection below routes through `reject` with a literal `0`:
+    // no handle exists during `xn_open`, so these are App L C.1's
+    // handle-less failures, drained with handle 0 — see `reject`'s own doc
+    // comment for the channel rule.
     if out.is_null() {
-        return XnCode::InvalidArg.as_i32();
+        return reject(
+            0,
+            XnCode::InvalidArg,
+            registry::STAGE_API_VALIDATE,
+            "xn_open: out is NULL".to_string(),
+        );
     }
     // SAFETY: `out` is non-null by the check above and, by this function's
     // contract, points to writable, aligned storage for one `XnHandle`.
     unsafe { out.write(0) };
 
-    if blobs.is_null() || n_blobs == 0 || n_blobs > MAX_ATTACHMENTS {
-        return XnCode::InvalidArg.as_i32();
+    if blobs.is_null() {
+        return reject(
+            0,
+            XnCode::InvalidArg,
+            registry::STAGE_API_VALIDATE,
+            "xn_open: blobs is NULL".to_string(),
+        );
+    }
+    if n_blobs == 0 || n_blobs > MAX_ATTACHMENTS {
+        return reject(
+            0,
+            XnCode::InvalidArg,
+            registry::STAGE_API_VALIDATE,
+            format!(
+                "xn_open: n_blobs {n_blobs} is outside the accepted range \
+                 1..={MAX_ATTACHMENTS} (API-REQ-28 attachment ceiling)"
+            ),
+        );
     }
     if opts_json.is_null() {
-        return XnCode::InvalidArg.as_i32();
+        return reject(
+            0,
+            XnCode::InvalidArg,
+            registry::STAGE_API_VALIDATE,
+            "xn_open: opts_json is NULL".to_string(),
+        );
     }
     // SAFETY: `opts_json` is non-null by the check above; the rest is this
     // function's documented contract on the caller.
     let opts = match unsafe { c_str_arg(opts_json) } {
         Ok(s) => s,
-        Err(code) => return code,
+        Err(_) => {
+            return reject(
+                0,
+                XnCode::InvalidArg,
+                registry::STAGE_API_VALIDATE,
+                "xn_open: opts_json is not valid UTF-8".to_string(),
+            )
+        }
     };
 
     let mut owned: Vec<Blob<'_>> = Vec::with_capacity(n_blobs);
@@ -532,7 +611,13 @@ pub unsafe extern "C" fn xn_open(
         // `add(index)` stays inside that allocation.
         let blob = unsafe { *blobs.add(index) };
         if blob.name.is_null() || blob.bytes.is_null() {
-            return XnCode::InvalidArg.as_i32();
+            let field = if blob.name.is_null() { "name" } else { "bytes" };
+            return reject(
+                0,
+                XnCode::InvalidArg,
+                registry::STAGE_API_VALIDATE,
+                format!("xn_open: blobs[{index}].{field} is NULL"),
+            );
         }
         // Same ordering rule as `n_blobs` above: bound each per-blob length
         // *before* forming a slice over it, rather than trusting the
@@ -541,10 +626,27 @@ pub unsafe extern "C" fn xn_open(
         // byte payload) has no such grammar ceiling, so it gets the
         // `isize::MAX` bound `from_raw_parts` itself requires.
         if blob.name_len == 0 || blob.name_len > MAX_ATTACHMENT_NAME_LEN {
-            return XnCode::InvalidArg.as_i32();
+            return reject(
+                0,
+                XnCode::InvalidArg,
+                registry::STAGE_API_VALIDATE,
+                format!(
+                    "xn_open: blobs[{index}].name_len {} is outside the accepted \
+                     range 1..={MAX_ATTACHMENT_NAME_LEN} (API-REQ-28 name grammar)",
+                    blob.name_len
+                ),
+            );
         }
         if blob.len > isize::MAX as usize {
-            return XnCode::InvalidArg.as_i32();
+            return reject(
+                0,
+                XnCode::InvalidArg,
+                registry::STAGE_API_VALIDATE,
+                format!(
+                    "xn_open: blobs[{index}].len {} exceeds isize::MAX",
+                    blob.len
+                ),
+            );
         }
         // SAFETY: `name` is non-null and, by contract, points to
         // `name_len` readable bytes for the duration of this call;
@@ -552,7 +654,12 @@ pub unsafe extern "C" fn xn_open(
         let name_bytes =
             unsafe { core::slice::from_raw_parts(blob.name.cast::<u8>(), blob.name_len) };
         let Ok(name) = core::str::from_utf8(name_bytes) else {
-            return XnCode::InvalidArg.as_i32();
+            return reject(
+                0,
+                XnCode::InvalidArg,
+                registry::STAGE_API_VALIDATE,
+                format!("xn_open: blobs[{index}].name is not valid UTF-8"),
+            );
         };
         // SAFETY: `bytes` is non-null and, by contract, points to `len`
         // readable bytes for the duration of this call; `len` is bounded
@@ -648,6 +755,30 @@ pub unsafe extern "C" fn xn_open(
 pub extern "C" fn xn_close(h: XnHandle) -> i32 {
     match registry::release(h) {
         Ok(()) => XN_OK,
+        // `registry::release` reports exactly two codes today
+        // (E_INVALID_HANDLE from `resolve`, E_BUSY once the bounded wait is
+        // exceeded — its own doc comment), and both are on API-REQ-27's
+        // handle-less list, so their records drain with handle 0; a
+        // double-close in a teardown loop parks a (harmless, latest-wins)
+        // record rather than nothing, which is API-REQ-27's own "every
+        // failure also records" rule, not an accident. The match keys on
+        // the code rather than assuming, so a future `release` failure
+        // mode this crate has not mapped passes through code-only instead
+        // of being mislabeled.
+        Err(code) if code == XnCode::InvalidHandle.as_i32() => reject(
+            0,
+            XnCode::InvalidHandle,
+            registry::STAGE_API_DISPATCH,
+            "xn_close: stale or unknown handle".to_string(),
+        ),
+        Err(code) if code == XnCode::Busy.as_i32() => reject(
+            0,
+            XnCode::Busy,
+            registry::STAGE_API_DISPATCH,
+            "xn_close: an operation was still in flight when the bounded \
+             close wait expired"
+                .to_string(),
+        ),
         Err(code) => code,
     }
 }
@@ -706,6 +837,16 @@ pub extern "C" fn xn_close(h: XnHandle) -> i32 {
 pub extern "C" fn xn_cancel(h: XnHandle) -> i32 {
     match registry::cancel(h) {
         Ok(()) => XN_OK,
+        // Same shape and reasoning as `xn_close`'s arms: `registry::cancel`
+        // fails only through `resolve` today (E_INVALID_HANDLE, a
+        // spec-listed handle-less failure — drained with handle 0);
+        // anything else passes through code-only rather than mislabeled.
+        Err(code) if code == XnCode::InvalidHandle.as_i32() => reject(
+            0,
+            XnCode::InvalidHandle,
+            registry::STAGE_API_DISPATCH,
+            "xn_cancel: stale or unknown handle".to_string(),
+        ),
         Err(code) => code,
     }
 }
@@ -756,20 +897,37 @@ pub unsafe extern "C" fn xn_model_view(
     out_json: *mut XnBuf,
 ) -> i32 {
     if out_json.is_null() {
-        return XnCode::InvalidArg.as_i32();
+        return reject(
+            h,
+            XnCode::InvalidArg,
+            registry::STAGE_API_VALIDATE,
+            "xn_model_view: out_json is NULL".to_string(),
+        );
     }
     // SAFETY: `out_json` is non-null by the check above and, by this
     // function's contract, points to writable, aligned `XnBuf` storage.
     unsafe { out_json.write(buf::empty()) };
 
     if query_json.is_null() {
-        return XnCode::InvalidArg.as_i32();
+        return reject(
+            h,
+            XnCode::InvalidArg,
+            registry::STAGE_API_VALIDATE,
+            "xn_model_view: query_json is NULL".to_string(),
+        );
     }
     // SAFETY: `query_json` is non-null by the check above; the rest is this
     // function's documented contract on the caller.
     let query = match unsafe { c_str_arg(query_json) } {
         Ok(s) => s,
-        Err(code) => return code,
+        Err(_) => {
+            return reject(
+                h,
+                XnCode::InvalidArg,
+                registry::STAGE_API_VALIDATE,
+                "xn_model_view: query_json is not valid UTF-8".to_string(),
+            )
+        }
     };
 
     let json = match engine_bytes(h, "model_view", |engine| {
@@ -837,14 +995,19 @@ pub unsafe extern "C" fn xn_model_view(
 #[no_mangle]
 pub unsafe extern "C" fn xn_slide_count(h: XnHandle, out: *mut u32) -> i32 {
     if out.is_null() {
-        return XnCode::InvalidArg.as_i32();
+        return reject(
+            h,
+            XnCode::InvalidArg,
+            registry::STAGE_API_VALIDATE,
+            "xn_slide_count: out is NULL".to_string(),
+        );
     }
     // SAFETY: `out` is non-null by the check above and, by this function's
     // contract, points to writable, aligned storage for one `u32`.
     unsafe { out.write(0) };
 
     let mut count: u32 = 0;
-    let outcome = registry::with_engine(h, |engine| {
+    let outcome = registry::with_engine(h, "slide_count", |engine| {
         match call_guarded_tagged("slide_count", || Ok(engine.slide_count())) {
             Guarded::Ran(Ok(n)) => {
                 count = n;
@@ -930,20 +1093,37 @@ pub unsafe extern "C" fn xn_render_png(
     out_png: *mut XnBuf,
 ) -> i32 {
     if out_png.is_null() {
-        return XnCode::InvalidArg.as_i32();
+        return reject(
+            h,
+            XnCode::InvalidArg,
+            registry::STAGE_API_VALIDATE,
+            "xn_render_png: out_png is NULL".to_string(),
+        );
     }
     // SAFETY: `out_png` is non-null by the check above and, by this
     // function's contract, points to writable, aligned `XnBuf` storage.
     unsafe { out_png.write(buf::empty()) };
 
     if opts_json.is_null() {
-        return XnCode::InvalidArg.as_i32();
+        return reject(
+            h,
+            XnCode::InvalidArg,
+            registry::STAGE_API_VALIDATE,
+            "xn_render_png: opts_json is NULL".to_string(),
+        );
     }
     // SAFETY: `opts_json` is non-null by the check above; the rest is this
     // function's documented contract on the caller.
     let opts = match unsafe { c_str_arg(opts_json) } {
         Ok(s) => s,
-        Err(code) => return code,
+        Err(_) => {
+            return reject(
+                h,
+                XnCode::InvalidArg,
+                registry::STAGE_API_VALIDATE,
+                "xn_render_png: opts_json is not valid UTF-8".to_string(),
+            )
+        }
     };
 
     let png = match engine_bytes(h, "render_png", |engine| engine.render_png(slide, opts)) {
@@ -1024,20 +1204,37 @@ pub unsafe extern "C" fn xn_verify(
     out_json: *mut XnBuf,
 ) -> i32 {
     if out_json.is_null() {
-        return XnCode::InvalidArg.as_i32();
+        return reject(
+            h,
+            XnCode::InvalidArg,
+            registry::STAGE_API_VALIDATE,
+            "xn_verify: out_json is NULL".to_string(),
+        );
     }
     // SAFETY: `out_json` is non-null by the check above and, by this
     // function's contract, points to writable, aligned `XnBuf` storage.
     unsafe { out_json.write(buf::empty()) };
 
     if opts_json.is_null() {
-        return XnCode::InvalidArg.as_i32();
+        return reject(
+            h,
+            XnCode::InvalidArg,
+            registry::STAGE_API_VALIDATE,
+            "xn_verify: opts_json is NULL".to_string(),
+        );
     }
     // SAFETY: `opts_json` is non-null by the check above; the rest is this
     // function's documented contract on the caller.
     let opts = match unsafe { c_str_arg(opts_json) } {
         Ok(s) => s,
-        Err(code) => return code,
+        Err(_) => {
+            return reject(
+                h,
+                XnCode::InvalidArg,
+                registry::STAGE_API_VALIDATE,
+                "xn_verify: opts_json is not valid UTF-8".to_string(),
+            )
+        }
     };
 
     let report = match engine_bytes(h, "verify", |engine| {
@@ -1088,21 +1285,33 @@ pub unsafe extern "C" fn xn_verify(
 /// design rationale and for `registry`'s private `PENDING_ERROR`
 /// thread-local's complementary half.
 ///
-/// **What is NOT yet stored, stated plainly rather than silently
-/// undercovered.** Only the failure paths that already build a real
-/// `XnError` populate either channel: [`xn_model_view`]/[`xn_render_png`]/
-/// [`xn_verify`]/[`xn_slide_count`]'s engine-level failures (per-handle,
-/// via [`registry::with_engine`]'s own storing of the record before
-/// collapsing it to a catalog code), and [`xn_open`]'s `open_guarded`
-/// failure plus slot-table exhaustion (thread-local, since no handle
-/// exists yet to store one against). Every raw precondition check in this
-/// module (null pointers, non-UTF-8 `const char*` arguments, `xn_open`'s
-/// blob grammar, an unresolvable handle) still returns a bare catalog
-/// `i32` without building or storing a record — `xn_take_last_error` after
-/// one of those is not wrong, just uninformative: `XN_OK` with an empty
-/// buffer, the same observable outcome as "nothing has failed yet".
-/// Populating those sites too is real future work, not silently implied by
-/// this doc comment.
+/// **Every failure path in this module now stores a record** — the
+/// paragraph this one replaces documented the raw precondition checks
+/// (null pointers, non-UTF-8 `const char*` arguments, `xn_open`'s blob
+/// grammar, an unresolvable handle) as a known gap that returned a bare
+/// catalog `i32` with nothing to drain afterward. Closed, this run, per
+/// API-REQ-27's "every failure also records a structured error". The full
+/// routing, by failure kind:
+///
+/// * engine-level failures: per-handle, via [`registry::with_engine`]'s
+///   own storing of the record before collapsing it to a catalog code
+///   (unchanged);
+/// * raw argument-validation failures (`E_INVALID_ARG` from a null
+///   pointer, non-UTF-8 string, or blob-grammar violation): built at the
+///   rejection site via [`reject`], stored against the call's own handle
+///   when one resolves, thread-locally otherwise — [`xn_open`]'s always
+///   go thread-local (no handle exists yet), alongside its `open_guarded`
+///   failure and slot-table exhaustion (unchanged);
+/// * `E_INVALID_HANDLE` and `E_BUSY`, wherever they arise
+///   ([`registry::with_engine`]'s dispatch rejections, [`xn_close`]'s
+///   two failure codes, [`xn_cancel`], this function's own bad-handle
+///   case): thread-local always, because API-REQ-27's handle-less list
+///   names exactly these ("held thread-locally and drained with
+///   handle 0");
+/// * a `POISONED` slot's `E_INTERNAL` rejection: per-handle, but only
+///   into an empty cell, so the original contained-panic record is never
+///   clobbered by its own aftermath — [`registry::with_engine`]'s doc
+///   comment carries that judgment call.
 ///
 /// # Safety
 ///
@@ -1124,7 +1333,16 @@ pub unsafe extern "C" fn xn_verify(
 #[no_mangle]
 pub unsafe extern "C" fn xn_take_last_error(h_or_0: XnHandle, out_json: *mut XnBuf) -> i32 {
     if out_json.is_null() {
-        return XnCode::InvalidArg.as_i32();
+        // Yes, even the retrieval symbol's own failures record (API-REQ-27
+        // has no exemption for it): routed against `h_or_0` itself, so a
+        // caller that passed a live handle and a null buffer drains this
+        // with that handle, and one that passed 0 drains it with 0.
+        return reject(
+            h_or_0,
+            XnCode::InvalidArg,
+            registry::STAGE_API_VALIDATE,
+            "xn_take_last_error: out_json is NULL".to_string(),
+        );
     }
     // SAFETY: `out_json` is non-null by the check above and, by this
     // function's contract, points to writable, aligned `XnBuf` storage.
@@ -1135,6 +1353,19 @@ pub unsafe extern "C" fn xn_take_last_error(h_or_0: XnHandle, out_json: *mut XnB
     } else {
         match registry::take_last_error(h_or_0) {
             Ok(record) => record,
+            // Same shape as `xn_cancel`'s arm: `registry::take_last_error`
+            // fails only through `resolve` (E_INVALID_HANDLE, spec-listed
+            // handle-less), so the caller's NEXT drain — with handle 0,
+            // where a failed non-zero handle leaves them — reports the
+            // forged/stale handle rather than nothing.
+            Err(code) if code == XnCode::InvalidHandle.as_i32() => {
+                return reject(
+                    0,
+                    XnCode::InvalidHandle,
+                    registry::STAGE_API_DISPATCH,
+                    "xn_take_last_error: stale or unknown handle".to_string(),
+                )
+            }
             Err(code) => return code,
         }
     };
@@ -1193,7 +1424,12 @@ pub unsafe extern "C" fn xn_take_last_error(h_or_0: XnHandle, out_json: *mut XnB
 #[no_mangle]
 pub unsafe extern "C" fn xn_compile_timeline(h: XnHandle, slide: u32, out_json: *mut XnBuf) -> i32 {
     if out_json.is_null() {
-        return XnCode::InvalidArg.as_i32();
+        return reject(
+            h,
+            XnCode::InvalidArg,
+            registry::STAGE_API_VALIDATE,
+            "xn_compile_timeline: out_json is NULL".to_string(),
+        );
     }
     // SAFETY: `out_json` is non-null by the check above and, by this
     // function's contract, points to writable, aligned `XnBuf` storage.
@@ -1234,13 +1470,16 @@ pub unsafe extern "C" fn xn_compile_timeline(h: XnHandle, slide: u32, out_json: 
 ///
 /// **`E_MUTATION_REJECTED` (catalog 8) does NOT carry its per-op detail
 /// through `*out_result_json`.** App L C.6.6: "on `E_MUTATION_REJECTED`
-/// the same shape returns *in the error record's details*" — and this
-/// module's own doc comment already names why that detail is unreachable
-/// from the C ABI today: there is no `xn_take_last_error` here to drain it
-/// through. `*out_result_json` is left zeroed on every failure path,
+/// the same shape returns *in the error record's details*" — and that is
+/// where it goes: `*out_result_json` is left zeroed on every failure path,
 /// including this one, exactly like every other `XnBuf`-returning symbol
-/// in this module; a caller learns *that* a transaction was rejected
-/// (`E_MUTATION_REJECTED`) and nothing else, until that symbol exists.
+/// in this module, and the per-op detail rides the API-REQ-27 record
+/// instead, drained afterward through [`xn_take_last_error`] with this
+/// same handle (`tests/c_abi.rs`'s
+/// `c_abi_apply_transaction_rejection_detail_is_retrievable_via_xn_take_last_error`
+/// proves the round trip against the real symbols). An earlier revision of
+/// this paragraph said the detail was unreachable "until that symbol
+/// exists" — it exists, and has since the same run that added this symbol.
 ///
 /// **Overwrite semantics** are [`xn_model_view`]'s, verbatim and for the
 /// same reasons: `*out_result_json` is zeroed before any work and filled
@@ -1269,20 +1508,37 @@ pub unsafe extern "C" fn xn_apply_transaction(
     out_result_json: *mut XnBuf,
 ) -> i32 {
     if out_result_json.is_null() {
-        return XnCode::InvalidArg.as_i32();
+        return reject(
+            h,
+            XnCode::InvalidArg,
+            registry::STAGE_API_VALIDATE,
+            "xn_apply_transaction: out_result_json is NULL".to_string(),
+        );
     }
     // SAFETY: `out_result_json` is non-null by the check above and, by this
     // function's contract, points to writable, aligned `XnBuf` storage.
     unsafe { out_result_json.write(buf::empty()) };
 
     if txn_json.is_null() {
-        return XnCode::InvalidArg.as_i32();
+        return reject(
+            h,
+            XnCode::InvalidArg,
+            registry::STAGE_API_VALIDATE,
+            "xn_apply_transaction: txn_json is NULL".to_string(),
+        );
     }
     // SAFETY: `txn_json` is non-null by the check above; the rest is this
     // function's documented contract on the caller.
     let txn = match unsafe { c_str_arg(txn_json) } {
         Ok(s) => s,
-        Err(code) => return code,
+        Err(_) => {
+            return reject(
+                h,
+                XnCode::InvalidArg,
+                registry::STAGE_API_VALIDATE,
+                "xn_apply_transaction: txn_json is not valid UTF-8".to_string(),
+            )
+        }
     };
 
     let result = match engine_bytes(h, "apply_transaction", |engine| {
@@ -1362,7 +1618,12 @@ pub unsafe extern "C" fn xn_apply_transaction(
 #[no_mangle]
 pub unsafe extern "C" fn xn_last_changeset(h: XnHandle, out_json: *mut XnBuf) -> i32 {
     if out_json.is_null() {
-        return XnCode::InvalidArg.as_i32();
+        return reject(
+            h,
+            XnCode::InvalidArg,
+            registry::STAGE_API_VALIDATE,
+            "xn_last_changeset: out_json is NULL".to_string(),
+        );
     }
     // SAFETY: `out_json` is non-null by the check above and, by this
     // function's contract, points to writable, aligned `XnBuf` storage.
@@ -1457,7 +1718,17 @@ pub unsafe extern "C" fn xn_serialize(
     out_loss_json: *mut XnBuf,
 ) -> i32 {
     if out_pptx.is_null() || out_loss_json.is_null() {
-        return XnCode::InvalidArg.as_i32();
+        let field = if out_pptx.is_null() {
+            "out_pptx"
+        } else {
+            "out_loss_json"
+        };
+        return reject(
+            h,
+            XnCode::InvalidArg,
+            registry::STAGE_API_VALIDATE,
+            format!("xn_serialize: {field} is NULL"),
+        );
     }
     // SAFETY: both are non-null by the check above and, by this function's
     // contract, point to writable, aligned, DISTINCT `XnBuf` storage.

@@ -133,7 +133,7 @@ fn hold_busy_for(
     let started = Arc::new(AtomicBool::new(false));
     let started_for_body = Arc::clone(&started);
     let worker = std::thread::spawn(move || {
-        registry::with_engine(handle, move |_engine| {
+        registry::with_engine(handle, "close_busy_wait_test", move |_engine| {
             started_for_body.store(true, Ordering::SeqCst);
             std::thread::sleep(hold);
             BodyOutcome::Ok
@@ -266,6 +266,40 @@ fn release_on_a_busy_slot_that_never_clears_in_time_times_out_with_e_busy() {
     assert!(
         !worker.is_finished(),
         "the worker must still be holding the slot BUSY when release is called"
+    );
+
+    // While the slot is deterministically BUSY (this file's whole harness
+    // exists to make that true), probe `with_engine`'s own E_BUSY
+    // rejection: API-REQ-27 lists E_BUSY among the handle-less failures
+    // ("held thread-locally and drained with handle 0"), so the rejection
+    // must park a real record in THIS thread's channel, naming the
+    // operation in its message and App D's "api.dispatch" stage. Drained
+    // immediately (take, not peek), so this probe leaves nothing pending
+    // behind it.
+    let probe = registry::with_engine(handle, "busy_record_probe", |_engine| BodyOutcome::Ok);
+    assert_eq!(
+        probe,
+        Err(XnCode::Busy.as_i32()),
+        "a second operation on a BUSY slot must be rejected with E_BUSY"
+    );
+    let busy_record = registry::take_pending_error()
+        .expect("an E_BUSY rejection must park a record in the thread-local channel");
+    assert!(
+        busy_record.contains(&format!("\"code\":{}", XnCode::Busy.as_i32())),
+        "the parked record must carry the E_BUSY catalog code: {busy_record}"
+    );
+    assert!(
+        busy_record.contains(r#""stage":"api.dispatch""#),
+        "the parked record must carry App D's dispatch-stage name: {busy_record}"
+    );
+    assert!(
+        busy_record.contains("busy_record_probe"),
+        "the parked record's message must name the rejected operation: {busy_record}"
+    );
+    assert_eq!(
+        registry::take_pending_error(),
+        None,
+        "take_pending_error drains; the probe's record must not be re-reported"
     );
 
     let start = Instant::now();
