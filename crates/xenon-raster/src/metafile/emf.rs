@@ -428,10 +428,11 @@ pub(super) fn rasterize(bytes: &[u8]) -> Option<ImagePaint> {
             }
             T_SELECTOBJECT => {
                 if let Some(idx) = read_u32(params, 0) {
-                    match objects.get(&idx) {
-                        Some(GraphicsObject::Pen(p)) => dc.pen = *p,
-                        Some(GraphicsObject::Brush(b)) => dc.brush = *b,
-                        Some(GraphicsObject::Font(f)) => dc.font = *f,
+                    let resolved = objects.get(&idx).copied().or_else(|| stock_object(idx));
+                    match resolved {
+                        Some(GraphicsObject::Pen(p)) => dc.pen = p,
+                        Some(GraphicsObject::Brush(b)) => dc.brush = b,
+                        Some(GraphicsObject::Font(f)) => dc.font = f,
                         None => {}
                     }
                 }
@@ -501,6 +502,95 @@ pub(super) fn rasterize(bytes: &[u8]) -> Option<ImagePaint> {
 }
 
 // -------------------------------------------------------------- helpers
+
+/// `ihObject`'s own "most-significant bit set" stock-object marker
+/// (MS-EMF `StockObject` enumeration's own closing paragraph: "The index
+/// of a stock object can be distinguished from the index of an explicit
+/// object by the value of the most-significant bit").
+const STOCK_OBJECT_FLAG: u32 = 0x8000_0000;
+
+/// `EMR_SELECTOBJECT`'s `ihObject` can name either an entry this file's
+/// own object-creation records built (`objects`, looked up first at this
+/// function's own call site) or one of GDI's predefined **stock**
+/// objects (MS-EMF §2.1.28 `StockObject` enumeration, confirmed against
+/// the real spec page, every value below copied from its own `typedef
+/// enum`) — distinguished by `idx`'s own high bit. Real fixture evidence
+/// this matters: `poi_bug54570.pptx`'s own `image1.emf` selects
+/// `NULL_BRUSH` (`0x80000005`) right after a real `EXTCREATEPEN`+
+/// `SELECTOBJECT` pen pair, immediately before the record that draws the
+/// chart's own outer frame — a hollow rectangle, stroked only. Before
+/// this function existed, `objects.get(&idx)` always missed a stock
+/// index (never an entry *this file* ever creates) and the caller's own
+/// `None => {}` arm silently left whatever brush was already selected in
+/// place; for this fixture that leftover was [`DcState::new`]'s own
+/// default *solid opaque white* brush, so the frame painted as one
+/// canvas-covering white rectangle that erased every bar, gridline,
+/// legend, icon, and axis label drawn before it in the same stream —
+/// `docs/PROGRESS.md`'s own entry for this fix has the full before/after
+/// pixel-diff account.
+///
+/// Only the stock objects this module's own [`Brush`]/[`Pen`]/
+/// [`FontSpec`] types can actually represent are mapped. `DC_BRUSH`/
+/// `DC_PEN` (defined circularly as "the brush/pen *currently selected*
+/// in the playback device context" — MS-EMF's own wording) and
+/// `DEFAULT_PALETTE` fall through to `None`, the same "leave the current
+/// state alone" fallback an unresolved dynamic handle already gets; no
+/// real fixture in this corpus's own record dump ever selects them, and
+/// `DC_BRUSH`/`DC_PEN` would need a separate "current DC color" register
+/// this module does not otherwise track. The nine `*_FONT` stock objects
+/// (`OEM_FIXED_FONT`..`DEFAULT_GUI_FONT`) all fold to [`FontSpec::
+/// DEFAULT`] — every one of them is an "implementation-dependent, just
+/// guaranteed available" system font in the real spec's own words, and
+/// [`text`](super::text)'s own doc comment already establishes this
+/// module vendors exactly one fallback face regardless of what any font
+/// object (stock or explicit) actually names.
+fn stock_object(idx: u32) -> Option<GraphicsObject> {
+    if idx & STOCK_OBJECT_FLAG == 0 {
+        return None;
+    }
+    const WHITE: Rgba8 = Rgba8 { r: 0xFF, g: 0xFF, b: 0xFF, a: 255 };
+    const LTGRAY: Rgba8 = Rgba8 { r: 0xC0, g: 0xC0, b: 0xC0, a: 255 };
+    const GRAY: Rgba8 = Rgba8 { r: 0x80, g: 0x80, b: 0x80, a: 255 };
+    const DKGRAY: Rgba8 = Rgba8 { r: 0x40, g: 0x40, b: 0x40, a: 255 };
+    const BLACK: Rgba8 = Rgba8 { r: 0x00, g: 0x00, b: 0x00, a: 255 };
+    match idx {
+        0x8000_0000 => Some(GraphicsObject::Brush(Brush::Solid(WHITE))), // WHITE_BRUSH
+        0x8000_0001 => Some(GraphicsObject::Brush(Brush::Solid(LTGRAY))), // LTGRAY_BRUSH
+        0x8000_0002 => Some(GraphicsObject::Brush(Brush::Solid(GRAY))), // GRAY_BRUSH
+        0x8000_0003 => Some(GraphicsObject::Brush(Brush::Solid(DKGRAY))), // DKGRAY_BRUSH
+        0x8000_0004 => Some(GraphicsObject::Brush(Brush::Solid(BLACK))), // BLACK_BRUSH
+        0x8000_0005 => Some(GraphicsObject::Brush(Brush::Null)), // NULL_BRUSH (== HOLLOW_BRUSH)
+        0x8000_0006 => Some(GraphicsObject::Pen(Pen {
+            color: WHITE,
+            width_logical: 0,
+            null: false,
+        })), // WHITE_PEN (PS_COSMETIC + PS_SOLID -- width_logical:0 is this module's own existing "1px hairline" convention, Pen's own doc comment)
+        0x8000_0007 => Some(GraphicsObject::Pen(Pen {
+            color: BLACK,
+            width_logical: 0,
+            null: false,
+        })), // BLACK_PEN
+        0x8000_0008 => Some(GraphicsObject::Pen(Pen {
+            color: BLACK,
+            width_logical: 0,
+            null: true,
+        })), // NULL_PEN (PS_NULL)
+        // OEM_FIXED_FONT, ANSI_FIXED_FONT, ANSI_VAR_FONT, SYSTEM_FONT,
+        // DEVICE_DEFAULT_FONT, SYSTEM_FIXED_FONT, DEFAULT_GUI_FONT --
+        // **not** a contiguous range: `DEFAULT_PALETTE` (0x8000000F)
+        // sits numerically between `DEVICE_DEFAULT_FONT` (0x8000000E)
+        // and `SYSTEM_FIXED_FONT` (0x80000010) in the real enum, so
+        // every font id is matched explicitly here rather than via
+        // `0x8000000A..=0x80000011` (which would silently swallow
+        // `DEFAULT_PALETTE` too — caught by this module's own
+        // `stock_object_returns_none_for_a_plain_handle_table_index_and_for_dc_brush_dc_pen`
+        // test before this explicit-match version shipped).
+        0x8000_000A | 0x8000_000B | 0x8000_000C | 0x8000_000D | 0x8000_000E | 0x8000_0010 | 0x8000_0011 => {
+            Some(GraphicsObject::Font(FontSpec::DEFAULT))
+        }
+        _ => None, // DC_BRUSH/DC_PEN/DEFAULT_PALETTE/unrecognized -- see this fn's own doc comment.
+    }
+}
 
 fn shape_points(
     ellipse: bool,
@@ -914,5 +1004,106 @@ mod tests {
         bytes.extend_from_slice(&T_RECTANGLE.to_le_bytes());
         bytes.extend_from_slice(&0x7FFF_FFFFu32.to_le_bytes());
         assert!(rasterize(&bytes).is_none());
+    }
+
+    // ---------------------------------------------------- stock objects
+    //
+    // `poi_bug54570.pptx`'s own `image1.emf` (a `PivotChart`'s worksheet
+    // screenshot) selects `NULL_BRUSH` (`StockObject` 0x80000005) for its
+    // own outer chart-frame rectangle, right after a real
+    // `EXTCREATEPEN`+`SELECTOBJECT` pen pair -- meant to paint a *hollow*
+    // (stroke-only) rectangle. Before [`stock_object`] existed,
+    // `objects.get(&idx)` always missed that index (never an entry the
+    // file's own object-creation records ever populate) and `T_SELECTOBJECT`'s
+    // own `None => {}` arm silently left whatever brush was already
+    // selected in place -- for this real fixture that leftover was
+    // [`DcState::new`]'s own default solid opaque white brush, so the
+    // frame painted as one canvas-covering white rectangle that erased
+    // every bar/gridline/text/legend/icon drawn before it in the same
+    // record stream (measured: this fixture's own rasterized non-white
+    // pixel count went from 7,835 to 93,791 once this was fixed --
+    // `docs/PROGRESS.md`'s own entry for this fix has the full account).
+
+    #[test]
+    fn stock_object_maps_null_brush_to_a_hollow_brush() {
+        assert_eq!(stock_object(0x8000_0005), Some(GraphicsObject::Brush(Brush::Null)));
+    }
+
+    #[test]
+    fn stock_object_maps_white_and_black_brushes_to_the_spec_colors() {
+        assert_eq!(
+            stock_object(0x8000_0000),
+            Some(GraphicsObject::Brush(Brush::Solid(Rgba8 {
+                r: 255,
+                g: 255,
+                b: 255,
+                a: 255
+            })))
+        );
+        assert_eq!(
+            stock_object(0x8000_0004),
+            Some(GraphicsObject::Brush(Brush::Solid(Rgba8 { r: 0, g: 0, b: 0, a: 255 })))
+        );
+    }
+
+    #[test]
+    fn stock_object_maps_black_pen_and_null_pen() {
+        assert_eq!(
+            stock_object(0x8000_0007),
+            Some(GraphicsObject::Pen(Pen {
+                color: Rgba8 { r: 0, g: 0, b: 0, a: 255 },
+                width_logical: 0,
+                null: false,
+            }))
+        );
+        let null_pen = stock_object(0x8000_0008);
+        assert!(matches!(null_pen, Some(GraphicsObject::Pen(p)) if p.null));
+    }
+
+    #[test]
+    fn stock_object_returns_none_for_a_plain_handle_table_index_and_for_dc_brush_dc_pen() {
+        // The high bit clear -- an ordinary file-created object handle,
+        // never a stock object, regardless of its low bits' own value.
+        assert_eq!(stock_object(1), None);
+        assert_eq!(stock_object(0x0000_0005), None);
+        // DC_BRUSH/DC_PEN/DEFAULT_PALETTE: real stock indices this
+        // module deliberately does not model -- see stock_object's own
+        // doc comment.
+        assert_eq!(stock_object(0x8000_0012), None); // DC_BRUSH
+        assert_eq!(stock_object(0x8000_0013), None); // DC_PEN
+        assert_eq!(stock_object(0x8000_000F), None); // DEFAULT_PALETTE
+    }
+
+    #[test]
+    fn rasterize_selecting_the_null_brush_stock_object_leaves_a_later_rectangle_unfilled_but_still_stroked() {
+        let mut bytes = build_header((0, 0, 100, 100));
+        // Select a real, solid, opaque brush first -- the exact leftover
+        // state this fixture's own real bug left behind (a prior solid
+        // fill still active in `dc.brush` when the stock-object select
+        // was silently ignored).
+        push_create_brush(&mut bytes, 1, 40, 50, 60);
+        push_select(&mut bytes, 1);
+        // Now select the NULL_BRUSH stock object -- MUST override the
+        // solid brush above, not leave it in place.
+        push_select(&mut bytes, 0x8000_0005);
+        push_rectangle(&mut bytes, 10, 10, 90, 90);
+        push_eof(&mut bytes);
+        let image = rasterize(&bytes).expect("a stroked-only rectangle still paints real pixels");
+        let center = ((image.height / 2 * image.width + image.width / 2) * 4) as usize;
+        assert_eq!(
+            image.premultiplied_rgba[center..center + 4],
+            [0, 0, 0, 0],
+            "NULL_BRUSH must leave the rectangle's own interior unfilled/transparent, not solid-filled with the brush selected before it"
+        );
+        // The default pen (opaque black, MS-EMF playback DC's own
+        // documented default) still strokes the outline -- a real pixel
+        // right at the rectangle's own top edge (10 of 100 logical units
+        // down, scaled to this canvas' own real height) must be opaque.
+        let edge_y = image.height * 10 / 100;
+        let edge = ((edge_y * image.width + image.width / 2) * 4) as usize;
+        assert_eq!(
+            image.premultiplied_rgba[edge + 3], 255,
+            "the rectangle's own stroked edge must still paint, even with a null brush"
+        );
     }
 }
