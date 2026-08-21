@@ -31,7 +31,7 @@ use super::{
     canvas_dims_for_aspect, Brush, Canvas, FontSpec, GraphicsObject, Pen, MAX_RECORDS,
 };
 use crate::backend::{ImagePaint, Rgba8};
-use crate::metafile::dib::decode_dib;
+use crate::metafile::dib::{self, decode_dib};
 
 // ---------------------------------------------------------------- header
 
@@ -147,6 +147,53 @@ const FUNC_DIBBITBLT: u16 = 0x0940;
 const FUNC_EXTTEXTOUT: u16 = 0x0A32;
 const FUNC_DIBSTRETCHBLT: u16 = 0x0B41;
 const FUNC_STRETCHDIB: u16 = 0x0F43;
+
+/// `SRCAND` (`D = S AND D`, `[MS-WMF] 2.1.1.31`'s own ternary raster-
+/// operation table) — the monochrome-mask half of the classic pre-alpha-
+/// channel "AND-mask, then `SRCPAINT`-color" two-blit icon-transparency
+/// technique real-world icon-bearing WMFs use (`paint_stretch_dib`'s own
+/// doc comment has the full real-fixture account, `lo_sd_activex_
+/// picture.pptx`'s own 13-of-17 real ActiveX controls). Recognized
+/// specifically so its DIB blit can be skipped rather than painted as if
+/// it were ordinary visible content.
+const ROP_SRCAND: u32 = 0x0088_00C6;
+
+/// `SRCPAINT` (`D = S OR D`) — the color-icon half of the same two-blit
+/// technique [`ROP_SRCAND`]'s own doc comment describes. Real bitwise-OR
+/// compositing leaves the destination completely untouched wherever the
+/// source is pure black (`OR`-ing any value with all-zero bits is a
+/// no-op) — real icon authors rely on exactly that to make a color
+/// bitmap's own "outside the icon" background invisible over whatever
+/// was already painted there, confirmed by direct decode of this
+/// fixture's own real `image5.wmf` color bitmap (`ppt/media/image5.wmf`,
+/// its own `SRCPAINT` DIB's corner texels: mostly near-white where the
+/// real background shows through, but scattered *exact* `(0,0,0)`
+/// texels too — real GDI would render every one of those invisible, this
+/// module's plain-opaque-copy approximation instead painted every one of
+/// them as a literal visible black speck, the scattered-speckle artifact
+/// `paint_stretch_dib`'s own doc comment has the full real-PowerPoint-
+/// pixel-diff account of). [`punch_srcpaint_black_transparent`] is the
+/// targeted fix: only for this one recognized ROP, an exactly-black
+/// decoded texel gets alpha zeroed (transparent, real destination shows
+/// through) instead of painted opaque -- every other texel (the actual
+/// icon color content) is unaffected, still a plain opaque paint.
+const ROP_SRCPAINT: u32 = 0x00EE_0086;
+
+/// Real fixture evidence only ever showed *exactly* `(0, 0, 0)` texels in
+/// a `SRCPAINT` bitmap's own "meant to be invisible" background — no
+/// off-black/near-black tolerance is applied here (a real anti-aliased
+/// edge between the icon's own color and true black is real drawn
+/// content, not a masking sentinel, and must stay opaque). Mutates
+/// `straight_rgba` in place, zeroing alpha on every exact-black texel;
+/// everything else (RGB *and* every non-black texel's own alpha) is left
+/// untouched.
+fn punch_srcpaint_black_transparent(dib: &mut dib::DecodedDib) {
+    for px in dib.straight_rgba.chunks_exact_mut(4) {
+        if px[0] == 0 && px[1] == 0 && px[2] == 0 {
+            px[3] = 0;
+        }
+    }
+}
 
 const ETO_OPAQUE: u16 = 0x0002;
 const ETO_CLIPPED: u16 = 0x0004;
@@ -595,13 +642,21 @@ fn paint_exttextout(
 /// (variable) — confirmed against this project's own real
 /// `lo_sd_control_background_color.pptx` `ppt/media/image1.wmf` bytes
 /// (this function's own doc, `metafile::dib`'s module doc comment has
-/// the full byte-for-byte account). `SrcCopy`-only in effect: the
-/// `RasterOperation` field is read only to skip past it, never actually
-/// applied — every raster-op other than a plain opaque copy is out of
-/// this module's disclosed scope (REL-REQ-5: still paints the plain
-/// copy, never silently drops the whole record over an unrecognized
-/// ROP).
+/// the full byte-for-byte account). `SrcCopy`-only in effect for every
+/// raster-op *except* `SRCAND` (skipped entirely) and `SRCPAINT` (its own
+/// exact-black texels punched transparent) — see [`paint_stretch_dib`]'s
+/// own doc comment, and [`ROP_SRCAND`]'s/[`ROP_SRCPAINT`]'s own doc
+/// comments, for the full real-fixture account of why. Every other
+/// raster-op is out of this module's disclosed scope (REL-REQ-5: still
+/// paints the plain copy, never silently drops the whole record over an
+/// unrecognized ROP).
 fn paint_dibblt_no_stretch(canvas: &mut Canvas, params: &[u8], dc: &DcState, cw: f32, ch: f32) -> bool {
+    let Some(rop) = read_u32(params, 0) else {
+        return false;
+    };
+    if rop == ROP_SRCAND {
+        return false; // Monochrome AND-mask, not visible content -- see paint_stretch_dib's own doc comment.
+    }
     let Some(height) = read_i16_at(params, 8) else {
         return false;
     };
@@ -617,9 +672,12 @@ fn paint_dibblt_no_stretch(canvas: &mut Canvas, params: &[u8], dc: &DcState, cw:
     let Some(dib_bytes) = params.get(16..) else {
         return false;
     };
-    let Some(dib) = decode_dib(dib_bytes) else {
+    let Some(mut dib) = decode_dib(dib_bytes) else {
         return false;
     };
+    if rop == ROP_SRCPAINT {
+        punch_srcpaint_black_transparent(&mut dib);
+    }
     let p0 = dc.map_point(cw, ch, i32::from(x_dest), i32::from(y_dest));
     let p1 = dc.map_point(
         cw,
@@ -645,7 +703,38 @@ fn paint_dibblt_no_stretch(canvas: &mut Canvas, params: &[u8], dc: &DcState, cw:
 /// stretch-capable sibling of [`paint_dibblt_no_stretch`]'s own fixed-
 /// size form — `META_STRETCHDIB` additionally has a leading
 /// `usage`/`BitBltRasterOperation` pair ahead of this, folded in below).
+///
+/// **`RasterOperation == SRCAND` is skipped, painting nothing** (real
+/// fixture evidence, `lo_sd_activex_picture.pptx`'s own real-PowerPoint
+/// pixel-diff investigation, `docs/PROGRESS.md`): 13 of that fixture's
+/// own 17 real ActiveX controls author the classic pre-alpha-channel
+/// icon-with-transparency technique — a monochrome (`biBitCount == 1`)
+/// mask DIB blitted with `SRCAND` (`D = S AND D`, meant to punch a
+/// destination-shaped hole), immediately followed by the real 24bpp
+/// color icon blitted with `SRCPAINT` (`D = S OR D`) to the identical
+/// destination rect. This module has no real destination-dependent ROP
+/// compositing (every *other* raster-op is approximated as a plain
+/// opaque `SrcCopy`, `paint_dibblt_no_stretch`'s own doc comment) — under
+/// that same approximation, `SRCAND`'s own mask bits (a silhouette
+/// outline plus, confirmed by direct hex inspection, a dithered edge
+/// approximating the icon's soft drop-shadow in 1-bit) get painted
+/// directly as opaque black/white pixels, a scattered black-speckle
+/// artifact plainly visible in a zoomed real-PowerPoint-vs-Xenon crop
+/// comparison and completely absent from real PowerPoint. Skipping the
+/// mask (leaving the destination untouched) is the strictly-better
+/// approximation in this module's single-pass-paint model: the
+/// following `SRCPAINT` blit, painted the same opaque-copy way, already
+/// deposits the definitive, correctly-anti-aliased final icon pixels
+/// over the identical rect regardless of what the mask step did first —
+/// confirmed by the real fixture's own before/after whole-slide diff
+/// against real PowerPoint (see the commit this landed in).
 fn paint_stretch_dib(canvas: &mut Canvas, func: u16, params: &[u8], dc: &DcState, cw: f32, ch: f32) -> bool {
+    let Some(rop) = read_u32(params, 0) else {
+        return false;
+    };
+    if rop == ROP_SRCAND {
+        return false; // Monochrome AND-mask, not visible content -- see this function's own doc comment.
+    }
     // META_STRETCHDIB inserts ColorUsage(2)+unused(2) between
     // RasterOperation and SrcHeight; META_DIBSTRETCHBLT does not.
     let base = if func == FUNC_STRETCHDIB { 8usize } else { 4usize };
@@ -672,10 +761,13 @@ fn paint_stretch_dib(canvas: &mut Canvas, func: u16, params: &[u8], dc: &DcState
     let Some(dib_bytes) = params.get(base + 16..) else {
         return false;
     };
-    let Some(dib) = decode_dib(dib_bytes) else {
+    let Some(mut dib) = decode_dib(dib_bytes) else {
         return false;
     };
     let _ = (src_h, src_w); // Declared source extent, cross-checked implicitly by decode_dib's own width/height.
+    if rop == ROP_SRCPAINT {
+        punch_srcpaint_black_transparent(&mut dib);
+    }
     let p0 = dc.map_point(cw, ch, i32::from(x_dest), i32::from(y_dest));
     let p1 = dc.map_point(
         cw,
@@ -888,11 +980,84 @@ mod tests {
         fn select_object(&mut self, idx: u16) -> &mut Self {
             self.record(FUNC_SELECTOBJECT, &idx.to_le_bytes())
         }
+        /// A `META_DIBSTRETCHBLT` painting a single solid-color 24bpp
+        /// `dest_side`x`dest_side` square DIB (bottom-up, one row,
+        /// `biHeight` positive -- the common on-disk shape) under the
+        /// given raster operation, real fixture field order
+        /// (`paint_stretch_dib`'s own doc comment): `RasterOperation(4),
+        /// SrcHeight(2), SrcWidth(2), YSrc(2), XSrc(2), DestHeight(2),
+        /// DestWidth(2), YDest(2), XDest(2), DIB`.
+        fn dibstretchblt_solid_square(&mut self, rop: u32, dest_side: i16, rgb: [u8; 3]) -> &mut Self {
+            let mut p = Vec::new();
+            p.extend_from_slice(&le32(rop));
+            p.extend_from_slice(&le16(1)); // SrcHeight
+            p.extend_from_slice(&le16(1)); // SrcWidth
+            p.extend_from_slice(&le16(0)); // YSrc
+            p.extend_from_slice(&le16(0)); // XSrc
+            p.extend_from_slice(&le16(dest_side)); // DestHeight
+            p.extend_from_slice(&le16(dest_side)); // DestWidth
+            p.extend_from_slice(&le16(0)); // YDest
+            p.extend_from_slice(&le16(0)); // XDest
+            // BITMAPINFOHEADER, 1x1, 24bpp, BI_RGB.
+            p.extend_from_slice(&40u32.to_le_bytes());
+            p.extend_from_slice(&1i32.to_le_bytes()); // biWidth
+            p.extend_from_slice(&1i32.to_le_bytes()); // biHeight (positive: bottom-up, irrelevant at 1 row)
+            p.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+            p.extend_from_slice(&24u16.to_le_bytes()); // biBitCount
+            p.extend_from_slice(&0u32.to_le_bytes()); // biCompression = BI_RGB
+            p.extend_from_slice(&[0u8; 20]); // biSizeImage..biClrImportant
+            // One BGR pixel, padded to the 4-byte row boundary.
+            p.extend_from_slice(&[rgb[2], rgb[1], rgb[0], 0]);
+            self.record(FUNC_DIBSTRETCHBLT, &p)
+        }
+        /// A `META_DIBSTRETCHBLT` painting a 2x1 24bpp DIB (left texel
+        /// `left_rgb`, right texel `right_rgb`) stretched to
+        /// `dest_w`x`dest_h` — same field order as [`Self::
+        /// dibstretchblt_solid_square`], used where a test needs more
+        /// than one distinct source texel (e.g. pinning that only the
+        /// *black* texel of a mixed-content `SRCPAINT` bitmap gets
+        /// punched transparent, never the other).
+        fn dibstretchblt_2x1(
+            &mut self,
+            rop: u32,
+            dest_w: i16,
+            dest_h: i16,
+            left_rgb: [u8; 3],
+            right_rgb: [u8; 3],
+        ) -> &mut Self {
+            let mut p = Vec::new();
+            p.extend_from_slice(&le32(rop));
+            p.extend_from_slice(&le16(1)); // SrcHeight
+            p.extend_from_slice(&le16(2)); // SrcWidth
+            p.extend_from_slice(&le16(0)); // YSrc
+            p.extend_from_slice(&le16(0)); // XSrc
+            p.extend_from_slice(&le16(dest_h)); // DestHeight
+            p.extend_from_slice(&le16(dest_w)); // DestWidth
+            p.extend_from_slice(&le16(0)); // YDest
+            p.extend_from_slice(&le16(0)); // XDest
+            // BITMAPINFOHEADER, 2x1, 24bpp, BI_RGB.
+            p.extend_from_slice(&40u32.to_le_bytes());
+            p.extend_from_slice(&2i32.to_le_bytes()); // biWidth
+            p.extend_from_slice(&1i32.to_le_bytes()); // biHeight
+            p.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+            p.extend_from_slice(&24u16.to_le_bytes()); // biBitCount
+            p.extend_from_slice(&0u32.to_le_bytes()); // biCompression = BI_RGB
+            p.extend_from_slice(&[0u8; 20]); // biSizeImage..biClrImportant
+            // Two BGR pixels (left, right); 2*3=6 bytes rounds up to an
+            // 8-byte row stride, +2 pad bytes.
+            p.extend_from_slice(&[left_rgb[2], left_rgb[1], left_rgb[0], right_rgb[2], right_rgb[1], right_rgb[0], 0, 0]);
+            self.record(FUNC_DIBSTRETCHBLT, &p)
+        }
         fn eof(&mut self) -> Vec<u8> {
             self.record(FUNC_EOF, &[]);
             std::mem::take(&mut self.out)
         }
     }
+
+    /// Plain opaque copy -- the ROP the vast majority of this module's
+    /// DIB blits actually are, and the one every other test implicitly
+    /// exercises via real fixtures.
+    const ROP_SRCCOPY: u32 = 0x00CC_0020;
 
     #[test]
     fn rasterize_returns_none_for_a_truncated_buffer() {
@@ -926,6 +1091,129 @@ mod tests {
         assert_eq!(image.premultiplied_rgba[center], 10);
         assert_eq!(image.premultiplied_rgba[center + 1], 20);
         assert_eq!(image.premultiplied_rgba[center + 2], 30);
+    }
+
+    #[test]
+    fn dibstretchblt_with_srccopy_still_paints_its_dib_content() {
+        let mut b = Builder::new();
+        b.set_window_org(0, 0);
+        b.set_window_ext(10, 10);
+        b.dibstretchblt_solid_square(ROP_SRCCOPY, 10, [200, 30, 40]);
+        let bytes = b.eof();
+        let image = rasterize(&bytes).expect("a plain SRCCOPY DIB blit must paint something");
+        let center = ((image.height / 2 * image.width + image.width / 2) * 4) as usize;
+        assert_eq!(
+            image.premultiplied_rgba[center..center + 4],
+            [200, 30, 40, 255],
+            "SRCCOPY must still paint the DIB's own real color, unaffected by the SRCAND fix"
+        );
+    }
+
+    /// Real-fixture-motivated regression, found *after* the `SRCAND`
+    /// fix above turned out not to be the actual dominant visible cause
+    /// of `lo_sd_activex_picture.pptx`'s own scattered-black-speckle
+    /// artifact (`ROP_SRCPAINT`'s own doc comment has the full account):
+    /// the mask blit is always fully overwritten by the very next
+    /// `SRCPAINT` color blit at the identical destination rect regardless
+    /// of whether the mask itself painted anything, so skipping it alone
+    /// changed nothing measurable. The real cause is in the *color*
+    /// bitmap itself -- direct decode of this fixture's own real
+    /// `image5.wmf` `SRCPAINT` DIB showed scattered *exact* `(0,0,0)`
+    /// texels mixed into an otherwise near-white background region (real
+    /// GDI `D = S OR D` renders every one of those invisible; this
+    /// module's plain-opaque-copy approximation instead painted every
+    /// one as a literal visible black speck). A left(black)/right(color)
+    /// 2x1 `SRCPAINT` DIB stretched over an opaque red backdrop must
+    /// therefore show the backdrop's own red showing through on the left
+    /// (transparent, mask-punched) half and the DIB's own real color
+    /// painted opaque on the right half.
+    #[test]
+    fn dibstretchblt_with_srcpaint_punches_only_the_exact_black_texels_transparent() {
+        let mut b = Builder::new();
+        b.set_window_org(0, 0);
+        b.set_window_ext(10, 10);
+        // Opaque red backdrop first, filling the whole canvas.
+        b.dibstretchblt_solid_square(ROP_SRCCOPY, 10, [255, 0, 0]);
+        // Then an SRCPAINT DIB: left texel exact black (must become
+        // transparent, letting the red backdrop show through), right
+        // texel a real color (must still paint opaque).
+        b.dibstretchblt_2x1(ROP_SRCPAINT, 10, 10, [0, 0, 0], [10, 200, 30]);
+        let bytes = b.eof();
+        let image = rasterize(&bytes).expect("the backdrop alone already paints something");
+        let row = image.height / 2;
+        let left_idx = ((row * image.width + image.width / 4) * 4) as usize;
+        let right_idx = ((row * image.width + image.width * 3 / 4) * 4) as usize;
+        assert_eq!(
+            image.premultiplied_rgba[left_idx..left_idx + 4],
+            [255, 0, 0, 255],
+            "an exact-black SRCPAINT texel must be transparent, leaving the red backdrop showing \
+             through underneath -- not painted as an opaque black speck"
+        );
+        assert_eq!(
+            image.premultiplied_rgba[right_idx..right_idx + 4],
+            [10, 200, 30, 255],
+            "a non-black SRCPAINT texel is real icon content and must still paint opaque"
+        );
+    }
+
+    /// Real-fixture-motivated regression (`lo_sd_activex_picture.pptx`'s
+    /// own real-PowerPoint pixel-diff investigation, `docs/PROGRESS.md`):
+    /// a `META_DIBSTRETCHBLT` whose `RasterOperation` is `SRCAND` is the
+    /// monochrome AND-mask half of a two-blit icon-with-transparency
+    /// technique, never meant to deposit its own bits as visible content
+    /// -- 13 of this fixture's own 17 real ActiveX controls author
+    /// exactly this pattern (`SRCAND` 1bpp mask immediately followed by
+    /// an `SRCPAINT` 24bpp color image, both to the identical destination
+    /// rect). Before this fix, this module approximated *every*
+    /// unrecognized `RasterOperation` as a plain opaque copy (`paint_
+    /// stretch_dib`'s own prior doc comment: "`SrcCopy`-only in effect"),
+    /// which for `SRCAND` means painting the mask's own raw black/white
+    /// silhouette-and-dithered-edge bits directly onto the canvas as real
+    /// visible pixels -- a scattered black-speckle artifact confirmed by
+    /// a zoomed real-PowerPoint-vs-Xenon crop comparison, present on
+    /// exactly those 13 controls and absent on the 4 that don't use this
+    /// masking technique. A skipped mask (destination left untouched) is
+    /// the correct approximation in this module's own single-pass-paint
+    /// model: the immediately-following `SRCPAINT` color blit (also
+    /// approximated as an opaque copy, unaffected by this fix) already
+    /// paints the definitive, correctly-anti-aliased final pixels over
+    /// the same rect regardless of whatever the mask step did or didn't
+    /// do first.
+    #[test]
+    fn dibstretchblt_with_srcand_mask_paints_nothing_instead_of_the_masks_own_raw_bits() {
+        let mut b = Builder::new();
+        b.set_window_org(0, 0);
+        b.set_window_ext(10, 10);
+        // A pure-black 1x1-stretched-to-10x10 "mask" -- under the old
+        // SrcCopy-everywhere behavior this would opaquely paint the whole
+        // canvas black; it must now paint nothing at all.
+        b.dibstretchblt_solid_square(ROP_SRCAND, 10, [0, 0, 0]);
+        let bytes = b.eof();
+        assert!(
+            rasterize(&bytes).is_none(),
+            "an SRCAND mask blit must not be treated as visible content -- nothing else in this \
+             metafile painted anything, so the whole canvas must come back None, not opaque black"
+        );
+    }
+
+    #[test]
+    fn dibstretchblt_with_srcand_mask_does_not_cover_a_real_shape_painted_after_it() {
+        let mut b = Builder::new();
+        b.set_window_org(0, 0);
+        b.set_window_ext(10, 10);
+        // Mask first (must be skipped)...
+        b.dibstretchblt_solid_square(ROP_SRCAND, 10, [0, 0, 0]);
+        // ...then the real SRCPAINT-approximated-as-opaque-copy color
+        // content, same real-fixture record order.
+        b.dibstretchblt_solid_square(ROP_SRCPAINT, 10, [200, 30, 40]);
+        let bytes = b.eof();
+        let image = rasterize(&bytes).expect("the second, color blit must still paint");
+        let center = ((image.height / 2 * image.width + image.width / 2) * 4) as usize;
+        assert_eq!(
+            image.premultiplied_rgba[center..center + 4],
+            [200, 30, 40, 255],
+            "the mask must not leave any black residue the color blit painted over"
+        );
     }
 
     #[test]

@@ -335,6 +335,35 @@ impl Canvas {
     /// (or a source pixel buffer whose length disagrees with its own
     /// declared `src_w`/`src_h`, defensively re-checked here rather than
     /// trusted from the caller) is a silent no-op, never a panic.
+    ///
+    /// **Deliberately `tiny_skia::PixmapPaint::default()`, i.e.
+    /// `FilterQuality::Nearest`, checked against real PowerPoint rather
+    /// than assumed** (`lo_sd_activex_picture.pptx` real-PowerPoint
+    /// pixel-diff investigation, `docs/PROGRESS.md`): its own ActiveX
+    /// fallback-picture icons are small inline DIBs stretched several
+    /// times their own source size, and at `Nearest` this canvas
+    /// reproduces visibly blocky/jagged source texels where real
+    /// PowerPoint's own render (the *live* control, not this WMF preview)
+    /// shows smooth antialiased edges — true on inspection. Switching to
+    /// [`crate::backend::image_filter_quality`]'s own scale-derived rule
+    /// (Bicubic magnifying, the same rule already correct for ordinary
+    /// `p:pic` images) was tried and *measured worse*, not better: whole-
+    /// slide diff against real PowerPoint went **3.09% -> 3.74%**
+    /// (Bicubic) / **3.09% -> 3.43%** (Bilinear, also tried), the
+    /// regression spread across nearly every one of the fixture's 17
+    /// control icons, not concentrated in one outlier. The reason: this
+    /// canvas's own source DIB is a small LibreOffice-baked *preview*
+    /// bitmap, while real PowerPoint is not resampling that same source
+    /// at all — it renders the live ActiveX control from its own,
+    /// independently-sourced OLE `Picture` bitmap. Smoothing this
+    /// module's own (wrong-resolution) source pixels doesn't converge
+    /// toward a target that was never derived from them; it just moves
+    /// the per-pixel error around, and empirically makes more of it cross
+    /// the `>20`-per-pixel-sum diff threshold than `Nearest`'s blockiness
+    /// does. Left at `Nearest`, the *measured*-better choice, even though
+    /// it looks rougher up close — see this module's own top doc comment,
+    /// REL-REQ-5 "degrade, never fabricate": guessing a "nicer-looking"
+    /// filter here would be exactly that.
     pub fn blit_rgba_stretch(
         &mut self,
         dst_x: f32,
@@ -560,5 +589,39 @@ mod tests {
         let paint = canvas.into_image_paint();
         let idx = (2 * 4 + 2) * 4;
         assert_eq!(paint.premultiplied_rgba[idx..idx + 4], [0, 255, 0, 255]);
+    }
+
+    /// Locks in a deliberate, investigated-and-rejected finding (this
+    /// function's own doc comment has the full account): a large
+    /// magnifying stretch stays plain nearest-neighbor -- every
+    /// destination pixel is an exact copy of one source texel, never a
+    /// blend across a color seam -- because switching to a smoothing
+    /// filter here was tried against the real fixture this behavior
+    /// exists for (`lo_sd_activex_picture.pptx`) and *increased* the
+    /// measured real-PowerPoint pixel diff (3.09% -> 3.43%/3.74%
+    /// depending on filter), not decreased it. A 2x1 half-red/half-blue
+    /// source stretched 10x wide must therefore land only ever pure red
+    /// or pure blue at every destination pixel -- if this ever starts
+    /// failing because someone re-adds a smoothing filter, that change
+    /// needs its own fresh real-PowerPoint remeasurement, not just this
+    /// test updated to match.
+    #[test]
+    fn blit_rgba_stretch_stays_nearest_neighbor_never_blending_across_a_magnified_seam() {
+        let mut canvas = Canvas::new(20, 4).unwrap();
+        let mut src = Vec::with_capacity(2 * 4);
+        src.extend_from_slice(&[255, 0, 0, 255]); // left texel: opaque red
+        src.extend_from_slice(&[0, 0, 255, 255]); // right texel: opaque blue
+        canvas.blit_rgba_stretch(0.0, 0.0, 20.0, 4.0, 2, 1, &src);
+        let paint = canvas.into_image_paint();
+        let row_start = 2 * 20 * 4; // an interior row, avoiding top/bottom edge taps
+        for x in 0..20 {
+            let idx = row_start + x * 4;
+            let px = &paint.premultiplied_rgba[idx..idx + 4];
+            assert!(
+                px == [255, 0, 0, 255] || px == [0, 0, 255, 255],
+                "pixel {x} was {px:?}, neither pure source color -- nearest-neighbor stretch must \
+                 never blend"
+            );
+        }
     }
 }
