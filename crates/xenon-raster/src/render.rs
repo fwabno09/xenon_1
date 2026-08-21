@@ -9105,7 +9105,14 @@ mod tests {
             out
         };
         assert_eq!(classify_image_bytes(&real_png), ImageBytesClass::Decoded);
-        let decoded = decode_paintable_image(&real_png, ImageCrop::NONE)
+        // Empty font bytes deliberately: this test proves classification
+        // agreement, not label rendering, so `&[]` lets shaping fail and
+        // `decode_paintable_image`'s metafile fallback degrade to the
+        // plain, label-less hatch this test compares against below (see
+        // `paint_label_over_hatch`'s own doc comment for that graceful
+        // degradation path).
+        let no_font_bytes: &[u8] = &[];
+        let decoded = decode_paintable_image(&real_png, ImageCrop::NONE, no_font_bytes)
             .expect("a real PNG must still decode through decode_paintable_image");
         assert_ne!(
             decoded.premultiplied_rgba,
@@ -9122,7 +9129,7 @@ mod tests {
             ImageBytesClass::Metafile(crate::placeholder::MetafileKind::Emf)
         );
         assert_eq!(
-            decode_paintable_image(&emf_bytes, ImageCrop::NONE)
+            decode_paintable_image(&emf_bytes, ImageCrop::NONE, no_font_bytes)
                 .expect("a real EMF must still paint through decode_paintable_image")
                 .premultiplied_rgba,
             crate::placeholder::metafile_placeholder().premultiplied_rgba
@@ -9136,7 +9143,7 @@ mod tests {
             ImageBytesClass::Metafile(crate::placeholder::MetafileKind::Wmf)
         );
         assert_eq!(
-            decode_paintable_image(&wmf_bytes, ImageCrop::NONE)
+            decode_paintable_image(&wmf_bytes, ImageCrop::NONE, no_font_bytes)
                 .expect("a real WMF must still paint through decode_paintable_image")
                 .premultiplied_rgba,
             crate::placeholder::metafile_placeholder().premultiplied_rgba
@@ -9150,7 +9157,7 @@ mod tests {
             classify_image_bytes(&bmp_like),
             ImageBytesClass::Unrecognized
         );
-        assert!(decode_paintable_image(&bmp_like, ImageCrop::NONE).is_none());
+        assert!(decode_paintable_image(&bmp_like, ImageCrop::NONE, no_font_bytes).is_none());
     }
 
     /// The "overwriting an already-populated value" case this project's
