@@ -228,6 +228,87 @@
   861 existing `xenon-core` unit tests plus all 7 `chart_e2e.rs` real-
   fixture tests (including the sibling `poi_chart-slide-bg.pptx` coverage)
   still pass unchanged. `cargo build --workspace` clean.
+- **`poi_bug54570` EMF+ investigation + real fix** (branch
+  `fixdrive/worst07-bug54570`, isolated worktree off
+  `fidelity-drive/integration` at `3c37e4c`): tasked with the fixture's
+  remaining ~8% pixel gap, reported by the prior EMF-rasterizer session
+  as "dominated by embedded EMF+ (GDI+) content inside `EMR_GDICOMMENT`
+  records." **Re-verified the EMF+ claim myself** (parsed
+  `ppt/media/image1.emf` by hand: 101 `EMR_COMMENT` records, 83 do carry
+  a literal `EMF+` signature; decoded their inner `EmfPlusObject`/
+  `EmfPlusDrawImagePoints` records and found 8 embedded PNGs that render
+  as "Values / A▾ / B▾ / +/- / Sum of B / Sum of C / Sum of D" — this
+  fixture's `p:oleObj` is a linked (broken-link) Excel PivotChart, and
+  its `mc:Fallback` picture is a screenshot of the chart *plus* its
+  PivotChart field-button chrome) — **but found the EMF+ framing was
+  misleading as a diagnosis**, not wrong about the bytes being present.
+
+  **The real, much bigger bug (classic EMF, nothing to do with EMF+)**:
+  dumping `metafile::rasterize`'s own output for this file directly
+  (bypassing the OLE-frame compositing layer) showed it painting almost
+  nothing — one outer border rectangle, 7,835 non-white px out of
+  671,744. Instrumented the record loop and found the actual cause:
+  `EMR_SELECTOBJECT`'s `ihObject` can name a GDI **stock object**
+  (MS-EMF §2.1.28 `StockObject` enumeration) via its own high bit rather
+  than an index into the file's own object table — this file selects
+  `NULL_BRUSH` (`0x80000005`) for its own outer chart-frame rectangle,
+  meant to paint it hollow (stroke only). `crates/xenon-raster/src/
+  metafile/emf.rs`'s `T_SELECTOBJECT` arm only ever checked
+  `objects.get(&idx)`, always missed a stock index, and its own
+  `None => {}` fallback silently left whatever brush was already
+  selected — for this fixture, [`DcState::new`]'s own default *solid
+  opaque white* brush. The result: the chart-frame rectangle, drawn
+  *last* in the record stream, painted as one canvas-covering white
+  rectangle that erased every bar, gridline, axis label, legend, and
+  icon drawn before it — the "94%-blank chart" the composited slide
+  actually showed, not an EMF+-shaped hole at all.
+
+  **Fix**: added `stock_object(idx) -> Option<GraphicsObject>` mapping
+  the real `StockObject` enum's brush/pen/font entries (`WHITE_BRUSH`..
+  `NULL_BRUSH`, `WHITE_PEN`/`BLACK_PEN`/`NULL_PEN`, the seven `*_FONT`
+  stock ids — every value cross-checked against the real MS-EMF spec
+  page, not guessed; note `DEFAULT_PALETTE` sits numerically *between*
+  two font ids, so the font arm is matched explicitly rather than via an
+  inclusive range — caught by this fix's own test before it shipped).
+  `DC_BRUSH`/`DC_PEN`/`DEFAULT_PALETTE` deliberately fall through to
+  `None` (undisclosed scope gap: would need a separate "current DC
+  color" register this module doesn't otherwise track; no real fixture
+  in this corpus selects them). `T_SELECTOBJECT` now tries the file's
+  own object table first, falling back to `stock_object` — six new
+  tests in `emf.rs`'s own test module, including a real red-then-green
+  regression test (`rasterize_selecting_the_null_brush_stock_object_
+  leaves_a_later_rectangle_unfilled_but_still_stroked`) that fails
+  against the pre-fix code with the exact leftover-brush symptom
+  (`[40, 50, 60, 255]` instead of transparent).
+
+  **Measured** (PowerShell `PowerPoint.Application` COM export,
+  `AutomationSecurity = msoAutomationSecurityForceDisable`, `pct = 100 *
+  (abs(ref-xen).sum(axis=2) > 20).sum() / size`): 7.99% before (matches
+  the prior session's own number exactly, reproduced fresh) → **6.87%**
+  after. The raw percentage understates the real change — before, the
+  chart interior was blank (only 7,835 non-white px); after, the full
+  bar chart, axis labels, legend, and all 8 PivotChart field-button
+  icons render essentially correctly (93,791 non-white px in the direct
+  metafile-only dump; 77,586 in the composited slide vs. the real
+  export's own 67,164). Visual side-by-side confirms the two renders now
+  match at the content level; the residual 6.87% is fine-grained
+  anti-aliasing/font-hinting edge noise spread evenly across every bar
+  edge, gridline, and glyph (already-disclosed limitations — this
+  module's own `DcState::map_length` doc comment already flags stroke
+  width not following the world transform's own scale) plus minor DIB
+  icon color/interpolation differences, not a further isolable bug.
+
+  **EMF+ itself: genuinely not needed for this fixture.** Confirmed the
+  8 PivotChart button icons and every bar/gridline/text element are
+  *also* fully present in the classic (non-comment) EMF record stream
+  (`EMR_POLYGON16`/`EMR_POLYPOLYGON16`/`EMR_POLYPOLYLINE16` fills+
+  strokes, `EMR_EXTTEXTOUTW` text, `EMR_STRETCHDIBITS` icon blits) — this
+  is an "EMF+ Dual" metafile where the `EMF+` comment payloads are a
+  fully redundant parallel representation for GDI+-aware consumers,
+  never required for correct rendering here. No EMF+ interpreter was
+  built; scope stays classic-EMF-only, matching this module's own
+  existing disclosed posture. `cargo test --workspace --release`: 0
+  failed (full run, every crate). `cargo build --workspace`: green.
 
 - **Fidelity-drive integration** (branch `fidelity-drive/integration`,
   isolated worktree off `b7a5b93`, 2026-08-20): merged all ten of this
