@@ -1,9 +1,12 @@
 //! App K B.9's 187-preset table, this slice's still-tiny opening corner:
 //! which `p:spPr/a:prstGeom@prst` a shape declares, mapped to the
 //! [`xenon_raster::scene::PathKind`] the raster backend can actually
-//! paint distinctly (currently twenty-three distinct geometries, thirty
-//! recognized `@prst` strings once aliases are counted — round 7 added
-//! the two `snip1Rect`/`snip2SameRect` names, no new aliases; round 6
+//! paint distinctly (currently twenty-five distinct geometries, thirty-
+//! two recognized `@prst` strings once aliases are counted — round 9
+//! added the two `chevron`/`downArrow` names, no new aliases (see
+//! [`xenon_raster::scene::PathKind::arrow_shape_points`]'s own doc
+//! comment for the driving fixture and fetched-formula account); round 7
+//! added the two `snip1Rect`/`snip2SameRect` names, no new aliases; round 6
 //! added the four `curvedConnector2`/`curvedConnector3`/
 //! `curvedConnector4`/`curvedConnector5` names, no new aliases — see that
 //! type's own doc comment for the full scope statement and, in
@@ -287,6 +290,21 @@ pub fn preset_name_kind(prst: &str, av_lst_text: &str) -> PathKind {
         "smileyFace" => PathKind::SmileyFace {
             adj: extract_adj_guide_value(text).unwrap_or(SMILEY_FACE_DEFAULT_ADJ),
         },
+        // Round 9 (`Test_Examples/pptx/lo_sd_tdf125551.pptx`'s own
+        // confirmed bug -- see `xenon_raster::scene::PathKind::
+        // arrow_shape_points`'s own doc comment for the full fetched-
+        // formula account and the real-fixture visual confirmation):
+        // both presets previously fell through to this same `_ =>
+        // PathKind::Rect` arm, the identical "unrecognized preset,
+        // silent bounding-box fallback" failure mode every prior round's
+        // own fix already closed for other presets.
+        "chevron" => PathKind::Chevron {
+            adj: extract_adj_guide_value(text).unwrap_or(ARROW_SHAPE_DEFAULT_ADJ),
+        },
+        "downArrow" => PathKind::DownArrow {
+            adj1: extract_named_adj_guide_value(text, "adj1").unwrap_or(ARROW_SHAPE_DEFAULT_ADJ),
+            adj2: extract_named_adj_guide_value(text, "adj2").unwrap_or(ARROW_SHAPE_DEFAULT_ADJ),
+        },
         _ => PathKind::Rect,
     }
 }
@@ -342,6 +360,18 @@ const CURVED_CONNECTOR_DEFAULT_ADJ: i32 = 50_000;
 /// authored files typically omit `avLst`/`gd` altogether rather than
 /// re-stating the default explicitly).
 const ROUND_RECT_DEFAULT_ADJ: i32 = 16_667;
+
+/// ECMA-376's own documented default guide value shared by `chevron`'s
+/// own single `adj` and `downArrow`'s own `adj1`/`adj2` (`<a:gd
+/// name="adj" fmla="val 50000"/>` / `<a:gd name="adj1" fmla="val
+/// 50000"/>` / `<a:gd name="adj2" fmla="val 50000"/>` respectively, each
+/// preset's own real fetched `presetShapeDefinitions.xml` entry) — the
+/// identical literal [`CURVED_CONNECTOR_DEFAULT_ADJ`] already uses, a
+/// coincidence of ECMA-376's own chosen numbers (three unrelated preset
+/// families each independently default their own single/double guide to
+/// "50%"), not a shared implementation constant reused across unrelated
+/// presets.
+const ARROW_SHAPE_DEFAULT_ADJ: i32 = 50_000;
 
 /// The raw `fmla="val N"` integer of the single `<a:gd name="adj" .../>`
 /// guide inside `text`'s own `<a:avLst>` (`text` is the *whole* captured
@@ -1427,6 +1457,81 @@ mod tests {
             Some(PathKind::Snip2SameRect {
                 adj1: 50_000,
                 adj2: 0
+            })
+        );
+    }
+
+    /// Round-9 addition (`Test_Examples/pptx/lo_sd_tdf125551.pptx`'s own
+    /// confirmed bug): `chevron` with no `<a:gd name="adj">` override at
+    /// all -- must resolve to ECMA-376's own documented default
+    /// (`50000`), the real fixture's own authored case (`ppt/diagrams/
+    /// drawing2.xml`'s three step shapes all author a bare `<a:avLst/>`).
+    #[test]
+    fn prst_geom_kind_reads_chevron_with_no_avlst_override_as_the_ecma_default() {
+        let no_avlst = bag_with(br#"<a:prstGeom prst="chevron"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(
+            prst_geom_kind(&no_avlst),
+            Some(PathKind::Chevron { adj: 50_000 })
+        );
+        let no_avlst_element = bag_with(br#"<a:prstGeom prst="chevron"/>"#);
+        assert_eq!(
+            prst_geom_kind(&no_avlst_element),
+            Some(PathKind::Chevron { adj: 50_000 })
+        );
+    }
+
+    /// Round-9 addition: `chevron` with a real, non-default `adj`
+    /// override -- proves the value is genuinely read, not just
+    /// recognized-and-defaulted.
+    #[test]
+    fn prst_geom_kind_reads_chevron_with_an_explicit_adj_override() {
+        let bag = bag_with(
+            br#"<a:prstGeom prst="chevron"><a:avLst><a:gd name="adj" fmla="val 30000"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(
+            prst_geom_kind(&bag),
+            Some(PathKind::Chevron { adj: 30_000 })
+        );
+    }
+
+    /// Round-9 addition: `downArrow` with no `avLst` override at all --
+    /// must resolve to both guides' own shared ECMA-376 default
+    /// (`adj1=adj2=50000`), the real fixture's own authored case
+    /// (`ppt/diagrams/drawing3.xml`'s one down-arrow shape authors a bare
+    /// `<a:avLst/>`).
+    #[test]
+    fn prst_geom_kind_reads_downarrow_with_no_avlst_override_as_the_ecma_defaults() {
+        let no_avlst = bag_with(br#"<a:prstGeom prst="downArrow"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(
+            prst_geom_kind(&no_avlst),
+            Some(PathKind::DownArrow {
+                adj1: 50_000,
+                adj2: 50_000
+            })
+        );
+        let no_avlst_element = bag_with(br#"<a:prstGeom prst="downArrow"/>"#);
+        assert_eq!(
+            prst_geom_kind(&no_avlst_element),
+            Some(PathKind::DownArrow {
+                adj1: 50_000,
+                adj2: 50_000
+            })
+        );
+    }
+
+    /// Round-9 addition: `downArrow` with both guides explicitly
+    /// overridden to distinct, non-default values -- proves each is
+    /// genuinely read independently, not conflated.
+    #[test]
+    fn prst_geom_kind_reads_downarrow_with_explicit_distinct_adj_overrides() {
+        let bag = bag_with(
+            br#"<a:prstGeom prst="downArrow"><a:avLst><a:gd name="adj1" fmla="val 40000"/><a:gd name="adj2" fmla="val 30000"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(
+            prst_geom_kind(&bag),
+            Some(PathKind::DownArrow {
+                adj1: 40_000,
+                adj2: 30_000
             })
         );
     }

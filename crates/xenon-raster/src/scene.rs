@@ -767,6 +767,51 @@ pub enum PathKind {
         /// producer rejects degenerate counts).
         len: u8,
     },
+    /// `prstGeom prst="chevron"` — round 9's addition (`Test_Examples/
+    /// pptx/lo_sd_tdf125551.pptx`'s own SmartArt fallback drawing part,
+    /// `ppt/diagrams/drawing2.xml`: three `dsp:sp` "basic process" step
+    /// shapes, each `<a:prstGeom prst="chevron"><a:avLst/></a:prstGeom>`
+    /// — no `avLst` override, so the only reachable `adj` in this
+    /// fixture is the preset's own documented default). One `avLst`
+    /// guide (`adj`, default `50000`), fetched from
+    /// `presetShapeDefinitions.xml`'s own `<chevron>` element: `maxAdj =
+    /// */ 100000 w ss` (`ss = min(w, h)`) — **not** a flat `0..=100000`
+    /// clamp the way most single-guide presets get; a landscape box
+    /// (`w > h`) lets `adj` legally exceed `100000`, same
+    /// "aspect-ratio-dependent bound" posture [`Self::RightArrow`]/
+    /// [`Self::LeftArrow`]'s own `ss`-derived `k` already has. The clamp
+    /// happens inside [`Self::arrow_shape_points`], not this variant's
+    /// own stored field, mirroring [`Self::Snip1Rect`]'s own "raw here,
+    /// clamped at evaluation" split.
+    Chevron {
+        /// The shape's own resolved `adj` guide (default `50000`),
+        /// unclamped — [`Self::arrow_shape_points`] applies the preset's
+        /// own `pin 0 adj maxAdj` guide constraint (`maxAdj` itself
+        /// depends on `w`/`ss`, so it cannot be applied any earlier than
+        /// there).
+        adj: i32,
+    },
+    /// `prstGeom prst="downArrow"` — round 9's addition, [`Self::
+    /// Chevron`]'s own driving fixture's sibling gap
+    /// (`ppt/diagrams/drawing3.xml`'s one `dsp:sp`, also authoring a bare
+    /// `<a:avLst/>`, i.e. both guides at their documented defaults). Two
+    /// `avLst` guides (`adj1`, the stem's own half-width fraction of
+    /// `w/2`, default `50000`, clamped `0..=100000`; `adj2`, the
+    /// arrowhead's own height fraction of `ss = min(w, h)`, default
+    /// `50000`, clamped `0..=maxAdj2` where `maxAdj2 = */ 100000 h ss` —
+    /// the vertical-axis mirror of [`Self::Chevron`]'s own `adj`/`maxAdj`
+    /// asymmetric bound), both fetched from `presetShapeDefinitions.xml`'s
+    /// own `<downArrow>` element. Both clamps happen inside [`Self::
+    /// arrow_shape_points`], same "raw fields, clamp at evaluation"
+    /// split as [`Self::Chevron`]'s own `adj`.
+    DownArrow {
+        /// The shape's own resolved `adj1` guide (default `50000`),
+        /// unclamped.
+        adj1: i32,
+        /// The shape's own resolved `adj2` guide (default `50000`),
+        /// unclamped.
+        adj2: i32,
+    },
     /// One straight segment of a chart line/scatter series' own connecting
     /// line (`xenon_core::chart`'s own chart-rendering slice — the second
     /// non-`prstGeom` kind after [`Self::CustomPolygon`], and like that one
@@ -876,6 +921,8 @@ impl PathKind {
             | PathKind::BentConnector5 { .. }
             | PathKind::Snip1Rect { .. }
             | PathKind::Snip2SameRect { .. }
+            | PathKind::Chevron { .. }
+            | PathKind::DownArrow { .. }
             | PathKind::FlowChartMagneticDisk
             | PathKind::SmileyFace { .. }
             | PathKind::CustomPolygon { .. }
@@ -1338,6 +1385,118 @@ impl PathKind {
                     lf(bx1, hf),
                     lf(0.0, by1),
                     lf(0.0, tx1),
+                ])
+            }
+            _ => None,
+        }
+    }
+
+    /// [`Self::Chevron`]/[`Self::DownArrow`]'s own straight-line outline,
+    /// in the same centered `[-1,1]^2` local frame [`Self::arrow_points`]/
+    /// [`Self::snip_points`] already share — computed from the shape's own
+    /// real `w`/`h` (both presets' own fetched `<a:gdLst>` route their
+    /// notch/head size through `ss = min(w, h)`, the identical
+    /// aspect-ratio-dependent term [`Self::arrow_points`]/[`Self::
+    /// snip_points`] already need, so no fixed local-frame point list
+    /// could be exact here either — a genuinely separate method from
+    /// those two rather than a new match arm folded into either, since
+    /// this round's driving fixture (below) needs both presets' own
+    /// guide formulas kept straight, not reused across an unrelated
+    /// preset family). `None` for `w <= 0 || h <= 0` (a degenerate box,
+    /// same posture as every other `w`/`h`-formula method) or for every
+    /// other kind.
+    ///
+    /// Round 9's driving fixture, confirmed by direct inspection, not
+    /// assumed (`Test_Examples/pptx/lo_sd_tdf125551.pptx`'s own SmartArt
+    /// fallback drawing parts): `ppt/diagrams/drawing2.xml`'s three
+    /// "basic process" `dsp:sp` step shapes each author `<a:prstGeom
+    /// prst="chevron"><a:avLst/></a:prstGeom>` (no override, so `adj`
+    /// resolves to the preset's own documented `50000` default) and
+    /// `ppt/diagrams/drawing3.xml`'s one `dsp:sp` authors `<a:prstGeom
+    /// prst="downArrow"><a:avLst/></a:prstGeom>` (likewise both guides at
+    /// their `50000`/`50000` defaults) — both previously fell straight
+    /// through `xenon_core::shape_kind::preset_name_kind`'s match arms to
+    /// the honest `PathKind::Rect` bounding-box fallback (visually
+    /// confirmed against real PowerPoint's own export: the three chevrons
+    /// merge into one solid rectangular bar with no notches at all, and
+    /// the down arrow paints as a small plain rectangle), the identical
+    /// "unrecognized preset, silent `Rect` fallback" failure mode every
+    /// prior round's own fix already closed for other presets.
+    ///
+    /// `chevron` (`adj`, default `50000`): fetched
+    /// `presetShapeDefinitions.xml`'s own `<chevron>` element — `maxAdj =
+    /// */ 100000 w ss`, `a = pin 0 adj maxAdj` (an aspect-ratio-dependent
+    /// upper bound, *not* a flat `100000` the way most single-guide
+    /// presets get — confirmed against the fetched `<a:gdLst>`, not
+    /// assumed symmetric with e.g. `roundRect`'s own `adj`), `x1 = ss *
+    /// a / 100000`, `x2 = w - x1`. Six vertices, the fetched preset's own
+    /// unmodified `<a:pathLst>`: `moveTo (l,t)`, `lnTo (x2,t)`, `lnTo
+    /// (r,vc)`, `lnTo (x2,b)`, `lnTo (l,b)`, `lnTo (x1,vc)`, `close` — a
+    /// flat left edge, a right-pointing tip at the vertical center, and a
+    /// matching notch cut into the left edge's own midpoint.
+    ///
+    /// `downArrow` (`adj1`, `adj2`, both default `50000`): fetched
+    /// `presetShapeDefinitions.xml`'s own `<downArrow>` element —
+    /// `maxAdj2 = */ 100000 h ss` ([`Self::Chevron`]'s own `maxAdj`
+    /// formula, the vertical-axis mirror: `h`/`ss` here vs. `w`/`ss`
+    /// there), `a1 = pin 0 adj1 100000` (this guide *is* flatly clamped —
+    /// confirmed against the fetched `<a:gdLst>`, unlike `adj2`), `a2 =
+    /// pin 0 adj2 maxAdj2`, `dy1 = ss * a2 / 100000`, `y1 = b - dy1`,
+    /// `dx1 = w * a1 / 200000`, `x1 = hc - dx1`, `x2 = hc + dx1`. Seven
+    /// vertices, the fetched preset's own unmodified `<a:pathLst>`:
+    /// `moveTo (l,y1)`, `lnTo (x1,y1)`, `lnTo (x1,t)`, `lnTo (x2,t)`,
+    /// `lnTo (x2,y1)`, `lnTo (r,y1)`, `lnTo (hc,b)`, `close` — a stem
+    /// rectangle (`x1..x2`, `t..y1`) plus a full-width triangular
+    /// arrowhead below it, tapering to a point at the box's own
+    /// bottom-center.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn arrow_shape_points(self, w: i64, h: i64) -> Option<Vec<(f32, f32)>> {
+        if w <= 0 || h <= 0 {
+            return None; // degenerate box: no well-defined ss/w, ss/h fraction.
+        }
+        let (wf, hf) = (w as f64, h as f64);
+        let ss = wf.min(hf);
+        // Converts one fetched-formula point (in the path's own
+        // `[0,w]x[0,h]` local box) into this module's shared centered
+        // `[-1,1]^2` frame — the identical conversion [`Self::
+        // snip_points`]/[`Self::curve_points`]'s own doc comments already
+        // establish.
+        let lf = |x: f64, y: f64| ((2.0 * x / wf - 1.0) as f32, (2.0 * y / hf - 1.0) as f32);
+        match self {
+            PathKind::Chevron { adj } => {
+                let max_adj = 100_000.0 * wf / ss;
+                let a = f64::from(adj).clamp(0.0, max_adj);
+                let x1 = ss * a / 100_000.0;
+                let x2 = wf - x1;
+                let vc = hf / 2.0;
+                Some(vec![
+                    lf(0.0, 0.0),
+                    lf(x2, 0.0),
+                    lf(wf, vc),
+                    lf(x2, hf),
+                    lf(0.0, hf),
+                    lf(x1, vc),
+                ])
+            }
+            PathKind::DownArrow { adj1, adj2 } => {
+                let max_adj2 = 100_000.0 * hf / ss;
+                let a1 = f64::from(adj1).clamp(0.0, 100_000.0);
+                let a2 = f64::from(adj2).clamp(0.0, max_adj2);
+                let dy1 = ss * a2 / 100_000.0;
+                let y1 = hf - dy1;
+                let dx1 = wf * a1 / 200_000.0;
+                let hc = wf / 2.0;
+                let x1 = hc - dx1;
+                let x2 = hc + dx1;
+                Some(vec![
+                    lf(0.0, y1),
+                    lf(x1, y1),
+                    lf(x1, 0.0),
+                    lf(x2, 0.0),
+                    lf(x2, y1),
+                    lf(wf, y1),
+                    lf(hc, hf),
                 ])
             }
             _ => None,
@@ -2652,6 +2811,170 @@ mod tests {
             "at adj2=0 the two bottom-left vertices (bx1=l, by1=b) must \
              coincide exactly"
         );
+    }
+
+    #[test]
+    fn arrow_shape_points_returns_none_for_degenerate_input() {
+        assert_eq!(PathKind::Chevron { adj: 50_000 }.arrow_shape_points(0, 100), None);
+        assert_eq!(PathKind::Chevron { adj: 50_000 }.arrow_shape_points(100, 0), None);
+        assert_eq!(
+            PathKind::Chevron { adj: 50_000 }.arrow_shape_points(-5, 100),
+            None
+        );
+        assert_eq!(
+            PathKind::DownArrow {
+                adj1: 50_000,
+                adj2: 50_000
+            }
+            .arrow_shape_points(100, 0),
+            None
+        );
+        assert_eq!(
+            PathKind::Rect.arrow_shape_points(100, 100),
+            None,
+            "a non-arrow kind has no arrow_shape_points representation"
+        );
+        assert_eq!(PathKind::CurvedConnector2.arrow_shape_points(100, 100), None);
+    }
+
+    /// `chevron` STRUCTURE at a plain, hand-verifiable `w=100,h=50,
+    /// adj=20000` box (not this preset's own ECMA default, deliberately —
+    /// proves the guide is genuinely read, not just recognized-and-
+    /// defaulted): `ss=min(100,50)=50`, `maxAdj=100000*100/50=200000`,
+    /// `a=20000` (well under `maxAdj`), `x1=ss*a/100000=10`,
+    /// `x2=w-x1=90`, `vc=25` — six vertices, independently recomputed
+    /// from this method's own doc comment's fetched formula, not read
+    /// back from the implementation under test.
+    #[test]
+    fn arrow_shape_points_chevron_matches_the_fetched_formula() {
+        let got = PathKind::Chevron { adj: 20_000 }
+            .arrow_shape_points(100, 50)
+            .expect("Chevron has arrow shape points");
+        assert_eq!(
+            got,
+            vec![
+                (-1.0, -1.0),
+                (0.8, -1.0),
+                (1.0, 0.0),
+                (0.8, 1.0),
+                (-1.0, 1.0),
+                (-0.8, 0.0),
+            ],
+            "moveTo (l,t), lnTo (x2,t), lnTo (r,vc), lnTo (x2,b), \
+             lnTo (l,b), lnTo (x1,vc)"
+        );
+    }
+
+    /// `chevron`'s own `pin 0 adj maxAdj` clamp is aspect-ratio-dependent
+    /// (`maxAdj = */ 100000 w ss`, *not* a flat `100000` ceiling) — an
+    /// authored `adj` above `maxAdj` in a landscape box (`w > h`, so
+    /// `maxAdj > 100000`) must still resolve to the clamped `maxAdj` cut,
+    /// not a cut wider than the box itself.
+    #[test]
+    fn arrow_shape_points_chevron_clamps_adj_above_max_adj() {
+        // w=200, h=50 -> ss=50, maxAdj=100000*200/50=400000.
+        let clamped = PathKind::Chevron { adj: 900_000 }
+            .arrow_shape_points(200, 50)
+            .expect("Chevron has arrow shape points");
+        let at_max = PathKind::Chevron { adj: 400_000 }
+            .arrow_shape_points(200, 50)
+            .expect("Chevron has arrow shape points");
+        assert_eq!(
+            clamped, at_max,
+            "adj=900000 must clamp identically to adj=400000, its own \
+             aspect-ratio-dependent ceiling"
+        );
+    }
+
+    /// `downArrow` STRUCTURE at a plain, hand-verifiable `w=100,h=80,
+    /// adj1=40000, adj2=30000` box: `ss=min(100,80)=80`,
+    /// `maxAdj2=100000*80/80=100000`, `a1=40000`, `a2=30000`,
+    /// `dy1=ss*a2/100000=24`, `y1=h-dy1=56`, `dx1=w*a1/200000=20`,
+    /// `hc=50`, `x1=hc-dx1=30`, `x2=hc+dx1=70` — seven vertices,
+    /// independently recomputed from this method's own doc comment's
+    /// fetched formula.
+    #[test]
+    fn arrow_shape_points_downarrow_matches_the_fetched_formula() {
+        let got = PathKind::DownArrow {
+            adj1: 40_000,
+            adj2: 30_000,
+        }
+        .arrow_shape_points(100, 80)
+        .expect("DownArrow has arrow shape points");
+        assert_eq!(
+            got,
+            vec![
+                (-1.0, 0.4),
+                (-0.4, 0.4),
+                (-0.4, -1.0),
+                (0.4, -1.0),
+                (0.4, 0.4),
+                (1.0, 0.4),
+                (0.0, 1.0),
+            ],
+            "moveTo (l,y1), lnTo (x1,y1), lnTo (x1,t), lnTo (x2,t), \
+             lnTo (x2,y1), lnTo (r,y1), lnTo (hc,b)"
+        );
+    }
+
+    /// `downArrow`'s own `maxAdj2` clamp is the vertical-axis mirror of
+    /// `chevron`'s own `maxAdj` (`*/ 100000 h ss`, not a flat `100000`
+    /// ceiling) — a portrait box (`h > w`, so `maxAdj2 > 100000`) lets an
+    /// authored `adj2` legally exceed `100000`; an authored value above
+    /// that box's own `maxAdj2` must still clamp to it.
+    #[test]
+    fn arrow_shape_points_downarrow_clamps_adj2_above_max_adj2() {
+        // w=50, h=200 -> ss=50, maxAdj2=100000*200/50=400000.
+        let clamped = PathKind::DownArrow {
+            adj1: 50_000,
+            adj2: 900_000,
+        }
+        .arrow_shape_points(50, 200)
+        .expect("DownArrow has arrow shape points");
+        let at_max = PathKind::DownArrow {
+            adj1: 50_000,
+            adj2: 400_000,
+        }
+        .arrow_shape_points(50, 200)
+        .expect("DownArrow has arrow shape points");
+        assert_eq!(
+            clamped, at_max,
+            "adj2=900000 must clamp identically to adj2=400000, its own \
+             aspect-ratio-dependent ceiling"
+        );
+    }
+
+    /// Round-9's driving fixture, at its own real authored dimensions
+    /// (`Test_Examples/pptx/lo_sd_tdf125551.pptx`'s `ppt/diagrams/
+    /// drawing2.xml` chevron: `w=1_208_666, h=846_066`, `adj=50000` — the
+    /// ECMA default, since the shape's own `<a:avLst/>` is empty).
+    /// `ss=846066`, `x1=ss*50000/100000=423033`, `x2=w-x1=785633` —
+    /// independently recomputed from the fetched formula, confirming the
+    /// notch/tip land where the real fixture's own adjacent
+    /// `round2SameRect` shape's `cx=785633` extent lines up (an internal
+    /// consistency check, not assumed).
+    #[test]
+    fn arrow_shape_points_chevron_matches_the_real_fixtures_own_authored_shape() {
+        let got = PathKind::Chevron { adj: 50_000 }
+            .arrow_shape_points(1_208_666, 846_066)
+            .expect("Chevron has arrow shape points");
+        let expected_x1 = 2.0 * 423_033.0 / 1_208_666.0 - 1.0;
+        let expected_x2 = 2.0 * 785_633.0 / 1_208_666.0 - 1.0;
+        let expected: [(f64, f64); 6] = [
+            (-1.0, -1.0),
+            (expected_x2, -1.0),
+            (1.0, 0.0),
+            (expected_x2, 1.0),
+            (-1.0, 1.0),
+            (expected_x1, 0.0),
+        ];
+        assert_eq!(got.len(), expected.len());
+        for (i, (&(gx, gy), &(ex, ey))) in got.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (f64::from(gx) - ex).abs() < 1e-4 && (f64::from(gy) - ey).abs() < 1e-4,
+                "point {i}: got ({gx}, {gy}), expected approximately ({ex}, {ey})"
+            );
+        }
     }
 
     /// RN-REQ-16: a rotated shape's `quad_px` must be the true (slanted)

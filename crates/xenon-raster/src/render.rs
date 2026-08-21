@@ -1429,6 +1429,38 @@ fn paint_scene(
                     backend.stroke_quad_polygon(&quad, &points, stroke, width_px, style);
                 }
             }
+            PathKind::Chevron { .. } | PathKind::DownArrow { .. } => {
+                // Round 9's confirmed bug (`Test_Examples/pptx/
+                // lo_sd_tdf125551.pptx`'s own SmartArt fallback drawing
+                // parts): real per-shape straight-line arrow/notch
+                // vertices (`PathKind::arrow_shape_points`'s own doc
+                // comment has the full fetched-formula derivation), not
+                // the `PathKind::Rect` bounding-box fallback these two
+                // presets previously fell through to (three `chevron`
+                // step shapes merging into one solid rectangular bar with
+                // no notches; a `downArrow` painting as a small plain
+                // rectangle). `local_ext` (not `quad`'s own AABB) for the
+                // identical reason the arrow/snip arms above already
+                // state. Routed through the exact same
+                // `fill_quad_polygon`/`stroke_quad_polygon` primitives
+                // the `Snip1Rect`/`Snip2SameRect` arm above uses --
+                // `points` here just comes from `arrow_shape_points`
+                // instead of `snip_points`, both already sharing the
+                // identical centered `[-1,1]^2` local frame every
+                // polygon-painting arm in this match expects.
+                let (w, h) = src.local_ext;
+                let points = kind.arrow_shape_points(w, h).unwrap_or_default();
+                if let Some(image) = &image {
+                    backend.fill_quad_polygon_image(&quad, &points, image);
+                } else if let Some(gradient) = gradient {
+                    backend.fill_quad_polygon_gradient(&quad, &points, gradient);
+                } else if let Some(fill) = fill {
+                    backend.fill_quad_polygon(&quad, &points, fill);
+                }
+                if let Some(stroke) = stroke {
+                    backend.stroke_quad_polygon(&quad, &points, stroke, width_px, style);
+                }
+            }
             PathKind::FlowChartMagneticDisk => {
                 // Round 8's confirmed bug (`Test_Examples/pptx/
                 // lo_oox_ThemeShapesReference.pptx` slide 1's "Flowchart:
