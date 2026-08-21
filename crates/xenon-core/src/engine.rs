@@ -3712,7 +3712,7 @@ mod tests {
                     r#""coverage_version":"0.1","tolerances_version":"unset"}},"#,
                     r#""document":{{"slide_count":1,"kind":"pptx","sha256":"{expected_sha256}"}},"#,
                     r#""summary":{{"errors":0,"warnings":0,"infos":0,"abstentions":0,"truncated":false}},"#,
-                    r#""oracles":{{"semantic":{{"status":"not_run","reason":"not_implemented:1/42 (sem-11 duplicate-id wired)"}},"#,
+                    r#""oracles":{{"semantic":{{"status":"not_run","reason":"not_implemented:2/42 (sem-10 placeholder-orphan, sem-11 duplicate-id wired; invalid-value channel live, its enumerated checks not)"}},"#,
                     r#""geometry":{{"status":"not_run","reason":"not_implemented"}},"#,
                     r#""perceptual":{{"status":"not_run","reason":"raster:false"}}}},"#,
                     r#""skipped_detectors":["overflow:not_implemented","font-substitution:not_implemented"],"#,

@@ -466,7 +466,14 @@ fn push_diagnostic(d: &Diagnostic, out: &mut String) {
             format!("p:spTgt@spid={spid} does not resolve to a shape on this slide"),
         ),
         Diagnostic::UnsupportedFeature { detail } => ("unsupported-feature", detail.clone()),
-        Diagnostic::InvalidValue { detail } => ("invalid-value", detail.clone()),
+        // The IR envelope's diagnostic rows are the class + human-detail
+        // vocabulary projection only (see this function's own doc
+        // comment); the structured {attr, raw, handling, clamped_to}
+        // fields ride the *verify* surface (`xenon_core::verify::
+        // map_invalid_value`), not this one -- the envelope's `detail` is
+        // a string by published shape, and widening it is a schema event
+        // this projection has no mandate for.
+        Diagnostic::InvalidValue { detail, .. } => ("invalid-value", detail.clone()),
         Diagnostic::UnparseableClockValue { context, raw } => (
             "invalid-value",
             format!("{context}: unparseable clock value {raw:?}"),
@@ -530,6 +537,10 @@ mod tests {
                 detail: "unmapped timing element p:animClr".to_string(),
             },
             Diagnostic::InvalidValue {
+                attr: "p:cTn@dur".to_string(),
+                raw: "-1".to_string(),
+                handling: xenon_anim::diag::InvalidValueHandling::Clamped,
+                clamped_to: Some("0".to_string()),
                 detail: "clamped".to_string(),
             },
             Diagnostic::UnparseableClockValue {

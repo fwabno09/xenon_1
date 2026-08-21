@@ -15,6 +15,12 @@
 //! severities, canonical JSON) is out of this slice's scope, same
 //! posture `xenon_model::diag`'s own doc comment states for its own enum.
 
+/// Appendix E's closed `handling` set for `invalid-value` records,
+/// re-exported from `xenon-model` (single-sourced there; see
+/// [`Diagnostic::InvalidValue`]'s own doc comment for why reuse, not
+/// redeclaration).
+pub use xenon_model::diag::InvalidValueHandling;
+
 /// One recoverable anomaly observed while compiling a `p:timing` tree.
 /// Compilation never fails the open (spec08.tex §"Error handling,
 /// security, performance": "problems are diagnostics") — every variant
@@ -44,9 +50,35 @@ pub enum Diagnostic {
     },
     /// AC-REQ-11: a clock value's own normalization clamped or otherwise
     /// adjusted an authored number (negative delay/dur -> 0; beyond the
-    /// 24h ceiling -> the ceiling).
+    /// 24h ceiling -> the ceiling). Structured per Appendix E's own
+    /// `invalid-value` detail dictionary (`appendix/appE.tex:362-363`),
+    /// the same widening `xenon_model::diag::Diagnostic::InvalidValue`
+    /// carries -- the [`InvalidValueHandling`] closed set is *reused*
+    /// from `xenon-model` rather than redeclared: the "one scoped
+    /// `Diagnostic` enum per layer" posture this module's own doc comment
+    /// states is about the enums themselves, not shared closed vocabulary
+    /// types (this crate already reuses `xenon_model`'s `ShapeTree`/
+    /// `ObjectId` the same way, and ARCH-REQ-1's edge set already grants
+    /// the `xenon-anim -> xenon-model` dependency this rides on).
     InvalidValue {
-        /// Human-readable detail.
+        /// Element/attr path, authored-prefix form -- the same strings
+        /// this module already passes as clock-value `context` (e.g.
+        /// `"p:cTn@dur"`, `"p:cond@delay"`).
+        attr: String,
+        /// The authored text, verbatim (e.g. `"-500"`, `"200%"`).
+        raw: String,
+        /// How the value was absorbed. Every emission site in this crate
+        /// clamps today ([`crate::time`]'s AC-REQ-11 normalization is the
+        /// only producer), so this is always
+        /// [`InvalidValueHandling::Clamped`] -- carried anyway so the
+        /// variant *is* the dictionary, not a hardcoded projection a
+        /// future non-clamping site would have to re-widen.
+        handling: InvalidValueHandling,
+        /// The bound the value was clamped to -- `Some` exactly when
+        /// `handling` is [`InvalidValueHandling::Clamped`] (Appendix E:
+        /// "`clamped_to` (required when clamped)").
+        clamped_to: Option<String>,
+        /// Human-readable detail (diagnostic text, unchanged role).
         detail: String,
     },
     /// A `dur`/`delay`/`repeatCount` value that is present, is not the

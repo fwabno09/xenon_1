@@ -24,9 +24,13 @@
 //! detect_placeholder_orphans` is a real detector (not an upstream
 //! mapping pass -- there is no upstream `xenon_model::diag::Diagnostic`
 //! variant for this class; the detection itself, LR-REQ-23 placeholder
-//! matching, happens at verify time). `invalid-value`'s own upstream
-//! diagnostic (`xenon_model::diag::Diagnostic::InvalidValue`) remains
-//! unmapped, and `autofit-mismatch` has no detector at all yet -- see each
+//! matching, happens at verify time). A third round closed it again for
+//! `invalid-value`: both upstream `InvalidValue` variants
+//! (`xenon_model::diag`'s and `xenon_anim::diag`'s) now carry Appendix
+//! E's own structured `{attr, raw, handling, clamped_to}` fields at
+//! their emission sites, and `xenon_core::verify::map_invalid_value`
+//! surfaces them as real `DiagnosticClass::InvalidValue` records.
+//! `autofit-mismatch` still has no detector at all -- see each
 //! variant's own doc comment for its exact wired/unwired state, the same
 //! "taxonomy first, detector later" precedent
 //! `DiagnosticClass::UnsupportedFeature` already set before its own
@@ -156,13 +160,20 @@ pub enum DiagnosticClass {
     /// wrong party").
     ///
     /// Sourced upstream by
-    /// [`xenon_model::diag::Diagnostic::InvalidValue`] (already pushed at
-    /// lift time for several DM-A1/DM-A2 anomalies) and named by
-    /// several of the semantic-oracle's 42 checks (sem-14..sem-30,
-    /// sem-37..sem-42) as their dominant failure class. **Taxonomy only
-    /// in this slice** -- no mapping pass from the upstream diagnostic is
-    /// wired yet (mirrors [`DiagnosticClass::UnsupportedFeature`]'s own
-    /// pre-wiring state before its detector landed).
+    /// [`xenon_model::diag::Diagnostic::InvalidValue`] (pushed at
+    /// package-open and per-part lift time for several IO-A1/IO-A8/A14/
+    /// DM-A1 anomalies) and `xenon_anim::diag::Diagnostic::InvalidValue`
+    /// (AC-REQ-11 clock-value clamps at timing-compile time), and named
+    /// by several of the semantic-oracle's 42 checks (sem-14..sem-30,
+    /// sem-37..sem-42) as their dominant failure class. **Wired**: both
+    /// upstream variants carry the structured `{attr, raw, handling,
+    /// clamped_to}` dictionary at their emission sites, and
+    /// `xenon_core::verify::map_invalid_value` maps all three streams
+    /// (package-open, per-slide lift, per-slide timing compile) into
+    /// real records -- see that function's own doc comment for the
+    /// part-level `object_id` and slide-attribution rules, and for what
+    /// stays deliberately unmapped (`UnparseableClockValue`'s
+    /// kept-raw handling fits none of the closed three spellings).
     InvalidValue,
     /// SPEC-01 DM-A2 / Appendix E's `placeholder-orphan` detail
     /// dictionary (`appendix/appE.tex:364-365`): a slide placeholder

@@ -53,7 +53,7 @@
 //! non-percentage `delay` is unaffected (this function delegates to
 //! [`parse_clock_value_ms`] unchanged for those).
 
-use crate::diag::Diagnostic;
+use crate::diag::{Diagnostic, InvalidValueHandling};
 
 /// AC-REQ-11's own stated ceiling: "clock values beyond 24h clamp".
 pub const MAX_CLOCK_MS: u32 = 86_400_000;
@@ -85,12 +85,20 @@ pub fn parse_clock_value_ms(raw: &str, context: &str, diags: &mut Vec<Diagnostic
     match raw.parse::<i64>() {
         Ok(n) if n < 0 => {
             diags.push(Diagnostic::InvalidValue {
+                attr: context.to_string(),
+                raw: raw.to_string(),
+                handling: InvalidValueHandling::Clamped,
+                clamped_to: Some("0".to_string()),
                 detail: format!("{context}: negative clock value {n} clamped to 0 (AC-REQ-11)"),
             });
             ClockValue::Ms(0)
         }
         Ok(n) if n > i64::from(MAX_CLOCK_MS) => {
             diags.push(Diagnostic::InvalidValue {
+                attr: context.to_string(),
+                raw: raw.to_string(),
+                handling: InvalidValueHandling::Clamped,
+                clamped_to: Some(MAX_CLOCK_MS.to_string()),
                 detail: format!(
                     "{context}: clock value {n}ms beyond the 24h ceiling, clamped to \
                      {MAX_CLOCK_MS}ms (AC-REQ-11)"
@@ -180,6 +188,10 @@ fn resolve_percentage_clock_value(
 
     if resolved < 0.0 {
         diags.push(Diagnostic::InvalidValue {
+            attr: context.to_string(),
+            raw: raw.to_string(),
+            handling: InvalidValueHandling::Clamped,
+            clamped_to: Some("0".to_string()),
             detail: format!(
                 "{context}: percentage clock value {raw:?} resolved to a negative \
                  value against parent duration {parent_ms}ms, clamped to 0 (AC-REQ-11)"
@@ -189,6 +201,10 @@ fn resolve_percentage_clock_value(
     }
     if resolved > f64::from(MAX_CLOCK_MS) {
         diags.push(Diagnostic::InvalidValue {
+            attr: context.to_string(),
+            raw: raw.to_string(),
+            handling: InvalidValueHandling::Clamped,
+            clamped_to: Some(MAX_CLOCK_MS.to_string()),
             detail: format!(
                 "{context}: percentage clock value {raw:?} resolved to {resolved}ms against \
                  parent duration {parent_ms}ms, beyond the 24h ceiling, clamped to \
@@ -322,7 +338,14 @@ mod tests {
             ClockValue::Ms(0)
         );
         assert_eq!(diags.len(), 1);
-        assert!(matches!(&diags[0], Diagnostic::InvalidValue { detail } if detail.contains("-50")));
+        // The full Appendix E detail dictionary, not just the prose: the
+        // clamp carries {attr, raw, handling, clamped_to} so the verify
+        // layer can surface it without re-parsing the message.
+        assert!(matches!(
+            &diags[0],
+            Diagnostic::InvalidValue { attr, raw, handling: InvalidValueHandling::Clamped, clamped_to: Some(c), detail }
+                if attr == "p:cond@delay" && raw == "-50" && c == "0" && detail.contains("-50")
+        ));
     }
 
     #[test]
@@ -343,9 +366,12 @@ mod tests {
             ClockValue::Ms(86_400_000)
         );
         assert_eq!(diags.len(), 1);
-        assert!(
-            matches!(&diags[0], Diagnostic::InvalidValue { detail } if detail.contains("100000000"))
-        );
+        assert!(matches!(
+            &diags[0],
+            Diagnostic::InvalidValue { attr, raw, handling: InvalidValueHandling::Clamped, clamped_to: Some(c), detail }
+                if attr == "p:cTn@dur" && raw == "100000000" && c == "86400000"
+                    && detail.contains("100000000")
+        ));
     }
 
     #[test]
@@ -473,9 +499,12 @@ mod tests {
             ClockValue::Ms(MAX_CLOCK_MS)
         );
         assert_eq!(diags.len(), 1);
-        assert!(
-            matches!(&diags[0], Diagnostic::InvalidValue { detail } if detail.contains("200%"))
-        );
+        assert!(matches!(
+            &diags[0],
+            Diagnostic::InvalidValue { attr, raw, handling: InvalidValueHandling::Clamped, clamped_to: Some(c), detail }
+                if attr == "p:cTn@dur" && raw == "200%" && c == "86400000"
+                    && detail.contains("200%")
+        ));
     }
 
     /// A negative percentage resolves to a negative value, clamped to 0 --
@@ -488,9 +517,11 @@ mod tests {
             ClockValue::Ms(0)
         );
         assert_eq!(diags.len(), 1);
-        assert!(
-            matches!(&diags[0], Diagnostic::InvalidValue { detail } if detail.contains("-10%"))
-        );
+        assert!(matches!(
+            &diags[0],
+            Diagnostic::InvalidValue { attr, raw, handling: InvalidValueHandling::Clamped, clamped_to: Some(c), detail }
+                if attr == "p:cTn@dur" && raw == "-10%" && c == "0" && detail.contains("-10%")
+        ));
     }
 
     #[test]

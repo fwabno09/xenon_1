@@ -11,6 +11,45 @@
 //! lands with the verify layer; this enum is the crate-internal rich form,
 //! the same posture as `xenon_opc::container::ContainerError`.
 
+/// How an invalid value was absorbed — Appendix E's own closed `handling`
+/// enum for the `invalid-value` detail dictionary
+/// (`appendix/appE.tex:362-363`), modeled as a real enum rather than a
+/// `String` so an emission site can never author a wire spelling outside
+/// the dictionary's closed three-value set. Single-sourced here (this
+/// crate is the workspace's dependency floor for diagnostics-carrying
+/// crates) and reused by `xenon-anim`'s own scoped `Diagnostic` enum: the
+/// established "one scoped `Diagnostic` enum per layer" posture is about
+/// the *enums* themselves, not about shared closed vocabulary types —
+/// `xenon-anim` already reuses this crate's `ShapeTree`/`ObjectId` the
+/// same way, and duplicating a normative closed set invites drift the
+/// schema-stability tests would only catch after the fact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvalidValueHandling {
+    /// The attribute's authored value (or its absence, for a required
+    /// attribute) was not used; the modeled default took its place.
+    AttributeIgnoredDefaultUsed,
+    /// The authored value was out of range and clamped to a bound; the
+    /// owning [`Diagnostic::InvalidValue`]'s `clamped_to` carries the
+    /// bound (required exactly and only for this handling — Appendix E:
+    /// "`clamped_to` (required when clamped)").
+    Clamped,
+    /// The whole owning element was skipped (not lifted / not entered
+    /// into the parsed map); its bytes still round-trip.
+    ElementSkipped,
+}
+
+impl InvalidValueHandling {
+    /// The Appendix E wire spelling, verbatim.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            InvalidValueHandling::AttributeIgnoredDefaultUsed => "attribute_ignored_default_used",
+            InvalidValueHandling::Clamped => "clamped",
+            InvalidValueHandling::ElementSkipped => "element_skipped",
+        }
+    }
+}
+
 /// One recoverable anomaly observed while opening a package.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Diagnostic {
@@ -71,9 +110,46 @@ pub enum Diagnostic {
         detail: String,
     },
     /// §"Part-name normalization & classification": a value that parses
-    /// but is not usable as declared (`invalid-value` info).
+    /// but is not usable as declared (`invalid-value` info). Structured
+    /// per Appendix E's own `invalid-value` detail dictionary
+    /// (`appendix/appE.tex:362-363`): `attr`/`raw`/`handling` required,
+    /// `clamped_to` required exactly when `handling` is
+    /// [`InvalidValueHandling::Clamped`] (no emission site in this crate
+    /// clamps today, so every site here carries `clamped_to: None` — the
+    /// field exists so the variant *is* the dictionary, not a subset a
+    /// future clamping site would have to re-widen).
     InvalidValue {
-        /// Human-readable detail.
+        /// Part the anomaly is about, lookup form (leading `/`) — the
+        /// *subject* part, not the carrier stream: a bad rels row names
+        /// the rels stream's source part (the same convention
+        /// [`Diagnostic::BrokenReference::source`] uses), a role/type
+        /// disagreement names the part whose declared type disagrees, and
+        /// `[Content_Types].xml`'s own malformed rows name
+        /// `[Content_Types].xml` itself (the one OPC member with a fixed
+        /// name and no leading-slash part form).
+        part: String,
+        /// Element/attr path in authored-prefix form (Appendix E's own
+        /// example spelling, e.g. `p:ph/@idx`; unprefixed for the
+        /// no-prefix content-types/rels vocabularies, e.g.
+        /// `Relationship/@TargetMode`). An element path alone (no `/@`)
+        /// scopes the record to the whole element — used when no single
+        /// authored scalar is at fault (e.g. an `a:xfrm` whose typed
+        /// attribute set failed to parse as a unit).
+        attr: String,
+        /// The authored value, verbatim where it decodes, lossy-decoded
+        /// where it does not, `""` where the attribute/value is absent
+        /// entirely or the anomaly is element-scoped — the honest
+        /// projection of what each site actually knows. Uncapped here
+        /// (crate-internal rich form); Appendix E's 256-byte cap is the
+        /// wire boundary's job (the verify-layer mapping), not this
+        /// enum's.
+        raw: String,
+        /// How the value was absorbed (closed set, Appendix E).
+        handling: InvalidValueHandling,
+        /// The bound the value was clamped to — `Some` exactly when
+        /// `handling` is [`InvalidValueHandling::Clamped`].
+        clamped_to: Option<String>,
+        /// Human-readable detail (diagnostic text, unchanged role).
         detail: String,
     },
     /// SPEC-01 §5 / B.4: duplicate `cNvPr@id` within one part — the

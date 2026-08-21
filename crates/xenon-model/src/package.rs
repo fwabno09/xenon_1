@@ -17,7 +17,7 @@ use std::cell::OnceCell;
 use std::collections::BTreeMap;
 
 use crate::content_types::ContentTypeMap;
-use crate::diag::Diagnostic;
+use crate::diag::{Diagnostic, InvalidValueHandling};
 use crate::lift::{NS_DML, NS_PML, NS_REL};
 use crate::rels::{self, RelGraph};
 use xenon_opc::container::{
@@ -393,9 +393,32 @@ impl Package {
             let Some(expected) = expected_content_type(role) else {
                 continue; // role outside the P0-scoped table: not checked
             };
-            if let Some(declared) = content_types.content_type_of(&part.name).content_type() {
+            let resolution = content_types.content_type_of(&part.name);
+            if let Some(declared) = resolution.content_type() {
                 if declared != expected {
+                    // `attr` names the winning content-types row kind the
+                    // declared type actually came from (`CtResolution`
+                    // knows which); `handling` is the one truthful fit in
+                    // Appendix E's closed three-value set: nothing is
+                    // skipped and nothing clamped -- the declared value is
+                    // recorded but not *used* for classification (the
+                    // rel-derived role's expected content type governs,
+                    // per this rule's own classification-precedence
+                    // comment above), which is exactly
+                    // "attribute ignored, default used" with the
+                    // role-derived expectation standing as the default.
+                    let attr = match resolution {
+                        crate::content_types::CtResolution::Override(_) => "Override/@ContentType",
+                        crate::content_types::CtResolution::Default(_) => "Default/@ContentType",
+                        // Unreachable: `content_type()` returned `Some`.
+                        crate::content_types::CtResolution::Unknown => "Override/@ContentType",
+                    };
                     diagnostics.push(Diagnostic::InvalidValue {
+                        part: part.name.clone(),
+                        attr: attr.to_string(),
+                        raw: declared.to_string(),
+                        handling: InvalidValueHandling::AttributeIgnoredDefaultUsed,
+                        clamped_to: None,
                         detail: format!(
                             "{}: role (from rel type) is \"{role}\", which expects content \
                              type \"{expected}\", but the declared content type is \"{declared}\"",
