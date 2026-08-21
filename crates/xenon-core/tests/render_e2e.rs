@@ -2121,6 +2121,126 @@ fn real_world_ellipse_renders_as_a_true_ellipse_not_a_bounding_box() {
 }
 
 // ---------------------------------------------------------------------
+// `chevron`/`downArrow` preset geometry on a SmartArt `dsp:sp` (round 9's
+// worst-offender fixture, `Test_Examples/pptx/lo_sd_tdf125551.pptx`):
+// both presets previously fell through `xenon_core::shape_kind::
+// preset_name_kind`'s match arms to `PathKind::Rect`, painting each
+// shape's full bounding box instead of its own notched/tapered outline
+// -- confirmed against real PowerPoint's own export (three `chevron`
+// step shapes merging into one solid rectangular bar with no notches;
+// the one `downArrow` painting as a small plain rectangle).
+// ---------------------------------------------------------------------
+
+/// `ppt/diagrams/drawing2.xml`'s three "basic process" step shapes
+/// (`prstGeom prst="chevron"`) and `ppt/diagrams/drawing3.xml`'s one
+/// down-arrow shape (`prstGeom prst="downArrow"`) must classify as
+/// [`xenon_raster::scene::PathKind::Chevron`]/[`xenon_raster::scene::
+/// PathKind::DownArrow`], not the `Rect` bounding-box fallback -- mirrors
+/// `real_world_ellipse_renders_as_a_true_ellipse_not_a_bounding_box`'s
+/// own `kinds`-scoped counting technique (scoped to the two kinds this
+/// test documents rather than `kinds.len()` as a whole, for the same
+/// reason that test's own doc comment gives: `kinds` also holds every
+/// other classified preset on this slide, e.g. `roundRect`, a real,
+/// separate, correct classification this test does not concern itself
+/// with).
+#[test]
+fn real_world_tdf125551_slide1_chevron_and_downarrow_diagram_shapes_classify_correctly() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_tdf125551.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = names
+        .iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("slide1 present");
+
+    let resolved = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
+    let chevron_count = resolved
+        .kinds
+        .iter()
+        .filter(|(_, k)| matches!(k, xenon_raster::scene::PathKind::Chevron { .. }))
+        .count();
+    let down_arrow_count = resolved
+        .kinds
+        .iter()
+        .filter(|(_, k)| matches!(k, xenon_raster::scene::PathKind::DownArrow { .. }))
+        .count();
+    assert_eq!(
+        chevron_count, 3,
+        "drawing2.xml's three chevron step shapes"
+    );
+    assert_eq!(
+        down_arrow_count, 1,
+        "drawing3.xml's one down-arrow shape"
+    );
+}
+
+/// Pixel-level confirmation, through the real production entry point
+/// (`render_slide_png_with_theme`, the same function the CLI calls), that
+/// `downArrow`'s own cut-away top-left corner no longer paints the
+/// shape's own colorful fill -- the previous `PathKind::Rect` fallback
+/// painted that corner solid, since the whole bounding box was filled.
+///
+/// **Coordinates, independently derived from the real fixture's own raw
+/// XML** (not read back from the implementation under test): slide1's
+/// `p:graphicFrame` "Diagram 6" (`ppt/slides/_rels/slide1.xml.rels`
+/// `rId12 -> ../diagrams/data3.xml`) authors `off(4502050,207469)`; its
+/// own `ppt/diagrams/drawing3.xml` down-arrow `dsp:sp` (unrotated --
+/// `a:xfrm` carries no `rot` attribute, unlike drawing2.xml's chevrons)
+/// authors `off(2013496,2086497)`. Flattened: `(4502050+2013496,
+/// 207469+2086497) = (6515546, 2293966)` EMU -- this shape's own true
+/// local top-left corner, `RN-INV-2`'s `px = emu/9525` (the same exact
+/// conversion `real_world_ellipse_renders_as_a_true_ellipse_not_a_
+/// bounding_box`'s own doc comment cites) gives device pixel
+/// `(684.06, 240.84)`, rounded to `(684, 241)`.
+///
+/// **Not asserted as pure white**: this shape also authors a direct
+/// `a:effectLst/a:outerShdw`, and `xenon_raster::render::
+/// paint_outer_shadow`'s own doc comment discloses that every polygon
+/// `PathKind` paints its outer shadow as the shape's full rectangular
+/// `quad` silhouette, not the true polygon outline -- a pre-existing,
+/// shared limitation this ticket's fix does not touch (fixing it would
+/// need shadow rings clipped to an arbitrary polygon mask, a materially
+/// larger change touching every polygon `PathKind`, not scoped to this
+/// ticket's two new presets). That means this corner, now correctly
+/// *excluded* from the shape's own fill, still receives the shadow's own
+/// rectangular-quad tint underneath -- so this test asserts the weaker,
+/// still-conclusive claim that actually isolates the fix: the corner is
+/// no longer tinted with the shape's own saturated blue gradient fill
+/// (`b` channel meaningfully above `r`, true at every sampled point
+/// inside the old `Rect` fallback's fill), i.e. a roughly neutral
+/// (grayscale) pixel -- true of *both* plain white background and the
+/// shadow's own gray tint, false of the old wrong fill color.
+#[test]
+fn real_world_tdf125551_slide1_downarrow_top_left_corner_no_longer_paints_the_shapes_own_fill_color(
+) {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_tdf125551.pptx") else {
+        return;
+    };
+    let names = slide_part_names(&open_package(&bytes));
+    let slide1 = names
+        .iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("slide1 present");
+    let png_bytes = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (width, _height, pixels) = decode_png(&png_bytes);
+    let px = |x: u32, y: u32| -> [u8; 3] {
+        let i = ((y * width + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2]]
+    };
+    let [r, g, b] = px(684, 241);
+    assert!(
+        i16::from(b) - i16::from(r) < 15,
+        "device (684,241), this down-arrow's own cut-away top-left corner, \
+         must no longer carry the shape's own saturated blue gradient fill \
+         (got rgb({r},{g},{b}) -- a `Rect`-fallback regression would show a \
+         clearly blue-shifted color there, `b` well above `r`, matching the \
+         shape's own resolved gradient stops)"
+    );
+}
+
+// ---------------------------------------------------------------------
 // Placeholder fill *inheritance* (crate::theme::resolve_slide_fills_with_
 // chain, LR-A1 step 3's fill/style property category -- the natural next
 // step once geometry already inherited, eighth/ninth runs): a shape with

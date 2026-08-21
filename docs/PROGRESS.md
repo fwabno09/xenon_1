@@ -4,6 +4,157 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **`chevron`/`downArrow` SmartArt preset geometry** (branch
+  `fixdrive/worst08-tdf125551`, isolated worktree off `fidelity-drive/
+  integration`'s `3c37e4c`): the worst-offender ticket for `Test_Examples/
+  pptx/lo_sd_tdf125551.pptx` handed off a diagnosis ("the remaining ~13%
+  is unimplemented `a:blipFill`/photographic fills on SmartArt diagram
+  nodes") that **does not hold up on direct inspection** — this run's own
+  first step, per the ticket's own "confirm this diagnosis... verify
+  yourself" instruction. Direct `zipfile`+regex inspection of the whole
+  extracted package found **zero** `blipFill`/`p:pic`/`r:embed` anywhere
+  in it (no `ppt/media/` directory at all), and `docs/PROGRESS.md`'s own
+  Hundred-thirty-seventh run already recorded, from a full 13-fixture
+  corpus survey, that `lo_sd_tdf125551` is one of the twelve fixtures
+  whose `dsp:sp` shapes use only `a:solidFill`/`a:gradFill`/no fill —
+  `poi_smartart-simple` is the *only* fixture in the whole corpus with a
+  diagram blipFill. The ticket's diagnosis appears to have been
+  transposed from that unrelated fixture. Flagged rather than silently
+  substituted.
+
+  **Root-caused the real gap directly against real PowerPoint's own
+  export**, not assumed: rendered the fixture (pre-existing binary,
+  `xenon.exe render --slide 1 --scale 1.0`) and exported the same slide
+  from real PowerPoint via inline PowerShell COM automation
+  (`AutomationSecurity = msoAutomationSecurityForceDisable`), then
+  visually compared crops of each of the fixture's four SmartArt
+  sub-diagrams. Two of its `ppt/diagrams/drawing*.xml` parts author
+  presets this engine's `xenon_core::shape_kind::preset_name_kind` had no
+  match arm for at all — the identical "unrecognized preset, silent
+  `PathKind::Rect` bounding-box fallback" failure mode every prior
+  preset-geometry round already closed for other presets, confirmed
+  visually: `drawing2.xml`'s three `chevron` "basic process" step shapes
+  (each `<a:prstGeom prst="chevron"><a:avLst/></a:prstGeom>`, a
+  `gradFill`, and a 90°-rotated `dsp:xfrm`) merged into one solid
+  rectangular bar with no notches at all; `drawing3.xml`'s one
+  `downArrow` shape painted as a small plain rectangle instead of an
+  arrow. `drawing3.xml`'s `funnel` shape (the diagram's single largest
+  shape, also unrecognized, also falls to `Rect`) and `drawing1.xml`'s
+  `blockArc` (a thin `noFill`+stroke-only ring, mostly off-canvas per its
+  own negative `off`) are the same failure mode but **out of scope this
+  round** — see "Not done" below.
+
+  **Implemented both presets, reusing the exact machinery every prior
+  preset round established**, not a new subsystem: fetched
+  `presetShapeDefinitions.xml`'s own `<chevron>`/`<downArrow>` elements,
+  hand-derived their real formulas (`xenon_raster::scene::PathKind::
+  arrow_shape_points`'s own doc comment carries the full account),
+  and wired them through the identical three-point chain every preset
+  since round 5 uses: a new `PathKind::Chevron{adj}`/`PathKind::
+  DownArrow{adj1,adj2}` variant pair (`crates/xenon-raster/src/
+  scene.rs`), a new `arrow_shape_points(w,h) -> Option<Vec<(f32,f32)>>`
+  method (mirrors `snip_points`'s own w/h-formula, variable-vertex-count,
+  centered-`[-1,1]^2`-frame shape exactly — a *new* method rather than
+  folding into `snip_points`/`arrow_points`, since neither existing
+  family's own name or fetched-formula account fits an unrelated preset
+  family), a new `preset_name_kind` match arm (`crates/xenon-core/src/
+  shape_kind.rs`) reading `adj`/`adj1`/`adj2` through the existing
+  `extract_adj_guide_value`/`extract_named_adj_guide_value` helpers, and
+  a new `render.rs` match arm (`crates/xenon-raster/src/render.rs`)
+  routing through the exact same `fill_quad_polygon`/
+  `fill_quad_polygon_gradient`/`fill_quad_polygon_image`/
+  `stroke_quad_polygon` primitives the `Snip1Rect`/`Snip2SameRect` arm
+  already uses — zero new raster primitive, zero new decode path.
+  `chevron`'s own `maxAdj = */ 100000 w ss` and `downArrow`'s own
+  `maxAdj2 = */ 100000 h ss` clamps are genuinely aspect-ratio-dependent
+  (not a flat `100000` ceiling like most single-guide presets), confirmed
+  against the fetched `<a:gdLst>`, not assumed symmetric with
+  `roundRect`'s own `adj`.
+
+  **Tests, red-then-green**: `xenon-raster`'s `scene.rs` gains eight new
+  cases (`arrow_shape_points_returns_none_for_degenerate_input`, two
+  hand-verified-formula cases, two aspect-ratio-dependent-clamp cases,
+  and one real-fixture case cross-checking the chevron's own notch/tip
+  device coordinates against its adjacent `round2SameRect` sibling's own
+  authored extent as an internal consistency check) — `cargo test -p
+  xenon-raster --lib`: **271 passed, 0 failed**. `xenon-core`'s
+  `shape_kind.rs` gains four new `prst_geom_kind` cases (default-guide
+  and explicit-override, both presets) — `cargo test -p xenon-core
+  --lib`: **860 passed, 0 failed**. `render_e2e.rs` gains two new
+  real-fixture cases: `real_world_tdf125551_slide1_chevron_and_downarrow_
+  diagram_shapes_classify_correctly` (kind-count, mirrors
+  `real_world_ellipse_renders_as_a_true_ellipse_not_a_bounding_box`'s own
+  technique) and `real_world_tdf125551_slide1_downarrow_top_left_corner_
+  no_longer_paints_the_shapes_own_fill_color` (a real pixel check at a
+  hand-derived device coordinate, through the full production
+  `render_slide_png_with_theme` path) — both pass. `cargo build
+  --workspace`: clean (all ten crates + two tools).
+
+  **Before/after, measured fresh** (real PowerPoint 16.0 COM export vs.
+  `xenon render --slide 1 --scale 1.0`, both resized to the reference's
+  own 1280x960 export size, task's own specified metric — `pct = 100 *
+  (abs(ref-xen).sum(axis=2) > 20).sum() / size`, **not** the 13.12%
+  figure the ticket handed off, which this run could not reproduce with
+  this metric even at the pre-fix baseline and does not vouch for):
+  **15.2493% -> 15.1788%** whole-slide (a small but real net
+  improvement: -0.0705pp). Region-cropped measurement (isolating the
+  fixed shapes from unrelated noise elsewhere on the slide) shows the
+  real signal the whole-slide number dilutes: the chevron bar's own
+  crop **23.772% -> 22.984%** (-0.788pp, ~9% of the slide's area). The
+  down-arrow's own tiny crop moved slightly the *other* way (**38.075%
+  -> 38.225%**, +0.150pp) — disclosed, not hidden, and traced to a
+  **pre-existing, shared, out-of-scope** limitation this fix newly
+  exposes rather than introduces: `xenon_raster::render::
+  paint_outer_shadow`'s own doc comment already discloses that every
+  polygon `PathKind` paints its `a:effectLst/a:outerShdw` as the shape's
+  full rectangular `quad` silhouette, not its true polygon outline. Both
+  `chevron`/`downArrow` author a direct `outerShdw`; before this fix the
+  whole rectangular box was solid-filled anyway (hiding the rectangular
+  shadow underneath completely); after this fix the shape's own true
+  notch/corner cutouts are correctly unfilled, letting that pre-existing
+  rectangular shadow tint (confirmed empirically: RGB(166,166,166) on a
+  white background, exactly `255*(1-0.35)` for this fixture's own
+  authored 35%-alpha black shadow) show through where the box no longer
+  covers it. Fixing shadow-follows-true-silhouette is a materially larger
+  change (clipping the existing ring-based blur reconstruction to an
+  arbitrary polygon mask) touching *every* polygon `PathKind`
+  (`RightArrow`/`Snip1Rect`/`Diamond`/...), not scoped to this ticket's
+  two new presets — correctly out of scope here, not a regression this
+  round's own fix is responsible for.
+
+  **Not done, disclosed** (real, substantial, separately-scoped
+  remaining gaps on this exact fixture — this ticket's own "iterate
+  until genuinely minimized, not necessarily 0%" allowance, not an
+  excuse): (1) **`funnel`** (`drawing3.xml`, this diagram's single
+  largest shape by area, ~10% of the whole slide) — still unimplemented;
+  its own fetched `<funnel>` preset needs real elliptical-arc geometry
+  driven by `at2`/`cos`/`sin`/`mod` (atan2/hypot) ECMA guide ops this
+  engine has no deterministic evaluator for anywhere yet (every existing
+  arc-flattening site, e.g. `PathKind::disk_points`, only ever sweeps
+  *fixed*, not per-shape-computed, angles through the existing
+  fixed-point `sincos_60kdeg` table) — a materially larger, separate
+  undertaking, not attempted this round rather than shipped
+  under-verified. (2) **Text wrapping inside a `dsp:txBody` label** —
+  `crate::diagram`'s own module doc comment already discloses "no real
+  re-anchored text box (no wrap...)"; this fixture's list diagram
+  (`drawing1.xml`, ~25% of the whole slide, the single largest remaining
+  contributor by weighted area) authors long labels real PowerPoint wraps
+  onto two lines that this engine still paints as one, a pre-existing,
+  already-disclosed, separate gap, unchanged by this round. (3)
+  `blockArc` (`drawing1.xml`) and `round2SameRect` (`drawing2.xml`) stay
+  on the `Rect` fallback too — confirmed low-impact for this specific
+  fixture (the former is `noFill`+thin-stroke-only and sits mostly
+  off-canvas per its own negative authored `off`; the latter's own
+  region-cropped diff showed `0.000` delta before this round even
+  touched the adjacent chevrons, meaning real PowerPoint's own render of
+  those bars is not visibly distinguishable from this engine's existing
+  fallback at this fixture's specific authored dimensions/alpha) — not
+  implemented, disclosed rather than silently left for a future reader
+  to rediscover.
+
+  Committed on `fixdrive/worst08-tdf125551` (branched off
+  `fidelity-drive/integration`'s `3c37e4c` — not yet merged back).
+
 - **Fidelity-drive integration** (branch `fidelity-drive/integration`,
   isolated worktree off `b7a5b93`, 2026-08-20): merged all ten of this
   session's feature branches into one branch for the 135-fixture
