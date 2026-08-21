@@ -38,7 +38,8 @@ use xenon_xml::rawtree::RawTree;
 use xenon_layout::color::{densify_gradient_stops, ResolvedColor};
 
 use crate::chart::{
-    format_value_micros, load_chart, ChartKind, LegendPos, RawChart, VALUE_MICROS_SCALE,
+    format_value_micros, load_chart, ChartBgFill, ChartKind, LegendPos, RawChart,
+    VALUE_MICROS_SCALE,
 };
 use crate::diagram::{resolve_slide_diagrams, ResolvedDiagramShape};
 use crate::fonts::{
@@ -46,8 +47,8 @@ use crate::fonts::{
     FontFamily, CARLITO_REGULAR,
 };
 use crate::image::{
-    resolve_slide_background_image, resolve_slide_images, resolve_slide_ole_preview_images,
-    resolve_slide_run_texture_fills,
+    fill_rect_as_crop, resolve_embed_bytes, resolve_slide_background_image, resolve_slide_images,
+    resolve_slide_ole_preview_images, resolve_slide_run_texture_fills,
 };
 use crate::presentation::{
     presentation_raw_tree, slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU,
@@ -1346,6 +1347,24 @@ pub fn resolve_slide_scene_with_theme(
     // the first matching entry wins, never a silent overwrite.
     images.extend(crate::ole_fallback::resolve_slide_ole_fallback_images(
         tree, part_name, &package,
+    ));
+
+    // Chart-own background pictures (`c:chartSpace/c:spPr`, `c:plotArea/
+    // c:spPr` — `crate::chart::ChartBgFill::Picture`): resolved here,
+    // alongside every other picture-bytes source that feeds the slide's
+    // shared `images` vec, so `xenon_raster::render::paint_scene`'s own
+    // per-shape `images.iter().find(...)` lookup finds a chart
+    // background's own synthesized shape (`chart_paint_additions`'s own
+    // `ChartPaintCtx::background_rect`) the identical way it already finds
+    // an ordinary `p:pic`'s. Same disjoint-id, additive `extend` posture
+    // as the two calls just above: a chart frame's own id
+    // (`resolve_slide_chart_background_images`'s own doc comment) never
+    // collides with a `p:pic`/OLE-preview id.
+    images.extend(resolve_slide_chart_background_images(
+        &lifted.tree,
+        &package,
+        part_name,
+        &charts,
     ));
 
     // `p:cSld/p:controls` (ActiveX form controls) -- `crate::activex`'s
@@ -3404,6 +3423,68 @@ pub fn resolve_slide_charts(
         .collect()
 }
 
+/// [`crate::chart::ChartBgFill::Picture`]'s own rid -> real media-part
+/// bytes, for every chart on this slide whose `c:chartSpace/c:spPr` or
+/// `c:plotArea/c:spPr` authors a picture fill — [`crate::image::
+/// resolve_embed_bytes`]'s own `(source part, rel id)` rid-chase, the
+/// identical mechanism [`crate::image::resolve_slide_images`]'s own
+/// shape-`a:blipFill` branch already uses, just keyed by the **chart
+/// part's own** rel graph (`ppt/charts/_rels/chartN.xml.rels`), not the
+/// slide's — that is where a chart's own `r:embed` is actually declared
+/// (mirrors [`load_chart`]'s own two-hop navigation: slide rel id -> chart
+/// part name -> the id declared inside *that* part).
+///
+/// Two fixed, caller-predictable ids per chart (never [`ChartPaintCtx::
+/// next_id`]'s own per-instance counter, which [`chart_paint_additions`]
+/// only assigns once it actually runs, one layer up from this function):
+/// the chart's own `frame_id` for `chart_space_bg` (the same "reuse the
+/// frame's own id directly" precedent [`crate::image::
+/// resolve_ole_fallback_pic_bytes`]'s own caller already establishes for
+/// an OLE frame's fallback picture) and `frame_id.child_key(
+/// CHART_PLOT_BG_ID_SUFFIX)` for `plot_area_bg` — a fixed suffix, never
+/// colliding with `:ch{N}`'s own counter-generated ids.
+///
+/// Additive: merges into the slide's shared `images` vec the identical
+/// way [`resolve_slide_ole_preview_images`]/[`crate::ole_fallback::
+/// resolve_slide_ole_fallback_images`] already do. A chart with no
+/// picture-fill background, an unresolvable/dangling rid, or a resolved
+/// target part the package doesn't actually contain contributes no entry
+/// for that fill — never fabricated bytes, same posture every other
+/// resolver in this module already has.
+fn resolve_slide_chart_background_images(
+    tree: &ShapeTree,
+    package: &Package,
+    slide_part_name: &str,
+    charts: &[(ObjectId, RawChart)],
+) -> Vec<(ObjectId, Vec<u8>, ImageCrop)> {
+    let mut out = Vec::new();
+    for (frame_id, chart_rid) in slide_chart_frames(tree) {
+        let Some((_, chart)) = charts.iter().find(|(id, _)| *id == frame_id) else {
+            continue;
+        };
+        let Some(chart_part_name) = package
+            .rel_graph()
+            .edge(slide_part_name, &chart_rid)
+            .and_then(|e| e.navigable_target())
+        else {
+            continue;
+        };
+        if let Some(ChartBgFill::Picture { rid, stretch_rect }) = &chart.chart_space_bg {
+            if let Some(bytes) = resolve_embed_bytes(package, chart_part_name, rid) {
+                let crop = fill_rect_as_crop(*stretch_rect).unwrap_or(ImageCrop::NONE);
+                out.push((frame_id, bytes, crop));
+            }
+        }
+        if let Some(ChartBgFill::Picture { rid, stretch_rect }) = &chart.plot_area_bg {
+            if let Some(bytes) = resolve_embed_bytes(package, chart_part_name, rid) {
+                let crop = fill_rect_as_crop(*stretch_rect).unwrap_or(ImageCrop::NONE);
+                out.push((frame_id.child_key(CHART_PLOT_BG_ID_SUFFIX), bytes, crop));
+            }
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------
 // Chart geometry + paint (`xenon_core::chart`'s own raw parse -> real
 // bar/wedge/line/marker/gridline/legend/label geometry, the exact
@@ -3426,6 +3507,15 @@ pub fn resolve_slide_charts(
 /// constant serves both the wedge fan's center point and the radar
 /// polygon's own maximum vertex radius.
 const CHART_BOX_HALF_FRAC: i32 = 50_000;
+
+/// [`ObjectId::child_key`]'s own fixed suffix for a chart's `c:plotArea/
+/// c:spPr` picture-fill background shape — see
+/// [`resolve_slide_chart_background_images`]'s own doc comment for why
+/// this needs to be a fixed, caller-predictable id rather than
+/// [`ChartPaintCtx::next_id`]'s own per-instance counter (`:ch{N}`, which
+/// this string can never collide with — a leading `:ch` immediately
+/// followed by a non-digit is not a form that counter ever produces).
+const CHART_PLOT_BG_ID_SUFFIX: &str = ":chbg-plot";
 
 /// A full turn, in ECMA-376's own 60000ths-of-a-degree rotation unit —
 /// [`sincos_60kdeg`]'s own input domain, reused here (not re-derived) for
@@ -3781,6 +3871,32 @@ impl ChartPaintCtx<'_> {
         });
         self.fills.push((id, fill));
         id
+    }
+
+    /// [`Self::fill_rect`]'s own picture-fill sibling: a plain axis-
+    /// aligned rect at a caller-chosen FIXED `id` (never [`Self::
+    /// next_id`]'s own counter) and **no** `fills`/`kinds` entry of its
+    /// own — `xenon_raster::render::paint_scene`'s own per-shape `images`
+    /// lookup paints whatever the caller already resolved into the
+    /// slide's shared `images` vec at that same id (`crate::render::
+    /// resolve_slide_chart_background_images`, called one layer up,
+    /// *before* [`chart_paint_additions`] even runs — the id has to be
+    /// fixed and caller-predictable precisely because that resolution
+    /// happens too early to see any counter this function would otherwise
+    /// mint). A plain [`ResolvedShape`] with no `fills`/`images` entry at
+    /// all (an unresolvable picture) simply paints nothing, the same
+    /// "never fabricated" default every other unresolved paint parameter
+    /// in this crate already has.
+    fn background_rect(&mut self, id: ObjectId, x0: i64, y0: i64, x1: i64, y1: i64) {
+        self.shapes.push(ResolvedShape {
+            id,
+            transform: Affine2Fx::IDENTITY,
+            local_off: (x0.min(x1), y0.min(y1)),
+            local_ext: ((x1 - x0).abs(), (y1 - y0).abs()),
+            rot_60kdeg: 0,
+            flip_h: false,
+            flip_v: false,
+        });
     }
 
     /// One axis-aligned gridline (`x0==x1` or `y0==y1`) — the identical
@@ -4678,6 +4794,46 @@ fn chart_paint_additions(
             styles: &mut styles,
             glyph_runs: &mut glyph_runs,
         };
+
+        // Chart-own background fills (`c:chartSpace/c:spPr` over the
+        // whole `frame`, `c:plotArea/c:spPr` over just `plot`) -- painted
+        // BEFORE any data geometry below, matching real PowerPoint's own
+        // paint order (confirmed against `poi_chart-picture-bg.pptx`'s
+        // real PowerPoint export: its photo sits fully behind every bar/
+        // axis/legend/title). A solid color resolves and paints directly
+        // here, through the same [`resolve_chart_color`] every series/
+        // legend swatch color already goes through (`Some(color)` never
+        // reaches that function's own accent-cycle fallback, since that
+        // only triggers on `None` -- [`crate::chart::ChartBgFill`]'s own
+        // doc comment). A picture fill's own bytes were already resolved
+        // into the slide's shared `images` vec one layer up
+        // (`resolve_slide_chart_background_images`, called alongside
+        // `resolve_slide_charts` itself, well before this function runs)
+        // -- [`ChartPaintCtx::background_rect`] only needs to synthesize
+        // the matching shape, at the same fixed id that resolution used.
+        if let Some(bg) = &chart.chart_space_bg {
+            match bg {
+                ChartBgFill::Solid(color) => {
+                    let rgba = resolve_chart_color(Some(color), 0, clr_map, scheme);
+                    ctx.fill_rect(frame.0, frame.1, frame.2, frame.3, rgba);
+                }
+                ChartBgFill::Picture { .. } => {
+                    ctx.background_rect(*frame_id, frame.0, frame.1, frame.2, frame.3);
+                }
+            }
+        }
+        if let Some(bg) = &chart.plot_area_bg {
+            match bg {
+                ChartBgFill::Solid(color) => {
+                    let rgba = resolve_chart_color(Some(color), 0, clr_map, scheme);
+                    ctx.fill_rect(plot.0, plot.1, plot.2, plot.3, rgba);
+                }
+                ChartBgFill::Picture { .. } => {
+                    let id = frame_id.child_key(CHART_PLOT_BG_ID_SUFFIX);
+                    ctx.background_rect(id, plot.0, plot.1, plot.2, plot.3);
+                }
+            }
+        }
 
         match chart.kind {
             ChartKind::BarCol { horizontal } => {

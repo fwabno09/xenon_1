@@ -4,6 +4,92 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Chart-own picture background fill** (branch
+  `fixdrive/worst04-chartpicturebg`, isolated worktree off
+  `fidelity-drive/integration` @ `3c37e4c`): closes the exact gap that
+  integration's own "Chart-own background fills... are not read at all"
+  note (below) named for `poi_chart-picture-bg.pptx` specifically.
+
+  **What's authored** (`ppt/charts/chart1.xml`, confirmed by unzipping the
+  real fixture): `c:chartSpace/c:spPr` is `<a:blipFill><a:blip
+  r:embed="rId3"/><a:stretch><a:fillRect/></a:stretch></a:blipFill>` (a
+  photo, `../media/image1.jpg`, stretched full-bleed across the *whole*
+  chart frame — axes/legend/title area included, not just the plot
+  rectangle) plus an `a:ln` border; `c:plotArea/c:spPr` is plain
+  `a:noFill`. Confirmed against a fresh real-PowerPoint-16.0 export this
+  fixture was never a texture/pattern fill (unlike its `poi_chart-
+  texture-bg.pptx` sibling, not this branch's own scope) — a genuine
+  `a:blipFill`, exactly what its filename implies.
+
+  **The fix**: `crates/xenon-core/src/chart.rs` — `RawChart` grows two new
+  fields, `chart_space_bg`/`plot_area_bg: Option<ChartBgFill>`
+  (`Solid(FillColorRef)` or `Picture { rid, stretch_rect }`), read by a
+  new `sp_pr_bg_fill` off each of `c:chartSpace`'s and `c:plotArea`'s own
+  direct `c:spPr` child (`c:chartSpace` IS `parse_chart_space`'s own tree
+  root). `crates/xenon-core/src/render.rs` — a new
+  `resolve_slide_chart_background_images` resolves a `Picture` variant's
+  `r:embed` to real media-part bytes via the *existing*
+  `crate::image::resolve_embed_bytes`/`fill_rect_as_crop` rid-chase and
+  Pct1000-inset-to-crop algebra (the identical machinery an ordinary
+  shape's own direct `a:blipFill` already resolves through), merged
+  additively into the slide's shared `images` vec at two fixed,
+  caller-predictable ids (the chart frame's own id for `chart_space_bg`,
+  the same "reuse the frame's own id" precedent
+  `resolve_ole_fallback_pic_bytes`'s own caller already established for an
+  OLE frame's fallback picture; `frame_id.child_key(":chbg-plot")` for
+  `plot_area_bg`) — zero new `xenon_raster` API surface, since
+  `paint_scene`'s own per-shape `images.iter().find(...)` lookup already
+  paints whatever it finds at a shape's id regardless of whether that
+  shape has a `fills` entry. `chart_paint_additions` synthesizes the
+  matching background shape(s) — `ChartPaintCtx::background_rect` (new;
+  `Solid` instead reuses the existing `fill_rect` + `resolve_chart_color`
+  unchanged) — immediately after constructing its `ChartPaintCtx` and
+  strictly *before* the `match chart.kind` data-geometry dispatch, so the
+  picture always paints behind every bar/axis/legend/title, matching real
+  PowerPoint's own stacking order.
+
+  **Not chased in this same slice, disclosed rather than silently
+  dropped**: `c:spPr`'s own `a:ln` border (this fixture's chart also has a
+  themed accent1-colored 28575-EMU outline around the whole frame) is
+  still unpainted — a real, visible gap, but a separate concern (stroke
+  color *and* width plumbing, not fill resolution) from what this branch
+  was scoped to close, and a small fraction of the fixture's own total
+  pixel count next to what turned out to be the *dominant* remaining
+  contributor once the background itself was fixed: this fixture's own
+  bar-chart geometry hits the same pre-existing, already-disclosed
+  `nice_ceil` value-axis auto-scale approximation gap every other bar/
+  line/scatter chart in this codebase already has (real PowerPoint's axis
+  tops out at 6 for this fixture's own data max of exactly 5.0 — one more
+  "nice" step past an exact match, the identical padding behavior
+  `subsystem/charts`' own PROGRESS entry already measured and disclosed
+  on `poi_line-chart.pptx`), plus ordinary JPEG-decode/AA floor noise
+  across the photo itself.
+
+  **Verified against real PowerPoint 16.0** (COM automation,
+  `AutomationSecurity = msoAutomationSecurityForceDisable`, 1280x720 PNG
+  export at render scale 1.0; metric: `pct = 100 * (abs(ref-xen).sum(
+  axis=2) > 20).sum() / size`, freshly re-measured on this branch's own
+  build, not assumed from the integration branch's own prior number):
+
+  | fixture | before (this branch's own baseline) | after |
+  |---|---|---|
+  | poi_chart-picture-bg | 50.05% | **14.57%** |
+
+  The 50.05% baseline matches `fidelity-drive/integration`'s own
+  previously-recorded number for this fixture exactly (see the
+  `subsystem/charts` entry below) — confirms the gap was still live going
+  into this branch, not already closed by a sibling.
+
+  **Tests**: 5 new unit tests in `crates/xenon-core/src/chart.rs`
+  (`parse_chart_space_reads_the_real_picture_bg_fixtures_blip_fill` byte-
+  for-byte against this fixture's own real `c:spPr` pair,
+  `..._reads_a_solid_chart_space_background`, `..._reads_a_picture_fill_
+  with_authored_stretch_insets`, `..._bg_is_none_for_nofill_and_for_a_
+  gradient_fill`, `..._bg_is_none_when_no_sppr_is_authored_at_all`) — all
+  861 existing `xenon-core` unit tests plus all 7 `chart_e2e.rs` real-
+  fixture tests (including the sibling `poi_chart-slide-bg.pptx` coverage)
+  still pass unchanged. `cargo build --workspace` clean.
+
 - **Fidelity-drive integration** (branch `fidelity-drive/integration`,
   isolated worktree off `b7a5b93`, 2026-08-20): merged all ten of this
   session's feature branches into one branch for the 135-fixture
