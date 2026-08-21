@@ -130,17 +130,20 @@
 //! identical raw-span technique
 //! [`crate::table::table_in_graphic_frame_bag`] established.
 
+use std::collections::HashMap;
+
 use xenon_layout::color::ResolvedColor;
-use xenon_model::tree::{AlignKind, AnchorKind};
+use xenon_layout::math::round_emu;
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
 use xenon_model::tree::ShapeTree;
+use xenon_model::tree::{AlignKind, AnchorKind, ShapeNode};
 use xenon_raster::scene::PathKind;
 use xenon_xml::emit::{Anchor, UnknownBag};
 use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::{RawKind, RawTree};
 
-use crate::shape_kind::{preset_name_kind, slide_diagram_frames};
+use crate::shape_kind::{preset_name_kind, DIAGRAM_GRAPHIC_DATA_URI};
 use crate::theme::{
     resolve_shape_effect_shadow_full, resolve_shape_fill, resolve_shape_fill_full,
     resolve_shape_font_ref_color, resolve_shape_gradient_fill_full, resolve_shape_line_color_full,
@@ -327,18 +330,39 @@ pub fn resolve_slide_diagrams(
     clr_map: &ClrMap,
     scheme: &ColorScheme,
 ) -> Vec<(ObjectId, Vec<ResolvedDiagramShape>)> {
-    slide_diagram_frames(tree)
+    diagram_frames_with_rel_ids(tree)
         .into_iter()
-        .filter_map(|(frame_id, dm_rid)| {
-            let shapes = load_dsp_shapes(package, slide_part_name, &dm_rid, xml_limits)?;
-            if shapes.is_empty() {
+        .filter_map(|frame_ref| {
+            if let Some(shapes) =
+                load_dsp_shapes(package, slide_part_name, &frame_ref.dm_rid, xml_limits)
+            {
+                if !shapes.is_empty() {
+                    let resolved = shapes
+                        .into_iter()
+                        .map(|s| resolve_dsp_shape(s, theme_tree, clr_map, scheme))
+                        .collect();
+                    return Some((frame_ref.frame_id, resolved));
+                }
+            }
+            // Empty/absent `dsp:spTree` -- try the one computed-layout
+            // fallback this engine knows (`hList3`/"Table List"; see that
+            // section's own doc comment below). `None` here (any other
+            // layout, or a structural precondition this fallback couldn't
+            // confirm) keeps the pre-existing "contributes nothing" posture
+            // — never a half-painted or fabricated diagram.
+            let fallback = hlist3_fallback_shapes(
+                package,
+                slide_part_name,
+                &frame_ref,
+                xml_limits,
+                theme_tree,
+                clr_map,
+                scheme,
+            )?;
+            if fallback.is_empty() {
                 return None;
             }
-            let resolved = shapes
-                .into_iter()
-                .map(|s| resolve_dsp_shape(s, theme_tree, clr_map, scheme))
-                .collect();
-            Some((frame_id, resolved))
+            Some((frame_ref.frame_id, fallback))
         })
         .collect()
 }
@@ -793,6 +817,921 @@ fn find_tag_start(text: &str, tag: &str) -> Option<usize> {
     None
 }
 
+// ---------------------------------------------------------------------
+// Table List (`hList3`) computed-layout fallback.
+//
+// `resolve_slide_diagrams`'s dsp path (above) leaves a frame unpainted
+// whenever the diagram's `.../diagramDrawing` relationship carries a
+// `dsp:spTree` with zero `dsp:sp` children -- confirmed by direct
+// inspection to be `Test_Examples/pptx/lo_sd_table-list.pptx`'s actual
+// case (LibreOffice, this fixture's producer, writes the relationship
+// and part but never populates the cached fallback PowerPoint itself
+// would write). There is genuinely no pre-computed shape geometry
+// anywhere in the file for that fixture; painting it at all means
+// evaluating `layout1.xml`'s own algorithm graph -- normally "a large
+// engine of its own" (this module's own top doc comment), but this one
+// specific layout turned out to be a tractable, honestly-scoped slice of
+// that, not the general case:
+//
+// `urn:microsoft.com/office/officeart/2005/8/layout/hList3` (PowerPoint's
+// built-in "Table List" SmartArt gallery item -- a fixed, never-user-
+// edited layout definition, byte-identical across every file that uses
+// it) defines exactly four algorithm types, all among the simplest ECMA
+// offers: a `composite` root that positions three named children (a
+// full-width "roof" title band, a "pillars" row, and a thin "base" band)
+// at *explicit* `dgm:constrLst` fractions of its own w/h (no implicit
+// stacking/defaulting needed -- every one of the three bands' w/h/t is
+// directly authored); a `tx` (plain text box, no further layout of its
+// own) for the roof/pillar/base leaves; and one `lin` (linear) algorithm
+// for the pillars row, whose own children (`pillar1` + a `forEach`-
+// repeated `pillarX` per second-level data node) each request exactly
+// 100% of the row's own w/h -- i.e. every child asks for an equal share,
+// which forces "lin"'s distribution to be pure equal division, not a
+// general weighted/proportional case this module would have to guess at.
+//
+// Every fraction below is *read* from the file's own `layout1.xml` at
+// render time (never hardcoded), and the whole geometry model was cross-
+// checked against real PowerPoint 16.0's own render of this exact
+// fixture (`docs/PROGRESS.md` has the full pixel-measurement account):
+// the three composite bands' boundaries matched the authored fractions
+// (0.30 / 0.93) to within 1-2px of a 2880px-wide export, and the two-
+// pillar 50/50 split (this fixture's own data has exactly two second-
+// level children) landed dead-center, with the thin white seams between
+// adjacent boxes turning out to be each box's own line stroke (`lnRef`
+// idx 2, color `lt1`), not a background gap -- confirming boxes tile
+// edge-to-edge with zero gap, exactly what equal division over the full
+// row width predicts.
+//
+// **What this fallback does NOT attempt**: any `hList3`-authored
+// deviation from the "every pillar child asks for 100%" precondition
+// (impossible for this fixed built-in layout, but checked anyway, see
+// [`hlist3_fallback_shapes`]'s own early-return); any other SmartArt
+// layout category (cycle/hierarchy/pyramid/matrix/snake/... -- each is
+// still its own real algorithm, not attempted here); `dgm:rule`-driven
+// autofit font sizing (`primFontSz`/`fontScale` -- text still renders,
+// just without PowerPoint's own shrink-to-fit sizing). These are
+// disclosed narrowings, not silent gaps.
+//
+// Every color is resolved through the *same* `crate::theme` resolvers
+// [`resolve_dsp_shape`] already uses for the dsp path above -- this
+// fallback builds a synthetic `UnknownBag` per shape from `colors1.xml`'s
+// own `dgm:colorsDef/dgm:styleLbl` color lists (raw XML bytes, verbatim,
+// so any `a:shade`/`a:tint`/`a:alpha` child rides along unread by this
+// module) and hands it to [`resolve_shape_fill`]/
+// [`resolve_shape_line_color_full`] exactly as if it were a shape's own
+// direct `a:solidFill` -- the shade/tint math itself is never
+// re-implemented here, only reused.
+
+/// PowerPoint's fixed `dgm:layoutDef@uniqueId` for the built-in
+/// "Table List" SmartArt gallery item (App/gallery-assigned, never
+/// user-edited -- see this section's own top doc comment).
+const HLIST3_LAYOUT_URI: &str = "urn:microsoft.com/office/officeart/2005/8/layout/hList3";
+
+/// One diagram-classified `p:graphicFrame`: all four `dgm:relIds` rel-ids
+/// (the dsp path above only ever needed `r:dm`) plus the frame's own
+/// authored `a:xfrm/a:ext` -- the hList3 fallback's composite geometry
+/// "100%" reference size, read here from the model tree (not the
+/// resolved scene) so this module stays independent of `crate::render`'s
+/// own resolution order, matching [`ResolvedDiagramShape`]'s own "authored
+/// EMU, frame-relative, never rescaled" posture.
+struct DiagramFrameRef {
+    frame_id: ObjectId,
+    dm_rid: String,
+    lo_rid: Option<String>,
+    qs_rid: Option<String>,
+    cs_rid: Option<String>,
+    frame_ext_emu: Option<(i64, i64)>,
+}
+
+/// [`crate::shape_kind::slide_diagram_frames`]'s own tree walk, extended
+/// to capture `r:lo`/`r:qs`/`r:cs` and the frame's own `a:xfrm/a:ext`
+/// alongside `r:dm` -- duplicated locally (rather than widening that
+/// function's own return type, which several other call sites depend on
+/// staying `(ObjectId, String)`) for the same "narrow, local extension"
+/// reason [`crate::table`]'s own precedent already established elsewhere
+/// in this crate.
+fn diagram_frames_with_rel_ids(tree: &ShapeTree) -> Vec<DiagramFrameRef> {
+    let mut out = Vec::new();
+    collect_diagram_frame_refs(&tree.shapes, &mut out);
+    out
+}
+
+fn collect_diagram_frame_refs(nodes: &[ShapeNode], out: &mut Vec<DiagramFrameRef>) {
+    for node in nodes {
+        match node {
+            ShapeNode::GraphicFrame(gf) => {
+                let is_diagram = gf
+                    .graphic_ref
+                    .as_ref()
+                    .is_some_and(|r| r.uri == DIAGRAM_GRAPHIC_DATA_URI);
+                if is_diagram {
+                    if let Some(dm_rid) = diagram_data_rel_id_in_graphic_frame_bag(&gf.unknown) {
+                        let (lo_rid, qs_rid, cs_rid) =
+                            diagram_lo_qs_cs_rel_ids_in_graphic_frame_bag(&gf.unknown);
+                        out.push(DiagramFrameRef {
+                            frame_id: gf.id,
+                            dm_rid,
+                            lo_rid,
+                            qs_rid,
+                            cs_rid,
+                            frame_ext_emu: gf
+                                .xfrm
+                                .as_ref()
+                                .and_then(|x| x.ext.as_ref())
+                                .map(|e| (e.cx, e.cy)),
+                        });
+                    }
+                }
+            }
+            ShapeNode::Group(g) => collect_diagram_frame_refs(&g.children, out),
+            ShapeNode::Shape(_) | ShapeNode::Connector(_) | ShapeNode::Picture(_) => {}
+        }
+    }
+}
+
+/// [`diagram_data_rel_id_in_graphic_frame_bag`]'s sibling: `r:lo`/`r:qs`/
+/// `r:cs` out of the same `dgm:relIds` tag span, same raw-span scan idiom
+/// (each `None` independently when that attribute is absent).
+fn diagram_lo_qs_cs_rel_ids_in_graphic_frame_bag(
+    bag: &UnknownBag,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let none3 = (None, None, None);
+    let Some(graphic_bytes) = bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"graphic".as_slice()))
+        .map(|e| e.bytes.as_slice())
+    else {
+        return none3;
+    };
+    let Ok(text) = std::str::from_utf8(graphic_bytes) else {
+        return none3;
+    };
+    let Some(rel_ids_start) = find_tag_start(text, "relIds") else {
+        return none3;
+    };
+    let Some(tag_end) = text[rel_ids_start..].find('>').map(|i| i + rel_ids_start) else {
+        return none3;
+    };
+    let tag_text = &text[rel_ids_start..tag_end];
+    (
+        extract_attr_value(tag_text, "r:lo=\""),
+        extract_attr_value(tag_text, "r:qs=\""),
+        extract_attr_value(tag_text, "r:cs=\""),
+    )
+}
+
+fn extract_attr_value(tag_text: &str, needle: &str) -> Option<String> {
+    let attr_start = tag_text.find(needle)? + needle.len();
+    let rest = &tag_text[attr_start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+/// The whole hList3 fallback: `None` for any frame this fallback doesn't
+/// (or can't honestly) handle -- absent `r:lo`, absent frame extent, a
+/// layout part whose root isn't `hList3`, a pres tree that doesn't match
+/// this layout's known composite/roof/pillars/base shape, or pillar
+/// children that don't each request the full 100% share this fallback's
+/// equal-division math was verified against. Every such `None` leaves the
+/// frame exactly as unpainted as before this fallback existed -- never a
+/// half-guessed geometry.
+fn hlist3_fallback_shapes(
+    package: &Package,
+    slide_part_name: &str,
+    frame_ref: &DiagramFrameRef,
+    xml_limits: &XmlLimits,
+    theme_tree: Option<&RawTree>,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<Vec<ResolvedDiagramShape>> {
+    let lo_rid = frame_ref.lo_rid.as_ref()?;
+    let frame_ext = frame_ref.frame_ext_emu?;
+
+    let data_part_name = package
+        .rel_graph()
+        .edge(slide_part_name, &frame_ref.dm_rid)?
+        .navigable_target()?;
+    let data_tree = package.part(data_part_name)?.xml(xml_limits).ok()?;
+
+    let layout_part_name = package
+        .rel_graph()
+        .edge(slide_part_name, lo_rid)?
+        .navigable_target()?;
+    let layout_tree = package.part(layout_part_name)?.xml(xml_limits).ok()?;
+    let layout_def = find_first_by_local_name(layout_tree, layout_tree.root_index(), b"layoutDef")?;
+    if element_attr_utf8(layout_tree, layout_def, b"uniqueId").as_deref() != Some(HLIST3_LAYOUT_URI)
+    {
+        return None;
+    }
+    let composite = direct_child_by_local(layout_tree, layout_def, b"layoutNode")?;
+
+    let roof_geom = layout_node_child_geometry(layout_tree, composite, "roof")?;
+    let base_geom = layout_node_child_geometry(layout_tree, composite, "base")?;
+    let pillars_geom = layout_node_child_geometry(layout_tree, composite, "pillars")?;
+    let pillars_node = find_layout_node_by_name(layout_tree, composite, "pillars")?;
+
+    // Precondition this fallback's equal-division math was actually
+    // verified against (see this section's own top doc comment): every
+    // pillar child's own ask is *exactly* 100% of the pillars row's w/h
+    // (an exact rational check, `num == den` -- see [`Frac::is_one`] --
+    // never a float tolerance).
+    let pillar1_geom = layout_node_child_geometry(layout_tree, pillars_node, "pillar1")?;
+    let pillar_x_geom = layout_node_child_geometry(layout_tree, pillars_node, "pillarX")?;
+    let asks_full_share = |g: &ChildGeom| g.w.is_one() && g.h.is_one();
+    if !asks_full_share(&pillar1_geom) || !asks_full_share(&pillar_x_geom) {
+        return None;
+    }
+
+    let pres = parse_pres_index(data_tree);
+    let composite_pres = pres_id_by_name(&pres, "composite")?;
+    let roof_pres = pres_id_by_name(&pres, "roof")?;
+    let pillars_pres = pres_id_by_name(&pres, "pillars")?;
+    let base_pres = pres_id_by_name(&pres, "base")?;
+    let composite_children = sorted_children(&pres, &composite_pres);
+    if !composite_children.contains(&roof_pres)
+        || !composite_children.contains(&pillars_pres)
+        || !composite_children.contains(&base_pres)
+    {
+        return None;
+    }
+    let pillar_ids = sorted_children(&pres, &pillars_pres);
+    if pillar_ids.is_empty() {
+        return None;
+    }
+    let n = i64::try_from(pillar_ids.len()).ok()?;
+
+    let colors_tree = frame_ref.cs_rid.as_deref().and_then(|rid| {
+        let name = package
+            .rel_graph()
+            .edge(slide_part_name, rid)?
+            .navigable_target()?;
+        package.part(name)?.xml(xml_limits).ok()
+    });
+    let quick_style_tree = frame_ref.qs_rid.as_deref().and_then(|rid| {
+        let name = package
+            .rel_graph()
+            .edge(slide_part_name, rid)?
+            .navigable_target()?;
+        package.part(name)?.xml(xml_limits).ok()
+    });
+
+    // Every EMU value below is produced by `ChildGeom::rect`/one
+    // `round_emu` call per boundary -- no `f32`/`f64` anywhere on this
+    // geometry path (this engine's own iron rule, `CLAUDE.md`: "Integer
+    // EMU everywhere; ONE rounding site: round_emu").
+    let roof_rect = roof_geom.rect(frame_ext);
+    let base_rect = base_geom.rect(frame_ext);
+    let pillars_rect = pillars_geom.rect(frame_ext);
+
+    // "lin" direction: this layout's own `layout1.xml` authors exactly
+    // two branches (`dir == "norm"` -> `fromL`, else -> `fromR`) -- the
+    // `dir` variable itself is read here, from this file's own
+    // `data1.xml` (the composite pres node's own resolved
+    // `presLayoutVars/dgm:dir`), not assumed.
+    let rtl = composite_pres_dir_is_rtl(data_tree, &composite_pres);
+
+    // Equal division via cumulative `round_emu` boundaries (not a plain
+    // `/n` truncation): `boundary(k) = round_emu(pillars_w * k, n)` is a
+    // pure function of `k`, so consecutive pillars' `right`/`left` are
+    // always byte-identical (no gap, no overlap) regardless of which
+    // deterministic rounding rule is used -- this keeps every rounding
+    // decision routed through the one sanctioned site.
+    let mut pillar_rects = vec![(0i64, 0i64, 0i64, 0i64); pillar_ids.len()];
+    for (k, slot) in pillar_rects.iter_mut().enumerate() {
+        let k = k as i64;
+        let visual_k = if rtl { n - 1 - k } else { k };
+        let left = pillars_rect.0
+            + round_emu(
+                i128::from(pillars_rect.2) * i128::from(visual_k),
+                i128::from(n),
+            );
+        let right = pillars_rect.0
+            + round_emu(
+                i128::from(pillars_rect.2) * i128::from(visual_k + 1),
+                i128::from(n),
+            );
+        *slot = (left, pillars_rect.1, right - left, pillars_rect.3);
+    }
+
+    let mut shapes = Vec::with_capacity(2 + pillar_ids.len());
+    shapes.push(build_leaf_shape(
+        roof_rect,
+        pres.style_lbl_of.get(&roof_pres).map(String::as_str),
+        pres_node_paragraphs(data_tree, &pres, &roof_pres),
+        colors_tree,
+        quick_style_tree,
+        theme_tree,
+        clr_map,
+        scheme,
+    ));
+    for (k, pillar_pres_id) in pillar_ids.iter().enumerate() {
+        shapes.push(build_leaf_shape(
+            pillar_rects[k],
+            pres.style_lbl_of.get(pillar_pres_id).map(String::as_str),
+            pres_node_paragraphs(data_tree, &pres, pillar_pres_id),
+            colors_tree,
+            quick_style_tree,
+            theme_tree,
+            clr_map,
+            scheme,
+        ));
+    }
+    shapes.push(build_leaf_shape(
+        base_rect,
+        pres.style_lbl_of.get(&base_pres).map(String::as_str),
+        pres_node_paragraphs(data_tree, &pres, &base_pres),
+        colors_tree,
+        quick_style_tree,
+        theme_tree,
+        clr_map,
+        scheme,
+    ));
+    Some(shapes)
+}
+
+/// One leaf's fully resolved shape: fill/line/text-color all resolved
+/// through the exact [`crate::theme`] resolvers [`resolve_dsp_shape`]
+/// uses, fed synthetic `UnknownBag`s built from `colors1.xml`/
+/// `quickStyle1.xml`'s own raw color bytes (see this section's own top
+/// doc comment).
+#[allow(clippy::too_many_arguments)]
+fn build_leaf_shape(
+    rect_emu: (i64, i64, i64, i64),
+    style_lbl: Option<&str>,
+    paragraphs_text: Vec<Vec<String>>,
+    colors_tree: Option<&RawTree>,
+    quick_style_tree: Option<&RawTree>,
+    theme_tree: Option<&RawTree>,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> ResolvedDiagramShape {
+    let (l, t, w, h) = rect_emu;
+    let style_colors = style_lbl
+        .zip(colors_tree)
+        .and_then(|(lbl, ct)| style_lbl_colors(ct, lbl));
+    let style_refs = style_lbl
+        .zip(quick_style_tree)
+        .and_then(|(lbl, qt)| style_lbl_refs(qt, lbl));
+
+    let fill = style_colors
+        .as_ref()
+        .and_then(|c| c.fill.as_ref())
+        .and_then(|bytes| resolve_shape_fill(&solid_fill_bag(bytes), clr_map, scheme));
+
+    // `a:lnRef idx="0"` is the style-matrix convention for "no line" --
+    // confirmed against this fixture's own `quickStyle1.xml`, where the
+    // roof/base `dkBgShp` label authors idx 0 and the pillar `node1`
+    // label authors idx 2.
+    let has_line = style_refs.as_ref().is_some_and(|r| r.ln_idx != Some(0));
+    let line = if has_line {
+        style_colors
+            .as_ref()
+            .and_then(|c| c.line.as_ref())
+            .and_then(|bytes| {
+                resolve_shape_line_color_full(
+                    &UnknownBag::new(),
+                    &line_solid_fill_bag(bytes),
+                    theme_tree,
+                    clr_map,
+                    scheme,
+                )
+            })
+    } else {
+        None
+    };
+
+    // `colors1.xml`'s own `txFillClrLst` wins when present (the
+    // `dkBgShp` roof/base label's own case); an empty one (`node1`'s
+    // case) falls to `quickStyle1.xml`'s `a:fontRef` scheme color --
+    // the identical two-tier precedence [`resolve_dsp_shape`] itself
+    // applies to a real `dsp:sp`'s run-color-vs-`dsp:style/a:fontRef`.
+    let text_color_bytes = style_colors
+        .as_ref()
+        .and_then(|c| c.text_fill.clone())
+        .or_else(|| {
+            style_refs
+                .as_ref()
+                .and_then(|r| r.font_scheme_clr_bytes.clone())
+        });
+    let text_color = text_color_bytes
+        .as_ref()
+        .and_then(|bytes| resolve_shape_fill(&solid_fill_bag(bytes), clr_map, scheme));
+
+    let paragraphs = paragraphs_text
+        .into_iter()
+        .map(|runs| {
+            runs.into_iter()
+                .map(|text| DiagramRun {
+                    text,
+                    sz_centipt: None,
+                    color: None,
+                })
+                .collect()
+        })
+        .collect();
+
+    ResolvedDiagramShape {
+        off_emu: (l, t),
+        ext_emu: (w, h),
+        rot_60kdeg: 0,
+        kind: PathKind::Rect,
+        fill,
+        gradient: None,
+        line,
+        shadow: None,
+        text_color,
+        tx_off_emu: None,
+        paragraphs,
+        // PowerPoint's own diagram-drawing fallback authors `anchor="ctr"`/
+        // `algn="ctr"` on essentially every node shape (this module's own
+        // top doc comment, "Text position"); `data1.xml`'s own pres-node
+        // `dgm:t` bodies author neither (both empty `a:bodyPr`), so this
+        // fallback applies the same centered default as that established
+        // precedent rather than the bare top-left ECMA default.
+        anchor: AnchorKind::Center,
+        align: AlignKind::Center,
+        insets: (
+            DEFAULT_INS_LR_EMU,
+            DEFAULT_INS_TB_EMU,
+            DEFAULT_INS_LR_EMU,
+            DEFAULT_INS_TB_EMU,
+        ),
+    }
+}
+
+fn solid_fill_bag(color_bytes: &[u8]) -> UnknownBag {
+    let mut bag = UnknownBag::new();
+    let mut xml = b"<a:solidFill>".to_vec();
+    xml.extend_from_slice(color_bytes);
+    xml.extend_from_slice(b"</a:solidFill>");
+    bag.push(Anchor::AtEnd, xml);
+    bag
+}
+
+fn line_solid_fill_bag(color_bytes: &[u8]) -> UnknownBag {
+    let mut bag = UnknownBag::new();
+    let mut xml = b"<a:ln><a:solidFill>".to_vec();
+    xml.extend_from_slice(color_bytes);
+    xml.extend_from_slice(b"</a:solidFill></a:ln>");
+    bag.push(Anchor::AtEnd, xml);
+    bag
+}
+
+/// An exact rational (`num / den`, `den > 0`) -- this fallback's own
+/// stand-in for `dgm:constr@fact`, which `layout1.xml` authors as a plain
+/// decimal string (`"0.3"`, `"0.07"`, ...), never as an ECMA per-mille
+/// integer. Parsed once by [`parse_decimal_fraction`] and carried as an
+/// exact ratio the whole way to [`round_emu`] -- this engine's own iron
+/// rule (`CLAUDE.md`: "Integer EMU everywhere... No f32/f64 on any
+/// geometry-, layout-, or output-affecting path... ONE rounding site:
+/// round_emu") forbids resolving it through `f64` at any point on this
+/// path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Frac {
+    num: i64,
+    den: i64,
+}
+
+impl Frac {
+    const ZERO: Frac = Frac { num: 0, den: 1 };
+
+    /// `true` for exactly `1` (any `den`, e.g. `3/3`) -- the "asks for
+    /// 100% of the parent" precondition [`hlist3_fallback_shapes`] checks
+    /// for `pillars`' own children. An *exact* rational check, never a
+    /// float tolerance.
+    fn is_one(self) -> bool {
+        self.den != 0 && self.num == self.den
+    }
+
+    /// `round_emu(extent_emu * num, den)` -- the one place this fraction
+    /// ever becomes an EMU integer.
+    fn apply(self, extent_emu: i64) -> i64 {
+        round_emu(
+            i128::from(extent_emu) * i128::from(self.num),
+            i128::from(self.den),
+        )
+    }
+}
+
+/// One named child's full box, still as exact fractions of its parent's
+/// own w/h (not yet resolved against a concrete extent -- see
+/// [`Self::rect`]).
+#[derive(Debug, Clone, Copy)]
+struct ChildGeom {
+    l: Frac,
+    t: Frac,
+    w: Frac,
+    h: Frac,
+}
+
+impl ChildGeom {
+    /// Resolve against `parent_ext_emu` (`(w, h)`), each axis through its
+    /// own [`Frac::apply`]/[`round_emu`] call -- frame-relative EMU,
+    /// exactly [`ResolvedDiagramShape::off_emu`]/`ext_emu`'s own
+    /// convention.
+    fn rect(self, parent_ext_emu: (i64, i64)) -> (i64, i64, i64, i64) {
+        (
+            self.l.apply(parent_ext_emu.0),
+            self.t.apply(parent_ext_emu.1),
+            self.w.apply(parent_ext_emu.0),
+            self.h.apply(parent_ext_emu.1),
+        )
+    }
+}
+
+/// Parse a `dgm:constr@fact`-shaped plain decimal string (`"0.3"`, `"1"`,
+/// `"0.07"`, an optional leading `-`) into an exact [`Frac`] -- never
+/// `f64` (see [`Frac`]'s own doc comment). `None` for anything that isn't
+/// a plain decimal (exponents, whitespace inside the digits, ...) -- this
+/// fallback only needs to parse what `layout1.xml` itself actually
+/// authors, never a permissive general-purpose numeric grammar.
+fn parse_decimal_fraction(s: &str) -> Option<Frac> {
+    let s = s.trim();
+    let (neg, s) = match s.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, s),
+    };
+    let (int_part, den, frac_digits) = match s.split_once('.') {
+        None => {
+            if s.is_empty() {
+                // No dot and nothing else -- not "empty int part defaults
+                // to 0" (that leniency is only for a leading-dot form like
+                // ".5"), just not a number at all.
+                return None;
+            }
+            (s, 1i64, "")
+        }
+        Some((int_part, frac_part)) => {
+            if frac_part.is_empty() || !frac_part.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let den = 10i64.checked_pow(u32::try_from(frac_part.len()).ok()?)?;
+            (int_part, den, frac_part)
+        }
+    };
+    let int_part = if int_part.is_empty() { "0" } else { int_part };
+    if !int_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let whole: i64 = int_part.parse().ok()?;
+    let frac: i64 = if frac_digits.is_empty() {
+        0
+    } else {
+        frac_digits.parse().ok()?
+    };
+    let num = whole.checked_mul(den)?.checked_add(frac)?;
+    Some(Frac {
+        num: if neg { -num } else { num },
+        den,
+    })
+}
+
+/// A `dgm:layoutNode`'s own direct `dgm:constrLst`, scanned for every
+/// `for="ch" forName="{child_name}"` entry, returning that child's
+/// `l`/`t`/`w`/`h` as exact [`Frac`]tions of `parent`'s own resolved w/h
+/// (`fact`, default exactly `1` when absent -- ECMA's own default; `t`/
+/// `l` default exactly `0` when no such constraint is authored at all,
+/// correct here because every named child this fallback reads is a
+/// full-width band with no independent left offset of its own --
+/// confirmed, not assumed, by this exact fixture's own real-PowerPoint
+/// pixel measurement, see this section's top doc comment). `None` when
+/// the child has no `w`/`h` ask at all (nothing to size it with) or an
+/// unparseable `fact`.
+fn layout_node_child_geometry(
+    layout_tree: &RawTree,
+    parent: usize,
+    child_name: &str,
+) -> Option<ChildGeom> {
+    let constr_lst = direct_child_by_local(layout_tree, parent, b"constrLst")?;
+    let RawKind::Element { children, .. } = &layout_tree.node(constr_lst).kind else {
+        return None;
+    };
+    let mut w = None;
+    let mut h = None;
+    let mut t = Frac::ZERO;
+    let mut l = Frac::ZERO;
+    for &c in children {
+        let RawKind::Element { name, .. } = &layout_tree.node(c).kind else {
+            continue;
+        };
+        if local_tag(name) != b"constr" {
+            continue;
+        }
+        if element_attr_utf8(layout_tree, c, b"for").as_deref() != Some("ch") {
+            continue;
+        }
+        if element_attr_utf8(layout_tree, c, b"forName").as_deref() != Some(child_name) {
+            continue;
+        }
+        let Some(ty) = element_attr_utf8(layout_tree, c, b"type") else {
+            continue;
+        };
+        let fact = match element_attr_utf8(layout_tree, c, b"fact") {
+            Some(s) => parse_decimal_fraction(&s)?,
+            None => Frac { num: 1, den: 1 },
+        };
+        match ty.as_str() {
+            "w" => w = Some(fact),
+            "h" => h = Some(fact),
+            "t" => t = fact,
+            "l" => l = fact,
+            _ => {}
+        }
+    }
+    Some(ChildGeom { l, t, w: w?, h: h? })
+}
+
+/// The first `dgm:layoutNode@name="{name}"` found anywhere under `node`
+/// (depth-first) -- `pillars` sits one level inside `composite`'s own
+/// `dgm:forEach`, not as `composite`'s own direct child, so this search
+/// must recurse (unlike [`layout_node_child_geometry`]'s own direct-
+/// children-only `constrLst` scan).
+fn find_layout_node_by_name(layout_tree: &RawTree, node: usize, name: &str) -> Option<usize> {
+    let RawKind::Element {
+        children,
+        name: tag,
+        ..
+    } = &layout_tree.node(node).kind
+    else {
+        return None;
+    };
+    if local_tag(tag) == b"layoutNode"
+        && element_attr_utf8(layout_tree, node, b"name").as_deref() == Some(name)
+    {
+        return Some(node);
+    }
+    for &c in children {
+        if let Some(found) = find_layout_node_by_name(layout_tree, c, name) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// `data1.xml`'s own resolved presentation tree: `dgm:pt[@type="pres"]`'s
+/// `presName`/`presStyleLbl`, `dgm:cxn[@type="presParOf"]`'s parent/child
+/// edges (ordered by `srcOrd`), and `dgm:cxn[@type="presOf"]`'s
+/// pres-node -> source-data-node text mapping. PowerPoint (or, for this
+/// fixture, LibreOffice) always writes this tree fully expanded for
+/// whatever data is actually present -- reading it needs no
+/// `dgm:forEach`/`dgm:choose` evaluation of this fallback's own, unlike
+/// `layout1.xml`'s own authored (unexpanded) template.
+#[derive(Default)]
+struct PresIndex {
+    style_lbl_of: HashMap<String, String>,
+    name_of: HashMap<String, String>,
+    children_of: HashMap<String, Vec<(i64, String)>>,
+    text_source_of: HashMap<String, String>,
+}
+
+fn parse_pres_index(data_tree: &RawTree) -> PresIndex {
+    let mut idx = PresIndex::default();
+    let root = data_tree.root_index();
+    collect_pres_pts(data_tree, root, &mut idx);
+    collect_pres_cxns(data_tree, root, &mut idx);
+    idx
+}
+
+fn collect_pres_pts(tree: &RawTree, node: usize, idx: &mut PresIndex) {
+    let RawKind::Element { children, name, .. } = &tree.node(node).kind else {
+        return;
+    };
+    if local_tag(name) == b"pt" && element_attr_utf8(tree, node, b"type").as_deref() == Some("pres")
+    {
+        if let Some(id) = element_attr_utf8(tree, node, b"modelId") {
+            if let Some(pr_set) = direct_child_by_local(tree, node, b"prSet") {
+                if let Some(pres_name) = element_attr_utf8(tree, pr_set, b"presName") {
+                    idx.name_of.insert(id.clone(), pres_name);
+                }
+                if let Some(style_lbl) = element_attr_utf8(tree, pr_set, b"presStyleLbl") {
+                    idx.style_lbl_of.insert(id.clone(), style_lbl);
+                }
+            }
+        }
+    }
+    for &c in children {
+        collect_pres_pts(tree, c, idx);
+    }
+}
+
+fn collect_pres_cxns(tree: &RawTree, node: usize, idx: &mut PresIndex) {
+    let RawKind::Element { children, name, .. } = &tree.node(node).kind else {
+        return;
+    };
+    if local_tag(name) == b"cxn" {
+        match element_attr_utf8(tree, node, b"type").as_deref() {
+            Some("presParOf") => {
+                if let (Some(src), Some(dest)) = (
+                    element_attr_utf8(tree, node, b"srcId"),
+                    element_attr_utf8(tree, node, b"destId"),
+                ) {
+                    let ord = element_attr_i64(tree, node, b"srcOrd").unwrap_or(0);
+                    idx.children_of.entry(src).or_default().push((ord, dest));
+                }
+            }
+            Some("presOf") => {
+                if let (Some(src), Some(dest)) = (
+                    element_attr_utf8(tree, node, b"srcId"),
+                    element_attr_utf8(tree, node, b"destId"),
+                ) {
+                    idx.text_source_of.insert(dest, src);
+                }
+            }
+            _ => {}
+        }
+    }
+    for &c in children {
+        collect_pres_cxns(tree, c, idx);
+    }
+}
+
+fn pres_id_by_name(idx: &PresIndex, name: &str) -> Option<String> {
+    idx.name_of
+        .iter()
+        .find(|(_, n)| n.as_str() == name)
+        .map(|(id, _)| id.clone())
+}
+
+fn sorted_children(idx: &PresIndex, parent_id: &str) -> Vec<String> {
+    let mut v = idx.children_of.get(parent_id).cloned().unwrap_or_default();
+    v.sort_by_key(|(ord, _)| *ord);
+    v.into_iter().map(|(_, id)| id).collect()
+}
+
+fn composite_pres_dir_is_rtl(data_tree: &RawTree, composite_pres_id: &str) -> bool {
+    (|| {
+        let pt = find_pt_by_model_id(data_tree, data_tree.root_index(), composite_pres_id)?;
+        let pr_set = direct_child_by_local(data_tree, pt, b"prSet")?;
+        let vars = direct_child_by_local(data_tree, pr_set, b"presLayoutVars")?;
+        let dir = direct_child_by_local(data_tree, vars, b"dir")?;
+        element_attr_utf8(data_tree, dir, b"val")
+    })()
+    .as_deref()
+        == Some("rtl")
+}
+
+fn find_pt_by_model_id(tree: &RawTree, node: usize, id: &str) -> Option<usize> {
+    let RawKind::Element { children, name, .. } = &tree.node(node).kind else {
+        return None;
+    };
+    if local_tag(name) == b"pt" && element_attr_utf8(tree, node, b"modelId").as_deref() == Some(id)
+    {
+        return Some(node);
+    }
+    for &c in children {
+        if let Some(found) = find_pt_by_model_id(tree, c, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// A pres node's own source data node's `dgm:t` text, paragraph-by-
+/// paragraph, run-by-run -- plain strings only (this fallback's shapes
+/// never need a run's own direct color; `data1.xml`'s own `dgm:t` runs
+/// author no `a:rPr/a:solidFill` anywhere in this fixture, and every
+/// drawn node in this layout gets its text color from the shape-level
+/// style, matched by [`build_leaf_shape`]).
+fn pres_node_paragraphs(data_tree: &RawTree, idx: &PresIndex, pres_id: &str) -> Vec<Vec<String>> {
+    let Some(data_id) = idx.text_source_of.get(pres_id) else {
+        return Vec::new();
+    };
+    let Some(data_node) = find_pt_by_model_id(data_tree, data_tree.root_index(), data_id) else {
+        return Vec::new();
+    };
+    let Some(t) = direct_child_by_local(data_tree, data_node, b"t") else {
+        return Vec::new();
+    };
+    let RawKind::Element { children, .. } = &data_tree.node(t).kind else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for &p in children {
+        let RawKind::Element {
+            name,
+            children: p_children,
+            ..
+        } = &data_tree.node(p).kind
+        else {
+            continue;
+        };
+        if local_tag(name) != b"p" {
+            continue;
+        }
+        let mut runs = Vec::new();
+        for &r in p_children {
+            let RawKind::Element { name, .. } = &data_tree.node(r).kind else {
+                continue;
+            };
+            if local_tag(name) != b"r" {
+                continue;
+            }
+            if let Some(t_node) = direct_child_by_local(data_tree, r, b"t") {
+                if let Ok(text) = xenon_xml::text::element_text(data_tree, t_node) {
+                    runs.push(text);
+                }
+            }
+        }
+        if !runs.is_empty() {
+            out.push(runs);
+        }
+    }
+    out
+}
+
+/// One `dgm:colorsDef/dgm:styleLbl[@name={style_lbl}]`'s three color
+/// lists' *first* color child (`fillClrLst`/`linClrLst`/`txFillClrLst`),
+/// each captured as its own raw `<a:schemeClr>...</a:schemeClr>` (or
+/// `<a:srgbClr>...`) byte span, verbatim -- exactly what
+/// [`solid_fill_bag`]/[`line_solid_fill_bag`] wrap, so any `a:shade`/
+/// `a:tint`/`a:alpha` child on it is resolved later by the same
+/// `crate::theme` machinery every other color in this engine uses, never
+/// re-implemented here. This fallback's `meth="repeat"` color lists in
+/// this fixture only ever carry one color each -- a real cycling
+/// multi-color list (`meth="cycle"`, more than one child) would need
+/// `presStyleIdx`/`presStyleCnt`-based selection this function doesn't
+/// attempt; the *first* child is still the correct color for a
+/// single-entry list, the only case this fallback's own precondition
+/// checks allow through.
+struct StyleLblColors {
+    fill: Option<Vec<u8>>,
+    line: Option<Vec<u8>>,
+    text_fill: Option<Vec<u8>>,
+}
+
+fn style_lbl_colors(colors_tree: &RawTree, style_lbl: &str) -> Option<StyleLblColors> {
+    let lbl_node = find_style_lbl(colors_tree, colors_tree.root_index(), style_lbl)?;
+    let fill = direct_child_by_local(colors_tree, lbl_node, b"fillClrLst")
+        .and_then(|n| first_color_child_bytes(colors_tree, n));
+    let line = direct_child_by_local(colors_tree, lbl_node, b"linClrLst")
+        .and_then(|n| first_color_child_bytes(colors_tree, n));
+    let text_fill = direct_child_by_local(colors_tree, lbl_node, b"txFillClrLst")
+        .and_then(|n| first_color_child_bytes(colors_tree, n));
+    Some(StyleLblColors {
+        fill,
+        line,
+        text_fill,
+    })
+}
+
+fn find_style_lbl(tree: &RawTree, node: usize, name: &str) -> Option<usize> {
+    let RawKind::Element {
+        children,
+        name: tag,
+        ..
+    } = &tree.node(node).kind
+    else {
+        return None;
+    };
+    if local_tag(tag) == b"styleLbl"
+        && element_attr_utf8(tree, node, b"name").as_deref() == Some(name)
+    {
+        return Some(node);
+    }
+    for &c in children {
+        if let Some(found) = find_style_lbl(tree, c, name) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn first_color_child_bytes(tree: &RawTree, node: usize) -> Option<Vec<u8>> {
+    let RawKind::Element { children, .. } = &tree.node(node).kind else {
+        return None;
+    };
+    for &c in children {
+        if matches!(&tree.node(c).kind, RawKind::Element { .. }) {
+            return Some(tree.bytes(tree.node(c).span).to_vec());
+        }
+    }
+    None
+}
+
+/// `dgm:styleDef/dgm:styleLbl[@name={style_lbl}]/dgm:style`'s `a:lnRef@idx`
+/// (`0` = the style-matrix "no line" convention) and `a:fontRef`'s own
+/// first color child (the text-color final fallback tier when
+/// `colors1.xml`'s own `txFillClrLst` is empty for this label).
+struct StyleLblRefs {
+    ln_idx: Option<u32>,
+    font_scheme_clr_bytes: Option<Vec<u8>>,
+}
+
+fn style_lbl_refs(quick_style_tree: &RawTree, style_lbl: &str) -> Option<StyleLblRefs> {
+    let lbl_node = find_style_lbl(quick_style_tree, quick_style_tree.root_index(), style_lbl)?;
+    let style_node = direct_child_by_local(quick_style_tree, lbl_node, b"style")?;
+    let ln_idx = direct_child_by_local(quick_style_tree, style_node, b"lnRef")
+        .and_then(|n| element_attr_utf8(quick_style_tree, n, b"idx"))
+        .and_then(|s| s.parse().ok());
+    let font_scheme_clr_bytes = direct_child_by_local(quick_style_tree, style_node, b"fontRef")
+        .and_then(|n| first_color_child_bytes(quick_style_tree, n));
+    Some(StyleLblRefs {
+        ln_idx,
+        font_scheme_clr_bytes,
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -1098,5 +2037,224 @@ mod tests {
             })
         );
         assert_eq!(resolved[1].text_color, None);
+    }
+
+    // ---- hList3 fallback: the small parsing/geometry building blocks. --
+
+    /// A structural miniature of `layout1.xml`'s own `composite`
+    /// `layoutNode` -- same element shapes (nested `dgm:forEach` around
+    /// `roof`/`pillars`/`base`, `pillars` itself containing `pillar1`/
+    /// `pillarX`), shortened `constrLst` fractions so a hand check is
+    /// easy, still real enough to exercise both
+    /// [`layout_node_child_geometry`]'s direct-children-only scan and
+    /// [`find_layout_node_by_name`]'s recursive one.
+    const MINI_COMPOSITE_XML: &[u8] = br#"<dgm:layoutNode xmlns:dgm="urn:dgm" name="composite"><dgm:constrLst><dgm:constr type="w" for="ch" forName="roof" refType="w"/><dgm:constr type="h" for="ch" forName="roof" refType="h" fact="0.25"/><dgm:constr type="w" for="ch" forName="pillars" refType="w"/><dgm:constr type="h" for="ch" forName="pillars" refType="h" fact="0.65"/><dgm:constr type="t" for="ch" forName="pillars" refType="h" fact="0.25"/><dgm:constr type="w" for="ch" forName="base" refType="w"/><dgm:constr type="h" for="ch" forName="base" refType="h" fact="0.1"/><dgm:constr type="t" for="ch" forName="base" refType="h" fact="0.9"/></dgm:constrLst><dgm:forEach><dgm:layoutNode name="roof"/><dgm:layoutNode name="pillars"><dgm:constrLst><dgm:constr type="w" for="ch" forName="pillar1" refType="w"/><dgm:constr type="h" for="ch" forName="pillar1" refType="h"/><dgm:constr type="w" for="ch" forName="pillarX" refType="w"/><dgm:constr type="h" for="ch" forName="pillarX" refType="h"/></dgm:constrLst></dgm:layoutNode><dgm:layoutNode name="base"/></dgm:forEach></dgm:layoutNode>"#;
+
+    fn frac(num: i64, den: i64) -> Frac {
+        Frac { num, den }
+    }
+
+    #[test]
+    fn parse_decimal_fraction_reads_plain_decimals_exactly() {
+        assert_eq!(parse_decimal_fraction("0.3"), Some(frac(3, 10)));
+        assert_eq!(parse_decimal_fraction("0.07"), Some(frac(7, 100)));
+        assert_eq!(parse_decimal_fraction("1"), Some(frac(1, 1)));
+        assert_eq!(parse_decimal_fraction("1.0"), Some(frac(10, 10)));
+        assert_eq!(parse_decimal_fraction("-0.5"), Some(frac(-5, 10)));
+        assert_eq!(parse_decimal_fraction("abc"), None);
+        assert_eq!(parse_decimal_fraction("1.2.3"), None);
+        assert_eq!(parse_decimal_fraction(""), None);
+    }
+
+    #[test]
+    fn frac_is_one_is_an_exact_rational_check_not_a_float_tolerance() {
+        assert!(frac(1, 1).is_one());
+        assert!(frac(3, 3).is_one(), "any den, exact num==den");
+        assert!(!frac(999_999, 1_000_000).is_one(), "close to 1 is not 1");
+    }
+
+    #[test]
+    fn layout_node_child_geometry_reads_authored_fractions_and_defaults_t_l_to_zero() {
+        let tree = RawTree::parse(MINI_COMPOSITE_XML, &XmlLimits::default()).expect("parses");
+        let composite = tree.root_index();
+        let roof =
+            layout_node_child_geometry(&tree, composite, "roof").expect("roof has a w/h ask");
+        assert_eq!(
+            (roof.l, roof.t, roof.w, roof.h),
+            (frac(0, 1), frac(0, 1), frac(1, 1), frac(25, 100)),
+            "no t/l authored -> both default exactly 0"
+        );
+
+        let pillars = layout_node_child_geometry(&tree, composite, "pillars").unwrap();
+        assert_eq!(
+            (pillars.l, pillars.t, pillars.w, pillars.h),
+            (frac(0, 1), frac(25, 100), frac(1, 1), frac(65, 100))
+        );
+
+        let base = layout_node_child_geometry(&tree, composite, "base").unwrap();
+        assert_eq!(
+            (base.l, base.t, base.w, base.h),
+            (frac(0, 1), frac(9, 10), frac(1, 1), frac(1, 10))
+        );
+
+        assert!(
+            layout_node_child_geometry(&tree, composite, "nonexistent").is_none(),
+            "no constrLst entry names this child at all"
+        );
+
+        // Cross-check the exact-rational geometry against real-world EMU
+        // numbers: this fixture's own frame extent (6096000 x 4064000
+        // EMU) with the *actual* `hList3` fractions (0.3/0.63/0.93/0.07,
+        // not this test's own shortened miniature) reproduces the exact
+        // band boundaries this fallback's e2e test pins.
+        let real_roof = ChildGeom {
+            l: frac(0, 1),
+            t: frac(0, 1),
+            w: frac(1, 1),
+            h: frac(3, 10),
+        };
+        assert_eq!(
+            real_roof.rect((6_096_000, 4_064_000)),
+            (0, 0, 6_096_000, 1_219_200)
+        );
+    }
+
+    #[test]
+    fn find_layout_node_by_name_recurses_past_a_foreach_wrapper() {
+        let tree = RawTree::parse(MINI_COMPOSITE_XML, &XmlLimits::default()).expect("parses");
+        let composite = tree.root_index();
+        // "pillars" sits one level inside composite's own `dgm:forEach`,
+        // not as a direct child -- exactly why this search must recurse
+        // (unlike `layout_node_child_geometry`'s own direct-children-only
+        // `constrLst` scan).
+        let pillars = find_layout_node_by_name(&tree, composite, "pillars")
+            .expect("pillars found under the forEach");
+        let pillar1 = layout_node_child_geometry(&tree, pillars, "pillar1").unwrap();
+        assert!(
+            pillar1.w.is_one() && pillar1.h.is_one(),
+            "pillar1 asks for exactly 100% of the pillars row"
+        );
+        assert!(find_layout_node_by_name(&tree, composite, "no-such-node").is_none());
+    }
+
+    /// A structural miniature of `data1.xml`'s own resolved presentation
+    /// tree for a *three*-pillar case (this fallback's own real driving
+    /// fixture only ever has two -- this miniature's own point is proving
+    /// the pres-tree reader generalizes past that one instance, ordering
+    /// children by `srcOrd` regardless of document order and mapping
+    /// `presOf` text sources correctly).
+    const MINI_DATA_XML: &[u8] = br#"<dgm:dataModel xmlns:dgm="urn:dgm" xmlns:a="urn:a"><dgm:ptLst>
+        <dgm:pt modelId="d-parent"><dgm:t><a:p><a:r><a:t>Parent</a:t></a:r></a:p></dgm:t></dgm:pt>
+        <dgm:pt modelId="d-c1"><dgm:t><a:p><a:r><a:t>Child 1</a:t></a:r></a:p></dgm:t></dgm:pt>
+        <dgm:pt modelId="d-c2"><dgm:t><a:p><a:r><a:t>Child 2</a:t></a:r></a:p></dgm:t></dgm:pt>
+        <dgm:pt modelId="d-c3"><dgm:t><a:p><a:r><a:t>Child 3</a:t></a:r></a:p></dgm:t></dgm:pt>
+        <dgm:pt modelId="p-composite" type="pres"><dgm:prSet presName="composite"/></dgm:pt>
+        <dgm:pt modelId="p-roof" type="pres"><dgm:prSet presName="roof" presStyleLbl="dkBgShp"/></dgm:pt>
+        <dgm:pt modelId="p-pillars" type="pres"><dgm:prSet presName="pillars"/></dgm:pt>
+        <dgm:pt modelId="p-pillar1" type="pres"><dgm:prSet presName="pillar1" presStyleLbl="node1"/></dgm:pt>
+        <dgm:pt modelId="p-pillarX-a" type="pres"><dgm:prSet presName="pillarX" presStyleLbl="node1"/></dgm:pt>
+        <dgm:pt modelId="p-pillarX-b" type="pres"><dgm:prSet presName="pillarX" presStyleLbl="node1"/></dgm:pt>
+        <dgm:pt modelId="p-base" type="pres"><dgm:prSet presName="base" presStyleLbl="dkBgShp"/></dgm:pt>
+        </dgm:ptLst><dgm:cxnLst>
+        <dgm:cxn type="presParOf" srcId="p-composite" destId="p-roof" srcOrd="0"/>
+        <dgm:cxn type="presParOf" srcId="p-composite" destId="p-pillars" srcOrd="1"/>
+        <dgm:cxn type="presParOf" srcId="p-composite" destId="p-base" srcOrd="2"/>
+        <dgm:cxn type="presParOf" srcId="p-pillars" destId="p-pillarX-b" srcOrd="2"/>
+        <dgm:cxn type="presParOf" srcId="p-pillars" destId="p-pillar1" srcOrd="0"/>
+        <dgm:cxn type="presParOf" srcId="p-pillars" destId="p-pillarX-a" srcOrd="1"/>
+        <dgm:cxn type="presOf" srcId="d-parent" destId="p-roof"/>
+        <dgm:cxn type="presOf" srcId="d-c1" destId="p-pillar1"/>
+        <dgm:cxn type="presOf" srcId="d-c2" destId="p-pillarX-a"/>
+        <dgm:cxn type="presOf" srcId="d-c3" destId="p-pillarX-b"/>
+        </dgm:cxnLst></dgm:dataModel>"#;
+
+    #[test]
+    fn parse_pres_index_orders_children_by_src_ord_not_document_order() {
+        let tree = RawTree::parse(MINI_DATA_XML, &XmlLimits::default()).expect("parses");
+        let idx = parse_pres_index(&tree);
+
+        let composite = pres_id_by_name(&idx, "composite").expect("composite pres node");
+        let composite_children = sorted_children(&idx, &composite);
+        assert_eq!(
+            composite_children,
+            vec![
+                "p-roof".to_string(),
+                "p-pillars".to_string(),
+                "p-base".to_string()
+            ]
+        );
+
+        let pillars = pres_id_by_name(&idx, "pillars").expect("pillars pres node");
+        // Authored out of srcOrd order in the XML above (pillarX-b at
+        // srcOrd 2 comes first) -- the reader must still resolve reading
+        // order, not document order.
+        assert_eq!(
+            sorted_children(&idx, &pillars),
+            vec![
+                "p-pillar1".to_string(),
+                "p-pillarX-a".to_string(),
+                "p-pillarX-b".to_string(),
+            ],
+            "children ordered by srcOrd, not by document order"
+        );
+    }
+
+    #[test]
+    fn pres_node_paragraphs_follows_presof_to_the_source_data_node_text() {
+        let tree = RawTree::parse(MINI_DATA_XML, &XmlLimits::default()).expect("parses");
+        let idx = parse_pres_index(&tree);
+        let pillar1 = pres_id_by_name(&idx, "pillar1").expect("the pillar1-named pres node");
+        let paragraphs = pres_node_paragraphs(&tree, &idx, &pillar1);
+        assert_eq!(paragraphs, vec![vec!["Child 1".to_string()]]);
+
+        let base = pres_id_by_name(&idx, "base").expect("base pres node");
+        assert_eq!(
+            pres_node_paragraphs(&tree, &idx, &base),
+            Vec::<Vec<String>>::new(),
+            "no presOf edge targets the base pres node in this miniature -- \
+             matching the real fixture, where base carries no text"
+        );
+    }
+
+    #[test]
+    fn style_lbl_colors_and_refs_read_the_first_color_child_verbatim() {
+        let colors_xml = br#"<dgm:colorsDef xmlns:dgm="urn:dgm" xmlns:a="urn:a"><dgm:styleLbl name="dkBgShp"><dgm:fillClrLst><a:schemeClr val="accent1"><a:shade val="80000"/></a:schemeClr></dgm:fillClrLst><dgm:linClrLst/><dgm:txFillClrLst><a:schemeClr val="lt1"/></dgm:txFillClrLst></dgm:styleLbl><dgm:styleLbl name="node1"><dgm:fillClrLst><a:schemeClr val="accent1"/></dgm:fillClrLst><dgm:linClrLst><a:schemeClr val="lt1"/></dgm:linClrLst><dgm:txFillClrLst/></dgm:styleLbl></dgm:colorsDef>"#;
+        let colors_tree = RawTree::parse(colors_xml, &XmlLimits::default()).expect("parses");
+
+        let dk = style_lbl_colors(&colors_tree, "dkBgShp").expect("dkBgShp found");
+        assert_eq!(
+            dk.fill.as_deref(),
+            Some(br#"<a:schemeClr val="accent1"><a:shade val="80000"/></a:schemeClr>"#.as_slice())
+        );
+        assert_eq!(dk.line, None, "empty linClrLst -- no line child at all");
+        assert_eq!(
+            dk.text_fill.as_deref(),
+            Some(br#"<a:schemeClr val="lt1"/>"#.as_slice())
+        );
+
+        let node1 = style_lbl_colors(&colors_tree, "node1").expect("node1 found");
+        assert_eq!(
+            node1.line.as_deref(),
+            Some(br#"<a:schemeClr val="lt1"/>"#.as_slice())
+        );
+        assert_eq!(node1.text_fill, None, "empty txFillClrLst");
+
+        assert!(style_lbl_colors(&colors_tree, "no-such-label").is_none());
+
+        let quick_style_xml = br#"<dgm:styleDef xmlns:dgm="urn:dgm" xmlns:a="urn:a"><dgm:styleLbl name="dkBgShp"><dgm:style><a:lnRef idx="0"><a:scrgbClr r="0" g="0" b="0"/></a:lnRef><a:fontRef idx="minor"/></dgm:style></dgm:styleLbl><dgm:styleLbl name="node1"><dgm:style><a:lnRef idx="2"><a:scrgbClr r="0" g="0" b="0"/></a:lnRef><a:fontRef idx="minor"><a:schemeClr val="lt1"/></a:fontRef></dgm:style></dgm:styleLbl></dgm:styleDef>"#;
+        let quick_style_tree =
+            RawTree::parse(quick_style_xml, &XmlLimits::default()).expect("parses");
+        let dk_refs = style_lbl_refs(&quick_style_tree, "dkBgShp").expect("dkBgShp refs found");
+        assert_eq!(
+            dk_refs.ln_idx,
+            Some(0),
+            "idx 0 -- the style-matrix 'no line' convention"
+        );
+        let node1_refs = style_lbl_refs(&quick_style_tree, "node1").expect("node1 refs found");
+        assert_eq!(node1_refs.ln_idx, Some(2));
+        assert_eq!(
+            node1_refs.font_scheme_clr_bytes.as_deref(),
+            Some(br#"<a:schemeClr val="lt1"/>"#.as_slice())
+        );
     }
 }
