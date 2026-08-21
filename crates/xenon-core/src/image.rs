@@ -677,7 +677,7 @@ pub fn resolve_slide_background_image(
 /// `1 - t - b` is zero or negative (a `>=100%` combined inset collapses
 /// the destination to nothing; REL-REQ-5 -- resolve nothing rather than
 /// divide by zero or fabricate a rect).
-fn fill_rect_as_crop(fill_rect: [i32; 4]) -> Option<ImageCrop> {
+pub(crate) fn fill_rect_as_crop(fill_rect: [i32; 4]) -> Option<ImageCrop> {
     let [l, t, r, b] = fill_rect;
     if l == 0 && t == 0 && r == 0 && b == 0 {
         return None;
