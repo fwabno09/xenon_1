@@ -459,6 +459,120 @@
 
   Committed on `fixdrive/worst08-tdf125551` (branched off
   `fidelity-drive/integration`'s `3c37e4c` — not yet merged back).
+- **`hList3` ("Table List") computed-layout fallback** (branch
+  `fixdrive/worst09-tablelist`, isolated worktree off `fidelity-drive/
+  integration` at `3c37e4c`, 2026-08-21 — a targeted follow-up to the
+  "SmartArt dsp:sp fill/gradient/shadow/rotation reuse" round below,
+  whose own entry disclosed `lo_sd_table-list.pptx` as one of three
+  "genuine no-pre-computed-layout" fixtures needing a real `layout1.xml`
+  algorithm evaluation, "a materially larger, more speculative
+  undertaking... not attempted"): re-investigated that specific fixture
+  to see whether *this one layout type*, not the general SmartArt engine,
+  was a tractable, honestly-scoped slice — it was.
+
+  **Confirmed independently**: unzipping `lo_sd_table-list.pptx` shows
+  `ppt/diagrams/drawing1.xml`'s `dsp:spTree` really is
+  `<dsp:spTree><dsp:nvGrpSpPr>.../><dsp:grpSpPr/></dsp:spTree>` — zero
+  `dsp:sp` children, matching the prior round's finding exactly.
+
+  **What `layout1.xml` actually authors for `hList3`** (`uniqueId
+  urn:microsoft.com/office/officeart/2005/8/layout/hList3`, PowerPoint's
+  built-in "Table List" gallery item): a `composite`-algorithm root with
+  three named children — `roof` (`alg type="tx"`, a plain text box),
+  `pillars` (`alg type="lin"`, `linDir` `fromL`/`fromR` chosen by the
+  `dir` variable), `base` (`alg type="sp"`, a plain filler rect) — each
+  positioned by *explicit* `dgm:constrLst` fractions of the composite's
+  own w/h (`roof` h=0.3, `pillars` t=0.3 h=0.63, `base` t=0.93 h=0.07, no
+  gaps/overlaps, no implicit stacking needed). `pillars` itself contains
+  one `pillar1` layoutNode plus a `dgm:forEach`-repeated `pillarX`, one
+  per second-level data node beyond the first; both request exactly
+  `refType="w"`/`refType="h"` with no `fact` (100% of the row) — i.e.
+  every pillar child asks for an *equal* share, which forces `lin`'s
+  distribution to be pure equal division rather than a general weighted
+  case. All four algorithm types this layout actually uses (`composite`/
+  `tx`/`lin`/`sp`) are among ECMA's simplest, not the "cycle/hierChild/
+  pyra/snake, each its own constraint-solving engine" family the prior
+  round's disclosure was warning about.
+
+  **Verified against real PowerPoint before writing any code** (16.0,
+  COM automation, `AutomationSecurity = msoAutomationSecurityForceDisable`,
+  `Slide.Export` to PNG at 2880x2160 for `lo_sd_table-list.pptx`'s
+  720x540pt slide1): pixel-scanned the exported reference for the three
+  band boundaries and the pillar split. The roof/pillars boundary's white
+  seam sits at fraction 0.2969-0.3031 (midpoint 0.3000, exact); the
+  pillars/base seam at 0.9266-0.9297 (midpoint ~0.928, matching the
+  authored 0.93 to within the seam's own ~2px width); the pillar1/pillarX
+  vertical seam sits at fraction 0.4979-0.5021 — dead-center 0.5, an
+  exact 50/50 split for this fixture's two second-level children ("Child
+  1"/"Child 2"). The seams themselves turned out to be each box's own
+  white line stroke (`quickStyle1.xml`'s `node1` styleLbl authors `lnRef
+  idx="2"`, `colors1.xml`'s own `node1` styleLbl gives that line `lt1`/
+  white), not a background gap — confirming boxes tile edge-to-edge with
+  zero gap, exactly what equal division over the full row width predicts.
+  This is what made the call honest rather than a guess: the geometry
+  model was checked against ground truth *before* being written into the
+  renderer, not asserted and hoped.
+
+  **Built**: `crates/xenon-core/src/diagram.rs`'s new "Table List (hList3)
+  computed-layout fallback" section (~650 lines) — `resolve_slide_diagrams`
+  now tries this fallback whenever the dsp path resolves zero shapes.
+  Every fraction is read from the file's own `layout1.xml` at render time
+  (`layout_node_child_geometry`, `find_layout_node_by_name`) — never
+  hardcoded — with an explicit precondition check (`pillar1`/`pillarX`
+  both asking for exactly 100% share) that bails to the pre-existing
+  unpainted behavior rather than guessing if a hypothetical future
+  `hList3` file's algorithm definition ever differed. The pillar count
+  and each pillar's own text come from `data1.xml`'s *already-resolved*
+  presentation tree (`dgm:pt[@type="pres"]`/`presParOf`/`presOf` —
+  PowerPoint/LibreOffice always writes this fully expanded for whatever
+  data is present, so no `dgm:forEach`/`dgm:choose` evaluation of this
+  fallback's own was needed there). Every color is resolved through the
+  *same* `crate::theme` resolvers (`resolve_shape_fill`,
+  `resolve_shape_line_color_full`) the existing dsp path already uses —
+  this fallback builds a synthetic `UnknownBag` from `colors1.xml`'s own
+  raw color-list bytes (`style_lbl_colors`) and `quickStyle1.xml`'s own
+  `lnRef`/`fontRef` (`style_lbl_refs`), never re-implementing the shade/
+  tint transform math.
+
+  **Measured** (same `pct = 100*(abs(ref-xen).sum(axis=2)>20).sum()/size`
+  metric as the prior round, real PowerPoint 16.0 COM export vs this
+  branch's own `render_slide` example): `lo_sd_table-list.pptx`
+  **37.55% -> 2.26%** (mean channel-sum diff 7.50). A pixel-diff mask
+  confirms the remaining 2.26% is concentrated entirely on (a) box-edge/
+  line-stroke antialiasing and (b) oversized glyphs — sampled fill colors
+  at the roof/pillar1/pillarX/base box centers are bit-for-bit identical
+  to the real-PowerPoint export (`(71,116,171)` roof/base, `(79,129,189)`
+  pillars), i.e. the geometry and color model are exactly right; the
+  residual is PowerPoint's own SmartArt shrink-to-fit `primFontSz`/
+  `dgm:rule` autofit sizing, not read/applied here (text still renders,
+  just without PowerPoint's own shrink-to-fit — a disclosed narrowing,
+  the same posture this module already takes for `hexagon`/`blockArc`
+  presets and blip fills elsewhere in its own doc comment).
+
+  **Not attempted, disclosed**: any other SmartArt layout category
+  (cycle/hierarchy/pyramid/matrix/snake/... — still each its own real
+  algorithm); `dgm:rule`-driven autofit font sizing; a hypothetical
+  non-equal-share `lin` distribution (this fixed built-in layout can
+  never actually produce one, but the precondition check still guards
+  against a silently wrong assumption rather than asserting it).
+
+  **Tests**: 6 new unit tests in `crate::diagram` (`layout_node_child_
+  geometry` fraction reading + t/l defaulting, `find_layout_node_by_name`
+  recursing past a `forEach`, `parse_pres_index` ordering children by
+  `srcOrd` not document order across a synthetic 3-pillar miniature,
+  `pres_node_paragraphs` following `presOf` to source text,
+  `style_lbl_colors`/`style_lbl_refs` reading the first color child
+  verbatim) plus one new real-file e2e test,
+  `crates/xenon-core/tests/diagram_hlist3_e2e.rs`
+  (`real_table_list_fixture_paints_the_computed_hlist3_layout`), sampling
+  five pixels (roof/pillar1/pillarX/base fills plus "left of the frame
+  stays white") against `lo_sd_table-list.pptx` through the real
+  `render_slide_png_with_theme` entry point — red before this round's
+  code landed (the frame painted nothing at all), green after.
+  `cargo test -p xenon-core --lib`: 861 passed, 0 failed (16 in
+  `diagram::tests`, up from 11). `cargo test -p xenon-core --test
+  diagram_hlist3_e2e --test diagram_dsp_e2e --test render_e2e`: 92
+  passed, 0 failed. `cargo build --workspace`: clean.
 
 - **Fidelity-drive integration** (branch `fidelity-drive/integration`,
   isolated worktree off `b7a5b93`, 2026-08-20): merged all ten of this
