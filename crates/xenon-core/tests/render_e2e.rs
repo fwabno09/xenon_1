@@ -9201,6 +9201,106 @@ fn real_world_layout_photo_with_a_grayscl_blip_renders_grayscale_not_its_own_rea
     }
 }
 
+// ---------------------------------------------------------------------
+// `Test_Examples/pptx/poi_bug68703.pptx` -- Apache POI's own bug-68703
+// regression fixture, and the one corpus file whose `a:tcTxStyle` parts
+// use the schema-legal-but-corpus-rare `a:font` choice instead of
+// `a:fontRef` (`crate::table_style::
+// tc_tx_style_uses_unsupported_font_choice`'s own doc comment has the
+// full evidence trail). Independently verified this run via live COM
+// automation on the real file (docs/PROGRESS.md's dated entry has the
+// full transcript): PowerPoint 16.0's own object model
+// (`Table.Cell(r,c).Shape.Fill`) reports the fully, literally resolved
+// style -- `accent1` on the header row/first column, `E8ECF4`/`CFD7E7`
+// banding elsewhere, exactly what this engine's unguarded cascade used
+// to paint -- while `Slide.Export`'s own PNG from the very same open
+// document shows none of those colors anywhere: every cell is fully
+// transparent, the slide master's own semi-transparent background
+// picture bleeding straight through. Per an explicit user decision
+// (pixel-match over object-model/spec agreement -- the reversal
+// docs/PROGRESS.md records), `crate::table_style::read_table_style_list`
+// now drops an entry using this construct entirely, so this table's
+// style resolves to `None` (its `def` names the same, only, excluded
+// entry) -- reproducing what real PowerPoint's renderer actually paints.
+// ---------------------------------------------------------------------
+
+/// `Test_Examples/pptx/poi_bug68703.pptx` slide1's "Tabel 5"
+/// (`p:cNvPr id="6"`), an 11-row/2-column table with `a:tblPr
+/// firstRow="1" firstCol="1" bandRow="1"` and a `a:tableStyleId`
+/// matching `ppt/tableStyles.xml`'s own single, `@def`-designated entry.
+/// No cell in this table authors a direct `a:tcPr/a:fill` override
+/// (hand-verified against the raw slide XML: every `a:tcPr` is
+/// margin-only) so with the style entry excluded, every cell's fill must
+/// resolve to `None` -- checked both via the resolved
+/// [`SlideSceneWithFills::table_cell_fills`] (must be completely empty
+/// for this slide, which has exactly one table) and via the actual
+/// rendered pixels (proving paint order never substitutes some other
+/// color when a fill fails to resolve). Pixel values hand-verified
+/// against this engine's own CLI output at the coordinates used --
+/// `(400, 318)` sits in the header row's left cell, clear of both the
+/// "Standaardnederlands" glyphs and the grid lines; `(600, 318)` sits in
+/// the header row's right cell, clear of "Vlaams". Both are well short of
+/// `accent1` (`0x4F81BD`), the color a literal, unguarded read of
+/// `firstRow`'s own `a:tcStyle/a:fill` would have painted there.
+#[test]
+fn real_world_poi_bug68703_table_resolves_no_style_fill_anywhere() {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_bug68703.pptx") else {
+        return;
+    };
+    let names = slide_part_names(&open_package(&bytes));
+    assert_eq!(names.len(), 1, "poi_bug68703.pptx has one slide");
+    let slide1 = &names[0];
+
+    let with_fills = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
+    assert!(
+        with_fills.table_cell_fills.is_empty(),
+        "no cell of this table should resolve a table-style-derived fill \
+         at all -- got {:?}",
+        with_fills.table_cell_fills
+    );
+
+    let png = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png);
+    assert_eq!((w, h), (960, 720));
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+
+    let accent1 = [0x4F, 0x81, 0xBD, 0xFF];
+    let header_col0 = px(400, 318);
+    let header_col1 = px(600, 318);
+    assert_ne!(
+        header_col0, accent1,
+        "header row, first column (firstRow AND firstCol both true) must \
+         not be painted this table style's own accent1 -- that exact cell \
+         is what the original discrepancy showed solid blue"
+    );
+    assert_ne!(
+        header_col1, accent1,
+        "header row, second column (firstRow true, firstCol false) must \
+         not be painted accent1 either"
+    );
+    // Exact values: the slide master's own background picture shows
+    // straight through the fully transparent cell, unmodified by any
+    // table-style fill -- not even `wholeTbl`'s own well-formed E8ECF4.
+    // Both hand-verified against this branch's own actual render (and
+    // both also match real PowerPoint's export at (400,318) exactly; the
+    // (600,318) value differs from the real export only by the known,
+    // pre-existing background-picture luminance gap docs/PROGRESS.md's
+    // entry quantifies, which is not a table-style concern).
+    assert_eq!(
+        header_col0, [255, 255, 255, 255],
+        "header col0 interior: the slide's own white canvas, not \
+         wholeTbl's E8ECF4 (232,236,244) or firstRow's accent1"
+    );
+    assert_eq!(
+        header_col1, [204, 220, 200, 255],
+        "header col1 interior: the slide master's own background picture \
+         bleeding through unmodified"
+    );
+}
+
 /// **The confirmed bug this run fixes**: `python-pptx_test_slides.pptx`
 /// slide1's "Table 15" (`p:cNvPr id="16"`, `a:tblPr firstRow="1"
 /// bandRow="1"`, `a:tableStyleId {5C22544A-7EE6-4342-B048-85BDC9FD1C3A}`
