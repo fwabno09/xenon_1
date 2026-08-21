@@ -71,16 +71,21 @@ fn find_row<'a>(grid: &'a Grid, row_id: &str) -> &'a GridRow {
 /// exactly 3 more at indices 13..16, in a specific order, touching none of
 /// the prior 13. A refactor that re-sorted the array (e.g. alphabetically,
 /// or grouped by `family`) would keep every id "present" but silently fail
-/// this test.
+/// this test. A later round appended 2 more still, at indices 16..18
+/// (`raster-image-decode-png-jpeg-gif`, `metafile-emf-wmf-placeholder-poster`
+/// -- a stale SPEC-15 media-family coverage fix), which this test's own
+/// `[13..16]` slice below deliberately does not assert anything about, the
+/// same way this test's own doc comment already disclaims round 2's slice
+/// asserting anything about what round 3 appends.
 #[test]
 fn round3_rows_are_appended_after_round2s_three_in_the_authored_order() {
     let grid = load_grid();
     assert_eq!(
         grid.rows.len(),
-        16,
-        "expected round 1's 10 + round 2's 3 + round 3's 3 == 16 total; got {} -- \
-         a row was added, removed, or this count needs updating alongside the \
-         next round's own edit",
+        18,
+        "expected round 1's 10 + round 2's 3 + round 3's 3 + 2 later \
+         media-family rows == 18 total; got {} -- a row was added, removed, \
+         or this count needs updating alongside the next round's own edit",
         grid.rows.len()
     );
     let round3_slice: Vec<&str> = grid.rows[13..16].iter().map(|r| r.row.as_str()).collect();

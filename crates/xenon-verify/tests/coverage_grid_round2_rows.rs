@@ -76,8 +76,11 @@ fn find_row<'a>(grid: &'a Grid, row_id: &str) -> &'a GridRow {
 /// The overall row-count assertion below is a whole-file invariant that
 /// necessarily grows with every later round's own additions (round 3 added
 /// 3 more on top of these 13, per `coverage_grid_round3_rows.rs`'s own
-/// identical-in-spirit checks for its own rows) -- bumped from 13 to 16
-/// this round alongside that edit, per this test's own doc comment above
+/// identical-in-spirit checks for its own rows, and a later round appended
+/// 2 more still -- `raster-image-decode-png-jpeg-gif` and
+/// `metafile-emf-wmf-placeholder-poster`, both media-family rows fixing a
+/// stale SPEC-15 coverage gap -- bumping the total from 16 to 18) -- bumped
+/// from 13 to 16 in round 3, per this test's own doc comment above
 /// anticipating exactly this maintenance ("this count needs updating
 /// alongside the next round's own edit"). The *slice* below is narrowed
 /// from an open-ended `[10..]` to the closed `[10..13]` specifically so
@@ -90,10 +93,10 @@ fn round2_rows_are_appended_after_round1s_ten_in_the_authored_order() {
     let grid = load_grid();
     assert_eq!(
         grid.rows.len(),
-        16,
-        "expected round 1's 10 rows + round 2's 3 + round 3's 3 == 16 total; \
-         got {} -- a row was added, removed, or this count needs updating \
-         alongside the next round's own edit",
+        18,
+        "expected round 1's 10 rows + round 2's 3 + round 3's 3 + 2 later \
+         media-family rows == 18 total; got {} -- a row was added, removed, \
+         or this count needs updating alongside the next round's own edit",
         grid.rows.len()
     );
     let round2_slice: Vec<&str> = grid.rows[10..13].iter().map(|r| r.row.as_str()).collect();

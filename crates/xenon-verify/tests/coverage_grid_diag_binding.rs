@@ -43,14 +43,17 @@ fn load_grid() -> Grid {
 }
 
 /// The claim surface of the real grid, pinned by row id. As of this
-/// commit exactly one Preserved/Approximated row names any diagnostic
-/// class at all; every other P row's `diag` is a dash run plus prose
+/// commit exactly two Preserved/Approximated rows name any diagnostic
+/// class at all (`animation-timing-and-transitions`, since round 1, and
+/// `metafile-emf-wmf-placeholder-poster`, added when
+/// `collect_media_poster_diagnostics` closed MEDIA-REQ-3's poster-honesty
+/// report gap); every other P row's `diag` is a dash run plus prose
 /// explaining that no such diagnostic exists anywhere in this codebase
 /// yet. That asymmetry is the grid's own honest record, and pinning it
 /// here means a future row that starts claiming a class cannot slip in
 /// without this test noticing.
 #[test]
-fn exactly_one_real_p_or_a_row_claims_a_diagnostic_class_today() {
+fn exactly_two_real_p_or_a_rows_claim_a_diagnostic_class_today() {
     let grid = load_grid();
     let claiming: Vec<(&str, Vec<String>)> = grid
         .rows
@@ -62,8 +65,8 @@ fn exactly_one_real_p_or_a_row_claims_a_diagnostic_class_today() {
 
     assert_eq!(
         claiming.len(),
-        1,
-        "expected exactly one claim-bearing P/A row; got {claiming:?}"
+        2,
+        "expected exactly two claim-bearing P/A rows; got {claiming:?}"
     );
     assert_eq!(claiming[0].0, "animation-timing-and-transitions");
     assert_eq!(
@@ -75,6 +78,8 @@ fn exactly_one_real_p_or_a_row_claims_a_diagnostic_class_today() {
             "invalid-structure".to_string(),
         ]
     );
+    assert_eq!(claiming[1].0, "metafile-emf-wmf-placeholder-poster");
+    assert_eq!(claiming[1].1, vec!["unsupported-feature".to_string()]);
 }
 
 /// The parser must not read a row's *absence* prose as a claim. Four of

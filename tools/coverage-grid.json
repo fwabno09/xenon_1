@@ -294,7 +294,7 @@
       "since": "0.1.0",
       "owner": "17",
       "phase": "hatch poster landed (now); full metafile-record decode remains P2 spike (MEDIA-REQ-5), unstarted",
-      "diag": "--- (no unsupported-feature diagnostic implemented for metafile recognition or its placeholder anywhere in this codebase; MEDIA-REQ-3's poster is a deterministic visual mark painted in place of a diagnostic, not itself a diagnostic emission)",
+      "diag": "unsupported-feature, surfaced in the diagnostics[] array via Engine::verify (xenon_core::verify::collect_media_poster_diagnostics -> Diagnostic::UnsupportedFeature, detail.feature=\"metafile:emf\"/\"metafile:wmf\") -- MEDIA-REQ-3's poster-honesty report half, closing what was a genuine emission gap alongside the pre-existing visual placeholder paint. No fixture is wired here yet (see fixtures: [] above and this row's own notes) -- the class is real and tested (crates/xenon-core/tests/verify_media_poster_e2e.rs) but not yet corpus-run through this grid's own OOXML-REQ-4 cross-check.",
       "fixtures": [],
       "attr_mask": null,
       "delta": null,
