@@ -35,10 +35,11 @@ use xenon_raster::scene::{PathKind, CUSTOM_POLYGON_MAX_POINTS};
 use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::RawTree;
 
-use xenon_layout::color::{densify_gradient_stops, ResolvedColor};
+use xenon_layout::color::{apply_color_transforms, densify_gradient_stops, ResolvedColor};
 
 use crate::chart::{
-    format_value_micros, load_chart, ChartKind, LegendPos, RawChart, VALUE_MICROS_SCALE,
+    format_value_micros, load_chart, ChartAreaFill, ChartAreaFillKind, ChartKind, LegendPos,
+    RawChart, VALUE_MICROS_SCALE,
 };
 use crate::diagram::{resolve_slide_diagrams, ResolvedDiagramShape};
 use crate::fonts::{
@@ -83,6 +84,7 @@ use crate::theme::{
     ResolvedGradient, ResolvedOuterShadow, ResolvedPathGradient, ResolvedScene3dHints,
     ResolvedSoftEdge, TileRect as ThemeTileRect,
 };
+use crate::theme::resolve_fill_color_ref;
 
 /// How many evenly spaced samples [`densify_gradient_stops`] generates
 /// across a resolved gradient's full `pos` range before handing them to
@@ -915,6 +917,18 @@ pub struct SlideSceneWithFills {
     /// geometry, never painted" behavior. Slide tree only, same posture
     /// as `diagrams`.
     pub charts: Vec<(ObjectId, RawChart)>,
+    /// Every chart's own `chart_space_bg`/`plot_area_bg`
+    /// ([`RawChart::chart_space_bg`]/[`RawChart::plot_area_bg`]) blip
+    /// fill, already resolved to real media-part bytes (frame id,
+    /// chart-space bytes, plot-area bytes — either half `None` when that
+    /// half has no blip fill at all, e.g. a solid/absent fill needs no
+    /// bytes). Resolved here, not in `chart_paint_additions`, for the
+    /// same reason `table_cell_fills` is resolved separately from
+    /// `table_cell_paint_additions`: this struct's own `Package` is out
+    /// of scope by the time `chart_paint_additions` runs
+    /// (`resolve_slide_render_inputs`, one step later, has no `Package`
+    /// of its own).
+    pub chart_bg_images: Vec<(ObjectId, Option<Vec<u8>>, Option<Vec<u8>>)>,
     /// This slide's own resolved `p:clrMap`, carried through so
     /// `chart_paint_additions` (unlike `table_cell_paint_additions`/
     /// `diagram_paint_additions`, which run *after* this struct is
@@ -1551,6 +1565,11 @@ pub fn resolve_slide_scene_with_theme(
     let (table_cell_fills, table_cell_borders, table_cell_run_styles) =
         resolve_table_cell_fills(&tables, &package, &xml_limits, theme_raw, &clr_map, &scheme);
 
+    // `SlideSceneWithFills::chart_bg_images`' own doc comment: resolved
+    // here (this function still has `package`) rather than in
+    // `chart_paint_additions` (one step later, no `Package` in scope).
+    let chart_bg_images = resolve_chart_area_bg_images(&charts, &package);
+
     Ok(SlideSceneWithFills {
         scene,
         fills,
@@ -1585,6 +1604,7 @@ pub fn resolve_slide_scene_with_theme(
         line_ends,
         diagrams,
         charts,
+        chart_bg_images,
         clr_map,
         scheme,
     })
@@ -2052,6 +2072,7 @@ pub fn render_slide_png_with_theme(
         &inputs.soft_edges,
         &inputs.path_gradients,
         inputs.background_gradient.as_ref(),
+        &inputs.chart_tile_fills,
     )
     .map_err(|e| RenderSlideError::Raster(e.to_string()))
 }
@@ -2108,6 +2129,7 @@ pub fn render_slide_jpeg_with_theme(
         &inputs.soft_edges,
         &inputs.path_gradients,
         inputs.background_gradient.as_ref(),
+        &inputs.chart_tile_fills,
     )
     .map_err(|e| RenderSlideError::Raster(e.to_string()))
 }
@@ -2189,6 +2211,13 @@ struct SlideRenderInputs {
     /// unchanged — connector arrowhead decorations, one more per-shape
     /// paint parameter alongside `fills`/`strokes`/`widths`/`styles`.
     line_ends: Vec<(ObjectId, LineEndArrows)>,
+    /// A chart-area background's own *tiled* image fill
+    /// (`chart_paint_additions`'s own `tile_images` output, `c:spPr/
+    /// a:blipFill/a:tile`) — unlike `images` just above (a single
+    /// full-quad stretch, the shape a `p:pic` already paints through),
+    /// each entry here paints a repeating grid clipped to that shape's
+    /// own device box ([`xenon_raster::render::paint_tiled_rect`]).
+    chart_tile_fills: Vec<(ObjectId, Vec<u8>, BgTileInfo)>,
 }
 
 fn resolve_slide_render_inputs(
@@ -2239,6 +2268,7 @@ fn resolve_slide_render_inputs(
         line_ends,
         diagrams,
         charts,
+        chart_bg_images,
         clr_map,
         scheme,
     } = resolve_slide_scene_with_theme(pptx_bytes, part_name)?;
@@ -2320,7 +2350,13 @@ fn resolve_slide_render_inputs(
         .into_iter()
         .filter(|(id, _)| !wireframe_ids.contains(id))
         .collect();
-    let images: Vec<(ObjectId, Vec<u8>, ImageCrop)> = images
+    // `mut`: this function's own chart-area background step further down
+    // (`chart_images.extend`) appends a chart's own resolved stretch-fill
+    // bytes, the same "extend after the wireframe filter has already run"
+    // posture `gradients`' own doc comment states just above (a chart's
+    // synthetic rect id can never appear in `wireframe_ids`, so filtering
+    // it first would be a no-op scan either way).
+    let mut images: Vec<(ObjectId, Vec<u8>, ImageCrop)> = images
         .into_iter()
         .filter(|(id, _, _)| !wireframe_ids.contains(id))
         .collect();
@@ -2433,14 +2469,25 @@ fn resolve_slide_render_inputs(
     // legend-swatch/label (plus its own fill/stroke/kind/style/glyph-run
     // entries) -- see `chart_paint_additions`'s own doc comment for the
     // exact v1 scope.
-    let (chart_shapes, chart_fills, chart_strokes, chart_kinds, chart_styles, chart_glyph_runs) =
-        chart_paint_additions(&charts, &scene, &clr_map, &scheme);
+    let (
+        chart_shapes,
+        chart_fills,
+        chart_strokes,
+        chart_kinds,
+        chart_styles,
+        chart_glyph_runs,
+        chart_widths,
+        chart_images,
+        chart_tile_fills,
+    ) = chart_paint_additions(&charts, &scene, &clr_map, &scheme, &chart_bg_images);
     scene.shapes.extend(chart_shapes);
     fills.extend(chart_fills);
     strokes.extend(chart_strokes);
     kinds.extend(chart_kinds);
     styles.extend(chart_styles);
     glyph_runs.extend(chart_glyph_runs);
+    widths.extend(chart_widths);
+    images.extend(chart_images);
     Ok(SlideRenderInputs {
         scene,
         fills,
@@ -2462,6 +2509,7 @@ fn resolve_slide_render_inputs(
         shadows,
         soft_edges,
         line_ends,
+        chart_tile_fills,
     })
 }
 
@@ -3404,6 +3452,48 @@ pub fn resolve_slide_charts(
         .collect()
 }
 
+/// [`SlideSceneWithFills::chart_bg_images`]'s own resolve step: each
+/// chart's `chart_space_bg`/`plot_area_bg` blip fill
+/// ([`crate::chart::ChartAreaFillKind::Blip::r_id`]), resolved against
+/// that chart's own part (`RawChart::chart_part_name`, never the slide's)
+/// via [`crate::image::resolve_embed_bytes`] — the same rel-graph lookup
+/// an ordinary `p:pic`'s own image already resolves through, just sourced
+/// from a chart part's rels instead of the slide's. `None`/`None` for a
+/// chart whose backgrounds are absent, `a:noFill`, `a:solidFill` (no
+/// bytes to resolve), or a `blipFill` whose `r:embed` fails to resolve to
+/// a real media part.
+#[must_use]
+pub fn resolve_chart_area_bg_images(
+    charts: &[(ObjectId, RawChart)],
+    package: &Package,
+) -> Vec<(ObjectId, Option<Vec<u8>>, Option<Vec<u8>>)> {
+    charts
+        .iter()
+        .map(|(id, chart)| {
+            let space_bytes =
+                chart_area_bg_blip_bytes(chart.chart_space_bg.as_ref(), &chart.chart_part_name, package);
+            let plot_bytes =
+                chart_area_bg_blip_bytes(chart.plot_area_bg.as_ref(), &chart.chart_part_name, package);
+            (*id, space_bytes, plot_bytes)
+        })
+        .collect()
+}
+
+/// [`resolve_chart_area_bg_images`]'s own per-half helper — `bg`'s own
+/// fill, when it is [`crate::chart::ChartAreaFillKind::Blip`], resolved
+/// to real bytes; every other case (`bg` itself `None`, `fill: None`, or
+/// `fill: Some(Solid(_))`) resolves `None` — nothing to fetch.
+fn chart_area_bg_blip_bytes(
+    bg: Option<&ChartAreaFill>,
+    chart_part_name: &str,
+    package: &Package,
+) -> Option<Vec<u8>> {
+    let ChartAreaFillKind::Blip { r_id, .. } = bg?.fill.as_ref()? else {
+        return None;
+    };
+    crate::image::resolve_embed_bytes(package, chart_part_name, r_id)
+}
+
 // ---------------------------------------------------------------------
 // Chart geometry + paint (`xenon_core::chart`'s own raw parse -> real
 // bar/wedge/line/marker/gridline/legend/label geometry, the exact
@@ -3749,6 +3839,24 @@ struct ChartPaintCtx<'a> {
     kinds: &'a mut Vec<(ObjectId, PathKind)>,
     styles: &'a mut Vec<(ObjectId, StrokeStyle)>,
     glyph_runs: &'a mut Vec<(ObjectId, GlyphRunPaint)>,
+    /// `a:ln@w`-carrying strokes only (every pre-existing `ChartPaintCtx`
+    /// stroke -- gridlines, axis lines, a line-chart segment -- keeps the
+    /// engine's own default hairline width by simply never appearing
+    /// here, same "absent = default" posture [`crate::render::paint_
+    /// scene`]'s own `widths` lookup already has) -- added for
+    /// [`Self::stroke_rect`]'s own chart-area border, the one synthetic
+    /// chart element whose real authored width is not the hairline
+    /// default.
+    widths: &'a mut Vec<(ObjectId, i64)>,
+    /// A background rect's own single-image stretch fill (`c:spPr/
+    /// a:blipFill` with no `a:tile`, or `a:tile` present but its own tile
+    /// size resolves degenerate at paint time -- [`Self::fill_rect_image`]'s
+    /// own doc comment) -- reuses the exact same per-shape mechanism an
+    /// ordinary `p:pic`'s own resolved image already paints through.
+    images: &'a mut Vec<(ObjectId, Vec<u8>, ImageCrop)>,
+    /// A background rect's own *tiled* image fill (`c:spPr/a:blipFill/
+    /// a:tile`) -- [`Self::fill_rect_tiled_image`]'s own doc comment.
+    tile_images: &'a mut Vec<(ObjectId, Vec<u8>, BgTileInfo)>,
 }
 
 impl ChartPaintCtx<'_> {
@@ -3780,6 +3888,76 @@ impl ChartPaintCtx<'_> {
             flip_v: false,
         });
         self.fills.push((id, fill));
+        id
+    }
+
+    /// A background rect's own axis-aligned box only — shared by
+    /// [`Self::fill_rect_image`]/[`Self::fill_rect_tiled_image`]/
+    /// [`Self::stroke_rect`], factored out since a chart-area background
+    /// can need up to three independent entries (fill, image XOR tile,
+    /// border) all keyed to the *same* synthetic id.
+    fn rect_shape(&mut self, x0: i64, y0: i64, x1: i64, y1: i64) -> ObjectId {
+        let id = self.next_id();
+        self.shapes.push(ResolvedShape {
+            id,
+            transform: Affine2Fx::IDENTITY,
+            local_off: (x0.min(x1), y0.min(y1)),
+            local_ext: ((x1 - x0).abs(), (y1 - y0).abs()),
+            rot_60kdeg: 0,
+            flip_h: false,
+            flip_v: false,
+        });
+        id
+    }
+
+    /// A background rect filled by a single stretched image — `c:spPr/
+    /// a:blipFill` with no `a:tile` (or one whose tile size resolves
+    /// degenerate at paint time): [`ImageCrop::NONE`], the exact
+    /// mechanism an ordinary `p:pic`'s own resolved image already paints
+    /// through ([`xenon_raster::render::paint_scene`]'s own per-shape
+    /// `images` lookup).
+    fn fill_rect_image(&mut self, x0: i64, y0: i64, x1: i64, y1: i64, bytes: Vec<u8>) -> ObjectId {
+        let id = self.rect_shape(x0, y0, x1, y1);
+        self.images.push((id, bytes, ImageCrop::NONE));
+        id
+    }
+
+    /// A background rect filled by a *repeating* image grid — `c:spPr/
+    /// a:blipFill/a:tile`, painted by [`xenon_raster::render::
+    /// paint_tiled_rect`] (this rect's own device box, unlike a slide's
+    /// own `p:bg/p:bgPr/a:blipFill/a:tile`, which always covers the
+    /// *whole* canvas from its own top-left corner — see that function's
+    /// own doc comment for the two mechanisms' real differences).
+    fn fill_rect_tiled_image(
+        &mut self,
+        x0: i64,
+        y0: i64,
+        x1: i64,
+        y1: i64,
+        bytes: Vec<u8>,
+        tile: BgTileInfo,
+    ) -> ObjectId {
+        let id = self.rect_shape(x0, y0, x1, y1);
+        self.tile_images.push((id, bytes, tile));
+        id
+    }
+
+    /// A background rect's own border only — a plain [`PathKind::Rect`]
+    /// outline (unlike [`Self::axis_line`]'s own degenerate zero-width/
+    /// zero-height box), stroked at its own real authored width via
+    /// [`Self::widths`] rather than the engine's default hairline.
+    fn stroke_rect(
+        &mut self,
+        x0: i64,
+        y0: i64,
+        x1: i64,
+        y1: i64,
+        color: Rgba8,
+        width_emu: i64,
+    ) -> ObjectId {
+        let id = self.rect_shape(x0, y0, x1, y1);
+        self.strokes.push((id, color));
+        self.widths.push((id, width_emu));
         id
     }
 
@@ -4590,11 +4768,13 @@ fn paint_legend(
 /// chart-type function's own doc comment for its exact geometry scope. A
 /// chart whose frame never resolved a `p:xfrm` (absent from `scene`) or
 /// whose own resolved rect is degenerate contributes nothing.
+#[allow(clippy::too_many_arguments)]
 fn chart_paint_additions(
     charts: &[(ObjectId, RawChart)],
     scene: &ResolvedScene,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
+    chart_bg_images: &[(ObjectId, Option<Vec<u8>>, Option<Vec<u8>>)],
 ) -> (
     Vec<ResolvedShape>,
     Vec<(ObjectId, Rgba8)>,
@@ -4602,6 +4782,9 @@ fn chart_paint_additions(
     Vec<(ObjectId, PathKind)>,
     Vec<(ObjectId, StrokeStyle)>,
     Vec<(ObjectId, GlyphRunPaint)>,
+    Vec<(ObjectId, i64)>,
+    Vec<(ObjectId, Vec<u8>, ImageCrop)>,
+    Vec<(ObjectId, Vec<u8>, BgTileInfo)>,
 ) {
     let mut shapes = Vec::new();
     let mut fills = Vec::new();
@@ -4609,6 +4792,9 @@ fn chart_paint_additions(
     let mut kinds = Vec::new();
     let mut styles = Vec::new();
     let mut glyph_runs = Vec::new();
+    let mut widths = Vec::new();
+    let mut images = Vec::new();
+    let mut tile_images = Vec::new();
 
     for (frame_id, chart) in charts {
         let Some(frame_shape) = scene.shapes.iter().find(|s| s.id == *frame_id) else {
@@ -4677,7 +4863,25 @@ fn chart_paint_additions(
             kinds: &mut kinds,
             styles: &mut styles,
             glyph_runs: &mut glyph_runs,
+            widths: &mut widths,
+            images: &mut images,
+            tile_images: &mut tile_images,
         };
+
+        // `c:chartSpace/c:spPr`, then `c:plotArea/c:spPr` -- real
+        // PowerPoint's own bottom two paint layers for a chart, both
+        // painted before any data geometry (`RawChart::chart_space_bg`/
+        // `plot_area_bg`'s own doc comments).
+        let bg_images = chart_bg_images.iter().find(|(id, _, _)| id == frame_id);
+        let (space_bytes, plot_bytes) = bg_images
+            .map(|(_, s, p)| (s.as_ref(), p.as_ref()))
+            .unwrap_or((None, None));
+        if let Some(bg) = &chart.chart_space_bg {
+            paint_chart_area_bg(&mut ctx, bg, frame, space_bytes, clr_map, scheme);
+        }
+        if let Some(bg) = &chart.plot_area_bg {
+            paint_chart_area_bg(&mut ctx, bg, plot, plot_bytes, clr_map, scheme);
+        }
 
         match chart.kind {
             ChartKind::BarCol { horizontal } => {
@@ -4713,7 +4917,105 @@ fn chart_paint_additions(
         }
     }
 
-    (shapes, fills, strokes, kinds, styles, glyph_runs)
+    (
+        shapes,
+        fills,
+        strokes,
+        kinds,
+        styles,
+        glyph_runs,
+        widths,
+        images,
+        tile_images,
+    )
+}
+
+/// [`ChartAreaFill`]'s own paint consumer: fill, then border, across
+/// `rect` — called once for [`RawChart::chart_space_bg`] (the whole
+/// frame) and once for [`RawChart::plot_area_bg`] (just the plot rect),
+/// both before any of this chart's own data geometry. A degenerate
+/// (zero/negative-area) `rect` paints nothing, the same guard
+/// [`chart_paint_additions`]'s own frame/plot checks already apply
+/// before this is ever reached in practice.
+fn paint_chart_area_bg(
+    ctx: &mut ChartPaintCtx,
+    bg: &ChartAreaFill,
+    rect: (i64, i64, i64, i64),
+    blip_bytes: Option<&Vec<u8>>,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) {
+    let (x0, y0, x1, y1) = rect;
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    match &bg.fill {
+        Some(ChartAreaFillKind::Solid(fill_ref)) => {
+            if let Some(color) = resolve_fill_ref_to_rgba(fill_ref, clr_map, scheme) {
+                ctx.fill_rect(x0, y0, x1, y1, color);
+            }
+        }
+        Some(ChartAreaFillKind::Blip { tile, .. }) => {
+            if let Some(bytes) = blip_bytes {
+                match tile {
+                    Some(t) => {
+                        ctx.fill_rect_tiled_image(
+                            x0,
+                            y0,
+                            x1,
+                            y1,
+                            bytes.clone(),
+                            to_raster_bg_tile_info(*t),
+                        );
+                    }
+                    None => {
+                        ctx.fill_rect_image(x0, y0, x1, y1, bytes.clone());
+                    }
+                }
+            }
+        }
+        None => {}
+    }
+    if let Some(line) = &bg.line {
+        if let Some(color) = resolve_fill_ref_to_rgba(&line.color, clr_map, scheme) {
+            ctx.stroke_rect(x0, y0, x1, y1, color, line.width_emu);
+        }
+    }
+}
+
+/// [`crate::theme::FillRef`] (base color reference + its LR-A2 transform
+/// chain), fully resolved against a real theme -- [`crate::theme::
+/// resolve_shape_fill`]'s own two-step shape ([`resolve_fill_color_ref`]
+/// then [`apply_color_transforms`]), just sourced from an already-parsed
+/// [`crate::theme::FillRef`] value instead of a live `p:spPr`
+/// [`xenon_xml::emit::UnknownBag`] scan.
+fn resolve_fill_ref_to_rgba(
+    fill_ref: &crate::theme::FillRef,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<Rgba8> {
+    let rgb = resolve_fill_color_ref(&fill_ref.base, clr_map, scheme)?;
+    let resolved = apply_color_transforms((rgb.r, rgb.g, rgb.b), &fill_ref.transforms);
+    Some(resolved_color_to_rgba8(resolved))
+}
+
+/// [`crate::chart::ChartAreaFillKind::Blip::tile`]'s own [`crate::theme::
+/// BgTileInfo`] (this crate's own "read verbatim from the XML" copy) ->
+/// [`xenon_raster::backend::BgTileInfo`] (the raster crate's own
+/// identically-shaped, identically-named paint-parameter copy) — the
+/// exact "convert once, at the caller boundary" posture `crate::image`'s
+/// own private `to_bg_tile_info` already establishes for the slide-
+/// background case, mirrored here since a chart's own tile info reaches
+/// this crate through a different reader (`crate::chart::tile_info_of`,
+/// not `crate::theme::bg_blip_fill_tile`) but the two target types are
+/// identical.
+fn to_raster_bg_tile_info(t: crate::theme::BgTileInfo) -> BgTileInfo {
+    BgTileInfo {
+        sx_pct1000: t.sx_pct1000,
+        sy_pct1000: t.sy_pct1000,
+        tx_emu: t.tx_emu,
+        ty_emu: t.ty_emu,
+    }
 }
 
 /// [`ResolvedColor`] (this crate's own, alpha-bearing resolved-color

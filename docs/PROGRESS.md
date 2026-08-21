@@ -4,6 +4,119 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Chart-area background fill (`c:spPr` on `c:chartSpace`/`c:plotArea`)**
+  (branch `fixdrive/worst05-charttexturebg`, isolated worktree off
+  `fidelity-drive/integration`'s own `3c37e4c`, 2026-08-21):
+  `Test_Examples/pptx/poi_chart-texture-bg.pptx` slide1's own chart frame
+  authored a real texture background PowerPoint renders and this engine
+  didn't — `docs/PROGRESS.md`'s own chart-rendering entry already
+  disclosed the gap ("Chart-own background fills ... are not read at
+  all").
+
+  **What's actually authored** (read directly from `ppt/charts/
+  chart1.xml`, not assumed from the fixture's filename): `c:chartSpace/
+  c:spPr` carries `<a:blipFill><a:blip r:embed="rId3"/><a:tile tx="0"
+  ty="0" sx="100000" sy="100000" flip="none" algn="tl"/></a:blipFill>`
+  (a repeating 128x128 JFIF texture, `ppt/media/image1.jpeg`, declaring
+  `75x75` DPI) plus `<a:ln w="28575"><a:solidFill><a:schemeClr
+  val="accent1"><a:lumMod val="75000"/></a:schemeClr></a:solidFill></a:ln>`
+  (a 2.25pt `accent1`-75%-luminance border around the whole frame).
+  `c:plotArea/c:spPr` is `<a:noFill/>`, so only the chart-space layer
+  actually paints on this one fixture. Checked the two sibling "chart-
+  own-background" branches first (`fixdrive/worst02-chartslidebg`,
+  `fixdrive/worst04-chartpicturebg` — the latter doesn't exist as a
+  branch yet) via `git log --all`: neither had landed any commits past
+  this branch's own starting point, so no shared mechanism existed yet to
+  pick up.
+
+  **New parsing** (`xenon-core/src/chart.rs`): `RawChart::chart_space_bg`/
+  `plot_area_bg: Option<ChartAreaFill>` (`chart_area_fill_of`, reading
+  `c:spPr`'s own direct `a:solidFill`/`a:blipFill` fill child plus an
+  `a:ln` border), `ChartAreaFill { fill: Option<ChartAreaFillKind>, line:
+  Option<ChartAreaLine> }`, `ChartAreaFillKind::{Solid(FillRef),
+  Blip { r_id, tile: Option<BgTileInfo> }}` — reusing `crate::theme::
+  FillRef`/`color_ref_in` (so the border's own `a:lumMod` transform
+  resolves correctly) and `crate::theme::BgTileInfo` (the *same* type
+  slide backgrounds already use for `a:tile`) rather than inventing
+  parallel shapes. `RawChart::chart_part_name`, stamped by `load_chart`
+  after parsing, lets the blip's `r:embed` resolve against the chart
+  part's own rels (never the slide's).
+
+  **New paint step** (`xenon-core/src/render.rs`): `chart_paint_
+  additions` now paints `chart_space_bg` across the frame rect, then
+  `plot_area_bg` across the plot rect, before any bar/wedge/line
+  geometry — `ChartPaintCtx` gained `fill_rect_image`/`fill_rect_tiled_
+  image`/`stroke_rect` plus the `images`/`tile_images`/`widths` output
+  vectors those need (a chart-synthesized rect can now carry a real
+  border width instead of always the engine's default hairline). Blip
+  bytes are resolved in `resolve_chart_area_bg_images` (new, called from
+  `resolve_slide_scene_with_theme` where `Package` is still in scope —
+  `chart_paint_additions` itself runs one step later, in
+  `resolve_slide_render_inputs`, with no `Package` of its own) and
+  carried through `SlideSceneWithFills::chart_bg_images`, the same
+  "resolve once, keyed to match the geometry step's own ids" split
+  `table_cell_fills` already established.
+
+  **New raster primitive** (`xenon-raster/src/render.rs::
+  paint_tiled_rect`): `paint_tiled_background`'s existing tile-grid math
+  only ever covers the *whole canvas* from its own top-left corner — a
+  chart's own background needs the identical repeat behavior scoped to
+  an arbitrary interior rect that can overhang on *every* edge, not just
+  the two `tiny_skia`'s own physical-canvas clip happens to cover for
+  free. Fixed by computing each tile's own visible intersection with the
+  target rect by hand and expressing the trimmed fraction as an
+  `ImageCrop` inset on a destination quad shrunk by the identical
+  fraction — same scale factor as an interior, uncropped tile, so an
+  edge tile samples at 1:1, never stretched. Threaded through as a new
+  `chart_tile_fills: &[(ObjectId, Vec<u8>, BgTileInfo)]` parameter on
+  `paint_scene` and the two richest `render_scene_{png,jpeg}_with_..._
+  and_shadows` entry points (`&[]` at every other, simpler wrapper's own
+  call site, unchanged behavior) — consumed as an early per-shape branch
+  in `paint_scene`'s own per-node loop, right alongside the pre-existing
+  `ole_placeholders` early-continue.
+
+  **A second real bug, found by measuring, not assumed**: after the
+  tile-fill mechanism alone landed, the texture repeated at the wrong
+  period — a fine full-frame speckle in the pixel diff, not the intended
+  smooth pattern. Root cause: `crate::image::png_native_pixel_emu` (the
+  existing "native tile size from the image's own declared DPI" reader)
+  is PNG-only; this fixture's texture is a JPEG declaring `75` DPI, not
+  the `96` DPI fallback default, so every tile under-sized by a factor of
+  `75/96`. Fixed with a new `xenon_raster::image::jpeg_native_pixel_emu`
+  (a minimal JFIF `APP0` marker scan for `Xdensity`/`Ydensity`/`units`,
+  same fail-closed posture as every other reader in that module), tried
+  after `png_native_pixel_emu` at `paint_tiled_rect`'s own call site
+  only — the pre-existing slide-background call site (`paint_scene`'s
+  own `background_image`/`background_tile` branch) is untouched, still
+  PNG-density-only, a disclosed, narrower-than-ideal scope match to what
+  this task actually needed.
+
+  **Verification**: 4 new unit tests in `chart.rs` (byte-for-byte the
+  real fixture's own `c:spPr` for the blip/tile/border case, a synthetic
+  `a:solidFill` case, `a:noFill`/absent-`c:spPr` both resolving `None`,
+  and `chart_part_name` defaulting empty off a direct `parse_chart_space`
+  call) + 2 new unit tests in `xenon-raster/src/render.rs`
+  (`paint_tiled_rect` repeating and clipping correctly across an offset,
+  non-multiple-of-tile-size interior rect; a degenerate zero-area quad
+  painting nothing, REL-REQ-5). `cargo build --workspace` and `cargo test
+  --workspace --no-fail-fast` both green (2598 tests, 0 failed).
+
+  Real PowerPoint 16.0 COM-automation measurement (`pct = 100 *
+  (abs(ref-xen).sum(axis=2) > 20).sum() / size`, 1280x720 @ scale 1.0):
+
+  | fixture | before (this branch's own starting commit) | after tile mechanism | after JPEG-density fix |
+  |---|---|---|---|
+  | poi_chart-texture-bg | 53.10% | 33.56% | **14.65%** |
+
+  Remaining ~14.65% is concentrated in the chart's own *data* geometry
+  (bar widths/gaps, value-axis max — the fixture's real PowerPoint export
+  shows an axis max of 6, this engine's `nice_ceil` heuristic still
+  predicts 5 — gridline color, title boldness/font), all pre-existing,
+  already-disclosed gaps from the original chart-rendering work, not
+  background-fill related — confirmed by inspecting the diff heatmap: the
+  texture region itself is clean (black/matching) after both fixes, only
+  the bars/axis/title/legend text carry the remaining diff.
+
 - **Fidelity-drive integration** (branch `fidelity-drive/integration`,
   isolated worktree off `b7a5b93`, 2026-08-20): merged all ten of this
   session's feature branches into one branch for the 135-fixture

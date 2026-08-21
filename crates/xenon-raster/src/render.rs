@@ -751,6 +751,7 @@ fn paint_scene(
     soft_edges: &[(ObjectId, SoftEdgePaint)],
     path_gradients: &[(ObjectId, PathGradient)],
     background_gradient: Option<&LinearGradient>,
+    chart_tile_fills: &[(ObjectId, Vec<u8>, BgTileInfo)],
 ) -> Result<RgbaBuf, RasterError> {
     let w = px_dimension(resolved.slide_w_emu, scale_fx).ok_or(RasterError::InvalidDimensions)?;
     let h = px_dimension(resolved.slide_h_emu, scale_fx).ok_or(RasterError::InvalidDimensions)?;
@@ -930,6 +931,34 @@ fn paint_scene(
             match &preview {
                 Some(image) => backend.fill_quad_image(&quad, image),
                 None => backend.fill_quad_image(&quad, &crate::placeholder::ole_object_placeholder()),
+            }
+            continue;
+        }
+        // `xenon_core::render::chart_paint_additions`'s own chart-area
+        // background rect (`c:spPr/a:blipFill/a:tile`) — a repeating
+        // image grid clipped to *this shape's own* device box, unlike
+        // `background_tile` above (always the whole canvas from its own
+        // top-left corner). [`paint_tiled_rect`]'s own doc comment has
+        // the full mechanism; every one of this synthetic rect's own
+        // fill/gradient/stroke entries is `None` (`xenon_core::render::
+        // ChartPaintCtx::fill_rect_tiled_image` never also pushes a
+        // `fills`/`gradients` entry for the same id), so `continue`
+        // skips the rest of this node's own paint unconditionally, the
+        // same posture the `ole_placeholders` branch just above already
+        // takes.
+        if let Some((_, raw_bytes, tile)) = chart_tile_fills.iter().find(|(id, _, _)| *id == src.id) {
+            if let Some(image) =
+                decode_paintable_image(raw_bytes, ImageCrop::NONE)
+            {
+                // PNG density first, then JPEG (`crate::image::
+                // jpeg_native_pixel_emu`'s own doc comment: the exact
+                // `poi_chart-texture-bg.pptx` motivating fixture, a 75
+                // DPI JFIF texture), falling back to the 96-DPI default
+                // only when neither format declares a physical density.
+                let native_px_emu = crate::image::png_native_pixel_emu(raw_bytes)
+                    .or_else(|| crate::image::jpeg_native_pixel_emu(raw_bytes))
+                    .unwrap_or((EMU_PER_PX_AT_SCALE_1, EMU_PER_PX_AT_SCALE_1));
+                paint_tiled_rect(&mut backend, &quad, &image, tile, scale_fx, native_px_emu);
             }
             continue;
         }
@@ -2279,6 +2308,125 @@ fn paint_tiled_background(
     true
 }
 
+/// [`paint_tiled_background`]'s own sibling for a tile grid scoped to an
+/// arbitrary shape's own device box (`quad`) rather than the whole
+/// canvas — [`xenon_core::render::ChartPaintCtx::fill_rect_tiled_image`]'s
+/// one real caller (a chart's own `c:spPr/a:blipFill/a:tile`, painting
+/// across its frame or plot-area rect, not the slide). Reuses
+/// [`tile_dim_px_f32`]'s identical tile-size math; `tile.tx_emu`/`ty_emu`
+/// phase is measured from `quad`'s own top-left corner (ECMA's "the tile
+/// phase is relative to the fill's own bounding shape" for a shape-level
+/// `a:blipFill`), not the canvas origin the background case uses.
+///
+/// **Edge clipping, the real difference from the background case**:
+/// [`paint_tiled_background`] only ever needs its right/bottom edge tiles
+/// clipped, and gets that for free from `tiny_skia::Pixmap::fill_path`'s
+/// own physical-canvas clip (its grid always starts exactly at the
+/// canvas's own top-left corner). A tile grid scoped to an *interior*
+/// rect can overhang on every edge, and there is no such free clip against
+/// an arbitrary rect — so each tile here is clipped by hand: `(vx0, vy0,
+/// vx1, vy1)` is that tile's own intersection with `quad`'s own bounds,
+/// and the corresponding fraction trimmed off each side of the *ideal*
+/// (uniform-size) tile is applied as an [`ImageCrop`] inset expressed as a
+/// fraction of the tile's own size — since the destination quad handed to
+/// [`RasterBackend::fill_quad_image`] is shrunk by the *identical*
+/// fraction (never the full, overhanging tile box), the crop selects a
+/// same-scale sub-window of the source image, so the visible portion of
+/// every tile — edge or interior — samples at the same 1:1 scale, never
+/// stretched or resampled differently near an edge.
+///
+/// Same `MAX_BACKGROUND_TILES` defensive cap and `< 0.5`-device-px
+/// degenerate-tile-size guard as [`paint_tiled_background`]; returns
+/// without painting anything (never partially) on either.
+fn paint_tiled_rect(
+    backend: &mut TinySkiaBackend,
+    quad: &QuadPath,
+    image: &ImagePaint,
+    tile: &BgTileInfo,
+    scale_fx: i64,
+    native_px_emu: (i64, i64),
+) {
+    // This engine's own chart geometry is always axis-aligned (no
+    // `p:xfrm` rotation reaches a chart-synthesized rect — `ChartPaintCtx`'s
+    // own doc comment), so `quad`'s AABB is exactly its own true box, not
+    // an approximation of a rotated one.
+    let [(x0f, y0f), (x1f, _), (_, y2f), _] = quad.corners;
+    let (rx0, ry0) = (x0f.min(x1f), y0f.min(y2f));
+    let (rect_w, rect_h) = ((x0f.max(x1f)) - rx0, (y0f.max(y2f)) - ry0);
+    if !(rect_w > 0.0) || !(rect_h > 0.0) {
+        return;
+    }
+
+    let tile_w_f32 = tile_dim_px_f32(image.width, tile.sx_pct1000, scale_fx, native_px_emu.0);
+    let tile_h_f32 = tile_dim_px_f32(image.height, tile.sy_pct1000, scale_fx, native_px_emu.1);
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
+    if !(tile_w_f32 >= 0.5) || !(tile_h_f32 >= 0.5) {
+        return;
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    let (tx_px, ty_px) = (
+        emu_to_px_scaled(tile.tx_emu, scale_fx) as f32,
+        emu_to_px_scaled(tile.ty_emu, scale_fx) as f32,
+    );
+    let start_x = tx_px.rem_euclid(tile_w_f32) - tile_w_f32;
+    let start_y = ty_px.rem_euclid(tile_h_f32) - tile_h_f32;
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let cols = ((rect_w - start_x) / tile_w_f32).ceil() as i64;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let rows = ((rect_h - start_y) / tile_h_f32).ceil() as i64;
+    if cols <= 0 || rows <= 0 || i128::from(cols) * i128::from(rows) > i128::from(MAX_BACKGROUND_TILES)
+    {
+        return;
+    }
+
+    // One base [`ImagePaint`] whose own `crop` field is overwritten per
+    // tile below — a single clone of the (potentially large) decoded
+    // pixel buffer, not one per tile (`MAX_BACKGROUND_TILES` tiles
+    // cloning a whole image each would be a real, adversarial-input-
+    // reachable cost).
+    let mut tile_image = image.clone();
+
+    for row in 0..rows {
+        for col in 0..cols {
+            #[allow(clippy::cast_precision_loss)]
+            let (lx0, ly0) = (
+                start_x + col as f32 * tile_w_f32,
+                start_y + row as f32 * tile_h_f32,
+            );
+            let (lx1, ly1) = (lx0 + tile_w_f32, ly0 + tile_h_f32);
+            let (vx0, vy0) = (lx0.max(0.0), ly0.max(0.0));
+            let (vx1, vy1) = (lx1.min(rect_w), ly1.min(rect_h));
+            if vx1 <= vx0 || vy1 <= vy0 {
+                continue; // this tile has no visible overlap with `quad`
+            }
+            let l = (vx0 - lx0) / tile_w_f32;
+            let r = (lx1 - vx1) / tile_w_f32;
+            let t = (vy0 - ly0) / tile_h_f32;
+            let b = (ly1 - vy1) / tile_h_f32;
+            #[allow(clippy::cast_possible_truncation)]
+            let pct1000 = |v: f32| (v * 100_000.0).round() as i32;
+            tile_image.crop = ImageCrop {
+                l_pct1000: pct1000(l),
+                t_pct1000: pct1000(t),
+                r_pct1000: pct1000(r),
+                b_pct1000: pct1000(b),
+                grayscale: false,
+            };
+            let dest = QuadPath {
+                corners: [
+                    (rx0 + vx0, ry0 + vy0),
+                    (rx0 + vx1, ry0 + vy0),
+                    (rx0 + vx1, ry0 + vy1),
+                    (rx0 + vx0, ry0 + vy1),
+                ],
+            };
+            backend.fill_quad_image(&dest, &tile_image);
+        }
+    }
+}
+
 /// One tile axis's own device-pixel size: `image_px` (the decoded
 /// image's own native width or height) times `px_emu`, the EMU footprint
 /// of a single source pixel on this axis, is the tile's own natural size
@@ -2378,6 +2526,7 @@ fn render_scene_png_core(
         &[],
         &[],
         None,
+        &[],
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -2424,6 +2573,7 @@ fn render_scene_jpeg_core(
         &[],
         &[],
         None,
+        &[],
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
 }
@@ -2494,6 +2644,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         &[],
         &[],
         None,
+        &[],
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -2543,6 +2694,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         &[],
         &[],
         None,
+        &[],
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
 }
@@ -2649,6 +2801,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         &[],
         &[],
         None,
+        &[],
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -2702,6 +2855,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         &[],
         &[],
         None,
+        &[],
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
 }
@@ -2764,6 +2918,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
     soft_edges: &[(ObjectId, SoftEdgePaint)],
     path_gradients: &[(ObjectId, PathGradient)],
     background_gradient: Option<&LinearGradient>,
+    chart_tile_fills: &[(ObjectId, Vec<u8>, BgTileInfo)],
 ) -> Result<Vec<u8>, RasterError> {
     let buf = paint_scene(
         resolved,
@@ -2788,6 +2943,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         soft_edges,
         path_gradients,
         background_gradient,
+        chart_tile_fills,
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -2821,6 +2977,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
     soft_edges: &[(ObjectId, SoftEdgePaint)],
     path_gradients: &[(ObjectId, PathGradient)],
     background_gradient: Option<&LinearGradient>,
+    chart_tile_fills: &[(ObjectId, Vec<u8>, BgTileInfo)],
 ) -> Result<Vec<u8>, RasterError> {
     let buf = paint_scene(
         resolved,
@@ -2845,6 +3002,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         soft_edges,
         path_gradients,
         background_gradient,
+        chart_tile_fills,
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
 }
@@ -7244,6 +7402,7 @@ mod tests {
                 &[],
                 &[],
                 None,
+                &[],
             )
             .expect("renders with a shadow");
         let decode = |bytes: &[u8]| -> Vec<u8> {
@@ -7396,6 +7555,7 @@ mod tests {
                     &[],
                     &[],
                     None,
+                    &[],
                 )
                 .expect("renders");
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes.as_slice()));
@@ -7510,6 +7670,7 @@ mod tests {
                     soft_edges,
                     &[],
                     None,
+                    &[],
                 )
                 .expect("renders");
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes.as_slice()));
@@ -7624,6 +7785,7 @@ mod tests {
                 &[(id, SoftEdgePaint { rad_emu })],
                 &[],
                 None,
+                &[],
             )
             .expect("renders");
         let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes.as_slice()));
@@ -7703,6 +7865,7 @@ mod tests {
                 soft_edges,
                 &[],
                 None,
+                &[],
             )
             .expect("renders")
         };
@@ -7981,6 +8144,108 @@ mod tests {
             "a tile scale so small it rounds to a zero/negative device-pixel tile \
              size must fall back to the exact pre-existing stretch render, not \
              paint a degenerate/partial grid"
+        );
+    }
+
+    // --------------------------------------------- chart-area tile (rect)
+
+    /// [`paint_tiled_rect`]'s own real motivating shape: a chart-area
+    /// background tile grid, scoped to an interior rect (not the whole
+    /// canvas the way [`paint_tiled_background`]'s own tests exercise it)
+    /// -- offset from the canvas's own origin on every side, and sized so
+    /// neither axis is an exact multiple of the tile, forcing a real
+    /// edge-clip on both the right and bottom. Every tile's own red
+    /// top-left source pixel must land at `rect`-local `(0,0)`, `(2,0)`,
+    /// `(4,0)`, ... (`tx_emu`/`ty_emu` are `0`, so the grid's own phase is
+    /// anchored to the rect's own top-left corner) -- everywhere else,
+    /// inside or outside the rect, must stay the canvas's own untouched
+    /// white background.
+    #[test]
+    fn paint_tiled_rect_repeats_and_clips_to_an_offset_interior_rect() {
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(10, 10, Rgba8::WHITE).expect("begin");
+        #[rustfmt::skip]
+        let image = ImagePaint {
+            width: 2,
+            height: 2,
+            premultiplied_rgba: vec![
+                255, 0, 0, 255,     255, 255, 255, 255,
+                255, 255, 255, 255, 255, 255, 255, 255,
+            ],
+            crop: ImageCrop::NONE,
+        };
+        let tile = BgTileInfo {
+            sx_pct1000: 100_000,
+            sy_pct1000: 100_000,
+            tx_emu: 0,
+            ty_emu: 0,
+        };
+        // (3,2)-(8,9): 5px wide, 7px tall -- offset from (0,0) on every
+        // side, and neither dimension a multiple of the 2px tile.
+        let quad = QuadPath {
+            corners: [(3.0, 2.0), (8.0, 2.0), (8.0, 9.0), (3.0, 9.0)],
+        };
+        paint_tiled_rect(
+            &mut backend,
+            &quad,
+            &image,
+            &tile,
+            SCALE_FX_ONE,
+            (EMU_PER_PX_AT_SCALE_1, EMU_PER_PX_AT_SCALE_1),
+        );
+        let buf = backend.end().expect("end");
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * 10 + x) * 4) as usize;
+            [buf.pixels[i], buf.pixels[i + 1], buf.pixels[i + 2], buf.pixels[i + 3]]
+        };
+        for y in 0..10u32 {
+            for x in 0..10u32 {
+                let inside = (3..8).contains(&x) && (2..9).contains(&y);
+                let expected = if inside && (x - 3) % 2 == 0 && (y - 2) % 2 == 0 {
+                    [255, 0, 0, 255]
+                } else {
+                    [255, 255, 255, 255]
+                };
+                assert_eq!(px(x, y), expected, "pixel ({x},{y})");
+            }
+        }
+    }
+
+    /// REL-REQ-5, [`paint_tiled_rect`]'s own sibling guard to
+    /// [`paint_tiled_background`]'s degenerate-scale test above: a
+    /// zero-area `quad` (collapsed rect) must paint nothing at all rather
+    /// than hang, panic, or divide by zero.
+    #[test]
+    fn paint_tiled_rect_paints_nothing_for_a_zero_area_quad() {
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(4, 4, Rgba8::WHITE).expect("begin");
+        let image = ImagePaint {
+            width: 2,
+            height: 2,
+            premultiplied_rgba: [255u8, 0, 0, 255].repeat(4),
+            crop: ImageCrop::NONE,
+        };
+        let tile = BgTileInfo {
+            sx_pct1000: 100_000,
+            sy_pct1000: 100_000,
+            tx_emu: 0,
+            ty_emu: 0,
+        };
+        let degenerate_quad = QuadPath {
+            corners: [(1.0, 1.0), (1.0, 1.0), (1.0, 1.0), (1.0, 1.0)],
+        };
+        paint_tiled_rect(
+            &mut backend,
+            &degenerate_quad,
+            &image,
+            &tile,
+            SCALE_FX_ONE,
+            (EMU_PER_PX_AT_SCALE_1, EMU_PER_PX_AT_SCALE_1),
+        );
+        let buf = backend.end().expect("end");
+        assert!(
+            buf.pixels.chunks_exact(4).all(|p| p == [255, 255, 255, 255]),
+            "a zero-area quad must leave the canvas entirely untouched"
         );
     }
 

@@ -102,7 +102,9 @@ use xenon_xml::emit::UnknownBag;
 use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::{RawKind, RawTree};
 
-use crate::theme::{parse_hex_rgb, FillColorRef};
+use xenon_layout::math::EMU_PER_PX_AT_SCALE_1;
+
+use crate::theme::{color_ref_in, parse_hex_rgb, BgTileInfo, FillColorRef, FillRef};
 
 /// The decimal-text-to-fixed-point boundary conversion every `c:v` cached
 /// value crosses exactly once, on the way in
@@ -248,6 +250,87 @@ pub struct RawChart {
     /// (`false`, a title is shown). When `true`, no title paints at all,
     /// not even the auto-generated single-series-name fallback.
     pub auto_title_deleted: bool,
+    /// `c:chartSpace/c:spPr`'s own background fill + border, covering the
+    /// *entire* chart frame — painted by `crate::render::
+    /// chart_paint_additions` before any data geometry, real PowerPoint's
+    /// own bottom layer for a chart (confirmed against
+    /// `Test_Examples/pptx/poi_chart-texture-bg.pptx`, whose own
+    /// `c:spPr` authors an `a:blipFill/a:tile` — a repeating texture —
+    /// plus an `a:ln` border). `None` when `c:spPr` is absent, or present
+    /// but authors neither a recognized fill nor a line (see
+    /// [`ChartAreaFill`]'s own doc comment for the disclosed fill-kind
+    /// scope).
+    pub chart_space_bg: Option<ChartAreaFill>,
+    /// `c:plotArea/c:spPr`'s own background fill + border — the identical
+    /// shape as [`Self::chart_space_bg`], scoped to just the plotted
+    /// region instead of the whole frame, painted immediately after it
+    /// (and still before any series/gridline geometry).
+    pub plot_area_bg: Option<ChartAreaFill>,
+    /// The chart part's own package part name (e.g. `"ppt/charts/
+    /// chart1.xml"`), set by [`load_chart`] after parsing — needed to
+    /// resolve [`ChartAreaFillKind::Blip::r_id`] against *this part's
+    /// own* relationships (a chart's `a:blip@r:embed` is relative to the
+    /// chart part, never the slide part). Empty for a [`RawChart`] built
+    /// directly by [`parse_chart_space`] without going through
+    /// [`load_chart`] (every one of this module's own unit tests) — an
+    /// empty part name simply never matches a real rel-graph edge, so a
+    /// blip fill on such a value resolves no bytes rather than panicking.
+    pub chart_part_name: String,
+}
+
+/// One `c:spPr`'s own background fill + border — either `c:chartSpace`'s
+/// (the whole chart frame) or `c:plotArea`'s (just the plotted region),
+/// see [`RawChart::chart_space_bg`]/[`RawChart::plot_area_bg`]'s own doc
+/// comments. Scope, disclosed like every other narrow-first-slice reader
+/// in this crate: only `a:solidFill` and `a:blipFill` (`a:tile` or the
+/// ECMA-default `a:stretch`) are read as a *fill* — `a:gradFill`/
+/// `a:pattFill`/an explicit `a:noFill` all resolve `fill: None`, same as
+/// "absent" (the caller simply paints nothing for that half).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChartAreaFill {
+    /// The background fill, if any recognized kind is authored.
+    pub fill: Option<ChartAreaFillKind>,
+    /// `c:spPr/a:ln`'s own solid-color border, if authored with a
+    /// resolvable `a:solidFill` — `a:noFill`/gradient/pattern line fills,
+    /// and a `c:spPr` with no `a:ln` at all, both resolve `None`.
+    pub line: Option<ChartAreaLine>,
+}
+
+/// [`ChartAreaFill::fill`]'s own two recognized `EG_FillProperties`
+/// choices.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChartAreaFillKind {
+    /// `a:solidFill` — base color plus its LR-A2 transform chain (`a:
+    /// lumMod`/`a:lumOff`/etc.), resolved at paint time the same way
+    /// [`crate::theme::resolve_shape_fill`] resolves an ordinary shape's
+    /// own solid fill.
+    Solid(FillRef),
+    /// `a:blipFill` — `a:blip@r:embed`'s own (unresolved) relationship
+    /// id, plus `a:tile`'s own repeat parameters when that's the
+    /// authored `EG_FillModeProperties` choice. `tile: None` means the
+    /// *other* choice, `a:stretch` (or no fill-mode child at all, ECMA's
+    /// own stretch default) — a plain single-image stretch across the
+    /// whole background rect, [`BgTileInfo`]'s own doc comment has the
+    /// tile-case field semantics.
+    Blip {
+        /// `a:blip@r:embed`, relative to [`RawChart::chart_part_name`].
+        r_id: String,
+        tile: Option<BgTileInfo>,
+    },
+}
+
+/// [`ChartAreaFill::line`]'s own resolved shape: a solid border color
+/// (base + transform chain, same posture as [`ChartAreaFillKind::Solid`])
+/// plus its width in EMU (`a:ln@w`, defaulting to the same one-device-
+/// pixel-at-scale-1 hairline [`crate::theme::resolve_shape_line_width_
+/// full`]'s own doc comment documents for an ordinary shape's line, for
+/// the identical "0/absent = hairline" ECMA rule — this chart-area
+/// reader has no `p:style/a:lnRef` style-matrix tier to fall back through
+/// first, since `c:spPr` carries no `c:style` sibling at all).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChartAreaLine {
+    pub color: FillRef,
+    pub width_emu: i64,
 }
 
 /// Scan a `p:graphicFrame`'s own [`UnknownBag`] (`xenon_model::tree::
@@ -302,7 +385,12 @@ pub fn load_chart(
         .edge(slide_part_name, chart_rid)?
         .navigable_target()?;
     let chart_tree = package.part(chart_part_name)?.xml(xml_limits).ok()?;
-    parse_chart_space(chart_tree)
+    let mut chart = parse_chart_space(chart_tree)?;
+    // [`RawChart::chart_part_name`]'s own doc comment: needed so a later
+    // `c:spPr/a:blipFill/a:blip@r:embed` (chart_space_bg/plot_area_bg)
+    // resolves against *this* part's own relationships, not the slide's.
+    chart.chart_part_name = chart_part_name.to_string();
+    Some(chart)
 }
 
 /// `c:chartSpace/c:chart` -> [`RawChart`] (see the module's own doc
@@ -355,6 +443,11 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
     let legend = legend_of(tree, chart);
     let radar_filled = matches!(kind, ChartKind::Radar) && is_radar_filled(tree, type_node);
     let (explicit_title, auto_title_deleted) = title_of(tree, chart);
+    // `c:chartSpace/c:spPr` is a direct child of the document root (the
+    // `c:chartSpace` element itself), a sibling of `c:chart` — never
+    // nested inside it.
+    let chart_space_bg = chart_area_fill_of(tree, tree.root_index());
+    let plot_area_bg = chart_area_fill_of(tree, plot_area);
 
     Some(RawChart {
         kind,
@@ -366,7 +459,79 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
         radar_filled,
         explicit_title,
         auto_title_deleted,
+        chart_space_bg,
+        plot_area_bg,
+        chart_part_name: String::new(),
     })
+}
+
+/// [`RawChart::chart_space_bg`]/[`RawChart::plot_area_bg`]'s own reader:
+/// `owner`'s direct `c:spPr` child (`owner` is either the `c:chartSpace`
+/// root or a `c:plotArea` node — both carry a `c:spPr` in the identical
+/// `CT_ShapeProperties`-like shape), resolved into a fill (first direct
+/// `a:solidFill` or `a:blipFill` child found — `EG_FillProperties` is a
+/// choice, so only one of them is ever actually present) plus an `a:ln`
+/// border. `None` when there is no `c:spPr` at all, or one that resolves
+/// neither a fill nor a line (module scope note on [`ChartAreaFill`]).
+fn chart_area_fill_of(tree: &RawTree, owner: usize) -> Option<ChartAreaFill> {
+    let sp_pr = direct_child_by_local(tree, owner, b"spPr")?;
+
+    let fill = if let Some(solid) = direct_child_by_local(tree, sp_pr, b"solidFill") {
+        node_span_text(tree, solid)
+            .and_then(color_ref_in)
+            .map(ChartAreaFillKind::Solid)
+    } else if let Some(blip_fill) = direct_child_by_local(tree, sp_pr, b"blipFill") {
+        direct_child_by_local(tree, blip_fill, b"blip")
+            .and_then(|blip| element_attr_utf8(tree, blip, b"r:embed"))
+            .map(|r_id| ChartAreaFillKind::Blip {
+                r_id,
+                tile: tile_info_of(tree, blip_fill),
+            })
+    } else {
+        None
+    };
+
+    let line = direct_child_by_local(tree, sp_pr, b"ln").and_then(|ln| {
+        let width_emu = element_attr_utf8(tree, ln, b"w")
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|&w| w > 0)
+            .unwrap_or(EMU_PER_PX_AT_SCALE_1);
+        let color_node = direct_child_by_local(tree, ln, b"solidFill")?;
+        let color = node_span_text(tree, color_node).and_then(color_ref_in)?;
+        Some(ChartAreaLine { color, width_emu })
+    });
+
+    if fill.is_none() && line.is_none() {
+        return None;
+    }
+    Some(ChartAreaFill { fill, line })
+}
+
+/// `blip_fill`'s own direct `a:tile` child, its four repeat attributes
+/// each independently defaulted the same way [`crate::theme::
+/// bg_blip_fill_tile`] defaults a slide background's identical element
+/// (ECMA's own per-attribute defaults: `100_000` for an absent/
+/// non-positive `sx`/`sy`, `0` for an absent/unparsable `tx`/`ty`).
+/// `None` when `blip_fill` has no `a:tile` child at all (the `a:stretch`
+/// — or fill-mode-absent — branch of the same `EG_FillModeProperties`
+/// choice).
+fn tile_info_of(tree: &RawTree, blip_fill: usize) -> Option<BgTileInfo> {
+    let tile = direct_child_by_local(tree, blip_fill, b"tile")?;
+    let attr_i32 = |name: &[u8]| element_attr_utf8(tree, tile, name).and_then(|s| s.parse::<i32>().ok());
+    let attr_i64 = |name: &[u8]| element_attr_utf8(tree, tile, name).and_then(|s| s.parse::<i64>().ok());
+    Some(BgTileInfo {
+        sx_pct1000: attr_i32(b"sx").filter(|&v| v > 0).unwrap_or(100_000),
+        sy_pct1000: attr_i32(b"sy").filter(|&v| v > 0).unwrap_or(100_000),
+        tx_emu: attr_i64(b"tx").unwrap_or(0),
+        ty_emu: attr_i64(b"ty").unwrap_or(0),
+    })
+}
+
+/// `node`'s own exact byte span, UTF-8-decoded — used wherever a text-
+/// span parser (here, [`crate::theme::color_ref_in`]) needs a specific
+/// element's own subtree text rather than a single attribute.
+fn node_span_text(tree: &RawTree, node: usize) -> Option<&str> {
+    std::str::from_utf8(tree.bytes(tree.node(node).span)).ok()
 }
 
 /// `c:chart/c:title/c:tx/c:rich`'s own concatenated `a:p/a:r/a:t` run
@@ -767,6 +932,7 @@ fn find_tag_start(text: &str, tag: &str) -> Option<usize> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use xenon_layout::color::ColorTransformOp;
     use xenon_xml::emit::Anchor;
     use xenon_xml::guard::XmlLimits;
 
@@ -1040,5 +1206,92 @@ mod tests {
         assert_eq!(format_value_micros(4_000_000), "4");
         assert_eq!(format_value_micros(-1_500_000), "-1.5");
         assert_eq!(format_value_micros(0), "0");
+    }
+
+    // ----------------------------------------------- chart-area background
+
+    /// Byte-for-byte `Test_Examples/pptx/poi_chart-texture-bg.pptx`'s own
+    /// `c:chartSpace/c:spPr`: `a:blipFill/a:tile` (a repeating texture,
+    /// `r:embed="rId3"`, `sx`/`sy` 100%, `tx`/`ty` 0) plus an `a:ln`
+    /// border (`w="28575"`, `accent1` scheme color with a `75%` `a:lumMod`
+    /// transform).
+    #[test]
+    fn parse_chart_space_reads_chart_space_blip_fill_tile_and_border() {
+        let xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:cat><c:strRef><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>Category 1</c:v></c:pt></c:strCache></c:strRef></c:cat><c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>4.3</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart><c:spPr><a:blipFill><a:blip r:embed="rId3"/><a:tile tx="0" ty="0" sx="100000" sy="100000" flip="none" algn="tl"/></a:blipFill><a:ln w="28575"><a:solidFill><a:schemeClr val="accent1"><a:lumMod val="75000"/></a:schemeClr></a:solidFill></a:ln><a:effectLst/></c:spPr></c:chartSpace>"#;
+        let tree = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
+        let chart = parse_chart_space(&tree).expect("real fixture shape must parse");
+        let bg = chart.chart_space_bg.expect("c:spPr authors both a fill and a line");
+        assert_eq!(
+            bg.fill,
+            Some(ChartAreaFillKind::Blip {
+                r_id: "rId3".to_string(),
+                tile: Some(BgTileInfo {
+                    sx_pct1000: 100_000,
+                    sy_pct1000: 100_000,
+                    tx_emu: 0,
+                    ty_emu: 0,
+                }),
+            })
+        );
+        let line = bg.line.expect("a:ln is authored");
+        assert_eq!(line.width_emu, 28_575);
+        assert_eq!(line.color.base, FillColorRef::Scheme("accent1".to_string()));
+        assert_eq!(line.color.transforms, vec![ColorTransformOp::LumMod(75_000)]);
+        // No `c:plotArea/c:spPr` at all in this trimmed snippet.
+        assert_eq!(chart.plot_area_bg, None);
+    }
+
+    /// A plain `a:solidFill` chart-area background (no `a:ln`) —
+    /// [`ChartAreaFillKind::Solid`]'s own direct-color-reference case,
+    /// distinct from the blip/tile case just above.
+    #[test]
+    fn parse_chart_space_reads_plot_area_solid_fill_with_no_line() {
+        let xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:plotArea><c:spPr><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></c:spPr><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:cat><c:strRef><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>A</c:v></c:pt></c:strCache></c:strRef></c:cat><c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>"#;
+        let tree = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
+        let chart = parse_chart_space(&tree).expect("parses");
+        let bg = chart.plot_area_bg.expect("c:plotArea/c:spPr authors a solidFill");
+        assert_eq!(
+            bg.fill,
+            Some(ChartAreaFillKind::Solid(FillRef {
+                base: FillColorRef::Srgb(crate::theme::Rgb {
+                    r: 0xFF,
+                    g: 0x00,
+                    b: 0x00
+                }),
+                transforms: vec![],
+            }))
+        );
+        assert_eq!(bg.line, None);
+        assert_eq!(chart.chart_space_bg, None);
+    }
+
+    /// `a:noFill` and an absent `c:spPr` both resolve `None` — an explicit
+    /// "no fill" declaration is not distinguished from "nothing authored
+    /// at all" (module scope note on [`ChartAreaFill`]), since the caller
+    /// paints nothing for either.
+    #[test]
+    fn parse_chart_space_none_for_nofill_and_absent_sppr() {
+        let no_fill_xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:cat><c:strRef><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>A</c:v></c:pt></c:strCache></c:strRef></c:cat><c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart><c:spPr><a:noFill/><a:ln><a:noFill/></a:ln></c:spPr></c:chartSpace>"#;
+        let tree = RawTree::parse(no_fill_xml, &XmlLimits::default()).expect("parses");
+        let chart = parse_chart_space(&tree).expect("parses");
+        assert_eq!(chart.chart_space_bg, None);
+
+        let no_sppr_xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:cat><c:strRef><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>A</c:v></c:pt></c:strCache></c:strRef></c:cat><c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>"#;
+        let tree = RawTree::parse(no_sppr_xml, &XmlLimits::default()).expect("parses");
+        let chart = parse_chart_space(&tree).expect("parses");
+        assert_eq!(chart.chart_space_bg, None);
+        assert_eq!(chart.plot_area_bg, None);
+    }
+
+    /// [`load_chart`] stamps [`RawChart::chart_part_name`] onto whatever
+    /// [`parse_chart_space`] returns — a direct [`parse_chart_space`] call
+    /// (every other test in this module) leaves it empty, the documented
+    /// "never matches a real rel-graph edge" default.
+    #[test]
+    fn parse_chart_space_leaves_chart_part_name_empty() {
+        let xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:cat><c:strRef><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>A</c:v></c:pt></c:strCache></c:strRef></c:cat><c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>"#;
+        let tree = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
+        let chart = parse_chart_space(&tree).expect("parses");
+        assert_eq!(chart.chart_part_name, "");
     }
 }

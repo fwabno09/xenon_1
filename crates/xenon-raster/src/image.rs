@@ -177,6 +177,91 @@ pub fn png_native_pixel_emu(bytes: &[u8]) -> Option<(i64, i64)> {
     Some((per_px(dims.xppu)?, per_px(dims.yppu)?))
 }
 
+/// [`png_native_pixel_emu`]'s own JPEG sibling: a JFIF `APP0` segment's
+/// `Xdensity`/`Ydensity` (pixels per inch or per cm — the `units` byte
+/// selects which; `0` means "aspect ratio only," JFIF's own documented
+/// third option, no absolute physical size at all), converted to this
+/// workspace's EMU-per-source-pixel shape
+/// ([`crate::render::tile_dim_px_f32`]'s own consumer, the same one
+/// `png_native_pixel_emu`'s own result feeds). `None` for a JPEG with no
+/// `SOI`, no `APP0`/`JFIF` marker before the first scan, a `units` byte
+/// of `0`, a zero density on either axis, or bytes too short/malformed to
+/// hold one — the same "absent declared density -> caller's own 96 DPI
+/// fallback" posture [`png_native_pixel_emu`] already has for a PNG with
+/// no `pHYs` chunk.
+///
+/// Motivating fixture: `Test_Examples/pptx/poi_chart-texture-bg.pptx`'s
+/// own `ppt/media/image1.jpeg` (a chart-area `a:blipFill/a:tile` texture,
+/// `xenon_core::chart::ChartAreaFillKind::Blip`) declares `75x75` DPI,
+/// not the `96` this workspace's own EMU-per-device-pixel-at-scale-1
+/// default assumes — without this reader, that mismatch under-sizes
+/// every tile by a factor of `75/96`, visibly drifting the tile grid's
+/// own phase a few repeats in, the identical class of bug
+/// `png_native_pixel_emu`'s own doc comment already documents for a PNG
+/// missing that reader (`poi_pptx2svg.pptx`).
+///
+/// **Scope**: only a plain, un-nested JFIF `APP0` is read — an Exif
+/// `APP1`-only JPEG (no `APP0` at all, density in Exif `XResolution`/
+/// `YResolution` tags instead) resolves `None` here, the same "narrower
+/// than the full format, disclosed" posture every other reader in this
+/// crate already takes; no real fixture in this workspace's own corpus
+/// has motivated the Exif path.
+#[must_use]
+pub fn jpeg_native_pixel_emu(bytes: &[u8]) -> Option<(i64, i64)> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None; // no SOI marker: not a JPEG
+    }
+    let mut pos = 2usize;
+    while pos + 4 <= bytes.len() {
+        if bytes[pos] != 0xFF {
+            return None; // desynced -- not a well-formed marker stream
+        }
+        let marker = bytes[pos + 1];
+        // Markers with no length field at all (`RST0..RST7`, `TEM`);
+        // every other marker (`APP0` included) is followed by a 2-byte
+        // big-endian length covering itself.
+        if marker == 0xD9 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            pos += 2;
+            continue;
+        }
+        if marker == 0xDA {
+            return None; // start-of-scan: header region is over
+        }
+        if pos + 4 > bytes.len() {
+            return None;
+        }
+        let seg_len = usize::from(u16::from_be_bytes([bytes[pos + 2], bytes[pos + 3]]));
+        if seg_len < 2 || pos + 2 + seg_len > bytes.len() {
+            return None;
+        }
+        if marker == 0xE0 {
+            let payload = &bytes[pos + 4..pos + 2 + seg_len];
+            if payload.len() < 12 || &payload[0..5] != b"JFIF\0" {
+                return None; // APP0 present but not a JFIF identifier
+            }
+            let units = payload[7];
+            let x_density = u16::from_be_bytes([payload[8], payload[9]]);
+            let y_density = u16::from_be_bytes([payload[10], payload[11]]);
+            if x_density == 0 || y_density == 0 {
+                return None;
+            }
+            let emu_per_unit: i128 = match units {
+                1 => 914_400,               // EMU per inch
+                2 => EMU_PER_METER / 100,    // EMU per cm
+                _ => return None,           // 0 = aspect-ratio-only
+            };
+            let per_px = |density: u16| -> Option<i64> {
+                let emu = emu_per_unit / i128::from(density);
+                let emu = i64::try_from(emu).ok()?;
+                (emu > 0 && emu <= 3_600_000_000).then_some(emu)
+            };
+            return Some((per_px(x_density)?, per_px(y_density)?));
+        }
+        pos += 2 + seg_len;
+    }
+    None
+}
+
 /// Decode `jpeg_bytes` into premultiplied RGBA8, the direct JPEG sibling
 /// of [`decode_png`] — same module, same [`MAX_DECODED_PIXELS`] budget
 /// (shared, not duplicated per format), same [`ImagePaint`] output type,
