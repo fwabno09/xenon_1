@@ -32,6 +32,7 @@ use xenon_raster::render::{
     render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows,
 };
 use xenon_raster::scene::{PathKind, CUSTOM_POLYGON_MAX_POINTS};
+use xenon_xml::emit::UnknownBag;
 use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::RawTree;
 
@@ -73,15 +74,16 @@ use crate::text::{
 };
 use crate::theme::{
     apply_lightrig_fill_brightness, read_clr_map, read_color_scheme, read_font_scheme,
-    resolve_scheme_color_name, resolve_slide_background, resolve_slide_background_gradient,
+    resolve_scheme_color_name, resolve_shape_fill_full, resolve_shape_gradient_fill,
+    resolve_slide_background, resolve_slide_background_gradient,
     resolve_slide_fill_overlay_gradients, resolve_slide_fills_with_chain,
     resolve_slide_gradient_fills_with_chain, resolve_slide_path_gradient_fills,
     resolve_slide_scene3d_hints, resolve_slide_shadows, resolve_slide_soft_edges,
     resolve_slide_stroke_arrow_ends, resolve_slide_stroke_styles, resolve_slide_stroke_widths,
     resolve_slide_strokes_with_chain, show_master_sp, ClrMap, ColorScheme, FillColorRef,
-    FillToRect as ThemeFillToRect, FontScheme, GradientPathKind as ThemeGradientPathKind,
-    ResolvedGradient, ResolvedOuterShadow, ResolvedPathGradient, ResolvedScene3dHints,
-    ResolvedSoftEdge, TileRect as ThemeTileRect,
+    FillToRect as ThemeFillToRect, FontScheme,
+    GradientPathKind as ThemeGradientPathKind, ResolvedGradient, ResolvedOuterShadow,
+    ResolvedPathGradient, ResolvedScene3dHints, ResolvedSoftEdge, TileRect as ThemeTileRect,
 };
 
 /// How many evenly spaced samples [`densify_gradient_stops`] generates
@@ -2320,7 +2322,13 @@ fn resolve_slide_render_inputs(
         .into_iter()
         .filter(|(id, _)| !wireframe_ids.contains(id))
         .collect();
-    let images: Vec<(ObjectId, Vec<u8>, ImageCrop)> = images
+    // `mut`: the chart background-fill picture case (`chart_paint_additions`'s
+    // own `chart_images`) extends this same vector below, after the
+    // wireframe filter has run -- the identical deliberately-after
+    // ordering `gradients`' own doc comment just above states (a chart's
+    // own synthetic ids can never appear in `wireframe_ids`, so filtering
+    // them first would be a no-op scan, same reasoning).
+    let mut images: Vec<(ObjectId, Vec<u8>, ImageCrop)> = images
         .into_iter()
         .filter(|(id, _, _)| !wireframe_ids.contains(id))
         .collect();
@@ -2433,14 +2441,24 @@ fn resolve_slide_render_inputs(
     // legend-swatch/label (plus its own fill/stroke/kind/style/glyph-run
     // entries) -- see `chart_paint_additions`'s own doc comment for the
     // exact v1 scope.
-    let (chart_shapes, chart_fills, chart_strokes, chart_kinds, chart_styles, chart_glyph_runs) =
-        chart_paint_additions(&charts, &scene, &clr_map, &scheme);
+    let (
+        chart_shapes,
+        chart_fills,
+        chart_strokes,
+        chart_kinds,
+        chart_styles,
+        chart_glyph_runs,
+        chart_gradients,
+        chart_images,
+    ) = chart_paint_additions(&charts, &scene, &clr_map, &scheme);
     scene.shapes.extend(chart_shapes);
     fills.extend(chart_fills);
     strokes.extend(chart_strokes);
     kinds.extend(chart_kinds);
     styles.extend(chart_styles);
     glyph_runs.extend(chart_glyph_runs);
+    gradients.extend(chart_gradients);
+    images.extend(chart_images);
     Ok(SlideRenderInputs {
         scene,
         fills,
@@ -3749,6 +3767,19 @@ struct ChartPaintCtx<'a> {
     kinds: &'a mut Vec<(ObjectId, PathKind)>,
     styles: &'a mut Vec<(ObjectId, StrokeStyle)>,
     glyph_runs: &'a mut Vec<(ObjectId, GlyphRunPaint)>,
+    /// The chart-space/plot-area background's own gradient-fill channel —
+    /// [`Self::gradient_rect`]'s own sink, parallel to [`Self::fills`] but
+    /// for `EG_FillProperties`' `a:gradFill` choice instead of
+    /// `a:solidFill` (`ResolvedShape`s.get a fill from at most one of
+    /// `fills`/`gradients`/`images`, the same "one `EG_FillProperties`
+    /// choice per shape" invariant every other per-shape fill channel in
+    /// this file already keeps).
+    gradients: &'a mut Vec<(ObjectId, LinearGradient)>,
+    /// [`Self::gradients`]'s own picture-fill sibling — [`Self::image_rect`]'s
+    /// sink, the identical `(id, still-encoded bytes, crop)` shape
+    /// [`crate::image::resolve_slide_images`] already returns for an
+    /// ordinary shape's own picture fill.
+    images: &'a mut Vec<(ObjectId, Vec<u8>, ImageCrop)>,
 }
 
 impl ChartPaintCtx<'_> {
@@ -3780,6 +3811,52 @@ impl ChartPaintCtx<'_> {
             flip_v: false,
         });
         self.fills.push((id, fill));
+        id
+    }
+
+    /// [`Self::fill_rect`]'s own gradient-fill sibling — same plain
+    /// axis-aligned box, [`Self::gradients`] instead of [`Self::fills`] as
+    /// the sink.
+    fn gradient_rect(&mut self, x0: i64, y0: i64, x1: i64, y1: i64, fill: LinearGradient) -> ObjectId {
+        let id = self.next_id();
+        self.shapes.push(ResolvedShape {
+            id,
+            transform: Affine2Fx::IDENTITY,
+            local_off: (x0.min(x1), y0.min(y1)),
+            local_ext: ((x1 - x0).abs(), (y1 - y0).abs()),
+            rot_60kdeg: 0,
+            flip_h: false,
+            flip_v: false,
+        });
+        self.gradients.push((id, fill));
+        id
+    }
+
+    /// [`Self::fill_rect`]'s own picture-fill sibling — same plain
+    /// axis-aligned box, [`Self::images`] instead of [`Self::fills`] as
+    /// the sink (still-encoded `bytes`; `xenon_raster::render`'s own
+    /// paint-time decode/stretch is exactly what an ordinary shape's own
+    /// `p:spPr/a:blipFill` already goes through, this box is not special).
+    fn image_rect(
+        &mut self,
+        x0: i64,
+        y0: i64,
+        x1: i64,
+        y1: i64,
+        bytes: Vec<u8>,
+        crop: ImageCrop,
+    ) -> ObjectId {
+        let id = self.next_id();
+        self.shapes.push(ResolvedShape {
+            id,
+            transform: Affine2Fx::IDENTITY,
+            local_off: (x0.min(x1), y0.min(y1)),
+            local_ext: ((x1 - x0).abs(), (y1 - y0).abs()),
+            rot_60kdeg: 0,
+            flip_h: false,
+            flip_v: false,
+        });
+        self.images.push((id, bytes, crop));
         id
     }
 
@@ -4602,6 +4679,8 @@ fn chart_paint_additions(
     Vec<(ObjectId, PathKind)>,
     Vec<(ObjectId, StrokeStyle)>,
     Vec<(ObjectId, GlyphRunPaint)>,
+    Vec<(ObjectId, LinearGradient)>,
+    Vec<(ObjectId, Vec<u8>, ImageCrop)>,
 ) {
     let mut shapes = Vec::new();
     let mut fills = Vec::new();
@@ -4609,6 +4688,8 @@ fn chart_paint_additions(
     let mut kinds = Vec::new();
     let mut styles = Vec::new();
     let mut glyph_runs = Vec::new();
+    let mut gradients = Vec::new();
+    let mut images = Vec::new();
 
     for (frame_id, chart) in charts {
         let Some(frame_shape) = scene.shapes.iter().find(|s| s.id == *frame_id) else {
@@ -4677,7 +4758,35 @@ fn chart_paint_additions(
             kinds: &mut kinds,
             styles: &mut styles,
             glyph_runs: &mut glyph_runs,
+            gradients: &mut gradients,
+            images: &mut images,
         };
+
+        // The chart's own background, painted before any data geometry so
+        // bars/lines/wedges/gridlines/legend/title (below) land on top of
+        // it, the same z-order real PowerPoint paints a chart's own
+        // `c:spPr`/`c:plotArea/c:spPr` fill in. `frame` (the chart
+        // space's own full box) first, `plot` (the inner plot area) painted
+        // *after* so a plot-area fill wins over the chart-space one in
+        // their shared region -- matching ECMA's own containment (the plot
+        // area sits inside the chart space) and real PowerPoint's own
+        // paint order.
+        paint_chart_area_fill(
+            &mut ctx,
+            &chart.chart_space_sp_pr,
+            chart.chart_space_image.as_deref(),
+            frame,
+            clr_map,
+            scheme,
+        );
+        paint_chart_area_fill(
+            &mut ctx,
+            &chart.plot_area_sp_pr,
+            chart.plot_area_image.as_deref(),
+            plot,
+            clr_map,
+            scheme,
+        );
 
         match chart.kind {
             ChartKind::BarCol { horizontal } => {
@@ -4713,7 +4822,111 @@ fn chart_paint_additions(
         }
     }
 
-    (shapes, fills, strokes, kinds, styles, glyph_runs)
+    (shapes, fills, strokes, kinds, styles, glyph_runs, gradients, images)
+}
+
+/// A chart-level `c:spPr`'s own resolved background fill — solid, linear
+/// gradient, or picture (stretch only), the three [`resolve_chart_area_fill`]
+/// distinguishes.
+enum ChartAreaFill {
+    /// [`resolve_shape_fill_full`]'s own resolved color, already converted
+    /// to the raster backend's straight-alpha type.
+    Solid(Rgba8),
+    /// [`resolve_shape_gradient_fill`]'s own resolved stops, densified the
+    /// identical way [`densify_resolved_gradient`] already densifies every
+    /// other per-shape gradient in this file.
+    Gradient(LinearGradient),
+    /// The target media part's raw, still-encoded bytes plus a crop (always
+    /// [`ImageCrop::NONE`] here — see [`resolve_chart_area_fill`]'s own doc
+    /// comment for why this slice never reads `c:spPr/a:blipFill/a:stretch/
+    /// a:fillRect`'s own insets).
+    Image(Vec<u8>, ImageCrop),
+}
+
+/// Resolve one chart-level `c:spPr`'s own background fill — solid
+/// ([`resolve_shape_fill_full`]), linear gradient
+/// ([`resolve_shape_gradient_fill`]), or picture (`image_bytes`, already
+/// resolved by [`crate::chart::load_chart`] via [`crate::theme::
+/// shape_blip_fill_rid`] + [`crate::image::resolve_embed_bytes`] — see
+/// [`RawChart::chart_space_image`]'s own doc comment for why the picture
+/// case resolves eagerly, at lift time, unlike the other two) — reusing
+/// the same resolvers an ordinary shape's own `p:spPr` already goes
+/// through, rather than a chart-local color resolution copy.
+///
+/// **No `p:style/a:fillRef` tier**: `c:spPr` (`CT_ChartSpace`/
+/// `CT_PlotArea` in ECMA-376) never carries a `p:style` sibling the way an
+/// ordinary `p:sp` does, so `resolve_shape_fill_full`'s/
+/// `resolve_shape_gradient_fill_full`'s own style-matrix fallback tier
+/// could never engage here; this calls the plain (non-`_full`,
+/// `theme_tree`-free) [`resolve_shape_gradient_fill`] for the gradient
+/// case for exactly that reason, and passes an empty `shape_bag` plus
+/// `theme_tree: None` into [`resolve_shape_fill_full`] for the solid case
+/// (both make that unreachable tier a guaranteed no-op, not a silently
+/// disabled real one).
+///
+/// **`a:pattFill` and a *tiled* `a:blipFill` are not resolved (`None`)** —
+/// disclosed narrowing. A pattern fill has no resolver anywhere in this
+/// crate yet (not just here). A tiled picture background has one *only*
+/// for the whole-slide background (`xenon_raster::render::
+/// paint_tiled_background`) — no per-shape tile paint path exists, so a
+/// chart-level `<a:blipFill><a:tile .../></a:blipFill>` falls back to
+/// painting nothing here rather than a wrong (stretched-instead-of-tiled)
+/// approximation (`image_bytes` is `Some` only for a *stretch*-mode
+/// `a:blipFill` — [`RawChart::chart_space_image`]'s own doc comment). A
+/// stretched `a:blipFill` is painted with [`ImageCrop::NONE`] always —
+/// `c:spPr/a:blipFill/a:stretch/a:fillRect`'s own insets are not read (no
+/// real driving fixture authors a non-empty one; `crate::image::
+/// fill_rect_as_crop`, the shape-level equivalent, is a private helper in
+/// a different module, not shared machinery this slice reuses).
+fn resolve_chart_area_fill(
+    sp_pr_bag: &UnknownBag,
+    image_bytes: Option<&[u8]>,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ChartAreaFill> {
+    if let Some(c) = resolve_shape_fill_full(&UnknownBag::new(), sp_pr_bag, None, clr_map, scheme, None)
+    {
+        return Some(ChartAreaFill::Solid(resolved_color_to_rgba8(c)));
+    }
+    if let Some(g) = resolve_shape_gradient_fill(sp_pr_bag, clr_map, scheme) {
+        return Some(ChartAreaFill::Gradient(densify_resolved_gradient(g)));
+    }
+    Some(ChartAreaFill::Image(image_bytes?.to_vec(), ImageCrop::NONE))
+}
+
+/// [`resolve_chart_area_fill`] plus the actual paint: a plain axis-aligned
+/// rectangle over `rect` (either a chart's own full frame or its inner
+/// plot area — both callers in [`chart_paint_additions`]), routed to
+/// whichever of [`ChartPaintCtx::fill_rect`]/[`ChartPaintCtx::
+/// gradient_rect`]/[`ChartPaintCtx::image_rect`] matches the resolved fill
+/// kind. Paints nothing at all when `sp_pr_bag` is empty (no `c:spPr`
+/// authored) or resolves to `None` (an authored `a:noFill`, or a fill kind
+/// this slice does not resolve) — the pre-existing, already-correct
+/// behavior for the common case (`chart_paint_additions` painted no
+/// background at all before this function existed).
+fn paint_chart_area_fill(
+    ctx: &mut ChartPaintCtx<'_>,
+    sp_pr_bag: &UnknownBag,
+    image_bytes: Option<&[u8]>,
+    rect: (i64, i64, i64, i64),
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) {
+    let Some(fill) = resolve_chart_area_fill(sp_pr_bag, image_bytes, clr_map, scheme) else {
+        return;
+    };
+    let (x0, y0, x1, y1) = rect;
+    match fill {
+        ChartAreaFill::Solid(c) => {
+            ctx.fill_rect(x0, y0, x1, y1, c);
+        }
+        ChartAreaFill::Gradient(g) => {
+            ctx.gradient_rect(x0, y0, x1, y1, g);
+        }
+        ChartAreaFill::Image(bytes, crop) => {
+            ctx.image_rect(x0, y0, x1, y1, bytes, crop);
+        }
+    }
 }
 
 /// [`ResolvedColor`] (this crate's own, alpha-bearing resolved-color

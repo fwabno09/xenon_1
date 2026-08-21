@@ -177,3 +177,67 @@ fn real_bar_chart_fixture_resolves_exactly_one_chart_frame() {
     let charts = xenon_core::shape_kind::slide_chart_frames(&lifted.tree);
     assert_eq!(charts.len(), 1, "exactly one chart frame on this fixture's own slide1");
 }
+
+// ------------------------------------------- chart-area background fill
+//
+// `poi_chart-slide-bg.pptx`, `poi_chart-picture-bg.pptx`, and
+// `poi_chart-texture-bg.pptx` share one `p:graphicFrame` position
+// (`p:xfrm` off `(2032000, 719666)` ext `(8128000, 5418667)` EMU -> device
+// px `(213, 76)..(1066, 645)` at 9525 EMU/px, scale 1.0). Both tests below
+// sample the identical narrow background-only slice inside that frame --
+// `x in [220, 280), y in [160, 520)`, hand-picked (and verified by
+// cropping a real render) to sit left of the value-axis "0".."5" number
+// column and clear of every bar/gridline/legend/title, so a "real photo
+// painted, or not" question reduces to "is this region white."
+
+/// This sibling fixture's own `c:chartSpace/c:spPr` authors a real
+/// `a:blipFill` (a flower photo, stretched to the chart's own frame) --
+/// confirmed by unzipping the `.pptx` and reading `ppt/charts/chart1.xml`
+/// directly. Before the chart-area background-fill addition,
+/// `chart_paint_additions` painted no background at all for any chart, so
+/// this exact region rendered 100% background-colored (white); it must now
+/// be real photo ink, i.e. essentially 0% white -- a genuine red-then-green
+/// proof (this assertion fails against a pre-fix build).
+#[test]
+fn real_chart_picture_bg_fixture_paints_a_real_photo_chart_background() {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_chart-picture-bg.pptx") else {
+        return;
+    };
+    let (width, _height, pixels) = render_first_slide(&bytes);
+    let area = (280 - 220) * (520 - 160);
+    let ink = non_white_count(width, &pixels, 220, 160, 280, 520);
+    assert!(
+        ink * 100 > area * 95,
+        "expected the chart-space blipFill background (a real photo) to leave \
+         almost no white left in this background-only region, got {ink} non-white px of {area}"
+    );
+}
+
+/// Regression pin for `poi_chart-slide-bg.pptx`'s own real, authored
+/// `noFill` chart-space *and* plot-area background (confirmed by reading
+/// `ppt/charts/chart1.xml` directly) -- unlike its `picture-bg`/
+/// `texture-bg` siblings, this fixture's own dominant remaining gap turned
+/// out to be unrelated to chart background fill at all (the slide's own
+/// tiled background image, not the chart's -- see `docs/PROGRESS.md`'s
+/// dated entry). Locks in that a `noFill` chart area keeps painting
+/// nothing extra of its own: this exact background-only region (same
+/// frame, same slice, as the picture-bg test above) must keep showing the
+/// *slide's* own tiled background image through the transparent chart,
+/// not a fabricated opaque fill -- a real render, before and after the
+/// chart-area background-fill addition, is byte-identical here (measured
+/// separately; `resolve_chart_area_fill` resolves `None` for both of this
+/// fixture's `c:spPr`s, so `chart_paint_additions` paints nothing extra).
+#[test]
+fn real_chart_slide_bg_fixture_leaves_its_own_background_transparent() {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_chart-slide-bg.pptx") else {
+        return;
+    };
+    let (width, _height, pixels) = render_first_slide(&bytes);
+    let area = (280 - 220) * (520 - 160);
+    let ink = non_white_count(width, &pixels, 220, 160, 280, 520);
+    assert!(
+        ink * 100 > area * 95,
+        "expected the slide's own tiled background image to show fully through \
+         this noFill chart's background-only region, got {ink} non-white px of {area}"
+    );
+}

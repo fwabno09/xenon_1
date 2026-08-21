@@ -97,12 +97,14 @@
 //! for every real numCache/strCache this project has seen — PowerPoint
 //! always entity-escapes and never authors these as CDATA).
 
+use xenon_model::capture::capture_children;
 use xenon_model::package::Package;
 use xenon_xml::emit::UnknownBag;
 use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::{RawKind, RawTree};
 
-use crate::theme::{parse_hex_rgb, FillColorRef};
+use crate::image::resolve_embed_bytes;
+use crate::theme::{parse_hex_rgb, shape_blip_fill_rid, FillColorRef};
 
 /// The decimal-text-to-fixed-point boundary conversion every `c:v` cached
 /// value crosses exactly once, on the way in
@@ -248,6 +250,44 @@ pub struct RawChart {
     /// (`false`, a title is shown). When `true`, no title paints at all,
     /// not even the auto-generated single-series-name fallback.
     pub auto_title_deleted: bool,
+    /// `c:chartSpace/c:spPr`'s own direct children, captured verbatim
+    /// ([`capture_children`], every child unconditionally "unknown" — this
+    /// module has no typed model for `c:spPr`'s own fill choice group) —
+    /// empty when `c:chartSpace` has no direct `c:spPr` at all. A
+    /// **solid**/**gradient** fill's own color is deferred, not resolved
+    /// here: this module has no `ClrMap`/`ColorScheme`/theme to resolve a
+    /// color against (the exact same "raw reference, resolved by the
+    /// caller" split [`RawChartSeries::color`]'s own doc comment already
+    /// establishes for a series' fill). Resolved at paint time by
+    /// [`crate::render::chart_paint_additions`] via the identical
+    /// [`crate::theme::resolve_shape_fill_full`]/[`crate::theme::
+    /// resolve_shape_gradient_fill`] resolvers an ordinary shape's own
+    /// `p:spPr` already goes through — no chart-local color resolution
+    /// logic duplicated. A **picture** fill is different: see
+    /// [`Self::chart_space_image`]'s own doc comment for why that one
+    /// resolves eagerly, here, instead.
+    pub chart_space_sp_pr: UnknownBag,
+    /// `c:plotArea/c:spPr`'s own direct children — [`Self::chart_space_sp_pr`]'s
+    /// exact sibling, one level down (the plot area's own background,
+    /// painted after the chart space's but still before any series data).
+    pub plot_area_sp_pr: UnknownBag,
+    /// [`Self::chart_space_sp_pr`]'s own `a:blipFill/a:blip@r:embed`
+    /// ([`crate::theme::shape_blip_fill_rid`]), resolved to the target
+    /// media part's raw, still-encoded bytes — `None` when that bag has no
+    /// direct `a:blipFill` at all, or its rel id does not resolve
+    /// ([`crate::image::resolve_embed_bytes`]'s own `None` cases). Resolved
+    /// **eagerly, here** (unlike the solid/gradient color case just
+    /// above) because it needs no `ClrMap`/`ColorScheme` at all — only the
+    /// [`Package`] [`load_chart`] already has in scope, the same reason
+    /// [`RawChart`]'s own `kind`/`series`/`categories` etc. resolve
+    /// eagerly too. Stretch-only (an uncropped paint, no `a:stretch/
+    /// a:fillRect` inset reading) and, deliberately, blind to
+    /// `a:tile` (a *tiled* chart-area background is not resolved at all —
+    /// see `crate::render::resolve_chart_area_fill`'s own doc comment for
+    /// the full disclosed narrowing this feeds).
+    pub chart_space_image: Option<Vec<u8>>,
+    /// [`Self::chart_space_image`]'s own [`Self::plot_area_sp_pr`] sibling.
+    pub plot_area_image: Option<Vec<u8>>,
 }
 
 /// Scan a `p:graphicFrame`'s own [`UnknownBag`] (`xenon_model::tree::
@@ -302,7 +342,20 @@ pub fn load_chart(
         .edge(slide_part_name, chart_rid)?
         .navigable_target()?;
     let chart_tree = package.part(chart_part_name)?.xml(xml_limits).ok()?;
-    parse_chart_space(chart_tree)
+    let mut chart = parse_chart_space(chart_tree)?;
+    // `parse_chart_space` alone (every one of this module's own unit
+    // tests' own call path) has no `Package` to resolve a picture
+    // background's own `r:embed` through, so it leaves both `Option`s
+    // `None` ([`RawChart::chart_space_image`]'s own doc comment); this is
+    // the one real call path, resolving each of `chart_space_sp_pr`'s/
+    // `plot_area_sp_pr`'s own `a:blipFill` (if either has one) against
+    // *this* chart part's own rels -- the rel id is relative to the chart
+    // part, not `slide_part_name`.
+    chart.chart_space_image = shape_blip_fill_rid(&chart.chart_space_sp_pr)
+        .and_then(|rid| resolve_embed_bytes(package, chart_part_name, &rid));
+    chart.plot_area_image = shape_blip_fill_rid(&chart.plot_area_sp_pr)
+        .and_then(|rid| resolve_embed_bytes(package, chart_part_name, &rid));
+    Some(chart)
 }
 
 /// `c:chartSpace/c:chart` -> [`RawChart`] (see the module's own doc
@@ -355,6 +408,8 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
     let legend = legend_of(tree, chart);
     let radar_filled = matches!(kind, ChartKind::Radar) && is_radar_filled(tree, type_node);
     let (explicit_title, auto_title_deleted) = title_of(tree, chart);
+    let chart_space_sp_pr = sp_pr_bag_of(tree, tree.root_index());
+    let plot_area_sp_pr = sp_pr_bag_of(tree, plot_area);
 
     Some(RawChart {
         kind,
@@ -366,7 +421,35 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
         radar_filled,
         explicit_title,
         auto_title_deleted,
+        chart_space_sp_pr,
+        plot_area_sp_pr,
+        chart_space_image: None,
+        plot_area_image: None,
     })
+}
+
+/// `parent`'s own direct `c:spPr` child, captured as an [`UnknownBag`] of
+/// *its* direct children (never the whole `c:spPr` span as one entry —
+/// [`crate::theme::shape_solid_fill`] and every sibling resolver scan a
+/// bag for a specific child element by local name, e.g. `a:solidFill`, so
+/// each of `c:spPr`'s own children must land as its own separate entry,
+/// exactly what a real shape's `p:spPr/a:… ` unknown-bag capture already
+/// produces at the `xenon-model` lift layer). `is_typed` is the
+/// always-`false` closure ([`capture_children`]'s own contract): `c:spPr`
+/// has no modeled children at all from this raw-parse layer's own point of
+/// view, so every child is "unknown" and lands in the bag, document order,
+/// its anchor value unused (this bag is only ever read, never re-emitted —
+/// ordinary `xenon-model` bag construction, but distinct: real modeled
+/// XML rewriting depends on carefully preserved anchors, which does not
+/// apply to a paint code path that only ever reads back through it).
+/// Returns an empty bag (not `None`) when `parent` has no `c:spPr` at all
+/// — [`RawChart::chart_space_sp_pr`]'s own doc comment states every
+/// resolver downstream already treats an empty bag as "nothing authored,"
+/// so this needs no `Option` wrapping.
+fn sp_pr_bag_of(tree: &RawTree, parent: usize) -> UnknownBag {
+    direct_child_by_local(tree, parent, b"spPr")
+        .map(|sp_pr| capture_children(tree, sp_pr, &mut |_, _| false).bag)
+        .unwrap_or_default()
 }
 
 /// `c:chart/c:title/c:tx/c:rich`'s own concatenated `a:p/a:r/a:t` run
@@ -1040,5 +1123,73 @@ mod tests {
         assert_eq!(format_value_micros(4_000_000), "4");
         assert_eq!(format_value_micros(-1_500_000), "-1.5");
         assert_eq!(format_value_micros(0), "0");
+    }
+
+    // ----------------------------------------- chart-area background fill
+
+    /// Byte-for-byte `poi_chart-slide-bg.pptx`'s own `c:chartSpace/c:spPr`
+    /// and `c:plotArea/c:spPr` (both a bare `<a:noFill/>` + `<a:ln><a:noFill/>
+    /// </a:ln>` + `<a:effectLst/>`, real PowerPoint's own default "no
+    /// background of its own, let the slide show through" chart authoring —
+    /// this fixture's real gap, confirmed by unzipping the `.pptx` and
+    /// reading `ppt/charts/chart1.xml` directly, turned out to be the slide's
+    /// own tiled background image, not a chart-level fill at all: both
+    /// `c:spPr`s here are `noFill`, correctly, and real PowerPoint's own
+    /// export shows the chart's interior fully transparent too). Proves
+    /// [`sp_pr_bag_of`] captures the three real children as separate bag
+    /// entries (not one opaque `c:spPr`-shaped blob -- see that function's
+    /// own doc comment for why each child must land as its own entry) and
+    /// that a `c:spPr` with no `a:blipFill` at all resolves no image.
+    #[test]
+    fn parse_chart_space_reads_the_real_chart_slide_bgs_own_nofill_backgrounds() {
+        let xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:cat><c:strRef><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>Category 1</c:v></c:pt></c:strCache></c:strRef></c:cat><c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>4.3</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart><c:spPr><a:noFill/><a:ln><a:noFill/></a:ln><a:effectLst/></c:spPr></c:plotArea></c:chart><c:spPr><a:noFill/><a:ln><a:noFill/></a:ln><a:effectLst/></c:spPr></c:chartSpace>"#;
+        let tree = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
+        let chart = parse_chart_space(&tree).expect("parses");
+        assert_eq!(
+            chart.chart_space_sp_pr.entries().len(),
+            3,
+            "a:noFill + a:ln + a:effectLst, each its own bag entry"
+        );
+        assert_eq!(chart.plot_area_sp_pr.entries().len(), 3);
+        assert_eq!(
+            shape_blip_fill_rid(&chart.chart_space_sp_pr),
+            None,
+            "noFill authors no a:blipFill at all"
+        );
+        assert_eq!(shape_blip_fill_rid(&chart.plot_area_sp_pr), None);
+        assert_eq!(
+            chart.chart_space_image, None,
+            "parse_chart_space alone (no Package) never resolves image bytes"
+        );
+        assert_eq!(chart.plot_area_image, None);
+    }
+
+    /// Byte-for-byte `poi_chart-picture-bg.pptx`'s own `c:chartSpace/c:spPr`
+    /// (`<a:blipFill><a:blip r:embed="rId3"/><a:stretch><a:fillRect/>
+    /// </a:stretch></a:blipFill>` plus a border `a:ln`) -- this sibling
+    /// fixture's real gap the chart-rendering slice's own final report named
+    /// (a chart-own *picture* background, unlike `poi_chart-slide-bg.pptx`'s
+    /// `noFill`). Proves [`sp_pr_bag_of`] captures the `a:blipFill` child
+    /// intact and [`shape_blip_fill_rid`] reads its own `r:embed` back out —
+    /// the exact rid [`load_chart`]'s own eager resolution
+    /// ([`RawChart::chart_space_image`]'s own doc comment) looks up against
+    /// this chart part's rels. `load_chart` itself (the real, end-to-end
+    /// `Package`-backed resolution to actual media bytes) is covered by
+    /// `chart_e2e.rs`'s own real-file test, not duplicated here.
+    #[test]
+    fn parse_chart_space_reads_the_real_chart_picture_bgs_own_blipfill_chart_space_background() {
+        let xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:cat><c:strRef><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>Category 1</c:v></c:pt></c:strCache></c:strRef></c:cat><c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>4.3</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart><c:spPr><a:noFill/></c:spPr></c:plotArea></c:chart><c:spPr><a:blipFill><a:blip xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:embed="rId3"/><a:stretch><a:fillRect/></a:stretch></a:blipFill><a:ln w="28575"><a:solidFill><a:schemeClr val="accent1"><a:lumMod val="75000"/></a:schemeClr></a:solidFill></a:ln><a:effectLst/></c:spPr></c:chartSpace>"#;
+        let tree = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
+        let chart = parse_chart_space(&tree).expect("parses");
+        assert_eq!(
+            shape_blip_fill_rid(&chart.chart_space_sp_pr),
+            Some("rId3".to_string())
+        );
+        assert_eq!(
+            chart.chart_space_image, None,
+            "parse_chart_space alone (no Package) never resolves image bytes -- \
+             load_chart's own eager resolution is what chart_e2e.rs's real-file \
+             test proves end to end"
+        );
     }
 }
