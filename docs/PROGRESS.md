@@ -4,6 +4,146 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **`a:stretch/a:fillRect` negative-inset support for slide backgrounds**
+  (branch `fixdrive/worst01-geomlec1`, isolated worktree off
+  `fidelity-drive/integration`'s own `3c37e4c`, 2026-08-21): this session's
+  worst-measured fixture, `Test_Examples/pptx/
+  poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx` (62.44% whole-slide
+  pixel diff against a real PowerPoint export at the time it was picked as
+  worst — before this branch's own starting commit).
+
+  **Root cause, confirmed fresh against this branch's own starting
+  commit, not assumed from a stale measurement**: `b1d0ad5`'s own
+  `a:stretch/a:fillRect` destination-rect-inset support (positive insets
+  only, e.g. `Test_Examples/pptx/lo_sd_n821567.pptx`'s `t="10000"
+  b="10000"`) was already present on this branch's own lineage — it
+  reached `fidelity-drive/integration` through `8c282a9`'s own merge of
+  master, not by direct cherry-pick (`b1d0ad5` **is** an ancestor of this
+  branch's starting commit, contrary to this task's own initial framing —
+  confirmed with `git merge-base --is-ancestor b1d0ad5 3c37e4c`). Shape-
+  level `a:blipFill/a:stretch/a:fillRect` (`f37cd7a`) was also already
+  present and already correctly signed (`fill_rect_as_crop` in
+  `xenon-core/src/image.rs` never clamped away a negative value). The
+  surviving gap was narrower and easy to miss: this fixture's own real
+  `p:bg` authors a **negative** inset, `<a:fillRect l="-18000"
+  r="-18000"/>` (confirmed against the raw XML, not assumed) — ECMA-376
+  §20.1.8.55 semantics for a negative `a:fillRect` value is "scale the
+  image up past this edge, then crop the overhang," not "no inset."
+  `xenon-core/src/theme.rs`'s `parse_fill_rect_from_span` (the slide-
+  background-specific reader `bg_blip_fill_fill_rect`/
+  `bg_style_slot_blip_fill_rect` both share) clamped each raw attribute to
+  `[0, 100_000]`, flooring every negative value to `0` — silently
+  discarding this fixture's own authored 36%-wider zoom and reproducing
+  the exact pre-`a:fillRect`-support full-canvas 1:1 stretch bug for any
+  negative-inset background, even though positive-inset support had
+  otherwise fully landed. `xenon-raster/src/render.rs`'s own
+  `bg_fill_rect_quad` had the identical `[0, 100_000]` clamp as a second,
+  independent defensive guard.
+
+  **Fix**: widened both clamps from `[0, 100_000]` to `[-100_000,
+  100_000]` — `xenon-core/src/theme.rs::parse_fill_rect_from_span` and
+  `xenon-raster/src/render.rs::bg_fill_rect_quad` — so a negative `l`/`t`/
+  `r`/`b` is honored verbatim instead of floored to `0`. The existing
+  jointly-degenerate-axis reset (`l + r >= 100_000` collapses that axis
+  back to `0`/`0`, REL-REQ-5) needed no change: that threshold is only
+  reachable by two individually-large-and-positive sides, so it is
+  structurally unaffected by allowing negative values (a negative
+  contribution only pulls the sum further from the threshold). At the
+  raster layer, a negative inset now produces a `QuadPath` whose own
+  corners legitimately fall outside `[0, w] x [0, h]` — confirmed safe
+  with no new clipping logic needed, since `fill_quad_image`'s own
+  `tiny_skia::Pixmap::fill_path` already clips to the pixmap's own
+  allocated bounds for free (the same fact `paint_tiled_background`'s own
+  doc comment already relied on for its edge tiles). Both struct/function
+  doc comments updated (`BgFillRect::l_pct1000` no longer claims a
+  "non-negative `ST_Percentage` domain"). Scope check per this task's own
+  instruction: this slide's own `p:spTree` has zero `p:pic` shapes (3
+  `p:sp` only), so shape-level `a:blipFill/a:stretch/a:fillRect` was never
+  in play for this fixture and needed no change (and, per above, was
+  already correctly signed regardless).
+
+  **Tests (red before this fix, green after)**:
+  - `xenon-core/src/theme.rs`: new
+    `bg_blip_fill_fill_rect_reads_the_real_geomlec1_fixtures_own_negative_horizontal_inset`
+    (transcribes this fixture's own exact XML) and rewrote
+    `bg_blip_fill_fill_rect_clamps_negative_and_out_of_range_percentages`
+    (renamed `..._clamps_out_of_range_percentages_but_honors_in_range_negatives`,
+    since its own old name/assertions asserted the very floor-to-`0`
+    behavior this run removes).
+  - `xenon-raster/src/render.rs`: new
+    `bg_fill_rect_quad_shrinks_the_destination_for_a_positive_inset`,
+    `bg_fill_rect_quad_expands_the_destination_past_the_canvas_for_a_negative_inset`
+    (this fixture's own exact 960x720/-18000/-18000 combination, worked by
+    hand), `bg_fill_rect_quad_saturates_a_raw_value_beyond_the_defensive_bound`,
+    and a full pixel-level render `background_fill_rect_negative_inset_expands_the_image_past_the_canvas_edge`
+    (synthetic 2x2-source/8x8-canvas case) — the first attempt at the
+    last one asserted byte-exact `RED`/`WHITE` and failed against this
+    backend's own magnifying (bicubic) filter blend even at nominally
+    "interior" points (a 2px source stretched 16x wide has no point fully
+    outside a wide filter kernel's reach); fixed to a dominance/near-white
+    tolerance check, the same posture this file's own pre-existing
+    `fill_quad_image_maps_the_images_own_corners_onto_the_quads_corners`
+    test already established for filtered-image pixel assertions.
+  - `xenon-core/tests/render_bg_image_e2e.rs`: new
+    `geomlec1_negative_fill_rect_inset` module — a resolver-level test
+    confirming the real fixture's own negative inset now resolves
+    verbatim, and a raster smoke test confirming the render still
+    succeeds at the correct dimensions (exact per-pixel assertion against
+    the real photographic JPEG was deliberately not attempted — no
+    uniform region exists to isolate "is the geometry right" from "does
+    this raster backend's resampling filter match a hand-rolled oracle";
+    real-PowerPoint pixel-diff measurement, below, is the honest fidelity
+    check for a real photographic fixture).
+  - Also confirmed (not touched by this run): the title text's own
+    `a:br` hard-break wrap ("Math 260" / "Foundations of Geometry" on two
+    lines, a prior session fix) still renders correctly — visually
+    verified against both the pre-fix and post-fix renders and the real
+    PowerPoint export.
+
+  **Real pixel-diff numbers, measured against a fresh PowerPoint 16.0
+  COM-automation export of this fixture's own slide1** (`New-Object
+  -ComObject PowerPoint.Application`, `AutomationSecurity =
+  msoAutomationSecurityForceDisable`, `Slide.Export(..., "PNG", 960,
+  720)`; leftover `POWERPNT` process after `Quit()` confirmed via
+  `Get-Process` and force-stopped), this project's own metric (`per_pixel
+  = abs(ref-xen).sum(axis=2); differing = per_pixel > 20`), a from-scratch
+  PNG decoder (byte-exact RGBA8, no external imaging library) — **before**
+  this fix (rebuilt from a clean `git stash` of this branch's own changes,
+  `git stash pop`'d back after, `git diff --stat` confirmed the round-trip
+  changed nothing): **425,858 / 691,200 pixels differ, 61.611%** (close to,
+  not identical to, the 62.44% this fixture was originally picked on —
+  expected, since that earlier measurement predates this branch's own
+  starting commit). **After** this fix: **151,522 / 691,200 pixels differ,
+  21.922%** — a 64.4% relative reduction. Region breakdown (title-text
+  bounding box `x:[72,888) y:[186,360)` vs. the rest of the slide): title
+  region 69.81% -> 30.97%, rest of slide 59.49% -> 19.58% — both regions
+  improve in tandem (the background photo sits behind the title text
+  too), with no sign of a title-wrap regression (a broken `a:br` would
+  show as a large, qualitatively different title-region diff, not a
+  proportional improvement matching the rest of the slide).
+
+  **Remaining 21.922% is a disclosed, real floor, not tampered with**:
+  this fixture's own `a:blip` authors `<a:lum/>` (a luminance-adjustment
+  effect `b1d0ad5`'s own PROGRESS entry already disclosed as unimplemented
+  anywhere in this engine, confirmed still true by the same grep), plus
+  ordinary font substitution (Xenon bundles Carlito, not the deck's real
+  Latin face, for the title text) and unavoidable rasterizer-vs-
+  rasterizer differences (JPEG decode, resampling filter, anti-aliasing)
+  against a real scanned-manuscript photo with fine, dense pen-stroke
+  detail — exactly the kind of floor this task's own instructions
+  anticipated, not a sign the fix is incomplete.
+
+  **Verified green**: `cargo build --workspace` (dev profile) — clean,
+  only pre-existing warnings in files this run never touched.
+  `cargo test -p xenon-core --lib theme::` (release): 231 passed, 0
+  failed. `cargo test -p xenon-core --lib fill_rect` (release, this run's
+  own new/changed tests specifically): 12 passed, 0 failed.
+  `cargo test -p xenon-raster --lib` (release): 269 passed, 0 failed.
+  `cargo test -p xenon-core --test render_bg_image_e2e` (release): 13
+  passed, 0 failed (2 new, both genuinely executed against the real
+  fixture, no `SKIPPED`). `cargo test -p xenon-core --test render_e2e`
+  (release): 90 passed, 0 failed.
+
 - **Fidelity-drive integration** (branch `fidelity-drive/integration`,
   isolated worktree off `b7a5b93`, 2026-08-20): merged all ten of this
   session's feature branches into one branch for the 135-fixture

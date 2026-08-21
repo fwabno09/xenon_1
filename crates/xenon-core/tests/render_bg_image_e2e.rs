@@ -790,3 +790,128 @@ mod lo_sd_n821567_fill_rect_inset {
         );
     }
 }
+
+/// `Test_Examples/pptx/poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx`
+/// slide1's own `a:stretch/a:fillRect` -- this fixture's own defect is the
+/// *negative*-inset sibling of [`lo_sd_n821567_fill_rect_inset`]'s own
+/// positive-inset case: measured 62.44% whole-slide pixel diff against a
+/// real PowerPoint 16.0 COM-automation export (this session's own worst
+/// fixture in the corpus at the time of measurement), root-caused to this
+/// slide's own real, exact `p:bg` (confirmed by direct inspection of the
+/// raw XML, not assumed): `<p:bg><p:bgPr><a:blipFill dpi="0"
+/// rotWithShape="1"><a:blip r:embed="rId2" cstate="print"><a:lum/></a:blip>
+/// <a:srcRect/><a:stretch><a:fillRect l="-18000" r="-18000"/></a:stretch>
+/// </a:blipFill><a:effectLst/></p:bgPr></p:bg>` -- `t`/`b` genuinely
+/// absent, only a **negative** 18% horizontal inset on each side. Real
+/// PowerPoint scales the background photo (`ppt/media/image2.jpeg`,
+/// 2200x1351px) up ~36% past the slide's own left/right edges before
+/// cropping the overhang, not stretching it 1:1 to the canvas -- an
+/// earlier version of this reader's own `parse_fill_rect_from_span`
+/// clamped negative percentages to `0`, silently discarding this authored
+/// zoom and reproducing the exact pre-`a:fillRect`-support full-canvas
+/// 1:1 stretch bug (every fine detail in the scanned manuscript photo
+/// landing 1-3px off from PowerPoint's own scaled placement, tripping this
+/// project's `per_pixel > 20` diff metric across nearly the whole canvas
+/// even though the image is visually almost identical, just mis-scaled).
+mod geomlec1_negative_fill_rect_inset {
+    use super::{decode_png, test_examples_pptx_or_skip};
+    use xenon_core::image::resolve_slide_background_image;
+    use xenon_core::render::render_slide_png_with_theme;
+    use xenon_core::theme::{ClrMap, ColorScheme};
+    use xenon_layout::math::SCALE_FX_ONE;
+    use xenon_model::lift::lift_part;
+    use xenon_model::package::Package;
+    use xenon_opc::container::OpcLimits;
+    use xenon_raster::backend::BgFillRect;
+    use xenon_xml::guard::XmlLimits;
+
+    /// The resolver-level check, the same shape
+    /// [`super::lo_sd_n821567_fill_rect_inset::resolver_reads_the_real_fixtures_own_vertical_only_fill_rect_inset`]
+    /// already has for its own positive-inset fixture: confirms the new
+    /// `[-100_000, 100_000]` clamp range (widened from this run's earlier
+    /// `[0, 100_000]`) actually reaches this real fixture's own negative
+    /// `l`/`r`, not just a synthetic unit-test fixture.
+    #[test]
+    fn resolver_reads_the_real_fixtures_own_negative_horizontal_inset() {
+        let Some(pptx_bytes) =
+            test_examples_pptx_or_skip("poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx")
+        else {
+            return;
+        };
+        let opc_limits = OpcLimits::default();
+        let xml_limits = XmlLimits::default();
+        let package = Package::open(&pptx_bytes, &opc_limits, &xml_limits).expect("package opens");
+        let part_name = "/ppt/slides/slide1.xml";
+        let part = package.part(part_name).expect("slide1 part exists");
+        let slide_tree = part.xml(&xml_limits).expect("valid slide xml");
+        let mut diags = Vec::new();
+        lift_part(slide_tree, part_name, &mut diags)
+            .expect("lifts without an internal-invariant error")
+            .expect("shape-bearing part");
+
+        let (_bytes, tile, fill_rect, _duotone) = resolve_slide_background_image(
+            slide_tree,
+            part_name,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &package,
+            &ClrMap::default(),
+            &ColorScheme::default(),
+        )
+        .expect("the slide's own direct p:bg/p:bgPr/a:blipFill must resolve");
+
+        assert_eq!(
+            tile, None,
+            "this fixture authors a:stretch, not a:tile -- background_tile must stay None"
+        );
+        assert_eq!(
+            fill_rect,
+            BgFillRect {
+                l_pct1000: -18_000,
+                t_pct1000: 0,
+                r_pct1000: -18_000,
+                b_pct1000: 0,
+            },
+            "a:fillRect l=\"-18000\" r=\"-18000\" with t/b genuinely absent from this \
+             fixture's own raw XML -- negative values must be honored verbatim, not \
+             floored to 0"
+        );
+    }
+
+    /// The full end-to-end raster smoke check: rendering this real slide
+    /// must still succeed (no panic/error from a quad whose own corners
+    /// now legitimately fall outside `[0, w] x [0, h]`) and produce the
+    /// slide's own correct pixel dimensions. Exact per-pixel placement
+    /// against the real scanned-manuscript photo is intentionally not
+    /// asserted here (unlike the synthetic, fully-deterministic
+    /// `xenon_raster::render::tests::
+    /// background_fill_rect_negative_inset_expands_the_image_past_the_canvas_edge`
+    /// case) -- this file's own photographic JPEG has no uniform region
+    /// to sample that would isolate "is the geometry right" from "does
+    /// this raster backend's own resampling filter match a hand-rolled
+    /// nearest-neighbor oracle," and real-PowerPoint pixel-diff
+    /// measurement (this session's own actual verification step, not a
+    /// unit test) is the honest way to check fidelity against a real
+    /// photographic fixture.
+    #[test]
+    fn renders_the_real_slide_without_error_at_its_own_correct_dimensions() {
+        let Some(pptx_bytes) =
+            test_examples_pptx_or_skip("poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx")
+        else {
+            return;
+        };
+        let png_bytes =
+            render_slide_png_with_theme(&pptx_bytes, "/ppt/slides/slide1.xml", SCALE_FX_ONE)
+                .expect("renders");
+        let (width, height, _pixels) = decode_png(&png_bytes);
+        assert_eq!(
+            (width, height),
+            (960, 720),
+            "4:3 slide at scale 1.0 per its own sldSz (9144000 x 6858000 EMU)"
+        );
+    }
+}

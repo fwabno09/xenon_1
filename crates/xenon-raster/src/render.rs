@@ -2118,25 +2118,42 @@ fn paint_soft_edge_fill(
 /// inset is a plain fraction of whatever box it insets, no EMU quantity
 /// involved at all).
 ///
+/// **Negative insets expand the quad past the canvas, not just shrink it**:
+/// `fill_rect.l_pct1000 < 0` pushes `x0` to a negative device-px coordinate
+/// (left of the canvas), and `r_pct1000 < 0` symmetrically pushes `x1`
+/// past `w` — the decoded image then stretches into this larger-than-canvas
+/// quad, with the overhang simply falling outside `fill_quad_image`'s own
+/// pixmap bounds and painting nothing there (the same "a concrete polygon
+/// path clips to the pixmap's own allocated bounds for free" fact
+/// [`paint_tiled_background`]'s own doc comment already relies on for its
+/// edge tiles). This is the correct ECMA-376 §20.1.8.55 reading, root-
+/// caused against `Test_Examples/pptx/
+/// poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx` slide1's own real
+/// `<a:fillRect l="-18000" r="-18000"/>`: real PowerPoint scales that
+/// background photo up ~36% past the slide's own left/right edges, then
+/// crops the overhang, rather than leaving it at its native 1:1 size.
+///
 /// Clamped defensively so the result is never a negative- or zero-width/
 /// height rect regardless of what the caller passes (REL-REQ-5): each raw
-/// percentage is first clamped to `[0, 100_000]` (rejecting a negative
-/// value outright, unlike [`ImageCrop`]'s own deliberately-signed decal
-/// insets — `a:fillRect`'s own real-world authored values are never
-/// negative, and ECMA's `ST_Percentage` domain for this element is
-/// `[0, 100_000]`), then `x1`/`y1` is floored at `x0`/`y0` so an
-/// individually-in-range-but-jointly-degenerate pair (`l + r >= 100_000`)
-/// collapses that axis to a single point (a zero-width paint, not an
-/// inverted or panicking one) rather than swapping the quad's own corners.
-/// `xenon_core::theme::bg_blip_fill_fill_rect` already normalizes this
-/// exact degenerate case back to `0`/`0` before it ever reaches here (see
-/// that function's own doc comment) — this is an independent, cheaper
-/// second guard for any other caller that builds a [`BgFillRect`] by hand.
+/// percentage is first clamped to `[-100_000, 100_000]` (an in-range
+/// negative value is a real, meaningful expansion — see above — so only a
+/// value beyond either bound, `< -100_000` or `> 100_000`, an adversarial
+/// or garbled `BgFillRect` no resolver in this codebase actually produces,
+/// saturates), then `x1`/`y1` is floored at `x0`/`y0` so an individually-
+/// in-range-but-jointly-degenerate pair (`l + r >= 100_000` — unreachable
+/// by any negative-inset combination, since a negative side only pulls the
+/// sum further from that threshold) collapses that axis to a single point
+/// (a zero-width paint, not an inverted or panicking one) rather than
+/// swapping the quad's own corners. `xenon_core::theme::
+/// bg_blip_fill_fill_rect` already normalizes this exact degenerate case
+/// back to `0`/`0` before it ever reaches here (see that function's own
+/// doc comment) — this is an independent, cheaper second guard for any
+/// other caller that builds a [`BgFillRect`] by hand.
 fn bg_fill_rect_quad(w: u32, h: u32, fill_rect: &BgFillRect) -> QuadPath {
     #[allow(clippy::cast_precision_loss)]
     let (w_f32, h_f32) = (w as f32, h as f32);
     #[allow(clippy::cast_precision_loss)]
-    let pct = |v: i32| v.clamp(0, 100_000) as f32 / 100_000.0;
+    let pct = |v: i32| v.clamp(-100_000, 100_000) as f32 / 100_000.0;
     let x0 = w_f32 * pct(fill_rect.l_pct1000);
     let y0 = h_f32 * pct(fill_rect.t_pct1000);
     let x1 = (w_f32 * (1.0 - pct(fill_rect.r_pct1000))).max(x0);
@@ -7851,6 +7868,176 @@ mod tests {
             "sanity: the canvas's own true top-left corner still samples the \
              source image's own red corner either way"
         );
+    }
+
+    // ---- background_fill_rect (`a:stretch/a:fillRect` destination-rect
+    // inset, including negative/expanding insets) -------------------------
+
+    /// [`bg_fill_rect_quad`]'s own positive-inset case, worked by hand:
+    /// a 960x720 canvas (`Test_Examples/pptx/lo_sd_n821567.pptx` slide1's
+    /// own real device size) with the real fixture's own real
+    /// `t="10000" b="10000"` (10% each, `l`/`r` absent) shrinks the quad's
+    /// vertical extent to `[72, 648]`, leaving the horizontal extent
+    /// untouched at `[0, 960]`.
+    #[test]
+    fn bg_fill_rect_quad_shrinks_the_destination_for_a_positive_inset() {
+        let fill_rect = BgFillRect {
+            l_pct1000: 0,
+            t_pct1000: 10_000,
+            r_pct1000: 0,
+            b_pct1000: 10_000,
+        };
+        let quad = bg_fill_rect_quad(960, 720, &fill_rect);
+        assert_eq!(
+            quad.corners,
+            [(0.0, 72.0), (960.0, 72.0), (960.0, 648.0), (0.0, 648.0)]
+        );
+    }
+
+    /// [`bg_fill_rect_quad`]'s own negative-inset case, the real
+    /// motivating regression: `Test_Examples/pptx/
+    /// poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx` slide1's own real
+    /// `<a:fillRect l="-18000" r="-18000"/>` (no `t`/`b`) on that same
+    /// fixture's own 960x720 device canvas. Worked by hand: `x0 = 960 *
+    /// -0.18 = -172.8` (past the canvas's own left edge), `x1 = 960 * (1 -
+    /// -0.18) = 960 * 1.18 = 1132.8` (past its own right edge) — the quad
+    /// is `1305.6` device px wide, `36%` wider than the `960`px canvas
+    /// itself, symmetric about the horizontal center — while the vertical
+    /// extent stays the untouched full `[0, 720]`. Before this run, the
+    /// per-attribute clamp floored both negative values to `0`, producing
+    /// the unchanged full-canvas `[(0,0),(960,0),(960,720),(0,720)]` quad
+    /// instead — i.e. silently discarding this authored zoom entirely.
+    #[test]
+    fn bg_fill_rect_quad_expands_the_destination_past_the_canvas_for_a_negative_inset() {
+        let fill_rect = BgFillRect {
+            l_pct1000: -18_000,
+            t_pct1000: 0,
+            r_pct1000: -18_000,
+            b_pct1000: 0,
+        };
+        let quad = bg_fill_rect_quad(960, 720, &fill_rect);
+        assert_eq!(
+            quad.corners,
+            [(-172.8, 0.0), (1132.8, 0.0), (1132.8, 720.0), (-172.8, 720.0)]
+        );
+    }
+
+    /// REL-REQ-5: a raw value beyond `[-100_000, 100_000]` (an adversarial
+    /// or garbled `BgFillRect` no resolver in this codebase actually
+    /// produces, since `xenon_core::theme::parse_fill_rect_from_span`
+    /// already saturates at the same bound before this ever runs) still
+    /// saturates here too, this function's own independent second guard —
+    /// `l = -250_000` clamps to `-100_000` exactly like `l = -100_000`
+    /// would, never producing an even-more-expanded quad or overflowing.
+    #[test]
+    fn bg_fill_rect_quad_saturates_a_raw_value_beyond_the_defensive_bound() {
+        let fill_rect = BgFillRect {
+            l_pct1000: -250_000,
+            t_pct1000: 0,
+            r_pct1000: 0,
+            b_pct1000: 0,
+        };
+        let quad = bg_fill_rect_quad(960, 720, &fill_rect);
+        assert_eq!(quad.corners[0].0, -960.0, "saturates at -100_000, i.e. -1.0 * w");
+    }
+
+    /// The full end-to-end pixel-level check, [`red_corner_2x2_png`] (2x2,
+    /// opaque red top-left texel, opaque white everywhere else) on an 8x8
+    /// canvas with `r_pct1000 = -100_000` (only the right edge expands,
+    /// `l`/`t`/`b` all `0`): `x0 = 0`, `x1 = 8 * (1 - -1) = 16` — the quad
+    /// is 16px wide, twice the canvas, so each of the image's own 2 source
+    /// columns maps to an 8px-wide destination column. Source column 0
+    /// (the one with the red texel) covers destination x in `[0, 8)` —
+    /// the *entire* canvas width — while source column 1 (all white)
+    /// covers `[8, 16)`, entirely past the canvas's own right edge and so
+    /// never visible at all. The whole top row (`y < 4`, mapping to source
+    /// row 0) must therefore be **red-dominant** all the way across, not
+    /// just the left half a plain, un-inset stretch would produce — the
+    /// exact distinction a clamped-to-`0` negative inset (this run's own
+    /// fixed bug) would erase, since that would instead reproduce the
+    /// ordinary half-red/half-white quadrant split
+    /// [`background_tile_none_keeps_the_pre_existing_stretch_behavior`]
+    /// already covers for the *unshifted* case.
+    ///
+    /// **Dominance/near-white, not exact equality**: like
+    /// [`fill_quad_image_maps_the_images_own_corners_onto_the_quads_corners`]'s
+    /// own established convention for a magnified image paint, this
+    /// samples every device px across each row rather than picking one
+    /// "safely interior" point — a 2px-wide source stretched 16x wide
+    /// leaves no point that is *not* within a wide filter kernel's own
+    /// reach of a neighboring (and, since the kernel is 2-D, potentially
+    /// diagonal) texel, so even each row's own purest pixel is a filtered
+    /// blend, not byte-exact (confirmed empirically: `(4, 0)`, nominally
+    /// the farthest point from either horizontal edge, still samples
+    /// `[255, 15, 15, 255]` under this backend's own magnifying filter,
+    /// not pure `[255, 0, 0, 255]`; `(0, 6)`, deep in the source's own
+    /// uniform-white row, still samples `[255, 254, 254, 255]`, a trace
+    /// contribution from the diagonally-adjacent red texel). A dominance/
+    /// near-white check still fully distinguishes the fixed behavior
+    /// (every top-row column red-dominant) from the pre-fix clamped-to-`0`
+    /// one (top-row columns `>= 4` white-dominant instead).
+    #[test]
+    fn background_fill_rect_negative_inset_expands_the_image_past_the_canvas_edge() {
+        let fill_rect = BgFillRect {
+            l_pct1000: 0,
+            t_pct1000: 0,
+            r_pct1000: -100_000,
+            b_pct1000: 0,
+        };
+        let resolved = ResolvedScene {
+            slide_w_emu: 76_200, // 8px
+            slide_h_emu: 76_200, // 8px
+            shapes: vec![],
+            notes: vec![],
+        };
+        let png_bytes =
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_background_image(
+                &resolved,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                Some(&red_corner_2x2_png()),
+                None,
+                Some(&fill_rect),
+                None,
+                &[],
+            )
+            .expect("renders");
+        let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+        let mut reader = decoder.read_info().expect("valid PNG");
+        assert_eq!(reader.info().width, 8);
+        assert_eq!(reader.info().height, 8);
+        let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+        reader.next_frame(&mut buf).expect("decode frame");
+
+        for x in 0..8u32 {
+            let p = px(&buf, x, 0);
+            assert!(
+                p[0] > p[1] && p[0] > p[2],
+                "top row, x={x}: must be red-dominant -- source column 0 (red) now covers \
+                 the entire canvas width, source column 1 (white) is pushed entirely past \
+                 the canvas's own right edge by the negative r inset, got {p:?}"
+            );
+        }
+        for x in 0..8u32 {
+            let p = px(&buf, x, 6);
+            assert!(
+                p[1] >= 250 && p[2] >= 250,
+                "bottom row, x={x}: must be at most a trace off pure white -- the vertical \
+                 axis has no inset at all and this row samples deep inside the source \
+                 image's own uniform white region, unaffected by the horizontal-only \
+                 negative r; got {p:?}"
+            );
+        }
     }
 
     /// [`red_corner_2x2_png`] carrying an explicit `pHYs` chunk of

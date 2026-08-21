@@ -3666,10 +3666,16 @@ pub struct BgTileInfo {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BgFillRect {
     /// `a:fillRect@l`, `ST_Percentage`/Pct1000 (`100_000` = 100%),
-    /// defaulting to `0` when absent, unparsable, or negative (`a:fillRect`'s
-    /// own `ST_Percentage` domain is non-negative, unlike `a:srcRect`'s
-    /// deliberately-signed decal insets -- see [`parse_fill_rect_from_span`]'s
-    /// own doc comment for the exact clamping this field goes through).
+    /// defaulting to `0` when absent or unparsable. **Can be negative**:
+    /// unlike a positive inset (which shrinks the destination rect the
+    /// image stretches into, leaving a margin), a negative value *expands*
+    /// it past that edge -- the whole image is scaled up beyond the
+    /// canvas/shape bounds before the overhang is cropped away, a real,
+    /// PowerPoint-legal "zoom in" authoring (confirmed against
+    /// `Test_Examples/pptx/poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx`
+    /// slide1's own raw XML: `<a:fillRect l="-18000" r="-18000"/>`, no
+    /// `t`/`b`) -- see [`parse_fill_rect_from_span`]'s own doc comment for
+    /// the exact clamping this field goes through.
     pub l_pct1000: i32,
     /// `a:fillRect@t`, the same `l_pct1000` shape for the top edge.
     pub t_pct1000: i32,
@@ -3841,22 +3847,40 @@ pub fn bg_blip_fill_fill_rect(tree: &RawTree) -> Option<BgFillRect> {
 /// `<a:fillRect>` tag (or a missing attribute on one that is present)
 /// simply defaults that value to `0`, ECMA's own stated default.
 ///
+/// **Negative insets are real and honored, not clamped away**: `a:fillRect`
+/// insets the *destination* rect the image stretches into, and ECMA-376
+/// §20.1.8.55 places no non-negative restriction on `l`/`t`/`r`/`b`'s own
+/// `ST_Percentage` values -- a negative value expands the destination past
+/// that edge (the whole image scales up beyond the shape bounds, then the
+/// overhang crops away at paint time, [`crate::render::paint_scene`]'s own
+/// consuming branch) rather than shrinking it. Root-caused against
+/// `Test_Examples/pptx/poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx`
+/// slide1's own real, exact `<a:fillRect l="-18000" r="-18000"/>` (no
+/// `t`/`b`): an earlier version of this reader clamped negative values to
+/// `0`, silently discarding this inset entirely and reproducing the exact
+/// pre-`a:fillRect`-support full-canvas-stretch bug for every negative-inset
+/// file, even after `a:fillRect` support otherwise landed.
+///
 /// **Clamping (REL-REQ-5: never a negative-size or panicking rect for any
 /// input, adversarial or authored)**: each of the four raw attribute
-/// values is independently clamped to `[0, 100_000]` first -- a negative
-/// percentage (syntactically legal on this attribute's own
-/// `ST_Percentage` type, but not a meaningful inset the way `a:srcRect`'s
-/// deliberately-signed decal insets are) floors to `0`, an over-100%
-/// value ceils to `100_000`. Then, independently per axis, a jointly
-/// degenerate pair -- `l + r >= 100_000` or `t + b >= 100_000`, each
-/// individually in-range but together leaving zero or negative width/
-/// height for the stretch destination rect -- resets *both* sides of
-/// *that* axis back to `0` rather than clamping one side down to fit: a
-/// "sane non-negative rect" (this run's own scope note) that falls back to
-/// "no inset on this axis" rather than fabricating an arbitrary nonzero
-/// split between `l`/`r` (or `t`/`b`) the authored XML never actually
-/// specified. The other axis, if it independently resolves fine, is left
-/// alone -- a degenerate `t`/`b` pair does not also reset `l`/`r`.
+/// values is independently clamped to `[-100_000, 100_000]` first -- a
+/// value beyond either bound (a garbled/adversarial attribute, since no
+/// real authoring tool emits more than +/-100%) saturates to that bound.
+/// Then, independently per axis, a jointly degenerate pair -- `l + r >=
+/// 100_000` or `t + b >= 100_000`, each individually in-range but together
+/// leaving zero or negative width/height for the stretch destination rect
+/// -- resets *both* sides of *that* axis back to `0` rather than clamping
+/// one side down to fit: a "sane non-negative rect" (this run's own scope
+/// note) that falls back to "no inset on this axis" rather than
+/// fabricating an arbitrary nonzero split between `l`/`r` (or `t`/`b`) the
+/// authored XML never actually specified. This threshold is unaffected by
+/// allowing negative values: `l + r >= 100_000` can only be reached by two
+/// individually-large-and-positive sides (any negative contribution only
+/// pulls the sum further from that threshold), so every real negative-
+/// inset file (both sides negative, or one negative/one small positive)
+/// safely resolves as a genuine expansion, never this degenerate reset.
+/// The other axis, if it independently resolves fine, is left alone -- a
+/// degenerate `t`/`b` pair does not also reset `l`/`r`.
 fn parse_fill_rect_from_span(text: &str) -> BgFillRect {
     let Some(rect_start) = find_tag_start(text, "fillRect") else {
         return BgFillRect::ZERO;
@@ -3865,7 +3889,7 @@ fn parse_fill_rect_from_span(text: &str) -> BgFillRect {
         extract_own_attr(text, rect_start, attr)
             .and_then(|s| s.parse::<i32>().ok())
             .unwrap_or(0)
-            .clamp(0, 100_000)
+            .clamp(-100_000, 100_000)
     };
     let (mut l, mut r) = (raw("l"), raw("r"));
     if l + r >= 100_000 {
@@ -10501,33 +10525,64 @@ mod tests {
         assert_eq!(bg_blip_fill_fill_rect(&parse_bytes(&solid_xml)), None);
     }
 
-    /// A negative value floors to `0` and an out-of-range (`>100_000`)
-    /// value ceils to `100_000`, each independently -- `r`/`b` stay small
-    /// enough here that neither axis sum reaches the jointly-degenerate
-    /// `>= 100_000` threshold, isolating the plain per-attribute clamp
-    /// from the joint-pair reset the next test exercises. Note this also
-    /// implies a real structural fact worth spelling out: a lone side that
-    /// itself ceils to exactly `100_000` can *never* survive as `100_000`
-    /// once paired with any other, already-non-negative side on the same
-    /// axis (their sum is then trivially `>= 100_000`) -- so this test
-    /// deliberately keeps every raw value comfortably inside `(0,
-    /// 100_000)` after clamping, and the next test is what actually covers
-    /// the `>= 100_000` collapse.
+    /// A negative value in `[-100_000, 0)` is now honored verbatim (not
+    /// floored to `0` -- see [`parse_fill_rect_from_span`]'s own doc
+    /// comment for why this changed), while an out-of-range value beyond
+    /// either bound (`< -100_000` or `> 100_000`) still saturates, each
+    /// independently -- `r`/`b` stay small enough here that neither axis
+    /// sum reaches the jointly-degenerate `>= 100_000` threshold,
+    /// isolating the plain per-attribute clamp from the joint-pair reset
+    /// [`bg_blip_fill_fill_rect_resets_a_jointly_degenerate_axis_to_zero_independently`]
+    /// exercises.
     #[test]
-    fn bg_blip_fill_fill_rect_clamps_negative_and_out_of_range_percentages() {
+    fn bg_blip_fill_fill_rect_clamps_out_of_range_percentages_but_honors_in_range_negatives() {
         let xml = sld_with_bg(
             r#"<p:bg><p:bgPr><a:blipFill><a:blip r:embed="rId2"/>
-               <a:stretch><a:fillRect l="-5000" r="30000" t="90000" b="-1"/></a:stretch>
+               <a:stretch><a:fillRect l="-5000" r="30000" t="900000" b="-250000"/></a:stretch>
                </a:blipFill></p:bgPr></p:bg>"#,
         );
         assert_eq!(
             bg_blip_fill_fill_rect(&parse_bytes(&xml)),
             Some(BgFillRect {
-                l_pct1000: 0, // negative floors to 0; l+r = 30_000, not degenerate
-                t_pct1000: 90_000,
+                l_pct1000: -5_000, // in-range negative: honored verbatim, not floored
+                t_pct1000: 100_000, // 900_000 saturates at the upper bound
                 r_pct1000: 30_000,
-                b_pct1000: 0, // negative floors to 0; t+b = 90_000, not degenerate
-            })
+                b_pct1000: -100_000, // -250_000 saturates at the lower bound
+            }),
+            "l+r = 25_000 and t+b = 0, neither >= 100_000, so this is purely the per-\
+             attribute clamp, no joint-axis reset"
+        );
+    }
+
+    /// The real motivating fixture for negative-inset support:
+    /// `Test_Examples/pptx/poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx`
+    /// slide1's own exact, real `p:bg` -- `<a:fillRect l="-18000"
+    /// r="-18000"/>`, `t`/`b` genuinely absent (confirmed directly against
+    /// this fixture's own raw XML, not assumed). Negative `l`/`r` means
+    /// the background photo scales up ~36% wider than the slide and both
+    /// horizontal edges crop away, not "no inset" -- an earlier version of
+    /// this reader clamped negative values to `0` here, silently
+    /// discarding this authored zoom and stretching the image edge-to-edge
+    /// unscaled instead, measurably misaligning every fine image detail
+    /// against a real PowerPoint 16.0 COM-automation export of this slide.
+    #[test]
+    fn bg_blip_fill_fill_rect_reads_the_real_geomlec1_fixtures_own_negative_horizontal_inset() {
+        let xml = sld_with_bg(
+            r#"<p:bg><p:bgPr><a:blipFill dpi="0" rotWithShape="1">
+               <a:blip r:embed="rId2" cstate="print"><a:lum/></a:blip><a:srcRect/>
+               <a:stretch><a:fillRect l="-18000" r="-18000"/></a:stretch>
+               </a:blipFill><a:effectLst/></p:bgPr></p:bg>"#,
+        );
+        assert_eq!(
+            bg_blip_fill_fill_rect(&parse_bytes(&xml)),
+            Some(BgFillRect {
+                l_pct1000: -18_000,
+                t_pct1000: 0,
+                r_pct1000: -18_000,
+                b_pct1000: 0,
+            }),
+            "negative l/r must be honored verbatim (a real, PowerPoint-legal zoom-beyond-\
+             bounds inset), not floored to 0 as though absent"
         );
     }
 
