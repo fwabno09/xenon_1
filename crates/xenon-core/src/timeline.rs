@@ -24,24 +24,50 @@
 //! `source.part`/`source.path` as one), and 4 on an edge (`edge`, `from`,
 //! `relation`, `delay_ms`) — about thirty in total.
 //!
-//! **This emitter fills nine of the ~thirty**: `ir_version`, `slide`,
-//! `nodes`, `media_deps`, and per node `id`, `kind`, `target.object_id`,
-//! `duration_ms`, `repeat`, `children`, `trigger`, `reason`,
-//! `source.part` — plus the v1.9-only `requires_media_runtime` envelope
-//! field (`specs/spec08.tex:124`; Appendix E §3's own document-level table
-//! has no row for it at all, so it is emitted as a named extension field,
-//! same posture as `span_end_ms` below). It does **not** emit
-//! `transition`, `edges`, `effect`, `class`, `delay_ms`, `dir`, `iterate`,
-//! or `autoreverse`, and it cannot: the compiler behind it models none of
-//! them (see `xenon_anim`'s own top-level "What this slice deliberately
-//! does NOT do" list — typed effect classification against
-//! `effects_set_v0`, `p:transition`, `p:bldLst`, and keyframe/`tavLst`
-//! parsing are all still absent; `media_deps` collection closed as of
+//! **This emitter fills thirteen of the ~thirty** — four at the document
+//! level (`ir_version`, `slide`, `nodes`, `media_deps`) plus nine on a
+//! node (`id`, `kind`, `target.object_id`, `duration_ms`, `repeat`,
+//! `children`, `trigger`, `reason`, `source.part`; 4 + 9 = 13, stated as
+//! explicit arithmetic because this paragraph's previous revisions said
+//! "seven" and then "nine" against the *same thirteen-item list*, a
+//! miscount nobody could audit) — plus the v1.9-only
+//! `requires_media_runtime` envelope field (`specs/spec08.tex:124`;
+//! Appendix E §3's own document-level table has no row for it at all, so
+//! it is emitted as a named extension field, same posture as `span_end_ms`
+//! below). It does **not** emit `transition`, `edges`, `effect`, `class`,
+//! `delay_ms`, `dir`, `iterate`, or `autoreverse`, and it cannot: the
+//! compiler behind it models none of them (see `xenon_anim`'s own
+//! top-level "What this slice deliberately does NOT do" list — typed
+//! effect classification against `effects_set_v0`, `p:transition`,
+//! `p:bldLst`, and keyframe/`tavLst` parsing are all still absent;
+//! `media_deps` collection closed as of
 //! `xenon_anim::media::collect_media_deps`, this round). Emitting a
 //! `"class":"entrance"` or an `"effect":"fade"` here would be this layer
 //! inventing a classification no layer below it performed — exactly the
 //! kind of fabricated breadth this codebase's own scope notes exist to
 //! prevent.
+//!
+//! **End conditions have no Appendix E §3 slot at all — a real schema
+//! gap, verified against the schema text, not an emitter omission.**
+//! SPEC-08's "Trigger & condition mapping (expanded)" table, row 7
+//! ("repeat + end conditions | `{repeat_x1000, end:trigger?}` | `endSync`
+//! recorded verbatim (consumer semantics)", `specs/spec08.tex:114`)
+//! mandates recording both, and `xenon_anim::node::CommonTimeNode` has
+//! carried them (`end_triggers`/`end_sync`) since that crate's own
+//! end-condition slice landed — but Appendix E §3's node object declares
+//! no key for either: its property list runs `id`, `kind`, `effect`,
+//! `class`, `target`, `duration_ms`, `delay_ms`, `dir`, `iterate`,
+//! `repeat`, `autoreverse`, `children`, `trigger`, `reason`, `source`,
+//! and stops (`appendix/appE.tex`, "Timeline IR JSON Schema (condensed)").
+//! So both cross as **named extension fields** (`end_triggers`/
+//! `end_sync`, see the extension-field list below for the naming
+//! rationale), not as schema fields, and neither is counted in the
+//! thirteen above. Absence takes the only representation Appendix E's
+//! schema itself offers for every non-`required` node key (`required` is
+//! `["id","kind"]` alone): the key is **omitted entirely** — not `null`,
+//! not `[]` — the same "an absent attribute stays absent" rule
+//! [`push_common_time_node`] already applies to every other optional key
+//! it emits.
 //!
 //! ## Extension fields (named, not smuggled)
 //!
@@ -64,7 +90,24 @@
 //! single object, so it is filled from whichever listed condition actually
 //! governs, [`xenon_anim::node::CommonTimeNode::effective_start_trigger`],
 //! and the full list survives alongside it under this name rather than
-//! being silently narrowed to one entry), `approx` (the v1.9 mapping
+//! being silently narrowed to one entry), `end_triggers` (a node's own
+//! full `p:endCondLst` OR-list, verbatim and in document order, whenever
+//! it is non-empty — the end-condition mirror of `start_triggers`,
+//! mandated by trigger-table row 7 but given no Appendix E key at all,
+//! see the coverage note above; unlike the start side there is **no**
+//! singular companion key: Appendix E has no end slot to fill, and no
+//! layer below computes an effective *end* trigger the way
+//! [`xenon_anim::node::CommonTimeNode::effective_start_trigger`] does for
+//! starts, so emitting row 7's own `end:trigger?` singular shape would
+//! mean this serializer choosing which of several OR'd conditions "wins"
+//! — a semantic judgment this module's own "adds no compilation
+//! capability" charter forbids), `end_sync` (`p:cTn@endSync` exactly as
+//! [`xenon_anim::node::CommonTimeNode::end_sync`] captured it — verbatim
+//! and unclassified, row 7's own "recorded verbatim (consumer semantics)"
+//! directive taken at face value; both names follow the schema's own
+//! snake_case convention and deliberately match the compiler's own field
+//! names, the same choice `start_triggers`/`nav_triggers` already made),
+//! `approx` (the v1.9 mapping
 //! table's own `approx:"excl_as_par"`/`approx:"unmapped_element"` marks),
 //! `from_ctn_id` (see below), `diagnostics` (which Appendix E §3 omits
 //! but spec08.tex's own "Worked IR example" shows at the document level,
@@ -298,9 +341,12 @@ fn push_node(node: &FlatNode, part_name: &str, first: &mut bool, out: &mut Strin
 
 /// The `p:cTn`-derived keys every node kind shares, in fixed order:
 /// `ctn_id`, `fill`, `node_type`, `duration_ms`, `repeat`, `trigger`,
-/// `start_triggers`. Each is emitted only when the source authored it (an
-/// absent attribute stays absent — this emitter never invents a default,
-/// so a consumer can tell "authored 0" from "not authored").
+/// `start_triggers`, `end_triggers`, `end_sync`. Each is emitted only when
+/// the source authored it (an absent attribute stays absent — this emitter
+/// never invents a default, so a consumer can tell "authored 0" from "not
+/// authored"; for end conditions specifically that omission is also the
+/// only absence representation Appendix E's schema offers, see the module
+/// doc comment's end-condition coverage note).
 fn push_common_time_node(ctn: &CommonTimeNode, out: &mut String) {
     if let Some(id) = ctn.id {
         out.push_str(",\"ctn_id\":");
@@ -347,6 +393,32 @@ fn push_common_time_node(ctn: &CommonTimeNode, out: &mut String) {
             push_trigger(t, out);
         }
         out.push(']');
+    }
+    // Trigger-table row 7's end conditions ("repeat + end conditions |
+    // `{repeat_x1000, end:trigger?}` | `endSync` recorded verbatim
+    // (consumer semantics)", `specs/spec08.tex:114`), emitted through the
+    // exact same `push_trigger` mapping the start side uses -- one
+    // Trigger -> JSON table, not two. Both are named extensions because
+    // Appendix E's node object has no end key of any kind (see the module
+    // doc comment's coverage note for the full finding, and the
+    // extension-field list for why no singular `end` key accompanies the
+    // list). Emission rule differs from `start_triggers` deliberately:
+    // the full OR-list crosses whenever it is non-empty (not only at
+    // len > 1), because there is no schema-slot single `trigger`-style
+    // key already carrying the one-entry case the way the start side has.
+    if !ctn.end_triggers.is_empty() {
+        out.push_str(",\"end_triggers\":[");
+        for (i, t) in ctn.end_triggers.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            push_trigger(t, out);
+        }
+        out.push(']');
+    }
+    if let Some(end_sync) = &ctn.end_sync {
+        out.push_str(",\"end_sync\":");
+        out.push_str(&json_string(end_sync));
     }
 }
 
@@ -594,6 +666,63 @@ mod tests {
         let mut out = String::new();
         push_repeat(&RepeatCount::UntilNextClick, &mut out);
         assert_eq!(out, r#"{"until_next_click":true}"#);
+    }
+
+    /// Trigger-table row 7 at the serializer boundary: a non-empty
+    /// `end_triggers` OR-list crosses in full, in document order, through
+    /// the same `push_trigger` mapping the start side uses, and
+    /// `end_sync` crosses verbatim (JSON-escaped, proving it really goes
+    /// through `json_string` and not a raw paste) — pinned as one exact
+    /// string so the fixed key order (`trigger`, `start_triggers`,
+    /// `end_triggers`, `end_sync`) is load-bearing, not incidental.
+    #[test]
+    fn end_conditions_are_emitted_in_document_order_after_start_triggers() {
+        let ctn = CommonTimeNode {
+            id: Some(5),
+            start_triggers: vec![Trigger::Click, Trigger::Auto { delay_ms: 250 }],
+            end_triggers: vec![Trigger::NavNext, Trigger::NodeEnd { ctn_id: 8 }],
+            end_sync: Some("a\"b".to_string()),
+            ..CommonTimeNode::default()
+        };
+        let mut out = String::new();
+        push_common_time_node(&ctn, &mut out);
+        assert_eq!(
+            out,
+            concat!(
+                r#","ctn_id":5,"trigger":{"edge":"on_click"},"#,
+                r#""start_triggers":[{"edge":"on_click"},{"relation":"after-previous","delay_ms":250}],"#,
+                r#""end_triggers":[{"relation":"nav-next"},{"relation":"on-end","from_ctn_id":8}],"#,
+                r#""end_sync":"a\"b""#
+            )
+        );
+    }
+
+    /// The absent case, exactly as Appendix E's schema shapes it (its node
+    /// object requires only `id`/`kind`; every other key is optional with
+    /// no null/empty-sentinel convention anywhere in the schema): a node
+    /// with no authored end conditions emits **no** end key at all — not
+    /// `"end_triggers":[]`, not `"end_sync":null`. A default
+    /// `CommonTimeNode` authored nothing, so the shared-key emitter
+    /// contributes zero bytes.
+    #[test]
+    fn absent_end_conditions_emit_no_keys_at_all() {
+        let mut out = String::new();
+        push_common_time_node(&CommonTimeNode::default(), &mut out);
+        assert_eq!(out, "");
+
+        // And a single-entry list still crosses (the start side's own
+        // len > 1 gate does NOT apply here -- there is no schema-slot
+        // singular key carrying the one-entry case for ends).
+        let one = CommonTimeNode {
+            end_triggers: vec![Trigger::Auto { delay_ms: 0 }],
+            ..CommonTimeNode::default()
+        };
+        let mut out_one = String::new();
+        push_common_time_node(&one, &mut out_one);
+        assert_eq!(
+            out_one,
+            r#","end_triggers":[{"relation":"after-previous","delay_ms":0}]"#
+        );
     }
 
     /// The diagnostics array preserves the compiler's own emission order

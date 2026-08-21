@@ -924,6 +924,12 @@ const ANIM_SHAPE3_HEX: &str = "d76fd4bea74786d36916e50d876cfaf3";
 /// The second assertion (slide 0, no `p:timing`) is what proves
 /// `E_RANGE`'s absence here is not laziness: two different slides on the
 /// SAME handle both return `XN_OK`, one with real nodes and one with none.
+///
+/// The golden includes trigger-table row 7's end conditions (`n5`'s
+/// `end_triggers`, `n2`'s `end_sync` — the fixture authors them
+/// deliberately; see `compile_timeline_e2e.rs`'s own doc comments and the
+/// fixture manifest's `notes` item 4), so a hand-off that truncated or
+/// reordered THOSE bytes fails here exactly like any other field.
 #[test]
 fn c_abi_compile_timeline_returns_the_exact_ir_json_for_a_real_animated_slide() {
     let (_bytes, handle) = open_fixture("anim-timing.pptx");
@@ -934,12 +940,14 @@ fn c_abi_compile_timeline_returns_the_exact_ir_json_for_a_real_animated_slide() 
             r#"{{"id":"n1","kind":"par","start_ms":0,"ctn_id":1,"node_type":"tmRoot","duration_ms":"indefinite","#,
             r#""repeat":{{"until_next_click":true}},"children":["n2"]}},"#,
             r#"{{"id":"n2","kind":"seq","start_ms":0,"ctn_id":2,"node_type":"mainSeq","duration_ms":"indefinite","#,
-            r#""repeat":{{"until_next_click":true}},"#,
+            r#""repeat":{{"until_next_click":true}},"end_sync":"3","#,
             r#""nav_triggers":[{{"relation":"nav-prev"}},{{"relation":"nav-next"}}],"children":["n3","n8"]}},"#,
             r#"{{"id":"n3","kind":"par","start_ms":0,"ctn_id":3,"fill":"hold","trigger":{{"edge":"on_click"}},"children":["n4"]}},"#,
             r#"{{"id":"n4","kind":"par","start_ms":0,"ctn_id":4,"fill":"hold","trigger":{{"relation":"after-previous","delay_ms":0}},"children":["n5"]}},"#,
             r#"{{"id":"n5","kind":"par","start_ms":0,"ctn_id":5,"fill":"hold","node_type":"clickEffect","#,
-            r#""trigger":{{"relation":"after-previous","delay_ms":0}},"children":["n6","n7"]}},"#,
+            r#""trigger":{{"relation":"after-previous","delay_ms":0}},"#,
+            r#""end_triggers":[{{"edge":"on_click","target":{{"object_id":"{shape3}"}}}},{{"relation":"on-begin","from_ctn_id":8}}],"#,
+            r#""children":["n6","n7"]}},"#,
             r#"{{"id":"n6","kind":"effect","element":"set","start_ms":0,"ctn_id":6,"fill":"hold","duration_ms":1,"target":{{"object_id":"{shape2}"}}}},"#,
             r#"{{"id":"n7","kind":"effect","element":"animEffect","start_ms":0,"ctn_id":7,"duration_ms":500,"target":{{"object_id":"{shape2}"}}}},"#,
             r#"{{"id":"n8","kind":"par","start_ms":500,"ctn_id":8,"fill":"hold","trigger":{{"relation":"after-previous","delay_ms":500}},"children":["n9"]}},"#,

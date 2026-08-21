@@ -251,8 +251,9 @@ pub enum RepeatCount {
 /// `Some(RepeatCount::UntilNextClick)` instead of leaving `repeat` absent —
 /// the real-world shape `corpus/00_smoke/anim-timing.pptx`'s own
 /// `p:cTn id="1" dur="indefinite" ... nodeType="tmRoot"` and
-/// `p:cTn id="2" dur="indefinite" nodeType="mainSeq"` both author (neither
-/// carries a `repeatCount` attribute at all): PowerPoint's own top-level
+/// `p:cTn id="2" dur="indefinite" nodeType="mainSeq" ...` both author
+/// (neither carries a `repeatCount` attribute at all — the mainSeq's other
+/// attributes, today an `endSync`, never included one): PowerPoint's own top-level
 /// timing containers, which have no natural end of their own and simply
 /// keep running until the viewer clicks or navigates past the slide.
 ///
