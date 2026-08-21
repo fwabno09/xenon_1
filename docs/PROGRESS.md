@@ -22009,3 +22009,79 @@ real-file-proven, via the CLI render above.
   PowerPoint validation.
 - Keynote (.key) request parked pending human decision — see
   `docs/decisions/keynote-request.md`.
+- **`fixdrive/worst06-n821567` verification run** (isolated worktree,
+  branched from `fidelity-drive/integration` @ `3c37e4c`): task queue's own
+  assignment for `Test_Examples/pptx/lo_sd_n821567.pptx` (stated baseline
+  49.50% whole-slide pixel diff vs real PowerPoint) named the same
+  `a:stretch/a:fillRect` destination-rect-inset defect a concurrent session
+  was fixing for a sibling fixture (`poi_ae.ac.uaeu.faculty_nafaachbili_
+  GeomLec1.pptx`, negative insets) and asked this run to check whether that
+  fix (commit `b1d0ad5`) was reachable and, if so, cherry-pick or reimplement
+  it for this fixture.
+  **Root cause independently confirmed on this fixture's own XML** (not
+  assumed from the task brief): unzipped `lo_sd_n821567.pptx` directly and
+  regexed its `ppt/slides/slide1.xml` for `<p:bg>` --
+  `<p:bg><p:bgPr><a:blipFill dpi="0" rotWithShape="1"><a:blip r:embed="rId2">
+  <a:lum/></a:blip><a:srcRect/><a:stretch><a:fillRect t="10000" b="10000"/>
+  </a:stretch></a:blipFill><a:effectLst/></p:bgPr></p:bg>` -- the same
+  fillRect-ignored-entirely bug class as the sibling fixture, but this
+  fixture's own insets are **positive** (10% top/bottom margins), not
+  negative -- confirmed as a distinct authoring case, not assumed identical.
+  **Fix already landed, upstream of this run's own base commit** -- checked
+  before writing any code, per the task's own instruction to verify rather
+  than assume: `git merge-base --is-ancestor b1d0ad5 3c37e4c` -> true.
+  `b1d0ad5` ("raster/core: honor a:stretch/a:fillRect destination-rect inset
+  for slide background images", branch `fidelity7/fillrect-inset`, this
+  file's own Hundred-twenty-eighth run) was in fact root-caused against
+  *this exact fixture* (its own commit message and this file's 128th-run
+  entry both name `lo_sd_n821567.pptx` directly), not the sibling. A
+  follow-on commit, `d82da1f` ("raster: scale-aware image sampling filter,
+  Bicubic on magnify (RN-REQ-18)", branch `fidelity8/resample`, this file's
+  own Hundred-thirty-first run), is *also* an ancestor of `3c37e4c` and
+  further reduced this same fixture's residual sampling-only diff. No
+  cherry-pick, reimplementation, or other code change was needed or made in
+  this worktree -- confirmed via `git status` (clean) throughout.
+  **Regression-test coverage confirmed sufficient, not assumed**: the 128th
+  run's own `crates/xenon-core/tests/render_bg_image_e2e.rs`
+  `lo_sd_n821567_fill_rect_inset` module (two tests: the resolver-level read
+  of this fixture's real `10000`/`10000`/`0`/`0` inset, and a raster e2e
+  test sampling the 72px top/bottom margins for plain white vs. the middle
+  band for real image content) plus `theme.rs`'s
+  `bg_blip_fill_fill_rect_reads_the_real_lo_sd_n821567_fixtures_own_
+  vertical_only_inset` unit test already cover this exact fixture in
+  detail; no new test was written since none of this run's own verification
+  uncovered a gap.
+  **Green, this run's own commands, real output**: `cargo build --workspace`
+  clean (only pre-existing warnings in files untouched by this run). `cargo
+  test -p xenon-core --lib`: 856 passed, 0 failed. `cargo test -p xenon-core
+  --test render_bg_image_e2e`: 11 passed, 0 failed (both
+  `lo_sd_n821567_fill_rect_inset` tests included). `cargo test -p
+  xenon-raster --lib`: 265 passed, 0 failed.
+  **Verified independently against real PowerPoint, own COM automation**
+  (`AutomationSecurity = 3` i.e. `msoAutomationSecurityForceDisable`,
+  `Presentations.Open(..., ReadOnly:=True)`, `Slide.Export(..., "PNG", 960,
+  720)`), diffed against this worktree's own `xenon.exe render
+  lo_sd_n821567.pptx --slide 1 --scale 1.0` output (also 960x720, matching
+  the fixture's 4:3 `sldSz`) using the task's own specified metric (`pct =
+  100 * (abs(ref-xen).sum(axis=2) > 20).sum() / size`): **2.37%**, down from
+  the task brief's stated 49.50% baseline. Spatial analysis of the diff mask
+  (saved, inspected) shows **zero** diff pixels in either the 72px top or
+  72px bottom margin band (the fillRect inset's own effect) -- both are
+  byte-identical plain white in both renders -- with every remaining diff
+  pixel confined to anti-aliased text/line edges *inside* the embedded
+  background image itself (a LibreOffice "About" splash-screen picture).
+  Recomputing with a per-pixel max-channel-diff metric instead of the
+  summed-channel one gives 0.0124% (worst single-channel error 30/255),
+  matching this file's own 131st-run-cited "0.3954% -> 0.0124%" and
+  "worst channel error 49 -> 30" figures almost exactly -- an independent
+  corroboration of that run's own measurement using a fresh COM export
+  rather than trusting the logged number. This residual is the 131st run's
+  already-diagnosed pure sampling/interpolation difference (`tiny_skia`'s
+  fixed-kernel `Bicubic` vs. PowerPoint's own filter on a magnified image),
+  already flagged there as a separate, larger future intake (a true
+  area/mip resampling filter, ARCH-REQ-9) rather than something to fix
+  inside this narrowly-scoped task.
+  **No commit needed beyond this doc entry** -- this run made no code
+  changes (branched from a commit that already had the fix); this entry
+  itself is committed on `fixdrive/worst06-n821567` as the run's own
+  record.
