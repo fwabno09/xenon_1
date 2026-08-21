@@ -233,10 +233,23 @@
 //! opacity sniffing, so every `p:pic` and every fill this pass cannot
 //! resolve classifies as the registry's own `unknown` and lands at `info`
 //! severity; the placeholder-role tier of DX-REQ-10's reading-order
-//! derivation; only *dangling internal rel
-//! edges* are mapped for `broken-reference` -- DX-A5's other named
-//! sub-checks (timing/`spid` targets, notes-slide links specifically, the
-//! `anim_target_missing`/`external_never_fetched` detail modes) are not;
+//! derivation; for `broken-reference`, DX-A5's sub-check accounting after
+//! this round's own widening: *dangling internal rel edges* (package-wide)
+//! and timing/`spid` targets ([`map_anim_broken_target`], the
+//! `anim_target_missing` detail mode) are mapped; notes-slide links turned
+//! out to need no new detector at all -- a slide's `notesSlide`
+//! relationship is a plain internal rel edge, so a dangling one was
+//! already caught by the package-wide [`map_broken_reference`] pass (kind
+//! classifies `"other"`, Appendix E's closed enum having no notes value,
+//! and the finding attributes to the owning slide's own real number via
+//! `slide_of_part`; `verify_broken_reference_timing_e2e.rs` proves both
+//! directions with a real dangling and a real resolvable notes edge);
+//! still NOT surfaced here are the `external_never_fetched` detail mode
+//! (external-mode media edges are not walked at all) and the
+//! missing-relationship-*row* media sub-case, which stays exclusively in
+//! the Timeline IR's own diagnostics (see [`map_anim_broken_target`]'s own
+//! doc comment for that gap and for why the dangling-media-edge case is
+//! deliberately *not* double-mapped from the IR side);
 //! the `unsupported-feature` SPEC-15 grid sub-case (the SPEC-05
 //! RN-REQ-1a/1b image-poster sub-case named above is now closed, see
 //! [`collect_media_poster_diagnostics`]); every oracle still reports
@@ -259,6 +272,7 @@
 
 use std::collections::BTreeMap;
 
+use xenon_anim::diag::Diagnostic as AnimDiagnostic;
 use xenon_anim::node::{compile_timing, EffectClassification, TimingNode};
 use xenon_layout::color::ResolvedColor;
 use xenon_layout::geometry::{resolve_shape_rects, ResolvedRect};
@@ -310,8 +324,13 @@ use crate::theme::{
 /// `"timing"` has no distinct rel-type URI of its own (animation targets
 /// resolve by `spid` inside the slide XML, not through a rels edge at
 /// all) so it can never come out of *this* classifier -- honestly absent
-/// rather than guessed, matching this slice's own documented scope line
-/// (timing targets are not part of what this pass detects yet).
+/// rather than guessed. The timing sub-case is reported by
+/// [`map_anim_broken_target`] instead, whose detail follows Appendix E's
+/// own worked example (`context:"timing"`, no `kind` field at all -- see
+/// that function's doc comment) rather than this URI-suffix recipe. Note
+/// also that a dangling `/notesSlide` edge lands in the `"other"` arm
+/// below: Appendix E's closed `kind` enum has no notes-specific value, so
+/// `"other"` is the only honest classification for it.
 fn broken_reference_kind(type_uri: &str) -> &'static str {
     if type_uri.ends_with("/image") {
         "image"
@@ -400,6 +419,109 @@ fn map_broken_reference(
 }
 
 /// Map one upstream, already-computed
+/// [`xenon_anim::diag::Diagnostic::BrokenTarget`] (AC-REQ-2: a
+/// `p:spTgt@spid` that resolves to no shape in this slide's own tree --
+/// `xenon_anim::target::resolve_spid` is where the broken-ness was
+/// decided; this function only re-reports it) into this crate's own
+/// SPEC-06 `DiagnosticClass::BrokenReference` taxonomy record -- DX-A5's
+/// "timing targets (spid resolution)" sub-case, sem-31 of spec06.tex's
+/// "Semantic-oracle check enumeration (the 42)" ("timing spid targets
+/// resolve" -> "broken-reference (timing)"). The same "detection site is
+/// upstream, reporting contract lives here" split [`map_broken_reference`]
+/// documents for the rel-graph sub-case, applied to the second of DX-A5's
+/// named sub-cases; DX-A5's own "the walker is the *only* place
+/// broken-ness is decided (detectors elsewhere consume its output)" rule
+/// is kept in exactly that sense -- `resolve_spid` decided, this pass
+/// consumes the pushed diagnostic verbatim, and nothing here re-derives
+/// resolution.
+///
+/// **This is deliberately dual-surface, and Appendix E says so in as many
+/// words**: the same underlying fact already reaches a
+/// `Engine::compile_timeline` caller inside the Timeline IR document's own
+/// `diagnostics[]` array (`xenon_core::timeline::push_diagnostic`).
+/// Appendix E's v1.9 worked example for this exact record is captioned
+/// "timing-broken-target (warning) -- **emitted inside IR envelope AND
+/// report**" -- one fact, two surfaces, sanctioned by name. Within *this*
+/// report it still appears exactly once.
+///
+/// **The detail dict, and the spec self-contradiction it had to pick a
+/// reading for.** Appendix E's "Detail-field dictionaries" entry for
+/// broken-reference lists a closed field set (`rel_id`; `kind`;
+/// `expected_part` or `target` "exactly one, by mode"; `mode`; "timing
+/// context adds `spid`") that is not satisfiable honestly for this mode:
+/// a timing target is a shape id resolved inside the slide XML, so there
+/// is no `rel_id` to name and no part-shaped `expected_part`/`target` for
+/// the "exactly one" rule to pick (fabricating either would be worse than
+/// omitting it). The same appendix's own v1.9 worked example resolves
+/// this: its detail is exactly
+/// `{"context":"timing","spid":"99","mode":"anim_target_missing"}` --
+/// no `rel_id`, no `kind`, no part field, `spid` as a *string*, and a
+/// `context` key the dictionary's closed set never lists. This function
+/// follows that worked example verbatim, the identical "newer, more
+/// detailed v1.9 material wins" reading [`map_broken_reference`]'s own
+/// severity paragraph already established for this class (and severity
+/// here is `warning` for that same reason). No `hint`: the worked example
+/// carries none, and `fix_reference`'s own params dictionary wants the
+/// `rel_id` this record honestly does not have.
+///
+/// `object_id` is [`ObjectId::derive_part`] of the slide part: the target
+/// shape *does not exist*, so there is no real shape [`ObjectId`] to
+/// address and DX-INV-2 forbids fabricating the `derive_shape` value the
+/// missing shape would have had (nothing an `xenon inspect` consumer
+/// could ever address) -- the same part-level-identity posture
+/// [`map_broken_reference`] already takes for records that are not about
+/// a live shape. `geometry` is `None` for the same reason.
+///
+/// **Why the sibling `xenon_anim::diag::Diagnostic::BrokenMediaReference`
+/// is deliberately NOT mapped here** (the other timing-adjacent upstream
+/// broken-reference shape, pushed by `xenon_anim::media::
+/// collect_media_deps`, which `Engine::compile_timeline` runs but this
+/// verify pass does not). Its two sub-cases, decided separately:
+///
+/// * **Dangling media relationship** (the `Relationship` row exists, its
+///   `Target` part is absent -- `anim-media.pptx`'s own authored case):
+///   that exact fact is *already* in this report, from the package-wide
+///   [`map_broken_reference`] pass over `Package::diagnostics()` (kind
+///   `"media"`, mode `"dangling_id"`, the real `rel_id`, the real
+///   authored target -- `build_graph` flags every dangling internal edge
+///   package-wide, whatever part references it). Mapping the IR-side
+///   record too would put the identical fact in this one report twice
+///   under the same class -- precisely the double-count DX-A5's "one
+///   definition of broken" rule exists to prevent. The IR envelope
+///   keeping its own copy is the same sanctioned dual-surface split as
+///   the `BrokenTarget` paragraph above -- two *surfaces*, never two
+///   records in one surface.
+/// * **Missing relationship row** (an `a:videoFile`/`a:audioFile`
+///   `r:link`/`r:embed` id with no `Relationship` row at all): not
+///   covered by the rel-graph pass (there is no edge to classify) and
+///   *not mapped here either* -- Appendix E's closed `mode` enum has no
+///   honest value for it (`missing_part` asserts a row naming a part;
+///   `dangling_id` is already this report's name for the row-exists case,
+///   and giving one mode two meanings would break the field consumers
+///   branch on, per the appendix's own class quick-reference card). That
+///   sub-case therefore stays exclusively in the Timeline IR's own
+///   diagnostics -- a real, named scope gap of this report surface, not a
+///   silent one, until a schema-minor detail addition names a mode for
+///   it.
+fn map_anim_broken_target(part_name: &str, spid: u32, slide_number: u32) -> Diagnostic {
+    let message = format!("animation targets shape id {spid} which does not exist");
+    let detail = vec![
+        ("context".to_string(), JsonValue::str("timing")),
+        ("mode".to_string(), JsonValue::str("anim_target_missing")),
+        ("spid".to_string(), JsonValue::str(spid.to_string())),
+    ];
+    Diagnostic::new(
+        DiagnosticClass::BrokenReference,
+        Severity::Warning,
+        slide_number,
+        ObjectId::derive_part(part_name),
+        None,
+        message,
+    )
+    .with_detail(detail)
+}
+
+/// Map one upstream, already-computed
 /// [`xenon_model::diag::Diagnostic::DuplicateId`] into this crate's own
 /// SPEC-06 `DiagnosticClass::DuplicateId` taxonomy record (Appendix E's
 /// own detail dictionary -- `cnvpr_id`/`ordinal`/`suffix`, all required,
@@ -473,9 +595,11 @@ fn map_duplicate_id(part: &str, cnvpr_id: u32, ordinal: u32, slide_number: u32) 
 ///
 /// A behavior whose target `p:spTgt@spid` did not resolve (`target ==
 /// None` -- `xenon_anim` already pushed its own `BrokenTarget`
-/// diagnostic for that, which this pass does not duplicate) is skipped
-/// outright: DX-INV-2 requires every diagnostic be addressable by a
-/// real [`ObjectId`], and there is no real one to fabricate here.
+/// diagnostic for that, which this pass does not duplicate: the sibling
+/// [`map_anim_broken_target`] pass at the same call site reports that
+/// fact under its own class, `broken-reference`, exactly once) is
+/// skipped outright: DX-INV-2 requires every diagnostic be addressable
+/// by a real [`ObjectId`], and there is no real one to fabricate here.
 ///
 /// Only `p:animEffect` behaviors are in scope (`classification` is
 /// `None` for every other behavior kind -- `set`/`anim`/`animMotion`/
@@ -1583,25 +1707,50 @@ pub fn verify_package_cancellable(
                 diagnostics.push(map_duplicate_id(part, *cnvpr_id, *ordinal, slide_number));
             }
         }
-        // SPEC-08 AC-REQ-4/6's animEffect-filter sub-case of the
-        // `unsupported-feature` registry row: reuse `xenon_anim`'s own
-        // timing compiler (the same one `Engine::compile_timeline` calls
-        // via `compile_slide_timing`) over this slide's *already-lifted*
-        // `root_unknown`/`tree`, so this pass costs no second lift. Its
-        // own diagnostics list is intentionally not merged into this
-        // report -- `collect_unsupported_anim_effects` re-derives exactly
-        // the record shape this class needs from the returned tree
-        // instead (see that function's own doc comment).
-        if wants(checks, DiagnosticClass::UnsupportedFeature) {
+        // Two classes share this one `compile_timing` call (run at most
+        // once per slide, only when at least one of them is wanted):
+        //
+        // - SPEC-08 AC-REQ-4/6's animEffect-filter sub-case of the
+        //   `unsupported-feature` registry row: reuse `xenon_anim`'s own
+        //   timing compiler (the same one `Engine::compile_timeline` calls
+        //   via `compile_slide_timing`) over this slide's *already-lifted*
+        //   `root_unknown`/`tree`, so this pass costs no second lift.
+        //   `collect_unsupported_anim_effects` re-derives exactly the
+        //   record shape this class needs from the returned tree (see that
+        //   function's own doc comment).
+        // - DX-A5's "timing targets (spid resolution)" sub-case of
+        //   `broken-reference` (sem-31): every `BrokenTarget` the compile
+        //   pushed into its own diagnostics list -- the one place an
+        //   unresolvable `p:spTgt@spid` is recorded *with its spid*, which
+        //   the compiled tree's own `target: None` no longer carries --
+        //   mapped via `map_anim_broken_target` (see that function's own
+        //   doc comment, including why the sibling `BrokenMediaReference`
+        //   is deliberately not mapped alongside it). Mapped even when
+        //   `compile_timing` returns `None` for the tree, harmlessly: a
+        //   `BrokenTarget` can only be pushed during a successful walk, so
+        //   the list is empty in every `None` case.
+        let wants_anim_effects = wants(checks, DiagnosticClass::UnsupportedFeature);
+        let wants_timing_targets = wants(checks, DiagnosticClass::BrokenReference);
+        if wants_anim_effects || wants_timing_targets {
             let mut anim_diags = Vec::new();
-            if let Some(timing_root) = compile_timing(
+            let timing_root = compile_timing(
                 &lifted.root_unknown,
                 name,
                 &lifted.tree,
                 xml_limits,
                 &mut anim_diags,
-            ) {
-                collect_unsupported_anim_effects(&timing_root, slide_number, &mut diagnostics);
+            );
+            if wants_anim_effects {
+                if let Some(timing_root) = &timing_root {
+                    collect_unsupported_anim_effects(timing_root, slide_number, &mut diagnostics);
+                }
+            }
+            if wants_timing_targets {
+                for d in &anim_diags {
+                    if let AnimDiagnostic::BrokenTarget { spid } = d {
+                        diagnostics.push(map_anim_broken_target(name, *spid, slide_number));
+                    }
+                }
             }
         }
 
