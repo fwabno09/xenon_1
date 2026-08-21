@@ -67,6 +67,24 @@ fn corpus_pptx(name: &str) -> Vec<u8> {
 fn test_examples_file_or_skip(subdir: &str, name: &str) -> Option<Vec<u8>> {
     let path = repo_root().join("Test_Examples").join(subdir).join(name);
     if !path.exists() {
+        // `XENON_REQUIRE_TEST_EXAMPLES`, opt-in: a bare missing-corpus skip
+        // is silent by design (see this function's own doc comment above),
+        // which is exactly right for a fresh checkout/CI that never has
+        // `Test_Examples/` at all -- but on a machine that is SUPPOSED to
+        // have the corpus populated, that same silence can quietly turn a
+        // real, failing test green if the folder ever goes missing/moves
+        // (a bad `git worktree add`, a wrong `CARGO_MANIFEST_DIR`, ...).
+        // Setting this var converts that specific "should be here, isn't"
+        // case into a hard failure instead of a quiet pass -- unset it to
+        // go back to the ordinary hermetic-skip behavior.
+        if std::env::var_os("XENON_REQUIRE_TEST_EXAMPLES").is_some() {
+            panic!(
+                "Test_Examples/{subdir}/{name} not present, but XENON_REQUIRE_TEST_EXAMPLES is \
+                 set -- refusing to silently skip a real-fixture test (see \
+                 Test_Examples/README.md; unset this env var on a machine that legitimately \
+                 lacks the corpus)"
+            );
+        }
         println!(
             "SKIPPED: Test_Examples/{subdir}/{name} not present (ad hoc, untracked, \
              not-rights-cleared local corpus -- see Test_Examples/README.md; \
@@ -4229,19 +4247,39 @@ fn real_world_read_clr_map_ovr_parses_a_genuine_dark_variant_override() {
 /// layout's own `p:bg` is `<p:bgRef idx="1003"><a:schemeClr val="bg2"/>
 /// </p:bgRef>`, and `idx=1003` addresses this theme's own
 /// `a:bgFillStyleLst` position 3, which is a `blipFill` (a duotone
-/// picture pattern), not a plain `phClr` `solidFill` -- already out of
-/// scope for an unrelated, pre-existing reason
-/// (`resolve_bg_full`/`bg_style_slot_phclr_ops` only resolve a plain
-/// `phClr` solid style-list entry), so this slide's background resolves
-/// to the same default-white **before and after** this run's
-/// `clrMapOvr` change. A from-scratch scan of all 235 `Test_Examples`
-/// files' actually-rendered slide/layout pairs (632 checked) found
-/// **no** file where `clrMapOvr` currently changes any visible output at
-/// all (see `crate::theme`'s own top doc comment for the full finding
-/// and the three reasons every real hit falls into) -- this test
-/// documents that honestly with the one real file that comes closest
-/// (a real, non-identity, actually-used-layout override) rather than
-/// silently having no real-file coverage at all.
+/// picture pattern), not a plain `phClr` `solidFill`.
+///
+/// **Updated**: `scene.background` (the plain solid-color chain,
+/// [`xenon_core::theme::resolve_slide_background`]) still resolves to
+/// default white at every level, unaffected either way -- `resolve_bg_full`
+/// only ever reads a `phClr` solid style-list entry, never a `blipFill`
+/// one, so it still finds nothing at any of the three levels for this
+/// fixture's own bgRef. But `crate::image::resolve_slide_background_image`
+/// (added after this test was first written) now DOES resolve that same
+/// `blipFill` entry -- real decoded image bytes, painted topmost over the
+/// solid-color layer -- so the slide's own rendered top-left corner is no
+/// longer plain white. **`clrMapOvr` itself is still genuinely inert here
+/// though, for a different, now-precise reason**: `resolve_slide_
+/// background_image` takes one already-resolved `clr_map: &ClrMap`
+/// parameter shared across all three of its own slide/layout/master
+/// levels (`crates/xenon-core/src/render.rs`'s own single hoisted
+/// `clr_map` local, read once from the *master's* own `p:clrMap`), unlike
+/// `resolve_slide_background`'s own per-level `effective_clr_map(tree,
+/// clr_map)` calls -- so `bg_style_slot_blip_duotone`'s own `phClr`
+/// substitution for this bgRef's `val="bg2"` resolves against the
+/// **master's** raw mapping even though the *layout* is the level that
+/// actually won and carries the real override. Confirmed by direct code
+/// reading, not re-measured by an actual clrMapOvr-stripped re-render this
+/// session (a genuinely separate, narrower gap than this test was
+/// originally scoped to prove -- flagged, not fixed, here). A from-scratch
+/// scan of all 235 `Test_Examples` files' actually-rendered slide/layout
+/// pairs (632 checked) found **no** file where `clrMapOvr` changes any
+/// visible output through the *solid-color* chain specifically (see
+/// `crate::theme`'s own top doc comment for the full finding) -- this test
+/// documents that honestly with the one real file that comes closest (a
+/// real, non-identity, actually-used-layout override), now also pinning
+/// the real (non-white) pixel the newer background-image feature paints
+/// there, rather than silently having no real-file coverage at all.
 #[test]
 fn real_world_clr_map_ovr_present_but_inert_on_the_only_real_file_close_to_exercising_it() {
     let Some(bytes) = test_examples_pptx_or_skip("poi_themes.pptx") else {
@@ -4262,17 +4300,19 @@ fn real_world_clr_map_ovr_present_but_inert_on_the_only_real_file_close_to_exerc
             scene.background.a
         ),
         (255, 255, 255, 255),
-        "the layout's own bgRef targets a blipFill style-list slot, still \
-         unresolved for a reason unrelated to clrMapOvr -- default white \
-         both before and after this run's change, honestly proven rather \
-         than assumed"
+        "the layout's own bgRef targets a blipFill style-list slot -- the plain \
+         solid-color chain (scene.background) still finds nothing at any level \
+         for it and stays default white, unrelated to clrMapOvr either way"
     );
     let png_bytes = render_slide_png_with_theme(&bytes, slide9, SCALE_FX_ONE).expect("renders");
     let (_w, _h, pixels) = decode_png(&png_bytes);
     assert_eq!(
         &pixels[0..4],
-        &[255, 255, 255, 255],
-        "the actual CLI entry point's own top-left corner pixel, real file, real PNG bytes"
+        &[255, 241, 200, 255],
+        "the actual CLI entry point's own top-left corner pixel, real file, real PNG bytes -- \
+         no longer plain white now that resolve_slide_background_image resolves this same \
+         bgRef's own blipFill+duotone entry and paints it topmost (see this test's own doc \
+         comment for why clrMapOvr itself still plays no part in this exact value)"
     );
 }
 

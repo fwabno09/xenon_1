@@ -2800,10 +2800,19 @@ pub fn emit_edited_part(
     edit_kind: EditKind,
 ) -> Option<Vec<u8>> {
     let sp_tree_bytes = emit_sp_tree(tree, &lifted.tree, shape_id, edit_kind)?;
-    let csld_items = vec![RawTypedChild {
+    let mut csld_items = vec![RawTypedChild {
         ordinal: Some(lifted.tree.at.ordinal),
         bytes: sp_tree_bytes,
     }];
+    // `p:bg` (`CT_Background`) is a `p:cSld`-level SIBLING of `p:spTree`,
+    // promoted out of `lifted.csld_unknown` into its own dedicated
+    // `LiftedPart::bg` field (see that field's own doc comment) so
+    // `emit_part_with_bg` could find and replace it on its own -- every
+    // OTHER emit entry point, this one included, never touches `p:bg` and
+    // must carry it through byte-for-byte untouched, or it silently drops
+    // the slide's own real background on every edit except that one path.
+    csld_items.extend(lifted.bg.map(|at| raw_typed(tree, at)));
+    csld_items.sort_by_key(|c| c.ordinal.unwrap_or(u32::MAX));
     let csld_bytes = wrap_element(
         tree,
         lifted.csld.node,
@@ -3036,10 +3045,19 @@ pub fn emit_part_with_appended_shape(
     new_shape_bytes: Vec<u8>,
 ) -> Vec<u8> {
     let sp_tree_bytes = emit_sp_tree_with_appended_shape(tree, &lifted.tree, new_shape_bytes);
-    let csld_items = vec![RawTypedChild {
+    let mut csld_items = vec![RawTypedChild {
         ordinal: Some(lifted.tree.at.ordinal),
         bytes: sp_tree_bytes,
     }];
+    // `p:bg` (`CT_Background`) is a `p:cSld`-level SIBLING of `p:spTree`,
+    // promoted out of `lifted.csld_unknown` into its own dedicated
+    // `LiftedPart::bg` field (see that field's own doc comment) so
+    // `emit_part_with_bg` could find and replace it on its own -- every
+    // OTHER emit entry point, this one included, never touches `p:bg` and
+    // must carry it through byte-for-byte untouched, or it silently drops
+    // the slide's own real background on every edit except that one path.
+    csld_items.extend(lifted.bg.map(|at| raw_typed(tree, at)));
+    csld_items.sort_by_key(|c| c.ordinal.unwrap_or(u32::MAX));
     let csld_bytes = wrap_element(
         tree,
         lifted.csld.node,
@@ -3320,10 +3338,19 @@ pub fn emit_part_with_paragraph_op(
     op: ParagraphOp<'_>,
 ) -> Option<Vec<u8>> {
     let sp_tree_bytes = paragraph_op_sp_tree(tree, &lifted.tree, shape_id, op)?;
-    let csld_items = vec![RawTypedChild {
+    let mut csld_items = vec![RawTypedChild {
         ordinal: Some(lifted.tree.at.ordinal),
         bytes: sp_tree_bytes,
     }];
+    // `p:bg` (`CT_Background`) is a `p:cSld`-level SIBLING of `p:spTree`,
+    // promoted out of `lifted.csld_unknown` into its own dedicated
+    // `LiftedPart::bg` field (see that field's own doc comment) so
+    // `emit_part_with_bg` could find and replace it on its own -- every
+    // OTHER emit entry point, this one included, never touches `p:bg` and
+    // must carry it through byte-for-byte untouched, or it silently drops
+    // the slide's own real background on every edit except that one path.
+    csld_items.extend(lifted.bg.map(|at| raw_typed(tree, at)));
+    csld_items.sort_by_key(|c| c.ordinal.unwrap_or(u32::MAX));
     let csld_bytes = wrap_element(
         tree,
         lifted.csld.node,
@@ -3572,10 +3599,19 @@ pub fn emit_part_with_reordered_shape(
     shape_id: ObjectId,
 ) -> Option<Vec<u8>> {
     let sp_tree_bytes = emit_sp_tree_reordered(tree, &lifted.tree, shape_id)?;
-    let csld_items = vec![RawTypedChild {
+    let mut csld_items = vec![RawTypedChild {
         ordinal: Some(lifted.tree.at.ordinal),
         bytes: sp_tree_bytes,
     }];
+    // `p:bg` (`CT_Background`) is a `p:cSld`-level SIBLING of `p:spTree`,
+    // promoted out of `lifted.csld_unknown` into its own dedicated
+    // `LiftedPart::bg` field (see that field's own doc comment) so
+    // `emit_part_with_bg` could find and replace it on its own -- every
+    // OTHER emit entry point, this one included, never touches `p:bg` and
+    // must carry it through byte-for-byte untouched, or it silently drops
+    // the slide's own real background on every edit except that one path.
+    csld_items.extend(lifted.bg.map(|at| raw_typed(tree, at)));
+    csld_items.sort_by_key(|c| c.ordinal.unwrap_or(u32::MAX));
     let csld_bytes = wrap_element(
         tree,
         lifted.csld.node,
@@ -3767,10 +3803,19 @@ pub fn emit_part_with_deleted_shape(
     shape_id: ObjectId,
 ) -> Option<Vec<u8>> {
     let sp_tree_bytes = emit_sp_tree_with_deleted_shape(tree, &lifted.tree, shape_id)?;
-    let csld_items = vec![RawTypedChild {
+    let mut csld_items = vec![RawTypedChild {
         ordinal: Some(lifted.tree.at.ordinal),
         bytes: sp_tree_bytes,
     }];
+    // `p:bg` (`CT_Background`) is a `p:cSld`-level SIBLING of `p:spTree`,
+    // promoted out of `lifted.csld_unknown` into its own dedicated
+    // `LiftedPart::bg` field (see that field's own doc comment) so
+    // `emit_part_with_bg` could find and replace it on its own -- every
+    // OTHER emit entry point, this one included, never touches `p:bg` and
+    // must carry it through byte-for-byte untouched, or it silently drops
+    // the slide's own real background on every edit except that one path.
+    csld_items.extend(lifted.bg.map(|at| raw_typed(tree, at)));
+    csld_items.sort_by_key(|c| c.ordinal.unwrap_or(u32::MAX));
     let csld_bytes = wrap_element(
         tree,
         lifted.csld.node,
@@ -4048,10 +4093,19 @@ pub fn emit_part_with_duplicated_shape(
 ) -> Option<Vec<u8>> {
     let sp_tree_bytes =
         emit_sp_tree_with_duplicated_shape(tree, &lifted.tree, shape_id, new_shape_bytes)?;
-    let csld_items = vec![RawTypedChild {
+    let mut csld_items = vec![RawTypedChild {
         ordinal: Some(lifted.tree.at.ordinal),
         bytes: sp_tree_bytes,
     }];
+    // `p:bg` (`CT_Background`) is a `p:cSld`-level SIBLING of `p:spTree`,
+    // promoted out of `lifted.csld_unknown` into its own dedicated
+    // `LiftedPart::bg` field (see that field's own doc comment) so
+    // `emit_part_with_bg` could find and replace it on its own -- every
+    // OTHER emit entry point, this one included, never touches `p:bg` and
+    // must carry it through byte-for-byte untouched, or it silently drops
+    // the slide's own real background on every edit except that one path.
+    csld_items.extend(lifted.bg.map(|at| raw_typed(tree, at)));
+    csld_items.sort_by_key(|c| c.ordinal.unwrap_or(u32::MAX));
     let csld_bytes = wrap_element(
         tree,
         lifted.csld.node,
@@ -4613,10 +4667,19 @@ pub fn emit_part_with_run_op(
     op: &RunOp,
 ) -> Option<Vec<u8>> {
     let sp_tree_bytes = emit_sp_tree_run_op(tree, &lifted.tree, shape_id, op)?;
-    let csld_items = vec![RawTypedChild {
+    let mut csld_items = vec![RawTypedChild {
         ordinal: Some(lifted.tree.at.ordinal),
         bytes: sp_tree_bytes,
     }];
+    // `p:bg` (`CT_Background`) is a `p:cSld`-level SIBLING of `p:spTree`,
+    // promoted out of `lifted.csld_unknown` into its own dedicated
+    // `LiftedPart::bg` field (see that field's own doc comment) so
+    // `emit_part_with_bg` could find and replace it on its own -- every
+    // OTHER emit entry point, this one included, never touches `p:bg` and
+    // must carry it through byte-for-byte untouched, or it silently drops
+    // the slide's own real background on every edit except that one path.
+    csld_items.extend(lifted.bg.map(|at| raw_typed(tree, at)));
+    csld_items.sort_by_key(|c| c.ordinal.unwrap_or(u32::MAX));
     let csld_bytes = wrap_element(
         tree,
         lifted.csld.node,
@@ -4701,10 +4764,19 @@ pub(crate) fn synthesize_new_run_xml(text: &str) -> Vec<u8> {
 /// insertion, not a refactor of already-shipped, already-tested code paths
 /// nobody asked to touch.
 fn wrap_part_root(tree: &RawTree, lifted: &LiftedPart, sp_tree_bytes: Vec<u8>) -> Vec<u8> {
-    let csld_items = vec![RawTypedChild {
+    let mut csld_items = vec![RawTypedChild {
         ordinal: Some(lifted.tree.at.ordinal),
         bytes: sp_tree_bytes,
     }];
+    // `p:bg` (`CT_Background`) is a `p:cSld`-level SIBLING of `p:spTree`,
+    // promoted out of `lifted.csld_unknown` into its own dedicated
+    // `LiftedPart::bg` field (see that field's own doc comment) so
+    // `emit_part_with_bg` could find and replace it on its own -- every
+    // OTHER emit entry point, this one included, never touches `p:bg` and
+    // must carry it through byte-for-byte untouched, or it silently drops
+    // the slide's own real background on every edit except that one path.
+    csld_items.extend(lifted.bg.map(|at| raw_typed(tree, at)));
+    csld_items.sort_by_key(|c| c.ordinal.unwrap_or(u32::MAX));
     let csld_bytes = wrap_element(
         tree,
         lifted.csld.node,

@@ -4,6 +4,170 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-forty-first run** (branch `fixtest/real-fixture-failures`,
+  isolated worktree off `57a6fb3`): root-caused and fixed 4 of the 7
+  pre-existing `Test_Examples`-gated failures every recent run's own entry
+  above has been disclosing (`real_file_edit_moves_and_resizes_a_shape_...`/
+  `real_file_edit_sets_font_size_...` in `edit_e2e.rs`;
+  `real_world_poi_pptx2svg_slide1_background_blip_fill_resolves_the_real_
+  media_part_bytes` in `render_bg_image_e2e.rs`;
+  `real_world_clr_map_ovr_present_but_inert_...` in `render_e2e.rs`). Task
+  also asked to (a) decide whether the "silently skip when the corpus is
+  missing" pattern should stay, and (b) determine whether these 7 are
+  recent `fidelity10` regressions or older -- both answered below.
+
+  **(b) first, since it reframed the whole ticket**: these are NOT
+  regressions from this round's `a:br`/empty-gsLst/SmartArt-blipFill/WMF/
+  table-style work. `git log` + this file's own history trace them back
+  through the Hundred-thirty-fourth run (`fix/render-e2e-regressions-r1`,
+  well before `fidelity9`/`fidelity10` even started) and the Hundred-
+  thirty-eighth run's own commit message (`cargo test -p xenon-core --test
+  render_e2e: 81/85, the 4 failures all pre-existing/disclosed, unrelated`)
+  -- long-standing, previously-triaged, deliberately-deferred gaps, not
+  new breakage. **Why they were invisible**: `Test_Examples/` is untracked,
+  so a plain `git worktree add` never carries it -- `test_examples_pptx_or_
+  skip` then takes its `None` path and every one of these tests silently
+  returns early, "passing" vacuously. A junction
+  (`New-Item -ItemType Junction`) into the real corpus made them visible
+  again for this run (removed afterward via `[System.IO.Directory]::
+  Delete(path, $false)`, never a recursive delete, to protect the target).
+
+  **Root cause 1 (2 of the 7), a real, previously-undiagnosed production
+  bug**: `crates/xenon-model/src/emit.rs`'s general-purpose part-reassembly
+  path silently drops the slide's own `<p:bg>` element on EVERY edit
+  operation except the one dedicated background-edit primitive. `p:bg`
+  (`CT_Background`) is a `p:cSld`-level SIBLING of `p:spTree`; a prior round
+  promoted it out of the generic `LiftedPart::csld_unknown` catch-all bag
+  into its own dedicated `LiftedPart::bg: Option<ChildRef>` field
+  specifically so `emit_part_with_bg` could find and replace it on its
+  own -- but the other 7 emit entry points that build `p:cSld`'s own
+  children (`emit_edited_part`, `emit_part_with_appended_shape`,
+  `emit_part_with_paragraph_op`, `emit_part_with_reordered_shape`,
+  `emit_part_with_deleted_shape`, `emit_part_with_duplicated_shape`,
+  `emit_part_with_run_op`, plus the shared `wrap_part_root` tail four more
+  delegate through) were never updated to carry `lifted.bg` through
+  untouched, since it had just been removed from the one bag they DID
+  still copy verbatim. Confirmed directly, not inferred: a throwaway
+  `crates/xenon-core/examples/zz_debug_move.rs` (deleted before this
+  commit, this crate's own established scratch-example convention) showed
+  `poi_pptx2svg.pptx` slide1's own real `<p:bg>` (a tiled `a:blipFill`
+  background image) present before `set_shape_transform_and_reserialize`
+  and **absent** after -- the slide's whole base layer silently reverting
+  to plain white. That is also why `edit_e2e.rs`'s own failure numbers
+  looked identical/nonsensical across every prior run's entry
+  (`before=7089 after=7089`; `before=407190 after=410400` for a SHRINK
+  that should reduce ink): the arrow's old 139x51px box is exactly 7089px,
+  so once the background flips from the tiled image's own light-blue
+  (219,238,255) to white, the *entire* box counts as "ink" against the
+  before-render's own light-blue reference regardless of whether the arrow
+  itself actually moved -- pure coincidence that this exactly matched the
+  real arrow's own before-count, and the real reason the font-size shrink
+  case's ink went *up* instead of down (extra false ink from the vanished
+  background outweighing the real reduction from smaller glyphs). Fix: all
+  8 call sites now `csld_items.extend(lifted.bg.map(|at| raw_typed(tree,
+  at)))` then re-sort by ordinal before the `merged_content` call, mirroring
+  `emit_part_with_bg`'s own existing `Some`-case pattern exactly (one
+  shared idiom, `raw_typed`, already used ~80 other places in this same
+  file for "untouched sibling, carried through verbatim"). Verified: full
+  `cargo test -p xenon-model` (all lib + integration test binaries,
+  including the emit-identity/round-trip suites for every one of these 8
+  functions) -- **0 failed**, no regressions. `cargo test -p xenon-core
+  --test edit_e2e`: **14 passed, 0 failed** (was 12/2).
+
+  **Root cause 2 (1 of the 7), a test bug, not a rendering bug**:
+  `render_bg_image_e2e.rs`'s own `decode_png` helper hardcoded
+  `assert_eq!(color_type, png::ColorType::Rgba)`, but
+  `poi_pptx2svg.pptx`'s real `ppt/media/image1.png` (its own light-blue
+  paper-texture background tile) is a genuine plain-RGB PNG (IHDR color
+  type 2, confirmed by direct byte inspection, no alpha channel authored
+  at all) -- every OTHER call site in that file decodes this crate's own
+  always-RGBA renderer output, so this one assumption broke only on the
+  one call site decoding a real third-party asset instead. Fixed by
+  normalizing RGB -> RGBA (opaque alpha) inside the helper instead of
+  assuming every input already has one; the production
+  `resolve_slide_background_image` byte-exact-media-part assertion this
+  test's own name is about was passing the whole time. `cargo test -p
+  xenon-core --test render_bg_image_e2e`: **11 passed, 0 failed** (was
+  10/1).
+
+  **Root cause 3 (1 of the 7), test staleness, not a rendering bug** (the
+  same class the Hundred-thirty-fourth run's own entry already names
+  several instances of): `real_world_clr_map_ovr_present_but_inert_...`
+  pinned `poi_themes.pptx` slide9's own rendered top-left corner as plain
+  white, true when written (this fixture's own winning `p:bgRef idx=1003`
+  addresses a theme `bgFillStyleLst` **blipFill** entry, and at the time
+  only the plain-`solidFill` half of the style-matrix background chain
+  resolved anything at all). `resolve_slide_background_image` (added in a
+  later, unrelated round) now resolves that same blipFill+duotone entry
+  for real -- confirmed live (`left: [255, 241, 200, 255] right: [255,
+  255, 255, 255]`), not assumed. Updated the pinned pixel value and doc
+  comment; also traced (by direct code reading, not a re-render this
+  session) exactly WHY `clrMapOvr` itself still plays no part in that
+  value even though the picture now paints: `resolve_slide_background_
+  image` takes one `clr_map: &ClrMap` shared across all three of its own
+  slide/layout/master levels (render.rs's single master-only hoisted
+  local), unlike `resolve_slide_background`'s own per-level `effective_
+  clr_map(tree, clr_map)` calls -- so this bgRef's own `val="bg2"` `phClr`
+  substitution resolves against the MASTER's raw mapping even though the
+  LAYOUT is the level that actually won and carries the real override. A
+  genuinely separate, narrower gap than this test was ever scoped to
+  prove -- disclosed in the test's own doc comment, not fixed this run.
+
+  **The 3 NOT fixed this run, disclosed rather than rushed**: the three
+  "hand-reconstruct production's real bytes" tests
+  (`real_world_lo_sd_tdf114848_..._bold_wordart_...`,
+  `real_world_poi_alterman_security_..._italic_...`,
+  `real_world_poi_pptx2svg_..._underline_and_strike_...`) still fail their
+  own byte-exact cross-check against `render_slide_png_with_theme`
+  (diff_px 91354/84976/75196 of 691200 total, measured live this run).
+  The Hundred-thirty-fourth run's own entry already root-caused most of
+  this gap (the mirror never threads `paragraph_bullets`/`paragraph_
+  spacing` through its own hand-rolled `build_glyph_runs` reconstruction)
+  and explicitly left it unchased given its own real scope; this run found
+  the gap has since grown, not shrunk -- `373bd3b` (`text/render: model
+  a:br as a real forced line break`, this same `fidelity10` round) added
+  `a:br`-delimited segment-splitting to production's real `build_glyph_
+  runs` that these three tests' own hand-rolled mirror does not implement
+  at all. Closing this properly means re-deriving three more real,
+  intricate, already-hard-won pieces of `build_glyph_runs`'s own logic by
+  hand (segment splitting, bullet painting, per-paragraph spacing
+  accumulation) inside an already 300+-line test-file mirror -- attempted
+  and read in full this run, not chased further given the real risk of
+  silently miscompensating one drift with another under time pressure
+  rather than genuinely closing it. A cleaner fix for a future run: expose
+  `build_glyph_runs` (or an equivalent seam) for these three tests to call
+  directly instead of re-deriving it by hand a third time -- the "no
+  public seam exists for it" posture these tests' own doc comments already
+  name as deliberate is exactly what keeps re-drifting.
+
+  **(a) the skip-policy question**: kept the silent-skip-on-missing-corpus
+  default (a fresh checkout/CI never has `Test_Examples/` at all, so a
+  loud failure there would be a false alarm, not a real signal) but added
+  an opt-in escape hatch, `XENON_REQUIRE_TEST_EXAMPLES` -- set on a machine
+  that IS supposed to have the corpus populated (this one) and every
+  `test_examples_*_or_skip` copy (12 files, one helper each, this crate's
+  established "copied, not imported -- integration test files are separate
+  crates" posture) now hard-panics instead of silently skipping when the
+  file is missing. Directly closes the exact failure mode that hid these 7
+  tests from every worktree-based run to date. Mechanical, identical
+  8-line addition per call site (`render_e2e.rs`'s own shared
+  `test_examples_file_or_skip` covers 2 of the 13 total skip points in one
+  place); every touched file still compiles and its own suite still passes
+  (`edit_e2e`/`render_e2e`/`render_bg_image_e2e` all reverified above;
+  the `xenon-model` integration tests among the 12 --
+  `shape_effect_shadow_bag_preservation.rs`/`lift_presentation.rs`/
+  `graphicframe_table_bag_preservation.rs` -- covered by the same full
+  `cargo test -p xenon-model` run above, 0 failed).
+
+  **Verified overall**: `cargo test -p xenon-core --test render_e2e
+  --no-fail-fast`: **86 passed, 3 failed** (was 82/4 -- the 3 remaining
+  are exactly, only, the disclosed-not-fixed bold/italic/underline trio
+  above; no new failures). Combined with the `edit_e2e`/
+  `render_bg_image_e2e`/`xenon-model` runs above, this run's own real net
+  effect on `Test_Examples`-gated failures: **7 -> 3**, zero regressions
+  anywhere this run touched or could have touched (`xenon-model`'s full
+  suite, not just the 8 patched functions' own tests, reverified clean).
+
 - **Hundred-thirty-sixth run** (branch `fidelity10/empty-gradfill`,
   isolated worktree off `b7a5b93`): a shape's own direct `a:gradFill`
   whose `a:gsLst` is absent or has fewer than two stops is a **partial**

@@ -225,6 +225,17 @@ fn repo_root() -> PathBuf {
 fn test_examples_pptx_or_skip(name: &str) -> Option<Vec<u8>> {
     let path = repo_root().join("Test_Examples").join("pptx").join(name);
     if !path.exists() {
+        // `XENON_REQUIRE_TEST_EXAMPLES`, opt-in: turns a missing-corpus skip
+        // into a hard failure instead of a silent pass -- see `render_e2e.rs`'s
+        // own `test_examples_file_or_skip` for the full rationale.
+        if std::env::var_os("XENON_REQUIRE_TEST_EXAMPLES").is_some() {
+            panic!(
+                "Test_Examples/pptx/{name} not present, but XENON_REQUIRE_TEST_EXAMPLES is set \
+                 -- refusing to silently skip a real-fixture test (see \
+                 Test_Examples/README.md; unset this env var on a machine that legitimately \
+                 lacks the corpus)"
+            );
+        }
         println!(
             "SKIPPED: Test_Examples/pptx/{name} not present (ad hoc, untracked, \
              not-rights-cleared local corpus -- see Test_Examples/README.md; \

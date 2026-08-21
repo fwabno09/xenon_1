@@ -62,6 +62,19 @@ fn test_examples_pptx_or_skip(name: &str) -> Option<Vec<u8>> {
         .join("pptx")
         .join(name);
     if !path.exists() {
+        // `XENON_REQUIRE_TEST_EXAMPLES`, opt-in: turns a missing-corpus skip
+        // into a hard failure instead of a silent pass -- see `render_e2e.rs`'s
+        // own `test_examples_file_or_skip` for the full rationale (this
+        // helper's own copy, per this file's usual "copied, not imported"
+        // posture).
+        if std::env::var_os("XENON_REQUIRE_TEST_EXAMPLES").is_some() {
+            panic!(
+                "Test_Examples/pptx/{name} not present, but XENON_REQUIRE_TEST_EXAMPLES is set \
+                 -- refusing to silently skip a real-fixture test (see \
+                 Test_Examples/README.md; unset this env var on a machine that legitimately \
+                 lacks the corpus)"
+            );
+        }
         println!(
             "SKIPPED: Test_Examples/pptx/{name} not present (ad hoc, untracked, \
              not-rights-cleared local corpus -- see Test_Examples/README.md; this \
@@ -75,14 +88,27 @@ fn test_examples_pptx_or_skip(name: &str) -> Option<Vec<u8>> {
 fn decode_png(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
     let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     let mut reader = decoder.read_info().expect("valid PNG");
-    assert_eq!(reader.info().color_type, png::ColorType::Rgba);
     assert_eq!(reader.info().bit_depth, png::BitDepth::Eight);
+    let color_type = reader.info().color_type;
     let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
     let info = reader.next_frame(&mut buf).expect("decode frame");
     let width = info.width;
     let height = info.height;
     buf.truncate(info.buffer_size());
-    (width, height, buf)
+    // Every render this file produces itself is always RGBA (the renderer's
+    // own fixed output format), but `real_world_poi_pptx2svg_slide1_
+    // background_blip_fill_resolves_the_real_media_part_bytes` also decodes
+    // a real third-party media part's own raw bytes as a sanity check --
+    // `Test_Examples/pptx/poi_pptx2svg.pptx`'s own `ppt/media/image1.png` is
+    // a legitimate plain-RGB PNG (no alpha channel authored at all), so this
+    // helper normalizes to RGBA (opaque alpha) rather than assuming every
+    // caller's input already has one.
+    let rgba = match color_type {
+        png::ColorType::Rgba => buf,
+        png::ColorType::Rgb => buf.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
+        other => panic!("decode_png: unexpected PNG color type {other:?}"),
+    };
+    (width, height, rgba)
 }
 
 /// The resolver-level check: `resolve_slide_background_image`, called
