@@ -671,7 +671,10 @@ mod tests {
     /// `model_view_document_reports_exact_json_for_minimal_fixture` test
     /// pins for the same fixture — proving `xenon_wasm::model_view` reaches
     /// the real `Engine::model_view_document`, not a parallel copy of its
-    /// logic.
+    /// logic. **Updated in lockstep with that test** when `"document"`
+    /// became a paginated list kind and grew the trailing
+    /// `total`/`offset`/`limit` envelope — see
+    /// `xenon_core::model_view::document_response_json`'s own doc comment.
     #[test]
     fn wasm_model_view_document_reports_exact_json_for_minimal_fixture() {
         let bytes = fs::read(corpus_path("minimal.pptx")).expect("read fixture");
@@ -683,7 +686,7 @@ mod tests {
         let json = model_view(&mut engine, r#"{"kind":"document"}"#).expect("document query must succeed");
         assert_eq!(
             json,
-            r#"{"modelview_version":"0.1","kind":"document","slide_count":1,"part_count":11,"slide_size_emu":{"cx":12192000,"cy":6858000},"total_part_bytes":7724,"parts":[{"name":"/[Content_Types].xml","content_type":"application/xml","bytes":998},{"name":"/_rels/.rels","content_type":"application/vnd.openxmlformats-package.relationships+xml","bytes":306},{"name":"/ppt/_rels/presentation.xml.rels","content_type":"application/vnd.openxmlformats-package.relationships+xml","bytes":448},{"name":"/ppt/presentation.xml","content_type":"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml","bytes":542},{"name":"/ppt/slideLayouts/_rels/slideLayout1.xml.rels","content_type":"application/vnd.openxmlformats-package.relationships+xml","bytes":315},{"name":"/ppt/slideLayouts/slideLayout1.xml","content_type":"application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml","bytes":558},{"name":"/ppt/slideMasters/_rels/slideMaster1.xml.rels","content_type":"application/vnd.openxmlformats-package.relationships+xml","bytes":453},{"name":"/ppt/slideMasters/slideMaster1.xml","content_type":"application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml","bytes":959},{"name":"/ppt/slides/_rels/slide1.xml.rels","content_type":"application/vnd.openxmlformats-package.relationships+xml","bytes":315},{"name":"/ppt/slides/slide1.xml","content_type":"application/vnd.openxmlformats-officedocument.presentationml.slide+xml","bytes":533},{"name":"/ppt/theme/theme1.xml","content_type":"application/vnd.openxmlformats-officedocument.theme+xml","bytes":2297}]}"#
+            r#"{"modelview_version":"0.1","kind":"document","slide_count":1,"part_count":11,"slide_size_emu":{"cx":12192000,"cy":6858000},"total_part_bytes":7724,"parts":[{"name":"/[Content_Types].xml","content_type":"application/xml","bytes":998},{"name":"/_rels/.rels","content_type":"application/vnd.openxmlformats-package.relationships+xml","bytes":306},{"name":"/ppt/_rels/presentation.xml.rels","content_type":"application/vnd.openxmlformats-package.relationships+xml","bytes":448},{"name":"/ppt/presentation.xml","content_type":"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml","bytes":542},{"name":"/ppt/slideLayouts/_rels/slideLayout1.xml.rels","content_type":"application/vnd.openxmlformats-package.relationships+xml","bytes":315},{"name":"/ppt/slideLayouts/slideLayout1.xml","content_type":"application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml","bytes":558},{"name":"/ppt/slideMasters/_rels/slideMaster1.xml.rels","content_type":"application/vnd.openxmlformats-package.relationships+xml","bytes":453},{"name":"/ppt/slideMasters/slideMaster1.xml","content_type":"application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml","bytes":959},{"name":"/ppt/slides/_rels/slide1.xml.rels","content_type":"application/vnd.openxmlformats-package.relationships+xml","bytes":315},{"name":"/ppt/slides/slide1.xml","content_type":"application/vnd.openxmlformats-officedocument.presentationml.slide+xml","bytes":533},{"name":"/ppt/theme/theme1.xml","content_type":"application/vnd.openxmlformats-officedocument.theme+xml","bytes":2297}],"total":11,"offset":0,"limit":11}"#
         );
     }
 

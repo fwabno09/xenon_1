@@ -166,17 +166,65 @@
 //! `--query JSON` is the documented escape hatch for those four kinds'
 //! required fields, and inventing an undocumented per-kind flag shape is
 //! exactly the scope creep this module's own top-of-file doc comment
-//! argues against everywhere else. **`--paginate` remains unimplemented,
-//! stated rather than silently dropped**: SPEC-11's own text ("streams
-//! NDJSON pages ... for large decks") names a framing, CLI-REQ-8's own
-//! NDJSON shape, but not the page-boundary semantics (what "large" means,
-//! how a page maps onto any one `model_view` kind's response shape --
-//! `document`/`diagnostics` are list-shaped, `meta`/`slide`/`shape`/
-//! `text` are not) -- guessing that shape risks a paginated contract this
-//! codebase would then have to break to fix, so `--paginate` is left as
-//! an ordinary unrecognized flag (exit 3) rather than a fabricated
-//! feature. A future run that wants it should specify the page shape
-//! per kind first.
+//! argues against everywhere else.
+//!
+//! **`--paginate` landed a later run** (SPEC-11's own text: "streams
+//! NDJSON pages (CLI-REQ-8 framing) for large decks"), closing the one gap
+//! the previous paragraph left open. It is the CLI's first NDJSON
+//! streaming output anywhere in this crate ([`run_inspect_paginate`]),
+//! following App L C.12's framing rule (also restated in this spec's own
+//! "Self-contained machine-output contract" section): `start` first,
+//! `done` last, exactly once each, `"event"` on every line, `done.exit`
+//! equal to the real process exit code, no non-JSON bytes on stdout
+//! between them. C.12's own worked example is `render`'s
+//! `start`/`slide`/`slide_error`/`done` shape; this command's own frames
+//! (`start`/`page`/`page_error`/`done`, [`run_inspect_paginate`]'s own doc
+//! comment) are the same *framing* generalized to a different, page-based
+//! per-line event, not a copy of `render`'s own per-slide fields (a
+//! page is not a slide -- it has its own natural fields, `index` and the
+//! verbatim `model_view` response, not `bytes`/`frame_sha256`).
+//!
+//! Two judgment calls SPEC-11 leaves genuinely open, made and recorded
+//! here rather than guessed silently:
+//!
+//! - **Which kinds `--paginate` accepts.** App L C.14's poll-point map
+//!   classifies every `model_view` kind as either "per page item batch
+//!   (list kinds)" or "single check (scalar kinds)" -- `"document"`
+//!   (`parts`) and `"diagnostics"` (`items`) are the two list kinds (App
+//!   L C.6.2's own `{items|parts,total,offset,limit}` rule), everything
+//!   else (`meta`/`slide`/`shape`/`text`, plus `fonts` and any unknown
+//!   string) answers with one fixed object and no `total` a page loop
+//!   could key off. `--paginate` on anything but the two list kinds is
+//!   therefore rejected as a **usage error, exit 3** -- not forwarded to
+//!   the engine at all (which would answer `meta`/`slide`/etc. just fine,
+//!   `offset`/`limit` silently ignored per API-REQ-28, and the page loop
+//!   would then have no way to know it should stop after one page) --
+//!   checked by [`xenon_core::inspect::PAGINATED_MODEL_VIEW_KINDS`]
+//!   before any file is even opened, the same "usage errors are checked
+//!   before any I/O" posture `--kind`/`--query` mutual exclusion already
+//!   has in `parse_inspect_args`.
+//! - **Page size.** SPEC-11 names no default (contrast `thumbnail_png`'s
+//!   `max_edge`, SPEC-05 RN-REQ-8's pinned `256`). [`INSPECT_PAGE_SIZE`]
+//!   picks `10`, reasoned from App L C.14's own "per page item batch" is
+//!   the poll-point granularity for these two kinds -- a page is that
+//!   batch (even though no cancellation token is threaded through
+//!   `model_view` yet, `crate::cancel`'s own module doc comment's honest
+//!   scope note), so a smaller page keeps each individual
+//!   `model_view` call and each NDJSON line small and bounded, letting a
+//!   streaming consumer start acting on page 1 without waiting for a
+//!   giant single-page blob first -- the exact motivation SPEC-11's own
+//!   "for large decks" phrase names. `10` is deliberately conservative
+//!   rather than tuned to any one fixture's item count.
+//!
+//! `--paginate`'s NDJSON output is unconditional on `--json` (present or
+//! absent, identical bytes) -- the identical "no separate human form
+//! exists to switch away from" posture this file already established for
+//! `--kind`/`--query` alone (this same paragraph's own prior entry, just
+//! above): a page stream has no tabular human rendering to fall back to
+//! either, and the "Self-contained machine-output contract" section's own
+//! partition ("single-document commands" vs. "streaming commands: ...,
+//! paginated inspect") names `--paginate` itself, not `--paginate --json`,
+//! as what selects streaming mode.
 //!
 //! `inspect`'s own `--json` shape embeds real, package-authored part names
 //! verbatim (unlike `open`'s own `{slides,parts,variant}` shape, where
@@ -542,7 +590,9 @@ use xenon_core::bundle::{
 };
 use xenon_core::engine::{Blob, Engine};
 use xenon_core::error::{XnCode, XnError};
-use xenon_core::inspect::inspect_view;
+use xenon_core::inspect::{
+    inspect_view, model_view_query_kind, model_view_response_total, PAGINATED_MODEL_VIEW_KINDS,
+};
 use xenon_core::obs::{self, Level, TraceId};
 use xenon_core::open::open_summary;
 use xenon_core::pdf::render_all_slides_pdf;
@@ -560,6 +610,8 @@ usage:
     xenon inspect FILE [--json]
     xenon inspect FILE --kind K [--json]
     xenon inspect FILE --query JSON [--json]
+    xenon inspect FILE --kind K --paginate
+    xenon inspect FILE --query JSON --paginate
     xenon verify FILE [--json] [--fail-on error|warning|info|never]
     xenon debug-bundle FILE [--op render|verify] [--slide N] [--scale S] [--format F] [--include-input] -o OUT.zip
     xenon repro BUNDLE.zip [--input FILE] [--force]
@@ -669,6 +721,18 @@ usage:
                    \"slide\"/\"shape\"/\"text\"'s required index/object_id
                    or \"diagnostics\"' filters, none of which this CLI adds
                    dedicated flags for; mutually exclusive with --kind
+    --paginate     (inspect only) requires --kind or --query naming a
+                   LIST-shaped model_view kind (\"document\" or
+                   \"diagnostics\" -- App L C.14: \"model_view: per page
+                   item batch (list kinds), single check (scalar kinds)\");
+                   a scalar kind (meta/slide/shape/text), or --paginate with
+                   neither --kind nor --query, is a usage error (exit 3).
+                   Streams NDJSON pages on stdout (CLI-REQ-8 framing:
+                   start/page/page_error/done, one JSON object per line,
+                   \"event\" on every line) instead of the single JSON
+                   document --kind/--query alone print; unconditional on
+                   --json, same \"no separate human form\" posture --kind
+                   alone already has
 
 `debug-bundle --op verify` covers SPEC-19 OBS-REQ-7's `report.json` member
 (a real xenon_core::verify::verify_document run); `debug-bundle --op render`
@@ -929,6 +993,15 @@ struct InspectArgs {
     /// `--query JSON` -- the other half of the same alternative; the
     /// caller's raw JSON, kept as typed (not parsed here at all).
     query: Option<String>,
+    /// `--paginate` -- switches the `--kind`/`--query` passthrough from
+    /// printing one JSON document to streaming NDJSON pages
+    /// ([`run_inspect_paginate`]). A bare flag, no value; requires `kind`
+    /// or `query` to also be present and to name a list-shaped kind
+    /// (checked in `run_inspect`, not here -- see this module's own
+    /// top-of-file doc comment for why that check needs the resolved
+    /// `query_json`, which this function alone cannot produce for the
+    /// `--query` case without a real JSON parse).
+    paginate: bool,
 }
 
 /// Hand-rolled flag parsing, same value-taking-flag shape
@@ -940,11 +1013,13 @@ fn parse_inspect_args(args: &[String]) -> Result<InspectArgs, String> {
     let mut json = false;
     let mut kind: Option<String> = None;
     let mut query: Option<String> = None;
+    let mut paginate = false;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--json" => json = true,
+            "--paginate" => paginate = true,
             "--kind" => {
                 i += 1;
                 let v = args
@@ -985,6 +1060,7 @@ fn parse_inspect_args(args: &[String]) -> Result<InspectArgs, String> {
         json,
         kind,
         query,
+        paginate,
     })
 }
 
@@ -1008,14 +1084,20 @@ fn inspect_query_json(parsed: &InspectArgs) -> Option<String> {
 }
 
 /// `xenon inspect FILE [--json]` / `xenon inspect FILE [--query JSON |
-/// --kind K]` (SPEC-11 v1.9 expansion's own command reference row) -- see
-/// [`xenon_core::inspect`]'s own module doc comment and this module's own
-/// top-of-file doc comment (both the original gap note and the later
-/// entry closing it) for the exact scope this covers and does not. Exit
-/// codes: 0 (opens cleanly / `model_view` answered), 2 (`Package::open`
-/// failed, or -- `--kind`/`--query` only -- `Engine::model_view` itself
-/// returned `E_QUERY`; both are `E_*`-named engine findings), 3 (usage:
-/// missing/extra args, unrecognized flag, `--kind`/`--query` both given),
+/// --kind K] [--paginate]` (SPEC-11 v1.9 expansion's own command reference
+/// row) -- see [`xenon_core::inspect`]'s own module doc comment and this
+/// module's own top-of-file doc comment (the original gap note, the entry
+/// closing it for `--kind`/`--query`, and the later entry closing it for
+/// `--paginate`) for the exact scope this covers and does not. Exit codes:
+/// 0 (opens cleanly / `model_view` answered / paginated stream completed
+/// with every page fetched), 1 is never used by this command (no
+/// findings/threshold concept applies to a read-only view), 2
+/// (`Package::open` failed, or -- `--kind`/`--query`/`--paginate` only --
+/// `Engine::model_view` itself returned `E_QUERY` at any point, including
+/// mid-stream under `--paginate`; both are `E_*`-named engine findings), 3
+/// (usage: missing/extra args, unrecognized flag, `--kind`/`--query` both
+/// given, or -- `--paginate` only -- neither `--kind` nor `--query` given,
+/// or the resolved kind is not list-shaped, [`PAGINATED_MODEL_VIEW_KINDS`]),
 /// 4 (the input file itself could not be read -- the identical
 /// v1.9-exit-code-matrix precedent `run_open`'s own doc comment already
 /// applies).
@@ -1027,6 +1109,17 @@ fn run_inspect(args: &[String]) -> ExitCode {
             return ExitCode::from(3);
         }
     };
+
+    // `--paginate`: dispatched before the ordinary `--kind`/`--query`
+    // passthrough below (returns from this branch unconditionally, same
+    // "handled here, does not fall through" shape that passthrough
+    // itself already has beneath the fixed-view path) -- see this
+    // module's own top-of-file doc comment for the two judgment calls
+    // this branch encodes (which kinds are eligible, and why the check
+    // happens before any file is opened).
+    if parsed.paginate {
+        return run_inspect_paginate_command(&parsed);
+    }
 
     // SPEC-11 v1.9 EXPANSION's `--query JSON | --kind K` alternative: a
     // thin `Engine::model_view` passthrough, dispatched here and returned
@@ -1170,6 +1263,228 @@ fn run_inspect(args: &[String]) -> ExitCode {
             );
         }
     }
+    ExitCode::SUCCESS
+}
+
+/// `xenon inspect --paginate`'s internal page size (items per `model_view`
+/// call / per `"page"` NDJSON frame) -- one CLI-owned constant, not a
+/// user-facing flag (SPEC-11's own grammar line names no such flag, only
+/// `[--paginate]`, a bare switch).
+///
+/// **The design decision this module's own top-of-file doc comment names
+/// and this constant is the concrete answer to.** App L C.14's poll-point
+/// map names `model_view`'s own granularity for list kinds as "per page
+/// item batch" -- i.e. in this spec's own vocabulary, "a page" *is* the
+/// unit `model_view` would poll a cancellation token at, if one were
+/// threaded through it (`crate::cancel`'s module doc comment: `model_view`
+/// polls nothing today, an honestly-scoped gap, not a mechanism this run
+/// invents). Choosing a page size therefore doubles as choosing that
+/// granularity ahead of any future wiring, which argues for *smaller*
+/// pages -- each one bounded, fast to serialize, and (per C.14's own
+/// worst-case-bound argument for other operations) individually cheap
+/// regardless of how large the full deck's item count is. `10` is picked
+/// as a conservative, round default in that spirit: small enough that no
+/// single `model_view` call or NDJSON line is ever large just because the
+/// underlying list is, large enough to avoid degenerate one-item-per-line
+/// overhead for a realistic deck's diagnostics or part inventory. It is
+/// not tuned to any one test fixture's item count (`minimal.pptx`'s real
+/// 11-part inventory splitting into a 10-item and a 1-item page under this
+/// default is a consequence of that fixture's own real part count, useful
+/// for this crate's own integration tests, not the reason `10` was
+/// chosen).
+const INSPECT_PAGE_SIZE: usize = 10;
+
+/// `--paginate`'s own pre-flight usage checks (SPEC-11's grammar names
+/// `--paginate` as compatible with either half of `--query JSON | --kind
+/// K`, so this accepts both, exactly like `inspect_query_json` does for
+/// the non-paginated passthrough) plus the real file-open, kept out of
+/// [`run_inspect`] itself only to keep that function's own top-level
+/// branch structure flat. Everything checked here happens **before any
+/// file is opened** -- both because these are genuine usage mistakes
+/// (SPEC-11's exit-code matrix slot 3, the same "checked before any I/O"
+/// posture `parse_inspect_args`'s own `--kind`/`--query` mutual-exclusion
+/// check already has), and because once real NDJSON output starts
+/// (`start`, [`run_inspect_paginate`]) there is no way to retract it and
+/// report a usage error instead.
+///
+/// # Errors / exit codes
+/// 3 when `--paginate` was given with neither `--kind` nor `--query` (no
+/// kind to page over at all -- the fixed default view has no `model_view`
+/// shape, pagination-or-not), or when the resolved kind is not one of
+/// [`PAGINATED_MODEL_VIEW_KINDS`] (this module's own top-of-file doc
+/// comment states why that is a usage error, not an engine query
+/// forwarded and left to fail). A malformed `--query` envelope maps
+/// through [`xn_error_exit_code`] like every other engine-shaped error in
+/// this file (in practice always `E_QUERY`, exit 2) -- it is the same
+/// malformed-request problem `Engine::model_view` itself would report had
+/// `--paginate` been omitted, not a new usage-error case invented for
+/// this flag. 4 when the file itself cannot be read; 2 when
+/// `Package::open` fails.
+fn run_inspect_paginate_command(parsed: &InspectArgs) -> ExitCode {
+    let Some(query_json) = inspect_query_json(parsed) else {
+        eprintln!(
+            "xenon inspect: --paginate requires --kind K or --query JSON (SPEC-11: \
+             `xenon inspect FILE [--query JSON | --kind K ...] [--paginate]`)\n{USAGE}"
+        );
+        return ExitCode::from(3);
+    };
+
+    let kind = match model_view_query_kind(&query_json) {
+        Ok(k) => k,
+        Err(e) => {
+            let code = xn_error_exit_code(&e);
+            eprintln!("xenon inspect: {e}");
+            return ExitCode::from(code);
+        }
+    };
+    if !PAGINATED_MODEL_VIEW_KINDS.contains(&kind.as_str()) {
+        eprintln!(
+            "xenon inspect: --paginate only supports list-shaped model_view kinds ({}); \
+             {kind:?} is not one of them (App L C.14: \"model_view: per page item batch \
+             (list kinds), single check (scalar kinds)\")\n{USAGE}",
+            PAGINATED_MODEL_VIEW_KINDS.join(", "),
+        );
+        return ExitCode::from(3);
+    }
+
+    let bytes = match read_input_bytes(&parsed.file) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("xenon inspect: cannot read {:?}: {e}", parsed.file);
+            return ExitCode::from(4);
+        }
+    };
+    let mut engine = match open_engine_for(&bytes) {
+        Ok(e) => e,
+        Err(e) => {
+            let code = xn_error_exit_code(&e);
+            // Package-open failure happens before any NDJSON `start`
+            // frame -- ordinary single-document error handling, same as
+            // the non-paginated `--kind`/`--query` passthrough's own
+            // identical branch a few lines up, not a streaming-mode
+            // error frame (there is no stream to be "mid" of yet).
+            emit_json_error_record(parsed.json, e.record());
+            eprintln!("xenon inspect: {e}");
+            return ExitCode::from(code);
+        }
+    };
+
+    run_inspect_paginate(&mut engine, &kind, &query_json)
+}
+
+/// Inject this page's `offset`/`limit` into an already-resolved
+/// `query_json` envelope, overriding any `offset`/`limit` it already
+/// carries while leaving every other field -- including kind-specific
+/// filters like `"diagnostics"`' own `min_severity`, which a real
+/// `--query --paginate` caller may have supplied -- exactly as written.
+///
+/// **Why textual splice, not a JSON merge.** `query_json` is known
+/// well-formed here (the caller already ran it through
+/// [`xenon_core::inspect::model_view_query_kind`] successfully, which
+/// only returns `Ok` for exactly one well-formed top-level JSON object
+/// with nothing trailing it) -- so its trimmed form ends in exactly one
+/// `}`, unambiguously. Appending `,"offset":O,"limit":L` immediately
+/// before that closing brace produces a second, *later* `"offset"`/
+/// `"limit"` occurrence if the caller's own JSON already had one; the
+/// engine's own query-envelope reader
+/// (`xenon_core::model_view::extract_top_level_raw`'s documented
+/// last-wins duplicate-key rule) resolves that in favor of this
+/// injected, later pair, so this page's own values always win without
+/// this function needing to find and remove any pre-existing occurrence
+/// itself -- one guaranteed-safe append, not a second JSON parser.
+///
+/// # Panics
+/// If `query_json` does not end (after trailing whitespace) in `}` --
+/// unreachable from [`run_inspect_paginate_command`]'s own call site,
+/// which only ever calls this after [`xenon_core::inspect::
+/// model_view_query_kind`] already proved that invariant.
+fn inject_pagination(query_json: &str, offset: usize, limit: usize) -> String {
+    let trimmed = query_json.trim_end();
+    assert!(
+        trimmed.ends_with('}'),
+        "inject_pagination: query_json must already be a well-formed JSON object \
+         (caller must validate via model_view_query_kind first): {query_json:?}"
+    );
+    let body = &trimmed[..trimmed.len() - 1];
+    format!("{body},\"offset\":{offset},\"limit\":{limit}}}")
+}
+
+/// The real `--paginate` page loop: repeated [`Engine::model_view`] calls
+/// over `base_query_json` (already known well-formed and to name a
+/// [`PAGINATED_MODEL_VIEW_KINDS`] `kind`, both checked by
+/// [`run_inspect_paginate_command`] before this is ever called), each
+/// page's `offset` advanced by [`INSPECT_PAGE_SIZE`], printed as one
+/// NDJSON frame per line (App L C.12's framing rule, restated in this
+/// spec's own "Self-contained machine-output contract" section): a
+/// `"start"` frame first, one `"page"` frame per successful `model_view`
+/// call (verbatim engine JSON nested under `"data"` -- CLI-REQ-3's
+/// "engine JSON verbatim" discipline extended to a streaming frame,
+/// exactly the way C.12's own render example nests an `error-0.1` record
+/// under `slide_error`'s own `"error"` field), and a `"done"` frame last,
+/// exactly once, whose `"exit"` field is always the same code this
+/// function itself returns (C.12: "`done.exit` equal to the process exit
+/// code, pipelines can act before process teardown").
+///
+/// **Always at least one page, even for an empty result set.** The first
+/// `model_view` call happens unconditionally; a `total:0` response (e.g.
+/// `"diagnostics"` before any `verify` call on this same `Engine` --
+/// `Engine::model_view_diagnostics`'s own doc comment) still gets one
+/// `"page"` frame reporting that emptily, not zero page frames left for a
+/// consumer to infer from their absence.
+///
+/// **A `model_view` error at any page (including the first) ends the
+/// stream honestly, not silently.** Pagination here is a strictly
+/// sequential walk over contiguous, caller-controlled `offset` values
+/// into a real, already-open `Engine` -- unlike `render --all`'s
+/// independent per-slide attempts, one page failing gives no reason to
+/// expect a later page would succeed, so this does not attempt to
+/// "continue past" a failure the way that command's own `--fail-fast`
+/// paragraph describes for itself. Instead: one `"page_error"` frame
+/// (the real `error-0.1` record nested under `"error"`, C.12's own
+/// `slide_error` shape generalized) immediately followed by `"done"`,
+/// both before this function returns.
+fn run_inspect_paginate(engine: &mut Engine, kind: &str, base_query_json: &str) -> ExitCode {
+    println!(
+        "{{\"event\":\"start\",\"command\":\"inspect\",\"kind\":\"{}\"}}",
+        json_escape_string(kind)
+    );
+
+    let mut offset = 0usize;
+    let mut page_index: u64 = 0;
+    loop {
+        let page_query = inject_pagination(base_query_json, offset, INSPECT_PAGE_SIZE);
+        match engine.model_view(&page_query) {
+            Ok(doc) => {
+                println!("{{\"event\":\"page\",\"index\":{page_index},\"data\":{doc}}}");
+                page_index += 1;
+                let Some(total) = model_view_response_total(&doc) else {
+                    // Unreachable for a real `PAGINATED_MODEL_VIEW_KINDS`
+                    // response (both always carry a "total" field, see
+                    // `model_view_response_total`'s own doc comment) --
+                    // treated as "no more pages" rather than looping
+                    // forever or panicking on an internal-contract
+                    // violation this function did not itself cause.
+                    break;
+                };
+                offset += INSPECT_PAGE_SIZE;
+                if offset >= total {
+                    break;
+                }
+            }
+            Err(e) => {
+                let code = xn_error_exit_code(&e);
+                println!(
+                    "{{\"event\":\"page_error\",\"index\":{page_index},\"error\":{}}}",
+                    e.record()
+                );
+                println!("{{\"event\":\"done\",\"pages\":{page_index},\"exit\":{code}}}");
+                eprintln!("xenon inspect: {e}");
+                return ExitCode::from(code);
+            }
+        }
+    }
+
+    println!("{{\"event\":\"done\",\"pages\":{page_index},\"exit\":0}}");
     ExitCode::SUCCESS
 }
 

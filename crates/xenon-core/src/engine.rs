@@ -1084,12 +1084,16 @@ impl Engine {
     /// field, names a kind outside API-REQ-4/5's six-kind grammar, names a
     /// real kind this slice does not yet answer, or (for `"diagnostics"`)
     /// names a filter field with the wrong JSON type or an unrecognized
-    /// `class`/`min_severity` value.
+    /// `class`/`min_severity` value. `"document"` shares that same
+    /// `E_QUERY` case for one field now too: a present-but-malformed
+    /// `"offset"`/`"limit"` (see [`Engine::model_view_document`]'s own
+    /// doc comment) — it has no kind-specific filters of its own, so
+    /// pagination is the only new way this kind can fail.
     pub fn model_view(&mut self, query_json: &str) -> Result<String, XnError> {
         let kind = crate::model_view::parse_query_kind(query_json)?;
         match kind.as_str() {
             "meta" => Ok(self.model_view_meta()),
-            "document" => Ok(self.model_view_document()),
+            "document" => self.model_view_document(query_json),
             "slide" => self.model_view_slide(query_json),
             "diagnostics" => self.model_view_diagnostics(query_json),
             "shape" => self.model_view_shape(query_json),
@@ -1428,8 +1432,8 @@ impl Engine {
     /// itself — the exact field set, what "counts"/"sizes"/"part inventory
     /// summary" map to, and what is deliberately left out — lives in
     /// [`crate::model_view::document_response_json`]'s own doc comment;
-    /// this method's job is only to hand that function the three real
-    /// inputs it needs, each obtained the same way `"meta"` already does:
+    /// this method's job is only to hand that function the real inputs it
+    /// needs, each obtained the same way `"meta"` already does:
     /// `self.package` directly (the same `Package` [`Engine::slide_count`]/
     /// [`Engine::verify`]/[`Engine::compile_timeline`] all read), and
     /// `self.slide_count()`/`self.slide_size_emu()` — the public `Engine`
@@ -1438,12 +1442,36 @@ impl Engine {
     /// be told two different numbers (the identical non-divergence argument
     /// [`Engine::model_view_meta`]'s own doc comment already makes for the
     /// same pair of values).
-    fn model_view_document(&self) -> String {
-        crate::model_view::document_response_json(
+    ///
+    /// **Now takes `query_json` and returns `Result`** (it used to ignore
+    /// the envelope entirely and return a bare `String`): App L C.14's
+    /// poll-point map classifies `model_view`'s kinds as "per page item
+    /// batch (list kinds), single check (scalar kinds)", and this kind's
+    /// `parts` inventory is a list-kind item batch, so `"document"` now
+    /// honors the shared `offset`/`limit` pagination envelope exactly as
+    /// [`Engine::model_view_diagnostics`] already does — parsed by the
+    /// same [`crate::model_view::parse_list_pagination`] that kind's own
+    /// filters now use too, so the two list kinds cannot drift on what a
+    /// well-formed `offset`/`limit` is. Unrelated envelope fields stay
+    /// silently ignored (API-REQ-28), unchanged from before this run.
+    ///
+    /// # Errors
+    /// `E_QUERY` when a present `"offset"`/`"limit"` field is not a
+    /// non-negative integer — the same caller-mistake posture
+    /// `"diagnostics"`'s identical two fields already have (a malformed
+    /// pagination value is reported, never silently ignored or clamped
+    /// into range). A well-formed `offset` past the end of the real
+    /// inventory is *not* an error: [`crate::model_view::
+    /// document_response_json`] answers an empty page instead, per the
+    /// shared clamp semantics.
+    fn model_view_document(&self, query_json: &str) -> Result<String, XnError> {
+        let pagination = crate::model_view::parse_list_pagination(query_json)?;
+        Ok(crate::model_view::document_response_json(
             &self.package,
             self.slide_count(),
             self.slide_size_emu(),
-        )
+            pagination,
+        ))
     }
 
     /// The `"slide"` query kind's response body (App L C.6.2). Assembly —
@@ -3039,6 +3067,16 @@ mod tests {
     /// against ground truth, the same posture `model_view_meta_reports_
     /// exact_json_for_three_slide_fixture`'s own doc comment states for
     /// `"meta"`.
+    ///
+    /// **Updated deliberately** when `"document"` became a paginated list
+    /// kind ([`crate::model_view::document_response_json`]'s own doc
+    /// comment): the response now ends with the shared `total`/`offset`/
+    /// `limit` pagination envelope. With no `offset`/`limit` in the
+    /// query, the whole 11-part inventory is one page, so `total` ==
+    /// `part_count` == 11, `offset` is `0`, and `limit` echoes the page
+    /// length actually returned (11) — the same no-limit-supplied echo
+    /// rule `model_view_diagnostics_before_any_verify_call_is_empty_
+    /// not_an_error` already pins for `"diagnostics"`.
     #[test]
     fn model_view_document_reports_exact_json_for_minimal_fixture() {
         let mut engine = open_real_fixture("minimal.pptx");
@@ -3047,8 +3085,110 @@ mod tests {
             .expect("document query must succeed");
         assert_eq!(
             json,
-            r#"{"modelview_version":"0.1","kind":"document","slide_count":1,"part_count":11,"slide_size_emu":{"cx":12192000,"cy":6858000},"total_part_bytes":7724,"parts":[{"name":"/[Content_Types].xml","content_type":"application/xml","bytes":998},{"name":"/_rels/.rels","content_type":"application/vnd.openxmlformats-package.relationships+xml","bytes":306},{"name":"/ppt/_rels/presentation.xml.rels","content_type":"application/vnd.openxmlformats-package.relationships+xml","bytes":448},{"name":"/ppt/presentation.xml","content_type":"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml","bytes":542},{"name":"/ppt/slideLayouts/_rels/slideLayout1.xml.rels","content_type":"application/vnd.openxmlformats-package.relationships+xml","bytes":315},{"name":"/ppt/slideLayouts/slideLayout1.xml","content_type":"application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml","bytes":558},{"name":"/ppt/slideMasters/_rels/slideMaster1.xml.rels","content_type":"application/vnd.openxmlformats-package.relationships+xml","bytes":453},{"name":"/ppt/slideMasters/slideMaster1.xml","content_type":"application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml","bytes":959},{"name":"/ppt/slides/_rels/slide1.xml.rels","content_type":"application/vnd.openxmlformats-package.relationships+xml","bytes":315},{"name":"/ppt/slides/slide1.xml","content_type":"application/vnd.openxmlformats-officedocument.presentationml.slide+xml","bytes":533},{"name":"/ppt/theme/theme1.xml","content_type":"application/vnd.openxmlformats-officedocument.theme+xml","bytes":2297}]}"#
+            r#"{"modelview_version":"0.1","kind":"document","slide_count":1,"part_count":11,"slide_size_emu":{"cx":12192000,"cy":6858000},"total_part_bytes":7724,"parts":[{"name":"/[Content_Types].xml","content_type":"application/xml","bytes":998},{"name":"/_rels/.rels","content_type":"application/vnd.openxmlformats-package.relationships+xml","bytes":306},{"name":"/ppt/_rels/presentation.xml.rels","content_type":"application/vnd.openxmlformats-package.relationships+xml","bytes":448},{"name":"/ppt/presentation.xml","content_type":"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml","bytes":542},{"name":"/ppt/slideLayouts/_rels/slideLayout1.xml.rels","content_type":"application/vnd.openxmlformats-package.relationships+xml","bytes":315},{"name":"/ppt/slideLayouts/slideLayout1.xml","content_type":"application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml","bytes":558},{"name":"/ppt/slideMasters/_rels/slideMaster1.xml.rels","content_type":"application/vnd.openxmlformats-package.relationships+xml","bytes":453},{"name":"/ppt/slideMasters/slideMaster1.xml","content_type":"application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml","bytes":959},{"name":"/ppt/slides/_rels/slide1.xml.rels","content_type":"application/vnd.openxmlformats-package.relationships+xml","bytes":315},{"name":"/ppt/slides/slide1.xml","content_type":"application/vnd.openxmlformats-officedocument.presentationml.slide+xml","bytes":533},{"name":"/ppt/theme/theme1.xml","content_type":"application/vnd.openxmlformats-officedocument.theme+xml","bytes":2297}],"total":11,"offset":0,"limit":11}"#
         );
+    }
+
+    /// The `"document"` kind's `offset`/`limit` pagination, mirroring the
+    /// `"diagnostics"` kind's own semantics exactly (one shared parser,
+    /// [`crate::model_view::parse_list_pagination`]; see
+    /// `model_view_diagnostics_pagination_slices_the_real_result_set` in
+    /// `tests/model_view_diagnostics_e2e.rs` for the diagnostics twin of
+    /// this test): pages slice the `parts` array while `part_count`/
+    /// `total`/`total_part_bytes` keep describing the whole package, and
+    /// concatenating every page's entries reassembles the exact
+    /// unpaginated inventory.
+    #[test]
+    fn model_view_document_pagination_slices_the_real_part_inventory() {
+        let mut engine = open_real_fixture("minimal.pptx");
+        let full = engine
+            .model_view(r#"{"kind":"document"}"#)
+            .expect("unpaginated document query must succeed");
+        let page1 = engine
+            .model_view(r#"{"kind":"document","offset":0,"limit":8}"#)
+            .expect("first page of 8");
+        let page2 = engine
+            .model_view(r#"{"kind":"document","offset":8,"limit":8}"#)
+            .expect("second page of 8");
+
+        // Whole-package facts unchanged by pagination; the envelope
+        // echoes the caller's own limit verbatim (8), even on the short
+        // final page.
+        assert!(page1.contains(r#""part_count":11"#), "{page1}");
+        assert!(
+            page1.ends_with(r#""total":11,"offset":0,"limit":8}"#),
+            "{page1}"
+        );
+        assert!(page2.contains(r#""part_count":11"#), "{page2}");
+        assert!(
+            page2.ends_with(r#""total":11,"offset":8,"limit":8}"#),
+            "{page2}"
+        );
+        assert!(page2.contains(r#""total_part_bytes":7724"#), "{page2}");
+
+        // Page sizes: 8 entries then the remaining 3.
+        assert_eq!(page1.matches("{\"name\":").count(), 8, "{page1}");
+        assert_eq!(page2.matches("{\"name\":").count(), 3, "{page2}");
+
+        // Pagination completeness: the two pages' entries, concatenated,
+        // are byte-identical to the unpaginated inventory (extracted via
+        // this crate's own raw-field walker, not re-derived by hand).
+        let full_parts = crate::model_view::extract_top_level_raw(&full, "parts")
+            .expect("parts parses")
+            .expect("parts present");
+        let p1 = crate::model_view::extract_top_level_raw(&page1, "parts")
+            .expect("parts parses")
+            .expect("parts present");
+        let p2 = crate::model_view::extract_top_level_raw(&page2, "parts")
+            .expect("parts parses")
+            .expect("parts present");
+        let p1_inner = p1.trim_start_matches('[').trim_end_matches(']');
+        let p2_inner = p2.trim_start_matches('[').trim_end_matches(']');
+        let reassembled = format!("[{p1_inner},{p2_inner}]");
+        assert_eq!(reassembled, full_parts);
+    }
+
+    /// Shared clamp semantics on the `"document"` kind: a well-formed
+    /// `offset` past the end of the inventory is an empty page (offset
+    /// echoed clamped to `total`), never an error — and `limit:0` is a
+    /// valid "just tell me the totals" probe, echoed verbatim. Both rules
+    /// are the `"diagnostics"` kind's own, exercised here on the second
+    /// list kind so the shared parser/clamp cannot regress for one kind
+    /// only.
+    #[test]
+    fn model_view_document_pagination_clamps_past_the_end_and_honors_limit_zero() {
+        let mut engine = open_real_fixture("minimal.pptx");
+        let past_end = engine
+            .model_view(r#"{"kind":"document","offset":99,"limit":5}"#)
+            .expect("an offset past the end is not an error");
+        assert!(
+            past_end.contains(r#""parts":[],"total":11,"offset":11,"limit":5}"#),
+            "{past_end}"
+        );
+
+        let probe = engine
+            .model_view(r#"{"kind":"document","offset":0,"limit":0}"#)
+            .expect("limit 0 is a valid totals probe");
+        assert!(
+            probe.contains(r#""parts":[],"total":11,"offset":0,"limit":0}"#),
+            "{probe}"
+        );
+        assert!(probe.contains(r#""part_count":11"#), "{probe}");
+    }
+
+    /// A malformed pagination value on the `"document"` kind is the same
+    /// caller-mistake `E_QUERY` the `"diagnostics"` kind already surfaces
+    /// for the identical field — not silently ignored (this kind had no
+    /// pagination at all before this run) and not silently clamped to a
+    /// nearby valid value.
+    #[test]
+    fn model_view_document_negative_offset_is_e_query() {
+        let mut engine = open_real_fixture("minimal.pptx");
+        let err = engine
+            .model_view(r#"{"kind":"document","offset":-1}"#)
+            .expect_err("a negative offset is a caller mistake");
+        assert_eq!(err.code(), 11, "{err}");
+        assert_eq!(err.name(), "E_QUERY", "{err}");
     }
 
     // -------------------------------------------------------- "slide" kind

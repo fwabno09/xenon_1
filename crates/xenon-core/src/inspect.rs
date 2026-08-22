@@ -45,16 +45,32 @@
 //! contradiction.
 //!
 //! **Deliberately narrow, like every other command in this codebase's own
-//! established pattern**: no `--query`/`--kind`/`--paginate`/`--object`/
-//! `--offset`/`--limit` selection surface exists yet -- this always
-//! returns the *entire* resolved slide/master/notes-master list, the
-//! read-only object-graph facts `crate::presentation` already exposes,
-//! nothing more (no shapes, no per-object text/geometry -- that graph
-//! itself does not model those yet, per `crate::presentation`'s own
-//! top-of-file scope note). No NDJSON streaming (`--paginate`) either.
-//! `xenon-cli`'s own `run_inspect` therefore always emits a single JSON
-//! document under `--json`, never NDJSON pages, same CLI-REQ-8 "one
-//! document, nothing else" discipline `open --json` already follows.
+//! established pattern**: [`inspect_view`]/[`InspectView`] carry no
+//! `--query`/`--kind`/`--paginate`/`--object`/`--offset`/`--limit`
+//! selection surface -- this always returns the *entire* resolved
+//! slide/master/notes-master list, the read-only object-graph facts
+//! `crate::presentation` already exposes, nothing more (no shapes, no
+//! per-object text/geometry -- that graph itself does not model those
+//! yet, per `crate::presentation`'s own top-of-file scope note). No
+//! NDJSON streaming through *this* fixed view either -- `xenon-cli`'s own
+//! `run_inspect` emits a single JSON document under `--json` for the
+//! no-flag path, never NDJSON pages, same CLI-REQ-8 "one document,
+//! nothing else" discipline `open --json` already follows.
+//!
+//! **`--paginate` landed a later run, as a small addition below, not a
+//! widening of [`InspectView`] itself.** `--kind`/`--query` (landed
+//! earlier, in `xenon-cli`'s own `parse_inspect_args`) already switch
+//! `xenon inspect` away from this module's fixed view entirely, to a thin
+//! [`crate::engine::Engine::model_view`] passthrough the CLI drives
+//! directly -- `--paginate` is a page loop *over that passthrough*, not a
+//! new field on [`InspectView`]. [`PAGINATED_MODEL_VIEW_KINDS`],
+//! [`model_view_query_kind`], and [`model_view_response_total`] below are
+//! the three small, `model_view`-JSON-aware helpers that loop needs and
+//! cannot honestly build itself without a second, CLI-private JSON parser
+//! (ARCH-REQ-1 / this module's own "composition lives in `xenon-core`"
+//! posture, extended from "open the package" to "read one field back out
+//! of the query/response JSON `xenon-cli` is only ever supposed to pass
+//! through verbatim").
 
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::{Package, PackageError};
@@ -226,6 +242,93 @@ fn notes_master_view(package: &Package, limits: &XmlLimits) -> Option<InspectNot
         id: n.id,
         part_name: n.part_name,
     })
+}
+
+// ============================================================================
+// `--paginate` support (SPEC-11 v1.9 EXPANSION: `xenon inspect FILE
+// [--query JSON | --kind K ...] [--paginate]` -- "`--paginate` streams
+// NDJSON pages (CLI-REQ-8 framing) for large decks"). The page LOOP and the
+// NDJSON framing itself (`start`/`page`/`page_error`/`done`, App L C.12)
+// live in `xenon-cli`'s own `run_inspect_paginate` -- CLI-INV-1 puts the
+// actual looping/printing there, same as every other command's own
+// exit-code/output-shape logic. What lives here is only the three primitives
+// that loop needs and cannot get without a second, CLI-private JSON reader:
+// which `model_view` kinds are even page-shaped, what kind a caller's own
+// query names, and how many items a page response says exist in total.
+// ============================================================================
+
+/// The `model_view` kinds `xenon inspect --paginate` accepts: exactly the
+/// two *list-shaped* kinds, matching App L C.14's poll-point map verbatim
+/// -- "`model_view`: per page item batch (list kinds), single check
+/// (scalar kinds)" -- and App L C.6.2's own list-kind response rule
+/// (`{items|parts, total, offset, limit}`). `"meta"`/`"slide"`/`"shape"`/
+/// `"text"` are the scalar ("single check") kinds: each answers with one
+/// fixed, fully-resolved object, never a `total`/`offset`/`limit`
+/// envelope, so a page loop driving one of them has no signal to tell it
+/// when to stop -- pairing `--paginate` with a scalar kind is therefore a
+/// **CLI-level usage mistake** (SPEC-11's own exit-code matrix slot 3),
+/// not an engine-level query failure: the engine would answer such a
+/// query just fine (an unknown `offset`/`limit` on a scalar kind is
+/// simply ignored, API-REQ-28), it is `--paginate`'s own page loop that
+/// has nothing to loop over. `"fonts"` (recognized but not yet answered
+/// by this `Engine` slice, [`crate::model_view::not_yet_implemented_error`])
+/// is deliberately not distinguished from a genuinely unknown kind string
+/// here either -- both simply are not one of the two names in this list,
+/// which is the only fact `--paginate`'s own gate needs; re-deriving
+/// which kinds are *valid at all* is `Engine::model_view`'s own job
+/// unchanged (main.rs's own doc comment: "`K` is not validated against
+/// the six-kind list here"), not duplicated by this constant.
+pub const PAGINATED_MODEL_VIEW_KINDS: &[&str] = &["document", "diagnostics"];
+
+/// Extract the `"kind"` field from a `model_view` query envelope -- the
+/// same parser [`crate::engine::Engine::model_view`] itself calls first
+/// ([`crate::model_view::parse_query_kind`], `pub(crate)` and therefore
+/// unreachable from `xenon-cli` directly), reused rather than re-hand-
+/// rolled a second time. `xenon inspect --paginate`'s own pre-flight check
+/// (`xenon-cli`'s `run_inspect`) needs this *before* opening the input
+/// file at all: `--kind K` already hands the CLI a plain string with no
+/// parsing required, but `--query JSON` does not, and `--paginate`'s
+/// scalar-vs-list gate ([`PAGINATED_MODEL_VIEW_KINDS`]) must apply to
+/// both flags identically.
+///
+/// # Errors
+/// The identical `E_QUERY` [`crate::engine::Engine::model_view`] itself
+/// would raise for the same malformed/kindless `query_json` -- this is
+/// the same parse, not a laxer or stricter one, so a query that would be
+/// rejected here is rejected identically (same code, same message) if a
+/// caller skipped `--paginate` and let it reach the engine directly.
+pub fn model_view_query_kind(query_json: &str) -> Result<String, crate::error::XnError> {
+    crate::model_view::parse_query_kind(query_json)
+}
+
+/// Read the top-level `"total"` integer field out of a `model_view`
+/// **response** -- the one number `xenon inspect --paginate`'s page loop
+/// needs from each page it has already printed verbatim, to know how many
+/// more pages (if any) remain. App L C.6.2's own list-kind rule pins the
+/// field name (`{items|parts, total, offset, limit}`) for every list kind,
+/// which is exactly what lets one page loop drive both `"document"` and
+/// `"diagnostics"` with no kind-specific knowledge.
+///
+/// Uses [`crate::model_view::extract_top_level_integer`] -- the identical
+/// walker `Engine::model_view` itself uses to read `"offset"`/`"limit"`
+/// back out of *queries* -- rather than a second, CLI-private JSON reader
+/// (ARCH-REQ-1/CLI-INV-1: the CLI never interprets engine JSON itself).
+///
+/// Returns `None` when `response_json` has no top-level `"total"` field or
+/// it is not a non-negative integer. For a real response either
+/// [`crate::model_view::document_response_json`] or
+/// [`crate::model_view::diagnostics_response_json`] produced -- the only
+/// two kinds [`PAGINATED_MODEL_VIEW_KINDS`] lets the page loop reach at
+/// all -- that is unreachable (both always write one); the `Option`
+/// exists so the loop can report an honest internal-contract-violation
+/// error instead of looping forever or panicking if it is ever handed
+/// something else.
+#[must_use]
+pub fn model_view_response_total(response_json: &str) -> Option<usize> {
+    match crate::model_view::extract_top_level_integer(response_json, "total") {
+        Ok(Some(n)) => usize::try_from(n).ok(),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -448,5 +551,80 @@ mod tests {
             "part_name = {:?}",
             view.slides[0].part_name
         );
+    }
+
+    // ------------------------------------------- `--paginate` support
+
+    #[test]
+    fn paginated_model_view_kinds_is_exactly_the_two_list_kinds() {
+        assert_eq!(PAGINATED_MODEL_VIEW_KINDS, ["document", "diagnostics"]);
+        // The four scalar kinds are deliberately absent -- App L C.14's
+        // "single check (scalar kinds)" classification.
+        for scalar in ["meta", "slide", "shape", "text"] {
+            assert!(
+                !PAGINATED_MODEL_VIEW_KINDS.contains(&scalar),
+                "{scalar} is a scalar kind, must not be paginate-eligible"
+            );
+        }
+    }
+
+    #[test]
+    fn model_view_query_kind_reads_kind_from_a_kind_flag_style_envelope() {
+        assert_eq!(
+            model_view_query_kind(r#"{"kind":"document"}"#).expect("well-formed"),
+            "document"
+        );
+    }
+
+    /// The real reason this function exists: a `--query` envelope with
+    /// *other* fields alongside `"kind"` (a real diagnostics filter, not
+    /// just the one-field shape `--kind` alone ever builds) must still
+    /// resolve correctly -- proving this is a real parse, not a
+    /// string-prefix guess.
+    #[test]
+    fn model_view_query_kind_reads_kind_from_a_multi_field_query_envelope() {
+        assert_eq!(
+            model_view_query_kind(r#"{"kind":"diagnostics","min_severity":"error"}"#)
+                .expect("well-formed"),
+            "diagnostics"
+        );
+    }
+
+    #[test]
+    fn model_view_query_kind_rejects_a_kindless_envelope_as_e_query() {
+        let err = model_view_query_kind(r#"{"offset":0}"#).expect_err("no \"kind\" field");
+        assert_eq!(err.name(), "E_QUERY");
+    }
+
+    #[test]
+    fn model_view_query_kind_rejects_malformed_json_as_e_query() {
+        let err = model_view_query_kind("not json at all").expect_err("not an object");
+        assert_eq!(err.name(), "E_QUERY");
+    }
+
+    #[test]
+    fn model_view_response_total_reads_the_real_field() {
+        assert_eq!(
+            model_view_response_total(r#"{"kind":"document","total":11,"offset":0,"limit":11}"#),
+            Some(11)
+        );
+        assert_eq!(
+            model_view_response_total(r#"{"kind":"diagnostics","total":0}"#),
+            Some(0)
+        );
+    }
+
+    /// The scalar-kind shape (no `"total"` field at all, e.g. `"meta"`'s
+    /// real response) must come back `None`, not `Some(0)` or a panic --
+    /// distinguishing "this response has no page-continuation signal"
+    /// from "this response says zero items remain" is exactly the
+    /// difference [`model_view_response_total`]'s own doc comment states.
+    #[test]
+    fn model_view_response_total_is_none_when_the_field_is_absent() {
+        assert_eq!(
+            model_view_response_total(r#"{"kind":"meta","slide_count":1}"#),
+            None
+        );
+        assert_eq!(model_view_response_total("not json at all"), None);
     }
 }
