@@ -17,7 +17,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use xenon_model::diag::Diagnostic;
+use xenon_model::diag::{Diagnostic, InvalidValueHandling};
 use xenon_model::lift::{
     lift_part, MAX_BAG_ENTRIES_PER_OBJECT, MAX_GROUP_DEPTH, MAX_SHAPES_PER_SLIDE,
 };
@@ -1057,8 +1057,10 @@ fn unknown_kinds_and_foreign_namespace_stay_in_bag() {
     assert!(
         diags.iter().any(|d| matches!(
             d,
-            Diagnostic::InvalidValue { detail }
+            Diagnostic::InvalidValue { attr, handling, detail, .. }
                 if detail.contains("graphicFrame without a parseable")
+                    && attr == "a:graphic/a:graphicData/@uri"
+                    && *handling == InvalidValueHandling::AttributeIgnoredDefaultUsed
         )),
         "missing a:graphic/a:graphicData@uri should be diagnosed: {diags:?}"
     );

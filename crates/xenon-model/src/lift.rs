@@ -70,7 +70,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::capture::{capture_children, CapturedChildren};
-use crate::diag::Diagnostic;
+use crate::diag::{Diagnostic, InvalidValueHandling};
 use crate::object_id::ObjectId;
 use crate::tree::{
     AlignKind, AnchorKind, Autofit, AutofitKind, BodyPr, Bullet, BulletFont, BulletKind,
@@ -336,8 +336,27 @@ impl Ctx<'_> {
         }
     }
 
-    fn invalid_value(&mut self, detail: String) {
-        self.diags.push(Diagnostic::InvalidValue { detail });
+    /// Push one structured `invalid-value` diagnostic (Appendix E's own
+    /// detail dictionary -- see `Diagnostic::InvalidValue`'s field docs
+    /// for the `attr`/`raw` conventions). `clamped_to` is always `None`
+    /// here: no lift-time site clamps (every anomaly this pass absorbs is
+    /// an ignore-with-default or a skip, never a bound), so the helper
+    /// does not take a parameter no caller could honestly pass.
+    fn invalid_value(
+        &mut self,
+        attr: &str,
+        raw: String,
+        handling: InvalidValueHandling,
+        detail: String,
+    ) {
+        self.diags.push(Diagnostic::InvalidValue {
+            part: self.part.to_string(),
+            attr: attr.to_string(),
+            raw,
+            handling,
+            clamped_to: None,
+            detail,
+        });
     }
 }
 
@@ -368,6 +387,19 @@ fn find_child(
 
 fn attr_raw<'t>(attrs: &'t [RawAttr], name: &[u8]) -> Option<&'t RawAttr> {
     attrs.iter().find(|a| a.name == name)
+}
+
+/// Best-effort authored text of one attribute, for `invalid-value`
+/// diagnostics' `raw` field only (never an IR/round-trip surface): the
+/// decoded value when it decodes, the lossy-decoded raw bytes when it
+/// does not (the closest honest "escaped" projection available once
+/// decoding has already failed), `""` when the attribute is absent
+/// entirely (no authored value exists to carry).
+fn attr_raw_text(attrs: &[RawAttr], name: &[u8]) -> String {
+    attr_raw(attrs, name).map_or_else(String::new, |a| match attr_value(&a.value_raw) {
+        Ok(s) => s,
+        Err(_) => String::from_utf8_lossy(&a.value_raw).into_owned(),
+    })
 }
 
 /// Decode one attribute value; outer `None` = absent, inner `None` =
@@ -542,10 +574,15 @@ fn mine_cnvpr(
         None => String::new(),
         Some(Some(s)) => s,
         Some(None) => {
-            ctx.invalid_value(format!(
-                "{}: cNvPr@name does not decode; modeled as \"\" (bytes preserved)",
-                ctx.part
-            ));
+            ctx.invalid_value(
+                "p:cNvPr/@name",
+                attr_raw_text(attrs, b"name"),
+                InvalidValueHandling::AttributeIgnoredDefaultUsed,
+                format!(
+                    "{}: cNvPr@name does not decode; modeled as \"\" (bytes preserved)",
+                    ctx.part
+                ),
+            );
             String::new()
         }
     };
@@ -576,7 +613,12 @@ fn mine_ph(tree: &RawTree, ctx: &mut Ctx<'_>, nv: usize) -> Option<PhRef> {
         None => None,
         Some(Some(s)) => Some(s),
         Some(None) => {
-            ctx.invalid_value(format!("{}: p:ph@type does not decode", ctx.part));
+            ctx.invalid_value(
+                "p:ph/@type",
+                attr_raw_text(attrs, b"type"),
+                InvalidValueHandling::AttributeIgnoredDefaultUsed,
+                format!("{}: p:ph@type does not decode", ctx.part),
+            );
             None
         }
     };
@@ -584,7 +626,12 @@ fn mine_ph(tree: &RawTree, ctx: &mut Ctx<'_>, nv: usize) -> Option<PhRef> {
         None => None,
         Some(Some(v)) => Some(v),
         Some(None) => {
-            ctx.invalid_value(format!("{}: p:ph@idx is not a u32", ctx.part));
+            ctx.invalid_value(
+                "p:ph/@idx",
+                attr_raw_text(attrs, b"idx"),
+                InvalidValueHandling::AttributeIgnoredDefaultUsed,
+                format!("{}: p:ph@idx is not a u32", ctx.part),
+            );
             None
         }
     };
@@ -926,10 +973,20 @@ fn shape_liftable(tree: &RawTree, ctx: &mut Ctx<'_>, node: usize, depth: u32) ->
         ctx.shape_count += 1;
         true
     } else {
-        ctx.invalid_value(format!(
-            "{}: p:{local_name} without a parseable cNvPr@id; preserved unknown",
-            ctx.part
-        ));
+        // `raw: ""` — `cnvpr_id_parses` is a yes/no trial over a nested
+        // element chain; the failing id value (absent, undecodable, or
+        // non-u32, three levels down) is not recoverable at this site
+        // without re-walking the chain, and this site's honest knowledge
+        // is "no parseable id exists".
+        ctx.invalid_value(
+            "p:cNvPr/@id",
+            String::new(),
+            InvalidValueHandling::ElementSkipped,
+            format!(
+                "{}: p:{local_name} without a parseable cNvPr@id; preserved unknown",
+                ctx.part
+            ),
+        );
         false
     }
 }
@@ -2001,10 +2058,18 @@ fn build_sppr(
     };
     ctx.note_bag(&cap);
     if !claimed && find_child(tree, &ctx.ns, at.node, Family::Dml, b"xfrm").is_some() {
-        ctx.invalid_value(format!(
-            "{}: a:xfrm with unparseable typed attributes; preserved unknown",
-            ctx.part
-        ));
+        // Element-scoped (`attr` has no `/@` leaf, `raw: ""`):
+        // `xfrm_attr_fields` fails as a unit, so no single authored
+        // scalar is identifiable as the culprit at this site.
+        ctx.invalid_value(
+            "a:xfrm",
+            String::new(),
+            InvalidValueHandling::ElementSkipped,
+            format!(
+                "{}: a:xfrm with unparseable typed attributes; preserved unknown",
+                ctx.part
+            ),
+        );
     }
     let mut xfrm = None;
     for ct in &cap.typed {
@@ -2577,10 +2642,16 @@ fn build_run(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<Run> {
     let rpr_node = run_rpr_node(tree, &ctx.ns, at.node);
     let rpr_ok = rpr_node.is_some_and(|n| run_props_attr_fields(tree, n).is_some());
     if rpr_node.is_some() && !rpr_ok {
-        ctx.invalid_value(format!(
-            "{}: a:rPr with unparseable typed attributes; preserved unknown",
-            ctx.part
-        ));
+        // Element-scoped, same reasoning as the `a:xfrm` site above.
+        ctx.invalid_value(
+            "a:rPr",
+            String::new(),
+            InvalidValueHandling::ElementSkipped,
+            format!(
+                "{}: a:rPr with unparseable typed attributes; preserved unknown",
+                ctx.part
+            ),
+        );
     }
     let mut claimed_t = false;
     let mut claimed_rpr = false;
@@ -2627,10 +2698,16 @@ fn build_paragraph(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Paragraph
     let ppr_node = para_ppr_node(tree, &ctx.ns, at.node);
     let ppr_ok = ppr_node.is_some_and(|n| para_props_attr_fields(tree, n).is_some());
     if ppr_node.is_some() && !ppr_ok {
-        ctx.invalid_value(format!(
-            "{}: a:pPr with unparseable typed attributes; preserved unknown",
-            ctx.part
-        ));
+        // Element-scoped, same reasoning as the `a:xfrm` site above.
+        ctx.invalid_value(
+            "a:pPr",
+            String::new(),
+            InvalidValueHandling::ElementSkipped,
+            format!(
+                "{}: a:pPr with unparseable typed attributes; preserved unknown",
+                ctx.part
+            ),
+        );
     }
     let mut claimed_ppr = false;
     let cap = {
@@ -2668,11 +2745,20 @@ fn build_paragraph(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Paragraph
         })
         .count();
     if candidates != typed_runs {
-        ctx.invalid_value(format!(
-            "{}: run with no loss-free lift (structured a:t or unusable a:fld); \
-             preserved unknown",
-            ctx.part
-        ));
+        // Element-scoped; `attr` names the run-candidate alternation
+        // because this count comparison cannot know *which* of the
+        // paragraph's run children failed its lift trial, only that at
+        // least one did.
+        ctx.invalid_value(
+            "a:r|a:br|a:fld",
+            String::new(),
+            InvalidValueHandling::ElementSkipped,
+            format!(
+                "{}: run with no loss-free lift (structured a:t or unusable a:fld); \
+                 preserved unknown",
+                ctx.part
+            ),
+        );
     }
     let props = cap
         .typed
@@ -2702,10 +2788,16 @@ fn build_txbody(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> TextBody {
     let bodypr_node = txbody_bodypr_node(tree, &ctx.ns, at.node);
     let bodypr_ok = bodypr_node.is_some_and(|n| body_pr_attr_fields(tree, n).is_some());
     if bodypr_node.is_some() && !bodypr_ok {
-        ctx.invalid_value(format!(
-            "{}: a:bodyPr with unparseable typed attributes; preserved unknown",
-            ctx.part
-        ));
+        // Element-scoped, same reasoning as the `a:xfrm` site above.
+        ctx.invalid_value(
+            "a:bodyPr",
+            String::new(),
+            InvalidValueHandling::ElementSkipped,
+            format!(
+                "{}: a:bodyPr with unparseable typed attributes; preserved unknown",
+                ctx.part
+            ),
+        );
     }
     let mut claimed_bodypr = false;
     let cap = {
@@ -2795,11 +2887,19 @@ fn build_pic(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<Picture>
     let (image_rel, image_link) = mine_blip_rels(tree, ctx, at.node);
     if image_rel.is_none() {
         // The lift table marks r:embed required; its absence is an
-        // anomaly worth a diagnostic (the picture still lifts, framed).
-        ctx.invalid_value(format!(
-            "{}: p:pic without a:blip@r:embed (required by the lift table)",
-            ctx.part
-        ));
+        // anomaly worth a diagnostic (the picture still lifts, framed --
+        // `image_rel: None` is the modeled default the record's
+        // `attribute_ignored_default_used` handling names; `raw: ""`
+        // because the attribute is absent, not malformed).
+        ctx.invalid_value(
+            "a:blip/@r:embed",
+            String::new(),
+            InvalidValueHandling::AttributeIgnoredDefaultUsed,
+            format!(
+                "{}: p:pic without a:blip@r:embed (required by the lift table)",
+                ctx.part
+            ),
+        );
     }
     let mut saw_sppr = false;
     let cap = {
@@ -2907,11 +3007,20 @@ fn build_graphic_frame(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Optio
     let graphic_ref = match mine_graphic_uri(tree, ctx, at.node) {
         Some(uri) => Some(GraphicRef { uri }),
         None => {
-            ctx.invalid_value(format!(
-                "{}: p:graphicFrame without a parseable a:graphic/a:graphicData@uri \
-                 (required by the lift table)",
-                ctx.part
-            ));
+            // `graphic_ref: None` is the modeled default; `raw: ""`
+            // because the trial (`mine_graphic_uri`) conflates absent,
+            // undecodable, and structurally missing ancestors -- no
+            // single authored value is recoverable here.
+            ctx.invalid_value(
+                "a:graphic/a:graphicData/@uri",
+                String::new(),
+                InvalidValueHandling::AttributeIgnoredDefaultUsed,
+                format!(
+                    "{}: p:graphicFrame without a parseable a:graphic/a:graphicData@uri \
+                     (required by the lift table)",
+                    ctx.part
+                ),
+            );
             None
         }
     };
@@ -2934,10 +3043,16 @@ fn build_graphic_frame(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Optio
     };
     ctx.note_bag(&cap);
     if !claimed && find_child(tree, &ctx.ns, at.node, Family::Pml, b"xfrm").is_some() {
-        ctx.invalid_value(format!(
-            "{}: p:graphicFrame/p:xfrm with unparseable typed attributes; preserved unknown",
-            ctx.part
-        ));
+        // Element-scoped, same reasoning as the `a:xfrm` site above.
+        ctx.invalid_value(
+            "p:graphicFrame/p:xfrm",
+            String::new(),
+            InvalidValueHandling::ElementSkipped,
+            format!(
+                "{}: p:graphicFrame/p:xfrm with unparseable typed attributes; preserved unknown",
+                ctx.part
+            ),
+        );
     }
     let mut xfrm = None;
     for ct in &cap.typed {
@@ -3225,10 +3340,19 @@ fn mine_sld_sz(
 ) -> Option<SizeEmu> {
     let node = find_child(tree, ns, root, Family::Pml, b"sldSz")?;
     let (attrs, _) = elem_parts(tree, node)?;
+    // Returning `None` sends every consumer to its own default slide
+    // size, which is exactly `attribute_ignored_default_used`; `raw`
+    // carries the authored text when one exists (present-but-unparseable),
+    // `""` when the attribute is absent.
     let cx = match parse_num::<i64>(attrs, b"cx") {
         Some(Some(v)) => v,
         _ => {
             diags.push(Diagnostic::InvalidValue {
+                part: part_name.to_string(),
+                attr: "p:sldSz/@cx".to_string(),
+                raw: attr_raw_text(attrs, b"cx"),
+                handling: InvalidValueHandling::AttributeIgnoredDefaultUsed,
+                clamped_to: None,
                 detail: format!("{part_name}: p:sldSz missing/unparseable @cx"),
             });
             return None;
@@ -3238,6 +3362,11 @@ fn mine_sld_sz(
         Some(Some(v)) => v,
         _ => {
             diags.push(Diagnostic::InvalidValue {
+                part: part_name.to_string(),
+                attr: "p:sldSz/@cy".to_string(),
+                raw: attr_raw_text(attrs, b"cy"),
+                handling: InvalidValueHandling::AttributeIgnoredDefaultUsed,
+                clamped_to: None,
                 detail: format!("{part_name}: p:sldSz missing/unparseable @cy"),
             });
             return None;
@@ -3290,7 +3419,17 @@ fn mine_sld_id_lst(
             .find(|a| matches!(ns.attr_family(child, &a.name), Some((Family::Rel, b"id"))))
             .and_then(|a| attr_value(&a.value_raw).ok());
         if r_id.is_none() {
+            // The entry is still pushed with `r_id: None` (the modeled
+            // default -- non-navigable, never dropped), so this is
+            // `attribute_ignored_default_used`, not `element_skipped`;
+            // `raw: ""` because absent and unresolvable are conflated by
+            // the namespace-family find above.
             diags.push(Diagnostic::InvalidValue {
+                part: part_name.to_string(),
+                attr: "p:sldId/@r:id".to_string(),
+                raw: String::new(),
+                handling: InvalidValueHandling::AttributeIgnoredDefaultUsed,
+                clamped_to: None,
                 detail: format!(
                     "{part_name}: p:sldId (ordinal {ordinal}) missing/unresolvable r:id"
                 ),
@@ -3349,7 +3488,14 @@ fn mine_sld_master_id_lst(
             .find(|a| matches!(ns.attr_family(child, &a.name), Some((Family::Rel, b"id"))))
             .and_then(|a| attr_value(&a.value_raw).ok());
         if r_id.is_none() {
+            // Same `attribute_ignored_default_used`/`raw: ""` reasoning
+            // as `mine_sld_id_lst`'s own r:id site.
             diags.push(Diagnostic::InvalidValue {
+                part: part_name.to_string(),
+                attr: "p:sldMasterId/@r:id".to_string(),
+                raw: String::new(),
+                handling: InvalidValueHandling::AttributeIgnoredDefaultUsed,
+                clamped_to: None,
                 detail: format!(
                     "{part_name}: p:sldMasterId (ordinal {ordinal}) missing/unresolvable r:id"
                 ),
@@ -3396,7 +3542,14 @@ fn mine_notes_master_id(
         .find(|a| matches!(ns.attr_family(child, &a.name), Some((Family::Rel, b"id"))))
         .and_then(|a| attr_value(&a.value_raw).ok());
     if r_id.is_none() {
+        // Same `attribute_ignored_default_used`/`raw: ""` reasoning as
+        // `mine_sld_id_lst`'s own r:id site.
         diags.push(Diagnostic::InvalidValue {
+            part: part_name.to_string(),
+            attr: "p:notesMasterId/@r:id".to_string(),
+            raw: String::new(),
+            handling: InvalidValueHandling::AttributeIgnoredDefaultUsed,
+            clamped_to: None,
             detail: format!("{part_name}: p:notesMasterId missing/unresolvable r:id"),
         });
     }

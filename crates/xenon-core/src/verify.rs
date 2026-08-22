@@ -193,10 +193,28 @@
 //! the honest fraction instead (see the `Oracles` construction below),
 //! matching the "no fabricated `ran` result" discipline every earlier
 //! round already kept even while landing real geometry/taxonomy
-//! detectors of its own. `invalid-value` and `autofit-mismatch` -- two of
-//! the other three classes this round's own enum widening added -- get no
-//! detector here: see each variant's own doc comment in
+//! detectors of its own. `autofit-mismatch` -- one of
+//! the other three classes this round's own enum widening added -- gets no
+//! detector here: see its variant's own doc comment in
 //! `xenon_verify::diagnostic` for its exact unwired state.
+//!
+//! **A later round's own addition: `invalid-value`** (the dominant
+//! failure class of spec06.tex's "Semantic-oracle check enumeration (the
+//! 42)" value-validation rows), the fourth widened `DiagnosticClass`
+//! variant to go live -- an upstream-mapping pass like `duplicate-id`,
+//! not a fresh detector like `placeholder-orphan`: both
+//! `xenon_model::diag::Diagnostic::InvalidValue` (package-open rows +
+//! per-part lift anomalies) and `xenon_anim::diag::Diagnostic::
+//! InvalidValue` (AC-REQ-11 clock-value clamps) now carry Appendix E's
+//! own structured `{attr, raw, handling, clamped_to}` dictionary at their
+//! emission sites, and [`map_invalid_value`] surfaces all three streams
+//! (package-open, per-slide lift, per-slide timing compile) as real
+//! `DiagnosticClass::InvalidValue` records -- see that function's own doc
+//! comment for the attribution rules, and note what this deliberately is
+//! **not**: the enumerated sem-14..30/37..42 value *checks* themselves
+//! (rot-in-range, run-size bounds, color-hex parses, ...) are still
+//! unimplemented upstream -- this pass reports what the open/lift/compile
+//! paths already diagnose, it does not add new validation.
 //!
 //! **A later round's own addition: `placeholder-orphan` (sem-08..10 of
 //! spec06.tex's "Semantic-oracle check enumeration (the 42)")**, the
@@ -243,8 +261,9 @@
 //! [`collect_media_poster_diagnostics`]); every oracle still reports
 //! `status: not_run`
 //! (`geometry`/`perceptual` both still plain `not_implemented`/
-//! `raster:false`; `semantic` now names its real 1-of-42 fraction in its
-//! own `reason` string -- see this round's own addition, above -- but
+//! `raster:false`; `semantic` names its real wired fraction in its
+//! own `reason` string -- see the `Oracles` construction below for the
+//! current honest count and what it deliberately excludes -- but
 //! stays `not_run`, never a fabricated `ran`);
 //! `fontset_fp` (still hardcoded `"unset"` -- no fontset-fingerprint
 //! computation exists anywhere in this workspace yet); the input
@@ -260,11 +279,12 @@
 
 use std::collections::BTreeMap;
 
+use xenon_anim::diag::Diagnostic as AnimDiagnostic;
 use xenon_anim::node::{compile_timing, EffectClassification, TimingNode};
 use xenon_layout::color::ResolvedColor;
 use xenon_layout::geometry::{resolve_shape_rects, ResolvedRect};
 use xenon_layout::placeholder::resolve_placeholder_property;
-use xenon_model::diag::Diagnostic as ModelDiagnostic;
+use xenon_model::diag::{Diagnostic as ModelDiagnostic, InvalidValueHandling};
 use xenon_model::lift::lift_part;
 use xenon_model::package::Package;
 use xenon_model::tree::{Shape, ShapeNode, ShapeTree};
@@ -453,6 +473,93 @@ fn map_duplicate_id(part: &str, cnvpr_id: u32, ordinal: u32, slide_number: u32) 
         DiagnosticClass::DuplicateId,
         Severity::Warning,
         slide_number,
+        object_id,
+        None,
+        message,
+    )
+    .with_detail(detail)
+}
+
+/// Appendix E's own 256-byte cap on the `invalid-value` detail
+/// dictionary's `raw` field ("capped 256 bytes, escaped" -- escaping is
+/// [`JsonValue`]'s serializer's job, the cap is this function's).
+/// Truncation backs off to the nearest char boundary so the capped string
+/// stays valid UTF-8 (a mid-scalar cut would be a panic in the slice and
+/// mojibake on the wire); the cap therefore lands at *at most* 256 bytes,
+/// occasionally 1..3 short, which is the only reading that satisfies both
+/// "capped 256 bytes" and "escaped [i.e. still well-formed text]" at once.
+fn cap_raw_256(raw: &str) -> &str {
+    if raw.len() <= 256 {
+        return raw;
+    }
+    let mut end = 256;
+    while !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    &raw[..end]
+}
+
+/// Map one upstream, already-computed `invalid-value` diagnostic --
+/// [`ModelDiagnostic::InvalidValue`] (package-open + per-part lift time)
+/// or [`AnimDiagnostic::InvalidValue`] (per-slide timing-compile time),
+/// both carrying the identical structured field set -- into this crate's
+/// own SPEC-06 [`DiagnosticClass::InvalidValue`] taxonomy record
+/// (Appendix E's own detail dictionary, `appendix/appE.tex:362-363`:
+/// `attr`/`raw`/`handling` required, `clamped_to` required exactly when
+/// `handling == "clamped"` -- the `Option` encodes that presence rule
+/// directly, and the upstream emission sites' own field invariant is
+/// "`Some` iff clamped", so this function adds the key exactly when the
+/// dictionary requires it and never otherwise). This is the same
+/// "detection site is upstream, reporting contract lives here" split
+/// [`map_broken_reference`]/[`map_duplicate_id`] already document, closing
+/// the "second, separate integration slice" `xenon_verify::diagnostic`'s
+/// own top-of-file doc comment left open for this class.
+///
+/// `object_id` uses [`ObjectId::derive_part`] (a part-level identity):
+/// every upstream `invalid-value` is an *attribute/element* anomaly of a
+/// part's content, not a fact about one addressable shape -- several
+/// sites fire before any shape id exists at all (a rels row, a
+/// content-types row, `p:sldSz`), and the lift-time sites that do fire
+/// mid-shape deliberately do not carry a shape identity (threading one
+/// through every emission site would restructure the whole lift pass for
+/// a field DX-INV-2 does not demand here). The same part-level-identity
+/// reading [`map_broken_reference`]'s own doc comment already applies to
+/// its own non-shape diagnostic. `slide` is the caller's own attribution:
+/// the real slide number for per-slide lift/timing diagnostics, the
+/// `slide_of_part` lookup (0 = document-level when absent, Appendix E's
+/// own convention) for package-open ones.
+///
+/// Severity is fixed `info` (Appendix E's "Severity policy rationale":
+/// "the producer's bug, absorbed safely; escalation would punish the
+/// wrong party"); no `hint` (the "Class quick-reference" card lists
+/// `invalid-value`'s hint action as `none`); no `geometry` (no rect
+/// exists for a non-shape anomaly -- same `None` posture
+/// [`map_broken_reference`]/[`map_duplicate_id`] already take).
+fn map_invalid_value(
+    part: &str,
+    attr: &str,
+    raw: &str,
+    handling: InvalidValueHandling,
+    clamped_to: Option<&str>,
+    message: &str,
+    slide: u32,
+) -> Diagnostic {
+    let object_id = ObjectId::derive_part(part);
+    let mut detail = vec![
+        ("attr".to_string(), JsonValue::str(attr)),
+        ("raw".to_string(), JsonValue::str(cap_raw_256(raw))),
+        (
+            "handling".to_string(),
+            JsonValue::str(handling.as_str()),
+        ),
+    ];
+    if let Some(clamped_to) = clamped_to {
+        detail.push(("clamped_to".to_string(), JsonValue::str(clamped_to)));
+    }
+    Diagnostic::new(
+        DiagnosticClass::InvalidValue,
+        Severity::Info,
+        slide,
         object_id,
         None,
         message,
@@ -1582,6 +1689,39 @@ pub fn verify_package_cancellable(
         }
     }
 
+    // `invalid-value`, package-open half: every structured
+    // `ModelDiagnostic::InvalidValue` `Package::open` already found
+    // (malformed content-types/rels rows, A14 role/type disagreements),
+    // mapped package-wide the same way the `broken-reference` pass above
+    // maps its own open-time diagnostics -- see `map_invalid_value`'s own
+    // doc comment for the slide-attribution rule (a slide part's own
+    // anomaly gets its real slide number; anything else is document-level
+    // 0).
+    if wants(checks, DiagnosticClass::InvalidValue) {
+        for d in package.diagnostics() {
+            if let ModelDiagnostic::InvalidValue {
+                part,
+                attr,
+                raw,
+                handling,
+                clamped_to,
+                detail,
+            } = d
+            {
+                let slide = slide_of_part.get(part.as_str()).copied().unwrap_or(0);
+                diagnostics.push(map_invalid_value(
+                    part,
+                    attr,
+                    raw,
+                    *handling,
+                    clamped_to.as_deref(),
+                    detail,
+                    slide,
+                ));
+            }
+        }
+    }
+
     for (idx0, name) in names.iter().enumerate() {
         // API-REQ-24's poll point, placed before this slide's own work so a
         // cancel observed here costs nothing more (mirrors
@@ -1628,25 +1768,102 @@ pub fn verify_package_cancellable(
                 diagnostics.push(map_duplicate_id(part, *cnvpr_id, *ordinal, slide_number));
             }
         }
+        // `invalid-value`, per-slide lift half: every structured
+        // `ModelDiagnostic::InvalidValue` this part's own lift pass just
+        // pushed into `lift_diags` (undecodable/unparseable attributes,
+        // elements preserved unknown -- see `xenon_model::lift`'s own
+        // emission sites), mapped with this slide's real number. The
+        // variant's own `part` field is used rather than the loop's
+        // `name` binding only for honesty of source (they are the same
+        // string here by construction -- `lift_part` stamps `ctx.part`
+        // from the same `name` this loop passed it).
+        if wants(checks, DiagnosticClass::InvalidValue) {
+            for d in &lift_diags {
+                if let ModelDiagnostic::InvalidValue {
+                    part,
+                    attr,
+                    raw,
+                    handling,
+                    clamped_to,
+                    detail,
+                } = d
+                {
+                    diagnostics.push(map_invalid_value(
+                        part,
+                        attr,
+                        raw,
+                        *handling,
+                        clamped_to.as_deref(),
+                        detail,
+                        slide_number,
+                    ));
+                }
+            }
+        }
         // SPEC-08 AC-REQ-4/6's animEffect-filter sub-case of the
         // `unsupported-feature` registry row: reuse `xenon_anim`'s own
         // timing compiler (the same one `Engine::compile_timeline` calls
         // via `compile_slide_timing`) over this slide's *already-lifted*
         // `root_unknown`/`tree`, so this pass costs no second lift. Its
-        // own diagnostics list is intentionally not merged into this
-        // report -- `collect_unsupported_anim_effects` re-derives exactly
-        // the record shape this class needs from the returned tree
-        // instead (see that function's own doc comment).
-        if wants(checks, DiagnosticClass::UnsupportedFeature) {
+        // own diagnostics list is *mostly* not merged into this report --
+        // `collect_unsupported_anim_effects` re-derives exactly the
+        // record shape the `unsupported-feature` class needs from the
+        // returned tree instead (see that function's own doc comment) --
+        // with one deliberate exception: the compiler's own structured
+        // `AnimDiagnostic::InvalidValue` records (AC-REQ-11's clock-value
+        // clamps) are this workspace's only source for the
+        // `invalid-value` class's timing half, so those, and only those,
+        // are mapped through `map_invalid_value` here. The compile runs
+        // when either consuming class wants it; each consumer stays
+        // gated on its own class.
+        let wants_unsupported_feature = wants(checks, DiagnosticClass::UnsupportedFeature);
+        let wants_invalid_value = wants(checks, DiagnosticClass::InvalidValue);
+        if wants_unsupported_feature || wants_invalid_value {
             let mut anim_diags = Vec::new();
-            if let Some(timing_root) = compile_timing(
+            let timing_root = compile_timing(
                 &lifted.root_unknown,
                 name,
                 &lifted.tree,
                 xml_limits,
                 &mut anim_diags,
-            ) {
-                collect_unsupported_anim_effects(&timing_root, slide_number, &mut diagnostics);
+            );
+            if wants_unsupported_feature {
+                if let Some(timing_root) = &timing_root {
+                    collect_unsupported_anim_effects(timing_root, slide_number, &mut diagnostics);
+                }
+            }
+            if wants_invalid_value {
+                for d in &anim_diags {
+                    if let AnimDiagnostic::InvalidValue {
+                        attr,
+                        raw,
+                        handling,
+                        clamped_to,
+                        detail,
+                    } = d
+                    {
+                        // `name` (this slide part) is the mapped record's
+                        // part identity: a timing diagnostic is an anomaly
+                        // of this slide part's own `p:timing` content.
+                        // `UnparseableClockValue`/`UnresolvedPercentage-
+                        // ClockValue` are deliberately *not* mapped: their
+                        // handling is "kept raw, compiled opaque", which
+                        // is none of Appendix E's closed three
+                        // (`attribute_ignored_default_used`/`clamped`/
+                        // `element_skipped`) -- forcing them under one of
+                        // those spellings would fabricate a handling the
+                        // engine did not perform.
+                        diagnostics.push(map_invalid_value(
+                            name,
+                            attr,
+                            raw,
+                            *handling,
+                            clamped_to.as_deref(),
+                            detail,
+                            slide_number,
+                        ));
+                    }
+                }
             }
         }
 
@@ -1786,17 +2003,35 @@ pub fn verify_package_cancellable(
             // has no partial form (no fraction field, no per-check list --
             // `ran(findings)` asserts the *whole* battery ran), and
             // flipping it here would claim all 42 of spec06.tex's
-            // "Semantic-oracle check enumeration" checks executed when
-            // only sem-11 (`duplicate-id`, via `map_duplicate_id`) is
-            // real. The same "no fabricated `ran` result" discipline this
+            // "Semantic-oracle check enumeration" checks executed. The
+            // same "no fabricated `ran` result" discipline this
             // module's own top-of-file doc comment already states for
             // every oracle, even after seven real geometry/taxonomy
-            // detectors landed with no `ran` flip -- this widening keeps
-            // that precedent rather than breaking it for one more class.
-            // The `reason` string is the honest fraction, not a fixed
-            // enum value from Appendix E's own (stale, pre-widening)
-            // condensed schema.
-            semantic: OracleSection::not_run("not_implemented:1/42 (sem-11 duplicate-id wired)"),
+            // detectors landed with no `ran` flip. The `reason` string is
+            // the honest fraction, not a fixed enum value from Appendix
+            // E's own (stale, pre-widening) condensed schema.
+            //
+            // The fraction counts battery rows whose *named assertion*
+            // has a real end-to-end reporting path, strictly scored:
+            // sem-10 ("orphan placeholders flagged" --
+            // `detect_placeholder_orphans`; sem-08/09's idx-uniqueness
+            // and legal-enum checks are NOT wired, so the earlier round's
+            // own "sem-08..10" framing is deliberately not repeated here)
+            // and sem-11 ("cNvPr ids unique per part" --
+            // `map_duplicate_id`). The `invalid-value` mapping pass
+            // (`map_invalid_value`) is named separately, not counted: it
+            // surfaces what open/lift/timing-compile already diagnose,
+            // while the enumerated value checks those rows assert
+            // (sem-14..30/37..42) remain unimplemented -- counting the
+            // channel as checks would fabricate coverage. (This string
+            // previously read "1/42 (sem-11 duplicate-id wired)": stale
+            // after `placeholder-orphan` landed; corrected here in the
+            // same round that wired `invalid-value` rather than left to
+            // drift another round.)
+            semantic: OracleSection::not_run(
+                "not_implemented:2/42 (sem-10 placeholder-orphan, sem-11 duplicate-id wired; \
+                 invalid-value channel live, its enumerated checks not)",
+            ),
             geometry: OracleSection::not_run("not_implemented"),
             perceptual: OracleSection::not_run("raster:false"),
         },
@@ -2010,6 +2245,54 @@ mod tests {
         assert_eq!(
             finding.object_id, mongolian_rect.id,
             "the finding must target the real Mongolian shape's own ObjectId, not the Latin one"
+        );
+    }
+
+    /// [`cap_raw_256`]'s own contract (Appendix E: "`raw` (required;
+    /// capped 256 bytes, escaped)"): strings at or under the cap pass
+    /// through unchanged.
+    #[test]
+    fn cap_raw_256_passes_short_strings_through_unchanged() {
+        assert_eq!(cap_raw_256("short"), "short");
+        assert_eq!(cap_raw_256(""), "");
+        let exactly_256 = "x".repeat(256);
+        assert_eq!(cap_raw_256(&exactly_256), exactly_256);
+    }
+
+    /// A long all-ASCII string (one byte per char, so no char-boundary
+    /// back-off is ever needed) truncates to exactly 256 bytes.
+    #[test]
+    fn cap_raw_256_truncates_a_long_ascii_string_to_exactly_256_bytes() {
+        let long = "y".repeat(300);
+        let capped = cap_raw_256(&long);
+        assert_eq!(capped.len(), 256);
+        assert_eq!(capped, "y".repeat(256));
+    }
+
+    /// The char-boundary back-off this function's own doc comment
+    /// describes, exercised for real: 90 repeats of the 3-byte U+20AC
+    /// (EURO SIGN) is 270 bytes, and byte offset 256 falls mid-scalar
+    /// (256 is not a multiple of 3) -- the cap must back off to the
+    /// nearest real boundary (255, 85 whole scalars) rather than panic
+    /// in the slice or emit a truncated/invalid UTF-8 tail.
+    #[test]
+    fn cap_raw_256_backs_off_to_a_char_boundary_never_splitting_a_multibyte_scalar() {
+        let long: String = std::iter::repeat('\u{20AC}').take(90).collect();
+        assert_eq!(long.len(), 270, "90 * 3-byte scalars");
+        let capped = cap_raw_256(&long);
+        assert!(capped.len() <= 256, "must never exceed the cap: {}", capped.len());
+        assert!(
+            long.is_char_boundary(capped.len()),
+            "must land on a real char boundary, not mid-scalar"
+        );
+        assert!(
+            capped.chars().all(|c| c == '\u{20AC}'),
+            "every char in the capped output must still be a whole, valid scalar: {capped:?}"
+        );
+        assert_eq!(
+            capped.len(),
+            255,
+            "85 whole 3-byte scalars fit at or under 256 bytes; the 86th does not"
         );
     }
 }

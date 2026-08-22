@@ -23,8 +23,14 @@
 //! and [`append_override`]'s own doc comment for exactly how little of the
 //! part this touches.
 
-use crate::diag::Diagnostic;
+use crate::diag::{Diagnostic, InvalidValueHandling};
 use xenon_xml::rawtree::{RawKind, RawTree};
+
+/// The one OPC member with a fixed name and no part form — used as the
+/// `part` field of this module's own `invalid-value` diagnostics (a
+/// malformed row here is an anomaly *of* `[Content_Types].xml` itself,
+/// not of any part it declares).
+const CONTENT_TYPES_PART: &str = "[Content_Types].xml";
 
 /// One `<Default Extension=… ContentType=…/>` row, verbatim, file order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,7 +127,23 @@ impl ContentTypeMap {
                                 content_type,
                             });
                         }
-                        _ => diags.push(Diagnostic::InvalidValue {
+                        // `attr` names the first missing/undecodable
+                        // required attribute in ECMA declaration order
+                        // (unprefixed path — the content-types vocabulary
+                        // is authored in the default namespace, no
+                        // prefix); `raw: ""` because `attr_utf8`'s `None`
+                        // covers absent and non-UTF-8 alike, so no usable
+                        // authored value exists to carry.
+                        (ext, _) => diags.push(Diagnostic::InvalidValue {
+                            part: CONTENT_TYPES_PART.to_string(),
+                            attr: if ext.is_none() {
+                                "Default/@Extension".to_string()
+                            } else {
+                                "Default/@ContentType".to_string()
+                            },
+                            raw: String::new(),
+                            handling: InvalidValueHandling::ElementSkipped,
+                            clamped_to: None,
                             detail: String::from(
                                 "content-types Default row missing Extension/ContentType",
                             ),
@@ -138,7 +160,18 @@ impl ContentTypeMap {
                                 content_type,
                             });
                         }
-                        _ => diags.push(Diagnostic::InvalidValue {
+                        // Same first-missing-attribute naming rule as the
+                        // Default arm above.
+                        (part, _) => diags.push(Diagnostic::InvalidValue {
+                            part: CONTENT_TYPES_PART.to_string(),
+                            attr: if part.is_none() {
+                                "Override/@PartName".to_string()
+                            } else {
+                                "Override/@ContentType".to_string()
+                            },
+                            raw: String::new(),
+                            handling: InvalidValueHandling::ElementSkipped,
+                            clamped_to: None,
                             detail: String::from(
                                 "content-types Override row missing PartName/ContentType",
                             ),

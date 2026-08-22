@@ -12,7 +12,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use xenon_model::content_types::{ContentTypeMap, CtResolution};
-use xenon_model::diag::Diagnostic;
+use xenon_model::diag::{Diagnostic, InvalidValueHandling};
 use xenon_model::package::{OoxmlVariant, Package, PackageError};
 use xenon_opc::container::OpcLimits;
 use xenon_xml::guard::XmlLimits;
@@ -454,11 +454,15 @@ fn role_type_mismatch_emits_invalid_value_naming_both() {
     assert!(
         pkg.diagnostics().iter().any(|d| matches!(
             d,
-            Diagnostic::InvalidValue { detail }
+            Diagnostic::InvalidValue { part, attr, raw, handling, detail, .. }
                 if detail.contains("/ppt/slides/slide2.xml")
                     && detail.contains("\"slide\"")
                     && detail.contains("application/xml")
                     && detail.contains(expected)
+                    && part == "/ppt/slides/slide2.xml"
+                    && attr == "Default/@ContentType"
+                    && raw == "application/xml"
+                    && *handling == InvalidValueHandling::AttributeIgnoredDefaultUsed
         )),
         "expected a role/type mismatch diagnostic; got {:?}",
         pkg.diagnostics()

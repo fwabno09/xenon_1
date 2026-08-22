@@ -39,7 +39,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::diag::Diagnostic;
+use crate::diag::{Diagnostic, InvalidValueHandling};
 use xenon_xml::rawtree::{RawAttr, RawKind, RawTree};
 
 /// The package-level rels source (`/_rels/.rels` edges hang off the
@@ -235,8 +235,27 @@ pub(crate) fn parse_rels_tree(
         let target_raw = attr_utf8(attrs, b"Target");
         let (id, type_uri, target_raw) = match (id, type_uri, target_raw) {
             (Some(i), Some(t), Some(g)) => (i, t, g),
-            _ => {
+            // `attr` names the first missing/undecodable required
+            // attribute in OPC declaration order (unprefixed — the
+            // relationships vocabulary is authored in the default
+            // namespace); `raw: ""` because `attr_utf8`'s `None` covers
+            // absent and non-UTF-8 alike. `part` is the *source* part
+            // whose rels stream carries the row, the same subject-not-
+            // carrier convention `Diagnostic::BrokenReference::source`
+            // already uses.
+            (id, type_uri, _) => {
                 diags.push(Diagnostic::InvalidValue {
+                    part: source.to_string(),
+                    attr: if id.is_none() {
+                        "Relationship/@Id".to_string()
+                    } else if type_uri.is_none() {
+                        "Relationship/@Type".to_string()
+                    } else {
+                        "Relationship/@Target".to_string()
+                    },
+                    raw: String::new(),
+                    handling: InvalidValueHandling::ElementSkipped,
+                    clamped_to: None,
                     detail: format!("rels row missing Id/Type/Target in {source} rels"),
                 });
                 continue;
@@ -247,6 +266,11 @@ pub(crate) fn parse_rels_tree(
             Some("External") => RelMode::External,
             Some(other) => {
                 diags.push(Diagnostic::InvalidValue {
+                    part: source.to_string(),
+                    attr: "Relationship/@TargetMode".to_string(),
+                    raw: other.to_string(),
+                    handling: InvalidValueHandling::AttributeIgnoredDefaultUsed,
+                    clamped_to: None,
                     detail: format!("unknown TargetMode \"{other}\" treated as Internal"),
                 });
                 RelMode::Internal
