@@ -76,14 +76,60 @@
   subtitle, nothing else), and within that band the composite prefers
   the upright version by 0.24 meanabs.
 
-  So the property itself was measured rather than argued. Fitting the
-  per-row ink centroid over that band gives a slant of **-0.529 dx/dy
-  (-27.9 degrees) for PowerPoint, -0.085 (-4.8 degrees) for the old
-  upright render, and -0.564 (-29.4 degrees) for the new one** --
-  slant error falls from 0.444 to 0.035, a **12.7x improvement** on the
-  exact property `@i` controls. The composite's +0.07 is sub-pixel
-  alignment between two differently-drawn italics, not a structural
-  regression; `blurabs` moving +0.001 says the same thing.
+  So the property itself was measured rather than argued -- but the
+  FIRST attempt at that measurement was unsound, and the corrected
+  figures are below.
+
+  **Withdrawn**: a per-row ink-centroid regression over the band, which
+  reported PowerPoint at -0.529 dx/dy (-27.9 deg) and the new render at
+  -0.564 (-29.4 deg), i.e. "slant matched, 12.7x improvement". It does
+  not replicate -- a second implementation of the same idea, on the same
+  window, read -1.294 and -0.883. The estimator is the problem, not the
+  implementations: a whole-line row centroid measures where each row's
+  ink happens to sit, which is dominated by WHICH GLYPHS occupy that row
+  (ascender / x-height / descender bands hold different glyphs with
+  different natural centres), not by glyph shear. Both readings are also
+  physically impossible for text italic, which is ~10-15 deg; -27.9 and
+  -52 deg are not slants any italic face has. **A figure outside the
+  physically plausible range should have been caught before it was
+  reported.**
+
+  **Corrected, by asking the question directly**: what ADDITIONAL shear,
+  applied to our render, best aligns it to PowerPoint's? Every ink pixel
+  participates, intensity is correlated continuously (so no ink
+  threshold enters), and each candidate shear is slid to its best
+  horizontal offset before scoring by normalised cross-correlation
+  (`scratchpad/g3/shear_sweep.py`). Two controls calibrate it:
+
+  | measurement | extra shear needed | expected |
+  |---|---|---|
+  | title band, upright in both (control) | **-1.11 deg** | ~0 -> noise floor ~1 deg |
+  | subtitle, our PRE-FIX upright render (control) | **-11.94 deg** | ~ -12, the full italic angle |
+  | subtitle, our POST-FIX italic render | **-2.89 deg** | 0 if we matched |
+
+  So slant error falls **11.94 deg -> 2.89 deg, a 4.1x reduction**, and
+  our italic reaches ~76% of PowerPoint's angle. A real residual of
+  ~2.9 deg remains -- above the ~1 deg noise floor, so it is a genuine
+  under-slant, not measurement noise. The independent connected-
+  component stem-angle method agrees on the direction and the existence
+  of a residual (PowerPoint -12.14 deg, pre-fix +0.00, post-fix -7.27,
+  with an upright control reading +0.09), though at n=6-8 components its
+  point estimate is looser.
+
+  The change still clearly ships: the property went from 0% to ~76% of
+  target, and the composite's +0.07 is sub-pixel alignment between two
+  differently-drawn italics (`blurabs` +0.001 says the same). But
+  "matched" was wrong; "closed three quarters of the gap, residual
+  ~2.9 deg" is the honest statement.
+
+  **The residual has a plausible mechanism worth checking next**:
+  `FAUX_ITALIC_SKEW_KX` is `tan(12 deg)`, matching PowerPoint's measured
+  -12.14 deg -- but that constant applies only when NO real italic face
+  exists. Here a real `CARLITO_BOLD_ITALIC` face is selected, so the
+  painted slant is whatever that face's own outlines carry. If Carlito's
+  italic angle is shallower than the face PowerPoint used, that is the
+  residual, and it is a font-metrics question rather than a resolution
+  one.
 
   `cargo test -p xenon-core --lib`: **821 passed, 0 failed** (819 + 2).
   `render_e2e`: 88 passed / 4 failed, the same pre-existing four --
