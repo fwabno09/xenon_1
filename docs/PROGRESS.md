@@ -4,6 +4,75 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-forty-ninth run** (branch `fleet/group1`): **drop shadows now
+  follow the shape's silhouette**, not its bounding box — closing the
+  `paint_outer_shadow` limitation this branch has been reporting since
+  run 142.
+
+  **SEAM**: this touches `paint_outer_shadow`, a *shared* function, on
+  the manager's explicit approval after run 148 quantified it. Group 2 is
+  in `custGeom`/B.9 and Group 3 in text, so no sibling is adjacent.
+
+  **Measured**: slide 6 score 4.07 → **2.41**, SSIM 0.9460 → 0.9631,
+  threshold 6.100% → 3.874%, meanabs 3.934 → 2.004, spurious 7.18% →
+  **1.53%**. Slide 3 score 9.53 → 9.42, spurious 17.08% → 15.63%. Every
+  measure improved on both. Cumulative on slide 6 across this agent:
+  **12.58 → 2.41**, SSIM 0.8384 → 0.9631.
+
+  Per-shape mean-abs error on slide 6, the table that motivated the fix
+  and now measures it — **sum 137.5 → 64.5**:
+
+  | shape | before | after | shape | before | after |
+  |---|---|---|---|---|---|
+  | `pie` | 35.60 | **4.02** | `plaque` | 9.94 | **4.45** |
+  | `pentagon` | 34.55 | **11.79** | `diagStripe` | 4.03 | 2.82 |
+  | `teardrop` | 14.81 | **2.89** | others | — | unchanged |
+
+  **`PathKind::shadow_outline` is a dispatcher, not new geometry**: every
+  branch delegates to the accessor that already defines that kind's
+  outline, so a shadow can never disagree with the shape it falls from.
+  It returns `None` — preserving today's behaviour exactly — for
+  `Rect`/`RoundRect` (a rectangular shadow is already right),
+  `Ellipse`/`SmileyFace` (which already get *true elliptical* rings,
+  strictly better than a polygon approximation, so this **extends rather
+  than replaces** that path), the fill-less connectors, and `Bevel`/`Can`
+  whose union is not one polygon. For holed kinds the **outer** contour
+  is used: a shadow falls from the outline, and PowerPoint does not cast
+  light through the hole.
+
+  **The bug inside the fix, which is the interesting part.** After the
+  first working version `pie` went 35.60 → 4.02 and `pentagon` 34.55 →
+  11.79, but **`teardrop` did not move at all** — 14.81 both times.
+  Cause: outlines assembled by concatenating arcs carry *coincident
+  vertices at every join*, because each arc's first sample is the
+  previous arc's last. A zero-length edge has no normal, so
+  `polygon_offset_geometry` cannot derive a miter and rejects the whole
+  polygon — silently falling back to the rectangle. Harmless for filling,
+  fatal for offsetting. `dedup_consecutive` fixes it, and
+  `teardrop` then went 14.81 → **2.89**, `plaque` 9.94 → 4.45.
+  `shadow_outline_has_no_zero_length_edges` pins it across all eight
+  arc-built kinds, since the failure mode is silent: correct outline,
+  correct fill, rectangular shadow.
+
+  **Verified general, not fitted.** Per the manager's caution, checked
+  against presets this branch never authored:
+  `shadow_outline_covers_presets_this_branch_did_not_author` asserts
+  `diamond`/`triangle`/`pentagon`/`flowChartPunchedCard` get a real
+  silhouette *and* that it is the same vertex list they fill.
+  `pentagon` — untouched here — improved 34.55 → 11.79 in the render,
+  which is the empirical half of the same claim.
+
+  **No regressions**: `lo_oox_ThemeShapesReference` (the `smileyFace` /
+  `flowChartMagneticDisk` fixture, i.e. the one where the elliptical-ring
+  path matters) holds at **0.42 / SSIM 0.9951**, and `funnel` is
+  unchanged at 12.28.
+
+  **Slide 6's largest remaining item is now `pentagon` at 11.79**, an
+  order below where `pie` sat before this. Slide 3's residual is
+  dominated by presets that are still bounding boxes — `mathNotEqual`
+  70.7, `cloudCallout` 41.8, `wedgeRoundRectCallout` 36.1/16.4 — which is
+  where preset work should resume.
+
 - **Hundred-forty-eighth run** (branch `fleet/group1`): `teardrop` and
   `can` — **every `prstGeom` gap on `lo_sd_tdf114848` slide 6 is now
   closed** (all 16 shapes), and the residual there is no longer preset

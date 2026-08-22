@@ -2645,6 +2645,118 @@ impl PathKind {
         ])
     }
 
+    /// This kind's **outer silhouette** as a single closed polygon in the
+    /// shared centered `[-1,1]^2` local frame — the outline a drop shadow
+    /// should follow. `None` when the caller should keep its existing
+    /// non-polygon path.
+    ///
+    /// A dispatcher, not new geometry: every branch delegates to the
+    /// accessor that already defines that kind's outline, so a shadow can
+    /// never disagree with the shape it falls from.
+    ///
+    /// `None` in four deliberate cases:
+    /// - [`Self::Rect`]/[`Self::RoundRect`] — a rectangular shadow is
+    ///   already correct for them;
+    /// - [`Self::Ellipse`]/[`Self::SmileyFace`] — `crate::render` already
+    ///   paints those true *elliptical* rings, which are better than any
+    ///   polygon approximation, so this must not override them;
+    /// - the open, stroke-only connectors, which have no fill and so cast
+    ///   no silhouette shadow;
+    /// - multi-part kinds whose union is not one polygon
+    ///   ([`Self::Bevel`], whose silhouette is exactly its box anyway, and
+    ///   [`Self::Can`]), which keep the rectangular fallback rather than
+    ///   get a silhouette that is subtly wrong.
+    ///
+    /// For holed kinds the **outer** contour is returned: a drop shadow
+    /// falls from the shape's outline, and light does not pass through
+    /// the hole onto the shadow plane in PowerPoint's model.
+    /// Drop consecutive duplicate vertices, and any duplicate of the
+    /// first at the end.
+    ///
+    /// Outlines assembled by concatenating arcs carry these by
+    /// construction: each arc's first sample is the previous arc's last,
+    /// so `teardrop`, `plaque`, `donut` and the rest emit coincident
+    /// pairs at every join. That is harmless for **filling** — a
+    /// zero-length edge encloses no area — but fatal for **offsetting**,
+    /// because a zero-length edge has no well-defined normal, so
+    /// `crate::render`'s own `polygon_offset_geometry` cannot derive a
+    /// miter there and rejects the whole polygon. Cleaning them here is
+    /// what lets a shadow follow these silhouettes at all.
+    fn dedup_consecutive(mut pts: Vec<(f32, f32)>) -> Vec<(f32, f32)> {
+        const EPS: f32 = 1e-6;
+        let close = |a: (f32, f32), b: (f32, f32)| {
+            (a.0 - b.0).abs() <= EPS && (a.1 - b.1).abs() <= EPS
+        };
+        pts.dedup_by(|a, b| close(*a, *b));
+        while pts.len() > 1 {
+            let (first, last) = (pts[0], pts[pts.len() - 1]);
+            if close(first, last) {
+                pts.pop();
+            } else {
+                break;
+            }
+        }
+        pts
+    }
+
+    #[must_use]
+    pub fn shadow_outline(self, w: i64, h: i64) -> Option<Vec<(f32, f32)>> {
+        let outline = self.shadow_outline_raw(w, h)?;
+        let cleaned = Self::dedup_consecutive(outline);
+        (cleaned.len() >= 3).then_some(cleaned)
+    }
+
+    /// [`Self::shadow_outline`]'s per-kind dispatch, before the
+    /// duplicate-vertex cleanup that method applies.
+    fn shadow_outline_raw(self, w: i64, h: i64) -> Option<Vec<(f32, f32)>> {
+        match self {
+            // Already correct, or already better, without this.
+            PathKind::Rect
+            | PathKind::Ellipse
+            | PathKind::RoundRect { .. }
+            | PathKind::SmileyFace { .. }
+            // No fill, so no silhouette.
+            | PathKind::CurvedConnector2
+            | PathKind::CurvedConnector3 { .. }
+            | PathKind::CurvedConnector4 { .. }
+            | PathKind::CurvedConnector5 { .. }
+            | PathKind::BentConnector3 { .. }
+            | PathKind::BentConnector5 { .. }
+            // Union of several sub-paths; not one polygon.
+            | PathKind::Bevel { .. }
+            | PathKind::Can { .. } => None,
+            PathKind::RightArrow | PathKind::LeftArrow => {
+                self.arrow_points(w, h).map(|p| p.to_vec())
+            }
+            PathKind::Star5 { .. } | PathKind::Star4 { .. } => self.star_points(),
+            PathKind::Hexagon { .. } => self.hexagon_points(w, h),
+            PathKind::Snip1Rect { .. } | PathKind::Snip2SameRect { .. } => self.snip_points(w, h),
+            PathKind::Pie { .. } => self.pie_points(w, h),
+            PathKind::Teardrop { .. } => self.teardrop_points(w, h),
+            PathKind::BlockArc { .. } | PathKind::Plaque { .. } => self.arc_outline_points(w, h),
+            PathKind::Parallelogram { .. }
+            | PathKind::Corner { .. }
+            | PathKind::DiagStripe { .. }
+            | PathKind::HalfFrame { .. }
+            | PathKind::NotchedRightArrow { .. } => self.inset_polygon_points(w, h),
+            // Outer contour only -- see this method's own doc comment.
+            PathKind::Donut { .. }
+            | PathKind::Frame { .. }
+            | PathKind::NoSmoking { .. }
+            | PathKind::Funnel => self.ring_contours(w, h).and_then(|c| c.into_iter().next()),
+            PathKind::FlowChartMagneticDisk => self.disk_points(),
+            PathKind::CustomPolygon { .. } => self
+                .custom_polygon_local_points()
+                .map(|(pts, n)| pts[..n].to_vec()),
+            // Every remaining kind is a fixed straight-edge polygon --
+            // `diamond`, `triangle`, `pentagon`, the flow-chart family.
+            // These are the ones this agent did *not* author, and they
+            // are covered by the same dispatcher rather than by a
+            // separate path.
+            _ => self.polygon_points().map(<[(f32, f32)]>::to_vec),
+        }
+    }
+
     /// The **single**-contour outline of an arc-bearing preset that has
     /// no hole — [`Self::BlockArc`] and [`Self::Plaque`] — in the shared
     /// centered `[-1,1]^2` local frame. `None` for every other kind, or
@@ -5037,6 +5149,90 @@ mod tests {
             body.iter().any(|&(_, y)| y > 0.99),
             "the body must reach the bottom edge"
         );
+    }
+
+    /// The invariant that makes a silhouette shadow possible at all.
+    /// Arc-built outlines carry coincident vertices at every arc join by
+    /// construction; a zero-length edge has no normal, so
+    /// `polygon_offset_geometry` rejects the whole polygon and the shadow
+    /// silently falls back to a rectangle. That is exactly how `teardrop`
+    /// failed — its outline was correct and its shadow was still a box.
+    #[test]
+    fn shadow_outline_has_no_zero_length_edges() {
+        let kinds = [
+            PathKind::Teardrop { adj: 100_000 },
+            PathKind::Plaque { adj: 16_667 },
+            PathKind::Pie {
+                st_ang: 0,
+                en_ang: 16_200_000,
+            },
+            PathKind::Donut { adj: 25_000 },
+            PathKind::Funnel,
+            PathKind::NoSmoking { adj: 18_750 },
+            PathKind::BlockArc {
+                st_ang: 10_800_000,
+                i_st_ang: 0,
+                adj3: 25_000,
+            },
+            PathKind::FlowChartMagneticDisk,
+        ];
+        for kind in kinds {
+            let pts = kind.shadow_outline(1_357_322, 1_285_884).expect("outline");
+            assert!(pts.len() >= 3, "{kind:?} degenerate");
+            for i in 0..pts.len() {
+                let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+                let d = ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt();
+                assert!(
+                    d > 1e-6,
+                    "{kind:?} has a zero-length edge at vertex {i}: {a:?} -> {b:?}"
+                );
+            }
+        }
+    }
+
+    /// The fix must be **general**, not fitted to the presets this branch
+    /// authored. These four are untouched by it and must still get a real
+    /// silhouette rather than the rectangular fallback.
+    #[test]
+    fn shadow_outline_covers_presets_this_branch_did_not_author() {
+        for kind in [
+            PathKind::Diamond,
+            PathKind::Triangle,
+            PathKind::Pentagon,
+            PathKind::FlowChartPunchedCard,
+        ] {
+            let pts = kind.shadow_outline(1_000, 1_000).expect("outline");
+            assert!(pts.len() >= 3, "{kind:?} must have a real silhouette");
+            assert_eq!(
+                pts,
+                kind.polygon_points().expect("fixed list").to_vec(),
+                "{kind:?}'s shadow must follow the same vertices it fills"
+            );
+        }
+    }
+
+    /// Extending, not replacing: the kinds with a dedicated ring path
+    /// must stay on it. `Ellipse`/`SmileyFace` get true elliptical rings,
+    /// which are exact and better than any polygon approximation.
+    #[test]
+    fn shadow_outline_is_none_for_kinds_that_keep_their_own_rings() {
+        for kind in [
+            PathKind::Rect,
+            PathKind::Ellipse,
+            PathKind::RoundRect {
+                radius_pct1000: 16_667,
+            },
+            PathKind::SmileyFace { adj: 4_653 },
+            PathKind::CurvedConnector2,
+            PathKind::Bevel { adj: 12_500 },
+            PathKind::Can { adj: 25_000 },
+        ] {
+            assert_eq!(
+                kind.shadow_outline(1_000, 1_000),
+                None,
+                "{kind:?} must keep its existing shadow path"
+            );
+        }
     }
 
     #[test]

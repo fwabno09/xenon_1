@@ -987,7 +987,7 @@ fn paint_scene(
         // case this v1 slice does not paint at all).
         if let Some((_, shadow)) = shadows.iter().find(|(id, _)| *id == src.id) {
             if image.is_some() || gradient.is_some() || path_gradient.is_some() || fill.is_some() {
-                paint_outer_shadow(&mut backend, &quad, *kind, shadow, scale_fx);
+                paint_outer_shadow(&mut backend, &quad, *kind, shadow, scale_fx, src.local_ext);
             }
         }
         // Soft edges (`a:softEdge`): unlike `shadows` just above, this
@@ -1963,6 +1963,7 @@ fn paint_outer_shadow(
     kind: PathKind,
     shadow: &ShadowPaint,
     scale_fx: i64,
+    local_ext: (i64, i64),
 ) {
     if shadow.color.a == 0 {
         return; // fully transparent: nothing could ever paint
@@ -2046,24 +2047,40 @@ fn paint_outer_shadow(
             ),
         ],
     };
-    let fill_ring = |backend: &mut TinySkiaBackend, ring_quad: &QuadPath, paint: Rgba8| {
-        // Rect rings for every polygon kind (v1 scope, see the doc
-        // comment); only a true ellipse gets elliptical rings —
-        // including `smileyFace`, whose *silhouette* is exactly the
-        // inscribed ellipse `PathKind::Ellipse` paints (its eyes and
-        // mouth sit strictly inside that outline and cast no separate
-        // shadow of their own), so it belongs on this side of the split
-        // rather than falling to the rectangular default.
+    // The shape's own silhouette in *device* space, plus the per-vertex
+    // miter directions that inflate it — `None` for the kinds that keep a
+    // dedicated path (`PathKind::shadow_outline` lists them and says
+    // why). Computed once, outside the ring loop.
+    let silhouette: Option<(Vec<(f32, f32)>, PolygonOffsetGeometry)> = kind
+        .shadow_outline(local_ext.0, local_ext.1)
+        .map(|local| quad_polygon_device_points(quad, &local))
+        .and_then(|pts| polygon_offset_geometry(&pts).map(|geom| (pts, geom)));
+    let fill_ring = |backend: &mut TinySkiaBackend, inflate: f32, paint: Rgba8| {
+        // A true ellipse (and `smileyFace`, whose silhouette *is* that
+        // inscribed ellipse) keeps its own elliptical rings: exact, and
+        // strictly better than any polygon approximation of it. This
+        // branch is deliberately first so the polygon path below extends
+        // the old behaviour rather than replacing it.
         if kind == PathKind::Ellipse || matches!(kind, PathKind::SmileyFace { .. }) {
-            backend.fill_quad_ellipse(ring_quad, paint);
+            backend.fill_quad_ellipse(&ring(inflate), paint);
+        } else if let Some((pts, geom)) = silhouette.as_ref() {
+            // The shape's true outline, offset along each vertex's own
+            // miter so every *edge* moves by exactly `inflate` — the
+            // same construction the quad path below uses, generalized to
+            // N vertices by `polygon_offset_geometry`. The shadow's own
+            // `(dx, dy)` translation is device-absolute and applied here.
+            let offset = offset_polygon(pts, &geom.miter, inflate);
+            let moved: Vec<(f32, f32)> =
+                offset.iter().map(|&(x, y)| (x + dx, y + dy)).collect();
+            backend.fill_polygon(&moved, paint);
         } else {
-            backend.fill_quad(ring_quad, paint);
+            backend.fill_quad(&ring(inflate), paint);
         }
     };
     if blur_px <= 0.0 {
         // No blur: the shadow is the exact offset silhouette at peak
         // alpha — one hard-edged fill, no ring stack.
-        fill_ring(backend, &ring(0.0), shadow.color);
+        fill_ring(backend, 0.0, shadow.color);
         return;
     }
     let sigma = blur_px / 2.5;
@@ -2087,7 +2104,7 @@ fn paint_outer_shadow(
         }
         fill_ring(
             backend,
-            &ring(inflate),
+            inflate,
             Rgba8 {
                 r: shadow.color.r,
                 g: shadow.color.g,
