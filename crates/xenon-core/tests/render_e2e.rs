@@ -7486,9 +7486,11 @@ fn real_world_poi_pptx2svg_slide1_normautofit_fontscale_scales_the_content_place
         "sanity: paragraph_index 3 / run_index 0 must be the plain \"A\" run"
     );
     assert_eq!(
-        a_run.sz_centipt, 2380,
+        a_run.sz_centipt, 2400,
         "sz=\"2800\" scaled by the shape's own real authored fontScale=\"85000\" \
-         must resolve to exactly 2800 * 0.85 = 2380, not the unscaled 2800"
+         must resolve to 2800 * 0.85 = 2380, then quantise to a whole 24pt \
+         (autofit_scaled_sz_centipt) -- not the unscaled 2800, and not \
+         the un-quantised 2380 this test pinned before it was measured"
     );
 
     // A run in a different (non-pangram) paragraph of the *same* shape,
@@ -7546,7 +7548,7 @@ fn real_world_poi_pptx2svg_slide1_normautofit_fontscale_scales_the_content_place
         .find(|r| r.shape_id == content_id && r.paragraph_index == 3 && r.run_index == 0)
         .expect("the same run resolves through the full production entry point too");
     assert_eq!(
-        resolved_a_run.sz_centipt, 2380,
+        resolved_a_run.sz_centipt, 2400,
         "the full resolve_slide_scene_with_theme production path must carry \
          the same already-scaled size through to SlideSceneWithFills::text_runs"
     );

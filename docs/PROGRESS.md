@@ -4,6 +4,106 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-fifty-ninth run** (branch `fleet/group3`): **`b5b91ca` is
+  cleared to land -- the Hundred-fifty-eighth run's DO-NOT-LAND is
+  withdrawn.** Its rule is real and its engine-side effect is the one it
+  claims; the "contradiction" was a pixel artifact. It did carry a
+  genuine landing blocker, but a regressed test, not a wrong rule.
+
+  **The question the last run posed, answered from inside the engine.**
+  The last run's own next step was to stop using pixel instruments and
+  read the `sz_centipt` that actually reaches the shaper. Read through
+  the real production entry point
+  `xenon_core::render::resolve_slide_scene_with_theme` on
+  `Test_Examples/pptx/poi_pptx2svg.pptx` slide1 "Content Placeholder 4":
+
+  - paragraph 2 resolves to `sz_centipt` = **1400**, not 1360. The
+    shaper receives 14pt. That is the second of the two branches the last
+    run set out.
+  - **and the shaper shapes at it**, which is what the branch feared it
+    would not. Summing the shaped `glyphs_emu` advances for that
+    paragraph: **21_089_295 EMU** un-quantised against **21_709_561 EMU**
+    quantised -- a ratio of **1.0294117**, against 1400/1360 =
+    1.0294118. They agree to 7 parts in 100 million, which is per-glyph
+    integer rounding and nothing else.
+  - Predicted before measuring, then measured: run 0 430619 (predicted
+    430619), the "A" run 174892 (predicted 174891), the "fox" run 621572
+    (predicted 621572).
+  - Second deck, second typeface, same result: `poi_aptia` slide1
+    "Rectangle 2" (Arial Bold, `fontScale="62500"`) resolves 2750 ->
+    **2800**, advance **1_782_913 -> 1_815_330**, ratio 1.0181819
+    against 2800/2750 = 1.0181818.
+
+  `xenon_layout::shape`'s `advance_to_emu` scales every advance by
+  `sz_centipt` through a pure integer multiply with no `ppem` rounding
+  step anywhere, so this is what a correct implementation must produce.
+  **"The engine now renders 14pt" -- flagged unverified in the
+  Hundred-fifty-seventh run and contradicted in the Hundred-fifty-eighth
+  -- is now verified**, by an instrument with no pixels in it.
+
+  **Why the pixel reading disagreed** is not diagnosed to root cause and
+  is not worth more time: every pixel instrument on this fixture is
+  confounded by the rewrap the change itself causes, which is why the
+  last run ruled them out. Of the three signals it reported, one
+  reconciles outright -- **band height 16 -> 16 px is exactly what a
+  2.94% increase looks like on a 16px band** (16.47 floors to 16), so it
+  was never evidence against the change. The line-width comparison is
+  invalidated by that run's own stated rule, since line 1's word-group
+  count changed (17 -> 16). The flat word-start offsets remain
+  unexplained and now stand against four independent engine-side facts.
+
+  **The real blocker, which the pixel work never reached.** `b5b91ca`
+  broke a previously-green test:
+  `real_world_poi_pptx2svg_slide1_normautofit_fontscale_scales_the_content_placeholder_not_the_title`
+  in `crates/xenon-core/tests/render_e2e.rs` pinned `sz_centipt == 2380`
+  for that shape's paragraph 3 -- and 23.80 is itself one of the four
+  fractional products the rule moves, to 2400. It was missed because the
+  commit was validated with `cargo test -p xenon-core --lib`, and
+  **`--lib` does not run anything under `tests/`**. Proved by revert
+  rather than assumed: **8 failures with the quantiser, 7 without** --
+  and those 7 are exactly the known pre-existing set (4 `render_e2e`, 2
+  `edit_e2e`, 1 `render_bg_image_e2e`). `b5b91ca` breaks exactly one
+  test, and nothing else.
+
+  Fixed here by moving that test's two `2380`s to `2400`. Its own
+  control -- paragraph 0 at 1700, already a whole point -- is untouched
+  and still passes, so the test still proves what it was written to
+  prove.
+
+  New `crates/xenon-core/tests/autofit_quantise_e2e.rs` (2 tests) pins
+  all of the above pixel-free, so this cannot be reopened by another
+  confounded image measurement. It asserts both the resolved
+  `sz_centipt` **and** the shaped advance total, because the first alone
+  would pass even if the shaper ignored the size entirely; every
+  `assert_ne!` names the un-quantised value specifically. One shape
+  covers three of the four corpus products at once (13.60 -> 14, 23.80
+  -> 24, 39.95 -> 40) plus the 17.00 control that must not move, and
+  `poi_aptia` adds the second typeface plus a cross-shape control
+  proving the scale does not leak to a sibling shape.
+
+  **A stated evidence limit needs correcting.** The commit and the
+  Hundred-fifty-seventh run both say every non-integer autofit product
+  in the corpus has a fractional part >= 0.5, so round-half-away-from-
+  zero and ceiling cannot be separated. That is not quite right:
+  `poi_aptia` slide **3** ("Content Placeholder 2", `fontScale="92500"`
+  over `sz` 1700/2000/2200/2400/2600) produces **2035 (.35)** and
+  **2220 (.20)**, where ceiling would land a whole point higher than
+  half-up does. So discriminating cases do exist and we render them --
+  but **none has a PowerPoint export** (`poi_aptia`'s ground truth is
+  `sweep_r6/ppt_png/poi_aptia.png`, slide 1 only). The conclusion is
+  unchanged and half-away-from-zero still matches `round_emu`, but the
+  honest statement is "no discriminating case has ground truth", not "no
+  discriminating case exists" -- and the engine is quietly making that
+  choice on real content. An export of `poi_aptia` slide 3 would settle
+  it; flagged for whoever can produce one.
+
+  **Hazard, learned the hard way here: do not run `cargo fmt` in this
+  workspace.** HEAD is not fmt-clean, and `cargo fmt -p xenon-core`
+  rewrote **23k lines across 11 files** -- including normalising
+  `crates/xenon-core/tests/render_e2e.rs`, the repo's one deliberately
+  mixed-line-ending file. Reverted; the file is back to its committed
+  10265 CRLF / 205 LF, and this run's own edits to it were re-applied as
+  byte-level replacements that keep the backslash-CRLF continuations.
 - **Hundred-fifty-eighth run**: **do NOT land `b5b91ca`.** Its
   PowerPoint-side rule stands, but the engine-side effect is now
   *contradictory*, not merely unverified. On `poi_pptx2svg` para 2 line 1
