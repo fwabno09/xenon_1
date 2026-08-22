@@ -4802,6 +4802,66 @@ fn pentagon_and_hexagon_presets_paint_their_real_polygons_not_the_bounding_box()
     );
 }
 
+/// Real file, real pixels: slide 4 of this deck authors a
+/// `prstGeom prst="star5"` ("Shape 5", `rot="2700000"` = 45°, fill
+/// `CC3633`) in the same square `1600000x1600000` EMU box (168x168
+/// device px, full box 28_224 px) as the pentagon/hexagon test above.
+///
+/// `star5` was the last preset anywhere in the `google_slides` corpus
+/// still taking `prst_geom_kind`'s own `_ => PathKind::Rect` fallback:
+/// measured against a real PowerPoint 16.0 export it painted
+/// **27_966 px** in a **235x236** bbox (the box rotated 45°, diagonal
+/// 237.6) — a **3.04x** over-paint of a shape whose true area is
+/// `0.326233 * 28_224 = 9_208 px` in a **169.5x169.5** bbox.
+///
+/// That 0.326233 is this engine's own `PathKind::star_points` geometry
+/// integrated by the shoelace formula, i.e. an independent prediction
+/// from the ECMA guide chain — not a number read back off the render.
+/// The windows below bracket it while sitting far clear of 27_966, so a
+/// regression to the bounding box fails this test outright.
+#[test]
+fn star5_preset_paints_a_real_five_pointed_star_not_the_bounding_box() {
+    let Some(bytes) = test_examples_google_slides_or_skip("gslides_003_shape_gallery_5sl.pptx")
+    else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide4 = &names[3];
+
+    let png_bytes = render_slide_png_with_theme(&bytes, slide4, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert_eq!((w, h), (1280, 720));
+
+    let rgb = [0xCC_u8, 0x36, 0x33];
+    let (mut count, mut min_x, mut max_x, mut min_y, mut max_y) =
+        (0u32, u32::MAX, 0u32, u32::MAX, 0u32);
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            if (0..3).all(|c| i32::from(pixels[i + c]).abs_diff(i32::from(rgb[c])) <= 12) {
+                count += 1;
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    assert!(count > 0, "the star's fill colour must actually paint");
+    assert!(
+        (8_200..=10_200).contains(&count),
+        "star5 must paint its own ~9_208px star, not the 28_224px bounding box \
+         (the Rect fallback measured 27_966px); got {count}px"
+    );
+    let (bw, bh) = (max_x - min_x + 1, max_y - min_y + 1);
+    assert!(
+        (150..200).contains(&bw) && (150..200).contains(&bh),
+        "a 168px star rotated 45 degrees spans ~169.5x169.5px; the Rect fallback \
+         spanned 235x236 (got {bw}x{bh})"
+    );
+}
+
 /// Hand-built fixture: without `--fail-fast`, a failing slide 2 does not
 /// stop slides 1 and 3 from being attempted and rendered.
 #[test]

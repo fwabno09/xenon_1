@@ -4,6 +4,133 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-thirty-ninth run** (branch `fleet/group1`, isolated worktree
+  off master `57a6fb3`): `prstGeom prst="star5"` was the **last**
+  unimplemented preset anywhere in the `Test_Examples/google_slides`
+  corpus, painting its full rotated bounding box — a five-pointed star
+  drawn as a solid rectangle, a **3.04x** over-paint.
+
+  **Found by exhausting the corpus, not by luck.** Before asking for more
+  ground truth this run surveyed all **250** slides across the group's 95
+  decks for preset and feature usage: slides 1-3 already exercise
+  `diamond`/`ellipse`/`hexagon`/`line`/`pentagon`/`rect`/`roundRect`/
+  `triangle` plus `tbl`/`grpSp`/`cxnSp`/`rot`; slides 4-8 introduce
+  exactly **one** new thing in the whole group, `star5`; slides 9+
+  introduce **nothing** new at all. These synthetic decks are
+  structurally uniform slide to slide, which is also why all ten
+  `shape_gallery` decks move identically under any fix to them. That
+  survey is what made the ground-truth request 40 slides instead of a
+  broad speculative slice.
+
+  **Root cause**: no arm in `xenon_core::shape_kind::prst_geom_kind`, so
+  `star5` fell to `_ => PathKind::Rect`. The existing test
+  `prst_geom_kind_reads_rect_and_other_presets_as_rect` had been using
+  `star5` as its *example* of that fallback, so it asserted the very bug
+  — retargeted to `heart` (a real ECMA preset with no arm here today)
+  plus a synthetic `notARealPresetName`, which pins the mechanism in a
+  way no future preset work can invalidate.
+
+  **Geometry**: `star5` reuses `pentagon`'s own `hf=105146`/`vf=110557`
+  stretch, so its five **outer** vertices are exactly the pentagon's
+  (apex `(0.5,0)`, shoulders `(0,0.381966)`/`(1,0.381966)`, base
+  `(0.190983,1)`/`(0.809017,1)`). The five inner vertices sit at the
+  same polar centre scaled by `a/50000` (default `19098/50000 =
+  0.381966 = 1/φ²`, the classic pentagram ratio), rotated 36° between
+  each outer pair — so all ten are evenly spaced every 36° from `-162°`
+  to `162°`, alternating outer/inner, which is the source
+  `<a:pathLst>`'s own order from `(x1,y1)`. Implemented as that polar
+  construction rather than twenty separately-named guides: same point
+  set, and the alternation becomes the definition instead of something
+  to re-verify.
+
+  **Separable, but not fixed** — the judgement this run's predecessor
+  set up: every `star5` guide is a fraction of `w` or of `h`
+  independently, with **no** `ss = min(w,h)` cross term (unlike
+  `hexagon`), so it needs no `w`/`h`; but its vertices move with `adj`,
+  so it cannot be a `'static` `polygon_points()` entry either. It gets
+  `PathKind::star_points()`, which takes no `w`/`h` — the same signature
+  shape `smiley_mouth_points` already established for an
+  `adj`-parameterised, aspect-ratio-independent preset. `render.rs`'s
+  new arm therefore deliberately does **not** read `local_ext`, and says
+  why.
+
+  **Double derivation, agreeing** (the discipline run 138 established):
+  this engine's own `star_points` geometry, integrated by the shoelace
+  formula, predicts the star covers `0.326233` of its box =
+  **9_208 px** in a 169.5x169.5 bbox at 45°. Real PowerPoint 16.0 paints
+  **9_065 px** in a 167x166 bbox. Xenon after the fix paints **9_051 px**
+  in 167x168 — 0.15% from PowerPoint, and 1.6% from the independent
+  prediction (that residual is antialiasing the strict colour match
+  excludes: a star has far more perimeter per unit area than a pentagon,
+  and both renders lose the same fringe, which is why they agree with
+  each other an order of magnitude more tightly than either agrees with
+  the ideal polygon).
+
+  **Before → after** (`gslides_003_shape_gallery_5sl` slide 4, real
+  PowerPoint export): star fill **27_966 px / bbox 235x236 → 9_051 px /
+  167x168**; blurabs **3.174 → 0.049** (65x); meanabs 3.174 → 0.051;
+  spurious 22.75% → 0.31%; SSIM 0.9840 → 0.9993; score 4.25 → 0.15.
+
+  **Regression sweep**, now 228 comparison points (slides 2-7 of the 95
+  decks, 190 + the 38 new `shape_gallery` slide-4..7 points): all 38 new
+  points are clean (mean blurabs **0.0519**, worst 0.0647, none above
+  0.5) and the set of fixtures with >=200 solid diff px is **byte-for-
+  byte the same twelve** text fixtures as before the change, largest
+  connected blob still 96 px — i.e. nothing outside `star5` moved. Group
+  mean blurabs 0.0819, mean meanabs 0.2763, and **zero** of 228 points
+  sit above the slide-1 text floor. All 228 renders succeed.
+
+  **Tests**: `crates/xenon-raster/src/scene.rs` —
+  `star_points_returns_ten_alternating_vertices`,
+  `star_points_outer_vertices_are_exactly_the_pentagons` (compared as
+  sets, since the two presets' paths start at different vertices),
+  `star_points_adj_zero_collapses_inner_vertices_to_the_centre`,
+  `star_points_adj_at_ceiling_makes_all_ten_vertices_one_locus`,
+  `star_points_clamps_adj_to_its_pin_range`,
+  `star_points_returns_none_for_other_kinds_and_polygon_points_is_none_for_star5`.
+  `crates/xenon-core/src/shape_kind.rs` —
+  `prst_geom_kind_reads_rect_and_other_presets_as_rect` retargeted (see
+  above). `crates/xenon-core/tests/render_e2e.rs` —
+  `star5_preset_paints_a_real_five_pointed_star_not_the_bounding_box`,
+  asserting painted area against the independently-predicted 9_208 px
+  with a window far clear of the 27_966 px fallback.
+
+  **Third check, against the real spec.** A copy of the actual
+  `presetShapeDefinitions.xml` became available after the pixel work was
+  done, so all three of this round's and the previous round's presets
+  were re-checked against it. All three match:
+
+  - `star5`: the polar form implemented here reproduces the source's ten
+    path points in its exact order (`i=0 -> (x1,y1)`, `i=1 -> (sx2,sy1)`,
+    `i=2 -> (hc,t)`, … `i=9 -> (sx1,sy2)`). **The spec settled a
+    disagreement in this engine's favour**: an early reading here assumed
+    `dx2`'s angle was `18900000` (315°) and was corrected to 306° by
+    measuring PowerPoint's export; the source says `18360000` = 306°, so
+    the measurement was right and the recollection wrong.
+  - `pentagon`: source path `(x1,y1) -> (hc,t) -> (x4,y1) -> (x3,y2) ->
+    (x2,y2)` — exactly the five vertices and order implemented — and its
+    `avLst` carries only `hf`/`vf`, **no `adj`**, confirming the
+    parameterless fixed-polygon choice.
+  - `hexagon`: source declares `maxAdj = */ 50000 w ss`,
+    `a = pin 0 adj maxAdj`, `x1 = */ ss a 100000`,
+    `dy1 = sin shd2 3600000` and the six-point path — confirming both the
+    `ss = min(w,h)` cross term and the `maxAdj` bound.
+
+  **Documented limitation surfaced by that check**: `hf`/`vf` (and
+  `hexagon`'s `vf`) live in each preset's own `<a:avLst>`, so ECMA
+  technically permits a file to override them the way it can override
+  `adj`. This engine treats them as fixed constants and extracts only
+  `adj`. Nothing in `Test_Examples` authors them, and PowerPoint's own
+  UI exposes only the `adj` handle (`star5`'s `<a:ahLst>` has a single
+  `ahXY` bound to `adj`), but a hand-authored override would render at
+  the default shape. Recorded on each variant's doc comment rather than
+  left implicit.
+
+  **Corpus status**: with `star5` landed, every `prstGeom` preset
+  appearing on any of the 250 slides of this group is implemented. The
+  group's remaining error is entirely the Carlito/Calibri floor run 137
+  characterised.
+
 - **Hundred-thirty-eighth run** (branch `fleet/group1`, isolated
   worktree off master `57a6fb3`): `prstGeom prst="pentagon"` and
   `prst="hexagon"` were **unimplemented and silently painted their full

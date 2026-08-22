@@ -1360,6 +1360,34 @@ fn paint_scene(
                     backend.stroke_quad_polygon(&quad, &points, stroke, width_px, style);
                 }
             }
+            PathKind::Star5 { .. } => {
+                // Round 9's second confirmed bug (`Test_Examples/
+                // google_slides/gslides_003_shape_gallery_5sl.pptx`
+                // slide 4's "Shape 5"): a five-pointed star, not the
+                // `PathKind::Rect` bounding-box fallback this preset
+                // previously fell through to (measured 27_966px in a
+                // 235x236 bbox against a real PowerPoint export, where
+                // the star covers ~32.6% of its box).
+                //
+                // Needs no `local_ext`, unlike the `Hexagon` arm below:
+                // every `star5` guide is a fraction of `w` or of `h`
+                // independently, with no `ss = min(w,h)` cross term
+                // (`PathKind::Star5`'s own doc comment records the
+                // check), so there is no per-shape `w`/`h` formula to
+                // evaluate -- only the preset's own `adj`, which
+                // `star_points` already carries.
+                let points = kind.star_points().unwrap_or_default();
+                if let Some(image) = &image {
+                    backend.fill_quad_polygon_image(&quad, &points, image);
+                } else if let Some(gradient) = gradient {
+                    backend.fill_quad_polygon_gradient(&quad, &points, gradient);
+                } else if let Some(fill) = fill {
+                    backend.fill_quad_polygon(&quad, &points, fill);
+                }
+                if let Some(stroke) = stroke {
+                    backend.stroke_quad_polygon(&quad, &points, stroke, width_px, style);
+                }
+            }
             PathKind::Hexagon { .. } => {
                 // Round 9's confirmed bug (`Test_Examples/google_slides/
                 // gslides_003_shape_gallery_5sl.pptx` slide 3's "Shape

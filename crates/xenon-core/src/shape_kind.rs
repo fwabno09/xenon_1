@@ -165,6 +165,18 @@ pub fn preset_name_kind(prst: &str, av_lst_text: &str) -> PathKind {
         "hexagon" => PathKind::Hexagon {
             adj: extract_adj_guide_value(text).unwrap_or(HEXAGON_DEFAULT_ADJ),
         },
+        // Round 9 (second half): `star5`, the last preset anywhere in
+        // the `Test_Examples/google_slides` corpus still taking the
+        // `_ => PathKind::Rect` fallback -- a five-pointed star painted
+        // as a solid rotated rectangle. Measured on slide 4 of
+        // `gslides_003_shape_gallery_5sl.pptx`: 27_966 px in a 235x236
+        // bbox (the 168px box rotated 45°), where the real star covers
+        // only ~32.6% of its box. Its own `adj` (default 19098) is the
+        // inner-vertex radius ratio; see
+        // `xenon_raster::scene::PathKind::Star5`.
+        "star5" => PathKind::Star5 {
+            adj: extract_adj_guide_value(text).unwrap_or(STAR5_DEFAULT_ADJ),
+        },
         "flowChartOffpageConnector" => PathKind::FlowChartOffpageConnector,
         "flowChartPunchedCard" => PathKind::FlowChartPunchedCard,
         // `flowChartOfflineStorage`'s own main fill sub-path is byte-
@@ -318,6 +330,15 @@ const SNIP_DEFAULT_ADJ: i32 = 16_667;
 /// `xenon_raster::scene::PathKind::hexagon_points`'s own exact `h/2`
 /// vertical term rather than extracted here.
 const HEXAGON_DEFAULT_ADJ: i32 = 25_000;
+
+/// `star5`'s own `adj` guide default (`<a:gd name="adj" fmla="val
+/// 19098"/>` in that preset's own real `presetShapeDefinitions.xml`
+/// entry) — the inner-vertex radius as a fraction of the outer one, via
+/// `iwd2 = */ swd2 a 50000`, so this default is `19098/50000 =
+/// 0.381966 = 1/φ²`, the classic pentagram ratio. Its `hf`/`vf`
+/// siblings are the same fixed stretch constants `pentagon` carries and
+/// are likewise not extracted here.
+const STAR5_DEFAULT_ADJ: i32 = 19_098;
 
 /// ECMA-376's own documented default value for `snip2SameRect`'s own
 /// *second* guide, `adj2` (`<a:gd name="adj2" fmla="val 0"/>` in the
@@ -960,12 +981,22 @@ mod tests {
         assert_eq!(prst_geom_kind(&bag), Some(PathKind::Ellipse));
     }
 
+    /// This test's subject is the *fallback mechanism*, not any
+    /// particular preset, so its example has to be a preset this engine
+    /// genuinely does not implement yet. It used to use `star5` — which
+    /// round 9 implemented (`PathKind::Star5`), so continuing to assert
+    /// `star5 -> Rect` would have pinned the very bug that round fixed.
+    /// `heart` is a real ECMA-376 preset with no arm here today; the
+    /// synthetic name below additionally pins the mechanism in a way no
+    /// future preset work can invalidate.
     #[test]
     fn prst_geom_kind_reads_rect_and_other_presets_as_rect() {
         let rect_bag = bag_with(br#"<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>"#);
         assert_eq!(prst_geom_kind(&rect_bag), Some(PathKind::Rect));
-        let star_bag = bag_with(br#"<a:prstGeom prst="star5"><a:avLst/></a:prstGeom>"#);
-        assert_eq!(prst_geom_kind(&star_bag), Some(PathKind::Rect));
+        let heart_bag = bag_with(br#"<a:prstGeom prst="heart"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(prst_geom_kind(&heart_bag), Some(PathKind::Rect));
+        let unknown_bag = bag_with(br#"<a:prstGeom prst="notARealPresetName"/>"#);
+        assert_eq!(prst_geom_kind(&unknown_bag), Some(PathKind::Rect));
     }
 
     #[test]

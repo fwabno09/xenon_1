@@ -403,6 +403,15 @@ pub enum PathKind {
     /// i.e. agreement to within `2e-6` of the box — far below a
     /// sub-pixel at any plausible render size.
     ///
+    /// **Verified against the real `presetShapeDefinitions.xml`**: the
+    /// `<pentagon>` entry's own path is `(x1,y1) -> (hc,t) -> (x4,y1) ->
+    /// (x3,y2) -> (x2,y2)`, exactly the five vertices and order below,
+    /// and its `<a:avLst>` carries **only** `hf`/`vf` -- no `adj` at all
+    /// -- confirming this kind correctly takes no parameter. (Those two
+    /// are nonetheless `avLst` entries, so the same
+    /// "not extracted, treated as fixed" limitation
+    /// [`Self::Star5`]'s own doc comment records applies here too.)
+    ///
     /// Confirmed against a real PowerPoint 16.0 export
     /// (`Test_Examples/google_slides/gslides_003_shape_gallery_5sl.pptx`
     /// slide 3's "Shape 4", `rot="1800000"`): un-rotating that render's
@@ -431,11 +440,84 @@ pub enum PathKind {
     /// `vf=115470`, and `dy1 = sin(shd2, 3600000)` = `shd2*sin(60°)`,
     /// so `dy1 = 0.5*1.15470*0.8660254*h = 0.5h` exactly and the
     /// hexagon spans the full box height at every `adj`.
+    ///
+    /// **Verified against the real `presetShapeDefinitions.xml`**: the
+    /// `<hexagon>` entry declares exactly `maxAdj = */ 50000 w ss`,
+    /// `a = pin 0 adj maxAdj`, `x1 = */ ss a 100000`, `x2 = +- r 0 x1`,
+    /// `dy1 = sin shd2 3600000`, and the path
+    /// `(l,vc) (x1,y1) (x2,y1) (r,vc) (x2,y2) (x1,y2)` -- confirming
+    /// both the `ss = min(w,h)` cross term and the `maxAdj` bound
+    /// implemented in [`Self::hexagon_points`]. Its `vf` is an `avLst`
+    /// entry, so the same "not extracted" limitation
+    /// [`Self::Star5`]'s own doc comment records applies to it.
     Hexagon {
         /// ECMA's own `adj` guide in raw Pct1000 units (default `25000`),
         /// clamped per its `pin 0 adj maxAdj` constraint at evaluation
         /// time in [`Self::hexagon_points`] (not on this field) — the
         /// identical convention [`Self::Snip1Rect`]'s own `adj` uses.
+        adj: i32,
+    },
+    /// `prstGeom prst="star5"` (a five-pointed star), carrying its own
+    /// `adj` guide (ECMA default `19098`) as raw Pct1000 units — the
+    /// inner-vertex radius as a fraction of the outer one, via
+    /// `iwd2 = */ swd2 a 50000` (so the default is `19098/50000 =
+    /// 0.381966 = 1/φ²`, the classic pentagram ratio).
+    ///
+    /// **Separable, but not fixed.** Like [`Self::Pentagon`] every guide
+    /// is a fraction of `w` or of `h` independently — `swd2 = wd2*hf/
+    /// 100000` and its `iwd2` scaling feed only the `x`s, `shd2`/`svc =
+    /// hd2*vf/100000` and `ihd2` only the `y`s, and the clamp is
+    /// `a = pin 0 adj 50000` with **no** `ss = min(w,h)` cross term
+    /// anywhere (contrast [`Self::Hexagon`]). So this needs no `w`/`h`
+    /// at all — but its vertices do move with `adj`, so it cannot be a
+    /// `'static` [`Self::polygon_points`] entry either. It gets
+    /// [`Self::star_points`], which takes no `w`/`h`, exactly the shape
+    /// [`Self::smiley_mouth_points`] already established for an
+    /// `adj`-parameterised but aspect-ratio-independent preset.
+    ///
+    /// **Outer vertices are exactly [`Self::Pentagon`]'s**: `star5`
+    /// reuses the identical `hf=105146`/`vf=110557` stretch idiom, so
+    /// its five outer points land on the same apex/shoulders/base the
+    /// pentagon does — `(0.5,0)`, `(0,0.381966)`, `(1,0.381966)`,
+    /// `(0.190983,1)`, `(0.809017,1)` as fractions of the box. The five
+    /// inner points sit at the same polar centre scaled by `a/50000`,
+    /// rotated 36° between each outer pair, so the ten vertices are
+    /// evenly spaced every 36° from `-162°` to `162°` (screen y-down),
+    /// alternating outer/inner — which is exactly the source
+    /// `<a:pathLst>`'s own order starting from `(x1,y1)`, the left
+    /// shoulder.
+    ///
+    /// At the default `adj` the resulting star covers `~32.6%` of its
+    /// bounding box, so the `PathKind::Rect` fallback this preset used
+    /// to take over-painted by roughly **3x**.
+    ///
+    /// **Verified against the real `presetShapeDefinitions.xml`** (the
+    /// `<star5>` entry), not only against pixels: the polar form above
+    /// reproduces that entry's ten path points in its exact order --
+    /// `i=0 -> (x1,y1)`, `i=1 -> (sx2,sy1)`, `i=2 -> (hc,t)` (which is
+    /// `svc-shd2 = 0` because `vc = hd2`), `i=3 -> (sx3,sy1)`,
+    /// `i=4 -> (x4,y1)`, `i=5 -> (sx4,sy2)`, `i=6 -> (x3,y2)`,
+    /// `i=7 -> (hc,sy3)`, `i=8 -> (x2,y2)`, `i=9 -> (sx1,sy2)`. Note the
+    /// source's `dx2`/`dy2` use `18360000` (306°), *not* 315°; an early
+    /// reading here assumed the latter and was corrected by measuring
+    /// PowerPoint's own export before the spec was available -- the
+    /// spec then confirmed the measurement.
+    ///
+    /// **Documented limitation**: `hf`/`vf` live in this preset's own
+    /// `<a:avLst>`, so ECMA technically permits a file to override them
+    /// the way it can override `adj`. They are treated as fixed
+    /// constants here (as they are for [`Self::Pentagon`], and as `vf`
+    /// is for [`Self::Hexagon`]); only `adj` is extracted. No file in
+    /// `Test_Examples` authors either, and PowerPoint's own UI exposes
+    /// only the `adj` handle (`<a:ahLst>` has a single `ahXY` bound to
+    /// `adj`), but a hand-authored override would render at the default
+    /// shape rather than the authored one.
+    Star5 {
+        /// ECMA's own `adj` guide in raw Pct1000 units (default
+        /// `19098`), clamped per its `pin 0 adj 50000` constraint at
+        /// evaluation time in [`Self::star_points`] (not on this field)
+        /// — the same convention [`Self::Hexagon`]/[`Self::Snip1Rect`]
+        /// already use.
         adj: i32,
     },
     /// `prstGeom prst="flowChartOffpageConnector"` (a "home plate"-style
@@ -865,6 +947,10 @@ impl PathKind {
             // `ss = min(w,h)` cross-dimension term, so it has no single
             // fixed local-frame fraction — see [`Self::hexagon_points`].
             | PathKind::Hexagon { .. }
+            // `star5` *is* separable, but its vertices move with its own
+            // `adj`, so it is not a `'static` list either — see
+            // [`Self::star_points`].
+            | PathKind::Star5 { .. }
             | PathKind::FlowChartMagneticDisk
             | PathKind::SmileyFace { .. }
             | PathKind::CustomPolygon { .. } => None,
@@ -1355,6 +1441,66 @@ impl PathKind {
             lf(x2, hf),
             lf(x1, hf),
         ])
+    }
+
+    /// [`PathKind::Star5`]'s own ten vertices, in the same centered
+    /// `[-1,1]^2` local frame [`Self::polygon_points`] shares. `None`
+    /// for every other kind.
+    ///
+    /// Takes no `w`/`h`: every guide is a fraction of `w` or of `h`
+    /// independently, with no `ss = min(w,h)` cross term (that variant's
+    /// own doc comment records the check), so unlike
+    /// [`Self::hexagon_points`] there is no per-shape formula to
+    /// evaluate — only this preset's own `adj`. Same signature shape as
+    /// [`Self::smiley_mouth_points`] for the same reason.
+    ///
+    /// Source `<a:gdLst>` (ECMA-376 `star5`): `a = pin 0 adj 50000`,
+    /// `swd2 = */ wd2 hf 100000`, `shd2 = */ hd2 vf 100000`,
+    /// `svc = */ vc vf 100000`, `iwd2 = */ swd2 a 50000`,
+    /// `ihd2 = */ shd2 a 50000`; the outer points are the `dx1`/`dx2`/
+    /// `dy1`/`dy2` cos/sin pairs at 18°/54° off centre and the inner
+    /// points the `sdx*`/`sdy*` pairs at the same radii scaled by
+    /// `a/50000`, rotated 36° between each outer pair.
+    ///
+    /// Expressed here as the equivalent polar construction — ten
+    /// vertices every 36° from `-162°` to `162°` (screen y-down),
+    /// alternating outer radius and `a/50000` of it — which is both
+    /// shorter and exactly the same point set, and which makes the
+    /// alternation the definition rather than something to verify across
+    /// twenty separately-named guides.
+    ///
+    /// `swd2`/`shd2` use the exact closed forms `1/(2cos18°)` and
+    /// `1/(1+sin54°)` rather than ECMA's rounded `hf=105146`/
+    /// `vf=110557`. Those agree to `~2e-6` of the box (the same check
+    /// [`Self::Pentagon`]'s own doc comment records), and the exact forms
+    /// put the outer vertices *exactly* on the box edges — `x = 0` and
+    /// `x = 1` at the shoulders, `y = 0` at the apex, `y = 1` at the base
+    /// — instead of a few millionths outside them.
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn star_points(self) -> Option<Vec<(f32, f32)>> {
+        let PathKind::Star5 { adj } = self else {
+            return None;
+        };
+        // `pin 0 adj 50000` -- the preset's own guide constraint, applied
+        // here rather than on the stored field, per that field's own doc
+        // comment and `snip_points`'s own `clamp_adj` precedent.
+        let a = f64::from(adj.clamp(0, 50_000));
+        let inner_ratio = a / 50_000.0;
+        let swd2 = 0.5 / (18.0_f64).to_radians().cos();
+        let shd2 = 1.0 / (1.0 + (54.0_f64).to_radians().sin());
+        let svc = shd2;
+        let mut pts = Vec::with_capacity(10);
+        for i in 0..10 {
+            let r = if i % 2 == 0 { 1.0 } else { inner_ratio };
+            let t = (-162.0 + 36.0 * f64::from(i)).to_radians();
+            let x = 0.5 + swd2 * r * t.cos();
+            let y = svc + shd2 * r * t.sin();
+            // fraction-of-box -> centered [-1,1] frame, the identical
+            // conversion every other point method here uses.
+            pts.push(((2.0 * x - 1.0) as f32, (2.0 * y - 1.0) as f32));
+        }
+        Some(pts)
     }
 
     /// [`Self::FlowChartMagneticDisk`]'s own closed cylinder silhouette
@@ -2556,6 +2702,99 @@ mod tests {
             None,
             "hexagon_points is scoped to the Hexagon kind alone"
         );
+    }
+
+    fn approx(a: (f32, f32), b: (f32, f32), tol: f32, what: &str) {
+        assert!(
+            (a.0 - b.0).abs() < tol && (a.1 - b.1).abs() < tol,
+            "{what}: got {a:?} want {b:?}"
+        );
+    }
+
+    /// Ten vertices, alternating outer/inner, starting at the left
+    /// shoulder -- the source `<a:pathLst>`'s own order.
+    #[test]
+    fn star_points_returns_ten_alternating_vertices() {
+        let got = PathKind::Star5 { adj: 19_098 }
+            .star_points()
+            .expect("star5 is a polygon");
+        assert_eq!(got.len(), 10);
+        approx(got[0], (-1.0, -0.236_068), 1e-4, "left shoulder (outer)");
+        approx(got[2], (0.0, -1.0), 1e-4, "apex (outer)");
+        approx(got[4], (1.0, -0.236_068), 1e-4, "right shoulder (outer)");
+        approx(got[6], (0.618_034, 1.0), 1e-4, "base-right (outer)");
+        approx(got[8], (-0.618_034, 1.0), 1e-4, "base-left (outer)");
+        // Inner vertices at the default 19098/50000 = 0.38196 ratio.
+        approx(got[7], (0.0, 0.527_863), 1e-4, "bottom inner");
+        approx(got[5], (0.381_967, 0.236_068), 1e-4, "right inner");
+    }
+
+    /// `star5` reuses `pentagon`'s own `hf`/`vf` stretch, so its five
+    /// outer points must be exactly the pentagon's five vertices --
+    /// compared here as sets, since the two presets' `<a:pathLst>`s
+    /// start at different vertices.
+    #[test]
+    fn star_points_outer_vertices_are_exactly_the_pentagons() {
+        let star = PathKind::Star5 { adj: 19_098 }.star_points().expect("polygon");
+        let pent = PathKind::Pentagon.polygon_points().expect("fixed polygon");
+        for (i, p) in pent.iter().enumerate() {
+            let found = star
+                .iter()
+                .step_by(2)
+                .any(|s| (s.0 - p.0).abs() < 1e-4 && (s.1 - p.1).abs() < 1e-4);
+            assert!(found, "pentagon vertex {i} {p:?} missing from star5's outer ring");
+        }
+    }
+
+    /// `adj = 0` collapses every inner vertex onto the construction's own
+    /// polar centre (`hc`, `svc`) -- a degenerate five-spoke asterisk,
+    /// not vertices outside the box.
+    #[test]
+    fn star_points_adj_zero_collapses_inner_vertices_to_the_centre() {
+        let got = PathKind::Star5 { adj: 0 }.star_points().expect("polygon");
+        let centre = (0.0, 2.0 * (1.0 / (1.0 + (54.0_f64).to_radians().sin())) as f32 - 1.0);
+        for i in (1..10).step_by(2) {
+            approx(got[i], centre, 1e-4, "inner vertex at adj=0");
+        }
+    }
+
+    /// `adj = 50000` (the `pin 0 adj 50000` ceiling) makes the inner
+    /// radius equal the outer one, so the ten vertices become a regular
+    /// decagon on a single locus -- every vertex the same distance from
+    /// the polar centre in the construction's own normalised metric.
+    #[test]
+    fn star_points_adj_at_ceiling_makes_all_ten_vertices_one_locus() {
+        let got = PathKind::Star5 { adj: 50_000 }.star_points().expect("polygon");
+        let swd2 = 0.5 / (18.0_f64).to_radians().cos();
+        let shd2 = 1.0 / (1.0 + (54.0_f64).to_radians().sin());
+        let cy = 2.0 * shd2 - 1.0;
+        for (i, p) in got.iter().enumerate() {
+            // undo the per-axis stretch, then measure the radius
+            let rx = f64::from(p.0) / (2.0 * swd2);
+            let ry = (f64::from(p.1) - cy) / (2.0 * shd2);
+            let r = rx.hypot(ry);
+            assert!(
+                (r - 1.0).abs() < 1e-4,
+                "vertex {i} radius {r} should be on the outer locus at adj=50000"
+            );
+        }
+    }
+
+    #[test]
+    fn star_points_clamps_adj_to_its_pin_range() {
+        let lo = PathKind::Star5 { adj: -9_000 }.star_points().expect("polygon");
+        let zero = PathKind::Star5 { adj: 0 }.star_points().expect("polygon");
+        assert_eq!(lo, zero, "a negative adj pins to 0");
+        let hi = PathKind::Star5 { adj: 999_999 }.star_points().expect("polygon");
+        let max = PathKind::Star5 { adj: 50_000 }.star_points().expect("polygon");
+        assert_eq!(hi, max, "an over-large adj pins to 50000");
+    }
+
+    #[test]
+    fn star_points_returns_none_for_other_kinds_and_polygon_points_is_none_for_star5() {
+        assert_eq!(PathKind::Pentagon.star_points(), None);
+        assert_eq!(PathKind::Hexagon { adj: 25_000 }.star_points(), None);
+        assert_eq!(PathKind::Star5 { adj: 19_098 }.polygon_points(), None);
     }
 
     #[test]
