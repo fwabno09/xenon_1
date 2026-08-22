@@ -4,6 +4,77 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-forty-fourth run** (branch `fleet/group2`): **no code change
+  — a sized triage.** `lo_sd_cshapes` (score 22.57, the worst SSIM left
+  in this group at 0.6459 with 99.34% coverage) is the **App K B.9
+  guide-formula evaluator** ticket, and nothing smaller meaningfully
+  moves it. Measured, not estimated.
+
+  **What the fixture is**: a gallery of **186 shapes, every one a
+  `custGeom` — zero `prstGeom` on the slide**. PowerPoint draws 186
+  distinct silhouettes (arrows, stars, callouts, cylinders, hearts,
+  smileys, flowchart symbols); Xenon draws all but ~12 as plain squares
+  via the honest `PathKind::Rect` fallback. The shapes are *named* after
+  presets (`flowChartPreparation`, `flowChartDecision`, …) but authored
+  as expanded custom geometry -- a LibreOffice export that writes each
+  preset's own `gdLst` out in full rather than emitting `prstGeom`.
+
+  **Why the existing custGeom reader cannot take them** (it is behaving
+  exactly as designed -- `crate::shape_kind`'s literal-coordinate scope):
+  **156 of 186 (84%) carry guide-*name* coordinates**, e.g.
+  `<a:path><a:moveTo><a:pt x="l" y="x1"/></a:moveTo>` where `l` is the
+  shape's left edge and `x1` comes from
+  `<a:gd name="x1" fmla="*/ ss a 100000"/>`. 172 of 186 carry a real
+  `gdLst`. Those are formulas, not numbers, so no literal reader can ever
+  resolve them -- they need the guide evaluator (`*/`, `+-`, `pin`, `?:`,
+  `val`, … over `l/t/r/b/w/h/ss/vc/hc` plus the `avLst` adjustments).
+
+  **Full census of the 186, so the ticket is sized rather than guessed**:
+
+  | blocker | count |
+  |---|---|
+  | guide-name coordinates (needs B.9 evaluator) | **156** |
+  | renders correctly today | **12** |
+  | numeric, but multiple `<a:path>` sub-paths | 11 |
+  | numeric, but `arcTo`/`cubicBezTo`/`quadBezTo` | 5 |
+  | numeric, but more than `CUSTOM_POLYGON_MAX_POINTS` | 2 |
+
+  The 12 that work match the ~12 non-square silhouettes visible in the
+  side-by-side, so the reader's current scope is confirmed sound, not
+  silently broken.
+
+  **The decisive number**: implementing *all three* of the small
+  extensions (multi-sub-path, curve segments, a larger point cap) would
+  take this fixture from 12/186 to **30/186 -- 16%**. Only B.9 moves it.
+  That is why no scoped fix was attempted here.
+
+  **Two independently useful sub-findings recorded for whoever takes
+  B.9**:
+  1. `xenon_raster::scene::CUSTOM_POLYGON_MAX_POINTS` is **12**. This
+     corpus needs up to **64** (the rejected counts run 14, 16, 16, 17,
+     18, 18, 20, 20, 24, 24, 24, 28, 32, 32, 48, 64). Any evaluator
+     emitting into `PathKind::CustomPolygon` will hit that cap
+     immediately.
+  2. The carrier already exists: `PathKind::CustomPolygon` +
+     `custom_polygon_local_points` already thread arbitrary per-shape
+     vertices through layout and raster. B.9 needs the *evaluator* and a
+     larger cap, not new plumbing to the backend -- the same shape of
+     finding as this branch's earlier note that LR-REQ-29 needs no new
+     font assets. And `presetShapeDefinitions.xml` is now available
+     locally to the fleet, so the evaluator's own reference input is in
+     hand.
+
+  **Where this group now stands** (re-ranked under the corrected
+  `fidelity.py`, which buckets the dominant-background histogram and
+  scores `cov_gt`/`spur_gt`): mean SSIM 0.9394, mean abs 8.969. Every
+  remaining fixture above `cshapes` is either a named subsystem
+  (`prstTxWarp` WordArt fitting, WMF GDI text output, native charts,
+  real 3D, the SmartArt `dgm` layout engine, LR-REQ-29 script-ranked
+  font fallback), already fixed on another branch
+  (`lo_sd_layout-clrmap-override`), or blocked on one of those. The
+  scoped seam this branch has been working -- SmartArt `dsp` fallback
+  fills/rotation/geometry, transparent lines, ActiveX control lifting --
+  is worked out.
 - **Hundred-forty-third run** (branch `fleet/group2`): **no code change —
   a triage result.** The `bg XX` flag on `poi_45541_Footer`,
   `poi_45541_Header` and `poi_45545_Comment` is a **measurement artifact,
