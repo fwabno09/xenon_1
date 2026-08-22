@@ -4,6 +4,67 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-forty-third run** (branch `fleet/group2`): **no code change —
+  a triage result.** The `bg XX` flag on `poi_45541_Footer`,
+  `poi_45541_Header` and `poi_45545_Comment` is a **measurement artifact,
+  not a background bug**. Their composite scores (35.05/35.04/35.04) are
+  inflated by ~25 points each. Recorded so no agent chases it again.
+
+  **What the flag actually is**: `fleet/fidelity.py`'s `ink_mask` picks a
+  "background" by taking the most common *exact* RGB triple in a
+  1-in-16 subsample, and its `score` adds a flat **+25** when that
+  differs between the two images. These three slides inherit their
+  background from `slideMaster1`, which authors a smooth vertical
+  `a:gradFill` (`bg1` -> `bg1` with the legacy
+  `<a:gamma/><a:shade val="46275"/><a:invGamma/>` triple). On a smooth
+  gradient there is no flat background colour to find: the histogram is
+  simply whichever shade happens to repeat most. Measured top-3 exact
+  colours -- PowerPoint: `(0,102,204)` x1370, `(0,101,202)` x1325,
+  `(0,102,203)` x1186; Xenon: **`(255,255,0)` x739**, `(0,100,199)` x720,
+  `(0,99,198)` x720. Our gradient spreads across marginally more distinct
+  blues, so no single blue reaches 739, and the *flat yellow body text*
+  wins the argmax by **19 samples out of ~43,000**. That single
+  coin-flip costs 25 score points.
+
+  The tool's own `cov_gt`/`spur_gt` (both masks measured against the
+  ground truth's background, added precisely for this class of problem)
+  confirm it: **coverage 99.84%, spurious 2.40%** -- i.e. content is very
+  nearly right. The `cov`/`spur` pair reads 98.50%/13.98% only because it
+  measures our ink against *our own* wrongly-chosen yellow "background".
+
+  **Ruled out by measurement, not assumption**: the master's `p:clrMap`
+  is genuinely non-identity and swapped (`bg1="dk2"`, with theme
+  `lt1=FFFF00` yellow and `dk2=0066CC` blue), which looked like an
+  obvious `bg1 -> lt1` mis-resolution and was the first hypothesis. It is
+  **already correct**: sampled at the top of a content-free column, both
+  renders give exactly `(0,102,204)`, and at the bottom `(0,47,94)` vs
+  `(0,47,95)`. Both gradient endpoints resolve right, so the colour map,
+  the theme lookup and the legacy gamma/shade triple are all working.
+  Text layout is right too: title line width 707px (PowerPoint) vs 702px
+  (0.993), subtitle block 209px vs 209px (1.000).
+
+  **The one genuine residual, sized and deliberately not fixed**: the
+  gradient's *interpolation between* its two correct endpoints differs
+  from PowerPoint's by a systematic S-shaped error -- our blues run
+  darker in the upper half (-4 to -9 of 255) and lighter in the lower
+  half (+7 to +15), crossing over near the midpoint. Isolated on a
+  content-free strip (x 900..960) that is **meanabs 4.127**, against
+  14.987 for the whole slide; the remaining ~11 is glyph antialiasing
+  (we lay down visibly more ink per glyph: 6566 px vs 4882 px on the
+  title line). The endpoints being exact while the middle bows is the
+  signature of interpolating stops in a different colour space than
+  PowerPoint does.
+  **Not changed here on purpose**: stop interpolation is shared by every
+  gradient in the engine -- per-shape fills, background fills, fill
+  overlays, the `dsp:sp` gradients added earlier on this branch -- so
+  altering that curve would move a large fraction of the corpus at once,
+  and which space is correct is a numeric question spec05.tex's own
+  gradient section governs. It needs its own ticket with the spec in
+  hand and a full three-group re-rank, not a fidelity-loop guess.
+
+  **Triage consequence for the fleet**: any fixture whose background is a
+  smooth gradient can pick up a spurious `bg XX` and +25. Read
+  `cov_gt`/`spur_gt` and SSIM/meanabs on those, not the composite.
 - **Hundred-forty-second run** (branch `fleet/group2`): **no code change
   — a triage result recorded so the next attempt does not re-derive it.**
   `lo_oox_tdf125085_WordArtFontTheme` (score 48.53) needs **two**
