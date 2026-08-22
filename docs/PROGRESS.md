@@ -93,14 +93,29 @@
   `render_e2e`: 88 passed / 4 failed, the same four proved pre-existing
   by reverting this change and re-running.
 
-  **Next, and newly evidenced**: this engine draws Calibri/Carlito's
-  `tt`/`ti` **ligatures** where PowerPoint draws none -- plainly visible
-  in the title word "Formatting" at 3x zoom, and the cause of the
-  remaining line-count gap. Words containing those pairs measure 3px
-  narrower here ("formatting" 81->78, "properties" 79->76) while words
-  without them are identical to the pixel ("encompassed" 102 in both),
-  which is what pulls one extra word onto each line and costs paragraph
-  2 its fourth line. Shaper feature-set question, engine-wide.
+  **The residual, characterised but NOT explained.** Paragraph 2 still
+  renders 3 lines against PowerPoint's 4. Both engines wrap against the
+  same limit (above), so the cause is that this engine's cumulative
+  advance across that paragraph is short: comparing word *start* offsets
+  along its identical first line, this engine is 1px behind at "highest"
+  and 14px behind at the closing "the", i.e. ~2% over 619px. Inter-word
+  gaps are not the cause (81px total in PowerPoint, 80px here); the
+  drift is in glyph advances. It is size-specific: paragraph 0's one
+  unjustified line, same font, same deck, at `sz*0.85 = 17pt`, matches to
+  2px over 511px (+0.4%).
+
+  **A ligature hypothesis for that residual was raised and then
+  withdrawn on its own evidence.** At 7x zoom the BOLD 44pt title does
+  show a real difference -- PowerPoint draws "tting" with two separate
+  `t` crossbars and a free-standing `i` dot, this engine draws a joined
+  `tt` crossbar -- but the same word at regular weight, at both 17pt and
+  13.6pt, is ligated *identically* in both renders. So the ligature
+  difference is real but confined to the bold face, and it is NOT what
+  costs paragraph 2 its fourth line. The one-word title observation
+  would have justified an engine-wide shaper feature change that the
+  body-text check refutes; recorded here so it is not re-derived.
+  `fontScale` is exact on both sides (1600 -> 1360, 2000 -> 1700), so the
+  scale arithmetic is not it either. Cause still open.
 
 - **Hundred-fiftieth run** (branch `fleet/group3`): closes the open test
   gap the Hundred-forty-ninth run disclosed -- a real regression test for
