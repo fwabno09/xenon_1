@@ -486,9 +486,13 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
 /// scope) and so still always reaches this hatch fallback. Any other
 /// still-genuinely-unrecognized bytes (a truncated file, a BMP/TIFF/WebP
 /// raster sub-format not yet promoted past MEDIA-REQ-1's "not decoded"
-/// posture, or anything else) fall through exactly as before: nothing
-/// painted, never a panic, never a fabricated placeholder for a format
-/// this function does not actually recognize.
+/// posture, or anything else) paint
+/// [`crate::placeholder::unrecognized_raster_placeholder`]'s generic
+/// deterministic tile — RN-REQ-1b's "bounded placeholder w/ correct rect
+/// + label" for the raster class's undecoded remainder, never a panic,
+/// and never a *format-specific* placeholder fabricated for a format
+/// this function does not actually recognize (the generic tile names no
+/// format at all — see its own doc comment).
 /// Always the resulting image's own full rectangular source rect mapped
 /// onto the shape's own resolved quad, regardless of `PathKind`/any
 /// `a:srcRect` crop — see [`RasterBackend::fill_quad_image`]'s own doc
@@ -569,8 +573,11 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
 /// if *all three* fail does a fourth, distinct check run: SPEC-17
 /// MEDIA-REQ-3's metafile placeholder — a recognized EMF/WMF signature
 /// paints the fixed deterministic hatch instead of leaving the shape
-/// blank; anything still unrecognized returns `None`, painting nothing
-/// for the caller's own per-shape fallback logic to decide.
+/// blank; anything still unrecognized returns `None`, and which
+/// *placeholder* then paints is the caller's own per-class decision (the
+/// generic raster tile for an ordinary `p:pic`, via
+/// [`decode_paintable_image`]'s final arm; the OLE grid for an OLE
+/// frame's own failed preview — see the `None`-contract paragraph below).
 ///
 /// `crop`'s `l`/`t`/`r`/`b` insets apply to every one of the three real-
 /// decode arms (`a:srcRect` only ever describes a real decoded image's
@@ -592,7 +599,24 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
 /// font *selection* — this function only ever consumes bytes a caller
 /// handed it, exactly as every other font-consuming call site in this
 /// crate already does).
-fn decode_paintable_image(raw_bytes: &[u8], crop: ImageCrop, font_bytes: &[u8]) -> Option<ImagePaint> {
+///
+/// `None` iff nothing recognized the bytes — the recognized-paths-only
+/// half of the dispatch, split from [`decode_paintable_image`] when that
+/// function gained its unconditional final arm, because the two callers
+/// genuinely need different `None` behavior: an ordinary `p:pic` falls
+/// through to [`crate::placeholder::unrecognized_raster_placeholder_with_label`]'s
+/// generic raster tile (RN-REQ-1b — see `decode_paintable_image`'s own
+/// doc comment), while `paint_scene`'s OLE branch falls through to
+/// [`crate::placeholder::ole_object_placeholder`]'s grid — SPEC-17's
+/// asset-class table gives OLE objects their own placeholder row, so an
+/// OLE frame whose resolved *preview* bytes are unrecognizable must keep
+/// its own class's tile, not borrow the raster class's (pinned by
+/// `ole_placeholder_id_with_an_undecodable_images_entry_still_falls_back_to_the_grid`).
+fn decode_recognized_image(
+    raw_bytes: &[u8],
+    crop: ImageCrop,
+    font_bytes: &[u8],
+) -> Option<ImagePaint> {
     crate::image::decode_png(raw_bytes)
         .or_else(|| crate::image::decode_jpeg(raw_bytes))
         .or_else(|| crate::image::decode_gif(raw_bytes))
@@ -611,20 +635,49 @@ fn decode_paintable_image(raw_bytes: &[u8], crop: ImageCrop, font_bytes: &[u8]) 
         })
 }
 
+/// [`decode_recognized_image`] plus the final, unconditional arm SPEC-17's
+/// own asset-class table row for raster images promises ("Raster images
+/// (PNG/JPEG/GIF/BMP/TIFF): **not decoded**; bounded placeholder w/
+/// correct rect + label (RN-REQ-1b)", spec17.tex; SPEC-05's `ImagePoster`
+/// row pins the same contract for the scene node — "bounds correct; no
+/// decoded pixels"): bytes nothing recognized (a BMP/TIFF/WebP
+/// sub-format still outside every real decoder's scope, a truncated or
+/// corrupt file of *any* format, plain garbage) paint
+/// [`crate::placeholder::unrecognized_raster_placeholder_with_label`]'s
+/// deterministic generic tile instead of nothing. Before this arm, that
+/// promise held only for the recognized fallbacks (EMF/WMF signatures),
+/// and an unrecognized-raster `p:pic` rendered byte-for-byte identical to
+/// one with no image at all — the exact dishonesty MEDIA-REQ-3 exists to
+/// rule out. Infallible by construction now (the return type says so):
+/// an ordinary `p:pic` whose bytes resolved at all always paints
+/// *something* bounded by its own shape quad.
+///
+/// `crop` still never applies to any synthetic tile (this one included) —
+/// [`decode_recognized_image`]'s doc comment's own real-decode-arms-only
+/// scope, unchanged.
+fn decode_paintable_image(raw_bytes: &[u8], crop: ImageCrop, font_bytes: &[u8]) -> ImagePaint {
+    decode_recognized_image(raw_bytes, crop, font_bytes).unwrap_or_else(|| {
+        crate::placeholder::unrecognized_raster_placeholder_with_label(font_bytes)
+    })
+}
+
 /// SPEC-17 MEDIA-REQ-3's own "class" fact about a shape's raw image bytes
-/// -- which of [`decode_paintable_image`]'s three possible outcomes this
-/// exact byte sequence would take, *without* actually running the raster
-/// backend or holding a decoded pixel buffer. [`decode_paintable_image`]
-/// only ever tells a caller *whether something paints* (`Option<
-/// ImagePaint>`), collapsing "a real photo decoded" and "an EMF/WMF
-/// metafile placeholder painted instead" into the same `Some` -- exactly
-/// the distinction MEDIA-REQ-3's own "poster honesty" report half needs
+/// -- which of [`decode_paintable_image`]'s three possible *kinds of
+/// paint* this exact byte sequence would take, *without* actually running
+/// the raster backend or holding a decoded pixel buffer.
+/// [`decode_paintable_image`] only ever hands a caller the finished
+/// [`ImagePaint`] itself (and, since its unconditional final arm landed,
+/// *always* hands one back), collapsing "a real photo decoded", "an
+/// EMF/WMF metafile placeholder painted instead", and "the generic
+/// unrecognized-raster placeholder painted instead" into
+/// indistinguishable pixel buffers -- exactly the distinction
+/// MEDIA-REQ-3's own "poster honesty" report half needs
 /// (`xenon_core::verify`'s own media-poster diagnostic collector, the
 /// production caller of [`classify_image_bytes`]) and [`ImagePaint`]
 /// itself cannot carry (it has no "how was this produced" tag of its
 /// own). Reuses exactly [`crate::image::decode_png`]/`decode_jpeg`/
 /// `decode_gif`/[`crate::placeholder::sniff_metafile`] -- the identical
-/// four calls [`decode_paintable_image`] itself makes, in the identical
+/// calls [`decode_recognized_image`] itself makes, in the identical
 /// order -- so the two functions cannot silently disagree about which
 /// bytes fall into which bucket; pinned by this module's own
 /// `classify_image_bytes_agrees_with_decode_paintable_image_on_every_arm`
@@ -639,10 +692,18 @@ pub enum ImageBytesClass {
     /// [`crate::placeholder::metafile_placeholder`]'s deterministic hatch
     /// instead of the shape's own real content.
     Metafile(crate::placeholder::MetafileKind),
-    /// Neither a real decode nor a recognized metafile signature —
-    /// [`decode_paintable_image`] returns `None`; nothing paints for this
-    /// shape at all (the pre-MEDIA-REQ-3, still-unchanged behavior for
-    /// every asset class this pipeline does not yet recognize).
+    /// Neither a real decode nor a recognized metafile signature — for an
+    /// ordinary `p:pic`, [`decode_paintable_image`]'s own final arm
+    /// paints [`crate::placeholder::unrecognized_raster_placeholder`]'s
+    /// deterministic generic tile (RN-REQ-1b's bounded placeholder for
+    /// the raster class's undecoded remainder — the pre-existing
+    /// "nothing paints at all" behavior this class used to document was
+    /// itself the MEDIA-REQ-3 violation that arm closed). An OLE frame
+    /// whose resolved *preview* bytes land here keeps
+    /// [`crate::placeholder::ole_object_placeholder`]'s own grid tile
+    /// instead — its class's own placeholder, per `paint_scene`'s OLE
+    /// branch (which is why that branch calls [`decode_recognized_image`]
+    /// rather than this enum's namesake dispatch).
     Unrecognized,
 }
 
@@ -935,20 +996,28 @@ fn paint_scene(
         // resolve_slide_ole_preview_images` resolved a `vmlDrawing`
         // preview for (that function's own doc comment has the full
         // mechanism) — checked here, via the identical
-        // [`decode_paintable_image`] dispatch an ordinary `p:pic` decodes
-        // through (a real WMF-format legacy preview, `Test_Examples/pptx/
-        // poi_45541_Footer.pptx` slide8's own `ppt/media/image2.wmf`,
-        // must reach the same metafile-hatch fallback a plain `p:pic`
-        // with identical bytes would, not some OLE-specific alternative).
-        // An id in `ole_placeholders` with no `images` entry at all, or
-        // one whose bytes [`decode_paintable_image`] itself cannot make
-        // sense of, still falls through to `ole_object_placeholder`'s
-        // grid tile exactly as before this addition.
+        // [`decode_recognized_image`] dispatch an ordinary `p:pic`
+        // decodes through (a real WMF-format legacy preview,
+        // `Test_Examples/pptx/poi_45541_Footer.pptx` slide8's own
+        // `ppt/media/image2.wmf`, must reach the same metafile-hatch
+        // fallback a plain `p:pic` with identical bytes would, not some
+        // OLE-specific alternative). An id in `ole_placeholders` with no
+        // `images` entry at all, or one whose bytes nothing recognizes,
+        // still falls through to `ole_object_placeholder`'s grid tile
+        // exactly as before this addition — deliberately the
+        // recognized-paths-only helper here, NOT `decode_paintable_image`
+        // (whose final arm would paint the *generic raster* tile for
+        // unrecognized bytes): SPEC-17's asset-class table gives OLE
+        // objects their own placeholder row, and an OLE frame whose
+        // resolved preview is unrecognizable is still an OLE frame — its
+        // honest mark is its own class's grid, not the raster class's
+        // checkerboard (pinned by `ole_placeholder_id_with_an_undecodable
+        // _images_entry_still_falls_back_to_the_grid`).
         if ole_placeholders.contains(&src.id) {
             let preview = images
                 .iter()
                 .find(|(id, _, _)| *id == src.id)
-                .and_then(|(_, raw_bytes, crop)| decode_paintable_image(raw_bytes, *crop, font_bytes));
+                .and_then(|(_, raw_bytes, crop)| decode_recognized_image(raw_bytes, *crop, font_bytes));
             match &preview {
                 Some(image) => backend.fill_quad_image(&quad, image),
                 None => backend.fill_quad_image(&quad, &crate::placeholder::ole_object_placeholder()),
@@ -1039,7 +1108,7 @@ fn paint_scene(
         let image = images
             .iter()
             .find(|(id, _, _)| *id == src.id)
-            .and_then(|(_, raw_bytes, crop)| decode_paintable_image(raw_bytes, *crop, font_bytes));
+            .map(|(_, raw_bytes, crop)| decode_paintable_image(raw_bytes, *crop, font_bytes));
         // Outer drop shadow (`a:outerShdw`): painted immediately BEFORE
         // this shape's own image/fill/stroke, so the opaque shape covers
         // the ring stack's inner half — PowerPoint-equivalent occlusion
@@ -9025,20 +9094,25 @@ mod tests {
         );
     }
 
-    /// The regression guard this addition must not break: bytes that are
-    /// *not* PNG, JPEG, EMF, or WMF (a still-genuinely-unhandled format,
-    /// or plain garbage) must keep painting nothing at all — this
-    /// function must never grow into a general "unknown bytes get a
-    /// placeholder" catch-all, only the two container formats SPEC-17
-    /// names. Proven by the strongest available equality, not a coarse
-    /// color sample: a shape whose `images` entry fails every recognized
-    /// path (PNG, JPEG, GIF, and the metafile sniff) must render
-    /// **byte-for-byte identical** PNG output to the exact same scene
-    /// with no `images` entry at all — anything else would mean some
-    /// code path treated the unrecognized bytes as meaningfully
-    /// different from "absent."
+    /// **Deliberately inverted** from its previous self (`bytes_matching_
+    /// no_recognized_format_still_paint_nothing`), which pinned exactly
+    /// the behavior SPEC-17's raster-class row calls a violation: an
+    /// unrecognized `images` entry used to render byte-identical to no
+    /// entry at all, and that "silently indistinguishable from absent"
+    /// outcome is what RN-REQ-1b's "bounded placeholder w/ correct rect +
+    /// label" promise (spec17.tex's own asset-class table row for
+    /// "Raster images", spec05.tex's `ImagePoster` node) rules out. Now:
+    /// bytes that are *not* PNG, JPEG, GIF, WMF-decodable, or a
+    /// recognized EMF/WMF signature (a BMP/TIFF/WebP sub-format, a
+    /// truncated/corrupt file, plain garbage) must paint
+    /// `crate::placeholder::unrecognized_raster_placeholder`'s generic
+    /// tile — bounded by the shape's own quad, structured (not a flat
+    /// accidental-looking fill), and *distinct from the metafile hatch*
+    /// (the old test's own "must never be treated as a recognized-but-
+    /// undecodable metafile" concern, still honored: the two placeholder
+    /// classes stay tellably different, they just both paint now).
     #[test]
-    fn bytes_matching_no_recognized_format_still_paint_nothing() {
+    fn bytes_matching_no_recognized_format_paint_the_generic_bounded_placeholder() {
         let id = ObjectId::from_key("a#1");
         let resolved = ResolvedScene {
             slide_w_emu: 381_000,
@@ -9054,6 +9128,7 @@ mod tests {
         assert!(crate::image::decode_png(&bmp_like).is_none());
         assert!(crate::image::decode_jpeg(&bmp_like).is_none());
         assert!(crate::image::decode_gif(&bmp_like).is_none());
+        assert!(crate::wmf::decode_wmf(&bmp_like).is_none());
         assert!(crate::placeholder::sniff_metafile(&bmp_like).is_none());
         let without =
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
@@ -9066,11 +9141,46 @@ mod tests {
                 &[(id, bmp_like, ImageCrop::NONE)],
             )
             .expect("renders with an unrecognized images entry");
-        assert_eq!(
+        assert_ne!(
             with, without,
-            "an unrecognized images entry must render byte-identical output \
-             to having no images entry at all -- it must never be treated \
-             as a recognized-but-undecodable metafile"
+            "an unrecognized images entry must now paint the bounded generic \
+             placeholder -- never render byte-identical to having no image \
+             authored at all (the pre-RN-REQ-1b poster-honesty gap)"
+        );
+        // Structured, not flat: at least two distinct interior colors
+        // along a scanline, the same MEDIA-REQ-3 bit-stable-structured-
+        // placeholder assertion the EMF/WMF render tests already make.
+        let decode = |bytes: &[u8]| -> (u32, u32, Vec<u8>) {
+            let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let (w, h) = (reader.info().width, reader.info().height);
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            reader.next_frame(&mut buf).expect("decode frame");
+            (w, h, buf)
+        };
+        let (w, h, with_buf) = decode(&with);
+        let with_colors = distinct_interior_colors(w, h, &with_buf, 4);
+        assert!(
+            with_colors.len() >= 2,
+            "the generic placeholder must be a genuinely structured tile \
+             (at least two distinct colors along one interior scanline), \
+             not a flat fill: {with_colors:?}"
+        );
+        // Distinct class, distinct tile: the same scene given real EMF
+        // bytes (the metafile placeholder path) must NOT render the same
+        // frame -- unrecognized-raster and metafile placeholders must
+        // stay tellably different in real output, not just in unit-level
+        // tile buffers.
+        let with_emf =
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
+                &resolved, &[], &[], &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[], &[],
+                &[(id, build_minimal_emf(), ImageCrop::NONE)],
+            )
+            .expect("renders with an EMF-backed images entry");
+        assert_ne!(
+            with, with_emf,
+            "the generic raster tile and the metafile hatch must render \
+             visibly different frames for the same shape"
         );
     }
 
@@ -9080,20 +9190,30 @@ mod tests {
     /// the real minimal EMF, the real WMF prefix, and the unrecognized
     /// BMP-like blob above), the classification must agree with what
     /// [`decode_paintable_image`] actually does with the identical bytes
-    /// -- `Decoded`/`Metafile` both paint (`decode_paintable_image`
-    /// returns `Some`), `Unrecognized` paints nothing (`None`), and the
-    /// `Metafile` arm specifically must match
+    /// -- every class paints *something* now, so agreement means the
+    /// classification names the right *kind* of paint: the `Metafile` and
+    /// `Unrecognized` arms specifically must match
     /// [`decode_paintable_image`]'s own output pixel-for-pixel against
-    /// [`crate::placeholder::metafile_placeholder`] (proving it really is
-    /// the placeholder path, not merely "some `Some` value"). This is the
+    /// their own respective placeholder tiles (proving each really is
+    /// that placeholder path, not merely "some paint"). This is the
     /// drift guard [`classify_image_bytes`]'s own doc comment promises
     /// rather than merely asserts.
+    ///
+    /// **Deliberately updated when `decode_paintable_image` gained its
+    /// unconditional generic-placeholder arm** (SPEC-17's raster-class
+    /// row, RN-REQ-1b): the `Unrecognized` arm's old assertion here was
+    /// `decode_paintable_image(..).is_none()` -- "nothing paints" -- and
+    /// that behavior is exactly what that arm's landing removed on
+    /// purpose. The arm now asserts the generic
+    /// [`crate::placeholder::unrecognized_raster_placeholder`] tile
+    /// paints, and (because three deterministic tiles now exist) that it
+    /// is NOT either sibling placeholder's pixels.
     #[test]
     fn classify_image_bytes_agrees_with_decode_paintable_image_on_every_arm() {
         // A real, valid PNG (round-tripped through this crate's own
         // encoder further up this same test module) -- must classify
         // `Decoded`, and `decode_paintable_image` must return real
-        // decoded pixels (not the metafile placeholder tile).
+        // decoded pixels (not any placeholder tile).
         let real_png = {
             let mut out = Vec::new();
             let mut enc = png::Encoder::new(&mut out, 2, 2);
@@ -9107,17 +9227,21 @@ mod tests {
         assert_eq!(classify_image_bytes(&real_png), ImageBytesClass::Decoded);
         // Empty font bytes deliberately: this test proves classification
         // agreement, not label rendering, so `&[]` lets shaping fail and
-        // `decode_paintable_image`'s metafile fallback degrade to the
-        // plain, label-less hatch this test compares against below (see
-        // `paint_label_over_hatch`'s own doc comment for that graceful
+        // both placeholder fallbacks degrade to their plain, label-less
+        // tiles this test compares against below (see
+        // `paint_label_over_tile`'s own doc comment for that graceful
         // degradation path).
         let no_font_bytes: &[u8] = &[];
-        let decoded = decode_paintable_image(&real_png, ImageCrop::NONE, no_font_bytes)
-            .expect("a real PNG must still decode through decode_paintable_image");
+        let decoded = decode_paintable_image(&real_png, ImageCrop::NONE, no_font_bytes);
         assert_ne!(
             decoded.premultiplied_rgba,
             crate::placeholder::metafile_placeholder().premultiplied_rgba,
-            "a real decode must not accidentally equal the placeholder tile"
+            "a real decode must not accidentally equal the metafile tile"
+        );
+        assert_ne!(
+            decoded.premultiplied_rgba,
+            crate::placeholder::unrecognized_raster_placeholder().premultiplied_rgba,
+            "a real decode must not accidentally equal the generic raster tile"
         );
 
         // A real, structurally self-consistent EMF -- must classify
@@ -9129,9 +9253,7 @@ mod tests {
             ImageBytesClass::Metafile(crate::placeholder::MetafileKind::Emf)
         );
         assert_eq!(
-            decode_paintable_image(&emf_bytes, ImageCrop::NONE, no_font_bytes)
-                .expect("a real EMF must still paint through decode_paintable_image")
-                .premultiplied_rgba,
+            decode_paintable_image(&emf_bytes, ImageCrop::NONE, no_font_bytes).premultiplied_rgba,
             crate::placeholder::metafile_placeholder().premultiplied_rgba
         );
 
@@ -9143,21 +9265,35 @@ mod tests {
             ImageBytesClass::Metafile(crate::placeholder::MetafileKind::Wmf)
         );
         assert_eq!(
-            decode_paintable_image(&wmf_bytes, ImageCrop::NONE, no_font_bytes)
-                .expect("a real WMF must still paint through decode_paintable_image")
-                .premultiplied_rgba,
+            decode_paintable_image(&wmf_bytes, ImageCrop::NONE, no_font_bytes).premultiplied_rgba,
             crate::placeholder::metafile_placeholder().premultiplied_rgba
         );
 
         // The unrecognized BMP-like blob -- must classify `Unrecognized`,
-        // and `decode_paintable_image` must return `None` (nothing
-        // paints), never the placeholder.
+        // and `decode_paintable_image` must return exactly the generic
+        // `unrecognized_raster_placeholder()` tile: never nothing (the
+        // pre-RN-REQ-1b behavior this test used to pin), and never either
+        // *recognized* class's own tile.
         let bmp_like: Vec<u8> = b"BM".iter().chain([0u8; 32].iter()).copied().collect();
         assert_eq!(
             classify_image_bytes(&bmp_like),
             ImageBytesClass::Unrecognized
         );
-        assert!(decode_paintable_image(&bmp_like, ImageCrop::NONE, no_font_bytes).is_none());
+        let generic = decode_paintable_image(&bmp_like, ImageCrop::NONE, no_font_bytes);
+        assert_eq!(
+            generic.premultiplied_rgba,
+            crate::placeholder::unrecognized_raster_placeholder().premultiplied_rgba
+        );
+        assert_ne!(
+            generic.premultiplied_rgba,
+            crate::placeholder::metafile_placeholder().premultiplied_rgba,
+            "the generic tile must stay visually distinct from the metafile hatch"
+        );
+        assert_ne!(
+            generic.premultiplied_rgba,
+            crate::placeholder::ole_object_placeholder().premultiplied_rgba,
+            "the generic tile must stay visually distinct from the OLE grid"
+        );
     }
 
     /// The "overwriting an already-populated value" case this project's
@@ -9333,7 +9469,7 @@ mod tests {
     /// metafile_placeholder`]'s hatch — the identical fallback an
     /// ordinary, non-OLE `p:pic` with the same bytes already reaches —
     /// never [`crate::placeholder::ole_object_placeholder`]'s own grid.
-    /// [`decode_paintable_image`]'s own doc comment states this
+    /// [`decode_recognized_image`]'s own doc comment states this
     /// precedence as its whole reason for existing; this pins it as an
     /// observable property of the real public entry point, byte-for-byte,
     /// not just that one internal function's own contract.
@@ -9375,9 +9511,17 @@ mod tests {
     /// PNG/JPEG/GIF, and not a recognized EMF/WMF signature either) must
     /// still fall back to [`crate::placeholder::ole_object_placeholder`]'s
     /// grid tile, byte-identical to having no `images` entry for that id
-    /// at all — proving [`decode_paintable_image`]'s own `None` case (not
-    /// just its `Some` case) is wired correctly into the OLE branch's own
-    /// fallback, never silently left blank.
+    /// at all — proving [`decode_recognized_image`]'s own `None` case
+    /// (not just its `Some` case) is wired correctly into the OLE
+    /// branch's own fallback, never silently left blank. Survived the
+    /// generic unrecognized-raster tile's landing **on purpose**: the OLE
+    /// branch deliberately calls the recognized-paths-only helper rather
+    /// than [`decode_paintable_image`], precisely so an OLE frame's own
+    /// unrecognizable preview keeps its own class's grid tile instead of
+    /// borrowing the raster class's checkerboard (see that branch's own
+    /// comment for the SPEC-17 asset-class-table grounding) — had the
+    /// final generic arm been added to the shared dispatch both callers
+    /// use, this test is exactly the one that would have caught it.
     #[test]
     fn ole_placeholder_id_with_an_undecodable_images_entry_still_falls_back_to_the_grid() {
         let id = ObjectId::from_key("a#1");
