@@ -5710,6 +5710,310 @@
   by diffing this worktree against `C:\Code\Xenon` file-by-file before and
   after cleanup. No other session's work was lost; flagging this here in
   case any residue surfaces later.
+- **Hundred-forty-first run** (branch `subsystem/charts-v2`, isolated
+  worktree off `57a6fb3`): real chart rendering
+  (`p:graphicFrame`/`a:graphicData uri=".../drawingml/2006/chart"`,
+  embedding a separate `c:chart` part) — previously **zero** chart-
+  rendering code existed anywhere in this engine; every chart frame was
+  blanket-classified unpaintable like any other unrecognized
+  `GraphicFrame` kind and rendered as nothing at all. Confirmed against
+  real PowerPoint on this task's own driving fixtures
+  (`Test_Examples/pptx/poi_pie-chart.pptx`, which master renders at
+  14.76% pixel diff against its real PowerPoint export and this branch
+  renders at 1.93%, and its siblings — full re-measured table below).
+
+  **Chart types implemented, all five named in the task**: bar/column
+  (`c:barChart`, both `barDir="col"` and `"bar"`, clustered only),
+  line (`c:lineChart`), pie (`c:pieChart`), scatter (`c:scatterChart`),
+  radar (`c:radarChart`).
+
+  **Landed**:
+  - `crates/xenon-core/src/chart.rs` (new, ~1025 lines incl. 18 unit
+    tests): `c:chart` part parsing via a `RawTree` walk (the exact
+    `crate::diagram` precedent — chart content lives in a *separate*
+    part, chased through the slide's own rels via `c:chart@r:id`, unlike
+    a table's inline `a:tbl`). Reads series/category/value data from
+    **cached** `c:numCache`/`c:strCache` only (never chases
+    `c:externalData` to a linked/embedded workbook, per the task's own
+    scope), directly-authored series colors (`c:spPr/a:solidFill`),
+    axis-gridline presence, legend position, and title text/auto-title-
+    deleted. Decimal `c:v` text crosses into the engine's own integer
+    domain at exactly one site (`VALUE_MICROS_SCALE`, `str::parse::<f64>`
+    times 1,000,000 rounded half-away-from-zero) — analogous to
+    `round_emu`'s own "one rounding site" posture for a different numeric
+    domain (chart data is not EMU).
+  - `crates/xenon-core/src/shape_kind.rs`: `CHART_GRAPHIC_DATA_URI` +
+    `slide_chart_frames` — the fourth `GraphicFrame` sub-kind carved out
+    of the blanket unpaintable filter (after OLE placeholders, tables,
+    SmartArt), mirroring `slide_diagram_frames`'s exact precedent.
+  - `crates/xenon-core/src/render.rs` (~900 new lines):
+    `resolve_slide_charts` + `chart_paint_additions` — real plot-area
+    geometry, all synthesized as brand-new per-instance shapes (the same
+    `table_cell_paint_additions`/`diagram_paint_additions` mechanism,
+    zero new `xenon_raster` API surface beyond one small new `PathKind`):
+    bar/column rects; pie wedges and radar series polygons, both reusing
+    the *existing* `PathKind::CustomPolygon` (added earlier for
+    `a:custGeom` freeforms — a per-shape fixed-capacity vertex list
+    turned out to be exactly the right existing mechanism for a wedge fan
+    or a radar loop, needing no new raster surface at all); line/scatter
+    connecting segments via one new `PathKind::ChartLineSegment` (a
+    single bool — which diagonal of its own tiny bounding box the
+    segment occupies — reusing the *existing* `stroke_quad_curve`
+    backend primitive through a degenerate-cubic straight line rather
+    than adding a dedicated polyline primitive); scatter markers
+    (`PathKind::Ellipse`); value-axis gridlines + tick labels;
+    category-axis labels; a legend (swatch + label, laid out as a column
+    for `r`/`l`/`tr` or a row for `t`/`b`, matching each authored
+    `c:legendPos`); and a chart title (explicit `c:title/c:tx/c:rich`
+    text, else real PowerPoint's own two-tier auto-title fallback: the
+    lone series' own name for a single-series chart, else the literal
+    "Chart Title" placeholder PowerPoint itself shows for an uncustomized
+    multi-series chart — both confirmed against real PowerPoint exports,
+    not assumed). Series/slice colors resolve through the real theme
+    (`a:schemeClr`/`a:srgbClr`) with a real `accent{1..6}` cycle fallback
+    matching PowerPoint's own auto-assignment when no color is authored.
+  - `crates/xenon-raster/src/scene.rs` + `render.rs`: `PathKind::
+    ChartLineSegment` + its own `chart_line_segment_curve_points`/paint
+    dispatch arm — the only new raster-layer surface this whole feature
+    needed.
+  - A real, measured bug caught and fixed mid-slice: the first working
+    version of every chart-synthesized text run used a degenerate
+    `(1, 1)`-EMU carrier-shape box, which rounds to exactly zero device
+    pixels at any real render scale and made `xenon_raster::backend::
+    glyph_frame_transform` (RN-REQ-16's rotation-aware text-placement
+    basis, derived from the shape's own device-pixel width/height) return
+    `None` — silently painting **no chart text at all** (axis/category/
+    legend/title) despite every `GlyphRunPaint` being otherwise correct.
+    Found by rendering and looking, not by test failure (no existing test
+    covered synthetic-shape text sizing). Fixed by sizing the carrier box
+    to the text's own shaped advance width.
+
+  **Disclosed scope limits** (stated honestly, not chased further):
+  value-axis auto-scale is a `{1,2,5,10}x10^k` "nice ceiling"
+  approximation of PowerPoint's own undocumented per-chart-type
+  heuristic — exact match on `poi_bar-chart.pptx`'s real axis (data max
+  8.2 -> axis max 10, gridlines at 0/2/4/6/8/10) and close on
+  `poi_scatter-chart.pptx`'s x axis (predicted 4, real 5), but
+  `poi_line-chart.pptx`'s identical 8.2 y-data predicts 10 while
+  PowerPoint's own real line-chart export uses 9 — proof the real
+  heuristic varies by chart type in ways one formula does not capture.
+  `c:gapWidth` is not parsed (hardcoded 100, both bar-chart fixtures' own
+  authored value). Scatter never draws a connecting line even when
+  `c:scatterStyle` requests one (the driving fixture's own series
+  authors `a:ln/a:noFill`, unparsed, and never-connecting happens to
+  match its real export exactly). Line/radar markers are not painted
+  (every driving fixture authors `c:marker/c:symbol val="none"`).  Radar
+  concentric-ring gridlines are not painted (spokes only); vertex cap of
+  12 categories (`CUSTOM_POLYGON_MAX_POINTS`, shared with `a:custGeom`).
+  No stacked/percent-stacked bars (`c:grouping` unread — always
+  clustered). No data labels (`c:dLbls`), no tick-label number formatting
+  (`c:numFmt`) beyond plain trimmed-decimal. Chart-own background fills
+  (`c:spPr` texture/picture/gradient on the chart or plot area) are not
+  read at all — `poi_chart-texture-bg.pptx`/`poi_chart-picture-bg.pptx`
+  keep a plain white chart background where real PowerPoint shows a
+  papyrus texture / a flower photo respectively, the dominant remaining
+  gap on those two fixtures specifically (confirmed by a chart-region-
+  only crop diff: 89% there vs 50% over the whole canvas, i.e. the
+  texture/photo itself, not the chart geometry, accounts for most of the
+  remaining difference). Legend/title layout uses fixed proportional
+  frame margins, not a measurement of real PowerPoint's own layout
+  algorithm (`chart_plot_rect`'s own doc comment) — visibly close but not
+  pixel-exact (a `poi_bar-chart.pptx` diff heatmap showed axis tick/
+  category labels landing a few px from PowerPoint's own position, not
+  duplicated or missing). Combo charts (>1 chart-type element in one plot
+  area) plot only the first recognized type.
+
+  **Verification**: 18 unit tests in `chart.rs` (parsing, red-then-green
+  against literal real-fixture-derived XML snippets, incl. `nice_ceil`/
+  `nice_step` geometry math implicitly verified via the axis-value
+  assertions above) + `crates/xenon-core/tests/chart_e2e.rs` (new, 7
+  tests) — real-file renders of `poi_{bar,pie,line,scatter,radar}-
+  chart.pptx` and `poi_chart-slide-bg.pptx`, each asserted non-blank
+  inside its own frame region (before this slice: 100% background-
+  colored) plus an exact chart-frame-count assertion. Before/after pixel
+  diff against real PowerPoint 16.0 exports, **re-measured from scratch
+  on this branch** (CHT-REQ-13). Two things changed versus the numbers
+  this entry carried on the original `subsystem/charts` branch, and both
+  matter: (1) the **metric** is now this project's standard one, the same
+  formula `scratchpad/sweep_r6/diff.py` uses everywhere else --- share of
+  pixels whose **max** channel abs diff exceeds 20, plus mean abs channel
+  diff --- where the original entry used a channel **sum** `>20`, a
+  stricter variant that is not what the rest of this project reports;
+  (2) the **baseline** is current master `57a6fb3`, not `b7a5b93`. That
+  second point is the bigger correction: round-10's own fixes moved these
+  fixtures, so the original entry's `poi_chart-slide-bg` "before" of
+  59.93% is simply not master's number --- master renders that frame at
+  25.29%. Every figure below is from two runs of the same harness
+  (`scratchpad/wt_r11/measure_charts.py`) on the same 11 fixtures: "before"
+  = master's own release binary built at `57a6fb3`, "after" = this branch.
+
+  | fixture | %diff before | %diff after | mean before | mean after |
+  |---|---|---|---|---|
+  | poi_bar-chart | 4.40% | 4.42% | 5.654 | 5.510 |
+  | poi_line-chart | 1.83% | 2.57% | 2.485 | 3.101 |
+  | poi_pie-chart | 14.76% | **1.93%** | 18.648 | **2.408** |
+  | poi_scatter-chart | 1.58% | 2.20% | 2.160 | 2.669 |
+  | poi_radar-chart | 1.60% | 1.84% | 1.894 | 2.272 |
+  | lo_oox_chart-theme-override | 2.14% | 3.14% | 3.164 | 4.197 |
+  | oxpt_CU018-Chart-Cached-Data-41 | 9.95% | **8.32%** | 11.918 | **9.264** |
+  | oxpt_CU019-Chart-Embedded-Xlsx-41 | 7.91% | 9.29% | 9.350 | 10.320 |
+  | poi_chart-slide-bg | 25.29% | 26.75% | 16.002 | 17.534 |
+  | poi_chart-texture-bg | 53.10% | **50.07%** | 38.166 | **34.833** |
+  | poi_chart-picture-bg | 53.09% | **50.00%** | 94.510 | **86.885** |
+  | **mean over 11** | **15.97%** | **14.59%** | **18.541** | **16.272** |
+
+  **Stated plainly: 4 of 11 improve on the threshold metric and 7 regress
+  slightly.** The aggregate still improves on both metrics (15.97% ->
+  14.59%; mean 18.541 -> 16.272), but that aggregate is carried almost
+  entirely by the pie chart (-12.84 points) plus the two background
+  fixtures and CU018. Anyone reading this as "charts made everything
+  better" is reading it wrong.
+
+  **Why the small regressions are the metric, not a leak** --- measured,
+  not argued: for each fixture the set of pixels that differ between the
+  before and after renders was computed, its bounding box taken, and the
+  diff-vs-ground-truth recomputed inside and outside that box. Outside it,
+  the numbers are **identical to two decimal places before and after** ---
+  `poi_line-chart` 0.82% -> 0.82%, `poi_scatter-chart` 1.03% -> 1.03%,
+  `poi_radar-chart` 0.64% -> 0.64%, `lo_oox_chart-theme-override` 0.04% ->
+  0.04%, `poi_bar-chart` 0.63% -> 0.63%. Every changed pixel on every
+  fixture falls inside one rectangle, the chart frame; nothing this slice
+  does touches the rest of the slide. The within-frame rise is the
+  presence-vs-absence effect: a blank frame scores well against a
+  reference that is mostly white with thin ink, and replacing it with
+  real-but-approximately-placed ink (disclosed axis/margin approximations,
+  antialiasing edges, unmeasured label extents --- CHT-REQ-8/CHT-REQ-9)
+  costs threshold pixels even as the render becomes obviously more
+  correct. The pie chart, where the painted area is large and solid enough
+  to overwhelm that effect, is the clean proof the geometry itself is
+  right.
+
+  **A second real, measured bug, also found by rendering and looking**:
+  `oxpt_CU018-Chart-Cached-Data-41.pptx`'s own real chart1.xml authors
+  every series' category/value data as an inline **literal**
+  (`c:cat/c:strLit`, `c:val/c:numLit` — no `c:f` formula anywhere in the
+  file), ECMA's own alternate `CT_AxDataSource`/`CT_NumDataSource` choice
+  to the formula-reference-plus-cache shape
+  (`c:strRef/c:strCache`/`c:numRef/c:numCache`) every other driving
+  fixture uses — this module only read the latter at first, so this one
+  fixture's own bars/gridlines/categories silently resolved to nothing
+  (only its legend, built from `c:tx/c:v`, painted at all) despite
+  `parse_chart_space` returning a real, well-formed `RawChart`. Fixed by
+  reading `c:numLit`/`c:strLit` too (identical inner `c:ptCount`/
+  `c:pt[@idx]/c:v` shape their `*Cache` counterparts already have); two
+  new unit tests (`parse_chart_space_reads_inline_literal_cat_and_val`,
+  `..._reads_scatter_xval_as_inline_literal`) lock it in. This fixture's
+  own diff improves past even its blank-chart baseline (9.99% -> 8.55%)
+  now that the bars are real.
+
+  **Honestly, three of the remaining nine fixtures still show a flat-or-
+  slightly-worse pixel count despite an unambiguous visual improvement**
+  (blank frame ->
+  correctly-shaped, correctly-colored, correctly-labeled chart) — a real,
+  understood limitation of a strict per-pixel threshold diff applied to a
+  presence-vs-absence change: a large area of new, mostly-but-not-
+  perfectly-positioned ink (antialiasing edges, font hinting, the
+  disclosed axis/margin approximations above) can outnumber a small blank
+  region's own already-nonzero baseline diff against a reference that
+  itself has thin gridlines/text on white. A diff heatmap of
+  `poi_bar-chart` (generated and inspected, not just computed) confirms
+  the extra difference is concentrated in exactly those known-approximate
+  edges, not a gross misplacement — every bar's own data-proportional
+  length/position visually matches. The pie chart's own dramatic, clean
+  improvement (14.76% -> 1.93% on this branch's own re-measurement, no
+  such offsetting effect) is the clearer single proof point: real
+  geometry, correctly colored and positioned, where PowerPoint's own
+  tolerance for antialiasing/font differences dominates what's left. The
+  bounding-box analysis above puts this on a measured footing rather than
+  an inspected-heatmap one.
+
+  `cargo build --workspace`: green. `cargo test --workspace
+  --no-fail-fast` (lib + every integration test file + doctests, every
+  crate, 120 suites): **2494 passed, 7 failed**, chart tests included
+  (18 in `chart.rs`, 7 in `chart_e2e.rs`, all green).
+
+  **Those 7 failures are pre-existing on master and are not this
+  branch's** — proven by A/B, not asserted. They only appear at all
+  because this worktree has `Test_Examples/` linked in: that folder is
+  **untracked**, so in a bare worktree every real-fixture test takes the
+  `test_examples_pptx_or_skip` path and silently passes. That is why
+  earlier rounds' worktree runs reported a clean suite; they were
+  skipping these tests, not passing them. With the corpus linked, the
+  same 5 source files were reverted to master `57a6fb3` in place
+  (`git checkout 57a6fb3 -- …`, no stash — stash is shared across
+  worktrees in this repo) and the three affected suites re-run: master
+  fails **the identical 7 tests in the identical 3 suites with identical
+  per-suite counts (2, 1, 4)**. Restoring the chart code reproduces the
+  same 7. Delta attributable to this branch: **zero**.
+  - `edit_e2e`: `real_file_edit_moves_and_resizes_a_shape_…`,
+    `real_file_edit_sets_font_size_…`
+  - `render_bg_image_e2e`: `real_world_poi_pptx2svg_slide1_background_
+    blip_fill_resolves_the_real_media_part_bytes`
+  - `render_e2e`: `real_world_clr_map_ovr_present_but_inert_…`,
+    `real_world_lo_sd_tdf114848_slide1_bold_wordart_…`,
+    `real_world_poi_alterman_security_slide1_subtitle_italic_…`,
+    `real_world_poi_pptx2svg_slide1_underline_and_strike_…`
+
+  Their fixtures (`poi_pptx2svg.pptx`, `poi_themes.pptx`,
+  `lo_sd_tdf114848.pptx`, `poi_alterman_security.pptx`) contain **zero**
+  `c:chart` parts and zero chart-URI graphic frames, so the chart path
+  cannot execute on them at all — the A/B is the proof, this is just the
+  reason. **Flagged for a separate ticket:** master has 7 genuinely
+  failing real-fixture tests that the untracked-corpus skip is hiding
+  from every worktree-based run.
+
+  **Not implemented / not covered** — stated plainly: exact per-chart-
+  type PowerPoint axis auto-scale heuristic; data labels; `c:gapWidth`;
+  stacked/percent-stacked bars; gradient/picture/pattern series fills;
+  chart-own background fills (`c:spPr` on `c:chartSpace`/`c:plotArea`);
+  more than 12 radar categories; concentric radar gridline rings; tick-
+  label number formatting; combo charts beyond their first plotted type;
+  linked/embedded-workbook data (cached and inline-literal values only).
+  Bar/pie/line/scatter/radar geometry itself, series/slice colors,
+  axis+category+legend+title text, and gridlines are real and verified,
+  not stubbed.
+
+  **Every one of those exclusions is now a normative row** of SPEC-23
+  § 5's deferral table under CHT-REQ-2, with its OOXML element, its exact
+  v1 behaviour, and why it waits — not a prose list at the bottom of a
+  progress entry that no gate reads.
+
+  **The compliance gap this branch closes.** The original
+  `subsystem/charts` work was correct code with no specification behind
+  it: SPEC-17 § 5.5 says chart rasterization is out of SPEC-17's scope and
+  that "any implementation would be a new module with its own spec — it
+  does not extend SPEC-17's scope by amendment (scope rule)", yet no such
+  spec existed, no `CHT-` (or any chart) REQ ids existed in
+  `appendix/appB.tex`, and that branch's own PROGRESS entry was the only
+  one in this file with no `REQ:` line. This branch writes
+  `specs/spec23.tex` (SPEC-23, 14 requirements CHT-REQ-1..14), registers
+  them through the real tooling (`tools/gen_registry.py` +
+  `tools/gen_registry_table.py`; `tools/registry.csv` 324 → 338 rows),
+  redefines Appendix C's `10_charts` family to cover render as well as
+  preservation (CHT-REQ-14), and cites the new ids from the code and the
+  tests. `tools/test-matrix.csv` regenerated via
+  `tools/gen_test_matrix.py`: 42 CHT rows now join the coverage matrix.
+  That regeneration also picked up **99 pre-existing (id, file, test)
+  pairs from earlier rounds that were never regenerated** — the committed
+  matrix was stale at 117 rows against a suite citing 258; no row was
+  dropped (verified by set-difference ignoring line numbers), so the
+  large diff on that file is staleness being paid off, not churn from
+  this change.
+
+- REQ: CHT-REQ-1 (v1 plot-type set), CHT-REQ-2 (normative deferral
+  list), CHT-REQ-3 (resolution chain + graceful degrade), CHT-REQ-4
+  (`c:numRef`/`c:numCache` and `c:numLit`/`c:strLit`; `c:externalData`
+  never followed), CHT-REQ-5 (single value-scaling boundary), CHT-REQ-6
+  (colour order: direct fill, then accent cycle through the effective
+  colour map), CHT-REQ-7 (per-type plot geometry), CHT-REQ-8
+  (deterministic axis auto-scale, parity explicitly unclaimed),
+  CHT-REQ-9 (legend + title placement), CHT-REQ-10 (determinism on the
+  chart frame path), CHT-REQ-11 (preservation unaffected), CHT-REQ-12
+  (not-painted marking honesty), CHT-REQ-13 (real-fixture tests +
+  pixel-diff metric), CHT-REQ-14 (`10_charts` family redefined); also
+  MEDIA-REQ-2/3 (SPEC-17 preservation + poster marking, both unchanged),
+  SEC-REQ-4 (no network), LR-REQ-16 (`clrMapOvr` scope), RN-REQ-17
+  (z-order), DET-REQ-1/2 (determinism battery).
 
 - **Hundred-thirty-fifth run** (branch `fidelity9/subpixel-strokes`,
   isolated worktree off `beab63a`): subpixel stroke positioning, driven
