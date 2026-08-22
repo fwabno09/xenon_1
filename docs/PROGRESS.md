@@ -4,6 +4,38 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-fiftieth run** (branch `fleet/group3`): closes the open test
+  gap the Hundred-forty-ninth run disclosed -- a real regression test for
+  "justify against the CONTENT box, not the raw shape width" now exists.
+
+  **Why the first attempt was ill-posed, and how this one avoids it**: the
+  removed test's bound was `mar_l + (shape_width - mar_l)`, which
+  simplifies algebraically to `shape_width` -- i.e. it asserted the
+  *pre-fix* behaviour while appearing to assert the rule, and could not
+  fail for the reason it existed. The fix is to build the bound out of the
+  pieces the buggy code must **not** use, with values chosen so nothing
+  cancels: `l_ins=91440, r_ins=45720, mar_l=342900, mar_r=0`. Then
+  `expected_right = l_ins + mar_l + content_width`, which equals
+  `shape_width - 45720` -- not `shape_width`, and not any simpler
+  combination of the inputs. Two `assert_ne!`s guard it explicitly: one
+  that the expected bound itself does not collapse to `shape_width`, and
+  one that the measured edge does not.
+
+  **A second, genuine engine behaviour this surfaced**: the first rebuild
+  still failed, by exactly the 10-EMU slack. Cause: the test line was a
+  single long word, so the justified line had **no interior spaces**, and
+  `justify_line` correctly cannot distribute a deficit with nothing to
+  stretch -- the line rightly stays at its natural width. That is correct
+  behaviour, not a bug; the test text was wrong. Rebuilt with short words
+  (`"aa bb cc dd ee ..."`) sized so the content box fits `"aa bb cc dd "`
+  plus half the next word, giving three interior spaces to stretch. The
+  reason is recorded in the test so nobody re-introduces a single-word
+  line and concludes justification is broken.
+
+  `cargo test -p xenon-core --lib`: **810 passed, 0 failed** (809 + this
+  one). `render_e2e` unchanged at 88 passed / 4 failed, the same four
+  proved pre-existing at a pristine `57a6fb3`.
+
 - **Hundred-forty-ninth run** (branch `fleet/group3`, fidelity-fleet
   worktree off `57a6fb3`): text **wrapping and justification now measure
   against the CONTENT box** -- the shape's own box minus its `a:bodyPr`

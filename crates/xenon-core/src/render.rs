@@ -7259,6 +7259,97 @@ mod build_glyph_runs_wrapping_tests {
         );
     }
 
+    /// A justified line closes its deficit against the CONTENT box (shape
+    /// minus `a:bodyPr` lIns/rIns minus the paragraph's own marL/marR),
+    /// not the raw shape box. Pre-fix `justify_line` was handed
+    /// `shape_width_emu - line_width_emu`, so every justified line
+    /// overhung its own right margin by exactly `lIns + rIns + marL +
+    /// marR`.
+    ///
+    /// Real fixture: `Test_Examples/pptx/poi_pptx2svg.pptx` slide1's
+    /// justified body placeholder painted its right edge at 957px where
+    /// the real PowerPoint export has 900px; post-fix it lands at 896px.
+    ///
+    /// **The values below are deliberately asymmetric** (`l_ins != r_ins`,
+    /// `mar_l != 0`, `mar_r == 0`) so that no two terms cancel and the
+    /// expected right edge -- `l_ins + mar_l + content_width`, which
+    /// simplifies to `shape_width - r_ins - mar_r` -- is not equal to
+    /// `shape_width`, nor to any simpler combination of the inputs. An
+    /// earlier attempt at this test picked values whose bound collapsed
+    /// algebraically back to `shape_width`, so it asserted the *pre-fix*
+    /// behaviour while appearing to assert the rule; the explicit
+    /// `assert_ne!` below guards that exact trap.
+    #[test]
+    fn build_glyph_runs_justifies_against_the_content_box_not_the_raw_shape_width() {
+        let shape_id = ObjectId::from_key("justify_content_box#1");
+        let sz_centipt = 1800;
+        let (l_ins, r_ins, mar_l, mar_r) = (91_440i64, 45_720i64, 342_900i64, 0i64);
+        // A line of SHORT words, so the justified line has interior spaces
+        // to stretch. (An earlier version used one long word: with no
+        // interior space, `justify_line` correctly cannot distribute the
+        // deficit, so the line stays at its natural width -- real engine
+        // behaviour, but it made the expected value wrong by the slack.)
+        let text = "aa bb cc dd ee ff gg hh ii jj";
+        let first_line = "aa bb cc dd ";
+        let first_line_emu =
+            total_advance(&shape_glyphs_emu(first_line, sz_centipt, CARLITO_REGULAR));
+        let next_word_emu = total_advance(&shape_glyphs_emu("ee", sz_centipt, CARLITO_REGULAR));
+        // Content box fits "aa bb cc dd " plus a little slack, but not the
+        // next word -- so the first line wraps there and justification
+        // stretches it across its own three interior spaces.
+        let slack = next_word_emu / 2;
+        let content_width = first_line_emu + slack;
+        let shape_width_emu = content_width + l_ins + r_ins + mar_l + mar_r;
+        let scene = scene_with_shape_width(shape_id, shape_width_emu);
+        let run = run_with_text(shape_id, 0, 0, text, sz_centipt);
+        let insets = [(
+            shape_id,
+            TextInsets {
+                l: l_ins,
+                t: 0,
+                r: r_ins,
+                b: 0,
+                line_spacing_pct1000: 100_000,
+                anchor: AnchorKind::Top,
+            },
+        )];
+        let aligns = [ResolvedParagraphAlign {
+            shape_id,
+            paragraph_index: 0,
+            align: AlignKind::Justify,
+            margin_l_emu: mar_l,
+            margin_r_emu: mar_r,
+            indent_emu: 0,
+        }];
+        let glyph_runs =
+            build_glyph_runs(vec![run], &[], &aligns, &insets, &[], &[], &scene);
+        assert!(glyph_runs.len() >= 2, "must wrap to justify: {glyph_runs:?}");
+
+        let expected_right = l_ins + mar_l + content_width;
+        assert_eq!(
+            expected_right,
+            shape_width_emu - r_ins - mar_r,
+            "sanity: the two ways of writing the content box's right edge agree"
+        );
+        assert_ne!(
+            expected_right, shape_width_emu,
+            "sanity: the expected bound must NOT collapse to the raw shape              width, or this test cannot detect the bug it exists for"
+        );
+
+        // The first line is justified (only a paragraph's LAST line is not).
+        let (_, first) = &glyph_runs[0];
+        let right = first.line_start_offset_emu
+            + first.glyphs.iter().map(|g| g.x_advance).sum::<i64>();
+        assert_eq!(
+            right, expected_right,
+            "a justified line must end at the content box's own right edge"
+        );
+        assert_ne!(
+            right, shape_width_emu,
+            "and must NOT stretch to the raw shape width -- the exact              pre-fix behaviour (poi_pptx2svg's 957px against PowerPoint's 900)"
+        );
+    }
+
     fn char_bullet_for(shape_id: ObjectId, paragraph_index: u32, glyph: &str) -> ResolvedParagraphBullet {
         ResolvedParagraphBullet {
             shape_id,
