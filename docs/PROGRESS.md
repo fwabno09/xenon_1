@@ -4,6 +4,41 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-fifty-fifth run** (branch `fleet/group1`): corpus-wide
+  `prstGeom` gap survey — **57 presets implemented, and the remaining
+  tail is far thinner than the fixture scores implied**.
+
+  **Methodology warning, because I walked straight into the trap run 140
+  documented.** Parsing the implemented set out of `shape_kind.rs`
+  requires **stripping comments *before* slicing the match block**. Doc
+  comments in that file mention `_ => PathKind::Rect` well before the
+  real catch-all arm, so slicing the raw source truncates the region.
+  My first attempt reported **0** implemented presets and my second
+  **17** (including nonsense entries like `prst`/`prstGeom` scraped from
+  doc text) before the third got **57**. Any future survey should assert
+  a known-implemented preset (say `pentagon`) is in the parsed set before
+  trusting the result.
+
+  **Remaining gaps by slide count across all 289 containers**, with the
+  non-gaps identified:
+
+  | preset | slides | decks | status |
+  |---|---|---|---|
+  | `rect` | 2693 | 160 | **not a gap** — the honest `Rect` mapping |
+  | `line` | 152 | 18 | **not a gap** — run 140 established a stroked degenerate box *is* a line |
+  | `straightConnector1` | 12 | 7 | same family as `line`, same reasoning |
+  | `stripedRightArrow` | 20 | **1** | real gap, concentrated in one deck |
+  | `homePlate` | 4 | 4 | **reserved to Group 3** |
+  | `chevron` | 3 | 3 | a sibling derived and landed this |
+  | `rightBrace`/`leftBrace` | 3 | 3 | real gap, natural pair |
+  | `sun`, `star8`, `flowChartDelay`, `cloudCallout`, `bentUpArrow`, `arc` | 1 each | | real gaps, singletons |
+
+  **So the genuinely actionable tail is ~29 slide-instances across 9
+  presets**, not the broad seam the 10–30 fixture scores suggested. The
+  three biggest entries in the raw count are all non-gaps, which is why
+  counting by slide instance without classifying each one would have
+  badly overstated the remaining work.
+
 - **Hundred-fifty-fourth run** (branch `fleet/group1`): WMF record
   census ahead of extending `wmf.rs` — **two findings that change the
   plan, no code yet**.
