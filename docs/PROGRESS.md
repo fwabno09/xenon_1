@@ -4,6 +4,53 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-forty-fifth run** (branch `fleet/group1`): corpus sweep phase
+  2, fifth batch — `blockArc` and `plaque`, the two **single-contour**
+  members of the arc family.
+
+  **Measured**: slide 6 score 5.63 → **4.40**, SSIM 0.9271 → 0.9393,
+  threshold 9.887% → 7.921%, meanabs 6.889 → 4.397, spurious 11.40% →
+  7.14%. Every measure improved. Cumulative on that slide across this
+  agent's five batches: **12.58 → 4.40**, SSIM 0.8384 → 0.9393.
+
+  **Both look like holed shapes and neither is** — the distinction this
+  batch is really about. `blockArc` walks its *inner* arc backwards
+  inside the same contour (`iswAng = +- 0 0 swAng`) and closes, so it is
+  one outline, not a ring with a bite; `plaque`'s four corner arcs are
+  concavities in a single outline. Routing either through
+  `ring_contours`/`fill_quad_polygon_multi` would produce a shape that
+  looks right at some adjustments and cancels to nothing at others, so
+  they get their own `arc_outline_points` accessor and its doc comment
+  says why. `block_arc_is_one_contour_not_a_punched_ring` is the guard:
+  it asserts the half-ring's signed area is ~1.178, which a cancelling
+  two-contour reading would drive to ~0, and asserts `ring_contours`
+  returns `None` for the kind.
+
+  **New: `ellipse_arc_local_at`.** Every arc preset so far
+  (`pie`/`donut`/`noSmoking`) was concentric with its box, so the centre
+  offset was implicit. `plaque`'s corner arcs are centred on the box's
+  own *corners* — that is exactly what makes them cut inward instead of
+  rounding off — so the arc helper grew a centre parameter, with
+  `ellipse_arc_local` delegating. `can` and `funnel` need the same
+  generalisation, so it is now waiting for them.
+
+  `plaque` is also the one arc preset where the true-to-parametric angle
+  correction **drops out**: its `wR == hR == x1` makes the arc circular in
+  EMU, so the correction is the identity — while the local-frame radii
+  `2·x1/w` and `2·x1/h` still differ, because a circle in EMU is an
+  ellipse in an anisotropic frame. Both facts are pinned by
+  `plaque_corners_are_concave_bites_centred_on_the_box_corners`, which
+  measures each corner in that corner-ellipse's own metric and asserts
+  the nearest vertex is at exactly one bite-radius, at two aspect ratios.
+
+  **Remaining on slide 6**: `teardrop`, `can`, `bevel`. All three are
+  **multi-part shaded** sub-paths rather than a single outline — `bevel`
+  is five quads at four shading tiers (`lighten`/`lightenLess`/`darken`/
+  `darkenLess`), `can` is a body plus a `lighten`ed lid, `teardrop` mixes
+  arcs with `quadBezTo`. They need a shade-tier helper (only
+  `smiley_eye_fill`'s `darkenLess` exists today), which is a different
+  concern from arc geometry and is where the next batch starts.
+
 - **Hundred-forty-fourth run** (branch `fleet/group1`): corpus sweep
   phase 2, fourth batch — the five straight-edge **inset** presets
   (`parallelogram`, `corner`, `diagStripe`, `halfFrame`,

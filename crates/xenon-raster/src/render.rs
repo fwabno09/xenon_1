@@ -1477,6 +1477,31 @@ fn paint_scene(
                     backend.stroke_quad_polygon(&quad, &points, stroke, width_px, style);
                 }
             }
+            PathKind::BlockArc { .. } | PathKind::Plaque { .. } => {
+                // Corpus sweep phase 2 batch 5 (`lo_sd_tdf114848.pptx`
+                // slide 6's "Block Arc 17" and "Plaque 13"): both
+                // previously painted their bounding box.
+                //
+                // Single-contour despite appearances — `blockArc` walks
+                // its inner arc backwards inside one outline and
+                // `plaque`'s corner bites are concavities, so neither is
+                // a hole and neither routes through the multi-contour
+                // fill (`PathKind::arc_outline_points` says why).
+                let (w, h) = src.local_ext;
+                let points = kind.arc_outline_points(w, h).unwrap_or_default();
+                if let Some(image) = &image {
+                    backend.fill_quad_polygon_image(&quad, &points, image);
+                } else if let Some(gradient) = gradient {
+                    backend.fill_quad_polygon_gradient(&quad, &points, gradient);
+                } else if let Some(path_gradient) = path_gradient {
+                    backend.fill_quad_polygon_path_gradient(&quad, &points, path_gradient);
+                } else if let Some(fill) = fill {
+                    backend.fill_quad_polygon(&quad, &points, fill);
+                }
+                if let Some(stroke) = stroke {
+                    backend.stroke_quad_polygon(&quad, &points, stroke, width_px, style);
+                }
+            }
             PathKind::Pie { .. } => {
                 // Corpus sweep phase 2 batch 2 (`Test_Examples/pptx/
                 // lo_sd_tdf114848.pptx` slide 3's "Torte 8" *and* slide

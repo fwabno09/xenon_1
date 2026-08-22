@@ -204,6 +204,20 @@ pub fn preset_name_kind(prst: &str, av_lst_text: &str) -> PathKind {
         // `adj`-driven insets from the box edges. Four carry an
         // `ss = min(w,h)` cross term; see `xenon_raster::scene::PathKind::
         // inset_polygon_points` for the per-preset derivation.
+        // Batch 5: two more arc-bearing presets, both single-contour.
+        // `blockArc` shares `pie`'s angle-guide idiom (its `adj1`/`adj2`
+        // are 60000ths of a degree, not Pct1000) and adds a `ss`-fraction
+        // thickness; `plaque` is a plain `ss` fraction.
+        "blockArc" => PathKind::BlockArc {
+            st_ang: extract_named_adj_guide_value(text, "adj1")
+                .unwrap_or(BLOCK_ARC_DEFAULT_ST_ANG),
+            i_st_ang: extract_named_adj_guide_value(text, "adj2")
+                .unwrap_or(BLOCK_ARC_DEFAULT_I_ST_ANG),
+            adj3: extract_named_adj_guide_value(text, "adj3").unwrap_or(BLOCK_ARC_DEFAULT_ADJ3),
+        },
+        "plaque" => PathKind::Plaque {
+            adj: extract_adj_guide_value(text).unwrap_or(PLAQUE_DEFAULT_ADJ),
+        },
         "parallelogram" => PathKind::Parallelogram {
             adj: extract_adj_guide_value(text).unwrap_or(PARALLELOGRAM_DEFAULT_ADJ),
         },
@@ -467,6 +481,28 @@ const FRAME_DEFAULT_ADJ: i32 = 12_500;
 /// This one value sets the *bar*'s width too: the preset derives the
 /// bar's angular half-width from the same `dr`.
 const NO_SMOKING_DEFAULT_ADJ: i32 = 18_750;
+
+/// `blockArc`'s own `adj1` default (`val 10800000`) — the outer arc's
+/// start angle, `180°` in ECMA's 60000ths-of-a-degree unit. Shares
+/// [`PIE_DEFAULT_ST_ANG`]'s angle idiom, not the Pct1000 one.
+const BLOCK_ARC_DEFAULT_ST_ANG: i32 = 10_800_000;
+
+/// `blockArc`'s own `adj2` default (`val 0`) — the inner arc's start
+/// angle. With `adj1` at `180°` this makes `sw11` negative, so `swAng`
+/// wraps forward to `+180°` and the default `blockArc` is the *upper*
+/// half-ring.
+const BLOCK_ARC_DEFAULT_I_ST_ANG: i32 = 0;
+
+/// `blockArc`'s own `adj3` default (`val 25000`) — the band's thickness
+/// as a fraction of `ss`, the same unit and `pin 0 adj 50000` bound
+/// [`DONUT_DEFAULT_ADJ`] uses, and the same value.
+const BLOCK_ARC_DEFAULT_ADJ3: i32 = 25_000;
+
+/// `plaque`'s own `adj` default (`val 16667`) — the concave corner
+/// bite's radius as a fraction of `ss`. The same `~1/6` literal
+/// [`ROUND_RECT_DEFAULT_ADJ`] carries, for the opposite visual effect:
+/// `roundRect` rounds its corners outward, `plaque` cuts them inward.
+const PLAQUE_DEFAULT_ADJ: i32 = 16_667;
 
 /// `parallelogram`'s own `adj` default (`val 25000`) — the top edge's
 /// rightward shift as a fraction of `ss`, via `x2 = */ ss a 100000`.
@@ -1359,6 +1395,37 @@ mod tests {
             br#"<a:prstGeom prst="frame"><a:avLst><a:gd name="adj1" fmla="val 30000"/></a:avLst></a:prstGeom>"#,
         );
         assert_eq!(prst_geom_kind(&frame), Some(PathKind::Frame { adj: 30_000 }));
+    }
+
+    /// `blockArc` carries a *mixed* guide set — two angles in 60000ths
+    /// and one Pct1000 ratio — which is the mistake this pins: reading
+    /// `adj3` as an angle, or `adj1` as a ratio, would still produce a
+    /// plausible-looking shape rather than an error.
+    #[test]
+    fn prst_geom_kind_reads_block_arc_and_plaque_with_their_own_defaults() {
+        let bare = bag_with(br#"<a:prstGeom prst="blockArc"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(
+            prst_geom_kind(&bare),
+            Some(PathKind::BlockArc {
+                st_ang: 10_800_000,
+                i_st_ang: 0,
+                adj3: 25_000
+            })
+        );
+        let authored = bag_with(
+            br#"<a:prstGeom prst="blockArc"><a:avLst><a:gd name="adj1" fmla="val 5400000"/><a:gd name="adj3" fmla="val 40000"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(
+            prst_geom_kind(&authored),
+            Some(PathKind::BlockArc {
+                st_ang: 5_400_000,
+                i_st_ang: 0,
+                adj3: 40_000
+            }),
+            "an authored adj1/adj3 must not disturb adj2's default"
+        );
+        let plaque = bag_with(br#"<a:prstGeom prst="plaque"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(prst_geom_kind(&plaque), Some(PathKind::Plaque { adj: 16_667 }));
     }
 
     #[test]

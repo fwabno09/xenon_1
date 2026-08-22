@@ -763,6 +763,59 @@ pub enum PathKind {
         /// `pin 0 adj2 maxAdj2`, `maxAdj2 = */ 100000 w ss`.
         adj2: i32,
     },
+    /// `prstGeom prst="blockArc"` — a thick arc band (an annulus sector).
+    ///
+    /// Despite looking like [`Self::Donut`] with a bite taken out, this
+    /// is **one contour, not two**: the path runs along the outer arc,
+    /// straight across to the inner arc, back along the inner arc in the
+    /// *opposite* angular direction (`iswAng = +- 0 0 swAng`), and
+    /// closes. No hole, so no multi-contour fill — a distinction worth
+    /// keeping straight, since the two shapes are easy to conflate.
+    ///
+    /// Source: `stAng = pin 0 adj1 21599999` (default `10800000` =
+    /// `180°`), `istAng = pin 0 adj2 21599999` (default `0`),
+    /// `swAng = ?: sw11 sw11 sw12` — the same forward-wrapping rule
+    /// [`Self::Pie`] uses — and `dr = */ ss a3 100000` (default `25000`)
+    /// giving `iwd2 = wd2 - dr`, `ihd2 = hd2 - dr`. At the defaults
+    /// `sw11 = -180°`, so `swAng` wraps to `+180°` and the shape is the
+    /// **upper** half-ring.
+    ///
+    /// Aspect-ratio dependent twice over: `dr` is an `ss` cross term, and
+    /// `stAng`/`istAng` are true directions needing the same
+    /// parametric conversion [`ellipse_arc_point`] resolves for `pie`.
+    BlockArc {
+        /// `adj1`, the outer arc's start angle, 60000ths of a degree
+        /// (default `10800000`).
+        st_ang: i32,
+        /// `adj2`, the inner arc's start angle, same unit (default `0`).
+        i_st_ang: i32,
+        /// `adj3`, the band's thickness as a fraction of `ss` (default
+        /// `25000`); `pin 0 adj3 50000`.
+        adj3: i32,
+    },
+    /// `prstGeom prst="plaque"` — a rectangle with four **concave**
+    /// quarter-circle corners bitten out of it.
+    ///
+    /// The first preset here whose arcs are not concentric with the box:
+    /// each corner arc is centered on the box's own corner, which is what
+    /// makes it cut inward rather than round off. Hence
+    /// [`ellipse_arc_local_at`].
+    ///
+    /// Source: `a = pin 0 adj 50000` (default `16667`),
+    /// `x1 = */ ss a 100000` — an `ss` cross term, so the bites are
+    /// circular in EMU and therefore *elliptical* in the local frame,
+    /// with radii `2·x1/w` and `2·x1/h`. Because `wR == hR == x1` the
+    /// true-to-parametric angle correction is the identity here, the one
+    /// arc-bearing preset in this family where it drops out.
+    ///
+    /// Path: `moveTo (l,x1)` then four `arcTo wR="x1" hR="x1"` sweeps of
+    /// `-5400000` (`-90°`) from `cd4`/`cd2`/`3cd4`/`0`, each separated by
+    /// a straight edge.
+    Plaque {
+        /// ECMA's `adj`, raw Pct1000 (default `16667`), the corner bite's
+        /// radius as a fraction of `ss`; `pin 0 adj 50000`.
+        adj: i32,
+    },
     /// `prstGeom prst="bentConnector3"` — an open, **stroke-only**
     /// three-segment elbow connector (`<a:path fill="none">`, straight
     /// `lnTo`s only), carrying one `adj1` guide (ECMA default `50000`)
@@ -1334,6 +1387,29 @@ fn ellipse_polar_radius(wr: f64, hr: f64, theta_60k: i32) -> f64 {
 /// vertex lists, so a curved outline is chords, not conics.
 /// [`ARC_MAX_STEP_60K`] states the bound.
 fn ellipse_arc_local(wr: f64, hr: f64, rx: f64, ry: f64, st_60k: i32, sw_60k: i32) -> Vec<(f32, f32)> {
+    ellipse_arc_local_at(wr, hr, rx, ry, 0.0, 0.0, st_60k, sw_60k)
+}
+
+/// [`ellipse_arc_local`] for an arc whose ellipse is **not** centered on
+/// the shape's own box center — `(cx, cy)` is that center in the shared
+/// local frame.
+///
+/// Every arc-bearing preset up to now (`pie`, `donut`, `noSmoking`)
+/// happened to be concentric with its box, so the offset was implicit.
+/// `plaque`'s four corner arcs are centered on the box's own *corners*,
+/// and `can`/`funnel`'s rim ellipses sit at fractions of the height, so
+/// the general form is needed the moment the family grows past the
+/// concentric cases.
+fn ellipse_arc_local_at(
+    wr: f64,
+    hr: f64,
+    rx: f64,
+    ry: f64,
+    cx: f32,
+    cy: f32,
+    st_60k: i32,
+    sw_60k: i32,
+) -> Vec<(f32, f32)> {
     let step = arc_step_60k(wr, hr);
     let span = sw_60k.abs();
     let sign = if sw_60k < 0 { -1 } else { 1 };
@@ -1343,7 +1419,8 @@ fn ellipse_arc_local(wr: f64, hr: f64, rx: f64, ry: f64, st_60k: i32, sw_60k: i3
     let mut pts = Vec::with_capacity((n + 1) as usize);
     for k in 0..=n {
         let advanced = (k.saturating_mul(step)).min(span);
-        pts.push(ellipse_arc_point(wr, hr, rx, ry, st_60k + sign * advanced));
+        let (x, y) = ellipse_arc_point(wr, hr, rx, ry, st_60k + sign * advanced);
+        pts.push((cx + x, cy + y));
     }
     pts
 }
@@ -1435,6 +1512,10 @@ impl PathKind {
             | PathKind::DiagStripe { .. }
             | PathKind::HalfFrame { .. }
             | PathKind::NotchedRightArrow { .. }
+            // Flattened arcs, single contour — see
+            // [`Self::arc_outline_points`].
+            | PathKind::BlockArc { .. }
+            | PathKind::Plaque { .. }
             | PathKind::FlowChartMagneticDisk
             | PathKind::SmileyFace { .. }
             | PathKind::CustomPolygon { .. } => None,
@@ -2256,6 +2337,93 @@ impl PathKind {
                     lf(0.0, y2),
                     lf(x1, vc),
                 ])
+            }
+            _ => None,
+        }
+    }
+
+    /// The **single**-contour outline of an arc-bearing preset that has
+    /// no hole — [`Self::BlockArc`] and [`Self::Plaque`] — in the shared
+    /// centered `[-1,1]^2` local frame. `None` for every other kind, or
+    /// for a degenerate box.
+    ///
+    /// Deliberately separate from [`Self::ring_contours`]: both of these
+    /// *look* like holed shapes and are not. `blockArc` walks its inner
+    /// arc backwards inside the same contour, and `plaque`'s corner bites
+    /// are concavities in one outline. Routing either through the
+    /// multi-contour fill would be wrong in a way that happens to look
+    /// right at some adjustments.
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    pub fn arc_outline_points(self, w: i64, h: i64) -> Option<Vec<(f32, f32)>> {
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let (wf, hf) = (w as f64, h as f64);
+        let ss = wf.min(hf);
+        let (wd2, hd2) = (wf / 2.0, hf / 2.0);
+        match self {
+            PathKind::BlockArc {
+                st_ang,
+                i_st_ang,
+                adj3,
+            } => {
+                let st = st_ang.clamp(0, FULL_TURN_60K - 1);
+                let ist = i_st_ang.clamp(0, FULL_TURN_60K - 1);
+                // `swAng = ?: sw11 sw11 sw12` -- identical forward-wrap
+                // rule to `pie`, including that a zero difference means a
+                // full turn rather than an empty band.
+                let sw11 = ist - st;
+                let sw = if sw11 > 0 { sw11 } else { sw11 + FULL_TURN_60K };
+                let dr = ss * f64::from(adj3.clamp(0, 50_000)) / 100_000.0;
+                let (iwd2, ihd2) = (wd2 - dr, hd2 - dr);
+                // Outer arc, then straight across, then the inner arc
+                // swept the other way (`iswAng = -swAng`), then `close`.
+                let mut pts = ellipse_arc_local(wd2, hd2, 1.0, 1.0, st, sw);
+                if iwd2 > 0.0 && ihd2 > 0.0 {
+                    pts.extend(ellipse_arc_local(
+                        iwd2,
+                        ihd2,
+                        iwd2 / wd2,
+                        ihd2 / hd2,
+                        ist,
+                        -sw,
+                    ));
+                } else {
+                    // The band has swallowed its own hole: fall back to
+                    // the wedge apex, so the shape stays a closed sector
+                    // rather than a self-crossing outline.
+                    pts.push((0.0, 0.0));
+                }
+                Some(pts)
+            }
+            PathKind::Plaque { adj } => {
+                let x1 = ss * f64::from(adj.clamp(0, 50_000)) / 100_000.0;
+                // Circular in EMU (`wR == hR == x1`), so elliptical here.
+                let (rx, ry) = (2.0 * x1 / wf, 2.0 * x1 / hf);
+                let mut pts = Vec::new();
+                // Each arc is centered on the box corner it bites into,
+                // sweeping -90 degrees; the straight edges between them
+                // need no explicit vertices, since each arc starts where
+                // the previous one ended.
+                for (cx, cy, st) in [
+                    (-1.0_f32, -1.0_f32, 5_400_000),
+                    (1.0, -1.0, HALF_TURN_60K),
+                    (1.0, 1.0, 16_200_000),
+                    (-1.0, 1.0, FULL_TURN_60K),
+                ] {
+                    pts.extend(ellipse_arc_local_at(
+                        x1,
+                        x1,
+                        rx,
+                        ry,
+                        cx,
+                        cy,
+                        st,
+                        -5_400_000,
+                    ));
+                }
+                Some(pts)
             }
             _ => None,
         }
@@ -4278,6 +4446,128 @@ mod tests {
             "with adj2 at maximum, adj1's derived ceiling is zero, so any \
              adj1 must collapse to the same outline"
         );
+    }
+
+    /// The default `blockArc` is the **upper** half-ring: `sw11` is
+    /// negative so `swAng` wraps forward to `+180°`. Asserted as region
+    /// occupancy — ink above the centre line, none below — which a band
+    /// swept the wrong way would fail outright.
+    #[test]
+    fn block_arc_default_is_the_upper_half_ring() {
+        let pts = PathKind::BlockArc {
+            st_ang: 10_800_000,
+            i_st_ang: 0,
+            adj3: 25_000,
+        }
+        .arc_outline_points(1_000, 1_000)
+        .expect("outline");
+        assert!(
+            pts.iter().all(|&(_, y)| y < 1e-3),
+            "every vertex of the default upper half-ring must be on or \
+             above the centre line"
+        );
+        assert!(
+            pts.iter().any(|&(_, y)| y < -0.99),
+            "the outer arc must reach the top edge"
+        );
+        // The band is `dr` thick: on a square box at adj3 = 25000 the
+        // inner radius is 1 - 2*0.25 = 0.5, so the innermost vertex sits
+        // at half the outer radius.
+        let inner = pts
+            .iter()
+            .map(|&(x, y)| (f64::from(x) * f64::from(x) + f64::from(y) * f64::from(y)).sqrt())
+            .fold(f64::MAX, f64::min);
+        assert!(
+            (inner - 0.5).abs() < 1e-2,
+            "inner radius came out {inner}, expected 0.5"
+        );
+    }
+
+    /// `blockArc` is **not** a holed shape: one contour, so its signed
+    /// area must be non-zero. A two-contour reading (outer ring plus a
+    /// reversed inner ring) would very nearly cancel — this is the test
+    /// that would catch someone routing it through `ring_contours`.
+    #[test]
+    fn block_arc_is_one_contour_not_a_punched_ring() {
+        let pts = PathKind::BlockArc {
+            st_ang: 10_800_000,
+            i_st_ang: 0,
+            adj3: 25_000,
+        }
+        .arc_outline_points(1_000, 1_000)
+        .expect("outline");
+        let area = signed_area(&pts).abs();
+        // Upper half of a unit disc minus the upper half of a 0.5 disc:
+        // (pi/2)(1 - 0.25) ~= 1.178.
+        assert!(
+            (area - 1.178).abs() < 0.05,
+            "half-ring area came out {area}, expected ~1.178 -- a cancelling \
+             two-contour reading would give ~0"
+        );
+        assert_eq!(
+            PathKind::BlockArc {
+                st_ang: 10_800_000,
+                i_st_ang: 0,
+                adj3: 25_000
+            }
+            .ring_contours(1_000, 1_000),
+            None,
+            "blockArc must not be reachable through the multi-contour path"
+        );
+    }
+
+    /// `plaque`'s corners bite *inward*: the box corner itself must be
+    /// outside the shape, and each corner arc's own centre is that
+    /// corner. Distinguishes it from `roundRect`, which shares the
+    /// `16667` default and rounds outward.
+    #[test]
+    fn plaque_corners_are_concave_bites_centred_on_the_box_corners() {
+        for (w, h) in [(1_000_i64, 1_000_i64), (1_285_884, 1_357_322)] {
+            let pts = PathKind::Plaque { adj: 16_667 }
+                .arc_outline_points(w, h)
+                .expect("outline");
+            #[allow(clippy::cast_precision_loss)]
+            let ss = (w.min(h)) as f64;
+            #[allow(clippy::cast_precision_loss)]
+            let (rx, ry) = (
+                2.0 * (ss * 0.16667) / w as f64,
+                2.0 * (ss * 0.16667) / h as f64,
+            );
+            for (cx, cy) in [(-1.0_f64, -1.0_f64), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                // Every vertex is at least the bite radius away from the
+                // corner, in the corner-ellipse's own metric.
+                let closest = pts
+                    .iter()
+                    .map(|&(x, y)| {
+                        let dx = (f64::from(x) - cx) / rx;
+                        let dy = (f64::from(y) - cy) / ry;
+                        (dx * dx + dy * dy).sqrt()
+                    })
+                    .fold(f64::MAX, f64::min);
+                assert!(
+                    (closest - 1.0).abs() < 0.02,
+                    "at {w}x{h} corner ({cx}, {cy}): nearest vertex is \
+                     {closest} bite-radii away, expected exactly 1 -- the \
+                     arc is centred on the corner and cuts inward"
+                );
+            }
+            for &(x, y) in &pts {
+                assert!(
+                    (-1.001..=1.001).contains(&x) && (-1.001..=1.001).contains(&y),
+                    "plaque vertex ({x}, {y}) escapes its box"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn arc_outline_points_is_none_for_other_kinds_and_degenerate_boxes() {
+        let p = PathKind::Plaque { adj: 16_667 };
+        assert_eq!(p.arc_outline_points(0, 10), None);
+        assert_eq!(p.arc_outline_points(10, 0), None);
+        assert_eq!(p.polygon_points(), None);
+        assert_eq!(PathKind::Diamond.arc_outline_points(10, 10), None);
+        assert_eq!(PathKind::Donut { adj: 1 }.arc_outline_points(10, 10), None);
     }
 
     #[test]
