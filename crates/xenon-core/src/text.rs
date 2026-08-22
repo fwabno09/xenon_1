@@ -994,6 +994,37 @@ pub struct ResolvedParagraphAlign {
     /// `Option<AlignKind>` to a concrete value (see this type's own doc
     /// comment for the collapse rule).
     pub align: AlignKind,
+    /// This paragraph's own `a:pPr@marL` in EMU — its **left indent from
+    /// the shape's own left text inset** (ECMA-376 §21.1.2.2.7). `0` when
+    /// unauthored, which is also ECMA's own default.
+    ///
+    /// **Why a margin lives on a type named `…Align`**: `@algn`, `@marL`
+    /// and `@marR` are not three independent outputs — they are three
+    /// inputs to the *same single* computation,
+    /// [`crate::render::GlyphRunPaint::line_start_offset_emu`], performed
+    /// in one place ([`crate::render`]'s own `apply_paragraph_alignment`).
+    /// `@marL`/`@marR` inset the content box that `@algn` then centers or
+    /// right-aligns *within*, so resolving them apart from alignment would
+    /// mean two lookups feeding one arithmetic site. The type name is kept
+    /// for API stability; read it as "this paragraph's resolved horizontal
+    /// placement".
+    ///
+    /// **Scope — direct `a:pPr@marL` only, for now.** Unlike this type's
+    /// own `align` (which walks the full `a:lstStyle` → placeholder →
+    /// master `p:txStyles` → `p:defaultTextStyle` chain), the margin is
+    /// read *only* off the paragraph's own `a:pPr`. A deck that authors
+    /// `marL` solely on a layout/master `a:lvlNpPr` is therefore unchanged
+    /// by this tier — deliberately a narrow first slice, recorded rather
+    /// than silently implied, the same posture every other property
+    /// category in this module took on its first landing.
+    pub margin_l_emu: i64,
+    /// This paragraph's own `a:pPr@marR` in EMU — [`Self::margin_l_emu`]'s
+    /// right-hand sibling, narrowing the same content box from the other
+    /// side. Resolved together with it (one authored concept: the
+    /// paragraph's own horizontal content box) so the box can never come
+    /// out asymmetric, which would be a worse render than honoring
+    /// neither. Same direct-only scope.
+    pub margin_r_emu: i64,
 }
 
 /// Resolve every shape's own every-paragraph `a:pPr@algn` — see
@@ -1039,13 +1070,28 @@ fn resolve_shape_paragraph_aligns(shape: &Shape) -> Vec<ResolvedParagraphAlign> 
                 .as_ref()
                 .and_then(|p| p.align)
                 .unwrap_or(AlignKind::Left);
+            let (margin_l_emu, margin_r_emu) = para_margins_emu(para);
             Some(ResolvedParagraphAlign {
                 shape_id: shape.id,
                 paragraph_index,
                 align,
+                margin_l_emu,
+                margin_r_emu,
             })
         })
         .collect()
+}
+
+/// One paragraph's own direct `a:pPr@marL`/`@marR` in EMU, defaulting to
+/// ECMA's own `0` when unauthored -- see
+/// [`ResolvedParagraphAlign::margin_l_emu`]'s own doc comment for the
+/// scope (direct only) and for why the pair resolves as one unit. Shared
+/// by [`resolve_shape_paragraph_aligns`] and its `_with_chain` sibling so
+/// the two entry points can never disagree on the margin.
+fn para_margins_emu(para: &Paragraph) -> (i64, i64) {
+    para.props.as_ref().map_or((0, 0), |p| {
+        (p.margin_l.unwrap_or(0), p.margin_r.unwrap_or(0))
+    })
 }
 
 /// [`resolve_slide_paragraph_aligns`], extended with the full paragraph-
@@ -1198,10 +1244,13 @@ fn resolve_shape_paragraph_aligns_with_chain(
                     // real non-placeholder fixture bug this closes.
                     .or_else(|| presentation_tree.and_then(|pt| default_text_style_algn(pt, level)))
                     .unwrap_or(AlignKind::Left);
+            let (margin_l_emu, margin_r_emu) = para_margins_emu(para);
             Some(ResolvedParagraphAlign {
                 shape_id: shape.id,
                 paragraph_index,
                 align,
+                margin_l_emu,
+                margin_r_emu,
             })
         })
         .collect()

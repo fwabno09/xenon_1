@@ -3127,6 +3127,8 @@ fn build_glyph_runs(
         is_first_para_in_shape = false;
 
         let align = resolved_paragraph_align(shape_id, paragraph_index, paragraph_aligns);
+        let (para_mar_l_emu, para_mar_r_emu) =
+            resolved_paragraph_margins(shape_id, paragraph_index, paragraph_aligns);
         let shape_width_emu = scene
             .shapes
             .iter()
@@ -3178,6 +3180,8 @@ fn build_glyph_runs(
                                 shape_width_emu,
                                 is_para_last_segment && idx == last_idx,
                                 insets,
+                                para_mar_l_emu,
+                                para_mar_r_emu,
                             );
                             let line_index = next_line_index;
                             for (id, mut glyph_run) in line_entries {
@@ -3207,6 +3211,8 @@ fn build_glyph_runs(
                             shape_width_emu,
                             is_para_last_segment,
                             insets,
+                            para_mar_l_emu,
+                            para_mar_r_emu,
                         );
                         for (id, mut glyph_run) in line_entries {
                             glyph_run.line_index = line_index;
@@ -3232,6 +3238,8 @@ fn build_glyph_runs(
                                 shape_width_emu,
                                 is_para_last_segment && idx == last_idx,
                                 insets,
+                                para_mar_l_emu,
+                                para_mar_r_emu,
                             );
                             let line_index = next_line_index;
                             for (id, mut glyph_run) in line_entries {
@@ -3249,6 +3257,8 @@ fn build_glyph_runs(
                             shape_width_emu,
                             is_para_last_segment,
                             insets,
+                            para_mar_l_emu,
+                            para_mar_r_emu,
                         );
                         let (id, mut glyph_run) = single.remove(0);
                         glyph_run.line_index = next_line_index;
@@ -3784,6 +3794,24 @@ fn resolved_paragraph_align(
         .map_or(AlignKind::Left, |a| a.align)
 }
 
+/// [`resolved_paragraph_align`]'s margin sibling: this paragraph's own
+/// resolved `(marL, marR)` in EMU, `(0, 0)` when it has no entry (the
+/// same "should never happen for a real paragraph, but never assumed"
+/// REL-REQ-5 degrade, and `0` is ECMA's own default besides). Looked up
+/// from the same list in the same way, since
+/// [`ResolvedParagraphAlign`] carries all three horizontal-placement
+/// inputs together -- see its own `margin_l_emu` doc comment for why.
+fn resolved_paragraph_margins(
+    shape_id: ObjectId,
+    paragraph_index: u32,
+    paragraph_aligns: &[ResolvedParagraphAlign],
+) -> (i64, i64) {
+    paragraph_aligns
+        .iter()
+        .find(|a| a.shape_id == shape_id && a.paragraph_index == paragraph_index)
+        .map_or((0, 0), |a| (a.margin_l_emu, a.margin_r_emu))
+}
+
 /// Set every entry's own [`GlyphRunPaint::line_start_offset_emu`] from one
 /// fully assembled **line**'s own resolved [`AlignKind`] and the owning
 /// shape's own resolved width — `entries` is every [`GlyphRunPaint`] that
@@ -3838,37 +3866,52 @@ fn apply_paragraph_alignment(
     shape_width_emu: Option<i64>,
     is_last_line: bool,
     insets: TextInsets,
+    margin_l_emu: i64,
+    margin_r_emu: i64,
 ) {
-    // Every line starts at the shape's own left text inset, whatever its
-    // alignment -- `a:bodyPr@lIns`'s whole meaning (see `TextInsets`'s own
-    // doc comment for the measured ~9.6px error this closes). Applied even
-    // when `shape_width_emu` is unknown, since a left inset needs no width
-    // to be correct; only the *centering/right* arithmetic below does.
+    // Every line starts at the shape's own left text inset PLUS this
+    // paragraph's own `a:pPr@marL` left indent, whatever its alignment --
+    // `a:bodyPr@lIns`'s whole meaning (see `TextInsets`'s own doc comment
+    // for the measured ~9.6px error this closes) composed with ECMA-376
+    // §21.1.2.2.7's paragraph left margin, which is measured *from* that
+    // inset, not from the raw shape edge. Applied even when
+    // `shape_width_emu` is unknown, since a left offset needs no width to
+    // be correct; only the *centering/right* arithmetic below does.
+    //
+    // Real fixture (`Test_Examples/pptx/poi_bug65228.pptx` slide1): both
+    // paragraphs author `marL="635000"`, and on that deck's own
+    // 24384000-EMU-wide slide rendered at 2560px that is 66.7px -- exactly
+    // the left offset the real PowerPoint export shows and exactly what
+    // this engine was missing (measured pre-fix: PowerPoint's own white
+    // glyphs start at column 66 of the shape, ours at column 0).
+    let left_emu = insets.l + margin_l_emu;
     for (_, g) in entries.iter_mut() {
-        g.line_start_offset_emu = insets.l;
+        g.line_start_offset_emu = left_emu;
     }
     let Some(shape_width_emu) = shape_width_emu else {
         return;
     };
     // Alignment measures against the *content* box (the shape's own box
-    // minus its left/right insets), not the raw shape box -- centering
-    // against the raw box would re-introduce exactly the offset the inset
-    // above just corrected, only halved.
-    let content_width_emu = shape_width_emu - insets.l - insets.r;
+    // minus its left/right insets, minus this paragraph's own left/right
+    // margins), not the raw shape box -- centering against the raw box
+    // would re-introduce exactly the offset the inset above just
+    // corrected, only halved. `marR` narrows the same box from the other
+    // side so a centered paragraph centers within its own indented box,
+    // matching what an authoring tool shows.
+    let content_width_emu = shape_width_emu - insets.l - insets.r - margin_l_emu - margin_r_emu;
     let line_width_emu: i64 = entries
         .iter()
         .map(|(_, g)| g.glyphs.iter().map(|glyph| glyph.x_advance).sum::<i64>())
         .sum();
     match align {
         AlignKind::Center => {
-            let offset =
-                insets.l + round_emu(i128::from(content_width_emu - line_width_emu), 2);
+            let offset = left_emu + round_emu(i128::from(content_width_emu - line_width_emu), 2);
             for (_, g) in entries.iter_mut() {
                 g.line_start_offset_emu = offset;
             }
         }
         AlignKind::Right => {
-            let offset = insets.l + content_width_emu - line_width_emu;
+            let offset = left_emu + content_width_emu - line_width_emu;
             for (_, g) in entries.iter_mut() {
                 g.line_start_offset_emu = offset;
             }
@@ -5550,6 +5593,8 @@ mod build_glyph_runs_wrapping_tests {
             shape_id,
             paragraph_index: 0,
             align: AlignKind::Justify,
+            margin_l_emu: 0,
+            margin_r_emu: 0,
         }];
 
         let glyph_runs = build_glyph_runs(
@@ -5901,6 +5946,8 @@ mod build_glyph_runs_wrapping_tests {
             shape_id,
             paragraph_index: 0,
             align: AlignKind::Center,
+            margin_l_emu: 0,
+            margin_r_emu: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 1);
@@ -5909,6 +5956,103 @@ mod build_glyph_runs_wrapping_tests {
             round_emu(i128::from(shape_width_emu - line_width_emu), 2),
             "a centered fitting line must shift by half the leftover width"
         );
+    }
+
+    /// `a:pPr@marL` (ECMA-376 §21.1.2.2.7) shifts a left-aligned line's
+    /// own start by exactly that many EMU, on top of the shape's own text
+    /// inset.
+    ///
+    /// The real fixture and its exact arithmetic:
+    /// `Test_Examples/pptx/poi_bug65228.pptx` slide1's two paragraphs both
+    /// author `marL="635000"` on a 24384000-EMU-wide slide, rendered at
+    /// 2560px -- 635000 / 24384000 * 2560 = 66.7px, which is precisely
+    /// where the real PowerPoint export's own white glyphs start and
+    /// precisely the offset this engine was missing (measured pre-fix:
+    /// PowerPoint column 66, ours column 0).
+    #[test]
+    fn build_glyph_runs_applies_a_paragraphs_own_mar_l_to_a_left_aligned_line() {
+        let shape_id = ObjectId::from_key("marl_left#1");
+        let run = run_with_text(shape_id, 0, 0, "Hello world", 1800);
+        let line_width_emu = total_advance(&run.glyphs_emu);
+        let shape_width_emu = line_width_emu + 1_000_000;
+        let scene = scene_with_shape_width(shape_id, shape_width_emu);
+        let aligns = [ResolvedParagraphAlign {
+            shape_id,
+            paragraph_index: 0,
+            align: AlignKind::Left,
+            margin_l_emu: 635_000,
+            margin_r_emu: 0,
+        }];
+        let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
+        assert_eq!(glyph_runs.len(), 1);
+        assert_eq!(
+            glyph_runs[0].1.line_start_offset_emu, 635_000,
+            "a left-aligned line must start exactly marL EMU in from the              shape's own (here zero) left text inset"
+        );
+    }
+
+    /// `marL`/`marR` narrow the box a centered line centers *within*, so
+    /// the line lands at `marL + (content - line)/2`, not at the shape's
+    /// own raw midpoint. Asymmetric margins are the case that actually
+    /// distinguishes the two, so the test uses them.
+    #[test]
+    fn build_glyph_runs_centers_within_the_margin_narrowed_content_box() {
+        let shape_id = ObjectId::from_key("marl_center#1");
+        let run = run_with_text(shape_id, 0, 0, "Hello world", 1800);
+        let line_width_emu = total_advance(&run.glyphs_emu);
+        let shape_width_emu = line_width_emu + 1_000_000;
+        let scene = scene_with_shape_width(shape_id, shape_width_emu);
+        let (mar_l, mar_r) = (300_000i64, 100_000i64);
+        let aligns = [ResolvedParagraphAlign {
+            shape_id,
+            paragraph_index: 0,
+            align: AlignKind::Center,
+            margin_l_emu: mar_l,
+            margin_r_emu: mar_r,
+        }];
+        let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
+        assert_eq!(glyph_runs.len(), 1);
+        let content = shape_width_emu - mar_l - mar_r;
+        let expected = mar_l + round_emu(i128::from(content - line_width_emu), 2);
+        assert_eq!(
+            glyph_runs[0].1.line_start_offset_emu, expected,
+            "a centered line must center inside the marL/marR-narrowed box"
+        );
+        assert_ne!(
+            glyph_runs[0].1.line_start_offset_emu,
+            round_emu(i128::from(shape_width_emu - line_width_emu), 2),
+            "and must NOT be the margin-blind answer -- asymmetric margins              are what make these two differ"
+        );
+    }
+
+    /// Zero margins must reproduce the pre-existing arithmetic exactly, so
+    /// the new inputs cannot perturb any deck that authors no `marL`.
+    #[test]
+    fn build_glyph_runs_zero_margins_leave_alignment_arithmetic_unchanged() {
+        let shape_id = ObjectId::from_key("marl_zero#1");
+        for align in [AlignKind::Left, AlignKind::Center, AlignKind::Right] {
+            let run = run_with_text(shape_id, 0, 0, "Hello world", 1800);
+            let line_width_emu = total_advance(&run.glyphs_emu);
+            let shape_width_emu = line_width_emu + 1_000_000;
+            let scene = scene_with_shape_width(shape_id, shape_width_emu);
+            let aligns = [ResolvedParagraphAlign {
+                shape_id,
+                paragraph_index: 0,
+                align,
+                margin_l_emu: 0,
+                margin_r_emu: 0,
+            }];
+            let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
+            let expected = match align {
+                AlignKind::Left => 0,
+                AlignKind::Center => round_emu(i128::from(shape_width_emu - line_width_emu), 2),
+                _ => shape_width_emu - line_width_emu,
+            };
+            assert_eq!(
+                glyph_runs[0].1.line_start_offset_emu, expected,
+                "{align:?} with zero margins must be byte-identical to the                  pre-marL behavior"
+            );
+        }
     }
 
     #[test]
@@ -5922,6 +6066,8 @@ mod build_glyph_runs_wrapping_tests {
             shape_id,
             paragraph_index: 0,
             align: AlignKind::Right,
+            margin_l_emu: 0,
+            margin_r_emu: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 1);
@@ -5945,6 +6091,8 @@ mod build_glyph_runs_wrapping_tests {
             shape_id,
             paragraph_index: 0,
             align: AlignKind::Left,
+            margin_l_emu: 0,
+            margin_r_emu: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run.clone()], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs[0].1.line_start_offset_emu, 0);
@@ -5981,6 +6129,8 @@ mod build_glyph_runs_wrapping_tests {
             shape_id,
             paragraph_index: 0,
             align: AlignKind::Center,
+            margin_l_emu: 0,
+            margin_r_emu: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 2);
@@ -6020,6 +6170,8 @@ mod build_glyph_runs_wrapping_tests {
             shape_id,
             paragraph_index: 0,
             align: AlignKind::Right,
+            margin_l_emu: 0,
+            margin_r_emu: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run0, run1], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 2);
@@ -6127,6 +6279,8 @@ mod build_glyph_runs_wrapping_tests {
             shape_id,
             paragraph_index: 0,
             align: AlignKind::Center,
+            margin_l_emu: 0,
+            margin_r_emu: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &empty_scene);
         assert_eq!(
@@ -6159,6 +6313,8 @@ mod build_glyph_runs_wrapping_tests {
             shape_id,
             paragraph_index: 0,
             align: AlignKind::Center,
+            margin_l_emu: 0,
+            margin_r_emu: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         let offset = glyph_runs
@@ -6190,6 +6346,8 @@ mod build_glyph_runs_wrapping_tests {
             shape_id,
             paragraph_index: 0,
             align: AlignKind::Justify,
+            margin_l_emu: 0,
+            margin_r_emu: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run.clone()], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 1);
@@ -6232,6 +6390,8 @@ mod build_glyph_runs_wrapping_tests {
             shape_id,
             paragraph_index: 0,
             align: AlignKind::Justify,
+            margin_l_emu: 0,
+            margin_r_emu: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 2, "must wrap into exactly two lines");

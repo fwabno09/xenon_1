@@ -4,6 +4,104 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-forty-third run** (branch `fleet/group3`, fidelity-fleet
+  worktree off `57a6fb3`): a paragraph's own **`a:pPr@marL`/`@marR`**
+  (ECMA-376 §21.1.2.2.7) now shift where its lines actually start.
+  Both were lifted onto `ParaProps` long ago and had **zero consumers** --
+  `crates/xenon-core/src/render.rs`'s own bullet-placement comment
+  already recorded them as "lifted onto `ParaProps` but not yet wired
+  into any layout here".
+
+  **Falsifiable prediction, made before the fix and then verified to the
+  pixel**: `Test_Examples/pptx/poi_bug65228.pptx` slide1's two paragraphs
+  both author `marL="635000"`. On that deck's own 24384000-EMU-wide slide
+  rendered at 2560px, 635000 EMU is `635000 / 24384000 * 2560 = 66.7px`.
+  Pre-fix measurement: the real PowerPoint export's own white glyphs
+  start at **column 66** of that shape, ours at **column 0**. Post-fix:
+  ours start at **column 66**. The prediction named a specific number
+  before the change and the change produced exactly that number.
+
+  **Fix**: `crates/xenon-core/src/text.rs` adds `margin_l_emu`/
+  `margin_r_emu` to `ResolvedParagraphAlign` plus a shared
+  `para_margins_emu` helper used by *both* the chain and non-chain
+  resolvers (so the two entry points cannot disagree).
+  `crates/xenon-core/src/render.rs` adds `resolved_paragraph_margins`
+  (`resolved_paragraph_align`'s lookup sibling) and threads the pair into
+  `apply_paragraph_alignment`, where the line's base offset becomes
+  `insets.l + marL` and the alignment content box becomes
+  `shape_width - insets.l - insets.r - marL - marR`, so a centered or
+  right-aligned paragraph aligns inside its own indented box rather than
+  the raw shape.
+
+  **Why the margins live on a type named `…Align`**: `@algn`, `@marL` and
+  `@marR` are not three outputs but three inputs to the *same single*
+  computation (`GlyphRunPaint::line_start_offset_emu`), performed in one
+  function. Resolving them apart would mean two lookups feeding one
+  arithmetic site. Documented on the field itself; the type name is kept
+  for API stability.
+
+  **Scope, recorded not implied**: direct `a:pPr@marL`/`@marR` only.
+  Unlike `align` (which walks `a:lstStyle` -> placeholder -> master
+  `p:txStyles` -> `p:defaultTextStyle`), the margin is read only off the
+  paragraph's own `a:pPr`, so a deck authoring `marL` solely on a
+  layout/master `a:lvlNpPr` is unchanged by this tier. `@indent` (first-
+  line/hanging indent) is still not implemented at all. Justified text
+  also still stretches to the raw shape width rather than the margin-
+  narrowed box -- pre-existing behavior (`justify_line` already ignored
+  the insets too), deliberately left alone rather than half-changed.
+
+  **Result -- three fixtures improved, zero regressions**:
+  `poi_ArtisticEffectSample` 10.34 -> 9.76 (SSIM 0.9468 -> 0.9505),
+  `poi_bug65228` 5.14 -> 4.48 (SSIM 0.9823 -> 0.9847, coverage 97.64% ->
+  98.79%), `poi_themes` 3.55 -> 2.99 (SSIM 0.9718 -> 0.9791). Group mean
+  over all 74 measured: SSIM 0.9169 -> 0.9171, coverage 75.88% -> 75.91%,
+  mean abs 6.601 -> 6.594. No other fixture's score or SSIM moved at all.
+
+  **Pre-existing test failures, verified by reverting rather than
+  assumed**: `cargo test -p xenon-core --test render_e2e` reports 87
+  passed / 4 failed. The four (`real_world_clr_map_ovr_present_but_
+  inert_...`, `real_world_lo_sd_tdf114848_..._bold_wordart_...`,
+  `real_world_poi_alterman_security_..._italic_...`,
+  `real_world_poi_pptx2svg_..._underline_and_strike_...`) match by exact
+  name the set the Hundred-thirty-fourth/-fifth/-eighth entries already
+  disclosed. Rather than rely on that, this run **checked out all four
+  touched source files at the pristine base `57a6fb3` and re-ran the
+  suite there**: 85 passed / 4 failed, the identical four names. With
+  this run's own work restored: 87 passed / 4 failed -- the +2 being this
+  run's own two new real-fixture tests. Not introduced here, proven not
+  assumed. (`git stash` is never used in this workspace -- the revert was
+  done via a saved patch file and `git checkout <base> -- <paths>`.)
+
+  **Tests**: 3 new unit tests in `crates/xenon-core/src/render.rs` --
+  `build_glyph_runs_applies_a_paragraphs_own_mar_l_to_a_left_aligned_line`
+  (carrying the real fixture's own 635000-EMU/66.7px arithmetic in its doc
+  comment), `build_glyph_runs_centers_within_the_margin_narrowed_content_
+  box` (deliberately **asymmetric** margins, since equal ones cannot
+  distinguish the margin-aware answer from the margin-blind one, plus an
+  `assert_ne!` against the old answer), and `build_glyph_runs_zero_
+  margins_leave_alignment_arithmetic_unchanged` (all three align kinds,
+  pinning that a deck authoring no `marL` is bit-identical to before).
+  `cargo test -p xenon-core --lib`: 798 passed, 0 failed. `cargo build
+  --workspace` green.
+
+  **Live lead found while measuring, not fixed here** -- the 20335
+  near-black pixels this engine still paints on `poi_bug65228` slide1 are
+  one band at `x 1442..2400, y 1369..1395`, where the real PowerPoint
+  export is white with (64,64,64) text. That box back-converts to EMU
+  `off(13733929, 13044251) ext(9126071, 246221)` -- exactly
+  `slideMaster1.xml`'s own "TextBox 24" (the copyright footer), which is
+  `<p:cNvSpPr txBox="1"/>` with **no fill element and no `p:style`**, so
+  it falls to the theme's `a:objectDefaults`. That theme authors **both**
+  `<a:spDef><a:spPr><a:solidFill><a:srgbClr val="000000"/>` and
+  `<a:txDef><a:spPr><a:noFill/>`. ECMA's `CT_ObjectStyleDefaults` gives
+  `a:txDef` to text boxes and `a:spDef` to shapes; this engine applies
+  `spDef` to everything, so the footer paints solid black where
+  PowerPoint paints nothing. `p:nvSpPr` (hence `p:cNvSpPr@txBox`) is
+  already preserved verbatim in `Shape::unknown`, so the fix is a scoped
+  string-scan + a branch in `resolve_object_defaults_fill` -- the exact
+  `txDef` gap the Hundred-forty-first run's own entry flagged and
+  deferred for want of fixture evidence. The evidence now exists.
+
 - **Hundred-forty-second run** (branch `fleet/group3`, fidelity-fleet
   worktree off `57a6fb3`): ECMA-376 §21.1.2.2.5's **`a:pPr/a:defRPr`
   paragraph-level default run properties** now resolve for **size**,
