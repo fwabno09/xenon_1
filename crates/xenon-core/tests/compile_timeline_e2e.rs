@@ -84,6 +84,16 @@ fn open_fixture(bytes: &[u8]) -> Engine {
 /// - **Diagnostic order.** Compile order (document order) survives: the
 ///   `p:animClr` finding precedes the `spid="99"` finding, because that
 ///   is the order the walk met them.
+/// - **End conditions (trigger-table row 7), presence AND absence.** `n5`
+///   carries the fixture's two-condition `p:endCondLst` as
+///   `end_triggers` (resolved click target first, `on-begin` ctn 8
+///   second — document order), `n2` carries `endSync="3"` verbatim as
+///   `end_sync`, and — because this is an exact-bytes equality over the
+///   whole document — every OTHER node provably emits neither key
+///   (absence is key omission, the only absence shape Appendix E's
+///   schema has; see `xenon_core::timeline`'s own module doc comment).
+///   `compile_timeline_carries_end_conditions_through_the_engine` below
+///   restates these as named, targeted assertions.
 ///
 /// One deliberately-pinned oddity worth naming so a future reader does not
 /// "fix" it by accident: `n3` is click-gated (`<p:cond delay="indefinite"/>`
@@ -110,12 +120,14 @@ fn compile_timeline_emits_exact_ir_json_for_the_real_animated_slide() {
             r#"{{"id":"n1","kind":"par","start_ms":0,"ctn_id":1,"node_type":"tmRoot","duration_ms":"indefinite","#,
             r#""repeat":{{"until_next_click":true}},"children":["n2"]}},"#,
             r#"{{"id":"n2","kind":"seq","start_ms":0,"ctn_id":2,"node_type":"mainSeq","duration_ms":"indefinite","#,
-            r#""repeat":{{"until_next_click":true}},"#,
+            r#""repeat":{{"until_next_click":true}},"end_sync":"3","#,
             r#""nav_triggers":[{{"relation":"nav-prev"}},{{"relation":"nav-next"}}],"children":["n3","n8"]}},"#,
             r#"{{"id":"n3","kind":"par","start_ms":0,"ctn_id":3,"fill":"hold","trigger":{{"edge":"on_click"}},"children":["n4"]}},"#,
             r#"{{"id":"n4","kind":"par","start_ms":0,"ctn_id":4,"fill":"hold","trigger":{{"relation":"after-previous","delay_ms":0}},"children":["n5"]}},"#,
             r#"{{"id":"n5","kind":"par","start_ms":0,"ctn_id":5,"fill":"hold","node_type":"clickEffect","#,
-            r#""trigger":{{"relation":"after-previous","delay_ms":0}},"children":["n6","n7"]}},"#,
+            r#""trigger":{{"relation":"after-previous","delay_ms":0}},"#,
+            r#""end_triggers":[{{"edge":"on_click","target":{{"object_id":"{shape3}"}}}},{{"relation":"on-begin","from_ctn_id":8}}],"#,
+            r#""children":["n6","n7"]}},"#,
             r#"{{"id":"n6","kind":"effect","element":"set","start_ms":0,"ctn_id":6,"fill":"hold","duration_ms":1,"target":{{"object_id":"{shape2}"}}}},"#,
             r#"{{"id":"n7","kind":"effect","element":"animEffect","start_ms":0,"ctn_id":7,"duration_ms":500,"target":{{"object_id":"{shape2}"}}}},"#,
             r#"{{"id":"n8","kind":"par","start_ms":500,"ctn_id":8,"fill":"hold","trigger":{{"relation":"after-previous","delay_ms":500}},"children":["n9"]}},"#,
@@ -143,6 +155,74 @@ fn compile_timeline_emits_exact_ir_json_for_the_real_animated_slide() {
         .compile_timeline(1)
         .expect("slide index 1 is in range and compiles");
     assert_eq!(json, expected);
+}
+
+/// SPEC-08 trigger-table row 7 ("repeat + end conditions |
+/// `{repeat_x1000, end:trigger?}` | `endSync` recorded verbatim (consumer
+/// semantics)", `specs/spec08.tex:114`) end to end: the fixture's slide 1
+/// authors a two-condition `p:endCondLst` on `cTn id="5"` and
+/// `endSync="3"` on `cTn id="2"` (see the fixture manifest's own `notes`
+/// item 4, including why `endSync` is authored in the attribute form
+/// `xenon_anim` actually reads), and both must survive the whole real
+/// pipeline — `.pptx` bytes -> `Engine::open` -> `Engine::compile_timeline`
+/// -> IR JSON — as the named extension fields `end_triggers`/`end_sync`
+/// (Appendix E §3's node object has no end-condition key at all — the
+/// verified schema gap `xenon_core::timeline`'s module doc comment
+/// documents; the emitted names/shapes are that module's disclosed
+/// choice).
+///
+/// The exact-JSON test above already pins these bytes as part of the whole
+/// document; this test restates the end-condition claims narrowly so a
+/// future change that breaks THIS contract fails with a message about end
+/// conditions rather than a 2,000-character full-document diff:
+///
+/// - the `end_triggers` OR-list crosses in full, in document order, with
+///   the same `Trigger -> JSON` mapping start triggers use — including a
+///   RESOLVED click-target ObjectId in end position (`spid="3"` is a real
+///   shape), which is the part a hand-rolled second mapping would most
+///   plausibly break;
+/// - `end_sync` crosses verbatim (`"3"`, a JSON string — never
+///   reinterpreted as a number, never resolved to a node id);
+/// - exactly one node in the whole document carries each key: absence on
+///   the other ten nodes is total key omission (Appendix E's only
+///   absence shape — its node object requires just `id`/`kind` and
+///   defines no null/empty sentinel), not `null` and not `[]`.
+#[test]
+fn compile_timeline_carries_end_conditions_through_the_engine() {
+    let bytes = corpus_bytes("anim-timing.pptx");
+    let mut engine = open_fixture(&bytes);
+    let json = engine
+        .compile_timeline(1)
+        .expect("slide index 1 is in range and compiles");
+
+    let shape3 = ObjectId::derive_shape(ANIMATED_PART, 3).to_hex();
+    assert!(
+        json.contains(&format!(
+            r#""end_triggers":[{{"edge":"on_click","target":{{"object_id":"{shape3}"}}}},{{"relation":"on-begin","from_ctn_id":8}}]"#
+        )),
+        "n5's two-condition p:endCondLst must cross in document order with \
+         the resolved end-position click target: {json}"
+    );
+    assert!(
+        json.contains(r#""end_sync":"3","#),
+        "n2's endSync=\"3\" must cross verbatim as a JSON string: {json}"
+    );
+
+    // Absence really is key omission, document-wide: the fixture authors
+    // end conditions on exactly one node each, so exactly one occurrence
+    // of each key may exist -- an emitter that started printing
+    // `"end_triggers":[]` or `"end_sync":null` for the other ten nodes
+    // fails here by count.
+    assert_eq!(
+        json.matches(r#""end_triggers":"#).count(),
+        1,
+        "exactly one node (n5) authors an endCondLst: {json}"
+    );
+    assert_eq!(
+        json.matches(r#""end_sync":"#).count(),
+        1,
+        "exactly one node (n2) authors endSync: {json}"
+    );
 }
 
 /// AC-REQ-9/AC-REQ-10 through the real `Engine::compile_timeline` entry

@@ -65,7 +65,7 @@
         <p:cTn id="1" dur="indefinite" restart="never" nodeType="tmRoot">
           <p:childTnLst>
             <p:seq concurrent="1" nextAc="seek">
-              <p:cTn id="2" dur="indefinite" nodeType="mainSeq">
+              <p:cTn id="2" dur="indefinite" nodeType="mainSeq" endSync="3">
                 <p:childTnLst>
                   <p:par>
                     <p:cTn id="3" fill="hold">
@@ -84,6 +84,16 @@
                                   <p:stCondLst>
                                     <p:cond delay="0"/>
                                   </p:stCondLst>
+                                  <p:endCondLst>
+                                    <p:cond evt="onClick" delay="0">
+                                      <p:tgtEl>
+                                        <p:spTgt spid="3"/>
+                                      </p:tgtEl>
+                                    </p:cond>
+                                    <p:cond evt="onBegin" delay="0">
+                                      <p:tn val="8"/>
+                                    </p:cond>
+                                  </p:endCondLst>
                                   <p:childTnLst>
                                     <p:set>
                                       <p:cBhvr>

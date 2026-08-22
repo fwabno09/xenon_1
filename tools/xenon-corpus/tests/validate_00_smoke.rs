@@ -41,6 +41,15 @@ fn corpus_root() -> PathBuf {
 /// a set diff when someone adds a bucket. Growing the corpus is a
 /// deliberate act; so is updating this list.
 const EXPECTED_FIXTURE_IDS: &[&str] = &[
+    // `anim-media` was the one growth this list ever missed: the fixture
+    // and its manifest landed with the media_deps round (`corpus:
+    // anim-media.pptx`, commit a114ac3) without this line, so the
+    // corpus-manifest-check job was red from that commit until the
+    // end-conditions round added it here -- caught precisely because that
+    // later round had to re-run this gate to verify its own anim-timing
+    // manifest edit. The fixture itself was always deliberate; only this
+    // registration was missing.
+    "00_smoke/anim-media",
     "00_smoke/anim-timing",
     "00_smoke/ascii-text",
     "00_smoke/minimal",
