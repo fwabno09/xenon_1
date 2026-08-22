@@ -8,8 +8,36 @@
 //! substitute), Tinos (Times New Roman/Times substitute), Cousine
 //! (Courier New/Courier substitute), and Caladea (Cambria substitute) —
 //! FONT-REQ-1's own named Calibri pair plus three more of the same
-//! Google-commissioned "Croscore" metric-compatible set, each with all
+//! Google-commissioned "Croscore" set, each with all
 //! four of its own static weights (Regular/Bold/Italic/BoldItalic).
+//!
+//! **"Metric-compatible" is true of three of those four, and measured
+//! false of Caladea.** The distinction matters because a metric-
+//! compatible substitution is an *irreducible* rendering floor -- same
+//! advances means same line breaks and same glyph positions, so only the
+//! outlines differ -- while a non-metric one moves text wholesale and is
+//! a vendoring gap, not a floor. Measured advance of the same string at
+//! 48px, real face vs the face substituted for it:
+//!
+//! | authored | substituted | delta | |
+//! |---|---|---|---|
+//! | `Calibri` | Carlito | `+0.00%` | metric |
+//! | `Times New Roman` | Tinos | `+0.00%` | metric |
+//! | `Courier New` | Cousine | `+0.00%` | metric |
+//! | `Cambria` | **Caladea** | **`-3.70%`** | **NOT metric** |
+//! | `Arial` (falls back) | Carlito | `-8.09%` | NOT metric |
+//!
+//! Calibri/Carlito holds at `+0.00%` per *glyph*, not merely on average:
+//! it is exact on the deliberately kern-free extremes `iiii...` and
+//! `MMMM...` alike. Caladea is not -- `0.00%` on `iiii...` but `+10.26%`
+//! on `MMMM...`, landing at `-3.2%..-3.9%` on prose only because the
+//! per-glyph errors partly cancel. Confirmed independently with fontTools
+//! at the glyph level: `M` `+8.90%`, `e` `-9.59%`, `o` `-9.56%`,
+//! `i` `-0.30%`.
+//!
+//! So **a Cambria deck's residual error is not an architectural floor**
+//! and should not be written off as one; it is the same class as Arial's,
+//! differing only in size.
 //! [`FontFamily`], [`resolve_face`], and [`family_for_typeface`]
 //! (`font-intake-003`) close the *selection* half of the
 //! substitution-table gap this module doc comment has always named:
