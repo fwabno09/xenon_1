@@ -4,6 +4,64 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-fifty-third run** (branch `fleet/group1`): corpus-wide
+  re-rank over all **262 ground-truth fixtures**, and the conclusion is
+  that **this group's lane is essentially exhausted at the top of the
+  corpus**. No code changed.
+
+  **Baseline worth stating**: 262/262 rendered with **zero** failures —
+  nothing in the ground-truth corpus crashes, hangs or times out.
+
+  **Name-based exclusion is not good enough, and that is the method
+  finding.** The first pick from a name-filtered shortlist was
+  `poi_bug54570` (73.81). It is a **chart** — a PivotChart whose ground
+  truth is a full bar chart with axes and legend — and its name contains
+  no "chart", so the filter passed it through. Reclassifying the top 30
+  by **content** (inspecting each `.pptx` for `ppt/charts/`,
+  `/diagrams/`, `activeX`, `.wmf`/`.emf`, `<a:tbl>`, `prstTxWarp`,
+  `<p:control>`, `custGeom`) inverted several entries:
+
+  - `lo_sd_table-list` (138) is **SmartArt**, not a table;
+  - `lo_sd_fill-color-list` (99), `lo_sd_tdf125551` (95),
+    `lo_sd_bnc862510_5` (73), `poi_60810` (65),
+    `lo_sd_vertical-bracket-list` (59) are all **SmartArt**;
+  - `poi_bug64693` (258), `poi_bug54570` (74),
+    `lo_oox_graphic-stroke` (62), `poi_alterman_security` (71) are all
+    **WMF/EMF + graphicFrame**.
+
+  **27 of the top 30 carry a named-subsystem content marker.** The three
+  that do not are `lo_sd_layout-clrmap-override` (another session's
+  uncommitted fix), `lo_oox_Scene3d_material_wireframe` (3D by name), and
+  `poi_pptx2svg` (88.55) — which on inspection renders *closely*:
+  geometry, textured background, colours and rich-text formatting all
+  correct, with its residual being **bullet glyphs falling back to tofu**
+  (font-fallback subsystem) and **text wrapping at a different width**
+  (the preset-text-rect ticket from run 151). Both already filed.
+
+  **A measurement caution for whoever uses these numbers.**
+  `poi_bug54570` is reported at `coverage 100.00%`, which is misleading:
+  measured directly, we paint only **43.2%** of its ground-truth ink
+  while painting **~4x too much ink overall** (21.2% of the slide against
+  5.6%). A near-exact `100.00%` coverage is worth distrusting rather than
+  reading as "we paint everything correctly plus extra".
+
+  **Blank-render census**: 13 fixtures render uniform where GT has
+  content. **Ten are already-excluded subsystems** (5 charts, 2 SmartArt,
+  3 ActiveX/control); the other three are `lo_oox_import-mce`,
+  `lo_sd_table-list` (SmartArt) and `poi_missing-blip-fill`. A useful
+  negative result: the blank class is known missing subsystems, not an
+  undiscovered defect.
+
+  **`poi_bug64693` (258, the top actionable score) is a measurement
+  artifact and deliberately not "fixed".** Its canvas is 1281px wide
+  against GT's 1280, so every pixel is shifted. The slide is `12196763`
+  EMU = **1280.500052 px**; RN-INV-2 specifies
+  `px = round_emu(emu, 9525)` (half-away-from-zero), so Xenon rounds up
+  and PowerPoint truncates. **Xenon is spec-correct here and PowerPoint
+  diverges.** Changing it would touch the "one canonical rounding site"
+  iron rule, so it is filed as a spec decision. Exactly 1 of 232
+  size-comparable fixtures hits it.
+
 - **Hundred-fifty-second run** (branch `fleet/group1`):
   `wedgeRoundRectCallout` — both instances on `lo_sd_tdf114848` slide 3.
 
