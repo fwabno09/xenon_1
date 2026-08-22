@@ -53,11 +53,11 @@ use crate::table_style::{read_table_style_list_for_presentation, resolve_cell_fi
 use crate::text::{
     default_line_pitch_emu, resolve_slide_paragraph_aligns_with_chain,
     resolve_slide_paragraph_bullets_with_chain, resolve_slide_paragraph_spacing_with_chain,
-    resolve_slide_run_styles, resolve_slide_text_insets_with_chain,
-    resolve_slide_text_runs_with_chain, shape_line_top_offset_emu, spacing_to_emu,
-    win_ascent_descent_ratios_pct1000, ResolvedParagraphAlign, ResolvedParagraphBullet,
-    ResolvedParagraphSpacing, ResolvedRunStyle, ResolvedTextRun, TextInsets, DEFAULT_INSET_L_EMU,
-    DEFAULT_SZ_CENTIPT,
+    resolve_slide_run_styles, resolve_slide_run_styles_with_chain,
+    resolve_slide_text_insets_with_chain, resolve_slide_text_runs_with_chain,
+    shape_line_top_offset_emu, spacing_to_emu, win_ascent_descent_ratios_pct1000,
+    ResolvedParagraphAlign, ResolvedParagraphBullet, ResolvedParagraphSpacing, ResolvedRunStyle,
+    ResolvedTextRun, TextInsets, DEFAULT_INSET_L_EMU, DEFAULT_SZ_CENTIPT,
 };
 use crate::theme::{
     read_clr_map, read_color_scheme, read_font_scheme, resolve_slide_background,
@@ -1109,7 +1109,18 @@ pub fn resolve_slide_scene_with_theme(
     // (both slots `None`), which reproduces the pre-theme-awareness
     // Carlito fallback exactly, same best-effort posture as `scheme`.
     let font_scheme = theme_raw.map(read_font_scheme).unwrap_or_default();
-    let mut run_styles = resolve_slide_run_styles(&lifted.tree, &font_scheme);
+    // Same four chain roots `text_runs` above already walks -- bold must
+    // not resolve on a shallower chain than the `@cap`/`sz` authored
+    // beside it on the very same `a:defRPr` (`poi_60810.pptx` slide1's
+    // title authors `b="1" cap="all"` together).
+    let mut run_styles = resolve_slide_run_styles_with_chain(
+        &lifted.tree,
+        layout_tree.as_ref(),
+        master_tree.as_ref(),
+        master_raw,
+        presentation_raw,
+        &font_scheme,
+    );
     // `master_raw` doubles as the master `p:txStyles` alignment/bullet
     // chain's own source too (the same reuse `text_runs` above already
     // documents for the sibling size tier), and `layout_tree`/

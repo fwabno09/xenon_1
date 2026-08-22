@@ -518,28 +518,136 @@ pub fn resolve_slide_run_styles(
     tree: &ShapeTree,
     font_scheme: &FontScheme,
 ) -> Vec<ResolvedRunStyle> {
+    resolve_slide_run_styles_with_chain(tree, None, None, None, None, font_scheme)
+}
+
+/// [`resolve_slide_run_styles`], but with the **placeholder/layout/master
+/// inheritance chain** available, so a run that authors no `a:rPr@b` of
+/// its own can still resolve bold from an `a:defRPr` further up — the
+/// same five-tier ladder [`resolve_slide_text_runs_with_chain`] already
+/// walks for `sz`/`@cap`.
+///
+/// **The gap this closes, by the numbers.** Across the 285-deck
+/// `Test_Examples` corpus, `b="…"` occurs 11,490 times — but 2,354 of
+/// those are not bold at all (`a:rect`/`a:fillToRect`/`a:srcRect`/
+/// `a:tileRect`/`a:fillRect`'s **bottom** coordinate, and `a:scrgbClr`'s
+/// **blue** channel), which is why this count is stated per enclosing
+/// element rather than as a raw match. Of the 9,136 that really are run
+/// properties, 3,705 sit on a slide's own `a:rPr` (already reachable),
+/// while **3,514 sit on an `a:defRPr` in a slideLayout, slideMaster or
+/// theme** — roughly half of all real bold authoring, previously
+/// unreachable.
+///
+/// Unlike `@cap`, this **can change line breaking**: bold selects a
+/// different physical face (`crate::fonts`' (family, bold, italic) 2x2),
+/// and `crate::render`'s own `measure_substring_emu`/`reshape_glyphs`
+/// shape against that face, so a run turning bold measures wider and can
+/// rewrap. That is why the change was predicted per fixture before being
+/// measured.
+#[must_use]
+pub fn resolve_slide_run_styles_with_chain(
+    tree: &ShapeTree,
+    layout_tree: Option<&ShapeTree>,
+    master_shape_tree: Option<&ShapeTree>,
+    master_tree: Option<&RawTree>,
+    presentation_tree: Option<&RawTree>,
+    font_scheme: &FontScheme,
+) -> Vec<ResolvedRunStyle> {
+    let chain = RunStyleChain {
+        layout_tree,
+        master_shape_tree,
+        master_tree,
+        presentation_tree,
+    };
     let mut out = Vec::new();
-    collect_run_styles(&tree.shapes, font_scheme, &mut out);
+    collect_run_styles(&tree.shapes, font_scheme, &chain, &mut out);
     out
+}
+
+/// The four chain roots [`resolve_slide_run_styles_with_chain`] threads
+/// down to each shape, bundled so the recursion keeps a small arity (the
+/// same shape `resolve_slide_text_runs_inner`'s own parameter list would
+/// take if it were introduced today).
+#[derive(Clone, Copy, Default)]
+struct RunStyleChain<'a> {
+    layout_tree: Option<&'a ShapeTree>,
+    master_shape_tree: Option<&'a ShapeTree>,
+    master_tree: Option<&'a RawTree>,
+    presentation_tree: Option<&'a RawTree>,
 }
 
 fn collect_run_styles(
     nodes: &[ShapeNode],
     font_scheme: &FontScheme,
+    chain: &RunStyleChain<'_>,
     out: &mut Vec<ResolvedRunStyle>,
 ) {
     for node in nodes {
         match node {
             ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
-                out.extend(resolve_shape_run_styles(s, font_scheme));
+                out.extend(resolve_shape_run_styles(s, font_scheme, chain));
             }
-            ShapeNode::Group(g) => collect_run_styles(&g.children, font_scheme, out),
+            ShapeNode::Group(g) => collect_run_styles(&g.children, font_scheme, chain, out),
             ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
         }
     }
 }
 
-fn resolve_shape_run_styles(shape: &Shape, font_scheme: &FontScheme) -> Vec<ResolvedRunStyle> {
+/// This paragraph's own placeholder-chain `@b` tier — the three tiers
+/// below `a:pPr/a:defRPr`, in closest-wins order, mirroring
+/// `placeholder_caps`'s ladder exactly so bold and caps (authored on the
+/// same `a:defRPr` in the real fixtures) can never resolve on different
+/// chains.
+fn placeholder_chain_bold(shape: &Shape, level: u8, chain: &RunStyleChain<'_>) -> Option<bool> {
+    let from_attr = |s: String| match s.as_str() {
+        "1" | "true" => Some(true),
+        "0" | "false" => Some(false),
+        _ => None,
+    };
+    shape
+        .ph
+        .as_ref()
+        .and_then(|ph| {
+            xenon_layout::placeholder::resolve_placeholder_property(
+                ph,
+                chain.layout_tree,
+                chain.master_shape_tree,
+                |candidate| {
+                    from_attr(lst_style_lvl_def_rpr_attr(
+                        &candidate.body.as_ref()?.unknown,
+                        level,
+                        "b",
+                    )?)
+                },
+            )
+            .map(|(bold, _level)| bold)
+        })
+        .or_else(|| {
+            shape
+                .ph
+                .as_ref()
+                .zip(chain.master_tree)
+                .and_then(|(ph, mt)| {
+                    from_attr(master_tx_style_def_rpr_attr(
+                        mt,
+                        ph.ph_type.as_deref(),
+                        level,
+                        b"b",
+                    )?)
+                })
+        })
+        .or_else(|| {
+            chain
+                .presentation_tree
+                .and_then(|pt| from_attr(default_text_style_def_rpr_attr(pt, level, b"b")?))
+        })
+}
+
+fn resolve_shape_run_styles(
+    shape: &Shape,
+    font_scheme: &FontScheme,
+    chain: &RunStyleChain<'_>,
+) -> Vec<ResolvedRunStyle> {
     let Some(body) = shape.body.as_ref() else {
         return Vec::new();
     };
@@ -564,6 +672,8 @@ fn resolve_shape_run_styles(shape: &Shape, font_scheme: &FontScheme) -> Vec<Reso
             let Ok(paragraph_index) = u32::try_from(pi) else {
                 return Vec::new();
             };
+            let level = para.props.as_ref().and_then(|p| p.level).unwrap_or(0);
+            let placeholder_bold = placeholder_chain_bold(shape, level, chain);
             para.runs
                 .iter()
                 .enumerate()
@@ -578,11 +688,19 @@ fn resolve_shape_run_styles(shape: &Shape, font_scheme: &FontScheme) -> Vec<Reso
                     // fixture (`poi_bug65228.pptx` slide1, whose two runs
                     // carry `a:rPr` with only `lang`+`sz` while their
                     // paragraphs author `<a:defRPr b="1">`).
+                    // Tier 3+: the placeholder/layout/master chain, below
+                    // the run's own `a:rPr@b` and its paragraph's
+                    // `a:defRPr@b` -- see [`placeholder_chain_bold`] for
+                    // the corpus numbers behind adding it. Computed per
+                    // PARAGRAPH (`a:pPr@lvl` can differ paragraph to
+                    // paragraph within one shape), same as every other
+                    // chain-resolved property here.
                     let bold = run
                         .r_pr
                         .as_ref()
                         .and_then(|p| p.bold)
                         .or_else(|| para_def_rpr_bool(para, "b"))
+                        .or(placeholder_bold)
                         .unwrap_or(false);
                     let italic = run
                         .r_pr
@@ -4026,6 +4144,161 @@ mod tests {
             unknown: UnknownBag::default(),
             at: at(),
         }
+    }
+
+    /// `b="1"` on the LAYOUT placeholder's own `a:lstStyle/a:lvl1pPr/
+    /// a:defRPr` reaches a slide run that authors no `@b` -- the tier
+    /// holding 3,514 of the corpus's 9,136 real bold authorings, and the
+    /// one `Test_Examples/pptx/poi_60810.pptx` slide1's title needs.
+    ///
+    /// The layout deliberately authors `b="1"` while the master
+    /// `p:txStyles` answers `b="0"`, so this pins that the CLOSER tier
+    /// wins rather than merely that some tier resolves — without the
+    /// disagreement the test would pass on either ordering.
+    #[test]
+    fn bold_on_the_layout_placeholders_lst_style_beats_the_masters_tx_styles() {
+        let layout_xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle><a:lvl1pPr><a:defRPr sz="2400" b="1"/></a:lvl1pPr></a:lstStyle><a:p><a:r><a:t>Master title</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sldLayout>"#;
+        let master_xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld><p:txStyles><p:titleStyle><a:lvl1pPr><a:defRPr sz="4400" b="0"/></a:lvl1pPr></p:titleStyle></p:txStyles></p:sldMaster>"#;
+        let slide_xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>Today's session</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+        let limits = xenon_xml::guard::XmlLimits::default();
+        let layout_raw = RawTree::parse(layout_xml, &limits).expect("layout parses");
+        let master_raw = RawTree::parse(master_xml, &limits).expect("master parses");
+        let slide_raw = RawTree::parse(slide_xml, &limits).expect("slide parses");
+        let mut diags = Vec::new();
+        let layout_tree = xenon_model::lift::lift_part(
+            &layout_raw,
+            "ppt/slideLayouts/slideLayout1.xml",
+            &mut diags,
+        )
+        .expect("lifts")
+        .expect("shape-bearing")
+        .tree;
+        let tree = xenon_model::lift::lift_part(&slide_raw, "ppt/slides/slide1.xml", &mut diags)
+            .expect("lifts")
+            .expect("shape-bearing")
+            .tree;
+        let scheme = FontScheme::default();
+
+        // Without the chain (the pre-change entry point) the run is not
+        // bold -- this is the behaviour being fixed, asserted so the test
+        // proves a CHANGE rather than restating the new code.
+        let before = resolve_slide_run_styles(&tree, &scheme);
+        assert_eq!(before.len(), 1, "one run: {before:?}");
+        assert!(
+            !before[0].bold,
+            "baseline: with no chain supplied the run cannot resolve bold"
+        );
+
+        let after = resolve_slide_run_styles_with_chain(
+            &tree,
+            Some(&layout_tree),
+            None,
+            Some(&master_raw),
+            None,
+            &scheme,
+        );
+        assert_eq!(after.len(), 1, "one run: {after:?}");
+        assert!(
+            after[0].bold,
+            "b=\"1\" on the layout title placeholder's own a:lstStyle/\
+             a:lvl1pPr/a:defRPr must reach a slide run that authors no \
+             @b, and must beat the master p:txStyles' own b=\"0\": \
+             {after:?}"
+        );
+    }
+
+    /// The master `p:txStyles` tier still applies when the layout says
+    /// nothing about `@b` -- the tier `poi_au.asn.aes...Maloney.pptx`
+    /// slide1's `ctrTitle` needs. Guards against a walk that stops at the
+    /// layout instead of falling through it.
+    #[test]
+    fn bold_falls_through_a_silent_layout_to_the_masters_tx_styles() {
+        let layout_xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle><a:lvl1pPr><a:defRPr sz="2400"/></a:lvl1pPr></a:lstStyle><a:p><a:r><a:t>Master title</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sldLayout>"#;
+        let master_xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld><p:txStyles><p:titleStyle><a:lvl1pPr><a:defRPr sz="4400" b="1"/></a:lvl1pPr></p:titleStyle></p:txStyles></p:sldMaster>"#;
+        let slide_xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US"/><a:t>Chained</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+        let limits = xenon_xml::guard::XmlLimits::default();
+        let layout_raw = RawTree::parse(layout_xml, &limits).expect("layout parses");
+        let master_raw = RawTree::parse(master_xml, &limits).expect("master parses");
+        let slide_raw = RawTree::parse(slide_xml, &limits).expect("slide parses");
+        let mut diags = Vec::new();
+        let layout_tree = xenon_model::lift::lift_part(
+            &layout_raw,
+            "ppt/slideLayouts/slideLayout1.xml",
+            &mut diags,
+        )
+        .expect("lifts")
+        .expect("shape-bearing")
+        .tree;
+        let tree = xenon_model::lift::lift_part(&slide_raw, "ppt/slides/slide1.xml", &mut diags)
+            .expect("lifts")
+            .expect("shape-bearing")
+            .tree;
+        let styles = resolve_slide_run_styles_with_chain(
+            &tree,
+            Some(&layout_tree),
+            None,
+            Some(&master_raw),
+            None,
+            &FontScheme::default(),
+        );
+        assert_eq!(styles.len(), 1, "one run: {styles:?}");
+        assert!(
+            styles[0].bold,
+            "a layout whose a:defRPr carries no @b must not stop the \
+             walk -- the master p:txStyles' own b=\"1\" still applies: \
+             {styles:?}"
+        );
+    }
+
+    /// A run's own `b="0"` beats an inherited `b="1"`: closest tier wins,
+    /// and an explicit opt-out must not be overridden by the layout.
+    #[test]
+    fn an_explicit_b_zero_on_the_run_beats_an_inherited_bold() {
+        let layout_xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle><a:lvl1pPr><a:defRPr b="1"/></a:lvl1pPr></a:lstStyle><a:p><a:r><a:t>t</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sldLayout>"#;
+        let slide_xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US" b="0"/><a:t>plain</a:t></a:r><a:r><a:rPr lang="en-US"/><a:t>inherits</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+        let limits = xenon_xml::guard::XmlLimits::default();
+        let layout_raw = RawTree::parse(layout_xml, &limits).expect("layout parses");
+        let slide_raw = RawTree::parse(slide_xml, &limits).expect("slide parses");
+        let mut diags = Vec::new();
+        let layout_tree = xenon_model::lift::lift_part(
+            &layout_raw,
+            "ppt/slideLayouts/slideLayout1.xml",
+            &mut diags,
+        )
+        .expect("lifts")
+        .expect("shape-bearing")
+        .tree;
+        let tree = xenon_model::lift::lift_part(&slide_raw, "ppt/slides/slide1.xml", &mut diags)
+            .expect("lifts")
+            .expect("shape-bearing")
+            .tree;
+        let styles = resolve_slide_run_styles_with_chain(
+            &tree,
+            Some(&layout_tree),
+            None,
+            None,
+            None,
+            &FontScheme::default(),
+        );
+        assert_eq!(styles.len(), 2, "two runs: {styles:?}");
+        assert!(
+            !styles[0].bold,
+            "the run's own b=\"0\" must beat the layout's b=\"1\": {styles:?}"
+        );
+        assert!(
+            styles[1].bold,
+            "its sibling, authoring no @b, must still inherit bold -- \
+             otherwise the first assertion would pass merely because the \
+             chain is not wired up: {styles:?}"
+        );
     }
 
     fn r_pr_with_caps(caps: Option<CapsKind>) -> RunProps {

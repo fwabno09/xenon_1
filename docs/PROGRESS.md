@@ -4,6 +4,79 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-fifty-third run** (branch `fleet/group3`): **`a:rPr@b` now
+  resolves through the placeholder/layout/master chain**, closing the
+  half of real bold authoring this engine could not reach.
+
+  **The census caught a 26% miscount before it became a claim.** A raw
+  `b="..."` grep over the corpus returns 11,490 hits -- but **2,354 of
+  those are not bold at all**: the `b` (*bottom*) coordinate on
+  `a:rect`/`a:fillToRect`/`a:srcRect`/`a:tileRect`/`a:fillRect`, and the
+  `b` (*blue*) channel on `a:scrgbClr`. Classifying every raw hit by its
+  enclosing element makes the split total: **9,136 run-properties +
+  2,354 other = 11,490**. Of the 9,136 real ones, 3,705 sit on a slide's
+  own `a:rPr` (already reachable) while **3,514 sit on an `a:defRPr` in
+  a slideLayout (3,049), slideMaster (355) or theme (110)** -- roughly
+  half of all bold authoring, previously unreachable. (This is the same
+  trap the `cap` census hit, where `cap` is shared with `a:ln@cap`.)
+
+  **Predicted before measuring, and the prediction was exact.** Unlike
+  `@cap`, bold *can* rewrap: it selects a different physical face
+  (`crate::fonts`' (family, bold, italic) 2x2) and `crate::render`'s own
+  `measure_substring_emu`/`reshape_glyphs` shape against that face, so a
+  run turning bold measures wider. So the affected fixtures were
+  predicted first, by reimplementing the whole ladder independently in
+  Python (`scratchpad/g3/predict_bold.py`) rather than by reasoning from
+  the Rust: **3 of 95 group-3 decks** -- `poi_60810` (title, layout
+  tier), `poi_WithMaster` (subTitle, layout tier),
+  `poi_au.asn.aes...Maloney` (ctrTitle, master `p:txStyles` tier).
+  Re-rendering produced **exactly those 3 of 82, no misses and no
+  surprises**, so the independent ladder and the implementation agree
+  across every fixture.
+
+  **Rewrap actually observed: none.** Ink-band counts are identical
+  before and after on all three (10/10, 3/3, 2/2 line bands) -- every
+  affected run is a short title or subtitle that fits its line at either
+  weight. The mechanism is real and was checked rather than assumed; it
+  simply did not fire here.
+
+  **The `poi_60810` title now lands exactly.** The Hundred-fifty-second
+  run predicted that the 7px still missing after `cap="all"` (223px
+  against PowerPoint's 230px) was precisely the `b="1"` authored on the
+  very same `a:defRPr`. With bold resolving, that title's right edge is
+  **293px against PowerPoint's 293px** -- exact -- and its ink is 2,166
+  against 2,122. That is the earlier attribution confirmed, not
+  re-argued.
+
+  Implementation: `resolve_slide_run_styles` had **no chain access at
+  all** (unlike `cap`, which reused an already-chain-aware resolver), so
+  this adds `resolve_slide_run_styles_with_chain` alongside it, threading
+  the four chain roots through a small `RunStyleChain` struct;
+  `resolve_slide_run_styles` is now a thin all-`None` wrapper, so every
+  existing caller and test keeps its exact behaviour. The per-paragraph
+  tier is `placeholder_chain_bold`, deliberately walking the identical
+  ladder as `placeholder_lst_style_caps` -- bold and caps are authored on
+  the *same* `a:defRPr` in the real fixtures and must never resolve on
+  different chains. It reuses the `*_def_rpr_attr` readers added last
+  run, which is what made this tractable.
+
+  Scope: **bold only**. `@i` sits on the same `a:defRPr` and has the same
+  shape of gap, but it is a separate property with its own blast radius
+  and gets its own census rather than riding along as "nearly free".
+
+  Group: 3 of 82 renders changed, all improving -- `poi_60810` 40.91 ->
+  **37.91**, `poi_WithMaster` 8.39 -> **5.66**; the third
+  (`poi_au.asn.aes...Maloney`) has no PowerPoint export, so it is
+  reported as changed-but-unmeasured rather than assumed good. 79
+  byte-identical.
+
+  `cargo test -p xenon-core --lib`: **819 passed, 0 failed** (816 + 3).
+  `render_e2e`: 88 passed / 4 failed, the same pre-existing four.
+
+  **Next**: `@i` on the same chain, with its own census; and the
+  `poi_pptx2svg` ~2% cumulative-advance residual still stands open and
+  well-posed.
+
 - **Hundred-fifty-second run** (branch `fleet/group3`): **`cap="all"`
   (ECMA-376 §21.1.2.3.13) is implemented**, resolving through the full
   run-property chain rather than off the run alone, and applied to ONE
