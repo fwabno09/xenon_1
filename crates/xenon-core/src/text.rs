@@ -593,12 +593,40 @@ fn collect_run_styles(
     }
 }
 
-/// This paragraph's own placeholder-chain `@b` tier — the three tiers
-/// below `a:pPr/a:defRPr`, in closest-wins order, mirroring
-/// `placeholder_caps`'s ladder exactly so bold and caps (authored on the
-/// same `a:defRPr` in the real fixtures) can never resolve on different
-/// chains.
-fn placeholder_chain_bold(shape: &Shape, level: u8, chain: &RunStyleChain<'_>) -> Option<bool> {
+/// One paragraph's own placeholder-chain tier for a **boolean** run
+/// property (`@b`/`@i`) — the tiers below `a:pPr/a:defRPr`, in
+/// closest-wins order, mirroring `placeholder_lst_style_caps`'s ladder so
+/// bold, italic and caps (routinely authored on the *same* `a:defRPr` in
+/// real fixtures) can never resolve on different chains.
+///
+/// **`p:defaultTextStyle` is deliberately gated to NON-placeholder
+/// shapes here**, unlike its size sibling. Real fixture, checked against
+/// the PowerPoint export before this tier was wired:
+/// `Test_Examples/pptx/poi_alterman_security.pptx` slide1's `ctrTitle`
+/// authors `sz="4000" b="1"` with **no** `@i`, its slideLayout1
+/// `ctrTitle` entry is an empty `<a:defRPr/>`, its master `p:titleStyle`
+/// says nothing about `@i` — and the presentation's own
+/// `p:defaultTextStyle/a:lvl1pPr/a:defRPr` authors `i="1"`. An ungated
+/// walk therefore resolves italic, but the real export renders that
+/// title **upright**: `p:defaultTextStyle` supplies defaults for text
+/// that does not inherit from a placeholder chain, and a placeholder's
+/// chain terminates at its master. Without this gate the change would
+/// have italicised a title PowerPoint draws upright — caught by
+/// predicting the affected fixtures before measuring.
+///
+/// The sibling [`default_text_style_sz_centipt`] tier is currently NOT
+/// gated this way, and its own doc comment records that the fixture
+/// motivating it authored identical sizes at both tiers and so could not
+/// distinguish them. This fixture is evidence that the ungated posture
+/// may be wrong for size too — deliberately left alone rather than
+/// changed as a side effect of an italic ticket, since it needs its own
+/// measurement on a deck whose two sizes actually differ.
+fn placeholder_chain_bool(
+    shape: &Shape,
+    level: u8,
+    chain: &RunStyleChain<'_>,
+    attr: &str,
+) -> Option<bool> {
     let from_attr = |s: String| match s.as_str() {
         "1" | "true" => Some(true),
         "0" | "false" => Some(false),
@@ -616,11 +644,11 @@ fn placeholder_chain_bold(shape: &Shape, level: u8, chain: &RunStyleChain<'_>) -
                     from_attr(lst_style_lvl_def_rpr_attr(
                         &candidate.body.as_ref()?.unknown,
                         level,
-                        "b",
+                        attr,
                     )?)
                 },
             )
-            .map(|(bold, _level)| bold)
+            .map(|(value, _level)| value)
         })
         .or_else(|| {
             shape
@@ -632,14 +660,19 @@ fn placeholder_chain_bold(shape: &Shape, level: u8, chain: &RunStyleChain<'_>) -
                         mt,
                         ph.ph_type.as_deref(),
                         level,
-                        b"b",
+                        attr.as_bytes(),
                     )?)
                 })
         })
         .or_else(|| {
-            chain
-                .presentation_tree
-                .and_then(|pt| from_attr(default_text_style_def_rpr_attr(pt, level, b"b")?))
+            // Gated: a placeholder's chain terminates at its master (see
+            // this function's own doc comment for the fixture).
+            if shape.ph.is_some() {
+                return None;
+            }
+            chain.presentation_tree.and_then(|pt| {
+                from_attr(default_text_style_def_rpr_attr(pt, level, attr.as_bytes())?)
+            })
         })
 }
 
@@ -673,7 +706,8 @@ fn resolve_shape_run_styles(
                 return Vec::new();
             };
             let level = para.props.as_ref().and_then(|p| p.level).unwrap_or(0);
-            let placeholder_bold = placeholder_chain_bold(shape, level, chain);
+            let placeholder_bold = placeholder_chain_bool(shape, level, chain, "b");
+            let placeholder_italic = placeholder_chain_bool(shape, level, chain, "i");
             para.runs
                 .iter()
                 .enumerate()
@@ -702,11 +736,15 @@ fn resolve_shape_run_styles(
                         .or_else(|| para_def_rpr_bool(para, "b"))
                         .or(placeholder_bold)
                         .unwrap_or(false);
+                    // Same ladder as `bold` just above -- `@i` is
+                    // routinely authored on the very same `a:defRPr`, so
+                    // the two must not resolve on different chains.
                     let italic = run
                         .r_pr
                         .as_ref()
                         .and_then(|p| p.italic)
                         .or_else(|| para_def_rpr_bool(para, "i"))
+                        .or(placeholder_italic)
                         .unwrap_or(false);
                     let underline = run
                         .r_pr
@@ -4253,6 +4291,111 @@ mod tests {
             "a layout whose a:defRPr carries no @b must not stop the \
              walk -- the master p:txStyles' own b=\"1\" still applies: \
              {styles:?}"
+        );
+    }
+
+    /// `@i` resolves on the same chain as `@b` — `i="1"` on the layout
+    /// placeholder's own `a:lstStyle` reaches a slide run authoring no
+    /// `@i`. The layout authors ONLY `@i` (no `@b`) and the run stays
+    /// non-bold, so this cannot pass by italic accidentally reading
+    /// bold's value.
+    #[test]
+    fn italic_on_the_layout_placeholders_lst_style_reaches_a_slide_run() {
+        let layout_xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Subtitle 1"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph type="subTitle" idx="1"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle><a:lvl1pPr><a:defRPr i="1"/></a:lvl1pPr></a:lstStyle><a:p><a:r><a:t>sub</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sldLayout>"#;
+        let slide_xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Subtitle 1"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph type="subTitle" idx="1"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US"/><a:t>First page subtitle</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+        let limits = xenon_xml::guard::XmlLimits::default();
+        let layout_raw = RawTree::parse(layout_xml, &limits).expect("layout parses");
+        let slide_raw = RawTree::parse(slide_xml, &limits).expect("slide parses");
+        let mut diags = Vec::new();
+        let layout_tree = xenon_model::lift::lift_part(
+            &layout_raw,
+            "ppt/slideLayouts/slideLayout1.xml",
+            &mut diags,
+        )
+        .expect("lifts")
+        .expect("shape-bearing")
+        .tree;
+        let tree = xenon_model::lift::lift_part(&slide_raw, "ppt/slides/slide1.xml", &mut diags)
+            .expect("lifts")
+            .expect("shape-bearing")
+            .tree;
+        let styles = resolve_slide_run_styles_with_chain(
+            &tree,
+            Some(&layout_tree),
+            None,
+            None,
+            None,
+            &FontScheme::default(),
+        );
+        assert_eq!(styles.len(), 1, "one run: {styles:?}");
+        assert!(
+            styles[0].italic,
+            "i=\"1\" on the layout subTitle placeholder's own a:lstStyle \
+             must reach a slide run authoring no @i: {styles:?}"
+        );
+        assert!(
+            !styles[0].bold,
+            "the layout authors only @i -- italic must not be reading \
+             bold's slot: {styles:?}"
+        );
+    }
+
+    /// **`p:defaultTextStyle` must NOT reach a placeholder shape.**
+    ///
+    /// Minimal reproduction of `Test_Examples/pptx/
+    /// poi_alterman_security.pptx` slide1: a `ctrTitle` authoring
+    /// `b="1"` but no `@i`, a layout entry that is an empty
+    /// `<a:defRPr/>`, a master `p:titleStyle` silent on `@i`, and a
+    /// presentation `p:defaultTextStyle` authoring `i="1"`. The real
+    /// PowerPoint export renders that title **upright**, so the walk must
+    /// stop at the master for a placeholder. An ungated walk resolves
+    /// italic and would paint a slanted title.
+    ///
+    /// The non-placeholder half of the same assertion is checked too, so
+    /// this pins the GATE specifically rather than "defaultTextStyle is
+    /// never read" — a change that dropped the tier entirely would still
+    /// pass the first assertion but fail the second.
+    #[test]
+    fn default_text_style_reaches_a_plain_shape_but_never_a_placeholder() {
+        let master_xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld><p:txStyles><p:titleStyle><a:lvl1pPr><a:defRPr sz="4400"/></a:lvl1pPr></p:titleStyle></p:txStyles></p:sldMaster>"#;
+        let pres_xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:defaultTextStyle><a:lvl1pPr><a:defRPr i="1" kern="1200"/></a:lvl1pPr></p:defaultTextStyle></p:presentation>"#;
+        // Two shapes: a ctrTitle PLACEHOLDER and a plain text box.
+        let slide_xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph type="ctrTitle"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US" sz="4000" b="1"/><a:t>Government-University</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="TextBox 2"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US"/><a:t>plain box</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+        let limits = xenon_xml::guard::XmlLimits::default();
+        let master_raw = RawTree::parse(master_xml, &limits).expect("master parses");
+        let pres_raw = RawTree::parse(pres_xml, &limits).expect("presentation parses");
+        let slide_raw = RawTree::parse(slide_xml, &limits).expect("slide parses");
+        let mut diags = Vec::new();
+        let tree = xenon_model::lift::lift_part(&slide_raw, "ppt/slides/slide1.xml", &mut diags)
+            .expect("lifts")
+            .expect("shape-bearing")
+            .tree;
+        let styles = resolve_slide_run_styles_with_chain(
+            &tree,
+            None,
+            None,
+            Some(&master_raw),
+            Some(&pres_raw),
+            &FontScheme::default(),
+        );
+        assert_eq!(styles.len(), 2, "two runs: {styles:?}");
+        assert!(
+            !styles[0].italic,
+            "p:defaultTextStyle's i=\"1\" must NOT reach a ctrTitle \
+             PLACEHOLDER -- the real poi_alterman_security export renders \
+             that title upright: {styles:?}"
+        );
+        assert!(
+            styles[1].italic,
+            "the same p:defaultTextStyle MUST still reach a plain \
+             non-placeholder text box -- otherwise the gate has become \
+             'never read defaultTextStyle', which is a different and \
+             also-wrong rule: {styles:?}"
         );
     }
 

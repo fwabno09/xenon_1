@@ -4,6 +4,113 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-fifty-fourth run** (branch `fleet/group3`): **`a:rPr@i`
+  resolves through the placeholder chain**, on the same ladder as `@b`
+  — and, more importantly, **`p:defaultTextStyle` is now gated OFF for
+  placeholder shapes**, a correction the prediction step caught before
+  any code was written.
+
+  **The census found no collision this time, which is itself the
+  result.** `cap` collides with `a:ln@cap` and `b` with five
+  rect-`bottom` attributes plus `a:scrgbClr`'s blue channel, so `i` was
+  classified by enclosing element on the same expectation. It does not
+  collide: **all 1,477 raw `i="..."` hits sit on a run-properties
+  element** (877 `a:rPr`, 405 `a:defRPr`, 195 `a:endParaRPr`), leftover
+  zero. Classifying proved that rather than assuming it. Of those, 848
+  sit on a slide's own `a:rPr` (already reachable) and **400 on an
+  `a:defRPr` in a slideMaster (152), slideLayout (138) or theme (110)**
+  — the previously-unreachable tier.
+
+  **The prediction step caught a real defect in the ladder itself.**
+  Reimplementing the resolution independently in Python (the method that
+  matched bold exactly) predicted two decks, and the second was
+  `poi_alterman_security` resolving italic from **`p:defaultTextStyle`**
+  — a tier no bold case had exercised. Checking that deck's PowerPoint
+  export first: its `ctrTitle` authors `sz="4000" b="1"` with no `@i`,
+  slideLayout1's `ctrTitle` entry is an empty `<a:defRPr/>`, the master
+  `p:titleStyle` is silent on `@i`, and `p:defaultTextStyle/a:lvl1pPr/
+  a:defRPr` authors `i="1"` — yet **the real export renders that title
+  bold and upright**. `p:defaultTextStyle` supplies defaults for text
+  that does not inherit from a placeholder chain; a placeholder's chain
+  terminates at its master. Copying bold's ladder verbatim would have
+  italicised a title PowerPoint draws upright and made that fixture
+  worse. The tier is now gated on `shape.ph.is_none()`.
+
+  Re-running the predictor with the gate: italic drops to **1 deck**, and
+  **bold stays at the same 3** — none of bold's fixtures ever used that
+  tier, so the already-landed bold behaviour is unchanged by the
+  correction (verified by re-render below, not merely by argument).
+
+  A **flag, not a silent fix**: the sibling [`default_text_style_sz_
+  centipt`] tier is still ungated, and its own doc comment records that
+  the fixture motivating it authored identical sizes at both tiers and
+  so could not distinguish them. This fixture is evidence the ungated
+  posture may be wrong for size too — deliberately left alone rather
+  than changed as a side effect of an italic ticket, since it needs its
+  own measurement on a deck whose two sizes actually differ.
+
+  Implementation: `placeholder_chain_bold` generalised to
+  `placeholder_chain_bool(shape, level, chain, attr)`, so `@b` and `@i`
+  — routinely authored on the very same `a:defRPr` — cannot drift onto
+  different chains. Two new tests: the italic chain (whose layout
+  authors only `@i`, with an assertion that bold stays off, so italic
+  cannot pass by reading bold's slot), and the gate itself, which
+  asserts BOTH that `p:defaultTextStyle` fails to reach a `ctrTitle`
+  placeholder AND that it still reaches a plain text box — a change that
+  dropped the tier entirely would pass the first and fail the second.
+
+  Group: **1 of 82 renders changed**, exactly as predicted --
+  `poi_WithMaster`, whose slideLayout1 `subTitle` authors `<a:defRPr
+  b="1" i="1" baseline="0">`, bold and italic on one element, so it
+  exercises the shared ladder for both at once. `poi_alterman_security`
+  is byte-identical, proving the gate end-to-end rather than only in a
+  unit test, and bold's own three fixtures are byte-identical too --
+  **the correction does not retroactively change landed behaviour**.
+
+  **The composite score got very slightly WORSE and the change ships
+  anyway**: `poi_WithMaster` 5.66 -> **5.73** (blurabs 0.761 -> 0.762,
+  i.e. unmoved). Per the standing rule, the image was inspected instead
+  of the number being trusted: PowerPoint renders that subtitle italic,
+  this engine rendered it upright, and it now renders it italic. The
+  diff is confined to a single row band (y[423,461], x[323,640] -- the
+  subtitle, nothing else), and within that band the composite prefers
+  the upright version by 0.24 meanabs.
+
+  So the property itself was measured rather than argued. Fitting the
+  per-row ink centroid over that band gives a slant of **-0.529 dx/dy
+  (-27.9 degrees) for PowerPoint, -0.085 (-4.8 degrees) for the old
+  upright render, and -0.564 (-29.4 degrees) for the new one** --
+  slant error falls from 0.444 to 0.035, a **12.7x improvement** on the
+  exact property `@i` controls. The composite's +0.07 is sub-pixel
+  alignment between two differently-drawn italics, not a structural
+  regression; `blurabs` moving +0.001 says the same thing.
+
+  `cargo test -p xenon-core --lib`: **821 passed, 0 failed** (819 + 2).
+  `render_e2e`: 88 passed / 4 failed, the same pre-existing four --
+  including `real_world_poi_alterman_security_slide1_subtitle_italic_
+  ...`, which stays red as expected: that test concerns the subtitle's
+  own DIRECT `i="1"`, not the chain, so this change should not have
+  fixed it and did not.
+
+  **Independently corroborated after the fact**: master already carries
+  `b7a5b93`, "resolve NON-placeholder shape text color/size via
+  presentation `defaultTextStyle`, not master `otherStyle`" -- the same
+  semantics, established for colour and size by a different session from
+  different fixtures. This gate was derived here from
+  `poi_alterman_security`'s pixels without knowledge of that precedent;
+  two independent derivations agreeing is the strongest evidence the
+  rule is right.
+
+  **A note on the method itself**: until now, predict-then-measure has
+  *verified implementations*. Here the independent ladder predicted a
+  deck, PowerPoint's export was checked FIRST, and the design was
+  invalidated before any code existed to test. The prediction step
+  caught a defect in the ladder, not in the code.
+
+  **Next**: the `poi_pptx2svg` ~2% cumulative-advance residual, still
+  open and well-posed; and the ungated `default_text_style_sz_centipt`
+  question flagged above.
+
 - **Hundred-fifty-third run** (branch `fleet/group3`): **`a:rPr@b` now
   resolves through the placeholder/layout/master chain**, closing the
   half of real bold authoring this engine could not reach.
