@@ -4,6 +4,80 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-thirty-seventh run** (branch `fleet/group1`, isolated
+  worktree off master `57a6fb3`): a **measurement-only** fidelity audit
+  of the 95 `Test_Examples/google_slides/*.pptx` fixtures, slide 1,
+  scale 1.0, against real PowerPoint 16.0 COM exports. **No code
+  change** — the audit's finding is that there is no ECMA-376
+  conformance defect left to fix in this fixture set, and inventing one
+  would have been dishonest.
+
+  **All 95 render, zero failures.** (An earlier apparent "hang" on
+  `gslides_094_table_heavy_12sl` was retracted after time-boxed
+  re-measurement: it renders in 7s. The stall was process-spawn latency
+  in a shell loop on this contended Windows sandbox — ~3s per
+  `basename(1)` — not the renderer.)
+
+  **One root cause explains essentially the whole group.** Ranked
+  worst-first by the fleet's composite score, the ordering is a clean
+  function of *how much text slide 1 carries*, nothing else:
+  `r(score, chars-in-<a:t>) = +0.887`, `r(SSIM, chars) = -0.939`
+  (n=59 measured at full res). The four zero-text fixtures
+  (`gslides_0{03,13,23,33}_shape_gallery_*`) score **0.11 / SSIM
+  0.9994 / coverage 99.89%**; 1-40 chars → mean score 5.77; 40-90 →
+  11.15; 90+ → 14.42. Worst overall is
+  `gslides_068_mixed_alignment_17sl` at score 19.96 / SSIM 0.9791 /
+  coverage 63.92% / meanabs 1.497.
+
+  **The cause is the bundled font, and it is by design.** These decks'
+  `theme1.xml` `<a:minorFont><a:latin typeface="Calibri"/>` (major:
+  `Calibri Light`); no `ppt/fonts` embedding, no run-level `a:latin`
+  override. PowerPoint rasterises real Calibri; Xenon substitutes
+  **Carlito** per SPEC-16 FONT-REQ-1 /
+  `docs/decisions/font-intake-001-carlito.md` — Calibri is proprietary
+  and unshippable in an Apache-2.0 engine. Carlito is *metric*-
+  compatible, not *outline*-identical, so layout and line breaking
+  agree while the painted pixels differ slightly. Measured on
+  `gslides_068`: our glyphs carry **6-11% more ink** per line (ratios
+  1.0815 / 1.0646 / 1.1158) and sit within **±1px** vertically, with
+  the sign varying by size (ink centroid vs PowerPoint: +0.65px at
+  18pt, +0.94px at 20pt, **-0.46px** at 22pt) — sub-pixel baseline
+  rounding, not a systematic off-by-one.
+
+  **Not missing content — verified, not assumed.** Every one of the
+  10,111 pixels differing by >20 on `gslides_068` lies inside the three
+  text bands; **0** lie outside them. Blur-tolerant error (σ=3.0, which
+  forgives AA and 1px shifts) is **0.275/255** on the worst fixture and
+  **0.087/255** across all 95 — i.e. no structural, colour, geometry or
+  coverage defect anywhere in the group. Best-rigid-shift analysis
+  confirms sub-pixel displacement rather than absent ink: line 2's
+  coverage rises **62.87% → 90.06%** under a (-1,-1)px shift, line 1
+  **70.04% → 82.27%**. The composite score's own `coverage`/`spurious`
+  terms are therefore misleading here in exactly the way `fidelity.py`'s
+  docstring warns about — thin antialiased text makes ink masks
+  non-overlap under a sub-pixel offset, and `verdict()` duly (and
+  wrongly) prints "much of what we paint isn't in PPT (wrong
+  geometry/placement)".
+
+  **Complex families are already correct**: tables, nested groups with
+  composed child-space transforms, rotated preset geometry, connectors
+  and theme colours were compared side-by-side on
+  `gslides_0{04,05,03,10,09}` and are near-identical (table_heavy sits
+  at SSIM ~0.997, coverage ~96.5%).
+
+  **One genuine ECMA gap found, deliberately not fixed here because it
+  is unmeasurable in this set**: `a:pPr@algn="just"` (and
+  `justLow`/`dist`/`thaiDist`) is unimplemented — it resolves to the
+  same `0` start offset as left-aligned text
+  (`crates/xenon-raster/src/backend.rs` `line_start_offset_emu`, whose
+  own doc comment states this, and `xenon_layout::fill::justify_deltas`
+  exists but is wired to no gap-width computation). All **9** justified
+  paragraphs on slide 1 across this group are single-line (40-49 chars
+  at 22pt in an 864px-wide box), and a justified paragraph's last line
+  is not stretched — so correct justification would render them
+  identically and move no metric. Worth a ticket, not worth claiming as
+  a fidelity win.
+
 - **Hundred-thirty-sixth run** (branch `fidelity10/empty-gradfill`,
   isolated worktree off `b7a5b93`): a shape's own direct `a:gradFill`
   whose `a:gsLst` is absent or has fewer than two stops is a **partial**
