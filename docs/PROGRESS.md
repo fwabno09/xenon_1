@@ -4,6 +4,50 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-fifty-second run** (branch `fleet/group1`):
+  `wedgeRoundRectCallout` — both instances on `lo_sd_tdf114848` slide 3.
+
+  **Measured**: slide 3 score 7.67 → **6.59**, SSIM 0.9212 → 0.9264,
+  threshold 6.522% → 6.160%, meanabs 5.066 → 4.612, coverage 92.98% →
+  **95.16%**. Every measure improved. Slide 6 (2.41) and `funnel` (12.28)
+  unchanged.
+
+  **The tail-selection trick is the shape.** The path emits *four*
+  candidate tail vertices, one per edge, and eight `?:` guides collapse
+  three of them onto their neighbours as zero-length segments so only one
+  edge grows a tail. Selection turns on the signs of `dxPos`/`dyPos` and
+  on `dz = |dyPos| - |dxPos·h/w|` — whether the anchor lies beyond the
+  box's own diagonal, i.e. whether it is more to the side than
+  above/below. Reproducing that faithfully means evaluating all four
+  candidates rather than picking an edge directly.
+
+  It is also **the first preset here whose outline legitimately leaves
+  its box**: `adj1`/`adj2` are unpinned and place the tail tip outside by
+  design, so local-frame vertices beyond `[-1,1]` are correct rather than
+  a bug. `arc_outline_points`' local-frame helper is documented as
+  deliberately not clamping for this reason.
+
+  **Test**: `wedge_callout_grows_exactly_one_tail_toward_its_anchor`
+  drives seven anchors covering all four quadrants **and both sides of
+  the `dz` diagonal test**, asserting exactly one vertex sits at the
+  anchor and at most one vertex leaves the box. The `dz` branch is
+  precisely what a single-anchor test would leave unexercised — the same
+  class of silent gap as the zero-length-edge bug.
+
+  **Per-shape, the callouts only moved 36.14 → 33.77 and 16.44 → 13.90.**
+  Their geometry and tails are now correct; the residual is **text
+  wrapping**, the same preset-text-rect gap run 151 diagnosed and the
+  manager filed as a cross-group ticket. So these two shapes are done as
+  far as preset geometry goes.
+
+  **Slide 3 is now thin for this group.** What remains is
+  `cloudCallout` 41.8 (5 `<a:path>` elements, 25 `arcTo` — overlaps
+  Group 2's stage-2 `arcTo` work), `rightArrow` 24.97 and the two
+  callouts' residual (all the filed text-rect ticket), then
+  `parallelogram` 11.8 and `diamond` 10.5. Both of the slide's big preset
+  gaps are closed; a corpus-wide re-rank is the sensible next step rather
+  than digging for marginal targets on one deck.
+
 - **Hundred-fifty-first run** (branch `fleet/group1`): diagnosed
   `rightArrow` — **not a geometry bug, and not this group's to fix** —
   plus two standing rules promoted into the `xenon_raster::scene`

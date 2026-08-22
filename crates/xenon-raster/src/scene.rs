@@ -962,6 +962,46 @@ pub enum PathKind {
     /// the preset; the `custGeom` twin needs the guide-formula evaluator
     /// and `custGeom` curve support, which are separate tickets.
     Funnel,
+    /// `prstGeom prst="wedgeRoundRectCallout"` — a rounded speech bubble
+    /// with a triangular tail pointing at some anchor.
+    ///
+    /// One `<a:path>`, one `moveTo`, four `arcTo` corners and 15 `lnTo`:
+    /// a single contour, and the **first preset here whose outline
+    /// legitimately leaves its own box** — the tail's tip is placed at
+    /// `(xPos, yPos) = (hc + w·adj1/100000, vc + h·adj2/100000)` with
+    /// `adj1`/`adj2` unpinned, so at the defaults it sits below-left of
+    /// the box entirely. Local-frame vertices outside `[-1,1]` are
+    /// correct here, not a bug.
+    ///
+    /// **The tail-selection trick is the whole shape.** The path emits
+    /// *four* candidate tail vertices, one per edge — `(xt,yt)`,
+    /// `(xr,yr)`, `(xb,yb)`, `(xl,yl)` — and eight `?:` guides collapse
+    /// three of them onto the vertices either side of them, leaving
+    /// zero-length segments, so only one edge actually grows a tail. The
+    /// selection turns on the signs of `dxPos`/`dyPos` (which quadrant
+    /// the anchor is in) and on
+    /// `dz = |dyPos| - |dxPos·h/w|` — whether the anchor is beyond the
+    /// box's own diagonal, i.e. whether it is more to the side or more
+    /// above/below. Reproducing that faithfully is why this variant
+    /// evaluates all four rather than picking an edge directly.
+    ///
+    /// `u1 = */ ss adj3 100000` is the corner radius and the only
+    /// `ss = min(w,h)` term; the four corners are circular in EMU and so
+    /// elliptical in the local frame, exactly as [`Self::Plaque`]'s are —
+    /// but convex, since each arc is centred *inside* the box rather than
+    /// on its corner.
+    WedgeRoundRectCallout {
+        /// `adj1` (default `-20833`), the tail anchor's x offset from
+        /// centre as a fraction of `w`. Unpinned: the anchor may be
+        /// outside the shape, which is the normal case.
+        adj1: i32,
+        /// `adj2` (default `62500`), the anchor's y offset as a fraction
+        /// of `h`. Likewise unpinned.
+        adj2: i32,
+        /// `adj3` (default `16667`), the corner radius as a fraction of
+        /// `ss` — the same `~1/6` literal `roundRect` uses.
+        adj3: i32,
+    },
     /// `prstGeom prst="blockArc"` — a thick arc band (an annulus sector).
     ///
     /// Despite looking like [`Self::Donut`] with a bite taken out, this
@@ -1733,6 +1773,7 @@ impl PathKind {
             // [`Self::arc_outline_points`].
             | PathKind::BlockArc { .. }
             | PathKind::Plaque { .. }
+            | PathKind::WedgeRoundRectCallout { .. }
             | PathKind::FlowChartMagneticDisk
             | PathKind::SmileyFace { .. }
             | PathKind::CustomPolygon { .. } => None,
@@ -2880,7 +2921,9 @@ impl PathKind {
             PathKind::Snip1Rect { .. } | PathKind::Snip2SameRect { .. } => self.snip_points(w, h),
             PathKind::Pie { .. } => self.pie_points(w, h),
             PathKind::Teardrop { .. } => self.teardrop_points(w, h),
-            PathKind::BlockArc { .. } | PathKind::Plaque { .. } => self.arc_outline_points(w, h),
+            PathKind::BlockArc { .. }
+            | PathKind::Plaque { .. }
+            | PathKind::WedgeRoundRectCallout { .. } => self.arc_outline_points(w, h),
             PathKind::Parallelogram { .. }
             | PathKind::Corner { .. }
             | PathKind::DiagStripe { .. }
@@ -2925,6 +2968,14 @@ impl PathKind {
         let (wf, hf) = (w as f64, h as f64);
         let ss = wf.min(hf);
         let (wd2, hd2) = (wf / 2.0, hf / 2.0);
+        // The shared box-fraction -> centered-frame conversion. Unlike
+        // every other user of it, `wedgeRoundRectCallout` deliberately
+        // maps points *outside* `[0,w]x[0,h]` — its tail anchor is
+        // unpinned — so this must not clamp.
+        let lf = |x: f64, y: f64| {
+            #[allow(clippy::cast_possible_truncation)]
+            ((2.0 * x / wf - 1.0) as f32, (2.0 * y / hf - 1.0) as f32)
+        };
         match self {
             PathKind::BlockArc {
                 st_ang,
@@ -2958,6 +3009,60 @@ impl PathKind {
                     // rather than a self-crossing outline.
                     pts.push((0.0, 0.0));
                 }
+                Some(pts)
+            }
+            PathKind::WedgeRoundRectCallout { adj1, adj2, adj3 } => {
+                let (hc, vc) = (wf / 2.0, hf / 2.0);
+                let d_x_pos = wf * f64::from(adj1) / 100_000.0;
+                let d_y_pos = hf * f64::from(adj2) / 100_000.0;
+                let (x_pos, y_pos) = (hc + d_x_pos, vc + d_y_pos);
+                // `dz = |dyPos| - |dxPos*h/w|`: is the anchor past the
+                // box's own diagonal (so the tail leaves top/bottom) or
+                // not (so it leaves left/right)?
+                let dz = d_y_pos.abs() - (d_x_pos * hf / wf).abs();
+                // `?: x y z` selects `y` when `x` is strictly positive.
+                let sel = |c: f64, a: f64, b: f64| if c > 0.0 { a } else { b };
+                let (xg1, xg2) = (sel(d_x_pos, 7.0, 2.0), sel(d_x_pos, 10.0, 5.0));
+                let (yg1, yg2) = (sel(d_y_pos, 7.0, 2.0), sel(d_y_pos, 10.0, 5.0));
+                let (x1, x2) = (wf * xg1 / 12.0, wf * xg2 / 12.0);
+                let (y1, y2) = (hf * yg1 / 12.0, hf * yg2 / 12.0);
+                // The four candidate tail vertices. Three collapse onto
+                // their neighbours; only one grows a real tail.
+                let xl = sel(dz, 0.0, sel(d_x_pos, 0.0, x_pos));
+                let yl = sel(dz, y1, sel(d_x_pos, y1, y_pos));
+                let xt = sel(dz, sel(d_y_pos, x1, x_pos), x1);
+                let yt = sel(dz, sel(d_y_pos, 0.0, y_pos), 0.0);
+                let xr = sel(dz, wf, sel(d_x_pos, x_pos, wf));
+                let yr = sel(dz, y1, sel(d_x_pos, y_pos, y1));
+                let xb = sel(dz, sel(d_y_pos, x_pos, x1), x1);
+                let yb = sel(dz, sel(d_y_pos, y_pos, hf), hf);
+                // Corner radius: circular in EMU, elliptical here.
+                let u1 = ss * f64::from(adj3.clamp(0, 50_000)) / 100_000.0;
+                let (rx, ry) = (2.0 * u1 / wf, 2.0 * u1 / hf);
+                let corner = |cx: f32, cy: f32, st: i32| {
+                    ellipse_arc_local_at(u1, u1, rx, ry, cx, cy, st, 5_400_000)
+                };
+                #[allow(clippy::cast_possible_truncation)]
+                let (irx, iry) = (rx as f32, ry as f32);
+                // Top-left corner, then along the top past its tail slot,
+                // and so on clockwise. Each arc begins exactly where the
+                // preceding `lnTo` lands, so no vertex is repeated.
+                let mut pts = corner(-1.0 + irx, -1.0 + iry, HALF_TURN_60K);
+                pts.push(lf(x1, 0.0));
+                pts.push(lf(xt, yt));
+                pts.push(lf(x2, 0.0));
+                pts.extend(corner(1.0 - irx, -1.0 + iry, 16_200_000));
+                pts.push(lf(wf, y1));
+                pts.push(lf(xr, yr));
+                pts.push(lf(wf, y2));
+                pts.extend(corner(1.0 - irx, 1.0 - iry, 0));
+                pts.push(lf(x2, hf));
+                pts.push(lf(xb, yb));
+                pts.push(lf(x1, hf));
+                pts.extend(corner(-1.0 + irx, 1.0 - iry, 5_400_000));
+                pts.push(lf(0.0, y2));
+                pts.push(lf(xl, yl));
+                pts.push(lf(0.0, y1));
                 Some(pts)
             }
             PathKind::Plaque { adj } => {
@@ -5379,6 +5484,67 @@ mod tests {
                 kind.shadow_outline(1_000, 1_000),
                 None,
                 "{kind:?} must keep its existing shadow path"
+            );
+        }
+    }
+
+    /// Exactly **one** tail, on the edge facing the anchor, reaching out
+    /// to it — the property the eight `?:` guides exist to produce.
+    ///
+    /// Driven through all four quadrants *and* both sides of the
+    /// `dz = |dyPos| - |dxPos·h/w|` diagonal test, because that term
+    /// decides whether the tail leaves a horizontal or a vertical edge
+    /// and is the branch a single-anchor test would leave unexercised —
+    /// the same class of silent gap as the zero-length-edge bug.
+    #[test]
+    fn wedge_callout_grows_exactly_one_tail_toward_its_anchor() {
+        const W: i64 = 1_285_884;
+        const H: i64 = 785_818;
+        // (adj1, adj2): four quadrants, each once "beyond the diagonal"
+        // (tail on top/bottom) and once not (tail on left/right).
+        for &(a1, a2) in &[
+            (-85_934_i32, 114_945_i32),
+            (-18_482, 168_665),
+            (90_000, 120_000),
+            (90_000, -120_000),
+            (-90_000, -120_000),
+            (150_000, 20_000),
+            (-150_000, 20_000),
+        ] {
+            let pts = PathKind::WedgeRoundRectCallout {
+                adj1: a1,
+                adj2: a2,
+                adj3: 16_667,
+            }
+            .arc_outline_points(W, H)
+            .expect("outline");
+            // The anchor in the local frame.
+            let (ax, ay) = (
+                2.0 * (0.5 + f64::from(a1) / 100_000.0) - 1.0,
+                2.0 * (0.5 + f64::from(a2) / 100_000.0) - 1.0,
+            );
+            // Exactly one vertex should sit at the anchor.
+            let hits = pts
+                .iter()
+                .filter(|&&(x, y)| {
+                    (f64::from(x) - ax).abs() < 1e-3 && (f64::from(y) - ay).abs() < 1e-3
+                })
+                .count();
+            assert_eq!(
+                hits, 1,
+                "adj1={a1} adj2={a2}: expected exactly one tail tip at \
+                 ({ax:.3}, {ay:.3}), found {hits}"
+            );
+            // And no *other* vertex may stray outside the box: the tail
+            // tip is the only thing allowed out.
+            let strays = pts
+                .iter()
+                .filter(|&&(x, y)| !(-1.001..=1.001).contains(&x) || !(-1.001..=1.001).contains(&y))
+                .count();
+            assert!(
+                strays <= 1,
+                "adj1={a1} adj2={a2}: {strays} vertices outside the box, \
+                 only the tail tip may be"
             );
         }
     }

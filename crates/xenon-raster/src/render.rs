@@ -1600,7 +1600,13 @@ fn paint_scene(
                     }
                 }
             }
-            PathKind::BlockArc { .. } | PathKind::Plaque { .. } => {
+            PathKind::BlockArc { .. }
+            | PathKind::Plaque { .. }
+            // Batch 12: `wedgeRoundRectCallout` joins unchanged — one
+            // contour of four corner arcs and 15 straight segments. Its
+            // tail deliberately reaches outside the box, which the
+            // polygon primitives handle without special-casing.
+            | PathKind::WedgeRoundRectCallout { .. } => {
                 // Corpus sweep phase 2 batch 5 (`lo_sd_tdf114848.pptx`
                 // slide 6's "Block Arc 17" and "Plaque 13"): both
                 // previously painted their bounding box.

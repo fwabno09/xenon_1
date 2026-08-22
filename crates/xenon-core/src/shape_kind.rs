@@ -230,6 +230,14 @@ pub fn preset_name_kind(prst: &str, av_lst_text: &str) -> PathKind {
         // `blockArc` shares `pie`'s angle-guide idiom (its `adj1`/`adj2`
         // are 60000ths of a degree, not Pct1000) and adds a `ss`-fraction
         // thickness; `plaque` is a plain `ss` fraction.
+        // Batch 12: a rounded speech bubble whose tail anchor is
+        // deliberately unpinned -- `adj1`/`adj2` routinely place it
+        // outside the shape, so no clamp is applied here or downstream.
+        "wedgeRoundRectCallout" => PathKind::WedgeRoundRectCallout {
+            adj1: extract_named_adj_guide_value(text, "adj1").unwrap_or(WEDGE_CALLOUT_DEFAULT_ADJ1),
+            adj2: extract_named_adj_guide_value(text, "adj2").unwrap_or(WEDGE_CALLOUT_DEFAULT_ADJ2),
+            adj3: extract_named_adj_guide_value(text, "adj3").unwrap_or(WEDGE_CALLOUT_DEFAULT_ADJ3),
+        },
         "blockArc" => PathKind::BlockArc {
             st_ang: extract_named_adj_guide_value(text, "adj1")
                 .unwrap_or(BLOCK_ARC_DEFAULT_ST_ANG),
@@ -531,6 +539,21 @@ const BLOCK_ARC_DEFAULT_I_ST_ANG: i32 = 0;
 /// as a fraction of `ss`, the same unit and `pin 0 adj 50000` bound
 /// [`DONUT_DEFAULT_ADJ`] uses, and the same value.
 const BLOCK_ARC_DEFAULT_ADJ3: i32 = 25_000;
+
+/// `wedgeRoundRectCallout`'s own `adj1` default (`val -20833`) — the
+/// tail anchor's x offset from centre, as a fraction of `w`.
+/// **Negative, and deliberately unpinned**: the anchor is normally
+/// outside the shape, which is what a callout tail points *at*.
+const WEDGE_CALLOUT_DEFAULT_ADJ1: i32 = -20_833;
+
+/// `wedgeRoundRectCallout`'s own `adj2` default (`val 62500`) — the
+/// anchor's y offset as a fraction of `h`, likewise unpinned.
+const WEDGE_CALLOUT_DEFAULT_ADJ2: i32 = 62_500;
+
+/// `wedgeRoundRectCallout`'s own `adj3` default (`val 16667`) — the
+/// corner radius as a fraction of `ss`, the same `~1/6` literal
+/// [`ROUND_RECT_DEFAULT_ADJ`] and [`PLAQUE_DEFAULT_ADJ`] carry.
+const WEDGE_CALLOUT_DEFAULT_ADJ3: i32 = 16_667;
 
 /// `mathNotEqual`'s own `adj1` default (`val 23520`) — each bar's
 /// thickness as a fraction of `h`; `pin 0 adj1 50000`.
