@@ -302,6 +302,48 @@ use xenon_layout::scene::{ObjectId, ResolvedScene};
 /// *also* exact for the reason its own module documents). See
 /// [`Self::polygon_points`] for the actual per-kind vertex lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// # Two standing rules for adding a preset
+///
+/// Both were learned the expensive way during the phase-2 sweep, by two
+/// agents independently, and neither is guessable from a rendered shape.
+///
+/// ## 1. Path *structure* decides routing. Appearance never does.
+///
+/// - Several `moveTo` inside **one** `<a:path>` = several contours of
+///   **one filled path**, so a reversed inner contour punches a hole
+///   under the nonzero rule. Route through
+///   [`crate::backend::RasterBackend::fill_quad_polygon_multi`].
+///   ([`PathKind::Donut`], [`PathKind::Frame`], [`PathKind::NoSmoking`],
+///   [`PathKind::Funnel`] — 1 path, 2–3 `moveTo` each.)
+/// - Several `<a:path>` **elements** = **independent overlays**, each
+///   with its own fill mode. Paint them as separate backend calls.
+///   ([`PathKind::Bevel`] 6 elements, [`PathKind::Can`] 3.) Sent through
+///   a shared winding rule instead, `can`'s lid would *subtract* from its
+///   body rather than cover it.
+///
+/// The trap is that appearance actively misleads. [`PathKind::BlockArc`]
+/// and [`PathKind::Plaque`] look like holed shapes and are single
+/// contours. [`PathKind::MathNotEqual`] looks like three overlapping
+/// pieces and is one contour of 19 `lnTo` weaving through all of them.
+/// Read the `<a:pathLst>`; a signed-area assertion is the check that
+/// catches getting it backwards.
+///
+/// ## 2. Three distinct ways a guide couples to aspect ratio
+///
+/// Check for **all three** before deciding a fixed vertex list is safe —
+/// each is invisible on a square fixture:
+///
+/// 1. **`ss = min(w, h)` fractions.** The commonest. A border or inset
+///    uniform in EMU is a *different* fraction of `w` than of `h`
+///    ([`PathKind::Frame`], [`PathKind::Donut`], [`PathKind::Bevel`]).
+/// 2. **True-angle → parametric-angle conversion.** ECMA's `stAng`/
+///    `swAng` are true geometric directions; on an ellipse the parameter
+///    that reaches them depends on `w/h` ([`PathKind::Pie`], and see
+///    [`ellipse_arc_point`]).
+/// 3. **`h`-in-`x` (or `w`-in-`y`) coupling, with no `ss` anywhere.**
+///    [`PathKind::MathNotEqual`]'s `xadj2 = tan hd2 cadj2` derives a
+///    *horizontal* offset from the box's *height* and feeds every `x`
+///    guide. A preset can be aspect-dependent without any `ss` term.
 pub enum PathKind {
     /// The shape's true (possibly rotated/flipped) quadrilateral itself
     /// (also every unrecognized/unimplemented preset's fallback,

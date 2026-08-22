@@ -4,6 +4,53 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-fifty-first run** (branch `fleet/group1`): diagnosed
+  `rightArrow` — **not a geometry bug, and not this group's to fix** —
+  plus two standing rules promoted into the `xenon_raster::scene`
+  module docs.
+
+  **`rightArrow` at 24.97 mean-abs is a text-layout gap.** Its geometry
+  and its tiled `blipFill` texture both render correctly; the entire
+  error is that PowerPoint wraps "Arrow + / Texture" onto two lines and
+  Xenon fits it on one.
+
+  **Cause, and it is general.** Every preset may declare a `<rect>` in
+  `presetShapeDefinitions.xml` giving the **text area**, which is not the
+  shape's bounding box. `rightArrow`'s is
+  `<rect l="l" t="y1" r="x2" b="y2"/>` — the arrow's *shaft*: about 83%
+  of the box's width and **50% of its height**. Text laid out in the full
+  box has room for one line; text laid out in the shaft does not, so
+  PowerPoint wraps and we do not. **137 of the 187 presets in that file
+  declare a non-trivial text rect** (i.e. not `l t r b`), so this affects
+  text placement and wrapping on most shapes that carry text, far beyond
+  this fixture.
+
+  **Deliberately not implemented here.** The data is preset geometry but
+  the behaviour is text layout, which is Group 3's lane; implementing the
+  geometry half alone would be dead code. Flagged for the manager to
+  route. Worth noting the shape of the fix: the rect's `l`/`t`/`r`/`b`
+  are *guide names*, so consuming it properly needs the same
+  guide-formula evaluation Group 2's B.9 ticket is building — the two
+  tickets share machinery.
+
+  **Standing rule 1, now in the module docs: path structure decides
+  routing; appearance never does.** Several `moveTo` in one `<a:path>` =
+  contours of one filled path (route to `fill_quad_polygon_multi`);
+  several `<a:path>` *elements* = independent overlays (separate backend
+  calls). Recorded because appearance actively misleads and both groups
+  were burned adjacent to it: `blockArc`/`plaque` look holed and are
+  single contours, `mathNotEqual` looks like three overlapping pieces and
+  is one 19-`lnTo` contour weaving through all of them, and Group 2
+  nearly punched 45 holes following the opposite assumption. A
+  signed-area assertion is the check that catches getting it backwards.
+
+  **Standing rule 2, also in the module docs: three distinct ways a guide
+  couples to aspect ratio**, all invisible on a square fixture, all to be
+  checked before trusting a fixed vertex list — (i) `ss = min(w,h)`
+  fractions; (ii) true-angle → parametric-angle conversion on an ellipse;
+  (iii) `h`-in-`x` coupling with **no `ss` anywhere**, which
+  `mathNotEqual` is the first instance of.
+
 - **Hundred-fiftieth run** (branch `fleet/group1`): `mathNotEqual` — the
   single largest error on `lo_sd_tdf114848` slide 3 (70.65 mean-abs in
   its own box, nearly six times slide 6's largest remaining item).
