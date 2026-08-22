@@ -1388,7 +1388,10 @@ fn paint_scene(
                     backend.stroke_quad_polygon(&quad, &points, stroke, width_px, style);
                 }
             }
-            PathKind::Star5 { .. } | PathKind::Star4 { .. } => {
+            // Batch 13: `star8` joins unchanged — same contract, sixteen
+            // vertices instead of ten or eight, and verified separable on
+            // both axes (`PathKind::Star8`'s own doc comment).
+            PathKind::Star5 { .. } | PathKind::Star4 { .. } | PathKind::Star8 { .. } => {
                 // Round 9's second confirmed bug (`Test_Examples/
                 // google_slides/gslides_003_shape_gallery_5sl.pptx`
                 // slide 4's "Shape 5"): a five-pointed star, not the
@@ -1427,7 +1430,11 @@ fn paint_scene(
             // one straight-edge contour like the rest, just a
             // 20-vertex one that weaves through both bars and the
             // slash rather than tracing a simple inset.
-            | PathKind::MathNotEqual { .. } => {
+            | PathKind::MathNotEqual { .. }
+            // Batch 13: `bentUpArrow` joins unchanged — one nine-vertex
+            // straight-edge contour, and `ss`-dependent on *both* axes,
+            // which is exactly what this arm's `local_ext` is for.
+            | PathKind::BentUpArrow { .. } => {
                 // Corpus sweep phase 2 batch 4 (`lo_sd_tdf114848.pptx`
                 // slide 6's "L-Shape 11", "Diagonal Stripe 12", "Half
                 // Frame 10", "Notched Right Arrow 18" and slide 3's
@@ -1596,6 +1603,49 @@ fn paint_scene(
                         // mitre diagonals fall out of stroking each face.
                         for face in &faces {
                             backend.stroke_quad_polygon(&quad, face, stroke, width_px, style);
+                        }
+                    }
+                }
+            }
+            PathKind::StripedRightArrow { .. } | PathKind::Sun { .. } => {
+                // Batch 13 (`poi_backgrounds.pptx` slide 3's sun, 10.4%
+                // of that slide, and `poi_keyframes.pptx` slide 1's
+                // "Loading…" arrow): both previously painted their
+                // bounding box.
+                //
+                // Several `moveTo`s in one `<a:path>`, but **disjoint**
+                // pieces rather than a hole, so this issues one
+                // independent backend call per contour — the `Can`/
+                // `Bevel` technique — instead of the winding-rule
+                // `fill_quad_polygon_multi` the `Donut` arm below needs.
+                //
+                // That choice is load-bearing rather than stylistic: the
+                // driving `sun` carries a **picture fill**, and there is
+                // no multi-contour image primitive, so routing it through
+                // the ring path would paint the image on the first
+                // contour and drop it from the other eight.
+                // `PathKind::disjoint_contours` states the winding
+                // precondition that makes the two equivalent for fills.
+                let (w, h) = src.local_ext;
+                if let Some(contours) = kind.disjoint_contours(w, h) {
+                    for contour in &contours {
+                        if let Some(image) = &image {
+                            backend.fill_quad_polygon_image(&quad, contour, image);
+                        } else if let Some(gradient) = gradient {
+                            backend.fill_quad_polygon_gradient(&quad, contour, gradient);
+                        } else if let Some(path_gradient) = path_gradient {
+                            backend.fill_quad_polygon_path_gradient(&quad, contour, path_gradient);
+                        } else if let Some(fill) = fill {
+                            backend.fill_quad_polygon(&quad, contour, fill);
+                        }
+                    }
+                    if let Some(stroke) = stroke {
+                        // The source closes every sub-path, so each piece
+                        // is outlined independently — a stroked
+                        // `stripedRightArrow` shows both stripe outlines,
+                        // not just the arrow's.
+                        for contour in &contours {
+                            backend.stroke_quad_polygon(&quad, contour, stroke, width_px, style);
                         }
                     }
                 }

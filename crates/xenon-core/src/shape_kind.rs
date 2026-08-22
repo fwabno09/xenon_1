@@ -292,6 +292,29 @@ pub fn preset_name_kind(prst: &str, av_lst_text: &str) -> PathKind {
         "star5" => PathKind::Star5 {
             adj: extract_adj_guide_value(text).unwrap_or(STAR5_DEFAULT_ADJ),
         },
+        // Batch 13: the `prstGeom` tail. Four presets whose only
+        // ground-truth-backed instances live outside the `google_slides`
+        // corpus — `star8` and `bentUpArrow` on
+        // `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slides
+        // 11 and 21, `sun` on `poi_backgrounds.pptx` slide 3, and
+        // `stripedRightArrow` on `poi_keyframes.pptx` slide 1.
+        "star8" => PathKind::Star8 {
+            adj: extract_adj_guide_value(text).unwrap_or(STAR8_DEFAULT_ADJ),
+        },
+        "sun" => PathKind::Sun {
+            adj: extract_adj_guide_value(text).unwrap_or(SUN_DEFAULT_ADJ),
+        },
+        "bentUpArrow" => PathKind::BentUpArrow {
+            adj1: extract_named_adj_guide_value(text, "adj1").unwrap_or(BENT_UP_ARROW_DEFAULT_ADJ),
+            adj2: extract_named_adj_guide_value(text, "adj2").unwrap_or(BENT_UP_ARROW_DEFAULT_ADJ),
+            adj3: extract_named_adj_guide_value(text, "adj3").unwrap_or(BENT_UP_ARROW_DEFAULT_ADJ),
+        },
+        "stripedRightArrow" => PathKind::StripedRightArrow {
+            adj1: extract_named_adj_guide_value(text, "adj1")
+                .unwrap_or(STRIPED_RIGHT_ARROW_DEFAULT_ADJ),
+            adj2: extract_named_adj_guide_value(text, "adj2")
+                .unwrap_or(STRIPED_RIGHT_ARROW_DEFAULT_ADJ),
+        },
         "flowChartOffpageConnector" => PathKind::FlowChartOffpageConnector,
         "flowChartPunchedCard" => PathKind::FlowChartPunchedCard,
         // `flowChartOfflineStorage`'s own main fill sub-path is byte-
@@ -487,6 +510,33 @@ const STAR5_DEFAULT_ADJ: i32 = 19_098;
 /// ECMA picks a different default per star preset, and `star4` also has
 /// no `hf`/`vf` stretch at all.
 const STAR4_DEFAULT_ADJ: i32 = 12_500;
+
+/// `star8`'s own `adj` guide default (`<a:gd name="adj" fmla="val
+/// 37500"/>`), the inner-vertex radius as a fraction of the outer one
+/// via `iwd2 = */ wd2 a 50000`. A third distinct value: each star preset
+/// carries its own, so [`STAR5_DEFAULT_ADJ`]/[`STAR4_DEFAULT_ADJ`] must
+/// not be reused here.
+const STAR8_DEFAULT_ADJ: i32 = 37_500;
+
+/// `sun`'s own `adj` guide default (`<a:gd name="adj" fmla="val
+/// 25000"/>`), the disc's radius as a fraction of the box. Its guide is
+/// `pin 12500 adj 46875` — a **non-zero floor**, unlike the star
+/// family's `pin 0 adj 50000`, so a `sun` always keeps a visible disc.
+const SUN_DEFAULT_ADJ: i32 = 25_000;
+
+/// `bentUpArrow`'s own `adj1`/`adj2`/`adj3` default — all three are
+/// `val 25000` in that preset's entry, so one constant serves all three
+/// (shaft thickness, head half-width, head height, each a fraction of
+/// `ss` under `pin 0 adjN 50000`). Named once rather than three times
+/// because ECMA genuinely declares the same literal for each.
+const BENT_UP_ARROW_DEFAULT_ADJ: i32 = 25_000;
+
+/// `stripedRightArrow`'s own `adj1`/`adj2` default — both `val 50000`.
+/// Same units caveat as [`BENT_UP_ARROW_DEFAULT_ADJ`]'s: identical
+/// literals, different meanings (`adj1` is the shaft thickness as a
+/// fraction of `h`; `adj2` the head length as a fraction of `ss`, capped
+/// by the `w`-over-`ss` ceiling `maxAdj2 = */ 84375 w ss`).
+const STRIPED_RIGHT_ARROW_DEFAULT_ADJ: i32 = 50_000;
 
 /// `pie`'s own `adj1` default (`<a:gd name="adj1" fmla="val 0"/>`) — the
 /// sector's start angle. **Not a Pct1000 ratio** like every other default

@@ -4,6 +4,135 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-fifty-sixth run** (branch `fleet/group1`): the `prstGeom`
+  tail, batch 13 — **`sun`, `bentUpArrow`, `stripedRightArrow`, `star8`
+  landed**, and the tail's real constraint turned out to be *ground
+  truth*, not geometry.
+
+  **The survey's biggest entry was unverifiable, and so was its natural
+  fallback.** `stripedRightArrow`'s 20 slides all live in
+  `poi_keyframes.pptx`, which carries a `vbaProject.bin` — a `.pptm`
+  mislabelled `.pptx`. PowerPoint exports **slide 1 only**; the other 19
+  cannot be rendered to ground truth at all. The brief's suggested
+  fallback, the brace pair, then failed the same way for a different
+  reason: `poi_ca.ubc.cs.people_~emhill_presentations_HowWeRefactor.pptx`
+  **will not open in PowerPoint at all** (`HRESULT 0x80CB4204`, the
+  content-repair error), retried with a sanitised filename in case the
+  `~` was at fault. That deck holds the only `leftBrace` and the only
+  `arc` in the corpus, so **both are permanently unverifiable from this
+  corpus** — not deferred, not hard, simply unmeasurable. Recorded here so
+  no successor re-derives it.
+
+  **Rather than stop there, generated the missing ground truth.** Six new
+  GT slides via PowerPoint COM (`fleet/gen_gt_tail.ps1`) — `poi_aascu…
+  id=5864` slides 11/21/22, `poi_at.ecodesign…elektronik` 21,
+  `poi_backgrounds` 3, `poi_sample_pptx_grouping_issues` 1. That turned
+  four unverifiable presets into measurable ones and is a durable asset
+  for the other groups.
+
+  **Landed, measured (`fidelity.py`, composite score, lower is better):**
+
+  | fixture | preset | before | after | SSIM | spurious ink |
+  |---|---|---|---|---|---|
+  | `poi_aascu…id=5864_s21` | `bentUpArrow` x3 | 39.40 | **29.67** | 0.8343 → 0.8529 | 28.12% → 17.28% |
+  | `poi_keyframes_s1` | `stripedRightArrow` | 31.51 | **27.22** | 0.8584 → 0.8743 | 6.05% → 3.27% |
+  | `poi_aascu…id=5864_s11` | `star8` x2 | 96.79 | **94.72** | 0.6751 → 0.6810 | 24.37% → 18.96% |
+  | `poi_backgrounds_s3` | `sun` | 42.04 | **40.24** | 0.7403 → 0.7599 | 29.70% → 13.45% |
+
+  **The `sun` row is the honest one and worth reading carefully.** It is
+  10.4% of its slide — by area the largest single item in the whole tail —
+  and I predicted 42 → 30-35. It moved 1.8 points. Looking at the image
+  rather than dismissing the split signal: **the sun geometry is exactly
+  right** (eight rays, correct angles and proportions, correct disc), and
+  the slide's residual is a **picture-fill defect, diagnosed precisely**:
+  all three picture-filled shapes on that slide declare
+  `<a:blipFill><a:tile sx="100000" sy="100000" algn="tl"/>` — *tile the
+  image at its native size* — and we render them **stretched to the shape
+  bounds** instead, which is why the fish texture appears magnified. An
+  `a:tile`-vs-`a:stretch` gap, not geometry. Spurious ink
+  halving (29.70% → 13.45%) is the part attributable to geometry. Not my
+  lane; **filed for whoever owns `blipFill` tiling**.
+
+  **Regression surface proved by census, not by an aggregate sweep.**
+  Only a shape whose `prst` is one of these four takes a changed code
+  path. `fleet/batch13_surface.py` walks **all 345 ground-truth PNGs**,
+  resolves each to its source deck and slide (0 unresolved, 0 decks
+  failed to open — both asserted, not assumed) and reports which contain
+  any of the four names: **exactly the 4 slides in the table, all
+  improved.** This is deliberately stronger evidence than a 262-fixture
+  corpus rank, where a small regression on one row disappears into the
+  noise of the other 261.
+
+  `cargo test --release --no-fail-fast`: **116 green blocks, and exactly
+  the 7 documented pre-existing failures** (4 `render_e2e`, 2 `edit_e2e`,
+  1 `render_bg_image_e2e`) — no new ones. An earlier run of the same
+  command showed **every CLI binary failing with 0 passed**, which is the
+  Windows Defender signature (`WinError 225`, "the file contains a
+  virus") locking the freshly built `xenon.exe`, not a code failure; it
+  cleared on its own and `render_cli` then passed 20/20. Worth
+  recognising by its shape: *all* CLI binaries at *zero* passed is the
+  tell, since a real regression would spare the tests that never spawn
+  the binary. `cargo fmt`: the repo is dirty at baseline in 15 files, so
+  a blanket `cargo fmt` was **not** run (it would reformat unrelated code
+  including `render_e2e.rs`, the mixed-line-ending file). Instead the 43
+  reported hunks were split by whether they fall inside this branch's own
+  added ranges: 5 did and were fixed by hand, 38 are pre-existing and
+  were left alone.
+
+  **Two presets examined and declined, with evidence:**
+  - `flowChartDelay` (`poi_sample_pptx_grouping_issues` slide 1, 4
+    instances) — that slide already scores **1.79 / SSIM 0.9907 /
+    coverage 99.95%**, and each shape's `ext` is `457 x 605` EMU. There
+    is no measurable defect to fix; the composite score bounds the total
+    remaining error on the whole slide at 1.79.
+  - `cloudCallout` (`lo_sd_tdf114848` slide 3, 2.96%) — real, but ~24 arc
+    segments plus three tail ellipses, the most expensive item left in
+    the tail. Deferred to the next batch on cost, not on doubt.
+
+  **Preset-implementation notes** (the traps this batch actually hit):
+  - `sun` is **aspect-ratio independent** — no `ss` term anywhere, every
+    guide a per-axis `w`/`h` fraction — while `bentUpArrow` and
+    `stripedRightArrow` are `ss`-coupled on *both* axes. Same tail, three
+    different aspect behaviours; each is asserted by its own test on a
+    deliberately non-square box, where an `h`- or `w`-fraction misreading
+    would still look plausible.
+  - `sun` and `stripedRightArrow` both have several `moveTo` inside **one**
+    `<a:path>` — the XML signature of a hole — but their contours sit
+    side by side and wind **alike**, so they are disjoint pieces. New
+    `PathKind::disjoint_contours` is deliberately separate from
+    `ring_contours` for this, and the distinction is load-bearing rather
+    than cosmetic: the driving `sun` carries a **picture fill**, and there
+    is no multi-contour image primitive, so routing it through the ring
+    path would have painted the image on one contour and dropped it from
+    the other eight. `sun_contours_all_wind_alike_and_none_is_a_hole`
+    asserts the winding precondition by signed area so a future holed
+    preset added there fails loudly.
+  - **A test caught an over-claim in my own doc comment.** I asserted
+    `sun`'s local contours were vertex-for-vertex aspect-invariant; they
+    are not, for the disc. Two things legitimately vary with the box —
+    the flattening step count (`arc_step_60k` samples a physically larger
+    arc more finely) and the sample *angles* (the true-angle → parametric
+    conversion is identity only when `wr == hr`). The rays are exactly
+    invariant; the disc is invariant in shape only. Both now asserted
+    separately, and the doc comment records the correction.
+  - `star8` reduces to the textbook 16-vertex alternating star, and its
+    `92388`/`38268` guide constants are `cos 22.5°`/`sin 22.5°`. Its
+    `adj` default (`37500`) is a **third** distinct value after `star5`'s
+    `19098` and `star4`'s `12500`; the test pins the resulting inner
+    radius specifically so a copied constant fails.
+  - `sun`'s `adj` pins to `12500`, a **non-zero floor**, unlike the star
+    family's `pin 0`. A `clamp(0, …)` copied from a star arm would let the
+    disc vanish; tested at `adj = 0`.
+
+  **Tooling defect found in the shared harness** (not fixed, to avoid
+  disturbing siblings mid-run): `fidelity.py`'s `rank` derives each stem
+  with `os.path.splitext`, which truncates any fixture whose name contains
+  a dot — `poi_aascu.org_workarea_downloadasset.aspx_id=5864_s11` becomes
+  `poi_aascu.org_workarea_downloadasset`, and the row silently lands in
+  "without GT" instead of being measured. Four of this batch's eight
+  fixtures were invisible until I noticed. Worked around by writing list
+  entries with a `.png` suffix; a real fix belongs in `fidelity.py`.
+
 - **Hundred-fifty-fifth run** (branch `fleet/group1`): corpus-wide
   `prstGeom` gap survey — **57 presets implemented, and the remaining
   tail is far thinner than the fixture scores implied**.

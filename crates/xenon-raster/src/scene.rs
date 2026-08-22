@@ -1002,6 +1002,115 @@ pub enum PathKind {
         /// `ss` — the same `~1/6` literal `roundRect` uses.
         adj3: i32,
     },
+    /// `prstGeom prst="star8"` — the eight-pointed star, and the third
+    /// member of the [`Self::star_points`] family after [`Self::Star5`]
+    /// and [`Self::Star4`].
+    ///
+    /// Like [`Self::Star4`] and unlike [`Self::Star5`] it carries no
+    /// `hf`/`vf` stretch, and like both of them it is **fully separable**
+    /// — every `x` guide derives from `w` alone and every `y` guide from
+    /// `h` alone, with no `ss = min(w,h)` cross term anywhere — so a
+    /// fixed local-frame vertex list parameterised only by `adj` is exact
+    /// at every aspect ratio. Checked explicitly, because this preset's
+    /// `dx1 = cos wd2 2700000` / `dy1 = sin hd2 2700000` pair *looks*
+    /// like a shared 45° radius and is in fact two independent per-axis
+    /// half-extents.
+    ///
+    /// Reduces to the textbook star: sixteen vertices alternating between
+    /// the unit local-frame circle at `k·45°` and radius `a/50000` at
+    /// `22.5° + k·45°`. The source's `92388`/`38268` constants are
+    /// exactly `cos 22.5°`/`sin 22.5°` ×100000, and its `sdx1 = iwd2 ×
+    /// 92388/100000` with `iwd2 = wd2 × a/50000` collapses in the
+    /// centered frame to `0.92388 × a/50000` — the per-axis halving and
+    /// the local-frame doubling cancel, the same cancellation
+    /// [`Self::Star4`]'s own arm documents.
+    ///
+    /// Source path order, starting at the left point and running
+    /// clockwise on screen: `(l,vc) (sx1,sy2) (x1,y1) (sx2,sy1) (hc,t)
+    /// (sx3,sy1) (x2,y1) (sx4,sy2) (r,vc) (sx4,sy3) (x2,y2) (sx3,sy4)
+    /// (hc,b) (sx2,sy4) (x1,y2) (sx1,sy3)`.
+    Star8 {
+        /// ECMA's own `adj` in raw Pct1000 units (default `37500`),
+        /// clamped `pin 0 adj 50000` at evaluation time — the inner
+        /// vertices' radius as a fraction of the outer ones'.
+        adj: i32,
+    },
+    /// `prstGeom prst="bentUpArrow"` — an L-shaped arrow that runs in
+    /// along the bottom edge, turns up at the right, and ends in a head
+    /// pointing at the top edge.
+    ///
+    /// One closed contour of nine vertices, no arcs and no holes, so it
+    /// joins [`Self::inset_polygon_points`] rather than needing an arm of
+    /// its own. Aspect-ratio dependent: **every** guide is an `ss =
+    /// min(w,h)` fraction — including `y1`/`y2`, which are `ss` fractions
+    /// measured down from `t` and up from `b` respectively rather than
+    /// `h` fractions. On a non-square box a fixed vertex list would put
+    /// both the shaft thickness and the head's height wrong.
+    ///
+    /// Source `<a:gdLst>`: `a1..a3 = pin 0 adjN 50000`,
+    /// `y1 = */ ss a3 100000`, `dx1 = */ ss a2 50000`, `x1 = r - dx1`,
+    /// `dx3 = */ ss a2 100000`, `x3 = r - dx3`, `dx2 = */ ss a1 200000`,
+    /// `x2 = x3 - dx2`, `x4 = x3 + dx2`, `dy2 = */ ss a1 100000`,
+    /// `y2 = b - dy2`. Path: `(l,y2) (x2,y2) (x2,y1) (x1,y1) (x3,t)
+    /// (r,y1) (x4,y1) (x4,b) (l,b)`.
+    BentUpArrow {
+        /// `adj1` (default `25000`), the shaft's thickness as a fraction
+        /// of `ss`; `pin 0 adj1 50000`.
+        adj1: i32,
+        /// `adj2` (default `25000`), the arrowhead's half-width as a
+        /// fraction of `ss`; `pin 0 adj2 50000`.
+        adj2: i32,
+        /// `adj3` (default `25000`), the arrowhead's height as a fraction
+        /// of `ss`; `pin 0 adj3 50000`.
+        adj3: i32,
+    },
+    /// `prstGeom prst="stripedRightArrow"` — a right-pointing arrow whose
+    /// tail is broken into two detached stripes.
+    ///
+    /// **Three disjoint contours inside one `<a:path>`**: a narrow stripe
+    /// at the left edge, a wider stripe beside it, then the arrow proper.
+    /// They are wound alike and do not overlap, so they are *not* holes —
+    /// this kind paints through independent per-contour backend calls
+    /// (the [`Self::can_faces`] technique), not through
+    /// `fill_quad_polygon_multi`, which exists only for genuine holes and
+    /// which has no image-fill sibling this preset would need.
+    ///
+    /// Aspect-ratio dependent: the stripe widths and the head are `ss`
+    /// fractions (`ssd32`, `ssd16`, `ssd8`, `x4 = */ ss 5 32`,
+    /// `dx5 = */ ss a2 100000`) while the shaft's half-thickness is an
+    /// `h` fraction (`dy1 = */ h a1 200000`) — the two axes use different
+    /// units, so a fixed vertex list is wrong on any non-square box.
+    StripedRightArrow {
+        /// `adj1` (default `50000`), the shaft's thickness as a fraction
+        /// of `h`; `pin 0 adj1 100000`.
+        adj1: i32,
+        /// `adj2` (default `50000`), the arrowhead's length as a fraction
+        /// of `ss`; `pin 0 adj2 maxAdj2` with `maxAdj2 = */ 84375 w ss`.
+        adj2: i32,
+    },
+    /// `prstGeom prst="sun"` — a central disc with eight triangular rays.
+    ///
+    /// **Nine disjoint contours inside one `<a:path>`**: eight ray
+    /// triangles (`moveTo`/two `lnTo`/`close` each) and the disc, an
+    /// `arcTo` of a full `21600000` turn. Disjoint and alike-wound, so
+    /// like [`Self::StripedRightArrow`] it paints as independent
+    /// per-contour calls rather than as a punched ring — which also lets
+    /// a picture-filled `sun` keep its fill on every piece, since no
+    /// multi-contour image primitive exists.
+    ///
+    /// **Aspect-ratio independent**, unusually for a preset this
+    /// elaborate: every `x` guide is `*/ w gN 100000` (or `*/ w N
+    /// 21600`) and every `y` guide the matching `*/ h …`, and the disc's
+    /// radii `wR = */ w g0 100000` / `hR = */ h g0 100000` are likewise
+    /// per-axis. There is no `ss` term in the whole definition, so the
+    /// local-frame contours depend on nothing but `adj`.
+    Sun {
+        /// ECMA's own `adj` in raw Pct1000 units (default `25000`),
+        /// clamped `pin 12500 adj 46875` at evaluation time — note the
+        /// **non-zero floor**, unlike the star family's `pin 0`: the disc
+        /// can never shrink away entirely.
+        adj: i32,
+    },
     /// `prstGeom prst="blockArc"` — a thick arc band (an annulus sector).
     ///
     /// Despite looking like [`Self::Donut`] with a bite taken out, this
@@ -1769,6 +1878,14 @@ impl PathKind {
             | PathKind::HalfFrame { .. }
             | PathKind::NotchedRightArrow { .. }
             | PathKind::MathNotEqual { .. }
+            | PathKind::BentUpArrow { .. }
+            // `adj`-parameterised but separable — see
+            // [`Self::star_points`].
+            | PathKind::Star8 { .. }
+            // Several disjoint contours, not one polygon — see
+            // [`Self::disjoint_contours`].
+            | PathKind::StripedRightArrow { .. }
+            | PathKind::Sun { .. }
             // Flattened arcs, single contour — see
             // [`Self::arc_outline_points`].
             | PathKind::BlockArc { .. }
@@ -2383,6 +2500,48 @@ impl PathKind {
         // `sdy = sin(ihd2, 2700000)` guides. Source path order:
         // `(l,vc) (sx1,sy1) (hc,t) (sx2,sy1) (r,vc) (sx2,sy2) (hc,b)
         // (sx1,sy2)`.
+        // `star8` likewise shares this entry point, for the same reason:
+        // adj-parameterised, fully separable, no `ss` term.
+        //
+        // Emitted vertex-by-vertex in the source's own path order rather
+        // than from a polar loop, so each entry traces back to the guide
+        // that produced it. The two forms agree to ~3e-6 of the box —
+        // ECMA's `92388`/`38268` literals are `cos 22.5°`/`sin 22.5°`
+        // rounded to five places — but only this one is checkable against
+        // the definition line by line.
+        if let PathKind::Star8 { adj } = self {
+            let m = f64::from(adj.clamp(0, 50_000)) / 50_000.0;
+            // Outer 45° points: `dx1 = cos wd2 2700000`, `dy1 = sin hd2
+            // 2700000`. Two *independent* per-axis half-extents that
+            // happen to share an angle — the `wd2`/`hd2` halving and the
+            // local frame's doubling cancel, leaving the same scalar on
+            // both axes.
+            let (sin45, _) = sincos_60kdeg(2_700_000);
+            #[allow(clippy::cast_possible_truncation)]
+            let c = (sin45 as f64 / FX_ONE as f64) as f32;
+            // Inner points: `sdx1 = */ iwd2 92388 100000` and
+            // `sdx2 = */ iwd2 38268 100000` with `iwd2 = */ wd2 a 50000`.
+            #[allow(clippy::cast_possible_truncation)]
+            let (s1, s2) = ((0.923_88 * m) as f32, (0.382_68 * m) as f32);
+            return Some(vec![
+                (-1.0, 0.0), // (l,vc)
+                (-s1, -s2),  // (sx1,sy2)
+                (-c, -c),    // (x1,y1)
+                (-s2, -s1),  // (sx2,sy1)
+                (0.0, -1.0), // (hc,t)
+                (s2, -s1),   // (sx3,sy1)
+                (c, -c),     // (x2,y1)
+                (s1, -s2),   // (sx4,sy2)
+                (1.0, 0.0),  // (r,vc)
+                (s1, s2),    // (sx4,sy3)
+                (c, c),      // (x2,y2)
+                (s2, s1),    // (sx3,sy4)
+                (0.0, 1.0),  // (hc,b)
+                (-s2, s1),   // (sx2,sy4)
+                (-c, c),     // (x1,y2)
+                (-s1, s2),   // (sx1,sy3)
+            ]);
+        }
         if let PathKind::Star4 { adj } = self {
             let a = f64::from(adj.clamp(0, 50_000));
             let (sin45, _) = sincos_60kdeg(2_700_000);
@@ -2552,6 +2711,35 @@ impl PathKind {
                     lf(0.0, y2),
                     lf(x2, 0.0),
                     lf(wf, 0.0),
+                    lf(0.0, hf),
+                ])
+            }
+            PathKind::BentUpArrow { adj1, adj2, adj3 } => {
+                // All three guides are plain `pin 0 adjN 50000` — no
+                // derived ceiling couples them, unlike `HalfFrame` below.
+                let a1 = f64::from(adj1.clamp(0, 50_000));
+                let a2 = f64::from(adj2.clamp(0, 50_000));
+                let a3 = f64::from(adj3.clamp(0, 50_000));
+                // Every one of these is an `ss` fraction. `y1` in
+                // particular is measured down from `t` in `ss` units, not
+                // in `h` units, and `y2` up from `b` the same way: on a
+                // wide box the arrowhead is much shorter than an
+                // `h`-fraction reading of the same guide would make it.
+                let y1 = ss * a3 / 100_000.0;
+                let x1 = wf - ss * a2 / 50_000.0;
+                let x3 = wf - ss * a2 / 100_000.0;
+                let dx2 = ss * a1 / 200_000.0;
+                let (x2, x4) = (x3 - dx2, x3 + dx2);
+                let y2 = hf - ss * a1 / 100_000.0;
+                Some(vec![
+                    lf(0.0, y2),
+                    lf(x2, y2),
+                    lf(x2, y1),
+                    lf(x1, y1),
+                    lf(x3, 0.0),
+                    lf(wf, y1),
+                    lf(x4, y1),
+                    lf(x4, hf),
                     lf(0.0, hf),
                 ])
             }
@@ -2912,11 +3100,21 @@ impl PathKind {
             | PathKind::BentConnector5 { .. }
             // Union of several sub-paths; not one polygon.
             | PathKind::Bevel { .. }
-            | PathKind::Can { .. } => None,
+            | PathKind::Can { .. }
+            // Likewise a union, and here a *disjoint* one: `sun`'s rays
+            // and disc, and `stripedRightArrow`'s two detached stripes,
+            // have no single closed silhouette to offset. Returning the
+            // arrow body alone would drop-shadow only part of the shape,
+            // which reads worse than the box-shaped shadow this declines
+            // to replace.
+            | PathKind::StripedRightArrow { .. }
+            | PathKind::Sun { .. } => None,
             PathKind::RightArrow | PathKind::LeftArrow => {
                 self.arrow_points(w, h).map(|p| p.to_vec())
             }
-            PathKind::Star5 { .. } | PathKind::Star4 { .. } => self.star_points(),
+            PathKind::Star5 { .. } | PathKind::Star4 { .. } | PathKind::Star8 { .. } => {
+                self.star_points()
+            }
             PathKind::Hexagon { .. } => self.hexagon_points(w, h),
             PathKind::Snip1Rect { .. } | PathKind::Snip2SameRect { .. } => self.snip_points(w, h),
             PathKind::Pie { .. } => self.pie_points(w, h),
@@ -2929,6 +3127,7 @@ impl PathKind {
             | PathKind::DiagStripe { .. }
             | PathKind::HalfFrame { .. }
             | PathKind::NotchedRightArrow { .. }
+            | PathKind::BentUpArrow { .. }
             | PathKind::MathNotEqual { .. } => self.inset_polygon_points(w, h),
             // Outer contour only -- see this method's own doc comment.
             PathKind::Donut { .. }
@@ -3092,6 +3291,132 @@ impl PathKind {
                     ));
                 }
                 Some(pts)
+            }
+            _ => None,
+        }
+    }
+
+    /// The several **disjoint** contours of a preset whose single
+    /// `<a:path>` contains more than one `moveTo` but no hole —
+    /// [`PathKind::StripedRightArrow`] and [`PathKind::Sun`] — in the
+    /// shared centered `[-1,1]^2` local frame. `None` for every other
+    /// kind, or for a degenerate box.
+    ///
+    /// **Deliberately not [`Self::ring_contours`].** Several `moveTo`
+    /// inside one `<a:path>` is the *same* XML shape as a punched ring,
+    /// and only the geometry distinguishes them: these contours are
+    /// side by side rather than nested, and they wind **alike** rather
+    /// than opposite. Routing them through the winding-rule multi fill
+    /// would still look right — nonzero winding paints alike-wound
+    /// disjoint loops the same as separate fills — which is exactly why
+    /// the distinction has to be made deliberately here instead of
+    /// discovered later: the caller paints these with one independent
+    /// backend call per contour, and that is what lets a picture-filled
+    /// `sun` keep its image on all nine pieces, since no multi-contour
+    /// image primitive exists.
+    ///
+    /// The alike-winding claim is asserted on the returned contours by
+    /// `sun_contours_all_wind_alike_and_none_is_a_hole`, so a future
+    /// preset added here that *is* holed fails loudly rather than
+    /// silently filling its hole in solid.
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    pub fn disjoint_contours(self, w: i64, h: i64) -> Option<Vec<Vec<(f32, f32)>>> {
+        if w <= 0 || h <= 0 {
+            return None; // degenerate box: no well-defined ss/w fraction.
+        }
+        let (wf, hf) = (w as f64, h as f64);
+        let ss = wf.min(hf);
+        let lf = |x: f64, y: f64| ((2.0 * x / wf - 1.0) as f32, (2.0 * y / hf - 1.0) as f32);
+        match self {
+            PathKind::StripedRightArrow { adj1, adj2 } => {
+                // `maxAdj2 = */ 84375 w ss` — a `w`-over-`ss` ceiling, so
+                // on a tall box the head may legitimately be longer than
+                // `84375` of `ss` would allow on a square one.
+                let a1 = f64::from(adj1).clamp(0.0, 100_000.0);
+                let a2 = f64::from(adj2).clamp(0.0, 84_375.0 * wf / ss);
+                let (x4, x5) = (ss * 5.0 / 32.0, wf - ss * a2 / 100_000.0);
+                let dy1 = hf * a1 / 200_000.0;
+                let (y1, y2) = (hf / 2.0 - dy1, hf / 2.0 + dy1);
+                let (d32, d16, d8) = (ss / 32.0, ss / 16.0, ss / 8.0);
+                Some(vec![
+                    // Stripe 1, flush with the left edge.
+                    vec![lf(0.0, y1), lf(d32, y1), lf(d32, y2), lf(0.0, y2)],
+                    // Stripe 2, twice as wide, one stripe-width clear.
+                    vec![lf(d16, y1), lf(d8, y1), lf(d8, y2), lf(d16, y2)],
+                    // The arrow itself: shaft from `x4` to `x5`, then the
+                    // head out to the right edge at mid-height.
+                    vec![
+                        lf(x4, y1),
+                        lf(x5, y1),
+                        lf(x5, 0.0),
+                        lf(wf, hf / 2.0),
+                        lf(x5, hf),
+                        lf(x5, y2),
+                        lf(x4, y2),
+                    ],
+                ])
+            }
+            PathKind::Sun { adj } => {
+                // `pin 12500 adj 46875` — note the non-zero floor.
+                let a = f64::from(adj).clamp(12_500.0, 46_875.0);
+                // ECMA's own `gN` chain verbatim, in 100000ths of the
+                // box. `30274`/`12540`/`23170` over `32768` are
+                // `cos 22.5°`, `sin 22.5°` and `cos 45°` in Q15 — this
+                // preset predates the `*/ … 100000` convention the star
+                // family uses and keeps the older fixed-point unit.
+                let g0 = 50_000.0 - a;
+                let g1 = g0 * 30_274.0 / 32_768.0;
+                let g2 = g0 * 12_540.0 / 32_768.0;
+                let g5 = 50_000.0 - g1;
+                let g6 = 50_000.0 - g2;
+                let g10 = g5 * 3.0 / 4.0;
+                let g11 = g6 * 3.0 / 4.0;
+                let g12 = g10 + 3_662.0;
+                let g13 = g11 + 3_662.0;
+                let g14 = g11 + 12_500.0;
+                let (g15, g16) = (100_000.0 - g10, 100_000.0 - g12);
+                let (g17, g18) = (100_000.0 - g13, 100_000.0 - g14);
+                // Per-axis, never `ss`: `xN = */ w gN 100000`,
+                // `yN = */ h gN 100000`.
+                let x = |g: f64| wf * g / 100_000.0;
+                let y = |g: f64| hf * g / 100_000.0;
+                // The two diagonal ray tips use the older 21600ths unit.
+                let (ox1, oy1) = (wf * 18_436.0 / 21_600.0, hf * 3_163.0 / 21_600.0);
+                let (ox2, oy2) = (wf * 3_163.0 / 21_600.0, hf * 18_436.0 / 21_600.0);
+                let (hc, vc) = (wf / 2.0, hf / 2.0);
+                let mut contours: Vec<Vec<(f32, f32)>> = [
+                    // Eight rays, in the source's own order: E, NE, N,
+                    // NW, W, SW, S, SE. Each is apex-then-two-base.
+                    [(wf, vc), (x(g15), y(g18)), (x(g15), y(g14))],
+                    [(ox1, oy1), (x(g16), y(g13)), (x(g17), y(g12))],
+                    [(hc, 0.0), (x(g18), y(g10)), (x(g14), y(g10))],
+                    [(ox2, oy1), (x(g13), y(g12)), (x(g12), y(g13))],
+                    [(0.0, vc), (x(g10), y(g14)), (x(g10), y(g18))],
+                    [(ox2, oy2), (x(g12), y(g17)), (x(g13), y(g16))],
+                    [(hc, hf), (x(g14), y(g15)), (x(g18), y(g15))],
+                    [(ox1, oy2), (x(g17), y(g16)), (x(g16), y(g17))],
+                ]
+                .iter()
+                .map(|tri| tri.iter().map(|&(px, py)| lf(px, py)).collect())
+                .collect();
+                // The disc. `wR = */ w g0 100000` / `hR = */ h g0
+                // 100000`, and `hc - wR == x19 = */ w a 100000` exactly
+                // (because `g0 = 50000 - a`), so it is concentric with
+                // the box and needs no offset arc.
+                let (wr, hr) = (x(g0), y(g0));
+                if wr > 0.0 && hr > 0.0 {
+                    let (rx, ry) = (2.0 * wr / wf, 2.0 * hr / hf);
+                    contours.push(ellipse_arc_local(
+                        wr,
+                        hr,
+                        rx,
+                        ry,
+                        HALF_TURN_60K,
+                        FULL_TURN_60K,
+                    ));
+                }
+                Some(contours)
             }
             _ => None,
         }
@@ -4576,6 +4901,253 @@ mod tests {
         assert_eq!(PathKind::Pentagon.star_points(), None);
         assert_eq!(PathKind::Hexagon { adj: 25_000 }.star_points(), None);
         assert_eq!(PathKind::Star5 { adj: 19_098 }.polygon_points(), None);
+    }
+
+    /// `star8` reduces to sixteen vertices alternating between the unit
+    /// local-frame circle at `k*45` degrees and radius `a/50000` at
+    /// `22.5 + k*45` degrees. Asserted as polar coordinates rather than
+    /// against a transcribed vertex list, so the test would still catch a
+    /// transcription error in the list it is checking.
+    #[test]
+    fn star8_alternates_unit_outer_and_scaled_inner_radii_every_22_5_degrees() {
+        let adj = 37_500; // ECMA's own default.
+        let pts = PathKind::Star8 { adj }.star_points().expect("star8");
+        assert_eq!(pts.len(), 16, "eight outer plus eight inner vertices");
+        let m = f64::from(adj) / 50_000.0;
+        for (i, &(x, y)) in pts.iter().enumerate() {
+            let r = (f64::from(x).powi(2) + f64::from(y).powi(2)).sqrt();
+            let want_r = if i % 2 == 0 { 1.0 } else { m };
+            assert!(
+                (r - want_r).abs() < 1e-4,
+                "vertex {i}: radius {r} wanted {want_r}"
+            );
+            // Path order starts at `(l,vc)` = 180 degrees and advances
+            // 22.5 degrees per vertex, clockwise on screen (y down).
+            let want_ang = 180.0 + 22.5 * i as f64;
+            let (wx, wy) = (
+                want_r * want_ang.to_radians().cos(),
+                want_r * want_ang.to_radians().sin(),
+            );
+            assert!(
+                (f64::from(x) - wx).abs() < 1e-4 && (f64::from(y) - wy).abs() < 1e-4,
+                "vertex {i}: got ({x},{y}) wanted ({wx},{wy})"
+            );
+        }
+    }
+
+    /// The star family's three `adj` defaults are genuinely distinct, so
+    /// reusing one constant for another preset is a real hazard. Pinning
+    /// the resulting inner radius catches a mixed-up default that a
+    /// shape-only assertion would pass.
+    #[test]
+    fn star8_clamps_adj_to_its_pin_range_and_differs_from_the_other_stars() {
+        let inner = |adj| {
+            let p = PathKind::Star8 { adj }.star_points().expect("star8");
+            (f64::from(p[1].0).powi(2) + f64::from(p[1].1).powi(2)).sqrt()
+        };
+        assert!((inner(37_500) - 0.75).abs() < 1e-4, "default 37500 -> 0.75");
+        assert!((inner(-5_000) - 0.0).abs() < 1e-4, "negative pins to 0");
+        assert!(
+            (inner(90_000) - 1.0).abs() < 1e-4,
+            "over-large pins to 50000"
+        );
+        // `star4`'s 12500 and `star5`'s 19098 would both give a visibly
+        // smaller inner radius here.
+        assert!(inner(37_500) > inner(19_098) && inner(19_098) > inner(12_500));
+    }
+
+    /// The dangerous case for `bentUpArrow`: a **wide** box, where an
+    /// `h`-fraction misreading of `y1`/`y2` would still produce a
+    /// plausible arrow. Every one of this preset's guides is an `ss =
+    /// min(w,h)` fraction, so on a 4:1 box the shaft thickness measured
+    /// down from the top must equal `ss*a3/100000` in EMU -- a quarter of
+    /// the *height*, not a quarter of the width.
+    #[test]
+    fn bent_up_arrow_thickness_is_an_ss_fraction_not_a_w_or_h_one() {
+        let (w, h) = (4_000_i64, 1_000_i64);
+        let pts = PathKind::BentUpArrow {
+            adj1: 25_000,
+            adj2: 25_000,
+            adj3: 25_000,
+        }
+        .inset_polygon_points(w, h)
+        .expect("bentUpArrow");
+        assert_eq!(pts.len(), 9, "nine vertices, one closed contour");
+        // Vertex 2 is `(x2,y1)`; recover `y1` in EMU from the local frame.
+        let y1_emu = (f64::from(pts[2].1) + 1.0) * (h as f64) / 2.0;
+        let ss = w.min(h) as f64;
+        assert!(
+            (y1_emu - ss * 25_000.0 / 100_000.0).abs() < 1.0,
+            "y1 must be ss/4 = 250 EMU, got {y1_emu}"
+        );
+        // The `h`-fraction misreading would coincidentally agree here
+        // (ss == h on a wide box), so pin the *x* guides too, where
+        // `ss` and `w` genuinely disagree: `x3 = r - ss*a2/100000`.
+        let x3_emu = (f64::from(pts[4].0) + 1.0) * (w as f64) / 2.0;
+        assert!(
+            (x3_emu - (w as f64 - ss * 25_000.0 / 100_000.0)).abs() < 1.0,
+            "x3 must be w - ss/4 = 3750 EMU, got {x3_emu} (a w-fraction would give 3000)"
+        );
+        // The head's apex sits on the top edge and the tail on the left.
+        assert!((f64::from(pts[4].1) + 1.0).abs() < 1e-5, "apex on t");
+        assert!(
+            (f64::from(pts[0].0) + 1.0).abs() < 1e-5,
+            "tail flush with l"
+        );
+    }
+
+    /// `stripedRightArrow` is three disjoint contours, and the stripe
+    /// widths are `ss/32` and `ss/16..ss/8` -- again `ss`, not `w`, so a
+    /// wide box is the case that separates the two readings.
+    #[test]
+    fn striped_right_arrow_has_three_disjoint_ss_scaled_contours() {
+        let (w, h) = (4_000_i64, 1_000_i64);
+        let contours = PathKind::StripedRightArrow {
+            adj1: 50_000,
+            adj2: 50_000,
+        }
+        .disjoint_contours(w, h)
+        .expect("stripedRightArrow");
+        assert_eq!(contours.len(), 3, "two stripes and the arrow");
+        assert_eq!(contours[0].len(), 4);
+        assert_eq!(contours[1].len(), 4);
+        assert_eq!(contours[2].len(), 7, "shaft plus a three-vertex head");
+        let to_emu_x = |x: f32| (f64::from(x) + 1.0) * (w as f64) / 2.0;
+        let ss = w.min(h) as f64;
+        // Stripe 1 spans `l..ss/32`; a `w`-fraction reading would make it
+        // four times as wide.
+        assert!((to_emu_x(contours[0][0].0) - 0.0).abs() < 1.0);
+        assert!(
+            (to_emu_x(contours[0][1].0) - ss / 32.0).abs() < 1.0,
+            "stripe 1 must end at ss/32 = 31.25 EMU, not w/32 = 125"
+        );
+        // Stripe 2 spans `ss/16..ss/8`, leaving a gap of exactly one
+        // stripe width between the two.
+        assert!((to_emu_x(contours[1][0].0) - ss / 16.0).abs() < 1.0);
+        assert!((to_emu_x(contours[1][1].0) - ss / 8.0).abs() < 1.0);
+        // The three pieces must not overlap: the arrow starts at
+        // `x4 = ss*5/32`, clear of stripe 2's right edge at `ss/8`.
+        assert!(
+            to_emu_x(contours[2][0].0) > to_emu_x(contours[1][1].0),
+            "the arrow body must start clear of stripe 2"
+        );
+        // The head reaches the right edge at mid-height.
+        let tip = contours[2][3];
+        assert!((f64::from(tip.0) - 1.0).abs() < 1e-5 && f64::from(tip.1).abs() < 1e-5);
+    }
+
+    /// The guard `disjoint_contours`'s own doc comment promises: every
+    /// contour it returns must wind the **same** way. A contour wound
+    /// against the others would be a hole, and this accessor's callers
+    /// paint per-contour, which fills a hole in solid instead of punching
+    /// it -- a failure that looks right at some adjustments and wrong at
+    /// others, so it needs an assertion rather than an eyeball.
+    #[test]
+    fn sun_contours_all_wind_alike_and_none_is_a_hole() {
+        for (w, h) in [(1_000_i64, 1_000_i64), (2_400, 800)] {
+            let contours = PathKind::Sun { adj: 25_000 }
+                .disjoint_contours(w, h)
+                .expect("sun");
+            assert_eq!(contours.len(), 9, "eight rays and the disc");
+            let areas: Vec<f64> = contours.iter().map(|c| signed_area(c)).collect();
+            assert!(
+                areas.iter().all(|a| *a > 0.0) || areas.iter().all(|a| *a < 0.0),
+                "at {w}x{h} the contours disagree on winding: {areas:?}"
+            );
+            // Each ray is a triangle; the disc is a flattened full turn.
+            for (i, c) in contours.iter().take(8).enumerate() {
+                assert_eq!(c.len(), 3, "ray {i} is a triangle");
+            }
+            assert!(contours[8].len() > 16, "the disc is a flattened arc");
+        }
+    }
+
+    /// `sun` has no `ss` term anywhere, so its eight **ray** contours are
+    /// identical in the local frame at every aspect ratio -- the opposite
+    /// of `bentUpArrow`/`stripedRightArrow` above. Asserting the
+    /// invariance directly is what licenses the fixed per-axis fractions;
+    /// if a guide were secretly cross-axis this fails.
+    ///
+    /// The disc is invariant in *shape* but not vertex-for-vertex, and
+    /// the first draft of this test wrongly demanded the latter. Two
+    /// things legitimately vary with the box: the flattening step count
+    /// (`arc_step_60k` samples a physically larger arc more finely), and
+    /// the angular positions of those samples (the true-angle ->
+    /// parametric conversion is identity only when `wr == hr`). What must
+    /// hold at every aspect ratio is that the samples lie on the same
+    /// local circle -- which is what makes the disc an ellipse of radii
+    /// `w*g0/100000` by `h*g0/100000` back in EMU, exactly as the preset
+    /// declares.
+    #[test]
+    fn sun_local_ray_contours_are_aspect_ratio_invariant() {
+        let square = PathKind::Sun { adj: 25_000 }
+            .disjoint_contours(1_000, 1_000)
+            .expect("sq");
+        let wide = PathKind::Sun { adj: 25_000 }
+            .disjoint_contours(3_000, 1_000)
+            .expect("wide");
+        assert_eq!(square.len(), wide.len());
+        for (i, (a, b)) in square.iter().zip(&wide).take(8).enumerate() {
+            assert_eq!(a.len(), b.len(), "ray {i} vertex count");
+            for (j, (p, q)) in a.iter().zip(b).enumerate() {
+                approx(*p, *q, 1e-4, &format!("sun ray {i} vertex {j}"));
+            }
+        }
+        // The disc's radius is `g0 = 50000 - a` of the box on each axis;
+        // at the default that is a quarter, i.e. 0.5 in the local frame.
+        // True on both boxes despite the differing sample counts.
+        for (label, contours) in [("square", &square), ("wide", &wide)] {
+            for &(x, y) in &contours[8] {
+                let r = (f64::from(x).powi(2) + f64::from(y).powi(2)).sqrt();
+                assert!((r - 0.5).abs() < 1e-3, "{label} disc radius {r} wanted 0.5");
+            }
+        }
+    }
+
+    /// The non-zero floor is this preset's one real trap: `pin 12500 adj
+    /// 46875`, unlike the star family's `pin 0`. A `clamp(0, ..)` copied
+    /// from a star arm would let the disc vanish at `adj = 0`.
+    #[test]
+    fn sun_adj_pins_to_a_non_zero_floor_so_the_disc_never_vanishes() {
+        let disc_radius = |adj| {
+            let c = PathKind::Sun { adj }
+                .disjoint_contours(1_000, 1_000)
+                .expect("sun");
+            let (x, y) = c[8][0];
+            (f64::from(x).powi(2) + f64::from(y).powi(2)).sqrt()
+        };
+        // `adj = 0` pins up to 12500, giving `g0 = 37500` -> local 0.75.
+        assert!(
+            (disc_radius(0) - 0.75).abs() < 1e-3,
+            "adj=0 must pin to 12500, not collapse the disc"
+        );
+        assert!((disc_radius(12_500) - 0.75).abs() < 1e-3);
+        // The ceiling 46875 leaves `g0 = 3125` -> local 0.0625.
+        assert!((disc_radius(99_000) - 0.0625).abs() < 1e-3, "pins to 46875");
+    }
+
+    #[test]
+    fn disjoint_contours_is_none_for_other_kinds_and_degenerate_boxes() {
+        assert!(PathKind::Rect.disjoint_contours(100, 100).is_none());
+        assert!(PathKind::Star8 { adj: 37_500 }
+            .disjoint_contours(100, 100)
+            .is_none());
+        assert!(PathKind::Sun { adj: 25_000 }
+            .disjoint_contours(0, 100)
+            .is_none());
+        assert!(PathKind::Sun { adj: 25_000 }
+            .disjoint_contours(100, -1)
+            .is_none());
+        // The disjoint kinds keep their own pieces: no single silhouette.
+        assert!(PathKind::Sun { adj: 25_000 }
+            .shadow_outline(100, 100)
+            .is_none());
+        assert!(PathKind::StripedRightArrow {
+            adj1: 50_000,
+            adj2: 50_000
+        }
+        .shadow_outline(100, 100)
+        .is_none());
     }
 
     /// A straight segment encoded as a cubic must have its control points
