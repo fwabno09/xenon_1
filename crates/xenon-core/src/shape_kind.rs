@@ -123,7 +123,17 @@ pub fn preset_name_kind(prst: &str, av_lst_text: &str) -> PathKind {
         // apex, `(2,2)`→bottom-right) is the identical triangle, just
         // starting from a different vertex in the closed loop — the same
         // three points, same resulting fill.
-        "triangle" | "flowChartExtract" => PathKind::Triangle,
+        // Batch 15: `triangle` resolves its `adj` (the apex's horizontal
+        // position) instead of discarding it. `flowChartExtract` shares
+        // the variant but declares **no `avLst` at all** — its own path
+        // is literally this preset at `adj = 50000` — so it is pinned to
+        // the default rather than reading a guide it never carries.
+        "triangle" => PathKind::Triangle {
+            adj: extract_adj_guide_value(text).unwrap_or(TRIANGLE_DEFAULT_ADJ),
+        },
+        "flowChartExtract" => PathKind::Triangle {
+            adj: TRIANGLE_DEFAULT_ADJ,
+        },
         // Four more no-`avLst` flowchart presets, each its own distinct
         // fixed polygon (verified this round — see
         // `xenon_raster::scene::PathKind`'s own doc comment for each
@@ -351,8 +361,14 @@ pub fn preset_name_kind(prst: &str, av_lst_text: &str) -> PathKind {
         // `<a:avLst>`/`<a:gdLst>`/`<a:pathLst>` this maps onto and the
         // real per-shape `w`/`h` formula `PathKind::arrow_points`
         // evaluates from it.
-        "rightArrow" => PathKind::RightArrow,
-        "leftArrow" => PathKind::LeftArrow,
+        "rightArrow" => PathKind::RightArrow {
+            adj1: extract_named_adj_guide_value(text, "adj1").unwrap_or(ARROW_DEFAULT_ADJ),
+            adj2: extract_named_adj_guide_value(text, "adj2").unwrap_or(ARROW_DEFAULT_ADJ),
+        },
+        "leftArrow" => PathKind::LeftArrow {
+            adj1: extract_named_adj_guide_value(text, "adj1").unwrap_or(ARROW_DEFAULT_ADJ),
+            adj2: extract_named_adj_guide_value(text, "adj2").unwrap_or(ARROW_DEFAULT_ADJ),
+        },
         // Round 6: the `curvedConnector*` family (App K B.9's confirmed
         // `Test_Examples/pptx/lo_oox_curvedConnectors.pptx` bug -- both of
         // its `p:cxnSp` shapes, `curvedConnector5`/`curvedConnector3`,
@@ -518,6 +534,19 @@ const STAR5_DEFAULT_ADJ: i32 = 19_098;
 /// ECMA picks a different default per star preset, and `star4` also has
 /// no `hf`/`vf` stretch at all.
 const STAR4_DEFAULT_ADJ: i32 = 12_500;
+
+/// `triangle`'s own `adj` guide default (`val 50000`) — the apex's
+/// horizontal position as a fraction of `w`, `pin 0 adj 100000`. Also
+/// the value `flowChartExtract` is pinned to, since that preset declares
+/// no `avLst` and its path is this one at exactly the default.
+const TRIANGLE_DEFAULT_ADJ: i32 = 50_000;
+
+/// `rightArrow`/`leftArrow`'s shared `adj1`/`adj2` default (`val 50000`
+/// for both, in both presets). One constant because ECMA genuinely
+/// declares the same literal four times; the two guides still mean
+/// different things (shaft thickness as a fraction of `h`; head length
+/// as a fraction of `ss`).
+const ARROW_DEFAULT_ADJ: i32 = 50_000;
 
 /// `star8`'s own `adj` guide default (`<a:gd name="adj" fmla="val
 /// 37500"/>`), the inner-vertex radius as a fraction of the outer one
@@ -1374,7 +1403,10 @@ mod tests {
     #[test]
     fn prst_geom_kind_reads_triangle() {
         let bag = bag_with(br#"<a:prstGeom prst="triangle"><a:avLst/></a:prstGeom>"#);
-        assert_eq!(prst_geom_kind(&bag), Some(PathKind::Triangle));
+        assert_eq!(
+            prst_geom_kind(&bag),
+            Some(PathKind::Triangle { adj: 50_000 })
+        );
     }
 
     /// `flowChartConnector`/`flowChartDecision` reuse `ellipse`/`diamond`'s
@@ -1448,7 +1480,10 @@ mod tests {
         let sort = bag_with(br#"<a:prstGeom prst="flowChartSort"><a:avLst/></a:prstGeom>"#);
         assert_eq!(prst_geom_kind(&sort), Some(PathKind::Diamond));
         let extract = bag_with(br#"<a:prstGeom prst="flowChartExtract"><a:avLst/></a:prstGeom>"#);
-        assert_eq!(prst_geom_kind(&extract), Some(PathKind::Triangle));
+        assert_eq!(
+            prst_geom_kind(&extract),
+            Some(PathKind::Triangle { adj: 50_000 })
+        );
     }
 
     /// Round-3 addition, same "pins each preset name to its *own
@@ -1747,9 +1782,21 @@ mod tests {
     #[test]
     fn prst_geom_kind_reads_the_round5_arrow_presets_to_their_own_distinct_kind() {
         let right = bag_with(br#"<a:prstGeom prst="rightArrow"><a:avLst/></a:prstGeom>"#);
-        assert_eq!(prst_geom_kind(&right), Some(PathKind::RightArrow));
+        assert_eq!(
+            prst_geom_kind(&right),
+            Some(PathKind::RightArrow {
+                adj1: 50_000,
+                adj2: 50_000
+            })
+        );
         let left = bag_with(br#"<a:prstGeom prst="leftArrow"><a:avLst/></a:prstGeom>"#);
-        assert_eq!(prst_geom_kind(&left), Some(PathKind::LeftArrow));
+        assert_eq!(
+            prst_geom_kind(&left),
+            Some(PathKind::LeftArrow {
+                adj1: 50_000,
+                adj2: 50_000
+            })
+        );
     }
 
     /// Round-6 addition: `curvedConnector2` has no `avLst` at all (like
@@ -2097,7 +2144,13 @@ mod tests {
             at: at(),
         };
         let kinds = slide_path_kinds(&tree);
-        assert_eq!(kinds, vec![(ObjectId::from_key("p#2"), PathKind::Triangle)]);
+        assert_eq!(
+            kinds,
+            vec![(
+                ObjectId::from_key("p#2"),
+                PathKind::Triangle { adj: 50_000 }
+            )]
+        );
     }
 
     /// A picture with no `p:spPr` at all (legal -- `Picture::sp_pr` is
@@ -2158,7 +2211,10 @@ mod tests {
         assert_eq!(
             kinds,
             vec![
-                (ObjectId::from_key("a#1"), PathKind::Triangle),
+                (
+                    ObjectId::from_key("a#1"),
+                    PathKind::Triangle { adj: 50_000 }
+                ),
                 (ObjectId::from_key("a#3"), PathKind::Diamond),
                 (ObjectId::from_key("a#4"), PathKind::RightTriangle),
                 (ObjectId::from_key("a#6"), PathKind::Ellipse),

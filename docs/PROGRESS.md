@@ -4,6 +4,112 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-fifty-ninth run** (branch `fleet/group1`): **`triangle`,
+  `rightArrow` and `leftArrow` now resolve their adjustments** instead of
+  discarding them — a class of defect the name-based gap survey cannot
+  see, plus a **near-miss regression that only the full test suite
+  caught**.
+
+  **The invisible class.** A preset that is *mapped* counts as
+  implemented, so a survey keyed on preset name reports it done even when
+  every authored `adj` is silently dropped. `PathKind::Triangle` was a
+  unit variant with a hardcoded apex; `RightArrow`/`LeftArrow` hardcoded
+  both of theirs. Group 2 surfaced it on `lo_sd_ooxtheme` with unusually
+  clean evidence — the taper widths matched PowerPoint **exactly** at
+  every row (70px, 44px, 8px) while the apex sat in the wrong column,
+  which is the precise signature of correct geometry driven by a missing
+  parameter.
+
+  **Censused the whole corpus for the class** (`fleet/adj_census.py`,
+  3494 slide/layout/master parts): for every preset some fixture authors
+  a **non-default** adjustment for, does this branch's variant carry a
+  parameter? Result — **three** gaps, not two: `triangle` (9 instances),
+  `rightArrow` (2) and **`leftArrow` (1)**, which the hand-off had not
+  flagged. Everything else that authors a non-default `adj` already
+  carries one (`hexagon` 72, `roundRect` 21, `wedgeRoundRectCallout` 14,
+  `pie` 9, `corner`, `bentConnector3/5`, `bentUpArrow`, `star8`,
+  `curvedConnector3/5`, `snip2SameRect`, `cloudCallout`). The census
+  guards two traps by construction: comments are stripped before the
+  match arms are parsed, and **a known unit variant and a known carrying
+  variant are both asserted before any result is trusted** — which is
+  what caught the parser silently dropping `"triangle"` from the
+  or-pattern `"triangle" | "flowChartExtract" =>` on the first run.
+
+  **`triangle`'s adj lives in a slideLayout and a slideMaster, not in any
+  slide.** My first locator scanned `ppt/slides/` only and found nothing,
+  which would have read as "no instances" had the census not already
+  disagreed. That is also why it renders on every slide using the layout.
+
+  **Generated ground truth for all four affected fixtures** (`lo_sd_
+  ooxtheme` s1, `poi_ArtisticEffectSample` s1/s2, `ecodesign` s22), so
+  every gap became measurable rather than argued.
+
+  | fixture | before | after |
+  |---|---|---|
+  | `lo_sd_ooxtheme_s1` (triangle) | 18.73 | **6.19** |
+  | `ecodesign_s21` (leftArrow) | 63.58 | 63.37 |
+  | `ecodesign_s22` (rightArrow) | 9.32 | 9.32 |
+  | `poi_ArtisticEffectSample_s1/s2` | 14.74 / 138.98 | 14.74 / 138.93 |
+
+  `lo_sd_ooxtheme_s1` is a **3x improvement** (SSIM 0.9342 → 0.9548,
+  coverage 92.23% → 96.09%). `ecodesign_s22` is *correctly* unchanged:
+  its `rightArrow` authors `adj2=49863` against a default of `50000`, a
+  0.27% difference with no pixel consequence — a fixture that must not
+  move, and did not. `ArtisticEffectSample_s2` sits at 138.93 for
+  unrelated reasons (coverage 8.79%: almost nothing on that slide is
+  painted at all).
+
+  **The near-miss, which is the part worth keeping.** Between making
+  `polygon_points` return `None` for `Triangle` and adding it to the
+  `adj`-aware arm, I left it listed in **both** arms of `paint_scene`'s
+  match. The generic arm comes first, so `triangle` resolved to
+  `polygon_points()` → `None` → `unwrap_or(&[])` → **painted nothing at
+  all**. `lo_sd_ooxtheme_s1` went 18.73 → **25.16**, worse than before
+  the fix, on the very fixture the fix targeted.
+
+  **304 unit tests passed throughout.** They exercise the geometry
+  accessors, which were correct the whole time; nothing in that layer can
+  observe which match arm the renderer picks. What caught it was
+  measuring against ground truth and then *looking at the image* — the
+  triangle had vanished from its own bounding box, which is not a
+  wrong-apex signature but a nothing-painted one.
+
+  **The repo's own suite would also have caught it, and I verified that
+  rather than assuming**: re-introducing the bug and running
+  `preset_geometry_shapes` fails at
+  `real_pptx_bytes_render_each_new_preset_as_its_own_distinct_shape`
+  line 339, "triangle: base center filled". So the coverage existed —
+  **I had simply run `-p xenon-raster --lib` after a change that crossed
+  crates.** The lesson is not "add a test"; it is that a narrow test
+  target after a cross-crate change is worth no more than the crates it
+  covers. `unwrap_or(&[])` is what made the failure silent, and its
+  comment now says so.
+
+  **One disclosed consequence of moving `triangle` between match arms**:
+  the generic arm paints `soft_edge_fill` and the `adj`-aware one does
+  not, so a `triangle` carrying `a:softEdge` would lose that blur. It
+  joins the `RoundRect`/arrow-preset soft-edge gap the module already
+  documents rather than opening a new one, and it is unreachable here --
+  **0 of 135 triangle/arrow shapes across 5834 slide, layout and master
+  parts carry `a:softEdge`**. Checked, because the premise "nothing else
+  uses that branch" is exactly the kind I got wrong earlier this session.
+
+  **Cross-group surface, flagged as requested**: `PathKind::Triangle`,
+  `RightArrow` and `LeftArrow` change from unit variants to
+  `{ adj }`/`{ adj1, adj2 }`. Both siblings build against this enum.
+  Group 2 declined the change for exactly that reason; both were standing
+  by at the time of writing. Every in-tree construction site was updated
+  (11 across two crates); `flowChartExtract` shares `Triangle` but
+  declares **no `avLst`**, and its own path is this preset at `adj =
+  50000`, so it is pinned to the default rather than reading a guide it
+  never carries.
+
+  **Still open, and now sized**: `chevron` (6 non-default instances) is
+  unmapped on *this* branch but carries `adj` on Group 2's — that is
+  branch skew, not a corpus gap, and the census labels it as such rather
+  than reporting an 18-instance phantom. `homePlate` (3) is reserved to
+  Group 3. `arc`, `wedgeRectCallout`, `rightBrace` remain unmapped here.
+
 - **Hundred-fifty-eighth run** (branch `fleet/group1`): no new geometry.
   **Two of my own claims tested and found wrong** — one an estimator
   correction I had accepted, one a justification I had written into three

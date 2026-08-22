@@ -1112,7 +1112,6 @@ fn paint_scene(
             }
             PathKind::Diamond
             | PathKind::RightTriangle
-            | PathKind::Triangle
             | PathKind::FlowChartInputOutput
             | PathKind::FlowChartManualOperation
             | PathKind::FlowChartPreparation
@@ -1128,10 +1127,14 @@ fn paint_scene(
                 // The straight-edge polygon inscribed in `quad`'s true
                 // parallelogram (RN-REQ-16 extended to these presets the
                 // same way it already covers `Ellipse`) — `polygon_points`
-                // is `None` only for `Rect`/`Ellipse`/`RoundRect`, none of
-                // which ever reach this arm (each has its own arm above/
-                // below), so this is always `Some` here; an empty slice
-                // degrades to painting nothing rather than panicking.
+                // is `None` for `Rect`/`Ellipse`/`RoundRect` and for every
+                // `adj`-bearing kind (`triangle` joined that set when it
+                // stopped discarding its adjustment), none of which reach
+                // this arm -- each has its own arm above/below. An empty
+                // slice degrades to painting nothing rather than
+                // panicking, which is precisely how listing a kind in two
+                // arms fails: silently, and only in the render, since the
+                // geometry accessors keep returning the right vertices.
                 let points = kind.polygon_points().unwrap_or(&[]);
                 if let Some((fill, rad_emu)) = soft_edge_fill {
                     // The straight-edge polygon's own *true* device-space
@@ -1218,7 +1221,7 @@ fn paint_scene(
                     backend.stroke_quad_round_rect(&quad, radius_pct, stroke, width_px, style);
                 }
             }
-            PathKind::RightArrow | PathKind::LeftArrow => {
+            PathKind::RightArrow { .. } | PathKind::LeftArrow { .. } => {
                 // A real per-shape `w`/`h` formula, not a fixed point
                 // list (`PathKind::arrow_points`'s own doc comment has
                 // the full fetched-formula derivation) — `local_ext` is
@@ -1431,6 +1434,20 @@ fn paint_scene(
             // 20-vertex one that weaves through both bars and the
             // slash rather than tracing a simple inset.
             | PathKind::MathNotEqual { .. }
+            // Batch 15: `triangle` moves here from the generic
+            // `polygon_points` arm. It is aspect-ratio independent, but
+            // it carries an `adj` this engine used to discard, and this
+            // arm is where `adj`-bearing straight-edge polygons live.
+            //
+            // One disclosed consequence of the move: the generic arm
+            // above paints `soft_edge_fill` and this one does not, so a
+            // `triangle` carrying `a:softEdge` would lose that blur. It
+            // joins the `RoundRect`/arrow-preset soft-edge gap this
+            // module already documents rather than opening a new one, and
+            // it is unreachable on this corpus -- 0 of 135
+            // triangle/arrow shapes across 5834 slide, layout and master
+            // parts carry `a:softEdge`. Measured, not assumed.
+            | PathKind::Triangle { .. }
             // Batch 13: `bentUpArrow` joins unchanged — one nine-vertex
             // straight-edge contour, and `ss`-dependent on *both* axes,
             // which is exactly what this arm's `local_ext` is for.

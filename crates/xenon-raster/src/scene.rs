@@ -375,12 +375,36 @@ pub enum PathKind {
     /// centered — appearance; PowerPoint's own default "Triangle"
     /// AutoShape). This preset *does* carry an adjustable guide (the
     /// apex's horizontal position), unlike [`Self::Diamond`]/[`Self::
-    /// RightTriangle`], but the default is unambiguous and universally
-    /// recognized, so this slice paints exactly that default rather than
-    /// leaving `triangle` unrecognized — a non-default `adj` (not
-    /// resolved anywhere in this engine yet) still renders as this
-    /// default apex position, not a fabricated non-default one.
-    Triangle,
+    /// RightTriangle`], and it is now **resolved** rather than pinned to
+    /// the default.
+    ///
+    /// This variant used to be a unit one, and that is a failure mode
+    /// worth naming: the preset was mapped, so a gap survey that
+    /// classifies by preset *name* counted it as done, while every
+    /// authored `adj` was silently discarded. Group 2's evidence on
+    /// `lo_sd_ooxtheme` is what surfaced it — the taper widths matched
+    /// PowerPoint exactly at every row (70px, 44px, 8px) while the apex
+    /// sat in the wrong column, which is precisely the signature of
+    /// correct geometry driven by a missing parameter.
+    ///
+    /// Source: `a = pin 0 adj 100000`, `x2 = */ w a 100000`, path
+    /// `(l,b) -> (x2,t) -> (r,b)`. So the apex slides along the whole top
+    /// edge: `adj=0` is a right triangle with the apex top-left,
+    /// `50000` the familiar centred isoceles, `100000` apex top-right.
+    /// A plain `w` fraction with no `ss` term, so it is aspect-ratio
+    /// independent — but it is `adj`-dependent, which is why it can no
+    /// longer live in [`Self::polygon_points`]' `'static` table and
+    /// moves to [`Self::inset_polygon_points`].
+    ///
+    /// `flowChartExtract` shares this variant and has **no `avLst` at
+    /// all**; its own path is `(l,b) (hc,t) (r,b)`, i.e. exactly this
+    /// preset at `adj = 50000`, so the mapping pins it to that default.
+    Triangle {
+        /// ECMA's own `adj` in raw Pct1000 units (default `50000`), the
+        /// apex's horizontal position as a fraction of `w`; clamped
+        /// `pin 0 adj 100000` at evaluation time.
+        adj: i32,
+    },
     /// `prstGeom prst="flowChartInputOutput"` (the "Input/Output"
     /// flowchart parallelogram) — no `avLst`; verified vertices (`<a:path
     /// w="5" h="5">`, this module's own doc comment): `(0,5)`→bottom-left,
@@ -1322,21 +1346,37 @@ pub enum PathKind {
     /// formula rather than a fixed local-frame point list (see the
     /// module docs' round-5 note for the full fetched-formula account
     /// and why `diamond`-style fixed fractions cannot be exact here).
-    /// At the only reachable adjustment (`adj1=adj2=50000`, unresolved
-    /// elsewhere in this engine — same posture as [`Self::Triangle`]):
-    /// a shaft rectangle spanning the left `w - ss/2` of the box at
-    /// half the box's own height (vertically centered), plus a full-
-    /// height triangular arrowhead over the rightmost `ss/2`, tapering
-    /// to a point at the box's right-center edge, where `ss = min(w,
-    /// h)`. See [`Self::arrow_points`] for the exact seven-vertex
-    /// closed form.
-    RightArrow,
+    /// Both adjustments are now **resolved**; this variant was a unit
+    /// one for the same reason [`Self::Triangle`]'s was, and was found
+    /// the same way.
+    ///
+    /// Source: `maxAdj2 = */ 100000 w ss`, `a1 = pin 0 adj1 100000`,
+    /// `a2 = pin 0 adj2 maxAdj2`, `dy1 = */ h a1 200000` (shaft
+    /// half-height, an `h` fraction), `dx1 = */ ss a2 100000` (head
+    /// length, an `ss` fraction under a `w`-over-`ss` ceiling). At the
+    /// defaults this is the familiar shaft over the left `w - ss/2` at
+    /// half the box height plus a full-height head over the rightmost
+    /// `ss/2`. See [`Self::arrow_points`] for the seven-vertex form.
+    RightArrow {
+        /// `adj1` (default `50000`), the shaft's thickness as a fraction
+        /// of `h`; `pin 0 adj1 100000`.
+        adj1: i32,
+        /// `adj2` (default `50000`), the head's length as a fraction of
+        /// `ss`; `pin 0 adj2 maxAdj2` with `maxAdj2 = */ 100000 w ss`.
+        adj2: i32,
+    },
     /// `prstGeom prst="leftArrow"` — the exact horizontal mirror of
     /// [`Self::RightArrow`] (independently fetched and verified as such,
     /// not assumed — see the module docs' round-5 note): shaft on the
     /// right `w - ss/2`, full-height arrowhead over the leftmost `ss/2`,
-    /// tapering to a point at the box's left-center edge.
-    LeftArrow,
+    /// tapering to a point at the box's left-center edge. Carries the
+    /// same two adjustments as its mirror, with the same meanings.
+    LeftArrow {
+        /// `adj1` (default `50000`), shaft thickness as a fraction of `h`.
+        adj1: i32,
+        /// `adj2` (default `50000`), head length as a fraction of `ss`.
+        adj2: i32,
+    },
     /// `prstGeom prst="curvedConnector2"` — round 6's addition, and this
     /// module's first *open, never-filled* path kind: every
     /// `curvedConnector*` preset's own real `<a:pathLst><a:path
@@ -1912,8 +1952,8 @@ impl PathKind {
             PathKind::Rect
             | PathKind::Ellipse
             | PathKind::RoundRect { .. }
-            | PathKind::RightArrow
-            | PathKind::LeftArrow
+            | PathKind::RightArrow { .. }
+            | PathKind::LeftArrow { .. }
             | PathKind::CurvedConnector2
             | PathKind::CurvedConnector3 { .. }
             | PathKind::CurvedConnector4 { .. }
@@ -1962,6 +2002,9 @@ impl PathKind {
             | PathKind::NotchedRightArrow { .. }
             | PathKind::MathNotEqual { .. }
             | PathKind::BentUpArrow { .. }
+            // `adj`-dependent, so no longer a `'static` list — see
+            // [`Self::Triangle`] for why it moved.
+            | PathKind::Triangle { .. }
             // `adj`-parameterised but separable — see
             // [`Self::star_points`].
             | PathKind::Star8 { .. }
@@ -1984,7 +2027,6 @@ impl PathKind {
             // bottom-left.
             PathKind::RightTriangle => Some(&[(-1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)]),
             // Apex top-center, then bottom-right, then bottom-left.
-            PathKind::Triangle => Some(&[(0.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]),
             // Bottom-left, top-left (20% in), top-right, bottom-right
             // (20% in) — this variant's own doc comment has the verified
             // path-space source coordinates this is derived from.
@@ -2152,6 +2194,7 @@ impl PathKind {
             return None; // degenerate box: no well-defined ss/w, ss/h fraction.
         }
         let ss = w.min(h) as f64;
+        let hf = h as f64;
         let w = w as f64;
         // k = ss/w = the arrowhead's own length as a fraction of the
         // full width -- the term that makes this pair genuinely
@@ -2159,29 +2202,47 @@ impl PathKind {
         // the head fills the whole right/left half; k = h/w < 1 for a
         // landscape box, where the head is narrower than half the
         // width).
-        let k = (ss / w) as f32;
+        // Resolved from `adj2` now, not pinned to the default: the
+        // preset's `dx1 = */ ss a2 100000` over the box width, doubled
+        // for the local frame's [-1,1] span. `maxAdj2 = */ 100000 w ss`
+        // is a `w`-over-`ss` ceiling, so on a wide box the head may
+        // legitimately be longer than `100000` of `ss` would allow on a
+        // square one.
+        let (a1, a2) = match self {
+            PathKind::RightArrow { adj1, adj2 } | PathKind::LeftArrow { adj1, adj2 } => (
+                f64::from(adj1).clamp(0.0, 100_000.0),
+                f64::from(adj2).clamp(0.0, 100_000.0 * w / ss),
+            ),
+            _ => return None,
+        };
+        #[allow(clippy::cast_possible_truncation)]
+        let k = (2.0 * ss * a2 / (100_000.0 * w)) as f32;
+        // `dy1 = */ h a1 200000` -> local half-height `a1/100000`.
+        #[allow(clippy::cast_possible_truncation)]
+        let t = (a1 / 100_000.0) as f32;
+        let _ = hf;
         // dy/h = 1/4 always (independent of aspect ratio: both presets'
         // fetched dy1 divides by h itself, not ss), so the shaft's own
         // half-height in local-frame units is a fixed -0.5/+0.5 (matches
         // hd2's own local-frame value being +-1, scaled by the fetched
         // a1=50000/200000 = 1/4 -> +-0.5) regardless of k.
         match self {
-            PathKind::RightArrow => Some([
-                (-1.0, -0.5),
-                (1.0 - k, -0.5),
+            PathKind::RightArrow { .. } => Some([
+                (-1.0, -t),
+                (1.0 - k, -t),
                 (1.0 - k, -1.0),
                 (1.0, 0.0),
                 (1.0 - k, 1.0),
-                (1.0 - k, 0.5),
-                (-1.0, 0.5),
+                (1.0 - k, t),
+                (-1.0, t),
             ]),
-            PathKind::LeftArrow => Some([
+            PathKind::LeftArrow { .. } => Some([
                 (-1.0, 0.0),
                 (k - 1.0, -1.0),
-                (k - 1.0, -0.5),
-                (1.0, -0.5),
-                (1.0, 0.5),
-                (k - 1.0, 0.5),
+                (k - 1.0, -t),
+                (1.0, -t),
+                (1.0, t),
+                (k - 1.0, t),
                 (k - 1.0, 1.0),
             ]),
             _ => None,
@@ -2798,6 +2859,14 @@ impl PathKind {
                     lf(0.0, hf),
                 ])
             }
+            PathKind::Triangle { adj } => {
+                // `a = pin 0 adj 100000`, `x2 = */ w a 100000`. A plain
+                // `w` fraction — no `ss` term — so this is aspect-ratio
+                // independent, and it sits here only because it is
+                // `adj`-dependent.
+                let x2 = wf * f64::from(adj.clamp(0, 100_000)) / 100_000.0;
+                Some(vec![lf(0.0, hf), lf(x2, 0.0), lf(wf, hf)])
+            }
             PathKind::BentUpArrow { adj1, adj2, adj3 } => {
                 // All three guides are plain `pin 0 adjN 50000` — no
                 // derived ceiling couples them, unlike `HalfFrame` below.
@@ -3194,9 +3263,12 @@ impl PathKind {
             | PathKind::StripedRightArrow { .. }
             | PathKind::Sun { .. }
             | PathKind::CloudCallout { .. } => None,
-            PathKind::RightArrow | PathKind::LeftArrow => {
+            PathKind::RightArrow { .. } | PathKind::LeftArrow { .. } => {
                 self.arrow_points(w, h).map(|p| p.to_vec())
             }
+            // Was covered by the `_ => polygon_points()` fallback while
+            // it was a unit variant; now it has a parameter to resolve.
+            PathKind::Triangle { .. } => self.inset_polygon_points(w, h),
             PathKind::Star5 { .. } | PathKind::Star4 { .. } | PathKind::Star8 { .. } => {
                 self.star_points()
             }
@@ -4455,7 +4527,10 @@ mod tests {
         // Deliberately not in document order, and deliberately omitting
         // "a#3" (which must default to Rect).
         let kinds = [
-            (ObjectId::from_key("a#4"), PathKind::Triangle),
+            (
+                ObjectId::from_key("a#4"),
+                PathKind::Triangle { adj: 50_000 },
+            ),
             (ObjectId::from_key("a#1"), PathKind::Diamond),
             (ObjectId::from_key("a#2"), PathKind::RightTriangle),
         ];
@@ -4474,7 +4549,7 @@ mod tests {
                 PathKind::Diamond,
                 PathKind::RightTriangle,
                 PathKind::Rect,
-                PathKind::Triangle,
+                PathKind::Triangle { adj: 50_000 },
             ],
             "each shape must keep its own document position and its own \
              specific kind, not the first/last kinds-table entry applied \
@@ -4562,9 +4637,17 @@ mod tests {
             PathKind::RightTriangle.polygon_points(),
             Some([(-1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)].as_slice())
         );
+        // `triangle` deliberately no longer has a `'static` vertex list:
+        // it resolves its `adj`, so its vertices depend on a parameter.
+        // The default-adjustment shape is unchanged, and is asserted
+        // through its new home instead.
+        assert_eq!(PathKind::Triangle { adj: 50_000 }.polygon_points(), None);
         assert_eq!(
-            PathKind::Triangle.polygon_points(),
-            Some([(0.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].as_slice())
+            PathKind::Triangle { adj: 50_000 }
+                .inset_polygon_points(1_000, 1_000)
+                .as_deref(),
+            Some([(-1.0, 1.0), (0.0, -1.0), (1.0, 1.0)].as_slice()),
+            "the centred apex must survive the move verbatim"
         );
     }
 
@@ -4709,7 +4792,14 @@ mod tests {
             None,
             "a non-curve kind has no curve_points representation"
         );
-        assert_eq!(PathKind::RightArrow.curve_points(100, 100), None);
+        assert_eq!(
+            PathKind::RightArrow {
+                adj1: 50_000,
+                adj2: 50_000
+            }
+            .curve_points(100, 100),
+            None
+        );
     }
 
     /// `curvedConnector2` STRUCTURE, not just "returns `Some`": its own
@@ -5486,6 +5576,107 @@ mod tests {
                 "no NaN from the guide chain"
             );
         }
+    }
+
+    /// The apex must actually MOVE with `adj`. The old unit variant
+    /// passed every geometry test there was, because the geometry was
+    /// right -- it was the parameter that never arrived. So this asserts
+    /// the parameter's effect, not the shape.
+    ///
+    /// `lo_sd_ooxtheme`'s layout authors `adj=100000`, which is why the
+    /// taper widths there matched PowerPoint exactly while the apex sat
+    /// in the wrong column.
+    #[test]
+    fn triangle_apex_slides_across_the_top_edge_with_adj() {
+        let apex = |adj| {
+            PathKind::Triangle { adj }
+                .inset_polygon_points(1_000, 1_000)
+                .expect("triangle")[1]
+        };
+        // Local frame: -1 is the left edge, +1 the right.
+        assert!((apex(0).0 + 1.0).abs() < 1e-5, "adj=0 -> apex top-left");
+        assert!(apex(50_000).0.abs() < 1e-5, "adj=50000 -> apex centred");
+        assert!(
+            (apex(100_000).0 - 1.0).abs() < 1e-5,
+            "adj=100000 -> apex top-right"
+        );
+        // `pin 0 adj 100000`.
+        assert_eq!(apex(-20_000), apex(0), "negative pins to 0");
+        assert_eq!(apex(250_000), apex(100_000), "over-large pins to 100000");
+        // The base corners never move, whatever the apex does.
+        for adj in [0, 50_000, 100_000] {
+            let p = PathKind::Triangle { adj }
+                .inset_polygon_points(1_000, 1_000)
+                .expect("triangle");
+            assert_eq!(p.len(), 3);
+            assert_eq!((p[0], p[2]), ((-1.0, 1.0), (1.0, 1.0)), "base is fixed");
+            assert!((p[1].1 + 1.0).abs() < 1e-5, "apex rides the top edge");
+        }
+        // Pure `w` fraction: no `ss` term, so the local shape is the
+        // same on any box. This is what licenses the fixed fractions.
+        assert_eq!(
+            PathKind::Triangle { adj: 100_000 }.inset_polygon_points(4_000, 1_000),
+            PathKind::Triangle { adj: 100_000 }.inset_polygon_points(1_000, 4_000),
+            "triangle is aspect-ratio independent"
+        );
+    }
+
+    /// `rightArrow`/`leftArrow` likewise. `adj1` is an `h` fraction and
+    /// `adj2` an `ss` fraction under a `w`-over-`ss` ceiling, so the
+    /// dangerous case is a **wide** box where the two units diverge.
+    #[test]
+    fn arrow_shaft_and_head_follow_their_own_adjustments() {
+        let (w, h) = (4_000_i64, 1_000_i64);
+        let ra = |a1, a2| {
+            PathKind::RightArrow { adj1: a1, adj2: a2 }
+                .arrow_points(w, h)
+                .expect("rightArrow")
+        };
+        // Defaults reproduce the previously hardcoded shape exactly, so
+        // this change cannot have moved any already-correct instance.
+        let d = ra(50_000, 50_000);
+        let ss = w.min(h) as f64;
+        let k = 2.0 * ss * 50_000.0 / (100_000.0 * w as f64);
+        assert!(
+            (f64::from(d[1].0) - (1.0 - k)).abs() < 1e-5,
+            "default head length"
+        );
+        assert!(
+            (f64::from(d[0].1) + 0.5).abs() < 1e-5,
+            "default shaft half-height"
+        );
+        // adj1 drives shaft thickness only.
+        let thin = ra(20_000, 50_000);
+        assert!(
+            (f64::from(thin[0].1) + 0.2).abs() < 1e-5,
+            "adj1 -> +-a1/100000"
+        );
+        assert_eq!(thin[1].0, d[1].0, "adj1 must not move the head");
+        // adj2 drives head length only, in `ss` units -- a `w`-fraction
+        // misreading would be 4x off on this box.
+        let short = ra(50_000, 25_000);
+        let want = 1.0 - 2.0 * ss * 25_000.0 / (100_000.0 * w as f64);
+        assert!(
+            (f64::from(short[1].0) - want).abs() < 1e-5,
+            "adj2 is an ss fraction: got {} wanted {want}",
+            short[1].0
+        );
+        assert_eq!(short[0].1, d[0].1, "adj2 must not move the shaft");
+        // `maxAdj2 = */ 100000 w ss` lets a wide box exceed 100000.
+        let long = ra(50_000, 400_000);
+        assert!(
+            (f64::from(long[1].0) + 1.0).abs() < 1e-4,
+            "at the ceiling the head fills the box: {}",
+            long[1].0
+        );
+        // leftArrow mirrors it.
+        let la = PathKind::LeftArrow {
+            adj1: 50_000,
+            adj2: 25_000,
+        }
+        .arrow_points(w, h)
+        .expect("leftArrow");
+        assert!((f64::from(la[1].0) + want).abs() < 1e-5, "mirrored head");
     }
 
     #[test]
@@ -6384,15 +6575,23 @@ mod tests {
     fn shadow_outline_covers_presets_this_branch_did_not_author() {
         for kind in [
             PathKind::Diamond,
-            PathKind::Triangle,
+            PathKind::Triangle { adj: 50_000 },
             PathKind::Pentagon,
             PathKind::FlowChartPunchedCard,
         ] {
             let pts = kind.shadow_outline(1_000, 1_000).expect("outline");
             assert!(pts.len() >= 3, "{kind:?} must have a real silhouette");
+            // Whichever accessor the kind fills through -- `triangle`
+            // moved to the `adj`-aware one when it stopped discarding
+            // its adjustment, and the property under test is that the
+            // shadow follows the fill, not which table holds it.
+            let fill = kind
+                .polygon_points()
+                .map(<[(f32, f32)]>::to_vec)
+                .or_else(|| kind.inset_polygon_points(1_000, 1_000))
+                .expect("a fill outline");
             assert_eq!(
-                pts,
-                kind.polygon_points().expect("fixed list").to_vec(),
+                pts, fill,
                 "{kind:?}'s shadow must follow the same vertices it fills"
             );
         }
@@ -7031,7 +7230,10 @@ mod tests {
             PathKind::Rect,
             PathKind::Ellipse,
             PathKind::Diamond,
-            PathKind::RightArrow,
+            PathKind::RightArrow {
+                adj1: 50_000,
+                adj2: 50_000,
+            },
             PathKind::CurvedConnector2,
             PathKind::Snip1Rect { adj: 16_667 },
         ] {
