@@ -642,6 +642,47 @@ pub enum PathKind {
         /// evaluation time.
         adj: i32,
     },
+    /// `prstGeom prst="noSmoking"` — the prohibition sign: a ring with a
+    /// diagonal bar across it. The third and most involved consumer of
+    /// [`Self::ring_contours`], and the one that shows why the
+    /// multi-contour primitive was worth building: its `<a:pathLst>` is
+    /// **three** sub-paths, an outer ellipse and *two* separate lens
+    /// contours, all in one path.
+    ///
+    /// Source `<a:gdLst>` (the interesting part): `a = pin 0 adj 50000`
+    /// (default `18750`), `dr = */ ss a 100000`, `iwd2 = +- wd2 0 dr`,
+    /// `ihd2 = +- hd2 0 dr`; then `ang = at2 w h` (the box's own
+    /// diagonal, which is the direction the bar runs), `n` the inner
+    /// ellipse's polar radius along that diagonal via the
+    /// `ct`/`st`/`m = mod ct st 0`/`n = */ iwd2 ihd2 m` chain,
+    /// `dang = at2 n drd2` the bar's angular half-width subtended at that
+    /// radius, `swAng = +- -10800000 dang2 0` and
+    /// `stAng1 = +- t3 0 dang`, `stAng2 = +- stAng1 0 cd2`.
+    ///
+    /// Path: the full outer ellipse `close`d; then `moveTo (x1,y1)`,
+    /// `arcTo iwd2 ihd2 stAng1 swAng`, `close`; then the same from
+    /// `(x2,y2)` at `stAng2` — the antipodal lens. `swAng` is negative,
+    /// so both lenses wind against the outer ellipse and cut into it,
+    /// and each `close` supplies the straight chord that is the bar's
+    /// own edge.
+    ///
+    /// Confirmed against the real export (`Test_Examples/pptx/
+    /// lo_sd_tdf114848.pptx` slide 3): on that `1271590 x 1200152` box
+    /// the bar runs top-left to bottom-right at `ang ≈ 43.3°` (screen
+    /// y-down) with the two cut-away lenses upper-right and lower-left,
+    /// which is what `stAng1 ≈ 27.4°` and `stAng1 - 180°` produce.
+    ///
+    /// Unlike [`Self::Pie`], whose angles arrive from the file as exact
+    /// 60000ths, this preset *derives* two angles from geometry — the
+    /// only genuine arctangent in this family. See [`at2_60k`] for how
+    /// that is resolved against the sine table rather than libm.
+    NoSmoking {
+        /// ECMA's own `adj` in raw Pct1000 units (default `18750`), the
+        /// ring width as a fraction of `ss` — which also sets the bar's
+        /// width, since the bar is `dr` wide too. `pin 0 adj 50000` at
+        /// evaluation time.
+        adj: i32,
+    },
     /// `prstGeom prst="bentConnector3"` — an open, **stroke-only**
     /// three-segment elbow connector (`<a:path fill="none">`, straight
     /// `lnTo`s only), carrying one `adj1` guide (ECMA default `50000`)
@@ -1139,6 +1180,64 @@ fn arc_step_60k(wr: f64, hr: f64) -> i32 {
     steps * TABLE_STEP_60K
 }
 
+/// `at2` — DrawingML's own two-argument arctangent guide — as an exact
+/// multiple of [`TABLE_STEP_60K`], resolved by searching
+/// `sincos_60kdeg`'s own table instead of calling libm's `atan2`.
+///
+/// [`PathKind::Pie`] needs no inverse trig at all: its angles arrive from
+/// the file as exact 60000ths, and [`ellipse_arc_point`]'s closed form
+/// handles the parametric conversion. [`PathKind::NoSmoking`] is
+/// different — it *derives* two angles from the shape's geometry
+/// (`ang = at2 w h` and `dang = at2 n drd2`), so an arctangent genuinely
+/// has to be evaluated. Rather than reach for `f64::atan2`, whose
+/// last-bit result is not guaranteed identical across platforms, this
+/// returns the table entry whose own direction vector has the largest dot
+/// product with `(x, y)` — the nearest representable angle, found with
+/// nothing but multiplies and comparisons, and therefore bit-identical
+/// everywhere (this engine's determinism rule).
+///
+/// **Disclosed approximation**: the result is quantized to `0.25°`, so a
+/// derived angle can be off by at most `0.125°`. On the driving fixture
+/// that moves a bar edge by under `0.2` device px — below the chord
+/// flattening [`ARC_MAX_STEP_60K`] already accepts. Ties keep the lower
+/// angle (the scan uses a strict `>`), so the choice is deterministic
+/// rather than dependent on iteration order.
+fn at2_60k(x: f64, y: f64) -> i32 {
+    let inv = 1.0 / FX_ONE as f64;
+    let mut best_k = 0;
+    let mut best_dot = f64::NEG_INFINITY;
+    for k in 0..(FULL_TURN_60K / TABLE_STEP_60K) {
+        let (sin_fx, cos_fx) = sincos_60kdeg(k * TABLE_STEP_60K);
+        let dot = x * (cos_fx as f64 * inv) + y * (sin_fx as f64 * inv);
+        if dot > best_dot {
+            best_dot = dot;
+            best_k = k;
+        }
+    }
+    best_k * TABLE_STEP_60K
+}
+
+/// The polar radius of the ellipse with radii `(wr, hr)` in **true**
+/// direction `theta_60k` — i.e. how far its boundary is from its center
+/// along that ray. The `ct`/`st`/`m = mod ct st 0`/`n = */ wr hr m` guide
+/// chain that `noSmoking` (and `funnel`) spell out longhand, which is
+/// just `wr·hr / hypot(hr·cos θ, wr·sin θ)`.
+///
+/// Distinct from [`ellipse_arc_point`], which returns a *direction* on
+/// the unit circle; this returns a *length* in the caller's own units.
+fn ellipse_polar_radius(wr: f64, hr: f64, theta_60k: i32) -> f64 {
+    let (sin_fx, cos_fx) = sincos_60kdeg(theta_60k);
+    let inv = 1.0 / FX_ONE as f64;
+    let ct = hr * (cos_fx as f64 * inv);
+    let st = wr * (sin_fx as f64 * inv);
+    let m = (ct * ct + st * st).sqrt();
+    if m > 0.0 {
+        wr * hr / m
+    } else {
+        0.0
+    }
+}
+
 /// An elliptical arc flattened into chords, in the shared centered
 /// `[-1,1]^2` local frame — the arc primitive `pie`/`donut` (and the rest
 /// of the arc-bearing preset family) are built from.
@@ -1247,6 +1346,7 @@ impl PathKind {
             // one path — see [`Self::ring_contours`].
             | PathKind::Donut { .. }
             | PathKind::Frame { .. }
+            | PathKind::NoSmoking { .. }
             | PathKind::FlowChartMagneticDisk
             | PathKind::SmileyFace { .. }
             | PathKind::CustomPolygon { .. } => None,
@@ -2014,6 +2114,48 @@ impl PathKind {
                         HALF_TURN_60K,
                         -FULL_TURN_60K,
                     ));
+                }
+                Some(contours)
+            }
+            PathKind::NoSmoking { adj } => {
+                // Same ring as `donut` — `a = pin 0 adj 50000`,
+                // `dr = */ ss a 100000` — plus the diagonal bar, carved
+                // out by *two* further contours rather than one.
+                let a = f64::from(adj.clamp(0, 50_000));
+                let dr = ss * a / 100_000.0;
+                let (wd2, hd2) = (wf / 2.0, hf / 2.0);
+                let (iwd2, ihd2) = (wd2 - dr, hd2 - dr);
+                let mut contours = vec![ellipse_arc_local(
+                    wd2,
+                    hd2,
+                    1.0,
+                    1.0,
+                    HALF_TURN_60K,
+                    FULL_TURN_60K,
+                )];
+                if iwd2 > 0.0 && ihd2 > 0.0 {
+                    // `ang = at2 w h`: the box's own diagonal, which is
+                    // the direction the bar runs (top-left to
+                    // bottom-right on a landscape box, screen y-down --
+                    // confirmed against the real export).
+                    let ang = at2_60k(wf, hf);
+                    // `n`: the inner ellipse's polar radius along that
+                    // diagonal. `dang = at2 n drd2`: the bar's angular
+                    // half-width as subtended at that radius, so the bar
+                    // is `dr` wide measured across, not `dr` of arc.
+                    let n = ellipse_polar_radius(iwd2, ihd2, ang);
+                    let dang = at2_60k(n, dr / 2.0);
+                    // `swAng = +- -10800000 dang2 0` = -(180° - 2·dang).
+                    // Negative, so both lenses wind against the outer
+                    // ellipse and cut into it; each contour's implicit
+                    // closing chord is one edge of the bar.
+                    let sw = -HALF_TURN_60K + 2 * dang;
+                    let (rx, ry) = (iwd2 / wd2, ihd2 / hd2);
+                    // `stAng1`, then `stAng2 = stAng1 - cd2`: the two
+                    // lenses are exact antipodes.
+                    for st in [ang - dang, ang - dang - HALF_TURN_60K] {
+                        contours.push(ellipse_arc_local(iwd2, ihd2, rx, ry, st, sw));
+                    }
                 }
                 Some(contours)
             }
@@ -3682,6 +3824,151 @@ mod tests {
         assert_eq!(
             PathKind::Frame { adj: -1 }.ring_contours(1_000, 1_000),
             PathKind::Frame { adj: 0 }.ring_contours(1_000, 1_000),
+        );
+    }
+
+    /// `at2_60k` must agree with the arctangent it replaces, to within
+    /// the half-step it quantizes to, in **every** quadrant — the place
+    /// a hand-rolled inverse trig usually goes wrong. `f64::atan2` is
+    /// used here as the test oracle only; the shipping path never calls
+    /// it.
+    #[test]
+    fn at2_60k_matches_atan2_in_every_quadrant_within_half_a_table_step() {
+        for &(x, y) in &[
+            (1.0_f64, 0.0_f64),
+            (0.0, 1.0),
+            (-1.0, 0.0),
+            (0.0, -1.0),
+            (3.0, 4.0),
+            (-3.0, 4.0),
+            (-3.0, -4.0),
+            (3.0, -4.0),
+            (1_271_590.0, 1_200_152.0),
+            (0.001, -50.0),
+        ] {
+            let got = at2_60k(x, y);
+            let want = y.atan2(x).to_degrees() * 60_000.0;
+            let want = want.rem_euclid(f64::from(FULL_TURN_60K));
+            let mut diff = (f64::from(got) - want).abs();
+            if diff > f64::from(FULL_TURN_60K) / 2.0 {
+                diff = f64::from(FULL_TURN_60K) - diff; // wraparound
+            }
+            assert!(
+                diff <= f64::from(TABLE_STEP_60K) / 2.0 + 1.0,
+                "at2_60k({x}, {y}) = {got}, atan2 says {want}, off by {diff}"
+            );
+            assert_eq!(got % TABLE_STEP_60K, 0, "must land on a table step");
+        }
+    }
+
+    /// The polar radius reduces to the circle case, and on an ellipse
+    /// returns the semi-axis along each axis direction — cheap to state,
+    /// and it catches a `wr`/`hr` swap, which is the failure this guide
+    /// chain invites.
+    ///
+    /// The axis cases are exact (`sincos_60kdeg` returns exact `0`/`1`
+    /// there). The off-axis circle case is not: `FX_ONE` is `1 << 16`, so
+    /// table entries carry ~`1.5e-5` of quantization and `sin² + cos²` is
+    /// only approximately 1 — hence a relative bound rather than an
+    /// absolute one.
+    #[test]
+    fn ellipse_polar_radius_returns_the_semi_axis_along_each_axis() {
+        assert!((ellipse_polar_radius(20.0, 5.0, 0) - 20.0).abs() < 1e-9);
+        assert!((ellipse_polar_radius(20.0, 5.0, 5_400_000) - 5.0).abs() < 1e-9);
+        assert!((ellipse_polar_radius(20.0, 5.0, HALF_TURN_60K) - 20.0).abs() < 1e-9);
+        // A circle has the same radius in every direction.
+        for theta in [1_234_567, 0, 4_000_000, 17_500_000] {
+            let r = ellipse_polar_radius(10.0, 10.0, theta);
+            assert!(
+                (r - 10.0).abs() / 10.0 < 1e-3,
+                "circle radius at {theta} came out {r}, not 10"
+            );
+        }
+    }
+
+    /// `noSmoking` is three contours — ring plus two lens cut-outs — and
+    /// both lenses must wind against the ring, or the bar fills in solid
+    /// instead of being carved out.
+    #[test]
+    fn no_smoking_carves_two_antipodal_lenses_against_the_ring() {
+        let contours = PathKind::NoSmoking { adj: 18_750 }
+            .ring_contours(1_271_590, 1_200_152)
+            .expect("contours");
+        assert_eq!(contours.len(), 3, "outer ring plus two lens cut-outs");
+        assert!(signed_area(&contours[0]) > 0.0, "the ring winds positive");
+        for lens in &contours[1..] {
+            assert!(
+                signed_area(lens) < 0.0,
+                "each lens must wind against the ring or the bar fills in"
+            );
+        }
+        // The two lenses are exact antipodes: negating one's vertices
+        // must land on the other's. Pins `stAng2 = stAng1 - cd2` as the
+        // relationship rather than restating either angle.
+        let (a, b) = (&contours[1], &contours[2]);
+        assert_eq!(a.len(), b.len(), "same sweep, so same chord count");
+        for (i, (&(ax, ay), &(bx, by))) in a.iter().zip(b.iter()).enumerate() {
+            assert!(
+                (ax + bx).abs() < 1e-3 && (ay + by).abs() < 1e-3,
+                "lens vertex {i}: ({ax}, {ay}) is not the antipode of ({bx}, {by})"
+            );
+        }
+    }
+
+    /// The bar runs along the box's own diagonal and is `dr` wide.
+    ///
+    /// A lens contour's first and last vertices are the ends of its
+    /// closing chord — one *edge* of the bar, not its centre line. So the
+    /// two things to check are that the chord runs **parallel** to the
+    /// diagonal, and that its midpoint sits `dr/2` off centre, i.e. half
+    /// the bar's width. Both are asserted in EMU, since the local frame
+    /// is anisotropic and neither statement is true there.
+    ///
+    /// Tolerances are loose on purpose, and the looseness is the finding:
+    /// ECMA's own `dang = at2 n drd2` treats the inner ellipse as a
+    /// *circle* of radius `n` when converting the bar's half-width into
+    /// an angle. That is exact only when `w == h`, so on any other box
+    /// the preset's own construction places the bar edges approximately.
+    /// This test pins the construction's intent — right orientation,
+    /// right width — rather than an exactness the spec does not offer.
+    #[test]
+    fn no_smoking_bar_runs_along_the_box_diagonal_at_the_ring_width() {
+        const W: i64 = 1_271_590;
+        const H: i64 = 1_200_152;
+        let contours = PathKind::NoSmoking { adj: 18_750 }
+            .ring_contours(W, H)
+            .expect("contours");
+        let lens = &contours[1];
+        let (fx, fy) = lens[0];
+        let (lx, ly) = lens[lens.len() - 1];
+        #[allow(clippy::cast_precision_loss)]
+        let (wd2, hd2) = (W as f64 / 2.0, H as f64 / 2.0);
+        let to_emu = |x: f32, y: f32| (f64::from(x) * wd2, f64::from(y) * hd2);
+        let (ex0, ey0) = to_emu(fx, fy);
+        let (ex1, ey1) = to_emu(lx, ly);
+
+        // Orientation: the chord is parallel to the box diagonal, whose
+        // own direction is (w, h).
+        let (dx, dy) = (ex1 - ex0, ey1 - ey0);
+        #[allow(clippy::cast_precision_loss)]
+        let diagonal = H as f64 / W as f64;
+        assert!(
+            dx.abs() > 1.0 && (dy / dx - diagonal).abs() < 0.1,
+            "bar edge direction ({dx}, {dy}) is not along the box diagonal \
+             (slope {diagonal})"
+        );
+
+        // Width: the edge sits half a bar-width off centre. `ss` is `h`
+        // here, and `dr = ss * 18750 / 100000`.
+        #[allow(clippy::cast_precision_loss)]
+        let dr = (H.min(W) as f64) * 18_750.0 / 100_000.0;
+        let (mx, my) = ((ex0 + ex1) / 2.0, (ey0 + ey1) / 2.0);
+        let offset = (mx * mx + my * my).sqrt();
+        assert!(
+            (offset - dr / 2.0).abs() / (dr / 2.0) < 0.1,
+            "bar edge sits {offset} EMU off centre; half the ring width \
+             is {}",
+            dr / 2.0
         );
     }
 

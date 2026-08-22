@@ -1461,12 +1461,15 @@ fn paint_scene(
                     backend.stroke_quad_polygon(&quad, &points, stroke, width_px, style);
                 }
             }
-            PathKind::Donut { .. } | PathKind::Frame { .. } => {
+            PathKind::Donut { .. } | PathKind::Frame { .. } | PathKind::NoSmoking { .. } => {
                 // Corpus sweep phase 2 batch 2 (`Test_Examples/pptx/
                 // lo_sd_tdf114848.pptx` slide 6's "Donut 16" and "Frame
                 // 9"): the first two presets in this engine whose fill
                 // has a **hole** in it. Both previously painted a solid
-                // bounding box.
+                // bounding box. Batch 3 adds `noSmoking` (slide 3),
+                // which needed no new arm at all — three contours
+                // instead of two, through the identical primitive, which
+                // is the payoff for having built it generally.
                 //
                 // Unlike the `FlowChartMagneticDisk`/`SmileyFace` arms
                 // below — which stand in for a multi-sub-path

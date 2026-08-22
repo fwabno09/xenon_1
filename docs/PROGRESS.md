@@ -4,6 +4,61 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-forty-third run** (branch `fleet/group1`): corpus sweep phase
+  2, third batch — `noSmoking`, the third winding-hole preset, and the
+  one that validated the previous batch's design by **needing no new
+  machinery at all**. Three contours instead of two, through the same
+  `fill_quad_polygon_multi`; `render.rs` gained one name in an existing
+  match arm and nothing else.
+
+  Its `<a:pathLst>` is an outer ellipse plus **two** antipodal lens
+  cut-outs, and it is the first preset here that *derives* angles from
+  geometry rather than reading them from the file: `ang = at2 w h` (the
+  box diagonal, which is the direction the bar runs) and `dang = at2 n
+  drd2` (the bar's angular half-width subtended at the inner ellipse's
+  polar radius `n` along that diagonal). So unlike `pie` there is a
+  genuine arctangent. `at2_60k` resolves it by scanning `sincos_60kdeg`'s
+  own table for the entry whose direction vector maximises the dot
+  product with `(x,y)` — nearest representable angle, multiplies and
+  comparisons only, bit-identical across platforms. Disclosed: the result
+  is quantised to `0.25°`, so a derived angle can be off by `0.125°`,
+  under `0.2` device px on the driving fixture and below the chord
+  flattening already accepted.
+
+  **Measured**: slide 3 score 10.93 → **9.81**, SSIM 0.8877 → 0.8996,
+  threshold 9.706% → 8.578%, spurious 20.87% → 17.08%.
+
+  **A note on that comparison.** `fidelity.py`'s background detection was
+  fixed mid-batch (gradient backgrounds lost the argmax to flat text
+  blocks). Slide 6 contains no `noSmoking`, so its render was untouched
+  by this batch and served as a free control: re-measured under the new
+  tool it scores **8.97 with every sub-metric identical**, only the
+  reported background colour shifting 255→254 from the new bucket
+  averaging, still MATCH and still unscored. This fixture's background is
+  flat white, so the gradient bug never applied to it and the slide-3
+  before/after above is a like-for-like comparison.
+
+  **What ECMA gets approximately, recorded because the test had to be
+  loosened for it**: `dang = at2 n drd2` treats the inner ellipse as a
+  *circle* of radius `n` when converting the bar's half-width into an
+  angle. That is exact only when `w == h`, so on any other box the
+  preset's own construction places the bar edges approximately — the bar
+  is not exactly parallel to the diagonal and not exactly `dr` wide. The
+  test pins orientation and width to 10%, and says why, rather than
+  asserting an exactness the spec does not provide.
+
+  **Tests**: `at2_60k_matches_atan2_in_every_quadrant_within_half_a_
+  table_step` (uses `f64::atan2` as a test *oracle* only — the shipping
+  path never calls it — and covers all four quadrants plus both axis
+  degenerates, where a hand-rolled inverse trig usually breaks),
+  `ellipse_polar_radius_returns_the_semi_axis_along_each_axis` (catches a
+  `wr`/`hr` swap, which this guide chain invites),
+  `no_smoking_carves_two_antipodal_lenses_against_the_ring` (asserts each
+  lens winds against the ring, and that negating one lens's vertices
+  lands on the other's — pinning `stAng2 = stAng1 - cd2` as a
+  relationship rather than restating either angle),
+  `no_smoking_bar_runs_along_the_box_diagonal_at_the_ring_width`.
+
 - **Hundred-forty-second run** (branch `fleet/group1`): corpus sweep
   phase 2, second batch — `pie`, `donut`, `frame`, plus the two pieces of
   shared machinery the rest of the preset backlog is blocked on: **arc

@@ -194,6 +194,12 @@ pub fn preset_name_kind(prst: &str, av_lst_text: &str) -> PathKind {
         "frame" => PathKind::Frame {
             adj: extract_named_adj_guide_value(text, "adj1").unwrap_or(FRAME_DEFAULT_ADJ),
         },
+        // Batch 3: the third winding-hole preset, and the one that needed
+        // no new machinery at all -- three contours through the same
+        // multi-contour fill `donut`/`frame` already use.
+        "noSmoking" => PathKind::NoSmoking {
+            adj: extract_adj_guide_value(text).unwrap_or(NO_SMOKING_DEFAULT_ADJ),
+        },
         // Round 9 (second half): `star5`, the last preset anywhere in
         // the `Test_Examples/google_slides` corpus still taking the
         // `_ => PathKind::Rect` fallback -- a five-pointed star painted
@@ -430,6 +436,13 @@ const DONUT_DEFAULT_ADJ: i32 = 25_000;
 /// bound, but half the value: a picture frame's border is thinner than a
 /// donut's ring.
 const FRAME_DEFAULT_ADJ: i32 = 12_500;
+
+/// `noSmoking`'s own `adj` guide default (`<a:gd name="adj" fmla="val
+/// 18750"/>`) — the ring's width as a fraction of `ss`, in the same unit
+/// and with the same `pin 0 adj 50000` bound [`DONUT_DEFAULT_ADJ`] uses.
+/// This one value sets the *bar*'s width too: the preset derives the
+/// bar's angular half-width from the same `dr`.
+const NO_SMOKING_DEFAULT_ADJ: i32 = 18_750;
 
 /// `bentConnector3`'s own `adj1` and `bentConnector5`'s own `adj1`/`adj2`/
 /// `adj3` guide defaults (`<a:gd name="adj1" fmla="val 50000"/>` and its
@@ -1298,6 +1311,22 @@ mod tests {
             br#"<a:prstGeom prst="frame"><a:avLst><a:gd name="adj1" fmla="val 30000"/></a:avLst></a:prstGeom>"#,
         );
         assert_eq!(prst_geom_kind(&frame), Some(PathKind::Frame { adj: 30_000 }));
+    }
+
+    #[test]
+    fn prst_geom_kind_reads_no_smoking_with_its_own_default_and_authored_adj() {
+        let bare = bag_with(br#"<a:prstGeom prst="noSmoking"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(
+            prst_geom_kind(&bare),
+            Some(PathKind::NoSmoking { adj: 18_750 })
+        );
+        let authored = bag_with(
+            br#"<a:prstGeom prst="noSmoking"><a:avLst><a:gd name="adj" fmla="val 22000"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(
+            prst_geom_kind(&authored),
+            Some(PathKind::NoSmoking { adj: 22_000 })
+        );
     }
 
     /// `pentagon` is ECMA's regular pentagon and must not be confused
