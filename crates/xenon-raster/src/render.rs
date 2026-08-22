@@ -1118,6 +1118,8 @@ fn paint_scene(
             | PathKind::FlowChartManualInput
             | PathKind::Dodecagon
             | PathKind::Pentagon
+            | PathKind::Heptagon
+            | PathKind::Decagon
             | PathKind::FlowChartOffpageConnector
             | PathKind::FlowChartPunchedCard
             | PathKind::FlowChartMerge
@@ -1371,7 +1373,7 @@ fn paint_scene(
                     backend.stroke_quad_polygon(&quad, &points, stroke, width_px, style);
                 }
             }
-            PathKind::Star5 { .. } => {
+            PathKind::Star5 { .. } | PathKind::Star4 { .. } => {
                 // Round 9's second confirmed bug (`Test_Examples/
                 // google_slides/gslides_003_shape_gallery_5sl.pptx`
                 // slide 4's "Shape 5"): a five-pointed star, not the

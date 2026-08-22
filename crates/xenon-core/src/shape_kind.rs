@@ -162,6 +162,17 @@ pub fn preset_name_kind(prst: &str, av_lst_text: &str) -> PathKind {
         // `xenon_raster::scene::PathKind` for the fetched
         // `<a:gdLst>`/`<a:pathLst>` and the pixel confirmation.
         "pentagon" => PathKind::Pentagon,
+        // Round 10 phase 2 (`Test_Examples/pptx/lo_sd_tdf114848.pptx`
+        // slides 3 and 6, a LibreOffice "every shape" deck): three more
+        // presets that previously painted their bounding box.
+        // `heptagon`/`decagon` carry no `adj` at all — only fixed
+        // `hf`/`vf` stretch constants — so they take no parameter;
+        // `star4` carries `adj` (default 12500), its inner-vertex radius.
+        "heptagon" => PathKind::Heptagon,
+        "decagon" => PathKind::Decagon,
+        "star4" => PathKind::Star4 {
+            adj: extract_adj_guide_value(text).unwrap_or(STAR4_DEFAULT_ADJ),
+        },
         "hexagon" => PathKind::Hexagon {
             adj: extract_adj_guide_value(text).unwrap_or(HEXAGON_DEFAULT_ADJ),
         },
@@ -365,6 +376,13 @@ const HEXAGON_DEFAULT_ADJ: i32 = 25_000;
 /// siblings are the same fixed stretch constants `pentagon` carries and
 /// are likewise not extracted here.
 const STAR5_DEFAULT_ADJ: i32 = 19_098;
+
+/// `star4`'s own `adj` guide default (`<a:gd name="adj" fmla="val
+/// 12500"/>`), the inner-vertex radius as a fraction of the outer one
+/// via `iwd2 = */ wd2 a 50000`. Unrelated to [`STAR5_DEFAULT_ADJ`]:
+/// ECMA picks a different default per star preset, and `star4` also has
+/// no `hf`/`vf` stretch at all.
+const STAR4_DEFAULT_ADJ: i32 = 12_500;
 
 /// `bentConnector3`'s own `adj1` and `bentConnector5`'s own `adj1`/`adj2`/
 /// `adj3` guide defaults (`<a:gd name="adj1" fmla="val 50000"/>` and its

@@ -520,6 +520,45 @@ pub enum PathKind {
         /// already use.
         adj: i32,
     },
+    /// `prstGeom prst="heptagon"` — a regular seven-sided polygon.
+    /// No `adj`; its `avLst` carries only the fixed `hf=102572`/
+    /// `vf=105210` stretch constants (same idiom as [`Self::Pentagon`]),
+    /// and every `dx*`/`dy*` guide is a fixed percentage of `swd2`/
+    /// `shd2`, which are themselves fractions of `w` and `h`
+    /// independently. Fully separable with no `ss = min(w,h)` term, so a
+    /// fixed local-frame vertex list is exact at every aspect ratio.
+    ///
+    /// Source path `(x1,y2) (x2,y1) (hc,t) (x5,y1) (x6,y2) (x4,y3)
+    /// (x3,y3)` — left shoulder, upper-left, apex, upper-right, right
+    /// shoulder, lower-right, lower-left.
+    Heptagon,
+    /// `prstGeom prst="decagon"` — a regular ten-sided polygon. No
+    /// `adj`; only a fixed `vf=105146`, with `dx1 = cos(wd2, 36°)`,
+    /// `dx2 = cos(wd2, 72°)`, `dy1 = sin(shd2, 72°)`,
+    /// `dy2 = sin(shd2, 36°)`. Separable, so likewise a fixed list.
+    ///
+    /// Source path `(l,vc) (x1,y2) (x2,y1) (x3,y1) (x4,y2) (r,vc)
+    /// (x4,y3) (x3,y4) (x2,y4) (x1,y3)` — starting at the left vertex
+    /// and running clockwise (screen y-down).
+    Decagon,
+    /// `prstGeom prst="star4"` — a four-pointed star, carrying its own
+    /// `adj` (ECMA default `12500`, `pin 0 adj 50000`) as the inner
+    /// vertex radius via `iwd2 = */ wd2 a 50000`.
+    ///
+    /// Unlike [`Self::Star5`] this preset has **no** `hf`/`vf` stretch:
+    /// its four outer points are simply the box's own edge midpoints
+    /// (`(l,vc) (hc,t) (r,vc) (hc,b)`), and its four inner points sit at
+    /// `45°` off centre scaled by `a/50000`. Still fully separable (no
+    /// `ss` term), but `adj`-dependent, so it shares
+    /// [`Self::star_points`] rather than [`Self::polygon_points`].
+    ///
+    /// Source path `(l,vc) (sx1,sy1) (hc,t) (sx2,sy1) (r,vc) (sx2,sy2)
+    /// (hc,b) (sx1,sy2)`.
+    Star4 {
+        /// ECMA's own `adj` in raw Pct1000 units (default `12500`),
+        /// clamped `pin 0 adj 50000` at evaluation time.
+        adj: i32,
+    },
     /// `prstGeom prst="bentConnector3"` — an open, **stroke-only**
     /// three-segment elbow connector (`<a:path fill="none">`, straight
     /// `lnTo`s only), carrying one `adj1` guide (ECMA default `50000`)
@@ -986,10 +1025,11 @@ impl PathKind {
             // `ss = min(w,h)` cross-dimension term, so it has no single
             // fixed local-frame fraction — see [`Self::hexagon_points`].
             | PathKind::Hexagon { .. }
-            // `star5` *is* separable, but its vertices move with its own
-            // `adj`, so it is not a `'static` list either — see
-            // [`Self::star_points`].
+            // `star5`/`star4` *are* separable, but their vertices move
+            // with their own `adj`, so they are not `'static` lists
+            // either — see [`Self::star_points`].
             | PathKind::Star5 { .. }
+            | PathKind::Star4 { .. }
             | PathKind::FlowChartMagneticDisk
             | PathKind::SmileyFace { .. }
             | PathKind::CustomPolygon { .. } => None,
@@ -1052,6 +1092,36 @@ impl PathKind {
                 (-0.267_963, 1.0),
                 (-0.732_037, 0.732_037),
                 (-1.0, 0.267_963),
+            ]),
+            // `heptagon`: `swd2 = 0.5*1.02572`, `shd2 = svc = 0.5*1.05210`;
+            // `dx{1,2,3} = swd2 * {97493,78183,43388}/100000`,
+            // `dy{1,2,3} = shd2 * {62349,22252,90097}/100000`. Evaluating
+            // those puts `x1`/`x6` on the box edges and `y3` on the
+            // bottom edge, i.e. the heptagon fills its box exactly.
+            PathKind::Heptagon => Some(&[
+                (-1.0, 0.286_22),
+                (-0.801_94, -0.603_88),
+                (0.0, -1.0),
+                (0.801_94, -0.603_88),
+                (1.0, 0.286_22),
+                (0.445_02, 1.0),
+                (-0.445_02, 1.0),
+            ]),
+            // `decagon`: `dy1 = sin(0.5*1.05146, 72°) = 0.5` exactly, so
+            // `y1`/`y4` land on the box's top/bottom edges; `dx1`/`dx2`
+            // are `0.5*cos36°`/`0.5*cos72°`, giving the golden-ratio
+            // fractions `0.809017`/`0.309017` in the centered frame.
+            PathKind::Decagon => Some(&[
+                (-1.0, 0.0),
+                (-0.809_017, -0.618_034),
+                (-0.309_017, -1.0),
+                (0.309_017, -1.0),
+                (0.809_017, -0.618_034),
+                (1.0, 0.0),
+                (0.809_017, 0.618_034),
+                (0.309_017, 1.0),
+                (-0.309_017, 1.0),
+                (-0.809_017, 0.618_034),
             ]),
             // Left shoulder, apex top-center, right shoulder,
             // bottom-right, bottom-left — the source `<a:pathLst>`'s own
@@ -1561,6 +1631,34 @@ impl PathKind {
     #[must_use]
     #[allow(clippy::cast_possible_truncation)]
     pub fn star_points(self) -> Option<Vec<(f32, f32)>> {
+        // `star4` shares this entry point: same "adj-parameterised but
+        // aspect-ratio-independent" contract, different construction --
+        // its four outer points are the box's own edge midpoints (no
+        // `hf`/`vf` stretch at all), and its four inner points sit at 45°
+        // scaled by `a/50000`, per its own `sdx = cos(iwd2, 2700000)` /
+        // `sdy = sin(ihd2, 2700000)` guides. Source path order:
+        // `(l,vc) (sx1,sy1) (hc,t) (sx2,sy1) (r,vc) (sx2,sy2) (hc,b)
+        // (sx1,sy2)`.
+        if let PathKind::Star4 { adj } = self {
+            let a = f64::from(adj.clamp(0, 50_000));
+            let (sin45, _) = sincos_60kdeg(2_700_000);
+            // local inner offset = (a/50000) * cos(45°); the per-axis
+            // halving in `iwd2 = wd2*a/50000` and the `2f-1` local-frame
+            // doubling cancel exactly.
+            let k = (a / 50_000.0) * (sin45 as f64 / FX_ONE as f64);
+            #[allow(clippy::cast_possible_truncation)]
+            let k = k as f32;
+            return Some(vec![
+                (-1.0, 0.0),
+                (-k, -k),
+                (0.0, -1.0),
+                (k, -k),
+                (1.0, 0.0),
+                (k, k),
+                (0.0, 1.0),
+                (-k, k),
+            ]);
+        }
         let PathKind::Star5 { adj } = self else {
             return None;
         };
@@ -2962,6 +3060,64 @@ mod tests {
             .polygon_points(),
             None
         );
+    }
+
+    /// Both fixed n-gons fill their box: some vertex touches each edge,
+    /// and none escapes it. That is the property their `hf`/`vf` stretch
+    /// constants exist to produce, so it is the right invariant to pin
+    /// rather than restating the literals.
+    #[test]
+    fn heptagon_and_decagon_exactly_fill_their_box() {
+        for (kind, n) in [(PathKind::Heptagon, 7), (PathKind::Decagon, 10)] {
+            let pts = kind.polygon_points().expect("fixed polygon");
+            assert_eq!(pts.len(), n, "{kind:?} vertex count");
+            let (mut lo_x, mut hi_x, mut lo_y, mut hi_y) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
+            for &(x, y) in pts {
+                assert!((-1.001..=1.001).contains(&x), "{kind:?} x {x} escapes the box");
+                assert!((-1.001..=1.001).contains(&y), "{kind:?} y {y} escapes the box");
+                lo_x = lo_x.min(x);
+                hi_x = hi_x.max(x);
+                lo_y = lo_y.min(y);
+                hi_y = hi_y.max(y);
+            }
+            for (v, what) in [(lo_x, "left"), (lo_y, "top")] {
+                assert!((v + 1.0).abs() < 1e-3, "{kind:?} must touch the {what} edge, got {v}");
+            }
+            for (v, what) in [(hi_x, "right"), (hi_y, "bottom")] {
+                assert!((v - 1.0).abs() < 1e-3, "{kind:?} must touch the {what} edge, got {v}");
+            }
+        }
+    }
+
+    /// `star4` has no `hf`/`vf` stretch at all: its four outer points are
+    /// exactly the box's edge midpoints, whatever `adj` does to the inner
+    /// four.
+    #[test]
+    fn star4_outer_points_are_the_box_edge_midpoints() {
+        for adj in [0, 12_500, 50_000] {
+            let p = PathKind::Star4 { adj }.star_points().expect("polygon");
+            assert_eq!(p.len(), 8);
+            approx(p[0], (-1.0, 0.0), 1e-5, "left");
+            approx(p[2], (0.0, -1.0), 1e-5, "top");
+            approx(p[4], (1.0, 0.0), 1e-5, "right");
+            approx(p[6], (0.0, 1.0), 1e-5, "bottom");
+        }
+    }
+
+    /// The inner radius scales with `adj/50000` and is pinned to that
+    /// range; at the default 12500 the inner offset is
+    /// `0.25 * cos(45°) = 0.176777`.
+    #[test]
+    fn star4_inner_points_scale_with_adj_and_clamp() {
+        let d = PathKind::Star4 { adj: 12_500 }.star_points().expect("polygon");
+        approx(d[1], (-0.176_777, -0.176_777), 1e-4, "default inner");
+        let zero = PathKind::Star4 { adj: 0 }.star_points().expect("polygon");
+        approx(zero[1], (0.0, 0.0), 1e-5, "adj=0 collapses inner to centre");
+        let hi = PathKind::Star4 { adj: 999_999 }.star_points().expect("polygon");
+        let max = PathKind::Star4 { adj: 50_000 }.star_points().expect("polygon");
+        assert_eq!(hi, max, "adj pins at 50000");
+        let neg = PathKind::Star4 { adj: -1 }.star_points().expect("polygon");
+        assert_eq!(neg, zero, "a negative adj pins to 0");
     }
 
     #[test]
