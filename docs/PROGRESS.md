@@ -4,6 +4,83 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-fiftieth run** (branch `fleet/group2`, table grid-line
+  colour): grid lines now take their colour from the table style's own
+  `a:tcBdr` instead of a hardcoded `Rgba8::BLACK`.
+  `lo_sd_tdf144092-emptyShapeTextProps` goes from **4.16 to 0.91**, SSIM
+  **0.9648 to 0.9927**, spurious 1.75% -> **0.62%** — and **25.84 to
+  0.91** across this and the row-height fix together.
+
+  This was the residual that fix left behind, isolated rather than
+  excused: PowerPoint drew a white gap between the rows where this engine
+  drew a black line.
+
+  **The style says white, and the export agrees.** The fixture uses
+  "Medium Style 2 - Accent 1", whose `a:wholeTbl/a:tcStyle/a:tcBdr`
+  authors all six edges as `<a:ln w="12700"><a:solidFill><a:schemeClr
+  val="lt1"/>` — a 1pt *white* rule. Measured on the real export of
+  `python-pptx_test_slides.pptx` (same style): the header/data divider at
+  x=150 is `(255,255,255)` across y=473..475, sitting between the header
+  fill `(79,129,189)` and the data fill `(208,216,232)`, and above the
+  table's top edge there is pure white with no dark line at all. A black
+  rule cannot produce either.
+
+  **A STALE TEST, found the same way the `clrMapOvr` one was.**
+  `real_world_table_cells_resolve_and_paint_their_own_tablestyle_fill`
+  asserted the top border was *near-black* (`[24,24,24,255]`) and the
+  divider `[3,5,6,255]`. Those dated from when every grid line was
+  painted black, so the test encoded the bug. Settled against ground
+  truth rather than re-baselined: the expectations now carry the measured
+  white values **and the property the test actually guards is preserved**
+  — "the border paints last, over the fill, never under it" — with only
+  its polarity moved, since white ink raises a channel where black
+  lowered it.
+
+  One real subtlety that changed the assertion's *form*, not just its
+  numbers: "strictly lighter on all three channels" is too strong. At 3%
+  coverage over a fill already at blue 232, white moves that channel by
+  0.7 — under one quantum. The property is now "lighter on at least one
+  channel and lower on none", which is the strongest statement that
+  survives quantisation and still fails if a fill paints over a border.
+
+  **Guarded by a sufficient condition for the style being the winning
+  layer**, the same shape as the row-height guard: a cell's own
+  `a:tcPr/a:lnL`..`a:lnB` outranks every table-style `a:tcBdr`, and those
+  per-cell lines are not modeled, so a table where any cell authors one
+  is skipped rather than painted from a layer that has already lost.
+  **Six of this group's seven table-bearing fixtures are in that
+  category** — only `tdf144092` has style borders and no direct ones — so
+  the blast radius is 1 fixture, confirmed by hashing every render.
+  `RawTableCell::has_direct_border` carries presence only, which is all
+  the guard needs.
+
+  **`GRID_LINE_FALLBACK` is retained and documented as known-wrong.**
+  ECMA's rule is that an unspecified edge draws *nothing*; switching that
+  on for every table at once would change the six guarded fixtures whose
+  real borders live in `a:tcPr`. Modelling per-cell borders narrows the
+  fallback and widens the guard in one step.
+
+  **Disclosed limitation, stated before measuring**: a part-level
+  override of a *shared* interior line is not layered onto it, because
+  one grid line is drawn once for two adjacent cells that may disagree.
+  On this fixture `a:firstRow` authors a 3pt `bottom` where `a:wholeTbl`
+  authors a 1pt `insideH`, both `lt1` — so the rule lands **white at 1pt
+  instead of white at 3pt**. Right colour, thinner line, and that is the
+  whole of the remaining 0.62% spurious.
+
+  **Prediction accuracy**: predicted score <2 (actual **0.91**), SSIM
+  >0.98 (actual **0.9927**), spurious <0.5% (actual **0.62%** —
+  optimistic, and explained by exactly the width gap disclosed above).
+  Two of three.
+
+  **Tests**: `render_e2e`'s
+  `table_grid_lines_take_their_colour_from_the_table_style_not_black`
+  asserts no dark pixel anywhere strictly between the two row fills. Its
+  first draft failed for a reason worth recording: it located the header
+  band with `max`, and a separate blue rectangle lower on the same slide
+  shares the header's fill colour exactly, so it found that instead of
+  the table — the test was wrong, the render was right. It now takes the
+  first contiguous header run.
 - **Hundred-forty-ninth run** (branch `fleet/group2`, table row heights —
   clause 2 of 2): `lo_sd_tdf144092-emptyShapeTextProps` goes from score
   **25.84 to 4.16**, coverage **61.19% to 100.00%**, mean abs 5.201 to

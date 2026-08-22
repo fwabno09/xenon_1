@@ -51,7 +51,7 @@ use crate::shape_kind::{
     slide_unpaintable_ids,
 };
 use crate::table::RawTable;
-use crate::table_style::{read_table_style_list_for_presentation, resolve_cell_fill, CellPosition};
+use crate::table_style::{BorderEdge, resolve_cell_border, read_table_style_list_for_presentation, resolve_cell_fill, CellPosition};
 use crate::text::{
     default_line_pitch_emu, resolve_slide_paragraph_aligns_with_chain,
     resolve_slide_paragraph_bullets_with_chain, resolve_slide_paragraph_spacing,
@@ -800,6 +800,12 @@ pub struct SlideSceneWithFills {
     /// unresolvable `schemeClr`, …) — the same "absent = no paint"
     /// posture [`Self::fills`] already has for ordinary shapes.
     pub table_cell_fills: Vec<(ObjectId, ResolvedColor)>,
+    /// Each table's resolved grid-line colours, per `a:tcBdr` edge --
+    /// [`resolve_table_grid_borders`], the border sibling of
+    /// [`Self::table_cell_fills`]. Empty for a table whose borders this
+    /// engine cannot yet resolve, which then keeps the previous
+    /// hardcoded grid colour.
+    pub table_grid_borders: Vec<(ObjectId, TableGridBorders)>,
     /// `(connector id, resolved [`LineEndArrows`])` for every `p:cxnSp`
     /// whose own `a:ln/a:headEnd`/`a:tailEnd` authors at least one
     /// paintable arrowhead ([`crate::theme::resolve_slide_stroke_arrow_
@@ -1414,6 +1420,8 @@ pub fn resolve_slide_scene_with_theme(
     // through -- no new part lookup except `ppt/tableStyles.xml` itself
     // (one lookup, reused for every table on the slide).
     let table_cell_fills = resolve_table_cell_fills(&tables, &package, &xml_limits, &clr_map, &scheme);
+    let table_grid_borders =
+        resolve_table_grid_borders(&tables, &package, &xml_limits, &clr_map, &scheme);
 
     Ok(SlideSceneWithFills {
         scene,
@@ -1443,6 +1451,7 @@ pub fn resolve_slide_scene_with_theme(
         soft_edges,
         tables,
         table_cell_fills,
+        table_grid_borders,
         line_ends,
         diagrams,
     })
@@ -2107,6 +2116,7 @@ fn resolve_slide_render_inputs(
         soft_edges,
         tables,
         table_cell_fills,
+        table_grid_borders,
         line_ends,
         diagrams,
     } = resolve_slide_scene_with_theme(pptx_bytes, part_name)?;
@@ -2206,7 +2216,7 @@ fn resolve_slide_render_inputs(
     // scope (grid + plain hairline border + plain black top-left text,
     // no banding/merge/per-cell fill/vertical alignment).
     let (cell_shapes, cell_strokes, cell_styles, cell_glyph_runs) =
-        table_cell_paint_additions(&tables, &scene);
+        table_cell_paint_additions(&tables, &scene, &table_grid_borders);
     scene.shapes.extend(cell_shapes);
     strokes.extend(cell_strokes);
     // The table grid lines' own `StrokeStyle` (subpixel positioning --
@@ -2474,9 +2484,132 @@ fn table_content_never_exceeds_authored_rows(table: &RawTable) -> bool {
     })
 }
 
+/// The colour this engine has always drawn table grid lines in, kept as
+/// the fallback for every table whose borders it cannot yet resolve.
+///
+/// **Known to be wrong in general** and retained deliberately: ECMA's
+/// rule is that an unspecified edge draws nothing, but switching that on
+/// for every table at once would change six fixtures in this group whose
+/// real borders come from `a:tcPr`'s own per-cell lines, which are not
+/// modeled. Narrowing this fallback is the widening step
+/// `crate::table_style::resolve_cell_border`'s own doc comment describes.
+const GRID_LINE_FALLBACK: Rgba8 = Rgba8::BLACK;
+
+/// One table's resolved grid-line paint, per `a:tcBdr` edge.
+#[derive(Debug, Clone, Default)]
+pub struct TableGridBorders {
+    /// Indexed in [`BorderEdge`] order. `Some(None)` means the style says
+    /// draw nothing here; `None` means no opinion, use the fallback.
+    edges: [Option<Option<Rgba8>>; 6],
+}
+
+impl TableGridBorders {
+    fn slot(edge: BorderEdge) -> usize {
+        match edge {
+            BorderEdge::Left => 0,
+            BorderEdge::Right => 1,
+            BorderEdge::Top => 2,
+            BorderEdge::Bottom => 3,
+            BorderEdge::InsideH => 4,
+            BorderEdge::InsideV => 5,
+        }
+    }
+
+    /// The paint for `edge`: `Some(colour)` to draw, `None` to draw
+    /// nothing at all.
+    fn edge(&self, edge: BorderEdge) -> Option<Rgba8> {
+        match self.edges[Self::slot(edge)] {
+            Some(paint) => paint,
+            None => Some(GRID_LINE_FALLBACK),
+        }
+    }
+}
+
+/// Resolve each table's grid-line colours from its `ppt/tableStyles.xml`
+/// entry -- the border sibling of [`resolve_table_cell_fills`].
+///
+/// **Guarded by a sufficient condition for the style being the winning
+/// layer**: a cell's own `a:tcPr/a:lnL`..`a:lnB` outranks every
+/// table-style `a:tcBdr`, and those per-cell lines are not modeled, so a
+/// table where any cell authors one is skipped entirely rather than
+/// painted from a layer that has already lost. Six of this group's seven
+/// table-bearing fixtures are in that category; modelling per-cell
+/// borders is what widens the guard later.
+///
+/// **Disclosed scope**: the outermost grid lines resolve `top`/`bottom`/
+/// `left`/`right` and the interior ones `insideH`/`insideV`. A part-level
+/// override of a shared interior line -- `a:firstRow`'s own `bottom`,
+/// say -- is not layered onto it, because one grid line is drawn once for
+/// two adjacent cells that may disagree about it. On the driving fixture
+/// that costs width but not colour: `a:firstRow` authors a 3pt bottom
+/// where `a:wholeTbl` authors a 1pt `insideH`, both `lt1`, so the rule
+/// lands white at 1pt rather than white at 3pt.
+fn resolve_table_grid_borders(
+    tables: &[(ObjectId, RawTable)],
+    package: &Package,
+    xml_limits: &XmlLimits,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Vec<(ObjectId, TableGridBorders)> {
+    if tables.is_empty() {
+        return Vec::new();
+    }
+    let style_list = read_table_style_list_for_presentation(package, xml_limits);
+    let mut out = Vec::new();
+    for (frame_id, table) in tables {
+        if table
+            .rows
+            .iter()
+            .any(|r| r.cells.iter().any(|c| c.has_direct_border))
+        {
+            continue; // the style is not the winning layer -- leave as-is
+        }
+        let Some(style) = style_list
+            .as_ref()
+            .and_then(|list| list.style_for(table.tbl_pr.table_style_id.as_deref()))
+        else {
+            continue;
+        };
+        // Evaluated from an interior, unflagged cell so a first/last part
+        // cannot leak onto a line shared by two ordinary rows.
+        let pos = CellPosition {
+            row_idx: 0,
+            col_idx: 0,
+            row_count: table.rows.len(),
+            col_count: table.col_widths_emu.len(),
+            first_row_flag: false,
+            last_row_flag: false,
+            first_col_flag: false,
+            last_col_flag: false,
+            band_row_flag: table.tbl_pr.band_row,
+            band_col_flag: table.tbl_pr.band_col,
+        };
+        let mut borders = TableGridBorders::default();
+        for edge in [
+            BorderEdge::Left,
+            BorderEdge::Right,
+            BorderEdge::Top,
+            BorderEdge::Bottom,
+            BorderEdge::InsideH,
+            BorderEdge::InsideV,
+        ] {
+            let resolved = resolve_cell_border(Some(style), pos, edge, clr_map, scheme);
+            borders.edges[TableGridBorders::slot(edge)] = Some(resolved.map(|(c, _w)| Rgba8 {
+                r: c.r,
+                g: c.g,
+                b: c.b,
+                a: 255,
+            }));
+        }
+        out.push((*frame_id, borders));
+    }
+    out
+}
+
 fn table_cell_paint_additions(
     tables: &[(ObjectId, RawTable)],
     scene: &ResolvedScene,
+    grid_borders: &[(ObjectId, TableGridBorders)],
 ) -> (
     Vec<ResolvedShape>,
     Vec<(ObjectId, Rgba8)>,
@@ -2643,8 +2776,24 @@ fn table_cell_paint_additions(
         let (Some(&top), Some(&bottom)) = (row_y.first(), row_y.last()) else {
             continue; // no rows: same
         };
+        let borders = grid_borders
+            .iter()
+            .find(|(id, _)| id == frame_id)
+            .map(|(_, b)| b);
+        let last_v = col_x.len().saturating_sub(1);
+        let last_h = row_y.len().saturating_sub(1);
         for (i, &x) in col_x.iter().enumerate() {
             let id = frame_id.child_key(&format!(":gridv{i}"));
+            let edge = if i == 0 {
+                BorderEdge::Left
+            } else if i == last_v {
+                BorderEdge::Right
+            } else {
+                BorderEdge::InsideV
+            };
+            let Some(paint) = borders.map_or(Some(GRID_LINE_FALLBACK), |b| b.edge(edge)) else {
+                continue; // the style draws no line on this edge
+            };
             shapes.push(ResolvedShape {
                 id,
                 transform: Affine2Fx::IDENTITY,
@@ -2654,11 +2803,21 @@ fn table_cell_paint_additions(
                 flip_h: false,
                 flip_v: false,
             });
-            strokes.push((id, Rgba8::BLACK));
+            strokes.push((id, paint));
             styles.push((id, grid_line_style));
         }
         for (j, &y) in row_y.iter().enumerate() {
             let id = frame_id.child_key(&format!(":gridh{j}"));
+            let edge = if j == 0 {
+                BorderEdge::Top
+            } else if j == last_h {
+                BorderEdge::Bottom
+            } else {
+                BorderEdge::InsideH
+            };
+            let Some(paint) = borders.map_or(Some(GRID_LINE_FALLBACK), |b| b.edge(edge)) else {
+                continue; // the style draws no line on this edge
+            };
             shapes.push(ResolvedShape {
                 id,
                 transform: Affine2Fx::IDENTITY,
@@ -2668,7 +2827,7 @@ fn table_cell_paint_additions(
                 flip_h: false,
                 flip_v: false,
             });
-            strokes.push((id, Rgba8::BLACK));
+            strokes.push((id, paint));
             styles.push((id, grid_line_style));
         }
     }
@@ -7353,6 +7512,7 @@ mod build_glyph_runs_wrapping_tests {
                 })
                 .collect()],
             direct_fill: None,
+            has_direct_border: false,
         };
         let table = |cells: Vec<RawTableCell>| RawTable {
             col_widths_emu: vec![100],

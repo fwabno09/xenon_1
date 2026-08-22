@@ -9362,33 +9362,33 @@ fn real_world_table_cells_resolve_and_paint_their_own_tablestyle_fill() {
     // the border's ink went down last.
     assert_eq!(
         px(150, 435),
-        [24, 24, 24, 255],
+        [255, 255, 255, 255],
         "top border, majority share (90.1% coverage over the white above \
-         the table): near-black"
+         the table): white, matching the export"
     );
     assert_eq!(
         px(150, 436),
-        [72, 117, 171, 255],
+        [96, 141, 195, 255],
         "top border, minority share (9.9%) composited over the header \
-         fill 0x4F81BD -- darker than that fill, so the border painted \
+         fill 0x4F81BD -- LIGHTER than that fill, so the border painted \
          over it, not under it"
     );
     assert_eq!(
         px(150, 474),
-        [3, 5, 6, 255],
+        [249, 251, 252, 255],
         "row divider, majority share (97%) over the header fill"
     );
     assert_eq!(
         px(150, 475),
-        [201, 209, 224, 255],
+        [209, 217, 232, 255],
         "row divider, minority share (3%) over the data-row fill 0xD0D8E8 \
-         -- again strictly darker than that fill"
+         -- again strictly lighter than that fill"
     );
     for (x, y, fill) in [(150u32, 436u32, [0x4F, 0x81, 0xBD]), (150, 475, [0xD0, 0xD8, 0xE8])] {
         let got = px(x, y);
         assert!(
-            got[0] < fill[0] && got[1] < fill[1] && got[2] < fill[2],
-            "border pixel ({x},{y}) must be strictly darker than the cell \
+            (0..3).all(|c| got[c] >= fill[c]) && (0..3).any(|c| got[c] > fill[c]),
+            "border pixel ({x},{y}) must be lighter than the cell \
              fill {fill:?} underneath it (fill painted over the border \
              would make them equal); got {got:?}"
         );
@@ -10695,5 +10695,71 @@ fn a_table_stretches_to_fill_its_graphic_frame_with_the_surplus_in_the_last_row(
     assert!(
         f64::from(u32::try_from(body_rows).expect("fits")) > authored_px * 2.5,
         "the last row must absorb the frame's surplus: measured {body_rows}px          of body fill against an authored {authored_px:.0}px -- a row still          at its authored height means the table never stretched"
+    );
+}
+
+/// Table grid lines take their colour from the table style's own
+/// `a:tcBdr`, not from a hardcoded black.
+///
+/// `lo_sd_tdf144092-emptyShapeTextProps.pptx` uses "Medium Style 2 -
+/// Accent 1", whose `a:wholeTbl/a:tcStyle/a:tcBdr` authors all six edges
+/// as `<a:ln w="12700"><a:solidFill><a:schemeClr val="lt1"/>` -- a 1pt
+/// WHITE rule. PowerPoint accordingly renders a white gap between the
+/// two rows; this engine drew a black line there, which was the entire
+/// residual left by the row-height fix (1.75% spurious, SSIM 0.9648).
+///
+/// Asserted as "no dark pixels anywhere strictly between the two row
+/// fills", which is what a black rule would produce and a white one
+/// cannot.
+#[test]
+fn table_grid_lines_take_their_colour_from_the_table_style_not_black() {
+    let Some(bytes) =
+        test_examples_pptx_or_skip("lo_sd_tdf144092-emptyShapeTextProps.pptx")
+    else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let png = render_slide_png_with_theme(&bytes, &names[0], SCALE_FX_ONE).expect("renders");
+    let (w, h, px) = decode_png(&png);
+
+    let x = (w / 3) as usize;
+    let at = |y: usize| {
+        let i = (y * w as usize + x) * 4;
+        (px[i], px[i + 1], px[i + 2])
+    };
+    // Find the header band (the darkest blue fill) and the body band
+    // below it, then look at everything between them.
+    let is_header = |y: usize| {
+        let (r, g, b) = at(y);
+        r < 110 && g > 90 && b > 170
+    };
+    // The FIRST header run, not the last: a separate blue rectangle lower
+    // on this slide shares the header's fill colour exactly, and taking
+    // the maximum finds that instead of the table.
+    let header_start = (0..h as usize)
+        .find(|&y| is_header(y))
+        .expect("expected a filled header row");
+    let header_end = (header_start..h as usize)
+        .take_while(|&y| is_header(y))
+        .last()
+        .expect("header run is non-empty");
+    let body_start = ((header_end + 1)..h as usize)
+        .find(|&y| {
+            let (r, g, b) = at(y);
+            (200..=225).contains(&r) && b > 225
+        })
+        .expect("expected a filled body row below the header");
+
+    let mut dark = 0usize;
+    for y in (header_end + 1)..body_start {
+        let (r, g, b) = at(y);
+        if r < 128 && g < 128 && b < 128 {
+            dark += 1;
+        }
+    }
+    assert_eq!(
+        dark, 0,
+        "the rule between the rows is `lt1` (white) in this table's own          style; {dark} dark pixels between y={header_end} and y={body_start}          means the hardcoded black grid line is still being drawn"
     );
 }
