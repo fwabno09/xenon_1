@@ -2444,6 +2444,36 @@ fn resolve_table_cell_fills(
 /// returns), no vertical alignment (baseline is always computed from the
 /// cell's own top edge, never centered/bottom-anchored against the row
 /// height).
+/// A **sufficient condition** for "no row of `table` can be taller than
+/// its own authored `a:tr@h`" — i.e. for clause 1 of the row-height rule
+/// (`row = max(authored h, content height)`) being the identity on this
+/// table.
+///
+/// This is deliberately *not* a claim that tables without text are a
+/// category in the format; they are not. It is the weakest test this
+/// module can currently make that discharges clause 1, because clause 1
+/// needs per-cell text measurement that does not exist yet. A table
+/// holding no runs at all has no content that could push any row past its
+/// authored height, so clause 1 cannot move it — and clause 2 alone is
+/// then the exact rule rather than an approximation of it.
+///
+/// When per-cell text height becomes available this predicate is the
+/// thing that widens (to "no cell's measured content exceeds its row's
+/// authored height"), and the caller does not change.
+///
+/// Conservative in the safe direction: a table whose cells hold only
+/// empty runs returns `true`, and anything it cannot prove inert returns
+/// `false`, leaving that table on its authored heights exactly as before.
+fn table_content_never_exceeds_authored_rows(table: &RawTable) -> bool {
+    table.rows.iter().all(|row| {
+        row.cells.iter().all(|cell| {
+            cell.paragraphs
+                .iter()
+                .all(|para| para.iter().all(|run| run.text.is_empty()))
+        })
+    })
+}
+
 fn table_cell_paint_additions(
     tables: &[(ObjectId, RawTable)],
     scene: &ResolvedScene,
@@ -2470,7 +2500,7 @@ fn table_cell_paint_additions(
         let Some(frame_shape) = scene.shapes.iter().find(|s| s.id == *frame_id) else {
             continue; // frame never resolved a p:xfrm -- nothing to anchor cells to
         };
-        let (origin_x, origin_y, _, _) = frame_shape.device_aabb();
+        let (origin_x, origin_y, _, frame_bottom) = frame_shape.device_aabb();
 
         let mut col_x = Vec::with_capacity(table.col_widths_emu.len() + 1);
         col_x.push(origin_x);
@@ -2479,11 +2509,60 @@ fn table_cell_paint_additions(
             col_x.push(prev.saturating_add(*w));
         }
 
+        // `a:tr@h` is a MINIMUM, not the rendered height. Measured against
+        // real PowerPoint exports, the rule is two clauses:
+        //
+        //   1. each row is `max(authored h, the height its own content
+        //      needs)`;
+        //   2. if the rows still fall short of the frame's own height, the
+        //      LAST row absorbs the remainder.
+        //
+        // Only clause 2 is implemented here. It is guarded by
+        // [`table_content_never_exceeds_authored_rows`] -- a **sufficient
+        // condition for clause 1 being the identity**, not a special case
+        // for some category of table. Where clause 1 cannot change any
+        // row, clause 2 alone *is* the whole rule, exactly; where it
+        // could, this stays on the authored heights rather than
+        // distributing a surplus clause 1 would have consumed. Widening
+        // that guard is how clause 1 lands later -- it is a widening, not
+        // a rewrite.
+        //
+        // The evidence for both clauses, and for why the distribution is
+        // NOT proportional/even/authored-only, is in `docs/PROGRESS.md`
+        // (`poi_table_test2.pptx`, seven rows, five distinct authored
+        // heights and a zero-height row, measured row by row against
+        // PowerPoint).
+        //
+        // Note the direction of causation: the frame's own `cy` is a value
+        // PowerPoint **writes back** once it has laid the table out, not
+        // an input that drives the layout. Clause 2 reads it as a
+        // recorded result, which is why it is only trustworthy when
+        // clause 1 is inert.
+        let authored_total: i64 = table
+            .rows
+            .iter()
+            .map(|r| r.height_emu)
+            .fold(0i64, i64::saturating_add);
+        let shortfall = frame_bottom
+            .saturating_sub(origin_y)
+            .saturating_sub(authored_total);
+        let last_row_growth = if shortfall > 0 && table_content_never_exceeds_authored_rows(table) {
+            shortfall
+        } else {
+            0
+        };
+
         let mut row_y = Vec::with_capacity(table.rows.len() + 1);
         row_y.push(origin_y);
-        for row in &table.rows {
+        let last_idx = table.rows.len().saturating_sub(1);
+        for (idx, row) in table.rows.iter().enumerate() {
             let prev = *row_y.last().unwrap_or(&origin_y);
-            row_y.push(prev.saturating_add(row.height_emu));
+            let h = if idx == last_idx {
+                row.height_emu.saturating_add(last_row_growth)
+            } else {
+                row.height_emu
+            };
+            row_y.push(prev.saturating_add(h));
         }
 
         for (row_idx, row) in table.rows.iter().enumerate() {
@@ -7249,6 +7328,53 @@ mod build_glyph_runs_wrapping_tests {
         // must reproduce the same no-extra-entry behavior.
         let glyph_runs_absent = build_glyph_runs(vec![run], &[], &[], &[], &[], &[], &scene);
         assert_eq!(glyph_runs_absent.len(), 1);
+    }
+
+    /// The row-height guard is a **sufficient condition for clause 1
+    /// being the identity**, not a test for "tables without text".
+    ///
+    /// It says `true` only when nothing in the table could push a row
+    /// past its authored `a:tr@h`, and stays conservative otherwise: a
+    /// single non-empty run anywhere withholds the surplus, because
+    /// clause 1 -- not implemented -- might have consumed it.
+    /// `poi_table_test2.pptx` is why that matters: it is full of text,
+    /// three of its seven rows grow from content, and handing its 765386
+    /// EMU surplus to the last row would move that row from a measured
+    /// 39px to 119px.
+    #[test]
+    fn table_row_growth_guard_is_conservative_about_content() {
+        use crate::table::{RawTableCell, RawTableRow, RawTableRun, RawTblPr};
+        let cell = |texts: &[&str]| RawTableCell {
+            paragraphs: vec![texts
+                .iter()
+                .map(|t| RawTableRun {
+                    text: (*t).to_string(),
+                    sz_centipt: None,
+                })
+                .collect()],
+            direct_fill: None,
+        };
+        let table = |cells: Vec<RawTableCell>| RawTable {
+            col_widths_emu: vec![100],
+            rows: vec![RawTableRow { height_emu: 10, cells }],
+            tbl_pr: RawTblPr::default(),
+        };
+        assert!(
+            table_content_never_exceeds_authored_rows(&table(vec![cell(&[])])),
+            "a cell with no runs cannot exceed its authored row height"
+        );
+        assert!(
+            table_content_never_exceeds_authored_rows(&table(vec![cell(&["", ""])])),
+            "runs decoding to empty text paint nothing, so cannot grow a row"
+        );
+        assert!(
+            !table_content_never_exceeds_authored_rows(&table(vec![cell(&["x"])])),
+            "any real text withholds the surplus -- clause 1 might have              consumed it, and this module cannot yet tell"
+        );
+        assert!(
+            !table_content_never_exceeds_authored_rows(&table(vec![cell(&[]), cell(&["", "y"])])),
+            "one non-empty run anywhere in the table is enough"
+        );
     }
 }
 

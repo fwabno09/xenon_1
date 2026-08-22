@@ -10644,3 +10644,56 @@ fn cnvpr_hidden_suppresses_a_hidden_group_and_everything_inside_it() {
          same background colour"
     );
 }
+
+/// `a:tr@h` is a MINIMUM row height, and a table stretches to fill its
+/// own `p:graphicFrame`. `Test_Examples/pptx/
+/// lo_sd_tdf144092-emptyShapeTextProps.pptx` authors two rows of
+/// `h="370840"` (741680 EMU total) inside a frame of `cy="1925320"`, and
+/// PowerPoint renders the table filling that frame with the surplus in
+/// the LAST row -- measured 37px and 161px against a 202px frame. This
+/// engine laid both rows out at their authored height and drew a table
+/// less than half the height it should be.
+///
+/// The measured evidence for the distribution rule (and for why it is
+/// neither proportional, nor an even split, nor authored-only) is in
+/// `docs/PROGRESS.md`, from `poi_table_test2.pptx`.
+///
+/// Asserted on the painted body-row band rather than on row_y arithmetic,
+/// because the arithmetic being right while nothing reaches the canvas is
+/// exactly the failure to exclude.
+#[test]
+fn a_table_stretches_to_fill_its_graphic_frame_with_the_surplus_in_the_last_row() {
+    let Some(bytes) =
+        test_examples_pptx_or_skip("lo_sd_tdf144092-emptyShapeTextProps.pptx")
+    else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let png = render_slide_png_with_theme(&bytes, &names[0], SCALE_FX_ONE).expect("renders");
+    let (w, h, px) = decode_png(&png);
+    assert!(w >= 640 && h >= 480);
+
+    // The body row's own fill, sampled down a column well inside the
+    // table's first grid column.
+    let x = (w / 3) as usize;
+    let at = |y: usize| {
+        let i = (y * w as usize + x) * 4;
+        (px[i], px[i + 1], px[i + 2])
+    };
+    let body_rows = (0..h as usize)
+        .filter(|&y| {
+            let (r, g, b) = at(y);
+            // the light-blue body fill, distinct from the darker header
+            (200..=225).contains(&r) && (205..=230).contains(&g) && b > 225
+        })
+        .count();
+
+    // Authored height is 370840 EMU; the frame is 1925320 EMU, so the last
+    // row must be ~4x its authored height, not equal to it.
+    let authored_px = 370_840_f64 * f64::from(h) / 6_858_000.0;
+    assert!(
+        f64::from(u32::try_from(body_rows).expect("fits")) > authored_px * 2.5,
+        "the last row must absorb the frame's surplus: measured {body_rows}px          of body fill against an authored {authored_px:.0}px -- a row still          at its authored height means the table never stretched"
+    );
+}

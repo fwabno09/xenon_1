@@ -4,6 +4,84 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-forty-ninth run** (branch `fleet/group2`, table row heights —
+  clause 2 of 2): `lo_sd_tdf144092-emptyShapeTextProps` goes from score
+  **25.84 to 4.16**, coverage **61.19% to 100.00%**, mean abs 5.201 to
+  **1.126**. The table now spans exactly the frame PowerPoint gives it
+  (top y=77, bottom y=276, both matching ground truth to the pixel).
+
+  **`a:tr@h` is a MINIMUM, and `p:graphicFrame@cy` is a value PowerPoint
+  WRITES BACK after laying the table out — not an input that drives it.**
+  Anyone who assumes `cy` drives layout will build the wrong model. The
+  measured rule has two clauses:
+
+  1. each row is `max(authored h, the height its own content needs)`;
+  2. if the rows still fall short of the frame, the **last** row absorbs
+     the remainder.
+
+  **The discrimination, row by row.** `poi_table_test2.pptx` slide 1 was
+  chosen because it has 7 rows, five distinct authored heights and a
+  **zero-height row** — enough to separate every candidate rule. Measured
+  against the real PowerPoint export at 1280x720:
+
+  | row | authored EMU | authored px | measured px | verdict |
+  |-----|-------------:|------------:|------------:|---------|
+  | 1 | 461434 | 48.4 | 50 | at authored |
+  | 2 | 370840 | 38.9 | 55 | **grew +16** |
+  | 3 | 185420 | 19.5 | 38 | **grew +19** |
+  | 4 | 690034 | 72.4 | 73 | at authored |
+  | 5 | **0** | 0.0 | **42** | **grew +42** |
+  | 6 | 370840 | 38.9 | 39 | at authored |
+  | 7 | 370840 | 38.9 | 39 | at authored |
+
+  Table total 336px against a frame of 337.5px. **All four hypotheses we
+  had listed are refuted by this table**: rows 6/7 at authored height
+  rule out *last-row-absorbs* (row 7 would be 119px); the zero-height row
+  growing to 42px rules out *proportional* (it would stay 0) and every
+  *even split* (~11–13px); rows 1/4/6/7 unchanged rule out *split among
+  all rows*. The rows that grew — 2, 3, 5 — are exactly those whose
+  **content** needs more room, which is clause 1. The experiment rejected
+  the whole candidate set rather than choosing within it.
+
+  **Only clause 2 is implemented**, guarded by
+  `table_content_never_exceeds_authored_rows` — a **sufficient condition
+  for clause 1 being the identity**, deliberately *not* a special case
+  for "tables without text" (no such category exists in the format).
+  Where clause 1 cannot move any row, clause 2 alone *is* the exact rule;
+  where it could, the table stays on authored heights rather than
+  distributing a surplus clause 1 would have consumed. Clause 1 later
+  **widens that guard** rather than rewriting the caller.
+
+  **Cross-lane safety, proven not inferred**: `poi_table_test2` is in
+  `group3_all.txt`, and clause 2 applied to it unguarded would move its
+  last row from a measured 39px to 119px. Rendered before and after the
+  change, its PNG is **byte-identical** (sha256 match) — the guard keeps
+  it out of the new path entirely.
+
+  **Prediction accuracy, recorded honestly**: predicted coverage >97%
+  (actual **100.00%**, exact), score <3 (actual **4.16**, optimistic) and
+  SSIM >0.99 (actual **0.9648**, wrong). The residual is *not* row
+  heights, which are now correct: PowerPoint draws a **3px white gap**
+  between the two rows (y 113..115) where this engine draws a 2px dark
+  border, so the rows abut differently. That is table **border styling**,
+  a separate concern from row geometry, and it accounts for the whole
+  1.75% spurious and the SSIM shortfall.
+
+  **OPEN TICKET — clause 1: per-cell content height feeding back into row
+  layout.** Squarely text-layout territory (Group 3, or a post-merge
+  assignment). The table above is the evidence whoever takes it needs:
+  three rows of `poi_table_test2` grow from content by +16/+19/+42px, and
+  a row authoring `h="0"` still renders 42px tall. Until it lands, every
+  table containing text renders at its authored row heights, which is
+  what this engine already did.
+
+  **Tests**: `table_row_growth_guard_is_conservative_about_content`
+  (empty runs are inert; a single non-empty run anywhere withholds the
+  surplus) and `render_e2e`'s
+  `a_table_stretches_to_fill_its_graphic_frame_with_the_surplus_in_the_last_row`,
+  which asserts on the painted body-row band rather than on `row_y`
+  arithmetic — the arithmetic being right while nothing reaches the
+  canvas is exactly the failure to exclude.
 - **Hundred-forty-eighth run** (branch `fleet/group2`, `p:cNvPr@hidden`):
   a **correctness** bug, not a fidelity gap — this engine displayed
   content the author explicitly marked hidden.
