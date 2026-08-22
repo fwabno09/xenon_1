@@ -1532,6 +1532,24 @@ fn paint_scene(
                         // The image/gradient paints stay on `Norm` only:
                         // a shaded overlay of a picture fill has no
                         // defined meaning here, and no fixture uses one.
+                        //
+                        // **A path gradient is ONE gradient across the
+                        // whole shape, not one per contour**, and that is
+                        // a property of the primitive rather than a
+                        // choice made here: both
+                        // `fill_quad_polygon_gradient` and
+                        // `fill_quad_polygon_path_gradient` build their
+                        // shader from `quad` alone
+                        // (`linear_gradient_shader`/
+                        // `radial_gradient_shader` take no vertices), and
+                        // use `local_points` only as the clip path. So
+                        // calling either once per contour paints a single
+                        // shape-space gradient that every contour samples
+                        // in the same frame -- per-contour gradient
+                        // geometry is not expressible without a different
+                        // primitive, and nothing in this corpus asks for
+                        // it. The linear branch above already relies on
+                        // exactly this; the path branch just joins it.
                         match contour.fill {
                             PathFillMode::None => {}
                             PathFillMode::Norm => {
@@ -1539,6 +1557,15 @@ fn paint_scene(
                                     backend.fill_quad_polygon_image(&quad, points, image);
                                 } else if let Some(gradient) = gradient {
                                     backend.fill_quad_polygon_gradient(&quad, points, gradient);
+                                } else if let Some(path_gradient) = path_gradient {
+                                    // Precedence matches every other
+                                    // paint arm: image, then linear, then
+                                    // path gradient, then solid.
+                                    backend.fill_quad_polygon_path_gradient(
+                                        &quad,
+                                        points,
+                                        path_gradient,
+                                    );
                                 } else if let Some(fill) = fill {
                                     backend.fill_quad_polygon(&quad, points, fill);
                                 }

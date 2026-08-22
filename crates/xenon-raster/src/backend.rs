@@ -984,6 +984,24 @@ pub trait RasterBackend {
         local_points: &[(f32, f32)],
         gradient: &LinearGradient,
     );
+    /// [`Self::fill_quad_polygon`]'s **path-gradient** sibling, the same
+    /// relationship [`Self::fill_quad_ellipse_path_gradient`] has to
+    /// [`Self::fill_quad_ellipse`].
+    ///
+    /// Closes a real gap rather than rounding out an API: before this,
+    /// every straight-edge `PathKind` silently dropped an `a:gradFill`/
+    /// `a:path` fill down to the shape's plain solid colour, because the
+    /// polygon arms had no path-gradient branch to take. That was
+    /// invisible while `parallelogram` still fell back to
+    /// `PathKind::Rect` — the rect arm *does* handle path gradients — and
+    /// became visible the moment it got its true outline: correct
+    /// geometry, but grey where PowerPoint paints a green radial.
+    fn fill_quad_polygon_path_gradient(
+        &mut self,
+        quad: &QuadPath,
+        local_points: &[(f32, f32)],
+        gradient: &PathGradient,
+    );
     /// Stroke the open cubic-Bezier path [`quad_curve_path`] builds —
     /// `crate::scene::PathKind::{CurvedConnector2,CurvedConnector3,
     /// CurvedConnector4,CurvedConnector5}`'s own shared paint entry point
@@ -2608,6 +2626,34 @@ impl RasterBackend for TinySkiaBackend {
             return;
         };
         let Some(shader) = linear_gradient_shader(quad, gradient) else {
+            return;
+        };
+        let mut paint = Paint {
+            shader,
+            ..Paint::default()
+        };
+        paint.anti_alias = true;
+        if let Some(sk_path) = quad_polygon_path(quad, local_points) {
+            pixmap.fill_path(
+                &sk_path,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
+    fn fill_quad_polygon_path_gradient(
+        &mut self,
+        quad: &QuadPath,
+        local_points: &[(f32, f32)],
+        gradient: &PathGradient,
+    ) {
+        let Some(pixmap) = self.pixmap.as_mut() else {
+            return;
+        };
+        let Some(shader) = radial_gradient_shader(quad, gradient) else {
             return;
         };
         let mut paint = Paint {

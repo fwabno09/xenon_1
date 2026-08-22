@@ -4,6 +4,70 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-fifty-first run** (branch `fleet/group2`, merge-conflict
+  resolution at source): the `CustomPolygon` paint arm now handles
+  `path_gradient`, closing a **semantic** conflict between this branch
+  and Group 1's rather than leaving it to be guessed at during a merge.
+
+  **The conflict.** Group 1's `2c2c9b4` added a `path_gradient` branch to
+  seven paint arms that were silently dropping `a:gradFill`/`a:path`
+  fills, `CustomPolygon` among them. This branch's `05e8235` then
+  *replaced* that whole arm with the contour-table loop, which handled
+  `image`/`gradient`/`fill` but not `path_gradient` — so merging it
+  verbatim would have silently undone Group 1's fix for that arm.
+
+  **Per-contour or per-shape? Settled mechanically, not by preference.**
+  Both `fill_quad_polygon_gradient` and
+  `fill_quad_polygon_path_gradient` build their shader from **`quad`
+  alone** (`linear_gradient_shader`/`radial_gradient_shader` take no
+  vertices) and use `local_points` only as the clip path. So calling
+  either once per contour paints a *single* shape-space gradient that
+  every contour samples in the same frame. Per-contour gradient geometry
+  is not expressible without a different primitive, so there was no
+  choice to make — and the linear branch in this same loop already
+  relied on exactly that.
+
+  **Independently confirmed by Group 1's own multi-contour arm.** Their
+  `disjoint_contours` route — described in their own comment as "several
+  independent pieces rather than a hole… one backend call per contour,
+  the `Can`/`Bevel` technique" — has the identical structure and
+  precedence (`image` > `gradient` > `path_gradient` > `fill`, per
+  contour, one shared `quad`) for the identical semantic category that
+  this run's census established for multi-`<a:path>` `custGeom`. Two
+  routes to the same answer: theirs from preset geometry, this one from
+  the primitive's signature.
+
+  **The primitive was not on this branch.**
+  `fill_quad_polygon_path_gradient` is Group 1's, added in `2c2c9b4`;
+  `fleet/group2` had neither the trait method nor the impl, so the branch
+  could not have compiled without it. Both were transplanted **verbatim**
+  from their tip rather than re-authored, so the merge sees identical
+  content on both sides instead of two divergent implementations.
+
+  The four `ST_PathFillMode` shade tiers stay solid-fill-only, unchanged:
+  a shaded overlay of a gradient has no defined meaning, which is the
+  same reason `image` and `gradient` were already documented as `Norm`-
+  only in this loop.
+
+  **Verified as latent, by byte-identity rather than by score** — Group 1
+  characterised the gap as latent (no corpus fixture pairs a `custGeom`
+  with a path gradient) and that reproduces exactly: **95/95 renders
+  byte-identical**, workspace 2521 passed / 7 failed, unchanged. The
+  liveness guard was used before believing the suite (Defender had the
+  binary locked at check time; the run itself came back clean).
+
+  No fixture-based test is possible for the same reason the change is
+  latent, and a synthetic one would mean constructing a twenty-argument
+  `paint_scene` call for a path that moves no pixel — disproportionate.
+  The reasoning that must survive is in the arm's own comment: the
+  shader comes from `quad`, the points are only the clip.
+
+  **Flagged for Group 1**: their `Donut`/`Frame`/`NoSmoking`/`Funnel`
+  winding arm still has **no** `path_gradient` branch, because
+  `fill_quad_polygon_multi` has no path-gradient sibling. A holed shape
+  authoring `a:gradFill`/`a:path` therefore still drops silently to its
+  solid colour — the same latent gap their pass closed elsewhere, in the
+  one arm that needs a new primitive rather than an extra branch.
 - **Hundred-fiftieth run** (branch `fleet/group2`, table grid-line
   colour): grid lines now take their colour from the table style's own
   `a:tcBdr` instead of a hardcoded `Rgba8::BLACK`.
