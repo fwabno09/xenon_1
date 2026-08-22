@@ -10281,3 +10281,63 @@ fn smartart_dsp_xfrm_rot_places_the_chevron_rotated_not_axis_aligned() {
          ever painted here. PowerPoint leaves it white"
     );
 }
+
+/// The same fixture's "Diagram 5" builds its six nodes as
+/// `<a:prstGeom prst="chevron"><a:avLst/></a:prstGeom>`. `chevron` was
+/// absent from `xenon_core::shape_kind::preset_name_kind`'s table, so it
+/// fell through to the `PathKind::Rect` bounding-box fallback and each
+/// node painted as a solid blue *square* where PowerPoint draws an arrow
+/// band with a notch cut into its back edge.
+///
+/// The discriminator is the notch: a point inside it is *interior to the
+/// shape's bounding box* but *outside the shape itself*, so the old
+/// rectangle fallback painted it and the real geometry must not. Both
+/// points below were read off PowerPoint's own export first — it leaves
+/// the notch point white (254,254,254, i.e. white plus faint edge AA)
+/// and paints the body point (124,167,234).
+///
+/// These nodes are rotated 90 degrees, so the notch opens toward the top
+/// of the screen; the sample points are given in slide EMU and converted
+/// against the returned canvas so the test states device-independent
+/// geometry.
+#[test]
+fn smartart_chevron_preset_cuts_its_notch_instead_of_painting_a_bounding_box() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_tdf125551.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let png_bytes = render_slide_png_with_theme(&bytes, &names[0], SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+
+    const SLD_CX_EMU: i64 = 9_144_000;
+    const SLD_CY_EMU: i64 = 6_858_000;
+    let at = |x_emu: i64, y_emu: i64| -> [u8; 3] {
+        let x = (x_emu * i64::from(w) / SLD_CX_EMU) as u32;
+        let y = (y_emu * i64::from(h) / SLD_CY_EMU) as u32;
+        assert!(x < w && y < h, "sample {x},{y} inside {w}x{h}");
+        let i = ((y * w + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2]]
+    };
+
+    // Horizontally centered on the first chevron, ~2/3 of the way up its
+    // rotated box: inside the notch PowerPoint cuts, and inside the
+    // bounding box the old fallback filled.
+    let notch = at(781_050, 3_886_200);
+    assert!(
+        notch.iter().all(|&c| c >= 250),
+        "the chevron's notch must be left unpainted -- the pre-fix \
+         PathKind::Rect fallback filled this point solid blue. \
+         PowerPoint leaves it white; got {notch:?}"
+    );
+
+    // Straight below it, past the notch apex: solidly inside the band, so
+    // this must still be painted (a notch cut too deep, or a shape that
+    // vanished entirely, would fail here rather than pass quietly).
+    let body = at(781_050, 4_076_700);
+    assert!(
+        body[2] > body[0] && body[2] > 128,
+        "below the notch apex the chevron's own blue gradient body must \
+         still paint; PowerPoint gives (124,167,234), got {body:?}"
+    );
+}

@@ -258,6 +258,26 @@ pub fn preset_name_kind(prst: &str, av_lst_text: &str) -> PathKind {
         "smileyFace" => PathKind::SmileyFace {
             adj: extract_adj_guide_value(text).unwrap_or(SMILEY_FACE_DEFAULT_ADJ),
         },
+        // `Test_Examples/pptx/lo_sd_tdf125551.pptx` slide 1's own
+        // SmartArt "Diagram 5" (`ppt/diagrams/drawing2.xml`): six
+        // `prst="chevron"` nodes, each with an empty `<a:avLst/>` (so:
+        // the default `adj`), which were absent from this match and fell
+        // through to the bounding-box `PathKind::Rect` below -- painting
+        // plain blue squares where PowerPoint draws interlocking arrows.
+        // The single `adj` is stored raw here and its `maxAdj` bound
+        // applied at evaluation, the same split every adjustable preset
+        // above already uses.
+        //
+        // **Unlike every other arm in this match**, this preset's
+        // geometry was NOT verified against a fetched
+        // `presetShapeDefinitions.xml` -- it was measured off a real
+        // PowerPoint export instead. See
+        // `xenon_raster::scene::PathKind::Chevron`'s own doc comment,
+        // which records exactly what was measured, what that pins down,
+        // and what remains unverified.
+        "chevron" => PathKind::Chevron {
+            adj: extract_adj_guide_value(text).unwrap_or(CHEVRON_DEFAULT_ADJ),
+        },
         _ => PathKind::Rect,
     }
 }
@@ -272,6 +292,21 @@ pub fn preset_name_kind(prst: &str, av_lst_text: &str) -> PathKind {
 /// draws a frown (see `xenon_raster::scene::PathKind::
 /// smiley_mouth_points`).
 const SMILEY_FACE_DEFAULT_ADJ: i32 = 4_653;
+
+/// The default `adj` guide value for `chevron` — the notch/point depth a
+/// shape whose `<a:avLst>` is empty rests at, as a fraction (in 100000ths)
+/// of the shape's own **short** side.
+///
+/// **Provenance, weaker than every other default in this module**: those
+/// cite ECMA-376 / a fetched `presetShapeDefinitions.xml`. This one is
+/// pinned by *measurement* of a real PowerPoint export --
+/// `Test_Examples/pptx/lo_sd_tdf125551.pptx` slide 1's own default-`adj`
+/// chevrons render their notch apex 44px deep in an 89px-short-side box,
+/// i.e. `ss/2`, which `50000` reproduces and the competing `w`-based
+/// reading (63.5px) does not. See
+/// `xenon_raster::scene::PathKind::Chevron`'s own doc comment for the
+/// full account of what that measurement does and does not establish.
+const CHEVRON_DEFAULT_ADJ: i32 = 50_000;
 
 /// ECMA-376's own documented default `adj`/`adj1` guide value shared by
 /// `snip1Rect`'s own single `adj` and `snip2SameRect`'s own `adj1`
@@ -1369,6 +1404,50 @@ mod tests {
                 "absent guide must resolve to this preset's own default"
             );
         }
+    }
+
+    /// The driving fixture's own authoring: `Test_Examples/pptx/
+    /// lo_sd_tdf125551.pptx` slide 1's `ppt/diagrams/drawing2.xml` writes
+    /// `<a:prstGeom prst="chevron"><a:avLst/></a:prstGeom>` -- an empty
+    /// guide list, so the preset's own default `adj` applies. Before this
+    /// round `chevron` was absent from the match entirely and silently
+    /// became `PathKind::Rect`.
+    #[test]
+    fn prst_geom_kind_maps_chevron_and_defaults_its_adj() {
+        for xml in [
+            &br#"<a:prstGeom prst="chevron"><a:avLst/></a:prstGeom>"#[..],
+            &br#"<a:prstGeom prst="chevron"/>"#[..],
+        ] {
+            assert_eq!(
+                prst_geom_kind(&bag_with(xml)),
+                Some(PathKind::Chevron { adj: 50_000 }),
+                "absent guide must resolve to this preset's own default"
+            );
+        }
+    }
+
+    /// An authored `chevron` `adj` is carried through verbatim (its
+    /// `maxAdj` bound is applied at evaluation in
+    /// `xenon_raster::scene::PathKind::chevron_points`, not here -- the
+    /// same "raw here, clamped at evaluation" split every other
+    /// adjustable preset in this module uses).
+    #[test]
+    fn prst_geom_kind_carries_an_authored_chevron_adj_through_unclamped() {
+        let shallow = bag_with(
+            br#"<a:prstGeom prst="chevron"><a:avLst><a:gd name="adj" fmla="val 25000"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(
+            prst_geom_kind(&shallow),
+            Some(PathKind::Chevron { adj: 25_000 })
+        );
+        let past_max = bag_with(
+            br#"<a:prstGeom prst="chevron"><a:avLst><a:gd name="adj" fmla="val 900000"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(
+            prst_geom_kind(&past_max),
+            Some(PathKind::Chevron { adj: 900_000 }),
+            "out-of-range values are stored verbatim here; the maxAdj              bound belongs to chevron_points"
+        );
     }
 
     /// Round-8 addition: `smileyFace`'s `adj` is the one guide in this

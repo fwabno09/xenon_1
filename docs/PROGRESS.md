@@ -4,6 +4,100 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-thirty-ninth run** (branch `fleet/group2`, isolated worktree
+  off `57a6fb3`, third and final iteration on the same fixture as the two
+  runs below): `chevron` was absent from `preset_name_kind`'s table and
+  fell through to the `PathKind::Rect` bounding-box fallback, painting
+  solid squares where PowerPoint draws notched arrow bands.
+
+  **The bug**: `Test_Examples/pptx/lo_sd_tdf125551.pptx` slide 1's
+  "Diagram 5" (`ppt/diagrams/drawing2.xml`) builds six nodes as
+  `<a:prstGeom prst="chevron"><a:avLst/></a:prstGeom>` -- empty guide
+  list, so the preset's own default `adj`. The identical
+  "unrecognized preset, silent `Rect` fallback" failure mode rounds 5-8
+  already closed for `rightArrow`/`leftArrow`, `curvedConnector2`-`5`,
+  `snip1Rect`/`snip2SameRect`, `flowChartMagneticDisk` and `smileyFace`.
+
+  **Provenance, deliberately weaker than every other preset round here
+  -- do not read this as a spec citation**: rounds 5-8 each verified
+  their geometry against a network-fetched Apache POI
+  `presetShapeDefinitions.xml`. **This round could not.** The fetch
+  truncates that ~2MB document alphabetically, well before `chevron`
+  (it stops around `callout1`), and downloading the file outright was
+  not something this session had standing permission to do. The geometry
+  was therefore **measured off PowerPoint's own export** instead -- a
+  primary source for a rendering engine, but a narrower one, and it is
+  recorded as such in `xenon_raster::scene::PathKind::Chevron`'s own doc
+  comment rather than dressed up as a fetched-formula derivation.
+
+  **What the measurement actually pins down** (the fixture's first
+  chevron, whose rotated device box is 89x127 px, so `ss = min(w,h)` =
+  89 px): PowerPoint's own back-edge notch reaches its apex **44 px**
+  deep, against `ss/2 = 44.5 px` predicted by `adj = 50000`. The
+  competing reading `x1 = w * a / 100000` would place the apex at
+  63.5 px, which the export plainly contradicts -- so both the
+  short-side cross term and the `50000` default are pinned by
+  measurement, not assumed. Post-fix, our own notch apex lands on rows
+  43/44 against PowerPoint's 43/44, and both V arms track it to within
+  1 px along their whole length. Still **unverified**: the `maxAdj`
+  bound, implemented on the conservative `0..=100000*w/ss` reading
+  (a no-op at the only value any reachable fixture authors); a future
+  round that does obtain the real file should re-check it.
+
+  **Fix**: new `PathKind::Chevron { adj }` in
+  `crates/xenon-raster/src/scene.rs` plus `chevron_points(w, h)` -- which
+  takes `w`/`h` (unlike the `'static` `polygon_points` lists) precisely
+  because `x1` depends on `ss = min(w,h)`, a genuine cross-dimension
+  term; that dependency is the module doc comment's own recorded reason
+  several presets stayed unmapped in earlier rounds.
+  `crates/xenon-raster/src/render.rs` gained its arm, routed through the
+  same `fill_quad_polygon`/`stroke_quad_polygon` primitives the snip arm
+  uses, taking `src.local_ext` rather than `quad`'s AABB -- which matters
+  more here than anywhere else, since these nodes are rotated 90 degrees
+  and the AABB's w/h are swapped relative to the true local box, which
+  would invert `ss`'s cross term. `crates/xenon-core/src/shape_kind.rs`
+  maps the name and defaults the guide (`CHEVRON_DEFAULT_ADJ`).
+
+  **Measured**: `lo_sd_tdf125551` score 26.97 -> **26.15**, SSIM 0.8415
+  -> **0.8486**, **spurious 5.53% -> 1.40%** (the square corners that
+  were never part of the real shape), mean abs 11.702 -> 10.946, diff%
+  19.14 -> 18.13. Coverage moved 47.97% -> 47.52%, i.e. very slightly
+  *down*, which is the honest expected direction: this change only ever
+  removes ink, and the notch it removes had been coincidentally
+  overlapping a little of PowerPoint's own. Group: mean SSIM 0.9389 ->
+  0.9390, mean abs 8.983 -> 8.975. **Exactly 1 of 93** comparable
+  fixtures changed -- the target -- and zero regressed.
+
+  Across all three runs this fixture went **51.80 -> 26.15** (SSIM
+  0.7648 -> 0.8486, coverage 1.84% -> 47.52%, spurious 37.90% -> 1.40%).
+
+  **Separate pre-existing bug found while verifying this one, NOT fixed
+  and NOT caused here**: the render paints a spurious 1px horizontal line
+  in flat `accent1` (79,129,189) at device row 403, running from x=0
+  across to x=448. It is provably not the chevron's: it starts at x=0,
+  outside both the chevron's own box (x 38..127) and the diagram frame
+  (x >= 38), and a shape cannot paint outside its own box. Confirmed
+  present in the previous run's own saved side-by-side (at image x=10/20/
+  30, with pure white 3px above and below) i.e. before this change. The
+  chevron notch merely stopped covering part of it. Worth its own ticket.
+
+  **Tests**: `xenon-raster` gained four unit tests --
+  `chevron_points_at_the_default_adj_matches_the_measured_formula`,
+  `chevron_points_depend_on_the_short_side_not_the_width` (a tall box,
+  where `ss = w`; the two together cannot both hold if `ss` were wrong),
+  `chevron_points_clamps_adj_above_max_adj`, and
+  `chevron_points_returns_none_for_degenerate_input_and_other_kinds`.
+  `xenon-core` gained `prst_geom_kind_maps_chevron_and_defaults_its_adj`
+  and `prst_geom_kind_carries_an_authored_chevron_adj_through_unclamped`.
+  `render_e2e.rs` gained
+  `smartart_chevron_preset_cuts_its_notch_instead_of_painting_a_bounding_box`,
+  which asserts a real pixel *inside the notch* is left white (the
+  pre-fix `Rect` fallback filled it solid blue) and one below the apex is
+  still painted -- so both "notch missing" and "notch cut too deep"
+  fail it. `cargo test -p xenon-raster --lib`: **235 passed, 0 failed**.
+  `-p xenon-core --lib`: **787 passed, 0 failed**.
+  `--test render_e2e --no-fail-fast`: **88 passed, 4 failed** -- the same
+  pre-existing quartet the Hundred-thirty-fifth run onward documented.
 - **Hundred-thirty-eighth run** (branch `fleet/group2`, isolated
   worktree off `57a6fb3`, directly continuing the Hundred-thirty-seventh
   run below): a SmartArt `dsp:sp`'s own `a:xfrm@rot`/`@flipH`/`@flipV`

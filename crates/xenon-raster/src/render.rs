@@ -1359,6 +1359,34 @@ fn paint_scene(
                     backend.stroke_quad_polygon(&quad, &points, stroke, width_px, style);
                 }
             }
+            PathKind::Chevron { .. } => {
+                // `Test_Examples/pptx/lo_sd_tdf125551.pptx` slide 1's own
+                // SmartArt "Diagram 5": six `prst="chevron"` nodes that
+                // previously fell through to the `PathKind::Rect`
+                // bounding-box fallback and painted as plain blue
+                // squares where PowerPoint draws interlocking arrows.
+                // `local_ext` (not `quad`'s own AABB) for the identical
+                // reason the arrow/curve/snip arms state -- and it
+                // matters more here than anywhere: these nodes are
+                // rotated 90 degrees, so the AABB's own w/h are swapped
+                // relative to the shape's true local box, which would
+                // invert `ss`'s cross term. Routed through the same
+                // `fill_quad_polygon`/`stroke_quad_polygon` primitives
+                // the snip arm above uses, sharing the identical
+                // centered `[-1,1]^2` local frame.
+                let (w, h) = src.local_ext;
+                let points = kind.chevron_points(w, h).unwrap_or_default();
+                if let Some(image) = &image {
+                    backend.fill_quad_polygon_image(&quad, &points, image);
+                } else if let Some(gradient) = gradient {
+                    backend.fill_quad_polygon_gradient(&quad, &points, gradient);
+                } else if let Some(fill) = fill {
+                    backend.fill_quad_polygon(&quad, &points, fill);
+                }
+                if let Some(stroke) = stroke {
+                    backend.stroke_quad_polygon(&quad, &points, stroke, width_px, style);
+                }
+            }
             PathKind::FlowChartMagneticDisk => {
                 // Round 8's confirmed bug (`Test_Examples/pptx/
                 // lo_oox_ThemeShapesReference.pptx` slide 1's "Flowchart:

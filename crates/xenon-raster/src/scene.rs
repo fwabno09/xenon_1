@@ -546,6 +546,56 @@ pub enum PathKind {
         /// `pin 0 adj 50000` guide constraint.
         adj: i32,
     },
+    /// `prstGeom prst="chevron"` — a right-pointing arrow *band*: a
+    /// rectangle whose right edge is pushed out into a point and whose
+    /// left (back) edge is cut inward by an identically-sized notch, so a
+    /// row of them interlocks. Six vertices, one `avLst` guide (`adj`,
+    /// default `50000`); the notch/point depth is `x1 = ss * a / 100000`
+    /// where `ss = min(w, h)` — a genuine **cross-dimension** term, which
+    /// is exactly why this kind needs [`Self::chevron_points`]'s own
+    /// `w`/`h` arguments and cannot join [`Self::polygon_points`]'s
+    /// aspect-independent `'static` lists (the module doc comment's own
+    /// recorded reason some presets stayed unmapped in earlier rounds).
+    ///
+    /// **Provenance, deliberately weaker than this module's other
+    /// preset kinds — read this before trusting it**: every other variant
+    /// here cites a network-fetched real `presetShapeDefinitions.xml`
+    /// copy. This one does **not**. That file could not be retrieved in
+    /// the session that added this variant (the fetch truncates the ~2MB
+    /// document alphabetically, well before `chevron`). The geometry
+    /// below was instead **measured off PowerPoint's own rendered
+    /// output** — a primary source for a rendering engine, but a
+    /// different and narrower one, so it is recorded as such rather than
+    /// dressed up as a spec citation.
+    ///
+    /// What was measured (`Test_Examples/pptx/lo_sd_tdf125551.pptx`
+    /// slide 1, `ppt/diagrams/drawing2.xml`'s first `dsp:sp`, an
+    /// `<a:avLst/>`-empty i.e. default-`adj` chevron whose rotated device
+    /// box is 89x127 px, so `ss` = 89 px): PowerPoint's own back-edge
+    /// notch reaches its apex **44 px** deep, against `ss/2 = 44.5 px`
+    /// predicted by `adj = 50000`. The competing reading `x1 = w * a /
+    /// 100000` would put the apex at 63.5 px, which the export plainly
+    /// contradicts — so the short-side (`ss`) cross term and the `50000`
+    /// default are both pinned by measurement, not assumed. The
+    /// point-side depth measured consistently (the silhouette starts
+    /// narrowing ~`ss/2` before the far edge and converges on the edge
+    /// midpoint).
+    ///
+    /// Still *unverified* against the real definition, and therefore
+    /// implemented on the conservative reading: this preset's own
+    /// `maxAdj` guide. ECMA's chevron family constrains `adj` to
+    /// `0..=100000*w/ss` (a notch may not eat past the shape's own
+    /// width); [`Self::chevron_points`] applies exactly that clamp, which
+    /// is a no-op at the only value any fixture in reach actually
+    /// authors (the default). A future round that does obtain the real
+    /// file should re-check that bound rather than inherit it from here.
+    Chevron {
+        /// The shape's own resolved `adj` guide (default `50000`),
+        /// unclamped — [`Self::chevron_points`] applies the `maxAdj`
+        /// bound, the same "raw here, clamped at evaluation" split
+        /// [`Self::Snip1Rect`]/[`Self::RoundRect`] already use.
+        adj: i32,
+    },
     /// `prstGeom prst="snip2SameRect"` — round 7's addition, the actual
     /// preset App K B.9's confirmed bug names:
     /// `Test_Examples/pptx/lo_oox_curvedConnectors.pptx` slide1's
@@ -798,6 +848,7 @@ impl PathKind {
             | PathKind::CurvedConnector5 { .. }
             | PathKind::Snip1Rect { .. }
             | PathKind::Snip2SameRect { .. }
+            | PathKind::Chevron { .. }
             | PathKind::FlowChartMagneticDisk
             | PathKind::SmileyFace { .. }
             | PathKind::CustomPolygon { .. } => None,
@@ -1216,6 +1267,60 @@ impl PathKind {
             }
             _ => None,
         }
+    }
+
+    /// [`Self::Chevron`]'s own six-vertex arrow-band outline, in the same
+    /// centered `[-1,1]^2` local frame [`Self::polygon_points`]/
+    /// [`Self::snip_points`] already share. `None` for every other kind,
+    /// and for a degenerate (non-positive) box, where `ss = min(w, h)`
+    /// has no meaningful value — the identical guard
+    /// [`Self::snip_points`] uses.
+    ///
+    /// Takes `w`/`h` for the reason [`Self::Chevron`]'s own doc comment
+    /// records: `x1` depends on `ss = min(w, h)`, a cross-dimension term,
+    /// so unlike [`Self::disk_points`] this outline genuinely differs by
+    /// aspect ratio and cannot be a `'static` list.
+    ///
+    /// Vertices, walking the band clockwise from its back-top corner
+    /// (`l=0, t=0, r=w, b=h`, this module's shared local-box convention):
+    /// `(0,0)` back-top, `(x2,0)` front-top, `(w,h/2)` the point,
+    /// `(x2,h)` front-bottom, `(0,h)` back-bottom, `(x1,h/2)` the notch
+    /// apex — where `x1 = ss*a/100000` and `x2 = w - x1`. One simple,
+    /// consistently-wound closed polygon, as `crate::backend`'s nonzero
+    /// fill rule requires.
+    ///
+    /// **See [`Self::Chevron`]'s own doc comment for this geometry's
+    /// provenance**, which is measurement of a real PowerPoint export
+    /// rather than the fetched `presetShapeDefinitions.xml` every other
+    /// preset in this module cites.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn chevron_points(self, w: i64, h: i64) -> Option<Vec<(f32, f32)>> {
+        let PathKind::Chevron { adj } = self else {
+            return None;
+        };
+        if w <= 0 || h <= 0 {
+            return None; // degenerate box: no well-defined ss fraction.
+        }
+        let (wf, hf) = (w as f64, h as f64);
+        let ss = wf.min(hf);
+        let lf = |x: f64, y: f64| ((2.0 * x / wf - 1.0) as f32, (2.0 * y / hf - 1.0) as f32);
+        // `maxAdj = 100000 * w / ss` -- see this method's own and
+        // `Self::Chevron`'s doc comments for why this bound is the
+        // conservative, still-unverified-against-the-real-file reading.
+        // A no-op at the default `50000` whenever `w >= h`.
+        let max_adj = 100_000.0 * wf / ss;
+        let a = f64::from(adj).clamp(0.0, max_adj);
+        let x1 = ss * a / 100_000.0;
+        let x2 = wf - x1;
+        Some(vec![
+            lf(0.0, 0.0),
+            lf(x2, 0.0),
+            lf(wf, hf / 2.0),
+            lf(x2, hf),
+            lf(0.0, hf),
+            lf(x1, hf / 2.0),
+        ])
     }
 
     /// [`Self::FlowChartMagneticDisk`]'s own closed cylinder silhouette
@@ -2366,6 +2471,81 @@ mod tests {
     /// resolved, not conflated: `ss=100`, `tx1=20,tx2=180`, `bx1=10,
     /// bx2=190,by1=90`. Eight vertices, independently recomputed from
     /// this method's own doc comment's fetched formula.
+    /// `chevron` at its own default `adj` (`50000`) in a wide box:
+    /// `ss = min(100,50) = 50`, so `x1 = 50*50000/100000 = 25` and
+    /// `x2 = 100-25 = 75`. Every expected point recomputed by hand from
+    /// this method's own doc-comment formula, not read back from the
+    /// implementation under test.
+    #[test]
+    fn chevron_points_at_the_default_adj_matches_the_measured_formula() {
+        let got = PathKind::Chevron { adj: 50_000 }
+            .chevron_points(100, 50)
+            .expect("Chevron has chevron points");
+        assert_eq!(
+            got,
+            vec![
+                (-1.0, -1.0),
+                (0.5, -1.0),
+                (1.0, 0.0),
+                (0.5, 1.0),
+                (-1.0, 1.0),
+                (-0.5, 0.0),
+            ],
+            "(0,0) back-top, (x2,0) front-top, (w,h/2) point, (x2,h)              front-bottom, (0,h) back-bottom, (x1,h/2) notch apex"
+        );
+    }
+
+    /// The `ss = min(w,h)` cross term is what makes this kind
+    /// aspect-dependent, so a *tall* box must not reuse the wide box's
+    /// answer: here `ss = w = 50`, so `x1 = 25` and `x2 = 50-25 = 25`
+    /// coincide -- the notch apex and the front edge land on the same
+    /// local x (`0.0`), a legitimate degenerate chevron, not a bug. If
+    /// the formula wrongly used `w` for `ss` in the wide case this test
+    /// and the one above could not both hold.
+    #[test]
+    fn chevron_points_depend_on_the_short_side_not_the_width() {
+        let got = PathKind::Chevron { adj: 50_000 }
+            .chevron_points(50, 100)
+            .expect("Chevron has chevron points");
+        assert_eq!(
+            got,
+            vec![
+                (-1.0, -1.0),
+                (0.0, -1.0),
+                (1.0, 0.0),
+                (0.0, 1.0),
+                (-1.0, 1.0),
+                (0.0, 0.0),
+            ]
+        );
+    }
+
+    /// The `maxAdj = 100000*w/ss` bound: an authored `adj` past it must
+    /// resolve identically to the bound itself, never to a notch deeper
+    /// than the shape's own width.
+    #[test]
+    fn chevron_points_clamps_adj_above_max_adj() {
+        // w=100, h=50 -> ss=50 -> maxAdj = 100000*100/50 = 200000.
+        let over = PathKind::Chevron { adj: 900_000 }
+            .chevron_points(100, 50)
+            .expect("Chevron has chevron points");
+        let at_max = PathKind::Chevron { adj: 200_000 }
+            .chevron_points(100, 50)
+            .expect("Chevron has chevron points");
+        assert_eq!(over, at_max, "adj past maxAdj must clamp to maxAdj");
+    }
+
+    /// Degenerate boxes have no meaningful `ss`, and every other kind
+    /// must decline this constructor -- the identical posture
+    /// `snip_points` already has.
+    #[test]
+    fn chevron_points_returns_none_for_degenerate_input_and_other_kinds() {
+        assert_eq!(PathKind::Chevron { adj: 50_000 }.chevron_points(0, 100), None);
+        assert_eq!(PathKind::Chevron { adj: 50_000 }.chevron_points(100, -5), None);
+        assert_eq!(PathKind::Snip1Rect { adj: 16_667 }.chevron_points(100, 50), None);
+        assert_eq!(PathKind::Rect.chevron_points(100, 50), None);
+    }
+
     #[test]
     fn snip_points_snip2samerect_matches_the_fetched_formula_with_distinct_guides() {
         let got = PathKind::Snip2SameRect {
