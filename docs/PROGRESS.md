@@ -4,6 +4,52 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-fiftieth run** (branch `fleet/group1`): `mathNotEqual` — the
+  single largest error on `lo_sd_tdf114848` slide 3 (70.65 mean-abs in
+  its own box, nearly six times slide 6's largest remaining item).
+
+  **Measured**: slide 3 score 9.42 → **7.67**, SSIM 0.9063 → 0.9212,
+  threshold 8.158% → 6.522%, meanabs 6.965 → 5.066, spurious 15.63% →
+  **8.45%**. Every measure improved; slide 6 unchanged at 2.41.
+  `mathNotEqual` no longer appears in that slide's worst-six at all.
+
+  **Routing decided deliberately, per the rule both groups derived
+  independently**: its `<a:pathLst>` is **one `<a:path>` with one
+  `moveTo` and 19 `lnTo`** — a single straight-edge contour, so it joins
+  the ordinary polygon arm. It *looks* like three overlapping pieces (two
+  bars and a slash) and a three-rectangle reading would have needed three
+  contours; the real outline weaves through all three, because the bars
+  and the slash share boundary. Nothing about the appearance predicts the
+  routing — only the path structure does.
+
+  **An `h`-in-`x` cross term, which no other preset in this sweep has.**
+  `xadj2 = tan hd2 cadj2` derives a *horizontal* offset from the box's
+  *height*, and it feeds every `x` guide in the shape. So this is
+  aspect-ratio dependent without involving `ss = min(w,h)` at all — a
+  third distinct kind of cross term alongside the `ss` fractions and
+  `pie`'s true-angle conversion. `tan` comes from `sincos_60kdeg` as
+  `sin/cos`; `cadj2` is pinned to `±20°` so the cosine is never near
+  zero, and both defaults land on exact table steps.
+
+  Three `?:` guides switch on the sign of `cadj2` — i.e. on which way the
+  slash leans — swapping which end of its top edge leads. The test drives
+  **both** signs plus the vertical case, so the branch taken only at
+  negative lean is covered rather than assumed.
+
+  **Test**: `math_not_equal_slash_leans_by_cr_ang_minus_ninety_degrees`
+  measures the angle between the midpoints of the slash's top and bottom
+  edges **in EMU** and asserts it equals `crAng - 90°`, at two aspect
+  ratios and all three pin positions. That only comes out right if the
+  `h`-in-`x` term is carried, so it is the property rather than a
+  transcription.
+
+  **Slide 3's worst is now** `cloudCallout` 41.8, `wedgeRoundRectCallout`
+  36.1 and 16.4, `rightArrow` 24.97 (already implemented — worth a look,
+  it is the texture-filled one), `parallelogram` 11.8, `diamond` 10.5.
+  `cloudCallout` is **5 `<a:path>` elements with 25 `arcTo`**, so it is
+  independent overlays, not one filled path — a bigger piece than
+  anything in this batch.
+
 - **Hundred-forty-ninth run** (branch `fleet/group1`): **drop shadows now
   follow the shape's silhouette**, not its bounding box — closing the
   `paint_outer_shadow` limitation this branch has been reporting since

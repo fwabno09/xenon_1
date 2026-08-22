@@ -240,6 +240,18 @@ pub fn preset_name_kind(prst: &str, av_lst_text: &str) -> PathKind {
         "plaque" => PathKind::Plaque {
             adj: extract_adj_guide_value(text).unwrap_or(PLAQUE_DEFAULT_ADJ),
         },
+        // Batch 10: `mathNotEqual`, the largest single error left on that
+        // fixture's slide 3. Its `adj2` is an **angle** (60000ths of a
+        // degree, pinned to +-20 degrees of vertical) while `adj1`/`adj3`
+        // are Pct1000 -- a mixed guide set like `blockArc`'s.
+        "mathNotEqual" => PathKind::MathNotEqual {
+            adj1: extract_named_adj_guide_value(text, "adj1")
+                .unwrap_or(MATH_NOT_EQUAL_DEFAULT_ADJ1),
+            adj2: extract_named_adj_guide_value(text, "adj2")
+                .unwrap_or(MATH_NOT_EQUAL_DEFAULT_ADJ2),
+            adj3: extract_named_adj_guide_value(text, "adj3")
+                .unwrap_or(MATH_NOT_EQUAL_DEFAULT_ADJ3),
+        },
         "parallelogram" => PathKind::Parallelogram {
             adj: extract_adj_guide_value(text).unwrap_or(PARALLELOGRAM_DEFAULT_ADJ),
         },
@@ -519,6 +531,23 @@ const BLOCK_ARC_DEFAULT_I_ST_ANG: i32 = 0;
 /// as a fraction of `ss`, the same unit and `pin 0 adj 50000` bound
 /// [`DONUT_DEFAULT_ADJ`] uses, and the same value.
 const BLOCK_ARC_DEFAULT_ADJ3: i32 = 25_000;
+
+/// `mathNotEqual`'s own `adj1` default (`val 23520`) — each bar's
+/// thickness as a fraction of `h`; `pin 0 adj1 50000`.
+const MATH_NOT_EQUAL_DEFAULT_ADJ1: i32 = 23_520;
+
+/// `mathNotEqual`'s own `adj2` default (`val 6600000`) — the slash's
+/// angle in 60000ths of a degree from 3 o'clock, i.e. `110°`, which is
+/// `20°` off vertical. `pin 4200000 adj2 6600000` bounds it to `±20°`,
+/// so this default sits exactly on the upper limit.
+const MATH_NOT_EQUAL_DEFAULT_ADJ2: i32 = 6_600_000;
+
+/// `mathNotEqual`'s own `adj3` default (`val 11760`) — the gap between
+/// the two bars, a fraction of `h`, pinned against the *derived*
+/// `maxAdj3 = 100000 - 2·adj1` so the gap can never swallow them.
+/// Exactly half [`MATH_NOT_EQUAL_DEFAULT_ADJ1`], which is why the
+/// default glyph reads as evenly spaced.
+const MATH_NOT_EQUAL_DEFAULT_ADJ3: i32 = 11_760;
 
 /// `can`'s own `adj` default (`val 25000`) — the rim ellipse's depth as
 /// a fraction of `ss`, via `y1 = */ ss a 200000` (note the `200000`, so

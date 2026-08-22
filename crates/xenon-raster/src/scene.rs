@@ -683,6 +683,48 @@ pub enum PathKind {
         /// evaluation time.
         adj: i32,
     },
+    /// `prstGeom prst="mathNotEqual"` — the `≠` glyph as a shape: two
+    /// horizontal bars with a slanted bar struck through them.
+    ///
+    /// **One `<a:path>`, one `moveTo`, 19 `lnTo`** — a single
+    /// straight-edge contour, despite looking like three overlapping
+    /// pieces. The outline weaves: along the top bar, out to the slash's
+    /// top end and back, on across the top bar, down the right side
+    /// through both bars, around the slash's bottom end, and back along
+    /// the left. Getting that traversal right is the whole shape; a
+    /// three-rectangle reading would need three contours and would not
+    /// match, because the bars and the slash share boundary.
+    ///
+    /// The slash's angle is `crAng = pin 4200000 adj2 6600000` measured
+    /// from 3 o'clock, so `cadj2 = crAng - cd4` is its lean **from
+    /// vertical** — `±20°` at the extremes, `+20°` by default. Its
+    /// half-width follows from `xadj2 = tan hd2 cadj2` and
+    /// `len = mod xadj2 hd2 0`, the hypotenuse of the slash's own run and
+    /// rise, so the struck bar keeps a constant perpendicular thickness
+    /// rather than a constant horizontal one.
+    ///
+    /// **Aspect-ratio dependent**, and unusually so: `xadj2` is derived
+    /// from `hd2` but is added to *x* coordinates, so height leaks into
+    /// the horizontal geometry. Not an `ss = min(w,h)` term — a genuine
+    /// `h`-in-`x` cross term, which no other preset in this sweep has.
+    ///
+    /// Three `?:` guides switch on the sign of `cadj2`, i.e. on which way
+    /// the slash leans, swapping which end of its top edge is the
+    /// "leading" corner. At the default lean they select
+    /// `rx = x7 + dx7`, `lx = x7`, `ry = dy3`, `ly = t`.
+    MathNotEqual {
+        /// `adj1` (default `23520`), each bar's thickness as a fraction
+        /// of `h`; `pin 0 adj1 50000`.
+        adj1: i32,
+        /// `adj2` (default `6600000`), the slash's angle in 60000ths of a
+        /// degree from 3 o'clock; `pin 4200000 adj2 6600000`, i.e. within
+        /// `±20°` of vertical.
+        adj2: i32,
+        /// `adj3` (default `11760`), the gap between the bars as a
+        /// fraction of `h`; pinned against the derived
+        /// `maxAdj3 = 100000 - 2·adj1`.
+        adj3: i32,
+    },
     /// `prstGeom prst="parallelogram"` — a rhomboid, its top edge shifted
     /// right of its bottom edge by `x2 = */ ss a 100000`.
     ///
@@ -1644,6 +1686,7 @@ impl PathKind {
             | PathKind::DiagStripe { .. }
             | PathKind::HalfFrame { .. }
             | PathKind::NotchedRightArrow { .. }
+            | PathKind::MathNotEqual { .. }
             // Flattened arcs, single contour — see
             // [`Self::arc_outline_points`].
             | PathKind::BlockArc { .. }
@@ -2448,6 +2491,68 @@ impl PathKind {
                     lf(0.0, hf),
                 ])
             }
+            PathKind::MathNotEqual { adj1, adj2, adj3 } => {
+                let a1 = f64::from(adj1.clamp(0, 50_000));
+                // `maxAdj3 = +- 100000 0 2a1` -- a derived ceiling, like
+                // `halfFrame`'s, so the gap cannot swallow the bars.
+                let a3 = f64::from(adj3).clamp(0.0, 100_000.0 - 2.0 * a1);
+                let cadj2 = adj2.clamp(4_200_000, 6_600_000) - 5_400_000;
+                let (dy1, dy2) = (hf * a1 / 100_000.0, hf * a3 / 200_000.0);
+                let dx1 = wf * 73_490.0 / 200_000.0;
+                let (hc, vc, hd2) = (wf / 2.0, hf / 2.0, hf / 2.0);
+                let (x1, x8) = (hc - dx1, hc + dx1);
+                let (y2, y3) = (vc - dy2, vc + dy2);
+                let (y1, y4) = (y2 - dy1, y3 + dy1);
+                // `tan hd2 cadj2` from the compiled-in table, not libm:
+                // `cadj2` is bounded to +-20 degrees so `cos` is never
+                // near zero, and both defaults land on exact table steps.
+                let (sin_fx, cos_fx) = sincos_60kdeg(cadj2);
+                #[allow(clippy::cast_precision_loss)]
+                let xadj2 = hd2 * (sin_fx as f64 / cos_fx as f64);
+                let len = (xadj2 * xadj2 + hd2 * hd2).sqrt();
+                let bhw = len * dy1 / hd2;
+                let x7 = hc + xadj2 - bhw / 2.0;
+                // `x6`/`x5`/`x4`/`x3` all share `x7 - xadj2*y/hd2`: the
+                // slash's own x at each bar edge.
+                let sx = |y: f64| x7 - xadj2 * y / hd2;
+                let (x6, x5, x4, x3) = (sx(y1), sx(y2), sx(y3), sx(y4));
+                let dx7 = dy1 * hd2 / len;
+                let dy3 = dy1 * xadj2 / len;
+                // The three `?:` guides, switching on which way the slash
+                // leans (`?: x y z` selects `y` when `x` is strictly
+                // positive).
+                let lean = cadj2 > 0;
+                let (rx, lx) = if lean {
+                    (x7 + dx7, x7)
+                } else {
+                    (x7 + bhw, x7 + bhw - dx7)
+                };
+                let (ry, ly) = if lean { (dy3, 0.0) } else { (0.0, -dy3) };
+                let (dlx, drx) = (wf - rx, wf - lx);
+                let (dly, dry) = (hf - ry, hf - ly);
+                Some(vec![
+                    lf(x1, y1),
+                    lf(x6, y1),
+                    lf(lx, ly),
+                    lf(rx, ry),
+                    lf(x6 + bhw, y1),
+                    lf(x8, y1),
+                    lf(x8, y2),
+                    lf(x5 + bhw, y2),
+                    lf(x4 + bhw, y3),
+                    lf(x8, y3),
+                    lf(x8, y4),
+                    lf(x3 + bhw, y4),
+                    lf(drx, dry),
+                    lf(dlx, dly),
+                    lf(x3, y4),
+                    lf(x1, y4),
+                    lf(x1, y3),
+                    lf(x4, y3),
+                    lf(x5, y2),
+                    lf(x1, y2),
+                ])
+            }
             PathKind::NotchedRightArrow { adj1, adj2 } => {
                 let a1 = f64::from(adj1).clamp(0.0, 100_000.0);
                 let a2 = f64::from(adj2).clamp(0.0, 100_000.0 * wf / ss);
@@ -2738,7 +2843,8 @@ impl PathKind {
             | PathKind::Corner { .. }
             | PathKind::DiagStripe { .. }
             | PathKind::HalfFrame { .. }
-            | PathKind::NotchedRightArrow { .. } => self.inset_polygon_points(w, h),
+            | PathKind::NotchedRightArrow { .. }
+            | PathKind::MathNotEqual { .. } => self.inset_polygon_points(w, h),
             // Outer contour only -- see this method's own doc comment.
             PathKind::Donut { .. }
             | PathKind::Frame { .. }
@@ -5243,6 +5349,47 @@ mod tests {
         assert_eq!(p.polygon_points(), None);
         assert_eq!(PathKind::Diamond.arc_outline_points(10, 10), None);
         assert_eq!(PathKind::Donut { adj: 1 }.arc_outline_points(10, 10), None);
+    }
+
+    /// The slash's lean must equal `crAng - 90°` **in EMU**, measured
+    /// between the midpoints of its top and bottom edges. Pins the guide
+    /// chain's whole point — `xadj2 = tan hd2 cadj2` derives an *x*
+    /// offset from the box's *height*, so the lean only comes out right
+    /// if that `h`-in-`x` cross term is carried. Checked at two aspect
+    /// ratios and both extremes of the pin range, including the negative
+    /// lean that takes the other branch of all three `?:` guides.
+    #[test]
+    fn math_not_equal_slash_leans_by_cr_ang_minus_ninety_degrees() {
+        for (w, h) in [(2_000_264_i64, 785_818_i64), (900_000, 900_000)] {
+            for (adj2, want_deg) in [(6_600_000, 20.0_f64), (4_200_000, -20.0), (5_400_000, 0.0)] {
+                let pts = PathKind::MathNotEqual {
+                    adj1: 23_520,
+                    adj2,
+                    adj3: 11_760,
+                }
+                .inset_polygon_points(w, h)
+                .expect("outline");
+                #[allow(clippy::cast_precision_loss)]
+                let (wd2, hd2) = (w as f64 / 2.0, h as f64 / 2.0);
+                let emu = |i: usize| {
+                    (
+                        f64::from(pts[i].0) * wd2 + wd2,
+                        f64::from(pts[i].1) * hd2 + hd2,
+                    )
+                };
+                // Path positions 2,3 are the slash's top edge; 12,13 its
+                // bottom edge (see the source path order).
+                let (t0, t1, b0, b1) = (emu(2), emu(3), emu(12), emu(13));
+                let top = ((t0.0 + t1.0) / 2.0, (t0.1 + t1.1) / 2.0);
+                let bot = ((b0.0 + b1.0) / 2.0, (b0.1 + b1.1) / 2.0);
+                let got = (top.0 - bot.0).atan2(bot.1 - top.1).to_degrees();
+                assert!(
+                    (got - want_deg).abs() < 0.6,
+                    "at {w}x{h} adj2={adj2}: slash leans {got:.2} deg, expected \
+                     {want_deg} (crAng - 90)"
+                );
+            }
+        }
     }
 
     #[test]

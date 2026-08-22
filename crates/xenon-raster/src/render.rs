@@ -1422,7 +1422,12 @@ fn paint_scene(
             | PathKind::Corner { .. }
             | PathKind::DiagStripe { .. }
             | PathKind::HalfFrame { .. }
-            | PathKind::NotchedRightArrow { .. } => {
+            | PathKind::NotchedRightArrow { .. }
+            // Batch 10: `mathNotEqual` joins this arm unchanged. It is
+            // one straight-edge contour like the rest, just a
+            // 20-vertex one that weaves through both bars and the
+            // slash rather than tracing a simple inset.
+            | PathKind::MathNotEqual { .. } => {
                 // Corpus sweep phase 2 batch 4 (`lo_sd_tdf114848.pptx`
                 // slide 6's "L-Shape 11", "Diagonal Stripe 12", "Half
                 // Frame 10", "Notched Right Arrow 18" and slide 3's
