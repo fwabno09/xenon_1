@@ -1429,24 +1429,94 @@ pub struct ResolvedParagraphSpacing {
 /// including-empty-ones posture as [`resolve_slide_paragraph_aligns`].
 #[must_use]
 pub fn resolve_slide_paragraph_spacing(tree: &ShapeTree) -> Vec<ResolvedParagraphSpacing> {
+    resolve_slide_paragraph_spacing_with_chain(tree, None, None, None, None)
+}
+
+/// [`resolve_slide_paragraph_spacing`], extended with the paragraph-
+/// property inheritance chain -- the same five tiers
+/// [`resolve_slide_paragraph_aligns_with_chain`] walks.
+///
+/// **Only `a:spcBef` currently consults the chain.** Its two siblings on
+/// [`ResolvedParagraphSpacing`] stay direct-authoring-only, deliberately
+/// and for different reasons:
+///
+/// * **`a:lnSpc`** carries a real unresolved semantic question. This
+///   engine's own [`spacing_to_emu`] treats an `a:spcPct` as that
+///   fraction of **1.0 em**, while the no-`a:lnSpc` default line pitch is
+///   [`default_line_pitch_emu`]'s measured **1.2 em**. PowerPoint's own
+///   "100%" means *single* spacing -- which is the 1.2em figure, not the
+///   1.0em one -- so wiring the chain would silently re-pitch every deck
+///   whose master authors `<a:lnSpc><a:spcPct val="100000"/>` from 1.2em
+///   to 1.0em, compressing all of its text ~17%. A corpus scan counted
+///   **34** such fixtures in this project's own group-3 slice alone. That
+///   discrepancy is real and predates this tier; it needs its own fixture
+///   and its own iteration, not a blanket switch-on that would change 34
+///   decks at once on an unverified reading.
+/// * **`a:spcAft`** is simply unevidenced here: the fixture that drove
+///   this work authors none, only 18 group-3 fixtures author it at master
+///   level at all, and `spcBef`/`spcAft` **sum** between the same two
+///   paragraphs ([`crate::render::build_glyph_runs`]'s own
+///   `prev_space_after_emu`), so enabling both at once would make any
+///   resulting movement impossible to attribute to either.
+#[must_use]
+pub fn resolve_slide_paragraph_spacing_with_chain(
+    tree: &ShapeTree,
+    layout_tree: Option<&ShapeTree>,
+    master_shape_tree: Option<&ShapeTree>,
+    master_tree: Option<&RawTree>,
+    presentation_tree: Option<&RawTree>,
+) -> Vec<ResolvedParagraphSpacing> {
     let mut out = Vec::new();
-    collect_paragraph_spacing(&tree.shapes, &mut out);
+    collect_paragraph_spacing(
+        &tree.shapes,
+        layout_tree,
+        master_shape_tree,
+        master_tree,
+        presentation_tree,
+        &mut out,
+    );
     out
 }
 
-fn collect_paragraph_spacing(nodes: &[ShapeNode], out: &mut Vec<ResolvedParagraphSpacing>) {
+fn collect_paragraph_spacing(
+    nodes: &[ShapeNode],
+    layout_tree: Option<&ShapeTree>,
+    master_shape_tree: Option<&ShapeTree>,
+    master_tree: Option<&RawTree>,
+    presentation_tree: Option<&RawTree>,
+    out: &mut Vec<ResolvedParagraphSpacing>,
+) {
     for node in nodes {
         match node {
             ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
-                out.extend(resolve_shape_paragraph_spacing(s));
+                out.extend(resolve_shape_paragraph_spacing(
+                    s,
+                    layout_tree,
+                    master_shape_tree,
+                    master_tree,
+                    presentation_tree,
+                ));
             }
-            ShapeNode::Group(g) => collect_paragraph_spacing(&g.children, out),
+            ShapeNode::Group(g) => collect_paragraph_spacing(
+                &g.children,
+                layout_tree,
+                master_shape_tree,
+                master_tree,
+                presentation_tree,
+                out,
+            ),
             ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
         }
     }
 }
 
-fn resolve_shape_paragraph_spacing(shape: &Shape) -> Vec<ResolvedParagraphSpacing> {
+fn resolve_shape_paragraph_spacing(
+    shape: &Shape,
+    layout_tree: Option<&ShapeTree>,
+    master_shape_tree: Option<&ShapeTree>,
+    master_tree: Option<&RawTree>,
+    presentation_tree: Option<&RawTree>,
+) -> Vec<ResolvedParagraphSpacing> {
     let Some(body) = shape.body.as_ref() else {
         return Vec::new();
     };
@@ -1479,11 +1549,45 @@ fn resolve_shape_paragraph_spacing(shape: &Shape) -> Vec<ResolvedParagraphSpacin
                 .as_ref()
                 .and_then(|p| p.line_spacing)
                 .map(|s| s.value);
+            // The paragraph's own outline level, keying every chain tier
+            // below -- same per-paragraph (not per-shape) computation
+            // `resolve_shape_paragraph_aligns_with_chain` documents.
+            let level = para.props.as_ref().and_then(|p| p.level).unwrap_or(0);
+            // `a:spcBef` walks the full five-tier chain; see
+            // `resolve_slide_paragraph_spacing_with_chain`'s own doc
+            // comment for why its two siblings deliberately do not.
             let space_before = para
                 .props
                 .as_ref()
                 .and_then(|p| p.space_before)
-                .map(|s| s.value);
+                .map(|s| s.value)
+                .or_else(|| lst_style_lvl_spacing(&body.unknown, level, "spcBef"))
+                .or_else(|| {
+                    shape.ph.as_ref().and_then(|ph| {
+                        xenon_layout::placeholder::resolve_placeholder_property(
+                            ph,
+                            layout_tree,
+                            master_shape_tree,
+                            |candidate| {
+                                lst_style_lvl_spacing(
+                                    &candidate.body.as_ref()?.unknown,
+                                    level,
+                                    "spcBef",
+                                )
+                            },
+                        )
+                        .map(|(v, _level)| v)
+                    })
+                })
+                .or_else(|| {
+                    shape.ph.as_ref().zip(master_tree).and_then(|(ph, mt)| {
+                        master_tx_style_spacing(mt, ph.ph_type.as_deref(), level, b"spcBef")
+                    })
+                })
+                .or_else(|| {
+                    presentation_tree
+                        .and_then(|pt| default_text_style_spacing(pt, level, b"spcBef"))
+                });
             let space_after = para
                 .props
                 .as_ref()
@@ -1741,6 +1845,87 @@ fn lst_style_lvl_algn(body_bag: &UnknownBag, level: u8) -> Option<AlignKind> {
 fn lst_style_lvl_attr_emu(body_bag: &UnknownBag, level: u8, attr: &str) -> Option<i64> {
     let (text, start, _end) = lst_style_lvl_span(body_bag, level)?;
     extract_own_attr(text, start, attr)?.parse().ok()
+}
+
+/// One `a:spcBef`/`a:spcAft`/`a:lnSpc` wrapper's own `a:spcPct`/`a:spcPts`
+/// value, scanned out of an already-narrowed span. `a:spcPct` is checked
+/// first because ECMA's `CT_TextSpacing` is a choice group -- at most one
+/// is ever present -- and a percentage is by far the common authoring.
+fn spacing_value_in_span(text: &str, tag: &str) -> Option<PctOrPts> {
+    let start = find_tag_start(text, tag)?;
+    let end = find_tag_close(text, start, tag)?;
+    let inner = &text[start..end];
+    if let Some(p) = find_tag_start(inner, "spcPct") {
+        return extract_own_attr(inner, p, "val")?.parse().ok().map(PctOrPts::Pct);
+    }
+    let p = find_tag_start(inner, "spcPts")?;
+    extract_own_attr(inner, p, "val")?.parse().ok().map(PctOrPts::Pts)
+}
+
+/// A bag-preserved `a:lstStyle`'s own `a:lvlNpPr/a:spcBef` (or sibling)
+/// at `level` -- [`lst_style_lvl_attr_emu`]'s spacing-shaped sibling.
+fn lst_style_lvl_spacing(body_bag: &UnknownBag, level: u8, tag: &str) -> Option<PctOrPts> {
+    let (text, start, end) = lst_style_lvl_span(body_bag, level)?;
+    spacing_value_in_span(&text[start..end], tag)
+}
+
+/// An `@val` attribute off a [`RawTree`] element node, parsed as `i32` --
+/// the shared leaf read behind [`tree_lvl_spacing`].
+fn node_val_i32(tree: &RawTree, node: usize) -> Option<i32> {
+    let RawKind::Element { attrs, .. } = &tree.node(node).kind else {
+        return None;
+    };
+    attrs
+        .iter()
+        .find(|a| a.name.as_slice() == b"val")
+        .and_then(|a| std::str::from_utf8(&a.value_raw).ok())
+        .and_then(|s| s.parse().ok())
+}
+
+/// [`spacing_value_in_span`]'s [`RawTree`] counterpart: the named spacing
+/// wrapper under an already-located `a:lvlNpPr` node.
+fn tree_lvl_spacing(tree: &RawTree, lvl_node: usize, tag: &[u8]) -> Option<PctOrPts> {
+    let wrapper = find_first_by_local_name(tree, lvl_node, tag)?;
+    if let Some(pct) = find_first_by_local_name(tree, wrapper, b"spcPct") {
+        return node_val_i32(tree, pct).map(PctOrPts::Pct);
+    }
+    let pts = find_first_by_local_name(tree, wrapper, b"spcPts")?;
+    node_val_i32(tree, pts).map(PctOrPts::Pts)
+}
+
+/// The master `p:txStyles` entry's own spacing wrapper at `level` --
+/// [`master_tx_style_attr_emu`]'s spacing sibling.
+///
+/// **The real gap this closes**: `Test_Examples/pptx/poi_60810.pptx`
+/// slide1 authors no `a:spcBef` anywhere on the slide or its
+/// slideLayout4; the 20% inter-paragraph gap lives solely in
+/// `slideMaster1.xml`'s `<p:bodyStyle><a:lvl1pPr><a:spcBef><a:spcPct
+/// val="20000"/>`. Without this tier every paragraph packed tight,
+/// accumulating a measured 52px vertical drift by the slide's last line.
+fn master_tx_style_spacing(
+    master_tree: &RawTree,
+    ph_type: Option<&str>,
+    level: u8,
+    tag: &[u8],
+) -> Option<PctOrPts> {
+    let lvl_node = master_tx_style_lvl_node(master_tree, ph_type, level)?;
+    tree_lvl_spacing(master_tree, lvl_node, tag)
+}
+
+/// `p:defaultTextStyle`'s own spacing wrapper at `level` -- ECMA's
+/// terminal tier, tried for every shape (placeholder or not), same as its
+/// alignment and margin counterparts.
+fn default_text_style_spacing(
+    presentation_tree: &RawTree,
+    level: u8,
+    tag: &[u8],
+) -> Option<PctOrPts> {
+    let root = presentation_tree.root_index();
+    let default_text_style =
+        find_first_by_local_name(presentation_tree, root, b"defaultTextStyle")?;
+    let lvl_tag = lvl_ppr_tag(level);
+    let lvl_node = find_first_by_local_name(presentation_tree, default_text_style, &lvl_tag)?;
+    tree_lvl_spacing(presentation_tree, lvl_node, tag)
 }
 
 /// A bag-preserved `a:lstStyle`'s own `a:lvlNpPr/a:defRPr@sz` at `level`
@@ -3375,7 +3560,7 @@ mod tests {
     use xenon_xml::emit::Anchor;
     use xenon_model::tree::{
         BodyPr, Bullet, BulletFont, BulletSize, ChildRef, FontFace, ParaProps, PhRef, Run, RunKind,
-        RunProps, SpPr, TextBody,
+        RunProps, SpPr, SpacingSpec, TextBody,
     };
     use xenon_xml::emit::UnknownBag;
 
@@ -6098,6 +6283,117 @@ mod tests {
     /// [`master_tree_with_tx_styles`]'s `p:presentation`/
     /// `p:defaultTextStyle` counterpart -- same minimal-wrapper shape, for
     /// this tier's own tests.
+    /// The real gap: `Test_Examples/pptx/poi_60810.pptx` slide1 authors no
+    /// `a:spcBef` on the slide OR its slideLayout4 -- the 20%
+    /// inter-paragraph gap lives solely in `slideMaster1`'s
+    /// `<p:bodyStyle><a:lvl1pPr><a:spcBef><a:spcPct val="20000"/>`.
+    /// Pre-fix `resolve_slide_paragraph_spacing` took only a `ShapeTree`
+    /// and so could never see it; every paragraph packed tight, drifting a
+    /// measured 52px up by the slide's last line.
+    #[test]
+    fn resolve_slide_paragraph_spacing_reads_spc_bef_from_the_master_tx_styles_tier() {
+        let master = master_tree_with_tx_styles(
+            r#"<p:txStyles><p:bodyStyle><a:lvl1pPr><a:spcBef><a:spcPct val="20000"/></a:spcBef></a:lvl1pPr></p:bodyStyle></p:txStyles>"#,
+        );
+        let tree = shape_tree_of(vec![shape_with_body_and_ph(
+            "body#1",
+            "body",
+            Some(1),
+            Some(text_body(vec![para_with_runs(vec![run_with("Line", None)])])),
+        )]);
+
+        // Direct-only entry point: still blind to the master, unchanged.
+        let direct = resolve_slide_paragraph_spacing(&tree);
+        assert_eq!(
+            direct[0].space_before, None,
+            "the direct-only entry point must keep its old behaviour exactly"
+        );
+
+        let chained =
+            resolve_slide_paragraph_spacing_with_chain(&tree, None, None, Some(&master), None);
+        assert_eq!(
+            chained[0].space_before,
+            Some(PctOrPts::Pct(20_000)),
+            "a:spcBef must resolve from the master p:txStyles bodyStyle tier"
+        );
+    }
+
+    /// A paragraph's own authored `a:spcBef` still wins over every outer
+    /// tier -- the chain must not invert closest-wins precedence.
+    #[test]
+    fn a_paragraphs_own_spc_bef_still_beats_the_master_tx_styles_tier() {
+        let master = master_tree_with_tx_styles(
+            r#"<p:txStyles><p:bodyStyle><a:lvl1pPr><a:spcBef><a:spcPct val="20000"/></a:spcBef></a:lvl1pPr></p:bodyStyle></p:txStyles>"#,
+        );
+        let mut para = para_with_runs(vec![run_with("Line", None)]);
+        para.props = Some(ParaProps {
+            align: None,
+            level: None,
+            margin_l: None,
+            margin_r: None,
+            indent: None,
+            rtl: None,
+            def_tab_sz: None,
+            line_spacing: None,
+            space_before: Some(SpacingSpec {
+                value: PctOrPts::Pts(600),
+                at: at(),
+            }),
+            space_after: None,
+            bullet: None,
+            bullet_size: None,
+            bullet_font: None,
+            bullet_clr: None,
+            tab_lst: None,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        });
+        let tree = shape_tree_of(vec![shape_with_body_and_ph(
+            "body#2",
+            "body",
+            Some(1),
+            Some(text_body(vec![para])),
+        )]);
+        let chained =
+            resolve_slide_paragraph_spacing_with_chain(&tree, None, None, Some(&master), None);
+        assert_eq!(
+            chained[0].space_before,
+            Some(PctOrPts::Pts(600)),
+            "the paragraph's own a:spcBef wins over the master tier"
+        );
+    }
+
+    /// `a:lnSpc` and `a:spcAft` are deliberately NOT chained yet -- see
+    /// `resolve_slide_paragraph_spacing_with_chain`'s own doc comment for
+    /// the reasons (lnSpc's unresolved 1.0em-vs-1.2em percentage base,
+    /// which would re-pitch 34 group-3 fixtures at once; spcAft being
+    /// unevidenced and summing with spcBef so movement could not be
+    /// attributed). This test pins that narrowing so it is a decision, not
+    /// an accident someone silently "fixes" without the evidence.
+    #[test]
+    fn ln_spc_and_spc_aft_deliberately_do_not_yet_consult_the_chain() {
+        let master = master_tree_with_tx_styles(
+            r#"<p:txStyles><p:bodyStyle><a:lvl1pPr><a:lnSpc><a:spcPct val="100000"/></a:lnSpc><a:spcAft><a:spcPct val="35000"/></a:spcAft></a:lvl1pPr></p:bodyStyle></p:txStyles>"#,
+        );
+        let tree = shape_tree_of(vec![shape_with_body_and_ph(
+            "body#3",
+            "body",
+            Some(1),
+            Some(text_body(vec![para_with_runs(vec![run_with("Line", None)])])),
+        )]);
+        let chained =
+            resolve_slide_paragraph_spacing_with_chain(&tree, None, None, Some(&master), None);
+        assert_eq!(
+            chained[0].line_spacing, None,
+            "lnSpc must stay direct-only until its percentage base is verified"
+        );
+        assert_eq!(
+            chained[0].space_after, None,
+            "spcAft must stay direct-only until a fixture evidences it"
+        );
+    }
+
     fn presentation_tree_with_default_text_style(default_text_style_xml: &str) -> RawTree {
         let xml = format!(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>

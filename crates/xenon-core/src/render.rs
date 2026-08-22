@@ -52,7 +52,7 @@ use crate::table::RawTable;
 use crate::table_style::{read_table_style_list_for_presentation, resolve_cell_fill, CellPosition};
 use crate::text::{
     default_line_pitch_emu, resolve_slide_paragraph_aligns_with_chain,
-    resolve_slide_paragraph_bullets_with_chain, resolve_slide_paragraph_spacing,
+    resolve_slide_paragraph_bullets_with_chain, resolve_slide_paragraph_spacing_with_chain,
     resolve_slide_run_styles, resolve_slide_text_insets_with_chain,
     resolve_slide_text_runs_with_chain, shape_line_top_offset_emu, spacing_to_emu,
     win_ascent_descent_ratios_pct1000, ResolvedParagraphAlign, ResolvedParagraphBullet,
@@ -1144,7 +1144,13 @@ pub fn resolve_slide_scene_with_theme(
         layout_tree.as_ref(),
         master_tree.as_ref(),
     );
-    let mut paragraph_spacing = resolve_slide_paragraph_spacing(&lifted.tree);
+    let mut paragraph_spacing = resolve_slide_paragraph_spacing_with_chain(
+        &lifted.tree,
+        layout_tree.as_ref(),
+        master_tree.as_ref(),
+        master_raw,
+        presentation_raw,
+    );
     let mut paragraph_bullets = resolve_slide_paragraph_bullets_with_chain(
         &lifted.tree,
         layout_tree.as_ref(),
@@ -1733,7 +1739,8 @@ fn resolve_inherited_background_shapes(
         presentation_raw,
     );
     let text_insets = resolve_slide_text_insets_with_chain(&bg_tree, None, chain_master);
-    let paragraph_spacing = resolve_slide_paragraph_spacing(&bg_tree);
+    let paragraph_spacing =
+        resolve_slide_paragraph_spacing_with_chain(&bg_tree, None, chain_master, None, presentation_raw);
     let paragraph_bullets =
         resolve_slide_paragraph_bullets_with_chain(&bg_tree, None, chain_master, None);
     let mut images = resolve_slide_images(&bg_tree, package, part_name);

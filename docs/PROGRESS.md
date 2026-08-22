@@ -4,6 +4,98 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-forty-sixth run** (branch `fleet/group3`, fidelity-fleet
+  worktree off `57a6fb3`): paragraph **`a:spcBef`** now walks the
+  placeholder/master inheritance chain. `resolve_slide_paragraph_spacing`
+  took only a `ShapeTree` -- no layout, master or presentation parameter
+  of any kind -- so it could read only a paragraph's own directly
+  authored spacing and never reached the master `p:txStyles` tier.
+
+  **The bug**: `Test_Examples/pptx/poi_60810.pptx` slide1 authors no
+  `a:spcBef` on the slide *or* on slideLayout4 (verified by counting: 0
+  occurrences in each). The 20% inter-paragraph gap lives solely in
+  `slideMaster1.xml`'s `<p:bodyStyle><a:lvl1pPr><a:spcBef><a:spcPct
+  val="20000"/>`. Every paragraph therefore packed tight, and the error
+  accumulated down the slide.
+
+  **Measured, per line** (960x540, ten text lines). Vertical offset
+  against the real PowerPoint export went from
+  `dy = 0, 0, -6, -16, -23, -24, -29, -33, -47, -52`
+  to
+  `dy = -1, 0, -2, -3, -6, -4, -4, -5, -10, -11`.
+  **Max |dy| 52px -> 11px**, ~79% of the drift closed, while the
+  horizontal placement the Hundred-forty-fifth run fixed stayed put
+  (`|dx| <= 1` on every line).
+
+  **Fix**: `crates/xenon-core/src/text.rs` adds
+  `resolve_slide_paragraph_spacing_with_chain` (the plain entry point now
+  delegates with all-`None`, so every existing caller and test is
+  untouched) plus the readers it needs -- `spacing_value_in_span`,
+  `lst_style_lvl_spacing`, `node_val_i32`, `tree_lvl_spacing`,
+  `master_tx_style_spacing`, `default_text_style_spacing`. `a:spcBef`
+  resolves through the same five tiers `align` and the margins already
+  walk. `crates/xenon-core/src/render.rs` passes the chain at both scene-
+  assembly call sites.
+
+  **Deliberately narrowed to `a:spcBef` alone, and pinned by a test.** A
+  corpus scan of all 95 group-3 fixtures counted master-`p:txStyles`
+  authoring of `spcBef` in **78**, `lnSpc` in **34**, `spcAft` in **18**,
+  so switching all three on at once would have moved most of the group in
+  one step. The two siblings are excluded for *different* reasons, both
+  recorded:
+
+  * **`a:lnSpc`** has a genuine unresolved semantic question. This
+    engine's `spacing_to_emu` treats an `a:spcPct` as that fraction of
+    **1.0 em**, while the no-`lnSpc` default pitch is
+    `default_line_pitch_emu`'s measured **1.2 em**. PowerPoint's "100%"
+    means *single* spacing -- the 1.2em figure -- so chaining it would
+    silently re-pitch all 34 of those decks from 1.2em to 1.0em,
+    compressing their text ~17% on an unverified reading. The
+    discrepancy predates this tier and needs its own fixture.
+  * **`a:spcAft`** is simply unevidenced: the driving fixture authors
+    none, and `spcBef`/`spcAft` **sum** between the same two paragraphs
+    (`build_glyph_runs`'s own `prev_space_after_emu`), so enabling both
+    together would make any movement unattributable.
+
+  `ln_spc_and_spc_aft_deliberately_do_not_yet_consult_the_chain` asserts
+  both stay `None` through the chained entry point -- so the narrowing is
+  a recorded decision, not an accident someone "fixes" without evidence.
+
+  **Result -- four fixtures improved, no real regression**: `poi_60810`
+  46.95 -> 41.64 (SSIM 0.8339 -> 0.8609, **coverage 21.66% -> 29.21%**,
+  mean abs 9.941 -> 9.182), `poi_backgrounds` 9.97 -> 7.73 (coverage
+  85.23% -> 89.06%), `poi_alterman_security` 18.48 -> 17.68 (SSIM 0.7130
+  -> 0.7243), `poi_SampleShow` 21.70 -> 21.65. The same
+  `poi_ae.ac.uaeu...GeomLec1` fixture moved 0.03 the other way again
+  (29.08 -> 29.11) -- disclosed, still noise. Group mean over all 74:
+  SSIM 0.9172 -> 0.9178, coverage 75.95% -> **76.11%**, mean abs 6.573 ->
+  6.548, mean score 15.297 -> 15.184 -- this branch's largest single-
+  change group movement so far.
+
+  **The residual 11px has a specific, testable hypothesis, offered as a
+  lead rather than a claim**: it grows monotonically down the slide
+  (2, 3, 6, 4, 4, 5, 10, 11), i.e. a small constant per-paragraph
+  under-gap, not a one-off offset. ECMA's `a:spcPct` is a percentage of
+  *line height*; this engine computes it against 1.0em
+  (`spacing_to_emu`). If PowerPoint uses the ~1.2em line height instead,
+  each gap is under-measured by `20% x 0.2em`, which at this deck's 16pt
+  body is ~0.85px -- about 8.5px over the slide's ten gaps, against a
+  measured 11px residual. That is the **same** 1.0em-vs-1.2em base
+  question `a:lnSpc` raises above, which is a reason to settle it once,
+  with its own fixture, rather than twice by guess. Carlito-for-Arial
+  metric substitution also contributes an unquantified share.
+
+  **Tests**: 3 new unit tests in `crates/xenon-core/src/text.rs` --
+  `resolve_slide_paragraph_spacing_reads_spc_bef_from_the_master_tx_
+  styles_tier` (which also asserts the *direct-only* entry point still
+  returns `None`, so the old behaviour is pinned alongside the new),
+  `a_paragraphs_own_spc_bef_still_beats_the_master_tx_styles_tier`
+  (closest-wins precedence not inverted), and the deliberate-narrowing
+  test above. `cargo test -p xenon-core --lib`: **807 passed, 0 failed**.
+  `render_e2e`: 88 passed, 4 failed -- the same four this branch already
+  proved pre-existing by re-running at a pristine `57a6fb3` checkout.
+  `cargo build --workspace` green.
+
 - **Hundred-forty-fifth run** (branch `fleet/group3`, fidelity-fleet
   worktree off `57a6fb3`): `a:pPr@marL`/`@marR`/`@indent` now walk the
   **full five-tier placeholder chain**, and `@indent` implements ECMA-376
