@@ -1785,15 +1785,11 @@ fn resolve_shape_paragraph_spacing(
                 .map(|s| s.value);
             let empty_line_sz_centipt = para.runs.is_empty().then(|| {
                 let sz = end_para_rpr_sz_centipt(&para.unknown).unwrap_or(default_sz_centipt);
-                // The identical fontScale application (and identical
-                // REL-REQ-5 overflow degradation) `resolve_paragraph_
-                // text_runs` performs on a real run's own size.
+                // The identical fontScale application `resolve_paragraph_
+                // text_runs` performs on a real run's own size -- now
+                // literally the same function, so the two cannot drift.
                 match font_scale_pct1000 {
-                    Some(scale) => i32::try_from(round_emu(
-                        i128::from(sz) * i128::from(scale),
-                        100_000,
-                    ))
-                    .unwrap_or(sz),
+                    Some(scale) => autofit_scaled_sz_centipt(sz, scale),
                     None => sz,
                 }
             });
@@ -3877,6 +3873,59 @@ fn default_text_style_attr_emu(
 /// master's own `b7a5b93` ("resolve NON-placeholder shape text
 /// color/size via presentation `defaultTextStyle`") is the matching
 /// colour/size semantics.
+/// One size with the shape's own cached `a:bodyPr/a:normAutofit/
+/// @fontScale` applied, **quantised to a whole point**.
+///
+/// The scaling itself is a plain Pct1000 multiply through the single
+/// [`round_emu`] site (B.2/B.46). The quantisation is the measured part:
+/// PowerPoint does not render an autofit-scaled size at its exact
+/// fractional value, it renders it at a whole point.
+///
+/// **Two independent decks, two different typefaces, measured against
+/// real PowerPoint exports by fitting each render's own word-start
+/// offsets to that typeface's own `hmtx` advances:**
+///
+/// | fixture | authored | x fontScale | exact | PowerPoint renders |
+/// |---|---|---|---|---|
+/// | `poi_aptia.pptx` "Rectangle 2" (Arial Bold) | `sz="4400"` | 62.5% | 27.50pt | **28pt** (fit error 0.4%; 27.5 is off 1.4%, 27.0 off 3.2%) |
+/// | `poi_pptx2svg.pptx` "Content Placeholder 4" para 2 (Calibri) | `sz="1600"` | 85% | 13.60pt | **~13.95pt**, i.e. 14 |
+/// | `poi_pptx2svg.pptx` same shape, para 0 — CONTROL | `sz="2000"` | 85% | 17.00pt | **17pt**, unchanged |
+///
+/// The control matters: a shape-wide rescale would have moved the 17pt
+/// paragraph too, and it does not — only the sizes that were not already
+/// whole points move. That is what makes this quantisation rather than a
+/// different scale factor.
+///
+/// **A limit of the evidence, stated because it will matter later**: all
+/// four non-integer autofit sizes in the whole corpus that have a
+/// PowerPoint export (27.50, 13.60, 23.80, 39.95) have a fractional part
+/// **>= 0.5**, so *round-half-away-from-zero* and *ceiling* predict the
+/// identical answer for every one of them and this evidence cannot
+/// separate them. Half-away-from-zero is chosen for consistency with
+/// [`round_emu`], the repo's one rounding rule. A deck whose autofit
+/// size lands below .5 (say 13.2pt) would separate them, and none exists
+/// here.
+fn autofit_scaled_sz_centipt(sz_centipt: i32, scale_pct1000: i32) -> i32 {
+    let scaled = round_emu(i128::from(sz_centipt) * i128::from(scale_pct1000), 100_000);
+    if scale_pct1000 >= 100_000 {
+        // No shrink: autofit chose nothing, so there is no
+        // autofit-chosen size to quantise and the AUTHORED size stands.
+        // PowerPoint renders an authored fractional size (12.5pt is
+        // ordinary) perfectly faithfully — quantising here would corrupt
+        // one on the strength of an `a:normAutofit` that did nothing.
+        // Every fixture behind the quantisation has a scale BELOW 100%;
+        // extending it to the no-shrink case would be speculation, not
+        // measurement.
+        return i32::try_from(scaled).unwrap_or(sz_centipt);
+    }
+    // Quantise to a whole point: 100 centipoints. REL-REQ-5 -- the
+    // `i32::try_from` degrades to the unscaled size on a pathological
+    // overflow rather than panicking, the same posture the un-quantised
+    // multiply already took.
+    let whole_points = round_emu(i128::from(scaled), 100).saturating_mul(100);
+    i32::try_from(whole_points).unwrap_or(sz_centipt)
+}
+
 fn default_text_style_sz_centipt(presentation_tree: &RawTree, level: u8) -> Option<i32> {
     let root = presentation_tree.root_index();
     let default_text_style =
@@ -3952,11 +4001,7 @@ fn resolve_paragraph_text_runs(
             // degrades to the unscaled size on a pathological overflow,
             // never panics.
             let sz_centipt = match font_scale_pct1000 {
-                Some(scale) => i32::try_from(round_emu(
-                    i128::from(sz_centipt) * i128::from(scale),
-                    100_000,
-                ))
-                .unwrap_or(sz_centipt),
+                Some(scale) => autofit_scaled_sz_centipt(sz_centipt, scale),
                 None => sz_centipt,
             };
             // The same closest-wins chain as size, one tier further:
@@ -4996,14 +5041,23 @@ mod tests {
         }
     }
 
+    /// `round_emu`'s half-away-from-zero behaviour at the fontScale
+    /// multiply, still observable through the whole-point quantisation
+    /// [`autofit_scaled_sz_centipt`] now applies.
+    ///
+    /// The original form of this test used `1801 * 50% = 900.5 -> 901`,
+    /// which the quantisation swallows (901 and 900 both quantise to
+    /// 900). This one is chosen so the two steps COMPOSE visibly:
+    /// `1899 * 50% = 949.5`, which half-away-from-zero lifts to 950 and
+    /// the quantiser then rounds to **1000** (10pt) — whereas a multiply
+    /// that truncated to 949 would quantise to **900** (9pt), a whole
+    /// point away. The `assert_ne!` names that wrong answer, so the
+    /// multiply's rounding rule is still genuinely pinned rather than
+    /// merely surviving behind a second rounding.
     #[test]
     fn resolve_slide_text_runs_rounds_font_scale_half_away_from_zero() {
         let (clr_map, scheme) = empty_clr_map_and_scheme();
-        // 1801 * 50% = 900.5 exactly -- the boundary case for round_emu's
-        // own half-away-from-zero behavior, the same rounding site every
-        // other Pct1000 scale in this codebase already uses
-        // (xenon-layout::color).
-        let r_pr = r_pr_with_sz_and_color(Some(1801), None);
+        let r_pr = r_pr_with_sz_and_color(Some(1899), None);
         let body_pr = body_pr_with_autofit(Some(autofit(AutofitKind::Normal {
             font_scale_pct1000: 50_000,
             ln_spc_reduction_pct1000: 0,
@@ -5021,8 +5075,40 @@ mod tests {
         let runs = resolve_slide_text_runs(&tree, &clr_map, &scheme);
         assert_eq!(runs.len(), 1);
         assert_eq!(
-            runs[0].sz_centipt, 901,
-            "1801 * 50% = 900.5 must round half-away-from-zero to 901"
+            runs[0].sz_centipt, 1000,
+            "1899 * 50% = 949.5 must round half-away-from-zero to 950, \
+             which quantises to a whole 10pt"
+        );
+        assert_ne!(
+            runs[0].sz_centipt, 900,
+            "regression: the fontScale multiply truncated 949.5 to 949, \
+             which quantises a whole point lower"
+        );
+    }
+
+    /// The whole-point quantisation itself, on the two real fixture
+    /// values that established it — and on a size that is already whole,
+    /// which must not move. See [`autofit_scaled_sz_centipt`] for the
+    /// PowerPoint measurements.
+    #[test]
+    fn autofit_scaled_sizes_quantise_to_whole_points() {
+        // poi_aptia "Rectangle 2": 44pt x 62.5% = 27.50 -> PowerPoint 28pt
+        assert_eq!(autofit_scaled_sz_centipt(4400, 62_500), 2800);
+        // poi_pptx2svg para 2: 16pt x 85% = 13.60 -> 14pt
+        assert_eq!(autofit_scaled_sz_centipt(1600, 85_000), 1400);
+        // poi_pptx2svg para 0 (the CONTROL that must NOT move):
+        // 20pt x 85% = 17.00, already whole
+        assert_eq!(autofit_scaled_sz_centipt(2000, 85_000), 1700);
+        // A no-shrink scale must NOT quantise: autofit chose nothing, so
+        // an authored fractional size stands exactly as authored.
+        // PowerPoint renders 12.34pt as 12.34pt.
+        assert_eq!(autofit_scaled_sz_centipt(1234, 100_000), 1234);
+        assert_ne!(
+            autofit_scaled_sz_centipt(1234, 100_000),
+            1200,
+            "regression: quantising a size that autofit never shrank \
+             corrupts an authored fractional size on the strength of an \
+             a:normAutofit that did nothing"
         );
     }
 

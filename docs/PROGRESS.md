@@ -4,6 +4,87 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-fifty-seventh run** (branch `fleet/group3`): autofit-scaled
+  font sizes are now **quantised to a whole point**. The rule is measured
+  against PowerPoint on two independent decks; **one before/after
+  verification number is NOT settled and is flagged below rather than
+  asserted.**
+
+  **The rule, measured directly against PowerPoint exports** (fitting each
+  export's own word-start offsets to the real typeface's own `hmtx`
+  advances -- so this measures PowerPoint alone, with no dependence on
+  this engine or on font substitution):
+
+  | fixture | authored | x fontScale | exact | PowerPoint renders |
+  |---|---|---|---|---|
+  | `poi_aptia` "Rectangle 2", **Arial Bold** | `sz="4400"` | 62.5% | 27.50pt | **28pt** -- fit error 0.4%; 27.5 off by 1.4%, 27.0 by 3.2% |
+  | `poi_pptx2svg` para 2, **Calibri** | `sz="1600"` | 85% | 13.60pt | **~13.95pt**, i.e. 14 |
+  | `poi_pptx2svg` para 0 -- **CONTROL** | `sz="2000"` | 85% | 17.00pt | **17pt**, unmoved |
+
+  Two decks, two typefaces. The control is what makes it quantisation
+  rather than a different scale factor: a shape-wide rescale would have
+  moved the 17pt paragraph too, and it does not.
+
+  **The prediction that mattered came true.** `poi_pptx2svg`'s `lvl="1"`
+  paragraph -- the 3-lines-where-PowerPoint-renders-4 defect this whole
+  thread opened on -- now renders **4 lines, breaking at the same words as
+  PowerPoint**, including the short final line (right edge 235 against
+  PowerPoint's 236). Both images now show **11 ink bands in 3 paragraph
+  groups**; before this change Xenon showed 10 bands in 4 groups. Line
+  right edges moved from ~40px apart to 6-9px.
+
+  Blast radius predicted independently in Python before implementing:
+  **2 of 95 group-3 decks**; re-rendering changed **exactly those 2 of
+  82**. `poi_pptx2svg` 79.94 -> **79.75**, `poi_aptia` 20.49 -> **20.23**;
+  the other 80 byte-identical.
+
+  **NOT settled, and recorded rather than glossed**: the measured
+  before/after width ratio on those lines comes out ~1.007-1.015 where the
+  arithmetic predicts 1.0294 (14/13.60) and 1.0182 (28/27.50). Two
+  successive attempts to measure it were invalidated by the SAME confound
+  -- comparing lines whose word count had changed (line 1 sheds a word
+  when the size grows, so its ink extent does not scale with the size).
+  After correcting for that the ratio is still short, and the per-word
+  offsets are internally inconsistent (identical for the first five words,
+  then diverging unevenly), which means the cluster alignment is still not
+  comparing like with like at the tail. **The direct PowerPoint-side
+  measurement above does not depend on this number**, and the qualitative
+  outcome (line count and break positions now matching) is unambiguous --
+  but until this ratio is explained, "the engine now renders 14pt" is not
+  something to state as verified.
+
+  **A limit of the evidence**: all four non-integer autofit sizes in the
+  corpus with a PowerPoint export (27.50, 13.60, 23.80, 39.95) have a
+  fractional part **>= 0.5**, so round-half-away-from-zero and CEILING
+  predict identical answers for every one and this evidence cannot
+  separate them. Half-away-from-zero is chosen to match `round_emu`, the
+  repo's one rounding rule. A deck landing below .5 would separate them;
+  none exists here.
+
+  Deliberately scoped: a `fontScale` of **100% does not quantise** --
+  autofit chose no shrink, so the authored size stands and PowerPoint
+  renders an authored 12.5pt faithfully. Every fixture behind the rule has
+  a scale below 100%; extending it to the no-shrink case would be
+  speculation. Pinned by an `assert_ne!`.
+
+  Both `fontScale` application sites now call one
+  `autofit_scaled_sz_centipt`, so they cannot drift.
+
+  `cargo test -p xenon-core --lib`: **822 passed, 0 failed**. One
+  pre-existing test was rebuilt rather than weakened: it pinned
+  `round_emu`'s half-away-from-zero at the multiply via `1801 x 50% =
+  900.5 -> 901`, which the quantiser swallows (901 and 900 both quantise
+  to 900). It now uses `1899 x 50% = 949.5`, where half-away lifts to 950
+  and quantises to **10pt**, whereas a truncating multiply would give
+  **9pt** -- a whole point apart, named in an `assert_ne!`.
+
+  **Also corrected**: the Hundred-fifty-sixth run reported "zero
+  corroborating fixtures exist" from a census whose modulus was `% 10000`
+  where it needed `% 10**7` -- three orders of magnitude out, which hid
+  every candidate. `poi_aptia` was in group 3's own fixture list the whole
+  time. The conclusion drawn from that census (do not implement on one
+  fixture) happened to be right; the search that justified it was broken.
+
 - **Hundred-fifty-sixth run** (branch `fleet/group3`): the
   `poi_pptx2svg` ~2% advance residual is **diagnosed but deliberately
   NOT fixed** -- one paragraph in one deck is not enough evidence to
