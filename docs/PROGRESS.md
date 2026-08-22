@@ -4,6 +4,68 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-fifty-sixth run** (branch `fleet/group3`): the
+  `poi_pptx2svg` ~2% advance residual is **diagnosed but deliberately
+  NOT fixed** -- one paragraph in one deck is not enough evidence to
+  change a size rule, and no second fixture exists to corroborate it.
+
+  **What it is not.** Two candidate mechanisms are ruled out by
+  measurement, not by argument:
+
+  * **Not per-glyph rounding.** Summing Carlito's own `hmtx` advances
+    for the line, per-glyph rounding to whole pixels predicts PowerPoint
+    should be **+2.92px wider** than this engine on the 17pt control
+    line -- the measured difference there is **-1px**. It also explains
+    only 8.8 of the 14px gap on the 13.6pt line. And the ratio between
+    the two renders is **constant along the run** (1.017-1.023 at every
+    one of 14 word boundaries, no drift), which is the signature of a
+    scale factor applied once, not of error accumulating per glyph.
+  * **Not a different face.** At 3x zoom the same word at 13.6pt shows
+    the *same letterforms* in both, including the same `tti` ligature;
+    and glyph INK widths scale by the same 1.9% as the advances do,
+    which is a size difference, not an advance-metric one. (Cap height
+    cannot settle it -- 12px tall, so 2% is below its resolution.)
+
+  **What it is: a size difference, present only at the non-integer
+  size.** Fitting measured word-start offsets against `hmtx` cumulative
+  advances over a range of candidate point sizes:
+
+  | line | nominal after fontScale | PowerPoint best fit | this engine best fit | ratio |
+  |---|---|---|---|---|
+  | para C line 1 (`lvl=1`, `sz=1600`) | 13.60pt | **13.95pt** (rms 0.62px) | 13.69pt (rms 1.00px) | **1.019** |
+  | para A line 4 (`lvl=0`, `sz=2000`) CONTROL | 17.00pt | 16.79pt (rms 0.49px) | 16.85pt (rms 0.28px) | **0.996** |
+
+  Both fits carry a common ~1% downward bias (the estimator uses `hmtx`
+  advances without kerning), which the control's 0.996 calibrates away;
+  the meaningful figure is the RELATIVE one, 1.019/0.996 = **PowerPoint
+  renders that paragraph ~2.3% larger**, while rendering the 17pt
+  paragraph at the same size this engine does.
+
+  **Leading hypothesis, explicitly a hypothesis**: PowerPoint rounds an
+  autofit-scaled size to a whole point. `1600 x 0.85 = 13.60 -> 14`
+  (ratio 1.029) and `2000 x 0.85 = 17.00 -> 17` (ratio 1.000) is the
+  only candidate rule that fits BOTH paragraphs, and PowerPoint's fitted
+  13.95pt is within 0.05pt of 14. Rounding to the nearest half point
+  (13.5) is falsified -- it predicts PowerPoint should be *narrower*.
+
+  **Why nothing was changed.** This is one paragraph in one deck.
+  Censusing group 3 for a second test case -- a deck whose slide-1
+  `normAutofit@fontScale` yields a non-integer point size AND has a
+  PowerPoint export -- returns **zero**. Changing how every autofit size
+  in the engine is rounded, on a single paragraph, is exactly the
+  fitted-to-one-fixture move this loop keeps catching elsewhere.
+
+  **The falsifiable test for whoever can run it**: take any deck whose
+  `a:normAutofit@fontScale` produces a non-integer point size and has a
+  real PowerPoint export; the rule predicts the export renders at the
+  **rounded whole point**, not the exact product. Groups 1 and 2 may
+  hold such a deck; group 3 does not. If it holds on a second
+  independent fixture, the change is a one-line rounding at the
+  `font_scale_pct1000` application site in `crate::text`.
+
+  No code change. `cargo test -p xenon-core --lib`: **821 passed,
+  0 failed**.
+
 - **Hundred-fifty-fifth run** (branch `fleet/group3`): the
   `default_text_style_sz_centipt` gate question is **answered NO, with
   evidence, and no code changed** -- that tier is unreachable for a
