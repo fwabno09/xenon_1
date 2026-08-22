@@ -4,6 +4,105 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-forty-first run** (branch `fleet/group2`, isolated worktree
+  off `57a6fb3`): ActiveX control content behind `mc:AlternateContent`
+  was unreachable by every resolver in this crate. Now read and placed.
+  **This lands the lift only -- it deliberately changes no pixels yet,
+  and the reason is measured, not cosmetic. Read the placeholder note.**
+
+  **The gap**: `p:controls` is a child of `p:cSld` -- a **sibling** of
+  `p:spTree`, not a descendant -- so nothing inside it ever reaches the
+  lift's `ShapeTree`; it lands in `LiftedPart::csld_unknown` as an
+  unmodeled bag entry. Each control is wrapped in `mc:AlternateContent`,
+  whose `mc:Choice Requires="v"` holds only a bare `<p:control spid=…
+  r:id=…/>` (no geometry, no picture) and whose `mc:Fallback` holds the
+  paintable `p:pic` preview. `Test_Examples/pptx/
+  lo_sd_control_background_color.pptx` slide 1 is the extreme case: a
+  **214-byte, shape-free `p:spTree`** alongside 26 such blocks. Real
+  PowerPoint paints 26 checkboxes; Xenon painted a blank white slide
+  (measured: 0.00% of PowerPoint's ink covered, mean abs 36.773).
+  Three fixtures in this group author `p:controls` -- that one (26
+  controls), `lo_sd_activex_picture` (17) and
+  `lo_sd_activex_fontproperties` (8).
+
+  **Fix**: `crates/xenon-core/src/image.rs` gained
+  `resolve_slide_control_fallback_pictures` -- scans `csld_unknown` for
+  `p:controls`, walks each `mc:Fallback` down to its `p:pic`, and returns
+  geometry **and** bytes together (unlike its
+  `resolve_slide_ole_preview_images` sibling, whose frames already exist
+  in the scene to anchor to; these have no `ShapeTree` node at all).
+  `crates/xenon-core/src/render.rs` synthesizes both halves -- a
+  `ResolvedShape` appended to the scene, an ordinary `images` entry --
+  the same "brand-new synthetic shapes, appended" pattern
+  `diagram_paint_additions`/`table_cell_paint_additions` already use. Ids
+  are real B.4 shape keys off each fallback `p:pic`'s own `p:cNvPr@id`,
+  not synthesized suffixes.
+  **MCE scope, disclosed**: this is not general Markup Compatibility
+  processing (`Ignorable`/`ProcessContent`/`MustUnderstand` are all
+  unhandled). It takes the one branch a consumer that does not implement
+  the `v` namespace is by definition entitled to.
+
+  **A real bug this round's own test caught, recorded because it is
+  instructive**: the first cut searched the whole `p:pic` for `ext` and
+  silently found `p:cNvPr`'s own `<a:extLst><a:ext uri="…">` instead of
+  `a:xfrm/a:ext` -- an `ext` by local name, carrying no `cx`/`cy`, and
+  *earlier* in document order. Every control was dropped and the slide
+  still rendered blank. Fixed by scoping the geometry lookup to `a:xfrm`
+  first; the unit test's fixture keeps that decoy `a:extLst` in place
+  precisely so a regression cannot pass.
+
+  **Why no pixels changed, measured**: these previews are WMFs using
+  records `xenon_raster::wmf` does not implement --
+  `META_EXTTEXTOUT` (0x0A32), `META_CREATEFONTINDIRECT` (0x02FB),
+  `META_PATBLT` (0x061D), `META_SETBKCOLOR`, `META_SETBKMODE`,
+  `META_SETTEXTCOLOR`, `META_SETPOLYFILLMODE` and a DIB blt (0x0940);
+  the decoder's `_ => return None` arm therefore rejects the whole file.
+  With the previews placed, they fell through to **MEDIA-REQ-3's metafile
+  hatch**, and that measured *worse* on two of the three fixtures:
+  `lo_sd_activex_fontproperties` mean abs **1.263 -> 8.788** and SSIM
+  **0.9787 -> 0.9006**, `lo_sd_activex_picture` mean abs **14.212 ->
+  25.871** and SSIM 0.8368 -> 0.7195. Only
+  `lo_sd_control_background_color` improved (score 45.16 -> 16.66).
+  The cause is plain in the side-by-sides: an ActiveX control's real
+  appearance is a *mostly white* widget -- a thin checkbox glyph and a
+  short label -- so a solid amber hatch across the whole box is further
+  from PowerPoint than blank is. The hatch's purpose ("something is here
+  we cannot draw") is sound for a picture that really fills its box with
+  ink; it misrepresents a control.
+  **So the paint is gated**: a control preview this engine cannot decode
+  is skipped rather than hatched. The gate sits at the paint decision in
+  `render.rs`, **not** inside the resolver -- finding the control is
+  always correct, and the resolver stays a faithful reader of the file
+  (its own test asserts all 26 resolve). Net effect today: all three
+  fixtures render **byte-identically to before** -- verified, scores
+  45.16/43.16/36.07 and SSIM 0.7969/0.8368/0.9787 unchanged to four
+  decimals. Zero regressions, zero improvement, plumbing landed.
+  The moment those WMF records exist, all three light up with no further
+  work here. Implementing them is a genuine subsystem (GDI text output
+  with font selection), correctly out of scope for a scoped fix.
+
+  **Blast radius, predicted before measuring** (the discipline this
+  branch has used throughout): exactly the 3 fixtures above author
+  `<p:controls>` at all, out of 96 scanned -- so no full re-rank was
+  needed, and each of the three was verified individually instead.
+
+  **Tests**: `image.rs` gained
+  `control_fallback_pictures_read_geometry_and_bytes_from_the_mc_fallback`
+  (a `p:controls` shaped exactly like the real one, **including the decoy
+  `p:cNvPr/a:extLst/a:ext`**, asserting `a:xfrm` geometry, round-tripped
+  bytes and a real B.4 id) and
+  `control_fallback_pictures_absent_or_dangling_resolve_to_nothing`.
+  `render_e2e.rs` gained
+  `activex_control_fallback_previews_are_found_and_placed_from_p_controls`,
+  which first asserts the real fixture's `p:spTree` is genuinely
+  shape-free (the ticket's premise, asserted not assumed), then that all
+  **26** previews resolve with the first one's authored geometry verbatim
+  and 26 distinct `ObjectId`s. It asserts at the resolver, not in pixels:
+  a pixel assertion here would encode the WMF decoder's current limits
+  rather than this lift. `cargo test -p xenon-core --lib`: **792 passed,
+  0 failed**. `--test render_e2e --no-fail-fast`: **90 passed, 4 failed**
+  -- the same pre-existing quartet documented since the
+  Hundred-thirty-fifth run.
 - **Hundred-fortieth run** (branch `fleet/group2`, isolated worktree off
   `57a6fb3`): a fully transparent `a:ln` was painted as a 12pt **opaque
   black** outline. Fixed. **Read the measurement note below: this fix

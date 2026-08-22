@@ -40,7 +40,8 @@ use crate::fonts::{
     FontFamily, CARLITO_REGULAR,
 };
 use crate::image::{
-    resolve_slide_background_image, resolve_slide_images, resolve_slide_ole_preview_images,
+    resolve_slide_background_image, resolve_slide_control_fallback_pictures,
+    resolve_slide_images, resolve_slide_ole_preview_images,
 };
 use crate::presentation::{
     presentation_raw_tree, slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU,
@@ -1174,6 +1175,70 @@ pub fn resolve_slide_scene_with_theme(
         part_name,
         &xml_limits,
     ));
+
+    // ActiveX control previews. Unlike every other source of `images`
+    // above, these have no `ShapeTree` node to attach to at all:
+    // `p:controls` is a SIBLING of `p:spTree` under `p:cSld`, so its
+    // content never reaches the lift's shape tree and lands in
+    // `csld_unknown` instead (`resolve_slide_control_fallback_pictures`'s
+    // own doc comment has the full account). Both halves are therefore
+    // synthesized here -- the geometry as a `ResolvedShape` appended to
+    // the scene, the bytes as an ordinary `images` entry -- the same
+    // "brand-new synthetic shapes, appended, never replacing anything
+    // already resolved" pattern `diagram_paint_additions`/
+    // `table_cell_paint_additions` already use.
+    //
+    // The ids are real B.4 shape keys off each fallback `p:pic`'s own
+    // `p:cNvPr@id`, not synthesized suffixes, so they cannot collide with
+    // a `p:spTree` shape's id (that tree contributes no `cNvPr` id these
+    // could clash with -- a slide authoring both would still key each
+    // from its own distinct `cNvPr` id).
+    for control in
+        resolve_slide_control_fallback_pictures(&lifted.csld_unknown, &package, part_name, &xml_limits)
+    {
+        // **A control preview this engine cannot actually decode is
+        // skipped entirely** -- deliberately NOT given MEDIA-REQ-3's
+        // metafile hatch placeholder, which is the standing behavior for
+        // every other undecodable metafile. The gate lives here, at the
+        // paint decision, not inside the resolver: finding the control is
+        // always correct, and `resolve_slide_control_fallback_pictures`
+        // stays a faithful reader of what the file authors.
+        //
+        // Measured reason, not a preference: these previews are WMFs
+        // whose records `xenon_raster::wmf` does not implement yet
+        // (`META_EXTTEXTOUT`, `META_CREATEFONTINDIRECT`, `META_PATBLT`,
+        // …), and an ActiveX control's real on-screen appearance is a
+        // *mostly white* widget -- a thin checkbox glyph and a short
+        // label on a light background. Painting a solid amber hatch over
+        // that whole box is further from PowerPoint's own render than
+        // painting nothing: on `Test_Examples/pptx/
+        // lo_sd_activex_fontproperties.pptx` the hatch moved mean
+        // absolute channel error from 1.263 to 8.788 and SSIM from
+        // 0.9787 to 0.9006 -- both measures worse, and visibly so. The
+        // hatch's purpose ("something is here we cannot draw") is sound
+        // for a user-placed picture that really does fill its box with
+        // ink; it misrepresents a control.
+        //
+        // Consequence, stated plainly: until the decoder learns those
+        // records these controls are found and placed but paint nothing,
+        // so the visible result is unchanged. The lift lands here; the
+        // pixels wait on WMF.
+        if xenon_raster::placeholder::sniff_metafile(&control.bytes).is_some()
+            && xenon_raster::wmf::decode_wmf(&control.bytes).is_none()
+        {
+            continue;
+        }
+        scene.shapes.push(ResolvedShape {
+            id: control.id,
+            transform: Affine2Fx::IDENTITY,
+            local_off: control.off_emu,
+            local_ext: control.ext_emu,
+            rot_60kdeg: 0,
+            flip_h: false,
+            flip_v: false,
+        });
+        images.push((control.id, control.bytes, ImageCrop::NONE));
+    }
 
     // `a:fillOverlay` gradients over blip-filled shapes (the v1
     // image-slot substitution `apply_fill_overlay_gradients`'s own doc
