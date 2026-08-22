@@ -1436,18 +1436,12 @@ pub fn resolve_slide_paragraph_spacing(tree: &ShapeTree) -> Vec<ResolvedParagrap
 /// property inheritance chain -- the same five tiers
 /// [`resolve_slide_paragraph_aligns_with_chain`] walks.
 ///
-/// **Only `a:spcBef` currently consults the chain.** Its two siblings on
-/// [`ResolvedParagraphSpacing`] stay direct-authoring-only, deliberately
-/// and for different reasons:
+/// **`a:lnSpc` and `a:spcBef` consult the chain; `a:spcAft` does not**:
 ///
-/// * **`a:lnSpc`** was blocked on the `a:spcPct` base question, which is
-///   now **settled**: [`spacing_to_emu`]'s own doc comment carries the
-///   two independent pixel measurements showing the base is the 1.2em
-///   line height, and that function was corrected accordingly. Chaining
-///   `a:lnSpc` is therefore no longer unsafe in principle -- but it would
-///   newly apply to the **34** group-3 fixtures whose masters author it,
-///   so it belongs in its own iteration with its own before/after
-///   measurement, not folded in silently here.
+/// **`a:lnSpc` now walks the chain too** -- unblocked by the
+/// `a:spcPct` base measurement (see [`spacing_to_emu`]) and landed with
+/// its own before/after sweep across the 34 group-3 fixtures whose
+/// masters author it.
 /// * **`a:spcAft`** is simply unevidenced here: the fixture that drove
 ///   this work authors none, only 18 group-3 fixtures author it at master
 ///   level at all, and `spcBef`/`spcAft` **sum** between the same two
@@ -1540,15 +1534,58 @@ fn resolve_shape_paragraph_spacing(
         .enumerate()
         .filter_map(|(pi, para)| {
             let paragraph_index = u32::try_from(pi).ok()?;
-            let line_spacing = para
-                .props
-                .as_ref()
-                .and_then(|p| p.line_spacing)
-                .map(|s| s.value);
             // The paragraph's own outline level, keying every chain tier
             // below -- same per-paragraph (not per-shape) computation
             // `resolve_shape_paragraph_aligns_with_chain` documents.
             let level = para.props.as_ref().and_then(|p| p.level).unwrap_or(0);
+            // `a:lnSpc` walks the same five tiers as `a:spcBef` below.
+            // Unblocked by the Hundred-forty-seventh run's own
+            // measurement of `a:spcPct`'s base (see [`spacing_to_emu`]):
+            // with the base corrected to the 1.2em line height, an
+            // authored `100000` now equals [`default_line_pitch_emu`]
+            // exactly, so chaining can only change a render where a
+            // master actually authors something other than 100%.
+            //
+            // A scan of all 95 group-3 fixtures found 34 authoring
+            // `a:lnSpc` at master level: **32 of them author 90%** (the
+            // stock Office-theme `p:bodyStyle` value) and only 2 author
+            // exactly 100%. So this tier tightens body-placeholder pitch
+            // from 1.2em to 0.9 x 1.2em = 1.08em on those decks -- which
+            // is what real PowerPoint renders, and which the previously
+            // uncorrected `spcPct` base would have turned into a wrong
+            // 0.9em had it been switched on one run earlier.
+            let line_spacing = para
+                .props
+                .as_ref()
+                .and_then(|p| p.line_spacing)
+                .map(|s| s.value)
+                .or_else(|| lst_style_lvl_spacing(&body.unknown, level, "lnSpc"))
+                .or_else(|| {
+                    shape.ph.as_ref().and_then(|ph| {
+                        xenon_layout::placeholder::resolve_placeholder_property(
+                            ph,
+                            layout_tree,
+                            master_shape_tree,
+                            |candidate| {
+                                lst_style_lvl_spacing(
+                                    &candidate.body.as_ref()?.unknown,
+                                    level,
+                                    "lnSpc",
+                                )
+                            },
+                        )
+                        .map(|(v, _level)| v)
+                    })
+                })
+                .or_else(|| {
+                    shape.ph.as_ref().zip(master_tree).and_then(|(ph, mt)| {
+                        master_tx_style_spacing(mt, ph.ph_type.as_deref(), level, b"lnSpc")
+                    })
+                })
+                .or_else(|| {
+                    presentation_tree
+                        .and_then(|pt| default_text_style_spacing(pt, level, b"lnSpc"))
+                });
             // `a:spcBef` walks the full five-tier chain; see
             // `resolve_slide_paragraph_spacing_with_chain`'s own doc
             // comment for why its two siblings deliberately do not.
@@ -6394,17 +6431,17 @@ mod tests {
         );
     }
 
-    /// `a:lnSpc` and `a:spcAft` are deliberately NOT chained yet -- see
-    /// `resolve_slide_paragraph_spacing_with_chain`'s own doc comment for
-    /// the reasons (lnSpc's unresolved 1.0em-vs-1.2em percentage base,
-    /// which would re-pitch 34 group-3 fixtures at once; spcAft being
-    /// unevidenced and summing with spcBef so movement could not be
-    /// attributed). This test pins that narrowing so it is a decision, not
-    /// an accident someone silently "fixes" without the evidence.
+    /// `a:lnSpc` now consults the chain (unblocked by the `a:spcPct` base
+    /// measurement -- see `spacing_to_emu`); `a:spcAft` still does not,
+    /// for its own separate reason: it SUMS with `spcBef` between the
+    /// same two paragraphs (`crate::render::build_glyph_runs`'s own
+    /// `prev_space_after_emu`), so enabling both at once would make any
+    /// resulting movement impossible to attribute to either. This test
+    /// keeps that remaining narrowing a decision rather than an accident.
     #[test]
-    fn ln_spc_and_spc_aft_deliberately_do_not_yet_consult_the_chain() {
+    fn ln_spc_consults_the_chain_but_spc_aft_deliberately_does_not() {
         let master = master_tree_with_tx_styles(
-            r#"<p:txStyles><p:bodyStyle><a:lvl1pPr><a:lnSpc><a:spcPct val="100000"/></a:lnSpc><a:spcAft><a:spcPct val="35000"/></a:spcAft></a:lvl1pPr></p:bodyStyle></p:txStyles>"#,
+            r#"<p:txStyles><p:bodyStyle><a:lvl1pPr><a:lnSpc><a:spcPct val="90000"/></a:lnSpc><a:spcAft><a:spcPct val="35000"/></a:spcAft></a:lvl1pPr></p:bodyStyle></p:txStyles>"#,
         );
         let tree = shape_tree_of(vec![shape_with_body_and_ph(
             "body#3",
@@ -6415,14 +6452,20 @@ mod tests {
         let chained =
             resolve_slide_paragraph_spacing_with_chain(&tree, None, None, Some(&master), None);
         assert_eq!(
-            chained[0].line_spacing, None,
-            "lnSpc must stay direct-only until its percentage base is verified"
+            chained[0].line_spacing,
+            Some(PctOrPts::Pct(90_000)),
+            "the stock Office-theme 90% bodyStyle lnSpc must reach the paragraph"
         );
         assert_eq!(
             chained[0].space_after, None,
-            "spcAft must stay direct-only until a fixture evidences it"
+            "spcAft must stay direct-only: it sums with spcBef, so chaining              both at once would make movement unattributable"
         );
+        // And the direct-only entry point is unchanged by all of this.
+        let direct = resolve_slide_paragraph_spacing(&tree);
+        assert_eq!(direct[0].line_spacing, None);
+        assert_eq!(direct[0].space_after, None);
     }
+
 
     /// The `a:spcPct` base question, settled by measurement (see
     /// [`spacing_to_emu`]'s own doc comment for both fixtures and their
