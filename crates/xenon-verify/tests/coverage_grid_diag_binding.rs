@@ -43,17 +43,27 @@ fn load_grid() -> Grid {
 }
 
 /// The claim surface of the real grid, pinned by row id. As of this
-/// commit exactly two Preserved/Approximated rows name any diagnostic
-/// class at all (`animation-timing-and-transitions`, since round 1, and
+/// commit exactly three Preserved/Approximated rows name any diagnostic
+/// class at all (`animation-timing-and-transitions`, since round 1;
 /// `metafile-emf-wmf-placeholder-poster`, added when
 /// `collect_media_poster_diagnostics` closed MEDIA-REQ-3's poster-honesty
-/// report gap); every other P row's `diag` is a dash run plus prose
-/// explaining that no such diagnostic exists anywhere in this codebase
-/// yet. That asymmetry is the grid's own honest record, and pinning it
-/// here means a future row that starts claiming a class cannot slip in
-/// without this test noticing.
+/// report gap; and `raster-image-decode-png-jpeg-gif`, **deliberately
+/// promoted from two by the round that landed the generic
+/// unrecognized-raster placeholder** -- that row's `diag` was a dash-run
+/// absence record, "an undecodable or unrecognized raster blip simply
+/// paints nothing", until `xenon_raster`'s decode dispatch gained its
+/// unconditional RN-REQ-1b placeholder arm and
+/// `collect_media_poster_diagnostics` gained the matching
+/// `raster:unrecognized` emission, at which point the honest record IS a
+/// claim); every other P row's `diag` is a dash run plus prose explaining
+/// that no such diagnostic exists anywhere in this codebase yet. That
+/// asymmetry is the grid's own honest record, and pinning it here means a
+/// future row that starts claiming a class cannot slip in without this
+/// test noticing -- exactly what happened, on purpose and in the same
+/// change as the grid edit, when this test went from exactly-two to
+/// exactly-three.
 #[test]
-fn exactly_two_real_p_or_a_rows_claim_a_diagnostic_class_today() {
+fn exactly_three_real_p_or_a_rows_claim_a_diagnostic_class_today() {
     let grid = load_grid();
     let claiming: Vec<(&str, Vec<String>)> = grid
         .rows
@@ -65,8 +75,8 @@ fn exactly_two_real_p_or_a_rows_claim_a_diagnostic_class_today() {
 
     assert_eq!(
         claiming.len(),
-        2,
-        "expected exactly two claim-bearing P/A rows; got {claiming:?}"
+        3,
+        "expected exactly three claim-bearing P/A rows; got {claiming:?}"
     );
     assert_eq!(claiming[0].0, "animation-timing-and-transitions");
     assert_eq!(
@@ -78,8 +88,10 @@ fn exactly_two_real_p_or_a_rows_claim_a_diagnostic_class_today() {
             "invalid-structure".to_string(),
         ]
     );
-    assert_eq!(claiming[1].0, "metafile-emf-wmf-placeholder-poster");
+    assert_eq!(claiming[1].0, "raster-image-decode-png-jpeg-gif");
     assert_eq!(claiming[1].1, vec!["unsupported-feature".to_string()]);
+    assert_eq!(claiming[2].0, "metafile-emf-wmf-placeholder-poster");
+    assert_eq!(claiming[2].1, vec!["unsupported-feature".to_string()]);
 }
 
 /// The parser must not read a row's *absence* prose as a claim. Four of
@@ -269,9 +281,12 @@ fn real_no_claim_rows_are_unaffected_by_run_data_for_their_fixtures() {
         "a row promising no diagnostic cannot be contradicted by silence"
     );
     assert_eq!(result.verified, Vec::<String>::new());
-    // The one claim-bearing row's own two fixtures (00_smoke/anim-timing,
-    // 00_smoke/anim-media) were not among the supplied emissions, so both
-    // stay an honest unknown.
+    // The only claim-bearing row that cites any fixture at all
+    // (animation-timing-and-transitions; the raster and metafile claim
+    // rows both carry `fixtures: []` behind their own fixture-gap
+    // tickets) had neither of its two fixtures (00_smoke/anim-timing,
+    // 00_smoke/anim-media) among the supplied emissions, so both stay an
+    // honest unknown.
     assert_eq!(
         result.not_observed.len(),
         2,

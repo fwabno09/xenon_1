@@ -124,10 +124,11 @@
 //! drift-guarded public wrapper around the *exact* PNG/JPEG/GIF/metafile
 //! dispatch `xenon_raster::render::paint_scene`'s own per-shape decode
 //! already runs -- see that function's own doc comment) to ask, per
-//! `p:pic`, whether this exact slide's real render would paint the
-//! metafile placeholder, without running the raster backend at all. The
-//! SPEC-15 grid sub-case remains untouched -- no detector for it exists
-//! yet.
+//! `p:pic`, whether this exact slide's real render would paint a media
+//! placeholder (the metafile hatch, or -- since the raster dispatch's
+//! RN-REQ-1b final arm landed -- the generic unrecognized-raster tile),
+//! without running the raster backend at all. The SPEC-15 grid sub-case
+//! remains untouched -- no detector for it exists yet.
 //!
 //! **This round's own addition: `contrast`/min-size (DX-A3).**
 //! `xenon_verify::contrast::detect_contrast` was already complete and
@@ -518,18 +519,23 @@ fn collect_unsupported_anim_effects(
 /// top-of-file doc comment previously named as untouched
 /// ("the ... SPEC-05 RN-REQ-1a/1b image-poster sub-case are not touched by
 /// this round at all -- no detector for ... exists yet"). A `p:pic` (or a
-/// plain shape's own direct `a:blipFill`) whose raw image bytes recognize
-/// as an EMF/WMF metafile container is exactly the one case
-/// `xenon_raster::render::paint_scene` actually paints a placeholder
-/// (`crate::placeholder::metafile_placeholder`'s deterministic hatch,
-/// reached through [`xenon_raster::render::classify_image_bytes`]'s own
-/// `Metafile` arm -- see that function's own doc comment for why it is a
-/// thin, drift-guarded wrapper around the *exact* dispatch
+/// plain shape's own direct `a:blipFill`) whose raw image bytes either
+/// recognize as an EMF/WMF metafile container **or recognize as nothing
+/// at all** is exactly the pair of cases
+/// `xenon_raster::render::paint_scene` actually paints a placeholder for
+/// (`crate::placeholder::metafile_placeholder`'s deterministic hatch and
+/// `crate::placeholder::unrecognized_raster_placeholder`'s deterministic
+/// generic tile respectively, reached through
+/// [`xenon_raster::render::classify_image_bytes`]'s own `Metafile` and
+/// `Unrecognized` arms -- see that function's own doc comment for why it
+/// is a thin, drift-guarded wrapper around the *exact* dispatch
 /// `paint_scene`'s own per-shape decode already runs, not a second,
 /// independently-derived copy of that decision) instead of leaving the
-/// shape's interior blank. Before this addition, a rendered frame could
-/// show that placeholder with zero diagnostic trail naming it -- this
-/// closes that gap.
+/// shape's interior blank. Before this collector (and before its
+/// `Unrecognized` arm below, added alongside the raster dispatch's own
+/// final placeholder arm), a rendered frame could show either
+/// placeholder with zero diagnostic trail naming it -- this closes that
+/// gap for both.
 ///
 /// `images` is [`crate::image::resolve_slide_images`]'s own already-
 /// resolved `(ObjectId, raw bytes, ImageCrop)` list -- the identical
@@ -541,18 +547,22 @@ fn collect_unsupported_anim_effects(
 /// classification [`xenon_raster::render::classify_image_bytes`] already
 /// does in one small, pure, public step).
 ///
-/// A shape whose bytes classify [`ImageBytesClass::Unrecognized`] emits
-/// nothing here: spec17.tex's own "Diagnostics binding" completeness rule
-/// is "every poster placeholder in a rendered frame corresponds to
-/// exactly one unsupported-feature diagnostic" -- a shape whose bytes
-/// neither real-decode nor recognize as a metafile paints **nothing at
-/// all** today (`paint_scene`'s own doc comment: "nothing painted, never
-/// a panic, never a fabricated placeholder for a format this function
-/// does not actually recognize"), so there is no placeholder paint for a
-/// diagnostic to honestly mark yet; emitting one here would over-report
-/// relative to what the rendered frame actually shows. Likewise a shape
-/// whose bytes classify [`ImageBytesClass::Decoded`] emits nothing -- a
-/// real decode is not a placeholder, and MEDIA-REQ-3 marks only the
+/// A shape whose bytes classify [`ImageBytesClass::Unrecognized`] **also
+/// emits** (a deliberate change from this collector's first landing,
+/// which skipped that class): spec17.tex's own "Diagnostics binding"
+/// completeness rule is "every poster placeholder in a rendered frame
+/// corresponds to exactly one unsupported-feature diagnostic", and since
+/// `xenon_raster::render`'s decode dispatch gained its unconditional
+/// final arm (`crate::placeholder::unrecognized_raster_placeholder`, the
+/// RN-REQ-1b "bounded placeholder w/ correct rect + label" for the raster
+/// class's undecoded remainder -- BMP/TIFF/WebP, truncated/corrupt bytes
+/// of any format), an unrecognized-raster `p:pic` now paints a real
+/// placeholder in every rendered frame. Back when that class painted
+/// nothing, emitting here would have over-reported relative to the frame;
+/// now *not* emitting would under-report the same bijection from the
+/// other side. Only a shape whose bytes classify
+/// [`ImageBytesClass::Decoded`] still emits nothing -- a real decode is
+/// not a placeholder, and MEDIA-REQ-3 marks only the
 /// present-but-not-rendered case.
 ///
 /// A shape absent from `rects` (no resolvable `a:xfrm` at this shape's own
@@ -565,11 +575,28 @@ fn collect_unsupported_anim_effects(
 /// geometry" posture every other geometry-carrying detector in this module
 /// already follows.
 ///
-/// `detail`'s `feature` key/value shape (`"metafile:emf"`/`"metafile:wmf"`)
-/// follows spec17.tex's own "Diagnostics binding (per class)" table row
-/// verbatim ("metafile present -> unsupported-feature info ->
-/// `feature:"metafile:emf|wmf"`"), the one place this workspace's specs
-/// pin an exact detail-field shape for this registry row's own sub-cases.
+/// `detail`'s `feature` key/value shape for the metafile sub-case
+/// (`"metafile:emf"`/`"metafile:wmf"`) follows spec17.tex's own
+/// "Diagnostics binding (per class)" table row verbatim ("metafile
+/// present -> unsupported-feature info -> `feature:"metafile:emf|wmf"`"),
+/// the one place this workspace's specs pin an exact detail-field shape
+/// for this registry row's own sub-cases. The unrecognized-raster
+/// sub-case's `"raster:unrecognized"` is a documented judgment call, not
+/// a verbatim spec quote: the binding table's only other candidate row
+/// ("poster rendered for class X -> `feature:"media:X"`") and the
+/// metafile row use two different grammars, and one collector emitting
+/// both (`"media:raster"` next to `"metafile:emf"`) would force every
+/// report consumer to parse two shapes for one registry sub-case family
+/// -- so the new sub-case follows the grammar of the sibling this same
+/// collector already shipped, pinned by e2e tests and the coverage grid:
+/// `<class>:<sub-kind>`, class `raster`, sub-kind `unrecognized`.
+/// Deliberately NOT a sub-format name (`raster:bmp` etc.): spec17.tex's
+/// own "Edge cases" section rules pixel-content sniffing out, and
+/// [`classify_image_bytes`] genuinely cannot tell BMP from TIFF from
+/// garbage -- naming one would fabricate certainty the code does not
+/// have (the identical reasoning behind the raster placeholder's own
+/// generic "IMG" label, `xenon_raster::placeholder::
+/// unrecognized_raster_placeholder`'s doc comments).
 fn collect_media_poster_diagnostics(
     images: &[(ObjectId, Vec<u8>, ImageCrop)],
     rects: &[ResolvedRect],
@@ -577,8 +604,33 @@ fn collect_media_poster_diagnostics(
     out: &mut Vec<Diagnostic>,
 ) {
     for (object_id, raw_bytes, _crop) in images {
-        let ImageBytesClass::Metafile(kind) = classify_image_bytes(raw_bytes) else {
-            continue;
+        let (feature, message) = match classify_image_bytes(raw_bytes) {
+            // A real decode is not a placeholder; nothing to mark.
+            ImageBytesClass::Decoded => continue,
+            ImageBytesClass::Metafile(kind) => {
+                let feature = match kind {
+                    MetafileKind::Emf => "metafile:emf",
+                    MetafileKind::Wmf => "metafile:wmf",
+                };
+                (
+                    feature,
+                    format!(
+                        "media instance present-but-not-rendered: {feature} recognized; \
+                         the deterministic metafile placeholder painted instead of a real decode"
+                    ),
+                )
+            }
+            ImageBytesClass::Unrecognized => {
+                let feature = "raster:unrecognized";
+                (
+                    feature,
+                    format!(
+                        "media instance present-but-not-rendered: {feature} -- no shipped \
+                         decoder or container sniff recognized these image bytes; the \
+                         deterministic generic raster placeholder painted instead of a real decode"
+                    ),
+                )
+            }
         };
         let Some(rect) = rects.iter().find(|r| r.id == *object_id) else {
             continue;
@@ -589,10 +641,6 @@ fn collect_media_poster_diagnostics(
             cx: rect.ext_cx,
             cy: rect.ext_cy,
         };
-        let feature = match kind {
-            MetafileKind::Emf => "metafile:emf",
-            MetafileKind::Wmf => "metafile:wmf",
-        };
         out.push(
             Diagnostic::new(
                 DiagnosticClass::UnsupportedFeature,
@@ -600,10 +648,7 @@ fn collect_media_poster_diagnostics(
                 slide_number,
                 *object_id,
                 Some(geometry),
-                format!(
-                    "media instance present-but-not-rendered: {feature} recognized; \
-                     the deterministic metafile placeholder painted instead of a real decode"
-                ),
+                message,
             )
             .with_detail(vec![("feature".to_string(), JsonValue::str(feature))]),
         );

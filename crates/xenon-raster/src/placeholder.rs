@@ -18,12 +18,15 @@
 //! round-trips any member byte-for-byte). This module closes the other
 //! half: an explicit, deterministic **placeholder paint** for the one
 //! asset class SPEC-17 names as its own dedicated table row (distinct
-//! from the still-genuinely-out-of-scope BMP/TIFF/WebP raster
-//! sub-formats, which stay exactly as blank as before this module — GIF
-//! left this list when `crate::image::decode_gif` promoted it to a real
-//! decoder, `docs/decisions/media-intake-004-gif-raster-decode.md`; see
+//! from the still-genuinely-undecoded BMP/TIFF/WebP raster sub-formats,
+//! which stayed exactly as blank as before this module until
+//! [`unrecognized_raster_placeholder`] below finally gave that remainder
+//! class its own, third, visually distinct tile — GIF left this list
+//! when `crate::image::decode_gif` promoted it to a real decoder,
+//! `docs/decisions/media-intake-004-gif-raster-decode.md`; see
 //! [`sniff_metafile`]'s own doc comment for why only EMF/WMF are
-//! recognized here). **WMF (only — not EMF) has since gained a real,
+//! recognized *here*, and that new function's own doc comment for why
+//! the generic tile deliberately recognizes nothing at all). **WMF (only — not EMF) has since gained a real,
 //! narrow-subset decode too**: `crate::wmf::decode_wmf`,
 //! `docs/decisions/media-intake-005-wmf-vector-decode.md`, tried before
 //! this module's own fallback at `xenon_raster::render`'s dispatch site.
@@ -335,18 +338,29 @@ fn label_text(kind: MetafileKind) -> &'static str {
 #[must_use]
 pub fn metafile_placeholder_with_label(kind: MetafileKind, font_bytes: &[u8]) -> ImagePaint {
     let hatch = metafile_placeholder();
-    paint_label_over_hatch(kind, font_bytes, &hatch).unwrap_or(hatch)
+    paint_label_over_tile(label_text(kind), font_bytes, &hatch).unwrap_or(hatch)
 }
 
-/// [`metafile_placeholder_with_label`]'s own real work, split out only so
-/// its every early-`None` degrade path (unshapeable text, unparseable
-/// font, a pixmap allocation failure defensively bounded-checked the same
-/// way every other [`TinySkiaBackend::begin`] caller in this crate treats
-/// it) can use plain `?` and fall through to the caller's own
-/// `unwrap_or(hatch)` fallback, rather than repeating that fallback at
-/// each individual failure site.
-fn paint_label_over_hatch(kind: MetafileKind, font_bytes: &[u8], hatch: &ImagePaint) -> Option<ImagePaint> {
-    let text = label_text(kind);
+/// [`metafile_placeholder_with_label`]'s (and now
+/// [`unrecognized_raster_placeholder_with_label`]'s) own real work, split
+/// out only so its every early-`None` degrade path (unshapeable text,
+/// unparseable font, a pixmap allocation failure defensively
+/// bounded-checked the same way every other [`TinySkiaBackend::begin`]
+/// caller in this crate treats it) can use plain `?` and fall through to
+/// the caller's own `unwrap_or(<plain tile>)` fallback, rather than
+/// repeating that fallback at each individual failure site.
+///
+/// Generalized (previously `paint_label_over_hatch`, hard-wired to a
+/// [`MetafileKind`] and the hatch tile) to take the label `text` and any
+/// `base` tile directly, when [`unrecognized_raster_placeholder_with_label`]
+/// became its second caller -- one label-painting mechanism shared by every
+/// placeholder kind, not a drifting per-kind copy (the identical "not a
+/// second text-painting mechanism" reasoning this module's own doc comment
+/// already gives for routing through [`crate::render::paint_glyph_run`]).
+/// The tile's own dimensions come from `base` itself; [`LABEL_BASELINE_Y_PX`]
+/// stays one shared fixed constant because every tile this module builds is
+/// the same 32 px square (each `*_TILE_PX` const documents that agreement).
+fn paint_label_over_tile(text: &str, font_bytes: &[u8], base: &ImagePaint) -> Option<ImagePaint> {
     let shaped = RustybuzzShaper.shape(font_bytes, text)?;
     if shaped.glyphs.is_empty() {
         return None;
@@ -366,14 +380,16 @@ fn paint_label_over_hatch(kind: MetafileKind, font_bytes: &[u8], hatch: &ImagePa
     let total_width_emu = advance_to_emu(total_advance_units, sz_centipt, upem);
     let total_width_px = emu_to_px_scaled(total_width_emu, SCALE_FX_ONE);
     #[allow(clippy::cast_precision_loss)]
-    let side_f32 = PLACEHOLDER_TILE_PX as f32;
+    let tile_w_f32 = base.width as f32;
+    #[allow(clippy::cast_precision_loss)]
+    let tile_h_f32 = base.height as f32;
     #[allow(clippy::cast_precision_loss)]
     let total_width_px_f32 = total_width_px as f32;
     // Horizontal centering; `.max(0.0)` defensively floors an
     // (unreachable at this label's own fixed short text/size, but never
     // assumed) wider-than-the-tile run at the tile's own left edge rather
     // than a negative start position.
-    let start_pen_x = ((side_f32 - total_width_px_f32) / 2.0).max(0.0);
+    let start_pen_x = ((tile_w_f32 - total_width_px_f32) / 2.0).max(0.0);
 
     let glyphs = shaped
         .glyphs
@@ -404,19 +420,20 @@ fn paint_label_over_hatch(kind: MetafileKind, font_bytes: &[u8], hatch: &ImagePa
         shadow: None,
     };
 
-    let side_i64 = i64::from(PLACEHOLDER_TILE_PX);
+    let tile_w_i64 = i64::from(base.width);
+    let tile_h_i64 = i64::from(base.height);
     let quad_px: [(i64, i64); 4] = [
         (0, 0),
-        (side_i64, 0),
-        (side_i64, side_i64),
-        (0, side_i64),
+        (tile_w_i64, 0),
+        (tile_w_i64, tile_h_i64),
+        (0, tile_h_i64),
     ];
     let full_tile = QuadPath {
         corners: [
             (0.0, 0.0),
-            (side_f32, 0.0),
-            (side_f32, side_f32),
-            (0.0, side_f32),
+            (tile_w_f32, 0.0),
+            (tile_w_f32, tile_h_f32),
+            (0.0, tile_h_f32),
         ],
     };
 
@@ -426,8 +443,8 @@ fn paint_label_over_hatch(kind: MetafileKind, font_bytes: &[u8], hatch: &ImagePa
     // whole-tile image over a whole-tile quad) -- `Rgba8::WHITE` here is
     // an arbitrary placeholder value, not a color that ever reaches the
     // output.
-    backend.begin(PLACEHOLDER_TILE_PX, PLACEHOLDER_TILE_PX, Rgba8::WHITE).ok()?;
-    backend.fill_quad_image(&full_tile, hatch);
+    backend.begin(base.width, base.height, Rgba8::WHITE).ok()?;
+    backend.fill_quad_image(&full_tile, base);
     crate::render::paint_glyph_run(
         &mut backend,
         &quad_px,
@@ -530,6 +547,136 @@ pub fn ole_object_placeholder() -> ImagePaint {
         // just above: a synthesized tile has no `a:srcRect` to crop.
         crop: ImageCrop::NONE,
     }
+}
+
+/// Side length, in pixels, of the placeholder tile
+/// [`unrecognized_raster_placeholder`] builds — same role and same fixed
+/// size as [`PLACEHOLDER_TILE_PX`] and [`OLE_PLACEHOLDER_TILE_PX`] (see
+/// the former's own doc comment for why the exact size never needs to
+/// match anything about the shape's own authored bounds). All three tile
+/// constants being the same 32 is also what lets [`paint_label_over_tile`]
+/// keep one shared [`LABEL_BASELINE_Y_PX`] instead of a per-tile baseline.
+pub const UNRECOGNIZED_RASTER_TILE_PX: u32 = 32;
+
+/// Checker cell side, in placeholder-tile pixels — the tile is a 4x4
+/// board of 8-px cells.
+const CHECKER_CELL_PX: u32 = 8;
+
+/// The darker checker cell color: a muted plum.
+const CHECKER_DARK_RGBA: [u8; 4] = [150, 105, 170, 255];
+
+/// The lighter checker cell color: a pale lavender.
+const CHECKER_LIGHT_RGBA: [u8; 4] = [240, 235, 244, 255];
+
+/// The short literal [`unrecognized_raster_placeholder_with_label`]
+/// paints — MEDIA-REQ-3's "label naming the asset class" for SPEC-17's
+/// own "Raster images (PNG/JPEG/GIF/BMP/TIFF)" asset-class row, read the
+/// same way [`label_text`] already reads it for metafiles: the class's
+/// own short name, sized to fit a 32-px tile ("IMG", three characters,
+/// exactly the footprint "EMF"/"WMF" already proved fits at
+/// [`LABEL_SZ_CENTIPT`]). Deliberately **not** a sub-format name
+/// ("BMP"/"TIFF"/"WebP"): this tile is reached precisely because *no*
+/// shipped decoder or sniffer recognized the bytes, and spec17.tex's own
+/// "Edge cases" section rules pixel-content sniffing out ("pixel-content
+/// sniffing is *not* performed") — naming a sub-format here would
+/// fabricate a certainty the code does not have.
+const UNRECOGNIZED_RASTER_LABEL: &str = "IMG";
+
+/// SPEC-17's "Raster images (PNG/JPEG/GIF/BMP/TIFF)" asset-class row
+/// ("**not decoded**; bounded placeholder w/ correct rect + label
+/// (RN-REQ-1b)") for the class's still-undecoded remainder, plus SPEC-05's
+/// `ImagePoster` scene-node row ("bounds correct; no decoded pixels
+/// (RN-REQ-1b)") and the same MEDIA-REQ-3 "poster honesty ...
+/// deterministic (fixed hatch + label)" posture [`metafile_placeholder`]
+/// and [`ole_object_placeholder`] already establish for their own classes.
+/// Before this function, RN-REQ-1b's "bounded placeholder" promise was
+/// only kept for the *recognized* fallbacks (EMF/WMF containers, OLE
+/// frames): a `p:pic` whose blip bytes were BMP/TIFF/WebP, or a
+/// truncated/corrupt file of *any* format (every real decoder in
+/// [`crate::image`] fails closed on damage, by design), painted **nothing
+/// whatsoever** — the exact "silently indistinguishable from 'no image
+/// was ever authored here'" gap this module's own doc comment describes,
+/// still open for precisely the asset-class table row that names the
+/// placeholder promise most explicitly. This closes it: the third, final,
+/// catch-all tile, wired as `crate::render::decode_paintable_image`'s own
+/// last arm so an ordinary `p:pic` that resolved real bytes now *always*
+/// paints something bounded.
+///
+/// **Recognition posture — the deliberate inverse of [`sniff_metafile`]'s.**
+/// That function's doc comment insists it "must never become a general
+/// 'is this some unsupported format' catch-all"; this tile is exactly the
+/// general catch-all, and the two postures are consistent because this
+/// function *recognizes nothing at all*: it takes no bytes, sniffs no
+/// signature, and is reached only as the complement of every recognized
+/// path (real decodes, `crate::wmf::decode_wmf`, the metafile sniff). No
+/// new format knowledge enters the codebase here, so MEDIA-REQ-1's "no
+/// asset-class bytes other than fonts are parsed/decoded" is untouched —
+/// this is less inspection than even the signature checks, not more.
+///
+/// **A checkerboard, deliberately the third distinct pattern** (the same
+/// "recognizably different from every other placeholder, and from any
+/// real authored content" property [`ole_object_placeholder`]'s own doc
+/// comment establishes as the load-bearing part of these choices, hue
+/// itself carrying no normative meaning): a pixel is dark iff its 8-px
+/// cell coordinates sum even (`(x/8 + y/8) % 2 == 0`) — constant *within*
+/// every cell, unlike the metafile hatch (which varies along `x + y`
+/// anti-diagonals inside any cell) and unlike the OLE grid (whose thin
+/// lines cross every cell); and a checkerboard is the near-universal
+/// raster-tooling idiom for "image data missing here", which is exactly
+/// this tile's one message. Palette (plum/lavender) collides with neither
+/// sibling's pair, so raw pixel values alone also tell the three apart —
+/// pinned by this module's own tests, not merely intended.
+///
+/// The single, fixed, deterministic image — [`UNRECOGNIZED_RASTER_TILE_PX`]
+/// square, fully opaque, a pure function of no input at all, so every
+/// call returns field-for-field identical output (pinned by
+/// [`tests::unrecognized_raster_placeholder_is_deterministic_across_calls`],
+/// the same property/test shape both sibling tiles already carry).
+#[must_use]
+pub fn unrecognized_raster_placeholder() -> ImagePaint {
+    let side = UNRECOGNIZED_RASTER_TILE_PX;
+    let mut straight = Vec::with_capacity((side * side * 4) as usize);
+    for y in 0..side {
+        for x in 0..side {
+            // Classic checkerboard: cell parity, constant across each
+            // whole 8x8 cell -- deliberately a third geometric rule (see
+            // this function's own doc comment), not just a third palette
+            // over one of the existing two rules.
+            let dark = (x / CHECKER_CELL_PX + y / CHECKER_CELL_PX) % 2 == 0;
+            let px = if dark {
+                CHECKER_DARK_RGBA
+            } else {
+                CHECKER_LIGHT_RGBA
+            };
+            straight.extend_from_slice(&px);
+        }
+    }
+    ImagePaint {
+        width: side,
+        height: side,
+        premultiplied_rgba: crate::image::premultiply(&straight),
+        // Same rationale as both sibling tiles' own constructions: a
+        // synthesized tile has no authored `a:srcRect` to begin with.
+        crop: ImageCrop::NONE,
+    }
+}
+
+/// [`unrecognized_raster_placeholder`] extended with MEDIA-REQ-3's other
+/// half, exactly as [`metafile_placeholder_with_label`] extends
+/// [`metafile_placeholder`]: the identical checkerboard as an unchanged
+/// base layer, then [`UNRECOGNIZED_RASTER_LABEL`] shaped against
+/// `font_bytes` and painted centered on top through the shared
+/// [`paint_label_over_tile`] machinery (one label mechanism for every
+/// placeholder kind — see that function's own doc comment). Everything
+/// that function's doc comment and [`metafile_placeholder_with_label`]'s
+/// own state about `font_bytes` holds here unchanged: always
+/// caller-supplied bytes (ARCH-REQ-1 — this crate never selects a font),
+/// and unparseable/empty `font_bytes` degrades gracefully to the plain
+/// label-free checkerboard, never a panic, never a skipped paint.
+#[must_use]
+pub fn unrecognized_raster_placeholder_with_label(font_bytes: &[u8]) -> ImagePaint {
+    let checker = unrecognized_raster_placeholder();
+    paint_label_over_tile(UNRECOGNIZED_RASTER_LABEL, font_bytes, &checker).unwrap_or(checker)
 }
 
 #[cfg(test)]
@@ -784,6 +931,160 @@ mod tests {
         }
     }
 
+    #[test]
+    fn unrecognized_raster_placeholder_is_deterministic_across_calls() {
+        let first = unrecognized_raster_placeholder();
+        let second = unrecognized_raster_placeholder();
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn unrecognized_raster_placeholder_has_the_declared_fixed_dimensions() {
+        let image = unrecognized_raster_placeholder();
+        assert_eq!(image.width, UNRECOGNIZED_RASTER_TILE_PX);
+        assert_eq!(image.height, UNRECOGNIZED_RASTER_TILE_PX);
+        assert_eq!(
+            image.premultiplied_rgba.len(),
+            (UNRECOGNIZED_RASTER_TILE_PX * UNRECOGNIZED_RASTER_TILE_PX * 4) as usize
+        );
+    }
+
+    /// Structure, not just presence — the same discipline both sibling
+    /// tiles' structural tests already follow: the checkerboard must
+    /// genuinely vary (never a flat fill), must follow the documented
+    /// cell-parity rule, and must be geometrically distinct from *both*
+    /// other placeholder rules at concrete named pixels, not just "use
+    /// different constants":
+    /// - within one cell, the checker is constant where the metafile
+    ///   hatch genuinely varies: (1,1) (x+y=2, hatch on-stripe) and (6,6)
+    ///   (x+y=12, 12%8=4, hatch off-stripe) are one dark checker cell;
+    /// - at (8,5) the OLE grid is on-line (x%8==0) while the checker is
+    ///   the *light* cell ((1+0)%2==1) — the two rules disagree about
+    ///   which pixels are "marked" at all.
+    #[test]
+    fn unrecognized_raster_placeholder_is_a_genuine_checkerboard_distinct_from_both_sibling_tiles()
+    {
+        let image = unrecognized_raster_placeholder();
+        let side = UNRECOGNIZED_RASTER_TILE_PX as usize;
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * side + x) * 4;
+            [
+                image.premultiplied_rgba[i],
+                image.premultiplied_rgba[i + 1],
+                image.premultiplied_rgba[i + 2],
+                image.premultiplied_rgba[i + 3],
+            ]
+        };
+        // Both colors actually appear, in the classic parity layout.
+        assert_eq!(px(0, 0), CHECKER_DARK_RGBA, "(0,0): cell (0,0), 0%2==0 -> dark");
+        assert_eq!(px(8, 0), CHECKER_LIGHT_RGBA, "(8,0): cell (1,0), 1%2==1 -> light");
+        assert_eq!(px(0, 8), CHECKER_LIGHT_RGBA, "(0,8): cell (0,1) -> light");
+        assert_eq!(px(8, 8), CHECKER_DARK_RGBA, "(8,8): cell (1,1) -> dark");
+        // Constant within a cell -- exactly where the diagonal hatch's
+        // own rule varies (see this test's doc comment).
+        assert_eq!(
+            px(1, 1),
+            px(6, 6),
+            "one checker cell must be one flat color (the hatch rule would \
+             put (1,1) and (6,6) in different stripes)"
+        );
+        // The board period repeats exactly: two cells over in both axes
+        // is the same parity again.
+        assert_eq!(px(0, 0), px(16, 0));
+        assert_eq!(px(0, 0), px(16, 16));
+        // Divergence from the OLE grid's rule at a concrete pixel: the
+        // grid marks the whole x==8 column as a line; the checker puts
+        // (8,5) in a light cell.
+        assert_eq!(px(8, 5), CHECKER_LIGHT_RGBA);
+        // Every pixel must be fully opaque.
+        for y in 0..side {
+            for x in 0..side {
+                assert_eq!(px(x, y)[3], 255, "({x},{y}) must be fully opaque");
+            }
+        }
+        // No palette collision with EITHER sibling tile (nor with the
+        // shared label color), so raw pixel values alone can tell all
+        // three placeholders apart -- the same guarantee the OLE grid's
+        // own test already pins against the hatch pair.
+        let label_rgba = [LABEL_COLOR.r, LABEL_COLOR.g, LABEL_COLOR.b, LABEL_COLOR.a];
+        for c in [CHECKER_DARK_RGBA, CHECKER_LIGHT_RGBA] {
+            for other in [
+                HATCH_ON_RGBA,
+                HATCH_OFF_RGBA,
+                GRID_LINE_RGBA,
+                GRID_BACKGROUND_RGBA,
+                label_rgba,
+            ] {
+                assert_ne!(
+                    c, other,
+                    "the checkerboard palette must not collide with any sibling \
+                     placeholder color (or the label color)"
+                );
+            }
+        }
+        // And the whole tiles differ pixel-for-pixel as buffers too --
+        // the render-level fact a caller actually observes.
+        assert_ne!(image, metafile_placeholder());
+        assert_ne!(image, ole_object_placeholder());
+    }
+
+    /// MEDIA-REQ-3's "label" half for the generic raster tile, the same
+    /// observable-property shape
+    /// [`metafile_placeholder_with_label_paints_a_real_label_over_the_hatch`]
+    /// pins for the hatch: with a real font (Ahem, this crate's standard
+    /// deterministic block-glyph test font) the labeled tile differs from
+    /// the plain one, paints at least a real glyph's worth of exact
+    /// [`LABEL_COLOR`] pixels, keeps the declared dimensions, and leaves
+    /// every corner byte-identical to the plain checkerboard.
+    #[test]
+    fn unrecognized_raster_placeholder_with_label_paints_a_real_img_label_over_the_checkerboard()
+    {
+        let plain = unrecognized_raster_placeholder();
+        let labeled = unrecognized_raster_placeholder_with_label(font_test_data::AHEM);
+
+        assert_eq!(labeled.width, UNRECOGNIZED_RASTER_TILE_PX);
+        assert_eq!(labeled.height, UNRECOGNIZED_RASTER_TILE_PX);
+
+        let side = UNRECOGNIZED_RASTER_TILE_PX as usize;
+        let px = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+            let i = (y * side + x) * 4;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+        assert_ne!(
+            labeled.premultiplied_rgba, plain.premultiplied_rgba,
+            "an IMG label shaped against real font bytes must change tile pixels"
+        );
+        let label_rgba = [LABEL_COLOR.r, LABEL_COLOR.g, LABEL_COLOR.b, LABEL_COLOR.a];
+        let label_px = (0..side * side)
+            .filter(|&i| labeled.premultiplied_rgba[i * 4..i * 4 + 4] == label_rgba)
+            .count();
+        assert!(
+            label_px >= 8,
+            "expected a real block-glyph label, not a sliver: {label_px} pixels"
+        );
+        for &(x, y) in &[(0, 0), (side - 1, 0), (0, side - 1), (side - 1, side - 1)] {
+            assert_eq!(
+                px(&labeled.premultiplied_rgba, x, y),
+                px(&plain.premultiplied_rgba, x, y),
+                "IMG label corner ({x},{y}) must stay pure checkerboard"
+            );
+        }
+    }
+
+    /// The graceful-degrade half of [`paint_label_over_tile`]'s contract,
+    /// pinned directly on the new tile's public entry point (the metafile
+    /// siblings only exercise it indirectly, via
+    /// `crate::render`'s own classification-agreement test): unusable
+    /// font bytes must yield exactly the plain, label-free checkerboard
+    /// -- never a panic, never a differently-degraded tile.
+    #[test]
+    fn unrecognized_raster_placeholder_with_label_degrades_to_the_plain_tile_without_a_font() {
+        assert_eq!(
+            unrecognized_raster_placeholder_with_label(&[]),
+            unrecognized_raster_placeholder()
+        );
+    }
+
     /// The exact production font this engine bundles as its own default
     /// typeface (FONT-REQ-1's "single bundled font"; `xenon-core`'s own
     /// `assets/fonts/carlito/`, `crates/xenon-core/src/fonts.rs`), read
@@ -822,7 +1123,7 @@ mod tests {
 
     /// MEDIA-REQ-3's other half ("hatch + label"), pinned as an observable
     /// property of [`metafile_placeholder_with_label`]'s own public output
-    /// -- not just that [`paint_label_over_hatch`] happens to return
+    /// -- not just that [`paint_label_over_tile`] happens to return
     /// `Some` internally. `font_test_data::AHEM` -- the same deterministic,
     /// every-glyph-a-filled-block test font this crate's own `glyph`/
     /// `render` test modules already lean on for exactly this "prove real
@@ -875,7 +1176,7 @@ mod tests {
         // 2. Some pixels must be the label's own exact paint color -- not
         // merely "some pixels differ" (a resampling artifact could also
         // produce that), the *specific* [`LABEL_COLOR`]
-        // `paint_label_over_hatch` asks `paint_glyph_run` to paint with.
+        // `paint_label_over_tile` asks `paint_glyph_run` to paint with.
         let emf_label_px = count_label_pixels(&labeled_emf.premultiplied_rgba);
         let wmf_label_px = count_label_pixels(&labeled_wmf.premultiplied_rgba);
         assert!(
@@ -900,7 +1201,7 @@ mod tests {
         );
 
         // 3. The corners stay pure hatch: the label is horizontally
-        // centered (`paint_label_over_hatch`'s own `start_pen_x`
+        // centered (`paint_label_over_tile`'s own `start_pen_x`
         // centering) and sits at a fixed baseline well clear of the
         // tile's own edges, so every corner must survive untouched,
         // byte-for-byte identical to the plain hatch at that same

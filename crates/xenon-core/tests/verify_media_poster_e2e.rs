@@ -16,6 +16,17 @@
 //! frame could show the placeholder with no report-side trail at all.
 //! This file proves the gap is closed.
 //!
+//! A later round extended the same bijection to the raster class's own
+//! undecoded remainder: when `xenon_raster::render`'s decode dispatch
+//! gained its unconditional final arm
+//! ([`xenon_raster::placeholder::unrecognized_raster_placeholder`], the
+//! RN-REQ-1b "bounded placeholder w/ correct rect + label" for
+//! BMP/TIFF/WebP and truncated/corrupt bytes), the collector gained a
+//! matching `raster:unrecognized` emission -- section 4 below pins it end
+//! to end, and the real-PNG negative case (section 3) stays exactly as
+//! strict as before: a shape that genuinely decodes must still report
+//! nothing.
+//!
 //! **Why this file builds its own deck instead of reusing a `corpus/
 //! 00_smoke/` fixture.** No shipped `00_smoke` fixture contains a `p:pic`
 //! at all. The deck here is the real `tools/fixture-src/00_smoke/minimal`
@@ -386,7 +397,69 @@ fn verify_document_stays_silent_for_a_real_decoded_png_picture() {
 }
 
 // ---------------------------------------------------------------------
-// 4. The frozen `Engine::verify` surface carries it too.
+// 4. The unrecognized-raster case (added alongside the raster decode
+//    dispatch's own RN-REQ-1b final placeholder arm): a picture whose
+//    bytes no shipped decoder or container sniff recognizes (here a
+//    BMP-style blob -- BMP is still genuinely undecoded, and the blob is
+//    the same "BM"-prefixed construction xenon-raster's own render tests
+//    use) now paints the generic unrecognized-raster placeholder, so the
+//    marking-completeness bijection requires exactly one diagnostic
+//    naming it too.
+// ---------------------------------------------------------------------
+
+#[test]
+fn verify_document_reports_unsupported_feature_for_an_unrecognized_raster_poster() {
+    let bmp_like: Vec<u8> = b"BM".iter().chain([0u8; 32].iter()).copied().collect();
+    let pptx = build_pptx_with_one_picture("image1.bmp", "bmp", "image/bmp", &bmp_like);
+    let report = verify_document(&pptx).expect("a real, well-formed deck must verify");
+
+    let found = of_class(&report, DiagnosticClass::UnsupportedFeature);
+    assert_eq!(
+        found.len(),
+        1,
+        "exactly one poster placeholder painted, so exactly one \
+         unsupported-feature diagnostic must be reported (spec17.tex's \
+         own marking-completeness bijection): {found:?}"
+    );
+    let d = found[0];
+    assert_eq!(d.severity, Severity::Info);
+    assert_eq!(d.slide, 1);
+    assert_eq!(
+        d.object_id,
+        picture_object_id(),
+        "the diagnostic must be addressed to the real BMP-backed picture"
+    );
+    assert_eq!(
+        d.geometry,
+        Some(EXPECTED_GEOMETRY),
+        "MEDIA-REQ-3 requires the placeholder's real bounds, not just its class"
+    );
+    let detail = d.detail.as_ref().expect("a detail dictionary is present");
+    assert_eq!(
+        detail,
+        &vec![(
+            "feature".to_string(),
+            xenon_verify::json::JsonValue::str("raster:unrecognized")
+        )],
+        "the unrecognized-raster sub-case follows the same <class>:<sub-kind> \
+         detail grammar as its shipped metafile sibling (see \
+         collect_media_poster_diagnostics's own doc comment for the \
+         judgment call): {detail:?}"
+    );
+    assert!(
+        d.message.contains("raster:unrecognized"),
+        "message should name the class: {:?}",
+        d.message
+    );
+
+    assert_eq!(report.summary.errors, 0);
+    assert_eq!(report.summary.warnings, 0);
+    assert_eq!(report.summary.infos, 1);
+    assert_eq!(report.diagnostics.len(), 1);
+}
+
+// ---------------------------------------------------------------------
+// 5. The frozen `Engine::verify` surface carries it too.
 // ---------------------------------------------------------------------
 
 #[test]

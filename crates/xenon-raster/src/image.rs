@@ -16,8 +16,12 @@
 //! format-specific function — this module does not attempt to sniff or
 //! dispatch on format itself at all (that dispatch, "try PNG, then JPEG,
 //! then GIF," lives at `xenon_raster::render`'s own paint-time call site,
-//! not here). BMP/TIFF/WebP stay MEDIA-REQ-1's placeholder posture,
-//! unchanged. All three decoders share this module's REL-REQ-5 posture:
+//! not here). BMP/TIFF/WebP stay MEDIA-REQ-1's placeholder posture --
+//! and since `crate::render::decode_paintable_image` gained its final
+//! RN-REQ-1b arm, that placeholder is a real painted tile
+//! (`crate::placeholder::unrecognized_raster_placeholder`), no longer
+//! just the absence of a decode. All three decoders share this module's
+//! REL-REQ-5 posture:
 //! fail closed (`None`) on any bytes that are not a well-formed,
 //! decodable image of their own respective format — never panic, never
 //! fabricate.
