@@ -68,6 +68,7 @@ pub mod bidi;
 pub mod color;
 pub mod fill;
 pub mod geometry;
+pub mod guides;
 pub mod itemize;
 pub mod linebreak;
 pub mod math;
