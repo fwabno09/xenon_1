@@ -157,6 +157,80 @@ pub(crate) fn not_yet_implemented_error(kind: &str) -> XnError {
     )
 }
 
+// ------------------------------------- list-kind pagination (shared, SPEC-11
+// v1.9 `xenon inspect --paginate` / CLI-REQ-8)
+
+/// The `offset`/`limit` pagination pair every list-shaped `model_view`
+/// response shares (spec07.tex API-REQ-4/5: "pagination \{offset, limit\}
+/// -> \{items, total\} on list-shaped responses" — `offset`/`limit` are
+/// siblings of `"kind"` in the query envelope, not nested inside any one
+/// kind's own filters, so they are parsed once, the same way, for every
+/// list kind, not re-derived per kind). App L C.6.2's own list-kind rule
+/// ("list kinds return `{items,total,offset,limit}`") and App L C.14's
+/// poll-point map (which classifies `model_view`'s kinds as "per page
+/// item batch (list kinds), single check (scalar kinds)") agree on which
+/// kinds these are: as of this `Engine` slice, `"diagnostics"` (its
+/// `items`) and `"document"` (its `parts`) — see [`parse_diagnostics_filter`]
+/// and [`crate::engine::Engine::model_view_document`] for the two real
+/// callers of [`parse_list_pagination`] below.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ListPagination {
+    /// 0-based start index into the (post-filter, for kinds that filter)
+    /// item list; defaults to `0` when absent. Clamping to the real
+    /// `total` is each *caller's* job (this struct only parses the raw
+    /// field — it never sees the item count needed to clamp), same
+    /// division of labor [`DiagnosticsFilter::offset`] already had before
+    /// this struct existed.
+    pub(crate) offset: usize,
+    /// `None` when the caller supplied no `"limit"` at all — distinct
+    /// from `Some(0)`, a caller that explicitly asked for zero items (a
+    /// valid "just tell me the total" request). See
+    /// [`crate::engine::Engine::model_view_diagnostics`]'s own doc
+    /// comment for what a response's echoed `"limit"` field reports in
+    /// the `None` case.
+    pub(crate) limit: Option<usize>,
+}
+
+/// Parse the shared [`ListPagination`] envelope fields out of
+/// `query_json`. Both fields are optional; a present-but-wrong-shaped
+/// field (non-integer, negative) is a caller mistake surfaced as
+/// `E_QUERY` — the same "unknown ... params" reading of App L C.6.2's
+/// error list [`query_error`]'s own doc comment already gives a
+/// malformed/unrecognized field, never a value silently coerced into
+/// range (a negative `"offset"`/`"limit"` is reported, not clamped to
+/// `0` — clamping only ever applies to a well-formed value that is
+/// merely *past the end*, per [`ListPagination::offset`]'s own doc
+/// comment).
+///
+/// Extracted here, verbatim (identical validation, identical two error
+/// message strings), from what used to be `parse_diagnostics_filter`'s
+/// own inline `offset`/`limit` block, when `"document"` became this
+/// parser's second caller — one implementation now, not two hand-kept
+/// copies that could silently diverge on what a well-formed `offset`/
+/// `limit` is (this codebase's standing "second, driftable copy"
+/// concern, e.g. [`extract_top_level_kind`]'s own doc comment states the
+/// identical reasoning one layer down, for `"kind"` instead of
+/// `offset`/`limit`).
+pub(crate) fn parse_list_pagination(query_json: &str) -> Result<ListPagination, XnError> {
+    let offset =
+        match extract_top_level_integer(query_json, "offset").map_err(|r| query_error(&r))? {
+            None => 0,
+            Some(n) => usize::try_from(n).map_err(|_| {
+                query_error(&format!("\"offset\" must be a non-negative integer, got {n}"))
+            })?,
+        };
+
+    let limit =
+        match extract_top_level_integer(query_json, "limit").map_err(|r| query_error(&r))? {
+            None => None,
+            Some(n) => Some(usize::try_from(n).map_err(|_| {
+                query_error(&format!("\"limit\" must be a non-negative integer, got {n}"))
+            })?),
+        };
+
+    Ok(ListPagination { offset, limit })
+}
+
 // ------------------------------------------------------- "document" kind
 
 /// The `"document"` query kind's response body (App L C.6.2: "`document`
@@ -206,6 +280,43 @@ pub(crate) fn not_yet_implemented_error(kind: &str) -> XnError {
 ///   misrepresent that multi-master case rather than merely omit a fact,
 ///   so no `theme` field is included.
 ///
+/// **Pagination (`offset`/`limit`), added when `"document"` became this
+/// `Engine` slice's second list kind (App L C.14's poll-point map: "per
+/// page item batch (list kinds)" — the `parts` inventory is this kind's
+/// item batch).** Mirrors `"diagnostics"`'s own established shape and
+/// clamp semantics exactly ([`diagnostics_response_json`]'s own doc
+/// comment, and [`crate::engine::Engine::model_view_diagnostics`]'s):
+/// `total` is the full inventory length; `offset` is echoed back clamped
+/// to `total` (a page past the end is an empty page, not an error);
+/// `limit` echoes the caller's own value verbatim when one was supplied,
+/// or the page length actually returned when none was (never a sentinel
+/// or `null`, so `limit` is always a plain JSON integer). Two deliberate
+/// differences from a literal transplant of that shape, both named
+/// rather than silent:
+///
+/// - **The item array keeps its established name `parts`, not
+///   `items`.** App L C.6.2's own `"document"` row names the list ("part
+///   inventory summary"), the name is pinned by this crate's, the CLI's,
+///   and `xenon-wasm`'s existing exact-JSON tests, and renaming it would
+///   break every existing consumer for nothing but a more literal
+///   reading of the `{items,...}` schema sketch. The pagination
+///   *envelope* (`total`/`offset`/`limit`, appended after `parts` in the
+///   same order `"diagnostics"` uses) is what a pager actually needs to
+///   drive any list kind uniformly — and it is present, unrenamed array
+///   or not.
+/// - **`part_count` stays, and always equals `total`.** `part_count`
+///   predates pagination here and is one of this response's own
+///   "counts" facts, describing the *whole package* regardless of
+///   pagination — the same "sizes" facts `total_part_bytes` states, only
+///   the `parts` array itself is windowed. `"document"` has no filters,
+///   so `part_count`/`total` are equal by construction (one loop over
+///   `package.parts()` computes both, so they cannot drift); `part_count`
+///   is kept so existing consumers keep working unmodified, and `total`
+///   is added so a pager can drive *any* list kind off the same three
+///   envelope fields without per-kind knowledge. A caller re-assembling
+///   the full inventory from every page's `parts`, concatenated, can
+///   check the result's length against `part_count`.
+///
 /// Field order and shape are pinned exactly by this module's and
 /// `crate::engine`'s own tests — the same posture
 /// [`crate::engine::Engine::model_view`]'s `"meta"` handler already
@@ -215,18 +326,35 @@ pub(crate) fn document_response_json(
     package: &Package,
     slide_count: u32,
     slide_size_emu: (i64, i64),
+    pagination: ListPagination,
 ) -> String {
     let (cx, cy) = slide_size_emu;
     let parts = package.parts();
     let part_count = parts.len();
+    let total = part_count;
+    let offset = pagination.offset.min(total);
+    let page_len = match pagination.limit {
+        Some(limit) => limit.min(total - offset),
+        None => total - offset,
+    };
+    let effective_limit = pagination.limit.unwrap_or(page_len);
+
     let mut total_part_bytes: u64 = 0;
-    let mut parts_json = String::with_capacity(parts.len() * 32);
+    let mut parts_json = String::with_capacity(page_len * 32);
+    let mut emitted = 0usize;
     for (i, part) in parts.iter().enumerate() {
-        if i > 0 {
-            parts_json.push(',');
-        }
+        // `total_part_bytes`/`part_count` above describe the WHOLE
+        // package regardless of pagination (doc comment above), so this
+        // loop still walks every part; only the `parts_json` window
+        // below is skipped outside `[offset, offset + page_len)`.
         let byte_len = part.bytes().len();
         total_part_bytes += u64::try_from(byte_len).unwrap_or(u64::MAX);
+        if i < offset || emitted >= page_len {
+            continue;
+        }
+        if emitted > 0 {
+            parts_json.push(',');
+        }
         let content_type = package
             .content_types()
             .content_type_of(part.name())
@@ -236,11 +364,13 @@ pub(crate) fn document_response_json(
             content_type,
             byte_len,
         ));
+        emitted += 1;
     }
     format!(
         "{{\"modelview_version\":\"0.1\",\"kind\":\"document\",\"slide_count\":{slide_count},\
          \"part_count\":{part_count},\"slide_size_emu\":{{\"cx\":{cx},\"cy\":{cy}}},\
-         \"total_part_bytes\":{total_part_bytes},\"parts\":[{parts_json}]}}"
+         \"total_part_bytes\":{total_part_bytes},\"parts\":[{parts_json}],\
+         \"total\":{total},\"offset\":{offset},\"limit\":{effective_limit}}}"
     )
 }
 
@@ -627,7 +757,9 @@ fn shape_node_summary_json(node: &ShapeNode) -> String {
 /// total\} on list-shaped responses" — `offset`/`limit` are siblings of
 /// `kind` in the envelope, not nested inside the kind-specific filters, so
 /// they are read the same way for every future list kind, not just this
-/// one).
+/// one). `offset`/`limit` themselves are parsed by [`parse_list_pagination`]
+/// — the shared parser this struct's own pagination pair moved into when
+/// `"document"` became the second list kind to need it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DiagnosticsFilter {
     /// Matched against [`xenon_verify::diagnostic::Diagnostic::slide`]
@@ -721,28 +853,18 @@ pub(crate) fn parse_diagnostics_filter(query_json: &str) -> Result<DiagnosticsFi
         })?),
     };
 
-    let offset =
-        match extract_top_level_integer(query_json, "offset").map_err(|r| query_error(&r))? {
-            None => 0,
-            Some(n) => usize::try_from(n).map_err(|_| {
-                query_error(&format!("\"offset\" must be a non-negative integer, got {n}"))
-            })?,
-        };
-
-    let limit =
-        match extract_top_level_integer(query_json, "limit").map_err(|r| query_error(&r))? {
-            None => None,
-            Some(n) => Some(usize::try_from(n).map_err(|_| {
-                query_error(&format!("\"limit\" must be a non-negative integer, got {n}"))
-            })?),
-        };
+    // The shared list-kind pagination pair, now parsed by the one parser
+    // every list kind uses ([`parse_list_pagination`]'s own doc comment)
+    // — this used to be two inline blocks here, moved out verbatim when
+    // `"document"` became the second list kind to honor `offset`/`limit`.
+    let pagination = parse_list_pagination(query_json)?;
 
     Ok(DiagnosticsFilter {
         slide,
         class,
         min_severity,
-        offset,
-        limit,
+        offset: pagination.offset,
+        limit: pagination.limit,
     })
 }
 

@@ -1,14 +1,25 @@
-//! Integration tests for `xenon inspect`'s `--kind K` / `--query JSON`
-//! flags (SPEC-11 v1.9 EXPANSION's own `xenon inspect FILE [--query JSON |
-//! --kind K ...] [--paginate]` grammar line, wired to
-//! `xenon_core::engine::Engine::model_view` this run -- see
-//! `crates/xenon-cli/src/main.rs`'s own top-of-file doc comment, the entry
-//! closing the original gap note, for the full reasoning). Kept in its own
-//! file, same reason `render_thumb_edge_cli.rs`'s own doc comment gives
-//! for splitting from `render_cli.rs`: this run's edits stay disjoint from
+//! Integration tests for `xenon inspect`'s `--kind K` / `--query JSON` /
+//! `--paginate` flags (SPEC-11 v1.9 EXPANSION's own `xenon inspect FILE
+//! [--query JSON | --kind K ...] [--paginate]` grammar line, wired to
+//! `xenon_core::engine::Engine::model_view` -- see
+//! `crates/xenon-cli/src/main.rs`'s own top-of-file doc comment, the
+//! entries closing first the `--kind`/`--query` gap and later the
+//! `--paginate` one, for the full reasoning). Kept in its own file, same
+//! reason `render_thumb_edge_cli.rs`'s own doc comment gives for
+//! splitting from `render_cli.rs`: this file's edits stay disjoint from
 //! the pre-existing `inspect_cli.rs`, which is left completely untouched
 //! and still exercises (and pins) the no-flag fixed-view behavior this
 //! file's own flags must not disturb.
+//!
+//! **The `--paginate` section's own real-binary NDJSON tests** check App
+//! L C.12's framing rules (`start` first, `done` last exactly once,
+//! `"event"` on every line, `done.exit` equal to the real process exit
+//! code) the same way every other assertion in this file checks JSON
+//! shape: string-level (`.starts_with`/`.contains`/`.lines()`), not
+//! through a JSON parser -- this workspace has none (`crate::json`'s own
+//! module doc comment), and the CLI itself is forbidden from interpreting
+//! engine JSON (CLI-INV-1), so a test that did materialize a JSON tree
+//! here would test a capability the CLI does not (and must not) have.
 //!
 //! Run through `env!("CARGO_BIN_EXE_xenon")`, the same real-binary,
 //! real-exit-code standard every other file in this directory holds
@@ -384,14 +395,21 @@ fn inspect_kind_slide_without_index_matches_the_engines_own_e_query_rejection() 
 
 // ------------------------------------------------------- --paginate
 
-/// `--paginate` is deliberately not implemented this run (main.rs's own
-/// doc comment: the spec names an NDJSON framing but not a per-kind page
-/// shape) -- it is an ordinary unrecognized flag, exit 3, the same as any
-/// other flag this command has never heard of. Pinned so a future run
-/// that *does* implement it changes this test on purpose, not by
-/// accident.
+/// **Updated deliberately**, now that `--paginate` is implemented
+/// (main.rs's own doc comment closes the gap this test used to pin as
+/// "unimplemented, stated rather than silently dropped" -- the exact
+/// wording the old version of this test's own doc comment quoted). `--kind
+/// meta` names a real, recognized **scalar** kind (App L C.14: "single
+/// check (scalar kinds)") -- `"meta"`'s own response never carries a
+/// `total` field a page loop could key off, so `--paginate` combined with
+/// it is *still* a usage error, exit 3 -- but for a new, different reason
+/// than before (`--paginate`'s own scalar-kind rejection, not "unrecognized
+/// flag": `--paginate` is a recognized flag now). The `--kind`/`--paginate`
+/// combination that used to prove "not implemented" now proves the
+/// opposite: `--paginate` is real, and this specific combination is one of
+/// its two documented usage-error cases.
 #[test]
-fn inspect_paginate_is_still_an_unrecognized_flag_usage_error_exit_3() {
+fn inspect_paginate_on_a_scalar_kind_is_a_usage_error_exit_3() {
     let fixture = corpus_fixture("minimal.pptx");
     let output = run_xenon(&[
         "inspect",
@@ -401,7 +419,280 @@ fn inspect_paginate_is_still_an_unrecognized_flag_usage_error_exit_3() {
         "--paginate",
     ]);
     assert_eq!(exit_code(&output), 3, "stderr: {}", stderr_str(&output));
-    assert!(stderr_str(&output).contains("--paginate"));
+    let stderr = stderr_str(&output);
+    assert!(
+        stderr.contains("--paginate") && stderr.contains("meta"),
+        "usage error must name both the flag and the offending kind: {stderr:?}"
+    );
+    assert!(
+        stdout_str(&output).is_empty(),
+        "a usage error must produce no stdout at all, not even a partial \
+         NDJSON stream: {:?}",
+        stdout_str(&output)
+    );
+}
+
+/// The identical scalar-kind rejection, reached through `--query` instead
+/// of `--kind` -- proving the gate applies to both halves of SPEC-11's own
+/// `--query JSON | --kind K` alternative, not just the plain-string
+/// `--kind` path that happens to need no JSON parsing at all.
+#[test]
+fn inspect_paginate_on_a_scalar_kind_via_query_is_also_a_usage_error_exit_3() {
+    let fixture = corpus_fixture("minimal.pptx");
+    let output = run_xenon(&[
+        "inspect",
+        fixture.to_str().expect("utf8 path"),
+        "--query",
+        r#"{"kind":"slide","index":0}"#,
+        "--paginate",
+    ]);
+    assert_eq!(exit_code(&output), 3, "stderr: {}", stderr_str(&output));
+    assert!(stdout_str(&output).is_empty());
+}
+
+/// `--paginate`'s own eligibility gate does not distinguish "a real
+/// scalar kind" from "not a recognized kind at all" (main.rs's own doc
+/// comment: deriving that distinction would be a second, driftable copy
+/// of the engine's own kind-validity list) -- so an unrecognized `--kind`
+/// value combined with `--paginate` is *still* the CLI's own usage-error
+/// rejection (exit 3), not the engine's `E_QUERY` (exit 2) the identical
+/// unrecognized value gets without `--paginate`
+/// (`inspect_kind_unknown_value_is_an_operation_error_exit_2_naming_e_query`,
+/// above): the query never reaches the engine at all in this case.
+#[test]
+fn inspect_paginate_on_an_unrecognized_kind_is_a_usage_error_not_the_engines_e_query() {
+    let fixture = corpus_fixture("minimal.pptx");
+    let output = run_xenon(&[
+        "inspect",
+        fixture.to_str().expect("utf8 path"),
+        "--kind",
+        "not-a-real-kind",
+        "--paginate",
+    ]);
+    assert_eq!(exit_code(&output), 3, "stderr: {}", stderr_str(&output));
+    // Not `!stderr.contains("E_QUERY")` -- the appended `{USAGE}` block
+    // mentions "E_QUERY" itself, in `--kind`'s own unrelated help text
+    // ("the engine ... reports E_QUERY with the supported list"), so that
+    // bare substring is present in *every* usage error's stderr and would
+    // make this assertion vacuous. What must be absent is the real
+    // engine error's own `Display` shape (`XnError`'s `"{name} ({stage}):
+    // {message}"`, e.g. `"E_QUERY (model_view): ..."`) -- proof the query
+    // never actually reached `Engine::model_view` at all.
+    assert!(!stderr_str(&output).contains("E_QUERY (model_view)"));
+}
+
+/// `--paginate` alone, with neither `--kind` nor `--query`, has no kind to
+/// page over at all -- the fixed default view is not a `model_view` shape,
+/// paginated or not -- so this is a usage error too, exit 3.
+#[test]
+fn inspect_paginate_without_kind_or_query_is_a_usage_error_exit_3() {
+    let fixture = corpus_fixture("minimal.pptx");
+    let output = run_xenon(&["inspect", fixture.to_str().expect("utf8 path"), "--paginate"]);
+    assert_eq!(exit_code(&output), 3, "stderr: {}", stderr_str(&output));
+    let stderr = stderr_str(&output);
+    assert!(
+        stderr.contains("--paginate") && stderr.contains("--kind") && stderr.contains("--query"),
+        "usage error must explain --paginate needs --kind or --query: {stderr:?}"
+    );
+    assert!(stdout_str(&output).is_empty());
+}
+
+/// App L C.12's NDJSON framing rules (restated in SPEC-11's own
+/// "Self-contained machine-output contract" section), checked against a
+/// real `--paginate` run: `start` first, `done` last exactly once, every
+/// line carries `"event"`, and `done`'s own `"exit"` field equals the
+/// real process exit code.
+#[test]
+fn inspect_paginate_ndjson_framing_invariants_hold() {
+    let fixture = corpus_fixture("minimal.pptx");
+    let output = run_xenon(&[
+        "inspect",
+        fixture.to_str().expect("utf8 path"),
+        "--kind",
+        "document",
+        "--paginate",
+    ]);
+    let code = exit_code(&output);
+    assert_eq!(code, 0, "stderr: {}", stderr_str(&output));
+    let stdout = stdout_str(&output);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert!(
+        lines.len() >= 2,
+        "expected at least a start and a done frame, got: {lines:?}"
+    );
+
+    for line in &lines {
+        assert!(
+            line.contains("\"event\":"),
+            "CLI-REQ-8: every NDJSON line must carry \"event\": {line:?}"
+        );
+    }
+
+    assert!(
+        lines[0].starts_with(r#"{"event":"start""#),
+        "the start frame must come first: {:?}",
+        lines[0]
+    );
+
+    let done_count = lines
+        .iter()
+        .filter(|l| l.contains("\"event\":\"done\""))
+        .count();
+    assert_eq!(done_count, 1, "exactly one done frame: {lines:?}");
+    let last = *lines.last().expect("non-empty stdout");
+    assert!(
+        last.contains("\"event\":\"done\""),
+        "the done frame must come last: {lines:?}"
+    );
+    assert!(
+        last.contains(&format!("\"exit\":{code}")),
+        "done.exit must equal the real process exit code {code}: {last:?}"
+    );
+}
+
+/// The property `--paginate` exists to prove: a real, multi-item result
+/// (`minimal.pptx`'s real 11-part inventory, `INSPECT_PAGE_SIZE == 10` in
+/// `crates/xenon-cli/src/main.rs`) is split across more than one `"page"`
+/// frame, not flattened back into a single document -- and every page
+/// frame's own `"data"` field is the *exact* `Engine::model_view` response
+/// for that page's own `offset`/`limit`, checked against the same
+/// library-side reference every other test in this file uses.
+#[test]
+fn inspect_paginate_splits_a_multi_item_document_result_across_page_frames() {
+    let fixture = corpus_fixture("minimal.pptx");
+    let output = run_xenon(&[
+        "inspect",
+        fixture.to_str().expect("utf8 path"),
+        "--kind",
+        "document",
+        "--paginate",
+    ]);
+    assert_eq!(exit_code(&output), 0, "stderr: {}", stderr_str(&output));
+    let stdout = stdout_str(&output);
+    let lines: Vec<&str> = stdout.lines().collect();
+
+    let page_lines: Vec<&str> = lines
+        .iter()
+        .filter(|l| l.contains("\"event\":\"page\""))
+        .copied()
+        .collect();
+    assert_eq!(
+        page_lines.len(),
+        2,
+        "minimal.pptx's real 11-part inventory at page size 10 must split \
+         into exactly two pages (10 then 1): {lines:?}"
+    );
+
+    let expected_page0 = engine_model_view(&fixture, r#"{"kind":"document","offset":0,"limit":10}"#);
+    let expected_page1 =
+        engine_model_view(&fixture, r#"{"kind":"document","offset":10,"limit":10}"#);
+    assert_eq!(
+        page_lines[0],
+        format!(r#"{{"event":"page","index":0,"data":{expected_page0}}}"#),
+        "page 0 frame must carry the exact engine response for offset:0,limit:10"
+    );
+    assert_eq!(
+        page_lines[1],
+        format!(r#"{{"event":"page","index":1,"data":{expected_page1}}}"#),
+        "page 1 frame must carry the exact engine response for offset:10,limit:10"
+    );
+
+    // `done.pages` must equal the number of real page frames emitted.
+    let last = *lines.last().expect("non-empty stdout");
+    assert!(
+        last.starts_with(r#"{"event":"done","pages":2,"exit":0}"#),
+        "{last:?}"
+    );
+}
+
+/// `--paginate` works identically through `--query` as through `--kind`
+/// (SPEC-11's own grammar treats them as two spellings of the same
+/// envelope) -- checked here by proving the two invocations for the
+/// equivalent one-field query produce byte-identical NDJSON streams, not
+/// just "both succeed".
+#[test]
+fn inspect_paginate_via_query_matches_paginate_via_kind_byte_for_byte() {
+    let fixture = corpus_fixture("minimal.pptx");
+    let via_kind = run_xenon(&[
+        "inspect",
+        fixture.to_str().expect("utf8 path"),
+        "--kind",
+        "document",
+        "--paginate",
+    ]);
+    let via_query = run_xenon(&[
+        "inspect",
+        fixture.to_str().expect("utf8 path"),
+        "--query",
+        r#"{"kind":"document"}"#,
+        "--paginate",
+    ]);
+    assert_eq!(exit_code(&via_kind), 0, "stderr: {}", stderr_str(&via_kind));
+    assert_eq!(exit_code(&via_query), 0, "stderr: {}", stderr_str(&via_query));
+    assert_eq!(stdout_str(&via_kind), stdout_str(&via_query));
+}
+
+/// `"diagnostics"` never has a nonempty result reached through `xenon
+/// inspect` specifically -- this command never calls `Engine::verify`
+/// (`inspect_kind_diagnostics_matches_engine_model_view_json_exactly`,
+/// above, already establishes this for the non-paginated path) -- so
+/// `--paginate` on it always sees `total:0` on its first and only call,
+/// and therefore always produces exactly one (empty) page frame plus
+/// done, never looping.
+#[test]
+fn inspect_paginate_diagnostics_kind_is_always_a_single_empty_page_via_inspect() {
+    let fixture = corpus_fixture("minimal.pptx");
+    let output = run_xenon(&[
+        "inspect",
+        fixture.to_str().expect("utf8 path"),
+        "--kind",
+        "diagnostics",
+        "--paginate",
+    ]);
+    assert_eq!(exit_code(&output), 0, "stderr: {}", stderr_str(&output));
+    let stdout = stdout_str(&output);
+    let lines: Vec<&str> = stdout.lines().collect();
+    let page_lines: Vec<&str> = lines
+        .iter()
+        .filter(|l| l.contains("\"event\":\"page\""))
+        .copied()
+        .collect();
+    assert_eq!(page_lines.len(), 1, "{lines:?}");
+    assert!(page_lines[0].contains(r#""total":0"#), "{:?}", page_lines[0]);
+    let last = *lines.last().expect("non-empty stdout");
+    assert!(
+        last.starts_with(r#"{"event":"done","pages":1,"exit":0}"#),
+        "{last:?}"
+    );
+}
+
+/// `--paginate`'s NDJSON output does not change shape under `--json` --
+/// the same "no separate human form exists to switch away from" posture
+/// `inspect_kind_json_flag_is_a_no_op_on_stdout` already pins for
+/// `--kind` alone, checked here for `--paginate` specifically since
+/// main.rs's own doc comment states this is a deliberate, not inherited,
+/// design choice.
+#[test]
+fn inspect_paginate_json_flag_is_a_no_op_on_stdout() {
+    let fixture = corpus_fixture("minimal.pptx");
+    let without_json = run_xenon(&[
+        "inspect",
+        fixture.to_str().expect("utf8 path"),
+        "--kind",
+        "document",
+        "--paginate",
+    ]);
+    let with_json = run_xenon(&[
+        "inspect",
+        fixture.to_str().expect("utf8 path"),
+        "--kind",
+        "document",
+        "--paginate",
+        "--json",
+    ]);
+    assert_eq!(exit_code(&without_json), 0);
+    assert_eq!(exit_code(&with_json), 0);
+    assert_eq!(stdout_str(&without_json), stdout_str(&with_json));
 }
 
 // ------------------------------------- no-flag path: real regression check
