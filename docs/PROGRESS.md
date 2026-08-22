@@ -29,12 +29,29 @@
   | **no master `p:txStyles@sz`** | **0** |
 
   **Zero discriminating fixtures.** Every one of the 1074 runs reaching
-  that point is answered by the master `p:txStyles` tier -- real masters
-  always write a full `p:txStyles` with sizes at every level -- so
+  that point is answered by the master `p:txStyles` tier, so
   `p:defaultTextStyle` is never consulted for a placeholder's size in
   any of the 285 decks. Gating it would be a provable no-op: no fixture
   could distinguish the rules and no test could fail for the right
   reason, so red-then-green says leave it alone.
+
+  **Correction -- the first stated mechanism was false.** This entry
+  originally justified the zero with "real masters always write a full
+  `p:txStyles` with sizes at every level". They do not: of **335
+  masters in the corpus only 202 carry a `p:txStyles` at all, so 133
+  (40%) have none**. The zero is real but comes from two different
+  facts: (1) **no placeholder run reaches any of those 133** -- the
+  decks owning them have no placeholder shapes whatsoever (the 100
+  `gslides_*` Google Slides exports and ~10 LibreOffice decks emit every
+  shape as a plain `<p:sp>` with zero `<p:ph>`; placeholder runs
+  reaching a `txStyles`-less master: **0**); and (2) for all 1074 runs
+  that do reach the master tier, the matching (style, level) entry
+  carries a `@sz`. A deck that would discriminate is therefore one with
+  real placeholders whose master lacks `p:txStyles` -- a combination
+  this corpus does not contain. The measured funnel was right; the
+  explanation attached to it was not, and it had been written into a doc
+  comment at the point of use, which is where a wrong reason does the
+  most damage.
 
   **The funnel is what makes the zero a fact rather than a bug.** A bare
   "0 matches" is exactly the shape of an under-matching regex, so the

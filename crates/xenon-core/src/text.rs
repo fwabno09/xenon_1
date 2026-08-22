@@ -3843,15 +3843,34 @@ fn default_text_style_attr_emu(
 ///
 /// Every one of the 1074 runs that gets that far is answered by the
 /// master `p:txStyles` tier, so this tier is **unreachable for a
-/// placeholder shape anywhere in the corpus** — real masters always
-/// write a full `p:txStyles` with sizes at every level. Gating it would
-/// therefore be a provable no-op on all 285 decks: no fixture can
+/// placeholder shape anywhere in the corpus**. The healthy funnel
+/// (2012 → 1282 → 1074) is what makes that zero a fact rather than an
+/// under-matching bug — the population stays large right up to the
+/// single filter that fires.
+///
+/// **The mechanism is NOT "masters always write `p:txStyles`"** — that
+/// is false, and measurably so: of 335 masters in the corpus only 202
+/// carry a `p:txStyles` element at all, so **133 (40%) have none**. Two
+/// independent facts produce the zero instead:
+///
+/// 1. No placeholder run *reaches* any of those 133. The decks owning
+///    them contain **no placeholder shapes at all** — the 100
+///    `gslides_*` Google Slides exports plus ~10 LibreOffice-authored
+///    decks emit every shape as a plain `<p:sp>` with no `<p:ph>`
+///    whatsoever (verified: `gslides_002_text_heavy_4sl` has 12 `p:sp`
+///    and 0 `p:ph`). Placeholder runs whose chain reaches a
+///    `txStyles`-less master: **0**.
+/// 2. For all 1074 placeholder runs that do reach the master tier, that
+///    master has `p:txStyles` *and* the matching (style, level) entry
+///    carries a `@sz`.
+///
+/// So a deck that WOULD discriminate is one with real placeholder shapes
+/// whose master lacks `p:txStyles` (or whose relevant level lacks
+/// `@sz`) — a combination this corpus does not contain. Gating is
+/// therefore a provable no-op on all 285 decks: no fixture can
 /// distinguish the two rules, no test could fail for the right reason,
 /// and the repo's red-then-green rule says do not change behaviour on a
-/// path no evidence reaches. The healthy funnel (2012 → 1282 → 1074)
-/// is what makes that zero a fact rather than an under-matching bug —
-/// the population is large right up to the single filter that always
-/// fires.
+/// path no evidence reaches.
 ///
 /// If a future deck ever does reach here on a placeholder,
 /// [`placeholder_chain_bool`]'s gate is the established precedent and
