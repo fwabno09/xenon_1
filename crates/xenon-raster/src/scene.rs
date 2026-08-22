@@ -683,6 +683,86 @@ pub enum PathKind {
         /// evaluation time.
         adj: i32,
     },
+    /// `prstGeom prst="parallelogram"` — a rhomboid, its top edge shifted
+    /// right of its bottom edge by `x2 = */ ss a 100000`.
+    ///
+    /// **Carries an `ss = min(w,h)` cross term**, so the local-frame shear
+    /// is `k = 2·ss·a / (100000·w)` — *not* a fixed fraction. On the real
+    /// fixture (`lo_sd_tdf114848.pptx` slide 3, `2714644x1000132`) that
+    /// is `0.184`; a constant tuned on a square box would be wrong by
+    /// more than a factor of two here. Path `(l,b) (x2,t) (r,t) (x5,b)`
+    /// with `x5 = r - x2`. See [`Self::inset_polygon_points`].
+    Parallelogram {
+        /// ECMA's `adj`, raw Pct1000 (default `25000`);
+        /// `pin 0 adj maxAdj` with `maxAdj = */ 100000 w ss`.
+        adj: i32,
+    },
+    /// `prstGeom prst="corner"` — an L-shape: the full box with its
+    /// top-right rectangle removed. `x1 = */ ss a2 100000` and
+    /// `dy1 = */ ss a1 100000`, **both `ss` cross terms**, so the arm
+    /// widths are equal in EMU and unequal as fractions of `w` and `h`.
+    /// Path `(l,t) (x1,t) (x1,y1) (r,y1) (r,b) (l,b)` with `y1 = b - dy1`.
+    Corner {
+        /// ECMA's `adj1` (default `50000`), the horizontal arm's
+        /// thickness; `pin 0 adj1 maxAdj1`, `maxAdj1 = */ 100000 h ss`.
+        adj1: i32,
+        /// ECMA's `adj2` (default `50000`), the vertical arm's width;
+        /// `pin 0 adj2 maxAdj2`, `maxAdj2 = */ 100000 w ss`.
+        adj2: i32,
+    },
+    /// `prstGeom prst="diagStripe"` — a diagonal band across the box.
+    ///
+    /// **The one separable preset in this group**: `x2 = */ w a 100000`
+    /// and `y2 = */ h a 100000` are fractions of `w` and of `h`
+    /// independently, with no `ss` term at all, so its local-frame
+    /// vertices depend only on `adj` and are exact at every aspect ratio.
+    /// It still shares [`Self::inset_polygon_points`]'s `w`/`h` signature
+    /// rather than getting its own accessor — the arguments are simply
+    /// unused for this variant, which its own branch says.
+    ///
+    /// Path `(l,y2) (x2,t) (r,t) (l,b)`.
+    DiagStripe {
+        /// ECMA's `adj`, raw Pct1000 (default `50000`); `pin 0 adj
+        /// 100000`.
+        adj: i32,
+    },
+    /// `prstGeom prst="halfFrame"` — two mitred arms meeting at the
+    /// top-left, i.e. half of [`Self::Frame`] cut along its diagonal.
+    ///
+    /// The most interlocked guide chain in this group: `x1 = */ ss a2
+    /// 100000` sets the vertical arm, then `a1`'s own ceiling is derived
+    /// from it (`g1 = */ h x1 w`, `g2 = +- h 0 g1`, `maxAdj1 = */ 100000
+    /// g2 ss`), so the two adjustments are not independent — a wide
+    /// vertical arm lowers the horizontal arm's maximum. The mitre falls
+    /// out of `dx2 = */ y1 w h` and `dy2 = */ x1 h w`, which is what
+    /// makes the inner corner meet at the box's own diagonal slope.
+    /// Path `(l,t) (r,t) (x2,y1) (x1,y1) (x1,y2) (l,b)`.
+    HalfFrame {
+        /// ECMA's `adj1` (default `33333`), the horizontal arm; pinned
+        /// against the *derived* `maxAdj1` described above.
+        adj1: i32,
+        /// ECMA's `adj2` (default `33333`), the vertical arm;
+        /// `pin 0 adj2 maxAdj2`, `maxAdj2 = */ 100000 w ss`.
+        adj2: i32,
+    },
+    /// `prstGeom prst="notchedRightArrow"` — a right arrow whose tail is
+    /// notched by a triangular bite, the eight-vertex sibling of
+    /// [`Self::RightArrow`]'s seven.
+    ///
+    /// `dx2 = */ ss a2 100000` is an `ss` cross term (the head's length),
+    /// while `dy1 = */ h a1 200000` is a plain fraction of `h` (the
+    /// shaft's half-thickness). The notch depth
+    /// `x1 = */ dy1 dx2 hd2` couples them: the bite's slope matches the
+    /// head's, so the arrow reads as a chevron of constant thickness.
+    /// Path `(l,y1) (x2,y1) (x2,t) (r,vc) (x2,b) (x2,y2) (l,y2) (x1,vc)`.
+    NotchedRightArrow {
+        /// ECMA's `adj1` (default `50000`), shaft thickness;
+        /// `pin 0 adj1 100000`.
+        adj1: i32,
+        /// ECMA's `adj2` (default `50000`), head length;
+        /// `pin 0 adj2 maxAdj2`, `maxAdj2 = */ 100000 w ss`.
+        adj2: i32,
+    },
     /// `prstGeom prst="bentConnector3"` — an open, **stroke-only**
     /// three-segment elbow connector (`<a:path fill="none">`, straight
     /// `lnTo`s only), carrying one `adj1` guide (ECMA default `50000`)
@@ -1347,6 +1427,14 @@ impl PathKind {
             | PathKind::Donut { .. }
             | PathKind::Frame { .. }
             | PathKind::NoSmoking { .. }
+            // `adj`-driven edge insets, four of the five carrying an
+            // `ss = min(w,h)` cross term — see
+            // [`Self::inset_polygon_points`].
+            | PathKind::Parallelogram { .. }
+            | PathKind::Corner { .. }
+            | PathKind::DiagStripe { .. }
+            | PathKind::HalfFrame { .. }
+            | PathKind::NotchedRightArrow { .. }
             | PathKind::FlowChartMagneticDisk
             | PathKind::SmileyFace { .. }
             | PathKind::CustomPolygon { .. } => None,
@@ -2057,6 +2145,120 @@ impl PathKind {
         // is the local frame's origin by construction.
         pts.push((0.0, 0.0));
         Some(pts)
+    }
+
+    /// The straight-edge outline of the five presets whose vertices are
+    /// set by an `adj`-driven **inset** from the box edges —
+    /// [`Self::Parallelogram`], [`Self::Corner`], [`Self::DiagStripe`],
+    /// [`Self::HalfFrame`], [`Self::NotchedRightArrow`] — in the shared
+    /// centered `[-1,1]^2` local frame. `None` for every other kind, or
+    /// for a degenerate box.
+    ///
+    /// Grouped into one accessor because they share a shape of problem,
+    /// not because they share a formula: each evaluates its own preset's
+    /// `<a:gdLst>` verbatim. Four of the five carry an `ss = min(w,h)`
+    /// cross term and so are genuinely aspect-ratio dependent;
+    /// [`Self::DiagStripe`] alone is separable and ignores `w`/`h`, which
+    /// its own branch notes.
+    ///
+    /// Every `pin` and every derived `maxAdj` is applied here rather than
+    /// on the stored fields, the precedent [`Self::hexagon_points`] and
+    /// [`Self::snip_points`] set — including [`Self::HalfFrame`]'s
+    /// `maxAdj1`, which depends on `adj2`'s already-clamped value and so
+    /// must be evaluated in order.
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    pub fn inset_polygon_points(self, w: i64, h: i64) -> Option<Vec<(f32, f32)>> {
+        if w <= 0 || h <= 0 {
+            return None; // degenerate box: no well-defined ss/w fraction.
+        }
+        let (wf, hf) = (w as f64, h as f64);
+        let ss = wf.min(hf);
+        // The identical fraction-of-box -> centered frame conversion every
+        // other point method in this file uses.
+        let lf = |x: f64, y: f64| ((2.0 * x / wf - 1.0) as f32, (2.0 * y / hf - 1.0) as f32);
+        match self {
+            PathKind::Parallelogram { adj } => {
+                let max_adj = 100_000.0 * wf / ss;
+                let a = f64::from(adj).clamp(0.0, max_adj);
+                let x2 = ss * a / 100_000.0;
+                Some(vec![
+                    lf(0.0, hf),
+                    lf(x2, 0.0),
+                    lf(wf, 0.0),
+                    lf(wf - x2, hf),
+                ])
+            }
+            PathKind::Corner { adj1, adj2 } => {
+                let a1 = f64::from(adj1).clamp(0.0, 100_000.0 * hf / ss);
+                let a2 = f64::from(adj2).clamp(0.0, 100_000.0 * wf / ss);
+                let x1 = ss * a2 / 100_000.0;
+                let y1 = hf - ss * a1 / 100_000.0;
+                Some(vec![
+                    lf(0.0, 0.0),
+                    lf(x1, 0.0),
+                    lf(x1, y1),
+                    lf(wf, y1),
+                    lf(wf, hf),
+                    lf(0.0, hf),
+                ])
+            }
+            PathKind::DiagStripe { adj } => {
+                // Separable: `x2/w` and `y2/h` are both exactly
+                // `a/100000`, so `wf`/`hf` cancel in `lf` and this
+                // variant's vertices depend on nothing but `adj`.
+                let a = f64::from(adj).clamp(0.0, 100_000.0);
+                let (x2, y2) = (wf * a / 100_000.0, hf * a / 100_000.0);
+                Some(vec![
+                    lf(0.0, y2),
+                    lf(x2, 0.0),
+                    lf(wf, 0.0),
+                    lf(0.0, hf),
+                ])
+            }
+            PathKind::HalfFrame { adj1, adj2 } => {
+                // Order matters: `maxAdj1` is derived from the already
+                // clamped `a2`, so the two adjustments are coupled.
+                let a2 = f64::from(adj2).clamp(0.0, 100_000.0 * wf / ss);
+                let x1 = ss * a2 / 100_000.0;
+                let g2 = hf - hf * x1 / wf;
+                let a1 = f64::from(adj1).clamp(0.0, 100_000.0 * g2 / ss);
+                let y1 = ss * a1 / 100_000.0;
+                let x2 = wf - y1 * wf / hf;
+                let y2 = hf - x1 * hf / wf;
+                Some(vec![
+                    lf(0.0, 0.0),
+                    lf(wf, 0.0),
+                    lf(x2, y1),
+                    lf(x1, y1),
+                    lf(x1, y2),
+                    lf(0.0, hf),
+                ])
+            }
+            PathKind::NotchedRightArrow { adj1, adj2 } => {
+                let a1 = f64::from(adj1).clamp(0.0, 100_000.0);
+                let a2 = f64::from(adj2).clamp(0.0, 100_000.0 * wf / ss);
+                let dx2 = ss * a2 / 100_000.0;
+                let x2 = wf - dx2;
+                let dy1 = hf * a1 / 200_000.0;
+                let (vc, hd2) = (hf / 2.0, hf / 2.0);
+                let (y1, y2) = (vc - dy1, vc + dy1);
+                // `x1 = */ dy1 dx2 hd2` -- the notch depth, which ties
+                // the bite's slope to the head's.
+                let x1 = if hd2 > 0.0 { dy1 * dx2 / hd2 } else { 0.0 };
+                Some(vec![
+                    lf(0.0, y1),
+                    lf(x2, y1),
+                    lf(x2, 0.0),
+                    lf(wf, vc),
+                    lf(x2, hf),
+                    lf(x2, y2),
+                    lf(0.0, y2),
+                    lf(x1, vc),
+                ])
+            }
+            _ => None,
+        }
     }
 
     /// The **multi-contour** outline of a preset whose fill has a hole in
@@ -3970,6 +4172,122 @@ mod tests {
              is {}",
             dr / 2.0
         );
+    }
+
+    /// Every one of the five stays inside its box and touches every edge
+    /// it is supposed to — the invariant the `pin`/`maxAdj` machinery
+    /// exists to produce, asserted instead of the vertex literals so it
+    /// still has teeth if a guide were transcribed wrong.
+    #[test]
+    fn inset_polygons_stay_in_their_box_and_reach_its_edges() {
+        for kind in [
+            PathKind::Parallelogram { adj: 25_000 },
+            PathKind::Corner {
+                adj1: 50_000,
+                adj2: 50_000,
+            },
+            PathKind::DiagStripe { adj: 50_000 },
+            PathKind::HalfFrame {
+                adj1: 33_333,
+                adj2: 33_333,
+            },
+            PathKind::NotchedRightArrow {
+                adj1: 50_000,
+                adj2: 50_000,
+            },
+        ] {
+            for (w, h) in [(1_000_i64, 1_000_i64), (2_714_644, 1_000_132), (500_066, 2_286_016)] {
+                let pts = kind.inset_polygon_points(w, h).expect("points");
+                assert!(pts.len() >= 4, "{kind:?} degenerate at {w}x{h}");
+                for &(x, y) in &pts {
+                    assert!(
+                        (-1.001..=1.001).contains(&x) && (-1.001..=1.001).contains(&y),
+                        "{kind:?} vertex ({x}, {y}) escapes its box at {w}x{h}"
+                    );
+                }
+                for (name, hit) in [
+                    ("left", pts.iter().any(|p| (p.0 + 1.0).abs() < 1e-3)),
+                    ("right", pts.iter().any(|p| (p.0 - 1.0).abs() < 1e-3)),
+                    ("top", pts.iter().any(|p| (p.1 + 1.0).abs() < 1e-3)),
+                    ("bottom", pts.iter().any(|p| (p.1 - 1.0).abs() < 1e-3)),
+                ] {
+                    assert!(hit, "{kind:?} never touches its {name} edge at {w}x{h}");
+                }
+            }
+        }
+    }
+
+    /// The cross term, stated where it bites hardest. `parallelogram`'s
+    /// shear is `ss·a/100000` **in EMU**, so on a 2.7:1 box the local
+    /// shear is far smaller than the `0.5` a square box produces — a
+    /// constant fraction would be wrong by more than a factor of two on
+    /// the real fixture, while passing every square test.
+    #[test]
+    fn parallelogram_shear_is_an_ss_fraction_not_a_fixed_one() {
+        let square = PathKind::Parallelogram { adj: 25_000 }
+            .inset_polygon_points(1_000, 1_000)
+            .expect("points");
+        // Local shear = x-offset of the top-left vertex from the box's
+        // own left edge, i.e. vertex 1's x plus 1.
+        let square_shear = square[1].0 + 1.0;
+        assert!(
+            (square_shear - 0.5).abs() < 1e-3,
+            "on a square box ss = w, so the shear is 2*25000/100000 = 0.5, \
+             got {square_shear}"
+        );
+        // The real fixture: 2714644 x 1000132, so ss = h and the shear
+        // collapses to 2 * (h * 0.25) / w.
+        let wide = PathKind::Parallelogram { adj: 25_000 }
+            .inset_polygon_points(2_714_644, 1_000_132)
+            .expect("points");
+        let wide_shear = wide[1].0 + 1.0;
+        let want = 2.0 * (1_000_132.0_f64 * 0.25) / 2_714_644.0;
+        assert!(
+            (f64::from(wide_shear) - want).abs() < 1e-3,
+            "expected an ss-driven shear of {want}, got {wide_shear}"
+        );
+        assert!(
+            wide_shear < square_shear / 2.0,
+            "the cross term must make the wide box's shear less than half \
+             the square box's; a fixed fraction would make them equal"
+        );
+    }
+
+    /// `halfFrame`'s two adjustments are coupled: `maxAdj1` is derived
+    /// from the already-clamped `adj2`, so a wide vertical arm lowers the
+    /// horizontal arm's ceiling. Easy to miss, and invisible at the
+    /// defaults — which is why this drives `adj2` to its own maximum.
+    #[test]
+    fn half_frame_second_adjustment_lowers_the_first_ones_ceiling() {
+        // adj2 at its max makes x1 = w, so g2 = h - h = 0 and maxAdj1
+        // pins a1 to zero however large adj1 is asked to be.
+        let pinned = PathKind::HalfFrame {
+            adj1: 100_000,
+            adj2: 100_000,
+        }
+        .inset_polygon_points(1_000, 1_000)
+        .expect("points");
+        let zero_a1 = PathKind::HalfFrame {
+            adj1: 0,
+            adj2: 100_000,
+        }
+        .inset_polygon_points(1_000, 1_000)
+        .expect("points");
+        assert_eq!(
+            pinned, zero_a1,
+            "with adj2 at maximum, adj1's derived ceiling is zero, so any \
+             adj1 must collapse to the same outline"
+        );
+    }
+
+    #[test]
+    fn inset_polygon_points_is_none_for_other_kinds_and_degenerate_boxes() {
+        let p = PathKind::Parallelogram { adj: 25_000 };
+        assert_eq!(p.inset_polygon_points(0, 100), None);
+        assert_eq!(p.inset_polygon_points(100, 0), None);
+        assert_eq!(p.polygon_points(), None);
+        assert_eq!(PathKind::Diamond.inset_polygon_points(100, 100), None);
+        assert_eq!(PathKind::Donut { adj: 1 }.inset_polygon_points(100, 100), None);
     }
 
     #[test]

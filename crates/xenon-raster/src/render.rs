@@ -1159,6 +1159,16 @@ fn paint_scene(
                     backend.fill_quad_polygon_image(&quad, points, image);
                 } else if let Some(gradient) = gradient {
                     backend.fill_quad_polygon_gradient(&quad, points, gradient);
+                } else if let Some(path_gradient) = path_gradient {
+                    // The same gap the inset-polygon arm below documents,
+                    // closed here too: this whole group silently dropped
+                    // an `a:path` radial to the shape's solid colour.
+                    // Latent rather than observed — no fixture in this
+                    // corpus pairs one of these presets with a path
+                    // gradient — but it is the identical one-branch
+                    // omission, and leaving it would mean knowingly
+                    // shipping a defect just characterized next door.
+                    backend.fill_quad_polygon_path_gradient(&quad, points, path_gradient);
                 } else if let Some(fill) = fill {
                     backend.fill_quad_polygon(&quad, points, fill);
                 }
@@ -1394,6 +1404,47 @@ fn paint_scene(
                     backend.fill_quad_polygon_image(&quad, &points, image);
                 } else if let Some(gradient) = gradient {
                     backend.fill_quad_polygon_gradient(&quad, &points, gradient);
+                } else if let Some(fill) = fill {
+                    backend.fill_quad_polygon(&quad, &points, fill);
+                }
+                if let Some(stroke) = stroke {
+                    backend.stroke_quad_polygon(&quad, &points, stroke, width_px, style);
+                }
+            }
+            PathKind::Parallelogram { .. }
+            | PathKind::Corner { .. }
+            | PathKind::DiagStripe { .. }
+            | PathKind::HalfFrame { .. }
+            | PathKind::NotchedRightArrow { .. } => {
+                // Corpus sweep phase 2 batch 4 (`lo_sd_tdf114848.pptx`
+                // slide 6's "L-Shape 11", "Diagonal Stripe 12", "Half
+                // Frame 10", "Notched Right Arrow 18" and slide 3's
+                // "Parallelogramm 6"): five straight-edge presets whose
+                // vertices are `adj`-driven insets from the box edges.
+                // All five previously painted their bounding box.
+                //
+                // `local_ext` for the usual reason, and it is not
+                // optional here: four of the five inset by a fraction of
+                // `ss = min(w,h)`, so their local-frame vertices move
+                // with the aspect ratio (`PathKind::inset_polygon_points`
+                // has the per-preset derivation, including which single
+                // member is separable and why it still takes `w`/`h`).
+                let (w, h) = src.local_ext;
+                let points = kind.inset_polygon_points(w, h).unwrap_or_default();
+                if let Some(image) = &image {
+                    backend.fill_quad_polygon_image(&quad, &points, image);
+                } else if let Some(gradient) = gradient {
+                    backend.fill_quad_polygon_gradient(&quad, &points, gradient);
+                } else if let Some(path_gradient) = path_gradient {
+                    // `lo_sd_tdf114848.pptx` slide 3's "Parallelogramm 6"
+                    // is filled with an `a:gradFill`/`a:path` radial, and
+                    // needs this branch specifically: without it the
+                    // shape falls through to its plain solid and paints
+                    // grey where PowerPoint paints green. The `Rect`
+                    // fallback this preset used to take handled path
+                    // gradients, so omitting it here would have traded a
+                    // geometry fix for a colour regression.
+                    backend.fill_quad_polygon_path_gradient(&quad, &points, path_gradient);
                 } else if let Some(fill) = fill {
                     backend.fill_quad_polygon(&quad, &points, fill);
                 }

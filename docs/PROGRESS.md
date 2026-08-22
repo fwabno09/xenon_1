@@ -4,6 +4,77 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-forty-fourth run** (branch `fleet/group1`): corpus sweep
+  phase 2, fourth batch — the five straight-edge **inset** presets
+  (`parallelogram`, `corner`, `diagStripe`, `halfFrame`,
+  `notchedRightArrow`), plus a **path-gradient regression this batch
+  caught in itself and fixed**.
+
+  **Measured**: slide 6 score 8.97 → **5.63**, SSIM 0.8900 → 0.9271,
+  threshold 15.168% → 9.887%, spurious 20.85% → 11.40%. Slide 3 score
+  9.81 → **9.53**, SSIM 0.8996 → 0.9052, threshold 8.578% → 8.382%,
+  meanabs 7.700 → 7.067. Every measure improved on both slides.
+
+  **The regression, and why it is worth recording.** Correcting
+  `parallelogram`'s outline made it *worse* on two of six measures at
+  first — threshold 8.578% → 10.593%, meanabs 7.700 → 9.890 — while SSIM
+  and the composite improved. That pattern matches the known
+  "composite is wrong" case, and reporting it as such would have been
+  wrong. Looking at the pixels instead showed the geometry newly exact
+  and the fill newly **grey where PowerPoint paints a green radial**.
+  Cause: every polygon arm in `render.rs` lacked a `path_gradient`
+  branch, so an `a:gradFill`/`a:path` fill silently fell through to the
+  shape's plain solid. That was invisible while `parallelogram` took the
+  `PathKind::Rect` fallback — the rect arm *does* handle path gradients —
+  and surfaced the moment it got its true outline. New
+  `RasterBackend::fill_quad_polygon_path_gradient` (a direct mirror of
+  the ellipse one over `radial_gradient_shader`), wired into both the new
+  arm and the pre-existing polygon-group arm, which had the identical
+  latent omission. After the fix all six measures improve. **Lesson: a
+  split metric signal is a reason to look at the image, not a licence to
+  dismiss the metric.**
+
+  **Separability, judged per preset rather than per group.** Four of the
+  five carry an `ss = min(w,h)` cross term; `diagStripe` alone is
+  separable (`x2/w` and `y2/h` are both exactly `a/100000`). They share
+  one `inset_polygon_points(w, h)` accessor anyway, with `diagStripe`'s
+  branch documenting that its arguments cancel. `parallelogram` is the
+  sharp case: its local shear is `2·ss·a/(100000·w)`, which is `0.5` on a
+  square box but `0.184` on its real `2714644x1000132` fixture — a
+  constant tuned on a square would be wrong by more than 2x while passing
+  every square test. `halfFrame` is the subtle one: `maxAdj1` is derived
+  from the *already clamped* `adj2`, so the two adjustments are coupled
+  and must be evaluated in order.
+
+  **Tests**: `inset_polygons_stay_in_their_box_and_reach_its_edges`
+  (all five, three aspect ratios — pins the invariant the `pin`/`maxAdj`
+  machinery exists to produce rather than the vertex literals),
+  `parallelogram_shear_is_an_ss_fraction_not_a_fixed_one` (asserts the
+  wide box's shear is under half the square box's, which a fixed
+  fraction could not satisfy), `half_frame_second_adjustment_lowers_the_
+  first_ones_ceiling` (drives `adj2` to maximum so `adj1`'s derived
+  ceiling collapses to zero — invisible at the defaults).
+
+  **`funnel` deliberately not taken.** `lo_oox_tdf144742_funnel` is in
+  `group2_all.txt`/`group2_withgt.txt`, not group 1: group 2 owns that
+  fixture, its renders live in `png2/`, and no ground truth for it exists
+  in this group's directories at all. Implementing geometry that cannot
+  be pixel-verified here would break the method, so it is flagged for the
+  manager to route rather than done blind. Independent of ownership, that
+  fixture authors the same shape **twice** — once as `prstGeom` and once
+  as a `custGeom` built from `arcTo` segments — so the preset can only
+  ever fix half of it; the other half needs the flagged `custGeom`
+  curved-segment subsystem.
+
+  **Re-ranked** all 95 group-1 fixtures under the corrected
+  `fidelity.py`. The worst are now uniformly `gslides_*`
+  `mixed_alignment`/`text_heavy` decks scoring 13–20 with SSIM ~0.98,
+  meanabs ~1.2 and diff ~1%, but coverage 64–77% and spurious 27–42%.
+  That profile — near-identical pixels, badly non-overlapping ink masks —
+  is a sub-pixel **text** offset, not preset geometry, and belongs to the
+  text/theme siblings. No remaining group-1 preset-geometry target
+  outranks the arc family still open on `lo_sd_tdf114848` slide 6.
+
 - **Hundred-forty-third run** (branch `fleet/group1`): corpus sweep phase
   2, third batch — `noSmoking`, the third winding-hole preset, and the
   one that validated the previous batch's design by **needing no new

@@ -200,6 +200,30 @@ pub fn preset_name_kind(prst: &str, av_lst_text: &str) -> PathKind {
         "noSmoking" => PathKind::NoSmoking {
             adj: extract_adj_guide_value(text).unwrap_or(NO_SMOKING_DEFAULT_ADJ),
         },
+        // Batch 4: five straight-edge presets whose vertices are
+        // `adj`-driven insets from the box edges. Four carry an
+        // `ss = min(w,h)` cross term; see `xenon_raster::scene::PathKind::
+        // inset_polygon_points` for the per-preset derivation.
+        "parallelogram" => PathKind::Parallelogram {
+            adj: extract_adj_guide_value(text).unwrap_or(PARALLELOGRAM_DEFAULT_ADJ),
+        },
+        "corner" => PathKind::Corner {
+            adj1: extract_named_adj_guide_value(text, "adj1").unwrap_or(CORNER_DEFAULT_ADJ),
+            adj2: extract_named_adj_guide_value(text, "adj2").unwrap_or(CORNER_DEFAULT_ADJ),
+        },
+        "diagStripe" => PathKind::DiagStripe {
+            adj: extract_adj_guide_value(text).unwrap_or(DIAG_STRIPE_DEFAULT_ADJ),
+        },
+        "halfFrame" => PathKind::HalfFrame {
+            adj1: extract_named_adj_guide_value(text, "adj1").unwrap_or(HALF_FRAME_DEFAULT_ADJ),
+            adj2: extract_named_adj_guide_value(text, "adj2").unwrap_or(HALF_FRAME_DEFAULT_ADJ),
+        },
+        "notchedRightArrow" => PathKind::NotchedRightArrow {
+            adj1: extract_named_adj_guide_value(text, "adj1")
+                .unwrap_or(NOTCHED_RIGHT_ARROW_DEFAULT_ADJ),
+            adj2: extract_named_adj_guide_value(text, "adj2")
+                .unwrap_or(NOTCHED_RIGHT_ARROW_DEFAULT_ADJ),
+        },
         // Round 9 (second half): `star5`, the last preset anywhere in
         // the `Test_Examples/google_slides` corpus still taking the
         // `_ => PathKind::Rect` fallback -- a five-pointed star painted
@@ -443,6 +467,30 @@ const FRAME_DEFAULT_ADJ: i32 = 12_500;
 /// This one value sets the *bar*'s width too: the preset derives the
 /// bar's angular half-width from the same `dr`.
 const NO_SMOKING_DEFAULT_ADJ: i32 = 18_750;
+
+/// `parallelogram`'s own `adj` default (`val 25000`) — the top edge's
+/// rightward shift as a fraction of `ss`, via `x2 = */ ss a 100000`.
+const PARALLELOGRAM_DEFAULT_ADJ: i32 = 25_000;
+
+/// `corner`'s own `adj1`/`adj2` defaults (`val 50000` each) — the two
+/// arm thicknesses, both fractions of `ss`. The same literal for both,
+/// but they clamp against *different* derived ceilings
+/// (`maxAdj1 = */ 100000 h ss`, `maxAdj2 = */ 100000 w ss`).
+const CORNER_DEFAULT_ADJ: i32 = 50_000;
+
+/// `diagStripe`'s own `adj` default (`val 50000`); `pin 0 adj 100000`.
+/// The one preset in this group with no `ss` term at all.
+const DIAG_STRIPE_DEFAULT_ADJ: i32 = 50_000;
+
+/// `halfFrame`'s own `adj1`/`adj2` defaults (`val 33333` each). Unlike
+/// [`CORNER_DEFAULT_ADJ`] these are genuinely coupled: `adj1`'s ceiling
+/// is derived from `adj2`'s already-clamped value.
+const HALF_FRAME_DEFAULT_ADJ: i32 = 33_333;
+
+/// `notchedRightArrow`'s own `adj1`/`adj2` defaults (`val 50000` each) —
+/// shaft thickness and head length. `adj1` pins against a plain
+/// `100000`, `adj2` against `*/ 100000 w ss`.
+const NOTCHED_RIGHT_ARROW_DEFAULT_ADJ: i32 = 50_000;
 
 /// `bentConnector3`'s own `adj1` and `bentConnector5`'s own `adj1`/`adj2`/
 /// `adj3` guide defaults (`<a:gd name="adj1" fmla="val 50000"/>` and its
