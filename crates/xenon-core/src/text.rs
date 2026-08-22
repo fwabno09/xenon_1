@@ -1440,18 +1440,14 @@ pub fn resolve_slide_paragraph_spacing(tree: &ShapeTree) -> Vec<ResolvedParagrap
 /// [`ResolvedParagraphSpacing`] stay direct-authoring-only, deliberately
 /// and for different reasons:
 ///
-/// * **`a:lnSpc`** carries a real unresolved semantic question. This
-///   engine's own [`spacing_to_emu`] treats an `a:spcPct` as that
-///   fraction of **1.0 em**, while the no-`a:lnSpc` default line pitch is
-///   [`default_line_pitch_emu`]'s measured **1.2 em**. PowerPoint's own
-///   "100%" means *single* spacing -- which is the 1.2em figure, not the
-///   1.0em one -- so wiring the chain would silently re-pitch every deck
-///   whose master authors `<a:lnSpc><a:spcPct val="100000"/>` from 1.2em
-///   to 1.0em, compressing all of its text ~17%. A corpus scan counted
-///   **34** such fixtures in this project's own group-3 slice alone. That
-///   discrepancy is real and predates this tier; it needs its own fixture
-///   and its own iteration, not a blanket switch-on that would change 34
-///   decks at once on an unverified reading.
+/// * **`a:lnSpc`** was blocked on the `a:spcPct` base question, which is
+///   now **settled**: [`spacing_to_emu`]'s own doc comment carries the
+///   two independent pixel measurements showing the base is the 1.2em
+///   line height, and that function was corrected accordingly. Chaining
+///   `a:lnSpc` is therefore no longer unsafe in principle -- but it would
+///   newly apply to the **34** group-3 fixtures whose masters author it,
+///   so it belongs in its own iteration with its own before/after
+///   measurement, not folded in silently here.
 /// * **`a:spcAft`** is simply unevidenced here: the fixture that drove
 ///   this work authors none, only 18 group-3 fixtures author it at master
 ///   level at all, and `spcBef`/`spcAft` **sum** between the same two
@@ -2283,13 +2279,47 @@ fn resolve_shape_paragraph_bullets_with_chain(
 /// (`a:lnSpc`), overriding the unauthored-case default
 /// ([`default_line_pitch_emu`]) outright — this function itself has no
 /// opinion on which; it only ever converts the raw spec to EMU.
+///
+/// **`Pct`'s base is the LINE HEIGHT (1.2em), not the font size (1.0em)
+/// — measured against two real PowerPoint exports, for both callers
+/// independently.** ECMA calls `a:spcPct` a percentage of "the line", and
+/// PowerPoint's own "100%" line spacing is *single* spacing, which is the
+/// same ~1.2em figure [`default_line_pitch_emu`] was separately
+/// calibrated to. Reading it as a percentage of 1.0em made every
+/// percentage-authored spacing ~17% too tight.
+///
+/// **Evidence 1 — `a:lnSpc`** (`Test_Examples/pptx/
+/// poi_LIBRE_OFFICE-100610-0.pptx` slide1, "CustomShape 2"): four
+/// consecutive `sz="2400"` paragraphs, each authoring `<a:lnSpc><a:spcPct
+/// val="100000"/></a:lnSpc>`, with **no** `a:spcBef`/`a:spcAft` anywhere
+/// and **no** `p:txStyles` in either of that deck's masters — so the
+/// paragraph-to-paragraph advance is purely `a:lnSpc`. At 1280x720
+/// (9525 EMU/px) the two readings predict 32.00px (1.0em) and 38.40px
+/// (1.2em). The real export measures **38 and 39px**; this engine
+/// measured **32 and 32px** before this change.
+///
+/// **Evidence 2 — `a:spcBef`**, checked separately rather than assumed to
+/// share a base (`Test_Examples/pptx/
+/// poi_at.ecodesign.www_downloads_Vertiefungsvortrag_elektronik.pptx`
+/// slide1): two consecutive `sz="2400"` paragraphs each authoring
+/// `<a:spcBef><a:spcPct val="50000"/></a:spcBef>`, no `a:lnSpc`. Advance
+/// = default pitch + gap, predicting 54.4px (1.0em gap) or 57.6px (1.2em
+/// gap). The real export measures **58px**; this engine measured 55px.
+/// That deck's own unspaced 14pt lines measure 22-23px against
+/// `default_line_pitch_emu`'s 22.4px prediction, independently confirming
+/// the 1.2em pitch model the gap arithmetic rests on.
+///
+/// Computed as one unreduced fraction (`sz * 127 * 6 * pct / (5 *
+/// 100000)`) rather than by calling [`default_line_pitch_emu`] and
+/// scaling its result, so there is exactly **one** [`round_emu`] site and
+/// no intermediate rounding — App K B.46's own discipline.
 #[must_use]
 pub fn spacing_to_emu(spec: PctOrPts, reference_sz_centipt: i32) -> i64 {
     let emu = match spec {
         PctOrPts::Pts(centipt) => i64::from(centipt) * 127,
         PctOrPts::Pct(pct1000) => {
             let sz_emu = i64::from(reference_sz_centipt) * 127;
-            round_emu(i128::from(sz_emu) * i128::from(pct1000), 100_000)
+            round_emu(i128::from(sz_emu) * 6 * i128::from(pct1000), 5 * 100_000)
         }
     };
     emu.max(0)
@@ -6392,6 +6422,49 @@ mod tests {
             chained[0].space_after, None,
             "spcAft must stay direct-only until a fixture evidences it"
         );
+    }
+
+    /// The `a:spcPct` base question, settled by measurement (see
+    /// [`spacing_to_emu`]'s own doc comment for both fixtures and their
+    /// numbers): a percentage is of the **1.2em line height**, not the
+    /// 1.0em font size. Reading it as 1.0em made every percentage-authored
+    /// spacing ~17% too tight.
+    #[test]
+    fn spacing_to_emu_pct_is_a_fraction_of_the_line_height_not_the_font_size() {
+        // poi_LIBRE_OFFICE-100610-0's own 24pt lnSpc spcPct=100000.
+        let sz = 2400;
+        assert_eq!(
+            spacing_to_emu(PctOrPts::Pct(100_000), sz),
+            365_760,
+            "100% of 24pt must be the 1.2em line height (28.8pt), not 24pt"
+        );
+        assert_ne!(
+            spacing_to_emu(PctOrPts::Pct(100_000), sz),
+            304_800,
+            "304800 EMU (= 1.0em) is the exact pre-fix wrong answer"
+        );
+        // poi_at.ecodesign...elektronik's own 24pt spcBef spcPct=50000.
+        assert_eq!(spacing_to_emu(PctOrPts::Pct(50_000), sz), 182_880);
+        // `Pts` is absolute and must be completely unaffected.
+        assert_eq!(spacing_to_emu(PctOrPts::Pts(600), sz), 76_200);
+        // Negative/zero clamp behaviour unchanged.
+        assert_eq!(spacing_to_emu(PctOrPts::Pts(-500), sz), 0);
+        assert_eq!(spacing_to_emu(PctOrPts::Pct(0), sz), 0);
+    }
+
+    /// The invariant that makes the whole model coherent: "100% line
+    /// spacing" must mean exactly the same advance as authoring no
+    /// `a:lnSpc` at all, since PowerPoint's 100% *is* single spacing.
+    /// Pins the two functions together so neither can drift alone.
+    #[test]
+    fn spacing_to_emu_at_100_pct_equals_the_unauthored_default_line_pitch() {
+        for sz in [800, 1200, 1400, 1600, 1800, 2400, 3200, 4400, 6000] {
+            assert_eq!(
+                spacing_to_emu(PctOrPts::Pct(100_000), sz),
+                default_line_pitch_emu(sz),
+                "100% lnSpc must equal the unauthored default pitch at sz={sz}"
+            );
+        }
     }
 
     fn presentation_tree_with_default_text_style(default_text_style_xml: &str) -> RawTree {

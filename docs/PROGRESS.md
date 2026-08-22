@@ -4,6 +4,120 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-forty-seventh run** (branch `fleet/group3`, fidelity-fleet
+  worktree off `57a6fb3`): **`a:spcPct`'s base is the 1.2em line height,
+  not the 1.0em font size** -- settled by direct pixel measurement
+  against two independent real PowerPoint exports, then fixed. Reading it
+  as a fraction of the font size made *every* percentage-authored spacing
+  in the engine ~17% too tight.
+
+  The Hundred-forty-sixth run recorded this as the open question blocking
+  `a:lnSpc` from joining the inheritance chain. It is now answered.
+
+  **Evidence 1 -- `a:lnSpc`** (`Test_Examples/pptx/
+  poi_LIBRE_OFFICE-100610-0.pptx` slide1, "CustomShape 2"): four
+  consecutive `sz="2400"` paragraphs, each authoring `<a:lnSpc><a:spcPct
+  val="100000"/></a:lnSpc>`, with **no** `a:spcBef`/`a:spcAft` anywhere
+  and **no** `p:txStyles` in either of that deck's two masters -- so the
+  paragraph-to-paragraph advance is purely `a:lnSpc`, with nothing else
+  mixed in. At 1280x720 (9525 EMU/px) the two candidate readings predict
+  **32.00px** (1.0em) and **38.40px** (1.2em). Measured: the real export
+  gives **38, 39**; this engine gave **32, 32**. Post-fix this engine
+  gives **38, 38**, with line tops matching PowerPoint's within 1px
+  (400/430/468/506 vs 400/430/468/507).
+
+  **Evidence 2 -- `a:spcBef`, checked separately rather than assumed to
+  share a base** (`Test_Examples/pptx/
+  poi_at.ecodesign.www_downloads_Vertiefungsvortrag_elektronik.pptx`
+  slide1): two consecutive `sz="2400"` paragraphs each authoring
+  `<a:spcBef><a:spcPct val="50000"/></a:spcBef>` and no `a:lnSpc`. The
+  advance is default pitch + gap, predicting **54.4px** (1.0em gap) or
+  **57.6px** (1.2em gap). Measured: real export **58px**, this engine
+  55px. That same deck's own unspaced 14pt lines measure **22-23px**
+  against `default_line_pitch_emu`'s 22.4px prediction, independently
+  confirming the 1.2em pitch model the gap arithmetic rests on. Both
+  properties agree on the same base.
+
+  **Fix** (`crates/xenon-core/src/text.rs`, `spacing_to_emu`): the `Pct`
+  branch now scales the 1.2em line height rather than the raw font size,
+  computed as one unreduced fraction (`sz * 127 * 6 * pct / (5 * 100000)`)
+  rather than by calling `default_line_pitch_emu` and scaling its result
+  -- exactly **one** `round_emu` site, no intermediate rounding (App K
+  B.46). `Pts` is untouched.
+
+  **Result -- six fixtures improved, one small regression**:
+  `poi_60810` 41.64 -> **34.52** (SSIM 0.8609 -> 0.8815, coverage 29.21%
+  -> **40.84%**, mean abs 9.182 -> 8.066); `poi_at.ecodesign...elektronik`
+  22.99 -> **14.20** (SSIM 0.8732 -> 0.9205, coverage 66.89% -> 79.77%);
+  `poi_aascu.org_hbcu...` 7.29 -> 5.90; `poi_LIBRE_OFFICE-100610-0` 7.21
+  -> 5.95; `poi_SampleShow` 21.65 -> 21.35; `poi_alterman_security` 17.68
+  -> 17.61. Group mean over all 74: SSIM 0.9178 -> 0.9190, coverage
+  75.07% -> 75.44%, mean abs 6.548 -> 6.464.
+
+  `poi_60810`'s vertical drift across its ten lines is now **max |dy| =
+  3px**, having been 52px two runs ago and 11px one run ago.
+
+  **The one regression, disclosed not smoothed**: `poi_backgrounds` 7.73
+  -> 8.30 (SSIM 0.9579 -> 0.9557, mean abs 3.300 -> 3.351). Its slide1
+  authors no spacing of its own and inherits `spcBef` 20% from its
+  master, so its paragraph gaps grew 20%. Its dominant residual is a 25px
+  offset on its first dark-text line, which is anchor-shaped rather than
+  gap-shaped, so the movement could not be cleanly attributed to this
+  change. Kept, because the change is backed by direct pixel measurement
+  on two other decks -- tuning a spec-derived constant to one unattributed
+  outlier would be the wrong trade.
+
+  **Two existing tests changed expected values -- intent preserved, and
+  why recorded in the test itself.** Both encoded the old 1.0em base:
+  `build_glyph_runs_widens_the_gap_between_a_paragraphs_own_wrapped_lines_
+  by_an_authored_a_ln_spc_pct` asserted `sz_emu / 2`, and
+  `build_glyph_runs_reduces_an_explicit_a_ln_spc_by_an_authored_
+  normautofit_ln_spc_reduction` asserted `35%`. Since the raster stacks
+  lines at a flat 1.0em, a 150% `a:lnSpc` now carries `1.5 x 1.2 - 1.0 =
+  0.8em` (and, with a 10% `lnSpcReduction`, `1.5 x 1.2 x 0.9 - 1.0 =
+  0.62em`) -- both exact integers, no rounding slack. Each test now
+  carries a comment naming the old constant, the measurement that
+  replaced it, and the fact that its own assertion *intent* (150% widens
+  the gap; `lnSpcReduction` combines multiplicatively) is unchanged --
+  so this reads as a corrected base, not a bound retuned until green.
+
+  **`a:lnSpc` chaining is now unblocked** and is the obvious next
+  iteration: 34 group-3 fixtures author it at master level and cannot
+  currently see it. `resolve_slide_paragraph_spacing_with_chain`'s own
+  doc comment has been updated to say the base question is settled and
+  that the remaining reason to keep `lnSpc` out is scope (its own
+  before/after measurement), not safety. `a:spcAft` stays out for its
+  original, separate reason (it sums with `spcBef`, so enabling both at
+  once makes movement unattributable).
+
+  **Measurement-tooling note, not a rendering change**: the fleet's shared
+  `fidelity.py` was fixed this round (by the coordinator, after a sibling
+  found it) -- its background detector now quantises into buckets before
+  the argmax instead of taking the most common exact RGB triple, and the
+  composite now uses ground-truth-referenced `cov_gt`/`spur_gt`. On
+  *identical* pixels this re-scored four group-3 fixtures:
+  `poi_chart-slide-bg` 73.13 -> 57.51 (a false background MISMATCH and
+  its flat +25 penalty removed -- that fixture's background was correct
+  all along), `poi_pptx2svg` 30.00 -> 59.44 and
+  `poi_ae.ac.uaeu...GeomLec1` 29.11 -> 38.17 (both had inflated coverage
+  under the old self-referenced mask), `poi_KEY02` 6.05 -> 5.88. All
+  before/after numbers in this entry are measured with the fixed tool on
+  both sides. The recurring +0.03 `GeomLec1` movement noted in the three
+  preceding entries is moot under the new metric.
+
+  **Tests**: 2 new unit tests in `crates/xenon-core/src/text.rs` --
+  `spacing_to_emu_pct_is_a_fraction_of_the_line_height_not_the_font_size`
+  (carrying both fixtures' own numbers, with an `assert_ne!` against
+  304800 EMU, the exact pre-fix wrong answer) and
+  `spacing_to_emu_at_100_pct_equals_the_unauthored_default_line_pitch`
+  (an invariant across nine sizes: "100% line spacing" must equal
+  authoring no `a:lnSpc` at all, since PowerPoint's 100% *is* single
+  spacing -- pinning `spacing_to_emu` and `default_line_pitch_emu`
+  together so neither can drift alone). `cargo test -p xenon-core --lib`:
+  **809 passed, 0 failed**. `render_e2e`: 88 passed, 4 failed -- the same
+  four this branch already proved pre-existing by re-running at a
+  pristine `57a6fb3` checkout. `cargo build --workspace` green.
+
 - **Hundred-forty-sixth run** (branch `fleet/group3`, fidelity-fleet
   worktree off `57a6fb3`): paragraph **`a:spcBef`** now walks the
   placeholder/master inheritance chain. `resolve_slide_paragraph_spacing`

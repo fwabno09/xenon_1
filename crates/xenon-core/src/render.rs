@@ -6764,12 +6764,22 @@ mod build_glyph_runs_wrapping_tests {
 
         assert_eq!(glyph_runs.len(), 2, "must wrap into exactly two lines: {glyph_runs:?}");
         let sz_emu = i64::from(sz_centipt) * 127;
-        let expected_extra_per_line_emu = sz_emu / 2; // 150% - 100% = +50% of one line
+        // `a:spcPct`'s base is the 1.2em LINE HEIGHT, not the 1.0em font
+        // size -- settled by measurement against two real PowerPoint
+        // exports (`crate::text::spacing_to_emu`'s own doc comment carries
+        // both fixtures and their pixel numbers). So 150% is 1.5 x 1.2em =
+        // 1.8em; the raster stacks lines at a flat 1.0em, so the carried
+        // delta is 1.8 - 1.0 = 0.8em. The pre-fix expectation was
+        // `sz_emu / 2` (0.5em), which encoded the old 1.0em base -- this
+        // assertion's INTENT (an authored 150% widens the gap beyond the
+        // default) is unchanged; only the base it measures against was.
+        let expected_extra_per_line_emu = (sz_emu * 4) / 5;
         let delta = glyph_runs[1].1.line_top_offset_emu - glyph_runs[0].1.line_top_offset_emu;
         assert_eq!(
             delta, expected_extra_per_line_emu,
-            "150% line spacing must add exactly half of one flat line's own \
-             height between the two wrapped lines: {glyph_runs:?}"
+            "150% line spacing = 1.5 x the 1.2em line height = 1.8em, so the \
+             two wrapped lines must sit 0.8em apart beyond the raster's own \
+             flat 1.0em stacking: {glyph_runs:?}"
         );
     }
 
@@ -6997,11 +7007,14 @@ mod build_glyph_runs_wrapping_tests {
 
         assert_eq!(glyph_runs.len(), 2, "must wrap into exactly two lines: {glyph_runs:?}");
         let sz_emu = i64::from(sz_centipt) * 127;
-        // base_line_height = 150% of one flat line; lnSpcReduction=10%
-        // knocks that down to 90% of the 150% base -- i.e. 135% of one
-        // flat line overall -- so the per-line delta beyond the flat
-        // default is 35%, not the un-reduced 50%.
-        let expected_extra_per_line_emu = (sz_emu * 35) / 100;
+        // base_line_height = 150% of the 1.2em LINE HEIGHT = 1.8em (see
+        // `crate::text::spacing_to_emu` for the two pixel measurements
+        // that settled that base); lnSpcReduction=10% knocks it to 90%
+        // of that = 1.62em -- so the per-line delta beyond the raster's
+        // flat 1.0em stacking is 0.62em. The pre-fix expectation was 35%
+        // (from a 1.5em base); this test's multiplicative-combination
+        // INTENT is unchanged.
+        let expected_extra_per_line_emu = (sz_emu * 62) / 100;
         let delta = glyph_runs[1].1.line_top_offset_emu - glyph_runs[0].1.line_top_offset_emu;
         assert_eq!(
             delta, expected_extra_per_line_emu,
