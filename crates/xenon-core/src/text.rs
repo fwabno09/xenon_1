@@ -3819,6 +3819,45 @@ fn default_text_style_attr_emu(
 /// same "keep size and color on the identical tier chain" consistency
 /// [`resolve_shape_text_runs`]'s own `placeholder_sz_centipt`/
 /// `placeholder_color` pair already maintains for every earlier tier.
+/// **Why this tier is NOT gated to non-placeholder shapes, unlike its
+/// `@b`/`@i` siblings** ([`placeholder_chain_bool`], whose gate
+/// `poi_alterman_security.pptx` proved necessary in pixels).
+///
+/// The question was put to the corpus rather than argued. Gating this
+/// tier could only change a render where, on one placeholder run, ALL of
+/// these hold: no `a:rPr@sz`; no `a:pPr/a:defRPr@sz`; no `@sz` from the
+/// layout's or master's matching placeholder `a:lstStyle` at that level;
+/// **no `@sz` from the master `p:txStyles` entry either**; a
+/// `p:defaultTextStyle@sz` that does exist; and a value differing from
+/// the terminal engine default, so the two rules are distinguishable at
+/// all. Counting placeholder runs surviving each condition across all
+/// 285 `Test_Examples` decks:
+///
+/// | condition | runs surviving |
+/// |---|---|
+/// | placeholder runs | 2012 |
+/// | no `a:rPr@sz` | 1282 |
+/// | no `a:pPr/a:defRPr@sz` | 1282 |
+/// | no placeholder `a:lstStyle@sz` | 1074 |
+/// | **no master `p:txStyles@sz`** | **0** |
+///
+/// Every one of the 1074 runs that gets that far is answered by the
+/// master `p:txStyles` tier, so this tier is **unreachable for a
+/// placeholder shape anywhere in the corpus** — real masters always
+/// write a full `p:txStyles` with sizes at every level. Gating it would
+/// therefore be a provable no-op on all 285 decks: no fixture can
+/// distinguish the two rules, no test could fail for the right reason,
+/// and the repo's red-then-green rule says do not change behaviour on a
+/// path no evidence reaches. The healthy funnel (2012 → 1282 → 1074)
+/// is what makes that zero a fact rather than an under-matching bug —
+/// the population is large right up to the single filter that always
+/// fires.
+///
+/// If a future deck ever does reach here on a placeholder,
+/// [`placeholder_chain_bool`]'s gate is the established precedent and
+/// master's own `b7a5b93` ("resolve NON-placeholder shape text
+/// color/size via presentation `defaultTextStyle`") is the matching
+/// colour/size semantics.
 fn default_text_style_sz_centipt(presentation_tree: &RawTree, level: u8) -> Option<i32> {
     let root = presentation_tree.root_index();
     let default_text_style =

@@ -4,6 +4,54 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-fifty-fifth run** (branch `fleet/group3`): the
+  `default_text_style_sz_centipt` gate question is **answered NO, with
+  evidence, and no code changed** -- that tier is unreachable for a
+  placeholder shape anywhere in the corpus.
+
+  The `@b`/`@i` chains gate `p:defaultTextStyle` off placeholder shapes
+  (`poi_alterman_security` proved it in pixels last run), which raised
+  the obvious question of whether the `@sz` tier needs the same gate.
+  Rather than argue from symmetry, the question was put to the corpus:
+  gating could only change a render where, on ONE placeholder run, all
+  of these hold -- no `a:rPr@sz`, no `a:pPr/a:defRPr@sz`, no `@sz` from
+  the layout's or master's matching placeholder `a:lstStyle`, no `@sz`
+  from the master `p:txStyles`, a `p:defaultTextStyle@sz` that does
+  exist, and a value differing from the terminal default so the two
+  rules are distinguishable at all.
+
+  | condition | placeholder runs surviving |
+  |---|---|
+  | placeholder runs, all 285 decks | 2012 |
+  | no `a:rPr@sz` | 1282 |
+  | no `a:pPr/a:defRPr@sz` | 1282 |
+  | no placeholder `a:lstStyle@sz` | 1074 |
+  | **no master `p:txStyles@sz`** | **0** |
+
+  **Zero discriminating fixtures.** Every one of the 1074 runs reaching
+  that point is answered by the master `p:txStyles` tier -- real masters
+  always write a full `p:txStyles` with sizes at every level -- so
+  `p:defaultTextStyle` is never consulted for a placeholder's size in
+  any of the 285 decks. Gating it would be a provable no-op: no fixture
+  could distinguish the rules and no test could fail for the right
+  reason, so red-then-green says leave it alone.
+
+  **The funnel is what makes the zero a fact rather than a bug.** A bare
+  "0 matches" is exactly the shape of an under-matching regex, so the
+  population was counted at every stage: it stays large (2012 -> 1282 ->
+  1074) right up to the single filter that always fires. The drop has
+  one identified cause, not an unexplained vanishing.
+
+  Recorded as a doc comment on `default_text_style_sz_centipt` itself,
+  with the funnel table, so the next reader does not re-derive it -- and
+  noting that if a deck ever does reach there, `placeholder_chain_bool`'s
+  gate and master's `b7a5b93` are the precedent.
+
+  No behaviour change. `cargo test -p xenon-core --lib`: **821 passed,
+  0 failed**.
+
+  **Next**: the `poi_pptx2svg` ~2% cumulative-advance residual.
+
 - **Hundred-fifty-fourth run** (branch `fleet/group3`): **`a:rPr@i`
   resolves through the placeholder chain**, on the same ladder as `@b`
   — and, more importantly, **`p:defaultTextStyle` is now gated OFF for
