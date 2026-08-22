@@ -302,6 +302,48 @@ use xenon_layout::scene::{ObjectId, ResolvedScene};
 /// *also* exact for the reason its own module documents). See
 /// [`Self::polygon_points`] for the actual per-kind vertex lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// # Two standing rules for adding a preset
+///
+/// Both were learned the expensive way during the phase-2 sweep, by two
+/// agents independently, and neither is guessable from a rendered shape.
+///
+/// ## 1. Path *structure* decides routing. Appearance never does.
+///
+/// - Several `moveTo` inside **one** `<a:path>` = several contours of
+///   **one filled path**, so a reversed inner contour punches a hole
+///   under the nonzero rule. Route through
+///   [`crate::backend::RasterBackend::fill_quad_polygon_multi`].
+///   ([`PathKind::Donut`], [`PathKind::Frame`], [`PathKind::NoSmoking`],
+///   [`PathKind::Funnel`] — 1 path, 2–3 `moveTo` each.)
+/// - Several `<a:path>` **elements** = **independent overlays**, each
+///   with its own fill mode. Paint them as separate backend calls.
+///   ([`PathKind::Bevel`] 6 elements, [`PathKind::Can`] 3.) Sent through
+///   a shared winding rule instead, `can`'s lid would *subtract* from its
+///   body rather than cover it.
+///
+/// The trap is that appearance actively misleads. [`PathKind::BlockArc`]
+/// and [`PathKind::Plaque`] look like holed shapes and are single
+/// contours. [`PathKind::MathNotEqual`] looks like three overlapping
+/// pieces and is one contour of 19 `lnTo` weaving through all of them.
+/// Read the `<a:pathLst>`; a signed-area assertion is the check that
+/// catches getting it backwards.
+///
+/// ## 2. Three distinct ways a guide couples to aspect ratio
+///
+/// Check for **all three** before deciding a fixed vertex list is safe —
+/// each is invisible on a square fixture:
+///
+/// 1. **`ss = min(w, h)` fractions.** The commonest. A border or inset
+///    uniform in EMU is a *different* fraction of `w` than of `h`
+///    ([`PathKind::Frame`], [`PathKind::Donut`], [`PathKind::Bevel`]).
+/// 2. **True-angle → parametric-angle conversion.** ECMA's `stAng`/
+///    `swAng` are true geometric directions; on an ellipse the parameter
+///    that reaches them depends on `w/h` ([`PathKind::Pie`], and see
+///    [`ellipse_arc_point`]).
+/// 3. **`h`-in-`x` (or `w`-in-`y`) coupling, with no `ss` anywhere.**
+///    [`PathKind::MathNotEqual`]'s `xadj2 = tan hd2 cadj2` derives a
+///    *horizontal* offset from the box's *height* and feeds every `x`
+///    guide. A preset can be aspect-dependent without any `ss` term.
 pub enum PathKind {
     /// The shape's true (possibly rotated/flipped) quadrilateral itself
     /// (also every unrecognized/unimplemented preset's fallback,
@@ -333,12 +375,36 @@ pub enum PathKind {
     /// centered — appearance; PowerPoint's own default "Triangle"
     /// AutoShape). This preset *does* carry an adjustable guide (the
     /// apex's horizontal position), unlike [`Self::Diamond`]/[`Self::
-    /// RightTriangle`], but the default is unambiguous and universally
-    /// recognized, so this slice paints exactly that default rather than
-    /// leaving `triangle` unrecognized — a non-default `adj` (not
-    /// resolved anywhere in this engine yet) still renders as this
-    /// default apex position, not a fabricated non-default one.
-    Triangle,
+    /// RightTriangle`], and it is now **resolved** rather than pinned to
+    /// the default.
+    ///
+    /// This variant used to be a unit one, and that is a failure mode
+    /// worth naming: the preset was mapped, so a gap survey that
+    /// classifies by preset *name* counted it as done, while every
+    /// authored `adj` was silently discarded. Group 2's evidence on
+    /// `lo_sd_ooxtheme` is what surfaced it — the taper widths matched
+    /// PowerPoint exactly at every row (70px, 44px, 8px) while the apex
+    /// sat in the wrong column, which is precisely the signature of
+    /// correct geometry driven by a missing parameter.
+    ///
+    /// Source: `a = pin 0 adj 100000`, `x2 = */ w a 100000`, path
+    /// `(l,b) -> (x2,t) -> (r,b)`. So the apex slides along the whole top
+    /// edge: `adj=0` is a right triangle with the apex top-left,
+    /// `50000` the familiar centred isoceles, `100000` apex top-right.
+    /// A plain `w` fraction with no `ss` term, so it is aspect-ratio
+    /// independent — but it is `adj`-dependent, which is why it can no
+    /// longer live in [`Self::polygon_points`]' `'static` table and
+    /// moves to [`Self::inset_polygon_points`].
+    ///
+    /// `flowChartExtract` shares this variant and has **no `avLst` at
+    /// all**; its own path is `(l,b) (hc,t) (r,b)`, i.e. exactly this
+    /// preset at `adj = 50000`, so the mapping pins it to that default.
+    Triangle {
+        /// ECMA's own `adj` in raw Pct1000 units (default `50000`), the
+        /// apex's horizontal position as a fraction of `w`; clamped
+        /// `pin 0 adj 100000` at evaluation time.
+        adj: i32,
+    },
     /// `prstGeom prst="flowChartInputOutput"` (the "Input/Output"
     /// flowchart parallelogram) — no `avLst`; verified vertices (`<a:path
     /// w="5" h="5">`, this module's own doc comment): `(0,5)`→bottom-left,
@@ -683,6 +749,48 @@ pub enum PathKind {
         /// evaluation time.
         adj: i32,
     },
+    /// `prstGeom prst="mathNotEqual"` — the `≠` glyph as a shape: two
+    /// horizontal bars with a slanted bar struck through them.
+    ///
+    /// **One `<a:path>`, one `moveTo`, 19 `lnTo`** — a single
+    /// straight-edge contour, despite looking like three overlapping
+    /// pieces. The outline weaves: along the top bar, out to the slash's
+    /// top end and back, on across the top bar, down the right side
+    /// through both bars, around the slash's bottom end, and back along
+    /// the left. Getting that traversal right is the whole shape; a
+    /// three-rectangle reading would need three contours and would not
+    /// match, because the bars and the slash share boundary.
+    ///
+    /// The slash's angle is `crAng = pin 4200000 adj2 6600000` measured
+    /// from 3 o'clock, so `cadj2 = crAng - cd4` is its lean **from
+    /// vertical** — `±20°` at the extremes, `+20°` by default. Its
+    /// half-width follows from `xadj2 = tan hd2 cadj2` and
+    /// `len = mod xadj2 hd2 0`, the hypotenuse of the slash's own run and
+    /// rise, so the struck bar keeps a constant perpendicular thickness
+    /// rather than a constant horizontal one.
+    ///
+    /// **Aspect-ratio dependent**, and unusually so: `xadj2` is derived
+    /// from `hd2` but is added to *x* coordinates, so height leaks into
+    /// the horizontal geometry. Not an `ss = min(w,h)` term — a genuine
+    /// `h`-in-`x` cross term, which no other preset in this sweep has.
+    ///
+    /// Three `?:` guides switch on the sign of `cadj2`, i.e. on which way
+    /// the slash leans, swapping which end of its top edge is the
+    /// "leading" corner. At the default lean they select
+    /// `rx = x7 + dx7`, `lx = x7`, `ry = dy3`, `ly = t`.
+    MathNotEqual {
+        /// `adj1` (default `23520`), each bar's thickness as a fraction
+        /// of `h`; `pin 0 adj1 50000`.
+        adj1: i32,
+        /// `adj2` (default `6600000`), the slash's angle in 60000ths of a
+        /// degree from 3 o'clock; `pin 4200000 adj2 6600000`, i.e. within
+        /// `±20°` of vertical.
+        adj2: i32,
+        /// `adj3` (default `11760`), the gap between the bars as a
+        /// fraction of `h`; pinned against the derived
+        /// `maxAdj3 = 100000 - 2·adj1`.
+        adj3: i32,
+    },
     /// `prstGeom prst="parallelogram"` — a rhomboid, its top edge shifted
     /// right of its bottom edge by `x2 = */ ss a 100000`.
     ///
@@ -763,6 +871,82 @@ pub enum PathKind {
         /// `pin 0 adj2 maxAdj2`, `maxAdj2 = */ 100000 w ss`.
         adj2: i32,
     },
+    /// `prstGeom prst="can"` — an upright cylinder: a body whose top and
+    /// bottom are elliptical, plus a `fill="lighten"` lid.
+    ///
+    /// **Three separate `<a:path>` elements**, so — unlike
+    /// [`Self::Donut`] and friends, whose holes are several `moveTo`
+    /// inside *one* path — these are independent overlays and must be
+    /// painted as separate backend calls, not one winding path. The
+    /// distinction matters: routed through a shared nonzero fill, the lid
+    /// would subtract from the body instead of covering it.
+    ///
+    /// `y1 = */ ss a 200000` (default `adj` `25000`, `pin 0 adj maxAdj`
+    /// with `maxAdj = */ 50000 h ss`) is the rim ellipse's vertical
+    /// semi-axis and carries an `ss = min(w,h)` cross term. Both rim
+    /// ellipses share radii `(wd2, y1)`; the top is centred `y1` below
+    /// the top edge and the bottom `y1` above the bottom edge.
+    ///
+    /// Body: the top rim's **lower** arc, down the right side, the bottom
+    /// rim's **lower** arc, and close. Lid: the top rim as a full
+    /// ellipse, painted over the body in the lightened fill — which is
+    /// why the body's own top boundary is the lower arc rather than the
+    /// upper one.
+    Can {
+        /// ECMA's `adj`, raw Pct1000 (default `25000`), the rim ellipse's
+        /// depth as a fraction of `ss`.
+        adj: i32,
+    },
+    /// `prstGeom prst="teardrop"` — a circle with one quadrant drawn out
+    /// into a point, like a map pin rotated 45°.
+    ///
+    /// One `<a:path>`, one `moveTo`: a single contour of three quarter
+    /// arcs plus **two `quadBezTo` segments** that form the point. Those
+    /// quadratics are flattened into chords by the same de Casteljau
+    /// sampling the arcs already use, so this needs no curve primitive —
+    /// `crate::backend`'s path builders take vertex lists and the whole
+    /// outline stays one polyline.
+    ///
+    /// `a = pin 0 adj 200000` (default `100000`), then
+    /// `tw = wd2·√2`, `sw = */ tw a 100000`, and
+    /// `dx1 = cos sw 2700000` = `sw·cos45°`. At the default `a`, those
+    /// collapse exactly: `dx1 = wd2·√2·cos45° = wd2`, so the point lands
+    /// on `(r, t)` — the box's own top-right corner — and both
+    /// quadratics degenerate to straight lines (their control points
+    /// become collinear with their endpoints). A larger `adj` pushes the
+    /// point outside the box and the curves become genuinely curved,
+    /// which is why they are flattened properly rather than emitted as
+    /// the two line segments the default alone would justify.
+    Teardrop {
+        /// ECMA's `adj`, raw Pct1000 (default `100000`), how far the
+        /// point is drawn out; `pin 0 adj 200000`.
+        adj: i32,
+    },
+    /// `prstGeom prst="bevel"` — a rectangle with a raised 3-D bevelled
+    /// rim: a flat centre face plus four mitred trapezoids, each shaded a
+    /// different amount to fake directional lighting.
+    ///
+    /// The first preset here whose sub-paths differ by **shading** rather
+    /// than by geometry. Its `<a:pathLst>` is six sub-paths: the centre
+    /// face at the shape's own fill, then top `fill="lightenLess"`,
+    /// bottom `fill="darkenLess"`, left `fill="lighten"`, right
+    /// `fill="darken"`, then a stroke-only outline. See
+    /// `crate::render::PathShadeTier` for those tiers' measured factors.
+    ///
+    /// `x1 = */ ss a 100000` (default `adj` `12500`, `pin 0 adj 50000`)
+    /// is an `ss = min(w,h)` cross term, so the rim is uniform in EMU and
+    /// therefore a different fraction of `w` than of `h` — the same
+    /// property [`Self::Frame`] has, and visible on the driving fixture's
+    /// 1.5-aspect box.
+    ///
+    /// The four trapezoids tile the rim exactly, with no overlap: each is
+    /// mitred at both ends (e.g. top is `(l,t) (r,t) (x2,x1) (x1,x1)`),
+    /// so paint order does not matter and no corner is painted twice.
+    Bevel {
+        /// ECMA's `adj`, raw Pct1000 (default `12500`), the rim's width
+        /// as a fraction of `ss`; `pin 0 adj 50000`.
+        adj: i32,
+    },
     /// `prstGeom prst="funnel"` — a funnel seen in three-quarter view:
     /// a wide elliptical mouth tapering to a small spout, with the
     /// mouth's opening punched through.
@@ -802,6 +986,211 @@ pub enum PathKind {
     /// the preset; the `custGeom` twin needs the guide-formula evaluator
     /// and `custGeom` curve support, which are separate tickets.
     Funnel,
+    /// `prstGeom prst="wedgeRoundRectCallout"` — a rounded speech bubble
+    /// with a triangular tail pointing at some anchor.
+    ///
+    /// One `<a:path>`, one `moveTo`, four `arcTo` corners and 15 `lnTo`:
+    /// a single contour, and the **first preset here whose outline
+    /// legitimately leaves its own box** — the tail's tip is placed at
+    /// `(xPos, yPos) = (hc + w·adj1/100000, vc + h·adj2/100000)` with
+    /// `adj1`/`adj2` unpinned, so at the defaults it sits below-left of
+    /// the box entirely. Local-frame vertices outside `[-1,1]` are
+    /// correct here, not a bug.
+    ///
+    /// **The tail-selection trick is the whole shape.** The path emits
+    /// *four* candidate tail vertices, one per edge — `(xt,yt)`,
+    /// `(xr,yr)`, `(xb,yb)`, `(xl,yl)` — and eight `?:` guides collapse
+    /// three of them onto the vertices either side of them, leaving
+    /// zero-length segments, so only one edge actually grows a tail. The
+    /// selection turns on the signs of `dxPos`/`dyPos` (which quadrant
+    /// the anchor is in) and on
+    /// `dz = |dyPos| - |dxPos·h/w|` — whether the anchor is beyond the
+    /// box's own diagonal, i.e. whether it is more to the side or more
+    /// above/below. Reproducing that faithfully is why this variant
+    /// evaluates all four rather than picking an edge directly.
+    ///
+    /// `u1 = */ ss adj3 100000` is the corner radius and the only
+    /// `ss = min(w,h)` term; the four corners are circular in EMU and so
+    /// elliptical in the local frame, exactly as [`Self::Plaque`]'s are —
+    /// but convex, since each arc is centred *inside* the box rather than
+    /// on its corner.
+    WedgeRoundRectCallout {
+        /// `adj1` (default `-20833`), the tail anchor's x offset from
+        /// centre as a fraction of `w`. Unpinned: the anchor may be
+        /// outside the shape, which is the normal case.
+        adj1: i32,
+        /// `adj2` (default `62500`), the anchor's y offset as a fraction
+        /// of `h`. Likewise unpinned.
+        adj2: i32,
+        /// `adj3` (default `16667`), the corner radius as a fraction of
+        /// `ss` — the same `~1/6` literal `roundRect` uses.
+        adj3: i32,
+    },
+    /// `prstGeom prst="star8"` — the eight-pointed star, and the third
+    /// member of the [`Self::star_points`] family after [`Self::Star5`]
+    /// and [`Self::Star4`].
+    ///
+    /// Like [`Self::Star4`] and unlike [`Self::Star5`] it carries no
+    /// `hf`/`vf` stretch, and like both of them it is **fully separable**
+    /// — every `x` guide derives from `w` alone and every `y` guide from
+    /// `h` alone, with no `ss = min(w,h)` cross term anywhere — so a
+    /// fixed local-frame vertex list parameterised only by `adj` is exact
+    /// at every aspect ratio. Checked explicitly, because this preset's
+    /// `dx1 = cos wd2 2700000` / `dy1 = sin hd2 2700000` pair *looks*
+    /// like a shared 45° radius and is in fact two independent per-axis
+    /// half-extents.
+    ///
+    /// Reduces to the textbook star: sixteen vertices alternating between
+    /// the unit local-frame circle at `k·45°` and radius `a/50000` at
+    /// `22.5° + k·45°`. The source's `92388`/`38268` constants are
+    /// exactly `cos 22.5°`/`sin 22.5°` ×100000, and its `sdx1 = iwd2 ×
+    /// 92388/100000` with `iwd2 = wd2 × a/50000` collapses in the
+    /// centered frame to `0.92388 × a/50000` — the per-axis halving and
+    /// the local-frame doubling cancel, the same cancellation
+    /// [`Self::Star4`]'s own arm documents.
+    ///
+    /// Source path order, starting at the left point and running
+    /// clockwise on screen: `(l,vc) (sx1,sy2) (x1,y1) (sx2,sy1) (hc,t)
+    /// (sx3,sy1) (x2,y1) (sx4,sy2) (r,vc) (sx4,sy3) (x2,y2) (sx3,sy4)
+    /// (hc,b) (sx2,sy4) (x1,y2) (sx1,sy3)`.
+    Star8 {
+        /// ECMA's own `adj` in raw Pct1000 units (default `37500`),
+        /// clamped `pin 0 adj 50000` at evaluation time — the inner
+        /// vertices' radius as a fraction of the outer ones'.
+        adj: i32,
+    },
+    /// `prstGeom prst="bentUpArrow"` — an L-shaped arrow that runs in
+    /// along the bottom edge, turns up at the right, and ends in a head
+    /// pointing at the top edge.
+    ///
+    /// One closed contour of nine vertices, no arcs and no holes, so it
+    /// joins [`Self::inset_polygon_points`] rather than needing an arm of
+    /// its own. Aspect-ratio dependent: **every** guide is an `ss =
+    /// min(w,h)` fraction — including `y1`/`y2`, which are `ss` fractions
+    /// measured down from `t` and up from `b` respectively rather than
+    /// `h` fractions. On a non-square box a fixed vertex list would put
+    /// both the shaft thickness and the head's height wrong.
+    ///
+    /// Source `<a:gdLst>`: `a1..a3 = pin 0 adjN 50000`,
+    /// `y1 = */ ss a3 100000`, `dx1 = */ ss a2 50000`, `x1 = r - dx1`,
+    /// `dx3 = */ ss a2 100000`, `x3 = r - dx3`, `dx2 = */ ss a1 200000`,
+    /// `x2 = x3 - dx2`, `x4 = x3 + dx2`, `dy2 = */ ss a1 100000`,
+    /// `y2 = b - dy2`. Path: `(l,y2) (x2,y2) (x2,y1) (x1,y1) (x3,t)
+    /// (r,y1) (x4,y1) (x4,b) (l,b)`.
+    BentUpArrow {
+        /// `adj1` (default `25000`), the shaft's thickness as a fraction
+        /// of `ss`; `pin 0 adj1 50000`.
+        adj1: i32,
+        /// `adj2` (default `25000`), the arrowhead's half-width as a
+        /// fraction of `ss`; `pin 0 adj2 50000`.
+        adj2: i32,
+        /// `adj3` (default `25000`), the arrowhead's height as a fraction
+        /// of `ss`; `pin 0 adj3 50000`.
+        adj3: i32,
+    },
+    /// `prstGeom prst="stripedRightArrow"` — a right-pointing arrow whose
+    /// tail is broken into two detached stripes.
+    ///
+    /// **Three disjoint contours inside one `<a:path>`**: a narrow stripe
+    /// at the left edge, a wider stripe beside it, then the arrow proper.
+    /// They are wound alike and do not overlap, so they are *not* holes —
+    /// this kind paints through independent per-contour backend calls
+    /// (the [`Self::can_faces`] technique), not through
+    /// `fill_quad_polygon_multi`, which exists only for genuine holes and
+    /// which has no image-fill sibling this preset would need.
+    ///
+    /// Aspect-ratio dependent: the stripe widths and the head are `ss`
+    /// fractions (`ssd32`, `ssd16`, `ssd8`, `x4 = */ ss 5 32`,
+    /// `dx5 = */ ss a2 100000`) while the shaft's half-thickness is an
+    /// `h` fraction (`dy1 = */ h a1 200000`) — the two axes use different
+    /// units, so a fixed vertex list is wrong on any non-square box.
+    StripedRightArrow {
+        /// `adj1` (default `50000`), the shaft's thickness as a fraction
+        /// of `h`; `pin 0 adj1 100000`.
+        adj1: i32,
+        /// `adj2` (default `50000`), the arrowhead's length as a fraction
+        /// of `ss`; `pin 0 adj2 maxAdj2` with `maxAdj2 = */ 84375 w ss`.
+        adj2: i32,
+    },
+    /// `prstGeom prst="sun"` — a central disc with eight triangular rays.
+    ///
+    /// **Nine disjoint contours inside one `<a:path>`**: eight ray
+    /// triangles (`moveTo`/two `lnTo`/`close` each) and the disc, an
+    /// `arcTo` of a full `21600000` turn. Disjoint and alike-wound, so
+    /// like [`Self::StripedRightArrow`] it paints as independent
+    /// per-contour calls rather than as a punched ring. See
+    /// [`Self::disjoint_contours`] for why that split is right — and for
+    /// the picture-fill justification this comment used to give, which
+    /// was false: the driving fixture's `sun` is a 49%-alpha `solidFill`
+    /// over a picture-filled backdrop, not a picture-filled shape.
+    ///
+    /// **Aspect-ratio independent**, unusually for a preset this
+    /// elaborate: every `x` guide is `*/ w gN 100000` (or `*/ w N
+    /// 21600`) and every `y` guide the matching `*/ h …`, and the disc's
+    /// radii `wR = */ w g0 100000` / `hR = */ h g0 100000` are likewise
+    /// per-axis. There is no `ss` term in the whole definition, so the
+    /// local-frame contours depend on nothing but `adj`.
+    Sun {
+        /// ECMA's own `adj` in raw Pct1000 units (default `25000`),
+        /// clamped `pin 12500 adj 46875` at evaluation time — note the
+        /// **non-zero floor**, unlike the star family's `pin 0`: the disc
+        /// can never shrink away entirely.
+        adj: i32,
+    },
+    /// `prstGeom prst="cloudCallout"` — a scalloped speech cloud with a
+    /// trail of three shrinking bubbles running toward its anchor.
+    ///
+    /// **Four disjoint pieces**: the cloud body plus one contour per
+    /// bubble, so it shares [`Self::disjoint_contours`]. Unlike
+    /// [`Self::Sun`]/[`Self::StripedRightArrow`], whose pieces are several
+    /// `moveTo` inside one `<a:path>`, these arrive as four separate
+    /// `<a:path>` **elements** — a distinction that does not matter here,
+    /// because what that accessor's contract turns on is disjoint-versus-
+    /// holed, not which XML spelling produced the pieces.
+    ///
+    /// The body is **eleven chained `arcTo`s in a declared `<a:path
+    /// w="43200" h="43200">` space, with no `adj` dependence at all**.
+    /// A declared path space is mapped affinely onto the shape's box, so
+    /// the body's local-frame outline is the same at every aspect ratio
+    /// and every adjustment — the guide chain drives only the bubbles.
+    ///
+    /// **`arcTo`'s `stAng`/`swAng` are true geometric directions here,
+    /// established by measurement rather than assumed.** Each `arcTo` is
+    /// relative — it starts at the current point — so the arcs chain
+    /// continuously under either reading and continuity cannot tell them
+    /// apart. What does: walking all eleven and checking whether the
+    /// contour returns to its own `moveTo`. Reading the angles as ellipse
+    /// *parameters* drifts **4.87%** of the box and pushes the outline
+    /// past the declared space (`y` to 44490 of 43200); reading them as
+    /// true directions — the conversion [`ellipse_arc_point`] already
+    /// resolves in closed form — closes to **0.32%** and lands the
+    /// bounding box on `0..43200` within a few units on both axes. The
+    /// residual 0.32% is in ECMA's own rounded integer constants, not in
+    /// the reading. `cloud_body_closes_onto_its_own_move_to` keeps this
+    /// pinned.
+    ///
+    /// The `0.25°` trig table costs at most **0.074%** of the box across
+    /// all eleven arcs (0.16px on the driving fixture) and does not
+    /// compound — measured against exact trig before this was written, so
+    /// no finer table or runtime libm is needed.
+    ///
+    /// The bubble chain needs `cat2`/`sat2`, which are `x·cos(atan2(z,y))`
+    /// and `x·sin(atan2(z,y))` — evaluated here as `x·y/hypot(y,z)` and
+    /// `x·z/hypot(y,z)`, so **no `atan2` is ever called**, only `sqrt`
+    /// (this engine's determinism rule; the same closed-form dodge
+    /// [`ellipse_arc_point`] documents).
+    ///
+    /// Its `adj1`/`adj2` are unpinned, exactly as
+    /// [`Self::WedgeRoundRectCallout`]'s are: the anchor is normally
+    /// outside the shape, so bubbles legitimately fall outside `[-1,1]`.
+    CloudCallout {
+        /// `adj1` (default `-20833`), the anchor's x offset from centre
+        /// as a fraction of `w`. Unpinned.
+        adj1: i32,
+        /// `adj2` (default `62500`), the anchor's y offset as a fraction
+        /// of `h`. Unpinned.
+        adj2: i32,
+    },
     /// `prstGeom prst="blockArc"` — a thick arc band (an annulus sector).
     ///
     /// Despite looking like [`Self::Donut`] with a bite taken out, this
@@ -957,21 +1346,37 @@ pub enum PathKind {
     /// formula rather than a fixed local-frame point list (see the
     /// module docs' round-5 note for the full fetched-formula account
     /// and why `diamond`-style fixed fractions cannot be exact here).
-    /// At the only reachable adjustment (`adj1=adj2=50000`, unresolved
-    /// elsewhere in this engine — same posture as [`Self::Triangle`]):
-    /// a shaft rectangle spanning the left `w - ss/2` of the box at
-    /// half the box's own height (vertically centered), plus a full-
-    /// height triangular arrowhead over the rightmost `ss/2`, tapering
-    /// to a point at the box's right-center edge, where `ss = min(w,
-    /// h)`. See [`Self::arrow_points`] for the exact seven-vertex
-    /// closed form.
-    RightArrow,
+    /// Both adjustments are now **resolved**; this variant was a unit
+    /// one for the same reason [`Self::Triangle`]'s was, and was found
+    /// the same way.
+    ///
+    /// Source: `maxAdj2 = */ 100000 w ss`, `a1 = pin 0 adj1 100000`,
+    /// `a2 = pin 0 adj2 maxAdj2`, `dy1 = */ h a1 200000` (shaft
+    /// half-height, an `h` fraction), `dx1 = */ ss a2 100000` (head
+    /// length, an `ss` fraction under a `w`-over-`ss` ceiling). At the
+    /// defaults this is the familiar shaft over the left `w - ss/2` at
+    /// half the box height plus a full-height head over the rightmost
+    /// `ss/2`. See [`Self::arrow_points`] for the seven-vertex form.
+    RightArrow {
+        /// `adj1` (default `50000`), the shaft's thickness as a fraction
+        /// of `h`; `pin 0 adj1 100000`.
+        adj1: i32,
+        /// `adj2` (default `50000`), the head's length as a fraction of
+        /// `ss`; `pin 0 adj2 maxAdj2` with `maxAdj2 = */ 100000 w ss`.
+        adj2: i32,
+    },
     /// `prstGeom prst="leftArrow"` — the exact horizontal mirror of
     /// [`Self::RightArrow`] (independently fetched and verified as such,
     /// not assumed — see the module docs' round-5 note): shaft on the
     /// right `w - ss/2`, full-height arrowhead over the leftmost `ss/2`,
-    /// tapering to a point at the box's left-center edge.
-    LeftArrow,
+    /// tapering to a point at the box's left-center edge. Carries the
+    /// same two adjustments as its mirror, with the same meanings.
+    LeftArrow {
+        /// `adj1` (default `50000`), shaft thickness as a fraction of `h`.
+        adj1: i32,
+        /// `adj2` (default `50000`), head length as a fraction of `ss`.
+        adj2: i32,
+    },
     /// `prstGeom prst="curvedConnector2"` — round 6's addition, and this
     /// module's first *open, never-filled* path kind: every
     /// `curvedConnector*` preset's own real `<a:pathLst><a:path
@@ -1350,6 +1755,14 @@ const TABLE_STEP_60K: i32 = 15_000;
 /// arc's radius.
 const ARC_MAX_STEP_60K: i32 = 180_000;
 
+/// How many chords [`PathKind::push_quad_bezier`] flattens one
+/// `quadBezTo` into. A quadratic's own chord deviation is bounded by
+/// `1/(8n²)` of its control-polygon span, so `16` holds it under
+/// `5e-4` of the shape's half-extent — comparable to
+/// [`ARC_MAX_STEP_60K`]'s own arc bound, and well under a pixel at any
+/// size this corpus authors.
+const QUAD_BEZ_SEGMENTS: i32 = 16;
+
 /// One point of an elliptical arc in the shared centered `[-1,1]^2` local
 /// frame, resolving DrawingML's *true angle* → *parametric angle*
 /// conversion in closed form.
@@ -1533,6 +1946,33 @@ fn ellipse_arc_local_at(
     pts
 }
 
+/// `cloudCallout`'s declared `<a:path w="43200" h="43200">` space. A
+/// declared path space is mapped affinely onto the shape's box, which is
+/// why the cloud body is aspect-ratio independent in the local frame.
+const CLOUD_PATH_SPAN: f64 = 43_200.0;
+
+/// `cloudCallout`'s body `moveTo`, in [`CLOUD_PATH_SPAN`] units.
+const CLOUD_START: (f64, f64) = (3_900.0, 14_370.0);
+
+/// `cloudCallout`'s eleven body `arcTo`s verbatim from
+/// `presetShapeDefinitions.xml`, as `(wR, hR, stAng, swAng)` —radii in
+/// [`CLOUD_PATH_SPAN`] units, angles in ECMA's 60000ths of a degree and
+/// **true directions** (see [`PathKind::CloudCallout`]). Every entry is a
+/// fixed constant: this body takes no adjustment.
+const CLOUD_BODY_ARCS: [(i32, i32, i32, i32); 11] = [
+    (6_753, 9_190, -11_429_249, 7_426_832),
+    (5_333, 7_267, -8_646_143, 5_396_714),
+    (4_365, 5_945, -8_748_475, 5_983_381),
+    (4_857, 6_595, -7_859_164, 7_034_504),
+    (5_333, 7_273, -4_722_533, 6_541_615),
+    (6_775, 9_220, -2_776_035, 7_816_140),
+    (5_785, 7_867, 37_501, 6_842_000),
+    (6_752, 9_215, 1_347_096, 6_910_353),
+    (7_720, 10_543, 3_974_558, 4_542_661),
+    (4_360, 5_918, -16_496_525, 8_804_134),
+    (4_345, 5_945, -14_809_710, 9_151_131),
+];
+
 /// `smileyFace`'s own `pin -4653 adj 4653` guide bound (symmetric about
 /// zero: a negative `adj` is a frown, not an error — see
 /// [`PathKind::smiley_mouth_points`]).
@@ -1581,8 +2021,8 @@ impl PathKind {
             PathKind::Rect
             | PathKind::Ellipse
             | PathKind::RoundRect { .. }
-            | PathKind::RightArrow
-            | PathKind::LeftArrow
+            | PathKind::RightArrow { .. }
+            | PathKind::LeftArrow { .. }
             | PathKind::CurvedConnector2
             | PathKind::CurvedConnector3 { .. }
             | PathKind::CurvedConnector4 { .. }
@@ -1613,6 +2053,14 @@ impl PathKind {
             | PathKind::Frame { .. }
             | PathKind::NoSmoking { .. }
             | PathKind::Funnel
+            // Five separately-shaded faces, not one outline — see
+            // [`Self::bevel_faces`].
+            | PathKind::Bevel { .. }
+            // Two independent overlays, not one outline — see
+            // [`Self::can_faces`]; and a single flattened contour mixing
+            // arcs with quadratics — see [`Self::teardrop_points`].
+            | PathKind::Can { .. }
+            | PathKind::Teardrop { .. }
             // `adj`-driven edge insets, four of the five carrying an
             // `ss = min(w,h)` cross term — see
             // [`Self::inset_polygon_points`].
@@ -1621,11 +2069,25 @@ impl PathKind {
             | PathKind::DiagStripe { .. }
             | PathKind::HalfFrame { .. }
             | PathKind::NotchedRightArrow { .. }
+            | PathKind::MathNotEqual { .. }
+            | PathKind::BentUpArrow { .. }
+            // `adj`-dependent, so no longer a `'static` list — see
+            // [`Self::Triangle`] for why it moved.
+            | PathKind::Triangle { .. }
+            // `adj`-parameterised but separable — see
+            // [`Self::star_points`].
+            | PathKind::Star8 { .. }
+            // Several disjoint contours, not one polygon — see
+            // [`Self::disjoint_contours`].
+            | PathKind::StripedRightArrow { .. }
+            | PathKind::Sun { .. }
+            | PathKind::CloudCallout { .. }
             // Flattened arcs, single contour — see
             // [`Self::arc_outline_points`].
             | PathKind::BlockArc { .. }
             | PathKind::Plaque { .. }
             | PathKind::Chevron { .. }
+            | PathKind::WedgeRoundRectCallout { .. }
             | PathKind::FlowChartMagneticDisk
             | PathKind::SmileyFace { .. }
             | PathKind::CustomPolygon { .. } => None,
@@ -1635,7 +2097,6 @@ impl PathKind {
             // bottom-left.
             PathKind::RightTriangle => Some(&[(-1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)]),
             // Apex top-center, then bottom-right, then bottom-left.
-            PathKind::Triangle => Some(&[(0.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]),
             // Bottom-left, top-left (20% in), top-right, bottom-right
             // (20% in) — this variant's own doc comment has the verified
             // path-space source coordinates this is derived from.
@@ -1803,6 +2264,7 @@ impl PathKind {
             return None; // degenerate box: no well-defined ss/w, ss/h fraction.
         }
         let ss = w.min(h) as f64;
+        let hf = h as f64;
         let w = w as f64;
         // k = ss/w = the arrowhead's own length as a fraction of the
         // full width -- the term that makes this pair genuinely
@@ -1810,29 +2272,47 @@ impl PathKind {
         // the head fills the whole right/left half; k = h/w < 1 for a
         // landscape box, where the head is narrower than half the
         // width).
-        let k = (ss / w) as f32;
+        // Resolved from `adj2` now, not pinned to the default: the
+        // preset's `dx1 = */ ss a2 100000` over the box width, doubled
+        // for the local frame's [-1,1] span. `maxAdj2 = */ 100000 w ss`
+        // is a `w`-over-`ss` ceiling, so on a wide box the head may
+        // legitimately be longer than `100000` of `ss` would allow on a
+        // square one.
+        let (a1, a2) = match self {
+            PathKind::RightArrow { adj1, adj2 } | PathKind::LeftArrow { adj1, adj2 } => (
+                f64::from(adj1).clamp(0.0, 100_000.0),
+                f64::from(adj2).clamp(0.0, 100_000.0 * w / ss),
+            ),
+            _ => return None,
+        };
+        #[allow(clippy::cast_possible_truncation)]
+        let k = (2.0 * ss * a2 / (100_000.0 * w)) as f32;
+        // `dy1 = */ h a1 200000` -> local half-height `a1/100000`.
+        #[allow(clippy::cast_possible_truncation)]
+        let t = (a1 / 100_000.0) as f32;
+        let _ = hf;
         // dy/h = 1/4 always (independent of aspect ratio: both presets'
         // fetched dy1 divides by h itself, not ss), so the shaft's own
         // half-height in local-frame units is a fixed -0.5/+0.5 (matches
         // hd2's own local-frame value being +-1, scaled by the fetched
         // a1=50000/200000 = 1/4 -> +-0.5) regardless of k.
         match self {
-            PathKind::RightArrow => Some([
-                (-1.0, -0.5),
-                (1.0 - k, -0.5),
+            PathKind::RightArrow { .. } => Some([
+                (-1.0, -t),
+                (1.0 - k, -t),
                 (1.0 - k, -1.0),
                 (1.0, 0.0),
                 (1.0 - k, 1.0),
-                (1.0 - k, 0.5),
-                (-1.0, 0.5),
+                (1.0 - k, t),
+                (-1.0, t),
             ]),
-            PathKind::LeftArrow => Some([
+            PathKind::LeftArrow { .. } => Some([
                 (-1.0, 0.0),
                 (k - 1.0, -1.0),
-                (k - 1.0, -0.5),
-                (1.0, -0.5),
-                (1.0, 0.5),
-                (k - 1.0, 0.5),
+                (k - 1.0, -t),
+                (1.0, -t),
+                (1.0, t),
+                (k - 1.0, t),
                 (k - 1.0, 1.0),
             ]),
             _ => None,
@@ -2235,6 +2715,48 @@ impl PathKind {
         // `sdy = sin(ihd2, 2700000)` guides. Source path order:
         // `(l,vc) (sx1,sy1) (hc,t) (sx2,sy1) (r,vc) (sx2,sy2) (hc,b)
         // (sx1,sy2)`.
+        // `star8` likewise shares this entry point, for the same reason:
+        // adj-parameterised, fully separable, no `ss` term.
+        //
+        // Emitted vertex-by-vertex in the source's own path order rather
+        // than from a polar loop, so each entry traces back to the guide
+        // that produced it. The two forms agree to ~3e-6 of the box —
+        // ECMA's `92388`/`38268` literals are `cos 22.5°`/`sin 22.5°`
+        // rounded to five places — but only this one is checkable against
+        // the definition line by line.
+        if let PathKind::Star8 { adj } = self {
+            let m = f64::from(adj.clamp(0, 50_000)) / 50_000.0;
+            // Outer 45° points: `dx1 = cos wd2 2700000`, `dy1 = sin hd2
+            // 2700000`. Two *independent* per-axis half-extents that
+            // happen to share an angle — the `wd2`/`hd2` halving and the
+            // local frame's doubling cancel, leaving the same scalar on
+            // both axes.
+            let (sin45, _) = sincos_60kdeg(2_700_000);
+            #[allow(clippy::cast_possible_truncation)]
+            let c = (sin45 as f64 / FX_ONE as f64) as f32;
+            // Inner points: `sdx1 = */ iwd2 92388 100000` and
+            // `sdx2 = */ iwd2 38268 100000` with `iwd2 = */ wd2 a 50000`.
+            #[allow(clippy::cast_possible_truncation)]
+            let (s1, s2) = ((0.923_88 * m) as f32, (0.382_68 * m) as f32);
+            return Some(vec![
+                (-1.0, 0.0), // (l,vc)
+                (-s1, -s2),  // (sx1,sy2)
+                (-c, -c),    // (x1,y1)
+                (-s2, -s1),  // (sx2,sy1)
+                (0.0, -1.0), // (hc,t)
+                (s2, -s1),   // (sx3,sy1)
+                (c, -c),     // (x2,y1)
+                (s1, -s2),   // (sx4,sy2)
+                (1.0, 0.0),  // (r,vc)
+                (s1, s2),    // (sx4,sy3)
+                (c, c),      // (x2,y2)
+                (s2, s1),    // (sx3,sy4)
+                (0.0, 1.0),  // (hc,b)
+                (-s2, s1),   // (sx2,sy4)
+                (-c, c),     // (x1,y2)
+                (-s1, s2),   // (sx1,sy3)
+            ]);
+        }
         if let PathKind::Star4 { adj } = self {
             let a = f64::from(adj.clamp(0, 50_000));
             let (sin45, _) = sincos_60kdeg(2_700_000);
@@ -2407,6 +2929,43 @@ impl PathKind {
                     lf(0.0, hf),
                 ])
             }
+            PathKind::Triangle { adj } => {
+                // `a = pin 0 adj 100000`, `x2 = */ w a 100000`. A plain
+                // `w` fraction — no `ss` term — so this is aspect-ratio
+                // independent, and it sits here only because it is
+                // `adj`-dependent.
+                let x2 = wf * f64::from(adj.clamp(0, 100_000)) / 100_000.0;
+                Some(vec![lf(0.0, hf), lf(x2, 0.0), lf(wf, hf)])
+            }
+            PathKind::BentUpArrow { adj1, adj2, adj3 } => {
+                // All three guides are plain `pin 0 adjN 50000` — no
+                // derived ceiling couples them, unlike `HalfFrame` below.
+                let a1 = f64::from(adj1.clamp(0, 50_000));
+                let a2 = f64::from(adj2.clamp(0, 50_000));
+                let a3 = f64::from(adj3.clamp(0, 50_000));
+                // Every one of these is an `ss` fraction. `y1` in
+                // particular is measured down from `t` in `ss` units, not
+                // in `h` units, and `y2` up from `b` the same way: on a
+                // wide box the arrowhead is much shorter than an
+                // `h`-fraction reading of the same guide would make it.
+                let y1 = ss * a3 / 100_000.0;
+                let x1 = wf - ss * a2 / 50_000.0;
+                let x3 = wf - ss * a2 / 100_000.0;
+                let dx2 = ss * a1 / 200_000.0;
+                let (x2, x4) = (x3 - dx2, x3 + dx2);
+                let y2 = hf - ss * a1 / 100_000.0;
+                Some(vec![
+                    lf(0.0, y2),
+                    lf(x2, y2),
+                    lf(x2, y1),
+                    lf(x1, y1),
+                    lf(x3, 0.0),
+                    lf(wf, y1),
+                    lf(x4, y1),
+                    lf(x4, hf),
+                    lf(0.0, hf),
+                ])
+            }
             PathKind::HalfFrame { adj1, adj2 } => {
                 // Order matters: `maxAdj1` is derived from the already
                 // clamped `a2`, so the two adjustments are coupled.
@@ -2424,6 +2983,68 @@ impl PathKind {
                     lf(x1, y1),
                     lf(x1, y2),
                     lf(0.0, hf),
+                ])
+            }
+            PathKind::MathNotEqual { adj1, adj2, adj3 } => {
+                let a1 = f64::from(adj1.clamp(0, 50_000));
+                // `maxAdj3 = +- 100000 0 2a1` -- a derived ceiling, like
+                // `halfFrame`'s, so the gap cannot swallow the bars.
+                let a3 = f64::from(adj3).clamp(0.0, 100_000.0 - 2.0 * a1);
+                let cadj2 = adj2.clamp(4_200_000, 6_600_000) - 5_400_000;
+                let (dy1, dy2) = (hf * a1 / 100_000.0, hf * a3 / 200_000.0);
+                let dx1 = wf * 73_490.0 / 200_000.0;
+                let (hc, vc, hd2) = (wf / 2.0, hf / 2.0, hf / 2.0);
+                let (x1, x8) = (hc - dx1, hc + dx1);
+                let (y2, y3) = (vc - dy2, vc + dy2);
+                let (y1, y4) = (y2 - dy1, y3 + dy1);
+                // `tan hd2 cadj2` from the compiled-in table, not libm:
+                // `cadj2` is bounded to +-20 degrees so `cos` is never
+                // near zero, and both defaults land on exact table steps.
+                let (sin_fx, cos_fx) = sincos_60kdeg(cadj2);
+                #[allow(clippy::cast_precision_loss)]
+                let xadj2 = hd2 * (sin_fx as f64 / cos_fx as f64);
+                let len = (xadj2 * xadj2 + hd2 * hd2).sqrt();
+                let bhw = len * dy1 / hd2;
+                let x7 = hc + xadj2 - bhw / 2.0;
+                // `x6`/`x5`/`x4`/`x3` all share `x7 - xadj2*y/hd2`: the
+                // slash's own x at each bar edge.
+                let sx = |y: f64| x7 - xadj2 * y / hd2;
+                let (x6, x5, x4, x3) = (sx(y1), sx(y2), sx(y3), sx(y4));
+                let dx7 = dy1 * hd2 / len;
+                let dy3 = dy1 * xadj2 / len;
+                // The three `?:` guides, switching on which way the slash
+                // leans (`?: x y z` selects `y` when `x` is strictly
+                // positive).
+                let lean = cadj2 > 0;
+                let (rx, lx) = if lean {
+                    (x7 + dx7, x7)
+                } else {
+                    (x7 + bhw, x7 + bhw - dx7)
+                };
+                let (ry, ly) = if lean { (dy3, 0.0) } else { (0.0, -dy3) };
+                let (dlx, drx) = (wf - rx, wf - lx);
+                let (dly, dry) = (hf - ry, hf - ly);
+                Some(vec![
+                    lf(x1, y1),
+                    lf(x6, y1),
+                    lf(lx, ly),
+                    lf(rx, ry),
+                    lf(x6 + bhw, y1),
+                    lf(x8, y1),
+                    lf(x8, y2),
+                    lf(x5 + bhw, y2),
+                    lf(x4 + bhw, y3),
+                    lf(x8, y3),
+                    lf(x8, y4),
+                    lf(x3 + bhw, y4),
+                    lf(drx, dry),
+                    lf(dlx, dly),
+                    lf(x3, y4),
+                    lf(x1, y4),
+                    lf(x1, y3),
+                    lf(x4, y3),
+                    lf(x5, y2),
+                    lf(x1, y2),
                 ])
             }
             PathKind::NotchedRightArrow { adj1, adj2 } => {
@@ -2452,6 +3073,307 @@ impl PathKind {
         }
     }
 
+    /// Flatten one quadratic Bezier into chords, appending everything
+    /// after the start point (which the caller has already emitted).
+    ///
+    /// The quadratic counterpart of [`ellipse_arc_local`], and used the
+    /// same way: `crate::backend`'s path builders take vertex lists, so a
+    /// `quadBezTo` becomes a short polyline rather than needing a curve
+    /// primitive. [`QUAD_BEZ_SEGMENTS`] chords bound the deviation at
+    /// `1/(8·n²)` of the control polygon's own span — under a
+    /// hundredth of a pixel at any size this corpus authors.
+    fn push_quad_bezier(out: &mut Vec<(f32, f32)>, p0: (f32, f32), c: (f32, f32), p1: (f32, f32)) {
+        for k in 1..=QUAD_BEZ_SEGMENTS {
+            let t = f64::from(k) / f64::from(QUAD_BEZ_SEGMENTS);
+            let mt = 1.0 - t;
+            // de Casteljau, written out: B(t) = (1-t)^2 P0 + 2(1-t)t C + t^2 P1.
+            let (a, b, cc) = (mt * mt, 2.0 * mt * t, t * t);
+            #[allow(clippy::cast_possible_truncation)]
+            out.push((
+                (a * f64::from(p0.0) + b * f64::from(c.0) + cc * f64::from(p1.0)) as f32,
+                (a * f64::from(p0.1) + b * f64::from(c.1) + cc * f64::from(p1.1)) as f32,
+            ));
+        }
+    }
+
+    /// [`Self::Teardrop`]'s single closed outline, in the shared centered
+    /// `[-1,1]^2` local frame. `None` for every other kind or a
+    /// degenerate box.
+    ///
+    /// Every guide is a fraction of `w` or of `h` independently — `tw`
+    /// scales `wd2`, `th` scales `hd2`, and the `cos`/`sin` at `45°` hit
+    /// each axis separately — so there is **no `ss` cross term** and the
+    /// local outline depends only on `adj`. It still takes `w`/`h` to
+    /// share the accessor shape of its neighbours; the arguments cancel,
+    /// exactly as they do for [`Self::DiagStripe`].
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn teardrop_points(self, w: i64, h: i64) -> Option<Vec<(f32, f32)>> {
+        let PathKind::Teardrop { adj } = self else {
+            return None;
+        };
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        // `a = pin 0 adj 200000`; `sw = */ (wd2*sqrt2) a 100000`;
+        // `dx1 = cos sw 2700000`. In the local frame `wd2` is 1, so the
+        // point's own x is `sqrt2 * (a/100000) * cos45 = a/100000`
+        // exactly -- and likewise for y. `cos45 * sqrt2 == 1` is exact
+        // here rather than a rounded table product, the same argument
+        // `hexagon_points` makes for its own `h/2`.
+        let a = f64::from(adj.clamp(0, 200_000)) / 100_000.0;
+        let (px, py) = (a as f32, -(a as f32));
+        // Quarter-arc corners of the inscribed ellipse, in the local
+        // frame: left, top, right, bottom.
+        let mut pts = ellipse_arc_local(1.0, 1.0, 1.0, 1.0, HALF_TURN_60K, 5_400_000);
+        // Two `quadBezTo`s to the point and back. Controls are the
+        // source's `(x2,t)` and `(r,y2)`, i.e. the midpoints between the
+        // arc ends and the point along each axis.
+        let top = (0.0_f32, -1.0_f32);
+        Self::push_quad_bezier(&mut pts, top, ((0.0 + px) / 2.0, -1.0), (px, py));
+        Self::push_quad_bezier(&mut pts, (px, py), (1.0, (0.0 + py) / 2.0), (1.0, 0.0));
+        // Right -> bottom -> left, closing the circle.
+        pts.extend(ellipse_arc_local(1.0, 1.0, 1.0, 1.0, 0, 5_400_000));
+        pts.extend(ellipse_arc_local(1.0, 1.0, 1.0, 1.0, 5_400_000, 5_400_000));
+        Some(pts)
+    }
+
+    /// [`Self::Can`]'s two filled sub-paths, in the order its own
+    /// `<a:pathLst>` declares them: **body** then **lid**. `None` for
+    /// every other kind or a degenerate box.
+    ///
+    /// These are separate `<a:path>` elements, so `crate::render` paints
+    /// them as independent overlays — the lid covers the body rather than
+    /// subtracting from it. The lid takes `fill="lighten"`.
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    pub fn can_faces(self, w: i64, h: i64) -> Option<[Vec<(f32, f32)>; 2]> {
+        let PathKind::Can { adj } = self else {
+            return None;
+        };
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let (wf, hf) = (w as f64, h as f64);
+        let ss = wf.min(hf);
+        // `maxAdj = */ 50000 h ss`, `a = pin 0 adj maxAdj`,
+        // `y1 = */ ss a 200000`.
+        let a = f64::from(adj).clamp(0.0, 50_000.0 * hf / ss);
+        let y1 = ss * a / 200_000.0;
+        // Both rim ellipses: radii `(wd2, y1)`, i.e. local `(1, 2*y1/h)`;
+        // centred `y1` from the top and bottom edges respectively.
+        let ry = 2.0 * y1 / hf;
+        let (cy_top, cy_bot) = ((ry - 1.0) as f32, (1.0 - ry) as f32);
+        let (wd2, hr) = (wf / 2.0, y1);
+        // Body: the top rim's lower arc (`stAng=cd2 swAng=-cd2` runs
+        // 180 -> 90 -> 0, i.e. through the bottom), down the right side,
+        // then the bottom rim's lower arc, and close up the left.
+        let mut body = ellipse_arc_local_at(
+            wd2,
+            hr,
+            1.0,
+            ry,
+            0.0,
+            cy_top,
+            HALF_TURN_60K,
+            -HALF_TURN_60K,
+        );
+        body.extend(ellipse_arc_local_at(
+            wd2,
+            hr,
+            1.0,
+            ry,
+            0.0,
+            cy_bot,
+            0,
+            HALF_TURN_60K,
+        ));
+        // Lid: the top rim as a full ellipse.
+        let lid = ellipse_arc_local_at(
+            wd2,
+            hr,
+            1.0,
+            ry,
+            0.0,
+            cy_top,
+            HALF_TURN_60K,
+            FULL_TURN_60K,
+        );
+        Some([body, lid])
+    }
+
+    /// [`Self::Bevel`]'s five filled faces, in the shared centered
+    /// `[-1,1]^2` local frame, in the **fixed order its own
+    /// `<a:pathLst>` declares**: centre face, top, bottom, left, right.
+    /// `None` for every other kind, or for a degenerate box.
+    ///
+    /// The order is the contract — `crate::render` pairs these positions
+    /// with the shading tiers `norm`, `lightenLess`, `darkenLess`,
+    /// `lighten`, `darken` respectively. Returning them as a fixed-length
+    /// array rather than a `Vec` keeps that pairing checkable at the type
+    /// level.
+    ///
+    /// The faces tile the rim without overlap (every trapezoid is mitred
+    /// at both ends), so the caller may paint them in any order.
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    pub fn bevel_faces(self, w: i64, h: i64) -> Option<[Vec<(f32, f32)>; 5]> {
+        let PathKind::Bevel { adj } = self else {
+            return None;
+        };
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let (wf, hf) = (w as f64, h as f64);
+        let ss = wf.min(hf);
+        let lf = |x: f64, y: f64| ((2.0 * x / wf - 1.0) as f32, (2.0 * y / hf - 1.0) as f32);
+        // `a = pin 0 adj 50000`; `x1 = */ ss a 100000`.
+        let x1 = ss * f64::from(adj.clamp(0, 50_000)) / 100_000.0;
+        let (x2, y2) = (wf - x1, hf - x1);
+        Some([
+            // Centre face -- the shape's own fill, no tier.
+            vec![lf(x1, x1), lf(x2, x1), lf(x2, y2), lf(x1, y2)],
+            // Top: `(l,t) (r,t) (x2,x1) (x1,x1)`.
+            vec![lf(0.0, 0.0), lf(wf, 0.0), lf(x2, x1), lf(x1, x1)],
+            // Bottom: `(l,b) (x1,y2) (x2,y2) (r,b)`.
+            vec![lf(0.0, hf), lf(x1, y2), lf(x2, y2), lf(wf, hf)],
+            // Left: `(l,t) (x1,x1) (x1,y2) (l,b)`.
+            vec![lf(0.0, 0.0), lf(x1, x1), lf(x1, y2), lf(0.0, hf)],
+            // Right: `(r,t) (r,b) (x2,y2) (x2,x1)`.
+            vec![lf(wf, 0.0), lf(wf, hf), lf(x2, y2), lf(x2, x1)],
+        ])
+    }
+
+    /// This kind's **outer silhouette** as a single closed polygon in the
+    /// shared centered `[-1,1]^2` local frame — the outline a drop shadow
+    /// should follow. `None` when the caller should keep its existing
+    /// non-polygon path.
+    ///
+    /// A dispatcher, not new geometry: every branch delegates to the
+    /// accessor that already defines that kind's outline, so a shadow can
+    /// never disagree with the shape it falls from.
+    ///
+    /// `None` in four deliberate cases:
+    /// - [`Self::Rect`]/[`Self::RoundRect`] — a rectangular shadow is
+    ///   already correct for them;
+    /// - [`Self::Ellipse`]/[`Self::SmileyFace`] — `crate::render` already
+    ///   paints those true *elliptical* rings, which are better than any
+    ///   polygon approximation, so this must not override them;
+    /// - the open, stroke-only connectors, which have no fill and so cast
+    ///   no silhouette shadow;
+    /// - multi-part kinds whose union is not one polygon
+    ///   ([`Self::Bevel`], whose silhouette is exactly its box anyway, and
+    ///   [`Self::Can`]), which keep the rectangular fallback rather than
+    ///   get a silhouette that is subtly wrong.
+    ///
+    /// For holed kinds the **outer** contour is returned: a drop shadow
+    /// falls from the shape's outline, and light does not pass through
+    /// the hole onto the shadow plane in PowerPoint's model.
+    /// Drop consecutive duplicate vertices, and any duplicate of the
+    /// first at the end.
+    ///
+    /// Outlines assembled by concatenating arcs carry these by
+    /// construction: each arc's first sample is the previous arc's last,
+    /// so `teardrop`, `plaque`, `donut` and the rest emit coincident
+    /// pairs at every join. That is harmless for **filling** — a
+    /// zero-length edge encloses no area — but fatal for **offsetting**,
+    /// because a zero-length edge has no well-defined normal, so
+    /// `crate::render`'s own `polygon_offset_geometry` cannot derive a
+    /// miter there and rejects the whole polygon. Cleaning them here is
+    /// what lets a shadow follow these silhouettes at all.
+    fn dedup_consecutive(mut pts: Vec<(f32, f32)>) -> Vec<(f32, f32)> {
+        const EPS: f32 = 1e-6;
+        let close = |a: (f32, f32), b: (f32, f32)| {
+            (a.0 - b.0).abs() <= EPS && (a.1 - b.1).abs() <= EPS
+        };
+        pts.dedup_by(|a, b| close(*a, *b));
+        while pts.len() > 1 {
+            let (first, last) = (pts[0], pts[pts.len() - 1]);
+            if close(first, last) {
+                pts.pop();
+            } else {
+                break;
+            }
+        }
+        pts
+    }
+
+    #[must_use]
+    pub fn shadow_outline(self, w: i64, h: i64) -> Option<Vec<(f32, f32)>> {
+        let outline = self.shadow_outline_raw(w, h)?;
+        let cleaned = Self::dedup_consecutive(outline);
+        (cleaned.len() >= 3).then_some(cleaned)
+    }
+
+    /// [`Self::shadow_outline`]'s per-kind dispatch, before the
+    /// duplicate-vertex cleanup that method applies.
+    fn shadow_outline_raw(self, w: i64, h: i64) -> Option<Vec<(f32, f32)>> {
+        match self {
+            // Already correct, or already better, without this.
+            PathKind::Rect
+            | PathKind::Ellipse
+            | PathKind::RoundRect { .. }
+            | PathKind::SmileyFace { .. }
+            // No fill, so no silhouette.
+            | PathKind::CurvedConnector2
+            | PathKind::CurvedConnector3 { .. }
+            | PathKind::CurvedConnector4 { .. }
+            | PathKind::CurvedConnector5 { .. }
+            | PathKind::BentConnector3 { .. }
+            | PathKind::BentConnector5 { .. }
+            // Union of several sub-paths; not one polygon.
+            | PathKind::Bevel { .. }
+            | PathKind::Can { .. }
+            // Likewise a union, and here a *disjoint* one: `sun`'s rays
+            // and disc, and `stripedRightArrow`'s two detached stripes,
+            // have no single closed silhouette to offset. Returning the
+            // arrow body alone would drop-shadow only part of the shape,
+            // which reads worse than the box-shaped shadow this declines
+            // to replace.
+            | PathKind::StripedRightArrow { .. }
+            | PathKind::Sun { .. }
+            | PathKind::CloudCallout { .. } => None,
+            PathKind::RightArrow { .. } | PathKind::LeftArrow { .. } => {
+                self.arrow_points(w, h).map(|p| p.to_vec())
+            }
+            // Was covered by the `_ => polygon_points()` fallback while
+            // it was a unit variant; now it has a parameter to resolve.
+            PathKind::Triangle { .. } => self.inset_polygon_points(w, h),
+            PathKind::Star5 { .. } | PathKind::Star4 { .. } | PathKind::Star8 { .. } => {
+                self.star_points()
+            }
+            PathKind::Hexagon { .. } => self.hexagon_points(w, h),
+            PathKind::Snip1Rect { .. } | PathKind::Snip2SameRect { .. } => self.snip_points(w, h),
+            PathKind::Pie { .. } => self.pie_points(w, h),
+            PathKind::Teardrop { .. } => self.teardrop_points(w, h),
+            PathKind::BlockArc { .. }
+            | PathKind::Plaque { .. }
+            | PathKind::WedgeRoundRectCallout { .. } => self.arc_outline_points(w, h),
+            PathKind::Parallelogram { .. }
+            | PathKind::Corner { .. }
+            | PathKind::DiagStripe { .. }
+            | PathKind::HalfFrame { .. }
+            | PathKind::NotchedRightArrow { .. }
+            | PathKind::BentUpArrow { .. }
+            | PathKind::MathNotEqual { .. } => self.inset_polygon_points(w, h),
+            // Outer contour only -- see this method's own doc comment.
+            PathKind::Donut { .. }
+            | PathKind::Frame { .. }
+            | PathKind::NoSmoking { .. }
+            | PathKind::Funnel => self.ring_contours(w, h).and_then(|c| c.into_iter().next()),
+            PathKind::FlowChartMagneticDisk => self.disk_points(),
+            PathKind::CustomPolygon { .. } => self
+                .custom_polygon_local_points()
+                .map(|(pts, n)| pts[..n].to_vec()),
+            // Every remaining kind is a fixed straight-edge polygon --
+            // `diamond`, `triangle`, `pentagon`, the flow-chart family.
+            // These are the ones this agent did *not* author, and they
+            // are covered by the same dispatcher rather than by a
+            // separate path.
+            _ => self.polygon_points().map(<[(f32, f32)]>::to_vec),
+        }
+    }
+
     /// The **single**-contour outline of an arc-bearing preset that has
     /// no hole — [`Self::BlockArc`] and [`Self::Plaque`] — in the shared
     /// centered `[-1,1]^2` local frame. `None` for every other kind, or
@@ -2472,6 +3394,14 @@ impl PathKind {
         let (wf, hf) = (w as f64, h as f64);
         let ss = wf.min(hf);
         let (wd2, hd2) = (wf / 2.0, hf / 2.0);
+        // The shared box-fraction -> centered-frame conversion. Unlike
+        // every other user of it, `wedgeRoundRectCallout` deliberately
+        // maps points *outside* `[0,w]x[0,h]` — its tail anchor is
+        // unpinned — so this must not clamp.
+        let lf = |x: f64, y: f64| {
+            #[allow(clippy::cast_possible_truncation)]
+            ((2.0 * x / wf - 1.0) as f32, (2.0 * y / hf - 1.0) as f32)
+        };
         match self {
             PathKind::BlockArc {
                 st_ang,
@@ -2507,6 +3437,60 @@ impl PathKind {
                 }
                 Some(pts)
             }
+            PathKind::WedgeRoundRectCallout { adj1, adj2, adj3 } => {
+                let (hc, vc) = (wf / 2.0, hf / 2.0);
+                let d_x_pos = wf * f64::from(adj1) / 100_000.0;
+                let d_y_pos = hf * f64::from(adj2) / 100_000.0;
+                let (x_pos, y_pos) = (hc + d_x_pos, vc + d_y_pos);
+                // `dz = |dyPos| - |dxPos*h/w|`: is the anchor past the
+                // box's own diagonal (so the tail leaves top/bottom) or
+                // not (so it leaves left/right)?
+                let dz = d_y_pos.abs() - (d_x_pos * hf / wf).abs();
+                // `?: x y z` selects `y` when `x` is strictly positive.
+                let sel = |c: f64, a: f64, b: f64| if c > 0.0 { a } else { b };
+                let (xg1, xg2) = (sel(d_x_pos, 7.0, 2.0), sel(d_x_pos, 10.0, 5.0));
+                let (yg1, yg2) = (sel(d_y_pos, 7.0, 2.0), sel(d_y_pos, 10.0, 5.0));
+                let (x1, x2) = (wf * xg1 / 12.0, wf * xg2 / 12.0);
+                let (y1, y2) = (hf * yg1 / 12.0, hf * yg2 / 12.0);
+                // The four candidate tail vertices. Three collapse onto
+                // their neighbours; only one grows a real tail.
+                let xl = sel(dz, 0.0, sel(d_x_pos, 0.0, x_pos));
+                let yl = sel(dz, y1, sel(d_x_pos, y1, y_pos));
+                let xt = sel(dz, sel(d_y_pos, x1, x_pos), x1);
+                let yt = sel(dz, sel(d_y_pos, 0.0, y_pos), 0.0);
+                let xr = sel(dz, wf, sel(d_x_pos, x_pos, wf));
+                let yr = sel(dz, y1, sel(d_x_pos, y_pos, y1));
+                let xb = sel(dz, sel(d_y_pos, x_pos, x1), x1);
+                let yb = sel(dz, sel(d_y_pos, y_pos, hf), hf);
+                // Corner radius: circular in EMU, elliptical here.
+                let u1 = ss * f64::from(adj3.clamp(0, 50_000)) / 100_000.0;
+                let (rx, ry) = (2.0 * u1 / wf, 2.0 * u1 / hf);
+                let corner = |cx: f32, cy: f32, st: i32| {
+                    ellipse_arc_local_at(u1, u1, rx, ry, cx, cy, st, 5_400_000)
+                };
+                #[allow(clippy::cast_possible_truncation)]
+                let (irx, iry) = (rx as f32, ry as f32);
+                // Top-left corner, then along the top past its tail slot,
+                // and so on clockwise. Each arc begins exactly where the
+                // preceding `lnTo` lands, so no vertex is repeated.
+                let mut pts = corner(-1.0 + irx, -1.0 + iry, HALF_TURN_60K);
+                pts.push(lf(x1, 0.0));
+                pts.push(lf(xt, yt));
+                pts.push(lf(x2, 0.0));
+                pts.extend(corner(1.0 - irx, -1.0 + iry, 16_200_000));
+                pts.push(lf(wf, y1));
+                pts.push(lf(xr, yr));
+                pts.push(lf(wf, y2));
+                pts.extend(corner(1.0 - irx, 1.0 - iry, 0));
+                pts.push(lf(x2, hf));
+                pts.push(lf(xb, yb));
+                pts.push(lf(x1, hf));
+                pts.extend(corner(-1.0 + irx, 1.0 - iry, 5_400_000));
+                pts.push(lf(0.0, y2));
+                pts.push(lf(xl, yl));
+                pts.push(lf(0.0, y1));
+                Some(pts)
+            }
             PathKind::Plaque { adj } => {
                 let x1 = ss * f64::from(adj.clamp(0, 50_000)) / 100_000.0;
                 // Circular in EMU (`wR == hR == x1`), so elliptical here.
@@ -2534,6 +3518,248 @@ impl PathKind {
                     ));
                 }
                 Some(pts)
+            }
+            _ => None,
+        }
+    }
+
+    /// The several **disjoint** contours of a preset made of side-by-side
+    /// pieces rather than a hole — [`PathKind::StripedRightArrow`],
+    /// [`PathKind::Sun`] and [`PathKind::CloudCallout`] — in the shared
+    /// centered `[-1,1]^2` local frame. `None` for every other kind, or
+    /// for a degenerate box.
+    ///
+    /// The pieces may arrive either as several `moveTo` inside **one**
+    /// `<a:path>` (`sun`, `stripedRightArrow`) or as several `<a:path>`
+    /// **elements** (`cloudCallout`'s body and three bubbles). That
+    /// spelling is *not* what this accessor sorts on — what matters is
+    /// disjoint-versus-holed, because only a hole needs the winding-rule
+    /// fill. Both spellings paint identically here, one independent
+    /// backend call per contour.
+    ///
+    /// **Deliberately not [`Self::ring_contours`].** Several `moveTo`
+    /// inside one `<a:path>` is the *same* XML shape as a punched ring,
+    /// and only the geometry distinguishes them: these contours are
+    /// side by side rather than nested, and they wind **alike** rather
+    /// than opposite.
+    ///
+    /// **For the fills that actually occur, the two routes are
+    /// equivalent** — nonzero winding paints alike-wound disjoint loops
+    /// exactly as separate fills do. An earlier version of this comment
+    /// called the choice "load-bearing" because the driving `sun`
+    /// supposedly carried a picture fill; **it does not**. That `sun` is
+    /// a 49%-alpha `solidFill` over a picture-filled backdrop, which is
+    /// why it *looks* textured, and a sweep of all 3494 slide parts in
+    /// the corpus finds **zero** picture-filled instances of any preset
+    /// routed here. The claim was wrong twice over and is corrected
+    /// rather than quietly dropped, since it was the stated reason.
+    ///
+    /// Two reasons the split is still right:
+    /// 1. **The accessors mean different things.**
+    ///    [`Self::shadow_outline_raw`] takes `ring_contours`' first
+    ///    contour as the outer silhouette. For `sun` that would be a
+    ///    single ray triangle — not a silhouette at all.
+    /// 2. **It degrades gracefully if an image fill ever appears**, since
+    ///    no multi-contour image primitive exists. Latent today, by the
+    ///    sweep above; kept as the safer default, not as a live need.
+    ///
+    /// The alike-winding claim is asserted on the returned contours by
+    /// `sun_contours_all_wind_alike_and_none_is_a_hole`, so a future
+    /// preset added here that *is* holed fails loudly rather than
+    /// silently filling its hole in solid.
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    pub fn disjoint_contours(self, w: i64, h: i64) -> Option<Vec<Vec<(f32, f32)>>> {
+        if w <= 0 || h <= 0 {
+            return None; // degenerate box: no well-defined ss/w fraction.
+        }
+        let (wf, hf) = (w as f64, h as f64);
+        let ss = wf.min(hf);
+        let lf = |x: f64, y: f64| ((2.0 * x / wf - 1.0) as f32, (2.0 * y / hf - 1.0) as f32);
+        match self {
+            PathKind::StripedRightArrow { adj1, adj2 } => {
+                // `maxAdj2 = */ 84375 w ss` — a `w`-over-`ss` ceiling, so
+                // on a tall box the head may legitimately be longer than
+                // `84375` of `ss` would allow on a square one.
+                let a1 = f64::from(adj1).clamp(0.0, 100_000.0);
+                let a2 = f64::from(adj2).clamp(0.0, 84_375.0 * wf / ss);
+                let (x4, x5) = (ss * 5.0 / 32.0, wf - ss * a2 / 100_000.0);
+                let dy1 = hf * a1 / 200_000.0;
+                let (y1, y2) = (hf / 2.0 - dy1, hf / 2.0 + dy1);
+                let (d32, d16, d8) = (ss / 32.0, ss / 16.0, ss / 8.0);
+                Some(vec![
+                    // Stripe 1, flush with the left edge.
+                    vec![lf(0.0, y1), lf(d32, y1), lf(d32, y2), lf(0.0, y2)],
+                    // Stripe 2, twice as wide, one stripe-width clear.
+                    vec![lf(d16, y1), lf(d8, y1), lf(d8, y2), lf(d16, y2)],
+                    // The arrow itself: shaft from `x4` to `x5`, then the
+                    // head out to the right edge at mid-height.
+                    vec![
+                        lf(x4, y1),
+                        lf(x5, y1),
+                        lf(x5, 0.0),
+                        lf(wf, hf / 2.0),
+                        lf(x5, hf),
+                        lf(x5, y2),
+                        lf(x4, y2),
+                    ],
+                ])
+            }
+            PathKind::Sun { adj } => {
+                // `pin 12500 adj 46875` — note the non-zero floor.
+                let a = f64::from(adj).clamp(12_500.0, 46_875.0);
+                // ECMA's own `gN` chain verbatim, in 100000ths of the
+                // box. `30274`/`12540`/`23170` over `32768` are
+                // `cos 22.5°`, `sin 22.5°` and `cos 45°` in Q15 — this
+                // preset predates the `*/ … 100000` convention the star
+                // family uses and keeps the older fixed-point unit.
+                let g0 = 50_000.0 - a;
+                let g1 = g0 * 30_274.0 / 32_768.0;
+                let g2 = g0 * 12_540.0 / 32_768.0;
+                let g5 = 50_000.0 - g1;
+                let g6 = 50_000.0 - g2;
+                let g10 = g5 * 3.0 / 4.0;
+                let g11 = g6 * 3.0 / 4.0;
+                let g12 = g10 + 3_662.0;
+                let g13 = g11 + 3_662.0;
+                let g14 = g11 + 12_500.0;
+                let (g15, g16) = (100_000.0 - g10, 100_000.0 - g12);
+                let (g17, g18) = (100_000.0 - g13, 100_000.0 - g14);
+                // Per-axis, never `ss`: `xN = */ w gN 100000`,
+                // `yN = */ h gN 100000`.
+                let x = |g: f64| wf * g / 100_000.0;
+                let y = |g: f64| hf * g / 100_000.0;
+                // The two diagonal ray tips use the older 21600ths unit.
+                let (ox1, oy1) = (wf * 18_436.0 / 21_600.0, hf * 3_163.0 / 21_600.0);
+                let (ox2, oy2) = (wf * 3_163.0 / 21_600.0, hf * 18_436.0 / 21_600.0);
+                let (hc, vc) = (wf / 2.0, hf / 2.0);
+                let mut contours: Vec<Vec<(f32, f32)>> = [
+                    // Eight rays, in the source's own order: E, NE, N,
+                    // NW, W, SW, S, SE. Each is apex-then-two-base.
+                    [(wf, vc), (x(g15), y(g18)), (x(g15), y(g14))],
+                    [(ox1, oy1), (x(g16), y(g13)), (x(g17), y(g12))],
+                    [(hc, 0.0), (x(g18), y(g10)), (x(g14), y(g10))],
+                    [(ox2, oy1), (x(g13), y(g12)), (x(g12), y(g13))],
+                    [(0.0, vc), (x(g10), y(g14)), (x(g10), y(g18))],
+                    [(ox2, oy2), (x(g12), y(g17)), (x(g13), y(g16))],
+                    [(hc, hf), (x(g14), y(g15)), (x(g18), y(g15))],
+                    [(ox1, oy2), (x(g17), y(g16)), (x(g16), y(g17))],
+                ]
+                .iter()
+                .map(|tri| tri.iter().map(|&(px, py)| lf(px, py)).collect())
+                .collect();
+                // The disc. `wR = */ w g0 100000` / `hR = */ h g0
+                // 100000`, and `hc - wR == x19 = */ w a 100000` exactly
+                // (because `g0 = 50000 - a`), so it is concentric with
+                // the box and needs no offset arc.
+                let (wr, hr) = (x(g0), y(g0));
+                if wr > 0.0 && hr > 0.0 {
+                    let (rx, ry) = (2.0 * wr / wf, 2.0 * hr / hf);
+                    contours.push(ellipse_arc_local(
+                        wr,
+                        hr,
+                        rx,
+                        ry,
+                        HALF_TURN_60K,
+                        FULL_TURN_60K,
+                    ));
+                }
+                Some(contours)
+            }
+            PathKind::CloudCallout { adj1, adj2 } => {
+                // 1. The body. Eleven relative `arcTo`s walked in the
+                //    declared 43200-square path space, then mapped
+                //    affinely onto the box -- no `adj`, no aspect term.
+                let span = CLOUD_PATH_SPAN;
+                let pf =
+                    |x: f64, y: f64| ((2.0 * x / span - 1.0) as f32, (2.0 * y / span - 1.0) as f32);
+                let mut body = vec![pf(CLOUD_START.0, CLOUD_START.1)];
+                for (wr, hr, st, sw) in CLOUD_BODY_ARCS {
+                    let (wrf, hrf) = (f64::from(wr), f64::from(hr));
+                    // Local-frame radii of this arc's own ellipse. Both
+                    // axes divide by `span`, not by `w`/`h`: the arc
+                    // lives in path space, and the affine map to the box
+                    // is what stretches it.
+                    let (rx, ry) = (2.0 * wrf / span, 2.0 * hrf / span);
+                    // `arcTo` is relative: the ellipse centre is wherever
+                    // it must be to put `stAng` on the current point.
+                    let cur = *body.last().unwrap_or(&(0.0, 0.0));
+                    let off = ellipse_arc_point(wrf, hrf, rx, ry, st);
+                    let (cx, cy) = (cur.0 - off.0, cur.1 - off.1);
+                    // `ellipse_arc_local_at`'s first sample *is* `cur`,
+                    // so skipping it avoids a coincident vertex at every
+                    // one of the eleven joins -- the zero-length edge
+                    // that silently defeats polygon offsetting.
+                    body.extend(
+                        ellipse_arc_local_at(wrf, hrf, rx, ry, cx, cy, st, sw)
+                            .into_iter()
+                            .skip(1),
+                    );
+                }
+                let mut contours = vec![body];
+                // 2. The three tail bubbles. These *are* adj- and
+                //    aspect-dependent, and legitimately fall outside the
+                //    box, so `lf` must not clamp.
+                let (wd2, hd2) = (wf / 2.0, hf / 2.0);
+                let (dx_pos, dy_pos) = (
+                    wf * f64::from(adj1) / 100_000.0,
+                    hf * f64::from(adj2) / 100_000.0,
+                );
+                let (x_pos, y_pos) = (wd2 + dx_pos, hd2 + dy_pos);
+                // `ht = cat2 hd2 dxPos dyPos`, `wt = sat2 wd2 dxPos
+                // dyPos`, then `g2 = cat2 wd2 ht wt`, `g3 = sat2 hd2 ht
+                // wt`. `cat2 x y z = x*cos(atan2(z,y))` = `x*y/hypot`,
+                // `sat2 x y z = x*sin(atan2(z,y))` = `x*z/hypot` -- so
+                // only `sqrt` is ever evaluated, never `atan2`.
+                let m1 = dx_pos.hypot(dy_pos);
+                let m2_src = if m1 > 0.0 {
+                    (hd2 * dx_pos / m1, wd2 * dy_pos / m1)
+                } else {
+                    (0.0, 0.0)
+                };
+                let m2 = m2_src.0.hypot(m2_src.1);
+                if m1 > 0.0 && m2 > 0.0 {
+                    let g2 = wd2 * m2_src.0 / m2;
+                    let g3 = hd2 * m2_src.1 / m2;
+                    // Vector from the anchor to where the ray toward it
+                    // crosses the inscribed ellipse; `g8` is its length
+                    // (`mod g6 g7 0`).
+                    let (g6, g7) = (wd2 + g2 - x_pos, hd2 + g3 - y_pos);
+                    let g8 = g6.hypot(g7);
+                    if g8 > 0.0 {
+                        let g11 = (g8 - ss * 6_600.0 / 21_600.0) / 3.0;
+                        let g12 = ss * 1_800.0 / 21_600.0;
+                        let g13 = g11 + g12;
+                        let g20 = ss * 4_800.0 / 21_600.0 + 2.0 * g11;
+                        let (g25, g26) = (ss * 1_200.0 / 21_600.0, ss * 600.0 / 21_600.0);
+                        // Nearest the anchor is smallest; each bubble
+                        // sits `gN` along the anchor->cloud direction.
+                        for (cx, cy, r) in [
+                            (x_pos, y_pos, g26),
+                            (g13 * g6 / g8 + x_pos, g13 * g7 / g8 + y_pos, g25),
+                            (g20 * g6 / g8 + x_pos, g20 * g7 / g8 + y_pos, g12),
+                        ] {
+                            if r <= 0.0 {
+                                continue;
+                            }
+                            // Circular in EMU (`wR == hR == r`), hence
+                            // elliptical in the local frame.
+                            let (rx, ry) = (2.0 * r / wf, 2.0 * r / hf);
+                            let (lx, ly) = lf(cx, cy);
+                            contours.push(ellipse_arc_local_at(
+                                r,
+                                r,
+                                rx,
+                                ry,
+                                lx,
+                                ly,
+                                0,
+                                FULL_TURN_60K,
+                            ));
+                        }
+                    }
+                }
+                Some(contours)
             }
             _ => None,
         }
@@ -3425,7 +4651,10 @@ mod tests {
         // Deliberately not in document order, and deliberately omitting
         // "a#3" (which must default to Rect).
         let kinds = [
-            (ObjectId::from_key("a#4"), PathKind::Triangle),
+            (
+                ObjectId::from_key("a#4"),
+                PathKind::Triangle { adj: 50_000 },
+            ),
             (ObjectId::from_key("a#1"), PathKind::Diamond),
             (ObjectId::from_key("a#2"), PathKind::RightTriangle),
         ];
@@ -3444,7 +4673,7 @@ mod tests {
                 PathKind::Diamond,
                 PathKind::RightTriangle,
                 PathKind::Rect,
-                PathKind::Triangle,
+                PathKind::Triangle { adj: 50_000 },
             ],
             "each shape must keep its own document position and its own \
              specific kind, not the first/last kinds-table entry applied \
@@ -3532,9 +4761,17 @@ mod tests {
             PathKind::RightTriangle.polygon_points(),
             Some([(-1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)].as_slice())
         );
+        // `triangle` deliberately no longer has a `'static` vertex list:
+        // it resolves its `adj`, so its vertices depend on a parameter.
+        // The default-adjustment shape is unchanged, and is asserted
+        // through its new home instead.
+        assert_eq!(PathKind::Triangle { adj: 50_000 }.polygon_points(), None);
         assert_eq!(
-            PathKind::Triangle.polygon_points(),
-            Some([(0.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].as_slice())
+            PathKind::Triangle { adj: 50_000 }
+                .inset_polygon_points(1_000, 1_000)
+                .as_deref(),
+            Some([(-1.0, 1.0), (0.0, -1.0), (1.0, 1.0)].as_slice()),
+            "the centred apex must survive the move verbatim"
         );
     }
 
@@ -3679,7 +4916,14 @@ mod tests {
             None,
             "a non-curve kind has no curve_points representation"
         );
-        assert_eq!(PathKind::RightArrow.curve_points(100, 100), None);
+        assert_eq!(
+            PathKind::RightArrow {
+                adj1: 50_000,
+                adj2: 50_000
+            }
+            .curve_points(100, 100),
+            None
+        );
     }
 
     /// `curvedConnector2` STRUCTURE, not just "returns `Some`": its own
@@ -4072,6 +5316,515 @@ mod tests {
         assert_eq!(PathKind::Pentagon.star_points(), None);
         assert_eq!(PathKind::Hexagon { adj: 25_000 }.star_points(), None);
         assert_eq!(PathKind::Star5 { adj: 19_098 }.polygon_points(), None);
+    }
+
+    /// `star8` reduces to sixteen vertices alternating between the unit
+    /// local-frame circle at `k*45` degrees and radius `a/50000` at
+    /// `22.5 + k*45` degrees. Asserted as polar coordinates rather than
+    /// against a transcribed vertex list, so the test would still catch a
+    /// transcription error in the list it is checking.
+    #[test]
+    fn star8_alternates_unit_outer_and_scaled_inner_radii_every_22_5_degrees() {
+        let adj = 37_500; // ECMA's own default.
+        let pts = PathKind::Star8 { adj }.star_points().expect("star8");
+        assert_eq!(pts.len(), 16, "eight outer plus eight inner vertices");
+        let m = f64::from(adj) / 50_000.0;
+        for (i, &(x, y)) in pts.iter().enumerate() {
+            let r = (f64::from(x).powi(2) + f64::from(y).powi(2)).sqrt();
+            let want_r = if i % 2 == 0 { 1.0 } else { m };
+            assert!(
+                (r - want_r).abs() < 1e-4,
+                "vertex {i}: radius {r} wanted {want_r}"
+            );
+            // Path order starts at `(l,vc)` = 180 degrees and advances
+            // 22.5 degrees per vertex, clockwise on screen (y down).
+            let want_ang = 180.0 + 22.5 * i as f64;
+            let (wx, wy) = (
+                want_r * want_ang.to_radians().cos(),
+                want_r * want_ang.to_radians().sin(),
+            );
+            assert!(
+                (f64::from(x) - wx).abs() < 1e-4 && (f64::from(y) - wy).abs() < 1e-4,
+                "vertex {i}: got ({x},{y}) wanted ({wx},{wy})"
+            );
+        }
+    }
+
+    /// The star family's three `adj` defaults are genuinely distinct, so
+    /// reusing one constant for another preset is a real hazard. Pinning
+    /// the resulting inner radius catches a mixed-up default that a
+    /// shape-only assertion would pass.
+    #[test]
+    fn star8_clamps_adj_to_its_pin_range_and_differs_from_the_other_stars() {
+        let inner = |adj| {
+            let p = PathKind::Star8 { adj }.star_points().expect("star8");
+            (f64::from(p[1].0).powi(2) + f64::from(p[1].1).powi(2)).sqrt()
+        };
+        assert!((inner(37_500) - 0.75).abs() < 1e-4, "default 37500 -> 0.75");
+        assert!((inner(-5_000) - 0.0).abs() < 1e-4, "negative pins to 0");
+        assert!(
+            (inner(90_000) - 1.0).abs() < 1e-4,
+            "over-large pins to 50000"
+        );
+        // `star4`'s 12500 and `star5`'s 19098 would both give a visibly
+        // smaller inner radius here.
+        assert!(inner(37_500) > inner(19_098) && inner(19_098) > inner(12_500));
+    }
+
+    /// The dangerous case for `bentUpArrow`: a **wide** box, where an
+    /// `h`-fraction misreading of `y1`/`y2` would still produce a
+    /// plausible arrow. Every one of this preset's guides is an `ss =
+    /// min(w,h)` fraction, so on a 4:1 box the shaft thickness measured
+    /// down from the top must equal `ss*a3/100000` in EMU -- a quarter of
+    /// the *height*, not a quarter of the width.
+    #[test]
+    fn bent_up_arrow_thickness_is_an_ss_fraction_not_a_w_or_h_one() {
+        let (w, h) = (4_000_i64, 1_000_i64);
+        let pts = PathKind::BentUpArrow {
+            adj1: 25_000,
+            adj2: 25_000,
+            adj3: 25_000,
+        }
+        .inset_polygon_points(w, h)
+        .expect("bentUpArrow");
+        assert_eq!(pts.len(), 9, "nine vertices, one closed contour");
+        // Vertex 2 is `(x2,y1)`; recover `y1` in EMU from the local frame.
+        let y1_emu = (f64::from(pts[2].1) + 1.0) * (h as f64) / 2.0;
+        let ss = w.min(h) as f64;
+        assert!(
+            (y1_emu - ss * 25_000.0 / 100_000.0).abs() < 1.0,
+            "y1 must be ss/4 = 250 EMU, got {y1_emu}"
+        );
+        // The `h`-fraction misreading would coincidentally agree here
+        // (ss == h on a wide box), so pin the *x* guides too, where
+        // `ss` and `w` genuinely disagree: `x3 = r - ss*a2/100000`.
+        let x3_emu = (f64::from(pts[4].0) + 1.0) * (w as f64) / 2.0;
+        assert!(
+            (x3_emu - (w as f64 - ss * 25_000.0 / 100_000.0)).abs() < 1.0,
+            "x3 must be w - ss/4 = 3750 EMU, got {x3_emu} (a w-fraction would give 3000)"
+        );
+        // The head's apex sits on the top edge and the tail on the left.
+        assert!((f64::from(pts[4].1) + 1.0).abs() < 1e-5, "apex on t");
+        assert!(
+            (f64::from(pts[0].0) + 1.0).abs() < 1e-5,
+            "tail flush with l"
+        );
+    }
+
+    /// `stripedRightArrow` is three disjoint contours, and the stripe
+    /// widths are `ss/32` and `ss/16..ss/8` -- again `ss`, not `w`, so a
+    /// wide box is the case that separates the two readings.
+    #[test]
+    fn striped_right_arrow_has_three_disjoint_ss_scaled_contours() {
+        let (w, h) = (4_000_i64, 1_000_i64);
+        let contours = PathKind::StripedRightArrow {
+            adj1: 50_000,
+            adj2: 50_000,
+        }
+        .disjoint_contours(w, h)
+        .expect("stripedRightArrow");
+        assert_eq!(contours.len(), 3, "two stripes and the arrow");
+        assert_eq!(contours[0].len(), 4);
+        assert_eq!(contours[1].len(), 4);
+        assert_eq!(contours[2].len(), 7, "shaft plus a three-vertex head");
+        let to_emu_x = |x: f32| (f64::from(x) + 1.0) * (w as f64) / 2.0;
+        let ss = w.min(h) as f64;
+        // Stripe 1 spans `l..ss/32`; a `w`-fraction reading would make it
+        // four times as wide.
+        assert!((to_emu_x(contours[0][0].0) - 0.0).abs() < 1.0);
+        assert!(
+            (to_emu_x(contours[0][1].0) - ss / 32.0).abs() < 1.0,
+            "stripe 1 must end at ss/32 = 31.25 EMU, not w/32 = 125"
+        );
+        // Stripe 2 spans `ss/16..ss/8`, leaving a gap of exactly one
+        // stripe width between the two.
+        assert!((to_emu_x(contours[1][0].0) - ss / 16.0).abs() < 1.0);
+        assert!((to_emu_x(contours[1][1].0) - ss / 8.0).abs() < 1.0);
+        // The three pieces must not overlap: the arrow starts at
+        // `x4 = ss*5/32`, clear of stripe 2's right edge at `ss/8`.
+        assert!(
+            to_emu_x(contours[2][0].0) > to_emu_x(contours[1][1].0),
+            "the arrow body must start clear of stripe 2"
+        );
+        // The head reaches the right edge at mid-height.
+        let tip = contours[2][3];
+        assert!((f64::from(tip.0) - 1.0).abs() < 1e-5 && f64::from(tip.1).abs() < 1e-5);
+    }
+
+    /// The guard `disjoint_contours`'s own doc comment promises: every
+    /// contour it returns must wind the **same** way. A contour wound
+    /// against the others would be a hole, and this accessor's callers
+    /// paint per-contour, which fills a hole in solid instead of punching
+    /// it -- a failure that looks right at some adjustments and wrong at
+    /// others, so it needs an assertion rather than an eyeball.
+    #[test]
+    fn sun_contours_all_wind_alike_and_none_is_a_hole() {
+        for (w, h) in [(1_000_i64, 1_000_i64), (2_400, 800)] {
+            let contours = PathKind::Sun { adj: 25_000 }
+                .disjoint_contours(w, h)
+                .expect("sun");
+            assert_eq!(contours.len(), 9, "eight rays and the disc");
+            let areas: Vec<f64> = contours.iter().map(|c| signed_area(c)).collect();
+            assert!(
+                areas.iter().all(|a| *a > 0.0) || areas.iter().all(|a| *a < 0.0),
+                "at {w}x{h} the contours disagree on winding: {areas:?}"
+            );
+            // Each ray is a triangle; the disc is a flattened full turn.
+            for (i, c) in contours.iter().take(8).enumerate() {
+                assert_eq!(c.len(), 3, "ray {i} is a triangle");
+            }
+            assert!(contours[8].len() > 16, "the disc is a flattened arc");
+        }
+    }
+
+    /// `sun` has no `ss` term anywhere, so its eight **ray** contours are
+    /// identical in the local frame at every aspect ratio -- the opposite
+    /// of `bentUpArrow`/`stripedRightArrow` above. Asserting the
+    /// invariance directly is what licenses the fixed per-axis fractions;
+    /// if a guide were secretly cross-axis this fails.
+    ///
+    /// The disc is invariant in *shape* but not vertex-for-vertex, and
+    /// the first draft of this test wrongly demanded the latter. Two
+    /// things legitimately vary with the box: the flattening step count
+    /// (`arc_step_60k` samples a physically larger arc more finely), and
+    /// the angular positions of those samples (the true-angle ->
+    /// parametric conversion is identity only when `wr == hr`). What must
+    /// hold at every aspect ratio is that the samples lie on the same
+    /// local circle -- which is what makes the disc an ellipse of radii
+    /// `w*g0/100000` by `h*g0/100000` back in EMU, exactly as the preset
+    /// declares.
+    #[test]
+    fn sun_local_ray_contours_are_aspect_ratio_invariant() {
+        let square = PathKind::Sun { adj: 25_000 }
+            .disjoint_contours(1_000, 1_000)
+            .expect("sq");
+        let wide = PathKind::Sun { adj: 25_000 }
+            .disjoint_contours(3_000, 1_000)
+            .expect("wide");
+        assert_eq!(square.len(), wide.len());
+        for (i, (a, b)) in square.iter().zip(&wide).take(8).enumerate() {
+            assert_eq!(a.len(), b.len(), "ray {i} vertex count");
+            for (j, (p, q)) in a.iter().zip(b).enumerate() {
+                approx(*p, *q, 1e-4, &format!("sun ray {i} vertex {j}"));
+            }
+        }
+        // The disc's radius is `g0 = 50000 - a` of the box on each axis;
+        // at the default that is a quarter, i.e. 0.5 in the local frame.
+        // True on both boxes despite the differing sample counts.
+        for (label, contours) in [("square", &square), ("wide", &wide)] {
+            for &(x, y) in &contours[8] {
+                let r = (f64::from(x).powi(2) + f64::from(y).powi(2)).sqrt();
+                assert!((r - 0.5).abs() < 1e-3, "{label} disc radius {r} wanted 0.5");
+            }
+        }
+    }
+
+    /// The non-zero floor is this preset's one real trap: `pin 12500 adj
+    /// 46875`, unlike the star family's `pin 0`. A `clamp(0, ..)` copied
+    /// from a star arm would let the disc vanish at `adj = 0`.
+    #[test]
+    fn sun_adj_pins_to_a_non_zero_floor_so_the_disc_never_vanishes() {
+        let disc_radius = |adj| {
+            let c = PathKind::Sun { adj }
+                .disjoint_contours(1_000, 1_000)
+                .expect("sun");
+            let (x, y) = c[8][0];
+            (f64::from(x).powi(2) + f64::from(y).powi(2)).sqrt()
+        };
+        // `adj = 0` pins up to 12500, giving `g0 = 37500` -> local 0.75.
+        assert!(
+            (disc_radius(0) - 0.75).abs() < 1e-3,
+            "adj=0 must pin to 12500, not collapse the disc"
+        );
+        assert!((disc_radius(12_500) - 0.75).abs() < 1e-3);
+        // The ceiling 46875 leaves `g0 = 3125` -> local 0.0625.
+        assert!((disc_radius(99_000) - 0.0625).abs() < 1e-3, "pins to 46875");
+    }
+
+    /// **The test that discriminates `arcTo`'s two angle conventions.**
+    ///
+    /// Eleven relative `arcTo`s chain continuously under *either*
+    /// reading, so continuity proves nothing. Closure does: reading the
+    /// angles as ellipse parameters instead of true directions puts every
+    /// centre slightly wrong and the walk drifts. Measured before this
+    /// was written -- parametric drifts `0.097` in local units, true
+    /// direction closes to `0.006` -- so the `0.02` bound below sits an
+    /// order of magnitude clear of both, and would fail loudly if
+    /// `ellipse_arc_point` ever stopped converting.
+    ///
+    /// The bounding-box half is the second, independent check: a
+    /// well-formed preset fills its own declared path space, and the
+    /// parametric reading overshoots it (`y` to 44490 of 43200).
+    #[test]
+    fn cloud_body_closes_onto_its_own_move_to() {
+        let body = &PathKind::CloudCallout {
+            adj1: -20_833,
+            adj2: 62_500,
+        }
+        .disjoint_contours(1_000, 1_000)
+        .expect("cloudCallout")[0];
+        assert!(
+            body.len() > 100,
+            "eleven flattened arcs, got {}",
+            body.len()
+        );
+        let (first, last) = (body[0], body[body.len() - 1]);
+        let gap = ((f64::from(last.0) - f64::from(first.0)).powi(2)
+            + (f64::from(last.1) - f64::from(first.1)).powi(2))
+        .sqrt();
+        assert!(
+            gap < 0.02,
+            "body must close onto its moveTo; gap {gap} (parametric reading gives ~0.097)"
+        );
+        let (mut lo_x, mut hi_x, mut lo_y, mut hi_y) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
+        for &(x, y) in body {
+            lo_x = lo_x.min(f64::from(x));
+            hi_x = hi_x.max(f64::from(x));
+            lo_y = lo_y.min(f64::from(y));
+            hi_y = hi_y.max(f64::from(y));
+        }
+        for (got, want, what) in [
+            (lo_x, -1.0, "left"),
+            (hi_x, 1.0, "right"),
+            (lo_y, -1.0, "top"),
+            (hi_y, 1.0, "bottom"),
+        ] {
+            assert!(
+                (got - want).abs() < 0.03,
+                "the body should fill its declared path space: {what} edge {got} wanted {want}"
+            );
+        }
+    }
+
+    /// The body is eleven fixed constants in a declared path space, so it
+    /// must be identical at every aspect ratio **and every adjustment** —
+    /// the guide chain drives only the bubbles. A body that moved with
+    /// `adj` would mean the arc walk had picked up a guide it should not
+    /// have.
+    #[test]
+    fn cloud_body_ignores_both_aspect_ratio_and_adjustment() {
+        let body = |w, h, a1, a2| {
+            PathKind::CloudCallout { adj1: a1, adj2: a2 }
+                .disjoint_contours(w, h)
+                .expect("cloudCallout")[0]
+                .clone()
+        };
+        let base = body(1_000, 1_000, -20_833, 62_500);
+        for (w, h, a1, a2, what) in [
+            (3_000_i64, 1_000_i64, -20_833, 62_500, "3:1 box"),
+            (1_000, 4_000, -20_833, 62_500, "1:4 box"),
+            (1_000, 1_000, 40_000, -80_000, "opposite anchor"),
+        ] {
+            let got = body(w, h, a1, a2);
+            assert_eq!(got.len(), base.len(), "{what}: vertex count");
+            for (i, (p, q)) in base.iter().zip(&got).enumerate() {
+                approx(*p, *q, 1e-4, &format!("cloud body vertex {i} at {what}"));
+            }
+        }
+    }
+
+    /// The bubbles are the adj-dependent half: three circles whose radii
+    /// are `ss * 600/1200/1800 / 21600`, i.e. exactly `r`, `2r`, `3r`,
+    /// with the smallest sitting **on** the anchor. Asserting the ratio
+    /// rather than three transcribed radii means a mixed-up `g12`/`g25`/
+    /// `g26` fails even if each value is individually plausible.
+    #[test]
+    fn cloud_bubbles_shrink_toward_the_anchor_and_scale_with_ss() {
+        let (w, h) = (3_600_i64, 1_800_i64);
+        let (adj1, adj2) = (-20_833_i32, 62_500_i32);
+        let contours = PathKind::CloudCallout { adj1, adj2 }
+            .disjoint_contours(w, h)
+            .expect("cloudCallout");
+        assert_eq!(contours.len(), 4, "body plus three bubbles");
+        let (wf, hf) = (w as f64, h as f64);
+        let ss = wf.min(hf);
+        let centroid_and_radius = |c: &Vec<(f32, f32)>| {
+            let n = c.len() as f64;
+            let cx = c.iter().map(|p| f64::from(p.0)).sum::<f64>() / n;
+            let cy = c.iter().map(|p| f64::from(p.1)).sum::<f64>() / n;
+            // Back to EMU on the x axis, where the local frame is scaled
+            // by w/2; the bubbles are circles in EMU, not in local units.
+            let r = c
+                .iter()
+                .map(|p| (f64::from(p.0) - cx).abs())
+                .fold(0.0, f64::max)
+                * wf
+                / 2.0;
+            (cx, cy, r)
+        };
+        let unit = ss * 600.0 / 21_600.0;
+        let mut radii = vec![];
+        for (i, c) in contours.iter().skip(1).enumerate() {
+            let (_, _, r) = centroid_and_radius(c);
+            radii.push(r);
+            let want = unit * (i + 1) as f64;
+            assert!(
+                (r - want).abs() < want * 0.02,
+                "bubble {i}: radius {r} wanted {want} (ss/36 x {})",
+                i + 1
+            );
+        }
+        assert!(
+            radii[0] < radii[1] && radii[1] < radii[2],
+            "bubbles must grow away from the anchor: {radii:?}"
+        );
+        // The first bubble is centred exactly on the anchor.
+        let (cx, cy, _) = centroid_and_radius(&contours[1]);
+        let want_x = 2.0 * (wf / 2.0 + wf * f64::from(adj1) / 100_000.0) / wf - 1.0;
+        let want_y = 2.0 * (hf / 2.0 + hf * f64::from(adj2) / 100_000.0) / hf - 1.0;
+        assert!(
+            (cx - want_x).abs() < 1e-3 && (cy - want_y).abs() < 1e-3,
+            "first bubble centre ({cx},{cy}) should be the anchor ({want_x},{want_y})"
+        );
+        // `adj2 = 62500` puts the anchor below the box on purpose; the
+        // accessor must not clamp it back inside.
+        assert!(
+            want_y > 1.0 && cy > 1.0,
+            "the anchor is outside the box by design and must stay there"
+        );
+    }
+
+    /// A zero-length anchor offset makes `g8` (and `m1`) zero, so the
+    /// bubble chain divides by zero. The body must still be returned —
+    /// the cloud is not the part that failed.
+    #[test]
+    fn cloud_with_a_centred_anchor_keeps_its_body_and_drops_the_bubbles() {
+        let contours = PathKind::CloudCallout { adj1: 0, adj2: 0 }
+            .disjoint_contours(1_000, 1_000)
+            .expect("cloudCallout");
+        assert_eq!(contours.len(), 1, "body only, no degenerate bubbles");
+        assert!(contours[0].len() > 100);
+        for &(x, y) in &contours[0] {
+            assert!(
+                x.is_finite() && y.is_finite(),
+                "no NaN from the guide chain"
+            );
+        }
+    }
+
+    /// The apex must actually MOVE with `adj`. The old unit variant
+    /// passed every geometry test there was, because the geometry was
+    /// right -- it was the parameter that never arrived. So this asserts
+    /// the parameter's effect, not the shape.
+    ///
+    /// `lo_sd_ooxtheme`'s layout authors `adj=100000`, which is why the
+    /// taper widths there matched PowerPoint exactly while the apex sat
+    /// in the wrong column.
+    #[test]
+    fn triangle_apex_slides_across_the_top_edge_with_adj() {
+        let apex = |adj| {
+            PathKind::Triangle { adj }
+                .inset_polygon_points(1_000, 1_000)
+                .expect("triangle")[1]
+        };
+        // Local frame: -1 is the left edge, +1 the right.
+        assert!((apex(0).0 + 1.0).abs() < 1e-5, "adj=0 -> apex top-left");
+        assert!(apex(50_000).0.abs() < 1e-5, "adj=50000 -> apex centred");
+        assert!(
+            (apex(100_000).0 - 1.0).abs() < 1e-5,
+            "adj=100000 -> apex top-right"
+        );
+        // `pin 0 adj 100000`.
+        assert_eq!(apex(-20_000), apex(0), "negative pins to 0");
+        assert_eq!(apex(250_000), apex(100_000), "over-large pins to 100000");
+        // The base corners never move, whatever the apex does.
+        for adj in [0, 50_000, 100_000] {
+            let p = PathKind::Triangle { adj }
+                .inset_polygon_points(1_000, 1_000)
+                .expect("triangle");
+            assert_eq!(p.len(), 3);
+            assert_eq!((p[0], p[2]), ((-1.0, 1.0), (1.0, 1.0)), "base is fixed");
+            assert!((p[1].1 + 1.0).abs() < 1e-5, "apex rides the top edge");
+        }
+        // Pure `w` fraction: no `ss` term, so the local shape is the
+        // same on any box. This is what licenses the fixed fractions.
+        assert_eq!(
+            PathKind::Triangle { adj: 100_000 }.inset_polygon_points(4_000, 1_000),
+            PathKind::Triangle { adj: 100_000 }.inset_polygon_points(1_000, 4_000),
+            "triangle is aspect-ratio independent"
+        );
+    }
+
+    /// `rightArrow`/`leftArrow` likewise. `adj1` is an `h` fraction and
+    /// `adj2` an `ss` fraction under a `w`-over-`ss` ceiling, so the
+    /// dangerous case is a **wide** box where the two units diverge.
+    #[test]
+    fn arrow_shaft_and_head_follow_their_own_adjustments() {
+        let (w, h) = (4_000_i64, 1_000_i64);
+        let ra = |a1, a2| {
+            PathKind::RightArrow { adj1: a1, adj2: a2 }
+                .arrow_points(w, h)
+                .expect("rightArrow")
+        };
+        // Defaults reproduce the previously hardcoded shape exactly, so
+        // this change cannot have moved any already-correct instance.
+        let d = ra(50_000, 50_000);
+        let ss = w.min(h) as f64;
+        let k = 2.0 * ss * 50_000.0 / (100_000.0 * w as f64);
+        assert!(
+            (f64::from(d[1].0) - (1.0 - k)).abs() < 1e-5,
+            "default head length"
+        );
+        assert!(
+            (f64::from(d[0].1) + 0.5).abs() < 1e-5,
+            "default shaft half-height"
+        );
+        // adj1 drives shaft thickness only.
+        let thin = ra(20_000, 50_000);
+        assert!(
+            (f64::from(thin[0].1) + 0.2).abs() < 1e-5,
+            "adj1 -> +-a1/100000"
+        );
+        assert_eq!(thin[1].0, d[1].0, "adj1 must not move the head");
+        // adj2 drives head length only, in `ss` units -- a `w`-fraction
+        // misreading would be 4x off on this box.
+        let short = ra(50_000, 25_000);
+        let want = 1.0 - 2.0 * ss * 25_000.0 / (100_000.0 * w as f64);
+        assert!(
+            (f64::from(short[1].0) - want).abs() < 1e-5,
+            "adj2 is an ss fraction: got {} wanted {want}",
+            short[1].0
+        );
+        assert_eq!(short[0].1, d[0].1, "adj2 must not move the shaft");
+        // `maxAdj2 = */ 100000 w ss` lets a wide box exceed 100000.
+        let long = ra(50_000, 400_000);
+        assert!(
+            (f64::from(long[1].0) + 1.0).abs() < 1e-4,
+            "at the ceiling the head fills the box: {}",
+            long[1].0
+        );
+        // leftArrow mirrors it.
+        let la = PathKind::LeftArrow {
+            adj1: 50_000,
+            adj2: 25_000,
+        }
+        .arrow_points(w, h)
+        .expect("leftArrow");
+        assert!((f64::from(la[1].0) + want).abs() < 1e-5, "mirrored head");
+    }
+
+    #[test]
+    fn disjoint_contours_is_none_for_other_kinds_and_degenerate_boxes() {
+        assert!(PathKind::Rect.disjoint_contours(100, 100).is_none());
+        assert!(PathKind::Star8 { adj: 37_500 }
+            .disjoint_contours(100, 100)
+            .is_none());
+        assert!(PathKind::Sun { adj: 25_000 }
+            .disjoint_contours(0, 100)
+            .is_none());
+        assert!(PathKind::Sun { adj: 25_000 }
+            .disjoint_contours(100, -1)
+            .is_none());
+        // The disjoint kinds keep their own pieces: no single silhouette.
+        assert!(PathKind::Sun { adj: 25_000 }
+            .shadow_outline(100, 100)
+            .is_none());
+        assert!(PathKind::StripedRightArrow {
+            adj1: 50_000,
+            adj2: 50_000
+        }
+        .shadow_outline(100, 100)
+        .is_none());
     }
 
     /// A straight segment encoded as a cubic must have its control points
@@ -4836,6 +6589,223 @@ mod tests {
         );
     }
 
+    /// At the default `adj` the guide chain collapses exactly:
+    /// `sw·cos45° = wd2·√2·cos45° = wd2`, so the point lands **on the
+    /// box's top-right corner** and both quadratics degenerate to
+    /// straight lines. Pins that exact cancellation — an implementation
+    /// that carried `√2` and `cos45°` as separately-rounded table values
+    /// would land a few millionths off and this asserts it does not.
+    #[test]
+    fn teardrop_default_point_lands_exactly_on_the_box_corner() {
+        for (w, h) in [(1_000_i64, 1_000_i64), (1_357_322, 1_285_884)] {
+            let pts = PathKind::Teardrop { adj: 100_000 }
+                .teardrop_points(w, h)
+                .expect("outline");
+            assert!(
+                pts.iter()
+                    .any(|&(x, y)| (x - 1.0).abs() < 1e-6 && (y + 1.0).abs() < 1e-6),
+                "at {w}x{h} the default point must sit exactly on (1,-1)"
+            );
+            for &(x, y) in &pts {
+                assert!(
+                    (-1.001..=1.001).contains(&x) && (-1.001..=1.001).contains(&y),
+                    "teardrop vertex ({x}, {y}) escapes its box"
+                );
+            }
+        }
+        // A larger adj deliberately pushes the point outside the box --
+        // ECMA pins at 200000, not at the box edge.
+        let far = PathKind::Teardrop { adj: 200_000 }
+            .teardrop_points(1_000, 1_000)
+            .expect("outline");
+        assert!(
+            far.iter().any(|&(x, _)| x > 1.5),
+            "adj above the neutral 100000 must push the point outside"
+        );
+    }
+
+    /// The body must stop at the top rim's **lower** arc, leaving the lid
+    /// to cover the rest — that split is why the lid reads as a lit
+    /// surface rather than a seam. Asserted as: the body's topmost vertex
+    /// sits at the rim ellipse's centre height, while the lid reaches a
+    /// full `ry` above it.
+    #[test]
+    fn can_body_stops_at_the_rim_centre_and_the_lid_covers_the_rest() {
+        let [body, lid] = PathKind::Can { adj: 25_000 }
+            .can_faces(857_256, 1_714_512)
+            .expect("faces");
+        let body_top = body.iter().fold(f32::MAX, |m, &(_, y)| m.min(y));
+        let lid_top = lid.iter().fold(f32::MAX, |m, &(_, y)| m.min(y));
+        assert!(
+            lid_top < body_top - 1e-3,
+            "the lid must reach above the body's own top ({lid_top} vs {body_top})"
+        );
+        // ss = w here, so y1 = w*25000/200000 = w/8 and ry = 2*y1/h.
+        #[allow(clippy::cast_precision_loss)]
+        let ry = 2.0 * (857_256.0_f64 / 8.0) / 1_714_512.0;
+        assert!(
+            (f64::from(lid_top) - (f64::from(body_top) - ry)).abs() < 1e-3,
+            "the lid must clear the body's top by exactly one rim semi-axis"
+        );
+        assert!(
+            body.iter().any(|&(_, y)| y > 0.99),
+            "the body must reach the bottom edge"
+        );
+    }
+
+    /// The invariant that makes a silhouette shadow possible at all.
+    /// Arc-built outlines carry coincident vertices at every arc join by
+    /// construction; a zero-length edge has no normal, so
+    /// `polygon_offset_geometry` rejects the whole polygon and the shadow
+    /// silently falls back to a rectangle. That is exactly how `teardrop`
+    /// failed — its outline was correct and its shadow was still a box.
+    #[test]
+    fn shadow_outline_has_no_zero_length_edges() {
+        let kinds = [
+            PathKind::Teardrop { adj: 100_000 },
+            PathKind::Plaque { adj: 16_667 },
+            PathKind::Pie {
+                st_ang: 0,
+                en_ang: 16_200_000,
+            },
+            PathKind::Donut { adj: 25_000 },
+            PathKind::Funnel,
+            PathKind::NoSmoking { adj: 18_750 },
+            PathKind::BlockArc {
+                st_ang: 10_800_000,
+                i_st_ang: 0,
+                adj3: 25_000,
+            },
+            PathKind::FlowChartMagneticDisk,
+        ];
+        for kind in kinds {
+            let pts = kind.shadow_outline(1_357_322, 1_285_884).expect("outline");
+            assert!(pts.len() >= 3, "{kind:?} degenerate");
+            for i in 0..pts.len() {
+                let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+                let d = ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt();
+                assert!(
+                    d > 1e-6,
+                    "{kind:?} has a zero-length edge at vertex {i}: {a:?} -> {b:?}"
+                );
+            }
+        }
+    }
+
+    /// The fix must be **general**, not fitted to the presets this branch
+    /// authored. These four are untouched by it and must still get a real
+    /// silhouette rather than the rectangular fallback.
+    #[test]
+    fn shadow_outline_covers_presets_this_branch_did_not_author() {
+        for kind in [
+            PathKind::Diamond,
+            PathKind::Triangle { adj: 50_000 },
+            PathKind::Pentagon,
+            PathKind::FlowChartPunchedCard,
+        ] {
+            let pts = kind.shadow_outline(1_000, 1_000).expect("outline");
+            assert!(pts.len() >= 3, "{kind:?} must have a real silhouette");
+            // Whichever accessor the kind fills through -- `triangle`
+            // moved to the `adj`-aware one when it stopped discarding
+            // its adjustment, and the property under test is that the
+            // shadow follows the fill, not which table holds it.
+            let fill = kind
+                .polygon_points()
+                .map(<[(f32, f32)]>::to_vec)
+                .or_else(|| kind.inset_polygon_points(1_000, 1_000))
+                .expect("a fill outline");
+            assert_eq!(
+                pts, fill,
+                "{kind:?}'s shadow must follow the same vertices it fills"
+            );
+        }
+    }
+
+    /// Extending, not replacing: the kinds with a dedicated ring path
+    /// must stay on it. `Ellipse`/`SmileyFace` get true elliptical rings,
+    /// which are exact and better than any polygon approximation.
+    #[test]
+    fn shadow_outline_is_none_for_kinds_that_keep_their_own_rings() {
+        for kind in [
+            PathKind::Rect,
+            PathKind::Ellipse,
+            PathKind::RoundRect {
+                radius_pct1000: 16_667,
+            },
+            PathKind::SmileyFace { adj: 4_653 },
+            PathKind::CurvedConnector2,
+            PathKind::Bevel { adj: 12_500 },
+            PathKind::Can { adj: 25_000 },
+        ] {
+            assert_eq!(
+                kind.shadow_outline(1_000, 1_000),
+                None,
+                "{kind:?} must keep its existing shadow path"
+            );
+        }
+    }
+
+    /// Exactly **one** tail, on the edge facing the anchor, reaching out
+    /// to it — the property the eight `?:` guides exist to produce.
+    ///
+    /// Driven through all four quadrants *and* both sides of the
+    /// `dz = |dyPos| - |dxPos·h/w|` diagonal test, because that term
+    /// decides whether the tail leaves a horizontal or a vertical edge
+    /// and is the branch a single-anchor test would leave unexercised —
+    /// the same class of silent gap as the zero-length-edge bug.
+    #[test]
+    fn wedge_callout_grows_exactly_one_tail_toward_its_anchor() {
+        const W: i64 = 1_285_884;
+        const H: i64 = 785_818;
+        // (adj1, adj2): four quadrants, each once "beyond the diagonal"
+        // (tail on top/bottom) and once not (tail on left/right).
+        for &(a1, a2) in &[
+            (-85_934_i32, 114_945_i32),
+            (-18_482, 168_665),
+            (90_000, 120_000),
+            (90_000, -120_000),
+            (-90_000, -120_000),
+            (150_000, 20_000),
+            (-150_000, 20_000),
+        ] {
+            let pts = PathKind::WedgeRoundRectCallout {
+                adj1: a1,
+                adj2: a2,
+                adj3: 16_667,
+            }
+            .arc_outline_points(W, H)
+            .expect("outline");
+            // The anchor in the local frame.
+            let (ax, ay) = (
+                2.0 * (0.5 + f64::from(a1) / 100_000.0) - 1.0,
+                2.0 * (0.5 + f64::from(a2) / 100_000.0) - 1.0,
+            );
+            // Exactly one vertex should sit at the anchor.
+            let hits = pts
+                .iter()
+                .filter(|&&(x, y)| {
+                    (f64::from(x) - ax).abs() < 1e-3 && (f64::from(y) - ay).abs() < 1e-3
+                })
+                .count();
+            assert_eq!(
+                hits, 1,
+                "adj1={a1} adj2={a2}: expected exactly one tail tip at \
+                 ({ax:.3}, {ay:.3}), found {hits}"
+            );
+            // And no *other* vertex may stray outside the box: the tail
+            // tip is the only thing allowed out.
+            let strays = pts
+                .iter()
+                .filter(|&&(x, y)| !(-1.001..=1.001).contains(&x) || !(-1.001..=1.001).contains(&y))
+                .count();
+            assert!(
+                strays <= 1,
+                "adj1={a1} adj2={a2}: {strays} vertices outside the box, \
+                 only the tail tip may be"
+            );
+        }
+    }
+
     #[test]
     fn arc_outline_points_is_none_for_other_kinds_and_degenerate_boxes() {
         let p = PathKind::Plaque { adj: 16_667 };
@@ -4844,6 +6814,47 @@ mod tests {
         assert_eq!(p.polygon_points(), None);
         assert_eq!(PathKind::Diamond.arc_outline_points(10, 10), None);
         assert_eq!(PathKind::Donut { adj: 1 }.arc_outline_points(10, 10), None);
+    }
+
+    /// The slash's lean must equal `crAng - 90°` **in EMU**, measured
+    /// between the midpoints of its top and bottom edges. Pins the guide
+    /// chain's whole point — `xadj2 = tan hd2 cadj2` derives an *x*
+    /// offset from the box's *height*, so the lean only comes out right
+    /// if that `h`-in-`x` cross term is carried. Checked at two aspect
+    /// ratios and both extremes of the pin range, including the negative
+    /// lean that takes the other branch of all three `?:` guides.
+    #[test]
+    fn math_not_equal_slash_leans_by_cr_ang_minus_ninety_degrees() {
+        for (w, h) in [(2_000_264_i64, 785_818_i64), (900_000, 900_000)] {
+            for (adj2, want_deg) in [(6_600_000, 20.0_f64), (4_200_000, -20.0), (5_400_000, 0.0)] {
+                let pts = PathKind::MathNotEqual {
+                    adj1: 23_520,
+                    adj2,
+                    adj3: 11_760,
+                }
+                .inset_polygon_points(w, h)
+                .expect("outline");
+                #[allow(clippy::cast_precision_loss)]
+                let (wd2, hd2) = (w as f64 / 2.0, h as f64 / 2.0);
+                let emu = |i: usize| {
+                    (
+                        f64::from(pts[i].0) * wd2 + wd2,
+                        f64::from(pts[i].1) * hd2 + hd2,
+                    )
+                };
+                // Path positions 2,3 are the slash's top edge; 12,13 its
+                // bottom edge (see the source path order).
+                let (t0, t1, b0, b1) = (emu(2), emu(3), emu(12), emu(13));
+                let top = ((t0.0 + t1.0) / 2.0, (t0.1 + t1.1) / 2.0);
+                let bot = ((b0.0 + b1.0) / 2.0, (b0.1 + b1.1) / 2.0);
+                let got = (top.0 - bot.0).atan2(bot.1 - top.1).to_degrees();
+                assert!(
+                    (got - want_deg).abs() < 0.6,
+                    "at {w}x{h} adj2={adj2}: slash leans {got:.2} deg, expected \
+                     {want_deg} (crAng - 90)"
+                );
+            }
+        }
     }
 
     #[test]
@@ -5418,7 +7429,10 @@ mod tests {
             PathKind::Rect,
             PathKind::Ellipse,
             PathKind::Diamond,
-            PathKind::RightArrow,
+            PathKind::RightArrow {
+                adj1: 50_000,
+                adj2: 50_000,
+            },
             PathKind::CurvedConnector2,
             PathKind::Snip1Rect { adj: 16_667 },
         ] {
