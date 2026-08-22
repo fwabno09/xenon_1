@@ -4,6 +4,125 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-forty-seventh run** (branch `fleet/group2`, `a:custGeom`
+  Bezier curves — stage 1 of general curve support): `lo_sd_cshapes` goes
+  from **96 to 105** resolved shapes, the number predicted from a census
+  before the wiring was written.
+
+  **The slice was cut on the dependency, not the op family.** `a:arcTo`
+  needs the ellipse-arc machinery (`PathKind::ellipse_arc_local_at`)
+  built on `fleet/group1` and not present here; `a:cubicBezTo` and
+  `a:quadBezTo` need no trig at all. Beziers are also the *bigger*
+  corpus win — 125 `custGeom` shapes across five fixtures against
+  `arcTo`'s 62 — so they ship now and `arcTo` composes onto Group 1's
+  accessor after the merge rather than being invented twice.
+
+  **What changed**: `cust_geom_kind` walks `a:cubicBezTo`/`a:quadBezTo`
+  alongside `a:lnTo`, flattening each into `CUSTOM_CURVE_CHORDS` straight
+  chords appended to the current contour. Evaluated as the Bernstein form
+  scaled by `n^3`, exact integer arithmetic widened to `i128` before a
+  single `round_emu` (B.46's one rounding site) — no `f64` anywhere on
+  the path, so the outline is bit-identical on every platform. A
+  `quadBezTo` is **degree-elevated to the exact cubic** rather than given
+  its own evaluator: with `c1 = (p0+2c)/3` and `c2 = (p2+2c)/3` the cubic
+  Bernstein polynomial reduces algebraically to the quadratic's own form
+  pointwise, and the two thirds cancel against the cubic's own `3u^2 t`
+  and `3ut^2` coefficients so nothing is ever divided by 3. This is
+  **exact, not an approximation** — `quad_bez_degree_elevation_is_exact_
+  not_approximate` pins it against an independent integer evaluation of
+  `u^2 p0 + 2ut c + t^2 p2`, to the last unit, so nobody later "improves"
+  it into a bespoke quadratic evaluator believing it was a shortcut.
+
+  **`CUSTOM_CURVE_CHORDS = 8`, measured rather than chosen.**
+  `lo_sd_cshapes` rendered against ground truth at 2/4/6/8/12/16 chords:
+
+  | chords |  2   |  4   |  6   | **8** |  12  |  16  |
+  |--------|------|------|------|-------|------|------|
+  | score  |12.28 |12.04 |11.93 |**11.91**|11.90|12.15 |
+  | SSIM   |.8169 |.8189 |.8206 |**.8210**|.8211|.8175 |
+
+  Fidelity saturates at 8; 12 differs by 0.01 score and 0.0001 SSIM,
+  which is noise. **16 is measurably worse, and the reason matters**: at
+  16 chords `curvedConnector5` needs 65 vertices and `doubleWave` 66,
+  both crossing `CUSTOM_POLYGON_MAX_POINTS`, so they stop resolving and
+  fall back to bounding boxes — resolved shapes drop 105 to 103.
+  Subdividing more finely buys smoothness on the curves that still fit
+  and pays for it with whole shapes.
+
+  **Result**: `lo_sd_cshapes` score **13.17 -> 11.91**, SSIM
+  **0.8028 -> 0.8210**, spurious 20.38% -> **17.95%**, mean abs
+  9.158 -> **8.211**. `lo_sd_slide-sections` 16.50 -> **15.96**, SSIM
+  0.7924 -> **0.7954**, spurious 31.29% -> **28.47%**. Group over 93
+  measurable fixtures: mean SSIM 0.9411 -> **0.9413**, mean abs
+  8.901 -> **8.889**. **2 improved, 0 regressed, 91 byte-identical.**
+
+  `slide-sections` showed a **split signal** — coverage 95.94% ->
+  95.82% while spurious fell 31.29% -> 28.47% — so the render was
+  inspected rather than the number trusted. It is the expected direction:
+  replacing a bounding box with true curve geometry removes ink
+  PowerPoint does not have (spurious down 2.8 points) at the cost of a
+  0.12-point dip in over-coverage, and SSIM confirms the net. The faint
+  circles behind each numeral are newly resolved curve shapes the
+  ground truth has and we previously missed.
+
+  **A real bug the exactness test caught: double rounding.** Flattening
+  first rounded each vertex to a whole authored unit and then rounded
+  again converting to an x100_000 fraction. On a small path box — `bevel`
+  declares `h="900"` — the intermediate quantum is 0.11% of the shape,
+  enough to pull a vertex visibly off its own curve, and it made the
+  exactness assertion fail by 56 units. The fraction is now rounded
+  **once**, straight from the exact unreduced rational
+  `num * 100_000 / (n^3 * box)`. B.46's one-rounding-site rule is exactly
+  this, and a test that asserted an *algebraic identity* rather than a
+  recorded run is what surfaced it.
+
+  **ARCHITECTURAL FINDING — the vertex cap, not the curve math, is the
+  real blocker, and it now bounds quality as well as coverage.** These
+  are the measured numbers for the scheduled side-table refactor:
+
+  * `PathKind` is `Copy` with an inline `[(i32, i32); 64]`.
+    `lo_sd_slide-sections` contains a shape with **288 `cubicBezTo`** in
+    it (three more at 194) — over 1000 vertices at any flattening. Those
+    are that fixture's headline content, the three large numeral
+    outlines, and they still paint as bounding boxes.
+  * Corpus-wide, at 8 chords only **68 of 128** Bezier-bearing `custGeom`
+    shapes fit within 64 vertices. Raising the cap to 128 puts `PathKind`
+    at **1069 bytes** (1.9x today) and still does not reach.
+  * The 16-chord regression above is the same cap costing *fidelity*: it
+    forces the flattening constant down to protect shape count.
+
+  The fix is to move the vertex data out of `PathKind` into an
+  `ObjectId`-keyed side table, leaving `PathKind` small and `Copy`. That
+  touches scene/render plumbing all three agents are in, so it is
+  scheduled as its own task after the integration branch lands rather
+  than taken mid-flight.
+
+  **Seam for after Group 1's merge, unchanged and now larger**: `arcTo`
+  is **48** shapes in `lo_sd_cshapes` — the single largest remaining
+  block — and composes onto `ellipse_arc_local_at`; the **10**
+  genuine-hole shapes still need `fill_quad_polygon_multi`. Both land
+  from one merge. Group 1's measured `PathShadeTier`/`path_shade_fill`
+  will also supersede this module's `norm` placeholder for
+  `darken`/`lighten`/`lightenLess`, lighting up `cube` and `bevel`'s
+  remaining flat faces at no further cost here.
+
+  Remaining `lo_sd_cshapes` blockers, accounted for exactly: 48 `arcTo`,
+  16 an unsupported guide op (`at2`/`ln` — deliberately declined, since
+  15 of those 16 are *also* curve-blocked so implementing an integer
+  `atan2` today would unlock exactly one shape), 10 holes, 4 over the
+  vertex capacity, 3 single degenerate contours.
+
+  **Tests**: 2 new `shape_kind` unit tests (cubic flattening checked
+  against an independently computed Bernstein evaluation, not a recorded
+  run; and the quadratic elevation's exactness), plus the out-of-scope
+  test retargeted from "curves" to `arcTo` and a new malformed-curve case
+  (a `cubicBezTo` carrying 2 of its 3 points fails the shape rather than
+  borrowing the next op's point and drawing a plausible wrong curve).
+  `render_e2e`'s prediction assertion now asserts **105** and documents
+  that the count is insensitive to `CUSTOM_CURVE_CHORDS` across 4/6/8/12.
+  core --lib **805/805**, raster --lib 237/237, render_e2e 91 passed with
+  the 4 documented pre-existing failures (7 across the workspace, per the
+  previous entry).
 - **Hundred-forty-sixth run** (branch `fleet/group2`, multi-sub-path
   `a:custGeom`): `lo_sd_cshapes` goes from **72 to 96** resolved shapes —
   again the number predicted from a census *before* the code was written,

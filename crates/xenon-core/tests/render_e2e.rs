@@ -10519,15 +10519,20 @@ fn b9_guide_evaluator_resolves_the_predicted_custom_polygons_on_cshapes() {
         .filter(|(_, k)| matches!(k, xenon_raster::scene::PathKind::CustomPolygon { .. }))
         .count();
     assert_eq!(
-        polygons, 96,
-        "B.9 evaluator must resolve the 96 straight-segment custGeom \
-         shapes this fixture's own census predicts: 72 before multi-\
-         sub-path support, plus the 24 multi-`<a:path>` shapes it adds. \
-         The remaining 90 are accounted for exactly -- 60 curves, 16 an \
-         unsupported guide op, 10 a filled sub-path with more than one \
-         contour (a real hole, which needs the nonzero-winding fill \
-         built on `fleet/group1`), 3 a single degenerate contour, and 1 \
-         (`actionButtonMovie`, 65 vertices) over the measured capacity"
+        polygons, 105,
+        "the census predicts exactly 105 resolved custGeom shapes: 72 \
+         from the B.9 guide evaluator, +24 from multi-`<a:path>` support, \
+         +9 from Bezier flattening. This count is deliberately \
+         INSENSITIVE to CUSTOM_CURVE_CHORDS -- it is 105 at 4, 6, 8 and \
+         12 chords per curve, because every shape the curves unlock sits \
+         far under the vertex cap and every shape over the cap is over it \
+         at 4 chords too -- so this assertion pins a real property rather \
+         than whichever constant happened to be chosen. The remaining 81 \
+         are accounted for exactly: 48 `arcTo` (needs the ellipse \
+         machinery on `fleet/group1`), 16 an unsupported guide op, 10 a \
+         filled sub-path with more than one contour (a real hole, needing \
+         the nonzero-winding fill also on `fleet/group1`), 3 a single \
+         degenerate contour, and 4 over the vertex capacity"
     );
 
     // Every resolved polygon must be a real polygon: every contour within

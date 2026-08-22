@@ -44,6 +44,7 @@
 use xenon_model::object_id::ObjectId;
 use xenon_model::tree::{ShapeNode, ShapeTree};
 use xenon_layout::guides::Guides;
+use xenon_layout::math::round_emu;
 use xenon_raster::scene::{
     CustomContour, PathFillMode, PathKind, CUSTOM_POLYGON_MAX_CONTOURS, CUSTOM_POLYGON_MAX_POINTS,
 };
@@ -442,7 +443,9 @@ pub fn shape_path_kind(sp_pr_bag: &UnknownBag) -> PathKind {
 /// `<a:path>` sub-paths, each carrying its own `fill`
 /// ([`PathFillMode`]) and `stroke` attributes. Within a sub-path each
 /// `a:moveTo` opens a **contour** that runs until the next `a:moveTo`;
-/// only `a:moveTo`/`a:lnTo`/`a:close` are in scope. The result is a
+/// `a:lnTo`, `a:cubicBezTo` and `a:quadBezTo` extend it, the latter two
+/// flattened into [`CUSTOM_CURVE_CHORDS`] straight chords apiece. The
+/// result is a
 /// [`PathKind::CustomPolygon`] carrying every contour plus the sub-path
 /// it belongs to ([`CustomContour`] documents why that grouping is
 /// load-bearing and not merely bookkeeping).
@@ -450,7 +453,15 @@ pub fn shape_path_kind(sp_pr_bag: &UnknownBag) -> PathKind {
 /// Returns `None` — the caller's pre-existing honest
 /// [`PathKind::Rect`] bounding-box fallback — rather than guessing, for:
 ///
-/// * `a:arcTo`/`a:cubicBezTo`/`a:quadBezTo` curve ops.
+/// * `a:arcTo` — the one curve op still out of scope. It needs the
+///   ellipse-arc machinery (`PathKind::ellipse_arc_local_at`) built on
+///   `fleet/group1`, and duplicating that here rather than composing
+///   onto it would be inventing the same thing twice. 48 shapes in
+///   `lo_sd_cshapes.pptx` wait on it — the largest remaining block.
+/// * A curve op whose `<a:pt>` child count is not the 3 (`cubicBezTo`)
+///   or 2 (`quadBezTo`) ECMA requires; reading past the op's own element
+///   would silently borrow the next op's point and draw a plausible
+///   wrong curve.
 /// * **A sub-path that both fills and carries more than one contour.**
 ///   That is a genuine hole: nonzero winding has to cancel its contours
 ///   against each other, which needs the multi-contour fill primitive
@@ -604,9 +615,13 @@ pub fn cust_geom_kind(sp_pr_bag: &UnknownBag, ext_emu: (i64, i64)) -> Option<Pat
     // independent overlay. `CustomContour::sub` records which, so the
     // two stay distinguishable downstream (that type's own doc comment
     // has the measured evidence for why the distinction is real).
-    // Stored as x100_000 fractions of each contour's OWN sub-path box, so
-    // one flat list stays meaningful across sub-paths whose boxes differ.
-    let mut pts: Vec<(i32, i32)> = Vec::new();
+    // Each entry is the point in BOTH spaces: its raw `ST_Coordinate`
+    // value, and its x100_000 fraction of the contour's OWN sub-path box.
+    // The fraction is what ships; the raw value is what Bezier flattening
+    // needs, since a curve's control points must be interpolated in the
+    // authored space rather than in per-sub-path fractions. Carrying them
+    // in one vector is what keeps them from drifting out of step.
+    let mut pts: Vec<PathVertex> = Vec::new();
     let mut contours: Vec<CustomContour> = Vec::new();
     // `flush!` resets the per-contour state after recording a contour,
     // which the *last* flush of each sub-path never reads again. That is
@@ -616,6 +631,11 @@ pub fn cust_geom_kind(sp_pr_bag: &UnknownBag, ext_emu: (i64, i64)) -> Option<Pat
     for (sub_ix, &(tag, body_start, body_end)) in subpaths.iter().enumerate() {
         let (w, h) = resolve_box(tag)?;
         let guides = build_guides(w, h)?;
+        // This sub-path's own raw -> fraction conversion, closed over its
+        // own box (see `resolve_box`: the box is per-`<a:path>`).
+        let to_frac = move |p: (i64, i64)| -> Option<(i32, i32)> {
+            Some((frac(p.0, w)?, frac(p.1, h)?))
+        };
         let fill = match extract_own_attr(text, tag, "fill").as_deref() {
             None | Some("norm") => PathFillMode::Norm,
             Some("none") => PathFillMode::None,
@@ -688,17 +708,20 @@ pub fn cust_geom_kind(sp_pr_bag: &UnknownBag, ext_emu: (i64, i64)) -> Option<Pat
             if name_rest.starts_with("moveTo") {
                 flush!();
                 let (pt, after) = read_pt(body, tag_start, &guides)?;
-                pts.push((frac(pt.0, w)?, frac(pt.1, h)?));
+                pts.push((pt, to_frac(pt)?));
                 open = true;
                 cur_len = 1;
                 idx = after;
-            } else if name_rest.starts_with("lnTo") {
+            } else if name_rest.starts_with("lnTo")
+                || name_rest.starts_with("cubicBezTo")
+                || name_rest.starts_with("quadBezTo")
+            {
                 if !open {
-                    return None; // lnTo with no current point.
+                    return None; // a draw op with no current point.
                 }
                 if cur_closed {
                     // ECMA-376: `a:close` resets the current point to the
-                    // START of the figure it closed, so an `lnTo` after a
+                    // START of the figure it closed, so a draw op after a
                     // `close` is not malformed -- it begins a new contour
                     // from that start point. All six occurrences in this
                     // corpus are the `accentCallout*`/`accentBorderCallout*`
@@ -712,10 +735,33 @@ pub fn cust_geom_kind(sp_pr_bag: &UnknownBag, ext_emu: (i64, i64)) -> Option<Pat
                     open = true;
                     cur_len = 1;
                 }
-                let (pt, after) = read_pt(body, tag_start, &guides)?;
-                pts.push((frac(pt.0, w)?, frac(pt.1, h)?));
-                cur_len += 1;
-                idx = after;
+                // The curve ops start from the path's existing current
+                // point, which is the last vertex recorded.
+                let p0 = pts.last()?.0;
+                if name_rest.starts_with("lnTo") {
+                    let (pt, after) = read_pt(body, tag_start, &guides)?;
+                    pts.push((pt, to_frac(pt)?));
+                    cur_len += 1;
+                    idx = after;
+                } else if name_rest.starts_with("cubicBezTo") {
+                    let ([c1, c2, p3], after) =
+                        read_op_pts::<3>(body, tag_start, "cubicBezTo", &guides)?;
+                    flatten_cubic(p0, c1, c2, p3, (w, h), &mut pts)?;
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    {
+                        cur_len += CUSTOM_CURVE_CHORDS as usize;
+                    }
+                    idx = after;
+                } else {
+                    let ([c, p2], after) =
+                        read_op_pts::<2>(body, tag_start, "quadBezTo", &guides)?;
+                    flatten_quad(p0, c, p2, (w, h), &mut pts)?;
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    {
+                        cur_len += CUSTOM_CURVE_CHORDS as usize;
+                    }
+                    idx = after;
+                }
             } else if name_rest.starts_with("close") {
                 if !open || cur_closed {
                     return None;
@@ -776,8 +822,8 @@ pub fn cust_geom_kind(sp_pr_bag: &UnknownBag, ext_emu: (i64, i64)) -> Option<Pat
     // against its own sub-path's box, which is the whole point of
     // `resolve_box` being inside the loop.
     let mut arr = [(0i32, 0i32); CUSTOM_POLYGON_MAX_POINTS];
-    for (slot, &p) in arr.iter_mut().zip(pts.iter()) {
-        *slot = p;
+    for (slot, &(_, f)) in arr.iter_mut().zip(pts.iter()) {
+        *slot = f;
     }
     let mut carr = [CustomContour::default(); CUSTOM_POLYGON_MAX_CONTOURS];
     for (slot, &c) in carr.iter_mut().zip(contours.iter()) {
@@ -805,6 +851,200 @@ fn find_path_element(text: &str, from: usize) -> Option<usize> {
         }
     }
     None
+}
+
+/// One `a:custGeom` path vertex in both spaces at once: its raw authored
+/// `ST_Coordinate` value, and its x100_000 fraction of the owning
+/// sub-path's own `<a:path w= h=>` box.
+///
+/// Both are carried because they serve different consumers -- the
+/// fraction is what ships in [`PathKind::CustomPolygon`], while Bezier
+/// flattening has to interpolate control points in the authored space
+/// (a per-sub-path fraction is the wrong space to curve through, and
+/// sub-paths in one shape genuinely use different boxes). Keeping them
+/// in one tuple is what stops the two lists drifting out of step.
+type PathVertex = ((i64, i64), (i32, i32));
+
+/// How many straight chords each `a:cubicBezTo`/`a:quadBezTo` is
+/// flattened into.
+///
+/// **Measured, not chosen.** `lo_sd_cshapes.pptx` rendered against its
+/// PowerPoint ground truth at 2/4/6/8/12/16 chords per curve:
+///
+/// | chords |  2   |  4   |  6   |  *8*  |  12  |  16  |
+/// |--------|------|------|------|-------|------|------|
+/// | score  |12.28 |12.04 |11.93 |*11.91*|11.90 |12.15 |
+/// | SSIM   |.8169 |.8189 |.8206 |*.8210*|.8211 |.8175 |
+///
+/// Fidelity saturates at 8 — 12 differs by 0.01 score and 0.0001 SSIM,
+/// which is noise — so 8 is the smallest value that costs nothing.
+///
+/// **16 is measurably WORSE, and the reason is worth keeping.** At 16
+/// chords `curvedConnector5` needs 65 vertices and `doubleWave` 66,
+/// both crossing [`xenon_raster::scene::CUSTOM_POLYGON_MAX_POINTS`], so
+/// they stop resolving and fall back to their bounding boxes — resolved
+/// shapes drop 105 to 103. Subdividing more finely buys smoothness on
+/// the curves that still fit and pays for it with whole shapes. The
+/// vertex cap therefore bounds achievable *quality*, not just shape
+/// count, which is the strongest argument for moving this vertex data
+/// out of `PathKind` into an `ObjectId`-keyed side table (see
+/// `docs/PROGRESS.md`).
+///
+/// The count of *resolved shapes* is deliberately insensitive to this
+/// constant across its usable range: 105 at 4, 6, 8 and 12, because
+/// every shape this slice unlocks sits far under the cap and every shape
+/// over the cap is over it at 4 chords too. That is why `render_e2e`'s
+/// prediction assertion pins a real property rather than baking in
+/// whichever number was chosen here.
+const CUSTOM_CURVE_CHORDS: i64 = 8;
+
+/// Flatten one cubic Bezier into [`CUSTOM_CURVE_CHORDS`] straight chords,
+/// appending the chord *endpoints* (`t = 1/n .. 1`) — the start point is
+/// the path's existing current point and is already recorded.
+///
+/// Evaluated as the Bernstein form scaled by `n^3` so the whole
+/// computation is exact integer arithmetic, widened to `i128` before the
+/// single divide through [`round_emu`] (App K B.46's one rounding site).
+/// No `f64` touches this path, so the flattened outline is bit-identical
+/// on every platform.
+fn flatten_cubic(
+    p0: (i64, i64),
+    c1: (i64, i64),
+    c2: (i64, i64),
+    p3: (i64, i64),
+    (w, h): (i64, i64),
+    out: &mut Vec<PathVertex>,
+) -> Option<()> {
+    let n = i128::from(CUSTOM_CURVE_CHORDS);
+    let n3 = n * n * n;
+    for k in 1..=CUSTOM_CURVE_CHORDS {
+        let k = i128::from(k);
+        let u = n - k;
+        let num = |a: i64, b: i64, c: i64, d: i64| -> i128 {
+            u * u * u * i128::from(a)
+                + 3 * u * u * k * i128::from(b)
+                + 3 * u * k * k * i128::from(c)
+                + k * k * k * i128::from(d)
+        };
+        push_curve_point(
+            num(p0.0, c1.0, c2.0, p3.0),
+            num(p0.1, c1.1, c2.1, p3.1),
+            n3,
+            (w, h),
+            out,
+        )?;
+    }
+    Some(())
+}
+
+/// Record one flattened curve vertex from its exact unreduced numerators.
+///
+/// The fraction is rounded **once**, straight from the exact rational
+/// `num * 100_000 / (den * box)`. Rounding to a whole authored unit first
+/// and scaling that would round twice, and on a small path box (`bevel`
+/// declares `h="900"`) the intermediate quantum is 0.11% of the shape —
+/// enough to pull a vertex visibly off its own curve. App K B.46's rule
+/// is one rounding site per value, and this is why.
+///
+/// The raw value keeps its own separate rounding because it feeds the
+/// next curve's start point; that is exact regardless, since at the final
+/// chord the numerator is `den * endpoint` and divides through cleanly.
+fn push_curve_point(
+    num_x: i128,
+    num_y: i128,
+    den: i128,
+    (w, h): (i64, i64),
+    out: &mut Vec<PathVertex>,
+) -> Option<()> {
+    let frac_of = |num: i128, box_: i64| -> Option<i32> {
+        let scaled = num.checked_mul(100_000)?;
+        i32::try_from(round_emu(scaled, den.checked_mul(i128::from(box_))?)).ok()
+    };
+    let raw = (round_emu(num_x, den), round_emu(num_y, den));
+    out.push((raw, (frac_of(num_x, w)?, frac_of(num_y, h)?)));
+    Some(())
+}
+
+/// Flatten one **quadratic** Bezier by degree-elevating it to the cubic
+/// that traces the identical curve, then reusing [`flatten_cubic`].
+///
+/// **This elevation is EXACT, not an approximation — do not "improve" it
+/// into a bespoke quadratic evaluator.** Every quadratic Bezier *is* a
+/// cubic one: with `c1 = (p0 + 2c)/3` and `c2 = (p2 + 2c)/3` the cubic
+/// Bernstein polynomial reduces algebraically to the quadratic's own
+/// `u^2 p0 + 2ut c + t^2 p2`, pointwise for every `t`, with no error term
+/// (the same identity `crate::render`'s `stroke_open_contour` already
+/// relies on to send straight segments through a cubic path builder, and
+/// the one `PathKind::smiley_mouth_points` uses for the smiley's mouth).
+///
+/// The two thirds are never actually divided out: `3 * c1 = p0 + 2c`
+/// cancels against the cubic's own `3u^2 t` coefficient, so the elevated
+/// controls are passed pre-multiplied and the evaluation stays integral
+/// with a single rounding at the end.
+fn flatten_quad(
+    p0: (i64, i64),
+    c: (i64, i64),
+    p2: (i64, i64),
+    (w, h): (i64, i64),
+    out: &mut Vec<PathVertex>,
+) -> Option<()> {
+    let n = i128::from(CUSTOM_CURVE_CHORDS);
+    let n3 = n * n * n;
+    for k in 1..=CUSTOM_CURVE_CHORDS {
+        let k = i128::from(k);
+        let u = n - k;
+        // u^3*p0 + u^2*k*(p0 + 2c) + u*k^2*(p2 + 2c) + k^3*p2 -- the
+        // cubic above with its two 3s cancelled against the elevated
+        // controls' own denominators. Factoring `u + k = n` out of this
+        // collapses it to `n * (u^2 p0 + 2uk c + k^2 p2)`, i.e. exactly
+        // `n` times the quadratic's own Bernstein form over `n^2` -- the
+        // algebraic identity that makes the elevation exact, and the one
+        // `quad_bez_degree_elevation_is_exact_not_approximate` checks.
+        let num = |a: i64, m: i64, b: i64| -> i128 {
+            let (a, m, b) = (i128::from(a), i128::from(m), i128::from(b));
+            u * u * u * a + u * u * k * (a + 2 * m) + u * k * k * (b + 2 * m) + k * k * k * b
+        };
+        push_curve_point(
+            num(p0.0, c.0, p2.0),
+            num(p0.1, c.1, p2.1),
+            n3,
+            (w, h),
+            out,
+        )?;
+    }
+    Some(())
+}
+
+/// Read exactly `N` `<a:pt>` children of the op element starting at
+/// `op_start`, returning them and the index just past the op's own
+/// closing tag.
+///
+/// Bounded to the op's own element span and asserting the exact child
+/// count, so a malformed `<a:cubicBezTo>` carrying two points fails the
+/// shape instead of silently stealing the next op's first point — which
+/// would produce a plausible wrong curve rather than an obvious
+/// bounding box.
+fn read_op_pts<const N: usize>(
+    body: &str,
+    op_start: usize,
+    op_name: &str,
+    guides: &Guides,
+) -> Option<([(i64, i64); N], usize)> {
+    let open_end = body[op_start..].find('>')? + op_start + 1;
+    let close = format!("</a:{op_name}>");
+    let close_at = body[open_end..].find(&close)? + open_end;
+    let span = &body[open_end..close_at];
+    if span.matches("<a:pt").count() != N {
+        return None;
+    }
+    let mut out = [(0i64, 0i64); N];
+    let mut cursor = 0usize;
+    for slot in &mut out {
+        let (pt, after) = read_pt(span, cursor, guides)?;
+        *slot = pt;
+        cursor = after;
+    }
+    Some((out, close_at + close.len()))
 }
 
 /// Read the `<a:pt x=".." y=".."/>` inside a `moveTo`/`lnTo` op whose tag
@@ -2478,10 +2718,26 @@ mod tests {
     /// `cust_geom_kind_defaults_an_absent_path_box_to_the_shape_extent`.
     #[test]
     fn cust_geom_kind_rejects_out_of_scope_geometry_to_the_rect_fallback() {
-        let curve = bag_with(
-            br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:cubicBezTo><a:pt x="1" y="1"/><a:pt x="2" y="2"/><a:pt x="3" y="3"/></a:cubicBezTo></a:path></a:pathLst></a:custGeom>"#,
+        // `a:arcTo` is the one curve op still out of scope: it needs the
+        // ellipse-arc machinery built on `fleet/group1`, which is not on
+        // this branch. `cubicBezTo`/`quadBezTo` DO resolve now -- see
+        // `cust_geom_kind_flattens_a_cubic_bezier_into_measured_chords`.
+        let arc = bag_with(
+            br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:arcTo wR="5" hR="5" stAng="0" swAng="5400000"/></a:path></a:pathLst></a:custGeom>"#,
         );
-        assert_eq!(cust_geom_kind(&curve, (914400, 914400)), None, "curve ops are out of scope");
+        assert_eq!(cust_geom_kind(&arc, (914400, 914400)), None, "arcTo is out of scope");
+
+        // A curve op whose `<a:pt>` count is wrong fails the shape rather
+        // than borrowing the next op's first point -- which would produce
+        // a plausible wrong curve instead of an obvious bounding box.
+        let short_cubic = bag_with(
+            br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:cubicBezTo><a:pt x="1" y="1"/><a:pt x="2" y="2"/></a:cubicBezTo><a:lnTo><a:pt x="9" y="9"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
+        );
+        assert_eq!(
+            cust_geom_kind(&short_cubic, (914400, 914400)),
+            None,
+            "a cubicBezTo with 2 of its 3 points is malformed"
+        );
 
         // A second *filled* `a:moveTo` inside ONE `<a:path>` is a real
         // hole: nonzero winding has to cancel the two contours against
@@ -2601,6 +2857,93 @@ mod tests {
         assert_eq!(contours[2].sub, 1, "both edge lines belong to sub-path 1");
         assert!(contours[1..].iter().all(|c| c.fill == PathFillMode::None));
         assert!(contours[1..].iter().all(|c| c.len == 2));
+    }
+
+    /// A `a:cubicBezTo` becomes exactly [`CUSTOM_CURVE_CHORDS`] chords,
+    /// and every vertex lies on the **true** cubic — checked against the
+    /// Bernstein polynomial computed independently here, not against a
+    /// recorded run. The curve is the standard "circle quadrant"
+    /// approximation control net, so a wrong evaluation (control points
+    /// swapped, `t` off by one step, the elevation applied to a cubic)
+    /// lands visibly off it.
+    #[test]
+    fn cust_geom_kind_flattens_a_cubic_bezier_into_measured_chords() {
+        // p0 (0,0) -> p3 (1000,1000), bulging through (0,552)/(448,1000).
+        let bag = bag_with(
+            br#"<a:custGeom><a:pathLst><a:path w="1000" h="1000"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:cubicBezTo><a:pt x="0" y="552"/><a:pt x="448" y="1000"/><a:pt x="1000" y="1000"/></a:cubicBezTo><a:close/></a:path></a:pathLst></a:custGeom>"#,
+        );
+        let (pts, contours) = unwrap_polygon(cust_geom_kind(&bag, (1000, 1000)), "a cubic");
+        assert_eq!(contours.len(), 1);
+        let n = usize::try_from(CUSTOM_CURVE_CHORDS).expect("positive");
+        assert_eq!(
+            usize::from(contours[0].len),
+            1 + n,
+            "the moveTo start plus one vertex per chord"
+        );
+
+        // Independent Bernstein evaluation, in the same x100_000 units.
+        let (p0, c1, c2, p3) = ((0.0, 0.0), (0.0, 552.0), (448.0, 1000.0), (1000.0, 1000.0));
+        for k in 1..=n {
+            #[allow(clippy::cast_precision_loss)]
+            let t = k as f64 / n as f64;
+            let u = 1.0 - t;
+            let bez = |a: f64, b: f64, c: f64, d: f64| {
+                u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d
+            };
+            let want = (bez(p0.0, c1.0, c2.0, p3.0), bez(p0.1, c1.1, c2.1, p3.1));
+            let got = pts[k];
+            #[allow(clippy::cast_precision_loss)]
+            let (gx, gy) = (f64::from(got.0) / 100.0, f64::from(got.1) / 100.0);
+            assert!(
+                (gx - want.0).abs() < 1.0 && (gy - want.1).abs() < 1.0,
+                "chord {k} landed at ({gx:.1},{gy:.1}), the true cubic is at \
+                 ({:.1},{:.1})",
+                want.0,
+                want.1
+            );
+        }
+        assert_eq!(
+            pts[n],
+            (100_000, 100_000),
+            "the last chord must land exactly on the curve's own endpoint"
+        );
+    }
+
+    /// **The quadratic-to-cubic degree elevation is EXACT.** This pins
+    /// that as a property, not a hope: the flattened `quadBezTo` vertices
+    /// must equal the quadratic Bernstein form `u^2 p0 + 2ut c + t^2 p2`
+    /// evaluated independently, to the last integer unit.
+    ///
+    /// If someone later replaces the elevation with a "proper" quadratic
+    /// evaluator this test keeps passing; if someone replaces it with an
+    /// approximation, it fails. That is the point.
+    #[test]
+    fn quad_bez_degree_elevation_is_exact_not_approximate() {
+        let bag = bag_with(
+            br#"<a:custGeom><a:pathLst><a:path w="1200" h="900"><a:moveTo><a:pt x="0" y="900"/></a:moveTo><a:quadBezTo><a:pt x="600" y="-300"/><a:pt x="1200" y="900"/></a:quadBezTo><a:close/></a:path></a:pathLst></a:custGeom>"#,
+        );
+        let (pts, contours) = unwrap_polygon(cust_geom_kind(&bag, (1200, 900)), "a quadratic");
+        let n = i128::from(CUSTOM_CURVE_CHORDS);
+        assert_eq!(usize::from(contours[0].len), 1 + usize::try_from(n).expect("positive"));
+
+        // Exact integer quadratic Bernstein, scaled the same way the
+        // producer scales: value * 100_000 / box, half-away-from-zero.
+        let (p0, c, p2) = ((0i128, 900i128), (600i128, -300i128), (1200i128, 900i128));
+        for k in 1..=n {
+            let u = n - k;
+            let q = |a: i128, m: i128, b: i128| u * u * a + 2 * u * k * m + k * k * b;
+            let want = (
+                round_emu(q(p0.0, c.0, p2.0) * 100_000, n * n * 1200),
+                round_emu(q(p0.1, c.1, p2.1) * 100_000, n * n * 900),
+            );
+            let got = pts[usize::try_from(k).expect("positive")];
+            assert_eq!(
+                (i64::from(got.0), i64::from(got.1)),
+                want,
+                "chord {k}: the elevated cubic must reproduce the quadratic \
+                 exactly, not approximately"
+            );
+        }
     }
 
     /// `<a:path>`'s `w`/`h` are **per-sub-path**, and real data varies
