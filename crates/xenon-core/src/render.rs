@@ -55,11 +55,11 @@ use crate::table_style::{BorderEdge, resolve_cell_border, read_table_style_list_
 use crate::text::{
     default_line_pitch_emu, resolve_slide_paragraph_aligns_with_chain,
     resolve_slide_paragraph_bullets_with_chain, resolve_slide_paragraph_spacing_with_chain,
-    resolve_slide_run_styles, resolve_slide_text_insets_with_chain,
-    resolve_slide_text_runs_with_chain, shape_line_top_offset_emu, spacing_to_emu,
-    win_ascent_descent_ratios_pct1000, ResolvedParagraphAlign, ResolvedParagraphBullet,
-    ResolvedParagraphSpacing, ResolvedRunStyle, ResolvedTextRun, TextInsets, DEFAULT_INSET_L_EMU,
-    DEFAULT_SZ_CENTIPT,
+    resolve_slide_run_styles, resolve_slide_run_styles_with_chain,
+    resolve_slide_text_insets_with_chain, resolve_slide_text_runs_with_chain,
+    shape_line_top_offset_emu, spacing_to_emu, win_ascent_descent_ratios_pct1000,
+    ResolvedParagraphAlign, ResolvedParagraphBullet, ResolvedParagraphSpacing, ResolvedRunStyle,
+    ResolvedTextRun, TextInsets, DEFAULT_INSET_L_EMU, DEFAULT_SZ_CENTIPT,
 };
 use crate::theme::{
     read_clr_map, read_color_scheme, read_font_scheme, resolve_slide_background,
@@ -1133,7 +1133,18 @@ pub fn resolve_slide_scene_with_theme(
     // (both slots `None`), which reproduces the pre-theme-awareness
     // Carlito fallback exactly, same best-effort posture as `scheme`.
     let font_scheme = theme_raw.map(read_font_scheme).unwrap_or_default();
-    let mut run_styles = resolve_slide_run_styles(&lifted.tree, &font_scheme);
+    // Same four chain roots `text_runs` above already walks -- bold must
+    // not resolve on a shallower chain than the `@cap`/`sz` authored
+    // beside it on the very same `a:defRPr` (`poi_60810.pptx` slide1's
+    // title authors `b="1" cap="all"` together).
+    let mut run_styles = resolve_slide_run_styles_with_chain(
+        &lifted.tree,
+        layout_tree.as_ref(),
+        master_tree.as_ref(),
+        master_raw,
+        presentation_raw,
+        &font_scheme,
+    );
     // `master_raw` doubles as the master `p:txStyles` alignment/bullet
     // chain's own source too (the same reuse `text_runs` above already
     // documents for the sibling size tier), and `layout_tree`/
@@ -3432,14 +3443,15 @@ fn build_glyph_runs(
                     .map_or(0, |v| spacing_to_emu(v, blank_sz))
             };
             // The blank line's own advance: its own authored `a:lnSpc`
-            // (lnSpcReduction-reduced) when present, else the default
-            // pitch of its own size -- the identical
+            // (lnSpcReduction-reduced only in its percentage form --
+            // [`authored_line_advance_emu`]) when present, else the
+            // default pitch of its own size -- the identical
             // authored-else-default rule the second pass below applies
             // to every emitted line.
             let blank_reduction = blank.and_then(|s| s.ln_spc_reduction_pct1000);
             let blank_pitch_emu = blank
                 .and_then(|s| s.line_spacing)
-                .map(|v| reduce_by_ln_spc_reduction(spacing_to_emu(v, blank_sz), blank_reduction))
+                .map(|v| authored_line_advance_emu(v, blank_sz, blank_reduction))
                 .unwrap_or_else(|| {
                     reduce_by_ln_spc_reduction(
                         scaled_default_line_pitch_emu(blank_sz, insets.line_spacing_pct1000),
@@ -3478,20 +3490,21 @@ fn build_glyph_runs(
             .saturating_add(space_before_emu);
         // This paragraph's own `a:lnSpc`, when authored, as an *absolute*
         // baseline-to-baseline line advance (`spacing_to_emu` reads it as
-        // a height, not a gap), further reduced by the owning shape's own
-        // `a:bodyPr/a:normAutofit/@lnSpcReduction` when present
-        // ([`reduce_by_ln_spc_reduction`] -- per ECMA-376, the reduction
-        // applies to whatever effective line height `a:lnSpc` or its own
-        // absence already produces, it never replaces it). `None` when no
-        // `a:lnSpc` is authored anywhere: the second pass below then
-        // advances each of this paragraph's own lines by the default
-        // pitch of that line's own size instead (`default_line_pitch_emu`
-        // -- the lnSpcReduction still applies there, via the
-        // `ln_spc_reduction_pct1000` column carried alongside).
+        // a height, not a gap), reduced by the owning shape's own
+        // `a:bodyPr/a:normAutofit/@lnSpcReduction` when present **and**
+        // when the authored value is the percentage form -- an exact
+        // `a:spcPts` is left at its authored measure
+        // ([`authored_line_advance_emu`] carries the pixel evidence for
+        // that split). `None` when no `a:lnSpc` is authored anywhere:
+        // the second pass below then advances each of this paragraph's
+        // own lines by the default pitch of that line's own size
+        // instead (`default_line_pitch_emu` -- the lnSpcReduction still
+        // applies there, via the `ln_spc_reduction_pct1000` column
+        // carried alongside).
         let ln_spc_reduction_pct1000 = spacing.and_then(|s| s.ln_spc_reduction_pct1000);
-        let authored_line_height_emu = spacing.and_then(|s| s.line_spacing).map(|v| {
-            reduce_by_ln_spc_reduction(spacing_to_emu(v, reference_sz), ln_spc_reduction_pct1000)
-        });
+        let authored_line_height_emu = spacing
+            .and_then(|s| s.line_spacing)
+            .map(|v| authored_line_advance_emu(v, reference_sz, ln_spc_reduction_pct1000));
         para_gaps.push((
             shape_id,
             ParaAdvance {
@@ -3525,6 +3538,25 @@ fn build_glyph_runs(
             .iter()
             .find(|s| s.id == shape_id)
             .map(|s| s.local_ext.0);
+
+        // ECMA's text CONTENT box: the shape's own box minus its
+        // `a:bodyPr` left/right insets minus this paragraph's own
+        // `a:pPr@marL`/`@marR`. This -- not the raw shape width -- is what
+        // a line may occupy, so it is what both wrapping and justification
+        // must measure against.
+        //
+        // Measured on `Test_Examples/pptx/poi_pptx2svg.pptx` slide1's own
+        // justified "Content Placeholder 4" (960x720, 9525 EMU/px; master
+        // body placeholder `off.x=457200 ext.cx=8229600`, default
+        // `lIns/rIns=91440`, master `bodyStyle lvl1pPr marL="342900"`):
+        // the raw-shape-width reading stretches each justified line to
+        // 864px starting at 93.6px, putting its right edge at 957.6px --
+        // exactly where this engine painted it. The content box is
+        // 8229600 - 2x91440 - 342900 = 7704120 EMU = 808.8px, putting the
+        // right edge at 902.4px. The real PowerPoint export's own right
+        // edge is 900px.
+        let para_content_width_emu = shape_width_emu
+            .map(|w| w - insets.l - insets.r - para_mar_l_emu - para_mar_r_emu);
 
         // Split this paragraph's own run group into `a:br`-delimited
         // segments -- see this function's own doc comment's "`a:br` forced
@@ -3561,7 +3593,7 @@ fn build_glyph_runs(
         for (seg_idx, seg_runs) in segments.into_iter().enumerate() {
             let is_para_last_segment = seg_idx == last_seg_idx;
             if seg_runs.len() > 1 {
-                match wrap_multi_run_paragraph(&seg_runs, run_styles, scene) {
+                match wrap_multi_run_paragraph(&seg_runs, run_styles, scene, para_content_width_emu) {
                     Some(lines) => {
                         let last_idx = lines.len() - 1;
                         for (idx, mut line_entries) in lines.into_iter().enumerate() {
@@ -3615,7 +3647,7 @@ fn build_glyph_runs(
                     }
                 }
             } else if let Some(run) = seg_runs.into_iter().next() {
-                match wrap_single_run_paragraph(&run, run_styles, scene) {
+                match wrap_single_run_paragraph(&run, run_styles, scene, para_content_width_emu) {
                     Some(lines) => {
                         // Same shape, same loop as the multi-run `Some` arm
                         // just above: as of this pass, both wrap functions
@@ -4127,9 +4159,11 @@ struct ParaAdvance {
     /// advance) applying from this paragraph's first line onward.
     cumulative_gap_emu: i64,
     /// This paragraph's own `a:lnSpc` as an absolute baseline-to-baseline
-    /// advance (`lnSpcReduction` already applied), when authored; `None`
-    /// means each of this paragraph's own lines advances by the default
-    /// pitch of its own size instead ([`default_line_pitch_emu`]).
+    /// advance ([`authored_line_advance_emu`] — `lnSpcReduction` already
+    /// applied for the percentage form, deliberately NOT applied for the
+    /// exact `a:spcPts` form), when authored; `None` means each of this
+    /// paragraph's own lines advances by the default pitch of its own
+    /// size instead ([`default_line_pitch_emu`]).
     authored_line_height_emu: Option<i64>,
     /// The shape-level `a:normAutofit/@lnSpcReduction` broadcast
     /// ([`ResolvedParagraphSpacing::ln_spc_reduction_pct1000`]) — carried
@@ -4178,6 +4212,54 @@ fn reduce_by_ln_spc_reduction(advance_emu: i64, reduction_pct1000: Option<i32>) 
             round_emu(i128::from(advance_emu) * i128::from(factor), 100_000)
         }
         None => advance_emu,
+    }
+}
+
+/// One paragraph's own **authored** `a:lnSpc` as an absolute
+/// baseline-to-baseline advance, with the owning shape's own
+/// `a:bodyPr/a:normAutofit/@lnSpcReduction` applied **only to the
+/// percentage form** (`a:spcPct`), never to the exact form
+/// (`a:spcPts`).
+///
+/// **Why the two forms differ.** `a:spcPct` (ECMA-376 §21.1.2.2.11)
+/// states a line height as a *proportion* of the text's own size, so
+/// `lnSpcReduction` — itself a percentage — composes with it naturally.
+/// `a:spcPts` (§21.1.2.2.12) states it as a fixed measure in points;
+/// that is PowerPoint's "Exactly N pt" line spacing, and autofit's
+/// line-spacing reduction does not override an author's exact measure.
+///
+/// **Measured, not assumed** — `Test_Examples/pptx/poi_pptx2svg.pptx`
+/// slide1's "Content Placeholder 4", whose `a:bodyPr` authors
+/// `<a:normAutofit fontScale="85000" lnSpcReduction="10000"/>` and whose
+/// every paragraph authors an exact `a:lnSpc`. Rendered at 960x720
+/// (9525 EMU/px, so 1pt = 4/3 px), against the real PowerPoint PNG
+/// export, comparing the tops of the ink bands *within* one paragraph
+/// (so only `a:lnSpc` is in play, never `a:spcBef`/`a:spcAft`):
+///
+/// | paragraph | `a:lnSpc` | un-reduced | reduced 10% | PowerPoint |
+/// |-----------|-----------|------------|-------------|------------|
+/// | 0 (`sz=2000`) | `spcPts 2000` = 20pt | 26.67px | 24px | **27, 27, 27** |
+/// | 2 (`sz=1600`, `lvl=1`) | `spcPts 3000` = 30pt | 40px | 36px | **40, 40** |
+///
+/// Two paragraphs, two different exact values, both landing on the
+/// un-reduced figure to the pixel. This engine measured 24/24/25 and
+/// 36/36 before this change — exactly 90%, the reduced reading — which
+/// drifted that shape's fourth paragraph 57px up the slide.
+///
+/// The percentage form and the no-`a:lnSpc` default pitch are
+/// deliberately left alone: this fixture authors an exact `a:lnSpc` on
+/// every one of its paragraphs and so carries no evidence either way
+/// about them, and "absent evidence" must not be read as "evidence of
+/// absence". Their behaviour keeps its own two tests.
+fn authored_line_advance_emu(
+    spec: PctOrPts,
+    reference_sz_centipt: i32,
+    reduction_pct1000: Option<i32>,
+) -> i64 {
+    let advance_emu = spacing_to_emu(spec, reference_sz_centipt);
+    match spec {
+        PctOrPts::Pts(_) => advance_emu,
+        PctOrPts::Pct(_) => reduce_by_ln_spc_reduction(advance_emu, reduction_pct1000),
     }
 }
 
@@ -4393,7 +4475,12 @@ fn apply_paragraph_alignment(
         | AlignKind::Distribute
         | AlignKind::ThaiDistribute => {
             if !is_last_line {
-                justify_line(entries, shape_width_emu - line_width_emu);
+                // The deficit a justified line closes is measured against
+                // the CONTENT box (already insets- and margin-adjusted
+                // above), not the raw shape box -- otherwise every
+                // justified line overhangs its own right margin by
+                // exactly `lIns + rIns + marL + marR`.
+                justify_line(entries, content_width_emu - line_width_emu);
             }
         }
     }
@@ -4600,13 +4687,24 @@ fn wrap_single_run_paragraph(
     run: &ResolvedTextRun,
     run_styles: &[ResolvedRunStyle],
     scene: &ResolvedScene,
+    content_width_emu: Option<i64>,
 ) -> Option<Vec<Vec<(ObjectId, GlyphRunPaint)>>> {
-    let shape_width_emu = scene
-        .shapes
-        .iter()
-        .find(|s| s.id == run.shape_id)?
-        .local_ext
-        .0;
+    // The paragraph's own CONTENT width when the caller could compute one
+    // (see its own comment for the measured fixture); otherwise the raw
+    // shape box, the pre-content-box behaviour, so a caller without
+    // insets/margins in hand degrades exactly as before rather than
+    // losing wrapping altogether.
+    let shape_width_emu = match content_width_emu {
+        Some(w) => w,
+        None => {
+            scene
+                .shapes
+                .iter()
+                .find(|s| s.id == run.shape_id)?
+                .local_ext
+                .0
+        }
+    };
 
     // Resolved *before* the fit-check, and used for it: `run.glyphs_emu`
     // is always shaped against CARLITO_REGULAR regardless of this run's
@@ -4790,9 +4888,14 @@ fn wrap_multi_run_paragraph(
     runs: &[ResolvedTextRun],
     run_styles: &[ResolvedRunStyle],
     scene: &ResolvedScene,
+    content_width_emu: Option<i64>,
 ) -> Option<Vec<Vec<(ObjectId, GlyphRunPaint)>>> {
     let shape_id = runs.first()?.shape_id;
-    let shape_width_emu = scene.shapes.iter().find(|s| s.id == shape_id)?.local_ext.0;
+    // Same content-box-or-degrade rule as `wrap_single_run_paragraph`.
+    let shape_width_emu = match content_width_emu {
+        Some(w) => w,
+        None => scene.shapes.iter().find(|s| s.id == shape_id)?.local_ext.0,
+    };
 
     // Resolved once per run, up front -- reused for the fit-check and the
     // wrap itself below, same posture wrap_single_run_paragraph already
@@ -7344,11 +7447,11 @@ mod build_glyph_runs_wrapping_tests {
     }
 
     /// `lnSpcReduction` combines multiplicatively with an explicit
-    /// `a:lnSpc` on the same paragraph, rather than being ignored in its
-    /// presence -- both attributes are authored on the real fixture's own
-    /// shape simultaneously (some of its paragraphs have their own
-    /// `a:lnSpc`, some don't; both kinds sit under the one shape-level
-    /// `a:normAutofit`).
+    /// **percentage** `a:lnSpc` (`a:spcPct`) on the same paragraph,
+    /// rather than being ignored in its presence. Its exact `a:spcPts`
+    /// sibling behaves the other way — see the test below and
+    /// [`authored_line_advance_emu`] for the measurement that separates
+    /// them.
     #[test]
     fn build_glyph_runs_reduces_an_explicit_a_ln_spc_by_an_authored_normautofit_ln_spc_reduction(
     ) {
@@ -7395,6 +7498,91 @@ mod build_glyph_runs_wrapping_tests {
             "lnSpcReduction=10% must reduce an explicit a:lnSpc=150% down \
              to 135% of one flat line (90% of the 150% base), not leave \
              the un-reduced 150%/+50%-delta untouched: {glyph_runs:?}"
+        );
+    }
+
+    /// The **exact** form of `a:lnSpc` (`a:spcPts`) is NOT reduced by
+    /// `lnSpcReduction`, where its percentage sibling above is — see
+    /// [`authored_line_advance_emu`] for the two-paragraph pixel
+    /// measurement on `Test_Examples/pptx/poi_pptx2svg.pptx` slide1 that
+    /// settled the split.
+    ///
+    /// **Why this test cannot pass by accident.** The bound is built
+    /// from the two pieces the buggy code must *not* combine — the
+    /// authored `a:spcPts` measure on its own (`3000` centipoints x 127
+    /// EMU/centipoint) — and never from the reduction factor. The sizes
+    /// are chosen so nothing cancels: the run is `sz="1600"` (a 16pt em
+    /// = 203_200 EMU) against a 30pt exact line height (381_000 EMU), so
+    /// the correct advance, the 10%-reduced advance (342_900 EMU) and
+    /// the run's own em are three distinct values. An explicit
+    /// `assert_ne!` names the reduced figure, so a regression that
+    /// re-applies the reduction fails on the assertion that exists for
+    /// exactly that reason rather than on an arithmetic coincidence.
+    #[test]
+    fn build_glyph_runs_leaves_an_exact_a_ln_spc_spcpts_unreduced_by_normautofit_ln_spc_reduction()
+    {
+        let shape_id = ObjectId::from_key("lnspcreduction_exact#1");
+        let sz_centipt = 1600;
+        let run = run_with_text(
+            shape_id,
+            0,
+            0,
+            "Supercalifragilisticexpialidocious short",
+            sz_centipt,
+        );
+        let first_word_emu = total_advance(&shape_glyphs_emu(
+            "Supercalifragilisticexpialidocious ",
+            sz_centipt,
+            CARLITO_REGULAR,
+        ));
+        let shape_width_emu = first_word_emu + 10;
+        let scene = scene_with_shape_width(shape_id, shape_width_emu);
+        // The real fixture's own level-1 paragraph: <a:lnSpc><a:spcPts
+        // val="3000"/></a:lnSpc> under <a:normAutofit fontScale="85000"
+        // lnSpcReduction="10000"/>.
+        let exact_centipt = 3000;
+        let spacing = [ResolvedParagraphSpacing {
+            shape_id,
+            paragraph_index: 0,
+            line_spacing: Some(xenon_model::tree::PctOrPts::Pts(exact_centipt)),
+            space_before: None,
+            space_after: None,
+            empty_line_sz_centipt: None,
+            ln_spc_reduction_pct1000: Some(10_000), // 10%
+        }];
+        let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &spacing, &[], &scene);
+
+        assert_eq!(
+            glyph_runs.len(),
+            2,
+            "must wrap into exactly two lines: {glyph_runs:?}"
+        );
+        // 3000 centipoints = 30pt, at 12_700 EMU/pt = 127 EMU/centipoint.
+        let expected_advance_emu = i64::from(exact_centipt) * 127;
+        let reduced_advance_emu = round_emu(i128::from(expected_advance_emu) * 90_000, 100_000);
+        let own_em_emu = i64::from(sz_centipt) * 127;
+        assert_ne!(
+            expected_advance_emu, reduced_advance_emu,
+            "test is ill-posed if the un-reduced and reduced advances coincide"
+        );
+        assert_ne!(
+            expected_advance_emu, own_em_emu,
+            "test is ill-posed if the exact line height equals the run's own em"
+        );
+
+        let advance = baseline_emu(&glyph_runs[1].1) - baseline_emu(&glyph_runs[0].1);
+        assert_eq!(
+            advance, expected_advance_emu,
+            "an exact a:lnSpc/a:spcPts of 30pt must advance the baseline by \
+             exactly 30pt even under a shape-level lnSpcReduction=10%: \
+             autofit reduces a proportional line height, never an author's \
+             exact measure: {glyph_runs:?}"
+        );
+        assert_ne!(
+            advance, reduced_advance_emu,
+            "regression: lnSpcReduction=10% was applied to an EXACT \
+             a:spcPts line height, which PowerPoint does not do (see \
+             authored_line_advance_emu's own measurement table)"
         );
     }
 
@@ -7590,6 +7778,97 @@ mod build_glyph_runs_wrapping_tests {
             bullet.1.line_start_offset_emu,
             -(1600i64 * 127),
             "with no authored indent the bullet keeps its one-em offset"
+        );
+    }
+
+    /// A justified line closes its deficit against the CONTENT box (shape
+    /// minus `a:bodyPr` lIns/rIns minus the paragraph's own marL/marR),
+    /// not the raw shape box. Pre-fix `justify_line` was handed
+    /// `shape_width_emu - line_width_emu`, so every justified line
+    /// overhung its own right margin by exactly `lIns + rIns + marL +
+    /// marR`.
+    ///
+    /// Real fixture: `Test_Examples/pptx/poi_pptx2svg.pptx` slide1's
+    /// justified body placeholder painted its right edge at 957px where
+    /// the real PowerPoint export has 900px; post-fix it lands at 896px.
+    ///
+    /// **The values below are deliberately asymmetric** (`l_ins != r_ins`,
+    /// `mar_l != 0`, `mar_r == 0`) so that no two terms cancel and the
+    /// expected right edge -- `l_ins + mar_l + content_width`, which
+    /// simplifies to `shape_width - r_ins - mar_r` -- is not equal to
+    /// `shape_width`, nor to any simpler combination of the inputs. An
+    /// earlier attempt at this test picked values whose bound collapsed
+    /// algebraically back to `shape_width`, so it asserted the *pre-fix*
+    /// behaviour while appearing to assert the rule; the explicit
+    /// `assert_ne!` below guards that exact trap.
+    #[test]
+    fn build_glyph_runs_justifies_against_the_content_box_not_the_raw_shape_width() {
+        let shape_id = ObjectId::from_key("justify_content_box#1");
+        let sz_centipt = 1800;
+        let (l_ins, r_ins, mar_l, mar_r) = (91_440i64, 45_720i64, 342_900i64, 0i64);
+        // A line of SHORT words, so the justified line has interior spaces
+        // to stretch. (An earlier version used one long word: with no
+        // interior space, `justify_line` correctly cannot distribute the
+        // deficit, so the line stays at its natural width -- real engine
+        // behaviour, but it made the expected value wrong by the slack.)
+        let text = "aa bb cc dd ee ff gg hh ii jj";
+        let first_line = "aa bb cc dd ";
+        let first_line_emu =
+            total_advance(&shape_glyphs_emu(first_line, sz_centipt, CARLITO_REGULAR));
+        let next_word_emu = total_advance(&shape_glyphs_emu("ee", sz_centipt, CARLITO_REGULAR));
+        // Content box fits "aa bb cc dd " plus a little slack, but not the
+        // next word -- so the first line wraps there and justification
+        // stretches it across its own three interior spaces.
+        let slack = next_word_emu / 2;
+        let content_width = first_line_emu + slack;
+        let shape_width_emu = content_width + l_ins + r_ins + mar_l + mar_r;
+        let scene = scene_with_shape_width(shape_id, shape_width_emu);
+        let run = run_with_text(shape_id, 0, 0, text, sz_centipt);
+        let insets = [(
+            shape_id,
+            TextInsets {
+                l: l_ins,
+                t: 0,
+                r: r_ins,
+                b: 0,
+                line_spacing_pct1000: 100_000,
+                anchor: AnchorKind::Top,
+            },
+        )];
+        let aligns = [ResolvedParagraphAlign {
+            shape_id,
+            paragraph_index: 0,
+            align: AlignKind::Justify,
+            margin_l_emu: mar_l,
+            margin_r_emu: mar_r,
+            indent_emu: 0,
+        }];
+        let glyph_runs =
+            build_glyph_runs(vec![run], &[], &aligns, &insets, &[], &[], &scene);
+        assert!(glyph_runs.len() >= 2, "must wrap to justify: {glyph_runs:?}");
+
+        let expected_right = l_ins + mar_l + content_width;
+        assert_eq!(
+            expected_right,
+            shape_width_emu - r_ins - mar_r,
+            "sanity: the two ways of writing the content box's right edge agree"
+        );
+        assert_ne!(
+            expected_right, shape_width_emu,
+            "sanity: the expected bound must NOT collapse to the raw shape              width, or this test cannot detect the bug it exists for"
+        );
+
+        // The first line is justified (only a paragraph's LAST line is not).
+        let (_, first) = &glyph_runs[0];
+        let right = first.line_start_offset_emu
+            + first.glyphs.iter().map(|g| g.x_advance).sum::<i64>();
+        assert_eq!(
+            right, expected_right,
+            "a justified line must end at the content box's own right edge"
+        );
+        assert_ne!(
+            right, shape_width_emu,
+            "and must NOT stretch to the raw shape width -- the exact              pre-fix behaviour (poi_pptx2svg's 957px against PowerPoint's 900)"
         );
     }
 

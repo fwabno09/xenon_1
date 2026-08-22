@@ -3141,6 +3141,944 @@
   Hundred-thirty-fifth/-sixth runs already documented as pre-existing and
   reproduced on a clean base with their patches reverted. `cargo build
   --release -p xenon-cli` green (10m16s, no new warnings).
+- **Hundred-sixtieth run** (branch `fleet/group3`): the autofit
+  quantiser's **rounding rule is no longer an assumption -- it is
+  measured**. `poi_aptia` slide 3 now has a PowerPoint export, and it is
+  the corpus's only case that rounds DOWN.
+
+  | fixture | authored | x fontScale | exact | PowerPoint renders |
+  |---|---|---|---|---|
+  | `poi_aptia` slide 3 "Content Placeholder 2" (Arial) | `sz="2400"` | 92.5% | **22.20pt** | **22pt** -- rounds **down** |
+
+  Measured the same way as the earlier sizes -- fitting the export's own
+  ink widths to Arial's real `glyf`/`hmtx` metrics -- across that shape's
+  eleven rendered lines: **mean 21.999pt, sd 0.072, range 21.83..22.08**,
+  against 22.00 exactly and 23.00 a full point (14 sd) away.
+
+  **Two guards, because the first version of this measurement was
+  wrong.** (1) The slide's own title authors no `a:normAutofit`, so it is
+  known to be exactly 32pt Arial Bold; the same script recovers
+  **31.95pt** for it, -0.15%. (2) The first run of the script returned a
+  fitted size of 24.8pt with sd 1.97 and a range of 21.8..27.9 -- values
+  that cannot all be one paragraph size, so the script was wrong, not
+  PowerPoint. Cause: **this deck's arrow bullets are the same navy as the
+  body text**, so a colour mask included them and every bulleted line
+  measured from the bullet instead of the text. The two bullet-free lines
+  had already fitted 21.94 and 22.03, which is what pointed at it.
+  Re-derived each line's text-left from its own `marL`, asserted that
+  prediction against the measured left edge on every line (agrees within
+  2px), and the scatter collapsed from sd 1.97 to sd 0.072.
+
+  **What the five measured cases now exclude.** Truncation/floor is out
+  (27.50 -> 28 and 13.60 -> 14 both round up); **ceiling is out** (22.20
+  -> 22 rounds down). Exactly two rules survive every case --
+  half-away-from-zero and half-to-**even** -- and they differ only on a
+  product ending in exactly `.5` whose lower integer is even (22.50 ->
+  23 vs 22). The corpus's only `.5` case is 27.50, whose lower integer 27
+  is odd, so both agree on it. **Half-away-from-zero is implemented and
+  is correct on all available evidence**; nothing in the corpus can
+  distinguish it from half-to-even, and no rendered fixture depends on
+  the difference. That is a much narrower statement than the
+  Hundred-fifty-seventh run's "cannot separate half-up from ceiling",
+  which is now simply resolved.
+
+  Pinned by two new tests, and **both were proved to discriminate** by
+  temporarily switching the quantiser to a ceiling and confirming they
+  fail (2300 against 2200): `text::tests::
+  autofit_scaled_sizes_round_down_below_half_and_are_not_a_ceiling` and
+  `poi_aptia_slide3_rounds_a_sub_half_product_down_and_is_not_a_ceiling`
+  in `crates/xenon-core/tests/autofit_quantise_e2e.rs`. The
+  pre-existing `autofit_scaled_sizes_quantise_to_whole_points` **still
+  passes under that ceiling**, which is the concrete demonstration that
+  the old test set could not pin the rule and these two can.
+
+  No engine behaviour changed: the engine already resolved slide 3's ten
+  paragraphs to 2200, matching PowerPoint. What changed is that a
+  documented assumption became a measured fact, and
+  `autofit_scaled_sz_centipt`'s doc comment now carries the five-case
+  table instead of an evidence-limit caveat.
+
+  `cargo test -p xenon-core --no-fail-fast`: 1092 passed, 7 failed --
+  the pre-existing set, unchanged.
+- **Hundred-fifty-ninth run** (branch `fleet/group3`): **`b5b91ca` is
+  cleared to land -- the Hundred-fifty-eighth run's DO-NOT-LAND is
+  withdrawn.** Its rule is real and its engine-side effect is the one it
+  claims; the "contradiction" was a pixel artifact. It did carry a
+  genuine landing blocker, but a regressed test, not a wrong rule.
+
+  **The question the last run posed, answered from inside the engine.**
+  The last run's own next step was to stop using pixel instruments and
+  read the `sz_centipt` that actually reaches the shaper. Read through
+  the real production entry point
+  `xenon_core::render::resolve_slide_scene_with_theme` on
+  `Test_Examples/pptx/poi_pptx2svg.pptx` slide1 "Content Placeholder 4":
+
+  - paragraph 2 resolves to `sz_centipt` = **1400**, not 1360. The
+    shaper receives 14pt. That is the second of the two branches the last
+    run set out.
+  - **and the shaper shapes at it**, which is what the branch feared it
+    would not. Summing the shaped `glyphs_emu` advances for that
+    paragraph: **21_089_295 EMU** un-quantised against **21_709_561 EMU**
+    quantised -- a ratio of **1.0294117**, against 1400/1360 =
+    1.0294118. They agree to 7 parts in 100 million, which is per-glyph
+    integer rounding and nothing else.
+  - Predicted before measuring, then measured: run 0 430619 (predicted
+    430619), the "A" run 174892 (predicted 174891), the "fox" run 621572
+    (predicted 621572).
+  - Second deck, second typeface, same result: `poi_aptia` slide1
+    "Rectangle 2" (Arial Bold, `fontScale="62500"`) resolves 2750 ->
+    **2800**, advance **1_782_913 -> 1_815_330**, ratio 1.0181819
+    against 2800/2750 = 1.0181818.
+
+  `xenon_layout::shape`'s `advance_to_emu` scales every advance by
+  `sz_centipt` through a pure integer multiply with no `ppem` rounding
+  step anywhere, so this is what a correct implementation must produce.
+  **"The engine now renders 14pt" -- flagged unverified in the
+  Hundred-fifty-seventh run and contradicted in the Hundred-fifty-eighth
+  -- is now verified**, by an instrument with no pixels in it.
+
+  **Why the pixel reading disagreed** is not diagnosed to root cause and
+  is not worth more time: every pixel instrument on this fixture is
+  confounded by the rewrap the change itself causes, which is why the
+  last run ruled them out. Of the three signals it reported, one
+  reconciles outright -- **band height 16 -> 16 px is exactly what a
+  2.94% increase looks like on a 16px band** (16.47 floors to 16), so it
+  was never evidence against the change. The line-width comparison is
+  invalidated by that run's own stated rule, since line 1's word-group
+  count changed (17 -> 16). The flat word-start offsets remain
+  unexplained and now stand against four independent engine-side facts.
+
+  **The real blocker, which the pixel work never reached.** `b5b91ca`
+  broke a previously-green test:
+  `real_world_poi_pptx2svg_slide1_normautofit_fontscale_scales_the_content_placeholder_not_the_title`
+  in `crates/xenon-core/tests/render_e2e.rs` pinned `sz_centipt == 2380`
+  for that shape's paragraph 3 -- and 23.80 is itself one of the four
+  fractional products the rule moves, to 2400. It was missed because the
+  commit was validated with `cargo test -p xenon-core --lib`, and
+  **`--lib` does not run anything under `tests/`**. Proved by revert
+  rather than assumed: **8 failures with the quantiser, 7 without** --
+  and those 7 are exactly the known pre-existing set (4 `render_e2e`, 2
+  `edit_e2e`, 1 `render_bg_image_e2e`). `b5b91ca` breaks exactly one
+  test, and nothing else.
+
+  Fixed here by moving that test's two `2380`s to `2400`. Its own
+  control -- paragraph 0 at 1700, already a whole point -- is untouched
+  and still passes, so the test still proves what it was written to
+  prove.
+
+  New `crates/xenon-core/tests/autofit_quantise_e2e.rs` (2 tests) pins
+  all of the above pixel-free, so this cannot be reopened by another
+  confounded image measurement. It asserts both the resolved
+  `sz_centipt` **and** the shaped advance total, because the first alone
+  would pass even if the shaper ignored the size entirely; every
+  `assert_ne!` names the un-quantised value specifically. One shape
+  covers three of the four corpus products at once (13.60 -> 14, 23.80
+  -> 24, 39.95 -> 40) plus the 17.00 control that must not move, and
+  `poi_aptia` adds the second typeface plus a cross-shape control
+  proving the scale does not leak to a sibling shape.
+
+  **A stated evidence limit needs correcting.** The commit and the
+  Hundred-fifty-seventh run both say every non-integer autofit product
+  in the corpus has a fractional part >= 0.5, so round-half-away-from-
+  zero and ceiling cannot be separated. That is not quite right:
+  `poi_aptia` slide **3** ("Content Placeholder 2", `fontScale="92500"`
+  over `sz` 1700/2000/2200/2400/2600) produces **2035 (.35)** and
+  **2220 (.20)**, where ceiling would land a whole point higher than
+  half-up does. So discriminating cases do exist and we render them --
+  but **none has a PowerPoint export** (`poi_aptia`'s ground truth is
+  `sweep_r6/ppt_png/poi_aptia.png`, slide 1 only). The conclusion is
+  unchanged and half-away-from-zero still matches `round_emu`, but the
+  honest statement is "no discriminating case has ground truth", not "no
+  discriminating case exists" -- and the engine is quietly making that
+  choice on real content. An export of `poi_aptia` slide 3 would settle
+  it; flagged for whoever can produce one.
+
+  **Hazard, learned the hard way here: do not run `cargo fmt` in this
+  workspace.** HEAD is not fmt-clean, and `cargo fmt -p xenon-core`
+  rewrote **23k lines across 11 files** -- including normalising
+  `crates/xenon-core/tests/render_e2e.rs`, the repo's one deliberately
+  mixed-line-ending file. Reverted; the file is back to its committed
+  10265 CRLF / 205 LF, and this run's own edits to it were re-applied as
+  byte-level replacements that keep the backslash-CRLF continuations.
+- **Hundred-fifty-eighth run**: **do NOT land `b5b91ca`.** Its
+  PowerPoint-side rule stands, but the engine-side effect is now
+  *contradictory*, not merely unverified. On `poi_pptx2svg` para 2 line 1
+  -- content identical before/after, confirmed VISUALLY rather than from
+  cluster lists -- width goes 704 -> 711 (+1.0%), ink 2906 -> 3174
+  (+9.2%), height 16 -> 16 (0%). A clean 13.60 -> 14.00pt change predicts
+  +2.94% width and about +6% ink. No size change yields that triple, and
+  an independent measurement of five word-start offsets on the same band
+  reads +0%. Para 2 does go 3 lines -> 4 with break positions matching
+  PowerPoint, but line 1 stays byte-identical -- which is not what a
+  uniform size increase produces. **The mechanism behind the improvement
+  is not the one the commit claims.**
+
+  Instruments tried and rejected, recorded so they are not retried: line
+  pitch (size-independent in this deck -- every paragraph authors an exact
+  `a:lnSpc/a:spcPts`, see `d809dec`), band height (confounded by the
+  rewrap moving letters between lines), and whole-line ink extent
+  (confounded whenever a line's word count changes -- that confound
+  invalidated two measurements in a row here).
+
+  The next step is to determine what `sz_centipt` actually reaches the
+  shaper for that paragraph, from inside the engine rather than from
+  pixels: every pixel-side instrument available on this fixture is
+  confounded by the rewrap the change itself causes.
+
+- **Hundred-fifty-seventh run** (branch `fleet/group3`): autofit-scaled
+  font sizes are now **quantised to a whole point**. The rule is measured
+  against PowerPoint on two independent decks; **one before/after
+  verification number is NOT settled and is flagged below rather than
+  asserted.**
+
+  **The rule, measured directly against PowerPoint exports** (fitting each
+  export's own word-start offsets to the real typeface's own `hmtx`
+  advances -- so this measures PowerPoint alone, with no dependence on
+  this engine or on font substitution):
+
+  | fixture | authored | x fontScale | exact | PowerPoint renders |
+  |---|---|---|---|---|
+  | `poi_aptia` "Rectangle 2", **Arial Bold** | `sz="4400"` | 62.5% | 27.50pt | **28pt** -- fit error 0.4%; 27.5 off by 1.4%, 27.0 by 3.2% |
+  | `poi_pptx2svg` para 2, **Calibri** | `sz="1600"` | 85% | 13.60pt | **~13.95pt**, i.e. 14 |
+  | `poi_pptx2svg` para 0 -- **CONTROL** | `sz="2000"` | 85% | 17.00pt | **17pt**, unmoved |
+
+  Two decks, two typefaces. The control is what makes it quantisation
+  rather than a different scale factor: a shape-wide rescale would have
+  moved the 17pt paragraph too, and it does not.
+
+  **The prediction that mattered came true.** `poi_pptx2svg`'s `lvl="1"`
+  paragraph -- the 3-lines-where-PowerPoint-renders-4 defect this whole
+  thread opened on -- now renders **4 lines, breaking at the same words as
+  PowerPoint**, including the short final line (right edge 235 against
+  PowerPoint's 236). Both images now show **11 ink bands in 3 paragraph
+  groups**; before this change Xenon showed 10 bands in 4 groups. Line
+  right edges moved from ~40px apart to 6-9px.
+
+  Blast radius predicted independently in Python before implementing:
+  **2 of 95 group-3 decks**; re-rendering changed **exactly those 2 of
+  82**. `poi_pptx2svg` 79.94 -> **79.75**, `poi_aptia` 20.49 -> **20.23**;
+  the other 80 byte-identical.
+
+  **NOT settled, and recorded rather than glossed**: the measured
+  before/after width ratio on those lines comes out ~1.007-1.015 where the
+  arithmetic predicts 1.0294 (14/13.60) and 1.0182 (28/27.50). Two
+  successive attempts to measure it were invalidated by the SAME confound
+  -- comparing lines whose word count had changed (line 1 sheds a word
+  when the size grows, so its ink extent does not scale with the size).
+  After correcting for that the ratio is still short, and the per-word
+  offsets are internally inconsistent (identical for the first five words,
+  then diverging unevenly), which means the cluster alignment is still not
+  comparing like with like at the tail. **The direct PowerPoint-side
+  measurement above does not depend on this number**, and the qualitative
+  outcome (line count and break positions now matching) is unambiguous --
+  but until this ratio is explained, "the engine now renders 14pt" is not
+  something to state as verified.
+
+  **A limit of the evidence**: all four non-integer autofit sizes in the
+  corpus with a PowerPoint export (27.50, 13.60, 23.80, 39.95) have a
+  fractional part **>= 0.5**, so round-half-away-from-zero and CEILING
+  predict identical answers for every one and this evidence cannot
+  separate them. Half-away-from-zero is chosen to match `round_emu`, the
+  repo's one rounding rule. A deck landing below .5 would separate them;
+  none exists here.
+
+  Deliberately scoped: a `fontScale` of **100% does not quantise** --
+  autofit chose no shrink, so the authored size stands and PowerPoint
+  renders an authored 12.5pt faithfully. Every fixture behind the rule has
+  a scale below 100%; extending it to the no-shrink case would be
+  speculation. Pinned by an `assert_ne!`.
+
+  Both `fontScale` application sites now call one
+  `autofit_scaled_sz_centipt`, so they cannot drift.
+
+  `cargo test -p xenon-core --lib`: **822 passed, 0 failed**. One
+  pre-existing test was rebuilt rather than weakened: it pinned
+  `round_emu`'s half-away-from-zero at the multiply via `1801 x 50% =
+  900.5 -> 901`, which the quantiser swallows (901 and 900 both quantise
+  to 900). It now uses `1899 x 50% = 949.5`, where half-away lifts to 950
+  and quantises to **10pt**, whereas a truncating multiply would give
+  **9pt** -- a whole point apart, named in an `assert_ne!`.
+
+  **Also corrected**: the Hundred-fifty-sixth run reported "zero
+  corroborating fixtures exist" from a census whose modulus was `% 10000`
+  where it needed `% 10**7` -- three orders of magnitude out, which hid
+  every candidate. `poi_aptia` was in group 3's own fixture list the whole
+  time. The conclusion drawn from that census (do not implement on one
+  fixture) happened to be right; the search that justified it was broken.
+
+- **Hundred-fifty-sixth run** (branch `fleet/group3`): the
+  `poi_pptx2svg` ~2% advance residual is **diagnosed but deliberately
+  NOT fixed** -- one paragraph in one deck is not enough evidence to
+  change a size rule, and no second fixture exists to corroborate it.
+
+  **What it is not.** Two candidate mechanisms are ruled out by
+  measurement, not by argument:
+
+  * **Not per-glyph rounding.** Summing Carlito's own `hmtx` advances
+    for the line, per-glyph rounding to whole pixels predicts PowerPoint
+    should be **+2.92px wider** than this engine on the 17pt control
+    line -- the measured difference there is **-1px**. It also explains
+    only 8.8 of the 14px gap on the 13.6pt line. And the ratio between
+    the two renders is **constant along the run** (1.017-1.023 at every
+    one of 14 word boundaries, no drift), which is the signature of a
+    scale factor applied once, not of error accumulating per glyph.
+  * **Not a different face.** At 3x zoom the same word at 13.6pt shows
+    the *same letterforms* in both, including the same `tti` ligature;
+    and glyph INK widths scale by the same 1.9% as the advances do,
+    which is a size difference, not an advance-metric one. (Cap height
+    cannot settle it -- 12px tall, so 2% is below its resolution.)
+
+  **What it is: a size difference, present only at the non-integer
+  size.** Fitting measured word-start offsets against `hmtx` cumulative
+  advances over a range of candidate point sizes:
+
+  | line | nominal after fontScale | PowerPoint best fit | this engine best fit | ratio |
+  |---|---|---|---|---|
+  | para C line 1 (`lvl=1`, `sz=1600`) | 13.60pt | **13.95pt** (rms 0.62px) | 13.69pt (rms 1.00px) | **1.019** |
+  | para A line 4 (`lvl=0`, `sz=2000`) CONTROL | 17.00pt | 16.79pt (rms 0.49px) | 16.85pt (rms 0.28px) | **0.996** |
+
+  Both fits carry a common ~1% downward bias (the estimator uses `hmtx`
+  advances without kerning), which the control's 0.996 calibrates away;
+  the meaningful figure is the RELATIVE one, 1.019/0.996 = **PowerPoint
+  renders that paragraph ~2.3% larger**, while rendering the 17pt
+  paragraph at the same size this engine does.
+
+  **Leading hypothesis, explicitly a hypothesis**: PowerPoint rounds an
+  autofit-scaled size to a whole point. `1600 x 0.85 = 13.60 -> 14`
+  (ratio 1.029) and `2000 x 0.85 = 17.00 -> 17` (ratio 1.000) is the
+  only candidate rule that fits BOTH paragraphs, and PowerPoint's fitted
+  13.95pt is within 0.05pt of 14. Rounding to the nearest half point
+  (13.5) is falsified -- it predicts PowerPoint should be *narrower*.
+
+  **Why nothing was changed.** This is one paragraph in one deck.
+  Censusing group 3 for a second test case -- a deck whose slide-1
+  `normAutofit@fontScale` yields a non-integer point size AND has a
+  PowerPoint export -- returns **zero**. Changing how every autofit size
+  in the engine is rounded, on a single paragraph, is exactly the
+  fitted-to-one-fixture move this loop keeps catching elsewhere.
+
+  **The falsifiable test for whoever can run it**: take any deck whose
+  `a:normAutofit@fontScale` produces a non-integer point size and has a
+  real PowerPoint export; the rule predicts the export renders at the
+  **rounded whole point**, not the exact product. Groups 1 and 2 may
+  hold such a deck; group 3 does not. If it holds on a second
+  independent fixture, the change is a one-line rounding at the
+  `font_scale_pct1000` application site in `crate::text`.
+
+  No code change. `cargo test -p xenon-core --lib`: **821 passed,
+  0 failed**.
+
+- **Hundred-fifty-fifth run** (branch `fleet/group3`): the
+  `default_text_style_sz_centipt` gate question is **answered NO, with
+  evidence, and no code changed** -- that tier is unreachable for a
+  placeholder shape anywhere in the corpus.
+
+  The `@b`/`@i` chains gate `p:defaultTextStyle` off placeholder shapes
+  (`poi_alterman_security` proved it in pixels last run), which raised
+  the obvious question of whether the `@sz` tier needs the same gate.
+  Rather than argue from symmetry, the question was put to the corpus:
+  gating could only change a render where, on ONE placeholder run, all
+  of these hold -- no `a:rPr@sz`, no `a:pPr/a:defRPr@sz`, no `@sz` from
+  the layout's or master's matching placeholder `a:lstStyle`, no `@sz`
+  from the master `p:txStyles`, a `p:defaultTextStyle@sz` that does
+  exist, and a value differing from the terminal default so the two
+  rules are distinguishable at all.
+
+  | condition | placeholder runs surviving |
+  |---|---|
+  | placeholder runs, all 285 decks | 2012 |
+  | no `a:rPr@sz` | 1282 |
+  | no `a:pPr/a:defRPr@sz` | 1282 |
+  | no placeholder `a:lstStyle@sz` | 1074 |
+  | **no master `p:txStyles@sz`** | **0** |
+
+  **Zero discriminating fixtures.** Every one of the 1074 runs reaching
+  that point is answered by the master `p:txStyles` tier, so
+  `p:defaultTextStyle` is never consulted for a placeholder's size in
+  any of the 285 decks. Gating it would be a provable no-op: no fixture
+  could distinguish the rules and no test could fail for the right
+  reason, so red-then-green says leave it alone.
+
+  **Correction -- the first stated mechanism was false.** This entry
+  originally justified the zero with "real masters always write a full
+  `p:txStyles` with sizes at every level". They do not: of **335
+  masters in the corpus only 202 carry a `p:txStyles` at all, so 133
+  (40%) have none**. The zero is real but comes from two different
+  facts: (1) **no placeholder run reaches any of those 133** -- the
+  decks owning them have no placeholder shapes whatsoever (the 100
+  `gslides_*` Google Slides exports and ~10 LibreOffice decks emit every
+  shape as a plain `<p:sp>` with zero `<p:ph>`; placeholder runs
+  reaching a `txStyles`-less master: **0**); and (2) for all 1074 runs
+  that do reach the master tier, the matching (style, level) entry
+  carries a `@sz`. A deck that would discriminate is therefore one with
+  real placeholders whose master lacks `p:txStyles` -- a combination
+  this corpus does not contain. The measured funnel was right; the
+  explanation attached to it was not, and it had been written into a doc
+  comment at the point of use, which is where a wrong reason does the
+  most damage.
+
+  **The funnel is what makes the zero a fact rather than a bug.** A bare
+  "0 matches" is exactly the shape of an under-matching regex, so the
+  population was counted at every stage: it stays large (2012 -> 1282 ->
+  1074) right up to the single filter that always fires. The drop has
+  one identified cause, not an unexplained vanishing.
+
+  Recorded as a doc comment on `default_text_style_sz_centipt` itself,
+  with the funnel table, so the next reader does not re-derive it -- and
+  noting that if a deck ever does reach there, `placeholder_chain_bool`'s
+  gate and master's `b7a5b93` are the precedent.
+
+  No behaviour change. `cargo test -p xenon-core --lib`: **821 passed,
+  0 failed**.
+
+  **Next**: the `poi_pptx2svg` ~2% cumulative-advance residual.
+
+- **Hundred-fifty-fourth run** (branch `fleet/group3`): **`a:rPr@i`
+  resolves through the placeholder chain**, on the same ladder as `@b`
+  — and, more importantly, **`p:defaultTextStyle` is now gated OFF for
+  placeholder shapes**, a correction the prediction step caught before
+  any code was written.
+
+  **The census found no collision this time, which is itself the
+  result.** `cap` collides with `a:ln@cap` and `b` with five
+  rect-`bottom` attributes plus `a:scrgbClr`'s blue channel, so `i` was
+  classified by enclosing element on the same expectation. It does not
+  collide: **all 1,477 raw `i="..."` hits sit on a run-properties
+  element** (877 `a:rPr`, 405 `a:defRPr`, 195 `a:endParaRPr`), leftover
+  zero. Classifying proved that rather than assuming it. Of those, 848
+  sit on a slide's own `a:rPr` (already reachable) and **400 on an
+  `a:defRPr` in a slideMaster (152), slideLayout (138) or theme (110)**
+  — the previously-unreachable tier.
+
+  **The prediction step caught a real defect in the ladder itself.**
+  Reimplementing the resolution independently in Python (the method that
+  matched bold exactly) predicted two decks, and the second was
+  `poi_alterman_security` resolving italic from **`p:defaultTextStyle`**
+  — a tier no bold case had exercised. Checking that deck's PowerPoint
+  export first: its `ctrTitle` authors `sz="4000" b="1"` with no `@i`,
+  slideLayout1's `ctrTitle` entry is an empty `<a:defRPr/>`, the master
+  `p:titleStyle` is silent on `@i`, and `p:defaultTextStyle/a:lvl1pPr/
+  a:defRPr` authors `i="1"` — yet **the real export renders that title
+  bold and upright**. `p:defaultTextStyle` supplies defaults for text
+  that does not inherit from a placeholder chain; a placeholder's chain
+  terminates at its master. Copying bold's ladder verbatim would have
+  italicised a title PowerPoint draws upright and made that fixture
+  worse. The tier is now gated on `shape.ph.is_none()`.
+
+  Re-running the predictor with the gate: italic drops to **1 deck**, and
+  **bold stays at the same 3** — none of bold's fixtures ever used that
+  tier, so the already-landed bold behaviour is unchanged by the
+  correction (verified by re-render below, not merely by argument).
+
+  A **flag, not a silent fix**: the sibling [`default_text_style_sz_
+  centipt`] tier is still ungated, and its own doc comment records that
+  the fixture motivating it authored identical sizes at both tiers and
+  so could not distinguish them. This fixture is evidence the ungated
+  posture may be wrong for size too — deliberately left alone rather
+  than changed as a side effect of an italic ticket, since it needs its
+  own measurement on a deck whose two sizes actually differ.
+
+  Implementation: `placeholder_chain_bold` generalised to
+  `placeholder_chain_bool(shape, level, chain, attr)`, so `@b` and `@i`
+  — routinely authored on the very same `a:defRPr` — cannot drift onto
+  different chains. Two new tests: the italic chain (whose layout
+  authors only `@i`, with an assertion that bold stays off, so italic
+  cannot pass by reading bold's slot), and the gate itself, which
+  asserts BOTH that `p:defaultTextStyle` fails to reach a `ctrTitle`
+  placeholder AND that it still reaches a plain text box — a change that
+  dropped the tier entirely would pass the first and fail the second.
+
+  Group: **1 of 82 renders changed**, exactly as predicted --
+  `poi_WithMaster`, whose slideLayout1 `subTitle` authors `<a:defRPr
+  b="1" i="1" baseline="0">`, bold and italic on one element, so it
+  exercises the shared ladder for both at once. `poi_alterman_security`
+  is byte-identical, proving the gate end-to-end rather than only in a
+  unit test, and bold's own three fixtures are byte-identical too --
+  **the correction does not retroactively change landed behaviour**.
+
+  **The composite score got very slightly WORSE and the change ships
+  anyway**: `poi_WithMaster` 5.66 -> **5.73** (blurabs 0.761 -> 0.762,
+  i.e. unmoved). Per the standing rule, the image was inspected instead
+  of the number being trusted: PowerPoint renders that subtitle italic,
+  this engine rendered it upright, and it now renders it italic. The
+  diff is confined to a single row band (y[423,461], x[323,640] -- the
+  subtitle, nothing else), and within that band the composite prefers
+  the upright version by 0.24 meanabs.
+
+  So the property itself was measured rather than argued -- but the
+  FIRST attempt at that measurement was unsound, and the corrected
+  figures are below.
+
+  **Withdrawn**: a per-row ink-centroid regression over the band, which
+  reported PowerPoint at -0.529 dx/dy (-27.9 deg) and the new render at
+  -0.564 (-29.4 deg), i.e. "slant matched, 12.7x improvement". It does
+  not replicate -- a second implementation of the same idea, on the same
+  window, read -1.294 and -0.883. The estimator is the problem, not the
+  implementations: a whole-line row centroid measures where each row's
+  ink happens to sit, which is dominated by WHICH GLYPHS occupy that row
+  (ascender / x-height / descender bands hold different glyphs with
+  different natural centres), not by glyph shear. Both readings are also
+  physically impossible for text italic, which is ~10-15 deg; -27.9 and
+  -52 deg are not slants any italic face has. **A figure outside the
+  physically plausible range should have been caught before it was
+  reported.**
+
+  **Corrected, by asking the question directly**: what ADDITIONAL shear,
+  applied to our render, best aligns it to PowerPoint's? Every ink pixel
+  participates, intensity is correlated continuously (so no ink
+  threshold enters), and each candidate shear is slid to its best
+  horizontal offset before scoring by normalised cross-correlation
+  (`scratchpad/g3/shear_sweep.py`). Two controls calibrate it:
+
+  | measurement | extra shear needed | expected |
+  |---|---|---|
+  | title band, upright in both (control) | **-1.11 deg** | ~0 -> noise floor ~1 deg |
+  | subtitle, our PRE-FIX upright render (control) | **-11.94 deg** | ~ -12, the full italic angle |
+  | subtitle, our POST-FIX italic render | **-2.89 deg** | 0 if we matched |
+
+  So slant error falls **11.94 deg -> 2.89 deg, a 4.1x reduction**, and
+  our italic reaches ~76% of PowerPoint's angle. A real residual of
+  ~2.9 deg remains -- above the ~1 deg noise floor, so it is a genuine
+  under-slant, not measurement noise. The independent connected-
+  component stem-angle method agrees on the direction and the existence
+  of a residual (PowerPoint -12.14 deg, pre-fix +0.00, post-fix -7.27,
+  with an upright control reading +0.09), though at n=6-8 components its
+  point estimate is looser.
+
+  The change still clearly ships: the property went from 0% to ~76% of
+  target, and the composite's +0.07 is sub-pixel alignment between two
+  differently-drawn italics (`blurabs` +0.001 says the same). But
+  "matched" was wrong; "closed three quarters of the gap, residual
+  ~2.9 deg" is the honest statement.
+
+  **RESOLVED -- the residual is the font, and no resolution work can
+  close it. Do not re-open this as a slant bug.** The bundled faces'
+  own `post` tables declare their italic angles:
+
+  | face | declared italic angle |
+  |---|---|
+  | **Carlito-Italic / Carlito-BoldItalic** | **-7.00 deg** (what we render with) |
+  | Caladea-Italic | -9.00 deg |
+  | Cousine-Italic | -12.00 deg |
+  | Tinos-Italic | -16.33 deg |
+
+  PowerPoint's own subtitle measures ~ **-12 deg**. Carlito declares
+  **-7.00 deg**, and the connected-component stem method measured our
+  post-fix render at **-7.27 deg** -- near-exact against the declared
+  value, which both validates that estimator and proves this engine is
+  faithfully painting Carlito's real italic outlines. The gap is the
+  **Carlito-for-Calibri substitution floor**: Carlito was chosen for
+  metric compatibility on ADVANCES (which it delivers), but its italic
+  angle is ~5 deg shallower than Calibri's. So this fix reaches the
+  maximum achievable with the bundled fonts; the remaining ~2.9 deg is
+  unfixable by design, in the same class as the glyph-shape residuals
+  Group 1 characterised, now with a precise number attached.
+
+  **An observation, explicitly NOT a recommendation**:
+  `FAUX_ITALIC_SKEW_KX` is `tan(12 deg)`, which matches PowerPoint's
+  measured -12.14 deg almost exactly -- so the SYNTHETIC italic path
+  would land closer to PowerPoint's angle than the real Carlito face
+  does. That is not a reason to prefer a synthesised shear when a real
+  italic face exists: it would buy one angle at the cost of wrong
+  letterforms (a sheared upright `a`/`e`/`f` is not an italic `a`/`e`/
+  `f`). Recorded only as why that constant looks well-chosen.
+
+  `cargo test -p xenon-core --lib`: **821 passed, 0 failed** (819 + 2).
+  `render_e2e`: 88 passed / 4 failed, the same pre-existing four --
+  including `real_world_poi_alterman_security_slide1_subtitle_italic_
+  ...`, which stays red as expected: that test concerns the subtitle's
+  own DIRECT `i="1"`, not the chain, so this change should not have
+  fixed it and did not.
+
+  **Independently corroborated after the fact**: master already carries
+  `b7a5b93`, "resolve NON-placeholder shape text color/size via
+  presentation `defaultTextStyle`, not master `otherStyle`" -- the same
+  semantics, established for colour and size by a different session from
+  different fixtures. This gate was derived here from
+  `poi_alterman_security`'s pixels without knowledge of that precedent;
+  two independent derivations agreeing is the strongest evidence the
+  rule is right.
+
+  **A note on the method itself**: until now, predict-then-measure has
+  *verified implementations*. Here the independent ladder predicted a
+  deck, PowerPoint's export was checked FIRST, and the design was
+  invalidated before any code existed to test. The prediction step
+  caught a defect in the ladder, not in the code.
+
+  **Next**: the `poi_pptx2svg` ~2% cumulative-advance residual, still
+  open and well-posed; and the ungated `default_text_style_sz_centipt`
+  question flagged above.
+
+- **Hundred-fifty-third run** (branch `fleet/group3`): **`a:rPr@b` now
+  resolves through the placeholder/layout/master chain**, closing the
+  half of real bold authoring this engine could not reach.
+
+  **The census caught a 26% miscount before it became a claim.** A raw
+  `b="..."` grep over the corpus returns 11,490 hits -- but **2,354 of
+  those are not bold at all**: the `b` (*bottom*) coordinate on
+  `a:rect`/`a:fillToRect`/`a:srcRect`/`a:tileRect`/`a:fillRect`, and the
+  `b` (*blue*) channel on `a:scrgbClr`. Classifying every raw hit by its
+  enclosing element makes the split total: **9,136 run-properties +
+  2,354 other = 11,490**. Of the 9,136 real ones, 3,705 sit on a slide's
+  own `a:rPr` (already reachable) while **3,514 sit on an `a:defRPr` in
+  a slideLayout (3,049), slideMaster (355) or theme (110)** -- roughly
+  half of all bold authoring, previously unreachable. (This is the same
+  trap the `cap` census hit, where `cap` is shared with `a:ln@cap`.)
+
+  **Predicted before measuring, and the prediction was exact.** Unlike
+  `@cap`, bold *can* rewrap: it selects a different physical face
+  (`crate::fonts`' (family, bold, italic) 2x2) and `crate::render`'s own
+  `measure_substring_emu`/`reshape_glyphs` shape against that face, so a
+  run turning bold measures wider. So the affected fixtures were
+  predicted first, by reimplementing the whole ladder independently in
+  Python (`scratchpad/g3/predict_bold.py`) rather than by reasoning from
+  the Rust: **3 of 95 group-3 decks** -- `poi_60810` (title, layout
+  tier), `poi_WithMaster` (subTitle, layout tier),
+  `poi_au.asn.aes...Maloney` (ctrTitle, master `p:txStyles` tier).
+  Re-rendering produced **exactly those 3 of 82, no misses and no
+  surprises**, so the independent ladder and the implementation agree
+  across every fixture.
+
+  **Rewrap actually observed: none.** Ink-band counts are identical
+  before and after on all three (10/10, 3/3, 2/2 line bands) -- every
+  affected run is a short title or subtitle that fits its line at either
+  weight. The mechanism is real and was checked rather than assumed; it
+  simply did not fire here.
+
+  **The `poi_60810` title now lands exactly.** The Hundred-fifty-second
+  run predicted that the 7px still missing after `cap="all"` (223px
+  against PowerPoint's 230px) was precisely the `b="1"` authored on the
+  very same `a:defRPr`. With bold resolving, that title's right edge is
+  **293px against PowerPoint's 293px** -- exact -- and its ink is 2,166
+  against 2,122. That is the earlier attribution confirmed, not
+  re-argued.
+
+  Implementation: `resolve_slide_run_styles` had **no chain access at
+  all** (unlike `cap`, which reused an already-chain-aware resolver), so
+  this adds `resolve_slide_run_styles_with_chain` alongside it, threading
+  the four chain roots through a small `RunStyleChain` struct;
+  `resolve_slide_run_styles` is now a thin all-`None` wrapper, so every
+  existing caller and test keeps its exact behaviour. The per-paragraph
+  tier is `placeholder_chain_bold`, deliberately walking the identical
+  ladder as `placeholder_lst_style_caps` -- bold and caps are authored on
+  the *same* `a:defRPr` in the real fixtures and must never resolve on
+  different chains. It reuses the `*_def_rpr_attr` readers added last
+  run, which is what made this tractable.
+
+  Scope: **bold only**. `@i` sits on the same `a:defRPr` and has the same
+  shape of gap, but it is a separate property with its own blast radius
+  and gets its own census rather than riding along as "nearly free".
+
+  Group: 3 of 82 renders changed, all improving -- `poi_60810` 40.91 ->
+  **37.91**, `poi_WithMaster` 8.39 -> **5.66**; the third
+  (`poi_au.asn.aes...Maloney`) has no PowerPoint export, so it is
+  reported as changed-but-unmeasured rather than assumed good. 79
+  byte-identical.
+
+  `cargo test -p xenon-core --lib`: **819 passed, 0 failed** (816 + 3).
+  `render_e2e`: 88 passed / 4 failed, the same pre-existing four.
+
+  **Next**: `@i` on the same chain, with its own census; and the
+  `poi_pptx2svg` ~2% cumulative-advance residual still stands open and
+  well-posed.
+
+- **Hundred-fifty-second run** (branch `fleet/group3`): **`cap="all"`
+  (ECMA-376 §21.1.2.3.13) is implemented**, resolving through the full
+  run-property chain rather than off the run alone, and applied to ONE
+  string that feeds both shaping and painting.
+
+  **Scoped from a census first, not from the one fixture in hand.** The
+  `cap` attribute name is shared with `a:ln@cap` (line cap), so a bare
+  grep conflates two unrelated features; counting both populations
+  separately over the 285-deck corpus splits **3766 raw `cap="..."`
+  exactly into 782 text-valued (`none`/`small`/`all`) + 2984 line-valued
+  (`flat`/`rnd`/`sq`), with no leftover**, and every one of the 782 sits
+  on a run-properties element. Of the 109 `all`/`small` occurrences,
+  **97 are on `a:defRPr` and only 12 on a run's own `a:rPr`; 91 live in a
+  `slideLayout`**. A run-tier-only implementation would therefore have
+  left ~89% of real authoring unrendered -- which is why this landed the
+  whole ladder: run `a:rPr@cap` -> paragraph `a:pPr/a:defRPr@cap` ->
+  placeholder-shape `a:lstStyle/a:lvlNpPr/a:defRPr@cap` (layout, then
+  master shape) -> master `p:txStyles` -> `p:defaultTextStyle`, the same
+  five tiers `sz` already walks.
+
+  That needed a genuinely missing primitive: **no reader for an arbitrary
+  named attribute off `a:defRPr` existed at any tier** -- all three were
+  hardcoded to `sz`, and the existing `*_attr_emu` family reads
+  `a:lvlNpPr`'s *own* tag, one element too shallow for a run property.
+  Added `lst_style_lvl_def_rpr_attr` (bag tiers), `tree_lvl_def_rpr_attr`
+  + `master_tx_style_def_rpr_attr` + `default_text_style_def_rpr_attr`
+  (RawTree tiers); `lst_style_lvl_def_rpr_sz` now delegates to the
+  generalized one so there is a single navigation site.
+
+  **The `ss` question, answered by measurement rather than assumed.**
+  Uppercasing is not length-preserving (German `ss` -> `SS`), so it is a
+  *measurement* problem before it is a glyph problem. Scanning every
+  `a:t` in the corpus: **exactly 2 of 22,473 runs change length under
+  `to_uppercase`**, both German `ss` in `poi_at.ecodesign...` slides 30
+  and 34 -- and **neither is reached by a `cap="all"`** (that deck's only
+  `cap="all"` sits on `slideLayout3`'s title, while those slides use
+  layouts 2 and 13). So no fixture exercises it today. It is nonetheless
+  handled *by construction*: `apply_caps` produces ONE `display_text`
+  which feeds both `RustybuzzShaper::shape` and `ResolvedTextRun::text`.
+  The pre-existing code shaped `run.text` directly, so applying caps only
+  at storage would have measured such a run one glyph short of what it
+  paints and corrupted every later wrap decision on the line. Pinned by
+  `cap_all_uppercases_eszett_to_ss_and_the_shaped_glyphs_follow`, which
+  asserts the glyph count follows the 7-character upper-cased string and
+  carries an `assert_ne!` against the 6-character authored one.
+
+  `cap="small"` is **deliberately left unimplemented** (one occurrence
+  corpus-wide): real small caps need reduced-height capitals this engine
+  cannot produce, and upper-casing them would paint full-height letters
+  -- a visibly wrong answer dressed as support. It returns the text
+  unchanged, with a test naming that as intentional.
+
+  **Predicted before re-rendering, then confirmed** on
+  `Test_Examples/pptx/poi_60810.pptx` slide1, whose title placeholder
+  authors `cap="all"` on both slideLayout4's own title `a:lstStyle` and
+  the master `p:titleStyle`, and which PowerPoint renders "TODAY'S
+  SESSION" against this engine's "Today's session". Predictions: the ink
+  band loses its descenders (all-caps has none) so its height drops from
+  26px toward PowerPoint's 22; the width grows from 197px toward but not
+  reaching PowerPoint's 230, because that title is *also* `b="1"` and
+  bold is a separate, unfixed gap; no rewrap, the title fitting one line
+  either way. Measured after: height **21**, width **223**, ink 1208 ->
+  **1584** (PowerPoint 2122), still one line band. The residual 7px is
+  the bold.
+
+  Group: re-rendering all 82 renderable group-3 fixtures, **3 of 82 PNGs
+  changed**, all three improving -- `poi_60810` 41.94 -> **40.91**,
+  `poi_ArtisticEffectSample` 12.54 -> **11.89**, `poi_bug65228` 3.68 ->
+  **3.49**; the other 79 byte-identical. A fourth deck screened as
+  slide-1-relevant, `poi_themes`, correctly did **not** move: its two
+  `cap="all"` sites are in slideMaster5/slideMaster7 while its slide 1
+  resolves slideLayout1 -> slideMaster1. That was a flaw in the screening
+  heuristic (which counted any `/slideMasters/` site without resolving
+  *which* master the slide's own layout points at), not in the change.
+
+  `cargo test -p xenon-core --lib`: **816 passed, 0 failed** (811 + 5).
+  `render_e2e` unchanged at 88 passed / 4 failed, the same pre-existing
+  four.
+
+  **Next**: the same `poi_60810` `a:defRPr` carries `b="1"` alongside its
+  `cap="all"`, and PowerPoint renders that title bold where this engine
+  does not -- bold does not yet walk the placeholder chain (only the run
+  and `a:pPr/a:defRPr` tiers). The `*_def_rpr_attr` readers added here
+  are exactly what that needs, but it is a separate property with its own
+  blast radius and deserves its own measurement rather than being folded
+  in as "nearly free".
+
+- **Hundred-fifty-first run** (branch `fleet/group3`): the level-keyed
+  `marL` lead is **falsified**, and the defect actually behind
+  `poi_pptx2svg`'s misplaced text is a different one, now fixed --
+  `a:normAutofit/@lnSpcReduction` must **not** reduce an *exact*
+  `a:lnSpc/a:spcPts`.
+
+  **Falsifying the inherited lead first.** The standing hypothesis was
+  that the wrap path receives level-0's `marL` (342900) instead of
+  level-1's (742950) on `poi_pptx2svg` slide1's `lvl="1"` paragraph,
+  making the wrap ~400000 EMU too wide (Xenon 3 lines, PowerPoint 4).
+  Two prior attempts to confirm it died on a hand-picked y-window that
+  straddled the wrong paragraph. This run identified the paragraph bands
+  **from the rendered image itself** (row-ink clustering, then matching
+  the band count and order against the slide XML's four-paragraph list)
+  and compared like with like. It does not hold:
+
+  - **Left edge is already correct.** The `lvl="1"` text starts at
+    x=137px in Xenon and x=136-137px in PowerPoint. Level-1's own
+    prediction is `(457200 off.x + 91440 lIns + 742950 marL)/9525 =
+    135.6px`; level-0's would be **93.6px**. Xenon is on the level-1
+    value, not the level-0 one.
+  - **Wrap limit is already correct.** Both engines break against
+    ~902.4px (`shape right 912 - rIns 9.6`), which is what the level-0
+    justified paragraph independently confirms (PowerPoint's justified
+    right edges: 900, 901, 900). PowerPoint's break after "for the" is
+    exactly that limit's prediction *given PowerPoint's own measured word
+    extents*: its line ends at 861px and its own "shape" is 45px wide, so
+    appending it reaches ~911px > 902.4px and must wrap. Xenon's limit is
+    boxed in at **[900, 917)** by its own two lines -- it accepted
+    "shape" ending at 900px, and rejected the following "in" (12px) which
+    a 944.4px level-0-derived limit would have accepted. 902.4 is in that
+    interval; 944.4 is not.
+
+  The line-count difference is instead the residual below, and
+  `master_tx_style_attr_emu`'s existing level-keyed tier (pixel-verified
+  on `poi_60810` at both levels) is doing its job. No code change; the
+  lead is closed.
+
+  **The real defect, measured on two paragraphs.** That shape's
+  `a:bodyPr` authors `<a:normAutofit fontScale="85000"
+  lnSpcReduction="10000"/>` and every one of its four paragraphs authors
+  an *exact* `a:lnSpc/a:spcPts`. Comparing ink-band tops **within** one
+  paragraph (so only `a:lnSpc` is in play, never `a:spcBef`/`a:spcAft`):
+
+  | paragraph | `a:lnSpc` | un-reduced | reduced 10% | PowerPoint | Xenon before |
+  |---|---|---|---|---|---|
+  | 0 (`sz=2000`) | `spcPts 2000` = 20pt | 26.67px | 24px | **27,27,27** | 24,24,25 |
+  | 2 (`sz=1600`, `lvl=1`) | `spcPts 3000` = 30pt | 40px | 36px | **40,40** | 36,36 |
+
+  Two paragraphs, two different exact values, PowerPoint landing on the
+  un-reduced figure to the pixel and this engine on exactly 90% of it.
+  `fontScale` **is** applied by both (paragraph 0's one unjustified line
+  measures 510px in PowerPoint and 511px here, at `sz*0.85`); only the
+  line-spacing half was over-applied. Fixed in
+  `render.rs::authored_line_advance_emu`: `lnSpcReduction` reduces the
+  proportional `a:spcPct` form and the no-`a:lnSpc` default pitch as
+  before, and leaves an author's exact `a:spcPts` measure alone.
+  Prediction stated before re-rendering, then confirmed: the pitches
+  became 27,27,27 and 40,40.
+
+  Deliberately **not** widened: this fixture carries no `a:spcPct`
+  paragraph under a `lnSpcReduction`, so it is no evidence either way
+  about the percentage form or the default pitch. Both keep their
+  existing tests.
+
+  **Blast radius, censused over the whole corpus** (285 decks; all 54 raw
+  `lnSpcReduction` tokens matched by the attribute regex, and the 12
+  unreadable decks are the deliberately-corrupt fuzz fixtures, listed
+  rather than silently skipped): 11 decks author a non-zero
+  `lnSpcReduction`, 6 author an `a:lnSpc/a:spcPts`, and **3 author both**
+  -- `poi_pptx2svg`, `poi_60810`, `poi_customGeo`, all three in group 3.
+  On slide 1 only `poi_pptx2svg` can move: `poi_60810` co-locates the two
+  on slides 10/18 plus a layout, `poi_customGeo` on slide 48. Confirmed
+  empirically -- re-rendering all 82 renderable group-3 fixtures, exactly
+  **1 of 82 PNGs changed a single byte**, so no regression in this group
+  is arithmetically possible.
+
+  `poi_pptx2svg` (this group's worst): score **87.68 -> 79.94**, SSIM
+  0.4081 -> 0.4277, blurabs 14.319 -> 11.252, meanabs 21.566 -> 20.306,
+  coverage 43.16% -> 44.46%, spurious 63.68% -> 62.59%.
+
+  `cargo test -p xenon-core --lib`: **811 passed, 0 failed** (810 + the
+  new `build_glyph_runs_leaves_an_exact_a_ln_spc_spcpts_unreduced_by_
+  normautofit_ln_spc_reduction`, whose bound is built from the authored
+  30pt measure alone and which carries an `assert_ne!` naming the
+  10%-reduced value so it cannot pass by arithmetic coincidence).
+  `render_e2e`: 88 passed / 4 failed, the same four proved pre-existing
+  by reverting this change and re-running.
+
+  **The residual, characterised but NOT explained.** Paragraph 2 still
+  renders 3 lines against PowerPoint's 4. Both engines wrap against the
+  same limit (above), so the cause is that this engine's cumulative
+  advance across that paragraph is short: comparing word *start* offsets
+  along its identical first line, this engine is 1px behind at "highest"
+  and 14px behind at the closing "the", i.e. ~2% over 619px. Inter-word
+  gaps are not the cause (81px total in PowerPoint, 80px here); the
+  drift is in glyph advances. It is size-specific: paragraph 0's one
+  unjustified line, same font, same deck, at `sz*0.85 = 17pt`, matches to
+  2px over 511px (+0.4%).
+
+  **A ligature hypothesis for that residual was raised and then
+  withdrawn on its own evidence.** At 7x zoom the BOLD 44pt title does
+  show a real difference -- PowerPoint draws "tting" with two separate
+  `t` crossbars and a free-standing `i` dot, this engine draws a joined
+  `tt` crossbar -- but the same word at regular weight, at both 17pt and
+  13.6pt, is ligated *identically* in both renders. So the ligature
+  difference is real but confined to the bold face, and it is NOT what
+  costs paragraph 2 its fourth line. The one-word title observation
+  would have justified an engine-wide shaper feature change that the
+  body-text check refutes; recorded here so it is not re-derived.
+  `fontScale` is exact on both sides (1600 -> 1360, 2000 -> 1700), so the
+  scale arithmetic is not it either. Cause still open.
+
+- **Hundred-fiftieth run** (branch `fleet/group3`): closes the open test
+  gap the Hundred-forty-ninth run disclosed -- a real regression test for
+  "justify against the CONTENT box, not the raw shape width" now exists.
+
+  **Why the first attempt was ill-posed, and how this one avoids it**: the
+  removed test's bound was `mar_l + (shape_width - mar_l)`, which
+  simplifies algebraically to `shape_width` -- i.e. it asserted the
+  *pre-fix* behaviour while appearing to assert the rule, and could not
+  fail for the reason it existed. The fix is to build the bound out of the
+  pieces the buggy code must **not** use, with values chosen so nothing
+  cancels: `l_ins=91440, r_ins=45720, mar_l=342900, mar_r=0`. Then
+  `expected_right = l_ins + mar_l + content_width`, which equals
+  `shape_width - 45720` -- not `shape_width`, and not any simpler
+  combination of the inputs. Two `assert_ne!`s guard it explicitly: one
+  that the expected bound itself does not collapse to `shape_width`, and
+  one that the measured edge does not.
+
+  **A second, genuine engine behaviour this surfaced**: the first rebuild
+  still failed, by exactly the 10-EMU slack. Cause: the test line was a
+  single long word, so the justified line had **no interior spaces**, and
+  `justify_line` correctly cannot distribute a deficit with nothing to
+  stretch -- the line rightly stays at its natural width. That is correct
+  behaviour, not a bug; the test text was wrong. Rebuilt with short words
+  (`"aa bb cc dd ee ..."`) sized so the content box fits `"aa bb cc dd "`
+  plus half the next word, giving three interior spaces to stretch. The
+  reason is recorded in the test so nobody re-introduces a single-word
+  line and concludes justification is broken.
+
+  `cargo test -p xenon-core --lib`: **810 passed, 0 failed** (809 + this
+  one). `render_e2e` unchanged at 88 passed / 4 failed, the same four
+  proved pre-existing at a pristine `57a6fb3`.
+
+- **Hundred-forty-ninth run** (branch `fleet/group3`, fidelity-fleet
+  worktree off `57a6fb3`): text **wrapping and justification now measure
+  against the CONTENT box** -- the shape's own box minus its `a:bodyPr`
+  lIns/rIns minus the paragraph's own `a:pPr@marL`/`@marR` -- instead of
+  the raw shape width.
+
+  **The bug**: `apply_paragraph_alignment` computed a correct
+  `content_width_emu` (Hundred-forty-third run) and used it for
+  `Center`/`Right`, but its `Justify` arm still called `justify_line(
+  entries, shape_width_emu - line_width_emu)`, and both wrap functions
+  (`wrap_single_run_paragraph`, `wrap_multi_run_paragraph`) took their
+  width straight off `scene.shapes[..].local_ext.0`. So justified lines
+  overhung their own right margin by exactly `lIns + rIns + marL + marR`,
+  and wrapping fitted correspondingly too many words per line.
+
+  **Pixel arithmetic, predicted then confirmed**
+  (`Test_Examples/pptx/poi_pptx2svg.pptx` slide1's justified "Content
+  Placeholder 4"; 960x720, 9525 EMU/px; geometry inherited from the
+  master body placeholder `off.x=457200 ext.cx=8229600`, default
+  `lIns/rIns=91440`, master `bodyStyle lvl1pPr marL="342900"`): the raw-
+  width reading stretches each line to 864px from a 93.6px start, right
+  edge **957.6px** -- exactly where this engine painted it. The content
+  box is `8229600 - 2x91440 - 342900 = 7704120 EMU = 808.8px`, right edge
+  **902.4px**. Real PowerPoint: **900px**. Post-fix this engine measures
+  **94..896**, against PowerPoint's **94..900**.
+
+  **A confounded first reading, corrected**: the initial measurement
+  showed our text starting 36px LEFT of PowerPoint's, which looked like a
+  missing `marL`. It was an artifact of comparing our **tofu bullet
+  glyph** (painted at `marL+indent = 0`) against PowerPoint's **text**
+  (at `marL`) -- the leftmost dark pixel in each image is a different
+  object. Re-measuring text-only (`x > 70`) showed both start at 94. The
+  real defect was entirely on the right edge.
+
+  **Result -- two improved, zero regressions**: `poi_pptx2svg` 59.44 ->
+  59.04 (SSIM 0.4033 -> 0.4081, coverage 42.83% -> 43.16%),
+  `poi_smartart-simple` 25.64 -> 23.54 (SSIM 0.6733 -> 0.7018, coverage
+  78.03% -> 79.40%). Group mean over 74: SSIM 0.9191 -> 0.9195, coverage
+  75.44% -> 75.46%, mean abs 6.462 -> 6.451.
+
+  **No unit test was added, deliberately and disclosed.** One was written
+  and then **removed**: its bound (`mar_l + (shape_width - mar_l)`)
+  collapses to `shape_width`, so it asserted a tautology rather than the
+  content-box rule, and it failed for a reason not understood within this
+  iteration. Shipping a test whose arithmetic its author cannot justify --
+  or tuning its bound until green -- is worse than shipping none, so it
+  was pulled. The change rests on the direct pixel measurement above and
+  on the 809 existing tests, which include the wrap/justify suite and
+  stayed green throughout. **A proper regression test for this rule is an
+  open ticket.**
+
+  **Residual on this fixture, characterised but not fixed**: its
+  *unjustified* `lvl="1"` block still wraps too wide (ours 96..898,
+  PowerPoint 96..855, and PowerPoint takes 4 lines where we take 3). The
+  effective width we use matches the **level-0** `marL` (342900), not
+  level 1's (742950) -- so the level-keyed margin appears not to reach the
+  wrap path, even though it demonstrably reaches bullet placement (the
+  Hundred-forty-fifth run measured level-1 bullets landing at 114px, i.e.
+  `marL+indent = 457200`). Recorded as a lead with its measured
+  signature, not guessed at.
+
+  `cargo test -p xenon-core --lib`: **809 passed, 0 failed**. `render_e2e`:
+  88 passed, 4 failed -- the same four proved pre-existing at a pristine
+  `57a6fb3`. `cargo build --workspace` green.
+
 - **Hundred-forty-eighth run** (branch `fleet/group3`, fidelity-fleet
   worktree off `57a6fb3`): **`a:lnSpc` now walks the placeholder/master
   chain**, the follow-up the Hundred-forty-seventh run's own `a:spcPct`
