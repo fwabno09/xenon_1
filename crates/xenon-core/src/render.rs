@@ -30,7 +30,10 @@ use xenon_raster::render::{
     render_scene_png_with_fills_kinds_and_strokes,
     render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows,
 };
-use xenon_raster::scene::{PathKind, CUSTOM_POLYGON_MAX_POINTS};
+use xenon_raster::scene::{
+    CustomContour, PathFillMode, PathKind, CUSTOM_POLYGON_MAX_CONTOURS,
+    CUSTOM_POLYGON_MAX_POINTS,
+};
 use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::RawTree;
 
@@ -3654,7 +3657,25 @@ impl ChartPaintCtx<'_> {
             id,
             PathKind::CustomPolygon {
                 pts,
-                len: u8::try_from(n).unwrap_or(0),
+                // Every chart polygon this builds -- a pie wedge, a
+                // filled radar polygon -- is ONE closed sub-path, so
+                // it maps onto exactly one contour spanning all `n`
+                // vertices. `closed: true` because both shapes are
+                // genuinely closed; the flat `len` field this
+                // replaces had no way to say otherwise.
+                contours: {
+                    let mut contours =
+                        [CustomContour::default(); CUSTOM_POLYGON_MAX_CONTOURS];
+                    contours[0] = CustomContour {
+                        len: u8::try_from(n).unwrap_or(0),
+                        sub: 0,
+                        fill: PathFillMode::Norm,
+                        stroke: true,
+                        closed: true,
+                    };
+                    contours
+                },
+                n_contours: 1,
             },
         ));
         if let Some(f) = fill {
