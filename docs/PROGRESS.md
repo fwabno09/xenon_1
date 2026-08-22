@@ -4,6 +4,62 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-forty-second run** (branch `fleet/group2`): **no code change
+  — a triage result recorded so the next attempt does not re-derive it.**
+  `lo_oox_tdf125085_WordArtFontTheme` (score 48.53) needs **two**
+  separate deferred subsystems, not a scoped fix, and is skipped.
+
+  **What the fixture actually is** (the name is misleading — it is not
+  the WordArt *bitmap-fill* machinery): a single `TextBox` at
+  `off(720000,720000) ext(2160000,2160000)` whose `a:bodyPr` carries
+  `<a:prstTxWarp prst="textPlain">`, holding two paragraphs of **Hebrew**
+  (`מדינת` / `ישראל`), `lang="he-IL"`, `algn="r" rtl="1"`, `sz="3600"`,
+  `srgbClr 00B050`. The theme's own `minorFont` is
+  `<a:latin typeface="Noto Serif"/><a:ea typeface="Noto Serif CJK TC"/>
+  <a:cs typeface="Noto Serif Hebrew"/>` -- so PowerPoint takes the
+  **complex-script (`a:cs`)** slot for this run, not the latin one.
+
+  **Gap 1 — script-ranked font fallback (LR-REQ-29 / SPEC-16 FONT-A1,
+  already deliberately deferred)**: we shape the run with Carlito, which
+  has no Hebrew, so every character renders `.notdef` (measured: ink
+  bbox x 182..299 y 89..178 of small boxes, against PowerPoint's
+  x 75..302 y 75..302 of real glyphs). `crate::text`'s own doc comment
+  already records that `a:ea`/`a:cs` are not read, and `fonts.rs`'s
+  module doc already records that step 5 (script-ranked fallback) and
+  LR-REQ-29's weighted ranking scorer are "explicitly not implemented ...
+  needs per-face cmap/script-coverage data".
+
+  **The finding worth keeping — this is cheaper than the module doc
+  implies**: that doc says there is "still no Noto coverage set", which
+  reads as *the glyphs are not shipped*. They are. Measured directly from
+  the vendored bytes' `cmap` tables, over U+05D0..U+05EA (27 Hebrew
+  codepoints): **Tinos 27/27, Cousine 27/27**, Carlito 0/27, Caladea
+  0/27. So LR-REQ-29 here does **not** need a new font asset, an intake
+  decision or an `assets.lock` change -- the covering faces are already
+  vendored and compiled in. What is missing is only the *selection*:
+  a per-face coverage check plus the ranking rule. For this fixture the
+  ranked answer is unambiguous, since the theme asks for a **serif**
+  Hebrew face (`Noto Serif Hebrew`) and Tinos is the bundled serif.
+  Deliberately not implemented here anyway: LR-REQ-29 specifies a
+  weighted ranking, and inventing an ad-hoc "first family with coverage"
+  rule would be a unilateral design choice against a spec'd, still-open
+  requirement -- the specs are the contract.
+
+  **Gap 2 — `a:prstTxWarp` text-to-shape fitting**: even with Hebrew
+  glyphs this fixture would still be wrong. PowerPoint's ink fills the
+  shape box **exactly** (x 75..302, y 75..302 px -- the shape's own
+  device box to the pixel), but `sz="3600"` at this slide scale is only
+  ~48px per em, so two lines would occupy ~100px, not 227px. That ~2x is
+  WordArt fitting its warped text to the shape geometry, which this
+  engine does not implement at all (the same `prstTxWarp` subsystem
+  already named when `lo_oox_tdf139618_WordArtBitmapFill` was skipped).
+  Right-alignment *is* already honored (our ink ends at x=299 against the
+  box's own right edge at 302), so `algn="r"`/`rtl="1"` are not at fault.
+
+  **Verdict**: two deferred subsystems stacked on one fixture. Skipped,
+  with the corpus intelligence above recorded. Also re-confirmed as
+  correctly out of scope in this group: `lo_oox_Scene3d_material_wireframe`
+  (real 3D) and `oxpt_CU018`/`CU019` (native chart rendering).
 - **Hundred-forty-first run** (branch `fleet/group2`, isolated worktree
   off `57a6fb3`): ActiveX control content behind `mc:AlternateContent`
   was unreachable by every resolver in this crate. Now read and placed.
