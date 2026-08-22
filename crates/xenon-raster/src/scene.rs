@@ -520,6 +520,41 @@ pub enum PathKind {
         /// already use.
         adj: i32,
     },
+    /// `prstGeom prst="bentConnector3"` — an open, **stroke-only**
+    /// three-segment elbow connector (`<a:path fill="none">`, straight
+    /// `lnTo`s only), carrying one `adj1` guide (ECMA default `50000`)
+    /// that places the vertical leg at `x1 = */ w adj1 100000`.
+    ///
+    /// Path: `(l,t) (x1,t) (x1,b) (r,b)`. Fully separable — `x1` is a
+    /// fraction of `w`, the `y`s are box edges, no `ss = min(w,h)` term
+    /// — and emitted through [`Self::curve_points`]'s own cubic
+    /// encoding (a straight segment is exactly a cubic with control
+    /// points at the one-third/two-thirds marks), so it reuses the
+    /// `curvedConnector*` paint arm and its connector-arrowhead handling
+    /// rather than adding an open-polyline backend entry point.
+    BentConnector3 {
+        /// ECMA's own `adj1` in raw Pct1000 units (default `50000`).
+        /// Deliberately unclamped, exactly as the `curvedConnector*`
+        /// family's own guides are — see [`Self::CurvedConnector2`].
+        adj1: i32,
+    },
+    /// `prstGeom prst="bentConnector5"` — the five-segment sibling of
+    /// [`Self::BentConnector3`], same stroke-only open-polyline
+    /// treatment, carrying `adj1`/`adj2`/`adj3` (each default `50000`).
+    ///
+    /// Path: `(l,t) (x1,t) (x1,y2) (x3,y2) (x3,b) (r,b)` with
+    /// `x1 = */ w adj1 100000`, `x3 = */ w adj3 100000`,
+    /// `y2 = */ h adj2 100000`. The source also declares `x2`/`y1`/`y3`
+    /// guides; those feed its `<a:cxnLst>` connection sites, not the
+    /// path, and are not computed here.
+    BentConnector5 {
+        /// ECMA's own `adj1` in raw Pct1000 units (default `50000`).
+        adj1: i32,
+        /// ECMA's own `adj2` in raw Pct1000 units (default `50000`).
+        adj2: i32,
+        /// ECMA's own `adj3` in raw Pct1000 units (default `50000`).
+        adj3: i32,
+    },
     /// `prstGeom prst="flowChartOffpageConnector"` (a "home plate"-style
     /// pentagon, square on top, pointed at the bottom) — no `avLst`;
     /// verified vertices (`<a:path w="10" h="10">`): `(0,0)`→top-left,
@@ -941,6 +976,10 @@ impl PathKind {
             | PathKind::CurvedConnector3 { .. }
             | PathKind::CurvedConnector4 { .. }
             | PathKind::CurvedConnector5 { .. }
+            // Open, stroke-only polylines — same contract as the
+            // `curvedConnector*` family above; see [`Self::curve_points`].
+            | PathKind::BentConnector3 { .. }
+            | PathKind::BentConnector5 { .. }
             | PathKind::Snip1Rect { .. }
             | PathKind::Snip2SameRect { .. }
             // `hexagon`'s own `x1 = ss*a/100000` guide carries an
@@ -1203,7 +1242,50 @@ impl PathKind {
         // `[0,w]x[0,h]` local box) into this module's shared centered
         // `[-1,1]^2` frame -- see this method's own doc comment.
         let lf = |x: f64, y: f64| ((2.0 * x / w - 1.0) as f32, (2.0 * y / h - 1.0) as f32);
+        // An open polyline in this method's own cubic encoding. A straight
+        // segment is *exactly* a cubic whose two control points sit at the
+        // one-third and two-thirds marks along it (degree elevation of a
+        // linear Bezier), so `bentConnector*` needs no separate open-path
+        // backend entry point -- it rides the identical
+        // `stroke_quad_curve` paint arm `curvedConnector*` already uses,
+        // arrowhead handling included.
+        let poly = |pts: &[(f64, f64)]| -> Vec<(f32, f32)> {
+            let mut out = Vec::with_capacity(1 + 3 * (pts.len() - 1));
+            out.push(lf(pts[0].0, pts[0].1));
+            for pair in pts.windows(2) {
+                let (p, q) = (pair[0], pair[1]);
+                let (dx, dy) = (q.0 - p.0, q.1 - p.1);
+                out.push(lf(p.0 + dx / 3.0, p.1 + dy / 3.0));
+                out.push(lf(p.0 + dx * 2.0 / 3.0, p.1 + dy * 2.0 / 3.0));
+                out.push(lf(q.0, q.1));
+            }
+            out
+        };
         match self {
+            // `bentConnector3`: `x1 = */ w adj1 100000`; path
+            // `(l,t) (x1,t) (x1,b) (r,b)`, `<a:path fill="none">`.
+            PathKind::BentConnector3 { adj1 } => {
+                let x1 = w * f64::from(adj1) / 100_000.0;
+                Some(poly(&[(0.0, 0.0), (x1, 0.0), (x1, h), (w, h)]))
+            }
+            // `bentConnector5`: `x1 = */ w adj1 100000`,
+            // `x3 = */ w adj3 100000`, `y2 = */ h adj2 100000`; path
+            // `(l,t) (x1,t) (x1,y2) (x3,y2) (x3,b) (r,b)`. The source's
+            // `x2`/`y1`/`y3` guides exist for its `<a:cxnLst>`, not for
+            // the path, and are deliberately not computed here.
+            PathKind::BentConnector5 { adj1, adj2, adj3 } => {
+                let x1 = w * f64::from(adj1) / 100_000.0;
+                let x3 = w * f64::from(adj3) / 100_000.0;
+                let y2 = h * f64::from(adj2) / 100_000.0;
+                Some(poly(&[
+                    (0.0, 0.0),
+                    (x1, 0.0),
+                    (x1, y2),
+                    (x3, y2),
+                    (x3, h),
+                    (w, h),
+                ]))
+            }
             PathKind::CurvedConnector2 => Some(vec![
                 lf(0.0, 0.0),
                 lf(w / 2.0, 0.0),
@@ -1487,15 +1569,31 @@ impl PathKind {
         // comment and `snip_points`'s own `clamp_adj` precedent.
         let a = f64::from(adj.clamp(0, 50_000));
         let inner_ratio = a / 50_000.0;
-        let swd2 = 0.5 / (18.0_f64).to_radians().cos();
-        let shd2 = 1.0 / (1.0 + (54.0_f64).to_radians().sin());
+        // Trig comes from `sincos_60kdeg`'s own fixed-point table, not
+        // runtime `f64` libm calls: this engine is deterministic across
+        // platforms (CLAUDE.md's integer/determinism rule), and libm's
+        // last-bit results are not guaranteed identical everywhere, while
+        // this table is a compiled-in constant. Every angle used here is
+        // an exact multiple of 18° = `1_080_000`, i.e. 72 of that table's
+        // own `0.25°` steps, so no lookup is rounded to a neighbour --
+        // the same exactness argument `Self::disk_points` already makes
+        // for its own 3° steps.
+        let trig = |ang_60k: i32| -> (f64, f64) {
+            let (s, c) = sincos_60kdeg(ang_60k);
+            let inv = 1.0 / FX_ONE as f64;
+            (s as f64 * inv, c as f64 * inv)
+        };
+        const DEG18_60K: i32 = 1_080_000;
+        const DEG54_60K: i32 = 3_240_000;
+        let swd2 = 0.5 / trig(DEG18_60K).1;
+        let shd2 = 1.0 / (1.0 + trig(DEG54_60K).0);
         let svc = shd2;
         let mut pts = Vec::with_capacity(10);
         for i in 0..10 {
             let r = if i % 2 == 0 { 1.0 } else { inner_ratio };
-            let t = (-162.0 + 36.0 * f64::from(i)).to_radians();
-            let x = 0.5 + swd2 * r * t.cos();
-            let y = svc + shd2 * r * t.sin();
+            let (sin_t, cos_t) = trig(-9_720_000 + 2_160_000 * i);
+            let x = 0.5 + swd2 * r * cos_t;
+            let y = svc + shd2 * r * sin_t;
             // fraction-of-box -> centered [-1,1] frame, the identical
             // conversion every other point method here uses.
             pts.push(((2.0 * x - 1.0) as f32, (2.0 * y - 1.0) as f32));
@@ -2795,6 +2893,75 @@ mod tests {
         assert_eq!(PathKind::Pentagon.star_points(), None);
         assert_eq!(PathKind::Hexagon { adj: 25_000 }.star_points(), None);
         assert_eq!(PathKind::Star5 { adj: 19_098 }.polygon_points(), None);
+    }
+
+    /// A straight segment encoded as a cubic must have its control points
+    /// exactly on the segment, at the one-third and two-thirds marks --
+    /// that exactness is the whole reason `bentConnector*` can ride the
+    /// `curvedConnector*` paint arm instead of needing an open-polyline
+    /// backend entry point.
+    #[test]
+    fn bent_connector3_encodes_its_polyline_as_exact_cubics() {
+        let got = PathKind::BentConnector3 { adj1: 50_000 }
+            .curve_points(1000, 500)
+            .expect("non-degenerate box");
+        // start + 3 segments * 3 points
+        assert_eq!(got.len(), 10);
+        // adj1=50000 -> x1 = w/2 -> local x 0.0
+        approx(got[0], (-1.0, -1.0), 1e-5, "start (l,t)");
+        approx(got[3], (0.0, -1.0), 1e-5, "corner (x1,t)");
+        approx(got[6], (0.0, 1.0), 1e-5, "corner (x1,b)");
+        approx(got[9], (1.0, 1.0), 1e-5, "end (r,b)");
+        // First segment's controls sit on the straight run from
+        // (-1,-1) to (0,-1): x at -2/3 and -1/3, y unchanged.
+        approx(got[1], (-2.0 / 3.0, -1.0), 1e-5, "seg1 c1");
+        approx(got[2], (-1.0 / 3.0, -1.0), 1e-5, "seg1 c2");
+    }
+
+    /// `adj1` really moves the vertical leg: at 25% the corner sits a
+    /// quarter of the way across, not halfway.
+    #[test]
+    fn bent_connector3_adj1_moves_the_elbow() {
+        let got = PathKind::BentConnector3 { adj1: 25_000 }
+            .curve_points(1000, 500)
+            .expect("box");
+        approx(got[3], (-0.5, -1.0), 1e-5, "x1 = w/4 -> local -0.5");
+    }
+
+    /// Five segments, and `adj2` places the horizontal mid-run at
+    /// `y2 = h*adj2/100000` -- the guide that distinguishes this preset
+    /// from `bentConnector3`.
+    #[test]
+    fn bent_connector5_uses_all_three_adjustments() {
+        let got = PathKind::BentConnector5 {
+            adj1: 25_000,
+            adj2: 75_000,
+            adj3: 60_000,
+        }
+        .curve_points(1000, 400)
+        .expect("box");
+        assert_eq!(got.len(), 16, "start + 5 segments * 3");
+        approx(got[0], (-1.0, -1.0), 1e-5, "start (l,t)");
+        approx(got[3], (-0.5, -1.0), 1e-5, "(x1,t), x1 = w*0.25");
+        approx(got[6], (-0.5, 0.5), 1e-5, "(x1,y2), y2 = h*0.75");
+        approx(got[9], (0.2, 0.5), 1e-5, "(x3,y2), x3 = w*0.60");
+        approx(got[12], (0.2, 1.0), 1e-5, "(x3,b)");
+        approx(got[15], (1.0, 1.0), 1e-5, "end (r,b)");
+    }
+
+    /// Both are open, stroke-only paths: no closed-polygon vertex list.
+    #[test]
+    fn bent_connectors_have_no_polygon_points() {
+        assert_eq!(PathKind::BentConnector3 { adj1: 50_000 }.polygon_points(), None);
+        assert_eq!(
+            PathKind::BentConnector5 {
+                adj1: 50_000,
+                adj2: 50_000,
+                adj3: 50_000
+            }
+            .polygon_points(),
+            None
+        );
     }
 
     #[test]

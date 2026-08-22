@@ -225,6 +225,32 @@ pub fn preset_name_kind(prst: &str, av_lst_text: &str) -> PathKind {
         // comment for the full fetched-formula account and exactly why
         // these guides are never clamped to `0..=100000` the way
         // `roundRect`'s own `adj` is.
+        // Round 10: the `bentConnector*` family — the straight-segment
+        // siblings of `curvedConnector*` above, same `<a:path
+        // fill="none">` stroke-only contract, same unclamped-guide
+        // treatment. Confirmed bugs: `Test_Examples/pptx/poi_shapes.pptx`
+        // slide 1 (`bentConnector3`) and `lo_oox_connectorConnection.pptx`
+        // slide 1 (`bentConnector5`), both previously drawing their
+        // bounding-box rectangle instead of an elbow.
+        "bentConnector3" => PathKind::BentConnector3 {
+            adj1: extract_named_adj_guide_value(text, "adj1").unwrap_or(BENT_CONNECTOR_DEFAULT_ADJ),
+        },
+        "bentConnector5" => PathKind::BentConnector5 {
+            adj1: extract_named_adj_guide_value(text, "adj1").unwrap_or(BENT_CONNECTOR_DEFAULT_ADJ),
+            adj2: extract_named_adj_guide_value(text, "adj2").unwrap_or(BENT_CONNECTOR_DEFAULT_ADJ),
+            adj3: extract_named_adj_guide_value(text, "adj3").unwrap_or(BENT_CONNECTOR_DEFAULT_ADJ),
+        },
+        // `actionButtonBlank`'s own real `<a:pathLst>` is literally
+        // `(l,t) (r,t) (r,b) (l,b)` -- a plain rectangle, with no `avLst`
+        // and no `gdLst` at all. So `PathKind::Rect` is not a fallback
+        // here, it is the *correct* geometry, and this explicit arm says
+        // so rather than leaving the preset to reach the same result by
+        // accident through `_ =>`. Verified: `Test_Examples/pptx/
+        // poi_51187.pptx` slide 1 renders at SSIM 1.0000 / 0.000% pixels
+        // differing against its real PowerPoint export. (The 3-D "button"
+        // look PowerPoint gives these presets comes from the shape's own
+        // `p:style`/effects, not from its geometry.)
+        "actionButtonBlank" => PathKind::Rect,
         "curvedConnector2" => PathKind::CurvedConnector2,
         "curvedConnector3" => PathKind::CurvedConnector3 {
             adj1: extract_named_adj_guide_value(text, "adj1")
@@ -339,6 +365,15 @@ const HEXAGON_DEFAULT_ADJ: i32 = 25_000;
 /// siblings are the same fixed stretch constants `pentagon` carries and
 /// are likewise not extracted here.
 const STAR5_DEFAULT_ADJ: i32 = 19_098;
+
+/// `bentConnector3`'s own `adj1` and `bentConnector5`'s own `adj1`/`adj2`/
+/// `adj3` guide defaults (`<a:gd name="adj1" fmla="val 50000"/>` and its
+/// siblings, in each preset's own real `presetShapeDefinitions.xml`
+/// entry) -- the same literal [`CURVED_CONNECTOR_DEFAULT_ADJ`] already
+/// uses for the `curvedConnector*` family, kept separate because the two
+/// families are unrelated presets that merely share ECMA's own chosen
+/// "halfway" default.
+const BENT_CONNECTOR_DEFAULT_ADJ: i32 = 50_000;
 
 /// ECMA-376's own documented default value for `snip2SameRect`'s own
 /// *second* guide, `adj2` (`<a:gd name="adj2" fmla="val 0"/>` in the
@@ -1100,6 +1135,45 @@ mod tests {
     /// Round 9: `pentagon`/`hexagon` each reach their own distinct kind
     /// rather than the `_ => PathKind::Rect` bounding-box fallback they
     /// silently used to take.
+    /// Round 10: the `bentConnector*` family reaches its own kinds, with
+    /// each guide read by name and defaulted independently.
+    #[test]
+    fn prst_geom_kind_reads_the_bent_connector_family() {
+        let b3 = bag_with(br#"<a:prstGeom prst="bentConnector3"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(
+            prst_geom_kind(&b3),
+            Some(PathKind::BentConnector3 { adj1: 50_000 })
+        );
+        let b3a = bag_with(
+            br#"<a:prstGeom prst="bentConnector3"><a:avLst><a:gd name="adj1" fmla="val 31000"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(
+            prst_geom_kind(&b3a),
+            Some(PathKind::BentConnector3 { adj1: 31_000 })
+        );
+        let b5 = bag_with(
+            br#"<a:prstGeom prst="bentConnector5"><a:avLst><a:gd name="adj2" fmla="val 12000"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(
+            prst_geom_kind(&b5),
+            Some(PathKind::BentConnector5 {
+                adj1: 50_000,
+                adj2: 12_000,
+                adj3: 50_000
+            }),
+            "an authored adj2 must not disturb adj1/adj3's own defaults"
+        );
+    }
+
+    /// `actionButtonBlank`'s real path is a plain rectangle, so `Rect` is
+    /// the correct geometry rather than a fallback -- pinned explicitly so
+    /// a future preset sweep does not re-flag it as a gap.
+    #[test]
+    fn prst_geom_kind_reads_action_button_blank_as_a_genuine_rect() {
+        let bag = bag_with(br#"<a:prstGeom prst="actionButtonBlank"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(prst_geom_kind(&bag), Some(PathKind::Rect));
+    }
+
     #[test]
     fn prst_geom_kind_reads_pentagon_and_hexagon_to_their_own_kinds() {
         let pentagon = bag_with(br#"<a:prstGeom prst="pentagon"><a:avLst/></a:prstGeom>"#);

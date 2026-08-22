@@ -1244,7 +1244,18 @@ fn paint_scene(
             PathKind::CurvedConnector2
             | PathKind::CurvedConnector3 { .. }
             | PathKind::CurvedConnector4 { .. }
-            | PathKind::CurvedConnector5 { .. } => {
+            | PathKind::CurvedConnector5 { .. }
+            // Round 10: `bentConnector3`/`bentConnector5` join this arm
+            // unchanged. Their paths are straight-segment polylines, but
+            // `PathKind::curve_points` emits them in the identical cubic
+            // encoding (a line is exactly a cubic with control points at
+            // the one-third/two-thirds marks), and their own real
+            // `<a:path fill="none">` gives them the same never-filled,
+            // stroke-plus-arrowheads contract this arm already
+            // implements -- so they need no separate arm and no new
+            // backend entry point.
+            | PathKind::BentConnector3 { .. }
+            | PathKind::BentConnector5 { .. } => {
                 // The confirmed bug this round fixes (`Test_Examples/pptx/
                 // lo_oox_curvedConnectors.pptx` slide1's two `p:cxnSp`
                 // connectors): real per-shape cubic-Bezier control points

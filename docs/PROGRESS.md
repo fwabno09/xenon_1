@@ -4,6 +4,103 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-fortieth run** (branch `fleet/group1`, isolated worktree off
+  master `57a6fb3`): corpus-wide `prstGeom` sweep, phase 1 — plus a
+  determinism fix to run 139's own `star_points`.
+
+  **Survey first, over all 289 `Test_Examples` containers / 3,494 slide
+  parts** (12 unreadable: 11 deliberately-corrupt POI fuzz cases, the
+  legacy `.ppt` binary, and `poi_Divino_Revelado`; `keynote` `.key` files
+  hold no `ppt/slides` and are out of spec). **60 distinct presets
+  authored, 35 implemented, 39 gaps.** Two corrections were needed before
+  that list could be trusted, both recorded because either would have
+  misdirected the sweep:
+
+  - The implemented-set parser read only 16 of 35 arms — doc *comments*
+    in `shape_kind.rs` mention `_ => PathKind::Rect` before the real arm,
+    so an `index()` scan truncated the region and reported `pentagon`/
+    `hexagon`/`star5` as unimplemented. Now anchored on the real arm with
+    comments stripped.
+  - **`line` looked like the top target at 152 slides and is mostly not a
+    bug.** `render.rs` documents that every straight connector resolves
+    to `PathKind::Rect`, and a stroked *degenerate* box **is** a line: of
+    264 `line`/`straightConnector1` shapes, **211 have a minor axis under
+    2 device px and already render correctly**. Only **53 are genuinely
+    diagonal**, across 5 fixtures, **none on a slide 1**.
+
+  **Leverage is bounded by ground truth**, which is slide-1-only for 262
+  of 286 fixtures — so the ranking is by "appears on a slide 1 that has
+  GT", not by raw slide count. Highest-leverage single finding is a
+  *fixture*, not a preset: `lo_sd_tdf114848` slide 6 carries 14 missing
+  presets and slide 3 carries 7, so **two GT renders unlock 20 of the 36
+  slide-present gaps** (a greedy cover needs 10 slides for 31 of 36).
+
+  **Landed this phase**:
+  - `bentConnector3` / `bentConnector5` — open, stroke-only elbow
+    connectors (`<a:path fill="none">`). Both fully separable. Emitted
+    through `curve_points`'s existing cubic encoding, because a straight
+    segment is *exactly* a cubic with control points at the one-third and
+    two-thirds marks — so they ride the `curvedConnector*` paint arm and
+    its connector-arrowhead handling with **no new backend surface at
+    all**. `lo_oox_connectorConnection` (bentConnector5): score
+    **3.92 → 0.39**, SSIM **0.9835 → 0.9996**, blurabs **0.607 → 0.013**.
+  - `actionButtonBlank` — its real `<a:pathLst>` is literally
+    `(l,t) (r,t) (r,b) (l,b)`, a plain rectangle with no `avLst`/`gdLst`.
+    So `Rect` was already *correct*, not an accident: `poi_51187` slide 1
+    measures SSIM **1.0000** / **0.000%** differing. Given an explicit arm
+    so future sweeps stop re-flagging it as a gap.
+
+  **Determinism fix to run 139's `star_points`**: it computed its polar
+  construction with runtime `f64` libm trig. This engine is deterministic
+  across platforms and libm's last bits are not guaranteed identical, so
+  it now uses `xenon_layout::affine::sincos_60kdeg`'s compiled-in
+  fixed-point table — the same tool `disk_points` already uses, and every
+  angle involved is an exact multiple of 18° (72 of that table's 0.25°
+  steps), so no lookup is rounded to a neighbour. **Honest cost**: the
+  table is `FX_ONE = 1<<16`, coarser than `f64`, so the unrotated star's
+  painted area moves **8977 → 8976 px** against PowerPoint's 8977 — one
+  edge pixel (0.011%) traded for cross-platform reproducibility. Rotated
+  slide 4 is unchanged at 9051.
+
+  **Two findings that are NOT preset gaps**, both worth their own ticket:
+  - `poi_shapes` slide 1's dominant error (16,148 solid diff px, SSIM
+    0.9250) is **`Freeform 6`, a `custGeom`, painted as a filled
+    bounding-box rectangle** in theme accent blue where PowerPoint paints
+    nothing. `bentConnector3` was real but minor there (6.54 → 6.26).
+  - `lo_oox_tdf144742_funnel` (worst fixture in phase 1 at SSIM 0.7384 /
+    33.2% differing) authors the **same shape twice** — once as
+    `prstGeom prst="funnel"`, once as an equivalent `custGeom` — as a
+    LibreOffice equivalence test. **Both** currently paint as squares, so
+    implementing the `funnel` preset alone would fix only half of it.
+  Together these say the highest-value remaining work in this corpus is
+  **`custGeom` with curved segments** (`arcTo`/`cubicBezTo` plus its
+  guide-formula chain), which today falls back to a filled bounding box.
+  That is a genuine subsystem, not a scoped preset addition, and is
+  called out rather than started.
+
+  **`funnel` itself is also more than a polygon addition**: its path is
+  two subpaths where the second is a full ellipse with a **negative
+  sweep**, i.e. a nonzero-winding hole. The backend already fills with
+  `FillRule::Winding`, but `fill_quad_polygon` takes a single contour, so
+  funnel needs one new multi-contour backend method (mechanical — there
+  is exactly one `RasterBackend` implementor) *plus* arc flattening.
+
+  **Deferred, with reasons**: `flowChartDelay` (needs arc flattening for
+  its semicircular end; only 0.691% on its fixture), `funnel` (above),
+  `homePlate` (its only slide-1+GT fixture is `poi_bug65228`, reserved by
+  another agent).
+
+  **Tests**: `crates/xenon-raster/src/scene.rs` —
+  `bent_connector3_encodes_its_polyline_as_exact_cubics` (pins the
+  one-third/two-thirds control points that make the cubic reuse exact),
+  `bent_connector3_adj1_moves_the_elbow`,
+  `bent_connector5_uses_all_three_adjustments`,
+  `bent_connectors_have_no_polygon_points`.
+  `crates/xenon-core/src/shape_kind.rs` —
+  `prst_geom_kind_reads_the_bent_connector_family` (including that an
+  authored `adj2` leaves `adj1`/`adj3` at their own defaults),
+  `prst_geom_kind_reads_action_button_blank_as_a_genuine_rect`.
+
 - **Hundred-thirty-ninth run** (branch `fleet/group1`, isolated worktree
   off master `57a6fb3`): `prstGeom prst="star5"` was the **last**
   unimplemented preset anywhere in the `Test_Examples/google_slides`
