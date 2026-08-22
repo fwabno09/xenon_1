@@ -4,6 +4,31 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-fifty-eighth run**: **do NOT land `b5b91ca`.** Its
+  PowerPoint-side rule stands, but the engine-side effect is now
+  *contradictory*, not merely unverified. On `poi_pptx2svg` para 2 line 1
+  -- content identical before/after, confirmed VISUALLY rather than from
+  cluster lists -- width goes 704 -> 711 (+1.0%), ink 2906 -> 3174
+  (+9.2%), height 16 -> 16 (0%). A clean 13.60 -> 14.00pt change predicts
+  +2.94% width and about +6% ink. No size change yields that triple, and
+  an independent measurement of five word-start offsets on the same band
+  reads +0%. Para 2 does go 3 lines -> 4 with break positions matching
+  PowerPoint, but line 1 stays byte-identical -- which is not what a
+  uniform size increase produces. **The mechanism behind the improvement
+  is not the one the commit claims.**
+
+  Instruments tried and rejected, recorded so they are not retried: line
+  pitch (size-independent in this deck -- every paragraph authors an exact
+  `a:lnSpc/a:spcPts`, see `d809dec`), band height (confounded by the
+  rewrap moving letters between lines), and whole-line ink extent
+  (confounded whenever a line's word count changes -- that confound
+  invalidated two measurements in a row here).
+
+  The next step is to determine what `sz_centipt` actually reaches the
+  shaper for that paragraph, from inside the engine rather than from
+  pixels: every pixel-side instrument available on this fixture is
+  confounded by the rewrap the change itself causes.
+
 - **Hundred-fifty-seventh run** (branch `fleet/group3`): autofit-scaled
   font sizes are now **quantised to a whole point**. The rule is measured
   against PowerPoint on two independent decks; **one before/after
