@@ -4,6 +4,75 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-forty-seventh run** (branch `fleet/group1`): the
+  **`ST_PathFillMode` shade-tier resolver**, with `bevel` as its first
+  consumer — plus closing the `path_gradient` gap on the seven arms that
+  still had it.
+
+  **Measured**: slide 6 score 4.40 → **4.11**, SSIM 0.9393 → 0.9451,
+  threshold 7.921% → 6.236%, meanabs 4.397 → 3.853. Cumulative on that
+  slide across this agent's batches: **12.58 → 4.11**, SSIM 0.8384 →
+  0.9451.
+
+  **The four tier factors are measured, not quoted, and the measurement
+  corrected the model.** ECMA-376 describes `ST_PathFillMode`'s tiers
+  only qualitatively and gives no numeric factor, so `bevel` — which
+  exercises **four tiers against one flat base fill** — was used as the
+  oracle. On slide 6 its face is `#C0504D` and PowerPoint paints the four
+  rim faces `#D99694`/`#CC7270`/`#9A403E`/`#733026` (block-averaged over
+  5x5 interior samples, every sample exactly flat, so no anti-aliasing
+  contamination). Those fit **in plain sRGB space**: `lighten` =
+  `c + (255-c)·40%`, `lightenLess` = `·20%`, `darkenLess` = `c·80%`,
+  `darken` = `c·60%`.
+
+  Verified end-to-end against the export after implementing: face,
+  `lighten`, `darkenLess` and `darken` are **pixel-exact**, `lightenLess`
+  is off by exactly `1/255` on each channel.
+
+  **Two disclosures rather than one clean story.** (1) `lightenLess`'s
+  least-squares fit is nearer `19.4%` than `20%`; the clean symmetric
+  `20/40` pair is used because three of four tiers land exactly on clean
+  values and the residual is one 8-bit step — fitting `19.4%` would be
+  over-fitting a single shape. (2) This is **gamma space**, while the
+  pre-existing `smiley_eye_fill` routes `darkenLess` through
+  `xenon_layout::color`'s **linear-light** `Shade(62500)`. For that
+  fixture's colour the two agree within `1/255`, which is why the older
+  measurement held — but they are not the same operation, and this
+  evidence says PowerPoint works in gamma space. `smiley_eye_fill` is
+  deliberately **left alone** rather than churned on one shape's
+  evidence; flagged for a follow-up that measures a saturated colour,
+  where the two models would visibly diverge.
+
+  `bevel` itself is the first preset whose sub-paths differ by *shading*
+  rather than geometry: five faces from one arm, paired positionally with
+  the tiers its `<a:pathLst>` declares. `bevel_faces` returns a
+  fixed-length `[Vec<_>; 5]` precisely so that pairing is checkable at
+  the type level. The four trapezoids are each mitred at both ends, so
+  they tile the rim exactly and paint order is irrelevant.
+
+  **`path_gradient` closed on the remaining seven arms.** Batch 4 found
+  that gap (an `a:gradFill`/`a:path` fill silently falling through to the
+  shape's solid colour) and fixed three arms; `rightArrow`/`leftArrow`,
+  `snip*`, `star4`/`star5`, `hexagon`, `pie`, `flowChartMagneticDisk` and
+  `custGeom` still had it. All seven now branch. **Latent, not observed**
+  — no fixture in this corpus pairs those presets with a path gradient,
+  and all three measured fixtures are byte-identical after the change
+  (s6 4.11, s3 9.53, funnel 12.28) — but it is the same characterized
+  defect, and leaving seven arms inconsistent after fixing three would be
+  worse than either extreme.
+
+  **Tests**: `path_shade_tiers_match_the_real_powerpoint_exports_
+  measured_bevel_faces` (the export's own numbers as oracle, so changing
+  a factor has to argue with a real render),
+  `path_shade_tiers_carry_alpha_through_untouched` (shading must never
+  change coverage), `path_shade_tiers_are_monotonic_from_lighten_to_
+  darken` (catches a swapped constant pair that per-colour assertions
+  would miss if both were wrong the same way).
+
+  **Remaining on slide 6**: `teardrop` and `can`. Both need this
+  resolver plus more — `can` is a gradient-shaded body with a `lighten`ed
+  lid, `teardrop` mixes arcs with `quadBezTo`.
+
 - **Hundred-forty-sixth run** (branch `fleet/group1`): `funnel` — a
   deliberately **partial** fix, and the reason is structural, not
   incidental.

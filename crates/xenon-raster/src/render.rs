@@ -1246,6 +1246,8 @@ fn paint_scene(
                     backend.fill_quad_polygon_image(&quad, &points, image);
                 } else if let Some(gradient) = gradient {
                     backend.fill_quad_polygon_gradient(&quad, &points, gradient);
+                } else if let Some(path_gradient) = path_gradient {
+                    backend.fill_quad_polygon_path_gradient(&quad, &points, path_gradient);
                 } else if let Some(fill) = fill {
                     backend.fill_quad_polygon(&quad, &points, fill);
                 }
@@ -1376,6 +1378,8 @@ fn paint_scene(
                     backend.fill_quad_polygon_image(&quad, &points, image);
                 } else if let Some(gradient) = gradient {
                     backend.fill_quad_polygon_gradient(&quad, &points, gradient);
+                } else if let Some(path_gradient) = path_gradient {
+                    backend.fill_quad_polygon_path_gradient(&quad, &points, path_gradient);
                 } else if let Some(fill) = fill {
                     backend.fill_quad_polygon(&quad, &points, fill);
                 }
@@ -1404,6 +1408,8 @@ fn paint_scene(
                     backend.fill_quad_polygon_image(&quad, &points, image);
                 } else if let Some(gradient) = gradient {
                     backend.fill_quad_polygon_gradient(&quad, &points, gradient);
+                } else if let Some(path_gradient) = path_gradient {
+                    backend.fill_quad_polygon_path_gradient(&quad, &points, path_gradient);
                 } else if let Some(fill) = fill {
                     backend.fill_quad_polygon(&quad, &points, fill);
                 }
@@ -1470,11 +1476,56 @@ fn paint_scene(
                     backend.fill_quad_polygon_image(&quad, &points, image);
                 } else if let Some(gradient) = gradient {
                     backend.fill_quad_polygon_gradient(&quad, &points, gradient);
+                } else if let Some(path_gradient) = path_gradient {
+                    backend.fill_quad_polygon_path_gradient(&quad, &points, path_gradient);
                 } else if let Some(fill) = fill {
                     backend.fill_quad_polygon(&quad, &points, fill);
                 }
                 if let Some(stroke) = stroke {
                     backend.stroke_quad_polygon(&quad, &points, stroke, width_px, style);
+                }
+            }
+            PathKind::Bevel { .. } => {
+                // Corpus sweep phase 2 batch 7 (`lo_sd_tdf114848.pptx`
+                // slide 6's "Bevel 15"): the first preset whose sub-paths
+                // differ by **shading** rather than geometry. Five filled
+                // faces from one arm — the several-backend-calls
+                // technique the disk/smiley arms already use — each
+                // paired with the `ST_PathFillMode` tier its own
+                // sub-path declares.
+                //
+                // The pairing is positional and `bevel_faces` fixes the
+                // order, so the tiers are listed here in exactly the
+                // order that preset's `<a:pathLst>` declares them:
+                // centre face unshaded, then top, bottom, left, right.
+                let (w, h) = src.local_ext;
+                if let Some(faces) = kind.bevel_faces(w, h) {
+                    const TIERS: [PathShadeTier; 5] = [
+                        PathShadeTier::Norm,
+                        PathShadeTier::LightenLess,
+                        PathShadeTier::DarkenLess,
+                        PathShadeTier::Lighten,
+                        PathShadeTier::Darken,
+                    ];
+                    for (face, tier) in faces.iter().zip(TIERS) {
+                        // Gradient/image fills fall back to the shape's
+                        // solid for the shaded faces: a per-face gradient
+                        // would need each face's own sub-quad, and no
+                        // fixture in this corpus pairs `bevel` with one.
+                        // Disclosed, and strictly closer than the
+                        // bounding box this preset painted before.
+                        if let Some(fill) = fill {
+                            backend.fill_quad_polygon(&quad, face, path_shade_fill(fill, tier));
+                        }
+                    }
+                    if let Some(stroke) = stroke {
+                        // Sub-path 6 is stroke-only: the outer rectangle
+                        // and the inner face's own outline. The four
+                        // mitre diagonals fall out of stroking each face.
+                        for face in &faces {
+                            backend.stroke_quad_polygon(&quad, face, stroke, width_px, style);
+                        }
+                    }
                 }
             }
             PathKind::BlockArc { .. } | PathKind::Plaque { .. } => {
@@ -1530,6 +1581,8 @@ fn paint_scene(
                     backend.fill_quad_polygon_image(&quad, &points, image);
                 } else if let Some(gradient) = gradient {
                     backend.fill_quad_polygon_gradient(&quad, &points, gradient);
+                } else if let Some(path_gradient) = path_gradient {
+                    backend.fill_quad_polygon_path_gradient(&quad, &points, path_gradient);
                 } else if let Some(fill) = fill {
                     backend.fill_quad_polygon(&quad, &points, fill);
                 }
@@ -1612,6 +1665,8 @@ fn paint_scene(
                     backend.fill_quad_polygon_image(&quad, &points, image);
                 } else if let Some(gradient) = gradient {
                     backend.fill_quad_polygon_gradient(&quad, &points, gradient);
+                } else if let Some(path_gradient) = path_gradient {
+                    backend.fill_quad_polygon_path_gradient(&quad, &points, path_gradient);
                 } else if let Some(fill) = fill {
                     backend.fill_quad_polygon(&quad, &points, fill);
                 }
@@ -1709,6 +1764,8 @@ fn paint_scene(
                         backend.fill_quad_polygon_image(&quad, points, image);
                     } else if let Some(gradient) = gradient {
                         backend.fill_quad_polygon_gradient(&quad, points, gradient);
+                    } else if let Some(path_gradient) = path_gradient {
+                        backend.fill_quad_polygon_path_gradient(&quad, points, path_gradient);
                     } else if let Some(fill) = fill {
                         backend.fill_quad_polygon(&quad, points, fill);
                     }
@@ -3534,6 +3591,119 @@ fn i64_to_f32(v: i64) -> Option<f32> {
 /// the color space matches every other shade in this engine.
 const SMILEY_EYE_DARKEN_LESS_SHADE: i64 = 62_500;
 
+/// ECMA-376 `ST_PathFillMode`'s four shading tiers — the `fill="lighten"`
+/// / `"lightenLess"` / `"darkenLess"` / `"darken"` attribute a preset's
+/// `<a:path>` may carry, which shades that sub-path relative to the
+/// shape's own resolved fill. `Norm` is the absent/`"norm"` case.
+///
+/// A general resolver rather than one bespoke shader per preset: `bevel`
+/// alone uses four of the five in a single shape, `can` uses `lighten`,
+/// and the rest of the 3-D-look preset family draws from the same set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PathShadeTier {
+    /// No shading — the shape's own fill, unmodified.
+    Norm,
+    /// `fill="lighten"`.
+    Lighten,
+    /// `fill="lightenLess"`.
+    LightenLess,
+    /// `fill="darkenLess"`.
+    DarkenLess,
+    /// `fill="darken"`.
+    Darken,
+}
+
+/// How far [`PathShadeTier::Lighten`] blends toward white, in percent.
+/// See [`path_shade_fill`] for the derivation of all four constants.
+const SHADE_LIGHTEN_PCT: i32 = 40;
+/// [`PathShadeTier::LightenLess`]'s blend toward white, in percent.
+const SHADE_LIGHTEN_LESS_PCT: i32 = 20;
+/// What fraction of each channel [`PathShadeTier::DarkenLess`] keeps.
+const SHADE_DARKEN_LESS_PCT: i32 = 80;
+/// What fraction of each channel [`PathShadeTier::Darken`] keeps.
+const SHADE_DARKEN_PCT: i32 = 60;
+
+/// Apply a [`PathShadeTier`] to a resolved fill.
+///
+/// **Disclosed: these four constants are measured, not quoted** — the
+/// same posture [`SMILEY_EYE_DARKEN_LESS_SHADE`]'s own doc comment takes,
+/// and for the same reason: ECMA-376 describes `ST_PathFillMode`'s tiers
+/// only qualitatively ("a lighter shade of the shape's fill colour") and
+/// gives no numeric factor anywhere in the standard.
+///
+/// Derived from a real PowerPoint 16.0 export of `Test_Examples/pptx/
+/// lo_sd_tdf114848.pptx` slide 6, whose `bevel` ("Bevel 15") exercises
+/// **four tiers against one flat base fill** and so pins the whole family
+/// from a single shape. Its face is `#C0504D` and PowerPoint paints the
+/// four bevel faces `#D99694` / `#CC7270` / `#9A403E` / `#733026`
+/// (block-averaged over 5x5 interior samples, all exactly flat, so no
+/// anti-aliasing contamination). Those fit, **in plain sRGB space**:
+///
+/// | tier          | model                    | max residual |
+/// |---------------|--------------------------|--------------|
+/// | `lighten`     | `c + (255-c)·40%`        | 0.2/255      |
+/// | `lightenLess` | `c + (255-c)·20%`        | 1.0/255      |
+/// | `darkenLess`  | `c · 80%`                | 0.4/255      |
+/// | `darken`      | `c · 60%`                | 0.2/255      |
+///
+/// **Two honest caveats.** First, `lightenLess`'s best least-squares fit
+/// is nearer `19.4%` than `20%`; the clean symmetric `20/40` pair is used
+/// because three of the four tiers land exactly on clean values, the
+/// residual is at most one 8-bit step, and fitting `19.4%` would be
+/// over-fitting a single shape. Second, this is **gamma-space**, unlike
+/// [`smiley_eye_fill`], which routes `darkenLess` through
+/// `xenon_layout::color`'s linear-light `Shade` op. Those two disagree by
+/// under `1/255` for that fixture's colour (linear `Shade(62500)` and
+/// sRGB `x0.80` both land on `#9A403E` within a step), which is why the
+/// existing constant's own measurement held — but they are not the same
+/// operation, and the measurement here says PowerPoint works in gamma
+/// space. `smiley_eye_fill` is left alone rather than churned on one
+/// fixture's evidence; flagged for a follow-up that measures a saturated
+/// colour, where the two models would visibly diverge.
+fn path_shade_fill(fill: Rgba8, tier: PathShadeTier) -> Rgba8 {
+    // Rounded integer math on 8-bit sRGB channels; no float on a
+    // colour-output path, same posture as every other shade here.
+    let scale = |c: u8, pct: i32| -> u8 {
+        u8::try_from((i32::from(c) * pct + 50) / 100).unwrap_or(255)
+    };
+    let toward_white = |c: u8, pct: i32| -> u8 {
+        let c = i32::from(c);
+        u8::try_from(c + ((255 - c) * pct + 50) / 100).unwrap_or(255)
+    };
+    let (r, g, b) = match tier {
+        PathShadeTier::Norm => return fill,
+        PathShadeTier::Lighten => (
+            toward_white(fill.r, SHADE_LIGHTEN_PCT),
+            toward_white(fill.g, SHADE_LIGHTEN_PCT),
+            toward_white(fill.b, SHADE_LIGHTEN_PCT),
+        ),
+        PathShadeTier::LightenLess => (
+            toward_white(fill.r, SHADE_LIGHTEN_LESS_PCT),
+            toward_white(fill.g, SHADE_LIGHTEN_LESS_PCT),
+            toward_white(fill.b, SHADE_LIGHTEN_LESS_PCT),
+        ),
+        PathShadeTier::DarkenLess => (
+            scale(fill.r, SHADE_DARKEN_LESS_PCT),
+            scale(fill.g, SHADE_DARKEN_LESS_PCT),
+            scale(fill.b, SHADE_DARKEN_LESS_PCT),
+        ),
+        PathShadeTier::Darken => (
+            scale(fill.r, SHADE_DARKEN_PCT),
+            scale(fill.g, SHADE_DARKEN_PCT),
+            scale(fill.b, SHADE_DARKEN_PCT),
+        ),
+    };
+    // Alpha is carried through untouched: these tiers are shades, and
+    // shading never changes coverage (the same trap `smiley_eye_fill`'s
+    // own doc comment records).
+    Rgba8 {
+        r,
+        g,
+        b,
+        a: fill.a,
+    }
+}
+
 /// `smileyFace`'s eye fill: the shape's own resolved fill, darkened per
 /// [`SMILEY_EYE_DARKEN_LESS_SHADE`]. The fill's own alpha is carried
 /// through unchanged — `darkenLess` is a *shade*, and shading never
@@ -4449,6 +4619,100 @@ mod tests {
     /// implementation -- it is not slack for a wrong constant: the
     /// neighbouring shade values (`60000`, `65000`) miss by 2-3 counts
     /// per channel and would fail this.
+    #[test]
+    /// The four shading tiers against the exact colours PowerPoint 16.0
+    /// paints on `lo_sd_tdf114848.pptx` slide 6's "Bevel 15", whose face
+    /// is `#C0504D`. These are the numbers `path_shade_fill`'s own doc
+    /// comment derives, transcribed here as the measured oracle — so a
+    /// later change to the factors has to argue with a real export
+    /// rather than with a formula.
+    #[test]
+    fn path_shade_tiers_match_the_real_powerpoint_exports_measured_bevel_faces() {
+        let face = Rgba8 {
+            r: 192,
+            g: 80,
+            b: 77,
+            a: 255,
+        };
+        // Measured, block-averaged over flat 5x5 interior samples.
+        for (tier, want, tol) in [
+            (PathShadeTier::Lighten, (217_u8, 150_u8, 148_u8), 1_i32),
+            (PathShadeTier::LightenLess, (204, 114, 112), 1),
+            (PathShadeTier::DarkenLess, (154, 64, 62), 1),
+            (PathShadeTier::Darken, (115, 48, 46), 1),
+        ] {
+            let got = path_shade_fill(face, tier);
+            for (ch, (g, w)) in [(got.r, want.0), (got.g, want.1), (got.b, want.2)]
+                .into_iter()
+                .enumerate()
+            {
+                assert!(
+                    (i32::from(g) - i32::from(w)).abs() <= tol,
+                    "{tier:?} channel {ch}: got {g}, PowerPoint paints {w}"
+                );
+            }
+            assert_eq!(got.a, 255, "{tier:?} must not touch alpha");
+        }
+        assert_eq!(
+            path_shade_fill(face, PathShadeTier::Norm),
+            face,
+            "Norm is the identity"
+        );
+    }
+
+    /// Shading must never change coverage — the trap `smiley_eye_fill`
+    /// already records, re-checked for the general resolver because a
+    /// semi-transparent bevel silently going opaque is easy to miss.
+    #[test]
+    fn path_shade_tiers_carry_alpha_through_untouched() {
+        let translucent = Rgba8 {
+            r: 200,
+            g: 100,
+            b: 50,
+            a: 96,
+        };
+        for tier in [
+            PathShadeTier::Lighten,
+            PathShadeTier::LightenLess,
+            PathShadeTier::DarkenLess,
+            PathShadeTier::Darken,
+            PathShadeTier::Norm,
+        ] {
+            assert_eq!(path_shade_fill(translucent, tier).a, 96, "{tier:?}");
+        }
+    }
+
+    /// The tiers must be strictly ordered light-to-dark on every channel,
+    /// which is the property that makes the bevel read as lit from one
+    /// side. Cheap, and it catches a swapped pair of constants that the
+    /// per-colour assertions above would still pass if both were wrong
+    /// in the same direction.
+    #[test]
+    fn path_shade_tiers_are_monotonic_from_lighten_to_darken() {
+        let base = Rgba8 {
+            r: 130,
+            g: 90,
+            b: 200,
+            a: 255,
+        };
+        let seq = [
+            PathShadeTier::Lighten,
+            PathShadeTier::LightenLess,
+            PathShadeTier::Norm,
+            PathShadeTier::DarkenLess,
+            PathShadeTier::Darken,
+        ]
+        .map(|t| path_shade_fill(base, t));
+        for w in seq.windows(2) {
+            assert!(
+                w[0].r > w[1].r && w[0].g > w[1].g && w[0].b > w[1].b,
+                "tiers must decrease monotonically: {:?} then {:?}",
+                w[0],
+                w[1]
+            );
+        }
+    }
+
     #[test]
     fn smiley_eye_fill_matches_the_real_powerpoint_exports_own_measured_eye_color() {
         let face = Rgba8 {

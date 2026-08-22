@@ -763,6 +763,31 @@ pub enum PathKind {
         /// `pin 0 adj2 maxAdj2`, `maxAdj2 = */ 100000 w ss`.
         adj2: i32,
     },
+    /// `prstGeom prst="bevel"` — a rectangle with a raised 3-D bevelled
+    /// rim: a flat centre face plus four mitred trapezoids, each shaded a
+    /// different amount to fake directional lighting.
+    ///
+    /// The first preset here whose sub-paths differ by **shading** rather
+    /// than by geometry. Its `<a:pathLst>` is six sub-paths: the centre
+    /// face at the shape's own fill, then top `fill="lightenLess"`,
+    /// bottom `fill="darkenLess"`, left `fill="lighten"`, right
+    /// `fill="darken"`, then a stroke-only outline. See
+    /// `crate::render::PathShadeTier` for those tiers' measured factors.
+    ///
+    /// `x1 = */ ss a 100000` (default `adj` `12500`, `pin 0 adj 50000`)
+    /// is an `ss = min(w,h)` cross term, so the rim is uniform in EMU and
+    /// therefore a different fraction of `w` than of `h` — the same
+    /// property [`Self::Frame`] has, and visible on the driving fixture's
+    /// 1.5-aspect box.
+    ///
+    /// The four trapezoids tile the rim exactly, with no overlap: each is
+    /// mitred at both ends (e.g. top is `(l,t) (r,t) (x2,x1) (x1,x1)`),
+    /// so paint order does not matter and no corner is painted twice.
+    Bevel {
+        /// ECMA's `adj`, raw Pct1000 (default `12500`), the rim's width
+        /// as a fraction of `ss`; `pin 0 adj 50000`.
+        adj: i32,
+    },
     /// `prstGeom prst="funnel"` — a funnel seen in three-quarter view:
     /// a wide elliptical mouth tapering to a small spout, with the
     /// mouth's opening punched through.
@@ -1544,6 +1569,9 @@ impl PathKind {
             | PathKind::Frame { .. }
             | PathKind::NoSmoking { .. }
             | PathKind::Funnel
+            // Five separately-shaded faces, not one outline — see
+            // [`Self::bevel_faces`].
+            | PathKind::Bevel { .. }
             // `adj`-driven edge insets, four of the five carrying an
             // `ss = min(w,h)` cross term — see
             // [`Self::inset_polygon_points`].
@@ -2380,6 +2408,48 @@ impl PathKind {
             }
             _ => None,
         }
+    }
+
+    /// [`Self::Bevel`]'s five filled faces, in the shared centered
+    /// `[-1,1]^2` local frame, in the **fixed order its own
+    /// `<a:pathLst>` declares**: centre face, top, bottom, left, right.
+    /// `None` for every other kind, or for a degenerate box.
+    ///
+    /// The order is the contract — `crate::render` pairs these positions
+    /// with the shading tiers `norm`, `lightenLess`, `darkenLess`,
+    /// `lighten`, `darken` respectively. Returning them as a fixed-length
+    /// array rather than a `Vec` keeps that pairing checkable at the type
+    /// level.
+    ///
+    /// The faces tile the rim without overlap (every trapezoid is mitred
+    /// at both ends), so the caller may paint them in any order.
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    pub fn bevel_faces(self, w: i64, h: i64) -> Option<[Vec<(f32, f32)>; 5]> {
+        let PathKind::Bevel { adj } = self else {
+            return None;
+        };
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let (wf, hf) = (w as f64, h as f64);
+        let ss = wf.min(hf);
+        let lf = |x: f64, y: f64| ((2.0 * x / wf - 1.0) as f32, (2.0 * y / hf - 1.0) as f32);
+        // `a = pin 0 adj 50000`; `x1 = */ ss a 100000`.
+        let x1 = ss * f64::from(adj.clamp(0, 50_000)) / 100_000.0;
+        let (x2, y2) = (wf - x1, hf - x1);
+        Some([
+            // Centre face -- the shape's own fill, no tier.
+            vec![lf(x1, x1), lf(x2, x1), lf(x2, y2), lf(x1, y2)],
+            // Top: `(l,t) (r,t) (x2,x1) (x1,x1)`.
+            vec![lf(0.0, 0.0), lf(wf, 0.0), lf(x2, x1), lf(x1, x1)],
+            // Bottom: `(l,b) (x1,y2) (x2,y2) (r,b)`.
+            vec![lf(0.0, hf), lf(x1, y2), lf(x2, y2), lf(wf, hf)],
+            // Left: `(l,t) (x1,x1) (x1,y2) (l,b)`.
+            vec![lf(0.0, 0.0), lf(x1, x1), lf(x1, y2), lf(0.0, hf)],
+            // Right: `(r,t) (r,b) (x2,y2) (x2,x1)`.
+            vec![lf(wf, 0.0), lf(wf, hf), lf(x2, y2), lf(x2, x1)],
+        ])
     }
 
     /// The **single**-contour outline of an arc-bearing preset that has

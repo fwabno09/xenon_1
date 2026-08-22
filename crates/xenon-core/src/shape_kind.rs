@@ -204,6 +204,13 @@ pub fn preset_name_kind(prst: &str, av_lst_text: &str) -> PathKind {
         // `adj`-driven insets from the box edges. Four carry an
         // `ss = min(w,h)` cross term; see `xenon_raster::scene::PathKind::
         // inset_polygon_points` for the per-preset derivation.
+        // Batch 7: `bevel`'s sub-paths differ by ECMA `ST_PathFillMode`
+        // shading tier rather than by geometry -- see
+        // `xenon_raster::render::path_shade_fill` for those tiers'
+        // measured factors.
+        "bevel" => PathKind::Bevel {
+            adj: extract_adj_guide_value(text).unwrap_or(BEVEL_DEFAULT_ADJ),
+        },
         // Batch 6: `funnel` carries no `avLst` at all -- the only preset
         // this module maps with nothing adjustable -- so it takes no
         // parameter, despite being the most involved geometry here (three
@@ -502,6 +509,12 @@ const BLOCK_ARC_DEFAULT_I_ST_ANG: i32 = 0;
 /// as a fraction of `ss`, the same unit and `pin 0 adj 50000` bound
 /// [`DONUT_DEFAULT_ADJ`] uses, and the same value.
 const BLOCK_ARC_DEFAULT_ADJ3: i32 = 25_000;
+
+/// `bevel`'s own `adj` default (`val 12500`) — the raised rim's width as
+/// a fraction of `ss`, `pin 0 adj 50000`. The same value and unit
+/// [`FRAME_DEFAULT_ADJ`] carries, for a related shape: `frame` cuts that
+/// border out, `bevel` shades it.
+const BEVEL_DEFAULT_ADJ: i32 = 12_500;
 
 /// `plaque`'s own `adj` default (`val 16667`) — the concave corner
 /// bite's radius as a fraction of `ss`. The same `~1/6` literal
