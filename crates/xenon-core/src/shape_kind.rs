@@ -140,6 +140,31 @@ pub fn preset_name_kind(prst: &str, av_lst_text: &str) -> PathKind {
         // the real `presetShapeDefinitions.xml`, not the same round-2
         // fetch reused from memory).
         "dodecagon" => PathKind::Dodecagon,
+        // Round 9's confirmed bug (`Test_Examples/google_slides/
+        // gslides_003_shape_gallery_5sl.pptx` slides 2 and 3): both of
+        // these previously fell through to the `_ => PathKind::Rect` arm
+        // below and painted their full rotated bounding box -- the
+        // identical "unrecognized preset, silent bounding-box fallback"
+        // failure mode `rightArrow`/`leftArrow` had before round 5 and
+        // the `curvedConnector*` family had before round 6. Measured
+        // against a real PowerPoint 16.0 export of that file, the Rect
+        // fallback painted 28196px where the true pentagon covers
+        // 19352px, and 28024px where the true hexagon covers 21004px.
+        //
+        // `pentagon` is ECMA's *regular* pentagon (apex top-center),
+        // distinct from `flowChartOffpageConnector`'s own "home plate"
+        // pentagon this module already maps above; its `avLst` carries
+        // only the fixed `hf`/`vf` shaping constants, no adjustable
+        // guide, so it takes no parameter. `hexagon` does carry a real
+        // `adj` (default 25000), extracted the same
+        // `extract_adj_guide_value` way `roundRect`/`snip1Rect` already
+        // are. See each variant's own doc comment on
+        // `xenon_raster::scene::PathKind` for the fetched
+        // `<a:gdLst>`/`<a:pathLst>` and the pixel confirmation.
+        "pentagon" => PathKind::Pentagon,
+        "hexagon" => PathKind::Hexagon {
+            adj: extract_adj_guide_value(text).unwrap_or(HEXAGON_DEFAULT_ADJ),
+        },
         "flowChartOffpageConnector" => PathKind::FlowChartOffpageConnector,
         "flowChartPunchedCard" => PathKind::FlowChartPunchedCard,
         // `flowChartOfflineStorage`'s own main fill sub-path is byte-
@@ -283,6 +308,16 @@ const SMILEY_FACE_DEFAULT_ADJ: i32 = 4_653;
 /// treatment), not a shared implementation constant reused across
 /// unrelated presets.
 const SNIP_DEFAULT_ADJ: i32 = 16_667;
+
+/// `hexagon`'s own single `adj` guide default (`<a:gd name="adj"
+/// fmla="val 25000"/>` in that preset's own real
+/// `presetShapeDefinitions.xml` entry) — the notch inset, i.e. how far
+/// in from each vertical edge the flat top/bottom edges begin, in raw
+/// Pct1000 units of `ss = min(w,h)`. Its sibling `vf` guide is a fixed
+/// shaping constant, not user-adjustable, and is folded into
+/// `xenon_raster::scene::PathKind::hexagon_points`'s own exact `h/2`
+/// vertical term rather than extracted here.
+const HEXAGON_DEFAULT_ADJ: i32 = 25_000;
 
 /// ECMA-376's own documented default value for `snip2SameRect`'s own
 /// *second* guide, `adj2` (`<a:gd name="adj2" fmla="val 0"/>` in the
@@ -1031,6 +1066,53 @@ mod tests {
     /// alias onto `FlowChartMerge` (proven separately from
     /// `flowChartMerge` itself, since a bug that only wired one of the
     /// two names correctly would otherwise slip through).
+    /// Round 9: `pentagon`/`hexagon` each reach their own distinct kind
+    /// rather than the `_ => PathKind::Rect` bounding-box fallback they
+    /// silently used to take.
+    #[test]
+    fn prst_geom_kind_reads_pentagon_and_hexagon_to_their_own_kinds() {
+        let pentagon = bag_with(br#"<a:prstGeom prst="pentagon"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(prst_geom_kind(&pentagon), Some(PathKind::Pentagon));
+        let hexagon = bag_with(br#"<a:prstGeom prst="hexagon"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(
+            prst_geom_kind(&hexagon),
+            Some(PathKind::Hexagon { adj: 25_000 }),
+            "an empty avLst means 'absent, use the spec default', not adj=0"
+        );
+    }
+
+    /// `pentagon` is ECMA's regular pentagon and must not be confused
+    /// with `flowChartOffpageConnector`'s own "home plate" pentagon,
+    /// which this module already maps to a different kind.
+    #[test]
+    fn pentagon_is_distinct_from_the_home_plate_flow_chart_pentagon() {
+        let pentagon = bag_with(br#"<a:prstGeom prst="pentagon"><a:avLst/></a:prstGeom>"#);
+        let offpage =
+            bag_with(br#"<a:prstGeom prst="flowChartOffpageConnector"><a:avLst/></a:prstGeom>"#);
+        assert_ne!(prst_geom_kind(&pentagon), prst_geom_kind(&offpage));
+    }
+
+    /// `hexagon`'s own authored `adj` is read, and its fixed `vf` sibling
+    /// guide is not mistaken for it.
+    #[test]
+    fn prst_geom_kind_reads_hexagons_authored_adj_and_ignores_vf() {
+        let hexagon = bag_with(
+            br#"<a:prstGeom prst="hexagon"><a:avLst><a:gd name="adj" fmla="val 12345"/><a:gd name="vf" fmla="val 115470"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(
+            prst_geom_kind(&hexagon),
+            Some(PathKind::Hexagon { adj: 12_345 })
+        );
+        // vf first in document order must still not be read as adj.
+        let vf_first = bag_with(
+            br#"<a:prstGeom prst="hexagon"><a:avLst><a:gd name="vf" fmla="val 115470"/><a:gd name="adj" fmla="val 7000"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(
+            prst_geom_kind(&vf_first),
+            Some(PathKind::Hexagon { adj: 7_000 })
+        );
+    }
+
     #[test]
     fn prst_geom_kind_reads_each_round3_polygon_to_its_own_distinct_kind() {
         let dodecagon = bag_with(br#"<a:prstGeom prst="dodecagon"><a:avLst/></a:prstGeom>"#);

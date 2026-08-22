@@ -4,6 +4,125 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-thirty-eighth run** (branch `fleet/group1`, isolated
+  worktree off master `57a6fb3`): `prstGeom prst="pentagon"` and
+  `prst="hexagon"` were **unimplemented and silently painted their full
+  bounding box** — the same "unrecognized preset, silent `_ =>
+  PathKind::Rect` fallback" failure mode `rightArrow`/`leftArrow` had
+  before round 5, `curvedConnector*` before round 6 and
+  `flowChartMagneticDisk` before round 8.
+
+  **How it surfaced**: the run-137 audit established that this corpus's
+  whole residual is the Carlito/Calibri font floor, so ranking slide 2/3
+  by *blur-tolerant* error (which forgives antialiasing and sub-pixel
+  shifts, and so cannot be explained by that floor) put two **zero-text**
+  slides at the top, far above the worst text slide anywhere in run 137
+  (blurabs 0.461): `gslides_003_shape_gallery_5sl_s3` at **2.294** and
+  `_s2` at **1.148**. Slide 1 of that same deck is pixel-exact — its
+  four shapes are `ellipse`/`roundRect`/`triangle`/`diamond`, all
+  already implemented. Slide 2 adds `pentagon`; slide 3 adds `pentagon`
+  *and* `hexagon`, and its blurabs is almost exactly double slide 2's.
+
+  **Root cause, cited**: `crates/xenon-core/src/shape_kind.rs`'s
+  `prst_geom_kind` had no arm for either name, so both fell to
+  `_ => PathKind::Rect`. Measured on slide 3 of that file against a real
+  PowerPoint 16.0 export (both shapes are `1600000x1600000` EMU =
+  168x168 device px, so the full box is 28_224 px): the fallback painted
+  **28_196 px** of pentagon fill (bbox **228x228**, i.e. a 168px square
+  rotated 30°, diagonal 237.6) where PowerPoint paints **19_352 px**
+  (bbox 169x170), and **28_024 px** of hexagon fill (bbox 235x236)
+  where PowerPoint paints **21_004 px** (bbox 177x177).
+
+  **Geometry derived, not guessed.** Un-rotating each shape's own
+  painted mask out of the real PowerPoint export and reducing its convex
+  hull to n vertices gives, as fractions of the box — pentagon:
+  `(0.5167,0.0162)`, `(0.0000,0.3832)`, `(0.9924,0.3877)`,
+  `(0.1888,0.9960)`, `(0.7810,0.9978)`; hexagon: `(0.2459,0.0052)`,
+  `(0.7426,0.0052)`, `(0.0060,0.5145)`, `(0.9910,0.5061)`,
+  `(0.2543,0.9986)`, `(0.7426,0.9986)`. Those match ECMA-376's own
+  `presetShapeDefinitions` formulas evaluated independently: the
+  pentagon is a regular pentagon stretched to its box by the fixed
+  `hf=105146`/`vf=110557` constants, giving the exact golden-ratio
+  proportions `2-φ = 0.381966` (shoulders) and `φ/2 = 0.809017` (base);
+  the hexagon is `(l,vc) (x1,0) (x2,0) (r,vc) (x2,h) (x1,h)` with
+  `x1 = ss*adj/100000`. Cross-check: predicted areas `0.690983*28_224 =
+  19_502` and `0.75*28_224 = 21_168` vs PowerPoint's measured 19_352 /
+  21_004, and predicted rotated hexagon bbox 178.2 vs measured 177.
+
+  **Fix**: `xenon_raster::scene::PathKind` gains `Pentagon` and
+  `Hexagon { adj }`. Pentagon's guides are separable — `swd2` feeds only
+  the `x`s, `shd2`/`svc` only the `y`s, no `ss = min(w,h)` cross term —
+  so it is a fixed `polygon_points()` entry, exact at every aspect
+  ratio, exactly as `Dodecagon`'s own doc comment reasons. Hexagon's
+  `x1 = ss*adj/100000` *does* carry an `ss` term, so it gets a real
+  per-shape `w`/`h` formula in a new `hexagon_points(w, h)` — the same
+  split, and deliberately the same formula shape, as the existing
+  `snip_points` rather than a second parallel implementation;
+  `polygon_points()` returns `None` for it. `render.rs` adds `Pentagon`
+  to the existing fixed-polygon arm and one new `Hexagon` arm using
+  `local_ext` (not `quad`'s AABB) for the same reason the arrow/curve/
+  snip arms already state. `hexagon`'s vertical guides collapse to
+  exactly `h/2` (`vf=115470` is `2/√3` rounded, and `sin(60°) = √3/2`,
+  product exactly 1), so that is computed as `h/2` rather than
+  multiplying the two rounded constants, which would push `y1` a hair
+  outside the box.
+
+  **After** (same real export, same tooling): pentagon **19_463 px /
+  bbox 169x171** vs PowerPoint's 19_352 / 169x170; hexagon **21_004 px /
+  bbox 177x178** vs PowerPoint's 21_004 / 177x177 — an exact painted-
+  pixel-count match on the hexagon.
+
+  **Blast radius / regression**: all 10 `*_shape_gallery_*` decks in this
+  group author `pentagon` on slide 2 and `pentagon`+`hexagon` on slide 3
+  (20 fixture-slides). The change is strictly additive — two new match
+  arms ahead of a fallback — and slide 1 authors neither preset, which
+  is confirmed empirically: re-rendering all 95 slide-1 PNGs with the
+  new binary gives **95/95 byte-identical (sha256) output** to the
+  pre-fix renders. All 285 renders (slides 1-3 of 95 decks) succeed,
+  zero failures.
+
+  **Per-fixture and group effect** (real PowerPoint 16.0 exports of
+  slides 2 and 3 of all 95 decks — 190 comparison points):
+
+  | fixture | blurabs | meanabs | spurious | SSIM | score |
+  |---------|---------|---------|----------|------|-------|
+  | `..._5sl_s3` before | 2.294 | 2.294 | 18.74% | 0.9815 | 3.77 |
+  | `..._5sl_s3` after  | **0.043** | **0.044** | **0.30%** | **0.9994** | **0.14** |
+  | `..._5sl_s2` before | 1.148 | 1.149 | 10.46% | 0.9901 | 2.10 |
+  | `..._5sl_s2` after  | **0.042** | **0.043** | **0.25%** | **0.9994** | **0.15** |
+
+  All ten `*_shape_gallery_*` decks land identically (SSIM 0.9994,
+  blurabs 0.042-0.043 on both slides) — they are structurally identical
+  fixtures. Across all 190 slide-2/3 comparison points the count of
+  fixtures with blur-tolerant error above 0.50 — i.e. above the entire
+  slide-1 text-substitution floor, so not explicable by the font — goes
+  **2 → 0**, and the worst-first ranking is now headed exclusively by
+  ~100-character `text_heavy`/`mixed_alignment` slides at blurabs
+  0.23-0.29, which is the Carlito floor run 137 characterised. Group
+  mean blurabs 0.0879, mean meanabs 0.3209.
+
+  **Tests**: `crates/xenon-raster/src/scene.rs` —
+  `polygon_points_returns_the_exact_pentagon_vertices`,
+  `pentagon_vertices_match_the_regular_pentagon_golden_ratio_closed_form`
+  (recomputes `2-φ`/`φ/2` from `√5` rather than restating the literals),
+  `polygon_points_is_none_for_hexagon_which_is_aspect_ratio_dependent`,
+  `hexagon_points_square_box_default_adj_matches_the_fetched_formula`,
+  `hexagon_points_notch_uses_ss_min_w_h_not_w` (a 2:1 box, where `ss`
+  and `w` differ by exactly 2x — pins the cross-dimension term),
+  `hexagon_points_clamps_adj_to_max_adj`,
+  `hexagon_points_pins_a_negative_adj_to_zero`,
+  `hexagon_points_returns_none_for_degenerate_input_and_other_kinds`.
+  `crates/xenon-core/src/shape_kind.rs` —
+  `prst_geom_kind_reads_pentagon_and_hexagon_to_their_own_kinds`,
+  `pentagon_is_distinct_from_the_home_plate_flow_chart_pentagon`,
+  `prst_geom_kind_reads_hexagons_authored_adj_and_ignores_vf` (including
+  `vf` appearing *before* `adj` in document order).
+  `crates/xenon-core/tests/render_e2e.rs` —
+  `pentagon_and_hexagon_presets_paint_their_real_polygons_not_the_bounding_box`,
+  a real-fixture pixel test asserting each fill colour's painted area
+  and silhouette extent, with windows that sit far clear of the 28_2xx
+  full-box figure the Rect fallback produced.
+
 - **Hundred-thirty-seventh run** (branch `fleet/group1`, isolated
   worktree off master `57a6fb3`): a **measurement-only** fidelity audit
   of the 95 `Test_Examples/google_slides/*.pptx` fixtures, slide 1,

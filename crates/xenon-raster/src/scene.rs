@@ -375,6 +375,69 @@ pub enum PathKind {
     /// so a single fixed local-frame fraction per guide is exact at
     /// every aspect ratio, same as every other kind here.
     Dodecagon,
+    /// `prstGeom prst="pentagon"` (ECMA-376's *regular* pentagon, apex
+    /// top-center — not to be confused with [`Self::
+    /// FlowChartOffpageConnector`]'s own "home plate" pentagon below).
+    /// Its `avLst` carries only the two fixed shaping constants
+    /// `hf=105146`/`vf=110557` (no user-adjustable `adj` guide at all),
+    /// which exist precisely to stretch the regular pentagon out to the
+    /// full bounding box on both axes.
+    ///
+    /// Every guide is a plain fraction of `w` or of `h` *independently*
+    /// (`swd2 = wd2*hf/100000` feeds only the `x`s, `shd2`/`svc =
+    /// hd2*vf/100000` only the `y`s — no `ss = min(w,h)` cross term
+    /// anywhere), which is the same safety bar [`Self::Dodecagon`]'s own
+    /// doc comment states, so a single fixed local-frame fraction per
+    /// vertex is exact at every aspect ratio and this kind belongs in
+    /// [`Self::polygon_points`] rather than needing a per-shape `w`/`h`
+    /// formula like [`Self::hexagon_points`].
+    ///
+    /// Vertices, in the source `<a:pathLst>`'s own order (`moveTo`
+    /// `(x1,y1)` → `(hc,t)` → `(x4,y1)` → `(x3,y2)` → `(x2,y2)`):
+    /// left shoulder, apex top-center, right shoulder, bottom-right,
+    /// bottom-left. As fractions of the box those are `(0, 0.381966)`,
+    /// `(0.5, 0)`, `(1, 0.381966)`, `(0.809017, 1)`, `(0.190983, 1)` —
+    /// the exact golden-ratio proportions of a regular pentagon
+    /// (`0.381966 = 2-φ`, `0.809017 = φ/2`). Evaluating ECMA's own
+    /// rounded decimal constants instead gives `0.3819646`/`0.1909846`,
+    /// i.e. agreement to within `2e-6` of the box — far below a
+    /// sub-pixel at any plausible render size.
+    ///
+    /// Confirmed against a real PowerPoint 16.0 export
+    /// (`Test_Examples/google_slides/gslides_003_shape_gallery_5sl.pptx`
+    /// slide 3's "Shape 4", `rot="1800000"`): un-rotating that render's
+    /// own painted mask and reducing its convex hull to five vertices
+    /// yields box fractions `(0.5167,0.0162)`, `(0.0000,0.3832)`,
+    /// `(0.9924,0.3877)`, `(0.1888,0.9960)`, `(0.7810,0.9978)` — this
+    /// polygon, not the `PathKind::Rect` bounding box this preset used
+    /// to fall through to.
+    Pentagon,
+    /// `prstGeom prst="hexagon"` (a flat-topped hexagon with pointed
+    /// left/right ends), carrying its own `adj` guide (ECMA default
+    /// `25000`) as raw Pct1000 units — the notch inset, i.e. how far in
+    /// from each vertical edge the flat top/bottom edges begin.
+    ///
+    /// Unlike [`Self::Pentagon`] this preset's `x1 = ss*a/100000` guide
+    /// **does** carry an `ss = min(w,h)` cross-dimension term, so a
+    /// fixed local-frame fraction would be wrong at every non-square
+    /// aspect ratio; its vertices are a real per-shape `w`/`h` formula
+    /// instead — see [`Self::hexagon_points`], the same split
+    /// [`Self::snip_points`] already establishes for `snip1Rect`/
+    /// `snip2SameRect`. [`Self::polygon_points`] therefore returns
+    /// `None` for this kind.
+    ///
+    /// The *vertical* guides carry no such term and are also fully
+    /// `adj`-independent: `shd2 = hd2*vf/100000` with the fixed
+    /// `vf=115470`, and `dy1 = sin(shd2, 3600000)` = `shd2*sin(60°)`,
+    /// so `dy1 = 0.5*1.15470*0.8660254*h = 0.5h` exactly and the
+    /// hexagon spans the full box height at every `adj`.
+    Hexagon {
+        /// ECMA's own `adj` guide in raw Pct1000 units (default `25000`),
+        /// clamped per its `pin 0 adj maxAdj` constraint at evaluation
+        /// time in [`Self::hexagon_points`] (not on this field) — the
+        /// identical convention [`Self::Snip1Rect`]'s own `adj` uses.
+        adj: i32,
+    },
     /// `prstGeom prst="flowChartOffpageConnector"` (a "home plate"-style
     /// pentagon, square on top, pointed at the bottom) — no `avLst`;
     /// verified vertices (`<a:path w="10" h="10">`): `(0,0)`→top-left,
@@ -798,6 +861,10 @@ impl PathKind {
             | PathKind::CurvedConnector5 { .. }
             | PathKind::Snip1Rect { .. }
             | PathKind::Snip2SameRect { .. }
+            // `hexagon`'s own `x1 = ss*a/100000` guide carries an
+            // `ss = min(w,h)` cross-dimension term, so it has no single
+            // fixed local-frame fraction — see [`Self::hexagon_points`].
+            | PathKind::Hexagon { .. }
             | PathKind::FlowChartMagneticDisk
             | PathKind::SmileyFace { .. }
             | PathKind::CustomPolygon { .. } => None,
@@ -860,6 +927,20 @@ impl PathKind {
                 (-0.267_963, 1.0),
                 (-0.732_037, 0.732_037),
                 (-1.0, 0.267_963),
+            ]),
+            // Left shoulder, apex top-center, right shoulder,
+            // bottom-right, bottom-left — the source `<a:pathLst>`'s own
+            // vertex order (see this variant's own doc comment for the
+            // full derivation and the real-PowerPoint confirmation).
+            // `0.236068 = 2*(2-φ)-1 = √5-2` and `0.618034 = 2*(φ/2)-1 =
+            // (√5-1)/2`, stored as `f32` literals rounded to 6 decimal
+            // digits exactly as `Self::Dodecagon`'s own guides are.
+            PathKind::Pentagon => Some(&[
+                (-1.0, -0.236_068),
+                (0.0, -1.0),
+                (1.0, -0.236_068),
+                (0.618_034, 1.0),
+                (-0.618_034, 1.0),
             ]),
             // Top-left, top-right, right side 80% down, bottom point,
             // left side 80% down.
@@ -1216,6 +1297,64 @@ impl PathKind {
             }
             _ => None,
         }
+    }
+
+    /// [`PathKind::Hexagon`]'s own six vertices, in the same centered
+    /// `[-1,1]^2` local frame [`Self::polygon_points`]/
+    /// [`Self::snip_points`] share. `None` for every other kind, and for
+    /// a degenerate (`w <= 0` or `h <= 0`) box, exactly as
+    /// [`Self::snip_points`] does — there is no well-defined
+    /// `ss = min(w,h)` fraction then.
+    ///
+    /// Separate from [`Self::snip_points`] only because that method's own
+    /// doc comment scopes it to the two `snip*Rect` presets; the `ss`
+    /// handling here is deliberately the identical formula shape, not a
+    /// second parallel implementation.
+    ///
+    /// Source `<a:gdLst>`/`<a:pathLst>` (ECMA-376 `hexagon`):
+    /// `maxAdj = */ 50000 w ss`, `a = pin 0 adj maxAdj`,
+    /// `x1 = */ ss a 100000`, `x2 = +- r 0 x1`,
+    /// `shd2 = */ hd2 vf 100000`, `dy1 = sin shd2 3600000`,
+    /// `y1 = +- vc 0 dy1`, `y2 = +- vc dy1 0`; path
+    /// `(l,vc) → (x1,y1) → (x2,y1) → (r,vc) → (x2,y2) → (x1,y2)`.
+    ///
+    /// `dy1` collapses to exactly `h/2`: `vf = 115470` is the rounded
+    /// decimal of `2/√3 * 100000`, and `sin(3600000)` is `sin(60°) =
+    /// √3/2`, whose product is exactly `1`, so `dy1 = hd2 * 1 = h/2`,
+    /// `y1 = 0` and `y2 = h` at every `adj` and every aspect ratio.
+    /// Computing it as `h/2` here is therefore the exact value, not an
+    /// approximation of the two rounded constants (whose product,
+    /// `1.000_000_48`, would otherwise push `y1` a hair below the box).
+    #[must_use]
+    pub fn hexagon_points(self, w: i64, h: i64) -> Option<Vec<(f32, f32)>> {
+        let PathKind::Hexagon { adj } = self else {
+            return None;
+        };
+        if w <= 0 || h <= 0 {
+            return None; // degenerate box: no well-defined ss/w fraction.
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let (wf, hf) = (w as f64, h as f64);
+        let ss = wf.min(hf);
+        // The identical local-frame conversion [`Self::snip_points`] uses.
+        #[allow(clippy::cast_possible_truncation)]
+        let lf = |x: f64, y: f64| ((2.0 * x / wf - 1.0) as f32, (2.0 * y / hf - 1.0) as f32);
+        // `maxAdj = */ 50000 w ss` then `pin 0 adj maxAdj` — applied here
+        // rather than on the stored field, per that field's own doc
+        // comment and [`Self::snip_points`]'s own `clamp_adj` precedent.
+        let max_adj = 50_000.0 * wf / ss;
+        let a = f64::from(adj).clamp(0.0, max_adj);
+        let x1 = ss * a / 100_000.0;
+        let x2 = wf - x1;
+        let vc = hf / 2.0;
+        Some(vec![
+            lf(0.0, vc),
+            lf(x1, 0.0),
+            lf(x2, 0.0),
+            lf(wf, vc),
+            lf(x2, hf),
+            lf(x1, hf),
+        ])
     }
 
     /// [`Self::FlowChartMagneticDisk`]'s own closed cylinder silhouette
@@ -2285,6 +2424,138 @@ mod tests {
                 "point {i}: got ({gx}, {gy}), expected approximately ({ex}, {ey})"
             );
         }
+    }
+
+    /// `pentagon`'s own five vertices, in the source `<a:pathLst>`'s own
+    /// order (left shoulder, apex, right shoulder, bottom-right,
+    /// bottom-left).
+    #[test]
+    fn polygon_points_returns_the_exact_pentagon_vertices() {
+        let got = PathKind::Pentagon
+            .polygon_points()
+            .expect("pentagon is a fixed, aspect-ratio-independent polygon");
+        assert_eq!(
+            got,
+            &[
+                (-1.0, -0.236_068),
+                (0.0, -1.0),
+                (1.0, -0.236_068),
+                (0.618_034, 1.0),
+                (-0.618_034, 1.0),
+            ]
+        );
+    }
+
+    /// The stored `f32` literals really are the regular pentagon's own
+    /// golden-ratio proportions (`2-φ` for the shoulders, `φ/2` for the
+    /// base), not eyeballed decimals -- computed here from `√5` rather
+    /// than restating the same constants the implementation uses.
+    #[test]
+    fn pentagon_vertices_match_the_regular_pentagon_golden_ratio_closed_form() {
+        let phi = (1.0_f64 + 5.0_f64.sqrt()) / 2.0;
+        // fraction-of-box -> this module's centered [-1,1] frame
+        let local = |f: f64| 2.0 * f - 1.0;
+        let shoulder_y = local(2.0 - phi);
+        let base_x = local(phi / 2.0);
+        let got = PathKind::Pentagon.polygon_points().expect("fixed polygon");
+        assert!(
+            (f64::from(got[0].1) - shoulder_y).abs() < 1e-5,
+            "shoulder y {} should be 2-phi = {shoulder_y}",
+            got[0].1
+        );
+        assert!(
+            (f64::from(got[3].0) - base_x).abs() < 1e-5,
+            "base x {} should be phi/2 = {base_x}",
+            got[3].0
+        );
+    }
+
+    /// `hexagon` carries an `ss = min(w,h)` cross term, so unlike
+    /// [`PathKind::Pentagon`] it has no fixed local-frame fraction and
+    /// must be `None` here -- the same contract `snip1Rect` already has.
+    #[test]
+    fn polygon_points_is_none_for_hexagon_which_is_aspect_ratio_dependent() {
+        assert_eq!(PathKind::Hexagon { adj: 25_000 }.polygon_points(), None);
+    }
+
+    /// Square box, ECMA's own default `adj=25000`: the notch sits a
+    /// quarter of the way in from each vertical edge, and the hexagon
+    /// spans the full box height (`y1=0`/`y2=h`, `adj`-independent).
+    #[test]
+    fn hexagon_points_square_box_default_adj_matches_the_fetched_formula() {
+        let got = PathKind::Hexagon { adj: 25_000 }
+            .hexagon_points(168, 168)
+            .expect("non-degenerate box");
+        assert_eq!(
+            got,
+            vec![
+                (-1.0, 0.0),
+                (-0.5, -1.0),
+                (0.5, -1.0),
+                (1.0, 0.0),
+                (0.5, 1.0),
+                (-0.5, 1.0),
+            ]
+        );
+    }
+
+    /// The notch inset is `ss*adj/100000` with `ss = min(w,h)` -- *not*
+    /// `w*adj/100000`. On a 2:1 box the two differ by exactly a factor of
+    /// two, so this pins the cross-dimension term the whole reason
+    /// `hexagon` needs a per-shape formula at all.
+    #[test]
+    fn hexagon_points_notch_uses_ss_min_w_h_not_w() {
+        let got = PathKind::Hexagon { adj: 25_000 }
+            .hexagon_points(336, 168)
+            .expect("non-degenerate box");
+        // ss = 168, x1 = 42 -> local 2*42/336-1 = -0.75.
+        // Had it wrongly used w: x1 = 84 -> local -0.5.
+        assert_eq!(got[1], (-0.75, -1.0), "top-left notch must use ss, not w");
+        assert_eq!(got[2], (0.75, -1.0), "top-right notch mirrors it");
+        assert_eq!(
+            got[0],
+            (-1.0, 0.0),
+            "left point still sits on the box edge at mid-height"
+        );
+    }
+
+    /// `a = pin 0 adj maxAdj` with `maxAdj = 50000*w/ss`: on a square box
+    /// that ceiling is 50000, so an over-large authored `adj` collapses
+    /// both notches onto the horizontal center line rather than running
+    /// past it and inverting the polygon.
+    #[test]
+    fn hexagon_points_clamps_adj_to_max_adj() {
+        let got = PathKind::Hexagon { adj: 90_000 }
+            .hexagon_points(168, 168)
+            .expect("non-degenerate box");
+        assert_eq!(got[1], (0.0, -1.0), "clamped to maxAdj=50000 -> x1 = w/2");
+        assert_eq!(got[2], (0.0, -1.0));
+    }
+
+    /// A negative authored `adj` pins to 0: the hexagon degenerates to
+    /// the full box rather than producing vertices outside it.
+    #[test]
+    fn hexagon_points_pins_a_negative_adj_to_zero() {
+        let got = PathKind::Hexagon { adj: -5_000 }
+            .hexagon_points(168, 168)
+            .expect("non-degenerate box");
+        assert_eq!(got[1], (-1.0, -1.0));
+        assert_eq!(got[2], (1.0, -1.0));
+    }
+
+    #[test]
+    fn hexagon_points_returns_none_for_degenerate_input_and_other_kinds() {
+        assert_eq!(PathKind::Hexagon { adj: 25_000 }.hexagon_points(0, 100), None);
+        assert_eq!(PathKind::Hexagon { adj: 25_000 }.hexagon_points(100, 0), None);
+        assert_eq!(
+            PathKind::Hexagon { adj: 25_000 }.hexagon_points(-5, 100),
+            None
+        );
+        assert_eq!(
+            PathKind::Pentagon.hexagon_points(168, 168),
+            None,
+            "hexagon_points is scoped to the Hexagon kind alone"
+        );
     }
 
     #[test]

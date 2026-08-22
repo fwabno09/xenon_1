@@ -4717,6 +4717,91 @@ fn render_all_slides_renders_every_slide_of_a_real_multi_slide_deck() {
     }
 }
 
+/// Real file, real pixels: slide 3 of this deck authors a
+/// `prstGeom prst="pentagon"` ("Shape 4", `rot="1800000"`, fill
+/// `5733CC`) and a `prstGeom prst="hexagon"` ("Shape 5",
+/// `rot="2700000"`, fill `CC3396`), each in a square
+/// `1600000x1600000` EMU box (168x168 device px at scale 1.0, so the
+/// full box is 28_224 px).
+///
+/// Both presets used to fall through `xenon_core::shape_kind::
+/// prst_geom_kind`'s own `_ => PathKind::Rect` arm and paint that entire
+/// rotated bounding box. Measured against a real PowerPoint 16.0 export
+/// of this same slide, that fallback painted 28_196 px of pentagon fill
+/// (bbox 228x228) where PowerPoint paints 19_352 px (bbox 169x170), and
+/// 28_024 px of hexagon fill (bbox 235x236) where PowerPoint paints
+/// 21_004 px (bbox 177x177).
+///
+/// So this asserts the *painted area and silhouette extent* of each
+/// real fill colour, not merely that something non-white appeared: the
+/// exact-area geometric truths are `0.690983 * 28_224 = 19_502` px for
+/// the pentagon (a regular pentagon stretched to its box) and
+/// `0.75 * 28_224 = 21_168` px for the hexagon (the full box less four
+/// corner triangles). Both windows below sit far clear of the 28_2xx
+/// full-box figure the Rect fallback produced, so this test genuinely
+/// fails on a regression back to it.
+#[test]
+fn pentagon_and_hexagon_presets_paint_their_real_polygons_not_the_bounding_box() {
+    let Some(bytes) = test_examples_google_slides_or_skip("gslides_003_shape_gallery_5sl.pptx")
+    else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide3 = &names[2];
+
+    let png_bytes = render_slide_png_with_theme(&bytes, slide3, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert_eq!((w, h), (1280, 720));
+
+    // Interior fill is the authored `srgbClr` exactly; a small tolerance
+    // keeps edge antialiasing from being counted either way.
+    let measure = |rgb: [u8; 3]| -> (u32, u32, u32) {
+        let (mut count, mut min_x, mut max_x, mut min_y, mut max_y) = (0u32, u32::MAX, 0u32, u32::MAX, 0u32);
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                let hit = (0..3).all(|c| {
+                    i32::from(pixels[i + c]).abs_diff(i32::from(rgb[c])) <= 12
+                });
+                if hit {
+                    count += 1;
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        assert!(count > 0, "fill colour {rgb:?} must actually paint");
+        (count, max_x - min_x + 1, max_y - min_y + 1)
+    };
+
+    let (pent_px, pent_w, pent_h) = measure([0x57, 0x33, 0xCC]);
+    assert!(
+        (17_500..=21_500).contains(&pent_px),
+        "pentagon must paint its own ~19_502px polygon, not the 28_224px bounding box \
+         (got {pent_px}px)"
+    );
+    assert!(
+        (150..200).contains(&pent_w) && (150..200).contains(&pent_h),
+        "a 168px pentagon rotated 30 degrees spans ~169x170px; the Rect fallback spanned \
+         228x228 (got {pent_w}x{pent_h})"
+    );
+
+    let (hex_px, hex_w, hex_h) = measure([0xCC, 0x33, 0x96]);
+    assert!(
+        (19_000..=23_000).contains(&hex_px),
+        "hexagon must paint its own ~21_168px polygon, not the 28_224px bounding box \
+         (got {hex_px}px)"
+    );
+    assert!(
+        (150..200).contains(&hex_w) && (150..200).contains(&hex_h),
+        "a 168px hexagon rotated 45 degrees spans ~177x177px; the Rect fallback spanned \
+         235x236 (got {hex_w}x{hex_h})"
+    );
+}
+
 /// Hand-built fixture: without `--fail-fast`, a failing slide 2 does not
 /// stop slides 1 and 3 from being attempted and rendered.
 #[test]

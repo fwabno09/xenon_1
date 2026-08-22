@@ -1117,6 +1117,7 @@ fn paint_scene(
             | PathKind::FlowChartPreparation
             | PathKind::FlowChartManualInput
             | PathKind::Dodecagon
+            | PathKind::Pentagon
             | PathKind::FlowChartOffpageConnector
             | PathKind::FlowChartPunchedCard
             | PathKind::FlowChartMerge
@@ -1348,6 +1349,31 @@ fn paint_scene(
                 // expects.
                 let (w, h) = src.local_ext;
                 let points = kind.snip_points(w, h).unwrap_or_default();
+                if let Some(image) = &image {
+                    backend.fill_quad_polygon_image(&quad, &points, image);
+                } else if let Some(gradient) = gradient {
+                    backend.fill_quad_polygon_gradient(&quad, &points, gradient);
+                } else if let Some(fill) = fill {
+                    backend.fill_quad_polygon(&quad, &points, fill);
+                }
+                if let Some(stroke) = stroke {
+                    backend.stroke_quad_polygon(&quad, &points, stroke, width_px, style);
+                }
+            }
+            PathKind::Hexagon { .. } => {
+                // Round 9's confirmed bug (`Test_Examples/google_slides/
+                // gslides_003_shape_gallery_5sl.pptx` slide 3's "Shape
+                // 5"): the real six-vertex silhouette, not the
+                // `PathKind::Rect` bounding-box fallback this preset
+                // previously fell through to. `local_ext` (not `quad`'s
+                // own AABB) for the identical reason the arrow/curve/
+                // snip arms above already state -- `hexagon`'s own
+                // `x1 = ss*a/100000` guide needs the shape's true
+                // pre-rotation `w`/`h`, and `PathKind::hexagon_points`
+                // returns the same centered `[-1,1]^2` local frame every
+                // polygon-painting arm in this match expects.
+                let (w, h) = src.local_ext;
+                let points = kind.hexagon_points(w, h).unwrap_or_default();
                 if let Some(image) = &image {
                     backend.fill_quad_polygon_image(&quad, &points, image);
                 } else if let Some(gradient) = gradient {
