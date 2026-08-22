@@ -4,6 +4,102 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-fortieth run** (branch `fleet/group2`, isolated worktree off
+  `57a6fb3`): a fully transparent `a:ln` was painted as a 12pt **opaque
+  black** outline. Fixed. **Read the measurement note below: this fix
+  makes the render objectively better and the composite fidelity score
+  slightly worse, and that is not a contradiction.**
+
+  **The bug**: `Test_Examples/pptx/lo_sd_tdf149588_transparentSolidFill.
+  pptx` slide 1 draws seven freeforms inside a group, every one outlined
+  `<a:ln w="152400" cap="rnd">` with a colour carrying `<a:alpha
+  val="0"/>` -- 14 fully transparent colours in the slide. PowerPoint
+  paints none of those outlines. Six spell it `a:solidFill` and already
+  resolved correctly (the alpha survives into `ResolvedColor::a` and the
+  backend honours it -- verified, not assumed). The seventh, "Freeform
+  17", spells it `a:gradFill`, and `resolve_shape_line_color_full`
+  deliberately resolves **no** colour from a gradient line, returning
+  `None`; `collect_strokes_with_chain` then substituted
+  `IMPLICIT_LINE_COLOR`, i.e. opaque `(0,0,0)`. That one shape therefore
+  painted a 16px pure-black rectangle (its `custGeom` also falls back to
+  a bounding box) across the middle of the slide.
+
+  **Pixel evidence**: measured against the real export, our render
+  carried **36,621** ink pixels against PowerPoint's 3,392, of which
+  ~31,000 were pure `(0,0,0)` -- exactly `IMPLICIT_LINE_COLOR`, not any
+  colour the theme could produce (accent1+lumMod60+lumOff40 is a light
+  blue), which is what identified the fallback as the culprit rather
+  than a mis-resolved colour. The outline's measured extent (x 270..999,
+  y 270..550, 16px thick) matches "Freeform 17"'s own resolved device box
+  (278,267)..(991,546) expanded by a 152400 EMU stroke -- 152400 EMU is
+  exactly 16px at this slide's scale. Post-fix: **0** pure-black pixels,
+  total ink 2,506 against PowerPoint's 3,392.
+
+  **Fix** (`crates/xenon-core/src/theme.rs`): new
+  `shape_ln_is_fully_transparent` -- a line whose direct fill resolves
+  fully transparent is the same "the document says this line is not
+  visible" declaration `shape_ln_is_explicit_nofill` already detects,
+  just spelled with an alpha channel, and must equally suppress
+  `IMPLICIT_LINE_COLOR`. Applied in both the Shape/Connector and Picture
+  arms of `collect_strokes_with_chain`. Deliberately narrow: a gradient
+  with *any* non-transparent stop keeps its pre-existing black fallback
+  unchanged, so only the wholly-invisible case is reclassified.
+
+  **Measurement, stated honestly**: `lo_sd_tdf149588_transparentSolidFill`
+  SSIM **0.9524 -> 0.9883**, mean abs **1.124 -> 0.643**, diff% 0.500 ->
+  0.499. But the composite score went **49.73 -> 50.59, i.e. worse**,
+  because coverage fell 7.28% -> 0.00% and spurious rose 99.33% ->
+  100.00%. The reason is not a regression: the spurious black rectangle
+  had been *accidentally overlapping* some of PowerPoint's own text
+  pixels, and that accidental overlap was the entire 7.28% "coverage".
+  Deleting wrong ink deleted the undeserved credit with it. This is
+  precisely the failure mode `fleet/fidelity.py`'s own docstring warns
+  about ("no single number is trustworthy alone") -- SSIM and mean-abs,
+  the two continuous measures, both improved substantially, and the
+  visual comparison shows a large wrong object removed. The composite
+  score is the wrong instrument for this particular change.
+
+  **Remaining, separate defect on this fixture** (why coverage is 0%):
+  our text is offset from PowerPoint's -- "CLOUD" by dx +51 dy +45 px,
+  "EDGE" by dx -6 dy +40 px. The glyph strokes are thin, so a ~40px
+  vertical shift yields literally zero mask overlap. The consistent
+  vertical component points at text placement inside a group carrying
+  `chOff`/`chExt` child-space scaling (this group maps a 10121878x4531684
+  child box onto 7732782x3462058). Not touched here; it is a text-layout
+  bug, not a stroke bug.
+
+  **One-line note, carried forward from the Hundred-thirty-ninth run**:
+  `lo_sd_tdf125551` still shows a spurious 1px flat-`accent1` horizontal
+  line at device row 403 spanning x=0..448, proven pre-existing there
+  (it starts outside both the shape's own box and its diagram frame, and
+  appears in that run's own saved side-by-side). Still unowned.
+
+  **SmartArt fixtures in this group that genuinely need the full layout
+  engine -- settled from the bytes, correcting an earlier optimistic
+  read**: `lo_sd_table-list`, `lo_sd_smartart-linear-rule-vert` and
+  `lo_sd_vertical-bracket-list` each ship a `ppt/diagrams/drawing1.xml`
+  that is a **436-byte stub with a completely empty `dsp:spTree`** (zero
+  `dsp:sp`, zero geometry). The presence of a `diagramDrawing` part is
+  therefore *not* sufficient for tractability -- these carry no fallback
+  content at all, so rendering them requires the real `dgm:dataModel` +
+  `layout1.xml` constraint engine. `lo_sd_fill-color-list` has no drawing
+  part whatsoever. All four remain correctly out of scope for a scoped
+  renderer fix.
+
+  **Tests**: `theme.rs` gained
+  `shape_ln_is_fully_transparent_detects_an_all_alpha_zero_grad_fill`,
+  `..._is_false_when_any_grad_stop_is_opaque` (the narrowing that keeps
+  real gradient lines on their existing fallback) and
+  `..._covers_solid_fill_and_ignores_opaque_lines` (including a 20%-alpha
+  line, which is still a visible line, plus the no-`a:ln` and
+  fill-less-`a:ln` cases). `render_e2e.rs` gained
+  `fully_transparent_grad_fill_line_paints_nothing_not_implicit_black`,
+  asserting three real pixels on the former outline are the slide's own
+  near-black background and specifically *not* the opaque `(0,0,0)` the
+  fallback used to paint. `cargo test -p xenon-core --lib`: **790 passed,
+  0 failed**. `--test render_e2e --no-fail-fast`: **89 passed, 4 failed**
+  -- the same pre-existing quartet documented since the
+  Hundred-thirty-fifth run.
 - **Hundred-thirty-ninth run** (branch `fleet/group2`, isolated worktree
   off `57a6fb3`, third and final iteration on the same fixture as the two
   runs below): `chevron` was absent from `preset_name_kind`'s table and

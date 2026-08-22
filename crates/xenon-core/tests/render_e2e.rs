@@ -10341,3 +10341,64 @@ fn smartart_chevron_preset_cuts_its_notch_instead_of_painting_a_bounding_box() {
          still paint; PowerPoint gives (124,167,234), got {body:?}"
     );
 }
+
+/// `Test_Examples/pptx/lo_sd_tdf149588_transparentSolidFill.pptx` slide 1
+/// draws seven freeforms inside a group, every one of them outlined with
+/// a 12pt (`w="152400"`) line whose color is fully transparent
+/// (`<a:alpha val="0"/>`). PowerPoint paints none of those outlines.
+///
+/// Six spell it as `a:solidFill` and already resolved correctly — the
+/// alpha survives into `ResolvedColor::a` and the backend honors it. The
+/// seventh ("Freeform 17") spells it as `a:gradFill`, which
+/// `resolve_shape_line_color_full` deliberately resolves no color from;
+/// its caller then substituted the implicit *opaque black*, so that one
+/// shape painted a 16px pure-black rectangle (its custGeom falls back to
+/// a bounding box) right across the middle of the slide — about 31,000
+/// stray pixels, on a near-black background where it read as a subtle
+/// but plainly wrong frame.
+///
+/// The sample points are on that former outline's top, left and bottom
+/// edges. PowerPoint gives the slide background (13,13,13) at all three.
+#[test]
+fn fully_transparent_grad_fill_line_paints_nothing_not_implicit_black() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_tdf149588_transparentSolidFill.pptx")
+    else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let png_bytes = render_slide_png_with_theme(&bytes, &names[0], SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+
+    const SLD_CX_EMU: i64 = 12_192_000;
+    const SLD_CY_EMU: i64 = 6_858_000;
+    let at = |x_emu: i64, y_emu: i64| -> [u8; 3] {
+        let x = (x_emu * i64::from(w) / SLD_CX_EMU) as u32;
+        let y = (y_emu * i64::from(h) / SLD_CY_EMU) as u32;
+        assert!(x < w && y < h, "sample {x},{y} inside {w}x{h}");
+        let i = ((y * w + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2]]
+    };
+
+    // "Freeform 17" resolves to device box (278,267)..(991,546); a 12pt
+    // stroke centered on that outline covers these three points.
+    for (label, x_emu, y_emu) in [
+        ("top edge", 5_715_000_i64, 2_571_750_i64),
+        ("left edge", 2_590_800, 3_810_000),
+        ("bottom edge", 5_715_000, 5_219_700),
+    ] {
+        let px = at(x_emu, y_emu);
+        assert!(
+            px.iter().all(|&c| c < 40),
+            "{label}: a fully transparent a:gradFill line must paint \
+             nothing, leaving the slide's own near-black background \
+             (PowerPoint gives (13,13,13)); got {px:?}"
+        );
+        assert!(
+            px.iter().any(|&c| c > 5),
+            "{label}: and it must be the real background, not the \
+             opaque black (0,0,0) the implicit-line fallback used to \
+             paint here; got {px:?}"
+        );
+    }
+}

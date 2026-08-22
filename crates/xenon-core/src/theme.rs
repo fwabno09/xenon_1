@@ -1701,6 +1701,78 @@ fn shape_ln_is_explicit_nofill(sp_pr_bag: &UnknownBag) -> bool {
     find_tag_start(text, "noFill").is_some()
 }
 
+/// Whether a shape's own `a:ln` declares a fill that is **fully
+/// transparent** — every color it names resolving to alpha `0`.
+///
+/// This is the same kind of "the document explicitly says this line is
+/// not visible" declaration [`shape_ln_is_explicit_nofill`] detects, just
+/// spelled with an alpha channel instead of `a:noFill`, and it must
+/// likewise suppress [`IMPLICIT_LINE_COLOR`]. It matters specifically for
+/// the fill kinds [`resolve_shape_line_color_full`] deliberately resolves
+/// **no** color from: that function returns `None` for an `a:ln` whose
+/// direct fill is an `a:gradFill`, and its caller would then substitute
+/// the implicit *opaque black* — turning an invisible line into a heavy
+/// black outline.
+///
+/// Driving case (`Test_Examples/pptx/lo_sd_tdf149588_transparentSolidFill.
+/// pptx` slide 1, "Freeform 17"): `<a:ln w="152400" cap="rnd">
+/// <a:gradFill ...><a:gsLst><a:gs pos="0"><a:schemeClr val="accent1">
+/// <a:lumMod val="60000"/><a:lumOff val="40000"/><a:alpha val="0"/>
+/// </a:schemeClr></a:gs><a:gs pos="100000"><a:schemeClr val="accent3">
+/// <a:lumMod val="75000"/><a:alpha val="0"/></a:schemeClr></a:gs>
+/// </a:gsLst>...</a:gradFill></a:ln>` — both stops fully transparent, so
+/// real PowerPoint paints nothing at all. That same slide's other six
+/// freeforms author the identical intent as `a:solidFill` instead, and
+/// those already resolved correctly (their alpha survives into
+/// [`ResolvedColor::a`] and the backend honors it) — which is exactly why
+/// only the one `a:gradFill`-lined shape rendered a black box.
+///
+/// Deliberately narrow: a gradient with *any* non-transparent stop is
+/// still "a real line this engine cannot resolve a color from" and keeps
+/// its pre-existing [`IMPLICIT_LINE_COLOR`] fallback, unchanged. Only the
+/// wholly-invisible case is reclassified.
+#[must_use]
+fn shape_ln_is_fully_transparent(
+    sp_pr_bag: &UnknownBag,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> bool {
+    let Some(ln_bytes) = sp_pr_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"ln".as_slice()))
+        .map(|e| e.bytes.as_slice())
+    else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(ln_bytes) else {
+        return false;
+    };
+    let is_transparent = |fill: &FillRef| {
+        resolve_fill_color_ref(&fill.base, clr_map, scheme)
+            .map(|rgb| apply_color_transforms((rgb.r, rgb.g, rgb.b), &fill.transforms))
+            .is_some_and(|c| c.a == 0)
+    };
+    // `a:gradFill`: transparent only when *every* stop is.
+    if let Some(grad_start) = find_tag_start(text, "gradFill") {
+        let Some(grad_end) = find_tag_close(text, grad_start, "gradFill") else {
+            return false;
+        };
+        return parse_gs_lst(&text[grad_start..grad_end])
+            .is_some_and(|stops| stops.iter().all(|s| is_transparent(&s.fill)));
+    }
+    // `a:solidFill`: the single color decides. (Already handled correctly
+    // end-to-end today -- included so this predicate means what its name
+    // says rather than silently covering only one fill kind.)
+    if let Some(solid_start) = find_tag_start(text, "solidFill") {
+        let Some(solid_end) = find_tag_close(text, solid_start, "solidFill") else {
+            return false;
+        };
+        return color_ref_in(&text[solid_start..solid_end]).is_some_and(|f| is_transparent(&f));
+    }
+    false
+}
+
 /// **FIX-PLAN-001 \S2.3**: real PowerPoint's implicit line color when a
 /// real `a:ln` (or a non-zero-`idx` style-ref line) exists but resolves
 /// no color of its own through any mechanism this engine understands --
@@ -3967,9 +4039,19 @@ fn collect_strokes_with_chain(
                     .sp_pr
                     .as_ref()
                     .is_some_and(|sp_pr| shape_ln_is_explicit_nofill(&sp_pr.unknown));
+                // A line whose fill is fully transparent is the same
+                // "the document says this line is not visible"
+                // declaration as an explicit `a:noFill`, and must
+                // likewise not receive the implicit opaque-black
+                // fallback -- see `shape_ln_is_fully_transparent`.
+                let own_is_fully_transparent = s.sp_pr.as_ref().is_some_and(|sp_pr| {
+                    shape_ln_is_fully_transparent(&sp_pr.unknown, clr_map, scheme)
+                });
                 let inherited = own
                     .or_else(|| {
-                        (has_own_real_line && !own_is_explicit_nofill)
+                        (has_own_real_line
+                            && !own_is_explicit_nofill
+                            && !own_is_fully_transparent)
                             .then_some(IMPLICIT_LINE_COLOR)
                     })
                     .or_else(|| {
@@ -4026,9 +4108,16 @@ fn collect_strokes_with_chain(
                     .sp_pr
                     .as_ref()
                     .is_some_and(|sp_pr| shape_ln_is_explicit_nofill(&sp_pr.unknown));
+                // Same fully-transparent-line suppression as the
+                // Shape/Connector arm above.
+                let own_is_fully_transparent = p.sp_pr.as_ref().is_some_and(|sp_pr| {
+                    shape_ln_is_fully_transparent(&sp_pr.unknown, clr_map, scheme)
+                });
                 let inherited = own
                     .or_else(|| {
-                        (has_own_real_line && !own_is_explicit_nofill)
+                        (has_own_real_line
+                            && !own_is_explicit_nofill
+                            && !own_is_fully_transparent)
                             .then_some(IMPLICIT_LINE_COLOR)
                     })
                     .or_else(|| {
@@ -8383,6 +8472,62 @@ mod tests {
     fn shape_style_line_ref_none_without_a_style_element() {
         let bag = bag_with(br#"<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>"#);
         assert_eq!(shape_style_line_ref(&bag), None);
+    }
+
+    /// `Test_Examples/pptx/lo_sd_tdf149588_transparentSolidFill.pptx`
+    /// slide 1's "Freeform 17": an `a:ln` whose `a:gradFill` stops are
+    /// *all* `<a:alpha val="0"/>`. `resolve_shape_line_color_full`
+    /// deliberately resolves no color from a gradient line, and its
+    /// caller would then substitute `IMPLICIT_LINE_COLOR` -- turning an
+    /// invisible line into a 12pt opaque black outline. This predicate
+    /// is what stops that.
+    #[test]
+    fn shape_ln_is_fully_transparent_detects_an_all_alpha_zero_grad_fill() {
+        let (scheme, map) = scheme_and_map();
+        let sp_pr = bag_with(
+            br#"<a:ln w="152400" cap="rnd"><a:gradFill flip="none" rotWithShape="1"><a:gsLst><a:gs pos="0"><a:schemeClr val="accent1"><a:alpha val="0"/></a:schemeClr></a:gs><a:gs pos="100000"><a:schemeClr val="accent1"><a:lumMod val="75000"/><a:alpha val="0"/></a:schemeClr></a:gs></a:gsLst><a:lin ang="0" scaled="1"/></a:gradFill><a:round/></a:ln>"#,
+        );
+        assert!(shape_ln_is_fully_transparent(&sp_pr, &map, &scheme));
+    }
+
+    /// The narrowing that keeps this fix from swallowing real lines: a
+    /// gradient with even one non-transparent stop is still "a real line
+    /// this engine cannot resolve a color from", so it keeps its
+    /// pre-existing `IMPLICIT_LINE_COLOR` fallback.
+    #[test]
+    fn shape_ln_is_fully_transparent_is_false_when_any_grad_stop_is_opaque() {
+        let (scheme, map) = scheme_and_map();
+        let sp_pr = bag_with(
+            br#"<a:ln w="152400"><a:gradFill><a:gsLst><a:gs pos="0"><a:schemeClr val="accent1"><a:alpha val="0"/></a:schemeClr></a:gs><a:gs pos="100000"><a:schemeClr val="accent1"/></a:gs></a:gsLst><a:lin ang="0"/></a:gradFill></a:ln>"#,
+        );
+        assert!(!shape_ln_is_fully_transparent(&sp_pr, &map, &scheme));
+    }
+
+    /// The same slide's other six freeforms spell the identical intent as
+    /// `a:solidFill`; those already resolved correctly end-to-end (their
+    /// alpha survives into `ResolvedColor::a`), but the predicate must
+    /// still mean what its name says for that fill kind too.
+    #[test]
+    fn shape_ln_is_fully_transparent_covers_solid_fill_and_ignores_opaque_lines() {
+        let (scheme, map) = scheme_and_map();
+        let transparent = bag_with(
+            br#"<a:ln w="152400"><a:solidFill><a:schemeClr val="accent1"><a:lumMod val="60000"/><a:alpha val="0"/></a:schemeClr></a:solidFill></a:ln>"#,
+        );
+        assert!(shape_ln_is_fully_transparent(&transparent, &map, &scheme));
+        let opaque = bag_with(
+            br#"<a:ln w="152400"><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></a:ln>"#,
+        );
+        assert!(!shape_ln_is_fully_transparent(&opaque, &map, &scheme));
+        // A partially transparent line is still a visible line.
+        let half = bag_with(
+            br#"<a:ln w="152400"><a:solidFill><a:schemeClr val="accent1"><a:alpha val="20000"/></a:schemeClr></a:solidFill></a:ln>"#,
+        );
+        assert!(!shape_ln_is_fully_transparent(&half, &map, &scheme));
+        // No a:ln at all, and an a:ln with no fill child: neither is a
+        // transparency declaration.
+        assert!(!shape_ln_is_fully_transparent(&UnknownBag::new(), &map, &scheme));
+        let bare = bag_with(br#"<a:ln w="152400"><a:prstDash val="solid"/></a:ln>"#);
+        assert!(!shape_ln_is_fully_transparent(&bare, &map, &scheme));
     }
 
     #[test]

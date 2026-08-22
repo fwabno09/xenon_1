@@ -268,13 +268,11 @@ pub fn preset_name_kind(prst: &str, av_lst_text: &str) -> PathKind {
         // applied at evaluation, the same split every adjustable preset
         // above already uses.
         //
-        // **Unlike every other arm in this match**, this preset's
-        // geometry was NOT verified against a fetched
-        // `presetShapeDefinitions.xml` -- it was measured off a real
-        // PowerPoint export instead. See
+        // This preset's geometry was measured off a real PowerPoint
+        // export *before* the real `presetShapeDefinitions.xml` could be
+        // obtained, and confirmed against it afterwards -- see
         // `xenon_raster::scene::PathKind::Chevron`'s own doc comment,
-        // which records exactly what was measured, what that pins down,
-        // and what remains unverified.
+        // which keeps both stages on the record deliberately.
         "chevron" => PathKind::Chevron {
             adj: extract_adj_guide_value(text).unwrap_or(CHEVRON_DEFAULT_ADJ),
         },
@@ -297,15 +295,16 @@ const SMILEY_FACE_DEFAULT_ADJ: i32 = 4_653;
 /// shape whose `<a:avLst>` is empty rests at, as a fraction (in 100000ths)
 /// of the shape's own **short** side.
 ///
-/// **Provenance, weaker than every other default in this module**: those
-/// cite ECMA-376 / a fetched `presetShapeDefinitions.xml`. This one is
-/// pinned by *measurement* of a real PowerPoint export --
-/// `Test_Examples/pptx/lo_sd_tdf125551.pptx` slide 1's own default-`adj`
-/// chevrons render their notch apex 44px deep in an 89px-short-side box,
-/// i.e. `ss/2`, which `50000` reproduces and the competing `w`-based
-/// reading (63.5px) does not. See
-/// `xenon_raster::scene::PathKind::Chevron`'s own doc comment for the
-/// full account of what that measurement does and does not establish.
+/// **Provenance — measured first, spec-confirmed after**: every other
+/// default in this module cites ECMA-376 / a `presetShapeDefinitions.xml`
+/// copy up front. This one was originally pinned by *measurement* of a
+/// real PowerPoint export -- `Test_Examples/pptx/lo_sd_tdf125551.pptx`
+/// slide 1's own default-`adj` chevrons render their notch apex 44px deep
+/// in an 89px-short-side box, i.e. `ss/2`, which `50000` reproduces and
+/// the competing `w`-based reading (63.5px) does not. The real file was
+/// obtained afterwards and states `<a:gd name="adj" fmla="val 50000"/>`,
+/// confirming it. See `xenon_raster::scene::PathKind::Chevron`'s own doc
+/// comment for the full two-stage account.
 const CHEVRON_DEFAULT_ADJ: i32 = 50_000;
 
 /// ECMA-376's own documented default `adj`/`adj1` guide value shared by

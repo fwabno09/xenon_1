@@ -557,16 +557,18 @@ pub enum PathKind {
     /// aspect-independent `'static` lists (the module doc comment's own
     /// recorded reason some presets stayed unmapped in earlier rounds).
     ///
-    /// **Provenance, deliberately weaker than this module's other
-    /// preset kinds — read this before trusting it**: every other variant
-    /// here cites a network-fetched real `presetShapeDefinitions.xml`
-    /// copy. This one does **not**. That file could not be retrieved in
-    /// the session that added this variant (the fetch truncates the ~2MB
-    /// document alphabetically, well before `chevron`). The geometry
+    /// **Provenance — derived by measurement first, spec-confirmed
+    /// after**: every other variant here cites a real
+    /// `presetShapeDefinitions.xml` copy up front. This one was not able
+    /// to, at the time it was written: that file could not be retrieved
+    /// in the session that added this variant (the fetch truncates the
+    /// ~2MB document alphabetically, well before `chevron`). The geometry
     /// below was instead **measured off PowerPoint's own rendered
     /// output** — a primary source for a rendering engine, but a
-    /// different and narrower one, so it is recorded as such rather than
-    /// dressed up as a spec citation.
+    /// different and narrower one, so it was recorded as such rather than
+    /// dressed up as a spec citation. The real definition was obtained
+    /// shortly afterwards and agrees exactly; see the confirmation block
+    /// further down.
     ///
     /// What was measured (`Test_Examples/pptx/lo_sd_tdf125551.pptx`
     /// slide 1, `ppt/diagrams/drawing2.xml`'s first `dsp:sp`, an
@@ -581,14 +583,31 @@ pub enum PathKind {
     /// narrowing ~`ss/2` before the far edge and converges on the edge
     /// midpoint).
     ///
-    /// Still *unverified* against the real definition, and therefore
-    /// implemented on the conservative reading: this preset's own
-    /// `maxAdj` guide. ECMA's chevron family constrains `adj` to
-    /// `0..=100000*w/ss` (a notch may not eat past the shape's own
-    /// width); [`Self::chevron_points`] applies exactly that clamp, which
-    /// is a no-op at the only value any fixture in reach actually
-    /// authors (the default). A future round that does obtain the real
-    /// file should re-check that bound rather than inherit it from here.
+    /// **Subsequently confirmed against the real file** (kept as a
+    /// two-stage record rather than rewritten, because the order matters:
+    /// the geometry below was derived from measurement *first*, and the
+    /// spec was consulted *after*, so this is a genuine independent
+    /// agreement rather than a transcription). A complete
+    /// `presetShapeDefinitions.xml` was obtained separately and
+    /// `chevron`'s own definition reads:
+    ///
+    /// ```text
+    /// avLst: adj = val 50000
+    /// gdLst: maxAdj = */ 100000 w ss
+    ///        a      = pin 0 adj maxAdj
+    ///        x1     = */ ss a 100000
+    ///        x2     = +- r 0 x1
+    /// path:  (l,t) (x2,t) (r,vc) (x2,b) (l,b) (x1,vc) close
+    /// ```
+    ///
+    /// Every measured conclusion holds exactly: the `50000` default, the
+    /// `ss` short-side cross term, and the six vertices in this order.
+    /// The `maxAdj = 100000*w/ss` bound — implemented here on the
+    /// conservative reading while still unverified — is precisely what
+    /// the spec states, so [`Self::chevron_points`]'s clamp needed no
+    /// change. The preset's `x3`/`dx`/`il`/`ir` guides drive only its
+    /// `<a:ahLst>` handle, `<a:cxnLst>` connection sites and text `rect`,
+    /// none of which this crate paints, so they are deliberately unused.
     Chevron {
         /// The shape's own resolved `adj` guide (default `50000`),
         /// unclamped — [`Self::chevron_points`] applies the `maxAdj`
@@ -1290,9 +1309,9 @@ impl PathKind {
     /// fill rule requires.
     ///
     /// **See [`Self::Chevron`]'s own doc comment for this geometry's
-    /// provenance**, which is measurement of a real PowerPoint export
-    /// rather than the fetched `presetShapeDefinitions.xml` every other
-    /// preset in this module cites.
+    /// provenance**: measured off a real PowerPoint export first, then
+    /// confirmed to match `presetShapeDefinitions.xml`'s own `chevron`
+    /// definition exactly (including the `maxAdj` clamp applied below).
     #[must_use]
     #[allow(clippy::cast_precision_loss)]
     pub fn chevron_points(self, w: i64, h: i64) -> Option<Vec<(f32, f32)>> {
