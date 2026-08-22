@@ -735,6 +735,690 @@
   identically and move no metric. Worth a ticket, not worth claiming as
   a fidelity win.
 
+- **Hundred-forty-fourth run** (branch `fleet/group2`): **no code change
+  — a sized triage.** `lo_sd_cshapes` (score 22.57, the worst SSIM left
+  in this group at 0.6459 with 99.34% coverage) is the **App K B.9
+  guide-formula evaluator** ticket, and nothing smaller meaningfully
+  moves it. Measured, not estimated.
+
+  **What the fixture is**: a gallery of **186 shapes, every one a
+  `custGeom` — zero `prstGeom` on the slide**. PowerPoint draws 186
+  distinct silhouettes (arrows, stars, callouts, cylinders, hearts,
+  smileys, flowchart symbols); Xenon draws all but ~12 as plain squares
+  via the honest `PathKind::Rect` fallback. The shapes are *named* after
+  presets (`flowChartPreparation`, `flowChartDecision`, …) but authored
+  as expanded custom geometry -- a LibreOffice export that writes each
+  preset's own `gdLst` out in full rather than emitting `prstGeom`.
+
+  **Why the existing custGeom reader cannot take them** (it is behaving
+  exactly as designed -- `crate::shape_kind`'s literal-coordinate scope):
+  **156 of 186 (84%) carry guide-*name* coordinates**, e.g.
+  `<a:path><a:moveTo><a:pt x="l" y="x1"/></a:moveTo>` where `l` is the
+  shape's left edge and `x1` comes from
+  `<a:gd name="x1" fmla="*/ ss a 100000"/>`. 172 of 186 carry a real
+  `gdLst`. Those are formulas, not numbers, so no literal reader can ever
+  resolve them -- they need the guide evaluator (`*/`, `+-`, `pin`, `?:`,
+  `val`, … over `l/t/r/b/w/h/ss/vc/hc` plus the `avLst` adjustments).
+
+  **Full census of the 186, so the ticket is sized rather than guessed**:
+
+  | blocker | count |
+  |---|---|
+  | guide-name coordinates (needs B.9 evaluator) | **156** |
+  | renders correctly today | **12** |
+  | numeric, but multiple `<a:path>` sub-paths | 11 |
+  | numeric, but `arcTo`/`cubicBezTo`/`quadBezTo` | 5 |
+  | numeric, but more than `CUSTOM_POLYGON_MAX_POINTS` | 2 |
+
+  The 12 that work match the ~12 non-square silhouettes visible in the
+  side-by-side, so the reader's current scope is confirmed sound, not
+  silently broken.
+
+  **The decisive number**: implementing *all three* of the small
+  extensions (multi-sub-path, curve segments, a larger point cap) would
+  take this fixture from 12/186 to **30/186 -- 16%**. Only B.9 moves it.
+  That is why no scoped fix was attempted here.
+
+  **Two independently useful sub-findings recorded for whoever takes
+  B.9**:
+  1. `xenon_raster::scene::CUSTOM_POLYGON_MAX_POINTS` is **12**. This
+     corpus needs up to **64** (the rejected counts run 14, 16, 16, 17,
+     18, 18, 20, 20, 24, 24, 24, 28, 32, 32, 48, 64). Any evaluator
+     emitting into `PathKind::CustomPolygon` will hit that cap
+     immediately.
+  2. The carrier already exists: `PathKind::CustomPolygon` +
+     `custom_polygon_local_points` already thread arbitrary per-shape
+     vertices through layout and raster. B.9 needs the *evaluator* and a
+     larger cap, not new plumbing to the backend -- the same shape of
+     finding as this branch's earlier note that LR-REQ-29 needs no new
+     font assets. And `presetShapeDefinitions.xml` is now available
+     locally to the fleet, so the evaluator's own reference input is in
+     hand.
+
+  **Where this group now stands** (re-ranked under the corrected
+  `fidelity.py`, which buckets the dominant-background histogram and
+  scores `cov_gt`/`spur_gt`): mean SSIM 0.9394, mean abs 8.969. Every
+  remaining fixture above `cshapes` is either a named subsystem
+  (`prstTxWarp` WordArt fitting, WMF GDI text output, native charts,
+  real 3D, the SmartArt `dgm` layout engine, LR-REQ-29 script-ranked
+  font fallback), already fixed on another branch
+  (`lo_sd_layout-clrmap-override`), or blocked on one of those. The
+  scoped seam this branch has been working -- SmartArt `dsp` fallback
+  fills/rotation/geometry, transparent lines, ActiveX control lifting --
+  is worked out.
+- **Hundred-forty-third run** (branch `fleet/group2`): **no code change —
+  a triage result.** The `bg XX` flag on `poi_45541_Footer`,
+  `poi_45541_Header` and `poi_45545_Comment` is a **measurement artifact,
+  not a background bug**. Their composite scores (35.05/35.04/35.04) are
+  inflated by ~25 points each. Recorded so no agent chases it again.
+
+  **What the flag actually is**: `fleet/fidelity.py`'s `ink_mask` picks a
+  "background" by taking the most common *exact* RGB triple in a
+  1-in-16 subsample, and its `score` adds a flat **+25** when that
+  differs between the two images. These three slides inherit their
+  background from `slideMaster1`, which authors a smooth vertical
+  `a:gradFill` (`bg1` -> `bg1` with the legacy
+  `<a:gamma/><a:shade val="46275"/><a:invGamma/>` triple). On a smooth
+  gradient there is no flat background colour to find: the histogram is
+  simply whichever shade happens to repeat most. Measured top-3 exact
+  colours -- PowerPoint: `(0,102,204)` x1370, `(0,101,202)` x1325,
+  `(0,102,203)` x1186; Xenon: **`(255,255,0)` x739**, `(0,100,199)` x720,
+  `(0,99,198)` x720. Our gradient spreads across marginally more distinct
+  blues, so no single blue reaches 739, and the *flat yellow body text*
+  wins the argmax by **19 samples out of ~43,000**. That single
+  coin-flip costs 25 score points.
+
+  The tool's own `cov_gt`/`spur_gt` (both masks measured against the
+  ground truth's background, added precisely for this class of problem)
+  confirm it: **coverage 99.84%, spurious 2.40%** -- i.e. content is very
+  nearly right. The `cov`/`spur` pair reads 98.50%/13.98% only because it
+  measures our ink against *our own* wrongly-chosen yellow "background".
+
+  **Ruled out by measurement, not assumption**: the master's `p:clrMap`
+  is genuinely non-identity and swapped (`bg1="dk2"`, with theme
+  `lt1=FFFF00` yellow and `dk2=0066CC` blue), which looked like an
+  obvious `bg1 -> lt1` mis-resolution and was the first hypothesis. It is
+  **already correct**: sampled at the top of a content-free column, both
+  renders give exactly `(0,102,204)`, and at the bottom `(0,47,94)` vs
+  `(0,47,95)`. Both gradient endpoints resolve right, so the colour map,
+  the theme lookup and the legacy gamma/shade triple are all working.
+  Text layout is right too: title line width 707px (PowerPoint) vs 702px
+  (0.993), subtitle block 209px vs 209px (1.000).
+
+  **The one genuine residual, sized and deliberately not fixed**: the
+  gradient's *interpolation between* its two correct endpoints differs
+  from PowerPoint's by a systematic S-shaped error -- our blues run
+  darker in the upper half (-4 to -9 of 255) and lighter in the lower
+  half (+7 to +15), crossing over near the midpoint. Isolated on a
+  content-free strip (x 900..960) that is **meanabs 4.127**, against
+  14.987 for the whole slide; the remaining ~11 is glyph antialiasing
+  (we lay down visibly more ink per glyph: 6566 px vs 4882 px on the
+  title line). The endpoints being exact while the middle bows is the
+  signature of interpolating stops in a different colour space than
+  PowerPoint does.
+  **Not changed here on purpose**: stop interpolation is shared by every
+  gradient in the engine -- per-shape fills, background fills, fill
+  overlays, the `dsp:sp` gradients added earlier on this branch -- so
+  altering that curve would move a large fraction of the corpus at once,
+  and which space is correct is a numeric question spec05.tex's own
+  gradient section governs. It needs its own ticket with the spec in
+  hand and a full three-group re-rank, not a fidelity-loop guess.
+
+  **Triage consequence for the fleet**: any fixture whose background is a
+  smooth gradient can pick up a spurious `bg XX` and +25. Read
+  `cov_gt`/`spur_gt` and SSIM/meanabs on those, not the composite.
+- **Hundred-forty-second run** (branch `fleet/group2`): **no code change
+  — a triage result recorded so the next attempt does not re-derive it.**
+  `lo_oox_tdf125085_WordArtFontTheme` (score 48.53) needs **two**
+  separate deferred subsystems, not a scoped fix, and is skipped.
+
+  **What the fixture actually is** (the name is misleading — it is not
+  the WordArt *bitmap-fill* machinery): a single `TextBox` at
+  `off(720000,720000) ext(2160000,2160000)` whose `a:bodyPr` carries
+  `<a:prstTxWarp prst="textPlain">`, holding two paragraphs of **Hebrew**
+  (`מדינת` / `ישראל`), `lang="he-IL"`, `algn="r" rtl="1"`, `sz="3600"`,
+  `srgbClr 00B050`. The theme's own `minorFont` is
+  `<a:latin typeface="Noto Serif"/><a:ea typeface="Noto Serif CJK TC"/>
+  <a:cs typeface="Noto Serif Hebrew"/>` -- so PowerPoint takes the
+  **complex-script (`a:cs`)** slot for this run, not the latin one.
+
+  **Gap 1 — script-ranked font fallback (LR-REQ-29 / SPEC-16 FONT-A1,
+  already deliberately deferred)**: we shape the run with Carlito, which
+  has no Hebrew, so every character renders `.notdef` (measured: ink
+  bbox x 182..299 y 89..178 of small boxes, against PowerPoint's
+  x 75..302 y 75..302 of real glyphs). `crate::text`'s own doc comment
+  already records that `a:ea`/`a:cs` are not read, and `fonts.rs`'s
+  module doc already records that step 5 (script-ranked fallback) and
+  LR-REQ-29's weighted ranking scorer are "explicitly not implemented ...
+  needs per-face cmap/script-coverage data".
+
+  **The finding worth keeping — this is cheaper than the module doc
+  implies**: that doc says there is "still no Noto coverage set", which
+  reads as *the glyphs are not shipped*. They are. Measured directly from
+  the vendored bytes' `cmap` tables, over U+05D0..U+05EA (27 Hebrew
+  codepoints): **Tinos 27/27, Cousine 27/27**, Carlito 0/27, Caladea
+  0/27. So LR-REQ-29 here does **not** need a new font asset, an intake
+  decision or an `assets.lock` change -- the covering faces are already
+  vendored and compiled in. What is missing is only the *selection*:
+  a per-face coverage check plus the ranking rule. For this fixture the
+  ranked answer is unambiguous, since the theme asks for a **serif**
+  Hebrew face (`Noto Serif Hebrew`) and Tinos is the bundled serif.
+  Deliberately not implemented here anyway: LR-REQ-29 specifies a
+  weighted ranking, and inventing an ad-hoc "first family with coverage"
+  rule would be a unilateral design choice against a spec'd, still-open
+  requirement -- the specs are the contract.
+
+  **Gap 2 — `a:prstTxWarp` text-to-shape fitting**: even with Hebrew
+  glyphs this fixture would still be wrong. PowerPoint's ink fills the
+  shape box **exactly** (x 75..302, y 75..302 px -- the shape's own
+  device box to the pixel), but `sz="3600"` at this slide scale is only
+  ~48px per em, so two lines would occupy ~100px, not 227px. That ~2x is
+  WordArt fitting its warped text to the shape geometry, which this
+  engine does not implement at all (the same `prstTxWarp` subsystem
+  already named when `lo_oox_tdf139618_WordArtBitmapFill` was skipped).
+  Right-alignment *is* already honored (our ink ends at x=299 against the
+  box's own right edge at 302), so `algn="r"`/`rtl="1"` are not at fault.
+
+  **Verdict**: two deferred subsystems stacked on one fixture. Skipped,
+  with the corpus intelligence above recorded. Also re-confirmed as
+  correctly out of scope in this group: `lo_oox_Scene3d_material_wireframe`
+  (real 3D) and `oxpt_CU018`/`CU019` (native chart rendering).
+- **Hundred-forty-first run** (branch `fleet/group2`, isolated worktree
+  off `57a6fb3`): ActiveX control content behind `mc:AlternateContent`
+  was unreachable by every resolver in this crate. Now read and placed.
+  **This lands the lift only -- it deliberately changes no pixels yet,
+  and the reason is measured, not cosmetic. Read the placeholder note.**
+
+  **The gap**: `p:controls` is a child of `p:cSld` -- a **sibling** of
+  `p:spTree`, not a descendant -- so nothing inside it ever reaches the
+  lift's `ShapeTree`; it lands in `LiftedPart::csld_unknown` as an
+  unmodeled bag entry. Each control is wrapped in `mc:AlternateContent`,
+  whose `mc:Choice Requires="v"` holds only a bare `<p:control spid=…
+  r:id=…/>` (no geometry, no picture) and whose `mc:Fallback` holds the
+  paintable `p:pic` preview. `Test_Examples/pptx/
+  lo_sd_control_background_color.pptx` slide 1 is the extreme case: a
+  **214-byte, shape-free `p:spTree`** alongside 26 such blocks. Real
+  PowerPoint paints 26 checkboxes; Xenon painted a blank white slide
+  (measured: 0.00% of PowerPoint's ink covered, mean abs 36.773).
+  Three fixtures in this group author `p:controls` -- that one (26
+  controls), `lo_sd_activex_picture` (17) and
+  `lo_sd_activex_fontproperties` (8).
+
+  **Fix**: `crates/xenon-core/src/image.rs` gained
+  `resolve_slide_control_fallback_pictures` -- scans `csld_unknown` for
+  `p:controls`, walks each `mc:Fallback` down to its `p:pic`, and returns
+  geometry **and** bytes together (unlike its
+  `resolve_slide_ole_preview_images` sibling, whose frames already exist
+  in the scene to anchor to; these have no `ShapeTree` node at all).
+  `crates/xenon-core/src/render.rs` synthesizes both halves -- a
+  `ResolvedShape` appended to the scene, an ordinary `images` entry --
+  the same "brand-new synthetic shapes, appended" pattern
+  `diagram_paint_additions`/`table_cell_paint_additions` already use. Ids
+  are real B.4 shape keys off each fallback `p:pic`'s own `p:cNvPr@id`,
+  not synthesized suffixes.
+  **MCE scope, disclosed**: this is not general Markup Compatibility
+  processing (`Ignorable`/`ProcessContent`/`MustUnderstand` are all
+  unhandled). It takes the one branch a consumer that does not implement
+  the `v` namespace is by definition entitled to.
+
+  **A real bug this round's own test caught, recorded because it is
+  instructive**: the first cut searched the whole `p:pic` for `ext` and
+  silently found `p:cNvPr`'s own `<a:extLst><a:ext uri="…">` instead of
+  `a:xfrm/a:ext` -- an `ext` by local name, carrying no `cx`/`cy`, and
+  *earlier* in document order. Every control was dropped and the slide
+  still rendered blank. Fixed by scoping the geometry lookup to `a:xfrm`
+  first; the unit test's fixture keeps that decoy `a:extLst` in place
+  precisely so a regression cannot pass.
+
+  **Why no pixels changed, measured**: these previews are WMFs using
+  records `xenon_raster::wmf` does not implement --
+  `META_EXTTEXTOUT` (0x0A32), `META_CREATEFONTINDIRECT` (0x02FB),
+  `META_PATBLT` (0x061D), `META_SETBKCOLOR`, `META_SETBKMODE`,
+  `META_SETTEXTCOLOR`, `META_SETPOLYFILLMODE` and a DIB blt (0x0940);
+  the decoder's `_ => return None` arm therefore rejects the whole file.
+  With the previews placed, they fell through to **MEDIA-REQ-3's metafile
+  hatch**, and that measured *worse* on two of the three fixtures:
+  `lo_sd_activex_fontproperties` mean abs **1.263 -> 8.788** and SSIM
+  **0.9787 -> 0.9006**, `lo_sd_activex_picture` mean abs **14.212 ->
+  25.871** and SSIM 0.8368 -> 0.7195. Only
+  `lo_sd_control_background_color` improved (score 45.16 -> 16.66).
+  The cause is plain in the side-by-sides: an ActiveX control's real
+  appearance is a *mostly white* widget -- a thin checkbox glyph and a
+  short label -- so a solid amber hatch across the whole box is further
+  from PowerPoint than blank is. The hatch's purpose ("something is here
+  we cannot draw") is sound for a picture that really fills its box with
+  ink; it misrepresents a control.
+  **So the paint is gated**: a control preview this engine cannot decode
+  is skipped rather than hatched. The gate sits at the paint decision in
+  `render.rs`, **not** inside the resolver -- finding the control is
+  always correct, and the resolver stays a faithful reader of the file
+  (its own test asserts all 26 resolve). Net effect today: all three
+  fixtures render **byte-identically to before** -- verified, scores
+  45.16/43.16/36.07 and SSIM 0.7969/0.8368/0.9787 unchanged to four
+  decimals. Zero regressions, zero improvement, plumbing landed.
+  The moment those WMF records exist, all three light up with no further
+  work here. Implementing them is a genuine subsystem (GDI text output
+  with font selection), correctly out of scope for a scoped fix.
+
+  **Blast radius, predicted before measuring** (the discipline this
+  branch has used throughout): exactly the 3 fixtures above author
+  `<p:controls>` at all, out of 96 scanned -- so no full re-rank was
+  needed, and each of the three was verified individually instead.
+
+  **Tests**: `image.rs` gained
+  `control_fallback_pictures_read_geometry_and_bytes_from_the_mc_fallback`
+  (a `p:controls` shaped exactly like the real one, **including the decoy
+  `p:cNvPr/a:extLst/a:ext`**, asserting `a:xfrm` geometry, round-tripped
+  bytes and a real B.4 id) and
+  `control_fallback_pictures_absent_or_dangling_resolve_to_nothing`.
+  `render_e2e.rs` gained
+  `activex_control_fallback_previews_are_found_and_placed_from_p_controls`,
+  which first asserts the real fixture's `p:spTree` is genuinely
+  shape-free (the ticket's premise, asserted not assumed), then that all
+  **26** previews resolve with the first one's authored geometry verbatim
+  and 26 distinct `ObjectId`s. It asserts at the resolver, not in pixels:
+  a pixel assertion here would encode the WMF decoder's current limits
+  rather than this lift. `cargo test -p xenon-core --lib`: **792 passed,
+  0 failed**. `--test render_e2e --no-fail-fast`: **90 passed, 4 failed**
+  -- the same pre-existing quartet documented since the
+  Hundred-thirty-fifth run.
+- **Hundred-fortieth run** (branch `fleet/group2`, isolated worktree off
+  `57a6fb3`): a fully transparent `a:ln` was painted as a 12pt **opaque
+  black** outline. Fixed. **Read the measurement note below: this fix
+  makes the render objectively better and the composite fidelity score
+  slightly worse, and that is not a contradiction.**
+
+  **The bug**: `Test_Examples/pptx/lo_sd_tdf149588_transparentSolidFill.
+  pptx` slide 1 draws seven freeforms inside a group, every one outlined
+  `<a:ln w="152400" cap="rnd">` with a colour carrying `<a:alpha
+  val="0"/>` -- 14 fully transparent colours in the slide. PowerPoint
+  paints none of those outlines. Six spell it `a:solidFill` and already
+  resolved correctly (the alpha survives into `ResolvedColor::a` and the
+  backend honours it -- verified, not assumed). The seventh, "Freeform
+  17", spells it `a:gradFill`, and `resolve_shape_line_color_full`
+  deliberately resolves **no** colour from a gradient line, returning
+  `None`; `collect_strokes_with_chain` then substituted
+  `IMPLICIT_LINE_COLOR`, i.e. opaque `(0,0,0)`. That one shape therefore
+  painted a 16px pure-black rectangle (its `custGeom` also falls back to
+  a bounding box) across the middle of the slide.
+
+  **Pixel evidence**: measured against the real export, our render
+  carried **36,621** ink pixels against PowerPoint's 3,392, of which
+  ~31,000 were pure `(0,0,0)` -- exactly `IMPLICIT_LINE_COLOR`, not any
+  colour the theme could produce (accent1+lumMod60+lumOff40 is a light
+  blue), which is what identified the fallback as the culprit rather
+  than a mis-resolved colour. The outline's measured extent (x 270..999,
+  y 270..550, 16px thick) matches "Freeform 17"'s own resolved device box
+  (278,267)..(991,546) expanded by a 152400 EMU stroke -- 152400 EMU is
+  exactly 16px at this slide's scale. Post-fix: **0** pure-black pixels,
+  total ink 2,506 against PowerPoint's 3,392.
+
+  **Fix** (`crates/xenon-core/src/theme.rs`): new
+  `shape_ln_is_fully_transparent` -- a line whose direct fill resolves
+  fully transparent is the same "the document says this line is not
+  visible" declaration `shape_ln_is_explicit_nofill` already detects,
+  just spelled with an alpha channel, and must equally suppress
+  `IMPLICIT_LINE_COLOR`. Applied in both the Shape/Connector and Picture
+  arms of `collect_strokes_with_chain`. Deliberately narrow: a gradient
+  with *any* non-transparent stop keeps its pre-existing black fallback
+  unchanged, so only the wholly-invisible case is reclassified.
+
+  **Measurement, stated honestly**: `lo_sd_tdf149588_transparentSolidFill`
+  SSIM **0.9524 -> 0.9883**, mean abs **1.124 -> 0.643**, diff% 0.500 ->
+  0.499. But the composite score went **49.73 -> 50.59, i.e. worse**,
+  because coverage fell 7.28% -> 0.00% and spurious rose 99.33% ->
+  100.00%. The reason is not a regression: the spurious black rectangle
+  had been *accidentally overlapping* some of PowerPoint's own text
+  pixels, and that accidental overlap was the entire 7.28% "coverage".
+  Deleting wrong ink deleted the undeserved credit with it. This is
+  precisely the failure mode `fleet/fidelity.py`'s own docstring warns
+  about ("no single number is trustworthy alone") -- SSIM and mean-abs,
+  the two continuous measures, both improved substantially, and the
+  visual comparison shows a large wrong object removed. The composite
+  score is the wrong instrument for this particular change.
+
+  **Remaining, separate defect on this fixture** (why coverage is 0%):
+  our text is offset from PowerPoint's -- "CLOUD" by dx +51 dy +45 px,
+  "EDGE" by dx -6 dy +40 px. The glyph strokes are thin, so a ~40px
+  vertical shift yields literally zero mask overlap. The consistent
+  vertical component points at text placement inside a group carrying
+  `chOff`/`chExt` child-space scaling (this group maps a 10121878x4531684
+  child box onto 7732782x3462058). Not touched here; it is a text-layout
+  bug, not a stroke bug.
+
+  **One-line note, carried forward from the Hundred-thirty-ninth run**:
+  `lo_sd_tdf125551` still shows a spurious 1px flat-`accent1` horizontal
+  line at device row 403 spanning x=0..448, proven pre-existing there
+  (it starts outside both the shape's own box and its diagram frame, and
+  appears in that run's own saved side-by-side). Still unowned.
+
+  **SmartArt fixtures in this group that genuinely need the full layout
+  engine -- settled from the bytes, correcting an earlier optimistic
+  read**: `lo_sd_table-list`, `lo_sd_smartart-linear-rule-vert` and
+  `lo_sd_vertical-bracket-list` each ship a `ppt/diagrams/drawing1.xml`
+  that is a **436-byte stub with a completely empty `dsp:spTree`** (zero
+  `dsp:sp`, zero geometry). The presence of a `diagramDrawing` part is
+  therefore *not* sufficient for tractability -- these carry no fallback
+  content at all, so rendering them requires the real `dgm:dataModel` +
+  `layout1.xml` constraint engine. `lo_sd_fill-color-list` has no drawing
+  part whatsoever. All four remain correctly out of scope for a scoped
+  renderer fix.
+
+  **Tests**: `theme.rs` gained
+  `shape_ln_is_fully_transparent_detects_an_all_alpha_zero_grad_fill`,
+  `..._is_false_when_any_grad_stop_is_opaque` (the narrowing that keeps
+  real gradient lines on their existing fallback) and
+  `..._covers_solid_fill_and_ignores_opaque_lines` (including a 20%-alpha
+  line, which is still a visible line, plus the no-`a:ln` and
+  fill-less-`a:ln` cases). `render_e2e.rs` gained
+  `fully_transparent_grad_fill_line_paints_nothing_not_implicit_black`,
+  asserting three real pixels on the former outline are the slide's own
+  near-black background and specifically *not* the opaque `(0,0,0)` the
+  fallback used to paint. `cargo test -p xenon-core --lib`: **790 passed,
+  0 failed**. `--test render_e2e --no-fail-fast`: **89 passed, 4 failed**
+  -- the same pre-existing quartet documented since the
+  Hundred-thirty-fifth run.
+- **Hundred-thirty-ninth run** (branch `fleet/group2`, isolated worktree
+  off `57a6fb3`, third and final iteration on the same fixture as the two
+  runs below): `chevron` was absent from `preset_name_kind`'s table and
+  fell through to the `PathKind::Rect` bounding-box fallback, painting
+  solid squares where PowerPoint draws notched arrow bands.
+
+  **The bug**: `Test_Examples/pptx/lo_sd_tdf125551.pptx` slide 1's
+  "Diagram 5" (`ppt/diagrams/drawing2.xml`) builds six nodes as
+  `<a:prstGeom prst="chevron"><a:avLst/></a:prstGeom>` -- empty guide
+  list, so the preset's own default `adj`. The identical
+  "unrecognized preset, silent `Rect` fallback" failure mode rounds 5-8
+  already closed for `rightArrow`/`leftArrow`, `curvedConnector2`-`5`,
+  `snip1Rect`/`snip2SameRect`, `flowChartMagneticDisk` and `smileyFace`.
+
+  **Provenance, deliberately weaker than every other preset round here
+  -- do not read this as a spec citation**: rounds 5-8 each verified
+  their geometry against a network-fetched Apache POI
+  `presetShapeDefinitions.xml`. **This round could not.** The fetch
+  truncates that ~2MB document alphabetically, well before `chevron`
+  (it stops around `callout1`), and downloading the file outright was
+  not something this session had standing permission to do. The geometry
+  was therefore **measured off PowerPoint's own export** instead -- a
+  primary source for a rendering engine, but a narrower one, and it is
+  recorded as such in `xenon_raster::scene::PathKind::Chevron`'s own doc
+  comment rather than dressed up as a fetched-formula derivation.
+
+  **What the measurement actually pins down** (the fixture's first
+  chevron, whose rotated device box is 89x127 px, so `ss = min(w,h)` =
+  89 px): PowerPoint's own back-edge notch reaches its apex **44 px**
+  deep, against `ss/2 = 44.5 px` predicted by `adj = 50000`. The
+  competing reading `x1 = w * a / 100000` would place the apex at
+  63.5 px, which the export plainly contradicts -- so both the
+  short-side cross term and the `50000` default are pinned by
+  measurement, not assumed. Post-fix, our own notch apex lands on rows
+  43/44 against PowerPoint's 43/44, and both V arms track it to within
+  1 px along their whole length. Still **unverified**: the `maxAdj`
+  bound, implemented on the conservative `0..=100000*w/ss` reading
+  (a no-op at the only value any reachable fixture authors); a future
+  round that does obtain the real file should re-check it.
+
+  **Fix**: new `PathKind::Chevron { adj }` in
+  `crates/xenon-raster/src/scene.rs` plus `chevron_points(w, h)` -- which
+  takes `w`/`h` (unlike the `'static` `polygon_points` lists) precisely
+  because `x1` depends on `ss = min(w,h)`, a genuine cross-dimension
+  term; that dependency is the module doc comment's own recorded reason
+  several presets stayed unmapped in earlier rounds.
+  `crates/xenon-raster/src/render.rs` gained its arm, routed through the
+  same `fill_quad_polygon`/`stroke_quad_polygon` primitives the snip arm
+  uses, taking `src.local_ext` rather than `quad`'s AABB -- which matters
+  more here than anywhere else, since these nodes are rotated 90 degrees
+  and the AABB's w/h are swapped relative to the true local box, which
+  would invert `ss`'s cross term. `crates/xenon-core/src/shape_kind.rs`
+  maps the name and defaults the guide (`CHEVRON_DEFAULT_ADJ`).
+
+  **Measured**: `lo_sd_tdf125551` score 26.97 -> **26.15**, SSIM 0.8415
+  -> **0.8486**, **spurious 5.53% -> 1.40%** (the square corners that
+  were never part of the real shape), mean abs 11.702 -> 10.946, diff%
+  19.14 -> 18.13. Coverage moved 47.97% -> 47.52%, i.e. very slightly
+  *down*, which is the honest expected direction: this change only ever
+  removes ink, and the notch it removes had been coincidentally
+  overlapping a little of PowerPoint's own. Group: mean SSIM 0.9389 ->
+  0.9390, mean abs 8.983 -> 8.975. **Exactly 1 of 93** comparable
+  fixtures changed -- the target -- and zero regressed.
+
+  Across all three runs this fixture went **51.80 -> 26.15** (SSIM
+  0.7648 -> 0.8486, coverage 1.84% -> 47.52%, spurious 37.90% -> 1.40%).
+
+  **Separate pre-existing bug found while verifying this one, NOT fixed
+  and NOT caused here**: the render paints a spurious 1px horizontal line
+  in flat `accent1` (79,129,189) at device row 403, running from x=0
+  across to x=448. It is provably not the chevron's: it starts at x=0,
+  outside both the chevron's own box (x 38..127) and the diagram frame
+  (x >= 38), and a shape cannot paint outside its own box. Confirmed
+  present in the previous run's own saved side-by-side (at image x=10/20/
+  30, with pure white 3px above and below) i.e. before this change. The
+  chevron notch merely stopped covering part of it. Worth its own ticket.
+
+  **Tests**: `xenon-raster` gained four unit tests --
+  `chevron_points_at_the_default_adj_matches_the_measured_formula`,
+  `chevron_points_depend_on_the_short_side_not_the_width` (a tall box,
+  where `ss = w`; the two together cannot both hold if `ss` were wrong),
+  `chevron_points_clamps_adj_above_max_adj`, and
+  `chevron_points_returns_none_for_degenerate_input_and_other_kinds`.
+  `xenon-core` gained `prst_geom_kind_maps_chevron_and_defaults_its_adj`
+  and `prst_geom_kind_carries_an_authored_chevron_adj_through_unclamped`.
+  `render_e2e.rs` gained
+  `smartart_chevron_preset_cuts_its_notch_instead_of_painting_a_bounding_box`,
+  which asserts a real pixel *inside the notch* is left white (the
+  pre-fix `Rect` fallback filled it solid blue) and one below the apex is
+  still painted -- so both "notch missing" and "notch cut too deep"
+  fail it. `cargo test -p xenon-raster --lib`: **235 passed, 0 failed**.
+  `-p xenon-core --lib`: **787 passed, 0 failed**.
+  `--test render_e2e --no-fail-fast`: **88 passed, 4 failed** -- the same
+  pre-existing quartet the Hundred-thirty-fifth run onward documented.
+- **Hundred-thirty-eighth run** (branch `fleet/group2`, isolated
+  worktree off `57a6fb3`, directly continuing the Hundred-thirty-seventh
+  run below): a SmartArt `dsp:sp`'s own `a:xfrm@rot`/`@flipH`/`@flipV`
+  were dropped on the floor, so a rotated diagram node painted in the
+  wrong orientation -- root-caused against a real PowerPoint 16.0 export.
+
+  **The bug**: `crates/xenon-core/src/render.rs`'s
+  `diagram_paint_additions` hardcoded `transform: Affine2Fx::IDENTITY,
+  rot_60kdeg: 0, flip_h: false, flip_v: false` for every synthetic
+  `dsp:sp` shape, and `crate::diagram::read_dsp_sp` never read those
+  attributes at all. A `dsp:sp` carries the very same `a:xfrm` element an
+  ordinary `p:sp` does, so this silently discarded real geometry.
+  `Test_Examples/pptx/lo_sd_tdf125551.pptx` slide 1's "Diagram 5"
+  (`ppt/diagrams/drawing2.xml`) authors all six of its nodes as
+  `<a:xfrm rot="5400000">` -- 90 degrees.
+
+  **Pixel evidence, measured not assumed**: for the first chevron
+  (frame `p:xfrm` off `(368758, 3503821)`, shape `a:off (-181300,
+  182575)`, `a:ext (1208666 x 846066)`), the two candidate placements were
+  scored against the real export's own ink mask. The rot-90-about-center
+  box covers **73.56%** of PowerPoint's ink there against the unrotated
+  box's **63.15%** (the other two chevrons: 80.23% vs 63.37%, 76.34% vs
+  63.17%). Decisively, the *unrotated* box starts at device x=19px --
+  **outside its own frame**, which begins at x=38px -- while the rotated
+  box lands exactly on the frame's top-left corner `(38, 367)`. Two
+  sample points confirm it end-to-end: EMU `(791791, 4600000)` sits in the
+  bottom strip only the rotated box reaches and PowerPoint paints it
+  `(69, 131, 207)`; EMU `(250000, 4109429)` sits left of the frame's own
+  edge, reachable only by the unrotated box's overhang, and PowerPoint
+  leaves it white. Pre-fix Xenon had those exactly backwards.
+
+  **Fix**: `crates/xenon-core/src/diagram.rs` reads `a:xfrm@rot` (through
+  the shared `xenon_layout::affine::normalize_rot_60k`, so a negative
+  angle normalizes into `[0, 21_600_000)` exactly as an ordinary shape's
+  does) plus `@flipH`/`@flipV` via a new tiny `dsp_xfrm_flip` accepting
+  ECMA's `ST_Boolean` `"1"`/`"true"` spellings, the same pair
+  `xenon_model::lift`'s own `parse_bool` accepts.
+  `crates/xenon-core/src/render.rs` builds each synthetic shape's
+  `transform` with the **same** `xenon_layout::affine::
+  shape_local_transform` every ordinary shape already uses -- rotation
+  about the box center, flips as exact sign negations -- rather than
+  composing a matrix locally.
+
+  **Why nothing unrotated moved**: with `rot=0` and no flips
+  `shape_local_transform`'s linear part is the identity, so its
+  translation is `e = cx - cx = 0`, `f = 0` -- bit-for-bit the
+  `Affine2Fx::IDENTITY` this code used before. Confirmed empirically
+  below (1 fixture of 93 changed).
+
+  **Measured** (`fleet/fidelity.py`, vs the real PowerPoint export;
+  `cov_gt`/`spur_gt` are identical to `cov`/`spur` here because this
+  render's background already matched PowerPoint's white):
+  `lo_sd_tdf125551` score 30.42 -> **26.97**, SSIM 0.7960 -> **0.8415**,
+  coverage 46.55% -> 47.97%, **spurious 10.11% -> 5.53%** (the
+  wrongly-placed ink is what went away), mean abs 13.236 -> 11.702,
+  diff% 20.69 -> 19.14. Group: mean SSIM 0.9385 -> 0.9389, mean coverage
+  71.51% -> 71.53%, mean abs 8.999 -> 8.983.
+
+  **Regression check**: **exactly 1 of 93** comparable fixtures changed
+  at all -- the target -- and it improved; zero regressed. That blast
+  radius was predicted before measuring by scanning every fixture in the
+  group for a `dsp:sp` whose `dsp:spPr/a:xfrm` carries `rot`/`flipH`/
+  `flipV`: of the 7 fixtures with dsp drawing parts, **only**
+  `lo_sd_tdf125551`'s `drawing2.xml` authors any rotation (6 shapes), and
+  **no** fixture in this group authors a flip at all -- so the flip half
+  of this change is implemented and unit-tested but not yet exercised by
+  any real fixture here, which is stated rather than glossed.
+
+  **Still wrong on this fixture, deliberately not fixed here**: the three
+  chevrons paint as plain rectangles because `chevron` is absent from
+  `crate::shape_kind::preset_name_kind`'s table and falls back to
+  `PathKind::Rect` (visible as square blue blocks where PowerPoint draws
+  down-pointing arrows). That is why a sample point at the rotated box's
+  top-center is white in PowerPoint (the chevron's notch) but painted by
+  us -- a geometry gap, not a placement one.
+
+  **Tests**: `diagram.rs` gained
+  `dsp_shapes_in_drawing_reads_the_xfrms_own_rotation` (the fixture's own
+  `rot="5400000"`, no flips) and
+  `dsp_shapes_xfrm_rotation_normalizes_and_reads_both_flips`
+  (`rot="-5400000"` -> `16_200_000` per SPEC-04's edge-case row, plus
+  both `ST_Boolean` spellings of each flip and their negatives).
+  `render_e2e.rs` gained
+  `smartart_dsp_xfrm_rot_places_the_chevron_rotated_not_axis_aligned`,
+  asserting the two real discriminating pixels above on a real render.
+  `cargo test -p xenon-core --lib`: **785 passed, 0 failed**.
+  `--test render_e2e --no-fail-fast`: **87 passed, 4 failed** -- the same
+  pre-existing quartet the Hundred-thirty-fifth/-sixth/-seventh runs
+  already documented and reproduced on a clean base.
+- **Hundred-thirty-seventh run** (branch `fleet/group2`, isolated
+  worktree off `57a6fb3`): a SmartArt `dsp:sp` whose only fill is a
+  direct `a:gradFill` painted **nothing at all** -- root-caused against a
+  real PowerPoint 16.0 export, not assumed.
+
+  **The bug**: `Test_Examples/pptx/lo_sd_tdf125551.pptx` slide 1 carries
+  four SmartArt `p:graphicFrame`s, each with a real
+  `ppt/diagrams/drawingN.xml` `dsp:drawing` fallback part (linked from
+  `ppt/slides/_rels/slide1.xml.rels` as
+  `.../2007/relationships/diagramDrawing`, rIds 6/11/16/21). "Diagram 5"
+  (`drawing2.xml`) builds all six of its chevrons as
+  `<dsp:spPr><a:xfrm rot="5400000">...<a:prstGeom prst="chevron"/>
+  <a:gradFill rotWithShape="0"><a:gsLst><a:gs pos="0"><a:schemeClr
+  val="accent1"><a:tint val="100000"/><a:shade val="100000"/><a:satMod
+  val="130000"/></a:schemeClr></a:gs><a:gs pos="100000">...</a:gs>
+  </a:gsLst><a:lin ang="16200000" scaled="0"/></a:gradFill>` -- no
+  `a:solidFill` and no `a:blipFill` anywhere, those three being mutually
+  exclusive arms of ECMA-376's `EG_FillProperties` choice group.
+  `crate::diagram::read_dsp_sp` read only `spPr`'s direct `a:solidFill`
+  and `a:blipFill` children, so `fill_scheme`/`fill_image_bytes` were
+  both `None` and every gradient-filled node resolved **no fill entry at
+  all**, painting bare white. `drawing3.xml`/`drawing4.xml` are the same
+  shape (3 and 3 `a:gradFill` respectively).
+
+  **Pixel evidence, measured not assumed**: against PowerPoint's own
+  export of this slide (960x720), the first chevron's own center --
+  frame `p:xfrm` off `(368758, 3503821)` composed with the shape's own
+  frame-relative `a:off (-181300, 182575)` / `a:ext (1208666 x 846066)`,
+  i.e. device px `(83, 431)` -- read `(121, 165, 232)` in the real
+  export and `(255, 255, 255)` (pure background white) in Xenon. Across
+  the whole "Diagram 5" frame rect (px 39,368 -> 448,707) PowerPoint
+  inks 18.79% of pixels where Xenon inked 1.29%. Post-fix that same
+  center pixel renders `(127, 167, 232)` -- a max channel delta of 6
+  against the real export.
+
+  **Fix**: `crates/xenon-core/src/theme.rs` gained two small factorings
+  of code that already existed rather than any new gradient math --
+  `grad_fill_from_span` (`shape_grad_fill`'s body minus the
+  `UnknownBag` lookup, so a caller holding the element itself reuses the
+  identical `a:gsLst`/`a:lin` grammar) and `resolve_gradient_fill`
+  (`resolve_shape_gradient_fill`'s resolve half over an already-parsed
+  `GradientFill`; `resolve_shape_gradient_fill` is now a one-line caller
+  of it, so the `phClr`/transform-chain arithmetic exists once).
+  `crates/xenon-core/src/diagram.rs` reads `dsp:spPr`'s own **direct**
+  `a:gradFill` child, handing that element's raw byte span
+  (`RawTree::bytes(node.span)`) to `grad_fill_from_span`, and resolves it
+  in `resolve_slide_diagrams` where `clr_map`/`scheme` are already in
+  scope -- the same "raw here, resolved once the color context exists"
+  split `fill`/`line`/`text_color` already follow.
+  `crates/xenon-core/src/render.rs`'s `diagram_paint_additions` returns
+  the new `(ObjectId, ResolvedGradient)` list, which the caller densifies
+  through the **same** `densify_resolved_gradients` an ordinary shape's
+  own direct `a:gradFill` already goes through.
+
+  **Deliberately NOT fixed this round** (verified present, left for the
+  next iteration so its own effect is measurable separately): all six of
+  `drawing2.xml`'s chevrons author `<a:xfrm rot="5400000">` (90 degrees),
+  and `read_dsp_sp` still ignores `a:xfrm@rot`/`@flipH`/`@flipV`
+  entirely -- `render.rs` hardcodes `rot_60kdeg: 0, flip_h: false,
+  flip_v: false` for every synthetic dsp shape. That is why this fixture's
+  "Diagram 5" region now inks 21.79% against PowerPoint's 18.79%: the
+  chevrons paint the right gradient in the wrong orientation.
+
+  **Two briefed claims checked and found stale//wrong, not implemented**:
+  `a:custGeom` appears **zero** times in all four of this fixture's
+  drawing parts (every shape is `a:prstGeom`), and diagram text glyph
+  runs are already built (`render.rs` `diagram_paint_additions`, the
+  `dsp.paragraphs` loop) -- only `drawing1.xml` authors any `a:t` at all
+  (14 runs; drawings 2-4 have `a:endParaRPr`-only empty paragraphs).
+
+  **Measured** (`fleet/fidelity.py`, vs real PowerPoint exports, 960x720,
+  93 of this group's 96 fixtures having ground truth):
+  `lo_sd_tdf125551` score 51.80 -> **30.42**, SSIM 0.7648 -> 0.7960,
+  coverage 1.84% -> **46.55%**, spurious 37.90% -> 10.11%, mean abs
+  25.060 -> 13.236, diff% 37.24 -> 20.69. The same fix independently
+  moved `lo_sd_bnc862510_5` (the only *other* fixture in this group whose
+  `ppt/diagrams/drawing*.xml` contains an `a:gradFill`, found by scanning
+  all 96): score 50.68 -> **28.95**, coverage 4.19% -> **47.58%**, mean
+  abs 11.349 -> 9.205. Group after: mean SSIM 0.9385, mean coverage
+  71.51%, mean abs 8.999.
+
+  **Regression check**: exactly **2 of 44** comparable fixtures changed
+  at all -- the two named above -- and **zero** got worse; the other 42
+  are unchanged to 4 decimal places on SSIM, confirming the `theme.rs`
+  extraction is behavior-preserving for ordinary shapes' gradients. That
+  the blast radius is exactly 2 was predicted *before* measuring, by
+  scanning every fixture in the group for a `ppt/diagrams/drawing*.xml`
+  containing `<a:gradFill` (7 fixtures have dsp drawing parts; only these
+  2 author a gradient in one). Disclosed limitation of this check: the
+  baseline `fidelity.py rank` output was truncated by the harness at 44
+  rows with its summary line lost, so the 49 fixtures that scored below
+  10.93 pre-fix have no captured baseline row -- the XML scan above is
+  what rules out any change to them.
+
+  **Tests**: `diagram.rs` gained
+  `dsp_shapes_in_drawing_reads_a_direct_grad_fills_stops_and_axis` (the
+  fixture's own first `dsp:sp` byte-for-byte, asserting two stops at
+  pos 0/100000 and `a:lin@ang` 16200000, and that `fill_scheme` stays
+  `None`) and `dsp_shapes_grad_fill_absent_stays_none_never_fabricated`
+  (a plain `a:solidFill` shape and a below-minimum one-stop `a:gradFill`
+  both resolve no gradient -- absent, never fabricated).
+  `crates/xenon-core/tests/render_e2e.rs` gained
+  `smartart_dsp_grad_fill_paints_the_chevrons_real_theme_blue_not_bare_white`,
+  a real-fixture pixel test that renders the actual .pptx and asserts the
+  chevron center is genuine ink and blue-dominant (this file's theme
+  `accent1` is `4F81BD`), not the bare white background.
+
+  `cargo test -p xenon-core --lib`: **783 passed, 0 failed** (including
+  both new unit tests, confirmed by name in the output).
+  `cargo test -p xenon-core --test render_e2e`: 86 passed, 4 failed --
+  the new pixel test among the passes, and all 4 failures are the exact
+  same quartet (`real_world_lo_sd_tdf114848_slide1_bold_wordart_...`,
+  `real_world_clr_map_ovr_present_but_inert_...`,
+  `real_world_poi_alterman_security_slide1_subtitle_italic_...`,
+  `real_world_poi_pptx2svg_slide1_underline_and_strike_...`) the
+  Hundred-thirty-fifth/-sixth runs already documented as pre-existing and
+  reproduced on a clean base with their patches reverted. `cargo build
+  --release -p xenon-cli` green (10m16s, no new warnings).
 - **Hundred-thirty-sixth run** (branch `fidelity10/empty-gradfill`,
   isolated worktree off `b7a5b93`): a shape's own direct `a:gradFill`
   whose `a:gsLst` is absent or has fewer than two stops is a **partial**

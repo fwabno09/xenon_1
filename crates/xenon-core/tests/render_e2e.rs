@@ -10299,3 +10299,328 @@ fn geomlec1_title_a_br_paints_two_distinct_lines_not_one_merged_run() {
          wrong split point would not reproduce this ratio"
     );
 }
+
+/// `Test_Examples/pptx/lo_sd_tdf125551.pptx` slide 1 carries four
+/// SmartArt `p:graphicFrame`s, each with a real
+/// `ppt/diagrams/drawingN.xml` `dsp:drawing` fallback. The second one
+/// ("Diagram 5", `drawing2.xml`) builds every one of its six chevrons
+/// with a direct `a:gradFill` under `dsp:spPr` -- no `a:solidFill` and no
+/// `a:blipFill` anywhere, those three being mutually exclusive arms of
+/// ECMA-376's `EG_FillProperties` choice group. Before `dsp:sp` gradient
+/// support those shapes resolved **no fill at all** and the frame painted
+/// bare white: sampling PowerPoint's own export of this slide at the
+/// first chevron's center gives `(121, 165, 232)`, where Xenon gave
+/// `(255, 255, 255)`.
+///
+/// This asserts the actual painted color, not merely that rendering does
+/// not panic: the pixel must be genuine ink (not the white background)
+/// and must be blue-dominant, matching this file's own theme `accent1`
+/// (`4F81BD`) that both gradient stops reference through their
+/// `a:tint`/`a:shade`/`a:satMod` transform chains.
+#[test]
+fn smartart_dsp_grad_fill_paints_the_chevrons_real_theme_blue_not_bare_white() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_tdf125551.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let png_bytes = render_slide_png_with_theme(&bytes, &names[0], SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+
+    // "Diagram 5"'s own p:xfrm off (368758, 3503821) plus its first
+    // dsp:sp's own frame-relative a:xfrm off (-181300, 182575) and ext
+    // (1208666 x 846066) -- the center of that shape's box, converted
+    // from EMU to device pixels against this slide's own 9144000x6858000
+    // sldSz. Computed from the returned canvas size rather than hardcoded
+    // so a scale change cannot silently move the sample off the shape.
+    const SLD_CX_EMU: i64 = 9_144_000;
+    const SLD_CY_EMU: i64 = 6_858_000;
+    let center_x_emu = 368_758 - 181_300 + 1_208_666 / 2;
+    let center_y_emu = 3_503_821 + 182_575 + 846_066 / 2;
+    let x = (center_x_emu * i64::from(w) / SLD_CX_EMU) as u32;
+    let y = (center_y_emu * i64::from(h) / SLD_CY_EMU) as u32;
+    assert!(x < w && y < h, "sample point {x},{y} inside {w}x{h}");
+    let i = ((y * w + x) * 4) as usize;
+    let p = &pixels[i..i + 4];
+
+    assert_ne!(
+        [p[0], p[1], p[2]],
+        [255u8, 255, 255],
+        "the first chevron's center must be painted, not the bare white \
+         slide background (the pre-fix behavior: a:gradFill was the only \
+         fill authored and no gradient was resolved for a dsp:sp)"
+    );
+    assert!(
+        p[2] > p[0] && p[2] > 128,
+        "the gradient's stops both reference theme accent1 (4F81BD), so \
+         the painted pixel must be blue-dominant -- got \
+         ({}, {}, {})",
+        p[0],
+        p[1],
+        p[2]
+    );
+}
+
+/// The same fixture's "Diagram 5" (`ppt/diagrams/drawing2.xml`) authors
+/// all six of its nodes as `<a:xfrm rot="5400000">` -- 90 degrees, about
+/// the box center, exactly as an ordinary `p:sp`'s identical `a:xfrm`
+/// would mean it. A `dsp:sp`'s rotation used to be dropped on the floor
+/// (`rot_60kdeg: 0, flip_h: false, flip_v: false`, hardcoded), so its six
+/// chevrons painted in the wrong orientation: the first one's own
+/// unrotated `off`/`ext` box even starts at device x=19px, *outside* its
+/// own frame, which begins at x=38px.
+///
+/// Both sample points below were checked against PowerPoint's own export
+/// before being written down, and each is reachable under exactly one of
+/// the two placements:
+///
+/// * the **rotated-only** point sits in the bottom strip the rotated
+///   (tall) box covers but the unrotated (wide) box never reaches;
+///   PowerPoint paints it solid blue there, `(69, 131, 207)`.
+/// * the **unrotated-only** point sits to the *left* of the frame's own
+///   left edge -- somewhere only the unrotated box's overhang could ever
+///   have reached. PowerPoint leaves it white.
+#[test]
+fn smartart_dsp_xfrm_rot_places_the_chevron_rotated_not_axis_aligned() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_tdf125551.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let png_bytes = render_slide_png_with_theme(&bytes, &names[0], SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+
+    const SLD_CX_EMU: i64 = 9_144_000;
+    const SLD_CY_EMU: i64 = 6_858_000;
+    let at = |x_emu: i64, y_emu: i64| -> [u8; 3] {
+        let x = (x_emu * i64::from(w) / SLD_CX_EMU) as u32;
+        let y = (y_emu * i64::from(h) / SLD_CY_EMU) as u32;
+        assert!(x < w && y < h, "sample {x},{y} inside {w}x{h}");
+        let i = ((y * w + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2]]
+    };
+
+    // Frame off (368758, 3503821) + shape off (-181300, 182575), ext
+    // (1208666 x 846066) -> center (791791, 4109429). Rotated 90 the box
+    // spans y [3505096, 4713762]; unrotated it spans y [3686396,
+    // 4532462] and x [187458, 1396124].
+    let rotated_only = at(791_791, 4_600_000);
+    assert_ne!(
+        rotated_only,
+        [255u8, 255, 255],
+        "the rotated box's own bottom strip must be painted -- an \
+         unrotated placement never reaches y=4600000 (its box ends at \
+         4532462). PowerPoint paints (69, 131, 207) here"
+    );
+    assert!(
+        rotated_only[2] > rotated_only[0],
+        "and it must be the chevron's blue gradient, got {rotated_only:?}"
+    );
+
+    let unrotated_only = at(250_000, 4_109_429);
+    assert_eq!(
+        unrotated_only,
+        [255u8, 255, 255],
+        "x=250000 is left of the frame's own left edge (368758) -- only \
+         the dropped-rotation placement, whose box overhung to x=187458, \
+         ever painted here. PowerPoint leaves it white"
+    );
+}
+
+/// The same fixture's "Diagram 5" builds its six nodes as
+/// `<a:prstGeom prst="chevron"><a:avLst/></a:prstGeom>`. `chevron` was
+/// absent from `xenon_core::shape_kind::preset_name_kind`'s table, so it
+/// fell through to the `PathKind::Rect` bounding-box fallback and each
+/// node painted as a solid blue *square* where PowerPoint draws an arrow
+/// band with a notch cut into its back edge.
+///
+/// The discriminator is the notch: a point inside it is *interior to the
+/// shape's bounding box* but *outside the shape itself*, so the old
+/// rectangle fallback painted it and the real geometry must not. Both
+/// points below were read off PowerPoint's own export first — it leaves
+/// the notch point white (254,254,254, i.e. white plus faint edge AA)
+/// and paints the body point (124,167,234).
+///
+/// These nodes are rotated 90 degrees, so the notch opens toward the top
+/// of the screen; the sample points are given in slide EMU and converted
+/// against the returned canvas so the test states device-independent
+/// geometry.
+#[test]
+fn smartart_chevron_preset_cuts_its_notch_instead_of_painting_a_bounding_box() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_tdf125551.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let png_bytes = render_slide_png_with_theme(&bytes, &names[0], SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+
+    const SLD_CX_EMU: i64 = 9_144_000;
+    const SLD_CY_EMU: i64 = 6_858_000;
+    let at = |x_emu: i64, y_emu: i64| -> [u8; 3] {
+        let x = (x_emu * i64::from(w) / SLD_CX_EMU) as u32;
+        let y = (y_emu * i64::from(h) / SLD_CY_EMU) as u32;
+        assert!(x < w && y < h, "sample {x},{y} inside {w}x{h}");
+        let i = ((y * w + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2]]
+    };
+
+    // Horizontally centered on the first chevron, ~2/3 of the way up its
+    // rotated box: inside the notch PowerPoint cuts, and inside the
+    // bounding box the old fallback filled.
+    let notch = at(781_050, 3_886_200);
+    assert!(
+        notch.iter().all(|&c| c >= 250),
+        "the chevron's notch must be left unpainted -- the pre-fix \
+         PathKind::Rect fallback filled this point solid blue. \
+         PowerPoint leaves it white; got {notch:?}"
+    );
+
+    // Straight below it, past the notch apex: solidly inside the band, so
+    // this must still be painted (a notch cut too deep, or a shape that
+    // vanished entirely, would fail here rather than pass quietly).
+    let body = at(781_050, 4_076_700);
+    assert!(
+        body[2] > body[0] && body[2] > 128,
+        "below the notch apex the chevron's own blue gradient body must \
+         still paint; PowerPoint gives (124,167,234), got {body:?}"
+    );
+}
+
+/// `Test_Examples/pptx/lo_sd_tdf149588_transparentSolidFill.pptx` slide 1
+/// draws seven freeforms inside a group, every one of them outlined with
+/// a 12pt (`w="152400"`) line whose color is fully transparent
+/// (`<a:alpha val="0"/>`). PowerPoint paints none of those outlines.
+///
+/// Six spell it as `a:solidFill` and already resolved correctly — the
+/// alpha survives into `ResolvedColor::a` and the backend honors it. The
+/// seventh ("Freeform 17") spells it as `a:gradFill`, which
+/// `resolve_shape_line_color_full` deliberately resolves no color from;
+/// its caller then substituted the implicit *opaque black*, so that one
+/// shape painted a 16px pure-black rectangle (its custGeom falls back to
+/// a bounding box) right across the middle of the slide — about 31,000
+/// stray pixels, on a near-black background where it read as a subtle
+/// but plainly wrong frame.
+///
+/// The sample points are on that former outline's top, left and bottom
+/// edges. PowerPoint gives the slide background (13,13,13) at all three.
+#[test]
+fn fully_transparent_grad_fill_line_paints_nothing_not_implicit_black() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_tdf149588_transparentSolidFill.pptx")
+    else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let png_bytes = render_slide_png_with_theme(&bytes, &names[0], SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+
+    const SLD_CX_EMU: i64 = 12_192_000;
+    const SLD_CY_EMU: i64 = 6_858_000;
+    let at = |x_emu: i64, y_emu: i64| -> [u8; 3] {
+        let x = (x_emu * i64::from(w) / SLD_CX_EMU) as u32;
+        let y = (y_emu * i64::from(h) / SLD_CY_EMU) as u32;
+        assert!(x < w && y < h, "sample {x},{y} inside {w}x{h}");
+        let i = ((y * w + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2]]
+    };
+
+    // "Freeform 17" resolves to device box (278,267)..(991,546); a 12pt
+    // stroke centered on that outline covers these three points.
+    for (label, x_emu, y_emu) in [
+        ("top edge", 5_715_000_i64, 2_571_750_i64),
+        ("left edge", 2_590_800, 3_810_000),
+        ("bottom edge", 5_715_000, 5_219_700),
+    ] {
+        let px = at(x_emu, y_emu);
+        assert!(
+            px.iter().all(|&c| c < 40),
+            "{label}: a fully transparent a:gradFill line must paint \
+             nothing, leaving the slide's own near-black background \
+             (PowerPoint gives (13,13,13)); got {px:?}"
+        );
+        assert!(
+            px.iter().any(|&c| c > 5),
+            "{label}: and it must be the real background, not the \
+             opaque black (0,0,0) the implicit-line fallback used to \
+             paint here; got {px:?}"
+        );
+    }
+}
+
+/// `Test_Examples/pptx/lo_sd_control_background_color.pptx` slide 1's
+/// entire visible content is 26 ActiveX checkbox controls. Its
+/// `p:spTree` is 214 bytes and holds **no shapes at all** -- every
+/// control lives in `p:cSld/p:controls`, a *sibling* of `p:spTree`, each
+/// wrapped in `mc:AlternateContent` whose `mc:Fallback` carries the
+/// paintable `p:pic` preview. Nothing on that path reaches the lift's
+/// `ShapeTree`, so none of it was reachable by any resolver in this
+/// crate.
+///
+/// This asserts the previews are now **found and placed** from the real
+/// file: 26 of them, each with the geometry its own `a:xfrm` authors.
+///
+/// Deliberately asserted at the resolver, not in pixels: these previews
+/// are WMFs using records `xenon_raster::wmf` does not implement yet
+/// (`META_EXTTEXTOUT`, `META_CREATEFONTINDIRECT`, `META_PATBLT`, ...), and
+/// `resolve_slide_control_fallback_pictures` deliberately drops a preview
+/// it cannot decode rather than substituting MEDIA-REQ-3's hatch (that
+/// function's own doc comment has the measured reason). So today these
+/// controls are located correctly and paint nothing; a pixel assertion
+/// would be asserting the WMF decoder's current limits, not this lift.
+#[test]
+fn activex_control_fallback_previews_are_found_and_placed_from_p_controls() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_control_background_color.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let part_name = &names[0];
+    let xml_limits = XmlLimits::default();
+
+    // The slide's own `p:spTree` really is shape-free -- the premise of
+    // the whole ticket, asserted rather than assumed.
+    let tree = lift_part_tree(&bytes, part_name);
+    assert!(
+        tree.shapes.is_empty(),
+        "this slide's p:spTree authors no shapes at all; every control          lives in p:cSld/p:controls"
+    );
+
+    let part = package.part(part_name).expect("part exists");
+    let xml = part.xml(&xml_limits).expect("valid xml");
+    let mut diags = Vec::new();
+    let lifted = lift_part(xml, part_name, &mut diags)
+        .expect("lifts without an internal-invariant error")
+        .expect("shape-bearing part");
+
+    let controls = xenon_core::image::resolve_slide_control_fallback_pictures(
+        &lifted.csld_unknown,
+        &package,
+        part_name,
+        &xml_limits,
+    );
+    assert_eq!(
+        controls.len(),
+        26,
+        "all 26 mc:Fallback p:pic previews must resolve"
+    );
+
+    // The first control's own authored geometry, verbatim from the file.
+    assert_eq!(controls[0].off_emu, (1_033_464, 1_192_213));
+    assert_eq!(controls[0].ext_emu, (1_935_024, 517_317));
+    // Every one must carry real bytes and a real, non-degenerate box.
+    for (i, c) in controls.iter().enumerate() {
+        assert!(!c.bytes.is_empty(), "control {i} resolved empty bytes");
+        assert!(
+            c.ext_emu.0 > 0 && c.ext_emu.1 > 0,
+            "control {i} has a degenerate box {:?}",
+            c.ext_emu
+        );
+    }
+    // Distinct controls must get distinct ids (each fallback p:pic
+    // carries its own p:cNvPr id, so these are real B.4 keys).
+    let mut ids: Vec<_> = controls.iter().map(|c| c.id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), 26, "each control must key to its own ObjectId");
+}

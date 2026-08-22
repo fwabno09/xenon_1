@@ -6,7 +6,7 @@
 //! ticket; this module exists so `examples/render_slide.rs` and this
 //! iteration's corpus tests have one real, tested call site to share.
 
-use xenon_layout::affine::Affine2Fx;
+use xenon_layout::affine::{shape_local_transform, Affine2Fx};
 use xenon_layout::fill::{
     greedy_fill_lines, justify_deltas, measure_segmentation, visual_line_token_runs,
 };
@@ -40,7 +40,8 @@ use crate::fonts::{
     FontFamily, CARLITO_REGULAR,
 };
 use crate::image::{
-    resolve_slide_background_image, resolve_slide_images, resolve_slide_ole_preview_images,
+    resolve_slide_background_image, resolve_slide_control_fallback_pictures,
+    resolve_slide_images, resolve_slide_ole_preview_images,
 };
 use crate::presentation::{
     presentation_raw_tree, slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU,
@@ -1175,6 +1176,70 @@ pub fn resolve_slide_scene_with_theme(
         &xml_limits,
     ));
 
+    // ActiveX control previews. Unlike every other source of `images`
+    // above, these have no `ShapeTree` node to attach to at all:
+    // `p:controls` is a SIBLING of `p:spTree` under `p:cSld`, so its
+    // content never reaches the lift's shape tree and lands in
+    // `csld_unknown` instead (`resolve_slide_control_fallback_pictures`'s
+    // own doc comment has the full account). Both halves are therefore
+    // synthesized here -- the geometry as a `ResolvedShape` appended to
+    // the scene, the bytes as an ordinary `images` entry -- the same
+    // "brand-new synthetic shapes, appended, never replacing anything
+    // already resolved" pattern `diagram_paint_additions`/
+    // `table_cell_paint_additions` already use.
+    //
+    // The ids are real B.4 shape keys off each fallback `p:pic`'s own
+    // `p:cNvPr@id`, not synthesized suffixes, so they cannot collide with
+    // a `p:spTree` shape's id (that tree contributes no `cNvPr` id these
+    // could clash with -- a slide authoring both would still key each
+    // from its own distinct `cNvPr` id).
+    for control in
+        resolve_slide_control_fallback_pictures(&lifted.csld_unknown, &package, part_name, &xml_limits)
+    {
+        // **A control preview this engine cannot actually decode is
+        // skipped entirely** -- deliberately NOT given MEDIA-REQ-3's
+        // metafile hatch placeholder, which is the standing behavior for
+        // every other undecodable metafile. The gate lives here, at the
+        // paint decision, not inside the resolver: finding the control is
+        // always correct, and `resolve_slide_control_fallback_pictures`
+        // stays a faithful reader of what the file authors.
+        //
+        // Measured reason, not a preference: these previews are WMFs
+        // whose records `xenon_raster::wmf` does not implement yet
+        // (`META_EXTTEXTOUT`, `META_CREATEFONTINDIRECT`, `META_PATBLT`,
+        // …), and an ActiveX control's real on-screen appearance is a
+        // *mostly white* widget -- a thin checkbox glyph and a short
+        // label on a light background. Painting a solid amber hatch over
+        // that whole box is further from PowerPoint's own render than
+        // painting nothing: on `Test_Examples/pptx/
+        // lo_sd_activex_fontproperties.pptx` the hatch moved mean
+        // absolute channel error from 1.263 to 8.788 and SSIM from
+        // 0.9787 to 0.9006 -- both measures worse, and visibly so. The
+        // hatch's purpose ("something is here we cannot draw") is sound
+        // for a user-placed picture that really does fill its box with
+        // ink; it misrepresents a control.
+        //
+        // Consequence, stated plainly: until the decoder learns those
+        // records these controls are found and placed but paint nothing,
+        // so the visible result is unchanged. The lift lands here; the
+        // pixels wait on WMF.
+        if xenon_raster::placeholder::sniff_metafile(&control.bytes).is_some()
+            && xenon_raster::wmf::decode_wmf(&control.bytes).is_none()
+        {
+            continue;
+        }
+        scene.shapes.push(ResolvedShape {
+            id: control.id,
+            transform: Affine2Fx::IDENTITY,
+            local_off: control.off_emu,
+            local_ext: control.ext_emu,
+            rot_60kdeg: 0,
+            flip_h: false,
+            flip_v: false,
+        });
+        images.push((control.id, control.bytes, ImageCrop::NONE));
+    }
+
     // `a:fillOverlay` gradients over blip-filled shapes (the v1
     // image-slot substitution `apply_fill_overlay_gradients`'s own doc
     // comment discloses) -- after `images`/`gradients` both exist, before
@@ -2128,13 +2193,25 @@ fn resolve_slide_render_inputs(
     // kind/glyph-run entries) -- see `diagram_paint_additions`'s own doc
     // comment for the exact v1 scope.
     let mut kinds = kinds;
-    let (dsp_shapes, dsp_fills, dsp_strokes, dsp_kinds, dsp_glyph_runs, dsp_images) =
-        diagram_paint_additions(&diagrams, &scene);
+    let (
+        dsp_shapes,
+        dsp_fills,
+        dsp_strokes,
+        dsp_kinds,
+        dsp_glyph_runs,
+        dsp_images,
+        dsp_gradients,
+    ) = diagram_paint_additions(&diagrams, &scene);
     scene.shapes.extend(dsp_shapes);
     fills.extend(dsp_fills);
     strokes.extend(dsp_strokes);
     kinds.extend(dsp_kinds);
     glyph_runs.extend(dsp_glyph_runs);
+    // A `dsp:sp`'s own `a:gradFill`, densified through the **same**
+    // `densify_resolved_gradients` an ordinary shape's own direct
+    // `a:gradFill` already goes through -- see `diagram_paint_additions`.
+    let mut gradients = gradients;
+    gradients.extend(densify_resolved_gradients(dsp_gradients));
     // A `dsp:sp`'s own `a:blipFill` (`diagram_paint_additions`'s own doc
     // comment) -- extended into the same `images` vector every other
     // picture source (`p:pic`, an ordinary shape's own direct
@@ -2573,6 +2650,7 @@ fn diagram_paint_additions(
     Vec<(ObjectId, PathKind)>,
     Vec<(ObjectId, GlyphRunPaint)>,
     Vec<(ObjectId, Vec<u8>, ImageCrop)>,
+    Vec<(ObjectId, ResolvedGradient)>,
 ) {
     let mut shapes = Vec::new();
     let mut fills = Vec::new();
@@ -2580,6 +2658,7 @@ fn diagram_paint_additions(
     let mut kinds = Vec::new();
     let mut glyph_runs = Vec::new();
     let mut images = Vec::new();
+    let mut gradients = Vec::new();
 
     for (frame_id, dsp_shapes) in diagrams {
         let Some(frame_shape) = scene.shapes.iter().find(|s| s.id == *frame_id) else {
@@ -2589,17 +2668,36 @@ fn diagram_paint_additions(
 
         for (i, dsp) in dsp_shapes.iter().enumerate() {
             let id = frame_id.child_key(&format!(":dsp{i}"));
+            let local_off = (
+                origin_x.saturating_add(dsp.off_emu.0),
+                origin_y.saturating_add(dsp.off_emu.1),
+            );
+            // `a:xfrm@rot`/`@flipH`/`@flipV`. A `dsp:sp` carries the very
+            // same `a:xfrm` element an ordinary `p:sp` does, so its
+            // rotation is built by the **same**
+            // `xenon_layout::affine::shape_local_transform` -- rotation
+            // about the box center, flips as exact sign negations -- and
+            // not by a matrix composed here. An unrotated, unflipped
+            // shape still yields exactly the identity-equivalent
+            // placement this function produced before, so nothing that
+            // authors no `rot` moves by even one EMU.
+            let transform = shape_local_transform(
+                local_off.0,
+                local_off.1,
+                dsp.ext_emu.0,
+                dsp.ext_emu.1,
+                i32::try_from(dsp.rot_60kdeg).unwrap_or(0),
+                dsp.flip_h,
+                dsp.flip_v,
+            );
             shapes.push(ResolvedShape {
                 id,
-                transform: Affine2Fx::IDENTITY,
-                local_off: (
-                    origin_x.saturating_add(dsp.off_emu.0),
-                    origin_y.saturating_add(dsp.off_emu.1),
-                ),
+                transform,
+                local_off,
                 local_ext: dsp.ext_emu,
-                rot_60kdeg: 0,
-                flip_h: false,
-                flip_v: false,
+                rot_60kdeg: dsp.rot_60kdeg,
+                flip_h: dsp.flip_h,
+                flip_v: dsp.flip_v,
             });
             if let Some(fill) = dsp.fill {
                 fills.push((id, resolved_color_to_rgba8(fill)));
@@ -2620,6 +2718,18 @@ fn diagram_paint_additions(
                         ..ImageCrop::NONE
                     },
                 ));
+            }
+            // `a:gradFill` -- the third arm of the same
+            // `EG_FillProperties` choice group as `dsp.fill`/
+            // `dsp.fill_image_bytes` above, so at most one of the three
+            // ever fires for a given `dsp:sp`
+            // ([`ResolvedDiagramShape::gradient`]'s own doc comment).
+            // Pushed into the same `(ObjectId, ResolvedGradient)` shape
+            // `resolve_gradients_for` already produces for an ordinary
+            // shape's own direct `a:gradFill`, so the caller densifies it
+            // through the identical `densify_resolved_gradients` path.
+            if let Some(gradient) = &dsp.gradient {
+                gradients.push((id, gradient.clone()));
             }
             if let Some(line) = dsp.line {
                 strokes.push((id, resolved_color_to_rgba8(line)));
@@ -2669,7 +2779,7 @@ fn diagram_paint_additions(
         }
     }
 
-    (shapes, fills, strokes, kinds, glyph_runs, images)
+    (shapes, fills, strokes, kinds, glyph_runs, images, gradients)
 }
 
 /// [`ResolvedColor`] (this crate's own, alpha-bearing resolved-color
