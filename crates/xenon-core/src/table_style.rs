@@ -116,6 +116,76 @@ pub enum CellFillChoice {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct TableStylePart {
     fill: Option<CellFillChoice>,
+    /// `a:tcStyle/a:tcBdr`'s own six edges, indexed by
+    /// [`BorderEdge`]. `None` = this part expresses no opinion about that
+    /// edge and leaves whatever a lower layer resolved alone (the same
+    /// "no opinion" vs "explicit clear" distinction [`CellFillChoice`]
+    /// already draws for fills).
+    bdr: [Option<BorderChoice>; BORDER_EDGES],
+}
+
+/// The six `a:tcBdr` edges, in the order this module indexes them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BorderEdge {
+    /// `a:tcBdr/a:left`.
+    Left,
+    /// `a:tcBdr/a:right`.
+    Right,
+    /// `a:tcBdr/a:top`.
+    Top,
+    /// `a:tcBdr/a:bottom`.
+    Bottom,
+    /// `a:tcBdr/a:insideH` — the horizontal rule *between* rows.
+    InsideH,
+    /// `a:tcBdr/a:insideV` — the vertical rule *between* columns.
+    InsideV,
+}
+
+/// How many variants [`BorderEdge`] has — ECMA fixes this set.
+const BORDER_EDGES: usize = 6;
+
+impl BorderEdge {
+    fn index(self) -> usize {
+        match self {
+            BorderEdge::Left => 0,
+            BorderEdge::Right => 1,
+            BorderEdge::Top => 2,
+            BorderEdge::Bottom => 3,
+            BorderEdge::InsideH => 4,
+            BorderEdge::InsideV => 5,
+        }
+    }
+
+    fn from_local(name: &[u8]) -> Option<Self> {
+        match name {
+            b"left" => Some(BorderEdge::Left),
+            b"right" => Some(BorderEdge::Right),
+            b"top" => Some(BorderEdge::Top),
+            b"bottom" => Some(BorderEdge::Bottom),
+            b"insideH" => Some(BorderEdge::InsideH),
+            b"insideV" => Some(BorderEdge::InsideV),
+            // a:tl2br / a:tr2bl -- the diagonals. Recognized as real
+            // `a:tcBdr` children, deliberately not modeled: this engine
+            // draws no cell diagonals, and mapping one onto an edge would
+            // paint a line ECMA never asked for.
+            _ => None,
+        }
+    }
+}
+
+/// One resolved `a:tcBdr` edge: the `a:ln`'s own color choice and its
+/// `@w` in EMU.
+///
+/// `a:ln` with `a:noFill` is carried as [`CellFillChoice::NoFill`], which
+/// means "this edge is explicitly *not* drawn" — distinct from a part
+/// having no opinion at all, exactly as for fills.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BorderChoice {
+    /// The `a:ln`'s own `EG_FillProperties` choice.
+    pub fill: CellFillChoice,
+    /// `a:ln@w` in EMU; ECMA's default when the attribute is absent is a
+    /// hairline, carried here as `0` and left for the caller to floor.
+    pub width_emu: i64,
 }
 
 /// One `a:tblStyle`'s thirteen named parts (ECMA's own fixed set — a
@@ -522,6 +592,7 @@ fn read_table_style_part(tree: &RawTree, part_node: usize) -> TableStylePart {
     let Some(tc_style) = direct_child_by_local_name(tree, part_node, b"tcStyle") else {
         return result;
     };
+    result.bdr = read_tc_bdr(tree, tc_style);
     let Some(fill_node) = direct_child_by_local_name(tree, tc_style, b"fill") else {
         return result;
     };
@@ -544,6 +615,141 @@ fn read_table_style_part(tree: &RawTree, part_node: usize) -> TableStylePart {
         break; // EG_FillProperties is a choice group -- exactly one child
     }
     result
+}
+
+/// Read one part's `a:tcStyle/a:tcBdr` into the six-edge table.
+///
+/// An `a:tcBdr` that is absent, self-closing, or empty yields all-`None`
+/// — "no opinion", not "no border" — which is what lets a band part
+/// carrying `<a:tcBdr/>` leave `a:wholeTbl`'s edges standing.
+fn read_tc_bdr(tree: &RawTree, tc_style: usize) -> [Option<BorderChoice>; BORDER_EDGES] {
+    let mut out: [Option<BorderChoice>; BORDER_EDGES] = Default::default();
+    let Some(bdr) = direct_child_by_local_name(tree, tc_style, b"tcBdr") else {
+        return out;
+    };
+    let RawKind::Element { children, .. } = &tree.node(bdr).kind else {
+        return out;
+    };
+    for &edge_node in children {
+        let RawKind::Element { name, .. } = &tree.node(edge_node).kind else {
+            continue;
+        };
+        let Some(edge) = BorderEdge::from_local(local_tag(name)) else {
+            continue;
+        };
+        // Each edge wraps exactly one `a:ln` (CT_ThemeableLineStyle's
+        // `a:ln` choice; the `a:lnRef` choice is a style-matrix reference
+        // this module does not resolve and skips rather than guesses).
+        let Some(ln) = direct_child_by_local_name(tree, edge_node, b"ln") else {
+            continue;
+        };
+        let width_emu = match &tree.node(ln).kind {
+            RawKind::Element { attrs, .. } => attr_str(attrs, b"w")
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(0),
+            _ => 0,
+        };
+        let RawKind::Element { children, .. } = &tree.node(ln).kind else {
+            continue;
+        };
+        for &child in children {
+            let RawKind::Element { name, .. } = &tree.node(child).kind else {
+                continue;
+            };
+            let fill = match local_tag(name) {
+                b"solidFill" => {
+                    fill_ref_from_solid_fill_node(tree, child).map(CellFillChoice::Solid)
+                }
+                b"noFill" => Some(CellFillChoice::NoFill),
+                // gradFill/pattFill on a line: recognized, not resolved --
+                // same disclosed posture as this module's fill scope.
+                _ => None,
+            };
+            if let Some(fill) = fill {
+                out[edge.index()] = Some(BorderChoice { fill, width_emu });
+            }
+            break;
+        }
+    }
+    out
+}
+
+/// [`resolve_cell_fill`]'s border sibling: the effective `a:tcBdr` edge
+/// for the cell at `pos`, layered through the same thirteen parts in the
+/// same documented order (`wholeTbl` base, then column banding, row
+/// banding, `firstCol`/`lastCol`, `firstRow`/`lastRow`, then the four
+/// corners), each layer only when its own `a:tblPr` flag is set and the
+/// cell really is in that position.
+///
+/// Returns the resolved color and the line width in EMU, or `None` when
+/// no layer expresses an opinion **or** the winning layer says
+/// [`CellFillChoice::NoFill`] (an edge explicitly not drawn).
+///
+/// A `direct` argument is deliberately absent: a cell's own
+/// `a:tcPr/a:lnL`…`a:lnB` outranks every one of these layers and is not
+/// modeled yet, so the caller must establish that no cell authors one
+/// before trusting this — see `crate::render`'s own guard.
+#[must_use]
+pub fn resolve_cell_border(
+    style: Option<&TableStyleEntry>,
+    pos: CellPosition,
+    edge: BorderEdge,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<(ResolvedColor, i64)> {
+    let style = style?;
+    let i = edge.index();
+
+    let is_first_row = pos.first_row_flag && pos.row_idx == 0;
+    let is_last_row = pos.last_row_flag && pos.row_idx + 1 == pos.row_count;
+    let is_first_col = pos.first_col_flag && pos.col_idx == 0;
+    let is_last_col = pos.last_col_flag && pos.col_idx + 1 == pos.col_count;
+
+    let mut current: Option<&BorderChoice> = style.whole_tbl.bdr[i].as_ref();
+
+    // The banding layers, then first/last col, then first/last row --
+    // identical order to `resolve_cell_fill`, so a style's borders and
+    // fills can never disagree about which part won.
+    if pos.band_col_flag && !is_first_col && !is_last_col {
+        let band = if pos.col_idx % 2 == 0 {
+            &style.band1_v
+        } else {
+            &style.band2_v
+        };
+        if let Some(b) = band.bdr[i].as_ref() {
+            current = Some(b);
+        }
+    }
+    if pos.band_row_flag && !is_first_row && !is_last_row {
+        let band = if pos.row_idx % 2 == 0 {
+            &style.band1_h
+        } else {
+            &style.band2_h
+        };
+        if let Some(b) = band.bdr[i].as_ref() {
+            current = Some(b);
+        }
+    }
+    for (applies, part) in [
+        (is_first_col, &style.first_col),
+        (is_last_col, &style.last_col),
+        (is_first_row, &style.first_row),
+        (is_last_row, &style.last_row),
+        (is_first_row && is_first_col, &style.nw_cell),
+        (is_first_row && is_last_col, &style.ne_cell),
+        (is_last_row && is_first_col, &style.sw_cell),
+        (is_last_row && is_last_col, &style.se_cell),
+    ] {
+        if applies {
+            if let Some(b) = part.bdr[i].as_ref() {
+                current = Some(b);
+            }
+        }
+    }
+
+    let chosen = current?;
+    let color = resolve_cell_fill_choice(&chosen.fill, clr_map, scheme)?;
+    Some((color, chosen.width_emu))
 }
 
 /// [`crate::theme::color_ref_in`]'s structural sibling: the same

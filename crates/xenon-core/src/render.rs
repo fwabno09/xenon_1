@@ -47,10 +47,11 @@ use crate::presentation::{
     presentation_raw_tree, slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU,
 };
 use crate::shape_kind::{
-    slide_ole_object_ids, slide_path_kinds, slide_tables, slide_unpaintable_ids,
+    slide_hidden_ids, slide_ole_object_ids, slide_path_kinds, slide_tables,
+    slide_unpaintable_ids,
 };
 use crate::table::RawTable;
-use crate::table_style::{read_table_style_list_for_presentation, resolve_cell_fill, CellPosition};
+use crate::table_style::{BorderEdge, resolve_cell_border, read_table_style_list_for_presentation, resolve_cell_fill, CellPosition};
 use crate::text::{
     default_line_pitch_emu, resolve_slide_paragraph_aligns_with_chain,
     resolve_slide_paragraph_bullets_with_chain, resolve_slide_paragraph_spacing_with_chain,
@@ -799,6 +800,12 @@ pub struct SlideSceneWithFills {
     /// unresolvable `schemeClr`, …) — the same "absent = no paint"
     /// posture [`Self::fills`] already has for ordinary shapes.
     pub table_cell_fills: Vec<(ObjectId, ResolvedColor)>,
+    /// Each table's resolved grid-line colours, per `a:tcBdr` edge --
+    /// [`resolve_table_grid_borders`], the border sibling of
+    /// [`Self::table_cell_fills`]. Empty for a table whose borders this
+    /// engine cannot yet resolve, which then keeps the previous
+    /// hardcoded grid colour.
+    pub table_grid_borders: Vec<(ObjectId, TableGridBorders)>,
     /// `(connector id, resolved [`LineEndArrows`])` for every `p:cxnSp`
     /// whose own `a:ln/a:headEnd`/`a:tailEnd` authors at least one
     /// paintable arrowhead ([`crate::theme::resolve_slide_stroke_arrow_
@@ -882,6 +889,22 @@ pub fn resolve_slide_scene_with_theme(
         slide_w,
         slide_h,
     );
+
+    // `p:cNvPr@hidden` (`crate::shape_kind::slide_hidden_ids`, which also
+    // walks into hidden groups): drop the shape here, before any
+    // per-category resolver below runs. Every painted element -- fill,
+    // stroke, text run, image, shadow -- is keyed by `ObjectId` and
+    // looked up against this list, so removing the shape removes all of
+    // it, and a hidden group takes its whole subtree with it.
+    //
+    // Deliberately a *render*-path filter, not a lift- or layout-path
+    // one: `hidden` means "shall not be displayed", not "does not
+    // exist". The shape stays in the model, keeps its geometry, and
+    // still round-trips byte-for-byte through the writer.
+    let hidden = crate::shape_kind::slide_hidden_ids(&lifted.tree);
+    if !hidden.is_empty() {
+        scene.shapes.retain(|s| !hidden.contains(&s.id));
+    }
 
     let theme_name = master_name
         .as_deref()
@@ -1403,6 +1426,8 @@ pub fn resolve_slide_scene_with_theme(
     // through -- no new part lookup except `ppt/tableStyles.xml` itself
     // (one lookup, reused for every table on the slide).
     let table_cell_fills = resolve_table_cell_fills(&tables, &package, &xml_limits, &clr_map, &scheme);
+    let table_grid_borders =
+        resolve_table_grid_borders(&tables, &package, &xml_limits, &clr_map, &scheme);
 
     Ok(SlideSceneWithFills {
         scene,
@@ -1432,6 +1457,7 @@ pub fn resolve_slide_scene_with_theme(
         soft_edges,
         tables,
         table_cell_fills,
+        table_grid_borders,
         line_ends,
         diagrams,
     })
@@ -1749,7 +1775,16 @@ fn resolve_inherited_background_shapes(
     let mut bg_tree = tree.clone();
     bg_tree.shapes = bg_shapes;
 
-    let scene = resolve_scene_with_chain(&bg_tree, None, None, slide_w_emu, slide_h_emu);
+    let mut scene = resolve_scene_with_chain(&bg_tree, None, None, slide_w_emu, slide_h_emu);
+    // `p:cNvPr@hidden` applies to a master's or layout's own background
+    // shapes exactly as it does to a slide's own -- `Test_Examples/pptx/
+    // lo_sd_tablescale.pptx` hides a `p:graphicFrame` and a `p:pic` (both
+    // named "Objekt 7") on its slideMaster, and an inherited hidden shape
+    // must not composite onto every slide using that master.
+    let hidden = slide_hidden_ids(&bg_tree);
+    if !hidden.is_empty() {
+        scene.shapes.retain(|s| !hidden.contains(&s.id));
+    }
     if scene.shapes.is_empty() {
         return None;
     }
@@ -2088,6 +2123,7 @@ fn resolve_slide_render_inputs(
         soft_edges,
         tables,
         table_cell_fills,
+        table_grid_borders,
         line_ends,
         diagrams,
     } = resolve_slide_scene_with_theme(pptx_bytes, part_name)?;
@@ -2187,7 +2223,7 @@ fn resolve_slide_render_inputs(
     // scope (grid + plain hairline border + plain black top-left text,
     // no banding/merge/per-cell fill/vertical alignment).
     let (cell_shapes, cell_strokes, cell_styles, cell_glyph_runs) =
-        table_cell_paint_additions(&tables, &scene);
+        table_cell_paint_additions(&tables, &scene, &table_grid_borders);
     scene.shapes.extend(cell_shapes);
     strokes.extend(cell_strokes);
     // The table grid lines' own `StrokeStyle` (subpixel positioning --
@@ -2425,9 +2461,162 @@ fn resolve_table_cell_fills(
 /// returns), no vertical alignment (baseline is always computed from the
 /// cell's own top edge, never centered/bottom-anchored against the row
 /// height).
+/// A **sufficient condition** for "no row of `table` can be taller than
+/// its own authored `a:tr@h`" — i.e. for clause 1 of the row-height rule
+/// (`row = max(authored h, content height)`) being the identity on this
+/// table.
+///
+/// This is deliberately *not* a claim that tables without text are a
+/// category in the format; they are not. It is the weakest test this
+/// module can currently make that discharges clause 1, because clause 1
+/// needs per-cell text measurement that does not exist yet. A table
+/// holding no runs at all has no content that could push any row past its
+/// authored height, so clause 1 cannot move it — and clause 2 alone is
+/// then the exact rule rather than an approximation of it.
+///
+/// When per-cell text height becomes available this predicate is the
+/// thing that widens (to "no cell's measured content exceeds its row's
+/// authored height"), and the caller does not change.
+///
+/// Conservative in the safe direction: a table whose cells hold only
+/// empty runs returns `true`, and anything it cannot prove inert returns
+/// `false`, leaving that table on its authored heights exactly as before.
+fn table_content_never_exceeds_authored_rows(table: &RawTable) -> bool {
+    table.rows.iter().all(|row| {
+        row.cells.iter().all(|cell| {
+            cell.paragraphs
+                .iter()
+                .all(|para| para.iter().all(|run| run.text.is_empty()))
+        })
+    })
+}
+
+/// The colour this engine has always drawn table grid lines in, kept as
+/// the fallback for every table whose borders it cannot yet resolve.
+///
+/// **Known to be wrong in general** and retained deliberately: ECMA's
+/// rule is that an unspecified edge draws nothing, but switching that on
+/// for every table at once would change six fixtures in this group whose
+/// real borders come from `a:tcPr`'s own per-cell lines, which are not
+/// modeled. Narrowing this fallback is the widening step
+/// `crate::table_style::resolve_cell_border`'s own doc comment describes.
+const GRID_LINE_FALLBACK: Rgba8 = Rgba8::BLACK;
+
+/// One table's resolved grid-line paint, per `a:tcBdr` edge.
+#[derive(Debug, Clone, Default)]
+pub struct TableGridBorders {
+    /// Indexed in [`BorderEdge`] order. `Some(None)` means the style says
+    /// draw nothing here; `None` means no opinion, use the fallback.
+    edges: [Option<Option<Rgba8>>; 6],
+}
+
+impl TableGridBorders {
+    fn slot(edge: BorderEdge) -> usize {
+        match edge {
+            BorderEdge::Left => 0,
+            BorderEdge::Right => 1,
+            BorderEdge::Top => 2,
+            BorderEdge::Bottom => 3,
+            BorderEdge::InsideH => 4,
+            BorderEdge::InsideV => 5,
+        }
+    }
+
+    /// The paint for `edge`: `Some(colour)` to draw, `None` to draw
+    /// nothing at all.
+    fn edge(&self, edge: BorderEdge) -> Option<Rgba8> {
+        match self.edges[Self::slot(edge)] {
+            Some(paint) => paint,
+            None => Some(GRID_LINE_FALLBACK),
+        }
+    }
+}
+
+/// Resolve each table's grid-line colours from its `ppt/tableStyles.xml`
+/// entry -- the border sibling of [`resolve_table_cell_fills`].
+///
+/// **Guarded by a sufficient condition for the style being the winning
+/// layer**: a cell's own `a:tcPr/a:lnL`..`a:lnB` outranks every
+/// table-style `a:tcBdr`, and those per-cell lines are not modeled, so a
+/// table where any cell authors one is skipped entirely rather than
+/// painted from a layer that has already lost. Six of this group's seven
+/// table-bearing fixtures are in that category; modelling per-cell
+/// borders is what widens the guard later.
+///
+/// **Disclosed scope**: the outermost grid lines resolve `top`/`bottom`/
+/// `left`/`right` and the interior ones `insideH`/`insideV`. A part-level
+/// override of a shared interior line -- `a:firstRow`'s own `bottom`,
+/// say -- is not layered onto it, because one grid line is drawn once for
+/// two adjacent cells that may disagree about it. On the driving fixture
+/// that costs width but not colour: `a:firstRow` authors a 3pt bottom
+/// where `a:wholeTbl` authors a 1pt `insideH`, both `lt1`, so the rule
+/// lands white at 1pt rather than white at 3pt.
+fn resolve_table_grid_borders(
+    tables: &[(ObjectId, RawTable)],
+    package: &Package,
+    xml_limits: &XmlLimits,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Vec<(ObjectId, TableGridBorders)> {
+    if tables.is_empty() {
+        return Vec::new();
+    }
+    let style_list = read_table_style_list_for_presentation(package, xml_limits);
+    let mut out = Vec::new();
+    for (frame_id, table) in tables {
+        if table
+            .rows
+            .iter()
+            .any(|r| r.cells.iter().any(|c| c.has_direct_border))
+        {
+            continue; // the style is not the winning layer -- leave as-is
+        }
+        let Some(style) = style_list
+            .as_ref()
+            .and_then(|list| list.style_for(table.tbl_pr.table_style_id.as_deref()))
+        else {
+            continue;
+        };
+        // Evaluated from an interior, unflagged cell so a first/last part
+        // cannot leak onto a line shared by two ordinary rows.
+        let pos = CellPosition {
+            row_idx: 0,
+            col_idx: 0,
+            row_count: table.rows.len(),
+            col_count: table.col_widths_emu.len(),
+            first_row_flag: false,
+            last_row_flag: false,
+            first_col_flag: false,
+            last_col_flag: false,
+            band_row_flag: table.tbl_pr.band_row,
+            band_col_flag: table.tbl_pr.band_col,
+        };
+        let mut borders = TableGridBorders::default();
+        for edge in [
+            BorderEdge::Left,
+            BorderEdge::Right,
+            BorderEdge::Top,
+            BorderEdge::Bottom,
+            BorderEdge::InsideH,
+            BorderEdge::InsideV,
+        ] {
+            let resolved = resolve_cell_border(Some(style), pos, edge, clr_map, scheme);
+            borders.edges[TableGridBorders::slot(edge)] = Some(resolved.map(|(c, _w)| Rgba8 {
+                r: c.r,
+                g: c.g,
+                b: c.b,
+                a: 255,
+            }));
+        }
+        out.push((*frame_id, borders));
+    }
+    out
+}
+
 fn table_cell_paint_additions(
     tables: &[(ObjectId, RawTable)],
     scene: &ResolvedScene,
+    grid_borders: &[(ObjectId, TableGridBorders)],
 ) -> (
     Vec<ResolvedShape>,
     Vec<(ObjectId, Rgba8)>,
@@ -2451,7 +2640,7 @@ fn table_cell_paint_additions(
         let Some(frame_shape) = scene.shapes.iter().find(|s| s.id == *frame_id) else {
             continue; // frame never resolved a p:xfrm -- nothing to anchor cells to
         };
-        let (origin_x, origin_y, _, _) = frame_shape.device_aabb();
+        let (origin_x, origin_y, _, frame_bottom) = frame_shape.device_aabb();
 
         let mut col_x = Vec::with_capacity(table.col_widths_emu.len() + 1);
         col_x.push(origin_x);
@@ -2460,11 +2649,60 @@ fn table_cell_paint_additions(
             col_x.push(prev.saturating_add(*w));
         }
 
+        // `a:tr@h` is a MINIMUM, not the rendered height. Measured against
+        // real PowerPoint exports, the rule is two clauses:
+        //
+        //   1. each row is `max(authored h, the height its own content
+        //      needs)`;
+        //   2. if the rows still fall short of the frame's own height, the
+        //      LAST row absorbs the remainder.
+        //
+        // Only clause 2 is implemented here. It is guarded by
+        // [`table_content_never_exceeds_authored_rows`] -- a **sufficient
+        // condition for clause 1 being the identity**, not a special case
+        // for some category of table. Where clause 1 cannot change any
+        // row, clause 2 alone *is* the whole rule, exactly; where it
+        // could, this stays on the authored heights rather than
+        // distributing a surplus clause 1 would have consumed. Widening
+        // that guard is how clause 1 lands later -- it is a widening, not
+        // a rewrite.
+        //
+        // The evidence for both clauses, and for why the distribution is
+        // NOT proportional/even/authored-only, is in `docs/PROGRESS.md`
+        // (`poi_table_test2.pptx`, seven rows, five distinct authored
+        // heights and a zero-height row, measured row by row against
+        // PowerPoint).
+        //
+        // Note the direction of causation: the frame's own `cy` is a value
+        // PowerPoint **writes back** once it has laid the table out, not
+        // an input that drives the layout. Clause 2 reads it as a
+        // recorded result, which is why it is only trustworthy when
+        // clause 1 is inert.
+        let authored_total: i64 = table
+            .rows
+            .iter()
+            .map(|r| r.height_emu)
+            .fold(0i64, i64::saturating_add);
+        let shortfall = frame_bottom
+            .saturating_sub(origin_y)
+            .saturating_sub(authored_total);
+        let last_row_growth = if shortfall > 0 && table_content_never_exceeds_authored_rows(table) {
+            shortfall
+        } else {
+            0
+        };
+
         let mut row_y = Vec::with_capacity(table.rows.len() + 1);
         row_y.push(origin_y);
-        for row in &table.rows {
+        let last_idx = table.rows.len().saturating_sub(1);
+        for (idx, row) in table.rows.iter().enumerate() {
             let prev = *row_y.last().unwrap_or(&origin_y);
-            row_y.push(prev.saturating_add(row.height_emu));
+            let h = if idx == last_idx {
+                row.height_emu.saturating_add(last_row_growth)
+            } else {
+                row.height_emu
+            };
+            row_y.push(prev.saturating_add(h));
         }
 
         for (row_idx, row) in table.rows.iter().enumerate() {
@@ -2545,8 +2783,24 @@ fn table_cell_paint_additions(
         let (Some(&top), Some(&bottom)) = (row_y.first(), row_y.last()) else {
             continue; // no rows: same
         };
+        let borders = grid_borders
+            .iter()
+            .find(|(id, _)| id == frame_id)
+            .map(|(_, b)| b);
+        let last_v = col_x.len().saturating_sub(1);
+        let last_h = row_y.len().saturating_sub(1);
         for (i, &x) in col_x.iter().enumerate() {
             let id = frame_id.child_key(&format!(":gridv{i}"));
+            let edge = if i == 0 {
+                BorderEdge::Left
+            } else if i == last_v {
+                BorderEdge::Right
+            } else {
+                BorderEdge::InsideV
+            };
+            let Some(paint) = borders.map_or(Some(GRID_LINE_FALLBACK), |b| b.edge(edge)) else {
+                continue; // the style draws no line on this edge
+            };
             shapes.push(ResolvedShape {
                 id,
                 transform: Affine2Fx::IDENTITY,
@@ -2556,11 +2810,21 @@ fn table_cell_paint_additions(
                 flip_h: false,
                 flip_v: false,
             });
-            strokes.push((id, Rgba8::BLACK));
+            strokes.push((id, paint));
             styles.push((id, grid_line_style));
         }
         for (j, &y) in row_y.iter().enumerate() {
             let id = frame_id.child_key(&format!(":gridh{j}"));
+            let edge = if j == 0 {
+                BorderEdge::Top
+            } else if j == last_h {
+                BorderEdge::Bottom
+            } else {
+                BorderEdge::InsideH
+            };
+            let Some(paint) = borders.map_or(Some(GRID_LINE_FALLBACK), |b| b.edge(edge)) else {
+                continue; // the style draws no line on this edge
+            };
             shapes.push(ResolvedShape {
                 id,
                 transform: Affine2Fx::IDENTITY,
@@ -2570,7 +2834,7 @@ fn table_cell_paint_additions(
                 flip_h: false,
                 flip_v: false,
             });
-            strokes.push((id, Rgba8::BLACK));
+            strokes.push((id, paint));
             styles.push((id, grid_line_style));
         }
     }
@@ -7595,6 +7859,54 @@ mod build_glyph_runs_wrapping_tests {
         // must reproduce the same no-extra-entry behavior.
         let glyph_runs_absent = build_glyph_runs(vec![run], &[], &[], &[], &[], &[], &scene);
         assert_eq!(glyph_runs_absent.len(), 1);
+    }
+
+    /// The row-height guard is a **sufficient condition for clause 1
+    /// being the identity**, not a test for "tables without text".
+    ///
+    /// It says `true` only when nothing in the table could push a row
+    /// past its authored `a:tr@h`, and stays conservative otherwise: a
+    /// single non-empty run anywhere withholds the surplus, because
+    /// clause 1 -- not implemented -- might have consumed it.
+    /// `poi_table_test2.pptx` is why that matters: it is full of text,
+    /// three of its seven rows grow from content, and handing its 765386
+    /// EMU surplus to the last row would move that row from a measured
+    /// 39px to 119px.
+    #[test]
+    fn table_row_growth_guard_is_conservative_about_content() {
+        use crate::table::{RawTableCell, RawTableRow, RawTableRun, RawTblPr};
+        let cell = |texts: &[&str]| RawTableCell {
+            paragraphs: vec![texts
+                .iter()
+                .map(|t| RawTableRun {
+                    text: (*t).to_string(),
+                    sz_centipt: None,
+                })
+                .collect()],
+            direct_fill: None,
+            has_direct_border: false,
+        };
+        let table = |cells: Vec<RawTableCell>| RawTable {
+            col_widths_emu: vec![100],
+            rows: vec![RawTableRow { height_emu: 10, cells }],
+            tbl_pr: RawTblPr::default(),
+        };
+        assert!(
+            table_content_never_exceeds_authored_rows(&table(vec![cell(&[])])),
+            "a cell with no runs cannot exceed its authored row height"
+        );
+        assert!(
+            table_content_never_exceeds_authored_rows(&table(vec![cell(&["", ""])])),
+            "runs decoding to empty text paint nothing, so cannot grow a row"
+        );
+        assert!(
+            !table_content_never_exceeds_authored_rows(&table(vec![cell(&["x"])])),
+            "any real text withholds the surplus -- clause 1 might have              consumed it, and this module cannot yet tell"
+        );
+        assert!(
+            !table_content_never_exceeds_authored_rows(&table(vec![cell(&[]), cell(&["", "y"])])),
+            "one non-empty run anywhere in the table is enough"
+        );
     }
 }
 

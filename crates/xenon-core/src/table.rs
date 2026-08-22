@@ -145,6 +145,15 @@ pub struct RawTableCell {
     /// no `EG_FillProperties` child at all, or that child is a fill kind
     /// [`tc_pr_direct_fill`] doesn't resolve.
     pub direct_fill: Option<DirectFill>,
+    /// Whether this cell authors any of `a:tcPr`'s own four edge lines
+    /// (`a:lnL`/`a:lnR`/`a:lnT`/`a:lnB`).
+    ///
+    /// Only the *presence* is modeled, not the line itself: a directly
+    /// authored cell border outranks every table-style `a:tcBdr` layer,
+    /// so a consumer that resolves borders from the style alone must
+    /// know when it is about to apply a layer that has already lost.
+    /// `crate::render`'s grid-line resolution uses exactly that.
+    pub has_direct_border: bool,
 }
 
 /// One `a:r` inside a table cell's paragraph.
@@ -307,9 +316,11 @@ fn parse_cells(tr_text: &str) -> Vec<RawTableCell> {
         let tc_text = &rest[tc_start..tc_end];
         let paragraphs = parse_txbody_paragraphs(tc_text);
         let direct_fill = tc_pr_direct_fill(tc_text);
+        let has_direct_border = tc_pr_has_direct_border(tc_text);
         cells.push(RawTableCell {
             paragraphs,
             direct_fill,
+            has_direct_border,
         });
         rest = &rest[tc_end..];
     }
@@ -343,6 +354,25 @@ fn parse_cells(tr_text: &str) -> Vec<RawTableCell> {
 /// *own* matching close tag regardless of what's nested inside it, per
 /// that function's own doc comment) rather than naively searching for
 /// the first matching tag name anywhere in the span.
+/// Does this `a:tc` author any of `a:tcPr`'s four edge lines?
+///
+/// Presence only -- see [`RawTableCell::has_direct_border`] for why that
+/// is the useful question. Scoped to the cell's own `a:tcPr` span so a
+/// line authored inside the cell's *text* (a run's `a:ln`, say) cannot
+/// be mistaken for a cell border.
+fn tc_pr_has_direct_border(tc_text: &str) -> bool {
+    let Some(tcpr_start) = find_tag_start(tc_text, "tcPr") else {
+        return false;
+    };
+    let Some(tcpr_end) = find_tag_close(tc_text, tcpr_start, "tcPr") else {
+        return false;
+    };
+    let span = &tc_text[tcpr_start..tcpr_end];
+    ["<a:lnL", "<a:lnR", "<a:lnT", "<a:lnB"]
+        .iter()
+        .any(|tag| span.contains(tag))
+}
+
 fn tc_pr_direct_fill(tc_text: &str) -> Option<DirectFill> {
     let tcpr_start = find_tag_start(tc_text, "tcPr")?;
     let tcpr_end = find_tag_close(tc_text, tcpr_start, "tcPr")?;

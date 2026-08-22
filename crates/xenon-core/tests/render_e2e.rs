@@ -9507,33 +9507,33 @@ fn real_world_table_cells_resolve_and_paint_their_own_tablestyle_fill() {
     // the border's ink went down last.
     assert_eq!(
         px(150, 435),
-        [24, 24, 24, 255],
+        [255, 255, 255, 255],
         "top border, majority share (90.1% coverage over the white above \
-         the table): near-black"
+         the table): white, matching the export"
     );
     assert_eq!(
         px(150, 436),
-        [72, 117, 171, 255],
+        [96, 141, 195, 255],
         "top border, minority share (9.9%) composited over the header \
-         fill 0x4F81BD -- darker than that fill, so the border painted \
+         fill 0x4F81BD -- LIGHTER than that fill, so the border painted \
          over it, not under it"
     );
     assert_eq!(
         px(150, 474),
-        [3, 5, 6, 255],
+        [249, 251, 252, 255],
         "row divider, majority share (97%) over the header fill"
     );
     assert_eq!(
         px(150, 475),
-        [201, 209, 224, 255],
+        [209, 217, 232, 255],
         "row divider, minority share (3%) over the data-row fill 0xD0D8E8 \
-         -- again strictly darker than that fill"
+         -- again strictly lighter than that fill"
     );
     for (x, y, fill) in [(150u32, 436u32, [0x4F, 0x81, 0xBD]), (150, 475, [0xD0, 0xD8, 0xE8])] {
         let got = px(x, y);
         assert!(
-            got[0] < fill[0] && got[1] < fill[1] && got[2] < fill[2],
-            "border pixel ({x},{y}) must be strictly darker than the cell \
+            (0..3).all(|c| got[c] >= fill[c]) && (0..3).any(|c| got[c] > fill[c]),
+            "border pixel ({x},{y}) must be lighter than the cell \
              fill {fill:?} underneath it (fill painted over the border \
              would make them equal); got {got:?}"
         );
@@ -10936,5 +10936,289 @@ fn real_world_poi_bug65228_tx_def_leaves_the_master_text_box_footer_unfilled() {
     assert!(
         purple > 50_000,
         "the slide's own directly-filled purple shape must still paint          (got {purple} px)"
+    );
+}
+
+/// App K B.9's own driving fixture. `Test_Examples/pptx/lo_sd_cshapes.pptx`
+/// slide 1 is a gallery of **186 shapes, every one an `a:custGeom`** with
+/// zero `a:prstGeom` — LibreOffice's export of the preset catalogue,
+/// written out longhand with each preset's `a:gdLst` intact and its
+/// `a:pt` coordinates naming guides (`x="l"`, `y="x1"`) instead of
+/// carrying numbers.
+///
+/// Before the guide evaluator only **12** of those resolved (the handful
+/// with purely literal coordinates, a declared `<a:path w= h=>` box, one
+/// sub-path and no curves); every other shape fell back to
+/// `PathKind::Rect` and painted a plain square.
+///
+/// The expected count here was **predicted from a census of the file
+/// before the evaluator was wired up**, by classifying all 186 against
+/// this slice's scope: 75 contain `arcTo`/`cubicBezTo`/`quadBezTo`
+/// (curves are deliberately out of scope — that machinery belongs with
+/// the arc-flattening work), 32 declare multiple `<a:path>` sub-paths
+/// (`PathKind::CustomPolygon` holds a single polygon), 3 have a second
+/// `moveTo`, 3 have fewer than 3 points, and exactly 1 is blocked solely
+/// by `at2`, the one B.9 op left unimplemented. That leaves 72.
+///
+/// Asserting the predicted number rather than whatever the code happens
+/// to produce is the point: a materially different count means the scope
+/// analysis was wrong somewhere, which is worth failing over.
+#[test]
+fn b9_guide_evaluator_resolves_the_predicted_custom_polygons_on_cshapes() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_cshapes.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let tree = lift_part_tree(&bytes, &names[0]);
+
+    let kinds = xenon_core::shape_kind::slide_path_kinds(&tree);
+    let polygons = kinds
+        .iter()
+        .filter(|(_, k)| matches!(k, xenon_raster::scene::PathKind::CustomPolygon { .. }))
+        .count();
+    assert_eq!(
+        polygons, 105,
+        "the census predicts exactly 105 resolved custGeom shapes: 72 \
+         from the B.9 guide evaluator, +24 from multi-`<a:path>` support, \
+         +9 from Bezier flattening. This count is deliberately \
+         INSENSITIVE to CUSTOM_CURVE_CHORDS -- it is 105 at 4, 6, 8 and \
+         12 chords per curve, because every shape the curves unlock sits \
+         far under the vertex cap and every shape over the cap is over it \
+         at 4 chords too -- so this assertion pins a real property rather \
+         than whichever constant happened to be chosen. The remaining 81 \
+         are accounted for exactly: 48 `arcTo` (needs the ellipse \
+         machinery on `fleet/group1`), 16 an unsupported guide op, 10 a \
+         filled sub-path with more than one contour (a real hole, needing \
+         the nonzero-winding fill also on `fleet/group1`), 3 a single \
+         degenerate contour, and 4 over the vertex capacity"
+    );
+
+    // Every resolved polygon must be a real polygon: every contour within
+    // the caps, the contour table consistent with the point list, and
+    // never the degenerate all-zero vertex list an unresolved guide would
+    // produce.
+    for (_, k) in &kinds {
+        let (Some((pts, n)), Some((contours, n_contours))) =
+            (k.custom_polygon_local_points(), k.custom_polygon_contours())
+        else {
+            continue;
+        };
+        assert!(
+            (1..=xenon_raster::scene::CUSTOM_POLYGON_MAX_CONTOURS).contains(&n_contours),
+            "{n_contours} contours is outside the supported range"
+        );
+        let total: usize = contours
+            .iter()
+            .take(n_contours)
+            .map(|c| usize::from(c.len))
+            .sum();
+        assert_eq!(
+            total, n,
+            "the contour table must exactly partition the point list -- a \
+             mismatch means a contour slice would read another's vertices"
+        );
+        for c in contours.iter().take(n_contours) {
+            assert!(
+                c.len >= 2,
+                "a contour with {} vertices paints nothing and must have \
+                 been dropped by the producer",
+                c.len
+            );
+        }
+        // Stored fractions are all-zero exactly when every local point is
+        // the frame's own (-1, -1) corner; that is what a guide list
+        // resolving to nothing would produce.
+        assert!(
+            pts[..n].iter().any(|&(x, y)| x != -1.0 || y != -1.0),
+            "every vertex collapsed onto one corner -- guides silently \
+             resolved to nothing, and the evaluator must fail the shape \
+             instead of emitting a degenerate outline"
+        );
+    }
+}
+
+/// `p:cNvPr@hidden` — ECMA-376's "specifies whether this DrawingML
+/// object shall be displayed". `Test_Examples/pptx/
+/// lo_sd_hidden_group_shape.pptx` is 1159 bytes of slide: a single
+/// `<p:grpSp>` carrying `<p:cNvPr name="HiddenGroup" hidden="1"/>`
+/// around one red rectangle. PowerPoint renders a **blank slide**; this
+/// engine painted the rectangle, displaying content the author
+/// explicitly hid.
+///
+/// That is a **correctness** bug, not a fidelity gap, and it is worth
+/// knowing how it hid for so long: ground truth is blank, so both ink
+/// masks were degenerate and the fidelity composite scored it 1.35 —
+/// rank 65 of 93, among the *best* fixtures in the group — until that
+/// score gained a `blur_abs` term, whereupon it surfaced at rank 34.
+///
+/// Asserted on pixels rather than on the id list, because the id list
+/// being right while something still paints is exactly the failure this
+/// needs to exclude.
+#[test]
+fn cnvpr_hidden_suppresses_a_hidden_group_and_everything_inside_it() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_hidden_group_shape.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let tree = lift_part_tree(&bytes, &names[0]);
+
+    // Both objects are hidden: the group by its own attribute, the
+    // rectangle by inheritance from it.
+    let hidden = xenon_core::shape_kind::slide_hidden_ids(&tree);
+    assert_eq!(
+        hidden.len(),
+        2,
+        "the HiddenGroup and the Rectangle inside it -- a flat filter \
+         that missed the descendant would report 1"
+    );
+
+    let png = render_slide_png_with_theme(&bytes, &names[0], SCALE_FX_ONE).expect("renders");
+    let (w, h, px) = decode_png(&png);
+    assert!(w > 0 && h > 0);
+
+    // The slide must be uniformly its own background: no rectangle, and
+    // in particular nothing red (the hidden shape's own fill).
+    let first = (px[0], px[1], px[2]);
+    let mut reddish = 0usize;
+    let mut differing = 0usize;
+    for p in px.chunks_exact(4) {
+        let (r, g, b) = (p[0], p[1], p[2]);
+        if (r, g, b) != first {
+            differing += 1;
+        }
+        if r > 128 && g < 100 && b < 100 {
+            reddish += 1;
+        }
+    }
+    assert_eq!(
+        reddish, 0,
+        "a shape marked hidden=\"1\" must paint nothing; {reddish} red \
+         pixels means the hidden rectangle was still drawn"
+    );
+    assert_eq!(
+        differing, 0,
+        "PowerPoint renders this slide blank, so every pixel must be the \
+         same background colour"
+    );
+}
+
+/// `a:tr@h` is a MINIMUM row height, and a table stretches to fill its
+/// own `p:graphicFrame`. `Test_Examples/pptx/
+/// lo_sd_tdf144092-emptyShapeTextProps.pptx` authors two rows of
+/// `h="370840"` (741680 EMU total) inside a frame of `cy="1925320"`, and
+/// PowerPoint renders the table filling that frame with the surplus in
+/// the LAST row -- measured 37px and 161px against a 202px frame. This
+/// engine laid both rows out at their authored height and drew a table
+/// less than half the height it should be.
+///
+/// The measured evidence for the distribution rule (and for why it is
+/// neither proportional, nor an even split, nor authored-only) is in
+/// `docs/PROGRESS.md`, from `poi_table_test2.pptx`.
+///
+/// Asserted on the painted body-row band rather than on row_y arithmetic,
+/// because the arithmetic being right while nothing reaches the canvas is
+/// exactly the failure to exclude.
+#[test]
+fn a_table_stretches_to_fill_its_graphic_frame_with_the_surplus_in_the_last_row() {
+    let Some(bytes) =
+        test_examples_pptx_or_skip("lo_sd_tdf144092-emptyShapeTextProps.pptx")
+    else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let png = render_slide_png_with_theme(&bytes, &names[0], SCALE_FX_ONE).expect("renders");
+    let (w, h, px) = decode_png(&png);
+    assert!(w >= 640 && h >= 480);
+
+    // The body row's own fill, sampled down a column well inside the
+    // table's first grid column.
+    let x = (w / 3) as usize;
+    let at = |y: usize| {
+        let i = (y * w as usize + x) * 4;
+        (px[i], px[i + 1], px[i + 2])
+    };
+    let body_rows = (0..h as usize)
+        .filter(|&y| {
+            let (r, g, b) = at(y);
+            // the light-blue body fill, distinct from the darker header
+            (200..=225).contains(&r) && (205..=230).contains(&g) && b > 225
+        })
+        .count();
+
+    // Authored height is 370840 EMU; the frame is 1925320 EMU, so the last
+    // row must be ~4x its authored height, not equal to it.
+    let authored_px = 370_840_f64 * f64::from(h) / 6_858_000.0;
+    assert!(
+        f64::from(u32::try_from(body_rows).expect("fits")) > authored_px * 2.5,
+        "the last row must absorb the frame's surplus: measured {body_rows}px          of body fill against an authored {authored_px:.0}px -- a row still          at its authored height means the table never stretched"
+    );
+}
+
+/// Table grid lines take their colour from the table style's own
+/// `a:tcBdr`, not from a hardcoded black.
+///
+/// `lo_sd_tdf144092-emptyShapeTextProps.pptx` uses "Medium Style 2 -
+/// Accent 1", whose `a:wholeTbl/a:tcStyle/a:tcBdr` authors all six edges
+/// as `<a:ln w="12700"><a:solidFill><a:schemeClr val="lt1"/>` -- a 1pt
+/// WHITE rule. PowerPoint accordingly renders a white gap between the
+/// two rows; this engine drew a black line there, which was the entire
+/// residual left by the row-height fix (1.75% spurious, SSIM 0.9648).
+///
+/// Asserted as "no dark pixels anywhere strictly between the two row
+/// fills", which is what a black rule would produce and a white one
+/// cannot.
+#[test]
+fn table_grid_lines_take_their_colour_from_the_table_style_not_black() {
+    let Some(bytes) =
+        test_examples_pptx_or_skip("lo_sd_tdf144092-emptyShapeTextProps.pptx")
+    else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let png = render_slide_png_with_theme(&bytes, &names[0], SCALE_FX_ONE).expect("renders");
+    let (w, h, px) = decode_png(&png);
+
+    let x = (w / 3) as usize;
+    let at = |y: usize| {
+        let i = (y * w as usize + x) * 4;
+        (px[i], px[i + 1], px[i + 2])
+    };
+    // Find the header band (the darkest blue fill) and the body band
+    // below it, then look at everything between them.
+    let is_header = |y: usize| {
+        let (r, g, b) = at(y);
+        r < 110 && g > 90 && b > 170
+    };
+    // The FIRST header run, not the last: a separate blue rectangle lower
+    // on this slide shares the header's fill colour exactly, and taking
+    // the maximum finds that instead of the table.
+    let header_start = (0..h as usize)
+        .find(|&y| is_header(y))
+        .expect("expected a filled header row");
+    let header_end = (header_start..h as usize)
+        .take_while(|&y| is_header(y))
+        .last()
+        .expect("header run is non-empty");
+    let body_start = ((header_end + 1)..h as usize)
+        .find(|&y| {
+            let (r, g, b) = at(y);
+            (200..=225).contains(&r) && b > 225
+        })
+        .expect("expected a filled body row below the header");
+
+    let mut dark = 0usize;
+    for y in (header_end + 1)..body_start {
+        let (r, g, b) = at(y);
+        if r < 128 && g < 128 && b < 128 {
+            dark += 1;
+        }
+    }
+    assert_eq!(
+        dark, 0,
+        "the rule between the rows is `lt1` (white) in this table's own          style; {dark} dark pixels between y={header_end} and y={body_start}          means the hardcoded black grid line is still being drawn"
     );
 }

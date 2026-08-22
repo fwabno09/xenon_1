@@ -1717,6 +1717,661 @@
   identically and move no metric. Worth a ticket, not worth claiming as
   a fidelity win.
 
+- **Hundred-fifty-first run** (branch `fleet/group2`, merge-conflict
+  resolution at source): the `CustomPolygon` paint arm now handles
+  `path_gradient`, closing a **semantic** conflict between this branch
+  and Group 1's rather than leaving it to be guessed at during a merge.
+
+  **The conflict.** Group 1's `2c2c9b4` added a `path_gradient` branch to
+  seven paint arms that were silently dropping `a:gradFill`/`a:path`
+  fills, `CustomPolygon` among them. This branch's `05e8235` then
+  *replaced* that whole arm with the contour-table loop, which handled
+  `image`/`gradient`/`fill` but not `path_gradient` — so merging it
+  verbatim would have silently undone Group 1's fix for that arm.
+
+  **Per-contour or per-shape? Settled mechanically, not by preference.**
+  Both `fill_quad_polygon_gradient` and
+  `fill_quad_polygon_path_gradient` build their shader from **`quad`
+  alone** (`linear_gradient_shader`/`radial_gradient_shader` take no
+  vertices) and use `local_points` only as the clip path. So calling
+  either once per contour paints a *single* shape-space gradient that
+  every contour samples in the same frame. Per-contour gradient geometry
+  is not expressible without a different primitive, so there was no
+  choice to make — and the linear branch in this same loop already
+  relied on exactly that.
+
+  **Independently confirmed by Group 1's own multi-contour arm.** Their
+  `disjoint_contours` route — described in their own comment as "several
+  independent pieces rather than a hole… one backend call per contour,
+  the `Can`/`Bevel` technique" — has the identical structure and
+  precedence (`image` > `gradient` > `path_gradient` > `fill`, per
+  contour, one shared `quad`) for the identical semantic category that
+  this run's census established for multi-`<a:path>` `custGeom`. Two
+  routes to the same answer: theirs from preset geometry, this one from
+  the primitive's signature.
+
+  **The primitive was not on this branch.**
+  `fill_quad_polygon_path_gradient` is Group 1's, added in `2c2c9b4`;
+  `fleet/group2` had neither the trait method nor the impl, so the branch
+  could not have compiled without it. Both were transplanted **verbatim**
+  from their tip rather than re-authored, so the merge sees identical
+  content on both sides instead of two divergent implementations.
+
+  The four `ST_PathFillMode` shade tiers stay solid-fill-only, unchanged:
+  a shaded overlay of a gradient has no defined meaning, which is the
+  same reason `image` and `gradient` were already documented as `Norm`-
+  only in this loop.
+
+  **Verified as latent, by byte-identity rather than by score** — Group 1
+  characterised the gap as latent (no corpus fixture pairs a `custGeom`
+  with a path gradient) and that reproduces exactly: **95/95 renders
+  byte-identical**, workspace 2521 passed / 7 failed, unchanged. The
+  liveness guard was used before believing the suite (Defender had the
+  binary locked at check time; the run itself came back clean).
+
+  No fixture-based test is possible for the same reason the change is
+  latent, and a synthetic one would mean constructing a twenty-argument
+  `paint_scene` call for a path that moves no pixel — disproportionate.
+  The reasoning that must survive is in the arm's own comment: the
+  shader comes from `quad`, the points are only the clip.
+
+  **Flagged for Group 1**: their `Donut`/`Frame`/`NoSmoking`/`Funnel`
+  winding arm still has **no** `path_gradient` branch, because
+  `fill_quad_polygon_multi` has no path-gradient sibling. A holed shape
+  authoring `a:gradFill`/`a:path` therefore still drops silently to its
+  solid colour — the same latent gap their pass closed elsewhere, in the
+  one arm that needs a new primitive rather than an extra branch.
+- **Hundred-fiftieth run** (branch `fleet/group2`, table grid-line
+  colour): grid lines now take their colour from the table style's own
+  `a:tcBdr` instead of a hardcoded `Rgba8::BLACK`.
+  `lo_sd_tdf144092-emptyShapeTextProps` goes from **4.16 to 0.91**, SSIM
+  **0.9648 to 0.9927**, spurious 1.75% -> **0.62%** — and **25.84 to
+  0.91** across this and the row-height fix together.
+
+  This was the residual that fix left behind, isolated rather than
+  excused: PowerPoint drew a white gap between the rows where this engine
+  drew a black line.
+
+  **The style says white, and the export agrees.** The fixture uses
+  "Medium Style 2 - Accent 1", whose `a:wholeTbl/a:tcStyle/a:tcBdr`
+  authors all six edges as `<a:ln w="12700"><a:solidFill><a:schemeClr
+  val="lt1"/>` — a 1pt *white* rule. Measured on the real export of
+  `python-pptx_test_slides.pptx` (same style): the header/data divider at
+  x=150 is `(255,255,255)` across y=473..475, sitting between the header
+  fill `(79,129,189)` and the data fill `(208,216,232)`, and above the
+  table's top edge there is pure white with no dark line at all. A black
+  rule cannot produce either.
+
+  **A STALE TEST, found the same way the `clrMapOvr` one was.**
+  `real_world_table_cells_resolve_and_paint_their_own_tablestyle_fill`
+  asserted the top border was *near-black* (`[24,24,24,255]`) and the
+  divider `[3,5,6,255]`. Those dated from when every grid line was
+  painted black, so the test encoded the bug. Settled against ground
+  truth rather than re-baselined: the expectations now carry the measured
+  white values **and the property the test actually guards is preserved**
+  — "the border paints last, over the fill, never under it" — with only
+  its polarity moved, since white ink raises a channel where black
+  lowered it.
+
+  One real subtlety that changed the assertion's *form*, not just its
+  numbers: "strictly lighter on all three channels" is too strong. At 3%
+  coverage over a fill already at blue 232, white moves that channel by
+  0.7 — under one quantum. The property is now "lighter on at least one
+  channel and lower on none", which is the strongest statement that
+  survives quantisation and still fails if a fill paints over a border.
+
+  **Guarded by a sufficient condition for the style being the winning
+  layer**, the same shape as the row-height guard: a cell's own
+  `a:tcPr/a:lnL`..`a:lnB` outranks every table-style `a:tcBdr`, and those
+  per-cell lines are not modeled, so a table where any cell authors one
+  is skipped rather than painted from a layer that has already lost.
+  **Six of this group's seven table-bearing fixtures are in that
+  category** — only `tdf144092` has style borders and no direct ones — so
+  the blast radius is 1 fixture, confirmed by hashing every render.
+  `RawTableCell::has_direct_border` carries presence only, which is all
+  the guard needs.
+
+  **`GRID_LINE_FALLBACK` is retained and documented as known-wrong.**
+  ECMA's rule is that an unspecified edge draws *nothing*; switching that
+  on for every table at once would change the six guarded fixtures whose
+  real borders live in `a:tcPr`. Modelling per-cell borders narrows the
+  fallback and widens the guard in one step.
+
+  **Disclosed limitation, stated before measuring**: a part-level
+  override of a *shared* interior line is not layered onto it, because
+  one grid line is drawn once for two adjacent cells that may disagree.
+  On this fixture `a:firstRow` authors a 3pt `bottom` where `a:wholeTbl`
+  authors a 1pt `insideH`, both `lt1` — so the rule lands **white at 1pt
+  instead of white at 3pt**. Right colour, thinner line, and that is the
+  whole of the remaining 0.62% spurious.
+
+  **Prediction accuracy**: predicted score <2 (actual **0.91**), SSIM
+  >0.98 (actual **0.9927**), spurious <0.5% (actual **0.62%** —
+  optimistic, and explained by exactly the width gap disclosed above).
+  Two of three.
+
+  **Tests**: `render_e2e`'s
+  `table_grid_lines_take_their_colour_from_the_table_style_not_black`
+  asserts no dark pixel anywhere strictly between the two row fills. Its
+  first draft failed for a reason worth recording: it located the header
+  band with `max`, and a separate blue rectangle lower on the same slide
+  shares the header's fill colour exactly, so it found that instead of
+  the table — the test was wrong, the render was right. It now takes the
+  first contiguous header run.
+- **Hundred-forty-ninth run** (branch `fleet/group2`, table row heights —
+  clause 2 of 2): `lo_sd_tdf144092-emptyShapeTextProps` goes from score
+  **25.84 to 4.16**, coverage **61.19% to 100.00%**, mean abs 5.201 to
+  **1.126**. The table now spans exactly the frame PowerPoint gives it
+  (top y=77, bottom y=276, both matching ground truth to the pixel).
+
+  **`a:tr@h` is a MINIMUM, and `p:graphicFrame@cy` is a value PowerPoint
+  WRITES BACK after laying the table out — not an input that drives it.**
+  Anyone who assumes `cy` drives layout will build the wrong model. The
+  measured rule has two clauses:
+
+  1. each row is `max(authored h, the height its own content needs)`;
+  2. if the rows still fall short of the frame, the **last** row absorbs
+     the remainder.
+
+  **The discrimination, row by row.** `poi_table_test2.pptx` slide 1 was
+  chosen because it has 7 rows, five distinct authored heights and a
+  **zero-height row** — enough to separate every candidate rule. Measured
+  against the real PowerPoint export at 1280x720:
+
+  | row | authored EMU | authored px | measured px | verdict |
+  |-----|-------------:|------------:|------------:|---------|
+  | 1 | 461434 | 48.4 | 50 | at authored |
+  | 2 | 370840 | 38.9 | 55 | **grew +16** |
+  | 3 | 185420 | 19.5 | 38 | **grew +19** |
+  | 4 | 690034 | 72.4 | 73 | at authored |
+  | 5 | **0** | 0.0 | **42** | **grew +42** |
+  | 6 | 370840 | 38.9 | 39 | at authored |
+  | 7 | 370840 | 38.9 | 39 | at authored |
+
+  Table total 336px against a frame of 337.5px. **All four hypotheses we
+  had listed are refuted by this table**: rows 6/7 at authored height
+  rule out *last-row-absorbs* (row 7 would be 119px); the zero-height row
+  growing to 42px rules out *proportional* (it would stay 0) and every
+  *even split* (~11–13px); rows 1/4/6/7 unchanged rule out *split among
+  all rows*. The rows that grew — 2, 3, 5 — are exactly those whose
+  **content** needs more room, which is clause 1. The experiment rejected
+  the whole candidate set rather than choosing within it.
+
+  **Only clause 2 is implemented**, guarded by
+  `table_content_never_exceeds_authored_rows` — a **sufficient condition
+  for clause 1 being the identity**, deliberately *not* a special case
+  for "tables without text" (no such category exists in the format).
+  Where clause 1 cannot move any row, clause 2 alone *is* the exact rule;
+  where it could, the table stays on authored heights rather than
+  distributing a surplus clause 1 would have consumed. Clause 1 later
+  **widens that guard** rather than rewriting the caller.
+
+  **Cross-lane safety, proven not inferred**: `poi_table_test2` is in
+  `group3_all.txt`, and clause 2 applied to it unguarded would move its
+  last row from a measured 39px to 119px. Rendered before and after the
+  change, its PNG is **byte-identical** (sha256 match) — the guard keeps
+  it out of the new path entirely.
+
+  **Prediction accuracy, recorded honestly**: predicted coverage >97%
+  (actual **100.00%**, exact), score <3 (actual **4.16**, optimistic) and
+  SSIM >0.99 (actual **0.9648**, wrong). The residual is *not* row
+  heights, which are now correct: PowerPoint draws a **3px white gap**
+  between the two rows (y 113..115) where this engine draws a 2px dark
+  border, so the rows abut differently. That is table **border styling**,
+  a separate concern from row geometry, and it accounts for the whole
+  1.75% spurious and the SSIM shortfall.
+
+  **OPEN TICKET — clause 1: per-cell content height feeding back into row
+  layout.** Squarely text-layout territory (Group 3, or a post-merge
+  assignment). The table above is the evidence whoever takes it needs:
+  three rows of `poi_table_test2` grow from content by +16/+19/+42px, and
+  a row authoring `h="0"` still renders 42px tall. Until it lands, every
+  table containing text renders at its authored row heights, which is
+  what this engine already did.
+
+  **Tests**: `table_row_growth_guard_is_conservative_about_content`
+  (empty runs are inert; a single non-empty run anywhere withholds the
+  surplus) and `render_e2e`'s
+  `a_table_stretches_to_fill_its_graphic_frame_with_the_surplus_in_the_last_row`,
+  which asserts on the painted body-row band rather than on `row_y`
+  arithmetic — the arithmetic being right while nothing reaches the
+  canvas is exactly the failure to exclude.
+- **Hundred-forty-eighth run** (branch `fleet/group2`, `p:cNvPr@hidden`):
+  a **correctness** bug, not a fidelity gap — this engine displayed
+  content the author explicitly marked hidden.
+  `lo_sd_hidden_group_shape` goes from score 17.62 to **0.00**, SSIM
+  0.9731 to **1.0000**, mean abs 8.135 to **0.000**: pixel-exact against
+  PowerPoint.
+
+  **How it stayed hidden.** The fixture's whole slide is 1159 bytes: one
+  `<p:grpSp>` carrying `<p:cNvPr name="HiddenGroup" hidden="1"/>` around
+  a single red rectangle. Ground truth is a **blank slide**, so both ink
+  masks were degenerate and the fidelity composite scored it **1.35 —
+  rank 65 of 93, among the group's best fixtures** — while we painted a
+  large red square that should not exist. `blur_abs` read 8.13 the whole
+  time and carried no weight in the score. It surfaced only after the
+  composite gained a `blur_abs` term, at rank 34. The measurement defect
+  was not merely inflating pixel-correct fixtures; it was **concealing a
+  correctness bug**.
+
+  **Census, with the trap it caught.** 32 `hidden=` attributes across the
+  96-fixture corpus, every one accounted for — and **29 of them are
+  `<xsd:element hidden="true">` inside `customXml/` parts**, SharePoint
+  metadata schemas with nothing to do with drawing. Only **3** are real
+  `p:cNvPr@hidden`, in **2** fixtures:
+  `lo_sd_hidden_group_shape` (a `p:grpSp` on a slide) and
+  `lo_sd_tablescale` (a `p:graphicFrame` *and* a `p:pic`, both on a
+  **slideMaster**). A census that reported "8 affected fixtures" from a
+  bare `hidden=` grep would have been wrong by 4x.
+
+  **`lo_sd_group` was NOT the same bug.** The hypothesis that it shared
+  the group-recursion cause was tested and disproved — it carries no
+  `hidden` attribute anywhere. It remains an open, separate target at
+  rank 30.
+
+  **Blast radius predicted at 2 fixtures; exactly 1 changed**, for a
+  verified reason: `lo_sd_tablescale`'s two hidden objects are an OLE
+  `p:graphicFrame` and the `p:pic` **nested inside it** as its
+  `mc:AlternateContent` fallback (both named "Objekt 7"). Every
+  `GraphicFrame` was already excluded from painting by
+  `slide_unpaintable_ids`, and the nested pic never reaches the scene as
+  an independent node — so the new filter correctly identifies both and
+  is a verified no-op there.
+
+  **Scope is painting, deliberately.** ECMA-376's `hidden` is "specifies
+  whether this DrawingML object shall be displayed" — a display
+  property, not a deletion. The filter is applied on the **render** path
+  (`retain` against the resolved scene, exactly the technique
+  `slide_unpaintable_ids` already uses), at two sites: the slide's own
+  shapes and, separately, the master/layout tier inside
+  `resolve_inherited_background_shapes` — an inherited hidden shape must
+  not composite onto every slide using that master. Filtering earlier —
+  in the lift, or in `xenon_layout`'s transform walk — would make a
+  hidden shape vanish from the document model, which is a different and
+  wrong claim: the object still exists, keeps its geometry, still
+  round-trips byte-for-byte, and is still reported by the model view and
+  `inspect`.
+
+  **Read from the preserved bag, not modeled as a field.** `p:nv*Pr` is
+  unmodeled and lands in each node's `UnknownBag` verbatim, so
+  `cnvpr_hidden` scans it with the same quote-aware `extract_own_attr`
+  `cust_geom_kind` uses. Adding a `hidden` field to the model types
+  instead would have broken **122 struct-literal construction sites**
+  (`Shape` 93, `GroupShape` 15, `Picture` 10, `GraphicFrame` 4), each of
+  which both sibling branches also carry — a large conflict surface for
+  no behavioural gain.
+
+  Two semantics worth keeping: `hidden` propagates **down** (a child
+  cannot un-hide itself out of a hidden ancestor — pinned by a
+  `hidden="0"` child nested under a hidden group), and an
+  **unrecognized** `ST_Boolean` token is treated as **visible**. That
+  asymmetry is deliberate: erring toward showing content is recoverable
+  by eye, whereas hiding a shape because its flag failed to parse
+  deletes visible content with no signal at all.
+
+  **Tests**: 3 new `shape_kind` unit tests (descendant recursion
+  including the un-hide attempt; all four `ST_Boolean` spellings plus an
+  unknown token and absence; all five `p:nv*Pr` wrappers, since
+  `lo_sd_tablescale` proves `nvSpPr`-only would miss two of the
+  corpus's three real occurrences) and `render_e2e`'s
+  `cnvpr_hidden_suppresses_a_hidden_group_and_everything_inside_it`,
+  which asserts on **pixels** — zero red, every pixel one background
+  colour — because the id list being right while something still paints
+  is exactly the failure to exclude. Workspace **2518 passed, 7 failed**,
+  the 7 being the documented pre-existing set.
+
+  **Environment note for the fleet**: Windows Defender false-positived
+  the freshly-built `target/release/xenon.exe` and locked it against
+  read *and* execute, which made every CLI integration test fail
+  (111 of them) and blocked rendering entirely. Deleting and relinking
+  reproduced it immediately; it cleared on its own a few minutes later.
+  If CLI tests fail en masse with `Permission denied` or `WinError 225`,
+  suspect this before the code.
+- **Hundred-forty-seventh run** (branch `fleet/group2`, `a:custGeom`
+  Bezier curves — stage 1 of general curve support): `lo_sd_cshapes` goes
+  from **96 to 105** resolved shapes, the number predicted from a census
+  before the wiring was written.
+
+  **The slice was cut on the dependency, not the op family.** `a:arcTo`
+  needs the ellipse-arc machinery (`PathKind::ellipse_arc_local_at`)
+  built on `fleet/group1` and not present here; `a:cubicBezTo` and
+  `a:quadBezTo` need no trig at all. Beziers are also the *bigger*
+  corpus win — 125 `custGeom` shapes across five fixtures against
+  `arcTo`'s 62 — so they ship now and `arcTo` composes onto Group 1's
+  accessor after the merge rather than being invented twice.
+
+  **What changed**: `cust_geom_kind` walks `a:cubicBezTo`/`a:quadBezTo`
+  alongside `a:lnTo`, flattening each into `CUSTOM_CURVE_CHORDS` straight
+  chords appended to the current contour. Evaluated as the Bernstein form
+  scaled by `n^3`, exact integer arithmetic widened to `i128` before a
+  single `round_emu` (B.46's one rounding site) — no `f64` anywhere on
+  the path, so the outline is bit-identical on every platform. A
+  `quadBezTo` is **degree-elevated to the exact cubic** rather than given
+  its own evaluator: with `c1 = (p0+2c)/3` and `c2 = (p2+2c)/3` the cubic
+  Bernstein polynomial reduces algebraically to the quadratic's own form
+  pointwise, and the two thirds cancel against the cubic's own `3u^2 t`
+  and `3ut^2` coefficients so nothing is ever divided by 3. This is
+  **exact, not an approximation** — `quad_bez_degree_elevation_is_exact_
+  not_approximate` pins it against an independent integer evaluation of
+  `u^2 p0 + 2ut c + t^2 p2`, to the last unit, so nobody later "improves"
+  it into a bespoke quadratic evaluator believing it was a shortcut.
+
+  **`CUSTOM_CURVE_CHORDS = 8`, measured rather than chosen.**
+  `lo_sd_cshapes` rendered against ground truth at 2/4/6/8/12/16 chords:
+
+  | chords |  2   |  4   |  6   | **8** |  12  |  16  |
+  |--------|------|------|------|-------|------|------|
+  | score  |12.28 |12.04 |11.93 |**11.91**|11.90|12.15 |
+  | SSIM   |.8169 |.8189 |.8206 |**.8210**|.8211|.8175 |
+
+  Fidelity saturates at 8; 12 differs by 0.01 score and 0.0001 SSIM,
+  which is noise. **16 is measurably worse, and the reason matters**: at
+  16 chords `curvedConnector5` needs 65 vertices and `doubleWave` 66,
+  both crossing `CUSTOM_POLYGON_MAX_POINTS`, so they stop resolving and
+  fall back to bounding boxes — resolved shapes drop 105 to 103.
+  Subdividing more finely buys smoothness on the curves that still fit
+  and pays for it with whole shapes.
+
+  **Result**: `lo_sd_cshapes` score **13.17 -> 11.91**, SSIM
+  **0.8028 -> 0.8210**, spurious 20.38% -> **17.95%**, mean abs
+  9.158 -> **8.211**. `lo_sd_slide-sections` 16.50 -> **15.96**, SSIM
+  0.7924 -> **0.7954**, spurious 31.29% -> **28.47%**. Group over 93
+  measurable fixtures: mean SSIM 0.9411 -> **0.9413**, mean abs
+  8.901 -> **8.889**. **2 improved, 0 regressed, 91 byte-identical.**
+
+  `slide-sections` showed a **split signal** — coverage 95.94% ->
+  95.82% while spurious fell 31.29% -> 28.47% — so the render was
+  inspected rather than the number trusted. It is the expected direction:
+  replacing a bounding box with true curve geometry removes ink
+  PowerPoint does not have (spurious down 2.8 points) at the cost of a
+  0.12-point dip in over-coverage, and SSIM confirms the net. The faint
+  circles behind each numeral are newly resolved curve shapes the
+  ground truth has and we previously missed.
+
+  **A real bug the exactness test caught: double rounding.** Flattening
+  first rounded each vertex to a whole authored unit and then rounded
+  again converting to an x100_000 fraction. On a small path box — `bevel`
+  declares `h="900"` — the intermediate quantum is 0.11% of the shape,
+  enough to pull a vertex visibly off its own curve, and it made the
+  exactness assertion fail by 56 units. The fraction is now rounded
+  **once**, straight from the exact unreduced rational
+  `num * 100_000 / (n^3 * box)`. B.46's one-rounding-site rule is exactly
+  this, and a test that asserted an *algebraic identity* rather than a
+  recorded run is what surfaced it.
+
+  **ARCHITECTURAL FINDING — the vertex cap, not the curve math, is the
+  real blocker, and it now bounds quality as well as coverage.** These
+  are the measured numbers for the scheduled side-table refactor:
+
+  * `PathKind` is `Copy` with an inline `[(i32, i32); 64]`.
+    `lo_sd_slide-sections` contains a shape with **288 `cubicBezTo`** in
+    it (three more at 194) — over 1000 vertices at any flattening. Those
+    are that fixture's headline content, the three large numeral
+    outlines, and they still paint as bounding boxes.
+  * Corpus-wide, at 8 chords only **68 of 128** Bezier-bearing `custGeom`
+    shapes fit within 64 vertices. Raising the cap to 128 puts `PathKind`
+    at **1069 bytes** (1.9x today) and still does not reach.
+  * The 16-chord regression above is the same cap costing *fidelity*: it
+    forces the flattening constant down to protect shape count.
+
+  The fix is to move the vertex data out of `PathKind` into an
+  `ObjectId`-keyed side table, leaving `PathKind` small and `Copy`. That
+  touches scene/render plumbing all three agents are in, so it is
+  scheduled as its own task after the integration branch lands rather
+  than taken mid-flight.
+
+  **Seam for after Group 1's merge, unchanged and now larger**: `arcTo`
+  is **48** shapes in `lo_sd_cshapes` — the single largest remaining
+  block — and composes onto `ellipse_arc_local_at`; the **10**
+  genuine-hole shapes still need `fill_quad_polygon_multi`. Both land
+  from one merge. Group 1's measured `PathShadeTier`/`path_shade_fill`
+  will also supersede this module's `norm` placeholder for
+  `darken`/`lighten`/`lightenLess`, lighting up `cube` and `bevel`'s
+  remaining flat faces at no further cost here.
+
+  Remaining `lo_sd_cshapes` blockers, accounted for exactly: 48 `arcTo`,
+  16 an unsupported guide op (`at2`/`ln` — deliberately declined, since
+  15 of those 16 are *also* curve-blocked so implementing an integer
+  `atan2` today would unlock exactly one shape), 10 holes, 4 over the
+  vertex capacity, 3 single degenerate contours.
+
+  **Tests**: 2 new `shape_kind` unit tests (cubic flattening checked
+  against an independently computed Bernstein evaluation, not a recorded
+  run; and the quadratic elevation's exactness), plus the out-of-scope
+  test retargeted from "curves" to `arcTo` and a new malformed-curve case
+  (a `cubicBezTo` carrying 2 of its 3 points fails the shape rather than
+  borrowing the next op's point and drawing a plausible wrong curve).
+  `render_e2e`'s prediction assertion now asserts **105** and documents
+  that the count is insensitive to `CUSTOM_CURVE_CHORDS` across 4/6/8/12.
+  core --lib **805/805**, raster --lib 237/237, render_e2e 91 passed with
+  the 4 documented pre-existing failures (7 across the workspace, per the
+  previous entry).
+- **Hundred-forty-sixth run** (branch `fleet/group2`, multi-sub-path
+  `a:custGeom`): `lo_sd_cshapes` goes from **72 to 96** resolved shapes —
+  again the number predicted from a census *before* the code was written,
+  and again asserted against the real file.
+
+  **The representation question had the opposite answer to the one
+  assumed.** The ticket came in framed as "several `<a:path>` sub-paths
+  are what `ring_contours`/`fill_quad_polygon_multi` were built for —
+  route them through it". Measured against the real
+  `presetShapeDefinitions.xml`, DrawingML uses the two nesting levels for
+  two different things:
+
+  * **A hole is several `a:moveTo` runs inside ONE `<a:path>`** — filled
+    together under nonzero winding. Every holed preset in the catalogue
+    is authored this way and *only* this way: `donut`, `frame`,
+    `noSmoking` and `funnel` each declare exactly one `<a:path>` carrying
+    2–3 `moveTo`s. That is Group 1's territory, unchanged.
+  * **Several `<a:path>` ELEMENTS are independent overlays**, each with
+    its own `ST_PathFillMode` and stroke flag, painted in document order.
+    `cube`'s four, `bevel`'s six, every `callout*`'s two.
+
+  Routing the second kind through one winding path would have been
+  actively wrong rather than approximate: **45 of the 82 contours** in
+  the curve-free multi-`<a:path>` corpus carry `fill="none"`, and under a
+  shared winding rule each would *subtract* a hole from the sub-path
+  beneath it instead of painting nothing. That is the `blockArc`/`plaque`
+  trap in a new dress and at 45x the scale. The unit that reaches the
+  rasterizer is therefore the **contour**, grouped by sub-path;
+  `CustomContour::sub` preserves the grouping so the winding case can be
+  assembled later without changing the representation.
+
+  **What changed**: `PathKind::CustomPolygon` now carries
+  `{ pts, contours: [CustomContour; 11], n_contours }` instead of
+  `{ pts, len }` — a contour table that partitions one flat point list,
+  each entry recording its sub-path index, `PathFillMode`, stroke flag
+  and whether it authored an `a:close`. `PathKind::custom_polygon_single`
+  builds the one-contour case. The render arm loops the table:
+  `fill="none"` paints no fill, `stroke="0"` paints no outline, and an
+  **open** contour is stroked without a closing edge by degree-elevating
+  its straight segments into the exact cubics `stroke_quad_curve` already
+  takes (this engine's existing open-path primitive, built for
+  `curvedConnector*` and the smiley's mouth) — so no new backend entry
+  point, and none of the miter-spike or doubled-dash-phase artifacts an
+  out-and-back closed polygon would have introduced.
+  `CUSTOM_POLYGON_MAX_CONTOURS` = **11**, the measured catalogue-wide
+  maximum (`bevel`); `CUSTOM_POLYGON_MAX_POINTS` stays 64 — the shippable
+  set's real maximum is 36, so it needed no change.
+
+  **Result** (`lo_sd_cshapes`): score **14.99 -> 13.17**, SSIM
+  **0.7733 -> 0.8028**, coverage 99.12% -> **99.29%**, spurious
+  22.32% -> **20.38%**, mean abs **10.283 -> 9.158**, blur abs
+  9.008 -> **7.967** — every measure improved, no split signal. The
+  fidelity tool's own verdict moved from "structurally similar but
+  visibly off" to "close match". Blast radius was predicted from an XML
+  scan at **5** fixtures (anything with multiple sub-paths, multiple
+  `moveTo`, a non-default `fill`/`stroke`, or an `lnTo` after a `close`);
+  **1 of 95** actually changed and **zero** regressed, the other four
+  being blocked on curves regardless. Group over its 93 measurable
+  fixtures: mean SSIM 0.9408 -> **0.9411**, mean abs 8.913 -> **8.901**,
+  mean diff% 7.232 -> **7.214**, mean coverage 70.70% -> **70.71%** --
+  1 fixture improved, 0 regressed, 92 byte-identical.
+
+  **TWO REAL BUGS, both found by measurement rather than by reading**:
+  1. **`<a:path>`'s `w`/`h` are per-sub-path, not per-shape.** Reading
+     the box once from the first `<a:path>` and applying it to all of
+     them scaled `flowChartInternalStorage`'s two divider lines by 8 —
+     its body is authored in a `w="1" h="1"` box and its dividers in a
+     `w="8" h="8"` one — and painted a line **seven shape-widths long
+     across the slide**. The composite score had already *improved* with
+     that bug present (14.99 -> 13.47); only looking at the render caught
+     it. Box and guide table are now resolved per sub-path, which is what
+     ECMA says and what makes the dividers land at the 1/8 the shape's
+     own `<a:rect l="wd8" t="hd8">` agrees with. Fixing it moved the
+     score a further 13.47 -> 13.17.
+  2. **`a:close` resets the current point to the closed figure's start**,
+     so an `a:lnTo` *after* a `close` is well-formed and opens a new
+     contour there — it is not "ops after close, reject". All six
+     occurrences in this corpus are the `accent*Callout*` accent bar,
+     authored `moveTo P, close, lnTo Q`, meaning the single line P->Q.
+     Treating it as malformed silently cost all six shapes; the
+     census-predicted count came in at 90 instead of 96 until it was
+     fixed, which is exactly what the prediction assertion is for.
+
+  Also corrected in passing: `fill="none"` and `stroke="0"` were
+  previously ignored entirely, so **nine single-`<a:path>` shapes** that
+  declare `fill="none"` were being filled. Both `ST_Boolean` spellings
+  are now accepted — the catalogue writes `stroke="false"`, LibreOffice's
+  own export of that same catalogue writes `stroke="0"`, and matching
+  only one silently strokes 23 contours that must stay unstroked.
+  `fill="darkenLess"` reuses the *measured* PowerPoint-export shade
+  constant `SMILEY_EYE_DARKEN_LESS_SHADE`; `darken`/`lighten`/
+  `lightenLess` are carried through the model faithfully but painted as
+  `norm`, because ECMA gives no numeric factor for them and this repo has
+  no measured one — a disclosed partial rather than an invented number.
+  `bevel` and `cube` now render their true faces.
+
+  **Method note.** The census predictor was calibrated against the
+  shipped code's own asserted baseline of 72 *before* being trusted for
+  the new number. It failed that calibration on the first run (predicting
+  64), because the regex enumerating `guides.rs`'s supported formula ops
+  used a character class that silently dropped `?:` — the same class of
+  under-matching error that cost the previous session twice. Calibrating
+  a predictor against a known-good number is cheaper than reviewing it
+  and catches what review does not.
+
+  **Seam for Group 1, quantified**: **10** shapes in `lo_sd_cshapes` are
+  now blocked *solely* on a filled sub-path with more than one contour —
+  a real hole needing `fill_quad_polygon_multi`, which lives on
+  `fleet/group1` and is deliberately not duplicated here. They are seven
+  `actionButton*` presets plus `frame`, `mathEqual` and
+  `stripedRightArrow`, and they are **rejected**, not approximated: the
+  producer returns `None` so they keep their honest `Rect` fallback,
+  because painting their contours independently would fill the hole solid
+  — a plausible wrong answer. When that primitive is available, the seam
+  is one match arm: group `CustomContour`s by `sub` and hand a filled
+  group to the multi-contour fill. The remaining blockers on this fixture
+  are now 60 curves (Group 1), 16 an unsupported guide op (`at2`/`ln`),
+  those 10 holes, 3 single degenerate contours, and 1
+  (`actionButtonMovie`) at 65 vertices over the 64 capacity.
+
+  **Tests**: 6 new `shape_kind` unit tests (independent sub-paths as
+  separate contours, both `ST_Boolean` stroke spellings, several unfilled
+  contours in one sub-path, a dropped zero-area contour, per-sub-path
+  coordinate boxes, `lnTo` after `close`), two more cases folded into the
+  existing rejection test (a filled multi-contour sub-path, and unknown
+  `fill`/`stroke` tokens), 2 new `scene` tests (single-contour
+  construction and the measured capacities), and a rewritten
+  `custgeom_polygon_e2e` assertion that also pins a plain freeform to
+  exactly one `Norm`, stroked contour. `render_e2e`'s
+  `b9_guide_evaluator_resolves_the_predicted_custom_polygons_on_cshapes`
+  now asserts **96** and additionally that the contour table exactly
+  partitions the point list — a slice running past its own contour would
+  read a neighbour's vertices and still look plausible. core --lib
+  **803/803** (was 797), raster --lib **237/237** (was 235), render_e2e
+  91 passed with the 4 documented pre-existing failures.
+
+  **Pre-existing failures are 7, not 4.** Beyond the four documented
+  `render_e2e` ones, `edit_e2e`'s
+  `real_file_edit_moves_and_resizes_a_shape_…` and
+  `real_file_edit_sets_font_size_…`, and `render_bg_image_e2e`'s
+  `real_world_poi_pptx2svg_slide1_background_blip_fill_…`, also fail —
+  each verified by reverting this change to a patch file and re-running,
+  and each reproducing identically at the unmodified branch tip.
+- **Hundred-forty-fifth run** (branch `fleet/group2`, stages 2-3 of the
+  App K B.9 ticket; stage 1 landed the evaluator in `2903a6f`/`888c756`):
+  the guide evaluator is now wired into `a:custGeom`, and
+  `lo_sd_cshapes` goes from **12 to 72** resolved shapes — the number
+  predicted from a census *before* the code was written.
+
+  **What changed**: `crate::shape_kind::cust_geom_kind` now takes the
+  shape's own extent, builds `xenon_layout::guides::Guides` from the
+  coordinate box, evaluates `a:avLst` then `a:gdLst` in document order,
+  and resolves every `a:pt` through `Guides::operand` — which accepts a
+  literal number **or** a guide name, so one reader serves both
+  hand-drawn freeforms (`x="4697"`) and presets written out as custom
+  geometry (`x="l"`, `y="x1"`) with no branch.
+  `<a:path w= h=>` is now treated as **optional** per ECMA (every
+  preset-as-custGeom omits it), falling back to the shape extent; when a
+  box *is* declared the guides are built from it too, so points and
+  guides stay in one space.
+  `xenon_raster::scene::CUSTOM_POLYGON_MAX_POINTS` 12 -> **64**: the
+  measured catalogue-wide maximum `moveTo`+`lnTo` in a single `<a:path>`
+  across all 187 presets, with **zero** paths exceeding it. Not rounded
+  up for nominal headroom — `PathKind` is `Copy` and passed by value, so
+  64 points already makes the inline array 512 bytes; the bound is the
+  measured one, and a shape above it degrades honestly as before.
+
+  **Result** (`lo_sd_cshapes`, 186 custGeom shapes, zero prstGeom):
+  score **22.57 -> 14.99**, SSIM **0.6459 -> 0.7733**, spurious
+  30.91% -> 22.32%, mean abs **15.507 -> 10.283**. Group: mean SSIM
+  0.9394 -> **0.9408**, mean abs 8.969 -> **8.913**. **1 of 93** fixtures
+  changed and **zero** regressed — including under the quote-aware
+  attribute-scan fix below, which touches every `extract_own_attr` caller
+  in the module.
+
+  **The count was predicted, then asserted.** Before writing the wiring,
+  all 186 shapes were classified against this slice's scope: 75 contain
+  `arcTo`/`cubicBezTo`/`quadBezTo`, 32 declare multiple `<a:path>`
+  sub-paths, 3 have a second `moveTo`, 3 have fewer than 3 points, and
+  exactly 1 is blocked solely by `at2`. That left 72, and 72 is what
+  landed. `render_e2e.rs`'s
+  `b9_guide_evaluator_resolves_the_predicted_custom_polygons_on_cshapes`
+  asserts that exact number against the real file, so a materially
+  different count fails rather than being quietly accepted.
+
+  **Two real bugs found while wiring, the second worse than the first**:
+  1. `extract_own_attr` scanned for the first `>` **or `/`** without
+     regard to quoting. B.9 formulas live in attribute values and are
+     full of both (`fmla="*/ w 4 5"`), so the tag was truncated
+     mid-value and the attribute failed to extract at all. Replaced with
+     a quote-aware `find_attrs_end`, matching the equivalent helper
+     `crate::theme` already had.
+  2. `read_gd_list` returned `None` for *both* "section absent" and
+     "section present but unparseable", and the caller treated `None` as
+     absent — so a guide list that failed to parse was **silently
+     skipped**, leaving later points naming guides nothing had defined.
+     That is the dangerous shape of bug: it degrades to a plausible
+     wrong answer rather than an obvious failure. Absent now yields an
+     empty list; unparseable fails the whole shape.
+
+  **Method note worth generalising**: two separate census errors this
+  session were matchers that under-matched *silently* — one read
+  `<a:pathLst>` as `<a:path>`, one used a character class with no digits
+  so every op with a digit in its name (`at2`, `sat2`, `cat2`) was
+  dropped rather than counted, which produced a confidently wrong "these
+  ops are never used" claim. The fix that caught both, and then caught a
+  namespace-prefix slip minutes later, is a **completeness assertion**:
+  count what the matcher matched against the raw number of occurrences
+  and fail loudly on a mismatch. Cheap, and it turns a silent wrong
+  answer into a loud one.
+
+  **Seam left deliberately for Group 1**: `arcTo`/`cubicBezTo`/
+  `quadBezTo` are not implemented here. That is 75 of `cshapes`'s 186 and
+  the single largest remaining blocker, and Group 1 owns the
+  arc-flattening machinery (built for `pie`/`donut`/`frame`), so curve
+  support should compose onto this evaluator rather than being invented
+  twice. The evaluator already resolves every coordinate such a path
+  needs; only the segment types are missing.
+  `lo_oox_tdf144742_funnel` — Group 1's fixture — is **unchanged** by
+  this work, confirmed by re-rank: its `custGeom` half authors 2 `moveTo`
+  and 3 `arcTo`, so it is blocked by both curves and multi-sub-path and
+  this slice cannot touch it. No cross-group interference.
+
+  **Next scoped follow-on** (not folded in here, deliberately): multiple
+  `<a:path>` sub-paths, worth 32 more shapes on this fixture and
+  independent of Group 1's curve work.
 - **Hundred-forty-fourth run** (branch `fleet/group2`): **no code change
   — a sized triage.** `lo_sd_cshapes` (score 22.57, the worst SSIM left
   in this group at 0.6459 with 99.34% coverage) is the **App K B.9
