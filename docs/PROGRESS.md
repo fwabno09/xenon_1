@@ -4,6 +4,91 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-sixtieth run** (branch `fleet/group1`): **closed the one hole
+  the `path_gradient` pass could not reach by adding a branch**, and
+  re-ranked the lane on the current metric — **which finds no defect left
+  in it**.
+
+  **1. `fill_quad_polygon_multi_path_gradient`.** Group 2 audited the
+  `path_gradient` pass and found it added a branch to seven paint arms
+  and missed the eighth: the winding arm (`Donut`/`Frame`/`NoSmoking`/
+  `Funnel`). The miss was **structural, not an oversight** —
+  `fill_quad_polygon_multi` had no path-gradient sibling, so there was no
+  branch to add. Consequence: a holed shape authoring `a:gradFill` with
+  an `a:path` **fell through to its solid colour**, which is precisely
+  the class of bug that pass existed to close, surviving in the one place
+  that needed a new primitive.
+
+  **The hole and the gradient turn out not to be in tension**, and the
+  reason is mechanical rather than a judgement call:
+  `radial_gradient_shader` **takes no vertices at all** — it builds the
+  shader from `quad` alone, so the gradient's geometry belongs to the
+  shape, not to any contour. That means the whole multi-contour path can
+  be filled in **one** call under `FillRule::Winding`: the inner contour
+  still cancels the outer to winding number zero, so the hole stays a
+  hole, and every contour samples one shared shape-space frame. Painting
+  per contour would have made both mistakes at once — filling the hole in
+  solid *and* restarting the gradient per piece. Group 2 reached the same
+  conclusion from the primitive's signature in `CustomPolygon`; this arm
+  is the harder case only because its contours are **holes in one shape**
+  rather than independent pieces, and that distinction lives entirely in
+  `quad_polygon_multi_path`, which the new primitive reuses unchanged.
+
+  `fill_quad_polygon_path_gradient`'s signature is **untouched** — Group 2
+  transplanted that function verbatim onto their branch so the merge sees
+  identical content on both sides.
+
+  **Verified latent, then verified inert.** Confirmed the premise myself
+  rather than taking it: of **5834** slide/layout/master parts, **4**
+  carry a holed preset and **none** pairs one with an `a:gradFill`/
+  `a:path`. So the change must move no pixel — and 12 of this lane's
+  fixtures, re-rendered by a live binary carrying it, are **byte-identical
+  (sha256) to their pre-change renders**.
+
+  **The byte-identity check nearly produced a false pass, and the way it
+  did is worth recording.** My liveness probe (`xenon render --help`)
+  reported the binary locked — `--help` is simply not a flag that
+  subcommand accepts, so it exits non-zero while the binary is perfectly
+  healthy. Had I believed it, the renders would have looked like they had
+  not run; had I *not* checked and the binary really had been locked, the
+  stale PNGs left in place would have compared byte-identical and
+  **passed for the wrong reason**. Byte-identity is only evidence if the
+  renders actually executed. The comparison now filters to files whose
+  mtime proves they were written this run (12 compared, 5 stale ones
+  excluded rather than silently counted as agreement), and the liveness
+  probe is `xenon render` with no arguments.
+
+  **2. The lane re-ranked on the current metric — and it is exhausted.**
+  Worst fixture is `gslides_068_mixed_alignment_17sl` at **6.24**, and it
+  is a **near-perfect render**: SSIM 0.9791, meanabs 1.497, blurabs
+  0.454, `diff%` 1.10. Side by side the two are the same three lines of
+  text in the same fonts, weights and positions.
+
+  Decomposed against `fidelity.py`'s own formula:
+
+  | term | value | share |
+  |---|---|---|
+  | SSIM | 1.05 | 17% |
+  | blur | 0.91 | 15% |
+  | **mask (coverage/spurious)** | **4.66** | **75%** |
+
+  The slide's ink is **0.771%** of its area, which is failure mode 1 in
+  that tool's own doc comment — on a sparse slide a handful of
+  antialiasing-boundary pixels swing coverage and spurious by tens of
+  percent. **75% of this fixture's score is metric artifact.**
+
+  What residual there is, is **not geometry**. The best whole-pixel shift
+  lifts coverage only 61.33% → 62.43%, so it is not a placement offset;
+  we paint **8171 ink pixels against PowerPoint's 7101**, i.e. ~15%
+  heavier glyphs. That is glyph rasterisation weight — text rendering,
+  not preset geometry, and not this lane.
+
+  **Conclusion: no defect remains in this lane that the current metric
+  can see.** The top of the list is nine `mixed_alignment`/`text_heavy`
+  gslides fixtures with the identical profile (SSIM > 0.978, blurabs
+  < 0.47, mask-dominated), which is one text-rasterisation question, not
+  nine fixtures.
+
 - **Hundred-fifty-ninth run** (branch `fleet/group1`): **`triangle`,
   `rightArrow` and `leftArrow` now resolve their adjustments** instead of
   discarding them — a class of defect the name-based gap survey cannot

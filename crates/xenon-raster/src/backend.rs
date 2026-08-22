@@ -1051,6 +1051,38 @@ pub trait RasterBackend {
         contours: &[Vec<(f32, f32)>],
         gradient: &LinearGradient,
     );
+    /// [`Self::fill_quad_polygon_multi`]'s **path**-gradient sibling —
+    /// the same relationship [`Self::fill_quad_polygon_path_gradient`]
+    /// has to [`Self::fill_quad_polygon`].
+    ///
+    /// Exists because the holed presets were the one place the
+    /// path-gradient pass could not reach by adding a branch. Every other
+    /// paint arm already had a single-contour primitive to delegate to;
+    /// this family had none, so a `donut`/`frame`/`noSmoking`/`funnel`
+    /// authoring `a:gradFill` with an `a:path` fell through to its solid
+    /// colour instead. Found by Group 2 auditing that pass, not by a
+    /// fixture: no corpus fixture pairs a holed preset with a path
+    /// gradient, so this closes a **latent** gap and must move no pixel
+    /// on the current corpus.
+    ///
+    /// **The hole survives here for exactly the reason it survives in
+    /// [`Self::fill_quad_polygon_multi`]**, and it is worth being explicit
+    /// since a gradient makes it tempting to paint per contour:
+    /// [`radial_gradient_shader`] takes **no vertices at all**. It builds
+    /// the shader from `quad` alone, so the gradient's geometry is a
+    /// property of the shape, not of any contour, and every contour
+    /// samples the same shape-space frame. That means the whole
+    /// multi-contour path can be filled in one call under
+    /// `FillRule::Winding` — the inner contour still cancels the outer to
+    /// a winding number of zero, and the hole is still a hole. Painting
+    /// one call per contour would both fill the hole in solid *and*
+    /// restart the gradient per piece.
+    fn fill_quad_polygon_multi_path_gradient(
+        &mut self,
+        quad: &QuadPath,
+        contours: &[Vec<(f32, f32)>],
+        gradient: &PathGradient,
+    );
     /// Stroke the open cubic-Bezier path [`quad_curve_path`] builds —
     /// `crate::scene::PathKind::{CurvedConnector2,CurvedConnector3,
     /// CurvedConnector4,CurvedConnector5}`'s own shared paint entry point
@@ -2819,6 +2851,37 @@ impl RasterBackend for TinySkiaBackend {
             ..Paint::default()
         };
         paint.anti_alias = true;
+        if let Some(sk_path) = quad_polygon_multi_path(quad, contours) {
+            pixmap.fill_path(
+                &sk_path,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
+    fn fill_quad_polygon_multi_path_gradient(
+        &mut self,
+        quad: &QuadPath,
+        contours: &[Vec<(f32, f32)>],
+        gradient: &PathGradient,
+    ) {
+        let Some(pixmap) = self.pixmap.as_mut() else {
+            return;
+        };
+        let Some(shader) = radial_gradient_shader(quad, gradient) else {
+            return;
+        };
+        let mut paint = Paint {
+            shader,
+            ..Paint::default()
+        };
+        paint.anti_alias = true;
+        // One fill of the whole multi-contour path, not one per contour:
+        // see this method's trait doc for why that is what preserves the
+        // hole *and* the single shape-space gradient frame.
         if let Some(sk_path) = quad_polygon_multi_path(quad, contours) {
             pixmap.fill_path(
                 &sk_path,
@@ -4827,6 +4890,74 @@ mod tests {
              filled on top -- no hole, which is exactly the gap \
              fill_quad_polygon_multi exists to close"
         );
+    }
+
+    /// The path-gradient multi fill must satisfy **both** properties at
+    /// once, and the two ways it can fail are opposite mistakes:
+    ///
+    /// 1. Painted one call per contour, the hole fills in solid (and the
+    ///    gradient restarts per piece).
+    /// 2. Falling back to a flat paint loses the gradient entirely --
+    ///    which is the bug this primitive exists to close, since a holed
+    ///    preset with an `a:gradFill`/`a:path` previously dropped to its
+    ///    solid colour.
+    ///
+    /// So this asserts the hole is still a hole *and* that the ring is
+    /// genuinely shaded rather than uniform.
+    #[test]
+    fn fill_quad_polygon_multi_path_gradient_keeps_both_the_hole_and_the_shading() {
+        let contours = ring_contours_fixture();
+        let gradient = PathGradient {
+            stops: vec![
+                GradientStop {
+                    pos: 0,
+                    color: Rgba8::BLACK,
+                },
+                GradientStop {
+                    pos: 100_000,
+                    color: Rgba8::WHITE,
+                },
+            ],
+            path_kind: GradientPathKind::Circle,
+            fill_to_rect: FillToRect {
+                l: 50_000,
+                t: 50_000,
+                r: 50_000,
+                b: 50_000,
+            },
+        };
+
+        let mut backend = TinySkiaBackend::default();
+        // A background no gradient stop can produce, so "the hole shows
+        // through" is distinguishable from "the gradient happens to be
+        // this colour here".
+        const RED: Rgba8 = Rgba8 {
+            r: 255,
+            g: 0,
+            b: 0,
+            a: 255,
+        };
+        backend.begin(40, 40, RED).expect("alloc ok");
+        backend.fill_quad_polygon_multi_path_gradient(&FULL_40, &contours, &gradient);
+        let got = backend.end().expect("end ok");
+
+        // 1. The hole: the centre must still show the background.
+        assert_eq!(
+            px(&got, 20, 20),
+            [255, 0, 0, 255],
+            "the reversed inner contour must still cancel the outer one              to winding number zero -- a gradient paint must not fill              the hole"
+        );
+        // 2. The shading: two points on the ring at different radii must
+        //    differ. A solid fallback would make them identical, which is
+        //    exactly the pre-existing bug.
+        let near = px(&got, 20, 6);
+        let far = px(&got, 20, 1);
+        assert_ne!(
+            near, far,
+            "the ring must be shaded, not flat -- equal samples mean the              gradient was dropped for a solid, the defect this primitive              was added to fix"
+        );
+        // And neither may be the background: the ring is painted.
+        assert_ne!(near, [255, 0, 0, 255], "the ring itself must be filled");
     }
 
     /// Contour *order* must not matter — only direction does. Reversing
