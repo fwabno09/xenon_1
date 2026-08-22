@@ -16,8 +16,9 @@ use xenon_layout::math::{
 use xenon_layout::scene::{ObjectId, ResolvedScene};
 
 use crate::backend::{
-    quad_polygon_device_points, BgFillRect, BgTileInfo, Duotone, GlyphRunPaint, ImageCrop,
-    ImagePaint, LineEndArrows, LinearGradient, PathGradient, QuadPath, RasterBackend, RectPath,
+    quad_polygon_device_points, BgFillRect, BgTileInfo, Duotone, GlyphRunPaint, GradientStop,
+    ImageCrop, ImagePaint, LineEndArrows, LinearGradient, PathGradient, QuadPath, RasterBackend,
+    RectPath,
     Rgba8, RgbaBuf, ShadowPaint, SoftEdgePaint, StrokeStyle, TextDecoration, TinySkiaBackend,
 };
 use crate::raster::RasterError;
@@ -1483,6 +1484,72 @@ fn paint_scene(
                 }
                 if let Some(stroke) = stroke {
                     backend.stroke_quad_polygon(&quad, &points, stroke, width_px, style);
+                }
+            }
+            PathKind::Teardrop { .. } => {
+                // Corpus sweep phase 2 batch 8 (`lo_sd_tdf114848.pptx`
+                // slide 6's "Teardrop 8"). One contour mixing three
+                // quarter arcs with two flattened `quadBezTo`s, so it
+                // routes through the ordinary single-contour polygon
+                // primitives — no curve primitive needed, since the
+                // backend takes vertex lists (`PathKind::teardrop_points`).
+                let (w, h) = src.local_ext;
+                let points = kind.teardrop_points(w, h).unwrap_or_default();
+                if let Some(image) = &image {
+                    backend.fill_quad_polygon_image(&quad, &points, image);
+                } else if let Some(gradient) = gradient {
+                    backend.fill_quad_polygon_gradient(&quad, &points, gradient);
+                } else if let Some(path_gradient) = path_gradient {
+                    backend.fill_quad_polygon_path_gradient(&quad, &points, path_gradient);
+                } else if let Some(fill) = fill {
+                    backend.fill_quad_polygon(&quad, &points, fill);
+                }
+                if let Some(stroke) = stroke {
+                    backend.stroke_quad_polygon(&quad, &points, stroke, width_px, style);
+                }
+            }
+            PathKind::Can { .. } => {
+                // Corpus sweep phase 2 batch 8 (`lo_sd_tdf114848.pptx`
+                // slide 6's "Can 14"): body then `fill="lighten"` lid.
+                //
+                // Three separate `<a:path>` **elements**, so these are
+                // independent overlays painted as separate backend calls
+                // — the technique `FlowChartMagneticDisk` uses — and
+                // emphatically *not* `fill_quad_polygon_multi`, under
+                // which the lid would subtract from the body instead of
+                // covering it (`PathKind::can_faces` states the rule).
+                //
+                // The lid inherits whatever fill the shape resolved, and
+                // on the driving fixture that is a **gradient** from the
+                // theme style, not a solid — hence `path_shade_gradient`
+                // beside `path_shade_fill`. Measured: PowerPoint paints
+                // that lid `#C3DC91` where the body gradient is `#9BC547`
+                // at the same height, which is exactly `lighten` of it.
+                let (w, h) = src.local_ext;
+                if let Some(faces) = kind.can_faces(w, h) {
+                    const TIERS: [PathShadeTier; 2] =
+                        [PathShadeTier::Norm, PathShadeTier::Lighten];
+                    for (face, tier) in faces.iter().zip(TIERS) {
+                        if let Some(image) = &image {
+                            backend.fill_quad_polygon_image(&quad, face, image);
+                        } else if let Some(gradient) = gradient {
+                            backend.fill_quad_polygon_gradient(
+                                &quad,
+                                face,
+                                &path_shade_gradient(gradient, tier),
+                            );
+                        } else if let Some(fill) = fill {
+                            backend.fill_quad_polygon(&quad, face, path_shade_fill(fill, tier));
+                        }
+                    }
+                    if let Some(stroke) = stroke {
+                        // Sub-path 3 is stroke-only and traces both rims
+                        // plus the two sides; stroking each face gives
+                        // the same visible outline.
+                        for face in &faces {
+                            backend.stroke_quad_polygon(&quad, face, stroke, width_px, style);
+                        }
+                    }
                 }
             }
             PathKind::Bevel { .. } => {
@@ -3701,6 +3768,31 @@ fn path_shade_fill(fill: Rgba8, tier: PathShadeTier) -> Rgba8 {
         g,
         b,
         a: fill.a,
+    }
+}
+
+/// [`path_shade_fill`] for a gradient-filled shape: the same tier applied
+/// to every stop, leaving positions and angle untouched.
+///
+/// Needed because a shaded sub-path inherits whatever fill the *shape*
+/// resolved, which is not always solid. `can`'s driving fixture is
+/// exactly that case — `lo_sd_tdf114848.pptx` slide 6's "Can 14" carries
+/// no `<a:spPr>` fill at all and picks up a vertical gradient from its
+/// theme style, so its `fill="lighten"` lid has to lighten a *gradient*.
+/// Confirmed against the export: PowerPoint paints that lid `#C3DC91`
+/// where the body gradient is `#9BC547` at the same height, and
+/// `lighten` of the latter is exactly the former.
+fn path_shade_gradient(gradient: &LinearGradient, tier: PathShadeTier) -> LinearGradient {
+    LinearGradient {
+        stops: gradient
+            .stops
+            .iter()
+            .map(|s| GradientStop {
+                color: path_shade_fill(s.color, tier),
+                ..*s
+            })
+            .collect(),
+        angle_60000ths: gradient.angle_60000ths,
     }
 }
 

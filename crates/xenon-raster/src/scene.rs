@@ -763,6 +763,57 @@ pub enum PathKind {
         /// `pin 0 adj2 maxAdj2`, `maxAdj2 = */ 100000 w ss`.
         adj2: i32,
     },
+    /// `prstGeom prst="can"` — an upright cylinder: a body whose top and
+    /// bottom are elliptical, plus a `fill="lighten"` lid.
+    ///
+    /// **Three separate `<a:path>` elements**, so — unlike
+    /// [`Self::Donut`] and friends, whose holes are several `moveTo`
+    /// inside *one* path — these are independent overlays and must be
+    /// painted as separate backend calls, not one winding path. The
+    /// distinction matters: routed through a shared nonzero fill, the lid
+    /// would subtract from the body instead of covering it.
+    ///
+    /// `y1 = */ ss a 200000` (default `adj` `25000`, `pin 0 adj maxAdj`
+    /// with `maxAdj = */ 50000 h ss`) is the rim ellipse's vertical
+    /// semi-axis and carries an `ss = min(w,h)` cross term. Both rim
+    /// ellipses share radii `(wd2, y1)`; the top is centred `y1` below
+    /// the top edge and the bottom `y1` above the bottom edge.
+    ///
+    /// Body: the top rim's **lower** arc, down the right side, the bottom
+    /// rim's **lower** arc, and close. Lid: the top rim as a full
+    /// ellipse, painted over the body in the lightened fill — which is
+    /// why the body's own top boundary is the lower arc rather than the
+    /// upper one.
+    Can {
+        /// ECMA's `adj`, raw Pct1000 (default `25000`), the rim ellipse's
+        /// depth as a fraction of `ss`.
+        adj: i32,
+    },
+    /// `prstGeom prst="teardrop"` — a circle with one quadrant drawn out
+    /// into a point, like a map pin rotated 45°.
+    ///
+    /// One `<a:path>`, one `moveTo`: a single contour of three quarter
+    /// arcs plus **two `quadBezTo` segments** that form the point. Those
+    /// quadratics are flattened into chords by the same de Casteljau
+    /// sampling the arcs already use, so this needs no curve primitive —
+    /// `crate::backend`'s path builders take vertex lists and the whole
+    /// outline stays one polyline.
+    ///
+    /// `a = pin 0 adj 200000` (default `100000`), then
+    /// `tw = wd2·√2`, `sw = */ tw a 100000`, and
+    /// `dx1 = cos sw 2700000` = `sw·cos45°`. At the default `a`, those
+    /// collapse exactly: `dx1 = wd2·√2·cos45° = wd2`, so the point lands
+    /// on `(r, t)` — the box's own top-right corner — and both
+    /// quadratics degenerate to straight lines (their control points
+    /// become collinear with their endpoints). A larger `adj` pushes the
+    /// point outside the box and the curves become genuinely curved,
+    /// which is why they are flattened properly rather than emitted as
+    /// the two line segments the default alone would justify.
+    Teardrop {
+        /// ECMA's `adj`, raw Pct1000 (default `100000`), how far the
+        /// point is drawn out; `pin 0 adj 200000`.
+        adj: i32,
+    },
     /// `prstGeom prst="bevel"` — a rectangle with a raised 3-D bevelled
     /// rim: a flat centre face plus four mitred trapezoids, each shaded a
     /// different amount to fake directional lighting.
@@ -1306,6 +1357,14 @@ const TABLE_STEP_60K: i32 = 15_000;
 /// arc's radius.
 const ARC_MAX_STEP_60K: i32 = 180_000;
 
+/// How many chords [`PathKind::push_quad_bezier`] flattens one
+/// `quadBezTo` into. A quadratic's own chord deviation is bounded by
+/// `1/(8n²)` of its control-polygon span, so `16` holds it under
+/// `5e-4` of the shape's half-extent — comparable to
+/// [`ARC_MAX_STEP_60K`]'s own arc bound, and well under a pixel at any
+/// size this corpus authors.
+const QUAD_BEZ_SEGMENTS: i32 = 16;
+
 /// One point of an elliptical arc in the shared centered `[-1,1]^2` local
 /// frame, resolving DrawingML's *true angle* → *parametric angle*
 /// conversion in closed form.
@@ -1572,6 +1631,11 @@ impl PathKind {
             // Five separately-shaded faces, not one outline — see
             // [`Self::bevel_faces`].
             | PathKind::Bevel { .. }
+            // Two independent overlays, not one outline — see
+            // [`Self::can_faces`]; and a single flattened contour mixing
+            // arcs with quadratics — see [`Self::teardrop_points`].
+            | PathKind::Can { .. }
+            | PathKind::Teardrop { .. }
             // `adj`-driven edge insets, four of the five carrying an
             // `ss = min(w,h)` cross term — see
             // [`Self::inset_polygon_points`].
@@ -2408,6 +2472,135 @@ impl PathKind {
             }
             _ => None,
         }
+    }
+
+    /// Flatten one quadratic Bezier into chords, appending everything
+    /// after the start point (which the caller has already emitted).
+    ///
+    /// The quadratic counterpart of [`ellipse_arc_local`], and used the
+    /// same way: `crate::backend`'s path builders take vertex lists, so a
+    /// `quadBezTo` becomes a short polyline rather than needing a curve
+    /// primitive. [`QUAD_BEZ_SEGMENTS`] chords bound the deviation at
+    /// `1/(8·n²)` of the control polygon's own span — under a
+    /// hundredth of a pixel at any size this corpus authors.
+    fn push_quad_bezier(out: &mut Vec<(f32, f32)>, p0: (f32, f32), c: (f32, f32), p1: (f32, f32)) {
+        for k in 1..=QUAD_BEZ_SEGMENTS {
+            let t = f64::from(k) / f64::from(QUAD_BEZ_SEGMENTS);
+            let mt = 1.0 - t;
+            // de Casteljau, written out: B(t) = (1-t)^2 P0 + 2(1-t)t C + t^2 P1.
+            let (a, b, cc) = (mt * mt, 2.0 * mt * t, t * t);
+            #[allow(clippy::cast_possible_truncation)]
+            out.push((
+                (a * f64::from(p0.0) + b * f64::from(c.0) + cc * f64::from(p1.0)) as f32,
+                (a * f64::from(p0.1) + b * f64::from(c.1) + cc * f64::from(p1.1)) as f32,
+            ));
+        }
+    }
+
+    /// [`Self::Teardrop`]'s single closed outline, in the shared centered
+    /// `[-1,1]^2` local frame. `None` for every other kind or a
+    /// degenerate box.
+    ///
+    /// Every guide is a fraction of `w` or of `h` independently — `tw`
+    /// scales `wd2`, `th` scales `hd2`, and the `cos`/`sin` at `45°` hit
+    /// each axis separately — so there is **no `ss` cross term** and the
+    /// local outline depends only on `adj`. It still takes `w`/`h` to
+    /// share the accessor shape of its neighbours; the arguments cancel,
+    /// exactly as they do for [`Self::DiagStripe`].
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn teardrop_points(self, w: i64, h: i64) -> Option<Vec<(f32, f32)>> {
+        let PathKind::Teardrop { adj } = self else {
+            return None;
+        };
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        // `a = pin 0 adj 200000`; `sw = */ (wd2*sqrt2) a 100000`;
+        // `dx1 = cos sw 2700000`. In the local frame `wd2` is 1, so the
+        // point's own x is `sqrt2 * (a/100000) * cos45 = a/100000`
+        // exactly -- and likewise for y. `cos45 * sqrt2 == 1` is exact
+        // here rather than a rounded table product, the same argument
+        // `hexagon_points` makes for its own `h/2`.
+        let a = f64::from(adj.clamp(0, 200_000)) / 100_000.0;
+        let (px, py) = (a as f32, -(a as f32));
+        // Quarter-arc corners of the inscribed ellipse, in the local
+        // frame: left, top, right, bottom.
+        let mut pts = ellipse_arc_local(1.0, 1.0, 1.0, 1.0, HALF_TURN_60K, 5_400_000);
+        // Two `quadBezTo`s to the point and back. Controls are the
+        // source's `(x2,t)` and `(r,y2)`, i.e. the midpoints between the
+        // arc ends and the point along each axis.
+        let top = (0.0_f32, -1.0_f32);
+        Self::push_quad_bezier(&mut pts, top, ((0.0 + px) / 2.0, -1.0), (px, py));
+        Self::push_quad_bezier(&mut pts, (px, py), (1.0, (0.0 + py) / 2.0), (1.0, 0.0));
+        // Right -> bottom -> left, closing the circle.
+        pts.extend(ellipse_arc_local(1.0, 1.0, 1.0, 1.0, 0, 5_400_000));
+        pts.extend(ellipse_arc_local(1.0, 1.0, 1.0, 1.0, 5_400_000, 5_400_000));
+        Some(pts)
+    }
+
+    /// [`Self::Can`]'s two filled sub-paths, in the order its own
+    /// `<a:pathLst>` declares them: **body** then **lid**. `None` for
+    /// every other kind or a degenerate box.
+    ///
+    /// These are separate `<a:path>` elements, so `crate::render` paints
+    /// them as independent overlays — the lid covers the body rather than
+    /// subtracting from it. The lid takes `fill="lighten"`.
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    pub fn can_faces(self, w: i64, h: i64) -> Option<[Vec<(f32, f32)>; 2]> {
+        let PathKind::Can { adj } = self else {
+            return None;
+        };
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let (wf, hf) = (w as f64, h as f64);
+        let ss = wf.min(hf);
+        // `maxAdj = */ 50000 h ss`, `a = pin 0 adj maxAdj`,
+        // `y1 = */ ss a 200000`.
+        let a = f64::from(adj).clamp(0.0, 50_000.0 * hf / ss);
+        let y1 = ss * a / 200_000.0;
+        // Both rim ellipses: radii `(wd2, y1)`, i.e. local `(1, 2*y1/h)`;
+        // centred `y1` from the top and bottom edges respectively.
+        let ry = 2.0 * y1 / hf;
+        let (cy_top, cy_bot) = ((ry - 1.0) as f32, (1.0 - ry) as f32);
+        let (wd2, hr) = (wf / 2.0, y1);
+        // Body: the top rim's lower arc (`stAng=cd2 swAng=-cd2` runs
+        // 180 -> 90 -> 0, i.e. through the bottom), down the right side,
+        // then the bottom rim's lower arc, and close up the left.
+        let mut body = ellipse_arc_local_at(
+            wd2,
+            hr,
+            1.0,
+            ry,
+            0.0,
+            cy_top,
+            HALF_TURN_60K,
+            -HALF_TURN_60K,
+        );
+        body.extend(ellipse_arc_local_at(
+            wd2,
+            hr,
+            1.0,
+            ry,
+            0.0,
+            cy_bot,
+            0,
+            HALF_TURN_60K,
+        ));
+        // Lid: the top rim as a full ellipse.
+        let lid = ellipse_arc_local_at(
+            wd2,
+            hr,
+            1.0,
+            ry,
+            0.0,
+            cy_top,
+            HALF_TURN_60K,
+            FULL_TURN_60K,
+        );
+        Some([body, lid])
     }
 
     /// [`Self::Bevel`]'s five filled faces, in the shared centered
@@ -4779,6 +4972,70 @@ mod tests {
         assert!(
             (wide_open - 0.95).abs() < 1e-2,
             "wide box: ss is h, so 1 - 2*(h/20)/(2h) = 0.95, got {wide_open}"
+        );
+    }
+
+    /// At the default `adj` the guide chain collapses exactly:
+    /// `sw·cos45° = wd2·√2·cos45° = wd2`, so the point lands **on the
+    /// box's top-right corner** and both quadratics degenerate to
+    /// straight lines. Pins that exact cancellation — an implementation
+    /// that carried `√2` and `cos45°` as separately-rounded table values
+    /// would land a few millionths off and this asserts it does not.
+    #[test]
+    fn teardrop_default_point_lands_exactly_on_the_box_corner() {
+        for (w, h) in [(1_000_i64, 1_000_i64), (1_357_322, 1_285_884)] {
+            let pts = PathKind::Teardrop { adj: 100_000 }
+                .teardrop_points(w, h)
+                .expect("outline");
+            assert!(
+                pts.iter()
+                    .any(|&(x, y)| (x - 1.0).abs() < 1e-6 && (y + 1.0).abs() < 1e-6),
+                "at {w}x{h} the default point must sit exactly on (1,-1)"
+            );
+            for &(x, y) in &pts {
+                assert!(
+                    (-1.001..=1.001).contains(&x) && (-1.001..=1.001).contains(&y),
+                    "teardrop vertex ({x}, {y}) escapes its box"
+                );
+            }
+        }
+        // A larger adj deliberately pushes the point outside the box --
+        // ECMA pins at 200000, not at the box edge.
+        let far = PathKind::Teardrop { adj: 200_000 }
+            .teardrop_points(1_000, 1_000)
+            .expect("outline");
+        assert!(
+            far.iter().any(|&(x, _)| x > 1.5),
+            "adj above the neutral 100000 must push the point outside"
+        );
+    }
+
+    /// The body must stop at the top rim's **lower** arc, leaving the lid
+    /// to cover the rest — that split is why the lid reads as a lit
+    /// surface rather than a seam. Asserted as: the body's topmost vertex
+    /// sits at the rim ellipse's centre height, while the lid reaches a
+    /// full `ry` above it.
+    #[test]
+    fn can_body_stops_at_the_rim_centre_and_the_lid_covers_the_rest() {
+        let [body, lid] = PathKind::Can { adj: 25_000 }
+            .can_faces(857_256, 1_714_512)
+            .expect("faces");
+        let body_top = body.iter().fold(f32::MAX, |m, &(_, y)| m.min(y));
+        let lid_top = lid.iter().fold(f32::MAX, |m, &(_, y)| m.min(y));
+        assert!(
+            lid_top < body_top - 1e-3,
+            "the lid must reach above the body's own top ({lid_top} vs {body_top})"
+        );
+        // ss = w here, so y1 = w*25000/200000 = w/8 and ry = 2*y1/h.
+        #[allow(clippy::cast_precision_loss)]
+        let ry = 2.0 * (857_256.0_f64 / 8.0) / 1_714_512.0;
+        assert!(
+            (f64::from(lid_top) - (f64::from(body_top) - ry)).abs() < 1e-3,
+            "the lid must clear the body's top by exactly one rim semi-axis"
+        );
+        assert!(
+            body.iter().any(|&(_, y)| y > 0.99),
+            "the body must reach the bottom edge"
         );
     }
 

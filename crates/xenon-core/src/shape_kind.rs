@@ -204,6 +204,16 @@ pub fn preset_name_kind(prst: &str, av_lst_text: &str) -> PathKind {
         // `adj`-driven insets from the box edges. Four carry an
         // `ss = min(w,h)` cross term; see `xenon_raster::scene::PathKind::
         // inset_polygon_points` for the per-preset derivation.
+        // Batch 8: the last two on that fixture's slide 6. `can`'s three
+        // `<a:path>` elements are independent overlays (its lid covers
+        // the body rather than subtracting from it); `teardrop`'s single
+        // path mixes arcs with `quadBezTo`, flattened like the arcs.
+        "can" => PathKind::Can {
+            adj: extract_adj_guide_value(text).unwrap_or(CAN_DEFAULT_ADJ),
+        },
+        "teardrop" => PathKind::Teardrop {
+            adj: extract_adj_guide_value(text).unwrap_or(TEARDROP_DEFAULT_ADJ),
+        },
         // Batch 7: `bevel`'s sub-paths differ by ECMA `ST_PathFillMode`
         // shading tier rather than by geometry -- see
         // `xenon_raster::render::path_shade_fill` for those tiers'
@@ -509,6 +519,19 @@ const BLOCK_ARC_DEFAULT_I_ST_ANG: i32 = 0;
 /// as a fraction of `ss`, the same unit and `pin 0 adj 50000` bound
 /// [`DONUT_DEFAULT_ADJ`] uses, and the same value.
 const BLOCK_ARC_DEFAULT_ADJ3: i32 = 25_000;
+
+/// `can`'s own `adj` default (`val 25000`) — the rim ellipse's depth as
+/// a fraction of `ss`, via `y1 = */ ss a 200000` (note the `200000`, so
+/// the default gives a semi-axis of `ss/8`, not `ss/4`). Its ceiling is
+/// the derived `maxAdj = */ 50000 h ss`, not a fixed `50000`.
+const CAN_DEFAULT_ADJ: i32 = 25_000;
+
+/// `teardrop`'s own `adj` default (`val 100000`) — how far the point is
+/// drawn out. Unusually, `100000` is the *neutral* value here rather
+/// than a maximum (`pin 0 adj 200000`): at the default the point lands
+/// exactly on the box's top-right corner, and larger values push it
+/// outside the box.
+const TEARDROP_DEFAULT_ADJ: i32 = 100_000;
 
 /// `bevel`'s own `adj` default (`val 12500`) — the raised rim's width as
 /// a fraction of `ss`, `pin 0 adj 50000`. The same value and unit

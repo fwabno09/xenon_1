@@ -4,6 +4,75 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-forty-eighth run** (branch `fleet/group1`): `teardrop` and
+  `can` — **every `prstGeom` gap on `lo_sd_tdf114848` slide 6 is now
+  closed** (all 16 shapes), and the residual there is no longer preset
+  geometry at all.
+
+  **Measured**: slide 6 score 4.11 → **4.07**, SSIM 0.9451 → 0.9460,
+  threshold 6.236% → 6.100%. Cumulative across this agent's batches:
+  **12.58 → 4.07**, SSIM 0.8384 → 0.9460.
+
+  **A split signal, investigated rather than dismissed.** meanabs rose
+  `3.853 → 3.934` and spurious `7.15% → 7.18%` while the other four
+  measures improved. Per this branch's own rule ("a split signal is a
+  reason to look at the image, not a licence to dismiss the metric"),
+  a per-shape mean-abs-error table over slide 6 localised it:
+
+  | shape | err | shape | err |
+  |---|---|---|---|
+  | `pie` | 35.6 | `halfFrame` | 4.6 |
+  | `pentagon` | 34.5 | `can` | 3.7 |
+  | `teardrop` | 14.8 | `bevel` | 3.1 |
+  | `plaque` | 9.9 | `blockArc` | 2.2 |
+
+  `teardrop`'s outline is **exactly right** (verified against the crop);
+  its 14.8 is the grey rectangle `paint_outer_shadow` paints for every
+  polygon kind, newly exposed because the shape no longer fills its own
+  bounding box. Identical to what `pie` and `pentagon` show. So the
+  metric moved for a correct change, and the cause is the pre-existing,
+  documented, out-of-lane shadow defect — not a regression.
+
+  **That now quantifies the shadow ticket.** The three shapes carrying a
+  drop shadow (`pie` 35.6, `pentagon` 34.5, `teardrop` 14.8) sum to ~85
+  of slide 6's residual, while every other shape sits between 1.5 and
+  10. Fixing `paint_outer_shadow` to follow the polygon silhouette — its
+  own doc comment already scopes the limitation, and
+  `polygon_offset_geometry`/`offset_polygon` already exist for soft edges
+  — is now demonstrably the single highest-value remaining item on this
+  fixture, worth more than the whole rest of the slide combined.
+
+  **`can` validated the shade-tier abstraction by stressing it.** Its
+  `fill="lighten"` lid inherits the shape's resolved fill, and on this
+  fixture that is a **gradient** from the theme style, not a solid — so
+  `path_shade_gradient` applies the tier per stop. Confirmed against the
+  export: PowerPoint paints the lid `#C3DC91` where the body gradient is
+  `#9BC547` at the same height, exactly `lighten` of it. Measured
+  end-to-end the lid centre is pixel-exact and every other sample within
+  2/255. Its three `<a:path>` **elements** are independent overlays, so
+  it paints via separate backend calls, never
+  `fill_quad_polygon_multi` — under a shared winding rule the lid would
+  subtract from the body. (That is the same distinction Group 2
+  established for `custGeom`, and it cross-checks this branch's routing:
+  every shape sent through the multi-contour fill here — `donut`,
+  `frame`, `noSmoking`, `funnel` — is one `<path>` with 2–3 `moveTo`s,
+  while `bevel` (6 elements) and `can` (3) take independent calls.)
+
+  **`teardrop` needed no curve subsystem.** Its two `quadBezTo` segments
+  flatten by de Casteljau into the same polyline the arcs already
+  produce ([`QUAD_BEZ_SEGMENTS`] = 16, deviation under `5e-4` of the
+  half-extent). Worth stating plainly because general `custGeom` curve
+  support *is* a large separate piece: this is reuse of existing
+  flattening, not a down-payment on that.
+
+  At the default `adj` its guide chain collapses exactly —
+  `sw·cos45° = wd2·√2·cos45° = wd2` — so the point lands *on* the box
+  corner and both quadratics degenerate to straight lines;
+  `teardrop_default_point_lands_exactly_on_the_box_corner` pins that
+  cancellation at two aspect ratios and also checks that `adj > 100000`
+  pushes the point outside the box, since `100000` is the neutral value
+  here rather than a maximum.
+
 - **Hundred-forty-seventh run** (branch `fleet/group1`): the
   **`ST_PathFillMode` shade-tier resolver**, with `bevel` as its first
   consumer — plus closing the `path_gradient` gap on the seven arms that
