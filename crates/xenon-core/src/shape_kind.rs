@@ -204,6 +204,11 @@ pub fn preset_name_kind(prst: &str, av_lst_text: &str) -> PathKind {
         // `adj`-driven insets from the box edges. Four carry an
         // `ss = min(w,h)` cross term; see `xenon_raster::scene::PathKind::
         // inset_polygon_points` for the per-preset derivation.
+        // Batch 6: `funnel` carries no `avLst` at all -- the only preset
+        // this module maps with nothing adjustable -- so it takes no
+        // parameter, despite being the most involved geometry here (three
+        // off-centre ellipses, see `xenon_raster::scene::PathKind::Funnel`).
+        "funnel" => PathKind::Funnel,
         // Batch 5: two more arc-bearing presets, both single-contour.
         // `blockArc` shares `pie`'s angle-guide idiom (its `adj1`/`adj2`
         // are 60000ths of a degree, not Pct1000) and adds a `ss`-fraction

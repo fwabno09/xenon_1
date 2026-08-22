@@ -4,6 +4,54 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-forty-sixth run** (branch `fleet/group1`): `funnel` — a
+  deliberately **partial** fix, and the reason is structural, not
+  incidental.
+
+  **Measured** on `Test_Examples/pptx/lo_oox_tdf144742_funnel.pptx`
+  (GT at `scratchpad/sweep_r6/ppt_png/`): score 22.48 → **12.28**, SSIM
+  0.7384 → 0.8928, threshold 33.205% → 16.899%, meanabs 52.394 →
+  **24.547**, spurious 62.60% → 45.67%.
+
+  **The halving is the finding.** That fixture authors the same shape
+  **twice, side by side** — once as `prstGeom prst="funnel"` and once as
+  an `a:custGeom` built from `arcTo` segments. Both are `3600000` square
+  and identical in the export. So meanabs falling from 52.394 to 24.547,
+  and threshold from 33.2% to 16.9%, is not a coincidence: it is one of
+  two identical shapes going from a solid bounding box to essentially
+  pixel-faithful. The residual is almost entirely the `custGeom` twin,
+  which still paints a solid rectangle. **That half is blocked on the
+  guide-formula evaluator (App K B.9) plus `custGeom` curved-segment
+  support — neither of which is this agent's, and the evaluator is
+  Group 2's current ticket.** No amount of preset work moves it.
+
+  **Geometry.** `funnel` is the only preset in this sweep with **no
+  `avLst` at all**, and simultaneously the most involved: three
+  *off-centre* ellipses with three different radii pairs — mouth rim
+  `(wd2, hd4)` at local `(0,-0.5)`, spout `(wd2/4, hd4/4)` at local
+  `(0,0.875)`, and the mouth opening `(wd2-d, hd4-d)` concentric with the
+  rim, `d = */ ss 1 20`. It is therefore the first real consumer of
+  `ellipse_arc_local_at`, added last run for `plaque`: every earlier arc
+  preset happened to be concentric with its box.
+
+  A judgement worth recording, because it splits within one shape: the
+  rim and spout have **constant local radii at every aspect ratio**
+  (`hd4` is always `h/4`, so their local radii are exactly `(1, 0.5)` and
+  `(0.25, 0.125)`), while the mouth opening does **not**, because `d`
+  carries the `ss = min(w,h)` cross term. Same shape, both answers.
+  `funnel_rim_is_aspect_invariant_but_its_opening_is_not` pins both at
+  once by comparing a square box against a 2:1 one and asserting the rim
+  stays at `1.0` while the opening moves `0.9 → 0.95`.
+
+  The taper angle `da = at2 t1 t2` is the true direction of parametric
+  `8°` on the rim ellipse, so it too is aspect-dependent, and resolves
+  through the same table-scanning `at2_60k` `noSmoking` introduced.
+
+  **No regressions**: `lo_sd_tdf114848` slides 3 and 6 re-rendered with
+  this binary score 9.53 and 4.40, bit-identical to last run — the
+  `ellipse_arc_local` → `ellipse_arc_local_at` delegation introduced no
+  drift.
+
 - **Hundred-forty-fifth run** (branch `fleet/group1`): corpus sweep phase
   2, fifth batch — `blockArc` and `plaque`, the two **single-contour**
   members of the arc family.
