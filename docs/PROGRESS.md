@@ -18,15 +18,30 @@
   in a shell loop on this contended Windows sandbox — ~3s per
   `basename(1)` — not the renderer.)
 
+  **Group baseline (all 95, full resolution, `fidelity.py` metrics):
+  mean SSIM 0.9955 | mean coverage 90.15% | mean abs 0.324 | mean
+  diff% 0.311.**
+
   **One root cause explains essentially the whole group.** Ranked
   worst-first by the fleet's composite score, the ordering is a clean
-  function of *how much text slide 1 carries*, nothing else:
-  `r(score, chars-in-<a:t>) = +0.887`, `r(SSIM, chars) = -0.939`
-  (n=59 measured at full res). The four zero-text fixtures
-  (`gslides_0{03,13,23,33}_shape_gallery_*`) score **0.11 / SSIM
-  0.9994 / coverage 99.89%**; 1-40 chars → mean score 5.77; 40-90 →
-  11.15; 90+ → 14.42. Worst overall is
-  `gslides_068_mixed_alignment_17sl` at score 19.96 / SSIM 0.9791 /
+  function of *how much text slide 1 carries*, nothing else — measured
+  over all 95 at full res: `r(score, chars-in-<a:t>) = +0.928`,
+  `r(SSIM, chars) = -0.958`, `r(coverage, chars) = -0.893`. Text
+  quantity alone accounts for ~86% of the variance in the composite
+  score (r² = 0.861). By bucket:
+
+  | chars on slide 1 | n  | mean score | mean SSIM | mean coverage |
+  |------------------|----|------------|-----------|---------------|
+  | 0                | 38 |   0.06     |  0.9998   |    99.97%     |
+  | 1-39             | 29 |   5.74     |  0.9974   |    90.52%     |
+  | 40-89            |  9 |  11.15     |  0.9947   |    80.62%     |
+  | 90+              | 19 |  14.30     |  0.9847   |    74.47%     |
+
+  **38 of the 95 fixtures carry no text on slide 1 at all and are
+  essentially pixel-exact** (SSIM 0.9998, coverage 99.97%, meanabs
+  0.008) — the engine's shape, fill, geometry, table and group paths
+  are not the limiting factor anywhere in this corpus. Worst overall
+  is `gslides_068_mixed_alignment_17sl` at score 19.96 / SSIM 0.9791 /
   coverage 63.92% / meanabs 1.497.
 
   **The cause is the bundled font, and it is by design.** These decks'
