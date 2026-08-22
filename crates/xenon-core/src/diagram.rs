@@ -101,7 +101,10 @@ use xenon_xml::rawtree::{RawKind, RawTree};
 
 use crate::image::resolve_embed_bytes;
 use crate::shape_kind::{preset_name_kind, slide_diagram_frames};
-use crate::theme::{resolve_scheme_color_name, ClrMap, ColorScheme};
+use crate::theme::{
+    grad_fill_from_span, resolve_gradient_fill, resolve_scheme_color_name, ClrMap, ColorScheme,
+    GradientFill, ResolvedGradient,
+};
 
 /// One `dsp:sp` of a diagram's embedded drawing part, colors already
 /// resolved (the scheme-name -> [`ResolvedColor`] step happens in
@@ -146,6 +149,20 @@ pub struct ResolvedDiagramShape {
     /// shape's own blip — `false` (never applied) whenever
     /// [`Self::fill_image_bytes`] is `None`.
     pub fill_image_grayscale: bool,
+    /// `dsp:spPr/a:gradFill`, fully resolved through the **same**
+    /// [`crate::theme::resolve_gradient_fill`] an ordinary `p:sp`'s own
+    /// direct `a:gradFill` already resolves through. `None` for a shape
+    /// with no direct `a:gradFill`, or one this engine's disclosed
+    /// linear-only gradient scope does not cover (`a:path` shade, fewer
+    /// than two stops, an unresolvable stop color) — the same "absent,
+    /// never fabricated" posture as [`Self::fill`].
+    ///
+    /// Mutually exclusive with [`Self::fill`] and [`Self::fill_image_bytes`]
+    /// per ECMA's `EG_FillProperties` choice group: a `dsp:sp` authors at
+    /// most one of `a:solidFill`/`a:blipFill`/`a:gradFill` directly under
+    /// `dsp:spPr`, which is exactly why a gradient-filled `dsp:sp`
+    /// previously resolved **no fill at all** and painted nothing.
+    pub gradient: Option<ResolvedGradient>,
     /// `dsp:spPr/a:ln/a:solidFill/a:schemeClr@val`, resolved; `None`
     /// paints no stroke (the raster default-hairline mechanism only
     /// engages for shapes with a stroke color entry).
@@ -260,6 +277,16 @@ pub fn resolve_slide_diagrams(
                     // `text_color` above/below).
                     fill_image_bytes: s.fill_image_bytes,
                     fill_image_grayscale: s.fill_image_grayscale,
+                    // Same "raw here, resolved once `clr_map`/`scheme`
+                    // are in scope" split as `fill`/`line`/`text_color`
+                    // above/below -- the stop colors are `a:schemeClr`
+                    // references carrying `a:tint`/`a:shade`/`a:satMod`
+                    // transform chains, which only `crate::theme`'s own
+                    // resolver can turn into RGB.
+                    gradient: s
+                        .grad_fill
+                        .as_ref()
+                        .and_then(|g| resolve_gradient_fill(g, clr_map, scheme)),
                     line: s
                         .line_scheme
                         .as_deref()
@@ -305,6 +332,7 @@ struct RawDspShape {
     fill_scheme: Option<String>,
     fill_image_bytes: Option<Vec<u8>>,
     fill_image_grayscale: bool,
+    grad_fill: Option<GradientFill>,
     line_scheme: Option<String>,
     font_scheme: Option<String>,
     paragraphs: Vec<Vec<DiagramRun>>,
@@ -431,6 +459,22 @@ fn read_dsp_sp(
     // to apply it to.
     let fill_image_grayscale = fill_image_bytes.is_some()
         && blip.is_some_and(|b| direct_child_by_local(tree, b, b"grayscl").is_some());
+    // Gradient fill: spPr's own DIRECT `a:gradFill` child -- the third
+    // arm of the same `EG_FillProperties` choice group as `solidFill`/
+    // `blipFill` above, and the one PowerPoint's own SmartArt quick
+    // styles reach for constantly (every `a:fillRef idx="3"`-styled node
+    // in a real `dsp:drawing` fallback authors a two-stop
+    // `tint`/`shade`/`satMod` gradient rather than a flat color). The
+    // element's own raw byte span is handed to `crate::theme`'s shared
+    // `a:gsLst`/`a:lin` grammar rather than re-walking it here -- see
+    // `grad_fill_from_span`'s own doc comment. Non-UTF-8 bytes (which a
+    // conformant OOXML part never contains) or a shade path outside the
+    // disclosed linear-only scope degrade to `None`, i.e. exactly the
+    // pre-existing no-fill behavior, never a fabricated color.
+    let grad_fill = direct_child_by_local(tree, sp_pr, b"gradFill")
+        .map(|n| tree.node(n).span)
+        .and_then(|span| std::str::from_utf8(tree.bytes(span)).ok())
+        .and_then(grad_fill_from_span);
     let line_scheme = direct_child_by_local(tree, sp_pr, b"ln")
         .and_then(|ln| direct_child_by_local(tree, ln, b"solidFill"))
         .and_then(|n| scheme_color_name_in(tree, n));
@@ -459,6 +503,7 @@ fn read_dsp_sp(
         fill_scheme,
         fill_image_bytes,
         fill_image_grayscale,
+        grad_fill,
         line_scheme,
         font_scheme,
         paragraphs,
@@ -892,6 +937,65 @@ mod tests {
         assert_eq!(shapes.len(), 1);
         assert_eq!(shapes[0].fill_image_bytes, None);
         assert!(!shapes[0].fill_image_grayscale);
+    }
+
+    /// Byte-for-byte the driving fixture's own **first** `dsp:sp`
+    /// (`Test_Examples/pptx/lo_sd_tdf125551.pptx` slide 1's own
+    /// `ppt/diagrams/drawing2.xml`), confirming the exact gap this ticket
+    /// closes: `spPr`'s direct fill child is `a:gradFill`, so neither
+    /// `a:solidFill` nor `a:blipFill` is present and the shape resolved
+    /// **no fill at all** before this change.
+    const GRAD_FILL_DRAWING_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<dsp:drawing xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" xmlns:dsp="http://schemas.microsoft.com/office/drawing/2008/diagram" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><dsp:spTree><dsp:sp modelId="{16523CB8-CA76-5F4B-AF63-C7EE6077DE76}"><dsp:nvSpPr><dsp:cNvPr id="0" name=""/><dsp:cNvSpPr/></dsp:nvSpPr><dsp:spPr><a:xfrm rot="5400000"><a:off x="-181300" y="182575"/><a:ext cx="1208666" cy="846066"/></a:xfrm><a:prstGeom prst="chevron"><a:avLst/></a:prstGeom><a:gradFill rotWithShape="0"><a:gsLst><a:gs pos="0"><a:schemeClr val="accent1"><a:hueOff val="0"/><a:satOff val="0"/><a:lumOff val="0"/><a:alphaOff val="0"/><a:tint val="100000"/><a:shade val="100000"/><a:satMod val="130000"/></a:schemeClr></a:gs><a:gs pos="100000"><a:schemeClr val="accent1"><a:hueOff val="0"/><a:satOff val="0"/><a:lumOff val="0"/><a:alphaOff val="0"/><a:tint val="50000"/><a:shade val="100000"/><a:satMod val="350000"/></a:schemeClr></a:gs></a:gsLst><a:lin ang="16200000" scaled="0"/></a:gradFill><a:ln w="9525" cap="flat" cmpd="sng" algn="ctr"><a:solidFill><a:schemeClr val="accent1"><a:hueOff val="0"/><a:satOff val="0"/><a:lumOff val="0"/><a:alphaOff val="0"/></a:schemeClr></a:solidFill><a:prstDash val="solid"/></a:ln></dsp:spPr><dsp:style><a:lnRef idx="1"><a:scrgbClr r="0" g="0" b="0"/></a:lnRef><a:fillRef idx="3"><a:scrgbClr r="0" g="0" b="0"/></a:fillRef><a:effectRef idx="2"><a:scrgbClr r="0" g="0" b="0"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="lt1"/></a:fontRef></dsp:style></dsp:sp></dsp:spTree></dsp:drawing>"#;
+
+    #[test]
+    fn dsp_shapes_in_drawing_reads_a_direct_grad_fills_stops_and_axis() {
+        let tree = RawTree::parse(GRAD_FILL_DRAWING_XML, &XmlLimits::default()).expect("parses");
+        let (package, drawing_part_name) = package_with_drawing_and_one_image(b"unused");
+        let shapes = dsp_shapes_in_drawing(&tree, &package, drawing_part_name);
+        assert_eq!(shapes.len(), 1);
+        let s = &shapes[0];
+        assert_eq!(s.off_emu, (-181300, 182575));
+        assert_eq!(s.ext_emu, (1208666, 846066));
+        assert_eq!(s.prst.as_deref(), Some("chevron"));
+        assert_eq!(
+            s.fill_scheme, None,
+            "a:gradFill is the direct fill child here -- a:solidFill/\
+             a:blipFill/a:gradFill are mutually exclusive"
+        );
+        assert_eq!(s.fill_image_bytes, None);
+        let grad = s.grad_fill.as_ref().expect("the direct a:gradFill parses");
+        assert_eq!(grad.stops.len(), 2, "a:gsLst authors exactly two a:gs");
+        assert_eq!(grad.stops[0].pos, 0);
+        assert_eq!(grad.stops[1].pos, 100_000);
+        assert_eq!(
+            grad.angle_60000ths, 16_200_000,
+            "a:lin@ang verbatim (270 deg, 60000ths clockwise from 3 o'clock)"
+        );
+        assert_eq!(
+            s.line_scheme.as_deref(),
+            Some("accent1"),
+            "the a:ln-nested schemeClr is unaffected by the fill kind"
+        );
+    }
+
+    #[test]
+    fn dsp_shapes_grad_fill_absent_stays_none_never_fabricated() {
+        // A `dsp:sp` whose only fill is a plain `a:solidFill` must not
+        // grow a gradient, and one whose `a:gradFill` has a single stop
+        // is outside the disclosed two-stop-minimum scope -> still None
+        // (the honest pre-existing behavior, not an invented gradient).
+        let xml = br#"<dsp:drawing xmlns:dsp="urn:d" xmlns:a="urn:a"><dsp:spTree><dsp:sp><dsp:spPr><a:xfrm><a:off x="1" y="2"/><a:ext cx="3" cy="4"/></a:xfrm><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></dsp:spPr></dsp:sp><dsp:sp><dsp:spPr><a:xfrm><a:off x="5" y="6"/><a:ext cx="7" cy="8"/></a:xfrm><a:gradFill><a:gsLst><a:gs pos="0"><a:schemeClr val="accent1"/></a:gs></a:gsLst><a:lin ang="0"/></a:gradFill></dsp:spPr></dsp:sp></dsp:spTree></dsp:drawing>"#;
+        let tree = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
+        let (package, drawing_part_name) = package_with_drawing_and_one_image(b"unused");
+        let shapes = dsp_shapes_in_drawing(&tree, &package, drawing_part_name);
+        assert_eq!(shapes.len(), 2);
+        assert!(shapes[0].grad_fill.is_none(), "solidFill is not a gradient");
+        assert_eq!(shapes[0].fill_scheme.as_deref(), Some("accent1"));
+        assert!(
+            shapes[1].grad_fill.is_none(),
+            "one stop is below the two-stop minimum this engine resolves"
+        );
     }
 
     #[test]

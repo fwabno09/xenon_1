@@ -10154,3 +10154,64 @@ fn geomlec1_title_a_br_paints_two_distinct_lines_not_one_merged_run() {
          wrong split point would not reproduce this ratio"
     );
 }
+
+/// `Test_Examples/pptx/lo_sd_tdf125551.pptx` slide 1 carries four
+/// SmartArt `p:graphicFrame`s, each with a real
+/// `ppt/diagrams/drawingN.xml` `dsp:drawing` fallback. The second one
+/// ("Diagram 5", `drawing2.xml`) builds every one of its six chevrons
+/// with a direct `a:gradFill` under `dsp:spPr` -- no `a:solidFill` and no
+/// `a:blipFill` anywhere, those three being mutually exclusive arms of
+/// ECMA-376's `EG_FillProperties` choice group. Before `dsp:sp` gradient
+/// support those shapes resolved **no fill at all** and the frame painted
+/// bare white: sampling PowerPoint's own export of this slide at the
+/// first chevron's center gives `(121, 165, 232)`, where Xenon gave
+/// `(255, 255, 255)`.
+///
+/// This asserts the actual painted color, not merely that rendering does
+/// not panic: the pixel must be genuine ink (not the white background)
+/// and must be blue-dominant, matching this file's own theme `accent1`
+/// (`4F81BD`) that both gradient stops reference through their
+/// `a:tint`/`a:shade`/`a:satMod` transform chains.
+#[test]
+fn smartart_dsp_grad_fill_paints_the_chevrons_real_theme_blue_not_bare_white() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_tdf125551.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let png_bytes = render_slide_png_with_theme(&bytes, &names[0], SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+
+    // "Diagram 5"'s own p:xfrm off (368758, 3503821) plus its first
+    // dsp:sp's own frame-relative a:xfrm off (-181300, 182575) and ext
+    // (1208666 x 846066) -- the center of that shape's box, converted
+    // from EMU to device pixels against this slide's own 9144000x6858000
+    // sldSz. Computed from the returned canvas size rather than hardcoded
+    // so a scale change cannot silently move the sample off the shape.
+    const SLD_CX_EMU: i64 = 9_144_000;
+    const SLD_CY_EMU: i64 = 6_858_000;
+    let center_x_emu = 368_758 - 181_300 + 1_208_666 / 2;
+    let center_y_emu = 3_503_821 + 182_575 + 846_066 / 2;
+    let x = (center_x_emu * i64::from(w) / SLD_CX_EMU) as u32;
+    let y = (center_y_emu * i64::from(h) / SLD_CY_EMU) as u32;
+    assert!(x < w && y < h, "sample point {x},{y} inside {w}x{h}");
+    let i = ((y * w + x) * 4) as usize;
+    let p = &pixels[i..i + 4];
+
+    assert_ne!(
+        [p[0], p[1], p[2]],
+        [255u8, 255, 255],
+        "the first chevron's center must be painted, not the bare white \
+         slide background (the pre-fix behavior: a:gradFill was the only \
+         fill authored and no gradient was resolved for a dsp:sp)"
+    );
+    assert!(
+        p[2] > p[0] && p[2] > 128,
+        "the gradient's stops both reference theme accent1 (4F81BD), so \
+         the painted pixel must be blue-dominant -- got \
+         ({}, {}, {})",
+        p[0],
+        p[1],
+        p[2]
+    );
+}

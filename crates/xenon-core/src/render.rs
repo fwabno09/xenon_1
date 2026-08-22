@@ -2128,13 +2128,25 @@ fn resolve_slide_render_inputs(
     // kind/glyph-run entries) -- see `diagram_paint_additions`'s own doc
     // comment for the exact v1 scope.
     let mut kinds = kinds;
-    let (dsp_shapes, dsp_fills, dsp_strokes, dsp_kinds, dsp_glyph_runs, dsp_images) =
-        diagram_paint_additions(&diagrams, &scene);
+    let (
+        dsp_shapes,
+        dsp_fills,
+        dsp_strokes,
+        dsp_kinds,
+        dsp_glyph_runs,
+        dsp_images,
+        dsp_gradients,
+    ) = diagram_paint_additions(&diagrams, &scene);
     scene.shapes.extend(dsp_shapes);
     fills.extend(dsp_fills);
     strokes.extend(dsp_strokes);
     kinds.extend(dsp_kinds);
     glyph_runs.extend(dsp_glyph_runs);
+    // A `dsp:sp`'s own `a:gradFill`, densified through the **same**
+    // `densify_resolved_gradients` an ordinary shape's own direct
+    // `a:gradFill` already goes through -- see `diagram_paint_additions`.
+    let mut gradients = gradients;
+    gradients.extend(densify_resolved_gradients(dsp_gradients));
     // A `dsp:sp`'s own `a:blipFill` (`diagram_paint_additions`'s own doc
     // comment) -- extended into the same `images` vector every other
     // picture source (`p:pic`, an ordinary shape's own direct
@@ -2573,6 +2585,7 @@ fn diagram_paint_additions(
     Vec<(ObjectId, PathKind)>,
     Vec<(ObjectId, GlyphRunPaint)>,
     Vec<(ObjectId, Vec<u8>, ImageCrop)>,
+    Vec<(ObjectId, ResolvedGradient)>,
 ) {
     let mut shapes = Vec::new();
     let mut fills = Vec::new();
@@ -2580,6 +2593,7 @@ fn diagram_paint_additions(
     let mut kinds = Vec::new();
     let mut glyph_runs = Vec::new();
     let mut images = Vec::new();
+    let mut gradients = Vec::new();
 
     for (frame_id, dsp_shapes) in diagrams {
         let Some(frame_shape) = scene.shapes.iter().find(|s| s.id == *frame_id) else {
@@ -2620,6 +2634,18 @@ fn diagram_paint_additions(
                         ..ImageCrop::NONE
                     },
                 ));
+            }
+            // `a:gradFill` -- the third arm of the same
+            // `EG_FillProperties` choice group as `dsp.fill`/
+            // `dsp.fill_image_bytes` above, so at most one of the three
+            // ever fires for a given `dsp:sp`
+            // ([`ResolvedDiagramShape::gradient`]'s own doc comment).
+            // Pushed into the same `(ObjectId, ResolvedGradient)` shape
+            // `resolve_gradients_for` already produces for an ordinary
+            // shape's own direct `a:gradFill`, so the caller densifies it
+            // through the identical `densify_resolved_gradients` path.
+            if let Some(gradient) = &dsp.gradient {
+                gradients.push((id, gradient.clone()));
             }
             if let Some(line) = dsp.line {
                 strokes.push((id, resolved_color_to_rgba8(line)));
@@ -2669,7 +2695,7 @@ fn diagram_paint_additions(
         }
     }
 
-    (shapes, fills, strokes, kinds, glyph_runs, images)
+    (shapes, fills, strokes, kinds, glyph_runs, images, gradients)
 }
 
 /// [`ResolvedColor`] (this crate's own, alpha-bearing resolved-color

@@ -4,6 +4,124 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-thirty-seventh run** (branch `fleet/group2`, isolated
+  worktree off `57a6fb3`): a SmartArt `dsp:sp` whose only fill is a
+  direct `a:gradFill` painted **nothing at all** -- root-caused against a
+  real PowerPoint 16.0 export, not assumed.
+
+  **The bug**: `Test_Examples/pptx/lo_sd_tdf125551.pptx` slide 1 carries
+  four SmartArt `p:graphicFrame`s, each with a real
+  `ppt/diagrams/drawingN.xml` `dsp:drawing` fallback part (linked from
+  `ppt/slides/_rels/slide1.xml.rels` as
+  `.../2007/relationships/diagramDrawing`, rIds 6/11/16/21). "Diagram 5"
+  (`drawing2.xml`) builds all six of its chevrons as
+  `<dsp:spPr><a:xfrm rot="5400000">...<a:prstGeom prst="chevron"/>
+  <a:gradFill rotWithShape="0"><a:gsLst><a:gs pos="0"><a:schemeClr
+  val="accent1"><a:tint val="100000"/><a:shade val="100000"/><a:satMod
+  val="130000"/></a:schemeClr></a:gs><a:gs pos="100000">...</a:gs>
+  </a:gsLst><a:lin ang="16200000" scaled="0"/></a:gradFill>` -- no
+  `a:solidFill` and no `a:blipFill` anywhere, those three being mutually
+  exclusive arms of ECMA-376's `EG_FillProperties` choice group.
+  `crate::diagram::read_dsp_sp` read only `spPr`'s direct `a:solidFill`
+  and `a:blipFill` children, so `fill_scheme`/`fill_image_bytes` were
+  both `None` and every gradient-filled node resolved **no fill entry at
+  all**, painting bare white. `drawing3.xml`/`drawing4.xml` are the same
+  shape (3 and 3 `a:gradFill` respectively).
+
+  **Pixel evidence, measured not assumed**: against PowerPoint's own
+  export of this slide (960x720), the first chevron's own center --
+  frame `p:xfrm` off `(368758, 3503821)` composed with the shape's own
+  frame-relative `a:off (-181300, 182575)` / `a:ext (1208666 x 846066)`,
+  i.e. device px `(83, 431)` -- read `(121, 165, 232)` in the real
+  export and `(255, 255, 255)` (pure background white) in Xenon. Across
+  the whole "Diagram 5" frame rect (px 39,368 -> 448,707) PowerPoint
+  inks 18.79% of pixels where Xenon inked 1.29%. Post-fix that same
+  center pixel renders `(127, 167, 232)` -- a max channel delta of 6
+  against the real export.
+
+  **Fix**: `crates/xenon-core/src/theme.rs` gained two small factorings
+  of code that already existed rather than any new gradient math --
+  `grad_fill_from_span` (`shape_grad_fill`'s body minus the
+  `UnknownBag` lookup, so a caller holding the element itself reuses the
+  identical `a:gsLst`/`a:lin` grammar) and `resolve_gradient_fill`
+  (`resolve_shape_gradient_fill`'s resolve half over an already-parsed
+  `GradientFill`; `resolve_shape_gradient_fill` is now a one-line caller
+  of it, so the `phClr`/transform-chain arithmetic exists once).
+  `crates/xenon-core/src/diagram.rs` reads `dsp:spPr`'s own **direct**
+  `a:gradFill` child, handing that element's raw byte span
+  (`RawTree::bytes(node.span)`) to `grad_fill_from_span`, and resolves it
+  in `resolve_slide_diagrams` where `clr_map`/`scheme` are already in
+  scope -- the same "raw here, resolved once the color context exists"
+  split `fill`/`line`/`text_color` already follow.
+  `crates/xenon-core/src/render.rs`'s `diagram_paint_additions` returns
+  the new `(ObjectId, ResolvedGradient)` list, which the caller densifies
+  through the **same** `densify_resolved_gradients` an ordinary shape's
+  own direct `a:gradFill` already goes through.
+
+  **Deliberately NOT fixed this round** (verified present, left for the
+  next iteration so its own effect is measurable separately): all six of
+  `drawing2.xml`'s chevrons author `<a:xfrm rot="5400000">` (90 degrees),
+  and `read_dsp_sp` still ignores `a:xfrm@rot`/`@flipH`/`@flipV`
+  entirely -- `render.rs` hardcodes `rot_60kdeg: 0, flip_h: false,
+  flip_v: false` for every synthetic dsp shape. That is why this fixture's
+  "Diagram 5" region now inks 21.79% against PowerPoint's 18.79%: the
+  chevrons paint the right gradient in the wrong orientation.
+
+  **Two briefed claims checked and found stale//wrong, not implemented**:
+  `a:custGeom` appears **zero** times in all four of this fixture's
+  drawing parts (every shape is `a:prstGeom`), and diagram text glyph
+  runs are already built (`render.rs` `diagram_paint_additions`, the
+  `dsp.paragraphs` loop) -- only `drawing1.xml` authors any `a:t` at all
+  (14 runs; drawings 2-4 have `a:endParaRPr`-only empty paragraphs).
+
+  **Measured** (`fleet/fidelity.py`, vs real PowerPoint exports, 960x720,
+  93 of this group's 96 fixtures having ground truth):
+  `lo_sd_tdf125551` score 51.80 -> **30.42**, SSIM 0.7648 -> 0.7960,
+  coverage 1.84% -> **46.55%**, spurious 37.90% -> 10.11%, mean abs
+  25.060 -> 13.236, diff% 37.24 -> 20.69. The same fix independently
+  moved `lo_sd_bnc862510_5` (the only *other* fixture in this group whose
+  `ppt/diagrams/drawing*.xml` contains an `a:gradFill`, found by scanning
+  all 96): score 50.68 -> **28.95**, coverage 4.19% -> **47.58%**, mean
+  abs 11.349 -> 9.205. Group after: mean SSIM 0.9385, mean coverage
+  71.51%, mean abs 8.999.
+
+  **Regression check**: exactly **2 of 44** comparable fixtures changed
+  at all -- the two named above -- and **zero** got worse; the other 42
+  are unchanged to 4 decimal places on SSIM, confirming the `theme.rs`
+  extraction is behavior-preserving for ordinary shapes' gradients. That
+  the blast radius is exactly 2 was predicted *before* measuring, by
+  scanning every fixture in the group for a `ppt/diagrams/drawing*.xml`
+  containing `<a:gradFill` (7 fixtures have dsp drawing parts; only these
+  2 author a gradient in one). Disclosed limitation of this check: the
+  baseline `fidelity.py rank` output was truncated by the harness at 44
+  rows with its summary line lost, so the 49 fixtures that scored below
+  10.93 pre-fix have no captured baseline row -- the XML scan above is
+  what rules out any change to them.
+
+  **Tests**: `diagram.rs` gained
+  `dsp_shapes_in_drawing_reads_a_direct_grad_fills_stops_and_axis` (the
+  fixture's own first `dsp:sp` byte-for-byte, asserting two stops at
+  pos 0/100000 and `a:lin@ang` 16200000, and that `fill_scheme` stays
+  `None`) and `dsp_shapes_grad_fill_absent_stays_none_never_fabricated`
+  (a plain `a:solidFill` shape and a below-minimum one-stop `a:gradFill`
+  both resolve no gradient -- absent, never fabricated).
+  `crates/xenon-core/tests/render_e2e.rs` gained
+  `smartart_dsp_grad_fill_paints_the_chevrons_real_theme_blue_not_bare_white`,
+  a real-fixture pixel test that renders the actual .pptx and asserts the
+  chevron center is genuine ink and blue-dominant (this file's theme
+  `accent1` is `4F81BD`), not the bare white background.
+
+  `cargo test -p xenon-core --lib`: **783 passed, 0 failed** (including
+  both new unit tests, confirmed by name in the output).
+  `cargo test -p xenon-core --test render_e2e`: 86 passed, 4 failed --
+  the new pixel test among the passes, and all 4 failures are the exact
+  same quartet (`real_world_lo_sd_tdf114848_slide1_bold_wordart_...`,
+  `real_world_clr_map_ovr_present_but_inert_...`,
+  `real_world_poi_alterman_security_slide1_subtitle_italic_...`,
+  `real_world_poi_pptx2svg_slide1_underline_and_strike_...`) the
+  Hundred-thirty-fifth/-sixth runs already documented as pre-existing and
+  reproduced on a clean base with their patches reverted. `cargo build
+  --release -p xenon-cli` green (10m16s, no new warnings).
 - **Hundred-thirty-sixth run** (branch `fidelity10/empty-gradfill`,
   isolated worktree off `b7a5b93`): a shape's own direct `a:gradFill`
   whose `a:gsLst` is absent or has fewer than two stops is a **partial**

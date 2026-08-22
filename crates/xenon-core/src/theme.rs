@@ -4272,7 +4272,44 @@ pub fn resolve_shape_gradient_fill(
     clr_map: &ClrMap,
     scheme: &ColorScheme,
 ) -> Option<ResolvedGradient> {
-    let grad = shape_grad_fill(sp_pr_bag)?;
+    resolve_gradient_fill(&shape_grad_fill(sp_pr_bag)?, clr_map, scheme)
+}
+
+/// Parse any already-isolated `<a:gradFill>...</a:gradFill>` span into the
+/// still-unresolved [`GradientFill`] — [`shape_grad_fill`]'s own body
+/// minus the [`UnknownBag`] lookup that locates the span in the first
+/// place, so a caller that already *has* the element (e.g.
+/// [`crate::diagram`], which walks a parsed [`xenon_xml::rawtree::RawTree`]
+/// of a `dsp:drawing` part and can hand over the element's own raw byte
+/// span directly) reuses the identical `a:gsLst`/`a:lin` grammar instead
+/// of growing a second copy of it. Same `None` cases as
+/// [`shape_grad_fill`]: fewer than two parseable stops, or an `a:path`
+/// shade instead of `a:lin`.
+#[must_use]
+pub fn grad_fill_from_span(grad_fill_span: &str) -> Option<GradientFill> {
+    let (stops, angle_60000ths) = parse_gs_lst_and_lin(grad_fill_span)?;
+    Some(GradientFill {
+        stops,
+        angle_60000ths,
+    })
+}
+
+/// The resolve half of [`resolve_shape_gradient_fill`], over an already-
+/// parsed [`GradientFill`]: every stop's base color reference resolved
+/// through [`resolve_fill_color_ref`] and [`apply_color_transforms`] (the
+/// same two-step every other color resolver in this module uses), then
+/// sorted by `pos` (a stable sort, preserving document order on ties --
+/// spec05.tex's own step 1). `None` if any stop's base color fails to
+/// resolve (e.g. an unmapped `schemeClr` slot). Factored out so the
+/// `dsp:sp` gradient path ([`crate::diagram`]) resolves through the
+/// identical arithmetic rather than a drifting copy — the same reason
+/// [`crate::render`]'s own `densify_resolved_gradients` is shared.
+#[must_use]
+pub fn resolve_gradient_fill(
+    grad: &GradientFill,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedGradient> {
     let mut stops: Vec<ResolvedGradientStop> = grad
         .stops
         .iter()
