@@ -309,3 +309,74 @@ fn poi_aptia_rectangle_quantises_arial_bold_and_does_not_leak_to_a_sibling_shape
         );
     }
 }
+
+/// The case that rounds **DOWN**, on the real fixture -- the only one in
+/// the corpus that separates the implemented rule from a *ceiling*.
+///
+/// Every other measured autofit product has a fractional part `>= 0.5`
+/// and rounds up, which a ceiling implementation reproduces exactly, so
+/// the two tests above would pass unchanged under one.
+/// `Test_Examples/pptx/poi_aptia.pptx` slide **3** "Content Placeholder 2"
+/// (`p:cNvPr id="14339"`) authors `<a:normAutofit fontScale="92500"
+/// lnSpcReduction="20000"/>` over ten `sz="2400"` paragraphs: 24pt x
+/// 92.5% = **22.20pt**, where half-away-from-zero gives 22pt and ceiling
+/// gives 23pt.
+///
+/// A real PowerPoint export of that slide renders it at **22pt**. Ground
+/// truth is the 960x720 export of this deck's slide 3; the size was read
+/// out of it by fitting its own ink widths to Arial's real `glyf`/`hmtx`
+/// metrics across the shape's eleven rendered lines -- mean **21.999pt**,
+/// sd 0.072, range 21.83..22.08, with 23.00pt a full point away. The same
+/// fit recovers **31.95pt** for that slide's title, which authors no
+/// `a:normAutofit` and is therefore known to be exactly 32pt, so the
+/// measurement chain is validated against a known answer on the very same
+/// image. Bullets on this shape are the same navy as the body text, so
+/// each line's text-left edge was located from its own `marL` rather than
+/// by colour, and every line's measured left edge agrees with that
+/// prediction to within 2px.
+#[test]
+fn poi_aptia_slide3_rounds_a_sub_half_product_down_and_is_not_a_ceiling() {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_aptia.pptx") else {
+        return;
+    };
+    let slide3 = "/ppt/slides/slide3.xml";
+    let scene = resolve_slide_scene_with_theme(&bytes, slide3).expect("resolves");
+    let content = ObjectId::derive_shape(slide3, 14339); // "Content Placeholder 2"
+
+    // Paragraph 2 is "apprentice conditions", the first bulleted line and
+    // one of the eleven the export was measured across.
+    let para2 = paragraph_runs(&scene.text_runs, &content, 2);
+    assert_eq!(
+        para2.first().map(|r| r.text.as_str()),
+        Some("apprentice conditions"),
+        "sanity: paragraph 2 is the line the ground-truth fit was measured on"
+    );
+
+    let mut checked = 0;
+    for para in 1..=10 {
+        for r in paragraph_runs(&scene.text_runs, &content, para) {
+            assert_eq!(
+                r.sz_centipt, 2200,
+                "sz=\"2400\" x 92.5% = 22.20pt must quantise DOWN to a whole 22pt, \
+                 paragraph {para} run {}",
+                r.run_index
+            );
+            assert_ne!(
+                r.sz_centipt, 2300,
+                "regression: the quantiser is a CEILING -- a real PowerPoint export \
+                 of this slide renders 22.20pt at 22pt, not 23pt, paragraph {para}"
+            );
+            assert_ne!(
+                r.sz_centipt, 2220,
+                "regression: the un-quantised 22.20pt reached the shaper, \
+                 paragraph {para}"
+            );
+            checked += 1;
+        }
+    }
+    assert!(
+        checked >= 10,
+        "sanity: expected at least one run in each of the ten authored \
+         paragraphs, checked only {checked}"
+    );
+}

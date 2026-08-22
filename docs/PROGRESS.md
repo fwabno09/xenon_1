@@ -4,6 +4,65 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-sixtieth run** (branch `fleet/group3`): the autofit
+  quantiser's **rounding rule is no longer an assumption -- it is
+  measured**. `poi_aptia` slide 3 now has a PowerPoint export, and it is
+  the corpus's only case that rounds DOWN.
+
+  | fixture | authored | x fontScale | exact | PowerPoint renders |
+  |---|---|---|---|---|
+  | `poi_aptia` slide 3 "Content Placeholder 2" (Arial) | `sz="2400"` | 92.5% | **22.20pt** | **22pt** -- rounds **down** |
+
+  Measured the same way as the earlier sizes -- fitting the export's own
+  ink widths to Arial's real `glyf`/`hmtx` metrics -- across that shape's
+  eleven rendered lines: **mean 21.999pt, sd 0.072, range 21.83..22.08**,
+  against 22.00 exactly and 23.00 a full point (14 sd) away.
+
+  **Two guards, because the first version of this measurement was
+  wrong.** (1) The slide's own title authors no `a:normAutofit`, so it is
+  known to be exactly 32pt Arial Bold; the same script recovers
+  **31.95pt** for it, -0.15%. (2) The first run of the script returned a
+  fitted size of 24.8pt with sd 1.97 and a range of 21.8..27.9 -- values
+  that cannot all be one paragraph size, so the script was wrong, not
+  PowerPoint. Cause: **this deck's arrow bullets are the same navy as the
+  body text**, so a colour mask included them and every bulleted line
+  measured from the bullet instead of the text. The two bullet-free lines
+  had already fitted 21.94 and 22.03, which is what pointed at it.
+  Re-derived each line's text-left from its own `marL`, asserted that
+  prediction against the measured left edge on every line (agrees within
+  2px), and the scatter collapsed from sd 1.97 to sd 0.072.
+
+  **What the five measured cases now exclude.** Truncation/floor is out
+  (27.50 -> 28 and 13.60 -> 14 both round up); **ceiling is out** (22.20
+  -> 22 rounds down). Exactly two rules survive every case --
+  half-away-from-zero and half-to-**even** -- and they differ only on a
+  product ending in exactly `.5` whose lower integer is even (22.50 ->
+  23 vs 22). The corpus's only `.5` case is 27.50, whose lower integer 27
+  is odd, so both agree on it. **Half-away-from-zero is implemented and
+  is correct on all available evidence**; nothing in the corpus can
+  distinguish it from half-to-even, and no rendered fixture depends on
+  the difference. That is a much narrower statement than the
+  Hundred-fifty-seventh run's "cannot separate half-up from ceiling",
+  which is now simply resolved.
+
+  Pinned by two new tests, and **both were proved to discriminate** by
+  temporarily switching the quantiser to a ceiling and confirming they
+  fail (2300 against 2200): `text::tests::
+  autofit_scaled_sizes_round_down_below_half_and_are_not_a_ceiling` and
+  `poi_aptia_slide3_rounds_a_sub_half_product_down_and_is_not_a_ceiling`
+  in `crates/xenon-core/tests/autofit_quantise_e2e.rs`. The
+  pre-existing `autofit_scaled_sizes_quantise_to_whole_points` **still
+  passes under that ceiling**, which is the concrete demonstration that
+  the old test set could not pin the rule and these two can.
+
+  No engine behaviour changed: the engine already resolved slide 3's ten
+  paragraphs to 2200, matching PowerPoint. What changed is that a
+  documented assumption became a measured fact, and
+  `autofit_scaled_sz_centipt`'s doc comment now carries the five-case
+  table instead of an evidence-limit caveat.
+
+  `cargo test -p xenon-core --no-fail-fast`: 1092 passed, 7 failed --
+  the pre-existing set, unchanged.
 - **Hundred-fifty-ninth run** (branch `fleet/group3`): **`b5b91ca` is
   cleared to land -- the Hundred-fifty-eighth run's DO-NOT-LAND is
   withdrawn.** Its rule is real and its engine-side effect is the one it

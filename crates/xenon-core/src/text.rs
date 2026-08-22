@@ -3896,15 +3896,35 @@ fn default_text_style_attr_emu(
 /// whole points move. That is what makes this quantisation rather than a
 /// different scale factor.
 ///
-/// **A limit of the evidence, stated because it will matter later**: all
-/// four non-integer autofit sizes in the whole corpus that have a
-/// PowerPoint export (27.50, 13.60, 23.80, 39.95) have a fractional part
-/// **>= 0.5**, so *round-half-away-from-zero* and *ceiling* predict the
-/// identical answer for every one of them and this evidence cannot
-/// separate them. Half-away-from-zero is chosen for consistency with
-/// [`round_emu`], the repo's one rounding rule. A deck whose autofit
-/// size lands below .5 (say 13.2pt) would separate them, and none exists
-/// here.
+/// **Which rounding rule, settled by measurement.** An earlier form of
+/// this comment recorded that every autofit product then measured
+/// (27.50, 13.60, 23.80, 39.95) had a fractional part `>= 0.5`, so
+/// half-away-from-zero and *ceiling* could not be told apart, and that
+/// half-away was chosen only for consistency with [`round_emu`]. A fifth
+/// case has since been measured and that gap is closed:
+///
+/// | fixture | authored | x fontScale | exact | PowerPoint renders |
+/// |---|---|---|---|---|
+/// | `poi_aptia.pptx` slide 3 "Content Placeholder 2" (Arial) | `sz="2400"` | 92.5% | **22.20pt** | **22pt** — rounds **DOWN** |
+///
+/// Measured the same way as the sizes above -- fitting the export's own
+/// ink widths to Arial's real `glyf`/`hmtx` metrics -- over the eleven
+/// rendered lines of that shape: mean 21.999pt, sd 0.072, range
+/// 21.83..22.08, against 22.00 exactly and 23.00 a full point away. The
+/// same script recovers 32.00pt to within 0.15% for that slide's title,
+/// which authors no `a:normAutofit` and therefore has a known answer.
+///
+/// So across all five measured cases: **truncation/floor is excluded**
+/// (27.50 -> 28 and 13.60 -> 14 both round up), and **ceiling is
+/// excluded** (22.20 -> 22 rounds down). Exactly two rules survive every
+/// case -- half-away-from-zero and half-to-**even** -- and they differ
+/// only on a product ending in exactly `.5` whose lower integer is even
+/// (22.50 would give 23 and 22 respectively). The corpus's only `.5`
+/// case is 27.50, whose lower integer 27 is odd, so both rules agree on
+/// it. Half-away-from-zero is implemented, which matches [`round_emu`],
+/// the repo's one rounding rule; nothing in the corpus can currently
+/// distinguish it from half-to-even, and no rendered fixture depends on
+/// the difference.
 fn autofit_scaled_sz_centipt(sz_centipt: i32, scale_pct1000: i32) -> i32 {
     let scaled = round_emu(i128::from(sz_centipt) * i128::from(scale_pct1000), 100_000);
     if scale_pct1000 >= 100_000 {
@@ -5109,6 +5129,34 @@ mod tests {
             "regression: quantising a size that autofit never shrank \
              corrupts an authored fractional size on the strength of an \
              a:normAutofit that did nothing"
+        );
+    }
+
+    /// The one measured case that rounds **DOWN**, and the only one that
+    /// tells the implemented rule apart from *ceiling*.
+    ///
+    /// Every other autofit product in the corpus has a fractional part
+    /// `>= 0.5` and so rounds up, which ceiling reproduces exactly --
+    /// meaning the whole test above passes just as well under a ceiling
+    /// implementation and cannot, on its own, pin the rule. This one
+    /// cannot: `poi_aptia.pptx` slide 3 "Content Placeholder 2" authors
+    /// `sz="2400"` under `fontScale="92500"`, giving **22.20pt**, and a
+    /// real PowerPoint export of that slide renders it at **22pt** --
+    /// measured by fitting the export's own ink widths to Arial's real
+    /// `glyf`/`hmtx` metrics over that shape's eleven rendered lines
+    /// (mean 21.999pt, sd 0.072), with the same slide's non-autofit
+    /// title recovering its known 32pt to within 0.15% as a control.
+    /// See [`autofit_scaled_sz_centipt`] for the full five-case table.
+    #[test]
+    fn autofit_scaled_sizes_round_down_below_half_and_are_not_a_ceiling() {
+        // poi_aptia slide 3: 24pt x 92.5% = 22.20 -> PowerPoint 22pt.
+        assert_eq!(autofit_scaled_sz_centipt(2400, 92_500), 2200);
+        assert_ne!(
+            autofit_scaled_sz_centipt(2400, 92_500),
+            2300,
+            "regression: the quantiser is a CEILING -- 22.20pt must round \
+             down to 22pt, which a real PowerPoint export of poi_aptia \
+             slide 3 measures directly"
         );
     }
 
