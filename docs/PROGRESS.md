@@ -4,6 +4,40 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-forty-first run** (branch `fleet/group1`): corpus sweep phase
+  2, first batch — `heptagon`, `decagon`, `star4`, measured against
+  `Test_Examples/pptx/lo_sd_tdf114848.pptx` slides 3 and 6 (a LibreOffice
+  "every shape" deck; those two GT renders cover 20 of the 36
+  slide-present preset gaps).
+
+  `heptagon`/`decagon` carry no `adj` — only fixed `hf`/`vf` stretch
+  constants — and every guide is a fraction of `w` or of `h`
+  independently, so both are fixed `polygon_points` entries, exact at any
+  aspect ratio. `star4` carries `adj` (default 12500) but, unlike
+  `star5`, has **no** `hf`/`vf` stretch at all: its four outer points are
+  simply the box's own edge midpoints, with the inner four at 45° scaled
+  by `a/50000`. Separable, so it joins `star_points` (no `w`/`h`).
+
+  **Measured** (real PowerPoint exports): slide 3 score 13.35 → 11.88,
+  SSIM 0.8672 → 0.8786, threshold 12.773% → 10.768%; slide 6 score
+  14.07 → 12.58, SSIM 0.8165 → 0.8384, threshold 22.442% → 20.105%.
+  Partial by design — 3 of ~20 presets on those two slides.
+
+  **Remaining there, grouped by what each actually needs**: pure polygons
+  (`corner`, `diagStripe`, `halfFrame`, `notchedRightArrow`, and
+  `parallelogram` — that last one has an `ss = min(w,h)` cross term, so
+  it needs a per-shape formula like `hexagon_points`); arc flattening
+  (`pie`, which appears on **both** slides and is the best single-preset
+  payoff left, plus `teardrop`, `can`, `bevel`, `blockArc`, `plaque`);
+  and multi-contour winding holes (`donut`, `frame`, `noSmoking`) — the
+  same backend method `funnel` needs, which is why building it once
+  during this phase is worth more than the funnel fixture alone.
+
+  **Tests**: `heptagon_and_decagon_exactly_fill_their_box` (pins the
+  box-filling invariant the `hf`/`vf` constants exist to produce, rather
+  than restating the literals), `star4_outer_points_are_the_box_edge_midpoints`,
+  `star4_inner_points_scale_with_adj_and_clamp`.
+
 - **Hundred-fortieth run** (branch `fleet/group1`, isolated worktree off
   master `57a6fb3`): corpus-wide `prstGeom` sweep, phase 1 — plus a
   determinism fix to run 139's own `star_points`.
