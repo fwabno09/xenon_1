@@ -4,6 +4,87 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-sixty-second run** (branch `fleet/group1`): how much of the
+  corpus's remaining error is font-substitution floor. Read-only
+  measurement, no code changed. **The headline: the substitution table
+  contains two regimes, not one, and only one of them is a floor.**
+
+  **The engine's own doc calls all six mapped names metric-compatible
+  clones. Measured, one of them is not.** Advance of the same string at
+  48px, real face vs the face this engine substitutes for it:
+
+  | authored | substituted with | delta | |
+  |---|---|---|---|
+  | `Calibri` | Carlito | **+0.00%** | METRIC |
+  | `Times New Roman` | Tinos | **+0.00%** | METRIC |
+  | `Courier New` | Cousine | **+0.00%** | METRIC |
+  | `Cambria` | Caladea | **-3.70%** | **NOT metric** |
+  | `Arial` (falls through) | Carlito | **-8.09%** | NOT metric |
+
+  Calibri/Carlito holds at `+0.00%` on all five probe strings including
+  the deliberately extreme kern-free ones (`iiii…` and `MMMM…`), so it is
+  metric-compatible **per glyph**, not merely on average.
+  Cambria/Caladea is not: `0.00%` on `iiii…` but **+10.26%** on `MMMM…`
+  and `-3.2%..-3.9%` on prose. Individual advances differ and only
+  approximately cancel across ordinary text. Worth knowing before anyone
+  attributes a Cambria fixture's error to an irreducible floor.
+
+  **Census over every ground-truth deck** (`fleet/font_census.py`; 117
+  decks, all resolved to a file, **0 unresolved, 0 unreadable parts, 0
+  completeness mismatches** — classified count equals the raw
+  `typeface="` count in every part):
+
+  | `<a:latin>` references | count |
+  |---|---|
+  | metric-compatible | 1161 (66.8%) |
+  | non-metric | 557 (32.1%) |
+  | empty (→ Carlito) | 19 |
+
+  **112 of 117 GT decks (95.7%) carry at least one non-metric
+  `<a:latin>`.** `Arial` alone accounts for 795 references corpus-wide.
+
+  **Classifying by enclosing element was load-bearing, not ceremony.** A
+  first pass counting typeface names wherever they appeared made **100%**
+  of decks look non-metric, on the strength of `Estrangelo Edessa`,
+  `Nyala`, `Vrinda`, `Shruti` and friends — which are the theme's
+  `<a:font script="…">` **per-script fallback list** (2048 references)
+  and never render this corpus's Latin runs. Restricted to `<a:latin>`,
+  the element that actually selects the Latin face, the figure is 95.7%
+  and the reference split is the table above.
+
+  **What each regime costs:**
+  - **Metric substitution is a true floor.** Identical advances mean text
+    sets to the same width and lands in the same place; only the outlines
+    differ. That shows up exactly as run 161 measured — unchanged peak
+    coverage, ~10% extra ink confined to glyph edges. On an all-Calibri
+    text fixture it is the *entire* remaining error: `gslides_068` scores
+    6.24 with meanabs 1.497 (**0.59% mean pixel difference**), and this
+    lane's mean is **0.338%**. **This lane is essentially at its
+    architectural floor.**
+  - **Non-metric substitution is not a floor, it is a deferred asset.**
+    An 8% advance error re-wraps lines and moves every subsequent glyph,
+    which moves ink wholesale rather than at the edges. `fonts.rs`
+    already documents why `Arial` is not mapped to Arimo — Arimo ships
+    only as a variable font (`Arimo[wght].ttf`) and this engine has no
+    axis-instancing — so the direction is known. **What is new here is
+    the size: 795 references, 112 of 117 decks touched, −8.09% per
+    affected run.**
+
+  **What I did not measure, stated plainly.** I did not produce a
+  corpus-wide mean with the substitution component separated out. Doing
+  that honestly needs every lane's fixtures scored on `fleet/integration`
+  rather than on my own branch, and I did not have the budget to render
+  and rank the full corpus this run. The census and the per-regime costs
+  above are measured; a single "X% of corpus error is substitution"
+  number is **not**, and I am not going to estimate one from the parts.
+
+  **Plausibility bound, as asked.** This method cannot explain a fixture
+  like `poi_chart-picture-bg` at score 243: that renders a blank white
+  slide, so its coverage is ~0 and there are no matching peaks for the
+  discriminator to compare. Substitution residual requires text present
+  and peaks agreeing. Anything scoring in the tens or hundreds is a
+  different failure and must not be attributed here.
+
 - **Hundred-sixty-first run** (branch `fleet/group1`): investigated the
   text-rasterisation question standing behind the top ten fixtures of
   this lane. **It is not a defect, and it is not rasterisation** — it is
