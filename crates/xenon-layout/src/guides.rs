@@ -22,17 +22,34 @@
 //! the engine's output must be bit-identical across platforms, and
 //! `f64::sin` is not.
 //!
-//! **Scope, disclosed**: this slice implements the ops B.9 lists *and
-//! the corpus actually uses*. A census of every `fmla` in a real
-//! `presetShapeDefinitions.xml` (3809 formulas) and in
-//! `Test_Examples/pptx/lo_sd_cshapes.pptx` (3797) found exactly fourteen
-//! distinct ops — `+-`, `*/`, `val`, `pin`, `sin`, `cos`, `?:`, `+/`,
-//! `mod`, `min`, `max`, `sqrt`, `abs`, `tan` — and **zero** uses of
-//! `at2`, `sat2` or `cat2`. Those three are therefore not implemented;
-//! an unknown op makes the whole guide list fail, so a shape needing one
-//! degrades to its bounding box rather than being silently mis-drawn.
-//! Implementing them would need a deterministic fixed-point `atan2`,
-//! which no shape in reach requires.
+//! **Scope, disclosed.** A census of every `fmla` in a real
+//! `presetShapeDefinitions.xml` and in
+//! `Test_Examples/pptx/lo_sd_cshapes.pptx` (3922 and 3910 formulas
+//! respectively, both counts verified against the raw number of `fmla="`
+//! attributes so nothing was silently dropped) finds **seventeen**
+//! distinct ops. Sixteen are implemented here. The exception is
+//! **`at2`**, and the reason is specific:
+//!
+//! * `sat2`/`cat2` are `a·sin(atan2(c,b))` and `a·cos(atan2(c,b))` — the
+//!   sine and cosine *of* an arctangent, which never need the angle
+//!   itself. They reduce exactly to `a·c/√(b²+c²)` and `a·b/√(b²+c²)`,
+//!   i.e. to [`isqrt_i128`], so they are implemented in closed form with
+//!   no trigonometry and no platform-dependent rounding at all.
+//! * **`at2` is a true `atan2`** producing an angle (59 uses across the
+//!   catalogue), and evaluating it deterministically needs a fixed-point
+//!   arctangent this module does not have. It is therefore **not**
+//!   implemented, and an unknown op fails the whole guide list so the
+//!   shape degrades to its bounding box rather than being mis-drawn.
+//!
+//! **The honest cost of that deferral**, measured rather than asserted:
+//! in `lo_sd_cshapes` 16 of 186 shapes use `at2` — but **15 of those 16
+//! also contain `arcTo`/`cubicBezTo`/`quadBezTo`**, which this slice does
+//! not draw either, so `at2` is the *sole* blocker for exactly **one**
+//! shape today. (An earlier revision of this comment claimed `at2`,
+//! `sat2` and `cat2` had *zero* uses. That was wrong — it came from a
+//! census regex whose character class omitted digits, so every op with a
+//! digit in its name failed to match and was dropped rather than counted.
+//! The corrected figures are the ones above.)
 
 use crate::affine::{sincos_60kdeg, FX_ONE};
 
@@ -223,10 +240,31 @@ impl Guides {
                 }
                 i64::try_from(i128::from(m) * i128::from(s) / i128::from(c)).ok()
             }
-            // `at2`/`sat2`/`cat2` land here deliberately -- see the
-            // module docs: no shape in the reference corpus uses them,
-            // and implementing them needs a deterministic fixed-point
-            // atan2. Unknown op => the shape degrades to its box.
+            // "cat2 a b c" = a*cos(atan2(c,b)), "sat2 a b c" =
+            // a*sin(atan2(c,b)). The angle is never needed: cos and sin
+            // of atan2(c,b) are just b and c normalized by the hypotenuse,
+            // so these are exactly
+            //     cat2 = a*b / sqrt(b^2 + c^2)
+            //     sat2 = a*c / sqrt(b^2 + c^2)
+            // evaluated over i128 with this module's own integer sqrt --
+            // no trigonometry, no table quantization, and no
+            // platform-dependent rounding whatsoever. A zero hypotenuse
+            // (b = c = 0) leaves atan2 undefined, so it resolves `None`
+            // rather than fabricating a direction.
+            "cat2" | "sat2" if args.len() == 3 => {
+                let (m, b, c) = (i128::from(a(0)?), i128::from(a(1)?), i128::from(a(2)?));
+                let hyp = i128::from(isqrt_i128(b * b + c * c)?);
+                if hyp == 0 {
+                    return None;
+                }
+                let numer = if op == "cat2" { m * b } else { m * c };
+                i64::try_from(numer / hyp).ok()
+            }
+            // `at2` lands here deliberately -- see the module docs. It is
+            // a true atan2 producing an angle, needing a deterministic
+            // fixed-point arctangent this module does not have; unlike
+            // `sat2`/`cat2` it has no closed form that avoids the angle.
+            // Unknown op => the shape degrades to its box.
             _ => None,
         }
     }
@@ -369,12 +407,36 @@ mod tests {
         assert_eq!(g.eval("tan 1000 5400000"), None);
     }
 
+    /// `sat2`/`cat2` are the sine/cosine *of* an arctangent, so the angle
+    /// never has to exist: they are `a*c/hyp` and `a*b/hyp`. Checked
+    /// against a 3-4-5 triangle, where the hypotenuse is exact and the
+    /// expected values can be written down by hand.
+    #[test]
+    fn sat2_and_cat2_use_the_exact_closed_form_not_trigonometry() {
+        let g = g();
+        // atan2(c=4, b=3): cos = 3/5, sin = 4/5, hyp = 5.
+        assert_eq!(g.eval("cat2 100 3 4"), Some(60), "100*3/5");
+        assert_eq!(g.eval("sat2 100 3 4"), Some(80), "100*4/5");
+        // A 5-12-13 triangle, likewise exact.
+        assert_eq!(g.eval("cat2 130 5 12"), Some(50), "130*5/13");
+        assert_eq!(g.eval("sat2 130 5 12"), Some(120), "130*12/13");
+        // atan2(0,0) is undefined -- no fabricated direction.
+        assert_eq!(g.eval("cat2 100 0 0"), None);
+        assert_eq!(g.eval("sat2 100 0 0"), None);
+        // A negative component keeps its sign through the normalization.
+        assert_eq!(g.eval("cat2 100 -3 4"), Some(-60));
+        assert_eq!(g.eval("sat2 100 3 -4"), Some(-80));
+    }
+
     #[test]
     fn unknown_ops_and_bad_operands_fail_rather_than_guess() {
         let g = g();
-        assert_eq!(g.eval("at2 3 4"), None, "not implemented -- see module docs");
-        assert_eq!(g.eval("sat2 1 2 3"), None);
-        assert_eq!(g.eval("cat2 1 2 3"), None);
+        assert_eq!(
+            g.eval("at2 3 4"),
+            None,
+            "at2 is a true atan2 producing an angle -- deliberately not \
+             implemented; see the module docs for its measured cost"
+        );
         assert_eq!(g.eval("bogus 1 2 3"), None);
         assert_eq!(g.eval("*/ w 1"), None, "wrong arity");
         assert_eq!(g.eval("*/ w 1 0"), None, "divide by zero");
