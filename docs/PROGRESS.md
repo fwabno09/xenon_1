@@ -4,6 +4,63 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-fifty-fourth run** (branch `fleet/group1`): WMF record
+  census ahead of extending `wmf.rs` — **two findings that change the
+  plan, no code yet**.
+
+  **1. A real (latent) opcode mislabel in the shipped decoder.**
+  `wmf.rs` line 749 dispatches `0x0521` as `META_POLYPOLYGON` and parses
+  it with `read_poly_polygon`. Per MS-WMF, **`0x0521` is
+  `META_TEXTOUT`**; `META_POLYPOLYGON` is **`0x0538`**, which the decoder
+  does not handle at all. A genuine `META_TEXTOUT` would therefore have
+  its parameters (`StringLength`, the string bytes, then `YStart`,
+  `XStart`) read as a polygon-count and point list — declining if the
+  layout fails to validate, but plausibly emitting *garbage polygons* if
+  it happens to validate, which is worse than the honest hatch
+  placeholder the all-or-nothing contract exists to guarantee.
+
+  **Scanned every WMF in the corpus: `0x0521` appears 0 times and
+  `0x0538` 0 times.** So this is latent with zero current impact — which
+  is exactly why it survived. Cheap to fix (swap the constant, fold
+  `TEXTOUT` into the text family) and worth doing while the module is
+  open, but it moves no fixture.
+
+  **2. The all-or-nothing contract makes the payoff binary, and the
+  scope is larger than "one record family".** The three reachable
+  fixtures (`lo_sd_control_background_color` 118.70,
+  `lo_sd_activex_picture` 71.58, `lo_sd_activex_fontproperties` 25.70 —
+  all currently **blank**) need **nine** missing record types between
+  them, and because any unsupported record declines the whole file,
+  *all nine* must land before *any* fixture moves:
+
+  | opcode | record | count |
+  |---|---|---|
+  | `0x061D` | PATBLT | 221 |
+  | `0x0209` | SETTEXTCOLOR | 83 |
+  | `0x0201` | SETBKCOLOR | 82 |
+  | `0x012E` | SETTEXTALIGN | 50 |
+  | `0x0102` | SETBKMODE | 49 |
+  | `0x02FB` | CREATEFONTINDIRECT | 48 |
+  | `0x0A32` | EXTTEXTOUT | 48 |
+  | `0x0940`/`0x0B41` | DIBBITBLT / DIBSTRETCHBLT | 65 |
+  | `0x0107` | SETSTRETCHBLTMODE | 33 |
+
+  Two of those are not record plumbing at all: **DIB blt** needs a
+  device-independent-bitmap decoder, and **EXTTEXTOUT** needs glyph
+  rasterisation *inside* `wmf.rs`, which today has no access to the font
+  stack — it paints only via `paint_box`/`paint_polygon`/
+  `stroke_polyline`/`stroke_line` into a tiny-skia `Pixmap`. So this is
+  three pieces (records, DIB, text) rather than one, and the binary
+  payoff means no partial credit along the way.
+
+  **Cluster scope corrected**: of the four "WMF/EMF" fixtures,
+  `poi_bug54570` (73.81) is **genuine EMF** (`EMR_HEADER` magic) which a
+  WMF decoder structurally cannot read, `lo_oox_graphic-stroke` (62.16)
+  is a **PNG named `.emf`** (already decoded correctly on the PNG arm, so
+  its residual is unrelated), and `poi_bug64693` (257.93) decodes as WMF
+  but cannot move because of the 1281-vs-1280 canvas artifact. Reachable
+  is **~216 across three fixtures**, not the ~465 the cluster implied.
+
 - **Hundred-fifty-third run** (branch `fleet/group1`): corpus-wide
   re-rank over all **262 ground-truth fixtures**, and the conclusion is
   that **this group's lane is essentially exhausted at the top of the
