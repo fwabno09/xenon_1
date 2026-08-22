@@ -122,14 +122,37 @@
   "matched" was wrong; "closed three quarters of the gap, residual
   ~2.9 deg" is the honest statement.
 
-  **The residual has a plausible mechanism worth checking next**:
-  `FAUX_ITALIC_SKEW_KX` is `tan(12 deg)`, matching PowerPoint's measured
-  -12.14 deg -- but that constant applies only when NO real italic face
-  exists. Here a real `CARLITO_BOLD_ITALIC` face is selected, so the
-  painted slant is whatever that face's own outlines carry. If Carlito's
-  italic angle is shallower than the face PowerPoint used, that is the
-  residual, and it is a font-metrics question rather than a resolution
-  one.
+  **RESOLVED -- the residual is the font, and no resolution work can
+  close it. Do not re-open this as a slant bug.** The bundled faces'
+  own `post` tables declare their italic angles:
+
+  | face | declared italic angle |
+  |---|---|
+  | **Carlito-Italic / Carlito-BoldItalic** | **-7.00 deg** (what we render with) |
+  | Caladea-Italic | -9.00 deg |
+  | Cousine-Italic | -12.00 deg |
+  | Tinos-Italic | -16.33 deg |
+
+  PowerPoint's own subtitle measures ~ **-12 deg**. Carlito declares
+  **-7.00 deg**, and the connected-component stem method measured our
+  post-fix render at **-7.27 deg** -- near-exact against the declared
+  value, which both validates that estimator and proves this engine is
+  faithfully painting Carlito's real italic outlines. The gap is the
+  **Carlito-for-Calibri substitution floor**: Carlito was chosen for
+  metric compatibility on ADVANCES (which it delivers), but its italic
+  angle is ~5 deg shallower than Calibri's. So this fix reaches the
+  maximum achievable with the bundled fonts; the remaining ~2.9 deg is
+  unfixable by design, in the same class as the glyph-shape residuals
+  Group 1 characterised, now with a precise number attached.
+
+  **An observation, explicitly NOT a recommendation**:
+  `FAUX_ITALIC_SKEW_KX` is `tan(12 deg)`, which matches PowerPoint's
+  measured -12.14 deg almost exactly -- so the SYNTHETIC italic path
+  would land closer to PowerPoint's angle than the real Carlito face
+  does. That is not a reason to prefer a synthesised shear when a real
+  italic face exists: it would buy one angle at the cost of wrong
+  letterforms (a sheared upright `a`/`e`/`f` is not an italic `a`/`e`/
+  `f`). Recorded only as why that constant looks well-chosen.
 
   `cargo test -p xenon-core --lib`: **821 passed, 0 failed** (819 + 2).
   `render_e2e`: 88 passed / 4 failed, the same pre-existing four --
