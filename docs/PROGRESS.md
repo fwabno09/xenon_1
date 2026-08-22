@@ -4,6 +4,104 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-fifty-first run** (branch `fleet/group3`): the level-keyed
+  `marL` lead is **falsified**, and the defect actually behind
+  `poi_pptx2svg`'s misplaced text is a different one, now fixed --
+  `a:normAutofit/@lnSpcReduction` must **not** reduce an *exact*
+  `a:lnSpc/a:spcPts`.
+
+  **Falsifying the inherited lead first.** The standing hypothesis was
+  that the wrap path receives level-0's `marL` (342900) instead of
+  level-1's (742950) on `poi_pptx2svg` slide1's `lvl="1"` paragraph,
+  making the wrap ~400000 EMU too wide (Xenon 3 lines, PowerPoint 4).
+  Two prior attempts to confirm it died on a hand-picked y-window that
+  straddled the wrong paragraph. This run identified the paragraph bands
+  **from the rendered image itself** (row-ink clustering, then matching
+  the band count and order against the slide XML's four-paragraph list)
+  and compared like with like. It does not hold:
+
+  - **Left edge is already correct.** The `lvl="1"` text starts at
+    x=137px in Xenon and x=136-137px in PowerPoint. Level-1's own
+    prediction is `(457200 off.x + 91440 lIns + 742950 marL)/9525 =
+    135.6px`; level-0's would be **93.6px**. Xenon is on the level-1
+    value, not the level-0 one.
+  - **Wrap limit is already correct.** Both engines break against
+    ~902.4px (`shape right 912 - rIns 9.6`), which is what the level-0
+    justified paragraph independently confirms (PowerPoint's justified
+    right edges: 900, 901, 900). PowerPoint's break after "for the" is
+    exactly that limit's prediction *given PowerPoint's own measured word
+    extents*: its line ends at 861px and its own "shape" is 45px wide, so
+    appending it reaches ~911px > 902.4px and must wrap. Xenon's limit is
+    boxed in at **[900, 917)** by its own two lines -- it accepted
+    "shape" ending at 900px, and rejected the following "in" (12px) which
+    a 944.4px level-0-derived limit would have accepted. 902.4 is in that
+    interval; 944.4 is not.
+
+  The line-count difference is instead the residual below, and
+  `master_tx_style_attr_emu`'s existing level-keyed tier (pixel-verified
+  on `poi_60810` at both levels) is doing its job. No code change; the
+  lead is closed.
+
+  **The real defect, measured on two paragraphs.** That shape's
+  `a:bodyPr` authors `<a:normAutofit fontScale="85000"
+  lnSpcReduction="10000"/>` and every one of its four paragraphs authors
+  an *exact* `a:lnSpc/a:spcPts`. Comparing ink-band tops **within** one
+  paragraph (so only `a:lnSpc` is in play, never `a:spcBef`/`a:spcAft`):
+
+  | paragraph | `a:lnSpc` | un-reduced | reduced 10% | PowerPoint | Xenon before |
+  |---|---|---|---|---|---|
+  | 0 (`sz=2000`) | `spcPts 2000` = 20pt | 26.67px | 24px | **27,27,27** | 24,24,25 |
+  | 2 (`sz=1600`, `lvl=1`) | `spcPts 3000` = 30pt | 40px | 36px | **40,40** | 36,36 |
+
+  Two paragraphs, two different exact values, PowerPoint landing on the
+  un-reduced figure to the pixel and this engine on exactly 90% of it.
+  `fontScale` **is** applied by both (paragraph 0's one unjustified line
+  measures 510px in PowerPoint and 511px here, at `sz*0.85`); only the
+  line-spacing half was over-applied. Fixed in
+  `render.rs::authored_line_advance_emu`: `lnSpcReduction` reduces the
+  proportional `a:spcPct` form and the no-`a:lnSpc` default pitch as
+  before, and leaves an author's exact `a:spcPts` measure alone.
+  Prediction stated before re-rendering, then confirmed: the pitches
+  became 27,27,27 and 40,40.
+
+  Deliberately **not** widened: this fixture carries no `a:spcPct`
+  paragraph under a `lnSpcReduction`, so it is no evidence either way
+  about the percentage form or the default pitch. Both keep their
+  existing tests.
+
+  **Blast radius, censused over the whole corpus** (285 decks; all 54 raw
+  `lnSpcReduction` tokens matched by the attribute regex, and the 12
+  unreadable decks are the deliberately-corrupt fuzz fixtures, listed
+  rather than silently skipped): 11 decks author a non-zero
+  `lnSpcReduction`, 6 author an `a:lnSpc/a:spcPts`, and **3 author both**
+  -- `poi_pptx2svg`, `poi_60810`, `poi_customGeo`, all three in group 3.
+  On slide 1 only `poi_pptx2svg` can move: `poi_60810` co-locates the two
+  on slides 10/18 plus a layout, `poi_customGeo` on slide 48. Confirmed
+  empirically -- re-rendering all 82 renderable group-3 fixtures, exactly
+  **1 of 82 PNGs changed a single byte**, so no regression in this group
+  is arithmetically possible.
+
+  `poi_pptx2svg` (this group's worst): score **87.68 -> 79.94**, SSIM
+  0.4081 -> 0.4277, blurabs 14.319 -> 11.252, meanabs 21.566 -> 20.306,
+  coverage 43.16% -> 44.46%, spurious 63.68% -> 62.59%.
+
+  `cargo test -p xenon-core --lib`: **811 passed, 0 failed** (810 + the
+  new `build_glyph_runs_leaves_an_exact_a_ln_spc_spcpts_unreduced_by_
+  normautofit_ln_spc_reduction`, whose bound is built from the authored
+  30pt measure alone and which carries an `assert_ne!` naming the
+  10%-reduced value so it cannot pass by arithmetic coincidence).
+  `render_e2e`: 88 passed / 4 failed, the same four proved pre-existing
+  by reverting this change and re-running.
+
+  **Next, and newly evidenced**: this engine draws Calibri/Carlito's
+  `tt`/`ti` **ligatures** where PowerPoint draws none -- plainly visible
+  in the title word "Formatting" at 3x zoom, and the cause of the
+  remaining line-count gap. Words containing those pairs measure 3px
+  narrower here ("formatting" 81->78, "properties" 79->76) while words
+  without them are identical to the pixel ("encompassed" 102 in both),
+  which is what pulls one extra word onto each line and costs paragraph
+  2 its fourth line. Shaper feature-set question, engine-wide.
+
 - **Hundred-fiftieth run** (branch `fleet/group3`): closes the open test
   gap the Hundred-forty-ninth run disclosed -- a real regression test for
   "justify against the CONTENT box, not the raw shape width" now exists.

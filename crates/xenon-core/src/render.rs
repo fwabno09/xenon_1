@@ -3058,14 +3058,15 @@ fn build_glyph_runs(
                     .map_or(0, |v| spacing_to_emu(v, blank_sz))
             };
             // The blank line's own advance: its own authored `a:lnSpc`
-            // (lnSpcReduction-reduced) when present, else the default
-            // pitch of its own size -- the identical
+            // (lnSpcReduction-reduced only in its percentage form --
+            // [`authored_line_advance_emu`]) when present, else the
+            // default pitch of its own size -- the identical
             // authored-else-default rule the second pass below applies
             // to every emitted line.
             let blank_reduction = blank.and_then(|s| s.ln_spc_reduction_pct1000);
             let blank_pitch_emu = blank
                 .and_then(|s| s.line_spacing)
-                .map(|v| reduce_by_ln_spc_reduction(spacing_to_emu(v, blank_sz), blank_reduction))
+                .map(|v| authored_line_advance_emu(v, blank_sz, blank_reduction))
                 .unwrap_or_else(|| {
                     reduce_by_ln_spc_reduction(
                         scaled_default_line_pitch_emu(blank_sz, insets.line_spacing_pct1000),
@@ -3104,20 +3105,21 @@ fn build_glyph_runs(
             .saturating_add(space_before_emu);
         // This paragraph's own `a:lnSpc`, when authored, as an *absolute*
         // baseline-to-baseline line advance (`spacing_to_emu` reads it as
-        // a height, not a gap), further reduced by the owning shape's own
-        // `a:bodyPr/a:normAutofit/@lnSpcReduction` when present
-        // ([`reduce_by_ln_spc_reduction`] -- per ECMA-376, the reduction
-        // applies to whatever effective line height `a:lnSpc` or its own
-        // absence already produces, it never replaces it). `None` when no
-        // `a:lnSpc` is authored anywhere: the second pass below then
-        // advances each of this paragraph's own lines by the default
-        // pitch of that line's own size instead (`default_line_pitch_emu`
-        // -- the lnSpcReduction still applies there, via the
-        // `ln_spc_reduction_pct1000` column carried alongside).
+        // a height, not a gap), reduced by the owning shape's own
+        // `a:bodyPr/a:normAutofit/@lnSpcReduction` when present **and**
+        // when the authored value is the percentage form -- an exact
+        // `a:spcPts` is left at its authored measure
+        // ([`authored_line_advance_emu`] carries the pixel evidence for
+        // that split). `None` when no `a:lnSpc` is authored anywhere:
+        // the second pass below then advances each of this paragraph's
+        // own lines by the default pitch of that line's own size
+        // instead (`default_line_pitch_emu` -- the lnSpcReduction still
+        // applies there, via the `ln_spc_reduction_pct1000` column
+        // carried alongside).
         let ln_spc_reduction_pct1000 = spacing.and_then(|s| s.ln_spc_reduction_pct1000);
-        let authored_line_height_emu = spacing.and_then(|s| s.line_spacing).map(|v| {
-            reduce_by_ln_spc_reduction(spacing_to_emu(v, reference_sz), ln_spc_reduction_pct1000)
-        });
+        let authored_line_height_emu = spacing
+            .and_then(|s| s.line_spacing)
+            .map(|v| authored_line_advance_emu(v, reference_sz, ln_spc_reduction_pct1000));
         para_gaps.push((
             shape_id,
             ParaAdvance {
@@ -3772,9 +3774,11 @@ struct ParaAdvance {
     /// advance) applying from this paragraph's first line onward.
     cumulative_gap_emu: i64,
     /// This paragraph's own `a:lnSpc` as an absolute baseline-to-baseline
-    /// advance (`lnSpcReduction` already applied), when authored; `None`
-    /// means each of this paragraph's own lines advances by the default
-    /// pitch of its own size instead ([`default_line_pitch_emu`]).
+    /// advance ([`authored_line_advance_emu`] — `lnSpcReduction` already
+    /// applied for the percentage form, deliberately NOT applied for the
+    /// exact `a:spcPts` form), when authored; `None` means each of this
+    /// paragraph's own lines advances by the default pitch of its own
+    /// size instead ([`default_line_pitch_emu`]).
     authored_line_height_emu: Option<i64>,
     /// The shape-level `a:normAutofit/@lnSpcReduction` broadcast
     /// ([`ResolvedParagraphSpacing::ln_spc_reduction_pct1000`]) — carried
@@ -3823,6 +3827,54 @@ fn reduce_by_ln_spc_reduction(advance_emu: i64, reduction_pct1000: Option<i32>) 
             round_emu(i128::from(advance_emu) * i128::from(factor), 100_000)
         }
         None => advance_emu,
+    }
+}
+
+/// One paragraph's own **authored** `a:lnSpc` as an absolute
+/// baseline-to-baseline advance, with the owning shape's own
+/// `a:bodyPr/a:normAutofit/@lnSpcReduction` applied **only to the
+/// percentage form** (`a:spcPct`), never to the exact form
+/// (`a:spcPts`).
+///
+/// **Why the two forms differ.** `a:spcPct` (ECMA-376 §21.1.2.2.11)
+/// states a line height as a *proportion* of the text's own size, so
+/// `lnSpcReduction` — itself a percentage — composes with it naturally.
+/// `a:spcPts` (§21.1.2.2.12) states it as a fixed measure in points;
+/// that is PowerPoint's "Exactly N pt" line spacing, and autofit's
+/// line-spacing reduction does not override an author's exact measure.
+///
+/// **Measured, not assumed** — `Test_Examples/pptx/poi_pptx2svg.pptx`
+/// slide1's "Content Placeholder 4", whose `a:bodyPr` authors
+/// `<a:normAutofit fontScale="85000" lnSpcReduction="10000"/>` and whose
+/// every paragraph authors an exact `a:lnSpc`. Rendered at 960x720
+/// (9525 EMU/px, so 1pt = 4/3 px), against the real PowerPoint PNG
+/// export, comparing the tops of the ink bands *within* one paragraph
+/// (so only `a:lnSpc` is in play, never `a:spcBef`/`a:spcAft`):
+///
+/// | paragraph | `a:lnSpc` | un-reduced | reduced 10% | PowerPoint |
+/// |-----------|-----------|------------|-------------|------------|
+/// | 0 (`sz=2000`) | `spcPts 2000` = 20pt | 26.67px | 24px | **27, 27, 27** |
+/// | 2 (`sz=1600`, `lvl=1`) | `spcPts 3000` = 30pt | 40px | 36px | **40, 40** |
+///
+/// Two paragraphs, two different exact values, both landing on the
+/// un-reduced figure to the pixel. This engine measured 24/24/25 and
+/// 36/36 before this change — exactly 90%, the reduced reading — which
+/// drifted that shape's fourth paragraph 57px up the slide.
+///
+/// The percentage form and the no-`a:lnSpc` default pitch are
+/// deliberately left alone: this fixture authors an exact `a:lnSpc` on
+/// every one of its paragraphs and so carries no evidence either way
+/// about them, and "absent evidence" must not be read as "evidence of
+/// absence". Their behaviour keeps its own two tests.
+fn authored_line_advance_emu(
+    spec: PctOrPts,
+    reference_sz_centipt: i32,
+    reduction_pct1000: Option<i32>,
+) -> i64 {
+    let advance_emu = spacing_to_emu(spec, reference_sz_centipt);
+    match spec {
+        PctOrPts::Pts(_) => advance_emu,
+        PctOrPts::Pct(_) => reduce_by_ln_spc_reduction(advance_emu, reduction_pct1000),
     }
 }
 
@@ -4038,11 +4090,11 @@ fn apply_paragraph_alignment(
         | AlignKind::Distribute
         | AlignKind::ThaiDistribute => {
             if !is_last_line {
-                // The deficit a justified line closes is measured against
-                // the CONTENT box (already insets- and margin-adjusted
-                // above), not the raw shape box -- otherwise every
-                // justified line overhangs its own right margin by
-                // exactly `lIns + rIns + marL + marR`.
+                // The deficit a justified line closes is measured against
+                // the CONTENT box (already insets- and margin-adjusted
+                // above), not the raw shape box -- otherwise every
+                // justified line overhangs its own right margin by
+                // exactly `lIns + rIns + marL + marR`.
                 justify_line(entries, content_width_emu - line_width_emu);
             }
         }
@@ -7010,11 +7062,11 @@ mod build_glyph_runs_wrapping_tests {
     }
 
     /// `lnSpcReduction` combines multiplicatively with an explicit
-    /// `a:lnSpc` on the same paragraph, rather than being ignored in its
-    /// presence -- both attributes are authored on the real fixture's own
-    /// shape simultaneously (some of its paragraphs have their own
-    /// `a:lnSpc`, some don't; both kinds sit under the one shape-level
-    /// `a:normAutofit`).
+    /// **percentage** `a:lnSpc` (`a:spcPct`) on the same paragraph,
+    /// rather than being ignored in its presence. Its exact `a:spcPts`
+    /// sibling behaves the other way — see the test below and
+    /// [`authored_line_advance_emu`] for the measurement that separates
+    /// them.
     #[test]
     fn build_glyph_runs_reduces_an_explicit_a_ln_spc_by_an_authored_normautofit_ln_spc_reduction(
     ) {
@@ -7061,6 +7113,91 @@ mod build_glyph_runs_wrapping_tests {
             "lnSpcReduction=10% must reduce an explicit a:lnSpc=150% down \
              to 135% of one flat line (90% of the 150% base), not leave \
              the un-reduced 150%/+50%-delta untouched: {glyph_runs:?}"
+        );
+    }
+
+    /// The **exact** form of `a:lnSpc` (`a:spcPts`) is NOT reduced by
+    /// `lnSpcReduction`, where its percentage sibling above is — see
+    /// [`authored_line_advance_emu`] for the two-paragraph pixel
+    /// measurement on `Test_Examples/pptx/poi_pptx2svg.pptx` slide1 that
+    /// settled the split.
+    ///
+    /// **Why this test cannot pass by accident.** The bound is built
+    /// from the two pieces the buggy code must *not* combine — the
+    /// authored `a:spcPts` measure on its own (`3000` centipoints x 127
+    /// EMU/centipoint) — and never from the reduction factor. The sizes
+    /// are chosen so nothing cancels: the run is `sz="1600"` (a 16pt em
+    /// = 203_200 EMU) against a 30pt exact line height (381_000 EMU), so
+    /// the correct advance, the 10%-reduced advance (342_900 EMU) and
+    /// the run's own em are three distinct values. An explicit
+    /// `assert_ne!` names the reduced figure, so a regression that
+    /// re-applies the reduction fails on the assertion that exists for
+    /// exactly that reason rather than on an arithmetic coincidence.
+    #[test]
+    fn build_glyph_runs_leaves_an_exact_a_ln_spc_spcpts_unreduced_by_normautofit_ln_spc_reduction()
+    {
+        let shape_id = ObjectId::from_key("lnspcreduction_exact#1");
+        let sz_centipt = 1600;
+        let run = run_with_text(
+            shape_id,
+            0,
+            0,
+            "Supercalifragilisticexpialidocious short",
+            sz_centipt,
+        );
+        let first_word_emu = total_advance(&shape_glyphs_emu(
+            "Supercalifragilisticexpialidocious ",
+            sz_centipt,
+            CARLITO_REGULAR,
+        ));
+        let shape_width_emu = first_word_emu + 10;
+        let scene = scene_with_shape_width(shape_id, shape_width_emu);
+        // The real fixture's own level-1 paragraph: <a:lnSpc><a:spcPts
+        // val="3000"/></a:lnSpc> under <a:normAutofit fontScale="85000"
+        // lnSpcReduction="10000"/>.
+        let exact_centipt = 3000;
+        let spacing = [ResolvedParagraphSpacing {
+            shape_id,
+            paragraph_index: 0,
+            line_spacing: Some(xenon_model::tree::PctOrPts::Pts(exact_centipt)),
+            space_before: None,
+            space_after: None,
+            empty_line_sz_centipt: None,
+            ln_spc_reduction_pct1000: Some(10_000), // 10%
+        }];
+        let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &spacing, &[], &scene);
+
+        assert_eq!(
+            glyph_runs.len(),
+            2,
+            "must wrap into exactly two lines: {glyph_runs:?}"
+        );
+        // 3000 centipoints = 30pt, at 12_700 EMU/pt = 127 EMU/centipoint.
+        let expected_advance_emu = i64::from(exact_centipt) * 127;
+        let reduced_advance_emu = round_emu(i128::from(expected_advance_emu) * 90_000, 100_000);
+        let own_em_emu = i64::from(sz_centipt) * 127;
+        assert_ne!(
+            expected_advance_emu, reduced_advance_emu,
+            "test is ill-posed if the un-reduced and reduced advances coincide"
+        );
+        assert_ne!(
+            expected_advance_emu, own_em_emu,
+            "test is ill-posed if the exact line height equals the run's own em"
+        );
+
+        let advance = baseline_emu(&glyph_runs[1].1) - baseline_emu(&glyph_runs[0].1);
+        assert_eq!(
+            advance, expected_advance_emu,
+            "an exact a:lnSpc/a:spcPts of 30pt must advance the baseline by \
+             exactly 30pt even under a shape-level lnSpcReduction=10%: \
+             autofit reduces a proportional line height, never an author's \
+             exact measure: {glyph_runs:?}"
+        );
+        assert_ne!(
+            advance, reduced_advance_emu,
+            "regression: lnSpcReduction=10% was applied to an EXACT \
+             a:spcPts line height, which PowerPoint does not do (see \
+             authored_line_advance_emu's own measurement table)"
         );
     }
 
