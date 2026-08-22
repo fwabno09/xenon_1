@@ -763,6 +763,45 @@ pub enum PathKind {
         /// `pin 0 adj2 maxAdj2`, `maxAdj2 = */ 100000 w ss`.
         adj2: i32,
     },
+    /// `prstGeom prst="funnel"` — a funnel seen in three-quarter view:
+    /// a wide elliptical mouth tapering to a small spout, with the
+    /// mouth's opening punched through.
+    ///
+    /// Carries **no `avLst` at all** — the only preset in this family
+    /// with nothing adjustable — but is nonetheless the most
+    /// geometrically involved, because its three ellipses are all
+    /// *off-centre* and each has different radii:
+    /// - **mouth rim**, centre `(hc, hd4)`, radii `(wd2, hd4)` — local
+    ///   centre `(0, -0.5)`, local radii `(1, 0.5)`;
+    /// - **spout**, centre `(hc, b - rh3)`, radii `(rw3, rh3) =
+    ///   (wd2/4, hd4/4)` — local centre `(0, 0.875)`, local radii
+    ///   `(0.25, 0.125)`;
+    /// - **mouth opening**, concentric with the rim, radii
+    ///   `(rw2, rh2) = (wd2 - d, hd4 - d)` where `d = */ ss 1 20`.
+    ///
+    /// The first two have *constant* local radii at every aspect ratio
+    /// (`hd4` is always `h/4`); only the opening carries the
+    /// `ss = min(w,h)` cross term, through `d`. The taper angle
+    /// `da = at2 t1 t2` with `t1 = cos wd2 480000`, `t2 = sin hd4 480000`
+    /// is the true direction of parametric `8°` on the rim ellipse, and
+    /// so depends on `wd2/hd4 = 2w/h`.
+    ///
+    /// Sub-path 1 (the silhouette) runs the rim's *upper* arc from
+    /// `stAng1 = cd2 - da` through `swAng1 = cd2 + 2da`, straight down to
+    /// the spout, along the spout's *lower* arc through
+    /// `swAng3 = cd2 - 2da`, and closes up the left side. Sub-path 2 is
+    /// the opening as a full ellipse at `swAng = -21600000` — a negative
+    /// full turn, hence a hole, which is why this shares
+    /// [`Self::ring_contours`] with `donut`/`frame`/`noSmoking` rather
+    /// than [`Self::arc_outline_points`].
+    ///
+    /// **Only half of its driving fixture is fixable here.**
+    /// `Test_Examples/pptx/lo_oox_tdf144742_funnel.pptx` authors the same
+    /// shape twice side by side — once as this preset and once as an
+    /// `a:custGeom` built from `arcTo` segments. This variant addresses
+    /// the preset; the `custGeom` twin needs the guide-formula evaluator
+    /// and `custGeom` curve support, which are separate tickets.
+    Funnel,
     /// `prstGeom prst="blockArc"` — a thick arc band (an annulus sector).
     ///
     /// Despite looking like [`Self::Donut`] with a bite taken out, this
@@ -1573,6 +1612,7 @@ impl PathKind {
             | PathKind::Donut { .. }
             | PathKind::Frame { .. }
             | PathKind::NoSmoking { .. }
+            | PathKind::Funnel
             // `adj`-driven edge insets, four of the five carrying an
             // `ss = min(w,h)` cross term — see
             // [`Self::inset_polygon_points`].
@@ -2551,6 +2591,69 @@ impl PathKind {
                         ihd2,
                         iwd2 / wd2,
                         ihd2 / hd2,
+                        HALF_TURN_60K,
+                        -FULL_TURN_60K,
+                    ));
+                }
+                Some(contours)
+            }
+            PathKind::Funnel => {
+                // No `avLst`; every quantity is derived. `d = */ ss 1 20`
+                // is the only `ss` cross term, and it reaches just the
+                // mouth opening.
+                let d = ss / 20.0;
+                let (wd2, hd2, hd4) = (wf / 2.0, hf / 2.0, hf / 4.0);
+                // `da = at2 t1 t2` with `t1 = cos wd2 480000`,
+                // `t2 = sin hd4 480000`: the *true* direction of
+                // parametric 8 degrees on the rim ellipse, so it depends
+                // on `wd2/hd4`. 480000 is 8 degrees, an exact multiple of
+                // the sine table's own 0.25 degree step.
+                let (sin8, cos8) = sincos_60kdeg(480_000);
+                let inv = 1.0 / FX_ONE as f64;
+                let da = at2_60k(wd2 * (cos8 as f64 * inv), hd4 * (sin8 as f64 * inv));
+                // Rim: local centre (0,-0.5), local radii (1, 0.5) -- both
+                // constant at every aspect ratio, since `hd4` is always
+                // `h/4`. Runs the mouth's upper arc.
+                let mut silhouette = ellipse_arc_local_at(
+                    wd2,
+                    hd4,
+                    1.0,
+                    0.5,
+                    0.0,
+                    -0.5,
+                    HALF_TURN_60K - da,
+                    HALF_TURN_60K + 2 * da,
+                );
+                // Spout: `(rw3, rh3) = (wd2/4, hd4/4)`, centred
+                // `rh3` above the bottom edge. Its lower arc. The source's
+                // `lnTo (x3,y2)` between the two arcs needs no vertex of
+                // its own -- this arc begins exactly where that line ends
+                // -- and the closing left side is the `close`.
+                let (rw3, rh3) = (wd2 / 4.0, hd4 / 4.0);
+                let ry_spout = rh3 / hd2;
+                silhouette.extend(ellipse_arc_local_at(
+                    rw3,
+                    rh3,
+                    rw3 / wd2,
+                    ry_spout,
+                    0.0,
+                    (1.0 - ry_spout) as f32,
+                    da,
+                    HALF_TURN_60K - 2 * da,
+                ));
+                let mut contours = vec![silhouette];
+                // The mouth opening, concentric with the rim: a full
+                // ellipse at `swAng = -21600000`. The negative full turn
+                // is what makes it a hole rather than a lid.
+                let (rw2, rh2) = (wd2 - d, hd4 - d);
+                if rw2 > 0.0 && rh2 > 0.0 {
+                    contours.push(ellipse_arc_local_at(
+                        rw2,
+                        rh2,
+                        rw2 / wd2,
+                        rh2 / hd2,
+                        0.0,
+                        -0.5,
                         HALF_TURN_60K,
                         -FULL_TURN_60K,
                     ));
@@ -4682,6 +4785,55 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `funnel`'s silhouette must wind against its mouth opening, or the
+    /// opening fills in solid — the same contract `donut`/`frame`/
+    /// `noSmoking` depend on, re-asserted because this is the first
+    /// holed preset whose contours are *not* concentric and whose outer
+    /// contour is not a closed ellipse.
+    #[test]
+    fn funnel_mouth_opening_winds_against_its_silhouette() {
+        let contours = PathKind::Funnel
+            .ring_contours(3_600_000, 3_600_000)
+            .expect("contours");
+        assert_eq!(contours.len(), 2, "silhouette plus mouth opening");
+        assert!(
+            signed_area(&contours[0]) > 0.0 && signed_area(&contours[1]) < 0.0,
+            "the opening must wind against the silhouette"
+        );
+    }
+
+    /// The rim and spout ellipses have **constant** local radii at every
+    /// aspect ratio (`hd4` is always `h/4`), while the mouth opening's do
+    /// not, because `d = ss/20` is an `ss` cross term. Pins exactly which
+    /// parts of this shape are aspect-invariant and which are not — the
+    /// judgement the preset's own doc comment makes.
+    #[test]
+    fn funnel_rim_is_aspect_invariant_but_its_opening_is_not() {
+        let square = PathKind::Funnel.ring_contours(1_000, 1_000).expect("sq");
+        let wide = PathKind::Funnel.ring_contours(2_000, 1_000).expect("wide");
+        // Rim: the silhouette's widest excursion is the rim's own local
+        // rx = 1.0 either way.
+        for c in [&square[0], &wide[0]] {
+            let rx = c.iter().fold(0.0_f32, |m, &(x, _)| m.max(x.abs()));
+            assert!(
+                (rx - 1.0).abs() < 1e-2,
+                "the rim's local half-width must be 1.0 at any aspect, got {rx}"
+            );
+        }
+        // Opening: local rx = 1 - 2d/w with d = ss/20, so it shrinks when
+        // ss stays h and w doubles.
+        let open_rx = |c: &Vec<(f32, f32)>| c.iter().fold(0.0_f32, |m, &(x, _)| m.max(x.abs()));
+        let (sq_open, wide_open) = (open_rx(&square[1]), open_rx(&wide[1]));
+        assert!(
+            (sq_open - 0.9).abs() < 1e-2,
+            "square box: 1 - 2*(ss/20)/w = 0.9, got {sq_open}"
+        );
+        assert!(
+            (wide_open - 0.95).abs() < 1e-2,
+            "wide box: ss is h, so 1 - 2*(h/20)/(2h) = 0.95, got {wide_open}"
+        );
     }
 
     #[test]

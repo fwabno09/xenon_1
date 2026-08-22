@@ -1565,7 +1565,10 @@ fn paint_scene(
                     backend.stroke_quad_polygon(&quad, &points, stroke, width_px, style);
                 }
             }
-            PathKind::Donut { .. } | PathKind::Frame { .. } | PathKind::NoSmoking { .. } => {
+            PathKind::Donut { .. }
+            | PathKind::Frame { .. }
+            | PathKind::NoSmoking { .. }
+            | PathKind::Funnel => {
                 // Corpus sweep phase 2 batch 2 (`Test_Examples/pptx/
                 // lo_sd_tdf114848.pptx` slide 6's "Donut 16" and "Frame
                 // 9"): the first two presets in this engine whose fill
