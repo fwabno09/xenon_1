@@ -4,6 +4,106 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-forty-fourth run** (branch `fleet/group3`, fidelity-fleet
+  worktree off `57a6fb3`): ECMA-376 §20.1.6.7's `CT_ObjectStyleDefaults`
+  **category split** -- `a:txDef` governs **text boxes**, `a:spDef`
+  governs shapes. This engine applied `a:spDef` to everything, so a
+  fill-less text box in a deck whose theme gives shapes a coloured
+  default was painted that colour.
+
+  **The bug**: `Test_Examples/pptx/poi_bug65228.pptx`'s own
+  `slideMaster1.xml` holds "TextBox 24" (`p:cNvPr id="8"`), the copyright
+  footer -- `<p:cNvSpPr txBox="1"/>` whose `p:spPr` carries only
+  `a:xfrm`, `a:prstGeom` and an `a:ln`: no fill element and no `p:style`.
+  It therefore resolves nothing directly, nothing from a style ref, is
+  not a placeholder, and reaches LR-A1 step 4. That deck's theme authors
+  **both** categories -- `<a:spDef><a:spPr><a:solidFill><a:srgbClr
+  val="000000"/>` and `<a:txDef><a:spPr><a:noFill/>` -- and reading
+  `spDef` painted the footer solid black.
+
+  **Pixel evidence**: pre-fix, 20335 near-black px in one band spanning
+  `x 1442..2400, y 1369..1395`, whose EMU box (`off(13733929,13044251)
+  ext(9126071,246221)`) matches that shape's authored `a:xfrm` to the
+  pixel. Real PowerPoint paints **zero** black px anywhere on that slide
+  (independently measured: 0 black, 3558218 white).
+
+  **Fix** (`crates/xenon-core/src/theme.rs`): `object_defaults_def_node`
+  generalizes the old `..._sp_def_node` over which `CT_ObjectStyleDefaults`
+  child to read; `object_defaults_def_local_for(is_text_box)` picks
+  `txDef` vs `spDef`; the three readers (`..._direct_fill_in`,
+  `..._def_has_any_direct_fill`, `..._style_fill_ref_in`) take the choice
+  as a parameter, with the original names kept as thin `spDef` wrappers so
+  no existing caller or test churns. New `shape_is_text_box` reads
+  `p:nvSpPr/p:cNvSpPr@txBox` straight off the shape's own `UnknownBag`
+  with the same text-scan idiom `shape_style_fill_ref` uses for `p:style`
+  -- **no model change needed**, since `p:nvSpPr` is already a preserved
+  unmodeled child. `resolve_object_defaults_fill_for` is the new entry
+  point; `resolve_object_defaults_fill` delegates to it with
+  `is_text_box: false`.
+
+  **Deliberate rule, documented on the function**: a text box **never**
+  falls back to `a:spDef` when a theme authors no `a:txDef` -- it resolves
+  `None`. The two are separate, independently-optional categories in
+  ECMA, not a chain, and PowerPoint's own behavior agrees (a text box in a
+  theme with only an `a:spDef` still comes out transparent). Falling back
+  would reinstate this very bug on every deck omitting `a:txDef`.
+  **Honest note on the evidence for that choice**: a scan of all 95
+  group-3 fixtures found 4 with an `spDef` that paints and no `txDef`, but
+  none of them actually discriminates the rule -- two keep their bare text
+  boxes on slide10/slide11 (only slide 1 is rendered) and
+  `poi_ArtisticEffectSample`'s is a 104624x46166 EMU master box (~11x5 px,
+  below the metric's resolution). So the rule rests on ECMA plus
+  PowerPoint's documented behavior, not on a fixture in this group.
+
+  **Result**: `poi_bug65228` score 4.48 -> 3.77, SSIM 0.9847 -> 0.9854,
+  **mean abs channel diff 2.157 -> 0.996** (halved). Group mean over all
+  74 measured: SSIM 0.9171 (unchanged at 4dp), mean abs 6.594 -> 6.578,
+  mean score 15.337 -> 15.327. Exactly one fixture moved; **zero
+  regressions**. Reported coverage falls 98.79% -> 97.32% -- the same
+  ink-mask artifact this branch's earlier entries already documented:
+  removing a wrongly-painted black block removes "ink", and `fidelity.py`
+  measures ink against the white background.
+
+  **A prediction that was too strong, and what it taught**: this run
+  predicted "20335 black px -> 0". The measured answer is **1925**, and
+  the first version of the new e2e test asserted `black == 0` and
+  therefore FAILED. That failure was the useful part: the residual 1925 px
+  sit in the *same* box and are the footer's own **glyphs**, which this
+  engine still renders pure black while PowerPoint renders them
+  `(64,64,64)`. So the fill accounted for ~18410 px and is fully gone (the
+  box went from ~0% white to 66.5% white), while a **separate,
+  still-open run-COLOR bug on master-inherited text** accounts for the
+  rest. The test now asserts the fill is gone (box majority-white,
+  near-black < 4000) and carries that residual as an explicit
+  "DISCLOSED, NOT ASSERTED FIXED" comment rather than an assertion tuned
+  until it passed.
+
+  **Second lead this exposed, not fixed here**: with the black fill gone,
+  a thin box outline is now visible around that same footer where
+  PowerPoint draws none. The shape authors `<a:ln w="12700"><a:miter
+  lim="400000"/></a:ln>` -- an `a:ln` with **no `EG_FillProperties` child
+  at all**, which ECMA leaves unspecified and PowerPoint paints as
+  nothing. Neither `spDef` nor `txDef` in that theme supplies a line fill
+  (both are `<a:noFill/>`), so the stroke is being fabricated somewhere in
+  the line category. Scoped follow-up, recorded not chased.
+
+  **Tests**: 3 new unit tests in `crates/xenon-core/src/theme.rs` --
+  `shape_is_text_box_reads_p_cnvsppr_tx_box` (5 shapes incl. `txBox="true"`,
+  `txBox="0"`, a `p:cNvSpPr` with only a nested `a:spLocks`, and an absent
+  `p:nvSpPr`), `resolve_object_defaults_fill_reads_tx_def_for_a_text_box_
+  and_sp_def_for_a_shape` (one theme, both categories, opposite answers,
+  plus that the old entry point still means "shape"), and
+  `a_text_box_never_falls_back_to_sp_def_when_tx_def_is_absent` (with a
+  sanity assert that the shape category really does resolve in that same
+  theme). Plus real-fixture pixel test `real_world_poi_bug65228_tx_def_
+  leaves_the_master_text_box_footer_unfilled`, which also asserts the
+  slide's own directly-filled purple shape still paints >50000 px --
+  proving the split did not simply disable the objectDefaults tier.
+  `cargo test -p xenon-core --lib`: 801 passed, 0 failed. `render_e2e`: 88
+  passed, 4 failed -- the same 4 this branch already proved pre-existing
+  by re-running at a pristine `57a6fb3` checkout. `cargo build
+  --workspace` green.
+
 - **Hundred-forty-third run** (branch `fleet/group3`, fidelity-fleet
   worktree off `57a6fb3`): a paragraph's own **`a:pPr@marL`/`@marR`**
   (ECMA-376 §21.1.2.2.7) now shift where its lines actually start.

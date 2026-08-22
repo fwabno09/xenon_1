@@ -1464,9 +1464,80 @@ pub fn resolve_shape_fill_full(
 /// ([`direct_child_by_local_name`]), since `a:lnDef`/`a:txDef` are its
 /// documented siblings, not nested inside it.
 fn object_defaults_sp_def_node(theme_tree: &RawTree) -> Option<usize> {
+    object_defaults_def_node(theme_tree, b"spDef")
+}
+
+/// [`object_defaults_sp_def_node`] generalized over **which**
+/// `CT_ObjectStyleDefaults` child to read: `a:spDef` for shapes,
+/// `a:txDef` for text boxes (`a:lnDef`, the third sibling, has no caller
+/// here yet).
+fn object_defaults_def_node(theme_tree: &RawTree, def_local: &[u8]) -> Option<usize> {
     let root = theme_tree.root_index();
     let object_defaults = find_first_by_local_name(theme_tree, root, b"objectDefaults")?;
-    direct_child_by_local_name(theme_tree, object_defaults, b"spDef")
+    direct_child_by_local_name(theme_tree, object_defaults, def_local)
+}
+
+/// Which `a:objectDefaults` child governs a shape: ECMA-376
+/// §20.1.6.7 `CT_ObjectStyleDefaults` defines `a:spDef` as the default
+/// for **shapes**, `a:txDef` for **text boxes**, and `a:lnDef` for lines.
+/// A `p:sp` carrying `<p:cNvSpPr txBox="1"/>` is a text box and therefore
+/// takes `a:txDef`, never `a:spDef`.
+///
+/// **Real, pixel-verified bug this distinction closes**:
+/// `Test_Examples/pptx/poi_bug65228.pptx`'s `slideMaster1.xml` holds
+/// "TextBox 24" (`p:cNvPr id="8"`), the copyright footer -- a
+/// `<p:cNvSpPr txBox="1"/>` with **no fill element and no `p:style`**, so
+/// it reaches LR-A1 step 4. That deck's own theme authors **both**
+/// `<a:spDef><a:spPr><a:solidFill><a:srgbClr val="000000"/>` and
+/// `<a:txDef><a:spPr><a:noFill/>`. Reading `spDef` for it painted a solid
+/// black band -- measured at 20335 near-black px spanning
+/// `x 1442..2400, y 1369..1395`, whose EMU box
+/// (`off(13733929,13044251) ext(9126071,246221)`) matches that shape's
+/// own authored `a:xfrm` exactly -- where the real PowerPoint export is
+/// plain white with (64,64,64) text. Real PowerPoint paints **zero**
+/// black pixels anywhere on that slide.
+fn object_defaults_def_local_for(is_text_box: bool) -> &'static [u8] {
+    if is_text_box {
+        b"txDef"
+    } else {
+        b"spDef"
+    }
+}
+
+/// Whether a shape's own `p:nvSpPr/p:cNvSpPr` carries `@txBox="1"` --
+/// i.e. whether ECMA considers this `p:sp` a **text box** rather than a
+/// shape, which decides between `a:txDef` and `a:spDef`
+/// ([`object_defaults_def_local_for`]).
+///
+/// `p:nvSpPr` is not in the P0 typed subset of `p:sp`
+/// (`xenon_model::tree::Shape`'s own doc comment lists it as a preserved
+/// unmodeled child), so it is read here straight off the shape's bag with
+/// the same nested [`find_tag_start`]/[`extract_own_attr`] text-scan
+/// idiom [`shape_style_fill_ref`] already uses for `p:style` -- no model
+/// change needed. `@txBox` is an ECMA `xsd:boolean`, so `"1"`/`"true"`
+/// both count and anything else (including an absent attribute) is
+/// "not a text box", the same strict lexical reading
+/// `crate::text`'s own `para_def_rpr_bool` applies.
+#[must_use]
+pub fn shape_is_text_box(shape_bag: &UnknownBag) -> bool {
+    let Some(nv_bytes) = shape_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"nvSpPr".as_slice()))
+        .map(|e| e.bytes.as_slice())
+    else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(nv_bytes) else {
+        return false;
+    };
+    let Some(c_nv_sp_pr) = find_tag_start(text, "cNvSpPr") else {
+        return false;
+    };
+    matches!(
+        extract_own_attr(text, c_nv_sp_pr, "txBox").as_deref(),
+        Some("1" | "true")
+    )
 }
 
 /// [`object_defaults_sp_def_node`]'s own `a:spPr`'s **direct** `a:solidFill`
@@ -1478,8 +1549,15 @@ fn object_defaults_sp_def_node(theme_tree: &RawTree) -> Option<usize> {
 /// side `UnknownBag` byte-scan case [`shape_solid_fill`] itself needs).
 #[must_use]
 fn object_defaults_direct_fill(theme_tree: &RawTree) -> Option<FillRef> {
-    let sp_def = object_defaults_sp_def_node(theme_tree)?;
-    let sp_pr = direct_child_by_local_name(theme_tree, sp_def, b"spPr")?;
+    object_defaults_direct_fill_in(theme_tree, b"spDef")
+}
+
+/// [`object_defaults_direct_fill`] over an explicit `a:spDef`/`a:txDef`
+/// choice ([`object_defaults_def_local_for`]).
+#[must_use]
+fn object_defaults_direct_fill_in(theme_tree: &RawTree, def_local: &[u8]) -> Option<FillRef> {
+    let def = object_defaults_def_node(theme_tree, def_local)?;
+    let sp_pr = direct_child_by_local_name(theme_tree, def, b"spPr")?;
     let solid_fill = direct_child_by_local_name(theme_tree, sp_pr, b"solidFill")?;
     let text = std::str::from_utf8(theme_tree.bytes(theme_tree.node(solid_fill).span)).ok()?;
     color_ref_in(text)
@@ -1509,10 +1587,20 @@ fn object_defaults_direct_fill(theme_tree: &RawTree) -> Option<FillRef> {
 /// inside the theme's own default definition.
 #[must_use]
 fn object_defaults_sp_def_has_any_direct_fill(theme_tree: &RawTree) -> bool {
-    let Some(sp_def) = object_defaults_sp_def_node(theme_tree) else {
+    object_defaults_def_has_any_direct_fill(theme_tree, b"spDef")
+}
+
+/// [`object_defaults_sp_def_has_any_direct_fill`] over an explicit
+/// `a:spDef`/`a:txDef` choice ([`object_defaults_def_local_for`]). The
+/// guard matters just as much for `a:txDef`, whose overwhelmingly common
+/// real-world authoring is exactly `<a:spPr><a:noFill/>...` -- the shape
+/// `poi_bug65228.pptx`'s own theme takes.
+#[must_use]
+fn object_defaults_def_has_any_direct_fill(theme_tree: &RawTree, def_local: &[u8]) -> bool {
+    let Some(def) = object_defaults_def_node(theme_tree, def_local) else {
         return false;
     };
-    let Some(sp_pr) = direct_child_by_local_name(theme_tree, sp_def, b"spPr") else {
+    let Some(sp_pr) = direct_child_by_local_name(theme_tree, def, b"spPr") else {
         return false;
     };
     let RawKind::Element { children, .. } = &theme_tree.node(sp_pr).kind else {
@@ -1526,7 +1614,17 @@ fn object_defaults_sp_def_has_any_direct_fill(theme_tree: &RawTree) -> bool {
 
 #[must_use]
 fn object_defaults_style_fill_ref(theme_tree: &RawTree) -> Option<StyleFillRef> {
-    let sp_def = object_defaults_sp_def_node(theme_tree)?;
+    object_defaults_style_fill_ref_in(theme_tree, b"spDef")
+}
+
+/// [`object_defaults_style_fill_ref`] over an explicit `a:spDef`/`a:txDef`
+/// choice ([`object_defaults_def_local_for`]).
+#[must_use]
+fn object_defaults_style_fill_ref_in(
+    theme_tree: &RawTree,
+    def_local: &[u8],
+) -> Option<StyleFillRef> {
+    let sp_def = object_defaults_def_node(theme_tree, def_local)?;
     let style = direct_child_by_local_name(theme_tree, sp_def, b"style")?;
     let fill_ref = direct_child_by_local_name(theme_tree, style, b"fillRef")?;
     let text = std::str::from_utf8(theme_tree.bytes(theme_tree.node(fill_ref).span)).ok()?;
@@ -1565,12 +1663,39 @@ pub fn resolve_object_defaults_fill(
     clr_map: &ClrMap,
     scheme: &ColorScheme,
 ) -> Option<ResolvedColor> {
-    if let Some(FillRef { base, transforms }) = object_defaults_direct_fill(theme_tree) {
+    resolve_object_defaults_fill_for(theme_tree, false, clr_map, scheme)
+}
+
+/// [`resolve_object_defaults_fill`] over ECMA's own
+/// `CT_ObjectStyleDefaults` category split: `is_text_box` selects
+/// `a:txDef` instead of `a:spDef` ([`object_defaults_def_local_for`] has
+/// the rule and the real fixture). Every tier below behaves identically;
+/// only *which* default definition is read changes.
+///
+/// **A text box never falls back to `a:spDef`.** When a theme authors no
+/// `a:txDef` at all, this resolves `None` (no objectDefaults fill) rather
+/// than borrowing the shape category's own default. That is both ECMA's
+/// reading -- the two are separate, independently-optional categories,
+/// not a chain -- and PowerPoint's own observed behavior: a text box
+/// inserted into a deck whose theme has only an `a:spDef` still comes out
+/// transparent, never filled with the shape default. Falling back would
+/// reintroduce exactly the black-footer bug this split exists to fix, on
+/// every deck whose theme happens to omit `a:txDef`.
+#[must_use]
+pub fn resolve_object_defaults_fill_for(
+    theme_tree: &RawTree,
+    is_text_box: bool,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedColor> {
+    let def_local = object_defaults_def_local_for(is_text_box);
+    if let Some(FillRef { base, transforms }) = object_defaults_direct_fill_in(theme_tree, def_local)
+    {
         if let Some(rgb) = resolve_fill_color_ref(&base, clr_map, scheme) {
             return Some(apply_color_transforms((rgb.r, rgb.g, rgb.b), &transforms));
         }
     }
-    if object_defaults_sp_def_has_any_direct_fill(theme_tree) {
+    if object_defaults_def_has_any_direct_fill(theme_tree, def_local) {
         // Same ECMA precedence `resolve_shape_fill_full` already applies
         // to a real shape's own `p:spPr` (see `shape_has_any_direct_fill`):
         // any authored direct `EG_FillProperties` choice -- including a
@@ -1601,7 +1726,7 @@ pub fn resolve_object_defaults_fill(
         // 0.3 px); real PowerPoint leaves it fully transparent.
         return None;
     }
-    let style_ref = object_defaults_style_fill_ref(theme_tree)?;
+    let style_ref = object_defaults_style_fill_ref_in(theme_tree, def_local)?;
     let entry_ops = fill_style_slot_phclr_ops(theme_tree, style_ref.idx)?;
     let rgb = resolve_fill_color_ref(&style_ref.fill.base, clr_map, scheme)?;
     let mut ops = style_ref.fill.transforms;
@@ -5377,7 +5502,19 @@ fn collect_fills_with_chain(
                     // tier either (there is nothing to consult), not a
                     // lost shape -- the earlier tiers above already had
                     // their unconditional/best-effort chance.
-                    theme_tree.and_then(|tt| resolve_object_defaults_fill(tt, clr_map, scheme))
+                    // ECMA `CT_ObjectStyleDefaults` splits by category: a
+                    // `<p:cNvSpPr txBox="1"/>` shape is a TEXT BOX and
+                    // takes `a:txDef`, everything else takes `a:spDef`
+                    // (see `object_defaults_def_local_for`'s own doc
+                    // comment for the real black-footer fixture).
+                    theme_tree.and_then(|tt| {
+                        resolve_object_defaults_fill_for(
+                            tt,
+                            shape_is_text_box(&s.unknown),
+                            clr_map,
+                            scheme,
+                        )
+                    })
                 });
                 if let Some(rgb) = with_object_defaults {
                     out.push((s.id, rgb));
@@ -8275,6 +8412,128 @@ mod tests {
             resolve_object_defaults_fill(&object_defaults_style_ref_theme_tree(), &map, &scheme)
                 .is_some(),
             "an empty a:spPr must leave the style-matrix tier live"
+        );
+    }
+
+    /// `poi_bug65228.pptx`'s own theme shape, transcribed: `a:spDef` with
+    /// a black `a:solidFill`, `a:txDef` with `a:noFill`. A text box must
+    /// read `a:txDef` (no fill); a shape must read `a:spDef` (black).
+    fn object_defaults_sp_and_tx_theme_tree() -> RawTree {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="t">
+  <a:themeElements>
+    <a:clrScheme name="t">
+      <a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>
+      <a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>
+      <a:dk2><a:srgbClr val="44546A"/></a:dk2>
+      <a:lt2><a:srgbClr val="E7E6E6"/></a:lt2>
+      <a:accent1><a:srgbClr val="4472C4"/></a:accent1>
+      <a:accent2><a:srgbClr val="ED7D31"/></a:accent2>
+      <a:accent3><a:srgbClr val="A5A5A5"/></a:accent3>
+      <a:accent4><a:srgbClr val="FFC000"/></a:accent4>
+      <a:accent5><a:srgbClr val="5B9BD5"/></a:accent5>
+      <a:accent6><a:srgbClr val="70AD47"/></a:accent6>
+      <a:hlink><a:srgbClr val="0563C1"/></a:hlink>
+      <a:folHlink><a:srgbClr val="954F72"/></a:folHlink>
+    </a:clrScheme>
+    <a:fmtScheme name="t">
+      <a:fillStyleLst>
+        <a:solidFill><a:schemeClr val="phClr"/></a:solidFill>
+      </a:fillStyleLst>
+    </a:fmtScheme>
+  </a:themeElements>
+  <a:objectDefaults>
+    <a:spDef>
+      <a:spPr><a:solidFill><a:srgbClr val="000000"/></a:solidFill><a:ln w="12700"><a:noFill/></a:ln></a:spPr>
+    </a:spDef>
+    <a:txDef>
+      <a:spPr><a:noFill/><a:ln w="12700"><a:noFill/></a:ln></a:spPr>
+    </a:txDef>
+  </a:objectDefaults>
+</a:theme>"#;
+        RawTree::parse(xml, &XmlLimits::default()).expect("parses")
+    }
+
+    #[test]
+    fn shape_is_text_box_reads_p_cnvsppr_tx_box() {
+        for (xml, want) in [
+            (
+                &br#"<p:nvSpPr><p:cNvPr id="8" name="TextBox 24"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>"#[..],
+                true,
+            ),
+            (
+                &br#"<p:nvSpPr><p:cNvPr id="8" name="T"/><p:cNvSpPr txBox="true"/><p:nvPr/></p:nvSpPr>"#[..],
+                true,
+            ),
+            // A plain shape: `p:cNvSpPr` present but no `@txBox`.
+            (
+                &br#"<p:nvSpPr><p:cNvPr id="9" name="Oval 5"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>"#[..],
+                false,
+            ),
+            // Explicitly off.
+            (
+                &br#"<p:nvSpPr><p:cNvPr id="9" name="S"/><p:cNvSpPr txBox="0"/><p:nvPr/></p:nvSpPr>"#[..],
+                false,
+            ),
+            // `noGrp` lock present, no txBox -- must not be confused by
+            // other attributes on a nested element.
+            (
+                &br#"<p:nvSpPr><p:cNvPr id="2" name="S"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph idx="1"/></p:nvPr></p:nvSpPr>"#[..],
+                false,
+            ),
+        ] {
+            assert_eq!(shape_is_text_box(&bag_with(xml)), want, "{:?}", std::str::from_utf8(xml));
+        }
+        // No `p:nvSpPr` in the bag at all.
+        assert!(!shape_is_text_box(&UnknownBag::new()));
+    }
+
+    /// The regression itself: same theme, same tier, opposite answers for
+    /// a text box and a shape.
+    #[test]
+    fn resolve_object_defaults_fill_reads_tx_def_for_a_text_box_and_sp_def_for_a_shape() {
+        let (scheme, map) = scheme_and_map();
+        let theme = object_defaults_sp_and_tx_theme_tree();
+
+        assert_eq!(
+            resolve_object_defaults_fill_for(&theme, false, &map, &scheme),
+            Some(ResolvedColor {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 255
+            }),
+            "a plain shape takes a:spDef's own black solidFill"
+        );
+        assert_eq!(
+            resolve_object_defaults_fill_for(&theme, true, &map, &scheme),
+            None,
+            "a text box takes a:txDef's own a:noFill -- painting spDef's \
+             black here is the poi_bug65228 copyright-footer bug"
+        );
+        // The default-arg entry point must still mean "shape".
+        assert_eq!(
+            resolve_object_defaults_fill(&theme, &map, &scheme),
+            resolve_object_defaults_fill_for(&theme, false, &map, &scheme),
+        );
+    }
+
+    /// A text box in a theme with **no** `a:txDef` must resolve nothing --
+    /// never borrow `a:spDef`, which would reinstate the bug wherever a
+    /// theme omits the text-box category.
+    #[test]
+    fn a_text_box_never_falls_back_to_sp_def_when_tx_def_is_absent() {
+        let (scheme, map) = scheme_and_map();
+        // This theme has an a:spDef (direct AABBCC solid) and no a:txDef.
+        let theme = object_defaults_direct_and_style_ref_theme_tree();
+        assert!(
+            resolve_object_defaults_fill_for(&theme, false, &map, &scheme).is_some(),
+            "sanity: the shape category really does resolve here"
+        );
+        assert_eq!(
+            resolve_object_defaults_fill_for(&theme, true, &map, &scheme),
+            None,
+            "absent a:txDef means no objectDefaults fill for a text box"
         );
     }
 

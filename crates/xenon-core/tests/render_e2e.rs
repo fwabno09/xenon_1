@@ -10359,3 +10359,112 @@ fn real_world_poi_bug63290_para_def_rpr_sizes_and_colors_a_run_with_no_rpr() {
     );
     let _ = (rx1, gx1);
 }
+
+// ---------------------------------------------------------------------
+// ECMA `CT_ObjectStyleDefaults` category split: a:txDef governs TEXT
+// BOXES, a:spDef governs shapes.
+// ---------------------------------------------------------------------
+
+/// `Test_Examples/pptx/poi_bug65228.pptx`'s `slideMaster1.xml` holds
+/// "TextBox 24" (`p:cNvPr id="8"`) -- the copyright footer, a
+/// `<p:cNvSpPr txBox="1"/>` whose `p:spPr` carries only `a:xfrm`,
+/// `a:prstGeom` and an `a:ln`: **no fill element and no `p:style`**. It
+/// therefore resolves nothing from its own direct properties, nothing
+/// from a style ref, is not a placeholder, and reaches LR-A1 step 4.
+///
+/// That deck's theme authors BOTH categories:
+/// `<a:spDef><a:spPr><a:solidFill><a:srgbClr val="000000"/>` and
+/// `<a:txDef><a:spPr><a:noFill/>`. ECMA-376 §20.1.6.7 gives `a:txDef` to
+/// text boxes; reading `a:spDef` for this shape painted a solid black
+/// band.
+///
+/// **Measured pre-fix**: 20335 near-black pixels in one band spanning
+/// `x 1442..2400, y 1369..1395`, whose EMU box back-converts to
+/// `off(13733929, 13044251) ext(9126071, 246221)` -- that shape's own
+/// authored `a:xfrm`, to the pixel. The real PowerPoint export shows
+/// plain white there with (64,64,64) text.
+///
+/// **Post-fix, measured honestly**: 1925 near-black px remain in that
+/// same box and the box is 66.5% white (it was ~0% white). The fill is
+/// gone; what remains is the footer's own GLYPHS, which this engine
+/// still renders pure black while PowerPoint renders them (64,64,64).
+/// That residual is a separate run-color bug on master-inherited text
+/// and is deliberately not covered here -- an initial version of this
+/// test asserted "zero black on the slide" and failed for exactly that
+/// reason, which is how the distinction was found.
+#[test]
+fn real_world_poi_bug65228_tx_def_leaves_the_master_text_box_footer_unfilled() {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_bug65228.pptx") else {
+        return;
+    };
+    let names = slide_part_names(&open_package(&bytes));
+    assert_eq!(names.len(), 1, "poi_bug65228.pptx has one slide");
+    let slide1 = &names[0];
+
+    let png = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png);
+
+    // The footer box, in pixels (its EMU a:xfrm back-converts here
+    // exactly -- see this test's own doc comment).
+    let (fx0, fy0, fx1, fy1) = (1442u32, 1369u32, 2400u32, 1395u32);
+    let mut white = 0u32;
+    let mut black = 0u32;
+    let mut total = 0u32;
+    for y in fy0..=fy1 {
+        for x in fx0..=fx1 {
+            let i = ((y * w + x) * 4) as usize;
+            let (r, g, b) = (pixels[i], pixels[i + 1], pixels[i + 2]);
+            total += 1;
+            if r >= 245 && g >= 245 && b >= 245 {
+                white += 1;
+            }
+            if r <= 30 && g <= 30 && b <= 30 {
+                black += 1;
+            }
+        }
+    }
+
+    // THE FIX: the box is no longer FILLED. Pre-fix it was a solid
+    // `a:spDef` black rectangle -- 20335 near-black px, essentially zero
+    // white. Post-fix the slide background shows through and only the
+    // footer's own glyphs remain dark.
+    assert!(
+        white * 2 > total,
+        "the master's own txBox=\"1\" footer must take a:txDef (a:noFill),          leaving the slide background visible through it -- got only          {white}/{total} white px, which means it is still being filled"
+    );
+    assert!(
+        black < 4_000,
+        "pre-fix this box was 20335 near-black px of solid a:spDef fill;          only the footer's own glyphs may remain dark -- got {black}"
+    );
+
+    // DISCLOSED, NOT ASSERTED FIXED: real PowerPoint paints *zero* black
+    // pixels anywhere on this slide (independently measured: 0 black,
+    // 3558218 white) because its footer text is (64,64,64) dark grey.
+    // This engine still renders that master-inherited run pure black, so
+    // ~1925 px here remain darker than PowerPoint's. That is a separate,
+    // still-open run-COLOR bug on master-inherited text -- unrelated to
+    // the fill category this test covers, and deliberately not asserted
+    // away here. The bound above is set to catch a regression of the
+    // *fill* (a 20335-px block), not to bless the glyph color.
+
+    // And the shape category must still work: this same deck's own
+    // "Marz 2021..." homePlate carries a direct `a:solidFill` 7300BF,
+    // which must still paint (proving the txDef split did not simply
+    // disable the objectDefaults tier or the fill path generally).
+    let mut purple = 0u32;
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            if pixels[i].abs_diff(0x73) <= 12
+                && pixels[i + 1] <= 12
+                && pixels[i + 2].abs_diff(0xBF) <= 12
+            {
+                purple += 1;
+            }
+        }
+    }
+    assert!(
+        purple > 50_000,
+        "the slide's own directly-filled purple shape must still paint          (got {purple} px)"
+    );
+}
