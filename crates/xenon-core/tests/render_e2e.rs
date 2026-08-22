@@ -10578,3 +10578,69 @@ fn b9_guide_evaluator_resolves_the_predicted_custom_polygons_on_cshapes() {
         );
     }
 }
+
+/// `p:cNvPr@hidden` — ECMA-376's "specifies whether this DrawingML
+/// object shall be displayed". `Test_Examples/pptx/
+/// lo_sd_hidden_group_shape.pptx` is 1159 bytes of slide: a single
+/// `<p:grpSp>` carrying `<p:cNvPr name="HiddenGroup" hidden="1"/>`
+/// around one red rectangle. PowerPoint renders a **blank slide**; this
+/// engine painted the rectangle, displaying content the author
+/// explicitly hid.
+///
+/// That is a **correctness** bug, not a fidelity gap, and it is worth
+/// knowing how it hid for so long: ground truth is blank, so both ink
+/// masks were degenerate and the fidelity composite scored it 1.35 —
+/// rank 65 of 93, among the *best* fixtures in the group — until that
+/// score gained a `blur_abs` term, whereupon it surfaced at rank 34.
+///
+/// Asserted on pixels rather than on the id list, because the id list
+/// being right while something still paints is exactly the failure this
+/// needs to exclude.
+#[test]
+fn cnvpr_hidden_suppresses_a_hidden_group_and_everything_inside_it() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_hidden_group_shape.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let tree = lift_part_tree(&bytes, &names[0]);
+
+    // Both objects are hidden: the group by its own attribute, the
+    // rectangle by inheritance from it.
+    let hidden = xenon_core::shape_kind::slide_hidden_ids(&tree);
+    assert_eq!(
+        hidden.len(),
+        2,
+        "the HiddenGroup and the Rectangle inside it -- a flat filter \
+         that missed the descendant would report 1"
+    );
+
+    let png = render_slide_png_with_theme(&bytes, &names[0], SCALE_FX_ONE).expect("renders");
+    let (w, h, px) = decode_png(&png);
+    assert!(w > 0 && h > 0);
+
+    // The slide must be uniformly its own background: no rectangle, and
+    // in particular nothing red (the hidden shape's own fill).
+    let first = (px[0], px[1], px[2]);
+    let mut reddish = 0usize;
+    let mut differing = 0usize;
+    for p in px.chunks_exact(4) {
+        let (r, g, b) = (p[0], p[1], p[2]);
+        if (r, g, b) != first {
+            differing += 1;
+        }
+        if r > 128 && g < 100 && b < 100 {
+            reddish += 1;
+        }
+    }
+    assert_eq!(
+        reddish, 0,
+        "a shape marked hidden=\"1\" must paint nothing; {reddish} red \
+         pixels means the hidden rectangle was still drawn"
+    );
+    assert_eq!(
+        differing, 0,
+        "PowerPoint renders this slide blank, so every pixel must be the \
+         same background colour"
+    );
+}

@@ -47,7 +47,8 @@ use crate::presentation::{
     presentation_raw_tree, slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU,
 };
 use crate::shape_kind::{
-    slide_ole_object_ids, slide_path_kinds, slide_tables, slide_unpaintable_ids,
+    slide_hidden_ids, slide_ole_object_ids, slide_path_kinds, slide_tables,
+    slide_unpaintable_ids,
 };
 use crate::table::RawTable;
 use crate::table_style::{read_table_style_list_for_presentation, resolve_cell_fill, CellPosition};
@@ -882,6 +883,22 @@ pub fn resolve_slide_scene_with_theme(
         slide_w,
         slide_h,
     );
+
+    // `p:cNvPr@hidden` (`crate::shape_kind::slide_hidden_ids`, which also
+    // walks into hidden groups): drop the shape here, before any
+    // per-category resolver below runs. Every painted element -- fill,
+    // stroke, text run, image, shadow -- is keyed by `ObjectId` and
+    // looked up against this list, so removing the shape removes all of
+    // it, and a hidden group takes its whole subtree with it.
+    //
+    // Deliberately a *render*-path filter, not a lift- or layout-path
+    // one: `hidden` means "shall not be displayed", not "does not
+    // exist". The shape stays in the model, keeps its geometry, and
+    // still round-trips byte-for-byte through the writer.
+    let hidden = crate::shape_kind::slide_hidden_ids(&lifted.tree);
+    if !hidden.is_empty() {
+        scene.shapes.retain(|s| !hidden.contains(&s.id));
+    }
 
     let theme_name = master_name
         .as_deref()
@@ -1743,7 +1760,16 @@ fn resolve_inherited_background_shapes(
     let mut bg_tree = tree.clone();
     bg_tree.shapes = bg_shapes;
 
-    let scene = resolve_scene_with_chain(&bg_tree, None, None, slide_w_emu, slide_h_emu);
+    let mut scene = resolve_scene_with_chain(&bg_tree, None, None, slide_w_emu, slide_h_emu);
+    // `p:cNvPr@hidden` applies to a master's or layout's own background
+    // shapes exactly as it does to a slide's own -- `Test_Examples/pptx/
+    // lo_sd_tablescale.pptx` hides a `p:graphicFrame` and a `p:pic` (both
+    // named "Objekt 7") on its slideMaster, and an inherited hidden shape
+    // must not composite onto every slide using that master.
+    let hidden = slide_hidden_ids(&bg_tree);
+    if !hidden.is_empty() {
+        scene.shapes.retain(|s| !hidden.contains(&s.id));
+    }
     if scene.shapes.is_empty() {
         return None;
     }

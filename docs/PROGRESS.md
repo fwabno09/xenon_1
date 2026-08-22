@@ -4,6 +4,97 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-forty-eighth run** (branch `fleet/group2`, `p:cNvPr@hidden`):
+  a **correctness** bug, not a fidelity gap — this engine displayed
+  content the author explicitly marked hidden.
+  `lo_sd_hidden_group_shape` goes from score 17.62 to **0.00**, SSIM
+  0.9731 to **1.0000**, mean abs 8.135 to **0.000**: pixel-exact against
+  PowerPoint.
+
+  **How it stayed hidden.** The fixture's whole slide is 1159 bytes: one
+  `<p:grpSp>` carrying `<p:cNvPr name="HiddenGroup" hidden="1"/>` around
+  a single red rectangle. Ground truth is a **blank slide**, so both ink
+  masks were degenerate and the fidelity composite scored it **1.35 —
+  rank 65 of 93, among the group's best fixtures** — while we painted a
+  large red square that should not exist. `blur_abs` read 8.13 the whole
+  time and carried no weight in the score. It surfaced only after the
+  composite gained a `blur_abs` term, at rank 34. The measurement defect
+  was not merely inflating pixel-correct fixtures; it was **concealing a
+  correctness bug**.
+
+  **Census, with the trap it caught.** 32 `hidden=` attributes across the
+  96-fixture corpus, every one accounted for — and **29 of them are
+  `<xsd:element hidden="true">` inside `customXml/` parts**, SharePoint
+  metadata schemas with nothing to do with drawing. Only **3** are real
+  `p:cNvPr@hidden`, in **2** fixtures:
+  `lo_sd_hidden_group_shape` (a `p:grpSp` on a slide) and
+  `lo_sd_tablescale` (a `p:graphicFrame` *and* a `p:pic`, both on a
+  **slideMaster**). A census that reported "8 affected fixtures" from a
+  bare `hidden=` grep would have been wrong by 4x.
+
+  **`lo_sd_group` was NOT the same bug.** The hypothesis that it shared
+  the group-recursion cause was tested and disproved — it carries no
+  `hidden` attribute anywhere. It remains an open, separate target at
+  rank 30.
+
+  **Blast radius predicted at 2 fixtures; exactly 1 changed**, for a
+  verified reason: `lo_sd_tablescale`'s two hidden objects are an OLE
+  `p:graphicFrame` and the `p:pic` **nested inside it** as its
+  `mc:AlternateContent` fallback (both named "Objekt 7"). Every
+  `GraphicFrame` was already excluded from painting by
+  `slide_unpaintable_ids`, and the nested pic never reaches the scene as
+  an independent node — so the new filter correctly identifies both and
+  is a verified no-op there.
+
+  **Scope is painting, deliberately.** ECMA-376's `hidden` is "specifies
+  whether this DrawingML object shall be displayed" — a display
+  property, not a deletion. The filter is applied on the **render** path
+  (`retain` against the resolved scene, exactly the technique
+  `slide_unpaintable_ids` already uses), at two sites: the slide's own
+  shapes and, separately, the master/layout tier inside
+  `resolve_inherited_background_shapes` — an inherited hidden shape must
+  not composite onto every slide using that master. Filtering earlier —
+  in the lift, or in `xenon_layout`'s transform walk — would make a
+  hidden shape vanish from the document model, which is a different and
+  wrong claim: the object still exists, keeps its geometry, still
+  round-trips byte-for-byte, and is still reported by the model view and
+  `inspect`.
+
+  **Read from the preserved bag, not modeled as a field.** `p:nv*Pr` is
+  unmodeled and lands in each node's `UnknownBag` verbatim, so
+  `cnvpr_hidden` scans it with the same quote-aware `extract_own_attr`
+  `cust_geom_kind` uses. Adding a `hidden` field to the model types
+  instead would have broken **122 struct-literal construction sites**
+  (`Shape` 93, `GroupShape` 15, `Picture` 10, `GraphicFrame` 4), each of
+  which both sibling branches also carry — a large conflict surface for
+  no behavioural gain.
+
+  Two semantics worth keeping: `hidden` propagates **down** (a child
+  cannot un-hide itself out of a hidden ancestor — pinned by a
+  `hidden="0"` child nested under a hidden group), and an
+  **unrecognized** `ST_Boolean` token is treated as **visible**. That
+  asymmetry is deliberate: erring toward showing content is recoverable
+  by eye, whereas hiding a shape because its flag failed to parse
+  deletes visible content with no signal at all.
+
+  **Tests**: 3 new `shape_kind` unit tests (descendant recursion
+  including the un-hide attempt; all four `ST_Boolean` spellings plus an
+  unknown token and absence; all five `p:nv*Pr` wrappers, since
+  `lo_sd_tablescale` proves `nvSpPr`-only would miss two of the
+  corpus's three real occurrences) and `render_e2e`'s
+  `cnvpr_hidden_suppresses_a_hidden_group_and_everything_inside_it`,
+  which asserts on **pixels** — zero red, every pixel one background
+  colour — because the id list being right while something still paints
+  is exactly the failure to exclude. Workspace **2518 passed, 7 failed**,
+  the 7 being the documented pre-existing set.
+
+  **Environment note for the fleet**: Windows Defender false-positived
+  the freshly-built `target/release/xenon.exe` and locked it against
+  read *and* execute, which made every CLI integration test fail
+  (111 of them) and blocked rendering entirely. Deleting and relinking
+  reproduced it immediately; it cleared on its own a few minutes later.
+  If CLI tests fail en masse with `Permission denied` or `WinError 225`,
+  suspect this before the code.
 - **Hundred-forty-seventh run** (branch `fleet/group2`, `a:custGeom`
   Bezier curves — stage 1 of general curve support): `lo_sd_cshapes` goes
   from **96 to 105** resolved shapes, the number predicted from a census

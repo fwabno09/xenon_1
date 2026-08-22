@@ -1213,6 +1213,134 @@ fn collect_unpaintable(nodes: &[ShapeNode], out: &mut Vec<ObjectId>) {
     }
 }
 
+/// Every object in `tree` that `p:cNvPr@hidden` marks as not displayed,
+/// **including every descendant of a hidden group** — ECMA-376's
+/// `hidden` is "specifies whether this DrawingML object shall be
+/// displayed", and hiding a group necessarily hides what it contains.
+///
+/// Applied by the render path exactly the way
+/// [`slide_unpaintable_ids`] already is: `retain`ed out of the scene
+/// before it reaches the raster backend.
+///
+/// **Scope is painting, deliberately.** `hidden` is a *display*
+/// property, not a deletion: the object still exists, still owns its
+/// geometry, still round-trips byte-for-byte through the writer, and is
+/// still reported by the model view and `inspect`. Only its pixels are
+/// suppressed. Filtering it earlier — out of the lift, or out of
+/// `xenon_layout`'s own transform walk — would make a hidden shape
+/// vanish from the document model, which is a different and wrong claim.
+///
+/// The driving fixture is `Test_Examples/pptx/
+/// lo_sd_hidden_group_shape.pptx`, whose whole slide is one
+/// `<p:grpSp>` carrying `<p:cNvPr name="HiddenGroup" hidden="1"/>` around
+/// a single red rectangle: PowerPoint renders a blank slide, and this
+/// engine painted the rectangle. That is a correctness bug rather than a
+/// fidelity gap — content the author explicitly hid was displayed — and
+/// it scored 1.35 (rank 65 of 93, among the *best* fixtures in the
+/// group) until the composite metric gained a `blur_abs` term, because
+/// ground truth is blank so both ink masks were degenerate.
+#[must_use]
+pub fn slide_hidden_ids(tree: &ShapeTree) -> Vec<ObjectId> {
+    let mut out = Vec::new();
+    collect_hidden(&tree.shapes, false, &mut out);
+    out
+}
+
+fn collect_hidden(nodes: &[ShapeNode], inherited: bool, out: &mut Vec<ObjectId>) {
+    for node in nodes {
+        let hidden = inherited
+            || match node {
+                ShapeNode::Shape(s) | ShapeNode::Connector(s) => cnvpr_hidden(&s.unknown),
+                ShapeNode::Picture(p) => cnvpr_hidden(&p.unknown),
+                ShapeNode::GraphicFrame(gf) => cnvpr_hidden(&gf.unknown),
+                ShapeNode::Group(g) => cnvpr_hidden(&g.unknown),
+            };
+        match node {
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
+                if hidden {
+                    out.push(s.id);
+                }
+            }
+            ShapeNode::Picture(p) => {
+                if hidden {
+                    out.push(p.id);
+                }
+            }
+            ShapeNode::GraphicFrame(gf) => {
+                if hidden {
+                    out.push(gf.id);
+                }
+            }
+            ShapeNode::Group(g) => {
+                if hidden {
+                    out.push(g.id);
+                }
+                // `hidden` propagates down regardless of what a child
+                // declares: a child cannot un-hide itself out of a hidden
+                // parent, which is why this passes `hidden` rather than
+                // `false`.
+                collect_hidden(&g.children, hidden, out);
+            }
+        }
+    }
+}
+
+/// Read `hidden` off the `p:cNvPr` inside a node's preserved
+/// `p:nv*Pr` bag entry.
+///
+/// The non-visual properties element is unmodeled — it lives in the
+/// shape's [`UnknownBag`] verbatim — so this is the same "scan the
+/// already-captured bag entry" technique [`cust_geom_kind`] uses, not a
+/// general XML parser, and it reuses that function's own quote-aware
+/// [`extract_own_attr`].
+///
+/// `ST_Boolean` admits four spellings; `1`/`true` hide. **Anything else,
+/// including an unrecognized token, is treated as visible.** That
+/// asymmetry is deliberate: erring toward *showing* content is
+/// recoverable by eye, whereas silently hiding a shape because its flag
+/// failed to parse would delete visible content with no signal.
+fn cnvpr_hidden(bag: &UnknownBag) -> bool {
+    bag.entries().iter().any(|e| {
+        // Any of the five `p:nv*Pr` wrappers -- `nvSpPr`, `nvGrpSpPr`,
+        // `nvPicPr`, `nvGraphicFramePr`, `nvCxnSpPr`. Matching on the
+        // `nv` prefix and `Pr` suffix covers all five without listing
+        // them, and no other preserved child has that shape.
+        let Some(name) = element_local_name(&e.bytes) else {
+            return false;
+        };
+        if !(name.starts_with(b"nv") && name.ends_with(b"Pr")) {
+            return false;
+        }
+        let Ok(text) = std::str::from_utf8(&e.bytes) else {
+            return false;
+        };
+        // The wrapper's own first `<p:cNvPr>` child is this object's.
+        let Some(tag) = find_cnvpr_element(text) else {
+            return false;
+        };
+        matches!(
+            extract_own_attr(text, tag, "hidden").as_deref(),
+            Some("1" | "true")
+        )
+    })
+}
+
+/// The first `<p:cNvPr>` element start in `text`, requiring the byte
+/// after the name to end it so a longer name cannot match the prefix —
+/// the identical guard [`find_path_element`] uses for `<a:path>` versus
+/// `<a:pathLst>`.
+fn find_cnvpr_element(text: &str) -> Option<usize> {
+    let mut idx = 0usize;
+    while let Some(rel) = text[idx..].find("<p:cNvPr") {
+        let start = idx + rel;
+        match text.as_bytes().get(start + 8) {
+            Some(b' ' | b'>' | b'/') => return Some(start),
+            _ => idx = start + 8,
+        }
+    }
+    None
+}
+
 /// Recognized `a:graphicData@uri` for `p:oleObj`-bearing OLE/embedded-
 /// object graphic frames (ECMA-376's own registered graphic-type URI for
 /// this kind) — the one [`GraphicFrame`] "unpaintable" sub-kind (see
@@ -2857,6 +2985,134 @@ mod tests {
         assert_eq!(contours[2].sub, 1, "both edge lines belong to sub-path 1");
         assert!(contours[1..].iter().all(|c| c.fill == PathFillMode::None));
         assert!(contours[1..].iter().all(|c| c.len == 2));
+    }
+
+    // -- slide_hidden_ids (`p:cNvPr@hidden`, ECMA-376's "shall be
+    // displayed" flag; see that function's own doc comment) --
+
+    /// A `p:nv*Pr` bag entry carrying `cNvPr@hidden` -- the shape the
+    /// real lift preserves, since `p:nvSpPr` and its siblings are
+    /// unmodeled and land in the node's own `UnknownBag` verbatim.
+    fn nv_bag(wrapper: &str, hidden: Option<&str>) -> UnknownBag {
+        let attr = hidden.map_or(String::new(), |v| format!(r#" hidden="{v}""#));
+        bag_with(
+            format!(r#"<p:{wrapper}><p:cNvPr id="1" name="X"{attr}/></p:{wrapper}>"#).as_bytes(),
+        )
+    }
+
+    fn hidden_shape(id_key: &str, hidden: Option<&str>) -> ShapeNode {
+        let ShapeNode::Shape(mut s) = shape_node(id_key, None) else {
+            unreachable!()
+        };
+        s.unknown = nv_bag("nvSpPr", hidden);
+        ShapeNode::Shape(s)
+    }
+
+    fn hidden_group(id_key: &str, hidden: Option<&str>, children: Vec<ShapeNode>) -> ShapeNode {
+        let ShapeNode::Group(mut g) = group_node(id_key, children) else {
+            unreachable!()
+        };
+        g.unknown = nv_bag("nvGrpSpPr", hidden);
+        ShapeNode::Group(g)
+    }
+
+    /// `hidden="1"` on a **group** hides every descendant, not just the
+    /// group node itself -- the driving fixture's exact shape, and the
+    /// reason this cannot be a flat per-node filter.
+    ///
+    /// Also pins the direction of the recursion: a child that declares
+    /// nothing is still hidden by its parent, and a child cannot un-hide
+    /// itself out of a hidden parent.
+    #[test]
+    fn slide_hidden_ids_hides_every_descendant_of_a_hidden_group() {
+        let tree = ShapeTree {
+            shapes: vec![
+                hidden_shape("vis#1", None),
+                hidden_group(
+                    "grp#2",
+                    Some("1"),
+                    vec![
+                        hidden_shape("inner#3", None),
+                        hidden_group(
+                            "innergrp#4",
+                            None,
+                            vec![hidden_shape("deep#5", Some("0"))],
+                        ),
+                    ],
+                ),
+            ],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let hidden = slide_hidden_ids(&tree);
+        let want: Vec<ObjectId> = ["grp#2", "inner#3", "innergrp#4", "deep#5"]
+            .iter()
+            .map(|k| ObjectId::from_key(k))
+            .collect();
+        assert_eq!(
+            hidden, want,
+            "the hidden group and everything under it at every depth --              including `deep#5`, which declares hidden=\"0\" and still              cannot un-hide itself out of a hidden ancestor"
+        );
+        assert!(
+            !hidden.contains(&ObjectId::from_key("vis#1")),
+            "a sibling outside the hidden group is untouched"
+        );
+    }
+
+    /// `hidden` is an `ST_Boolean`, and only `1`/`true` hide. An
+    /// unrecognized token is treated as **visible**: erring toward
+    /// showing content is recoverable by eye, whereas hiding a shape
+    /// because its flag failed to parse deletes visible content with no
+    /// signal at all.
+    #[test]
+    fn slide_hidden_ids_reads_st_boolean_and_defaults_to_visible() {
+        for (val, want) in [
+            (Some("1"), true),
+            (Some("true"), true),
+            (Some("0"), false),
+            (Some("false"), false),
+            (Some("yes"), false),
+            (Some(""), false),
+            (None, false),
+        ] {
+            let tree = ShapeTree {
+                shapes: vec![hidden_shape("s#1", val)],
+                unknown_attrs: vec![],
+                unknown: UnknownBag::default(),
+                at: at(),
+            };
+            assert_eq!(
+                !slide_hidden_ids(&tree).is_empty(),
+                want,
+                "hidden={val:?} must resolve to hidden={want}"
+            );
+        }
+    }
+
+    /// `hidden` applies to every drawable kind, not only `p:sp` --
+    /// `lo_sd_tablescale.pptx` hides a `p:graphicFrame` AND a `p:pic` on
+    /// its slideMaster, so a matcher that only knew `nvSpPr` would miss
+    /// both of the corpus's other two real occurrences.
+    #[test]
+    fn slide_hidden_ids_covers_every_nv_pr_wrapper() {
+        for wrapper in ["nvSpPr", "nvGrpSpPr", "nvPicPr", "nvGraphicFramePr", "nvCxnSpPr"] {
+            let ShapeNode::Shape(mut s) = shape_node("k#1", None) else {
+                unreachable!()
+            };
+            s.unknown = nv_bag(wrapper, Some("1"));
+            let tree = ShapeTree {
+                shapes: vec![ShapeNode::Shape(s)],
+                unknown_attrs: vec![],
+                unknown: UnknownBag::default(),
+                at: at(),
+            };
+            assert_eq!(
+                slide_hidden_ids(&tree).len(),
+                1,
+                "hidden must be read through the <p:{wrapper}> wrapper"
+            );
+        }
     }
 
     /// A `a:cubicBezTo` becomes exactly [`CUSTOM_CURVE_CHORDS`] chords,
