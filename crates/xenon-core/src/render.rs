@@ -6,7 +6,7 @@
 //! ticket; this module exists so `examples/render_slide.rs` and this
 //! iteration's corpus tests have one real, tested call site to share.
 
-use xenon_layout::affine::Affine2Fx;
+use xenon_layout::affine::{shape_local_transform, Affine2Fx};
 use xenon_layout::fill::{
     greedy_fill_lines, justify_deltas, measure_segmentation, visual_line_token_runs,
 };
@@ -2603,17 +2603,36 @@ fn diagram_paint_additions(
 
         for (i, dsp) in dsp_shapes.iter().enumerate() {
             let id = frame_id.child_key(&format!(":dsp{i}"));
+            let local_off = (
+                origin_x.saturating_add(dsp.off_emu.0),
+                origin_y.saturating_add(dsp.off_emu.1),
+            );
+            // `a:xfrm@rot`/`@flipH`/`@flipV`. A `dsp:sp` carries the very
+            // same `a:xfrm` element an ordinary `p:sp` does, so its
+            // rotation is built by the **same**
+            // `xenon_layout::affine::shape_local_transform` -- rotation
+            // about the box center, flips as exact sign negations -- and
+            // not by a matrix composed here. An unrotated, unflipped
+            // shape still yields exactly the identity-equivalent
+            // placement this function produced before, so nothing that
+            // authors no `rot` moves by even one EMU.
+            let transform = shape_local_transform(
+                local_off.0,
+                local_off.1,
+                dsp.ext_emu.0,
+                dsp.ext_emu.1,
+                i32::try_from(dsp.rot_60kdeg).unwrap_or(0),
+                dsp.flip_h,
+                dsp.flip_v,
+            );
             shapes.push(ResolvedShape {
                 id,
-                transform: Affine2Fx::IDENTITY,
-                local_off: (
-                    origin_x.saturating_add(dsp.off_emu.0),
-                    origin_y.saturating_add(dsp.off_emu.1),
-                ),
+                transform,
+                local_off,
                 local_ext: dsp.ext_emu,
-                rot_60kdeg: 0,
-                flip_h: false,
-                flip_v: false,
+                rot_60kdeg: dsp.rot_60kdeg,
+                flip_h: dsp.flip_h,
+                flip_v: dsp.flip_v,
             });
             if let Some(fill) = dsp.fill {
                 fills.push((id, resolved_color_to_rgba8(fill)));

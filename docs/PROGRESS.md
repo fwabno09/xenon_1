@@ -4,6 +4,95 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-thirty-eighth run** (branch `fleet/group2`, isolated
+  worktree off `57a6fb3`, directly continuing the Hundred-thirty-seventh
+  run below): a SmartArt `dsp:sp`'s own `a:xfrm@rot`/`@flipH`/`@flipV`
+  were dropped on the floor, so a rotated diagram node painted in the
+  wrong orientation -- root-caused against a real PowerPoint 16.0 export.
+
+  **The bug**: `crates/xenon-core/src/render.rs`'s
+  `diagram_paint_additions` hardcoded `transform: Affine2Fx::IDENTITY,
+  rot_60kdeg: 0, flip_h: false, flip_v: false` for every synthetic
+  `dsp:sp` shape, and `crate::diagram::read_dsp_sp` never read those
+  attributes at all. A `dsp:sp` carries the very same `a:xfrm` element an
+  ordinary `p:sp` does, so this silently discarded real geometry.
+  `Test_Examples/pptx/lo_sd_tdf125551.pptx` slide 1's "Diagram 5"
+  (`ppt/diagrams/drawing2.xml`) authors all six of its nodes as
+  `<a:xfrm rot="5400000">` -- 90 degrees.
+
+  **Pixel evidence, measured not assumed**: for the first chevron
+  (frame `p:xfrm` off `(368758, 3503821)`, shape `a:off (-181300,
+  182575)`, `a:ext (1208666 x 846066)`), the two candidate placements were
+  scored against the real export's own ink mask. The rot-90-about-center
+  box covers **73.56%** of PowerPoint's ink there against the unrotated
+  box's **63.15%** (the other two chevrons: 80.23% vs 63.37%, 76.34% vs
+  63.17%). Decisively, the *unrotated* box starts at device x=19px --
+  **outside its own frame**, which begins at x=38px -- while the rotated
+  box lands exactly on the frame's top-left corner `(38, 367)`. Two
+  sample points confirm it end-to-end: EMU `(791791, 4600000)` sits in the
+  bottom strip only the rotated box reaches and PowerPoint paints it
+  `(69, 131, 207)`; EMU `(250000, 4109429)` sits left of the frame's own
+  edge, reachable only by the unrotated box's overhang, and PowerPoint
+  leaves it white. Pre-fix Xenon had those exactly backwards.
+
+  **Fix**: `crates/xenon-core/src/diagram.rs` reads `a:xfrm@rot` (through
+  the shared `xenon_layout::affine::normalize_rot_60k`, so a negative
+  angle normalizes into `[0, 21_600_000)` exactly as an ordinary shape's
+  does) plus `@flipH`/`@flipV` via a new tiny `dsp_xfrm_flip` accepting
+  ECMA's `ST_Boolean` `"1"`/`"true"` spellings, the same pair
+  `xenon_model::lift`'s own `parse_bool` accepts.
+  `crates/xenon-core/src/render.rs` builds each synthetic shape's
+  `transform` with the **same** `xenon_layout::affine::
+  shape_local_transform` every ordinary shape already uses -- rotation
+  about the box center, flips as exact sign negations -- rather than
+  composing a matrix locally.
+
+  **Why nothing unrotated moved**: with `rot=0` and no flips
+  `shape_local_transform`'s linear part is the identity, so its
+  translation is `e = cx - cx = 0`, `f = 0` -- bit-for-bit the
+  `Affine2Fx::IDENTITY` this code used before. Confirmed empirically
+  below (1 fixture of 93 changed).
+
+  **Measured** (`fleet/fidelity.py`, vs the real PowerPoint export;
+  `cov_gt`/`spur_gt` are identical to `cov`/`spur` here because this
+  render's background already matched PowerPoint's white):
+  `lo_sd_tdf125551` score 30.42 -> **26.97**, SSIM 0.7960 -> **0.8415**,
+  coverage 46.55% -> 47.97%, **spurious 10.11% -> 5.53%** (the
+  wrongly-placed ink is what went away), mean abs 13.236 -> 11.702,
+  diff% 20.69 -> 19.14. Group: mean SSIM 0.9385 -> 0.9389, mean coverage
+  71.51% -> 71.53%, mean abs 8.999 -> 8.983.
+
+  **Regression check**: **exactly 1 of 93** comparable fixtures changed
+  at all -- the target -- and it improved; zero regressed. That blast
+  radius was predicted before measuring by scanning every fixture in the
+  group for a `dsp:sp` whose `dsp:spPr/a:xfrm` carries `rot`/`flipH`/
+  `flipV`: of the 7 fixtures with dsp drawing parts, **only**
+  `lo_sd_tdf125551`'s `drawing2.xml` authors any rotation (6 shapes), and
+  **no** fixture in this group authors a flip at all -- so the flip half
+  of this change is implemented and unit-tested but not yet exercised by
+  any real fixture here, which is stated rather than glossed.
+
+  **Still wrong on this fixture, deliberately not fixed here**: the three
+  chevrons paint as plain rectangles because `chevron` is absent from
+  `crate::shape_kind::preset_name_kind`'s table and falls back to
+  `PathKind::Rect` (visible as square blue blocks where PowerPoint draws
+  down-pointing arrows). That is why a sample point at the rotated box's
+  top-center is white in PowerPoint (the chevron's notch) but painted by
+  us -- a geometry gap, not a placement one.
+
+  **Tests**: `diagram.rs` gained
+  `dsp_shapes_in_drawing_reads_the_xfrms_own_rotation` (the fixture's own
+  `rot="5400000"`, no flips) and
+  `dsp_shapes_xfrm_rotation_normalizes_and_reads_both_flips`
+  (`rot="-5400000"` -> `16_200_000` per SPEC-04's edge-case row, plus
+  both `ST_Boolean` spellings of each flip and their negatives).
+  `render_e2e.rs` gained
+  `smartart_dsp_xfrm_rot_places_the_chevron_rotated_not_axis_aligned`,
+  asserting the two real discriminating pixels above on a real render.
+  `cargo test -p xenon-core --lib`: **785 passed, 0 failed**.
+  `--test render_e2e --no-fail-fast`: **87 passed, 4 failed** -- the same
+  pre-existing quartet the Hundred-thirty-fifth/-sixth/-seventh runs
+  already documented and reproduced on a clean base.
 - **Hundred-thirty-seventh run** (branch `fleet/group2`, isolated
   worktree off `57a6fb3`): a SmartArt `dsp:sp` whose only fill is a
   direct `a:gradFill` painted **nothing at all** -- root-caused against a

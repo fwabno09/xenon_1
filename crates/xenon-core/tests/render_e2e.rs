@@ -10215,3 +10215,69 @@ fn smartart_dsp_grad_fill_paints_the_chevrons_real_theme_blue_not_bare_white() {
         p[2]
     );
 }
+
+/// The same fixture's "Diagram 5" (`ppt/diagrams/drawing2.xml`) authors
+/// all six of its nodes as `<a:xfrm rot="5400000">` -- 90 degrees, about
+/// the box center, exactly as an ordinary `p:sp`'s identical `a:xfrm`
+/// would mean it. A `dsp:sp`'s rotation used to be dropped on the floor
+/// (`rot_60kdeg: 0, flip_h: false, flip_v: false`, hardcoded), so its six
+/// chevrons painted in the wrong orientation: the first one's own
+/// unrotated `off`/`ext` box even starts at device x=19px, *outside* its
+/// own frame, which begins at x=38px.
+///
+/// Both sample points below were checked against PowerPoint's own export
+/// before being written down, and each is reachable under exactly one of
+/// the two placements:
+///
+/// * the **rotated-only** point sits in the bottom strip the rotated
+///   (tall) box covers but the unrotated (wide) box never reaches;
+///   PowerPoint paints it solid blue there, `(69, 131, 207)`.
+/// * the **unrotated-only** point sits to the *left* of the frame's own
+///   left edge -- somewhere only the unrotated box's overhang could ever
+///   have reached. PowerPoint leaves it white.
+#[test]
+fn smartart_dsp_xfrm_rot_places_the_chevron_rotated_not_axis_aligned() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_tdf125551.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let png_bytes = render_slide_png_with_theme(&bytes, &names[0], SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+
+    const SLD_CX_EMU: i64 = 9_144_000;
+    const SLD_CY_EMU: i64 = 6_858_000;
+    let at = |x_emu: i64, y_emu: i64| -> [u8; 3] {
+        let x = (x_emu * i64::from(w) / SLD_CX_EMU) as u32;
+        let y = (y_emu * i64::from(h) / SLD_CY_EMU) as u32;
+        assert!(x < w && y < h, "sample {x},{y} inside {w}x{h}");
+        let i = ((y * w + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2]]
+    };
+
+    // Frame off (368758, 3503821) + shape off (-181300, 182575), ext
+    // (1208666 x 846066) -> center (791791, 4109429). Rotated 90 the box
+    // spans y [3505096, 4713762]; unrotated it spans y [3686396,
+    // 4532462] and x [187458, 1396124].
+    let rotated_only = at(791_791, 4_600_000);
+    assert_ne!(
+        rotated_only,
+        [255u8, 255, 255],
+        "the rotated box's own bottom strip must be painted -- an \
+         unrotated placement never reaches y=4600000 (its box ends at \
+         4532462). PowerPoint paints (69, 131, 207) here"
+    );
+    assert!(
+        rotated_only[2] > rotated_only[0],
+        "and it must be the chevron's blue gradient, got {rotated_only:?}"
+    );
+
+    let unrotated_only = at(250_000, 4_109_429);
+    assert_eq!(
+        unrotated_only,
+        [255u8, 255, 255],
+        "x=250000 is left of the frame's own left edge (368758) -- only \
+         the dropped-rotation placement, whose box overhung to x=187458, \
+         ever painted here. PowerPoint leaves it white"
+    );
+}

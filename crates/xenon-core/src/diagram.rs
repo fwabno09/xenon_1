@@ -90,6 +90,7 @@
 //! identical raw-span technique
 //! [`crate::table::table_in_graphic_frame_bag`] established.
 
+use xenon_layout::affine::normalize_rot_60k;
 use xenon_layout::color::ResolvedColor;
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
@@ -117,6 +118,18 @@ pub struct ResolvedDiagramShape {
     pub off_emu: (i64, i64),
     /// `dsp:spPr/a:xfrm/a:ext@cx/@cy` — EMU, verbatim.
     pub ext_emu: (i64, i64),
+    /// `dsp:spPr/a:xfrm@rot`, normalized to `[0, 21_600_000)` through the
+    /// same [`xenon_layout::affine::normalize_rot_60k`] an ordinary
+    /// `p:sp`'s own `a:xfrm@rot` already goes through; `0` when absent.
+    /// Rotation is about the **center** of this shape's own `off`/`ext`
+    /// box, exactly as for an ordinary shape — see
+    /// [`xenon_layout::affine::shape_local_transform`], which the caller
+    /// uses verbatim rather than composing its own matrix.
+    pub rot_60kdeg: i64,
+    /// `dsp:spPr/a:xfrm@flipH`, `false` when absent or unparseable.
+    pub flip_h: bool,
+    /// `dsp:spPr/a:xfrm@flipV`, `false` when absent or unparseable.
+    pub flip_v: bool,
     /// `dsp:spPr/a:prstGeom@prst` mapped through the one shared preset
     /// table ([`crate::shape_kind::preset_name_kind`] — `avLst` guide
     /// overrides are not read here, a disclosed narrowing of that
@@ -256,6 +269,9 @@ pub fn resolve_slide_diagrams(
                 .map(|s| ResolvedDiagramShape {
                     off_emu: s.off_emu,
                     ext_emu: s.ext_emu,
+                    rot_60kdeg: s.rot_60kdeg,
+                    flip_h: s.flip_h,
+                    flip_v: s.flip_v,
                     kind: s
                         .prst
                         .as_deref()
@@ -328,6 +344,9 @@ pub fn resolve_slide_diagrams(
 struct RawDspShape {
     off_emu: (i64, i64),
     ext_emu: (i64, i64),
+    rot_60kdeg: i64,
+    flip_h: bool,
+    flip_v: bool,
     prst: Option<String>,
     fill_scheme: Option<String>,
     fill_image_bytes: Option<Vec<u8>>,
@@ -432,6 +451,17 @@ fn read_dsp_sp(
         element_attr_i64(tree, ext, b"cx")?,
         element_attr_i64(tree, ext, b"cy")?,
     );
+    // `a:xfrm`'s own rotation/flip attributes. A `dsp:sp` uses the exact
+    // same `a:xfrm` grammar an ordinary `p:sp` does (it is the same
+    // DrawingML element), so `rot` is 60000ths of a degree clockwise
+    // about the box center and normalizes through the shared
+    // `normalize_rot_60k`. Absent/unparseable -> no rotation, no flip:
+    // the pre-existing behavior, never a fabricated angle.
+    let rot_60kdeg = element_attr_i64(tree, xfrm, b"rot")
+        .and_then(|r| i32::try_from(r).ok())
+        .map_or(0, normalize_rot_60k);
+    let flip_h = dsp_xfrm_flip(tree, xfrm, b"flipH");
+    let flip_v = dsp_xfrm_flip(tree, xfrm, b"flipV");
 
     let prst = direct_child_by_local(tree, sp_pr, b"prstGeom")
         .and_then(|n| element_attr_utf8(tree, n, b"prst"));
@@ -499,6 +529,9 @@ fn read_dsp_sp(
     Some(RawDspShape {
         off_emu,
         ext_emu,
+        rot_60kdeg,
+        flip_h,
+        flip_v,
         prst,
         fill_scheme,
         fill_image_bytes,
@@ -508,6 +541,19 @@ fn read_dsp_sp(
         font_scheme,
         paragraphs,
     })
+}
+
+/// One `a:xfrm@flipH`/`@flipV` boolean, over the `ST_Boolean` lexical
+/// space ECMA-376 actually allows (`"1"`/`"true"`, and their `"0"`/
+/// `"false"` negatives) -- the same two-spelling pair
+/// `xenon_model::lift`'s own `parse_bool` accepts for an ordinary
+/// `p:sp`'s identical attributes. Absent or unrecognized -> `false`, the
+/// pre-existing no-flip behavior.
+fn dsp_xfrm_flip(tree: &RawTree, xfrm: usize, attr: &[u8]) -> bool {
+    matches!(
+        element_attr_utf8(tree, xfrm, attr).as_deref(),
+        Some("1" | "true")
+    )
 }
 
 /// A solidFill's own direct `a:schemeClr@val`, when that is the authored
@@ -977,6 +1023,41 @@ mod tests {
             Some("accent1"),
             "the a:ln-nested schemeClr is unaffected by the fill kind"
         );
+    }
+
+    #[test]
+    fn dsp_shapes_in_drawing_reads_the_xfrms_own_rotation() {
+        // The same fixture `dsp:sp` as above -- its `a:xfrm` authors
+        // rot="5400000" (90 degrees) and no flips.
+        let tree = RawTree::parse(GRAD_FILL_DRAWING_XML, &XmlLimits::default()).expect("parses");
+        let (package, drawing_part_name) = package_with_drawing_and_one_image(b"unused");
+        let shapes = dsp_shapes_in_drawing(&tree, &package, drawing_part_name);
+        assert_eq!(shapes.len(), 1);
+        assert_eq!(
+            shapes[0].rot_60kdeg, 5_400_000,
+            "a:xfrm@rot verbatim (90 degrees in 60000ths)"
+        );
+        assert!(!shapes[0].flip_h);
+        assert!(!shapes[0].flip_v);
+    }
+
+    #[test]
+    fn dsp_shapes_xfrm_rotation_normalizes_and_reads_both_flips() {
+        // A negative rot must normalize into [0, 21_600_000) exactly the
+        // way an ordinary p:sp's own does (SPEC-04's edge-case row:
+        // -5,400,000 -> 16,200,000), and both ST_Boolean spellings of
+        // the flips must be accepted.
+        let xml = br#"<dsp:drawing xmlns:dsp="urn:d" xmlns:a="urn:a"><dsp:spTree><dsp:sp><dsp:spPr><a:xfrm rot="-5400000" flipH="1" flipV="true"><a:off x="1" y="2"/><a:ext cx="3" cy="4"/></a:xfrm></dsp:spPr></dsp:sp><dsp:sp><dsp:spPr><a:xfrm flipH="0" flipV="false"><a:off x="5" y="6"/><a:ext cx="7" cy="8"/></a:xfrm></dsp:spPr></dsp:sp></dsp:spTree></dsp:drawing>"#;
+        let tree = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
+        let (package, drawing_part_name) = package_with_drawing_and_one_image(b"unused");
+        let shapes = dsp_shapes_in_drawing(&tree, &package, drawing_part_name);
+        assert_eq!(shapes.len(), 2);
+        assert_eq!(shapes[0].rot_60kdeg, 16_200_000, "-5400000 normalizes");
+        assert!(shapes[0].flip_h, "flipH=\"1\"");
+        assert!(shapes[0].flip_v, "flipV=\"true\"");
+        assert_eq!(shapes[1].rot_60kdeg, 0, "no @rot at all -> no rotation");
+        assert!(!shapes[1].flip_h, "flipH=\"0\"");
+        assert!(!shapes[1].flip_v, "flipV=\"false\"");
     }
 
     #[test]
