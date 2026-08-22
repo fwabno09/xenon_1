@@ -1467,6 +1467,82 @@
   Hundred-thirty-fifth/-sixth runs already documented as pre-existing and
   reproduced on a clean base with their patches reverted. `cargo build
   --release -p xenon-cli` green (10m16s, no new warnings).
+- **Hundred-forty-eighth run** (branch `fleet/group3`, fidelity-fleet
+  worktree off `57a6fb3`): **`a:lnSpc` now walks the placeholder/master
+  chain**, the follow-up the Hundred-forty-seventh run's own `a:spcPct`
+  base measurement unblocked. Correct and safe -- but its measured impact
+  on this group is **far smaller than this run predicted**, and the
+  prediction's error is the more useful part of the entry.
+
+  **Fix** (`crates/xenon-core/src/text.rs`): `line_spacing` resolves
+  through the same five tiers `a:spcBef` already used -- direct `a:pPr`,
+  the shape's own `a:lstStyle`, the layout/master placeholder shape's
+  `a:lstStyle`, the master `p:txStyles` entry, then `p:defaultTextStyle`.
+  `a:spcAft` still does not, for its own unchanged reason: it **sums**
+  with `spcBef` between the same two paragraphs, so chaining both at once
+  would make any movement unattributable. The narrowing test was rewritten
+  (`ln_spc_consults_the_chain_but_spc_aft_deliberately_does_not`) to pin
+  the new state rather than the old.
+
+  **Prediction, made before measuring, and wrong.** A scan found 34
+  group-3 fixtures authoring `a:lnSpc` in a master `p:txStyles`, of which
+  **32 author 90%** (the stock Office-theme `p:bodyStyle` value) and only
+  2 author exactly 100% -- which, with the base now corrected, equals
+  `default_line_pitch_emu` exactly and is therefore a genuine no-op. This
+  run predicted **31 ground-truth fixtures would move**, tightening body
+  pitch from 1.2em to 0.9 x 1.2em = 1.08em.
+
+  **Measured: exactly one moved** -- `poi_KEY02` 5.88 -> 5.74 (SSIM
+  0.8961 -> 0.8981, coverage 98.58% -> 98.67%, mean abs 4.777 -> 4.681).
+  Zero regressions. Group mean over all 74: SSIM 0.9190 -> 0.9191, mean
+  abs 6.464 -> 6.462, coverage unchanged at 75.44%.
+
+  **Why the prediction was wrong** (checked, not guessed): the scan
+  counted fixtures whose *master* authors `a:lnSpc`, but the master
+  `p:txStyles` tier is gated on the shape being a **placeholder**
+  (`shape.ph.is_some()`) -- ECMA's own rule, and one this crate's
+  resolvers have long enforced. Of the 31:
+
+  * **22 have no placeholder-bearing-text shape on slide 1 at all** --
+    their text lives in plain `p:sp` shapes, tables or SmartArt, so the
+    tier is unreachable by construction (`poi_table_test`,
+    `poi_smartart-*`, `poi_chart-*-bg`, `poi_63200`, `poi_61515`, ...).
+  * **1** (`poi_bug64693`) authors `a:lnSpc` directly on its own slide
+    (9 occurrences), so the direct tier wins, exactly as it should.
+  * **6** genuinely reach the tier. Only `poi_KEY02` moved measurably.
+
+  **What is NOT explained**: the other 5 (`poi_bug62736`,
+  `poi_bug65228`, `poi_bug65673`, `poi_copy-slide-demo`, `poi_rain`).
+  Three of them were inspected directly and have the *identical* shape to
+  `poi_KEY02` -- a `ctrTitle` + `subTitle` pair against a master whose
+  `titleStyle` and `bodyStyle` both author `lnSpc` 90% -- yet their scores
+  did not move at all, not even at the 0.01 level. The mechanism
+  demonstrably works end to end (the new unit test passes, and
+  `poi_KEY02` moved), so this is not a plumbing failure; but why five
+  structurally identical fixtures are insensitive to a 1.2em -> 1.08em
+  pitch change was **not** determined, and is recorded as unknown rather
+  than filled in with a plausible-sounding story. Anyone extending this
+  tier should start there.
+
+  **The honest read on value**: this change is ECMA-correct, costs
+  nothing, regresses nothing, and removes a documented gap -- but it is
+  emphatically *not* the "largest remaining win" it was scoped as. The
+  90%-authoring masters are overwhelmingly attached to decks whose slide-1
+  text never routes through a placeholder. That is worth knowing before
+  anyone scopes similar chain work off a raw authoring count again: **count
+  the paths that can actually reach the tier, not the decks that author
+  the value.**
+
+  **Tests**: `ln_spc_consults_the_chain_but_spc_aft_deliberately_does_not`
+  replaces the previous narrowing test -- it asserts the stock 90%
+  `bodyStyle` `lnSpc` reaches a `body` placeholder's paragraph, that
+  `spcAft` still resolves `None` through the chained entry point, and that
+  the direct-only entry point is unchanged for both. `cargo test -p
+  xenon-core --lib`: **809 passed, 0 failed**. `render_e2e`: 88 passed, 4
+  failed -- the same four this branch already proved pre-existing by
+  re-running at a pristine `57a6fb3` checkout. `cargo build --workspace`
+  green.
+
 - **Hundred-forty-seventh run** (branch `fleet/group3`, fidelity-fleet
   worktree off `57a6fb3`): **`a:spcPct`'s base is the 1.2em line height,
   not the 1.0em font size** -- settled by direct pixel measurement
