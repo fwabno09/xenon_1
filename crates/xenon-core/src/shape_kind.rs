@@ -176,6 +176,24 @@ pub fn preset_name_kind(prst: &str, av_lst_text: &str) -> PathKind {
         "hexagon" => PathKind::Hexagon {
             adj: extract_adj_guide_value(text).unwrap_or(HEXAGON_DEFAULT_ADJ),
         },
+        // Corpus sweep phase 2 batch 2, same fixture: the arc-bearing and
+        // hole-bearing presets. `pie` is this module's first preset whose
+        // adjustable guides are *angles* rather than Pct1000 ratios (see
+        // `PIE_DEFAULT_ST_ANG`), and `donut`/`frame` the first whose fill
+        // has a hole in it — see `xenon_raster::scene::PathKind::
+        // ring_contours` for the opposite-winding construction that
+        // depends on, and `PathKind::Pie` for the `w`/`h` cross term in
+        // the true-angle → parametric-angle conversion.
+        "pie" => PathKind::Pie {
+            st_ang: extract_named_adj_guide_value(text, "adj1").unwrap_or(PIE_DEFAULT_ST_ANG),
+            en_ang: extract_named_adj_guide_value(text, "adj2").unwrap_or(PIE_DEFAULT_EN_ANG),
+        },
+        "donut" => PathKind::Donut {
+            adj: extract_adj_guide_value(text).unwrap_or(DONUT_DEFAULT_ADJ),
+        },
+        "frame" => PathKind::Frame {
+            adj: extract_named_adj_guide_value(text, "adj1").unwrap_or(FRAME_DEFAULT_ADJ),
+        },
         // Round 9 (second half): `star5`, the last preset anywhere in
         // the `Test_Examples/google_slides` corpus still taking the
         // `_ => PathKind::Rect` fallback -- a five-pointed star painted
@@ -383,6 +401,35 @@ const STAR5_DEFAULT_ADJ: i32 = 19_098;
 /// ECMA picks a different default per star preset, and `star4` also has
 /// no `hf`/`vf` stretch at all.
 const STAR4_DEFAULT_ADJ: i32 = 12_500;
+
+/// `pie`'s own `adj1` default (`<a:gd name="adj1" fmla="val 0"/>`) — the
+/// sector's start angle. **Not a Pct1000 ratio** like every other default
+/// above it: `pie` is the first preset this module maps whose adjustable
+/// guides are *angles*, in ECMA-376's own 60000ths-of-a-degree unit, and
+/// `stAng = pin 0 adj1 21599999` bounds them to just under one full turn
+/// rather than to `50000`.
+const PIE_DEFAULT_ST_ANG: i32 = 0;
+
+/// `pie`'s own `adj2` default (`<a:gd name="adj2" fmla="val 16200000"/>`)
+/// — the sector's end angle, `16200000 / 60000 = 270°`. With
+/// [`PIE_DEFAULT_ST_ANG`] that makes an un-adjusted `pie` a
+/// three-quarter wedge whose missing quadrant is the upper-right one
+/// (screen y-down, so the sweep runs right → bottom → left → top).
+const PIE_DEFAULT_EN_ANG: i32 = 16_200_000;
+
+/// `donut`'s own `adj` guide default (`<a:gd name="adj" fmla="val
+/// 25000"/>`) — the ring's width as a fraction of `ss = min(w,h)` via
+/// `dr = */ ss a 100000`, so the default ring is a quarter of the
+/// shorter side. `pin 0 adj 50000`, where the ceiling closes the hole
+/// entirely.
+const DONUT_DEFAULT_ADJ: i32 = 25_000;
+
+/// `frame`'s own `adj1` guide default (`<a:gd name="adj1" fmla="val
+/// 12500"/>`) — the border's width, in the same `ss` fraction
+/// [`DONUT_DEFAULT_ADJ`] uses and with the same `pin 0 adj1 50000`
+/// bound, but half the value: a picture frame's border is thinner than a
+/// donut's ring.
+const FRAME_DEFAULT_ADJ: i32 = 12_500;
 
 /// `bentConnector3`'s own `adj1` and `bentConnector5`'s own `adj1`/`adj2`/
 /// `adj3` guide defaults (`<a:gd name="adj1" fmla="val 50000"/>` and its
@@ -1202,6 +1249,55 @@ mod tests {
             Some(PathKind::Hexagon { adj: 25_000 }),
             "an empty avLst means 'absent, use the spec default', not adj=0"
         );
+    }
+
+    /// The three arc/hole presets map to their own kinds with ECMA's own
+    /// defaults. `pie` is the first preset here whose guides are
+    /// **angles**, so its defaults are `0`/`16200000` (60000ths of a
+    /// degree) rather than a Pct1000 ratio — a mix-up that would silently
+    /// produce an empty or wrongly-oriented wedge rather than an error.
+    #[test]
+    fn prst_geom_kind_reads_pie_donut_and_frame_with_their_own_defaults() {
+        let pie = bag_with(br#"<a:prstGeom prst="pie"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(
+            prst_geom_kind(&pie),
+            Some(PathKind::Pie {
+                st_ang: 0,
+                en_ang: 16_200_000
+            }),
+            "an empty avLst means 'absent, use the spec default'"
+        );
+        let donut = bag_with(br#"<a:prstGeom prst="donut"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(prst_geom_kind(&donut), Some(PathKind::Donut { adj: 25_000 }));
+        let frame = bag_with(br#"<a:prstGeom prst="frame"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(prst_geom_kind(&frame), Some(PathKind::Frame { adj: 12_500 }));
+    }
+
+    /// Authored guides are read, and each preset reads the *named* one it
+    /// actually declares: `pie`/`frame` use `adj1`/`adj2`, `donut` a bare
+    /// `adj`. Reading the wrong name would fall back to the default and
+    /// look correct on every fixture that authors none — which is every
+    /// shape on the driving fixture, hence this test.
+    #[test]
+    fn prst_geom_kind_reads_the_authored_pie_donut_and_frame_guides() {
+        let pie = bag_with(
+            br#"<a:prstGeom prst="pie"><a:avLst><a:gd name="adj1" fmla="val 5400000"/><a:gd name="adj2" fmla="val 10800000"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(
+            prst_geom_kind(&pie),
+            Some(PathKind::Pie {
+                st_ang: 5_400_000,
+                en_ang: 10_800_000
+            })
+        );
+        let donut = bag_with(
+            br#"<a:prstGeom prst="donut"><a:avLst><a:gd name="adj" fmla="val 40000"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(prst_geom_kind(&donut), Some(PathKind::Donut { adj: 40_000 }));
+        let frame = bag_with(
+            br#"<a:prstGeom prst="frame"><a:avLst><a:gd name="adj1" fmla="val 30000"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(prst_geom_kind(&frame), Some(PathKind::Frame { adj: 30_000 }));
     }
 
     /// `pentagon` is ECMA's regular pentagon and must not be confused

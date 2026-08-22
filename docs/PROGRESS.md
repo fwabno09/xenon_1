@@ -4,6 +4,98 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-forty-second run** (branch `fleet/group1`): corpus sweep
+  phase 2, second batch — `pie`, `donut`, `frame`, plus the two pieces of
+  shared machinery the rest of the preset backlog is blocked on: **arc
+  flattening** and a **multi-contour fill**.
+
+  **`fill_quad_polygon_multi` is the one genuinely new backend
+  primitive.** Nonzero winding is a property of a whole path, so a
+  contour wound against the one enclosing it cancels it to winding zero
+  — the hole. Painted as separate `fill_quad_polygon` calls the inner
+  contour is just filled on top and no hole ever appears, which is why
+  `donut`/`frame` could not be assembled from what was already there
+  (unlike `flowChartMagneticDisk`/`smileyFace`, which *are* several
+  independent backend calls from one arm). `fill_quad_polygon_multi_
+  punches_a_hole_separate_fills_cannot` paints the identical two contours
+  both ways and asserts the difference, so the mechanism is pinned rather
+  than a pixel count.
+
+  **Arc flattening resolves DrawingML's true-angle/parametric-angle
+  conversion in closed form, without ever calling `atan2`.** ECMA's
+  `stAng`/`swAng` are *true directions*; the presets convert them to the
+  ellipse parameter via `cat2`/`sat2`, i.e. `atan2(wd2·sin θ, hd2·cos
+  θ)`. Since `tan t = (wr/hr)·tan θ`, the local-frame unit direction is
+  just `(hr·cos θ, wr·sin θ)` **normalized** — quadrant and all. Only
+  `sqrt` is involved, which IEEE-754 requires to be correctly rounded and
+  is therefore bit-identical everywhere, unlike the libm `atan2`/`sin`/
+  `cos` a literal transcription would have called (`sin`/`cos` still come
+  from `sincos_60kdeg`'s table). The chord step is scaled by
+  `min(wr,hr)/max(wr,hr)` and floored to a whole `0.25°` table step:
+  uniform sampling in θ is *not* uniform in `t`, so a fixed `3°` step
+  would have let the flattening error grow with eccentricity. This keeps
+  the parametric step at `3°` regardless, holding `disk_points`' own
+  `1 - cos 1.5° = 3.43e-4` bound.
+
+  All three presets are **aspect-ratio dependent**, and both `pie`
+  fixtures are non-square (`1.693` and `1.187`), so this was not
+  hypothetical: a fixed vertex list would have misplaced both of the
+  wedge's cut edges. `donut`/`frame` inset the same `ss = min(w,h)`
+  fraction from all four edges, so their border is uniform in EMU and
+  therefore *not* uniform in the local frame — confirmed against the real
+  export, whose `frame` border is visibly equal-width on all four sides
+  of a 1.375-aspect box.
+
+  **Measured** (real PowerPoint exports): slide 3 score 11.88 → 10.93,
+  SSIM 0.8786 → 0.8877, threshold 10.768% → 9.706%; slide 6 score 12.58 →
+  **8.97**, SSIM 0.8384 → 0.8900, threshold 20.105% → 15.168%. Every
+  measure improved on both slides. Spec derivation and PowerPoint's own
+  pixels agreed on all three shapes this time (`pie`'s missing quadrant
+  is the upper-right one, as the `?:`-wrapped `swAng` predicts).
+
+  **Found, not fixed — `paint_outer_shadow` paints a rectangle for every
+  polygon kind.** Its own doc comment already discloses this ("every
+  polygon `PathKind` paints parallelogram rings ... only `Ellipse` gets
+  true elliptical rings"), so it is pre-existing, not a regression: it is
+  equally visible on `pentagon`, which this batch does not touch. But
+  correcting `pie` *exposed* it — the rectangular shadow used to hide
+  behind the rectangular fill — and it is now the largest single visual
+  error left on slide 6. `polygon_offset_geometry`/`offset_polygon`
+  (already in `render.rs`, built for soft edges) look like most of what a
+  fix needs. Flagged for a dedicated ticket, not started here.
+
+  **Tests**: `fill_quad_polygon_multi_punches_a_hole_separate_fills_
+  cannot`, `..._is_indifferent_to_contour_order`, `..._leaves_no_hole_
+  when_windings_agree` (the companion that proves the *reversal* is what
+  makes the hole, not merely sharing a path),
+  `stroke_quad_polygon_multi_outlines_the_hole_as_well_as_the_rim`,
+  `pie_cut_edge_follows_the_true_direction_not_the_ellipse_parameter`
+  (fails for any parameter-angle reading, passes on every square box —
+  which is why it uses a 2:1 one), `pie_arc_vertices_lie_on_the_
+  inscribed_ellipse`, `pie_default_wedge_leaves_the_upper_right_quadrant_
+  empty`, `pie_equal_start_and_end_angles_sweep_a_full_disc` (the `?:`
+  strictly-positive subtlety), `ring_contours_wind_the_hole_against_the_
+  outer_contour` (shoelace sign, not vertex order),
+  `ring_holes_are_uniform_width_in_emu_not_in_the_local_frame`,
+  `ring_contours_omits_a_hole_that_has_closed`.
+
+  **Two pre-existing `edit_e2e` failures, proved not ours** rather than
+  assumed: `real_file_edit_moves_and_resizes_a_shape_...` and
+  `real_file_edit_sets_font_size_...`. Both fail identically at base
+  `ec32bf6` with byte-identical numbers (`before=7089 after=7089` for the
+  first), checked by reverting this batch to a patch file, re-running,
+  and re-applying. Distinct from the four documented `render_e2e`
+  failures — these are `edit_e2e`, and worth their own ticket: the move
+  edit leaves the arrow's original box completely unchanged, which reads
+  like the transform edit not reaching the render path at all.
+
+  **Remaining on these two slides**: `noSmoking` (slide 3, currently a
+  solid red square — the biggest single error there) and `blockArc` reuse
+  this exact arc machinery, both via `at2` guides that resolve the same
+  closed-form way; then `parallelogram`, `corner`, `diagStripe`,
+  `halfFrame`, `notchedRightArrow` (pure polygons), `teardrop`, `can`,
+  `bevel`, `plaque` (arcs), and the callouts.
+
 - **Hundred-forty-first run** (branch `fleet/group1`): corpus sweep phase
   2, first batch — `heptagon`, `decagon`, `star4`, measured against
   `Test_Examples/pptx/lo_sd_tdf114848.pptx` slides 3 and 6 (a LibreOffice

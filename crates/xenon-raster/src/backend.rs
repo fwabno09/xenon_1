@@ -984,6 +984,55 @@ pub trait RasterBackend {
         local_points: &[(f32, f32)],
         gradient: &LinearGradient,
     );
+    /// [`Self::fill_quad_polygon`]'s **multi-contour** sibling: fills one
+    /// region bounded by several closed contours at once, under the same
+    /// `FillRule::Winding` rule every other fill method here already
+    /// uses. The shared entry point for
+    /// `crate::scene::PathKind::{Donut,Frame}` (and for every later
+    /// preset whose `<a:pathLst>` declares a hole).
+    ///
+    /// This is the one thing a repeated [`Self::fill_quad_polygon`] call
+    /// per contour genuinely cannot do. Nonzero winding is a property of
+    /// a **whole path**: a contour wound opposite to the one enclosing it
+    /// cancels that enclosure to a winding number of zero, leaving a
+    /// hole. Painted as separate paths the second contour would simply be
+    /// filled solid on top of the first, and the hole would never appear
+    /// — which is why `donut` cannot be assembled from the primitives
+    /// that were already here. Contour order does not matter; contour
+    /// *direction* is everything (`crate::scene::PathKind::ring_contours`
+    /// is where that direction is established, and says so).
+    ///
+    /// Each contour with fewer than 3 vertices is skipped; if that leaves
+    /// nothing, this paints nothing — the same "malformed caller input,
+    /// degrade rather than validate" posture
+    /// [`Self::fill_quad_polygon`]'s own doc comment states.
+    fn fill_quad_polygon_multi(
+        &mut self,
+        quad: &QuadPath,
+        contours: &[Vec<(f32, f32)>],
+        paint: Rgba8,
+    );
+    /// [`Self::fill_quad_polygon_multi`]'s stroke sibling. Strokes every
+    /// contour, so a `donut`'s outline is drawn around **both** its rim
+    /// and its hole, which is what the source `<a:pathLst>` asks for —
+    /// neither sub-path carries `stroke="false"`.
+    fn stroke_quad_polygon_multi(
+        &mut self,
+        quad: &QuadPath,
+        contours: &[Vec<(f32, f32)>],
+        paint: Rgba8,
+        width_px: f32,
+        style: StrokeStyle,
+    );
+    /// [`Self::fill_quad_polygon_multi`]'s gradient-paint sibling, the
+    /// same relationship [`Self::fill_quad_polygon_gradient`] has to
+    /// [`Self::fill_quad_polygon`].
+    fn fill_quad_polygon_multi_gradient(
+        &mut self,
+        quad: &QuadPath,
+        contours: &[Vec<(f32, f32)>],
+        gradient: &LinearGradient,
+    );
     /// Stroke the open cubic-Bezier path [`quad_curve_path`] builds —
     /// `crate::scene::PathKind::{CurvedConnector2,CurvedConnector3,
     /// CurvedConnector4,CurvedConnector5}`'s own shared paint entry point
@@ -1607,6 +1656,48 @@ fn quad_polygon_path(quad: &QuadPath, local_points: &[(f32, f32)]) -> Option<tin
         pb.line_to(dx, dy);
     }
     pb.close();
+    pb.finish()
+}
+
+/// Several closed straight-edge contours inscribed in `quad`'s true
+/// parallelogram, assembled into **one** `tiny_skia::Path` — the builder
+/// behind [`RasterBackend::fill_quad_polygon_multi`]. Each contour is
+/// mapped and connected exactly as [`quad_polygon_path`] maps its single
+/// one (same frame, same [`quad_ellipse_transform`], same exactness
+/// argument), and each gets its own `move_to`/`close` pair, which is what
+/// makes them sub-paths of one path rather than separate paths.
+///
+/// That distinction is the entire point: a nonzero-winding fill counts
+/// crossings across the whole path, so a contour wound against the one
+/// containing it leaves a hole. Contours with fewer than 3 vertices are
+/// skipped; `None` if that leaves no contour at all, or if the finished
+/// path is otherwise degenerate.
+fn quad_polygon_multi_path(
+    quad: &QuadPath,
+    contours: &[Vec<(f32, f32)>],
+) -> Option<tiny_skia::Path> {
+    let transform = quad_ellipse_transform(quad);
+    let mut pb = PathBuilder::new();
+    let mut emitted = false;
+    for contour in contours {
+        let Some((&(x0, y0), rest)) = contour.split_first() else {
+            continue;
+        };
+        if rest.len() < 2 {
+            continue; // fewer than 3 vertices total
+        }
+        let (dx0, dy0) = map_point(transform, x0, y0);
+        pb.move_to(dx0, dy0);
+        for &(lx, ly) in rest {
+            let (dx, dy) = map_point(transform, lx, ly);
+            pb.line_to(dx, dy);
+        }
+        pb.close();
+        emitted = true;
+    }
+    if !emitted {
+        return None;
+    }
     pb.finish()
 }
 
@@ -2616,6 +2707,73 @@ impl RasterBackend for TinySkiaBackend {
         };
         paint.anti_alias = true;
         if let Some(sk_path) = quad_polygon_path(quad, local_points) {
+            pixmap.fill_path(
+                &sk_path,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
+    fn fill_quad_polygon_multi(
+        &mut self,
+        quad: &QuadPath,
+        contours: &[Vec<(f32, f32)>],
+        paint: Rgba8,
+    ) {
+        let Some(pixmap) = self.pixmap.as_mut() else {
+            return;
+        };
+        let sk_paint = sk_paint(paint);
+        if let Some(sk_path) = quad_polygon_multi_path(quad, contours) {
+            pixmap.fill_path(
+                &sk_path,
+                &sk_paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
+    fn stroke_quad_polygon_multi(
+        &mut self,
+        quad: &QuadPath,
+        contours: &[Vec<(f32, f32)>],
+        paint: Rgba8,
+        width_px: f32,
+        style: StrokeStyle,
+    ) {
+        let Some(pixmap) = self.pixmap.as_mut() else {
+            return;
+        };
+        let sk_paint = sk_paint(paint);
+        let stroke = sk_stroke(width_px, style);
+        if let Some(sk_path) = quad_polygon_multi_path(quad, contours) {
+            pixmap.stroke_path(&sk_path, &sk_paint, &stroke, Transform::identity(), None);
+        }
+    }
+
+    fn fill_quad_polygon_multi_gradient(
+        &mut self,
+        quad: &QuadPath,
+        contours: &[Vec<(f32, f32)>],
+        gradient: &LinearGradient,
+    ) {
+        let Some(pixmap) = self.pixmap.as_mut() else {
+            return;
+        };
+        let Some(shader) = linear_gradient_shader(quad, gradient) else {
+            return;
+        };
+        let mut paint = Paint {
+            shader,
+            ..Paint::default()
+        };
+        paint.anti_alias = true;
+        if let Some(sk_path) = quad_polygon_multi_path(quad, contours) {
             pixmap.fill_path(
                 &sk_path,
                 &paint,
@@ -4560,6 +4718,144 @@ mod tests {
             px(&buf, 10, 10),
             [0, 0, 0, 255],
             "the diamond's center must be filled"
+        );
+    }
+
+    /// A clockwise outer square with a counter-clockwise inner square,
+    /// the minimal shape of every holed preset (`donut`, `frame`, and
+    /// the `noSmoking`/`blockArc` family behind them).
+    fn ring_contours_fixture() -> Vec<Vec<(f32, f32)>> {
+        vec![
+            vec![(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)],
+            vec![(-0.5, -0.5), (-0.5, 0.5), (0.5, 0.5), (0.5, -0.5)],
+        ]
+    }
+
+    const FULL_40: QuadPath = QuadPath {
+        corners: [(0.0, 0.0), (40.0, 0.0), (40.0, 40.0), (0.0, 40.0)],
+    };
+
+    /// The discriminating property of [`RasterBackend::
+    /// fill_quad_polygon_multi`], and the reason it had to be a new
+    /// primitive rather than a loop over the existing one.
+    ///
+    /// Both halves of this test paint the *same two contours* with the
+    /// same paint. Filling them as one path leaves the middle hollow;
+    /// filling them as two paths fills the middle in solid. So this
+    /// pins the mechanism (nonzero winding is a property of a whole
+    /// path) rather than a pixel count — if a later refactor quietly
+    /// reduced `fill_quad_polygon_multi` to per-contour calls, the
+    /// second assertion would still pass and the first would fail.
+    #[test]
+    fn fill_quad_polygon_multi_punches_a_hole_separate_fills_cannot() {
+        let contours = ring_contours_fixture();
+
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(40, 40, Rgba8::WHITE).expect("alloc ok");
+        backend.fill_quad_polygon_multi(&FULL_40, &contours, Rgba8::BLACK);
+        let one_path = backend.end().expect("end ok");
+
+        assert_eq!(
+            px(&one_path, 20, 20),
+            [255, 255, 255, 255],
+            "the reversed inner contour must cancel the outer one to \
+             winding number zero -- the hole"
+        );
+        assert_eq!(
+            px(&one_path, 20, 4),
+            [0, 0, 0, 255],
+            "the ring between the two contours must still be filled"
+        );
+
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(40, 40, Rgba8::WHITE).expect("alloc ok");
+        for contour in &contours {
+            backend.fill_quad_polygon(&FULL_40, contour, Rgba8::BLACK);
+        }
+        let two_paths = backend.end().expect("end ok");
+
+        assert_eq!(
+            px(&two_paths, 20, 20),
+            [0, 0, 0, 255],
+            "painted as two independent paths the inner contour is just \
+             filled on top -- no hole, which is exactly the gap \
+             fill_quad_polygon_multi exists to close"
+        );
+    }
+
+    /// Contour *order* must not matter — only direction does. Reversing
+    /// the list is a different path with the identical winding numbers,
+    /// so it must rasterize identically.
+    #[test]
+    fn fill_quad_polygon_multi_is_indifferent_to_contour_order() {
+        let mut contours = ring_contours_fixture();
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(40, 40, Rgba8::WHITE).expect("alloc ok");
+        backend.fill_quad_polygon_multi(&FULL_40, &contours, Rgba8::BLACK);
+        let outer_first = backend.end().expect("end ok");
+
+        contours.reverse();
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(40, 40, Rgba8::WHITE).expect("alloc ok");
+        backend.fill_quad_polygon_multi(&FULL_40, &contours, Rgba8::BLACK);
+        let inner_first = backend.end().expect("end ok");
+
+        assert_eq!(
+            outer_first, inner_first,
+            "inner-contour-first must rasterize byte-identically"
+        );
+    }
+
+    /// Two contours wound the *same* way do not make a hole. The
+    /// companion to the test above: it establishes that the hole comes
+    /// from the reversal specifically, not from merely being in one
+    /// path, so `PathKind::ring_contours`' winding contract is load-
+    /// bearing and not incidental.
+    #[test]
+    fn fill_quad_polygon_multi_leaves_no_hole_when_windings_agree() {
+        let contours = vec![
+            vec![(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)],
+            // Same vertices as the fixture's inner square, reversed back
+            // into the outer one's own clockwise direction.
+            vec![(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)],
+        ];
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(40, 40, Rgba8::WHITE).expect("alloc ok");
+        backend.fill_quad_polygon_multi(&FULL_40, &contours, Rgba8::BLACK);
+        let buf = backend.end().expect("end ok");
+        assert_eq!(
+            px(&buf, 20, 20),
+            [0, 0, 0, 255],
+            "co-wound contours add to winding number 2, still non-zero, \
+             so the interior fills solid"
+        );
+    }
+
+    /// Every contour is stroked, not just the first — a `donut`'s hole
+    /// gets an outline too, since neither of its source sub-paths
+    /// carries `stroke=\"false\"`.
+    #[test]
+    fn stroke_quad_polygon_multi_outlines_the_hole_as_well_as_the_rim() {
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(40, 40, Rgba8::WHITE).expect("alloc ok");
+        backend.stroke_quad_polygon_multi(
+            &FULL_40,
+            &ring_contours_fixture(),
+            Rgba8::BLACK,
+            1.0,
+            StrokeStyle::default(),
+        );
+        let buf = backend.end().expect("end ok");
+        assert_ne!(
+            px(&buf, 20, 10),
+            [255, 255, 255, 255],
+            "the inner contour's own top edge (local y = -0.5 -> device \
+             y = 10) must be stroked"
+        );
+        assert_eq!(
+            px(&buf, 20, 20),
+            [255, 255, 255, 255],
+            "the hole's interior is not stroked, only its boundary"
         );
     }
 

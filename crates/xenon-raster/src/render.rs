@@ -1426,6 +1426,86 @@ fn paint_scene(
                     backend.stroke_quad_polygon(&quad, &points, stroke, width_px, style);
                 }
             }
+            PathKind::Pie { .. } => {
+                // Corpus sweep phase 2 batch 2 (`Test_Examples/pptx/
+                // lo_sd_tdf114848.pptx` slide 3's "Torte 8" *and* slide
+                // 6's "Pie 7" — the only preset gap appearing on both
+                // ground-truth slides): a real sector wedge, not the
+                // `PathKind::Rect` bounding-box fallback this preset
+                // previously fell through to.
+                //
+                // Needs `local_ext` like the hexagon arm below, and for a
+                // subtler reason than a `ss = min(w,h)` guide: `stAng` is
+                // a *true* direction, which the preset's own `cat2`/
+                // `sat2` guides convert to the inscribed ellipse's
+                // parametric angle through a `w`/`h` cross term
+                // (`PathKind::Pie`'s own doc comment). Both real fixtures
+                // are non-square, so a fixed vertex list would misplace
+                // both of the wedge's straight cut edges.
+                //
+                // One closed contour — arc chords then the apex — so it
+                // routes through the same single-contour
+                // `fill_quad_polygon`/`stroke_quad_polygon` primitives
+                // every polygon arm above uses, unlike the `Donut`/
+                // `Frame` arm below.
+                let (w, h) = src.local_ext;
+                let points = kind.pie_points(w, h).unwrap_or_default();
+                if let Some(image) = &image {
+                    backend.fill_quad_polygon_image(&quad, &points, image);
+                } else if let Some(gradient) = gradient {
+                    backend.fill_quad_polygon_gradient(&quad, &points, gradient);
+                } else if let Some(fill) = fill {
+                    backend.fill_quad_polygon(&quad, &points, fill);
+                }
+                if let Some(stroke) = stroke {
+                    backend.stroke_quad_polygon(&quad, &points, stroke, width_px, style);
+                }
+            }
+            PathKind::Donut { .. } | PathKind::Frame { .. } => {
+                // Corpus sweep phase 2 batch 2 (`Test_Examples/pptx/
+                // lo_sd_tdf114848.pptx` slide 6's "Donut 16" and "Frame
+                // 9"): the first two presets in this engine whose fill
+                // has a **hole** in it. Both previously painted a solid
+                // bounding box.
+                //
+                // Unlike the `FlowChartMagneticDisk`/`SmileyFace` arms
+                // below — which stand in for a multi-sub-path
+                // `<a:pathLst>` by issuing several *independent* backend
+                // calls — a hole cannot be assembled that way at all:
+                // nonzero winding is a property of one whole path, so the
+                // inner contour has to reach the rasterizer as a sub-path
+                // of the same path as the outer one, wound the other way.
+                // Hence the one genuinely new backend primitive this
+                // round adds, `fill_quad_polygon_multi`; both its own doc
+                // comment and `PathKind::ring_contours`'s state the
+                // winding contract it depends on.
+                //
+                // `local_ext` for the usual reason: both presets inset by
+                // a fraction of `ss = min(w,h)` from all four edges, so
+                // the hole's two local-frame radii differ on a non-square
+                // box.
+                let (w, h) = src.local_ext;
+                let contours = kind.ring_contours(w, h).unwrap_or_default();
+                if let Some(image) = &image {
+                    // Image fill still paints the **outer** contour only:
+                    // `fill_quad_polygon_image` takes a single contour,
+                    // and no multi-contour image sibling exists yet. A
+                    // disclosed partial — a picture-filled `donut` gets
+                    // its true round silhouette but no hole, which is
+                    // strictly closer than the bounding box it painted
+                    // before, and neither real fixture uses one.
+                    if let Some(outer) = contours.first() {
+                        backend.fill_quad_polygon_image(&quad, outer, image);
+                    }
+                } else if let Some(gradient) = gradient {
+                    backend.fill_quad_polygon_multi_gradient(&quad, &contours, gradient);
+                } else if let Some(fill) = fill {
+                    backend.fill_quad_polygon_multi(&quad, &contours, fill);
+                }
+                if let Some(stroke) = stroke {
+                    backend.stroke_quad_polygon_multi(&quad, &contours, stroke, width_px, style);
+                }
+            }
             PathKind::FlowChartMagneticDisk => {
                 // Round 8's confirmed bug (`Test_Examples/pptx/
                 // lo_oox_ThemeShapesReference.pptx` slide 1's "Flowchart:

@@ -559,6 +559,89 @@ pub enum PathKind {
         /// clamped `pin 0 adj 50000` at evaluation time.
         adj: i32,
     },
+    /// `prstGeom prst="pie"` — a circular-sector wedge of the ellipse
+    /// inscribed in the shape's box: the pie-chart slice, not a disc.
+    /// Carries **two** angle guides rather than a ratio, this enum's
+    /// first preset to do so: `adj1`/`adj2` are the sector's start and
+    /// end angles in ECMA-376's own 60000ths-of-a-degree unit (defaults
+    /// `0` and `16200000` = `270°`, so an un-adjusted `pie` is a
+    /// three-quarter wedge with the *upper-right* quadrant missing).
+    ///
+    /// Source `<a:gdLst>`: `stAng = pin 0 adj1 21599999`,
+    /// `enAng = pin 0 adj2 21599999`, `sw1 = +- enAng 0 stAng`,
+    /// `sw2 = +- sw1 21600000 0`, `swAng = ?: sw1 sw1 sw2` (so a
+    /// non-positive difference wraps forward a full turn, and
+    /// `enAng == stAng` means a whole `360°` disc, not an empty wedge).
+    /// Path: `moveTo (x1,y1)`; `arcTo wR="wd2" hR="hd2" stAng="stAng"
+    /// swAng="swAng"`; `lnTo (hc,vc)`; `close`.
+    ///
+    /// **Aspect-ratio dependent**, unlike every `adj`-carrying preset
+    /// above. `stAng` is a *true* geometric direction, and the preset's
+    /// own `dx1 = cat2 wd2 ht1 wt1` / `dy1 = sat2 hd2 ht1 wt1` guides
+    /// convert it to the ellipse's *parametric* angle through
+    /// `atan2(wd2·sin θ, hd2·cos θ)` — a `w`/`h` cross term. On a square
+    /// box the two angles coincide and a fixed vertex list would look
+    /// right; on the two real fixtures (`Test_Examples/pptx/
+    /// lo_sd_tdf114848.pptx` slide 3's "Torte 8" at `1571636x928694`
+    /// and slide 6's "Pie 7" at `1357322x1143008`, aspect `1.693` and
+    /// `1.187`) it would put both cut edges in the wrong place. Hence
+    /// [`Self::pie_points`] takes `w`/`h`, the same reason
+    /// [`Self::hexagon_points`] does.
+    Pie {
+        /// `adj1`, the sector's start angle, 60000ths of a degree
+        /// (default `0`), clamped `pin 0 adj1 21599999` at evaluation.
+        st_ang: i32,
+        /// `adj2`, the sector's end angle, same unit (default
+        /// `16200000` = `270°`), clamped `pin 0 adj2 21599999`.
+        en_ang: i32,
+    },
+    /// `prstGeom prst="donut"` — an annulus: the inscribed ellipse with
+    /// a concentric elliptical hole. This enum's first **multi-contour**
+    /// kind, painted through
+    /// [`crate::backend::RasterBackend::fill_quad_polygon_multi`]; see
+    /// [`Self::ring_contours`] for the shared entry point.
+    ///
+    /// Source `<a:gdLst>`: `a = pin 0 adj 50000` (default `25000`),
+    /// `dr = */ ss a 100000`, `iwd2 = +- wd2 0 dr`,
+    /// `ihd2 = +- hd2 0 dr`. Path: a full outer ellipse as four `cd4`
+    /// (`90°`) `arcTo`s from `(l,vc)`, `close`; then a full inner
+    /// ellipse from `(dr,vc)` as four **`-5400000`** (`-90°`) `arcTo`s,
+    /// `close` — the negative sweep is what gives the inner contour the
+    /// opposite winding a nonzero-winding fill needs to punch a hole
+    /// rather than paint over it.
+    ///
+    /// **Aspect-ratio dependent**: `dr` is a fraction of
+    /// `ss = min(w,h)`, but is subtracted from `wd2` *and* `hd2`, so the
+    /// hole's two local-frame radii `1 - 2dr/w` and `1 - 2dr/h` differ
+    /// on any non-square box — the ring is a *uniform-width* band, not a
+    /// scaled copy of the outer ellipse.
+    Donut {
+        /// ECMA's own `adj` in raw Pct1000 units (default `25000`), the
+        /// ring width as a fraction of `ss`; `pin 0 adj 50000` at
+        /// evaluation time.
+        adj: i32,
+    },
+    /// `prstGeom prst="frame"` — a rectangular picture frame: the full
+    /// box with a concentric rectangular hole, i.e. the straight-edge
+    /// sibling of [`Self::Donut`] and the second consumer of
+    /// [`Self::ring_contours`].
+    ///
+    /// Source `<a:gdLst>`: `a1 = pin 0 adj1 50000` (default `12500`),
+    /// `x1 = */ ss a1 100000`, `x4 = +- r 0 x1`, `y4 = +- b 0 x1`.
+    /// Path: `(l,t) (r,t) (r,b) (l,b)` `close`; then
+    /// `(x1,x1) (x1,y4) (x4,y4) (x4,x1)` `close`. The outer ring runs
+    /// clockwise (screen y-down) and the inner one counter-clockwise —
+    /// the same opposite-winding construction `donut` uses.
+    ///
+    /// **Aspect-ratio dependent** for the identical reason: the *same*
+    /// `x1 = ss·a1/100000` is inset from all four edges, so the border
+    /// is uniform in EMU but a different fraction of `w` than of `h`.
+    Frame {
+        /// ECMA's own `adj1` in raw Pct1000 units (default `12500`), the
+        /// border width as a fraction of `ss`; `pin 0 adj1 50000` at
+        /// evaluation time.
+        adj: i32,
+    },
     /// `prstGeom prst="bentConnector3"` — an open, **stroke-only**
     /// three-segment elbow connector (`<a:path fill="none">`, straight
     /// `lnTo`s only), carrying one `adj1` guide (ECMA default `50000`)
@@ -961,6 +1044,131 @@ const DISK_ARC_SEGMENTS: i32 = 60;
 /// [`DISK_ARC_SEGMENTS`] implies (`180° / 60`).
 const DISK_ARC_STEP_60K: i32 = 180_000;
 
+/// A full turn in ECMA-376's own 60000ths-of-a-degree unit: `360°`. The
+/// literal `21600000` that `pie`/`blockArc`'s own `sw2 = +- sw1 21600000
+/// 0` wrap guides are written in terms of.
+const FULL_TURN_60K: i32 = 21_600_000;
+
+/// A half turn, `180°` — `cd2` in the preset definitions' own vocabulary.
+const HALF_TURN_60K: i32 = 10_800_000;
+
+/// `0.25°`, the granularity of `xenon_layout::affine`'s own pinned
+/// 1440-step integer sine table. [`ellipse_arc_local`] never asks that
+/// table for an angle finer than this, so every vertex it produces is a
+/// real table entry rather than one rounded to a neighbour — the
+/// exactness [`PathKind::disk_points`]/[`PathKind::star_points`] already
+/// argue for their own fixed `3°`/`18°` steps, kept as an invariant when
+/// the step became aspect-ratio dependent.
+const TABLE_STEP_60K: i32 = 15_000;
+
+/// The coarsest chord [`ellipse_arc_local`] will emit, `3°` — the same
+/// step [`DISK_ARC_SEGMENTS`] fixes for `flowChartMagneticDisk`, and it
+/// carries the same deviation bound: a chord subtending `3°` of its own
+/// arc departs from that arc by at most `1 - cos 1.5° = 3.43e-4` of the
+/// arc's radius.
+const ARC_MAX_STEP_60K: i32 = 180_000;
+
+/// One point of an elliptical arc in the shared centered `[-1,1]^2` local
+/// frame, resolving DrawingML's *true angle* → *parametric angle*
+/// conversion in closed form.
+///
+/// ECMA's `arcTo`/`gdLst` angle arguments (`stAng`, `swAng`, and the
+/// `cat2`/`sat2` guide pairs that derive a path's own `moveTo` from them)
+/// are **true geometric directions** from the ellipse's center, not
+/// ellipse parameters: the preset writes `dx = cat2 wd2 ht wt` with
+/// `wt = sin wd2 θ` and `ht = cos hd2 θ`, i.e. `dx = wd2·cos(atan2(wd2·sin
+/// θ, hd2·cos θ))`. The two coincide only when `wr == hr`.
+///
+/// That `atan2` is never evaluated here. The parametric angle `t`
+/// satisfies `tan t = (wr/hr)·tan θ`, so its sine and cosine have the
+/// exact closed forms `cos t = hr·cos θ / m` and `sin t = wr·sin θ / m`
+/// with `m = hypot(hr·cos θ, wr·sin θ)` — i.e. **the local-frame unit
+/// direction is simply `(hr·cos θ, wr·sin θ)` normalized**, quadrant and
+/// all. Only `sqrt` is needed, which IEEE-754 requires to be correctly
+/// rounded and is therefore bit-identical on every platform, unlike the
+/// `atan2`/`sin`/`cos` a literal transcription would have called (this
+/// engine's determinism rule). `cos θ`/`sin θ` themselves come from
+/// `sincos_60kdeg`'s compiled-in table, never from runtime libm.
+///
+/// `wr`/`hr` are the arc ellipse's own radii in any consistent unit —
+/// only their *ratio* survives the normalization, so a caller may pass
+/// `w`/`h` instead of `wd2`/`hd2`. `rx`/`ry` are that same ellipse's
+/// radii in the local frame (`1.0`/`1.0` for the one inscribed in the
+/// shape's own box, smaller for e.g. `donut`'s inner ring).
+fn ellipse_arc_point(wr: f64, hr: f64, rx: f64, ry: f64, theta_60k: i32) -> (f32, f32) {
+    let (sin_fx, cos_fx) = sincos_60kdeg(theta_60k);
+    let inv = 1.0 / FX_ONE as f64;
+    let (sin_th, cos_th) = (sin_fx as f64 * inv, cos_fx as f64 * inv);
+    let (ux, uy) = (hr * cos_th, wr * sin_th);
+    let m = (ux * ux + uy * uy).sqrt();
+    #[allow(clippy::cast_possible_truncation)]
+    if m > 0.0 {
+        ((rx * ux / m) as f32, (ry * uy / m) as f32)
+    } else {
+        // Degenerate radii: no well-defined direction. Collapse to the
+        // ellipse's own center rather than emitting NaN — the same
+        // "degrade, don't panic" posture every point method here has.
+        (0.0, 0.0)
+    }
+}
+
+/// The chord step [`ellipse_arc_local`] uses for an ellipse of radii
+/// `wr`/`hr`, in 60000ths of a degree.
+///
+/// Sampling uniformly in the *true* angle `θ` does **not** sample
+/// uniformly in the parametric angle `t`: `dt/dθ` ranges between
+/// `min(wr,hr)/max(wr,hr)` and its reciprocal, so on an eccentric ellipse
+/// a fixed `3°` step in `θ` would open up to a `3°·max/min` step in `t`
+/// and the flattening error would grow with the aspect ratio. Scaling the
+/// step by `min/max` bounds the *parametric* step at
+/// [`ARC_MAX_STEP_60K`] regardless of eccentricity, which is what the
+/// `1 - cos 1.5°` deviation bound is stated against.
+///
+/// Rounded **down** to a whole multiple of [`TABLE_STEP_60K`] (and never
+/// below one), so every sampled angle stays an exact sine-table entry.
+fn arc_step_60k(wr: f64, hr: f64) -> i32 {
+    let (lo, hi) = if wr < hr { (wr, hr) } else { (hr, wr) };
+    if !(lo > 0.0) || !(hi > 0.0) {
+        return TABLE_STEP_60K;
+    }
+    const MAX_STEPS: i64 = (ARC_MAX_STEP_60K / TABLE_STEP_60K) as i64;
+    #[allow(clippy::cast_possible_truncation)]
+    let steps = ((f64::from(ARC_MAX_STEP_60K) * lo / hi) / f64::from(TABLE_STEP_60K)) as i64;
+    #[allow(clippy::cast_possible_truncation)]
+    let steps = steps.clamp(1, MAX_STEPS) as i32;
+    steps * TABLE_STEP_60K
+}
+
+/// An elliptical arc flattened into chords, in the shared centered
+/// `[-1,1]^2` local frame — the arc primitive `pie`/`donut` (and the rest
+/// of the arc-bearing preset family) are built from.
+///
+/// Sweeps from true angle `st_60k` by `sw_60k` (negative sweeps run the
+/// other way, which is how `donut`'s own inner ring gets the opposite
+/// winding its hole depends on), stepping by [`arc_step_60k`] and always
+/// landing the final vertex **exactly** on the sweep's end rather than on
+/// the last whole step — so a path's closing straight edge starts where
+/// the preset says it does, not up to one chord early.
+///
+/// **Disclosed approximation**, the same one [`PathKind::disk_points`]
+/// makes and for the same reason: `crate::backend`'s path builders take
+/// vertex lists, so a curved outline is chords, not conics.
+/// [`ARC_MAX_STEP_60K`] states the bound.
+fn ellipse_arc_local(wr: f64, hr: f64, rx: f64, ry: f64, st_60k: i32, sw_60k: i32) -> Vec<(f32, f32)> {
+    let step = arc_step_60k(wr, hr);
+    let span = sw_60k.abs();
+    let sign = if sw_60k < 0 { -1 } else { 1 };
+    let n = span / step + i32::from(span % step != 0);
+    let n = n.max(1);
+    #[allow(clippy::cast_sign_loss)]
+    let mut pts = Vec::with_capacity((n + 1) as usize);
+    for k in 0..=n {
+        let advanced = (k.saturating_mul(step)).min(span);
+        pts.push(ellipse_arc_point(wr, hr, rx, ry, st_60k + sign * advanced));
+    }
+    pts
+}
+
 /// `smileyFace`'s own `pin -4653 adj 4653` guide bound (symmetric about
 /// zero: a negative `adj` is a frown, not an error — see
 /// [`PathKind::smiley_mouth_points`]).
@@ -1030,6 +1238,15 @@ impl PathKind {
             // either — see [`Self::star_points`].
             | PathKind::Star5 { .. }
             | PathKind::Star4 { .. }
+            // `pie`'s outline is a flattened arc, and its cut edges move
+            // with both its own angle guides *and* the box aspect ratio
+            // — see [`Self::pie_points`].
+            | PathKind::Pie { .. }
+            // `donut`/`frame` are not one contour at all: their fill has
+            // a hole, which needs several oppositely-wound contours in
+            // one path — see [`Self::ring_contours`].
+            | PathKind::Donut { .. }
+            | PathKind::Frame { .. }
             | PathKind::FlowChartMagneticDisk
             | PathKind::SmileyFace { .. }
             | PathKind::CustomPolygon { .. } => None,
@@ -1697,6 +1914,131 @@ impl PathKind {
             pts.push(((2.0 * x - 1.0) as f32, (2.0 * y - 1.0) as f32));
         }
         Some(pts)
+    }
+
+    /// [`PathKind::Pie`]'s own wedge outline — the flattened sector arc
+    /// followed by the ellipse's center — in the shared centered
+    /// `[-1,1]^2` local frame, one closed contour ready for
+    /// [`crate::backend::RasterBackend::fill_quad_polygon`]. `None` for
+    /// every other kind, or for a degenerate box.
+    ///
+    /// Takes `w`/`h` because this preset genuinely needs them: see
+    /// [`PathKind::Pie`]'s own doc comment for the `atan2(wd2·sin θ,
+    /// hd2·cos θ)` cross term, and [`ellipse_arc_point`] for how it is
+    /// resolved without ever calling `atan2`.
+    ///
+    /// The sweep reproduces the preset's own `swAng = ?: sw1 sw1 sw2`
+    /// guide exactly, including its one non-obvious consequence: `?:`
+    /// selects its second argument only when the first is **strictly
+    /// positive**, so `enAng == stAng` does not mean an empty wedge — it
+    /// wraps to `sw2 = sw1 + 21600000`, a full `360°` disc.
+    #[must_use]
+    pub fn pie_points(self, w: i64, h: i64) -> Option<Vec<(f32, f32)>> {
+        let PathKind::Pie { st_ang, en_ang } = self else {
+            return None;
+        };
+        if w <= 0 || h <= 0 {
+            return None; // degenerate box: no well-defined ellipse.
+        }
+        // `pin 0 adj 21599999` on both guides, applied here rather than
+        // on the stored fields, per `hexagon_points`/`snip_points`'s own
+        // established precedent.
+        let st = st_ang.clamp(0, FULL_TURN_60K - 1);
+        let en = en_ang.clamp(0, FULL_TURN_60K - 1);
+        let sw1 = en - st;
+        let sw = if sw1 > 0 { sw1 } else { sw1 + FULL_TURN_60K };
+        #[allow(clippy::cast_precision_loss)]
+        let (wf, hf) = (w as f64, h as f64);
+        // `w`/`h` rather than `wd2`/`hd2`: only the ratio survives
+        // `ellipse_arc_point`'s own normalization, as its doc comment
+        // records, so the shared factor of two is not worth carrying.
+        let mut pts = ellipse_arc_local(wf, hf, 1.0, 1.0, st, sw);
+        // The source path's own `lnTo (hc,vc)` — the wedge's apex, which
+        // is the local frame's origin by construction.
+        pts.push((0.0, 0.0));
+        Some(pts)
+    }
+
+    /// The **multi-contour** outline of a preset whose fill has a hole in
+    /// it — [`PathKind::Donut`] and [`PathKind::Frame`] — as an outer
+    /// contour followed by the inner one(s), all in the shared centered
+    /// `[-1,1]^2` local frame. `None` for every other kind, or for a
+    /// degenerate box.
+    ///
+    /// Every contour is emitted in the winding direction its own source
+    /// sub-path declares, and the inner contours run **opposite** to the
+    /// outer one. That is the whole mechanism: `crate::backend` fills
+    /// with `FillRule::Winding`, under which a reversed inner loop
+    /// subtracts rather than adds. Reversing one of these lists would not
+    /// draw a slightly different shape — it would fill the hole in solid.
+    ///
+    /// An inner contour that has collapsed (an `adj` large enough to
+    /// close the hole on one axis) is **omitted** rather than emitted
+    /// degenerate, so the shape becomes an honest solid ellipse/rectangle
+    /// instead of a zero-area sliver of undefined winding.
+    #[must_use]
+    pub fn ring_contours(self, w: i64, h: i64) -> Option<Vec<Vec<(f32, f32)>>> {
+        if w <= 0 || h <= 0 {
+            return None; // degenerate box: no well-defined ss/w fraction.
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let (wf, hf) = (w as f64, h as f64);
+        let ss = wf.min(hf);
+        match self {
+            PathKind::Donut { adj } => {
+                // `a = pin 0 adj 50000`; `dr = */ ss a 100000`.
+                let a = f64::from(adj.clamp(0, 50_000));
+                let dr = ss * a / 100_000.0;
+                let (wd2, hd2) = (wf / 2.0, hf / 2.0);
+                let (iwd2, ihd2) = (wd2 - dr, hd2 - dr);
+                // Outer: the inscribed ellipse, traced from `(l,vc)` —
+                // true angle `cd2` — through a positive full turn, which
+                // is the net effect of the source's four consecutive
+                // `swAng="cd4"` quarter `arcTo`s.
+                let mut contours = vec![ellipse_arc_local(
+                    wd2,
+                    hd2,
+                    1.0,
+                    1.0,
+                    HALF_TURN_60K,
+                    FULL_TURN_60K,
+                )];
+                // Inner: same start direction, **negative** full turn —
+                // the source's own four `swAng="-5400000"` arcs.
+                if iwd2 > 0.0 && ihd2 > 0.0 {
+                    contours.push(ellipse_arc_local(
+                        iwd2,
+                        ihd2,
+                        iwd2 / wd2,
+                        ihd2 / hd2,
+                        HALF_TURN_60K,
+                        -FULL_TURN_60K,
+                    ));
+                }
+                Some(contours)
+            }
+            PathKind::Frame { adj } => {
+                // `a1 = pin 0 adj1 50000`; `x1 = */ ss a1 100000`, inset
+                // from all four edges — hence two *different* local-frame
+                // insets on a non-square box.
+                let a1 = f64::from(adj.clamp(0, 50_000));
+                let x1 = ss * a1 / 100_000.0;
+                #[allow(clippy::cast_possible_truncation)]
+                let ix = (1.0 - 2.0 * x1 / wf) as f32;
+                #[allow(clippy::cast_possible_truncation)]
+                let iy = (1.0 - 2.0 * x1 / hf) as f32;
+                // Outer `(l,t) (r,t) (r,b) (l,b)`: clockwise, screen
+                // y-down.
+                let mut contours = vec![vec![(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]];
+                // Inner `(x1,x1) (x1,y4) (x4,y4) (x4,x1)`: down the left
+                // side first, i.e. counter-clockwise.
+                if ix > 0.0 && iy > 0.0 {
+                    contours.push(vec![(-ix, -iy), (-ix, iy), (ix, iy), (ix, -iy)]);
+                }
+                Some(contours)
+            }
+            _ => None,
+        }
     }
 
     /// [`Self::FlowChartMagneticDisk`]'s own closed cylinder silhouette
@@ -3118,6 +3460,247 @@ mod tests {
         assert_eq!(hi, max, "adj pins at 50000");
         let neg = PathKind::Star4 { adj: -1 }.star_points().expect("polygon");
         assert_eq!(neg, zero, "a negative adj pins to 0");
+    }
+
+    /// A contour's signed area (the shoelace sum). Its **sign** is the
+    /// winding direction, which is the whole mechanism behind every holed
+    /// preset — positive here means clockwise, since this frame's `y`
+    /// grows downward.
+    fn signed_area(contour: &[(f32, f32)]) -> f64 {
+        let n = contour.len();
+        (0..n)
+            .map(|i| {
+                let (x0, y0) = contour[i];
+                let (x1, y1) = contour[(i + 1) % n];
+                f64::from(x0) * f64::from(y1) - f64::from(x1) * f64::from(y0)
+            })
+            .sum::<f64>()
+            / 2.0
+    }
+
+    /// The default `pie` is a three-quarter wedge running right → bottom
+    /// → left → top, so the *upper-right* quadrant must be empty. Pins
+    /// the sector's extent as a region property rather than restating
+    /// `swAng = 270°`, which a wedge swept the wrong way round would also
+    /// satisfy.
+    #[test]
+    fn pie_default_wedge_leaves_the_upper_right_quadrant_empty() {
+        let pts = PathKind::Pie {
+            st_ang: 0,
+            en_ang: 16_200_000,
+        }
+        .pie_points(1_000, 1_000)
+        .expect("square pie");
+        assert!(
+            pts.iter()
+                .all(|&(x, y)| !(x > 1e-3 && y < -1e-3)),
+            "no vertex may fall in the quadrant the default sweep skips"
+        );
+        for corner in [(1.0_f32, 0.0_f32), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)] {
+            assert!(
+                pts.iter().any(|&(x, y)| (x - corner.0).abs() < 1e-3
+                    && (y - corner.1).abs() < 1e-3),
+                "the swept boundary must reach the box edge at {corner:?}"
+            );
+        }
+        assert_eq!(
+            pts.last().copied(),
+            Some((0.0, 0.0)),
+            "the source path's own closing `lnTo (hc,vc)` is the apex"
+        );
+    }
+
+    /// The cross term, and the reason [`PathKind::pie_points`] takes
+    /// `w`/`h` at all. `stAng` is a **true direction**, so on a 2:1 box a
+    /// `45°` cut edge must leave the center at equal `dx` and `dy` *in
+    /// EMU* — which means unequal local-frame coordinates. A fixed vertex
+    /// list (or any implementation that treated `stAng` as the ellipse
+    /// parameter) would put the vertex at local `(cos45°, sin45°)` and
+    /// pass on every square fixture while failing here.
+    #[test]
+    fn pie_cut_edge_follows_the_true_direction_not_the_ellipse_parameter() {
+        const W: i64 = 200;
+        const H: i64 = 100;
+        let (x, y) = PathKind::Pie {
+            st_ang: 2_700_000, // 45 degrees
+            en_ang: 5_400_000, // 90 degrees
+        }
+        .pie_points(W, H)
+        .expect("wedge")[0];
+
+        #[allow(clippy::cast_precision_loss)]
+        let (dx, dy) = (f64::from(x) * W as f64 / 2.0, f64::from(y) * H as f64 / 2.0);
+        assert!(
+            (dx - dy).abs() < 1e-3,
+            "a 45-degree cut edge must have equal dx/dy in EMU, got \
+             ({dx}, {dy})"
+        );
+        assert!(
+            (f64::from(x) - f64::from(y)).abs() > 0.1,
+            "...which on a 2:1 box means the *local* coordinates must \
+             differ, unlike the (cos45, sin45) a parameter-angle reading \
+             would give: got ({x}, {y})"
+        );
+    }
+
+    /// Flattening moves vertices along the curve, never off it: in the
+    /// local frame the inscribed ellipse is the unit circle, so every arc
+    /// vertex must sit at radius 1. Catches a wrong normalization far
+    /// more sharply than comparing a handful of transcribed coordinates.
+    #[test]
+    fn pie_arc_vertices_lie_on_the_inscribed_ellipse() {
+        for (w, h) in [(1_000_i64, 1_000_i64), (1_571_636, 928_694), (200, 1_900)] {
+            let pts = PathKind::Pie {
+                st_ang: 1_234_567,
+                en_ang: 19_000_000,
+            }
+            .pie_points(w, h)
+            .expect("wedge");
+            // All but the trailing apex.
+            for &(x, y) in &pts[..pts.len() - 1] {
+                let r = (f64::from(x) * f64::from(x) + f64::from(y) * f64::from(y)).sqrt();
+                assert!(
+                    (r - 1.0).abs() < 1e-4,
+                    "arc vertex ({x}, {y}) is at radius {r}, off the \
+                     unit circle, for box {w}x{h}"
+                );
+            }
+        }
+    }
+
+    /// `swAng = ?: sw1 sw1 sw2` selects `sw1` only when it is **strictly
+    /// positive**, so coincident angles are a full disc, not an empty
+    /// wedge. Easy to get backwards, and invisible on the default adj.
+    #[test]
+    fn pie_equal_start_and_end_angles_sweep_a_full_disc() {
+        let pts = PathKind::Pie {
+            st_ang: 3_000_000,
+            en_ang: 3_000_000,
+        }
+        .pie_points(1_000, 1_000)
+        .expect("disc");
+        // Asserted as *extent*, not as vertices sitting exactly on the
+        // four edge midpoints: a start angle of 50 degrees with a 3
+        // degree chord step never lands on a multiple of 90, so the
+        // nearest vertex is up to half a chord away. A full turn is
+        // still bounded by `cos(1.5 degrees) = 0.99966` on every side,
+        // and anything less than a full turn is not.
+        let bound = |f: fn(&(f32, f32)) -> f32| {
+            pts.iter().fold(f32::MIN, |m, p| m.max(f(p)))
+        };
+        assert!(
+            bound(|p| p.0) > 0.999
+                && bound(|p| -p.0) > 0.999
+                && bound(|p| p.1) > 0.999
+                && bound(|p| -p.1) > 0.999,
+            "a full disc must reach every box edge; got x in \
+             [{}, {}], y in [{}, {}]",
+            -bound(|p| -p.0),
+            bound(|p| p.0),
+            -bound(|p| -p.1),
+            bound(|p| p.1)
+        );
+    }
+
+    /// The invariant every holed preset depends on, asserted on the
+    /// contours themselves rather than on rendered pixels: the inner
+    /// contour must wind against the outer one. Restating either
+    /// contour's vertex order would not catch a reversal; the sign
+    /// comparison is the property the fill rule actually consumes.
+    #[test]
+    fn ring_contours_wind_the_hole_against_the_outer_contour() {
+        for kind in [PathKind::Donut { adj: 25_000 }, PathKind::Frame { adj: 12_500 }] {
+            let contours = kind.ring_contours(2_000, 1_400).expect("contours");
+            assert_eq!(contours.len(), 2, "{kind:?} must have a hole");
+            let (outer, inner) = (signed_area(&contours[0]), signed_area(&contours[1]));
+            assert!(
+                outer > 0.0 && inner < 0.0,
+                "{kind:?}: outer area {outer} and inner area {inner} must \
+                 have opposite signs or the hole fills in solid"
+            );
+            assert!(
+                outer.abs() > inner.abs(),
+                "{kind:?}: the hole must be strictly inside the outline"
+            );
+        }
+    }
+
+    /// Both presets inset by the *same* `ss = min(w,h)` fraction from all
+    /// four edges, so on a non-square box the border is uniform in EMU
+    /// and therefore **not** uniform in the local frame. This is the
+    /// cross term: an implementation using a single fixed fraction would
+    /// match on every square fixture and be wrong on every other one.
+    #[test]
+    fn ring_holes_are_uniform_width_in_emu_not_in_the_local_frame() {
+        const W: i64 = 200;
+        const H: i64 = 100;
+        // ss = 100, so both insets are 100 * adj / 100000 EMU.
+        for (kind, expect_emu) in [
+            (PathKind::Donut { adj: 25_000 }, 25.0_f64),
+            (PathKind::Frame { adj: 12_500 }, 12.5),
+        ] {
+            let contours = kind.ring_contours(W, H).expect("contours");
+            let inner = &contours[1];
+            let rx = inner.iter().fold(0.0_f64, |m, &(x, _)| m.max(f64::from(x).abs()));
+            let ry = inner.iter().fold(0.0_f64, |m, &(_, y)| m.max(f64::from(y).abs()));
+            #[allow(clippy::cast_precision_loss)]
+            let (wd2, hd2) = (W as f64 / 2.0, H as f64 / 2.0);
+            assert!(
+                ((1.0 - rx) * wd2 - expect_emu).abs() < 0.05
+                    && ((1.0 - ry) * hd2 - expect_emu).abs() < 0.05,
+                "{kind:?}: horizontal inset {} and vertical inset {} must \
+                 both be {expect_emu} EMU",
+                (1.0 - rx) * wd2,
+                (1.0 - ry) * hd2
+            );
+            assert!(
+                (rx - ry).abs() > 0.1,
+                "{kind:?}: ...which on a 2:1 box means the two local radii \
+                 must differ, got rx={rx} ry={ry}"
+            );
+        }
+    }
+
+    /// An `adj` big enough to close the hole must drop the inner contour
+    /// entirely, leaving an honest solid shape rather than a zero-area
+    /// contour of undefined winding.
+    #[test]
+    fn ring_contours_omits_a_hole_that_has_closed() {
+        for kind in [PathKind::Donut { adj: 50_000 }, PathKind::Frame { adj: 50_000 }] {
+            let contours = kind.ring_contours(1_000, 1_000).expect("contours");
+            assert_eq!(
+                contours.len(),
+                1,
+                "{kind:?} at its adj ceiling on a square box has no hole left"
+            );
+        }
+        // Over-large and negative adj pin to the same bounds.
+        assert_eq!(
+            PathKind::Donut { adj: 999_999 }.ring_contours(1_000, 1_000),
+            PathKind::Donut { adj: 50_000 }.ring_contours(1_000, 1_000),
+        );
+        assert_eq!(
+            PathKind::Frame { adj: -1 }.ring_contours(1_000, 1_000),
+            PathKind::Frame { adj: 0 }.ring_contours(1_000, 1_000),
+        );
+    }
+
+    #[test]
+    fn pie_and_ring_accessors_are_none_for_other_kinds_and_degenerate_boxes() {
+        let pie = PathKind::Pie {
+            st_ang: 0,
+            en_ang: 16_200_000,
+        };
+        assert_eq!(pie.pie_points(0, 100), None);
+        assert_eq!(pie.pie_points(100, -1), None);
+        assert_eq!(pie.ring_contours(100, 100), None);
+        assert_eq!(pie.polygon_points(), None);
+        let donut = PathKind::Donut { adj: 25_000 };
+        assert_eq!(donut.ring_contours(0, 100), None);
+        assert_eq!(donut.pie_points(100, 100), None);
+        assert_eq!(donut.polygon_points(), None);
+        assert_eq!(PathKind::Diamond.ring_contours(100, 100), None);
+        assert_eq!(PathKind::Diamond.pie_points(100, 100), None);
     }
 
     #[test]
