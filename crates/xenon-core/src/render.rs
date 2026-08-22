@@ -3152,6 +3152,25 @@ fn build_glyph_runs(
             .find(|s| s.id == shape_id)
             .map(|s| s.local_ext.0);
 
+        // ECMA's text CONTENT box: the shape's own box minus its
+        // `a:bodyPr` left/right insets minus this paragraph's own
+        // `a:pPr@marL`/`@marR`. This -- not the raw shape width -- is what
+        // a line may occupy, so it is what both wrapping and justification
+        // must measure against.
+        //
+        // Measured on `Test_Examples/pptx/poi_pptx2svg.pptx` slide1's own
+        // justified "Content Placeholder 4" (960x720, 9525 EMU/px; master
+        // body placeholder `off.x=457200 ext.cx=8229600`, default
+        // `lIns/rIns=91440`, master `bodyStyle lvl1pPr marL="342900"`):
+        // the raw-shape-width reading stretches each justified line to
+        // 864px starting at 93.6px, putting its right edge at 957.6px --
+        // exactly where this engine painted it. The content box is
+        // 8229600 - 2x91440 - 342900 = 7704120 EMU = 808.8px, putting the
+        // right edge at 902.4px. The real PowerPoint export's own right
+        // edge is 900px.
+        let para_content_width_emu = shape_width_emu
+            .map(|w| w - insets.l - insets.r - para_mar_l_emu - para_mar_r_emu);
+
         // Split this paragraph's own run group into `a:br`-delimited
         // segments -- see this function's own doc comment's "`a:br` forced
         // line breaks" section for the full account. The break run itself
@@ -3187,7 +3206,7 @@ fn build_glyph_runs(
         for (seg_idx, seg_runs) in segments.into_iter().enumerate() {
             let is_para_last_segment = seg_idx == last_seg_idx;
             if seg_runs.len() > 1 {
-                match wrap_multi_run_paragraph(&seg_runs, run_styles, scene) {
+                match wrap_multi_run_paragraph(&seg_runs, run_styles, scene, para_content_width_emu) {
                     Some(lines) => {
                         let last_idx = lines.len() - 1;
                         for (idx, mut line_entries) in lines.into_iter().enumerate() {
@@ -3241,7 +3260,7 @@ fn build_glyph_runs(
                     }
                 }
             } else if let Some(run) = seg_runs.into_iter().next() {
-                match wrap_single_run_paragraph(&run, run_styles, scene) {
+                match wrap_single_run_paragraph(&run, run_styles, scene, para_content_width_emu) {
                     Some(lines) => {
                         // Same shape, same loop as the multi-run `Some` arm
                         // just above: as of this pass, both wrap functions
@@ -4019,7 +4038,12 @@ fn apply_paragraph_alignment(
         | AlignKind::Distribute
         | AlignKind::ThaiDistribute => {
             if !is_last_line {
-                justify_line(entries, shape_width_emu - line_width_emu);
+                // The deficit a justified line closes is measured against
+                // the CONTENT box (already insets- and margin-adjusted
+                // above), not the raw shape box -- otherwise every
+                // justified line overhangs its own right margin by
+                // exactly `lIns + rIns + marL + marR`.
+                justify_line(entries, content_width_emu - line_width_emu);
             }
         }
     }
@@ -4226,13 +4250,24 @@ fn wrap_single_run_paragraph(
     run: &ResolvedTextRun,
     run_styles: &[ResolvedRunStyle],
     scene: &ResolvedScene,
+    content_width_emu: Option<i64>,
 ) -> Option<Vec<Vec<(ObjectId, GlyphRunPaint)>>> {
-    let shape_width_emu = scene
-        .shapes
-        .iter()
-        .find(|s| s.id == run.shape_id)?
-        .local_ext
-        .0;
+    // The paragraph's own CONTENT width when the caller could compute one
+    // (see its own comment for the measured fixture); otherwise the raw
+    // shape box, the pre-content-box behaviour, so a caller without
+    // insets/margins in hand degrades exactly as before rather than
+    // losing wrapping altogether.
+    let shape_width_emu = match content_width_emu {
+        Some(w) => w,
+        None => {
+            scene
+                .shapes
+                .iter()
+                .find(|s| s.id == run.shape_id)?
+                .local_ext
+                .0
+        }
+    };
 
     // Resolved *before* the fit-check, and used for it: `run.glyphs_emu`
     // is always shaped against CARLITO_REGULAR regardless of this run's
@@ -4416,9 +4451,14 @@ fn wrap_multi_run_paragraph(
     runs: &[ResolvedTextRun],
     run_styles: &[ResolvedRunStyle],
     scene: &ResolvedScene,
+    content_width_emu: Option<i64>,
 ) -> Option<Vec<Vec<(ObjectId, GlyphRunPaint)>>> {
     let shape_id = runs.first()?.shape_id;
-    let shape_width_emu = scene.shapes.iter().find(|s| s.id == shape_id)?.local_ext.0;
+    // Same content-box-or-degrade rule as `wrap_single_run_paragraph`.
+    let shape_width_emu = match content_width_emu {
+        Some(w) => w,
+        None => scene.shapes.iter().find(|s| s.id == shape_id)?.local_ext.0,
+    };
 
     // Resolved once per run, up front -- reused for the fit-check and the
     // wrap itself below, same posture wrap_single_run_paragraph already

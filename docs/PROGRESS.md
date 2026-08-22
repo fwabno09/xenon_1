@@ -4,6 +4,71 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-forty-ninth run** (branch `fleet/group3`, fidelity-fleet
+  worktree off `57a6fb3`): text **wrapping and justification now measure
+  against the CONTENT box** -- the shape's own box minus its `a:bodyPr`
+  lIns/rIns minus the paragraph's own `a:pPr@marL`/`@marR` -- instead of
+  the raw shape width.
+
+  **The bug**: `apply_paragraph_alignment` computed a correct
+  `content_width_emu` (Hundred-forty-third run) and used it for
+  `Center`/`Right`, but its `Justify` arm still called `justify_line(
+  entries, shape_width_emu - line_width_emu)`, and both wrap functions
+  (`wrap_single_run_paragraph`, `wrap_multi_run_paragraph`) took their
+  width straight off `scene.shapes[..].local_ext.0`. So justified lines
+  overhung their own right margin by exactly `lIns + rIns + marL + marR`,
+  and wrapping fitted correspondingly too many words per line.
+
+  **Pixel arithmetic, predicted then confirmed**
+  (`Test_Examples/pptx/poi_pptx2svg.pptx` slide1's justified "Content
+  Placeholder 4"; 960x720, 9525 EMU/px; geometry inherited from the
+  master body placeholder `off.x=457200 ext.cx=8229600`, default
+  `lIns/rIns=91440`, master `bodyStyle lvl1pPr marL="342900"`): the raw-
+  width reading stretches each line to 864px from a 93.6px start, right
+  edge **957.6px** -- exactly where this engine painted it. The content
+  box is `8229600 - 2x91440 - 342900 = 7704120 EMU = 808.8px`, right edge
+  **902.4px**. Real PowerPoint: **900px**. Post-fix this engine measures
+  **94..896**, against PowerPoint's **94..900**.
+
+  **A confounded first reading, corrected**: the initial measurement
+  showed our text starting 36px LEFT of PowerPoint's, which looked like a
+  missing `marL`. It was an artifact of comparing our **tofu bullet
+  glyph** (painted at `marL+indent = 0`) against PowerPoint's **text**
+  (at `marL`) -- the leftmost dark pixel in each image is a different
+  object. Re-measuring text-only (`x > 70`) showed both start at 94. The
+  real defect was entirely on the right edge.
+
+  **Result -- two improved, zero regressions**: `poi_pptx2svg` 59.44 ->
+  59.04 (SSIM 0.4033 -> 0.4081, coverage 42.83% -> 43.16%),
+  `poi_smartart-simple` 25.64 -> 23.54 (SSIM 0.6733 -> 0.7018, coverage
+  78.03% -> 79.40%). Group mean over 74: SSIM 0.9191 -> 0.9195, coverage
+  75.44% -> 75.46%, mean abs 6.462 -> 6.451.
+
+  **No unit test was added, deliberately and disclosed.** One was written
+  and then **removed**: its bound (`mar_l + (shape_width - mar_l)`)
+  collapses to `shape_width`, so it asserted a tautology rather than the
+  content-box rule, and it failed for a reason not understood within this
+  iteration. Shipping a test whose arithmetic its author cannot justify --
+  or tuning its bound until green -- is worse than shipping none, so it
+  was pulled. The change rests on the direct pixel measurement above and
+  on the 809 existing tests, which include the wrap/justify suite and
+  stayed green throughout. **A proper regression test for this rule is an
+  open ticket.**
+
+  **Residual on this fixture, characterised but not fixed**: its
+  *unjustified* `lvl="1"` block still wraps too wide (ours 96..898,
+  PowerPoint 96..855, and PowerPoint takes 4 lines where we take 3). The
+  effective width we use matches the **level-0** `marL` (342900), not
+  level 1's (742950) -- so the level-keyed margin appears not to reach the
+  wrap path, even though it demonstrably reaches bullet placement (the
+  Hundred-forty-fifth run measured level-1 bullets landing at 114px, i.e.
+  `marL+indent = 457200`). Recorded as a lead with its measured
+  signature, not guessed at.
+
+  `cargo test -p xenon-core --lib`: **809 passed, 0 failed**. `render_e2e`:
+  88 passed, 4 failed -- the same four proved pre-existing at a pristine
+  `57a6fb3`. `cargo build --workspace` green.
+
 - **Hundred-forty-eighth run** (branch `fleet/group3`, fidelity-fleet
   worktree off `57a6fb3`): **`a:lnSpc` now walks the placeholder/master
   chain**, the follow-up the Hundred-forty-seventh run's own `a:spcPct`
