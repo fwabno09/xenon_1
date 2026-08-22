@@ -136,8 +136,9 @@ use xenon_layout::math::round_emu;
 use xenon_layout::shape::{shapeable_text, RustybuzzShaper, ShapedGlyphEmu, Shaper};
 use xenon_model::object_id::ObjectId;
 use xenon_model::tree::{
-    AlignKind, AnchorKind, Autofit, AutofitKind, BodyPr, BulletKind, ColorSpec, ColorValue,
-    Paragraph, PctOrPts, PhRef, RunKind, Shape, ShapeNode, ShapeTree, StrikeKind, UnderlineKind,
+    AlignKind, AnchorKind, Autofit, AutofitKind, BodyPr, BulletKind, CapsKind, ColorSpec,
+    ColorValue, Paragraph, PctOrPts, PhRef, RunKind, Shape, ShapeNode, ShapeTree, StrikeKind,
+    UnderlineKind,
 };
 use xenon_raster::backend::TextDecoration;
 use xenon_raster::glyph::font_summary;
@@ -1970,10 +1971,165 @@ fn default_text_style_spacing(
 /// resolves `None`, letting the walk continue to the master's own
 /// `sz="1200"`.
 fn lst_style_lvl_def_rpr_sz(body_bag: &UnknownBag, level: u8) -> Option<i32> {
+    lst_style_lvl_def_rpr_attr(body_bag, level, "sz")?
+        .parse()
+        .ok()
+}
+
+/// [`lst_style_lvl_def_rpr_sz`] generalized to an arbitrary **named
+/// attribute** of a bag-preserved `a:lstStyle`'s own
+/// `a:lvlNpPr/a:defRPr` at `level`, returned verbatim.
+///
+/// Distinct from [`lst_style_lvl_attr_emu`], which reads `a:lvlNpPr`'s
+/// **own** opening tag: paragraph properties like `@marL` live there,
+/// but *run* properties (`@sz`, `@b`, `@cap`, …) live one element deeper,
+/// on `a:defRPr`. Reading the wrong element silently resolves `None` and
+/// degrades to "nothing authored at this tier", which is exactly the
+/// absent-vs-unparseable confusion this engine refuses to make — hence a
+/// separate reader rather than a parameter on that one.
+fn lst_style_lvl_def_rpr_attr(body_bag: &UnknownBag, level: u8, attr: &str) -> Option<String> {
     let (text, start, end) = lst_style_lvl_span(body_bag, level)?;
     let lvl_text = &text[start..end];
     let def_rpr_start = find_tag_start(lvl_text, "defRPr")?;
-    extract_own_attr(lvl_text, def_rpr_start, "sz")?.parse().ok()
+    extract_own_attr(lvl_text, def_rpr_start, attr)
+}
+
+/// One `a:lvlNpPr`'s own `a:defRPr` named attribute, off an already
+/// located `a:lvlNpPr` node in a [`RawTree`] — the RawTree-side twin of
+/// [`lst_style_lvl_def_rpr_attr`], shared by the master `p:txStyles` and
+/// `p:defaultTextStyle` tiers so both navigate `a:defRPr` identically.
+fn tree_lvl_def_rpr_attr(tree: &RawTree, lvl_node: usize, attr: &[u8]) -> Option<String> {
+    let def_rpr = find_first_by_local_name(tree, lvl_node, b"defRPr")?;
+    let RawKind::Element { attrs, .. } = &tree.node(def_rpr).kind else {
+        return None;
+    };
+    attrs
+        .iter()
+        .find(|a| a.name.as_slice() == attr)
+        .and_then(|a| std::str::from_utf8(&a.value_raw).ok())
+        .map(str::to_string)
+}
+
+/// The master `p:txStyles` tier's own `a:lvlNpPr/a:defRPr@`*attr* at
+/// `level` — [`master_tx_style_attr_emu`]'s `a:defRPr`-deep sibling (that
+/// one reads `a:lvlNpPr`'s own tag; run properties are not there).
+fn master_tx_style_def_rpr_attr(
+    master_tree: &RawTree,
+    ph_type: Option<&str>,
+    level: u8,
+    attr: &[u8],
+) -> Option<String> {
+    let lvl_node = master_tx_style_lvl_node(master_tree, ph_type, level)?;
+    tree_lvl_def_rpr_attr(master_tree, lvl_node, attr)
+}
+
+/// `ppt/presentation.xml`'s own `p:defaultTextStyle/a:lvlNpPr/a:defRPr@`
+/// *attr* at `level` — the terminal tier, not gated on `shape.ph`, same
+/// posture as [`default_text_style_sz_centipt`].
+fn default_text_style_def_rpr_attr(
+    presentation_tree: &RawTree,
+    level: u8,
+    attr: &[u8],
+) -> Option<String> {
+    let root = presentation_tree.root_index();
+    let default_text_style =
+        find_first_by_local_name(presentation_tree, root, b"defaultTextStyle")?;
+    let lvl_tag = lvl_ppr_tag(level);
+    let lvl_node = find_first_by_local_name(presentation_tree, default_text_style, &lvl_tag)?;
+    tree_lvl_def_rpr_attr(presentation_tree, lvl_node, attr)
+}
+
+/// `@cap`'s ECMA `ST_TextCapsType` lexical space (§21.1.2.3.13), parsed
+/// from an attribute value read off any chain tier. An unrecognised value
+/// resolves `None` ("this tier says nothing"), never a fabricated
+/// `CapsKind::None` — the same absent-vs-unparseable discipline
+/// `xenon_model::lift`'s own `caps_kind` applies on the model side.
+fn caps_kind_from_attr(value: &str) -> Option<CapsKind> {
+    match value {
+        "none" => Some(CapsKind::None),
+        "small" => Some(CapsKind::Small),
+        "all" => Some(CapsKind::All),
+        _ => None,
+    }
+}
+
+/// This paragraph's own `a:pPr/a:defRPr@cap` — [`para_def_rpr_bool`]'s
+/// caps sibling, tier 1.5 (closer to the run than any placeholder tier,
+/// further than the run's own `a:rPr@cap`).
+fn para_def_rpr_caps(para: &Paragraph) -> Option<CapsKind> {
+    let text = para_def_rpr_text(para)?;
+    caps_kind_from_attr(&extract_own_attr(text, 0, "cap")?)
+}
+
+/// The placeholder-shape `a:lstStyle` **caps** tier: `ph`'s matching
+/// placeholder shape in `layout_tree`, then the master's own, first level
+/// whose `a:lvlNpPr/a:defRPr` actually carries `@cap` winning — the same
+/// walk and the same attribute-level fallthrough
+/// [`placeholder_lst_style_color`] performs for color.
+///
+/// This is the tier that carries the overwhelming majority of real
+/// `cap="all"` authoring: across the 285-deck `Test_Examples` corpus, 97
+/// of the 109 `cap="all"`/`cap="small"` occurrences sit on an `a:defRPr`
+/// rather than a run's own `a:rPr`, and 91 of them live in a
+/// `slideLayout` part. A run-tier-only implementation would leave ~89% of
+/// real authoring unrendered.
+fn placeholder_lst_style_caps(
+    ph: &PhRef,
+    level: u8,
+    layout_tree: Option<&ShapeTree>,
+    master_shape_tree: Option<&ShapeTree>,
+) -> Option<CapsKind> {
+    xenon_layout::placeholder::resolve_placeholder_property(
+        ph,
+        layout_tree,
+        master_shape_tree,
+        |candidate| {
+            caps_kind_from_attr(&lst_style_lvl_def_rpr_attr(
+                &candidate.body.as_ref()?.unknown,
+                level,
+                "cap",
+            )?)
+        },
+    )
+    .map(|(caps, _level)| caps)
+}
+
+/// Apply a resolved [`CapsKind`] to one run's own decoded text, producing
+/// the string this engine both **measures and paints** — never one for
+/// measuring and another for painting.
+///
+/// **Why that single-string discipline is the whole point.** Unicode's
+/// uppercase mapping is not length-preserving: German `ß` uppercases to
+/// `SS`, one character becoming two (and `ﬁ` to `FI`, `ŉ` to `ʼN`). If a
+/// run were shaped from its authored text and painted from an uppercased
+/// copy, such a run would be measured one glyph short of what it draws,
+/// and every wrap decision after it on that line would be wrong. Deriving
+/// both from this one function makes the length change simply flow
+/// through wrapping, which is why `str::to_uppercase` (full Unicode,
+/// locale-independent) is used rather than `to_ascii_uppercase`.
+///
+/// **Measured scope**: across the whole 285-deck `Test_Examples` corpus,
+/// exactly 2 of 22,473 `a:t` runs change length under `to_uppercase`
+/// (both German `ß`, in `poi_at.ecodesign.www_downloads_
+/// Vertiefungsvortrag_elektronik.pptx` slides 30 and 34), and neither is
+/// reached by a `cap="all"` — that deck's only `cap="all"` sits on
+/// `slideLayout3`'s title while those runs use layouts 2 and 13. So no
+/// corpus fixture exercises the length change today; it is handled by
+/// construction here and pinned by its own unit test rather than left to
+/// be discovered later.
+///
+/// [`CapsKind::Small`] deliberately returns the text **unchanged**.
+/// Real small caps render originally-lowercase letters as reduced-height
+/// capitals, which needs either the font's own `smcp` feature or a
+/// synthesized second size — neither exists in this engine. Upper-casing
+/// them instead would paint them at full height, a visibly wrong answer
+/// dressed as support. It is one single occurrence in the entire corpus,
+/// and stays honestly unimplemented.
+fn apply_caps(text: &str, caps: CapsKind) -> std::borrow::Cow<'_, str> {
+    match caps {
+        CapsKind::All => std::borrow::Cow::Owned(text.to_uppercase()),
+        CapsKind::None | CapsKind::Small => std::borrow::Cow::Borrowed(text),
+    }
 }
 
 /// A bag-preserved `a:lstStyle`'s own `a:lvlNpPr` **bullet-kind** element
@@ -3008,6 +3164,40 @@ fn resolve_shape_text_runs(
                         )
                     })
                 });
+            // This paragraph's own placeholder-chain `@cap` tier, on the
+            // identical three-tier ladder `placeholder_sz_centipt` above
+            // walks (placeholder-shape `a:lstStyle`, then master
+            // `p:txStyles`, then `p:defaultTextStyle`) -- run properties
+            // must not resolve on a different chain from one another.
+            // `Test_Examples/pptx/poi_60810.pptx` slide1 is the real
+            // fixture: its title placeholder authors `cap="all"` on BOTH
+            // slideLayout4's own title `a:lstStyle/a:lvl1pPr/a:defRPr`
+            // and the master's `p:titleStyle`, and PowerPoint renders
+            // "TODAY'S SESSION" where this engine rendered "Today's
+            // session".
+            let placeholder_caps = shape
+                .ph
+                .as_ref()
+                .and_then(|ph| {
+                    placeholder_lst_style_caps(ph, level, layout_tree, master_shape_tree)
+                })
+                .or_else(|| {
+                    shape.ph.as_ref().zip(master_tree).and_then(|(ph, mt)| {
+                        caps_kind_from_attr(&master_tx_style_def_rpr_attr(
+                            mt,
+                            ph.ph_type.as_deref(),
+                            level,
+                            b"cap",
+                        )?)
+                    })
+                })
+                .or_else(|| {
+                    // Terminal tier, tried for EVERY shape -- not gated
+                    // on `shape.ph`, same as its size counterpart.
+                    presentation_tree.and_then(|pt| {
+                        caps_kind_from_attr(&default_text_style_def_rpr_attr(pt, level, b"cap")?)
+                    })
+                });
             resolve_paragraph_text_runs(
                 shape,
                 slide_tree,
@@ -3021,6 +3211,7 @@ fn resolve_shape_text_runs(
                 placeholder_sz_centipt,
                 placeholder_color,
                 placeholder_shadow,
+                placeholder_caps,
             )
         })
         .collect()
@@ -3503,6 +3694,7 @@ fn resolve_paragraph_text_runs(
     placeholder_sz_centipt: Option<i32>,
     placeholder_color: Option<ResolvedColor>,
     placeholder_shadow: Option<ResolvedOuterShadow>,
+    placeholder_caps: Option<CapsKind>,
 ) -> Vec<ResolvedTextRun> {
     para.runs
         .iter()
@@ -3595,11 +3787,31 @@ fn resolve_paragraph_text_runs(
             // shapes to `Some` with an empty glyph list, not `None` --
             // it still contributes its own entry, occupying its own
             // (zero-width) slot in `run_index`'s dense sequence.
+            // This run's own `@cap`, closest tier wins: its own
+            // `a:rPr@cap`, then its paragraph's `a:pPr/a:defRPr@cap`,
+            // then the placeholder chain the caller already walked, then
+            // ECMA's terminal `none`. Same ladder as `sz` immediately
+            // above -- see [`apply_caps`] for what each value does.
+            let caps = run
+                .r_pr
+                .as_ref()
+                .and_then(|p| p.caps)
+                .or_else(|| para_def_rpr_caps(para))
+                .or(placeholder_caps)
+                .unwrap_or(CapsKind::None);
+            // ONE string, derived once, used for both shaping and
+            // storage. `to_uppercase` can change a run's LENGTH (`ß` ->
+            // `SS`), so shaping `run.text` while storing an uppercased
+            // copy would measure a run short of what it paints and
+            // corrupt every later wrap decision on that line --
+            // [`apply_caps`]' own doc comment records the corpus
+            // measurement behind that.
+            let display_text = apply_caps(&run.text, caps);
             // `shapeable_text` strips any literal Tab before shaping (see
-            // its own doc comment) -- `run.text` itself, stored on
+            // its own doc comment) -- `display_text` itself, stored on
             // `ResolvedTextRun::text` below, stays the real, unfiltered
             // decoded text; only what reaches the shaper is narrowed.
-            let shaped = RustybuzzShaper.shape(CARLITO_REGULAR, &shapeable_text(&run.text))?;
+            let shaped = RustybuzzShaper.shape(CARLITO_REGULAR, &shapeable_text(&display_text))?;
             let glyphs_emu = shaped
                 .glyphs
                 .iter()
@@ -3609,7 +3821,7 @@ fn resolve_paragraph_text_runs(
                 shape_id: shape.id,
                 paragraph_index,
                 run_index,
-                text: run.text.clone(),
+                text: display_text.into_owned(),
                 is_line_break: matches!(run.kind, RunKind::LineBreak),
                 sz_centipt,
                 color,
@@ -3814,6 +4026,211 @@ mod tests {
             unknown: UnknownBag::default(),
             at: at(),
         }
+    }
+
+    fn r_pr_with_caps(caps: Option<CapsKind>) -> RunProps {
+        RunProps {
+            caps,
+            ..r_pr_with_bold_italic(None, None)
+        }
+    }
+
+    /// A run's own `a:rPr@cap="all"` upper-cases the text this engine
+    /// paints (ECMA-376 §21.1.2.3.13).
+    #[test]
+    fn cap_all_on_the_runs_own_r_pr_uppercases_the_painted_text() {
+        let (clr_map, scheme) = empty_clr_map_and_scheme();
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body(
+                "a#1",
+                Some(text_body(vec![para_with_runs(vec![run_with(
+                    "Today's session",
+                    Some(r_pr_with_caps(Some(CapsKind::All))),
+                )])])),
+            )],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let runs = resolve_slide_text_runs(&tree, &clr_map, &scheme);
+        assert_eq!(runs.len(), 1, "one run: {runs:?}");
+        assert_eq!(runs[0].text, "TODAY'S SESSION");
+    }
+
+    /// `cap="none"` authored on the run itself beats an inherited
+    /// `cap="all"` -- closest tier wins, the same ordering every other
+    /// run property here follows. Without this, an explicit opt-out
+    /// would be silently overridden by the layout.
+    #[test]
+    fn cap_none_on_the_run_beats_a_paragraph_default_cap_all() {
+        let (clr_map, scheme) = empty_clr_map_and_scheme();
+        // `a:pPr/a:defRPr cap="all"` on the paragraph, `cap="none"` on
+        // the run: the run wins.
+        let xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="T"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr cap="all"/></a:pPr><a:r><a:rPr lang="en-US" cap="none"/><a:t>opted out</a:t></a:r><a:r><a:rPr lang="en-US"/><a:t>inherits</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+        let raw_tree =
+            RawTree::parse(xml, &xenon_xml::guard::XmlLimits::default()).expect("parses");
+        let mut diags = Vec::new();
+        let tree = xenon_model::lift::lift_part(&raw_tree, "ppt/slides/slide1.xml", &mut diags)
+            .expect("lifts")
+            .expect("shape-bearing")
+            .tree;
+        let runs = resolve_slide_text_runs_with_chain(
+            &tree,
+            None,
+            None,
+            None,
+            Some(&raw_tree),
+            None,
+            &clr_map,
+            &scheme,
+        );
+        assert_eq!(runs.len(), 2, "two runs: {runs:?}");
+        assert_eq!(
+            runs[0].text, "opted out",
+            "the run's own cap=\"none\" must beat its paragraph's \
+             a:defRPr cap=\"all\": {runs:?}"
+        );
+        assert_eq!(
+            runs[1].text, "INHERITS",
+            "the sibling run, which authors no @cap of its own, must \
+             still inherit the paragraph's a:defRPr cap=\"all\" -- \
+             otherwise the first assertion would pass merely because the \
+             paragraph tier is not wired up at all: {runs:?}"
+        );
+    }
+
+    /// `cap="all"` authored on the LAYOUT placeholder's own
+    /// `a:lstStyle/a:lvl1pPr/a:defRPr` reaches a slide run that authors
+    /// no `@cap` at all -- the tier that carries 91 of the corpus's 109
+    /// real occurrences (see [`placeholder_lst_style_caps`]), and the one
+    /// `Test_Examples/pptx/poi_60810.pptx` slide1's title needs.
+    #[test]
+    fn cap_all_on_the_layout_placeholders_lst_style_reaches_a_slide_run() {
+        let (clr_map, scheme) = empty_clr_map_and_scheme();
+        let layout_xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle><a:lvl1pPr><a:defRPr sz="2400" b="1" cap="all"/></a:lvl1pPr></a:lstStyle><a:p><a:r><a:t>Master title</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sldLayout>"#;
+        let slide_xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US" dirty="0"/><a:t>Today's session</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+        let limits = xenon_xml::guard::XmlLimits::default();
+        let layout_raw = RawTree::parse(layout_xml, &limits).expect("layout parses");
+        let slide_raw = RawTree::parse(slide_xml, &limits).expect("slide parses");
+        let mut diags = Vec::new();
+        let layout_tree = xenon_model::lift::lift_part(
+            &layout_raw,
+            "ppt/slideLayouts/slideLayout1.xml",
+            &mut diags,
+        )
+        .expect("lifts")
+        .expect("shape-bearing")
+        .tree;
+        let tree = xenon_model::lift::lift_part(&slide_raw, "ppt/slides/slide1.xml", &mut diags)
+            .expect("lifts")
+            .expect("shape-bearing")
+            .tree;
+        let runs = resolve_slide_text_runs_with_chain(
+            &tree,
+            Some(&layout_tree),
+            None,
+            None,
+            Some(&slide_raw),
+            None,
+            &clr_map,
+            &scheme,
+        );
+        assert_eq!(runs.len(), 1, "one run: {runs:?}");
+        assert_eq!(
+            runs[0].text, "TODAY'S SESSION",
+            "cap=\"all\" on the layout title placeholder's own \
+             a:lstStyle/a:lvl1pPr/a:defRPr must reach a slide run that \
+             authors no @cap: {runs:?}"
+        );
+    }
+
+    /// **The reason `@cap` is a measurement problem and not only a
+    /// glyph-selection one.** German `ß` upper-cases to `SS`: one
+    /// character becomes two. This pins that the SHAPED GLYPHS follow the
+    /// upper-cased string, not the authored one -- if shaping read
+    /// `run.text` while storage read an upper-cased copy, this run would
+    /// measure one glyph short of what it paints and every wrap decision
+    /// after it on the line would be wrong.
+    ///
+    /// The bound is built from the upper-cased string's own length, and
+    /// an explicit `assert_ne!` names the authored string's length, so
+    /// the test cannot pass by measuring the wrong string. No corpus
+    /// fixture exercises this (exactly 2 of 22,473 `a:t` runs change
+    /// length under `to_uppercase`, and no `cap="all"` reaches either),
+    /// which is precisely why it is pinned here.
+    #[test]
+    fn cap_all_uppercases_eszett_to_ss_and_the_shaped_glyphs_follow() {
+        let (clr_map, scheme) = empty_clr_map_and_scheme();
+        let authored = "Straße";
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body(
+                "a#1",
+                Some(text_body(vec![para_with_runs(vec![run_with(
+                    authored,
+                    Some(r_pr_with_caps(Some(CapsKind::All))),
+                )])])),
+            )],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let runs = resolve_slide_text_runs(&tree, &clr_map, &scheme);
+        assert_eq!(runs.len(), 1, "one run: {runs:?}");
+        assert_eq!(runs[0].text, "STRASSE");
+        assert_ne!(
+            authored.chars().count(),
+            "STRASSE".chars().count(),
+            "test is ill-posed unless upper-casing actually changes the \
+             character count here"
+        );
+        // One glyph per character for this Latin string in Carlito (no
+        // ligature applies across "SS" at default settings) -- the point
+        // is that the count follows the SEVEN-character upper-cased
+        // string, not the six-character authored one.
+        assert_eq!(
+            runs[0].glyphs_emu.len(),
+            "STRASSE".chars().count(),
+            "the shaped glyphs must be measured from the upper-cased \
+             text: {runs:?}"
+        );
+        assert_ne!(
+            runs[0].glyphs_emu.len(),
+            authored.chars().count(),
+            "regression: the run was shaped from its AUTHORED text while \
+             painting the upper-cased text -- measurement and painting \
+             have diverged and wrapping after this run is wrong"
+        );
+    }
+
+    /// `cap="small"` is deliberately NOT upper-cased: real small caps
+    /// need reduced-height capitals this engine cannot yet produce, and
+    /// full-height capitals would be a visibly wrong answer dressed as
+    /// support. One single occurrence corpus-wide; see [`apply_caps`].
+    #[test]
+    fn cap_small_is_left_unimplemented_rather_than_approximated_as_all_caps() {
+        let (clr_map, scheme) = empty_clr_map_and_scheme();
+        let tree = ShapeTree {
+            shapes: vec![shape_with_body(
+                "a#1",
+                Some(text_body(vec![para_with_runs(vec![run_with(
+                    "Small Caps",
+                    Some(r_pr_with_caps(Some(CapsKind::Small))),
+                )])])),
+            )],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let runs = resolve_slide_text_runs(&tree, &clr_map, &scheme);
+        assert_eq!(runs.len(), 1, "one run: {runs:?}");
+        assert_eq!(
+            runs[0].text, "Small Caps",
+            "cap=\"small\" must leave the text as authored, not \
+             upper-case it: {runs:?}"
+        );
     }
 
     fn r_pr_with_bold_italic(bold: Option<bool>, italic: Option<bool>) -> RunProps {

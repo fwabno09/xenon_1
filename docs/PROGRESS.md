@@ -4,6 +4,93 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-fifty-second run** (branch `fleet/group3`): **`cap="all"`
+  (ECMA-376 §21.1.2.3.13) is implemented**, resolving through the full
+  run-property chain rather than off the run alone, and applied to ONE
+  string that feeds both shaping and painting.
+
+  **Scoped from a census first, not from the one fixture in hand.** The
+  `cap` attribute name is shared with `a:ln@cap` (line cap), so a bare
+  grep conflates two unrelated features; counting both populations
+  separately over the 285-deck corpus splits **3766 raw `cap="..."`
+  exactly into 782 text-valued (`none`/`small`/`all`) + 2984 line-valued
+  (`flat`/`rnd`/`sq`), with no leftover**, and every one of the 782 sits
+  on a run-properties element. Of the 109 `all`/`small` occurrences,
+  **97 are on `a:defRPr` and only 12 on a run's own `a:rPr`; 91 live in a
+  `slideLayout`**. A run-tier-only implementation would therefore have
+  left ~89% of real authoring unrendered -- which is why this landed the
+  whole ladder: run `a:rPr@cap` -> paragraph `a:pPr/a:defRPr@cap` ->
+  placeholder-shape `a:lstStyle/a:lvlNpPr/a:defRPr@cap` (layout, then
+  master shape) -> master `p:txStyles` -> `p:defaultTextStyle`, the same
+  five tiers `sz` already walks.
+
+  That needed a genuinely missing primitive: **no reader for an arbitrary
+  named attribute off `a:defRPr` existed at any tier** -- all three were
+  hardcoded to `sz`, and the existing `*_attr_emu` family reads
+  `a:lvlNpPr`'s *own* tag, one element too shallow for a run property.
+  Added `lst_style_lvl_def_rpr_attr` (bag tiers), `tree_lvl_def_rpr_attr`
+  + `master_tx_style_def_rpr_attr` + `default_text_style_def_rpr_attr`
+  (RawTree tiers); `lst_style_lvl_def_rpr_sz` now delegates to the
+  generalized one so there is a single navigation site.
+
+  **The `ss` question, answered by measurement rather than assumed.**
+  Uppercasing is not length-preserving (German `ss` -> `SS`), so it is a
+  *measurement* problem before it is a glyph problem. Scanning every
+  `a:t` in the corpus: **exactly 2 of 22,473 runs change length under
+  `to_uppercase`**, both German `ss` in `poi_at.ecodesign...` slides 30
+  and 34 -- and **neither is reached by a `cap="all"`** (that deck's only
+  `cap="all"` sits on `slideLayout3`'s title, while those slides use
+  layouts 2 and 13). So no fixture exercises it today. It is nonetheless
+  handled *by construction*: `apply_caps` produces ONE `display_text`
+  which feeds both `RustybuzzShaper::shape` and `ResolvedTextRun::text`.
+  The pre-existing code shaped `run.text` directly, so applying caps only
+  at storage would have measured such a run one glyph short of what it
+  paints and corrupted every later wrap decision on the line. Pinned by
+  `cap_all_uppercases_eszett_to_ss_and_the_shaped_glyphs_follow`, which
+  asserts the glyph count follows the 7-character upper-cased string and
+  carries an `assert_ne!` against the 6-character authored one.
+
+  `cap="small"` is **deliberately left unimplemented** (one occurrence
+  corpus-wide): real small caps need reduced-height capitals this engine
+  cannot produce, and upper-casing them would paint full-height letters
+  -- a visibly wrong answer dressed as support. It returns the text
+  unchanged, with a test naming that as intentional.
+
+  **Predicted before re-rendering, then confirmed** on
+  `Test_Examples/pptx/poi_60810.pptx` slide1, whose title placeholder
+  authors `cap="all"` on both slideLayout4's own title `a:lstStyle` and
+  the master `p:titleStyle`, and which PowerPoint renders "TODAY'S
+  SESSION" against this engine's "Today's session". Predictions: the ink
+  band loses its descenders (all-caps has none) so its height drops from
+  26px toward PowerPoint's 22; the width grows from 197px toward but not
+  reaching PowerPoint's 230, because that title is *also* `b="1"` and
+  bold is a separate, unfixed gap; no rewrap, the title fitting one line
+  either way. Measured after: height **21**, width **223**, ink 1208 ->
+  **1584** (PowerPoint 2122), still one line band. The residual 7px is
+  the bold.
+
+  Group: re-rendering all 82 renderable group-3 fixtures, **3 of 82 PNGs
+  changed**, all three improving -- `poi_60810` 41.94 -> **40.91**,
+  `poi_ArtisticEffectSample` 12.54 -> **11.89**, `poi_bug65228` 3.68 ->
+  **3.49**; the other 79 byte-identical. A fourth deck screened as
+  slide-1-relevant, `poi_themes`, correctly did **not** move: its two
+  `cap="all"` sites are in slideMaster5/slideMaster7 while its slide 1
+  resolves slideLayout1 -> slideMaster1. That was a flaw in the screening
+  heuristic (which counted any `/slideMasters/` site without resolving
+  *which* master the slide's own layout points at), not in the change.
+
+  `cargo test -p xenon-core --lib`: **816 passed, 0 failed** (811 + 5).
+  `render_e2e` unchanged at 88 passed / 4 failed, the same pre-existing
+  four.
+
+  **Next**: the same `poi_60810` `a:defRPr` carries `b="1"` alongside its
+  `cap="all"`, and PowerPoint renders that title bold where this engine
+  does not -- bold does not yet walk the placeholder chain (only the run
+  and `a:pPr/a:defRPr` tiers). The `*_def_rpr_attr` readers added here
+  are exactly what that needs, but it is a separate property with its own
+  blast radius and deserves its own measurement rather than being folded
+  in as "nearly free".
+
 - **Hundred-fifty-first run** (branch `fleet/group3`): the level-keyed
   `marL` lead is **falsified**, and the defect actually behind
   `poi_pptx2svg`'s misplaced text is a different one, now fixed --
