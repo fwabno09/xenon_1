@@ -4,6 +4,114 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-forty-second run** (branch `fleet/group3`, fidelity-fleet
+  worktree off `57a6fb3`): ECMA-376 §21.1.2.2.5's **`a:pPr/a:defRPr`
+  paragraph-level default run properties** now resolve for **size**,
+  **color**, and **bold/italic** -- a tier `crates/xenon-core/src/text.rs`'s
+  own module header had explicitly recorded as an accepted narrowing
+  ("Still no ... full `a:pPr/a:defRPr` paragraph-property chain") since
+  the sixty-fourth run.
+
+  **The bug**: `Test_Examples/pptx/poi_bug63290.pptx` slide1 is the
+  minimal deck that exposes it -- one non-placeholder `txBox` ("Textfeld
+  1", no `p:style` at all) holding one paragraph whose `a:pPr` authors
+  `<a:defRPr lang="de-DE" sz="4000"><a:solidFill><a:srgbClr val="FF0000"/>
+  </a:solidFill></a:defRPr>`, a first run carrying **no `a:rPr`
+  whatsoever** ("DefaultRunProperties "), and a second run whose own
+  `a:rPr` names `sz="4000"` + green ("ExplicitRunProperties"). The first
+  run must take both its size and its color from the paragraph default:
+  40pt red.
+
+  **Pixel evidence, measured not assumed** (both renders 1280x720):
+  pre-fix Xenon painted **zero** pixels of red where real PowerPoint
+  paints 3963; the first run rendered black at the `DEFAULT_SZ_CENTIPT`
+  18pt fallback, only 20px tall (`y 335..354`) against PowerPoint's 45px
+  (`y 342..386`); and because that run was consequently too narrow, the
+  *second* run's green glyphs began at `x 385` instead of PowerPoint's
+  `x 648`. That ~263px placement error was a **consequence of the size
+  bug, not an independent geometry fault** -- which is exactly why the
+  fixture presented as SSIM 0.9562 (the slide is mostly white) with
+  coverage 4.33% and spurious 93.57%.
+
+  **Fix**: `crates/xenon-core/src/theme.rs` factors the existing
+  `a:defRPr/a:solidFill` navigation out of `lst_style_level_solid_fill`
+  into a shared `def_rpr_solid_fill_in(&str)` and adds
+  `resolve_def_rpr_color_in` (base color + full LR-A2 transform chain,
+  the same composition `resolve_lst_style_level_color` already performs)
+  -- one implementation, two callers, no drift. `crates/xenon-core/src/
+  text.rs` adds `para_def_rpr_text` (the `a:defRPr` span out of
+  `ParaProps::unknown`, where lift preserves it since `a:pPr`'s typed
+  subset covers only `a:lnSpc`/`a:spcBef`/`a:spcAft`/the `a:bu*` family/
+  `a:tabLst`), `para_def_rpr_sz_centipt`, `para_def_rpr_bool`, and
+  `resolve_run_color_with_para_default` -- the latter a superset of
+  `resolve_run_color_full`, which now delegates to it with `None` so
+  every existing caller and test is untouched.
+
+  **Precedence, chosen on ECMA's nesting rule and pinned by a test**: the
+  new tier sits *below* a run's own `a:rPr` and *above* the shape's
+  `p:style/a:fontRef` -- both are defaults the run overrides, so the only
+  question is which is closer, and `a:defRPr` is authored on the run's own
+  parent paragraph while `a:fontRef` is a shape-wide style-matrix
+  reference one level further out. `poi_bug63290.pptx` cannot itself
+  distinguish the two orderings (its shape has no `p:style`), so
+  `resolve_run_color_with_para_default_prefers_the_paragraph_default_
+  over_the_shape_font_ref` asserts it directly rather than leaving it to
+  coincidence.
+
+  **Result**: `poi_bug63290` score 49.71 -> 14.74, SSIM 0.9562 -> 0.9806,
+  coverage 4.33% -> 74.13%, mean abs 2.853 -> 1.267. Group mean over all
+  74 measured fixtures: SSIM 0.9166 -> 0.9169, coverage 74.97% -> 75.88%,
+  mean abs 6.622 -> 6.601, mean composite score 15.823 -> 15.361.
+
+  **One fixture moved the other way, and the cause is understood and
+  reported rather than smoothed over**: `poi_bug65228` score 4.32 -> 5.14
+  (SSIM 0.9828 -> 0.9823, coverage 99.96% -> 97.64%). Its slide1
+  "März 2021…" shape authors `<a:defRPr b="1" cap="all">` with a **white**
+  `a:solidFill` on both paragraphs, while each run's own `a:rPr` names
+  only `lang`+`sz`. Sampling the real PowerPoint export inside that
+  shape's purple (`7300BF`) `homePlate` proves the new answer is the
+  *correct* one -- PowerPoint paints 14435 white glyph pixels there, and
+  post-fix Xenon paints white too, where pre-fix it painted black. The
+  composite still worsens because `fidelity.py`'s ink mask is taken
+  relative to the slide's white background, so **white-on-purple glyphs
+  are not "ink"**: painting them correctly *removes* ink from our mask,
+  and since our glyphs remain the wrong shape they remove it in the wrong
+  places. Measured: PowerPoint's white text spans 624px starting at
+  column 66 of the shape; ours spans 361px starting at column 0. Three
+  separate still-unimplemented things cause that mismatch, none of them
+  this fix's doing -- `@cap="all"` (run-level capitalization, which this
+  engine does not implement anywhere, so we render "März 2021" where
+  PowerPoint renders "MÄRZ 2021"), the `Graphik` typeface (not a bundled
+  face), and `a:pPr@marL="635000"` apparently not applied to this
+  non-placeholder shape (635000 EMU on a 24384000-EMU-wide slide at
+  2560px is 66.7px -- exactly PowerPoint's own left offset, and exactly
+  what ours is missing). That `marL` gap is a clean, well-evidenced
+  candidate for its own iteration.
+
+  **Deliberately left undone rather than half-done**: `a:defRPr`'s
+  `@u`/`@strike`, its `a:latin`/`a:ea` typefaces, and `@cap` are still not
+  read -- recorded in the module header, not silently skipped.
+
+  **Tests**: 6 new unit tests --
+  `crates/xenon-core/src/theme.rs`'s `resolve_def_rpr_color_in_reads_a_
+  paragraphs_own_ppr_def_rpr`, `..._applies_the_lr_a2_transform_chain`
+  (a `schemeClr` + `lumMod`, proving shared composition rather than a raw
+  base-color read), `..._none_when_there_is_nothing_to_read`; and
+  `crates/xenon-core/src/text.rs`'s `para_def_rpr_supplies_size_and_
+  color_to_a_run_with_no_rpr`, `a_runs_own_rpr_still_beats_its_
+  paragraphs_def_rpr`, `para_def_rpr_size_and_color_fall_through_
+  independently` (a size-silent `a:defRPr` must not pin the walk),
+  `para_def_rpr_supplies_bold_to_a_run_whose_rpr_omits_it` (including a
+  run's explicit `b="0"` still beating the paragraph's `b="1"`), plus the
+  precedence test above. Real-fixture pixel test `real_world_poi_bug63290_
+  para_def_rpr_sizes_and_colors_a_run_with_no_rpr` in
+  `crates/xenon-core/tests/render_e2e.rs` asserts real red ink exists at
+  all (>2500px, pre-fix zero), that the two runs' glyph bands are within
+  4px of the same height (which is what actually proves 40pt resolved
+  rather than 18pt), and that both runs' start-x land near PowerPoint's
+  own 169/648. `cargo test -p xenon-core --lib`: 795 passed, 0 failed;
+  `cargo build --workspace` green.
+
 - **Hundred-forty-first run** (branch `fleet/group3`, fidelity-fleet
   worktree off `57a6fb3`): an `a:objectDefaults/a:spDef` whose own
   `a:spPr` authors a direct `EG_FillProperties` child **suppresses its

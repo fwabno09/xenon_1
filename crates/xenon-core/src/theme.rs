@@ -966,13 +966,55 @@ pub fn lst_style_level_solid_fill(body_bag: &UnknownBag, level: u8) -> Option<Fi
     let lvl_tag = lvl_ppr_tag_name(level);
     let lvl_start = find_tag_start(text, &lvl_tag)?;
     let lvl_end = find_tag_close(text, lvl_start, &lvl_tag)?;
-    let lvl_text = &text[lvl_start..lvl_end];
-    let def_rpr_start = find_tag_start(lvl_text, "defRPr")?;
-    let def_rpr_end = find_tag_close(lvl_text, def_rpr_start, "defRPr")?;
-    let def_rpr_text = &lvl_text[def_rpr_start..def_rpr_end];
+    def_rpr_solid_fill_in(&text[lvl_start..lvl_end])
+}
+
+/// The first `a:defRPr`'s own `a:solidFill` color reference (base color +
+/// its LR-A2 transform ops) within an arbitrary already-narrowed span.
+///
+/// Factored out of [`lst_style_level_solid_fill`] (whose `text` is one
+/// `a:lvlNpPr` level entry) so the identical `a:defRPr/a:solidFill`
+/// navigation can also serve a **paragraph's own `a:pPr/a:defRPr`**
+/// ([`resolve_def_rpr_color_in`], used by
+/// `crate::text::resolve_run_color_with_para_default`) without a second,
+/// drift-prone copy of the same three nested scans. Works for either
+/// caller because it locates `a:defRPr` itself first: passing a span that
+/// *contains* the element and passing the element's own span both find it
+/// (at some offset, and at offset 0, respectively).
+fn def_rpr_solid_fill_in(text: &str) -> Option<FillRef> {
+    let def_rpr_start = find_tag_start(text, "defRPr")?;
+    let def_rpr_end = find_tag_close(text, def_rpr_start, "defRPr")?;
+    let def_rpr_text = &text[def_rpr_start..def_rpr_end];
     let solid_fill_start = find_tag_start(def_rpr_text, "solidFill")?;
     let solid_fill_end = find_tag_close(def_rpr_text, solid_fill_start, "solidFill")?;
     color_ref_in(&def_rpr_text[solid_fill_start..solid_fill_end])
+}
+
+/// Fully resolve an `a:defRPr/a:solidFill` color out of `text` -- base
+/// color ([`resolve_fill_color_ref`]) plus the full LR-A2 transform chain
+/// ([`apply_color_transforms`]), exactly as
+/// [`resolve_lst_style_level_color`] does for the `a:lstStyle` tier, but
+/// for a span the caller has already narrowed itself.
+///
+/// The caller this exists for is a paragraph's own **`a:pPr/a:defRPr`**
+/// (`crate::text::para_def_rpr_text`), which ECMA-376 §21.1.2.2.5 defines
+/// as the default run properties for every run in that paragraph that
+/// does not override them. `None` under the same conditions its
+/// `a:lstStyle` sibling lists (no `a:defRPr`, no `a:solidFill` inside it,
+/// an unsupported color kind, an unresolvable scheme name) -- every one
+/// degrading to "this tier says nothing", never a fabricated color.
+#[must_use]
+pub fn resolve_def_rpr_color_in(
+    text: &str,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedColor> {
+    let fill_ref = def_rpr_solid_fill_in(text)?;
+    let rgb = resolve_fill_color_ref(&fill_ref.base, clr_map, scheme)?;
+    Some(apply_color_transforms(
+        (rgb.r, rgb.g, rgb.b),
+        &fill_ref.transforms,
+    ))
 }
 
 /// `a:lvlNpPr`'s own tag name for a 0-based paragraph list level — the
@@ -6428,6 +6470,65 @@ mod tests {
     /// A deeper level (`a:lvl3pPr` = 0-based level 2) resolves its own
     /// distinct color, not level 1's -- proof `lvl_ppr_tag_name` picks the
     /// exact requested level, not just "the first level found".
+    #[test]
+    #[test]
+    fn resolve_def_rpr_color_in_reads_a_paragraphs_own_ppr_def_rpr() {
+        let (scheme, map) = scheme_and_map();
+        // The exact `a:pPr/a:defRPr` span `Test_Examples/pptx/
+        // poi_bug63290.pptx` slide1 authors (its bag entry is the
+        // `a:defRPr` element itself, so the span opens with it).
+        let def_rpr = r#"<a:defRPr lang="de-DE" sz="4000" dirty="0" err="1" smtClean="0"><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></a:defRPr>"#;
+        assert_eq!(
+            resolve_def_rpr_color_in(def_rpr, &map, &scheme),
+            Some(ResolvedColor {
+                r: 0xFF,
+                g: 0x00,
+                b: 0x00,
+                a: 255
+            })
+        );
+    }
+
+    #[test]
+    fn resolve_def_rpr_color_in_applies_the_lr_a2_transform_chain() {
+        let (scheme, map) = scheme_and_map();
+        // A scheme color plus its own transform op -- proves this shares
+        // `resolve_lst_style_level_color`'s composition, not just a raw
+        // base-color read.
+        let def_rpr = r#"<a:defRPr sz="1800"><a:solidFill><a:schemeClr val="accent1"><a:lumMod val="50000"/></a:schemeClr></a:solidFill></a:defRPr>"#;
+        let base = resolve_scheme_color_name("accent1", &map, &scheme).expect("accent1 resolves");
+        let expected = apply_color_transforms(
+            (base.r, base.g, base.b),
+            &[ColorTransformOp::LumMod(50_000)],
+        );
+        assert_eq!(resolve_def_rpr_color_in(def_rpr, &map, &scheme), Some(expected));
+        assert_ne!(
+            resolve_def_rpr_color_in(def_rpr, &map, &scheme),
+            Some(ResolvedColor {
+                r: base.r,
+                g: base.g,
+                b: base.b,
+                a: 255
+            }),
+            "must not be the untransformed base color"
+        );
+    }
+
+    #[test]
+    fn resolve_def_rpr_color_in_none_when_there_is_nothing_to_read() {
+        let (scheme, map) = scheme_and_map();
+        // No a:defRPr at all; a size-only a:defRPr (no a:solidFill); and a
+        // self-closing one -- all "this tier says nothing", never a
+        // fabricated color.
+        for span in [
+            r#"<a:pPr algn="ctr"/>"#,
+            r#"<a:defRPr sz="4000"/>"#,
+            r#"<a:defRPr sz="4000"></a:defRPr>"#,
+        ] {
+            assert_eq!(resolve_def_rpr_color_in(span, &map, &scheme), None, "{span}");
+        }
+    }
+
     #[test]
     fn lst_style_level_solid_fill_reads_the_exact_requested_level() {
         let bag = bag_with(

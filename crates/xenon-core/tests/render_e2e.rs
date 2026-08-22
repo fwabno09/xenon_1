@@ -10248,3 +10248,114 @@ fn real_world_poi_bug64693_sp_def_no_fill_beats_its_inert_accent1_fill_ref() {
         );
     }
 }
+
+// ---------------------------------------------------------------------
+// `a:pPr/a:defRPr` -- ECMA-376 §21.1.2.2.5's paragraph-level default run
+// properties, the tier `xenon_core::text`'s own module header long
+// recorded as an accepted narrowing.
+// ---------------------------------------------------------------------
+
+/// `Test_Examples/pptx/poi_bug63290.pptx` slide1 is the minimal deck that
+/// makes that gap visible. Its one shape ("Textfeld 1", a non-placeholder
+/// `<p:cNvSpPr txBox="1"/>` with no `p:style` at all) holds one paragraph:
+///
+/// ```xml
+/// <a:pPr><a:defRPr lang="de-DE" sz="4000" ...>
+///          <a:solidFill><a:srgbClr val="FF0000"/></a:solidFill>
+///        </a:defRPr></a:pPr>
+/// <a:r><a:t>DefaultRunProperties </a:t></a:r>          <!-- NO a:rPr -->
+/// <a:r><a:rPr lang="de-DE" sz="4000" ...>
+///        <a:solidFill><a:srgbClr val="00FF00"/></a:solidFill>
+///      </a:rPr><a:t>ExplicitRunProperties</a:t></a:r>
+/// ```
+///
+/// The first run carries **no `a:rPr` whatsoever**, so both its size and
+/// its color must come from the paragraph's own `a:defRPr`: 40pt red.
+///
+/// **Measured pre-fix** (this engine's own render vs the real PowerPoint
+/// export, both 1280x720): Xenon painted **zero** red pixels where
+/// PowerPoint paints 3963; the first run rendered in black at the 18pt
+/// engine default, only 20 px tall (`y 335..354`) against PowerPoint's
+/// 45 px (`y 342..386`); and because that run was too narrow, the second
+/// run's own green glyphs started at `x 385` instead of PowerPoint's
+/// `x 648` -- a ~263 px placement error that was a *consequence* of the
+/// size bug, not an independent geometry fault. Hence the metric shape
+/// this fixture showed: SSIM 0.956 (the slide is mostly white) yet
+/// coverage 4.33% and spurious 93.57%.
+#[test]
+fn real_world_poi_bug63290_para_def_rpr_sizes_and_colors_a_run_with_no_rpr() {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_bug63290.pptx") else {
+        return;
+    };
+    let names = slide_part_names(&open_package(&bytes));
+    assert_eq!(names.len(), 1, "poi_bug63290.pptx has one slide");
+    let slide1 = &names[0];
+
+    let png = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png);
+    assert_eq!((w, h), (1280, 720));
+
+    // Bounding box + count of every pixel within `tol` of `target`.
+    let ink = |target: [u8; 3], tol: i32| -> Option<(u32, u32, u32, u32, u32)> {
+        let (mut min_x, mut min_y, mut max_x, mut max_y, mut n) = (u32::MAX, u32::MAX, 0, 0, 0);
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                let d = (0..3)
+                    .map(|c| (i32::from(pixels[i + c]) - i32::from(target[c])).abs())
+                    .max()
+                    .unwrap_or(i32::MAX);
+                if d <= tol {
+                    n += 1;
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        (n > 0).then_some((min_x, min_y, max_x, max_y, n))
+    };
+
+    let (rx0, ry0, rx1, ry1, rn) =
+        ink([0xFF, 0x00, 0x00], 60).expect("the a:rPr-less run must paint RED ink -- pre-fix there was none at all");
+    let (gx0, gy0, gx1, gy1, _gn) =
+        ink([0x00, 0xFF, 0x00], 60).expect("the explicit run must paint GREEN ink");
+
+    // 1. Real red ink, in PowerPoint's own quantity (it paints 3963 px).
+    assert!(
+        rn > 2500,
+        "expected a full 40pt word of red ink, got only {rn} px"
+    );
+    // 2. Same size as the green run: PowerPoint puts BOTH glyph bands at
+    //    y 342..386. Equal band height is what actually proves the
+    //    `a:defRPr@sz` tier resolved 40pt rather than the 18pt default
+    //    (which rendered only ~20 px tall).
+    let red_hgt = ry1 - ry0;
+    let green_hgt = gy1 - gy0;
+    assert!(
+        red_hgt.abs_diff(green_hgt) <= 4,
+        "the a:defRPr run (band height {red_hgt}) must render the same 40pt \
+         size as the explicit run (band height {green_hgt}) -- a 2x gap here \
+         is the pre-fix 18pt-vs-40pt bug"
+    );
+    assert!(
+        red_hgt >= 35,
+        "40pt glyphs occupy ~45 rows at this scale; {red_hgt} means the size \
+         tier did not resolve"
+    );
+    // 3. Reading order and placement: red starts left of green, and green
+    //    now begins near PowerPoint's own x 648 rather than the pre-fix
+    //    x 385 the undersized first run caused.
+    assert!(rx0 < gx0, "red run precedes green run");
+    assert!(
+        rx0.abs_diff(169) <= 25,
+        "red ink should start near PowerPoint's own x=169, got {rx0}"
+    );
+    assert!(
+        gx0.abs_diff(648) <= 30,
+        "green ink should start near PowerPoint's own x=648, got {gx0} \
+         (pre-fix it started at 385 because the first run was undersized)"
+    );
+    let _ = (rx1, gx1);
+}
