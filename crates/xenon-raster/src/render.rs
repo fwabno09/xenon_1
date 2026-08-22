@@ -1526,6 +1526,17 @@ fn paint_scene(
                 // `Frame` arm below.
                 let (w, h) = src.local_ext;
                 let points = kind.pie_points(w, h).unwrap_or_default();
+                if let Some(image) = &image {
+                    backend.fill_quad_polygon_image(&quad, &points, image);
+                } else if let Some(gradient) = gradient {
+                    backend.fill_quad_polygon_gradient(&quad, &points, gradient);
+                } else if let Some(fill) = fill {
+                    backend.fill_quad_polygon(&quad, &points, fill);
+                }
+                if let Some(stroke) = stroke {
+                    backend.stroke_quad_polygon(&quad, &points, stroke, width_px, style);
+                }
+            }
             PathKind::Chevron { .. } => {
                 // `Test_Examples/pptx/lo_sd_tdf125551.pptx` slide 1's own
                 // SmartArt "Diagram 5": six `prst="chevron"` nodes that
