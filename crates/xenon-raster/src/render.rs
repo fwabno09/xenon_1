@@ -1817,6 +1817,19 @@ fn paint_scene(
                     }
                 } else if let Some(gradient) = gradient {
                     backend.fill_quad_polygon_multi_gradient(&quad, &contours, gradient);
+                } else if let Some(path_gradient) = path_gradient {
+                    // The one arm the path-gradient pass could not reach
+                    // by adding a branch: every other arm had a
+                    // single-contour primitive to delegate to, this
+                    // family had none, so a holed preset authoring
+                    // `a:gradFill`/`a:path` fell through to its solid
+                    // colour. Latent on this corpus -- no fixture pairs
+                    // the two -- so this must move no pixel today.
+                    backend.fill_quad_polygon_multi_path_gradient(
+                        &quad,
+                        &contours,
+                        path_gradient,
+                    );
                 } else if let Some(fill) = fill {
                     backend.fill_quad_polygon_multi(&quad, &contours, fill);
                 }
