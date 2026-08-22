@@ -10544,6 +10544,87 @@ fn fully_transparent_grad_fill_line_paints_nothing_not_implicit_black() {
             "{label}: and it must be the real background, not the \
              opaque black (0,0,0) the implicit-line fallback used to \
              paint here; got {px:?}"
+        );
+    }
+}
+
+/// `Test_Examples/pptx/lo_sd_control_background_color.pptx` slide 1's
+/// entire visible content is 26 ActiveX checkbox controls. Its
+/// `p:spTree` is 214 bytes and holds **no shapes at all** -- every
+/// control lives in `p:cSld/p:controls`, a *sibling* of `p:spTree`, each
+/// wrapped in `mc:AlternateContent` whose `mc:Fallback` carries the
+/// paintable `p:pic` preview. Nothing on that path reaches the lift's
+/// `ShapeTree`, so none of it was reachable by any resolver in this
+/// crate.
+///
+/// This asserts the previews are now **found and placed** from the real
+/// file: 26 of them, each with the geometry its own `a:xfrm` authors.
+///
+/// Deliberately asserted at the resolver, not in pixels: these previews
+/// are WMFs using records `xenon_raster::wmf` does not implement yet
+/// (`META_EXTTEXTOUT`, `META_CREATEFONTINDIRECT`, `META_PATBLT`, ...), and
+/// `resolve_slide_control_fallback_pictures` deliberately drops a preview
+/// it cannot decode rather than substituting MEDIA-REQ-3's hatch (that
+/// function's own doc comment has the measured reason). So today these
+/// controls are located correctly and paint nothing; a pixel assertion
+/// would be asserting the WMF decoder's current limits, not this lift.
+#[test]
+fn activex_control_fallback_previews_are_found_and_placed_from_p_controls() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_control_background_color.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let part_name = &names[0];
+    let xml_limits = XmlLimits::default();
+
+    // The slide's own `p:spTree` really is shape-free -- the premise of
+    // the whole ticket, asserted rather than assumed.
+    let tree = lift_part_tree(&bytes, part_name);
+    assert!(
+        tree.shapes.is_empty(),
+        "this slide's p:spTree authors no shapes at all; every control          lives in p:cSld/p:controls"
+    );
+
+    let part = package.part(part_name).expect("part exists");
+    let xml = part.xml(&xml_limits).expect("valid xml");
+    let mut diags = Vec::new();
+    let lifted = lift_part(xml, part_name, &mut diags)
+        .expect("lifts without an internal-invariant error")
+        .expect("shape-bearing part");
+
+    let controls = xenon_core::image::resolve_slide_control_fallback_pictures(
+        &lifted.csld_unknown,
+        &package,
+        part_name,
+        &xml_limits,
+    );
+    assert_eq!(
+        controls.len(),
+        26,
+        "all 26 mc:Fallback p:pic previews must resolve"
+    );
+
+    // The first control's own authored geometry, verbatim from the file.
+    assert_eq!(controls[0].off_emu, (1_033_464, 1_192_213));
+    assert_eq!(controls[0].ext_emu, (1_935_024, 517_317));
+    // Every one must carry real bytes and a real, non-degenerate box.
+    for (i, c) in controls.iter().enumerate() {
+        assert!(!c.bytes.is_empty(), "control {i} resolved empty bytes");
+        assert!(
+            c.ext_emu.0 > 0 && c.ext_emu.1 > 0,
+            "control {i} has a degenerate box {:?}",
+            c.ext_emu
+        );
+    }
+    // Distinct controls must get distinct ids (each fallback p:pic
+    // carries its own p:cNvPr id, so these are real B.4 keys).
+    let mut ids: Vec<_> = controls.iter().map(|c| c.id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), 26, "each control must key to its own ObjectId");
+}
+
 // ---------------------------------------------------------------------
 // `a:objectDefaults/a:spDef`'s own `a:spPr` direct-fill precedence
 // (SPEC-04 LR-A1 step 4, LR-REQ-21) -- the real fixture the
@@ -10638,81 +10719,6 @@ fn real_world_poi_bug64693_sp_def_no_fill_beats_its_inert_accent1_fill_ref() {
     }
 }
 
-/// `Test_Examples/pptx/lo_sd_control_background_color.pptx` slide 1's
-/// entire visible content is 26 ActiveX checkbox controls. Its
-/// `p:spTree` is 214 bytes and holds **no shapes at all** -- every
-/// control lives in `p:cSld/p:controls`, a *sibling* of `p:spTree`, each
-/// wrapped in `mc:AlternateContent` whose `mc:Fallback` carries the
-/// paintable `p:pic` preview. Nothing on that path reaches the lift's
-/// `ShapeTree`, so none of it was reachable by any resolver in this
-/// crate.
-///
-/// This asserts the previews are now **found and placed** from the real
-/// file: 26 of them, each with the geometry its own `a:xfrm` authors.
-///
-/// Deliberately asserted at the resolver, not in pixels: these previews
-/// are WMFs using records `xenon_raster::wmf` does not implement yet
-/// (`META_EXTTEXTOUT`, `META_CREATEFONTINDIRECT`, `META_PATBLT`, ...), and
-/// `resolve_slide_control_fallback_pictures` deliberately drops a preview
-/// it cannot decode rather than substituting MEDIA-REQ-3's hatch (that
-/// function's own doc comment has the measured reason). So today these
-/// controls are located correctly and paint nothing; a pixel assertion
-/// would be asserting the WMF decoder's current limits, not this lift.
-#[test]
-fn activex_control_fallback_previews_are_found_and_placed_from_p_controls() {
-    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_control_background_color.pptx") else {
-        return;
-    };
-    let package = open_package(&bytes);
-    let names = slide_part_names(&package);
-    let part_name = &names[0];
-    let xml_limits = XmlLimits::default();
-
-    // The slide's own `p:spTree` really is shape-free -- the premise of
-    // the whole ticket, asserted rather than assumed.
-    let tree = lift_part_tree(&bytes, part_name);
-    assert!(
-        tree.shapes.is_empty(),
-        "this slide's p:spTree authors no shapes at all; every control          lives in p:cSld/p:controls"
-    );
-
-    let part = package.part(part_name).expect("part exists");
-    let xml = part.xml(&xml_limits).expect("valid xml");
-    let mut diags = Vec::new();
-    let lifted = lift_part(xml, part_name, &mut diags)
-        .expect("lifts without an internal-invariant error")
-        .expect("shape-bearing part");
-
-    let controls = xenon_core::image::resolve_slide_control_fallback_pictures(
-        &lifted.csld_unknown,
-        &package,
-        part_name,
-        &xml_limits,
-    );
-    assert_eq!(
-        controls.len(),
-        26,
-        "all 26 mc:Fallback p:pic previews must resolve"
-    );
-
-    // The first control's own authored geometry, verbatim from the file.
-    assert_eq!(controls[0].off_emu, (1_033_464, 1_192_213));
-    assert_eq!(controls[0].ext_emu, (1_935_024, 517_317));
-    // Every one must carry real bytes and a real, non-degenerate box.
-    for (i, c) in controls.iter().enumerate() {
-        assert!(!c.bytes.is_empty(), "control {i} resolved empty bytes");
-        assert!(
-            c.ext_emu.0 > 0 && c.ext_emu.1 > 0,
-            "control {i} has a degenerate box {:?}",
-            c.ext_emu
-        );
-    }
-    // Distinct controls must get distinct ids (each fallback p:pic
-    // carries its own p:cNvPr id, so these are real B.4 keys).
-    let mut ids: Vec<_> = controls.iter().map(|c| c.id).collect();
-    ids.sort_unstable();
-    ids.dedup();
-    assert_eq!(ids.len(), 26, "each control must key to its own ObjectId");
 // ---------------------------------------------------------------------
 // `a:pPr/a:defRPr` -- ECMA-376 §21.1.2.2.5's paragraph-level default run
 // properties, the tier `xenon_core::text`'s own module header long
