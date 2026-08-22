@@ -10479,3 +10479,66 @@ fn activex_control_fallback_previews_are_found_and_placed_from_p_controls() {
     ids.dedup();
     assert_eq!(ids.len(), 26, "each control must key to its own ObjectId");
 }
+
+/// App K B.9's own driving fixture. `Test_Examples/pptx/lo_sd_cshapes.pptx`
+/// slide 1 is a gallery of **186 shapes, every one an `a:custGeom`** with
+/// zero `a:prstGeom` — LibreOffice's export of the preset catalogue,
+/// written out longhand with each preset's `a:gdLst` intact and its
+/// `a:pt` coordinates naming guides (`x="l"`, `y="x1"`) instead of
+/// carrying numbers.
+///
+/// Before the guide evaluator only **12** of those resolved (the handful
+/// with purely literal coordinates, a declared `<a:path w= h=>` box, one
+/// sub-path and no curves); every other shape fell back to
+/// `PathKind::Rect` and painted a plain square.
+///
+/// The expected count here was **predicted from a census of the file
+/// before the evaluator was wired up**, by classifying all 186 against
+/// this slice's scope: 75 contain `arcTo`/`cubicBezTo`/`quadBezTo`
+/// (curves are deliberately out of scope — that machinery belongs with
+/// the arc-flattening work), 32 declare multiple `<a:path>` sub-paths
+/// (`PathKind::CustomPolygon` holds a single polygon), 3 have a second
+/// `moveTo`, 3 have fewer than 3 points, and exactly 1 is blocked solely
+/// by `at2`, the one B.9 op left unimplemented. That leaves 72.
+///
+/// Asserting the predicted number rather than whatever the code happens
+/// to produce is the point: a materially different count means the scope
+/// analysis was wrong somewhere, which is worth failing over.
+#[test]
+fn b9_guide_evaluator_resolves_the_predicted_custom_polygons_on_cshapes() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_cshapes.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let tree = lift_part_tree(&bytes, &names[0]);
+
+    let kinds = xenon_core::shape_kind::slide_path_kinds(&tree);
+    let polygons = kinds
+        .iter()
+        .filter(|(_, k)| matches!(k, xenon_raster::scene::PathKind::CustomPolygon { .. }))
+        .count();
+    assert_eq!(
+        polygons, 72,
+        "B.9 evaluator must resolve the 72 straight-segment custGeom \
+         shapes this fixture's own census predicts (was 12 before it)"
+    );
+
+    // Every resolved polygon must be a real polygon: at least a triangle,
+    // never more than the cap, and never the degenerate all-zero vertex
+    // list an unresolved guide would produce.
+    for (_, k) in &kinds {
+        if let xenon_raster::scene::PathKind::CustomPolygon { pts, len } = k {
+            let n = usize::from(*len);
+            assert!(
+                (3..=xenon_raster::scene::CUSTOM_POLYGON_MAX_POINTS).contains(&n),
+                "polygon with {n} vertices is outside the supported range"
+            );
+            assert!(
+                pts[..n].iter().any(|&(x, y)| x != 0 || y != 0),
+                "an all-zero vertex list means guides silently resolved to \
+                 nothing -- the evaluator must fail the shape instead"
+            );
+        }
+    }
+}

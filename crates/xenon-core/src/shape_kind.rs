@@ -43,6 +43,7 @@
 
 use xenon_model::object_id::ObjectId;
 use xenon_model::tree::{ShapeNode, ShapeTree};
+use xenon_layout::guides::Guides;
 use xenon_raster::scene::{PathKind, CUSTOM_POLYGON_MAX_POINTS};
 use xenon_xml::emit::UnknownBag;
 
@@ -465,7 +466,7 @@ pub fn shape_path_kind(sp_pr_bag: &UnknownBag) -> PathKind {
 /// canonical single-quoted-free serialization every real-world producer
 /// in this corpus emits, not a general XML parser.
 #[must_use]
-pub fn cust_geom_kind(sp_pr_bag: &UnknownBag) -> Option<PathKind> {
+pub fn cust_geom_kind(sp_pr_bag: &UnknownBag, ext_emu: (i64, i64)) -> Option<PathKind> {
     let cust_geom_bytes = sp_pr_bag
         .entries()
         .iter()
@@ -485,10 +486,45 @@ pub fn cust_geom_kind(sp_pr_bag: &UnknownBag) -> Option<PathKind> {
         return None; // a second sub-path: outside this slice's scope.
     }
 
-    let w: i64 = extract_own_attr(text, first_path, "w")?.parse().ok()?;
-    let h: i64 = extract_own_attr(text, first_path, "h")?.parse().ok()?;
+    // The path's own coordinate box. ECMA marks `w`/`h` **optional**, and
+    // a preset written out as `custGeom` (which is how LibreOffice
+    // exports every one of `Test_Examples/pptx/lo_sd_cshapes.pptx`'s 186
+    // shapes) omits them entirely: its points are guide references
+    // already living in the shape's own EMU space. So an absent box
+    // falls back to the shape's own extent rather than rejecting the
+    // shape, and the two cases then share one code path.
+    //
+    // When a box *is* declared, the guides below are built from it too,
+    // not from the shape extent, so points and guides stay in one
+    // consistent space. No file in this corpus mixes a declared path box
+    // with guide-valued points; that combination would be the only case
+    // where the choice is observable.
+    let (w, h) = match (
+        extract_own_attr(text, first_path, "w").and_then(|v| v.parse::<i64>().ok()),
+        extract_own_attr(text, first_path, "h").and_then(|v| v.parse::<i64>().ok()),
+    ) {
+        (Some(pw), Some(ph)) if pw > 0 && ph > 0 => (pw, ph),
+        _ => ext_emu,
+    };
     if w <= 0 || h <= 0 {
         return None;
+    }
+
+    // App K B.9's guide evaluator, shared with every preset: build the
+    // built-ins from the coordinate box, apply `a:avLst` (the adjust
+    // defaults) and then `a:gdLst` in document order, so a point may name
+    // any guide either list defines. A shape with neither list still gets
+    // the built-ins, which is exactly what a literal-coordinate freeform
+    // needs (its points parse as integers and never consult the table).
+    let mut guides = Guides::with_builtins(w, h);
+    for section in ["avLst", "gdLst"] {
+        // `None` here means the section is present but unparseable --
+        // fail the whole shape. Treating that as "absent" would leave
+        // later points naming guides that never got defined, which is
+        // how a malformed guide list could silently become a wrong
+        // outline instead of an honest bounding box.
+        let gds = read_gd_list(text, section)?;
+        guides.eval_gd_list(&gds)?;
     }
 
     // Walk the ops in authored order. Only `moveTo`(first)/`lnTo`/
@@ -504,14 +540,14 @@ pub fn cust_geom_kind(sp_pr_bag: &UnknownBag) -> Option<PathKind> {
             if !pts.is_empty() || closed {
                 return None; // a second moveTo = a second sub-path.
             }
-            let (pt, after) = read_pt(body, tag_start)?;
+            let (pt, after) = read_pt(body, tag_start, &guides)?;
             pts.push(pt);
             idx = after;
         } else if name_rest.starts_with("lnTo") {
             if pts.is_empty() || closed {
                 return None; // lnTo before moveTo, or ops after close.
             }
-            let (pt, after) = read_pt(body, tag_start)?;
+            let (pt, after) = read_pt(body, tag_start, &guides)?;
             pts.push(pt);
             idx = after;
         } else if name_rest.starts_with("close") {
@@ -582,12 +618,51 @@ fn find_path_element(text: &str, from: usize) -> Option<usize> {
 /// starts at `op_start`; returns the parsed point and the index just past
 /// the pt tag's own attribute span (enough for the caller's scan to make
 /// forward progress without re-matching this same pt).
-fn read_pt(body: &str, op_start: usize) -> Option<((i64, i64), usize)> {
+fn read_pt(body: &str, op_start: usize, guides: &Guides) -> Option<((i64, i64), usize)> {
     let pt_start = body[op_start..].find("<a:pt")? + op_start;
-    let x: i64 = extract_own_attr(body, pt_start, "x")?.parse().ok()?;
-    let y: i64 = extract_own_attr(body, pt_start, "y")?.parse().ok()?;
+    // `ST_AdjCoordinate` is a union: either a literal number **or** a
+    // guide name. `Guides::operand` accepts both, which is what lets one
+    // reader serve hand-drawn freeforms (`x="4697"`) and presets written
+    // out as custom geometry (`x="l"`, `y="x1"`) without branching.
+    let x = guides.operand(&extract_own_attr(body, pt_start, "x")?)?;
+    let y = guides.operand(&extract_own_attr(body, pt_start, "y")?)?;
     let pt_end = body[pt_start..].find('>')? + pt_start + 1;
     Some(((x, y), pt_end))
+}
+
+/// Every `<a:gd name= fmla=>` inside `text`'s own `<a:{section}>` element,
+/// in document order. `None` when the section is absent (distinct from
+/// present-but-empty, which yields an empty list and evaluates trivially).
+fn read_gd_list(text: &str, section: &str) -> Option<Vec<(String, String)>> {
+    // `<a:avLst` / `<a:gdLst`, requiring the delimiter byte so `avLst`
+    // cannot match a longer name that merely starts the same way -- the
+    // identical guard `find_path_element` uses for `<a:path` vs
+    // `<a:pathLst`.
+    let open = format!("<a:{section}");
+    let Some(start) = text.match_indices(&open).find_map(|(i, _)| {
+        matches!(text.as_bytes().get(i + open.len()), Some(b' ' | b'>' | b'/')).then_some(i)
+    }) else {
+        // Section absent entirely -- nothing to define, which is normal
+        // (a literal-coordinate freeform has no guides at all).
+        return Some(Vec::new());
+    };
+    let attrs_end = text[start..].find('>')? + start;
+    if text.as_bytes().get(attrs_end.wrapping_sub(1)) == Some(&b'/') {
+        return Some(Vec::new());
+    }
+    let close = format!("</a:{section}>");
+    let end = text[attrs_end..].find(&close)? + attrs_end;
+    let body = &text[attrs_end..end];
+    let mut out = Vec::new();
+    let mut idx = 0usize;
+    while let Some(rel) = body[idx..].find("<a:gd ") {
+        let gd = idx + rel;
+        let name = extract_own_attr(body, gd, "name")?;
+        let fmla = extract_own_attr(body, gd, "fmla")?;
+        out.push((name, fmla));
+        idx = body[gd..].find('>')? + gd + 1;
+    }
+    Some(out)
 }
 
 /// Every shape in `tree` whose `prstGeom` resolves to something other
@@ -605,6 +680,20 @@ pub fn slide_path_kinds(tree: &ShapeTree) -> Vec<(ObjectId, PathKind)> {
     out
 }
 
+/// A `p:spPr`'s own authored extent in EMU, or `(0, 0)` when it declares
+/// no `a:xfrm`/`a:ext` (a placeholder inheriting its box from the
+/// layout/master). `(0, 0)` makes [`cust_geom_kind`]'s own
+/// non-positive-box guard reject the shape, which is the honest outcome:
+/// without an extent there is no coordinate space for guide-valued
+/// points to resolve against.
+fn sp_pr_ext_emu(sp_pr: &xenon_model::tree::SpPr) -> (i64, i64) {
+    sp_pr
+        .xfrm
+        .as_ref()
+        .and_then(|x| x.ext.as_ref())
+        .map_or((0, 0), |e| (e.cx, e.cy))
+}
+
 fn collect_kinds(nodes: &[ShapeNode], out: &mut Vec<(ObjectId, PathKind)>) {
     for node in nodes {
         match node {
@@ -616,7 +705,8 @@ fn collect_kinds(nodes: &[ShapeNode], out: &mut Vec<(ObjectId, PathKind)>) {
                     // rule ([`cust_geom_kind`]'s own doc comment has the
                     // custom-path slice's full disclosed scope).
                     if let Some(kind) =
-                        prst_geom_kind(&sp_pr.unknown).or_else(|| cust_geom_kind(&sp_pr.unknown))
+                        prst_geom_kind(&sp_pr.unknown)
+                            .or_else(|| cust_geom_kind(&sp_pr.unknown, sp_pr_ext_emu(sp_pr)))
                     {
                         if kind != PathKind::Rect {
                             out.push((s.id, kind));
@@ -923,8 +1013,31 @@ fn element_local_name(bytes: &[u8]) -> Option<&[u8]> {
 /// The value of `attr` on the tag opening at `tag_start` (0 = the whole
 /// span starts with the tag, as `prst_geom_kind` calls it — `a:prstGeom`
 /// is always the root of its own captured span).
+/// The byte offset of the first `>` or `/` at or after `tag_start` that
+/// is **outside** an attribute value — i.e. the true end of an opening
+/// tag's attribute list.
+///
+/// Quote-awareness is load-bearing, not defensive: App K B.9 guide
+/// formulas live in attribute values and routinely contain both
+/// characters (`fmla="*/ w 4 5"`, `fmla="+/ h 1 2"`). A naive scan for
+/// the first `>`/`/` truncates such a tag mid-value, and the attribute
+/// then fails to extract at all — which is exactly how an earlier
+/// revision of this module silently dropped every `gdLst` it was handed.
+fn find_attrs_end(text: &str, tag_start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut in_quote = false;
+    for (i, &b) in bytes.iter().enumerate().skip(tag_start) {
+        match b {
+            b'"' => in_quote = !in_quote,
+            b'>' | b'/' if !in_quote => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
 fn extract_own_attr(text: &str, tag_start: usize, attr: &str) -> Option<String> {
-    let attrs_end = text[tag_start..].find(['>', '/'])? + tag_start;
+    let attrs_end = find_attrs_end(text, tag_start)?;
     let tag_text = &text[tag_start..attrs_end];
     let needle = format!("{attr}=\"");
     let attr_start = tag_text.find(&needle)? + needle.len();
@@ -2087,7 +2200,7 @@ mod tests {
         let bag = bag_with(
             br#"<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l="0" t="0" r="0" b="0"/><a:pathLst><a:path w="4697" h="367"><a:moveTo><a:pt x="4697" y="0"/></a:moveTo><a:lnTo><a:pt x="4697" y="367"/></a:lnTo><a:lnTo><a:pt x="0" y="218"/></a:lnTo><a:lnTo><a:pt x="4697" y="0"/></a:lnTo><a:close/></a:path></a:pathLst></a:custGeom>"#,
         );
-        let Some(PathKind::CustomPolygon { pts, len }) = cust_geom_kind(&bag) else {
+        let Some(PathKind::CustomPolygon { pts, len }) = cust_geom_kind(&bag, (914400, 914400)) else {
             panic!("straight-line closed triangle must resolve to CustomPolygon");
         };
         assert_eq!(len, 3, "the final lnTo back onto the start deduplicates");
@@ -2105,7 +2218,7 @@ mod tests {
         let bag = bag_with(
             br#"<a:custGeom><a:pathLst><a:path w="5760" h="528"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="5760" y="0"/></a:lnTo><a:lnTo><a:pt x="5760" y="528"/></a:lnTo><a:lnTo><a:pt x="48" y="0"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
         );
-        let Some(PathKind::CustomPolygon { pts, len }) = cust_geom_kind(&bag) else {
+        let Some(PathKind::CustomPolygon { pts, len }) = cust_geom_kind(&bag, (914400, 914400)) else {
             panic!("unclosed straight-line path must resolve to CustomPolygon");
         };
         assert_eq!(len, 4, "no dedup: the last point differs from the first");
@@ -2117,41 +2230,135 @@ mod tests {
     }
 
     /// Out-of-scope custom geometry stays on the honest `Rect` fallback
-    /// (`None` here): curve ops, a second sub-path, a missing `w`/`h`
-    /// box, and a degenerate (< 3 distinct vertices) path.
+    /// (`None` here): curve ops, a second sub-path, and a degenerate
+    /// (< 3 distinct vertices) path.
+    ///
+    /// A missing `<a:path w= h=>` box is deliberately **not** in this
+    /// list any more: ECMA marks those attributes optional and every
+    /// preset written out as `custGeom` omits them, so an absent box now
+    /// falls back to the shape's own extent. See
+    /// `cust_geom_kind_defaults_an_absent_path_box_to_the_shape_extent`.
     #[test]
     fn cust_geom_kind_rejects_out_of_scope_geometry_to_the_rect_fallback() {
         let curve = bag_with(
             br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:cubicBezTo><a:pt x="1" y="1"/><a:pt x="2" y="2"/><a:pt x="3" y="3"/></a:cubicBezTo></a:path></a:pathLst></a:custGeom>"#,
         );
-        assert_eq!(cust_geom_kind(&curve), None, "curve ops are out of scope");
+        assert_eq!(cust_geom_kind(&curve, (914400, 914400)), None, "curve ops are out of scope");
 
         let two_paths = bag_with(
             br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:lnTo><a:pt x="0" y="10"/></a:lnTo></a:path><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="10"/></a:lnTo><a:lnTo><a:pt x="0" y="10"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
         );
-        assert_eq!(cust_geom_kind(&two_paths), None, "multiple sub-paths");
+        assert_eq!(cust_geom_kind(&two_paths, (914400, 914400)), None, "multiple sub-paths");
 
         let second_move = bag_with(
             br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:moveTo><a:pt x="0" y="5"/></a:moveTo><a:lnTo><a:pt x="10" y="5"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
         );
         assert_eq!(
-            cust_geom_kind(&second_move),
+            cust_geom_kind(&second_move, (914400, 914400)),
             None,
             "a second moveTo inside one <a:path> is a second sub-path too"
         );
 
-        let no_box = bag_with(
-            br#"<a:custGeom><a:pathLst><a:path><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:lnTo><a:pt x="0" y="10"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
-        );
-        assert_eq!(cust_geom_kind(&no_box), None, "missing w/h local box");
-
         let degenerate = bag_with(
             br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="10"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
         );
-        assert_eq!(cust_geom_kind(&degenerate), None, "fewer than 3 vertices");
+        assert_eq!(cust_geom_kind(&degenerate, (914400, 914400)), None, "fewer than 3 vertices");
 
         let no_cust_geom = bag_with(br#"<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>"#);
-        assert_eq!(cust_geom_kind(&no_cust_geom), None, "no custGeom at all");
+        assert_eq!(cust_geom_kind(&no_cust_geom, (914400, 914400)), None, "no custGeom at all");
+    }
+
+    /// The App K B.9 case this whole ticket exists for: a preset written
+    /// out as `custGeom`, with its own `gdLst` intact and its points
+    /// naming guides rather than carrying numbers. Transcribed verbatim
+    /// from `Test_Examples/pptx/lo_sd_cshapes.pptx`'s own
+    /// `flowChartManualOperation` (an inverted trapezoid), which before
+    /// the evaluator resolved nothing and painted a square.
+    ///
+    /// Against a 1000x600 box: `x2 = */ w 4 5` = 800 and
+    /// `x3 = */ w 1 5` = 200, so the four vertices are (0,0), (1000,0),
+    /// (800,600), (200,600) -- i.e. 0/100000, 100000/0, 80000/100000,
+    /// 20000/100000 as x100_000 fractions.
+    #[test]
+    fn cust_geom_kind_resolves_a_preset_written_out_with_guide_coordinates() {
+        let bag = bag_with(
+            br#"<a:custGeom><a:avLst/><a:gdLst><a:gd name="x2" fmla="*/ w 4 5"/><a:gd name="x3" fmla="*/ w 1 5"/></a:gdLst><a:pathLst><a:path><a:moveTo><a:pt x="l" y="t"/></a:moveTo><a:lnTo><a:pt x="r" y="t"/></a:lnTo><a:lnTo><a:pt x="x2" y="b"/></a:lnTo><a:lnTo><a:pt x="x3" y="b"/></a:lnTo><a:close/></a:path></a:pathLst></a:custGeom>"#,
+        );
+        let Some(PathKind::CustomPolygon { pts, len }) = cust_geom_kind(&bag, (1000, 600)) else {
+            panic!("guide-valued custGeom must resolve, not fall back to Rect");
+        };
+        assert_eq!(len, 4, "four vertices");
+        assert_eq!(pts[0], (0, 0), "(l,t)");
+        assert_eq!(pts[1], (100_000, 0), "(r,t)");
+        assert_eq!(pts[2], (80_000, 100_000), "(x2,b) -> w*4/5");
+        assert_eq!(pts[3], (20_000, 100_000), "(x3,b) -> w*1/5");
+    }
+
+    /// ECMA marks `<a:path>`'s `w`/`h` optional and every preset written
+    /// out as `custGeom` omits them, so an absent box takes the shape's
+    /// own extent as the coordinate space rather than rejecting the
+    /// shape. With literal coordinates spanning a 10x10 box inside a
+    /// 10x10 shape, the fractions are the full range.
+    #[test]
+    fn cust_geom_kind_defaults_an_absent_path_box_to_the_shape_extent() {
+        let bag = bag_with(
+            br#"<a:custGeom><a:pathLst><a:path><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:lnTo><a:pt x="0" y="10"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
+        );
+        let Some(PathKind::CustomPolygon { pts, len }) = cust_geom_kind(&bag, (10, 10)) else {
+            panic!("an absent path box must fall back to the shape extent");
+        };
+        assert_eq!(len, 3);
+        assert_eq!(pts[0], (0, 0));
+        assert_eq!(pts[1], (100_000, 0));
+        assert_eq!(pts[2], (0, 100_000));
+        // With no extent to fall back to there is no coordinate space at
+        // all, so the shape honestly degrades instead of dividing by zero.
+        assert_eq!(cust_geom_kind(&bag, (0, 0)), None);
+    }
+
+    /// `a:avLst` supplies the adjust values `a:gdLst` formulas consume,
+    /// and a shape's own authored `avLst` value must drive the result --
+    /// this is what makes adjustable presets adjustable.
+    #[test]
+    fn cust_geom_kind_feeds_av_lst_adjustments_into_the_gd_list() {
+        let make = |adj: &str| {
+            let xml = format!(
+                r#"<a:custGeom><a:avLst><a:gd name="adj" fmla="val {adj}"/></a:avLst><a:gdLst><a:gd name="x1" fmla="*/ w adj 100000"/></a:gdLst><a:pathLst><a:path><a:moveTo><a:pt x="l" y="t"/></a:moveTo><a:lnTo><a:pt x="x1" y="t"/></a:lnTo><a:lnTo><a:pt x="l" y="b"/></a:lnTo><a:close/></a:path></a:pathLst></a:custGeom>"#
+            );
+            bag_with(xml.as_bytes())
+        };
+        let Some(PathKind::CustomPolygon { pts, .. }) = cust_geom_kind(&make("25000"), (1000, 600))
+        else {
+            panic!("adjustable custGeom must resolve");
+        };
+        assert_eq!(pts[1], (25_000, 0), "adj=25000 -> x1 = w/4");
+        let Some(PathKind::CustomPolygon { pts, .. }) = cust_geom_kind(&make("75000"), (1000, 600))
+        else {
+            panic!("adjustable custGeom must resolve");
+        };
+        assert_eq!(pts[1], (75_000, 0), "adj=75000 -> x1 = 3w/4");
+    }
+
+    /// A guide list this evaluator cannot fully resolve (here `at2`, the
+    /// one B.9 op left unimplemented) must fail the **whole** shape to
+    /// the bounding box rather than resolving the points it happens to
+    /// understand -- a half-resolved outline would be silently wrong.
+    #[test]
+    fn cust_geom_kind_falls_back_when_a_guide_formula_is_unsupported() {
+        let bag = bag_with(
+            br#"<a:custGeom><a:gdLst><a:gd name="ang" fmla="at2 w h"/><a:gd name="x1" fmla="*/ w 1 2"/></a:gdLst><a:pathLst><a:path><a:moveTo><a:pt x="l" y="t"/></a:moveTo><a:lnTo><a:pt x="x1" y="t"/></a:lnTo><a:lnTo><a:pt x="l" y="b"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
+        );
+        assert_eq!(cust_geom_kind(&bag, (1000, 600)), None);
+    }
+
+    /// A point naming a guide nothing defines resolves nothing -- never
+    /// zero, which would silently drag a vertex to the shape's corner.
+    #[test]
+    fn cust_geom_kind_rejects_an_undefined_guide_name() {
+        let bag = bag_with(
+            br#"<a:custGeom><a:pathLst><a:path><a:moveTo><a:pt x="l" y="t"/></a:moveTo><a:lnTo><a:pt x="nosuchguide" y="t"/></a:lnTo><a:lnTo><a:pt x="l" y="b"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
+        );
+        assert_eq!(cust_geom_kind(&bag, (1000, 600)), None);
     }
 
     /// `slide_path_kinds` picks a custGeom polygon up through the same

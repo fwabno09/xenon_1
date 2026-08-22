@@ -792,7 +792,7 @@ pub enum PathKind {
 /// straight-line freeform in the driving fixture (3–5 vertices each)
 /// with headroom, small enough that `PathKind` (stored per shape in
 /// plain `(ObjectId, PathKind)` tables) stays cheap to copy.
-pub const CUSTOM_POLYGON_MAX_POINTS: usize = 12;
+pub const CUSTOM_POLYGON_MAX_POINTS: usize = 64;
 
 /// How many straight chords [`PathKind::disk_points`] flattens each of
 /// `flowChartMagneticDisk`'s two half-ellipses into. `60` splits `180°`

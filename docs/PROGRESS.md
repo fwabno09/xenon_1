@@ -4,6 +4,89 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-forty-fifth run** (branch `fleet/group2`, stages 2-3 of the
+  App K B.9 ticket; stage 1 landed the evaluator in `2903a6f`/`888c756`):
+  the guide evaluator is now wired into `a:custGeom`, and
+  `lo_sd_cshapes` goes from **12 to 72** resolved shapes — the number
+  predicted from a census *before* the code was written.
+
+  **What changed**: `crate::shape_kind::cust_geom_kind` now takes the
+  shape's own extent, builds `xenon_layout::guides::Guides` from the
+  coordinate box, evaluates `a:avLst` then `a:gdLst` in document order,
+  and resolves every `a:pt` through `Guides::operand` — which accepts a
+  literal number **or** a guide name, so one reader serves both
+  hand-drawn freeforms (`x="4697"`) and presets written out as custom
+  geometry (`x="l"`, `y="x1"`) with no branch.
+  `<a:path w= h=>` is now treated as **optional** per ECMA (every
+  preset-as-custGeom omits it), falling back to the shape extent; when a
+  box *is* declared the guides are built from it too, so points and
+  guides stay in one space.
+  `xenon_raster::scene::CUSTOM_POLYGON_MAX_POINTS` 12 -> **64**: the
+  measured catalogue-wide maximum `moveTo`+`lnTo` in a single `<a:path>`
+  across all 187 presets, with **zero** paths exceeding it. Not rounded
+  up for nominal headroom — `PathKind` is `Copy` and passed by value, so
+  64 points already makes the inline array 512 bytes; the bound is the
+  measured one, and a shape above it degrades honestly as before.
+
+  **Result** (`lo_sd_cshapes`, 186 custGeom shapes, zero prstGeom):
+  score **22.57 -> 14.99**, SSIM **0.6459 -> 0.7733**, spurious
+  30.91% -> 22.32%, mean abs **15.507 -> 10.283**. Group: mean SSIM
+  0.9394 -> **0.9408**, mean abs 8.969 -> **8.913**. **1 of 93** fixtures
+  changed and **zero** regressed — including under the quote-aware
+  attribute-scan fix below, which touches every `extract_own_attr` caller
+  in the module.
+
+  **The count was predicted, then asserted.** Before writing the wiring,
+  all 186 shapes were classified against this slice's scope: 75 contain
+  `arcTo`/`cubicBezTo`/`quadBezTo`, 32 declare multiple `<a:path>`
+  sub-paths, 3 have a second `moveTo`, 3 have fewer than 3 points, and
+  exactly 1 is blocked solely by `at2`. That left 72, and 72 is what
+  landed. `render_e2e.rs`'s
+  `b9_guide_evaluator_resolves_the_predicted_custom_polygons_on_cshapes`
+  asserts that exact number against the real file, so a materially
+  different count fails rather than being quietly accepted.
+
+  **Two real bugs found while wiring, the second worse than the first**:
+  1. `extract_own_attr` scanned for the first `>` **or `/`** without
+     regard to quoting. B.9 formulas live in attribute values and are
+     full of both (`fmla="*/ w 4 5"`), so the tag was truncated
+     mid-value and the attribute failed to extract at all. Replaced with
+     a quote-aware `find_attrs_end`, matching the equivalent helper
+     `crate::theme` already had.
+  2. `read_gd_list` returned `None` for *both* "section absent" and
+     "section present but unparseable", and the caller treated `None` as
+     absent — so a guide list that failed to parse was **silently
+     skipped**, leaving later points naming guides nothing had defined.
+     That is the dangerous shape of bug: it degrades to a plausible
+     wrong answer rather than an obvious failure. Absent now yields an
+     empty list; unparseable fails the whole shape.
+
+  **Method note worth generalising**: two separate census errors this
+  session were matchers that under-matched *silently* — one read
+  `<a:pathLst>` as `<a:path>`, one used a character class with no digits
+  so every op with a digit in its name (`at2`, `sat2`, `cat2`) was
+  dropped rather than counted, which produced a confidently wrong "these
+  ops are never used" claim. The fix that caught both, and then caught a
+  namespace-prefix slip minutes later, is a **completeness assertion**:
+  count what the matcher matched against the raw number of occurrences
+  and fail loudly on a mismatch. Cheap, and it turns a silent wrong
+  answer into a loud one.
+
+  **Seam left deliberately for Group 1**: `arcTo`/`cubicBezTo`/
+  `quadBezTo` are not implemented here. That is 75 of `cshapes`'s 186 and
+  the single largest remaining blocker, and Group 1 owns the
+  arc-flattening machinery (built for `pie`/`donut`/`frame`), so curve
+  support should compose onto this evaluator rather than being invented
+  twice. The evaluator already resolves every coordinate such a path
+  needs; only the segment types are missing.
+  `lo_oox_tdf144742_funnel` — Group 1's fixture — is **unchanged** by
+  this work, confirmed by re-rank: its `custGeom` half authors 2 `moveTo`
+  and 3 `arcTo`, so it is blocked by both curves and multi-sub-path and
+  this slice cannot touch it. No cross-group interference.
+
+  **Next scoped follow-on** (not folded in here, deliberately): multiple
+  `<a:path>` sub-paths, worth 32 more shapes on this fixture and
+  independent of Group 1's curve work.
 - **Hundred-forty-fourth run** (branch `fleet/group2`): **no code change
   — a sized triage.** `lo_sd_cshapes` (score 22.57, the worst SSIM left
   in this group at 0.6459 with 99.34% coverage) is the **App K B.9
