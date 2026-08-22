@@ -1023,8 +1023,26 @@ pub struct ResolvedParagraphAlign {
     /// side. Resolved together with it (one authored concept: the
     /// paragraph's own horizontal content box) so the box can never come
     /// out asymmetric, which would be a worse render than honoring
-    /// neither. Same direct-only scope.
+    /// neither. Resolved through the same chain.
     pub margin_r_emu: i64,
+    /// This paragraph's own `a:pPr@indent` in EMU — the **first line's**
+    /// extra offset relative to [`Self::margin_l_emu`] (ECMA-376
+    /// §21.1.2.2.7). Negative is the overwhelmingly common case: a
+    /// *hanging* indent, where the first line (which is where a bullet
+    /// goes) starts `indent` EMU to the LEFT of the paragraph's own left
+    /// margin, and the wrapped continuation lines start at `marL`.
+    ///
+    /// Consumed by [`crate::render`]'s own bullet pass to place the
+    /// bullet mark at `marL + indent`, which is exactly where PowerPoint
+    /// puts it. Real fixture, measured to the pixel on
+    /// `Test_Examples/pptx/poi_60810.pptx` slide1 (960x540, 9525 EMU/px,
+    /// body placeholder at `off.x=534391` with the default `lIns=91440`):
+    /// its master `p:bodyStyle` authors `lvl1pPr marL="342900"
+    /// indent="-342900"` and `lvl2pPr marL="742950" indent="-285750"`, so
+    /// level-0 bullets belong at `marL+indent = 0` (65.7px) and level-1
+    /// bullets at `457200` (113.7px). The real PowerPoint export puts
+    /// them at 67px and 114px respectively.
+    pub indent_emu: i64,
 }
 
 /// Resolve every shape's own every-paragraph `a:pPr@algn` — see
@@ -1070,13 +1088,14 @@ fn resolve_shape_paragraph_aligns(shape: &Shape) -> Vec<ResolvedParagraphAlign> 
                 .as_ref()
                 .and_then(|p| p.align)
                 .unwrap_or(AlignKind::Left);
-            let (margin_l_emu, margin_r_emu) = para_margins_emu(para);
+            let (margin_l_emu, margin_r_emu, indent_emu) = para_margins_emu(para);
             Some(ResolvedParagraphAlign {
                 shape_id: shape.id,
                 paragraph_index,
                 align,
                 margin_l_emu,
                 margin_r_emu,
+                indent_emu,
             })
         })
         .collect()
@@ -1088,9 +1107,13 @@ fn resolve_shape_paragraph_aligns(shape: &Shape) -> Vec<ResolvedParagraphAlign> 
 /// scope (direct only) and for why the pair resolves as one unit. Shared
 /// by [`resolve_shape_paragraph_aligns`] and its `_with_chain` sibling so
 /// the two entry points can never disagree on the margin.
-fn para_margins_emu(para: &Paragraph) -> (i64, i64) {
-    para.props.as_ref().map_or((0, 0), |p| {
-        (p.margin_l.unwrap_or(0), p.margin_r.unwrap_or(0))
+fn para_margins_emu(para: &Paragraph) -> (i64, i64, i64) {
+    para.props.as_ref().map_or((0, 0, 0), |p| {
+        (
+            p.margin_l.unwrap_or(0),
+            p.margin_r.unwrap_or(0),
+            p.indent.unwrap_or(0),
+        )
     })
 }
 
@@ -1244,13 +1267,61 @@ fn resolve_shape_paragraph_aligns_with_chain(
                     // real non-placeholder fixture bug this closes.
                     .or_else(|| presentation_tree.and_then(|pt| default_text_style_algn(pt, level)))
                     .unwrap_or(AlignKind::Left);
-            let (margin_l_emu, margin_r_emu) = para_margins_emu(para);
+            // `@marL`/`@marR`/`@indent` walk the **same five tiers** as
+            // `align` just above, closest-wins: the paragraph's own
+            // `a:pPr`, then this shape's own `a:lstStyle/a:lvlNpPr`, then
+            // the matching layout/master placeholder shape's own
+            // `a:lstStyle`, then the master `p:txStyles` entry for this
+            // placeholder type, then `p:defaultTextStyle`. Each attribute
+            // falls through independently (an `a:lvlNpPr` that exists but
+            // says nothing about `@marL` must not pin it) -- see
+            // [`lst_style_lvl_attr_emu`]. They resolve one-by-one rather
+            // than as a unit because a real `a:lvlNpPr` routinely authors
+            // `marL`+`indent` and no `marR`, and treating the missing one
+            // as "stop the walk" would zero a margin an outer tier does
+            // define.
+            let resolve_attr_emu = |attr: &str, attr_bytes: &[u8], direct: Option<i64>| {
+                direct
+                    .or_else(|| lst_style_lvl_attr_emu(&body.unknown, level, attr))
+                    .or_else(|| {
+                        shape.ph.as_ref().and_then(|ph| {
+                            xenon_layout::placeholder::resolve_placeholder_property(
+                                ph,
+                                layout_tree,
+                                master_shape_tree,
+                                |candidate| {
+                                    lst_style_lvl_attr_emu(
+                                        &candidate.body.as_ref()?.unknown,
+                                        level,
+                                        attr,
+                                    )
+                                },
+                            )
+                            .map(|(v, _level)| v)
+                        })
+                    })
+                    .or_else(|| {
+                        shape.ph.as_ref().zip(master_tree).and_then(|(ph, mt)| {
+                            master_tx_style_attr_emu(mt, ph.ph_type.as_deref(), level, attr_bytes)
+                        })
+                    })
+                    .or_else(|| {
+                        presentation_tree
+                            .and_then(|pt| default_text_style_attr_emu(pt, level, attr_bytes))
+                    })
+                    .unwrap_or(0)
+            };
+            let direct = para.props.as_ref();
+            let margin_l_emu = resolve_attr_emu("marL", b"marL", direct.and_then(|p| p.margin_l));
+            let margin_r_emu = resolve_attr_emu("marR", b"marR", direct.and_then(|p| p.margin_r));
+            let indent_emu = resolve_attr_emu("indent", b"indent", direct.and_then(|p| p.indent));
             Some(ResolvedParagraphAlign {
                 shape_id: shape.id,
                 paragraph_index,
                 align,
                 margin_l_emu,
                 margin_r_emu,
+                indent_emu,
             })
         })
         .collect()
@@ -1659,6 +1730,17 @@ fn lst_style_lvl_span(body_bag: &UnknownBag, level: u8) -> Option<(&str, usize, 
 fn lst_style_lvl_algn(body_bag: &UnknownBag, level: u8) -> Option<AlignKind> {
     let (text, start, _end) = lst_style_lvl_span(body_bag, level)?;
     extract_own_attr(text, start, "algn").and_then(|s| align_kind_from_str(&s))
+}
+
+/// A bag-preserved `a:lstStyle`'s own `a:lvlNpPr@`*attr* at `level`,
+/// parsed as EMU — [`lst_style_lvl_algn`]'s numeric sibling, used for
+/// `@marL`/`@marR`/`@indent`. Same attribute-level-fallthrough posture:
+/// a level entry that exists but does not carry this particular
+/// attribute resolves `None`, letting the walk continue outward rather
+/// than pinning the value at that tier.
+fn lst_style_lvl_attr_emu(body_bag: &UnknownBag, level: u8, attr: &str) -> Option<i64> {
+    let (text, start, _end) = lst_style_lvl_span(body_bag, level)?;
+    extract_own_attr(text, start, attr)?.parse().ok()
 }
 
 /// A bag-preserved `a:lstStyle`'s own `a:lvlNpPr/a:defRPr@sz` at `level`
@@ -2925,6 +3007,35 @@ fn master_tx_style_algn(
         .and_then(align_kind_from_str)
 }
 
+/// [`master_tx_style_algn`]'s numeric sibling: the master `p:txStyles`
+/// entry's own `a:lvlNpPr@`*attr* at `level`, parsed as EMU. Used for
+/// `@marL`/`@marR`/`@indent`.
+///
+/// **The real, pixel-verified gap this tier closes**:
+/// `Test_Examples/pptx/poi_60810.pptx` slide1's body paragraphs author no
+/// `a:pPr@marL` at all, and neither its slide nor its slideLayout4
+/// content placeholder carries an `a:lstStyle` saying anything about
+/// margins -- the indentation lives solely in `slideMaster1.xml`'s own
+/// `<p:bodyStyle><a:lvl1pPr marL="342900" indent="-342900">` /
+/// `<a:lvl2pPr marL="742950" indent="-285750">`. Without this tier every
+/// bulleted line rendered flush at the shape's own text inset.
+fn master_tx_style_attr_emu(
+    master_tree: &RawTree,
+    ph_type: Option<&str>,
+    level: u8,
+    attr: &[u8],
+) -> Option<i64> {
+    let lvl_node = master_tx_style_lvl_node(master_tree, ph_type, level)?;
+    let RawKind::Element { attrs, .. } = &master_tree.node(lvl_node).kind else {
+        return None;
+    };
+    attrs
+        .iter()
+        .find(|a| a.name.as_slice() == attr)
+        .and_then(|a| std::str::from_utf8(&a.value_raw).ok())
+        .and_then(|s| s.parse().ok())
+}
+
 /// The master `p:txStyles` chain's own paragraph-BULLET tier — the real,
 /// pixel-verified gap `Test_Examples/pptx/poi_2411-Performance_Up.pptx`
 /// slide13's own three body paragraphs expose: no `a:pPr` at all on any of
@@ -3060,6 +3171,30 @@ fn default_text_style_algn(presentation_tree: &RawTree, level: u8) -> Option<Ali
         .find(|a| a.name.as_slice() == b"algn")
         .and_then(|a| std::str::from_utf8(&a.value_raw).ok())
         .and_then(align_kind_from_str)
+}
+
+/// [`default_text_style_algn`]'s numeric sibling -- `p:defaultTextStyle`'s
+/// own `a:lvlNpPr@`*attr* at `level`, parsed as EMU. ECMA's terminal
+/// tier for `@marL`/`@marR`/`@indent`, tried for every shape (placeholder
+/// or not), same as its alignment counterpart.
+fn default_text_style_attr_emu(
+    presentation_tree: &RawTree,
+    level: u8,
+    attr: &[u8],
+) -> Option<i64> {
+    let root = presentation_tree.root_index();
+    let default_text_style =
+        find_first_by_local_name(presentation_tree, root, b"defaultTextStyle")?;
+    let lvl_tag = lvl_ppr_tag(level);
+    let lvl_node = find_first_by_local_name(presentation_tree, default_text_style, &lvl_tag)?;
+    let RawKind::Element { attrs, .. } = &presentation_tree.node(lvl_node).kind else {
+        return None;
+    };
+    attrs
+        .iter()
+        .find(|a| a.name.as_slice() == attr)
+        .and_then(|a| std::str::from_utf8(&a.value_raw).ok())
+        .and_then(|s| s.parse().ok())
 }
 
 /// [`default_text_style_algn`]'s own text-SIZE sibling -- the

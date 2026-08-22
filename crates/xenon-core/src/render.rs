@@ -3129,6 +3129,16 @@ fn build_glyph_runs(
         let align = resolved_paragraph_align(shape_id, paragraph_index, paragraph_aligns);
         let (para_mar_l_emu, para_mar_r_emu) =
             resolved_paragraph_margins(shape_id, paragraph_index, paragraph_aligns);
+        // Only an UNBULLETED paragraph's own first line takes `@indent`
+        // directly; a bulleted one's text is tabbed to `marL` while the
+        // bullet mark itself takes `marL + indent` (applied in the bullet
+        // pass below). See `paragraph_paints_a_bullet` for the fixture.
+        let para_first_line_indent_emu =
+            if paragraph_paints_a_bullet(shape_id, paragraph_index, paragraph_bullets) {
+                0
+            } else {
+                resolved_paragraph_indent(shape_id, paragraph_index, paragraph_aligns)
+            };
         let shape_width_emu = scene
             .shapes
             .iter()
@@ -3182,6 +3192,7 @@ fn build_glyph_runs(
                                 insets,
                                 para_mar_l_emu,
                                 para_mar_r_emu,
+                                if idx == 0 { para_first_line_indent_emu } else { 0 },
                             );
                             let line_index = next_line_index;
                             for (id, mut glyph_run) in line_entries {
@@ -3213,6 +3224,7 @@ fn build_glyph_runs(
                             insets,
                             para_mar_l_emu,
                             para_mar_r_emu,
+                            para_first_line_indent_emu,
                         );
                         for (id, mut glyph_run) in line_entries {
                             glyph_run.line_index = line_index;
@@ -3240,6 +3252,7 @@ fn build_glyph_runs(
                                 insets,
                                 para_mar_l_emu,
                                 para_mar_r_emu,
+                                if idx == 0 { para_first_line_indent_emu } else { 0 },
                             );
                             let line_index = next_line_index;
                             for (id, mut glyph_run) in line_entries {
@@ -3259,6 +3272,7 @@ fn build_glyph_runs(
                             insets,
                             para_mar_l_emu,
                             para_mar_r_emu,
+                            para_first_line_indent_emu,
                         );
                         let (id, mut glyph_run) = single.remove(0);
                         glyph_run.line_index = next_line_index;
@@ -3664,7 +3678,33 @@ fn build_glyph_runs(
         // *text-relative* offset to them would place it somewhere
         // uncorrelated with where the text the bullet marks actually
         // starts, not somewhere more correct).
-        let bullet_line_start_offset_emu = reference_line_start_offset_emu - bullet_sz_emu;
+        // ECMA-376 §21.1.2.2.7's real hanging-indent model: the bullet
+        // mark belongs at `marL + indent`, and the paragraph's own text
+        // at `marL`. `reference_line_start_offset_emu` is already
+        // `insets.l + marL` (see `apply_paragraph_alignment`), so adding
+        // this paragraph's own (typically negative) `@indent` lands the
+        // bullet exactly where PowerPoint puts it.
+        //
+        // Measured on `Test_Examples/pptx/poi_60810.pptx` slide1
+        // (960x540, 9525 EMU/px, body placeholder `off.x=534391`, default
+        // `lIns=91440`): its master `p:bodyStyle` authors `lvl1pPr
+        // marL="342900" indent="-342900"` and `lvl2pPr marL="742950"
+        // indent="-285750"`, putting level-0 bullets at `marL+indent = 0`
+        // (65.7px) and level-1 at `457200` (113.7px). The real PowerPoint
+        // export has them at 67px and 114px.
+        //
+        // With no authored `@indent` anywhere in the chain the old
+        // one-em-to-the-left heuristic still applies, unchanged -- it is
+        // a reasonable "bullet plus breathing room" guess precisely when
+        // the document says nothing, and every deck that authored no
+        // indent renders exactly as it did before.
+        let bullet_indent_emu =
+            resolved_paragraph_indent(pb.shape_id, pb.paragraph_index, paragraph_aligns);
+        let bullet_line_start_offset_emu = if bullet_indent_emu == 0 {
+            reference_line_start_offset_emu - bullet_sz_emu
+        } else {
+            reference_line_start_offset_emu + bullet_indent_emu
+        };
         out.push((
             pb.shape_id,
             GlyphRunPaint {
@@ -3812,6 +3852,49 @@ fn resolved_paragraph_margins(
         .map_or((0, 0), |a| (a.margin_l_emu, a.margin_r_emu))
 }
 
+/// Whether this paragraph will actually paint a bullet mark -- the same
+/// condition the bullet pass itself applies (`a:buChar` with a non-empty
+/// glyph; `a:buNone`/`a:buAutoNum`/absent all paint nothing).
+///
+/// Needed because ECMA-376 §21.1.2.2.7's `@indent` shifts a paragraph's
+/// **first line**, and which glyph that first line starts with depends on
+/// the bullet: a *bulleted* paragraph puts the bullet mark at
+/// `marL + indent` and tabs its own text to `marL`, while an *unbulleted*
+/// one simply starts its own first line at `marL + indent`.
+///
+/// Getting this wrong is visible: `Test_Examples/pptx/poi_60810.pptx`
+/// slide1's "Purpose:"/"Outcomes:"/"Structure:" paragraphs each author
+/// `<a:buNone/>` while inheriting `marL="342900" indent="-342900"` from
+/// the master `p:bodyStyle`, so PowerPoint renders them flush at
+/// `marL+indent = 0` (measured x=67px) -- not at `marL` (x=102px), which
+/// is where they landed when this distinction was missing.
+fn paragraph_paints_a_bullet(
+    shape_id: ObjectId,
+    paragraph_index: u32,
+    paragraph_bullets: &[ResolvedParagraphBullet],
+) -> bool {
+    paragraph_bullets.iter().any(|pb| {
+        pb.shape_id == shape_id
+            && pb.paragraph_index == paragraph_index
+            && matches!(pb.kind, Some(BulletKind::Char(ref g)) if !g.is_empty())
+    })
+}
+
+/// This paragraph's own resolved `a:pPr@indent` in EMU, `0` when it has
+/// no entry -- [`resolved_paragraph_margins`]' first-line sibling. See
+/// [`ResolvedParagraphAlign::indent_emu`] for the semantics and the real
+/// fixture's own measured bullet positions.
+fn resolved_paragraph_indent(
+    shape_id: ObjectId,
+    paragraph_index: u32,
+    paragraph_aligns: &[ResolvedParagraphAlign],
+) -> i64 {
+    paragraph_aligns
+        .iter()
+        .find(|a| a.shape_id == shape_id && a.paragraph_index == paragraph_index)
+        .map_or(0, |a| a.indent_emu)
+}
+
 /// Set every entry's own [`GlyphRunPaint::line_start_offset_emu`] from one
 /// fully assembled **line**'s own resolved [`AlignKind`] and the owning
 /// shape's own resolved width — `entries` is every [`GlyphRunPaint`] that
@@ -3868,6 +3951,7 @@ fn apply_paragraph_alignment(
     insets: TextInsets,
     margin_l_emu: i64,
     margin_r_emu: i64,
+    first_line_indent_emu: i64,
 ) {
     // Every line starts at the shape's own left text inset PLUS this
     // paragraph's own `a:pPr@marL` left indent, whatever its alignment --
@@ -3884,7 +3968,13 @@ fn apply_paragraph_alignment(
     // the left offset the real PowerPoint export shows and exactly what
     // this engine was missing (measured pre-fix: PowerPoint's own white
     // glyphs start at column 66 of the shape, ours at column 0).
-    let left_emu = insets.l + margin_l_emu;
+    // `first_line_indent_emu` is this paragraph's own `@indent` when this
+    // line is its FIRST and it paints no bullet, and `0` otherwise -- the
+    // caller decides (see `paragraph_paints_a_bullet`), since only it
+    // knows the line's position within the paragraph. Wrapped
+    // continuation lines always start at `marL`, which is why this cannot
+    // simply be folded into `margin_l_emu`.
+    let left_emu = insets.l + margin_l_emu + first_line_indent_emu;
     for (_, g) in entries.iter_mut() {
         g.line_start_offset_emu = left_emu;
     }
@@ -5595,6 +5685,7 @@ mod build_glyph_runs_wrapping_tests {
             align: AlignKind::Justify,
             margin_l_emu: 0,
             margin_r_emu: 0,
+            indent_emu: 0,
         }];
 
         let glyph_runs = build_glyph_runs(
@@ -5948,6 +6039,7 @@ mod build_glyph_runs_wrapping_tests {
             align: AlignKind::Center,
             margin_l_emu: 0,
             margin_r_emu: 0,
+            indent_emu: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 1);
@@ -5982,6 +6074,7 @@ mod build_glyph_runs_wrapping_tests {
             align: AlignKind::Left,
             margin_l_emu: 635_000,
             margin_r_emu: 0,
+            indent_emu: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 1);
@@ -6009,6 +6102,7 @@ mod build_glyph_runs_wrapping_tests {
             align: AlignKind::Center,
             margin_l_emu: mar_l,
             margin_r_emu: mar_r,
+            indent_emu: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 1);
@@ -6041,6 +6135,7 @@ mod build_glyph_runs_wrapping_tests {
                 align,
                 margin_l_emu: 0,
                 margin_r_emu: 0,
+                indent_emu: 0,
             }];
             let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
             let expected = match align {
@@ -6068,6 +6163,7 @@ mod build_glyph_runs_wrapping_tests {
             align: AlignKind::Right,
             margin_l_emu: 0,
             margin_r_emu: 0,
+            indent_emu: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 1);
@@ -6093,6 +6189,7 @@ mod build_glyph_runs_wrapping_tests {
             align: AlignKind::Left,
             margin_l_emu: 0,
             margin_r_emu: 0,
+            indent_emu: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run.clone()], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs[0].1.line_start_offset_emu, 0);
@@ -6131,6 +6228,7 @@ mod build_glyph_runs_wrapping_tests {
             align: AlignKind::Center,
             margin_l_emu: 0,
             margin_r_emu: 0,
+            indent_emu: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 2);
@@ -6172,6 +6270,7 @@ mod build_glyph_runs_wrapping_tests {
             align: AlignKind::Right,
             margin_l_emu: 0,
             margin_r_emu: 0,
+            indent_emu: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run0, run1], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 2);
@@ -6281,6 +6380,7 @@ mod build_glyph_runs_wrapping_tests {
             align: AlignKind::Center,
             margin_l_emu: 0,
             margin_r_emu: 0,
+            indent_emu: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &empty_scene);
         assert_eq!(
@@ -6315,6 +6415,7 @@ mod build_glyph_runs_wrapping_tests {
             align: AlignKind::Center,
             margin_l_emu: 0,
             margin_r_emu: 0,
+            indent_emu: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         let offset = glyph_runs
@@ -6348,6 +6449,7 @@ mod build_glyph_runs_wrapping_tests {
             align: AlignKind::Justify,
             margin_l_emu: 0,
             margin_r_emu: 0,
+            indent_emu: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run.clone()], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 1);
@@ -6392,6 +6494,7 @@ mod build_glyph_runs_wrapping_tests {
             align: AlignKind::Justify,
             margin_l_emu: 0,
             margin_r_emu: 0,
+            indent_emu: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 2, "must wrap into exactly two lines");
@@ -7006,6 +7109,95 @@ mod build_glyph_runs_wrapping_tests {
     // -- `a:buChar` bullets (Char kind only; AutoNum/None/absent stay
     // unpainted, a documented narrower-than-ECMA first slice -- see
     // `build_glyph_runs`'s own doc comment above its bullet-painting pass) --
+
+    /// ECMA-376 §21.1.2.2.7 hanging indent, BULLETED case: the mark goes
+    /// at `marL + indent` while the paragraph's own TEXT stays at `marL`.
+    /// Uses the real `poi_60810.pptx` master values (`marL=342900`,
+    /// `indent=-342900`), which put the mark at 0.
+    #[test]
+    fn build_glyph_runs_places_a_bulleted_paragraphs_mark_at_mar_l_plus_indent() {
+        let shape_id = ObjectId::from_key("hanging_bulleted#1");
+        let run = run_with_text(shape_id, 0, 0, "Bulleted line", 1600);
+        let scene = scene_with_shape_width(shape_id, 9_144_000);
+        let aligns = [ResolvedParagraphAlign {
+            shape_id,
+            paragraph_index: 0,
+            align: AlignKind::Left,
+            margin_l_emu: 342_900,
+            margin_r_emu: 0,
+            indent_emu: -342_900,
+        }];
+        let bullets = [char_bullet_for(shape_id, 0, "•")];
+        let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &bullets, &scene);
+        assert_eq!(glyph_runs.len(), 2, "one text entry + one bullet entry");
+        let text = glyph_runs.iter().max_by_key(|(_, g)| g.glyphs.len()).expect("text");
+        let bullet = glyph_runs.iter().min_by_key(|(_, g)| g.glyphs.len()).expect("bullet");
+        assert_eq!(
+            text.1.line_start_offset_emu, 342_900,
+            "a BULLETED paragraph's own text is tabbed to marL, not marL+indent"
+        );
+        assert_eq!(
+            bullet.1.line_start_offset_emu, 0,
+            "and its bullet mark sits at marL+indent (342900 + -342900)"
+        );
+    }
+
+    /// Same authored margins, UNBULLETED: the paragraph's own first line
+    /// itself takes the indent. This is the case that regressed when
+    /// `@indent` was first wired for bullets only -- `poi_60810.pptx`'s
+    /// "Purpose:"/"Outcomes:"/"Structure:" paragraphs each carry
+    /// `<a:buNone/>` and must render flush at `marL+indent` (measured
+    /// x=67px in the real export), not at `marL` (x=102px).
+    #[test]
+    fn build_glyph_runs_applies_indent_to_an_unbulleted_paragraphs_first_line() {
+        let shape_id = ObjectId::from_key("hanging_unbulleted#1");
+        let run = run_with_text(shape_id, 0, 0, "Purpose:", 1600);
+        let scene = scene_with_shape_width(shape_id, 9_144_000);
+        let aligns = [ResolvedParagraphAlign {
+            shape_id,
+            paragraph_index: 0,
+            align: AlignKind::Left,
+            margin_l_emu: 342_900,
+            margin_r_emu: 0,
+            indent_emu: -342_900,
+        }];
+        let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
+        assert_eq!(glyph_runs.len(), 1);
+        assert_eq!(
+            glyph_runs[0].1.line_start_offset_emu, 0,
+            "an UNBULLETED paragraph's first line starts at marL+indent"
+        );
+        assert_ne!(
+            glyph_runs[0].1.line_start_offset_emu, 342_900,
+            "marL alone is the exact wrong answer this test pins against"
+        );
+    }
+
+    /// A zero `@indent` must reproduce the previous behaviour exactly --
+    /// including the bullet pass's own one-em-to-the-left heuristic, which
+    /// still applies precisely when the document authors no indent.
+    #[test]
+    fn build_glyph_runs_zero_indent_keeps_the_previous_bullet_heuristic() {
+        let shape_id = ObjectId::from_key("no_indent_heuristic#1");
+        let run = run_with_text(shape_id, 0, 0, "Line", 1600);
+        let scene = scene_with_shape_width(shape_id, 9_144_000);
+        let aligns = [ResolvedParagraphAlign {
+            shape_id,
+            paragraph_index: 0,
+            align: AlignKind::Left,
+            margin_l_emu: 0,
+            margin_r_emu: 0,
+            indent_emu: 0,
+        }];
+        let bullets = [char_bullet_for(shape_id, 0, "•")];
+        let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &bullets, &scene);
+        let bullet = glyph_runs.iter().min_by_key(|(_, g)| g.glyphs.len()).expect("bullet");
+        assert_eq!(
+            bullet.1.line_start_offset_emu,
+            -(1600i64 * 127),
+            "with no authored indent the bullet keeps its one-em offset"
+        );
+    }
 
     fn char_bullet_for(shape_id: ObjectId, paragraph_index: u32, glyph: &str) -> ResolvedParagraphBullet {
         ResolvedParagraphBullet {

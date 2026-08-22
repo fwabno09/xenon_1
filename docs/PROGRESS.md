@@ -4,6 +4,103 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-forty-fifth run** (branch `fleet/group3`, fidelity-fleet
+  worktree off `57a6fb3`): `a:pPr@marL`/`@marR`/`@indent` now walk the
+  **full five-tier placeholder chain**, and `@indent` implements ECMA-376
+  §21.1.2.2.7's real hanging-indent model. The Hundred-forty-third run
+  landed these attributes direct-only and recorded the chain as
+  deliberately unwalked; this is that promised follow-up.
+
+  **The bug**: `Test_Examples/pptx/poi_60810.pptx` slide1's body
+  paragraphs author no `a:pPr@marL` at all, and neither the slide nor
+  slideLayout4's content placeholder says anything about margins. The
+  indentation lives solely in `slideMaster1.xml`'s own `<p:bodyStyle>
+  <a:lvl1pPr marL="342900" indent="-342900">` / `<a:lvl2pPr
+  marL="742950" indent="-285750">`, so every bulleted line rendered flush
+  at the shape's own text inset.
+
+  **Pixel model, derived from the raw EMU and then verified**: at 960x540
+  on a 9144000-EMU slide (9525 EMU/px), with the body placeholder at
+  `off.x=534391` and the default `lIns=91440`, text origin is 65.7px.
+  ECMA puts a bulleted paragraph's MARK at `marL+indent` and its TEXT at
+  `marL`; an unbulleted paragraph's own first line starts at
+  `marL+indent`. So level-0 marks belong at 0 (65.7px) and level-1 marks
+  at `742950-285750 = 457200` (113.7px). The real PowerPoint export has
+  them at **67px** and **114px**. Post-fix Xenon renders 67 and 115.
+  Measured across all ten text lines, horizontal error went from
+  `dx = 0/0/0/+35/0/-66/-66/-66/+35/0` to `|dx| <= 1` on **every** line.
+
+  **Fix**: `crates/xenon-core/src/text.rs` adds `lst_style_lvl_attr_emu`,
+  `master_tx_style_attr_emu` and `default_text_style_attr_emu` (numeric
+  siblings of the existing `..._algn` readers) and resolves `marL`/`marR`/
+  `indent` through the same five tiers `align` already walked -- direct
+  `a:pPr`, the shape's own `a:lstStyle`, the layout/master placeholder
+  shape's `a:lstStyle`, the master `p:txStyles`, then
+  `p:defaultTextStyle`. Each attribute falls through **independently**: a
+  real `a:lvlNpPr` routinely authors `marL`+`indent` and no `marR`, and
+  treating the missing one as "stop the walk" would zero a margin an
+  outer tier does define. `indent_emu` joins `ResolvedParagraphAlign`.
+  `crates/xenon-core/src/render.rs` adds `paragraph_paints_a_bullet` and
+  `resolved_paragraph_indent`, places the bullet mark at
+  `marL + indent`, and gives `apply_paragraph_alignment` a
+  `first_line_indent_emu` the caller supplies only for a paragraph's own
+  first line **and** only when it paints no bullet.
+
+  **A regression this run introduced and then caught by measuring**: the
+  first attempt applied `@indent` to the bullet only, so
+  `poi_60810.pptx`'s "Purpose:"/"Outcomes:"/"Structure:" paragraphs --
+  each `<a:buNone/>` but inheriting `marL=342900 indent=-342900` -- moved
+  RIGHT to x=102px while PowerPoint keeps them at x=67px. Re-measuring
+  every line's own first-ink x is what exposed it (their `dx` went from 0
+  to +35). ECMA applies `@indent` to a paragraph's first line generally;
+  the bullet is merely what occupies that line when there is one. Fixed
+  by splitting the two cases, and both are now pinned by their own tests.
+
+  **Result -- four fixtures improved, no meaningful regression**:
+  `poi_60810` 47.95 -> 46.95 (SSIM 0.8298 -> 0.8339, coverage 20.15% ->
+  21.66%, mean abs 10.119 -> 9.941), `poi_bug64693` 36.39 -> 35.38
+  (coverage 34.14% -> 36.39%), `poi_pptx2svg` 30.15 -> 30.00,
+  `poi_ArtisticEffectSample` 9.75 -> 9.63. One fixture moved 0.03 the
+  other way (`poi_ae.ac.uaeu...GeomLec1` 29.05 -> 29.08, SSIM 0.4210 ->
+  0.4205) -- below any threshold worth calling a regression, disclosed
+  rather than rounded away. Group mean over all 74: SSIM 0.9171 ->
+  0.9172, coverage 75.89% -> 75.95%, mean abs 6.578 -> 6.573.
+
+  **Why `poi_60810`'s score barely moved, stated plainly**: its horizontal
+  placement is now pixel-exact on all ten lines, but its **vertical**
+  placement is not, and vertical error is what destroys ink overlap.
+  Measured per line, `dy` runs 0, -6, -16, -23, -24, -29, -33, -47, -52 --
+  a drift that exceeds a whole line height by mid-slide, so coverage
+  cannot rise much however good the horizontal is. The cause is already
+  identified and is a **different property category**: that master's
+  `p:bodyStyle` authors `<a:spcBef><a:spcPct val="20000"/></a:spcBef>`,
+  and `resolve_slide_paragraph_spacing(tree)` takes only a `ShapeTree` --
+  it has no layout/master/presentation parameters at all, so it reads only
+  direct `a:pPr/a:spcBef` and never reaches the master tier. Giving
+  spacing the same chain this run gave margins is the obvious next step
+  and is left to its own iteration rather than bundled here.
+
+  **Also visible on this fixture, not attempted**: its title renders
+  regular mixed-case where PowerPoint renders bold ALL-CAPS --
+  slideLayout4's title placeholder and the master `p:titleStyle` both
+  author `<a:defRPr sz="2400" b="1" cap="all"/>`. The `b` half is a
+  placeholder-chain run property; `cap="all"` remains unimplemented
+  engine-wide (see the Hundred-forty-second run's own note on why it
+  deserves its own iteration).
+
+  **Tests**: 3 new unit tests in `crates/xenon-core/src/render.rs` --
+  `build_glyph_runs_places_a_bulleted_paragraphs_mark_at_mar_l_plus_indent`
+  (mark at `marL+indent`, text at `marL`, using the real fixture's own
+  numbers), `build_glyph_runs_applies_indent_to_an_unbulleted_paragraphs_
+  first_line` (with an `assert_ne!` against `marL` alone, the exact wrong
+  answer the intermediate regression produced), and
+  `build_glyph_runs_zero_indent_keeps_the_previous_bullet_heuristic`
+  (a deck authoring no indent renders bit-identically to before).
+  `cargo test -p xenon-core --lib`: **804 passed, 0 failed**.
+  `render_e2e`: 88 passed, 4 failed -- the same four this branch already
+  proved pre-existing by re-running at a pristine `57a6fb3` checkout.
+  `cargo build --workspace` green.
+
 - **Hundred-forty-fourth run** (branch `fleet/group3`, fidelity-fleet
   worktree off `57a6fb3`): ECMA-376 §20.1.6.7's `CT_ObjectStyleDefaults`
   **category split** -- `a:txDef` governs **text boxes**, `a:spDef`
