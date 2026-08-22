@@ -124,14 +124,31 @@
     family's `pin 0`. A `clamp(0, …)` copied from a star arm would let the
     disc vanish; tested at `adj = 0`.
 
-  **Tooling defect found in the shared harness** (not fixed, to avoid
-  disturbing siblings mid-run): `fidelity.py`'s `rank` derives each stem
-  with `os.path.splitext`, which truncates any fixture whose name contains
-  a dot — `poi_aascu.org_workarea_downloadasset.aspx_id=5864_s11` becomes
-  `poi_aascu.org_workarea_downloadasset`, and the row silently lands in
-  "without GT" instead of being measured. Four of this batch's eight
-  fixtures were invisible until I noticed. Worked around by writing list
-  entries with a `.png` suffix; a real fix belongs in `fidelity.py`.
+  **Tooling defect found in the shared harness** — reported, then
+  **corrected by the coordinator, and the correction is the useful part**.
+  My first statement of it was too broad: I said `fidelity.py`'s `rank`
+  truncates *any* fixture whose name contains a dot. It does not.
+  `os.path.splitext` strips only what follows the **last** dot, so a real
+  path is handled correctly
+  (`pptx/poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` →
+  `…aspx_id=5864`). The bug fires only on a **stem list** — an entry with
+  no recognised extension — where the final dot-segment is eaten as if it
+  were one:
+
+      poi_aascu.org_workarea_downloadasset.aspx_id=5864_s21
+        → poi_aascu.org_workarea_downloadasset          WRONG
+
+  So it bit this branch precisely because multi-slide lists carry stems
+  rather than paths, and the row then lands silently in "without GT"
+  instead of being measured — four of this batch's eight fixtures were
+  invisible until I noticed the count. **The narrower trigger is what a
+  successor needs**: passing paths is safe, passing stems is not.
+  `fidelity.py` now has `to_stem()`, which strips only a *known*
+  extension (`.pptx/.pptm/.ppt/.potx/.ppsx/.key/.png`) and otherwise
+  returns the name untouched; verified against both list forms. Four
+  corpus fixtures were affected. This branch's own local workaround
+  (writing list entries with a `.png` suffix) is now redundant but
+  harmless, since `.png` is one of the recognised extensions.
 
 - **Hundred-fifty-fifth run** (branch `fleet/group1`): corpus-wide
   `prstGeom` gap survey — **57 presets implemented, and the remaining
