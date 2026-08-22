@@ -21,7 +21,9 @@ use crate::backend::{
     Rgba8, RgbaBuf, ShadowPaint, SoftEdgePaint, StrokeStyle, TextDecoration, TinySkiaBackend,
 };
 use crate::raster::RasterError;
-use crate::scene::{build_scene_with_kinds_and_scale, paint_order, PathKind, SceneNode};
+use crate::scene::{
+    build_scene_with_kinds_and_scale, paint_order, PathFillMode, PathKind, SceneNode,
+};
 
 /// Render one resolved slide to PNG bytes under the pinned encoder
 /// settings (App K B.10): RGBA8, bit depth 8, filter `None`, compression
@@ -1502,17 +1504,104 @@ fn paint_scene(
                 // (`len < 3`, never produced) would paint nothing, same
                 // "degrade, don't panic" posture as the polygon arm's own
                 // empty-slice fallback.
-                if let Some((pts, n)) = kind.custom_polygon_local_points() {
-                    let points = &pts[..n];
-                    if let Some(image) = &image {
-                        backend.fill_quad_polygon_image(&quad, points, image);
-                    } else if let Some(gradient) = gradient {
-                        backend.fill_quad_polygon_gradient(&quad, points, gradient);
-                    } else if let Some(fill) = fill {
-                        backend.fill_quad_polygon(&quad, points, fill);
-                    }
-                    if let Some(stroke) = stroke {
-                        backend.stroke_quad_polygon(&quad, points, stroke, width_px, style);
+                //
+                // A `<a:pathLst>` may declare **several `<a:path>`
+                // sub-paths**, each an independent overlay with its own
+                // `ST_PathFillMode` and stroke flag, painted in document
+                // order (`crate::scene::CustomContour`'s doc comment has
+                // the measured evidence that this, and not a shared
+                // winding rule, is what several `<a:path>` elements
+                // mean). So this arm loops the contour table instead of
+                // painting one polygon: `cube`'s base plus two shaded
+                // faces plus its stroke-only edge overlay, `bevel`'s
+                // five faces plus its edges, every `callout*`'s body
+                // plus its leader line.
+                if let (Some((pts, n)), Some((contours, n_contours))) = (
+                    kind.custom_polygon_local_points(),
+                    kind.custom_polygon_contours(),
+                ) {
+                    let mut off = 0usize;
+                    for contour in contours.iter().take(n_contours) {
+                        let end = (off + usize::from(contour.len)).min(n);
+                        let points = &pts[off..end];
+                        off = end;
+                        // `fill="none"` contributes no fill at all -- the
+                        // dominant case in real data (45 of the corpus's
+                        // 82 curve-free multi-sub-path contours) and the
+                        // reason these cannot share one winding path.
+                        // The image/gradient paints stay on `Norm` only:
+                        // a shaded overlay of a picture fill has no
+                        // defined meaning here, and no fixture uses one.
+                        match contour.fill {
+                            PathFillMode::None => {}
+                            PathFillMode::Norm => {
+                                if let Some(image) = &image {
+                                    backend.fill_quad_polygon_image(&quad, points, image);
+                                } else if let Some(gradient) = gradient {
+                                    backend.fill_quad_polygon_gradient(&quad, points, gradient);
+                                } else if let Some(fill) = fill {
+                                    backend.fill_quad_polygon(&quad, points, fill);
+                                }
+                            }
+                            PathFillMode::DarkenLess => {
+                                // The one shading mode with a factor
+                                // *measured* from a real PowerPoint
+                                // export in this repo
+                                // (`SMILEY_EYE_DARKEN_LESS_SHADE`).
+                                if let Some(fill) = fill {
+                                    backend.fill_quad_polygon(
+                                        &quad,
+                                        points,
+                                        smiley_eye_fill(fill),
+                                    );
+                                }
+                            }
+                            PathFillMode::Darken
+                            | PathFillMode::Lighten
+                            | PathFillMode::LightenLess => {
+                                // **Disclosed partial.** ECMA-376 gives
+                                // no numeric factor for these three and
+                                // this repo has no measured one yet, so
+                                // they paint as `norm` rather than being
+                                // guessed at -- the silhouette is right
+                                // and the shading is absent, which is
+                                // honest, where an invented factor would
+                                // be a plausible wrong answer. Seven
+                                // contours across the corpus's 24
+                                // paintable multi-sub-path shapes.
+                                if let Some(fill) = fill {
+                                    backend.fill_quad_polygon(&quad, points, fill);
+                                }
+                            }
+                        }
+                        // `stroke="0"`/`stroke="false"` suppresses this
+                        // contour's outline while leaving its fill alone
+                        // -- how `cube`/`bevel` keep their shaded faces
+                        // seamless and draw one deliberate edge overlay
+                        // on top.
+                        if contour.stroke {
+                            if let Some(stroke) = stroke {
+                                if contour.closed {
+                                    backend
+                                        .stroke_quad_polygon(&quad, points, stroke, width_px, style);
+                                } else {
+                                    // An open contour (a callout's leader
+                                    // line) must not draw the closing
+                                    // edge `stroke_quad_polygon` adds.
+                                    // Stroking the vertex run out and
+                                    // back paints exactly the authored
+                                    // polyline and nothing more.
+                                    stroke_open_contour(
+                                        &mut backend,
+                                        &quad,
+                                        points,
+                                        stroke,
+                                        width_px,
+                                        style,
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -3332,6 +3421,49 @@ fn i64_to_f32(v: i64) -> Option<f32> {
 /// linear-sRGB `Shade` op rather than a bespoke darkening formula, so
 /// the color space matches every other shade in this engine.
 const SMILEY_EYE_DARKEN_LESS_SHADE: i64 = 62_500;
+
+/// Stroke an **open** contour — a vertex run that authored no
+/// `a:close`, so its outline must not include the closing edge back to
+/// the start.
+///
+/// Every straight segment is degree-elevated into the exactly-equivalent
+/// cubic (`c1 = p + (q - p)/3`, `c2 = p + 2(q - p)/3`, which reproduces
+/// the segment pointwise, not approximately) and handed to
+/// [`RasterBackend::stroke_quad_curve`] — this engine's existing open
+/// path primitive, already used for `smileyFace`'s mouth and every
+/// `curvedConnector*`, and explicitly never `close()`d
+/// (`crate::backend::quad_curve_path`'s own doc comment). Reusing it is
+/// what keeps this from needing a new backend entry point, and it avoids
+/// the two artifacts an out-and-back closed polygon would introduce: a
+/// miter spike at the far end, and a doubled dash phase on a dashed
+/// stroke.
+///
+/// Fewer than two vertices paints nothing (no segment exists).
+fn stroke_open_contour<B: RasterBackend + ?Sized>(
+    backend: &mut B,
+    quad: &QuadPath,
+    points: &[(f32, f32)],
+    paint: Rgba8,
+    width_px: f32,
+    style: StrokeStyle,
+) {
+    if points.len() < 2 {
+        return;
+    }
+    // `[moveTo, (c1, c2, end)*]` — the exact layout `stroke_quad_curve`
+    // documents. One start plus three entries per segment.
+    let mut cubics: Vec<(f32, f32)> = Vec::with_capacity(1 + 3 * (points.len() - 1));
+    cubics.push(points[0]);
+    for pair in points.windows(2) {
+        let (px, py) = pair[0];
+        let (qx, qy) = pair[1];
+        let (dx, dy) = (qx - px, qy - py);
+        cubics.push((px + dx / 3.0, py + dy / 3.0));
+        cubics.push((px + dx * 2.0 / 3.0, py + dy * 2.0 / 3.0));
+        cubics.push((qx, qy));
+    }
+    backend.stroke_quad_curve(quad, &cubics, paint, width_px, style);
+}
 
 /// `smileyFace`'s eye fill: the shape's own resolved fill, darkened per
 /// [`SMILEY_EYE_DARKEN_LESS_SHADE`]. The fill's own alpha is carried

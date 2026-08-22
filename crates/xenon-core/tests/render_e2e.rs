@@ -10519,26 +10519,57 @@ fn b9_guide_evaluator_resolves_the_predicted_custom_polygons_on_cshapes() {
         .filter(|(_, k)| matches!(k, xenon_raster::scene::PathKind::CustomPolygon { .. }))
         .count();
     assert_eq!(
-        polygons, 72,
-        "B.9 evaluator must resolve the 72 straight-segment custGeom \
-         shapes this fixture's own census predicts (was 12 before it)"
+        polygons, 96,
+        "B.9 evaluator must resolve the 96 straight-segment custGeom \
+         shapes this fixture's own census predicts: 72 before multi-\
+         sub-path support, plus the 24 multi-`<a:path>` shapes it adds. \
+         The remaining 90 are accounted for exactly -- 60 curves, 16 an \
+         unsupported guide op, 10 a filled sub-path with more than one \
+         contour (a real hole, which needs the nonzero-winding fill \
+         built on `fleet/group1`), 3 a single degenerate contour, and 1 \
+         (`actionButtonMovie`, 65 vertices) over the measured capacity"
     );
 
-    // Every resolved polygon must be a real polygon: at least a triangle,
-    // never more than the cap, and never the degenerate all-zero vertex
-    // list an unresolved guide would produce.
+    // Every resolved polygon must be a real polygon: every contour within
+    // the caps, the contour table consistent with the point list, and
+    // never the degenerate all-zero vertex list an unresolved guide would
+    // produce.
     for (_, k) in &kinds {
-        if let xenon_raster::scene::PathKind::CustomPolygon { pts, len } = k {
-            let n = usize::from(*len);
+        let (Some((pts, n)), Some((contours, n_contours))) =
+            (k.custom_polygon_local_points(), k.custom_polygon_contours())
+        else {
+            continue;
+        };
+        assert!(
+            (1..=xenon_raster::scene::CUSTOM_POLYGON_MAX_CONTOURS).contains(&n_contours),
+            "{n_contours} contours is outside the supported range"
+        );
+        let total: usize = contours
+            .iter()
+            .take(n_contours)
+            .map(|c| usize::from(c.len))
+            .sum();
+        assert_eq!(
+            total, n,
+            "the contour table must exactly partition the point list -- a \
+             mismatch means a contour slice would read another's vertices"
+        );
+        for c in contours.iter().take(n_contours) {
             assert!(
-                (3..=xenon_raster::scene::CUSTOM_POLYGON_MAX_POINTS).contains(&n),
-                "polygon with {n} vertices is outside the supported range"
-            );
-            assert!(
-                pts[..n].iter().any(|&(x, y)| x != 0 || y != 0),
-                "an all-zero vertex list means guides silently resolved to \
-                 nothing -- the evaluator must fail the shape instead"
+                c.len >= 2,
+                "a contour with {} vertices paints nothing and must have \
+                 been dropped by the producer",
+                c.len
             );
         }
+        // Stored fractions are all-zero exactly when every local point is
+        // the frame's own (-1, -1) corner; that is what a guide list
+        // resolving to nothing would produce.
+        assert!(
+            pts[..n].iter().any(|&(x, y)| x != -1.0 || y != -1.0),
+            "every vertex collapsed onto one corner -- guides silently \
+             resolved to nothing, and the evaluator must fail the shape \
+             instead of emitting a degenerate outline"
+        );
     }
 }

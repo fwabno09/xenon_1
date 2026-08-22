@@ -4,6 +4,149 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-forty-sixth run** (branch `fleet/group2`, multi-sub-path
+  `a:custGeom`): `lo_sd_cshapes` goes from **72 to 96** resolved shapes —
+  again the number predicted from a census *before* the code was written,
+  and again asserted against the real file.
+
+  **The representation question had the opposite answer to the one
+  assumed.** The ticket came in framed as "several `<a:path>` sub-paths
+  are what `ring_contours`/`fill_quad_polygon_multi` were built for —
+  route them through it". Measured against the real
+  `presetShapeDefinitions.xml`, DrawingML uses the two nesting levels for
+  two different things:
+
+  * **A hole is several `a:moveTo` runs inside ONE `<a:path>`** — filled
+    together under nonzero winding. Every holed preset in the catalogue
+    is authored this way and *only* this way: `donut`, `frame`,
+    `noSmoking` and `funnel` each declare exactly one `<a:path>` carrying
+    2–3 `moveTo`s. That is Group 1's territory, unchanged.
+  * **Several `<a:path>` ELEMENTS are independent overlays**, each with
+    its own `ST_PathFillMode` and stroke flag, painted in document order.
+    `cube`'s four, `bevel`'s six, every `callout*`'s two.
+
+  Routing the second kind through one winding path would have been
+  actively wrong rather than approximate: **45 of the 82 contours** in
+  the curve-free multi-`<a:path>` corpus carry `fill="none"`, and under a
+  shared winding rule each would *subtract* a hole from the sub-path
+  beneath it instead of painting nothing. That is the `blockArc`/`plaque`
+  trap in a new dress and at 45x the scale. The unit that reaches the
+  rasterizer is therefore the **contour**, grouped by sub-path;
+  `CustomContour::sub` preserves the grouping so the winding case can be
+  assembled later without changing the representation.
+
+  **What changed**: `PathKind::CustomPolygon` now carries
+  `{ pts, contours: [CustomContour; 11], n_contours }` instead of
+  `{ pts, len }` — a contour table that partitions one flat point list,
+  each entry recording its sub-path index, `PathFillMode`, stroke flag
+  and whether it authored an `a:close`. `PathKind::custom_polygon_single`
+  builds the one-contour case. The render arm loops the table:
+  `fill="none"` paints no fill, `stroke="0"` paints no outline, and an
+  **open** contour is stroked without a closing edge by degree-elevating
+  its straight segments into the exact cubics `stroke_quad_curve` already
+  takes (this engine's existing open-path primitive, built for
+  `curvedConnector*` and the smiley's mouth) — so no new backend entry
+  point, and none of the miter-spike or doubled-dash-phase artifacts an
+  out-and-back closed polygon would have introduced.
+  `CUSTOM_POLYGON_MAX_CONTOURS` = **11**, the measured catalogue-wide
+  maximum (`bevel`); `CUSTOM_POLYGON_MAX_POINTS` stays 64 — the shippable
+  set's real maximum is 36, so it needed no change.
+
+  **Result** (`lo_sd_cshapes`): score **14.99 -> 13.17**, SSIM
+  **0.7733 -> 0.8028**, coverage 99.12% -> **99.29%**, spurious
+  22.32% -> **20.38%**, mean abs **10.283 -> 9.158**, blur abs
+  9.008 -> **7.967** — every measure improved, no split signal. The
+  fidelity tool's own verdict moved from "structurally similar but
+  visibly off" to "close match". Blast radius was predicted from an XML
+  scan at **5** fixtures (anything with multiple sub-paths, multiple
+  `moveTo`, a non-default `fill`/`stroke`, or an `lnTo` after a `close`);
+  **1 of 95** actually changed and **zero** regressed, the other four
+  being blocked on curves regardless. Group over its 93 measurable
+  fixtures: mean SSIM 0.9408 -> **0.9411**, mean abs 8.913 -> **8.901**,
+  mean diff% 7.232 -> **7.214**, mean coverage 70.70% -> **70.71%** --
+  1 fixture improved, 0 regressed, 92 byte-identical.
+
+  **TWO REAL BUGS, both found by measurement rather than by reading**:
+  1. **`<a:path>`'s `w`/`h` are per-sub-path, not per-shape.** Reading
+     the box once from the first `<a:path>` and applying it to all of
+     them scaled `flowChartInternalStorage`'s two divider lines by 8 —
+     its body is authored in a `w="1" h="1"` box and its dividers in a
+     `w="8" h="8"` one — and painted a line **seven shape-widths long
+     across the slide**. The composite score had already *improved* with
+     that bug present (14.99 -> 13.47); only looking at the render caught
+     it. Box and guide table are now resolved per sub-path, which is what
+     ECMA says and what makes the dividers land at the 1/8 the shape's
+     own `<a:rect l="wd8" t="hd8">` agrees with. Fixing it moved the
+     score a further 13.47 -> 13.17.
+  2. **`a:close` resets the current point to the closed figure's start**,
+     so an `a:lnTo` *after* a `close` is well-formed and opens a new
+     contour there — it is not "ops after close, reject". All six
+     occurrences in this corpus are the `accent*Callout*` accent bar,
+     authored `moveTo P, close, lnTo Q`, meaning the single line P->Q.
+     Treating it as malformed silently cost all six shapes; the
+     census-predicted count came in at 90 instead of 96 until it was
+     fixed, which is exactly what the prediction assertion is for.
+
+  Also corrected in passing: `fill="none"` and `stroke="0"` were
+  previously ignored entirely, so **nine single-`<a:path>` shapes** that
+  declare `fill="none"` were being filled. Both `ST_Boolean` spellings
+  are now accepted — the catalogue writes `stroke="false"`, LibreOffice's
+  own export of that same catalogue writes `stroke="0"`, and matching
+  only one silently strokes 23 contours that must stay unstroked.
+  `fill="darkenLess"` reuses the *measured* PowerPoint-export shade
+  constant `SMILEY_EYE_DARKEN_LESS_SHADE`; `darken`/`lighten`/
+  `lightenLess` are carried through the model faithfully but painted as
+  `norm`, because ECMA gives no numeric factor for them and this repo has
+  no measured one — a disclosed partial rather than an invented number.
+  `bevel` and `cube` now render their true faces.
+
+  **Method note.** The census predictor was calibrated against the
+  shipped code's own asserted baseline of 72 *before* being trusted for
+  the new number. It failed that calibration on the first run (predicting
+  64), because the regex enumerating `guides.rs`'s supported formula ops
+  used a character class that silently dropped `?:` — the same class of
+  under-matching error that cost the previous session twice. Calibrating
+  a predictor against a known-good number is cheaper than reviewing it
+  and catches what review does not.
+
+  **Seam for Group 1, quantified**: **10** shapes in `lo_sd_cshapes` are
+  now blocked *solely* on a filled sub-path with more than one contour —
+  a real hole needing `fill_quad_polygon_multi`, which lives on
+  `fleet/group1` and is deliberately not duplicated here. They are seven
+  `actionButton*` presets plus `frame`, `mathEqual` and
+  `stripedRightArrow`, and they are **rejected**, not approximated: the
+  producer returns `None` so they keep their honest `Rect` fallback,
+  because painting their contours independently would fill the hole solid
+  — a plausible wrong answer. When that primitive is available, the seam
+  is one match arm: group `CustomContour`s by `sub` and hand a filled
+  group to the multi-contour fill. The remaining blockers on this fixture
+  are now 60 curves (Group 1), 16 an unsupported guide op (`at2`/`ln`),
+  those 10 holes, 3 single degenerate contours, and 1
+  (`actionButtonMovie`) at 65 vertices over the 64 capacity.
+
+  **Tests**: 6 new `shape_kind` unit tests (independent sub-paths as
+  separate contours, both `ST_Boolean` stroke spellings, several unfilled
+  contours in one sub-path, a dropped zero-area contour, per-sub-path
+  coordinate boxes, `lnTo` after `close`), two more cases folded into the
+  existing rejection test (a filled multi-contour sub-path, and unknown
+  `fill`/`stroke` tokens), 2 new `scene` tests (single-contour
+  construction and the measured capacities), and a rewritten
+  `custgeom_polygon_e2e` assertion that also pins a plain freeform to
+  exactly one `Norm`, stroked contour. `render_e2e`'s
+  `b9_guide_evaluator_resolves_the_predicted_custom_polygons_on_cshapes`
+  now asserts **96** and additionally that the contour table exactly
+  partitions the point list — a slice running past its own contour would
+  read a neighbour's vertices and still look plausible. core --lib
+  **803/803** (was 797), raster --lib **237/237** (was 235), render_e2e
+  91 passed with the 4 documented pre-existing failures.
+
+  **Pre-existing failures are 7, not 4.** Beyond the four documented
+  `render_e2e` ones, `edit_e2e`'s
+  `real_file_edit_moves_and_resizes_a_shape_…` and
+  `real_file_edit_sets_font_size_…`, and `render_bg_image_e2e`'s
+  `real_world_poi_pptx2svg_slide1_background_blip_fill_…`, also fail —
+  each verified by reverting this change to a patch file and re-running,
+  and each reproducing identically at the unmodified branch tip.
 - **Hundred-forty-fifth run** (branch `fleet/group2`, stages 2-3 of the
   App K B.9 ticket; stage 1 landed the evaluator in `2903a6f`/`888c756`):
   the guide evaluator is now wired into `a:custGeom`, and

@@ -775,17 +775,109 @@ pub enum PathKind {
     /// shared centered `[-1,1]^2` local frame every polygon kind paints
     /// through.
     CustomPolygon {
-        /// The path's own vertices as `(x, y)` fractions of its declared
-        /// `w`/`h` local box, x100_000 (`0..=100_000` for a point inside
-        /// the box; ECMA permits coordinates outside it, carried as-is).
-        /// Only the first `len` entries are meaningful; the rest are
-        /// zero-filled padding.
+        /// Every contour's vertices, concatenated in authored order, as
+        /// `(x, y)` fractions of the declared `w`/`h` local box, x100_000
+        /// (`0..=100_000` for a point inside the box; ECMA permits
+        /// coordinates outside it, carried as-is). Contour `i` occupies
+        /// the run of `contours[i].len` entries starting at the sum of
+        /// every earlier contour's `len`; the rest is zero-filled padding.
         pts: [(i32, i32); CUSTOM_POLYGON_MAX_POINTS],
-        /// How many leading entries of `pts` are real vertices
-        /// (`3..=CUSTOM_POLYGON_MAX_POINTS` by construction — the
+        /// One descriptor per contour, in authored order. Only the first
+        /// `n_contours` entries are meaningful.
+        contours: [CustomContour; CUSTOM_POLYGON_MAX_CONTOURS],
+        /// How many leading entries of `contours` are real
+        /// (`1..=CUSTOM_POLYGON_MAX_CONTOURS` by construction — the
         /// producer rejects degenerate counts).
-        len: u8,
+        n_contours: u8,
     },
+}
+
+/// One contour of a [`PathKind::CustomPolygon`] — a single `a:moveTo`
+/// and the `a:lnTo` run following it, together with the presentation
+/// attributes of the `<a:path>` sub-path it came from.
+///
+/// **Why the contour, not the sub-path, is the unit.** A DrawingML
+/// `<a:pathLst>` nests two levels, and the two mean different things —
+/// measured against the real `presetShapeDefinitions.xml`, not assumed:
+///
+/// * Several `a:moveTo` runs **inside one `<a:path>`** are one path with
+///   several contours, filled together under nonzero winding, i.e. a
+///   **hole**. Every holed preset in the catalogue is authored this way
+///   and only this way — `donut`, `frame`, `noSmoking` and `funnel` each
+///   declare exactly *one* `<a:path>` carrying 2–3 `a:moveTo`s. That is
+///   [`Self::ring_contours`]' territory.
+/// * Several `<a:path>` **elements** are independent overlays, each with
+///   its own [`PathFillMode`] and stroke flag, painted in document order.
+///   `cube`'s four, `bevel`'s six and every `callout*`'s two are this
+///   shape: a base face plus shaded faces plus a stroke-only detail
+///   sub-path. Winding never crosses between them.
+///
+/// Routing the second kind through a single nonzero-winding fill would
+/// be actively wrong, not merely approximate: 45 of the 82 contours in
+/// the curve-free multi-`<a:path>` corpus carry `fill="none"`, and under
+/// one shared winding rule each of those would *subtract* a hole from
+/// the sub-path beneath it instead of painting nothing.
+///
+/// `sub` preserves the grouping that flattening would otherwise lose, so
+/// a filled sub-path with more than one contour can be assembled into a
+/// single winding path later without changing this representation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CustomContour {
+    /// How many of the parent's `pts` entries belong to this contour.
+    pub len: u8,
+    /// Which `<a:path>` sub-path (0-based, authored order) this contour
+    /// came from. Contours sharing a `sub` share a fill.
+    pub sub: u8,
+    /// The owning sub-path's `fill` attribute.
+    pub fill: PathFillMode,
+    /// The owning sub-path's `stroke` attribute — `false` for
+    /// `stroke="0"`/`stroke="false"`, which suppresses this contour's
+    /// outline while leaving its fill alone.
+    pub stroke: bool,
+    /// Whether the contour authored an explicit `a:close`. Filling
+    /// closes implicitly either way; stroking does not, so an open
+    /// contour (a callout's leader line) must not draw a closing edge.
+    pub closed: bool,
+}
+
+/// ECMA-376 `ST_PathFillMode` (`<a:path fill="…">`).
+///
+/// The numeric factors behind the four shading modes are **not in the
+/// standard** — it describes them only qualitatively. Only
+/// [`Self::DarkenLess`] has a factor measured from a real PowerPoint
+/// export in this repo (`crate::render`'s own
+/// `SMILEY_EYE_DARKEN_LESS_SHADE`); the other three are carried through
+/// the model faithfully but painted as [`Self::Norm`] until a measured
+/// factor exists for each, rather than guessed at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PathFillMode {
+    /// `fill="none"` — this sub-path contributes no fill at all. The
+    /// dominant value in the corpus (45 of 82 contours): callout leader
+    /// lines, `cube`/`bevel` edge overlays, `foldedCorner`'s fold.
+    None,
+    /// `fill="norm"`, and the default when the attribute is absent.
+    #[default]
+    Norm,
+    /// `fill="lighten"`.
+    Lighten,
+    /// `fill="lightenLess"`.
+    LightenLess,
+    /// `fill="darken"`.
+    Darken,
+    /// `fill="darkenLess"`.
+    DarkenLess,
+}
+
+impl Default for CustomContour {
+    fn default() -> Self {
+        Self {
+            len: 0,
+            sub: 0,
+            fill: PathFillMode::Norm,
+            stroke: true,
+            closed: false,
+        }
+    }
 }
 
 /// [`PathKind::CustomPolygon`]'s fixed vertex capacity — enough for every
@@ -793,6 +885,19 @@ pub enum PathKind {
 /// with headroom, small enough that `PathKind` (stored per shape in
 /// plain `(ObjectId, PathKind)` tables) stays cheap to copy.
 pub const CUSTOM_POLYGON_MAX_POINTS: usize = 64;
+
+/// [`PathKind::CustomPolygon`]'s fixed contour capacity.
+///
+/// **Measured, not rounded up**, the same way [`CUSTOM_POLYGON_MAX_POINTS`]
+/// was: `11` is the largest contour count over every curve-free
+/// multi-`<a:path>` shape in the real `presetShapeDefinitions.xml`
+/// catalogue (`bevel`, whose six sub-paths carry eleven `a:moveTo`s
+/// between them), and independently the largest over every `a:custGeom`
+/// in this fleet's 96-fixture corpus — the two agree because
+/// `Test_Examples/pptx/lo_sd_cshapes.pptx` *is* the catalogue exported as
+/// custom geometry. A shape needing more stays on the honest `Rect`
+/// fallback rather than being silently truncated.
+pub const CUSTOM_POLYGON_MAX_CONTOURS: usize = 11;
 
 /// How many straight chords [`PathKind::disk_points`] flattens each of
 /// `flowChartMagneticDisk`'s two half-ellipses into. `60` splits `180°`
@@ -1608,10 +1713,19 @@ impl PathKind {
         self,
     ) -> Option<([(f32, f32); CUSTOM_POLYGON_MAX_POINTS], usize)> {
         match self {
-            PathKind::CustomPolygon { pts, len } => {
+            PathKind::CustomPolygon {
+                pts,
+                contours,
+                n_contours,
+            } => {
                 #[allow(clippy::cast_precision_loss)]
                 let lf = |v: i32| -> f32 { (f64::from(v) / 100_000.0 * 2.0 - 1.0) as f32 };
-                let n = usize::from(len).min(CUSTOM_POLYGON_MAX_POINTS);
+                let n = contours
+                    .iter()
+                    .take(usize::from(n_contours))
+                    .map(|c| usize::from(c.len))
+                    .sum::<usize>()
+                    .min(CUSTOM_POLYGON_MAX_POINTS);
                 let mut out = [(0.0f32, 0.0f32); CUSTOM_POLYGON_MAX_POINTS];
                 for (slot, &(x, y)) in out.iter_mut().zip(pts.iter()).take(n) {
                     *slot = (lf(x), lf(y));
@@ -1620,6 +1734,59 @@ impl PathKind {
             }
             _ => None,
         }
+    }
+
+    /// [`Self::CustomPolygon`]'s contour table — the per-contour vertex
+    /// runs and presentation attributes that slice the flat point list
+    /// [`Self::custom_polygon_local_points`] returns.
+    ///
+    /// Returns the fixed-capacity array plus the real contour count. The
+    /// caller walks it keeping a running offset into the point list:
+    /// contour `i` is `points[off .. off + contours[i].len]`. `None` for
+    /// every other kind (mirrors [`Self::custom_polygon_local_points`]'s
+    /// own split).
+    #[must_use]
+    pub fn custom_polygon_contours(
+        self,
+    ) -> Option<([CustomContour; CUSTOM_POLYGON_MAX_CONTOURS], usize)> {
+        match self {
+            PathKind::CustomPolygon {
+                contours,
+                n_contours,
+                ..
+            } => Some((contours, usize::from(n_contours).min(CUSTOM_POLYGON_MAX_CONTOURS))),
+            _ => None,
+        }
+    }
+
+    /// Build a single-contour [`Self::CustomPolygon`] from a vertex run —
+    /// the shape every straight-line freeform with one `<a:path>` takes,
+    /// and the form this variant carried before multi-sub-path support
+    /// generalised it. `fill="norm"`, stroked, implicitly closed.
+    ///
+    /// `None` if `len` is outside `3..=CUSTOM_POLYGON_MAX_POINTS`, the
+    /// same degenerate-count rejection the producer applies.
+    #[must_use]
+    pub fn custom_polygon_single(
+        pts: [(i32, i32); CUSTOM_POLYGON_MAX_POINTS],
+        len: u8,
+    ) -> Option<Self> {
+        if usize::from(len) < 3 || usize::from(len) > CUSTOM_POLYGON_MAX_POINTS {
+            return None;
+        }
+        let mut contours = [CustomContour::default(); CUSTOM_POLYGON_MAX_CONTOURS];
+        contours[0] = CustomContour {
+            len,
+            sub: 0,
+            fill: PathFillMode::Norm,
+            stroke: true,
+            closed: true,
+        };
+        Some(PathKind::CustomPolygon {
+            pts,
+            contours,
+            n_contours: 1,
+        })
     }
 }
 
@@ -2985,7 +3152,7 @@ mod tests {
         pts[0] = (0, 0);
         pts[1] = (100_000, 0);
         pts[2] = (50_000, 100_000);
-        let kind = PathKind::CustomPolygon { pts, len: 3 };
+        let kind = PathKind::custom_polygon_single(pts, 3).expect("3 vertices is in range");
         let (local, n) = kind
             .custom_polygon_local_points()
             .expect("CustomPolygon converts");
@@ -3001,6 +3168,64 @@ mod tests {
             None,
             "CustomPolygon's vertices are per-shape data, never a 'static \
              preset list"
+        );
+    }
+
+    /// A single-contour [`PathKind::CustomPolygon`] reports exactly one
+    /// contour, spanning the whole point run, with the defaults a lone
+    /// `<a:path>` carrying no `fill`/`stroke` attributes implies -- and
+    /// the degenerate counts the producer rejects never build one.
+    #[test]
+    fn custom_polygon_single_reports_one_norm_stroked_contour() {
+        let mut pts = [(0i32, 0i32); CUSTOM_POLYGON_MAX_POINTS];
+        pts[1] = (100_000, 0);
+        pts[2] = (50_000, 100_000);
+        let kind = PathKind::custom_polygon_single(pts, 3).expect("in range");
+        let (contours, n) = kind
+            .custom_polygon_contours()
+            .expect("CustomPolygon reports contours");
+        assert_eq!(n, 1);
+        assert_eq!(
+            contours[0],
+            CustomContour {
+                len: 3,
+                sub: 0,
+                fill: PathFillMode::Norm,
+                stroke: true,
+                closed: true,
+            }
+        );
+        assert_eq!(
+            PathKind::Rect.custom_polygon_contours(),
+            None,
+            "every non-CustomPolygon kind must return None"
+        );
+        for bad in [0u8, 1, 2] {
+            assert_eq!(
+                PathKind::custom_polygon_single(pts, bad),
+                None,
+                "{bad} vertices cannot make a polygon"
+            );
+        }
+        assert_eq!(
+            PathKind::custom_polygon_single(pts, 65),
+            None,
+            "a count past the measured capacity is rejected, not truncated"
+        );
+    }
+
+    /// The two capacities are the *measured* catalogue maxima, and the
+    /// contour table must be able to describe a point list that fills the
+    /// vertex array. A regression here means someone rounded a bound.
+    #[test]
+    fn custom_polygon_capacities_stay_the_measured_catalogue_maxima() {
+        assert_eq!(CUSTOM_POLYGON_MAX_POINTS, 64);
+        assert_eq!(CUSTOM_POLYGON_MAX_CONTOURS, 11);
+        assert!(
+            CUSTOM_POLYGON_MAX_CONTOURS * 2 <= CUSTOM_POLYGON_MAX_POINTS,
+            "the smallest contour the producer emits is a 2-vertex \
+             stroke-only line, so the vertex array must be able to feed a \
+             full contour table"
         );
     }
 }

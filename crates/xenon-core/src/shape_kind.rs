@@ -44,7 +44,9 @@
 use xenon_model::object_id::ObjectId;
 use xenon_model::tree::{ShapeNode, ShapeTree};
 use xenon_layout::guides::Guides;
-use xenon_raster::scene::{PathKind, CUSTOM_POLYGON_MAX_POINTS};
+use xenon_raster::scene::{
+    CustomContour, PathFillMode, PathKind, CUSTOM_POLYGON_MAX_CONTOURS, CUSTOM_POLYGON_MAX_POINTS,
+};
 use xenon_xml::emit::UnknownBag;
 
 use crate::diagram::diagram_data_rel_id_in_graphic_frame_bag;
@@ -436,23 +438,46 @@ pub fn shape_path_kind(sp_pr_bag: &UnknownBag) -> PathKind {
 /// [`PathKind::Rect`] bounding-box fallback — for everything outside
 /// that scope.
 ///
-/// **Disclosed v1 scope** (driven by `Test_Examples/pptx/
-/// poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slide1's
-/// layout, whose three "Freeform" wedges are all exactly this shape of
-/// data): the `<a:pathLst>` must contain exactly one `<a:path>` whose
-/// ops are one leading `a:moveTo` followed only by `a:lnTo`s and at most
-/// one trailing `a:close`. Anything else — `a:arcTo`/`a:cubicBezTo`/
-/// `a:quadBezTo` curve ops, a second sub-path, ops after the `close`, a
-/// missing/non-positive `<a:path w= h=>` local box (both attributes are
-/// required here; ECMA marks them optional, but every fixture freeform
-/// declares them and a absent box leaves the authored points with no
-/// defined denominator), fewer than 3 distinct vertices, or more than
-/// [`xenon_raster::scene::CUSTOM_POLYGON_MAX_POINTS`] — returns `None`
-/// rather than guessing. An *unclosed* path (Freeform 7's own authored
-/// state) is accepted and filled via its implicit close, exactly what
-/// real PowerPoint renders; a final `lnTo` back onto the start point
-/// (Freeform 6/10's authored state) is deduplicated so the polygon's
-/// vertex list stays simple.
+/// **Disclosed scope.** The `<a:pathLst>` may contain any number of
+/// `<a:path>` sub-paths, each carrying its own `fill`
+/// ([`PathFillMode`]) and `stroke` attributes. Within a sub-path each
+/// `a:moveTo` opens a **contour** that runs until the next `a:moveTo`;
+/// only `a:moveTo`/`a:lnTo`/`a:close` are in scope. The result is a
+/// [`PathKind::CustomPolygon`] carrying every contour plus the sub-path
+/// it belongs to ([`CustomContour`] documents why that grouping is
+/// load-bearing and not merely bookkeeping).
+///
+/// Returns `None` — the caller's pre-existing honest
+/// [`PathKind::Rect`] bounding-box fallback — rather than guessing, for:
+///
+/// * `a:arcTo`/`a:cubicBezTo`/`a:quadBezTo` curve ops.
+/// * **A sub-path that both fills and carries more than one contour.**
+///   That is a genuine hole: nonzero winding has to cancel its contours
+///   against each other, which needs the multi-contour fill primitive
+///   built on `fleet/group1`. Painting them independently instead would
+///   fill the hole solid — a plausible wrong answer, which is worse than
+///   an obvious bounding box. Ten shapes in `lo_sd_cshapes.pptx` wait on
+///   this, including seven `actionButton*` presets and `frame`.
+/// * An unrecognized `fill`/`stroke` attribute token.
+/// * More than [`xenon_raster::scene::CUSTOM_POLYGON_MAX_POINTS`]
+///   vertices or [`xenon_raster::scene::CUSTOM_POLYGON_MAX_CONTOURS`]
+///   contours (both measured catalogue maxima, not round numbers).
+/// * A single contour with fewer than 3 vertices — no area at all.
+///
+/// A missing `<a:path w= h=>` local box is **not** in that list: ECMA
+/// marks both attributes optional and every preset written out as
+/// `custGeom` omits them, so an absent box falls back to the shape's own
+/// extent.
+///
+/// Op-sequence details, each driven by real authored data:
+/// an *unclosed* contour (the aascu layout's "Freeform 7") is accepted
+/// and filled via its implicit close, exactly what real PowerPoint
+/// renders, while its `closed` flag stays false so stroking does not add
+/// a closing edge; a final `lnTo` back onto the start point (Freeform
+/// 6/10) is deduplicated so the vertex list stays simple; an `a:lnTo`
+/// *after* an `a:close` opens a new contour at the closed figure's own
+/// start point (every `accent*Callout*`'s accent bar), and a contour
+/// left with fewer than 2 vertices paints nothing and is dropped.
 ///
 /// Vertices are converted to Pct1000-style x100_000 fractions of the
 /// declared path box (the same raw unit `roundRect`'s own
@@ -474,16 +499,25 @@ pub fn cust_geom_kind(sp_pr_bag: &UnknownBag, ext_emu: (i64, i64)) -> Option<Pat
         .map(|e| e.bytes.as_slice())?;
     let text = std::str::from_utf8(cust_geom_bytes).ok()?;
 
-    // Exactly one `<a:path>` sub-path. `find_path_element` skips
-    // `<a:pathLst`'s own shared prefix by checking the delimiter byte.
-    let first_path = find_path_element(text, 0)?;
-    let path_body_start = text[first_path..].find('>')? + first_path + 1;
-    if text.as_bytes().get(path_body_start.wrapping_sub(2)) == Some(&b'/') {
-        return None; // self-closing <a:path/>: no ops at all.
+    // Every `<a:path>` sub-path, in document order. `find_path_element`
+    // skips `<a:pathLst`'s own shared prefix by checking the delimiter
+    // byte.
+    let mut subpaths: Vec<(usize, usize, usize)> = Vec::new(); // (tag, body_start, body_end)
+    let mut scan = 0usize;
+    while let Some(tag) = find_path_element(text, scan) {
+        let body_start = text[tag..].find('>')? + tag + 1;
+        if text.as_bytes().get(body_start.wrapping_sub(2)) == Some(&b'/') {
+            return None; // self-closing <a:path/>: no ops at all.
+        }
+        let body_end = text[body_start..].find("</a:path>")? + body_start;
+        subpaths.push((tag, body_start, body_end));
+        scan = body_end + "</a:path>".len();
+        if subpaths.len() > CUSTOM_POLYGON_MAX_CONTOURS {
+            return None; // more sub-paths than contours could ever fit.
+        }
     }
-    let path_body_end = text[path_body_start..].find("</a:path>")? + path_body_start;
-    if find_path_element(text, path_body_end).is_some() {
-        return None; // a second sub-path: outside this slice's scope.
+    if subpaths.is_empty() {
+        return None; // an `a:custGeom` with no `<a:path>` at all.
     }
 
     // The path's own coordinate box. ECMA marks `w`/`h` **optional**, and
@@ -499,16 +533,31 @@ pub fn cust_geom_kind(sp_pr_bag: &UnknownBag, ext_emu: (i64, i64)) -> Option<Pat
     // consistent space. No file in this corpus mixes a declared path box
     // with guide-valued points; that combination would be the only case
     // where the choice is observable.
-    let (w, h) = match (
-        extract_own_attr(text, first_path, "w").and_then(|v| v.parse::<i64>().ok()),
-        extract_own_attr(text, first_path, "h").and_then(|v| v.parse::<i64>().ok()),
-    ) {
-        (Some(pw), Some(ph)) if pw > 0 && ph > 0 => (pw, ph),
-        _ => ext_emu,
+    // **`w`/`h` are per-`<a:path>` attributes, not per-shape.** ECMA puts
+    // them on the sub-path, and real data genuinely varies them within one
+    // shape: `flowChartInternalStorage` in `lo_sd_cshapes.pptx` draws its
+    // body in a `w="1" h="1"` box and its two divider lines in a `w="8"
+    // h="8"` one, so the dividers land at 1/8 of the shape. Reading the
+    // box once from the first sub-path scaled those dividers by 8 and drew
+    // a line seven shape-widths long across the slide -- visible in the
+    // render before this was per-sub-path.
+    //
+    // So the box, and the guides built from it, are resolved inside the
+    // sub-path loop below. `resolve_box` is that resolution: a declared
+    // positive `w`/`h` wins, otherwise the shape's own extent. An absent
+    // box is normal, not an error -- every preset written out as
+    // `custGeom` omits it, its points being guide references already
+    // living in the shape's own EMU space.
+    let resolve_box = |tag: usize| -> Option<(i64, i64)> {
+        let (w, h) = match (
+            extract_own_attr(text, tag, "w").and_then(|v| v.parse::<i64>().ok()),
+            extract_own_attr(text, tag, "h").and_then(|v| v.parse::<i64>().ok()),
+        ) {
+            (Some(pw), Some(ph)) if pw > 0 && ph > 0 => (pw, ph),
+            _ => ext_emu,
+        };
+        (w > 0 && h > 0).then_some((w, h))
     };
-    if w <= 0 || h <= 0 {
-        return None;
-    }
 
     // App K B.9's guide evaluator, shared with every preset: build the
     // built-ins from the coordinate box, apply `a:avLst` (the adjust
@@ -516,71 +565,28 @@ pub fn cust_geom_kind(sp_pr_bag: &UnknownBag, ext_emu: (i64, i64)) -> Option<Pat
     // any guide either list defines. A shape with neither list still gets
     // the built-ins, which is exactly what a literal-coordinate freeform
     // needs (its points parse as integers and never consult the table).
-    let mut guides = Guides::with_builtins(w, h);
-    for section in ["avLst", "gdLst"] {
-        // `None` here means the section is present but unparseable --
-        // fail the whole shape. Treating that as "absent" would leave
-        // later points naming guides that never got defined, which is
-        // how a malformed guide list could silently become a wrong
-        // outline instead of an honest bounding box.
-        let gds = read_gd_list(text, section)?;
-        guides.eval_gd_list(&gds)?;
-    }
-
-    // Walk the ops in authored order. Only `moveTo`(first)/`lnTo`/
-    // `close`(last) are in scope; any other op tag bails.
-    let body = &text[path_body_start..path_body_end];
-    let mut pts: Vec<(i64, i64)> = Vec::new();
-    let mut closed = false;
-    let mut idx = 0usize;
-    while let Some(rel) = body[idx..].find("<a:") {
-        let tag_start = idx + rel;
-        let name_rest = &body[tag_start + 3..];
-        if name_rest.starts_with("moveTo") {
-            if !pts.is_empty() || closed {
-                return None; // a second moveTo = a second sub-path.
-            }
-            let (pt, after) = read_pt(body, tag_start, &guides)?;
-            pts.push(pt);
-            idx = after;
-        } else if name_rest.starts_with("lnTo") {
-            if pts.is_empty() || closed {
-                return None; // lnTo before moveTo, or ops after close.
-            }
-            let (pt, after) = read_pt(body, tag_start, &guides)?;
-            pts.push(pt);
-            idx = after;
-        } else if name_rest.starts_with("close") {
-            if pts.is_empty() || closed {
-                return None;
-            }
-            closed = true;
-            idx = tag_start + 3;
-        } else if name_rest.starts_with("pt") {
-            // A stray `<a:pt>` outside a moveTo/lnTo wrapper — malformed
-            // for this scope (read_pt consumes the well-formed ones).
-            return None;
-        } else {
-            // arcTo / cubicBezTo / quadBezTo / anything unrecognized:
-            // honest Rect fallback, never an approximated curve.
-            return None;
+    //
+    // Built per sub-path because the built-ins (`w`, `h`, `hc`, `vc`,
+    // `r`, `b`, `wd8`, …) are all derived from the box, so a sub-path
+    // with its own box needs its own table for points and guides to stay
+    // in one consistent space.
+    let build_guides = |w: i64, h: i64| -> Option<Guides> {
+        let mut guides = Guides::with_builtins(w, h);
+        for section in ["avLst", "gdLst"] {
+            // `None` here means the section is present but unparseable --
+            // fail the whole shape. Treating that as "absent" would leave
+            // later points naming guides that never got defined, which is
+            // how a malformed guide list could silently become a wrong
+            // outline instead of an honest bounding box.
+            let gds = read_gd_list(text, section)?;
+            guides.eval_gd_list(&gds)?;
         }
-    }
+        Some(guides)
+    };
 
-    // A final `lnTo` landing exactly back on the start point is the
-    // path's own explicit closing edge (Freeform 6/10's authored form)
-    // — drop it so the vertex list stays a simple polygon; filling
-    // closes implicitly either way (`closed` itself needs no vertex).
-    while pts.len() > 1 && pts.last() == pts.first() {
-        pts.pop();
-    }
-    if pts.len() < 3 || pts.len() > CUSTOM_POLYGON_MAX_POINTS {
-        return None;
-    }
-
-    // x100_000 path-box fractions, nearest-unit rounding. f64 is exact
-    // here for every plausible ST_Coordinate magnitude (|x| * 100_000
-    // well below 2^53).
+    // x100_000 box fractions, nearest-unit rounding. f64 is exact here for
+    // every plausible ST_Coordinate magnitude (|x| * 100_000 well below
+    // 2^53). Applied per sub-path, against that sub-path's own box.
     #[allow(clippy::cast_possible_truncation)]
     let frac = |v: i64, denom: i64| -> Option<i32> {
         let f = (v as f64) * 100_000.0 / (denom as f64);
@@ -590,13 +596,200 @@ pub fn cust_geom_kind(sp_pr_bag: &UnknownBag, ext_emu: (i64, i64)) -> Option<Pat
         }
         Some(r as i32)
     };
+
+    // Walk every sub-path's ops in authored order. Only `moveTo`/`lnTo`/
+    // `close` are in scope; any other op tag bails. Each `moveTo` starts
+    // a **new contour** -- inside one `<a:path>` that means an additional
+    // winding contour (a hole), across `<a:path>` elements it means an
+    // independent overlay. `CustomContour::sub` records which, so the
+    // two stay distinguishable downstream (that type's own doc comment
+    // has the measured evidence for why the distinction is real).
+    // Stored as x100_000 fractions of each contour's OWN sub-path box, so
+    // one flat list stays meaningful across sub-paths whose boxes differ.
+    let mut pts: Vec<(i32, i32)> = Vec::new();
+    let mut contours: Vec<CustomContour> = Vec::new();
+    // `flush!` resets the per-contour state after recording a contour,
+    // which the *last* flush of each sub-path never reads again. That is
+    // the point -- the reset is what makes the macro safe to call from
+    // three sites -- so the dead final store is expected, not a bug.
+    #[allow(unused_assignments)]
+    for (sub_ix, &(tag, body_start, body_end)) in subpaths.iter().enumerate() {
+        let (w, h) = resolve_box(tag)?;
+        let guides = build_guides(w, h)?;
+        let fill = match extract_own_attr(text, tag, "fill").as_deref() {
+            None | Some("norm") => PathFillMode::Norm,
+            Some("none") => PathFillMode::None,
+            Some("lighten") => PathFillMode::Lighten,
+            Some("lightenLess") => PathFillMode::LightenLess,
+            Some("darken") => PathFillMode::Darken,
+            Some("darkenLess") => PathFillMode::DarkenLess,
+            // An unknown `ST_PathFillMode` token: fail the shape rather
+            // than silently painting it `norm`. Guessing here is exactly
+            // the "plausible wrong answer" failure mode.
+            Some(_) => return None,
+        };
+        // `ST_Boolean` admits all four spellings, and both appear in real
+        // data: the catalogue writes `stroke="false"`, LibreOffice's own
+        // export of it writes `stroke="0"`. Matching only one silently
+        // strokes 23 contours that must not be stroked.
+        let stroke = match extract_own_attr(text, tag, "stroke").as_deref() {
+            None | Some("1" | "true") => true,
+            Some("0" | "false") => false,
+            Some(_) => return None,
+        };
+
+        let body = &text[body_start..body_end];
+        // Vertex count of the contour currently being built, and whether
+        // it authored an explicit `a:close`.
+        let mut cur_len = 0usize;
+        let mut cur_closed = false;
+        let mut open = false;
+
+        // Finish the contour under construction: drop a final `lnTo` that
+        // lands exactly back on its own start point (an explicit closing
+        // edge -- Freeform 6/10's authored form), then record it.
+        macro_rules! flush {
+            () => {
+                if open {
+                    let start = pts.len() - cur_len;
+                    while cur_len > 1 && pts.last() == pts.get(start) {
+                        pts.pop();
+                        cur_len -= 1;
+                    }
+                    // A 1-vertex contour paints nothing at all; a lone
+                    // `moveTo` is legal XML and simply contributes
+                    // nothing, so drop it rather than failing the shape.
+                    if cur_len < 2 {
+                        pts.truncate(start);
+                    } else {
+                        if contours.len() >= CUSTOM_POLYGON_MAX_CONTOURS {
+                            return None;
+                        }
+                        #[allow(clippy::cast_possible_truncation)]
+                        contours.push(CustomContour {
+                            len: cur_len as u8,
+                            sub: sub_ix as u8,
+                            fill,
+                            stroke,
+                            closed: cur_closed,
+                        });
+                    }
+                    open = false;
+                    cur_len = 0;
+                    cur_closed = false;
+                }
+            };
+        }
+
+        let mut idx = 0usize;
+        while let Some(rel) = body[idx..].find("<a:") {
+            let tag_start = idx + rel;
+            let name_rest = &body[tag_start + 3..];
+            if name_rest.starts_with("moveTo") {
+                flush!();
+                let (pt, after) = read_pt(body, tag_start, &guides)?;
+                pts.push((frac(pt.0, w)?, frac(pt.1, h)?));
+                open = true;
+                cur_len = 1;
+                idx = after;
+            } else if name_rest.starts_with("lnTo") {
+                if !open {
+                    return None; // lnTo with no current point.
+                }
+                if cur_closed {
+                    // ECMA-376: `a:close` resets the current point to the
+                    // START of the figure it closed, so an `lnTo` after a
+                    // `close` is not malformed -- it begins a new contour
+                    // from that start point. All six occurrences in this
+                    // corpus are the `accentCallout*`/`accentBorderCallout*`
+                    // accent bar, authored `moveTo P, close, lnTo Q`,
+                    // which means the line P->Q (the degenerate one-point
+                    // figure `close` closed paints nothing and is dropped).
+                    // Rejecting the shape here instead cost six callouts.
+                    let start_pt = pts[pts.len() - cur_len];
+                    flush!();
+                    pts.push(start_pt);
+                    open = true;
+                    cur_len = 1;
+                }
+                let (pt, after) = read_pt(body, tag_start, &guides)?;
+                pts.push((frac(pt.0, w)?, frac(pt.1, h)?));
+                cur_len += 1;
+                idx = after;
+            } else if name_rest.starts_with("close") {
+                if !open || cur_closed {
+                    return None;
+                }
+                cur_closed = true;
+                idx = tag_start + 3;
+            } else if name_rest.starts_with("pt") {
+                // A stray `<a:pt>` outside a moveTo/lnTo wrapper —
+                // malformed for this scope (read_pt consumes the
+                // well-formed ones).
+                return None;
+            } else {
+                // arcTo / cubicBezTo / quadBezTo / anything unrecognized:
+                // honest Rect fallback, never an approximated curve.
+                return None;
+            }
+            if pts.len() > CUSTOM_POLYGON_MAX_POINTS {
+                return None;
+            }
+        }
+        flush!();
+    }
+
+    if contours.is_empty() || pts.len() > CUSTOM_POLYGON_MAX_POINTS {
+        return None;
+    }
+    // A shape whose *only* contour is a 2-vertex line has no area at all;
+    // that is the pre-existing `< 3 points` rejection, kept so a
+    // degenerate single-sub-path freeform still falls back to `Rect`
+    // rather than painting a hairline where a box used to be.
+    if contours.len() == 1 && contours[0].len < 3 {
+        return None;
+    }
+
+    // **The seam with Group 1's `ring_contours`.** A sub-path that both
+    // fills *and* carries more than one contour is a genuine hole: its
+    // contours must reach the rasterizer as sub-paths of ONE path so
+    // nonzero winding can cancel them, which is `fill_quad_polygon_multi`
+    // -- built on `fleet/group1`, not present on this branch. Rejecting
+    // such a shape leaves it on the honest `Rect` fallback it already
+    // had; painting its contours independently instead would fill the
+    // hole solid, which is a plausible wrong answer. Eight `actionButton*`
+    // presets are held back by exactly this and light up when that
+    // primitive lands.
+    for sub_ix in 0..subpaths.len() {
+        #[allow(clippy::cast_possible_truncation)]
+        let sub = sub_ix as u8;
+        let filled = contours
+            .iter()
+            .filter(|c| c.sub == sub && c.fill != PathFillMode::None)
+            .count();
+        if filled > 1 {
+            return None;
+        }
+    }
+
+    // `pts` is already in x100_000 fractions -- converted per point
+    // against its own sub-path's box, which is the whole point of
+    // `resolve_box` being inside the loop.
     let mut arr = [(0i32, 0i32); CUSTOM_POLYGON_MAX_POINTS];
-    for (slot, &(x, y)) in arr.iter_mut().zip(pts.iter()) {
-        *slot = (frac(x, w)?, frac(y, h)?);
+    for (slot, &p) in arr.iter_mut().zip(pts.iter()) {
+        *slot = p;
+    }
+    let mut carr = [CustomContour::default(); CUSTOM_POLYGON_MAX_CONTOURS];
+    for (slot, &c) in carr.iter_mut().zip(contours.iter()) {
+        *slot = c;
     }
     #[allow(clippy::cast_possible_truncation)]
-    let len = pts.len() as u8;
-    Some(PathKind::CustomPolygon { pts: arr, len })
+    let n_contours = contours.len() as u8;
+    Some(PathKind::CustomPolygon {
+        pts: arr,
+        contours: carr,
+        n_contours,
+    })
 }
 
 /// Find the next real `<a:path>` element start at or after `from` —
@@ -2191,6 +2384,49 @@ mod tests {
     // aascu layout wedge fixture's own shape of data -- see the
     // function's doc comment for the disclosed v1 scope) --
 
+    /// Unwrap a resolved [`PathKind::CustomPolygon`] into its stored
+    /// x100_000 vertices and its contour table, asserting the table
+    /// exactly partitions the vertex list (a slice that ran past its own
+    /// contour would read a neighbour's points and still "look right").
+    #[track_caller]
+    fn unwrap_polygon(
+        kind: Option<PathKind>,
+        what: &str,
+    ) -> (
+        [(i32, i32); CUSTOM_POLYGON_MAX_POINTS],
+        Vec<CustomContour>,
+    ) {
+        let Some(PathKind::CustomPolygon {
+            pts,
+            contours,
+            n_contours,
+        }) = kind
+        else {
+            panic!("{what} must resolve to CustomPolygon, got {kind:?}");
+        };
+        let live: Vec<CustomContour> =
+            contours.iter().copied().take(usize::from(n_contours)).collect();
+        assert!(!live.is_empty(), "{what}: a resolved polygon has contours");
+        let total: usize = live.iter().map(|c| usize::from(c.len)).sum();
+        assert!(
+            total <= CUSTOM_POLYGON_MAX_POINTS,
+            "{what}: contour lengths sum past the vertex capacity"
+        );
+        (pts, live)
+    }
+
+    /// [`unwrap_polygon`] for the single-contour case, returning just the
+    /// vertices and that contour's length.
+    #[track_caller]
+    fn unwrap_single(
+        kind: Option<PathKind>,
+        what: &str,
+    ) -> ([(i32, i32); CUSTOM_POLYGON_MAX_POINTS], u8) {
+        let (pts, live) = unwrap_polygon(kind, what);
+        assert_eq!(live.len(), 1, "{what} must resolve to exactly one contour");
+        (pts, live[0].len)
+    }
+
     /// The aascu layout's "Freeform 6" pattern: a closed triangle whose
     /// final `lnTo` lands back on the start point -- the duplicate is
     /// deduplicated, leaving the 3 real vertices, each converted to its
@@ -2200,9 +2436,10 @@ mod tests {
         let bag = bag_with(
             br#"<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l="0" t="0" r="0" b="0"/><a:pathLst><a:path w="4697" h="367"><a:moveTo><a:pt x="4697" y="0"/></a:moveTo><a:lnTo><a:pt x="4697" y="367"/></a:lnTo><a:lnTo><a:pt x="0" y="218"/></a:lnTo><a:lnTo><a:pt x="4697" y="0"/></a:lnTo><a:close/></a:path></a:pathLst></a:custGeom>"#,
         );
-        let Some(PathKind::CustomPolygon { pts, len }) = cust_geom_kind(&bag, (914400, 914400)) else {
-            panic!("straight-line closed triangle must resolve to CustomPolygon");
-        };
+        let (pts, len) = unwrap_single(
+            cust_geom_kind(&bag, (914400, 914400)),
+            "a straight-line closed triangle",
+        );
         assert_eq!(len, 3, "the final lnTo back onto the start deduplicates");
         assert_eq!(pts[0], (100_000, 0));
         assert_eq!(pts[1], (100_000, 100_000));
@@ -2218,9 +2455,10 @@ mod tests {
         let bag = bag_with(
             br#"<a:custGeom><a:pathLst><a:path w="5760" h="528"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="5760" y="0"/></a:lnTo><a:lnTo><a:pt x="5760" y="528"/></a:lnTo><a:lnTo><a:pt x="48" y="0"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
         );
-        let Some(PathKind::CustomPolygon { pts, len }) = cust_geom_kind(&bag, (914400, 914400)) else {
-            panic!("unclosed straight-line path must resolve to CustomPolygon");
-        };
+        let (pts, len) = unwrap_single(
+            cust_geom_kind(&bag, (914400, 914400)),
+            "an unclosed straight-line path",
+        );
         assert_eq!(len, 4, "no dedup: the last point differs from the first");
         assert_eq!(pts[0], (0, 0));
         assert_eq!(pts[1], (100_000, 0));
@@ -2245,19 +2483,33 @@ mod tests {
         );
         assert_eq!(cust_geom_kind(&curve, (914400, 914400)), None, "curve ops are out of scope");
 
-        let two_paths = bag_with(
-            br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:lnTo><a:pt x="0" y="10"/></a:lnTo></a:path><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="10"/></a:lnTo><a:lnTo><a:pt x="0" y="10"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
-        );
-        assert_eq!(cust_geom_kind(&two_paths, (914400, 914400)), None, "multiple sub-paths");
-
-        let second_move = bag_with(
-            br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:moveTo><a:pt x="0" y="5"/></a:moveTo><a:lnTo><a:pt x="10" y="5"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
+        // A second *filled* `a:moveTo` inside ONE `<a:path>` is a real
+        // hole: nonzero winding has to cancel the two contours against
+        // each other, which needs the multi-contour fill built on
+        // `fleet/group1`. Rejecting leaves the honest `Rect` fallback;
+        // painting the contours independently instead would fill the hole
+        // solid, which is a plausible wrong answer. (Several `<a:path>`
+        // ELEMENTS are the opposite case and now resolve -- see
+        // `cust_geom_kind_reads_independent_sub_paths_as_separate_contours`.)
+        let filled_hole = bag_with(
+            br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:lnTo><a:pt x="10" y="10"/></a:lnTo><a:close/><a:moveTo><a:pt x="2" y="2"/></a:moveTo><a:lnTo><a:pt x="8" y="2"/></a:lnTo><a:lnTo><a:pt x="8" y="8"/></a:lnTo><a:close/></a:path></a:pathLst></a:custGeom>"#,
         );
         assert_eq!(
-            cust_geom_kind(&second_move, (914400, 914400)),
+            cust_geom_kind(&filled_hole, (914400, 914400)),
             None,
-            "a second moveTo inside one <a:path> is a second sub-path too"
+            "two filled contours in one <a:path> is a hole, not two shapes"
         );
+
+        // An unknown `ST_PathFillMode` / `ST_Boolean` token fails the
+        // shape rather than being silently read as the default.
+        let bad_fill = bag_with(
+            br#"<a:custGeom><a:pathLst><a:path w="10" h="10" fill="sparkle"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:lnTo><a:pt x="0" y="10"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
+        );
+        assert_eq!(cust_geom_kind(&bad_fill, (914400, 914400)), None, "unknown fill mode");
+        let bad_stroke = bag_with(
+            br#"<a:custGeom><a:pathLst><a:path w="10" h="10" stroke="maybe"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:lnTo><a:pt x="0" y="10"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
+        );
+        assert_eq!(cust_geom_kind(&bad_stroke, (914400, 914400)), None, "unknown stroke boolean");
 
         let degenerate = bag_with(
             br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="10"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
@@ -2266,6 +2518,181 @@ mod tests {
 
         let no_cust_geom = bag_with(br#"<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>"#);
         assert_eq!(cust_geom_kind(&no_cust_geom, (914400, 914400)), None, "no custGeom at all");
+    }
+
+    /// Several `<a:path>` ELEMENTS are independent overlays, each with
+    /// its own fill mode and stroke flag, painted in document order --
+    /// the `cube`/`bevel`/`callout*` shape of data. Transcribed from
+    /// `presetShapeDefinitions.xml`'s own `cube` structure (a `norm`
+    /// base, a `darkenLess` face, then a stroke-only edge overlay),
+    /// shrunk to triangles.
+    ///
+    /// Contrast `cust_geom_kind_rejects_out_of_scope_geometry_to_the_
+    /// rect_fallback`'s `filled_hole` case: two filled contours inside
+    /// ONE `<a:path>` mean a hole and are rejected. The nesting level is
+    /// the whole distinction, and it is load-bearing.
+    #[test]
+    fn cust_geom_kind_reads_independent_sub_paths_as_separate_contours() {
+        let bag = bag_with(
+            br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:lnTo><a:pt x="0" y="10"/></a:lnTo><a:close/></a:path><a:path w="10" h="10" fill="darkenLess" stroke="0"><a:moveTo><a:pt x="10" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="10"/></a:lnTo><a:lnTo><a:pt x="0" y="10"/></a:lnTo><a:close/></a:path><a:path w="10" h="10" fill="none"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="10"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
+        );
+        let (pts, contours) = unwrap_polygon(cust_geom_kind(&bag, (10, 10)), "a three-sub-path cube");
+        assert_eq!(contours.len(), 3, "one contour per <a:path>");
+
+        assert_eq!(contours[0].sub, 0);
+        assert_eq!(contours[0].fill, PathFillMode::Norm, "no fill= means norm");
+        assert!(contours[0].stroke, "no stroke= means stroked");
+        assert!(contours[0].closed, "a:close authored");
+        assert_eq!(contours[0].len, 3);
+
+        assert_eq!(contours[1].sub, 1);
+        assert_eq!(contours[1].fill, PathFillMode::DarkenLess);
+        assert!(!contours[1].stroke, "stroke=\"0\" suppresses the outline");
+        assert_eq!(contours[1].len, 3);
+
+        assert_eq!(contours[2].sub, 2);
+        assert_eq!(contours[2].fill, PathFillMode::None, "fill=\"none\" paints no fill");
+        assert!(contours[2].stroke);
+        assert!(!contours[2].closed, "no a:close: an open leader line");
+        assert_eq!(contours[2].len, 2, "a 2-vertex line is a legal stroke-only contour");
+
+        // The contour table must partition the point list in authored
+        // order -- contour 1 starts where contour 0 ends.
+        assert_eq!(&pts[..3], &[(0, 0), (100_000, 0), (0, 100_000)]);
+        assert_eq!(&pts[3..6], &[(100_000, 0), (100_000, 100_000), (0, 100_000)]);
+        assert_eq!(&pts[6..8], &[(0, 0), (100_000, 100_000)]);
+    }
+
+    /// `stroke="false"` and `stroke="0"` are the same `ST_Boolean` value
+    /// and both occur in real data -- the catalogue writes `false`,
+    /// LibreOffice's own export of that catalogue writes `0`. Matching
+    /// only one silently strokes contours that must stay unstroked.
+    #[test]
+    fn cust_geom_kind_accepts_both_st_boolean_spellings_of_stroke() {
+        let make = |v: &str| {
+            let xml = format!(
+                r#"<a:custGeom><a:pathLst><a:path w="10" h="10" stroke="{v}"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:lnTo><a:pt x="0" y="10"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#
+            );
+            bag_with(xml.as_bytes())
+        };
+        for off in ["0", "false"] {
+            let (_, c) = unwrap_polygon(cust_geom_kind(&make(off), (10, 10)), off);
+            assert!(!c[0].stroke, "stroke=\"{off}\" must suppress the outline");
+        }
+        for on in ["1", "true"] {
+            let (_, c) = unwrap_polygon(cust_geom_kind(&make(on), (10, 10)), on);
+            assert!(c[0].stroke, "stroke=\"{on}\" must keep the outline");
+        }
+    }
+
+    /// Several `a:moveTo`s inside one `<a:path fill="none">` are several
+    /// stroke-only contours, not a hole -- there is no fill for winding
+    /// to cancel, so this needs no multi-contour primitive and resolves.
+    /// `bevel`'s and `cube`'s edge overlays are exactly this (six and
+    /// three `moveTo`s respectively, all unfilled).
+    #[test]
+    fn cust_geom_kind_reads_several_unfilled_contours_in_one_sub_path() {
+        let bag = bag_with(
+            br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:lnTo><a:pt x="0" y="10"/></a:lnTo><a:close/></a:path><a:path w="10" h="10" fill="none"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:moveTo><a:pt x="0" y="10"/></a:moveTo><a:lnTo><a:pt x="10" y="10"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
+        );
+        let (_, contours) = unwrap_polygon(cust_geom_kind(&bag, (10, 10)), "a bevel-style overlay");
+        assert_eq!(contours.len(), 3, "1 filled + 2 unfilled edge lines");
+        assert_eq!(contours[1].sub, 1);
+        assert_eq!(contours[2].sub, 1, "both edge lines belong to sub-path 1");
+        assert!(contours[1..].iter().all(|c| c.fill == PathFillMode::None));
+        assert!(contours[1..].iter().all(|c| c.len == 2));
+    }
+
+    /// `<a:path>`'s `w`/`h` are **per-sub-path**, and real data varies
+    /// them within one shape. Transcribed verbatim from
+    /// `lo_sd_cshapes.pptx`'s `flowChartInternalStorage`: the body is
+    /// authored in a `w="1" h="1"` box and the two divider lines in a
+    /// `w="8" h="8"` one, so the dividers sit at exactly 1/8 of the
+    /// shape (matching its own `<a:rect l="wd8" t="hd8">`).
+    ///
+    /// Reading the box once from the first sub-path scaled those dividers
+    /// by 8 and painted a line seven shape-widths long across the slide —
+    /// found by looking at the render, not by any test, which is why this
+    /// one exists.
+    #[test]
+    fn cust_geom_kind_reads_each_sub_paths_own_coordinate_box() {
+        let bag = bag_with(
+            br#"<a:custGeom><a:avLst/><a:gdLst/><a:pathLst><a:path w="1" h="1" stroke="0"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="1" y="0"/></a:lnTo><a:lnTo><a:pt x="1" y="1"/></a:lnTo><a:lnTo><a:pt x="0" y="1"/></a:lnTo><a:close/></a:path><a:path w="8" h="8" fill="none"><a:moveTo><a:pt x="1" y="0"/></a:moveTo><a:lnTo><a:pt x="1" y="8"/></a:lnTo><a:moveTo><a:pt x="0" y="1"/></a:moveTo><a:lnTo><a:pt x="8" y="1"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
+        );
+        let (pts, contours) = unwrap_polygon(
+            cust_geom_kind(&bag, (914_400, 914_400)),
+            "flowChartInternalStorage",
+        );
+        assert_eq!(contours.len(), 3, "the body plus two divider lines");
+        assert_eq!(
+            &pts[..4],
+            &[(0, 0), (100_000, 0), (100_000, 100_000), (0, 100_000)],
+            "the body spans its own w=1 h=1 box edge to edge"
+        );
+        assert_eq!(
+            &pts[4..8],
+            &[(12_500, 0), (12_500, 100_000), (0, 12_500), (100_000, 12_500)],
+            "the dividers are fractions of their OWN w=8 h=8 box -- 1/8 \
+             across and 1/8 down, spanning the full shape, NOT eight times \
+             its width"
+        );
+        for &(x, y) in &pts[..8] {
+            assert!(
+                (0..=100_000).contains(&x) && (0..=100_000).contains(&y),
+                "({x},{y}) escapes the shape box"
+            );
+        }
+    }
+
+    /// `a:close` resets the current point to the START of the figure it
+    /// closed, so an `a:lnTo` after a `close` is well-formed: it begins a
+    /// new contour from that start point. Transcribed from
+    /// `lo_sd_cshapes.pptx`'s `accentCallout1` sub-path 1, whose accent
+    /// bar is authored exactly `moveTo P, close, lnTo Q` and means the
+    /// single line P->Q.
+    ///
+    /// Found by the `render_e2e` prediction assertion, not by reading:
+    /// treating this as "ops after close, reject the shape" silently cost
+    /// all six `accent*Callout*` shapes, and the census-predicted count
+    /// came in at 90 instead of 96 until it was fixed.
+    #[test]
+    fn cust_geom_kind_treats_an_ln_to_after_a_close_as_a_new_contour() {
+        let bag = bag_with(
+            br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:lnTo><a:pt x="0" y="10"/></a:lnTo><a:close/></a:path><a:path w="10" h="10" fill="none"><a:moveTo><a:pt x="2" y="2"/></a:moveTo><a:close/><a:lnTo><a:pt x="8" y="8"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
+        );
+        let (pts, contours) =
+            unwrap_polygon(cust_geom_kind(&bag, (10, 10)), "an accent callout's bar");
+        assert_eq!(
+            contours.len(),
+            2,
+            "the degenerate one-point figure the close closed paints \
+             nothing and is dropped, leaving the body and the bar"
+        );
+        assert_eq!(contours[1].len, 2, "the bar is the line P->Q");
+        assert_eq!(contours[1].fill, PathFillMode::None);
+        assert_eq!(
+            &pts[3..5],
+            &[(20_000, 20_000), (80_000, 80_000)],
+            "the new contour starts at the closed figure's own start point"
+        );
+    }
+
+    /// A lone `a:moveTo` with no `a:lnTo` after it draws nothing at all,
+    /// so it is dropped rather than failing the shape or contributing a
+    /// 1-vertex contour a slice could later read past.
+    #[test]
+    fn cust_geom_kind_drops_a_contour_that_paints_nothing() {
+        let bag = bag_with(
+            br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:lnTo><a:pt x="0" y="10"/></a:lnTo><a:close/><a:moveTo><a:pt x="5" y="5"/></a:moveTo></a:path></a:pathLst></a:custGeom>"#,
+        );
+        let (pts, contours) = unwrap_polygon(cust_geom_kind(&bag, (10, 10)), "a trailing bare moveTo");
+        assert_eq!(contours.len(), 1, "the bare moveTo contributes no contour");
+        assert_eq!(contours[0].len, 3);
+        assert_eq!(
+            pts[3],
+            (0, 0),
+            "and leaves no orphan vertex behind it in the point list"
+        );
     }
 
     /// The App K B.9 case this whole ticket exists for: a preset written
@@ -2284,9 +2711,10 @@ mod tests {
         let bag = bag_with(
             br#"<a:custGeom><a:avLst/><a:gdLst><a:gd name="x2" fmla="*/ w 4 5"/><a:gd name="x3" fmla="*/ w 1 5"/></a:gdLst><a:pathLst><a:path><a:moveTo><a:pt x="l" y="t"/></a:moveTo><a:lnTo><a:pt x="r" y="t"/></a:lnTo><a:lnTo><a:pt x="x2" y="b"/></a:lnTo><a:lnTo><a:pt x="x3" y="b"/></a:lnTo><a:close/></a:path></a:pathLst></a:custGeom>"#,
         );
-        let Some(PathKind::CustomPolygon { pts, len }) = cust_geom_kind(&bag, (1000, 600)) else {
-            panic!("guide-valued custGeom must resolve, not fall back to Rect");
-        };
+        let (pts, len) = unwrap_single(
+            cust_geom_kind(&bag, (1000, 600)),
+            "guide-valued custGeom",
+        );
         assert_eq!(len, 4, "four vertices");
         assert_eq!(pts[0], (0, 0), "(l,t)");
         assert_eq!(pts[1], (100_000, 0), "(r,t)");
@@ -2304,9 +2732,10 @@ mod tests {
         let bag = bag_with(
             br#"<a:custGeom><a:pathLst><a:path><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:lnTo><a:pt x="0" y="10"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
         );
-        let Some(PathKind::CustomPolygon { pts, len }) = cust_geom_kind(&bag, (10, 10)) else {
-            panic!("an absent path box must fall back to the shape extent");
-        };
+        let (pts, len) = unwrap_single(
+            cust_geom_kind(&bag, (10, 10)),
+            "an absent path box falling back to the shape extent",
+        );
         assert_eq!(len, 3);
         assert_eq!(pts[0], (0, 0));
         assert_eq!(pts[1], (100_000, 0));
@@ -2327,15 +2756,9 @@ mod tests {
             );
             bag_with(xml.as_bytes())
         };
-        let Some(PathKind::CustomPolygon { pts, .. }) = cust_geom_kind(&make("25000"), (1000, 600))
-        else {
-            panic!("adjustable custGeom must resolve");
-        };
+        let (pts, _) = unwrap_single(cust_geom_kind(&make("25000"), (1000, 600)), "adj 25000");
         assert_eq!(pts[1], (25_000, 0), "adj=25000 -> x1 = w/4");
-        let Some(PathKind::CustomPolygon { pts, .. }) = cust_geom_kind(&make("75000"), (1000, 600))
-        else {
-            panic!("adjustable custGeom must resolve");
-        };
+        let (pts, _) = unwrap_single(cust_geom_kind(&make("75000"), (1000, 600)), "adj 75000");
         assert_eq!(pts[1], (75_000, 0), "adj=75000 -> x1 = 3w/4");
     }
 
@@ -2396,9 +2819,7 @@ mod tests {
         assert_eq!(kinds[0], (ObjectId::from_key("g#1"), PathKind::Ellipse));
         let (id, kind) = kinds[1];
         assert_eq!(id, ObjectId::from_key("g#2"));
-        let PathKind::CustomPolygon { pts, len } = kind else {
-            panic!("group member's custGeom must resolve to CustomPolygon");
-        };
+        let (pts, len) = unwrap_single(Some(kind), "a group member's custGeom");
         assert_eq!(len, 3);
         assert_eq!(
             &pts[..3],
