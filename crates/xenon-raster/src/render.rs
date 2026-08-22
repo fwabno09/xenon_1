@@ -1607,7 +1607,13 @@ fn paint_scene(
                     }
                 }
             }
-            PathKind::StripedRightArrow { .. } | PathKind::Sun { .. } => {
+            PathKind::StripedRightArrow { .. }
+            | PathKind::Sun { .. }
+            // Batch 14: `cloudCallout` joins unchanged — four disjoint
+            // pieces (body plus three tail bubbles) that arrive as four
+            // separate `<a:path>` elements rather than as several
+            // `moveTo`, which this arm does not need to distinguish.
+            | PathKind::CloudCallout { .. } => {
                 // Batch 13 (`poi_backgrounds.pptx` slide 3's sun, 10.4%
                 // of that slide, and `poi_keyframes.pptx` slide 1's
                 // "Loading…" arrow): both previously painted their

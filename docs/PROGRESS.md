@@ -4,6 +4,111 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-fifty-seventh run** (branch `fleet/group1`): **`cloudCallout`
+  landed** — the last measurable item in the `prstGeom` tail, and the one
+  that needed a question settled by experiment before any code was
+  written.
+
+  **The load-bearing unknown was `arcTo`'s angle convention, and it was
+  resolved by measurement rather than assumption.** The cloud body is
+  eleven chained `arcTo`s at arbitrary angles inside a declared
+  `<a:path w="43200" h="43200">` space. Every `arcTo` is *relative* — it
+  starts at the current point — so the arcs chain continuously whether
+  `stAng`/`swAng` are read as ellipse **parameters** or as **true
+  geometric directions**, and continuity cannot tell the two apart. Both
+  readings even produce something cloud-shaped, which is exactly the trap.
+
+  What discriminates is **closure**: walk all eleven and see whether the
+  contour returns to its own `moveTo`. Prototyped in throwaway Python
+  before touching Rust:
+
+  | reading | closure gap | bounding box in path space |
+  |---|---|---|
+  | parametric | **4.87%** of the box | `y` runs to 44490 of 43200 — outside |
+  | true direction | **0.32%** | `x -35..43220`, `y 141..43358` — fills it |
+
+  So `stAng`/`swAng` are true directions, which is what
+  `ellipse_arc_point`'s own doc comment already asserts for this engine —
+  but it had never been tested on a preset where the difference is
+  visible, and this one has eleven chances to go wrong. The residual
+  0.32% is in ECMA's own rounded integer constants, not in the reading.
+  `cloud_body_closes_onto_its_own_move_to` now pins this with a `0.02`
+  local-frame bound that sits an order of magnitude clear of both
+  candidates (parametric `0.097`, true `0.006`), plus an independent
+  bounding-box check that the parametric reading also fails.
+
+  **Also measured before writing: the `0.25°` trig table is good
+  enough.** `arcTo` being relative means quantisation error compounds
+  across eleven arcs, so this was worth checking rather than assuming.
+  Against exact trig the whole contour deviates by at most **0.074% of
+  the box — 0.16px on the driving fixture — and the closure gap does not
+  grow** (129.7 vs 139.4 path units). No finer table, no runtime libm.
+
+  **Measured** (`lo_sd_tdf114848` slide 3, the only ground-truth-backed
+  `cloudCallout` anywhere in the corpus):
+
+  | | score | SSIM | coverage | spurious |
+  |---|---|---|---|---|
+  | slide 3 before | 14.05 | 0.9264 | 95.16% | 8.11% |
+  | slide 3 after | **10.77** | 0.9375 | 95.47% | **4.12%** |
+
+  I predicted 13.0–13.5 and it came in at 10.77 — better than expected,
+  the opposite of last batch's `sun`.
+
+  **Disaggregated to the shape itself**, because the slide-level number
+  understates it — that region is 210x313px including the bubble trail:
+
+  | | meanabs | diff%>20 | coverage | spurious |
+  |---|---|---|---|---|
+  | before | 15.10 | 15.49% | 94.97% | 20.22% |
+  | after | **5.16** | **6.98%** | 96.70% | **3.76%** |
+
+  **One sub-path deliberately omitted, and its cost measured rather than
+  waved at.** The preset's fifth `<a:path>` is `fill="none"` — eleven
+  open arcs drawing the scalloped detail lines *inside* the cloud. Left
+  out, because implementing it needs the open-polyline stroke route. To
+  check that was the right call rather than a convenient one, I
+  rasterised those arcs at the fixture's own size: they would cover
+  **~231px of the shape's 20580px box (1.1%)**, against **3538px still
+  differing (17.4%)**. So the omission is **at most 7% of what remains**;
+  the other 93% is the text wrapping to two lines in PowerPoint and one
+  in ours — the preset-text-rect ticket, owned elsewhere. Worth revisiting
+  only after that lands.
+
+  **Structure notes:**
+  - The body is **eleven fixed constants with no `adj` dependence and no
+    aspect term** — a declared path space maps affinely onto the box, so
+    the body's local outline is identical at every aspect ratio *and*
+    every adjustment. Asserted directly
+    (`cloud_body_ignores_both_aspect_ratio_and_adjustment`), including
+    against a flipped anchor, because a body that moved with `adj` would
+    mean the arc walk had captured a guide it should not have.
+  - The bubbles are the adj-dependent half, and need `cat2`/`sat2` —
+    `x·cos(atan2(z,y))` and `x·sin(atan2(z,y))`. Evaluated as
+    `x·y/hypot(y,z)` and `x·z/hypot(y,z)`, so **no `atan2` is ever
+    called**, only `sqrt`. Same closed-form dodge `ellipse_arc_point`
+    already documents.
+  - `cloudCallout` joins `disjoint_contours`, whose contract this run
+    **widened**: its pieces arrive as four separate `<a:path>` *elements*,
+    not as several `moveTo` in one path like `sun`/`stripedRightArrow`.
+    That spelling turned out not to be what the accessor sorts on — the
+    real axis is disjoint-versus-holed, since only a hole needs the
+    winding-rule fill. The doc now says so, rather than implying the
+    `moveTo` form is the qualifying one.
+  - Every one of the eleven joins would otherwise repeat a vertex
+    (`ellipse_arc_local_at`'s first sample *is* the current point), so
+    each arc after the first is `skip(1)`-ed — the coincident-vertex trap
+    that silently defeats polygon offsetting.
+  - The anchor may sit outside the box (`adj1`/`adj2` unpinned, as with
+    `wedgeRoundRectCallout`), and a *centred* anchor divides by zero in
+    the guide chain. Guarded: the body is still returned and only the
+    bubbles are dropped, since the cloud is not the part that failed.
+
+  **Regression surface, same census instrument as batch 13**: walking all
+  345 ground-truth PNGs (0 unresolved, 0 decks unreadable, both asserted)
+  finds **exactly one** GT-backed slide containing `cloudCallout` — the
+  one measured above. Nothing else can have moved.
+
 - **Hundred-fifty-sixth run** (branch `fleet/group1`): the `prstGeom`
   tail, batch 13 — **`sun`, `bentUpArrow`, `stripedRightArrow`, `star8`
   landed**, and the tail's real constraint turned out to be *ground

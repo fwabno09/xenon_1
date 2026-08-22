@@ -309,6 +309,14 @@ pub fn preset_name_kind(prst: &str, av_lst_text: &str) -> PathKind {
             adj2: extract_named_adj_guide_value(text, "adj2").unwrap_or(BENT_UP_ARROW_DEFAULT_ADJ),
             adj3: extract_named_adj_guide_value(text, "adj3").unwrap_or(BENT_UP_ARROW_DEFAULT_ADJ),
         },
+        // Batch 14: `cloudCallout` shares `wedgeRoundRectCallout`'s
+        // unpinned-anchor idiom exactly — same two defaults, same
+        // "normally outside the shape" meaning — but drives a bubble
+        // trail rather than a tail wedge.
+        "cloudCallout" => PathKind::CloudCallout {
+            adj1: extract_named_adj_guide_value(text, "adj1").unwrap_or(CLOUD_CALLOUT_DEFAULT_ADJ1),
+            adj2: extract_named_adj_guide_value(text, "adj2").unwrap_or(CLOUD_CALLOUT_DEFAULT_ADJ2),
+        },
         "stripedRightArrow" => PathKind::StripedRightArrow {
             adj1: extract_named_adj_guide_value(text, "adj1")
                 .unwrap_or(STRIPED_RIGHT_ARROW_DEFAULT_ADJ),
@@ -537,6 +545,18 @@ const BENT_UP_ARROW_DEFAULT_ADJ: i32 = 25_000;
 /// fraction of `h`; `adj2` the head length as a fraction of `ss`, capped
 /// by the `w`-over-`ss` ceiling `maxAdj2 = */ 84375 w ss`).
 const STRIPED_RIGHT_ARROW_DEFAULT_ADJ: i32 = 50_000;
+
+/// `cloudCallout`'s own `adj1` default (`val -20833`) — the anchor's x
+/// offset from centre as a fraction of `w`. Numerically identical to
+/// [`WEDGE_CALLOUT_DEFAULT_ADJ1`] because ECMA gives the whole callout
+/// family the same default anchor, and **deliberately unpinned** for the
+/// same reason: a callout tail points at something outside the shape.
+const CLOUD_CALLOUT_DEFAULT_ADJ1: i32 = -20_833;
+
+/// `cloudCallout`'s own `adj2` default (`val 62500`) — the anchor's y
+/// offset as a fraction of `h`, likewise unpinned. Shares its value with
+/// [`WEDGE_CALLOUT_DEFAULT_ADJ2`] for the same reason.
+const CLOUD_CALLOUT_DEFAULT_ADJ2: i32 = 62_500;
 
 /// `pie`'s own `adj1` default (`<a:gd name="adj1" fmla="val 0"/>`) — the
 /// sector's start angle. **Not a Pct1000 ratio** like every other default

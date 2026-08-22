@@ -1111,6 +1111,60 @@ pub enum PathKind {
         /// can never shrink away entirely.
         adj: i32,
     },
+    /// `prstGeom prst="cloudCallout"` — a scalloped speech cloud with a
+    /// trail of three shrinking bubbles running toward its anchor.
+    ///
+    /// **Four disjoint pieces**: the cloud body plus one contour per
+    /// bubble, so it shares [`Self::disjoint_contours`]. Unlike
+    /// [`Self::Sun`]/[`Self::StripedRightArrow`], whose pieces are several
+    /// `moveTo` inside one `<a:path>`, these arrive as four separate
+    /// `<a:path>` **elements** — a distinction that does not matter here,
+    /// because what that accessor's contract turns on is disjoint-versus-
+    /// holed, not which XML spelling produced the pieces.
+    ///
+    /// The body is **eleven chained `arcTo`s in a declared `<a:path
+    /// w="43200" h="43200">` space, with no `adj` dependence at all**.
+    /// A declared path space is mapped affinely onto the shape's box, so
+    /// the body's local-frame outline is the same at every aspect ratio
+    /// and every adjustment — the guide chain drives only the bubbles.
+    ///
+    /// **`arcTo`'s `stAng`/`swAng` are true geometric directions here,
+    /// established by measurement rather than assumed.** Each `arcTo` is
+    /// relative — it starts at the current point — so the arcs chain
+    /// continuously under either reading and continuity cannot tell them
+    /// apart. What does: walking all eleven and checking whether the
+    /// contour returns to its own `moveTo`. Reading the angles as ellipse
+    /// *parameters* drifts **4.87%** of the box and pushes the outline
+    /// past the declared space (`y` to 44490 of 43200); reading them as
+    /// true directions — the conversion [`ellipse_arc_point`] already
+    /// resolves in closed form — closes to **0.32%** and lands the
+    /// bounding box on `0..43200` within a few units on both axes. The
+    /// residual 0.32% is in ECMA's own rounded integer constants, not in
+    /// the reading. `cloud_body_closes_onto_its_own_move_to` keeps this
+    /// pinned.
+    ///
+    /// The `0.25°` trig table costs at most **0.074%** of the box across
+    /// all eleven arcs (0.16px on the driving fixture) and does not
+    /// compound — measured against exact trig before this was written, so
+    /// no finer table or runtime libm is needed.
+    ///
+    /// The bubble chain needs `cat2`/`sat2`, which are `x·cos(atan2(z,y))`
+    /// and `x·sin(atan2(z,y))` — evaluated here as `x·y/hypot(y,z)` and
+    /// `x·z/hypot(y,z)`, so **no `atan2` is ever called**, only `sqrt`
+    /// (this engine's determinism rule; the same closed-form dodge
+    /// [`ellipse_arc_point`] documents).
+    ///
+    /// Its `adj1`/`adj2` are unpinned, exactly as
+    /// [`Self::WedgeRoundRectCallout`]'s are: the anchor is normally
+    /// outside the shape, so bubbles legitimately fall outside `[-1,1]`.
+    CloudCallout {
+        /// `adj1` (default `-20833`), the anchor's x offset from centre
+        /// as a fraction of `w`. Unpinned.
+        adj1: i32,
+        /// `adj2` (default `62500`), the anchor's y offset as a fraction
+        /// of `h`. Unpinned.
+        adj2: i32,
+    },
     /// `prstGeom prst="blockArc"` — a thick arc band (an annulus sector).
     ///
     /// Despite looking like [`Self::Donut`] with a bite taken out, this
@@ -1781,6 +1835,33 @@ fn ellipse_arc_local_at(
     pts
 }
 
+/// `cloudCallout`'s declared `<a:path w="43200" h="43200">` space. A
+/// declared path space is mapped affinely onto the shape's box, which is
+/// why the cloud body is aspect-ratio independent in the local frame.
+const CLOUD_PATH_SPAN: f64 = 43_200.0;
+
+/// `cloudCallout`'s body `moveTo`, in [`CLOUD_PATH_SPAN`] units.
+const CLOUD_START: (f64, f64) = (3_900.0, 14_370.0);
+
+/// `cloudCallout`'s eleven body `arcTo`s verbatim from
+/// `presetShapeDefinitions.xml`, as `(wR, hR, stAng, swAng)` —radii in
+/// [`CLOUD_PATH_SPAN`] units, angles in ECMA's 60000ths of a degree and
+/// **true directions** (see [`PathKind::CloudCallout`]). Every entry is a
+/// fixed constant: this body takes no adjustment.
+const CLOUD_BODY_ARCS: [(i32, i32, i32, i32); 11] = [
+    (6_753, 9_190, -11_429_249, 7_426_832),
+    (5_333, 7_267, -8_646_143, 5_396_714),
+    (4_365, 5_945, -8_748_475, 5_983_381),
+    (4_857, 6_595, -7_859_164, 7_034_504),
+    (5_333, 7_273, -4_722_533, 6_541_615),
+    (6_775, 9_220, -2_776_035, 7_816_140),
+    (5_785, 7_867, 37_501, 6_842_000),
+    (6_752, 9_215, 1_347_096, 6_910_353),
+    (7_720, 10_543, 3_974_558, 4_542_661),
+    (4_360, 5_918, -16_496_525, 8_804_134),
+    (4_345, 5_945, -14_809_710, 9_151_131),
+];
+
 /// `smileyFace`'s own `pin -4653 adj 4653` guide bound (symmetric about
 /// zero: a negative `adj` is a frown, not an error — see
 /// [`PathKind::smiley_mouth_points`]).
@@ -1886,6 +1967,7 @@ impl PathKind {
             // [`Self::disjoint_contours`].
             | PathKind::StripedRightArrow { .. }
             | PathKind::Sun { .. }
+            | PathKind::CloudCallout { .. }
             // Flattened arcs, single contour — see
             // [`Self::arc_outline_points`].
             | PathKind::BlockArc { .. }
@@ -3108,7 +3190,8 @@ impl PathKind {
             // which reads worse than the box-shaped shadow this declines
             // to replace.
             | PathKind::StripedRightArrow { .. }
-            | PathKind::Sun { .. } => None,
+            | PathKind::Sun { .. }
+            | PathKind::CloudCallout { .. } => None,
             PathKind::RightArrow | PathKind::LeftArrow => {
                 self.arrow_points(w, h).map(|p| p.to_vec())
             }
@@ -3296,11 +3379,19 @@ impl PathKind {
         }
     }
 
-    /// The several **disjoint** contours of a preset whose single
-    /// `<a:path>` contains more than one `moveTo` but no hole —
-    /// [`PathKind::StripedRightArrow`] and [`PathKind::Sun`] — in the
-    /// shared centered `[-1,1]^2` local frame. `None` for every other
-    /// kind, or for a degenerate box.
+    /// The several **disjoint** contours of a preset made of side-by-side
+    /// pieces rather than a hole — [`PathKind::StripedRightArrow`],
+    /// [`PathKind::Sun`] and [`PathKind::CloudCallout`] — in the shared
+    /// centered `[-1,1]^2` local frame. `None` for every other kind, or
+    /// for a degenerate box.
+    ///
+    /// The pieces may arrive either as several `moveTo` inside **one**
+    /// `<a:path>` (`sun`, `stripedRightArrow`) or as several `<a:path>`
+    /// **elements** (`cloudCallout`'s body and three bubbles). That
+    /// spelling is *not* what this accessor sorts on — what matters is
+    /// disjoint-versus-holed, because only a hole needs the winding-rule
+    /// fill. Both spellings paint identically here, one independent
+    /// backend call per contour.
     ///
     /// **Deliberately not [`Self::ring_contours`].** Several `moveTo`
     /// inside one `<a:path>` is the *same* XML shape as a punched ring,
@@ -3415,6 +3506,101 @@ impl PathKind {
                         HALF_TURN_60K,
                         FULL_TURN_60K,
                     ));
+                }
+                Some(contours)
+            }
+            PathKind::CloudCallout { adj1, adj2 } => {
+                // 1. The body. Eleven relative `arcTo`s walked in the
+                //    declared 43200-square path space, then mapped
+                //    affinely onto the box -- no `adj`, no aspect term.
+                let span = CLOUD_PATH_SPAN;
+                let pf =
+                    |x: f64, y: f64| ((2.0 * x / span - 1.0) as f32, (2.0 * y / span - 1.0) as f32);
+                let mut body = vec![pf(CLOUD_START.0, CLOUD_START.1)];
+                for (wr, hr, st, sw) in CLOUD_BODY_ARCS {
+                    let (wrf, hrf) = (f64::from(wr), f64::from(hr));
+                    // Local-frame radii of this arc's own ellipse. Both
+                    // axes divide by `span`, not by `w`/`h`: the arc
+                    // lives in path space, and the affine map to the box
+                    // is what stretches it.
+                    let (rx, ry) = (2.0 * wrf / span, 2.0 * hrf / span);
+                    // `arcTo` is relative: the ellipse centre is wherever
+                    // it must be to put `stAng` on the current point.
+                    let cur = *body.last().unwrap_or(&(0.0, 0.0));
+                    let off = ellipse_arc_point(wrf, hrf, rx, ry, st);
+                    let (cx, cy) = (cur.0 - off.0, cur.1 - off.1);
+                    // `ellipse_arc_local_at`'s first sample *is* `cur`,
+                    // so skipping it avoids a coincident vertex at every
+                    // one of the eleven joins -- the zero-length edge
+                    // that silently defeats polygon offsetting.
+                    body.extend(
+                        ellipse_arc_local_at(wrf, hrf, rx, ry, cx, cy, st, sw)
+                            .into_iter()
+                            .skip(1),
+                    );
+                }
+                let mut contours = vec![body];
+                // 2. The three tail bubbles. These *are* adj- and
+                //    aspect-dependent, and legitimately fall outside the
+                //    box, so `lf` must not clamp.
+                let (wd2, hd2) = (wf / 2.0, hf / 2.0);
+                let (dx_pos, dy_pos) = (
+                    wf * f64::from(adj1) / 100_000.0,
+                    hf * f64::from(adj2) / 100_000.0,
+                );
+                let (x_pos, y_pos) = (wd2 + dx_pos, hd2 + dy_pos);
+                // `ht = cat2 hd2 dxPos dyPos`, `wt = sat2 wd2 dxPos
+                // dyPos`, then `g2 = cat2 wd2 ht wt`, `g3 = sat2 hd2 ht
+                // wt`. `cat2 x y z = x*cos(atan2(z,y))` = `x*y/hypot`,
+                // `sat2 x y z = x*sin(atan2(z,y))` = `x*z/hypot` -- so
+                // only `sqrt` is ever evaluated, never `atan2`.
+                let m1 = dx_pos.hypot(dy_pos);
+                let m2_src = if m1 > 0.0 {
+                    (hd2 * dx_pos / m1, wd2 * dy_pos / m1)
+                } else {
+                    (0.0, 0.0)
+                };
+                let m2 = m2_src.0.hypot(m2_src.1);
+                if m1 > 0.0 && m2 > 0.0 {
+                    let g2 = wd2 * m2_src.0 / m2;
+                    let g3 = hd2 * m2_src.1 / m2;
+                    // Vector from the anchor to where the ray toward it
+                    // crosses the inscribed ellipse; `g8` is its length
+                    // (`mod g6 g7 0`).
+                    let (g6, g7) = (wd2 + g2 - x_pos, hd2 + g3 - y_pos);
+                    let g8 = g6.hypot(g7);
+                    if g8 > 0.0 {
+                        let g11 = (g8 - ss * 6_600.0 / 21_600.0) / 3.0;
+                        let g12 = ss * 1_800.0 / 21_600.0;
+                        let g13 = g11 + g12;
+                        let g20 = ss * 4_800.0 / 21_600.0 + 2.0 * g11;
+                        let (g25, g26) = (ss * 1_200.0 / 21_600.0, ss * 600.0 / 21_600.0);
+                        // Nearest the anchor is smallest; each bubble
+                        // sits `gN` along the anchor->cloud direction.
+                        for (cx, cy, r) in [
+                            (x_pos, y_pos, g26),
+                            (g13 * g6 / g8 + x_pos, g13 * g7 / g8 + y_pos, g25),
+                            (g20 * g6 / g8 + x_pos, g20 * g7 / g8 + y_pos, g12),
+                        ] {
+                            if r <= 0.0 {
+                                continue;
+                            }
+                            // Circular in EMU (`wR == hR == r`), hence
+                            // elliptical in the local frame.
+                            let (rx, ry) = (2.0 * r / wf, 2.0 * r / hf);
+                            let (lx, ly) = lf(cx, cy);
+                            contours.push(ellipse_arc_local_at(
+                                r,
+                                r,
+                                rx,
+                                ry,
+                                lx,
+                                ly,
+                                0,
+                                FULL_TURN_60K,
+                            ));
+                        }
+                    }
                 }
                 Some(contours)
             }
@@ -5124,6 +5310,167 @@ mod tests {
         assert!((disc_radius(12_500) - 0.75).abs() < 1e-3);
         // The ceiling 46875 leaves `g0 = 3125` -> local 0.0625.
         assert!((disc_radius(99_000) - 0.0625).abs() < 1e-3, "pins to 46875");
+    }
+
+    /// **The test that discriminates `arcTo`'s two angle conventions.**
+    ///
+    /// Eleven relative `arcTo`s chain continuously under *either*
+    /// reading, so continuity proves nothing. Closure does: reading the
+    /// angles as ellipse parameters instead of true directions puts every
+    /// centre slightly wrong and the walk drifts. Measured before this
+    /// was written -- parametric drifts `0.097` in local units, true
+    /// direction closes to `0.006` -- so the `0.02` bound below sits an
+    /// order of magnitude clear of both, and would fail loudly if
+    /// `ellipse_arc_point` ever stopped converting.
+    ///
+    /// The bounding-box half is the second, independent check: a
+    /// well-formed preset fills its own declared path space, and the
+    /// parametric reading overshoots it (`y` to 44490 of 43200).
+    #[test]
+    fn cloud_body_closes_onto_its_own_move_to() {
+        let body = &PathKind::CloudCallout {
+            adj1: -20_833,
+            adj2: 62_500,
+        }
+        .disjoint_contours(1_000, 1_000)
+        .expect("cloudCallout")[0];
+        assert!(
+            body.len() > 100,
+            "eleven flattened arcs, got {}",
+            body.len()
+        );
+        let (first, last) = (body[0], body[body.len() - 1]);
+        let gap = ((f64::from(last.0) - f64::from(first.0)).powi(2)
+            + (f64::from(last.1) - f64::from(first.1)).powi(2))
+        .sqrt();
+        assert!(
+            gap < 0.02,
+            "body must close onto its moveTo; gap {gap} (parametric reading gives ~0.097)"
+        );
+        let (mut lo_x, mut hi_x, mut lo_y, mut hi_y) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
+        for &(x, y) in body {
+            lo_x = lo_x.min(f64::from(x));
+            hi_x = hi_x.max(f64::from(x));
+            lo_y = lo_y.min(f64::from(y));
+            hi_y = hi_y.max(f64::from(y));
+        }
+        for (got, want, what) in [
+            (lo_x, -1.0, "left"),
+            (hi_x, 1.0, "right"),
+            (lo_y, -1.0, "top"),
+            (hi_y, 1.0, "bottom"),
+        ] {
+            assert!(
+                (got - want).abs() < 0.03,
+                "the body should fill its declared path space: {what} edge {got} wanted {want}"
+            );
+        }
+    }
+
+    /// The body is eleven fixed constants in a declared path space, so it
+    /// must be identical at every aspect ratio **and every adjustment** —
+    /// the guide chain drives only the bubbles. A body that moved with
+    /// `adj` would mean the arc walk had picked up a guide it should not
+    /// have.
+    #[test]
+    fn cloud_body_ignores_both_aspect_ratio_and_adjustment() {
+        let body = |w, h, a1, a2| {
+            PathKind::CloudCallout { adj1: a1, adj2: a2 }
+                .disjoint_contours(w, h)
+                .expect("cloudCallout")[0]
+                .clone()
+        };
+        let base = body(1_000, 1_000, -20_833, 62_500);
+        for (w, h, a1, a2, what) in [
+            (3_000_i64, 1_000_i64, -20_833, 62_500, "3:1 box"),
+            (1_000, 4_000, -20_833, 62_500, "1:4 box"),
+            (1_000, 1_000, 40_000, -80_000, "opposite anchor"),
+        ] {
+            let got = body(w, h, a1, a2);
+            assert_eq!(got.len(), base.len(), "{what}: vertex count");
+            for (i, (p, q)) in base.iter().zip(&got).enumerate() {
+                approx(*p, *q, 1e-4, &format!("cloud body vertex {i} at {what}"));
+            }
+        }
+    }
+
+    /// The bubbles are the adj-dependent half: three circles whose radii
+    /// are `ss * 600/1200/1800 / 21600`, i.e. exactly `r`, `2r`, `3r`,
+    /// with the smallest sitting **on** the anchor. Asserting the ratio
+    /// rather than three transcribed radii means a mixed-up `g12`/`g25`/
+    /// `g26` fails even if each value is individually plausible.
+    #[test]
+    fn cloud_bubbles_shrink_toward_the_anchor_and_scale_with_ss() {
+        let (w, h) = (3_600_i64, 1_800_i64);
+        let (adj1, adj2) = (-20_833_i32, 62_500_i32);
+        let contours = PathKind::CloudCallout { adj1, adj2 }
+            .disjoint_contours(w, h)
+            .expect("cloudCallout");
+        assert_eq!(contours.len(), 4, "body plus three bubbles");
+        let (wf, hf) = (w as f64, h as f64);
+        let ss = wf.min(hf);
+        let centroid_and_radius = |c: &Vec<(f32, f32)>| {
+            let n = c.len() as f64;
+            let cx = c.iter().map(|p| f64::from(p.0)).sum::<f64>() / n;
+            let cy = c.iter().map(|p| f64::from(p.1)).sum::<f64>() / n;
+            // Back to EMU on the x axis, where the local frame is scaled
+            // by w/2; the bubbles are circles in EMU, not in local units.
+            let r = c
+                .iter()
+                .map(|p| (f64::from(p.0) - cx).abs())
+                .fold(0.0, f64::max)
+                * wf
+                / 2.0;
+            (cx, cy, r)
+        };
+        let unit = ss * 600.0 / 21_600.0;
+        let mut radii = vec![];
+        for (i, c) in contours.iter().skip(1).enumerate() {
+            let (_, _, r) = centroid_and_radius(c);
+            radii.push(r);
+            let want = unit * (i + 1) as f64;
+            assert!(
+                (r - want).abs() < want * 0.02,
+                "bubble {i}: radius {r} wanted {want} (ss/36 x {})",
+                i + 1
+            );
+        }
+        assert!(
+            radii[0] < radii[1] && radii[1] < radii[2],
+            "bubbles must grow away from the anchor: {radii:?}"
+        );
+        // The first bubble is centred exactly on the anchor.
+        let (cx, cy, _) = centroid_and_radius(&contours[1]);
+        let want_x = 2.0 * (wf / 2.0 + wf * f64::from(adj1) / 100_000.0) / wf - 1.0;
+        let want_y = 2.0 * (hf / 2.0 + hf * f64::from(adj2) / 100_000.0) / hf - 1.0;
+        assert!(
+            (cx - want_x).abs() < 1e-3 && (cy - want_y).abs() < 1e-3,
+            "first bubble centre ({cx},{cy}) should be the anchor ({want_x},{want_y})"
+        );
+        // `adj2 = 62500` puts the anchor below the box on purpose; the
+        // accessor must not clamp it back inside.
+        assert!(
+            want_y > 1.0 && cy > 1.0,
+            "the anchor is outside the box by design and must stay there"
+        );
+    }
+
+    /// A zero-length anchor offset makes `g8` (and `m1`) zero, so the
+    /// bubble chain divides by zero. The body must still be returned —
+    /// the cloud is not the part that failed.
+    #[test]
+    fn cloud_with_a_centred_anchor_keeps_its_body_and_drops_the_bubbles() {
+        let contours = PathKind::CloudCallout { adj1: 0, adj2: 0 }
+            .disjoint_contours(1_000, 1_000)
+            .expect("cloudCallout");
+        assert_eq!(contours.len(), 1, "body only, no degenerate bubbles");
+        assert!(contours[0].len() > 100);
+        for &(x, y) in &contours[0] {
+            assert!(
+                x.is_finite() && y.is_finite(),
+                "no NaN from the guide chain"
+            );
+        }
     }
 
     #[test]
