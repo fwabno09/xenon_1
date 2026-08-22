@@ -17,9 +17,26 @@
 //! the first run's own (plain) style; every run's own authoring now
 //! resolves and paints independently.
 //!
-//! Still no justification and no full `a:pPr/a:defRPr` paragraph-property
-//! chain — direct run properties first, the same narrow-first-slice
-//! posture every other resolver in this crate takes — but the
+//! Still no justification. The `a:pPr/a:defRPr` paragraph-property chain
+//! (ECMA-376 §21.1.2.2.5's "default run properties for this paragraph")
+//! is now **partially** resolved — its **size** (`@sz`, via this module's
+//! own `para_def_rpr_sz_centipt`), **color** (`a:solidFill`, via
+//! [`resolve_run_color_with_para_default`]), and **bold/italic**
+//! (`@b`/`@i`, via `para_def_rpr_bool`) all sit as a tier between a run's
+//! own `a:rPr` and the placeholder/master chain. Size and color close
+//! `Test_Examples/pptx/poi_bug63290.pptx` slide1 (a run with no `a:rPr`
+//! at all, which rendered at the 18pt engine default in black instead of
+//! the paragraph's own authored 40pt red); bold closes
+//! `Test_Examples/pptx/poi_bug65228.pptx` slide1 (two runs whose `a:rPr`
+//! names only `lang`+`sz`, under paragraphs authoring `<a:defRPr b="1">`,
+//! which real PowerPoint renders bold). Its remaining properties are
+//! still **not** read from `a:defRPr` — `@u`/`@strike`, the
+//! `a:latin`/`a:ea` typefaces, and `@cap` (run-level capitalization,
+//! which this engine does not implement anywhere yet, and which is why
+//! `poi_bug65228.pptx`'s own `cap="all"` still renders "März 2021" where
+//! PowerPoint renders "MÄRZ 2021") — direct run properties first, the
+//! same narrow-first-slice posture every other resolver in this crate
+//! takes. Meanwhile the
 //! **placeholder `a:lstStyle`/master `p:txStyles` chain now resolves five
 //! real property categories**, each closing a pixel-verified fixture bug:
 //! a placeholder run's own **text color**, when neither the
@@ -551,8 +568,27 @@ fn resolve_shape_run_styles(shape: &Shape, font_scheme: &FontScheme) -> Vec<Reso
                 .enumerate()
                 .filter_map(|(ri, run)| {
                     let run_index = u32::try_from(ri).ok()?;
-                    let bold = run.r_pr.as_ref().and_then(|p| p.bold).unwrap_or(false);
-                    let italic = run.r_pr.as_ref().and_then(|p| p.italic).unwrap_or(false);
+                    // Same paragraph-default tier the size/color halves of
+                    // `a:pPr/a:defRPr` already resolve in
+                    // `resolve_paragraph_text_runs`: the run's own
+                    // `a:rPr@b`/`@i` wins, then its paragraph's own
+                    // `a:defRPr@b`/`@i`, then off. See
+                    // [`para_def_rpr_bool`]'s own doc comment for the real
+                    // fixture (`poi_bug65228.pptx` slide1, whose two runs
+                    // carry `a:rPr` with only `lang`+`sz` while their
+                    // paragraphs author `<a:defRPr b="1">`).
+                    let bold = run
+                        .r_pr
+                        .as_ref()
+                        .and_then(|p| p.bold)
+                        .or_else(|| para_def_rpr_bool(para, "b"))
+                        .unwrap_or(false);
+                    let italic = run
+                        .r_pr
+                        .as_ref()
+                        .and_then(|p| p.italic)
+                        .or_else(|| para_def_rpr_bool(para, "i"))
+                        .unwrap_or(false);
                     let underline = run
                         .r_pr
                         .as_ref()
@@ -958,6 +994,55 @@ pub struct ResolvedParagraphAlign {
     /// `Option<AlignKind>` to a concrete value (see this type's own doc
     /// comment for the collapse rule).
     pub align: AlignKind,
+    /// This paragraph's own `a:pPr@marL` in EMU — its **left indent from
+    /// the shape's own left text inset** (ECMA-376 §21.1.2.2.7). `0` when
+    /// unauthored, which is also ECMA's own default.
+    ///
+    /// **Why a margin lives on a type named `…Align`**: `@algn`, `@marL`
+    /// and `@marR` are not three independent outputs — they are three
+    /// inputs to the *same single* computation,
+    /// [`crate::render::GlyphRunPaint::line_start_offset_emu`], performed
+    /// in one place ([`crate::render`]'s own `apply_paragraph_alignment`).
+    /// `@marL`/`@marR` inset the content box that `@algn` then centers or
+    /// right-aligns *within*, so resolving them apart from alignment would
+    /// mean two lookups feeding one arithmetic site. The type name is kept
+    /// for API stability; read it as "this paragraph's resolved horizontal
+    /// placement".
+    ///
+    /// **Scope — direct `a:pPr@marL` only, for now.** Unlike this type's
+    /// own `align` (which walks the full `a:lstStyle` → placeholder →
+    /// master `p:txStyles` → `p:defaultTextStyle` chain), the margin is
+    /// read *only* off the paragraph's own `a:pPr`. A deck that authors
+    /// `marL` solely on a layout/master `a:lvlNpPr` is therefore unchanged
+    /// by this tier — deliberately a narrow first slice, recorded rather
+    /// than silently implied, the same posture every other property
+    /// category in this module took on its first landing.
+    pub margin_l_emu: i64,
+    /// This paragraph's own `a:pPr@marR` in EMU — [`Self::margin_l_emu`]'s
+    /// right-hand sibling, narrowing the same content box from the other
+    /// side. Resolved together with it (one authored concept: the
+    /// paragraph's own horizontal content box) so the box can never come
+    /// out asymmetric, which would be a worse render than honoring
+    /// neither. Resolved through the same chain.
+    pub margin_r_emu: i64,
+    /// This paragraph's own `a:pPr@indent` in EMU — the **first line's**
+    /// extra offset relative to [`Self::margin_l_emu`] (ECMA-376
+    /// §21.1.2.2.7). Negative is the overwhelmingly common case: a
+    /// *hanging* indent, where the first line (which is where a bullet
+    /// goes) starts `indent` EMU to the LEFT of the paragraph's own left
+    /// margin, and the wrapped continuation lines start at `marL`.
+    ///
+    /// Consumed by [`crate::render`]'s own bullet pass to place the
+    /// bullet mark at `marL + indent`, which is exactly where PowerPoint
+    /// puts it. Real fixture, measured to the pixel on
+    /// `Test_Examples/pptx/poi_60810.pptx` slide1 (960x540, 9525 EMU/px,
+    /// body placeholder at `off.x=534391` with the default `lIns=91440`):
+    /// its master `p:bodyStyle` authors `lvl1pPr marL="342900"
+    /// indent="-342900"` and `lvl2pPr marL="742950" indent="-285750"`, so
+    /// level-0 bullets belong at `marL+indent = 0` (65.7px) and level-1
+    /// bullets at `457200` (113.7px). The real PowerPoint export puts
+    /// them at 67px and 114px respectively.
+    pub indent_emu: i64,
 }
 
 /// Resolve every shape's own every-paragraph `a:pPr@algn` — see
@@ -1003,13 +1088,33 @@ fn resolve_shape_paragraph_aligns(shape: &Shape) -> Vec<ResolvedParagraphAlign> 
                 .as_ref()
                 .and_then(|p| p.align)
                 .unwrap_or(AlignKind::Left);
+            let (margin_l_emu, margin_r_emu, indent_emu) = para_margins_emu(para);
             Some(ResolvedParagraphAlign {
                 shape_id: shape.id,
                 paragraph_index,
                 align,
+                margin_l_emu,
+                margin_r_emu,
+                indent_emu,
             })
         })
         .collect()
+}
+
+/// One paragraph's own direct `a:pPr@marL`/`@marR` in EMU, defaulting to
+/// ECMA's own `0` when unauthored -- see
+/// [`ResolvedParagraphAlign::margin_l_emu`]'s own doc comment for the
+/// scope (direct only) and for why the pair resolves as one unit. Shared
+/// by [`resolve_shape_paragraph_aligns`] and its `_with_chain` sibling so
+/// the two entry points can never disagree on the margin.
+fn para_margins_emu(para: &Paragraph) -> (i64, i64, i64) {
+    para.props.as_ref().map_or((0, 0, 0), |p| {
+        (
+            p.margin_l.unwrap_or(0),
+            p.margin_r.unwrap_or(0),
+            p.indent.unwrap_or(0),
+        )
+    })
 }
 
 /// [`resolve_slide_paragraph_aligns`], extended with the full paragraph-
@@ -1162,10 +1267,61 @@ fn resolve_shape_paragraph_aligns_with_chain(
                     // real non-placeholder fixture bug this closes.
                     .or_else(|| presentation_tree.and_then(|pt| default_text_style_algn(pt, level)))
                     .unwrap_or(AlignKind::Left);
+            // `@marL`/`@marR`/`@indent` walk the **same five tiers** as
+            // `align` just above, closest-wins: the paragraph's own
+            // `a:pPr`, then this shape's own `a:lstStyle/a:lvlNpPr`, then
+            // the matching layout/master placeholder shape's own
+            // `a:lstStyle`, then the master `p:txStyles` entry for this
+            // placeholder type, then `p:defaultTextStyle`. Each attribute
+            // falls through independently (an `a:lvlNpPr` that exists but
+            // says nothing about `@marL` must not pin it) -- see
+            // [`lst_style_lvl_attr_emu`]. They resolve one-by-one rather
+            // than as a unit because a real `a:lvlNpPr` routinely authors
+            // `marL`+`indent` and no `marR`, and treating the missing one
+            // as "stop the walk" would zero a margin an outer tier does
+            // define.
+            let resolve_attr_emu = |attr: &str, attr_bytes: &[u8], direct: Option<i64>| {
+                direct
+                    .or_else(|| lst_style_lvl_attr_emu(&body.unknown, level, attr))
+                    .or_else(|| {
+                        shape.ph.as_ref().and_then(|ph| {
+                            xenon_layout::placeholder::resolve_placeholder_property(
+                                ph,
+                                layout_tree,
+                                master_shape_tree,
+                                |candidate| {
+                                    lst_style_lvl_attr_emu(
+                                        &candidate.body.as_ref()?.unknown,
+                                        level,
+                                        attr,
+                                    )
+                                },
+                            )
+                            .map(|(v, _level)| v)
+                        })
+                    })
+                    .or_else(|| {
+                        shape.ph.as_ref().zip(master_tree).and_then(|(ph, mt)| {
+                            master_tx_style_attr_emu(mt, ph.ph_type.as_deref(), level, attr_bytes)
+                        })
+                    })
+                    .or_else(|| {
+                        presentation_tree
+                            .and_then(|pt| default_text_style_attr_emu(pt, level, attr_bytes))
+                    })
+                    .unwrap_or(0)
+            };
+            let direct = para.props.as_ref();
+            let margin_l_emu = resolve_attr_emu("marL", b"marL", direct.and_then(|p| p.margin_l));
+            let margin_r_emu = resolve_attr_emu("marR", b"marR", direct.and_then(|p| p.margin_r));
+            let indent_emu = resolve_attr_emu("indent", b"indent", direct.and_then(|p| p.indent));
             Some(ResolvedParagraphAlign {
                 shape_id: shape.id,
                 paragraph_index,
                 align,
+                margin_l_emu,
+                margin_r_emu,
+                indent_emu,
             })
         })
         .collect()
@@ -1273,24 +1429,90 @@ pub struct ResolvedParagraphSpacing {
 /// including-empty-ones posture as [`resolve_slide_paragraph_aligns`].
 #[must_use]
 pub fn resolve_slide_paragraph_spacing(tree: &ShapeTree) -> Vec<ResolvedParagraphSpacing> {
+    resolve_slide_paragraph_spacing_with_chain(tree, None, None, None, None)
+}
+
+/// [`resolve_slide_paragraph_spacing`], extended with the paragraph-
+/// property inheritance chain -- the same five tiers
+/// [`resolve_slide_paragraph_aligns_with_chain`] walks.
+///
+/// **Only `a:spcBef` currently consults the chain.** Its two siblings on
+/// [`ResolvedParagraphSpacing`] stay direct-authoring-only, deliberately
+/// and for different reasons:
+///
+/// * **`a:lnSpc`** was blocked on the `a:spcPct` base question, which is
+///   now **settled**: [`spacing_to_emu`]'s own doc comment carries the
+///   two independent pixel measurements showing the base is the 1.2em
+///   line height, and that function was corrected accordingly. Chaining
+///   `a:lnSpc` is therefore no longer unsafe in principle -- but it would
+///   newly apply to the **34** group-3 fixtures whose masters author it,
+///   so it belongs in its own iteration with its own before/after
+///   measurement, not folded in silently here.
+/// * **`a:spcAft`** is simply unevidenced here: the fixture that drove
+///   this work authors none, only 18 group-3 fixtures author it at master
+///   level at all, and `spcBef`/`spcAft` **sum** between the same two
+///   paragraphs ([`crate::render::build_glyph_runs`]'s own
+///   `prev_space_after_emu`), so enabling both at once would make any
+///   resulting movement impossible to attribute to either.
+#[must_use]
+pub fn resolve_slide_paragraph_spacing_with_chain(
+    tree: &ShapeTree,
+    layout_tree: Option<&ShapeTree>,
+    master_shape_tree: Option<&ShapeTree>,
+    master_tree: Option<&RawTree>,
+    presentation_tree: Option<&RawTree>,
+) -> Vec<ResolvedParagraphSpacing> {
     let mut out = Vec::new();
-    collect_paragraph_spacing(&tree.shapes, &mut out);
+    collect_paragraph_spacing(
+        &tree.shapes,
+        layout_tree,
+        master_shape_tree,
+        master_tree,
+        presentation_tree,
+        &mut out,
+    );
     out
 }
 
-fn collect_paragraph_spacing(nodes: &[ShapeNode], out: &mut Vec<ResolvedParagraphSpacing>) {
+fn collect_paragraph_spacing(
+    nodes: &[ShapeNode],
+    layout_tree: Option<&ShapeTree>,
+    master_shape_tree: Option<&ShapeTree>,
+    master_tree: Option<&RawTree>,
+    presentation_tree: Option<&RawTree>,
+    out: &mut Vec<ResolvedParagraphSpacing>,
+) {
     for node in nodes {
         match node {
             ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
-                out.extend(resolve_shape_paragraph_spacing(s));
+                out.extend(resolve_shape_paragraph_spacing(
+                    s,
+                    layout_tree,
+                    master_shape_tree,
+                    master_tree,
+                    presentation_tree,
+                ));
             }
-            ShapeNode::Group(g) => collect_paragraph_spacing(&g.children, out),
+            ShapeNode::Group(g) => collect_paragraph_spacing(
+                &g.children,
+                layout_tree,
+                master_shape_tree,
+                master_tree,
+                presentation_tree,
+                out,
+            ),
             ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
         }
     }
 }
 
-fn resolve_shape_paragraph_spacing(shape: &Shape) -> Vec<ResolvedParagraphSpacing> {
+fn resolve_shape_paragraph_spacing(
+    shape: &Shape,
+    layout_tree: Option<&ShapeTree>,
+    master_shape_tree: Option<&ShapeTree>,
+    master_tree: Option<&RawTree>,
+    presentation_tree: Option<&RawTree>,
+) -> Vec<ResolvedParagraphSpacing> {
     let Some(body) = shape.body.as_ref() else {
         return Vec::new();
     };
@@ -1323,11 +1545,45 @@ fn resolve_shape_paragraph_spacing(shape: &Shape) -> Vec<ResolvedParagraphSpacin
                 .as_ref()
                 .and_then(|p| p.line_spacing)
                 .map(|s| s.value);
+            // The paragraph's own outline level, keying every chain tier
+            // below -- same per-paragraph (not per-shape) computation
+            // `resolve_shape_paragraph_aligns_with_chain` documents.
+            let level = para.props.as_ref().and_then(|p| p.level).unwrap_or(0);
+            // `a:spcBef` walks the full five-tier chain; see
+            // `resolve_slide_paragraph_spacing_with_chain`'s own doc
+            // comment for why its two siblings deliberately do not.
             let space_before = para
                 .props
                 .as_ref()
                 .and_then(|p| p.space_before)
-                .map(|s| s.value);
+                .map(|s| s.value)
+                .or_else(|| lst_style_lvl_spacing(&body.unknown, level, "spcBef"))
+                .or_else(|| {
+                    shape.ph.as_ref().and_then(|ph| {
+                        xenon_layout::placeholder::resolve_placeholder_property(
+                            ph,
+                            layout_tree,
+                            master_shape_tree,
+                            |candidate| {
+                                lst_style_lvl_spacing(
+                                    &candidate.body.as_ref()?.unknown,
+                                    level,
+                                    "spcBef",
+                                )
+                            },
+                        )
+                        .map(|(v, _level)| v)
+                    })
+                })
+                .or_else(|| {
+                    shape.ph.as_ref().zip(master_tree).and_then(|(ph, mt)| {
+                        master_tx_style_spacing(mt, ph.ph_type.as_deref(), level, b"spcBef")
+                    })
+                })
+                .or_else(|| {
+                    presentation_tree
+                        .and_then(|pt| default_text_style_spacing(pt, level, b"spcBef"))
+                });
             let space_after = para
                 .props
                 .as_ref()
@@ -1378,6 +1634,83 @@ fn end_para_rpr_sz_centipt(bag: &UnknownBag) -> Option<i32> {
         .map(|e| e.bytes.as_slice())?;
     let text = std::str::from_utf8(bytes).ok()?;
     extract_own_attr(text, 0, "sz")?.parse().ok()
+}
+
+/// One paragraph's own `a:pPr/a:defRPr` source span, if it authored one.
+///
+/// ECMA-376 §21.1.2.2.5: `a:defRPr` inside `a:pPr` carries the **default
+/// run properties for every run in that paragraph**, applying to any run
+/// that does not override them with its own `a:rPr`. `a:defRPr` is not in
+/// the P0 typed subset of `a:pPr` (`xenon_model::lift`'s own `a:pPr`
+/// child match types only `a:lnSpc`/`a:spcBef`/`a:spcAft`/the `a:bu*`
+/// family/`a:tabLst`), so it is preserved verbatim in
+/// [`ParaProps::unknown`] -- read here the same way
+/// [`end_para_rpr_sz_centipt`] reads its own untyped sibling out of the
+/// paragraph's bag.
+///
+/// **The real, pixel-verified gap this opens up**: this module's own
+/// header long recorded "no full `a:pPr/a:defRPr` paragraph-property
+/// chain" as an accepted narrowing. `Test_Examples/pptx/poi_bug63290.pptx`
+/// slide1 is the minimal deck that makes it visible -- one paragraph whose
+/// `a:pPr` authors `<a:defRPr sz="4000"><a:solidFill><a:srgbClr
+/// val="FF0000"/></a:solidFill></a:defRPr>`, a first run with **no
+/// `a:rPr` at all** ("DefaultRunProperties "), and a second run whose own
+/// `a:rPr` names `sz="4000"` + green ("ExplicitRunProperties"). Real
+/// PowerPoint renders both at 40pt, the first red; pre-fix Xenon rendered
+/// the first at the 18pt engine default in black, which also pushed the
+/// second run's own start x badly left of where PowerPoint puts it.
+fn para_def_rpr_text(para: &Paragraph) -> Option<&str> {
+    let bytes = para
+        .props
+        .as_ref()?
+        .unknown
+        .entries()
+        .iter()
+        .find(|e| bag_element_local_name(&e.bytes) == Some(b"defRPr".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    std::str::from_utf8(bytes).ok()
+}
+
+/// One paragraph's own `a:pPr/a:defRPr@sz` in centipoints --
+/// [`para_def_rpr_text`]'s size half, [`end_para_rpr_sz_centipt`]'s
+/// `a:pPr`-side analog. `None` when the paragraph authors no `a:pPr`, no
+/// `a:defRPr` in it, no `@sz` on that (a `a:defRPr` that names only a
+/// color is a real and common shape, and must let the size walk continue
+/// to the placeholder/master tiers -- the same attribute-level
+/// fallthrough [`lst_style_lvl_def_rpr_sz`] already documents), or an
+/// unparseable value.
+fn para_def_rpr_sz_centipt(para: &Paragraph) -> Option<i32> {
+    let text = para_def_rpr_text(para)?;
+    extract_own_attr(text, 0, "sz")?.parse().ok()
+}
+
+/// One paragraph's own `a:pPr/a:defRPr@`*attr* as an ECMA `xsd:boolean`
+/// -- [`para_def_rpr_sz_centipt`]'s on/off sibling, used for `@b`/`@i`.
+///
+/// `Some(false)` (an explicitly authored `"0"`/`"false"`) is a real
+/// "off", distinct from `None` ("this paragraph default says nothing
+/// about it, keep walking") -- the same authored-off-vs-absent split
+/// [`lst_style_lvl_bullet_kind`] already draws for `a:buNone`. An
+/// unrecognized lexical value resolves `None` rather than guessing,
+/// matching this module's "preserve authored value beats a lossy guess"
+/// posture.
+///
+/// **Real fixture**: `Test_Examples/pptx/poi_bug65228.pptx` slide1's
+/// "März 2021…" shape authors `<a:defRPr b="1" cap="all">` on both of its
+/// paragraphs while each run's own `a:rPr` names only `lang` + `sz`. Real
+/// PowerPoint renders both lines bold; without this tier they rendered
+/// regular. (That deck's `cap="all"` -- PowerPoint renders "MÄRZ 2021"
+/// upper-cased -- and its `<a:latin typeface="Graphik"/>` are *not* read
+/// here: run-level text capitalization is not implemented anywhere in
+/// this engine yet, and Graphik is not a bundled face, so both remain
+/// open and are recorded as such rather than half-done.)
+fn para_def_rpr_bool(para: &Paragraph, attr: &str) -> Option<bool> {
+    let text = para_def_rpr_text(para)?;
+    match extract_own_attr(text, 0, attr)?.as_str() {
+        "1" | "true" => Some(true),
+        "0" | "false" => Some(false),
+        _ => None,
+    }
 }
 
 /// The local (namespace-prefix-stripped) element name a bag entry's own
@@ -1497,6 +1830,98 @@ fn lst_style_lvl_span(body_bag: &UnknownBag, level: u8) -> Option<(&str, usize, 
 fn lst_style_lvl_algn(body_bag: &UnknownBag, level: u8) -> Option<AlignKind> {
     let (text, start, _end) = lst_style_lvl_span(body_bag, level)?;
     extract_own_attr(text, start, "algn").and_then(|s| align_kind_from_str(&s))
+}
+
+/// A bag-preserved `a:lstStyle`'s own `a:lvlNpPr@`*attr* at `level`,
+/// parsed as EMU — [`lst_style_lvl_algn`]'s numeric sibling, used for
+/// `@marL`/`@marR`/`@indent`. Same attribute-level-fallthrough posture:
+/// a level entry that exists but does not carry this particular
+/// attribute resolves `None`, letting the walk continue outward rather
+/// than pinning the value at that tier.
+fn lst_style_lvl_attr_emu(body_bag: &UnknownBag, level: u8, attr: &str) -> Option<i64> {
+    let (text, start, _end) = lst_style_lvl_span(body_bag, level)?;
+    extract_own_attr(text, start, attr)?.parse().ok()
+}
+
+/// One `a:spcBef`/`a:spcAft`/`a:lnSpc` wrapper's own `a:spcPct`/`a:spcPts`
+/// value, scanned out of an already-narrowed span. `a:spcPct` is checked
+/// first because ECMA's `CT_TextSpacing` is a choice group -- at most one
+/// is ever present -- and a percentage is by far the common authoring.
+fn spacing_value_in_span(text: &str, tag: &str) -> Option<PctOrPts> {
+    let start = find_tag_start(text, tag)?;
+    let end = find_tag_close(text, start, tag)?;
+    let inner = &text[start..end];
+    if let Some(p) = find_tag_start(inner, "spcPct") {
+        return extract_own_attr(inner, p, "val")?.parse().ok().map(PctOrPts::Pct);
+    }
+    let p = find_tag_start(inner, "spcPts")?;
+    extract_own_attr(inner, p, "val")?.parse().ok().map(PctOrPts::Pts)
+}
+
+/// A bag-preserved `a:lstStyle`'s own `a:lvlNpPr/a:spcBef` (or sibling)
+/// at `level` -- [`lst_style_lvl_attr_emu`]'s spacing-shaped sibling.
+fn lst_style_lvl_spacing(body_bag: &UnknownBag, level: u8, tag: &str) -> Option<PctOrPts> {
+    let (text, start, end) = lst_style_lvl_span(body_bag, level)?;
+    spacing_value_in_span(&text[start..end], tag)
+}
+
+/// An `@val` attribute off a [`RawTree`] element node, parsed as `i32` --
+/// the shared leaf read behind [`tree_lvl_spacing`].
+fn node_val_i32(tree: &RawTree, node: usize) -> Option<i32> {
+    let RawKind::Element { attrs, .. } = &tree.node(node).kind else {
+        return None;
+    };
+    attrs
+        .iter()
+        .find(|a| a.name.as_slice() == b"val")
+        .and_then(|a| std::str::from_utf8(&a.value_raw).ok())
+        .and_then(|s| s.parse().ok())
+}
+
+/// [`spacing_value_in_span`]'s [`RawTree`] counterpart: the named spacing
+/// wrapper under an already-located `a:lvlNpPr` node.
+fn tree_lvl_spacing(tree: &RawTree, lvl_node: usize, tag: &[u8]) -> Option<PctOrPts> {
+    let wrapper = find_first_by_local_name(tree, lvl_node, tag)?;
+    if let Some(pct) = find_first_by_local_name(tree, wrapper, b"spcPct") {
+        return node_val_i32(tree, pct).map(PctOrPts::Pct);
+    }
+    let pts = find_first_by_local_name(tree, wrapper, b"spcPts")?;
+    node_val_i32(tree, pts).map(PctOrPts::Pts)
+}
+
+/// The master `p:txStyles` entry's own spacing wrapper at `level` --
+/// [`master_tx_style_attr_emu`]'s spacing sibling.
+///
+/// **The real gap this closes**: `Test_Examples/pptx/poi_60810.pptx`
+/// slide1 authors no `a:spcBef` anywhere on the slide or its
+/// slideLayout4; the 20% inter-paragraph gap lives solely in
+/// `slideMaster1.xml`'s `<p:bodyStyle><a:lvl1pPr><a:spcBef><a:spcPct
+/// val="20000"/>`. Without this tier every paragraph packed tight,
+/// accumulating a measured 52px vertical drift by the slide's last line.
+fn master_tx_style_spacing(
+    master_tree: &RawTree,
+    ph_type: Option<&str>,
+    level: u8,
+    tag: &[u8],
+) -> Option<PctOrPts> {
+    let lvl_node = master_tx_style_lvl_node(master_tree, ph_type, level)?;
+    tree_lvl_spacing(master_tree, lvl_node, tag)
+}
+
+/// `p:defaultTextStyle`'s own spacing wrapper at `level` -- ECMA's
+/// terminal tier, tried for every shape (placeholder or not), same as its
+/// alignment and margin counterparts.
+fn default_text_style_spacing(
+    presentation_tree: &RawTree,
+    level: u8,
+    tag: &[u8],
+) -> Option<PctOrPts> {
+    let root = presentation_tree.root_index();
+    let default_text_style =
+        find_first_by_local_name(presentation_tree, root, b"defaultTextStyle")?;
+    let lvl_tag = lvl_ppr_tag(level);
+    let lvl_node = find_first_by_local_name(presentation_tree, default_text_style, &lvl_tag)?;
+    tree_lvl_spacing(presentation_tree, lvl_node, tag)
 }
 
 /// A bag-preserved `a:lstStyle`'s own `a:lvlNpPr/a:defRPr@sz` at `level`
@@ -1854,13 +2279,47 @@ fn resolve_shape_paragraph_bullets_with_chain(
 /// (`a:lnSpc`), overriding the unauthored-case default
 /// ([`default_line_pitch_emu`]) outright — this function itself has no
 /// opinion on which; it only ever converts the raw spec to EMU.
+///
+/// **`Pct`'s base is the LINE HEIGHT (1.2em), not the font size (1.0em)
+/// — measured against two real PowerPoint exports, for both callers
+/// independently.** ECMA calls `a:spcPct` a percentage of "the line", and
+/// PowerPoint's own "100%" line spacing is *single* spacing, which is the
+/// same ~1.2em figure [`default_line_pitch_emu`] was separately
+/// calibrated to. Reading it as a percentage of 1.0em made every
+/// percentage-authored spacing ~17% too tight.
+///
+/// **Evidence 1 — `a:lnSpc`** (`Test_Examples/pptx/
+/// poi_LIBRE_OFFICE-100610-0.pptx` slide1, "CustomShape 2"): four
+/// consecutive `sz="2400"` paragraphs, each authoring `<a:lnSpc><a:spcPct
+/// val="100000"/></a:lnSpc>`, with **no** `a:spcBef`/`a:spcAft` anywhere
+/// and **no** `p:txStyles` in either of that deck's masters — so the
+/// paragraph-to-paragraph advance is purely `a:lnSpc`. At 1280x720
+/// (9525 EMU/px) the two readings predict 32.00px (1.0em) and 38.40px
+/// (1.2em). The real export measures **38 and 39px**; this engine
+/// measured **32 and 32px** before this change.
+///
+/// **Evidence 2 — `a:spcBef`**, checked separately rather than assumed to
+/// share a base (`Test_Examples/pptx/
+/// poi_at.ecodesign.www_downloads_Vertiefungsvortrag_elektronik.pptx`
+/// slide1): two consecutive `sz="2400"` paragraphs each authoring
+/// `<a:spcBef><a:spcPct val="50000"/></a:spcBef>`, no `a:lnSpc`. Advance
+/// = default pitch + gap, predicting 54.4px (1.0em gap) or 57.6px (1.2em
+/// gap). The real export measures **58px**; this engine measured 55px.
+/// That deck's own unspaced 14pt lines measure 22-23px against
+/// `default_line_pitch_emu`'s 22.4px prediction, independently confirming
+/// the 1.2em pitch model the gap arithmetic rests on.
+///
+/// Computed as one unreduced fraction (`sz * 127 * 6 * pct / (5 *
+/// 100000)`) rather than by calling [`default_line_pitch_emu`] and
+/// scaling its result, so there is exactly **one** [`round_emu`] site and
+/// no intermediate rounding — App K B.46's own discipline.
 #[must_use]
 pub fn spacing_to_emu(spec: PctOrPts, reference_sz_centipt: i32) -> i64 {
     let emu = match spec {
         PctOrPts::Pts(centipt) => i64::from(centipt) * 127,
         PctOrPts::Pct(pct1000) => {
             let sz_emu = i64::from(reference_sz_centipt) * 127;
-            round_emu(i128::from(sz_emu) * i128::from(pct1000), 100_000)
+            round_emu(i128::from(sz_emu) * 6 * i128::from(pct1000), 5 * 100_000)
         }
     };
     emu.max(0)
@@ -2030,6 +2489,45 @@ pub fn resolve_run_color_full(
     clr_map: &ClrMap,
     scheme: &ColorScheme,
 ) -> Option<ResolvedColor> {
+    resolve_run_color_with_para_default(color_spec, None, slide_tree, shape_bag, clr_map, scheme)
+}
+
+/// [`resolve_run_color_full`] with ECMA-376's **paragraph default run
+/// properties** tier (`a:pPr/a:defRPr/a:solidFill`, passed as the already-
+/// narrowed `para_def_rpr_text` span) spliced in between its two existing
+/// tiers, giving the full closest-wins chain:
+///
+/// 1. the run's own direct `a:rPr/a:solidFill`, transform chain applied;
+/// 2. **the owning paragraph's own `a:pPr/a:defRPr/a:solidFill`**
+///    ([`crate::theme::resolve_def_rpr_color_in`], same base-color +
+///    LR-A2 transform composition);
+/// 3. the owning shape's `p:style/a:fontRef` color.
+///
+/// **Why tier 2 sits above the shape's `a:fontRef`, not below it**: both
+/// are defaults a run's own `a:rPr` overrides, so the question is only
+/// which is *closer* to the run. `a:defRPr` is authored on that run's own
+/// immediate parent paragraph; `p:style/a:fontRef` is a shape-wide
+/// style-matrix reference one whole level further out. ECMA's text
+/// property resolution is innermost-first, so the paragraph's own
+/// explicit default wins. (`poi_bug63290.pptx`, the fixture that drove
+/// this, cannot by itself distinguish the two orderings -- its shape is a
+/// bare `p:sp` with no `p:style` at all, so tier 3 is vacuous there; the
+/// ordering above is chosen on ECMA's nesting rule, and
+/// `resolve_run_color_with_para_default_prefers_the_paragraph_default_
+/// over_the_shape_font_ref` pins it directly rather than leaving it to
+/// coincidence.)
+///
+/// `para_def_rpr_text: None` (no `a:pPr`, or no `a:defRPr` in it) makes
+/// this behave exactly as [`resolve_run_color_full`] always did.
+#[must_use]
+pub fn resolve_run_color_with_para_default(
+    color_spec: Option<&ColorSpec>,
+    para_def_rpr_text: Option<&str>,
+    slide_tree: Option<&RawTree>,
+    shape_bag: &UnknownBag,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedColor> {
     if let Some(spec) = color_spec {
         if let Some(rgb) = color_value_rgb(&spec.value, clr_map, scheme) {
             let ops = slide_tree
@@ -2037,6 +2535,11 @@ pub fn resolve_run_color_full(
                 .unwrap_or_default();
             return Some(apply_color_transforms((rgb.r, rgb.g, rgb.b), &ops));
         }
+    }
+    if let Some(color) =
+        para_def_rpr_text.and_then(|t| crate::theme::resolve_def_rpr_color_in(t, clr_map, scheme))
+    {
+        return Some(color);
     }
     resolve_shape_font_ref_color(shape_bag, clr_map, scheme)
 }
@@ -2719,6 +3222,35 @@ fn master_tx_style_algn(
         .and_then(align_kind_from_str)
 }
 
+/// [`master_tx_style_algn`]'s numeric sibling: the master `p:txStyles`
+/// entry's own `a:lvlNpPr@`*attr* at `level`, parsed as EMU. Used for
+/// `@marL`/`@marR`/`@indent`.
+///
+/// **The real, pixel-verified gap this tier closes**:
+/// `Test_Examples/pptx/poi_60810.pptx` slide1's body paragraphs author no
+/// `a:pPr@marL` at all, and neither its slide nor its slideLayout4
+/// content placeholder carries an `a:lstStyle` saying anything about
+/// margins -- the indentation lives solely in `slideMaster1.xml`'s own
+/// `<p:bodyStyle><a:lvl1pPr marL="342900" indent="-342900">` /
+/// `<a:lvl2pPr marL="742950" indent="-285750">`. Without this tier every
+/// bulleted line rendered flush at the shape's own text inset.
+fn master_tx_style_attr_emu(
+    master_tree: &RawTree,
+    ph_type: Option<&str>,
+    level: u8,
+    attr: &[u8],
+) -> Option<i64> {
+    let lvl_node = master_tx_style_lvl_node(master_tree, ph_type, level)?;
+    let RawKind::Element { attrs, .. } = &master_tree.node(lvl_node).kind else {
+        return None;
+    };
+    attrs
+        .iter()
+        .find(|a| a.name.as_slice() == attr)
+        .and_then(|a| std::str::from_utf8(&a.value_raw).ok())
+        .and_then(|s| s.parse().ok())
+}
+
 /// The master `p:txStyles` chain's own paragraph-BULLET tier — the real,
 /// pixel-verified gap `Test_Examples/pptx/poi_2411-Performance_Up.pptx`
 /// slide13's own three body paragraphs expose: no `a:pPr` at all on any of
@@ -2856,6 +3388,30 @@ fn default_text_style_algn(presentation_tree: &RawTree, level: u8) -> Option<Ali
         .and_then(align_kind_from_str)
 }
 
+/// [`default_text_style_algn`]'s numeric sibling -- `p:defaultTextStyle`'s
+/// own `a:lvlNpPr@`*attr* at `level`, parsed as EMU. ECMA's terminal
+/// tier for `@marL`/`@marR`/`@indent`, tried for every shape (placeholder
+/// or not), same as its alignment counterpart.
+fn default_text_style_attr_emu(
+    presentation_tree: &RawTree,
+    level: u8,
+    attr: &[u8],
+) -> Option<i64> {
+    let root = presentation_tree.root_index();
+    let default_text_style =
+        find_first_by_local_name(presentation_tree, root, b"defaultTextStyle")?;
+    let lvl_tag = lvl_ppr_tag(level);
+    let lvl_node = find_first_by_local_name(presentation_tree, default_text_style, &lvl_tag)?;
+    let RawKind::Element { attrs, .. } = &presentation_tree.node(lvl_node).kind else {
+        return None;
+    };
+    attrs
+        .iter()
+        .find(|a| a.name.as_slice() == attr)
+        .and_then(|a| std::str::from_utf8(&a.value_raw).ok())
+        .and_then(|s| s.parse().ok())
+}
+
 /// [`default_text_style_algn`]'s own text-SIZE sibling -- the
 /// `p:defaultTextStyle` analog of [`master_tx_style_sz_centipt`], minus
 /// that function's own leading `ph_type`-keyed style-list selection step
@@ -2929,10 +3485,21 @@ fn resolve_paragraph_text_runs(
             // for a title/ctrTitle placeholder shape with no master
             // `p:txStyles` entry either, `DEFAULT_SZ_CENTIPT` otherwise
             // (see `is_title_placeholder`'s own doc comment).
+            // Tier 1.5, between the run's own `a:rPr@sz` and the
+            // placeholder chain: this run's own **paragraph**'s
+            // `a:pPr/a:defRPr@sz` (ECMA-376 §21.1.2.2.5's default run
+            // properties). Closer to the run than any placeholder/master
+            // tier -- it is authored on the run's own parent element --
+            // so it wins over them, while the run's own `a:rPr@sz` still
+            // wins over it. See [`para_def_rpr_sz_centipt`]'s own doc
+            // comment for the real fixture (`poi_bug63290.pptx` slide1,
+            // where the first run has no `a:rPr` at all and rendered at
+            // the 18pt engine default instead of the authored 40pt).
             let sz_centipt = run
                 .r_pr
                 .as_ref()
                 .and_then(|p| p.sz_centipt)
+                .or_else(|| para_def_rpr_sz_centipt(para))
                 .or(placeholder_sz_centipt)
                 .unwrap_or(default_sz_centipt);
             // Apply the shape's own cached autofit fontScale, if any --
@@ -2958,10 +3525,16 @@ fn resolve_paragraph_text_runs(
             // [`placeholder_lst_style_color`]); (3) the hardcoded terminal
             // default, unchanged.
             let color_spec = run.r_pr.as_ref().and_then(|p| p.color.as_ref());
-            let color =
-                resolve_run_color_full(color_spec, slide_tree, &shape.unknown, clr_map, scheme)
-                    .or(placeholder_color)
-                    .unwrap_or(DEFAULT_TEXT_COLOR);
+            let color = resolve_run_color_with_para_default(
+                color_spec,
+                para_def_rpr_text(para),
+                slide_tree,
+                &shape.unknown,
+                clr_map,
+                scheme,
+            )
+            .or(placeholder_color)
+            .unwrap_or(DEFAULT_TEXT_COLOR);
             // [`ResolvedTextRun::shadow`]'s own three-tier chain: (1) this
             // run's own direct `a:rPr/a:effectLst`
             // ([`run_direct_outer_shadow`], reading straight off the run's
@@ -3017,7 +3590,7 @@ mod tests {
     use xenon_xml::emit::Anchor;
     use xenon_model::tree::{
         BodyPr, Bullet, BulletFont, BulletSize, ChildRef, FontFace, ParaProps, PhRef, Run, RunKind,
-        RunProps, SpPr, TextBody,
+        RunProps, SpPr, SpacingSpec, TextBody,
     };
     use xenon_xml::emit::UnknownBag;
 
@@ -4208,6 +4781,266 @@ mod tests {
             .expect("lifts without an internal-invariant error")
             .expect("shape-bearing part");
         (raw_tree, lifted.tree)
+    }
+
+    /// `Test_Examples/pptx/poi_bug63290.pptx` slide1's own paragraph
+    /// shape, transcribed verbatim: a non-placeholder `txBox` whose
+    /// `a:pPr` authors `<a:defRPr sz="4000">` + red `a:solidFill`, a first
+    /// run with **no `a:rPr` at all**, and a second run whose own `a:rPr`
+    /// names `sz="4000"` + green. The `p:style`-less shape means the
+    /// `a:fontRef` tier is vacuous here, exactly as in the real deck.
+    fn lift_para_def_rpr_slide() -> (RawTree, ShapeTree) {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Textfeld 1"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="1475472" y="3075057"/><a:ext cx="9241056" cy="707886"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/></p:spPr><p:txBody><a:bodyPr wrap="none" rtlCol="0"><a:spAutoFit/></a:bodyPr><a:lstStyle/><a:p><a:pPr><a:defRPr lang="de-DE" sz="4000" dirty="0" err="1" smtClean="0"><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></a:defRPr></a:pPr><a:r><a:t>DefaultRunProperties </a:t></a:r><a:r><a:rPr lang="de-DE" sz="4000" dirty="0" err="1" smtClean="0"><a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></a:rPr><a:t>ExplicitRunProperties</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+        let raw_tree =
+            RawTree::parse(xml, &xenon_xml::guard::XmlLimits::default()).expect("parses");
+        let mut diags = Vec::new();
+        let lifted = xenon_model::lift::lift_part(&raw_tree, "ppt/slides/slide1.xml", &mut diags)
+            .expect("lifts without an internal-invariant error")
+            .expect("shape-bearing part");
+        (raw_tree, lifted.tree)
+    }
+
+    /// The bug itself: a run with no `a:rPr` whatsoever must take BOTH its
+    /// size and its color from its own paragraph's `a:pPr/a:defRPr`, not
+    /// from the engine's terminal defaults.
+    #[test]
+    fn para_def_rpr_supplies_size_and_color_to_a_run_with_no_rpr() {
+        let (raw_tree, tree) = lift_para_def_rpr_slide();
+        let scheme = fixture_theme_scheme();
+        let clr_map = fixture_clr_map();
+        let runs = resolve_slide_text_runs_with_chain(
+            &tree,
+            None,
+            None,
+            None,
+            Some(&raw_tree),
+            None,
+            &clr_map,
+            &scheme,
+        );
+
+        let default_run = runs
+            .iter()
+            .find(|r| r.text.trim() == "DefaultRunProperties")
+            .expect("the a:rPr-less run resolves");
+        assert_eq!(
+            default_run.sz_centipt, 4000,
+            "size must come from a:pPr/a:defRPr@sz (40pt), not DEFAULT_SZ_CENTIPT"
+        );
+        assert_ne!(
+            default_run.sz_centipt, DEFAULT_SZ_CENTIPT,
+            "18pt engine default is the exact pre-fix bug"
+        );
+        assert_eq!(
+            default_run.color,
+            ResolvedColor {
+                r: 0xFF,
+                g: 0x00,
+                b: 0x00,
+                a: 255,
+            },
+            "color must come from a:pPr/a:defRPr/a:solidFill (FF0000)"
+        );
+        assert_ne!(
+            default_run.color, DEFAULT_TEXT_COLOR,
+            "opaque black is the exact pre-fix bug"
+        );
+    }
+
+    /// The other half of the same paragraph: an `a:rPr`-bearing run must
+    /// keep winning over the paragraph default, so the fix cannot have
+    /// simply made `a:defRPr` override everything.
+    #[test]
+    fn a_runs_own_rpr_still_beats_its_paragraphs_def_rpr() {
+        let (raw_tree, tree) = lift_para_def_rpr_slide();
+        let scheme = fixture_theme_scheme();
+        let clr_map = fixture_clr_map();
+        let runs = resolve_slide_text_runs_with_chain(
+            &tree,
+            None,
+            None,
+            None,
+            Some(&raw_tree),
+            None,
+            &clr_map,
+            &scheme,
+        );
+        let explicit = runs
+            .iter()
+            .find(|r| r.text == "ExplicitRunProperties")
+            .expect("the explicit run resolves");
+        assert_eq!(
+            explicit.color,
+            ResolvedColor {
+                r: 0x00,
+                g: 0xFF,
+                b: 0x00,
+                a: 255,
+            },
+            "the run's own green a:rPr must beat the paragraph's red a:defRPr"
+        );
+        assert_eq!(explicit.sz_centipt, 4000);
+    }
+
+    /// Pins the precedence claim `resolve_run_color_with_para_default`'s
+    /// own doc comment makes but which `poi_bug63290.pptx` cannot itself
+    /// distinguish (its shape has no `p:style`): the paragraph's own
+    /// `a:defRPr` is nearer the run than the shape-wide
+    /// `p:style/a:fontRef`, so it wins.
+    #[test]
+    fn resolve_run_color_with_para_default_prefers_the_paragraph_default_over_the_shape_font_ref() {
+        let scheme = fixture_theme_scheme();
+        let clr_map = fixture_clr_map();
+        // A shape whose style-ref font color is lt1 (white in this theme).
+        let mut shape_bag = UnknownBag::new();
+        shape_bag.push(
+            Anchor::AtStart,
+            br#"<p:style><a:fontRef idx="minor"><a:schemeClr val="lt1"/></a:fontRef></p:style>"#
+                .to_vec(),
+        );
+        let def_rpr = r#"<a:defRPr sz="4000"><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></a:defRPr>"#;
+
+        // Sanity: with no paragraph default, the fontRef tier really does
+        // answer white -- otherwise this test proves nothing.
+        assert_eq!(
+            resolve_run_color_with_para_default(None, None, None, &shape_bag, &clr_map, &scheme),
+            Some(ResolvedColor {
+                r: 0xFF,
+                g: 0xFF,
+                b: 0xFF,
+                a: 255
+            }),
+            "sanity: the shape's own a:fontRef resolves lt1/white here"
+        );
+
+        assert_eq!(
+            resolve_run_color_with_para_default(
+                None,
+                Some(def_rpr),
+                None,
+                &shape_bag,
+                &clr_map,
+                &scheme
+            ),
+            Some(ResolvedColor {
+                r: 0xFF,
+                g: 0x00,
+                b: 0x00,
+                a: 255
+            }),
+            "the paragraph's own a:defRPr is nearer the run than the shape's a:fontRef"
+        );
+    }
+
+    /// `para_def_rpr_text: None` must leave the function byte-identical in
+    /// behavior to [`resolve_run_color_full`], which delegates to it.
+    #[test]
+    fn resolve_run_color_with_para_default_matches_full_when_there_is_no_para_default() {
+        let scheme = fixture_theme_scheme();
+        let clr_map = fixture_clr_map();
+        let mut shape_bag = UnknownBag::new();
+        shape_bag.push(
+            Anchor::AtStart,
+            br#"<p:style><a:fontRef idx="minor"><a:schemeClr val="lt1"/></a:fontRef></p:style>"#
+                .to_vec(),
+        );
+        for spec in [
+            None,
+            Some(ColorSpec {
+                value: ColorValue::Scheme("accent2".to_string()),
+                at: at(),
+            }),
+        ] {
+            assert_eq!(
+                resolve_run_color_with_para_default(
+                    spec.as_ref(),
+                    None,
+                    None,
+                    &shape_bag,
+                    &clr_map,
+                    &scheme
+                ),
+                resolve_run_color_full(spec.as_ref(), None, &shape_bag, &clr_map, &scheme),
+                "the None-para-default path must not change existing behavior"
+            );
+        }
+    }
+
+    /// A `a:defRPr` that names a color but no `@sz` must let the SIZE walk
+    /// continue (attribute-level fallthrough), not pin the engine default.
+    #[test]
+    fn para_def_rpr_size_and_color_fall_through_independently() {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="T"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></a:defRPr></a:pPr><a:r><a:t>ColorOnly</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+        let raw_tree =
+            RawTree::parse(xml, &xenon_xml::guard::XmlLimits::default()).expect("parses");
+        let mut diags = Vec::new();
+        let tree = xenon_model::lift::lift_part(&raw_tree, "ppt/slides/slide1.xml", &mut diags)
+            .expect("lifts")
+            .expect("shape-bearing")
+            .tree;
+        let scheme = fixture_theme_scheme();
+        let clr_map = fixture_clr_map();
+        let runs = resolve_slide_text_runs_with_chain(
+            &tree,
+            None,
+            None,
+            None,
+            Some(&raw_tree),
+            None,
+            &clr_map,
+            &scheme,
+        );
+        let run = runs.first().expect("one run");
+        assert_eq!(
+            run.color,
+            ResolvedColor {
+                r: 0xFF,
+                g: 0x00,
+                b: 0x00,
+                a: 255
+            },
+            "the color half still resolves"
+        );
+        assert_eq!(
+            run.sz_centipt, DEFAULT_SZ_CENTIPT,
+            "a size-silent a:defRPr must fall through to the terminal default, \
+             not be treated as size 0 or block the walk"
+        );
+    }
+
+    /// `Test_Examples/pptx/poi_bug65228.pptx` slide1's own paragraph
+    /// shape: a run whose `a:rPr` names only `lang` + `sz` (no `@b`, no
+    /// color) under a paragraph authoring `<a:defRPr b="1" cap="all">`
+    /// with a white `a:solidFill`. Real PowerPoint renders it bold white.
+    #[test]
+    fn para_def_rpr_supplies_bold_to_a_run_whose_rpr_omits_it() {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="P"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr b="1"><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill></a:defRPr></a:pPr><a:r><a:rPr lang="de-AT" sz="2800"/><a:t>Bolded</a:t></a:r></a:p><a:p><a:pPr><a:defRPr b="1"/></a:pPr><a:r><a:rPr lang="de-AT" b="0"/><a:t>ExplicitOff</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+        let raw_tree =
+            RawTree::parse(xml, &xenon_xml::guard::XmlLimits::default()).expect("parses");
+        let mut diags = Vec::new();
+        let tree = xenon_model::lift::lift_part(&raw_tree, "ppt/slides/slide1.xml", &mut diags)
+            .expect("lifts")
+            .expect("shape-bearing")
+            .tree;
+        let font_scheme = FontScheme::default();
+        let styles = resolve_slide_run_styles(&tree, &font_scheme);
+
+        assert!(
+            styles[0].bold,
+            "a:pPr/a:defRPr@b=\"1\" must bold a run whose own a:rPr omits @b"
+        );
+        assert!(
+            !styles[1].bold,
+            "a run's own explicit b=\"0\" must still beat its paragraph's defRPr b=\"1\""
+        );
+        assert!(
+            styles.iter().all(|s| !s.italic),
+            "no @i authored anywhere -> italic stays off (the tier must not \
+             turn on properties it was never given)"
+        );
     }
 
     /// The real `poi_pptx2svg.pptx` deck's own `ppt/theme/theme1.xml`
@@ -5480,6 +6313,160 @@ mod tests {
     /// [`master_tree_with_tx_styles`]'s `p:presentation`/
     /// `p:defaultTextStyle` counterpart -- same minimal-wrapper shape, for
     /// this tier's own tests.
+    /// The real gap: `Test_Examples/pptx/poi_60810.pptx` slide1 authors no
+    /// `a:spcBef` on the slide OR its slideLayout4 -- the 20%
+    /// inter-paragraph gap lives solely in `slideMaster1`'s
+    /// `<p:bodyStyle><a:lvl1pPr><a:spcBef><a:spcPct val="20000"/>`.
+    /// Pre-fix `resolve_slide_paragraph_spacing` took only a `ShapeTree`
+    /// and so could never see it; every paragraph packed tight, drifting a
+    /// measured 52px up by the slide's last line.
+    #[test]
+    fn resolve_slide_paragraph_spacing_reads_spc_bef_from_the_master_tx_styles_tier() {
+        let master = master_tree_with_tx_styles(
+            r#"<p:txStyles><p:bodyStyle><a:lvl1pPr><a:spcBef><a:spcPct val="20000"/></a:spcBef></a:lvl1pPr></p:bodyStyle></p:txStyles>"#,
+        );
+        let tree = shape_tree_of(vec![shape_with_body_and_ph(
+            "body#1",
+            "body",
+            Some(1),
+            Some(text_body(vec![para_with_runs(vec![run_with("Line", None)])])),
+        )]);
+
+        // Direct-only entry point: still blind to the master, unchanged.
+        let direct = resolve_slide_paragraph_spacing(&tree);
+        assert_eq!(
+            direct[0].space_before, None,
+            "the direct-only entry point must keep its old behaviour exactly"
+        );
+
+        let chained =
+            resolve_slide_paragraph_spacing_with_chain(&tree, None, None, Some(&master), None);
+        assert_eq!(
+            chained[0].space_before,
+            Some(PctOrPts::Pct(20_000)),
+            "a:spcBef must resolve from the master p:txStyles bodyStyle tier"
+        );
+    }
+
+    /// A paragraph's own authored `a:spcBef` still wins over every outer
+    /// tier -- the chain must not invert closest-wins precedence.
+    #[test]
+    fn a_paragraphs_own_spc_bef_still_beats_the_master_tx_styles_tier() {
+        let master = master_tree_with_tx_styles(
+            r#"<p:txStyles><p:bodyStyle><a:lvl1pPr><a:spcBef><a:spcPct val="20000"/></a:spcBef></a:lvl1pPr></p:bodyStyle></p:txStyles>"#,
+        );
+        let mut para = para_with_runs(vec![run_with("Line", None)]);
+        para.props = Some(ParaProps {
+            align: None,
+            level: None,
+            margin_l: None,
+            margin_r: None,
+            indent: None,
+            rtl: None,
+            def_tab_sz: None,
+            line_spacing: None,
+            space_before: Some(SpacingSpec {
+                value: PctOrPts::Pts(600),
+                at: at(),
+            }),
+            space_after: None,
+            bullet: None,
+            bullet_size: None,
+            bullet_font: None,
+            bullet_clr: None,
+            tab_lst: None,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        });
+        let tree = shape_tree_of(vec![shape_with_body_and_ph(
+            "body#2",
+            "body",
+            Some(1),
+            Some(text_body(vec![para])),
+        )]);
+        let chained =
+            resolve_slide_paragraph_spacing_with_chain(&tree, None, None, Some(&master), None);
+        assert_eq!(
+            chained[0].space_before,
+            Some(PctOrPts::Pts(600)),
+            "the paragraph's own a:spcBef wins over the master tier"
+        );
+    }
+
+    /// `a:lnSpc` and `a:spcAft` are deliberately NOT chained yet -- see
+    /// `resolve_slide_paragraph_spacing_with_chain`'s own doc comment for
+    /// the reasons (lnSpc's unresolved 1.0em-vs-1.2em percentage base,
+    /// which would re-pitch 34 group-3 fixtures at once; spcAft being
+    /// unevidenced and summing with spcBef so movement could not be
+    /// attributed). This test pins that narrowing so it is a decision, not
+    /// an accident someone silently "fixes" without the evidence.
+    #[test]
+    fn ln_spc_and_spc_aft_deliberately_do_not_yet_consult_the_chain() {
+        let master = master_tree_with_tx_styles(
+            r#"<p:txStyles><p:bodyStyle><a:lvl1pPr><a:lnSpc><a:spcPct val="100000"/></a:lnSpc><a:spcAft><a:spcPct val="35000"/></a:spcAft></a:lvl1pPr></p:bodyStyle></p:txStyles>"#,
+        );
+        let tree = shape_tree_of(vec![shape_with_body_and_ph(
+            "body#3",
+            "body",
+            Some(1),
+            Some(text_body(vec![para_with_runs(vec![run_with("Line", None)])])),
+        )]);
+        let chained =
+            resolve_slide_paragraph_spacing_with_chain(&tree, None, None, Some(&master), None);
+        assert_eq!(
+            chained[0].line_spacing, None,
+            "lnSpc must stay direct-only until its percentage base is verified"
+        );
+        assert_eq!(
+            chained[0].space_after, None,
+            "spcAft must stay direct-only until a fixture evidences it"
+        );
+    }
+
+    /// The `a:spcPct` base question, settled by measurement (see
+    /// [`spacing_to_emu`]'s own doc comment for both fixtures and their
+    /// numbers): a percentage is of the **1.2em line height**, not the
+    /// 1.0em font size. Reading it as 1.0em made every percentage-authored
+    /// spacing ~17% too tight.
+    #[test]
+    fn spacing_to_emu_pct_is_a_fraction_of_the_line_height_not_the_font_size() {
+        // poi_LIBRE_OFFICE-100610-0's own 24pt lnSpc spcPct=100000.
+        let sz = 2400;
+        assert_eq!(
+            spacing_to_emu(PctOrPts::Pct(100_000), sz),
+            365_760,
+            "100% of 24pt must be the 1.2em line height (28.8pt), not 24pt"
+        );
+        assert_ne!(
+            spacing_to_emu(PctOrPts::Pct(100_000), sz),
+            304_800,
+            "304800 EMU (= 1.0em) is the exact pre-fix wrong answer"
+        );
+        // poi_at.ecodesign...elektronik's own 24pt spcBef spcPct=50000.
+        assert_eq!(spacing_to_emu(PctOrPts::Pct(50_000), sz), 182_880);
+        // `Pts` is absolute and must be completely unaffected.
+        assert_eq!(spacing_to_emu(PctOrPts::Pts(600), sz), 76_200);
+        // Negative/zero clamp behaviour unchanged.
+        assert_eq!(spacing_to_emu(PctOrPts::Pts(-500), sz), 0);
+        assert_eq!(spacing_to_emu(PctOrPts::Pct(0), sz), 0);
+    }
+
+    /// The invariant that makes the whole model coherent: "100% line
+    /// spacing" must mean exactly the same advance as authoring no
+    /// `a:lnSpc` at all, since PowerPoint's 100% *is* single spacing.
+    /// Pins the two functions together so neither can drift alone.
+    #[test]
+    fn spacing_to_emu_at_100_pct_equals_the_unauthored_default_line_pitch() {
+        for sz in [800, 1200, 1400, 1600, 1800, 2400, 3200, 4400, 6000] {
+            assert_eq!(
+                spacing_to_emu(PctOrPts::Pct(100_000), sz),
+                default_line_pitch_emu(sz),
+                "100% lnSpc must equal the unauthored default pitch at sz={sz}"
+            );
+        }
+    }
+
     fn presentation_tree_with_default_text_style(default_text_style_xml: &str) -> RawTree {
         let xml = format!(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>

@@ -10544,6 +10544,96 @@ fn fully_transparent_grad_fill_line_paints_nothing_not_implicit_black() {
             "{label}: and it must be the real background, not the \
              opaque black (0,0,0) the implicit-line fallback used to \
              paint here; got {px:?}"
+// ---------------------------------------------------------------------
+// `a:objectDefaults/a:spDef`'s own `a:spPr` direct-fill precedence
+// (SPEC-04 LR-A1 step 4, LR-REQ-21) -- the real fixture the
+// `object_defaults_sp_def_has_any_direct_fill` guard in
+// `xenon_core::theme` was root-caused against.
+// ---------------------------------------------------------------------
+
+/// `Test_Examples/pptx/poi_bug64693.pptx` slide1's "Content Placeholder 2"
+/// (`p:cNvPr id="8"`) is, despite its name, a **genuinely
+/// non-placeholder** text box: `<p:cNvSpPr txBox="1">` with an empty
+/// `<p:nvPr/>` (no `p:ph` child at all), a `p:spPr` carrying only
+/// `a:xfrm` (`a:off` 736258,2026606 / `a:ext` 10733557,4690459) plus
+/// `a:prstGeom prst="rect"`, and **no `p:style` element whatsoever**. So
+/// it resolves no fill from its own direct properties and no fill from a
+/// style ref, is not a placeholder, and therefore reaches LR-A1 step 4 --
+/// the theme's own `a:objectDefaults`.
+///
+/// That slide's chain is `slide1 -> slideLayout5 -> slideMaster3 ->
+/// theme3.xml` (layout5's own rels name slideMaster3, *not* the package's
+/// first master), and theme3's `a:objectDefaults/a:spDef` authors
+/// `<a:spPr><a:noFill/><a:ln><a:noFill/></a:ln></a:spPr>` alongside a
+/// boilerplate `<a:style><a:fillRef idx="1"><a:schemeClr val="accent1"/>
+/// </a:fillRef>...</a:style>`, with that theme's `accent1` = `E9002F`.
+///
+/// Under ECMA precedence the `a:spPr/a:noFill` is the authored default
+/// and the sibling `a:fillRef` is inert. Pre-fix Xenon read the
+/// `a:fillRef` anyway and painted a solid `E9002F` rectangle across most
+/// of the slide (measured against this engine's own render: 546420 px of
+/// exactly `(233,0,47)`, bounding box matching that shape's authored
+/// `a:off`/`a:ext` to within 0.3 px). Real PowerPoint leaves the shape
+/// fully transparent -- its own export is `(255,255,255)` at every one of
+/// the three interior sample points below, each chosen to sit inside the
+/// shape's rect but clear of the CJK text above and of the OLE package
+/// icon at `a:off` 5640388,3032125.
+#[test]
+fn real_world_poi_bug64693_sp_def_no_fill_beats_its_inert_accent1_fill_ref() {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_bug64693.pptx") else {
+        return;
+    };
+    let names = slide_part_names(&open_package(&bytes));
+    assert_eq!(names.len(), 1, "poi_bug64693.pptx has one slide");
+    let slide1 = &names[0];
+
+    // theme3's own accent1, the color the inert `a:fillRef idx="1"` would
+    // resolve to if the `a:noFill` guard were missing.
+    let accent1 = (0xE9u8, 0x00u8, 0x2Fu8);
+
+    let with_fills = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
+    assert!(
+        with_fills
+            .fills
+            .iter()
+            .all(|(_, c)| (c.r, c.g, c.b) != accent1),
+        "no shape on this slide may resolve theme3's accent1 (E9002F) as a \
+         fill -- the objectDefaults spDef authors a:noFill; got {:?}",
+        with_fills.fills
+    );
+
+    let png = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png);
+    assert_eq!(h, 720, "16:9 deck renders 720 rows at scale 1.0");
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+    // EMU -> pixel, using this render's own width so the assertion does
+    // not hard-code a canvas size.
+    let at_emu = |ex: i64, ey: i64| -> [u8; 4] {
+        let x = (ex * i64::from(w) / 12_192_000) as u32;
+        let y = (ey * i64::from(h) / 6_858_000) as u32;
+        px(x, y)
+    };
+
+    let red = [accent1.0, accent1.1, accent1.2, 0xFF];
+    let white = [255u8, 255, 255, 255];
+    for (label, ex, ey) in [
+        ("right-low", 9_000_000i64, 6_000_000i64),
+        ("left-low", 1_500_000, 6_300_000),
+        ("mid-right", 9_500_000, 4_000_000),
+    ] {
+        let got = at_emu(ex, ey);
+        assert_ne!(
+            got, red,
+            "{label}: interior of the txBox shape must not be painted \
+             theme3's accent1 -- that is the exact regression this guard fixes"
+        );
+        assert_eq!(
+            got, white,
+            "{label}: real PowerPoint's own export is (255,255,255) here \
+             -- the shape is fully transparent over the white slide"
         );
     }
 }
@@ -10623,4 +10713,222 @@ fn activex_control_fallback_previews_are_found_and_placed_from_p_controls() {
     ids.sort_unstable();
     ids.dedup();
     assert_eq!(ids.len(), 26, "each control must key to its own ObjectId");
+// ---------------------------------------------------------------------
+// `a:pPr/a:defRPr` -- ECMA-376 §21.1.2.2.5's paragraph-level default run
+// properties, the tier `xenon_core::text`'s own module header long
+// recorded as an accepted narrowing.
+// ---------------------------------------------------------------------
+
+/// `Test_Examples/pptx/poi_bug63290.pptx` slide1 is the minimal deck that
+/// makes that gap visible. Its one shape ("Textfeld 1", a non-placeholder
+/// `<p:cNvSpPr txBox="1"/>` with no `p:style` at all) holds one paragraph:
+///
+/// ```xml
+/// <a:pPr><a:defRPr lang="de-DE" sz="4000" ...>
+///          <a:solidFill><a:srgbClr val="FF0000"/></a:solidFill>
+///        </a:defRPr></a:pPr>
+/// <a:r><a:t>DefaultRunProperties </a:t></a:r>          <!-- NO a:rPr -->
+/// <a:r><a:rPr lang="de-DE" sz="4000" ...>
+///        <a:solidFill><a:srgbClr val="00FF00"/></a:solidFill>
+///      </a:rPr><a:t>ExplicitRunProperties</a:t></a:r>
+/// ```
+///
+/// The first run carries **no `a:rPr` whatsoever**, so both its size and
+/// its color must come from the paragraph's own `a:defRPr`: 40pt red.
+///
+/// **Measured pre-fix** (this engine's own render vs the real PowerPoint
+/// export, both 1280x720): Xenon painted **zero** red pixels where
+/// PowerPoint paints 3963; the first run rendered in black at the 18pt
+/// engine default, only 20 px tall (`y 335..354`) against PowerPoint's
+/// 45 px (`y 342..386`); and because that run was too narrow, the second
+/// run's own green glyphs started at `x 385` instead of PowerPoint's
+/// `x 648` -- a ~263 px placement error that was a *consequence* of the
+/// size bug, not an independent geometry fault. Hence the metric shape
+/// this fixture showed: SSIM 0.956 (the slide is mostly white) yet
+/// coverage 4.33% and spurious 93.57%.
+#[test]
+fn real_world_poi_bug63290_para_def_rpr_sizes_and_colors_a_run_with_no_rpr() {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_bug63290.pptx") else {
+        return;
+    };
+    let names = slide_part_names(&open_package(&bytes));
+    assert_eq!(names.len(), 1, "poi_bug63290.pptx has one slide");
+    let slide1 = &names[0];
+
+    let png = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png);
+    assert_eq!((w, h), (1280, 720));
+
+    // Bounding box + count of every pixel within `tol` of `target`.
+    let ink = |target: [u8; 3], tol: i32| -> Option<(u32, u32, u32, u32, u32)> {
+        let (mut min_x, mut min_y, mut max_x, mut max_y, mut n) = (u32::MAX, u32::MAX, 0, 0, 0);
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                let d = (0..3)
+                    .map(|c| (i32::from(pixels[i + c]) - i32::from(target[c])).abs())
+                    .max()
+                    .unwrap_or(i32::MAX);
+                if d <= tol {
+                    n += 1;
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        (n > 0).then_some((min_x, min_y, max_x, max_y, n))
+    };
+
+    let (rx0, ry0, rx1, ry1, rn) =
+        ink([0xFF, 0x00, 0x00], 60).expect("the a:rPr-less run must paint RED ink -- pre-fix there was none at all");
+    let (gx0, gy0, gx1, gy1, _gn) =
+        ink([0x00, 0xFF, 0x00], 60).expect("the explicit run must paint GREEN ink");
+
+    // 1. Real red ink, in PowerPoint's own quantity (it paints 3963 px).
+    assert!(
+        rn > 2500,
+        "expected a full 40pt word of red ink, got only {rn} px"
+    );
+    // 2. Same size as the green run: PowerPoint puts BOTH glyph bands at
+    //    y 342..386. Equal band height is what actually proves the
+    //    `a:defRPr@sz` tier resolved 40pt rather than the 18pt default
+    //    (which rendered only ~20 px tall).
+    let red_hgt = ry1 - ry0;
+    let green_hgt = gy1 - gy0;
+    assert!(
+        red_hgt.abs_diff(green_hgt) <= 4,
+        "the a:defRPr run (band height {red_hgt}) must render the same 40pt \
+         size as the explicit run (band height {green_hgt}) -- a 2x gap here \
+         is the pre-fix 18pt-vs-40pt bug"
+    );
+    assert!(
+        red_hgt >= 35,
+        "40pt glyphs occupy ~45 rows at this scale; {red_hgt} means the size \
+         tier did not resolve"
+    );
+    // 3. Reading order and placement: red starts left of green, and green
+    //    now begins near PowerPoint's own x 648 rather than the pre-fix
+    //    x 385 the undersized first run caused.
+    assert!(rx0 < gx0, "red run precedes green run");
+    assert!(
+        rx0.abs_diff(169) <= 25,
+        "red ink should start near PowerPoint's own x=169, got {rx0}"
+    );
+    assert!(
+        gx0.abs_diff(648) <= 30,
+        "green ink should start near PowerPoint's own x=648, got {gx0} \
+         (pre-fix it started at 385 because the first run was undersized)"
+    );
+    let _ = (rx1, gx1);
+}
+
+// ---------------------------------------------------------------------
+// ECMA `CT_ObjectStyleDefaults` category split: a:txDef governs TEXT
+// BOXES, a:spDef governs shapes.
+// ---------------------------------------------------------------------
+
+/// `Test_Examples/pptx/poi_bug65228.pptx`'s `slideMaster1.xml` holds
+/// "TextBox 24" (`p:cNvPr id="8"`) -- the copyright footer, a
+/// `<p:cNvSpPr txBox="1"/>` whose `p:spPr` carries only `a:xfrm`,
+/// `a:prstGeom` and an `a:ln`: **no fill element and no `p:style`**. It
+/// therefore resolves nothing from its own direct properties, nothing
+/// from a style ref, is not a placeholder, and reaches LR-A1 step 4.
+///
+/// That deck's theme authors BOTH categories:
+/// `<a:spDef><a:spPr><a:solidFill><a:srgbClr val="000000"/>` and
+/// `<a:txDef><a:spPr><a:noFill/>`. ECMA-376 §20.1.6.7 gives `a:txDef` to
+/// text boxes; reading `a:spDef` for this shape painted a solid black
+/// band.
+///
+/// **Measured pre-fix**: 20335 near-black pixels in one band spanning
+/// `x 1442..2400, y 1369..1395`, whose EMU box back-converts to
+/// `off(13733929, 13044251) ext(9126071, 246221)` -- that shape's own
+/// authored `a:xfrm`, to the pixel. The real PowerPoint export shows
+/// plain white there with (64,64,64) text.
+///
+/// **Post-fix, measured honestly**: 1925 near-black px remain in that
+/// same box and the box is 66.5% white (it was ~0% white). The fill is
+/// gone; what remains is the footer's own GLYPHS, which this engine
+/// still renders pure black while PowerPoint renders them (64,64,64).
+/// That residual is a separate run-color bug on master-inherited text
+/// and is deliberately not covered here -- an initial version of this
+/// test asserted "zero black on the slide" and failed for exactly that
+/// reason, which is how the distinction was found.
+#[test]
+fn real_world_poi_bug65228_tx_def_leaves_the_master_text_box_footer_unfilled() {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_bug65228.pptx") else {
+        return;
+    };
+    let names = slide_part_names(&open_package(&bytes));
+    assert_eq!(names.len(), 1, "poi_bug65228.pptx has one slide");
+    let slide1 = &names[0];
+
+    let png = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png);
+
+    // The footer box, in pixels (its EMU a:xfrm back-converts here
+    // exactly -- see this test's own doc comment).
+    let (fx0, fy0, fx1, fy1) = (1442u32, 1369u32, 2400u32, 1395u32);
+    let mut white = 0u32;
+    let mut black = 0u32;
+    let mut total = 0u32;
+    for y in fy0..=fy1 {
+        for x in fx0..=fx1 {
+            let i = ((y * w + x) * 4) as usize;
+            let (r, g, b) = (pixels[i], pixels[i + 1], pixels[i + 2]);
+            total += 1;
+            if r >= 245 && g >= 245 && b >= 245 {
+                white += 1;
+            }
+            if r <= 30 && g <= 30 && b <= 30 {
+                black += 1;
+            }
+        }
+    }
+
+    // THE FIX: the box is no longer FILLED. Pre-fix it was a solid
+    // `a:spDef` black rectangle -- 20335 near-black px, essentially zero
+    // white. Post-fix the slide background shows through and only the
+    // footer's own glyphs remain dark.
+    assert!(
+        white * 2 > total,
+        "the master's own txBox=\"1\" footer must take a:txDef (a:noFill),          leaving the slide background visible through it -- got only          {white}/{total} white px, which means it is still being filled"
+    );
+    assert!(
+        black < 4_000,
+        "pre-fix this box was 20335 near-black px of solid a:spDef fill;          only the footer's own glyphs may remain dark -- got {black}"
+    );
+
+    // DISCLOSED, NOT ASSERTED FIXED: real PowerPoint paints *zero* black
+    // pixels anywhere on this slide (independently measured: 0 black,
+    // 3558218 white) because its footer text is (64,64,64) dark grey.
+    // This engine still renders that master-inherited run pure black, so
+    // ~1925 px here remain darker than PowerPoint's. That is a separate,
+    // still-open run-COLOR bug on master-inherited text -- unrelated to
+    // the fill category this test covers, and deliberately not asserted
+    // away here. The bound above is set to catch a regression of the
+    // *fill* (a 20335-px block), not to bless the glyph color.
+
+    // And the shape category must still work: this same deck's own
+    // "Marz 2021..." homePlate carries a direct `a:solidFill` 7300BF,
+    // which must still paint (proving the txDef split did not simply
+    // disable the objectDefaults tier or the fill path generally).
+    let mut purple = 0u32;
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            if pixels[i].abs_diff(0x73) <= 12
+                && pixels[i + 1] <= 12
+                && pixels[i + 2].abs_diff(0xBF) <= 12
+            {
+                purple += 1;
+            }
+        }
+    }
+    assert!(
+        purple > 50_000,
+        "the slide's own directly-filled purple shape must still paint          (got {purple} px)"
+    );
 }

@@ -1419,6 +1419,724 @@
   Hundred-thirty-fifth/-sixth runs already documented as pre-existing and
   reproduced on a clean base with their patches reverted. `cargo build
   --release -p xenon-cli` green (10m16s, no new warnings).
+- **Hundred-forty-seventh run** (branch `fleet/group3`, fidelity-fleet
+  worktree off `57a6fb3`): **`a:spcPct`'s base is the 1.2em line height,
+  not the 1.0em font size** -- settled by direct pixel measurement
+  against two independent real PowerPoint exports, then fixed. Reading it
+  as a fraction of the font size made *every* percentage-authored spacing
+  in the engine ~17% too tight.
+
+  The Hundred-forty-sixth run recorded this as the open question blocking
+  `a:lnSpc` from joining the inheritance chain. It is now answered.
+
+  **Evidence 1 -- `a:lnSpc`** (`Test_Examples/pptx/
+  poi_LIBRE_OFFICE-100610-0.pptx` slide1, "CustomShape 2"): four
+  consecutive `sz="2400"` paragraphs, each authoring `<a:lnSpc><a:spcPct
+  val="100000"/></a:lnSpc>`, with **no** `a:spcBef`/`a:spcAft` anywhere
+  and **no** `p:txStyles` in either of that deck's two masters -- so the
+  paragraph-to-paragraph advance is purely `a:lnSpc`, with nothing else
+  mixed in. At 1280x720 (9525 EMU/px) the two candidate readings predict
+  **32.00px** (1.0em) and **38.40px** (1.2em). Measured: the real export
+  gives **38, 39**; this engine gave **32, 32**. Post-fix this engine
+  gives **38, 38**, with line tops matching PowerPoint's within 1px
+  (400/430/468/506 vs 400/430/468/507).
+
+  **Evidence 2 -- `a:spcBef`, checked separately rather than assumed to
+  share a base** (`Test_Examples/pptx/
+  poi_at.ecodesign.www_downloads_Vertiefungsvortrag_elektronik.pptx`
+  slide1): two consecutive `sz="2400"` paragraphs each authoring
+  `<a:spcBef><a:spcPct val="50000"/></a:spcBef>` and no `a:lnSpc`. The
+  advance is default pitch + gap, predicting **54.4px** (1.0em gap) or
+  **57.6px** (1.2em gap). Measured: real export **58px**, this engine
+  55px. That same deck's own unspaced 14pt lines measure **22-23px**
+  against `default_line_pitch_emu`'s 22.4px prediction, independently
+  confirming the 1.2em pitch model the gap arithmetic rests on. Both
+  properties agree on the same base.
+
+  **Fix** (`crates/xenon-core/src/text.rs`, `spacing_to_emu`): the `Pct`
+  branch now scales the 1.2em line height rather than the raw font size,
+  computed as one unreduced fraction (`sz * 127 * 6 * pct / (5 * 100000)`)
+  rather than by calling `default_line_pitch_emu` and scaling its result
+  -- exactly **one** `round_emu` site, no intermediate rounding (App K
+  B.46). `Pts` is untouched.
+
+  **Result -- six fixtures improved, one small regression**:
+  `poi_60810` 41.64 -> **34.52** (SSIM 0.8609 -> 0.8815, coverage 29.21%
+  -> **40.84%**, mean abs 9.182 -> 8.066); `poi_at.ecodesign...elektronik`
+  22.99 -> **14.20** (SSIM 0.8732 -> 0.9205, coverage 66.89% -> 79.77%);
+  `poi_aascu.org_hbcu...` 7.29 -> 5.90; `poi_LIBRE_OFFICE-100610-0` 7.21
+  -> 5.95; `poi_SampleShow` 21.65 -> 21.35; `poi_alterman_security` 17.68
+  -> 17.61. Group mean over all 74: SSIM 0.9178 -> 0.9190, coverage
+  75.07% -> 75.44%, mean abs 6.548 -> 6.464.
+
+  `poi_60810`'s vertical drift across its ten lines is now **max |dy| =
+  3px**, having been 52px two runs ago and 11px one run ago.
+
+  **The one regression, disclosed not smoothed**: `poi_backgrounds` 7.73
+  -> 8.30 (SSIM 0.9579 -> 0.9557, mean abs 3.300 -> 3.351). Its slide1
+  authors no spacing of its own and inherits `spcBef` 20% from its
+  master, so its paragraph gaps grew 20%. Its dominant residual is a 25px
+  offset on its first dark-text line, which is anchor-shaped rather than
+  gap-shaped, so the movement could not be cleanly attributed to this
+  change. Kept, because the change is backed by direct pixel measurement
+  on two other decks -- tuning a spec-derived constant to one unattributed
+  outlier would be the wrong trade.
+
+  **Two existing tests changed expected values -- intent preserved, and
+  why recorded in the test itself.** Both encoded the old 1.0em base:
+  `build_glyph_runs_widens_the_gap_between_a_paragraphs_own_wrapped_lines_
+  by_an_authored_a_ln_spc_pct` asserted `sz_emu / 2`, and
+  `build_glyph_runs_reduces_an_explicit_a_ln_spc_by_an_authored_
+  normautofit_ln_spc_reduction` asserted `35%`. Since the raster stacks
+  lines at a flat 1.0em, a 150% `a:lnSpc` now carries `1.5 x 1.2 - 1.0 =
+  0.8em` (and, with a 10% `lnSpcReduction`, `1.5 x 1.2 x 0.9 - 1.0 =
+  0.62em`) -- both exact integers, no rounding slack. Each test now
+  carries a comment naming the old constant, the measurement that
+  replaced it, and the fact that its own assertion *intent* (150% widens
+  the gap; `lnSpcReduction` combines multiplicatively) is unchanged --
+  so this reads as a corrected base, not a bound retuned until green.
+
+  **`a:lnSpc` chaining is now unblocked** and is the obvious next
+  iteration: 34 group-3 fixtures author it at master level and cannot
+  currently see it. `resolve_slide_paragraph_spacing_with_chain`'s own
+  doc comment has been updated to say the base question is settled and
+  that the remaining reason to keep `lnSpc` out is scope (its own
+  before/after measurement), not safety. `a:spcAft` stays out for its
+  original, separate reason (it sums with `spcBef`, so enabling both at
+  once makes movement unattributable).
+
+  **Measurement-tooling note, not a rendering change**: the fleet's shared
+  `fidelity.py` was fixed this round (by the coordinator, after a sibling
+  found it) -- its background detector now quantises into buckets before
+  the argmax instead of taking the most common exact RGB triple, and the
+  composite now uses ground-truth-referenced `cov_gt`/`spur_gt`. On
+  *identical* pixels this re-scored four group-3 fixtures:
+  `poi_chart-slide-bg` 73.13 -> 57.51 (a false background MISMATCH and
+  its flat +25 penalty removed -- that fixture's background was correct
+  all along), `poi_pptx2svg` 30.00 -> 59.44 and
+  `poi_ae.ac.uaeu...GeomLec1` 29.11 -> 38.17 (both had inflated coverage
+  under the old self-referenced mask), `poi_KEY02` 6.05 -> 5.88. All
+  before/after numbers in this entry are measured with the fixed tool on
+  both sides. The recurring +0.03 `GeomLec1` movement noted in the three
+  preceding entries is moot under the new metric.
+
+  **Tests**: 2 new unit tests in `crates/xenon-core/src/text.rs` --
+  `spacing_to_emu_pct_is_a_fraction_of_the_line_height_not_the_font_size`
+  (carrying both fixtures' own numbers, with an `assert_ne!` against
+  304800 EMU, the exact pre-fix wrong answer) and
+  `spacing_to_emu_at_100_pct_equals_the_unauthored_default_line_pitch`
+  (an invariant across nine sizes: "100% line spacing" must equal
+  authoring no `a:lnSpc` at all, since PowerPoint's 100% *is* single
+  spacing -- pinning `spacing_to_emu` and `default_line_pitch_emu`
+  together so neither can drift alone). `cargo test -p xenon-core --lib`:
+  **809 passed, 0 failed**. `render_e2e`: 88 passed, 4 failed -- the same
+  four this branch already proved pre-existing by re-running at a
+  pristine `57a6fb3` checkout. `cargo build --workspace` green.
+
+- **Hundred-forty-sixth run** (branch `fleet/group3`, fidelity-fleet
+  worktree off `57a6fb3`): paragraph **`a:spcBef`** now walks the
+  placeholder/master inheritance chain. `resolve_slide_paragraph_spacing`
+  took only a `ShapeTree` -- no layout, master or presentation parameter
+  of any kind -- so it could read only a paragraph's own directly
+  authored spacing and never reached the master `p:txStyles` tier.
+
+  **The bug**: `Test_Examples/pptx/poi_60810.pptx` slide1 authors no
+  `a:spcBef` on the slide *or* on slideLayout4 (verified by counting: 0
+  occurrences in each). The 20% inter-paragraph gap lives solely in
+  `slideMaster1.xml`'s `<p:bodyStyle><a:lvl1pPr><a:spcBef><a:spcPct
+  val="20000"/>`. Every paragraph therefore packed tight, and the error
+  accumulated down the slide.
+
+  **Measured, per line** (960x540, ten text lines). Vertical offset
+  against the real PowerPoint export went from
+  `dy = 0, 0, -6, -16, -23, -24, -29, -33, -47, -52`
+  to
+  `dy = -1, 0, -2, -3, -6, -4, -4, -5, -10, -11`.
+  **Max |dy| 52px -> 11px**, ~79% of the drift closed, while the
+  horizontal placement the Hundred-forty-fifth run fixed stayed put
+  (`|dx| <= 1` on every line).
+
+  **Fix**: `crates/xenon-core/src/text.rs` adds
+  `resolve_slide_paragraph_spacing_with_chain` (the plain entry point now
+  delegates with all-`None`, so every existing caller and test is
+  untouched) plus the readers it needs -- `spacing_value_in_span`,
+  `lst_style_lvl_spacing`, `node_val_i32`, `tree_lvl_spacing`,
+  `master_tx_style_spacing`, `default_text_style_spacing`. `a:spcBef`
+  resolves through the same five tiers `align` and the margins already
+  walk. `crates/xenon-core/src/render.rs` passes the chain at both scene-
+  assembly call sites.
+
+  **Deliberately narrowed to `a:spcBef` alone, and pinned by a test.** A
+  corpus scan of all 95 group-3 fixtures counted master-`p:txStyles`
+  authoring of `spcBef` in **78**, `lnSpc` in **34**, `spcAft` in **18**,
+  so switching all three on at once would have moved most of the group in
+  one step. The two siblings are excluded for *different* reasons, both
+  recorded:
+
+  * **`a:lnSpc`** has a genuine unresolved semantic question. This
+    engine's `spacing_to_emu` treats an `a:spcPct` as that fraction of
+    **1.0 em**, while the no-`lnSpc` default pitch is
+    `default_line_pitch_emu`'s measured **1.2 em**. PowerPoint's "100%"
+    means *single* spacing -- the 1.2em figure -- so chaining it would
+    silently re-pitch all 34 of those decks from 1.2em to 1.0em,
+    compressing their text ~17% on an unverified reading. The
+    discrepancy predates this tier and needs its own fixture.
+  * **`a:spcAft`** is simply unevidenced: the driving fixture authors
+    none, and `spcBef`/`spcAft` **sum** between the same two paragraphs
+    (`build_glyph_runs`'s own `prev_space_after_emu`), so enabling both
+    together would make any movement unattributable.
+
+  `ln_spc_and_spc_aft_deliberately_do_not_yet_consult_the_chain` asserts
+  both stay `None` through the chained entry point -- so the narrowing is
+  a recorded decision, not an accident someone "fixes" without evidence.
+
+  **Result -- four fixtures improved, no real regression**: `poi_60810`
+  46.95 -> 41.64 (SSIM 0.8339 -> 0.8609, **coverage 21.66% -> 29.21%**,
+  mean abs 9.941 -> 9.182), `poi_backgrounds` 9.97 -> 7.73 (coverage
+  85.23% -> 89.06%), `poi_alterman_security` 18.48 -> 17.68 (SSIM 0.7130
+  -> 0.7243), `poi_SampleShow` 21.70 -> 21.65. The same
+  `poi_ae.ac.uaeu...GeomLec1` fixture moved 0.03 the other way again
+  (29.08 -> 29.11) -- disclosed, still noise. Group mean over all 74:
+  SSIM 0.9172 -> 0.9178, coverage 75.95% -> **76.11%**, mean abs 6.573 ->
+  6.548, mean score 15.297 -> 15.184 -- this branch's largest single-
+  change group movement so far.
+
+  **The residual 11px has a specific, testable hypothesis, offered as a
+  lead rather than a claim**: it grows monotonically down the slide
+  (2, 3, 6, 4, 4, 5, 10, 11), i.e. a small constant per-paragraph
+  under-gap, not a one-off offset. ECMA's `a:spcPct` is a percentage of
+  *line height*; this engine computes it against 1.0em
+  (`spacing_to_emu`). If PowerPoint uses the ~1.2em line height instead,
+  each gap is under-measured by `20% x 0.2em`, which at this deck's 16pt
+  body is ~0.85px -- about 8.5px over the slide's ten gaps, against a
+  measured 11px residual. That is the **same** 1.0em-vs-1.2em base
+  question `a:lnSpc` raises above, which is a reason to settle it once,
+  with its own fixture, rather than twice by guess. Carlito-for-Arial
+  metric substitution also contributes an unquantified share.
+
+  **Tests**: 3 new unit tests in `crates/xenon-core/src/text.rs` --
+  `resolve_slide_paragraph_spacing_reads_spc_bef_from_the_master_tx_
+  styles_tier` (which also asserts the *direct-only* entry point still
+  returns `None`, so the old behaviour is pinned alongside the new),
+  `a_paragraphs_own_spc_bef_still_beats_the_master_tx_styles_tier`
+  (closest-wins precedence not inverted), and the deliberate-narrowing
+  test above. `cargo test -p xenon-core --lib`: **807 passed, 0 failed**.
+  `render_e2e`: 88 passed, 4 failed -- the same four this branch already
+  proved pre-existing by re-running at a pristine `57a6fb3` checkout.
+  `cargo build --workspace` green.
+
+- **Hundred-forty-fifth run** (branch `fleet/group3`, fidelity-fleet
+  worktree off `57a6fb3`): `a:pPr@marL`/`@marR`/`@indent` now walk the
+  **full five-tier placeholder chain**, and `@indent` implements ECMA-376
+  §21.1.2.2.7's real hanging-indent model. The Hundred-forty-third run
+  landed these attributes direct-only and recorded the chain as
+  deliberately unwalked; this is that promised follow-up.
+
+  **The bug**: `Test_Examples/pptx/poi_60810.pptx` slide1's body
+  paragraphs author no `a:pPr@marL` at all, and neither the slide nor
+  slideLayout4's content placeholder says anything about margins. The
+  indentation lives solely in `slideMaster1.xml`'s own `<p:bodyStyle>
+  <a:lvl1pPr marL="342900" indent="-342900">` / `<a:lvl2pPr
+  marL="742950" indent="-285750">`, so every bulleted line rendered flush
+  at the shape's own text inset.
+
+  **Pixel model, derived from the raw EMU and then verified**: at 960x540
+  on a 9144000-EMU slide (9525 EMU/px), with the body placeholder at
+  `off.x=534391` and the default `lIns=91440`, text origin is 65.7px.
+  ECMA puts a bulleted paragraph's MARK at `marL+indent` and its TEXT at
+  `marL`; an unbulleted paragraph's own first line starts at
+  `marL+indent`. So level-0 marks belong at 0 (65.7px) and level-1 marks
+  at `742950-285750 = 457200` (113.7px). The real PowerPoint export has
+  them at **67px** and **114px**. Post-fix Xenon renders 67 and 115.
+  Measured across all ten text lines, horizontal error went from
+  `dx = 0/0/0/+35/0/-66/-66/-66/+35/0` to `|dx| <= 1` on **every** line.
+
+  **Fix**: `crates/xenon-core/src/text.rs` adds `lst_style_lvl_attr_emu`,
+  `master_tx_style_attr_emu` and `default_text_style_attr_emu` (numeric
+  siblings of the existing `..._algn` readers) and resolves `marL`/`marR`/
+  `indent` through the same five tiers `align` already walked -- direct
+  `a:pPr`, the shape's own `a:lstStyle`, the layout/master placeholder
+  shape's `a:lstStyle`, the master `p:txStyles`, then
+  `p:defaultTextStyle`. Each attribute falls through **independently**: a
+  real `a:lvlNpPr` routinely authors `marL`+`indent` and no `marR`, and
+  treating the missing one as "stop the walk" would zero a margin an
+  outer tier does define. `indent_emu` joins `ResolvedParagraphAlign`.
+  `crates/xenon-core/src/render.rs` adds `paragraph_paints_a_bullet` and
+  `resolved_paragraph_indent`, places the bullet mark at
+  `marL + indent`, and gives `apply_paragraph_alignment` a
+  `first_line_indent_emu` the caller supplies only for a paragraph's own
+  first line **and** only when it paints no bullet.
+
+  **A regression this run introduced and then caught by measuring**: the
+  first attempt applied `@indent` to the bullet only, so
+  `poi_60810.pptx`'s "Purpose:"/"Outcomes:"/"Structure:" paragraphs --
+  each `<a:buNone/>` but inheriting `marL=342900 indent=-342900` -- moved
+  RIGHT to x=102px while PowerPoint keeps them at x=67px. Re-measuring
+  every line's own first-ink x is what exposed it (their `dx` went from 0
+  to +35). ECMA applies `@indent` to a paragraph's first line generally;
+  the bullet is merely what occupies that line when there is one. Fixed
+  by splitting the two cases, and both are now pinned by their own tests.
+
+  **Result -- four fixtures improved, no meaningful regression**:
+  `poi_60810` 47.95 -> 46.95 (SSIM 0.8298 -> 0.8339, coverage 20.15% ->
+  21.66%, mean abs 10.119 -> 9.941), `poi_bug64693` 36.39 -> 35.38
+  (coverage 34.14% -> 36.39%), `poi_pptx2svg` 30.15 -> 30.00,
+  `poi_ArtisticEffectSample` 9.75 -> 9.63. One fixture moved 0.03 the
+  other way (`poi_ae.ac.uaeu...GeomLec1` 29.05 -> 29.08, SSIM 0.4210 ->
+  0.4205) -- below any threshold worth calling a regression, disclosed
+  rather than rounded away. Group mean over all 74: SSIM 0.9171 ->
+  0.9172, coverage 75.89% -> 75.95%, mean abs 6.578 -> 6.573.
+
+  **Why `poi_60810`'s score barely moved, stated plainly**: its horizontal
+  placement is now pixel-exact on all ten lines, but its **vertical**
+  placement is not, and vertical error is what destroys ink overlap.
+  Measured per line, `dy` runs 0, -6, -16, -23, -24, -29, -33, -47, -52 --
+  a drift that exceeds a whole line height by mid-slide, so coverage
+  cannot rise much however good the horizontal is. The cause is already
+  identified and is a **different property category**: that master's
+  `p:bodyStyle` authors `<a:spcBef><a:spcPct val="20000"/></a:spcBef>`,
+  and `resolve_slide_paragraph_spacing(tree)` takes only a `ShapeTree` --
+  it has no layout/master/presentation parameters at all, so it reads only
+  direct `a:pPr/a:spcBef` and never reaches the master tier. Giving
+  spacing the same chain this run gave margins is the obvious next step
+  and is left to its own iteration rather than bundled here.
+
+  **Also visible on this fixture, not attempted**: its title renders
+  regular mixed-case where PowerPoint renders bold ALL-CAPS --
+  slideLayout4's title placeholder and the master `p:titleStyle` both
+  author `<a:defRPr sz="2400" b="1" cap="all"/>`. The `b` half is a
+  placeholder-chain run property; `cap="all"` remains unimplemented
+  engine-wide (see the Hundred-forty-second run's own note on why it
+  deserves its own iteration).
+
+  **Tests**: 3 new unit tests in `crates/xenon-core/src/render.rs` --
+  `build_glyph_runs_places_a_bulleted_paragraphs_mark_at_mar_l_plus_indent`
+  (mark at `marL+indent`, text at `marL`, using the real fixture's own
+  numbers), `build_glyph_runs_applies_indent_to_an_unbulleted_paragraphs_
+  first_line` (with an `assert_ne!` against `marL` alone, the exact wrong
+  answer the intermediate regression produced), and
+  `build_glyph_runs_zero_indent_keeps_the_previous_bullet_heuristic`
+  (a deck authoring no indent renders bit-identically to before).
+  `cargo test -p xenon-core --lib`: **804 passed, 0 failed**.
+  `render_e2e`: 88 passed, 4 failed -- the same four this branch already
+  proved pre-existing by re-running at a pristine `57a6fb3` checkout.
+  `cargo build --workspace` green.
+
+- **Hundred-forty-fourth run** (branch `fleet/group3`, fidelity-fleet
+  worktree off `57a6fb3`): ECMA-376 §20.1.6.7's `CT_ObjectStyleDefaults`
+  **category split** -- `a:txDef` governs **text boxes**, `a:spDef`
+  governs shapes. This engine applied `a:spDef` to everything, so a
+  fill-less text box in a deck whose theme gives shapes a coloured
+  default was painted that colour.
+
+  **The bug**: `Test_Examples/pptx/poi_bug65228.pptx`'s own
+  `slideMaster1.xml` holds "TextBox 24" (`p:cNvPr id="8"`), the copyright
+  footer -- `<p:cNvSpPr txBox="1"/>` whose `p:spPr` carries only
+  `a:xfrm`, `a:prstGeom` and an `a:ln`: no fill element and no `p:style`.
+  It therefore resolves nothing directly, nothing from a style ref, is
+  not a placeholder, and reaches LR-A1 step 4. That deck's theme authors
+  **both** categories -- `<a:spDef><a:spPr><a:solidFill><a:srgbClr
+  val="000000"/>` and `<a:txDef><a:spPr><a:noFill/>` -- and reading
+  `spDef` painted the footer solid black.
+
+  **Pixel evidence**: pre-fix, 20335 near-black px in one band spanning
+  `x 1442..2400, y 1369..1395`, whose EMU box (`off(13733929,13044251)
+  ext(9126071,246221)`) matches that shape's authored `a:xfrm` to the
+  pixel. Real PowerPoint paints **zero** black px anywhere on that slide
+  (independently measured: 0 black, 3558218 white).
+
+  **Fix** (`crates/xenon-core/src/theme.rs`): `object_defaults_def_node`
+  generalizes the old `..._sp_def_node` over which `CT_ObjectStyleDefaults`
+  child to read; `object_defaults_def_local_for(is_text_box)` picks
+  `txDef` vs `spDef`; the three readers (`..._direct_fill_in`,
+  `..._def_has_any_direct_fill`, `..._style_fill_ref_in`) take the choice
+  as a parameter, with the original names kept as thin `spDef` wrappers so
+  no existing caller or test churns. New `shape_is_text_box` reads
+  `p:nvSpPr/p:cNvSpPr@txBox` straight off the shape's own `UnknownBag`
+  with the same text-scan idiom `shape_style_fill_ref` uses for `p:style`
+  -- **no model change needed**, since `p:nvSpPr` is already a preserved
+  unmodeled child. `resolve_object_defaults_fill_for` is the new entry
+  point; `resolve_object_defaults_fill` delegates to it with
+  `is_text_box: false`.
+
+  **Deliberate rule, documented on the function**: a text box **never**
+  falls back to `a:spDef` when a theme authors no `a:txDef` -- it resolves
+  `None`. The two are separate, independently-optional categories in
+  ECMA, not a chain, and PowerPoint's own behavior agrees (a text box in a
+  theme with only an `a:spDef` still comes out transparent). Falling back
+  would reinstate this very bug on every deck omitting `a:txDef`.
+  **Honest note on the evidence for that choice**: a scan of all 95
+  group-3 fixtures found 4 with an `spDef` that paints and no `txDef`, but
+  none of them actually discriminates the rule -- two keep their bare text
+  boxes on slide10/slide11 (only slide 1 is rendered) and
+  `poi_ArtisticEffectSample`'s is a 104624x46166 EMU master box (~11x5 px,
+  below the metric's resolution). So the rule rests on ECMA plus
+  PowerPoint's documented behavior, not on a fixture in this group.
+
+  **Result**: `poi_bug65228` score 4.48 -> 3.77, SSIM 0.9847 -> 0.9854,
+  **mean abs channel diff 2.157 -> 0.996** (halved). Group mean over all
+  74 measured: SSIM 0.9171 (unchanged at 4dp), mean abs 6.594 -> 6.578,
+  mean score 15.337 -> 15.327. Exactly one fixture moved; **zero
+  regressions**. Reported coverage falls 98.79% -> 97.32% -- the same
+  ink-mask artifact this branch's earlier entries already documented:
+  removing a wrongly-painted black block removes "ink", and `fidelity.py`
+  measures ink against the white background.
+
+  **A prediction that was too strong, and what it taught**: this run
+  predicted "20335 black px -> 0". The measured answer is **1925**, and
+  the first version of the new e2e test asserted `black == 0` and
+  therefore FAILED. That failure was the useful part: the residual 1925 px
+  sit in the *same* box and are the footer's own **glyphs**, which this
+  engine still renders pure black while PowerPoint renders them
+  `(64,64,64)`. So the fill accounted for ~18410 px and is fully gone (the
+  box went from ~0% white to 66.5% white), while a **separate,
+  still-open run-COLOR bug on master-inherited text** accounts for the
+  rest. The test now asserts the fill is gone (box majority-white,
+  near-black < 4000) and carries that residual as an explicit
+  "DISCLOSED, NOT ASSERTED FIXED" comment rather than an assertion tuned
+  until it passed.
+
+  **Second lead this exposed, not fixed here**: with the black fill gone,
+  a thin box outline is now visible around that same footer where
+  PowerPoint draws none. The shape authors `<a:ln w="12700"><a:miter
+  lim="400000"/></a:ln>` -- an `a:ln` with **no `EG_FillProperties` child
+  at all**, which ECMA leaves unspecified and PowerPoint paints as
+  nothing. Neither `spDef` nor `txDef` in that theme supplies a line fill
+  (both are `<a:noFill/>`), so the stroke is being fabricated somewhere in
+  the line category. Scoped follow-up, recorded not chased.
+
+  **Tests**: 3 new unit tests in `crates/xenon-core/src/theme.rs` --
+  `shape_is_text_box_reads_p_cnvsppr_tx_box` (5 shapes incl. `txBox="true"`,
+  `txBox="0"`, a `p:cNvSpPr` with only a nested `a:spLocks`, and an absent
+  `p:nvSpPr`), `resolve_object_defaults_fill_reads_tx_def_for_a_text_box_
+  and_sp_def_for_a_shape` (one theme, both categories, opposite answers,
+  plus that the old entry point still means "shape"), and
+  `a_text_box_never_falls_back_to_sp_def_when_tx_def_is_absent` (with a
+  sanity assert that the shape category really does resolve in that same
+  theme). Plus real-fixture pixel test `real_world_poi_bug65228_tx_def_
+  leaves_the_master_text_box_footer_unfilled`, which also asserts the
+  slide's own directly-filled purple shape still paints >50000 px --
+  proving the split did not simply disable the objectDefaults tier.
+  `cargo test -p xenon-core --lib`: 801 passed, 0 failed. `render_e2e`: 88
+  passed, 4 failed -- the same 4 this branch already proved pre-existing
+  by re-running at a pristine `57a6fb3` checkout. `cargo build
+  --workspace` green.
+
+- **Hundred-forty-third run** (branch `fleet/group3`, fidelity-fleet
+  worktree off `57a6fb3`): a paragraph's own **`a:pPr@marL`/`@marR`**
+  (ECMA-376 §21.1.2.2.7) now shift where its lines actually start.
+  Both were lifted onto `ParaProps` long ago and had **zero consumers** --
+  `crates/xenon-core/src/render.rs`'s own bullet-placement comment
+  already recorded them as "lifted onto `ParaProps` but not yet wired
+  into any layout here".
+
+  **Falsifiable prediction, made before the fix and then verified to the
+  pixel**: `Test_Examples/pptx/poi_bug65228.pptx` slide1's two paragraphs
+  both author `marL="635000"`. On that deck's own 24384000-EMU-wide slide
+  rendered at 2560px, 635000 EMU is `635000 / 24384000 * 2560 = 66.7px`.
+  Pre-fix measurement: the real PowerPoint export's own white glyphs
+  start at **column 66** of that shape, ours at **column 0**. Post-fix:
+  ours start at **column 66**. The prediction named a specific number
+  before the change and the change produced exactly that number.
+
+  **Fix**: `crates/xenon-core/src/text.rs` adds `margin_l_emu`/
+  `margin_r_emu` to `ResolvedParagraphAlign` plus a shared
+  `para_margins_emu` helper used by *both* the chain and non-chain
+  resolvers (so the two entry points cannot disagree).
+  `crates/xenon-core/src/render.rs` adds `resolved_paragraph_margins`
+  (`resolved_paragraph_align`'s lookup sibling) and threads the pair into
+  `apply_paragraph_alignment`, where the line's base offset becomes
+  `insets.l + marL` and the alignment content box becomes
+  `shape_width - insets.l - insets.r - marL - marR`, so a centered or
+  right-aligned paragraph aligns inside its own indented box rather than
+  the raw shape.
+
+  **Why the margins live on a type named `…Align`**: `@algn`, `@marL` and
+  `@marR` are not three outputs but three inputs to the *same single*
+  computation (`GlyphRunPaint::line_start_offset_emu`), performed in one
+  function. Resolving them apart would mean two lookups feeding one
+  arithmetic site. Documented on the field itself; the type name is kept
+  for API stability.
+
+  **Scope, recorded not implied**: direct `a:pPr@marL`/`@marR` only.
+  Unlike `align` (which walks `a:lstStyle` -> placeholder -> master
+  `p:txStyles` -> `p:defaultTextStyle`), the margin is read only off the
+  paragraph's own `a:pPr`, so a deck authoring `marL` solely on a
+  layout/master `a:lvlNpPr` is unchanged by this tier. `@indent` (first-
+  line/hanging indent) is still not implemented at all. Justified text
+  also still stretches to the raw shape width rather than the margin-
+  narrowed box -- pre-existing behavior (`justify_line` already ignored
+  the insets too), deliberately left alone rather than half-changed.
+
+  **Result -- three fixtures improved, zero regressions**:
+  `poi_ArtisticEffectSample` 10.34 -> 9.76 (SSIM 0.9468 -> 0.9505),
+  `poi_bug65228` 5.14 -> 4.48 (SSIM 0.9823 -> 0.9847, coverage 97.64% ->
+  98.79%), `poi_themes` 3.55 -> 2.99 (SSIM 0.9718 -> 0.9791). Group mean
+  over all 74 measured: SSIM 0.9169 -> 0.9171, coverage 75.88% -> 75.91%,
+  mean abs 6.601 -> 6.594. No other fixture's score or SSIM moved at all.
+
+  **Pre-existing test failures, verified by reverting rather than
+  assumed**: `cargo test -p xenon-core --test render_e2e` reports 87
+  passed / 4 failed. The four (`real_world_clr_map_ovr_present_but_
+  inert_...`, `real_world_lo_sd_tdf114848_..._bold_wordart_...`,
+  `real_world_poi_alterman_security_..._italic_...`,
+  `real_world_poi_pptx2svg_..._underline_and_strike_...`) match by exact
+  name the set the Hundred-thirty-fourth/-fifth/-eighth entries already
+  disclosed. Rather than rely on that, this run **checked out all four
+  touched source files at the pristine base `57a6fb3` and re-ran the
+  suite there**: 85 passed / 4 failed, the identical four names. With
+  this run's own work restored: 87 passed / 4 failed -- the +2 being this
+  run's own two new real-fixture tests. Not introduced here, proven not
+  assumed. (`git stash` is never used in this workspace -- the revert was
+  done via a saved patch file and `git checkout <base> -- <paths>`.)
+
+  **Tests**: 3 new unit tests in `crates/xenon-core/src/render.rs` --
+  `build_glyph_runs_applies_a_paragraphs_own_mar_l_to_a_left_aligned_line`
+  (carrying the real fixture's own 635000-EMU/66.7px arithmetic in its doc
+  comment), `build_glyph_runs_centers_within_the_margin_narrowed_content_
+  box` (deliberately **asymmetric** margins, since equal ones cannot
+  distinguish the margin-aware answer from the margin-blind one, plus an
+  `assert_ne!` against the old answer), and `build_glyph_runs_zero_
+  margins_leave_alignment_arithmetic_unchanged` (all three align kinds,
+  pinning that a deck authoring no `marL` is bit-identical to before).
+  `cargo test -p xenon-core --lib`: 798 passed, 0 failed. `cargo build
+  --workspace` green.
+
+  **Live lead found while measuring, not fixed here** -- the 20335
+  near-black pixels this engine still paints on `poi_bug65228` slide1 are
+  one band at `x 1442..2400, y 1369..1395`, where the real PowerPoint
+  export is white with (64,64,64) text. That box back-converts to EMU
+  `off(13733929, 13044251) ext(9126071, 246221)` -- exactly
+  `slideMaster1.xml`'s own "TextBox 24" (the copyright footer), which is
+  `<p:cNvSpPr txBox="1"/>` with **no fill element and no `p:style`**, so
+  it falls to the theme's `a:objectDefaults`. That theme authors **both**
+  `<a:spDef><a:spPr><a:solidFill><a:srgbClr val="000000"/>` and
+  `<a:txDef><a:spPr><a:noFill/>`. ECMA's `CT_ObjectStyleDefaults` gives
+  `a:txDef` to text boxes and `a:spDef` to shapes; this engine applies
+  `spDef` to everything, so the footer paints solid black where
+  PowerPoint paints nothing. `p:nvSpPr` (hence `p:cNvSpPr@txBox`) is
+  already preserved verbatim in `Shape::unknown`, so the fix is a scoped
+  string-scan + a branch in `resolve_object_defaults_fill` -- the exact
+  `txDef` gap the Hundred-forty-first run's own entry flagged and
+  deferred for want of fixture evidence. The evidence now exists.
+
+- **Hundred-forty-second run** (branch `fleet/group3`, fidelity-fleet
+  worktree off `57a6fb3`): ECMA-376 §21.1.2.2.5's **`a:pPr/a:defRPr`
+  paragraph-level default run properties** now resolve for **size**,
+  **color**, and **bold/italic** -- a tier `crates/xenon-core/src/text.rs`'s
+  own module header had explicitly recorded as an accepted narrowing
+  ("Still no ... full `a:pPr/a:defRPr` paragraph-property chain") since
+  the sixty-fourth run.
+
+  **The bug**: `Test_Examples/pptx/poi_bug63290.pptx` slide1 is the
+  minimal deck that exposes it -- one non-placeholder `txBox` ("Textfeld
+  1", no `p:style` at all) holding one paragraph whose `a:pPr` authors
+  `<a:defRPr lang="de-DE" sz="4000"><a:solidFill><a:srgbClr val="FF0000"/>
+  </a:solidFill></a:defRPr>`, a first run carrying **no `a:rPr`
+  whatsoever** ("DefaultRunProperties "), and a second run whose own
+  `a:rPr` names `sz="4000"` + green ("ExplicitRunProperties"). The first
+  run must take both its size and its color from the paragraph default:
+  40pt red.
+
+  **Pixel evidence, measured not assumed** (both renders 1280x720):
+  pre-fix Xenon painted **zero** pixels of red where real PowerPoint
+  paints 3963; the first run rendered black at the `DEFAULT_SZ_CENTIPT`
+  18pt fallback, only 20px tall (`y 335..354`) against PowerPoint's 45px
+  (`y 342..386`); and because that run was consequently too narrow, the
+  *second* run's green glyphs began at `x 385` instead of PowerPoint's
+  `x 648`. That ~263px placement error was a **consequence of the size
+  bug, not an independent geometry fault** -- which is exactly why the
+  fixture presented as SSIM 0.9562 (the slide is mostly white) with
+  coverage 4.33% and spurious 93.57%.
+
+  **Fix**: `crates/xenon-core/src/theme.rs` factors the existing
+  `a:defRPr/a:solidFill` navigation out of `lst_style_level_solid_fill`
+  into a shared `def_rpr_solid_fill_in(&str)` and adds
+  `resolve_def_rpr_color_in` (base color + full LR-A2 transform chain,
+  the same composition `resolve_lst_style_level_color` already performs)
+  -- one implementation, two callers, no drift. `crates/xenon-core/src/
+  text.rs` adds `para_def_rpr_text` (the `a:defRPr` span out of
+  `ParaProps::unknown`, where lift preserves it since `a:pPr`'s typed
+  subset covers only `a:lnSpc`/`a:spcBef`/`a:spcAft`/the `a:bu*` family/
+  `a:tabLst`), `para_def_rpr_sz_centipt`, `para_def_rpr_bool`, and
+  `resolve_run_color_with_para_default` -- the latter a superset of
+  `resolve_run_color_full`, which now delegates to it with `None` so
+  every existing caller and test is untouched.
+
+  **Precedence, chosen on ECMA's nesting rule and pinned by a test**: the
+  new tier sits *below* a run's own `a:rPr` and *above* the shape's
+  `p:style/a:fontRef` -- both are defaults the run overrides, so the only
+  question is which is closer, and `a:defRPr` is authored on the run's own
+  parent paragraph while `a:fontRef` is a shape-wide style-matrix
+  reference one level further out. `poi_bug63290.pptx` cannot itself
+  distinguish the two orderings (its shape has no `p:style`), so
+  `resolve_run_color_with_para_default_prefers_the_paragraph_default_
+  over_the_shape_font_ref` asserts it directly rather than leaving it to
+  coincidence.
+
+  **Result**: `poi_bug63290` score 49.71 -> 14.74, SSIM 0.9562 -> 0.9806,
+  coverage 4.33% -> 74.13%, mean abs 2.853 -> 1.267. Group mean over all
+  74 measured fixtures: SSIM 0.9166 -> 0.9169, coverage 74.97% -> 75.88%,
+  mean abs 6.622 -> 6.601, mean composite score 15.823 -> 15.361.
+
+  **One fixture moved the other way, and the cause is understood and
+  reported rather than smoothed over**: `poi_bug65228` score 4.32 -> 5.14
+  (SSIM 0.9828 -> 0.9823, coverage 99.96% -> 97.64%). Its slide1
+  "März 2021…" shape authors `<a:defRPr b="1" cap="all">` with a **white**
+  `a:solidFill` on both paragraphs, while each run's own `a:rPr` names
+  only `lang`+`sz`. Sampling the real PowerPoint export inside that
+  shape's purple (`7300BF`) `homePlate` proves the new answer is the
+  *correct* one -- PowerPoint paints 14435 white glyph pixels there, and
+  post-fix Xenon paints white too, where pre-fix it painted black. The
+  composite still worsens because `fidelity.py`'s ink mask is taken
+  relative to the slide's white background, so **white-on-purple glyphs
+  are not "ink"**: painting them correctly *removes* ink from our mask,
+  and since our glyphs remain the wrong shape they remove it in the wrong
+  places. Measured: PowerPoint's white text spans 624px starting at
+  column 66 of the shape; ours spans 361px starting at column 0. Three
+  separate still-unimplemented things cause that mismatch, none of them
+  this fix's doing -- `@cap="all"` (run-level capitalization, which this
+  engine does not implement anywhere, so we render "März 2021" where
+  PowerPoint renders "MÄRZ 2021"), the `Graphik` typeface (not a bundled
+  face), and `a:pPr@marL="635000"` apparently not applied to this
+  non-placeholder shape (635000 EMU on a 24384000-EMU-wide slide at
+  2560px is 66.7px -- exactly PowerPoint's own left offset, and exactly
+  what ours is missing). That `marL` gap is a clean, well-evidenced
+  candidate for its own iteration.
+
+  **Deliberately left undone rather than half-done**: `a:defRPr`'s
+  `@u`/`@strike`, its `a:latin`/`a:ea` typefaces, and `@cap` are still not
+  read -- recorded in the module header, not silently skipped.
+
+  **Tests**: 6 new unit tests --
+  `crates/xenon-core/src/theme.rs`'s `resolve_def_rpr_color_in_reads_a_
+  paragraphs_own_ppr_def_rpr`, `..._applies_the_lr_a2_transform_chain`
+  (a `schemeClr` + `lumMod`, proving shared composition rather than a raw
+  base-color read), `..._none_when_there_is_nothing_to_read`; and
+  `crates/xenon-core/src/text.rs`'s `para_def_rpr_supplies_size_and_
+  color_to_a_run_with_no_rpr`, `a_runs_own_rpr_still_beats_its_
+  paragraphs_def_rpr`, `para_def_rpr_size_and_color_fall_through_
+  independently` (a size-silent `a:defRPr` must not pin the walk),
+  `para_def_rpr_supplies_bold_to_a_run_whose_rpr_omits_it` (including a
+  run's explicit `b="0"` still beating the paragraph's `b="1"`), plus the
+  precedence test above. Real-fixture pixel test `real_world_poi_bug63290_
+  para_def_rpr_sizes_and_colors_a_run_with_no_rpr` in
+  `crates/xenon-core/tests/render_e2e.rs` asserts real red ink exists at
+  all (>2500px, pre-fix zero), that the two runs' glyph bands are within
+  4px of the same height (which is what actually proves 40pt resolved
+  rather than 18pt), and that both runs' start-x land near PowerPoint's
+  own 169/648. `cargo test -p xenon-core --lib`: 795 passed, 0 failed;
+  `cargo build --workspace` green.
+
+- **Hundred-forty-first run** (branch `fleet/group3`, fidelity-fleet
+  worktree off `57a6fb3`): an `a:objectDefaults/a:spDef` whose own
+  `a:spPr` authors a direct `EG_FillProperties` child **suppresses its
+  sibling `a:style/a:fillRef`**, exactly as a real shape's own `p:spPr`
+  already did -- root-caused against a real PowerPoint export, not
+  assumed.
+
+  **The bug**: `Test_Examples/pptx/poi_bug64693.pptx` slide1's "Content
+  Placeholder 2" (`p:cNvPr id="8"`) is, despite the name, a genuinely
+  non-placeholder text box -- `<p:cNvSpPr txBox="1">` with an empty
+  `<p:nvPr/>` (no `p:ph` child at all), a `p:spPr` carrying only
+  `a:xfrm` (`a:off` 736258,2026606 / `a:ext` 10733557,4690459) plus
+  `a:prstGeom prst="rect"`, and **no `p:style` element whatsoever**. It
+  therefore resolves nothing from its own direct properties, nothing
+  from a style ref, is not a placeholder, and so reaches SPEC-04 LR-A1
+  step 4 (LR-REQ-21), the theme's own `a:objectDefaults`.
+
+  That slide's chain is `slide1 -> slideLayout5 -> slideMaster3 ->
+  theme3.xml` -- **layout5's own rels name slideMaster3, not the
+  package's first master**, which this deck has four of. theme3's
+  `a:objectDefaults/a:spDef` authors `<a:spPr><a:noFill/><a:ln>
+  <a:noFill/></a:ln></a:spPr>` alongside the boilerplate `<a:style>
+  <a:fillRef idx="1"><a:schemeClr val="accent1"/></a:fillRef>...
+  </a:style>`, and that theme's `accent1` is `E9002F`.
+  `crate::theme::object_defaults_direct_fill` looks **only** for
+  `a:solidFill` under `a:spDef/a:spPr`, so the authored `a:noFill` was
+  invisible to it; resolution fell straight through to the `a:fillRef`
+  and painted the shape solid `E9002F`.
+
+  **Pixel evidence, measured not assumed**: pre-fix the render carried
+  546420 px of exactly `(233,0,47)`, whose bounding box back-converts to
+  EMU `x 732852..11459148, y 2028825..6715125` -- matching that shape's
+  own authored `a:off`/`a:ext` (`736258..11469815`, `2026606..6717065`)
+  to within 0.3 px, and a full 54 px away from slideLayout5's `p:ph
+  idx="12"` prototype (`y 1512875`), which is what pinned the fill to
+  the slide's own shape id=8 rather than to the layout placeholder that
+  shares its `a:ext`. Real PowerPoint's own export is `(255,255,255)` at
+  every interior sample point.
+
+  **Fix** (`crates/xenon-core/src/theme.rs`): the six-element
+  `EG_FillProperties` list was hoisted out of `shape_has_any_direct_fill`
+  into a shared `EG_FILL_PROPERTIES` const, and a new tree-side sibling
+  `object_defaults_sp_def_has_any_direct_fill` applies the identical
+  ECMA precedence rule to `a:spDef/a:spPr` (direct children only, so the
+  nested `a:ln/a:noFill` line property is never mistaken for the shape's
+  own fill). `resolve_object_defaults_fill` consults it between its
+  existing "direct `a:solidFill` resolved" early return and its
+  style-matrix fallback -- so a resolvable direct solid still wins
+  exactly as before, and only an authored-but-unresolved direct choice
+  (`a:noFill`, or a `blipFill`/`pattFill`/`gradFill` this slice reads no
+  color from) newly suppresses the `a:fillRef`. This is the same rule
+  `resolve_shape_fill_full` has applied to a real shape's own `p:spPr`
+  since the `shape_has_any_direct_fill` guard landed; the objectDefaults
+  tier had simply never been given it.
+
+  **Scope, measured across the whole group**: a static scan of all 95
+  group-3 fixtures found only 3 whose themes carry a `spDef/spPr` direct
+  fill *and* a `fillRef`. Two of them (`poi_bug65228`, `poi_bug65551`)
+  author a **resolvable** direct `a:solidFill` (`srgbClr 000000` /
+  `schemeClr accent2`), which the pre-existing early return already
+  handled, so the new guard never runs for them -- confirmed empirically:
+  re-ranking the whole group changed exactly one fixture's numbers.
+
+  **Result**: `poi_bug64693` score 69.00 -> 36.39, SSIM 0.6909 ->
+  0.9772, mean abs channel diff 96.597 -> 1.289, >20-threshold pixel
+  diff 60.40% -> 1.46%, background PPT `(255,255,255)` vs Xenon
+  `(233,0,47)` MISMATCH -> MATCH. Group mean over the 66 fixtures
+  measured both before and after: SSIM 0.9070 -> 0.9113, mean abs 8.603
+  -> 7.159; **zero regressions** (no other fixture's score or SSIM moved
+  at all). Reported coverage falls 60.89% -> 34.14% purely as a metric
+  artifact -- `fidelity.py`'s ink mask is taken relative to each image's
+  own dominant color, so pre-fix the red block inflated the overlap
+  against PowerPoint's white-dominant ink; post-fix the residual gap is
+  real and unrelated to fill (CJK runs render as tofu for want of a CJK
+  face, and the `p:oleObj` preview paints a placeholder grid rather than
+  the decoded `image5.wmf` icon -- both separate, larger issues).
+
+  **Tests**: four new unit tests in `crates/xenon-core/src/theme.rs`
+  (`object_defaults_sp_def_has_any_direct_fill_spots_every_eg_fill_
+  properties_choice` covers all six choice-group members plus the
+  `a:ln/a:noFill` non-match; `resolve_object_defaults_fill_honors_a_
+  spdefs_own_no_fill_over_its_style_ref` asserts the inert `fillRef` is
+  still present so the guard is genuinely exercised;
+  `..._suppresses_the_style_ref_for_unresolvable_direct_kinds`;
+  `..._still_uses_the_style_ref_when_sppr_authors_no_fill_child` pins
+  that the tier is not disabled wholesale), plus a real-fixture pixel
+  test `real_world_poi_bug64693_sp_def_no_fill_beats_its_inert_accent1_
+  fill_ref` in `crates/xenon-core/tests/render_e2e.rs` asserting actual
+  painted `(255,255,255)` at three interior points and that no shape
+  resolves `E9002F`. `cargo test -p xenon-core --lib theme::`: 222
+  passed, 0 failed.
+
+  **REL-REQ-5 spot check** (adversarial corpus, no ground truth exists
+  for these): all 21 unscorable group-3 fixtures were run once through
+  the CLI -- no panic, no hang (max 7.56 s), no unreadable output. The 14
+  that fail exit **2**, the documented typed-error code
+  (`xn_error_exit_code`'s 2-or-3 split, CLI-REQ-2), name their `E_*` code
+  on stderr, and write **no PNG at all** (0 bytes -- nothing fabricated);
+  the other 7, including `poi_crash-57308ca...`, render sane canvases.
+  `poi_Divino_Revelado.pptx` was confirmed genuinely truncated (no EOCD
+  record anywhere in its 523999 bytes; the file ends mid-stream on a bare
+  `PK\x03\x04`), so its `E_NOT_OPC` is correct, not a reader gap.
+
+  **Skipped, needs a subsystem not a scoped fix**: `poi_chart-slide-bg`
+  (73.13), `poi_chart-picture-bg` (54.09), `poi_chart-texture-bg`
+  (45.72) and the five `poi_*-chart` fixtures are all single
+  `c:chart` graphicFrame slides; there is no chart module in the
+  workspace at all and they need native chart rendering.
+
 - **Hundred-thirty-sixth run** (branch `fidelity10/empty-gradfill`,
   isolated worktree off `b7a5b93`): a shape's own direct `a:gradFill`
   whose `a:gsLst` is absent or has fewer than two stops is a **partial**
