@@ -4,6 +4,115 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-forty-first run** (branch `fleet/group3`, fidelity-fleet
+  worktree off `57a6fb3`): an `a:objectDefaults/a:spDef` whose own
+  `a:spPr` authors a direct `EG_FillProperties` child **suppresses its
+  sibling `a:style/a:fillRef`**, exactly as a real shape's own `p:spPr`
+  already did -- root-caused against a real PowerPoint export, not
+  assumed.
+
+  **The bug**: `Test_Examples/pptx/poi_bug64693.pptx` slide1's "Content
+  Placeholder 2" (`p:cNvPr id="8"`) is, despite the name, a genuinely
+  non-placeholder text box -- `<p:cNvSpPr txBox="1">` with an empty
+  `<p:nvPr/>` (no `p:ph` child at all), a `p:spPr` carrying only
+  `a:xfrm` (`a:off` 736258,2026606 / `a:ext` 10733557,4690459) plus
+  `a:prstGeom prst="rect"`, and **no `p:style` element whatsoever**. It
+  therefore resolves nothing from its own direct properties, nothing
+  from a style ref, is not a placeholder, and so reaches SPEC-04 LR-A1
+  step 4 (LR-REQ-21), the theme's own `a:objectDefaults`.
+
+  That slide's chain is `slide1 -> slideLayout5 -> slideMaster3 ->
+  theme3.xml` -- **layout5's own rels name slideMaster3, not the
+  package's first master**, which this deck has four of. theme3's
+  `a:objectDefaults/a:spDef` authors `<a:spPr><a:noFill/><a:ln>
+  <a:noFill/></a:ln></a:spPr>` alongside the boilerplate `<a:style>
+  <a:fillRef idx="1"><a:schemeClr val="accent1"/></a:fillRef>...
+  </a:style>`, and that theme's `accent1` is `E9002F`.
+  `crate::theme::object_defaults_direct_fill` looks **only** for
+  `a:solidFill` under `a:spDef/a:spPr`, so the authored `a:noFill` was
+  invisible to it; resolution fell straight through to the `a:fillRef`
+  and painted the shape solid `E9002F`.
+
+  **Pixel evidence, measured not assumed**: pre-fix the render carried
+  546420 px of exactly `(233,0,47)`, whose bounding box back-converts to
+  EMU `x 732852..11459148, y 2028825..6715125` -- matching that shape's
+  own authored `a:off`/`a:ext` (`736258..11469815`, `2026606..6717065`)
+  to within 0.3 px, and a full 54 px away from slideLayout5's `p:ph
+  idx="12"` prototype (`y 1512875`), which is what pinned the fill to
+  the slide's own shape id=8 rather than to the layout placeholder that
+  shares its `a:ext`. Real PowerPoint's own export is `(255,255,255)` at
+  every interior sample point.
+
+  **Fix** (`crates/xenon-core/src/theme.rs`): the six-element
+  `EG_FillProperties` list was hoisted out of `shape_has_any_direct_fill`
+  into a shared `EG_FILL_PROPERTIES` const, and a new tree-side sibling
+  `object_defaults_sp_def_has_any_direct_fill` applies the identical
+  ECMA precedence rule to `a:spDef/a:spPr` (direct children only, so the
+  nested `a:ln/a:noFill` line property is never mistaken for the shape's
+  own fill). `resolve_object_defaults_fill` consults it between its
+  existing "direct `a:solidFill` resolved" early return and its
+  style-matrix fallback -- so a resolvable direct solid still wins
+  exactly as before, and only an authored-but-unresolved direct choice
+  (`a:noFill`, or a `blipFill`/`pattFill`/`gradFill` this slice reads no
+  color from) newly suppresses the `a:fillRef`. This is the same rule
+  `resolve_shape_fill_full` has applied to a real shape's own `p:spPr`
+  since the `shape_has_any_direct_fill` guard landed; the objectDefaults
+  tier had simply never been given it.
+
+  **Scope, measured across the whole group**: a static scan of all 95
+  group-3 fixtures found only 3 whose themes carry a `spDef/spPr` direct
+  fill *and* a `fillRef`. Two of them (`poi_bug65228`, `poi_bug65551`)
+  author a **resolvable** direct `a:solidFill` (`srgbClr 000000` /
+  `schemeClr accent2`), which the pre-existing early return already
+  handled, so the new guard never runs for them -- confirmed empirically:
+  re-ranking the whole group changed exactly one fixture's numbers.
+
+  **Result**: `poi_bug64693` score 69.00 -> 36.39, SSIM 0.6909 ->
+  0.9772, mean abs channel diff 96.597 -> 1.289, >20-threshold pixel
+  diff 60.40% -> 1.46%, background PPT `(255,255,255)` vs Xenon
+  `(233,0,47)` MISMATCH -> MATCH. Group mean over the 66 fixtures
+  measured both before and after: SSIM 0.9070 -> 0.9113, mean abs 8.603
+  -> 7.159; **zero regressions** (no other fixture's score or SSIM moved
+  at all). Reported coverage falls 60.89% -> 34.14% purely as a metric
+  artifact -- `fidelity.py`'s ink mask is taken relative to each image's
+  own dominant color, so pre-fix the red block inflated the overlap
+  against PowerPoint's white-dominant ink; post-fix the residual gap is
+  real and unrelated to fill (CJK runs render as tofu for want of a CJK
+  face, and the `p:oleObj` preview paints a placeholder grid rather than
+  the decoded `image5.wmf` icon -- both separate, larger issues).
+
+  **Tests**: four new unit tests in `crates/xenon-core/src/theme.rs`
+  (`object_defaults_sp_def_has_any_direct_fill_spots_every_eg_fill_
+  properties_choice` covers all six choice-group members plus the
+  `a:ln/a:noFill` non-match; `resolve_object_defaults_fill_honors_a_
+  spdefs_own_no_fill_over_its_style_ref` asserts the inert `fillRef` is
+  still present so the guard is genuinely exercised;
+  `..._suppresses_the_style_ref_for_unresolvable_direct_kinds`;
+  `..._still_uses_the_style_ref_when_sppr_authors_no_fill_child` pins
+  that the tier is not disabled wholesale), plus a real-fixture pixel
+  test `real_world_poi_bug64693_sp_def_no_fill_beats_its_inert_accent1_
+  fill_ref` in `crates/xenon-core/tests/render_e2e.rs` asserting actual
+  painted `(255,255,255)` at three interior points and that no shape
+  resolves `E9002F`. `cargo test -p xenon-core --lib theme::`: 222
+  passed, 0 failed.
+
+  **REL-REQ-5 spot check** (adversarial corpus, no ground truth exists
+  for these): all 21 unscorable group-3 fixtures were run once through
+  the CLI -- no panic, no hang (max 7.56 s), no unreadable output. The 14
+  that fail exit **2**, the documented typed-error code
+  (`xn_error_exit_code`'s 2-or-3 split, CLI-REQ-2), name their `E_*` code
+  on stderr, and write **no PNG at all** (0 bytes -- nothing fabricated);
+  the other 7, including `poi_crash-57308ca...`, render sane canvases.
+  `poi_Divino_Revelado.pptx` was confirmed genuinely truncated (no EOCD
+  record anywhere in its 523999 bytes; the file ends mid-stream on a bare
+  `PK\x03\x04`), so its `E_NOT_OPC` is correct, not a reader gap.
+
+  **Skipped, needs a subsystem not a scoped fix**: `poi_chart-slide-bg`
+  (73.13), `poi_chart-picture-bg` (54.09), `poi_chart-texture-bg`
+  (45.72) and the five `poi_*-chart` fixtures are all single
+  `c:chart` graphicFrame slides; there is no chart module in the
+  workspace at all and they need native chart rendering.
+
 - **Hundred-thirty-sixth run** (branch `fidelity10/empty-gradfill`,
   isolated worktree off `b7a5b93`): a shape's own direct `a:gradFill`
   whose `a:gsLst` is absent or has fewer than two stops is a **partial**

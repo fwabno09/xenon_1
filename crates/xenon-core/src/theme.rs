@@ -1452,6 +1452,36 @@ fn object_defaults_direct_fill(theme_tree: &RawTree) -> Option<FillRef> {
 /// `a:objectDefaults/a:spDef/a:spPr/a:solidFill` is the rarer case in
 /// practice -- most real `a:spDef`s carry only `a:style`'s four style-
 /// matrix refs, same shape a shape's own `p:style` element takes).
+/// Whether [`object_defaults_sp_def_node`]'s own `a:spPr` carries **any**
+/// direct `EG_FillProperties` child ([`EG_FILL_PROPERTIES`]) --
+/// [`shape_has_any_direct_fill`]'s objectDefaults-level sibling, reading
+/// direct children of the parsed [`RawTree`] instead of an
+/// [`UnknownBag`]'s entries, and enforcing the identical ECMA precedence
+/// rule on the identical element list.
+///
+/// **Why `a:spDef` needs this guard too**: an `a:spDef` is itself just a
+/// `CT_DefaultShapeDefinition` -- an `a:spPr` plus an `a:style`, exactly
+/// the same two-part shape a real `p:sp` has. ECMA's "direct properties
+/// win over the style-matrix reference" precedence is a property of that
+/// pairing, not of being a slide-level shape, so it applies unchanged
+/// inside the theme's own default definition.
+#[must_use]
+fn object_defaults_sp_def_has_any_direct_fill(theme_tree: &RawTree) -> bool {
+    let Some(sp_def) = object_defaults_sp_def_node(theme_tree) else {
+        return false;
+    };
+    let Some(sp_pr) = direct_child_by_local_name(theme_tree, sp_def, b"spPr") else {
+        return false;
+    };
+    let RawKind::Element { children, .. } = &theme_tree.node(sp_pr).kind else {
+        return false;
+    };
+    children.iter().copied().any(|c| {
+        matches!(&theme_tree.node(c).kind,
+            RawKind::Element { name, .. } if EG_FILL_PROPERTIES.contains(&local_tag(name)))
+    })
+}
+
 #[must_use]
 fn object_defaults_style_fill_ref(theme_tree: &RawTree) -> Option<StyleFillRef> {
     let sp_def = object_defaults_sp_def_node(theme_tree)?;
@@ -1498,6 +1528,37 @@ pub fn resolve_object_defaults_fill(
             return Some(apply_color_transforms((rgb.r, rgb.g, rgb.b), &transforms));
         }
     }
+    if object_defaults_sp_def_has_any_direct_fill(theme_tree) {
+        // Same ECMA precedence `resolve_shape_fill_full` already applies
+        // to a real shape's own `p:spPr` (see `shape_has_any_direct_fill`):
+        // any authored direct `EG_FillProperties` choice -- including a
+        // kind this slice resolves no color from -- fully determines the
+        // fill, so the sibling `a:style/a:fillRef` must not be consulted.
+        //
+        // The overwhelmingly common real-world case, and the one this
+        // guard was root-caused against: PowerPoint's own exported themes
+        // author `<a:spDef><a:spPr><a:noFill/><a:ln><a:noFill/></a:ln>
+        // </a:spPr>` *alongside* a boilerplate `<a:style><a:fillRef
+        // idx="1"><a:schemeClr val="accent1"/></a:fillRef>...</a:style>`.
+        // `a:noFill` is the authored default; the `a:fillRef` is inert
+        // under ECMA precedence. Reading the `a:fillRef` anyway painted
+        // every fill-less non-placeholder shape in such a deck solid
+        // accent1.
+        //
+        // Pixel-verified on `Test_Examples/pptx/poi_bug64693.pptx`
+        // slide1: its "Content Placeholder 2" (`p:cNvPr id="8"`) is a
+        // genuinely non-placeholder text box (`<p:cNvSpPr txBox="1"/>`,
+        // empty `<p:nvPr/>`) whose `p:spPr` carries only `a:xfrm` +
+        // `a:prstGeom`, and which has no `p:style` of its own -- so it
+        // reached this tier. That slide's layout5 -> slideMaster3 ->
+        // theme3 chain lands on exactly the `a:noFill` + `fillRef idx="1"
+        // accent1` spDef above, with `accent1 = E9002F`. Pre-fix, Xenon
+        // painted a 10733557x4690459 EMU `E9002F` rectangle over most of
+        // the slide (measured: 546420 px of exactly (233,0,47), bbox
+        // matching that shape's own authored `a:off`/`a:ext` to within
+        // 0.3 px); real PowerPoint leaves it fully transparent.
+        return None;
+    }
     let style_ref = object_defaults_style_fill_ref(theme_tree)?;
     let entry_ops = fill_style_slot_phclr_ops(theme_tree, style_ref.idx)?;
     let rgb = resolve_fill_color_ref(&style_ref.fill.base, clr_map, scheme)?;
@@ -1526,19 +1587,28 @@ pub fn resolve_object_defaults_fill(
 /// fill kind) would find no *direct gradient* and incorrectly fall
 /// through to the style-ref gradient instead.
 fn shape_has_any_direct_fill(sp_pr_bag: &UnknownBag) -> bool {
-    const FILL_KINDS: [&[u8]; 6] = [
-        b"noFill",
-        b"solidFill",
-        b"gradFill",
-        b"blipFill",
-        b"pattFill",
-        b"grpFill",
-    ];
     sp_pr_bag
         .entries()
         .iter()
-        .any(|e| element_local_name(&e.bytes).is_some_and(|n| FILL_KINDS.contains(&n)))
+        .any(|e| element_local_name(&e.bytes).is_some_and(|n| EG_FILL_PROPERTIES.contains(&n)))
 }
+
+/// ECMA-376's full `EG_FillProperties` choice group -- the six mutually
+/// exclusive direct fill elements an `a:spPr` may carry. Single source of
+/// truth shared by [`shape_has_any_direct_fill`] (a real shape's own
+/// `p:spPr`, read out of an [`UnknownBag`]) and
+/// [`object_defaults_sp_def_has_any_direct_fill`] (the theme's own
+/// `a:objectDefaults/a:spDef/a:spPr`, read out of a [`RawTree`]) so the two
+/// sides of the identical "direct properties win over the style-matrix
+/// reference" rule can never drift apart.
+const EG_FILL_PROPERTIES: [&[u8]; 6] = [
+    b"noFill",
+    b"solidFill",
+    b"gradFill",
+    b"blipFill",
+    b"pattFill",
+    b"grpFill",
+];
 
 /// Whether `sp_pr_bag`'s own direct `EG_FillProperties` choice is
 /// specifically `<a:grpFill/>` — SPEC-01's own `FillRef` reference
@@ -7896,6 +7966,64 @@ mod tests {
         .expect("parses")
     }
 
+    /// The shape **PowerPoint's own exporter actually authors**, and the
+    /// one `Test_Examples/pptx/poi_bug64693.pptx`'s `ppt/theme/theme3.xml`
+    /// carries verbatim: an `a:spDef` whose `a:spPr` declares `a:noFill`
+    /// while its sibling `a:style/a:fillRef` still names the boilerplate
+    /// `idx="1"` + `accent1`. Under ECMA precedence the `a:noFill` wins
+    /// and the `a:fillRef` is inert -- so the whole objectDefaults tier
+    /// must resolve to "no fill", never to accent1.
+    ///
+    /// `{FILL_KIND}` is substituted to also cover the "direct kind this
+    /// slice resolves no color from" half of the same rule.
+    fn object_defaults_no_fill_theme_xml(fill_kind: &str) -> Vec<u8> {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="t">
+  <a:themeElements>
+    <a:clrScheme name="t">
+      <a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>
+      <a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>
+      <a:dk2><a:srgbClr val="44546A"/></a:dk2>
+      <a:lt2><a:srgbClr val="E7E6E6"/></a:lt2>
+      <a:accent1><a:srgbClr val="4472C4"/></a:accent1>
+      <a:accent2><a:srgbClr val="ED7D31"/></a:accent2>
+      <a:accent3><a:srgbClr val="A5A5A5"/></a:accent3>
+      <a:accent4><a:srgbClr val="FFC000"/></a:accent4>
+      <a:accent5><a:srgbClr val="5B9BD5"/></a:accent5>
+      <a:accent6><a:srgbClr val="70AD47"/></a:accent6>
+      <a:hlink><a:srgbClr val="0563C1"/></a:hlink>
+      <a:folHlink><a:srgbClr val="954F72"/></a:folHlink>
+    </a:clrScheme>
+    <a:fmtScheme name="t">
+      <a:fillStyleLst>
+        <a:solidFill><a:schemeClr val="phClr"/></a:solidFill>
+      </a:fillStyleLst>
+    </a:fmtScheme>
+  </a:themeElements>
+  <a:objectDefaults>
+    <a:spDef>
+      <a:spPr>{fill_kind}<a:ln><a:noFill/></a:ln></a:spPr>
+      <a:bodyPr/>
+      <a:lstStyle/>
+      <a:style>
+        <a:fillRef idx="1"><a:schemeClr val="accent1"/></a:fillRef>
+      </a:style>
+    </a:spDef>
+  </a:objectDefaults>
+</a:theme>"#
+        )
+        .into_bytes()
+    }
+
+    fn object_defaults_no_fill_theme_tree(fill_kind: &str) -> RawTree {
+        RawTree::parse(
+            &object_defaults_no_fill_theme_xml(fill_kind),
+            &XmlLimits::default(),
+        )
+        .expect("parses")
+    }
+
     #[test]
     fn object_defaults_sp_def_node_none_when_object_defaults_is_empty_or_absent() {
         assert_eq!(
@@ -7943,6 +8071,110 @@ mod tests {
         // a color.
         let style_ref_only = object_defaults_style_ref_theme_tree();
         assert_eq!(object_defaults_direct_fill(&style_ref_only), None);
+    }
+
+    #[test]
+    fn object_defaults_sp_def_has_any_direct_fill_spots_every_eg_fill_properties_choice() {
+        // Every ECMA `EG_FillProperties` choice counts, not just the
+        // `a:solidFill` this module resolves a color from.
+        for kind in [
+            "<a:noFill/>",
+            "<a:solidFill><a:srgbClr val=\"AABBCC\"/></a:solidFill>",
+            "<a:gradFill><a:gsLst/></a:gradFill>",
+            "<a:blipFill><a:stretch/></a:blipFill>",
+            "<a:pattFill prst=\"pct5\"/>",
+            "<a:grpFill/>",
+        ] {
+            assert!(
+                object_defaults_sp_def_has_any_direct_fill(&object_defaults_no_fill_theme_tree(
+                    kind
+                )),
+                "{kind} is a direct EG_FillProperties choice and must suppress the style ref"
+            );
+        }
+        // An `a:spPr` with no fill child at all, and a theme with no
+        // `a:spDef` at all, are both "no direct fill" -- the style ref
+        // stays live for them.
+        assert!(!object_defaults_sp_def_has_any_direct_fill(
+            &object_defaults_style_ref_theme_tree()
+        ));
+        assert!(!object_defaults_sp_def_has_any_direct_fill(
+            &object_defaults_empty_theme_tree()
+        ));
+        // An `a:ln/a:noFill` is a *line* property nested one level down --
+        // it must not be mistaken for the shape's own direct fill (this
+        // predicate reads direct children only). Substituting the empty
+        // string leaves exactly `<a:spPr><a:ln><a:noFill/></a:ln></a:spPr>`.
+        assert!(
+            !object_defaults_sp_def_has_any_direct_fill(&object_defaults_no_fill_theme_tree("")),
+            "a:ln/a:noFill is a line property, not the shape's own direct fill"
+        );
+    }
+
+    /// Regression: `Test_Examples/pptx/poi_bug64693.pptx`'s own theme3
+    /// shape -- `a:spDef/a:spPr/a:noFill` alongside a boilerplate
+    /// `a:style/a:fillRef idx="1" accent1`. Pre-fix this returned accent1
+    /// and painted a solid rectangle over most of that deck's slide 1.
+    #[test]
+    fn resolve_object_defaults_fill_honors_a_spdefs_own_no_fill_over_its_style_ref() {
+        let (scheme, map) = scheme_and_map();
+        let theme = object_defaults_no_fill_theme_tree("<a:noFill/>");
+
+        // Sanity check: the style ref really would resolve to accent1 if
+        // consulted -- otherwise this test proves nothing.
+        assert_eq!(
+            object_defaults_style_fill_ref(&theme),
+            Some(StyleFillRef {
+                idx: 1,
+                fill: FillRef {
+                    base: FillColorRef::Scheme("accent1".to_string()),
+                    transforms: vec![],
+                },
+            }),
+            "the inert fillRef must still be present, or the guard is untested"
+        );
+
+        assert_eq!(
+            resolve_object_defaults_fill(&theme, &map, &scheme),
+            None,
+            "a:spPr/a:noFill is the authored default; the sibling a:fillRef must not be consulted"
+        );
+    }
+
+    #[test]
+    fn resolve_object_defaults_fill_suppresses_the_style_ref_for_unresolvable_direct_kinds() {
+        let (scheme, map) = scheme_and_map();
+        // A direct `a:blipFill`/`a:pattFill` is a real authored choice this
+        // slice resolves no color from -- it must still fully determine the
+        // fill, exactly as `resolve_shape_fill_full` treats a shape's own.
+        for kind in [
+            "<a:blipFill><a:stretch/></a:blipFill>",
+            "<a:pattFill prst=\"pct5\"/>",
+            "<a:gradFill><a:gsLst/></a:gradFill>",
+        ] {
+            assert_eq!(
+                resolve_object_defaults_fill(
+                    &object_defaults_no_fill_theme_tree(kind),
+                    &map,
+                    &scheme
+                ),
+                None,
+                "{kind} must suppress the style-matrix fallback, not fall through to accent1"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_object_defaults_fill_still_uses_the_style_ref_when_sppr_authors_no_fill_child() {
+        // The guard must not disable the tier wholesale: an `a:spDef` whose
+        // `a:spPr` carries no `EG_FillProperties` child still resolves
+        // through `a:style/a:fillRef` exactly as before.
+        let (scheme, map) = scheme_and_map();
+        assert!(
+            resolve_object_defaults_fill(&object_defaults_style_ref_theme_tree(), &map, &scheme)
+                .is_some(),
+            "an empty a:spPr must leave the style-matrix tier live"
+        );
     }
 
     #[test]

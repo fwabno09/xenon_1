@@ -10154,3 +10154,97 @@ fn geomlec1_title_a_br_paints_two_distinct_lines_not_one_merged_run() {
          wrong split point would not reproduce this ratio"
     );
 }
+
+// ---------------------------------------------------------------------
+// `a:objectDefaults/a:spDef`'s own `a:spPr` direct-fill precedence
+// (SPEC-04 LR-A1 step 4, LR-REQ-21) -- the real fixture the
+// `object_defaults_sp_def_has_any_direct_fill` guard in
+// `xenon_core::theme` was root-caused against.
+// ---------------------------------------------------------------------
+
+/// `Test_Examples/pptx/poi_bug64693.pptx` slide1's "Content Placeholder 2"
+/// (`p:cNvPr id="8"`) is, despite its name, a **genuinely
+/// non-placeholder** text box: `<p:cNvSpPr txBox="1">` with an empty
+/// `<p:nvPr/>` (no `p:ph` child at all), a `p:spPr` carrying only
+/// `a:xfrm` (`a:off` 736258,2026606 / `a:ext` 10733557,4690459) plus
+/// `a:prstGeom prst="rect"`, and **no `p:style` element whatsoever**. So
+/// it resolves no fill from its own direct properties and no fill from a
+/// style ref, is not a placeholder, and therefore reaches LR-A1 step 4 --
+/// the theme's own `a:objectDefaults`.
+///
+/// That slide's chain is `slide1 -> slideLayout5 -> slideMaster3 ->
+/// theme3.xml` (layout5's own rels name slideMaster3, *not* the package's
+/// first master), and theme3's `a:objectDefaults/a:spDef` authors
+/// `<a:spPr><a:noFill/><a:ln><a:noFill/></a:ln></a:spPr>` alongside a
+/// boilerplate `<a:style><a:fillRef idx="1"><a:schemeClr val="accent1"/>
+/// </a:fillRef>...</a:style>`, with that theme's `accent1` = `E9002F`.
+///
+/// Under ECMA precedence the `a:spPr/a:noFill` is the authored default
+/// and the sibling `a:fillRef` is inert. Pre-fix Xenon read the
+/// `a:fillRef` anyway and painted a solid `E9002F` rectangle across most
+/// of the slide (measured against this engine's own render: 546420 px of
+/// exactly `(233,0,47)`, bounding box matching that shape's authored
+/// `a:off`/`a:ext` to within 0.3 px). Real PowerPoint leaves the shape
+/// fully transparent -- its own export is `(255,255,255)` at every one of
+/// the three interior sample points below, each chosen to sit inside the
+/// shape's rect but clear of the CJK text above and of the OLE package
+/// icon at `a:off` 5640388,3032125.
+#[test]
+fn real_world_poi_bug64693_sp_def_no_fill_beats_its_inert_accent1_fill_ref() {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_bug64693.pptx") else {
+        return;
+    };
+    let names = slide_part_names(&open_package(&bytes));
+    assert_eq!(names.len(), 1, "poi_bug64693.pptx has one slide");
+    let slide1 = &names[0];
+
+    // theme3's own accent1, the color the inert `a:fillRef idx="1"` would
+    // resolve to if the `a:noFill` guard were missing.
+    let accent1 = (0xE9u8, 0x00u8, 0x2Fu8);
+
+    let with_fills = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
+    assert!(
+        with_fills
+            .fills
+            .iter()
+            .all(|(_, c)| (c.r, c.g, c.b) != accent1),
+        "no shape on this slide may resolve theme3's accent1 (E9002F) as a \
+         fill -- the objectDefaults spDef authors a:noFill; got {:?}",
+        with_fills.fills
+    );
+
+    let png = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png);
+    assert_eq!(h, 720, "16:9 deck renders 720 rows at scale 1.0");
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+    // EMU -> pixel, using this render's own width so the assertion does
+    // not hard-code a canvas size.
+    let at_emu = |ex: i64, ey: i64| -> [u8; 4] {
+        let x = (ex * i64::from(w) / 12_192_000) as u32;
+        let y = (ey * i64::from(h) / 6_858_000) as u32;
+        px(x, y)
+    };
+
+    let red = [accent1.0, accent1.1, accent1.2, 0xFF];
+    let white = [255u8, 255, 255, 255];
+    for (label, ex, ey) in [
+        ("right-low", 9_000_000i64, 6_000_000i64),
+        ("left-low", 1_500_000, 6_300_000),
+        ("mid-right", 9_500_000, 4_000_000),
+    ] {
+        let got = at_emu(ex, ey);
+        assert_ne!(
+            got, red,
+            "{label}: interior of the txBox shape must not be painted \
+             theme3's accent1 -- that is the exact regression this guard fixes"
+        );
+        assert_eq!(
+            got, white,
+            "{label}: real PowerPoint's own export is (255,255,255) here \
+             -- the shape is fully transparent over the white slide"
+        );
+    }
+}
