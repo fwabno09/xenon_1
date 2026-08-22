@@ -4,6 +4,80 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-sixty-first run** (branch `fleet/group1`): investigated the
+  text-rasterisation question standing behind the top ten fixtures of
+  this lane. **It is not a defect, and it is not rasterisation** — it is
+  the documented single-bundled-font substitution. No code changed.
+
+  **The four candidate mechanisms are all refuted by one measurement.**
+  The brief proposed coverage-to-alpha gamma, coverage-quantisation
+  rounding, stem darkening, or a half-pixel raster-grid offset — all of
+  which change how full coverage maps to a pixel value. On a
+  **verified-aligned** window of `gslides_068_mixed_alignment_17sl`
+  (line 3, columns 58..91, where glyph clusters match with width delta
+  0/0/-1), **the peak coverage is identical on both sides: 0.8667**.
+  Same text colour, same full-coverage value, same mapping. Every one of
+  those four mechanisms would have moved that number.
+
+  What differs is the *shape of the ramp*, not its top:
+
+  | GT class | px | GT mean | ours | delta |
+  |---|---|---|---|---|
+  | dark (0.75-0.95) | 134 | 0.8563 | 0.6763 | **-0.1800** |
+  | empty | 597 | 0.0007 | 0.0664 | **+0.0657** |
+
+  **100% of the excess ink sits in partial and empty pixels** while
+  GT-dark pixels lose ink. Mass ratio 1.106 on that window. That is an
+  outline-shape difference, not a tone-mapping one.
+
+  **Root cause: we are not rendering the same typeface.** The deck's
+  theme minor font is **Calibri**, it embeds no font, and this engine
+  bundles **Carlito** as SPEC-16 FONT-REQ-1's Calibri substitute. Carlito
+  is genuinely *metric-compatible* — measured directly, its total advance
+  for that line is **identical to Calibri's at 24/32/48/96 px**
+  (443.00/586.00/875.00/1755.00, `+0.000%` at every size) — so the
+  widths match by design while the **outlines differ**. Different curves
+  at identical advances is precisely a partial-coverage/edge-weight
+  difference with an unchanged peak, which is exactly what was measured.
+
+  **This is irreducible under FONT-REQ-1.** No change to the rasteriser
+  can close it; only rendering real Calibri could, and the single-bundled-
+  font scope puts that out of scope by design. **The top ten fixtures of
+  this lane are correct renders of the right text in a deliberately
+  substituted face.**
+
+  Residual not explained by the typeface: our line 3 spans 528px against
+  PowerPoint's 531 (0.56%), and the cross-correlation offset grows along
+  the line rather than staying constant. **Not metrics** — the advance
+  measurement above rules that out — so it is shaping/kerning or
+  sub-pixel pen placement. Small, separable, and worth its own ticket if
+  anyone wants the last 0.3%; it is not what makes these fixtures score
+  what they do.
+
+  **Two of my own measurements this run were wrong, and both are recorded
+  rather than quietly dropped:**
+  1. **A whole-image coverage histogram reported "our glyph cores are
+     lighter" — an artifact.** It compared pixels at identical
+     coordinates while the two renders drift apart along a line, so it
+     was largely comparing a dark GT pixel against our neighbouring gap.
+     Restricting to a window whose glyph clusters provably align reversed
+     the reading. **A per-pixel comparison is only meaningful where
+     alignment is established first.**
+  2. **A per-glyph re-alignment intended to separate drift from spread
+     lowered coverage (64.04% → 60.21%)**, which is impossible if it were
+     doing what I intended. Cluster correspondence breaks down after the
+     first few glyphs, so it was aligning mismatched pairs. Discarded, not
+     reported as a result.
+
+  **Liveness probe, corrected twice and now settled.** `xenon render
+  --help` exits 3; so does `xenon render`; so does `xenon --version`.
+  Only `xenon --help` exits 0. The standing rule applies to the guard
+  itself: **the exit code is the unreliable part, not the execution** — a
+  Defender-locked binary fails to *execute*, while a healthy one runs and
+  exits 3 with its own usage text. Probe the output:
+
+      xenon.exe render 2>&1 | grep -q "usage:" && echo ALIVE || echo LOCKED
+
 - **Hundred-sixtieth run** (branch `fleet/group1`): **closed the one hole
   the `path_gradient` pass could not reach by adding a branch**, and
   re-ranked the lane on the current metric — **which finds no defect left
