@@ -1094,9 +1094,11 @@ pub enum PathKind {
     /// triangles (`moveTo`/two `lnTo`/`close` each) and the disc, an
     /// `arcTo` of a full `21600000` turn. Disjoint and alike-wound, so
     /// like [`Self::StripedRightArrow`] it paints as independent
-    /// per-contour calls rather than as a punched ring — which also lets
-    /// a picture-filled `sun` keep its fill on every piece, since no
-    /// multi-contour image primitive exists.
+    /// per-contour calls rather than as a punched ring. See
+    /// [`Self::disjoint_contours`] for why that split is right — and for
+    /// the picture-fill justification this comment used to give, which
+    /// was false: the driving fixture's `sun` is a 49%-alpha `solidFill`
+    /// over a picture-filled backdrop, not a picture-filled shape.
     ///
     /// **Aspect-ratio independent**, unusually for a preset this
     /// elaborate: every `x` guide is `*/ w gN 100000` (or `*/ w N
@@ -3397,14 +3399,27 @@ impl PathKind {
     /// inside one `<a:path>` is the *same* XML shape as a punched ring,
     /// and only the geometry distinguishes them: these contours are
     /// side by side rather than nested, and they wind **alike** rather
-    /// than opposite. Routing them through the winding-rule multi fill
-    /// would still look right — nonzero winding paints alike-wound
-    /// disjoint loops the same as separate fills — which is exactly why
-    /// the distinction has to be made deliberately here instead of
-    /// discovered later: the caller paints these with one independent
-    /// backend call per contour, and that is what lets a picture-filled
-    /// `sun` keep its image on all nine pieces, since no multi-contour
-    /// image primitive exists.
+    /// than opposite.
+    ///
+    /// **For the fills that actually occur, the two routes are
+    /// equivalent** — nonzero winding paints alike-wound disjoint loops
+    /// exactly as separate fills do. An earlier version of this comment
+    /// called the choice "load-bearing" because the driving `sun`
+    /// supposedly carried a picture fill; **it does not**. That `sun` is
+    /// a 49%-alpha `solidFill` over a picture-filled backdrop, which is
+    /// why it *looks* textured, and a sweep of all 3494 slide parts in
+    /// the corpus finds **zero** picture-filled instances of any preset
+    /// routed here. The claim was wrong twice over and is corrected
+    /// rather than quietly dropped, since it was the stated reason.
+    ///
+    /// Two reasons the split is still right:
+    /// 1. **The accessors mean different things.**
+    ///    [`Self::shadow_outline_raw`] takes `ring_contours`' first
+    ///    contour as the outer silhouette. For `sun` that would be a
+    ///    single ray triangle — not a silhouette at all.
+    /// 2. **It degrades gracefully if an image fill ever appears**, since
+    ///    no multi-contour image primitive exists. Latent today, by the
+    ///    sweep above; kept as the safer default, not as a live need.
     ///
     /// The alike-winding claim is asserted on the returned contours by
     /// `sun_contours_all_wind_alike_and_none_is_a_hole`, so a future

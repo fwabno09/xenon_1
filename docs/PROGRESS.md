@@ -4,6 +4,86 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-fifty-eighth run** (branch `fleet/group1`): no new geometry.
+  **Two of my own claims tested and found wrong** — one an estimator
+  correction I had accepted, one a justification I had written into three
+  comments, a commit message and a PROGRESS entry.
+
+  **1. The `sun`/`cloudCallout` estimator correction does not hold.**
+  Batch 13 under-delivered (`sun`, predicted 42→30-35, got 40.24) and
+  batch 14 over-delivered (`cloudCallout`, predicted 13.0-13.5, got
+  10.77). The proposed explanation was that my area-share heuristic
+  ignores how much of its bounding box a silhouette actually covers.
+  Measured that directly from PowerPoint's own renders across 19 preset
+  instances — **it predicts the wrong ranking**:
+
+  | preset | silhouette fills its box | box-fallback over-paints | error actually removed |
+  |---|---|---|---|
+  | `sun` | 61.6% | **38.4%** | **23.2%** |
+  | `cloudCallout` | 78.0% | **22.0%** | **66.4%** |
+
+  `sun` had *more* over-paint available and recovered *less*. So
+  fill-fraction is not the operative term. The table is still worth
+  keeping (median silhouette fills **63.5%** of its box, range
+  `blockArc` 32.4% → `bevel` 100%), but as a description of the shapes,
+  not as a predictor of fix value.
+
+  **What actually separates the two is whether the shape's interior fill
+  is independently correct.** A silhouette fix can only recover error
+  *outside* the silhouette when the interior is broken for other reasons.
+  `cloudCallout` is a flat solid fill, so fixing geometry fixed nearly
+  everything. `sun` sits on a slide whose picture fills render stretched
+  instead of tiled, so its interior stayed wrong. **Control**: the
+  `ellipse` on that same slide is picture-filled and its geometry has
+  been correct all along — it still shows **meanabs 20.21**, *higher*
+  than the `sun`'s **15.95** after the fix. The `sun`'s residual is
+  therefore fully accounted for by the picture-fill defect, with no
+  evidence of remaining geometry error.
+
+  **The estimator term to use is not "how much of the box does the
+  silhouette cover" but "is this shape's interior already right".**
+
+  **2. `disjoint_contours`' stated justification was false.** I wrote, in
+  the accessor's doc comment, the `Sun` variant's doc comment, the
+  `render.rs` arm, the batch-13 PROGRESS entry and the batch-13 commit
+  message, that keeping it separate from `ring_contours` was
+  "load-bearing" because **the driving `sun` carries a picture fill** and
+  no multi-contour image primitive exists.
+
+  It does not carry one. That shape is
+  `<a:solidFill><a:schemeClr val="accent2"><a:alpha val="49000"/>` — a
+  **49%-alpha solid** over the picture-filled backdrop, which is exactly
+  why it *looks* textured in the render I had been reading. Worse, a
+  sweep of **all 3494 slide parts in the corpus** finds **zero**
+  picture-filled instances of `sun`, `stripedRightArrow` or
+  `cloudCallout`. The claim was wrong about the fixture *and* about the
+  corpus.
+
+  **The design is still right, for two reasons I had not given:**
+  1. **The accessors mean different things.** `shadow_outline_raw` takes
+     `ring_contours`' *first* contour as the outer silhouette. For `sun`
+     that is a single ray triangle — not a silhouette at all. Conflating
+     the two would silently corrupt drop shadows.
+  2. **It degrades gracefully if an image fill ever appears**, since no
+     multi-contour image primitive exists. Latent today by the sweep
+     above — kept as the safer default, not as a live need.
+
+  For the fills that actually occur the two routes are **equivalent**:
+  nonzero winding paints alike-wound disjoint loops exactly as separate
+  fills do. So "load-bearing" overstated it; the honest word is
+  "correct, and safer".
+
+  All five sites corrected. The batch-13 commit message cannot be
+  rewritten (already reported and verified), so the batch-13 PROGRESS
+  entry now points here instead of leaving the wrong reason standing.
+
+  **How it slipped through**: I read the fill off a *rendered image*
+  rather than the XML. The shape looked textured, so I called it
+  picture-filled and built a rationale on top. Nothing downstream could
+  catch it — every test asserts geometry, and the geometry was right.
+  **A justification that no test can reach needs its premise checked
+  against the source, not against a screenshot.**
+
 - **Hundred-fifty-seventh run** (branch `fleet/group1`): **`cloudCallout`
   landed** — the last measurable item in the `prstGeom` tail, and the one
   that needed a question settled by experiment before any code was
@@ -205,13 +285,16 @@
     `<a:path>` — the XML signature of a hole — but their contours sit
     side by side and wind **alike**, so they are disjoint pieces. New
     `PathKind::disjoint_contours` is deliberately separate from
-    `ring_contours` for this, and the distinction is load-bearing rather
-    than cosmetic: the driving `sun` carries a **picture fill**, and there
-    is no multi-contour image primitive, so routing it through the ring
-    path would have painted the image on one contour and dropped it from
-    the other eight. `sun_contours_all_wind_alike_and_none_is_a_hole`
-    asserts the winding precondition by signed area so a future holed
-    preset added there fails loudly.
+    `ring_contours` for this. **The justification I first gave for that
+    split was wrong, and is corrected in run 158 below rather than
+    quietly dropped**: I wrote that it was load-bearing because the
+    driving `sun` carries a picture fill. It does not — that `sun` is a
+    49%-alpha `solidFill` over a picture-filled backdrop, which is why it
+    looks textured, and no preset routed there is picture-filled anywhere
+    in the corpus. The split is still right, for the two reasons run 158
+    records. `sun_contours_all_wind_alike_and_none_is_a_hole` asserts the
+    winding precondition by signed area so a future holed preset added
+    there fails loudly.
   - **A test caught an over-claim in my own doc comment.** I asserted
     `sun`'s local contours were vertex-for-vertex aspect-invariant; they
     are not, for the disc. Two things legitimately vary with the box —

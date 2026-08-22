@@ -1625,13 +1625,15 @@ fn paint_scene(
                 // `Bevel` technique — instead of the winding-rule
                 // `fill_quad_polygon_multi` the `Donut` arm below needs.
                 //
-                // That choice is load-bearing rather than stylistic: the
-                // driving `sun` carries a **picture fill**, and there is
-                // no multi-contour image primitive, so routing it through
-                // the ring path would paint the image on the first
-                // contour and drop it from the other eight.
-                // `PathKind::disjoint_contours` states the winding
-                // precondition that makes the two equivalent for fills.
+                // For the fills that actually occur the two routes are
+                // equivalent; the split exists because the accessors mean
+                // different things (`shadow_outline` treats
+                // `ring_contours`' first contour as the silhouette, which
+                // for `sun` would be one ray triangle) and because this
+                // route degrades gracefully if an image fill ever appears.
+                // `PathKind::disjoint_contours` documents both, including
+                // the picture-fill rationale that was claimed here
+                // earlier and turned out to be false.
                 let (w, h) = src.local_ext;
                 if let Some(contours) = kind.disjoint_contours(w, h) {
                     for contour in &contours {
