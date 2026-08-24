@@ -102,6 +102,7 @@ pub fn decode_png(png_bytes: &[u8]) -> Option<ImagePaint> {
         // `ImageCrop::NONE` here, the caller (`crate::render`'s own
         // paint dispatch) sets the shape's own resolved crop afterward.
         crop: ImageCrop::NONE,
+        tile_px: None,
     })
 }
 
@@ -195,6 +196,7 @@ pub fn decode_jpeg(jpeg_bytes: &[u8]) -> Option<ImagePaint> {
         height,
         premultiplied_rgba: premultiply(&straight_rgba),
         crop: ImageCrop::NONE, // see decode_png's own identical note
+        tile_px: None,
     })
 }
 
@@ -346,6 +348,7 @@ pub fn decode_gif(gif_bytes: &[u8]) -> Option<ImagePaint> {
                     height: u32::from(frame_height),
                     premultiplied_rgba: premultiply(&straight_rgba),
                     crop: crate::backend::ImageCrop::NONE,
+                    tile_px: None,
                 });
             }
             // Trailer with no Image Descriptor ever seen: an empty/

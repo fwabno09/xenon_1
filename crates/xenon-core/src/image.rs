@@ -42,7 +42,7 @@ use crate::theme::{
     bg_blip_fill, bg_blip_fill_fill_rect, bg_blip_fill_tile, bg_style_ref,
     bg_style_slot_blip_duotone, bg_style_slot_blip_embed, bg_style_slot_blip_fill_rect,
     bg_style_slot_blip_tile, element_local_name, shape_blip_fill_grayscl, shape_blip_fill_rid,
-    BgFillRect, BgTileInfo, ClrMap, ColorScheme, ResolvedDuotone,
+    shape_blip_fill_tile, BgFillRect, BgTileInfo, ClrMap, ColorScheme, ResolvedDuotone,
 };
 use crate::vml::vml_preview_relid;
 
@@ -62,6 +62,12 @@ fn to_image_crop(src_rect: SrcRect, grayscale: bool) -> ImageCrop {
         r_pct1000: src_rect.r_pct1000,
         b_pct1000: src_rect.b_pct1000,
         grayscale,
+        // A `p:pic`'s own `a:blipFill` tile is not read at this layer —
+        // only a `p:sp`'s direct one is (`collect_images`' `Shape` arm,
+        // via `crate::theme::shape_blip_fill_tile`). No real fixture has
+        // motivated a tiled `p:pic` yet; `None` here is "not read",
+        // stated, never a fabricated stretch.
+        tile: None,
     }
 }
 
@@ -161,11 +167,25 @@ fn collect_images(
                         .sp_pr
                         .as_ref()
                         .is_some_and(|sp_pr| shape_blip_fill_grayscl(&sp_pr.unknown));
+                    // `a:blipFill/a:tile` (ECMA-376's other
+                    // `EG_FillModeProperties` branch — the image repeats
+                    // at its own native size scaled by `sx`/`sy`, rather
+                    // than stretching once across the shape). Read
+                    // through the same `UnknownBag` scan as the embed rid
+                    // and the grayscale flag just above; `None` for every
+                    // `a:stretch`/absent fill, which is this arm's own
+                    // pre-existing behaviour unchanged.
+                    let tile = s
+                        .sp_pr
+                        .as_ref()
+                        .and_then(|sp_pr| shape_blip_fill_tile(&sp_pr.unknown))
+                        .map(to_bg_tile_info);
                     out.push((
                         s.id,
                         bytes,
                         ImageCrop {
                             grayscale,
+                            tile,
                             ..ImageCrop::NONE
                         },
                     ));

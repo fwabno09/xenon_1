@@ -595,6 +595,45 @@ pub fn shape_blip_fill_grayscl(sp_pr_bag: &UnknownBag) -> bool {
     text[blip_start..blip_end].contains("<a:grayscl")
 }
 
+/// [`shape_blip_fill_rid`]'s own `EG_FillModeProperties` sibling: a
+/// shape's direct `p:spPr/a:blipFill/a:tile` repeat parameters -- the
+/// picture-fill counterpart of [`bg_blip_fill_tile`]'s slide background,
+/// reading the identical `CT_TileInfoProperties` grammar through the
+/// identical [`parse_tile_info_from_span`] (one parse, two sources: a
+/// freshly-navigated `p:bgPr` there, a shape's own already-`UnknownBag`ed
+/// `p:spPr` here -- the same split [`shape_blip_fill_rid`] itself has
+/// against [`bg_blip_fill`]).
+///
+/// `None` -- the overwhelmingly common case -- whenever the shape has no
+/// direct `a:blipFill` at all, or its `a:blipFill` authors `a:stretch`
+/// (or no `EG_FillModeProperties` child): the image then stretches once
+/// across the shape, this crate's own pre-existing behaviour for every
+/// picture fill. `Some` only when `<a:tile>` is genuinely present, with
+/// each of the four attributes independently defaulted to ECMA's own
+/// stated default when absent or unparsable -- see [`BgTileInfo`]'s doc
+/// comment for the per-field meanings, and
+/// `xenon_raster::backend::tiled_image_transform`'s for the paint-side
+/// `algn`/`flip` scope, which this read does not narrow further.
+///
+/// **Motivating fixture**: `Test_Examples/pptx/poi_aascu.org_workarea_
+/// downloadasset.aspx_id=5864.pptx` slide1's own layout (slideLayout49)
+/// gives "Freeform 10" -- the large decorative wedge across the bottom
+/// of the title slide -- `<a:blipFill><a:blip r:embed="rId2"><a:alphaModFix
+/// amt="50000"/></a:blip><a:tile tx="0" ty="0" sx="50000" sy="50000"
+/// flip="none" algn="t"/></a:blipFill>`. PowerPoint's own export carries
+/// that texture; without this read the shape painted one stretched copy
+/// of the 50%-scaled tile instead.
+#[must_use]
+pub fn shape_blip_fill_tile(sp_pr_bag: &UnknownBag) -> Option<BgTileInfo> {
+    let blip_fill_bytes = sp_pr_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"blipFill".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    let text = std::str::from_utf8(blip_fill_bytes).ok()?;
+    parse_tile_info_from_span(text)
+}
+
 /// Find the first recognized color-base element (`a:schemeClr`/
 /// `a:srgbClr`/`a:sysClr`/`a:prstClr`, checked in that order â€” only one
 /// is ever present per ECMA's `EG_ColorChoice` choice group) anywhere in

@@ -23,6 +23,7 @@ use tiny_skia::{
 };
 
 use xenon_layout::affine::{sincos_60kdeg, FX_ONE};
+use xenon_layout::math::SUBPX_UNITS_PER_PX;
 use xenon_layout::shape::ShapedGlyphEmu;
 
 use crate::raster::RasterError;
@@ -388,6 +389,47 @@ pub struct ImagePaint {
     /// `xenon-model` in the locked layering (ARCH-REQ-1) and cannot
     /// depend on it.
     pub crop: ImageCrop,
+    /// [`ImageCrop::tile`], **resolved** to this render's own device
+    /// pixels — the repeat period of a tiled picture fill, in 1/256-px
+    /// units (`SUBPX_UNITS_PER_PX`; integers, not floats, so this struct
+    /// stays `Eq` and the value stays exactly determined, and 1/256 px is
+    /// finer than any visible antialiasing step). `None` — every
+    /// stretched fill, i.e. almost every picture — leaves
+    /// [`image_pattern_paint`] on its pre-existing single-stretch map.
+    ///
+    /// Resolved at decode time (`crate::render::decode_paintable_image`)
+    /// rather than here, because it needs two things this struct's own
+    /// producers do not have: the caller's `scale_fx`, and the image
+    /// bytes' own declared physical resolution
+    /// ([`crate::image::image_density`] — ECMA's tile period is the
+    /// image's *native* size, not its pixel count at an assumed 96 DPI;
+    /// see that type's doc comment for the measurement).
+    pub tile_px: Option<ImageTilePx>,
+}
+
+/// [`ImagePaint::tile_px`]'s own shape: one tiled picture fill's resolved
+/// repeat period and phase, in 1/256-px device units
+/// (`xenon_layout::math::SUBPX_UNITS_PER_PX`).
+///
+/// Integer rather than `f32` for two reasons: it keeps [`ImagePaint`]'s
+/// own `PartialEq` comparisons exact for tests, and it matches the
+/// "integers all the way to the rasterizer boundary" posture the rest of
+/// this crate's geometry already has (LR-INV-2 determinism). A 1/256
+/// quantum divides exactly to `f32` for any magnitude below 2^24, so the
+/// conversion at the shader boundary introduces no rounding of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageTilePx {
+    /// One tile's own device width, 1/256 px. Always `> 0` when this
+    /// struct exists at all — a period that resolves to zero or less is
+    /// dropped back to `None` by the producer rather than carried here.
+    pub w_subpx: i64,
+    /// One tile's own device height, 1/256 px. Always `> 0`.
+    pub h_subpx: i64,
+    /// `a:tile@tx`, the grid's own horizontal phase offset from the
+    /// shape's top-left corner, 1/256 px. Commonly `0`.
+    pub tx_subpx: i64,
+    /// `a:tile@ty`, the same for the vertical phase. Commonly `0`.
+    pub ty_subpx: i64,
 }
 
 /// [`ImagePaint::crop`]'s own shape — four `ST_Percentage` insets in
@@ -423,11 +465,30 @@ pub struct ImageCrop {
     /// overwhelmingly common case — leaves decoded pixels untouched,
     /// REL-REQ-5.
     pub grayscale: bool,
+    /// A shape's own `p:spPr/a:blipFill/a:tile` repeat parameters, read
+    /// **verbatim from the XML** (`xenon_core::theme::
+    /// shape_blip_fill_tile`) and still unresolved — the picture-fill
+    /// counterpart of the slide-background `a:tile` this crate already
+    /// paints ([`crate::render::paint_tiled_background`]). `None`, the
+    /// overwhelmingly common case, is every picture fill that authors
+    /// `a:stretch` or no `EG_FillModeProperties` child at all: the image
+    /// stretches once across the shape, exactly as before.
+    ///
+    /// Carried here, on the *crop* struct, for the reason that struct's
+    /// own doc comment already gives: this is the one channel a
+    /// picture's per-instance, non-pixel paint parameters thread end to
+    /// end from `xenon-core`. It is deliberately still the authored form
+    /// — resolving it to a device-pixel period needs the render scale
+    /// and the image's own declared DPI, neither of which exists at the
+    /// layer that fills this in; that second half is
+    /// [`ImagePaint::tile_px`], computed once at decode time.
+    pub tile: Option<BgTileInfo>,
 }
 
 impl ImageCrop {
-    /// No crop, no color transform — every side `0`, `grayscale: false`,
-    /// the full source image paints exactly as decoded.
+    /// No crop, no color transform, no tiling — every side `0`,
+    /// `grayscale: false`, `tile: None`; the full source image paints
+    /// exactly as decoded, stretched once.
     /// [`ImageCrop::default`] is identical; named explicitly so a caller
     /// site reads as "deliberately uncropped," not "forgot to set crop."
     pub const NONE: Self = Self {
@@ -436,6 +497,7 @@ impl ImageCrop {
         r_pct1000: 0,
         b_pct1000: 0,
         grayscale: false,
+        tile: None,
     };
 }
 
@@ -2100,28 +2162,119 @@ pub(crate) fn quad_polygon_device_points(
 /// comment for why. `None` when `gradient` has fewer than two stops, or
 /// `tiny_skia::LinearGradient::new` itself rejects the computed axis
 /// (start == end, a `quad` collapsed to a single point).
-/// The `Paint` shared by [`TinySkiaBackend::fill_quad_image`] and
-/// [`TinySkiaBackend::fill_quad_ellipse_image`] — the two differ only in
-/// which clip path they fill it through ([`quad_path`] vs
-/// [`quad_ellipse_path`]), so this factors out the identical image-
-/// sampling half (the affine corner map, `Pattern`/[`image_filter_quality`],
-/// anti-aliasing). Borrows `image`'s own pixel bytes for the
-/// returned `Paint`'s own lifetime (`PixmapRef::from_bytes` is a
-/// reference, not a copy) — unlike [`linear_gradient_shader`]'s owned
-/// `Shader<'static>`, which never needed one. `None` on a zero-sized
-/// image or a `quad` collapsed to a degenerate parallelogram
-/// ([`quad_image_transform`]'s own `None` cases).
+/// [`image_pattern_paint`]'s own `a:tile` map: the source image's pixel
+/// space onto **one tile** anchored at `quad`'s own top-left corner
+/// (plus `a:tile@tx`/`@ty` phase), rather than stretched once across the
+/// whole quad. Paired with `SpreadMode::Repeat`, that is ECMA-376's
+/// tiled picture fill.
+///
+/// **`algn`/`flip` scope, stated plainly**: the grid is always anchored
+/// at the shape's own top-left and every tile paints identically —
+/// `a:tile@algn`'s other eight anchors and `@flip`'s alternate-tile
+/// mirroring are not implemented, the same disclosed narrowing
+/// [`crate::render::paint_tiled_background`] already states for the
+/// slide-background case. `Test_Examples/pptx/poi_aascu.org_workarea_
+/// downloadasset.aspx_id=5864.pptx`'s own layout authors `algn="t"`
+/// (top-centre) on a fine noise texture, where the anchor is not
+/// visually distinguishable; a fixture where it is would be the thing
+/// that justifies implementing it.
+///
+/// **`a:srcRect` is not applied to a tiled fill**: [`ImageCrop`]'s own
+/// four insets are ignored on this path (`xenon_core` never resolves a
+/// crop for a shape's direct `a:blipFill` in the first place — see
+/// `crate::image::collect_images`' own note — so the combination is not
+/// reachable today, and guessing at its semantics unfixtured would be
+/// fabrication).
+///
+/// `None` — falling the caller back to its pre-existing stretch map —
+/// when the image authors no tile at all, when either resolved period is
+/// non-positive, or on a degenerate zero-area image or quad.
+fn tiled_image_transform(quad: &QuadPath, image: &ImagePaint) -> Option<Transform> {
+    let tile = image.tile_px?;
+    if tile.w_subpx <= 0 || tile.h_subpx <= 0 || image.width == 0 || image.height == 0 {
+        return None;
+    }
+    // The quad's own un-rotated device width/height, recovered from its
+    // edge lengths -- rotation preserves length, so this is the shape's
+    // real device size whatever its `a:xfrm@rot`. Exactly the technique
+    // [`glyph_frame_transform`] already uses for the same reason.
+    let [(tlx, tly), (trx, try_), _, (blx, bly)] = quad.corners;
+    let (quad_w, quad_h) = (
+        (trx - tlx).hypot(try_ - tly),
+        (blx - tlx).hypot(bly - tly),
+    );
+    if quad_w <= 0.0 || quad_h <= 0.0 {
+        return None;
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let subpx = SUBPX_UNITS_PER_PX as f32;
+    #[allow(clippy::cast_precision_loss)]
+    let (tile_w, tile_h) = (tile.w_subpx as f32 / subpx, tile.h_subpx as f32 / subpx);
+    // `quad_image_transform(quad, W, H)` maps source `[0, W] x [0, H]`
+    // onto the whole quad. Feeding it a *larger* nominal source extent
+    // therefore shrinks the mapped image: choosing
+    // `W = image_w * quad_w / tile_w` makes source column `image_w` land
+    // exactly `tile_w` device px along the quad's own width axis, i.e.
+    // one tile. `SpreadMode::Repeat` supplies every other tile.
+    #[allow(clippy::cast_precision_loss)]
+    let (img_w, img_h) = (image.width as f32, image.height as f32);
+    let nominal_w = img_w * quad_w / tile_w;
+    let nominal_h = img_h * quad_h / tile_h;
+    let base = quad_image_transform(quad, nominal_w, nominal_h)?;
+    // `a:tile@tx`/`@ty` phase. `pre_translate(d)` maps source `p` to the
+    // device position of `p + d`, so the image's own origin lands at
+    // `TL + tx` device px along the width axis when
+    // `d_x = tx * nominal_w / quad_w` -- which is just `tx` re-expressed
+    // in this transform's own nominal source units.
+    #[allow(clippy::cast_precision_loss)]
+    let (tx, ty) = (
+        tile.tx_subpx as f32 / subpx,
+        tile.ty_subpx as f32 / subpx,
+    );
+    Some(base.pre_translate(tx * nominal_w / quad_w, ty * nominal_h / quad_h))
+}
+
+/// The `Paint` shared by [`TinySkiaBackend::fill_quad_image`] and its
+/// ellipse/polygon/round-rect siblings — they differ only in which clip
+/// path they fill it through, so this factors out the identical image-
+/// sampling half (the affine corner map, `Pattern`/
+/// [`image_filter_quality`], anti-aliasing). Borrows `image`'s own pixel
+/// bytes for the returned `Paint`'s own lifetime
+/// (`PixmapRef::from_bytes` is a reference, not a copy) — unlike
+/// [`linear_gradient_shader`]'s owned `Shader<'static>`, which never
+/// needed one. `None` on a zero-sized image or a `quad` collapsed to a
+/// degenerate parallelogram ([`quad_image_transform`]'s own `None`
+/// cases).
 fn image_pattern_paint<'a>(quad: &QuadPath, image: &'a ImagePaint) -> Option<Paint<'a>> {
     let image_ref = PixmapRef::from_bytes(&image.premultiplied_rgba, image.width, image.height)?;
-    let transform = cropped_image_transform(quad, image.width, image.height, image.crop)?;
-    // `Pad` stays even now that `fill_quad_image` clips a negative
-    // crop's overhang away entirely ([`image_decal_subquad`]): sub-pixel
-    // filtered sampling right at the image's own edge still wants
-    // nearest-edge clamping, and with the overhang never painted the
-    // clamp can no longer smear an edge row/column across it.
+    // ECMA-376 `a:tile`: the source maps onto ONE TILE anchored at the
+    // quad's own top-left, and the shader repeats it, instead of
+    // stretching once across the whole quad. Doing it in the shader
+    // rather than by painting a grid of quads is what makes this work
+    // for every shape outline at once -- `fill_quad_image`,
+    // `fill_quad_ellipse_image`, `fill_quad_polygon_image` and
+    // `fill_quad_round_rect_image` all route through this one function,
+    // so a tiled fill clips to a custGeom polygon or an ellipse exactly
+    // as a stretched one already does, with no new per-kind paint code.
+    // `SpreadMode::Repeat` also samples *across* the wrap boundary
+    // correctly under the magnifying filter, which a hand-built grid of
+    // independent quads cannot (each quad's edge would clamp).
+    let (transform, spread) = match tiled_image_transform(quad, image) {
+        Some(t) => (t, SpreadMode::Repeat),
+        // `Pad` stays even now that `fill_quad_image` clips a negative
+        // crop's overhang away entirely ([`image_decal_subquad`]):
+        // sub-pixel filtered sampling right at the image's own edge
+        // still wants nearest-edge clamping, and with the overhang never
+        // painted the clamp can no longer smear an edge row/column
+        // across it.
+        None => (
+            cropped_image_transform(quad, image.width, image.height, image.crop)?,
+            SpreadMode::Pad,
+        ),
+    };
     let shader = Pattern::new(
         image_ref,
-        SpreadMode::Pad,
+        spread,
         image_filter_quality(transform),
         1.0,
         transform,
@@ -2987,8 +3140,20 @@ impl RasterBackend for TinySkiaBackend {
         // the pattern transform itself is unchanged, it maps the full
         // window onto the full quad, so painting a smaller area does not
         // change which texel any covered pixel samples).
-        let Some(sub_quad) = image_decal_subquad(quad, image.crop) else {
-            return;
+        //
+        // Skipped entirely for a tiled fill: there is no single "window"
+        // to leave an overhang of — the pattern repeats to cover the
+        // whole quad by construction, and `tiled_image_transform`'s own
+        // doc comment states that `a:srcRect` is not applied on that
+        // path at all, so the insets must not shrink the painted area
+        // either.
+        let sub_quad = if image.tile_px.is_some() {
+            *quad
+        } else {
+            let Some(sub_quad) = image_decal_subquad(quad, image.crop) else {
+                return;
+            };
+            sub_quad
         };
         if let Some(sk_path) = quad_path(&sub_quad) {
             pixmap.fill_path(
@@ -3771,6 +3936,7 @@ mod tests {
                 255, 255, 0, 255, //
             ],
             crop: ImageCrop::NONE,
+            tile_px: None,
         };
         let quad = QuadPath {
             corners: [(0.0, 0.0), (40.0, 0.0), (40.0, 40.0), (0.0, 40.0)],
@@ -3810,6 +3976,116 @@ mod tests {
         assert!(
             br[0] > br[2] && br[1] > br[2],
             "bottom-right quadrant must be yellow (red+green high, blue low): {br:?}"
+        );
+    }
+
+    /// ECMA-376 `a:blipFill/a:tile` on a *shape* (not the slide
+    /// background): the image must repeat at its own resolved period
+    /// across the shape, not stretch once across it.
+    ///
+    /// Same 2x2 four-corner image and same 40x40 quad as
+    /// [`fill_quad_image_maps_the_images_own_corners_onto_the_quads_corners`]
+    /// directly above, with one difference: a `tile_px` of 10 device px
+    /// (`10 * SUBPX_UNITS_PER_PX`). That makes the quad exactly four
+    /// tiles across and four down, so the image's own red top-left texel
+    /// must reappear at `(2, 2)`, `(12, 2)`, `(22, 2)`, `(32, 2)` and the
+    /// corresponding rows — where the *stretched* render this test's
+    /// sibling asserts has green, blue and yellow instead.
+    ///
+    /// `(22, 22)` is the single discriminating sample: stretched, it is
+    /// deep in the image's own yellow bottom-right quadrant
+    /// (blue-deficient, red+green high); tiled at a 10px period, it is
+    /// tile `(2, 2)`'s own red top-left texel. No filtering choice can
+    /// turn one into the other.
+    #[test]
+    fn fill_quad_image_repeats_the_image_when_the_paint_carries_a_tile_period() {
+        let mut backend = TinySkiaBackend::default();
+        backend.begin(40, 40, Rgba8::WHITE).expect("alloc ok");
+        let image = ImagePaint {
+            width: 2,
+            height: 2,
+            premultiplied_rgba: vec![
+                255, 0, 0, 255, //
+                0, 255, 0, 255, //
+                0, 0, 255, 255, //
+                255, 255, 0, 255, //
+            ],
+            crop: ImageCrop::NONE,
+            tile_px: Some(ImageTilePx {
+                w_subpx: 10 * SUBPX_UNITS_PER_PX,
+                h_subpx: 10 * SUBPX_UNITS_PER_PX,
+                tx_subpx: 0,
+                ty_subpx: 0,
+            }),
+        };
+        let quad = QuadPath {
+            corners: [(0.0, 0.0), (40.0, 0.0), (40.0, 40.0), (0.0, 40.0)],
+        };
+        backend.fill_quad_image(&quad, &image);
+        let buf = backend.end().expect("end ok");
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * buf.width + x) * 4) as usize;
+            [
+                buf.pixels[i],
+                buf.pixels[i + 1],
+                buf.pixels[i + 2],
+                buf.pixels[i + 3],
+            ]
+        };
+        for (tx, ty) in [(0u32, 0u32), (10, 0), (20, 20), (30, 30), (0, 30)] {
+            let p = px(tx + 2, ty + 2);
+            assert!(
+                p[0] > p[1] && p[0] > p[2],
+                "tile at ({tx},{ty}): its own red top-left texel must repeat here,                  not the single stretched image's other quadrants: {p:?}"
+            );
+        }
+        // The negative control, spelled out: under a stretch this exact
+        // pixel is yellow (see the sibling test's `br` assertion).
+        let discriminating = px(22, 22);
+        assert!(
+            discriminating[2] < 128,
+            "at a 10px tile period (22, 22) is a tile's own RED texel, so blue must              stay low; a stretched render puts the image's yellow bottom-right              quadrant here instead: {discriminating:?}"
+        );
+    }
+
+    /// A `tile_px` whose period is degenerate must never reach the
+    /// shader: [`tiled_image_transform`] returns `None` and the caller
+    /// falls back to the ordinary stretch map, byte-for-byte identical to
+    /// passing no tile at all. REL-REQ-5 -- a nonsense authored `sx`/`sy`
+    /// is a real input, not a crash.
+    #[test]
+    fn a_degenerate_tile_period_falls_back_to_the_stretch_map() {
+        let render = |tile: Option<ImageTilePx>| -> Vec<u8> {
+            let mut backend = TinySkiaBackend::default();
+            backend.begin(8, 8, Rgba8::WHITE).expect("alloc ok");
+            let image = ImagePaint {
+                width: 2,
+                height: 2,
+                premultiplied_rgba: vec![
+                    255, 0, 0, 255, //
+                    255, 255, 255, 255, //
+                    255, 255, 255, 255, //
+                    255, 255, 255, 255, //
+                ],
+                crop: ImageCrop::NONE,
+                tile_px: tile,
+            };
+            let quad = QuadPath {
+                corners: [(0.0, 0.0), (8.0, 0.0), (8.0, 8.0), (0.0, 8.0)],
+            };
+            backend.fill_quad_image(&quad, &image);
+            backend.end().expect("end ok").pixels
+        };
+        let zero = ImageTilePx {
+            w_subpx: 0,
+            h_subpx: 0,
+            tx_subpx: 0,
+            ty_subpx: 0,
+        };
+        assert_eq!(
+            render(Some(zero)),
+            render(None),
+            "a zero device period must render byte-identically to no tile at all"
         );
     }
 
@@ -3906,7 +4182,9 @@ mod tests {
                 r_pct1000: 0,
                 b_pct1000: 0,
                 grayscale: false,
+                tile: None,
             },
+            tile_px: None,
         };
         // 4 -> 64 px wide: a 16x magnification, unambiguously Bicubic.
         let quad = QuadPath {
@@ -3963,7 +4241,9 @@ mod tests {
                 r_pct1000: 0,
                 b_pct1000: 0,
                 grayscale: false,
+                tile: None,
             },
+            tile_px: None,
         };
         let quad = QuadPath {
             corners: [(0.0, 0.0), (16.0, 0.0), (16.0, 8.0), (0.0, 8.0)],
@@ -4016,7 +4296,9 @@ mod tests {
                 r_pct1000: 50_000,
                 b_pct1000: 50_000,
                 grayscale: false,
+                tile: None,
             },
+            tile_px: None,
         };
         let quad = QuadPath {
             corners: [(0.0, 0.0), (40.0, 0.0), (40.0, 40.0), (0.0, 40.0)],
@@ -4089,7 +4371,9 @@ mod tests {
                 r_pct1000: 0,
                 b_pct1000: -100_000, // window extends 100% past the bottom edge
                 grayscale: false,
+                tile: None,
             },
+            tile_px: None,
         };
         let quad = QuadPath {
             corners: [(0.0, 0.0), (40.0, 0.0), (40.0, 40.0), (0.0, 40.0)],
@@ -4162,7 +4446,9 @@ mod tests {
                 r_pct1000: 60_000, // l + r > 100% => negative/zero width
                 b_pct1000: 0,
                 grayscale: false,
+                tile: None,
             },
+            tile_px: None,
         };
         let quad = QuadPath {
             corners: [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)],
@@ -4208,6 +4494,7 @@ mod tests {
                 255, 255, 0, 255, //
             ],
             crop: ImageCrop::NONE,
+            tile_px: None,
         };
         // A diamond: corners in [top-vertex, right-vertex, bottom-vertex,
         // left-vertex] order -- the same [TL, TR, BR, BL] perimeter-order
@@ -4272,6 +4559,7 @@ mod tests {
             height: 0,
             premultiplied_rgba: vec![],
             crop: ImageCrop::NONE,
+            tile_px: None,
         };
         let quad = QuadPath {
             corners: [(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 4.0)],
@@ -4771,6 +5059,7 @@ mod tests {
                 255, 0, 0, 255, //
             ],
             crop: ImageCrop::NONE,
+            tile_px: None,
         };
         let mut backend = TinySkiaBackend::default();
         backend.begin(40, 40, Rgba8::WHITE).expect("alloc ok");
@@ -5305,6 +5594,7 @@ mod tests {
                 255, 0, 0, 255, //
             ],
             crop: ImageCrop::NONE,
+            tile_px: None,
         };
         let mut backend = TinySkiaBackend::default();
         backend.begin(40, 40, Rgba8::WHITE).expect("alloc ok");
@@ -5359,6 +5649,7 @@ mod tests {
                 255, 0, 0, 255, //
             ],
             crop: ImageCrop::NONE,
+            tile_px: None,
         };
         // Same rotated diamond quad as
         // `fill_quad_polygon_uses_the_quads_own_basis_not_its_aabb`: local
@@ -5601,6 +5892,7 @@ mod tests {
                 255, 0, 0, 255, //
             ],
             crop: ImageCrop::NONE,
+            tile_px: None,
         };
         let mut backend = TinySkiaBackend::default();
         backend.begin(40, 40, Rgba8::WHITE).expect("alloc ok");
@@ -5655,6 +5947,7 @@ mod tests {
                 255, 0, 0, 255, //
             ],
             crop: ImageCrop::NONE,
+            tile_px: None,
         };
         let diamond = QuadPath {
             corners: [(4.0, 10.0), (10.0, 4.0), (16.0, 10.0), (10.0, 16.0)],

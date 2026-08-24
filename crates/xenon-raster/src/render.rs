@@ -11,14 +11,14 @@
 
 use xenon_layout::color::{apply_color_transforms, ColorTransformOp};
 use xenon_layout::math::{
-    emu_to_px_scaled, EMU_PER_PX_AT_SCALE_1, SCALE_FX_ONE, SUBPX_UNITS_PER_PX,
+    emu_to_px_scaled, emu_to_subpx_scaled, EMU_PER_PX_AT_SCALE_1, SCALE_FX_ONE, SUBPX_UNITS_PER_PX,
 };
 use xenon_layout::scene::{ObjectId, ResolvedScene};
 
 use crate::backend::{
     quad_polygon_device_points, BgFillRect, BgTileInfo, Duotone, GlyphRunPaint, GradientStop,
-    ImageCrop, ImagePaint, LineEndArrows, LinearGradient, PathGradient, QuadPath, RasterBackend,
-    RectPath,
+    ImageCrop, ImagePaint, ImageTilePx, LineEndArrows, LinearGradient, PathGradient, QuadPath,
+    RasterBackend, RectPath,
     Rgba8, RgbaBuf, ShadowPaint, SoftEdgePaint, StrokeStyle, TextDecoration, TinySkiaBackend,
 };
 use crate::image::ImageDensity;
@@ -581,12 +581,32 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
 /// placeholder's own doc comment: it is never cropped); `crop.grayscale`
 /// applies once, to freshly-decoded pixels only, the same real-decode-
 /// arms-only scope.
-fn decode_paintable_image(raw_bytes: &[u8], crop: ImageCrop) -> Option<ImagePaint> {
+///
+/// `crop.tile` (ECMA-376 `a:blipFill/a:tile`, authored) is resolved here
+/// -- and only here -- into [`ImagePaint::tile_px`], this render's own
+/// device-pixel repeat period, because this is the one place that has
+/// all three inputs at once: the decoded image's pixel size, the raw
+/// bytes (for [`crate::image::image_density`], since ECMA's tile period
+/// is the image's *native* size, not its pixel count at an assumed 96
+/// DPI -- the same correction [`paint_tiled_background`] applies for a
+/// slide background), and the caller's `scale_fx`. A tile that resolves
+/// to a non-positive period on either axis is dropped back to `None`,
+/// leaving the shape on the ordinary stretch path rather than painting a
+/// degenerate grid (REL-REQ-5). Never applied to the metafile-hatch
+/// fallback, the same real-decode-arms-only scope as `crop`'s insets.
+fn decode_paintable_image(
+    raw_bytes: &[u8],
+    crop: ImageCrop,
+    scale_fx: i64,
+) -> Option<ImagePaint> {
     crate::image::decode_png(raw_bytes)
         .or_else(|| crate::image::decode_jpeg(raw_bytes))
         .or_else(|| crate::image::decode_gif(raw_bytes))
         .or_else(|| crate::wmf::decode_wmf(raw_bytes))
         .map(|mut img| {
+            img.tile_px = crop
+                .tile
+                .and_then(|tile| resolve_tile_px(raw_bytes, &img, tile, scale_fx));
             img.crop = crop;
             if crop.grayscale {
                 crate::image::apply_grayscale(&mut img.premultiplied_rgba);
@@ -597,6 +617,55 @@ fn decode_paintable_image(raw_bytes: &[u8], crop: ImageCrop) -> Option<ImagePain
             crate::placeholder::sniff_metafile(raw_bytes)
                 .map(|_kind| crate::placeholder::metafile_placeholder())
         })
+}
+
+/// One shape-level `a:tile`'s authored repeat parameters -> this render's
+/// own device-pixel period and phase, in the 1/256-px units
+/// [`ImageTilePx`] carries.
+///
+/// Shares its whole derivation with the slide-background tile path:
+/// native size from the image's own declared physical resolution
+/// ([`crate::image::image_density`], falling back to
+/// [`native_emu_at_96_dpi`] for bytes that declare none), scaled by
+/// `a:tile@sx`/`@sy` through [`tile_dim_emu`], then EMU -> device via the
+/// same `scale_fx` pipeline every other quantity in this module uses --
+/// at a 1/256-px quantum here rather than whole pixels, because a tiled
+/// *shape* fill is repeated by the shader from a single affine map, so
+/// the period never accumulates and a fractional one costs nothing.
+///
+/// `None` on a non-positive period on either axis: a zero/negative
+/// authored `sx`/`sy`, or an image so small at this render scale that
+/// its tile rounds away entirely.
+fn resolve_tile_px(
+    raw_bytes: &[u8],
+    img: &ImagePaint,
+    tile: BgTileInfo,
+    scale_fx: i64,
+) -> Option<ImageTilePx> {
+    let density = crate::image::image_density(raw_bytes);
+    let w_emu = tile_dim_emu(
+        density.map_or(native_emu_at_96_dpi(img.width), |d| d.native_x_emu(img.width)),
+        tile.sx_pct1000,
+    );
+    let h_emu = tile_dim_emu(
+        density.map_or(native_emu_at_96_dpi(img.height), |d| {
+            d.native_y_emu(img.height)
+        }),
+        tile.sy_pct1000,
+    );
+    let (w_subpx, h_subpx) = (
+        emu_to_subpx_scaled(w_emu, scale_fx),
+        emu_to_subpx_scaled(h_emu, scale_fx),
+    );
+    if w_subpx <= 0 || h_subpx <= 0 {
+        return None;
+    }
+    Some(ImageTilePx {
+        w_subpx,
+        h_subpx,
+        tx_subpx: emu_to_subpx_scaled(tile.tx_emu, scale_fx),
+        ty_subpx: emu_to_subpx_scaled(tile.ty_emu, scale_fx),
+    })
 }
 
 /// Runs the whole paint pipeline (geometry resolution through every
@@ -896,7 +965,7 @@ fn paint_scene(
             let preview = images
                 .iter()
                 .find(|(id, _, _)| *id == src.id)
-                .and_then(|(_, raw_bytes, crop)| decode_paintable_image(raw_bytes, *crop));
+                .and_then(|(_, raw_bytes, crop)| decode_paintable_image(raw_bytes, *crop, scale_fx));
             match &preview {
                 Some(image) => backend.fill_quad_image(&quad, image),
                 None => backend.fill_quad_image(&quad, &crate::placeholder::ole_object_placeholder()),
@@ -987,7 +1056,7 @@ fn paint_scene(
         let image = images
             .iter()
             .find(|(id, _, _)| *id == src.id)
-            .and_then(|(_, raw_bytes, crop)| decode_paintable_image(raw_bytes, *crop));
+            .and_then(|(_, raw_bytes, crop)| decode_paintable_image(raw_bytes, *crop, scale_fx));
         // Outer drop shadow (`a:outerShdw`): painted immediately BEFORE
         // this shape's own image/fill/stroke, so the opaque shape covers
         // the ring stack's inner half — PowerPoint-equivalent occlusion
