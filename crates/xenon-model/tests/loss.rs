@@ -13,8 +13,8 @@
 
 use xenon_model::edit::{
     add_shape_and_reserialize, add_title_and_reserialize, delete_paragraph_and_reserialize,
-    delete_run_and_reserialize, delete_shape_and_reserialize, group_shapes_and_reserialize,
-    insert_paragraph_and_reserialize, insert_run_and_reserialize,
+    delete_run_and_reserialize, delete_shape_and_reserialize, duplicate_shape_and_reserialize,
+    group_shapes_and_reserialize, insert_paragraph_and_reserialize, insert_run_and_reserialize,
     reorder_shape_z_order_and_reserialize, set_paragraph_alignment_and_reserialize,
     set_paragraph_bullet_and_reserialize, set_run_color_and_reserialize,
     set_run_style_and_reserialize, set_run_text_and_reserialize, set_shape_fill_and_reserialize,
@@ -3096,6 +3096,120 @@ fn shapes_ungrouped_with_corrupted_content_still_reports_loss() {
         !summary.unexplained.is_empty(),
         "a hand-corrupted byte inside a promoted nested group's own a:rot \
          must NOT be silently forgiven by the xfrm-only contract: {:?}",
+        summary.unexplained
+    );
+}
+
+// ---------------------------------------------------- EditOpKind::ShapeDuplicated
+//
+// crate::edit::duplicate_shape_and_reserialize -- see that variant's own doc
+// comment in `src/loss.rs` for the full "pair the clone against the
+// original directly by identity, no align_children guesswork" soundness
+// argument these two tests exercise against real, executed calls. Reuses
+// `zorder_fixture_pkg`'s own three distinct-text top-level shapes for the
+// same reason `shapes_reordered_is_explained_with_no_false_loss` does:
+// distinct marker text makes "which exact sibling is the fresh clone, which
+// three are the untouched originals" unambiguous to verify byte-for-byte.
+
+/// **Positive path.** A REAL `duplicate_shape_and_reserialize` call cloning
+/// `Second` (`id=102`) -- `First`/`Third` left untouched bystanders, the
+/// fresh clone landing between `Second` and `Third` -- must be reported
+/// fully clean -- no false loss -- by [`EditOpKind::ShapeDuplicated`] alone.
+/// Without the "pair by identity" precheck, `align_children`'s own tag-only
+/// `ChildSig` would instead have to guess which of the now-FOUR same-tag
+/// `p:sp` siblings is the fresh clone and which three are the untouched
+/// originals, manufacturing spurious deltas no existing contract would
+/// explain -- this test's own clean `unexplained` is the proof that never
+/// happens, AND that `Third`'s own real position shift (it slides one slot
+/// over to make room) is correctly recognized as content-preserving rather
+/// than a content change.
+#[test]
+fn shape_duplicated_is_explained_with_no_false_loss() {
+    let original = zorder_fixture_pkg();
+    let (edited, new_id) = duplicate_shape_and_reserialize(&original, SLIDE_PART, shape_id(102))
+        .expect("edit must succeed");
+
+    let summary = detect_losses(
+        &original,
+        &edited,
+        SLIDE_PART,
+        Some(shape_target(102)),
+        &[EditOpKind::ShapeDuplicated {
+            original_id: shape_id(102),
+            new_id,
+        }],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(summary.unexplained.is_empty(), "{:?}", summary.unexplained);
+}
+
+/// **Negative path -- proves the "pair by identity" check does not
+/// over-forgive.** The SAME real duplicate as the positive test above, but
+/// with ONE byte then hand-corrupted inside `Third`'s own UNTOUCHED content
+/// afterward -- simulating an undetected concurrent edit landing on a
+/// bystander sibling the duplicate never touches. The corruption is applied
+/// to the part's OWN decompressed bytes (`read_member_bytes`, so it
+/// survives regardless of `touched_part`'s compression method) and
+/// re-packaged with the test's own `build_zip` (Stored, so no compression
+/// round-trip can mask a single-byte change). Because `Third`'s own outer
+/// byte span no longer matches its own before-side span, the "remainder
+/// must equal the before-list, byte-for-byte" reconstruction check must
+/// fail, `detect_losses` must NOT suppress the container's own children,
+/// and the corruption must surface as a real, unexplained loss.
+#[test]
+fn shape_duplicated_with_corrupted_content_still_reports_loss() {
+    let original = zorder_fixture_pkg();
+    let (edited, new_id) = duplicate_shape_and_reserialize(&original, SLIDE_PART, shape_id(102))
+        .expect("edit must succeed");
+
+    let opc_limits = OpcLimits::default();
+    let inv = read_inventory(&edited, &opc_limits).expect("edited bytes must parse as OPC");
+    let entry = inv
+        .members
+        .iter()
+        .find(|m| m.part_name().as_deref() == Some(SLIDE_PART))
+        .expect("slide part must be present in the edited package");
+    let slide_bytes = read_member_bytes(&edited, entry, &opc_limits)
+        .expect("slide member must read")
+        .bytes;
+
+    let marker = b"Third";
+    let marker_off = slide_bytes
+        .windows(marker.len())
+        .position(|w| w == marker)
+        .expect("the duplicated slide must still carry Third's own marker text");
+    let mut corrupted_slide = slide_bytes.clone();
+    corrupted_slide[marker_off] = b'X'; // "Third" -> "Xhird": one byte, same length
+    assert_ne!(
+        corrupted_slide, slide_bytes,
+        "the corruption must actually change something"
+    );
+
+    let corrupted = build_zip(&[
+        ("[Content_Types].xml", CT_XML),
+        ("_rels/.rels", PKG_RELS),
+        ("ppt/presentation.xml", PRESENTATION_XML),
+        ("ppt/slides/slide1.xml", &corrupted_slide),
+    ]);
+
+    let summary = detect_losses(
+        &original,
+        &corrupted,
+        SLIDE_PART,
+        Some(shape_target(102)),
+        &[EditOpKind::ShapeDuplicated {
+            original_id: shape_id(102),
+            new_id,
+        }],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(
+        !summary.unexplained.is_empty(),
+        "a hand-corrupted byte inside an untouched bystander sibling must \
+         NOT be silently forgiven by the duplicate's own identity-paired \
+         check: {:?}",
         summary.unexplained
     );
 }
