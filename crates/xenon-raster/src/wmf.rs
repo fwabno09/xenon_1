@@ -847,6 +847,7 @@ pub fn decode_wmf(bytes: &[u8]) -> Option<ImagePaint> {
         height: canvas_h,
         premultiplied_rgba: pixmap.data().to_vec(),
         crop: ImageCrop::NONE,
+        tile_px: None,
     })
 }
 
