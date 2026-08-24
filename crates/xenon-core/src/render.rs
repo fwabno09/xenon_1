@@ -3911,6 +3911,7 @@ fn chart_plot_rect(
     axis: bool,
     legend: Option<LegendPos>,
     title: bool,
+    left_reserve_emu: Option<i64>,
 ) -> (i64, i64, i64, i64) {
     let (fx0, fy0, fx1, fy1) = frame;
     let fw = fx1 - fx0;
@@ -3929,7 +3930,22 @@ fn chart_plot_rect(
     }
     let top = fh * top_pct / 100;
     let bottom = fh * bottom_pct / 100;
-    let left = fw * left_pct / 100;
+    // The left edge is the one this function used to get most
+    // wrong, because a FIXED PERCENTAGE cannot describe a text
+    // reservation: measured against real PowerPoint exports, the
+    // same single-digit tick labels reserve 43px on
+    // `poi_line-chart`'s 640px-wide frame (6.7%) but only 21.5px on
+    // `poi_chart-slide-bg`'s 853px-wide one (2.5%) -- the reservation
+    // tracks the TEXT, not the frame. A flat 10% therefore over-
+    // reserved by 4x on the wider frame, pushing that chart's whole
+    // plot 62px right of PowerPoint's. When the caller can measure
+    // the labels that actually sit there, use that instead; the
+    // percentage stays as the fallback for the cases it cannot
+    // (a left-hand legend, whose width this does not model).
+    let left = match left_reserve_emu {
+        Some(w) if !matches!(legend, Some(LegendPos::Left)) => w.min(fw / 3),
+        _ => fw * left_pct / 100,
+    };
     let right = fw * right_pct / 100;
     (fx0 + left, fy0 + top, fx1 - right, fy1 - bottom)
 }
@@ -4572,7 +4588,47 @@ fn chart_paint_additions(
             chart.kind,
             ChartKind::BarCol { .. } | ChartKind::Line | ChartKind::Scatter
         );
-        let plot = chart_plot_rect(frame, has_axis, legend_pos, title_text.is_some());
+        // Whatever text actually sits to the LEFT of the plot:
+        // category labels for a horizontal bar chart, value tick
+        // labels for every other axis chart. Measured with the same
+        // `chart_text_width_emu` and painted at the same
+        // `CHART_LABEL_GAP_EMU` those labels themselves use, so the
+        // reservation and the drawing cannot drift apart.
+        let left_reserve = has_axis.then(|| {
+            let labels: Vec<String> = if matches!(
+                chart.kind,
+                ChartKind::BarCol { horizontal: true }
+            ) {
+                chart.categories.clone()
+            } else {
+                let (amin, amax) = chart_value_axis_range(
+                    chart.series.iter().flat_map(|s| s.values.iter().copied()),
+                );
+                let step = nice_step(amax - amin).max(1);
+                let mut out = Vec::new();
+                let mut v = amin;
+                let mut guard = 0;
+                while v <= amax && guard < 64 {
+                    out.push(format_value_micros(v));
+                    v += step;
+                    guard += 1;
+                }
+                out
+            };
+            labels
+                .iter()
+                .map(|s| chart_text_width_emu(s, CHART_TEXT_SZ_CENTIPT))
+                .max()
+                .unwrap_or(0)
+                + CHART_LABEL_GAP_EMU * 2
+        });
+        let plot = chart_plot_rect(
+            frame,
+            has_axis,
+            legend_pos,
+            title_text.is_some(),
+            left_reserve,
+        );
         if plot.2 <= plot.0 || plot.3 <= plot.1 {
             continue;
         }
