@@ -21,6 +21,7 @@ use crate::backend::{
     RectPath,
     Rgba8, RgbaBuf, ShadowPaint, SoftEdgePaint, StrokeStyle, TextDecoration, TinySkiaBackend,
 };
+use crate::image::ImageDensity;
 use crate::raster::RasterError;
 use crate::scene::{
     build_scene_with_kinds_and_scale, paint_order, PathFillMode, PathKind, SceneNode,
@@ -808,8 +809,18 @@ fn paint_scene(
             if let Some(duotone) = background_duotone {
                 crate::image::apply_duotone(&mut image.premultiplied_rgba, duotone);
             }
+            // ECMA-376 `a:tile`'s repeat period is the image's own
+            // *native* size, which is what its bytes declare as their
+            // physical resolution (PNG `pHYs` / JPEG JFIF density) --
+            // not its pixel count at an assumed 96 DPI. Read from the
+            // undecoded bytes, since neither decoder carries the field
+            // through; `None` (no such metadata, or metadata declaring
+            // no physical unit) keeps the previous 96-DPI assumption.
+            // See `crate::image::ImageDensity` for the measurement that
+            // motivates this.
+            let density = crate::image::image_density(bg_bytes);
             let tiled = background_tile.is_some_and(|tile| {
-                paint_tiled_background(&mut backend, w, h, &image, tile, scale_fx)
+                paint_tiled_background(&mut backend, w, h, &image, tile, scale_fx, density)
             });
             if !tiled {
                 // ECMA-376 `a:stretch/a:fillRect` (`background_fill_rect`,
@@ -2733,31 +2744,53 @@ fn paint_tiled_background(
     image: &ImagePaint,
     tile: &BgTileInfo,
     scale_fx: i64,
+    density: Option<ImageDensity>,
 ) -> bool {
-    let tile_w_px = tile_dim_px(image.width, tile.sx_pct1000, scale_fx);
-    let tile_h_px = tile_dim_px(image.height, tile.sy_pct1000, scale_fx);
-    if tile_w_px <= 0 || tile_h_px <= 0 {
+    let tile_w_emu = tile_dim_emu(
+        density.map_or(native_emu_at_96_dpi(image.width), |d| {
+            d.native_x_emu(image.width)
+        }),
+        tile.sx_pct1000,
+    );
+    let tile_h_emu = tile_dim_emu(
+        density.map_or(native_emu_at_96_dpi(image.height), |d| {
+            d.native_y_emu(image.height)
+        }),
+        tile.sy_pct1000,
+    );
+    let tile_w_px = emu_to_px_scaled(tile_w_emu, scale_fx);
+    let tile_h_px = emu_to_px_scaled(tile_h_emu, scale_fx);
+    if tile_w_emu <= 0 || tile_h_emu <= 0 || tile_w_px <= 0 || tile_h_px <= 0 {
         return false;
     }
 
-    let tx_px = emu_to_px_scaled(tile.tx_emu, scale_fx);
-    let ty_px = emu_to_px_scaled(tile.ty_emu, scale_fx);
     // The first tile at or before the canvas origin: reducing the phase
     // into `[0, tile size)` first (`rem_euclid`, sign-symmetric — a
     // negative tx/ty lands at the same visual phase a positive one would)
     // then stepping back one full tile guarantees `start_x`/`start_y` are
     // always <= 0, so the grid below always fully covers `x=0`/`y=0`.
-    let start_x = tx_px.rem_euclid(tile_w_px) - tile_w_px;
-    let start_y = ty_px.rem_euclid(tile_h_px) - tile_h_px;
+    // Kept in EMU, not device px, for the same reason the loop below is:
+    // see the `x0_emu`/`x1_emu` comment there.
+    let start_x_emu = tile.tx_emu.rem_euclid(tile_w_emu) - tile_w_emu;
+    let start_y_emu = tile.ty_emu.rem_euclid(tile_h_emu) - tile_h_emu;
+    let (start_x, start_y) = (
+        emu_to_px_scaled(start_x_emu, scale_fx),
+        emu_to_px_scaled(start_y_emu, scale_fx),
+    );
 
     // Manual ceiling division (`i64::div_ceil` is still unstable for
     // *signed* integers on this workspace's pinned toolchain, unlike the
     // already-stable unsigned version) -- safe here since both the
     // numerator (`w`/`h` already pixel-cap-checked positive, `start_x`/
     // `start_y` always `<= 0`) and the divisor (`tile_w_px`/`tile_h_px`,
-    // already checked `> 0` just above) are positive.
-    let cols = (i64::from(w) - start_x + tile_w_px - 1) / tile_w_px;
-    let rows = (i64::from(h) - start_y + tile_h_px - 1) / tile_h_px;
+    // already checked `> 0` just above) are positive. The `+ 1` covers
+    // the one extra column/row a fractional tile period can need: the
+    // count is derived from the *rounded* period, so with a true period
+    // of, say, 163.83px rounding to 164, `cols` can come out one short
+    // of what the exact-EMU positions below actually reach. Painting one
+    // tile past the edge costs nothing (`fill_path` clips to the pixmap).
+    let cols = (i64::from(w) - start_x + tile_w_px - 1) / tile_w_px + 1;
+    let rows = (i64::from(h) - start_y + tile_h_px - 1) / tile_h_px + 1;
     if cols <= 0
         || rows <= 0
         || i128::from(cols) * i128::from(rows) > i128::from(MAX_BACKGROUND_TILES)
@@ -2765,22 +2798,34 @@ fn paint_tiled_background(
         return false;
     }
 
-    #[allow(clippy::cast_precision_loss)]
-    let (tile_w_f32, tile_h_f32) = (tile_w_px as f32, tile_h_px as f32);
     for row in 0..rows {
+        // Each tile's own edges are converted from EMU *independently*
+        // rather than stepping by a pre-rounded integer pixel period.
+        // A tile period is very often fractional in device px -- the
+        // motivating fixture's is 163.83px -- and accumulating a rounded
+        // 164 drifts a further 0.17px per repeat, ~0.7px by the bottom of
+        // a 720px canvas, which is exactly the kind of slow slide that
+        // decorrelates a fine background texture from PowerPoint's own.
+        // Taking column `c`'s right edge from `(c + 1) * period` (not
+        // `c`'s left edge plus a rounded width) also makes it *identical*
+        // to column `c + 1`'s left edge, so this leaves no seams.
+        let y0_emu = tile_origin_emu(start_y_emu, row, tile_h_emu);
+        let y1_emu = tile_origin_emu(start_y_emu, row + 1, tile_h_emu);
+        #[allow(clippy::cast_precision_loss)]
+        let (y0, y1) = (
+            emu_to_px_scaled(y0_emu, scale_fx) as f32,
+            emu_to_px_scaled(y1_emu, scale_fx) as f32,
+        );
         for col in 0..cols {
+            let x0_emu = tile_origin_emu(start_x_emu, col, tile_w_emu);
+            let x1_emu = tile_origin_emu(start_x_emu, col + 1, tile_w_emu);
             #[allow(clippy::cast_precision_loss)]
-            let (x0, y0) = (
-                (start_x + col * tile_w_px) as f32,
-                (start_y + row * tile_h_px) as f32,
+            let (x0, x1) = (
+                emu_to_px_scaled(x0_emu, scale_fx) as f32,
+                emu_to_px_scaled(x1_emu, scale_fx) as f32,
             );
             let quad = QuadPath {
-                corners: [
-                    (x0, y0),
-                    (x0 + tile_w_f32, y0),
-                    (x0 + tile_w_f32, y0 + tile_h_f32),
-                    (x0, y0 + tile_h_f32),
-                ],
+                corners: [(x0, y0), (x1, y0), (x1, y1), (x0, y1)],
             };
             backend.fill_quad_image(&quad, image);
         }
@@ -2788,37 +2833,56 @@ fn paint_tiled_background(
     true
 }
 
-/// One tile axis's own device-pixel size: `image_px` (the decoded
-/// image's own native width or height) at 100% is exactly `image_px`
-/// device pixels at render scale 1.0 (`EMU_PER_PX_AT_SCALE_1` is, by
-/// construction, "1 image pixel == 1 device pixel at scale 1.0"), scaled
-/// by `pct1000` (a non-positive value — absent was already defaulted by
-/// `xenon_core::theme::bg_blip_fill_tile`, so `<= 0` here only ever means
-/// a genuinely authored zero/negative `sx`/`sy`, ECMA-nonsensical —
-/// falls back to `100_000` = 100% rather than producing a zero/negative
-/// tile), then converted to this render's own `scale_fx` via
-/// [`emu_to_px_scaled`], the same EMU pipeline every other quantity in
-/// this module already goes through.
+/// One tile grid line's own EMU coordinate: `start + index * period`,
+/// computed in `i128` and clamped, so an adversarially large authored
+/// `sx`/`sy` saturates instead of wrapping (a saturated coordinate is
+/// already far outside any renderable canvas).
+fn tile_origin_emu(start_emu: i64, index: i64, period_emu: i64) -> i64 {
+    let v = i128::from(start_emu) + i128::from(index) * i128::from(period_emu);
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+/// The fallback native size, in EMU, for an image axis `px` pixels long
+/// whose bytes declare no physical resolution at all
+/// ([`crate::image::image_density`] returned `None`): one image pixel
+/// per device pixel at scale 1.0, i.e. 96 DPI, which is
+/// [`EMU_PER_PX_AT_SCALE_1`] by construction. This was this function's
+/// *unconditional* behaviour before `pHYs`/JFIF density was read; it
+/// remains correct for the images that genuinely carry no opinion.
+fn native_emu_at_96_dpi(px: u32) -> i64 {
+    i64::from(px).saturating_mul(EMU_PER_PX_AT_SCALE_1)
+}
+
+/// One tile axis's own repeat period, in EMU: the image's own
+/// **native** size on that axis (`native_emu`, from the bytes' declared
+/// physical resolution via [`crate::image::ImageDensity`], or
+/// [`native_emu_at_96_dpi`] when they declare none) scaled by `pct1000`
+/// — `a:tile@sx`/`@sy`, where a non-positive value (absent was already
+/// defaulted by `xenon_core::theme::bg_blip_fill_tile`, so `<= 0` here
+/// only ever means a genuinely authored zero/negative `sx`/`sy`,
+/// ECMA-nonsensical) falls back to `100_000` = 100% rather than
+/// producing a zero/negative tile.
+///
+/// Stays in EMU rather than converting to device px here: the caller
+/// positions every tile edge from its own exact EMU coordinate, so
+/// rounding once per grid line is the last step, not an input to the
+/// stepping (see [`paint_tiled_background`]'s own loop comment).
 ///
 /// All intermediate arithmetic is `i128` specifically so a large,
 /// adversarial `pct1000` (parsed as a bare `i32`, so up to ~2.1 billion,
 /// i.e. ~21474%) cannot overflow the multiply the way it could in `i64`
-/// (`image_px` is bounded by [`crate::image::MAX_DECODED_PIXELS`], but
-/// `image_px * EMU_PER_PX_AT_SCALE_1 * pct1000` at that ceiling still
-/// exceeds `i64::MAX`) — the final `i64::try_from` only ever saturates on
-/// such a degenerate input, at which point the resulting tile is already
-/// far larger than any reachable canvas edge (`MAX_RENDER_EDGE_PX`), so
-/// clamping changes no real, in-range result.
-fn tile_dim_px(image_px: u32, pct1000: i32, scale_fx: i64) -> i64 {
+/// — the final `i64::try_from` only ever saturates on such a degenerate
+/// input, at which point the resulting tile is already far larger than
+/// any reachable canvas edge (`MAX_RENDER_EDGE_PX`), so clamping changes
+/// no real, in-range result.
+fn tile_dim_emu(native_emu: i64, pct1000: i32) -> i64 {
     let pct1000 = if pct1000 > 0 {
         i128::from(pct1000)
     } else {
         100_000
     };
-    let native_emu = i128::from(image_px) * i128::from(EMU_PER_PX_AT_SCALE_1);
-    let scaled_emu = native_emu * pct1000 / 100_000;
-    let scaled_emu = i64::try_from(scaled_emu).unwrap_or(i64::MAX);
-    emu_to_px_scaled(scaled_emu, scale_fx)
+    let scaled_emu = i128::from(native_emu) * pct1000 / 100_000;
+    i64::try_from(scaled_emu).unwrap_or(i64::MAX)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8306,6 +8370,13 @@ mod tests {
     /// `background_tile` parameter -- decodes the result back to raw
     /// RGBA8 for per-pixel assertions.
     fn render_bg_tile_test_canvas(tile: Option<&BgTileInfo>) -> Vec<u8> {
+        render_bg_tile_test_canvas_with_image(tile, &red_corner_2x2_png())
+    }
+
+    /// [`render_bg_tile_test_canvas`]'s own explicit-image sibling, so a
+    /// test can vary the background image's *metadata* (its declared
+    /// physical resolution) and not just the `a:tile` parameters.
+    fn render_bg_tile_test_canvas_with_image(tile: Option<&BgTileInfo>, image: &[u8]) -> Vec<u8> {
         let resolved = ResolvedScene {
             slide_w_emu: 76_200, // 8px
             slide_h_emu: 76_200, // 8px
@@ -8327,7 +8398,7 @@ mod tests {
                 &[],
                 &[],
                 &[],
-                Some(&red_corner_2x2_png()),
+                Some(image),
                 tile,
                 None, None,
                 &[],
@@ -8407,6 +8478,79 @@ mod tests {
             "sanity: the canvas's own true top-left corner still samples the \
              source image's own red corner either way"
         );
+    }
+
+    /// A 2x2 PNG whose own `pHYs` chunk declares 1890 px/m (48.006
+    /// DPI, half of 96) -- so each image pixel is *two* device pixels
+    /// wide at scale 1.0 and the tile's own native repeat period is
+    /// 4 device px, not 2.
+    fn red_corner_2x2_png_at_half_dpi() -> Vec<u8> {
+        let mut png_bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png_bytes, 2, 2);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_pixel_dims(Some(png::PixelDimensions {
+                xppu: 1890,
+                yppu: 1890,
+                unit: png::Unit::Meter,
+            }));
+            let mut writer = encoder.write_header().expect("valid header");
+            #[rustfmt::skip]
+            let pixels: [u8; 16] = [
+                255, 0, 0, 255,      255, 255, 255, 255,
+                255, 255, 255, 255,  255, 255, 255, 255,
+            ];
+            writer.write_image_data(&pixels).expect("valid image data");
+        }
+        png_bytes
+    }
+
+    /// ECMA-376 `a:tile`'s repeat period is the image's own **native**
+    /// size, and native size is what the image's bytes declare as their
+    /// physical resolution -- not a bare pixel count at an assumed 96
+    /// DPI. Same 8x8 canvas and same 2x2 red-corner image as
+    /// [`background_tile_paints_a_repeating_grid_not_one_stretched_image`],
+    /// but the PNG now carries `pHYs` at half of 96 DPI, so the grid must
+    /// repeat every **4** device px instead of 2.
+    ///
+    /// `(5, 5)` is the discriminating sample and the reason this test
+    /// cannot pass by accident: under the old 96-DPI-assumed 2px period
+    /// it is a tile's own local `(1, 1)` -- the source image's white
+    /// bottom-right pixel. Under the correct 4px period it is tile
+    /// `(1, 1)`'s local `(1, 1)`, which lands inside the source's *red*
+    /// top-left pixel (magnified 2x). The assertion is on channel
+    /// dominance rather than an exact triple because a magnifying map
+    /// samples through [`image_filter_quality`]'s own bicubic filter,
+    /// whose interpolated values near a hard colour edge are not the
+    /// source triples exactly.
+    #[test]
+    fn background_tile_period_follows_the_image_s_declared_dpi_not_96() {
+        let tile = BgTileInfo {
+            sx_pct1000: 100_000,
+            sy_pct1000: 100_000,
+            tx_emu: 0,
+            ty_emu: 0,
+        };
+        let buf = render_bg_tile_test_canvas_with_image(Some(&tile), &red_corner_2x2_png_at_half_dpi());
+        let reddish = |x: u32, y: u32| {
+            let p = px(&buf, x, y);
+            p[0] > 200 && p[1] < 128 && p[2] < 128
+        };
+        for (x, y) in [(0u32, 0u32), (1, 1), (4, 4), (5, 5), (0, 4), (5, 1)] {
+            assert!(
+                reddish(x, y),
+                "pixel ({x},{y}) = {:?}: a 2x2 image declaring half of 96 DPI must                  tile with a 4px period, putting this pixel inside a tile's own                  magnified red top-left quadrant",
+                px(&buf, x, y)
+            );
+        }
+        for (x, y) in [(3u32, 3u32), (7, 7), (3, 7)] {
+            assert!(
+                !reddish(x, y),
+                "pixel ({x},{y}) = {:?}: this is the white three-quarters of a 4px                  tile and must not be painted red",
+                px(&buf, x, y)
+            );
+        }
     }
 
     /// REL-REQ-5: a degenerate authored `sx`/`sy` (here, `1` -- 0.001%,
