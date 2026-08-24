@@ -270,6 +270,24 @@
 //! match a narrow, per-child `a:xfrm`-only contract — see
 //! [`EditOpKind::ShapesUngrouped`]'s own doc comment for the full argument.
 //!
+//! **This round closes `duplicate_shape_and_reserialize`'s own single-part
+//! cases too** ([`EditOpKind::ShapeDuplicated`]) — the LAST of the three
+//! primitives the "remaining primitives this module still does not
+//! contract" paragraph above named, and via yet a FOURTH distinct
+//! soundness argument: the clone is a literal byte-span copy of the
+//! original (unlike a group's freshly-SYNTHESIZED wrapper), so this
+//! contract never needs [`align_children`]/positional-splice machinery at
+//! all to explain the clone's own content — it pairs original against
+//! clone directly by identity and requires exactly one delta (the minted
+//! `p:cNvPr@id`), while the container-level insertion itself reuses a
+//! simpler "remove the clone by identity, the remainder must equal the
+//! before-list" check that (unlike [`EditOpKind::ParagraphInserted`]/
+//! [`EditOpKind::RunInserted`]/[`EditOpKind::ShapeInserted`]'s own
+//! TRAILING-only payload-pinned index) is sound at ANY insertion position.
+//! Scoped to `p:sp`/`p:cxnSp` targets only this round — see that variant's
+//! own doc comment's "Scope, precisely" section for exactly why `p:pic`/
+//! `p:graphicFrame` remain open.
+//!
 //! This module reads IO-A4's generic
 //! "join part sets, byte-compare common parts" steps (2-3) through that
 //! lens rather than building a second, independent "are the other parts
@@ -1494,6 +1512,92 @@ pub enum EditOpKind {
         /// already states one direction over.
         child_ids: Vec<ObjectId>,
     },
+    /// [`crate::edit::duplicate_shape_and_reserialize`] — this module's own
+    /// "remaining primitives this module still does not contract" paragraph
+    /// named `duplicate_shape_and_reserialize` for a DIFFERENT reason than
+    /// the trailing-position problem every INSERT contract above solves:
+    /// the clone's own content is an UNBOUNDED copy of whatever the
+    /// original shape happens to carry, not a small fixed-shape output
+    /// [`emit_inserted_subtree`] could enumerate the way a freshly-
+    /// SYNTHESIZED shape's own fixed template allows (that paragraph's own
+    /// reasoning, restated here rather than silently dropped). **This round
+    /// closes it anyway — not by enumerating the clone's own content at
+    /// all, but by never needing to**: the clone is
+    /// [`crate::emit::clone_shape_with_new_id`]'s own literal BYTE-SPAN
+    /// copy of the original, substituting only `p:cNvPr@id` (that
+    /// function's own doc comment, verbatim: "byte-for-byte identical to
+    /// the original except its own `p:cNvPr@id`"), so this contract never
+    /// inspects the clone's own internals structurally — it pairs the
+    /// ORIGINAL (before-tree) directly against the CLONE (after-tree)
+    /// positionally (no [`align_children`] guesswork, the identical "pair
+    /// by known identity, not by tag-only LCS" posture
+    /// [`EditOpKind::ShapesUngrouped`]'s own per-pair walk already
+    /// established one container level up) and requires the resulting
+    /// [`diff_element`] walk to produce EXACTLY one delta: an
+    /// [`DeltaKind::AttributeChanged`] on `id` at the clone's own
+    /// `p:cNvPr`. Any other delta between original and clone — this
+    /// primitive is never supposed to produce one, but a genuinely
+    /// corrupted output might — fails this op's own contribution entirely
+    /// (the honest, unexplained-loss answer for that case, matching every
+    /// other precheck in this module).
+    ///
+    /// **The container-level insertion itself is a THIRD soundness
+    /// argument, distinct from every one above** ([`EditOpKind::
+    /// ShapesReordered`]/[`EditOpKind::ShapesGrouped`]'s own byte-span
+    /// MULTISET — the sibling COUNT never changes for either of those —
+    /// and [`EditOpKind::ShapesUngrouped`]'s own positional-splice
+    /// congruence against a VIRTUAL reconstruction of a specific known
+    /// shape). Here the container's own direct-children COUNT genuinely
+    /// grows by exactly one, at a position this contract does NOT need to
+    /// predict in advance (unlike [`EditOpKind::ParagraphInserted`]/
+    /// [`EditOpKind::RunInserted`]/[`EditOpKind::ShapeInserted`]'s own
+    /// TRAILING-only payload-pinned index): [`detect_losses`]'s own
+    /// precheck locates the fresh clone directly by `new_id` among the
+    /// AFTER-tree container's own children, removes it from that list, and
+    /// requires the REMAINDER to equal the BEFORE-tree container's own
+    /// children exactly, byte-for-byte, position for position — sound for
+    /// an insertion at ANY position, not only a trailing one, because the
+    /// clone's own identity (not a guessed index) is what locates it. The
+    /// `false` arm in [`contract_covers`] exists solely so that function's
+    /// own documented EXHAUSTIVE match still compiles for this variant —
+    /// this variant's entire soundness argument lives in
+    /// [`detect_losses`]'s own precheck, the same posture
+    /// [`EditOpKind::ShapesReordered`]/[`EditOpKind::ShapesGrouped`]/
+    /// [`EditOpKind::ShapesUngrouped`] already established.
+    ///
+    /// # Scope, precisely (this round)
+    ///
+    /// [`find_shape_node`]/[`find_shape_container`]'s own stated reach is
+    /// `p:sp`/`p:cxnSp` only (their own doc comments) — this contract
+    /// inherits that reach UNCHANGED rather than widening either walk, so
+    /// it covers exactly [`crate::edit::duplicate_shape_and_reserialize`]'s
+    /// own `p:sp`/`p:cxnSp` target kinds. `p:pic`/`p:graphicFrame` targets
+    /// remain genuinely uncontracted by this round: `p:graphicFrame`'s own
+    /// single-splice case is structurally identical to `p:sp`/`p:cxnSp`'s
+    /// (real, buildable future work, simply not yet reached because the
+    /// locate helpers do not walk that tag at all today), while a `p:pic`
+    /// target additionally has TWO real shapes depending on its own
+    /// `a:blip@r:embed` resolvability — a resolvable embed mints a FRESH
+    /// `.rels` row (that function's own doc comment, "Relationship
+    /// handling"), the same multi-part shape this module's own doc comment
+    /// already states is architecturally outside [`detect_losses`]'s
+    /// current single-part narrowing for
+    /// [`crate::edit::set_run_hyperlink_and_reserialize`]/
+    /// [`crate::edit::add_slide_and_reserialize`] — stated honestly as a
+    /// scope boundary rather than silently assumed complete.
+    ShapeDuplicated {
+        /// The shape that was cloned —
+        /// [`crate::edit::duplicate_shape_and_reserialize`]'s own
+        /// `shape_id` parameter, [`find_shape_node`]/[`find_shape_container`]'s
+        /// own BEFORE-tree lookup key.
+        original_id: ObjectId,
+        /// The freshly-minted clone's own identity — the `ObjectId` that
+        /// function's own return value carries
+        /// (`ObjectId::derive_shape(part_name, minted_id)`, that function's
+        /// own doc comment), [`find_shape_node`]/[`find_shape_container`]'s
+        /// own AFTER-tree lookup key.
+        new_id: ObjectId,
+    },
 }
 
 /// Where in `touched_part`'s own shape tree an edit's own delta contracts
@@ -2039,6 +2143,152 @@ pub fn detect_losses(
         }
     }
 
+    // EditOpKind::ShapeDuplicated's own precheck, same slot as the three
+    // above -- a THIRD distinct soundness argument again (see that
+    // variant's own doc comment for the full reasoning): neither a
+    // byte-span MULTISET (ShapesReordered/ShapesGrouped -- the sibling
+    // COUNT itself never changes for either of those) nor a positional-
+    // splice congruence against a VIRTUAL reconstruction of a KNOWN group
+    // (ShapesUngrouped). This is closer to yet simpler than either:
+    // duplicate_shape_and_reserialize adds exactly ONE new sibling
+    // somewhere in its container's own direct-children list, so removing
+    // whichever AFTER-tree child resolves to `new_id` must reproduce the
+    // BEFORE-tree's own full children list byte-for-byte, position for
+    // position -- no "unwrap a group" bookkeeping needed, since nothing
+    // else in the container ever moves. For every ShapeDuplicated op among
+    // applied_ops whose `original_id`/`new_id` both resolve (p:sp/p:cxnSp
+    // only -- find_shape_node/find_shape_container's own stated reach,
+    // this variant's own doc comment states this round's scope boundary)
+    // to the SAME container on both sides (by path, not merely by node
+    // index -- the two trees never share indices) and whose own children
+    // satisfy that removal property, this stages the container-level
+    // ElementInserted row AND the clone's own single p:cNvPr@id delta
+    // directly into `pre_explained`, then suppresses that container's
+    // children the same way the three prechecks above do. Any failure at
+    // any step contributes nothing, so the ordinary walk covers it exactly
+    // as it would with no ShapeDuplicated op present at all (the honest,
+    // unexplained-loss answer for a genuine concurrent edit).
+    for op in applied_ops {
+        if let EditOpKind::ShapeDuplicated {
+            original_id,
+            new_id,
+        } = op
+        {
+            let Some((orig_node, _)) = find_shape_node(&before_tree, touched_part, *original_id)
+            else {
+                continue;
+            };
+            let Some((before_container, before_container_path)) =
+                find_shape_container(&before_tree, touched_part, *original_id)
+            else {
+                continue;
+            };
+            let Some((new_node, new_path)) = find_shape_node(&after_tree, touched_part, *new_id)
+            else {
+                continue;
+            };
+            let Some((after_container, after_container_path)) =
+                find_shape_container(&after_tree, touched_part, *new_id)
+            else {
+                continue;
+            };
+            if before_container_path != after_container_path {
+                continue;
+            }
+
+            let before_children: Vec<usize> =
+                element_children(&before_tree, before_container).to_vec();
+            let after_children: Vec<usize> =
+                element_children(&after_tree, after_container).to_vec();
+            if after_children.len() != before_children.len() + 1 {
+                continue;
+            }
+            let Some(new_pos) = after_children.iter().position(|&n| n == new_node) else {
+                continue;
+            };
+
+            // Every OTHER direct child (element or not -- element_outer_
+            // content's own doc comment, the identical "check every direct
+            // child, not just elements" conservatism ShapesReordered's own
+            // multiset check already established) must reproduce the
+            // BEFORE-tree's own children list byte-for-byte, position for
+            // position, once the clone itself is removed from the AFTER
+            // list.
+            let mut rest_matches = true;
+            let mut b_iter = before_children.iter();
+            for (i, &a_node) in after_children.iter().enumerate() {
+                if i == new_pos {
+                    continue;
+                }
+                let Some(&b_node) = b_iter.next() else {
+                    rest_matches = false;
+                    break;
+                };
+                if !eq_bytes(
+                    element_outer_content(&before_tree, b_node),
+                    element_outer_content(&after_tree, a_node),
+                ) {
+                    rest_matches = false;
+                    break;
+                }
+            }
+            if b_iter.next().is_some() {
+                rest_matches = false;
+            }
+            if !rest_matches {
+                continue;
+            }
+
+            // The clone's own content, paired DIRECTLY against the
+            // original (no align_children guesswork -- the identical "pair
+            // positionally, not by tag-only LCS" posture
+            // EditOpKind::ShapesUngrouped's own per-pair walk already
+            // establishes one container level up) must differ by EXACTLY
+            // one delta: the minted p:cNvPr@id
+            // (crate::emit::clone_shape_with_new_id's own doc comment --
+            // "byte-for-byte identical to the original except its own
+            // p:cNvPr@id").
+            let mut clone_deltas: Vec<Delta> = Vec::new();
+            diff_element(
+                &before_tree,
+                orig_node,
+                &after_tree,
+                new_node,
+                &new_path,
+                &[],
+                &mut clone_deltas,
+            );
+            let conforms = clone_deltas.len() == 1
+                && clone_deltas[0].path.ends_with("p:cNvPr#0")
+                && matches!(
+                    &clone_deltas[0].kind,
+                    DeltaKind::AttributeChanged { attr, .. } if attr == "id"
+                );
+            if !conforms {
+                continue;
+            }
+            let Some(tag) = tag_name(&after_tree, new_node) else {
+                continue;
+            };
+
+            suppress_children_of.push(before_container);
+            pre_explained.push(LossRow {
+                part: touched_part.to_string(),
+                path: before_container_path,
+                kind: DeltaKind::ElementInserted {
+                    tag: String::from_utf8_lossy(tag).into_owned(),
+                },
+            });
+            for delta in clone_deltas {
+                pre_explained.push(LossRow {
+                    part: touched_part.to_string(),
+                    path: delta.path,
+                    kind: delta.kind,
+                });
+            }
+        }
+    }
+
     let mut raw_deltas = Vec::new();
     let b_root = before_tree.root_index();
     let a_root = after_tree.root_index();
@@ -2566,6 +2816,20 @@ fn contract_covers(op: EditOpKind, target_path: &str, delta: &Delta) -> bool {
         // must NOT be explained away by broadly accepting "anything under
         // p:spTree" here either.
         EditOpKind::ShapesUngrouped { .. } => false,
+        // EditOpKind::ShapeDuplicated's own contract is likewise
+        // established entirely by detect_losses's own precheck (the clone
+        // paired directly against the original by identity, plus a
+        // byte-for-byte reconstruction check on the container's own
+        // children with the clone removed -- see that variant's own doc
+        // comment for the full two-part argument) -- never by a per-delta
+        // pattern match here. Always false, for the identical reason every
+        // other precheck-only variant's own arm is: the sound case already
+        // leaves nothing under the container for this arm to see (the
+        // clone's own single p:cNvPr@id delta is pre-explained directly by
+        // detect_losses's own precheck, never routed through this function
+        // at all), and the unsound case must NOT be explained away by
+        // broadly accepting "anything under this container" here either.
+        EditOpKind::ShapeDuplicated { .. } => false,
     }
 }
 
