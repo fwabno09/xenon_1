@@ -868,6 +868,99 @@ fn collect_diagram_frames(nodes: &[ShapeNode], out: &mut Vec<(ObjectId, String)>
     }
 }
 
+/// Recognized `a:graphicData@uri` for `c:chart`-bearing chart graphic
+/// frames (ECMA-376's own registered graphic-type URI for a DrawingML
+/// chart reference) — a *fourth* named [`GraphicFrame`] sub-kind, but
+/// unlike [`OLE_OBJECT_GRAPHIC_DATA_URI`]/[`TABLE_GRAPHIC_DATA_URI`]/
+/// [`DIAGRAM_GRAPHIC_DATA_URI`] this one earns no placeholder-paint or
+/// content-extraction carve-out of its own here — `specs/spec17.tex`'s own
+/// "Charts, SmartArt, GraphicFrames" subsection explicitly scopes chart
+/// *rasterization* out of this engine's v0.1 tier ("a Phase-2/3 evaluation
+/// gated on pilot demand ... any implementation would be a new module with
+/// its own spec"). What that same spec's asset-class table's "Charts/
+/// SmartArt" row *does* require unconditionally, unrelated to that
+/// rasterization gate, is the diagnostic [`slide_unrecognized_graphic_frames`]
+/// below exists to satisfy: "framed placeholder / verbatim /
+/// **unsupported-feature info**". This constant is that row's own
+/// classification half — confirmed against this project's own
+/// `Test_Examples/pptx/poi_bar-chart.pptx` slide1 "Chart 1" frame's raw
+/// XML (`a:graphicData uri=".../drawingml/2006/chart"><c:chart
+/// r:id="rId2"/>`).
+///
+/// [`GraphicFrame`]: xenon_model::tree::GraphicFrame
+pub const CHART_GRAPHIC_DATA_URI: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
+
+/// Every [`ShapeNode::GraphicFrame`] on `tree` (descending into groups)
+/// whose own `graphic_ref.uri` is well-formed but names none of this
+/// module's three content-bearing kinds ([`TABLE_GRAPHIC_DATA_URI`]:
+/// typed [`crate::table`] content; [`OLE_OBJECT_GRAPHIC_DATA_URI`]: its
+/// own placeholder-paint carve-out; [`DIAGRAM_GRAPHIC_DATA_URI`]: its own
+/// `crate::diagram` dsp-fallback carve-out) — paired with that raw URI
+/// string so a caller can tell a real, spec-registered chart
+/// ([`CHART_GRAPHIC_DATA_URI`]) apart from a genuinely foreign/vendor
+/// extension this codebase has no name for at all.
+///
+/// Grounds two separate normative rows, both otherwise unimplemented
+/// anywhere in this codebase as of this function's own addition (grepped
+/// fresh: zero `DiagnosticClass::UnsupportedFeature` emission anywhere
+/// named a `GraphicFrame` before this): SPEC-01's own "Edge cases (normative
+/// outcomes)" table (`specs/spec01.tex`: "GraphicFrame with unknown graphic
+/// URI -> framed; internals opaque -> unsupported-feature info / DM-REQ-8")
+/// and SPEC-17's own asset-class table's "Charts/SmartArt" row (`specs/
+/// spec17.tex`: "framed placeholder / verbatim / unsupported-feature
+/// info"). [`crate::verify::collect_graphic_frame_diagnostics`] is the one
+/// caller that turns this classification into the actual diagnostic
+/// record — see that function's own doc comment for the `feature`
+/// detail-field judgment call.
+///
+/// **Deliberately excludes OLE and diagram frames even though SPEC-17's
+/// own table names both of them too** (its "OLE/embedded objects" row
+/// carries the identical "unsupported-feature info" requirement): both
+/// already have their own dedicated, independently-shipped carve-outs in
+/// this module ([`slide_ole_object_ids`]'s placeholder paint;
+/// [`slide_diagram_frames`]'s dsp-fallback paint via `crate::diagram`,
+/// which for a frame with a resolvable `dsp:drawing` cache paints *real*
+/// geometry, not a placeholder). Layering a second, independent diagnostic
+/// pass over either risks exactly the "two copies of a rule where only one
+/// can be proven load-bearing" trap this codebase's own test discipline
+/// warns against elsewhere (`xenon_verify::coverage::claimed_diagnostic_classes`'s
+/// own doc comment states the identical reasoning for a different parser),
+/// and neither carve-out's existing test suite was written expecting a new
+/// co-occurring diagnostic to reconcile against. Left a disclosed, separate
+/// follow-up rather than folded in silently.
+///
+/// A frame whose `graphic_ref` is `None` entirely (missing/unparseable
+/// `a:graphicData@uri`) is excluded too: `xenon_model::lift::
+/// build_graphic_frame` already raises its own `invalid-value` diagnostic
+/// for that anomaly — a *different* one (a missing/unparseable attribute,
+/// not a well-formed-but-unrecognized one) — so returning it here as well
+/// would double-diagnose one root cause under two unrelated classes.
+#[must_use]
+pub fn slide_unrecognized_graphic_frames(tree: &ShapeTree) -> Vec<(ObjectId, String)> {
+    let mut out = Vec::new();
+    collect_unrecognized_graphic_frames(&tree.shapes, &mut out);
+    out
+}
+
+fn collect_unrecognized_graphic_frames(nodes: &[ShapeNode], out: &mut Vec<(ObjectId, String)>) {
+    for node in nodes {
+        match node {
+            ShapeNode::GraphicFrame(gf) => {
+                if let Some(r) = gf.graphic_ref.as_ref() {
+                    if r.uri != TABLE_GRAPHIC_DATA_URI
+                        && r.uri != OLE_OBJECT_GRAPHIC_DATA_URI
+                        && r.uri != DIAGRAM_GRAPHIC_DATA_URI
+                    {
+                        out.push((gf.id, r.uri.clone()));
+                    }
+                }
+            }
+            ShapeNode::Group(g) => collect_unrecognized_graphic_frames(&g.children, out),
+            ShapeNode::Shape(_) | ShapeNode::Connector(_) | ShapeNode::Picture(_) => {}
+        }
+    }
+}
+
 /// The local (prefix-stripped) element name of one `<tag …>`-starting
 /// byte span, or `None` if `bytes` does not start with a `<` tag open.
 /// Same helper as `crate::theme`'s (kept separate rather than shared —
@@ -1996,6 +2089,91 @@ mod tests {
                 "{id:?} is in slide_tables but missing from slide_table_frame_ids"
             );
         }
+    }
+
+    // ---------------------------------- unrecognized graphic frames (charts)
+
+    /// STRUCTURE, not just presence: a chart, a table, an OLE frame, a
+    /// diagram frame, a frame with no `graphic_ref` at all, a genuinely
+    /// foreign vendor URI, and a chart nested inside a group -- interleaved
+    /// with an ordinary shape. Only the chart (top-level and nested) and
+    /// the foreign URI may come back; the recognized table/OLE/diagram
+    /// kinds and the absent `graphic_ref` must all be excluded, mirroring
+    /// [`slide_ole_object_ids_recognizes_only_the_ole_graphic_data_uri_including_nested_in_groups`]'s
+    /// own structure/negative-case discipline for a different classifier.
+    #[test]
+    fn slide_unrecognized_graphic_frames_excludes_the_three_recognized_kinds_and_the_absent_uri() {
+        let tree = ShapeTree {
+            shapes: vec![
+                shape_node("a#1", Some(br#"<a:prstGeom prst="rect"/>"#)),
+                graphic_frame_node_with_uri("a#2", Some(CHART_GRAPHIC_DATA_URI)),
+                graphic_frame_node_with_uri("a#3", Some(TABLE_GRAPHIC_DATA_URI)),
+                graphic_frame_node_with_uri("a#4", Some(OLE_OBJECT_GRAPHIC_DATA_URI)),
+                graphic_frame_node_with_uri("a#5", Some(DIAGRAM_GRAPHIC_DATA_URI)),
+                graphic_frame_node_with_uri("a#6", None),
+                graphic_frame_node_with_uri("a#7", Some("urn:vendor:totally-foreign-extension")),
+                group_node(
+                    "a#8",
+                    vec![graphic_frame_node_with_uri(
+                        "a#9",
+                        Some(CHART_GRAPHIC_DATA_URI),
+                    )],
+                ),
+            ],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let mut found = slide_unrecognized_graphic_frames(&tree);
+        found.sort_by_key(|(id, _)| *id);
+        let mut expected = vec![
+            (
+                ObjectId::from_key("a#2"),
+                CHART_GRAPHIC_DATA_URI.to_string(),
+            ),
+            (
+                ObjectId::from_key("a#7"),
+                "urn:vendor:totally-foreign-extension".to_string(),
+            ),
+            (
+                ObjectId::from_key("a#9"),
+                CHART_GRAPHIC_DATA_URI.to_string(),
+            ),
+        ];
+        expected.sort_by_key(|(id, _)| *id);
+        assert_eq!(
+            found, expected,
+            "only the chart-URI frame (top-level and nested in a group) and \
+             the genuinely foreign-URI frame may come back -- the table/OLE/ \
+             diagram URIs and the absent graphic_ref must all be excluded"
+        );
+    }
+
+    /// The one real-world case this row exists for: a chart's own URI is
+    /// returned verbatim (not collapsed to a generic label) so
+    /// [`crate::verify::collect_graphic_frame_diagnostics`] can name it
+    /// `"graphic:chart"` specifically rather than `"graphic:unrecognized"`
+    /// -- confirmed against `Test_Examples/pptx/poi_bar-chart.pptx`'s own
+    /// real "Chart 1" frame (see [`CHART_GRAPHIC_DATA_URI`]'s own doc
+    /// comment).
+    #[test]
+    fn slide_unrecognized_graphic_frames_returns_the_chart_uri_verbatim() {
+        let tree = ShapeTree {
+            shapes: vec![graphic_frame_node_with_uri(
+                "a#1",
+                Some(CHART_GRAPHIC_DATA_URI),
+            )],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        assert_eq!(
+            slide_unrecognized_graphic_frames(&tree),
+            vec![(
+                ObjectId::from_key("a#1"),
+                CHART_GRAPHIC_DATA_URI.to_string()
+            )]
+        );
     }
 
     // -- cust_geom_kind (`a:custGeom` straight-line sub-paths, the

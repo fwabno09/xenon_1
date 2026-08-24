@@ -43,8 +43,12 @@ fn load_grid() -> Grid {
 }
 
 /// The claim surface of the real grid, pinned by row id. As of this
-/// commit exactly three Preserved/Approximated rows name any diagnostic
+/// commit exactly four Preserved/Approximated rows name any diagnostic
 /// class at all (`animation-timing-and-transitions`, since round 1;
+/// `graphicframe-internals-tables-charts-smartart-diagrams-ole`,
+/// **deliberately promoted from a dash-run absence by the round that
+/// landed `xenon_core::verify::collect_graphic_frame_diagnostics`** for
+/// the row's own chart/genuinely-unrecognized-URI sub-case only;
 /// `metafile-emf-wmf-placeholder-poster`, added when
 /// `collect_media_poster_diagnostics` closed MEDIA-REQ-3's poster-honesty
 /// report gap; and `raster-image-decode-png-jpeg-gif`, **deliberately
@@ -61,9 +65,15 @@ fn load_grid() -> Grid {
 /// future row that starts claiming a class cannot slip in without this
 /// test noticing -- exactly what happened, on purpose and in the same
 /// change as the grid edit, when this test went from exactly-two to
-/// exactly-three.
+/// exactly-three, and now from exactly-three to exactly-four.
+///
+/// Row order below follows the row's own position in the checked-in
+/// file (`graphicframe-internals-...` sits between
+/// `animation-timing-and-transitions` and the two media-family rows,
+/// since it was appended in round 2, well before either of those) -- not
+/// alphabetical, not insertion-of-this-test order.
 #[test]
-fn exactly_three_real_p_or_a_rows_claim_a_diagnostic_class_today() {
+fn exactly_four_real_p_or_a_rows_claim_a_diagnostic_class_today() {
     let grid = load_grid();
     let claiming: Vec<(&str, Vec<String>)> = grid
         .rows
@@ -75,8 +85,8 @@ fn exactly_three_real_p_or_a_rows_claim_a_diagnostic_class_today() {
 
     assert_eq!(
         claiming.len(),
-        3,
-        "expected exactly three claim-bearing P/A rows; got {claiming:?}"
+        4,
+        "expected exactly four claim-bearing P/A rows; got {claiming:?}"
     );
     assert_eq!(claiming[0].0, "animation-timing-and-transitions");
     assert_eq!(
@@ -88,17 +98,29 @@ fn exactly_three_real_p_or_a_rows_claim_a_diagnostic_class_today() {
             "invalid-structure".to_string(),
         ]
     );
-    assert_eq!(claiming[1].0, "raster-image-decode-png-jpeg-gif");
+    assert_eq!(
+        claiming[1].0,
+        "graphicframe-internals-tables-charts-smartart-diagrams-ole"
+    );
     assert_eq!(claiming[1].1, vec!["unsupported-feature".to_string()]);
-    assert_eq!(claiming[2].0, "metafile-emf-wmf-placeholder-poster");
+    assert_eq!(claiming[2].0, "raster-image-decode-png-jpeg-gif");
     assert_eq!(claiming[2].1, vec!["unsupported-feature".to_string()]);
+    assert_eq!(claiming[3].0, "metafile-emf-wmf-placeholder-poster");
+    assert_eq!(claiming[3].1, vec!["unsupported-feature".to_string()]);
 }
 
-/// The parser must not read a row's *absence* prose as a claim. Four of
-/// the real grid's P rows write `"---"` and then explain, parenthetically,
-/// that no `unsupported-feature` diagnostic is implemented anywhere -- a
-/// substring scan would turn each of those into a demand for the very
-/// diagnostic the row says does not exist.
+/// The parser must not read a row's *absence* prose as a claim. Two of
+/// the real grid's P rows (`shape-fills-lines-preset-geometry-raw`,
+/// `shape-effects-shadow-raw`) write `"---"` and then explain,
+/// parenthetically, that no `unsupported-feature` diagnostic is
+/// implemented anywhere -- a substring scan would turn each of those into
+/// a demand for the very diagnostic the row says does not exist. (This
+/// count is corrected from a stale "Four" found while re-verifying this
+/// file for an unrelated change -- the loop below's own `mentions_a_class_
+/// in_prose` also picks up every *claim*-bearing row's diag, so a reader
+/// counting every substring hit would land on a different, larger number;
+/// the loop's own dash-run branch is what actually isolates the absence
+/// subset this count describes.)
 #[test]
 fn real_p_rows_that_document_an_absence_are_read_as_claiming_nothing() {
     let grid = load_grid();
