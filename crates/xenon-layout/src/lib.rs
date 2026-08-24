@@ -48,14 +48,19 @@
 //! [`segment::TextSegmentation`] into measured tokens — vertical stacking
 //! (`lnSpc`, needs real font metrics) and BiDi reorder-per-line remain
 //! open (see `fill`'s own doc comment for the latter's later, separate
-//! landing). Step 7 (tabs, LR-A10) now has its own position-resolution
+//! landing). Step 7 (tabs, LR-A10) now has its own position-and-alignment
 //! primitive — [`tabs::next_tab_stop`]/[`tabs::place_line_with_tabs`],
 //! explicit `a:tabLst` stops first, `@defTabSz`/914400 EMU default
-//! fallback otherwise — proven directly against real tab-bearing `&str`
-//! text; per-stop `@algn` (center/right/decimal) is not yet consumed (see
-//! [`tabs`]'s own doc comment), and it is not yet wired into
+//! fallback otherwise, *and* per-stop `@algn` (`left`/`center`/`right`/
+//! `decimal`, [`tabs::TabKind`]) now consumed via LR-A10's own "center/
+//! right resolve after the following segment is measured (two-pass per
+//! line segment)" rule ([`tabs::segment_start_for_kind`]) — proven
+//! directly against real tab-bearing `&str` text; it is not yet wired into
 //! [`fill::measure_segmentation`]/[`fill::greedy_fill_lines`] upstream of
-//! it. [`autofit::recompute_font_scale`] lands LR-A5's
+//! it (see [`tabs`]'s own doc comment for that remaining seam, and for its
+//! two documented judgment calls: dot-less `decimal` segments fall back to
+//! `right`, and no locale-hint diagnostic is attempted).
+//! [`autofit::recompute_font_scale`] lands LR-A5's
 //! *recomputation* clause — the integer bisection of `fontScale` over
 //! `[25000, 100000]`, its two termination bounds and its round-down to a
 //! multiple of 250 — as a pure function over a caller-supplied fit probe.

@@ -8,20 +8,37 @@
 //! `para_props_lifts_spacing_bullet_size_font_and_tablst` already prove
 //! that half end to end) and the current pen position within the line.
 //!
-//! **Positions only, not per-kind alignment.** SPEC-04's own LR-A10
-//! section names four stop kinds (`left`/`center`/`right`/`decimal`,
-//! [`xenon_model::tree::TabAlignKind`]) and says the last three "resolve
-//! after the following segment is measured (two-pass per line segment)"
-//! — a segment-aware two-pass placement this module does not attempt.
-//! [`next_tab_stop`] and [`place_line_with_tabs`] both treat every stop as
-//! a plain x-coordinate regardless of its own `@algn` (`left`-shaped
-//! behavior for every kind) — the position half of LR-A10, fully
-//! implemented and tested here; the alignment-kind half is flagged, not
-//! silently guessed at. `TabStop::algn` itself already round-trips
-//! losslessly through `xenon_model`'s own lift/emit pair (its own tests
-//! already cover that); a caller wanting real center/right/decimal
-//! placement still has that value available on each `TabStop`, this
-//! module just does not consume it yet.
+//! **Per-kind alignment (`left`/`center`/`right`/`decimal`).** SPEC-04's
+//! own LR-A10 section: "stop kinds left/center/right/decimal — center/
+//! right resolve after the following segment is measured (two-pass per
+//! line segment); decimal aligns on the first decimal separator of the
+//! following text (locale-fixed to `.` in v0.1 …)". [`next_tab_stop`]
+//! resolves *which* stop a tab lands on (position only, exactly as
+//! before) and now also returns that stop's [`TabKind`]; the two-pass
+//! part — measuring the *following* segment (up to the next tab or end of
+//! text) and placing it relative to the resolved stop according to its
+//! kind — lives in [`place_line_with_tabs`], the one function here that
+//! already has that following text on hand. `left` (and every implicit
+//! stop: the default-pitch grid, and the "past every explicit stop, add
+//! one interval" fallback — neither carries an authored `@algn` at all)
+//! keeps the original "segment starts exactly at the stop" behavior;
+//! `center` starts the segment at `stop − width/2`; `right` starts it at
+//! `stop − width`; `decimal` starts it at `stop − width_before_first('.')`.
+//! Two judgment calls the spec text itself leaves open, documented at
+//! [`segment_start_for_kind`] rather than silently guessed at: (1) a
+//! `decimal` stop whose following segment has no `.` at all falls back to
+//! `right` behavior (Word/PowerPoint-observed, not itself capture-linked
+//! here); (2) the spec's own "diagnosed when locale hints suggest
+//! otherwise" clause names no concrete detection rule, so no locale-hint
+//! diagnostic is attempted — only the literal `.` search LR-A10's own text
+//! actually specifies. Center/right/decimal placement can start a segment
+//! *before* the pen position the tab itself sits at (when the following
+//! text is wider than the gap up to the stop) — the formulas above are
+//! applied exactly as stated with no clamping, the same real-world overlap
+//! every desktop-publishing engine's right/decimal tabs exhibit under
+//! overflow; not specially guarded because SPEC-04 does not ask for a
+//! guard. `TabStop::algn` itself already round-trips losslessly through
+//! `xenon_model`'s own lift/emit pair (its own tests already cover that).
 //!
 //! **Not wired into [`crate::fill::measure_segmentation`]/
 //! [`crate::fill::greedy_fill_lines`] (or any run/segment itemization
@@ -40,13 +57,57 @@
 //! [`crate::itemize`], …) already carries.
 
 use std::ops::Range;
-use xenon_model::tree::ParaProps;
+use xenon_model::tree::{ParaProps, TabAlignKind};
 
 /// LR-A10's own stated default: "explicit `a:tab` list, else default
 /// interval `defTabSz` (914400 EMU default)" — also `spec04.tex`'s own
 /// "Typographic constants" table row (`default defTabSz | 914400 EMU | 1
 /// inch (ECMA)`).
 pub const DEFAULT_TAB_PITCH_EMU: i64 = 914_400;
+
+/// LR-A10's own four stop kinds, mirrored locally rather than re-exporting
+/// [`xenon_model::tree::TabAlignKind`] — the same "plain values, not
+/// `xenon_model` struct shapes" independence [`next_tab_stop`]'s own doc
+/// comment already establishes for positions (`stops_emu: &[i64]` there,
+/// now `&[(i64, TabKind)]`): the LR-A10 *algorithm* stays expressible
+/// without a dependency on the model crate's own attribute-lift types.
+/// [`TabKind::from_model`] is the one place that bridges the two, mirroring
+/// [`resolve_tab_config`]'s own role for positions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabKind {
+    /// `l` (also every *implicit* stop with no authored `@algn` at all: the
+    /// default-pitch grid, and the "past every explicit stop" fallback).
+    Left,
+    /// `ctr`: the following segment centers under the stop.
+    Center,
+    /// `r`: the following segment ends at the stop.
+    Right,
+    /// `dec`: the following segment's first `.` lands at the stop.
+    Decimal,
+}
+
+impl TabKind {
+    /// `a:tab@algn` absent → `Left` — LR-A10 names no behavior for an
+    /// unauthored `@algn`, and `ST_TextTabAlignType`'s own ECMA-376 schema
+    /// default is `l`; unlike [`xenon_model::tree::TabAlignKind`]'s own
+    /// deliberate choice to leave the *typed model field* `None` rather
+    /// than synthesize that schema default (a model-fidelity call: don't
+    /// invent an attribute value nothing authored), resolving `None` to a
+    /// concrete `Left` *here*, at layout time, mangles nothing — it is
+    /// exactly LR-A1's own "engine default" step applied to one more
+    /// property, the same resolve-a-concrete-value posture every other
+    /// piece of this crate already follows (LR-INV-3: "resolve, don't
+    /// mangle").
+    #[must_use]
+    pub fn from_model(algn: Option<TabAlignKind>) -> Self {
+        match algn {
+            None | Some(TabAlignKind::Left) => TabKind::Left,
+            Some(TabAlignKind::Center) => TabKind::Center,
+            Some(TabAlignKind::Right) => TabKind::Right,
+            Some(TabAlignKind::Decimal) => TabKind::Decimal,
+        }
+    }
+}
 
 /// One resolved tab-stop advance: the pen's own new x position after the
 /// tab, plus whether LR-A3 step 7's own degenerate branch fired —
@@ -61,7 +122,10 @@ pub const DEFAULT_TAB_PITCH_EMU: i64 = 914_400;
 /// everything needed to build one from this flag plus the two positions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TabAdvance {
-    /// The resolved absolute x position, in EMU, the pen lands at.
+    /// The resolved absolute x position, in EMU, the pen lands at — for
+    /// `kind != TabKind::Left` this is the *stop*'s own position, not
+    /// necessarily where the following segment's text actually starts;
+    /// see [`segment_start_for_kind`] for the two-pass adjustment.
     pub x_emu: i64,
     /// `true` when the "next stop" computation could not produce a
     /// forward (`> current_x_emu`) position at all (only reachable with a
@@ -69,6 +133,11 @@ pub struct TabAdvance {
     /// filtered to `> current_x_emu` before this ever fires) and the
     /// one-space minimal-advance fallback was used instead.
     pub degenerate: bool,
+    /// The winning stop's own alignment kind (`TabKind::Left` for every
+    /// implicit stop — the default-pitch grid, the "past every explicit
+    /// stop" fallback, and the `degenerate` branch all carry no authored
+    /// `@algn` to consult).
+    pub kind: TabKind,
 }
 
 /// Resolve one literal tab character's own [`TabAdvance`] from
@@ -105,33 +174,35 @@ pub struct TabAdvance {
 #[must_use]
 pub fn next_tab_stop(
     current_x_emu: i64,
-    stops_emu: &[i64],
+    stops: &[(i64, TabKind)],
     default_pitch_emu: i64,
     min_advance_emu: i64,
 ) -> TabAdvance {
-    let explicit = stops_emu
+    let explicit = stops
         .iter()
         .copied()
-        .filter(|&p| p > current_x_emu)
-        .min();
+        .filter(|&(p, _)| p > current_x_emu)
+        .min_by_key(|&(p, _)| p);
 
-    let candidate = match explicit {
-        Some(p) => Some(p),
-        None if stops_emu.is_empty() => {
+    let (candidate, kind) = match explicit {
+        Some((p, k)) => (Some(p), k),
+        None if stops.is_empty() => {
             if default_pitch_emu > 0 {
                 let steps = current_x_emu.div_euclid(default_pitch_emu) + 1;
-                Some(steps * default_pitch_emu)
+                (Some(steps * default_pitch_emu), TabKind::Left)
             } else {
-                None
+                (None, TabKind::Left)
             }
         }
         None => {
             // Explicit stops exist but are exhausted: never shrink, add
             // one full default interval from where the pen already is.
+            // No authored stop governs this position, so it is `Left`-
+            // shaped regardless of the exhausted stops' own kinds.
             if default_pitch_emu > 0 {
-                Some(current_x_emu + default_pitch_emu)
+                (Some(current_x_emu + default_pitch_emu), TabKind::Left)
             } else {
-                None
+                (None, TabKind::Left)
             }
         }
     };
@@ -140,26 +211,75 @@ pub fn next_tab_stop(
         Some(x_emu) if x_emu > current_x_emu => TabAdvance {
             x_emu,
             degenerate: false,
+            kind,
         },
         _ => TabAdvance {
             x_emu: current_x_emu + min_advance_emu.max(0),
             degenerate: true,
+            // Malformed-input safety net, not a real stop: no kind-based
+            // placement makes sense over a fabricated minimal advance.
+            kind: TabKind::Left,
+        },
+    }
+}
+
+/// LR-A10's own "center/right resolve after the following segment is
+/// measured (two-pass per line segment)" step, applied to one already-
+/// resolved stop ([`TabAdvance::x_emu`]/[`TabAdvance::kind`], from
+/// [`next_tab_stop`]) and the literal text of the segment that follows the
+/// tab (up to the next tab, or the end of the line — [`place_line_with_tabs`]
+/// is the one caller that has that text on hand). Returns the x position,
+/// in EMU, that segment's own first byte should start at.
+///
+/// - `Left`: the segment starts exactly at the stop (the pre-existing,
+///   already-tested behavior).
+/// - `Center`: the segment centers on the stop — starts at
+///   `stop − width/2` (integer, truncating division: EMU is already the
+///   engine's finest geometry-affecting unit, so no half-EMU quantity
+///   exists for a more careful rounding to preserve; a one-EMU tie either
+///   way is sub-visible at any real DPI).
+/// - `Right`: the segment ends at the stop — starts at `stop − width`.
+/// - `Decimal`: the segment's first `.` lands at the stop — starts at
+///   `stop − width_before_the_dot`. When the segment has no `.` at all,
+///   falls back to `Right`'s whole-segment placement (LR-A10's own text
+///   does not say what happens without a separator; every real word
+///   processor's observed decimal-tab behavior treats a dot-less run as a
+///   plain right tab, so this mirrors that rather than inventing a third
+///   answer — an explicit judgment call, not a silent guess).
+///
+/// No result here is clamped to `>= ` the stop's own pen-position input:
+/// see this module's own doc comment for why overlap is left unguarded.
+#[must_use]
+pub fn segment_start_for_kind(
+    stop_x_emu: i64,
+    kind: TabKind,
+    following_text: &str,
+    measure: &impl Fn(&str) -> i64,
+) -> i64 {
+    match kind {
+        TabKind::Left => stop_x_emu,
+        TabKind::Center => stop_x_emu - measure(following_text) / 2,
+        TabKind::Right => stop_x_emu - measure(following_text),
+        TabKind::Decimal => match following_text.find('.') {
+            Some(dot_byte) => stop_x_emu - measure(&following_text[..dot_byte]),
+            None => stop_x_emu - measure(following_text),
         },
     }
 }
 
 /// [`ParaProps::tab_lst`]/[`ParaProps::def_tab_sz`] → this module's own
-/// `(stops_emu, default_pitch_emu)` input shape for [`next_tab_stop`]/
+/// `(stops, default_pitch_emu)` input shape for [`next_tab_stop`]/
 /// [`place_line_with_tabs`] — the actual "thread real tab-stop positions
-/// through" seam: everywhere else in this module takes plain `i64`s
-/// precisely so the LR-A10 algorithm itself stays independent of
-/// `xenon_model`'s own struct shapes (the same "measurement/parsing is
-/// the caller's concern" split every other primitive in this crate
-/// follows); this is the one function that actually reads a lifted
-/// `ParaProps`.
+/// (and kinds) through" seam: everywhere else in this module takes plain
+/// `i64`/[`TabKind`] values precisely so the LR-A10 algorithm itself stays
+/// independent of `xenon_model`'s own struct shapes (the same
+/// "measurement/parsing is the caller's concern" split every other
+/// primitive in this crate follows; [`TabKind::from_model`] is the actual
+/// per-stop bridge, called once per `a:tab` here); this is the one
+/// function that actually reads a lifted `ParaProps`.
 ///
 /// `tab_lst` absent, or present but empty, both yield an empty
-/// `stops_emu` — [`next_tab_stop`]'s own "stops_emu is empty" branch (the
+/// `stops` — [`next_tab_stop`]'s own "stops is empty" branch (the
 /// default-interval grid) already handles the "no explicit stops" case
 /// either way, so this function does not need to distinguish them.
 /// `def_tab_sz` absent, zero, or negative all yield
@@ -176,11 +296,16 @@ pub fn next_tab_stop(
 /// input rather than firing on every paragraph with a merely-unusual
 /// `@defTabSz`.
 #[must_use]
-pub fn resolve_tab_config(props: &ParaProps) -> (Vec<i64>, i64) {
+pub fn resolve_tab_config(props: &ParaProps) -> (Vec<(i64, TabKind)>, i64) {
     let stops_emu = props
         .tab_lst
         .as_ref()
-        .map(|tl| tl.stops.iter().map(|s| s.pos).collect())
+        .map(|tl| {
+            tl.stops
+                .iter()
+                .map(|s| (s.pos, TabKind::from_model(s.algn)))
+                .collect()
+        })
         .unwrap_or_default();
     let default_pitch_emu = props
         .def_tab_sz
@@ -210,15 +335,24 @@ pub struct PlacedSegment {
 
 /// Walk `text` left to right from `start_x_emu`, splitting at every
 /// literal `'\t'` (U+0009) character and resolving each one's own advance
-/// via [`next_tab_stop`] against `stops_emu`/`default_pitch_emu` — LR-A3
+/// via [`next_tab_stop`] (which stop, and its [`TabKind`]) then
+/// [`segment_start_for_kind`] (where the *following* segment actually
+/// starts, per that kind) against `stops`/`default_pitch_emu` — LR-A3
 /// step 7 applied to real run text, the "cursor advance" LR-A10 itself
-/// names. Every non-tab span between two tabs (or between the start/end
-/// of `text` and its nearest tab) is measured once via the caller-supplied
-/// `measure` closure, called on that span's own `&text[range]` substring —
-/// the same "measurement is not this module's concern" discipline
+/// names, including its own "center/right resolve after the following
+/// segment is measured (two-pass per line segment)" clause. Every non-tab
+/// span between two tabs (or between the start/end of `text` and its
+/// nearest tab) is measured via the caller-supplied `measure` closure,
+/// called on that span's own `&text[range]` substring — the same
+/// "measurement is not this module's concern" discipline
 /// [`crate::fill::measure_segmentation`]'s own `measure` closure follows,
 /// so a caller may shape it against a real font (this module's own tests
-/// do exactly that) or use any other deterministic EMU measure.
+/// do exactly that) or use any other deterministic EMU measure. A segment
+/// immediately after a `Center`/`Right`/`Decimal` tab is measured twice
+/// (once here, once again inside [`segment_start_for_kind`]'s own two-pass
+/// placement) — cheap and side-effect-free for every `measure` closure
+/// this crate builds today (plain shaping over already-itemized text), so
+/// not specially memoized.
 ///
 /// A zero-length non-tab span (two adjacent tabs, or a tab at either end
 /// of `text`) contributes no [`PlacedSegment`] of its own for that empty
@@ -234,7 +368,7 @@ pub struct PlacedSegment {
 pub fn place_line_with_tabs(
     text: &str,
     start_x_emu: i64,
-    stops_emu: &[i64],
+    stops: &[(i64, TabKind)],
     default_pitch_emu: i64,
     min_advance_emu: i64,
     measure: impl Fn(&str) -> i64,
@@ -243,10 +377,16 @@ pub fn place_line_with_tabs(
     let mut x = start_x_emu;
     let mut seg_start = 0usize;
 
-    for (byte_pos, ch) in text.char_indices() {
-        if ch != '\t' {
-            continue;
-        }
+    // Every '\t' byte offset up front, so a tab's own two-pass placement
+    // can look ahead to *its* following segment's end (the next tab, or
+    // text.len()) without re-scanning from scratch each time.
+    let tab_bytes: Vec<usize> = text
+        .char_indices()
+        .filter(|&(_, ch)| ch == '\t')
+        .map(|(byte_pos, _)| byte_pos)
+        .collect();
+
+    for (i, &byte_pos) in tab_bytes.iter().enumerate() {
         if seg_start < byte_pos {
             let range = seg_start..byte_pos;
             let advance_emu = measure(&text[range.clone()]);
@@ -258,15 +398,29 @@ pub fn place_line_with_tabs(
             });
             x += advance_emu;
         }
-        let advance = next_tab_stop(x, stops_emu, default_pitch_emu, min_advance_emu);
-        let tab_end = byte_pos + ch.len_utf8();
+        let advance = next_tab_stop(x, stops, default_pitch_emu, min_advance_emu);
+        let tab_end = byte_pos + '\t'.len_utf8();
+
+        // The segment this tab's own kind places: from just after the tab
+        // to the next tab (or end of text) — LR-A10's own "following
+        // segment", measured before this tab's final advance is known.
+        let following_end = tab_bytes.get(i + 1).copied().unwrap_or(text.len());
+        let following_text = &text[tab_end..following_end];
+        let segment_start_x = if advance.degenerate {
+            // Malformed-input safety net (see next_tab_stop): kind-based
+            // placement does not apply over a fabricated minimal advance.
+            advance.x_emu
+        } else {
+            segment_start_for_kind(advance.x_emu, advance.kind, following_text, &measure)
+        };
+
         out.push(PlacedSegment {
             range: byte_pos..tab_end,
             x_emu: x,
-            advance_emu: advance.x_emu - x,
+            advance_emu: segment_start_x - x,
             degenerate: advance.degenerate,
         });
-        x = advance.x_emu;
+        x = segment_start_x;
         seg_start = tab_end;
     }
 
@@ -339,18 +493,23 @@ mod tests {
 
     #[test]
     fn next_tab_stop_picks_the_nearest_explicit_stop_strictly_ahead_of_the_pen() {
-        let stops = [914_400, 1_828_800, 2_743_200];
+        let stops = [
+            (914_400, TabKind::Left),
+            (1_828_800, TabKind::Left),
+            (2_743_200, TabKind::Left),
+        ];
         // Pen sits partway between the first and second stop.
         let adv = next_tab_stop(1_000_000, &stops, DEFAULT_TAB_PITCH_EMU, 0);
         assert_eq!(adv.x_emu, 1_828_800);
         assert!(!adv.degenerate);
+        assert_eq!(adv.kind, TabKind::Left);
     }
 
     #[test]
     fn next_tab_stop_at_exactly_a_stop_advances_to_the_next_one_not_zero() {
         // "strictly greater" -- landing exactly on a stop must not produce
         // a zero-width tab.
-        let stops = [914_400, 1_828_800];
+        let stops = [(914_400, TabKind::Left), (1_828_800, TabKind::Left)];
         let adv = next_tab_stop(914_400, &stops, DEFAULT_TAB_PITCH_EMU, 0);
         assert_eq!(adv.x_emu, 1_828_800);
         assert!(!adv.degenerate);
@@ -362,10 +521,23 @@ mod tests {
         // "tabs never shrink" rule -- add one full default interval from
         // the pen's own current position, not snap to any implied grid
         // line (which could be a smaller, "shrinking" advance).
-        let stops = [500_000];
+        let stops = [(500_000, TabKind::Left)];
         let adv = next_tab_stop(600_000, &stops, DEFAULT_TAB_PITCH_EMU, 0);
         assert_eq!(adv.x_emu, 600_000 + DEFAULT_TAB_PITCH_EMU);
         assert!(!adv.degenerate);
+        // No authored stop governs this synthesized position -- Left
+        // regardless of the exhausted stop's own (irrelevant here) kind.
+        assert_eq!(adv.kind, TabKind::Left);
+    }
+
+    #[test]
+    fn next_tab_stop_reports_the_winning_explicit_stop_own_kind() {
+        // Two candidate stops ahead of the pen; the nearer one's kind is
+        // the one that wins, not the farther one's.
+        let stops = [(1_000_000, TabKind::Center), (2_000_000, TabKind::Right)];
+        let adv = next_tab_stop(0, &stops, DEFAULT_TAB_PITCH_EMU, 0);
+        assert_eq!(adv.x_emu, 1_000_000);
+        assert_eq!(adv.kind, TabKind::Center);
     }
 
     #[test]
@@ -428,15 +600,44 @@ mod tests {
             at: at(),
         });
         let (stops, pitch) = resolve_tab_config(&props);
-        assert_eq!(stops, vec![1_000_000, 2_000_000]);
+        assert_eq!(
+            stops,
+            vec![(1_000_000, TabKind::Left), (2_000_000, TabKind::Right)]
+        );
         assert_eq!(pitch, 500_000);
+    }
+
+    #[test]
+    fn resolve_tab_config_maps_every_algn_value_to_its_own_tabkind() {
+        let mut props = bare_para_props();
+        props.tab_lst = Some(TabList {
+            stops: vec![
+                tab_stop(100, None),
+                tab_stop(200, Some(TabAlignKind::Left)),
+                tab_stop(300, Some(TabAlignKind::Center)),
+                tab_stop(400, Some(TabAlignKind::Right)),
+                tab_stop(500, Some(TabAlignKind::Decimal)),
+            ],
+            at: at(),
+        });
+        let (stops, _) = resolve_tab_config(&props);
+        assert_eq!(
+            stops,
+            vec![
+                (100, TabKind::Left),
+                (200, TabKind::Left),
+                (300, TabKind::Center),
+                (400, TabKind::Right),
+                (500, TabKind::Decimal),
+            ]
+        );
     }
 
     #[test]
     fn resolve_tab_config_with_no_tablst_or_def_tab_sz_falls_back_to_spec_defaults() {
         let props = bare_para_props();
         let (stops, pitch) = resolve_tab_config(&props);
-        assert_eq!(stops, Vec::<i64>::new());
+        assert_eq!(stops, Vec::<(i64, TabKind)>::new());
         assert_eq!(pitch, DEFAULT_TAB_PITCH_EMU);
     }
 
@@ -581,12 +782,168 @@ mod tests {
     #[test]
     fn place_line_with_tabs_covers_every_byte_with_no_gap_or_overlap() {
         let text = "ab\tcd\t\tef";
-        let segs = place_line_with_tabs(text, 0, &[400_000], 200_000, 0, measure_with_ahem);
+        let stops = [(400_000, TabKind::Left)];
+        let segs = place_line_with_tabs(text, 0, &stops, 200_000, 0, measure_with_ahem);
         let mut cursor = 0usize;
         for s in &segs {
             assert_eq!(s.range.start, cursor, "{segs:?}");
             cursor = s.range.end;
         }
         assert_eq!(cursor, text.len(), "{segs:?}");
+    }
+
+    // ---- segment_start_for_kind: the two-pass per-kind placement math ----
+    //
+    // Plain "one unit per char" measurement here (not Ahem/EMU) -- these
+    // tests are about the placement arithmetic itself, already isolated
+    // from real shaping; the Ahem-based place_line_with_tabs tests below
+    // prove the same formulas wired to real glyph advances end to end.
+
+    #[test]
+    fn segment_start_for_kind_left_starts_exactly_at_the_stop() {
+        let x = segment_start_for_kind(1_000, TabKind::Left, "hello", &|s| s.len() as i64);
+        assert_eq!(x, 1_000);
+    }
+
+    #[test]
+    fn segment_start_for_kind_center_starts_at_stop_minus_half_width() {
+        // "hello" -- 5 units wide; half is 2 by truncating integer division
+        // (this module's own documented rounding choice).
+        let x = segment_start_for_kind(1_000, TabKind::Center, "hello", &|s| s.len() as i64);
+        assert_eq!(x, 1_000 - 5 / 2);
+    }
+
+    #[test]
+    fn segment_start_for_kind_right_starts_at_stop_minus_full_width() {
+        let x = segment_start_for_kind(1_000, TabKind::Right, "hello", &|s| s.len() as i64);
+        assert_eq!(x, 1_000 - 5);
+    }
+
+    #[test]
+    fn segment_start_for_kind_decimal_aligns_the_dot_at_the_stop() {
+        // "12.50" -- the '.' sits after "12" (2 units); everything from
+        // the '.' onward is *not* subtracted -- only the digits ahead of
+        // it right-align to the stop.
+        let x = segment_start_for_kind(1_000, TabKind::Decimal, "12.50", &|s| s.len() as i64);
+        assert_eq!(x, 1_000 - 2);
+    }
+
+    #[test]
+    fn segment_start_for_kind_decimal_with_no_separator_falls_back_to_right() {
+        // Documented judgment call: LR-A10's own text names no behavior
+        // for a dot-less decimal-tab segment, so this mirrors `Right`.
+        let with_no_dot =
+            segment_start_for_kind(1_000, TabKind::Decimal, "hello", &|s| s.len() as i64);
+        let right = segment_start_for_kind(1_000, TabKind::Right, "hello", &|s| s.len() as i64);
+        assert_eq!(with_no_dot, right);
+    }
+
+    #[test]
+    fn segment_start_for_kind_on_empty_following_text_collapses_every_kind_to_the_stop() {
+        // Two adjacent tabs (or a trailing tab): the "following segment"
+        // is empty, so every kind's own offset term is zero.
+        for kind in [
+            TabKind::Left,
+            TabKind::Center,
+            TabKind::Right,
+            TabKind::Decimal,
+        ] {
+            assert_eq!(
+                segment_start_for_kind(1_000, kind, "", &|s| s.len() as i64),
+                1_000,
+                "{kind:?}"
+            );
+        }
+    }
+
+    // ---- place_line_with_tabs: per-kind placement over real Ahem text ----
+
+    #[test]
+    fn place_line_with_tabs_center_tab_centers_the_following_segment_on_the_stop() {
+        let mut props = bare_para_props();
+        props.tab_lst = Some(TabList {
+            stops: vec![tab_stop(1_000_000, Some(TabAlignKind::Center))],
+            at: at(),
+        });
+        let (stops, pitch) = resolve_tab_config(&props);
+
+        let text = "AB\tCD";
+        let segs = place_line_with_tabs(text, 0, &stops, pitch, 0, measure_with_ahem);
+        assert_eq!(segs.len(), 3, "{segs:?}");
+
+        let ab_width = measure_with_ahem("AB");
+        let cd_width = measure_with_ahem("CD");
+        assert_eq!(segs[0].advance_emu, ab_width);
+
+        // "CD" centers on the resolved stop (1_000_000): starts at
+        // stop - cd_width/2, not at the stop itself (the old, kind-blind
+        // "left" answer this test would also pass if the bug regressed).
+        let expected_cd_start = 1_000_000 - cd_width / 2;
+        assert_ne!(
+            expected_cd_start, 1_000_000,
+            "fixture sanity: centering must actually move the start"
+        );
+        assert_eq!(segs[1].x_emu, ab_width);
+        assert_eq!(segs[1].advance_emu, expected_cd_start - ab_width);
+        assert!(!segs[1].degenerate);
+        assert_eq!(segs[2].x_emu, expected_cd_start);
+        assert_eq!(segs[2].advance_emu, cd_width);
+    }
+
+    #[test]
+    fn place_line_with_tabs_right_tab_ends_the_following_segment_at_the_stop() {
+        let mut props = bare_para_props();
+        props.tab_lst = Some(TabList {
+            stops: vec![tab_stop(1_000_000, Some(TabAlignKind::Right))],
+            at: at(),
+        });
+        let (stops, pitch) = resolve_tab_config(&props);
+
+        let text = "AB\tCD";
+        let segs = place_line_with_tabs(text, 0, &stops, pitch, 0, measure_with_ahem);
+        let cd_width = measure_with_ahem("CD");
+        let expected_cd_start = 1_000_000 - cd_width;
+
+        assert_eq!(segs[2].x_emu, expected_cd_start);
+        assert_eq!(segs[2].advance_emu, cd_width);
+        // The segment's own trailing edge lands exactly on the stop.
+        assert_eq!(expected_cd_start + cd_width, 1_000_000);
+    }
+
+    #[test]
+    fn place_line_with_tabs_decimal_tab_aligns_the_dot_at_the_stop() {
+        let mut props = bare_para_props();
+        props.tab_lst = Some(TabList {
+            stops: vec![tab_stop(1_000_000, Some(TabAlignKind::Decimal))],
+            at: at(),
+        });
+        let (stops, pitch) = resolve_tab_config(&props);
+
+        let text = "AB\t12.5";
+        let segs = place_line_with_tabs(text, 0, &stops, pitch, 0, measure_with_ahem);
+        assert_eq!(segs.len(), 3, "{segs:?}");
+        assert_eq!(segs[2].range, 3..7, "\"12.5\" byte range after \"AB\\t\"");
+
+        let before_dot_width = measure_with_ahem("12");
+        let expected_start = 1_000_000 - before_dot_width;
+        assert_eq!(segs[2].x_emu, expected_start);
+        // The '.' itself (the third Ahem em in the segment) lands exactly
+        // on the stop.
+        assert_eq!(expected_start + before_dot_width, 1_000_000);
+    }
+
+    #[test]
+    fn place_line_with_tabs_decimal_tab_with_no_separator_behaves_like_right() {
+        let mut props = bare_para_props();
+        props.tab_lst = Some(TabList {
+            stops: vec![tab_stop(1_000_000, Some(TabAlignKind::Decimal))],
+            at: at(),
+        });
+        let (stops, pitch) = resolve_tab_config(&props);
+
+        let text = "AB\tCD"; // no '.' anywhere in the following segment
+        let segs = place_line_with_tabs(text, 0, &stops, pitch, 0, measure_with_ahem);
+        let cd_width = measure_with_ahem("CD");
+        assert_eq!(segs[2].x_emu, 1_000_000 - cd_width);
     }
 }
