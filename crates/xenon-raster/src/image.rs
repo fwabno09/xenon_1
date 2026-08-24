@@ -815,6 +815,204 @@ pub(crate) fn apply_duotone(premultiplied_rgba: &mut [u8], duotone: &Duotone) {
     }
 }
 
+/// EMU in one metre, exactly: 1 inch is 2.54 cm by definition and
+/// 914_400 EMU, so 1 m = 914_400 * 100 / 2.54 = 36_000_000 EMU with no
+/// remainder. Used to convert a PNG `pHYs` "pixels per metre" figure
+/// into EMU per pixel without ever leaving integer arithmetic.
+const EMU_PER_METRE: i64 = 36_000_000;
+
+/// EMU in one inch (JFIF `units = 1`, "dots per inch").
+const EMU_PER_INCH: i64 = 914_400;
+
+/// EMU in one centimetre (JFIF `units = 2`, "dots per cm").
+const EMU_PER_CM: i64 = 360_000;
+
+/// One image's own **declared physical resolution** — the metadata that
+/// says how large a pixel is in the real world, carried as an exact
+/// rational (`num / den` EMU per image pixel) per axis so no precision
+/// is lost to an intermediate DPI float.
+///
+/// **Why this exists at all.** Almost everywhere a raster image appears
+/// in a `.pptx` its on-slide size is authored explicitly (`a:ext`), so
+/// the image's own opinion about its physical size is irrelevant and
+/// this metadata is correctly ignored. The exception is ECMA-376
+/// `a:blipFill/a:tile`: a tile's own repeat period is the image's
+/// **native size** scaled by `a:tile@sx`/`@sy`, and "native size" is
+/// exactly this metadata — not a bare pixel count at some assumed
+/// screen DPI. Measured on `Test_Examples/pptx/poi_pptx2svg.pptx`
+/// slide1, whose background tiles a 128x128px PNG declaring `pHYs`
+/// 2953 px/m (75.006 DPI): PowerPoint's own render repeats it every
+/// **164 device px** on a 960x720 canvas (autocorrelation minimum),
+/// which is `128 / 75.006 in * 96 px/in = 163.83 px`. Assuming 96 DPI
+/// instead gives a 128px period — what this crate painted before, and
+/// visibly the wrong texture scale.
+///
+/// **Scope.** PNG `pHYs` and JPEG JFIF-`APP0` density only. A PNG
+/// `pHYs` with `unit = 0` ("unit is unknown", aspect ratio only) and a
+/// JFIF `units = 0` (the same, pixel *aspect* ratio) both yield `None`:
+/// they carry no physical scale, so there is nothing to honour. Exif
+/// (`APP1`) `XResolution`/`YResolution` is **not** read — a JPEG whose
+/// only resolution metadata is Exif reports `None` here and falls back
+/// to the caller's own default, the same as one carrying no metadata at
+/// all. GIF has no physical-resolution field in the format at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageDensity {
+    /// EMU per image pixel on the X axis, as `(numerator, denominator)`;
+    /// the denominator is always `> 0`.
+    pub emu_per_px_x: (i64, i64),
+    /// The same, on the Y axis.
+    pub emu_per_px_y: (i64, i64),
+}
+
+impl ImageDensity {
+    /// This density's own native size, in EMU, for an axis `px` pixels
+    /// long. `i128` intermediates so a huge declared pixel size on a
+    /// large image cannot overflow; the result saturates rather than
+    /// wrapping (a saturated value is already far beyond any renderable
+    /// canvas, so clamping changes no in-range answer).
+    #[must_use]
+    pub fn native_x_emu(&self, px: u32) -> i64 {
+        Self::axis_emu(px, self.emu_per_px_x)
+    }
+
+    /// [`Self::native_x_emu`]'s Y-axis sibling.
+    #[must_use]
+    pub fn native_y_emu(&self, px: u32) -> i64 {
+        Self::axis_emu(px, self.emu_per_px_y)
+    }
+
+    fn axis_emu(px: u32, per_px: (i64, i64)) -> i64 {
+        let (num, den) = per_px;
+        if den <= 0 {
+            return 0;
+        }
+        let v = i128::from(px) * i128::from(num) / i128::from(den);
+        i64::try_from(v).unwrap_or(i64::MAX)
+    }
+}
+
+/// [`ImageDensity`] for `bytes`, dispatching on the format signature —
+/// PNG (`\x89PNG\r\n\x1a\n`) then JPEG (`\xFF\xD8`). `None` whenever the
+/// bytes are neither format, carry no resolution chunk/segment, or carry
+/// one that declares no physical unit; callers then keep whatever
+/// default they already had.
+///
+/// Deliberately a *separate* pass over the bytes rather than a field on
+/// [`ImagePaint`]: the decoders above are shared by every image call
+/// site in the crate, and only the background-tile path has any use for
+/// this, so it is read on demand there instead of widening the type
+/// every caller constructs and matches on.
+#[must_use]
+pub fn image_density(bytes: &[u8]) -> Option<ImageDensity> {
+    const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    if bytes.starts_with(&PNG_SIG) {
+        return png_density(bytes);
+    }
+    if bytes.starts_with(&[0xFF, 0xD8]) {
+        return jpeg_density(bytes);
+    }
+    None
+}
+
+/// Big-endian `u32` at `bytes[at..at + 4]`, or `None` if that window
+/// runs past the end.
+fn be_u32(bytes: &[u8], at: usize) -> Option<u32> {
+    let w: [u8; 4] = bytes.get(at..at + 4)?.try_into().ok()?;
+    Some(u32::from_be_bytes(w))
+}
+
+/// Big-endian `u16` at `bytes[at..at + 2]`.
+fn be_u16(bytes: &[u8], at: usize) -> Option<u16> {
+    let w: [u8; 2] = bytes.get(at..at + 2)?.try_into().ok()?;
+    Some(u16::from_be_bytes(w))
+}
+
+/// PNG `pHYs` (spec §11.3.5.3: 4-byte pixels-per-unit X, 4-byte
+/// pixels-per-unit Y, 1-byte unit specifier where `1` = metre and `0` =
+/// unknown/aspect-only). Walks the chunk list directly rather than
+/// reaching into the `png` crate's decoder state, so this stays a plain
+/// byte read with no decode cost and no dependence on that crate's own
+/// ancillary-chunk surface.
+///
+/// Stops at the first `IDAT`: `pHYs` is required by the spec to precede
+/// the image data, so anything after it is not a resolution declaration
+/// this file's own writer intended, and scanning the whole (potentially
+/// enormous) pixel payload for one would be wasted work.
+fn png_density(bytes: &[u8]) -> Option<ImageDensity> {
+    let mut at = 8usize; // past the signature
+    loop {
+        let len = be_u32(bytes, at)? as usize;
+        let kind = bytes.get(at + 4..at + 8)?;
+        if kind == b"IDAT" || kind == b"IEND" {
+            return None;
+        }
+        if kind == b"pHYs" {
+            let data = bytes.get(at + 8..at + 8 + len)?;
+            if data.len() < 9 || data[8] != 1 {
+                return None; // unit "unknown": aspect ratio only, no physical scale
+            }
+            let ppm_x = i64::from(be_u32(data, 0)?);
+            let ppm_y = i64::from(be_u32(data, 4)?);
+            if ppm_x <= 0 || ppm_y <= 0 {
+                return None;
+            }
+            return Some(ImageDensity {
+                emu_per_px_x: (EMU_PER_METRE, ppm_x),
+                emu_per_px_y: (EMU_PER_METRE, ppm_y),
+            });
+        }
+        // length + type + data + CRC
+        at = at.checked_add(12)?.checked_add(len)?;
+    }
+}
+
+/// JPEG JFIF `APP0` density (JFIF 1.02 §A: identifier `"JFIF\0"`,
+/// 2-byte version, 1-byte units where `1` = dots/inch and `2` =
+/// dots/cm, then 2-byte X and Y density). Walks the marker segments
+/// from `SOI`, stopping at `SOS` (`0xDA`) — the start of entropy-coded
+/// data, past which segment framing no longer applies — or at any
+/// standalone/`RST` marker that carries no length.
+fn jpeg_density(bytes: &[u8]) -> Option<ImageDensity> {
+    let mut at = 2usize; // past SOI
+    loop {
+        // Markers may be preceded by any number of 0xFF fill bytes.
+        while bytes.get(at) == Some(&0xFF) && bytes.get(at + 1) == Some(&0xFF) {
+            at = at.checked_add(1)?;
+        }
+        if *bytes.get(at)? != 0xFF {
+            return None;
+        }
+        let marker = *bytes.get(at + 1)?;
+        if marker == 0xD8 || marker == 0xD9 || marker == 0xDA || (0xD0..=0xD7).contains(&marker) {
+            return None; // no length field, or entropy-coded data begins
+        }
+        let seg_len = be_u16(bytes, at + 2)? as usize;
+        if seg_len < 2 {
+            return None;
+        }
+        let data = bytes.get(at + 4..at + 2 + seg_len)?;
+        if marker == 0xE0 && data.starts_with(b"JFIF\0") {
+            // "JFIF\0"(5) version(2) units(1) Xdensity(2) Ydensity(2)
+            let units = *data.get(7)?;
+            let x_den = i64::from(be_u16(data, 8)?);
+            let y_den = i64::from(be_u16(data, 10)?);
+            if x_den <= 0 || y_den <= 0 {
+                return None;
+            }
+            let per_unit = match units {
+                1 => EMU_PER_INCH,
+                2 => EMU_PER_CM,
+                _ => return None, // 0: pixel aspect ratio only, no physical scale
+            };
+            return Some(ImageDensity {
+                emu_per_px_x: (per_unit, x_den),
+                emu_per_px_y: (per_unit, y_den),
+            });
+        }
+        at = at.checked_add(2)?.checked_add(seg_len)?;
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -1862,5 +2060,146 @@ mod tests {
             // makes decode_gif panic.
             let _ = decode_gif(&mutated);
         }
+    }
+    // ---- ImageDensity: PNG `pHYs` / JPEG JFIF `APP0` physical
+    // resolution, the input to `a:tile`'s own native-size repeat period.
+
+    /// Encodes a 1x1 PNG carrying a real `pHYs` chunk at `ppm` pixels
+    /// per metre (`Unit::Meter`), the exact chunk shape
+    /// `Test_Examples/pptx/poi_pptx2svg.pptx`'s own background image
+    /// carries.
+    fn png_with_phys(ppm: u32, unit: png::Unit) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut out, 1, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_pixel_dims(Some(png::PixelDimensions {
+                xppu: ppm,
+                yppu: ppm,
+                unit,
+            }));
+            let mut writer = encoder.write_header().expect("valid header");
+            writer
+                .write_image_data(&[255, 0, 0, 255])
+                .expect("valid image data");
+        }
+        out
+    }
+
+    /// The measured, motivating case, asserted as arithmetic rather than
+    /// as a rendered pixel: `poi_pptx2svg`'s background PNG is 128x128px
+    /// and declares `pHYs` 2953 px/m (= 75.006 DPI), so its own native
+    /// size is `128 * 36_000_000 / 2953 = 1_560_447` EMU -- 163.83 device
+    /// px at 96 DPI, matching the 164px tile period autocorrelation finds
+    /// in PowerPoint's own render of that slide. The pre-existing 96-DPI
+    /// assumption would give `128 * 9525 = 1_219_200` EMU (128px), which
+    /// is what this crate painted and PowerPoint plainly does not.
+    #[test]
+    fn png_phys_gives_the_measured_poi_pptx2svg_background_tile_native_size() {
+        let density = image_density(&png_with_phys(2953, png::Unit::Meter))
+            .expect("a pHYs chunk declaring metres is a physical resolution");
+        assert_eq!(density.emu_per_px_x, (36_000_000, 2953));
+        assert_eq!(density.native_x_emu(128), 1_560_447);
+        assert_eq!(density.native_y_emu(128), 1_560_447);
+        // The number that actually reaches the canvas, stated explicitly:
+        // 1_560_447 EMU / 9525 EMU-per-px rounds to 164, not 128.
+        assert_eq!((density.native_x_emu(128) + 9525 / 2) / 9525, 164);
+    }
+
+    /// `pHYs` with unit specifier 0 ("unit is unknown", PNG spec
+    /// §11.3.5.3) declares only a pixel *aspect ratio*, no physical
+    /// scale -- there is no native size to derive from it, so this must
+    /// report `None` and leave the caller on its own default rather than
+    /// treat the aspect numbers as though they were pixels-per-metre.
+    #[test]
+    fn png_phys_with_unspecified_unit_is_not_a_physical_resolution() {
+        assert_eq!(image_density(&png_with_phys(2953, png::Unit::Unspecified)), None);
+    }
+
+    /// A PNG carrying no `pHYs` at all -- the overwhelmingly common case
+    /// -- reports `None`, which is what keeps every image that has no
+    /// opinion on its own physical size rendering exactly as before.
+    #[test]
+    fn png_without_a_phys_chunk_reports_no_density() {
+        let mut out = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut out, 1, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().expect("valid header");
+            writer
+                .write_image_data(&[255, 0, 0, 255])
+                .expect("valid image data");
+        }
+        assert_eq!(image_density(&out), None);
+    }
+
+    /// A minimal JFIF `APP0` segment: SOI, then `FF E0`, a 16-byte
+    /// segment length, `"JFIF "`, version 1.01, `units`, and the two
+    /// 16-bit densities. Hand-built rather than encoded, because
+    /// [`image_density`] reads marker framing only and never decodes --
+    /// so the entropy-coded payload a real JPEG would carry is not
+    /// needed to exercise it.
+    fn jpeg_with_jfif_density(units: u8, x_den: u16, y_den: u16) -> Vec<u8> {
+        let mut out = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        out.extend_from_slice(b"JFIF ");
+        out.extend_from_slice(&[0x01, 0x01, units]);
+        out.extend_from_slice(&x_den.to_be_bytes());
+        out.extend_from_slice(&y_den.to_be_bytes());
+        out.extend_from_slice(&[0, 0]); // thumbnail 0x0
+        out.extend_from_slice(&[0xFF, 0xD9]); // EOI
+        out
+    }
+
+    /// JFIF `units = 1` is dots per inch, so one pixel is
+    /// `914_400 / density` EMU: at the JFIF default 72 DPI a 72px axis
+    /// is exactly one inch.
+    #[test]
+    fn jpeg_jfif_dots_per_inch_becomes_emu_per_pixel() {
+        let density = image_density(&jpeg_with_jfif_density(1, 72, 72))
+            .expect("JFIF units=1 declares dots per inch");
+        assert_eq!(density.emu_per_px_x, (914_400, 72));
+        assert_eq!(density.native_x_emu(72), 914_400);
+    }
+
+    /// JFIF `units = 2` is dots per centimetre -- a different constant,
+    /// not a different code path, and the one a European-authored JPEG
+    /// is most likely to carry.
+    #[test]
+    fn jpeg_jfif_dots_per_cm_becomes_emu_per_pixel() {
+        let density = image_density(&jpeg_with_jfif_density(2, 100, 50))
+            .expect("JFIF units=2 declares dots per cm");
+        assert_eq!(density.emu_per_px_x, (360_000, 100));
+        assert_eq!(density.emu_per_px_y, (360_000, 50));
+        // 100 px at 100 dots/cm is 1 cm = 360_000 EMU; the Y axis is
+        // half the resolution, so 100 px there spans twice the distance.
+        assert_eq!(density.native_x_emu(100), 360_000);
+        assert_eq!(density.native_y_emu(100), 720_000);
+    }
+
+    /// JFIF `units = 0` is a pixel *aspect ratio* only (JFIF 1.02 §A) --
+    /// the same "no physical scale" case as PNG's own unit 0.
+    #[test]
+    fn jpeg_jfif_aspect_only_units_are_not_a_physical_resolution() {
+        assert_eq!(image_density(&jpeg_with_jfif_density(0, 1, 1)), None);
+    }
+
+    /// REL-REQ-5: `image_density` is a parser fed untrusted bytes, so it
+    /// must fail closed on anything malformed rather than panic. Feeds
+    /// it truncations of a real PNG and a real JPEG at every length, plus
+    /// bytes of neither format.
+    #[test]
+    fn image_density_never_panics_on_truncated_or_foreign_bytes() {
+        let png = png_with_phys(2953, png::Unit::Meter);
+        for n in 0..png.len() {
+            let _ = image_density(&png[..n]);
+        }
+        let jpeg = jpeg_with_jfif_density(1, 300, 300);
+        for n in 0..jpeg.len() {
+            let _ = image_density(&jpeg[..n]);
+        }
+        assert_eq!(image_density(b"not an image at all"), None);
+        assert_eq!(image_density(&[]), None);
     }
 }
