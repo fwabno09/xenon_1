@@ -1084,6 +1084,83 @@ pub fn master_tx_style_solid_fill(
     color_ref_in(&def_rpr_text[solid_fill_start..solid_fill_end])
 }
 
+/// A bag-preserved `a:lstStyle`'s own `a:lvlNpPr/a:buClr` color at
+/// `level` — [`lst_style_level_solid_fill`]'s BULLET-color sibling, over
+/// the identical `a:lstStyle` -> `a:lvlNpPr` navigation but ending one
+/// element earlier: ECMA gives `a:buClr` its `EG_ColorChoice` child
+/// **directly**, with no `a:solidFill` wrapper of its own (unlike
+/// `a:defRPr`, whose color is always wrapped), so this scans the
+/// `a:buClr` span itself rather than a `a:solidFill` inside it.
+///
+/// Scoped to the level entry's own `a:buClr` span, never the whole level
+/// entry, precisely because the level entry usually ALSO carries a
+/// `a:defRPr/a:solidFill` — scanning wider would silently return the
+/// paragraph's own text color for every bullet, which is exactly the
+/// wrong answer whenever a deck colors its bullets differently from its
+/// text (the common case, and `poi_60810.pptx`'s own).
+///
+/// `None` at any missing step, never fabricated.
+#[must_use]
+pub fn lst_style_level_bullet_fill(body_bag: &UnknownBag, level: u8) -> Option<FillRef> {
+    let lst_style_bytes = body_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"lstStyle".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    let text = std::str::from_utf8(lst_style_bytes).ok()?;
+    let lvl_tag = lvl_ppr_tag_name(level);
+    let lvl_start = find_tag_start(text, &lvl_tag)?;
+    let lvl_end = find_tag_close(text, lvl_start, &lvl_tag)?;
+    let lvl_text = &text[lvl_start..lvl_end];
+    let bu_clr_start = find_tag_start(lvl_text, "buClr")?;
+    let bu_clr_end = find_tag_close(lvl_text, bu_clr_start, "buClr")?;
+    color_ref_in(&lvl_text[bu_clr_start..bu_clr_end])
+}
+
+/// [`lst_style_level_bullet_fill`]'s master `p:txStyles` tier —
+/// [`master_tx_style_solid_fill`]'s bullet-color sibling, with the same
+/// "the color child sits directly inside `a:buClr`" difference and the
+/// same deliberately narrow span.
+#[must_use]
+pub fn master_tx_style_bullet_fill(
+    master_tree: &RawTree,
+    ph_type: Option<&str>,
+    level: u8,
+) -> Option<FillRef> {
+    let text = std::str::from_utf8(master_tree.src()).ok()?;
+    let tx_styles_start = find_tag_start(text, "txStyles")?;
+    let tx_styles_end = find_tag_close(text, tx_styles_start, "txStyles")?;
+    let tx_styles_text = &text[tx_styles_start..tx_styles_end];
+    let style_tag = tx_style_tag_name(ph_type);
+    let style_start = find_tag_start(tx_styles_text, style_tag)?;
+    let style_end = find_tag_close(tx_styles_text, style_start, style_tag)?;
+    let style_text = &tx_styles_text[style_start..style_end];
+    let lvl_tag = lvl_ppr_tag_name(level);
+    let lvl_start = find_tag_start(style_text, &lvl_tag)?;
+    let lvl_end = find_tag_close(style_text, lvl_start, &lvl_tag)?;
+    let lvl_text = &style_text[lvl_start..lvl_end];
+    let bu_clr_start = find_tag_start(lvl_text, "buClr")?;
+    let bu_clr_end = find_tag_close(lvl_text, bu_clr_start, "buClr")?;
+    color_ref_in(&lvl_text[bu_clr_start..bu_clr_end])
+}
+
+/// [`lst_style_level_bullet_fill`]/[`master_tx_style_bullet_fill`]'s
+/// shared "base color + LR-A2 transform chain" tail — the bullet-color
+/// analog of [`resolve_lst_style_level_color`], taking an
+/// already-located [`FillRef`] so one function serves both tiers.
+#[must_use]
+pub fn resolve_bullet_fill_color(
+    fill_ref: &FillRef,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedColor> {
+    let rgb = resolve_fill_color_ref(&fill_ref.base, clr_map, scheme)?;
+    Some(apply_color_transforms(
+        (rgb.r, rgb.g, rgb.b),
+        &fill_ref.transforms,
+    ))
+}
+
 /// Fully resolve [`master_tx_style_solid_fill`]'s own base color + LR-A2
 /// transform chain — the master `p:txStyles` analog of
 /// [`resolve_lst_style_level_color`]. `None` under the same conditions

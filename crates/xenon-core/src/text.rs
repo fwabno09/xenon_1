@@ -130,8 +130,9 @@ use xenon_xml::rawtree::{RawKind, RawTree};
 
 use crate::fonts::{family_for_typeface, FontFamily, CARLITO_REGULAR};
 use crate::theme::{
-    color_transform_ops_from_children, default_text_style_color, lst_style_level_outer_shadow,
-    master_tx_style_outer_shadow, parse_hex_rgb, preset_color_rgb, resolve_lst_style_level_color,
+    color_transform_ops_from_children, default_text_style_color, lst_style_level_bullet_fill,
+    lst_style_level_outer_shadow, master_tx_style_bullet_fill, master_tx_style_outer_shadow,
+    parse_hex_rgb, preset_color_rgb, resolve_bullet_fill_color, resolve_lst_style_level_color,
     resolve_master_tx_style_color, resolve_scheme_color_name, resolve_shape_font_ref_color,
     run_direct_outer_shadow, ClrMap, ColorScheme, FontScheme, ResolvedOuterShadow,
 };
@@ -2290,6 +2291,27 @@ pub struct ResolvedParagraphBullet {
     /// ECMA-inheritance rule [`Self::size`]'s own "100% of the reference
     /// run" default follows.
     pub font_typeface: Option<String>,
+    /// `a:buClr`'s own resolved color — `None` when authored at no tier,
+    /// meaning "paint this bullet in its own paragraph's reference run
+    /// color", ECMA's own inheritance for an unauthored bullet color and
+    /// the exact behavior every render before this field had.
+    ///
+    /// **A real, measured gap this closes**: `a:buClr` has been lifted
+    /// onto [`xenon_model::tree::ParaProps::bullet_clr`] since the P0
+    /// lift and read by nothing, and no tier of the chain was consulted
+    /// for it either. `Test_Examples/pptx/poi_60810.pptx` slide1's own
+    /// slideMaster authors `<a:buClr><a:schemeClr val="accent1"/>
+    /// </a:buClr>` on every `p:bodyStyle` level; real PowerPoint paints
+    /// that deck's bullets gold (sampled mean RGB 186,152,93 at level 2
+    /// and 190,159,104 at level 1, antialiased) while Xenon painted them
+    /// in the body text's own near-black (sampled 137,137,137).
+    ///
+    /// Resolved (not raw [`ColorSpec`]) because the tiers this walks are
+    /// heterogeneous — a direct `a:pPr/a:buClr` arrives as a typed
+    /// `ColorSpec`, while the `a:lstStyle`/`p:txStyles` tiers arrive as
+    /// scanned [`crate::theme::FillRef`]s — and only a resolved color can
+    /// be compared across them.
+    pub color: Option<ResolvedColor>,
 }
 
 /// Resolve every shape's own every-paragraph `a:pPr` bullet triple — see
@@ -2338,6 +2360,7 @@ fn resolve_shape_paragraph_bullets(shape: &Shape) -> Vec<ResolvedParagraphBullet
                 kind,
                 size,
                 font_typeface,
+                color: None,
             })
         })
         .collect()
@@ -2384,6 +2407,8 @@ pub fn resolve_slide_paragraph_bullets_with_chain(
     layout_tree: Option<&ShapeTree>,
     master_shape_tree: Option<&ShapeTree>,
     master_tree: Option<&RawTree>,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
 ) -> Vec<ResolvedParagraphBullet> {
     let mut out = Vec::new();
     collect_paragraph_bullets_with_chain(
@@ -2391,6 +2416,8 @@ pub fn resolve_slide_paragraph_bullets_with_chain(
         layout_tree,
         master_shape_tree,
         master_tree,
+        clr_map,
+        scheme,
         &mut out,
     );
     out
@@ -2401,6 +2428,8 @@ fn collect_paragraph_bullets_with_chain(
     layout_tree: Option<&ShapeTree>,
     master_shape_tree: Option<&ShapeTree>,
     master_tree: Option<&RawTree>,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
     out: &mut Vec<ResolvedParagraphBullet>,
 ) {
     for node in nodes {
@@ -2411,6 +2440,8 @@ fn collect_paragraph_bullets_with_chain(
                     layout_tree,
                     master_shape_tree,
                     master_tree,
+                    clr_map,
+                    scheme,
                 ));
             }
             ShapeNode::Group(g) => {
@@ -2419,6 +2450,8 @@ fn collect_paragraph_bullets_with_chain(
                     layout_tree,
                     master_shape_tree,
                     master_tree,
+                    clr_map,
+                    scheme,
                     out,
                 );
             }
@@ -2432,6 +2465,8 @@ fn resolve_shape_paragraph_bullets_with_chain(
     layout_tree: Option<&ShapeTree>,
     master_shape_tree: Option<&ShapeTree>,
     master_tree: Option<&RawTree>,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
 ) -> Vec<ResolvedParagraphBullet> {
     let Some(body) = shape.body.as_ref() else {
         return Vec::new();
@@ -2498,12 +2533,52 @@ fn resolve_shape_paragraph_bullets_with_chain(
                     .or(master_font);
                 (kind, font)
             };
+            // `a:buClr` rides the identical tier order as `a:buChar`/
+            // `a:buFont` beside it, resolved independently of both (a
+            // level that names a color but no glyph is still the color
+            // authority for whatever glyph a closer tier supplies) --
+            // see `ResolvedParagraphBullet::color`'s own doc comment for
+            // the measured gap and why this resolves rather than carries
+            // the raw spec.
+            let color = resolve_run_color(
+                props.and_then(|p| p.bullet_clr.as_ref()),
+                clr_map,
+                scheme,
+            )
+            .or_else(|| {
+                lst_style_level_bullet_fill(&body.unknown, level)
+                    .and_then(|f| resolve_bullet_fill_color(&f, clr_map, scheme))
+            })
+            .or_else(|| {
+                shape.ph.as_ref().and_then(|ph| {
+                    xenon_layout::placeholder::resolve_placeholder_property(
+                        ph,
+                        layout_tree,
+                        master_shape_tree,
+                        |candidate| {
+                            let f = lst_style_level_bullet_fill(
+                                &candidate.body.as_ref()?.unknown,
+                                level,
+                            )?;
+                            resolve_bullet_fill_color(&f, clr_map, scheme)
+                        },
+                    )
+                    .map(|(color, _level)| color)
+                })
+            })
+            .or_else(|| {
+                shape.ph.as_ref().zip(master_tree).and_then(|(ph, mt)| {
+                    let f = master_tx_style_bullet_fill(mt, ph.ph_type.as_deref(), level)?;
+                    resolve_bullet_fill_color(&f, clr_map, scheme)
+                })
+            });
             Some(ResolvedParagraphBullet {
                 shape_id: shape.id,
                 paragraph_index,
                 kind,
                 size,
                 font_typeface,
+                color,
             })
         })
         .collect()
@@ -6519,6 +6594,8 @@ mod tests {
             Some(&layout_tree),
             None,
             Some(&master),
+            &ClrMap::default(),
+            &ColorScheme::default(),
         );
         assert_eq!(
             bullets[0].kind,
@@ -6788,7 +6865,14 @@ mod tests {
         let master = master_tree_with_tx_styles(
             "<p:txStyles><p:bodyStyle><a:lvl1pPr><a:buChar char=\"\u{2022}\"/><a:defRPr/></a:lvl1pPr></p:bodyStyle></p:txStyles>",
         );
-        let bullets = resolve_slide_paragraph_bullets_with_chain(&tree, None, None, Some(&master));
+        let bullets = resolve_slide_paragraph_bullets_with_chain(
+            &tree,
+            None,
+            None,
+            Some(&master),
+            &ClrMap::default(),
+            &ColorScheme::default(),
+        );
         assert_eq!(bullets.len(), 1);
         assert_eq!(
             bullets[0].kind,
@@ -6810,7 +6894,14 @@ mod tests {
         let master = master_tree_with_tx_styles(
             r#"<p:txStyles><p:bodyStyle><a:lvl1pPr><a:buFont typeface="Wingdings"/><a:buChar char="*"/><a:defRPr/></a:lvl1pPr></p:bodyStyle></p:txStyles>"#,
         );
-        let bullets = resolve_slide_paragraph_bullets_with_chain(&tree, None, None, Some(&master));
+        let bullets = resolve_slide_paragraph_bullets_with_chain(
+            &tree,
+            None,
+            None,
+            Some(&master),
+            &ClrMap::default(),
+            &ColorScheme::default(),
+        );
         assert_eq!(bullets[0].font_typeface, Some("Wingdings".to_string()));
     }
 
@@ -6829,7 +6920,14 @@ mod tests {
         let master = master_tree_with_tx_styles(
             "<p:txStyles><p:bodyStyle><a:lvl1pPr><a:buChar char=\"\u{2022}\"/><a:defRPr/></a:lvl1pPr></p:bodyStyle></p:txStyles>",
         );
-        let bullets = resolve_slide_paragraph_bullets_with_chain(&tree, None, None, Some(&master));
+        let bullets = resolve_slide_paragraph_bullets_with_chain(
+            &tree,
+            None,
+            None,
+            Some(&master),
+            &ClrMap::default(),
+            &ColorScheme::default(),
+        );
         assert_eq!(bullets[0].kind, Some(BulletKind::Char("*".to_string())));
     }
 
@@ -6860,7 +6958,14 @@ mod tests {
         let master = master_tree_with_tx_styles(
             "<p:txStyles><p:bodyStyle><a:lvl1pPr><a:buChar char=\"\u{2022}\"/><a:defRPr/></a:lvl1pPr></p:bodyStyle></p:txStyles>",
         );
-        let bullets = resolve_slide_paragraph_bullets_with_chain(&tree, None, None, Some(&master));
+        let bullets = resolve_slide_paragraph_bullets_with_chain(
+            &tree,
+            None,
+            None,
+            Some(&master),
+            &ClrMap::default(),
+            &ColorScheme::default(),
+        );
         assert_eq!(bullets[0].kind, Some(BulletKind::None));
     }
 
@@ -6876,7 +6981,14 @@ mod tests {
         let master = master_tree_with_tx_styles(
             "<p:txStyles><p:bodyStyle><a:lvl1pPr><a:buChar char=\"\u{2022}\"/><a:defRPr/></a:lvl1pPr></p:bodyStyle></p:txStyles>",
         );
-        let bullets = resolve_slide_paragraph_bullets_with_chain(&tree, None, None, Some(&master));
+        let bullets = resolve_slide_paragraph_bullets_with_chain(
+            &tree,
+            None,
+            None,
+            Some(&master),
+            &ClrMap::default(),
+            &ColorScheme::default(),
+        );
         assert_eq!(bullets[0].kind, None);
     }
 
@@ -6891,7 +7003,14 @@ mod tests {
                 "Item", None,
             )])])),
         )]);
-        let bullets = resolve_slide_paragraph_bullets_with_chain(&tree, None, None, None);
+        let bullets = resolve_slide_paragraph_bullets_with_chain(
+            &tree,
+            None,
+            None,
+            None,
+            &ClrMap::default(),
+            &ColorScheme::default(),
+        );
         assert_eq!(bullets[0].kind, None);
     }
 
@@ -7201,6 +7320,12 @@ mod tests {
     /// codepoint, irrelevant to every assertion here).
     const POI_60810_BODY_STYLE: &str = r#"<p:txStyles><p:bodyStyle><a:lvl1pPr marL="342900" indent="-342900" algn="l" defTabSz="914400"><a:spcBef><a:spcPct val="20000"/></a:spcBef><a:buFont typeface="Arial"/><a:buChar char="-"/><a:defRPr sz="2000" kern="1200"/></a:lvl1pPr><a:lvl2pPr marL="742950" indent="-285750" algn="l" defTabSz="914400"><a:spcBef><a:spcPct val="20000"/></a:spcBef><a:buFont typeface="Arial"/><a:buChar char="-"/><a:defRPr sz="1800" kern="1200"/></a:lvl2pPr></p:bodyStyle><p:titleStyle><a:lvl1pPr algn="l"><a:spcBef><a:spcPct val="0"/></a:spcBef><a:buNone/><a:defRPr sz="2400" b="1" kern="1200" cap="all" baseline="0"/></a:lvl1pPr></p:titleStyle></p:txStyles>"#;
 
+    /// [`POI_60810_BODY_STYLE`] with the `a:buClr` this deck really
+    /// authors on every level restored -- kept as a separate constant so
+    /// the color tests and the no-color tests each pin one half without
+    /// either depending on the other's fixture.
+    const POI_60810_BULLETED_BODY_STYLE: &str = r#"<p:txStyles><p:bodyStyle><a:lvl1pPr marL="342900" indent="-342900"><a:spcBef><a:spcPct val="20000"/></a:spcBef><a:buClr><a:schemeClr val="accent1"/></a:buClr><a:buFont typeface="Arial"/><a:buChar char="-"/><a:defRPr sz="2000"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill></a:defRPr></a:lvl1pPr><a:lvl2pPr marL="742950" indent="-285750"><a:spcBef><a:spcPct val="20000"/></a:spcBef><a:buClr><a:schemeClr val="accent1"/></a:buClr><a:buFont typeface="Arial"/><a:buChar char="-"/><a:defRPr sz="1800"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill></a:defRPr></a:lvl2pPr></p:bodyStyle></p:txStyles>"#;
+
     /// A paragraph carrying nothing but an `a:pPr@lvl` -- the exact shape
     /// `poi_60810.pptx` slide1's own level-2 bullets have (`<a:pPr
     /// lvl="1"/>`, no other paragraph property authored at all).
@@ -7453,6 +7578,72 @@ mod tests {
         );
         assert_eq!(styles[0].caps, CapsKind::None);
         assert!(!styles[0].bold);
+    }
+
+    /// `a:buClr` off the same master tier. `poi_60810.pptx`'s own
+    /// `p:bodyStyle` colors every level's bullet `accent1`, and real
+    /// PowerPoint paints those bullets gold (sampled 186,152,93) while
+    /// the body text stays near-black -- so the resolved bullet color
+    /// must be the theme's accent, NOT the paragraph's own text color,
+    /// and must not be `None` (which would fall back to exactly that
+    /// text color).
+    #[test]
+    fn resolve_slide_paragraph_bullets_with_chain_reads_bu_clr_from_the_master_bodystyle() {
+        let tree = poi_60810_body_tree();
+        let master = master_tree_with_tx_styles(POI_60810_BULLETED_BODY_STYLE);
+        // The same real theme/`p:clrMap` pair every other color test in
+        // this module resolves against -- its own `accent1` is `4F81BD`.
+        let bullets = resolve_slide_paragraph_bullets_with_chain(
+            &tree,
+            None,
+            None,
+            Some(&master),
+            &fixture_clr_map(),
+            &fixture_theme_scheme(),
+        );
+        assert_eq!(
+            bullets[0].color,
+            Some(ResolvedColor {
+                r: 0x4F,
+                g: 0x81,
+                b: 0xBD,
+                a: 255
+            }),
+            "the master a:buClr accent1 must reach the bullet"
+        );
+        assert_eq!(bullets[1].color, bullets[0].color, "at every level");
+        // ...and it must NOT be the paragraph's own text color, which the
+        // same level entry authors as `tx1` right beside it -- a wider
+        // scan would silently return that instead.
+        assert_ne!(
+            bullets[0].color,
+            resolve_master_tx_style_color(
+                &master,
+                None,
+                0,
+                &fixture_clr_map(),
+                &fixture_theme_scheme()
+            ),
+            "bullet color must not collapse onto the level's own a:defRPr text color"
+        );
+    }
+
+    /// No `a:buClr` anywhere resolves `None` -- "paint this bullet in its
+    /// own paragraph's reference run color", the exact behavior every
+    /// render before this field had.
+    #[test]
+    fn resolve_slide_paragraph_bullets_with_chain_leaves_bu_clr_none_when_no_tier_authors_one() {
+        let tree = poi_60810_body_tree();
+        let master = master_tree_with_tx_styles(POI_60810_BODY_STYLE);
+        let bullets = resolve_slide_paragraph_bullets_with_chain(
+            &tree,
+            None,
+            None,
+            Some(&master),
+            &fixture_clr_map(),
+            &fixture_theme_scheme(),
+        );
+        assert_eq!(bullets[0].color, None);
     }
 
     /// No chain at all leaves every run exactly where

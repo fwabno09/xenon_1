@@ -1177,6 +1177,8 @@ pub fn resolve_slide_scene_with_theme(
         layout_tree.as_ref(),
         master_tree.as_ref(),
         master_raw,
+        &clr_map,
+        &scheme,
     );
 
     let mut images = resolve_slide_images(&lifted.tree, &package, part_name);
@@ -1764,8 +1766,14 @@ fn resolve_inherited_background_shapes(
     );
     let text_insets = resolve_slide_text_insets_with_chain(&bg_tree, None, chain_master);
     let paragraph_spacing = resolve_slide_paragraph_spacing(&bg_tree);
-    let paragraph_bullets =
-        resolve_slide_paragraph_bullets_with_chain(&bg_tree, None, chain_master, None);
+    let paragraph_bullets = resolve_slide_paragraph_bullets_with_chain(
+        &bg_tree,
+        None,
+        chain_master,
+        None,
+        clr_map,
+        scheme,
+    );
     let mut images = resolve_slide_images(&bg_tree, package, part_name);
 
     // The legacy-VML OLE-preview escape hatch, for the tier's OWN part --
@@ -3633,7 +3641,13 @@ fn build_glyph_runs(
         let reference_sz_emu = i64::from(reference_sz_centipt) * 127;
         let reference_top_offset_emu = reference.line_top_offset_emu;
         let reference_line_start_offset_emu = reference.line_start_offset_emu;
-        let reference_color = reference.color;
+        // `a:buClr` when any tier authored one, else this paragraph's own
+        // reference run color -- ECMA's own inheritance for an
+        // unauthored bullet color, and byte-identical to every render
+        // before `ResolvedParagraphBullet::color` existed.
+        let reference_color = pb
+            .color
+            .map_or(reference.color, resolved_color_to_rgba8);
         let reference_font_bytes = reference.font_bytes.unwrap_or(CARLITO_REGULAR);
         // `a:buSzPct`/`a:buSzPts` against the paragraph's own reference
         // run size -- `Pts` is already an absolute centipoint size (see
@@ -7101,6 +7115,7 @@ mod build_glyph_runs_wrapping_tests {
             kind: Some(BulletKind::Char(glyph.to_string())),
             size: None,
             font_typeface: None,
+            color: None,
         }
     }
 
@@ -7181,6 +7196,7 @@ mod build_glyph_runs_wrapping_tests {
             kind: Some(BulletKind::Char("*".to_string())),
             size: Some(PctOrPts::Pct(50_000)), // 50%
             font_typeface: None,
+            color: None,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &[], &bullets, &scene);
 
@@ -7227,6 +7243,7 @@ mod build_glyph_runs_wrapping_tests {
             kind: Some(BulletKind::Char("\u{00A7}".to_string())), // real fixture's own raw byte
             size: None,
             font_typeface: Some("Wingdings".to_string()),
+            color: None,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &[], &bullets, &scene);
 
@@ -7272,6 +7289,7 @@ mod build_glyph_runs_wrapping_tests {
             kind: Some(BulletKind::Char("\u{00A7}".to_string())),
             size: None,
             font_typeface: Some("Webdings".to_string()),
+            color: None,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &[], &bullets, &scene);
 
@@ -7293,6 +7311,7 @@ mod build_glyph_runs_wrapping_tests {
             kind: Some(BulletKind::Char("*".to_string())),
             size: None,
             font_typeface: Some("Wingdings".to_string()),
+            color: None,
         }];
         let run2 = run_with_text(shape_id, 0, 0, "Bulleted text", sz_centipt);
         let glyph_runs2 =
@@ -7328,6 +7347,7 @@ mod build_glyph_runs_wrapping_tests {
             }),
             size: None,
             font_typeface: None,
+            color: None,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &[], &bullets, &scene);
 
@@ -7351,6 +7371,7 @@ mod build_glyph_runs_wrapping_tests {
             kind: None,
             size: None,
             font_typeface: None,
+            color: None,
         }];
         let glyph_runs = build_glyph_runs(vec![run.clone()], &[], &[], &[], &[], &bullets, &scene);
         assert_eq!(glyph_runs.len(), 1, "kind: None must paint nothing extra: {glyph_runs:?}");
