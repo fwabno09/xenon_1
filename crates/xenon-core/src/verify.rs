@@ -324,6 +324,7 @@ use crate::image::resolve_slide_images;
 use crate::json::{array_elements, object_fields, parse_string, skip_ws};
 use crate::presentation::{slide_order, slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU};
 use crate::render::slide_part_names;
+use crate::shape_kind::{slide_unrecognized_graphic_frames, CHART_GRAPHIC_DATA_URI};
 use crate::text::{resolve_slide_run_styles, resolve_slide_text_runs};
 use crate::theme::{
     effective_clr_map, element_local_name, read_clr_map, read_color_scheme,
@@ -741,6 +742,92 @@ fn collect_unsupported_anim_effects(
             }
         }
         TimingNode::Unmapped { .. } => {}
+    }
+}
+
+/// SPEC-01's own "Edge cases (normative outcomes)" table (`specs/
+/// spec01.tex`: "GraphicFrame with unknown graphic URI -> framed; internals
+/// opaque -> unsupported-feature info / DM-REQ-8") and SPEC-17's own
+/// asset-class table's "Charts/SmartArt" row (`specs/spec17.tex`: "framed
+/// placeholder / verbatim / unsupported-feature info") jointly require
+/// this: every `GraphicFrame`
+/// [`crate::shape_kind::slide_unrecognized_graphic_frames`] names (a
+/// well-formed graphic URI that is none of this codebase's own table/OLE/
+/// diagram kinds -- overwhelmingly a chart in real decks, since those are
+/// this codebase's only other three recognized kinds) earns exactly one
+/// `unsupported-feature` info record here, addressed to the frame's own
+/// resolved bounds. Before this function, zero `DiagnosticClass::
+/// UnsupportedFeature` emission anywhere in this codebase ever named a
+/// `GraphicFrame` (grepped fresh against this exact commit): a chart or
+/// other unrecognized graphic frame resolved geometry and round-tripped
+/// silently, with no report-side trail distinguishing it from a modeled
+/// table.
+///
+/// **`feature` detail shape -- a documented judgment call.** No row of
+/// SPEC-17's own "Diagnostics binding (per class)" table pins an exact
+/// `feature` string for this sub-case (its rows cover the media/metafile/
+/// font sub-cases only); Appendix E's own closed `unsupported-feature.
+/// feature` namespace list (`media:*`/`text:*`/`geom:*`/`anim:*`) predates
+/// `GraphicFrame` classification entirely and names no `graphic:*` prefix
+/// either. This function follows the exact precedent
+/// [`collect_media_poster_diagnostics`] already set for the identical
+/// shape of open question (its own `"metafile:emf"`/`"raster:unrecognized"`
+/// pair): name the sub-kind (`"graphic:chart"`) when the code can verify
+/// it without decoding anything -- the URI matches
+/// [`CHART_GRAPHIC_DATA_URI`], a real, ECMA-376-registered string, not a
+/// guess -- and fall back to `"graphic:unrecognized"` when it cannot,
+/// rather than fabricating a sub-kind name the authored URI does not
+/// actually support.
+///
+/// **Deliberately does not cover OLE or diagram frames**, even though
+/// SPEC-17's own table lists an identical "unsupported-feature info"
+/// requirement for its "OLE/embedded objects" row too -- see
+/// [`crate::shape_kind::slide_unrecognized_graphic_frames`]'s own doc
+/// comment for exactly why both are excluded from that function's
+/// classification (and therefore never reach this one): both already have
+/// independently-shipped, more specific paint carve-outs this pass
+/// deliberately does not disturb.
+///
+/// A frame absent from `rects` (no resolvable own-level `a:xfrm`) is
+/// skipped, matching every other geometry-carrying detector in this module
+/// (DX-INV-2: a diagnostic must be addressable by ObjectId + EMU geometry,
+/// and there is no real bounds to report otherwise).
+fn collect_graphic_frame_diagnostics(
+    tree: &ShapeTree,
+    rects: &[ResolvedRect],
+    slide_number: u32,
+    out: &mut Vec<Diagnostic>,
+) {
+    for (object_id, uri) in slide_unrecognized_graphic_frames(tree) {
+        let feature = if uri == CHART_GRAPHIC_DATA_URI {
+            "graphic:chart"
+        } else {
+            "graphic:unrecognized"
+        };
+        let Some(rect) = rects.iter().find(|r| r.id == object_id) else {
+            continue;
+        };
+        let geometry = GeometryEmu {
+            x: rect.off_x,
+            y: rect.off_y,
+            cx: rect.ext_cx,
+            cy: rect.ext_cy,
+        };
+        out.push(
+            Diagnostic::new(
+                DiagnosticClass::UnsupportedFeature,
+                Severity::Info,
+                slide_number,
+                object_id,
+                Some(geometry),
+                format!(
+                    "graphic frame present-but-opaque: {feature} -- this reader does not \
+                     decompose its internals into typed content; the frame's own bounds \
+                     still resolve and its bytes still round-trip verbatim"
+                ),
+            )
+            .with_detail(vec![("feature".to_string(), JsonValue::str(feature))]),
+        );
     }
 }
 
@@ -2050,6 +2137,10 @@ pub fn verify_package_cancellable(
         if wants(checks, DiagnosticClass::UnsupportedFeature) {
             let images = resolve_slide_images(&lifted.tree, package, name);
             collect_media_poster_diagnostics(&images, &rects, slide_number, &mut diagnostics);
+            // SPEC-01's own edge-case table / SPEC-17's "Charts/SmartArt"
+            // row -- see `collect_graphic_frame_diagnostics`'s own doc
+            // comment for the full account.
+            collect_graphic_frame_diagnostics(&lifted.tree, &rects, slide_number, &mut diagnostics);
         }
 
         // DX-A3's contrast/min-size detector: resolve this slide's own
