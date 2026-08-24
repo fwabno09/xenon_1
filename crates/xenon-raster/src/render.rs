@@ -24,6 +24,7 @@ use crate::backend::{
 use crate::raster::RasterError;
 use crate::scene::{
     build_scene_with_kinds_and_scale, paint_order, PathFillMode, PathKind, SceneNode,
+    CUSTOM_POLYGON_MAX_CONTOURS,
 };
 
 /// Render one resolved slide to PNG bytes under the pinned encoder
@@ -1970,11 +1971,131 @@ fn paint_scene(
                     kind.custom_polygon_local_points(),
                     kind.custom_polygon_contours(),
                 ) {
+                    // Each contour's own slice of `pts`, resolved up
+                    // front so a sub-path's contours can be looked at
+                    // together rather than only in stream order.
+                    let mut ranges = [(0usize, 0usize); CUSTOM_POLYGON_MAX_CONTOURS];
+                    {
+                        let mut o = 0usize;
+                        for (i, c) in contours.iter().take(n_contours).enumerate() {
+                            let e = (o + usize::from(c.len)).min(n);
+                            ranges[i] = (o, e);
+                            o = e;
+                        }
+                    }
+                    // **A sub-path carrying more than one FILLED contour
+                    // is a hole**, and that is the one case the
+                    // per-contour loop below cannot express. Nonzero
+                    // winding is a property of one whole path: the inner
+                    // contour has to reach the rasterizer as a sub-path
+                    // of the *same* path as the outer one, wound the
+                    // other way, or it is simply filled solid on top and
+                    // the hole never appears. That is the identical
+                    // argument `PathKind::Donut`'s arm above makes for
+                    // the holed **presets**; a `custGeom` authoring the
+                    // same shape by hand -- `lo_oox_tdf144742_funnel`'s
+                    // purple half is the ECMA `funnel` written out as
+                    // one `<a:path>` with two `a:moveTo`s -- needs it
+                    // for exactly the same reason.
+                    //
+                    // Only the FILL needs the shared winding. Strokes
+                    // stay in the per-contour loop, which draws the same
+                    // outline around both rings that
+                    // `stroke_quad_polygon_multi` would.
+                    let filled_in = |sub: u8| {
+                        contours
+                            .iter()
+                            .take(n_contours)
+                            .filter(|c| c.sub == sub && c.fill != PathFillMode::None)
+                            .count()
+                    };
+                    let mut hole_painted = [false; CUSTOM_POLYGON_MAX_CONTOURS];
                     let mut off = 0usize;
                     for contour in contours.iter().take(n_contours) {
                         let end = (off + usize::from(contour.len)).min(n);
                         let points = &pts[off..end];
                         off = end;
+                        let sub = usize::from(contour.sub);
+                        if contour.fill != PathFillMode::None
+                            && sub < CUSTOM_POLYGON_MAX_CONTOURS
+                            && filled_in(contour.sub) > 1
+                        {
+                            if !hole_painted[sub] {
+                                hole_painted[sub] = true;
+                                let rings: Vec<Vec<(f32, f32)>> = contours
+                                    .iter()
+                                    .take(n_contours)
+                                    .enumerate()
+                                    .filter(|(_, c)| {
+                                        c.sub == contour.sub && c.fill != PathFillMode::None
+                                    })
+                                    .map(|(i, _)| pts[ranges[i].0..ranges[i].1].to_vec())
+                                    .collect();
+                                if let Some(image) = &image {
+                                    // No multi-contour image sibling
+                                    // exists; the outer ring alone is
+                                    // still the right silhouette, the
+                                    // same disclosed partial the `Donut`
+                                    // arm states.
+                                    if let Some(outer) = rings.first() {
+                                        backend.fill_quad_polygon_image(&quad, outer, image);
+                                    }
+                                } else if let Some(gradient) = gradient {
+                                    backend.fill_quad_polygon_multi_gradient(
+                                        &quad, &rings, gradient,
+                                    );
+                                } else if let Some(path_gradient) = path_gradient {
+                                    backend.fill_quad_polygon_multi_path_gradient(
+                                        &quad,
+                                        &rings,
+                                        path_gradient,
+                                    );
+                                } else if let Some(fill) = fill {
+                                    // The shading tier is read off the
+                                    // ring that carries it, through the
+                                    // same measured `path_shade_fill`
+                                    // the per-contour match below uses.
+                                    // One tier for the whole winding
+                                    // path, not one per ring: the rings
+                                    // are sub-paths of a *single* fill
+                                    // and there is only one paint call
+                                    // to give a colour to.
+                                    let tier = match contour.fill {
+                                        PathFillMode::Lighten => PathShadeTier::Lighten,
+                                        PathFillMode::LightenLess => PathShadeTier::LightenLess,
+                                        PathFillMode::DarkenLess => PathShadeTier::DarkenLess,
+                                        PathFillMode::Darken => PathShadeTier::Darken,
+                                        PathFillMode::None | PathFillMode::Norm => {
+                                            PathShadeTier::Norm
+                                        }
+                                    };
+                                    backend.fill_quad_polygon_multi(
+                                        &quad,
+                                        &rings,
+                                        path_shade_fill(fill, tier),
+                                    );
+                                }
+                            }
+                            if contour.stroke {
+                                if let Some(stroke) = stroke {
+                                    if contour.closed {
+                                        backend.stroke_quad_polygon(
+                                            &quad, points, stroke, width_px, style,
+                                        );
+                                    } else {
+                                        stroke_open_contour(
+                                            &mut backend,
+                                            &quad,
+                                            points,
+                                            stroke,
+                                            width_px,
+                                            style,
+                                        );
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                         // `fill="none"` contributes no fill at all -- the
                         // dominant case in real data (45 of the corpus's
                         // 82 curve-free multi-sub-path contours) and the
@@ -2020,34 +2141,45 @@ fn paint_scene(
                                     backend.fill_quad_polygon(&quad, points, fill);
                                 }
                             }
-                            PathFillMode::DarkenLess => {
-                                // The one shading mode with a factor
-                                // *measured* from a real PowerPoint
-                                // export in this repo
-                                // (`SMILEY_EYE_DARKEN_LESS_SHADE`).
+                            PathFillMode::Lighten
+                            | PathFillMode::LightenLess
+                            | PathFillMode::DarkenLess
+                            | PathFillMode::Darken => {
+                                // All four tiers have a **measured**
+                                // factor now -- see `path_shade_fill`,
+                                // which pins the whole family off one
+                                // `bevel` that exercises four of them
+                                // against a single flat base fill. This
+                                // arm used to paint three of the four
+                                // as `norm` because no measurement
+                                // existed; that comment outlived the
+                                // measurement, and the cost was visible:
+                                // every `actionButton*` in
+                                // `Test_Examples/pptx/lo_sd_cshapes.pptx`
+                                // draws its glyph as a `fill="darken"`
+                                // sub-path, so all twelve painted their
+                                // arrows in the body colour instead of
+                                // the darker shade.
+                                //
+                                // Independently confirmed on that file's
+                                // own PowerPoint export rather than
+                                // taken on trust: its buttons fill
+                                // `(255,255,127)` and PowerPoint paints
+                                // their glyphs `(153,153,76)`, which is
+                                // `SHADE_DARKEN_PCT` = 60% of each
+                                // channel to within one 8-bit step.
                                 if let Some(fill) = fill {
+                                    let tier = match contour.fill {
+                                        PathFillMode::Lighten => PathShadeTier::Lighten,
+                                        PathFillMode::LightenLess => PathShadeTier::LightenLess,
+                                        PathFillMode::DarkenLess => PathShadeTier::DarkenLess,
+                                        _ => PathShadeTier::Darken,
+                                    };
                                     backend.fill_quad_polygon(
                                         &quad,
                                         points,
-                                        smiley_eye_fill(fill),
+                                        path_shade_fill(fill, tier),
                                     );
-                                }
-                            }
-                            PathFillMode::Darken
-                            | PathFillMode::Lighten
-                            | PathFillMode::LightenLess => {
-                                // **Disclosed partial.** ECMA-376 gives
-                                // no numeric factor for these three and
-                                // this repo has no measured one yet, so
-                                // they paint as `norm` rather than being
-                                // guessed at -- the silhouette is right
-                                // and the shading is absent, which is
-                                // honest, where an invented factor would
-                                // be a plausible wrong answer. Seven
-                                // contours across the corpus's 24
-                                // paintable multi-sub-path shapes.
-                                if let Some(fill) = fill {
-                                    backend.fill_quad_polygon(&quad, points, fill);
                                 }
                             }
                         }

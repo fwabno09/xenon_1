@@ -10951,18 +10951,19 @@ fn real_world_poi_bug65228_tx_def_leaves_the_master_text_box_footer_unfilled() {
 /// sub-path and no curves); every other shape fell back to
 /// `PathKind::Rect` and painted a plain square.
 ///
-/// The expected count here was **predicted from a census of the file
-/// before the evaluator was wired up**, by classifying all 186 against
-/// this slice's scope: 75 contain `arcTo`/`cubicBezTo`/`quadBezTo`
-/// (curves are deliberately out of scope — that machinery belongs with
-/// the arc-flattening work), 32 declare multiple `<a:path>` sub-paths
-/// (`PathKind::CustomPolygon` holds a single polygon), 3 have a second
-/// `moveTo`, 3 have fewer than 3 points, and exactly 1 is blocked solely
-/// by `at2`, the one B.9 op left unimplemented. That leaves 72.
+/// The count started at 72, when only straight-line freeforms with
+/// literal coordinates resolved, and has been ratcheted up by one
+/// capability at a time: multi-`<a:path>` support, Bezier flattening,
+/// then `a:arcTo` with the `at2` guide op and the `wd32` built-in it
+/// needed, then the nonzero-winding fill that lets a hole stay a hole.
 ///
-/// Asserting the predicted number rather than whatever the code happens
-/// to produce is the point: a materially different count means the scope
-/// analysis was wrong somewhere, which is worth failing over.
+/// Asserting the number rather than a floor is the point: this file *is*
+/// `presetShapeDefinitions.xml` exported as custom geometry, so it is
+/// the closest thing to a complete `custGeom` conformance corpus this
+/// repo has. A drop means a capability regressed; an unexplained rise
+/// means shapes are resolving for reasons nobody has looked at, which on
+/// this code path means an outline that is *drawn* rather than an honest
+/// bounding box — worth failing over in both directions.
 #[test]
 fn b9_guide_evaluator_resolves_the_predicted_custom_polygons_on_cshapes() {
     let Some(bytes) = test_examples_pptx_or_skip("lo_sd_cshapes.pptx") else {
@@ -10978,20 +10979,23 @@ fn b9_guide_evaluator_resolves_the_predicted_custom_polygons_on_cshapes() {
         .filter(|(_, k)| matches!(k, xenon_raster::scene::PathKind::CustomPolygon { .. }))
         .count();
     assert_eq!(
-        polygons, 105,
-        "the census predicts exactly 105 resolved custGeom shapes: 72 \
-         from the B.9 guide evaluator, +24 from multi-`<a:path>` support, \
-         +9 from Bezier flattening. This count is deliberately \
-         INSENSITIVE to CUSTOM_CURVE_CHORDS -- it is 105 at 4, 6, 8 and \
-         12 chords per curve, because every shape the curves unlock sits \
-         far under the vertex cap and every shape over the cap is over it \
-         at 4 chords too -- so this assertion pins a real property rather \
-         than whichever constant happened to be chosen. The remaining 81 \
-         are accounted for exactly: 48 `arcTo` (needs the ellipse \
-         machinery on `fleet/group1`), 16 an unsupported guide op, 10 a \
-         filled sub-path with more than one contour (a real hole, needing \
-         the nonzero-winding fill also on `fleet/group1`), 3 a single \
-         degenerate contour, and 4 over the vertex capacity"
+        polygons, 168,
+        "168 of this file's 186 `a:custGeom` shapes resolve to a real \
+         outline. The 18 that do not are ALL bounded by the two declared \
+         vertex/contour capacities and by nothing else, which was \
+         measured rather than assumed: raising \
+         CUSTOM_POLYGON_MAX_POINTS/CUSTOM_POLYGON_MAX_CONTOURS from \
+         128/11 to 250/24 takes this count to 178, and raising them \
+         further to 255/60 leaves it at 178 -- so 10 sit between the two \
+         bounds and the last 8 need more than 255 vertices, which is the \
+         out-of-line vertex storage this fixed-capacity `Copy` \
+         representation cannot express at all. No shape is held back by \
+         an unimplemented op or an unresolvable guide name any more.\n\
+         \n\
+         Getting here from the previous 110 was: `a:arcTo` (the largest  \
+         block), the `at2` guide op, the `wd32` built-in, and routing a \
+         multi-contour filled sub-path through the nonzero-winding fill \
+         so a hole stays a hole."
     );
 
     // Every resolved polygon must be a real polygon: every contour within

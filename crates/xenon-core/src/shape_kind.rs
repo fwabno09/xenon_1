@@ -46,7 +46,8 @@ use xenon_model::tree::{ShapeNode, ShapeTree};
 use xenon_layout::guides::Guides;
 use xenon_layout::math::round_emu;
 use xenon_raster::scene::{
-    CustomContour, PathFillMode, PathKind, CUSTOM_POLYGON_MAX_CONTOURS, CUSTOM_POLYGON_MAX_POINTS,
+    arc_to_points_emu, CustomContour, PathFillMode, PathKind, CUSTOM_ARC_STEPS_60K,
+    CUSTOM_POLYGON_MAX_CONTOURS, CUSTOM_POLYGON_MAX_POINTS,
 };
 use xenon_xml::emit::UnknownBag;
 
@@ -888,9 +889,14 @@ pub fn shape_path_kind(sp_pr_bag: &UnknownBag) -> PathKind {
 /// `<a:path>` sub-paths, each carrying its own `fill`
 /// ([`PathFillMode`]) and `stroke` attributes. Within a sub-path each
 /// `a:moveTo` opens a **contour** that runs until the next `a:moveTo`;
-/// `a:lnTo`, `a:cubicBezTo` and `a:quadBezTo` extend it, the latter two
-/// flattened into [`CUSTOM_CURVE_CHORDS`] straight chords apiece. The
-/// result is a
+/// `a:lnTo`, `a:cubicBezTo`, `a:quadBezTo` and `a:arcTo` extend it, the
+/// two Beziers flattened into [`CUSTOM_CURVE_CHORDS`] straight chords
+/// apiece and the arc into one chord per
+/// [`xenon_raster::scene::CUSTOM_ARC_STEPS_60K`] step (see
+/// [`cust_geom_kind_at_arc_step`] for how that step is chosen). Several
+/// contours inside ONE `<a:path>` are a hole, filled together under
+/// nonzero winding; several `<a:path>` elements are independent
+/// overlays. The result is a
 /// [`PathKind::CustomPolygon`] carrying every contour plus the sub-path
 /// it belongs to ([`CustomContour`] documents why that grouping is
 /// load-bearing and not merely bookkeeping).
@@ -898,22 +904,13 @@ pub fn shape_path_kind(sp_pr_bag: &UnknownBag) -> PathKind {
 /// Returns `None` — the caller's pre-existing honest
 /// [`PathKind::Rect`] bounding-box fallback — rather than guessing, for:
 ///
-/// * `a:arcTo` — the one curve op still out of scope. It needs the
-///   ellipse-arc machinery (`PathKind::ellipse_arc_local_at`) built on
-///   `fleet/group1`, and duplicating that here rather than composing
-///   onto it would be inventing the same thing twice. 48 shapes in
-///   `lo_sd_cshapes.pptx` wait on it — the largest remaining block.
 /// * A curve op whose `<a:pt>` child count is not the 3 (`cubicBezTo`)
 ///   or 2 (`quadBezTo`) ECMA requires; reading past the op's own element
 ///   would silently borrow the next op's point and draw a plausible
 ///   wrong curve.
-/// * **A sub-path that both fills and carries more than one contour.**
-///   That is a genuine hole: nonzero winding has to cancel its contours
-///   against each other, which needs the multi-contour fill primitive
-///   built on `fleet/group1`. Painting them independently instead would
-///   fill the hole solid — a plausible wrong answer, which is worse than
-///   an obvious bounding box. Ten shapes in `lo_sd_cshapes.pptx` wait on
-///   this, including seven `actionButton*` presets and `frame`.
+/// * An `a:arcTo` with a degenerate (non-positive) `wR`/`hR`: there is
+///   no ellipse to sweep, and fabricating a chord across the gap would
+///   be a plausible wrong answer.
 /// * An unrecognized `fill`/`stroke` attribute token.
 /// * More than [`xenon_raster::scene::CUSTOM_POLYGON_MAX_POINTS`]
 ///   vertices or [`xenon_raster::scene::CUSTOM_POLYGON_MAX_CONTOURS`]
@@ -948,6 +945,29 @@ pub fn shape_path_kind(sp_pr_bag: &UnknownBag) -> PathKind {
 /// in this corpus emits, not a general XML parser.
 #[must_use]
 pub fn cust_geom_kind(sp_pr_bag: &UnknownBag, ext_emu: (i64, i64)) -> Option<PathKind> {
+    // **Spend the vertex budget on the shape that has to live in it.**
+    // `a:arcTo` is the one op whose vertex cost is a free parameter --
+    // an arc can be flattened to any number of chords -- and
+    // `CUSTOM_ARC_STEPS_60K` lists the steps worth offering, finest
+    // first. Taking the first that fits gives a two-arc shape a smooth
+    // outline and a twelve-arc shape a coarser but still *drawn* one,
+    // where any single fixed step would either facet the simple shapes
+    // or drop the complex ones to a bounding box. A shape with no
+    // `a:arcTo` at all is unaffected: its vertex count does not depend on
+    // the step, so the first attempt either fits or nothing will.
+    CUSTOM_ARC_STEPS_60K
+        .iter()
+        .find_map(|&step| cust_geom_kind_at_arc_step(sp_pr_bag, ext_emu, step))
+}
+
+/// [`cust_geom_kind`] at one fixed `a:arcTo` chord step, in 60000ths of
+/// a degree. Every rejection reason in `cust_geom_kind`'s own doc
+/// comment applies here; only the vertex-budget one depends on `step`.
+fn cust_geom_kind_at_arc_step(
+    sp_pr_bag: &UnknownBag,
+    ext_emu: (i64, i64),
+    arc_step_60k: i32,
+) -> Option<PathKind> {
     let cust_geom_bytes = sp_pr_bag
         .entries()
         .iter()
@@ -1160,6 +1180,7 @@ pub fn cust_geom_kind(sp_pr_bag: &UnknownBag, ext_emu: (i64, i64)) -> Option<Pat
             } else if name_rest.starts_with("lnTo")
                 || name_rest.starts_with("cubicBezTo")
                 || name_rest.starts_with("quadBezTo")
+                || name_rest.starts_with("arcTo")
             {
                 if !open {
                     return None; // a draw op with no current point.
@@ -1197,6 +1218,30 @@ pub fn cust_geom_kind(sp_pr_bag: &UnknownBag, ext_emu: (i64, i64)) -> Option<Pat
                         cur_len += CUSTOM_CURVE_CHORDS as usize;
                     }
                     idx = after;
+                } else if name_rest.starts_with("arcTo") {
+                    // `<a:arcTo wR= hR= stAng= swAng=/>` is attribute-only
+                    // -- no `a:pt` children at all -- and every one of its
+                    // four values is an `ST_AdjAngle`/`ST_AdjCoordinate`,
+                    // so each resolves through `Guides::operand` exactly
+                    // like a point coordinate. 275 of this corpus's 393
+                    // `stAng` values are guide names rather than literals,
+                    // so that shared reader is not an optimisation here,
+                    // it is the only thing that makes most arcs resolvable.
+                    let attr = |name: &str| -> Option<i64> {
+                        guides.operand(&extract_own_attr(body, tag_start, name)?)
+                    };
+                    let (wr, hr) = (attr("wR")?, attr("hR")?);
+                    let (st, sw) = (attr("stAng")?, attr("swAng")?);
+                    let (st, sw) = (i32::try_from(st).ok()?, i32::try_from(sw).ok()?);
+                    let arc = arc_to_points_emu(wr, hr, st, sw, p0, arc_step_60k);
+                    if arc.is_empty() {
+                        return None; // degenerate radii: fail the shape, do not fake a chord
+                    }
+                    for pt in arc {
+                        pts.push((pt, to_frac(pt)?));
+                        cur_len += 1;
+                    }
+                    idx = tag_start + 3;
                 } else {
                     let ([c, p2], after) =
                         read_op_pts::<2>(body, tag_start, "quadBezTo", &guides)?;
@@ -1241,27 +1286,22 @@ pub fn cust_geom_kind(sp_pr_bag: &UnknownBag, ext_emu: (i64, i64)) -> Option<Pat
         return None;
     }
 
-    // **The seam with Group 1's `ring_contours`.** A sub-path that both
-    // fills *and* carries more than one contour is a genuine hole: its
-    // contours must reach the rasterizer as sub-paths of ONE path so
-    // nonzero winding can cancel them, which is `fill_quad_polygon_multi`
-    // -- built on `fleet/group1`, not present on this branch. Rejecting
-    // such a shape leaves it on the honest `Rect` fallback it already
-    // had; painting its contours independently instead would fill the
-    // hole solid, which is a plausible wrong answer. Eight `actionButton*`
-    // presets are held back by exactly this and light up when that
-    // primitive lands.
-    for sub_ix in 0..subpaths.len() {
-        #[allow(clippy::cast_possible_truncation)]
-        let sub = sub_ix as u8;
-        let filled = contours
-            .iter()
-            .filter(|c| c.sub == sub && c.fill != PathFillMode::None)
-            .count();
-        if filled > 1 {
-            return None;
-        }
-    }
+    // **The seam with `ring_contours`, now closed.** A sub-path that
+    // both fills *and* carries more than one contour is a genuine hole:
+    // its contours must reach the rasterizer as sub-paths of ONE path so
+    // nonzero winding can cancel them. That primitive is
+    // `xenon_raster::backend::RasterBackend::fill_quad_polygon_multi`,
+    // and while it was absent this producer rejected such shapes rather
+    // than let the painter fill the hole solid -- a plausible wrong
+    // answer being worse than an honest bounding box.
+    //
+    // It is present now, and `crate::render`'s `CustomPolygon` arm
+    // routes a multi-filled sub-path through it, so the rejection is
+    // gone. What it was costing: eight `actionButton*` presets, and the
+    // `custGeom` half of
+    // `Test_Examples/pptx/lo_oox_tdf144742_funnel.pptx`, whose whole
+    // point as a fixture is that PowerPoint draws it identically to the
+    // `funnel` **preset** beside it.
 
     // `pts` is already in x100_000 fractions -- converted per point
     // against its own sub-path's box, which is the whole point of
@@ -3510,14 +3550,25 @@ mod tests {
     /// `cust_geom_kind_defaults_an_absent_path_box_to_the_shape_extent`.
     #[test]
     fn cust_geom_kind_rejects_out_of_scope_geometry_to_the_rect_fallback() {
-        // `a:arcTo` is the one curve op still out of scope: it needs the
-        // ellipse-arc machinery built on `fleet/group1`, which is not on
-        // this branch. `cubicBezTo`/`quadBezTo` DO resolve now -- see
-        // `cust_geom_kind_flattens_a_cubic_bezier_into_measured_chords`.
-        let arc = bag_with(
-            br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:arcTo wR="5" hR="5" stAng="0" swAng="5400000"/></a:path></a:pathLst></a:custGeom>"#,
+        // `a:arcTo` is no longer out of scope -- see
+        // `cust_geom_kind_sweeps_an_arc_to_onto_its_own_ellipse`. What
+        // remains out of scope is any op this walker does not recognise
+        // at all, which must fail the shape rather than be skipped.
+        let unknown_op = bag_with(
+            br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:wobbleTo><a:pt x="5" y="5"/></a:wobbleTo></a:path></a:pathLst></a:custGeom>"#,
         );
-        assert_eq!(cust_geom_kind(&arc, (914400, 914400)), None, "arcTo is out of scope");
+        assert_eq!(
+            cust_geom_kind(&unknown_op, (914400, 914400)),
+            None,
+            "an unrecognised path op fails the shape, never silently skipped"
+        );
+
+        // Degenerate arc radii fail the shape rather than fabricating a
+        // chord across the gap.
+        let flat_arc = bag_with(
+            br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:arcTo wR="0" hR="0" stAng="0" swAng="5400000"/></a:path></a:pathLst></a:custGeom>"#,
+        );
+        assert_eq!(cust_geom_kind(&flat_arc, (914400, 914400)), None, "zero radii");
 
         // A curve op whose `<a:pt>` count is wrong fails the shape rather
         // than borrowing the next op's first point -- which would produce
@@ -3532,20 +3583,28 @@ mod tests {
         );
 
         // A second *filled* `a:moveTo` inside ONE `<a:path>` is a real
-        // hole: nonzero winding has to cancel the two contours against
-        // each other, which needs the multi-contour fill built on
-        // `fleet/group1`. Rejecting leaves the honest `Rect` fallback;
-        // painting the contours independently instead would fill the hole
-        // solid, which is a plausible wrong answer. (Several `<a:path>`
-        // ELEMENTS are the opposite case and now resolve -- see
-        // `cust_geom_kind_reads_independent_sub_paths_as_separate_contours`.)
+        // hole. It used to be rejected here, because filling its contours
+        // independently would have filled the hole solid -- a plausible
+        // wrong answer -- and the nonzero-winding primitive that avoids
+        // that did not exist. It does now
+        // (`xenon_raster::backend::RasterBackend::fill_quad_polygon_multi`,
+        // routed from `crate::render`'s `CustomPolygon` arm), so this must
+        // resolve, and **both contours must report the same `sub`** --
+        // that is the whole signal the painter keys off to decide they
+        // share one winding path.
         let filled_hole = bag_with(
             br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:lnTo><a:pt x="10" y="10"/></a:lnTo><a:close/><a:moveTo><a:pt x="2" y="2"/></a:moveTo><a:lnTo><a:pt x="8" y="2"/></a:lnTo><a:lnTo><a:pt x="8" y="8"/></a:lnTo><a:close/></a:path></a:pathLst></a:custGeom>"#,
         );
+        let (_, hole_contours) =
+            unwrap_polygon(cust_geom_kind(&filled_hole, (914400, 914400)), "a hole");
+        assert_eq!(hole_contours.len(), 2, "outer ring plus hole");
         assert_eq!(
-            cust_geom_kind(&filled_hole, (914400, 914400)),
-            None,
-            "two filled contours in one <a:path> is a hole, not two shapes"
+            hole_contours[0].sub, hole_contours[1].sub,
+            "one <a:path> means one winding path, however many a:moveTo it has"
+        );
+        assert!(
+            hole_contours.iter().all(|c| c.fill == PathFillMode::Norm),
+            "both contours fill; that is what makes it a hole rather than an overlay"
         );
 
         // An unknown `ST_PathFillMode` / `ST_Boolean` token fails the
@@ -3829,6 +3888,52 @@ mod tests {
         );
     }
 
+    /// `a:arcTo` sweeps the ellipse it names, starting from the path's
+    /// current point, which ECMA places ON that ellipse at `stAng`.
+    ///
+    /// A quarter turn of a circle, chosen so the endpoint is exact and
+    /// hand-checkable: the current point `(200000,100000)` at `stAng=0`
+    /// puts the centre at `(100000,100000)`, and sweeping `+90 degrees`
+    /// must land on `(100000,200000)` -- straight down, a quarter of the
+    /// way round. Every intermediate vertex must sit on the circle too,
+    /// which is what catches a centre computed from the wrong end of the
+    /// sweep.
+    ///
+    /// **The box is 200000 units rather than 200 on purpose.** Vertices
+    /// are rounded to whole authored units, so on a 100-unit radius one
+    /// unit of rounding is a whole 1% of the radius and swamps the
+    /// property being tested; at 100000 it is 0.001% and what remains is
+    /// the arc geometry itself. (The fractions asserted below are
+    /// unchanged by the scaling -- they are fractions of the box.)
+    #[test]
+    fn cust_geom_kind_sweeps_an_arc_to_onto_its_own_ellipse() {
+        let bag = bag_with(
+            br#"<a:custGeom><a:pathLst><a:path w="200000" h="200000"><a:moveTo><a:pt x="200000" y="100000"/></a:moveTo><a:arcTo wR="100000" hR="100000" stAng="0" swAng="5400000"/><a:close/></a:path></a:pathLst></a:custGeom>"#,
+        );
+        let (pts, contours) = unwrap_polygon(cust_geom_kind(&bag, (200_000, 200_000)), "a quarter arc");
+        assert_eq!(contours.len(), 1);
+        let n = usize::from(contours[0].len);
+        assert!(n > 3, "a 90 degree sweep flattens to several chords, got {n}");
+        assert_eq!(pts[0], (100_000, 50_000), "the authored start point");
+        assert_eq!(
+            pts[n - 1],
+            (50_000, 100_000),
+            "a +90 degree sweep from angle 0 lands a quarter turn on"
+        );
+        // Every vertex on the circle of radius 100 centred at (100,100),
+        // in x100_000 fractions of the 200-unit box: centre (50_000,
+        // 50_000), radius 50_000.
+        for &(x, y) in &pts[..n] {
+            let (dx, dy) = (i64::from(x) - 50_000, i64::from(y) - 50_000);
+            let r2 = dx * dx + dy * dy;
+            let want = 50_000i64 * 50_000;
+            assert!(
+                (r2 - want).abs() < want / 500,
+                "vertex ({x},{y}) is not on the arc's own circle"
+            );
+        }
+    }
+
     /// **The quadratic-to-cubic degree elevation is EXACT.** This pins
     /// that as a property, not a hope: the flattened `quadBezTo` vertices
     /// must equal the quadratic Bernstein form `u^2 p0 + 2ut c + t^2 p2`
@@ -4025,16 +4130,33 @@ mod tests {
         assert_eq!(pts[1], (75_000, 0), "adj=75000 -> x1 = 3w/4");
     }
 
-    /// A guide list this evaluator cannot fully resolve (here `at2`, the
-    /// one B.9 op left unimplemented) must fail the **whole** shape to
-    /// the bounding box rather than resolving the points it happens to
-    /// understand -- a half-resolved outline would be silently wrong.
+    /// A guide list this evaluator cannot fully resolve must fail the
+    /// **whole** shape to the bounding box rather than resolving the
+    /// points it happens to understand -- a half-resolved outline would
+    /// be silently wrong.
+    ///
+    /// All seventeen ops B.9 actually defines are implemented now (`at2`,
+    /// which this test used to reach for, included), so the unresolvable
+    /// case has to be spelled with an op that does not exist. That is not
+    /// a weaker test: the property under test is the *whole-shape* fail,
+    /// not which op triggers it, and a made-up op reaches the identical
+    /// `_ => None` arm a future unimplemented one would.
     #[test]
     fn cust_geom_kind_falls_back_when_a_guide_formula_is_unsupported() {
         let bag = bag_with(
-            br#"<a:custGeom><a:gdLst><a:gd name="ang" fmla="at2 w h"/><a:gd name="x1" fmla="*/ w 1 2"/></a:gdLst><a:pathLst><a:path><a:moveTo><a:pt x="l" y="t"/></a:moveTo><a:lnTo><a:pt x="x1" y="t"/></a:lnTo><a:lnTo><a:pt x="l" y="b"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
+            br#"<a:custGeom><a:gdLst><a:gd name="ang" fmla="wobble w h"/><a:gd name="x1" fmla="*/ w 1 2"/></a:gdLst><a:pathLst><a:path><a:moveTo><a:pt x="l" y="t"/></a:moveTo><a:lnTo><a:pt x="x1" y="t"/></a:lnTo><a:lnTo><a:pt x="l" y="b"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
         );
         assert_eq!(cust_geom_kind(&bag, (1000, 600)), None);
+
+        // `at2` in particular must now RESOLVE, so this test cannot
+        // quietly go back to passing for the old reason.
+        let at2_bag = bag_with(
+            br#"<a:custGeom><a:gdLst><a:gd name="ang" fmla="at2 w h"/><a:gd name="x1" fmla="*/ w 1 2"/></a:gdLst><a:pathLst><a:path><a:moveTo><a:pt x="l" y="t"/></a:moveTo><a:lnTo><a:pt x="x1" y="t"/></a:lnTo><a:lnTo><a:pt x="l" y="b"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
+        );
+        assert!(
+            cust_geom_kind(&at2_bag, (1000, 600)).is_some(),
+            "at2 is implemented; only a genuinely unknown op fails the shape"
+        );
     }
 
     /// A point naming a guide nothing defines resolves nothing -- never

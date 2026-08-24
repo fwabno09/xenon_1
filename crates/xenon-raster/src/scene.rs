@@ -1800,11 +1800,27 @@ impl Default for CustomContour {
     }
 }
 
-/// [`PathKind::CustomPolygon`]'s fixed vertex capacity — enough for every
-/// straight-line freeform in the driving fixture (3–5 vertices each)
-/// with headroom, small enough that `PathKind` (stored per shape in
-/// plain `(ObjectId, PathKind)` tables) stays cheap to copy.
-pub const CUSTOM_POLYGON_MAX_POINTS: usize = 64;
+/// [`PathKind::CustomPolygon`]'s fixed vertex capacity — small enough
+/// that `PathKind` (stored per shape in plain `(ObjectId, PathKind)`
+/// tables) stays cheap to copy, large enough for the ops that actually
+/// reach it.
+///
+/// **Raised from 64 to 128 when `a:arcTo` landed, and the reason is
+/// arithmetic rather than taste.** 64 was measured against
+/// *straight-line* freeforms, which run 3–5 vertices each; it predates
+/// every curve op. A flattened curve is a different order of magnitude:
+/// a `cubicBezTo` is 8 vertices, and an `a:arcTo` is one per
+/// [`CUSTOM_ARC_STEP_60K`], so a single full turn is 32. The
+/// `custGeom` funnel in `Test_Examples/pptx/lo_oox_tdf144742_funnel.pptx`
+/// — three arcs totalling two full turns, plus a `lnTo` and two
+/// `moveTo`s — needs 68, and at 64 it fell back to a solid rectangle
+/// while PowerPoint drew a funnel.
+///
+/// This capacity is a **disclosure, not a truncation**: a shape needing
+/// more still falls back to its honest bounding box (the producer never
+/// emits an overflowing variant). Raising it can therefore only let more
+/// shapes resolve — it can never change one that already did.
+pub const CUSTOM_POLYGON_MAX_POINTS: usize = 128;
 
 /// [`PathKind::CustomPolygon`]'s fixed contour capacity.
 ///
@@ -2014,6 +2030,131 @@ fn ellipse_polar_radius(wr: f64, hr: f64, theta_60k: i32) -> f64 {
 /// [`ARC_MAX_STEP_60K`] states the bound.
 fn ellipse_arc_local(wr: f64, hr: f64, rx: f64, ry: f64, st_60k: i32, sw_60k: i32) -> Vec<(f32, f32)> {
     ellipse_arc_local_at(wr, hr, rx, ry, 0.0, 0.0, st_60k, sw_60k)
+}
+
+/// `a:arcTo`'s flattened vertices, in the authored `ST_Coordinate` space
+/// rather than the centered local frame — the entry point
+/// `xenon_core::shape_kind::cust_geom_kind` needs for a `custGeom` arc.
+///
+/// **Composes onto the same closed-form machinery every preset arc here
+/// already uses** ([`ellipse_arc_point`], [`arc_step_60k`]) rather than
+/// re-deriving it: same true-angle reading, same `sincos_60kdeg` table,
+/// same `sqrt`-only inverse (no `atan2`, no libm), same
+/// [`ARC_MAX_STEP_60K`] chord bound, so a `custGeom` arc and a preset arc
+/// of the same radii flatten to the same vertices.
+///
+/// **`stAng`/`swAng` are TRUE angles, not parametric ones.** The two
+/// readings coincide only at multiples of 90 degrees or on a circle, and
+/// this corpus is neither (44 of 118 literal `stAng` values are
+/// non-quarter, and only 130 of 393 arcs are circular), so the choice is
+/// observable. It is settled by the presets already landed here:
+/// `blockArc` feeds its user-facing `adj1` angle straight into
+/// [`ellipse_arc_local`]'s true-angle form and matches PowerPoint on
+/// non-square boxes — which it could not if `arcTo` consumed a
+/// parametric angle.
+///
+/// `from` is the path's current point, which ECMA places **on** the
+/// ellipse at `st_60k`; the centre is therefore `from` minus that
+/// angle's own offset. Returns the sweep's vertices **excluding** the
+/// start point (the caller already recorded it), so an `arcTo` extends a
+/// contour exactly the way an `a:lnTo` run does.
+#[must_use]
+pub fn arc_to_points_emu(
+    wr: i64,
+    hr: i64,
+    st_60k: i32,
+    sw_60k: i32,
+    from: (i64, i64),
+    step_60k: i32,
+) -> Vec<(i64, i64)> {
+    #[allow(clippy::cast_precision_loss)]
+    let (wrf, hrf) = (wr as f64, hr as f64);
+    if !(wrf > 0.0) || !(hrf > 0.0) {
+        return Vec::new(); // degenerate radii: no arc to draw
+    }
+    // The radius vector at true angle `theta`, in authored units.
+    // `ellipse_arc_point`'s own closed form with `rx = wr`, `ry = hr`:
+    // both components share `wr * hr / m`, so this is that same value
+    // written without the intermediate normalisation.
+    let offset = |theta_60k: i32| -> (f64, f64) {
+        let (sin_fx, cos_fx) = sincos_60kdeg(theta_60k);
+        #[allow(clippy::cast_precision_loss)]
+        let inv = 1.0 / FX_ONE as f64;
+        #[allow(clippy::cast_precision_loss)]
+        let (s, c) = (sin_fx as f64 * inv, cos_fx as f64 * inv);
+        let (ux, uy) = (hrf * c, wrf * s);
+        let m = (ux * ux + uy * uy).sqrt();
+        if m > 0.0 {
+            let k = wrf * hrf / m;
+            (k * c, k * s)
+        } else {
+            (0.0, 0.0)
+        }
+    };
+
+    let (sx, sy) = offset(st_60k);
+    #[allow(clippy::cast_precision_loss)]
+    let (cx, cy) = (from.0 as f64 - sx, from.1 as f64 - sy);
+
+    let step = step_60k.max(TABLE_STEP_60K);
+    let span = sw_60k.saturating_abs();
+    let sign = if sw_60k < 0 { -1 } else { 1 };
+    let n = (span / step + i32::from(span % step != 0)).max(1);
+    let mut out = Vec::with_capacity(usize::try_from(n).unwrap_or(0));
+    for k in 1..=n {
+        // The last vertex lands exactly on the sweep's end rather than on
+        // the last whole step -- the same rule `ellipse_arc_local_at`
+        // states, so a following `a:lnTo` starts where the file says.
+        let advanced = k.saturating_mul(step).min(span);
+        let (dx, dy) = offset(st_60k.saturating_add(sign * advanced));
+        out.push((round_f64_emu(cx + dx), round_f64_emu(cy + dy)));
+    }
+    out
+}
+
+/// The chord steps [`arc_to_points_emu`] is offered for a `custGeom`
+/// arc, **finest first**, in 60000ths of a degree — `5.625°`, `7.5°`,
+/// `11.25°`, `15°`, `22.5°`, i.e. 16, 12, 8, 6 and 4 chords per quarter
+/// turn.
+///
+/// **Why a list and not a constant.** A preset arc is tessellated at
+/// paint time and can spend as many vertices as it likes, so it takes
+/// [`ARC_MAX_STEP_60K`]'s `3°` bound. A `custGeom` arc has to fit, with
+/// every other op in its shape, inside [`CUSTOM_POLYGON_MAX_POINTS`] —
+/// and an overflowing shape is not drawn coarsely, it is not drawn at
+/// all and falls back to its bounding box. At `3°` a single full-circle
+/// `a:arcTo` is 120 vertices on its own, so one fixed fine step would
+/// mean no arc-heavy `custGeom` ever resolves; one fixed coarse step
+/// would facet the simple shapes that could easily have afforded better.
+/// `xenon_core::shape_kind::cust_geom_kind` therefore walks this list and
+/// keeps the **first** step whose flattening fits, so every shape gets
+/// the best density it can afford and complexity costs smoothness
+/// instead of costing the whole shape.
+///
+/// **Bounded, not asserted:** a chord's deviation from the true ellipse
+/// is at most `Rmax·(1 − cos(step/2))`, which over this list runs
+/// `0.0012·Rmax` to `0.019·Rmax`. The largest arc in this corpus has
+/// `Rmax ≈ 180px` at scale 1.0, so the finest step holds it inside
+/// `0.22px` and even the coarsest inside `3.4px` — and a shape only
+/// reaches the coarse end by having many arcs, which in this corpus
+/// means many *small* ones.
+///
+/// Unlike [`arc_step_60k`] these do not tighten with eccentricity. That
+/// scaling would double the chord count on the 2:1 ellipses this corpus
+/// actually contains, and the `Rmax` bound above already holds
+/// regardless of the ratio.
+pub const CUSTOM_ARC_STEPS_60K: [i32; 5] = [337_500, 450_000, 675_000, 900_000, 1_350_000];
+
+/// Round one arc vertex to a whole authored unit, half away from zero —
+/// the same rule `xenon_layout::math::round_emu` applies, expressed for a
+/// value that is already a `f64` because the arc's own closed form is.
+#[allow(clippy::cast_possible_truncation)]
+fn round_f64_emu(v: f64) -> i64 {
+    if v >= 0.0 {
+        (v + 0.5).floor() as i64
+    } else {
+        (v - 0.5).ceil() as i64
+    }
 }
 
 /// [`ellipse_arc_local`] for an arc whose ellipse is **not** centered on
@@ -7684,20 +7825,35 @@ mod tests {
                 "{bad} vertices cannot make a polygon"
             );
         }
+        #[allow(clippy::cast_possible_truncation)]
+        let past_capacity = (CUSTOM_POLYGON_MAX_POINTS + 1) as u8;
         assert_eq!(
-            PathKind::custom_polygon_single(pts, 65),
+            PathKind::custom_polygon_single(pts, past_capacity),
             None,
-            "a count past the measured capacity is rejected, not truncated"
+            "a count past the declared capacity is rejected, not truncated"
         );
     }
 
-    /// The two capacities are the *measured* catalogue maxima, and the
-    /// contour table must be able to describe a point list that fills the
-    /// vertex array. A regression here means someone rounded a bound.
+    /// The contour table must be able to describe a point list that fills
+    /// the vertex array, and both capacities must stay in the range their
+    /// `u8` descriptors can address.
+    ///
+    /// **These are declared capacities, not measured maxima**, and the
+    /// difference matters: the vertex bound was 64 while only
+    /// straight-line freeforms reached this type, and flattened curves
+    /// (a `cubicBezTo` is 8 vertices, a full `a:arcTo` turn up to 64)
+    /// made that undersized. Overflow is a disclosed fallback to the
+    /// bounding box, never truncation, so raising the bound can only
+    /// admit shapes that used to be dropped.
     #[test]
-    fn custom_polygon_capacities_stay_the_measured_catalogue_maxima() {
-        assert_eq!(CUSTOM_POLYGON_MAX_POINTS, 64);
+    fn custom_polygon_capacities_stay_addressable_by_their_descriptors() {
+        assert_eq!(CUSTOM_POLYGON_MAX_POINTS, 128);
         assert_eq!(CUSTOM_POLYGON_MAX_CONTOURS, 11);
+        assert!(
+            CUSTOM_POLYGON_MAX_POINTS <= usize::from(u8::MAX),
+            "CustomContour::len is a u8, so no single contour may be \
+             longer than it can count"
+        );
         assert!(
             CUSTOM_POLYGON_MAX_CONTOURS * 2 <= CUSTOM_POLYGON_MAX_POINTS,
             "the smallest contour the producer emits is a 2-vertex \
