@@ -4189,11 +4189,12 @@ pub struct GradientFill {
 /// each needing genuinely different device-space geometry than a linear
 /// axis, not just a different formula -- deferred): `None` when there is
 /// no `a:gradFill` at all, its `a:gsLst` has fewer than two parseable
-/// stops (a gradient needs at least two colors to interpolate between;
-/// spec05.tex's own edge-case table separately states "gradient with 1
-/// stop -> solid fill of that stop", a real but rare authoring pattern
-/// this slice does not special-case), or it uses `a:path` instead of
-/// `a:lin`.
+/// stops (a gradient needs at least two colors to interpolate between --
+/// see [`shape_grad_fill_single_stop`] for the exactly-one-stop case,
+/// spec05.tex's own edge-case table: "gradient with 1 stop -> solid fill
+/// of that stop"; [`resolve_shape_gradient_fill`] is what actually wires
+/// that fallback in, not this function, which stays exactly this narrow),
+/// or it uses `a:path` instead of `a:lin`.
 #[must_use]
 pub fn shape_grad_fill(sp_pr_bag: &UnknownBag) -> Option<GradientFill> {
     let grad_bytes = sp_pr_bag
@@ -4209,27 +4210,23 @@ pub fn shape_grad_fill(sp_pr_bag: &UnknownBag) -> Option<GradientFill> {
     })
 }
 
-/// Shared by [`shape_grad_fill`] (a shape's own `p:spPr/a:gradFill` span)
-/// and [`grad_style_entry_stops_and_angle`] (a theme `a:fillStyleLst`
-/// entry's own span) -- both are `<a:gradFill>...<a:gsLst>...</a:gsLst>
-/// <a:lin ang="..."/>...</a:gradFill>`-shaped, so the "walk every `a:gs`
-/// child, then find `a:lin@ang`" scan is identical either way; only
-/// *where* the source span comes from differs. `None` under the same
-/// conditions [`shape_grad_fill`]'s own doc comment states (fewer than
-/// two parseable stops, or `a:path` instead of `a:lin`).
 /// Walk `text`'s own `a:gsLst` child (any `<a:gradFill>...</a:gradFill>`-
 /// shaped span, whichever shade-path sibling follows it) and collect
-/// every parseable `a:gs` stop, in document order, unsorted -- shared by
-/// [`parse_gs_lst_and_lin`] (the `a:lin` axis) and [`shape_path_grad_fill`]
-/// (the `a:path` axis, below): `a:gsLst`'s own grammar is identical either
-/// way, only what follows it differs. `None` when there is no `a:gsLst`
-/// at all, or fewer than two stops parse (a gradient needs at least two
-/// colors to interpolate between -- see [`shape_grad_fill`]'s own doc
-/// comment for the "1 stop -> solid fill" edge case this module does not
-/// special-case).
-fn parse_gs_lst(text: &str) -> Option<Vec<GradientStop>> {
-    let gs_lst_start = find_tag_start(text, "gsLst")?;
-    let gs_lst_end = find_tag_close(text, gs_lst_start, "gsLst")?;
+/// every parseable `a:gs` stop, in document order, unsorted, **with no
+/// minimum-count filtering at all** -- every caller applies its own stop-
+/// count contract afterward ([`parse_gs_lst`]'s `>= 2`,
+/// [`shape_grad_fill_single_stop`]'s `== 1`), so the one real walk (tag
+/// matching, `@pos` parsing, color-ref extraction) cannot silently drift
+/// out of sync between them. `Vec::new()` when there is no `a:gsLst` at
+/// all -- same "absent means empty, not an error" posture as an
+/// already-empty one.
+fn parse_gs_lst_stops(text: &str) -> Vec<GradientStop> {
+    let Some(gs_lst_start) = find_tag_start(text, "gsLst") else {
+        return Vec::new();
+    };
+    let Some(gs_lst_end) = find_tag_close(text, gs_lst_start, "gsLst") else {
+        return Vec::new();
+    };
     let mut rest = &text[gs_lst_start..gs_lst_end];
     let mut stops = Vec::new();
     while let Some(gs_start) = find_tag_start(rest, "gs") {
@@ -4244,6 +4241,21 @@ fn parse_gs_lst(text: &str) -> Option<Vec<GradientStop>> {
         }
         rest = &rest[gs_end..];
     }
+    stops
+}
+
+/// Shared by [`shape_grad_fill`] (a shape's own `p:spPr/a:gradFill` span)
+/// and [`grad_style_entry_stops_and_angle`] (a theme `a:fillStyleLst`
+/// entry's own span) -- both are `<a:gradFill>...<a:gsLst>...</a:gsLst>
+/// <a:lin ang="..."/>...</a:gradFill>`-shaped, so the "walk every `a:gs`
+/// child, then find `a:lin@ang`" scan is identical either way; only
+/// *where* the source span comes from differs. `None` under the same
+/// conditions [`shape_grad_fill`]'s own doc comment states (fewer than
+/// two parseable stops, or `a:path` instead of `a:lin`). [`parse_gs_lst_stops`]
+/// is the shared raw walk; this function is that walk's own `>= 2`
+/// contract.
+fn parse_gs_lst(text: &str) -> Option<Vec<GradientStop>> {
+    let stops = parse_gs_lst_stops(text);
     if stops.len() < 2 {
         return None;
     }
@@ -4259,35 +4271,97 @@ fn parse_gs_lst_and_lin(text: &str) -> Option<(Vec<GradientStop>, i64)> {
     Some((stops, angle_60000ths))
 }
 
+/// spec05.tex's own edge-cases table, quoted directly: "Gradient with 1
+/// stop | solid fill of that stop | ---". [`shape_grad_fill`] itself
+/// requires `>= 2` stops (a real interpolation needs two colors) and is
+/// `None` for this case by construction; [`resolve_shape_gradient_fill`]
+/// consults this function only *after* [`shape_grad_fill`] has already
+/// failed, so "exactly one parseable stop" here can never double-handle a
+/// `>= 2`-stop gradient (that path already succeeded, and this one is
+/// never reached). Returns the one stop plus the direct element's own
+/// `a:lin@ang` (defaulting to `0`, same ECMA default [`parse_gs_lst_and_lin`]
+/// applies). `None` when: there is no direct `a:gradFill` at all; it is
+/// `a:path`-shaped rather than `a:lin` (same narrow scope [`shape_grad_fill`]'s
+/// own doc comment draws); or its `a:gsLst` parses to zero stops (a
+/// genuinely empty/absent stop list is [`resolve_shape_gradient_fill_full`]'s
+/// own "empty-`gsLst` partial override" situation, not this edge case) or
+/// to two-or-more (already [`shape_grad_fill`]'s own case, unreachable
+/// here in practice).
+fn shape_grad_fill_single_stop(sp_pr_bag: &UnknownBag) -> Option<(GradientStop, i64)> {
+    let grad_bytes = sp_pr_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"gradFill".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    let text = std::str::from_utf8(grad_bytes).ok()?;
+    let lin_start = find_tag_start(text, "lin")?; // a:path: out of this fix's scope, same as shape_grad_fill
+    let angle_60000ths: i64 = extract_own_attr(text, lin_start, "ang")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    match parse_gs_lst_stops(text).as_slice() {
+        [only] => Some((only.clone(), angle_60000ths)),
+        _ => None,
+    }
+}
+
 /// Fully resolve a shape's `a:gradFill` ([`shape_grad_fill`]): every
 /// stop's base color reference resolved through [`resolve_fill_color_ref`]
 /// and [`apply_color_transforms`] (the same two-step every other color
 /// resolver in this module uses), then sorted by `pos` (a stable sort,
-/// preserving document order on ties -- spec05.tex's own step 1). `None`
-/// if [`shape_grad_fill`] itself returns `None`, or any stop's base color
-/// fails to resolve (e.g. an unmapped `schemeClr` slot).
+/// preserving document order on ties -- spec05.tex's own step 1).
+///
+/// **spec05.tex's own edge case, now handled here**: when [`shape_grad_fill`]
+/// itself returns `None` because the direct element's own `a:gsLst`
+/// parsed to *exactly* one stop, [`shape_grad_fill_single_stop`] resolves
+/// that one stop's color and this function represents "solid fill of that
+/// stop" as a **degenerate two-identical-stop gradient** (`pos` 0 and
+/// 100000, both that one color) rather than a new one-stop
+/// [`ResolvedGradient`] shape: every existing `>= 2`-stop consumer
+/// downstream keeps its invariant unchanged (`xenon_layout::color::
+/// densify_gradient_stops`'s own `assert!(stops.len() >= 2, ...)` most
+/// concretely -- a one-stop [`ResolvedGradient`] reaching that function
+/// unmodified would panic, not just under-render), and a gradient whose
+/// every stop shares one color paints pixel-identically to a true solid
+/// fill by construction (linear interpolation between two identical
+/// colors is that color, everywhere). `None` if neither path resolves, or
+/// any stop's base color fails to resolve (e.g. an unmapped `schemeClr`
+/// slot).
 #[must_use]
 pub fn resolve_shape_gradient_fill(
     sp_pr_bag: &UnknownBag,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
 ) -> Option<ResolvedGradient> {
-    let grad = shape_grad_fill(sp_pr_bag)?;
-    let mut stops: Vec<ResolvedGradientStop> = grad
-        .stops
-        .iter()
-        .map(|s| {
-            let rgb = resolve_fill_color_ref(&s.fill.base, clr_map, scheme)?;
-            Some(ResolvedGradientStop {
-                pos: s.pos,
-                color: apply_color_transforms((rgb.r, rgb.g, rgb.b), &s.fill.transforms),
+    if let Some(grad) = shape_grad_fill(sp_pr_bag) {
+        let mut stops: Vec<ResolvedGradientStop> = grad
+            .stops
+            .iter()
+            .map(|s| {
+                let rgb = resolve_fill_color_ref(&s.fill.base, clr_map, scheme)?;
+                Some(ResolvedGradientStop {
+                    pos: s.pos,
+                    color: apply_color_transforms((rgb.r, rgb.g, rgb.b), &s.fill.transforms),
+                })
             })
-        })
-        .collect::<Option<Vec<_>>>()?;
-    stops.sort_by_key(|s| s.pos);
+            .collect::<Option<Vec<_>>>()?;
+        stops.sort_by_key(|s| s.pos);
+        return Some(ResolvedGradient {
+            stops,
+            angle_60000ths: grad.angle_60000ths,
+        });
+    }
+    let (stop, angle_60000ths) = shape_grad_fill_single_stop(sp_pr_bag)?;
+    let rgb = resolve_fill_color_ref(&stop.fill.base, clr_map, scheme)?;
+    let color = apply_color_transforms((rgb.r, rgb.g, rgb.b), &stop.fill.transforms);
     Some(ResolvedGradient {
-        stops,
-        angle_60000ths: grad.angle_60000ths,
+        stops: vec![
+            ResolvedGradientStop { pos: 0, color },
+            ResolvedGradientStop {
+                pos: 100_000,
+                color,
+            },
+        ],
+        angle_60000ths,
     })
 }
 
@@ -6758,9 +6832,90 @@ mod tests {
         assert_eq!(
             shape_grad_fill(&one_stop),
             None,
-            "spec05.tex's own edge case (1 stop = solid) is a deliberately \
-             unhandled rare pattern this slice leaves unresolved"
+            "shape_grad_fill's own >= 2-stop path stays exactly this narrow \
+             -- resolve_shape_gradient_fill is where spec05.tex's own \
+             'gradient with 1 stop -> solid fill' edge case actually \
+             resolves, via shape_grad_fill_single_stop, tested separately"
         );
+    }
+
+    #[test]
+    fn shape_grad_fill_single_stop_reads_the_one_stop_and_its_own_angle() {
+        let bag = bag_with(
+            concat!(
+                r#"<a:gradFill><a:gsLst>"#,
+                r#"<a:gs pos="0"><a:srgbClr val="4472C4"/></a:gs>"#,
+                r#"</a:gsLst><a:lin ang="2700000"/></a:gradFill>"#,
+            )
+            .as_bytes(),
+        );
+        let (stop, angle) = shape_grad_fill_single_stop(&bag).expect("exactly one stop resolves");
+        assert_eq!(stop.pos, 0);
+        assert_eq!(
+            stop.fill.base,
+            FillColorRef::Srgb(Rgb {
+                r: 0x44,
+                g: 0x72,
+                b: 0xC4
+            })
+        );
+        assert_eq!(angle, 2_700_000);
+    }
+
+    #[test]
+    fn shape_grad_fill_single_stop_defaults_angle_to_zero_when_lin_has_no_ang() {
+        let bag = bag_with(
+            concat!(
+                r#"<a:gradFill><a:gsLst>"#,
+                r#"<a:gs pos="50000"><a:srgbClr val="000000"/></a:gs>"#,
+                r#"</a:gsLst><a:lin/></a:gradFill>"#,
+            )
+            .as_bytes(),
+        );
+        let (_, angle) = shape_grad_fill_single_stop(&bag).expect("resolves");
+        assert_eq!(angle, 0);
+    }
+
+    #[test]
+    fn shape_grad_fill_single_stop_none_for_absent_gradfill() {
+        assert_eq!(shape_grad_fill_single_stop(&UnknownBag::new()), None);
+    }
+
+    #[test]
+    fn shape_grad_fill_single_stop_none_for_two_or_more_stops() {
+        // Already shape_grad_fill's own case -- this function must not
+        // also match it (the two are mutually exclusive by construction
+        // in resolve_shape_gradient_fill, but this pins the underlying
+        // fact directly, not just the caller-side ordering).
+        let bag = bag_with(
+            concat!(
+                r#"<a:gradFill><a:gsLst>"#,
+                r#"<a:gs pos="0"><a:srgbClr val="000000"/></a:gs>"#,
+                r#"<a:gs pos="100000"><a:srgbClr val="FFFFFF"/></a:gs>"#,
+                r#"</a:gsLst><a:lin ang="0"/></a:gradFill>"#,
+            )
+            .as_bytes(),
+        );
+        assert_eq!(shape_grad_fill_single_stop(&bag), None);
+    }
+
+    #[test]
+    fn shape_grad_fill_single_stop_none_for_zero_stops_or_a_path_gradient() {
+        let empty_gs_lst = bag_with(
+            concat!(r#"<a:gradFill><a:gsLst>"#, r#"</a:gsLst><a:lin ang="0"/></a:gradFill>"#)
+                .as_bytes(),
+        );
+        assert_eq!(shape_grad_fill_single_stop(&empty_gs_lst), None);
+
+        let path_shaped = bag_with(
+            concat!(
+                r#"<a:gradFill><a:gsLst>"#,
+                r#"<a:gs pos="0"><a:srgbClr val="000000"/></a:gs>"#,
+                r#"</a:gsLst><a:path path="circle"><a:fillToRect l="50000" t="50000" r="50000" b="50000"/></a:path></a:gradFill>"#,
+            )
+            .as_bytes(),
+        );
+        assert_eq!(shape_grad_fill_single_stop(&path_shaped), None);
     }
 
     #[test]
@@ -6823,6 +6978,82 @@ mod tests {
                 r#"<a:gradFill><a:gsLst>"#,
                 r#"<a:gs pos="0"><a:schemeClr val="notAScheme"/></a:gs>"#,
                 r#"<a:gs pos="100000"><a:srgbClr val="FFFFFF"/></a:gs>"#,
+                r#"</a:gsLst><a:lin ang="0"/></a:gradFill>"#,
+            )
+            .as_bytes(),
+        );
+        assert_eq!(resolve_shape_gradient_fill(&bag, &map, &scheme), None);
+    }
+
+    /// spec05.tex's own edge-cases table, quoted verbatim in this module's
+    /// own doc comments: "Gradient with 1 stop | solid fill of that stop".
+    /// A direct `a:gradFill` whose `a:gsLst` authors exactly one `a:gs`
+    /// must resolve (not `None`, the pre-fix behavior) as a degenerate
+    /// two-identical-stop gradient -- both stops the single authored
+    /// color, spanning the full `[0, 100000]` range -- so every downstream
+    /// consumer (which all assume `>= 2` stops, most concretely
+    /// `xenon_layout::color::densify_gradient_stops`'s own
+    /// `assert!(stops.len() >= 2, ...)`) paints it pixel-identically to a
+    /// true solid fill without needing its own special case.
+    #[test]
+    fn resolve_shape_gradient_fill_resolves_a_single_stop_as_a_degenerate_solid_gradient() {
+        let (scheme, map) = scheme_and_map(); // accent1 = 4472C4
+        let bag = bag_with(
+            concat!(
+                r#"<a:gradFill><a:gsLst>"#,
+                r#"<a:gs pos="0"><a:schemeClr val="accent1"/></a:gs>"#,
+                r#"</a:gsLst><a:lin ang="5400000"/></a:gradFill>"#,
+            )
+            .as_bytes(),
+        );
+        let grad = resolve_shape_gradient_fill(&bag, &map, &scheme)
+            .expect("a 1-stop gradFill must now resolve, per spec05.tex's own edge case");
+        assert_eq!(grad.angle_60000ths, 5_400_000);
+        assert_eq!(
+            grad.stops.len(),
+            2,
+            "represented as two stops so no downstream >= 2 invariant breaks"
+        );
+        assert_eq!(grad.stops[0].pos, 0);
+        assert_eq!(grad.stops[1].pos, 100_000);
+        let want = (0x44, 0x72, 0xC4);
+        for (i, stop) in grad.stops.iter().enumerate() {
+            assert_eq!(
+                (stop.color.r, stop.color.g, stop.color.b),
+                want,
+                "both synthesized stops (index {i}) must carry the one \
+                 authored color, not some other/default value"
+            );
+        }
+        // The very invariant this fix protects, exercised directly: this
+        // must not panic.
+        let dense = xenon_layout::color::densify_gradient_stops(&grad.stops, 8);
+        assert!(dense.iter().all(|s| (s.color.r, s.color.g, s.color.b) == want));
+    }
+
+    #[test]
+    fn resolve_shape_gradient_fill_still_none_for_a_zero_stop_gradfill() {
+        let (scheme, map) = scheme_and_map();
+        let bag = bag_with(
+            concat!(r#"<a:gradFill><a:gsLst>"#, r#"</a:gsLst><a:lin ang="0"/></a:gradFill>"#)
+                .as_bytes(),
+        );
+        assert_eq!(
+            resolve_shape_gradient_fill(&bag, &map, &scheme),
+            None,
+            "an empty gsLst is a different, already-handled situation \
+             (resolve_shape_gradient_fill_full's own partial-override \
+             path), not the 1-stop edge case"
+        );
+    }
+
+    #[test]
+    fn resolve_shape_gradient_fill_single_stop_none_when_its_color_fails_to_resolve() {
+        let (scheme, map) = scheme_and_map();
+        let bag = bag_with(
+            concat!(
+                r#"<a:gradFill><a:gsLst>"#,
+                r#"<a:gs pos="0"><a:schemeClr val="notAScheme"/></a:gs>"#,
                 r#"</a:gsLst><a:lin ang="0"/></a:gradFill>"#,
             )
             .as_bytes(),
