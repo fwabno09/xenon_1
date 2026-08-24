@@ -1218,6 +1218,7 @@ pub fn resolve_slide_scene_with_theme(
                 slide_w,
                 slide_h,
                 presentation_raw,
+                &xml_limits,
             ) {
                 // Layout shapes paint behind the slide's own (but the
                 // master block below will prepend still further back).
@@ -1285,6 +1286,7 @@ pub fn resolve_slide_scene_with_theme(
                 slide_w,
                 slide_h,
                 presentation_raw,
+                &xml_limits,
             ) {
                 // Master shapes paint first (furthest back): prepend to
                 // the slide's own already-resolved geometry, preserving
@@ -1665,6 +1667,7 @@ fn resolve_inherited_background_shapes(
     slide_w_emu: i64,
     slide_h_emu: i64,
     presentation_raw: Option<&RawTree>,
+    xml_limits: &XmlLimits,
 ) -> Option<InheritedBackgroundShapes> {
     let bg_shapes: Vec<ShapeNode> = tree
         .shapes
@@ -1737,6 +1740,32 @@ fn resolve_inherited_background_shapes(
     let paragraph_bullets =
         resolve_slide_paragraph_bullets_with_chain(&bg_tree, None, chain_master, None);
     let mut images = resolve_slide_images(&bg_tree, package, part_name);
+
+    // The legacy-VML OLE-preview escape hatch, for the tier's OWN part --
+    // the exact sibling call `resolve_slide_scene_with_theme` makes for
+    // the slide's own tree, which this tier was missing entirely.
+    //
+    // An OLE `p:graphicFrame` composited from a LAYOUT or MASTER resolves
+    // its `vmlDrawing` relationship through that layout/master part's own
+    // `.rels`, never the slide's -- `part_name` here is already this
+    // tier's part, so the same function does the right thing unchanged.
+    // Without this the tier contributed the frame's `ObjectId` to
+    // `ole_objects` (so `paint_scene` painted
+    // `xenon_raster::placeholder::ole_object_placeholder`'s diagnostic
+    // grid) but never any bytes for it to prefer instead.
+    //
+    // Real fixture: `Test_Examples/pptx/poi_alterman_security.pptx`
+    // slide1 authors NO picture, OLE frame or control of its own at all
+    // -- its FPKIPA logo and its watermark are both OLE frames in
+    // `slideLayout1.xml`, whose own rels part links `ppt/drawings/
+    // vmlDrawing2.vml` -> `ppt/media/image2.png`/`image1.png`. Both
+    // painted as the blue placeholder grid before this call existed.
+    images.extend(resolve_slide_ole_preview_images(
+        &bg_tree,
+        package,
+        part_name,
+        xml_limits,
+    ));
 
     // Same fill-overlay substitution the slide's own assembly applies
     // (`apply_fill_overlay_gradients`) -- the driving fixture's own

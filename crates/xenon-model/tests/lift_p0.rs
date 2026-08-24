@@ -2662,3 +2662,142 @@ fn bg_present_preserves_trailing_csld_content_after_the_ordinal_shift() {
         "p:bg present, trailing p:custDataLst after p:spTree",
     );
 }
+
+// ------------------------------------------- p:oleObj@spid through MCE
+
+/// `p:oleObj` is NOT always a direct child of `a:graphicData`: Office
+/// 2007+ wraps the two OLE renditions it writes in ECMA-376 Part 3's
+/// Markup Compatibility container, `a:graphicData/mc:AlternateContent/
+/// mc:Choice[@Requires="v"]/p:oleObj`. `mine_ole_spid`'s original
+/// direct-child-only lookup found nothing there, so every such frame
+/// lifted with `ole_spid: None` and could only ever paint
+/// `xenon_raster::placeholder::ole_object_placeholder`'s diagnostic grid
+/// — no `@spid` means `xenon_core::image::resolve_slide_ole_preview_images`
+/// has nothing to match against the `vmlDrawing` part's own
+/// `<v:shape id="…">`, so the real preview image is unreachable.
+///
+/// The fixture below is `Test_Examples/pptx/poi_alterman_security.pptx`'s
+/// own `slideLayout1.xml` "Object 9" frame, reduced to the elements that
+/// matter (it is the FPKIPA logo that slide 1 of that deck renders — and
+/// that slide's own XML authors no `p:pic`, `p:oleObj` or `p:control` at
+/// all, which is what made the placeholder's origin hard to trace).
+#[test]
+fn ole_spid_is_mined_through_the_mce_alternate_content_wrapper() {
+    let xml = slide_xml(concat!(
+        "<p:graphicFrame><p:nvGraphicFramePr>",
+        "<p:cNvPr id=\"37897\" name=\"Object 9\"/>",
+        "<p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>",
+        "<p:xfrm><a:off x=\"2195513\" y=\"990600\"/>",
+        "<a:ext cx=\"4738687\" cy=\"871538\"/></p:xfrm>",
+        "<a:graphic><a:graphicData ",
+        "uri=\"http://schemas.openxmlformats.org/presentationml/2006/ole\">",
+        "<mc:AlternateContent ",
+        "xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\">",
+        "<mc:Choice xmlns:v=\"urn:schemas-microsoft-com:vml\" Requires=\"v\">",
+        "<p:oleObj spid=\"_x0000_s37900\" name=\"Image\" r:id=\"rId5\">",
+        "<p:embed/></p:oleObj></mc:Choice>",
+        "<mc:Fallback><p:oleObj name=\"Image\" r:id=\"rId5\"><p:embed/>",
+        "</p:oleObj></mc:Fallback>",
+        "</mc:AlternateContent></a:graphicData></a:graphic></p:graphicFrame>"
+    ));
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slideLayouts/slideLayout1.xml", &mut diags);
+    match &lp.tree.shapes[0] {
+        ShapeNode::GraphicFrame(gf) => assert_eq!(
+            gf.ole_spid.as_deref(),
+            Some("_x0000_s37900"),
+            "the mc:Choice rendition's own @spid must be mined through \
+             the mc:AlternateContent wrapper, not missed as it was when \
+             the lookup only ever considered a DIRECT p:oleObj child"
+        ),
+        other => panic!("expected a GraphicFrame, got {other:?}"),
+    }
+    assert_emit_identity(&tree, &lp, "oleObj inside mc:AlternateContent");
+}
+
+/// The spid-less `mc:Fallback` rendition must never win over the
+/// `@spid`-bearing one, whichever document order a producer emits the two
+/// branches in — the mining skips a `p:oleObj` with no decodable `@spid`
+/// and keeps looking rather than stopping at the first one it meets.
+#[test]
+fn ole_spid_skips_a_spid_less_rendition_authored_before_the_spid_bearing_one() {
+    let xml = slide_xml(concat!(
+        "<p:graphicFrame><p:nvGraphicFramePr>",
+        "<p:cNvPr id=\"5\" name=\"Object 5\"/>",
+        "<p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>",
+        "<a:graphic><a:graphicData ",
+        "uri=\"http://schemas.openxmlformats.org/presentationml/2006/ole\">",
+        "<mc:AlternateContent ",
+        "xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\">",
+        // Deliberately Fallback-first: the spid-less rendition comes
+        // FIRST in document order here.
+        "<mc:Fallback><p:oleObj name=\"Image\"><p:embed/></p:oleObj></mc:Fallback>",
+        "<mc:Choice Requires=\"v\">",
+        "<p:oleObj spid=\"_x0000_s99\"><p:embed/></p:oleObj></mc:Choice>",
+        "</mc:AlternateContent></a:graphicData></a:graphic></p:graphicFrame>"
+    ));
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slideLayouts/slideLayout1.xml", &mut diags);
+    match &lp.tree.shapes[0] {
+        ShapeNode::GraphicFrame(gf) => {
+            assert_eq!(gf.ole_spid.as_deref(), Some("_x0000_s99"))
+        }
+        other => panic!("expected a GraphicFrame, got {other:?}"),
+    }
+}
+
+/// The ordinary, pre-MCE shape still mines exactly as it always did:
+/// `a:graphicData/p:oleObj@spid` as a DIRECT child (`Test_Examples/pptx/
+/// poi_45541_Footer.pptx` slide1's own IADB emblem frame authors this
+/// form — it is the fixture the whole VML preview chain was originally
+/// confirmed against, and the reason the MCE gap above went unnoticed).
+#[test]
+fn ole_spid_is_still_mined_from_a_direct_ole_obj_child() {
+    let xml = slide_xml(concat!(
+        "<p:graphicFrame><p:nvGraphicFramePr>",
+        "<p:cNvPr id=\"584709\" name=\"Object 5\"/>",
+        "<p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>",
+        "<a:graphic><a:graphicData ",
+        "uri=\"http://schemas.openxmlformats.org/presentationml/2006/ole\">",
+        "<p:oleObj spid=\"_x0000_s584709\" name=\"Photo Editor Photo\" ",
+        "r:id=\"rId4\"><p:embed/></p:oleObj>",
+        "</a:graphicData></a:graphic></p:graphicFrame>"
+    ));
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+    match &lp.tree.shapes[0] {
+        ShapeNode::GraphicFrame(gf) => assert_eq!(
+            gf.ole_spid.as_deref(),
+            Some("_x0000_s584709")
+        ),
+        other => panic!("expected a GraphicFrame, got {other:?}"),
+    }
+}
+
+/// A non-OLE graphic frame (a chart) stays `ole_spid: None`: the MCE
+/// descent must not have widened the mining into "find any `p:oleObj`
+/// anywhere under this frame". Nothing here authors a `p:oleObj` at all,
+/// and nothing may be fabricated for it (REL-REQ-5).
+#[test]
+fn ole_spid_is_none_for_a_frame_with_no_ole_obj_in_any_branch() {
+    let xml = slide_xml(concat!(
+        "<p:graphicFrame><p:nvGraphicFramePr>",
+        "<p:cNvPr id=\"7\" name=\"Chart 7\"/>",
+        "<p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>",
+        "<a:graphic><a:graphicData ",
+        "uri=\"http://schemas.openxmlformats.org/drawingml/2006/chart\">",
+        "<c:chart xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" ",
+        "r:id=\"rId2\"/>",
+        "</a:graphicData></a:graphic></p:graphicFrame>"
+    ));
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+    match &lp.tree.shapes[0] {
+        ShapeNode::GraphicFrame(gf) => assert!(gf.ole_spid.is_none()),
+        other => panic!("expected a GraphicFrame, got {other:?}"),
+    }
+}
