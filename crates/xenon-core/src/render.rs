@@ -3912,6 +3912,8 @@ fn chart_plot_rect(
     legend: Option<LegendPos>,
     title: bool,
     left_reserve_emu: Option<i64>,
+    top_reserve_emu: Option<i64>,
+    bottom_reserve_emu: Option<i64>,
 ) -> (i64, i64, i64, i64) {
     let (fx0, fy0, fx1, fy1) = frame;
     let fw = fx1 - fx0;
@@ -3928,8 +3930,34 @@ fn chart_plot_rect(
     if title {
         top_pct += 10;
     }
-    let top = fh * top_pct / 100;
-    let bottom = fh * bottom_pct / 100;
+    // Same category error the left edge had, in the other axis: a
+    // percentage of the frame cannot express a TEXT reservation.
+    // Measured against real PowerPoint exports, decomposing the
+    // bands above and below the plot:
+    //
+    //   poi_line-chart      top 68px = 17 pad + 19 title + 32 gap
+    //                    bottom 53px = 22 gap + 18 categories + 14 pad
+    //   poi_chart-slide-bg  top 57px = 17 pad + 17 title + 24 gap
+    //                    bottom 74px = 16 gap + 13 categories
+    //                                + 19 gap + 10 LEGEND + 18 pad
+    //
+    // So the bottom is the category row plus a legend row when one
+    // is actually there, and the top is the title block when there
+    // is a title -- which is why no single percentage served both
+    // (ours was 28px over on one and 4px under on the other). Each
+    // band is about one line of text with padding above and below
+    // roughly equal to the text itself; the caller measures it from
+    // the sizes THIS code paints at, so reservation and drawing
+    // cannot drift. Percentages remain the fallback for the cases
+    // not modelled (a top legend).
+    let top = match top_reserve_emu {
+        Some(h) if !matches!(legend, Some(LegendPos::Top)) => h.min(fh / 3),
+        _ => fh * top_pct / 100,
+    };
+    let bottom = match bottom_reserve_emu {
+        Some(h) => h.min(fh / 3),
+        None => fh * bottom_pct / 100,
+    };
     // The left edge is the one this function used to get most
     // wrong, because a FIXED PERCENTAGE cannot describe a text
     // reservation: measured against real PowerPoint exports, the
@@ -4622,12 +4650,37 @@ fn chart_paint_additions(
                 .unwrap_or(0)
                 + CHART_LABEL_GAP_EMU * 2
         });
+        // One line of text plus padding above and below roughly equal
+        // to the text height -- 10/3 of it in total, fitted to the
+        // four band measurements in `chart_plot_rect` (residuals
+        // -5.7px, +0.3px, +4.8px, +2.8px). Only for axis charts: pie
+        // and radar keep the percentage path they are already
+        // well-served by.
+        let text_h_emu = i64::from(CHART_TEXT_SZ_CENTIPT) * 127;
+        let title_h_emu = i64::from(CHART_TITLE_SZ_CENTIPT) * 127;
+        let top_reserve = has_axis.then(|| {
+            if title_text.is_some() {
+                title_h_emu * 10 / 3
+            } else {
+                CHART_LABEL_GAP_EMU * 2
+            }
+        });
+        let bottom_reserve = has_axis.then(|| {
+            let legend_row = if matches!(legend_pos, Some(LegendPos::Bottom)) {
+                CHART_LEGEND_ITEM_H_EMU
+            } else {
+                0
+            };
+            text_h_emu * 10 / 3 + legend_row
+        });
         let plot = chart_plot_rect(
             frame,
             has_axis,
             legend_pos,
             title_text.is_some(),
             left_reserve,
+            top_reserve,
+            bottom_reserve,
         );
         if plot.2 <= plot.0 || plot.3 <= plot.1 {
             continue;
