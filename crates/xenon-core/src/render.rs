@@ -36,8 +36,8 @@ use xenon_layout::color::{densify_gradient_stops, ResolvedColor};
 
 use crate::diagram::{resolve_slide_diagrams, ResolvedDiagramShape};
 use crate::fonts::{
-    family_for_typeface, host_face, known_symbol_font_bullet_glyph_substitute, resolve_face,
-    FontFamily, CARLITO_REGULAR,
+    carlito_face, family_for_typeface, host_face, known_symbol_font_bullet_glyph_substitute,
+    resolve_face, FontFamily, CARLITO_REGULAR,
 };
 use crate::image::{
     resolve_slide_background_image, resolve_slide_control_fallback_pictures,
@@ -51,7 +51,11 @@ use crate::shape_kind::{
     slide_unpaintable_ids,
 };
 use crate::table::RawTable;
-use crate::table_style::{BorderEdge, resolve_cell_border, read_table_style_list_for_presentation, resolve_cell_fill, CellPosition};
+use crate::table_style::{
+    read_style_matrix, read_table_style_list_for_presentation, resolve_cell_border_opinion,
+    resolve_cell_fill, resolve_cell_text_style, resolve_fill_ref, BorderEdge, CellPosition,
+    StyleMatrixLists,
+};
 use crate::text::{
     default_line_pitch_emu, resolve_slide_paragraph_aligns_with_chain,
     resolve_slide_paragraph_bullets_with_chain, resolve_slide_paragraph_spacing_with_chain,
@@ -806,6 +810,18 @@ pub struct SlideSceneWithFills {
     /// engine cannot yet resolve, which then keeps the previous
     /// hardcoded grid colour.
     pub table_grid_borders: Vec<(ObjectId, TableGridBorders)>,
+    /// `(synthetic run id, resolved appearance)` for every table-cell
+    /// run whose colour/weight/slant resolves to anything other than the
+    /// engine's flat default -- [`resolve_table_run_appearances`], the
+    /// text sibling of [`Self::table_cell_fills`]. Keyed by
+    /// `frame_id.child_key(":tr{row}:tc{col}:p{para}:r{run}")`, the same
+    /// parent-relative scheme the cell ids already use, extended two
+    /// levels for paragraph and run. Resolved here rather than in
+    /// [`table_cell_paint_additions`] for exactly the reason
+    /// [`Self::table_cell_fills`] is: a `schemeClr` needs this slide's
+    /// own `clr_map`/`scheme`/theme style matrix, which
+    /// [`resolve_slide_render_inputs`] does not otherwise thread through.
+    pub table_run_appearances: Vec<(ObjectId, TableRunAppearance)>,
     /// `(connector id, resolved [`LineEndArrows`])` for every `p:cxnSp`
     /// whose own `a:ln/a:headEnd`/`a:tailEnd` authors at least one
     /// paintable arrowhead ([`crate::theme::resolve_slide_stroke_arrow_
@@ -1436,9 +1452,31 @@ pub fn resolve_slide_scene_with_theme(
     // same values `fills`/`strokes`/`background` above already resolved
     // through -- no new part lookup except `ppt/tableStyles.xml` itself
     // (one lookup, reused for every table on the slide).
-    let table_cell_fills = resolve_table_cell_fills(&tables, &package, &xml_limits, &clr_map, &scheme);
-    let table_grid_borders =
-        resolve_table_grid_borders(&tables, &package, &xml_limits, &clr_map, &scheme);
+    let style_matrix = theme_raw.map(read_style_matrix).unwrap_or_default();
+    let table_cell_fills = resolve_table_cell_fills(
+        &tables,
+        &package,
+        &xml_limits,
+        &clr_map,
+        &scheme,
+        &style_matrix,
+    );
+    let table_grid_borders = resolve_table_grid_borders(
+        &tables,
+        &package,
+        &xml_limits,
+        &clr_map,
+        &scheme,
+        &style_matrix,
+    );
+    let table_run_appearances = resolve_table_run_appearances(
+        &tables,
+        &package,
+        &xml_limits,
+        &clr_map,
+        &scheme,
+        &style_matrix,
+    );
 
     Ok(SlideSceneWithFills {
         scene,
@@ -1469,6 +1507,7 @@ pub fn resolve_slide_scene_with_theme(
         tables,
         table_cell_fills,
         table_grid_borders,
+        table_run_appearances,
         line_ends,
         diagrams,
     })
@@ -2135,6 +2174,7 @@ fn resolve_slide_render_inputs(
         tables,
         table_cell_fills,
         table_grid_borders,
+        table_run_appearances,
         line_ends,
         diagrams,
     } = resolve_slide_scene_with_theme(pptx_bytes, part_name)?;
@@ -2234,7 +2274,7 @@ fn resolve_slide_render_inputs(
     // scope (grid + plain hairline border + plain black top-left text,
     // no banding/merge/per-cell fill/vertical alignment).
     let (cell_shapes, cell_strokes, cell_styles, cell_glyph_runs) =
-        table_cell_paint_additions(&tables, &scene, &table_grid_borders);
+        table_cell_paint_additions(&tables, &scene, &table_grid_borders, &table_run_appearances);
     scene.shapes.extend(cell_shapes);
     strokes.extend(cell_strokes);
     // The table grid lines' own `StrokeStyle` (subpixel positioning --
@@ -2326,6 +2366,7 @@ fn resolve_table_cell_fills(
     xml_limits: &XmlLimits,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
+    style_matrix: &StyleMatrixLists,
 ) -> Vec<(ObjectId, ResolvedColor)> {
     if tables.is_empty() {
         return Vec::new(); // skip the ppt/tableStyles.xml lookup entirely -- nothing to resolve
@@ -2360,6 +2401,7 @@ fn resolve_table_cell_fills(
                     pos,
                     clr_map,
                     scheme,
+                    style_matrix,
                 ) {
                     let cell_id = frame_id.child_key(&format!(":tr{row_idx}:tc{col_idx}"));
                     fills.push((cell_id, color));
@@ -2543,6 +2585,109 @@ impl TableGridBorders {
     }
 }
 
+/// One table-cell run's fully resolved appearance: the table style's own
+/// `a:tcTxStyle` layer with the run's own directly-authored `a:rPr`
+/// applied on top.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableRunAppearance {
+    /// The glyph colour to paint.
+    pub color: Rgba8,
+    /// `a:rPr@b`, else the style's `a:tcTxStyle@b`, else `false`.
+    pub bold: bool,
+    /// `a:rPr@i`, else the style's `a:tcTxStyle@i`, else `false`.
+    pub italic: bool,
+}
+
+/// The engine's own flat default for a table-cell run that resolves
+/// nothing: plain black, regular weight, upright. Named so the "did this
+/// run resolve anything at all?" test below compares against one value
+/// rather than three inline literals.
+const DEFAULT_TABLE_RUN_APPEARANCE: TableRunAppearance = TableRunAppearance {
+    color: Rgba8::BLACK,
+    bold: false,
+    italic: false,
+};
+
+/// Resolve every table-cell run's colour/weight/slant -- the text
+/// sibling of [`resolve_table_cell_fills`], keyed by the synthetic run
+/// id [`table_cell_paint_additions`] derives for that same run.
+///
+/// **Two layers, in ECMA's ordinary "explicit beats inherited" order**:
+/// the table style's own `a:tcTxStyle` for whichever parts apply to this
+/// cell ([`crate::table_style::resolve_cell_text_style`]) is the base,
+/// and the run's own `a:rPr` (`a:solidFill`, `@b`, `@i`) overrides it
+/// field by field -- a run that authors `b="0"` inside a `firstRow`
+/// whose style says `b="on"` really is not bold, which folding the two
+/// as a unit would get wrong.
+///
+/// Runs that resolve to exactly [`DEFAULT_TABLE_RUN_APPEARANCE`] are
+/// omitted: the painter's own fallback is that same value, so an entry
+/// would be pure duplication.
+fn resolve_table_run_appearances(
+    tables: &[(ObjectId, RawTable)],
+    package: &Package,
+    xml_limits: &XmlLimits,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+    style_matrix: &StyleMatrixLists,
+) -> Vec<(ObjectId, TableRunAppearance)> {
+    if tables.is_empty() {
+        return Vec::new();
+    }
+    let style_list = read_table_style_list_for_presentation(package, xml_limits);
+    let mut out = Vec::new();
+    for (frame_id, table) in tables {
+        let style = style_list
+            .as_ref()
+            .and_then(|list| list.style_for(table.tbl_pr.table_style_id.as_deref()));
+        let row_count = table.rows.len();
+        let col_count = table.col_widths_emu.len();
+        for (row_idx, row) in table.rows.iter().enumerate() {
+            let cell_count = col_count.min(row.cells.len());
+            for (col_idx, cell) in row.cells.iter().take(cell_count).enumerate() {
+                let pos = CellPosition {
+                    row_idx,
+                    col_idx,
+                    row_count,
+                    col_count,
+                    first_row_flag: table.tbl_pr.first_row,
+                    last_row_flag: table.tbl_pr.last_row,
+                    first_col_flag: table.tbl_pr.first_col,
+                    last_col_flag: table.tbl_pr.last_col,
+                    band_row_flag: table.tbl_pr.band_row,
+                    band_col_flag: table.tbl_pr.band_col,
+                };
+                let from_style = resolve_cell_text_style(style, pos, clr_map, scheme, style_matrix);
+                for (para_idx, paragraph) in cell.paragraphs.iter().enumerate() {
+                    for (run_idx, run) in paragraph.iter().enumerate() {
+                        let color = run
+                            .color
+                            .as_ref()
+                            .and_then(|c| resolve_fill_ref(c, clr_map, scheme, style_matrix))
+                            .or(from_style.color)
+                            .map_or(Rgba8::BLACK, resolved_color_to_rgba8);
+                        let appearance = TableRunAppearance {
+                            color,
+                            bold: run.bold.or(from_style.bold).unwrap_or(false),
+                            italic: run.italic.or(from_style.italic).unwrap_or(false),
+                        };
+                        if appearance == DEFAULT_TABLE_RUN_APPEARANCE {
+                            continue;
+                        }
+                        out.push((
+                            frame_id.child_key(&format!(
+                                ":tr{row_idx}:tc{col_idx}:p{para_idx}:r{run_idx}"
+                            )),
+                            appearance,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Resolve each table's grid-line colours from its `ppt/tableStyles.xml`
 /// entry -- the border sibling of [`resolve_table_cell_fills`].
 ///
@@ -2568,6 +2713,7 @@ fn resolve_table_grid_borders(
     xml_limits: &XmlLimits,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
+    style_matrix: &StyleMatrixLists,
 ) -> Vec<(ObjectId, TableGridBorders)> {
     if tables.is_empty() {
         return Vec::new();
@@ -2611,7 +2757,15 @@ fn resolve_table_grid_borders(
             BorderEdge::InsideH,
             BorderEdge::InsideV,
         ] {
-            let resolved = resolve_cell_border(Some(style), pos, edge, clr_map, scheme);
+            // `None` here is "the style says nothing about this edge",
+            // which must leave `GRID_LINE_FALLBACK` standing -- NOT
+            // "draw nothing". Collapsing the two erased every grid line
+            // on a style that expresses its edges through `a:lnRef`.
+            let Some(resolved) =
+                resolve_cell_border_opinion(Some(style), pos, edge, clr_map, scheme, style_matrix)
+            else {
+                continue;
+            };
             borders.edges[TableGridBorders::slot(edge)] = Some(resolved.map(|(c, _w)| Rgba8 {
                 r: c.r,
                 g: c.g,
@@ -2628,6 +2782,7 @@ fn table_cell_paint_additions(
     tables: &[(ObjectId, RawTable)],
     scene: &ResolvedScene,
     grid_borders: &[(ObjectId, TableGridBorders)],
+    run_appearances: &[(ObjectId, TableRunAppearance)],
 ) -> (
     Vec<ResolvedShape>,
     Vec<(ObjectId, Rgba8)>,
@@ -2741,24 +2896,40 @@ fn table_cell_paint_additions(
 
                 for (para_idx, paragraph) in cell.paragraphs.iter().enumerate() {
                     let line_index = u32::try_from(para_idx).unwrap_or(u32::MAX);
-                    for run in paragraph {
+                    for (run_idx, run) in paragraph.iter().enumerate() {
                         let sz_centipt = run.sz_centipt.unwrap_or(DEFAULT_SZ_CENTIPT);
-                        let glyphs = reshape_glyphs(&run.text, sz_centipt, CARLITO_REGULAR)
-                            .unwrap_or_default();
+                        // This run's own resolved colour/weight/slant
+                        // (`resolve_table_run_appearances`, keyed by the
+                        // same synthetic id derived here); absent = the
+                        // engine's flat black/regular default.
+                        let run_id = frame_id
+                            .child_key(&format!(":tr{row_idx}:tc{col_idx}:p{para_idx}:r{run_idx}"));
+                        let appearance = run_appearances
+                            .iter()
+                            .find(|(id, _)| *id == run_id)
+                            .map_or(DEFAULT_TABLE_RUN_APPEARANCE, |(_, a)| *a);
+                        // A real weight file, not a faux transform:
+                        // `GlyphRunPaint::bold`'s own faux-bold dilation
+                        // only applies when `font_bytes` is `None`, and
+                        // shaping against the selected face is what makes
+                        // the advances match the outlines.
+                        let face = carlito_face(appearance.bold, appearance.italic);
+                        let glyphs =
+                            reshape_glyphs(&run.text, sz_centipt, face).unwrap_or_default();
                         let line_top_offset_emu = shape_line_top_offset_emu(
                             TextInsets::default(),
                             sz_centipt,
-                            Some(CARLITO_REGULAR),
+                            Some(face),
                         );
                         glyph_runs.push((
                             cell_id,
                             GlyphRunPaint {
                                 line_index,
                                 sz_centipt,
-                                color: Rgba8::BLACK,
-                                bold: false,
-                                italic: false,
-                                font_bytes: None,
+                                color: appearance.color,
+                                bold: appearance.bold,
+                                italic: appearance.italic,
+                                font_bytes: Some(face),
                                 underline: xenon_raster::backend::TextDecoration::None,
                                 strike: xenon_raster::backend::TextDecoration::None,
                                 baseline_shift_pct1000: 0,
@@ -8160,6 +8331,9 @@ mod build_glyph_runs_wrapping_tests {
                 .map(|t| RawTableRun {
                     text: (*t).to_string(),
                     sz_centipt: None,
+                    color: None,
+                    bold: None,
+                    italic: None,
                 })
                 .collect()],
             direct_fill: None,

@@ -65,7 +65,7 @@
 use xenon_xml::emit::UnknownBag;
 
 use crate::table_style::CellFillChoice;
-use crate::theme::color_ref_in;
+use crate::theme::{color_ref_in, FillRef};
 
 /// A cell's own directly-authored `a:tc/a:tcPr/a:fill` override — an
 /// alias for [`crate::table_style::CellFillChoice`] (the exact same
@@ -173,6 +173,17 @@ pub struct RawTableRun {
     /// or the flat engine default," the same posture the task's own scope
     /// note states for cell text generally.
     pub sz_centipt: Option<i32>,
+    /// This run's own directly-authored `a:rPr/a:solidFill` color, or
+    /// `None` when the run authors none — the cell's table-style
+    /// `a:tcTxStyle` color then applies, and below that the engine
+    /// default. Read at `a:rPr`'s **direct-child** level so a line
+    /// (`a:ln`), underline (`a:uFill`) or highlight color nested in the
+    /// same `a:rPr` can never be mistaken for the glyph color.
+    pub color: Option<FillRef>,
+    /// `a:rPr@b`, or `None` when absent (inherit).
+    pub bold: Option<bool>,
+    /// `a:rPr@i`, or `None` when absent (inherit).
+    pub italic: Option<bool>,
 }
 
 /// Scan a `p:graphicFrame`'s own [`UnknownBag`] (`xenon_model::tree::
@@ -445,16 +456,84 @@ fn parse_runs(p_text: &str) -> Vec<RawTableRun> {
             break;
         };
         let r_text = &rest[r_start..r_end];
-        let sz_centipt = find_tag_start(r_text, "rPr")
-            .and_then(|rpr_start| extract_own_attr(r_text, rpr_start, "sz"))
+        let rpr_start = find_tag_start(r_text, "rPr");
+        let sz_centipt = rpr_start
+            .and_then(|start| extract_own_attr(r_text, start, "sz"))
             .and_then(|s| s.parse().ok());
+        let bold = rpr_start
+            .and_then(|start| extract_own_attr(r_text, start, "b"))
+            .and_then(|s| parse_xsd_bool(&s));
+        let italic = rpr_start
+            .and_then(|start| extract_own_attr(r_text, start, "i"))
+            .and_then(|s| parse_xsd_bool(&s));
+        let color = rpr_start.and_then(|start| rpr_direct_solid_fill(r_text, start));
         let text = find_tag_start(r_text, "t")
             .map(|t_start| element_text_in(r_text, t_start, "t"))
             .unwrap_or_default();
-        runs.push(RawTableRun { text, sz_centipt });
+        runs.push(RawTableRun {
+            text,
+            sz_centipt,
+            color,
+            bold,
+            italic,
+        });
         rest = &rest[r_end..];
     }
     runs
+}
+
+/// `xsd:boolean`'s own four lexical forms. `None` for anything else —
+/// an unparseable attribute is "not authored", never a fabricated
+/// `false` (REL-REQ-5).
+fn parse_xsd_bool(v: &str) -> Option<bool> {
+    match v {
+        "1" | "true" => Some(true),
+        "0" | "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// A run's own glyph color: `a:rPr`'s **direct** `a:solidFill` child.
+///
+/// The direct-child walk is not fussiness — it is the same hazard
+/// [`tc_pr_direct_fill`]'s own doc comment describes one level up.
+/// `a:rPr` legally nests `a:ln`, `a:uFill`, `a:highlight` and
+/// `a:effectLst`, several of which carry a `a:solidFill` of their own; a
+/// span-wide `find_tag_start(rpr, "solidFill")` would paint an
+/// underline's or outline's color onto the glyphs.
+fn rpr_direct_solid_fill(r_text: &str, rpr_start: usize) -> Option<FillRef> {
+    let rpr_end = find_tag_close(r_text, rpr_start, "rPr")?;
+    let attrs_end = r_text[rpr_start..].find(['>', '/']).map(|p| p + rpr_start)?;
+    if r_text.as_bytes().get(attrs_end) == Some(&b'/') {
+        return None; // self-closing <a:rPr/>: no children at all
+    }
+    let mut pos = attrs_end + 1;
+    while pos < rpr_end {
+        let lt_rel = r_text[pos..rpr_end].find('<')?;
+        let start = pos + lt_rel;
+        if r_text.as_bytes().get(start + 1) == Some(&b'/') {
+            break; // a:rPr's own closing tag
+        }
+        let name_start = start + 1;
+        let name_end_rel =
+            r_text[name_start..rpr_end].find([' ', '\t', '\n', '\r', '/', '>'])?;
+        let name_end = name_start + name_end_rel;
+        let local = r_text[name_start..name_end]
+            .rsplit(':')
+            .next()
+            .unwrap_or(&r_text[name_start..name_end]);
+        let child_end = find_tag_close(r_text, start, local)?;
+        match local {
+            "solidFill" => return color_ref_in(&r_text[start..child_end]),
+            // Any other fill kind at this level is this run's own color
+            // choice too -- recognized, not resolved, and it must stop
+            // the scan rather than let a later nested `solidFill` win.
+            "noFill" | "gradFill" | "blipFill" | "pattFill" | "grpFill" => return None,
+            _ => {}
+        }
+        pos = child_end;
+    }
+    None
 }
 
 /// The decoded character-data content of the leaf element opening at
