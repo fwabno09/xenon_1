@@ -27,29 +27,34 @@
 //! `Test_Examples/pptx/lo_sd_cshapes.pptx` (3922 and 3910 formulas
 //! respectively, both counts verified against the raw number of `fmla="`
 //! attributes so nothing was silently dropped) finds **seventeen**
-//! distinct ops. Sixteen are implemented here. The exception is
-//! **`at2`**, and the reason is specific:
+//! distinct ops. **All seventeen are implemented here**, in three
+//! families that differ in how much trigonometry they actually need:
 //!
 //! * `sat2`/`cat2` are `a·sin(atan2(c,b))` and `a·cos(atan2(c,b))` — the
 //!   sine and cosine *of* an arctangent, which never need the angle
 //!   itself. They reduce exactly to `a·c/√(b²+c²)` and `a·b/√(b²+c²)`,
 //!   i.e. to [`isqrt_i128`], so they are implemented in closed form with
 //!   no trigonometry and no platform-dependent rounding at all.
-//! * **`at2` is a true `atan2`** producing an angle (59 uses across the
-//!   catalogue), and evaluating it deterministically needs a fixed-point
-//!   arctangent this module does not have. It is therefore **not**
-//!   implemented, and an unknown op fails the whole guide list so the
-//!   shape degrades to its bounding box rather than being mis-drawn.
+//! * `sin`/`cos`/`tan` read [`crate::affine::sincos_60kdeg`] directly.
+//! * **`at2` is a true `atan2`** producing an angle, and it is the one
+//!   op with no closed form that avoids the angle. It is answered by
+//!   *inverting* the same pinned table — a binary search plus one
+//!   integer interpolation, see [`atan2_60k`] — so it introduces no
+//!   second trig source and no `libm` call.
 //!
-//! **The honest cost of that deferral**, measured rather than asserted:
-//! in `lo_sd_cshapes` 16 of 186 shapes use `at2` — but **15 of those 16
-//! also contain `arcTo`/`cubicBezTo`/`quadBezTo`**, which this slice does
-//! not draw either, so `at2` is the *sole* blocker for exactly **one**
-//! shape today. (An earlier revision of this comment claimed `at2`,
-//! `sat2` and `cat2` had *zero* uses. That was wrong — it came from a
-//! census regex whose character class omitted digits, so every op with a
-//! digit in its name failed to match and was dropped rather than counted.
-//! The corrected figures are the ones above.)
+//! **Why `at2` was worth implementing when it was**, measured rather
+//! than asserted: it is used 113 times in `presetShapeDefinitions.xml`,
+//! and in `lo_sd_cshapes` 16 of 186 shapes use it — but **15 of those 16
+//! also contain `arcTo`/`cubicBezTo`/`quadBezTo`**, so while those curve
+//! ops were unimplemented `at2` was the *sole* blocker for exactly one
+//! shape and correctly deferred. Landing `a:arcTo` inverted that: `at2`
+//! became the binding constraint on the other fifteen, and on the
+//! `custGeom` half of `Test_Examples/pptx/lo_oox_tdf144742_funnel.pptx`,
+//! whose `da = at2 t1 t2` gates its whole guide list. (An earlier
+//! revision of this comment claimed `at2`, `sat2` and `cat2` had *zero*
+//! uses. That was wrong — it came from a census regex whose character
+//! class omitted digits, so every op with a digit in its name failed to
+//! match and was dropped rather than counted.)
 
 use crate::affine::{sincos_60kdeg, FX_ONE};
 
@@ -105,10 +110,39 @@ impl Guides {
         for n in [2i64, 4] {
             g.push(&format!("lsd{n}"), ls / n);
         }
+        // `wd32` is in ECMA's built-in list but not in the `wd2..wd10`
+        // run above, and it is the ONE name in that list this table was
+        // missing -- checked by differencing the two rather than by
+        // eyeballing them. Not a rounding of `wd10`: an undefined guide
+        // name fails the *whole shape*, so the three shapes in
+        // `Test_Examples/pptx/lo_sd_cshapes.pptx` that name it --
+        // `ribbon`, `ribbon2` and `leftRightRibbon`, whose fold depth is
+        // `w/32` -- fell back to their bounding boxes entirely.
+        //
+        // With this the catalogue has **no** unresolvable operand names
+        // left: differencing every `a:pt`/`a:arcTo` operand in
+        // `lo_sd_cshapes.pptx` against the union of this table and each
+        // shape's own `a:gdLst` now comes back empty.
+        g.push("wd32", w / 32);
         // Circle fractions, 60000ths of a degree over a 360° = 21600000
         // circle.
         for n in [2i64, 4, 8] {
             g.push(&format!("cd{n}"), 21_600_000 / n);
+        }
+        // ECMA's built-in angle list is not just `cdN` -- it also names
+        // the **multiples** `3cd4`, `3cd8`, `5cd8` and `7cd8`. Leaving
+        // them out is not a missing convenience: an undefined guide name
+        // fails the *whole shape*, and `3cd4` (270 degrees) alone is
+        // referenced 292 times by 166 shapes in
+        // `Test_Examples/pptx/lo_sd_cshapes.pptx`.
+        //
+        // The gap stayed invisible until `a:arcTo` landed, because these
+        // four are angle constants and nothing but an arc consumes an
+        // angle. Implementing arcTo turned "the evaluator is missing four
+        // built-ins" from latent into the binding constraint on 166
+        // shapes.
+        for (num, den) in [(3i64, 4i64), (3, 8), (5, 8), (7, 8)] {
+            g.push(&format!("{num}cd{den}"), 21_600_000 * num / den);
         }
         g
     }
@@ -260,10 +294,12 @@ impl Guides {
                 let numer = if op == "cat2" { m * b } else { m * c };
                 i64::try_from(numer / hyp).ok()
             }
-            // `at2` lands here deliberately -- see the module docs. It is
-            // a true atan2 producing an angle, needing a deterministic
-            // fixed-point arctangent this module does not have; unlike
-            // `sat2`/`cat2` it has no closed form that avoids the angle.
+            // "at2 x y" = atan2(y, x) as an angle in 60000ths of a
+            // degree. Unlike `sat2`/`cat2` it needs the angle itself, so
+            // it is the one op with no closed form that avoids
+            // trigonometry -- see [`atan2_60k`] for how it is inverted
+            // out of B.6's own sine table rather than out of `libm`.
+            "at2" if args.len() == 2 => atan2_60k(a(0)?, a(1)?),
             // Unknown op => the shape degrades to its box.
             _ => None,
         }
@@ -292,6 +328,95 @@ impl Guides {
 /// rotation.
 fn normalize_angle(ang_60k: i64) -> i64 {
     ang_60k.rem_euclid(21_600_000)
+}
+
+/// `atan2(y, x)` in 60000ths of a degree — ECMA's `at2 x y`, note the
+/// **reversed** operand order relative to the usual `atan2(y, x)`
+/// spelling (`cat2`/`sat2` above take the same `(b, c)` order and are
+/// the cross-check: `at2 b c` is the angle whose cosine and sine those
+/// two already return in closed form).
+///
+/// **Inverted out of B.6's own sine table, never out of `libm`.** This
+/// module's determinism rule is that every trigonometric value the
+/// engine ever paints comes from the one pinned 1440-step table, so the
+/// arctangent is a *search* over that table rather than a second,
+/// differently-rounded trig source:
+///
+/// `g(r) = |y|·cos(r) − |x|·sin(r)` is strictly decreasing in the table
+/// index `r` over the first quadrant and changes sign exactly at the
+/// angle wanted, so a binary search brackets it to one 0.25° step and a
+/// single linear interpolation inside that bracket resolves the rest.
+/// Both the search and the interpolation are integer-only over `i128`.
+/// The interpolation is what keeps the answer useful: quantizing an
+/// arc's start angle to a whole 0.25° step displaces its endpoint by up
+/// to 0.0044·R, which is a visible ~0.8px on a 180px radius, while the
+/// interpolated result is second-order accurate (≈0.0002°) and its
+/// error is invisible at any plausible render scale.
+///
+/// The quadrant is restored by sign afterwards, giving `atan2`'s own
+/// `(-180°, 180°]` range: DrawingML accepts a negative angle everywhere
+/// (`swAng="-21600000"` appears in the catalogue), so there is nothing
+/// to gain by folding it to `[0, 360°)` and a branch to lose.
+///
+/// `None` for `x == y == 0`, where the angle is genuinely undefined —
+/// the same posture `cat2`/`sat2` take on a zero hypotenuse.
+fn atan2_60k(x: i64, y: i64) -> Option<i64> {
+    if x == 0 && y == 0 {
+        return None;
+    }
+    let q = first_quadrant_atan_60k(i128::from(x).abs(), i128::from(y).abs())?;
+    Some(match (x >= 0, y >= 0) {
+        (true, true) => q,
+        (false, true) => 10_800_000 - q,
+        (false, false) => q - 10_800_000,
+        (true, false) => -q,
+    })
+}
+
+/// [`atan2_60k`]'s first-quadrant kernel: the angle in `[0, 5_400_000]`
+/// (0..=90°) of the vector `(ax, ay)`, both non-negative and not both
+/// zero.
+fn first_quadrant_atan_60k(ax: i128, ay: i128) -> Option<i64> {
+    /// The pinned table's own step, in 60000ths of a degree, and the
+    /// number of steps in a quadrant. Read through
+    /// [`sincos_60kdeg`] at exact multiples of the step, so every value
+    /// used here is a *table entry*, not an interpolated sine.
+    const STEP_60K: i64 = 15_000;
+    const STEPS_PER_QUADRANT: i64 = 360;
+
+    // `g(r)` = |y|·cos(r) − |x|·sin(r): `> 0` while the table angle is
+    // still short of the answer, `< 0` once it has passed it.
+    let g = |r: i64| -> Option<i128> {
+        let (s, c) = sincos_60kdeg(i32::try_from(r * STEP_60K).ok()?);
+        Some(ay * i128::from(c) - ax * i128::from(s))
+    };
+
+    // Largest `r` whose `g` is still non-negative. `g(0) = |y|·FX_ONE`
+    // is non-negative by construction, so the invariant holds from the
+    // start and the loop always terminates with a real bracket.
+    let (mut lo, mut hi) = (0i64, STEPS_PER_QUADRANT);
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        if g(mid)? >= 0 {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if lo >= STEPS_PER_QUADRANT {
+        return Some(STEPS_PER_QUADRANT * STEP_60K); // exactly 90°
+    }
+    // Linear interpolation inside the one straddling step. The
+    // denominator is strictly positive: `g` is strictly decreasing
+    // unless `ax == ay == 0`, which the caller already rejected.
+    let (g_lo, g_hi) = (g(lo)?, g(lo + 1)?);
+    let span = g_lo - g_hi;
+    let frac = if span > 0 {
+        (g_lo * i128::from(STEP_60K) + span / 2) / span
+    } else {
+        0
+    };
+    i64::try_from(i128::from(lo * STEP_60K) + frac).ok()
 }
 
 /// Integer square root of a non-negative `i64`; `None` for a negative
@@ -431,12 +556,7 @@ mod tests {
     #[test]
     fn unknown_ops_and_bad_operands_fail_rather_than_guess() {
         let g = g();
-        assert_eq!(
-            g.eval("at2 3 4"),
-            None,
-            "at2 is a true atan2 producing an angle -- deliberately not \
-             implemented; see the module docs for its measured cost"
-        );
+        assert_eq!(g.eval("at2 3 4 5"), None, "at2 takes two operands, not three");
         assert_eq!(g.eval("bogus 1 2 3"), None);
         assert_eq!(g.eval("*/ w 1"), None, "wrong arity");
         assert_eq!(g.eval("*/ w 1 0"), None, "divide by zero");
@@ -467,7 +587,7 @@ mod tests {
         let mut g = g();
         let gds = vec![
             ("ok".to_string(), "val 1".to_string()),
-            ("bad".to_string(), "at2 1 2".to_string()),
+            ("bad".to_string(), "wobble 1 2".to_string()),
         ];
         assert_eq!(
             g.eval_gd_list(&gds),
@@ -504,5 +624,110 @@ mod tests {
         assert_eq!(g.get("dx"), Some(400));
         assert_eq!(g.get("il"), Some(300), "dx > 0 so il = x1");
         assert_eq!(g.get("ir"), Some(700), "dx > 0 so ir = x2");
+    }
+    /// `at2` at the four cardinal directions, which are exact: ECMA's
+    /// operand order is `at2 x y`, so these read "the angle of the
+    /// vector (x, y)" with y measured **down** the slide, which is why
+    /// `(0, 1)` is `+90` degrees rather than `-90`.
+    #[test]
+    fn at2_is_exact_at_the_cardinal_directions() {
+        let g = g();
+        assert_eq!(g.eval("at2 1 0"), Some(0), "+x axis");
+        assert_eq!(g.eval("at2 0 1"), Some(5_400_000), "+y axis is +90 deg");
+        assert_eq!(g.eval("at2 -1 0"), Some(10_800_000), "-x axis is 180 deg");
+        assert_eq!(g.eval("at2 0 -1"), Some(-5_400_000), "-y axis is -90 deg");
+        assert_eq!(g.eval("at2 1 1"), Some(2_700_000), "the 45 deg diagonal");
+        assert_eq!(g.eval("at2 -1 -1"), Some(-8_100_000), "-135 deg");
+        assert_eq!(g.eval("at2 0 0"), None, "the angle of the zero vector");
+    }
+
+    /// **`at2` inverts `cos`/`sin` exactly on the table's own grid.**
+    /// Feeding it the very sine and cosine this module would produce for
+    /// a table angle must return that angle back, for every one of the
+    /// 1440 steps in the circle -- a round trip, not a spot check, and
+    /// the thing that catches a quadrant sign flipped or an operand
+    /// order swapped (either of which is invisible in the first
+    /// quadrant).
+    #[test]
+    fn at2_round_trips_every_table_angle_through_cos_and_sin() {
+        let g = g();
+        const K: i64 = 1_000_000;
+        // The residual is `cos`/`sin`'s OWN integer truncation, not
+        // `at2`'s: `cos K a` divides by `FX_ONE` and floors, so the
+        // vector handed back is off the exact table direction by up to
+        // one part in `K`, i.e. one part in 65536 of a table entry --
+        // about 3.4 units of 60000ths of a degree. A wrong quadrant, a
+        // swapped operand order, or a snapped (rather than interpolated)
+        // answer would each be off by thousands.
+        const MAX_ERR_60K: i64 = 4;
+        for step in 0..1440i64 {
+            let ang = step * 15_000;
+            let x = g.eval(&format!("cos {K} {ang}")).expect("cos");
+            let y = g.eval(&format!("sin {K} {ang}")).expect("sin");
+            let got = g.eval(&format!("at2 {x} {y}")).expect("at2");
+            // `at2` answers in atan2's own signed range; fold back.
+            let err = (got.rem_euclid(21_600_000) - ang).abs();
+            assert!(
+                err <= MAX_ERR_60K,
+                "at2(cos {ang}, sin {ang}) came back {got}, off by {err}"
+            );
+        }
+    }
+
+    /// A non-grid angle must land *between* table steps, not snap to
+    /// one. This is the whole reason [`super::atan2_60k`] interpolates:
+    /// `atan2(1, 2)` is `26.565` degrees = `1_593_900` in 60000ths,
+    /// which is nowhere near a `15_000` multiple (`1_590_000` and
+    /// `1_605_000` bracket it).
+    #[test]
+    fn at2_interpolates_inside_a_table_step_rather_than_snapping() {
+        let g = g();
+        let got = g.eval("at2 2 1").expect("at2");
+        assert!(
+            (got - 1_593_900).abs() < 300,
+            "atan2(1,2) should be ~1_593_900 in 60000ths of a degree, got {got}"
+        );
+        assert_ne!(got % 15_000, 0, "a snapped answer would be a table multiple");
+    }
+
+    /// The `custGeom` half of
+    /// `Test_Examples/pptx/lo_oox_tdf144742_funnel.pptx` gates its entire
+    /// guide list on one `at2`, and PowerPoint draws that half
+    /// pixel-identically to the `funnel` **preset** next to it on the
+    /// same slide -- so this guide list has a ground truth. On the
+    /// fixture's 3600000 EMU square box: `d = ss/20`, `t1 = wd2*cos(8
+    /// deg)`, `t2 = hd4*sin(8 deg)`, and `da = at2 t1 t2` is the small
+    /// tilt angle the funnel's rim is drawn from.
+    #[test]
+    fn at2_resolves_the_funnel_fixtures_own_guide_list() {
+        let mut g = Guides::with_builtins(3_600_000, 3_600_000);
+        let gds = vec![
+            ("d".to_string(), "*/ ss 1 20".to_string()),
+            ("rw2".to_string(), "+- wd2 0 d".to_string()),
+            ("rh2".to_string(), "+- hd4 0 d".to_string()),
+            ("t1".to_string(), "cos wd2 480000".to_string()),
+            ("t2".to_string(), "sin hd4 480000".to_string()),
+            ("da".to_string(), "at2 t1 t2".to_string()),
+            ("2da".to_string(), "*/ da 2 1".to_string()),
+            ("stAng1".to_string(), "+- cd2 0 da".to_string()),
+            ("swAng1".to_string(), "+- cd2 2da 0".to_string()),
+        ];
+        assert_eq!(
+            g.eval_gd_list(&gds),
+            Some(()),
+            "the whole list must resolve -- one unknown op fails all of it"
+        );
+        assert_eq!(g.get("d"), Some(180_000), "ss/20");
+        assert_eq!(g.get("rw2"), Some(1_620_000), "wd2 - d");
+        assert_eq!(g.get("rh2"), Some(720_000), "hd4 - d");
+        // atan2(hd4*sin 8deg, wd2*cos 8deg) with hd4 = wd2/2 is
+        // atan(tan(8 deg)/2) = 4.019 deg = 241_150 in 60000ths.
+        let da = g.get("da").expect("da");
+        assert!(
+            (da - 241_150).abs() < 600,
+            "da should be ~4.019 deg (241_150), got {da}"
+        );
+        assert_eq!(g.get("stAng1"), Some(10_800_000 - da));
+        assert_eq!(g.get("swAng1"), Some(10_800_000 + 2 * da));
     }
 }
