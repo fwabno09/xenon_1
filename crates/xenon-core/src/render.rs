@@ -16,7 +16,9 @@ use xenon_layout::segment::segment_text;
 use xenon_layout::shape::Shaper as _;
 use xenon_model::lift::lift_part;
 use xenon_model::package::{Package, PackageError};
-use xenon_model::tree::{AlignKind, AnchorKind, BulletKind, PctOrPts, ShapeNode, ShapeTree};
+use xenon_model::tree::{
+    AlignKind, AnchorKind, BulletKind, CapsKind, PctOrPts, ShapeNode, ShapeTree,
+};
 use xenon_opc::container::OpcLimits;
 use xenon_raster::backend::{
     BgFillRect, BgTileInfo, Duotone, FillToRect as RasterFillToRect, GlyphRunPaint,
@@ -54,7 +56,7 @@ use crate::text::{
     default_line_pitch_emu, resolve_slide_paragraph_aligns_with_chain,
     resolve_slide_paragraph_bullets_with_chain, resolve_slide_paragraph_spacing,
     resolve_slide_paragraph_spacing_with_chain, resolve_slide_run_styles,
-    resolve_slide_text_insets_with_chain,
+    resolve_slide_run_styles_with_chain, resolve_slide_text_insets_with_chain,
     resolve_slide_text_runs_with_chain, shape_line_top_offset_emu, spacing_to_emu,
     win_ascent_descent_ratios_pct1000, ResolvedParagraphAlign, ResolvedParagraphBullet,
     ResolvedParagraphSpacing, ResolvedRunStyle, ResolvedTextRun, TextInsets, DEFAULT_INSET_L_EMU,
@@ -1110,7 +1112,26 @@ pub fn resolve_slide_scene_with_theme(
     // (both slots `None`), which reproduces the pre-theme-awareness
     // Carlito fallback exactly, same best-effort posture as `scheme`.
     let font_scheme = theme_raw.map(read_font_scheme).unwrap_or_default();
-    let mut run_styles = resolve_slide_run_styles(&lifted.tree, &font_scheme);
+    let mut run_styles = resolve_slide_run_styles_with_chain(
+        &lifted.tree,
+        &font_scheme,
+        layout_tree.as_ref(),
+        master_tree.as_ref(),
+        master_raw,
+        presentation_raw,
+    );
+    // `a:rPr@cap="all"` (`ResolvedRunStyle::caps`) applied to the text
+    // itself, here, where both passes are finally in hand: uppercasing a
+    // run's own `text` is what makes every downstream consumer agree
+    // about it at once -- `text_run_to_glyph_run`'s reshape, both wrap
+    // paths' token measurement and their byte-range re-shaping, and the
+    // width every alignment/justification decision is made against. A
+    // `caps` flag threaded through to the raster layer instead would have
+    // to be re-honored independently at each of those points, and any one
+    // that forgot would silently lay out lowercase metrics under
+    // uppercase glyphs. `glyphs_emu` is re-shaped from the new text for
+    // the same reason (it was shaped upstream from the original).
+    apply_all_caps(&mut text_runs, &run_styles);
     // `master_raw` doubles as the master `p:txStyles` alignment/bullet
     // chain's own source too (the same reuse `text_runs` above already
     // documents for the sibling size tier), and `layout_tree`/
@@ -3862,6 +3883,49 @@ fn scaled_default_line_pitch_emu(sz_centipt: i32, line_spacing_pct1000: i64) -> 
 /// [`crate::text::resolve_slide_paragraph_aligns`]'s own doc comment
 /// proves it produces one entry per paragraph a shape's own text body
 /// has — but never assumed, REL-REQ-5).
+/// Uppercase every run whose resolved [`ResolvedRunStyle::caps`] is
+/// [`CapsKind::All`], in place, re-shaping its glyphs from the new text.
+///
+/// Applied to [`ResolvedTextRun::text`] rather than carried as a flag to
+/// the raster layer for the reason its one call site records: `text` is
+/// the single input every downstream layout decision reads, so
+/// transforming it once keeps glyphs and metrics in agreement by
+/// construction.
+///
+/// [`CapsKind::Small`] is deliberately left alone — see
+/// [`ResolvedRunStyle::caps`]'s own doc comment. A run whose uppercase
+/// form is byte-identical to its original (already all-caps text,
+/// digits, punctuation) is skipped entirely, so this can never disturb
+/// the shaping of a run it has nothing to change; likewise a run whose
+/// re-shape fails keeps its original glyphs rather than losing them,
+/// REL-REQ-5's degrade-don't-drop posture.
+fn apply_all_caps(text_runs: &mut [ResolvedTextRun], run_styles: &[ResolvedRunStyle]) {
+    for run in text_runs.iter_mut() {
+        let is_all_caps = run_styles.iter().any(|s| {
+            s.shape_id == run.shape_id
+                && s.paragraph_index == run.paragraph_index
+                && s.run_index == run.run_index
+                && s.caps == CapsKind::All
+        });
+        if !is_all_caps {
+            continue;
+        }
+        let upper = run.text.to_uppercase();
+        if upper == run.text {
+            continue;
+        }
+        // Shaped against the same CARLITO_REGULAR `crate::text` shaped
+        // the original against, preserving `text_run_to_glyph_run`'s own
+        // "reusable only when the selected face is literally that slice"
+        // invariant -- a bold/italic run still re-shapes there, off this
+        // already-uppercased text.
+        if let Some(glyphs) = reshape_glyphs(&upper, run.sz_centipt, CARLITO_REGULAR) {
+            run.glyphs_emu = glyphs;
+        }
+        run.text = upper;
+    }
+}
+
 fn resolved_paragraph_align(
     shape_id: ObjectId,
     paragraph_index: u32,

@@ -119,8 +119,9 @@ use xenon_layout::math::round_emu;
 use xenon_layout::shape::{shapeable_text, RustybuzzShaper, ShapedGlyphEmu, Shaper};
 use xenon_model::object_id::ObjectId;
 use xenon_model::tree::{
-    AlignKind, AnchorKind, Autofit, AutofitKind, BodyPr, BulletKind, ColorSpec, ColorValue,
-    Paragraph, PctOrPts, PhRef, RunKind, Shape, ShapeNode, ShapeTree, StrikeKind, UnderlineKind,
+    AlignKind, AnchorKind, Autofit, AutofitKind, BodyPr, BulletKind, CapsKind, ColorSpec,
+    ColorValue, Paragraph, PctOrPts, PhRef, RunKind, Shape, ShapeNode, ShapeTree, StrikeKind,
+    UnderlineKind,
 };
 use xenon_raster::backend::TextDecoration;
 use xenon_raster::glyph::font_summary;
@@ -353,17 +354,44 @@ pub struct ResolvedRunStyle {
     /// Same "real document index, dense per paragraph, never renumbered"
     /// posture as [`ResolvedTextRun::run_index`].
     pub run_index: u32,
-    /// This run's own `a:rPr@b` (`RunProps::bold`), collapsed to `false`
-    /// when absent (`None`) or explicitly `Some(false)` — ECMA's own
-    /// un-set default for this boolean attribute. Not resolved through
-    /// any paragraph/list-style/placeholder chain (`a:pPr/a:defRPr`,
-    /// `p:lstStyle`, …) — direct run property only, same narrow-slice
-    /// posture every other resolver in this crate takes.
+    /// This run's own resolved `a:rPr@b` (`RunProps::bold`), collapsed to
+    /// `false` when absent everywhere — ECMA's own un-set default for
+    /// this boolean attribute. Resolved through the full `a:defRPr`
+    /// inheritance chain by
+    /// [`resolve_slide_run_styles_with_chain`] (direct run property only
+    /// by the chain-less [`resolve_slide_run_styles`]).
     pub bold: bool,
-    /// This run's own `a:rPr@i` (`RunProps::italic`), same `None`/
-    /// `Some(false)` -> `false` collapse and same scope note as
+    /// This run's own resolved `a:rPr@i` (`RunProps::italic`), same
+    /// `None`/`Some(false)` -> `false` collapse and same chain as
     /// [`Self::bold`].
     pub italic: bool,
+    /// This run's own resolved `a:rPr@cap` ([`CapsKind`]), same chain as
+    /// [`Self::bold`], [`CapsKind::None`] when authored nowhere.
+    ///
+    /// **A real, measured gap this closes**: `@cap` has been lifted onto
+    /// [`xenon_model::tree::RunProps::caps`] since the P0 lift and read
+    /// by nothing — an exhaustive grep of `crates/xenon-core`,
+    /// `xenon-layout` and `xenon-raster` for `CapsKind` before this field
+    /// existed found no hits at all. `Test_Examples/pptx/poi_60810.pptx`
+    /// slide1's own title is the fixture: its run authors nothing but
+    /// `lang`/`dirty`, while both its slideLayout's matching `title`
+    /// placeholder and the slideMaster's own `p:titleStyle` author
+    /// `<a:defRPr sz="2400" b="1" cap="all">` — real PowerPoint renders
+    /// "TODAY'S SESSION" bold, Xenon rendered "Today's session" regular,
+    /// a visibly different word shape (ink rows 34-57 vs 33-61, the
+    /// extra height being the descenders an all-caps title does not
+    /// have).
+    ///
+    /// [`CapsKind::Small`] is resolved and carried here but deliberately
+    /// **not** painted differently from [`CapsKind::None`] by
+    /// `crate::render`: real small caps render lowercase as reduced-size
+    /// capitals, which needs a per-glyph size split this engine's own
+    /// one-size-per-run model has no place for yet. Uppercasing at full
+    /// size instead would be visibly wrong in a different direction, so
+    /// the narrower, honest slice is to leave it — recorded here rather
+    /// than silently collapsed at resolution time, so the distinction
+    /// survives for whoever implements it.
+    pub caps: CapsKind,
     /// This run's own `a:rPr@u` (`RunProps::underline`), already collapsed
     /// from the model's own full-fidelity [`UnderlineKind`] onto the
     /// raster layer's three-way [`TextDecoration`] (App G's own `a:rPr`
@@ -500,28 +528,235 @@ pub fn resolve_slide_run_styles(
     tree: &ShapeTree,
     font_scheme: &FontScheme,
 ) -> Vec<ResolvedRunStyle> {
+    resolve_slide_run_styles_with_chain(tree, font_scheme, None, None, None, None)
+}
+
+/// [`resolve_slide_run_styles`], extended with the `a:defRPr` inheritance
+/// chain for the three character properties a real deck routinely
+/// authors once on a layout or master rather than on the run itself:
+/// [`ResolvedRunStyle::bold`], [`ResolvedRunStyle::italic`] and
+/// [`ResolvedRunStyle::caps`]. Closest-wins, one tier at a time, each
+/// attribute independently -- the run's own `a:rPr`, else the owning
+/// shape's own `p:txBody/a:lstStyle` level entry's `a:defRPr`, else (for
+/// a placeholder shape) the matching **layout** then **master**
+/// placeholder's own `a:lstStyle` level `a:defRPr`, else the master
+/// `p:txStyles` tier, else the presentation's own `p:defaultTextStyle`.
+/// Exactly the tier order, and the same attribute-level fallthrough,
+/// that [`resolve_slide_paragraph_aligns_with_chain`] and
+/// [`resolve_shape_text_runs`]'s own `placeholder_sz_centipt` already
+/// ride for `@algn` and `@sz`.
+///
+/// **The real, measured gap this closes**: `Test_Examples/pptx/
+/// poi_60810.pptx` slide1's title run authors only `lang`/`dirty`; its
+/// bold and its all-caps both live on `<a:defRPr sz="2400" b="1"
+/// cap="all">`, authored identically on the slideLayout's own matching
+/// `title` placeholder and on the slideMaster's own `p:titleStyle`.
+/// Neither tier was reachable -- [`resolve_slide_run_styles`] took no
+/// chain argument at all, alone among this module's resolvers -- so
+/// PowerPoint's bold, all-caps "TODAY'S SESSION" rendered as
+/// regular-weight "Today's session".
+///
+/// Every `None` argument skips exactly that tier, so
+/// `(tree, font_scheme, None, None, None, None)` is the historical
+/// [`resolve_slide_run_styles`] behavior plus the own-`a:lstStyle` tier
+/// (which reads the shape's own body and needs no chain input).
+#[must_use]
+pub fn resolve_slide_run_styles_with_chain(
+    tree: &ShapeTree,
+    font_scheme: &FontScheme,
+    layout_tree: Option<&ShapeTree>,
+    master_shape_tree: Option<&ShapeTree>,
+    master_tree: Option<&RawTree>,
+    presentation_tree: Option<&RawTree>,
+) -> Vec<ResolvedRunStyle> {
     let mut out = Vec::new();
-    collect_run_styles(&tree.shapes, font_scheme, &mut out);
+    collect_run_styles(
+        &tree.shapes,
+        font_scheme,
+        layout_tree,
+        master_shape_tree,
+        master_tree,
+        presentation_tree,
+        &mut out,
+    );
     out
 }
 
 fn collect_run_styles(
     nodes: &[ShapeNode],
     font_scheme: &FontScheme,
+    layout_tree: Option<&ShapeTree>,
+    master_shape_tree: Option<&ShapeTree>,
+    master_tree: Option<&RawTree>,
+    presentation_tree: Option<&RawTree>,
     out: &mut Vec<ResolvedRunStyle>,
 ) {
     for node in nodes {
         match node {
             ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
-                out.extend(resolve_shape_run_styles(s, font_scheme));
+                out.extend(resolve_shape_run_styles(
+                    s,
+                    font_scheme,
+                    layout_tree,
+                    master_shape_tree,
+                    master_tree,
+                    presentation_tree,
+                ));
             }
-            ShapeNode::Group(g) => collect_run_styles(&g.children, font_scheme, out),
+            ShapeNode::Group(g) => collect_run_styles(
+                &g.children,
+                font_scheme,
+                layout_tree,
+                master_shape_tree,
+                master_tree,
+                presentation_tree,
+                out,
+            ),
             ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
         }
     }
 }
 
-fn resolve_shape_run_styles(shape: &Shape, font_scheme: &FontScheme) -> Vec<ResolvedRunStyle> {
+/// One `a:defRPr` attribute's own value from the first tier of `shape`'s
+/// character-property chain that authors it -- the shared body of
+/// [`resolve_slide_run_styles_with_chain`]'s per-attribute fallthrough
+/// (that function's own doc comment has the tier order and the real
+/// fixture bug). Returned as the raw attribute string, the caller mapping
+/// it onto whatever type the property actually is, so one walk serves
+/// `@b`/`@i`/`@cap` alike and the three cannot drift onto different tiers.
+fn inherited_def_rpr_attr(
+    shape: &Shape,
+    layout_tree: Option<&ShapeTree>,
+    master_shape_tree: Option<&ShapeTree>,
+    master_tree: Option<&RawTree>,
+    presentation_tree: Option<&RawTree>,
+    level: u8,
+    attr: &str,
+) -> Option<String> {
+    shape
+        .body
+        .as_ref()
+        .and_then(|b| lst_style_lvl_def_rpr_attr(&b.unknown, level, attr))
+        .or_else(|| {
+            shape.ph.as_ref().and_then(|ph| {
+                xenon_layout::placeholder::resolve_placeholder_property(
+                    ph,
+                    layout_tree,
+                    master_shape_tree,
+                    |candidate| {
+                        lst_style_lvl_def_rpr_attr(&candidate.body.as_ref()?.unknown, level, attr)
+                    },
+                )
+                .map(|(value, _level)| value)
+            })
+        })
+        .or_else(|| {
+            shape.ph.as_ref().zip(master_tree).and_then(|(ph, mt)| {
+                master_tx_style_def_rpr_attr(mt, ph.ph_type.as_deref(), level, attr)
+            })
+        })
+        .or_else(|| {
+            presentation_tree.and_then(|pt| default_text_style_def_rpr_attr(pt, level, attr))
+        })
+}
+
+/// A bag-preserved `a:lstStyle`'s own `a:lvlNpPr/a:defRPr@{attr}` at
+/// `level` -- [`lst_style_lvl_def_rpr_sz`]'s type-agnostic sibling. That
+/// function is left exactly as it is, already tested, rather than
+/// refactored onto this one for an unrelated run's new callers -- the
+/// same tradeoff [`master_tx_style_lvl_node`]'s own doc comment records
+/// for its `master_tx_style_sz_centipt` sibling. Same attribute-level
+/// fallthrough: a level entry whose `a:defRPr` exists but carries no
+/// `attr` resolves `None`, letting the walk continue outward.
+fn lst_style_lvl_def_rpr_attr(body_bag: &UnknownBag, level: u8, attr: &str) -> Option<String> {
+    let (text, start, end) = lst_style_lvl_span(body_bag, level)?;
+    let lvl_text = &text[start..end];
+    let def_rpr_start = find_tag_start(lvl_text, "defRPr")?;
+    extract_own_attr(lvl_text, def_rpr_start, attr)
+}
+
+/// The master `p:txStyles` chain's own `a:defRPr` attribute tier --
+/// [`master_tx_style_algn`]'s `a:defRPr`-nested sibling, over the
+/// identical [`master_tx_style_lvl_node`] walk. `None` at any missing
+/// step, never fabricated.
+fn master_tx_style_def_rpr_attr(
+    master_tree: &RawTree,
+    ph_type: Option<&str>,
+    level: u8,
+    attr: &str,
+) -> Option<String> {
+    let lvl_node = master_tx_style_lvl_node(master_tree, ph_type, level)?;
+    let def_rpr = find_first_by_local_name(master_tree, lvl_node, b"defRPr")?;
+    raw_attr_string(master_tree, def_rpr, attr)
+}
+
+/// [`default_text_style_algn`]'s own `a:defRPr` attribute sibling -- the
+/// presentation-level `p:defaultTextStyle` tier, unkeyed by placeholder
+/// type for the same reason that function's own doc comment records.
+fn default_text_style_def_rpr_attr(
+    presentation_tree: &RawTree,
+    level: u8,
+    attr: &str,
+) -> Option<String> {
+    let root = presentation_tree.root_index();
+    let default_text_style =
+        find_first_by_local_name(presentation_tree, root, b"defaultTextStyle")?;
+    let lvl_tag = lvl_ppr_tag(level);
+    let lvl_node = find_first_by_local_name(presentation_tree, default_text_style, &lvl_tag)?;
+    let def_rpr = find_first_by_local_name(presentation_tree, lvl_node, b"defRPr")?;
+    raw_attr_string(presentation_tree, def_rpr, attr)
+}
+
+/// One attribute's own value off an already-located [`RawTree`] element
+/// node, as an owned `String` -- the shared tail of
+/// [`master_tx_style_def_rpr_attr`] and
+/// [`default_text_style_def_rpr_attr`], which differ only in how they
+/// find that node.
+fn raw_attr_string(tree: &RawTree, node: usize, attr: &str) -> Option<String> {
+    let RawKind::Element { attrs, .. } = &tree.node(node).kind else {
+        return None;
+    };
+    attrs
+        .iter()
+        .find(|a| a.name.as_slice() == attr.as_bytes())
+        .and_then(|a| std::str::from_utf8(&a.value_raw).ok())
+        .map(str::to_string)
+}
+
+/// ECMA `xsd:boolean`'s own four-value lexical space, read off an
+/// `a:defRPr` attribute string -- `xenon_model::lift`'s own (private)
+/// boolean reader duplicated here for the same crate-internal-boundary
+/// reason [`align_kind_from_str`]'s doc comment records. Anything else
+/// resolves `None` ("this tier authored something unreadable"), never a
+/// fabricated `false`, which would wrongly stop the chain.
+fn bool_from_attr(s: &str) -> Option<bool> {
+    match s {
+        "1" | "true" => Some(true),
+        "0" | "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// `@cap`'s own ECMA `ST_TextCapsType` lexical space (3 values) --
+/// `xenon_model::lift::caps_kind`'s duplicate, same reason as
+/// [`bool_from_attr`].
+fn caps_kind_from_attr(s: &str) -> Option<CapsKind> {
+    match s {
+        "none" => Some(CapsKind::None),
+        "small" => Some(CapsKind::Small),
+        "all" => Some(CapsKind::All),
+        _ => None,
+    }
+}
+
+fn resolve_shape_run_styles(
+    shape: &Shape,
+    font_scheme: &FontScheme,
+    layout_tree: Option<&ShapeTree>,
+    master_shape_tree: Option<&ShapeTree>,
+    master_tree: Option<&RawTree>,
+    presentation_tree: Option<&RawTree>,
+) -> Vec<ResolvedRunStyle> {
     let Some(body) = shape.body.as_ref() else {
         return Vec::new();
     };
@@ -546,13 +781,53 @@ fn resolve_shape_run_styles(shape: &Shape, font_scheme: &FontScheme) -> Vec<Reso
             let Ok(paragraph_index) = u32::try_from(pi) else {
                 return Vec::new();
             };
+            // The `a:lvlNpPr` key every tier of the `a:defRPr` chain is
+            // looked up by -- computed per PARAGRAPH, not once per shape,
+            // for the same reason `resolve_shape_text_runs`'s own
+            // `placeholder_sz_centipt` doc comment gives: `a:pPr@lvl` can
+            // legitimately differ paragraph-to-paragraph within one shape.
+            let level = para.props.as_ref().and_then(|p| p.level).unwrap_or(0);
             para.runs
                 .iter()
                 .enumerate()
                 .filter_map(|(ri, run)| {
                     let run_index = u32::try_from(ri).ok()?;
-                    let bold = run.r_pr.as_ref().and_then(|p| p.bold).unwrap_or(false);
-                    let italic = run.r_pr.as_ref().and_then(|p| p.italic).unwrap_or(false);
+                    // Direct `a:rPr` wins; absent that, the `a:defRPr`
+                    // chain (`resolve_slide_run_styles_with_chain`'s own
+                    // doc comment has the tier order and the real
+                    // fixture bug). Each attribute walks the chain
+                    // independently and only when the run itself is
+                    // silent about it, so a run that authors `b="0"`
+                    // still beats a bold layout default.
+                    let inherited = |attr: &str| {
+                        inherited_def_rpr_attr(
+                            shape,
+                            layout_tree,
+                            master_shape_tree,
+                            master_tree,
+                            presentation_tree,
+                            level,
+                            attr,
+                        )
+                    };
+                    let bold = run
+                        .r_pr
+                        .as_ref()
+                        .and_then(|p| p.bold)
+                        .or_else(|| inherited("b").as_deref().and_then(bool_from_attr))
+                        .unwrap_or(false);
+                    let italic = run
+                        .r_pr
+                        .as_ref()
+                        .and_then(|p| p.italic)
+                        .or_else(|| inherited("i").as_deref().and_then(bool_from_attr))
+                        .unwrap_or(false);
+                    let caps = run
+                        .r_pr
+                        .as_ref()
+                        .and_then(|p| p.caps)
+                        .or_else(|| inherited("cap").as_deref().and_then(caps_kind_from_attr))
+                        .unwrap_or(CapsKind::None);
                     let underline = run
                         .r_pr
                         .as_ref()
@@ -591,6 +866,7 @@ fn resolve_shape_run_styles(shape: &Shape, font_scheme: &FontScheme) -> Vec<Reso
                         run_index,
                         bold,
                         italic,
+                        caps,
                         underline,
                         strike,
                         baseline_shift_pct1000,
