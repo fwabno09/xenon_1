@@ -3560,8 +3560,22 @@ fn build_glyph_runs(
 
         for (seg_idx, seg_runs) in segments.into_iter().enumerate() {
             let is_para_last_segment = seg_idx == last_seg_idx;
+            // **`a:bodyPr@wrap="none"` does not consult the wrapper at
+            // all.** Its text lays out on one line per paragraph and
+            // overflows the shape box, which is exactly what both
+            // wrappers' own `None` arm already does -- so this is a
+            // guard on the call, not a second layout path. Explicit
+            // `a:br` breaks are unaffected: those are already separate
+            // segments by the time this loop runs, which is why the
+            // fixture's two-line title stays two lines instead of
+            // becoming one. See `TextInsets::wrap_none`.
             if seg_runs.len() > 1 {
-                match wrap_multi_run_paragraph(&seg_runs, run_styles, scene) {
+                let wrapped = if insets.wrap_none {
+                    None
+                } else {
+                    wrap_multi_run_paragraph(&seg_runs, run_styles, scene)
+                };
+                match wrapped {
                     Some(lines) => {
                         let last_idx = lines.len() - 1;
                         for (idx, mut line_entries) in lines.into_iter().enumerate() {
@@ -3615,7 +3629,12 @@ fn build_glyph_runs(
                     }
                 }
             } else if let Some(run) = seg_runs.into_iter().next() {
-                match wrap_single_run_paragraph(&run, run_styles, scene) {
+                let wrapped = if insets.wrap_none {
+                    None
+                } else {
+                    wrap_single_run_paragraph(&run, run_styles, scene)
+                };
+                match wrapped {
                     Some(lines) => {
                         // Same shape, same loop as the multi-run `Some` arm
                         // just above: as of this pass, both wrap functions
@@ -6690,6 +6709,7 @@ mod build_glyph_runs_wrapping_tests {
                     b: 0,
                     line_spacing_pct1000: 100_000,
                     anchor,
+                    wrap_none: false,
                 },
             )]
         };

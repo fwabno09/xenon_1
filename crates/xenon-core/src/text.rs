@@ -138,6 +138,7 @@ use xenon_model::object_id::ObjectId;
 use xenon_model::tree::{
     AlignKind, AnchorKind, Autofit, AutofitKind, BodyPr, BulletKind, ColorSpec, ColorValue,
     Paragraph, PctOrPts, PhRef, RunKind, Shape, ShapeNode, ShapeTree, StrikeKind, UnderlineKind,
+    WrapKind,
 };
 use xenon_raster::backend::TextDecoration;
 use xenon_raster::glyph::font_summary;
@@ -707,6 +708,30 @@ pub struct TextInsets {
     /// default`] both carry `Top`, byte-identical to every render before
     /// this field existed.
     pub anchor: AnchorKind,
+    /// The shape's own `a:bodyPr@wrap="none"` — its text lays out on one
+    /// line per paragraph and is allowed to **overflow the shape box**,
+    /// rather than being broken at word boundaries to fit it.
+    ///
+    /// Rides here for the reason [`Self::anchor`] does: `a:bodyPr` is
+    /// where it is authored, the same element the four insets come from,
+    /// and this struct already reaches the renderer per shape.
+    ///
+    /// **`xenon_model::tree::BodyPr` has carried `@wrap` since the P0
+    /// lift and nothing ever read it** — the same shape of gap the four
+    /// insets themselves were in, and found the same way. The value is
+    /// `ST_TextWrappingType`, whose two members are `square` (wrap, the
+    /// default) and `none`. 600 `a:bodyPr` elements across this repo's
+    /// 262-fixture ground-truth corpus author `none`, against 3273
+    /// `square` and 13244 that leave it absent.
+    ///
+    /// **Direct authoring only, deliberately, unlike `anchor`.** A shape
+    /// carrying `wrap="none"` almost always carries `a:spAutoFit` too and
+    /// has had its `a:ext` written out already fitted to the unwrapped
+    /// text; inheriting `none` down a placeholder chain onto a shape
+    /// whose extent was never fitted that way would push text outside a
+    /// box PowerPoint keeps it inside. `anchor` has no such coupling,
+    /// which is why it resolves through the chain and this does not.
+    pub wrap_none: bool,
 }
 
 impl Default for TextInsets {
@@ -718,6 +743,7 @@ impl Default for TextInsets {
             b: DEFAULT_INSET_B_EMU,
             line_spacing_pct1000: 100_000,
             anchor: AnchorKind::Top,
+            wrap_none: false,
         }
     }
 }
@@ -740,6 +766,10 @@ impl TextInsets {
         b: 0,
         line_spacing_pct1000: 100_000,
         anchor: AnchorKind::Top,
+        // `false` is the ECMA default (`square`) and is also what every
+        // render before this field existed did, so a shape that never
+        // reached the resolver keeps wrapping exactly as it used to.
+        wrap_none: false,
     };
 }
 
@@ -928,6 +958,10 @@ fn collect_text_insets(
                     b: bp.inset_b.unwrap_or(d.b),
                     line_spacing_pct1000: 100_000,
                     anchor: AnchorKind::Top,
+                    // Direct authoring only -- see the field's own doc
+                    // comment for why this one does NOT walk the
+                    // placeholder chain the way `anchor` below does.
+                    wrap_none: bp.wrap == Some(WrapKind::None),
                 });
                 insets.line_spacing_pct1000 = line_spacing_pct1000;
                 // Own direct `@anchor` first (direct always wins), then
@@ -7481,6 +7515,60 @@ mod tests {
         assert_eq!(insets[0].1.t, DEFAULT_INSET_T_EMU);
         assert_eq!(insets[0].1.r, 182_880);
         assert_eq!(insets[0].1.b, DEFAULT_INSET_B_EMU);
+        assert!(
+            !insets[0].1.wrap_none,
+            "an absent @wrap is ECMA's `square`, i.e. it wraps"
+        );
+    }
+
+    /// `a:bodyPr@wrap` reaches [`TextInsets::wrap_none`] -- the flag
+    /// `crate::render` reads to decide whether a paragraph may be broken
+    /// at word boundaries at all.
+    ///
+    /// **`ST_TextWrappingType` has exactly two members and only one of
+    /// them suppresses wrapping**, so `square` and absent must both come
+    /// back `false` and only `none` `true`. Asserting all three is the
+    /// point: a resolver that keyed on "the attribute is present" rather
+    /// than on its value would pass a `none`-only test and then stop
+    /// wrapping every shape that authors `square` explicitly -- 3273 of
+    /// them across this repo's ground-truth corpus, against 600 `none`.
+    #[test]
+    fn text_insets_carry_wrap_none_only_for_the_none_value() {
+        let make = |wrap: Option<WrapKind>| {
+            let mut body = text_body(vec![para_with_runs(vec![run_with("A", None)])]);
+            body.body_pr = Some(Box::new(BodyPr {
+                inset_l: None,
+                inset_t: None,
+                inset_r: None,
+                inset_b: None,
+                anchor: None,
+                anchor_ctr: None,
+                wrap,
+                vert: None,
+                num_col: None,
+                spc_col: None,
+                autofit: None,
+                unknown_attrs: vec![],
+                unknown: UnknownBag::default(),
+                at: at(),
+            }));
+            let tree = ShapeTree {
+                shapes: vec![shape_with_body("a#1", Some(body))],
+                unknown_attrs: vec![],
+                unknown: UnknownBag::default(),
+                at: at(),
+            };
+            resolve_slide_text_insets(&tree)[0].1
+        };
+        assert!(make(Some(WrapKind::None)).wrap_none, "wrap=\"none\"");
+        assert!(!make(Some(WrapKind::Square)).wrap_none, "wrap=\"square\"");
+        assert!(!make(None).wrap_none, "@wrap absent defaults to square");
+
+        // The four insets must be untouched by any of it -- `@wrap` and
+        // `@lIns`..`@bIns` are independent attributes of one element, and
+        // reading one must not disturb another.
+        assert_eq!(make(Some(WrapKind::None)).l, DEFAULT_INSET_L_EMU);
+        assert_eq!(make(Some(WrapKind::None)).b, DEFAULT_INSET_B_EMU);
     }
 
     /// The title-placeholder line-spacing carve-out
