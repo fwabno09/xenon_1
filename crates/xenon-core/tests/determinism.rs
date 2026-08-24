@@ -18,19 +18,34 @@
 //!
 //! Honest scope: DET-REQ-8 lists four hashable artifact classes (PNG
 //! frame bytes, canonical report JSON, IR bytes, the DET-REQ-3 geometry
-//! fingerprint). Only the first two now have a concrete, callable
-//! producer anywhere in this codebase: `xenon_core::render::
-//! render_all_slides` (frame bytes) and, added in this round,
+//! fingerprint). Three now have a concrete, callable producer anywhere in
+//! this codebase: `xenon_core::render::render_all_slides` (frame bytes);
 //! `xenon_layout::scene::geometry_fingerprint` (DET-REQ-3's geometry
 //! comparand — canonical SHA-256 over a `ResolvedScene`'s rects and
 //! transforms; see that function's own doc comment for the still-missing
 //! per-line-glyph half of DET-REQ-3's text, which has no producer of its
-//! own yet). Canonical report JSON and IR bytes still have no producer at
-//! all, so this harness slice covers frame-hash and geometry-fingerprint
-//! determinism only, not the full quadruple. DET-REQ-10's literal counts
-//! (100 same-process + 10 fresh-process, CI-tier) are scaled down to the
-//! numbers the spec's own "Local determinism loop" section names for
-//! local/every-`cargo test` use (10 same-process + 3 fresh-process) so
+//! own yet); and, added in this round, canonical report JSON via
+//! `xenon_core::verify::verify_document` -> `Report::to_json_string`
+//! (`xenon-verify`'s hand-rolled canonical writer, `crates/xenon-verify/
+//! src/json.rs` — the module doc there already asserts fixed field order
+//! and sorted free-form maps make its output canonical by construction;
+//! this file is what actually *proves* that by repeated-run hash
+//! comparison instead of only asserting it). A prior version of this
+//! comment claimed report JSON "still ha[d] no producer at all" — that was
+//! true when this file was first written but is no longer true; the
+//! producer existed already (`Report::to_json_string`, used elsewhere for
+//! single-run JSON-shape assertions, e.g. `xenon-cli/tests/verify_cli.rs`)
+//! but no test anywhere ran the DET-REQ-10 repeated-run *protocol* over it
+//! specifically, so this file's own scope note was stale. IR bytes
+//! (`Engine::compile_timeline`'s Timeline IR JSON) likely has a producer
+//! too now but is left for a follow-on slice: it needs a stateful,
+//! `&mut Engine` call keyed by slide index rather than a plain
+//! `&[u8] -> String` free function, so wiring it into this file's
+//! same-process/fresh-process harness shape is a distinct, separately-
+//! sized piece of work, not a two-line addition. DET-REQ-10's literal
+//! counts (100 same-process + 10 fresh-process, CI-tier) are scaled down
+//! to the numbers the spec's own "Local determinism loop" section names
+//! for local/every-`cargo test` use (10 same-process + 3 fresh-process) so
 //! this stays fast enough to run on every invocation, not just nightly.
 //! DET-REQ-7's cross-platform matrix is untouched — this only ever runs
 //! on whatever single platform executes `cargo test`.
@@ -42,6 +57,7 @@ use std::process::Command;
 
 use sha2::{Digest, Sha256};
 use xenon_core::render::{render_all_slides, resolve_slide_scene_with_chain, slide_part_names};
+use xenon_core::verify::verify_document;
 use xenon_layout::scene::geometry_fingerprint;
 use xenon_model::package::Package;
 use xenon_opc::container::OpcLimits;
@@ -94,9 +110,32 @@ fn render_hash(pptx_bytes: &[u8], inject_fresh_process_variance: bool) -> (usize
     (outcomes.len(), format!("{:x}", hasher.finalize()))
 }
 
+/// DET-REQ-8's second hashable artifact class made real: "canonical
+/// report JSON bytes (the engine's serialization is already canonical —
+/// asserted)". This function is the harness's actual check of that
+/// parenthetical assertion, not a restatement of it — it runs the real
+/// `open -> verify -> serialize` path end to end
+/// (`xenon_core::verify::verify_document`, the same free function
+/// `xenon-cli`'s own `verify` subcommand calls) and hashes the resulting
+/// canonical JSON string's UTF-8 bytes with SHA-256, the exact hash rule
+/// DET-REQ-8 names. Hashing the byte length ahead of the bytes themselves
+/// (matching `render_hash`'s own per-artifact framing above) means a
+/// truncated-vs-padded pair of otherwise-identical-prefix strings cannot
+/// collide.
+fn report_hash(pptx_bytes: &[u8]) -> String {
+    let report = verify_document(pptx_bytes)
+        .expect("verify_document should open and verify this fixture");
+    let json = report.to_json_string();
+    let mut hasher = Sha256::new();
+    hasher.update((json.len() as u64).to_le_bytes());
+    hasher.update(json.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
 const CHILD_FIXTURE_ENV: &str = "XENON_DET_CHILD_FIXTURE";
 const CHILD_INJECT_ENV: &str = "XENON_DET_CHILD_INJECT";
 const CHILD_MARKER: &str = "XENON_DET_CHILD_HASH=";
+const CHILD_REPORT_MARKER: &str = "XENON_DET_CHILD_REPORT_HASH=";
 
 /// Not a standalone test in its own right — a no-op whenever
 /// `CHILD_FIXTURE_ENV` is unset, which is the case for every normal
@@ -108,6 +147,17 @@ const CHILD_MARKER: &str = "XENON_DET_CHILD_HASH=";
 /// --nocapture` and this env var set, and reads the printed hash back
 /// off the child's stdout. This is how DET-REQ-10's fresh-process leg
 /// gets made real inside a plain `cargo test` run.
+///
+/// Prints *both* the render-hash marker and the report-hash marker every
+/// time: one child process, one real `Package::open` of the fixture
+/// bytes, both DET-REQ-8 artifact classes hashed off that same open —
+/// exactly mirroring the spec's own `run_all_ops_hash` pseudocode ("one
+/// hash over the concatenated canonical outputs", §"Determinism harness
+/// pseudocode"), except kept as two separate markers rather than one
+/// concatenated hash so a caller that only wants one leg (e.g. the
+/// render-only fresh-process sensitivity self-test below) can ignore the
+/// marker it does not need instead of the two artifact classes silently
+/// masking each other inside a single combined digest.
 #[test]
 fn determinism_child_entry() {
     let Ok(fixture) = std::env::var(CHILD_FIXTURE_ENV) else {
@@ -117,10 +167,19 @@ fn determinism_child_entry() {
     let bytes = fs::read(&fixture).unwrap_or_else(|e| panic!("read {fixture}: {e}"));
     let (_, hash) = render_hash(&bytes, inject);
     println!("{CHILD_MARKER}{hash}");
+    println!("{CHILD_REPORT_MARKER}{}", report_hash(&bytes));
     std::process::exit(0);
 }
 
-fn run_fresh_process_hash(fixture_path: &Path, inject: bool) -> String {
+/// Spawns one fresh child process running exactly [`determinism_child_entry`]
+/// on `fixture_path` and returns its raw stdout (both markers, one per
+/// line) for a caller to pick a marker out of. Shared by
+/// [`run_fresh_process_hash`] and [`run_fresh_process_report_hash`] so
+/// there is exactly one place that knows how to spawn the child — two
+/// independent spawn implementations could drift (e.g. one forgetting
+/// `--nocapture`, silently swallowing the very stdout the harness reads
+/// hashes back from).
+fn spawn_child_stdout(fixture_path: &Path, inject: bool) -> String {
     let exe = std::env::current_exe().expect("current_exe should resolve inside a test binary");
     let mut cmd = Command::new(exe);
     cmd.arg("--exact")
@@ -138,11 +197,32 @@ fn run_fresh_process_hash(fixture_path: &Path, inject: bool) -> String {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn run_fresh_process_hash(fixture_path: &Path, inject: bool) -> String {
+    let stdout = spawn_child_stdout(fixture_path, inject);
     stdout
         .lines()
         .find_map(|l| l.strip_prefix(CHILD_MARKER))
-        .unwrap_or_else(|| panic!("child produced no hash marker; stdout was: {stdout}"))
+        .unwrap_or_else(|| panic!("child produced no render-hash marker; stdout was: {stdout}"))
+        .to_string()
+}
+
+/// DET-REQ-8/DET-REQ-10 fresh-process leg for canonical report JSON: same
+/// spawn mechanism as [`run_fresh_process_hash`], reading the report-hash
+/// marker instead of the render-hash marker off the same child's stdout.
+/// No `inject` parameter — the pid-injection sensitivity self-test is
+/// exercised once, generically, via the render-hash leg
+/// (`harness_sensitivity_self_test_detects_injected_fresh_process_divergence`
+/// below); the spec's own acceptance criterion ("harness sensitivity test
+/// green") is a single named test, not one instance per artifact class.
+fn run_fresh_process_report_hash(fixture_path: &Path) -> String {
+    let stdout = spawn_child_stdout(fixture_path, false);
+    stdout
+        .lines()
+        .find_map(|l| l.strip_prefix(CHILD_REPORT_MARKER))
+        .unwrap_or_else(|| panic!("child produced no report-hash marker; stdout was: {stdout}"))
         .to_string()
 }
 
@@ -331,5 +411,86 @@ fn geometry_fingerprint_is_identical_across_two_independent_real_pptx_resolves()
         first_slide_fingerprints[0], first_slide_fingerprints[1],
         "ascii-text.pptx's one-shape slide1 must not fingerprint the same \
          as three-slides.pptx's zero-shape slide1"
+    );
+}
+
+// ---- DET-REQ-8 canonical report JSON, DET-REQ-10 repeated-run protocol
+// ---- (same-process + fresh-process legs), the gap this round closes.
+
+/// DET-REQ-10's same-process leg, applied to canonical report JSON rather
+/// than frame bytes: 10 sequential `verify_document` calls on the
+/// identical input bytes must all serialize to byte-identical canonical
+/// JSON (per DET-REQ-8's "canonical report JSON bytes ... hashed
+/// SHA-256"). Each call is a fully independent `Package::open` + verify
+/// pass (`verify_document` takes raw bytes, not a shared `Package`), so
+/// this is not just re-serializing one cached `Report` ten times.
+#[test]
+fn same_process_ten_repeats_report_json_is_hash_identical_ascii_text() {
+    let bytes = fs::read(corpus_pptx_path("ascii-text.pptx")).expect("read ascii-text.pptx");
+    let hashes: Vec<String> = (0..10).map(|_| report_hash(&bytes)).collect();
+    assert!(
+        hashes.iter().all(|h| h == &hashes[0]),
+        "DET-REQ-8/DET-REQ-10: 10 same-process report-JSON repeats diverged: {hashes:?}"
+    );
+}
+
+/// Same protocol, the three-slide fixture (a different diagnostic surface
+/// shape: `document.slide_count` is 3, not 1, and `off_slide`'s own
+/// per-slide loop actually iterates more than once) so this is not a
+/// single-fixture, single-slide fluke.
+#[test]
+fn same_process_ten_repeats_report_json_is_hash_identical_three_slides() {
+    let bytes = fs::read(corpus_pptx_path("three-slides.pptx")).expect("read three-slides.pptx");
+    let hashes: Vec<String> = (0..10).map(|_| report_hash(&bytes)).collect();
+    assert!(
+        hashes.iter().all(|h| h == &hashes[0]),
+        "10 same-process report-JSON repeats diverged: {hashes:?}"
+    );
+}
+
+/// DET-REQ-10's fresh-process leg (3x — the spec's own local-loop count,
+/// see `fresh_process_three_repeats_are_hash_identical_ascii_text` above
+/// for the same count applied to render hashes) for canonical report
+/// JSON: 3 independent child processes, each opening and verifying the
+/// same fixture from a cold process start, must all agree with each
+/// other and with one same-process computation. This is the report-JSON
+/// half of the same init-order/uninitialized-state bug class the
+/// render-hash fresh-process leg already covers — a class two
+/// same-process calls structurally cannot surface (see this file's own
+/// module doc comment).
+#[test]
+fn fresh_process_three_repeats_report_json_is_hash_identical_ascii_text() {
+    let path = corpus_pptx_path("ascii-text.pptx");
+    let bytes = fs::read(&path).expect("read ascii-text.pptx");
+    let in_process_hash = report_hash(&bytes);
+
+    let mut hashes = vec![in_process_hash];
+    for _ in 0..3 {
+        hashes.push(run_fresh_process_report_hash(&path));
+    }
+    assert!(
+        hashes.iter().all(|h| h == &hashes[0]),
+        "DET-REQ-10: fresh-process report-JSON runs (or the in-process \
+         baseline) diverged: {hashes:?}"
+    );
+}
+
+/// Sanity floor for `report_hash` itself, the same discipline
+/// `different_input_yields_a_different_fingerprint`-style checks apply
+/// elsewhere in this workspace: a constant-string or otherwise degenerate
+/// `report_hash` would make every equality assertion above pass
+/// vacuously (a function that always returns `"deadbeef"` is trivially
+/// "stable across repeats"). ascii-text.pptx and three-slides.pptx have
+/// different `document.slide_count` values (1 vs 3) baked directly into
+/// the canonical JSON, so their report hashes must differ.
+#[test]
+fn report_hash_differs_for_fixtures_with_different_slide_counts() {
+    let ascii = fs::read(corpus_pptx_path("ascii-text.pptx")).expect("read ascii-text.pptx");
+    let three = fs::read(corpus_pptx_path("three-slides.pptx")).expect("read three-slides.pptx");
+    assert_ne!(
+        report_hash(&ascii),
+        report_hash(&three),
+        "ascii-text.pptx (1 slide) and three-slides.pptx (3 slides) must not \
+         collide on report-JSON hash"
     );
 }
