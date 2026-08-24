@@ -4475,6 +4475,64 @@ fn paint_radar(
     let box_y0 = py0 + ((py1 - py0) - side) / 2;
     let center = (box_x0 + side / 2, box_y0 + side / 2);
 
+    // The radar WEB: one closed polygon per value tick, joining the
+    // spoke ends at that radius, plus the tick's own label up the
+    // 12-o'clock spoke. `c:valAx/c:majorGridlines` was parsed but
+    // never painted here, so a radar rendered as a bare cross with
+    // no rings and no value labels at all -- the real PowerPoint
+    // export of `poi_radar-chart` has five concentric diamonds and
+    // labels 0,2,4,6,8,10. Painted FIRST so the spokes and the data
+    // polygon sit on top, matching that export's own paint order.
+    let tick_step = nice_step(range);
+    let ring_frac = |v: i64| -> i32 {
+        i32::try_from(round_emu(
+            i128::from(v - axis_min) * i128::from(CHART_BOX_HALF_FRAC),
+            i128::from(range),
+        ))
+        .unwrap_or(0)
+    };
+    if tick_step > 0 {
+        if chart.value_axis_gridlines {
+            let mut v = axis_min + tick_step;
+            let mut guard = 0;
+            while v <= axis_max && guard < 32 {
+                guard += 1;
+                let r_frac = ring_frac(v);
+                let mut ring = Vec::with_capacity(n);
+                for i in 0..n {
+                    let angle =
+                        (i as i64 * i64::from(CHART_FULL_CIRCLE_60K) / n as i64) as i32;
+                    ring.push(chart_circle_point_frac(angle, r_frac));
+                }
+                ctx.custom_polygon(
+                    (box_x0, box_y0),
+                    (side, side),
+                    &ring,
+                    None,
+                    Some(CHART_GRIDLINE_COLOR),
+                );
+                v += tick_step;
+            }
+        }
+        let mut v = axis_min;
+        let mut guard = 0;
+        while v <= axis_max && guard < 32 {
+            guard += 1;
+            let (fx, fy) = chart_circle_point_frac(0, ring_frac(v));
+            let (lx, ly) = chart_frac_to_emu((box_x0, box_y0), side, fx, fy);
+            let label = format_value_micros(v);
+            let tw = chart_text_width_emu(&label, CHART_TEXT_SZ_CENTIPT);
+            ctx.text(
+                lx - tw - CHART_LABEL_GAP_EMU,
+                ly - CHART_TEXT_HALF_H_EMU,
+                &label,
+                CHART_TEXT_SZ_CENTIPT,
+                Rgba8::BLACK,
+            );
+            v += tick_step;
+        }
+    }
+
     if chart.category_axis_gridlines {
         for i in 0..n {
             let angle = (i as i64 * i64::from(CHART_FULL_CIRCLE_60K) / n as i64) as i32;
