@@ -28,6 +28,10 @@ struct M {
     lh_flags: u16,
     /// Compression method (both LH and CD); 0 = Stored.
     method: u16,
+    /// Local-header extra-field bytes verbatim (e.g. a hand-built ZIP64
+    /// `0x0001` sub-record) — `None` mirrors real single-part archives'
+    /// common case of no LH extra at all.
+    lh_extra: Option<Vec<u8>>,
 }
 
 impl Default for M {
@@ -40,8 +44,23 @@ impl Default for M {
             cd_usize: None,
             lh_flags: 0,
             method: 0,
+            lh_extra: None,
         }
     }
+}
+
+/// Build a ZIP64 extra-field (`0x0001`) sub-record carrying `fields` (each
+/// an 8-byte little-endian 64-bit value) in APPNOTE order — the same shape
+/// a real ZIP64-aware encoder writes into a local header once either size
+/// is sentinel'd (`writer.rs`'s "MUST include BOTH" local-header rule).
+fn zip64_extra_record(fields: &[u64]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&0x0001u16.to_le_bytes());
+    out.extend_from_slice(&((fields.len() * 8) as u16).to_le_bytes());
+    for f in fields {
+        out.extend_from_slice(&f.to_le_bytes());
+    }
+    out
 }
 
 /// Deterministic single-disk ZIP: local headers + data, central directory,
@@ -56,6 +75,7 @@ fn build_zip(members: &[M]) -> Vec<u8> {
         let csize = u32::try_from(m.data.len()).expect("small member");
         let usize_cd = m.cd_usize.unwrap_or(csize);
         let (lh_csize, lh_usize) = m.lh_sizes.unwrap_or((csize, usize_cd));
+        let lh_extra: &[u8] = m.lh_extra.as_deref().unwrap_or(&[]);
         // local header
         out.extend_from_slice(b"PK\x03\x04");
         out.extend_from_slice(&20u16.to_le_bytes()); // version needed
@@ -67,8 +87,9 @@ fn build_zip(members: &[M]) -> Vec<u8> {
         out.extend_from_slice(&lh_csize.to_le_bytes());
         out.extend_from_slice(&lh_usize.to_le_bytes());
         out.extend_from_slice(&(lh_name.len() as u16).to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(&(lh_extra.len() as u16).to_le_bytes());
         out.extend_from_slice(lh_name);
+        out.extend_from_slice(lh_extra);
         out.extend_from_slice(m.data);
         // central-directory row (authoritative: name, sizes, offset)
         cd.extend_from_slice(b"PK\x01\x02");
@@ -194,6 +215,90 @@ fn data_descriptor_zero_lh_sizes_earn_no_note() {
         .expect("descriptor-flagged member reads via CD sizes");
     assert_eq!(got.bytes, b"content");
     assert!(got.notes.is_empty(), "bit-3 zero sizes are not a mismatch");
+}
+
+#[test]
+fn lh_zip64_extra_resolves_to_a_real_match_earns_no_note() {
+    // A LH declaring the ZIP64 sentinel on both size fields (APPNOTE
+    // 4.5.3's "MUST include BOTH" local-header rule) whose own 0x0001
+    // extra record genuinely agrees with the CD's real sizes must resolve
+    // to a real comparison, not the pre-resolution "sentinel always
+    // matches" shortcut — and a real match still earns no note.
+    let extra = zip64_extra_record(&[8, 8]); // uncompressed=8, compressed=8
+    let zip = build_zip(&[M {
+        name: "p.xml",
+        data: b"eightByt",
+        lh_sizes: Some((0xFFFF_FFFF, 0xFFFF_FFFF)),
+        lh_extra: Some(extra),
+        ..M::default()
+    }]);
+    let inv = read_inventory(&zip, &OpcLimits::default()).expect("container opens");
+    assert_eq!(
+        inv.members[0].compressed_size, 8,
+        "CD sizes are classic here"
+    );
+    let got = read_member_bytes(&zip, &inv.members[0], &OpcLimits::default())
+        .expect("resolved ZIP64 LH extra agreeing with the CD is not fatal");
+    assert_eq!(got.bytes, b"eightByt");
+    assert!(
+        got.notes.is_empty(),
+        "a genuinely matching resolved ZIP64 size must not be noted as a mismatch: {:?}",
+        got.notes
+    );
+}
+
+#[test]
+fn lh_zip64_extra_resolves_to_a_real_mismatch_is_noted() {
+    // The blind spot this closes: before real resolution, ANY LH sentinel
+    // (0xFFFF_FFFF) was waved through as "matches the CD" unconditionally,
+    // so a LH smuggling a genuinely different real size behind its own
+    // ZIP64 extra record went unnoted. Post-resolution the real values are
+    // compared, so a real disagreement is caught.
+    let extra = zip64_extra_record(&[999, 999]); // LH's real claim: 999/999
+    let zip = build_zip(&[M {
+        name: "p.xml",
+        data: b"eight Byt", // CD says 9 real bytes, not 999
+        lh_sizes: Some((0xFFFF_FFFF, 0xFFFF_FFFF)),
+        lh_extra: Some(extra),
+        ..M::default()
+    }]);
+    let inv = read_inventory(&zip, &OpcLimits::default()).expect("container opens");
+    assert_eq!(inv.members[0].compressed_size, 9, "CD stays authoritative");
+    let got = read_member_bytes(&zip, &inv.members[0], &OpcLimits::default())
+        .expect("mismatch is tolerated (a note), never fatal");
+    assert_eq!(got.bytes, b"eight Byt", "CD sizes still govern the read");
+    assert_eq!(
+        got.notes,
+        vec![ContainerNote::LhCdSizeMismatch {
+            lh_compressed: 999,
+            lh_uncompressed: 999,
+        }],
+        "the RESOLVED real LH value must land in the note, not the raw sentinel"
+    );
+}
+
+#[test]
+fn lh_zip64_sentinel_with_no_extra_data_keeps_the_old_forgiving_fallback() {
+    // A LH that wears the ZIP64 sentinel but carries no extra field at all
+    // (a malformed-but-not-hostile LH, or a tool bug) cannot be resolved;
+    // this must keep behaving exactly as it did before resolution existed
+    // — sentinel presumed non-discrepant — rather than becoming a new
+    // failure mode.
+    let zip = build_zip(&[M {
+        name: "p.xml",
+        data: b"content",
+        lh_sizes: Some((0xFFFF_FFFF, 0xFFFF_FFFF)),
+        ..M::default()
+    }]);
+    let inv = read_inventory(&zip, &OpcLimits::default()).expect("container opens");
+    let got = read_member_bytes(&zip, &inv.members[0], &OpcLimits::default())
+        .expect("unresolvable sentinel is tolerated, not fatal");
+    assert_eq!(got.bytes, b"content");
+    assert!(
+        got.notes.is_empty(),
+        "an unresolvable sentinel must keep the pre-existing forgiving behavior: {:?}",
+        got.notes
+    );
 }
 
 #[test]

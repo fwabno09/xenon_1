@@ -13,7 +13,7 @@
 //! the reader to agree with the writer's own conventions.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use xenon_opc::container::{read_inventory, OpcLimits};
+use xenon_opc::container::{read_inventory, read_member_bytes, OpcLimits};
 use xenon_opc::writer::{write_zip, RawMember};
 
 const EOCD_SIG: [u8; 4] = [b'P', b'K', 0x05, 0x06];
@@ -174,6 +174,25 @@ fn oversized_declared_uncompressed_size_emits_zip64_extra_field() {
             .windows(4)
             .any(|w| w == ZIP64_EOCD_SIG || w == ZIP64_LOCATOR_SIG),
         "a single oversized member must not force a ZIP64 EOCD"
+    );
+
+    // --- the per-member byte-access path, not just the inventory walk ---
+    // `read_inventory` above only resolves the CENTRAL DIRECTORY's own
+    // ZIP64 extra field. `read_member_bytes` additionally consults the
+    // LOCAL HEADER, whose ZIP64 extra this same writer emits (both size
+    // fields, per APPNOTE 4.5.3 — asserted on the raw bytes above). A real
+    // writer round-trip must resolve that LH extra to the true values and
+    // find them agreeing with the CD, earning no `LhCdSizeMismatch` note —
+    // proving the reader's LH-side ZIP64 resolution actually engages on
+    // this crate's own real ZIP64 output, not only on hand-built fixtures.
+    let got = read_member_bytes(&bytes, entry, &limits)
+        .expect("this crate's own ZIP64 output must read back");
+    assert_eq!(got.bytes, member.compressed);
+    assert!(
+        got.notes.is_empty(),
+        "the writer's own LH and CD ZIP64 extras genuinely agree; the reader's real \
+         resolution must not manufacture a mismatch note: {:?}",
+        got.notes
     );
 }
 

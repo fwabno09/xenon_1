@@ -224,6 +224,53 @@ fn u64_at(b: &[u8], i: usize) -> u64 {
     u64::from_le_bytes(v)
 }
 
+/// Resolve ZIP64 sentinel fields (`0xFFFF_FFFF`) against extra-field id
+/// `0x0001`'s 64-bit values, in APPNOTE's fixed field order (uncompressed
+/// size, compressed size, [local-header offset, [disk-start number]] —
+/// each field present in the extra data iff *that* field's own classic
+/// 32-bit slot carries the sentinel). `fields` is read in that same fixed
+/// order and updated in place; a slot not carrying the sentinel is left
+/// untouched and consumes no bytes from `data` (APPNOTE 4.5.3's "each data
+/// field... is only present if the corresponding LOC/CEN size/offset field
+/// is set to the sentinel" rule) — this is what lets the same walk resolve
+/// both the central-directory entry's own extra (which emits only the
+/// field(s) that actually overflowed, SPEC-03's writer-side "per field"
+/// choice) and the local header's (which per APPNOTE 4.5.3's "must include
+/// BOTH" clause always carries both sizes together once either is
+/// triggered — this writer's own `writer.rs` doc comment). Extra data too
+/// short to hold a slot's 8 bytes, or no `0x0001` record found at all,
+/// leaves that slot at its sentinel value rather than erroring: this is a
+/// resolution best-effort, not a boundary the caller trusts blindly —
+/// [`walk_central_directory`]'s own ceilings run against whatever value
+/// comes back (the sentinel `0xFFFF_FFFF` itself if resolution failed,
+/// which under-counts rather than over-counts, so a ceiling check downstream
+/// stays safe on the failure path), and [`consult_local_header`]'s
+/// discrepancy note falls back to its own pre-resolution tolerance (see that
+/// function) when a slot never resolves.
+fn resolve_zip64_extra(extra: &[u8], fields: &mut [u64]) {
+    let mut i = 0;
+    while i + 4 <= extra.len() {
+        let id = u16_at(extra, i);
+        let size = u16_at(extra, i + 2) as usize;
+        let data_end = i + 4 + size;
+        if data_end > extra.len() {
+            return;
+        }
+        if id == 0x0001 {
+            let data = &extra[i + 4..data_end];
+            let mut j = 0;
+            for field in fields.iter_mut() {
+                if *field == 0xFFFF_FFFF && j + 8 <= data.len() {
+                    *field = u64_at(data, j);
+                    j += 8;
+                }
+            }
+            return; // id 0x0001 never repeats within one entry's extra data.
+        }
+        i = data_end;
+    }
+}
+
 struct Eocd {
     entries_total: u64,
     cd_offset: u64,
@@ -404,8 +451,8 @@ fn consult_local_header(
         return malformed("bad local-header signature");
     }
     let flags = u16_at(lh, 6);
-    let lh_compressed = u32_at(lh, 18) as u64;
-    let lh_uncompressed = u32_at(lh, 22) as u64;
+    let mut lh_compressed = u32_at(lh, 18) as u64;
+    let mut lh_uncompressed = u32_at(lh, 22) as u64;
     let name_len = u16_at(lh, 26) as usize;
     let extra_len = u16_at(lh, 28) as usize;
 
@@ -423,12 +470,34 @@ fn consult_local_header(
         });
     }
 
+    // A ZIP64 LH stores 0xFFFFFFFF sentinels for either/both sizes with its
+    // own extra field (0x0001) carrying the real 64-bit value(s) — APPNOTE
+    // 4.5.3's local-header rule always writes both sizes together once
+    // either is triggered (`writer.rs`'s own "ZIP64 output" section), so
+    // this resolves exactly like the central-directory entry's own ZIP64
+    // extra (`resolve_zip64_extra`, shared), just over the two fields a
+    // local header actually has (no offset/disk-start slots here — those
+    // are central-directory-only concepts). A sentinel that fails to
+    // resolve (missing/short extra data) is left as `u32::MAX` and stays
+    // covered by `matches_cd`'s forgiving fallback below, exactly as before
+    // this resolution existed — resolving is strictly additive precision,
+    // never a new way to fail closed on an honest-but-unusual LH.
+    if extra_len > 0
+        && (lh_compressed == u64::from(u32::MAX) || lh_uncompressed == u64::from(u32::MAX))
+    {
+        let extra = &file[name_end..data_offset];
+        let mut fields = [lh_uncompressed, lh_compressed];
+        resolve_zip64_extra(extra, &mut fields);
+        [lh_uncompressed, lh_compressed] = fields;
+    }
+
     let descriptor_convention =
         flags & FLAG_DATA_DESCRIPTOR != 0 && lh_compressed == 0 && lh_uncompressed == 0;
-    // A ZIP64 LH stores 0xFFFFFFFF sentinels with its own extra field;
-    // sentinel-vs-large-CD-value is not a discrepancy. (Full LH ZIP64-extra
-    // parsing arrives with real ZIP64 fixtures; the CD remains authoritative
-    // either way.)
+    // Post-resolution, an unresolved sentinel (`u32::MAX`) is still treated
+    // as "not a discrepancy" — the same tolerance this check has always had
+    // — but a *resolved* value is now compared for real, so a LH whose
+    // ZIP64 extra genuinely disagrees with the CD's own (already-resolved)
+    // size is no longer waved through just because it wore a sentinel.
     let matches_cd = |lh_v: u64, cd_v: u64| lh_v == cd_v || lh_v == u64::from(u32::MAX);
     if !descriptor_convention
         && (!matches_cd(lh_compressed, entry.compressed_size)
@@ -610,30 +679,9 @@ fn walk_central_directory(
         {
             let extra = &bytes
                 [cursor + CD_ENTRY_LEN + name_len..cursor + CD_ENTRY_LEN + name_len + extra_len];
-            let mut i = 0;
-            while i + 4 <= extra.len() {
-                let id = u16_at(extra, i);
-                let size = u16_at(extra, i + 2) as usize;
-                let data_end = i + 4 + size;
-                if data_end > extra.len() {
-                    break;
-                }
-                if id == 0x0001 {
-                    let data = &extra[i + 4..data_end];
-                    let mut j = 0;
-                    for field in [
-                        &mut uncompressed_size,
-                        &mut compressed_size,
-                        &mut local_header_offset,
-                    ] {
-                        if *field == 0xFFFF_FFFF && j + 8 <= data.len() {
-                            *field = u64_at(data, j);
-                            j += 8;
-                        }
-                    }
-                }
-                i = data_end;
-            }
+            let mut fields = [uncompressed_size, compressed_size, local_header_offset];
+            resolve_zip64_extra(extra, &mut fields);
+            [uncompressed_size, compressed_size, local_header_offset] = fields;
         }
 
         total_declared = total_declared.saturating_add(uncompressed_size);
