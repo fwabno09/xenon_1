@@ -3153,10 +3153,13 @@ pub struct BgTileInfo {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BgFillRect {
     /// `a:fillRect@l`, `ST_Percentage`/Pct1000 (`100_000` = 100%),
-    /// defaulting to `0` when absent, unparsable, or negative (`a:fillRect`'s
-    /// own `ST_Percentage` domain is non-negative, unlike `a:srcRect`'s
-    /// deliberately-signed decal insets -- see [`parse_fill_rect_from_span`]'s
-    /// own doc comment for the exact clamping this field goes through).
+    /// defaulting to `0` when absent or unparsable. **Signed**: a negative
+    /// value pushes the destination rect's left edge OUTSIDE the box being
+    /// filled, so the image scales up and is cropped by that edge instead
+    /// of being squeezed to fit within it -- see
+    /// [`parse_fill_rect_from_span`]'s own doc comment for why that case is
+    /// ordinary authored content rather than adversarial input, and for the
+    /// exact clamping this field goes through.
     pub l_pct1000: i32,
     /// `a:fillRect@t`, the same `l_pct1000` shape for the top edge.
     pub t_pct1000: i32,
@@ -3328,13 +3331,30 @@ pub fn bg_blip_fill_fill_rect(tree: &RawTree) -> Option<BgFillRect> {
 /// `<a:fillRect>` tag (or a missing attribute on one that is present)
 /// simply defaults that value to `0`, ECMA's own stated default.
 ///
+/// **A NEGATIVE inset is real, and is the common "fill, don't fit" case.**
+/// `a:fillRect`'s own `ST_Percentage` domain is signed, and a negative
+/// side means the destination rect extends OUTSIDE the box being filled:
+/// the image scales up past the edge and is cropped by it, rather than
+/// being squeezed to fit inside. This is how PowerPoint authors a
+/// background photo that fills the slide without letterboxing, and it is
+/// emphatically not adversarial input -- `Test_Examples/pptx/
+/// poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx` slide1 authors
+/// `<a:fillRect l="-18000" r="-18000"/>` on its own `p:bg` (a 136%-wide
+/// destination rect, centred), and this module's own
+/// `diagram.rs` fixture carries a Microsoft-authored `l="-25000"
+/// r="-25000"`. Flooring those to `0` painted the photo at 100% width
+/// instead of 136%: a horizontal squash of every pixel in the image,
+/// which no translation can correct (measured on that fixture --
+/// rescaling the squashed render horizontally about its centre bottoms
+/// out in a sharp spike at exactly 1.36x, mean abs error 21.30 -> 8.69,
+/// with 1.34x and 1.38x both still above 14).
+///
 /// **Clamping (REL-REQ-5: never a negative-size or panicking rect for any
 /// input, adversarial or authored)**: each of the four raw attribute
-/// values is independently clamped to `[0, 100_000]` first -- a negative
-/// percentage (syntactically legal on this attribute's own
-/// `ST_Percentage` type, but not a meaningful inset the way `a:srcRect`'s
-/// deliberately-signed decal insets are) floors to `0`, an over-100%
-/// value ceils to `100_000`. Then, independently per axis, a jointly
+/// values is independently clamped to `[-100_000, 100_000]` first, which
+/// bounds the destination rect at three times the filled box per axis
+/// (both sides fully negative) -- enough headroom for every authored
+/// value while still refusing an unbounded one. Then, independently per axis, a jointly
 /// degenerate pair -- `l + r >= 100_000` or `t + b >= 100_000`, each
 /// individually in-range but together leaving zero or negative width/
 /// height for the stretch destination rect -- resets *both* sides of
@@ -3352,7 +3372,7 @@ fn parse_fill_rect_from_span(text: &str) -> BgFillRect {
         extract_own_attr(text, rect_start, attr)
             .and_then(|s| s.parse::<i32>().ok())
             .unwrap_or(0)
-            .clamp(0, 100_000)
+            .clamp(-100_000, 100_000)
     };
     let (mut l, mut r) = (raw("l"), raw("r"));
     if l + r >= 100_000 {
@@ -9892,20 +9912,26 @@ mod tests {
         assert_eq!(bg_blip_fill_fill_rect(&parse_bytes(&solid_xml)), None);
     }
 
-    /// A negative value floors to `0` and an out-of-range (`>100_000`)
-    /// value ceils to `100_000`, each independently -- `r`/`b` stay small
-    /// enough here that neither axis sum reaches the jointly-degenerate
-    /// `>= 100_000` threshold, isolating the plain per-attribute clamp
-    /// from the joint-pair reset the next test exercises. Note this also
-    /// implies a real structural fact worth spelling out: a lone side that
-    /// itself ceils to exactly `100_000` can *never* survive as `100_000`
-    /// once paired with any other, already-non-negative side on the same
-    /// axis (their sum is then trivially `>= 100_000`) -- so this test
-    /// deliberately keeps every raw value comfortably inside `(0,
-    /// 100_000)` after clamping, and the next test is what actually covers
-    /// the `>= 100_000` collapse.
+    /// A negative value is **preserved, not floored** -- it is a real,
+    /// meaningful outset (the destination rect extends past that edge, so
+    /// the image scales up and gets cropped rather than squeezed to fit),
+    /// and it is what PowerPoint writes for an ordinary
+    /// fill-the-slide background photo. Only the magnitude is bounded, to
+    /// `[-100_000, 100_000]` per side. `r`/`b` stay small enough here that
+    /// neither axis sum reaches the jointly-degenerate `>= 100_000`
+    /// threshold, isolating the plain per-attribute clamp from the
+    /// joint-pair reset the next test exercises.
+    ///
+    /// **This test previously asserted the opposite** (`l="-5000"` -> `0`),
+    /// on the stated but incorrect premise that `a:fillRect`'s domain is
+    /// non-negative and that real files never author one. Both halves were
+    /// wrong, and the green assertion is what kept
+    /// `poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx` slide1's
+    /// background photo squashed to 100% of the slide width instead of the
+    /// authored 136% -- see [`parse_fill_rect_from_span`]'s own doc
+    /// comment for the measurement.
     #[test]
-    fn bg_blip_fill_fill_rect_clamps_negative_and_out_of_range_percentages() {
+    fn bg_blip_fill_fill_rect_preserves_a_negative_outset_and_bounds_its_magnitude() {
         let xml = sld_with_bg(
             r#"<p:bg><p:bgPr><a:blipFill><a:blip r:embed="rId2"/>
                <a:stretch><a:fillRect l="-5000" r="30000" t="90000" b="-1"/></a:stretch>
@@ -9914,11 +9940,66 @@ mod tests {
         assert_eq!(
             bg_blip_fill_fill_rect(&parse_bytes(&xml)),
             Some(BgFillRect {
-                l_pct1000: 0, // negative floors to 0; l+r = 30_000, not degenerate
+                l_pct1000: -5_000, // negative PRESERVED; l+r = 25_000, not degenerate
                 t_pct1000: 90_000,
                 r_pct1000: 30_000,
-                b_pct1000: 0, // negative floors to 0; t+b = 90_000, not degenerate
+                b_pct1000: -1, // negative PRESERVED; t+b = 89_999, not degenerate
             })
+        );
+
+        // Magnitude bound, both directions, still applies.
+        let extreme = sld_with_bg(
+            r#"<p:bg><p:bgPr><a:blipFill><a:blip r:embed="rId2"/>
+               <a:stretch><a:fillRect l="-500000" r="500000" t="-2147483647" b="0"/></a:stretch>
+               </a:blipFill></p:bgPr></p:bg>"#,
+        );
+        assert_eq!(
+            bg_blip_fill_fill_rect(&parse_bytes(&extreme)),
+            Some(BgFillRect {
+                l_pct1000: -100_000,
+                t_pct1000: -100_000,
+                r_pct1000: 100_000,
+                b_pct1000: 0,
+            }),
+            "an out-of-range percentage is bounded to +/-100_000 per side, \
+             so the destination rect can never exceed three times the box \
+             it fills on either axis"
+        );
+    }
+
+    /// The real fixture, read verbatim:
+    /// `Test_Examples/pptx/poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx`
+    /// slide1 authors `<a:fillRect l="-18000" r="-18000"/>` on its own
+    /// `p:bg` (confirmed by direct inspection of that part's raw XML, not
+    /// assumed), with `t`/`b` genuinely absent. Both sides negative and
+    /// equal is the canonical "scale the photo to 136% of the slide width,
+    /// centred, and let the slide edges crop it" authoring.
+    #[test]
+    fn bg_blip_fill_fill_rect_reads_the_real_geomlec1_fixtures_own_symmetric_negative_outset() {
+        let xml = sld_with_bg(
+            r#"<p:bg><p:bgPr><a:blipFill dpi="0" rotWithShape="1">
+               <a:blip r:embed="rId2" cstate="print"><a:lum/></a:blip><a:srcRect/>
+               <a:stretch><a:fillRect l="-18000" r="-18000"/></a:stretch>
+               </a:blipFill><a:effectLst/></p:bgPr></p:bg>"#,
+        );
+        let got = bg_blip_fill_fill_rect(&parse_bytes(&xml)).expect("a blip-filled bg");
+        assert_eq!(
+            got,
+            BgFillRect {
+                l_pct1000: -18_000,
+                t_pct1000: 0,
+                r_pct1000: 0 - 18_000,
+                b_pct1000: 0,
+            }
+        );
+        // The destination rect this describes, as a fraction of slide width.
+        let width_fraction =
+            1.0 - (f64::from(got.l_pct1000) + f64::from(got.r_pct1000)) / 100_000.0;
+        assert!(
+            (width_fraction - 1.36).abs() < 1e-9,
+            "the authored outset must describe a 136%-wide destination \
+             rect, the exact horizontal scale measured against PowerPoint's \
+             own render of this slide: {width_fraction}"
         );
     }
 

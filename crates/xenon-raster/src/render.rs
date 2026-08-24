@@ -2503,13 +2503,20 @@ fn paint_soft_edge_fill(
 /// inset is a plain fraction of whatever box it insets, no EMU quantity
 /// involved at all).
 ///
+/// **A negative percentage is meaningful here and is honoured**: it puts
+/// that edge of the destination rect OUTSIDE the canvas, so the image
+/// scales up past the edge and is cropped by it — PowerPoint's ordinary
+/// "fill the slide, don't letterbox" authoring, not an adversarial value
+/// (`xenon_core::theme::parse_fill_rect_from_span`'s own doc comment has
+/// the real fixtures and the measurement). The resulting quad can extend
+/// beyond `(0, 0)..(w, h)` on any side; [`RasterBackend::fill_quad_image`]
+/// already clips off-canvas quads, exactly as it does for
+/// [`paint_tiled_background`]'s own negatively-phased edge tiles.
+///
 /// Clamped defensively so the result is never a negative- or zero-width/
 /// height rect regardless of what the caller passes (REL-REQ-5): each raw
-/// percentage is first clamped to `[0, 100_000]` (rejecting a negative
-/// value outright, unlike [`ImageCrop`]'s own deliberately-signed decal
-/// insets — `a:fillRect`'s own real-world authored values are never
-/// negative, and ECMA's `ST_Percentage` domain for this element is
-/// `[0, 100_000]`), then `x1`/`y1` is floored at `x0`/`y0` so an
+/// percentage is first clamped to `[-100_000, 100_000]`, bounding the
+/// destination rect at three times the canvas per axis, then `x1`/`y1` is floored at `x0`/`y0` so an
 /// individually-in-range-but-jointly-degenerate pair (`l + r >= 100_000`)
 /// collapses that axis to a single point (a zero-width paint, not an
 /// inverted or panicking one) rather than swapping the quad's own corners.
@@ -2521,7 +2528,7 @@ fn bg_fill_rect_quad(w: u32, h: u32, fill_rect: &BgFillRect) -> QuadPath {
     #[allow(clippy::cast_precision_loss)]
     let (w_f32, h_f32) = (w as f32, h as f32);
     #[allow(clippy::cast_precision_loss)]
-    let pct = |v: i32| v.clamp(0, 100_000) as f32 / 100_000.0;
+    let pct = |v: i32| v.clamp(-100_000, 100_000) as f32 / 100_000.0;
     let x0 = w_f32 * pct(fill_rect.l_pct1000);
     let y0 = h_f32 * pct(fill_rect.t_pct1000);
     let x1 = (w_f32 * (1.0 - pct(fill_rect.r_pct1000))).max(x0);
@@ -9177,6 +9184,66 @@ mod tests {
             "an undecodable images entry must fall back to the exact same \
              grid placeholder as having no images entry at all -- never \
              blank, and never a crash"
+        );
+    }
+
+    /// `a:fillRect` with NEGATIVE sides must produce a destination quad
+    /// that extends OUTSIDE the canvas -- the image scales up past the
+    /// edges and is cropped by them, rather than being squeezed to fit
+    /// inside. `l = r = -18000` is the real authored value on
+    /// `poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx` slide1's own
+    /// `p:bg`, and the 136%-wide, still-centred quad asserted here is
+    /// exactly the horizontal scale measured against PowerPoint's own
+    /// render of that slide.
+    #[test]
+    fn bg_fill_rect_quad_extends_outside_the_canvas_for_a_negative_outset() {
+        let quad = bg_fill_rect_quad(
+            1000,
+            500,
+            &BgFillRect {
+                l_pct1000: -18_000,
+                t_pct1000: 0,
+                r_pct1000: -18_000,
+                b_pct1000: 0,
+            },
+        );
+        let [(x0, y0), (x1, _), _, _] = quad.corners;
+        assert!((x0 - -180.0).abs() < 1e-3, "left edge outside the canvas: {x0}");
+        assert!((x1 - 1180.0).abs() < 1e-3, "right edge outside the canvas: {x1}");
+        assert!((y0 - 0.0).abs() < 1e-3, "no vertical outset authored: {y0}");
+        assert!(
+            ((x1 - x0) - 1360.0).abs() < 1e-3,
+            "136% of the canvas width, the measured scale: {}",
+            x1 - x0
+        );
+        assert!(
+            ((x0 + x1) / 2.0 - 500.0).abs() < 1e-3,
+            "a symmetric outset must stay centred on the canvas"
+        );
+    }
+
+    /// The magnitude bound still holds in the negative direction, and the
+    /// quad's corners stay correctly ordered (never inverted) for it --
+    /// REL-REQ-5 survives allowing the sign through.
+    #[test]
+    fn bg_fill_rect_quad_bounds_an_extreme_negative_outset_without_inverting() {
+        let quad = bg_fill_rect_quad(
+            100,
+            100,
+            &BgFillRect {
+                l_pct1000: i32::MIN,
+                t_pct1000: i32::MIN,
+                r_pct1000: i32::MIN,
+                b_pct1000: i32::MIN,
+            },
+        );
+        let [(x0, y0), (x1, _), _, (_, y1)] = quad.corners;
+        assert!((x0 - -100.0).abs() < 1e-3 && (x1 - 200.0).abs() < 1e-3);
+        assert!((y0 - -100.0).abs() < 1e-3 && (y1 - 200.0).abs() < 1e-3);
+        assert!(x1 > x0 && y1 > y0, "corners must never invert");
+        assert!(
+            (x1 - x0) <= 300.0 && (y1 - y0) <= 300.0,
+            "bounded at three times the canvas per axis"
         );
     }
 }
