@@ -1360,6 +1360,263 @@ fn resolve_shape_paragraph_spacing(shape: &Shape) -> Vec<ResolvedParagraphSpacin
         .collect()
 }
 
+/// [`resolve_slide_paragraph_spacing`], extended with the same
+/// closest-wins paragraph-property inheritance chain
+/// [`resolve_slide_paragraph_aligns_with_chain`] already rides, applied
+/// to the `a:lnSpc`/`a:spcBef`/`a:spcAft` triple: the paragraph's own
+/// direct `a:pPr` child, else the owning shape's own `p:txBody/
+/// a:lstStyle` level entry, else — for a placeholder shape — the
+/// matching **layout**, then **master**, placeholder's own `a:lstStyle`
+/// level entry, else the master `p:txStyles` tier
+/// ([`master_tx_style_spacing`]). Each of the three resolves
+/// independently, one tier at a time (a level entry that authors
+/// `a:lnSpc` but no `a:spcBef` is silent about `a:spcBef`, not a
+/// chain-stopper) — the same attribute-level fallthrough
+/// [`lst_style_lvl_algn`]'s own doc comment records.
+///
+/// **The real, measured gap this closes** (`Test_Examples/pptx/
+/// poi_60810.pptx` slide1, against its own PowerPoint 960x540 export):
+/// that slide's content placeholder authors no `a:spcBef` on any of its
+/// eleven paragraphs, and its layout's matching placeholder carries an
+/// empty `<a:lstStyle/>` — the only authority for the deck's real
+/// paragraph spacing is the slideMaster's own `<p:bodyStyle>`, whose
+/// every level carries `<a:spcBef><a:spcPct val="20000"/></a:spcBef>`, a
+/// tier [`resolve_slide_paragraph_spacing`] never consulted. Without it
+/// every paragraph packed against its neighbour and the error compounded
+/// down the shape: the last body line's ink sat a measured 52px above
+/// PowerPoint's (row 328 vs 380), having drifted 6, 16, 23, 24, 29, 33,
+/// 47, 52px at each successive paragraph.
+///
+/// `empty_line_sz_centipt`/`ln_spc_reduction_pct1000` are unchanged from
+/// [`resolve_slide_paragraph_spacing`] — both are shape-local by
+/// construction (`a:endParaRPr@sz` on the paragraph itself; the shape's
+/// own `a:bodyPr/a:normAutofit`), neither has a `p:txStyles` authoring
+/// site to inherit from. Every `None` argument skips exactly that tier,
+/// so `(tree, None, None, None)` degrades to
+/// [`resolve_slide_paragraph_spacing`] plus the own-`a:lstStyle` tier
+/// (which reads the shape's own body and needs no chain input).
+#[must_use]
+pub fn resolve_slide_paragraph_spacing_with_chain(
+    tree: &ShapeTree,
+    layout_tree: Option<&ShapeTree>,
+    master_shape_tree: Option<&ShapeTree>,
+    master_tree: Option<&RawTree>,
+) -> Vec<ResolvedParagraphSpacing> {
+    let mut out = Vec::new();
+    collect_paragraph_spacing_with_chain(
+        &tree.shapes,
+        layout_tree,
+        master_shape_tree,
+        master_tree,
+        &mut out,
+    );
+    out
+}
+
+fn collect_paragraph_spacing_with_chain(
+    nodes: &[ShapeNode],
+    layout_tree: Option<&ShapeTree>,
+    master_shape_tree: Option<&ShapeTree>,
+    master_tree: Option<&RawTree>,
+    out: &mut Vec<ResolvedParagraphSpacing>,
+) {
+    for node in nodes {
+        match node {
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
+                out.extend(resolve_shape_paragraph_spacing(s).into_iter().map(
+                    |mut resolved| {
+                        let level = s
+                            .body
+                            .as_ref()
+                            .and_then(|b| b.paragraphs.get(resolved.paragraph_index as usize))
+                            .and_then(|p| p.props.as_ref())
+                            .and_then(|p| p.level)
+                            .unwrap_or(0);
+                        for slot in SpacingSlot::ALL {
+                            let direct = slot.get(&resolved);
+                            if direct.is_none() {
+                                *slot.get_mut(&mut resolved) = inherited_paragraph_spacing(
+                                    s,
+                                    layout_tree,
+                                    master_shape_tree,
+                                    master_tree,
+                                    level,
+                                    slot,
+                                );
+                            }
+                        }
+                        resolved
+                    },
+                ));
+            }
+            ShapeNode::Group(g) => {
+                collect_paragraph_spacing_with_chain(
+                    &g.children,
+                    layout_tree,
+                    master_shape_tree,
+                    master_tree,
+                    out,
+                );
+            }
+            ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
+        }
+    }
+}
+
+/// Which of `a:pPr`'s own three interchangeably-shaped spacing children
+/// ([`spacing_to_emu`]'s own doc comment: ECMA gives `a:lnSpc` the
+/// identical `a:spcPct`/`a:spcPts` child pair as `a:spcBef`/`a:spcAft`) a
+/// chain lookup is resolving — the one axis every reader in this family
+/// is parameterised over, so the three cannot drift apart on which tiers
+/// they consult.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpacingSlot {
+    LineSpacing,
+    SpaceBefore,
+    SpaceAfter,
+}
+
+impl SpacingSlot {
+    const ALL: [Self; 3] = [Self::LineSpacing, Self::SpaceBefore, Self::SpaceAfter];
+
+    /// This slot's own ECMA element name, namespace prefix stripped.
+    fn tag(self) -> &'static str {
+        match self {
+            Self::LineSpacing => "lnSpc",
+            Self::SpaceBefore => "spcBef",
+            Self::SpaceAfter => "spcAft",
+        }
+    }
+
+    fn get(self, r: &ResolvedParagraphSpacing) -> Option<PctOrPts> {
+        match self {
+            Self::LineSpacing => r.line_spacing,
+            Self::SpaceBefore => r.space_before,
+            Self::SpaceAfter => r.space_after,
+        }
+    }
+
+    fn get_mut(self, r: &mut ResolvedParagraphSpacing) -> &mut Option<PctOrPts> {
+        match self {
+            Self::LineSpacing => &mut r.line_spacing,
+            Self::SpaceBefore => &mut r.space_before,
+            Self::SpaceAfter => &mut r.space_after,
+        }
+    }
+}
+
+/// One [`SpacingSlot`]'s own value from the first tier of `shape`'s
+/// inheritance chain that authors it, `None` when no tier does — the
+/// shared body of [`resolve_slide_paragraph_spacing_with_chain`]'s
+/// per-paragraph fallthrough (that function's own doc comment has the
+/// tier order and the real fixture bug).
+fn inherited_paragraph_spacing(
+    shape: &Shape,
+    layout_tree: Option<&ShapeTree>,
+    master_shape_tree: Option<&ShapeTree>,
+    master_tree: Option<&RawTree>,
+    level: u8,
+    slot: SpacingSlot,
+) -> Option<PctOrPts> {
+    shape
+        .body
+        .as_ref()
+        .and_then(|b| lst_style_lvl_spacing(&b.unknown, level, slot))
+        .or_else(|| {
+            shape.ph.as_ref().and_then(|ph| {
+                xenon_layout::placeholder::resolve_placeholder_property(
+                    ph,
+                    layout_tree,
+                    master_shape_tree,
+                    |candidate| {
+                        lst_style_lvl_spacing(&candidate.body.as_ref()?.unknown, level, slot)
+                    },
+                )
+                .map(|(spacing, _level)| spacing)
+            })
+        })
+        .or_else(|| {
+            shape.ph.as_ref().zip(master_tree).and_then(|(ph, mt)| {
+                master_tx_style_spacing(mt, ph.ph_type.as_deref(), level, slot)
+            })
+        })
+}
+
+/// A bag-preserved `a:lstStyle`'s own `a:lvlNpPr/a:{lnSpc,spcBef,spcAft}`
+/// value at `level` — [`lst_style_lvl_algn`]'s spacing sibling, riding
+/// the identical [`lst_style_lvl_span`] navigation. Unlike `@algn` (an
+/// attribute on the level entry itself), a spacing value sits two
+/// elements down: the slot element's own `a:spcPct`/`a:spcPts` child
+/// carries `@val`. `None` for a level entry with no such slot, a slot
+/// with neither child, or an unparseable `@val` — each of which is
+/// "nothing authored at this tier", never a fabricated zero.
+fn lst_style_lvl_spacing(
+    body_bag: &UnknownBag,
+    level: u8,
+    slot: SpacingSlot,
+) -> Option<PctOrPts> {
+    let (text, start, end) = lst_style_lvl_span(body_bag, level)?;
+    let lvl_text = &text[start..end];
+    let slot_start = find_tag_start(lvl_text, slot.tag())?;
+    let slot_end = find_tag_close(lvl_text, slot_start, slot.tag())?;
+    let inner = &lvl_text[slot_start..slot_end];
+    if let Some(pct) = find_tag_start(inner, "spcPct") {
+        return extract_own_attr(inner, pct, "val")?
+            .parse()
+            .ok()
+            .map(PctOrPts::Pct);
+    }
+    let pts = find_tag_start(inner, "spcPts")?;
+    extract_own_attr(inner, pts, "val")?
+        .parse()
+        .ok()
+        .map(PctOrPts::Pts)
+}
+
+/// The master `p:txStyles` chain's own paragraph-SPACING tier —
+/// [`master_tx_style_algn`]'s sibling, over the identical
+/// [`master_tx_style_lvl_node`] walk. `a:lnSpc`/`a:spcBef`/`a:spcAft` are
+/// the level entry's own **children** (like `a:buChar`, unlike `@algn`),
+/// each wrapping one `a:spcPct`/`a:spcPts` that carries the actual
+/// `@val` — scanned off the direct child list, never recursing, the same
+/// reasoning [`master_tx_style_bullet`]'s own doc comment records for its
+/// bullet siblings. `None` at any missing step, never fabricated.
+fn master_tx_style_spacing(
+    master_tree: &RawTree,
+    ph_type: Option<&str>,
+    level: u8,
+    slot: SpacingSlot,
+) -> Option<PctOrPts> {
+    let lvl_node = master_tx_style_lvl_node(master_tree, ph_type, level)?;
+    let RawKind::Element { children, .. } = &master_tree.node(lvl_node).kind else {
+        return None;
+    };
+    let wanted = slot.tag().as_bytes();
+    let slot_node = children.iter().copied().find(|&c| {
+        matches!(&master_tree.node(c).kind,
+            RawKind::Element { name, .. } if local_tag(name) == wanted)
+    })?;
+    let RawKind::Element { children, .. } = &master_tree.node(slot_node).kind else {
+        return None;
+    };
+    for &child in children {
+        let RawKind::Element { name, attrs, .. } = &master_tree.node(child).kind else {
+            continue;
+        };
+        let val = attrs
+            .iter()
+            .find(|a| a.name.as_slice() == b"val")
+            .and_then(|a| std::str::from_utf8(&a.value_raw).ok())
+            .and_then(|s| s.parse::<i32>().ok());
+        match local_tag(name) {
+            b"spcPct" => return val.map(PctOrPts::Pct),
+            b"spcPts" => return val.map(PctOrPts::Pts),
+            _ => {}
+        }
+    }
+    None
+}
+
 /// A run-less paragraph's own `a:endParaRPr@sz` (centipoints), read from
 /// the paragraph's [`UnknownBag`]-preserved source bytes -- `a:endParaRPr`
 /// is deliberately not in the typed P0 subset ([`xenon_model::tree::
