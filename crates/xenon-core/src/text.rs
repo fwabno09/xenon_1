@@ -958,6 +958,40 @@ pub struct ResolvedParagraphAlign {
     /// `Option<AlignKind>` to a concrete value (see this type's own doc
     /// comment for the collapse rule).
     pub align: AlignKind,
+    /// This paragraph's own resolved `@marL` in EMU — the left edge its
+    /// text lays out against, measured from the shape's own left text
+    /// inset ([`TextInsets::l`]), `0` when authored at no tier. Rides
+    /// here rather than in a slice of its own because `@algn`/`@marL`/
+    /// `@indent` are one indivisible answer to a single question ("where
+    /// does this line start horizontally"), authored on one element,
+    /// resolved through one chain, and consumed by one function
+    /// (`crate::render::apply_paragraph_alignment`) — splitting them
+    /// would let the three drift onto different tiers.
+    ///
+    /// A negative authored `@marL` is preserved as authored (same "type
+    /// the lexical space, don't range-validate" posture
+    /// [`xenon_model::tree::ParaProps::margin_l`] already takes); the
+    /// consumer is what clamps a resulting line start, not this field.
+    pub margin_l_emu: i64,
+    /// This paragraph's own resolved `@indent` in EMU — the **first
+    /// line's** offset relative to [`Self::margin_l_emu`], negative for
+    /// ECMA's hanging indent (the overwhelmingly common bulleted case),
+    /// `0` when authored at no tier.
+    ///
+    /// The layout rule this encodes, pixel-verified against
+    /// `Test_Examples/pptx/poi_60810.pptx` slide1's own PowerPoint
+    /// 960x540 export: a paragraph's **bullet** is painted at
+    /// `marL + indent`, and its text's first line starts at `marL`; a
+    /// paragraph with **no** bullet starts its own first line at
+    /// `marL + indent` directly (nothing occupies the hanging slot).
+    /// Continuation (wrapped) lines always start at `marL`. That deck's
+    /// master authors `marL="342900" indent="-342900"` at level 1 and
+    /// `marL="742950" indent="-285750"` at level 2, and the export
+    /// measures its level-1 bullet ink at x=67 with text at x=102, and
+    /// its level-2 bullet at x=114 with text at x=144 — against a
+    /// predicted 65.70/101.70 and 113.70/143.70 from this rule plus the
+    /// shape's own 56.10px left edge and 9.6px `@lIns`.
+    pub indent_emu: i64,
 }
 
 /// Resolve every shape's own every-paragraph `a:pPr@algn` — see
@@ -1007,6 +1041,8 @@ fn resolve_shape_paragraph_aligns(shape: &Shape) -> Vec<ResolvedParagraphAlign> 
                 shape_id: shape.id,
                 paragraph_index,
                 align,
+                margin_l_emu: para.props.as_ref().and_then(|p| p.margin_l).unwrap_or(0),
+                indent_emu: para.props.as_ref().and_then(|p| p.indent).unwrap_or(0),
             })
         })
         .collect()
@@ -1162,13 +1198,124 @@ fn resolve_shape_paragraph_aligns_with_chain(
                     // real non-placeholder fixture bug this closes.
                     .or_else(|| presentation_tree.and_then(|pt| default_text_style_algn(pt, level)))
                     .unwrap_or(AlignKind::Left);
+            // `@marL`/`@indent` ride the identical tier order as `@algn`
+            // above -- same element, same chain, same closest-wins and
+            // same per-attribute fallthrough (a level entry that authors
+            // `@marL` but no `@indent` is silent about `@indent`, not a
+            // chain-stopper). See `ResolvedParagraphAlign::indent_emu`'s
+            // own doc comment for the layout rule the pair encodes and
+            // the pixel evidence for it.
+            let indent_attr = |attr: &'static str| {
+                shape
+                    .body
+                    .as_ref()
+                    .and_then(|b| lst_style_lvl_i64_attr(&b.unknown, level, attr))
+                    .or_else(|| {
+                        shape.ph.as_ref().and_then(|ph| {
+                            xenon_layout::placeholder::resolve_placeholder_property(
+                                ph,
+                                layout_tree,
+                                master_shape_tree,
+                                |candidate| {
+                                    lst_style_lvl_i64_attr(
+                                        &candidate.body.as_ref()?.unknown,
+                                        level,
+                                        attr,
+                                    )
+                                },
+                            )
+                            .map(|(value, _level)| value)
+                        })
+                    })
+                    .or_else(|| {
+                        shape.ph.as_ref().zip(master_tree).and_then(|(ph, mt)| {
+                            master_tx_style_lvl_i64_attr(mt, ph.ph_type.as_deref(), level, attr)
+                        })
+                    })
+                    .or_else(|| {
+                        presentation_tree
+                            .and_then(|pt| default_text_style_lvl_i64_attr(pt, level, attr))
+                    })
+            };
+            let margin_l_emu = para
+                .props
+                .as_ref()
+                .and_then(|p| p.margin_l)
+                .or_else(|| indent_attr("marL"))
+                .unwrap_or(0);
+            let indent_emu = para
+                .props
+                .as_ref()
+                .and_then(|p| p.indent)
+                .or_else(|| indent_attr("indent"))
+                .unwrap_or(0);
             Some(ResolvedParagraphAlign {
                 shape_id: shape.id,
                 paragraph_index,
                 align,
+                margin_l_emu,
+                indent_emu,
             })
         })
         .collect()
+}
+
+/// A bag-preserved `a:lstStyle`'s own `a:lvlNpPr@{marL,indent}` at
+/// `level` — [`lst_style_lvl_algn`]'s integer-attribute sibling, riding
+/// the identical [`lst_style_lvl_span`] navigation and the same
+/// attribute-level-fallthrough posture (a level entry that exists but
+/// authors no such attribute resolves `None`, letting the walk continue
+/// outward). `None` for an unparseable value too — never a fabricated
+/// zero, which would wrongly stop the chain at a tier that said nothing.
+fn lst_style_lvl_i64_attr(body_bag: &UnknownBag, level: u8, attr: &str) -> Option<i64> {
+    let (text, start, _end) = lst_style_lvl_span(body_bag, level)?;
+    extract_own_attr(text, start, attr)?.parse().ok()
+}
+
+/// The master `p:txStyles` chain's own `@marL`/`@indent` tier —
+/// [`master_tx_style_algn`]'s integer-attribute sibling, over the
+/// identical [`master_tx_style_lvl_node`] walk. Like `@algn` (and unlike
+/// the spacing/bullet elements), both sit directly on the matched
+/// `a:lvlNpPr`'s own opening tag. `None` at any missing step.
+fn master_tx_style_lvl_i64_attr(
+    master_tree: &RawTree,
+    ph_type: Option<&str>,
+    level: u8,
+    attr: &str,
+) -> Option<i64> {
+    let lvl_node = master_tx_style_lvl_node(master_tree, ph_type, level)?;
+    raw_lvl_i64_attr(master_tree, lvl_node, attr)
+}
+
+/// [`default_text_style_algn`]'s own `@marL`/`@indent` sibling — the
+/// presentation-level `p:defaultTextStyle` tier, unkeyed by placeholder
+/// type for the same reason that function's own doc comment records.
+fn default_text_style_lvl_i64_attr(
+    presentation_tree: &RawTree,
+    level: u8,
+    attr: &str,
+) -> Option<i64> {
+    let root = presentation_tree.root_index();
+    let default_text_style =
+        find_first_by_local_name(presentation_tree, root, b"defaultTextStyle")?;
+    let lvl_tag = lvl_ppr_tag(level);
+    let lvl_node = find_first_by_local_name(presentation_tree, default_text_style, &lvl_tag)?;
+    raw_lvl_i64_attr(presentation_tree, lvl_node, attr)
+}
+
+/// One integer attribute off an already-located `a:lvlNpPr` [`RawTree`]
+/// node — the shared tail of [`master_tx_style_lvl_i64_attr`] and
+/// [`default_text_style_lvl_i64_attr`], which differ only in how they
+/// find that node.
+fn raw_lvl_i64_attr(tree: &RawTree, lvl_node: usize, attr: &str) -> Option<i64> {
+    let RawKind::Element { attrs, .. } = &tree.node(lvl_node).kind else {
+        return None;
+    };
+    attrs
+        .iter()
+        .find(|a| a.name.as_slice() == attr.as_bytes())
+        .and_then(|a| std::str::from_utf8(&a.value_raw).ok())
+        .and_then(|s| s.parse().ok())
 }
 
 /// One paragraph's own resolved `a:pPr/a:lnSpc`/`a:spcBef`/`a:spcAft` —
