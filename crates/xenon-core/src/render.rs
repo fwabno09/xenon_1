@@ -4907,6 +4907,7 @@ mod glyph_run_conversion_tests {
             baseline_shift_pct1000: 0,
             typeface: None,
             family,
+            caps: CapsKind::None,
         }
     }
 
@@ -5263,6 +5264,7 @@ mod glyph_run_conversion_tests {
             baseline_shift_pct1000,
             typeface: None,
             family: FontFamily::Carlito,
+            caps: CapsKind::None,
         }
     }
 
@@ -5588,6 +5590,7 @@ mod build_glyph_runs_wrapping_tests {
             baseline_shift_pct1000: 0,
             typeface: None,
             family: FontFamily::Carlito,
+            caps: CapsKind::None,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &run_styles, &[], &[], &[], &[], &scene);
 
@@ -5772,6 +5775,8 @@ mod build_glyph_runs_wrapping_tests {
             shape_id,
             paragraph_index: 0,
             align: AlignKind::Justify,
+            margin_l_emu: 0,
+            indent_emu: 0,
         }];
 
         let glyph_runs = build_glyph_runs(
@@ -5896,6 +5901,7 @@ mod build_glyph_runs_wrapping_tests {
             baseline_shift_pct1000: 0,
             typeface: None,
             family: FontFamily::Carlito,
+            caps: CapsKind::None,
         }];
 
         let word_bold_emu = total_advance(&shape_glyphs_emu(
@@ -5989,6 +5995,7 @@ mod build_glyph_runs_wrapping_tests {
             baseline_shift_pct1000: 0,
             typeface: None,
             family: FontFamily::Carlito,
+            caps: CapsKind::None,
         }];
 
         let first_word_emu = total_advance(&shape_glyphs_emu(
@@ -6123,6 +6130,8 @@ mod build_glyph_runs_wrapping_tests {
             shape_id,
             paragraph_index: 0,
             align: AlignKind::Center,
+            margin_l_emu: 0,
+            indent_emu: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 1);
@@ -6144,6 +6153,8 @@ mod build_glyph_runs_wrapping_tests {
             shape_id,
             paragraph_index: 0,
             align: AlignKind::Right,
+            margin_l_emu: 0,
+            indent_emu: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 1);
@@ -6167,6 +6178,8 @@ mod build_glyph_runs_wrapping_tests {
             shape_id,
             paragraph_index: 0,
             align: AlignKind::Left,
+            margin_l_emu: 0,
+            indent_emu: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run.clone()], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs[0].1.line_start_offset_emu, 0);
@@ -6203,6 +6216,8 @@ mod build_glyph_runs_wrapping_tests {
             shape_id,
             paragraph_index: 0,
             align: AlignKind::Center,
+            margin_l_emu: 0,
+            indent_emu: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 2);
@@ -6242,6 +6257,8 @@ mod build_glyph_runs_wrapping_tests {
             shape_id,
             paragraph_index: 0,
             align: AlignKind::Right,
+            margin_l_emu: 0,
+            indent_emu: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run0, run1], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 2);
@@ -6349,6 +6366,8 @@ mod build_glyph_runs_wrapping_tests {
             shape_id,
             paragraph_index: 0,
             align: AlignKind::Center,
+            margin_l_emu: 0,
+            indent_emu: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &empty_scene);
         assert_eq!(
@@ -6381,6 +6400,8 @@ mod build_glyph_runs_wrapping_tests {
             shape_id,
             paragraph_index: 0,
             align: AlignKind::Center,
+            margin_l_emu: 0,
+            indent_emu: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         let offset = glyph_runs
@@ -6412,6 +6433,8 @@ mod build_glyph_runs_wrapping_tests {
             shape_id,
             paragraph_index: 0,
             align: AlignKind::Justify,
+            margin_l_emu: 0,
+            indent_emu: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run.clone()], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 1);
@@ -6454,6 +6477,8 @@ mod build_glyph_runs_wrapping_tests {
             shape_id,
             paragraph_index: 0,
             align: AlignKind::Justify,
+            margin_l_emu: 0,
+            indent_emu: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 2, "must wrap into exactly two lines");
@@ -7335,6 +7360,64 @@ mod build_glyph_runs_wrapping_tests {
         // must reproduce the same no-extra-entry behavior.
         let glyph_runs_absent = build_glyph_runs(vec![run], &[], &[], &[], &[], &[], &scene);
         assert_eq!(glyph_runs_absent.len(), 1);
+    }
+
+    // -- a:pPr@marL/@indent placement (poi_60810.pptx slide1) --
+
+    /// `line_indent_emu`'s whole rule table, in the units the fixture
+    /// that motivated it actually authors: the slideMaster's level-2
+    /// `marL="742950" indent="-285750"`.
+    ///
+    /// The four rows are the four real cases -- a bulleted paragraph's
+    /// first line (text at `marL`, the bullet having claimed the hanging
+    /// slot), an unbulleted paragraph's first line (text at
+    /// `marL + indent`, nothing having claimed it), and either kind's
+    /// continuation lines (always `marL`).
+    #[test]
+    fn line_indent_emu_puts_a_bulleted_first_line_at_mar_l_and_an_unbulleted_one_at_mar_l_plus_indent(
+    ) {
+        let (mar_l, indent) = (742_950_i64, -285_750_i64);
+        assert_eq!(line_indent_emu(mar_l, indent, true, true), 742_950);
+        assert_eq!(line_indent_emu(mar_l, indent, true, false), 457_200);
+        assert_eq!(line_indent_emu(mar_l, indent, false, true), 742_950);
+        assert_eq!(line_indent_emu(mar_l, indent, false, false), 742_950);
+    }
+
+    /// A hanging indent deeper than the margin it hangs from would place
+    /// text left of the shape's own content box, which no authoring tool
+    /// renders -- clamped, never negative.
+    #[test]
+    fn line_indent_emu_clamps_an_indent_more_negative_than_its_own_margin_to_zero() {
+        assert_eq!(line_indent_emu(100_000, -400_000, true, false), 0);
+        assert_eq!(line_indent_emu(-50_000, 0, false, false), 0);
+    }
+
+    /// The no-contribution case: a paragraph whose whole chain is silent
+    /// about `@marL`/`@indent` resolves `(0, 0)` and shifts nothing,
+    /// byte-identical to every render before these fields existed.
+    #[test]
+    fn line_indent_emu_is_zero_for_a_paragraph_that_authors_no_indentation_anywhere() {
+        for first in [true, false] {
+            for bullet in [true, false] {
+                assert_eq!(line_indent_emu(0, 0, first, bullet), 0);
+            }
+        }
+    }
+
+    /// The pair as a whole, at the level of the numbers PowerPoint's own
+    /// export measures: with this deck's own 9525 EMU-per-px scale, the
+    /// level-2 bullet sits 48.0px and its text 78.0px right of the
+    /// shape's own left text inset -- which, added to that shape's
+    /// 56.10px left edge and 9.6px `@lIns`, is the 113.70/143.70 the
+    /// export measures as 114/144.
+    #[test]
+    fn line_indent_emu_reproduces_the_measured_poi_60810_level_two_bullet_and_text_columns() {
+        const EMU_PER_PX: f64 = 9525.0;
+        let (mar_l, indent) = (742_950_i64, -285_750_i64);
+        let text_px = line_indent_emu(mar_l, indent, true, true) as f64 / EMU_PER_PX;
+        let bullet_px = (line_indent_emu(mar_l, indent, true, true) + indent) as f64 / EMU_PER_PX;
+        assert!((text_px - 78.0).abs() < 0.01, "text at {text_px}");
+        assert!((bullet_px - 48.0).abs() < 0.01, "bullet at {bullet_px}");
     }
 }
 

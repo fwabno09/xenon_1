@@ -3697,7 +3697,7 @@ mod tests {
     use xenon_xml::emit::Anchor;
     use xenon_model::tree::{
         BodyPr, Bullet, BulletFont, BulletSize, ChildRef, FontFace, ParaProps, PhRef, Run, RunKind,
-        RunProps, SpPr, TextBody,
+        RunProps, SpPr, SpacingSpec, TextBody,
     };
     use xenon_xml::emit::UnknownBag;
 
@@ -7188,4 +7188,285 @@ mod tests {
              either sibling's resolved family"
         );
     }
+
+    // -- poi_60810.pptx slide1's own three chains --
+    //
+    // One real deck exposed all three gaps at once, and this block pins
+    // each against that deck's own authored XML (copied verbatim from
+    // its slideMaster/slideLayout) rather than against a synthetic one,
+    // so a regression has to be a real regression.
+
+    /// `poi_60810.pptx`'s own slideMaster `p:bodyStyle`, levels 1 and 2,
+    /// verbatim apart from the `a:buChar` glyph (a non-ASCII Wingdings
+    /// codepoint, irrelevant to every assertion here).
+    const POI_60810_BODY_STYLE: &str = r#"<p:txStyles><p:bodyStyle><a:lvl1pPr marL="342900" indent="-342900" algn="l" defTabSz="914400"><a:spcBef><a:spcPct val="20000"/></a:spcBef><a:buFont typeface="Arial"/><a:buChar char="-"/><a:defRPr sz="2000" kern="1200"/></a:lvl1pPr><a:lvl2pPr marL="742950" indent="-285750" algn="l" defTabSz="914400"><a:spcBef><a:spcPct val="20000"/></a:spcBef><a:buFont typeface="Arial"/><a:buChar char="-"/><a:defRPr sz="1800" kern="1200"/></a:lvl2pPr></p:bodyStyle><p:titleStyle><a:lvl1pPr algn="l"><a:spcBef><a:spcPct val="0"/></a:spcBef><a:buNone/><a:defRPr sz="2400" b="1" kern="1200" cap="all" baseline="0"/></a:lvl1pPr></p:titleStyle></p:txStyles>"#;
+
+    /// A paragraph carrying nothing but an `a:pPr@lvl` -- the exact shape
+    /// `poi_60810.pptx` slide1's own level-2 bullets have (`<a:pPr
+    /// lvl="1"/>`, no other paragraph property authored at all).
+    fn para_at_level(level: u8, runs: Vec<Run>) -> Paragraph {
+        let mut props = para_props_with_align(None);
+        props.level = Some(level);
+        Paragraph {
+            props: Some(props),
+            runs,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        }
+    }
+
+    /// `poi_60810.pptx` slide1's own content placeholder: two paragraphs,
+    /// one at each of the two levels its master styles.
+    fn poi_60810_body_tree() -> ShapeTree {
+        shape_tree_of(vec![shape_with_body_and_ph_type(
+            "a#1",
+            "body",
+            Some(text_body(vec![
+                para_with_runs(vec![run_with("A shared understanding of:", None)]),
+                para_at_level(1, vec![run_with("What we do and why we do it", None)]),
+            ])),
+        )])
+    }
+
+    /// The real fixture bug: `poi_60810.pptx` slide1 authors no
+    /// `a:spcBef` on any of its eleven paragraphs and carries an empty
+    /// `<a:lstStyle/>` on the layout's matching placeholder, so the
+    /// slideMaster's own `p:bodyStyle` is the only authority for its
+    /// paragraph spacing -- a tier `resolve_slide_paragraph_spacing`
+    /// never consulted. The compounding error that left was 52px of
+    /// vertical drift by the last body line.
+    #[test]
+    fn resolve_slide_paragraph_spacing_with_chain_reads_spc_bef_from_the_master_bodystyle_at_each_paragraphs_own_level(
+    ) {
+        let tree = poi_60810_body_tree();
+        let master = master_tree_with_tx_styles(POI_60810_BODY_STYLE);
+        let spacing = resolve_slide_paragraph_spacing_with_chain(&tree, None, None, Some(&master));
+        assert_eq!(spacing.len(), 2);
+        assert_eq!(spacing[0].space_before, Some(PctOrPts::Pct(20_000)));
+        assert_eq!(spacing[1].space_before, Some(PctOrPts::Pct(20_000)));
+    }
+
+    /// The behavior this replaced, kept as an explicit statement of what
+    /// the chain-less resolver does rather than deleted -- it is still a
+    /// correct answer to a narrower question (direct authoring only), and
+    /// `resolve_slide_paragraph_spacing` remains a public entry point.
+    #[test]
+    fn resolve_slide_paragraph_spacing_without_a_chain_still_sees_no_spc_bef_at_all() {
+        let spacing = resolve_slide_paragraph_spacing(&poi_60810_body_tree());
+        assert_eq!(spacing[0].space_before, None);
+        assert_eq!(spacing[1].space_before, None);
+    }
+
+    /// A paragraph's own direct `a:spcBef` always beats the master tier,
+    /// same closest-wins precedence every other property in this chain
+    /// follows.
+    #[test]
+    fn resolve_slide_paragraph_spacing_with_chain_prefers_the_paragraphs_own_direct_spc_bef() {
+        let mut props = para_props_with_align(None);
+        props.space_before = Some(SpacingSpec {
+            value: PctOrPts::Pts(600),
+            at: at(),
+        });
+        let tree = shape_tree_of(vec![shape_with_body_and_ph_type(
+            "a#1",
+            "body",
+            Some(text_body(vec![Paragraph {
+                props: Some(props),
+                runs: vec![run_with("X", None)],
+                unknown_attrs: vec![],
+                unknown: UnknownBag::default(),
+                at: at(),
+            }])),
+        )]);
+        let master = master_tree_with_tx_styles(POI_60810_BODY_STYLE);
+        let spacing = resolve_slide_paragraph_spacing_with_chain(&tree, None, None, Some(&master));
+        assert_eq!(spacing[0].space_before, Some(PctOrPts::Pts(600)));
+    }
+
+    /// A non-placeholder shape must never reach the master `p:txStyles`
+    /// tier -- the same gating every other resolver in this chain has.
+    #[test]
+    fn resolve_slide_paragraph_spacing_with_chain_does_not_fabricate_for_a_non_placeholder_shape() {
+        let tree = shape_tree_of(vec![shape_with_body(
+            "a#1",
+            Some(text_body(vec![para_with_runs(vec![run_with("X", None)])])),
+        )]);
+        let master = master_tree_with_tx_styles(POI_60810_BODY_STYLE);
+        let spacing = resolve_slide_paragraph_spacing_with_chain(&tree, None, None, Some(&master));
+        assert_eq!(spacing[0].space_before, None);
+    }
+
+    /// `@marL`/`@indent` resolve per paragraph LEVEL off the same master
+    /// tier -- the numbers that put this deck's level-2 bullet at
+    /// PowerPoint's own measured x=114 rather than 48.
+    #[test]
+    fn resolve_slide_paragraph_aligns_with_chain_reads_mar_l_and_indent_from_the_master_bodystyle_per_level(
+    ) {
+        let tree = poi_60810_body_tree();
+        let master = master_tree_with_tx_styles(POI_60810_BODY_STYLE);
+        let aligns =
+            resolve_slide_paragraph_aligns_with_chain(&tree, None, None, Some(&master), None);
+        assert_eq!(aligns.len(), 2);
+        assert_eq!((aligns[0].margin_l_emu, aligns[0].indent_emu), (342_900, -342_900));
+        assert_eq!((aligns[1].margin_l_emu, aligns[1].indent_emu), (742_950, -285_750));
+    }
+
+    /// A paragraph's own direct `@marL`/`@indent` beat the master tier.
+    #[test]
+    fn resolve_slide_paragraph_aligns_with_chain_prefers_the_paragraphs_own_direct_mar_l_and_indent()
+    {
+        let mut props = para_props_with_align(None);
+        props.level = Some(1);
+        props.margin_l = Some(111_111);
+        props.indent = Some(-22_222);
+        let tree = shape_tree_of(vec![shape_with_body_and_ph_type(
+            "a#1",
+            "body",
+            Some(text_body(vec![Paragraph {
+                props: Some(props),
+                runs: vec![run_with("X", None)],
+                unknown_attrs: vec![],
+                unknown: UnknownBag::default(),
+                at: at(),
+            }])),
+        )]);
+        let master = master_tree_with_tx_styles(POI_60810_BODY_STYLE);
+        let aligns =
+            resolve_slide_paragraph_aligns_with_chain(&tree, None, None, Some(&master), None);
+        assert_eq!((aligns[0].margin_l_emu, aligns[0].indent_emu), (111_111, -22_222));
+    }
+
+    /// No chain at all resolves the no-contribution `(0, 0)` -- byte-
+    /// identical placement to every render before these two fields
+    /// existed.
+    #[test]
+    fn resolve_slide_paragraph_aligns_with_chain_resolves_zero_indent_when_no_tier_authors_any() {
+        let aligns =
+            resolve_slide_paragraph_aligns_with_chain(&poi_60810_body_tree(), None, None, None, None);
+        assert_eq!((aligns[0].margin_l_emu, aligns[0].indent_emu), (0, 0));
+        assert_eq!((aligns[1].margin_l_emu, aligns[1].indent_emu), (0, 0));
+    }
+
+    /// The title half of the same deck: the run authors only
+    /// `lang`/`dirty`, and both its bold and its all-caps live on the
+    /// slideLayout's matching `title` placeholder's own `a:lstStyle`.
+    #[test]
+    fn resolve_slide_run_styles_with_chain_inherits_bold_and_cap_all_from_the_layout_placeholders_own_lst_style(
+    ) {
+        let slide = shape_tree_of(vec![shape_with_body_and_ph_type(
+            "a#1",
+            "title",
+            Some(text_body(vec![para_with_runs(vec![run_with(
+                "Today's session",
+                None,
+            )])])),
+        )]);
+        let layout = shape_tree_of(vec![shape_with_body_and_ph_type(
+            "b#1",
+            "title",
+            Some(text_body_with_lst_style(
+                vec![],
+                br#"<a:lstStyle><a:lvl1pPr><a:defRPr sz="2400" b="1" cap="all" baseline="0"/></a:lvl1pPr></a:lstStyle>"#,
+            )),
+        )]);
+        let styles = resolve_slide_run_styles_with_chain(
+            &slide,
+            &FontScheme::default(),
+            Some(&layout),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(styles.len(), 1);
+        assert!(styles[0].bold, "layout a:defRPr@b=1 must reach the run");
+        assert_eq!(styles[0].caps, CapsKind::All);
+    }
+
+    /// The same two properties one tier further out, off the master's own
+    /// `p:titleStyle` -- the tier that carries them when a deck authors
+    /// no layout `a:lstStyle` at all.
+    #[test]
+    fn resolve_slide_run_styles_with_chain_inherits_bold_and_cap_all_from_the_master_titlestyle() {
+        let slide = shape_tree_of(vec![shape_with_body_and_ph_type(
+            "a#1",
+            "title",
+            Some(text_body(vec![para_with_runs(vec![run_with("T", None)])])),
+        )]);
+        let master = master_tree_with_tx_styles(POI_60810_BODY_STYLE);
+        let styles = resolve_slide_run_styles_with_chain(
+            &slide,
+            &FontScheme::default(),
+            None,
+            None,
+            Some(&master),
+            None,
+        );
+        assert!(styles[0].bold);
+        assert_eq!(styles[0].caps, CapsKind::All);
+    }
+
+    /// A run that explicitly authors `b="0"` must beat a bold layout
+    /// default -- the chain is consulted only where the run is silent,
+    /// never as an override.
+    #[test]
+    fn resolve_slide_run_styles_with_chain_lets_an_explicit_run_level_bold_false_beat_the_master_tier(
+    ) {
+        let r_pr = r_pr_with_bold_italic(Some(false), None);
+        let slide = shape_tree_of(vec![shape_with_body_and_ph_type(
+            "a#1",
+            "title",
+            Some(text_body(vec![para_with_runs(vec![run_with(
+                "T",
+                Some(r_pr),
+            )])])),
+        )]);
+        let master = master_tree_with_tx_styles(POI_60810_BODY_STYLE);
+        let styles = resolve_slide_run_styles_with_chain(
+            &slide,
+            &FontScheme::default(),
+            None,
+            None,
+            Some(&master),
+            None,
+        );
+        assert!(!styles[0].bold);
+        // ...while `@cap`, which the run says nothing about, still comes
+        // from the master: the three attributes walk independently.
+        assert_eq!(styles[0].caps, CapsKind::All);
+    }
+
+    /// A body placeholder must not pick up the `p:titleStyle`'s own
+    /// `cap="all"` -- `tx_style_name_for_ph_type` keys the lookup, and a
+    /// cross-wired key would all-caps every bullet on the slide.
+    #[test]
+    fn resolve_slide_run_styles_with_chain_does_not_leak_the_title_styles_caps_onto_a_body_placeholder(
+    ) {
+        let master = master_tree_with_tx_styles(POI_60810_BODY_STYLE);
+        let styles = resolve_slide_run_styles_with_chain(
+            &poi_60810_body_tree(),
+            &FontScheme::default(),
+            None,
+            None,
+            Some(&master),
+            None,
+        );
+        assert_eq!(styles[0].caps, CapsKind::None);
+        assert!(!styles[0].bold);
+    }
+
+    /// No chain at all leaves every run exactly where
+    /// [`resolve_slide_run_styles`] always left it.
+    #[test]
+    fn resolve_slide_run_styles_without_a_chain_resolves_neither_bold_nor_caps() {
+        let slide = shape_tree_of(vec![shape_with_body_and_ph_type(
+            "a#1",
+            "title",
+            Some(text_body(vec![para_with_runs(vec![run_with("T", None)])])),
+        )]);
+        let styles = resolve_slide_run_styles(&slide, &FontScheme::default());
+        assert!(!styles[0].bold);
+        assert_eq!(styles[0].caps, CapsKind::None);
+    }
+
 }
