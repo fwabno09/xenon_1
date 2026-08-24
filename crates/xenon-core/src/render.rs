@@ -3624,7 +3624,21 @@ fn chart_frac_to_emu(box_off: (i64, i64), side: i64, fx: i32, fy: i32) -> (i64, 
 /// zero-width, polygon rather than an empty/invalid one).
 fn pie_wedge_points(start_60k: i32, sweep_60k: i32) -> Vec<(i32, i32)> {
     let sweep = sweep_60k.max(0);
-    let steps = i64::from(sweep / (30 * 60_000) + 1).clamp(1, 10);
+    // One chord per 3 degrees, the same granularity
+    // `xenon_raster::scene`'s own DISK_ARC_STEP_60K uses for
+    // `flowChartMagneticDisk`, and for the same reason: 3 degrees is
+    // an exact multiple of the 0.25-degree granularity of
+    // `xenon_layout::affine`'s pinned 1440-step integer sine table,
+    // so every vertex is a table entry rather than an interpolated
+    // value and the outline stays bit-identical across platforms.
+    //
+    // This was one chord per THIRTY degrees, capped at 10, which
+    // left a half-pie wedge visibly faceted against PowerPoint's
+    // smooth circumference. That cap dated from when
+    // CUSTOM_POLYGON_MAX_POINTS was itself 10; it is now 64, so the
+    // density was simply stale. The new clamp keeps the total
+    // vertex count (centre + steps + 1) inside that 64.
+    let steps = i64::from(sweep / (3 * 60_000) + 1).clamp(1, 61);
     let mut pts = Vec::with_capacity(usize::try_from(steps).unwrap_or(10) + 2);
     pts.push((CHART_BOX_HALF_FRAC, CHART_BOX_HALF_FRAC));
     for k in 0..=steps {
