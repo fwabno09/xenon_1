@@ -3512,8 +3512,26 @@ fn chart_value_axis_range(values: impl Iterator<Item = i64>) -> (i64, i64) {
         data_min = data_min.min(v);
         data_max = data_max.max(v);
     }
-    let axis_max = nice_ceil(data_max);
+    let mut axis_max = nice_ceil(data_max);
     let axis_min = if data_min < 0 { -nice_ceil(-data_min) } else { 0 };
+    // PowerPoint never lets the topmost gridline sit exactly ON the
+    // largest data point -- the axis maximum is the first tick
+    // STRICTLY greater than the data. Measured across three real
+    // exports:
+    //
+    //   data 5.0 -> axis 6            (poi_chart-slide-bg, step 1)
+    //   data 8.2 -> axis 9            (poi_line-chart, step 1)
+    //   data 8.2 -> axis 10           (poi_bar-chart, step 2)
+    //
+    // `nice_ceil` already clears the two 8.2 cases, but returns the
+    // value itself when the data max already lands on a nice number,
+    // which pinned poi_chart-slide-bg's axis at 5 where PowerPoint
+    // uses 6 -- making every bar on that slide 18% too tall even
+    // once its plot box was correct. Extending by one step is the
+    // whole difference.
+    if axis_max == data_max && data_max > 0 {
+        axis_max = axis_max.saturating_add(nice_step(axis_max - axis_min).max(1));
+    }
     if axis_max <= axis_min {
         (axis_min, axis_min + VALUE_MICROS_SCALE)
     } else {
