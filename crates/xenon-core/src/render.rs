@@ -3186,11 +3186,13 @@ fn run_font_bytes(typeface: Option<&str>, family: FontFamily, bold: bool, italic
 /// `is_last_line`, see below), widen specific glyphs' own `x_advance` in
 /// place via [`justify_line`] — see that function's own doc comment for
 /// the exact gap-selection rule and why the last line is excluded.
-/// Wrapping itself still measures against the shape's own full resolved
-/// width ([`xenon_layout::scene::ResolvedShape::local_ext`].0), **not**
-/// width-minus-`a:bodyPr`-insets — paragraph body insets are not resolved
-/// anywhere in this crate yet; this is a documented, honest
-/// simplification, not a silent one.
+/// Wrapping measures against the **content box** — the shape's own
+/// resolved width ([`xenon_layout::scene::ResolvedShape::local_ext`].0)
+/// minus its own `a:bodyPr@lIns`/`@rIns` ([`TextInsets`]) and minus this
+/// paragraph's own `a:pPr@marL`/`@marR` — exactly the box
+/// [`apply_paragraph_alignment`] centers and right-aligns within. See
+/// this function's own `wrap_width_emu` for the measured fixture; the
+/// two used to disagree, and wrapping had the wrong one.
 ///
 /// **`is_last_line`** at each of the four call sites below: a wrapped
 /// paragraph (`Some(lines)`, either wrap function) knows its own last
