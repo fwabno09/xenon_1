@@ -3505,6 +3505,40 @@ fn nice_step(range: i64) -> i64 {
 /// `axis_min` (all-zero data, or a single-point series) — avoids a
 /// zero-width range dividing by zero downstream, never itself painted
 /// (every bar/point still lands exactly at the baseline).
+/// The value axis as PowerPoint computes it: pick the gridline STEP
+/// first from how many intervals the axis can carry, then put the
+/// maximum at the first multiple of that step STRICTLY above the data.
+///
+/// `target_intervals` is the orientation's own tick budget, and it is
+/// the reason one number cannot serve both axes: a tick label is far
+/// wider than it is tall, so a horizontal value axis fits about half as
+/// many as a vertical one. Measured against four real exports:
+///
+/// | fixture | axis | data | step | max |
+/// |---|---|---|---|---|
+/// | `poi_line-chart` | vertical | 8.2 | 1 | 9 |
+/// | `poi_scatter-chart` | vertical | 8.2 | 1 | 9 |
+/// | `poi_chart-slide-bg` | vertical | 5.0 | 1 | 6 |
+/// | `poi_bar-chart` | horizontal | 8.2 | 2 | 10 |
+///
+/// A target of 9 vertical and 5 horizontal reproduces all four.
+fn chart_value_axis(values: impl Iterator<Item = i64>, target_intervals: i64) -> (i64, i64, i64) {
+    let mut data_min = 0i64;
+    let mut data_max = 0i64;
+    for v in values {
+        data_min = data_min.min(v);
+        data_max = data_max.max(v);
+    }
+    let axis_min = if data_min < 0 { -nice_ceil(-data_min) } else { 0 };
+    let span = data_max - axis_min;
+    if span <= 0 {
+        return (axis_min, axis_min + VALUE_MICROS_SCALE, VALUE_MICROS_SCALE);
+    }
+    let step = nice_ceil(span / target_intervals.max(1)).max(1);
+    let axis_max = axis_min + (span / step + 1) * step;
+    (axis_min, axis_max, step)
+}
+
 fn chart_value_axis_range(values: impl Iterator<Item = i64>) -> (i64, i64) {
     let mut data_min = 0i64;
     let mut data_max = 0i64;
@@ -4008,6 +4042,7 @@ fn paint_value_gridlines(
     plot: (i64, i64, i64, i64),
     axis_min: i64,
     axis_max: i64,
+    step: i64,
     horizontal_lines: bool,
 ) {
     let (px0, py0, px1, py1) = plot;
@@ -4015,7 +4050,6 @@ fn paint_value_gridlines(
     if range <= 0 {
         return;
     }
-    let step = nice_step(range);
     if step <= 0 {
         return;
     }
@@ -4061,13 +4095,13 @@ fn paint_value_axis_labels_bottom(
     plot: (i64, i64, i64, i64),
     axis_min: i64,
     axis_max: i64,
+    step: i64,
 ) {
     let (px0, _py0, px1, py1) = plot;
     let range = axis_max - axis_min;
     if range <= 0 {
         return;
     }
-    let step = nice_step(range);
     if step <= 0 {
         return;
     }
@@ -4117,7 +4151,8 @@ fn paint_bar_col(
         return;
     }
     let all_values = chart.series.iter().flat_map(|ser| ser.values.iter().copied());
-    let (axis_min, axis_max) = chart_value_axis_range(all_values);
+    let (axis_min, axis_max, value_step) =
+        chart_value_axis(all_values, if horizontal { 5 } else { 9 });
     let value_range = axis_max - axis_min;
     if value_range <= 0 {
         return;
@@ -4168,7 +4203,7 @@ fn paint_bar_col(
                 Rgba8::BLACK,
             );
         }
-        paint_value_gridlines(ctx, plot, axis_min, axis_max, true);
+        paint_value_gridlines(ctx, plot, axis_min, axis_max, value_step, true);
     } else {
         let slot_h = (py1 - py0) / n64;
         let bar_area_h = slot_h * 100 / bar_area_den;
@@ -4203,7 +4238,7 @@ fn paint_bar_col(
                 Rgba8::BLACK,
             );
         }
-        paint_value_gridlines(ctx, plot, axis_min, axis_max, false);
+        paint_value_gridlines(ctx, plot, axis_min, axis_max, value_step, false);
     }
 }
 
@@ -4229,7 +4264,7 @@ fn paint_line(
         return;
     }
     let all_values = chart.series.iter().flat_map(|ser| ser.values.iter().copied());
-    let (axis_min, axis_max) = chart_value_axis_range(all_values);
+    let (axis_min, axis_max, value_step) = chart_value_axis(all_values, 9);
     let range = axis_max - axis_min;
     if range <= 0 {
         return;
@@ -4276,7 +4311,7 @@ fn paint_line(
             Rgba8::BLACK,
         );
     }
-    paint_value_gridlines(ctx, plot, axis_min, axis_max, true);
+    paint_value_gridlines(ctx, plot, axis_min, axis_max, value_step, true);
 }
 
 /// `c:scatterChart` — `c:yVal` feeds the (vertical) value axis exactly
@@ -4316,9 +4351,9 @@ fn paint_scatter(
         .collect();
 
     let all_y = chart.series.iter().flat_map(|ser| ser.values.iter().copied());
-    let (y_min, y_max) = chart_value_axis_range(all_y);
+    let (y_min, y_max, y_step) = chart_value_axis(all_y, 9);
     let y_range = y_max - y_min;
-    let (x_min, x_max) = chart_value_axis_range(series_x.iter().flatten().copied());
+    let (x_min, x_max, x_step) = chart_value_axis(series_x.iter().flatten().copied(), 5);
     let x_range = x_max - x_min;
     if y_range <= 0 || x_range <= 0 {
         return;
@@ -4341,8 +4376,8 @@ fn paint_scatter(
             ctx.marker(px, py, CHART_MARKER_RADIUS_EMU, color);
         }
     }
-    paint_value_gridlines(ctx, plot, y_min, y_max, true);
-    paint_value_axis_labels_bottom(ctx, plot, x_min, x_max);
+    paint_value_gridlines(ctx, plot, y_min, y_max, y_step, true);
+    paint_value_axis_labels_bottom(ctx, plot, x_min, x_max, x_step);
 }
 
 /// `c:pieChart` — only the *first* series ever contributes slices (real
@@ -4647,10 +4682,10 @@ fn chart_paint_additions(
             ) {
                 chart.categories.clone()
             } else {
-                let (amin, amax) = chart_value_axis_range(
+                let (amin, amax, step) = chart_value_axis(
                     chart.series.iter().flat_map(|s| s.values.iter().copied()),
+                    9,
                 );
-                let step = nice_step(amax - amin).max(1);
                 let mut out = Vec::new();
                 let mut v = amin;
                 let mut guard = 0;
