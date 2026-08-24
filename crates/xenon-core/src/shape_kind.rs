@@ -3374,7 +3374,7 @@ mod tests {
         );
         for (_, table) in &tables {
             assert_eq!(table.col_widths_emu, vec![100]);
-            assert_eq!(table.rows[0].cells[0].paragraphs[0][0].text, "Hi");
+            assert_eq!(table.rows[0].cells[0].paragraphs[0].runs[0].text, "Hi");
         }
     }
 

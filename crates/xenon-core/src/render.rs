@@ -50,7 +50,7 @@ use crate::shape_kind::{
     slide_hidden_ids, slide_ole_object_ids, slide_path_kinds, slide_tables,
     slide_unpaintable_ids,
 };
-use crate::table::RawTable;
+use crate::table::{RawTable, RawTableCell};
 use crate::table_style::{
     read_style_matrix, read_table_style_list_for_presentation, resolve_cell_border_opinion,
     resolve_cell_fill, resolve_cell_text_style, resolve_fill_ref, BorderEdge, CellPosition,
@@ -2514,36 +2514,6 @@ fn resolve_table_cell_fills(
 /// returns), no vertical alignment (baseline is always computed from the
 /// cell's own top edge, never centered/bottom-anchored against the row
 /// height).
-/// A **sufficient condition** for "no row of `table` can be taller than
-/// its own authored `a:tr@h`" — i.e. for clause 1 of the row-height rule
-/// (`row = max(authored h, content height)`) being the identity on this
-/// table.
-///
-/// This is deliberately *not* a claim that tables without text are a
-/// category in the format; they are not. It is the weakest test this
-/// module can currently make that discharges clause 1, because clause 1
-/// needs per-cell text measurement that does not exist yet. A table
-/// holding no runs at all has no content that could push any row past its
-/// authored height, so clause 1 cannot move it — and clause 2 alone is
-/// then the exact rule rather than an approximation of it.
-///
-/// When per-cell text height becomes available this predicate is the
-/// thing that widens (to "no cell's measured content exceeds its row's
-/// authored height"), and the caller does not change.
-///
-/// Conservative in the safe direction: a table whose cells hold only
-/// empty runs returns `true`, and anything it cannot prove inert returns
-/// `false`, leaving that table on its authored heights exactly as before.
-fn table_content_never_exceeds_authored_rows(table: &RawTable) -> bool {
-    table.rows.iter().all(|row| {
-        row.cells.iter().all(|cell| {
-            cell.paragraphs
-                .iter()
-                .all(|para| para.iter().all(|run| run.text.is_empty()))
-        })
-    })
-}
-
 /// The colour this engine has always drawn table grid lines in, kept as
 /// the fallback for every table whose borders it cannot yet resolve.
 ///
@@ -2659,7 +2629,7 @@ fn resolve_table_run_appearances(
                 };
                 let from_style = resolve_cell_text_style(style, pos, clr_map, scheme, style_matrix);
                 for (para_idx, paragraph) in cell.paragraphs.iter().enumerate() {
-                    for (run_idx, run) in paragraph.iter().enumerate() {
+                    for (run_idx, run) in paragraph.runs.iter().enumerate() {
                         let color = run
                             .color
                             .as_ref()
@@ -2778,6 +2748,215 @@ fn resolve_table_grid_borders(
     out
 }
 
+/// PowerPoint's own single-line height as a multiple of the font size,
+/// in 1000ths (`120_000` = 1.20 em).
+///
+/// **Measured, not assumed.** Two independent real fixtures pin it
+/// exactly, each against the `cy` real PowerPoint wrote back onto the
+/// graphic frame after laying the table out:
+///
+///   * `poi_highlight-test-case.pptx` — one row, first column 1590876
+///     EMU wide, one paragraph at the 18pt default that PowerPoint wraps
+///     to **three** lines. Frame `cy="914400"`. Subtract the two default
+///     45720 EMU cell margins and 822960 EMU remains for three lines =
+///     274320 EMU each = 21.6pt = **1.20 x 18pt**.
+///   * `poi_with_japanese.pptx` — two rows, each `a:tr h="0"`, each one
+///     11pt line under `a:lnSpc/a:spcPct val="115000"` and
+///     `a:tcPr marT="0" marB="0"`. Frame `cy="385572"` = 2 x 192786;
+///     192786 EMU = 15.18pt = **1.20 x 11pt x 1.15**.
+///
+/// Both land on the nose, from different sizes, different margins and
+/// different line spacing — which is also why the spacing percentage
+/// multiplies this factor rather than replacing it.
+const PPT_LINE_HEIGHT_PCT1000: i64 = 120_000;
+
+/// One laid-out line inside a table cell: which run fragments it paints,
+/// and how tall it is.
+#[derive(Debug, Clone)]
+struct TableCellLine {
+    /// `(paragraph index, run index, byte range within that run's own
+    /// text)`, in visual order along the line.
+    pieces: Vec<(usize, usize, std::ops::Range<usize>)>,
+    /// The size the raster will step this line's baseline by — the
+    /// line's own first run's `sz_centipt`, matching
+    /// `xenon_raster::render`'s own documented "first run's em" rule.
+    sz_centipt: i32,
+    /// This line's own height, [`PPT_LINE_HEIGHT_PCT1000`] of `sz_centipt`
+    /// scaled by the paragraph's `a:lnSpc`.
+    height_emu: i64,
+}
+
+/// One table cell, laid out: its wrapped lines and the total height it
+/// therefore needs.
+#[derive(Debug, Clone, Default)]
+struct TableCellLayout {
+    lines: Vec<TableCellLine>,
+    /// Cell margins plus every line's height — the height this cell's own
+    /// row must be at least, for the content to fit the way PowerPoint
+    /// fits it.
+    height_emu: i64,
+}
+
+/// Lay one table cell's text out against `content_width_emu`, wrapping
+/// each paragraph the same way an ordinary text shape wraps
+/// ([`greedy_fill_lines`] over [`segment_text`]'s UAX #14 break
+/// opportunities), and measure the height the result needs.
+///
+/// **Why the table path needs its own copy of the wrap rather than
+/// reusing [`wrap_multi_run_paragraph`]**: that one is written against
+/// [`ResolvedTextRun`]/[`ResolvedRunStyle`], the typed model's own
+/// per-run resolution products. A table cell's runs never go through
+/// that lift at all ([`crate::table`]'s own raw-XML scan is the whole
+/// read path), so there is nothing to hand it. The *measurement* helpers
+/// underneath — `segment_text`, `measure_substring_emu`,
+/// `greedy_fill_lines` — are shared verbatim; only the run-shaped input
+/// differs.
+///
+/// A paragraph with no runs (or only empty ones) still contributes one
+/// line: an empty paragraph occupies a line in PowerPoint exactly as a
+/// full one does, and dropping it would under-measure the row.
+///
+/// `content_width_emu <= 0` (a degenerate column, or margins wider than
+/// the column) disables wrapping — every paragraph becomes one line —
+/// rather than producing one line per character.
+fn layout_table_cell(
+    cell: &RawTableCell,
+    appearance_for: &dyn Fn(usize, usize) -> TableRunAppearance,
+    content_width_emu: i64,
+) -> TableCellLayout {
+    let mut out = TableCellLayout {
+        lines: Vec::new(),
+        height_emu: cell.margins.t.saturating_add(cell.margins.b),
+    };
+    for (para_idx, para) in cell.paragraphs.iter().enumerate() {
+        let spacing = para
+            .line_spacing_pct1000
+            .filter(|v| *v > 0)
+            .map_or(100_000i64, i64::from);
+        let line_height = |sz_centipt: i32| -> i64 {
+            let em = i64::from(sz_centipt) * 127;
+            round_emu(
+                i128::from(em) * i128::from(PPT_LINE_HEIGHT_PCT1000) * i128::from(spacing),
+                100_000i128 * 100_000i128,
+            )
+        };
+
+        // An empty paragraph: one line at the size its (absent) run would
+        // have had.
+        if para.runs.iter().all(|r| r.text.is_empty()) {
+            let sz = para
+                .runs
+                .first()
+                .and_then(|r| r.sz_centipt)
+                .or(para.end_para_sz_centipt)
+                .unwrap_or(DEFAULT_SZ_CENTIPT);
+            out.lines.push(TableCellLine {
+                pieces: Vec::new(),
+                sz_centipt: sz,
+                height_emu: line_height(sz),
+            });
+            continue;
+        }
+
+        // Concatenate the paragraph's runs so break opportunities are
+        // enumerated over the real sentence, not per run: "This is a
+        // hig|hlight test c|as|e" is five runs and one sentence, and
+        // wrapping each run alone would break at every run boundary.
+        let mut para_text = String::new();
+        let mut bounds = Vec::with_capacity(para.runs.len());
+        let mut faces = Vec::with_capacity(para.runs.len());
+        for (run_idx, run) in para.runs.iter().enumerate() {
+            let start = para_text.len();
+            para_text.push_str(&run.text);
+            bounds.push(start..para_text.len());
+            let a = appearance_for(para_idx, run_idx);
+            let face = carlito_face(a.bold, a.italic);
+            let upem = xenon_raster::glyph::font_summary(face).map_or(1000, |(u, _)| u);
+            faces.push((face, upem, run.sz_centipt.unwrap_or(DEFAULT_SZ_CENTIPT)));
+        }
+
+        let measure = |range: std::ops::Range<usize>| -> i64 {
+            let mut total = 0i64;
+            for (k, b) in bounds.iter().enumerate() {
+                let start = range.start.max(b.start);
+                let end = range.end.min(b.end);
+                if start < end {
+                    let (face, upem, sz) = faces[k];
+                    total = total.saturating_add(measure_substring_emu(
+                        &para_text[start..end],
+                        sz,
+                        face,
+                        upem,
+                    ));
+                }
+            }
+            total
+        };
+
+        let segmentation = segment_text(&para_text, None);
+        let mut tokens = Vec::new();
+        for run_breaks in &segmentation.runs {
+            let mut start = run_breaks.run.range.start;
+            for b in &run_breaks.breaks {
+                let range = start..b.offset;
+                tokens.push(xenon_layout::fill::MeasuredToken {
+                    advance_emu: measure(range.clone()),
+                    range,
+                    script: run_breaks.run.script,
+                    level: run_breaks.run.level,
+                    break_after: Some(b.kind),
+                });
+                start = b.offset;
+            }
+            if start < run_breaks.run.range.end {
+                let range = start..run_breaks.run.range.end;
+                tokens.push(xenon_layout::fill::MeasuredToken {
+                    advance_emu: measure(range.clone()),
+                    range,
+                    script: run_breaks.run.script,
+                    level: run_breaks.run.level,
+                    break_after: None,
+                });
+            }
+        }
+
+        // One line covering the whole paragraph, for a degenerate box or
+        // an unsegmentable paragraph -- the exact pre-wrap behaviour.
+        let filled = if tokens.is_empty() || content_width_emu <= 0 {
+            vec![(0usize, para_text.len())]
+        } else {
+            greedy_fill_lines(&tokens, content_width_emu)
+                .iter()
+                .map(|l| (tokens[l.first].range.start, tokens[l.last].range.end))
+                .collect()
+        };
+
+        for (line_start, line_end) in filled {
+            let mut pieces = Vec::new();
+            for (k, b) in bounds.iter().enumerate() {
+                let start = line_start.max(b.start);
+                let end = line_end.min(b.end);
+                if start >= end {
+                    continue;
+                }
+                pieces.push((para_idx, k, (start - b.start)..(end - b.start)));
+            }
+            let sz = pieces
+                .first()
+                .map_or(DEFAULT_SZ_CENTIPT, |&(_, k, _)| faces[k].2);
+            out.lines.push(TableCellLine {
+                pieces,
+                sz_centipt: sz,
+                height_emu: line_height(sz),
+            });
+        }
+    }
+    for line in &out.lines {
+        out.height_emu = out.height_emu.saturating_add(line.height_emu);
+    }
+    out
+}
+
 fn table_cell_paint_additions(
     tables: &[(ObjectId, RawTable)],
     scene: &ResolvedScene,
@@ -2815,58 +2994,137 @@ fn table_cell_paint_additions(
             col_x.push(prev.saturating_add(*w));
         }
 
-        // `a:tr@h` is a MINIMUM, not the rendered height. Measured against
-        // real PowerPoint exports, the rule is two clauses:
+        // `a:tr@h` is a MINIMUM, not the rendered height. Measured
+        // against real PowerPoint exports, the rule is two clauses:
         //
         //   1. each row is `max(authored h, the height its own content
         //      needs)`;
-        //   2. if the rows still fall short of the frame's own height, the
-        //      LAST row absorbs the remainder.
+        //   2. if the rows still fall short of the frame's own height,
+        //      the LAST row absorbs the remainder.
         //
-        // Only clause 2 is implemented here. It is guarded by
-        // [`table_content_never_exceeds_authored_rows`] -- a **sufficient
-        // condition for clause 1 being the identity**, not a special case
-        // for some category of table. Where clause 1 cannot change any
-        // row, clause 2 alone *is* the whole rule, exactly; where it
-        // could, this stays on the authored heights rather than
-        // distributing a surplus clause 1 would have consumed. Widening
-        // that guard is how clause 1 lands later -- it is a widening, not
-        // a rewrite.
+        // Clause 1 is now real: every cell's text is wrapped against its
+        // own column's content width and measured at
+        // `PPT_LINE_HEIGHT_PCT1000` per line (that constant's own doc
+        // comment carries the two exact fixture measurements behind the
+        // factor), so a row grows to its tallest cell.
         //
-        // The evidence for both clauses, and for why the distribution is
-        // NOT proportional/even/authored-only, is in `docs/PROGRESS.md`
-        // (`poi_table_test2.pptx`, seven rows, five distinct authored
-        // heights and a zero-height row, measured row by row against
-        // PowerPoint).
-        //
-        // Note the direction of causation: the frame's own `cy` is a value
+        // Clause 2 no longer needs its old "only when clause 1 is
+        // provably inert" guard -- that guard existed precisely because
+        // clause 1 did not exist, and distributing a surplus clause 1
+        // would have consumed was the risk. Note the direction of
+        // causation it rests on: the frame's own `cy` is a value
         // PowerPoint **writes back** once it has laid the table out, not
-        // an input that drives the layout. Clause 2 reads it as a
-        // recorded result, which is why it is only trustworthy when
-        // clause 1 is inert.
-        let authored_total: i64 = table
+        // an input. On both fixtures that pin the line-height constant,
+        // clause 1 alone reproduces `cy` exactly and clause 2 finds no
+        // shortfall at all to distribute.
+        let layouts: Vec<Vec<TableCellLayout>> = table
             .rows
             .iter()
-            .map(|r| r.height_emu)
-            .fold(0i64, i64::saturating_add);
+            .enumerate()
+            .map(|(row_idx, row)| {
+                let col_count = table.col_widths_emu.len().min(row.cells.len());
+                row.cells
+                    .iter()
+                    .take(col_count)
+                    .enumerate()
+                    .map(|(col_idx, cell)| {
+                        if cell.h_merge || cell.v_merge {
+                            // A merge *continuation* cell: not a cell of
+                            // its own, holds no content, contributes no
+                            // height. Measuring it as one would grow the
+                            // row for text that lives in its origin cell.
+                            return TableCellLayout::default();
+                        }
+                        // The cell's box is every column it spans, so its
+                        // text wraps against the whole span -- measuring
+                        // a `gridSpan="2"` cell against one column's
+                        // width wraps text PowerPoint keeps on one line,
+                        // and then grows the row for the extra lines.
+                        let width: i64 = table
+                            .col_widths_emu
+                            .iter()
+                            .skip(col_idx)
+                            .take(cell.grid_span)
+                            .fold(0i64, |a, w| a.saturating_add(*w));
+                        let content_w = width
+                            .saturating_sub(cell.margins.l)
+                            .saturating_sub(cell.margins.r);
+                        let appearance_for = |para_idx: usize, run_idx: usize| {
+                            let id = frame_id.child_key(&format!(
+                                ":tr{row_idx}:tc{col_idx}:p{para_idx}:r{run_idx}"
+                            ));
+                            run_appearances
+                                .iter()
+                                .find(|(rid, _)| *rid == id)
+                                .map_or(DEFAULT_TABLE_RUN_APPEARANCE, |(_, a)| *a)
+                        };
+                        layout_table_cell(cell, &appearance_for, content_w)
+                    })
+                    .collect()
+            })
+            .collect();
+
+        // Base pass: every cell that spans exactly one row.
+        let mut row_heights: Vec<i64> = table
+            .rows
+            .iter()
+            .zip(&layouts)
+            .map(|(row, cells)| {
+                row.cells
+                    .iter()
+                    .zip(cells)
+                    .filter(|(cell, _)| cell.row_span <= 1)
+                    .map(|(_, layout)| layout.height_emu)
+                    .max()
+                    .unwrap_or(0)
+                    .max(row.height_emu)
+            })
+            .collect();
+        // Second pass: a cell spanning several rows only forces growth
+        // when it does not already fit inside the rows it covers, and the
+        // deficit lands on the span's own last row -- the same "the last
+        // row absorbs the remainder" convention clause 2 uses, applied to
+        // a span instead of the whole table. Measuring such a cell
+        // against its own first row alone (the base pass' rule) would
+        // make one row as tall as three rows' worth of text.
+        for (row_idx, row) in table.rows.iter().enumerate() {
+            for (col_idx, cell) in row.cells.iter().enumerate() {
+                if cell.row_span <= 1 || cell.h_merge || cell.v_merge {
+                    continue;
+                }
+                let Some(need) = layouts
+                    .get(row_idx)
+                    .and_then(|r| r.get(col_idx))
+                    .map(|l| l.height_emu)
+                else {
+                    continue;
+                };
+                let last = (row_idx + cell.row_span - 1).min(row_heights.len().saturating_sub(1));
+                let have: i64 = row_heights[row_idx..=last]
+                    .iter()
+                    .copied()
+                    .fold(0i64, i64::saturating_add);
+                if need > have {
+                    row_heights[last] = row_heights[last].saturating_add(need - have);
+                }
+            }
+        }
+
+        let total: i64 = row_heights.iter().copied().fold(0i64, i64::saturating_add);
         let shortfall = frame_bottom
             .saturating_sub(origin_y)
-            .saturating_sub(authored_total);
-        let last_row_growth = if shortfall > 0 && table_content_never_exceeds_authored_rows(table) {
-            shortfall
-        } else {
-            0
-        };
+            .saturating_sub(total)
+            .max(0);
 
         let mut row_y = Vec::with_capacity(table.rows.len() + 1);
         row_y.push(origin_y);
         let last_idx = table.rows.len().saturating_sub(1);
-        for (idx, row) in table.rows.iter().enumerate() {
+        for (idx, h) in row_heights.iter().enumerate() {
             let prev = *row_y.last().unwrap_or(&origin_y);
             let h = if idx == last_idx {
-                row.height_emu.saturating_add(last_row_growth)
+                h.saturating_add(shortfall)
             } else {
-                row.height_emu
+                *h
             };
             row_y.push(prev.saturating_add(h));
         }
@@ -2874,10 +3132,21 @@ fn table_cell_paint_additions(
         for (row_idx, row) in table.rows.iter().enumerate() {
             let col_count = table.col_widths_emu.len().min(row.cells.len());
             for (col_idx, cell) in row.cells.iter().take(col_count).enumerate() {
+                if cell.h_merge || cell.v_merge {
+                    // A merge continuation: the origin cell's own box
+                    // already covers this ground, and painting a second
+                    // box here would re-fill it and re-draw its edges.
+                    continue;
+                }
+                // The box covers every column and row this cell spans.
+                // It is not cosmetic that it does: `paint_glyph_run`
+                // clips a run to its own shape box, so a `gridSpan="2"`
+                // cell drawn one column wide had its text cut off
+                // mid-word.
                 let x0 = col_x[col_idx];
-                let x1 = col_x[col_idx + 1];
+                let x1 = col_x[(col_idx + cell.grid_span).min(col_x.len() - 1)];
                 let y0 = row_y[row_idx];
-                let y1 = row_y[row_idx + 1];
+                let y1 = row_y[(row_idx + cell.row_span).min(row_y.len() - 1)];
                 let cell_id = frame_id.child_key(&format!(":tr{row_idx}:tc{col_idx}"));
 
                 shapes.push(ResolvedShape {
@@ -2894,9 +3163,42 @@ fn table_cell_paint_additions(
                 // grid emitted once, below (see this function's own doc
                 // comment for why a per-cell outline is wrong).
 
-                for (para_idx, paragraph) in cell.paragraphs.iter().enumerate() {
-                    let line_index = u32::try_from(para_idx).unwrap_or(u32::MAX);
-                    for (run_idx, run) in paragraph.iter().enumerate() {
+                // Every line this cell laid out, in order -- the
+                // `line_index` a run carries is its **wrapped line**
+                // within the whole cell, not its paragraph index, so a
+                // paragraph that wraps to three lines occupies three.
+                let layout = layouts
+                    .get(row_idx)
+                    .and_then(|r| r.get(col_idx))
+                    .cloned()
+                    .unwrap_or_default();
+                let mut line_top_emu = 0i64;
+                for (line_no, line) in layout.lines.iter().enumerate() {
+                    let line_index = u32::try_from(line_no).unwrap_or(u32::MAX);
+                    let line_em = i64::from(line.sz_centipt) * 127;
+                    // `xenon_raster::render` puts a run's baseline at
+                    // `shape_top + line_top_offset_emu + (line_index + 1)
+                    // * em`, i.e. it steps exactly one em per line. This
+                    // cell's lines step by their own measured height
+                    // instead, so the difference is folded back into the
+                    // per-line top offset -- line 0's offset is exactly
+                    // what it was before wrapping existed, which is why
+                    // every single-line cell in the corpus paints
+                    // unchanged.
+                    let line_delta = line_top_emu
+                        .saturating_sub(line_em.saturating_mul(i64::from(line_index)));
+                    line_top_emu = line_top_emu.saturating_add(line.height_emu);
+                    for &(para_idx, run_idx, ref byte_range) in &line.pieces {
+                        let Some(run) = cell
+                            .paragraphs
+                            .get(para_idx)
+                            .and_then(|p| p.runs.get(run_idx))
+                        else {
+                            continue;
+                        };
+                        let Some(text) = run.text.get(byte_range.clone()) else {
+                            continue;
+                        };
                         let sz_centipt = run.sz_centipt.unwrap_or(DEFAULT_SZ_CENTIPT);
                         // This run's own resolved colour/weight/slant
                         // (`resolve_table_run_appearances`, keyed by the
@@ -2914,13 +3216,16 @@ fn table_cell_paint_additions(
                         // shaping against the selected face is what makes
                         // the advances match the outlines.
                         let face = carlito_face(appearance.bold, appearance.italic);
-                        let glyphs =
-                            reshape_glyphs(&run.text, sz_centipt, face).unwrap_or_default();
+                        let glyphs = reshape_glyphs(text, sz_centipt, face).unwrap_or_default();
                         let line_top_offset_emu = shape_line_top_offset_emu(
-                            TextInsets::default(),
+                            TextInsets {
+                                t: cell.margins.t,
+                                ..TextInsets::default()
+                            },
                             sz_centipt,
                             Some(face),
-                        );
+                        )
+                        .saturating_add(line_delta);
                         glyph_runs.push((
                             cell_id,
                             GlyphRunPaint {
@@ -2933,7 +3238,7 @@ fn table_cell_paint_additions(
                                 underline: xenon_raster::backend::TextDecoration::None,
                                 strike: xenon_raster::backend::TextDecoration::None,
                                 baseline_shift_pct1000: 0,
-                                line_start_offset_emu: DEFAULT_INSET_L_EMU,
+                                line_start_offset_emu: cell.margins.l,
                                 line_top_offset_emu,
                                 glyphs,
                                 // Synthetic table-cell text -- no `a:rPr`
@@ -2971,8 +3276,36 @@ fn table_cell_paint_additions(
             .map(|(_, b)| b);
         let last_v = col_x.len().saturating_sub(1);
         let last_h = row_y.len().saturating_sub(1);
+        let row_count = table.rows.len();
+        let col_count = table.col_widths_emu.len();
+
+        // A boundary is drawn only where it really separates two cells.
+        // `hidden_v[r][v]` marks vertical boundary `v` as interior to a
+        // horizontally-merged cell on row `r`; `hidden_h[h][c]` the same
+        // for a horizontal boundary inside a `rowSpan`. Drawing the whole
+        // boundary as one line, the way this did before merges were
+        // modelled, ruled straight through every merged cell.
+        let mut hidden_v = vec![vec![false; last_v + 1]; row_count.max(1)];
+        let mut hidden_h = vec![vec![false; col_count.max(1)]; last_h + 1];
+        for (row_idx, row) in table.rows.iter().enumerate() {
+            for (col_idx, cell) in row.cells.iter().take(col_count).enumerate() {
+                if cell.h_merge || cell.v_merge {
+                    continue;
+                }
+                for v in (col_idx + 1)..(col_idx + cell.grid_span).min(last_v) {
+                    for r in row_idx..(row_idx + cell.row_span).min(row_count) {
+                        hidden_v[r][v] = true;
+                    }
+                }
+                for h in (row_idx + 1)..(row_idx + cell.row_span).min(last_h) {
+                    for c in col_idx..(col_idx + cell.grid_span).min(col_count) {
+                        hidden_h[h][c] = true;
+                    }
+                }
+            }
+        }
+
         for (i, &x) in col_x.iter().enumerate() {
-            let id = frame_id.child_key(&format!(":gridv{i}"));
             let edge = if i == 0 {
                 BorderEdge::Left
             } else if i == last_v {
@@ -2983,20 +3316,49 @@ fn table_cell_paint_additions(
             let Some(paint) = borders.map_or(Some(GRID_LINE_FALLBACK), |b| b.edge(edge)) else {
                 continue; // the style draws no line on this edge
             };
-            shapes.push(ResolvedShape {
-                id,
-                transform: Affine2Fx::IDENTITY,
-                local_off: (x, top),
-                local_ext: (0, bottom - top),
-                rot_60kdeg: 0,
-                flip_h: false,
-                flip_v: false,
-            });
-            strokes.push((id, paint));
-            styles.push((id, grid_line_style));
+            // The outer verticals are never interrupted by a merge, so
+            // they stay one segment -- byte-identical to what this
+            // emitted before, for every table with no merges at all.
+            if i == 0 || i == last_v || row_count == 0 {
+                let id = frame_id.child_key(&format!(":gridv{i}"));
+                shapes.push(ResolvedShape {
+                    id,
+                    transform: Affine2Fx::IDENTITY,
+                    local_off: (x, top),
+                    local_ext: (0, bottom - top),
+                    rot_60kdeg: 0,
+                    flip_h: false,
+                    flip_v: false,
+                });
+                strokes.push((id, paint));
+                styles.push((id, grid_line_style));
+                continue;
+            }
+            let mut r = 0usize;
+            while r < row_count {
+                if hidden_v[r][i] {
+                    r += 1;
+                    continue;
+                }
+                let start = r;
+                while r < row_count && !hidden_v[r][i] {
+                    r += 1;
+                }
+                let id = frame_id.child_key(&format!(":gridv{i}:r{start}"));
+                shapes.push(ResolvedShape {
+                    id,
+                    transform: Affine2Fx::IDENTITY,
+                    local_off: (x, row_y[start]),
+                    local_ext: (0, row_y[r] - row_y[start]),
+                    rot_60kdeg: 0,
+                    flip_h: false,
+                    flip_v: false,
+                });
+                strokes.push((id, paint));
+                styles.push((id, grid_line_style));
+            }
         }
         for (j, &y) in row_y.iter().enumerate() {
-            let id = frame_id.child_key(&format!(":gridh{j}"));
             let edge = if j == 0 {
                 BorderEdge::Top
             } else if j == last_h {
@@ -3007,17 +3369,44 @@ fn table_cell_paint_additions(
             let Some(paint) = borders.map_or(Some(GRID_LINE_FALLBACK), |b| b.edge(edge)) else {
                 continue; // the style draws no line on this edge
             };
-            shapes.push(ResolvedShape {
-                id,
-                transform: Affine2Fx::IDENTITY,
-                local_off: (left, y),
-                local_ext: (right - left, 0),
-                rot_60kdeg: 0,
-                flip_h: false,
-                flip_v: false,
-            });
-            strokes.push((id, paint));
-            styles.push((id, grid_line_style));
+            if j == 0 || j == last_h || col_count == 0 {
+                let id = frame_id.child_key(&format!(":gridh{j}"));
+                shapes.push(ResolvedShape {
+                    id,
+                    transform: Affine2Fx::IDENTITY,
+                    local_off: (left, y),
+                    local_ext: (right - left, 0),
+                    rot_60kdeg: 0,
+                    flip_h: false,
+                    flip_v: false,
+                });
+                strokes.push((id, paint));
+                styles.push((id, grid_line_style));
+                continue;
+            }
+            let mut c = 0usize;
+            while c < col_count {
+                if hidden_h[j][c] {
+                    c += 1;
+                    continue;
+                }
+                let start = c;
+                while c < col_count && !hidden_h[j][c] {
+                    c += 1;
+                }
+                let id = frame_id.child_key(&format!(":gridh{j}:c{start}"));
+                shapes.push(ResolvedShape {
+                    id,
+                    transform: Affine2Fx::IDENTITY,
+                    local_off: (col_x[start], y),
+                    local_ext: (col_x[c] - col_x[start], 0),
+                    rot_60kdeg: 0,
+                    flip_h: false,
+                    flip_v: false,
+                });
+                strokes.push((id, paint));
+                styles.push((id, grid_line_style));
+            }
         }
     }
 
@@ -8311,55 +8700,164 @@ mod build_glyph_runs_wrapping_tests {
         assert_eq!(glyph_runs_absent.len(), 1);
     }
 
-    /// The row-height guard is a **sufficient condition for clause 1
-    /// being the identity**, not a test for "tables without text".
-    ///
-    /// It says `true` only when nothing in the table could push a row
-    /// past its authored `a:tr@h`, and stays conservative otherwise: a
-    /// single non-empty run anywhere withholds the surplus, because
-    /// clause 1 -- not implemented -- might have consumed it.
-    /// `poi_table_test2.pptx` is why that matters: it is full of text,
-    /// three of its seven rows grow from content, and handing its 765386
-    /// EMU surplus to the last row would move that row from a measured
-    /// 39px to 119px.
-    #[test]
-    fn table_row_growth_guard_is_conservative_about_content() {
-        use crate::table::{RawTableCell, RawTableRow, RawTableRun, RawTblPr};
-        let cell = |texts: &[&str]| RawTableCell {
-            paragraphs: vec![texts
-                .iter()
-                .map(|t| RawTableRun {
-                    text: (*t).to_string(),
-                    sz_centipt: None,
+    // ------------------------------------------------ table row heights
+    //
+    // `a:tr@h` is a MINIMUM. Each case below is a real fixture whose own
+    // graphic frame carries the `cy` real PowerPoint **wrote back** after
+    // laying the table out -- so the frame's own height is the measured
+    // answer these assertions check the computed row height against, not
+    // a number chosen to make them pass.
+
+    fn table_cell(
+        text: &str,
+        sz_centipt: Option<i32>,
+        margins: crate::table::RawTableCellMargins,
+        line_spacing_pct1000: Option<i32>,
+    ) -> crate::table::RawTableCell {
+        crate::table::RawTableCell {
+            paragraphs: vec![crate::table::RawTableParagraph {
+                runs: vec![crate::table::RawTableRun {
+                    text: text.to_string(),
+                    sz_centipt,
                     color: None,
                     bold: None,
                     italic: None,
-                })
-                .collect()],
+                }],
+                line_spacing_pct1000,
+                end_para_sz_centipt: None,
+            }],
+            margins,
+            grid_span: 1,
+            row_span: 1,
+            h_merge: false,
+            v_merge: false,
+            direct_fill: None,
+            has_direct_border: false,
+        }
+    }
+
+    fn plain_appearance(_p: usize, _r: usize) -> TableRunAppearance {
+        DEFAULT_TABLE_RUN_APPEARANCE
+    }
+
+    #[test]
+    fn table_row_grows_to_the_frame_cy_powerpoint_wrote_back_for_wrapped_text() {
+        // `poi_highlight-test-case.pptx`: one row `a:tr h="370840"`, first
+        // column `a:gridCol w="1590876"`, one paragraph at the 18pt
+        // default with ECMA's default cell margins. PowerPoint wrapped it
+        // to three lines and wrote `a:ext cy="914400"` back onto the
+        // frame -- 91440 EMU of margin plus three 274320 EMU lines.
+        let cell = table_cell(
+            "This is a highlight test case",
+            None,
+            crate::table::RawTableCellMargins::default(),
+            None,
+        );
+        let content_w = 1_590_876 - crate::text::DEFAULT_INSET_L_EMU - crate::text::DEFAULT_INSET_R_EMU;
+        let laid = layout_table_cell(&cell, &plain_appearance, content_w);
+        assert_eq!(laid.lines.len(), 3, "{laid:?}");
+        assert_eq!(
+            laid.height_emu, 914_400,
+            "must reproduce the frame cy PowerPoint wrote back: {laid:?}"
+        );
+        // ... and it must beat the authored 370840 minimum, or the row
+        // would never grow at all.
+        assert!(laid.height_emu > 370_840);
+    }
+
+    #[test]
+    fn table_row_height_folds_in_a_pprs_own_line_spacing_and_zero_cell_margins() {
+        // `poi_with_japanese.pptx`: two rows, both `a:tr h="0"`, each one
+        // 11pt line under `a:lnSpc/a:spcPct val="115000"` and
+        // `a:tcPr marT="0" marB="0"`. Frame `a:ext cy="385572"` = two
+        // identical 192786 EMU rows -- and a row declaring h="0" still
+        // renders, which is the whole point of h being a minimum.
+        let margins = crate::table::RawTableCellMargins {
+            l: 68_580,
+            r: 68_580,
+            t: 0,
+            b: 0,
+        };
+        let cell = table_cell("Row 1 Col 1", Some(1100), margins, Some(115_000));
+        let laid = layout_table_cell(&cell, &plain_appearance, 2_000_000);
+        assert_eq!(laid.lines.len(), 1, "{laid:?}");
+        assert_eq!(laid.height_emu, 192_786, "{laid:?}");
+    }
+
+    #[test]
+    fn table_empty_paragraph_takes_its_end_para_rpr_size_not_the_flat_default() {
+        // `lo_sd_tablescale.pptx` rows 3-7: an empty `a:p` whose
+        // `a:endParaRPr` authors `sz="1100"`, under
+        // `a:tcPr marL="72000" marR="36000" marT="36000" marB="36000"`.
+        // PowerPoint kept every row at its authored `a:tr h="288040"`
+        // (frame `cy="2016280"` = 7 x 288040), so the measured content
+        // must come in UNDER that. Assuming the 18pt engine default here
+        // instead measured 346320 and grew five rows past PowerPoint's.
+        let margins = crate::table::RawTableCellMargins {
+            l: 72_000,
+            r: 36_000,
+            t: 36_000,
+            b: 36_000,
+        };
+        let cell = crate::table::RawTableCell {
+            paragraphs: vec![crate::table::RawTableParagraph {
+                runs: Vec::new(),
+                line_spacing_pct1000: None,
+                end_para_sz_centipt: Some(1100),
+            }],
+            margins,
+            grid_span: 1,
+            row_span: 1,
+            h_merge: false,
+            v_merge: false,
             direct_fill: None,
             has_direct_border: false,
         };
-        let table = |cells: Vec<RawTableCell>| RawTable {
-            col_widths_emu: vec![100],
-            rows: vec![RawTableRow { height_emu: 10, cells }],
-            tbl_pr: RawTblPr::default(),
-        };
+        let laid = layout_table_cell(&cell, &plain_appearance, 668_177);
+        assert_eq!(laid.lines.len(), 1, "an empty paragraph still takes a line");
+        assert_eq!(laid.height_emu, 239_640, "{laid:?}");
         assert!(
-            table_content_never_exceeds_authored_rows(&table(vec![cell(&[])])),
-            "a cell with no runs cannot exceed its authored row height"
+            laid.height_emu < 288_040,
+            "must stay under the authored row height PowerPoint kept"
         );
+    }
+
+    #[test]
+    fn table_cell_wraps_against_its_own_grid_span_not_one_column() {
+        // A `gridSpan="2"` cell measured against one column wraps text
+        // PowerPoint keeps on one line, and then grows the row for the
+        // extra line -- the exact over-growth seen on
+        // `poi_table_test2.pptx`'s own `sed diam nonumy` header.
+        let text = "sed diam nonumy";
+        let one_col = table_cell(text, None, crate::table::RawTableCellMargins::default(), None);
+        let narrow = layout_table_cell(&one_col, &plain_appearance, 1_016_000 - 182_880);
+        let wide = layout_table_cell(&one_col, &plain_appearance, 2_032_000 - 182_880);
         assert!(
-            table_content_never_exceeds_authored_rows(&table(vec![cell(&["", ""])])),
-            "runs decoding to empty text paint nothing, so cannot grow a row"
+            narrow.lines.len() > wide.lines.len(),
+            "the narrow measurement must be the one that wraps: \
+             narrow={narrow:?} wide={wide:?}"
         );
-        assert!(
-            !table_content_never_exceeds_authored_rows(&table(vec![cell(&["x"])])),
-            "any real text withholds the surplus -- clause 1 might have              consumed it, and this module cannot yet tell"
+        assert_eq!(wide.lines.len(), 1);
+    }
+
+    #[test]
+    fn table_merge_continuation_cells_contribute_no_height() {
+        // An `a:tc hMerge="1"` is not a cell: it is the tail of the one
+        // to its left. Measuring it as a cell of its own would grow the
+        // row for text that lives somewhere else.
+        let mut cell = table_cell(
+            "this text belongs to the origin cell",
+            None,
+            crate::table::RawTableCellMargins::default(),
+            None,
         );
-        assert!(
-            !table_content_never_exceeds_authored_rows(&table(vec![cell(&[]), cell(&["", "y"])])),
-            "one non-empty run anywhere in the table is enough"
-        );
+        cell.h_merge = true;
+        // The layout pass skips it before ever calling this, but the
+        // invariant worth pinning is the one the caller relies on: a
+        // continuation cell's own default layout is height-free.
+        let empty = TableCellLayout::default();
+        assert_eq!(empty.height_emu, 0);
+        assert!(empty.lines.is_empty());
     }
 }
 

@@ -652,7 +652,7 @@ fn table_cell_paint_additions_for_test(
 
                 for (para_idx, paragraph) in cell.paragraphs.iter().enumerate() {
                     let line_index = u32::try_from(para_idx).unwrap_or(u32::MAX);
-                    for run in paragraph {
+                    for run in &paragraph.runs {
                         let sz_centipt =
                             run.sz_centipt.unwrap_or(xenon_core::text::DEFAULT_SZ_CENTIPT);
                         let glyphs = reshape_glyphs_for_test(

@@ -137,7 +137,23 @@ pub struct RawTableRow {
 pub struct RawTableCell {
     /// `a:txBody/a:p` elements, each holding its own `a:r` runs, both in
     /// document order.
-    pub paragraphs: Vec<Vec<RawTableRun>>,
+    pub paragraphs: Vec<RawTableParagraph>,
+    /// `a:tcPr@marL/@marR/@marT/@marB` — the gap between this cell's own
+    /// box and the box its text lays out in, and therefore part of the
+    /// height the row must grow to. ECMA's own defaults when absent.
+    pub margins: RawTableCellMargins,
+    /// `a:tc@gridSpan` — how many grid columns this cell covers,
+    /// including its own. `1` when absent (every ordinary cell).
+    pub grid_span: usize,
+    /// `a:tc@rowSpan` — how many rows this cell covers, including its
+    /// own. `1` when absent.
+    pub row_span: usize,
+    /// `a:tc@hMerge` — this cell is a *continuation* of the cell to its
+    /// left, not a cell of its own: it holds no content and is not drawn.
+    pub h_merge: bool,
+    /// `a:tc@vMerge` — the same, vertically: a continuation of the cell
+    /// above.
+    pub v_merge: bool,
     /// This cell's own directly-authored `a:tcPr/a:fill`, if any —
     /// outranks every table-style-derived fill
     /// ([`crate::table_style::resolve_cell_fill`]'s own doc comment has
@@ -154,6 +170,60 @@ pub struct RawTableCell {
     /// know when it is about to apply a layer that has already lost.
     /// `crate::render`'s grid-line resolution uses exactly that.
     pub has_direct_border: bool,
+}
+
+/// One `a:p` inside a table cell.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RawTableParagraph {
+    /// `a:r` elements, in document order.
+    pub runs: Vec<RawTableRun>,
+    /// `a:pPr/a:lnSpc/a:spcPct@val`, in 1000ths of a percent
+    /// (`100_000` = 100%), or `None` when the paragraph authors no
+    /// `a:lnSpc` at all — or authors the `a:spcPts` (absolute-points)
+    /// alternative, which this reader recognizes as present but does not
+    /// model, so it degrades to "no opinion" rather than to a wrong
+    /// percentage.
+    pub line_spacing_pct1000: Option<i32>,
+    /// `a:endParaRPr@sz` (hundredths of a point), the size an **empty**
+    /// paragraph still occupies a line at.
+    ///
+    /// Not cosmetic: a table row grows to fit its tallest cell, and an
+    /// empty paragraph is a real line of real height. Defaulting it to
+    /// [`crate::text::DEFAULT_SZ_CENTIPT`] instead over-measured every
+    /// empty cell in `lo_sd_tablescale.pptx` by 58280 EMU (18pt assumed
+    /// against the 11pt its `a:endParaRPr` actually authors), which grew
+    /// five rows past the heights PowerPoint kept.
+    pub end_para_sz_centipt: Option<i32>,
+}
+
+/// One `a:tc`'s own text margins (`a:tcPr@marL`/`@marR`/`@marT`/`@marB`),
+/// EMU.
+///
+/// ECMA's defaults for these four are numerically identical to
+/// `a:bodyPr@lIns`/`@rIns`/`@tIns`/`@bIns`'s (91440/91440/45720/45720) —
+/// the same constants [`crate::text`] already defines — so
+/// [`Default`] here is a real ECMA default, not a convenient guess.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RawTableCellMargins {
+    /// `@marL`.
+    pub l: i64,
+    /// `@marR`.
+    pub r: i64,
+    /// `@marT`.
+    pub t: i64,
+    /// `@marB`.
+    pub b: i64,
+}
+
+impl Default for RawTableCellMargins {
+    fn default() -> Self {
+        Self {
+            l: crate::text::DEFAULT_INSET_L_EMU,
+            r: crate::text::DEFAULT_INSET_R_EMU,
+            t: crate::text::DEFAULT_INSET_T_EMU,
+            b: crate::text::DEFAULT_INSET_B_EMU,
+        }
+    }
 }
 
 /// One `a:r` inside a table cell's paragraph.
@@ -328,8 +398,23 @@ fn parse_cells(tr_text: &str) -> Vec<RawTableCell> {
         let paragraphs = parse_txbody_paragraphs(tc_text);
         let direct_fill = tc_pr_direct_fill(tc_text);
         let has_direct_border = tc_pr_has_direct_border(tc_text);
+        let margins = tc_pr_margins(tc_text);
+        // `a:tc`'s own span/merge attributes, read off the `a:tc` open tag
+        // itself (`extract_own_attr` stops at that tag's own `>`), so a
+        // nested element's same-named attribute cannot be picked up.
+        let span_attr = |name: &str| -> Option<usize> {
+            extract_own_attr(tc_text, 0, name).and_then(|v| v.parse().ok())
+        };
+        let merge_attr = |name: &str| -> bool {
+            extract_own_attr(tc_text, 0, name).is_some_and(|v| v == "1" || v == "true")
+        };
         cells.push(RawTableCell {
             paragraphs,
+            margins,
+            grid_span: span_attr("gridSpan").unwrap_or(1).max(1),
+            row_span: span_attr("rowSpan").unwrap_or(1).max(1),
+            h_merge: merge_attr("hMerge"),
+            v_merge: merge_attr("vMerge"),
             direct_fill,
             has_direct_border,
         });
@@ -384,6 +469,32 @@ fn tc_pr_has_direct_border(tc_text: &str) -> bool {
         .any(|tag| span.contains(tag))
 }
 
+/// `a:tc/a:tcPr`'s own four text margins, each defaulted independently:
+/// a cell that authors `marT="0"` and nothing else keeps ECMA's defaults
+/// on the other three.
+fn tc_pr_margins(tc_text: &str) -> RawTableCellMargins {
+    let mut out = RawTableCellMargins::default();
+    let Some(tcpr_start) = find_tag_start(tc_text, "tcPr") else {
+        return out;
+    };
+    let read = |attr: &str| -> Option<i64> {
+        extract_own_attr(tc_text, tcpr_start, attr).and_then(|s| s.parse().ok())
+    };
+    if let Some(v) = read("marL") {
+        out.l = v;
+    }
+    if let Some(v) = read("marR") {
+        out.r = v;
+    }
+    if let Some(v) = read("marT") {
+        out.t = v;
+    }
+    if let Some(v) = read("marB") {
+        out.b = v;
+    }
+    out
+}
+
 fn tc_pr_direct_fill(tc_text: &str) -> Option<DirectFill> {
     let tcpr_start = find_tag_start(tc_text, "tcPr")?;
     let tcpr_end = find_tag_close(tc_text, tcpr_start, "tcPr")?;
@@ -422,7 +533,7 @@ fn tc_pr_direct_fill(tc_text: &str) -> Option<DirectFill> {
 /// `a:tc/a:txBody/a:p*` — `Vec::new()` when the cell has no `a:txBody` at
 /// all (an empty cell, legal and common — e.g. the corner cell of a
 /// header-banded table).
-fn parse_txbody_paragraphs(tc_text: &str) -> Vec<Vec<RawTableRun>> {
+fn parse_txbody_paragraphs(tc_text: &str) -> Vec<RawTableParagraph> {
     let Some(txbody_start) = find_tag_start(tc_text, "txBody") else {
         return Vec::new();
     };
@@ -437,10 +548,36 @@ fn parse_txbody_paragraphs(tc_text: &str) -> Vec<Vec<RawTableRun>> {
         let Some(p_end) = find_tag_close(rest, p_start, "p") else {
             break;
         };
-        paragraphs.push(parse_runs(&rest[p_start..p_end]));
+        let p_text = &rest[p_start..p_end];
+        paragraphs.push(RawTableParagraph {
+            runs: parse_runs(p_text),
+            line_spacing_pct1000: p_pr_line_spacing_pct1000(p_text),
+            end_para_sz_centipt: find_tag_start(p_text, "endParaRPr")
+                .and_then(|start| extract_own_attr(p_text, start, "sz"))
+                .and_then(|v| v.parse().ok()),
+        });
         rest = &rest[p_end..];
     }
     paragraphs
+}
+
+/// `a:p/a:pPr/a:lnSpc/a:spcPct@val` — the paragraph's own percentage
+/// line spacing, in 1000ths of a percent.
+///
+/// Scoped to the `a:pPr` span so a `a:lnSpc` nested in something else
+/// inside the paragraph cannot be picked up, and deliberately blind to
+/// `a:lnSpc`'s other alternative (`a:spcPts`, an absolute point height):
+/// that one is recognized as present and left unmodelled rather than
+/// converted into a percentage it is not.
+fn p_pr_line_spacing_pct1000(p_text: &str) -> Option<i32> {
+    let ppr_start = find_tag_start(p_text, "pPr")?;
+    let ppr_end = find_tag_close(p_text, ppr_start, "pPr")?;
+    let span = &p_text[ppr_start..ppr_end];
+    let lnspc_start = find_tag_start(span, "lnSpc")?;
+    let lnspc_end = find_tag_close(span, lnspc_start, "lnSpc")?;
+    let lnspc = &span[lnspc_start..lnspc_end];
+    let pct_start = find_tag_start(lnspc, "spcPct")?;
+    extract_own_attr(lnspc, pct_start, "val")?.parse().ok()
 }
 
 /// `a:p/a:r*` — a run with no `a:t` at all contributes an empty-text
@@ -674,7 +811,7 @@ mod tests {
         assert_eq!(table.rows[1].height_emu, 370_840);
 
         let cell_text = |r: usize, c: usize| -> &str {
-            table.rows[r].cells[c].paragraphs[0][0].text.as_str()
+            table.rows[r].cells[c].paragraphs[0].runs[0].text.as_str()
         };
         assert_eq!(cell_text(0, 0), "Col head 1");
         assert_eq!(cell_text(0, 1), "Col head 2");
@@ -683,7 +820,7 @@ mod tests {
 
         // No `a:rPr@sz` authored anywhere in the real fixture -- every run
         // must resolve `None`, not a fabricated size.
-        assert_eq!(table.rows[0].cells[0].paragraphs[0][0].sz_centipt, None);
+        assert_eq!(table.rows[0].cells[0].paragraphs[0].runs[0].sz_centipt, None);
 
         // The real fixture's own `a:tblPr firstRow="1" bandRow="1"` plus
         // its `a:tableStyleId` -- lastRow/firstCol/lastCol/bandCol are
@@ -846,7 +983,7 @@ mod tests {
         let xml = br#"<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblGrid><a:gridCol w="100"/></a:tblGrid><a:tr h="50"><a:tc><a:txBody><a:p><a:r><a:rPr lang="en-US" sz="2400" b="1"/><a:t>Big</a:t></a:r></a:p></a:txBody></a:tc></a:tr></a:tbl></a:graphicData></a:graphic>"#;
         let bag = bag_with(xml);
         let table = table_in_graphic_frame_bag(&bag).unwrap();
-        let run = &table.rows[0].cells[0].paragraphs[0][0];
+        let run = &table.rows[0].cells[0].paragraphs[0].runs[0];
         assert_eq!(run.text, "Big");
         assert_eq!(run.sz_centipt, Some(2400));
     }
@@ -856,7 +993,7 @@ mod tests {
         let xml = br#"<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblGrid><a:gridCol w="100"/></a:tblGrid><a:tr h="50"><a:tc><a:txBody><a:p><a:r><a:t>R&amp;D &lt;lab&gt;</a:t></a:r></a:p></a:txBody></a:tc></a:tr></a:tbl></a:graphicData></a:graphic>"#;
         let bag = bag_with(xml);
         let table = table_in_graphic_frame_bag(&bag).unwrap();
-        assert_eq!(table.rows[0].cells[0].paragraphs[0][0].text, "R&D <lab>");
+        assert_eq!(table.rows[0].cells[0].paragraphs[0].runs[0].text, "R&D <lab>");
     }
 
     #[test]
@@ -875,7 +1012,7 @@ mod tests {
         let table = table_in_graphic_frame_bag(&bag).unwrap();
         assert_eq!(table.col_widths_emu, vec![10, 20, 30]);
         assert_eq!(table.rows.len(), 2);
-        let text_at = |r: usize, c: usize| table.rows[r].cells[c].paragraphs[0][0].text.clone();
+        let text_at = |r: usize, c: usize| table.rows[r].cells[c].paragraphs[0].runs[0].text.clone();
         assert_eq!(text_at(0, 0), "A1");
         assert_eq!(text_at(0, 1), "B1");
         assert_eq!(text_at(0, 2), "C1");

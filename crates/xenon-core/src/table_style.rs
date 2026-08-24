@@ -339,15 +339,34 @@ pub struct TableStyleList {
 impl TableStyleList {
     /// Resolve `style_id` (`a:tblPr/a:tableStyleId`'s own text content,
     /// already decoded) to its `a:tblStyle` entry: an exact `styleId`
-    /// match if the list has one, else [`Self::def_style_id`]'s own entry
-    /// — the module doc comment's own "absent or unknown both fall back
-    /// to `def`" judgement call, expressed directly in this lookup chain
-    /// (`Option::and_then` on a `None` `style_id` short-circuits straight
-    /// to the `or_else` without ever attempting the exact-match lookup).
+    /// match if the list has one, else [`Self::def_style_id`]'s own entry.
+    ///
+    /// **A table that names no style at all resolves no style**, rather
+    /// than falling back to `def`. That is a correction, made against
+    /// pixels rather than reasoning: `poi_table-with-no-theme.pptx`
+    /// authors `<a:tblPr firstRow="1" bandRow="1"/>` with no
+    /// `a:tableStyleId` child, and its `ppt/tableStyles.xml` names
+    /// "Medium Style 2 - Accent 1" as `@def`. Real PowerPoint's own
+    /// export of that slide paints **no** cell fill of any kind — plain
+    /// white cells behind a thin black grid, not that style's accent1
+    /// header and tinted banding. The earlier reading here ("absent and
+    /// unknown both fall back to def", argued from `def`'s stated
+    /// purpose) painted the header blue and the body light blue, and was
+    /// the single largest error on that fixture.
+    ///
+    /// `@def`'s real job is the one its name describes: the style an
+    /// application gives a table it is *creating*. A table already in the
+    /// file has either chosen a style or chosen none.
+    ///
+    /// An id that IS authored but names nothing in the list still falls
+    /// to `def` — unchanged, and untested either way by this corpus, so
+    /// left as it was rather than changed on no evidence.
     #[must_use]
     pub fn style_for(&self, style_id: Option<&str>) -> Option<&TableStyleEntry> {
-        style_id
-            .and_then(|id| self.entries.iter().find(|(sid, _)| sid == id))
+        let id = style_id?;
+        self.entries
+            .iter()
+            .find(|(sid, _)| sid == id)
             .or_else(|| {
                 let def = self.def_style_id.as_deref()?;
                 self.entries.iter().find(|(sid, _)| sid == def)
@@ -1255,15 +1274,16 @@ mod tests {
     }
 
     #[test]
-    fn style_for_falls_back_to_def_when_the_referenced_id_is_absent_or_unknown() {
+    fn style_for_falls_back_to_def_only_for_an_unknown_id_never_an_absent_one() {
         let tree = RawTree::parse(&real_fixture_table_styles_xml(), &XmlLimits::default()).unwrap();
         let list = read_table_style_list(&tree).unwrap();
         let def_entry = list
             .style_for(Some("{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}"))
             .unwrap();
 
-        // No a:tableStyleId authored at all.
-        assert_eq!(list.style_for(None), Some(def_entry));
+        // No a:tableStyleId authored at all: no style, not `def` --
+        // see `style_for`'s own doc comment for the fixture that pins it.
+        assert_eq!(list.style_for(None), None);
         // An id that isn't in the list.
         assert_eq!(
             list.style_for(Some("{00000000-0000-0000-0000-000000000000}")),
