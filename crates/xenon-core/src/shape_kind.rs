@@ -1676,9 +1676,31 @@ fn collect_kinds(nodes: &[ShapeNode], out: &mut Vec<(ObjectId, PathKind)>) {
             // `Shape`/`Connector` arm above -- pictures share the
             // identical [`xenon_model::tree::SpPr`] type, so
             // [`prst_geom_kind`] needs no picture-specific variant.
+            //
+            // **`a:custGeom` too, for the same reason and by the same
+            // either/or.** `p:pic`'s `p:spPr` is the identical
+            // [`xenon_model::tree::SpPr`], so a picture may carry a
+            // custom outline exactly as a `p:sp` may, and PowerPoint
+            // clips the image to it exactly the same way. This arm was
+            // written to mirror the `Shape`/`Connector` arm above but
+            // resolved only the `prstGeom` half of that choice group, so
+            // a `custGeom` picture fell through to the `Rect` default and
+            // painted its full bounding box, unclipped -- the clipped-
+            // image primitive was reachable for `prstGeom prst="ellipse"`
+            // and unreachable for the same ellipse written as a path.
+            //
+            // Real fixture:
+            // `Test_Examples/pptx/lo_sd_tdf153008-srcRect-smallNegBound.pptx`
+            // slide1 "Picture 1" is a circle authored as `custGeom`
+            // (one sub-path, `moveTo` + four `cubicBezTo` + `close`, 33
+            // flattened vertices -- well inside the vertex budget). The
+            // PowerPoint export paints the gear image clipped to that
+            // circle; this painted the whole square, corners and all.
             ShapeNode::Picture(p) => {
                 if let Some(sp_pr) = &p.sp_pr {
-                    if let Some(kind) = prst_geom_kind(&sp_pr.unknown) {
+                    if let Some(kind) = prst_geom_kind(&sp_pr.unknown)
+                        .or_else(|| cust_geom_kind(&sp_pr.unknown, sp_pr_ext_emu(sp_pr)))
+                    {
                         if kind != PathKind::Rect {
                             out.push((p.id, kind));
                         }
@@ -2969,6 +2991,89 @@ mod tests {
                 ObjectId::from_key("p#2"),
                 PathKind::Triangle { adj: 50_000 }
             )]
+        );
+    }
+
+    /// [`picture_node`]'s sibling for the `a:custGeom` half of the choice
+    /// group: a picture needs a real `a:ext` for [`cust_geom_kind`] to have
+    /// a coordinate space at all, which `picture_node` deliberately leaves
+    /// absent.
+    fn picture_node_with_ext(id_key: &str, geom: &[u8], cx: i64, cy: i64) -> ShapeNode {
+        let ShapeNode::Picture(mut p) = picture_node(id_key, Some(geom)) else {
+            unreachable!("picture_node builds a Picture")
+        };
+        if let Some(sp_pr) = p.sp_pr.as_mut() {
+            sp_pr.xfrm = Some(xenon_model::tree::Xfrm {
+                rot_60kdeg: 0,
+                flip_h: false,
+                flip_v: false,
+                off: None,
+                ext: Some(xenon_model::tree::SizeEl {
+                    cx,
+                    cy,
+                    unknown_attrs: vec![],
+                    at: at(),
+                }),
+                ch_off: None,
+                ch_ext: None,
+                unknown_attrs: vec![],
+                unknown: UnknownBag::default(),
+                at: at(),
+            });
+        }
+        ShapeNode::Picture(p)
+    }
+
+    /// `a:prstGeom` and `a:custGeom` are one ECMA choice group, and a
+    /// `p:pic` may carry either -- but this arm resolved only the
+    /// `prstGeom` half, so a picture with a custom outline fell through to
+    /// the `Rect` default and painted its full bounding box unclipped.
+    ///
+    /// Real fixture:
+    /// `Test_Examples/pptx/lo_sd_tdf153008-srcRect-smallNegBound.pptx`
+    /// slide1 "Picture 1" -- a circle authored as `custGeom` (`moveTo` +
+    /// four `cubicBezTo` + `close`). PowerPoint clips the gear image to
+    /// that circle; we painted the square.
+    ///
+    /// The degenerate case is asserted alongside, and it is specifically
+    /// the **box-less** one: a path that declares no `w`/`h` has to fall
+    /// back to the shape's own extent ([`sp_pr_ext_emu`]), and a picture
+    /// with no `a:ext` then has no coordinate space at all, so no kind and
+    /// no entry -- not a silently mis-scaled outline.
+    ///
+    /// A path that *does* declare `w`/`h` is deliberately NOT degenerate
+    /// without an extent: since each axis defaults independently
+    /// (`cust_geom_kind_defaults_each_path_box_axis_on_its_own`), a
+    /// declared box never consults the extent, and the real fixture's
+    /// circle declares `w="1591056" h="1591056"`. An earlier draft of this
+    /// test asserted the opposite and failed, correctly.
+    #[test]
+    fn slide_path_kinds_resolves_a_pictures_own_cust_geom_too() {
+        const TRI_BOXED: &[u8] = br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:lnTo><a:pt x="0" y="10"/></a:lnTo><a:close/></a:path></a:pathLst></a:custGeom>"#;
+        const TRI_BOXLESS: &[u8] = br#"<a:custGeom><a:pathLst><a:path><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:lnTo><a:pt x="0" y="10"/></a:lnTo><a:close/></a:path></a:pathLst></a:custGeom>"#;
+        let tree = ShapeTree {
+            shapes: vec![
+                picture_node_with_ext("p#1", TRI_BOXED, 914_400, 914_400),
+                // No declared path box AND no extent: no coordinate space.
+                picture_node("p#2", Some(TRI_BOXLESS)),
+            ],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let kinds = slide_path_kinds(&tree);
+        assert_eq!(
+            kinds.len(),
+            1,
+            "the boxless, extentless picture has no coordinate space and \
+             must not resolve: {kinds:?}"
+        );
+        assert_eq!(kinds[0].0, ObjectId::from_key("p#1"));
+        assert!(
+            matches!(kinds[0].1, PathKind::CustomPolygon { .. }),
+            "a custGeom picture must reach the clipped-image primitive as a \
+             real outline, not the Rect default: {:?}",
+            kinds[0].1
         );
     }
 
