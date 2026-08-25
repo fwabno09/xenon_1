@@ -43,13 +43,13 @@
       "owner": "01/04",
       "phase": "now",
       "diag": "---",
-      "fixtures": ["00_smoke/one-title", "00_smoke/ascii-text"],
+      "fixtures": ["00_smoke/one-title", "00_smoke/ascii-text", "00_smoke/priv-audit-sentinel"],
       "attr_mask": null,
       "delta": null,
       "ppt_notes": [],
       "tickets": [],
       "handler": "xenon_model::lift::build_txbody",
-      "notes": "build_paragraph/build_run (same module) lift a:p/a:r/a:endParaRPr; both fixtures contain exactly this shape (one a:p, one a:r, one a:endParaRPr)."
+      "notes": "build_paragraph/build_run (same module) lift a:p/a:r/a:endParaRPr; all three fixtures contain exactly this shape (one a:p, one a:r, one a:endParaRPr). priv-audit-sentinel (added for SPEC-19's bundle-privacy-audit red-fixture set, crates/xenon-core/tests/bundle_privacy_audit.rs) is a direct structural clone of ascii-text's own p:sp -- its slide1.xml differs from ascii-text's only in the a:t run text itself (confirmed by diff of the two fixture-src slide1.xml files), so this row's a:p/a:r/a:endParaRPr claim is exercised identically, independent of the sentinel payload the run text carries for the privacy audit."
     },
     {
       "row": "run-scalar-properties",
