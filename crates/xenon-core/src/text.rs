@@ -2588,16 +2588,35 @@ fn resolve_shape_paragraph_bullets_with_chain(
 /// given the paragraph's own reference size (its first run's resolved
 /// `sz_centipt`) — `Pts` is already absolute (centipoints, the same unit
 /// `sz_centipt` uses, so `* 127` to EMU exactly matches how font size
-/// converts); `Pct` (Pct1000) is a percentage of the same one-line-height
-/// approximation this module's own flat per-line stacking already uses
-/// elsewhere (`ppem` as one line's height — SPEC-04's own LR-A3 step 4
-/// names the *real* basis as `ascent+descent+lineGap`, not available at
-/// this resolver's layer without per-run font metrics; `Pct` values are
-/// authored far less often than `Pts` in real decks, so this narrower
-/// approximation is the pragmatic first slice, not a claimed-exact
-/// match). Negative results (a pathological negative `Pts`) clamp to
-/// zero -- REL-REQ-5: spacing must never push a line *upward* past its
-/// predecessor.
+/// converts); `Pct` (Pct1000) is a percentage of **one line's height**,
+/// which for this engine is [`default_line_pitch_emu`] — the measured
+/// 1.2em that function's own doc comment establishes against a real
+/// PowerPoint export.
+///
+/// **This basis used to be 1.0em (`ppem`), and that was an internal
+/// inconsistency, not just an approximation**: the engine had already
+/// measured one line's height as 1.2em for the unauthored case, then
+/// computed "a percentage of one line" against a different, smaller
+/// number. The sharpest form of the contradiction is `a:lnSpc` with
+/// `<a:spcPct val="100000"/>` — ECMA's own "single spacing", which a deck
+/// authors precisely to say "the normal line height" — which resolved to
+/// 1.0em and therefore made an explicitly single-spaced paragraph
+/// measurably TIGHTER than one that authored no `a:lnSpc` at all.
+///
+/// Predicted before measuring, on `Test_Examples/pptx/poi_60810.pptx`
+/// slide1 (ten `a:spcBef`-bearing paragraphs at 20%: seven 16pt, three
+/// 14pt): the 1.0em basis contributes 41.07px of that slide's own
+/// measured 52px of vertical drift, the 1.2em basis 49.28px — so the
+/// residual should fall from -11px to about -2.7px, and not overshoot
+/// past zero.
+///
+/// SPEC-04's own LR-A3 step 4 names the fully correct basis as the font's
+/// `ascent + descent + lineGap`, which this resolver's layer still has no
+/// per-run font metrics to compute; [`default_line_pitch_emu`]'s flat
+/// measured ratio is the same stand-in the line-stacking model already
+/// uses, so the two now at least agree with each other. Negative results
+/// (a pathological negative `Pts`) clamp to zero -- REL-REQ-5: spacing
+/// must never push a line *upward* past its predecessor.
 ///
 /// Two distinct callers reuse this same conversion for two distinct
 /// purposes, since ECMA gives `a:lnSpc`'s `spcPct`/`spcPts` children the
@@ -2614,8 +2633,8 @@ pub fn spacing_to_emu(spec: PctOrPts, reference_sz_centipt: i32) -> i64 {
     let emu = match spec {
         PctOrPts::Pts(centipt) => i64::from(centipt) * 127,
         PctOrPts::Pct(pct1000) => {
-            let sz_emu = i64::from(reference_sz_centipt) * 127;
-            round_emu(i128::from(sz_emu) * i128::from(pct1000), 100_000)
+            let line_emu = default_line_pitch_emu(reference_sz_centipt);
+            round_emu(i128::from(line_emu) * i128::from(pct1000), 100_000)
         }
     };
     emu.max(0)

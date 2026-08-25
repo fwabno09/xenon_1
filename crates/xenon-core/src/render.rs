@@ -6719,10 +6719,23 @@ mod build_glyph_runs_wrapping_tests {
     }
 
     /// The `Pct` sibling of the `Pts` test above: `a:lnSpc/a:spcPct`
-    /// scales the flat default rather than overriding it outright, using
-    /// the paragraph's own first run size as the one-line-height
-    /// reference (the same posture `spacing_to_emu`'s own doc comment
-    /// documents for `a:spcBef`/`a:spcAft`).
+    /// scales ONE LINE'S HEIGHT, which for this engine is
+    /// [`default_line_pitch_emu`]'s measured 1.2em -- not the run's bare
+    /// em.
+    ///
+    /// **This assertion used to say 1.0em, and that was the bug**, not a
+    /// simplification: the very next test in this file already pins the
+    /// unauthored default at 1.2em, so the two together claimed that
+    /// authoring `<a:spcPct val="100000"/>` -- ECMA's own "single
+    /// spacing", which a deck writes precisely to mean "the normal line
+    /// height" -- produced a line 17% TIGHTER than authoring nothing at
+    /// all. `Test_Examples/pptx/lo_oox_testTdf157019_objPlaceholder
+    /// CustomShape.pptx` is the fixture that exposed it: its slideMaster
+    /// authors `<a:lnSpc><a:spcPct val="90000"/></a:lnSpc>`, and against
+    /// its own PowerPoint 1280x720 export the two lines of "HELLO
+    /// LIBREOFFICE" sit 41px apart; the 1.0em basis put them 33px apart
+    /// (0.9 x 1.0em against a 44px default), the 1.2em basis puts them
+    /// 40px apart (0.9 x 1.2em) -- predicted before it was measured.
     #[test]
     fn build_glyph_runs_widens_the_gap_between_a_paragraphs_own_wrapped_lines_by_an_authored_a_ln_spc_pct(
     ) {
@@ -6755,12 +6768,26 @@ mod build_glyph_runs_wrapping_tests {
 
         assert_eq!(glyph_runs.len(), 2, "must wrap into exactly two lines: {glyph_runs:?}");
         let sz_emu = i64::from(sz_centipt) * 127;
-        let expected_extra_per_line_emu = sz_emu / 2; // 150% - 100% = +50% of one line
+        // 150% of one LINE (1.2em), minus the one em the raster's own
+        // `(line_index + 1) * sz_emu` stacking already contributes -- so
+        // the offset carries 1.5 x 1.2em - 1.0em = 0.8em of extra.
+        let expected_line_height_emu = round_emu(
+            i128::from(default_line_pitch_emu(sz_centipt)) * 150_000,
+            100_000,
+        );
+        let expected_extra_per_line_emu = expected_line_height_emu - sz_emu;
         let delta = glyph_runs[1].1.line_top_offset_emu - glyph_runs[0].1.line_top_offset_emu;
         assert_eq!(
             delta, expected_extra_per_line_emu,
-            "150% line spacing must add exactly half of one flat line's own \
-             height between the two wrapped lines: {glyph_runs:?}"
+            "150% line spacing must make each line 1.5 x the engine's own \
+             measured 1.2em line height, not 1.5 x the bare em -- otherwise \
+             an explicitly single-spaced paragraph renders tighter than an \
+             unspaced one: {glyph_runs:?}"
+        );
+        assert!(
+            expected_line_height_emu > default_line_pitch_emu(sz_centipt),
+            "sanity: 150% must exceed the unauthored default, in the same \
+             units, or this test is measuring nothing"
         );
     }
 
@@ -6988,17 +7015,33 @@ mod build_glyph_runs_wrapping_tests {
 
         assert_eq!(glyph_runs.len(), 2, "must wrap into exactly two lines: {glyph_runs:?}");
         let sz_emu = i64::from(sz_centipt) * 127;
-        // base_line_height = 150% of one flat line; lnSpcReduction=10%
-        // knocks that down to 90% of the 150% base -- i.e. 135% of one
-        // flat line overall -- so the per-line delta beyond the flat
-        // default is 35%, not the un-reduced 50%.
-        let expected_extra_per_line_emu = (sz_emu * 35) / 100;
+        // base_line_height = 150% of one LINE (1.2em -- see the `a:spcPct`
+        // test above for why the basis is the line height and not the bare
+        // em); lnSpcReduction=10% knocks that down to 90% of the 150%
+        // base, i.e. 135% of one line overall. The per-line delta is that
+        // minus the one em the raster's own stacking already contributes.
+        //
+        // What this test exists to prove is the MULTIPLICATIVE combination
+        // (reduction applies to the authored height, rather than being
+        // ignored in its presence), and that relationship is unchanged --
+        // only the basis the percentages are taken against moved.
+        let base_line_height_emu = round_emu(
+            i128::from(default_line_pitch_emu(sz_centipt)) * 150_000,
+            100_000,
+        );
+        let reduced_line_height_emu =
+            round_emu(i128::from(base_line_height_emu) * 90_000, 100_000);
+        let expected_extra_per_line_emu = reduced_line_height_emu - sz_emu;
         let delta = glyph_runs[1].1.line_top_offset_emu - glyph_runs[0].1.line_top_offset_emu;
         assert_eq!(
             delta, expected_extra_per_line_emu,
             "lnSpcReduction=10% must reduce an explicit a:lnSpc=150% down \
-             to 135% of one flat line (90% of the 150% base), not leave \
-             the un-reduced 150%/+50%-delta untouched: {glyph_runs:?}"
+             to 135% of one line (90% of the 150% base), not leave the \
+             un-reduced 150% untouched: {glyph_runs:?}"
+        );
+        assert!(
+            reduced_line_height_emu < base_line_height_emu,
+            "sanity: the reduction must actually reduce something"
         );
     }
 
