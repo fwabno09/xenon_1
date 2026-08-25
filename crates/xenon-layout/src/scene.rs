@@ -606,6 +606,7 @@ mod tests {
             // comment states as ECMA's default.
             src_rect: SrcRect::default(),
             grayscale: false,
+            alpha_mod_fix_pct1000: None,
             sp_pr: sp_xfrm.map(|xfrm| SpPr {
                 xfrm: Some(xfrm),
                 unknown_attrs: vec![],

@@ -602,6 +602,13 @@ fn decode_paintable_image(
     crate::image::decode_png(raw_bytes)
         .or_else(|| crate::image::decode_jpeg(raw_bytes))
         .or_else(|| crate::image::decode_gif(raw_bytes))
+        // TIFF sits after the three common formats and before the
+        // metafile fallback: its own signature check (`II* `/`MM *`)
+        // is four bytes, so trying it costs nothing for the
+        // overwhelming majority of media parts that are not TIFF, and a
+        // TIFF reaching the `sniff_metafile` fallback below would paint
+        // the deterministic hatch placeholder instead of the real photo.
+        .or_else(|| crate::image::decode_tiff(raw_bytes))
         .or_else(|| crate::wmf::decode_wmf(raw_bytes))
         .map(|mut img| {
             img.tile_px = crop
@@ -611,6 +618,12 @@ fn decode_paintable_image(
             if crop.grayscale {
                 crate::image::apply_grayscale(&mut img.premultiplied_rgba);
             }
+            // `a:alphaModFix` last, after any colour transform: it is an
+            // opacity scale, so it commutes with grayscale in principle,
+            // but applying it once, at the end, keeps "each decoded pixel
+            // is transformed exactly once" a property of this call site
+            // rather than an accident of ordering.
+            crate::image::apply_alpha_mod_fix(&mut img.premultiplied_rgba, crop.alpha_pct1000);
             img
         })
         .or_else(|| {

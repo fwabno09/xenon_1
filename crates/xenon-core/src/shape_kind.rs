@@ -2920,6 +2920,7 @@ mod tests {
             image_link: None,
             src_rect: SrcRect::default(),
             grayscale: false,
+            alpha_mod_fix_pct1000: None,
             sp_pr: Some(SpPr {
                 xfrm: None,
                 unknown_attrs: vec![],
@@ -2980,6 +2981,7 @@ mod tests {
                 image_link: None,
                 src_rect: SrcRect::default(),
             grayscale: false,
+            alpha_mod_fix_pct1000: None,
                 sp_pr: None,
                 unknown_attrs: vec![],
                 unknown: UnknownBag::default(),
