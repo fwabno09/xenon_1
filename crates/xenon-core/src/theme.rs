@@ -2403,7 +2403,7 @@ pub struct ResolvedOuterShadow {
 /// comment for why the decomposition happens at the resolver, not the
 /// raster layer).
 #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-fn shadow_offset_emu(dist_emu: i64, dir_60000ths: i64) -> (i64, i64) {
+pub(crate) fn shadow_offset_emu(dist_emu: i64, dir_60000ths: i64) -> (i64, i64) {
     let theta_rad = (dir_60000ths as f64) / 60_000.0 * std::f64::consts::PI / 180.0;
     let dx = (dist_emu as f64) * theta_rad.cos();
     let dy = (dist_emu as f64) * theta_rad.sin();

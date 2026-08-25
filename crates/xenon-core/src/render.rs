@@ -2202,6 +2202,7 @@ fn resolve_slide_render_inputs(
         dsp_glyph_runs,
         dsp_images,
         dsp_gradients,
+        dsp_shadows,
     ) = diagram_paint_additions(&diagrams, &scene);
     scene.shapes.extend(dsp_shapes);
     fills.extend(dsp_fills);
@@ -2219,6 +2220,13 @@ fn resolve_slide_render_inputs(
     // picture source (`p:pic`, an ordinary shape's own direct
     // `a:blipFill`, an OLE preview) already populates above.
     images.extend(dsp_images);
+    // A `dsp:sp`'s own `a:outerShdw` -- extended into the same `shadows`
+    // table `resolve_slide_shadows` populates for every ordinary shape.
+    // Order in this vector is irrelevant (`paint_scene` looks an entry up
+    // by shape id, per shape, immediately before that shape's own fill),
+    // so a plain append is the whole join.
+    let mut shadows = shadows;
+    shadows.extend(dsp_shadows);
     Ok(SlideRenderInputs {
         scene,
         fills,
@@ -2662,6 +2670,7 @@ pub fn diagram_paint_additions(
     let mut glyph_runs = Vec::new();
     let mut images = Vec::new();
     let mut gradients = Vec::new();
+    let mut shadows = Vec::new();
 
     for (frame_id, dsp_shapes) in diagrams {
         let Some(frame_shape) = scene.shapes.iter().find(|s| s.id == *frame_id) else {
@@ -2728,6 +2737,17 @@ pub fn diagram_paint_additions(
             }
             if let Some(line) = dsp.line {
                 strokes.push((id, resolved_color_to_rgba8(line)));
+            }
+            // `a:outerShdw` (`ResolvedDiagramShape::shadow`): the same
+            // `(ObjectId, ShadowPaint)` table an ordinary shape's own
+            // shadow already populates, keyed by this synthetic id, so
+            // `xenon_raster::render::paint_scene`'s existing per-shape
+            // shadow lookup finds it with no change at all -- and paints
+            // it in that function's established "shadow immediately
+            // before this shape's own fill" order, which is what lets a
+            // translucent diagram panel show its own shadow through.
+            if let Some(shadow) = dsp.shadow {
+                shadows.push((id, resolved_shadow_to_paint(shadow)));
             }
             if dsp.kind != PathKind::Rect {
                 kinds.push((id, dsp.kind));
@@ -2938,6 +2958,7 @@ pub fn diagram_paint_additions(
         glyph_runs,
         images,
         densify_resolved_gradients(gradients),
+        shadows,
     )
 }
 
@@ -3013,6 +3034,7 @@ pub type DiagramPaintAdditions = (
     Vec<(ObjectId, GlyphRunPaint)>,
     Vec<(ObjectId, Vec<u8>, ImageCrop)>,
     Vec<(ObjectId, LinearGradient)>,
+    Vec<(ObjectId, ShadowPaint)>,
 );
 
 /// [`ResolvedColor`] (this crate's own, alpha-bearing resolved-color

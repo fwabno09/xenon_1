@@ -5377,7 +5377,7 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
     // core-level types, not the raster backend's own paint-ready structs,
     // so a bare `&resolved.shadows` would not type-check against the real
     // production entry point's own call below.
-    let shadows: Vec<(ObjectId, xenon_raster::backend::ShadowPaint)> = resolved
+    let mut shadows: Vec<(ObjectId, xenon_raster::backend::ShadowPaint)> = resolved
         .shadows
         .iter()
         .map(|&(id, sh)| {
@@ -5441,6 +5441,7 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
         dsp_glyph_runs,
         dsp_images,
         dsp_gradients,
+        dsp_shadows,
     ) = diagram_paint_additions_for_test(&resolved.diagrams, &resolved.scene);
     resolved.scene.shapes.extend(dsp_shapes);
     fills.extend(dsp_fills);
@@ -5461,6 +5462,12 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
     // even for a fixture unrelated to blipFill: an empty `dsp_images`
     // here is a no-op extend).
     resolved.images.extend(dsp_images);
+    // A `dsp:sp`'s own `a:outerShdw` -- extended into the same `shadows`
+    // table above, mirroring production's own `shadows.extend(dsp_shadows)`.
+    // Without it a diagram slide's panels would render here with no drop
+    // shadow while `render_slide_png_with_theme` paints one, which is
+    // exactly the silent divergence this helper's doc comment describes.
+    shadows.extend(dsp_shadows);
 
     // The exact same `(shape_id, paragraph_index)` grouping + per-group
     // wrap decision `xenon_core::render::build_glyph_runs` performs
@@ -5979,7 +5986,7 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
     // core-level types, not the raster backend's own paint-ready structs,
     // so a bare `&resolved.shadows` would not type-check against the real
     // production entry point's own call below.
-    let shadows: Vec<(ObjectId, xenon_raster::backend::ShadowPaint)> = resolved
+    let mut shadows: Vec<(ObjectId, xenon_raster::backend::ShadowPaint)> = resolved
         .shadows
         .iter()
         .map(|&(id, sh)| {
@@ -6043,6 +6050,7 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
         dsp_glyph_runs,
         dsp_images,
         dsp_gradients,
+        dsp_shadows,
     ) = diagram_paint_additions_for_test(&resolved.diagrams, &resolved.scene);
     resolved.scene.shapes.extend(dsp_shapes);
     fills.extend(dsp_fills);
@@ -6063,6 +6071,12 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
     // even for a fixture unrelated to blipFill: an empty `dsp_images`
     // here is a no-op extend).
     resolved.images.extend(dsp_images);
+    // A `dsp:sp`'s own `a:outerShdw` -- extended into the same `shadows`
+    // table above, mirroring production's own `shadows.extend(dsp_shadows)`.
+    // Without it a diagram slide's panels would render here with no drop
+    // shadow while `render_slide_png_with_theme` paints one, which is
+    // exactly the silent divergence this helper's doc comment describes.
+    shadows.extend(dsp_shadows);
 
     // Same manual `(shape_id, paragraph_index, run_index)` join as the bold
     // test's own `glyph_runs_with` (`text_run_to_glyph_run` is private to
@@ -7054,7 +7068,7 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
     // core-level types, not the raster backend's own paint-ready structs,
     // so a bare `&resolved.shadows` would not type-check against the real
     // production entry point's own call below.
-    let shadows: Vec<(ObjectId, xenon_raster::backend::ShadowPaint)> = resolved
+    let mut shadows: Vec<(ObjectId, xenon_raster::backend::ShadowPaint)> = resolved
         .shadows
         .iter()
         .map(|&(id, sh)| {
@@ -7118,6 +7132,7 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
         dsp_glyph_runs,
         dsp_images,
         dsp_gradients,
+        dsp_shadows,
     ) = diagram_paint_additions_for_test(&resolved.diagrams, &resolved.scene);
     resolved.scene.shapes.extend(dsp_shapes);
     fills.extend(dsp_fills);
@@ -7138,6 +7153,12 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
     // even for a fixture unrelated to blipFill: an empty `dsp_images`
     // here is a no-op extend).
     resolved.images.extend(dsp_images);
+    // A `dsp:sp`'s own `a:outerShdw` -- extended into the same `shadows`
+    // table above, mirroring production's own `shadows.extend(dsp_shadows)`.
+    // Without it a diagram slide's panels would render here with no drop
+    // shadow while `render_slide_png_with_theme` paints one, which is
+    // exactly the silent divergence this helper's doc comment describes.
+    shadows.extend(dsp_shadows);
 
     // Same `(shape_id, paragraph_index)` grouping + per-group wrap decision
     // as the bold/italic tests' own `glyph_runs_with` (see the bold test's

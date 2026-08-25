@@ -140,8 +140,9 @@ use crate::text::{
     DEFAULT_INSET_B_EMU, DEFAULT_INSET_L_EMU, DEFAULT_INSET_R_EMU, DEFAULT_INSET_T_EMU,
 };
 use crate::theme::{
-    color_ref_in, parse_gs_lst_and_lin, resolve_fill_color_ref, resolve_gradient_fill, ClrMap,
-    ColorScheme, FillRef, GradientFill, ResolvedGradient,
+    color_ref_in, parse_gs_lst_and_lin, resolve_fill_color_ref, resolve_gradient_fill,
+    shadow_offset_emu, ClrMap, ColorScheme, FillRef, GradientFill, ResolvedGradient,
+    ResolvedOuterShadow,
 };
 use xenon_layout::color::apply_color_transforms;
 
@@ -220,6 +221,27 @@ pub struct ResolvedDiagramShape {
     /// paints no stroke (the raster default-hairline mechanism only
     /// engages for shapes with a stroke color entry).
     pub line: Option<ResolvedColor>,
+    /// `dsp:spPr/a:effectLst/a:outerShdw`, fully resolved (colour +
+    /// transform chain, `dist`/`dir` already decomposed into EMU
+    /// `dx`/`dy` by [`crate::theme::shadow_offset_emu`]) -- the same
+    /// [`ResolvedOuterShadow`] an ordinary `p:sp`'s own direct
+    /// `p:spPr/a:effectLst` resolves to, so the paint side reaches it
+    /// through the identical `shadows` table and needs no second
+    /// mechanism.
+    ///
+    /// A diagram's drawing part authors this on nearly every shape, and
+    /// it is not decoration: `lo_sd_bnc862510_5`'s panel is `lt1` at
+    /// `a:alpha val="90000"`, so PowerPoint's 35%-black drop shadow
+    /// shows *through* the panel's own 90%-opaque fill and reads 247 on
+    /// white across its whole interior, not 255.
+    ///
+    /// **Direct tier only** -- `dsp:style/a:effectRef` through the
+    /// theme's `a:effectStyleLst` (the tier
+    /// [`crate::theme::resolve_shape_effect_shadow_full`] falls through
+    /// to for a `p:sp`) is a disclosed scope gap here: a diagram's own
+    /// drawing part spells every effect out directly, so no fixture in
+    /// this corpus reaches the style-matrix tier.
+    pub shadow: Option<ResolvedOuterShadow>,
     /// `dsp:style/a:fontRef/a:schemeClr@val`, resolved; `None` when the
     /// shape has no `dsp:style`, no `a:fontRef`, a non-scheme color, or
     /// an unresolvable scheme slot — the caller falls back to plain
@@ -449,6 +471,15 @@ pub fn resolve_slide_diagrams(
                         .line_ref
                         .as_ref()
                         .and_then(|f| resolve_dsp_color(f, clr_map, scheme)),
+                    shadow: s.shadow_raw.as_ref().and_then(|raw| {
+                        let (dx_emu, dy_emu) = shadow_offset_emu(raw.dist_emu, raw.dir_60kdeg);
+                        Some(ResolvedOuterShadow {
+                            color: resolve_dsp_color(&raw.color, clr_map, scheme)?,
+                            dx_emu,
+                            dy_emu,
+                            blur_emu: raw.blur_emu,
+                        })
+                    }),
                     text_color: s
                         .font_ref
                         .as_ref()
@@ -510,11 +541,34 @@ struct RawDspShape {
     fill_image_bytes: Option<Vec<u8>>,
     fill_image_grayscale: bool,
     line_ref: Option<FillRef>,
+    /// `dsp:spPr/a:effectLst/a:outerShdw`, still raw: its colour
+    /// reference plus the `blurRad`/`dist`/`dir` triple verbatim, exactly
+    /// as [`crate::theme::outer_shadow_attrs`] reads them for a `p:sp`.
+    /// Resolved (colour, and `dist`/`dir` -> `dx`/`dy`) in
+    /// [`resolve_slide_diagrams`], where `clr_map`/`scheme` are in scope.
+    shadow_raw: Option<RawDspShadow>,
     font_ref: Option<FillRef>,
     body_insets_emu: (i64, i64, i64, i64),
     text_box_emu: Option<((i64, i64), (i64, i64))>,
     anchor: DiagramAnchor,
     paragraphs: Vec<RawDiagramParagraph>,
+}
+
+/// [`RawDspShape::shadow_raw`]'s payload: one `a:outerShdw`'s colour
+/// reference and its three geometry attributes, still unresolved. A
+/// named struct rather than a bare tuple purely so the three same-typed
+/// `i64`s cannot be transposed at the one construction and one
+/// consumption site.
+struct RawDspShadow {
+    color: FillRef,
+    /// `a:outerShdw@blurRad`, EMU (`0` when unauthored -- ECMA's default,
+    /// the same one [`crate::theme::outer_shadow_attrs`] applies).
+    blur_emu: i64,
+    /// `a:outerShdw@dist`, EMU.
+    dist_emu: i64,
+    /// `a:outerShdw@dir`, sixty-thousandths of a degree clockwise from
+    /// +x (so `5400000` is straight down).
+    dir_60kdeg: i64,
 }
 
 /// The two-part navigation chain: `(slide part, r:dm)` -> data part ->
@@ -679,6 +733,24 @@ fn read_dsp_sp(
     let line_ref = direct_child_by_local(tree, sp_pr, b"ln")
         .and_then(|ln| direct_child_by_local(tree, ln, b"solidFill"))
         .and_then(|n| color_ref_at(tree, n));
+    // `dsp:spPr`'s own DIRECT `a:effectLst/a:outerShdw` -- direct-child
+    // navigation for the same reason the fill above uses it: a recursive
+    // search for "outerShdw" would be fine today but a direct-child walk
+    // is the one that stays correct if a `dsp:sp` ever nests an effect
+    // list somewhere else. The colour comes off the `a:outerShdw` span
+    // through the same `color_ref_at` every other colour here uses, so
+    // the authored `a:alpha val="35000"` travels with it as a transform
+    // op rather than being dropped.
+    let shadow_raw = direct_child_by_local(tree, sp_pr, b"effectLst")
+        .and_then(|fx| direct_child_by_local(tree, fx, b"outerShdw"))
+        .and_then(|sh| {
+            Some(RawDspShadow {
+                color: color_ref_at(tree, sh)?,
+                blur_emu: element_attr_i64(tree, sh, b"blurRad").unwrap_or(0),
+                dist_emu: element_attr_i64(tree, sh, b"dist").unwrap_or(0),
+                dir_60kdeg: element_attr_i64(tree, sh, b"dir").unwrap_or(0),
+            })
+        });
     // `dsp:sp`'s own `dsp:style/a:fontRef/a:schemeClr@val` -- a run with
     // no direct color (the common case: PowerPoint's diagram-drawing
     // fallback authors `a:rPr` bare, `<a:t>A</a:t>`, no `a:solidFill`
@@ -747,6 +819,7 @@ fn read_dsp_sp(
         fill_image_bytes,
         fill_image_grayscale,
         line_ref,
+        shadow_raw,
         font_ref,
         body_insets_emu,
         text_box_emu,
