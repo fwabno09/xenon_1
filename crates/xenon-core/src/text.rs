@@ -339,6 +339,26 @@ pub struct ResolvedTextRun {
     /// carries the identical `a:effectLst/a:outerShdw` as a placeholder
     /// default.
     pub shadow: Option<ResolvedOuterShadow>,
+    /// This run's own resolved `a:rPr/a:highlight` color -- the opaque
+    /// box PowerPoint paints BEHIND the run's glyphs -- or `None` when
+    /// the run authors none. Same "no fabricated default, absent is the
+    /// correct common answer" posture as [`Self::shadow`], and resolved
+    /// the same way [`resolve_run_color_with_para_default`]'s own tier 1
+    /// resolves the run's `a:solidFill`: base [`ColorValue`] plus that
+    /// color element's own LR-A2 transform-op children
+    /// ([`resolve_run_highlight`]).
+    ///
+    /// **Deliberately a one-tier resolve, not [`Self::color`]'s or
+    /// [`Self::shadow`]'s three.** ECMA does allow `a:highlight` on an
+    /// `a:defRPr`, so a placeholder/master inheritance chain is
+    /// *expressible*; no deck in the corpus authors one (the only two
+    /// that use `a:highlight` at all -- `Test_Examples/pptx/
+    /// poi_highlight-test-case.pptx` and `Test_Examples/pptx/
+    /// poi_text-highlight.pptx` -- both author it directly on `a:rPr`),
+    /// so walking the chain would be unverifiable machinery. Stated as a
+    /// known narrower scope rather than left to be re-derived from the
+    /// code.
+    pub highlight: Option<ResolvedColor>,
 }
 
 /// One run's own resolved bold/italic authoring (`a:rPr@b`/`@i`, SPEC-01
@@ -2889,6 +2909,42 @@ pub fn resolve_run_color_with_para_default(
     resolve_shape_font_ref_color(shape_bag, clr_map, scheme)
 }
 
+/// One run's own `a:rPr/a:highlight`, fully resolved --
+/// [`ResolvedTextRun::highlight`]'s producer.
+///
+/// Structurally identical to [`resolve_run_color_with_para_default`]'s
+/// own tier 1 (base [`xenon_model::tree::ColorValue`] via
+/// [`color_value_rgb`], then that color element's own LR-A2 transform-op
+/// children via [`run_color_transform_ops`]), and for the same reason:
+/// `a:highlight` and `a:solidFill` are both `CT_Color` wrappers around
+/// the same `EG_ColorChoice`, so a `<a:highlight><a:schemeClr
+/// val="accent4"><a:lumMod val="60000"/></a:schemeClr></a:highlight>`
+/// has to resolve through exactly the same theme lookup and transform
+/// chain a text color does. `Test_Examples/pptx/poi_text-highlight.pptx`
+/// slide1 is the corpus deck that authors a themed (`a:schemeClr`)
+/// highlight, alongside a literal `a:srgbClr` one -- without the shared
+/// path the themed one would resolve to nothing.
+///
+/// **No fallback tiers** -- see [`ResolvedTextRun::highlight`]'s own doc
+/// comment for why a placeholder/master chain is deliberately not walked
+/// here. `None` when the color does not resolve at all (e.g. a `phClr`
+/// with no style-matrix substitution source), never a fabricated one:
+/// painting the wrong opaque box behind text is strictly worse than
+/// painting none.
+#[must_use]
+pub fn resolve_run_highlight(
+    spec: &ColorSpec,
+    slide_tree: Option<&RawTree>,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedColor> {
+    let rgb = color_value_rgb(&spec.value, clr_map, scheme)?;
+    let ops = slide_tree
+        .map(|t| run_color_transform_ops(t, spec))
+        .unwrap_or_default();
+    Some(apply_color_transforms((rgb.r, rgb.g, rgb.b), &ops))
+}
+
 /// Resolve every shape's own every-run text/size/color (recurses into
 /// groups, same convention as [`crate::shape_kind::slide_path_kinds`]/
 /// [`crate::shape_kind::slide_unpaintable_ids`]). A shape with no
@@ -4058,6 +4114,18 @@ fn resolve_paragraph_text_runs(
                 .as_ref()
                 .and_then(|p| run_direct_outer_shadow(&p.unknown, clr_map, scheme))
                 .or(placeholder_shadow);
+            // This run's own `a:rPr/a:highlight` -- unlike `shadow` just
+            // above, a single direct tier with no placeholder/master
+            // fallback (see [`ResolvedTextRun::highlight`]'s own doc
+            // comment for why). `a:highlight` IS lifted into the typed
+            // model (`RunProps::highlight`), so this reads the typed
+            // field rather than rescanning the raw `unknown` bag the way
+            // the still-unlifted `a:effectLst` above has to.
+            let highlight = run
+                .r_pr
+                .as_ref()
+                .and_then(|p| p.highlight.as_ref())
+                .and_then(|spec| resolve_run_highlight(spec, slide_tree, clr_map, scheme));
             // Real, bundled font bytes always parse (proven by
             // `crate::fonts`'s own tests) -- `?` here is REL-REQ-5
             // discipline, not an expected path, the same posture
@@ -4106,6 +4174,7 @@ fn resolve_paragraph_text_runs(
                 color,
                 glyphs_emu,
                 shadow,
+                highlight,
             })
         })
         .collect()

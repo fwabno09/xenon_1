@@ -341,6 +341,16 @@ pub struct RawTableRun {
     pub bold: Option<bool>,
     /// `a:rPr@i`, or `None` when absent (inherit).
     pub italic: Option<bool>,
+    /// This run's own directly-authored `a:rPr/a:highlight` color — the
+    /// opaque box PowerPoint paints behind the run's glyphs — or `None`
+    /// when the run authors none. Unlike [`Self::color`] there is no
+    /// style layer below it: a table style's `a:tcTxStyle` has no
+    /// highlight slot at all, so "authored on this run, or nothing" is
+    /// the whole chain. Real corpus deck: `Test_Examples/pptx/
+    /// poi_highlight-test-case.pptx` slide1's single table cell, whose
+    /// one paragraph carries a green-highlighted span and a
+    /// navy-highlighted span among three unhighlighted ones.
+    pub highlight: Option<FillRef>,
 }
 
 /// Scan a `p:graphicFrame`'s own [`UnknownBag`] (`xenon_model::tree::
@@ -800,6 +810,7 @@ fn parse_runs(p_text: &str) -> Vec<RawTableRun> {
             .and_then(|start| extract_own_attr(r_text, start, "i"))
             .and_then(|s| parse_xsd_bool(&s));
         let color = rpr_start.and_then(|start| rpr_direct_solid_fill(r_text, start));
+        let highlight = rpr_start.and_then(|start| rpr_direct_highlight(r_text, start));
         let text = find_tag_start(r_text, "t")
             .map(|t_start| element_text_in(r_text, t_start, "t"))
             .unwrap_or_default();
@@ -809,6 +820,7 @@ fn parse_runs(p_text: &str) -> Vec<RawTableRun> {
             color,
             bold,
             italic,
+            highlight,
         });
         rest = &rest[r_end..];
     }
@@ -867,6 +879,35 @@ fn rpr_direct_solid_fill(r_text: &str, rpr_start: usize) -> Option<FillRef> {
         pos = child_end;
     }
     None
+}
+
+/// A run's own highlight color: `a:rPr`'s `a:highlight` child.
+///
+/// [`rpr_direct_solid_fill`]'s sibling, but a **plain scan of `a:rPr`'s
+/// own content span**, not that function's element-by-element direct-
+/// child walk — and the difference is principled, not a shortcut.
+/// `a:solidFill` needs the walk because several of `a:rPr`'s other legal
+/// children (`a:ln`, `a:uFill`, `a:effectLst`) nest an `a:solidFill` of
+/// their own, so a span-wide search would pick up an outline's or an
+/// underline's color. `a:highlight` has no such collision: ECMA only
+/// ever admits it as a direct child of a run-properties element
+/// (`a:rPr`/`a:defRPr`/`a:endParaRPr`), and none of `a:rPr`'s own
+/// children contains one, so the first `a:highlight` inside this
+/// `a:rPr`'s content is necessarily this run's own.
+///
+/// `None` for a self-closing `<a:rPr/>` (no children at all), an
+/// `a:rPr` with no `a:highlight`, or an `a:highlight` whose color choice
+/// does not parse.
+fn rpr_direct_highlight(r_text: &str, rpr_start: usize) -> Option<FillRef> {
+    let rpr_end = find_tag_close(r_text, rpr_start, "rPr")?;
+    let attrs_end = r_text[rpr_start..].find(['>', '/']).map(|p| p + rpr_start)?;
+    if r_text.as_bytes().get(attrs_end) == Some(&b'/') {
+        return None; // self-closing <a:rPr/>: no children at all
+    }
+    let inner = r_text.get(attrs_end + 1..rpr_end)?;
+    let hl_start = find_tag_start(inner, "highlight")?;
+    let hl_end = find_tag_close(inner, hl_start, "highlight")?;
+    color_ref_in(&inner[hl_start..hl_end])
 }
 
 /// The decoded character-data content of the leaf element opening at

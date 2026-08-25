@@ -2587,6 +2587,16 @@ pub struct TableRunAppearance {
     pub bold: bool,
     /// `a:rPr@i`, else the style's `a:tcTxStyle@i`, else `false`.
     pub italic: bool,
+    /// `a:rPr/a:highlight`, resolved -- the opaque box painted behind
+    /// this run's glyphs -- or `None` when the run authors none.
+    ///
+    /// **One layer, not two.** Every other field here joins a table
+    /// style's own `a:tcTxStyle` layer with the run's `a:rPr` on top;
+    /// `a:tcTxStyle` (ECMA `CT_TableStyleTextStyle`) has no highlight
+    /// slot at all, so there is no style layer for this one to sit over.
+    /// Stated rather than left implicit, because "this field skips the
+    /// style" looks like an omission next to its three siblings.
+    pub highlight: Option<Rgba8>,
 }
 
 /// The engine's own flat default for a table-cell run that resolves
@@ -2597,6 +2607,7 @@ const DEFAULT_TABLE_RUN_APPEARANCE: TableRunAppearance = TableRunAppearance {
     color: Rgba8::BLACK,
     bold: false,
     italic: false,
+    highlight: None,
 };
 
 /// Resolve every table-cell run's colour/weight/slant -- the text
@@ -2657,10 +2668,24 @@ fn resolve_table_run_appearances(
                             .and_then(|c| resolve_fill_ref(c, clr_map, scheme, style_matrix))
                             .or(from_style.color)
                             .map_or(Rgba8::BLACK, resolved_color_to_rgba8);
+                        // `a:rPr/a:highlight`, through the identical
+                        // `resolve_fill_ref` the glyph colour just above
+                        // uses -- both are `CT_Color` wrappers around the
+                        // same `EG_ColorChoice`, so a themed highlight
+                        // has to ride the same theme lookup and transform
+                        // chain. No `.or(from_style...)` tier: see
+                        // `TableRunAppearance::highlight`'s own doc
+                        // comment.
+                        let highlight = run
+                            .highlight
+                            .as_ref()
+                            .and_then(|c| resolve_fill_ref(c, clr_map, scheme, style_matrix))
+                            .map(resolved_color_to_rgba8);
                         let appearance = TableRunAppearance {
                             color,
                             bold: run.bold.or(from_style.bold).unwrap_or(false),
                             italic: run.italic.or(from_style.italic).unwrap_or(false),
+                            highlight,
                         };
                         if appearance == DEFAULT_TABLE_RUN_APPEARANCE {
                             continue;
@@ -3514,8 +3539,15 @@ fn table_cell_paint_additions(
                                 // of its own to author a shadow with, the
                                 // same "no rich formatting" posture this
                                 // whole construction already takes for
-                                // bold/italic/underline/strike.
+                                // underline/strike.
                                 shadow: None,
+                                // ...but NOT for the highlight box: a
+                                // cell run's own `a:rPr/a:highlight` is
+                                // read and resolved just like its
+                                // colour/weight/slant are
+                                // (`resolve_table_run_appearances`), so
+                                // it arrives here already resolved.
+                                highlight: appearance.highlight,
                             },
                         ));
                     }
@@ -3959,6 +3991,7 @@ fn diagram_paint_additions(
                             // table_cell_paint_additions's own identical
                             // construction just above.
                             shadow: None,
+                            highlight: None,
                         },
                     ));
                 }
@@ -5045,6 +5078,7 @@ fn build_glyph_runs(
                 // every other per-run rich-text property (it hardcodes
                 // `bold`/`italic`/underline/strike too).
                 shadow: None,
+                highlight: None,
             },
         ));
     }
@@ -5664,6 +5698,7 @@ fn wrap_single_run_paragraph(
                     line_top_offset_emu: 0,
                     glyphs: glyphs_emu,
                     shadow: run.shadow.map(resolved_shadow_to_paint),
+                    highlight: run.highlight.map(resolved_color_to_rgba8),
                 },
             ));
         }
@@ -5876,6 +5911,7 @@ fn wrap_multi_run_paragraph(
                         line_top_offset_emu: 0,
                         glyphs: glyphs_emu,
                         shadow: run.shadow.map(resolved_shadow_to_paint),
+                        highlight: run.highlight.map(resolved_color_to_rgba8),
                     },
                 ));
             }
@@ -6090,6 +6126,7 @@ fn text_run_to_glyph_run(
             line_top_offset_emu: 0,
             glyphs: glyphs_emu,
             shadow: run.shadow.map(resolved_shadow_to_paint),
+            highlight: run.highlight.map(resolved_color_to_rgba8),
         },
     )
 }
@@ -6154,6 +6191,7 @@ mod glyph_run_conversion_tests {
             },
             glyphs_emu: vec![],
             shadow: None,
+            highlight: None,
         }
     }
 
@@ -6692,6 +6730,7 @@ mod build_glyph_runs_wrapping_tests {
             },
             glyphs_emu: shape_glyphs_emu(text, sz_centipt, CARLITO_REGULAR),
             shadow: None,
+            highlight: None,
         }
     }
 
@@ -6722,6 +6761,7 @@ mod build_glyph_runs_wrapping_tests {
             },
             glyphs_emu: vec![],
             shadow: None,
+            highlight: None,
         }
     }
 
@@ -9067,6 +9107,7 @@ mod build_glyph_runs_wrapping_tests {
                     color: None,
                     bold: None,
                     italic: None,
+                    highlight: None,
                 }],
                 line_spacing_pct1000,
                 end_para_sz_centipt: None,
@@ -9287,6 +9328,7 @@ mod justify_line_tests {
                 line_top_offset_emu: 0,
                 glyphs,
                 shadow: None,
+                highlight: None,
             },
         )
     }

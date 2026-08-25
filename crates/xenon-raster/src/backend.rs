@@ -352,6 +352,32 @@ pub struct GlyphRunPaint {
     /// shapes. `None` paints nothing extra, byte-identical to this type's
     /// pre-shadow behavior.
     pub shadow: Option<ShadowPaint>,
+    /// This run's own resolved `a:rPr/a:highlight` color
+    /// (`xenon_core::text::ResolvedTextRun::highlight`), or `None` for
+    /// the overwhelmingly common case of a run with no highlight at all.
+    ///
+    /// `Some(color)` makes [`crate::render::paint_glyph_run`] fill one
+    /// opaque rect **behind** this run's own glyphs before painting them
+    /// — spanning the run's own total glyph advance horizontally, and
+    /// the painted face's own ascent-to-descent band vertically
+    /// ([`crate::glyph::vertical_metrics`]), the same band a text
+    /// selection covers. It rides [`Self::baseline_shift_pct1000`] along
+    /// with the glyphs it sits behind, exactly as [`Self::underline`]/
+    /// [`Self::strike`] already do — a superscripted highlighted run's
+    /// box must follow its own raised glyphs, not stay on the line's
+    /// shared baseline.
+    ///
+    /// **Why a run-level field and not a shape-level fill**: ECMA
+    /// authors `a:highlight` on `a:rPr`, so one paragraph routinely
+    /// carries several differently-highlighted spans (real corpus proof:
+    /// `Test_Examples/pptx/poi_highlight-test-case.pptx` slide1 puts a
+    /// green span and a navy span inside one table cell's single
+    /// paragraph, and two more inside each of two text boxes). Only the
+    /// per-run entries this type already is can express that.
+    ///
+    /// `None` paints nothing extra, byte-identical to this type's
+    /// pre-highlight behavior.
+    pub highlight: Option<Rgba8>,
 }
 
 /// A decoded raster image ready to paint into a shape's own resolved

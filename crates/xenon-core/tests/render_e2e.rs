@@ -371,6 +371,7 @@ fn wrap_single_run_paragraph_for_test(
                 line_top_offset_emu: 0,
                 glyphs,
                 shadow: None,
+                highlight: None,
             },
         ));
     }
@@ -573,6 +574,7 @@ fn wrap_multi_run_paragraph_for_test(
                     line_top_offset_emu: 0,
                     glyphs,
                     shadow: None,
+                    highlight: None,
                 },
             ));
         }
@@ -682,6 +684,7 @@ fn table_cell_paint_additions_for_test(
                                 line_top_offset_emu,
                                 glyphs,
                                 shadow: None,
+                                highlight: None,
                             },
                         ));
                     }
@@ -800,6 +803,7 @@ fn diagram_paint_additions_for_test(
                             line_top_offset_emu,
                             glyphs,
                             shadow: None,
+                            highlight: None,
                         },
                     ));
                 }
@@ -5654,6 +5658,7 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
             line_top_offset_emu: 0,
             glyphs: glyphs_emu,
             shadow: None,
+            highlight: None,
         }
     };
     let glyph_runs_with = |bold_override: Option<bool>| -> Vec<(ObjectId, GlyphRunPaint)> {
@@ -6306,6 +6311,7 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
                     line_top_offset_emu: 0,
                     glyphs: glyphs_emu,
                     shadow: None,
+                    highlight: None,
                 }
             };
 
@@ -7301,6 +7307,7 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
             line_top_offset_emu: 0,
             glyphs: glyphs_emu,
             shadow: None,
+            highlight: None,
         }
     };
     let glyph_runs_with = |force_decorations_off: bool| -> Vec<(ObjectId, GlyphRunPaint)> {
@@ -11223,4 +11230,175 @@ fn table_grid_lines_take_their_colour_from_the_table_style_not_black() {
         dark, 0,
         "the rule between the rows is `lt1` (white) in this table's own          style; {dark} dark pixels between y={header_end} and y={body_start}          means the hardcoded black grid line is still being drawn"
     );
+}
+
+// ---------------------------------------------------------------------
+// `a:rPr/a:highlight`: the opaque box PowerPoint paints BEHIND a run's
+// glyphs. Two corpus decks author one; both are covered here.
+// ---------------------------------------------------------------------
+
+/// Bounding box, pixel count, and longest solid horizontal run of every
+/// pixel EXACTLY equal to `target`.
+///
+/// The run length is what makes these tests discriminating. A highlight
+/// box is a solid band hundreds of pixels wide; glyph ink in the same
+/// colour is sparse and anti-aliased, so it never produces a long run.
+/// Measured on `poi_text-highlight.pptx` before the fix, the theme
+/// accent4 colour already had 1054 pixels on the slide -- an entire
+/// paragraph of accent4-coloured TEXT -- with a longest run of 10. A
+/// test that only asked "are there accent4 pixels?" would have passed
+/// against a renderer that painted no highlight at all.
+fn exact_colour_stats(
+    pixels: &[u8],
+    w: u32,
+    h: u32,
+    target: [u8; 3],
+) -> Option<(u32, u32, u32, u32, u32, u32)> {
+    let (mut min_x, mut min_y, mut max_x, mut max_y, mut n, mut best_run) =
+        (u32::MAX, u32::MAX, 0u32, 0u32, 0u32, 0u32);
+    for y in 0..h {
+        let mut run = 0u32;
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            if pixels[i] == target[0] && pixels[i + 1] == target[1] && pixels[i + 2] == target[2] {
+                n += 1;
+                run += 1;
+                best_run = best_run.max(run);
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            } else {
+                run = 0;
+            }
+        }
+    }
+    (n > 0).then_some((min_x, min_y, max_x, max_y, n, best_run))
+}
+
+/// `Test_Examples/pptx/poi_text-highlight.pptx` slide1 holds three text
+/// boxes: one whose single run carries `<a:highlight><a:srgbClr
+/// val="FF0000"/></a:highlight>`, one carrying `<a:highlight>
+/// <a:schemeClr val="accent4"/></a:highlight>`, and one with no
+/// highlight whose TEXT is accent4-coloured.
+///
+/// Both highlight kinds matter: the literal one proves the box is
+/// painted at all, the themed one proves `a:highlight` resolves through
+/// the same theme lookup a text colour does rather than being read as a
+/// raw literal (that deck's `a:clrScheme` gives `accent4 = 0F9ED5`).
+///
+/// **Measured before the fix**: zero `FF0000` pixels anywhere on the
+/// slide, and accent4 present only as 1054 px of glyph ink. **After**:
+/// 6309 px of red in one band at `x 210..510, y 240..267`, against the
+/// real PowerPoint export's own 6713 px at `x 210..521, y 238..266` --
+/// same left edge to the pixel, same band height to within one row, and
+/// 3.5% narrower because this engine substitutes Carlito for the deck's
+/// own (uninstalled) theme font.
+#[test]
+fn real_world_poi_text_highlight_paints_both_a_literal_and_a_themed_highlight_box() {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_text-highlight.pptx") else {
+        return;
+    };
+    let names = slide_part_names(&open_package(&bytes));
+    let slide1 = &names[0];
+    let png = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png);
+    assert_eq!((w, h), (1280, 720));
+
+    let (rx0, ry0, _rx1, ry1, rn, r_run) = exact_colour_stats(&pixels, w, h, [0xFF, 0x00, 0x00])
+        .expect(
+            "the a:srgbClr highlight must paint a real red box -- pre-fix there was not one \
+             red pixel on this slide",
+        );
+    assert!(
+        rn > 5000,
+        "a full 18pt line of highlight is ~6300 px in PowerPoint's own export; {rn} px \
+         means something much smaller than the box was painted"
+    );
+    assert!(
+        r_run > 280,
+        "the box must be one SOLID band (PowerPoint's own longest red run is 312 px); a \
+         longest run of {r_run} means glyph ink, not a filled box"
+    );
+    assert!(
+        rx0.abs_diff(210) <= 3,
+        "the box must start at the text box's own left inset, where PowerPoint starts it \
+         (x=210), got {rx0}"
+    );
+    let r_height = ry1 - ry0 + 1;
+    assert!(
+        (25..=33).contains(&r_height),
+        "the box must span the painted face's own ascent-to-descent band -- ~29 rows at \
+         18pt, and PowerPoint's own is 29 -- got {r_height}"
+    );
+
+    // accent4 = 0F9ED5 in this deck's own a:clrScheme.
+    let (bx0, _by0, _bx1, _by1, bn, b_run) = exact_colour_stats(&pixels, w, h, [0x0F, 0x9E, 0xD5])
+        .expect("the a:schemeClr highlight must resolve accent4 and paint it");
+    assert!(
+        b_run > 250,
+        "the themed highlight must be a solid band too (PowerPoint's own longest accent4 \
+         run is 325 px). Pre-fix this slide already had 1054 accent4 px from a \
+         differently-coloured paragraph of TEXT, whose longest run was 10 -- so a run of \
+         {b_run} is what actually separates 'box painted' from 'text happens to be blue'"
+    );
+    assert!(
+        bn > 5000,
+        "expected a full highlight band of accent4, got {bn} px"
+    );
+    assert!(
+        bx0.abs_diff(210) <= 3,
+        "the themed box shares the same left inset, got {bx0}"
+    );
+}
+
+/// `Test_Examples/pptx/poi_highlight-test-case.pptx` slide1 authors six
+/// highlighted spans across three shapes: two inside a single TABLE CELL
+/// (`008000` green and `000080` navy) and two inside each of two text
+/// boxes (`00FF00` and `FFFF00`).
+///
+/// The table half is the point of this test as distinct from
+/// `real_world_poi_text_highlight_...` above: a table cell's runs never
+/// reach `xenon_core::text`'s run resolver at all -- they are parsed by
+/// `xenon_core::table` and painted through
+/// `resolve_table_run_appearances`, a completely separate path that had
+/// to learn `a:highlight` independently.
+///
+/// **Measured before the fix**: zero pixels of ALL FOUR colours.
+/// **After**: 913 / 435 / 2030 / 828 px, against PowerPoint's own
+/// 818 / 399 / 1617 / 774.
+#[test]
+fn real_world_poi_highlight_test_case_paints_highlight_boxes_in_a_table_cell_and_two_text_boxes() {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_highlight-test-case.pptx") else {
+        return;
+    };
+    let names = slide_part_names(&open_package(&bytes));
+    let slide1 = &names[0];
+    let png = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png);
+    assert_eq!((w, h), (1280, 720));
+
+    // (name, colour, PowerPoint's own pixel count, floor to assert)
+    for (what, colour, ppt_n, floor) in [
+        ("table cell, green a:srgbClr 008000", [0x00, 0x80, 0x00], 818u32, 500u32),
+        ("table cell, navy a:srgbClr 000080", [0x00, 0x00, 0x80], 399, 250),
+        ("text boxes, lime a:srgbClr 00FF00", [0x00, 0xFF, 0x00], 1617, 1000),
+        ("text boxes, yellow a:srgbClr FFFF00", [0xFF, 0xFF, 0x00], 774, 450),
+    ] {
+        let (_x0, _y0, _x1, _y1, n, run) = exact_colour_stats(&pixels, w, h, colour)
+            .unwrap_or_else(|| {
+                panic!(
+                    "{what}: not one pixel of this highlight colour -- pre-fix this was true \
+                     of all four"
+                )
+            });
+        assert!(
+            n > floor,
+            "{what}: expected a real box (PowerPoint paints {ppt_n} px), got {n}"
+        );
+        assert!(
+            run > 15,
+            "{what}: the box must be solid, not scattered anti-aliasing; longest run {run}"
+        );
+    }
 }
