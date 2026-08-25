@@ -2844,7 +2844,19 @@ fn resolve_run_style(
 fn run_font_bytes(typeface: Option<&str>, family: FontFamily, bold: bool, italic: bool) -> &'static [u8] {
     typeface
         .and_then(|name| crate::fonts::host_face(name, bold, italic))
-        .unwrap_or_else(|| resolve_face(family, bold, italic))
+        .unwrap_or_else(|| {
+            // A weight named in the FAMILY NAME rather than in `a:rPr@b`
+            // ("Arial Black", "... SemiBold") is invisible to `bold` and
+            // would otherwise be lost entirely by the family-only
+            // substitution -- see `typeface_declares_bold_weight`'s own
+            // doc comment for the measured fixture. Applied ONLY on this
+            // bundled-substitute arm: the host tier above already got the
+            // unmodified name and resolves the real weight itself when a
+            // real face is installed.
+            let bold = bold
+                || typeface.is_some_and(crate::fonts::typeface_declares_bold_weight);
+            resolve_face(family, bold, italic)
+        })
 }
 
 /// Groups `text_runs` by `(shape_id, paragraph_index)` — already in

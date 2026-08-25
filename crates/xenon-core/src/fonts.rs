@@ -353,6 +353,61 @@ pub const fn resolve_face(family: FontFamily, bold: bool, italic: bool) -> &'sta
 /// behavior, the same posture every other narrow-first-slice function in
 /// this codebase already documents about itself; widen it deliberately,
 /// in its own decision doc, not incidentally.
+/// Whether a typeface NAME itself declares a heavier-than-regular weight
+/// -- `"Arial Black"`, `"Helvetica Neue Bold"`, `"Open Sans SemiBold"`.
+///
+/// **Why this is needed at all**: [`family_for_typeface`] answers only
+/// "which bundled FAMILY", and it is documented as lossy in exactly this
+/// dimension ([`crate::text::ResolvedRunStyle::typeface`]'s own doc
+/// comment: `"Calibri"` and `"Calibri Light"` both substitute to
+/// [`FontFamily::Carlito`]). For a weight named in the *family name*
+/// rather than in `a:rPr@b`, that loss is total: nothing else in the
+/// chain ever mentions bold, so a face the author chose specifically for
+/// its weight rendered at Regular.
+///
+/// **The real, measured gap**: `Test_Examples/pptx/
+/// poi_placeholder-layout-color.pptx` slide1's title run authors only
+/// `<a:rPr lang="en" dirty="0"/>`; its weight comes entirely from the
+/// theme's own `<a:majorFont><a:latin typeface="Arial Black"/>`, reached
+/// through the layout's `<a:defRPr sz="3500"><a:latin typeface="+mj-lt"/>`.
+/// Real PowerPoint paints "CYAN TEXT" in Arial Black; Xenon painted it in
+/// Carlito Regular -- against that deck's own 960x540 export, 2246 ink
+/// pixels against PowerPoint's 5636.
+///
+/// **Token match, never a substring match.** `"Blackadder ITC"` and
+/// `"Bodoni"` are real face names that merely start with the same
+/// letters, and `"Ultra"` is a real Google font in its own right; testing
+/// whole whitespace/hyphen-delimited tokens is what keeps those out.
+/// Lighter-than-regular tokens (`Light`, `Thin`, `Hairline`) are
+/// deliberately NOT mapped in the other direction -- no bundled family
+/// ships a Light weight, so there is nothing to select, and pretending
+/// otherwise would be a fabricated answer rather than a degraded one.
+///
+/// `SemiBold`/`DemiBold` map to the bundled Bold: it is the closest
+/// weight this engine actually has, and closer than Regular. A real
+/// installed face still wins outright -- [`host_face`] is consulted with
+/// the unmodified name before this is ever reached (see
+/// `crate::render::run_font_bytes`), so this only ever governs the
+/// bundled-substitute path.
+#[must_use]
+pub fn typeface_declares_bold_weight(typeface: &str) -> bool {
+    typeface
+        .split([' ', '\t', '-', '_'])
+        .any(|token| {
+            matches!(
+                token.trim_ascii().to_ascii_lowercase().as_str(),
+                "black"
+                    | "bold"
+                    | "demi"
+                    | "demibold"
+                    | "extrabold"
+                    | "heavy"
+                    | "semibold"
+                    | "ultrabold"
+            )
+        })
+}
+
 #[must_use]
 pub fn family_for_typeface(typeface: &str) -> FontFamily {
     let trimmed = typeface.trim_ascii();
@@ -1329,6 +1384,51 @@ mod tests {
     }
 
     // -- family_for_typeface --
+
+    /// The real fixture: `poi_placeholder-layout-color.pptx`'s theme
+    /// `<a:majorFont><a:latin typeface="Arial Black"/>`.
+    #[test]
+    fn typeface_declares_bold_weight_recognises_a_weight_named_in_the_family_name() {
+        for name in [
+            "Arial Black",
+            "arial black",
+            "Helvetica Neue Bold",
+            "Open Sans SemiBold",
+            "Open Sans Semibold",
+            "Roboto-Black",
+            "Source_Sans_Heavy",
+            "Montserrat ExtraBold",
+            "Poppins DemiBold",
+        ] {
+            assert!(
+                typeface_declares_bold_weight(name),
+                "{name} names a heavy weight"
+            );
+        }
+    }
+
+    /// The traps a substring match would fall into: three real face names
+    /// that merely CONTAIN a weight word, plus the lighter-than-regular
+    /// tokens this deliberately does not map in the other direction.
+    #[test]
+    fn typeface_declares_bold_weight_is_a_token_match_not_a_substring_match() {
+        for name in [
+            "Blackadder ITC",
+            "Bodoni MT",
+            "Boldoni",
+            "Ultrabright Sans",
+            "Arial",
+            "Calibri Light",
+            "Helvetica Thin",
+            "Inter Hairline",
+            "",
+        ] {
+            assert!(
+                !typeface_declares_bold_weight(name),
+                "{name} does not name a heavy weight"
+            );
+        }
+    }
 
     #[test]
     fn family_for_typeface_matches_all_six_mapped_aliases_exactly() {
