@@ -41,6 +41,18 @@
 //! genuinely unanticipated), the caller falls back to the plain byte-level
 //! finding rather than silently reporting nothing: a delta this module
 //! cannot explain must never disappear.
+//!
+//! **SEC-REQ-1 resource ceilings.** Being an independent scanner (line 17
+//! above), this module never runs behind `xenon_xml::guard`'s SEC-REQ-2
+//! gate — a hostile `[Content_Types].xml`/`*.rels` part reaches this
+//! module's row loops and [`diff_defaults`]/[`diff_overrides`]/
+//! [`diff_relationships`]'s own worst-case $O(n^2)$ rename-pairing loop
+//! completely unguarded unless this module bounds it itself. It does, at
+//! [`MAX_CT_ENTRIES`] / [`MAX_RELS_PER_PART`] (SPEC-14 "Ceiling
+//! quick-reference": `max_ct_entries` / `max_rels`, both 65,536) — a
+//! breach degrades through the exact same "fall back to raw byte diff"
+//! `None` contract as an unparseable part, never unbounded work (SEC-REQ-1,
+//! SEC-REQ-7).
 
 /// One `<Default Extension="…" ContentType="…"/>` row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,12 +95,41 @@ pub struct RelationshipRow {
     pub target_mode: Option<String>,
 }
 
+/// SEC-REQ-1 resource ceiling (SPEC-14 "Ceiling quick-reference
+/// (consolidated)": row `content-types entries`, default 65,536,
+/// error-detail key `max_ct_entries`). `[Content_Types].xml`'s own
+/// `Default` + `Override` row count, combined — this module's own
+/// independent scanner (module doc comment: "reusing none of
+/// `xenon_model`'s types or `xenon-xml`'s event parser") never passes
+/// through `xenon_xml::guard`'s SEC-REQ-2 ceilings, so a hostile part's row
+/// flood is otherwise unbounded here specifically (SEC-REQ-1:
+/// "untrusted-by-default... all parsing runs under resource ceilings";
+/// abuse case A4 "relationship-graph... at scale" / A10 "resource-ceiling
+/// probing"). Checked incrementally as rows are collected — ceilings
+/// precede allocation proportional to untrusted values (Panic-freedom
+/// argument (c)) — rather than after building the whole row set, and the
+/// ceiling also bounds [`diff_defaults`]/[`diff_overrides`]'s own
+/// worst-case $O(n^2)$ rename-pairing loop below by construction.
+pub const MAX_CT_ENTRIES: usize = 65_536;
+
+/// SEC-REQ-1 resource ceiling (SPEC-14 "Ceiling quick-reference
+/// (consolidated)": row `rels per part`, default 65,536, error-detail key
+/// `max_rels`). One `.rels` part's own `Relationship` row count — same
+/// rationale as [`MAX_CT_ENTRIES`] (this module has no ceiling of its own
+/// otherwise, and bounds [`diff_relationships`]'s $O(n^2)$ rename-pairing
+/// loop).
+pub const MAX_RELS_PER_PART: usize = 65_536;
+
 /// Parse `[Content_Types].xml` bytes into its row set. `None` when the
-/// bytes are not UTF-8, or no `Types`-local-named root start tag is found
-/// at all (this reader's own confidence gate — see module doc comment: a
+/// bytes are not UTF-8, no `Types`-local-named root start tag is found at
+/// all (this reader's own confidence gate — see module doc comment: a
 /// `None` here tells the caller "fall back to a raw byte diff", not "this
-/// package has zero content types"). A row missing a required attribute is
-/// skipped (tolerant per-row walk, the same posture
+/// package has zero content types"), or the combined `Default`+`Override`
+/// row count exceeds [`MAX_CT_ENTRIES`] (SEC-REQ-1; same "fall back, never
+/// unbounded work" contract — a ceiling breach degrades exactly like an
+/// unparseable part, it does not panic and does not silently keep scanning
+/// past the ceiling). A row missing a required attribute is skipped
+/// (tolerant per-row walk, the same posture
 /// `xenon_model::content_types::ContentTypeMap::from_tree`'s own doc
 /// comment states — "rows missing a required attribute ... are skipped"),
 /// not fatal to the whole parse.
@@ -110,6 +151,9 @@ pub fn parse_content_types(bytes: &[u8]) -> Option<ContentTypeRows> {
                         extension,
                         content_type,
                     });
+                    if rows.defaults.len() + rows.overrides.len() > MAX_CT_ENTRIES {
+                        return None;
+                    }
                 }
             }
             "Override" => {
@@ -122,6 +166,9 @@ pub fn parse_content_types(bytes: &[u8]) -> Option<ContentTypeRows> {
                         part_name,
                         content_type,
                     });
+                    if rows.defaults.len() + rows.overrides.len() > MAX_CT_ENTRIES {
+                        return None;
+                    }
                 }
             }
             _ => {}
@@ -131,8 +178,9 @@ pub fn parse_content_types(bytes: &[u8]) -> Option<ContentTypeRows> {
 }
 
 /// Parse a `*.rels` part's bytes into its `Relationship` row set. `None`
-/// under the same two conditions as [`parse_content_types`] (not UTF-8, or
-/// no `Relationships`-local-named root found).
+/// under the same conditions as [`parse_content_types`] (not UTF-8, no
+/// `Relationships`-local-named root found, or the row count exceeds
+/// [`MAX_RELS_PER_PART`], SEC-REQ-1).
 pub fn parse_relationships(bytes: &[u8]) -> Option<Vec<RelationshipRow>> {
     let text = core::str::from_utf8(bytes).ok()?;
     let tags = start_tags(text);
@@ -155,6 +203,9 @@ pub fn parse_relationships(bytes: &[u8]) -> Option<Vec<RelationshipRow>> {
                 target,
                 target_mode: find_attr(&attrs, "TargetMode"),
             });
+            if rows.len() > MAX_RELS_PER_PART {
+                return None;
+            }
         }
     }
     Some(rows)
@@ -764,5 +815,98 @@ mod tests {
         assert!(ddiff.removed.is_empty());
         assert!(ddiff.added.is_empty());
         assert!(ddiff.renamed.is_empty());
+    }
+
+    // ------------------------------------------------------------------
+    // SEC-REQ-1 resource ceilings (SPEC-14 "Ceiling quick-reference":
+    // `max_ct_entries` / `max_rels`, both 65,536 default) -- this module's
+    // own module doc comment states the rationale: this scanner never runs
+    // behind `xenon_xml::guard`'s SEC-REQ-2 gate, so it must bound itself.
+    // ------------------------------------------------------------------
+
+    /// `n` distinct, minimal `<Default .../>` rows, each its own extension
+    /// (a duplicate `Extension` would still count as its own row here --
+    /// this module dedupes nothing -- but distinct values keep the fixture
+    /// honest about "n real rows", not "1 row repeated").
+    fn content_types_xml_with_n_defaults(n: usize) -> Vec<u8> {
+        let mut xml = String::from(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+        );
+        for i in 0..n {
+            xml.push_str(&format!(
+                r#"<Default Extension="e{i}" ContentType="application/x-{i}"/>"#
+            ));
+        }
+        xml.push_str("</Types>");
+        xml.into_bytes()
+    }
+
+    fn rels_xml_with_n_relationships(n: usize) -> Vec<u8> {
+        let mut xml = String::from(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+        );
+        for i in 0..n {
+            xml.push_str(&format!(
+                r#"<Relationship Id="rId{i}" Type="t" Target="part{i}.xml"/>"#
+            ));
+        }
+        xml.push_str("</Relationships>");
+        xml.into_bytes()
+    }
+
+    #[test]
+    fn content_types_at_the_max_ct_entries_ceiling_still_parses() {
+        let xml = content_types_xml_with_n_defaults(MAX_CT_ENTRIES);
+        let rows = parse_content_types(&xml).expect("exactly at the ceiling must still parse");
+        assert_eq!(rows.defaults.len(), MAX_CT_ENTRIES);
+    }
+
+    #[test]
+    fn content_types_past_the_max_ct_entries_ceiling_falls_back_to_none() {
+        let xml = content_types_xml_with_n_defaults(MAX_CT_ENTRIES + 1);
+        assert!(
+            parse_content_types(&xml).is_none(),
+            "SEC-REQ-1: one row past max_ct_entries must degrade to the same \
+             \"fall back to raw byte diff\" None every other unparseable-part \
+             case uses, not attempt the unbounded row-by-row scan"
+        );
+    }
+
+    #[test]
+    fn content_types_ceiling_counts_defaults_and_overrides_combined() {
+        // The ceiling is one combined budget (module doc comment: "the
+        // combined Default+Override row count"), not two separate budgets
+        // that would let a hostile part carry 65,536 of *each* kind.
+        let mut xml = String::from(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+        );
+        for i in 0..MAX_CT_ENTRIES {
+            xml.push_str(&format!(
+                r#"<Default Extension="e{i}" ContentType="application/x-{i}"/>"#
+            ));
+        }
+        xml.push_str(r#"<Override PartName="/one/more.xml" ContentType="application/x-over"/>"#);
+        xml.push_str("</Types>");
+        assert!(
+            parse_content_types(xml.as_bytes()).is_none(),
+            "65,536 Default rows + 1 Override row must breach the combined ceiling"
+        );
+    }
+
+    #[test]
+    fn relationships_at_the_max_rels_ceiling_still_parses() {
+        let xml = rels_xml_with_n_relationships(MAX_RELS_PER_PART);
+        let rows = parse_relationships(&xml).expect("exactly at the ceiling must still parse");
+        assert_eq!(rows.len(), MAX_RELS_PER_PART);
+    }
+
+    #[test]
+    fn relationships_past_the_max_rels_ceiling_falls_back_to_none() {
+        let xml = rels_xml_with_n_relationships(MAX_RELS_PER_PART + 1);
+        assert!(
+            parse_relationships(&xml).is_none(),
+            "SEC-REQ-1: one relationship past max_rels must degrade to None \
+             rather than attempt the unbounded row-by-row scan"
+        );
     }
 }

@@ -738,6 +738,79 @@ mod tests {
         );
     }
 
+    /// SEC-REQ-1 (SPEC-14 "Ceiling quick-reference": `max_rels`, 65,536):
+    /// a `.rels` part that breaches [`content_rel_model::MAX_RELS_PER_PART`]
+    /// must still be reported as a change -- `semantic_rel_diff` degrades to
+    /// `None` (see that function's own doc comment), and step 5's `None`
+    /// arm falls back to the plain byte-level `PartContentChanged` finding
+    /// used for every other part kind. This is the zero-silent-loss proof
+    /// for the ceiling: a hostile `.rels` part must never make a real
+    /// change on that part invisible to the detector.
+    #[test]
+    fn rels_part_past_max_rels_ceiling_falls_back_to_byte_level_finding() {
+        fn rels_xml(n: usize, last_target: &str) -> Vec<u8> {
+            let mut xml = String::from(
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+            );
+            for i in 0..n {
+                let target = if i + 1 == n {
+                    last_target.to_string()
+                } else {
+                    format!("part{i}.xml")
+                };
+                xml.push_str(&format!(
+                    r#"<Relationship Id="rId{i}" Type="t" Target="{target}"/>"#
+                ));
+            }
+            xml.push_str("</Relationships>");
+            xml.into_bytes()
+        }
+
+        let n = content_rel_model::MAX_RELS_PER_PART + 1;
+        let in_rels = rels_xml(n, "original-target.xml");
+        let out_rels = rels_xml(n, "changed-target.xml");
+        assert_ne!(in_rels, out_rels, "the fixture must actually differ");
+        // Confirm the ceiling really is what makes this part opaque to the
+        // semantic model, not some unrelated parse failure.
+        assert!(content_rel_model::parse_relationships(&in_rels).is_none());
+
+        let input = build_zip(&[
+            ("ppt/presentation.xml", b"<presentation/>"),
+            ("ppt/_rels/presentation.xml.rels", &in_rels),
+        ]);
+        let output = build_zip(&[
+            ("ppt/presentation.xml", b"<presentation/>"),
+            ("ppt/_rels/presentation.xml.rels", &out_rels),
+        ]);
+        let inv = read_inventory(&input, &limits()).expect("read_inventory");
+
+        let report = detect_package_losses(&input, &inv, &output, &ChangeSet::new(), &limits())
+            .expect("detect_package_losses");
+
+        // Not silently dropped, and not a semantic RelEdge* finding either
+        // (the ceiling means the model never got that far) -- exactly one
+        // plain byte-level finding on the oversized rels part.
+        assert_eq!(report.unexplained.len(), 1);
+        assert!(matches!(
+            &report.unexplained[0],
+            PackageLossFinding::PartContentChanged { part, .. }
+                if part == "/ppt/_rels/presentation.xml.rels"
+        ));
+        assert!(!report.is_zero_silent_loss());
+
+        // And a covering touch explains it exactly like any other
+        // byte-level content change -- the ceiling changes *which* finding
+        // shape is produced, never whether the change is coverable.
+        let mut changeset = ChangeSet::new();
+        changeset
+            .record_touch("/ppt/_rels/presentation.xml.rels", None)
+            .unwrap();
+        let covered = detect_package_losses(&input, &inv, &output, &changeset, &limits())
+            .expect("detect_package_losses");
+        assert_eq!(covered.unexplained, vec![]);
+        assert_eq!(covered.explained.len(), 1);
+    }
+
     /// Step 1 precondition: unparseable output bytes are `InvalidOutput`,
     /// not a panic and not silently treated as "everything dropped".
     #[test]
