@@ -1368,7 +1368,25 @@ fn paint_scene(
             // implements -- so they need no separate arm and no new
             // backend entry point.
             | PathKind::BentConnector3 { .. }
-            | PathKind::BentConnector5 { .. } => {
+            | PathKind::BentConnector5 { .. }
+            // Round 11: `line`/`straightConnector1` join this arm
+            // on the same terms. Their path is the degenerate case
+            // of `bentConnector*`'s polyline -- one straight
+            // segment, `(l,t)` to `(r,b)` -- carried in the
+            // identical cubic encoding, and their own real
+            // `<a:path fill="none">` gives them the identical
+            // never-filled, stroke-plus-arrowheads contract. What
+            // changes is what they *stop* doing: routed through
+            // `PathKind::Rect` below they were stroking the box's
+            // four edges, painting a rectangle for a line (see
+            // `PathKind::Line`'s own doc comment for the confirmed
+            // fixture). The arrowhead handling here is a strict
+            // improvement on that arm's too: `quad.corners[0]`/
+            // `[2]` were already the right tips, and for a
+            // straight segment the tangent construction below
+            // reduces to exactly the corner-to-corner direction
+            // that arm used, so nothing regresses.
+            | PathKind::Line => {
                 // The confirmed bug this round fixes (`Test_Examples/pptx/
                 // lo_oox_curvedConnectors.pptx` slide1's two `p:cxnSp`
                 // connectors): real per-shape cubic-Bezier control points
@@ -1445,6 +1463,48 @@ fn paint_scene(
                                     {
                                         backend.fill_triangle(tri, stroke);
                                     }
+                                }
+                            }
+                        }
+                    }
+                } else if *kind == PathKind::Line {
+                    // A `line`/`straightConnector1` in a zero-width
+                    // or zero-height box -- how every perfectly
+                    // horizontal or vertical connector is authored.
+                    // `curve_points` returns `None` there (see its
+                    // own `PathKind::Line` arm for the measured
+                    // reason), and for this one kind that must not
+                    // mean "paint nothing" the way it does for the
+                    // curved and bent members above: the line is
+                    // real and PowerPoint draws it. For a flattened
+                    // box the bounding rectangle *is* the segment,
+                    // so `PathKind::Rect`'s own whole-pixel stroke is
+                    // exact rather than a fabricated outline -- and
+                    // it is also crisper than the curve stroker,
+                    // which would split a 1px rule across two rows
+                    // at half intensity where PowerPoint snaps it to
+                    // one. Same `stroke_quad_path`/corner-to-corner
+                    // arrowhead pair that arm uses, for the same
+                    // reasons its own comments give.
+                    if let Some(stroke) = stroke {
+                        backend.stroke_quad(&stroke_quad_path, stroke, width_px, style);
+                        if let Some(&(_, ends)) =
+                            line_ends.iter().find(|(id, _)| *id == src.id)
+                        {
+                            let head_tip = quad.corners[0];
+                            let tail_tip = quad.corners[2];
+                            if ends.head {
+                                if let Some(tri) =
+                                    arrowhead_triangle_points(head_tip, tail_tip, width_px)
+                                {
+                                    backend.fill_triangle(tri, stroke);
+                                }
+                            }
+                            if ends.tail {
+                                if let Some(tri) =
+                                    arrowhead_triangle_points(tail_tip, head_tip, width_px)
+                                {
+                                    backend.fill_triangle(tri, stroke);
                                 }
                             }
                         }

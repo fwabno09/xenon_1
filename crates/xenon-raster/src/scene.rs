@@ -1377,6 +1377,35 @@ pub enum PathKind {
         /// `adj2` (default `50000`), head length as a fraction of `ss`.
         adj2: i32,
     },
+    /// `prstGeom prst="line"` and its byte-identical twin
+    /// `prstGeom prst="straightConnector1"` — the plainest member of the
+    /// open, never-filled family [`Self::CurvedConnector2`] opened: a
+    /// single straight segment from the box's own top-left corner to its
+    /// bottom-right, `<a:path fill="none"><a:moveTo><a:pt x="l" y="t"/>
+    /// </a:moveTo><a:lnTo><a:pt x="r" y="b"/></a:lnTo></a:path>`, with
+    /// no `avLst`, no `gdLst`, and no adjustable guide of any kind.
+    ///
+    /// **Why this variant has to exist rather than riding
+    /// [`Self::Rect`]'s fallback.** The `_ => PathKind::Rect` arm is
+    /// documented as a safe under-approximation, and for a *filled*
+    /// shape it is one. For a *stroked* one it is not: `PathKind::Rect`
+    /// strokes all four edges of the bounding box, so a diagonal line
+    /// came out as a rectangle — on the driving fixture
+    /// (`Test_Examples/pptx/
+    /// poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slide1's
+    /// layout) as two full-width black rules straight across the slide.
+    /// That is fabricated ink, the failure mode round 6's
+    /// `curvedConnector*` and round 10's `bentConnector*` work already
+    /// closed for the curved and bent members of the same family; this
+    /// closes it for the straight one, which is far and away the most
+    /// authored of the three (360 + 47 corpus occurrences).
+    ///
+    /// Unit, with no stored `w`/`h`-derived state, because both
+    /// endpoints are corners of the local frame itself: they are exactly
+    /// `(-1,-1)` and `(1,1)` at every box size. That is what lets
+    /// [`Self::curve_points`] answer for this kind *before* its
+    /// `w <= 0 || h <= 0` guard — see there.
+    Line,
     /// `prstGeom prst="curvedConnector2"` — round 6's addition, and this
     /// module's first *open, never-filled* path kind: every
     /// `curvedConnector*` preset's own real `<a:pathLst><a:path
@@ -2136,6 +2165,7 @@ impl PathKind {
             // `curvedConnector*` family above; see [`Self::curve_points`].
             | PathKind::BentConnector3 { .. }
             | PathKind::BentConnector5 { .. }
+            | PathKind::Line
             | PathKind::Snip1Rect { .. }
             | PathKind::Snip2SameRect { .. }
             // `hexagon`'s own `x1 = ss*a/100000` guide carries an
@@ -2537,6 +2567,37 @@ impl PathKind {
                     (w, h),
                 ]))
             }
+            // `line`/`straightConnector1`: one straight segment corner
+            // to corner. Both endpoints are corners of the local frame
+            // itself, so unlike every other arm here this one needs no
+            // `w`/`h` arithmetic at all -- the two control points sit at
+            // the one-third and two-thirds marks (degree elevation of a
+            // linear Bezier), the identical encoding `poly` above builds
+            // for `bentConnector*`.
+            //
+            // The `w <= 0 || h <= 0` guard above deliberately applies to
+            // this kind too, and the reason is measured rather than
+            // structural. A zero-width or zero-height box is how a
+            // perfectly horizontal or vertical connector is authored, and
+            // for *that* box the bounding rectangle IS the segment -- so
+            // `PathKind::Rect`'s own whole-pixel `stroke_quad` is not a
+            // fabricated outline there, it is exact, and it matches
+            // PowerPoint pixel for pixel (the 27 GT-backed
+            // `Test_Examples/google_slides/*connector_lines*` fixtures
+            // scored SSIM 0.9999 through that path). Routing those
+            // through `stroke_quad_curve` instead re-renders the same
+            // line at its true fractional device position, which
+            // antialiases a 1px rule across two rows at half intensity
+            // where PowerPoint snaps it to one -- a visible regression on
+            // every one of those fixtures. So `None` here, and
+            // `crate::render`'s own paint arm falls back to the Rect
+            // stroke for exactly this case; see there.
+            PathKind::Line => Some(vec![
+                (-1.0, -1.0),
+                (-1.0 / 3.0, -1.0 / 3.0),
+                (1.0 / 3.0, 1.0 / 3.0),
+                (1.0, 1.0),
+            ]),
             PathKind::CurvedConnector2 => Some(vec![
                 lf(0.0, 0.0),
                 lf(w / 2.0, 0.0),
