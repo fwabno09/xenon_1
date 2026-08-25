@@ -50,6 +50,7 @@ use crate::fonts::{
 };
 use crate::image::{
     fill_rect_as_crop, resolve_embed_bytes, resolve_slide_background_image,
+    to_bg_tile_info,
     resolve_slide_control_fallback_pictures, resolve_slide_images,
     resolve_slide_ole_preview_images,
 };
@@ -77,7 +78,8 @@ use crate::theme::{
     resolve_slide_fills_with_chain, resolve_slide_gradient_fills_with_chain,
     resolve_slide_path_gradient_fills, resolve_slide_shadows, resolve_slide_soft_edges,
     resolve_slide_stroke_arrow_ends, resolve_slide_stroke_styles, resolve_slide_stroke_widths,
-    resolve_slide_strokes_with_chain, resolve_scheme_color_name, show_master_sp, ClrMap,
+    resolve_slide_strokes_with_chain, resolve_scheme_color_name, show_master_sp,
+    BgTileInfo as ThemeBgTileInfo, ClrMap,
     ColorScheme, FillColorRef, FillToRect as ThemeFillToRect, FontScheme,
     GradientPathKind as ThemeGradientPathKind, ResolvedGradient, ResolvedOuterShadow,
     ResolvedPathGradient, ResolvedSoftEdge,
@@ -3228,16 +3230,42 @@ fn resolve_slide_chart_background_images(
         else {
             continue;
         };
-        if let Some(ChartBgFill::Picture { rid, stretch_rect }) = &chart.chart_space_bg {
+        // `a:tile` and `a:stretch` are ECMA's own mutually exclusive
+        // `EG_FillModeProperties` branches, so a tiled fill's
+        // `stretch_rect` is always the all-zero default and
+        // `fill_rect_as_crop` correctly yields no crop for it --
+        // `ImageCrop::tile` is the field that then carries the repeat,
+        // resolved to a device-pixel period one layer down, at the
+        // single place that can see the decoded image's own declared
+        // DPI (`xenon_raster::render::resolve_tile_px`).
+        let with_tile = |crop: ImageCrop, tile: Option<ThemeBgTileInfo>| ImageCrop {
+            tile: tile.map(to_bg_tile_info),
+            ..crop
+        };
+        if let Some(ChartBgFill::Picture {
+            rid,
+            stretch_rect,
+            tile,
+        }) = &chart.chart_space_bg
+        {
             if let Some(bytes) = resolve_embed_bytes(package, chart_part_name, rid) {
                 let crop = fill_rect_as_crop(*stretch_rect).unwrap_or(ImageCrop::NONE);
-                out.push((frame_id, bytes, crop));
+                out.push((frame_id, bytes, with_tile(crop, *tile)));
             }
         }
-        if let Some(ChartBgFill::Picture { rid, stretch_rect }) = &chart.plot_area_bg {
+        if let Some(ChartBgFill::Picture {
+            rid,
+            stretch_rect,
+            tile,
+        }) = &chart.plot_area_bg
+        {
             if let Some(bytes) = resolve_embed_bytes(package, chart_part_name, rid) {
                 let crop = fill_rect_as_crop(*stretch_rect).unwrap_or(ImageCrop::NONE);
-                out.push((frame_id.child_key(CHART_PLOT_BG_ID_SUFFIX), bytes, crop));
+                out.push((
+                    frame_id.child_key(CHART_PLOT_BG_ID_SUFFIX),
+                    bytes,
+                    with_tile(crop, *tile),
+                ));
             }
         }
     }

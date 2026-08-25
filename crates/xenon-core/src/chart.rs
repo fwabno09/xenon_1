@@ -114,7 +114,7 @@ use xenon_xml::emit::UnknownBag;
 use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::{RawKind, RawTree};
 
-use crate::theme::{parse_hex_rgb, FillColorRef};
+use crate::theme::{parse_hex_rgb, BgTileInfo, FillColorRef};
 
 /// The decimal-text-to-fixed-point boundary conversion every `c:v` cached
 /// value crosses exactly once, on the way in
@@ -260,6 +260,39 @@ pub enum ChartBgFill {
         /// the fill area" — every real fixture in this task's own scope
         /// authors exactly that.
         stretch_rect: [i32; 4],
+        /// `a:blipFill/a:tile` — ECMA-376's *other* `EG_FillModeProperties`
+        /// branch, mutually exclusive with the `a:stretch` `stretch_rect`
+        /// above: the image repeats at its own **native** size (its bytes'
+        /// declared physical resolution, not its pixel count at an assumed
+        /// 96 DPI) scaled by `@sx`/`@sy`, instead of being stretched once
+        /// across the fill area. `None` — the common case — for an
+        /// `a:stretch` fill or a `a:blipFill` with no
+        /// `EG_FillModeProperties` child at all, leaving this fill on the
+        /// pre-existing stretch path.
+        ///
+        /// A chart's own `c:spPr` is the **third** place `a:tile` is
+        /// authored in a real deck, after a slide background (`p:bg`,
+        /// `crate::theme::bg_blip_fill_tile`) and an ordinary shape's
+        /// `p:spPr` (`crate::theme::shape_blip_fill_tile`) — and it is a
+        /// genuinely separate code path from both, because a chart frame
+        /// never becomes an ordinary `p:sp`: `crate::render::
+        /// chart_paint_additions` synthesizes its background rect itself.
+        /// Neither of those two readers can see a `c:chartSpace`, which is
+        /// why this reads the same four attributes from this module's own
+        /// `RawTree` rather than reusing either.
+        ///
+        /// **Motivating fixture**: `Test_Examples/pptx/
+        /// poi_chart-texture-bg.pptx`'s `ppt/charts/chart1.xml` gives
+        /// `c:chartSpace/c:spPr` `<a:blipFill><a:blip r:embed="rId3"/>
+        /// <a:tile tx="0" ty="0" sx="100000" sy="100000" flip="none"
+        /// algn="tl"/></a:blipFill>` over a 128x128px JPEG whose JFIF
+        /// header declares 75 DPI. Autocorrelating PowerPoint's own COM
+        /// export of that slide finds a horizontal tile period of **164
+        /// px** (`128 / 75 in * 96 px/in = 163.84`); without this read the
+        /// chart painted one copy of that 128px tile stretched across the
+        /// whole ~856x570px chart frame, i.e. a ~5x magnification that
+        /// blurs the weave away entirely.
+        tile: Option<BgTileInfo>,
     },
 }
 
@@ -465,11 +498,16 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
 /// `a:solidFill` (-> [`ChartBgFill::Solid`], via the same
 /// [`scheme_or_srgb_color_in`] [`parse_ser_common`] already uses for a
 /// series' own color) or `a:blipFill` (-> [`ChartBgFill::Picture`], its
-/// own `a:blip@r:embed` plus `a:stretch/a:fillRect`'s insets, defaulting
-/// each side to `0` the identical way [`crate::theme::
-/// shape_blip_fill_stretch_rect`] does for an ordinary shape). `None` for
-/// `a:noFill`, an absent `c:spPr`, or any other fill kind (`a:gradFill`,
-/// `a:pattFill`, `a:grpFill`) — this reader's own disclosed narrowing,
+/// own `a:blip@r:embed` plus whichever `EG_FillModeProperties` branch is
+/// authored: `a:stretch/a:fillRect`'s insets, defaulting each side to `0`
+/// the identical way [`crate::theme::shape_blip_fill_stretch_rect`] does
+/// for an ordinary shape, and/or `a:tile`'s four repeat attributes, each
+/// defaulted the identical way [`crate::theme::bg_blip_fill_tile`] does
+/// for a slide background). The two are mutually exclusive in ECMA's own
+/// grammar, so a fill authoring `a:tile` leaves `stretch_rect` at its
+/// all-zero default and vice versa. `None` for `a:noFill`, an absent
+/// `c:spPr`, or any other fill kind (`a:gradFill`, `a:pattFill`,
+/// `a:grpFill`) — this reader's own disclosed narrowing,
 /// [`ChartBgFill`]'s own doc comment has the real-fixture scope it was
 /// sized to.
 fn sp_pr_bg_fill(tree: &RawTree, node: usize) -> Option<ChartBgFill> {
@@ -491,7 +529,35 @@ fn sp_pr_bg_fill(tree: &RawTree, node: usize) -> Option<ChartBgFill> {
             [side(b"l"), side(b"t"), side(b"r"), side(b"b")]
         })
         .unwrap_or([0, 0, 0, 0]);
-    Some(ChartBgFill::Picture { rid, stretch_rect })
+    // `a:tile`, the other `EG_FillModeProperties` branch. Each of the four
+    // attributes is defaulted independently to ECMA's own stated default
+    // when absent or unparsable, the identical convention
+    // `crate::theme::parse_tile_info_from_span` already applies for the
+    // slide-background and shape cases — read here off this module's own
+    // `RawTree` rather than through that function, which takes a raw
+    // `UnknownBag` byte span no `c:chartSpace` parse ever produces.
+    let tile = direct_child_by_local(tree, blip_fill, b"tile").map(|tile_node| {
+        let num = |name: &[u8]| element_attr_utf8(tree, tile_node, name);
+        BgTileInfo {
+            sx_pct1000: num(b"sx")
+                .and_then(|v| v.trim().parse::<i32>().ok())
+                .unwrap_or(100_000),
+            sy_pct1000: num(b"sy")
+                .and_then(|v| v.trim().parse::<i32>().ok())
+                .unwrap_or(100_000),
+            tx_emu: num(b"tx")
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .unwrap_or(0),
+            ty_emu: num(b"ty")
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .unwrap_or(0),
+        }
+    });
+    Some(ChartBgFill::Picture {
+        rid,
+        stretch_rect,
+        tile,
+    })
 }
 
 /// `c:chart/c:title/c:tx/c:rich`'s own concatenated `a:p/a:r/a:t` run
@@ -1205,9 +1271,82 @@ mod tests {
             Some(ChartBgFill::Picture {
                 rid: "rId3".to_string(),
                 stretch_rect: [0, 0, 0, 0],
+                tile: None,
             })
         );
         assert_eq!(chart.plot_area_bg, None);
+    }
+
+    /// `Test_Examples/pptx/poi_chart-texture-bg.pptx`'s own
+    /// `ppt/charts/chart1.xml` `c:chartSpace/c:spPr`, verbatim: the
+    /// `a:blipFill` authors `a:tile`, not `a:stretch`.
+    ///
+    /// Pins the distinction that actually drives the pixels: `tile` must
+    /// come back `Some` with ECMA's own 100% default preserved from the
+    /// authored `sx`/`sy`, and `stretch_rect` must stay at its all-zero
+    /// default rather than being read as "stretch to the fill area". The
+    /// two branches are mutually exclusive, and treating this file's
+    /// `a:tile` as a stretch is exactly the bug this test exists to keep
+    /// fixed — one 128px tile magnified ~5x across the chart frame
+    /// instead of repeating at a 164px period.
+    #[test]
+    fn parse_chart_space_reads_the_texture_bg_fixtures_authored_tile() {
+        let xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart><c:spPr><a:blipFill><a:blip r:embed="rId3"/><a:tile tx="0" ty="0" sx="100000" sy="100000" flip="none" algn="tl"/></a:blipFill><a:ln w="28575"><a:solidFill><a:schemeClr val="accent1"><a:lumMod val="75000"/></a:schemeClr></a:solidFill></a:ln><a:effectLst/></c:spPr></c:chartSpace>"#;
+        let tree = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
+        let chart = parse_chart_space(&tree).expect("real fixture must parse");
+        assert_eq!(
+            chart.chart_space_bg,
+            Some(ChartBgFill::Picture {
+                rid: "rId3".to_string(),
+                stretch_rect: [0, 0, 0, 0],
+                tile: Some(BgTileInfo {
+                    sx_pct1000: 100_000,
+                    sy_pct1000: 100_000,
+                    tx_emu: 0,
+                    ty_emu: 0,
+                }),
+            })
+        );
+    }
+
+    /// Every `a:tile` attribute is optional; each falls back to ECMA's
+    /// own stated default independently (`sx`/`sy` -> 100%, `tx`/`ty` ->
+    /// 0), and a non-default authored value is carried through verbatim
+    /// rather than being normalized. A bare `<a:tile/>` must still read
+    /// as a tile — "tile at native size", not as an absent fill mode that
+    /// would silently fall back to the stretch path.
+    #[test]
+    fn parse_chart_space_tile_defaults_each_attribute_independently() {
+        let one = |tile_attrs: &str| {
+            let xml = format!(
+                r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart><c:spPr><a:blipFill><a:blip r:embed="rId1"/><a:tile {tile_attrs}/></a:blipFill></c:spPr></c:chartSpace>"#
+            );
+            let tree = RawTree::parse(xml.as_bytes(), &XmlLimits::default()).expect("parses");
+            match parse_chart_space(&tree).expect("parses").chart_space_bg {
+                Some(ChartBgFill::Picture { tile, .. }) => tile,
+                other => panic!("expected a picture fill, got {other:?}"),
+            }
+        };
+        assert_eq!(
+            one(""),
+            Some(BgTileInfo {
+                sx_pct1000: 100_000,
+                sy_pct1000: 100_000,
+                tx_emu: 0,
+                ty_emu: 0,
+            }),
+            "a bare <a:tile/> is still a tile, at ECMA's own defaults"
+        );
+        assert_eq!(
+            one(r#"sx="50000" ty="914400""#),
+            Some(BgTileInfo {
+                sx_pct1000: 50_000,
+                sy_pct1000: 100_000,
+                tx_emu: 0,
+                ty_emu: 914_400,
+            }),
+            "authored attributes carry through; absent ones default alone"
+        );
     }
 
     #[test]
@@ -1233,6 +1372,7 @@ mod tests {
             Some(ChartBgFill::Picture {
                 rid: "rId9".to_string(),
                 stretch_rect: [1000, -2000, 3000, 4000],
+                tile: None,
             })
         );
     }

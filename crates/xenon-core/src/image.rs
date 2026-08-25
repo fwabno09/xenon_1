@@ -79,7 +79,15 @@ fn to_image_crop(src_rect: SrcRect, grayscale: bool) -> ImageCrop {
 /// copy) — a plain field-by-field copy, since both types already agree
 /// on units (Pct1000 for `sx`/`sy`, EMU for `tx`/`ty`); nothing to
 /// convert, only the crate boundary to cross.
-fn to_bg_tile_info(info: BgTileInfo) -> RasterBgTileInfo {
+///
+/// `pub(crate)`, not private: `crate::render::
+/// resolve_slide_chart_background_images` needs the identical conversion
+/// for a chart's own `c:chartSpace`/`c:plotArea` `a:tile` — a third
+/// authoring site neither of this module's own readers can see, since a
+/// chart frame never becomes a `p:sp` — and reuses this one function
+/// rather than hand-rolling a second field-by-field copy that could
+/// silently drift from it.
+pub(crate) fn to_bg_tile_info(info: BgTileInfo) -> RasterBgTileInfo {
     RasterBgTileInfo {
         sx_pct1000: info.sx_pct1000,
         sy_pct1000: info.sy_pct1000,
@@ -799,6 +807,13 @@ pub(crate) fn fill_rect_as_crop(fill_rect: [i32; 4]) -> Option<ImageCrop> {
         r_pct1000,
         b_pct1000,
         grayscale: false,
+        // `a:stretch/a:fillRect` and `a:tile` are ECMA's own mutually
+        // exclusive `EG_FillModeProperties` branches, so a fill that got
+        // this far authored a stretch and has no tile by construction.
+        // Callers that read both (`crate::render::
+        // resolve_slide_chart_background_images`) set `tile` on the
+        // returned crop themselves.
+        tile: None,
     })
 }
 
