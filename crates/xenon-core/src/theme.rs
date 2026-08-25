@@ -195,11 +195,19 @@
 //! wraps legacy `a:shade` in them, and skipping them silently turns a
 //! linear-light `a:shade` into a visibly wrong color (see
 //! `xenon_layout::color`'s module docs). A transform-child element
-//! outside those eleven (`a:satOff`, `a:hueOff`, `a:comp`, `a:gray`,
+//! outside those (`a:comp`, `a:gray`, `a:inv`,
 //! `a:red`/`a:redMod`/`a:redOff` and the green/blue equivalents â€” real
 //! ECMA-376 elements, just outside v0.1's documented math) is still
 //! silently skipped by [`color_transform_ops`], not diagnosed: a
 //! documented scope gap, not a parse failure.
+//!
+//! `a:hueOff`/`a:satOff` used to sit on that skipped list. They came off
+//! it because they are not a rarity: a SmartArt diagram gives each node
+//! its own colour by offsetting ONE theme slot, so on
+//! `poi_smartart-simple` two of three circles are `accent4` and what
+//! makes one of them mint green is `a:hueOff val="6533927"`, a 108.9
+//! degree rotation. Skipping it did not desaturate the colour slightly;
+//! it left the circle orange.
 
 use xenon_layout::color::{
     apply_color_transforms, ColorTransformOp, ResolvedColor, ResolvedGradientStop,
@@ -649,9 +657,9 @@ pub(crate) fn color_ref_in(text: &str) -> Option<FillRef> {
 /// Scan the inner content of one color element's exact byte span
 /// (`text[tag_start..tag_end]`, e.g. `<a:schemeClr val="accent1">
 /// <a:lumMod val="60000"/></a:schemeClr>`) for its direct transform-
-/// element children, in document order, mapping the nine LR-A2 op names
-/// to [`ColorTransformOp`]. A child element outside that documented nine
-/// (`a:satOff`, `a:hueOff`, `a:gamma`, â€¦) is skipped, not diagnosed â€” see
+/// element children, in document order, mapping the LR-A2 op names to
+/// [`ColorTransformOp`]. A child element outside that documented set
+/// (`a:comp`, `a:gray`, `a:red`, â€¦) is skipped, not diagnosed â€” see
 /// the module docs' scope note. Self-closing color elements (no
 /// children at all, e.g. `<a:srgbClr val="FF0000"/>`) return empty.
 fn color_transform_ops(text: &str, tag_start: usize, tag_end: usize) -> Vec<ColorTransformOp> {
@@ -704,7 +712,9 @@ fn color_transform_ops(text: &str, tag_start: usize, tag_end: usize) -> Vec<Colo
                 "lumMod" => Some(ColorTransformOp::LumMod(v)),
                 "lumOff" => Some(ColorTransformOp::LumOff(v)),
                 "satMod" => Some(ColorTransformOp::SatMod(v)),
+                "satOff" => Some(ColorTransformOp::SatOff(v)),
                 "hueMod" => Some(ColorTransformOp::HueMod(v)),
+                "hueOff" => Some(ColorTransformOp::HueOff(v)),
                 _ => None,
             };
             if let Some(op) = op {
@@ -781,7 +791,9 @@ pub(crate) fn color_transform_ops_from_children(
             b"lumMod" => Some(ColorTransformOp::LumMod(v)),
             b"lumOff" => Some(ColorTransformOp::LumOff(v)),
             b"satMod" => Some(ColorTransformOp::SatMod(v)),
+            b"satOff" => Some(ColorTransformOp::SatOff(v)),
             b"hueMod" => Some(ColorTransformOp::HueMod(v)),
+            b"hueOff" => Some(ColorTransformOp::HueOff(v)),
             _ => None,
         };
         if let Some(op) = op {
