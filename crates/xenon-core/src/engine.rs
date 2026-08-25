@@ -711,6 +711,16 @@ fn transaction_result_json(ops: &[TxnOp], dirty_parts: Vec<String>) -> String {
     )
 }
 
+/// The `changeset_version` field [`changeset_json`] emits: one constant,
+/// mirroring [`crate::model_view::MODELVIEW_VERSION`] and [`crate::
+/// timeline::IR_VERSION`]'s own "define once, interpolate everywhere"
+/// posture, and the exact value SPEC-18's REL-REQ-8 (`specs/spec18.tex`
+/// line 16) means by "changeset" in "schema versions (report/ModelView/IR/
+/// changeset) ... are printed by `xenon version`". Bump alongside any
+/// change to the `touches`/`structure`/`record_count` shape
+/// [`changeset_json`] builds.
+pub(crate) const CHANGESET_VERSION: &str = "0.1";
+
 /// [`Engine::last_changeset_json`]'s JSON body: a direct, hand-rolled
 /// projection of [`ChangeSet`]'s own public accessors ([`ChangeSet::touches`],
 /// [`ChangeSet::structure`], [`ChangeSet::record_count`]) — every string
@@ -804,7 +814,7 @@ fn changeset_json(cs: &ChangeSet) -> String {
         })
         .collect();
     format!(
-        "{{\"changeset_version\":\"0.1\",\"touches\":[{}],\"structure\":[{}],\"record_count\":{}}}",
+        "{{\"changeset_version\":\"{CHANGESET_VERSION}\",\"touches\":[{}],\"structure\":[{}],\"record_count\":{}}}",
         touches.join(","),
         structure.join(","),
         cs.record_count()
@@ -1422,8 +1432,13 @@ impl Engine {
     fn model_view_meta(&self) -> String {
         let (cx, cy) = self.slide_size_emu();
         let slide_count = self.slide_count();
+        // `crate::model_view::MODELVIEW_VERSION`, not a sixth independent
+        // `"0.1"` literal -- see that constant's own doc comment (SPEC-18
+        // REL-REQ-8) for why every `modelview_version`-carrying response
+        // (this one included) shares one source.
+        let modelview_version = crate::model_view::MODELVIEW_VERSION;
         format!(
-            "{{\"modelview_version\":\"0.1\",\"kind\":\"meta\",\"slide_count\":{slide_count},\
+            "{{\"modelview_version\":\"{modelview_version}\",\"kind\":\"meta\",\"slide_count\":{slide_count},\
              \"slide_size_emu\":{{\"cx\":{cx},\"cy\":{cy}}}}}"
         )
     }

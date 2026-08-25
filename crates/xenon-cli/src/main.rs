@@ -812,22 +812,49 @@ fn main() -> ExitCode {
     }
 }
 
-/// CLI-REQ-6: "prints engine + schema versions triple". Only the engine
-/// half of that triple is meaningful yet. `xenon schema` (landed this run,
-/// see this module's top-of-file doc comment) makes CLI-REQ-10 no longer
-/// *entirely* unimplemented, but it publishes exactly one kind (`error`,
-/// version `0.1`, [`xenon_core::error::ERROR_SCHEMA_VERSION`]) of the
-/// seven SPEC-11/CLI-REQ-10 name -- there is no single "schema version"
-/// that would honestly describe six unpublished kinds and one published
-/// one at once, so this still prints the crate version alone rather than
-/// invent a triple-wide number nothing coherent backs. `xenon schema
-/// --kind error` is where a caller who wants the one real version number
-/// finds it (inside the document itself, `properties.error_version`).
+/// SPEC-18 REL-REQ-8 (`specs/spec18.tex` line 16): "schema versions
+/// (report/ModelView/IR/changeset) evolve per their own rules and are
+/// printed by `xenon version`." Until this run that half of the sentence
+/// was simply not true: `run_version` printed the engine version and
+/// nothing else (see this doc comment's own prior text, kept below for the
+/// record of what changed and why). The four values REL-REQ-8 asks for
+/// were not missing from the workspace -- [`xenon_core::schema::
+/// SCHEMA_VERSIONS`]'s own doc comment traces each one to the exact
+/// constant its emitter already stamps into real documents -- `xenon
+/// version` simply never read them. This is that wiring.
+///
+/// **Format, and the open question it does not resolve.** REL-REQ-8 says
+/// only that the four values must be *printed*; it gives no shape. A
+/// `key=value, key=value` line keeps the four names next to their values
+/// without inventing a JSON envelope this command does not otherwise
+/// emit -- `xenon-core::schema::SCHEMA_KINDS`'s own `"version"` row still
+/// correctly reports no JSON document exists for this command; only its
+/// stale "one human-readable line" phrasing needed updating (see that
+/// row's own comment, adjusted in the same change as this function).
+/// `specs/spec11.tex`'s CLI-REQ-6 separately asks `--version` to print an
+/// "engine + schema versions triple" -- three values, not REL-REQ-8's four
+/// -- and CLI-REQ-10 names a still-different six-kind schema list; this
+/// function does not attempt to reconcile either against REL-REQ-8, for
+/// the same reason [`xenon_core::schema::SchemaVersions`]'s own doc
+/// comment gives: three specs already disagree with each other here
+/// (`docs/Gaps.md`'s spec18/REL-REQ-8 entry), and picking a winner is a
+/// spec-reconciliation decision, not this wiring task's to make silently.
+/// What changed here is narrowly REL-REQ-8's own sentence: the four named
+/// schema versions are now genuinely printed, by their own real constants,
+/// every time `xenon version` runs.
+///
+/// **What this still does not print**: [`xenon_core::error::
+/// ERROR_SCHEMA_VERSION`] (the one schema `xenon schema` actually
+/// publishes as a document) is not one of REL-REQ-8's four named kinds --
+/// `xenon schema --kind error` remains where a caller finds that number,
+/// unchanged from before this run.
 fn run_version() -> ExitCode {
+    let v = xenon_core::schema::SCHEMA_VERSIONS;
+    println!("xenon {}", env!("CARGO_PKG_VERSION"));
     println!(
-        "xenon {} (engine version only; run `xenon schema --kind error` for the one \
-         published JSON schema, see CLI-REQ-10)",
-        env!("CARGO_PKG_VERSION")
+        "schema versions (REL-REQ-8): report={}, modelview={}, ir={}, changeset={} \
+         (run `xenon schema --kind error` for the one published JSON schema, see CLI-REQ-10)",
+        v.report, v.modelview, v.ir, v.changeset
     );
     ExitCode::SUCCESS
 }

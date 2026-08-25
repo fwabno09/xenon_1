@@ -110,6 +110,7 @@
 //! order for us).
 
 use crate::error::{json_string, XnCode, ERROR_SCHEMA_VERSION};
+use xenon_verify::report::REPORT_VERSION;
 
 /// Whether this build can hand a caller the named schema document.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,10 +244,11 @@ pub const SCHEMA_KINDS: &[SchemaEntry] = &[
         id: "version-0.1.schema.json",
         cited_by: "CLI-REQ-6; CLI-REQ-10",
         status: SchemaStatus::Unpublished {
-            reason: "`xenon version` prints one human-readable line and no JSON \
-                     document at all -- CLI-REQ-6's \"engine + schema versions triple\" \
-                     has no schema half to report, which is this very table's own \
-                     subject, so there is no shape to publish a schema for",
+            reason: "`xenon version` prints human-readable text (as of REL-REQ-8's own \
+                     wiring, the engine version plus the four SchemaVersions fields) and \
+                     no JSON document at all -- CLI-REQ-6's \"engine + schema versions \
+                     triple\" has no schema half to report, which is this very table's \
+                     own subject, so there is no shape to publish a schema for",
         },
     },
     SchemaEntry {
@@ -388,6 +390,61 @@ pub fn error_schema_json() -> String {
     out.push_str(",\"details\":{\"type\":\"object\"}}}");
     out
 }
+
+// ---------------------------------------------------------------------
+// REL-REQ-8 schema versions ("what does `xenon version` print")
+// ---------------------------------------------------------------------
+
+/// SPEC-18 REL-REQ-8 (`specs/spec18.tex` line 16), quoted in full because
+/// this struct's four fields are exactly its own list, in its own order:
+/// "schema versions (report/ModelView/IR/changeset) evolve per their own
+/// rules and are printed by `xenon version`."
+///
+/// Each field is the same `&'static str` its own emitter already
+/// interpolates into every real document of that kind, not a value
+/// invented for this struct: `report` is [`xenon_verify::report::
+/// REPORT_VERSION`] ([`xenon_verify::report::Report::to_json_string`]'s
+/// own `report_version` field, reached from this crate through
+/// [`crate::engine::Engine::verify`]); `modelview` is [`crate::model_view::
+/// MODELVIEW_VERSION`] (every `model_view` response's `modelview_version`
+/// field); `ir` is [`crate::timeline::IR_VERSION`] (`compile_timeline`'s
+/// `ir_version` field); `changeset` is [`crate::engine::CHANGESET_VERSION`]
+/// (`apply_transaction`'s `changeset_version` field). Reading each value
+/// through the same constant its emitter uses — rather than copying today's
+/// `"0.1"` four times into this struct's own definition — is what keeps a
+/// future per-schema version bump from silently leaving `xenon version`
+/// reporting a stale number: the bump happens at the one definition site
+/// each emitter already depends on, and this struct moves with it for
+/// free.
+///
+/// **Scope, stated precisely.** This struct answers REL-REQ-8 alone.
+/// `specs/spec11.tex`'s CLI-REQ-6 (`--version` prints "engine + schema
+/// versions triple") and CLI-REQ-10 (a six-kind list adding `lossreport`/
+/// `frames-metadata`/`version` to REL-REQ-8's four) each describe a
+/// different-shaped answer to a related but distinct question, already
+/// catalogued as disagreeing with each other and with REL-REQ-8
+/// (`docs/Gaps.md`'s spec18/REL-REQ-8 entry). Resolving that three-way
+/// disagreement is not this struct's job; it implements the one sentence
+/// quoted above, verbatim, and no more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SchemaVersions {
+    pub report: &'static str,
+    pub modelview: &'static str,
+    pub ir: &'static str,
+    pub changeset: &'static str,
+}
+
+/// The live answer — see [`SchemaVersions`]'s own doc comment for where
+/// each field comes from. `xenon-cli`'s `run_version` prints this directly
+/// (`xenon-cli` may only see `xenon-core` per the ARCH-REQ-1 layer check,
+/// so this is also this workspace's only route from `xenon_verify::report::
+/// REPORT_VERSION` to the CLI without widening that edge set).
+pub const SCHEMA_VERSIONS: SchemaVersions = SchemaVersions {
+    report: REPORT_VERSION,
+    modelview: crate::model_view::MODELVIEW_VERSION,
+    ir: crate::timeline::IR_VERSION,
+    changeset: crate::engine::CHANGESET_VERSION,
+};
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -544,5 +601,41 @@ mod tests {
     #[test]
     fn error_schema_json_is_deterministic() {
         assert_eq!(error_schema_json(), error_schema_json());
+    }
+
+    // ---------------- SCHEMA_VERSIONS (REL-REQ-8) ----------------
+
+    /// Each [`SchemaVersions`] field must track its own kind's live
+    /// constant, not a value that happens to match it today. All four
+    /// constants currently read `"0.1"`, so this test cannot catch a
+    /// same-day field *swap* between them (comparing two `"0.1"`s the
+    /// wrong way round still passes) -- what it does catch is *drift*:
+    /// if [`SCHEMA_VERSIONS`] ever stopped reading
+    /// [`crate::timeline::IR_VERSION`] directly (say, a hardcoded `"0.1"`
+    /// literal substituted in by mistake), the next real bump to
+    /// `IR_VERSION` alone would leave `SCHEMA_VERSIONS.ir` silently stale,
+    /// and this comparison -- against the constant itself, not against a
+    /// second `"0.1"` literal -- is what would fail and say so.
+    #[test]
+    fn schema_versions_fields_are_each_wired_to_their_own_kinds_constant() {
+        assert_eq!(SCHEMA_VERSIONS.report, REPORT_VERSION);
+        assert_eq!(SCHEMA_VERSIONS.modelview, crate::model_view::MODELVIEW_VERSION);
+        assert_eq!(SCHEMA_VERSIONS.ir, crate::timeline::IR_VERSION);
+        assert_eq!(SCHEMA_VERSIONS.changeset, crate::engine::CHANGESET_VERSION);
+    }
+
+    /// The real, current value of all four (SPEC-18 REL-REQ-8's own
+    /// "printed by `xenon version`" sentence is only satisfied if these are
+    /// non-empty, real version strings, not e.g. an accidentally-empty
+    /// default). Every v0.1 schema shares `"0.1"` today; this pins that
+    /// fact so a silent drift in any one of the four constants is caught
+    /// here, at the one place all four are gathered, rather than only in
+    /// each constant's own separate module.
+    #[test]
+    fn schema_versions_are_the_real_v0_1_value_today() {
+        assert_eq!(SCHEMA_VERSIONS.report, "0.1");
+        assert_eq!(SCHEMA_VERSIONS.modelview, "0.1");
+        assert_eq!(SCHEMA_VERSIONS.ir, "0.1");
+        assert_eq!(SCHEMA_VERSIONS.changeset, "0.1");
     }
 }
