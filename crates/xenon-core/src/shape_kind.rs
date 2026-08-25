@@ -1024,14 +1024,27 @@ fn cust_geom_kind_at_arc_step(
     // box is normal, not an error -- every preset written out as
     // `custGeom` omits it, its points being guide references already
     // living in the shape's own EMU space.
+    // **The two axes default INDEPENDENTLY.** ECMA declares `w` and `h`
+    // as separate optional attributes of `<a:path>`; neither one's
+    // absence says anything about the other. This used to require BOTH
+    // to be present and positive and otherwise fall back to the shape
+    // extent for both, which silently discarded a declared axis whenever
+    // its sibling was missing.
+    //
+    // Real fixture: `Test_Examples/pptx/poi_ArtisticEffectSample.pptx`'s
+    // `slideLayout2.xml` shape "bk object 37" -- a vertical rule authored
+    // `<a:path h="1146810">` with no `w` at all, drawing `moveTo 0,0` ->
+    // `lnTo 0,1146416` inside a shape 567103 EMU tall. Dropping the
+    // declared `h` divided that y by 567103 instead of 1146810 and drew
+    // the rule 2.02x too long (measured 119px against PowerPoint's 60).
     let resolve_box = |tag: usize| -> Option<(i64, i64)> {
-        let (w, h) = match (
-            extract_own_attr(text, tag, "w").and_then(|v| v.parse::<i64>().ok()),
-            extract_own_attr(text, tag, "h").and_then(|v| v.parse::<i64>().ok()),
-        ) {
-            (Some(pw), Some(ph)) if pw > 0 && ph > 0 => (pw, ph),
-            _ => ext_emu,
+        let axis = |name: &str, fallback: i64| -> i64 {
+            extract_own_attr(text, tag, name)
+                .and_then(|v| v.parse::<i64>().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(fallback)
         };
+        let (w, h) = (axis("w", ext_emu.0), axis("h", ext_emu.1));
         (w > 0 && h > 0).then_some((w, h))
     };
 
@@ -1278,11 +1291,25 @@ fn cust_geom_kind_at_arc_step(
     if contours.is_empty() || pts.len() > CUSTOM_POLYGON_MAX_POINTS {
         return None;
     }
-    // A shape whose *only* contour is a 2-vertex line has no area at all;
-    // that is the pre-existing `< 3 points` rejection, kept so a
-    // degenerate single-sub-path freeform still falls back to `Rect`
-    // rather than painting a hairline where a box used to be.
-    if contours.len() == 1 && contours[0].len < 3 {
+    // A shape whose *only* contour is a 2-vertex line has no AREA -- but
+    // it does have LENGTH, and a stroked line segment is exactly what
+    // real PowerPoint paints for one. `flush!` above already drops every
+    // contour shorter than 2 vertices, so `len < 3` here means precisely
+    // `len == 2`: reject it only when nothing could be painted from it at
+    // all, i.e. when its own sub-path suppressed its stroke
+    // (`<a:path stroke="0">`), leaving an arealess, strokeless figure.
+    //
+    // This rejection used to be unconditional, on the reasoning that a
+    // degenerate freeform should keep the honest `Rect` fallback "rather
+    // than painting a hairline where a box used to be". For a *filled*
+    // degenerate path that holds. For a stroked one it inverts the
+    // error: `Test_Examples/pptx/lo_sd_cshapes.pptx` slide1's `line`,
+    // `lineInv` and `straightConnector1` are each one `<a:path>` of
+    // `moveTo l,t` + `lnTo r,b` with no `stroke` attribute (so stroked by
+    // ECMA default), and PowerPoint paints each as a thin diagonal --
+    // measured 7% of the shape box inked. The `Rect` fallback painted a
+    // solid 42x42 filled square over all three.
+    if contours.len() == 1 && contours[0].len < 3 && !contours[0].stroke {
         return None;
     }
 
@@ -3519,6 +3546,37 @@ mod tests {
         assert_eq!(pts[2], (0, 59_401));
     }
 
+    /// A single `<a:path>` of `moveTo` + `lnTo`, stroked (no `stroke`
+    /// attribute, so stroked by ECMA default): one open 2-vertex contour,
+    /// which paints as the line segment PowerPoint paints -- not as the
+    /// shape's bounding box.
+    ///
+    /// Transcribed from `Test_Examples/pptx/lo_sd_cshapes.pptx` slide1's
+    /// `line` shape, whose geometry is exactly this. `lineInv` and
+    /// `straightConnector1` on the same slide are the same pattern. All
+    /// three painted a solid 42x42 filled square where the PowerPoint
+    /// export paints a thin diagonal (7% of the box inked).
+    #[test]
+    fn cust_geom_kind_keeps_a_stroked_two_vertex_path_as_a_line() {
+        let bag = bag_with(
+            br#"<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l="0" t="0" r="0" b="0"/><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="10"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
+        );
+        let (pts, contours) = unwrap_polygon(
+            cust_geom_kind(&bag, (914_400, 914_400)),
+            "a stroked two-vertex line",
+        );
+        assert_eq!(contours.len(), 1, "one sub-path, one contour");
+        assert_eq!(contours[0].len, 2, "both authored vertices survive");
+        assert!(
+            !contours[0].closed,
+            "no a:close was authored, so stroking must not draw a closing \
+             edge back to the start"
+        );
+        assert!(contours[0].stroke, "stroked by ECMA default");
+        assert_eq!(pts[0], (0, 0));
+        assert_eq!(pts[1], (100_000, 100_000));
+    }
+
     /// The aascu layout's "Freeform 7" pattern: an UNCLOSED path (no
     /// `a:close`, last point differs from the first) -- accepted, all 4
     /// authored vertices kept, filled via the implicit close.
@@ -3540,8 +3598,11 @@ mod tests {
     }
 
     /// Out-of-scope custom geometry stays on the honest `Rect` fallback
-    /// (`None` here): curve ops, a second sub-path, and a degenerate
-    /// (< 3 distinct vertices) path.
+    /// (`None` here): unrecognised ops, malformed curve/arc operands, an
+    /// unparseable `fill`/`stroke` attribute, and a lone 2-vertex contour
+    /// that is not stroked (no area AND no outline). A 2-vertex contour
+    /// that IS stroked is a line segment and now resolves -- see
+    /// [`cust_geom_kind_keeps_a_stroked_two_vertex_path_as_a_line`].
     ///
     /// A missing `<a:path w= h=>` box is deliberately **not** in this
     /// list any more: ECMA marks those attributes optional and every
@@ -3618,10 +3679,18 @@ mod tests {
         );
         assert_eq!(cust_geom_kind(&bad_stroke, (914400, 914400)), None, "unknown stroke boolean");
 
-        let degenerate = bag_with(
-            br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="10"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
+        // A single 2-vertex contour that cannot be stroked either has
+        // neither area nor length: nothing to paint, so the honest `Rect`
+        // fallback stands. Its stroked sibling does NOT belong here -- see
+        // `cust_geom_kind_keeps_a_stroked_two_vertex_path_as_a_line`.
+        let degenerate_unstrokable = bag_with(
+            br#"<a:custGeom><a:pathLst><a:path w="10" h="10" stroke="0"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="10"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
         );
-        assert_eq!(cust_geom_kind(&degenerate, (914400, 914400)), None, "fewer than 3 vertices");
+        assert_eq!(
+            cust_geom_kind(&degenerate_unstrokable, (914400, 914400)),
+            None,
+            "2 vertices and stroke=\"0\": no area and no outline either"
+        );
 
         let no_cust_geom = bag_with(br#"<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>"#);
         assert_eq!(cust_geom_kind(&no_cust_geom, (914400, 914400)), None, "no custGeom at all");
@@ -4111,6 +4180,46 @@ mod tests {
         // With no extent to fall back to there is no coordinate space at
         // all, so the shape honestly degrades instead of dividing by zero.
         assert_eq!(cust_geom_kind(&bag, (0, 0)), None);
+    }
+
+    /// **`w` and `h` default independently.** One declared axis must
+    /// survive its sibling's absence: ECMA has them as two separate
+    /// optional attributes, and requiring both meant a `<a:path h="...">`
+    /// with no `w` silently threw the declared `h` away and measured y
+    /// against the shape extent instead.
+    ///
+    /// Real fixture: `poi_ArtisticEffectSample.pptx`'s `slideLayout2.xml`
+    /// "bk object 37", a vertical rule authored `<a:path h="1146810">`
+    /// drawing to `y="1146416"` inside a shape 567103 EMU tall. Losing
+    /// the `h` drew it 2.02x too long.
+    #[test]
+    fn cust_geom_kind_defaults_each_path_box_axis_on_its_own() {
+        // `h` declared, `w` absent: y must divide by 200 (declared), x by
+        // 10 (the shape's own width).
+        let h_only = bag_with(
+            br#"<a:custGeom><a:pathLst><a:path h="200"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="100"/></a:lnTo><a:lnTo><a:pt x="0" y="200"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
+        );
+        let (pts, len) = unwrap_single(cust_geom_kind(&h_only, (10, 20)), "h declared, w absent");
+        assert_eq!(len, 3);
+        assert_eq!(pts[0], (0, 0));
+        assert_eq!(
+            pts[1],
+            (100_000, 50_000),
+            "x against the shape width, y against the DECLARED h"
+        );
+        assert_eq!(pts[2], (0, 100_000));
+
+        // The mirror image: `w` declared, `h` absent.
+        let w_only = bag_with(
+            br#"<a:custGeom><a:pathLst><a:path w="200"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="100" y="10"/></a:lnTo><a:lnTo><a:pt x="200" y="0"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
+        );
+        let (pts, len) = unwrap_single(cust_geom_kind(&w_only, (20, 10)), "w declared, h absent");
+        assert_eq!(len, 3);
+        assert_eq!(
+            pts[1],
+            (50_000, 100_000),
+            "x against the DECLARED w, y against the shape height"
+        );
     }
 
     /// `a:avLst` supplies the adjust values `a:gdLst` formulas consume,

@@ -10979,9 +10979,9 @@ fn b9_guide_evaluator_resolves_the_predicted_custom_polygons_on_cshapes() {
         .filter(|(_, k)| matches!(k, xenon_raster::scene::PathKind::CustomPolygon { .. }))
         .count();
     assert_eq!(
-        polygons, 168,
-        "168 of this file's 186 `a:custGeom` shapes resolve to a real \
-         outline. The 18 that do not are ALL bounded by the two declared \
+        polygons, 171,
+        "171 of this file's 186 `a:custGeom` shapes resolve to a real \
+         outline. The 15 that do not are ALL bounded by the two declared \
          vertex/contour capacities and by nothing else, which was \
          measured rather than assumed: raising \
          CUSTOM_POLYGON_MAX_POINTS/CUSTOM_POLYGON_MAX_CONTOURS from \
@@ -10991,6 +10991,14 @@ fn b9_guide_evaluator_resolves_the_predicted_custom_polygons_on_cshapes() {
          out-of-line vertex storage this fixed-capacity `Copy` \
          representation cannot express at all. No shape is held back by \
          an unimplemented op or an unresolvable guide name any more.\n\
+         \n\
+         168 -> 171 was one explained step: a single `<a:path>` of \
+         `moveTo` + `lnTo` that is STROKED is a line segment, not a \
+         degenerate fill, so it no longer takes the `Rect` fallback: \
+         `line`, `lineInv` and `straightConnector1`, which had each \
+         been painting a solid filled square over PowerPoint's own \
+         thin diagonal. An unstroked one has neither area nor outline \
+         and still falls back.\n\
          \n\
          Getting here from the previous 110 was: `a:arcTo` (the largest  \
          block), the `at2` guide op, the `wd32` built-in, and routing a \
