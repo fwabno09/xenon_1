@@ -11402,3 +11402,102 @@ fn real_world_poi_highlight_test_case_paints_highlight_boxes_in_a_table_cell_and
         );
     }
 }
+
+/// `Test_Examples/pptx/poi_table_test2.pptx` slide1's "dolor sit" cell
+/// (row 1, grid column 3, `gridSpan="2"`) authors three edge lines in its
+/// own `a:tcPr`: `a:lnL w="76200"`, `a:lnR w="38100"` and
+/// `a:lnB w="38100"`, all `accent2` + `lumMod 75000` -> `#C55A11`.
+///
+/// **Measured before the fix: not one pixel of that colour on the slide.**
+/// Two independent bugs in the grid-boundary walk hid every one of them:
+///
+///  1. each boundary was segmented only by merge spans and then only the
+///     segment's FIRST cell was asked about it (a hardcoded column 0 for
+///     horizontal boundaries), so a line authored on row 1 of a boundary
+///     that runs uninterrupted from row 0 was never consulted;
+///  2. the cell across a boundary was probed at raw index `i-1`, which for
+///     a spanned cell is an `hMerge` placeholder carrying an empty
+///     `a:tcPr` -- the authoring lives on the span's origin cell.
+///
+/// Both had to be fixed for any of these three lines to appear, which is
+/// why this test asserts all three edges rather than just "some orange".
+/// The exact per-edge widths are the part that discriminates a real
+/// per-edge read from one blanket border: `76200 EMU` is 8 px at this
+/// scale and `38100` is 4 px, and PowerPoint's own export has exactly
+/// that 8/4 split.
+#[test]
+fn real_world_poi_table_test2_paints_a_spanned_cells_own_three_tcpr_edge_lines() {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_table_test2.pptx") else {
+        return;
+    };
+    let names = slide_part_names(&open_package(&bytes));
+    let slide1 = &names[0];
+    let png = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png);
+    assert_eq!((w, h), (1280, 720));
+
+    let is_border = |x: u32, y: u32| {
+        let i = ((y * w + x) * 4) as usize;
+        pixels[i] == 0xC5 && pixels[i + 1] == 0x5A && pixels[i + 2] == 0x11
+    };
+
+    // Every run of border pixels along the row through the middle of the
+    // cell: expected to be exactly two, the thick lnL and the thin lnR.
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    let mut run_start: Option<u32> = None;
+    for x in 0..w {
+        match (is_border(x, 150), run_start) {
+            (true, None) => run_start = Some(x),
+            (false, Some(s)) => {
+                runs.push((s, x - s));
+                run_start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(s) = run_start {
+        runs.push((s, w - s));
+    }
+    assert_eq!(
+        runs.len(),
+        2,
+        "expected exactly the cell's own lnL and lnR crossing y=150, got {runs:?} \
+         (pre-fix this was empty -- all three lines were dropped)"
+    );
+    let (lnl_x, lnl_w) = runs[0];
+    let (lnr_x, lnr_w) = runs[1];
+    assert!(
+        lnl_x.abs_diff(636) <= 1,
+        "lnL must land on the cell's own left boundary, where PowerPoint puts it \
+         (x=636), got {lnl_x}"
+    );
+    assert!(
+        lnr_x.abs_diff(863) <= 1,
+        "lnR must land on the SPANNED cell's real right boundary (x=863) -- \
+         probing the hMerge placeholder one column left is exactly the bug this \
+         pins, got {lnr_x}"
+    );
+    assert!(
+        (7..=9).contains(&lnl_w),
+        "lnL authors w=76200 EMU = 8px; a blanket border would make both edges \
+         equal, got lnL={lnl_w} lnR={lnr_w}"
+    );
+    assert!(
+        (3..=5).contains(&lnr_w),
+        "lnR authors w=38100 EMU = 4px, half of lnL's, got lnR={lnr_w}"
+    );
+    assert!(
+        lnl_w > lnr_w,
+        "the two edges must keep their own distinct authored widths: \
+         lnL={lnl_w} lnR={lnr_w}"
+    );
+
+    // lnB: a horizontal band under the cell, which the old hardcoded
+    // "column 0" lookup could never have found.
+    let band: Vec<u32> = (170..195).filter(|&y| is_border(700, y)).collect();
+    assert!(
+        (2..=4).contains(&band.len()),
+        "lnB (w=38100 EMU) must paint a ~3px band under the cell at x=700; \
+         PowerPoint's own is rows 180..182. got {band:?}"
+    );
+}

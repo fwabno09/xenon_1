@@ -3606,6 +3606,16 @@ fn table_cell_paint_additions(
         // modelled, ruled straight through every merged cell.
         let mut hidden_v = vec![vec![false; last_v + 1]; row_count.max(1)];
         let mut hidden_h = vec![vec![false; col_count.max(1)]; last_h + 1];
+        // Which ORIGIN cell covers each grid position, as `(row, col,
+        // grid_span, row_span)`. A merged cell occupies several grid
+        // positions but authors its `a:tcPr` exactly once, on its own
+        // origin -- the `hMerge`/`vMerge` placeholders at the positions it
+        // covers carry an empty `a:tcPr`. Probing a boundary's neighbour
+        // by raw index therefore finds a placeholder and reads no border
+        // off it; this map redirects every probe to the origin that
+        // actually holds the authoring.
+        let mut anchor: Vec<Vec<Option<(usize, usize, usize, usize)>>> =
+            vec![vec![None; col_count]; row_count];
         for (row_idx, row) in table.rows.iter().enumerate() {
             for (col_idx, cell) in row.cells.iter().take(col_count).enumerate() {
                 if cell.h_merge || cell.v_merge {
@@ -3621,8 +3631,46 @@ fn table_cell_paint_additions(
                         hidden_h[h][c] = true;
                     }
                 }
+                for r in row_idx..(row_idx + cell.row_span).min(row_count) {
+                    for c in col_idx..(col_idx + cell.grid_span).min(col_count) {
+                        anchor[r][c] = Some((row_idx, col_idx, cell.grid_span, cell.row_span));
+                    }
+                }
             }
         }
+        // One row's own opinion about vertical boundary `i`: the cell to
+        // its left contributes its `a:lnR` **only if `i` is really that
+        // cell's right edge** (`origin_col + grid_span == i`, not
+        // `i - 1 == its index`), and the cell to its right its `a:lnL`
+        // only if `i` is its left edge. Anything else is a boundary
+        // interior to a span, which no cell edge describes.
+        let own_v = |row: usize, i: usize| {
+            let left = match i.checked_sub(1).and_then(|c| anchor[row][c]) {
+                Some((ar, ac, span, _)) if ac + span == i => {
+                    Some((ar, ac, crate::table::CellEdge::Right))
+                }
+                _ => None,
+            };
+            let right = match anchor[row].get(i).copied().flatten() {
+                Some((ar, ac, _, _)) if ac == i => Some((ar, ac, crate::table::CellEdge::Left)),
+                _ => None,
+            };
+            direct_pair(left, right)
+        };
+        // [`own_v`]'s transpose for horizontal boundary `j` at column `c`.
+        let own_h = |j: usize, c: usize| {
+            let above = match j.checked_sub(1).and_then(|r| anchor[r][c]) {
+                Some((ar, ac, _, rspan)) if ar + rspan == j => {
+                    Some((ar, ac, crate::table::CellEdge::Bottom))
+                }
+                _ => None,
+            };
+            let below = match anchor.get(j).and_then(|r| r[c]) {
+                Some((ar, ac, _, _)) if ar == j => Some((ar, ac, crate::table::CellEdge::Top)),
+                _ => None,
+            };
+            direct_pair(above, below)
+        };
 
         for (i, &x) in col_x.iter().enumerate() {
             let edge = if i == 0 {
@@ -3639,16 +3687,9 @@ fn table_cell_paint_additions(
             // here instead skipped every real border on a table
             // styled "No Style, No Grid".
             let style_paint = borders.map_or(Some(GRID_LINE_FALLBACK), |b| b.edge(edge));
-            // The outer verticals are never interrupted by a merge, so
-            // they stay one segment -- byte-identical to what this
-            // emitted before, for every table with no merges at all.
-            if i == 0 || i == last_v || row_count == 0 {
-                let own = direct_pair(
-                    i.checked_sub(1).map(|c| (0, c, crate::table::CellEdge::Right)),
-                    (i < col_count).then_some((0, i, crate::table::CellEdge::Left)),
-                );
+            if row_count == 0 {
                 let Some((paint, width, style)) =
-                    resolve_grid_segment(own, style_paint, grid_line_style)
+                    resolve_grid_segment(None, style_paint, grid_line_style)
                 else {
                     continue;
                 };
@@ -3669,6 +3710,15 @@ fn table_cell_paint_additions(
                 }
                 continue;
             }
+            // Every row is asked about this boundary, not just the first
+            // one in each merge-delimited run: `a:lnL`/`a:lnR` are per
+            // CELL, so one row's thick accent line has to become its own
+            // segment rather than being inherited by -- or, as before,
+            // lost to -- whichever row happened to come first. Rows that
+            // agree coalesce, so a boundary no cell speaks about is still
+            // emitted as the single full-height line it always was.
+            let row_paint =
+                |r: usize| resolve_grid_segment(own_v(r, i), style_paint, grid_line_style);
             let mut r = 0usize;
             while r < row_count {
                 if hidden_v[r][i] {
@@ -3676,20 +3726,22 @@ fn table_cell_paint_additions(
                     continue;
                 }
                 let start = r;
-                while r < row_count && !hidden_v[r][i] {
+                let paint_here = row_paint(start);
+                r += 1;
+                while r < row_count && !hidden_v[r][i] && row_paint(r) == paint_here {
                     r += 1;
                 }
-                let own = direct_pair(
-                    i.checked_sub(1)
-                        .map(|c| (start, c, crate::table::CellEdge::Right)),
-                    (i < col_count).then_some((start, i, crate::table::CellEdge::Left)),
-                );
-                let Some((paint, width, style)) =
-                    resolve_grid_segment(own, style_paint, grid_line_style)
-                else {
+                let Some((paint, width, style)) = paint_here else {
                     continue; // a cell explicitly authors no line here
                 };
-                let id = frame_id.child_key(&format!(":gridv{i}:r{start}"));
+                // The pre-existing id for a boundary that really is one
+                // line, so every table whose boundaries are uniform keeps
+                // the exact ids (and bytes) it already had.
+                let id = if start == 0 && r == row_count {
+                    frame_id.child_key(&format!(":gridv{i}"))
+                } else {
+                    frame_id.child_key(&format!(":gridv{i}:r{start}"))
+                };
                 shapes.push(ResolvedShape {
                     id,
                     transform: Affine2Fx::IDENTITY,
@@ -3721,13 +3773,9 @@ fn table_cell_paint_additions(
             // here instead skipped every real border on a table
             // styled "No Style, No Grid".
             let style_paint = borders.map_or(Some(GRID_LINE_FALLBACK), |b| b.edge(edge));
-            if j == 0 || j == last_h || col_count == 0 {
-                let own = direct_pair(
-                    j.checked_sub(1).map(|r| (r, 0, crate::table::CellEdge::Bottom)),
-                    (j < row_count).then_some((j, 0, crate::table::CellEdge::Top)),
-                );
+            if col_count == 0 {
                 let Some((paint, width, style)) =
-                    resolve_grid_segment(own, style_paint, grid_line_style)
+                    resolve_grid_segment(None, style_paint, grid_line_style)
                 else {
                     continue;
                 };
@@ -3748,6 +3796,10 @@ fn table_cell_paint_additions(
                 }
                 continue;
             }
+            // [`own_v`]'s transpose -- see the vertical loop's own
+            // comment for why every column is asked, not just the first.
+            let col_paint =
+                |c: usize| resolve_grid_segment(own_h(j, c), style_paint, grid_line_style);
             let mut c = 0usize;
             while c < col_count {
                 if hidden_h[j][c] {
@@ -3755,20 +3807,19 @@ fn table_cell_paint_additions(
                     continue;
                 }
                 let start = c;
-                while c < col_count && !hidden_h[j][c] {
+                let paint_here = col_paint(start);
+                c += 1;
+                while c < col_count && !hidden_h[j][c] && col_paint(c) == paint_here {
                     c += 1;
                 }
-                let own = direct_pair(
-                    j.checked_sub(1)
-                        .map(|r| (r, start, crate::table::CellEdge::Bottom)),
-                    (j < row_count).then_some((j, start, crate::table::CellEdge::Top)),
-                );
-                let Some((paint, width, style)) =
-                    resolve_grid_segment(own, style_paint, grid_line_style)
-                else {
+                let Some((paint, width, style)) = paint_here else {
                     continue; // a cell explicitly authors no line here
                 };
-                let id = frame_id.child_key(&format!(":gridh{j}:c{start}"));
+                let id = if start == 0 && c == col_count {
+                    frame_id.child_key(&format!(":gridh{j}"))
+                } else {
+                    frame_id.child_key(&format!(":gridh{j}:c{start}"))
+                };
                 shapes.push(ResolvedShape {
                     id,
                     transform: Affine2Fx::IDENTITY,
