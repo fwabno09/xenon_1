@@ -9986,6 +9986,51 @@ mod build_glyph_runs_wrapping_tests {
     }
 
     #[test]
+    fn build_glyph_runs_substitutes_the_wingdings_o_slash_raw_byte_bullet_as_a_right_pointing_mark(
+    ) {
+        // poi_aptia.pptx slide3's own raw byte 0xD8 under a:buFont
+        // typeface="Wingdings". Real PowerPoint paints a small right-
+        // pointing arrowhead there (measured off the ground-truth render,
+        // see crate::fonts::known_symbol_font_bullet_glyph_substitute);
+        // the bundled-only path was painting a literal slashed oval.
+        let shape_id = ObjectId::from_key("bullet_wingdings_oslash#1");
+        let sz_centipt = 1800;
+        let run = run_with_text(shape_id, 0, 0, "Bulleted text", sz_centipt);
+        let full_width_emu = total_advance(&run.glyphs_emu);
+        let scene = scene_with_shape_width(shape_id, full_width_emu + 1_000_000);
+        let bullets = [ResolvedParagraphBullet {
+            shape_id,
+            paragraph_index: 0,
+            kind: Some(BulletKind::Char("\u{00D8}".to_string())),
+            size: None,
+            font_typeface: Some("Wingdings".to_string()),
+        }];
+        let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &[], &bullets, &scene);
+
+        assert_eq!(glyph_runs.len(), 2, "{glyph_runs:?}");
+        let bullet = &glyph_runs[1].1;
+        assert_eq!(
+            bullet.font_bytes,
+            Some(CARLITO_REGULAR),
+            "no bundled Wingdings face exists and the host-font tier is \
+             disabled by default in this test process: {bullet:?}"
+        );
+        assert_eq!(
+            bullet.glyphs,
+            shape_glyphs_emu("\u{003E}", sz_centipt, CARLITO_REGULAR),
+            "the raw byte U+00D8 authored under a:buFont typeface=\"Wingdings\" \
+             must shape as the right-pointing U+003E against the fallback \
+             Carlito face: {bullet:?}"
+        );
+        assert_ne!(
+            bullet.glyphs,
+            shape_glyphs_emu("\u{00D8}", sz_centipt, CARLITO_REGULAR),
+            "must not still be the old buggy literal LATIN CAPITAL LETTER O \
+             WITH STROKE glyph: {bullet:?}"
+        );
+    }
+
+    #[test]
     fn build_glyph_runs_leaves_an_unrelated_bullet_font_or_char_unsubstituted() {
         // Same raw byte, but a typeface this table has no confirmed
         // evidence for -- must render the real, unmodified section sign,

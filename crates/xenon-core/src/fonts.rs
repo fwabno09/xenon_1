@@ -344,7 +344,7 @@ pub fn family_for_typeface(typeface: &str) -> FontFamily {
     }
 }
 
-/// One confirmed, root-caused, **deliberately single-entry** substitution
+/// Confirmed, root-caused, **deliberately per-fixture** substitutions
 /// for the legacy Windows-GDI "symbol font raw byte" `a:buChar` authoring
 /// convention (SPEC-01 §16's bullet row) — **not** a general Wingdings/
 /// Wingdings 2/Wingdings 3/Webdings/Symbol PUA-remap table; see this
@@ -372,6 +372,50 @@ pub fn family_for_typeface(typeface: &str) -> FontFamily {
 /// glyph id 1410, not 0 — U+25A0 BLACK SQUARE, the more obvious-looking
 /// alternative, was checked too and resolves to `.notdef` in this
 /// specific bundled face, so it was rejected).
+///
+/// **The second confirmed bug this closes**: `Test_Examples/pptx/
+/// poi_aptia.pptx` slide3 authors `<a:buFont typeface="Wingdings" .../>
+/// <a:buChar char="Ø"/>` on every second-level bullet (18 occurrences in
+/// that one file; 24 across the corpus, also in `poi_aascu.org_workarea_
+/// downloadasset.aspx_id=5864` and `lo_sd_tdf106638`). Same convention as
+/// the U+00A7 entry above: the authored U+00D8 is the raw BYTE 0xD8 into
+/// Wingdings' own glyph table, not the Latin-1 letter it coincides with,
+/// so the bundled-only path was painting a literal "Ø" — a large slashed
+/// oval where PowerPoint draws a small right-pointing arrowhead.
+///
+/// **What PowerPoint actually paints, measured rather than assumed**: the
+/// ground-truth render's own bullet ink (`ppt_png_multi/poi_aptia_s3.png`,
+/// the bullet at x=162..178, y=189..207) is a 17x19px mark filling 0.28 of
+/// its own bounding box — thin and open, with a concave back. Real
+/// `wingding.ttf`'s `uniF0D8` outline (reached from the authored U+00D8
+/// through the font's own `(1,0)` cmap, confirming this bullet IS painted
+/// literally rather than through any PowerPoint-side bullet remap)
+/// has bounds aspect 0.87 against that measured 0.89 — the two agree, so
+/// the target shape is settled: an *outline* arrowhead, not a solid one.
+///
+/// **Why U+003E**: every codepoint in each bundled face was rasterized and
+/// scored by IoU against that real ground-truth bullet bitmap. U+003E
+/// GREATER-THAN SIGN wins at 0.507, against 0.195 for the unsubstituted
+/// U+00D8 "Ø" this replaces — a 2.6x shape improvement, and it is a real
+/// non-`.notdef` glyph in [`CARLITO_REGULAR`] (id 443), the family
+/// [`family_for_typeface`] resolves "Wingdings" to. Two runners-up were
+/// checked and rejected on evidence, not taste: U+25BA BLACK RIGHT-
+/// POINTING POINTER scores lower (0.442) *because* it is solid — 0.53
+/// fill against the target's 0.28, nearly double the ink, with a flat
+/// vertical back the real glyph does not have — and is absent from
+/// Carlito anyway; U+02C3 MODIFIER LETTER RIGHT ARROWHEAD is the
+/// semantically apt name and scores within noise (0.493), but resolves to
+/// `.notdef` (glyph id 0) in Caladea, so it is the more fragile of two
+/// visually equivalent options. U+003E is covered by all four bundled
+/// families and therefore cannot degrade to tofu.
+///
+/// **This does not close the general gap**, and deliberately says so: a
+/// corpus scan finds symbol-font `a:buChar` in **29 fixtures**, ~550
+/// occurrences, across 26 distinct (typeface, codepoint) pairs — the bulk
+/// of them PUA-shifted (`U+F06C` alone appears 217 times, `Symbol`'s
+/// `U+F02D` 84). Knowing a codepoint is PUA does not reveal what glyph to
+/// draw; only the real symbol font does. Closing that properly is a
+/// font-intake decision (ARCH-REQ-9), not more entries here.
 ///
 /// **Why this engine cannot just load Wingdings' own real glyph, by
 /// default**: [`crate`] bundles four Croscore families only (Carlito/
@@ -421,10 +465,13 @@ pub fn family_for_typeface(typeface: &str) -> FontFamily {
 /// function to "fix" that case; it needs a different kind of fix entirely.
 #[must_use]
 pub fn known_symbol_font_bullet_glyph_substitute(typeface: &str, ch: char) -> Option<char> {
-    if typeface.trim_ascii().eq_ignore_ascii_case("Wingdings") && ch == '\u{00A7}' {
-        Some('\u{25AA}') // BLACK SMALL SQUARE
-    } else {
-        None
+    if !typeface.trim_ascii().eq_ignore_ascii_case("Wingdings") {
+        return None;
+    }
+    match ch {
+        '\u{00A7}' => Some('\u{25AA}'), // BLACK SMALL SQUARE
+        '\u{00D8}' => Some('\u{003E}'), // GREATER-THAN SIGN
+        _ => None,
     }
 }
 
@@ -1359,6 +1406,47 @@ mod tests {
         assert_eq!(
             known_symbol_font_bullet_glyph_substitute("Wingdings", '\u{00A7}'),
             Some('\u{25AA}')
+        );
+    }
+
+    #[test]
+    fn known_symbol_font_bullet_glyph_substitute_maps_wingdings_o_slash_to_greater_than_sign() {
+        // poi_aptia.pptx slide3's own raw byte 0xD8. The expected value is
+        // NOT taken from this engine's own output: it is the codepoint
+        // whose Carlito glyph best matches the REAL PowerPoint bullet ink
+        // measured out of ppt_png_multi/poi_aptia_s3.png (IoU 0.507,
+        // against 0.195 for the unsubstituted literal). See the function's
+        // doc comment for the full measurement.
+        assert_eq!(
+            known_symbol_font_bullet_glyph_substitute("Wingdings", '\u{00D8}'),
+            Some('\u{003E}')
+        );
+    }
+
+    #[test]
+    fn known_symbol_font_bullet_glyph_substitute_keeps_both_confirmed_entries_distinct() {
+        // Adding the second entry must not have collapsed the first.
+        assert_eq!(
+            known_symbol_font_bullet_glyph_substitute("Wingdings", '\u{00A7}'),
+            Some('\u{25AA}')
+        );
+        assert_eq!(
+            known_symbol_font_bullet_glyph_substitute("Wingdings", '\u{00D8}'),
+            Some('\u{003E}')
+        );
+    }
+
+    #[test]
+    fn known_symbol_font_bullet_glyph_substitute_none_for_the_o_slash_under_another_typeface() {
+        // U+00D8 is a perfectly ordinary letter outside a symbol font --
+        // substituting it there would corrupt real text.
+        assert_eq!(
+            known_symbol_font_bullet_glyph_substitute("Calibri", '\u{00D8}'),
+            None
+        );
+        assert_eq!(
+            known_symbol_font_bullet_glyph_substitute("Wingdings 2", '\u{00D8}'),
+            None
         );
     }
 
