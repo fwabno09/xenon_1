@@ -510,13 +510,28 @@ fn wrap_multi_run_paragraph_for_test(
         }
         total
     };
+    // Mirrors `xenon_core::render::measure_paragraph_tokens`'s own
+    // trailing-space computation (SPEC-04's "SP" row: "trailing spaces
+    // hang") -- see that function's own doc comment for why it uses
+    // `trailing_space_byte_start` plus this file's own range-based
+    // `measure_range`, not `trailing_space_advance_emu`.
+    let trailing_space_emu = |range: std::ops::Range<usize>, advance_emu: i64| -> i64 {
+        let trail_rel = xenon_layout::fill::trailing_space_byte_start(&para_text[range.clone()]);
+        if trail_rel == range.len() {
+            0
+        } else {
+            measure_range((range.start + trail_rel)..range.end).clamp(0, advance_emu.max(0))
+        }
+    };
     let mut tokens = Vec::new();
     for run_breaks in &segmentation.runs {
         let mut start = run_breaks.run.range.start;
         for b in &run_breaks.breaks {
             let range = start..b.offset;
+            let advance_emu = measure_range(range.clone());
             tokens.push(xenon_layout::fill::MeasuredToken {
-                advance_emu: measure_range(range.clone()),
+                advance_emu,
+                trailing_space_emu: trailing_space_emu(range.clone(), advance_emu),
                 range,
                 script: run_breaks.run.script,
                 level: run_breaks.run.level,
@@ -526,8 +541,10 @@ fn wrap_multi_run_paragraph_for_test(
         }
         if start < run_breaks.run.range.end {
             let range = start..run_breaks.run.range.end;
+            let advance_emu = measure_range(range.clone());
             tokens.push(xenon_layout::fill::MeasuredToken {
-                advance_emu: measure_range(range.clone()),
+                advance_emu,
+                trailing_space_emu: trailing_space_emu(range.clone(), advance_emu),
                 range,
                 script: run_breaks.run.script,
                 level: run_breaks.run.level,

@@ -4473,6 +4473,18 @@ fn wrap_multi_run_paragraph(
 /// deliberate duplication over a public API change, the same tradeoff
 /// [`reshape_glyphs`]'s own doc comment already accepts relative to
 /// `xenon_core::text`'s private per-run shaping.
+///
+/// **`MeasuredToken::trailing_space_emu`** (SPEC-04's "SP" row: "trailing
+/// spaces hang (do not count toward line width)", `xenon_layout::fill`'s
+/// own module doc comment carries the full quote) is computed via
+/// [`xenon_layout::fill::trailing_space_byte_start`] — the shared UAX #14
+/// SP-class scan — applied to this token's own substring, then re-measured
+/// over just that trailing sub-*range* through this function's own
+/// range-based `measure` (not [`xenon_layout::fill::
+/// trailing_space_advance_emu`], which is shaped for a `&str`-only
+/// `measure` closure and so cannot recover a sub-range's own absolute
+/// position in `para_text` either, the identical reason this whole
+/// function is duplicated rather than shared).
 fn measure_paragraph_tokens(
     para_text: &str,
     segmentation: &xenon_layout::segment::TextSegmentation,
@@ -4494,14 +4506,24 @@ fn measure_paragraph_tokens(
         }
         total
     };
+    let trailing_space_emu = |range: std::ops::Range<usize>, advance_emu: i64| -> i64 {
+        let trail_rel = xenon_layout::fill::trailing_space_byte_start(&para_text[range.clone()]);
+        if trail_rel == range.len() {
+            0
+        } else {
+            measure((range.start + trail_rel)..range.end).clamp(0, advance_emu.max(0))
+        }
+    };
 
     let mut tokens = Vec::new();
     for run_breaks in &segmentation.runs {
         let mut start = run_breaks.run.range.start;
         for b in &run_breaks.breaks {
             let range = start..b.offset;
+            let advance_emu = measure(range.clone());
             tokens.push(xenon_layout::fill::MeasuredToken {
-                advance_emu: measure(range.clone()),
+                advance_emu,
+                trailing_space_emu: trailing_space_emu(range.clone(), advance_emu),
                 range,
                 script: run_breaks.run.script,
                 level: run_breaks.run.level,
@@ -4511,8 +4533,10 @@ fn measure_paragraph_tokens(
         }
         if start < run_breaks.run.range.end {
             let range = start..run_breaks.run.range.end;
+            let advance_emu = measure(range.clone());
             tokens.push(xenon_layout::fill::MeasuredToken {
-                advance_emu: measure(range.clone()),
+                advance_emu,
+                trailing_space_emu: trailing_space_emu(range.clone(), advance_emu),
                 range,
                 script: run_breaks.run.script,
                 level: run_breaks.run.level,
