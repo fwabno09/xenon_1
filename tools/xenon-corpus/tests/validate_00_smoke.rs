@@ -54,6 +54,7 @@ const EXPECTED_FIXTURE_IDS: &[&str] = &[
     "00_smoke/ascii-text",
     "00_smoke/minimal",
     "00_smoke/one-title",
+    "00_smoke/priv-audit-sentinel",
     "00_smoke/three-slides",
     "07_i18n/txt-gly-cyrillic-uppercase-baseline",
     "07_i18n/txt-gly-latin-digits-baseline",

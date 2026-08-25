@@ -1,0 +1,21 @@
+{
+  "id": "00_smoke/priv-audit-sentinel",
+  "sha256": "afcad5551a13247689eabea2d97a3db87804c73cf016669d96abd9e907975ceb",
+  "bucket": "00_smoke",
+  "source": { "kind": "synthetic", "ref": "tools/fixture-src/00_smoke/priv-audit-sentinel (hand-authored per App K B.31; built by tools/build_smoke_fixtures.ps1; a copy of ascii-text with its one text run replaced by a deliberate sentinel payload)" },
+  "licence": { "spdx": "Apache-2.0", "terms_ref": "workspace licence (Cargo.toml [workspace.package])" },
+  "redistributable": true,
+  "sensitivity": "none",
+  "oracle": "invariant",
+  "feature_tags": ["txBox", "explicit-xfrm", "prstGeom.rect", "noFill", "txBody", "run", "ascii-only", "red-fixture"],
+  "expected": { "behavior_ref": "SPEC-19 'Bundle privacy audit (the release-time check)': the deck's own visible text run carries a unique, never-real, PII-shaped/hostile-path sentinel payload -- \"xnpriv7f3ac91db8c2sentinel\", \"jane.doe+leaktest@example-pii.test\", \"..\\\\..\\\\secrets\\\\passwd-sentinel\" -- three distinct fake-PII/hostile-path substrings picked to be exceedingly unlikely to occur by accident in any generated bundle artifact (manifest.json/log.ndjson/report.json/repro.sh) that never legitimately touches deck content" },
+  "added": "2026-08-24",
+  "intake": { "reviewer": "pending (authored-for-project synthetic; human intake sign-off outstanding per CORPUS-REQ-1)", "date": "2026-08-24" },
+  "intent": {
+    "question": "Does xenon-core's debug-bundle builder (SPEC-19 OBS-REQ-7) ever leak this deck's own visible text -- directly or via a naive path/label -- into any bundle member other than input/deck.pptx, and only when --include-input is explicitly requested?",
+    "observable": "with default flags (no --include-input): none of the three sentinel substrings appear anywhere in the bundle's raw bytes (manifest.json/log.ndjson/report.json/repro.sh -- input/ is genuinely absent). With --include-input: the sentinel substrings appear, but only inside the input/deck.pptx member -- never in manifest.json/log.ndjson/report.json/repro.sh.",
+    "anchor": "SPEC-19 v1.9 EXPANSION, 'Bundle privacy audit (the release-time check)': \"build bundles from the red-fixture set (hostile names, script-bearing text, PII-shaped strings in decks) with default flags -> scan every bundle file against the content-detector battery... then rebuild with --bundle-include-input and assert the input appears only under input/ (consent's scope is a directory, verified)\"",
+    "expect": []
+  },
+  "notes": "Validation status 2026-08-24: XML well-formedness (DTD prohibited), same-machine double-build byte-identity, and zip round-open byte-comparison verified by tools/build_smoke_fixtures.ps1. NOT yet validated: ECMA-376 schema conformance, PowerPoint acceptance. sensitivity is 'none' (not 'review'): the PII-shaped/hostile-path strings are entirely fabricated (a fake never-real email address, a fake never-real path), not real personal data -- the point of the fixture is that it *looks* sensitive to a naive scan, so this manifest's own sensitivity field being 'none' is itself accurate, not an oversight. This fixture exists specifically to drive crates/xenon-core/tests/bundle_privacy_audit.rs's sentinel-string content-detector battery -- it is deliberately never meant to be opened in real PowerPoint."
+}

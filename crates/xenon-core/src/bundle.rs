@@ -89,6 +89,25 @@
 //! runs no render, so the member is legitimately absent there, the same
 //! honest-absence posture `report.json` and `input/` already have.
 //!
+//! **Round 5 adds the "Bundle privacy audit" mechanical check.** SPEC-19's
+//! v1.9 EXPANSION, "Bundle privacy audit (the release-time check)": "build
+//! bundles from the red-fixture set (hostile names, script-bearing text,
+//! PII-shaped strings in decks) with default flags -> scan every bundle
+//! file against the content-detector battery... then rebuild with
+//! `--bundle-include-input` and assert the input appears only under
+//! `input/` (consent's scope is a directory, verified)." That mechanical
+//! audit -- previously only a described process, not an executable check
+//! anywhere in this workspace -- now exists as
+//! `crates/xenon-core/tests/bundle_privacy_audit.rs`, run against a real
+//! red fixture (`corpus/00_smoke/priv-audit-sentinel.pptx`, whose own
+//! manifest.json documents the three fabricated sentinel substrings it
+//! embeds) through both [`build_render_debug_bundle`] and
+//! [`build_verify_debug_bundle`]: with default flags, every decompressed
+//! bundle member (including the round-4 `stage_trace.json`) is scanned and
+//! must contain none of the sentinels; with `include_input: true`, every
+//! sentinel must be found (a vacuous "clean" scan is itself a failure) and
+//! confined to `input/deck.pptx` alone.
+//!
 //! **What this slice deliberately does NOT land** (scope, stated honestly
 //! rather than silently implied complete -- same posture `crate::obs`'s
 //! own module doc comment already established for round 1):
