@@ -693,121 +693,27 @@ fn table_cell_paint_additions_for_test(
     (shapes, strokes, glyph_runs)
 }
 
-/// Mirrors `xenon_core::render::diagram_paint_additions` (private to that
-/// crate) exactly -- [`table_cell_paint_additions_for_test`]'s own doc
-/// comment has the full "why this needs to exist at all" account; this is
-/// its SmartArt-diagram sibling, applied to a diagram's own pre-laid-out
-/// `dsp:sp` shapes instead of a table's derived cell grid.
+/// Delegates straight to `xenon_core::render::diagram_paint_additions`.
+///
+/// This used to be a hand-written mirror of that function, so a test
+/// rendering a slide that happens to contain a SmartArt diagram would
+/// produce the same bytes `render_slide_png_with_theme` does
+/// ([`table_cell_paint_additions_for_test`]'s own doc comment has the
+/// full "why this needs to exist at all" account).
+///
+/// The mirror is gone because it does not work: it went stale twice --
+/// once when `dsp:sp` shapes gained gradient fills, once when their text
+/// gained `dsp:txXfrm` placement and wrapping -- and each time the tests
+/// kept passing while validating a render production no longer emits.
+/// That is the exact divergence the mirror existed to prevent. The
+/// production function now carries a `#[doc(hidden)] pub` test seam, and
+/// this wrapper survives only to keep the three call sites reading the
+/// same as their table sibling.
 fn diagram_paint_additions_for_test(
     diagrams: &[(ObjectId, Vec<xenon_core::diagram::ResolvedDiagramShape>)],
     scene: &xenon_layout::scene::ResolvedScene,
-) -> (
-    Vec<xenon_layout::scene::ResolvedShape>,
-    Vec<(ObjectId, xenon_raster::backend::Rgba8)>,
-    Vec<(ObjectId, xenon_raster::backend::Rgba8)>,
-    Vec<(ObjectId, xenon_raster::scene::PathKind)>,
-    Vec<(ObjectId, GlyphRunPaint)>,
-    Vec<(ObjectId, Vec<u8>, xenon_raster::backend::ImageCrop)>,
-) {
-    let mut shapes = Vec::new();
-    let mut fills = Vec::new();
-    let mut strokes = Vec::new();
-    let mut kinds = Vec::new();
-    let mut glyph_runs = Vec::new();
-    let mut images = Vec::new();
-
-    let to_rgba8 = |c: xenon_layout::color::ResolvedColor| xenon_raster::backend::Rgba8 {
-        r: c.r,
-        g: c.g,
-        b: c.b,
-        a: c.a,
-    };
-
-    for (frame_id, dsp_shapes) in diagrams {
-        let Some(frame_shape) = scene.shapes.iter().find(|s| s.id == *frame_id) else {
-            continue;
-        };
-        let (origin_x, origin_y, _, _) = frame_shape.device_aabb();
-
-        for (i, dsp) in dsp_shapes.iter().enumerate() {
-            let id = frame_id.child_key(&format!(":dsp{i}"));
-            shapes.push(xenon_layout::scene::ResolvedShape {
-                id,
-                transform: xenon_layout::affine::Affine2Fx::IDENTITY,
-                local_off: (
-                    origin_x.saturating_add(dsp.off_emu.0),
-                    origin_y.saturating_add(dsp.off_emu.1),
-                ),
-                local_ext: dsp.ext_emu,
-                rot_60kdeg: 0,
-                flip_h: false,
-                flip_v: false,
-            });
-            if let Some(fill) = dsp.fill {
-                fills.push((id, to_rgba8(fill)));
-            }
-            // Mirrors production's own `a:blipFill` -> `images` entry
-            // (`xenon_core::render::diagram_paint_additions`'s own doc
-            // comment) -- see this function's own doc comment for why a
-            // manual reconstruction needs to reproduce this too.
-            if let Some(bytes) = &dsp.fill_image_bytes {
-                images.push((
-                    id,
-                    bytes.clone(),
-                    xenon_raster::backend::ImageCrop {
-                        grayscale: dsp.fill_image_grayscale,
-                        ..xenon_raster::backend::ImageCrop::NONE
-                    },
-                ));
-            }
-            if let Some(line) = dsp.line {
-                strokes.push((id, to_rgba8(line)));
-            }
-            if dsp.kind != xenon_raster::scene::PathKind::Rect {
-                kinds.push((id, dsp.kind));
-            }
-
-            let text_color = dsp.text_color.map_or(xenon_raster::backend::Rgba8::BLACK, to_rgba8);
-            for (para_idx, paragraph) in dsp.paragraphs.iter().enumerate() {
-                let line_index = u32::try_from(para_idx).unwrap_or(u32::MAX);
-                for run in paragraph {
-                    let sz_centipt =
-                        run.sz_centipt.unwrap_or(xenon_core::text::DEFAULT_SZ_CENTIPT);
-                    let glyphs = reshape_glyphs_for_test(
-                        &run.text,
-                        sz_centipt,
-                        xenon_core::fonts::CARLITO_REGULAR,
-                    )
-                    .unwrap_or_default();
-                    let line_top_offset_emu = xenon_core::text::shape_line_top_offset_emu(
-                        xenon_core::text::TextInsets::default(),
-                        sz_centipt,
-                        Some(xenon_core::fonts::CARLITO_REGULAR),
-                    );
-                    glyph_runs.push((
-                        id,
-                        GlyphRunPaint {
-                            line_index,
-                            sz_centipt,
-                            color: text_color,
-                            bold: false,
-                            italic: false,
-                            font_bytes: None,
-                            underline: xenon_raster::backend::TextDecoration::None,
-                            strike: xenon_raster::backend::TextDecoration::None,
-                            baseline_shift_pct1000: 0,
-                            line_start_offset_emu: xenon_core::text::DEFAULT_INSET_L_EMU,
-                            line_top_offset_emu,
-                            glyphs,
-                            shadow: None,
-                        },
-                    ));
-                }
-            }
-        }
-    }
-
-    (shapes, fills, strokes, kinds, glyph_runs, images)
+) -> xenon_core::render::DiagramPaintAdditions {
+    xenon_core::render::diagram_paint_additions(diagrams, scene)
 }
 
 // ---------------------------------------------------------------------
@@ -5527,12 +5433,26 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
         table_cell_paint_additions_for_test(&resolved.tables, &resolved.scene);
     resolved.scene.shapes.extend(table_shapes);
     strokes.extend(table_strokes);
-    let (dsp_shapes, dsp_fills, dsp_strokes, dsp_kinds, dsp_glyph_runs, dsp_images) =
-        diagram_paint_additions_for_test(&resolved.diagrams, &resolved.scene);
+    let (
+        dsp_shapes,
+        dsp_fills,
+        dsp_strokes,
+        dsp_kinds,
+        dsp_glyph_runs,
+        dsp_images,
+        dsp_gradients,
+    ) = diagram_paint_additions_for_test(&resolved.diagrams, &resolved.scene);
     resolved.scene.shapes.extend(dsp_shapes);
     fills.extend(dsp_fills);
     strokes.extend(dsp_strokes);
     kinds.extend(dsp_kinds);
+    // A `dsp:sp`'s own `a:gradFill` -- extended into the same `gradients`
+    // table every other gradient source populates, mirroring production's
+    // own `gradients.extend(dsp_gradients)`. The hand-written mirror this
+    // helper replaced silently returned no gradients at all, so any test
+    // rendering a gradient-bearing diagram was comparing against a render
+    // production does not produce.
+    resolved.gradients.extend(dsp_gradients);
     // A `dsp:sp`'s own `a:blipFill` -- extended into the same
     // `resolved.images` field every other picture source already
     // populates, mirroring production's own `images.extend(dsp_images)`
@@ -6115,12 +6035,26 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
         table_cell_paint_additions_for_test(&resolved.tables, &resolved.scene);
     resolved.scene.shapes.extend(table_shapes);
     strokes.extend(table_strokes);
-    let (dsp_shapes, dsp_fills, dsp_strokes, dsp_kinds, dsp_glyph_runs, dsp_images) =
-        diagram_paint_additions_for_test(&resolved.diagrams, &resolved.scene);
+    let (
+        dsp_shapes,
+        dsp_fills,
+        dsp_strokes,
+        dsp_kinds,
+        dsp_glyph_runs,
+        dsp_images,
+        dsp_gradients,
+    ) = diagram_paint_additions_for_test(&resolved.diagrams, &resolved.scene);
     resolved.scene.shapes.extend(dsp_shapes);
     fills.extend(dsp_fills);
     strokes.extend(dsp_strokes);
     kinds.extend(dsp_kinds);
+    // A `dsp:sp`'s own `a:gradFill` -- extended into the same `gradients`
+    // table every other gradient source populates, mirroring production's
+    // own `gradients.extend(dsp_gradients)`. The hand-written mirror this
+    // helper replaced silently returned no gradients at all, so any test
+    // rendering a gradient-bearing diagram was comparing against a render
+    // production does not produce.
+    resolved.gradients.extend(dsp_gradients);
     // A `dsp:sp`'s own `a:blipFill` -- extended into the same
     // `resolved.images` field every other picture source already
     // populates, mirroring production's own `images.extend(dsp_images)`
@@ -7176,12 +7110,26 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
         table_cell_paint_additions_for_test(&resolved.tables, &resolved.scene);
     resolved.scene.shapes.extend(table_shapes);
     strokes.extend(table_strokes);
-    let (dsp_shapes, dsp_fills, dsp_strokes, dsp_kinds, dsp_glyph_runs, dsp_images) =
-        diagram_paint_additions_for_test(&resolved.diagrams, &resolved.scene);
+    let (
+        dsp_shapes,
+        dsp_fills,
+        dsp_strokes,
+        dsp_kinds,
+        dsp_glyph_runs,
+        dsp_images,
+        dsp_gradients,
+    ) = diagram_paint_additions_for_test(&resolved.diagrams, &resolved.scene);
     resolved.scene.shapes.extend(dsp_shapes);
     fills.extend(dsp_fills);
     strokes.extend(dsp_strokes);
     kinds.extend(dsp_kinds);
+    // A `dsp:sp`'s own `a:gradFill` -- extended into the same `gradients`
+    // table every other gradient source populates, mirroring production's
+    // own `gradients.extend(dsp_gradients)`. The hand-written mirror this
+    // helper replaced silently returned no gradients at all, so any test
+    // rendering a gradient-bearing diagram was comparing against a render
+    // production does not produce.
+    resolved.gradients.extend(dsp_gradients);
     // A `dsp:sp`'s own `a:blipFill` -- extended into the same
     // `resolved.images` field every other picture source already
     // populates, mirroring production's own `images.extend(dsp_images)`

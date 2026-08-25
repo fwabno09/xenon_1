@@ -36,10 +36,12 @@ use xenon_xml::rawtree::RawTree;
 
 use xenon_layout::color::{densify_gradient_stops, ResolvedColor};
 
-use crate::diagram::{resolve_slide_diagrams, ResolvedDiagramShape};
+use crate::diagram::{
+    resolve_slide_diagrams, DiagramAlign, DiagramAnchor, DiagramRun, ResolvedDiagramShape,
+};
 use crate::fonts::{
-    family_for_typeface, host_face, known_symbol_font_bullet_glyph_substitute, resolve_face,
-    FontFamily, CARLITO_REGULAR,
+    carlito_face, family_for_typeface, host_face, known_symbol_font_bullet_glyph_substitute,
+    resolve_face, FontFamily, CARLITO_REGULAR,
 };
 use crate::image::{
     resolve_slide_background_image, resolve_slide_images, resolve_slide_ole_preview_images,
@@ -2640,7 +2642,16 @@ fn table_cell_paint_additions(
 ///
 /// A diagram whose frame never resolved a `p:xfrm` (absent from
 /// `scene`) contributes nothing — same skip as tables'.
-fn diagram_paint_additions(
+/// **Public only as a test seam.** `render_e2e.rs` used to carry a
+/// hand-written mirror of this function, so that a test rendering a slide
+/// which happens to contain a diagram would produce the same bytes
+/// `render_slide_png_with_theme` does. That mirror silently went stale
+/// twice in one sitting (once when dsp shapes gained gradients, once when
+/// their text gained wrapping), each time leaving the tests validating a
+/// render production never emits -- the precise failure its own doc
+/// comment warned about. A real seam cannot drift.
+#[doc(hidden)]
+pub fn diagram_paint_additions(
     diagrams: &[(ObjectId, Vec<ResolvedDiagramShape>)],
     scene: &ResolvedScene,
 ) -> DiagramPaintAdditions {
@@ -2722,35 +2733,191 @@ fn diagram_paint_additions(
                 kinds.push((id, dsp.kind));
             }
 
-            let text_color = dsp
+            // The shape's `dsp:style/a:fontRef` colour is the FALLBACK
+            // here, not the answer: a run's own `a:rPr/a:solidFill` is
+            // direct formatting and outranks a style reference.
+            let style_color = dsp
                 .text_color
                 .map_or(Rgba8::BLACK, resolved_color_to_rgba8);
-            for (para_idx, paragraph) in dsp.paragraphs.iter().enumerate() {
-                let line_index = u32::try_from(para_idx).unwrap_or(u32::MAX);
-                for run in paragraph {
+            // The shape's own `a:bodyPr` insets, not ECMA's defaults --
+            // a diagram authors these to clear the decoration its layout
+            // drew around the text (`ResolvedDiagramShape::
+            // body_insets_emu`).
+            let (ins_l, ins_t, ins_r, ins_b) = dsp.body_insets_emu;
+            let insets = TextInsets {
+                l: ins_l,
+                t: ins_t,
+                r: ins_r,
+                b: ins_b,
+                ..TextInsets::default()
+            };
+            // Tokenise, then shape, BEFORE placing anything: both
+            // `a:pPr@algn` and line breaking need each token's own
+            // advance, and neither can be answered run-by-run.
+            //
+            // Breaking is whitespace-only and deliberately local to this
+            // path. `xenon_layout::fill`'s greedy filler wants a full
+            // `TextSegmentation` (BiDi levels, script runs, UAX #14
+            // classes) that the ordinary `p:sp` text path builds and this
+            // synthetic diagram path does not have. A diagram label is a
+            // handful of words in one script, and splitting after each
+            // whitespace stretch reproduces PowerPoint's own break points
+            // on every label in these fixtures. Disclosed narrowing: no
+            // hyphenation, no CJK per-character breaking, and a single
+            // word wider than the box overflows rather than being cut.
+            let mut tokens: Vec<DspTextToken> = Vec::new();
+            let mut para_token_ranges: Vec<(usize, usize)> = Vec::new();
+            for para in &dsp.paragraphs {
+                let start = tokens.len();
+                for run in &para.runs {
                     let sz_centipt = run.sz_centipt.unwrap_or(DEFAULT_SZ_CENTIPT);
-                    let glyphs =
-                        reshape_glyphs(&run.text, sz_centipt, CARLITO_REGULAR).unwrap_or_default();
-                    let line_top_offset_emu = shape_line_top_offset_emu(
-                        TextInsets::default(),
-                        sz_centipt,
-                        Some(CARLITO_REGULAR),
-                    );
+                    // Select the real bundled weight rather than leaving
+                    // `font_bytes` None and letting the backend synthesize
+                    // a faux slant/stroke -- `GlyphRunPaint::font_bytes`'
+                    // own doc comment: a real weight file wins, and the
+                    // faux transform is for families that ship no such
+                    // file. Shaping must run against the SAME face the
+                    // painter will use, or the advances disagree with the
+                    // outlines.
+                    let face = carlito_face(run.bold, run.italic);
+                    for chunk in whitespace_chunks(&run.text) {
+                        let glyphs =
+                            reshape_glyphs(chunk, sz_centipt, face).unwrap_or_default();
+                        let advance_emu: i64 = glyphs.iter().map(|g| g.x_advance).sum();
+                        let trimmed = chunk.trim_end();
+                        // A centred line is centred on its VISIBLE text:
+                        // counting a trailing space would shove it half a
+                        // space to the left.
+                        let visible_advance_emu = if trimmed.len() == chunk.len() {
+                            advance_emu
+                        } else {
+                            reshape_glyphs(trimmed, sz_centipt, face)
+                                .map_or(advance_emu, |g| {
+                                    g.iter().map(|g| g.x_advance).sum()
+                                })
+                        };
+                        tokens.push(DspTextToken {
+                            run,
+                            align: para.align,
+                            sz_centipt,
+                            face,
+                            glyphs,
+                            advance_emu,
+                            visible_advance_emu,
+                            break_after: trimmed.len() != chunk.len(),
+                        });
+                    }
+                }
+                para_token_ranges.push((start, tokens.len()));
+            }
+
+            // Text is laid out in `dsp:txXfrm`'s box when the shape
+            // authors one, NOT the shape's own -- see
+            // `ResolvedDiagramShape::text_box_emu`. Both offsets are
+            // relative to the shape's own `a:off`, which is exactly what
+            // `line_start_offset_emu`/`line_top_offset_emu` are measured
+            // from.
+            let ((tb_dx, tb_dy), (tb_w, tb_h)) =
+                dsp.text_box_emu.unwrap_or(((0, 0), dsp.ext_emu));
+            let inner_w_emu = tb_w - ins_l - ins_r;
+
+            // Greedy first-fit over each paragraph's own tokens: retreat
+            // to the last break-bearing token that still fit, or accept
+            // the overflow when there was none -- the same rule
+            // `xenon_layout::fill::greedy_fill_lines` applies, over this
+            // path's own simpler token stream.
+            let mut lines: Vec<(usize, usize)> = Vec::new();
+            for &(para_start, para_end) in &para_token_ranges {
+                let mut line_start = para_start;
+                let mut running: i64 = 0;
+                let mut last_fit_break: Option<usize> = None;
+                let mut i = para_start;
+                while i < para_end {
+                    let next = running + tokens[i].advance_emu;
+                    if next > inner_w_emu && i > line_start && last_fit_break.is_some() {
+                        let brk = last_fit_break.unwrap_or(i);
+                        lines.push((line_start, brk + 1));
+                        line_start = brk + 1;
+                        running = 0;
+                        last_fit_break = None;
+                        i = line_start;
+                        continue;
+                    }
+                    running = next;
+                    if tokens[i].break_after && running <= inner_w_emu {
+                        last_fit_break = Some(i);
+                    }
+                    i += 1;
+                }
+                // A paragraph always occupies at least one line, even with
+                // no runs at all -- same "a blank paragraph still
+                // advances" posture the ordinary text path takes.
+                lines.push((line_start, para_end));
+            }
+
+            // Vertical anchoring (`a:bodyPr@anchor`). `line_top_offset_emu`
+            // is a per-SHAPE constant every line carries identically (that
+            // field's own doc comment), and the backend puts line `n`'s
+            // baseline at `(n+1) * ppem + top_offset` -- so the block is
+            // `lines * ppem` tall and re-anchoring it is one added
+            // constant, not a per-line computation. This counts WRAPPED
+            // lines, not paragraphs: centring a two-line label as if it
+            // were one line leaves it half a line too low.
+            let sz_first = tokens
+                .first()
+                .map_or(DEFAULT_SZ_CENTIPT, |t| t.sz_centipt);
+            let block_h_emu = i64::try_from(lines.len()).unwrap_or(0) * i64::from(sz_first) * 127;
+            let anchor_shift_emu = tb_dy
+                + match dsp.anchor {
+                    DiagramAnchor::Top => 0,
+                    // Centre the block in the text box: the base offset
+                    // already carries `ins_t`, so it comes back out here.
+                    DiagramAnchor::Center => (tb_h - block_h_emu) / 2 - ins_t,
+                    DiagramAnchor::Bottom => tb_h - ins_b - block_h_emu - ins_t,
+                };
+
+            for (line_no, &(first, last)) in lines.iter().enumerate() {
+                let line_index = u32::try_from(line_no).unwrap_or(u32::MAX);
+                let Some((line_last, line_head)) = tokens[first..last].split_last() else {
+                    continue; // an empty paragraph: it advances a line, paints nothing
+                };
+                let line_w_emu: i64 = line_head
+                    .iter()
+                    .map(|t| t.advance_emu)
+                    .sum::<i64>()
+                    + line_last.visible_advance_emu;
+                // Deliberately not clamped to the box: PowerPoint centres
+                // an overlong line about the box centre and lets it
+                // overhang both sides rather than pinning it to the left.
+                let line_start_offset_emu = tb_dx
+                    + ins_l
+                    + match line_last.align {
+                        DiagramAlign::Left => 0,
+                        DiagramAlign::Center => (inner_w_emu - line_w_emu) / 2,
+                        DiagramAlign::Right => inner_w_emu - line_w_emu,
+                    };
+                for token in &tokens[first..last] {
+                    let line_top_offset_emu =
+                        shape_line_top_offset_emu(insets, token.sz_centipt, Some(token.face))
+                            + anchor_shift_emu;
                     glyph_runs.push((
                         id,
                         GlyphRunPaint {
                             line_index,
-                            sz_centipt,
-                            color: text_color,
-                            bold: false,
-                            italic: false,
-                            font_bytes: None,
+                            sz_centipt: token.sz_centipt,
+                            color: token
+                                .run
+                                .color
+                                .map_or(style_color, resolved_color_to_rgba8),
+                            bold: token.run.bold,
+                            italic: token.run.italic,
+                            font_bytes: Some(token.face),
                             underline: xenon_raster::backend::TextDecoration::None,
                             strike: xenon_raster::backend::TextDecoration::None,
                             baseline_shift_pct1000: 0,
-                            line_start_offset_emu: DEFAULT_INSET_L_EMU,
+                            line_start_offset_emu,
                             line_top_offset_emu,
-                            glyphs,
+                            glyphs: token.glyphs.clone(),
                             // Synthetic SmartArt dsp text -- same "no
                             // a:rPr to author a shadow with" posture as
                             // table_cell_paint_additions's own identical
@@ -2774,12 +2941,71 @@ fn diagram_paint_additions(
     )
 }
 
+/// One shaped, breakable piece of a `dsp:txBody` paragraph: a whitespace-
+/// delimited chunk of one run, carrying everything
+/// [`diagram_paint_additions`] needs to break, align and paint it without
+/// consulting the run again.
+struct DspTextToken<'a> {
+    /// The run this chunk came from — its colour/bold/italic.
+    run: &'a DiagramRun,
+    /// The owning paragraph's `a:pPr@algn`.
+    align: DiagramAlign,
+    /// The run's resolved size (its own `a:rPr@sz`, else the default).
+    sz_centipt: i32,
+    /// The bundled weight this chunk was shaped against — the painter
+    /// must use the same one, or advances and outlines disagree.
+    face: &'static [u8],
+    /// The chunk's glyphs, including any trailing whitespace.
+    glyphs: Vec<xenon_layout::shape::ShapedGlyphEmu>,
+    /// Full advance, trailing whitespace included — what line *filling*
+    /// consumes.
+    advance_emu: i64,
+    /// Advance of the chunk with trailing whitespace trimmed — what line
+    /// *alignment* consumes, so a centred line centres on visible text.
+    visible_advance_emu: i64,
+    /// Whether a line may end after this chunk (it ended in whitespace).
+    break_after: bool,
+}
+
+/// Split `text` after each run of whitespace, so every chunk except
+/// possibly the last ends in the whitespace that makes it a legal break
+/// point (`"Objetivos estrategicos"` -> `["Objetivos ",
+/// "estrategicos"]`).
+///
+/// The trailing space stays ATTACHED to the word before it, deliberately.
+/// Split the other way and every wrapped line would begin with a space,
+/// shifting its glyphs right — and on a centred line, throwing the whole
+/// line off by half a space width.
+///
+/// Text that begins with whitespace yields that whitespace as its own
+/// leading chunk (`"  ab"` -> `["  ", "ab"]`); that is a real break
+/// opportunity, and the greedy filler only takes it when the line
+/// overflows anyway. An empty `text` yields one empty chunk, so a run
+/// with no text still contributes a token and cannot silently vanish.
+fn whitespace_chunks(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut in_ws = false;
+    for (i, ch) in text.char_indices() {
+        if ch.is_whitespace() {
+            in_ws = true;
+        } else if in_ws {
+            out.push(&text[start..i]);
+            start = i;
+            in_ws = false;
+        }
+    }
+    out.push(&text[start..]);
+    out
+}
+
 /// What [`diagram_paint_additions`] hands back: synthetic shapes plus
 /// the parallel fill / stroke / kind / glyph-run / image / gradient
 /// paint tables keyed by their ids — named only to keep
 /// `clippy::type_complexity` quiet, the same way [`ResolvedRunFont`]
 /// already is, not a type with any behavior of its own.
-type DiagramPaintAdditions = (
+#[doc(hidden)]
+pub type DiagramPaintAdditions = (
     Vec<ResolvedShape>,
     Vec<(ObjectId, Rgba8)>,
     Vec<(ObjectId, Rgba8)>,
@@ -4906,6 +5132,55 @@ fn reshape_glyphs(
             .map(|g| g.to_emu(i64::from(sz_centipt), upem))
             .collect(),
     )
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod dsp_text_break_tests {
+    use super::whitespace_chunks;
+
+    #[test]
+    fn a_chunk_carries_the_whitespace_that_makes_it_a_legal_break() {
+        // The trailing space must stay ATTACHED to the word before it.
+        // Split the other way (leading space) and a wrapped line starts
+        // with a space, which shifts every following glyph right and, on a
+        // centred line, throws the whole line off by half a space.
+        assert_eq!(
+            whitespace_chunks("Objetivos estrategicos"),
+            vec!["Objetivos ", "estrategicos"]
+        );
+        assert_eq!(
+            whitespace_chunks("Alianza con Iris Social"),
+            vec!["Alianza ", "con ", "Iris ", "Social"]
+        );
+    }
+
+    #[test]
+    fn a_run_of_several_spaces_is_one_break_not_several_empty_chunks() {
+        assert_eq!(whitespace_chunks("a   b"), vec!["a   ", "b"]);
+    }
+
+    #[test]
+    fn text_with_no_break_at_all_is_a_single_chunk_and_never_vanishes() {
+        assert_eq!(whitespace_chunks("abc"), vec!["abc"]);
+        // A run whose whole text is one space is still a real token: it
+        // carries an advance, and dropping it would close up the gap
+        // between the runs on either side of it.
+        assert_eq!(whitespace_chunks(" "), vec![" "]);
+        // An empty run must still contribute exactly one chunk, so a run
+        // cannot silently disappear from the paragraph.
+        assert_eq!(whitespace_chunks(""), vec![""]);
+    }
+
+    #[test]
+    fn leading_whitespace_is_its_own_chunk_and_that_is_a_real_break_point() {
+        // Not `["  ab"]`: a leading space run genuinely IS a break
+        // opportunity, and the greedy filler only ever takes it when the
+        // line actually overflows -- at which point PowerPoint breaks
+        // there too. The chunk is never empty and never zero-advance, so
+        // it cannot produce a phantom break inside a word.
+        assert_eq!(whitespace_chunks("  ab"), vec!["  ", "ab"]);
+    }
 }
 
 #[cfg(test)]
