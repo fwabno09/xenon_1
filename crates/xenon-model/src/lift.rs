@@ -742,12 +742,84 @@ fn mine_graphic_uri(tree: &RawTree, ctx: &Ctx<'_>, frame: usize) -> Option<Strin
 fn mine_ole_spid(tree: &RawTree, ctx: &Ctx<'_>, frame: usize) -> Option<String> {
     let graphic = find_child(tree, &ctx.ns, frame, Family::Dml, b"graphic")?;
     let graphic_data = find_child(tree, &ctx.ns, graphic, Family::Dml, b"graphicData")?;
-    let ole_obj = find_child(tree, &ctx.ns, graphic_data, Family::Pml, b"oleObj")?;
+    let ole_obj = find_ole_obj(tree, ctx, graphic_data)?;
     let (attrs, _) = elem_parts(tree, ole_obj)?;
     match attr_decoded(attrs, b"spid") {
         Some(Some(spid)) => Some(spid),
         _ => None,
     }
+}
+
+/// The `p:oleObj` under an `a:graphicData`, whether authored as its
+/// **direct** child or wrapped one markup-compatibility level down inside
+/// `mc:AlternateContent/mc:Choice` (or `mc:Fallback`).
+///
+/// PowerPoint writes both forms. The direct form is what `Test_Examples/
+/// pptx/poi_45541_Footer.pptx` slide1 authors, and it was the only form
+/// [`mine_ole_spid`] recognized. The wrapped form is what `Test_Examples/
+/// pptx/poi_alterman_security.pptx`'s own `slideLayout1` authors for both
+/// of its OLE frames: `<a:graphicData uri=".../ole"><mc:AlternateContent>
+/// <mc:Choice Requires="v"><p:oleObj spid="_x0000_s37899" …>`. Against
+/// the direct-child-only lookup those two frames mined no `spid` at all,
+/// so `xenon_core::vml`'s own preview chain had nothing to key on and
+/// both painted `xenon_raster::placeholder::ole_object_placeholder`'s
+/// grid over the ~24% of that slide they cover — where PowerPoint paints
+/// the deck's FPKIPA logo and its large grey watermark.
+///
+/// **Bounded and deliberately shallow**: exactly one extra level of
+/// nesting is searched (an `mc:AlternateContent` child, then that
+/// element's own `mc:Choice`/`mc:Fallback` children), never a recursive
+/// descent — `mc:AlternateContent` is defined to hold exactly that one
+/// level of alternative branches, so nothing deeper is reachable in a
+/// well-formed file and a hostile one cannot make this walk grow.
+///
+/// **`mc:` is matched by local name, ignoring its namespace binding**,
+/// because [`Family`] has no markup-compatibility variant — the same
+/// namespace-oblivious local-name convention `xenon_core::vml`'s own
+/// reader already uses for VML's `v:`/`o:` prefixes. The `p:oleObj`
+/// itself is still matched through the full [`Family::Pml`] namespace
+/// check, unchanged, so only the *wrapper* is recognized loosely.
+///
+/// Choice before Fallback is document order, not a preference: both
+/// branches of every real fixture carry the same `spid`, and this reads
+/// only that attribute, never the branches' differing payloads.
+fn find_ole_obj(tree: &RawTree, ctx: &Ctx<'_>, graphic_data: usize) -> Option<usize> {
+    if let Some(direct) = find_child(tree, &ctx.ns, graphic_data, Family::Pml, b"oleObj") {
+        return Some(direct);
+    }
+    let (_, children) = elem_parts(tree, graphic_data)?;
+    for &child in children {
+        if elem_local_name(tree, child) != Some(b"AlternateContent".as_slice()) {
+            continue;
+        }
+        let Some((_, branches)) = elem_parts(tree, child) else {
+            continue;
+        };
+        for &branch in branches {
+            match elem_local_name(tree, branch) {
+                Some(b"Choice" | b"Fallback") => {}
+                _ => continue,
+            }
+            if let Some(found) = find_child(tree, &ctx.ns, branch, Family::Pml, b"oleObj") {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// An element's tag name with any `prefix:` stripped — the namespace-
+/// oblivious local-name read [`find_ole_obj`] needs for `mc:`-prefixed
+/// wrappers, which [`Family`] deliberately does not model. `None` for a
+/// non-element node.
+fn elem_local_name(tree: &RawTree, node: usize) -> Option<&[u8]> {
+    let RawKind::Element { name, .. } = &tree.node(node).kind else {
+        return None;
+    };
+    Some(match name.iter().rposition(|&b| b == b':') {
+        Some(colon) => name.get(colon + 1..).unwrap_or(b""),
+        None => name.as_slice(),
+    })
 }
 
 // ---------------------------------------------------------------- trials

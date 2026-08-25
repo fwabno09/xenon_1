@@ -1258,11 +1258,8 @@ pub fn resolve_slide_scene_with_theme(
     // resolved entry here over its deterministic grid placeholder -- nothing
     // upstream of that needs to know an OLE frame's `images` entry is any
     // different in kind from a `p:pic`'s.
-    images.extend(resolve_slide_ole_preview_images(
-        &lifted.tree,
-        &package,
-        part_name,
-        &xml_limits,
+    images.extend(drop_undecodable_metafile_previews(
+        resolve_slide_ole_preview_images(&lifted.tree, &package, part_name, &xml_limits),
     ));
 
     // ActiveX control previews. Unlike every other source of `images`
@@ -1382,6 +1379,7 @@ pub fn resolve_slide_scene_with_theme(
                 layout_shape_tree,
                 layout_raw_tree,
                 layout_part_name,
+                &xml_limits,
                 master_tree.as_ref(),
                 theme_raw,
                 &clr_map,
@@ -1449,6 +1447,7 @@ pub fn resolve_slide_scene_with_theme(
                 master_shape_tree,
                 master_raw_tree,
                 master_part_name,
+                &xml_limits,
                 None,
                 theme_raw,
                 &clr_map,
@@ -1835,6 +1834,7 @@ fn resolve_inherited_background_shapes(
     tree: &ShapeTree,
     raw: &RawTree,
     part_name: &str,
+    xml_limits: &XmlLimits,
     chain_master: Option<&ShapeTree>,
     theme_raw: Option<&RawTree>,
     clr_map: &ClrMap,
@@ -1926,6 +1926,26 @@ fn resolve_inherited_background_shapes(
     let paragraph_bullets =
         resolve_slide_paragraph_bullets_with_chain(&bg_tree, None, chain_master, None);
     let mut images = resolve_slide_images(&bg_tree, package, part_name);
+
+    // The legacy-VML OLE-preview lookup the slide's own assembly
+    // already does (`resolve_slide_ole_preview_images`, called from
+    // `resolve_slide_render_inputs`), applied to THIS tier -- keyed by
+    // this tier's own part name, because the `vmlDrawing`
+    // relationship that reaches a preview is declared in the rels of
+    // the part the OLE frame is authored in, not the slide's.
+    //
+    // Without this, `ole_objects` just below still routed every
+    // inherited OLE frame to the placeholder grid, but nothing ever
+    // looked for the picture PowerPoint actually paints there, so an
+    // OLE object on a LAYOUT could only ever render as the
+    // placeholder. `Test_Examples/pptx/poi_alterman_security.pptx`'s
+    // `slideLayout1` is exactly that: two `p:graphicFrame`s (the deck's
+    // FPKIPA logo and its large grey watermark) whose previews live in
+    // `ppt/drawings/vmlDrawing2.vml`, reached through
+    // `ppt/slideLayouts/_rels/slideLayout1.xml.rels`.
+    images.extend(drop_undecodable_metafile_previews(
+        resolve_slide_ole_preview_images(&bg_tree, package, part_name, xml_limits),
+    ));
 
     // Same fill-overlay substitution the slide's own assembly applies
     // (`apply_fill_overlay_gradients`) -- the driving fixture's own
@@ -3180,6 +3200,48 @@ pub fn resolve_slide_charts(
         .filter_map(|(frame_id, rid)| {
             let chart = load_chart(package, slide_part_name, &rid, xml_limits)?;
             Some((frame_id, chart))
+        })
+        .collect()
+}
+
+/// Drop every resolved OLE preview whose bytes are a metafile this
+/// workspace cannot actually decode, leaving those frames on SPEC-17's
+/// own OLE placeholder (`xenon_raster::placeholder::
+/// ole_object_placeholder`'s grid) rather than the EMF/WMF hatch.
+///
+/// **The gate lives here, at the paint decision, not inside the
+/// resolver** -- the identical split `resolve_slide_control_fallback_
+/// pictures`' own call site just above already states for ActiveX
+/// control previews: finding the preview is always correct, and
+/// `resolve_slide_ole_preview_images` stays a faithful reader of what
+/// the file authors.
+///
+/// **Measured reason, and the same one that gate cites.** An OLE
+/// frame's legacy preview is very often an EMF (never decodable here at
+/// all) or a WMF outside `xenon_raster::wmf`'s disclosed record
+/// allowlist, and what PowerPoint paints in such a frame -- an embedded
+/// worksheet, a chart, a small object icon -- is predominantly light.
+/// The amber hatch covers that whole box in saturated ink, which is
+/// further from PowerPoint's own pixels than the pale OLE grid the
+/// frame would otherwise keep. On `Test_Examples/pptx/poi_bug54570.pptx`
+/// (slide1's `p:oleObj` preview is `ppt/media/image1.emf`, over a
+/// PowerPoint export that is a mostly-white pivot chart) the hatch moved
+/// `blur_abs` 24.950 -> 33.160 and the composite 73.81 -> 88.84; on
+/// `poi_bug64693.pptx` (a small object icon) 1.012 -> 1.157 and
+/// 20.47 -> 23.26. Both worse, and visibly so.
+///
+/// This changes nothing for a preview that really decodes: every PNG/
+/// JPEG/GIF preview, and every WMF the decoder does accept, passes
+/// through untouched -- including both of `poi_alterman_security.pptx`'s
+/// own layout previews, which are PNGs.
+fn drop_undecodable_metafile_previews(
+    previews: Vec<(ObjectId, Vec<u8>, ImageCrop)>,
+) -> Vec<(ObjectId, Vec<u8>, ImageCrop)> {
+    previews
+        .into_iter()
+        .filter(|(_, bytes, _)| {
+            xenon_raster::placeholder::sniff_metafile(bytes).is_none()
+                || xenon_raster::wmf::decode_wmf(bytes).is_some()
         })
         .collect()
 }
@@ -10576,4 +10638,139 @@ pub fn render_all_slides(
         }
     }
     Ok(outcomes)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod ole_preview_gate_tests {
+    use super::*;
+
+    /// A minimal, structurally real EMF: an `ENHMETAHEADER` (88 bytes,
+    /// the base non-extended header) followed by an `EMR_EOF` record (20
+    /// bytes), with `nBytes`/`nRecords` correctly describing the actual
+    /// file rather than placeholder zeros -- the same construction
+    /// `xenon_raster::placeholder`'s own tests use, so this is genuinely
+    /// sniffed as EMF rather than merely starting with the right magic.
+    fn minimal_emf() -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&1u32.to_le_bytes()); // iType = EMR_HEADER
+        out.extend_from_slice(&88u32.to_le_bytes()); // nSize
+        out.extend_from_slice(&[0u8; 16]); // rclBounds
+        out.extend_from_slice(&[0u8; 16]); // rclFrame
+        out.extend_from_slice(&0x464D_4520u32.to_le_bytes()); // ENHMETA_SIGNATURE
+        out.extend_from_slice(&0x0001_0000u32.to_le_bytes()); // nVersion
+        out.extend_from_slice(&108u32.to_le_bytes()); // nBytes
+        out.extend_from_slice(&2u32.to_le_bytes()); // nRecords
+        out.resize(88, 0);
+        out.extend_from_slice(&14u32.to_le_bytes()); // iType = EMR_EOF
+        out.extend_from_slice(&20u32.to_le_bytes()); // nSize
+        out.extend_from_slice(&[0u8; 12]);
+        out
+    }
+
+    /// A real 1x1 PNG -- the shape every preview that actually decodes
+    /// has, and the shape both of `poi_alterman_security.pptx`'s own
+    /// layout previews have.
+    fn tiny_png() -> Vec<u8> {
+        let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let chunk = |out: &mut Vec<u8>, tag: &[u8; 4], body: &[u8]| {
+            out.extend_from_slice(&u32::try_from(body.len()).unwrap().to_be_bytes());
+            let mut crc_input = tag.to_vec();
+            crc_input.extend_from_slice(body);
+            out.extend_from_slice(tag);
+            out.extend_from_slice(body);
+            out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
+        };
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 0, 0, 0, 0]); // 8-bit grayscale
+        chunk(&mut out, b"IHDR", &ihdr);
+        // zlib stream for one filter byte + one sample, stored (no
+        // compression), so no encoder dependency is needed here.
+        let raw = [0u8, 0u8];
+        let mut idat = vec![0x78, 0x01, 0x01, 0x02, 0x00, 0xFD, 0xFF];
+        idat.extend_from_slice(&raw);
+        idat.extend_from_slice(&adler32(&raw).to_be_bytes());
+        chunk(&mut out, b"IDAT", &idat);
+        chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    fn adler32(data: &[u8]) -> u32 {
+        let (mut a, mut b) = (1u32, 0u32);
+        for &byte in data {
+            a = (a + u32::from(byte)) % 65_521;
+            b = (b + a) % 65_521;
+        }
+        (b << 16) | a
+    }
+
+    /// The gate keeps every preview that really decodes and drops only
+    /// the metafiles no decoder in this workspace accepts -- so a frame
+    /// whose preview is an EMF keeps SPEC-17's OLE placeholder instead of
+    /// gaining the saturated EMF/WMF hatch over a box PowerPoint paints
+    /// mostly light.
+    ///
+    /// Both halves matter and are asserted together: dropping too much
+    /// would silently undo the `poi_alterman_security.pptx` fix (whose
+    /// previews are PNGs), dropping too little re-regresses
+    /// `poi_bug54570.pptx` (whose preview is `ppt/media/image1.emf`).
+    #[test]
+    fn undecodable_metafile_previews_are_dropped_and_real_images_are_kept() {
+        let png_id = ObjectId::from_key("preview-png");
+        let emf_id = ObjectId::from_key("preview-emf");
+        let png = tiny_png();
+        let emf = minimal_emf();
+        assert!(
+            xenon_raster::placeholder::sniff_metafile(&emf).is_some(),
+            "the fixture bytes must really sniff as a metafile, or this \
+             test would pass for the wrong reason"
+        );
+        assert!(
+            xenon_raster::placeholder::sniff_metafile(&png).is_none(),
+            "a PNG must not sniff as a metafile"
+        );
+
+        let kept = drop_undecodable_metafile_previews(vec![
+            (png_id, png.clone(), ImageCrop::NONE),
+            (emf_id, emf, ImageCrop::NONE),
+        ]);
+        let ids: Vec<ObjectId> = kept.iter().map(|(id, _, _)| *id).collect();
+        assert_eq!(
+            ids,
+            vec![png_id],
+            "the PNG preview survives; the undecodable EMF preview does not"
+        );
+        assert_eq!(kept[0].1, png, "surviving bytes pass through verbatim");
+    }
+
+    /// An empty input stays empty, and a list with nothing to drop comes
+    /// back untouched -- the overwhelmingly common case, and the one that
+    /// must stay a pure no-op.
+    #[test]
+    fn the_gate_is_a_no_op_when_every_preview_decodes() {
+        assert!(drop_undecodable_metafile_previews(Vec::new()).is_empty());
+        let png = tiny_png();
+        let input = vec![
+            (ObjectId::from_key("a"), png.clone(), ImageCrop::NONE),
+            (ObjectId::from_key("b"), png.clone(), ImageCrop::NONE),
+        ];
+        assert_eq!(drop_undecodable_metafile_previews(input.clone()), input);
+    }
 }

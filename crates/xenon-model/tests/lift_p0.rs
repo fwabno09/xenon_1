@@ -2662,3 +2662,70 @@ fn bg_present_preserves_trailing_csld_content_after_the_ordinal_shift() {
         "p:bg present, trailing p:custDataLst after p:spTree",
     );
 }
+
+/// `GraphicFrame::ole_spid` is mined whether the `p:oleObj` is authored as
+/// a **direct** child of `a:graphicData` or wrapped one markup-
+/// compatibility level down inside `mc:AlternateContent/mc:Choice`.
+///
+/// Both forms are written by real PowerPoint. The direct one is what
+/// `Test_Examples/pptx/poi_45541_Footer.pptx` slide1 authors; the wrapped
+/// one is what `Test_Examples/pptx/poi_alterman_security.pptx`'s own
+/// `slideLayout1` authors for both of its OLE frames, reduced here to the
+/// element nesting that matters. `ole_spid` is the only key
+/// `xenon_core::vml`'s legacy-preview lookup has, so a frame that mines
+/// `None` can never resolve the picture PowerPoint paints in its place --
+/// it falls through to the placeholder grid instead. That was the whole
+/// defect on that fixture, which is why the wrapped form is pinned here
+/// rather than left to the end-to-end render test alone.
+#[test]
+fn ole_spid_is_mined_from_a_direct_and_from_an_mc_alternatecontent_wrapped_oleobj() {
+    let frame = |inner: &str, cnvpr: u32| {
+        format!(
+            concat!(
+                "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"{}\" name=\"\"/>",
+                "<p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>",
+                "<p:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"100\" cy=\"100\"/></p:xfrm>",
+                "<a:graphic><a:graphicData ",
+                "uri=\"http://schemas.openxmlformats.org/presentationml/2006/ole\">",
+                "{}",
+                "</a:graphicData></a:graphic></p:graphicFrame>"
+            ),
+            cnvpr, inner
+        )
+    };
+    let direct = frame(r#"<p:oleObj spid="_x0000_s584709" name="Object" r:id="rId2"/>"#, 30);
+    let wrapped = frame(
+        concat!(
+            "<mc:AlternateContent ",
+            "xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\">",
+            "<mc:Choice xmlns:v=\"urn:schemas-microsoft-com:vml\" Requires=\"v\">",
+            "<p:oleObj spid=\"_x0000_s37899\" name=\"Image\" r:id=\"rId3\"><p:embed/></p:oleObj>",
+            "</mc:Choice><mc:Fallback>",
+            "<p:oleObj name=\"Image\" r:id=\"rId3\"><p:embed/></p:oleObj>",
+            "</mc:Fallback></mc:AlternateContent>"
+        ),
+        31,
+    );
+    let xml = slide_xml(&format!("{direct}{wrapped}"));
+    let tree = parse(&xml);
+    let mut diags = Vec::new();
+    let lp = lift_ok(&tree, "/ppt/slides/slideX.xml", &mut diags);
+
+    let spids: Vec<Option<&str>> = lp
+        .tree
+        .shapes
+        .iter()
+        .map(|n| match n {
+            ShapeNode::GraphicFrame(gf) => gf.ole_spid.as_deref(),
+            other => panic!("expected two graphic frames, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        spids,
+        vec![Some("_x0000_s584709"), Some("_x0000_s37899")],
+        "both the direct and the mc:AlternateContent-wrapped p:oleObj mine \
+         their own spid; the wrapped one takes mc:Choice's, in document order"
+    );
+
+    assert_emit_identity(&tree, &lp, "direct and mc-wrapped p:oleObj frames");
+}
