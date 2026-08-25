@@ -3158,10 +3158,26 @@ fn resolve_run_style(
 /// `host_face` returns `None` unless `XENON_HOST_FONTS` is set (see
 /// [`crate::fonts::host_fonts_enabled`] for exactly why that tier is
 /// opt-in and what it trades away).
-fn run_font_bytes(typeface: Option<&str>, family: FontFamily, bold: bool, italic: bool) -> &'static [u8] {
-    typeface
+///
+/// **Whichever tier answers, the result is then checked against the run's
+/// own `text`** ([`crate::fonts::face_covering_text`]): a face that
+/// cannot render the run at all -- Carlito against Hebrew, say -- would
+/// otherwise paint every character as a `.notdef` box, so the fixed
+/// bundled-family fallback order is consulted for one that can. ASCII
+/// text short-circuits before any shaping; see that function's own doc
+/// comment for the fixture, the cost, and the deliberately whole-run
+/// (not per-character) scope.
+fn run_font_bytes(
+    typeface: Option<&str>,
+    family: FontFamily,
+    bold: bool,
+    italic: bool,
+    text: &str,
+) -> &'static [u8] {
+    let preferred = typeface
         .and_then(|name| crate::fonts::host_face(name, bold, italic))
-        .unwrap_or_else(|| resolve_face(family, bold, italic))
+        .unwrap_or_else(|| resolve_face(family, bold, italic));
+    crate::fonts::face_covering_text(preferred, text, bold, italic)
 }
 
 /// Groups `text_runs` by `(shape_id, paragraph_index)` — already in
@@ -4615,14 +4631,16 @@ fn space_glyph_id(font_bytes: &[u8]) -> Option<u32> {
 /// ([`text_run_to_glyph_run`], driven directly by [`build_glyph_runs`])
 /// unconditionally, even when that one line's own text is itself mixed-
 /// direction — that fast path is untouched by this pass. Also
-/// deliberately unaffected: a reordered RTL token's own *interior* glyph
-/// sequence — [`reshape_glyphs`] below still shapes every substring
-/// (reordered token or not) via [`crate::text`]'s same underlying
-/// `RustybuzzShaper`, whose own `shape()` hardcodes left-to-right
-/// direction regardless of the substring's own resolved BiDi level (see
-/// `xenon_layout::shape`'s own doc comment) — only the ORDER these
-/// already-LTR-shaped entries appear along the line changes, not each
-/// one's own internal shaping. UAX #9 Rule L1 (trailing-whitespace/
+/// **also** correct now within each reordered token: [`reshape_glyphs`]
+/// below shapes every substring through the same `RustybuzzShaper`, and
+/// that shaper picks its buffer direction from the substring's own first
+/// strong character ([`xenon_layout::shape::shaping_direction_is_rtl`],
+/// UAX #9 P2/P3) rather than hardcoding left-to-right, so an RTL token's
+/// own interior glyph sequence comes back in visual order too. This
+/// paragraph used to record the opposite — that only the ORDER of
+/// already-LTR-shaped entries changed, never each one's own internal
+/// shaping — which was true until that direction stopped being
+/// hardcoded. UAX #9 Rule L1 (trailing-whitespace/
 /// segment-separator level reset) and Rules L3/L4 (combining-character
 /// reordering; bracket/paren mirroring) are not attempted either — see
 /// `xenon_layout::fill`'s own module doc comment for the full, equally
@@ -4747,7 +4765,7 @@ fn resolve_run_font(
 ) -> Option<ResolvedRunFont> {
     let (bold, italic, underline, strike, baseline_shift_pct1000, family, typeface) =
         resolve_run_style(run.shape_id, run.paragraph_index, run.run_index, run_styles);
-    let font_bytes = run_font_bytes(typeface, family, bold, italic);
+    let font_bytes = run_font_bytes(typeface, family, bold, italic, &run.text);
     let (upem, _glyph_count) = xenon_raster::glyph::font_summary(font_bytes)?;
     Some((
         bold,
@@ -5084,7 +5102,7 @@ fn text_run_to_glyph_run(
 ) -> (ObjectId, GlyphRunPaint) {
     let (bold, italic, underline, strike, baseline_shift_pct1000, family, typeface) =
         resolve_run_style(run.shape_id, run.paragraph_index, run.run_index, run_styles);
-    let selected_font_bytes = run_font_bytes(typeface, family, bold, italic);
+    let selected_font_bytes = run_font_bytes(typeface, family, bold, italic, &run.text);
     // `run.glyphs_emu` was shaped upstream against CARLITO_REGULAR
     // (`crate::text`'s own shaping font), so it is only reusable when the
     // selected face is literally that same slice. Comparing the slice
