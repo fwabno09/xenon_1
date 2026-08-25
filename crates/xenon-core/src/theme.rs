@@ -595,6 +595,62 @@ pub fn shape_blip_fill_grayscl(sp_pr_bag: &UnknownBag) -> bool {
     text[blip_start..blip_end].contains("<a:grayscl")
 }
 
+/// [`shape_blip_fill_grayscl`]'s own opacity sibling: a shape's direct
+/// `p:spPr/a:blipFill/a:blip/a:alphaModFix@amt` (`CT_AlphaModulateFixed`,
+/// ECMA-376 20.1.8.44) in Pct1000 -- `52000` = the image paints at 52%
+/// opacity over whatever is already behind the shape. This is the same
+/// fact [`xenon_model::lift::mine_blip_alpha_mod_fix`] already mines for
+/// a `p:pic`'s own `p:blipFill/a:blip`, read here from a shape's raw
+/// `UnknownBag` bytes instead -- the identical "raw text scan within the
+/// blip's own element span" posture this function's `r:embed` and
+/// `a:grayscl` siblings already take, and the reason a shape needed its
+/// own reader at all: a `p:sp`'s fill blip is never lifted into a
+/// `Picture`, so the picture-side mining never sees it.
+///
+/// Scoped to the `a:blip` element's own span, not merely anywhere in the
+/// `a:blipFill` bytes: `a:alphaModFix` is a member of the blip's
+/// `EG_ColorTransform` group, and a same-named element outside it (a
+/// foreign-namespace sibling of `a:blip`) must not be mistaken for one.
+///
+/// `None` -- meaning fully opaque, the overwhelmingly common case and
+/// REL-REQ-5's "absent, never fabricated" -- for no `a:blipFill`, no
+/// `a:blip`, no `a:alphaModFix`, an `a:alphaModFix` with no `amt`
+/// attribute (ECMA leaves it defaulted, and a defaulted `CT_Percentage`
+/// here is 100%, i.e. exactly the no-op this `None` already means), an
+/// unparseable `amt`, or a negative one. Values above `100_000` are left
+/// for the paint side to clamp, the same posture `p:pic`'s own mining
+/// takes.
+///
+/// **Motivating fixture**: `Test_Examples/pptx/poi_backgrounds.pptx`
+/// slide3's "Isosceles Triangle 3" and "Oval 4" are tiled `a:blipFill`
+/// shapes carrying `<a:alphaModFix amt="52000"/>` and `amt="60000"`.
+/// PowerPoint's own export blends both textures with the sand-textured
+/// placeholder behind them; without this read the two shapes painted
+/// their textures fully opaque.
+#[must_use]
+pub fn shape_blip_fill_alpha_mod_fix(sp_pr_bag: &UnknownBag) -> Option<i32> {
+    let blip_fill_bytes = sp_pr_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"blipFill".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    let text = std::str::from_utf8(blip_fill_bytes).ok()?;
+    let blip_start = find_tag_start(text, "blip")?;
+    let blip_end = find_tag_close(text, blip_start, "blip")?;
+    let amf_start = find_tag_start(text, "alphaModFix")?;
+    if amf_start < blip_start || amf_start >= blip_end {
+        return None;
+    }
+    let amt = extract_own_attr(text, amf_start, "amt")?
+        .trim()
+        .parse::<i32>()
+        .ok()?;
+    if amt < 0 {
+        return None;
+    }
+    Some(amt)
+}
+
 /// [`shape_blip_fill_rid`]'s own `EG_FillModeProperties` sibling: a
 /// shape's direct `p:spPr/a:blipFill/a:tile` repeat parameters -- the
 /// picture-fill counterpart of [`bg_blip_fill_tile`]'s slide background,
@@ -12654,5 +12710,89 @@ mod tests {
             (0, 255, 0),
             "the picture's own a:ln solidFill must win over the inherited placeholder line color"
         );
+    }
+
+    /// `a:blipFill/a:blip/a:alphaModFix@amt` on a shape's own `p:spPr`,
+    /// the exact XML `Test_Examples/pptx/poi_backgrounds.pptx` slide3's
+    /// "Isosceles Triangle 3" authors. Pct1000, so `52000` is 52%.
+    #[test]
+    fn shape_blip_fill_alpha_mod_fix_reads_the_authored_amt() {
+        let mut bag = UnknownBag::new();
+        bag.push(
+            Anchor::AtStart,
+            br#"<a:blipFill dpi="0" rotWithShape="1"><a:blip r:embed="rId3"><a:alphaModFix amt="52000"/></a:blip><a:srcRect/><a:tile tx="0" ty="0" sx="100000" sy="100000" flip="none" algn="tl"/></a:blipFill>"#.to_vec(),
+        );
+        assert_eq!(shape_blip_fill_alpha_mod_fix(&bag), Some(52_000));
+    }
+
+    /// The overwhelmingly common case, and the one that must stay a
+    /// no-op: a blip fill with no `a:alphaModFix` at all paints fully
+    /// opaque. `None` here is what the caller turns into
+    /// `ImageCrop::NONE.alpha_pct1000` (`100_000`), so a wrong `Some(0)`
+    /// would make every ordinary picture-filled shape invisible.
+    #[test]
+    fn shape_blip_fill_alpha_mod_fix_is_none_without_the_element() {
+        let mut bag = UnknownBag::new();
+        bag.push(
+            Anchor::AtStart,
+            br#"<a:blipFill><a:blip r:embed="rId2"/><a:tile tx="0" ty="0"/></a:blipFill>"#.to_vec(),
+        );
+        assert_eq!(shape_blip_fill_alpha_mod_fix(&bag), None);
+    }
+
+    /// `<a:alphaModFix/>` with no `amt`: ECMA leaves the attribute
+    /// defaulted, and a defaulted `CT_Percentage` here is 100% -- exactly
+    /// the no-op `None` already means. `poi_bug68703.pptx`'s own
+    /// slideMaster logo authors precisely this bare form, so the case is
+    /// real corpus XML, not a hypothetical.
+    #[test]
+    fn shape_blip_fill_alpha_mod_fix_is_none_for_a_bare_element_with_no_amt() {
+        let mut bag = UnknownBag::new();
+        bag.push(
+            Anchor::AtStart,
+            br#"<a:blipFill><a:blip r:embed="rId4"><a:alphaModFix/></a:blip><a:stretch/></a:blipFill>"#.to_vec(),
+        );
+        assert_eq!(shape_blip_fill_alpha_mod_fix(&bag), None);
+    }
+
+    /// A negative `amt` is not a percentage; reject it rather than
+    /// letting it reach the paint side, the same posture
+    /// `xenon_model::lift::mine_blip_alpha_mod_fix` takes for a `p:pic`.
+    #[test]
+    fn shape_blip_fill_alpha_mod_fix_rejects_a_negative_amt() {
+        let mut bag = UnknownBag::new();
+        bag.push(
+            Anchor::AtStart,
+            br#"<a:blipFill><a:blip r:embed="rId3"><a:alphaModFix amt="-1"/></a:blip></a:blipFill>"#.to_vec(),
+        );
+        assert_eq!(shape_blip_fill_alpha_mod_fix(&bag), None);
+    }
+
+    /// The scoping guard: `a:alphaModFix` is a member of the *blip's*
+    /// own `EG_ColorTransform` group. A same-named element that is a
+    /// sibling of `a:blip` rather than a child of it is not one, and
+    /// must not be mistaken for one -- otherwise a shape that authored
+    /// no opacity at all would paint translucent.
+    #[test]
+    fn shape_blip_fill_alpha_mod_fix_ignores_an_element_outside_the_blips_own_span() {
+        let mut bag = UnknownBag::new();
+        bag.push(
+            Anchor::AtStart,
+            br#"<a:blipFill><a:blip r:embed="rId3"/><a:alphaModFix amt="52000"/></a:blipFill>"#
+                .to_vec(),
+        );
+        assert_eq!(shape_blip_fill_alpha_mod_fix(&bag), None);
+    }
+
+    /// No `a:blipFill` in the bag at all (a solid-filled shape): `None`,
+    /// never a fabricated value.
+    #[test]
+    fn shape_blip_fill_alpha_mod_fix_is_none_without_a_blip_fill() {
+        let mut bag = UnknownBag::new();
+        bag.push(
+            Anchor::AtStart,
+            br#"<a:solidFill><a:srgbClr val="FF0000"/></a:solidFill>"#.to_vec(),
+        );
+        assert_eq!(shape_blip_fill_alpha_mod_fix(&bag), None);
     }
 }

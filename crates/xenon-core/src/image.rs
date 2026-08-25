@@ -41,8 +41,9 @@ use xenon_xml::rawtree::{RawKind, RawTree};
 use crate::theme::{
     bg_blip_fill, bg_blip_fill_fill_rect, bg_blip_fill_tile, bg_style_ref,
     bg_style_slot_blip_duotone, bg_style_slot_blip_embed, bg_style_slot_blip_fill_rect,
-    bg_style_slot_blip_tile, element_local_name, shape_blip_fill_grayscl, shape_blip_fill_rid,
-    shape_blip_fill_tile, BgFillRect, BgTileInfo, ClrMap, ColorScheme, ResolvedDuotone,
+    bg_style_slot_blip_tile, element_local_name, shape_blip_fill_alpha_mod_fix,
+    shape_blip_fill_grayscl, shape_blip_fill_rid, shape_blip_fill_tile, BgFillRect, BgTileInfo,
+    ClrMap, ColorScheme, ResolvedDuotone,
 };
 use crate::vml::vml_preview_relid;
 
@@ -187,12 +188,30 @@ fn collect_images(
                         .as_ref()
                         .and_then(|sp_pr| shape_blip_fill_tile(&sp_pr.unknown))
                         .map(to_bg_tile_info);
+                    // `a:blipFill/a:blip/a:alphaModFix@amt` -- the fill
+                    // image's own opacity. Same `UnknownBag` scan as the
+                    // three reads above; absent means fully opaque, which
+                    // is `ImageCrop::NONE`'s own `alpha_pct1000` identity
+                    // of `100_000`, NOT `0` (a derived `Default` would get
+                    // this backwards and paint every uncredited shape fill
+                    // invisible -- see `ImageCrop`'s own hand-written
+                    // impl). A `p:pic` reaches the identical paint-time
+                    // `apply_alpha_mod_fix` through
+                    // `Picture::alpha_mod_fix_pct1000`; a shape's fill
+                    // blip is never lifted into a `Picture`, so it needs
+                    // this second reader to reach the same place.
+                    let alpha_pct1000 = s
+                        .sp_pr
+                        .as_ref()
+                        .and_then(|sp_pr| shape_blip_fill_alpha_mod_fix(&sp_pr.unknown))
+                        .unwrap_or(ImageCrop::NONE.alpha_pct1000);
                     out.push((
                         s.id,
                         bytes,
                         ImageCrop {
                             grayscale,
                             tile,
+                            alpha_pct1000,
                             ..ImageCrop::NONE
                         },
                     ));
