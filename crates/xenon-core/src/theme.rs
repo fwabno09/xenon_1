@@ -3458,6 +3458,54 @@ pub fn bg_blip_fill(tree: &RawTree) -> Option<String> {
     extract_own_attr(text, blip_start, "r:embed")
 }
 
+/// [`bg_blip_fill`]'s own opacity sibling: a slide background
+/// `a:blipFill/a:blip/a:alphaModFix@amt` (`CT_AlphaModulateFixed`,
+/// ECMA-376 20.1.8.44), Pct1000 -- `100_000` is fully opaque, and the
+/// authored value scales the whole image's alpha uniformly.
+///
+/// `None` -- the overwhelmingly common case -- when the background is
+/// not a picture fill at all, or its `a:blip` authors no
+/// `a:alphaModFix`: the image then paints fully opaque, this crate's
+/// own pre-existing behaviour for every background picture.
+/// `Some(100_000)` for a bare `<a:alphaModFix/>` -- ECMA's own stated
+/// default for the absent attribute, which is also a no-op, so the two
+/// cases paint identically and the distinction costs nothing.
+///
+/// **Motivating fixture**: `Test_Examples/pptx/poi_bug68703.pptx`'s own
+/// `slideMaster1` authors `<p:bg><p:bgPr><a:blipFill dpi="0"
+/// rotWithShape="1"><a:blip r:embed="rId3"><a:alphaModFix amt="46000"/>
+/// <a:lum/></a:blip>...` -- a map of Flanders PowerPoint paints at 46%
+/// opacity as a pale wash behind the slide's table. Unread, this engine
+/// painted it fully opaque: a saturated green covering most of the
+/// slide, 14.3 mean absolute channel error against PowerPoint's own
+/// export.
+///
+/// **Scope**: the *direct* `p:bgPr` picture fill only, matching
+/// [`bg_blip_fill`] itself. A background reached through `p:bgRef`'s
+/// style-matrix indirection ([`bg_style_slot_blip_embed`]) is not read
+/// for `a:alphaModFix` here -- a disclosed gap, the same one
+/// [`bg_blip_fill`]'s own duotone counterpart states in reverse (that
+/// one covers only the style-slot path). No fixture in this corpus
+/// authors the style-slot combination; when one appears, this is the
+/// function to give a `bg_style_slot_blip_alpha_mod_fix` sibling,
+/// never a silently-assumed opacity.
+#[must_use]
+pub fn bg_blip_alpha_mod_fix(tree: &RawTree) -> Option<i32> {
+    let csld = find_first_by_local_name(tree, tree.root_index(), b"cSld")?;
+    let bg = find_first_by_local_name(tree, csld, b"bg")?;
+    let bg_pr = find_first_by_local_name(tree, bg, b"bgPr")?;
+    let blip_fill = direct_child_by_local_name(tree, bg_pr, b"blipFill")?;
+    let text = std::str::from_utf8(tree.bytes(tree.node(blip_fill).span)).ok()?;
+    let tag_start = find_tag_start(text, "alphaModFix")?;
+    // ECMA's own default for an absent/unparsable `amt` is 100%, i.e.
+    // fully opaque -- never 0, which would erase the whole background.
+    Some(
+        extract_own_attr(text, tag_start, "amt")
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .unwrap_or(100_000),
+    )
+}
+
 /// [`bg_blip_fill_tile`]'s own return shape: a background `a:blipFill`'s
 /// `a:tile` repeat parameters, read but not yet resolved against any
 /// particular canvas size or decoded image (that happens at paint time,
@@ -10526,6 +10574,59 @@ mod tests {
             None,
             "r:link (external media) is out of scope, same MEDIA-REQ-6 posture as p:pic"
         );
+    }
+
+    // ---- p:bgPr/a:blipFill/a:blip/a:alphaModFix (the same background
+    // blipFill's own uniform opacity) ---------------------------------------
+
+    /// `Test_Examples/pptx/poi_bug68703.pptx`'s own `slideMaster1`
+    /// background, verbatim: a map painted at 46% opacity as a pale wash.
+    /// Unread, it painted fully opaque -- a saturated green over most of
+    /// the slide.
+    #[test]
+    fn bg_blip_alpha_mod_fix_reads_the_real_files_own_amt() {
+        let xml = sld_with_bg(
+            r#"<p:bg><p:bgPr><a:blipFill dpi="0" rotWithShape="1">
+               <a:blip r:embed="rId3"><a:alphaModFix amt="46000"/><a:lum/></a:blip>
+               <a:srcRect/><a:stretch><a:fillRect t="34000" b="11000"/></a:stretch>
+               </a:blipFill><a:effectLst/></p:bgPr></p:bg>"#,
+        );
+        assert_eq!(bg_blip_alpha_mod_fix(&parse_bytes(&xml)), Some(46_000));
+    }
+
+    /// A bare `<a:alphaModFix/>` means ECMA's own default `amt`, 100% --
+    /// fully opaque. Defaulting it to `0` instead would erase the whole
+    /// background, so this is pinned explicitly rather than left to the
+    /// reader. `poi_bug68703.pptx`'s own logo `p:pic` authors exactly this
+    /// bare form.
+    #[test]
+    fn bg_blip_alpha_mod_fix_defaults_a_bare_element_to_fully_opaque() {
+        let xml = sld_with_bg(
+            r#"<p:bg><p:bgPr><a:blipFill><a:blip r:embed="rId2"><a:alphaModFix/>
+               </a:blip><a:stretch/></a:blipFill></p:bgPr></p:bg>"#,
+        );
+        assert_eq!(bg_blip_alpha_mod_fix(&parse_bytes(&xml)), Some(100_000));
+    }
+
+    /// `None` -- meaning "paint opaque, unchanged" -- for a picture
+    /// background whose `a:blip` authors no `a:alphaModFix` at all, for a
+    /// non-picture background, and for no `p:bg` whatsoever. All three are
+    /// the common case; none may fabricate an opacity.
+    #[test]
+    fn bg_blip_alpha_mod_fix_is_none_without_an_authored_alpha_mod_fix() {
+        let plain_blip = sld_with_bg(
+            r#"<p:bg><p:bgPr><a:blipFill><a:blip r:embed="rId2"/><a:stretch/>
+               </a:blipFill></p:bgPr></p:bg>"#,
+        );
+        assert_eq!(bg_blip_alpha_mod_fix(&parse_bytes(&plain_blip)), None);
+
+        let solid = sld_with_bg(
+            r#"<p:bg><p:bgPr><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill>
+               </p:bgPr></p:bg>"#,
+        );
+        assert_eq!(bg_blip_alpha_mod_fix(&parse_bytes(&solid)), None);
+
+        assert_eq!(bg_blip_alpha_mod_fix(&parse_bytes(&sld_with_bg(""))), None);
     }
 
     // ---- p:bgPr/a:blipFill/a:tile (the same background blipFill's own

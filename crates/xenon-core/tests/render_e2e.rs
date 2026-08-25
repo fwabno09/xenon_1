@@ -5851,6 +5851,7 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
             resolved.background_tile.as_ref(),
             Some(&resolved.background_fill_rect),
             resolved.background_duotone.as_ref(),
+            resolved.background_alpha_pct1000,
             &resolved.line_ends,
             &shadows,
             &soft_edges,
@@ -6523,6 +6524,7 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
             resolved.background_tile.as_ref(),
             Some(&resolved.background_fill_rect),
             resolved.background_duotone.as_ref(),
+            resolved.background_alpha_pct1000,
             &resolved.line_ends,
             &shadows,
             &soft_edges,
@@ -7494,6 +7496,7 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
             resolved.background_tile.as_ref(),
             Some(&resolved.background_fill_rect),
             resolved.background_duotone.as_ref(),
+            resolved.background_alpha_pct1000,
             &resolved.line_ends,
             &shadows,
             &soft_edges,
@@ -9624,15 +9627,29 @@ fn real_world_poi_bug68703_table_resolves_no_style_fill_anywhere() {
     // Exact values: the slide master's own background picture shows
     // straight through the fully transparent cell, unmodified by any
     // table-style fill -- not even `wholeTbl`'s own well-formed E8ECF4.
+    //
+    // `header_col1` was `[204, 220, 200]` when this test was written,
+    // hand-verified against this engine's own CLI output. That value was
+    // the background picture painted FULLY OPAQUE, i.e. it pinned a bug:
+    // that picture's own `a:blip/a:alphaModFix amt=46000` went unread
+    // (`crate::theme::bg_blip_alpha_mod_fix` now reads it), so the map
+    // behind this table painted a saturated green instead of the pale
+    // wash PowerPoint shows. The expected value now comes from
+    // PowerPoint's own COM export of this slide rather than from our own
+    // output -- at this exact pixel that export reads (232, 239, 230),
+    // which this engine now reproduces exactly. The test is strictly
+    // stronger for it: it went from pinning what we happened to paint to
+    // pinning what PowerPoint paints.
     assert_eq!(
         header_col0, [255, 255, 255, 255],
         "header col0 interior: the slide's own white canvas, not \
          wholeTbl's E8ECF4 (232,236,244) or firstRow's accent1"
     );
     assert_eq!(
-        header_col1, [204, 220, 200, 255],
+        header_col1, [232, 239, 230, 255],
         "header col1 interior: the slide master's own background picture \
-         bleeding through unmodified"
+         bleeding through at its authored 46% opacity -- PowerPoint's own \
+         value at this pixel, not a table-style fill"
     );
 }
 

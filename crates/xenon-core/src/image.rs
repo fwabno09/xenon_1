@@ -40,7 +40,7 @@ use xenon_xml::emit::UnknownBag;
 use xenon_xml::rawtree::{RawKind, RawTree};
 
 use crate::theme::{
-    bg_blip_fill, bg_blip_fill_fill_rect, bg_blip_fill_tile, bg_style_ref,
+    bg_blip_alpha_mod_fix, bg_blip_fill, bg_blip_fill_fill_rect, bg_blip_fill_tile, bg_style_ref,
     bg_style_slot_blip_duotone, bg_style_slot_blip_embed, bg_style_slot_blip_fill_rect,
     bg_style_slot_blip_tile, element_local_name, shape_blip_fill_grayscl, shape_blip_fill_rid,
     shape_blip_fill_tile, BgFillRect, BgTileInfo, ClrMap, ColorScheme, ResolvedDuotone,
@@ -687,6 +687,7 @@ pub fn resolve_slide_background_image(
     Option<RasterBgTileInfo>,
     RasterBgFillRect,
     Option<RasterDuotone>,
+    Option<i32>,
 )> {
     let levels: [(Option<&RawTree>, Option<&str>); 3] = [
         (Some(slide_tree), Some(slide_part_name)),
@@ -716,7 +717,14 @@ pub fn resolve_slide_background_image(
                 // would need its own literal-color-only contract, a
                 // disclosed gap (this function's own doc comment), never
                 // a silently mis-substituted color.
-                return Some((bytes, tile, fill_rect, None));
+                //
+                // `a:blip/a:alphaModFix` needs no such color context --
+                // it is a plain uniform opacity scale -- so unlike
+                // duotone it IS read on this direct path, from the same
+                // winning level's own tree, never mixed across levels
+                // (the posture `tile` and `fill_rect` already have).
+                let alpha = bg_blip_alpha_mod_fix(t);
+                return Some((bytes, tile, fill_rect, None, alpha));
             }
             // `bg_blip_fill` found nothing at this level — either this
             // level's own `p:bg` is absent, or (`EG_BackgroundProperties`
@@ -748,7 +756,10 @@ pub fn resolve_slide_background_image(
                 scheme,
             )
             .map(to_duotone);
-            Some((bytes, tile, fill_rect, duotone))
+            // Not read on the style-slot path -- `bg_blip_alpha_mod_fix`'s
+            // own disclosed scope. `None` here means "paint opaque, as
+            // before", never a fabricated opacity.
+            Some((bytes, tile, fill_rect, duotone, None))
         })();
         if resolved.is_some() {
             return resolved;
@@ -821,6 +832,11 @@ pub(crate) fn fill_rect_as_crop(fill_rect: [i32; 4]) -> Option<ImageCrop> {
         // resolve_slide_chart_background_images`) set `tile` on the
         // returned crop themselves.
         tile: None,
+        // `a:stretch/a:fillRect` says nothing about opacity: a fill-rect
+        // inset never implies one. `100_000` is `alpha_pct1000`'s own
+        // identity (fully opaque), not `0` -- which is why `ImageCrop`
+        // has a hand-written `Default` rather than a derived one.
+        alpha_pct1000: ImageCrop::NONE.alpha_pct1000,
     })
 }
 

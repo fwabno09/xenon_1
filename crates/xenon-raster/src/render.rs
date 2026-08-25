@@ -795,6 +795,7 @@ fn paint_scene(
     background_tile: Option<&BgTileInfo>,
     background_fill_rect: Option<&BgFillRect>,
     background_duotone: Option<&Duotone>,
+    background_alpha_pct1000: Option<i32>,
     line_ends: &[(ObjectId, LineEndArrows)],
     shadows: &[(ObjectId, ShadowPaint)],
     soft_edges: &[(ObjectId, SoftEdgePaint)],
@@ -890,6 +891,26 @@ fn paint_scene(
             // the decoded pixels untouched, REL-REQ-5.
             if let Some(duotone) = background_duotone {
                 crate::image::apply_duotone(&mut image.premultiplied_rgba, duotone);
+            }
+            // `a:blip/a:alphaModFix@amt` (`xenon_core::theme::
+            // bg_blip_alpha_mod_fix`) -- a uniform opacity scale over the
+            // whole background image, the exact call-site shape
+            // `background_duotone` just above already has, and the same
+            // transform `ImageCrop::alpha_pct1000` applies to a `p:pic`'s
+            // own blip further down this function. Applied once, here,
+            // after decode and before either paint branch, so the stretch
+            // and tile paths scale identically and each decoded pixel is
+            // transformed exactly once however many tiles it is later
+            // painted into.
+            //
+            // After duotone, not before: duotone maps each pixel onto a
+            // two-endpoint ramp by luminance, which a pre-applied alpha
+            // scale would have already darkened in the premultiplied
+            // buffer, shifting every pixel's ramp position. Recolour
+            // first, then fade -- and no real fixture authors both, so
+            // this order is a stated choice, not a measured one.
+            if let Some(pct1000) = background_alpha_pct1000 {
+                crate::image::apply_alpha_mod_fix(&mut image.premultiplied_rgba, pct1000);
             }
             // ECMA-376 `a:tile`'s repeat period is the image's own
             // *native* size, which is what its bytes declare as their
@@ -3014,6 +3035,7 @@ fn render_scene_png_core(
         None,
         None,
         None,
+        None,
         &[],
         &[],
         &[],
@@ -3056,6 +3078,7 @@ fn render_scene_jpeg_core(
         font_bytes,
         images,
         &[],
+        None,
         None,
         None,
         None,
@@ -3130,6 +3153,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         None,
         None,
         None,
+        None,
         &[],
         &[],
         &[],
@@ -3175,6 +3199,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         font_bytes,
         images,
         ole_placeholders,
+        None,
         None,
         None,
         None,
@@ -3265,6 +3290,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
     background_tile: Option<&BgTileInfo>,
     background_fill_rect: Option<&BgFillRect>,
     background_duotone: Option<&Duotone>,
+    background_alpha_pct1000: Option<i32>,
     line_ends: &[(ObjectId, LineEndArrows)],
 ) -> Result<Vec<u8>, RasterError> {
     let buf = paint_scene(
@@ -3285,6 +3311,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         background_tile,
         background_fill_rect,
         background_duotone,
+        background_alpha_pct1000,
         line_ends,
         &[],
         &[],
@@ -3318,6 +3345,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
     background_tile: Option<&BgTileInfo>,
     background_fill_rect: Option<&BgFillRect>,
     background_duotone: Option<&Duotone>,
+    background_alpha_pct1000: Option<i32>,
     line_ends: &[(ObjectId, LineEndArrows)],
 ) -> Result<Vec<u8>, RasterError> {
     let buf = paint_scene(
@@ -3338,6 +3366,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         background_tile,
         background_fill_rect,
         background_duotone,
+        background_alpha_pct1000,
         line_ends,
         &[],
         &[],
@@ -3400,6 +3429,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
     background_tile: Option<&BgTileInfo>,
     background_fill_rect: Option<&BgFillRect>,
     background_duotone: Option<&Duotone>,
+    background_alpha_pct1000: Option<i32>,
     line_ends: &[(ObjectId, LineEndArrows)],
     shadows: &[(ObjectId, ShadowPaint)],
     soft_edges: &[(ObjectId, SoftEdgePaint)],
@@ -3424,6 +3454,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         background_tile,
         background_fill_rect,
         background_duotone,
+        background_alpha_pct1000,
         line_ends,
         shadows,
         soft_edges,
@@ -3457,6 +3488,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
     background_tile: Option<&BgTileInfo>,
     background_fill_rect: Option<&BgFillRect>,
     background_duotone: Option<&Duotone>,
+    background_alpha_pct1000: Option<i32>,
     line_ends: &[(ObjectId, LineEndArrows)],
     shadows: &[(ObjectId, ShadowPaint)],
     soft_edges: &[(ObjectId, SoftEdgePaint)],
@@ -3481,6 +3513,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         background_tile,
         background_fill_rect,
         background_duotone,
+        background_alpha_pct1000,
         line_ends,
         shadows,
         soft_edges,
@@ -4787,7 +4820,7 @@ mod tests {
         let render = |line_ends: &[(ObjectId, LineEndArrows)]| {
             let bytes = render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_background_image(
                 &resolved, &[], &[], &strokes, &widths, &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[],
-                &[], &[], &[], None, None, None, None, line_ends,
+                &[], &[], &[], None, None, None, None, None, line_ends,
             )
             .expect("render succeeds");
             decode_png(&bytes).expect("valid PNG")
@@ -4896,7 +4929,7 @@ mod tests {
 
         let bytes = render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_background_image(
             &resolved, &[], &kinds, &strokes, &widths, &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[],
-            &[], &[], &[], None, None, None, None, &line_ends,
+            &[], &[], &[], None, None, None, None, None, &line_ends,
         )
         .expect("render succeeds");
         let img = decode_png(&bytes).expect("valid PNG");
@@ -7940,7 +7973,7 @@ mod tests {
                 &[],
                 None,
                 None,
-                None, None,
+                None, None, None,
                 &[],
             )
             .expect("renders without shadows");
@@ -7961,7 +7994,7 @@ mod tests {
                 &[],
                 None,
                 None,
-                None, None,
+                None, None, None,
                 &[],
                 &[(id, shadow)],
                 &[],
@@ -8113,7 +8146,7 @@ mod tests {
                     &[],
                     None,
                     None,
-                    None, None,
+                    None, None, None,
                     &[],
                     shadows,
                     &[],
@@ -8227,7 +8260,7 @@ mod tests {
                     &[],
                     None,
                     None,
-                    None, None,
+                    None, None, None,
                     &[],
                     &[],
                     soft_edges,
@@ -8341,7 +8374,7 @@ mod tests {
                 &[],
                 None,
                 None,
-                None, None,
+                None, None, None,
                 &[],
                 &[],
                 &[(id, SoftEdgePaint { rad_emu })],
@@ -8420,7 +8453,7 @@ mod tests {
                 &[],
                 None,
                 None,
-                None, None,
+                None, None, None,
                 &[],
                 &[],
                 soft_edges,
@@ -8496,7 +8529,7 @@ mod tests {
                 &[],
                 Some(image),
                 tile,
-                None, None,
+                None, None, None,
                 &[],
             )
             .expect("renders");
