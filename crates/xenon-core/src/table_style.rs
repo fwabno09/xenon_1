@@ -206,6 +206,37 @@ struct TableStyleTextStyle {
 /// One part's `a:tcTxStyle` -> [`TableStyleTextStyle`]. `a:tcTxStyle` is
 /// a direct child of the named part (`a:wholeTbl`/`a:firstRow`/…),
 /// sibling of `a:tcStyle` — not nested inside it.
+///
+/// **The colour is read only when it is a `a:schemeClr`**; a literal
+/// `a:srgbClr`/`a:sysClr`/`a:prstClr` there is recognized and left
+/// unapplied. That is narrower than the schema, and it is a stand-in for
+/// a mechanism this engine does not implement, stated plainly rather
+/// than dressed up as the rule itself:
+///
+/// PowerPoint ships its own definitions of the ~74 **built-in** table
+/// styles and appears to use them in preference to whatever a file's own
+/// `a:tblStyle` body says for those GUIDs.
+/// `poi_table-with-different-font-colors.pptx` is the proof: its
+/// `ppt/tableStyles.xml` entry for `{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}`
+/// ("Medium Style 2 - Accent 1", a built-in id) has been hand-edited to
+/// author `firstRow` text as `FFFF00`, `lastRow` as `0000FF`, `band2H`
+/// as `00FFFF` and `wholeTbl` as `777777` — and real PowerPoint's own
+/// export of that slide paints the header **white**, the body **black**,
+/// and the last row **white**: exactly the stock definition's own
+/// `lt1`/`dk1`, none of the file's four colours. Meanwhile
+/// `poi_table-with-theme.pptx` references `{69012ECD-…}` ("Light Style 2
+/// - Accent 1", also built-in) whose file body *does* match stock, and
+/// PowerPoint paints its `firstRow` `a:schemeClr val="bg1"` white — so
+/// `a:tcTxStyle` colour is genuinely applied, it is only this file's
+/// substituted values that are not.
+///
+/// Implementing the real rule needs the built-in style table, which is a
+/// ticket of its own. Every stock definition expresses its text colour as
+/// a scheme reference and never as a literal, so "scheme only" separates
+/// the two fixtures exactly, on every pixel measured, without inventing a
+/// table of colours. It is a proxy: a file that substitutes one *scheme*
+/// colour for another inside a built-in style would still be followed
+/// here, and would still be wrong. No corpus file does.
 fn read_tc_tx_style(tree: &RawTree, part_node: usize) -> TableStyleTextStyle {
     let mut out = TableStyleTextStyle::default();
     let Some(node) = direct_child_by_local_name(tree, part_node, b"tcTxStyle") else {
@@ -215,7 +246,11 @@ fn read_tc_tx_style(tree: &RawTree, part_node: usize) -> TableStyleTextStyle {
         out.bold = attr_str(attrs, b"b").and_then(on_off_style);
         out.italic = attr_str(attrs, b"i").and_then(on_off_style);
     }
-    out.color = fill_ref_from_solid_fill_node(tree, node);
+    // **Scheme references only** -- see this function's own doc comment
+    // above for the two fixtures that draw this line and for the
+    // mechanism it stands in for.
+    out.color = fill_ref_from_solid_fill_node(tree, node)
+        .filter(|c| matches!(c.base, FillColorRef::Scheme(_)));
     out
 }
 

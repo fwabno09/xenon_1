@@ -1954,14 +1954,38 @@ fn quad_image_transform(quad: &QuadPath, width: f32, height: f32) -> Option<Tran
 /// directly from `quad`'s own edge lengths since rotation preserves
 /// length (`quad`'s `TL`-`TR` edge is exactly the shape's real
 /// un-rotated width in device px, whatever its rotation; likewise
-/// `TL`-`BL` for height). `None` on a degenerate (zero-width or
-/// zero-height) quad, the same "nothing to paint" case
-/// [`quad_image_transform`] already returns `None` for.
+/// `TL`-`BL` for height).
+///
+/// **A collapsed axis is not "nothing to paint" for text**, which is why
+/// this no longer just forwards to [`quad_image_transform`]. A shape may
+/// author `a:ext cy="0"` (or `cx="0"`) and still hold a full text body:
+/// real PowerPoint lays that text out at its natural size and lets it
+/// overflow the box, rather than hiding it. Forwarding gave `None` on
+/// such a quad, and `transform_glyph_path_into_quad` then dropped every
+/// glyph silently — `poi_with_japanese.pptx`'s own `Rectangle 3`
+/// (`<a:off x="0" y="457200"/><a:ext cx="9144000" cy="0"/>`) carries most
+/// of that slide's body text and rendered completely blank.
+///
+/// A zero-length edge also carries no direction, so there is no rotation
+/// to recover along it: the only defined answer for the collapsed axis is
+/// the un-rotated unit basis, which is what an unrotated shape's map is
+/// anyway. Every non-degenerate quad takes the identical expressions this
+/// always computed, so nothing that painted before changes.
 fn glyph_frame_transform(quad: &QuadPath) -> Option<Transform> {
     let [(tlx, tly), (trx, try_), _, (blx, bly)] = quad.corners;
     let width = (trx - tlx).hypot(try_ - tly);
     let height = (blx - tlx).hypot(bly - tly);
-    quad_image_transform(quad, width, height)
+    let (sx, ky) = if width > 0.0 {
+        ((trx - tlx) / width, (try_ - tly) / width)
+    } else {
+        (1.0, 0.0)
+    };
+    let (kx, sy) = if height > 0.0 {
+        ((blx - tlx) / height, (bly - tly) / height)
+    } else {
+        (0.0, 1.0)
+    };
+    Some(Transform::from_row(sx, ky, kx, sy, tlx, tly))
 }
 
 /// Map one point through `transform` — a thin wrapper around
@@ -3132,6 +3156,50 @@ impl RasterBackend for TinySkiaBackend {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// A shape may author `a:ext cy="0"` (or `cx="0"`) and still hold a
+    /// full text body -- PowerPoint lays that text out at its natural
+    /// size and lets it overflow the box.
+    /// `poi_with_japanese.pptx`'s own `Rectangle 3`
+    /// (`<a:off x="0" y="457200"/><a:ext cx="9144000" cy="0"/>`) carries
+    /// most of that slide's body text; while `glyph_frame_transform`
+    /// forwarded a degenerate quad to `quad_image_transform`'s own
+    /// `None`, every one of those glyphs was dropped silently and the
+    /// slide rendered without them.
+    #[test]
+    fn glyph_frame_transform_still_maps_text_in_a_zero_height_box() {
+        let flat = QuadPath {
+            corners: [(10.0, 20.0), (110.0, 20.0), (110.0, 20.0), (10.0, 20.0)],
+        };
+        let t = glyph_frame_transform(&flat).expect("a zero-height box still lays text out");
+        // The collapsed axis carries no direction, so it takes the
+        // un-rotated unit basis: local (0,0) is the box's own corner and
+        // local (x, y) lands x right and y down from it, unscaled.
+        assert_eq!(map_point(t, 0.0, 0.0), (10.0, 20.0));
+        assert_eq!(map_point(t, 30.0, 0.0), (40.0, 20.0));
+        assert_eq!(map_point(t, 0.0, 12.0), (10.0, 32.0));
+
+        // Same for a zero-*width* box.
+        let thin = QuadPath {
+            corners: [(10.0, 20.0), (10.0, 20.0), (10.0, 90.0), (10.0, 90.0)],
+        };
+        let t = glyph_frame_transform(&thin).expect("a zero-width box still lays text out");
+        assert_eq!(map_point(t, 0.0, 0.0), (10.0, 20.0));
+        assert_eq!(map_point(t, 30.0, 0.0), (40.0, 20.0));
+    }
+
+    /// The non-degenerate path must be untouched by that change -- an
+    /// ordinary axis-aligned box still maps local pen space one-to-one
+    /// onto itself plus a translation, exactly as before.
+    #[test]
+    fn glyph_frame_transform_is_unchanged_for_an_ordinary_box() {
+        let quad = QuadPath {
+            corners: [(10.0, 20.0), (110.0, 20.0), (110.0, 90.0), (10.0, 90.0)],
+        };
+        let t = glyph_frame_transform(&quad).expect("ordinary box");
+        assert_eq!(map_point(t, 0.0, 0.0), (10.0, 20.0));
+        assert_eq!(map_point(t, 30.0, 12.0), (40.0, 32.0));
+    }
 
     #[test]
     fn begin_fills_the_background() {
