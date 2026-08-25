@@ -1945,6 +1945,45 @@ mod tests {
     }
 
     #[test]
+    fn no_mutation_of_a_control_preview_can_panic_the_decoder() {
+        // This is a decoder for untrusted embedded bytes: malformed input
+        // must degrade to "paint nothing", never to a panic. The new
+        // record arms all read through `WmfCursor`'s bounds-checked
+        // `Option` reads and the shared `record_end` bookkeeping, but
+        // that is an argument, not evidence -- so exercise it.
+        //
+        // Deterministic (fixed LCG, no `rand` dependency) so a failure is
+        // reproducible rather than a flake.
+        let base = build_control_preview_wmf([200, 200, 200]);
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..4000 {
+            let mut m = base.clone();
+            // Corrupt a few bytes: record sizes, opcodes, counts and
+            // coordinates all live in here, so this reaches the length
+            // and enum validation on every new arm.
+            for _ in 0..(1 + next() as usize % 6) {
+                let i = next() as usize % m.len();
+                m[i] = (next() % 256) as u8;
+            }
+            // Truncation is the other classic: a record whose declared
+            // size runs past the buffer.
+            if next() % 3 == 0 {
+                let keep = next() as usize % m.len();
+                m.truncate(keep);
+            }
+            // Must return, either way -- the assertion is simply that
+            // this call does not unwind.
+            let _ = decode_wmf(&m);
+        }
+    }
+
+    #[test]
     fn every_control_preview_in_the_real_fixture_shape_is_deterministic() {
         let wmf = build_control_preview_wmf([51, 153, 255]);
         let a = decode_wmf(&wmf).unwrap();
