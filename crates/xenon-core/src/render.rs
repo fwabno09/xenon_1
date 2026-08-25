@@ -2770,6 +2770,11 @@ fn resolve_table_grid_borders(
 /// multiplies this factor rather than replacing it.
 const PPT_LINE_HEIGHT_PCT1000: i64 = 120_000;
 
+/// 90 degrees in the 60000ths-of-a-degree unit every `a:xfrm@rot` in
+/// this engine already uses -- the turn `a:tcPr@vert`/`@vert270` apply
+/// to a cell's own text.
+const QUARTER_TURN_60KDEG: i32 = 90 * 60_000;
+
 /// One laid-out line inside a table cell: which run fragments it paints,
 /// and how tall it is.
 #[derive(Debug, Clone)]
@@ -3040,12 +3045,33 @@ fn table_cell_paint_additions(
                         // a `gridSpan="2"` cell against one column's
                         // width wraps text PowerPoint keeps on one line,
                         // and then grows the row for the extra lines.
-                        let width: i64 = table
-                            .col_widths_emu
-                            .iter()
-                            .skip(col_idx)
-                            .take(cell.grid_span)
-                            .fold(0i64, |a, w| a.saturating_add(*w));
+                        //
+                        // A **rotated** cell (`a:tcPr@vert`) runs its text
+                        // along the cell's own height instead, so that is
+                        // what it wraps against. The height is not known
+                        // yet at this point -- it is what this pass is
+                        // computing -- so the rotated cell wraps against
+                        // its own rows' *authored* heights, and (below)
+                        // imposes no height requirement of its own. That
+                        // is the only non-circular reading, and it is
+                        // what PowerPoint does: rows are sized by their
+                        // horizontal cells, and vertical text then wraps
+                        // into whatever height that produced.
+                        let width: i64 = if cell.vert.is_rotated() {
+                            table
+                                .rows
+                                .iter()
+                                .skip(row_idx)
+                                .take(cell.row_span)
+                                .fold(0i64, |a, r| a.saturating_add(r.height_emu))
+                        } else {
+                            table
+                                .col_widths_emu
+                                .iter()
+                                .skip(col_idx)
+                                .take(cell.grid_span)
+                                .fold(0i64, |a, w| a.saturating_add(*w))
+                        };
                         let content_w = width
                             .saturating_sub(cell.margins.l)
                             .saturating_sub(cell.margins.r);
@@ -3073,7 +3099,7 @@ fn table_cell_paint_additions(
                 row.cells
                     .iter()
                     .zip(cells)
-                    .filter(|(cell, _)| cell.row_span <= 1)
+                    .filter(|(cell, _)| cell.row_span <= 1 && !cell.vert.is_rotated())
                     .map(|(_, layout)| layout.height_emu)
                     .max()
                     .unwrap_or(0)
@@ -3089,7 +3115,8 @@ fn table_cell_paint_additions(
         // make one row as tall as three rows' worth of text.
         for (row_idx, row) in table.rows.iter().enumerate() {
             for (col_idx, cell) in row.cells.iter().enumerate() {
-                if cell.row_span <= 1 || cell.h_merge || cell.v_merge {
+                if cell.row_span <= 1 || cell.h_merge || cell.v_merge || cell.vert.is_rotated()
+                {
                     continue;
                 }
                 let Some(need) = layouts
@@ -3158,6 +3185,48 @@ fn table_cell_paint_additions(
                     flip_h: false,
                     flip_v: false,
                 });
+                // A rotated cell's *fill* stays on the upright box above;
+                // only its text turns. That needs its own shape, because
+                // a run's pen-space frame is its shape's own box: this is
+                // the cell's box with the two axes swapped, spun about
+                // the cell's own centre, and it carries no fill or stroke
+                // entry of its own -- exactly the posture the cell box
+                // already has for its border.
+                let (text_id, text_rot) = match cell.vert {
+                    crate::table::CellTextDirection::Horz => (cell_id, 0),
+                    crate::table::CellTextDirection::Vert => (
+                        frame_id.child_key(&format!(":tr{row_idx}:tc{col_idx}:vert")),
+                        QUARTER_TURN_60KDEG,
+                    ),
+                    crate::table::CellTextDirection::Vert270 => (
+                        frame_id.child_key(&format!(":tr{row_idx}:tc{col_idx}:vert")),
+                        -QUARTER_TURN_60KDEG,
+                    ),
+                };
+                if text_rot != 0 {
+                    // Swap the extents and re-centre, so the turned box
+                    // covers exactly the same ground as the cell.
+                    let (w, h) = (x1 - x0, y1 - y0);
+                    let off_x = x0 + (w - h) / 2;
+                    let off_y = y0 + (h - w) / 2;
+                    shapes.push(ResolvedShape {
+                        id: text_id,
+                        transform: shape_local_transform(
+                            off_x,
+                            off_y,
+                            h,
+                            w,
+                            text_rot,
+                            false,
+                            false,
+                        ),
+                        local_off: (off_x, off_y),
+                        local_ext: (h, w),
+                        rot_60kdeg: i64::from(text_rot),
+                        flip_h: false,
+                        flip_v: false,
+                    });
+                }
                 // No `strokes` entry: the cell box carries this cell's
                 // fill and text only. Its border is part of the shared
                 // grid emitted once, below (see this function's own doc
@@ -3227,7 +3296,7 @@ fn table_cell_paint_additions(
                         )
                         .saturating_add(line_delta);
                         glyph_runs.push((
-                            cell_id,
+                            text_id,
                             GlyphRunPaint {
                                 line_index,
                                 sz_centipt,
@@ -8727,6 +8796,7 @@ mod build_glyph_runs_wrapping_tests {
                 end_para_sz_centipt: None,
             }],
             margins,
+            vert: crate::table::CellTextDirection::Horz,
             grid_span: 1,
             row_span: 1,
             h_merge: false,
@@ -8806,6 +8876,7 @@ mod build_glyph_runs_wrapping_tests {
                 end_para_sz_centipt: Some(1100),
             }],
             margins,
+            vert: crate::table::CellTextDirection::Horz,
             grid_span: 1,
             row_span: 1,
             h_merge: false,
@@ -8838,6 +8909,43 @@ mod build_glyph_runs_wrapping_tests {
              narrow={narrow:?} wide={wide:?}"
         );
         assert_eq!(wide.lines.len(), 1);
+    }
+
+    #[test]
+    fn table_rotated_cell_wraps_against_the_cell_height_not_its_width() {
+        // `poi_table_test2.pptx`'s own `a:tcPr vert="vert270"` cell in the
+        // header: 657225 EMU wide, 461434 EMU tall, margins 137160 all
+        // round. Its text runs along the *height*, so that is what it
+        // wraps against -- and (see `row_heights` in
+        // `table_cell_paint_additions`) it imposes no height requirement
+        // on its row at all. Measuring it as if it ran horizontally made
+        // that header row 56px against PowerPoint's own 46px.
+        let margins = crate::table::RawTableCellMargins {
+            l: 137_160,
+            r: 137_160,
+            t: 137_160,
+            b: 137_160,
+        };
+        let mut cell = table_cell(
+            "erat, sed diam voluptua. At vero eos et accusam et justo",
+            None,
+            margins,
+            None,
+        );
+        cell.vert = crate::table::CellTextDirection::Vert270;
+        assert!(cell.vert.is_rotated());
+
+        // The two measurements are genuinely different answers, which is
+        // what makes choosing between them load-bearing rather than
+        // cosmetic: this cell spans three rows (1336294 EMU of height)
+        // and one 1920875 EMU column.
+        let along_height = layout_table_cell(&cell, &plain_appearance, 1_336_294 - 274_320);
+        let along_width = layout_table_cell(&cell, &plain_appearance, 1_920_875 - 274_320);
+        assert_ne!(
+            along_height.lines.len(),
+            along_width.lines.len(),
+            "height={along_height:?} width={along_width:?}"
+        );
     }
 
     #[test]

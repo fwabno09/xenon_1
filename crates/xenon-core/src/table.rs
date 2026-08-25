@@ -154,6 +154,8 @@ pub struct RawTableCell {
     /// `a:tc@vMerge` — the same, vertically: a continuation of the cell
     /// above.
     pub v_merge: bool,
+    /// `a:tcPr@vert` — which way this cell's own text runs.
+    pub vert: CellTextDirection,
     /// This cell's own directly-authored `a:tcPr/a:fill`, if any —
     /// outranks every table-style-derived fill
     /// ([`crate::table_style::resolve_cell_fill`]'s own doc comment has
@@ -194,6 +196,36 @@ pub struct RawTableParagraph {
     /// against the 11pt its `a:endParaRPr` actually authors), which grew
     /// five rows past the heights PowerPoint kept.
     pub end_para_sz_centipt: Option<i32>,
+}
+
+/// `a:tcPr@vert` (`ST_TextVerticalType`) — which way a cell's own text
+/// runs, reduced to the three cases this engine lays out.
+///
+/// The two rotated cases matter for **row height** before they matter
+/// for painting: a vertical cell's text wraps against the cell's own
+/// *height*, so its content imposes no height requirement on the row at
+/// all — the row is sized by its horizontal cells, and the vertical text
+/// then wraps into whatever height that produced. Measuring such a cell
+/// as if its text ran horizontally is what made
+/// `poi_table_test2.pptx`'s header 10px and its merged rows 3-4 29px
+/// taller than PowerPoint's.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CellTextDirection {
+    /// `horz` (or absent): ordinary left-to-right text.
+    #[default]
+    Horz,
+    /// `vert`: rotated 90 degrees clockwise, reading top to bottom.
+    Vert,
+    /// `vert270`: rotated 90 degrees anticlockwise, reading bottom to top.
+    Vert270,
+}
+
+impl CellTextDirection {
+    /// Is this one of the two rotated directions?
+    #[must_use]
+    pub fn is_rotated(self) -> bool {
+        !matches!(self, CellTextDirection::Horz)
+    }
 }
 
 /// One `a:tc`'s own text margins (`a:tcPr@marL`/`@marR`/`@marT`/`@marB`),
@@ -408,9 +440,22 @@ fn parse_cells(tr_text: &str) -> Vec<RawTableCell> {
         let merge_attr = |name: &str| -> bool {
             extract_own_attr(tc_text, 0, name).is_some_and(|v| v == "1" || v == "true")
         };
+        // `eaVert`/`mongolianVert`/`wordArtVert`/`wordArtVertRtl` are
+        // recognized `ST_TextVerticalType` values this engine does not
+        // lay out; they degrade to `Horz` rather than to a guessed
+        // rotation, the same posture every other partial read here takes.
+        let vert = match find_tag_start(tc_text, "tcPr")
+            .and_then(|start| extract_own_attr(tc_text, start, "vert"))
+            .as_deref()
+        {
+            Some("vert") => CellTextDirection::Vert,
+            Some("vert270") => CellTextDirection::Vert270,
+            _ => CellTextDirection::Horz,
+        };
         cells.push(RawTableCell {
             paragraphs,
             margins,
+            vert,
             grid_span: span_attr("gridSpan").unwrap_or(1).max(1),
             row_span: span_attr("rowSpan").unwrap_or(1).max(1),
             h_merge: merge_attr("hMerge"),
