@@ -6,7 +6,7 @@
 //! ticket; this module exists so `examples/render_slide.rs` and this
 //! iteration's corpus tests have one real, tested call site to share.
 
-use xenon_layout::affine::Affine2Fx;
+use xenon_layout::affine::{shape_local_transform, Affine2Fx};
 use xenon_layout::fill::{
     greedy_fill_lines, justify_deltas, measure_segmentation, visual_line_token_runs,
 };
@@ -2660,17 +2660,32 @@ fn diagram_paint_additions(
 
         for (i, dsp) in dsp_shapes.iter().enumerate() {
             let id = frame_id.child_key(&format!(":dsp{i}"));
+            let local_off = (
+                origin_x.saturating_add(dsp.off_emu.0),
+                origin_y.saturating_add(dsp.off_emu.1),
+            );
+            // A `dsp:sp`'s own `a:xfrm@rot`/`@flipH`/`@flipV`, composed
+            // the one way this workspace composes a shape's own
+            // rotation: `shape_local_transform`, about the box's own
+            // centre (App K B.6). `rot_60kdeg`/`flip_h`/`flip_v` on
+            // `ResolvedShape` are provenance-only -- the transform is
+            // what actually turns the quad -- so both must be set.
             shapes.push(ResolvedShape {
                 id,
-                transform: Affine2Fx::IDENTITY,
-                local_off: (
-                    origin_x.saturating_add(dsp.off_emu.0),
-                    origin_y.saturating_add(dsp.off_emu.1),
+                transform: shape_local_transform(
+                    local_off.0,
+                    local_off.1,
+                    dsp.ext_emu.0,
+                    dsp.ext_emu.1,
+                    dsp.rot_60kdeg,
+                    dsp.flip_h,
+                    dsp.flip_v,
                 ),
+                local_off,
                 local_ext: dsp.ext_emu,
-                rot_60kdeg: 0,
-                flip_h: false,
-                flip_v: false,
+                rot_60kdeg: i64::from(dsp.rot_60kdeg),
+                flip_h: dsp.flip_h,
+                flip_v: dsp.flip_v,
             });
             if let Some(fill) = dsp.fill {
                 fills.push((id, resolved_color_to_rgba8(fill)));

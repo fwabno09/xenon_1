@@ -139,6 +139,17 @@ pub struct ResolvedDiagramShape {
     pub off_emu: (i64, i64),
     /// `dsp:spPr/a:xfrm/a:ext@cx/@cy` — EMU, verbatim.
     pub ext_emu: (i64, i64),
+    /// `dsp:spPr/a:xfrm@rot` (1/60000 degree, clockwise), `0` when
+    /// unauthored. A diagram lays a great many of its shapes out by
+    /// rotating them: every one of `lo_sd_tdf125551`'s second drawing's
+    /// six shapes authors `rot="5400000"` (90°), and dropping it left a
+    /// 785633 x 3047875 EMU bar standing on end where PowerPoint lays it
+    /// flat across the frame.
+    pub rot_60kdeg: i32,
+    /// `dsp:spPr/a:xfrm@flipH`, OOXML boolean lexical space (`1`/`true`).
+    pub flip_h: bool,
+    /// `dsp:spPr/a:xfrm@flipV`.
+    pub flip_v: bool,
     /// `dsp:spPr/a:prstGeom@prst` mapped through the one shared preset
     /// table ([`crate::shape_kind::preset_name_kind`]), **including the
     /// element's `a:avLst` adjustment guides** — the whole `a:prstGeom`
@@ -281,6 +292,9 @@ pub fn resolve_slide_diagrams(
                 .map(|s| ResolvedDiagramShape {
                     off_emu: s.off_emu,
                     ext_emu: s.ext_emu,
+                    rot_60kdeg: s.rot_60kdeg,
+                    flip_h: s.flip_h,
+                    flip_v: s.flip_v,
                     kind: s
                         .prst_geom
                         .as_ref()
@@ -329,6 +343,9 @@ pub fn resolve_slide_diagrams(
 struct RawDspShape {
     off_emu: (i64, i64),
     ext_emu: (i64, i64),
+    rot_60kdeg: i32,
+    flip_h: bool,
+    flip_v: bool,
     /// `dsp:spPr/a:prstGeom@prst` plus that element's own verbatim
     /// source span (the `a:avLst` guide scanner's input) -- see
     /// [`read_dsp_sp`]'s own comment for why the span must travel with
@@ -437,6 +454,15 @@ fn read_dsp_sp(
         element_attr_i64(tree, ext, b"cx")?,
         element_attr_i64(tree, ext, b"cy")?,
     );
+    // `a:xfrm`'s own rotation/flip, the same three attributes an
+    // ordinary `p:sp`'s `a:xfrm` carries and `xenon_model::lift` already
+    // reads for it. Unauthored means unrotated/unflipped -- never a
+    // fabricated default.
+    let rot_60kdeg = element_attr_i64(tree, xfrm, b"rot")
+        .and_then(|v| i32::try_from(v).ok())
+        .unwrap_or(0);
+    let flip_h = element_attr_bool(tree, xfrm, b"flipH").unwrap_or(false);
+    let flip_v = element_attr_bool(tree, xfrm, b"flipV").unwrap_or(false);
 
     // The preset name AND the `<a:prstGeom>` span it was read from: the
     // span is what `preset_name_kind`'s own `a:avLst` guide extractors
@@ -516,6 +542,9 @@ fn read_dsp_sp(
     Some(RawDspShape {
         off_emu,
         ext_emu,
+        rot_60kdeg,
+        flip_h,
+        flip_v,
         prst_geom,
         fill_ref,
         grad_fill,
@@ -667,6 +696,18 @@ fn element_attr_utf8(tree: &RawTree, node: usize, attr: &[u8]) -> Option<String>
 
 fn element_attr_i64(tree: &RawTree, node: usize, attr: &[u8]) -> Option<i64> {
     element_attr_utf8(tree, node, attr).and_then(|s| s.parse().ok())
+}
+
+/// An attribute in ECMA's boolean lexical space (`1`/`0`/`true`/`false`)
+/// -- the same four spellings `xenon_model::lift`'s own `parse_bool`
+/// accepts for a `p:sp`'s `a:xfrm@flipH`. `None` for an absent attribute
+/// or an unrecognised spelling; the caller treats both as "unauthored".
+fn element_attr_bool(tree: &RawTree, node: usize, attr: &[u8]) -> Option<bool> {
+    match element_attr_utf8(tree, node, attr)?.as_str() {
+        "1" | "true" => Some(true),
+        "0" | "false" => Some(false),
+        _ => None,
+    }
 }
 
 /// The local element name of one `<tag …>`-starting byte span — same
@@ -1016,6 +1057,41 @@ mod tests {
             preset_name_kind(prst, ""),
             "if these agreed the fixture would not distinguish the fix"
         );
+    }
+
+    /// `lo_sd_tdf125551.pptx` slide 1's own `ppt/diagrams/drawing2.xml`,
+    /// second `dsp:sp` — its `a:xfrm` verbatim. Every shape in that
+    /// drawing carries `rot="5400000"`; the box is 785633 x 3047875 EMU,
+    /// i.e. nearly four times taller than wide, and PowerPoint lays it
+    /// FLAT across the frame. Dropping `@rot` therefore does not nudge
+    /// this shape, it stands it on end.
+    const ROTATED_DRAWING_XML: &[u8] = br#"<dsp:drawing xmlns:dsp="urn:d" xmlns:a="urn:a"><dsp:spTree><dsp:sp><dsp:spPr><a:xfrm rot="5400000"><a:off x="1977187" y="-991464"/><a:ext cx="785633" cy="3047875"/></a:xfrm><a:prstGeom prst="round2SameRect"><a:avLst/></a:prstGeom></dsp:spPr></dsp:sp><dsp:sp><dsp:spPr><a:xfrm flipH="1" flipV="true"><a:off x="1" y="2"/><a:ext cx="3" cy="4"/></a:xfrm></dsp:spPr></dsp:sp></dsp:spTree></dsp:drawing>"#;
+
+    #[test]
+    fn dsp_shapes_read_the_xfrm_rotation_and_both_flip_spellings() {
+        let tree = RawTree::parse(ROTATED_DRAWING_XML, &XmlLimits::default()).expect("parses");
+        let (package, drawing_part_name) = package_with_drawing_and_one_image(b"unused");
+        let shapes = dsp_shapes_in_drawing(&tree, &package, drawing_part_name);
+        assert_eq!(shapes.len(), 2);
+
+        let rotated = &shapes[0];
+        assert_eq!(rotated.rot_60kdeg, 5_400_000, "90 degrees, clockwise");
+        assert!(!rotated.flip_h);
+        assert!(!rotated.flip_v);
+        assert_eq!(
+            rotated.ext_emu,
+            (785_633, 3_047_875),
+            "the ext stays as authored -- rotation is a transform, not a \
+             swap of cx/cy"
+        );
+
+        // `flipH="1"` and `flipV="true"` are both ECMA-legal spellings of
+        // the same thing; a reader that only matched one of them would
+        // still look correct on half the corpus.
+        let flipped = &shapes[1];
+        assert_eq!(flipped.rot_60kdeg, 0, "unauthored rot is no rotation");
+        assert!(flipped.flip_h);
+        assert!(flipped.flip_v);
     }
 
     #[test]
