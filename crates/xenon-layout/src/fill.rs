@@ -53,12 +53,14 @@
 //! token's own *internal* glyph order corrected: [`visual_order`]/
 //! [`visual_line_token_runs`] only reorder which already-shaped token (or
 //! token group) appears *where* along a line, never re-shape one — an
-//! RTL run's own interior glyph sequence is still whatever
-//! [`crate::shape::RustybuzzShaper::shape`]'s own hardcoded
-//! `rustybuzz::Direction::LeftToRight` produced for it (that module's own
-//! doc comment, and dep-intake-006/007's own follow-up work, name fixing
-//! shape()'s own direction handling as a separate, larger, deliberately
-//! deferred ticket). Vertical stacking / line-height (`lnSpc`, App K B.8 —
+//! RTL run's own interior glyph sequence is whatever
+//! [`crate::shape::RustybuzzShaper::shape`] produced for it -- which, as
+//! of [`crate::shape::shaping_direction_is_rtl`], is correct: `shape()`
+//! now picks its buffer direction from the substring's own first strong
+//! character (UAX #9 P2/P3) instead of hardcoding
+//! `rustybuzz::Direction::LeftToRight`, so an RTL token comes back in
+//! visual order internally too. This paragraph recorded the opposite
+//! while that direction was still hardcoded. Vertical stacking / line-height (`lnSpc`, App K B.8 —
 //! needs real font ascent/descent/lineGap metrics this module has no
 //! access to) and step 7 (tab stops) also remain unimplemented. **Not
 //! wired into any render entry point from *this* module's own
