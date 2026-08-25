@@ -794,7 +794,7 @@ pub(crate) fn color_transform_ops_from_children(
 /// Resolve a [`FillColorRef`] base color to a concrete [`Rgb`] (scheme
 /// names go through [`resolve_scheme_color_name`]; `Srgb` is already
 /// concrete).
-fn resolve_fill_color_ref(
+pub(crate) fn resolve_fill_color_ref(
     base: &FillColorRef,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
@@ -4347,7 +4347,7 @@ fn parse_gs_lst(text: &str) -> Option<Vec<GradientStop>> {
     Some(stops)
 }
 
-fn parse_gs_lst_and_lin(text: &str) -> Option<(Vec<GradientStop>, i64)> {
+pub(crate) fn parse_gs_lst_and_lin(text: &str) -> Option<(Vec<GradientStop>, i64)> {
     let stops = parse_gs_lst(text)?;
     let lin_start = find_tag_start(text, "lin")?; // a:path: shape_path_grad_fill's own kind, not this function's
     let angle_60000ths: i64 = extract_own_attr(text, lin_start, "ang")
@@ -4369,7 +4369,21 @@ pub fn resolve_shape_gradient_fill(
     clr_map: &ClrMap,
     scheme: &ColorScheme,
 ) -> Option<ResolvedGradient> {
-    let grad = shape_grad_fill(sp_pr_bag)?;
+    resolve_gradient_fill(&shape_grad_fill(sp_pr_bag)?, clr_map, scheme)
+}
+
+/// One already-extracted [`GradientFill`] -> [`ResolvedGradient`]: every
+/// stop's base color through [`resolve_fill_color_ref`] and
+/// [`apply_color_transforms`], then a stable sort by `pos`. Factored out
+/// of [`resolve_shape_gradient_fill`] (whose body this was) so a
+/// `dsp:sp`'s own `a:gradFill` -- read from a [`RawTree`] node's source
+/// span, never an [`UnknownBag`] -- resolves through the identical
+/// arithmetic instead of a second copy that could drift from it.
+pub(crate) fn resolve_gradient_fill(
+    grad: &GradientFill,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedGradient> {
     let mut stops: Vec<ResolvedGradientStop> = grad
         .stops
         .iter()

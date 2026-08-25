@@ -2192,10 +2192,23 @@ fn resolve_slide_render_inputs(
     // kind/glyph-run entries) -- see `diagram_paint_additions`'s own doc
     // comment for the exact v1 scope.
     let mut kinds = kinds;
-    let (dsp_shapes, dsp_fills, dsp_strokes, dsp_kinds, dsp_glyph_runs, dsp_images) =
-        diagram_paint_additions(&diagrams, &scene);
+    let (
+        dsp_shapes,
+        dsp_fills,
+        dsp_strokes,
+        dsp_kinds,
+        dsp_glyph_runs,
+        dsp_images,
+        dsp_gradients,
+    ) = diagram_paint_additions(&diagrams, &scene);
     scene.shapes.extend(dsp_shapes);
     fills.extend(dsp_fills);
+    // A `dsp:sp`'s own `a:gradFill` -- the same `gradients` table an
+    // ordinary shape's direct/style-ref/inherited gradient already
+    // populates, so `paint_scene`'s own per-shape gradient lookup needs
+    // no change to find it.
+    let mut gradients = gradients;
+    gradients.extend(dsp_gradients);
     strokes.extend(dsp_strokes);
     kinds.extend(dsp_kinds);
     glyph_runs.extend(dsp_glyph_runs);
@@ -2630,20 +2643,14 @@ fn table_cell_paint_additions(
 fn diagram_paint_additions(
     diagrams: &[(ObjectId, Vec<ResolvedDiagramShape>)],
     scene: &ResolvedScene,
-) -> (
-    Vec<ResolvedShape>,
-    Vec<(ObjectId, Rgba8)>,
-    Vec<(ObjectId, Rgba8)>,
-    Vec<(ObjectId, PathKind)>,
-    Vec<(ObjectId, GlyphRunPaint)>,
-    Vec<(ObjectId, Vec<u8>, ImageCrop)>,
-) {
+) -> DiagramPaintAdditions {
     let mut shapes = Vec::new();
     let mut fills = Vec::new();
     let mut strokes = Vec::new();
     let mut kinds = Vec::new();
     let mut glyph_runs = Vec::new();
     let mut images = Vec::new();
+    let mut gradients = Vec::new();
 
     for (frame_id, dsp_shapes) in diagrams {
         let Some(frame_shape) = scene.shapes.iter().find(|s| s.id == *frame_id) else {
@@ -2675,6 +2682,14 @@ fn diagram_paint_additions(
             // an ordinary shape's own blipFill, so the caller can just
             // `Vec::extend` it into `SlideRenderInputs::images` alongside
             // every other source of that vector.
+            // `a:gradFill` (the third arm of the same choice group):
+            // densified through the identical `ResolvedGradient` ->
+            // `LinearGradient` conversion every ordinary shape's own
+            // gradient already takes (`densify_resolved_gradients`), so
+            // the caller extends it straight into `gradients`.
+            if let Some(grad) = &dsp.gradient {
+                gradients.push((id, grad.clone()));
+            }
             if let Some(bytes) = &dsp.fill_image_bytes {
                 images.push((
                     id,
@@ -2733,8 +2748,31 @@ fn diagram_paint_additions(
         }
     }
 
-    (shapes, fills, strokes, kinds, glyph_runs, images)
+    (
+        shapes,
+        fills,
+        strokes,
+        kinds,
+        glyph_runs,
+        images,
+        densify_resolved_gradients(gradients),
+    )
 }
+
+/// What [`diagram_paint_additions`] hands back: synthetic shapes plus
+/// the parallel fill / stroke / kind / glyph-run / image / gradient
+/// paint tables keyed by their ids — named only to keep
+/// `clippy::type_complexity` quiet, the same way [`ResolvedRunFont`]
+/// already is, not a type with any behavior of its own.
+type DiagramPaintAdditions = (
+    Vec<ResolvedShape>,
+    Vec<(ObjectId, Rgba8)>,
+    Vec<(ObjectId, Rgba8)>,
+    Vec<(ObjectId, PathKind)>,
+    Vec<(ObjectId, GlyphRunPaint)>,
+    Vec<(ObjectId, Vec<u8>, ImageCrop)>,
+    Vec<(ObjectId, LinearGradient)>,
+);
 
 /// [`ResolvedColor`] (this crate's own, alpha-bearing resolved-color
 /// type) -> [`Rgba8`] (the raster backend's own paint-parameter type) —

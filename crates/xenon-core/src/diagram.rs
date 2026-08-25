@@ -39,13 +39,34 @@
 //!   generation (dsp canvas != frame `ext`) and no composition of a
 //!   scaling ancestor group — this fixture's group is identity-mapped
 //!   and its dsp canvas equals the frame extent exactly.
-//! - **`a:schemeClr` fills/lines only**, resolved through the same
-//!   [`crate::theme::resolve_scheme_color_name`] clrMap/scheme chain
-//!   every other scheme color uses; the `hueOff`/`satOff`/`lumOff`/
-//!   `alphaOff` child transforms dsp shapes carry (all authored `0` in
-//!   the fixture) are ignored, and a non-scheme, non-picture fill
-//!   (`a:srgbClr`, `a:gradFill`, ...) resolves to `None` — absent, never
-//!   fabricated.
+//! - **Fills/lines resolve exactly like every other fill in the engine**:
+//!   the colour-bearing element's own source span goes through
+//!   [`crate::theme::color_ref_in`] -> [`crate::theme::
+//!   resolve_fill_color_ref`] -> [`xenon_layout::color::
+//!   apply_color_transforms`], so `a:srgbClr` and `a:schemeClr` are both
+//!   real colours and the child transform chain (`a:alpha`, `a:tint`,
+//!   `a:shade`, `a:lumOff`, ...) is applied rather than discarded, and
+//!   `a:gradFill` resolves through [`crate::theme::
+//!   resolve_gradient_fill`] the same way an ordinary `p:sp`'s gradient
+//!   already does.
+//!
+//!   This module originally read `a:schemeClr@val` alone. That is worth
+//!   naming precisely, because it looked like a narrow-but-honest scope
+//!   and was not: **a diagram's colour lives almost entirely in the
+//!   parts that reader threw away.** `poi_smartart-simple`'s three
+//!   circles are all `a:schemeClr val="accent4"` — pale yellow, mint
+//!   green and a teal-to-purple gradient in PowerPoint — and what
+//!   distinguishes them is `a:alpha val="50000"` on one, `a:hueOff
+//!   val="6533927"` (a 108.9° hue rotation) on the next, and an
+//!   `a:gradFill` on the third. `lo_sd_tdf125551`'s five list bars are
+//!   `a:srgbClr val="DBF3F9"` with no `a:schemeClr` anywhere, so all
+//!   five painted nothing at all.
+//!
+//!   Still narrow in one respect: `a:hueOff`/`a:satOff` are not among
+//!   the eleven ops [`crate::theme`]'s transform parser recognises
+//!   (that module's own doc comment lists the exclusions), so a stop
+//!   whose only variation is a hue offset still resolves to its
+//!   unrotated base colour.
 //! - **`a:blipFill` picture fills** (confirmed against
 //!   `Test_Examples/pptx/poi_smartart-simple.pptx` slide 1's own
 //!   `ppt/diagrams/drawing1.xml`: one `dsp:sp` ellipse's direct `spPr`
@@ -101,7 +122,11 @@ use xenon_xml::rawtree::{RawKind, RawTree};
 
 use crate::image::resolve_embed_bytes;
 use crate::shape_kind::{preset_name_kind, slide_diagram_frames};
-use crate::theme::{resolve_scheme_color_name, ClrMap, ColorScheme};
+use crate::theme::{
+    color_ref_in, parse_gs_lst_and_lin, resolve_fill_color_ref, resolve_gradient_fill, ClrMap,
+    ColorScheme, FillRef, GradientFill, ResolvedGradient,
+};
+use xenon_layout::color::apply_color_transforms;
 
 /// One `dsp:sp` of a diagram's embedded drawing part, colors already
 /// resolved (the scheme-name -> [`ResolvedColor`] step happens in
@@ -115,20 +140,37 @@ pub struct ResolvedDiagramShape {
     /// `dsp:spPr/a:xfrm/a:ext@cx/@cy` — EMU, verbatim.
     pub ext_emu: (i64, i64),
     /// `dsp:spPr/a:prstGeom@prst` mapped through the one shared preset
-    /// table ([`crate::shape_kind::preset_name_kind`] — `avLst` guide
-    /// overrides are not read here, a disclosed narrowing of that
-    /// function's own documented empty-span behavior; this fixture
-    /// authors `rect` with an empty `avLst`). [`PathKind::Rect`] when
-    /// the geometry is absent/unrecognized, the same honest default as
-    /// everywhere else.
+    /// table ([`crate::shape_kind::preset_name_kind`]), **including the
+    /// element's `a:avLst` adjustment guides** — the whole `a:prstGeom`
+    /// span is handed to that function, exactly as an ordinary `p:sp`'s
+    /// own [`crate::shape_kind::prst_geom_kind`] hands it its captured
+    /// bag entry. [`PathKind::Rect`] when the geometry is absent or
+    /// unrecognized, the same honest default as everywhere else.
     pub kind: PathKind,
-    /// `dsp:spPr/a:solidFill/a:schemeClr@val`, resolved; `None` for an
-    /// absent/non-scheme/unresolvable fill (paints nothing) **and** for a
-    /// shape whose direct fill is [`Self::fill_image_bytes`] instead (the
-    /// two are mutually exclusive per ECMA's `EG_FillProperties` choice
+    /// `dsp:spPr/a:solidFill`'s own colour reference, fully resolved
+    /// (base + transform chain — `a:srgbClr` as readily as
+    /// `a:schemeClr`); `None` for an absent or unresolvable fill (paints
+    /// nothing) **and** for a shape whose direct fill is
+    /// [`Self::gradient`]/[`Self::fill_image_bytes`] instead (all three
+    /// are mutually exclusive per ECMA's `EG_FillProperties` choice
     /// group — a real fixture `dsp:sp` authors at most one of `spPr`'s
-    /// `a:solidFill`/`a:blipFill`/... direct children).
+    /// `a:solidFill`/`a:gradFill`/`a:blipFill`/... direct children).
     pub fill: Option<ResolvedColor>,
+    /// `dsp:spPr/a:gradFill`, fully resolved — the `a:solidFill`/
+    /// `a:blipFill` sibling in the same `EG_FillProperties` choice group,
+    /// so at most one of [`Self::fill`]/[`Self::fill_image_bytes`]/this
+    /// is ever `Some` on one shape. `None` for a shape with no direct
+    /// `a:gradFill`, fewer than two parseable stops, an `a:path`
+    /// (radial) axis instead of `a:lin`, or an unresolvable stop colour —
+    /// the same scope [`crate::theme::shape_grad_fill`]'s own doc comment
+    /// already discloses for an ordinary `p:sp`.
+    ///
+    /// Every gradient in the three driving SmartArt fixtures is `a:lin`
+    /// (verified: `lo_sd_tdf125551`'s four drawings all author
+    /// `<a:lin ang="16200000" scaled="0"/>`, `poi_smartart-simple`
+    /// `ang="2700000" scaled="1"`, `lo_sd_bnc862510_5` `ang="16200000"`),
+    /// so no radial path is needed to paint them.
+    pub gradient: Option<ResolvedGradient>,
     /// `dsp:spPr/a:blipFill/a:blip@r:embed`, already resolved to the
     /// target media part's raw, still-encoded bytes (via [`crate::image::
     /// resolve_embed_bytes`], against the **drawing part's own** rels —
@@ -240,19 +282,17 @@ pub fn resolve_slide_diagrams(
                     off_emu: s.off_emu,
                     ext_emu: s.ext_emu,
                     kind: s
-                        .prst
-                        .as_deref()
-                        .map_or(PathKind::Rect, |p| preset_name_kind(p, "")),
+                        .prst_geom
+                        .as_ref()
+                        .map_or(PathKind::Rect, |(prst, span)| preset_name_kind(prst, span)),
                     fill: s
-                        .fill_scheme
-                        .as_deref()
-                        .and_then(|n| resolve_scheme_color_name(n, clr_map, scheme))
-                        .map(|rgb| ResolvedColor {
-                            r: rgb.r,
-                            g: rgb.g,
-                            b: rgb.b,
-                            a: 255,
-                        }),
+                        .fill_ref
+                        .as_ref()
+                        .and_then(|f| resolve_dsp_color(f, clr_map, scheme)),
+                    gradient: s
+                        .grad_fill
+                        .as_ref()
+                        .and_then(|g| resolve_gradient_fill(g, clr_map, scheme)),
                     // Already resolved to bytes back in `load_dsp_shapes`
                     // (needs the drawing part's own name + `package`, not
                     // `clr_map`/`scheme` — a plain field carry, not a
@@ -261,25 +301,13 @@ pub fn resolve_slide_diagrams(
                     fill_image_bytes: s.fill_image_bytes,
                     fill_image_grayscale: s.fill_image_grayscale,
                     line: s
-                        .line_scheme
-                        .as_deref()
-                        .and_then(|n| resolve_scheme_color_name(n, clr_map, scheme))
-                        .map(|rgb| ResolvedColor {
-                            r: rgb.r,
-                            g: rgb.g,
-                            b: rgb.b,
-                            a: 255,
-                        }),
+                        .line_ref
+                        .as_ref()
+                        .and_then(|f| resolve_dsp_color(f, clr_map, scheme)),
                     text_color: s
-                        .font_scheme
-                        .as_deref()
-                        .and_then(|n| resolve_scheme_color_name(n, clr_map, scheme))
-                        .map(|rgb| ResolvedColor {
-                            r: rgb.r,
-                            g: rgb.g,
-                            b: rgb.b,
-                            a: 255,
-                        }),
+                        .font_ref
+                        .as_ref()
+                        .and_then(|f| resolve_dsp_color(f, clr_map, scheme)),
                     paragraphs: s.paragraphs,
                 })
                 .collect();
@@ -301,12 +329,17 @@ pub fn resolve_slide_diagrams(
 struct RawDspShape {
     off_emu: (i64, i64),
     ext_emu: (i64, i64),
-    prst: Option<String>,
-    fill_scheme: Option<String>,
+    /// `dsp:spPr/a:prstGeom@prst` plus that element's own verbatim
+    /// source span (the `a:avLst` guide scanner's input) -- see
+    /// [`read_dsp_sp`]'s own comment for why the span must travel with
+    /// the name.
+    prst_geom: Option<(String, String)>,
+    fill_ref: Option<FillRef>,
+    grad_fill: Option<GradientFill>,
     fill_image_bytes: Option<Vec<u8>>,
     fill_image_grayscale: bool,
-    line_scheme: Option<String>,
-    font_scheme: Option<String>,
+    line_ref: Option<FillRef>,
+    font_ref: Option<FillRef>,
     paragraphs: Vec<Vec<DiagramRun>>,
 }
 
@@ -405,14 +438,43 @@ fn read_dsp_sp(
         element_attr_i64(tree, ext, b"cy")?,
     );
 
-    let prst = direct_child_by_local(tree, sp_pr, b"prstGeom")
-        .and_then(|n| element_attr_utf8(tree, n, b"prst"));
+    // The preset name AND the `<a:prstGeom>` span it was read from: the
+    // span is what `preset_name_kind`'s own `a:avLst` guide extractors
+    // scan. Passing `""` here (as this reader used to) silently swapped
+    // every authored adjustment for its ECMA default, which is not a
+    // small error on a diagram: `lo_sd_bnc862510_5`'s `pie` authors
+    // `adj1=5400000`/`adj2=16200000` — a LEFT HALF disc — and defaulted
+    // to `0`/`16200000`, three quarters of a circle, painting a whole
+    // extra quadrant PowerPoint leaves empty.
+    let prst_geom = direct_child_by_local(tree, sp_pr, b"prstGeom").and_then(|n| {
+        let name = element_attr_utf8(tree, n, b"prst")?;
+        let span = std::str::from_utf8(tree.bytes(tree.node(n).span))
+            .ok()?
+            .to_string();
+        Some((name, span))
+    });
 
     // Fill: spPr's own DIRECT solidFill child only -- a recursive search
     // would reach into `a:ln`'s own nested solidFill (the stroke color)
     // whenever the fill choice is absent.
-    let fill_scheme = direct_child_by_local(tree, sp_pr, b"solidFill")
-        .and_then(|n| scheme_color_name_in(tree, n));
+    let fill_ref = direct_child_by_local(tree, sp_pr, b"solidFill")
+        .and_then(|n| color_ref_at(tree, n));
+    // Gradient fill: spPr's own DIRECT `a:gradFill` child, the third arm
+    // of the same `EG_FillProperties` choice `a:solidFill`/`a:blipFill`
+    // sit in. Parsed by handing the node's verbatim source span to the
+    // one `a:gsLst`/`a:lin` scanner an ordinary `p:sp`'s own gradient
+    // already goes through -- SmartArt's fallback drawing authors
+    // gradients constantly (every chevron, sphere and panel in
+    // `lo_sd_tdf125551`; `poi_smartart-simple`'s "def" circle;
+    // `lo_sd_bnc862510_5`'s pie), and without this each one painted
+    // nothing at all.
+    let grad_fill = direct_child_by_local(tree, sp_pr, b"gradFill")
+        .and_then(|n| std::str::from_utf8(tree.bytes(tree.node(n).span)).ok())
+        .and_then(parse_gs_lst_and_lin)
+        .map(|(stops, angle_60000ths)| GradientFill {
+            stops,
+            angle_60000ths,
+        });
     // Picture fill: spPr's own DIRECT blipFill child (mutually exclusive
     // with `solidFill` above per ECMA's `EG_FillProperties` choice group —
     // a real `dsp:sp` authors at most one). `a:blip@r:embed` resolves
@@ -431,9 +493,9 @@ fn read_dsp_sp(
     // to apply it to.
     let fill_image_grayscale = fill_image_bytes.is_some()
         && blip.is_some_and(|b| direct_child_by_local(tree, b, b"grayscl").is_some());
-    let line_scheme = direct_child_by_local(tree, sp_pr, b"ln")
+    let line_ref = direct_child_by_local(tree, sp_pr, b"ln")
         .and_then(|ln| direct_child_by_local(tree, ln, b"solidFill"))
-        .and_then(|n| scheme_color_name_in(tree, n));
+        .and_then(|n| color_ref_at(tree, n));
     // `dsp:sp`'s own `dsp:style/a:fontRef/a:schemeClr@val` -- a run with
     // no direct color (the common case: PowerPoint's diagram-drawing
     // fallback authors `a:rPr` bare, `<a:t>A</a:t>`, no `a:solidFill`
@@ -443,10 +505,9 @@ fn read_dsp_sp(
     // different namespace but the identical local-name shape
     // (`a:fontRef` wraps the color ref directly, no `a:solidFill`
     // wrapper, unlike `spPr`'s fill/line above).
-    let font_scheme = direct_child_by_local(tree, sp, b"style")
+    let font_ref = direct_child_by_local(tree, sp, b"style")
         .and_then(|style| direct_child_by_local(tree, style, b"fontRef"))
-        .and_then(|font_ref| direct_child_by_local(tree, font_ref, b"schemeClr"))
-        .and_then(|n| element_attr_utf8(tree, n, b"val"));
+        .and_then(|n| color_ref_at(tree, n));
 
     let paragraphs = direct_child_by_local(tree, sp, b"txBody")
         .map(|tx| read_txbody_paragraphs(tree, tx))
@@ -455,22 +516,53 @@ fn read_dsp_sp(
     Some(RawDspShape {
         off_emu,
         ext_emu,
-        prst,
-        fill_scheme,
+        prst_geom,
+        fill_ref,
+        grad_fill,
         fill_image_bytes,
         fill_image_grayscale,
-        line_scheme,
-        font_scheme,
+        line_ref,
+        font_ref,
         paragraphs,
     })
 }
 
-/// A solidFill's own direct `a:schemeClr@val`, when that is the authored
-/// choice — `None` for `a:srgbClr`/anything else (see the module doc
-/// comment's disclosed scheme-only scope).
-fn scheme_color_name_in(tree: &RawTree, solid_fill: usize) -> Option<String> {
-    let scheme_clr = direct_child_by_local(tree, solid_fill, b"schemeClr")?;
-    element_attr_utf8(tree, scheme_clr, b"val")
+/// The colour reference a colour-bearing element (`a:solidFill`,
+/// `a:fontRef`, an `a:gs` stop) declares: base colour **plus its
+/// transform chain**, read by handing that node's own verbatim source
+/// span ([`RawTree::bytes`] of [`xenon_xml::rawtree::RawNode::span`] —
+/// the whole element, children included) to the one scanner
+/// [`crate::theme::color_ref_in`] every other colour in this engine
+/// already goes through.
+///
+/// This module previously read `a:schemeClr@val` alone and discarded
+/// everything else, which is not a narrowing of SmartArt colour — it is
+/// a removal of it. A diagram's per-node colour variation is authored
+/// *entirely* in those discarded children: `poi_smartart-simple`'s three
+/// circles are all `a:schemeClr val="accent4"`, distinguished only by
+/// `a:alpha val="50000"` on one and `a:hueOff`/`a:satOff`/`a:lumOff` on
+/// another, and `lo_sd_tdf125551`'s five list bars are `a:srgbClr
+/// val="DBF3F9"` — no `a:schemeClr` at all, so they resolved to `None`
+/// and painted nothing.
+fn color_ref_at(tree: &RawTree, node: usize) -> Option<FillRef> {
+    let text = std::str::from_utf8(tree.bytes(tree.node(node).span)).ok()?;
+    color_ref_in(text)
+}
+
+/// One [`FillRef`] -> [`ResolvedColor`]: base resolution through
+/// [`crate::theme::resolve_fill_color_ref`] then the full LR-A2
+/// transform chain through [`apply_color_transforms`] — byte-identical
+/// to [`crate::theme::resolve_shape_fill`]'s own two lines, applied to a
+/// `dsp:sp`'s colour rather than a `p:sp`'s. `None` for an unresolvable
+/// base (an unmapped `a:schemeClr` slot), the same "absent, never
+/// fabricated" posture the rest of this module keeps.
+fn resolve_dsp_color(
+    fill: &FillRef,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedColor> {
+    let rgb = resolve_fill_color_ref(&fill.base, clr_map, scheme)?;
+    Some(apply_color_transforms((rgb.r, rgb.g, rgb.b), &fill.transforms))
 }
 
 /// `dsp:txBody`'s direct `a:p` children, each its own direct `a:r` runs
@@ -613,6 +705,7 @@ fn find_tag_start(text: &str, tag: &str) -> Option<usize> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::theme::{FillColorRef, Rgb};
     use xenon_xml::emit::Anchor;
 
     fn bag_with(xml: &[u8]) -> UnknownBag {
@@ -782,20 +875,20 @@ mod tests {
         let a = &shapes[0];
         assert_eq!(a.off_emu, (100, 200), "spPr xfrm off, never dsp:txXfrm's");
         assert_eq!(a.ext_emu, (300, 400));
-        assert_eq!(a.prst.as_deref(), Some("rect"));
+        assert_eq!(a.prst_geom.as_ref().map(|(n, _)| n.as_str()), Some("rect"));
         assert_eq!(
-            a.fill_scheme.as_deref(),
-            Some("accent1"),
+            a.fill_ref.as_ref().map(|f| &f.base),
+            Some(&FillColorRef::Scheme("accent1".into())),
             "the fill's own schemeClr"
         );
         assert_eq!(
-            a.line_scheme.as_deref(),
-            Some("lt1"),
+            a.line_ref.as_ref().map(|f| &f.base),
+            Some(&FillColorRef::Scheme("lt1".into())),
             "the a:ln-nested schemeClr, kept distinct from the fill's"
         );
         assert_eq!(
-            a.font_scheme.as_deref(),
-            Some("lt1"),
+            a.font_ref.as_ref().map(|f| &f.base),
+            Some(&FillColorRef::Scheme("lt1".into())),
             "dsp:style/a:fontRef's own schemeClr, distinct from spPr's fill/line"
         );
         assert_eq!(a.paragraphs.len(), 1);
@@ -805,13 +898,25 @@ mod tests {
 
         let b = &shapes[1];
         assert_eq!(b.off_emu, (100, 700));
-        assert_eq!(b.prst.as_deref(), Some("ellipse"));
+        assert_eq!(b.prst_geom.as_ref().map(|(n, _)| n.as_str()), Some("ellipse"));
+        // This assertion used to read `fill_scheme == None, "srgbClr is
+        // not a scheme color -- absent, never fabricated"`, and it was
+        // green for exactly as long as the bug lived: a `dsp:sp` whose
+        // fill is a literal `a:srgbClr` painted NOTHING. That is not
+        // "absent, never fabricated" -- the colour is right there in the
+        // file. `lo_sd_tdf125551`'s five list bars are `a:srgbClr
+        // val="DBF3F9"` and PowerPoint paints every one of them.
         assert_eq!(
-            b.fill_scheme, None,
-            "srgbClr is not a scheme color -- absent, never fabricated"
+            b.fill_ref.as_ref().map(|f| &f.base),
+            Some(&FillColorRef::Srgb(Rgb {
+                r: 0x11,
+                g: 0x22,
+                b: 0x33
+            })),
+            "a literal a:srgbClr fill is a real colour, not an absence"
         );
-        assert_eq!(b.line_scheme, None, "no a:ln authored at all");
-        assert_eq!(b.font_scheme, None, "no dsp:style authored at all");
+        assert_eq!(b.line_ref, None, "no a:ln authored at all");
+        assert_eq!(b.font_ref, None, "no dsp:style authored at all");
         assert_eq!(
             b.fill_image_bytes, None,
             "neither shape here authors a:blipFill at all"
@@ -819,6 +924,98 @@ mod tests {
         assert!(!b.fill_image_grayscale);
         assert_eq!(b.paragraphs[0][0].text, "B");
         assert_eq!(b.paragraphs[0][0].sz_centipt, None);
+    }
+
+    /// `poi_smartart-simple.pptx` slide 1's own `ppt/diagrams/
+    /// drawing1.xml`, second `dsp:sp` (the "def" circle) — its `a:gradFill`
+    /// span verbatim, wrapped in the minimum surrounding structure.
+    /// PowerPoint paints this circle teal-to-purple; before this read
+    /// existed it painted nothing at all, so the shape's own white "def"
+    /// text sat on the white slide and vanished with it.
+    ///
+    /// Two details this fixture pins that a hand-written one would miss:
+    /// the stops are authored **out of order** (`pos="100000"` first), and
+    /// the `pos=100000` stop carries `a:alpha val="75000"` — so a reader
+    /// that trusted document order, or dropped the transform chain, would
+    /// still produce two stops and still look plausible.
+    const GRAD_FILL_DRAWING_XML: &[u8] = br#"<dsp:drawing xmlns:dsp="urn:d" xmlns:a="urn:a"><dsp:spTree><dsp:sp><dsp:spPr><a:xfrm><a:off x="691737" y="225551"/><a:ext cx="488696" cy="488696"/></a:xfrm><a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom><a:gradFill flip="none" rotWithShape="1"><a:gsLst><a:gs pos="100000"><a:srgbClr val="7D2AE7"><a:alpha val="75000"/></a:srgbClr></a:gs><a:gs pos="0"><a:srgbClr val="01C3CC"/></a:gs></a:gsLst><a:lin ang="2700000" scaled="1"/><a:tileRect/></a:gradFill></dsp:spPr></dsp:sp></dsp:spTree></dsp:drawing>"#;
+
+    #[test]
+    fn dsp_shapes_read_a_grad_fill_with_its_stops_sorted_and_transforms_applied() {
+        let tree = RawTree::parse(GRAD_FILL_DRAWING_XML, &XmlLimits::default()).expect("parses");
+        let (package, drawing_part_name) = package_with_drawing_and_one_image(b"unused");
+        let shapes = dsp_shapes_in_drawing(&tree, &package, drawing_part_name);
+        assert_eq!(shapes.len(), 1);
+        let s = &shapes[0];
+        assert_eq!(
+            s.fill_ref, None,
+            "a:gradFill is the direct fill child here -- a:solidFill's \
+             own reader must not claim it"
+        );
+        let grad = s.grad_fill.as_ref().expect("the a:gradFill is read");
+        assert_eq!(grad.angle_60000ths, 2_700_000, "a:lin@ang, verbatim");
+        assert_eq!(grad.stops.len(), 2);
+
+        // Resolution is colour-map-independent here: both stops are
+        // literal a:srgbClr, so an empty ClrMap/ColorScheme still resolves
+        // them -- which is exactly what isolates the gradient read from
+        // the theme chain.
+        let resolved = resolve_gradient_fill(grad, &ClrMap::default(), &ColorScheme::default())
+            .expect("both stops are literal srgbClr -- always resolvable");
+        assert_eq!(
+            resolved.stops.iter().map(|s| s.pos).collect::<Vec<_>>(),
+            vec![0, 100_000],
+            "sorted by pos, NOT the document order the file authors"
+        );
+        assert_eq!(
+            (resolved.stops[0].color.r, resolved.stops[0].color.g, resolved.stops[0].color.b),
+            (0x01, 0xC3, 0xCC),
+            "pos=0 is the teal stop, the one authored SECOND"
+        );
+        assert_eq!(resolved.stops[0].color.a, 255, "no alpha op on this stop");
+        assert_eq!(
+            (resolved.stops[1].color.r, resolved.stops[1].color.g, resolved.stops[1].color.b),
+            (0x7D, 0x2A, 0xE7)
+        );
+        assert_eq!(
+            resolved.stops[1].color.a, 191,
+            "a:alpha val=75000 -> 75% of 255; dropping the transform \
+             chain would leave this opaque and still look like a gradient"
+        );
+    }
+
+    /// `lo_sd_bnc862510_5.pptx` slide 1's own `ppt/diagrams/drawing1.xml`,
+    /// first `dsp:sp` — its `a:prstGeom` verbatim. `adj1`/`adj2` are the
+    /// pie's start/end angles; PowerPoint paints the LEFT HALF of the
+    /// disc with them, and the whole three-quarter default without them.
+    const PIE_ADJ_DRAWING_XML: &[u8] = br#"<dsp:drawing xmlns:dsp="urn:d" xmlns:a="urn:a"><dsp:spTree><dsp:sp><dsp:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="2032000" cy="2032000"/></a:xfrm><a:prstGeom prst="pie"><a:avLst><a:gd name="adj1" fmla="val 5400000"/><a:gd name="adj2" fmla="val 16200000"/></a:avLst></a:prstGeom></dsp:spPr></dsp:sp></dsp:spTree></dsp:drawing>"#;
+
+    #[test]
+    fn dsp_shapes_keep_the_prst_geom_span_so_av_lst_guides_survive() {
+        let tree = RawTree::parse(PIE_ADJ_DRAWING_XML, &XmlLimits::default()).expect("parses");
+        let (package, drawing_part_name) = package_with_drawing_and_one_image(b"unused");
+        let shapes = dsp_shapes_in_drawing(&tree, &package, drawing_part_name);
+        assert_eq!(shapes.len(), 1);
+        let (prst, span) = shapes[0].prst_geom.as_ref().expect("prstGeom read");
+        assert_eq!(prst, "pie");
+        assert!(
+            span.contains(r#"<a:gd name="adj1" fmla="val 5400000"/>"#),
+            "the guide span must travel with the name -- it is the only \
+             thing preset_name_kind has to read an adjustment out of"
+        );
+        assert_eq!(
+            preset_name_kind(prst, span),
+            PathKind::Pie {
+                st_ang: 5_400_000,
+                en_ang: 16_200_000,
+            },
+            "the AUTHORED left-half angles, not the 0..16_200_000 default"
+        );
+        assert_ne!(
+            preset_name_kind(prst, span),
+            preset_name_kind(prst, ""),
+            "if these agreed the fixture would not distinguish the fix"
+        );
     }
 
     #[test]
@@ -846,9 +1043,9 @@ mod tests {
         assert_eq!(shapes.len(), 1);
         let s = &shapes[0];
         assert_eq!(s.off_emu, (259428, 225551));
-        assert_eq!(s.prst.as_deref(), Some("ellipse"));
+        assert_eq!(s.prst_geom.as_ref().map(|(n, _)| n.as_str()), Some("ellipse"));
         assert_eq!(
-            s.fill_scheme, None,
+            s.fill_ref, None,
             "a:blipFill is the direct fill child here, not a:solidFill -- \
              the two are mutually exclusive"
         );
@@ -865,8 +1062,8 @@ mod tests {
             "no a:grayscl authored on this blip"
         );
         assert_eq!(
-            s.line_scheme.as_deref(),
-            Some("lt1"),
+            s.line_ref.as_ref().map(|f| &f.base),
+            Some(&FillColorRef::Scheme("lt1".into())),
             "the a:ln-nested schemeClr is unaffected by the fill kind"
         );
     }
