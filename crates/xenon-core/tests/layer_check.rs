@@ -208,3 +208,46 @@ fn internal_deps_parser_fails_closed_on_renames() {
     let sample = "[dependencies]\nopc = { package = \"xenon-opc\", path = \"../xenon-opc\" }\n";
     let _ = internal_deps(sample, "xenon-sample");
 }
+
+/// ARCH-REQ-1's own text calls out three edges by name as
+/// "Forbidden-edge examples (normative test fixtures)": `layout -> scene`
+/// (inversion), `model -> verify` (diagnostics are produced about the
+/// model, not by it), and `opc -> model` (cycle) -- plus ARCH-REQ-17(a),
+/// which requires the DAG lint to run "including forbidden-edge fixtures
+/// red-test". `layer_dag_matches_arch_req_1` only ever walks *today's real*
+/// `crates/*/Cargo.toml`, so none of those three fixtures is exercised
+/// unless some future PR happens to introduce exactly that bad edge; a
+/// silent bug in `edge_allowed`/`internal_deps` that started permitting one
+/// of them would ship unnoticed. This drives the three named examples
+/// through the same manifest-parsing path `layer_dag_matches_arch_req_1`
+/// uses (not just `ALLOWED` in isolation) and asserts each is rejected.
+#[test]
+fn forbidden_edges_from_arch_req_1_examples_are_rejected() {
+    // (crate under test, forbidden dependency, SPEC-02's own label for the edge)
+    let cases: &[(&str, &str, &str)] = &[
+        ("xenon-layout", "xenon-raster", "layout->scene (inversion)"),
+        (
+            "xenon-model",
+            "xenon-verify",
+            "model->verify (diagnostics are produced about the model, not by it)",
+        ),
+        ("xenon-opc", "xenon-model", "opc->model (cycle)"),
+    ];
+
+    for (from, to, label) in cases {
+        let manifest = format!(
+            "[package]\nname = \"{from}\"\n\n[dependencies]\n{to} = {{ path = \"../{to}\" }}\n"
+        );
+        let deps = internal_deps(&manifest, from);
+        assert_eq!(
+            deps,
+            vec![(*to).to_string()],
+            "fixture setup broken: {from}'s synthetic manifest should declare exactly {to}"
+        );
+        assert!(
+            !edge_allowed(from, to),
+            "ARCH-REQ-1 forbidden edge slipped through: {label} ({from} -> {to}) \
+             must be rejected by edge_allowed"
+        );
+    }
+}
