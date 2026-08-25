@@ -2775,6 +2775,72 @@ const PPT_LINE_HEIGHT_PCT1000: i64 = 120_000;
 /// to a cell's own text.
 const QUARTER_TURN_60KDEG: i32 = 90 * 60_000;
 
+/// [`greedy_fill_lines`] with one correction it cannot express: a line's
+/// **trailing whitespace does not count against the width**.
+///
+/// `MeasuredToken` carries a single advance, and a UAX #14 break falls
+/// *after* a space, so every token but a paragraph's last ends with one.
+/// Testing a candidate line's fit against that space-inclusive advance
+/// rejects lines that really do fit. Measured on `poi_table_test2.pptx`'s
+/// own `rowSpan="3"` cell (156px column, ECMA default margins, so 136.800
+/// px of content width): `"dolore magna"` is 135.260 px and fits, but
+/// `"dolore magna "` is 140.690 px and does not -- so that cell wrapped
+/// to six lines where PowerPoint wraps it to five, and the row grew by
+/// one line's 274320 EMU (28.8px). That was the whole residual on that
+/// fixture, and it is **not** font substitution: these cells inherit the
+/// theme's Calibri, and Carlito's advances match Calibri's exactly.
+///
+/// Each token therefore carries two widths: `tokens[i].advance_emu`
+/// accumulates the line (its spaces are real between words), while
+/// `visible[i]` -- the same token measured without its trailing
+/// whitespace -- is what the fit test uses. Otherwise this is
+/// [`greedy_fill_lines`]'s own first-fit rule, including its
+/// "unbreakable over-wide token overflows rather than being split"
+/// behaviour.
+///
+/// Deliberately local to the table path rather than pushed down into
+/// `xenon_layout::fill`: that function is shared with ordinary shape
+/// text, whose own wrapping is actively being worked on elsewhere, and
+/// widening `MeasuredToken` to a second advance is a change to make once,
+/// on purpose, not as a side effect of a table fix. The same defect does
+/// apply there -- see this function's own doc comment when it moves.
+///
+/// Returns each line as a `(start, end)` byte range into the paragraph.
+fn fill_lines_hanging_trailing_space(
+    tokens: &[xenon_layout::fill::MeasuredToken],
+    visible: &[i64],
+    max_width_emu: i64,
+) -> Vec<(usize, usize)> {
+    use xenon_layout::linebreak::BreakOpportunity;
+    let mut lines = Vec::new();
+    let mut line_start = 0usize;
+    let mut running = 0i64;
+    for i in 0..tokens.len() {
+        // What this line would measure if it ended at token `i`: every
+        // earlier token in full, plus this one without its own trailing
+        // space.
+        let candidate = running.saturating_add(*visible.get(i).unwrap_or(&0));
+        if i > line_start && candidate > max_width_emu {
+            lines.push((tokens[line_start].range.start, tokens[i - 1].range.end));
+            line_start = i;
+            running = 0;
+        }
+        running = running.saturating_add(tokens[i].advance_emu);
+        if matches!(tokens[i].break_after, Some(BreakOpportunity::Mandatory)) {
+            lines.push((tokens[line_start].range.start, tokens[i].range.end));
+            line_start = i + 1;
+            running = 0;
+        }
+    }
+    if line_start < tokens.len() {
+        lines.push((
+            tokens[line_start].range.start,
+            tokens[tokens.len() - 1].range.end,
+        ));
+    }
+    lines
+}
+
 /// One laid-out line inside a table cell: which run fragments it paints,
 /// and how tall it is.
 #[derive(Debug, Clone)]
@@ -2898,30 +2964,50 @@ fn layout_table_cell(
             total
         };
 
+        // Each token is measured **twice**: `full` includes its own
+        // trailing whitespace, `visible` stops at the last non-space.
+        // A UAX #14 break falls *after* a space, so every token but the
+        // last ends with one -- and a line's final space hangs past the
+        // edge rather than counting against the width, which is what
+        // every real layout engine does and what PowerPoint does here.
         let segmentation = segment_text(&para_text, None);
         let mut tokens = Vec::new();
+        let mut visible = Vec::new();
+        let mut push = |range: std::ops::Range<usize>,
+                        kind: Option<xenon_layout::linebreak::BreakOpportunity>,
+                        run: &xenon_layout::runs::TextRun,
+                        tokens: &mut Vec<xenon_layout::fill::MeasuredToken>,
+                        visible: &mut Vec<i64>| {
+            let trimmed = para_text[range.clone()].trim_end();
+            visible.push(measure(range.start..range.start + trimmed.len()));
+            tokens.push(xenon_layout::fill::MeasuredToken {
+                advance_emu: measure(range.clone()),
+                range,
+                script: run.script,
+                level: run.level,
+                break_after: kind,
+            });
+        };
         for run_breaks in &segmentation.runs {
             let mut start = run_breaks.run.range.start;
             for b in &run_breaks.breaks {
-                let range = start..b.offset;
-                tokens.push(xenon_layout::fill::MeasuredToken {
-                    advance_emu: measure(range.clone()),
-                    range,
-                    script: run_breaks.run.script,
-                    level: run_breaks.run.level,
-                    break_after: Some(b.kind),
-                });
+                push(
+                    start..b.offset,
+                    Some(b.kind),
+                    &run_breaks.run,
+                    &mut tokens,
+                    &mut visible,
+                );
                 start = b.offset;
             }
             if start < run_breaks.run.range.end {
-                let range = start..run_breaks.run.range.end;
-                tokens.push(xenon_layout::fill::MeasuredToken {
-                    advance_emu: measure(range.clone()),
-                    range,
-                    script: run_breaks.run.script,
-                    level: run_breaks.run.level,
-                    break_after: None,
-                });
+                push(
+                    start..run_breaks.run.range.end,
+                    None,
+                    &run_breaks.run,
+                    &mut tokens,
+                    &mut visible,
+                );
             }
         }
 
@@ -2930,10 +3016,7 @@ fn layout_table_cell(
         let filled = if tokens.is_empty() || content_width_emu <= 0 {
             vec![(0usize, para_text.len())]
         } else {
-            greedy_fill_lines(&tokens, content_width_emu)
-                .iter()
-                .map(|l| (tokens[l.first].range.start, tokens[l.last].range.end))
-                .collect()
+            fill_lines_hanging_trailing_space(&tokens, &visible, content_width_emu)
         };
 
         for (line_start, line_end) in filled {

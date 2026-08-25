@@ -3686,27 +3686,56 @@ mod tests {
     }
 
     /// [`transform_glyph_path_into_quad`]/[`quad_from_local_rect`] share
-    /// [`glyph_frame_transform`]'s own degenerate-case guard: a
-    /// zero-width quad (all four corners collapsed onto one vertical
-    /// line) has no real local frame to map from, and both functions must
-    /// report that honestly as `None` rather than fabricate a plausible-
-    /// looking but meaningless transform (REL-REQ-5).
+    /// [`glyph_frame_transform`]'s own degenerate-axis handling.
+    ///
+    /// **This assertion is the reverse of what it used to be, and the
+    /// reversal is the fix.** It previously required both functions to
+    /// return `None` on a collapsed quad, reasoning that such a quad "has
+    /// no real local frame to map from". For an *image* that is right --
+    /// there is no area to sample into. For **text** it is not: a shape
+    /// may author `a:ext cy="0"` and still hold a full text body, and
+    /// real PowerPoint lays that text out at its natural size and lets it
+    /// overflow the box. Returning `None` here made
+    /// `poi_with_japanese.pptx`'s own `Rectangle 3`
+    /// (`<a:ext cx="9144000" cy="0"/>`), which carries most of that
+    /// slide's body text, render completely blank -- the glyphs were
+    /// dropped silently, one `?` at a time.
+    ///
+    /// A zero-length edge carries no direction, so there is no rotation
+    /// to recover along it; the collapsed axis takes the un-rotated unit
+    /// basis, which is what an unrotated shape's map already is. That is
+    /// not a fabricated answer -- it is the only defined one, and it
+    /// keeps a run's decorations ([`quad_from_local_rect`]) with its
+    /// glyphs instead of splitting them.
     #[test]
-    fn transform_glyph_path_into_quad_and_quad_from_local_rect_are_none_on_a_zero_width_quad() {
+    fn transform_glyph_path_into_quad_and_quad_from_local_rect_still_map_on_a_zero_width_quad() {
         let degenerate = QuadPath {
             corners: [(5.0, 0.0), (5.0, 0.0), (5.0, 20.0), (5.0, 20.0)],
         };
-        let triangle = GlyphPath {
-            commands: vec![GlyphPathCommand::MoveTo(0.0, 0.0), GlyphPathCommand::Close],
+        let dot = GlyphPath {
+            commands: vec![GlyphPathCommand::MoveTo(3.0, 7.0), GlyphPathCommand::Close],
         };
-        assert_eq!(transform_glyph_path_into_quad(&degenerate, &triangle), None);
+        let mapped = transform_glyph_path_into_quad(&degenerate, &dot)
+            .expect("a zero-width box still lays its text out");
+        // Local +y runs down the quad's own (real, 20px) vertical edge;
+        // local +x, on the collapsed axis, is the un-rotated unit right.
+        assert_eq!(
+            mapped.commands,
+            vec![GlyphPathCommand::MoveTo(8.0, 7.0), GlyphPathCommand::Close]
+        );
+
         let rect = RectPath {
             x: 0.0,
             y: 0.0,
             w: 5.0,
             h: 5.0,
         };
-        assert_eq!(quad_from_local_rect(&degenerate, &rect), None);
+        let bar = quad_from_local_rect(&degenerate, &rect)
+            .expect("a decoration bar maps wherever its own glyphs do");
+        assert_eq!(
+            bar.corners,
+            [(5.0, 0.0), (10.0, 0.0), (10.0, 5.0), (5.0, 5.0)]
+        );
     }
 
     /// [`quad_from_local_rect`]'s own rotated-mapping proof, the rect
