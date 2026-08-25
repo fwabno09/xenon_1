@@ -1149,7 +1149,7 @@ pub fn master_tx_style_bullet_fill(
 /// analog of [`resolve_lst_style_level_color`], taking an
 /// already-located [`FillRef`] so one function serves both tiers.
 #[must_use]
-pub fn resolve_bullet_fill_color(
+pub fn resolve_fill_ref_color(
     fill_ref: &FillRef,
     clr_map: &ClrMap,
     scheme: &ColorScheme,

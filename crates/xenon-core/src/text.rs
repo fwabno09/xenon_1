@@ -120,8 +120,8 @@ use xenon_layout::shape::{shapeable_text, RustybuzzShaper, ShapedGlyphEmu, Shape
 use xenon_model::object_id::ObjectId;
 use xenon_model::tree::{
     AlignKind, AnchorKind, Autofit, AutofitKind, BodyPr, BulletKind, CapsKind, ColorSpec,
-    ColorValue, Paragraph, PctOrPts, PhRef, RunKind, Shape, ShapeNode, ShapeTree, StrikeKind,
-    UnderlineKind,
+    ColorValue, ParaProps, Paragraph, PctOrPts, PhRef, RunKind, Shape, ShapeNode, ShapeTree,
+    StrikeKind, UnderlineKind,
 };
 use xenon_raster::backend::TextDecoration;
 use xenon_raster::glyph::font_summary;
@@ -132,7 +132,7 @@ use crate::fonts::{family_for_typeface, FontFamily, CARLITO_REGULAR};
 use crate::theme::{
     color_transform_ops_from_children, default_text_style_color, lst_style_level_bullet_fill,
     lst_style_level_outer_shadow, master_tx_style_bullet_fill, master_tx_style_outer_shadow,
-    parse_hex_rgb, preset_color_rgb, resolve_bullet_fill_color, resolve_lst_style_level_color,
+    parse_hex_rgb, preset_color_rgb, resolve_fill_ref_color, resolve_lst_style_level_color,
     resolve_master_tx_style_color, resolve_scheme_color_name, resolve_shape_font_ref_color,
     run_direct_outer_shadow, ClrMap, ColorScheme, FontScheme, ResolvedOuterShadow,
 };
@@ -627,6 +627,7 @@ fn collect_run_styles(
 /// `@b`/`@i`/`@cap` alike and the three cannot drift onto different tiers.
 fn inherited_def_rpr_attr(
     shape: &Shape,
+    para_props: Option<&ParaProps>,
     layout_tree: Option<&ShapeTree>,
     master_shape_tree: Option<&ShapeTree>,
     master_tree: Option<&RawTree>,
@@ -634,7 +635,14 @@ fn inherited_def_rpr_attr(
     level: u8,
     attr: &str,
 ) -> Option<String> {
-    shape
+    // This paragraph's own `a:pPr/a:defRPr` first -- ECMA's closest
+    // inherited tier, and the only one here a non-placeholder shape can
+    // reach at all (`para_def_rpr_text`'s own doc comment has the
+    // fixture). The same element the size and colour tiers read, so all
+    // five properties agree about which tier answered.
+    para_def_rpr_text(para_props)
+        .and_then(|t| extract_own_attr(t, 0, attr))
+        .or_else(|| shape
         .body
         .as_ref()
         .and_then(|b| lst_style_lvl_def_rpr_attr(&b.unknown, level, attr))
@@ -658,7 +666,7 @@ fn inherited_def_rpr_attr(
         })
         .or_else(|| {
             presentation_tree.and_then(|pt| default_text_style_def_rpr_attr(pt, level, attr))
-        })
+        }))
 }
 
 /// A bag-preserved `a:lstStyle`'s own `a:lvlNpPr/a:defRPr@{attr}` at
@@ -803,6 +811,7 @@ fn resolve_shape_run_styles(
                     let inherited = |attr: &str| {
                         inherited_def_rpr_attr(
                             shape,
+                            para.props.as_ref(),
                             layout_tree,
                             master_shape_tree,
                             master_tree,
@@ -2041,6 +2050,69 @@ fn master_tx_style_spacing(
     None
 }
 
+/// One paragraph's own `a:pPr/a:defRPr` source bytes, from
+/// [`xenon_model::tree::ParaProps`]'s own preserved bag.
+///
+/// `a:defRPr` is **paragraph-level default run properties**: ECMA's
+/// closest inherited tier for a run that authors no `a:rPr` of its own,
+/// sitting between the run itself and the shape's `a:lstStyle`. It is not
+/// in the typed P0 subset (`lift`'s own `a:pPr` child match lists
+/// `a:lnSpc`/`a:spcBef`/`a:spcAft`/the bullet family/`a:tabLst` and
+/// nothing else), so it is preserved verbatim in `ParaProps::unknown` --
+/// the same bag-scan access `end_para_rpr_sz_centipt` already uses for
+/// `a:endParaRPr` one level up.
+///
+/// **The real, measured gap this opens up**: `Test_Examples/pptx/
+/// poi_bug63290.pptx` slide1 is a deck authored to demonstrate exactly
+/// this tier -- one paragraph, two runs, named "DefaultRunProperties"
+/// and "ExplicitRunProperties". The second carries its own `a:rPr
+/// sz="4000"` with a green `a:solidFill`; the first carries **no `a:rPr`
+/// at all** and takes its size and colour from the paragraph's own
+/// `<a:pPr><a:defRPr sz="4000"><a:solidFill><a:srgbClr val="FF0000"/>`.
+/// Real PowerPoint paints it 40pt red. With this tier unread, Xenon
+/// painted it at the 18pt engine default in black -- against that deck's
+/// own export, 4.33% ink coverage.
+fn para_def_rpr_text(props: Option<&ParaProps>) -> Option<&str> {
+    let bytes = props?
+        .unknown
+        .entries()
+        .iter()
+        .find(|e| bag_element_local_name(&e.bytes) == Some(b"defRPr".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    std::str::from_utf8(bytes).ok()
+}
+
+/// This paragraph's own `a:pPr/a:defRPr@sz` in centipoints, or `None`
+/// when there is no `a:defRPr`, no `@sz` on it, or an unparseable value
+/// -- every one of those is "this tier says nothing about size", never a
+/// fabricated default. See [`para_def_rpr_text`] for the tier and the
+/// fixture.
+fn para_def_rpr_sz_centipt(props: Option<&ParaProps>) -> Option<i32> {
+    let text = para_def_rpr_text(props)?;
+    extract_own_attr(text, 0, "sz")?.parse().ok()
+}
+
+/// This paragraph's own `a:pPr/a:defRPr/a:solidFill` colour, fully
+/// resolved (base colour plus its LR-A2 transform chain, via
+/// [`crate::theme::resolve_fill_ref_color`]). `None` at any missing step.
+///
+/// Scoped to the `a:solidFill` span rather than the whole `a:defRPr`,
+/// for the same reason [`crate::theme::lst_style_level_bullet_fill`]
+/// narrows its own: an `a:defRPr` can carry other colour-bearing
+/// children (`a:highlight`, an `a:ln` outline, `a:effectLst`), and a
+/// wider scan would return whichever happened to appear first.
+fn para_def_rpr_color(
+    props: Option<&ParaProps>,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedColor> {
+    let text = para_def_rpr_text(props)?;
+    let start = find_tag_start(text, "solidFill")?;
+    let end = find_tag_close(text, start, "solidFill")?;
+    let fill_ref = crate::theme::color_ref_in(&text[start..end])?;
+    resolve_fill_ref_color(&fill_ref, clr_map, scheme)
+}
+
 /// A run-less paragraph's own `a:endParaRPr@sz` (centipoints), read from
 /// the paragraph's [`UnknownBag`]-preserved source bytes -- `a:endParaRPr`
 /// is deliberately not in the typed P0 subset ([`xenon_model::tree::
@@ -2547,7 +2619,7 @@ fn resolve_shape_paragraph_bullets_with_chain(
             )
             .or_else(|| {
                 lst_style_level_bullet_fill(&body.unknown, level)
-                    .and_then(|f| resolve_bullet_fill_color(&f, clr_map, scheme))
+                    .and_then(|f| resolve_fill_ref_color(&f, clr_map, scheme))
             })
             .or_else(|| {
                 shape.ph.as_ref().and_then(|ph| {
@@ -2560,7 +2632,7 @@ fn resolve_shape_paragraph_bullets_with_chain(
                                 &candidate.body.as_ref()?.unknown,
                                 level,
                             )?;
-                            resolve_bullet_fill_color(&f, clr_map, scheme)
+                            resolve_fill_ref_color(&f, clr_map, scheme)
                         },
                     )
                     .map(|(color, _level)| color)
@@ -2569,7 +2641,7 @@ fn resolve_shape_paragraph_bullets_with_chain(
             .or_else(|| {
                 shape.ph.as_ref().zip(master_tree).and_then(|(ph, mt)| {
                     let f = master_tx_style_bullet_fill(mt, ph.ph_type.as_deref(), level)?;
-                    resolve_bullet_fill_color(&f, clr_map, scheme)
+                    resolve_fill_ref_color(&f, clr_map, scheme)
                 })
             });
             Some(ResolvedParagraphBullet {
@@ -3707,6 +3779,12 @@ fn resolve_paragraph_text_runs(
                 .r_pr
                 .as_ref()
                 .and_then(|p| p.sz_centipt)
+                // (1b) this paragraph's own `a:pPr/a:defRPr@sz` -- ECMA's
+                // closest inherited tier, nearer than any placeholder or
+                // master entry and reachable by a NON-placeholder shape,
+                // which every tier below this one is gated against. See
+                // `para_def_rpr_text`'s own doc comment for the fixture.
+                .or_else(|| para_def_rpr_sz_centipt(para.props.as_ref()))
                 .or(placeholder_sz_centipt)
                 .unwrap_or(default_sz_centipt);
             // Apply the shape's own cached autofit fontScale, if any --
@@ -3734,6 +3812,11 @@ fn resolve_paragraph_text_runs(
             let color_spec = run.r_pr.as_ref().and_then(|p| p.color.as_ref());
             let color =
                 resolve_run_color_full(color_spec, slide_tree, &shape.unknown, clr_map, scheme)
+                    // (1b) the size tier's own colour sibling, on the
+                    // identical `a:pPr/a:defRPr` element and at the
+                    // identical position in the chain, so the two cannot
+                    // resolve from different tiers for one run.
+                    .or_else(|| para_def_rpr_color(para.props.as_ref(), clr_map, scheme))
                     .or(placeholder_color)
                     .unwrap_or(DEFAULT_TEXT_COLOR);
             // [`ResolvedTextRun::shadow`]'s own three-tier chain: (1) this
@@ -3790,7 +3873,7 @@ mod tests {
     use super::*;
     use xenon_xml::emit::Anchor;
     use xenon_model::tree::{
-        BodyPr, Bullet, BulletFont, BulletSize, ChildRef, FontFace, ParaProps, PhRef, Run, RunKind,
+        BodyPr, Bullet, BulletFont, BulletSize, ChildRef, FontFace, PhRef, Run, RunKind,
         RunProps, SpPr, SpacingSpec, TextBody,
     };
     use xenon_xml::emit::UnknownBag;
@@ -7663,6 +7746,145 @@ mod tests {
             &fixture_theme_scheme(),
         );
         assert_eq!(bullets[0].color, None);
+    }
+
+    // -- a:pPr/a:defRPr, the paragraph-level default-run-properties tier --
+
+    /// A paragraph whose own `a:pPr` bag carries `a:defRPr`, built the way
+    /// the lift really leaves it (`a:defRPr` is not in the typed P0
+    /// subset, so it is preserved verbatim in `ParaProps::unknown`).
+    fn para_with_def_rpr(def_rpr_xml: &[u8], runs: Vec<Run>) -> Paragraph {
+        let mut props = para_props_with_align(None);
+        let mut bag = UnknownBag::new();
+        bag.push(Anchor::AtStart, def_rpr_xml.to_vec());
+        props.unknown = bag;
+        Paragraph {
+            props: Some(props),
+            runs,
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        }
+    }
+
+    /// `poi_bug63290.pptx` slide1, which exists to demonstrate exactly
+    /// this tier: two runs in one paragraph, the second carrying its own
+    /// `a:rPr sz="4000"` + green fill, the first carrying **no `a:rPr` at
+    /// all** and taking 40pt red from `<a:pPr><a:defRPr sz="4000">
+    /// <a:solidFill><a:srgbClr val="FF0000"/>`. The shape is a plain
+    /// `p:sp` with no `p:ph`, so every tier below this one is gated off --
+    /// this is the only tier that can answer.
+    const BUG63290_DEF_RPR: &[u8] =
+        br#"<a:defRPr lang="de-DE" sz="4000" dirty="0"><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></a:defRPr>"#;
+
+    #[test]
+    fn resolve_slide_text_runs_takes_size_and_colour_from_the_paragraphs_own_ppr_def_rpr() {
+        let tree = shape_tree_of(vec![shape_with_body(
+            "a#1",
+            Some(text_body(vec![para_with_def_rpr(
+                BUG63290_DEF_RPR,
+                vec![
+                    run_with("DefaultRunProperties ", None),
+                    run_with(
+                        "ExplicitRunProperties",
+                        Some(r_pr_with_sz_and_color(
+                            Some(4000),
+                            Some(ColorSpec {
+                                value: ColorValue::Srgb("00FF00".to_string()),
+                                at: at(),
+                            }),
+                        )),
+                    ),
+                ],
+            )])),
+        )]);
+        let runs = resolve_slide_text_runs(&tree, &ClrMap::default(), &ColorScheme::default());
+        assert_eq!(runs.len(), 2);
+        assert_eq!(
+            runs[0].sz_centipt, 4000,
+            "the a:rPr-less run must take a:pPr/a:defRPr@sz, not the 18pt engine default"
+        );
+        assert_eq!(
+            runs[0].color,
+            ResolvedColor {
+                r: 0xFF,
+                g: 0x00,
+                b: 0x00,
+                a: 255
+            },
+            "and its red a:defRPr/a:solidFill, not the black terminal default"
+        );
+        // The explicit run is untouched by the new tier -- direct
+        // properties still win outright.
+        assert_eq!(runs[1].sz_centipt, 4000);
+        assert_eq!(
+            runs[1].color,
+            ResolvedColor {
+                r: 0x00,
+                g: 0xFF,
+                b: 0x00,
+                a: 255
+            }
+        );
+    }
+
+    /// A run's own `a:rPr` still beats the paragraph tier -- the tier is
+    /// consulted only where the run is silent.
+    #[test]
+    fn resolve_slide_text_runs_prefers_a_runs_own_size_over_the_ppr_def_rpr() {
+        let tree = shape_tree_of(vec![shape_with_body(
+            "a#1",
+            Some(text_body(vec![para_with_def_rpr(
+                BUG63290_DEF_RPR,
+                vec![run_with(
+                    "X",
+                    Some(r_pr_with_sz_and_color(Some(1200), None)),
+                )],
+            )])),
+        )]);
+        let runs = resolve_slide_text_runs(&tree, &ClrMap::default(), &ColorScheme::default());
+        assert_eq!(runs[0].sz_centipt, 1200);
+        // ...while the colour, which the run says nothing about, still
+        // comes from the paragraph tier: the two resolve independently.
+        assert_eq!(
+            runs[0].color,
+            ResolvedColor {
+                r: 0xFF,
+                g: 0x00,
+                b: 0x00,
+                a: 255
+            }
+        );
+    }
+
+    /// A paragraph with no `a:defRPr` at all resolves exactly what it
+    /// always did -- the engine's terminal defaults, no fabrication.
+    #[test]
+    fn resolve_slide_text_runs_without_a_ppr_def_rpr_keeps_the_terminal_defaults() {
+        let tree = shape_tree_of(vec![shape_with_body(
+            "a#1",
+            Some(text_body(vec![para_with_runs(vec![run_with("X", None)])])),
+        )]);
+        let runs = resolve_slide_text_runs(&tree, &ClrMap::default(), &ColorScheme::default());
+        assert_eq!(runs[0].sz_centipt, DEFAULT_SZ_CENTIPT);
+        assert_eq!(runs[0].color, DEFAULT_TEXT_COLOR);
+    }
+
+    /// `@b`/`@i`/`@cap` ride the same element and the same position in the
+    /// chain as size and colour, so all five agree about which tier
+    /// answered for a given run.
+    #[test]
+    fn resolve_slide_run_styles_takes_bold_and_caps_from_the_paragraphs_own_ppr_def_rpr() {
+        let tree = shape_tree_of(vec![shape_with_body(
+            "a#1",
+            Some(text_body(vec![para_with_def_rpr(
+                br#"<a:defRPr sz="4000" b="1" cap="all"/>"#,
+                vec![run_with("x", None)],
+            )])),
+        )]);
+        let styles = resolve_slide_run_styles(&tree, &FontScheme::default());
+        assert!(styles[0].bold);
+        assert_eq!(styles[0].caps, CapsKind::All);
     }
 
     /// No chain at all leaves every run exactly where
