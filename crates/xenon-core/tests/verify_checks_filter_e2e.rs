@@ -140,7 +140,7 @@ const SLIDE_COLLIDING_AND_MISORDERED: &str = r#"<?xml version="1.0" encoding="UT
 /// reason (a filter can't be proven to remove something that was never
 /// there).
 #[test]
-fn unfiltered_verify_reports_both_collision_and_reading_order_and_names_only_the_two_unimplemented_classes(
+fn unfiltered_verify_reports_both_collision_and_reading_order_and_names_only_the_one_unimplemented_class(
 ) {
     let pptx = build_pptx_with_slide1(SLIDE_COLLIDING_AND_MISORDERED);
     let blobs = [Blob {
@@ -160,14 +160,22 @@ fn unfiltered_verify_reports_both_collision_and_reading_order_and_names_only_the
         2,
         "report_json: {json}"
     );
+    // Both text shapes author no direct `a:latin`, so they also inherit
+    // this deck's own theme minor-latin slot (`Calibri`) and genuinely
+    // substitute to Carlito -- two real, separate findings
+    // `detect_font_substitution` now reports alongside collision/
+    // reading-order.
+    assert_eq!(
+        json.matches("\"class\":\"font-substitution\"").count(),
+        2,
+        "report_json: {json}"
+    );
 
     // No `checks` field at all -> every implemented class ran, so
-    // `skipped_detectors[]` names only the two classes this workspace has
+    // `skipped_detectors[]` names only the one class this workspace has
     // no detector for at all, never a `:filtered` entry.
     assert!(
-        json.contains(
-            "\"skipped_detectors\":[\"overflow:not_implemented\",\"font-substitution:not_implemented\"]"
-        ),
+        json.contains("\"skipped_detectors\":[\"overflow:not_implemented\"]"),
         "report_json: {json}"
     );
     assert!(!json.contains(":filtered"), "report_json: {json}");
@@ -186,8 +194,8 @@ fn unfiltered_verify_reports_both_collision_and_reading_order_and_names_only_the
 /// the test above) genuinely produces them when unfiltered -- gated at
 /// the detector call site, not merely absent -- and must name every class
 /// this call did not run, `reading-order` included, in
-/// `skipped_detectors[]` with a `:filtered` reason distinct from the two
-/// classes named `:not_implemented` regardless of `checks`.
+/// `skipped_detectors[]` with a `:filtered` reason distinct from the one
+/// class named `:not_implemented` regardless of `checks`.
 #[test]
 fn checks_limited_to_collision_reports_only_collision_and_names_every_other_class_filtered() {
     let pptx = build_pptx_with_slide1(SLIDE_COLLIDING_AND_MISORDERED);
@@ -220,12 +228,18 @@ fn checks_limited_to_collision_reports_only_collision_and_names_every_other_clas
     // duplicate-id, autofit-mismatch) -- duplicate-id now has a real
     // detector, but `checks: ["collision"]` still excludes it, so it is
     // correctly `:filtered` here too, same as every other non-requested
-    // class, real detector or not.
+    // class, real detector or not. `font-substitution` now belongs in this
+    // list too (this round gave it a real detector; before, it was
+    // unconditionally `:not_implemented` regardless of `checks`) -- even
+    // though this exact deck's two text shapes would genuinely trip it
+    // when unfiltered (proven by the sibling unfiltered test above),
+    // `checks: ["collision"]` must still silence it here.
     for class in [
         "off-slide",
         "contrast",
         "reading-order",
         "broken-reference",
+        "font-substitution",
         "unsupported-script",
         "unsupported-feature",
         "invalid-value",
@@ -243,14 +257,10 @@ fn checks_limited_to_collision_reports_only_collision_and_names_every_other_clas
         "the requested class itself must never be named filtered: {json}"
     );
 
-    // --- the two genuinely-unimplemented classes are still named, same
+    // --- the one genuinely-unimplemented class is still named, same
     //     reason as the unfiltered case, never `:filtered` ---
     assert!(
         json.contains("\"overflow:not_implemented\""),
-        "report_json: {json}"
-    );
-    assert!(
-        json.contains("\"font-substitution:not_implemented\""),
         "report_json: {json}"
     );
     assert!(
@@ -258,14 +268,15 @@ fn checks_limited_to_collision_reports_only_collision_and_names_every_other_clas
         "report_json: {json}"
     );
     assert!(
-        !json.contains("\"font-substitution:filtered\""),
-        "report_json: {json}"
+        !json.contains("\"font-substitution:not_implemented\""),
+        "font-substitution has a real detector now, so under this filter it must read \
+         `:filtered`, never `:not_implemented`: {json}"
     );
 
-    // exactly 12 skipped_detectors entries: the 10 filtered classes above
-    // (6 original + 4 Appendix E semantic-oracle classes) + the 2
-    // always-unimplemented classes -- no per-slide degradation entries,
-    // since this deck opens and lifts cleanly.
+    // exactly 12 skipped_detectors entries: the 11 filtered classes above
+    // (6 original + font-substitution + 4 Appendix E semantic-oracle
+    // classes) + the 1 always-unimplemented class -- no per-slide
+    // degradation entries, since this deck opens and lifts cleanly.
     let skipped_start = json
         .find("\"skipped_detectors\":[")
         .expect("skipped_detectors field present");

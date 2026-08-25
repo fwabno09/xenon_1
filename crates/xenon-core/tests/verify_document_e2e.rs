@@ -138,21 +138,24 @@ fn verify_document_finds_a_real_off_slide_shape_on_the_correct_slide_of_a_real_m
     assert_eq!(report.document.slide_count, 3);
     // The derived deck's every part must still parse/lift cleanly, and
     // (bytes-in entry point, no `checks` filter) every implemented class
-    // ran -- only the two always-unimplemented classes are named.
+    // ran -- only the one always-unimplemented class is named.
     assert_eq!(
         report.skipped_detectors,
-        vec![
-            "overflow:not_implemented",
-            "font-substitution:not_implemented"
-        ],
+        vec!["overflow:not_implemented"],
         "{:?}",
         report.skipped_detectors
     );
 
+    // Two, not one: the injected shape's own run authors no direct
+    // `a:latin`, so it also inherits `three-slides.pptx`'s own real theme
+    // minor-latin slot (`Calibri`) and genuinely substitutes to Carlito --
+    // a second, real, separate finding `detect_font_substitution` now
+    // reports for this exact injected shape.
     assert_eq!(
         report.diagnostics.len(),
-        1,
-        "exactly one off-slide shape was injected, on exactly one slide: {:?}",
+        2,
+        "exactly one off-slide shape was injected, on exactly one slide, and its own inherited \
+         Calibri genuinely substitutes to Carlito: {:?}",
         report.diagnostics
     );
     let d = &report.diagnostics[0];
@@ -166,8 +169,15 @@ fn verify_document_finds_a_real_off_slide_shape_on_the_correct_slide_of_a_real_m
          to slide {}",
         d.slide
     );
+    assert_eq!(
+        report.diagnostics[1].class,
+        DiagnosticClass::FontSubstitution,
+        "FontSubstitution sorts after OffSlide in the registry table's own class order"
+    );
+    assert_eq!(report.diagnostics[1].slide, 2);
     assert_eq!(report.summary.errors, 1);
     assert_eq!(report.summary.warnings, 0);
+    assert_eq!(report.summary.infos, 1);
 
     // The hint must be real and actually clear the violation (DX-REQ-18) --
     // not just "some diagnostic appeared with the right class/severity".

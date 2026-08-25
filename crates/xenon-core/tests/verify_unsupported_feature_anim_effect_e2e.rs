@@ -247,13 +247,10 @@ fn verify_document_reports_unsupported_feature_for_an_exotic_anim_effect_filter(
 
     assert_eq!(report.document.slide_count, 1);
     // No `checks` filter (bytes-in entry point) and no unusable detector
-    // input -- only the two always-unimplemented classes are named.
+    // input -- only the one always-unimplemented class is named.
     assert_eq!(
         report.skipped_detectors,
-        vec![
-            "overflow:not_implemented",
-            "font-substitution:not_implemented"
-        ],
+        vec!["overflow:not_implemented"],
         "{:?}",
         report.skipped_detectors
     );

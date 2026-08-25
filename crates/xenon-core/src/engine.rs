@@ -1130,18 +1130,20 @@ impl Engine {
     /// class registry is nine classes wide (`overflow`, `collision`,
     /// `off-slide`, `contrast`, `reading-order`, `broken-reference`,
     /// `font-substitution`, `unsupported-script`, `unsupported-feature`).
-    /// `crate::verify` implements seven of the nine today; only `overflow`
-    /// and `font-substitution` have no detector at all in this workspace,
-    /// and all three oracle sections still report `not_run` rather than
-    /// any fabricated `ran` result. Both unimplemented classes are named
-    /// in the returned report's own `skipped_detectors[]` (a
-    /// `"<class>:not_implemented"` entry each, *every* call, `checks` or
+    /// `crate::verify` implements eight of the nine today; only `overflow`
+    /// has no detector at all in this workspace (`font-substitution`
+    /// joined the implemented seven this round — see
+    /// `crate::verify::detect_font_substitution`'s own doc comment for its
+    /// exact scope), and all three oracle sections still report `not_run`
+    /// rather than any fabricated `ran` result. The one unimplemented
+    /// class is named in the returned report's own `skipped_detectors[]`
+    /// (a `"<class>:not_implemented"` entry, *every* call, `checks` or
     /// not) — App. L C.6.4's own note ("absence-of-finding vs
     /// absence-of-looking must be distinguishable downstream") is honored
     /// structurally now rather than left as a known gap; a consumer
     /// reading a clean report from this method can tell "looked and found
     /// nothing" from "no detector exists" for every one of the nine
-    /// classes, not just seven of them.
+    /// classes, not just eight of them.
     ///
     /// **`opts_json`'s `checks` field is now honored** — meaningless
     /// against the one-detector set this method used to wrap, meaningful
@@ -3819,16 +3821,31 @@ mod tests {
         );
     }
 
-    /// Real end-to-end proof of `Engine::verify` on a real, clean
-    /// single-slide `.pptx`: the whole SPEC-06 report, pinned as an exact
-    /// string. Exact, not `.contains`, because the report's *field order*
-    /// is itself the contract ("Report assembly order (normative)":
-    /// envelope, document, summary, oracles in fixed order; oracle
-    /// sections appended semantic->geometry->perceptual) and no JSON
-    /// library exists in this workspace to guarantee that order for us —
-    /// the same posture `model_view_meta_reports_exact_json_for_three_
-    /// slide_fixture` above and `crate::error::XnError::record`'s own
-    /// field-order tests already take.
+    /// Real end-to-end proof of `Engine::verify` on a real, single-slide
+    /// `.pptx`: the whole SPEC-06 report, pinned as an exact string. Exact,
+    /// not `.contains`, because the report's *field order* is itself the
+    /// contract ("Report assembly order (normative)": envelope, document,
+    /// summary, oracles in fixed order; oracle sections appended
+    /// semantic->geometry->perceptual) and no JSON library exists in this
+    /// workspace to guarantee that order for us -- the same posture
+    /// `model_view_meta_reports_exact_json_for_three_slide_fixture` above
+    /// and `crate::error::XnError::record`'s own field-order tests already
+    /// take.
+    ///
+    /// **Not diagnostic-free** (updated this round, was `_for_a_real_
+    /// clean_fixture` before `detect_font_substitution` existed): this
+    /// fixture's own real theme names `Calibri` as its minor-latin slot,
+    /// and its one real run authors no direct `a:latin` of its own, so it
+    /// genuinely inherits and substitutes to Carlito -- the exact same
+    /// real finding `crate::verify`'s own module tests
+    /// (`verify_document_real_ascii_text_fixture_reports_its_real_calibri_
+    /// substitution`) already pin for `verify_document` directly; this
+    /// test is the proof that `Engine::verify`'s separate call path
+    /// reaches the identical byte-for-byte record, `diagnostic_id` and all
+    /// -- not just an equivalent-looking one. The pinned `diagnostic_id`/
+    /// `object_id` hex below are copied verbatim from a real, passing run
+    /// of this exact test (DX-REQ-19/SPEC-01 §5.1's own formulas, not
+    /// hand-guessed).
     ///
     /// This report is also the honest scope line in machine-readable
     /// form: all three oracle sections `not_run` with a real reason, never
@@ -3841,9 +3858,9 @@ mod tests {
     /// wrong-hash regression (e.g. hashing something other than the raw
     /// input, or a stale/truncated digest) would actually fail this
     /// assertion rather than surviving behind a non-`"unset"` sanity
-    /// check. `skipped_detectors[]` names the two classes
-    /// ([`crate::verify`]'s own `UNIMPLEMENTED_CLASSES`) this clean report
-    /// does *not* speak for -- see [`Engine::verify`]'s doc comment.
+    /// check. `skipped_detectors[]` names the one class
+    /// ([`crate::verify`]'s own `UNIMPLEMENTED_CLASSES`) this report does
+    /// *not* speak for -- see [`Engine::verify`]'s doc comment.
     #[test]
     fn engine_verify_reports_the_exact_spec06_report_json_for_a_real_clean_fixture() {
         let fixture_bytes = fs::read(corpus_path("ascii-text.pptx")).expect("read fixture");
@@ -3866,12 +3883,20 @@ mod tests {
                     r#""determinism_envelope":{{"engine":"0.1.0","fontset_fp":"unset","#,
                     r#""coverage_version":"0.1","tolerances_version":"unset"}},"#,
                     r#""document":{{"slide_count":1,"kind":"pptx","sha256":"{expected_sha256}"}},"#,
-                    r#""summary":{{"errors":0,"warnings":0,"infos":0,"abstentions":0,"truncated":false}},"#,
+                    r#""summary":{{"errors":0,"warnings":0,"infos":1,"abstentions":0,"truncated":false}},"#,
                     r#""oracles":{{"semantic":{{"status":"not_run","reason":"not_implemented:2/42 (sem-10 placeholder-orphan, sem-11 duplicate-id wired; invalid-value channel live, its enumerated checks not)"}},"#,
                     r#""geometry":{{"status":"not_run","reason":"not_implemented"}},"#,
                     r#""perceptual":{{"status":"not_run","reason":"raster:false"}}}},"#,
-                    r#""skipped_detectors":["overflow:not_implemented","font-substitution:not_implemented"],"#,
-                    r#""diagnostics":[],"risk_notes":[]}}"#
+                    r#""skipped_detectors":["overflow:not_implemented"],"#,
+                    r#""diagnostics":[{{"diagnostic_id":"e57433f1398e8c42384b09b99e039ce9","#,
+                    r#""class":"font-substitution","severity":"info","slide":1,"#,
+                    r#""object_id":"5329802510274a490de252469825e827","#,
+                    r#""geometry":{{"x":914400,"y":914400,"cx":6096000,"cy":1143000}},"#,
+                    r#""message":"Calibri substituted with metric-compatible Carlito","#,
+                    r#""detail":{{"layout_affecting":false,"metric_compatible":true,"#,
+                    r#""reason":"not_in_fontset","requested":"Calibri","used":"Carlito"}},"#,
+                    r#""hint":{{"action":"embed_font","hints_version":"0.1","#,
+                    r#""params":{{"family":"Calibri"}}}}}}],"risk_notes":[]}}"#
                 ),
                 expected_sha256 = expected_sha256
             )

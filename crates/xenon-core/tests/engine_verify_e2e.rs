@@ -174,12 +174,10 @@ fn engine_verify_surfaces_a_real_off_slide_defect_on_the_correct_slide_of_a_real
         "report must describe the whole 3-slide deck: {report}"
     );
     assert!(
-        report.contains(
-            r#""skipped_detectors":["overflow:not_implemented","font-substitution:not_implemented"]"#
-        ),
+        report.contains(r#""skipped_detectors":["overflow:not_implemented"]"#),
         "every part of the derived deck must still parse and lift, and no \
-         `checks` filter was given so only the two always-unimplemented \
-         classes are named: {report}"
+         `checks` filter was given so only the one always-unimplemented \
+         class is named: {report}"
     );
     assert_eq!(
         report.matches(r#""class":"off-slide""#).count(),
@@ -193,8 +191,18 @@ fn engine_verify_surfaces_a_real_off_slide_defect_on_the_correct_slide_of_a_real
          verify_package's 1-based slide numbering would attribute it to \
          slide 1 or 3: {report}"
     );
+    // The injected shape's own run authors no direct `a:latin`, so it
+    // inherits `three-slides.pptx`'s own real theme minor-latin slot
+    // (`Calibri`) and genuinely substitutes -- a second, real diagnostic
+    // this same injection has always carried latent, now surfaced by
+    // `detect_font_substitution`. `infos` therefore reads 1, not 0.
+    assert_eq!(
+        report.matches(r#""class":"font-substitution""#).count(),
+        1,
+        "the injected shape's inherited Calibri genuinely substitutes to Carlito: {report}"
+    );
     assert!(
-        report.contains(r#""summary":{"errors":1,"warnings":0,"infos":0,"abstentions":0,"#),
+        report.contains(r#""summary":{"errors":1,"warnings":0,"infos":1,"abstentions":0,"#),
         "the report's own severity counts must agree with its diagnostics: {report}"
     );
     // DX-REQ-18: the diagnostic carries a real, mechanically-actionable
@@ -214,9 +222,18 @@ fn engine_verify_surfaces_a_real_off_slide_defect_on_the_correct_slide_of_a_real
 /// so a clean report from it proves the injected shape -- not the deck --
 /// is what the detector reacted to; but every one of its slides has an
 /// empty `spTree`, so it can never exercise "a real shape was examined and
-/// correctly *not* flagged". `ascii-text.pptx` does exactly that: one
-/// real, authored, entirely on-slide text box that a detector with wrong
-/// slide bounds (or an inverted containment test) would flag.
+/// correctly *not* flagged [off-slide]". `ascii-text.pptx` does exactly
+/// that: one real, authored, entirely on-slide text box that a detector
+/// with wrong slide bounds (or an inverted containment test) would flag.
+///
+/// **`ascii-text.pptx` is not diagnostic-free overall** (only
+/// off-slide-free, this test's own actual scope): its one real run
+/// inherits the fixture's own theme `Calibri` minor-latin slot and
+/// genuinely substitutes to Carlito, so `detect_font_substitution`
+/// correctly reports that real, separate finding -- asserted directly
+/// below rather than papered over by a blanket empty-diagnostics check
+/// that would silently start failing every time a new, correct detector
+/// wires up against this same fixture.
 #[test]
 fn engine_verify_reports_no_diagnostics_for_unmodified_corpus_fixtures() {
     let mut shapeless = open_engine(&corpus_pptx("three-slides.pptx"));
@@ -240,8 +257,18 @@ fn engine_verify_reports_no_diagnostics_for_unmodified_corpus_fixtures() {
         "{report}"
     );
     assert!(
-        report.contains(r#""diagnostics":[]"#),
-        "a real, correctly-placed shape must not be flagged: {report}"
+        !report.contains(r#""class":"off-slide""#),
+        "a real, correctly-placed shape must not be flagged as off-slide: {report}"
+    );
+    assert!(
+        report.contains(r#""class":"font-substitution","severity":"info""#),
+        "the fixture's own real Calibri->Carlito substitution must still be \
+         reported (this is the one real, separate, non-off-slide finding \
+         this exact fixture carries): {report}"
+    );
+    assert!(
+        report.contains(r#""summary":{"errors":0,"warnings":0,"infos":1,"abstentions":0,"#),
+        "{report}"
     );
 }
 

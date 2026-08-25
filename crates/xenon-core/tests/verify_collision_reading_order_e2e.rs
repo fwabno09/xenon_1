@@ -302,13 +302,10 @@ fn verify_document_reports_the_collision_and_reading_order_findings_of_a_real_de
 
     assert_eq!(report.document.slide_count, 1);
     // No `checks` filter (bytes-in entry point) and no unusable detector
-    // input -- only the two always-unimplemented classes are named.
+    // input -- only the one always-unimplemented class is named.
     assert_eq!(
         report.skipped_detectors,
-        vec![
-            "overflow:not_implemented",
-            "font-substitution:not_implemented"
-        ],
+        vec!["overflow:not_implemented"],
         "{:?}",
         report.skipped_detectors
     );
@@ -378,11 +375,20 @@ fn verify_document_reports_the_collision_and_reading_order_findings_of_a_real_de
     assert_eq!(hint_param(high, "reason"), JsonValue::str("no_safe_hint"));
 
     // --- the envelope's own counters agree with the records ---
+    // infos = 4, not 2: both text shapes (TextLow, TextHigh) author no
+    // direct `a:latin`, so both also inherit this deck's own real theme
+    // minor-latin slot (`Calibri`) and genuinely substitute to Carlito --
+    // two real, separate findings `detect_font_substitution` now reports
+    // alongside the two reading-order infos.
+    assert_eq!(
+        of_class(&report, DiagnosticClass::FontSubstitution).len(),
+        2
+    );
     assert_eq!(report.summary.errors, 0);
     assert_eq!(report.summary.warnings, 1);
-    assert_eq!(report.summary.infos, 2);
+    assert_eq!(report.summary.infos, 4);
     assert!(!report.summary.truncated);
-    assert_eq!(report.diagnostics.len(), 3);
+    assert_eq!(report.diagnostics.len(), 5);
 }
 
 // ---------------------------------------------------------------------
@@ -407,8 +413,15 @@ fn a_transparent_occluder_removes_the_collision_and_leaves_reading_order_alone()
         2,
         "the fill change must not disturb the reading-order findings"
     );
+    // Same two font-substitution findings as the previous test (the fill
+    // change touches only `Cover`, not either text shape's own inherited
+    // typeface).
+    assert_eq!(
+        of_class(&report, DiagnosticClass::FontSubstitution).len(),
+        2
+    );
     assert_eq!(report.summary.warnings, 0);
-    assert_eq!(report.summary.infos, 2);
+    assert_eq!(report.summary.infos, 4);
 }
 
 #[test]
@@ -428,7 +441,14 @@ fn attaching_the_text_boxes_top_first_silences_reading_order_only() {
     let collisions = of_class(&report, DiagnosticClass::Collision);
     assert_eq!(collisions.len(), 1, "{collisions:?}");
     assert_eq!(collisions[0].object_id, slide1_shape(3));
-    assert_eq!(report.summary.infos, 0);
+    // Same two font-substitution findings as the sibling decks above (both
+    // text shapes still author no direct `a:latin`, regardless of which
+    // one sits on top).
+    assert_eq!(
+        of_class(&report, DiagnosticClass::FontSubstitution).len(),
+        2
+    );
+    assert_eq!(report.summary.infos, 2);
     assert_eq!(report.summary.warnings, 1);
 }
 
@@ -461,9 +481,15 @@ fn engine_verify_json_carries_both_new_classes_for_the_same_deck() {
         2,
         "report_json: {json}"
     );
+    // Both text shapes' own inherited Calibri -> Carlito substitutions.
+    assert_eq!(
+        json.matches("\"class\":\"font-substitution\"").count(),
+        2,
+        "report_json: {json}"
+    );
     assert!(json.contains("\"opacity\":\"known_opaque\""));
     assert!(json.contains("\"derivation\":\"band_sort_50pct\""));
-    assert!(json.contains("\"errors\":0,\"warnings\":1,\"infos\":2"));
+    assert!(json.contains("\"errors\":0,\"warnings\":1,\"infos\":4"));
 
     // Byte-for-byte identical to the bytes-in entry point, so the two
     // paths cannot drift (the same property `engine.rs`'s own tests pin
@@ -491,15 +517,28 @@ fn the_same_deck_verifies_to_byte_identical_json_across_repeated_runs() {
 // ---------------------------------------------------------------------
 
 #[test]
-fn one_title_placeholder_without_an_xfrm_reaches_neither_detector() {
+fn one_title_placeholder_without_an_xfrm_reaches_neither_geometry_detector() {
     // `corpus/00_smoke/one-title.pptx`'s only shape is a `title`
     // placeholder authored with `<p:spPr/>` -- no `a:xfrm` at all -- so
     // `resolve_shape_rects` yields no rect for it (xenon-layout's own
     // documented "omission, not a wrong answer" rule for inherited
-    // placeholder boxes). Both new detectors consume rects, so both see
-    // an empty slide. Pinned here so the day placeholder inheritance
-    // lands, this test fails and the scope note in `verify.rs`'s doc
-    // comment gets updated instead of quietly becoming false.
+    // placeholder boxes). Collision/reading-order both consume rects, so
+    // both see an empty slide. Pinned here so the day placeholder
+    // inheritance lands, this test fails and the scope note in
+    // `verify.rs`'s doc comment gets updated instead of quietly becoming
+    // false.
+    //
+    // **Not diagnostic-free overall** (title/collision/reading-order only,
+    // this test's own actual scope, hence the rename from its own former
+    // "...reaches_neither_detector"): the placeholder's own run authors no
+    // direct `a:latin`, so -- needing no rect at all, unlike the two
+    // geometry detectors above -- it inherits the fixture's own theme
+    // *major*-latin slot (`Calibri Light`, the title slot; distinct from
+    // `ascii-text.pptx`'s minor-latin `Calibri` case elsewhere in this
+    // suite) and genuinely substitutes to Carlito. `"Calibri Light"` is
+    // not one of `family_for_typeface`'s six named aliases, so this
+    // lands on Carlito via the catch-all fallback, not a designed
+    // Croscore pairing -- `metric_compatible:false`.
     let bytes = fs::read(
         repo_root()
             .join("corpus")
@@ -510,8 +549,27 @@ fn one_title_placeholder_without_an_xfrm_reaches_neither_detector() {
     let report = verify_document(&bytes).expect("verify");
     assert_eq!(report.document.slide_count, 1);
     assert!(
-        report.diagnostics.is_empty(),
-        "one-title.pptx must still verify clean: {:?}",
+        of_class(&report, DiagnosticClass::Collision).is_empty(),
+        "no rect means no collision input: {:?}",
         report.diagnostics
     );
+    assert!(
+        of_class(&report, DiagnosticClass::ReadingOrder).is_empty(),
+        "no rect means no reading-order input: {:?}",
+        report.diagnostics
+    );
+    let subs = of_class(&report, DiagnosticClass::FontSubstitution);
+    assert_eq!(subs.len(), 1, "{:?}", report.diagnostics);
+    let d = subs[0];
+    assert_eq!(d.severity, Severity::Info);
+    assert_eq!(d.geometry, None, "no a:xfrm means no rect to attach either");
+    assert_eq!(
+        d.message,
+        "Calibri Light substituted with Carlito (not metric-compatible)"
+    );
+    assert_eq!(detail(d, "requested"), JsonValue::str("Calibri Light"));
+    assert_eq!(detail(d, "used"), JsonValue::str("Carlito"));
+    assert_eq!(detail(d, "metric_compatible"), JsonValue::Bool(false));
+    assert_eq!(detail(d, "layout_affecting"), JsonValue::Bool(true));
+    assert_eq!(report.diagnostics.len(), 1);
 }

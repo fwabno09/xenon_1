@@ -153,10 +153,23 @@ fn verify_document_reports_the_real_broken_anim_target_on_the_shipped_fixture() 
     // The fixture's two placeholder-orphan infos (one per slide, both
     // title placeholders with no layout match) predate this round and
     // must survive alongside the new record -- pooling, not replacement.
+    // Two more infos now join them: both slides' own title placeholders
+    // author no direct `a:latin`, so both inherit this fixture's own real
+    // theme *major*-latin slot (`Calibri Light`, the title slot) and
+    // genuinely substitute to Carlito -- `detect_font_substitution`'s own
+    // real, separate findings, pooled in alongside everything else.
+    let font_subs = of_class(&report, DiagnosticClass::FontSubstitution);
+    assert_eq!(font_subs.len(), 2, "{:?}", report.diagnostics);
+    for d in &font_subs {
+        assert_eq!(d.severity, Severity::Info);
+        let detail = d.detail.as_ref().expect("detail always present");
+        assert_eq!(detail_str(detail, "requested"), "Calibri Light");
+        assert_eq!(detail_str(detail, "used"), "Carlito");
+    }
     assert_eq!(report.summary.warnings, 1);
     assert_eq!(report.summary.errors, 0);
-    assert_eq!(report.summary.infos, 2);
-    assert_eq!(report.diagnostics.len(), 3);
+    assert_eq!(report.summary.infos, 4);
+    assert_eq!(report.diagnostics.len(), 5);
 }
 
 // ---------------------------------------------------------------------

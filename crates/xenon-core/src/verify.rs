@@ -320,6 +320,7 @@ use xenon_xml::rawtree::RawTree;
 
 use crate::cancel::CancelToken;
 use crate::error::{map_package_error, XnError};
+use crate::fonts::{family_canonical_name, typeface_substitution};
 use crate::image::resolve_slide_images;
 use crate::json::{array_elements, object_fields, parse_string, skip_ws};
 use crate::presentation::{slide_order, slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU};
@@ -327,7 +328,7 @@ use crate::render::slide_part_names;
 use crate::shape_kind::{slide_unrecognized_graphic_frames, CHART_GRAPHIC_DATA_URI};
 use crate::text::{resolve_slide_run_styles, resolve_slide_text_runs};
 use crate::theme::{
-    effective_clr_map, element_local_name, read_clr_map, read_color_scheme,
+    effective_clr_map, element_local_name, read_clr_map, read_color_scheme, read_font_scheme,
     resolve_shape_fill_full, resolve_shape_gradient_fill, resolve_slide_background, ClrMap,
     ColorScheme, FontScheme,
 };
@@ -1497,6 +1498,115 @@ fn collect_contrast_runs(
         .collect()
 }
 
+// ------------------------------------------- font-substitution (spec06.tex:24)
+
+/// SPEC-06's font-substitution diagnostic (DX class registry row:
+/// "any LR-A4 outcome $\neq$ step-1/2 exact match", `specs/spec06.tex:24`;
+/// detail dictionary `appendix/appE.tex:352-353`). A real detector, not an
+/// upstream mapping pass — the same "detection site and reporting
+/// contract both live here" shape [`detect_placeholder_orphans`] already
+/// takes, over data this crate's own font-resolution module
+/// ([`crate::fonts::typeface_substitution`]) and text resolver
+/// ([`resolve_slide_run_styles`]) already compute for other purposes.
+///
+/// **Previously in [`UNIMPLEMENTED_CLASSES`] on a stale claim.** That
+/// list's own doc comment justified `FontSubstitution`'s absence by
+/// saying "no fontset-fingerprint/substitution computation exists
+/// anywhere in this workspace" — true of the FONT-A1 fingerprint
+/// (`DeterminismEnvelope::fontset_fp` is still hardcoded `"unset"`, and
+/// stays that way; this detector does not touch it) but not of
+/// *substitution*: `crate::fonts::family_for_typeface` has been a real,
+/// wired-into-rendering substitution computation since `font-intake-003`,
+/// several rounds before that claim was last written. This detector
+/// closes the gap the claim should have named instead: nothing before
+/// this round ever read `ResolvedRunStyle::typeface` (the run's own
+/// unsubstituted requested name, preserved on that struct for exactly
+/// this comparison per its own doc comment) against `ResolvedRunStyle::
+/// family` (what it actually resolved to) to report a finding.
+///
+/// **Scope, honestly**: per-run, comparing requested typeface name to
+/// resolved bundled family via [`typeface_substitution`] — see that
+/// function's own doc comment for exactly what counts as "no
+/// substitution" (the deck names the bundled family itself) and for the
+/// one disclosed narrowing (host fonts, off by default, not reasoned
+/// about here). Three of Appendix E's four `reason` enum values
+/// (`"embedding_restricted"`, `"missing_glyphs"`, `"face_parse_failed"`)
+/// are not emitted by this detector: this workspace has no
+/// `p:embeddedFont` ingestion call site, no cmap union index, and no
+/// general font-byte parse-failure detection for arbitrary candidates —
+/// all three named as open gaps by `crate::fonts`'s own module doc
+/// comment. Only `"not_in_fontset"` (a requested family absent from the
+/// engine's own bundled set, substituted via the fontmap or the
+/// catch-all fallback) is real and detected here; a run whose typeface
+/// is `None` (no direct `a:latin` and no theme font-scheme slot either —
+/// [`crate::text::resolve_shape_run_styles`]'s own doc comment) is
+/// skipped, not flagged: there is no requested name to compare against,
+/// so asserting a substitution would fabricate a finding, the same
+/// abstention posture DX-REQ-15 already establishes for contrast.
+///
+/// A run whose owning shape has no entry in `rects` (no resolved
+/// `a:xfrm`) still gets a diagnostic, with `geometry: None` — the same
+/// best-effort-when-resolvable posture [`map_broken_reference`]/
+/// [`map_duplicate_id`] already take, since DX-REQ-2's severity is `info`
+/// regardless (unlike collision/contrast, which skip an un-rected shape
+/// entirely because they need the rect to *compute* the finding itself,
+/// not merely to attach one).
+fn detect_font_substitution(
+    tree: &ShapeTree,
+    rects: &[ResolvedRect],
+    font_scheme: &FontScheme,
+    slide_number: u32,
+) -> Vec<Diagnostic> {
+    let rect_by_id: BTreeMap<ObjectId, ResolvedRect> = rects.iter().map(|r| (r.id, *r)).collect();
+    resolve_slide_run_styles(tree, font_scheme)
+        .into_iter()
+        .filter_map(|style| {
+            let typeface = style.typeface.as_deref()?;
+            let sub = typeface_substitution(typeface)?;
+            let used = family_canonical_name(sub.resolved_family);
+            let geometry = rect_by_id.get(&style.shape_id).map(|r| GeometryEmu {
+                x: r.off_x,
+                y: r.off_y,
+                cx: r.ext_cx,
+                cy: r.ext_cy,
+            });
+            let message = if sub.metric_compatible {
+                format!("{typeface} substituted with metric-compatible {used}")
+            } else {
+                format!("{typeface} substituted with {used} (not metric-compatible)")
+            };
+            let detail = vec![
+                ("requested".to_string(), JsonValue::str(typeface)),
+                ("used".to_string(), JsonValue::str(used)),
+                ("reason".to_string(), JsonValue::str("not_in_fontset")),
+                (
+                    "metric_compatible".to_string(),
+                    JsonValue::Bool(sub.metric_compatible),
+                ),
+                (
+                    "layout_affecting".to_string(),
+                    JsonValue::Bool(!sub.metric_compatible),
+                ),
+            ];
+            Some(
+                Diagnostic::new(
+                    DiagnosticClass::FontSubstitution,
+                    Severity::Info,
+                    slide_number,
+                    style.shape_id,
+                    geometry,
+                    message,
+                )
+                .with_detail(detail)
+                .with_hint(Hint {
+                    action: HintAction::EmbedFont,
+                    params: vec![("family".to_string(), JsonValue::str(typeface))],
+                }),
+            )
+        })
+        .collect()
+}
+
 // ------------------------------------------- placeholder-orphan (sem-08..10)
 
 /// Best-effort lift of a shape-bearing part by name: `None` on any failure
@@ -1649,14 +1759,29 @@ fn detect_placeholder_orphans(
 
 /// The v0.1 diagnostic classes with **no detector implementation at all**
 /// in this workspace, independent of any caller's own `checks` filter --
-/// `overflow` (blocked on the autofit/vertical-line-stacking gap this
-/// module's own top-of-file doc comment names) and `font-substitution` (no
-/// fontset-fingerprint/substitution computation exists anywhere in this
-/// workspace yet, same doc comment). Neither has a
-/// `xenon_verify::<name>::detect_*` module backing it the way
-/// `collision`/`contrast`/`off_slide`/`reading_order`/`unsupported_script`
-/// all do -- checked once here, as a real fact about this crate's own
-/// dependency list, rather than re-derived per call.
+/// `overflow` only, now: blocked on the autofit/vertical-line-stacking gap
+/// this module's own top-of-file doc comment names (`xenon-layout`'s
+/// `fill.rs` has no real font ascent/descent/lineGap vertical-line-stacking
+/// measurement yet). It has no `xenon_verify::overflow::detect_*` module
+/// backing it the way `collision`/`contrast`/`off_slide`/`reading_order`/
+/// `unsupported_script` do -- checked once here, as a real fact about this
+/// crate's own dependency list, rather than re-derived per call.
+///
+/// **`font-substitution` was here too, on a stale claim, until this
+/// round.** The claim read "no fontset-fingerprint/substitution
+/// computation exists anywhere in this workspace" -- true of the FONT-A1
+/// fingerprint (`DeterminismEnvelope::fontset_fp`, still `"unset"`; that
+/// part of the claim still holds and is untouched by this round) but not
+/// of *substitution*: `crate::fonts::family_for_typeface` has been a real,
+/// wired-into-rendering substitution computation since `font-intake-003`,
+/// several rounds before this list's own doc comment was last written --
+/// the two facts (fingerprint vs. substitution) were conflated. This round
+/// resolves the conflation honestly by building the real detector
+/// ([`detect_font_substitution`], wired below) rather than by editing the
+/// stale sentence: see that function's own doc comment for the exact
+/// scope it detects (`"not_in_fontset"` only, bundled-only, host fonts
+/// disclosed as out of scope) and the three `reason` values it still
+/// cannot emit (real gaps, not narrowed away).
 ///
 /// `unsupported-feature` is deliberately **not** in this list even though
 /// this module's own top-of-file doc comment records real, named sub-cases
@@ -1666,8 +1791,8 @@ fn detect_placeholder_orphans(
 /// diagnostics for the one sub-case it does cover, so it belongs in
 /// `skipped_detectors[]` only when a caller's own `checks` excludes it --
 /// exactly like every other implemented class -- never unconditionally.
-const UNIMPLEMENTED_CLASSES: [DiagnosticClass; 2] =
-    [DiagnosticClass::Overflow, DiagnosticClass::FontSubstitution];
+/// `font-substitution` now follows that identical precedent.
+const UNIMPLEMENTED_CLASSES: [DiagnosticClass; 1] = [DiagnosticClass::Overflow];
 
 /// Whether `class` should run under `checks` -- App L C.6.4's own filter
 /// semantics, and the one gate every detector call site in
@@ -2188,6 +2313,42 @@ pub fn verify_package_cancellable(
                 collect_contrast_runs(&lifted.tree, &rects, theme_raw, &clr_map, &scheme, slide_bg);
             diagnostics.extend(detect_contrast(&contrast_runs, slide_number));
         }
+
+        // SPEC-06's font-substitution diagnostic (DX class registry row,
+        // `specs/spec06.tex:24`) -- see `detect_font_substitution`'s own
+        // doc comment for the full account of what this closes and its
+        // disclosed scope. Resolves only as far as this slide's own
+        // theme part -- a separate rel-graph lookup from the contrast
+        // block above (not shared with it: `checks` may ask for one
+        // class without the other, same independent-lookup posture the
+        // placeholder-orphan block above already takes for its own
+        // layout lookup), stopping at `theme_raw` since `font_scheme` is
+        // all this detector needs. A missing/unresolvable theme degrades
+        // `font_scheme` to `FontScheme::default` (`read_font_scheme`'s
+        // own doc comment) -- every run without its own direct `a:latin`
+        // then inherits nothing and resolves this engine's plain Carlito
+        // default, which `detect_font_substitution` correctly reports as
+        // "no request to compare against", not a fabricated finding.
+        if wants(checks, DiagnosticClass::FontSubstitution) {
+            let layout_name = find_rel_target(package, name, SLIDE_LAYOUT_REL_SUFFIX);
+            let master_name = layout_name
+                .as_deref()
+                .and_then(|ln| find_rel_target(package, ln, SLIDE_MASTER_REL_SUFFIX));
+            let theme_name = master_name
+                .as_deref()
+                .and_then(|mn| find_rel_target(package, mn, THEME_REL_SUFFIX));
+            let theme_raw = theme_name
+                .as_deref()
+                .and_then(|n| package.part(n))
+                .and_then(|p| p.xml(xml_limits).ok());
+            let font_scheme = theme_raw.map(read_font_scheme).unwrap_or_default();
+            diagnostics.extend(detect_font_substitution(
+                &lifted.tree,
+                &rects,
+                &font_scheme,
+                slide_number,
+            ));
+        }
     }
 
     // App L C.6.4: "a filtered-out detector [is] named" in
@@ -2293,48 +2454,73 @@ mod tests {
         fs::read(corpus_path(name)).unwrap_or_else(|e| panic!("read corpus fixture {name}: {e}"))
     }
 
-    /// Real end-to-end proof, single-slide fixture: the one real,
-    /// on-slide shape produces zero diagnostics and the envelope reports
-    /// the correct real slide count. `verify_document` has no `checks` to
-    /// parse (see its own doc comment), so every implemented class ran;
-    /// `skipped_detectors[]` therefore names only the two classes this
-    /// workspace has no detector for at all, never a `:filtered` entry.
+    /// Real end-to-end proof, single-slide fixture. **Updated this
+    /// round**: this fixture's own real theme (`ppt/theme/theme1.xml`)
+    /// names `Calibri` as its minor (body) latin font-scheme slot, and its
+    /// one real shape's one run authors no direct `a:latin` of its own --
+    /// so it genuinely inherits `Calibri`, which this engine substitutes
+    /// with Carlito. Before `detect_font_substitution` existed this test
+    /// asserted the report was empty (`font-substitution` was
+    /// unconditionally unimplemented, so nothing could ever report this);
+    /// that assertion was never actually "clean", only blind to a real
+    /// finding this exact fixture always had latent in it. `checks` is
+    /// unset, so every implemented class ran; `skipped_detectors[]`
+    /// therefore now names only the one class this workspace still has no
+    /// detector for at all.
     #[test]
-    fn verify_document_real_ascii_text_fixture_is_clean() {
+    fn verify_document_real_ascii_text_fixture_reports_its_real_calibri_substitution() {
         let bytes = corpus_pptx("ascii-text.pptx");
         let report = verify_document(&bytes).expect("verify a real, well-formed fixture");
         assert_eq!(report.document.slide_count, 1);
-        assert!(report.diagnostics.is_empty());
         assert_eq!(report.summary.errors, 0);
+        assert_eq!(report.summary.warnings, 0);
+        assert_eq!(report.summary.infos, 1);
+        assert_eq!(report.diagnostics.len(), 1);
+        let d = &report.diagnostics[0];
+        assert_eq!(d.class, DiagnosticClass::FontSubstitution);
+        assert_eq!(d.severity, Severity::Info);
+        assert_eq!(d.slide, 1);
         assert_eq!(
-            report.skipped_detectors,
-            vec![
-                "overflow:not_implemented",
-                "font-substitution:not_implemented"
-            ]
+            d.message,
+            "Calibri substituted with metric-compatible Carlito"
         );
+        let detail = d
+            .detail
+            .as_ref()
+            .expect("font-substitution always carries detail");
+        assert!(detail.contains(&("requested".to_string(), JsonValue::str("Calibri"))));
+        assert!(detail.contains(&("used".to_string(), JsonValue::str("Carlito"))));
+        assert!(detail.contains(&("reason".to_string(), JsonValue::str("not_in_fontset"))));
+        assert!(detail.contains(&("metric_compatible".to_string(), JsonValue::Bool(true))));
+        assert!(detail.contains(&("layout_affecting".to_string(), JsonValue::Bool(false))));
+        let hint = d.hint.as_ref().expect("embed_font hint always attached");
+        assert_eq!(hint.action, HintAction::EmbedFont);
+        assert_eq!(
+            hint.params,
+            vec![("family".to_string(), JsonValue::str("Calibri"))]
+        );
+        assert_eq!(report.skipped_detectors, vec!["overflow:not_implemented"]);
     }
 
     /// Real end-to-end proof, the shapeless multi-slide fixture: proves
     /// `verify_document` actually iterates every presentation-order slide
     /// (not just the first), reporting the real `document.slide_count`
-    /// even when every slide is empty. Same unfiltered
-    /// `skipped_detectors[]` shape as the single-slide fixture above --
-    /// the two always-unimplemented classes, named once each, regardless
-    /// of how many slides were walked.
+    /// even when every slide is empty. This fixture's own theme also
+    /// names `Calibri` (same as the single-slide fixture above), but
+    /// every slide's `p:spTree` is genuinely empty (no shapes, no runs)
+    /// -- so, unlike that fixture, there is truly nothing here for
+    /// `detect_font_substitution` (or any other detector) to find, and
+    /// the report stays clean for a real reason, not an unimplemented
+    /// one. `skipped_detectors[]` names only the one class this workspace
+    /// has no detector for at all, regardless of how many slides were
+    /// walked.
     #[test]
     fn verify_document_real_three_slide_fixture_reports_three_slides_and_stays_clean() {
         let bytes = corpus_pptx("three-slides.pptx");
         let report = verify_document(&bytes).expect("verify a real, well-formed fixture");
         assert_eq!(report.document.slide_count, 3);
         assert!(report.diagnostics.is_empty());
-        assert_eq!(
-            report.skipped_detectors,
-            vec![
-                "overflow:not_implemented",
-                "font-substitution:not_implemented"
-            ]
-        );
+        assert_eq!(report.skipped_detectors, vec!["overflow:not_implemented"]);
     }
 
     /// `Package::open`'s own fatal class (garbage, non-ZIP bytes) must

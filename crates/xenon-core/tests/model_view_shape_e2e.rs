@@ -422,6 +422,17 @@ fn model_view_shape_diagnostic_ids_matches_a_real_off_slide_finding_on_this_shap
         1,
         "exactly one shape was pushed off slide: {report}"
     );
+    // This shape's own run also authors no direct `a:latin`, so it also
+    // inherits `ascii-text.pptx`'s own real theme minor-latin slot
+    // (`Calibri`) and genuinely substitutes to Carlito -- a second, real,
+    // separate diagnostic `detect_font_substitution` reports against this
+    // *same* `object_id`, alongside the off-slide finding. `diagnostic_ids`
+    // therefore names two ids, not one.
+    assert_eq!(
+        report.matches(r#""class":"font-substitution""#).count(),
+        1,
+        "the same shape's own inherited Calibri genuinely substitutes to Carlito: {report}"
+    );
 
     let object_id = expected_shape_id("/ppt/slides/slide1.xml", 2);
     let response = engine
@@ -431,20 +442,32 @@ fn model_view_shape_diagnostic_ids_matches_a_real_off_slide_finding_on_this_shap
         !response.contains(r#""diagnostic_ids":[]"#),
         "the real off-slide diagnostic on THIS shape must be listed: {response}"
     );
-    // Extract the diagnostic_id this response names and confirm it is a
-    // verbatim substring of the real verify() report -- the same
-    // byte-identity proof `model_view_diagnostics_e2e.rs` makes for the
-    // "diagnostics" kind, here for the "shape" kind's own correlation.
+    // Extract every id this response names (plural now: off-slide AND
+    // font-substitution both key on this same shape's object_id) and
+    // confirm each is a verbatim substring of the real verify() report --
+    // the same byte-identity proof `model_view_diagnostics_e2e.rs` makes
+    // for the "diagnostics" kind, here for the "shape" kind's own
+    // correlation. A naive "grab up to the first `]`" extraction would
+    // silently treat a two-element array as one comma-glued id; splitting
+    // on `,` at this flat (no nested braces/brackets) array level avoids
+    // that.
     let ids_start = response.find(r#""diagnostic_ids":["#).expect("diagnostic_ids array") + r#""diagnostic_ids":["#.len();
     let ids_end = response[ids_start..].find(']').expect("diagnostic_ids array close") + ids_start;
     let ids_json = &response[ids_start..ids_end];
     assert!(!ids_json.is_empty(), "{response}");
-    let first_id = ids_json.trim_matches('"');
-    assert!(
-        report.contains(&format!(r#""diagnostic_id":"{first_id}""#)),
-        "the shape response's diagnostic_id must be a real id out of the verify() report:\n\
-         id: {first_id}\nreport: {report}"
+    let ids: Vec<&str> = ids_json.split(',').map(|s| s.trim_matches('"')).collect();
+    assert_eq!(
+        ids.len(),
+        2,
+        "this shape carries exactly two real diagnostics (off-slide, font-substitution): {response}"
     );
+    for id in &ids {
+        assert!(
+            report.contains(&format!(r#""diagnostic_id":"{id}""#)),
+            "the shape response's diagnostic_id must be a real id out of the verify() report:\n\
+             id: {id}\nreport: {report}"
+        );
+    }
 }
 
 /// App L C.6.2's `E_UNKNOWN_OBJECT`: a well-formed but non-existent

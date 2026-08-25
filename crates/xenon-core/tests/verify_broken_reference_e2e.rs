@@ -152,14 +152,8 @@ fn verify_document_finds_a_real_broken_slide_layout_reference_on_the_correct_sli
     // detector.
     assert_eq!(report.document.slide_count, 3);
     // No `checks` filter (bytes-in entry point) -- every implemented
-    // class ran, so only the two always-unimplemented classes are named.
-    assert_eq!(
-        report.skipped_detectors,
-        vec![
-            "overflow:not_implemented",
-            "font-substitution:not_implemented"
-        ]
-    );
+    // class ran, so only the one always-unimplemented class is named.
+    assert_eq!(report.skipped_detectors, vec!["overflow:not_implemented"]);
 
     assert_eq!(
         report.diagnostics.len(),
@@ -237,10 +231,29 @@ fn verify_document_reports_a_broken_reference_and_an_off_slide_finding_on_the_sa
     );
 
     let report = verify_document(&derived_bytes).expect("verify the derived, still-valid deck");
+    // Still two, not three: the injected shape's own run authors no direct
+    // `a:latin`, so in isolation it would inherit `three-slides.pptx`'s own
+    // real theme minor-latin slot (`Calibri`) and genuinely substitute to
+    // Carlito (`engine_verify_e2e.rs`'s own analogous, layout-intact
+    // injection documents exactly that finding) -- but *this* test also
+    // dangles slide2's own `slideLayout` relationship, and
+    // `detect_font_substitution`'s own theme lookup walks that identical
+    // layout->master->theme rel chain to build the run's `FontScheme`
+    // (same as a real render would, `crate::render`'s own `font_scheme`
+    // construction). With the layout unresolvable, that chain breaks
+    // before ever reaching a theme, `font_scheme` degrades to
+    // `FontScheme::default()`, the run's own `typeface` resolves to `None`
+    // (no direct `a:latin`, no theme slot to inherit either), and the
+    // detector correctly abstains -- there is nothing left to compare the
+    // (unknown) request against, so asserting a substitution would
+    // fabricate one. The one dangling rel silences font-substitution as
+    // an honest side effect of blocking its own only input, not a
+    // detector bug.
     assert_eq!(
         report.diagnostics.len(),
         2,
-        "both the off-slide shape and the dangling layout rel must be reported: {:?}",
+        "the off-slide shape and the dangling layout rel must both be reported, and nothing \
+         else (see this test's own doc comment for why font-substitution stays silent here): {:?}",
         report.diagnostics
     );
     assert_eq!(report.diagnostics[0].class, DiagnosticClass::OffSlide);
@@ -252,6 +265,7 @@ fn verify_document_reports_a_broken_reference_and_an_off_slide_finding_on_the_sa
     assert_eq!(report.diagnostics[1].slide, 2);
     assert_eq!(report.summary.errors, 1);
     assert_eq!(report.summary.warnings, 1);
+    assert_eq!(report.summary.infos, 0);
 }
 
 /// ORDER/STRUCTURE proof, the multi-source case: two independent dangling

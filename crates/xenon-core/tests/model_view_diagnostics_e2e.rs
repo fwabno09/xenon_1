@@ -154,6 +154,15 @@ fn model_view_diagnostics_with_no_filter_matches_the_real_verify_report_exactly(
         2,
         "two off-slide shapes were injected, on two different slides: {report}"
     );
+    // Both injected shapes' own runs also author no direct `a:latin`, so
+    // both also inherit this fixture's own real theme minor-latin slot
+    // (`Calibri`) and genuinely substitute to Carlito -- two more real,
+    // separate findings alongside the two off-slide ones.
+    assert_eq!(
+        report.matches(r#""class":"font-substitution""#).count(),
+        2,
+        "{report}"
+    );
 
     let response = engine
         .model_view(r#"{"kind":"diagnostics"}"#)
@@ -163,8 +172,9 @@ fn model_view_diagnostics_with_no_filter_matches_the_real_verify_report_exactly(
         "{response}"
     );
     assert!(
-        response.ends_with(r#""total":2,"offset":0,"limit":2}"#),
-        "no filter/limit was given, so total == returned count == 2: {response}"
+        response.ends_with(r#""total":4,"offset":0,"limit":4}"#),
+        "no filter/limit was given, so total == returned count == 4 (2 off-slide + 2 \
+         font-substitution): {response}"
     );
     assert_eq!(
         response.matches(r#""class":"off-slide""#).count(),
@@ -172,7 +182,17 @@ fn model_view_diagnostics_with_no_filter_matches_the_real_verify_report_exactly(
         "{response}"
     );
     assert_eq!(
+        response.matches(r#""class":"font-substitution""#).count(),
+        2,
+        "{response}"
+    );
+    assert_eq!(
         response.matches(r#""severity":"error""#).count(),
+        2,
+        "{response}"
+    );
+    assert_eq!(
+        response.matches(r#""severity":"info""#).count(),
         2,
         "{response}"
     );
@@ -244,14 +264,18 @@ fn model_view_diagnostics_slide_filter_narrows_to_the_matching_slide_only() {
     let slide1 = engine
         .model_view(r#"{"kind":"diagnostics","slide":1}"#)
         .expect("query diagnostics filtered to slide 1");
-    assert!(slide1.contains(r#""total":1,"offset":0,"limit":1}"#), "{slide1}");
+    // 2, not 1: the injected shape's own inherited-Calibri substitution
+    // (same object_id, same slide) is a second real diagnostic alongside
+    // off-slide -- see `model_view_diagnostics_with_no_filter_matches_the_
+    // real_verify_report_exactly`'s own comment for the full account.
+    assert!(slide1.contains(r#""total":2,"offset":0,"limit":2}"#), "{slide1}");
     assert!(slide1.contains(r#""slide":1,"#), "{slide1}");
     assert!(!slide1.contains(r#""slide":2,"#), "{slide1}");
 
     let slide2 = engine
         .model_view(r#"{"kind":"diagnostics","slide":2}"#)
         .expect("query diagnostics filtered to slide 2");
-    assert!(slide2.contains(r#""total":1,"offset":0,"limit":1}"#), "{slide2}");
+    assert!(slide2.contains(r#""total":2,"offset":0,"limit":2}"#), "{slide2}");
     assert!(slide2.contains(r#""slide":2,"#), "{slide2}");
     assert!(!slide2.contains(r#""slide":1,"#), "{slide2}");
 
@@ -296,33 +320,62 @@ fn model_view_diagnostics_class_filter_narrows_by_real_class_name() {
 /// `min_severity` against real detector output: `detect_off_slide` only
 /// ever emits `Severity::Error`, the most severe level on DX-REQ-8's
 /// scale, so every `min_severity` floor (`"error"`, `"warning"`, `"info"`)
-/// must let a real off-slide diagnostic through -- this is the one filter
-/// dimension this workspace's real detector set cannot exercise a
-/// *narrowing* case for (there is no less-severe-than-error real
-/// diagnostic to exclude); `engine::tests` in `engine.rs` covers the
-/// narrowing case with hand-built `Diagnostic` records of every severity,
-/// against the same real filtering code this test calls. This test's own
-/// job is narrower and just as real: confirm the plumbing does not
-/// accidentally *drop* real error diagnostics at any floor.
+/// must let a real off-slide diagnostic through -- confirming the plumbing
+/// does not accidentally *drop* real error diagnostics at any floor;
+/// `engine::tests` in `engine.rs` covers the narrowing case with
+/// hand-built `Diagnostic` records of every severity, against the same
+/// real filtering code this test calls.
+///
+/// **Updated this round**: this deck's two injected shapes also each
+/// genuinely substitute their own inherited Calibri to Carlito
+/// (`detect_font_substitution`, `Severity::Info`) -- this workspace's
+/// detector set is no longer error-only, so this test now *does* have a
+/// real narrowing case of its own: `min_severity="error"`/`"warning"`
+/// must exclude the two info-severity font-substitution findings (leaving
+/// just the two off-slide errors), while `"info"` -- the least
+/// restrictive floor -- must admit all four.
 #[test]
 fn model_view_diagnostics_min_severity_passes_real_error_diagnostics_at_every_floor() {
     let derived = three_slide_deck_with_off_slide_shapes_on_slides_one_and_two();
     let mut engine = open_engine(&derived);
     engine.verify("{}").expect("verify the derived deck");
 
-    for floor in ["error", "warning", "info"] {
+    for floor in ["error", "warning"] {
         let response = engine
             .model_view(&format!(r#"{{"kind":"diagnostics","min_severity":"{floor}"}}"#))
             .unwrap_or_else(|e| panic!("min_severity={floor:?} must be accepted: {e:?}"));
         assert!(
             response.contains(r#""total":2,"offset":0,"limit":2}"#),
-            "min_severity={floor:?} must not drop a real error diagnostic: {response}"
+            "min_severity={floor:?} must not drop a real error diagnostic, and must still \
+             exclude the two info-severity font-substitution findings: {response}"
+        );
+        assert!(
+            !response.contains(r#""severity":"info""#),
+            "min_severity={floor:?} is stricter than info: {response}"
         );
     }
+
+    let info_floor = engine
+        .model_view(r#"{"kind":"diagnostics","min_severity":"info"}"#)
+        .expect("min_severity=\"info\" must be accepted");
+    assert!(
+        info_floor.contains(r#""total":4,"offset":0,"limit":4}"#),
+        "the least restrictive floor must admit all four real diagnostics: {info_floor}"
+    );
 }
 
-/// Pagination against a real two-item result set: `offset`/`limit` slice
+/// Pagination against a real four-item result set: `offset`/`limit` slice
 /// the page while `total` keeps reporting the full filtered count.
+///
+/// **Updated this round**: `total` is 4, not 2 (each injected shape's own
+/// inherited-Calibri substitution is a second real diagnostic alongside
+/// its off-slide finding -- see the sibling tests' own comments for the
+/// full account). Report assembly order is (slide, class, object_id);
+/// `FontSubstitution` sorts after `OffSlide` in the registry table's own
+/// class order, so the real four-item sequence is [slide1 off-slide,
+/// slide1 font-substitution, slide2 off-slide, slide2 font-substitution]
+/// -- page 2 (offset 1) is therefore the *first* shape's own
+/// font-substitution finding, not a second off-slide one.
 #[test]
 fn model_view_diagnostics_pagination_slices_the_real_result_set() {
     let derived = three_slide_deck_with_off_slide_shapes_on_slides_one_and_two();
@@ -332,18 +385,22 @@ fn model_view_diagnostics_pagination_slices_the_real_result_set() {
     let page1 = engine
         .model_view(r#"{"kind":"diagnostics","offset":0,"limit":1}"#)
         .expect("first page of 1");
-    assert!(page1.contains(r#""total":2,"offset":0,"limit":1}"#), "{page1}");
+    assert!(page1.contains(r#""total":4,"offset":0,"limit":1}"#), "{page1}");
     assert_eq!(page1.matches(r#""class":"off-slide""#).count(), 1, "{page1}");
+    assert!(page1.contains(r#""slide":1,"#), "{page1}");
 
     let page2 = engine
         .model_view(r#"{"kind":"diagnostics","offset":1,"limit":1}"#)
         .expect("second page of 1");
-    assert!(page2.contains(r#""total":2,"offset":1,"limit":1}"#), "{page2}");
-    assert_eq!(page2.matches(r#""class":"off-slide""#).count(), 1, "{page2}");
+    assert!(page2.contains(r#""total":4,"offset":1,"limit":1}"#), "{page2}");
+    assert_eq!(page2.matches(r#""class":"font-substitution""#).count(), 1, "{page2}");
+    assert!(page2.contains(r#""slide":1,"#), "{page2}");
 
-    // The two pages together must cover both real diagnostics exactly
-    // once each (pagination completeness, App L C.6.2's own test note).
-    assert_ne!(page1, page2, "two different slides must yield two different pages");
+    // The two pages together must cover two different real diagnostics
+    // (pagination completeness, App L C.6.2's own test note) -- not
+    // necessarily two different slides any more, since this slide's own
+    // pair now sorts adjacently.
+    assert_ne!(page1, page2, "adjacent pages must yield two different records");
 
     // Past the real end: an empty, still well-shaped page, `total`
     // unchanged, `offset` clamped to `total`, and `limit` still echoed
@@ -354,7 +411,7 @@ fn model_view_diagnostics_pagination_slices_the_real_result_set() {
         .expect("an offset past the end is not an error");
     assert_eq!(
         past_end,
-        r#"{"modelview_version":"0.1","kind":"diagnostics","items":[],"total":2,"offset":2,"limit":1}"#
+        r#"{"modelview_version":"0.1","kind":"diagnostics","items":[],"total":4,"offset":4,"limit":1}"#
     );
 }
 

@@ -144,6 +144,50 @@ pub enum DiagnosticClass {
     Contrast,
     ReadingOrder,
     BrokenReference,
+    /// spec06.tex's own class registry row (`specs/spec06.tex:24`): "any
+    /// LR-A4 outcome $\neq$ step-1/2 exact match" -- info, `embed_font`
+    /// hint. Detail dictionary (`appendix/appE.tex:352-353`): `requested`
+    /// (required unless `reason:"missing_glyphs"`), `used` (required
+    /// except the tofu case), `reason` (required; one of
+    /// `"not_in_fontset"|"embedding_restricted"|"missing_glyphs"|
+    /// "face_parse_failed"`), `metric_compatible` (required when `used`
+    /// present), `layout_affecting` (required), `codepoints[]` (required
+    /// for `missing_glyphs`), `provenance` (optional; fontmap version
+    /// string).
+    ///
+    /// **Severity is a spec self-contradiction, resolved to a per-`reason`
+    /// reading, not the quick-reference card's own gloss.** Appendix E's
+    /// "Class quick-reference" card (`appendix/appE.tex:376`) glosses this
+    /// class `(info/warning by layout_affecting)` -- but no worked example
+    /// or detail dictionary anywhere ties severity to `layout_affecting`;
+    /// every concrete source instead ties it to `reason`: spec06.tex's own
+    /// registry table fixes the base rule `info` unconditionally; both
+    /// `appendix/appE.tex` worked examples with `reason:"not_in_fontset"`
+    /// (one `metric_compatible:true`, `appendix/appE.tex:249-256`; SPEC-16
+    /// `specs/spec16.tex:43`'s own Cyrillic/Calibri example, also `info`)
+    /// are `info` regardless of `metric_compatible`; SPEC-16's own
+    /// "Missing-glyph & notdef policy" (`specs/spec16.tex:70`) and
+    /// "Resolution & fallback" Example 3 (`specs/spec16.tex:45`) both
+    /// independently state `reason:"missing_glyphs"` (tofu) and
+    /// `reason:"embedding_restricted"` are `warning` -- matching
+    /// `appendix/appE.tex:257-263`'s own tofu worked example. The
+    /// quick-reference card's own governing rule
+    /// (`appendix/appE.tex`, "Class quick-reference" preamble: "the card
+    /// is intentionally redundant with the full dictionaries above") means
+    /// it is a *projection*, not an independent source -- the same
+    /// "newer/more-detailed/internally-consistent wins" precedent this
+    /// file's own top-of-file doc comment already applies to `contrast`'s
+    /// wire spelling and `placeholder-orphan`'s severity resolves this one
+    /// the same way, in the projection's own stated favor of what it
+    /// projects *from*. **This crate's own detector
+    /// (`xenon_core::verify::detect_font_substitution`) only ever emits
+    /// `reason:"not_in_fontset"`** (the only reason honestly derivable
+    /// without embedded-font ingestion, a cmap union index, or general
+    /// font-byte parse-failure detection -- see that function's own doc
+    /// comment), so severity is `info` for every record this workspace
+    /// currently produces; a future detector for the other three reasons
+    /// would need `warning` for `missing_glyphs`/`embedding_restricted`
+    /// specifically, not a blanket `layout_affecting`-keyed rule.
     FontSubstitution,
     UnsupportedScript,
     UnsupportedFeature,
