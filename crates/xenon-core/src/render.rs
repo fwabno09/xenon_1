@@ -810,6 +810,11 @@ pub struct SlideSceneWithFills {
     /// engine cannot yet resolve, which then keeps the previous
     /// hardcoded grid colour.
     pub table_grid_borders: Vec<(ObjectId, TableGridBorders)>,
+    /// `(synthetic cell id, resolved direct edge lines)` for every cell
+    /// that authors at least one `a:tcPr/a:lnL`..`a:lnB`
+    /// ([`resolve_table_cell_borders`]). These outrank
+    /// [`Self::table_grid_borders`] edge by edge.
+    pub table_cell_borders: Vec<(ObjectId, ResolvedCellBorders)>,
     /// `(synthetic run id, resolved appearance)` for every table-cell
     /// run whose colour/weight/slant resolves to anything other than the
     /// engine's flat default -- [`resolve_table_run_appearances`], the
@@ -1469,6 +1474,8 @@ pub fn resolve_slide_scene_with_theme(
         &scheme,
         &style_matrix,
     );
+    let table_cell_borders =
+        resolve_table_cell_borders(&tables, &clr_map, &scheme, &style_matrix);
     let table_run_appearances = resolve_table_run_appearances(
         &tables,
         &package,
@@ -1507,6 +1514,7 @@ pub fn resolve_slide_scene_with_theme(
         tables,
         table_cell_fills,
         table_grid_borders,
+        table_cell_borders,
         table_run_appearances,
         line_ends,
         diagrams,
@@ -2144,7 +2152,9 @@ fn resolve_slide_render_inputs(
         fills,
         kinds,
         strokes,
-        widths,
+        // `mut`: a cell's own `a:tcPr` edge lines contribute real
+        // `a:ln@w` widths (`table_cell_paint_additions` below).
+        mut widths,
         // `mut`: the table grid lines appended below contribute their own
         // `StrokeStyle` entries (subpixel positioning).
         mut styles,
@@ -2174,6 +2184,7 @@ fn resolve_slide_render_inputs(
         tables,
         table_cell_fills,
         table_grid_borders,
+        table_cell_borders,
         table_run_appearances,
         line_ends,
         diagrams,
@@ -2273,14 +2284,24 @@ fn resolve_slide_render_inputs(
     // `table_cell_paint_additions`'s own doc comment for the exact v1
     // scope (grid + plain hairline border + plain black top-left text,
     // no banding/merge/per-cell fill/vertical alignment).
-    let (cell_shapes, cell_strokes, cell_styles, cell_glyph_runs) =
-        table_cell_paint_additions(&tables, &scene, &table_grid_borders, &table_run_appearances);
+    let (cell_shapes, cell_strokes, cell_styles, cell_widths, cell_glyph_runs) =
+        table_cell_paint_additions(
+            &tables,
+            &scene,
+            &table_grid_borders,
+            &table_cell_borders,
+            &table_run_appearances,
+        );
     scene.shapes.extend(cell_shapes);
     strokes.extend(cell_strokes);
     // The table grid lines' own `StrokeStyle` (subpixel positioning --
     // see `table_cell_paint_additions`' own doc comment); no other
     // synthetic addition contributes a style entry.
     styles.extend(cell_styles);
+    // A cell's own `a:tcPr/a:lnL`..`a:lnB` carries a real `a:ln@w`; the
+    // style-derived grid keeps the raster default hairline by staying
+    // absent from this vector, exactly as before.
+    widths.extend(cell_widths);
     glyph_runs.extend(cell_glyph_runs);
     // SmartArt dsp fallbacks: the same synthetic-shape append mechanism
     // as table cells, one shape per `dsp:sp` (plus its own fill/stroke/
@@ -2658,6 +2679,97 @@ fn resolve_table_run_appearances(
     out
 }
 
+/// Join one grid segment's own two candidate sources: a cell's own
+/// directly-authored edge line, and the table style's already-resolved
+/// colour for that boundary.
+///
+/// * `Some((colour, width, style))` -- paint it. A directly-authored
+///   line brings its own `a:ln@w` and `a:prstDash`; a style-derived one
+///   keeps the raster's default hairline and solid dash by reporting
+///   `None` for the width.
+/// * `None` -- paint nothing: either a cell authored `a:noFill` on this
+///   edge. That is an instruction, not an absence, so it outranks the
+///   style rather than falling through to it.
+fn resolve_grid_segment(
+    own: Option<Option<(Rgba8, i64, StrokeStyle)>>,
+    from_style: Option<Rgba8>,
+    style_default: StrokeStyle,
+) -> Option<(Rgba8, Option<i64>, StrokeStyle)> {
+    match own {
+        Some(Some((color, width, style))) => Some((color, (width > 0).then_some(width), style)),
+        Some(None) => None,
+        None => from_style.map(|c| (c, None, style_default)),
+    }
+}
+
+/// One cell's own directly-authored edge lines, resolved to paint.
+///
+/// Indexed [`crate::table::CellEdge`]-wise. `None` = the cell authors no
+/// line on that edge, so the table style still gets its say;
+/// `Some(None)` = the cell authors `a:noFill` there, an explicit "draw
+/// nothing" that outranks the style.
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedCellBorders {
+    edges: [Option<Option<(Rgba8, i64, StrokeStyle)>>; 4],
+}
+
+/// Resolve every cell's own `a:tcPr/a:lnL`…`a:lnB` to paint -- the
+/// direct-override sibling of [`resolve_table_grid_borders`], keyed by
+/// the same synthetic cell id.
+///
+/// Resolved here rather than in [`table_cell_paint_additions`] for the
+/// reason every other table lookup on [`SlideSceneWithFills`] is: a
+/// `schemeClr` needs this slide's own clrMap/scheme.
+fn resolve_table_cell_borders(
+    tables: &[(ObjectId, RawTable)],
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+    style_matrix: &StyleMatrixLists,
+) -> Vec<(ObjectId, ResolvedCellBorders)> {
+    let mut out = Vec::new();
+    for (frame_id, table) in tables {
+        for (row_idx, row) in table.rows.iter().enumerate() {
+            for (col_idx, cell) in row.cells.iter().enumerate() {
+                if cell.direct_borders.iter().all(Option::is_none) {
+                    continue;
+                }
+                let mut resolved = ResolvedCellBorders::default();
+                for (slot, authored) in cell.direct_borders.iter().enumerate() {
+                    let Some(border) = authored else {
+                        continue;
+                    };
+                    let Some(color) = border.color.as_ref() else {
+                        resolved.edges[slot] = Some(None); // explicit a:noFill
+                        continue;
+                    };
+                    // An unresolvable colour is "no opinion", not "draw
+                    // nothing" -- the same direction REL-REQ-5 is applied
+                    // in `resolve_cell_border_opinion`, keeping a line
+                    // visible rather than deleting one the file asked for.
+                    if let Some(c) = resolve_fill_ref(color, clr_map, scheme, style_matrix) {
+                        resolved.edges[slot] = Some(Some((
+                            resolved_color_to_rgba8(c),
+                            border.width_emu,
+                            StrokeStyle {
+                                dash: border.dash,
+                                subpixel_position: true,
+                                ..StrokeStyle::default()
+                            },
+                        )));
+                    }
+                }
+                if resolved.edges.iter().any(Option::is_some) {
+                    out.push((
+                        frame_id.child_key(&format!(":tr{row_idx}:tc{col_idx}")),
+                        resolved,
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Resolve each table's grid-line colours from its `ppt/tableStyles.xml`
 /// entry -- the border sibling of [`resolve_table_cell_fills`].
 ///
@@ -2691,13 +2803,15 @@ fn resolve_table_grid_borders(
     let style_list = read_table_style_list_for_presentation(package, xml_limits);
     let mut out = Vec::new();
     for (frame_id, table) in tables {
-        if table
-            .rows
-            .iter()
-            .any(|r| r.cells.iter().any(|c| c.has_direct_border))
-        {
-            continue; // the style is not the winning layer -- leave as-is
-        }
+        // No `has_direct_border` guard any more. It existed because a
+        // cell's own `a:tcPr/a:lnL`..`a:lnB` outranks every table-style
+        // `a:tcBdr` layer and those lines were not modelled, so applying
+        // the style anywhere in such a table meant painting from a layer
+        // that had already lost. They are modelled now
+        // ([`resolve_table_cell_borders`]) and applied per edge, so the
+        // style is free to have its say on every edge no cell overrides
+        // -- which is the widening this guard's own doc comment
+        // described.
         let Some(style) = style_list
             .as_ref()
             .and_then(|list| list.style_for(table.tbl_pr.table_style_id.as_deref()))
@@ -3049,16 +3163,19 @@ fn table_cell_paint_additions(
     tables: &[(ObjectId, RawTable)],
     scene: &ResolvedScene,
     grid_borders: &[(ObjectId, TableGridBorders)],
+    cell_borders: &[(ObjectId, ResolvedCellBorders)],
     run_appearances: &[(ObjectId, TableRunAppearance)],
 ) -> (
     Vec<ResolvedShape>,
     Vec<(ObjectId, Rgba8)>,
     Vec<(ObjectId, StrokeStyle)>,
+    Vec<(ObjectId, i64)>,
     Vec<(ObjectId, GlyphRunPaint)>,
 ) {
     let mut shapes = Vec::new();
     let mut strokes = Vec::new();
     let mut styles = Vec::new();
+    let mut widths_out = Vec::new();
     let mut glyph_runs = Vec::new();
     // Every grid line this function emits paints at its true fractional
     // device position rather than snapped to the pixel grid (see this
@@ -3426,6 +3543,24 @@ fn table_cell_paint_additions(
             .iter()
             .find(|(id, _)| id == frame_id)
             .map(|(_, b)| b);
+        // A cell's own `a:tcPr` edge line outranks the table style on
+        // that edge. Every interior boundary is shared by two cells, so
+        // both get asked: the nearer-origin cell's far edge first (the
+        // left cell's `a:lnR`, the upper cell's `a:lnB`), then the other
+        // cell's near edge. A boundary neither cell speaks about falls
+        // through to the style, and then to `GRID_LINE_FALLBACK`.
+        let direct = |row: usize, col: usize, edge: crate::table::CellEdge| {
+            let id = frame_id.child_key(&format!(":tr{row}:tc{col}"));
+            cell_borders
+                .iter()
+                .find(|(cid, _)| *cid == id)
+                .and_then(|(_, b)| b.edges[edge.index()])
+        };
+        let direct_pair = |a: Option<(usize, usize, crate::table::CellEdge)>,
+                           b: Option<(usize, usize, crate::table::CellEdge)>| {
+            a.and_then(|(r, c, e)| direct(r, c, e))
+                .or_else(|| b.and_then(|(r, c, e)| direct(r, c, e)))
+        };
         let last_v = col_x.len().saturating_sub(1);
         let last_h = row_y.len().saturating_sub(1);
         let row_count = table.rows.len();
@@ -3465,13 +3600,26 @@ fn table_cell_paint_additions(
             } else {
                 BorderEdge::InsideV
             };
-            let Some(paint) = borders.map_or(Some(GRID_LINE_FALLBACK), |b| b.edge(edge)) else {
-                continue; // the style draws no line on this edge
-            };
+            // NOT an early `continue` when the style draws nothing:
+            // a cell's own `a:tcPr` edge line outranks the style, so
+            // the style's silence -- or its explicit noFill -- can
+            // only decide a boundary no cell speaks about. Deciding
+            // here instead skipped every real border on a table
+            // styled "No Style, No Grid".
+            let style_paint = borders.map_or(Some(GRID_LINE_FALLBACK), |b| b.edge(edge));
             // The outer verticals are never interrupted by a merge, so
             // they stay one segment -- byte-identical to what this
             // emitted before, for every table with no merges at all.
             if i == 0 || i == last_v || row_count == 0 {
+                let own = direct_pair(
+                    i.checked_sub(1).map(|c| (0, c, crate::table::CellEdge::Right)),
+                    (i < col_count).then_some((0, i, crate::table::CellEdge::Left)),
+                );
+                let Some((paint, width, style)) =
+                    resolve_grid_segment(own, style_paint, grid_line_style)
+                else {
+                    continue;
+                };
                 let id = frame_id.child_key(&format!(":gridv{i}"));
                 shapes.push(ResolvedShape {
                     id,
@@ -3483,7 +3631,10 @@ fn table_cell_paint_additions(
                     flip_v: false,
                 });
                 strokes.push((id, paint));
-                styles.push((id, grid_line_style));
+                styles.push((id, style));
+                if let Some(w) = width {
+                    widths_out.push((id, w));
+                }
                 continue;
             }
             let mut r = 0usize;
@@ -3496,6 +3647,16 @@ fn table_cell_paint_additions(
                 while r < row_count && !hidden_v[r][i] {
                     r += 1;
                 }
+                let own = direct_pair(
+                    i.checked_sub(1)
+                        .map(|c| (start, c, crate::table::CellEdge::Right)),
+                    (i < col_count).then_some((start, i, crate::table::CellEdge::Left)),
+                );
+                let Some((paint, width, style)) =
+                    resolve_grid_segment(own, style_paint, grid_line_style)
+                else {
+                    continue; // a cell explicitly authors no line here
+                };
                 let id = frame_id.child_key(&format!(":gridv{i}:r{start}"));
                 shapes.push(ResolvedShape {
                     id,
@@ -3507,7 +3668,10 @@ fn table_cell_paint_additions(
                     flip_v: false,
                 });
                 strokes.push((id, paint));
-                styles.push((id, grid_line_style));
+                styles.push((id, style));
+                if let Some(w) = width {
+                    widths_out.push((id, w));
+                }
             }
         }
         for (j, &y) in row_y.iter().enumerate() {
@@ -3518,10 +3682,23 @@ fn table_cell_paint_additions(
             } else {
                 BorderEdge::InsideH
             };
-            let Some(paint) = borders.map_or(Some(GRID_LINE_FALLBACK), |b| b.edge(edge)) else {
-                continue; // the style draws no line on this edge
-            };
+            // NOT an early `continue` when the style draws nothing:
+            // a cell's own `a:tcPr` edge line outranks the style, so
+            // the style's silence -- or its explicit noFill -- can
+            // only decide a boundary no cell speaks about. Deciding
+            // here instead skipped every real border on a table
+            // styled "No Style, No Grid".
+            let style_paint = borders.map_or(Some(GRID_LINE_FALLBACK), |b| b.edge(edge));
             if j == 0 || j == last_h || col_count == 0 {
+                let own = direct_pair(
+                    j.checked_sub(1).map(|r| (r, 0, crate::table::CellEdge::Bottom)),
+                    (j < row_count).then_some((j, 0, crate::table::CellEdge::Top)),
+                );
+                let Some((paint, width, style)) =
+                    resolve_grid_segment(own, style_paint, grid_line_style)
+                else {
+                    continue;
+                };
                 let id = frame_id.child_key(&format!(":gridh{j}"));
                 shapes.push(ResolvedShape {
                     id,
@@ -3533,7 +3710,10 @@ fn table_cell_paint_additions(
                     flip_v: false,
                 });
                 strokes.push((id, paint));
-                styles.push((id, grid_line_style));
+                styles.push((id, style));
+                if let Some(w) = width {
+                    widths_out.push((id, w));
+                }
                 continue;
             }
             let mut c = 0usize;
@@ -3546,6 +3726,16 @@ fn table_cell_paint_additions(
                 while c < col_count && !hidden_h[j][c] {
                     c += 1;
                 }
+                let own = direct_pair(
+                    j.checked_sub(1)
+                        .map(|r| (r, start, crate::table::CellEdge::Bottom)),
+                    (j < row_count).then_some((j, start, crate::table::CellEdge::Top)),
+                );
+                let Some((paint, width, style)) =
+                    resolve_grid_segment(own, style_paint, grid_line_style)
+                else {
+                    continue; // a cell explicitly authors no line here
+                };
                 let id = frame_id.child_key(&format!(":gridh{j}:c{start}"));
                 shapes.push(ResolvedShape {
                     id,
@@ -3557,12 +3747,15 @@ fn table_cell_paint_additions(
                     flip_v: false,
                 });
                 strokes.push((id, paint));
-                styles.push((id, grid_line_style));
+                styles.push((id, style));
+                if let Some(w) = width {
+                    widths_out.push((id, w));
+                }
             }
         }
     }
 
-    (shapes, strokes, styles, glyph_runs)
+    (shapes, strokes, styles, widths_out, glyph_runs)
 }
 
 /// Turn every resolved SmartArt dsp fallback on this slide
@@ -8879,6 +9072,7 @@ mod build_glyph_runs_wrapping_tests {
                 end_para_sz_centipt: None,
             }],
             margins,
+            direct_borders: Default::default(),
             vert: crate::table::CellTextDirection::Horz,
             grid_span: 1,
             row_span: 1,
@@ -8959,6 +9153,7 @@ mod build_glyph_runs_wrapping_tests {
                 end_para_sz_centipt: Some(1100),
             }],
             margins,
+            direct_borders: Default::default(),
             vert: crate::table::CellTextDirection::Horz,
             grid_span: 1,
             row_span: 1,

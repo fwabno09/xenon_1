@@ -2105,7 +2105,7 @@ pub fn shape_ln_style(sp_pr_bag: &UnknownBag) -> Option<StrokeStyle> {
 /// meaningfully different fallback). `a:custDash` (arbitrary `ds`/`sp`
 /// run pairs, Pct1000 of width) is out of scope for this slice -- only
 /// `a:prstDash`'s named presets.
-fn shape_ln_dash_in(text: &str) -> DashPattern {
+pub(crate) fn shape_ln_dash_in(text: &str) -> DashPattern {
     let Some(dash_start) = find_tag_start(text, "prstDash") else {
         return DashPattern::Solid;
     };

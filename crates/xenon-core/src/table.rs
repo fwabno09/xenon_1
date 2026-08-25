@@ -65,7 +65,8 @@
 use xenon_xml::emit::UnknownBag;
 
 use crate::table_style::CellFillChoice;
-use crate::theme::{color_ref_in, FillRef};
+use crate::theme::{color_ref_in, shape_ln_dash_in, FillRef};
+use xenon_raster::backend::DashPattern;
 
 /// A cell's own directly-authored `a:tc/a:tcPr/a:fill` override — an
 /// alias for [`crate::table_style::CellFillChoice`] (the exact same
@@ -163,6 +164,17 @@ pub struct RawTableCell {
     /// no `EG_FillProperties` child at all, or that child is a fill kind
     /// [`tc_pr_direct_fill`] doesn't resolve.
     pub direct_fill: Option<DirectFill>,
+    /// This cell's own directly-authored edge lines (`a:tcPr/a:lnL`,
+    /// `a:lnR`, `a:lnT`, `a:lnB`), indexed [`CellEdge`]-wise: left,
+    /// right, top, bottom.
+    ///
+    /// A cell's own line outranks every table-style `a:tcBdr` layer
+    /// (ECMA's ordinary "explicit beats inherited"), which is why
+    /// modelling these is what lets the style layer apply at all: while
+    /// they were unmodelled, `crate::render` had to skip the style
+    /// entirely for any table that authored one, rather than paint from
+    /// a layer that had already lost.
+    pub direct_borders: [Option<RawCellBorder>; 4],
     /// Whether this cell authors any of `a:tcPr`'s own four edge lines
     /// (`a:lnL`/`a:lnR`/`a:lnT`/`a:lnB`).
     ///
@@ -196,6 +208,49 @@ pub struct RawTableParagraph {
     /// against the 11pt its `a:endParaRPr` actually authors), which grew
     /// five rows past the heights PowerPoint kept.
     pub end_para_sz_centipt: Option<i32>,
+}
+
+/// One directly-authored cell edge line (`a:tcPr/a:lnL`…`a:lnB`) — a
+/// `CT_LineProperties`, the same element `a:ln` is, under a different
+/// name per edge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawCellBorder {
+    /// The line's own colour, or `None` when it authors `a:noFill` —
+    /// "this edge is deliberately **not** drawn", which is a real
+    /// instruction and distinct from authoring no line at all.
+    pub color: Option<FillRef>,
+    /// `a:ln@w` in EMU; `0` when absent (ECMA's hairline default), left
+    /// for the caller to floor.
+    pub width_emu: i64,
+    /// `a:prstDash@val`.
+    pub dash: DashPattern,
+}
+
+/// The four edges of a cell, in the order [`RawTableCell::direct_borders`]
+/// indexes them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellEdge {
+    /// `a:lnL`.
+    Left,
+    /// `a:lnR`.
+    Right,
+    /// `a:lnT`.
+    Top,
+    /// `a:lnB`.
+    Bottom,
+}
+
+impl CellEdge {
+    /// This edge's slot in [`RawTableCell::direct_borders`].
+    #[must_use]
+    pub fn index(self) -> usize {
+        match self {
+            CellEdge::Left => 0,
+            CellEdge::Right => 1,
+            CellEdge::Top => 2,
+            CellEdge::Bottom => 3,
+        }
+    }
 }
 
 /// `a:tcPr@vert` (`ST_TextVerticalType`) — which way a cell's own text
@@ -431,6 +486,7 @@ fn parse_cells(tr_text: &str) -> Vec<RawTableCell> {
         let direct_fill = tc_pr_direct_fill(tc_text);
         let has_direct_border = tc_pr_has_direct_border(tc_text);
         let margins = tc_pr_margins(tc_text);
+        let direct_borders = tc_pr_direct_borders(tc_text);
         // `a:tc`'s own span/merge attributes, read off the `a:tc` open tag
         // itself (`extract_own_attr` stops at that tag's own `>`), so a
         // nested element's same-named attribute cannot be picked up.
@@ -455,6 +511,7 @@ fn parse_cells(tr_text: &str) -> Vec<RawTableCell> {
         cells.push(RawTableCell {
             paragraphs,
             margins,
+            direct_borders,
             vert,
             grid_span: span_attr("gridSpan").unwrap_or(1).max(1),
             row_span: span_attr("rowSpan").unwrap_or(1).max(1),
@@ -501,6 +558,100 @@ fn parse_cells(tr_text: &str) -> Vec<RawTableCell> {
 /// is the useful question. Scoped to the cell's own `a:tcPr` span so a
 /// line authored inside the cell's *text* (a run's `a:ln`, say) cannot
 /// be mistaken for a cell border.
+/// `a:tc/a:tcPr`'s own four edge lines, each parsed as the
+/// `CT_LineProperties` it is: `@w`, its `EG_FillProperties` choice
+/// (`a:solidFill` -> a colour, `a:noFill` -> explicitly not drawn), and
+/// its `a:prstDash@val`.
+///
+/// Walks `a:tcPr`'s **direct** children for the same reason
+/// [`tc_pr_direct_fill`] does -- an edge line nests its own
+/// `a:solidFill`, so a span-wide search cannot tell one edge's colour
+/// from another's, nor from the cell's own fill.
+fn tc_pr_direct_borders(tc_text: &str) -> [Option<RawCellBorder>; 4] {
+    let mut out: [Option<RawCellBorder>; 4] = Default::default();
+    let Some(tcpr_start) = find_tag_start(tc_text, "tcPr") else {
+        return out;
+    };
+    let Some(tcpr_end) = find_tag_close(tc_text, tcpr_start, "tcPr") else {
+        return out;
+    };
+    let Some(attrs_end) = tc_text[tcpr_start..].find(['>', '/']).map(|p| p + tcpr_start) else {
+        return out;
+    };
+    if tc_text.as_bytes().get(attrs_end) == Some(&b'/') {
+        return out; // self-closing <a:tcPr/>: no children at all
+    }
+    let mut pos = attrs_end + 1;
+    while pos < tcpr_end {
+        let Some(lt_rel) = tc_text[pos..tcpr_end].find('<') else {
+            break;
+        };
+        let start = pos + lt_rel;
+        if tc_text.as_bytes().get(start + 1) == Some(&b'/') {
+            break; // a:tcPr's own closing tag
+        }
+        let name_start = start + 1;
+        let Some(name_end_rel) =
+            tc_text[name_start..tcpr_end].find([' ', '\t', '\n', '\r', '/', '>'])
+        else {
+            break;
+        };
+        let name_end = name_start + name_end_rel;
+        let local = tc_text[name_start..name_end]
+            .rsplit(':')
+            .next()
+            .unwrap_or(&tc_text[name_start..name_end]);
+        let edge = match local {
+            "lnL" => Some(CellEdge::Left),
+            "lnR" => Some(CellEdge::Right),
+            "lnT" => Some(CellEdge::Top),
+            "lnB" => Some(CellEdge::Bottom),
+            // a:lnTlToBr / a:lnBlToTr are the diagonals -- recognized,
+            // deliberately not modelled (this engine draws no cell
+            // diagonals), same posture `crate::table_style`'s own
+            // `BorderEdge::from_local` already takes.
+            _ => None,
+        };
+        let Some(child_end) = find_tag_close(tc_text, start, local) else {
+            break;
+        };
+        if let Some(edge) = edge {
+            out[edge.index()] = parse_cell_border(&tc_text[start..child_end]);
+        }
+        pos = child_end;
+    }
+    out
+}
+
+/// One `a:lnL`/`a:lnR`/`a:lnT`/`a:lnB` span -> its [`RawCellBorder`].
+/// `None` when the element authors no `EG_FillProperties` choice this
+/// module resolves -- neither a colour nor an explicit `a:noFill`, so
+/// nothing to say about the edge (the style layer still applies).
+fn parse_cell_border(ln_text: &str) -> Option<RawCellBorder> {
+    let width_emu = extract_own_attr(ln_text, 0, "w")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let dash = shape_ln_dash_in(ln_text);
+    if let Some(sf) = find_tag_start(ln_text, "solidFill") {
+        let end = find_tag_close(ln_text, sf, "solidFill")?;
+        // `a:solidFill` is the first fill child of this line and holds
+        // exactly one colour element -- no sibling here can shadow it.
+        return Some(RawCellBorder {
+            color: color_ref_in(&ln_text[sf..end]),
+            width_emu,
+            dash,
+        });
+    }
+    if find_tag_start(ln_text, "noFill").is_some() {
+        return Some(RawCellBorder {
+            color: None,
+            width_emu,
+            dash,
+        });
+    }
+    None // a:gradFill/a:pattFill on a line: recognized, not resolved
+}
+
 fn tc_pr_has_direct_border(tc_text: &str) -> bool {
     let Some(tcpr_start) = find_tag_start(tc_text, "tcPr") else {
         return false;
