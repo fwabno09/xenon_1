@@ -99,6 +99,21 @@ pub(crate) const SUPPORTED_KINDS: &[&str] = &[
     "meta",
 ];
 
+/// The `modelview_version` field every `model_view` response envelope
+/// carries (API-REQ-4/5), and the exact value SPEC-18's REL-REQ-8
+/// (`specs/spec18.tex` line 16: "schema versions (report/ModelView/IR/
+/// changeset) evolve per their own rules and are printed by `xenon
+/// version`") means by "ModelView". One constant, not five independent
+/// literals: [`document_response_json`], [`slide_response_json`],
+/// [`diagnostics_response_json`], [`shape_response_json`], and
+/// [`text_response_json`] all interpolate this instead of each spelling
+/// `"0.1"` on its own — the same "bump one constant, every emitter and
+/// every reader of it move together" discipline [`crate::timeline::
+/// IR_VERSION`] and [`xenon_verify::report::REPORT_VERSION`] already
+/// establish for their own schemas. Bump alongside any ModelView
+/// response-shape change.
+pub(crate) const MODELVIEW_VERSION: &str = "0.1";
+
 /// `{"supported":["document","slide",...]}` — API-REQ-4/5's own required
 /// error-detail shape ("unknown kinds return `E_QUERY` with the supported
 /// list in the error detail").
@@ -367,7 +382,7 @@ pub(crate) fn document_response_json(
         emitted += 1;
     }
     format!(
-        "{{\"modelview_version\":\"0.1\",\"kind\":\"document\",\"slide_count\":{slide_count},\
+        "{{\"modelview_version\":\"{MODELVIEW_VERSION}\",\"kind\":\"document\",\"slide_count\":{slide_count},\
          \"part_count\":{part_count},\"slide_size_emu\":{{\"cx\":{cx},\"cy\":{cy}}},\
          \"total_part_bytes\":{total_part_bytes},\"parts\":[{parts_json}],\
          \"total\":{total},\"offset\":{offset},\"limit\":{effective_limit}}}"
@@ -707,7 +722,7 @@ pub(crate) fn slide_response_json(
         shapes_json.push_str(&shape_node_summary_json(node));
     }
     format!(
-        "{{\"modelview_version\":\"0.1\",\"kind\":\"slide\",\"index\":{index},\
+        "{{\"modelview_version\":\"{MODELVIEW_VERSION}\",\"kind\":\"slide\",\"index\":{index},\
          \"object_id\":{},\"part_name\":{},\"slide_size_emu\":{{\"cx\":{cx},\"cy\":{cy}}},\
          \"layout_ref\":{layout_ref_json},\"shapes\":[{shapes_json}]}}",
         json_string(object_id_hex),
@@ -897,7 +912,7 @@ pub(crate) fn diagnostics_response_json(
         items_json.push_str(&diag.to_json().to_canonical_string());
     }
     format!(
-        "{{\"modelview_version\":\"0.1\",\"kind\":\"diagnostics\",\"items\":[{items_json}],\
+        "{{\"modelview_version\":\"{MODELVIEW_VERSION}\",\"kind\":\"diagnostics\",\"items\":[{items_json}],\
          \"total\":{total},\"offset\":{offset},\"limit\":{limit}}}"
     )
 }
@@ -1297,7 +1312,7 @@ pub(crate) fn shape_response_json(
     );
     let diagnostic_ids_json: Vec<String> = diagnostic_ids.iter().map(|d| json_string(d)).collect();
     format!(
-        "{{\"modelview_version\":\"0.1\",\"kind\":\"shape\",\"object_id\":{},\"cnvpr_id\":{cnvpr_id},\
+        "{{\"modelview_version\":\"{MODELVIEW_VERSION}\",\"kind\":\"shape\",\"object_id\":{},\"cnvpr_id\":{cnvpr_id},\
          \"name\":{},\"placeholder\":{placeholder_json},\"xfrm\":{xfrm_json},\
          \"geometry\":{geometry_json},\"fill\":{fill_json},\"has_text\":{has_text},\
          \"z_index\":{},\"diagnostic_ids\":[{}],\"source\":{{\"part\":{}}}}}",
@@ -1460,7 +1475,7 @@ pub(crate) fn text_response_json(object_id_hex: &str, paragraphs: &[TextParagrap
         ));
     }
     format!(
-        "{{\"modelview_version\":\"0.1\",\"kind\":\"text\",\"object_id\":{},\"paragraphs\":[{paragraphs_json}]}}",
+        "{{\"modelview_version\":\"{MODELVIEW_VERSION}\",\"kind\":\"text\",\"object_id\":{},\"paragraphs\":[{paragraphs_json}]}}",
         json_string(object_id_hex),
     )
 }
