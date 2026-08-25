@@ -557,6 +557,23 @@ pub fn resolve_slide_run_styles(
 /// PowerPoint's bold, all-caps "TODAY'S SESSION" rendered as
 /// regular-weight "Today's session".
 ///
+/// **`p:defaultTextStyle` is deliberately NOT a tier here**, unlike the
+/// ALIGNMENT chain, where [`default_text_style_algn`]'s own doc comment
+/// records real pixel evidence for consulting it on every shape. An
+/// earlier revision of this function did consult it for `@b`/`@i`/`@cap`
+/// too, speculatively, with no fixture behind it -- and
+/// `Test_Examples/pptx/poi_alterman_security.pptx` slide1 proves it
+/// wrong: that deck's `ppt/presentation.xml` authors `<a:defRPr i="1">`
+/// at every `p:defaultTextStyle` level, while its title is a `title`
+/// PLACEHOLDER whose real PowerPoint render is upright. A placeholder's
+/// character properties terminate at the master's own `p:txStyles`; the
+/// presentation-level default text style describes text boxes outside the
+/// placeholder chain, and reading it here painted that title in italic.
+///
+/// `presentation_tree` is therefore accepted and ignored, kept in the
+/// signature so a future tier that genuinely needs it (with a fixture)
+/// does not have to re-thread it through three call sites.
+///
 /// Every `None` argument skips exactly that tier, so
 /// `(tree, font_scheme, None, None, None, None)` is the historical
 /// [`resolve_slide_run_styles`] behavior plus the own-`a:lstStyle` tier
@@ -589,7 +606,10 @@ fn collect_run_styles(
     layout_tree: Option<&ShapeTree>,
     master_shape_tree: Option<&ShapeTree>,
     master_tree: Option<&RawTree>,
-    presentation_tree: Option<&RawTree>,
+    // Accepted and ignored -- see `resolve_slide_run_styles_with_chain`'s
+    // own doc comment for why `p:defaultTextStyle` is not a character-
+    // property tier, and why the parameter is kept anyway.
+    _presentation_tree: Option<&RawTree>,
     out: &mut Vec<ResolvedRunStyle>,
 ) {
     for node in nodes {
@@ -601,7 +621,7 @@ fn collect_run_styles(
                     layout_tree,
                     master_shape_tree,
                     master_tree,
-                    presentation_tree,
+                    _presentation_tree,
                 ));
             }
             ShapeNode::Group(g) => collect_run_styles(
@@ -610,7 +630,7 @@ fn collect_run_styles(
                 layout_tree,
                 master_shape_tree,
                 master_tree,
-                presentation_tree,
+                _presentation_tree,
                 out,
             ),
             ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
@@ -631,7 +651,6 @@ fn inherited_def_rpr_attr(
     layout_tree: Option<&ShapeTree>,
     master_shape_tree: Option<&ShapeTree>,
     master_tree: Option<&RawTree>,
-    presentation_tree: Option<&RawTree>,
     level: u8,
     attr: &str,
 ) -> Option<String> {
@@ -663,9 +682,6 @@ fn inherited_def_rpr_attr(
             shape.ph.as_ref().zip(master_tree).and_then(|(ph, mt)| {
                 master_tx_style_def_rpr_attr(mt, ph.ph_type.as_deref(), level, attr)
             })
-        })
-        .or_else(|| {
-            presentation_tree.and_then(|pt| default_text_style_def_rpr_attr(pt, level, attr))
         }))
 }
 
@@ -764,7 +780,7 @@ fn resolve_shape_run_styles(
     layout_tree: Option<&ShapeTree>,
     master_shape_tree: Option<&ShapeTree>,
     master_tree: Option<&RawTree>,
-    presentation_tree: Option<&RawTree>,
+    _presentation_tree: Option<&RawTree>,
 ) -> Vec<ResolvedRunStyle> {
     let Some(body) = shape.body.as_ref() else {
         return Vec::new();
@@ -815,7 +831,6 @@ fn resolve_shape_run_styles(
                             layout_tree,
                             master_shape_tree,
                             master_tree,
-                            presentation_tree,
                             level,
                             attr,
                         )
