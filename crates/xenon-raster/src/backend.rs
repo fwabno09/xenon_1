@@ -442,7 +442,7 @@ pub struct ImageTilePx {
 /// variants still fill it via `image_pattern_paint`'s own `SpreadMode::Pad`
 /// nearest-edge clamp (see [`RasterBackend::fill_quad_ellipse_image`]'s/
 /// [`RasterBackend::fill_quad_polygon_image`]'s own scope notes).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImageCrop {
     /// Left inset, Pct1000 of the source image's own width.
     pub l_pct1000: i32,
@@ -483,6 +483,17 @@ pub struct ImageCrop {
     /// layer that fills this in; that second half is
     /// [`ImagePaint::tile_px`], computed once at decode time.
     pub tile: Option<BgTileInfo>,
+    /// `a:blip/a:alphaModFix@amt` (`xenon_model::tree::Picture::
+    /// alpha_mod_fix_pct1000`) — a whole-image opacity multiplier in
+    /// Pct1000, `100_000` meaning fully opaque, i.e. unchanged. The
+    /// third per-instance, non-pixel paint parameter this struct carries
+    /// alongside `grayscale` and `tile`, for the reason its own doc
+    /// comment already gives.
+    ///
+    /// `100_000` is the identity and the default everywhere
+    /// ([`ImageCrop::NONE`]), so every picture that authors no
+    /// `a:alphaModFix` paints exactly as before.
+    pub alpha_pct1000: i32,
 }
 
 impl ImageCrop {
@@ -498,7 +509,19 @@ impl ImageCrop {
         b_pct1000: 0,
         grayscale: false,
         tile: None,
+        alpha_pct1000: 100_000,
     };
+}
+
+/// Hand-written rather than derived: `alpha_pct1000`'s identity is
+/// `100_000` (fully opaque), not `0` (fully transparent), so a derived
+/// `Default` would silently make every defaulted crop paint nothing.
+/// [`ImageCrop::NONE`]'s own doc comment promises `default()` is
+/// identical to it, and this is what keeps that true.
+impl Default for ImageCrop {
+    fn default() -> Self {
+        Self::NONE
+    }
 }
 
 /// A slide background `a:blipFill`'s own `a:tile` repeat parameters —
@@ -4183,6 +4206,7 @@ mod tests {
                 b_pct1000: 0,
                 grayscale: false,
                 tile: None,
+                alpha_pct1000: 100_000,
             },
             tile_px: None,
         };
@@ -4242,6 +4266,7 @@ mod tests {
                 b_pct1000: 0,
                 grayscale: false,
                 tile: None,
+                alpha_pct1000: 100_000,
             },
             tile_px: None,
         };
@@ -4297,6 +4322,7 @@ mod tests {
                 b_pct1000: 50_000,
                 grayscale: false,
                 tile: None,
+                alpha_pct1000: 100_000,
             },
             tile_px: None,
         };
@@ -4372,6 +4398,7 @@ mod tests {
                 b_pct1000: -100_000, // window extends 100% past the bottom edge
                 grayscale: false,
                 tile: None,
+                alpha_pct1000: 100_000,
             },
             tile_px: None,
         };
@@ -4447,6 +4474,7 @@ mod tests {
                 b_pct1000: 0,
                 grayscale: false,
                 tile: None,
+                alpha_pct1000: 100_000,
             },
             tile_px: None,
         };

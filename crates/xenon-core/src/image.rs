@@ -55,13 +55,16 @@ use crate::vml::vml_preview_relid;
 /// comment already names relative to this exact type (`xenon-raster` sits
 /// below `xenon-model` in the locked layering, ARCH-REQ-1, and cannot
 /// depend on it directly).
-fn to_image_crop(src_rect: SrcRect, grayscale: bool) -> ImageCrop {
+fn to_image_crop(src_rect: SrcRect, grayscale: bool, alpha_pct1000: Option<i32>) -> ImageCrop {
     ImageCrop {
         l_pct1000: src_rect.l_pct1000,
         t_pct1000: src_rect.t_pct1000,
         r_pct1000: src_rect.r_pct1000,
         b_pct1000: src_rect.b_pct1000,
         grayscale,
+        // `a:blip/a:alphaModFix@amt`, absent meaning fully opaque --
+        // the identity, so a picture that authors none is unchanged.
+        alpha_pct1000: alpha_pct1000.unwrap_or(100_000),
         // A `p:pic`'s own `a:blipFill` tile is not read at this layer —
         // only a `p:sp`'s direct one is (`collect_images`' `Shape` arm,
         // via `crate::theme::shape_blip_fill_tile`). No real fixture has
@@ -150,7 +153,11 @@ fn collect_images(
         match node {
             ShapeNode::Picture(pic) => {
                 if let Some(bytes) = resolve_picture_bytes(pic, package, part_name) {
-                    out.push((pic.id, bytes, to_image_crop(pic.src_rect, pic.grayscale)));
+                    out.push((
+                        pic.id,
+                        bytes,
+                        to_image_crop(pic.src_rect, pic.grayscale, pic.alpha_mod_fix_pct1000),
+                    ));
                 }
             }
             ShapeNode::Shape(s) => {
@@ -769,6 +776,7 @@ mod tests {
             // comment states as ECMA's default.
             src_rect: SrcRect::default(),
             grayscale: false,
+            alpha_mod_fix_pct1000: None,
             sp_pr: Some(SpPr {
                 xfrm: None,
                 unknown_attrs: vec![],

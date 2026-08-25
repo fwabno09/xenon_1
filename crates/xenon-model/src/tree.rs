@@ -1577,6 +1577,23 @@ pub struct Picture {
     /// [`Self::unknown`], same posture [`Self::src_rect`]'s own doc
     /// comment already states for `a:srcRect`.
     pub grayscale: bool,
+    /// `p:blipFill/a:blip/a:alphaModFix@amt` — `CT_AlphaModulateFixed`'s
+    /// own opacity percentage in Pct1000 (`100_000` = 100% = fully
+    /// opaque), a *second* member of the same `EG_ColorTransform` choice
+    /// group [`Self::grayscale`] reads one member of. `None` when the
+    /// blip authors no `a:alphaModFix` at all, which is the
+    /// overwhelmingly common case and means "no opacity change".
+    ///
+    /// Real-file need: `Test_Examples/pptx/poi_ArtisticEffectSample.pptx`
+    /// slide2's own layout (`slideLayout6.xml`) paints its full-bleed
+    /// photo as `<a:blip r:embed="rId2"><a:alphaModFix amt="52000"/>`,
+    /// i.e. at 52% over white. Painting it opaque instead is a large,
+    /// obvious colour error across most of the slide.
+    ///
+    /// Mined as a value (unlike `grayscale`'s presence bit, since this
+    /// element carries a real attribute); `a:blip` otherwise stays in
+    /// [`Self::unknown`], the same posture [`Self::src_rect`] states.
+    pub alpha_mod_fix_pct1000: Option<i32>,
     /// `p:spPr` (typed: owns the xfrm write path).
     pub sp_pr: Option<SpPr>,
     /// Unmodeled attributes.
