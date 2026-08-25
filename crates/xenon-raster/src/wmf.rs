@@ -42,16 +42,69 @@
 //! | `META_POLYGON` / `META_POLYLINE` / `META_POLYPOLYGON` | closed fill+stroke / open stroke-only / multi-contour fill+stroke |
 //! | `META_CREATEPENINDIRECT` | `PS_SOLID`(0) or `PS_NULL`(5) only -- dashed/dotted styles bail |
 //! | `META_CREATEBRUSHINDIRECT` | `BS_SOLID`(0) or `BS_NULL`(1) only -- hatch/pattern/DIB-pattern brushes bail (the ticket's own "solid-color brush fills only -- no hatch/pattern brushes") |
-//! | `META_SELECTOBJECT` / `META_DELETEOBJECT` | the GDI object table (pens/brushes only; index reuse follows GDI's documented "smallest free slot" rule) |
+//! | `META_SELECTOBJECT` / `META_DELETEOBJECT` | the GDI object table (pens/brushes/fonts; index reuse follows GDI's documented "smallest free slot" rule) |
+//! | `META_PATBLT` | `PATCOPY`(`0x00F00021`) only -- a brush-filled rectangle, **no pen outline** (a bit-block fill, unlike `META_RECTANGLE`). Every other raster op bails |
 //! | `META_ESCAPE` | parsed and unconditionally ignored -- MS-WMF's own documented behavior for an escape function a playback device does not recognize, not a guess |
 //!
-//! **Explicitly out of scope, bails on sight**: any text record
-//! (`META_TEXTOUT`/`META_EXTTEXTOUT`, and everything that only exists to
-//! feed them -- `META_CREATEFONTINDIRECT`, `META_SETTEXTCOLOR`,
-//! `META_SETTEXTALIGN`, ...), every raster/DIB record
-//! (`META_DIBBITBLT`/`META_STRETCHDIB`/`META_DIBSTRETCHBLT`/
-//! `META_BITBLT`/`META_STRETCHBLT`/`META_SETDIBTODEV`/
-//! `META_DIBCREATEPATTERNBRUSH`/`META_PATBLT`), every clip-region record
+//! **Parsed, validated, and painting nothing** -- records that only ever
+//! change device-context state this module's own painting records never
+//! consult. Each is still *validated* (an out-of-range enum, or a
+//! palette-relative `COLORREF`, still bails) so that "we ignored it"
+//! never quietly becomes "we misread it":
+//!
+//! | Record | Why ignoring it is lossless |
+//! |---|---|
+//! | `META_SETBKMODE` | `TRANSPARENT`(1)/`OPAQUE`(2) only. Background mode applies solely to text backgrounds and hatch-brush gaps -- this module draws neither |
+//! | `META_SETBKCOLOR` | same reasoning: consumed only by text/hatch painting |
+//! | `META_SETTEXTCOLOR` / `META_SETTEXTALIGN` | text-only state, and no text record ever paints here |
+//! | `META_CREATEFONTINDIRECT` | never drawn with -- but it **must** still occupy an object-table slot, because `META_SELECTOBJECT`'s index is a position in that shared table. Dropping the slot would silently shift every later index and select the *wrong brush*. Selecting a font is then a no-op on the paint state |
+//!
+//! # The bounded "omitted ink" exception (and why it is not a slippery slope)
+//!
+//! Two records -- `META_EXTTEXTOUT` and `META_DIBBITBLT` -- *do* produce
+//! ink this module cannot reproduce (it has no text shaper and no DIB
+//! blitter). The all-or-nothing rule above would bail the whole file on
+//! sight of either. For one real, measured shape of file that is the
+//! wrong call: an ActiveX control preview is a solid `META_PATBLT`
+//! background covering the entire metafile window, with a small label and
+//! a checkbox glyph on top. Declining paints *nothing at all*; drawing
+//! just the background is measurably far closer to PowerPoint's own
+//! render (`lo_sd_control_background_color`: blurred mean absolute error
+//! `36.77 -> 2.68`, coverage `0% -> 99%`).
+//!
+//! So these two records may be **skipped rather than drawn**, but only
+//! inside a gate that makes the "a picture is the whole content" failure
+//! mode impossible. At `META_EOF`, if any ink was omitted, the decode
+//! additionally requires **both**:
+//!
+//! 1. some single solid `META_PATBLT` fill covered at least
+//!    [`MIN_PAINTED_COVERAGE`] of the metafile window -- so a file whose
+//!    only content is the text or the bitmap (nothing painted underneath)
+//!    still declines, exactly as before. Only `META_PATBLT` counts
+//!    toward this, deliberately: it is the record the real corpus uses
+//!    for a control background, and admitting `META_RECTANGLE` too would
+//!    widen the exception past the evidence for it. A metafile that
+//!    backgrounds itself with `META_RECTANGLE` and then omits ink
+//!    therefore still declines -- the conservative direction; and
+//! 2. the omitted ink's own combined destination area is at most
+//!    [`MAX_OMITTED_INK`] of that window -- so a full-window
+//!    `META_DIBBITBLT` (a metafile that is really just a wrapped bitmap)
+//!    declines instead of rendering as a bare colored rectangle.
+//!
+//! Both bounds are on each record's **own declared destination
+//! rectangle**, never on an estimate: a `META_EXTTEXTOUT` that carries no
+//! `Rectangle` field (neither `ETO_OPAQUE` nor `ETO_CLIPPED`) has no
+//! self-declared extent to bound, and bails rather than being guessed at.
+//! Omission is also always *subtractive* -- it paints less, never a wrong
+//! color -- so the residual is a missing label, never a fabricated one.
+//!
+//! **Explicitly out of scope, bails on sight**: `META_TEXTOUT` (the
+//! non-`EXT` form -- it carries no self-declared rectangle, so the
+//! omitted-ink gate above cannot bound it), every raster/DIB record other
+//! than the bounded `META_DIBBITBLT` case above
+//! (`META_STRETCHDIB`/`META_DIBSTRETCHBLT`/`META_BITBLT`/
+//! `META_STRETCHBLT`/`META_SETDIBTODEV`/`META_DIBCREATEPATTERNBRUSH`),
+//! every clip-region record
 //! (`META_SELECTCLIPREGION`/`META_INTERSECTCLIPRECT`/
 //! `META_EXCLUDECLIPRECT`/`META_OFFSETCLIPRGN`/`META_CREATEREGION`), the
 //! whole palette family, arcs/pies/chords/round-rects/flood-fills/
@@ -61,8 +114,20 @@
 //! all. `docs/decisions/media-intake-005-wmf-vector-decode.md`'s own
 //! corpus survey found real fixtures whose record streams are dominated by
 //! several of these (`META_DIBSTRETCHBLT` + `META_EXTTEXTOUT` "OLE package
-//! icon" previews; `META_EXTTEXTOUT`-only text renders) -- those correctly
-//! bail to the existing hatch placeholder, not a guess.
+//! icon" previews; `META_EXTTEXTOUT`-only text renders) -- those still
+//! correctly bail, the latter now via the omitted-ink gate's own
+//! "something must have been painted underneath" arm rather than on
+//! sight, not a guess.
+//!
+//! **Bounded by the corpus, on purpose.** Every raster op above the one
+//! `PATCOPY` this module implements -- `BLACKNESS`, `WHITENESS`,
+//! `PATINVERT`, `DSTINVERT`, `SRCAND`, `SRCINVERT`, ... -- is refused
+//! rather than approximated, because none occurs anywhere in
+//! `Test_Examples` and a misread raster op paints a confidently wrong
+//! *color* rather than failing visibly. The same reasoning already keeps
+//! LZW out of this crate's TIFF decoder. `patblt_declines_every_raster_op_
+//! but_patcopy` pins the refusal so a future reader cannot mistake
+//! "unimplemented" for "unreachable".
 //!
 //! A palette-relative `COLORREF` (MS-WMF: any value whose top byte is
 //! nonzero -- `0x01` = `PALETTEINDEX`, `0x02` = `PALETTERGB`) also bails at
@@ -172,6 +237,43 @@ const BS_SOLID: u16 = 0;
 const BS_NULL: u16 = 1;
 const META_EOF: u16 = 0x0000;
 
+/// `META_PATBLT`'s only supported ternary raster operation: `PATCOPY`
+/// ("copy the brush pattern to the destination"). Every other op --
+/// `BLACKNESS`, `WHITENESS`, `PATINVERT`, `DSTINVERT`, ... -- is refused
+/// at the record, see the module doc comment's "Bounded by the corpus".
+const ROP_PATCOPY: u32 = 0x00F0_0021;
+
+/// `META_DIBBITBLT`'s only recognized raster operation, `SRCCOPY`. It is
+/// the one op whose *presence of a source bitmap* this module relies on
+/// to know the record carries no `Reserved` field (MS-WMF 2.3.1.2: the
+/// field exists only when the raster op has no source operand), so the
+/// destination rectangle it reads is at a known offset rather than a
+/// guessed one.
+const ROP_SRCCOPY: u32 = 0x00CC_0020;
+
+/// `META_SETBKMODE` values GDI defines: `TRANSPARENT` and `OPAQUE`.
+const BKMODE_TRANSPARENT: u16 = 1;
+const BKMODE_OPAQUE: u16 = 2;
+
+/// `META_EXTTEXTOUT` `fwOpts` bits that make the optional `Rectangle`
+/// field present (MS-WMF 2.3.5.2): `ETO_OPAQUE` and `ETO_CLIPPED`.
+const ETO_OPAQUE: u16 = 0x0002;
+const ETO_CLIPPED: u16 = 0x0004;
+
+/// The omitted-ink gate's "something real was painted underneath" bound:
+/// a single solid fill must have covered at least this fraction of the
+/// metafile window before any ink may be skipped. See the module doc
+/// comment. Set just under 1.0 so a background fill that is inset by a
+/// pixel of rounding still qualifies, while a file with *no* background
+/// (a text-only or bitmap-only metafile) cannot.
+const MIN_PAINTED_COVERAGE: f64 = 0.90;
+
+/// The omitted-ink gate's upper bound on what may be skipped, as a
+/// fraction of the metafile window. A full-window `META_DIBBITBLT` -- a
+/// metafile that is really just a wrapped bitmap -- exceeds this and
+/// declines, rather than rendering as a bare colored rectangle.
+const MAX_OMITTED_INK: f64 = 0.50;
+
 /// Bounds-checked, panic-free forward-only byte cursor -- the same
 /// discipline [`crate::image::GifCursor`] already establishes for this
 /// crate's other from-scratch binary-format readers, reused in shape (not
@@ -256,15 +358,21 @@ enum BrushState {
 
 /// One MS-WMF Metafile Object Table entry this module tracks. Every
 /// `META_CREATE*INDIRECT` record this module does not recognize
-/// (`META_CREATEFONTINDIRECT`, `META_CREATEPALETTE`, ...) bails the whole
-/// decode outright (this module's own "all-or-nothing" doc-comment
-/// section) rather than occupying a placeholder table slot, so this enum
-/// only ever needs the two variants a supported `META_SELECTOBJECT` can
-/// reach.
+/// (`META_CREATEPALETTE`, ...) bails the whole decode outright (this
+/// module's own "all-or-nothing" doc-comment section) rather than
+/// occupying a placeholder table slot.
 #[derive(Clone, Copy)]
 enum GdiObject {
     Pen(PenState),
     Brush(BrushState),
+    /// A `META_CREATEFONTINDIRECT` font. Deliberately carries **no
+    /// state**: this module never draws text, so nothing about the
+    /// `LOGFONT` is load-bearing. The variant exists purely to hold the
+    /// object-table slot the font really occupies -- `META_SELECTOBJECT`
+    /// indexes that shared table by position, so omitting the slot would
+    /// renumber every later object and silently select the wrong brush.
+    /// Selecting one is a deliberate no-op on the paint state.
+    Font,
 }
 
 /// The subset of a WMF playback device context this module's own record
@@ -440,6 +548,43 @@ fn paint_box(pm: &mut Pixmap, cw: u32, dc: &DcState, rect: Rect, ellipse: bool) 
     }
 }
 
+/// `META_PATBLT`'s fill: the brush color over `rect`, and **nothing
+/// else**. Deliberately not [`paint_box`]: a pattern block transfer has no
+/// pen outline, so reusing `paint_box` here would draw a hairline border
+/// around every filled rectangle that GDI does not draw.
+///
+/// Anti-aliasing is off, unlike every other paint in this module. A
+/// `PATBLT` is a *bit-block* operation on whole device pixels, and these
+/// rectangles are overwhelmingly axis-aligned and edge-to-edge; leaving AA
+/// on blends a half-intensity seam along any edge that lands mid-pixel,
+/// which is visible as a pale rule between two adjacent fills.
+fn fill_rect_no_outline(pm: &mut Pixmap, rect: Rect, rgb: [u8; 3]) {
+    let mut paint = solid_paint(rgb);
+    paint.anti_alias = false;
+    let mut pb = PathBuilder::new();
+    pb.push_rect(rect);
+    if let Some(path) = pb.finish() {
+        pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+}
+
+/// The area of the metafile window currently in force, in logical units
+/// squared, as the denominator for the omitted-ink gate's fractions.
+/// `None` when no usable window has been established -- which makes any
+/// record that needs to bound itself against the window decline rather
+/// than divide by a degenerate extent.
+fn window_area(dc: &DcState) -> Option<f64> {
+    if !dc.has_window {
+        return None;
+    }
+    let area = f64::from(dc.window_ext.0.abs()) * f64::from(dc.window_ext.1.abs());
+    if area > 0.0 {
+        Some(area)
+    } else {
+        None
+    }
+}
+
 fn box_rect(dc: &DcState, cw: u32, ch: u32, left: i32, top: i32, right: i32, bottom: i32) -> Option<Rect> {
     let (x0, y0) = map_point(dc, cw, ch, left, top);
     let (x1, y1) = map_point(dc, cw, ch, right, bottom);
@@ -607,6 +752,19 @@ pub fn decode_wmf(bytes: &[u8]) -> Option<ImagePaint> {
     let mut canvas: Option<Pixmap> = None;
     let mut canvas_w = 0u32;
     let mut canvas_h = 0u32;
+
+    // The bounded "omitted ink" gate's two accumulators. Both are stored
+    // as a **fraction of the metafile window in force for that record**,
+    // not as an absolute logical area: a `META_SETWINDOWEXT` may change
+    // the mapping partway through a file, and a fraction is the only form
+    // that stays comparable across such a change (it is also exactly what
+    // the gate wants to compare). Both are fed only from a record's own
+    // *declared* rectangle -- never an estimate. See the module doc
+    // comment's "bounded omitted ink exception"; checked once at
+    // `META_EOF`, so a file that omits ink and never paints a background
+    // still declines.
+    let mut largest_opaque_fill = 0f64;
+    let mut omitted_ink = 0f64;
 
     loop {
         let record_start = cur.pos;
@@ -817,12 +975,162 @@ pub fn decode_wmf(bytes: &[u8]) -> Option<ImagePaint> {
                 };
                 push_object(&mut objects, GdiObject::Brush(brush));
             }
+            0x02FB => {
+                // META_CREATEFONTINDIRECT: never drawn with -- but it
+                // MUST take an object-table slot. `META_SELECTOBJECT`
+                // indexes one shared table by position, so silently
+                // dropping the font would shift every later index down
+                // and select the wrong brush. The real fixture behind
+                // this arm (`lo_sd_control_background_color`'s control
+                // previews) creates brush=slot 0 then font=slot 1 and
+                // then selects 1: without the slot, that select would
+                // either miss the table or land on the brush.
+                //
+                // Nothing in the `LOGFONT` is read: this module has no
+                // text path, so height/face/charset are all inert. The
+                // record's own declared length is still respected by the
+                // shared `record_end` bookkeeping below.
+                push_object(&mut objects, GdiObject::Font);
+            }
+            0x0102 => {
+                // META_SETBKMODE: validated, then ignored -- background
+                // mode is consumed only by text backgrounds and
+                // hatch-brush gaps, neither of which this module paints.
+                // An out-of-range value still bails, so "ignored" can
+                // never quietly become "misread".
+                let mode = WmfCursor::new(params).u16_le()?;
+                if mode != BKMODE_TRANSPARENT && mode != BKMODE_OPAQUE {
+                    return None;
+                }
+            }
+            0x0201 | 0x0209 => {
+                // META_SETBKCOLOR / META_SETTEXTCOLOR: same reasoning --
+                // both are consumed only by painting this module never
+                // does. Still run through `colorref_to_rgb`, so a
+                // palette-relative COLORREF bails here exactly as it
+                // does at `META_CREATE{PEN,BRUSH}INDIRECT`.
+                let colorref = WmfCursor::new(params).u32_le()?;
+                colorref_to_rgb(colorref)?;
+            }
+            0x012E => {
+                // META_SETTEXTALIGN: text-only state, and no text record
+                // ever paints here. Read for its length only.
+                WmfCursor::new(params).u16_le()?;
+            }
+            0x061D => {
+                // META_PATBLT -- MS-WMF 2.3.3.3. Params are
+                // RasterOperation (u32), then Height, Width, YLeft,
+                // XLeft as i16 (verified field-by-field against the spec
+                // and against the corpus: the control previews' first
+                // PATBLT reads Width/Height exactly equal to the
+                // `META_SETWINDOWEXT` extent, and the second's
+                // XLeft + Width lands exactly on that extent -- a
+                // transposed Width/Height or a shifted offset could not
+                // produce both).
+                //
+                // Unlike `META_RECTANGLE` this is a bit-block fill: the
+                // brush fills the rectangle and **no pen outline is
+                // drawn**. Painting a border here would draw a hairline
+                // box around every control preview that PowerPoint does
+                // not draw.
+                if !dc.has_window {
+                    return None;
+                }
+                let mut pc = WmfCursor::new(params);
+                let rop = pc.u32_le()?;
+                if rop != ROP_PATCOPY {
+                    return None;
+                }
+                let height = i32::from(pc.i16_le()?);
+                let width = i32::from(pc.i16_le()?);
+                let y_left = i32::from(pc.i16_le()?);
+                let x_left = i32::from(pc.i16_le()?);
+                // GDI allows a negative Width/Height, extending the
+                // rectangle in the negative direction; normalize rather
+                // than dropping the record.
+                let (left, right) = (x_left.min(x_left + width), x_left.max(x_left + width));
+                let (top, bottom) = (y_left.min(y_left + height), y_left.max(y_left + height));
+                let pm = ensure_canvas(&mut canvas, &mut canvas_w, &mut canvas_h, dc.window_ext)?;
+                if let Some(rect) = box_rect(&dc, canvas_w, canvas_h, left, top, right, bottom) {
+                    if let Some(rgb) = brush_rgb(&dc) {
+                        fill_rect_no_outline(pm, rect, rgb);
+                        // Opaque solid coverage, for the omitted-ink
+                        // gate -- as a fraction of the window in force
+                        // here, so it stays independent of both the
+                        // canvas size and any later mapping change.
+                        let area = f64::from(right - left) * f64::from(bottom - top);
+                        largest_opaque_fill = largest_opaque_fill.max(area / window_area(&dc)?);
+                    }
+                }
+            }
+            0x0A32 => {
+                // META_EXTTEXTOUT -- deliberately NOT drawn, and charged
+                // to the omitted-ink budget instead of bailing. See the
+                // module doc comment's own "bounded omitted ink"
+                // section. MS-WMF 2.3.5.2 field order: Y, X,
+                // StringLength, fwOpts, then the optional Rectangle.
+                //
+                // The Rectangle is the ONLY thing that makes this record
+                // skippable: it is the record's own declared extent, so
+                // the budget below bounds real geometry rather than an
+                // estimate. Without it (neither ETO_OPAQUE nor
+                // ETO_CLIPPED) the text's footprint would have to be
+                // guessed from the font metrics this module deliberately
+                // does not track -- so that form bails.
+                let mut pc = WmfCursor::new(params);
+                let _y = pc.i16_le()?;
+                let _x = pc.i16_le()?;
+                let _len = pc.u16_le()?;
+                let opts = pc.u16_le()?;
+                if opts & (ETO_OPAQUE | ETO_CLIPPED) == 0 {
+                    return None;
+                }
+                let left = i32::from(pc.i16_le()?);
+                let top = i32::from(pc.i16_le()?);
+                let right = i32::from(pc.i16_le()?);
+                let bottom = i32::from(pc.i16_le()?);
+                let area = f64::from((right - left).abs()) * f64::from((bottom - top).abs());
+                omitted_ink += area / window_area(&dc)?;
+            }
+            0x0940 => {
+                // META_DIBBITBLT -- likewise omitted and charged, never
+                // drawn (this module has no DIB blitter). MS-WMF
+                // 2.3.1.2: RasterOperation (u32), YSrc, XSrc, then
+                // Height, Width, YDest, XDest.
+                //
+                // Only SRCCOPY is recognized, and that is load-bearing
+                // rather than merely conservative: the record carries an
+                // extra `Reserved` WORD *only when the raster operation
+                // has no source operand*. Pinning the op to one that
+                // does keeps the destination rectangle at a known
+                // offset, so the budget below can never be computed from
+                // misaligned bytes.
+                let mut pc = WmfCursor::new(params);
+                let rop = pc.u32_le()?;
+                if rop != ROP_SRCCOPY {
+                    return None;
+                }
+                let _y_src = pc.i16_le()?;
+                let _x_src = pc.i16_le()?;
+                let height = i32::from(pc.i16_le()?);
+                let width = i32::from(pc.i16_le()?);
+                let _y_dest = pc.i16_le()?;
+                let _x_dest = pc.i16_le()?;
+                let area = f64::from(width.abs()) * f64::from(height.abs());
+                omitted_ink += area / window_area(&dc)?;
+            }
             0x012D => {
                 // META_SELECTOBJECT
                 let idx = usize::from(WmfCursor::new(params).u16_le()?);
                 match objects.get(idx) {
                     Some(Some(GdiObject::Pen(p))) => dc.pen = *p,
                     Some(Some(GdiObject::Brush(b))) => dc.brush = *b,
+                    // Selecting a font is a real, successful GDI
+                    // operation that changes only text state -- a no-op
+                    // here, NOT a bail. Reaching this arm still proves
+                    // the slot exists, so a stale/out-of-range index is
+                    // still caught by the `_` arm below.
+                    Some(Some(GdiObject::Font)) => {}
                     _ => return None,
                 }
             }
@@ -839,6 +1147,24 @@ pub fn decode_wmf(bytes: &[u8]) -> Option<ImagePaint> {
         }
 
         cur.pos = record_end;
+    }
+
+    // The bounded "omitted ink" gate, checked exactly once, here, after
+    // the whole record stream is known -- never per-record, because
+    // whether skipping the label was acceptable depends on whether a
+    // background ever got painted, and the background may (and in the
+    // real fixture does) arrive before the text.
+    //
+    // Both arms must hold, and each blocks a different failure mode:
+    // without the coverage arm a text-only or bitmap-only metafile would
+    // decode to an empty canvas; without the budget arm a metafile that
+    // is really just a wrapped full-window bitmap would decode to a bare
+    // colored rectangle. Either is the "confidently wrong" output this
+    // module exists to refuse, so both decline instead.
+    if omitted_ink > 0.0
+        && (largest_opaque_fill < MIN_PAINTED_COVERAGE || omitted_ink > MAX_OMITTED_INK)
+    {
+        return None;
     }
 
     let pixmap = canvas?;
@@ -1156,8 +1482,12 @@ mod tests {
         assert_eq!(
             decode_wmf(&out),
             None,
-            "even though a real rectangle was already painted, a later unsupported record \
-             must still discard the whole decode -- never a partial canvas"
+            "even though a real rectangle was already painted, this EXTTEXTOUT must still \
+             discard the whole decode -- never a partial canvas. Two independent reasons now \
+             hold it, and the test is deliberately kept for both: its `fwOpts` is 0, so it \
+             declares no Rectangle and the omitted-ink gate cannot bound it; and the \
+             rectangle painted above covers only 64% of the window, under MIN_PAINTED_COVERAGE, \
+             so even a *bounded* label here would decline for want of a background"
         );
     }
 
@@ -1243,5 +1573,383 @@ mod tests {
     fn rejects_empty_and_truncated_input() {
         assert_eq!(decode_wmf(&[]), None);
         assert_eq!(decode_wmf(&[1, 0, 9, 0]), None);
+    }
+
+    // ---------------------------------------------------------------
+    // `META_PATBLT` and the bounded omitted-ink gate.
+    //
+    // Shapes below mirror the real ActiveX control previews in
+    // `Test_Examples/pptx/lo_sd_control_background_color.pptx`, whose 26
+    // metafiles are byte-for-byte the same record sequence (only the
+    // brush color and the window extent differ).
+    // ---------------------------------------------------------------
+
+    /// Wraps records in a self-consistent `METAHEADER`, so each test below
+    /// states only the record stream it is actually about.
+    fn wrap(recs: &[Vec<u8>], n_objects: u16) -> Vec<u8> {
+        let mut body = Vec::new();
+        for r in recs {
+            body.extend_from_slice(r);
+        }
+        let max_record = recs.iter().map(|r| r.len() / 2).max().unwrap_or(3) as u32;
+        let mut out = Vec::new();
+        out.extend_from_slice(&1u16.to_le_bytes()); // mtType
+        out.extend_from_slice(&9u16.to_le_bytes()); // mtHeaderSize
+        out.extend_from_slice(&0x0300u16.to_le_bytes()); // mtVersion
+        out.extend_from_slice(&(((18 + body.len()) / 2) as u32).to_le_bytes());
+        out.extend_from_slice(&n_objects.to_le_bytes());
+        out.extend_from_slice(&max_record.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    /// `META_PATBLT` params: RasterOperation(u32), Height, Width, YLeft,
+    /// XLeft -- MS-WMF 2.3.3.3's own field order.
+    fn pack_patblt(rop: u32, height: i16, width: i16, y: i16, x: i16) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&rop.to_le_bytes());
+        for n in [height, width, y, x] {
+            v.extend_from_slice(&n.to_le_bytes());
+        }
+        v
+    }
+
+    /// A `META_CREATEFONTINDIRECT` body: an 18-byte `LOGFONT` prefix plus
+    /// a NUL-terminated face name. None of it is read by the decoder --
+    /// only the object-table slot it claims matters.
+    fn pack_font(face: &str) -> Vec<u8> {
+        let mut v = vec![0u8; 18];
+        v.extend_from_slice(face.as_bytes());
+        v.push(0);
+        if v.len() % 2 == 1 {
+            v.push(0);
+        }
+        v
+    }
+
+    /// `META_EXTTEXTOUT`: Y, X, StringLength, fwOpts, [Rectangle], String.
+    fn pack_exttextout(y: i16, x: i16, s: &str, opts: u16, rect: Option<[i16; 4]>) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&y.to_le_bytes());
+        v.extend_from_slice(&x.to_le_bytes());
+        v.extend_from_slice(&(s.len() as u16).to_le_bytes());
+        v.extend_from_slice(&opts.to_le_bytes());
+        if let Some(r) = rect {
+            for n in r {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+        }
+        v.extend_from_slice(s.as_bytes());
+        if v.len() % 2 == 1 {
+            v.push(0);
+        }
+        v
+    }
+
+    /// `META_DIBBITBLT`: RasterOperation(u32), YSrc, XSrc, Height, Width,
+    /// YDest, XDest, then the DIB payload (never read -- the decoder
+    /// charges this record to the omitted-ink budget instead of drawing
+    /// it, so the bytes only need to exist).
+    fn pack_dibbitblt(rop: u32, h: i16, w: i16, y_dest: i16, x_dest: i16) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&rop.to_le_bytes());
+        for n in [0i16, 0i16, h, w, y_dest, x_dest] {
+            v.extend_from_slice(&n.to_le_bytes());
+        }
+        v.extend_from_slice(&[0u8; 40]); // a nominal BITMAPINFOHEADER
+        v
+    }
+
+    /// The real control-preview shape: window 203x54, one solid brush,
+    /// one font, a full-window `PATBLT`, a clipped `EXTTEXTOUT` label and
+    /// a small `DIBBITBLT` glyph.
+    fn build_control_preview_wmf(rgb: [u8; 3]) -> Vec<u8> {
+        let recs = vec![
+            record(0x0103, &(8u16).to_le_bytes()),      // SETMAPMODE MM_ANISOTROPIC
+            record(0x020B, &pack_i16_pair(0, 0)),       // SETWINDOWORG (Y,X)
+            record(0x020C, &pack_i16_pair(54, 203)),    // SETWINDOWEXT (Y,X)
+            record(0x001E, &[]),                        // SAVEDC
+            record(0x02FC, &pack_brush(0, rgb, 0)),     // CREATEBRUSHINDIRECT -> slot 0
+            record(0x012D, &(0u16).to_le_bytes()),      // SELECTOBJECT brush
+            record(0x061D, &pack_patblt(ROP_PATCOPY, 54, 203, 0, 0)),
+            record(0x0201, &0x00C8_C8C8u32.to_le_bytes()), // SETBKCOLOR
+            record(0x012E, &(0u16).to_le_bytes()),      // SETTEXTALIGN
+            record(0x0102, &(1u16).to_le_bytes()),      // SETBKMODE TRANSPARENT
+            record(0x02FB, &pack_font("Arial")),        // CREATEFONTINDIRECT -> slot 1
+            record(0x012D, &(1u16).to_le_bytes()),      // SELECTOBJECT font
+            record(0x0209, &0x00F0_F0F0u32.to_le_bytes()), // SETTEXTCOLOR
+            record(
+                0x0A32,
+                &pack_exttextout(16, 18, "CheckBox1", ETO_CLIPPED, Some([18, 16, 200, 38])),
+            ),
+            record(0x0940, &pack_dibbitblt(ROP_SRCCOPY, 13, 13, 20, 1)),
+            record(0x0127, &(-1i16).to_le_bytes()),     // RESTOREDC
+            record(0x0000, &[]),                        // META_EOF
+        ];
+        wrap(&recs, 2)
+    }
+
+    fn px(img: &ImagePaint, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * img.width + x) * 4) as usize;
+        [
+            img.premultiplied_rgba[i],
+            img.premultiplied_rgba[i + 1],
+            img.premultiplied_rgba[i + 2],
+            img.premultiplied_rgba[i + 3],
+        ]
+    }
+
+    #[test]
+    fn a_control_preview_decodes_and_paints_its_own_background_color() {
+        // The whole point of the extension: this shape used to return
+        // `None`, which made `lo_sd_control_background_color` render
+        // completely blank at 0% coverage.
+        let img = decode_wmf(&build_control_preview_wmf([200, 200, 200]))
+            .expect("a control-preview WMF must now decode");
+        let mid = px(&img, img.width / 2, img.height / 2);
+        assert_eq!(mid, [200, 200, 200, 255], "center must be the brush color");
+        // The PATBLT covers the whole window, so the corners are painted
+        // too -- this is a full-window fill, not an inset rectangle.
+        assert_eq!(px(&img, 0, 0)[3], 255, "top-left must be painted");
+        assert_eq!(
+            px(&img, img.width - 1, img.height - 1)[3],
+            255,
+            "bottom-right must be painted"
+        );
+    }
+
+    #[test]
+    fn patblt_draws_no_pen_outline() {
+        // A PATBLT is a bit-block fill. If it were routed through
+        // `paint_box` it would inherit the DC's default BLACK_PEN and
+        // draw a hairline border the real record does not have.
+        let recs = vec![
+            record(0x020B, &pack_i16_pair(0, 0)),
+            record(0x020C, &pack_i16_pair(100, 100)),
+            record(0x02FC, &pack_brush(0, [255, 255, 255], 0)),
+            record(0x012D, &(0u16).to_le_bytes()),
+            record(0x061D, &pack_patblt(ROP_PATCOPY, 100, 100, 0, 0)),
+            record(0x0000, &[]),
+        ];
+        let img = decode_wmf(&wrap(&recs, 1)).expect("must decode");
+        // Every edge pixel must be the white brush, not a black stroke.
+        for (x, y) in [(0, 0), (img.width / 2, 0), (0, img.height / 2)] {
+            let p = px(&img, x, y);
+            assert_eq!(
+                [p[0], p[1], p[2]],
+                [255, 255, 255],
+                "edge pixel ({x},{y}) must be brush white, not a pen outline: {p:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn patblt_declines_every_raster_op_but_patcopy() {
+        // Bounded by the corpus, on purpose: no other ternary raster op
+        // occurs anywhere in `Test_Examples`, and a misread op paints a
+        // confidently wrong COLOR rather than failing visibly. Pinned so
+        // a future reader cannot mistake "unimplemented" for
+        // "unreachable". Values are GDI's own documented ROP3 codes.
+        for (name, rop) in [
+            ("BLACKNESS", 0x0000_0042u32),
+            ("WHITENESS", 0x00FF_0062),
+            ("PATINVERT", 0x005A_0049),
+            ("DSTINVERT", 0x0055_0009),
+            ("PATPAINT", 0x00FB_0A09),
+        ] {
+            let recs = vec![
+                record(0x020B, &pack_i16_pair(0, 0)),
+                record(0x020C, &pack_i16_pair(100, 100)),
+                record(0x02FC, &pack_brush(0, [10, 20, 30], 0)),
+                record(0x012D, &(0u16).to_le_bytes()),
+                record(0x061D, &pack_patblt(rop, 100, 100, 0, 0)),
+                record(0x0000, &[]),
+            ];
+            assert!(
+                decode_wmf(&wrap(&recs, 1)).is_none(),
+                "{name} must decline rather than be approximated as PATCOPY"
+            );
+        }
+    }
+
+    #[test]
+    fn a_font_holds_its_object_table_slot_so_a_later_index_still_finds_the_right_brush() {
+        // The subtle one. GDI's object table is shared across object
+        // types and `META_SELECTOBJECT` indexes it by position. Here the
+        // font takes slot 0 and the brush slot 1; if the font did not
+        // claim a slot, the brush would land at 0 and `SELECTOBJECT 1`
+        // would find nothing -- or worse, in the reverse order, would
+        // select a stale object and fill with the wrong color.
+        let recs = vec![
+            record(0x020B, &pack_i16_pair(0, 0)),
+            record(0x020C, &pack_i16_pair(100, 100)),
+            record(0x02FB, &pack_font("Arial")),      // -> slot 0
+            record(0x02FC, &pack_brush(0, [12, 240, 60], 0)), // -> slot 1
+            record(0x012D, &(1u16).to_le_bytes()),    // SELECTOBJECT slot 1 == the brush
+            record(0x061D, &pack_patblt(ROP_PATCOPY, 100, 100, 0, 0)),
+            record(0x0000, &[]),
+        ];
+        let img = decode_wmf(&wrap(&recs, 2)).expect("must decode");
+        let mid = px(&img, img.width / 2, img.height / 2);
+        assert_eq!(
+            [mid[0], mid[1], mid[2]],
+            [12, 240, 60],
+            "index 1 must resolve to the brush, proving the font held slot 0"
+        );
+    }
+
+    #[test]
+    fn selecting_a_font_does_not_disturb_the_current_brush() {
+        let recs = vec![
+            record(0x020B, &pack_i16_pair(0, 0)),
+            record(0x020C, &pack_i16_pair(100, 100)),
+            record(0x02FC, &pack_brush(0, [240, 12, 60], 0)), // slot 0
+            record(0x012D, &(0u16).to_le_bytes()),            // select the brush
+            record(0x02FB, &pack_font("Arial")),              // slot 1
+            record(0x012D, &(1u16).to_le_bytes()),            // select the font
+            record(0x061D, &pack_patblt(ROP_PATCOPY, 100, 100, 0, 0)),
+            record(0x0000, &[]),
+        ];
+        let img = decode_wmf(&wrap(&recs, 2)).expect("must decode");
+        let mid = px(&img, img.width / 2, img.height / 2);
+        assert_eq!(
+            [mid[0], mid[1], mid[2]],
+            [240, 12, 60],
+            "selecting a font must leave the brush selected"
+        );
+    }
+
+    #[test]
+    fn a_text_only_metafile_still_declines_because_nothing_was_painted_underneath() {
+        // The omitted-ink gate's coverage arm. Without it, this file
+        // would decode to a fully transparent canvas and the caller's
+        // own honest placeholder would be suppressed -- the module doc
+        // comment's own "META_EXTTEXTOUT-only text renders" case.
+        let recs = vec![
+            record(0x020B, &pack_i16_pair(0, 0)),
+            record(0x020C, &pack_i16_pair(100, 100)),
+            record(0x02FB, &pack_font("Arial")),
+            record(0x012D, &(0u16).to_le_bytes()),
+            record(
+                0x0A32,
+                &pack_exttextout(10, 10, "hello", ETO_CLIPPED, Some([10, 10, 90, 30])),
+            ),
+            record(0x0000, &[]),
+        ];
+        assert!(
+            decode_wmf(&wrap(&recs, 1)).is_none(),
+            "text with no painted background must decline, not decode to an empty canvas"
+        );
+    }
+
+    #[test]
+    fn a_full_window_dib_blit_declines_rather_than_rendering_as_a_bare_rectangle() {
+        // The omitted-ink gate's budget arm. A metafile that is really
+        // just a wrapped bitmap has a background fill AND a full-window
+        // blit; drawing only the fill would confidently paint a flat
+        // colored box where a whole picture belongs.
+        let recs = vec![
+            record(0x020B, &pack_i16_pair(0, 0)),
+            record(0x020C, &pack_i16_pair(100, 100)),
+            record(0x02FC, &pack_brush(0, [255, 255, 255], 0)),
+            record(0x012D, &(0u16).to_le_bytes()),
+            record(0x061D, &pack_patblt(ROP_PATCOPY, 100, 100, 0, 0)),
+            record(0x0940, &pack_dibbitblt(ROP_SRCCOPY, 100, 100, 0, 0)),
+            record(0x0000, &[]),
+        ];
+        assert!(
+            decode_wmf(&wrap(&recs, 1)).is_none(),
+            "a full-window DIB blit must decline rather than render as its background"
+        );
+
+        // ...while the real fixture's own small 13x13 glyph, well under
+        // the budget, is fine -- the gate must not be a blanket refusal.
+        assert!(
+            decode_wmf(&build_control_preview_wmf([200, 200, 200])).is_some(),
+            "a small glyph blit over a full-window fill must still decode"
+        );
+    }
+
+    #[test]
+    fn exttextout_without_a_rectangle_declines_because_its_extent_cannot_be_bounded() {
+        // Skipping ink is only permissible when the record declares its
+        // own extent. With neither ETO_OPAQUE nor ETO_CLIPPED there is
+        // no rectangle, so the footprint could only be estimated from
+        // font metrics this module deliberately does not track.
+        let recs = vec![
+            record(0x020B, &pack_i16_pair(0, 0)),
+            record(0x020C, &pack_i16_pair(100, 100)),
+            record(0x02FC, &pack_brush(0, [255, 255, 255], 0)),
+            record(0x012D, &(0u16).to_le_bytes()),
+            record(0x061D, &pack_patblt(ROP_PATCOPY, 100, 100, 0, 0)),
+            record(0x0A32, &pack_exttextout(10, 10, "hello", 0, None)),
+            record(0x0000, &[]),
+        ];
+        assert!(
+            decode_wmf(&wrap(&recs, 1)).is_none(),
+            "an unbounded EXTTEXTOUT must decline rather than have its extent guessed"
+        );
+    }
+
+    #[test]
+    fn dibbitblt_declines_a_raster_op_whose_field_layout_would_differ() {
+        // Only SRCCOPY is recognized, and that is load-bearing rather
+        // than merely conservative: a raster op with no source operand
+        // carries an extra `Reserved` WORD, which would shift the
+        // destination rectangle this record is bounded by. Reading it at
+        // the wrong offset would charge a wrong area to the budget.
+        let recs = vec![
+            record(0x020B, &pack_i16_pair(0, 0)),
+            record(0x020C, &pack_i16_pair(100, 100)),
+            record(0x02FC, &pack_brush(0, [255, 255, 255], 0)),
+            record(0x012D, &(0u16).to_le_bytes()),
+            record(0x061D, &pack_patblt(ROP_PATCOPY, 100, 100, 0, 0)),
+            record(0x0940, &pack_dibbitblt(0x0000_0042, 10, 10, 0, 0)), // BLACKNESS: no source
+            record(0x0000, &[]),
+        ];
+        assert!(
+            decode_wmf(&wrap(&recs, 1)).is_none(),
+            "a sourceless DIBBITBLT raster op must decline, not be read at SRCCOPY's offsets"
+        );
+    }
+
+    #[test]
+    fn setbkmode_out_of_range_bails_so_ignored_never_becomes_misread() {
+        let recs = vec![
+            record(0x020B, &pack_i16_pair(0, 0)),
+            record(0x020C, &pack_i16_pair(100, 100)),
+            record(0x0102, &(7u16).to_le_bytes()), // neither TRANSPARENT nor OPAQUE
+            record(0x0000, &[]),
+        ];
+        assert!(decode_wmf(&wrap(&recs, 0)).is_none());
+    }
+
+    #[test]
+    fn a_palette_relative_text_or_background_colorref_still_bails() {
+        // `META_SETBKCOLOR`/`META_SETTEXTCOLOR` are ignored for painting,
+        // but still validated: a PALETTEINDEX COLORREF has no palette to
+        // resolve against here, exactly as at CREATEBRUSHINDIRECT.
+        for op in [0x0201u16, 0x0209] {
+            let recs = vec![
+                record(0x020B, &pack_i16_pair(0, 0)),
+                record(0x020C, &pack_i16_pair(100, 100)),
+                record(op, &0x0100_0005u32.to_le_bytes()), // top byte 0x01 = PALETTEINDEX
+                record(0x0000, &[]),
+            ];
+            assert!(
+                decode_wmf(&wrap(&recs, 0)).is_none(),
+                "op {op:#06X} must bail on a palette-relative COLORREF"
+            );
+        }
+    }
+
+    #[test]
+    fn every_control_preview_in_the_real_fixture_shape_is_deterministic() {
+        let wmf = build_control_preview_wmf([51, 153, 255]);
+        let a = decode_wmf(&wmf).unwrap();
+        let b = decode_wmf(&wmf).unwrap();
+        assert_eq!(a.premultiplied_rgba, b.premultiplied_rgba);
+        assert_eq!((a.width, a.height), (b.width, b.height));
     }
 }
