@@ -429,15 +429,23 @@ pub struct FontSubstitution {
 /// [`family_for_typeface`] resolves it to, literally?
 ///
 /// `None` when no substitution occurred: `typeface`, trimmed and
-/// ASCII-case-folded, already equals [`family_canonical_name`] of the
-/// family [`family_for_typeface`] resolves it to — a deck that authors
-/// `a:latin typeface="Carlito"` (or `"Tinos"`/`"Cousine"`/`"Caladea"`)
-/// literally renders in exactly the face it named, with nothing
-/// substituted, even though `family_for_typeface`'s own implementation
-/// reaches that family via its catch-all arm (it has no dedicated
-/// "name your own bundled family" case — see that function's own doc
-/// comment). Skipping this check would misreport a substitution that
-/// never happened for every such deck.
+/// ASCII-case-folded, already names one of the four bundled families'
+/// own canonical names directly ([`family_canonical_name`]'s own four
+/// values) — a deck that authors `a:latin typeface="Carlito"` (or
+/// `"Tinos"`/`"Cousine"`/`"Caladea"`) literally renders in exactly the
+/// face it named, with nothing substituted. **Checked directly against
+/// all four names, not via `family_canonical_name(family_for_typeface(
+/// trimmed))`** — those are two different questions: none of `Tinos`/
+/// `Cousine`/`Caladea` is one of [`family_for_typeface`]'s own six
+/// recognized alias strings, so all three fall through its catch-all arm
+/// to [`FontFamily::Carlito`] (it has no dedicated "name your own bundled
+/// family" case — see that function's own doc comment), which would
+/// make the resolved-family route wrongly treat a deck naming `"Tinos"`
+/// verbatim as a substitution *to* Carlito. Skipping this check entirely
+/// would misreport a substitution that never happened for every such
+/// deck; getting the check's *shape* wrong (comparing against the
+/// resolved family instead of the fixed four-name set) would misreport
+/// it for three of the four.
 ///
 /// `Some(FontSubstitution)` otherwise. **Host fonts are a disclosed
 /// narrowing, not silently ignored**: this function reasons only about
@@ -459,10 +467,29 @@ pub struct FontSubstitution {
 #[must_use]
 pub fn typeface_substitution(typeface: &str) -> Option<FontSubstitution> {
     let trimmed = typeface.trim_ascii();
-    let resolved_family = family_for_typeface(trimmed);
-    if trimmed.eq_ignore_ascii_case(family_canonical_name(resolved_family)) {
+    // Exact match against *any* of the four bundled families' own
+    // canonical names -- not merely against `family_for_typeface(trimmed)`
+    // resolved family. Those are two different questions: `Carlito`,
+    // `Tinos`, `Cousine`, and `Caladea` are none of them one of
+    // `family_for_typeface`'s own six recognized alias strings, so all
+    // four fall through its catch-all arm to `FontFamily::Carlito` --
+    // which only accidentally matches when the *input itself* is
+    // `"Carlito"`. Comparing against `family_canonical_name(family_for_
+    // typeface(trimmed))` instead of this direct four-way check would
+    // therefore wrongly report a request for `"Tinos"`/`"Cousine"`/
+    // `"Caladea"` (verbatim, exactly as bundled) as a substitution *to*
+    // Carlito -- caught by this module's own
+    // `typeface_substitution_is_none_when_the_deck_names_the_bundled_
+    // family_itself` test during development (a real bug, not a
+    // hypothetical one) and fixed here before it ever escaped this file.
+    if trimmed.eq_ignore_ascii_case("Carlito")
+        || trimmed.eq_ignore_ascii_case("Tinos")
+        || trimmed.eq_ignore_ascii_case("Cousine")
+        || trimmed.eq_ignore_ascii_case("Caladea")
+    {
         return None;
     }
+    let resolved_family = family_for_typeface(trimmed);
     let metric_compatible = trimmed.eq_ignore_ascii_case("Calibri")
         || trimmed.eq_ignore_ascii_case("Times New Roman")
         || trimmed.eq_ignore_ascii_case("Times")
