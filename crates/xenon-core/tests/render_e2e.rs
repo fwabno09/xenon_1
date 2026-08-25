@@ -10268,3 +10268,63 @@ fn geomlec1_title_a_br_paints_two_distinct_lines_not_one_merged_run() {
          wrong split point would not reproduce this ratio"
     );
 }
+
+
+/// `p:cNvPr@hidden="1"` hides a shape, and hiding a group hides what is
+/// inside it.
+///
+/// `Test_Examples/pptx/lo_sd_hidden_group_shape.pptx` slide 1 is a
+/// minimal, purpose-built case: an empty `p:spTree` apart from one
+/// `p:grpSp` carrying `<p:cNvPr id="2" name="HiddenGroup" hidden="1"/>`,
+/// wrapped around one `prstGeom prst="rect"` filled `srgbClr FF0000`.
+/// PowerPoint's own 1280x720 export of that slide is uniformly white --
+/// every one of its 921600 pixels -- and this engine painted the red
+/// rectangle, worth the whole of that fixture's 8.135 `blur_abs`.
+///
+/// The two structural assertions matter as much as the pixels: the
+/// shapes must still RESOLVE (present in the scene `resolve_slide_scene_
+/// with_theme` returns, which deliberately does no filtering) and must
+/// be NAMED by `hidden`. A render that went white because the group
+/// failed to lift, or because its geometry resolved to nothing, would
+/// pass a pixel-only test while being a different bug entirely.
+#[test]
+fn real_world_lo_sd_hidden_group_shape_slide1_paints_nothing_at_all() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_hidden_group_shape.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    assert_eq!(names.len(), 1, "this fixture is a single-slide deck");
+    let slide = &names[0];
+    let with_fills = resolve_slide_scene_with_theme(&bytes, slide).expect("resolves");
+    assert_eq!(
+        with_fills.hidden.len(),
+        2,
+        "the `p:grpSp` that authors hidden=\"1\" AND the rectangle inside          it, which authors none of its own -- a hidden group hides its          whole subtree"
+    );
+    let resolved_hidden = with_fills
+        .scene
+        .shapes
+        .iter()
+        .filter(|s| with_fills.hidden.contains(&s.id))
+        .count();
+    assert_eq!(
+        resolved_hidden, 1,
+        "the rectangle inside the hidden group must still RESOLVE real geometry \r
+         -- this fix hides a shape at paint time, it does not drop it from the \r
+         model. Exactly one, not two: a `p:grpSp` contributes its transform to \r
+         its children and never becomes a `ResolvedShape` of its own."
+    );
+
+    let png = render_slide_png_with_theme(&bytes, slide, SCALE_FX_ONE).expect("renders");
+    let (width, height, pixels) = decode_png(&png);
+    assert_eq!((width, height), (1280, 720), "12192000x6858000 EMU at 9525 EMU/px");
+    let non_white = pixels
+        .chunks_exact(4)
+        .filter(|p| *p != [255u8, 255, 255, 255])
+        .count();
+    assert_eq!(
+        non_white, 0,
+        "PowerPoint paints this slide uniformly white; every non-white          pixel here is the hidden group's own red rectangle painting          when it must not"
+    );
+}

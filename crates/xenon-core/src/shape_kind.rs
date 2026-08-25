@@ -1313,6 +1313,104 @@ fn collect_diagram_frames(nodes: &[ShapeNode], out: &mut Vec<(ObjectId, String)>
     }
 }
 
+/// Every shape id in `tree` that is not displayed -- its own
+/// `p:cNvPr@hidden` is authored true, or an ancestor group's is.
+///
+/// ECMA-376's `CT_NonVisualDrawingProps@hidden` (`ST_Boolean`, default
+/// `false`) is what PowerPoint's own Selection Pane eye toggle writes,
+/// and PowerPoint renders nothing at all for a shape carrying it.
+/// `Test_Examples/pptx/lo_sd_hidden_group_shape.pptx` slide 1 is exactly
+/// one `p:grpSp` with `<p:cNvPr id="2" name="HiddenGroup" hidden="1"/>`
+/// around one red `prstGeom prst="rect"`: PowerPoint's own export of that
+/// slide is blank white, and this engine painted the rectangle.
+///
+/// **A hidden group hides its whole subtree.** The child rect in that
+/// fixture authors no `hidden` of its own -- it is invisible purely
+/// because its group is -- so this descends carrying the ancestor's own
+/// state rather than testing each node in isolation.
+///
+/// Deliberately NOT folded into [`slide_unpaintable_ids`], despite both
+/// producing "ids the render path drops": that list means "this node kind
+/// has no `p:spPr` to paint *from*", and the render path re-admits three
+/// carve-outs from it (OLE frames, table frames, diagram frames) whose
+/// geometry it still needs. A hidden shape has no carve-out -- hidden is
+/// hidden, whatever kind it is -- so it needs its own list, filtered
+/// unconditionally.
+#[must_use]
+pub fn slide_hidden_ids(tree: &ShapeTree) -> Vec<ObjectId> {
+    let mut out = Vec::new();
+    collect_hidden(&tree.shapes, false, &mut out);
+    out
+}
+
+fn collect_hidden(nodes: &[ShapeNode], ancestor_hidden: bool, out: &mut Vec<ObjectId>) {
+    for node in nodes {
+        let (id, bag, children) = match node {
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) => (s.id, &s.unknown, None),
+            ShapeNode::Picture(p) => (p.id, &p.unknown, None),
+            ShapeNode::GraphicFrame(gf) => (gf.id, &gf.unknown, None),
+            ShapeNode::Group(g) => (g.id, &g.unknown, Some(&g.children)),
+        };
+        let hidden = ancestor_hidden || non_visual_props_hidden(bag);
+        if hidden {
+            out.push(id);
+        }
+        if let Some(children) = children {
+            collect_hidden(children, hidden, out);
+        }
+    }
+}
+
+/// Whether this shape's own bag-preserved `p:nv*Pr` child carries
+/// `p:cNvPr@hidden` authored true.
+///
+/// The `p:nv*Pr` element is where `xenon_model::lift`'s own `mine_cnvpr`
+/// reads `@id`/`@name` from, and it stays bag-preserved verbatim
+/// afterwards -- so the attribute is right here, one element deeper, and
+/// needs no new model field to reach. All five `p:nv*Pr` local names are
+/// accepted because every [`ShapeNode`] kind has one and any of them can
+/// carry the attribute.
+///
+/// `ST_Boolean`'s lexical space is `1`/`0`/`true`/`false`; only the two
+/// true spellings hide, and anything else (absent, `0`, `false`, or a
+/// malformed value) leaves the shape visible -- never hide a shape on an
+/// unparseable attribute.
+fn non_visual_props_hidden(shape_bag: &UnknownBag) -> bool {
+    shape_bag.entries().iter().any(|e| {
+        matches!(
+            element_local_name(&e.bytes),
+            Some(b"nvSpPr" | b"nvGrpSpPr" | b"nvPicPr" | b"nvCxnSpPr" | b"nvGraphicFramePr")
+        ) && std::str::from_utf8(&e.bytes)
+            .ok()
+            .and_then(|text| {
+                let start = find_element_start(text, b"cNvPr")?;
+                extract_own_attr(text, start, "hidden")
+            })
+            .is_some_and(|v| v == "1" || v == "true")
+    })
+}
+
+/// Byte offset of the first `<`-tag in `text` whose *local* name is
+/// exactly `local`.
+///
+/// Substring search would not do here: a plain `text.find("cNvPr")` also
+/// matches inside `p:cNvGrpSpPr`/`p:cNvPicPr` and every other sibling
+/// whose name merely contains those letters. This compares the parsed
+/// local name ([`element_local_name`]) instead, so `cNvPr` matches
+/// `<p:cNvPr …>` and nothing else.
+fn find_element_start(text: &str, local: &[u8]) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut from = 0;
+    while let Some(rel) = text[from..].find('<') {
+        let at = from + rel;
+        if element_local_name(&bytes[at..]) == Some(local) {
+            return Some(at);
+        }
+        from = at + 1;
+    }
+    None
+}
+
 /// The local (prefix-stripped) element name of one `<tag …>`-starting
 /// byte span, or `None` if `bytes` does not start with a `<` tag open.
 /// Same helper as `crate::theme`'s (kept separate rather than shared —
@@ -2354,6 +2452,118 @@ mod tests {
             unknown: UnknownBag::default(),
             at: at(),
         })
+    }
+
+    /// A node whose own `p:nv*Pr` bag entry is `nv_xml` verbatim — the
+    /// one thing `slide_hidden_ids` reads, and the one thing the other
+    /// helpers here deliberately leave empty.
+    fn shape_node_with_nv(id_key: &str, nv_xml: &[u8]) -> ShapeNode {
+        ShapeNode::Shape(Shape {
+            id: ObjectId::from_key(id_key),
+            cnvpr_id: 1,
+            name: String::new(),
+            ph: None,
+            sp_pr: None,
+            body: None,
+            unknown_attrs: vec![],
+            unknown: bag_with(nv_xml),
+            at: at(),
+        })
+    }
+
+    fn group_node_with_nv(id_key: &str, nv_xml: &[u8], children: Vec<ShapeNode>) -> ShapeNode {
+        ShapeNode::Group(xenon_model::tree::GroupShape {
+            id: ObjectId::from_key(id_key),
+            cnvpr_id: 1,
+            name: String::new(),
+            grp_sp_pr: None,
+            children,
+            unknown_attrs: vec![],
+            unknown: bag_with(nv_xml),
+            at: at(),
+        })
+    }
+
+    /// The shape of `Test_Examples/pptx/lo_sd_hidden_group_shape.pptx`
+    /// slide 1: the `hidden="1"` is on the GROUP, and the rectangle
+    /// inside it authors none of its own. Both must come back — if only
+    /// the group did, the render path would drop an empty container and
+    /// still paint the red rectangle, which is the original bug.
+    #[test]
+    fn slide_hidden_ids_hides_a_group_and_everything_inside_it() {
+        let tree = ShapeTree {
+            shapes: vec![
+                shape_node("a#1", Some(br#"<a:prstGeom prst="rect"/>"#)),
+                group_node_with_nv(
+                    "a#2",
+                    br#"<p:nvGrpSpPr><p:cNvPr id="2" name="HiddenGroup" hidden="1"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>"#,
+                    vec![shape_node("a#3", Some(br#"<a:prstGeom prst="rect"/>"#))],
+                ),
+            ],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let mut ids = slide_hidden_ids(&tree);
+        ids.sort();
+        let mut expected = vec![ObjectId::from_key("a#2"), ObjectId::from_key("a#3")];
+        expected.sort();
+        assert_eq!(ids, expected, "a hidden group hides its whole subtree");
+    }
+
+    /// `ST_Boolean` has four spellings and only two of them hide.
+    #[test]
+    fn slide_hidden_ids_reads_the_true_spelling_and_leaves_false_visible() {
+        let tree = ShapeTree {
+            shapes: vec![
+                shape_node_with_nv(
+                    "a#1",
+                    br#"<p:nvSpPr><p:cNvPr id="1" name="t" hidden="true"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>"#,
+                ),
+                shape_node_with_nv(
+                    "a#2",
+                    br#"<p:nvSpPr><p:cNvPr id="2" name="f" hidden="false"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>"#,
+                ),
+                shape_node_with_nv(
+                    "a#3",
+                    br#"<p:nvSpPr><p:cNvPr id="3" name="z" hidden="0"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>"#,
+                ),
+                shape_node_with_nv(
+                    "a#4",
+                    br#"<p:nvSpPr><p:cNvPr id="4" name="absent"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>"#,
+                ),
+            ],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        assert_eq!(
+            slide_hidden_ids(&tree),
+            vec![ObjectId::from_key("a#1")],
+            "only `1` and `true` hide; `false`, `0` and an absent \
+             attribute all leave the shape visible"
+        );
+    }
+
+    /// `p:cNvSpPr` is a real sibling of `p:cNvPr` inside every
+    /// `p:nvSpPr`, and a substring search for the shorter name would
+    /// happily read an attribute off the wrong one. This shape's
+    /// `hidden="1"` sits on that sibling, where it means nothing.
+    #[test]
+    fn slide_hidden_ids_reads_cnvpr_itself_not_a_sibling_whose_name_contains_it() {
+        let tree = ShapeTree {
+            shapes: vec![shape_node_with_nv(
+                "a#1",
+                br#"<p:nvSpPr><p:cNvPr id="1" name="visible"/><p:cNvSpPr hidden="1"/><p:nvPr/></p:nvSpPr>"#,
+            )],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        assert!(
+            slide_hidden_ids(&tree).is_empty(),
+            "`hidden` on p:cNvSpPr is not p:cNvPr's own attribute"
+        );
     }
 
     #[test]

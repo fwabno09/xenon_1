@@ -50,7 +50,8 @@ use crate::presentation::{
     presentation_raw_tree, slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU,
 };
 use crate::shape_kind::{
-    slide_ole_object_ids, slide_path_kinds, slide_tables, slide_unpaintable_ids,
+    slide_hidden_ids, slide_ole_object_ids, slide_path_kinds, slide_tables,
+    slide_unpaintable_ids,
 };
 use crate::table::RawTable;
 use crate::table_style::{read_table_style_list_for_presentation, resolve_cell_fill, CellPosition};
@@ -507,6 +508,16 @@ pub struct SlideSceneWithFills {
     /// keeps that guarantee independent of the property-resolution code
     /// elsewhere ever changing.
     pub unpaintable: Vec<ObjectId>,
+    /// Every shape id on this slide (and on its layout/master tiers) that
+    /// `p:cNvPr@hidden` marks not displayed, descendants of a hidden group
+    /// included — [`crate::shape_kind::slide_hidden_ids`].
+    ///
+    /// Unlike [`Self::unpaintable`] this has **no carve-outs**:
+    /// [`resolve_slide_render_inputs`] drops every one of these ids from
+    /// the scene outright, before the table/diagram/OLE synthesis steps
+    /// run, so a hidden frame's synthetic children are never built either
+    /// (each of those steps anchors on finding its frame in the scene).
+    pub hidden: Vec<ObjectId>,
     /// The strict *subset* of [`Self::unpaintable`]
     /// ([`crate::shape_kind::slide_ole_object_ids`]) whose own
     /// `graphic_ref.uri` names the OLE/embedded-object graphic type
@@ -1072,6 +1083,7 @@ pub fn resolve_slide_scene_with_theme(
         resolve_path_gradients_for(&lifted.tree, &clr_map, &scheme);
 
     let mut unpaintable = slide_unpaintable_ids(&lifted.tree);
+    let mut hidden = slide_hidden_ids(&lifted.tree);
     let mut ole_objects = slide_ole_object_ids(&lifted.tree);
 
     // Reuses the same already-computed total-with-defaults `clr_map`/
@@ -1269,6 +1281,7 @@ pub fn resolve_slide_scene_with_theme(
                 styles.extend(bg.styles);
                 gradients.extend(bg.gradients);
                 unpaintable.extend(bg.unpaintable);
+                hidden.extend(bg.hidden);
                 ole_objects.extend(bg.ole_objects);
                 text_runs.extend(bg.text_runs);
                 images.extend(bg.images);
@@ -1337,6 +1350,7 @@ pub fn resolve_slide_scene_with_theme(
                 styles.extend(bg.styles);
                 gradients.extend(bg.gradients);
                 unpaintable.extend(bg.unpaintable);
+                hidden.extend(bg.hidden);
                 ole_objects.extend(bg.ole_objects);
                 text_runs.extend(bg.text_runs);
                 images.extend(bg.images);
@@ -1377,6 +1391,7 @@ pub fn resolve_slide_scene_with_theme(
         gradients,
         path_gradients,
         unpaintable,
+        hidden,
         ole_objects,
         text_runs,
         images,
@@ -1621,6 +1636,12 @@ struct InheritedBackgroundShapes {
     styles: Vec<(ObjectId, StrokeStyle)>,
     gradients: Vec<(ObjectId, LinearGradient)>,
     unpaintable: Vec<ObjectId>,
+    /// A layout's or master's own hidden shapes — the same
+    /// `p:cNvPr@hidden` read the slide tier gets
+    /// ([`SlideSceneWithFills::hidden`]). Real decks author it here:
+    /// three of this corpus's four `hidden="1"` sites are on a
+    /// slideMaster, not on any slide.
+    hidden: Vec<ObjectId>,
     ole_objects: Vec<ObjectId>,
     text_runs: Vec<ResolvedTextRun>,
     images: Vec<(ObjectId, Vec<u8>, ImageCrop)>,
@@ -1733,6 +1754,7 @@ fn resolve_inherited_background_shapes(
     let gradients =
         resolve_gradients_for(&bg_tree, None, chain_master, theme_raw, clr_map, scheme);
     let unpaintable = slide_unpaintable_ids(&bg_tree);
+    let hidden = slide_hidden_ids(&bg_tree);
     let ole_objects = slide_ole_object_ids(&bg_tree);
     let text_runs = resolve_slide_text_runs_with_chain(
         &bg_tree,
@@ -1820,6 +1842,7 @@ fn resolve_inherited_background_shapes(
         styles,
         gradients,
         unpaintable,
+        hidden,
         ole_objects,
         text_runs,
         images,
@@ -2061,6 +2084,7 @@ fn resolve_slide_render_inputs(
         gradients,
         path_gradients,
         unpaintable,
+        hidden,
         ole_objects,
         text_runs,
         // `mut`: a `dsp:sp`'s own `a:blipFill` (`diagram_paint_additions`
@@ -2124,6 +2148,16 @@ fn resolve_slide_render_inputs(
                 || tables.iter().any(|(id, _)| *id == s.id)
                 || diagrams.iter().any(|(id, _)| *id == s.id)
         });
+    }
+    // `p:cNvPr@hidden` (`SlideSceneWithFills::hidden`): a separate,
+    // carve-out-free retain, deliberately not merged into the one above.
+    // The three exceptions there exist because a frame's *geometry* is
+    // still needed downstream; a hidden frame's is not, and dropping it
+    // here — before `table_cell_paint_additions`/`diagram_paint_additions`
+    // run — is what stops those steps synthesizing children for it, since
+    // each begins by looking its frame up in `scene.shapes`.
+    if !hidden.is_empty() {
+        scene.shapes.retain(|s| !hidden.contains(&s.id));
     }
     let mut fills: Vec<(ObjectId, Rgba8)> = fills
         .into_iter()
