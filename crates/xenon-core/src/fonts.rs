@@ -111,6 +111,26 @@
 //! artifact — the same bytes on every build, verifiable against
 //! `specs/assets.lock`'s own `bundled-font-{carlito,tinos,cousine,
 //! caladea}-*` SHA-256 pins.
+//!
+//! **[`typeface_substitution`]/[`family_canonical_name`] (SPEC-06's
+//! font-substitution diagnostic, `specs/spec06.tex:24`) — added.** Closes
+//! a real, previously-stale gap: `xenon_core::verify`'s own
+//! `UNIMPLEMENTED_CLASSES` doc comment claimed "no fontset-fingerprint/
+//! substitution computation exists anywhere in this workspace" to justify
+//! leaving `DiagnosticClass::FontSubstitution` permanently undetected —
+//! true of the FONT-A1 *fingerprint* (still `"unset"`,
+//! `DeterminismEnvelope::fontset_fp`) but not of *substitution*: this
+//! very module's own [`family_for_typeface`] has been a real,
+//! wired-into-rendering substitution computation since `font-intake-003`,
+//! landed several rounds before that stale claim was last written.
+//! [`typeface_substitution`] is the small, honest seam between the two —
+//! it answers "did this run's own resolution differ from what was
+//! requested" directly from [`family_for_typeface`]'s existing table,
+//! with no new resolution logic and no dependency on the still-missing
+//! fingerprint, cmap union index, or general font-byte parsing. See its
+//! own doc comment for the exact scope (bundled-only; host fonts are a
+//! disclosed narrowing) and `xenon_core::verify::detect_font_substitution`
+//! for the wired detector.
 
 /// Carlito Regular — SPEC-16 FONT-REQ-1's bundled Calibri substitute.
 /// Real OpenType/TrueType bytes, SIL OFL-1.1 licensed (`assets/fonts/
@@ -342,6 +362,117 @@ pub fn family_for_typeface(typeface: &str) -> FontFamily {
     } else {
         FontFamily::Carlito
     }
+}
+
+/// The [`FontFamily`] this engine's own bundled Croscore weight files
+/// present themselves as, canonically — the exact string a run resolving
+/// to `family` renders in, and the wire `"used"` value SPEC-06's
+/// font-substitution diagnostic detail dictionary names
+/// (`appendix/appE.tex`'s own worked example: `"used":"Carlito"`). A
+/// thin, total accessor rather than a second copy of [`resolve_face`]'s
+/// own match arms — a new [`FontFamily`] variant fails to compile here
+/// (no wildcard arm), the same total-function posture this workspace's
+/// other per-variant accessors already take (e.g. `xenon_verify::
+/// diagnostic::DiagnosticClass::as_str`).
+#[must_use]
+pub const fn family_canonical_name(family: FontFamily) -> &'static str {
+    match family {
+        FontFamily::Carlito => "Carlito",
+        FontFamily::Tinos => "Tinos",
+        FontFamily::Cousine => "Cousine",
+        FontFamily::Caladea => "Caladea",
+    }
+}
+
+/// One run's own font resolution outcome, when [`typeface_substitution`]
+/// decides a genuine substitution occurred (SPEC-06's font-substitution
+/// diagnostic, DX class registry row: "any LR-A4 outcome $\neq$ step-1/2
+/// exact match", `specs/spec06.tex:24`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FontSubstitution {
+    /// The bundled family this run will actually render in.
+    pub resolved_family: FontFamily,
+    /// Whether the requested-to-resolved pairing is one of
+    /// [`family_for_typeface`]'s four *designed* Croscore substitutions
+    /// (`docs/decisions/font-intake-003-croscore-substitutes.md`'s own
+    /// "Family → typeface-substitution mapping" table: Calibri→Carlito,
+    /// Times New Roman/Times→Tinos, Courier New/Courier→Cousine,
+    /// Cambria→Caladea — each a real, upstream-published
+    /// metric-compatible pairing, not this engine's own unverified claim)
+    /// as opposed to landing on [`FontFamily::Carlito`] through
+    /// [`family_for_typeface`]'s catch-all fallback for an unrecognized
+    /// name (that function's own doc comment: "a deliberate, named
+    /// fallback, not a gap" — but also not a claim of metric fitness for
+    /// whatever was actually requested, e.g. `"Arial"`).
+    pub metric_compatible: bool,
+}
+
+/// Whether resolving `typeface` (a run's own requested `a:latin`/`a:ea`/
+/// `a:cs` typeface name — [`crate::text::ResolvedRunStyle::typeface`],
+/// preserved on that struct for exactly this comparison per its own doc
+/// comment) through [`family_for_typeface`] is a genuine substitution, at
+/// exactly the point that function already resolves a family name to the
+/// bundled bytes SPEC-06's font-substitution class means by "LR-A4
+/// outcome" (`specs/spec06.tex:24`). This engine implements three of
+/// LR-REQ-28's six resolution steps in the *unused* `FontSet::resolve`
+/// path (step 1 exact match, step 3 fontmap substitution, step 6 last
+/// resort — see that function's own doc comment); the actual render call
+/// sites (`crate::render::run_font_bytes`, `crate::text::
+/// resolve_shape_run_styles`) never construct a `FontSet` at all and go
+/// straight through [`family_for_typeface`]/[`resolve_face`] instead, so
+/// this function reasons directly over that flat table rather than the
+/// unused three-step machinery — step 2 (alias table) and steps 4/5
+/// (theme font slot re-dereference, script-ranked fallback) are not
+/// implemented anywhere in this workspace (`FontSet::resolve`'s own doc
+/// comment), so "step-1/2 exact match" collapses to exactly one real
+/// question this engine can ask: does `typeface` name the bundled family
+/// [`family_for_typeface`] resolves it to, literally?
+///
+/// `None` when no substitution occurred: `typeface`, trimmed and
+/// ASCII-case-folded, already equals [`family_canonical_name`] of the
+/// family [`family_for_typeface`] resolves it to — a deck that authors
+/// `a:latin typeface="Carlito"` (or `"Tinos"`/`"Cousine"`/`"Caladea"`)
+/// literally renders in exactly the face it named, with nothing
+/// substituted, even though `family_for_typeface`'s own implementation
+/// reaches that family via its catch-all arm (it has no dedicated
+/// "name your own bundled family" case — see that function's own doc
+/// comment). Skipping this check would misreport a substitution that
+/// never happened for every such deck.
+///
+/// `Some(FontSubstitution)` otherwise. **Host fonts are a disclosed
+/// narrowing, not silently ignored**: this function reasons only about
+/// the bundled-only path every render takes by default
+/// ([`host_fonts_enabled`] is `false` unless `XENON_HOST_FONTS` is set,
+/// and LR-REQ-24 excludes the host tier from conformance runs entirely);
+/// under `XENON_HOST_FONTS=1`, a real render tries [`host_face`] first
+/// and may resolve `typeface` to a real installed face this function
+/// cannot see, in which case a font-substitution diagnostic built from
+/// this function's `Some` result would be a false positive for that one
+/// run. Not folded in here because [`host_face`]'s own per-process
+/// `OnceLock` cache (its own doc comment: "a mid-run environment change
+/// can never make one slide ... resolve differently") makes the
+/// host-enabled branch unsafe to flip inside the same test binary this
+/// module's own test suite already shares with every other `fonts.rs`
+/// test — a real, named gap, not an oversight, matching this module's
+/// own existing disclosure style for `resolve_font_bytes_stub` and the
+/// missing cmap union index named above.
+#[must_use]
+pub fn typeface_substitution(typeface: &str) -> Option<FontSubstitution> {
+    let trimmed = typeface.trim_ascii();
+    let resolved_family = family_for_typeface(trimmed);
+    if trimmed.eq_ignore_ascii_case(family_canonical_name(resolved_family)) {
+        return None;
+    }
+    let metric_compatible = trimmed.eq_ignore_ascii_case("Calibri")
+        || trimmed.eq_ignore_ascii_case("Times New Roman")
+        || trimmed.eq_ignore_ascii_case("Times")
+        || trimmed.eq_ignore_ascii_case("Courier New")
+        || trimmed.eq_ignore_ascii_case("Courier")
+        || trimmed.eq_ignore_ascii_case("Cambria");
+    Some(FontSubstitution {
+        resolved_family,
+        metric_compatible,
+    })
 }
 
 /// One confirmed, root-caused, **deliberately single-entry** substitution
@@ -1419,6 +1550,80 @@ mod tests {
     #[test]
     fn family_for_typeface_falls_back_to_carlito_for_a_whitespace_only_string() {
         assert_eq!(family_for_typeface("   "), FontFamily::Carlito);
+    }
+
+    // -- family_canonical_name --
+
+    #[test]
+    fn family_canonical_name_matches_each_bundled_family_own_name() {
+        assert_eq!(family_canonical_name(FontFamily::Carlito), "Carlito");
+        assert_eq!(family_canonical_name(FontFamily::Tinos), "Tinos");
+        assert_eq!(family_canonical_name(FontFamily::Cousine), "Cousine");
+        assert_eq!(family_canonical_name(FontFamily::Caladea), "Caladea");
+    }
+
+    // -- typeface_substitution (SPEC-06 font-substitution, spec06.tex:24) --
+
+    #[test]
+    fn typeface_substitution_flags_a_designed_croscore_pairing_as_metric_compatible() {
+        // Appendix E's own worked example (`appendix/appE.tex:253-255`):
+        // requested Calibri, used Carlito, metric_compatible:true.
+        let sub = typeface_substitution("Calibri").expect("Calibri is not its own bundled name");
+        assert_eq!(sub.resolved_family, FontFamily::Carlito);
+        assert!(sub.metric_compatible);
+    }
+
+    #[test]
+    fn typeface_substitution_flags_every_documented_croscore_alias_as_metric_compatible() {
+        for (requested, family) in [
+            ("Calibri", FontFamily::Carlito),
+            ("Times New Roman", FontFamily::Tinos),
+            ("Times", FontFamily::Tinos),
+            ("Courier New", FontFamily::Cousine),
+            ("Courier", FontFamily::Cousine),
+            ("Cambria", FontFamily::Caladea),
+        ] {
+            let sub = typeface_substitution(requested)
+                .unwrap_or_else(|| panic!("{requested} must report a substitution"));
+            assert_eq!(sub.resolved_family, family, "requested {requested}");
+            assert!(sub.metric_compatible, "requested {requested}");
+        }
+    }
+
+    #[test]
+    fn typeface_substitution_flags_an_unrecognized_name_as_not_metric_compatible() {
+        // "Arial" has no dedicated Croscore pairing bundled
+        // (`family_for_typeface`'s own doc comment: Arimo is not
+        // vendored) -- it still lands on Carlito, but only via the
+        // catch-all fallback, so it must not claim metric compatibility.
+        let sub = typeface_substitution("Arial").expect("Arial is not its own bundled name");
+        assert_eq!(sub.resolved_family, FontFamily::Carlito);
+        assert!(!sub.metric_compatible);
+    }
+
+    #[test]
+    fn typeface_substitution_is_none_when_the_deck_names_the_bundled_family_itself() {
+        // A deck authoring `a:latin typeface="Carlito"` literally is not
+        // a substitution: the requested name already is the resolved
+        // family's own canonical name, even though `family_for_typeface`
+        // reaches it via its catch-all arm internally.
+        assert_eq!(typeface_substitution("Carlito"), None);
+        assert_eq!(typeface_substitution("Tinos"), None);
+        assert_eq!(typeface_substitution("Cousine"), None);
+        assert_eq!(typeface_substitution("Caladea"), None);
+    }
+
+    #[test]
+    fn typeface_substitution_is_none_case_insensitively_and_after_trimming() {
+        assert_eq!(typeface_substitution("  carlito  "), None);
+        assert_eq!(typeface_substitution("CARLITO"), None);
+    }
+
+    #[test]
+    fn typeface_substitution_is_case_insensitive_and_trims_for_the_alias_table_too() {
+        let sub = typeface_substitution("  CALIBRI  ").expect("case/whitespace must not matter");
+        assert_eq!(sub.resolved_family, FontFamily::Carlito);
+        assert!(sub.metric_compatible);
     }
 
     // -- known_symbol_font_bullet_glyph_substitute: the one confirmed,

@@ -303,6 +303,25 @@ const SLIDE_RELS_DANGLING_LAYOUT: &[u8] = br#"<?xml version="1.0" encoding="UTF-
 /// `y + cy = 914400 + 1143000 = 2057400 <= 6858000`, so
 /// `detect_off_slide`'s containment test (`rect n slide == rect`) holds
 /// and nothing is reported.
+///
+/// **The run authors a direct `a:latin typeface="Carlito"`, deliberately**
+/// (added alongside `detect_font_substitution`): this file's own theme
+/// (below) names `Calibri` as its minor-latin slot, which -- left
+/// unauthored here -- would make every "clean"/"error"/"warning" deck
+/// built from this constant also carry a real, separate font-substitution
+/// `info` finding (Calibri substituted with Carlito), the same real
+/// behavior `xenon-core`'s own `engine_verify_e2e.rs`/
+/// `verify_document_e2e.rs` now assert for their own analogous fixtures.
+/// This file's own tests are about `--fail-on`/exit-code/JSON-shape
+/// semantics, not about font-substitution specifically, and several of
+/// them (`verify_accepts_every_fail_on_spelling_spec11_documents` most
+/// directly: `--fail-on info` on a "clean" deck must exit 0) depend on
+/// this deck being genuinely, totally diagnostic-free under every
+/// currently-implemented detector -- naming the bundled family's own real
+/// name keeps LR-A4 resolution an exact step-1 match
+/// (`typeface_substitution`'s own doc comment), so no substitution is
+/// reported, and this file stays decoupled from that unrelated class the
+/// same deliberate way it already is from collision/contrast/etc.
 const CLEAN_SLIDE_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
   <p:cSld>
@@ -330,7 +349,7 @@ const CLEAN_SLIDE_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalo
         <p:txBody>
           <a:bodyPr wrap="square"/>
           <a:lstStyle/>
-          <a:p><a:r><a:rPr lang="en-US"/><a:t>on slide</a:t></a:r></a:p>
+          <a:p><a:r><a:rPr lang="en-US"><a:latin typeface="Carlito"/></a:rPr><a:t>on slide</a:t></a:r></a:p>
         </p:txBody>
       </p:sp>
     </p:spTree>
@@ -344,7 +363,10 @@ const CLEAN_SLIDE_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalo
 /// from `914400` to `-2000000`, so the shape's resolved rect crosses the
 /// slide's left edge. The same offset `xenon-core`'s own
 /// `verify_document_e2e.rs`/`engine_verify_e2e.rs` use for their derived
-/// off-slide decks.
+/// off-slide decks. Also names `a:latin typeface="Carlito"` directly, same
+/// reason and same effect as [`CLEAN_SLIDE_XML`]'s own doc comment: this
+/// file's off-slide/exit-code tests stay decoupled from the unrelated
+/// font-substitution class.
 const OFF_SLIDE_SLIDE_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
   <p:cSld>
@@ -372,7 +394,7 @@ const OFF_SLIDE_SLIDE_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" stan
         <p:txBody>
           <a:bodyPr wrap="square"/>
           <a:lstStyle/>
-          <a:p><a:r><a:rPr lang="en-US"/><a:t>pushed off slide</a:t></a:r></a:p>
+          <a:p><a:r><a:rPr lang="en-US"><a:latin typeface="Carlito"/></a:rPr><a:t>pushed off slide</a:t></a:r></a:p>
         </p:txBody>
       </p:sp>
     </p:spTree>

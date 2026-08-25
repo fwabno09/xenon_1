@@ -200,15 +200,12 @@ fn verify_document_finds_a_real_invalid_xfrm_rot_on_the_correct_slide() {
     let report = verify_document(&derived_bytes).expect("verify the derived, still-valid deck");
     assert_eq!(report.document.slide_count, 3);
     // Same fixed skipped_detectors[] every other wired-class e2e file
-    // pins: only the two genuinely-unimplemented classes, independent of
-    // this round's own change -- invalid-value itself now has a real
-    // mapping pass and ran, so it must NOT appear here.
+    // pins: only the one genuinely-unimplemented class, independent of
+    // this round's own change -- invalid-value and font-substitution both
+    // now have real detectors and ran, so neither appears here.
     assert_eq!(
         report.skipped_detectors,
-        vec![
-            "overflow:not_implemented".to_string(),
-            "font-substitution:not_implemented".to_string(),
-        ],
+        vec!["overflow:not_implemented".to_string()],
     );
 
     let iv: Vec<_> = report

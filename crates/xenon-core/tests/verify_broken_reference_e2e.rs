@@ -152,14 +152,8 @@ fn verify_document_finds_a_real_broken_slide_layout_reference_on_the_correct_sli
     // detector.
     assert_eq!(report.document.slide_count, 3);
     // No `checks` filter (bytes-in entry point) -- every implemented
-    // class ran, so only the two always-unimplemented classes are named.
-    assert_eq!(
-        report.skipped_detectors,
-        vec![
-            "overflow:not_implemented",
-            "font-substitution:not_implemented"
-        ]
-    );
+    // class ran, so only the one always-unimplemented class is named.
+    assert_eq!(report.skipped_detectors, vec!["overflow:not_implemented"]);
 
     assert_eq!(
         report.diagnostics.len(),
@@ -237,10 +231,17 @@ fn verify_document_reports_a_broken_reference_and_an_off_slide_finding_on_the_sa
     );
 
     let report = verify_document(&derived_bytes).expect("verify the derived, still-valid deck");
+    // Three, not two: the injected shape's own run authors no direct
+    // `a:latin`, so it also inherits `three-slides.pptx`'s own real theme
+    // minor-latin slot (`Calibri`) and genuinely substitutes to Carlito --
+    // a third, real, separate finding `detect_font_substitution` now
+    // reports for this exact injected shape (same fixture/injection
+    // `engine_verify_e2e.rs`'s own analogous test documents this for).
     assert_eq!(
         report.diagnostics.len(),
-        2,
-        "both the off-slide shape and the dangling layout rel must be reported: {:?}",
+        3,
+        "the off-slide shape, its own inherited-Calibri substitution, and the dangling layout \
+         rel must all be reported: {:?}",
         report.diagnostics
     );
     assert_eq!(report.diagnostics[0].class, DiagnosticClass::OffSlide);
@@ -250,8 +251,15 @@ fn verify_document_reports_a_broken_reference_and_an_off_slide_finding_on_the_sa
         DiagnosticClass::BrokenReference
     );
     assert_eq!(report.diagnostics[1].slide, 2);
+    assert_eq!(
+        report.diagnostics[2].class,
+        DiagnosticClass::FontSubstitution,
+        "FontSubstitution sorts after BrokenReference in the registry table's own class order"
+    );
+    assert_eq!(report.diagnostics[2].slide, 2);
     assert_eq!(report.summary.errors, 1);
     assert_eq!(report.summary.warnings, 1);
+    assert_eq!(report.summary.infos, 1);
 }
 
 /// ORDER/STRUCTURE proof, the multi-source case: two independent dangling
