@@ -610,6 +610,12 @@ fn decode_paintable_image(
         // the deterministic hatch placeholder instead of the real photo.
         .or_else(|| crate::image::decode_tiff(raw_bytes))
         .or_else(|| crate::wmf::decode_wmf(raw_bytes))
+        // EMF sits beside WMF and before the metafile-hatch fallback,
+        // the same position and for the same reason: a real decode of
+        // the record stream beats a deterministic placeholder, and each
+        // decoder re-validates its own container signature so the order
+        // between the two is free of cross-talk.
+        .or_else(|| crate::emf::decode_emf(raw_bytes))
         .map(|mut img| {
             img.tile_px = crop
                 .tile
