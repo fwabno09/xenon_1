@@ -1925,8 +1925,10 @@ pub fn verify_document(pptx_bytes: &[u8]) -> Result<Report, XnError> {
 
 /// The real body of SPEC-06's `verify()`, over an already-open
 /// [`Package`]: resolve geometry for every slide-typed part in
-/// presentation order, run every detector this slice has (today:
-/// off-slide alone -- DX-A1's sibling), and assemble one [`Report`].
+/// presentation order, run every detector this slice has (today: twelve
+/// of the thirteen [`DiagnosticClass`] variants -- see
+/// [`UNIMPLEMENTED_CLASSES`]'s own doc comment for the one that is not,
+/// and why), and assemble one [`Report`].
 /// Diagnostics from every slide pool into a single list before
 /// [`Report::set_diagnostics`] sorts it, and `document.slide_count` is
 /// the real presentation-order count (the same order

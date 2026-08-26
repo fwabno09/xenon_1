@@ -1150,16 +1150,25 @@ pub unsafe extern "C" fn xn_render_png(
 /// **What a clean report from this symbol does and does not entitle a C
 /// caller to conclude.** SPEC-06's diagnostic-class registry is nine
 /// classes wide; `xenon_core::engine::Engine::verify`'s own doc comment
-/// states that the code behind it implements one of them (`off-slide`)
-/// with all three oracle sections reporting `not_run`, and that the
-/// report's `skipped_detectors[]` does not yet name the eight
-/// unimplemented classes. Exposing the operation here does not widen that
-/// and must not be read as widening it: an empty `diagnostics` array from
-/// this call is a statement about the detector that ran, not a clean bill
-/// of health. C.6.4's own note ("absence-of-finding vs absence-of-looking
-/// must be distinguishable downstream") is therefore not yet satisfied,
-/// and that gap belongs to `xenon-core`/`xenon-verify`, not to this
-/// boundary.
+/// states that the code behind it implements eight of them (every class
+/// except `overflow`, DX-A1, blocked on `xenon-layout`'s own missing real
+/// font ascent/descent/line-height measurement) with all three oracle
+/// sections still reporting `not_run`. Exposing the operation here does
+/// not widen that and must not be read as widening it: an empty
+/// `diagnostics` array from this call is a statement about the eight
+/// detectors that ran, not a clean bill of health against all nine.
+/// Unlike that oracle gap, though, C.6.4's own note ("absence-of-finding
+/// vs absence-of-looking must be distinguishable downstream") **is**
+/// satisfied for the one class this workspace has no detector for at
+/// all: the report's `skipped_detectors[]` names `overflow` as
+/// `"overflow:not_implemented"` on every real call this symbol makes (it
+/// exposes no `checks` filter of its own, so a `":filtered"` entry can
+/// never appear here), and this symbol forwards that field byte-for-byte
+/// as part of the canonical report it writes to `*out_json` -- proven
+/// against the real bytes this exact C ABI call produces, not merely
+/// against `xenon-core`'s own Rust-level report, by
+/// `c_abi_verify_names_the_one_unimplemented_class_in_skipped_detectors_across_the_c_boundary`
+/// in this crate's own `tests/c_abi.rs`.
 ///
 /// **Content problems are never errors here** (API-REQ-16, restated by
 /// C.6.4). A deck full of defects returns `XN_OK` with the defects *in the
