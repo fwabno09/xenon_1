@@ -23,8 +23,7 @@ use crate::backend::{
 };
 use crate::raster::RasterError;
 use crate::scene::{
-    build_scene_with_kinds_and_scale, paint_order, PathFillMode, PathKind, SceneNode,
-    CUSTOM_POLYGON_MAX_CONTOURS,
+    build_scene_with_kinds_and_scale, paint_order, CustomPath, PathFillMode, PathKind, SceneNode,
 };
 
 /// Render one resolved slide to PNG bytes under the pinned encoder
@@ -699,6 +698,7 @@ fn paint_scene(
     resolved: &ResolvedScene,
     fills: &[(ObjectId, Rgba8)],
     kinds: &[(ObjectId, PathKind)],
+    custom_paths: &[(ObjectId, CustomPath)],
     strokes: &[(ObjectId, Rgba8)],
     widths: &[(ObjectId, i64)],
     styles: &[(ObjectId, StrokeStyle)],
@@ -990,7 +990,15 @@ fn paint_scene(
         // case this v1 slice does not paint at all).
         if let Some((_, shadow)) = shadows.iter().find(|(id, _)| *id == src.id) {
             if image.is_some() || gradient.is_some() || path_gradient.is_some() || fill.is_some() {
-                paint_outer_shadow(&mut backend, &quad, *kind, shadow, scale_fx, src.local_ext);
+                paint_outer_shadow(
+                    &mut backend,
+                    &quad,
+                    *kind,
+                    shadow,
+                    scale_fx,
+                    src.local_ext,
+                    custom_paths,
+                );
             }
         }
         // Soft edges (`a:softEdge`): unlike `shadows` just above, this
@@ -1967,18 +1975,24 @@ fn paint_scene(
                 // faces plus its stroke-only edge overlay, `bevel`'s
                 // five faces plus its edges, every `callout*`'s body
                 // plus its leader line.
-                if let (Some((pts, n)), Some((contours, n_contours))) = (
-                    kind.custom_polygon_local_points(),
-                    kind.custom_polygon_contours(),
+                if let (Some(pts), Some(contours)) = (
+                    kind.custom_polygon_local_points(custom_paths),
+                    kind.custom_polygon_contours(custom_paths),
                 ) {
+                    // `n` and `n_contours` used to be the live prefixes of
+                    // two fixed-capacity arrays. With the vertex data in an
+                    // `ObjectId`-keyed side table they are just the lengths,
+                    // so everything below reads unchanged.
+                    let n = pts.len();
+                    let n_contours = contours.len();
                     // Each contour's own slice of `pts`, resolved up
                     // front so a sub-path's contours can be looked at
                     // together rather than only in stream order.
-                    let mut ranges = [(0usize, 0usize); CUSTOM_POLYGON_MAX_CONTOURS];
+                    let mut ranges = vec![(0usize, 0usize); n_contours];
                     {
                         let mut o = 0usize;
                         for (i, c) in contours.iter().take(n_contours).enumerate() {
-                            let e = (o + usize::from(c.len)).min(n);
+                            let e = (o + c.span()).min(n);
                             ranges[i] = (o, e);
                             o = e;
                         }
@@ -2009,15 +2023,23 @@ fn paint_scene(
                             .filter(|c| c.sub == sub && c.fill != PathFillMode::None)
                             .count()
                     };
-                    let mut hole_painted = [false; CUSTOM_POLYGON_MAX_CONTOURS];
+                    // Indexed by SUB-PATH, not by contour, so it is
+                    // sized from the largest `sub` actually present now
+                    // that neither count has a fixed ceiling.
+                    let n_subs = contours
+                        .iter()
+                        .map(|c| usize::from(c.sub) + 1)
+                        .max()
+                        .unwrap_or(0);
+                    let mut hole_painted = vec![false; n_subs];
                     let mut off = 0usize;
                     for contour in contours.iter().take(n_contours) {
-                        let end = (off + usize::from(contour.len)).min(n);
+                        let end = (off + contour.span()).min(n);
                         let points = &pts[off..end];
                         off = end;
                         let sub = usize::from(contour.sub);
                         if contour.fill != PathFillMode::None
-                            && sub < CUSTOM_POLYGON_MAX_CONTOURS
+                            && sub < n_subs
                             && filled_in(contour.sub) > 1
                         {
                             if !hole_painted[sub] {
@@ -2337,6 +2359,7 @@ fn paint_outer_shadow(
     shadow: &ShadowPaint,
     scale_fx: i64,
     local_ext: (i64, i64),
+    custom_paths: &[(ObjectId, CustomPath)],
 ) {
     if shadow.color.a == 0 {
         return; // fully transparent: nothing could ever paint
@@ -2425,7 +2448,7 @@ fn paint_outer_shadow(
     // dedicated path (`PathKind::shadow_outline` lists them and says
     // why). Computed once, outside the ring loop.
     let silhouette: Option<(Vec<(f32, f32)>, PolygonOffsetGeometry)> = kind
-        .shadow_outline(local_ext.0, local_ext.1)
+        .shadow_outline(local_ext.0, local_ext.1, custom_paths)
         .map(|local| quad_polygon_device_points(quad, &local))
         .and_then(|pts| polygon_offset_geometry(&pts).map(|geom| (pts, geom)));
     let fill_ring = |backend: &mut TinySkiaBackend, inflate: f32, paint: Rgba8| {
@@ -2972,6 +2995,7 @@ fn render_scene_png_core(
         resolved,
         fills,
         kinds,
+        &[],
         strokes,
         widths,
         styles,
@@ -3018,6 +3042,7 @@ fn render_scene_jpeg_core(
         resolved,
         fills,
         kinds,
+        &[],
         strokes,
         widths,
         styles,
@@ -3088,6 +3113,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         resolved,
         fills,
         kinds,
+        &[],
         strokes,
         widths,
         styles,
@@ -3137,6 +3163,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         resolved,
         fills,
         kinds,
+        &[],
         strokes,
         widths,
         styles,
@@ -3243,6 +3270,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         resolved,
         fills,
         kinds,
+        &[],
         strokes,
         widths,
         styles,
@@ -3296,6 +3324,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         resolved,
         fills,
         kinds,
+        &[],
         strokes,
         widths,
         styles,
@@ -3358,6 +3387,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
     resolved: &ResolvedScene,
     fills: &[(ObjectId, Rgba8)],
     kinds: &[(ObjectId, PathKind)],
+    custom_paths: &[(ObjectId, CustomPath)],
     strokes: &[(ObjectId, Rgba8)],
     widths: &[(ObjectId, i64)],
     styles: &[(ObjectId, StrokeStyle)],
@@ -3382,6 +3412,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         resolved,
         fills,
         kinds,
+        custom_paths,
         strokes,
         widths,
         styles,
@@ -3415,6 +3446,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
     resolved: &ResolvedScene,
     fills: &[(ObjectId, Rgba8)],
     kinds: &[(ObjectId, PathKind)],
+    custom_paths: &[(ObjectId, CustomPath)],
     strokes: &[(ObjectId, Rgba8)],
     widths: &[(ObjectId, i64)],
     styles: &[(ObjectId, StrokeStyle)],
@@ -3439,6 +3471,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         resolved,
         fills,
         kinds,
+        custom_paths,
         strokes,
         widths,
         styles,
@@ -7924,6 +7957,7 @@ mod tests {
                 &[],
                 &[],
                 &[],
+                &[],
                 SCALE_FX_ONE,
                 Rgba8::WHITE,
                 &[],
@@ -8076,6 +8110,7 @@ mod tests {
                     &[],
                     &[],
                     &[],
+                    &[],
                     SCALE_FX_ONE,
                     Rgba8::WHITE,
                     &[],
@@ -8186,6 +8221,7 @@ mod tests {
                 render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows(
                     &resolved,
                     &[(id, fill)],
+                    &[],
                     &[],
                     &[],
                     &[],
@@ -8304,6 +8340,7 @@ mod tests {
                 &[],
                 &[],
                 &[],
+                &[],
                 SCALE_FX_ONE,
                 Rgba8::WHITE,
                 &[],
@@ -8379,6 +8416,7 @@ mod tests {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows(
                 &resolved,
                 &[(id, fill)],
+                &[],
                 &[],
                 &[],
                 &[],

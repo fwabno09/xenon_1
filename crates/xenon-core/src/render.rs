@@ -28,7 +28,7 @@ use xenon_raster::render::{
     render_scene_png_with_fills_kinds_and_strokes,
     render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows,
 };
-use xenon_raster::scene::PathKind;
+use xenon_raster::scene::{CustomPath, PathKind};
 use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::RawTree;
 
@@ -421,6 +421,13 @@ pub struct SlideSceneWithFills {
     /// `ellipse` (shapes not listed paint as [`PathKind::Rect`], the
     /// default — see [`crate::shape_kind::slide_path_kinds`]).
     pub kinds: Vec<(ObjectId, PathKind)>,
+    /// Vertex data for the [`PathKind::CustomPolygon`] entries in
+    /// `kinds`, keyed by the same [`ObjectId`]. Parallel table rather
+    /// than inline data because `PathKind` is `Copy` and stored per
+    /// shape: a real `a:custGeom` can run to thousands of vertices
+    /// (`lo_sd_slide-sections.pptx`'s slide master authors a 2412-vertex
+    /// wordmark), which no fixed-capacity variant could hold.
+    pub custom_paths: Vec<(ObjectId, CustomPath)>,
     /// `(shape id, resolved line/stroke color)` for every shape whose own
     /// `p:spPr/a:ln/a:solidFill` or `p:style/a:lnRef` resolved to a
     /// concrete color, **or**, absent that, whose matching layout/master
@@ -962,7 +969,7 @@ pub fn resolve_slide_scene_with_theme(
         &scheme,
     );
 
-    let mut kinds = slide_path_kinds(&lifted.tree);
+    let (mut kinds, mut custom_paths) = slide_path_kinds(&lifted.tree);
 
     let mut strokes = resolve_slide_strokes_with_chain(
         &lifted.tree,
@@ -1326,6 +1333,7 @@ pub fn resolve_slide_scene_with_theme(
                 // collide with a slide or master shape's id).
                 fills.extend(bg.fills);
                 kinds.extend(bg.kinds);
+                custom_paths.extend(bg.custom_paths);
                 strokes.extend(bg.strokes);
                 widths.extend(bg.widths);
                 styles.extend(bg.styles);
@@ -1393,6 +1401,7 @@ pub fn resolve_slide_scene_with_theme(
                 // order does not matter for these, only membership.
                 fills.extend(bg.fills);
                 kinds.extend(bg.kinds);
+                custom_paths.extend(bg.custom_paths);
                 strokes.extend(bg.strokes);
                 widths.extend(bg.widths);
                 styles.extend(bg.styles);
@@ -1433,6 +1442,7 @@ pub fn resolve_slide_scene_with_theme(
         scene,
         fills,
         kinds,
+        custom_paths,
         strokes,
         widths,
         styles,
@@ -1680,6 +1690,7 @@ struct InheritedBackgroundShapes {
     scene: ResolvedScene,
     fills: Vec<(ObjectId, ResolvedColor)>,
     kinds: Vec<(ObjectId, PathKind)>,
+    custom_paths: Vec<(ObjectId, CustomPath)>,
     strokes: Vec<(ObjectId, ResolvedColor)>,
     widths: Vec<(ObjectId, i64)>,
     styles: Vec<(ObjectId, StrokeStyle)>,
@@ -1791,7 +1802,7 @@ fn resolve_inherited_background_shapes(
 
     let fills =
         resolve_slide_fills_with_chain(&bg_tree, None, chain_master, theme_raw, clr_map, scheme);
-    let kinds = slide_path_kinds(&bg_tree);
+    let (kinds, custom_paths) = slide_path_kinds(&bg_tree);
     let strokes =
         resolve_slide_strokes_with_chain(&bg_tree, None, chain_master, theme_raw, clr_map, scheme);
     let widths = theme_raw
@@ -1856,6 +1867,7 @@ fn resolve_inherited_background_shapes(
         scene,
         fills,
         kinds,
+        custom_paths,
         strokes,
         widths,
         styles,
@@ -1927,6 +1939,7 @@ pub fn render_slide_png_with_theme(
         &inputs.scene,
         &inputs.fills,
         &inputs.kinds,
+        &inputs.custom_paths,
         &inputs.strokes,
         &inputs.widths,
         &inputs.styles,
@@ -1983,6 +1996,7 @@ pub fn render_slide_jpeg_with_theme(
         &inputs.scene,
         &inputs.fills,
         &inputs.kinds,
+        &inputs.custom_paths,
         &inputs.strokes,
         &inputs.widths,
         &inputs.styles,
@@ -2021,6 +2035,7 @@ struct SlideRenderInputs {
     scene: ResolvedScene,
     fills: Vec<(ObjectId, Rgba8)>,
     kinds: Vec<(ObjectId, PathKind)>,
+    custom_paths: Vec<(ObjectId, CustomPath)>,
     strokes: Vec<(ObjectId, Rgba8)>,
     widths: Vec<(ObjectId, i64)>,
     styles: Vec<(ObjectId, StrokeStyle)>,
@@ -2093,6 +2108,7 @@ fn resolve_slide_render_inputs(
         mut scene,
         fills,
         kinds,
+        custom_paths,
         strokes,
         widths,
         // `mut`: the table grid lines appended below contribute their own
@@ -2264,6 +2280,7 @@ fn resolve_slide_render_inputs(
         scene,
         fills,
         kinds,
+        custom_paths,
         strokes,
         widths,
         styles,

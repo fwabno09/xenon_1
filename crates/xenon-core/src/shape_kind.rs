@@ -18,7 +18,7 @@
 //! Everything else (any of the other ~163 presets, or no geometry child
 //! at all) resolves to `PathKind::Rect` — the bounding box, an honest
 //! under-approximation, never a fabricated outline. `a:custGeom` (not a
-//! preset at all) gets one real slice of its own ([`cust_geom_kind`]):
+//! preset at all) gets one real slice of its own ([`cust_geom_path`]):
 //! a single straight-line sub-path (`moveTo` + `lnTo`* + optional
 //! `close`) resolves to the shape's actual authored polygon
 //! ([`xenon_raster::scene::PathKind::CustomPolygon`]); any custom
@@ -46,7 +46,7 @@ use xenon_model::tree::{ShapeNode, ShapeTree};
 use xenon_layout::guides::Guides;
 use xenon_layout::math::round_emu;
 use xenon_raster::scene::{
-    arc_to_points_emu, CustomContour, PathFillMode, PathKind, CUSTOM_ARC_STEPS_60K,
+    arc_to_points_emu, CustomContour, CustomPath, PathFillMode, PathKind, CUSTOM_ARC_STEPS_60K,
     CUSTOM_POLYGON_MAX_CONTOURS, CUSTOM_POLYGON_MAX_POINTS,
 };
 use xenon_xml::emit::UnknownBag;
@@ -893,7 +893,7 @@ pub fn shape_path_kind(sp_pr_bag: &UnknownBag) -> PathKind {
 /// two Beziers flattened into [`CUSTOM_CURVE_CHORDS`] straight chords
 /// apiece and the arc into one chord per
 /// [`xenon_raster::scene::CUSTOM_ARC_STEPS_60K`] step (see
-/// [`cust_geom_kind_at_arc_step`] for how that step is chosen). Several
+/// [`cust_geom_path_at_arc_step`] for how that step is chosen). Several
 /// contours inside ONE `<a:path>` are a hole, filled together under
 /// nonzero winding; several `<a:path>` elements are independent
 /// overlays. The result is a
@@ -944,30 +944,72 @@ pub fn shape_path_kind(sp_pr_bag: &UnknownBag) -> PathKind {
 /// canonical single-quoted-free serialization every real-world producer
 /// in this corpus emits, not a general XML parser.
 #[must_use]
-pub fn cust_geom_kind(sp_pr_bag: &UnknownBag, ext_emu: (i64, i64)) -> Option<PathKind> {
+pub fn cust_geom_path(sp_pr_bag: &UnknownBag, ext_emu: (i64, i64)) -> Option<CustomPath> {
     // **Spend the vertex budget on the shape that has to live in it.**
     // `a:arcTo` is the one op whose vertex cost is a free parameter --
     // an arc can be flattened to any number of chords -- and
     // `CUSTOM_ARC_STEPS_60K` lists the steps worth offering, finest
     // first. Taking the first that fits gives a two-arc shape a smooth
-    // outline and a twelve-arc shape a coarser but still *drawn* one,
+    // outline and a twelve-arc shape a coarser but still affordable one,
     // where any single fixed step would either facet the simple shapes
-    // or drop the complex ones to a bounding box. A shape with no
-    // `a:arcTo` at all is unaffected: its vertex count does not depend on
-    // the step, so the first attempt either fits or nothing will.
+    // or spend absurd vertex counts on the complex ones.
+    //
+    // **This budget no longer decides whether a shape draws at all.**
+    // While the vertices lived in a fixed inline array inside `PathKind`,
+    // exhausting the step list meant falling back to a bounding box, and
+    // real authored shapes did exactly that: `lo_sd_slide-sections.pptx`
+    // slide 1's numerals "2" and "3" (191 and 284 vertices) painted as
+    // solid coloured squares over PowerPoint's outlines, and its slide
+    // master's marks (204, 312, 781, 1651 and 2412) painted as blank
+    // rectangles. The vertices now live in an `ObjectId`-keyed
+    // [`CustomPath`] side table with no capacity at all, so a shape that
+    // fits no step is flattened at the COARSEST step and drawn.
+    //
+    // The budgeted pass runs first and unchanged, which is what keeps
+    // this refactor invisible to every shape that already resolved: such
+    // a shape still picks the same step it picked before, vertex for
+    // vertex. A shape with no `a:arcTo` is independent of the step
+    // entirely -- every attempt yields the identical path -- so it simply
+    // draws instead of being dropped.
     CUSTOM_ARC_STEPS_60K
         .iter()
-        .find_map(|&step| cust_geom_kind_at_arc_step(sp_pr_bag, ext_emu, step))
+        .find_map(|&step| cust_geom_path_at_arc_step(sp_pr_bag, ext_emu, step, Budget::Enforced))
+        .or_else(|| {
+            let coarsest = *CUSTOM_ARC_STEPS_60K.last()?;
+            cust_geom_path_at_arc_step(sp_pr_bag, ext_emu, coarsest, Budget::Ignored)
+        })
 }
 
-/// [`cust_geom_kind`] at one fixed `a:arcTo` chord step, in 60000ths of
-/// a degree. Every rejection reason in `cust_geom_kind`'s own doc
+/// Whether [`cust_geom_path_at_arc_step`] enforces
+/// [`xenon_raster::scene::CUSTOM_POLYGON_MAX_POINTS`] and
+/// [`xenon_raster::scene::CUSTOM_POLYGON_MAX_CONTOURS`].
+///
+/// Two passes, one function: the first asks "does this shape fit the
+/// chord-step budget?", the second says "draw it regardless". Splitting
+/// them into separate functions would duplicate the whole op walk and let
+/// the two drift; a flag keeps one parser and one set of rejection rules,
+/// with exactly one of those rules made conditional.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Budget {
+    /// Reject a path over the vertex/contour budget so the caller can try
+    /// the next-coarser arc step.
+    Enforced,
+    /// Accept any vertex and contour count. Every OTHER rejection reason
+    /// -- malformed ops, degenerate radii, unrecognized attribute tokens
+    /// -- still applies: this relaxes the budget, not the parser's
+    /// honesty.
+    Ignored,
+}
+
+/// [`cust_geom_path`] at one fixed `a:arcTo` chord step, in 60000ths of
+/// a degree. Every rejection reason in `cust_geom_path`'s own doc
 /// comment applies here; only the vertex-budget one depends on `step`.
-fn cust_geom_kind_at_arc_step(
+fn cust_geom_path_at_arc_step(
     sp_pr_bag: &UnknownBag,
     ext_emu: (i64, i64),
     arc_step_60k: i32,
-) -> Option<PathKind> {
+    budget: Budget,
+) -> Option<CustomPath> {
     let cust_geom_bytes = sp_pr_bag
         .entries()
         .iter()
@@ -988,8 +1030,8 @@ fn cust_geom_kind_at_arc_step(
         let body_end = text[body_start..].find("</a:path>")? + body_start;
         subpaths.push((tag, body_start, body_end));
         scan = body_end + "</a:path>".len();
-        if subpaths.len() > CUSTOM_POLYGON_MAX_CONTOURS {
-            return None; // more sub-paths than contours could ever fit.
+        if budget == Budget::Enforced && subpaths.len() > CUSTOM_POLYGON_MAX_CONTOURS {
+            return None; // over budget: let the caller try a coarser step.
         }
     }
     if subpaths.is_empty() {
@@ -1160,12 +1202,14 @@ fn cust_geom_kind_at_arc_step(
                     if cur_len < 2 {
                         pts.truncate(start);
                     } else {
-                        if contours.len() >= CUSTOM_POLYGON_MAX_CONTOURS {
+                        if budget == Budget::Enforced
+                            && contours.len() >= CUSTOM_POLYGON_MAX_CONTOURS
+                        {
                             return None;
                         }
                         #[allow(clippy::cast_possible_truncation)]
                         contours.push(CustomContour {
-                            len: cur_len as u8,
+                            len: cur_len as u32,
                             sub: sub_ix as u8,
                             fill,
                             stroke,
@@ -1281,14 +1325,16 @@ fn cust_geom_kind_at_arc_step(
                 // honest Rect fallback, never an approximated curve.
                 return None;
             }
-            if pts.len() > CUSTOM_POLYGON_MAX_POINTS {
+            if budget == Budget::Enforced && pts.len() > CUSTOM_POLYGON_MAX_POINTS {
                 return None;
             }
         }
         flush!();
     }
 
-    if contours.is_empty() || pts.len() > CUSTOM_POLYGON_MAX_POINTS {
+    if contours.is_empty()
+        || (budget == Budget::Enforced && pts.len() > CUSTOM_POLYGON_MAX_POINTS)
+    {
         return None;
     }
     // A shape whose *only* contour is a 2-vertex line has no AREA -- but
@@ -1333,20 +1379,9 @@ fn cust_geom_kind_at_arc_step(
     // `pts` is already in x100_000 fractions -- converted per point
     // against its own sub-path's box, which is the whole point of
     // `resolve_box` being inside the loop.
-    let mut arr = [(0i32, 0i32); CUSTOM_POLYGON_MAX_POINTS];
-    for (slot, &(_, f)) in arr.iter_mut().zip(pts.iter()) {
-        *slot = f;
-    }
-    let mut carr = [CustomContour::default(); CUSTOM_POLYGON_MAX_CONTOURS];
-    for (slot, &c) in carr.iter_mut().zip(contours.iter()) {
-        *slot = c;
-    }
-    #[allow(clippy::cast_possible_truncation)]
-    let n_contours = contours.len() as u8;
-    Some(PathKind::CustomPolygon {
-        pts: arr,
-        contours: carr,
-        n_contours,
+    Some(CustomPath {
+        pts: pts.iter().map(|&(_, f)| f).collect(),
+        contours,
     })
 }
 
@@ -1618,16 +1653,27 @@ fn read_gd_list(text: &str, section: &str) -> Option<Vec<(String, String)>> {
 /// would be redundant work for the same result. Descends into groups
 /// (a group's children may have their own `prstGeom` independent of the
 /// group's).
+///
+/// Returns **two** tables, both keyed by [`ObjectId`]: the kinds, and the
+/// [`CustomPath`] vertex data for the entries that are
+/// [`PathKind::CustomPolygon`]. They are returned together, rather than
+/// the paths being fetchable separately, because a `CustomPolygon` kind
+/// whose path is missing from the side table paints nothing at all --
+/// returning a pair makes it a compile error to take one and forget the
+/// other.
 #[must_use]
-pub fn slide_path_kinds(tree: &ShapeTree) -> Vec<(ObjectId, PathKind)> {
-    let mut out = Vec::new();
-    collect_kinds(&tree.shapes, &mut out);
-    out
+pub fn slide_path_kinds(
+    tree: &ShapeTree,
+) -> (Vec<(ObjectId, PathKind)>, Vec<(ObjectId, CustomPath)>) {
+    let mut kinds = Vec::new();
+    let mut paths = Vec::new();
+    collect_kinds(&tree.shapes, &mut kinds, &mut paths);
+    (kinds, paths)
 }
 
 /// A `p:spPr`'s own authored extent in EMU, or `(0, 0)` when it declares
 /// no `a:xfrm`/`a:ext` (a placeholder inheriting its box from the
-/// layout/master). `(0, 0)` makes [`cust_geom_kind`]'s own
+/// layout/master). `(0, 0)` makes [`cust_geom_path`]'s own
 /// non-positive-box guard reject the shape, which is the honest outcome:
 /// without an extent there is no coordinate space for guide-valued
 /// points to resolve against.
@@ -1639,7 +1685,11 @@ fn sp_pr_ext_emu(sp_pr: &xenon_model::tree::SpPr) -> (i64, i64) {
         .map_or((0, 0), |e| (e.cx, e.cy))
 }
 
-fn collect_kinds(nodes: &[ShapeNode], out: &mut Vec<(ObjectId, PathKind)>) {
+fn collect_kinds(
+    nodes: &[ShapeNode],
+    out: &mut Vec<(ObjectId, PathKind)>,
+    paths: &mut Vec<(ObjectId, CustomPath)>,
+) {
     for node in nodes {
         match node {
             ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
@@ -1647,15 +1697,17 @@ fn collect_kinds(nodes: &[ShapeNode], out: &mut Vec<(ObjectId, PathKind)>) {
                     // `a:prstGeom` and `a:custGeom` are an ECMA choice
                     // group (one or the other, never both), so the
                     // `or_else` is a true either/or, not a precedence
-                    // rule ([`cust_geom_kind`]'s own doc comment has the
+                    // rule ([`cust_geom_path`]'s own doc comment has the
                     // custom-path slice's full disclosed scope).
-                    if let Some(kind) =
-                        prst_geom_kind(&sp_pr.unknown)
-                            .or_else(|| cust_geom_kind(&sp_pr.unknown, sp_pr_ext_emu(sp_pr)))
-                    {
+                    if let Some(kind) = prst_geom_kind(&sp_pr.unknown) {
                         if kind != PathKind::Rect {
                             out.push((s.id, kind));
                         }
+                    } else if let Some(path) =
+                        cust_geom_path(&sp_pr.unknown, sp_pr_ext_emu(sp_pr))
+                    {
+                        out.push((s.id, PathKind::CustomPolygon { id: s.id }));
+                        paths.push((s.id, path));
                     }
                 }
             }
@@ -1698,16 +1750,19 @@ fn collect_kinds(nodes: &[ShapeNode], out: &mut Vec<(ObjectId, PathKind)>) {
             // circle; this painted the whole square, corners and all.
             ShapeNode::Picture(p) => {
                 if let Some(sp_pr) = &p.sp_pr {
-                    if let Some(kind) = prst_geom_kind(&sp_pr.unknown)
-                        .or_else(|| cust_geom_kind(&sp_pr.unknown, sp_pr_ext_emu(sp_pr)))
-                    {
+                    if let Some(kind) = prst_geom_kind(&sp_pr.unknown) {
                         if kind != PathKind::Rect {
                             out.push((p.id, kind));
                         }
+                    } else if let Some(path) =
+                        cust_geom_path(&sp_pr.unknown, sp_pr_ext_emu(sp_pr))
+                    {
+                        out.push((p.id, PathKind::CustomPolygon { id: p.id }));
+                        paths.push((p.id, path));
                     }
                 }
             }
-            ShapeNode::Group(g) => collect_kinds(&g.children, out),
+            ShapeNode::Group(g) => collect_kinds(&g.children, out, paths),
             ShapeNode::GraphicFrame(_) => {}
         }
     }
@@ -1824,7 +1879,7 @@ fn collect_hidden(nodes: &[ShapeNode], inherited: bool, out: &mut Vec<ObjectId>)
 ///
 /// The non-visual properties element is unmodeled — it lives in the
 /// shape's [`UnknownBag`] verbatim — so this is the same "scan the
-/// already-captured bag entry" technique [`cust_geom_kind`] uses, not a
+/// already-captured bag entry" technique [`cust_geom_path`] uses, not a
 /// general XML parser, and it reuses that function's own quote-aware
 /// [`extract_own_attr`].
 ///
@@ -2936,7 +2991,7 @@ mod tests {
             unknown: UnknownBag::default(),
             at: at(),
         };
-        let kinds = slide_path_kinds(&tree);
+        let (kinds, _custom_paths) = slide_path_kinds(&tree);
         assert_eq!(kinds, vec![(ObjectId::from_key("a#2"), PathKind::Ellipse)]);
     }
 
@@ -2984,7 +3039,7 @@ mod tests {
             unknown: UnknownBag::default(),
             at: at(),
         };
-        let kinds = slide_path_kinds(&tree);
+        let (kinds, _custom_paths) = slide_path_kinds(&tree);
         assert_eq!(
             kinds,
             vec![(
@@ -2995,7 +3050,7 @@ mod tests {
     }
 
     /// [`picture_node`]'s sibling for the `a:custGeom` half of the choice
-    /// group: a picture needs a real `a:ext` for [`cust_geom_kind`] to have
+    /// group: a picture needs a real `a:ext` for [`cust_geom_path`] to have
     /// a coordinate space at all, which `picture_node` deliberately leaves
     /// absent.
     fn picture_node_with_ext(id_key: &str, geom: &[u8], cx: i64, cy: i64) -> ShapeNode {
@@ -3043,7 +3098,7 @@ mod tests {
     ///
     /// A path that *does* declare `w`/`h` is deliberately NOT degenerate
     /// without an extent: since each axis defaults independently
-    /// (`cust_geom_kind_defaults_each_path_box_axis_on_its_own`), a
+    /// (`cust_geom_path_defaults_each_path_box_axis_on_its_own`), a
     /// declared box never consults the extent, and the real fixture's
     /// circle declares `w="1591056" h="1591056"`. An earlier draft of this
     /// test asserted the opposite and failed, correctly.
@@ -3061,7 +3116,7 @@ mod tests {
             unknown: UnknownBag::default(),
             at: at(),
         };
-        let kinds = slide_path_kinds(&tree);
+        let (kinds, _custom_paths) = slide_path_kinds(&tree);
         assert_eq!(
             kinds.len(),
             1,
@@ -3102,7 +3157,7 @@ mod tests {
             unknown: UnknownBag::default(),
             at: at(),
         };
-        assert_eq!(slide_path_kinds(&tree), vec![]);
+        assert_eq!(slide_path_kinds(&tree).0, vec![]);
     }
 
     /// STRUCTURE/ORDER, not just presence: five shapes, five *distinct*
@@ -3131,7 +3186,7 @@ mod tests {
             unknown: UnknownBag::default(),
             at: at(),
         };
-        let kinds = slide_path_kinds(&tree);
+        let (kinds, _custom_paths) = slide_path_kinds(&tree);
         assert_eq!(
             kinds,
             vec![
@@ -3183,7 +3238,7 @@ mod tests {
             unknown: UnknownBag::default(),
             at: at(),
         };
-        let kinds = slide_path_kinds(&tree);
+        let (kinds, _custom_paths) = slide_path_kinds(&tree);
         assert_eq!(
             kinds,
             vec![
@@ -3226,7 +3281,7 @@ mod tests {
             unknown: UnknownBag::default(),
             at: at(),
         };
-        let kinds = slide_path_kinds(&tree);
+        let (kinds, _custom_paths) = slide_path_kinds(&tree);
         assert_eq!(
             kinds,
             vec![
@@ -3584,51 +3639,45 @@ mod tests {
         }
     }
 
-    // -- cust_geom_kind (`a:custGeom` straight-line sub-paths, the
+    // -- cust_geom_path (`a:custGeom` straight-line sub-paths, the
     // aascu layout wedge fixture's own shape of data -- see the
     // function's doc comment for the disclosed v1 scope) --
 
-    /// Unwrap a resolved [`PathKind::CustomPolygon`] into its stored
-    /// x100_000 vertices and its contour table, asserting the table
-    /// exactly partitions the vertex list (a slice that ran past its own
-    /// contour would read a neighbour's points and still "look right").
+    /// Unwrap a resolved [`CustomPath`] into its stored x100_000
+    /// vertices and its contour table, asserting the table exactly
+    /// partitions the vertex list (a slice that ran past its own contour
+    /// would read a neighbour's points and still "look right").
+    ///
+    /// The partition assertion used to be `total <=
+    /// CUSTOM_POLYGON_MAX_POINTS` -- a *capacity* check, which is now
+    /// meaningless because there is no capacity. Equality against the
+    /// real vertex count is the property that was always meant.
     #[track_caller]
     fn unwrap_polygon(
-        kind: Option<PathKind>,
+        path: Option<CustomPath>,
         what: &str,
-    ) -> (
-        [(i32, i32); CUSTOM_POLYGON_MAX_POINTS],
-        Vec<CustomContour>,
-    ) {
-        let Some(PathKind::CustomPolygon {
-            pts,
-            contours,
-            n_contours,
-        }) = kind
-        else {
-            panic!("{what} must resolve to CustomPolygon, got {kind:?}");
+    ) -> (Vec<(i32, i32)>, Vec<CustomContour>) {
+        let Some(CustomPath { pts, contours }) = path else {
+            panic!("{what} must resolve to a CustomPath, got None");
         };
-        let live: Vec<CustomContour> =
-            contours.iter().copied().take(usize::from(n_contours)).collect();
-        assert!(!live.is_empty(), "{what}: a resolved polygon has contours");
-        let total: usize = live.iter().map(|c| usize::from(c.len)).sum();
-        assert!(
-            total <= CUSTOM_POLYGON_MAX_POINTS,
-            "{what}: contour lengths sum past the vertex capacity"
+        assert!(!contours.is_empty(), "{what}: a resolved polygon has contours");
+        let total: usize = contours.iter().map(|c| c.span()).sum();
+        assert_eq!(
+            total,
+            pts.len(),
+            "{what}: the contour table must exactly partition the vertex list"
         );
-        (pts, live)
+        (pts, contours)
     }
 
     /// [`unwrap_polygon`] for the single-contour case, returning just the
     /// vertices and that contour's length.
     #[track_caller]
-    fn unwrap_single(
-        kind: Option<PathKind>,
-        what: &str,
-    ) -> ([(i32, i32); CUSTOM_POLYGON_MAX_POINTS], u8) {
-        let (pts, live) = unwrap_polygon(kind, what);
+    fn unwrap_single(path: Option<CustomPath>, what: &str) -> (Vec<(i32, i32)>, u32) {
+        let (pts, live) = unwrap_polygon(path, what);
         assert_eq!(live.len(), 1, "{what} must resolve to exactly one contour");
-        (pts, live[0].len)
+        let len = live[0].len;
+        (pts, len)
     }
 
     /// The aascu layout's "Freeform 6" pattern: a closed triangle whose
@@ -3636,12 +3685,12 @@ mod tests {
     /// deduplicated, leaving the 3 real vertices, each converted to its
     /// x100_000 path-box fraction.
     #[test]
-    fn cust_geom_kind_reads_a_closed_straight_line_triangle() {
+    fn cust_geom_path_reads_a_closed_straight_line_triangle() {
         let bag = bag_with(
             br#"<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l="0" t="0" r="0" b="0"/><a:pathLst><a:path w="4697" h="367"><a:moveTo><a:pt x="4697" y="0"/></a:moveTo><a:lnTo><a:pt x="4697" y="367"/></a:lnTo><a:lnTo><a:pt x="0" y="218"/></a:lnTo><a:lnTo><a:pt x="4697" y="0"/></a:lnTo><a:close/></a:path></a:pathLst></a:custGeom>"#,
         );
         let (pts, len) = unwrap_single(
-            cust_geom_kind(&bag, (914400, 914400)),
+            cust_geom_path(&bag, (914400, 914400)),
             "a straight-line closed triangle",
         );
         assert_eq!(len, 3, "the final lnTo back onto the start deduplicates");
@@ -3662,12 +3711,12 @@ mod tests {
     /// three painted a solid 42x42 filled square where the PowerPoint
     /// export paints a thin diagonal (7% of the box inked).
     #[test]
-    fn cust_geom_kind_keeps_a_stroked_two_vertex_path_as_a_line() {
+    fn cust_geom_path_keeps_a_stroked_two_vertex_path_as_a_line() {
         let bag = bag_with(
             br#"<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l="0" t="0" r="0" b="0"/><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="10"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
         );
         let (pts, contours) = unwrap_polygon(
-            cust_geom_kind(&bag, (914_400, 914_400)),
+            cust_geom_path(&bag, (914_400, 914_400)),
             "a stroked two-vertex line",
         );
         assert_eq!(contours.len(), 1, "one sub-path, one contour");
@@ -3686,12 +3735,12 @@ mod tests {
     /// `a:close`, last point differs from the first) -- accepted, all 4
     /// authored vertices kept, filled via the implicit close.
     #[test]
-    fn cust_geom_kind_accepts_an_unclosed_path_as_implicitly_closed() {
+    fn cust_geom_path_accepts_an_unclosed_path_as_implicitly_closed() {
         let bag = bag_with(
             br#"<a:custGeom><a:pathLst><a:path w="5760" h="528"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="5760" y="0"/></a:lnTo><a:lnTo><a:pt x="5760" y="528"/></a:lnTo><a:lnTo><a:pt x="48" y="0"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
         );
         let (pts, len) = unwrap_single(
-            cust_geom_kind(&bag, (914400, 914400)),
+            cust_geom_path(&bag, (914400, 914400)),
             "an unclosed straight-line path",
         );
         assert_eq!(len, 4, "no dedup: the last point differs from the first");
@@ -3707,24 +3756,24 @@ mod tests {
     /// unparseable `fill`/`stroke` attribute, and a lone 2-vertex contour
     /// that is not stroked (no area AND no outline). A 2-vertex contour
     /// that IS stroked is a line segment and now resolves -- see
-    /// [`cust_geom_kind_keeps_a_stroked_two_vertex_path_as_a_line`].
+    /// [`cust_geom_path_keeps_a_stroked_two_vertex_path_as_a_line`].
     ///
     /// A missing `<a:path w= h=>` box is deliberately **not** in this
     /// list any more: ECMA marks those attributes optional and every
     /// preset written out as `custGeom` omits them, so an absent box now
     /// falls back to the shape's own extent. See
-    /// `cust_geom_kind_defaults_an_absent_path_box_to_the_shape_extent`.
+    /// `cust_geom_path_defaults_an_absent_path_box_to_the_shape_extent`.
     #[test]
-    fn cust_geom_kind_rejects_out_of_scope_geometry_to_the_rect_fallback() {
+    fn cust_geom_path_rejects_out_of_scope_geometry_to_the_rect_fallback() {
         // `a:arcTo` is no longer out of scope -- see
-        // `cust_geom_kind_sweeps_an_arc_to_onto_its_own_ellipse`. What
+        // `cust_geom_path_sweeps_an_arc_to_onto_its_own_ellipse`. What
         // remains out of scope is any op this walker does not recognise
         // at all, which must fail the shape rather than be skipped.
         let unknown_op = bag_with(
             br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:wobbleTo><a:pt x="5" y="5"/></a:wobbleTo></a:path></a:pathLst></a:custGeom>"#,
         );
         assert_eq!(
-            cust_geom_kind(&unknown_op, (914400, 914400)),
+            cust_geom_path(&unknown_op, (914400, 914400)),
             None,
             "an unrecognised path op fails the shape, never silently skipped"
         );
@@ -3734,7 +3783,7 @@ mod tests {
         let flat_arc = bag_with(
             br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:arcTo wR="0" hR="0" stAng="0" swAng="5400000"/></a:path></a:pathLst></a:custGeom>"#,
         );
-        assert_eq!(cust_geom_kind(&flat_arc, (914400, 914400)), None, "zero radii");
+        assert_eq!(cust_geom_path(&flat_arc, (914400, 914400)), None, "zero radii");
 
         // A curve op whose `<a:pt>` count is wrong fails the shape rather
         // than borrowing the next op's first point -- which would produce
@@ -3743,7 +3792,7 @@ mod tests {
             br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:cubicBezTo><a:pt x="1" y="1"/><a:pt x="2" y="2"/></a:cubicBezTo><a:lnTo><a:pt x="9" y="9"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
         );
         assert_eq!(
-            cust_geom_kind(&short_cubic, (914400, 914400)),
+            cust_geom_path(&short_cubic, (914400, 914400)),
             None,
             "a cubicBezTo with 2 of its 3 points is malformed"
         );
@@ -3762,7 +3811,7 @@ mod tests {
             br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:lnTo><a:pt x="10" y="10"/></a:lnTo><a:close/><a:moveTo><a:pt x="2" y="2"/></a:moveTo><a:lnTo><a:pt x="8" y="2"/></a:lnTo><a:lnTo><a:pt x="8" y="8"/></a:lnTo><a:close/></a:path></a:pathLst></a:custGeom>"#,
         );
         let (_, hole_contours) =
-            unwrap_polygon(cust_geom_kind(&filled_hole, (914400, 914400)), "a hole");
+            unwrap_polygon(cust_geom_path(&filled_hole, (914400, 914400)), "a hole");
         assert_eq!(hole_contours.len(), 2, "outer ring plus hole");
         assert_eq!(
             hole_contours[0].sub, hole_contours[1].sub,
@@ -3778,27 +3827,27 @@ mod tests {
         let bad_fill = bag_with(
             br#"<a:custGeom><a:pathLst><a:path w="10" h="10" fill="sparkle"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:lnTo><a:pt x="0" y="10"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
         );
-        assert_eq!(cust_geom_kind(&bad_fill, (914400, 914400)), None, "unknown fill mode");
+        assert_eq!(cust_geom_path(&bad_fill, (914400, 914400)), None, "unknown fill mode");
         let bad_stroke = bag_with(
             br#"<a:custGeom><a:pathLst><a:path w="10" h="10" stroke="maybe"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:lnTo><a:pt x="0" y="10"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
         );
-        assert_eq!(cust_geom_kind(&bad_stroke, (914400, 914400)), None, "unknown stroke boolean");
+        assert_eq!(cust_geom_path(&bad_stroke, (914400, 914400)), None, "unknown stroke boolean");
 
         // A single 2-vertex contour that cannot be stroked either has
         // neither area nor length: nothing to paint, so the honest `Rect`
         // fallback stands. Its stroked sibling does NOT belong here -- see
-        // `cust_geom_kind_keeps_a_stroked_two_vertex_path_as_a_line`.
+        // `cust_geom_path_keeps_a_stroked_two_vertex_path_as_a_line`.
         let degenerate_unstrokable = bag_with(
             br#"<a:custGeom><a:pathLst><a:path w="10" h="10" stroke="0"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="10"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
         );
         assert_eq!(
-            cust_geom_kind(&degenerate_unstrokable, (914400, 914400)),
+            cust_geom_path(&degenerate_unstrokable, (914400, 914400)),
             None,
             "2 vertices and stroke=\"0\": no area and no outline either"
         );
 
         let no_cust_geom = bag_with(br#"<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>"#);
-        assert_eq!(cust_geom_kind(&no_cust_geom, (914400, 914400)), None, "no custGeom at all");
+        assert_eq!(cust_geom_path(&no_cust_geom, (914400, 914400)), None, "no custGeom at all");
     }
 
     /// Several `<a:path>` ELEMENTS are independent overlays, each with
@@ -3808,16 +3857,16 @@ mod tests {
     /// base, a `darkenLess` face, then a stroke-only edge overlay),
     /// shrunk to triangles.
     ///
-    /// Contrast `cust_geom_kind_rejects_out_of_scope_geometry_to_the_
+    /// Contrast `cust_geom_path_rejects_out_of_scope_geometry_to_the_
     /// rect_fallback`'s `filled_hole` case: two filled contours inside
     /// ONE `<a:path>` mean a hole and are rejected. The nesting level is
     /// the whole distinction, and it is load-bearing.
     #[test]
-    fn cust_geom_kind_reads_independent_sub_paths_as_separate_contours() {
+    fn cust_geom_path_reads_independent_sub_paths_as_separate_contours() {
         let bag = bag_with(
             br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:lnTo><a:pt x="0" y="10"/></a:lnTo><a:close/></a:path><a:path w="10" h="10" fill="darkenLess" stroke="0"><a:moveTo><a:pt x="10" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="10"/></a:lnTo><a:lnTo><a:pt x="0" y="10"/></a:lnTo><a:close/></a:path><a:path w="10" h="10" fill="none"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="10"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
         );
-        let (pts, contours) = unwrap_polygon(cust_geom_kind(&bag, (10, 10)), "a three-sub-path cube");
+        let (pts, contours) = unwrap_polygon(cust_geom_path(&bag, (10, 10)), "a three-sub-path cube");
         assert_eq!(contours.len(), 3, "one contour per <a:path>");
 
         assert_eq!(contours[0].sub, 0);
@@ -3849,7 +3898,7 @@ mod tests {
     /// LibreOffice's own export of that catalogue writes `0`. Matching
     /// only one silently strokes contours that must stay unstroked.
     #[test]
-    fn cust_geom_kind_accepts_both_st_boolean_spellings_of_stroke() {
+    fn cust_geom_path_accepts_both_st_boolean_spellings_of_stroke() {
         let make = |v: &str| {
             let xml = format!(
                 r#"<a:custGeom><a:pathLst><a:path w="10" h="10" stroke="{v}"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:lnTo><a:pt x="0" y="10"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#
@@ -3857,11 +3906,11 @@ mod tests {
             bag_with(xml.as_bytes())
         };
         for off in ["0", "false"] {
-            let (_, c) = unwrap_polygon(cust_geom_kind(&make(off), (10, 10)), off);
+            let (_, c) = unwrap_polygon(cust_geom_path(&make(off), (10, 10)), off);
             assert!(!c[0].stroke, "stroke=\"{off}\" must suppress the outline");
         }
         for on in ["1", "true"] {
-            let (_, c) = unwrap_polygon(cust_geom_kind(&make(on), (10, 10)), on);
+            let (_, c) = unwrap_polygon(cust_geom_path(&make(on), (10, 10)), on);
             assert!(c[0].stroke, "stroke=\"{on}\" must keep the outline");
         }
     }
@@ -3872,11 +3921,11 @@ mod tests {
     /// `bevel`'s and `cube`'s edge overlays are exactly this (six and
     /// three `moveTo`s respectively, all unfilled).
     #[test]
-    fn cust_geom_kind_reads_several_unfilled_contours_in_one_sub_path() {
+    fn cust_geom_path_reads_several_unfilled_contours_in_one_sub_path() {
         let bag = bag_with(
             br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:lnTo><a:pt x="0" y="10"/></a:lnTo><a:close/></a:path><a:path w="10" h="10" fill="none"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:moveTo><a:pt x="0" y="10"/></a:moveTo><a:lnTo><a:pt x="10" y="10"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
         );
-        let (_, contours) = unwrap_polygon(cust_geom_kind(&bag, (10, 10)), "a bevel-style overlay");
+        let (_, contours) = unwrap_polygon(cust_geom_path(&bag, (10, 10)), "a bevel-style overlay");
         assert_eq!(contours.len(), 3, "1 filled + 2 unfilled edge lines");
         assert_eq!(contours[1].sub, 1);
         assert_eq!(contours[2].sub, 1, "both edge lines belong to sub-path 1");
@@ -4020,16 +4069,16 @@ mod tests {
     /// swapped, `t` off by one step, the elevation applied to a cubic)
     /// lands visibly off it.
     #[test]
-    fn cust_geom_kind_flattens_a_cubic_bezier_into_measured_chords() {
+    fn cust_geom_path_flattens_a_cubic_bezier_into_measured_chords() {
         // p0 (0,0) -> p3 (1000,1000), bulging through (0,552)/(448,1000).
         let bag = bag_with(
             br#"<a:custGeom><a:pathLst><a:path w="1000" h="1000"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:cubicBezTo><a:pt x="0" y="552"/><a:pt x="448" y="1000"/><a:pt x="1000" y="1000"/></a:cubicBezTo><a:close/></a:path></a:pathLst></a:custGeom>"#,
         );
-        let (pts, contours) = unwrap_polygon(cust_geom_kind(&bag, (1000, 1000)), "a cubic");
+        let (pts, contours) = unwrap_polygon(cust_geom_path(&bag, (1000, 1000)), "a cubic");
         assert_eq!(contours.len(), 1);
         let n = usize::try_from(CUSTOM_CURVE_CHORDS).expect("positive");
         assert_eq!(
-            usize::from(contours[0].len),
+            contours[0].span(),
             1 + n,
             "the moveTo start plus one vertex per chord"
         );
@@ -4080,13 +4129,13 @@ mod tests {
     /// the arc geometry itself. (The fractions asserted below are
     /// unchanged by the scaling -- they are fractions of the box.)
     #[test]
-    fn cust_geom_kind_sweeps_an_arc_to_onto_its_own_ellipse() {
+    fn cust_geom_path_sweeps_an_arc_to_onto_its_own_ellipse() {
         let bag = bag_with(
             br#"<a:custGeom><a:pathLst><a:path w="200000" h="200000"><a:moveTo><a:pt x="200000" y="100000"/></a:moveTo><a:arcTo wR="100000" hR="100000" stAng="0" swAng="5400000"/><a:close/></a:path></a:pathLst></a:custGeom>"#,
         );
-        let (pts, contours) = unwrap_polygon(cust_geom_kind(&bag, (200_000, 200_000)), "a quarter arc");
+        let (pts, contours) = unwrap_polygon(cust_geom_path(&bag, (200_000, 200_000)), "a quarter arc");
         assert_eq!(contours.len(), 1);
-        let n = usize::from(contours[0].len);
+        let n = contours[0].span();
         assert!(n > 3, "a 90 degree sweep flattens to several chords, got {n}");
         assert_eq!(pts[0], (100_000, 50_000), "the authored start point");
         assert_eq!(
@@ -4121,9 +4170,9 @@ mod tests {
         let bag = bag_with(
             br#"<a:custGeom><a:pathLst><a:path w="1200" h="900"><a:moveTo><a:pt x="0" y="900"/></a:moveTo><a:quadBezTo><a:pt x="600" y="-300"/><a:pt x="1200" y="900"/></a:quadBezTo><a:close/></a:path></a:pathLst></a:custGeom>"#,
         );
-        let (pts, contours) = unwrap_polygon(cust_geom_kind(&bag, (1200, 900)), "a quadratic");
+        let (pts, contours) = unwrap_polygon(cust_geom_path(&bag, (1200, 900)), "a quadratic");
         let n = i128::from(CUSTOM_CURVE_CHORDS);
-        assert_eq!(usize::from(contours[0].len), 1 + usize::try_from(n).expect("positive"));
+        assert_eq!(contours[0].span(), 1 + usize::try_from(n).expect("positive"));
 
         // Exact integer quadratic Bernstein, scaled the same way the
         // producer scales: value * 100_000 / box, half-away-from-zero.
@@ -4157,12 +4206,12 @@ mod tests {
     /// found by looking at the render, not by any test, which is why this
     /// one exists.
     #[test]
-    fn cust_geom_kind_reads_each_sub_paths_own_coordinate_box() {
+    fn cust_geom_path_reads_each_sub_paths_own_coordinate_box() {
         let bag = bag_with(
             br#"<a:custGeom><a:avLst/><a:gdLst/><a:pathLst><a:path w="1" h="1" stroke="0"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="1" y="0"/></a:lnTo><a:lnTo><a:pt x="1" y="1"/></a:lnTo><a:lnTo><a:pt x="0" y="1"/></a:lnTo><a:close/></a:path><a:path w="8" h="8" fill="none"><a:moveTo><a:pt x="1" y="0"/></a:moveTo><a:lnTo><a:pt x="1" y="8"/></a:lnTo><a:moveTo><a:pt x="0" y="1"/></a:moveTo><a:lnTo><a:pt x="8" y="1"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
         );
         let (pts, contours) = unwrap_polygon(
-            cust_geom_kind(&bag, (914_400, 914_400)),
+            cust_geom_path(&bag, (914_400, 914_400)),
             "flowChartInternalStorage",
         );
         assert_eq!(contours.len(), 3, "the body plus two divider lines");
@@ -4198,12 +4247,12 @@ mod tests {
     /// all six `accent*Callout*` shapes, and the census-predicted count
     /// came in at 90 instead of 96 until it was fixed.
     #[test]
-    fn cust_geom_kind_treats_an_ln_to_after_a_close_as_a_new_contour() {
+    fn cust_geom_path_treats_an_ln_to_after_a_close_as_a_new_contour() {
         let bag = bag_with(
             br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:lnTo><a:pt x="0" y="10"/></a:lnTo><a:close/></a:path><a:path w="10" h="10" fill="none"><a:moveTo><a:pt x="2" y="2"/></a:moveTo><a:close/><a:lnTo><a:pt x="8" y="8"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
         );
         let (pts, contours) =
-            unwrap_polygon(cust_geom_kind(&bag, (10, 10)), "an accent callout's bar");
+            unwrap_polygon(cust_geom_path(&bag, (10, 10)), "an accent callout's bar");
         assert_eq!(
             contours.len(),
             2,
@@ -4223,16 +4272,21 @@ mod tests {
     /// so it is dropped rather than failing the shape or contributing a
     /// 1-vertex contour a slice could later read past.
     #[test]
-    fn cust_geom_kind_drops_a_contour_that_paints_nothing() {
+    fn cust_geom_path_drops_a_contour_that_paints_nothing() {
         let bag = bag_with(
             br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:lnTo><a:pt x="0" y="10"/></a:lnTo><a:close/><a:moveTo><a:pt x="5" y="5"/></a:moveTo></a:path></a:pathLst></a:custGeom>"#,
         );
-        let (pts, contours) = unwrap_polygon(cust_geom_kind(&bag, (10, 10)), "a trailing bare moveTo");
+        let (pts, contours) = unwrap_polygon(cust_geom_path(&bag, (10, 10)), "a trailing bare moveTo");
         assert_eq!(contours.len(), 1, "the bare moveTo contributes no contour");
         assert_eq!(contours[0].len, 3);
+        // Was `pts[3] == (0, 0)`: with a fixed 128-entry array the only
+        // way to say "no orphan vertex" was that the next slot still held
+        // its zero padding. The vertex list is a `Vec` now, so the length
+        // says it directly -- and says it more strongly, since a 3-entry
+        // `Vec` cannot carry an orphan at all.
         assert_eq!(
-            pts[3],
-            (0, 0),
+            pts.len(),
+            3,
             "and leaves no orphan vertex behind it in the point list"
         );
     }
@@ -4249,12 +4303,12 @@ mod tests {
     /// (800,600), (200,600) -- i.e. 0/100000, 100000/0, 80000/100000,
     /// 20000/100000 as x100_000 fractions.
     #[test]
-    fn cust_geom_kind_resolves_a_preset_written_out_with_guide_coordinates() {
+    fn cust_geom_path_resolves_a_preset_written_out_with_guide_coordinates() {
         let bag = bag_with(
             br#"<a:custGeom><a:avLst/><a:gdLst><a:gd name="x2" fmla="*/ w 4 5"/><a:gd name="x3" fmla="*/ w 1 5"/></a:gdLst><a:pathLst><a:path><a:moveTo><a:pt x="l" y="t"/></a:moveTo><a:lnTo><a:pt x="r" y="t"/></a:lnTo><a:lnTo><a:pt x="x2" y="b"/></a:lnTo><a:lnTo><a:pt x="x3" y="b"/></a:lnTo><a:close/></a:path></a:pathLst></a:custGeom>"#,
         );
         let (pts, len) = unwrap_single(
-            cust_geom_kind(&bag, (1000, 600)),
+            cust_geom_path(&bag, (1000, 600)),
             "guide-valued custGeom",
         );
         assert_eq!(len, 4, "four vertices");
@@ -4270,12 +4324,12 @@ mod tests {
     /// shape. With literal coordinates spanning a 10x10 box inside a
     /// 10x10 shape, the fractions are the full range.
     #[test]
-    fn cust_geom_kind_defaults_an_absent_path_box_to_the_shape_extent() {
+    fn cust_geom_path_defaults_an_absent_path_box_to_the_shape_extent() {
         let bag = bag_with(
             br#"<a:custGeom><a:pathLst><a:path><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:lnTo><a:pt x="0" y="10"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
         );
         let (pts, len) = unwrap_single(
-            cust_geom_kind(&bag, (10, 10)),
+            cust_geom_path(&bag, (10, 10)),
             "an absent path box falling back to the shape extent",
         );
         assert_eq!(len, 3);
@@ -4284,7 +4338,7 @@ mod tests {
         assert_eq!(pts[2], (0, 100_000));
         // With no extent to fall back to there is no coordinate space at
         // all, so the shape honestly degrades instead of dividing by zero.
-        assert_eq!(cust_geom_kind(&bag, (0, 0)), None);
+        assert_eq!(cust_geom_path(&bag, (0, 0)), None);
     }
 
     /// **`w` and `h` default independently.** One declared axis must
@@ -4298,13 +4352,13 @@ mod tests {
     /// drawing to `y="1146416"` inside a shape 567103 EMU tall. Losing
     /// the `h` drew it 2.02x too long.
     #[test]
-    fn cust_geom_kind_defaults_each_path_box_axis_on_its_own() {
+    fn cust_geom_path_defaults_each_path_box_axis_on_its_own() {
         // `h` declared, `w` absent: y must divide by 200 (declared), x by
         // 10 (the shape's own width).
         let h_only = bag_with(
             br#"<a:custGeom><a:pathLst><a:path h="200"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="100"/></a:lnTo><a:lnTo><a:pt x="0" y="200"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
         );
-        let (pts, len) = unwrap_single(cust_geom_kind(&h_only, (10, 20)), "h declared, w absent");
+        let (pts, len) = unwrap_single(cust_geom_path(&h_only, (10, 20)), "h declared, w absent");
         assert_eq!(len, 3);
         assert_eq!(pts[0], (0, 0));
         assert_eq!(
@@ -4318,7 +4372,7 @@ mod tests {
         let w_only = bag_with(
             br#"<a:custGeom><a:pathLst><a:path w="200"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="100" y="10"/></a:lnTo><a:lnTo><a:pt x="200" y="0"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
         );
-        let (pts, len) = unwrap_single(cust_geom_kind(&w_only, (20, 10)), "w declared, h absent");
+        let (pts, len) = unwrap_single(cust_geom_path(&w_only, (20, 10)), "w declared, h absent");
         assert_eq!(len, 3);
         assert_eq!(
             pts[1],
@@ -4331,16 +4385,16 @@ mod tests {
     /// and a shape's own authored `avLst` value must drive the result --
     /// this is what makes adjustable presets adjustable.
     #[test]
-    fn cust_geom_kind_feeds_av_lst_adjustments_into_the_gd_list() {
+    fn cust_geom_path_feeds_av_lst_adjustments_into_the_gd_list() {
         let make = |adj: &str| {
             let xml = format!(
                 r#"<a:custGeom><a:avLst><a:gd name="adj" fmla="val {adj}"/></a:avLst><a:gdLst><a:gd name="x1" fmla="*/ w adj 100000"/></a:gdLst><a:pathLst><a:path><a:moveTo><a:pt x="l" y="t"/></a:moveTo><a:lnTo><a:pt x="x1" y="t"/></a:lnTo><a:lnTo><a:pt x="l" y="b"/></a:lnTo><a:close/></a:path></a:pathLst></a:custGeom>"#
             );
             bag_with(xml.as_bytes())
         };
-        let (pts, _) = unwrap_single(cust_geom_kind(&make("25000"), (1000, 600)), "adj 25000");
+        let (pts, _) = unwrap_single(cust_geom_path(&make("25000"), (1000, 600)), "adj 25000");
         assert_eq!(pts[1], (25_000, 0), "adj=25000 -> x1 = w/4");
-        let (pts, _) = unwrap_single(cust_geom_kind(&make("75000"), (1000, 600)), "adj 75000");
+        let (pts, _) = unwrap_single(cust_geom_path(&make("75000"), (1000, 600)), "adj 75000");
         assert_eq!(pts[1], (75_000, 0), "adj=75000 -> x1 = 3w/4");
     }
 
@@ -4356,11 +4410,11 @@ mod tests {
     /// not which op triggers it, and a made-up op reaches the identical
     /// `_ => None` arm a future unimplemented one would.
     #[test]
-    fn cust_geom_kind_falls_back_when_a_guide_formula_is_unsupported() {
+    fn cust_geom_path_falls_back_when_a_guide_formula_is_unsupported() {
         let bag = bag_with(
             br#"<a:custGeom><a:gdLst><a:gd name="ang" fmla="wobble w h"/><a:gd name="x1" fmla="*/ w 1 2"/></a:gdLst><a:pathLst><a:path><a:moveTo><a:pt x="l" y="t"/></a:moveTo><a:lnTo><a:pt x="x1" y="t"/></a:lnTo><a:lnTo><a:pt x="l" y="b"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
         );
-        assert_eq!(cust_geom_kind(&bag, (1000, 600)), None);
+        assert_eq!(cust_geom_path(&bag, (1000, 600)), None);
 
         // `at2` in particular must now RESOLVE, so this test cannot
         // quietly go back to passing for the old reason.
@@ -4368,7 +4422,7 @@ mod tests {
             br#"<a:custGeom><a:gdLst><a:gd name="ang" fmla="at2 w h"/><a:gd name="x1" fmla="*/ w 1 2"/></a:gdLst><a:pathLst><a:path><a:moveTo><a:pt x="l" y="t"/></a:moveTo><a:lnTo><a:pt x="x1" y="t"/></a:lnTo><a:lnTo><a:pt x="l" y="b"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
         );
         assert!(
-            cust_geom_kind(&at2_bag, (1000, 600)).is_some(),
+            cust_geom_path(&at2_bag, (1000, 600)).is_some(),
             "at2 is implemented; only a genuinely unknown op fails the shape"
         );
     }
@@ -4376,11 +4430,11 @@ mod tests {
     /// A point naming a guide nothing defines resolves nothing -- never
     /// zero, which would silently drag a vertex to the shape's corner.
     #[test]
-    fn cust_geom_kind_rejects_an_undefined_guide_name() {
+    fn cust_geom_path_rejects_an_undefined_guide_name() {
         let bag = bag_with(
             br#"<a:custGeom><a:pathLst><a:path><a:moveTo><a:pt x="l" y="t"/></a:moveTo><a:lnTo><a:pt x="nosuchguide" y="t"/></a:lnTo><a:lnTo><a:pt x="l" y="b"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
         );
-        assert_eq!(cust_geom_kind(&bag, (1000, 600)), None);
+        assert_eq!(cust_geom_path(&bag, (1000, 600)), None);
     }
 
     /// `slide_path_kinds` picks a custGeom polygon up through the same
@@ -4413,12 +4467,21 @@ mod tests {
             unknown: UnknownBag::default(),
             at: at(),
         };
-        let kinds = slide_path_kinds(&tree);
+        let (kinds, custom_paths) = slide_path_kinds(&tree);
         assert_eq!(kinds.len(), 2);
         assert_eq!(kinds[0], (ObjectId::from_key("g#1"), PathKind::Ellipse));
         let (id, kind) = kinds[1];
         assert_eq!(id, ObjectId::from_key("g#2"));
-        let (pts, len) = unwrap_single(Some(kind), "a group member's custGeom");
+        assert_eq!(
+            kind,
+            PathKind::CustomPolygon { id },
+            "a custGeom shape's kind is a key into the side table, and the              key is the shape's own id"
+        );
+        let path = custom_paths
+            .iter()
+            .find(|(k, _)| *k == id)
+            .map(|(_, p)| p.clone());
+        let (pts, len) = unwrap_single(path, "a group member's custGeom");
         assert_eq!(len, 3);
         assert_eq!(
             &pts[..3],

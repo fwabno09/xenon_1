@@ -5837,6 +5837,7 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
             &resolved.scene,
             &fills,
             &kinds,
+            &resolved.custom_paths,
             &strokes,
             &resolved.widths,
             &resolved.styles,
@@ -6509,6 +6510,7 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
             &resolved.scene,
             &fills,
             &kinds,
+            &resolved.custom_paths,
             &strokes,
             &resolved.widths,
             &resolved.styles,
@@ -7480,6 +7482,7 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
             &resolved.scene,
             &fills,
             &kinds,
+            &resolved.custom_paths,
             &strokes,
             &resolved.widths,
             &resolved.styles,
@@ -10973,37 +10976,55 @@ fn b9_guide_evaluator_resolves_the_predicted_custom_polygons_on_cshapes() {
     let names = slide_part_names(&package);
     let tree = lift_part_tree(&bytes, &names[0]);
 
-    let kinds = xenon_core::shape_kind::slide_path_kinds(&tree);
+    let (kinds, custom_paths) = xenon_core::shape_kind::slide_path_kinds(&tree);
     let polygons = kinds
         .iter()
         .filter(|(_, k)| matches!(k, xenon_raster::scene::PathKind::CustomPolygon { .. }))
         .count();
     assert_eq!(
-        polygons, 171,
-        "171 of this file's 186 `a:custGeom` shapes resolve to a real \
-         outline. The 15 that do not are ALL bounded by the two declared \
-         vertex/contour capacities and by nothing else, which was \
-         measured rather than assumed: raising \
-         CUSTOM_POLYGON_MAX_POINTS/CUSTOM_POLYGON_MAX_CONTOURS from \
-         128/11 to 250/24 takes this count to 178, and raising them \
-         further to 255/60 leaves it at 178 -- so 10 sit between the two \
-         bounds and the last 8 need more than 255 vertices, which is the \
-         out-of-line vertex storage this fixed-capacity `Copy` \
-         representation cannot express at all. No shape is held back by \
-         an unimplemented op or an unresolvable guide name any more.\n\
+        polygons, 181,
+        "181 of this file's 186 `a:custGeom` shapes resolve to a real \
+         outline. PowerPoint draws all 186, so 186 is the target and 5 is \
+         the remaining shortfall -- named exactly below, because a \
+         ratchet whose gap is unattributed stops being evidence.\n\
          \n\
-         168 -> 171 was one explained step: a single `<a:path>` of \
-         `moveTo` + `lnTo` that is STROKED is a line segment, not a \
-         degenerate fill, so it no longer takes the `Rect` fallback: \
-         `line`, `lineInv` and `straightConnector1`, which had each \
-         been painting a solid filled square over PowerPoint's own \
-         thin diagonal. An unstroked one has neither area nor outline \
-         and still falls back.\n\
+         171 -> 181 is the out-of-line vertex storage: the vertices moved \
+         from a fixed inline array in `PathKind` to an `ObjectId`-keyed \
+         `CustomPath` side table, so no shape is refused for being too \
+         complex any more.\n\
+         \n\
+         **The previous comment here mis-attributed the gap, and the \
+         correction is worth keeping.** It claimed all 15 unresolved \
+         shapes were bounded by the two declared capacities `and by \
+         nothing else`, inferring that from raising the caps to 255/60 \
+         (which took the count to 178). Removing the bound entirely \
+         resolves only 10 of the 15, not all 15: the cap was never what \
+         held the other 5 back. Raising a cap cannot distinguish `needs \
+         more room` from `fails for another reason at any size`, so the \
+         inference was not available from that experiment.\n\
+         \n\
+         The 5 that remain are ALL `a:arcTo` resolution failures, in two \
+         groups, and none of them involve the vertex budget:\n\
+         * `round2SameRect` and `round2DiagRect` author `adj2 = 0`, which \
+           drives their corner radius guide to 0, so `<a:arcTo wR=0 \
+           hR=0>`. A zero-radius arc is simply an unrounded corner -- it \
+           contributes no vertices and the path continues -- but \
+           `cust_geom_path` treats an empty arc as a degenerate shape and \
+           rejects the WHOLE path rather than the single op.\n\
+         * `circularArrow`, `leftCircularArrow` and \
+           `leftRightCircularArrow` take their radii from the `rw1`/`rh1`/\
+           `rw2`/`rh2` guide chain, which does not resolve, so the same \
+           whole-shape rejection fires.\n\
+         \n\
+         Both are `a:arcTo` defects, not storage defects, and both are \
+         out of scope for the side-table change that produced 181.\n\
          \n\
          Getting here from the previous 110 was: `a:arcTo` (the largest  \
-         block), the `at2` guide op, the `wd32` built-in, and routing a \
+         block), the `at2` guide op, the `wd32` built-in, routing a \
          multi-contour filled sub-path through the nonzero-winding fill \
-         so a hole stays a hole."
+         so a hole stays a hole, and treating a stroked single `moveTo` \
+         + `lnTo` path as the line segment it is rather than a \
+         degenerate fill."
     );
 
     // Every resolved polygon must be a real polygon: every contour within
@@ -11011,26 +11032,27 @@ fn b9_guide_evaluator_resolves_the_predicted_custom_polygons_on_cshapes() {
     // never the degenerate all-zero vertex list an unresolved guide would
     // produce.
     for (_, k) in &kinds {
-        let (Some((pts, n)), Some((contours, n_contours))) =
-            (k.custom_polygon_local_points(), k.custom_polygon_contours())
-        else {
+        let (Some(pts), Some(contours)) = (
+            k.custom_polygon_local_points(&custom_paths),
+            k.custom_polygon_contours(&custom_paths),
+        ) else {
             continue;
         };
+        let (n, n_contours) = (pts.len(), contours.len());
         assert!(
-            (1..=xenon_raster::scene::CUSTOM_POLYGON_MAX_CONTOURS).contains(&n_contours),
-            "{n_contours} contours is outside the supported range"
+            n_contours >= 1,
+            "a resolved polygon has at least one contour"
         );
         let total: usize = contours
             .iter()
-            .take(n_contours)
-            .map(|c| usize::from(c.len))
+            .map(|c| c.span())
             .sum();
         assert_eq!(
             total, n,
             "the contour table must exactly partition the point list -- a \
              mismatch means a contour slice would read another's vertices"
         );
-        for c in contours.iter().take(n_contours) {
+        for c in contours.iter() {
             assert!(
                 c.len >= 2,
                 "a contour with {} vertices paints nothing and must have \
