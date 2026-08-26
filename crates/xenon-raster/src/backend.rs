@@ -1714,7 +1714,7 @@ fn polygon_path(points: &[(f32, f32)]) -> Option<tiny_skia::Path> {
 /// `PathBuilder` counterpart) — `None` on an empty/degenerate path
 /// (e.g. a space character's glyph, which legitimately has zero contours;
 /// `tiny_skia::PathBuilder::finish` itself returns `None` for that case).
-fn glyph_sk_path(path: &GlyphPath) -> Option<tiny_skia::Path> {
+pub(crate) fn glyph_sk_path(path: &GlyphPath) -> Option<tiny_skia::Path> {
     let mut pb = PathBuilder::new();
     for cmd in &path.commands {
         match *cmd {

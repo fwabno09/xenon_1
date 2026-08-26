@@ -598,6 +598,7 @@ fn decode_paintable_image(
     raw_bytes: &[u8],
     crop: ImageCrop,
     scale_fx: i64,
+    metafile_faces: &dyn crate::wmf::WmfFaces,
 ) -> Option<ImagePaint> {
     crate::image::decode_png(raw_bytes)
         .or_else(|| crate::image::decode_jpeg(raw_bytes))
@@ -609,7 +610,16 @@ fn decode_paintable_image(
         // TIFF reaching the `sniff_metafile` fallback below would paint
         // the deterministic hatch placeholder instead of the real photo.
         .or_else(|| crate::image::decode_tiff(raw_bytes))
-        .or_else(|| crate::wmf::decode_wmf(raw_bytes))
+        // The caller's own face resolver reaches the WMF decoder
+        // here, and this is the ONLY place a decoded metafile's
+        // pixels are ever produced -- so whatever decides that a
+        // metafile is paintable elsewhere (`xenon_core::render`'s own
+        // ActiveX-control gate calls `decode_wmf` a second time, to
+        // decide whether to place the shape at all) must be handed
+        // the same resolver, or the two would disagree and a control
+        // whose label the gate could paint would land on the hatch
+        // placeholder instead.
+        .or_else(|| crate::wmf::decode_wmf(raw_bytes, metafile_faces))
         .map(|mut img| {
             img.tile_px = crop
                 .tile
@@ -800,6 +810,16 @@ fn paint_scene(
     soft_edges: &[(ObjectId, SoftEdgePaint)],
     path_gradients: &[(ObjectId, PathGradient)],
     background_gradient: Option<&LinearGradient>,
+    // How an embedded WMF's own `META_CREATEFONTINDIRECT` face
+    // names resolve to real font bytes
+    // (`crate::wmf::WmfFaces`). This crate bundles no fonts, so a
+    // metafile carrying a text record can only be painted with a
+    // resolver the caller supplies; the narrower
+    // `render_scene_png_with_*` entry points, which have no font
+    // parameter of their own to derive one from, pass
+    // `crate::wmf::NoFaces` and therefore leave such a metafile on
+    // the hatch placeholder.
+    metafile_faces: &dyn crate::wmf::WmfFaces,
 ) -> Result<RgbaBuf, RasterError> {
     let w = px_dimension(resolved.slide_w_emu, scale_fx).ok_or(RasterError::InvalidDimensions)?;
     let h = px_dimension(resolved.slide_h_emu, scale_fx).ok_or(RasterError::InvalidDimensions)?;
@@ -978,7 +998,9 @@ fn paint_scene(
             let preview = images
                 .iter()
                 .find(|(id, _, _)| *id == src.id)
-                .and_then(|(_, raw_bytes, crop)| decode_paintable_image(raw_bytes, *crop, scale_fx));
+                .and_then(|(_, raw_bytes, crop)| {
+                    decode_paintable_image(raw_bytes, *crop, scale_fx, metafile_faces)
+                });
             match &preview {
                 Some(image) => backend.fill_quad_image(&quad, image),
                 None => backend.fill_quad_image(&quad, &crate::placeholder::ole_object_placeholder()),
@@ -1069,7 +1091,9 @@ fn paint_scene(
         let image = images
             .iter()
             .find(|(id, _, _)| *id == src.id)
-            .and_then(|(_, raw_bytes, crop)| decode_paintable_image(raw_bytes, *crop, scale_fx));
+            .and_then(|(_, raw_bytes, crop)| {
+                    decode_paintable_image(raw_bytes, *crop, scale_fx, metafile_faces)
+                });
         // Outer drop shadow (`a:outerShdw`): painted immediately BEFORE
         // this shape's own image/fill/stroke, so the opaque shape covers
         // the ring stack's inner half — PowerPoint-equivalent occlusion
@@ -3065,6 +3089,7 @@ fn render_scene_png_core(
         &[],
         &[],
         None,
+        &crate::wmf::NoFaces,
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -3111,6 +3136,7 @@ fn render_scene_jpeg_core(
         &[],
         &[],
         None,
+        &crate::wmf::NoFaces,
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
 }
@@ -3181,6 +3207,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         &[],
         &[],
         None,
+        &crate::wmf::NoFaces,
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -3230,6 +3257,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         &[],
         &[],
         None,
+        &crate::wmf::NoFaces,
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
 }
@@ -3336,6 +3364,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         &[],
         &[],
         None,
+        &crate::wmf::NoFaces,
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -3389,6 +3418,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         &[],
         &[],
         None,
+        &crate::wmf::NoFaces,
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
 }
@@ -3451,6 +3481,13 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
     soft_edges: &[(ObjectId, SoftEdgePaint)],
     path_gradients: &[(ObjectId, PathGradient)],
     background_gradient: Option<&LinearGradient>,
+    // The WMF face resolver `paint_scene` needs to paint an embedded
+    // metafile's own `META_EXTTEXTOUT` (see that parameter's own
+    // comment). Only the two widest entry points expose it: they are the
+    // ones a caller with real font machinery -- `xenon_core::render` --
+    // actually uses, and it must agree with whatever that caller uses to
+    // decide a metafile is paintable at all.
+    metafile_faces: &dyn crate::wmf::WmfFaces,
 ) -> Result<Vec<u8>, RasterError> {
     let buf = paint_scene(
         resolved,
@@ -3475,6 +3512,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         soft_edges,
         path_gradients,
         background_gradient,
+        metafile_faces,
     )?;
     encode_png(buf.width, buf.height, &buf.pixels)
 }
@@ -3508,6 +3546,13 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
     soft_edges: &[(ObjectId, SoftEdgePaint)],
     path_gradients: &[(ObjectId, PathGradient)],
     background_gradient: Option<&LinearGradient>,
+    // The WMF face resolver `paint_scene` needs to paint an embedded
+    // metafile's own `META_EXTTEXTOUT` (see that parameter's own
+    // comment). Only the two widest entry points expose it: they are the
+    // ones a caller with real font machinery -- `xenon_core::render` --
+    // actually uses, and it must agree with whatever that caller uses to
+    // decide a metafile is paintable at all.
+    metafile_faces: &dyn crate::wmf::WmfFaces,
 ) -> Result<Vec<u8>, RasterError> {
     let buf = paint_scene(
         resolved,
@@ -3532,6 +3577,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         soft_edges,
         path_gradients,
         background_gradient,
+        metafile_faces,
     )?;
     encode_jpeg(buf.width, buf.height, &buf.pixels)
 }
@@ -8013,6 +8059,7 @@ mod tests {
                 &[],
                 &[],
                 None,
+                &crate::wmf::NoFaces,
             )
             .expect("renders with a shadow");
         let decode = |bytes: &[u8]| -> Vec<u8> {
@@ -8165,6 +8212,7 @@ mod tests {
                     &[],
                     &[],
                     None,
+                    &crate::wmf::NoFaces,
                 )
                 .expect("renders");
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes.as_slice()));
@@ -8279,6 +8327,7 @@ mod tests {
                     soft_edges,
                     &[],
                     None,
+                    &crate::wmf::NoFaces,
                 )
                 .expect("renders");
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes.as_slice()));
@@ -8393,6 +8442,7 @@ mod tests {
                 &[(id, SoftEdgePaint { rad_emu })],
                 &[],
                 None,
+                &crate::wmf::NoFaces,
             )
             .expect("renders");
         let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes.as_slice()));
@@ -8472,6 +8522,7 @@ mod tests {
                 soft_edges,
                 &[],
                 None,
+                &crate::wmf::NoFaces,
             )
             .expect("renders")
         };
