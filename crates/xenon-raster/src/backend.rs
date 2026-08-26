@@ -329,6 +329,57 @@ pub struct GlyphRunPaint {
     /// a continuing same-line run inherits it through the shared baseline
     /// it is handed, so it is never double-applied within one line.
     pub line_top_offset_emu: i64,
+    /// Paint this run on the baseline **already computed for a different
+    /// [`Self::line_index`] of the same shape**, instead of deriving one
+    /// from this entry's own `line_index`/[`Self::sz_centipt`]/
+    /// [`Self::line_top_offset_emu`]. `None` for every ordinary text run
+    /// — byte-identical to this type's pre-override behavior — and
+    /// `Some(n)` only for a mark that must sit on a real line's baseline
+    /// *without* joining that line's own pen flow.
+    ///
+    /// **The one producer today is `a:buChar` bullets**
+    /// (`xenon_core::render::build_glyph_runs`'s own bullet pass). A
+    /// bullet deliberately carries a synthetic `line_index` one past its
+    /// shape's own highest real one, so `crate::render`'s own
+    /// "consecutive entries sharing a `line_index` continue one pen" rule
+    /// can never fire between a bullet and the text it marks (see
+    /// [`Self::line_index`], and that pass's own doc comment for the
+    /// sideways-shifted-body-text regression the synthetic index exists
+    /// to avoid). That index used to be paid for by solving
+    /// [`crate::render::paint_glyph_run`]'s own `(line_index + 1) *
+    /// sz_emu + line_top_offset_emu` baseline formula backwards in exact
+    /// EMU — which does **not** reproduce the painter's own arithmetic,
+    /// because the painter evaluates that formula in *integer device
+    /// pixels*: its own `ppem` is an already-rounded
+    /// `emu_to_px_scaled(sz_emu, scale_fx)`. The exact-EMU solve and the
+    /// rounded-pixel evaluation drift apart by `(bullet_line_index -
+    /// text_line_index) * (round(ppem) - ppem)` — an error that grows
+    /// with how many lines the shape has, because the bullet's own
+    /// synthetic index does. Measured on `Test_Examples/pptx/
+    /// poi_aptia.pptx` slide 3 (20pt text: a true 26.667px em rounded to
+    /// 27, nine lines between the bullet's own index and its text's) it
+    /// seated every bullet a full 3px below the baseline of the line it
+    /// marked, where a real PowerPoint export of that same slide seats
+    /// the mark's own ink within a pixel of the text's. Naming the line
+    /// to *share* a baseline with, rather than re-deriving one, drops the
+    /// multiply-by-a-synthetic-index entirely, so it cannot drift at any
+    /// scale — and needs no render scale on the producing side, which
+    /// `xenon_core`'s own scale-independent resolve pass does not have.
+    ///
+    /// Resolved by `crate::render`'s own paint loop rather than by
+    /// [`crate::render::paint_glyph_run`] itself: the loop already
+    /// records the baseline each line actually painted at, and feeds the
+    /// named one back in through the very same `shared_baseline_y`
+    /// parameter a continuing same-line run arrives on. That shares the
+    /// *baseline* without sharing the *pen* — precisely the asymmetry a
+    /// bullet needs, and the reason this is a line reference rather than
+    /// a second pre-solved offset. A reference to a line that has not
+    /// painted yet (or does not exist at all) falls back to the ordinary
+    /// formula rather than failing, the same "degrade, don't panic"
+    /// posture every other resolver-absence case in this crate takes;
+    /// producers append bullets after every real run of their own shape,
+    /// so in practice the named line is always already recorded.
+    pub baseline_from_line_index: Option<u32>,
     /// Every glyph, in shaped (visual) order, EMU-space advances/offsets
     /// (`xenon_layout::shape::ShapedGlyph::to_emu`).
     pub glyphs: Vec<ShapedGlyphEmu>,

@@ -1505,10 +1505,37 @@ fn paint_scene(
         let mut pen_x: Option<f32> = None;
         let mut baseline_y: Option<f32> = None;
         let mut current_line: Option<u32> = None;
+        // Every line's own *actually painted* baseline, in paint order --
+        // what a `GlyphRunPaint::baseline_from_line_index` entry resolves
+        // against (that field's own doc comment has the full account, and
+        // the real bullet-drift defect it exists to fix). Rebuilt per
+        // shape, and recorded only for the entry that *starts* a line: a
+        // continuing same-line entry paints on the baseline already
+        // recorded for that line, so re-recording it would be redundant,
+        // never different.
+        let mut line_baselines: Vec<(u32, f32)> = Vec::new();
         for (_, run) in glyph_runs.iter().filter(|(id, _)| *id == src.id) {
             let same_line = current_line == Some(run.line_index);
             let start_pen_x = if same_line { pen_x } else { None };
-            let shared_baseline_y = if same_line { baseline_y } else { None };
+            // A continuing same-line run inherits this line's own pen
+            // *and* its baseline. A `baseline_from_line_index` run
+            // inherits only the BASELINE -- it still starts its own pen
+            // from its own `line_start_offset_emu` (`start_pen_x` stays
+            // `None` above, since it is not the same line) -- which is
+            // exactly the asymmetry a bullet mark needs: seated on the
+            // text's own baseline, never dragged along the text's own pen.
+            // An unrecorded/absent reference falls through to `None`, i.e.
+            // `paint_glyph_run`'s own ordinary baseline formula.
+            let shared_baseline_y = if same_line {
+                baseline_y
+            } else {
+                run.baseline_from_line_index.and_then(|line| {
+                    line_baselines
+                        .iter()
+                        .find(|(index, _)| *index == line)
+                        .map(|&(_, painted)| painted)
+                })
+            };
             let (ending_pen_x, used_baseline_y) = paint_glyph_run(
                 &mut backend,
                 quad_px,
@@ -1518,6 +1545,17 @@ fn paint_scene(
                 start_pen_x,
                 shared_baseline_y,
             );
+            // `sz_centipt > 0` deliberately: a degenerate-size run makes
+            // `paint_glyph_run` bail before it ever computes a baseline,
+            // handing back a `0.0` placeholder rather than a real one
+            // (that function's own degenerate-`ppem` early return). Never
+            // record that -- a mark referencing it would otherwise be
+            // seated at the shape's own top edge instead of falling back
+            // to the ordinary formula, which is the honest answer when the
+            // line it names never really painted.
+            if !same_line && run.sz_centipt > 0 {
+                line_baselines.push((run.line_index, used_baseline_y));
+            }
             pen_x = Some(ending_pen_x);
             baseline_y = Some(used_baseline_y);
             current_line = Some(run.line_index);
@@ -4577,6 +4615,7 @@ mod tests {
             baseline_shift_pct1000: 0,
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
+            baseline_from_line_index: None,
             glyphs: vec![glyph],
             shadow: None,
         };
@@ -4706,6 +4745,7 @@ mod tests {
             baseline_shift_pct1000: 0,
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
+            baseline_from_line_index: None,
             // Six glyphs, not one: a single glyph's own modest advance
             // (~1 em) can coincidentally still overlap the rotated AABB's
             // own margin even under the old axis-aligned bug (`quad_px[0]`
@@ -4824,6 +4864,7 @@ mod tests {
             baseline_shift_pct1000: 0,
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
+            baseline_from_line_index: None,
             glyphs: vec![glyph],
             shadow: None,
         };
@@ -4914,6 +4955,7 @@ mod tests {
             baseline_shift_pct1000: 0,
             line_start_offset_emu,
             line_top_offset_emu: 0,
+            baseline_from_line_index: None,
             glyphs: vec![glyph],
             shadow: None,
         };
@@ -5009,6 +5051,7 @@ mod tests {
             baseline_shift_pct1000: 0,
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
+            baseline_from_line_index: None,
             glyphs: vec![glyph],
             shadow: None,
         };
@@ -5119,6 +5162,7 @@ mod tests {
             baseline_shift_pct1000: 0,
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
+            baseline_from_line_index: None,
             glyphs: vec![glyph],
             shadow: None,
         };
@@ -5195,6 +5239,7 @@ mod tests {
             baseline_shift_pct1000: 0,
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
+            baseline_from_line_index: None,
             glyphs: vec![glyph],
             shadow: None,
         };
@@ -5292,6 +5337,7 @@ mod tests {
             baseline_shift_pct1000: 0,
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
+            baseline_from_line_index: None,
             glyphs: vec![glyph],
             shadow: None,
         };
@@ -5408,6 +5454,7 @@ mod tests {
             baseline_shift_pct1000: 0,
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
+            baseline_from_line_index: None,
             glyphs: vec![glyph_at(small_sz_centipt)],
             shadow: None,
         };
@@ -5423,6 +5470,7 @@ mod tests {
             baseline_shift_pct1000: 0,
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
+            baseline_from_line_index: None,
             glyphs: vec![glyph_at(large_sz_centipt)],
             shadow: None,
         };
@@ -5486,6 +5534,197 @@ mod tests {
         );
     }
 
+    /// The pre-existing `a:buChar` baseline drift [`GlyphRunPaint::
+    /// baseline_from_line_index`]'s own doc comment records, reproduced at
+    /// exactly the arithmetic that produced it on `Test_Examples/pptx/
+    /// poi_aptia.pptx` slide 3, and pinned here so it cannot come back.
+    ///
+    /// `xenon_core::render::build_glyph_runs` gives every bullet a
+    /// synthetic `line_index` one past its own shape's highest, then used
+    /// to solve this module's own `(line_index + 1) * sz_emu +
+    /// line_top_offset_emu` baseline formula backwards **in exact EMU** so
+    /// the mark would land back on its own paragraph's real baseline. That
+    /// solve does not survive this module's own arithmetic, which runs in
+    /// *integer device pixels*: at `sz="2000"` a true em is
+    /// `254000 / 9525 = 26.667px`, painted at a rounded `27`, so each one
+    /// of the nine `line_index` steps between the mark and its own text
+    /// contributes a third of a pixel of drift -- a full 3px by the time
+    /// the mark paints, unmissable beside the text it is meant to mark,
+    /// and growing with the shape's own line count because the synthetic
+    /// index does. Naming the line to share a baseline with drops that
+    /// multiply entirely, so the mark lands on the line's own *painted*
+    /// baseline whatever the scale rounds to.
+    ///
+    /// **Both halves are asserted**, because sharing the baseline must not
+    /// also share the pen -- that is the sideways-shifted-body-text
+    /// regression the synthetic `line_index` exists to avoid in the first
+    /// place. The mark must land on the referenced line's own baseline
+    /// *and* still start from its own `line_start_offset_emu`.
+    #[test]
+    fn a_baseline_from_line_index_run_shares_that_lines_painted_baseline_but_not_its_pen() {
+        const SZ_CENTIPT: i32 = 2000; // 20pt -- a 26.667px em, painted at 27
+        const SZ_EMU: i64 = SZ_CENTIPT as i64 * 127;
+        // The mark's own synthetic line, and the real line it marks --
+        // nine steps apart, exactly as on the real fixture.
+        const TEXT_LINE: u32 = 0;
+        const MARK_LINE: u32 = 9;
+        // 120px, comfortably clear of the reference glyph's own ~27px
+        // advance, so "started from its own offset" and "inherited the
+        // reference line's own ending pen" cannot be confused.
+        const MARK_START_EMU: i64 = 1_143_000;
+
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 2_857_500, // 300px
+            slide_h_emu: 1_905_000, // 200px
+            shapes: vec![shape("a#1", (0, 0), (2_857_500, 1_905_000))],
+            notes: vec![],
+        };
+        let (upem, _glyph_count) =
+            crate::glyph::font_summary(font_test_data::AHEM).expect("Ahem parses");
+        let glyph = xenon_layout::shape::ShapedGlyphEmu {
+            glyph_id: 0,
+            x_advance: xenon_layout::shape::advance_to_emu(
+                i64::from(upem),
+                i64::from(SZ_CENTIPT),
+                upem,
+            ),
+            y_advance: 0,
+            x_offset: 0,
+            y_offset: 0,
+        };
+        let run = |line_index: u32,
+                   line_start_offset_emu: i64,
+                   line_top_offset_emu: i64,
+                   baseline_from_line_index: Option<u32>| GlyphRunPaint {
+            line_index,
+            sz_centipt: SZ_CENTIPT,
+            color: Rgba8::BLACK,
+            bold: false,
+            italic: false,
+            font_bytes: None,
+            underline: TextDecoration::None,
+            strike: TextDecoration::None,
+            baseline_shift_pct1000: 0,
+            line_start_offset_emu,
+            line_top_offset_emu,
+            baseline_from_line_index,
+            glyphs: vec![glyph],
+            shadow: None,
+        };
+        let text = run(TEXT_LINE, 0, 0, None);
+        // Precisely what the old bullet pass produced: the exact-EMU solve
+        // of the painter's own formula for this mark's own synthetic line.
+        let solved_top_offset_emu =
+            (i64::from(TEXT_LINE) + 1) * SZ_EMU - (i64::from(MARK_LINE) + 1) * SZ_EMU;
+        let mark = run(
+            MARK_LINE,
+            MARK_START_EMU,
+            solved_top_offset_emu,
+            Some(TEXT_LINE),
+        );
+        let drifted = run(MARK_LINE, MARK_START_EMU, solved_top_offset_emu, None);
+
+        let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
+                &resolved,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                entries,
+                font_test_data::AHEM,
+            )
+            .expect("renders")
+        };
+        let decode = |png_bytes: &[u8]| -> (u32, u32, Vec<u8>) {
+            let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            let info = reader.next_frame(&mut buf).expect("decode frame");
+            (info.width, info.height, buf)
+        };
+        let bottom_in_columns = |png_bytes: &[u8], x_start: u32, x_end: u32| -> Option<u32> {
+            let (width, height, buf) = decode(png_bytes);
+            (1..height.saturating_sub(1)).rev().find(|&y| {
+                (x_start.max(1)..x_end.min(width.saturating_sub(1)))
+                    .any(|x| buf[((y * width + x) * 4) as usize] < 200)
+            })
+        };
+        let leftmost_column = |png_bytes: &[u8]| -> Option<u32> {
+            let (width, height, buf) = decode(png_bytes);
+            (1..width.saturating_sub(1)).find(|&x| {
+                (1..height.saturating_sub(1)).any(|y| buf[((y * width + x) * 4) as usize] < 200)
+            })
+        };
+
+        // The real line's own painted baseline, measured off its own ink.
+        let text_only = render_with(&[(id, text.clone())]);
+        let text_bottom = bottom_in_columns(&text_only, 0, 60).expect("the text line paints");
+
+        // The mark, painted alongside it, measured in its OWN columns.
+        let with_mark = render_with(&[(id, text.clone()), (id, mark)]);
+        let mark_bottom =
+            bottom_in_columns(&with_mark, 110, 300).expect("the mark paints in its own columns");
+
+        assert_eq!(
+            mark_bottom, text_bottom,
+            "a `baseline_from_line_index` mark must paint on the referenced \
+             line's own PAINTED baseline: got {mark_bottom}, expected \
+             {text_bottom}"
+        );
+
+        // The discriminating half: the identical entry without the
+        // reference still drifts, so the assertion above is really pinning
+        // the fix and not merely restating arithmetic that already agreed.
+        let with_drift = render_with(&[(id, text.clone()), (id, drifted)]);
+        let drifted_bottom = bottom_in_columns(&with_drift, 110, 300)
+            .expect("the unreferenced mark paints in its own columns");
+        assert!(
+            drifted_bottom > text_bottom,
+            "the exact-EMU solve alone must still land the mark off the \
+             text's own baseline -- if it does not, this test no longer \
+             discriminates: drifted_bottom={drifted_bottom} \
+             text_bottom={text_bottom}"
+        );
+
+        // ...and the mark must still start from its own offset, never from
+        // the referenced line's own ending pen.
+        let text_left = leftmost_column(&text_only).expect("the text line paints");
+        let mark_left = leftmost_column(&with_mark).expect("something paints");
+        assert_eq!(
+            mark_left, text_left,
+            "sharing a baseline must not move the referenced line itself"
+        );
+        let mark_own_left = {
+            let (width, height, buf) = decode(&with_mark);
+            (110..width.saturating_sub(1))
+                .find(|&x| {
+                    (1..height.saturating_sub(1))
+                        .any(|y| buf[((y * width + x) * 4) as usize] < 200)
+                })
+                .expect("the mark paints in its own columns")
+        };
+        // Calibrated against the reference line's own ink rather than
+        // against the raw pen position: `text_left` is where this exact
+        // glyph's own ink begins for a pen at 0 (Ahem's own left side
+        // bearing), so the same glyph drawn from a pen at
+        // `MARK_START_EMU` must begin exactly that far right of it.
+        let expected_left = u32::try_from(emu_to_px_scaled(MARK_START_EMU, SCALE_FX_ONE))
+            .expect("in range")
+            + text_left;
+        assert!(
+            mark_own_left.abs_diff(expected_left) <= 1,
+            "the mark must start from its own line_start_offset_emu, not \
+             from the referenced line's own ending pen: \
+             mark_own_left={mark_own_left} expected_left={expected_left}"
+        );
+    }
+
     /// The whole-pipeline discriminating test for gap #2's faux-**bold**
     /// painting (`docs/PROGRESS.md`'s "sixty-second run" detection-only
     /// entry, now wired): [`GlyphRunPaint::bold`] reaching the real
@@ -5530,6 +5769,7 @@ mod tests {
             baseline_shift_pct1000: 0,
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
+            baseline_from_line_index: None,
             glyphs: vec![glyph],
             shadow: None,
         };
@@ -5628,6 +5868,7 @@ mod tests {
             baseline_shift_pct1000: 0,
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
+            baseline_from_line_index: None,
             glyphs: vec![glyph],
             shadow,
         };
@@ -5726,6 +5967,7 @@ mod tests {
             baseline_shift_pct1000: 0,
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
+            baseline_from_line_index: None,
             glyphs: vec![glyph],
             shadow: Some(shadow),
         };
@@ -5817,6 +6059,7 @@ mod tests {
             baseline_shift_pct1000: 0,
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
+            baseline_from_line_index: None,
             glyphs: vec![glyph],
             shadow: None,
         };
@@ -5964,6 +6207,7 @@ mod tests {
             baseline_shift_pct1000: 0,
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
+            baseline_from_line_index: None,
             glyphs: vec![glyph_for(font_bytes.unwrap_or(font_test_data::AHEM))],
             shadow: None,
         };
@@ -6092,6 +6336,7 @@ mod tests {
             baseline_shift_pct1000: 0,
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
+            baseline_from_line_index: None,
             glyphs: vec![glyph],
             shadow: None,
         };
@@ -6183,6 +6428,7 @@ mod tests {
             baseline_shift_pct1000: 0,
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
+            baseline_from_line_index: None,
             glyphs: vec![glyph],
             shadow: None,
         };
@@ -6257,6 +6503,7 @@ mod tests {
             baseline_shift_pct1000: 0,
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
+            baseline_from_line_index: None,
             glyphs: vec![glyph],
             shadow: None,
         };
@@ -6336,6 +6583,7 @@ mod tests {
             baseline_shift_pct1000: 0,
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
+            baseline_from_line_index: None,
             glyphs: vec![glyph],
             shadow: None,
         };
@@ -6462,6 +6710,7 @@ mod tests {
             baseline_shift_pct1000: 0,
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
+            baseline_from_line_index: None,
             glyphs: vec![glyph],
             shadow: None,
         };
@@ -6576,6 +6825,7 @@ mod tests {
             baseline_shift_pct1000,
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
+            baseline_from_line_index: None,
             glyphs: vec![glyph],
             shadow: None,
         };
@@ -6674,6 +6924,7 @@ mod tests {
             baseline_shift_pct1000: 0,
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
+            baseline_from_line_index: None,
             glyphs: vec![glyph],
             shadow: None,
         };
