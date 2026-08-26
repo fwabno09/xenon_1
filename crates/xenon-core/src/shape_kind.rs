@@ -2151,9 +2151,10 @@ mod tests {
     /// table-URI frame whose `a:tbl` has zero `a:gridCol` entries, a
     /// table-URI frame with no `a:graphic` bag entry at all (no `a:tbl` to
     /// find), a chart, and a malformed table nested inside a group --
-    /// interleaved with an ordinary shape. Only the two malformed frames
-    /// (top-level and nested) may come back; the real table and the chart
-    /// must both be excluded.
+    /// interleaved with an ordinary shape. Only the three malformed frames
+    /// (the two top-level ones -- zero-gridCol and no-bag-at-all -- plus
+    /// the one nested in a group) may come back; the real table and the
+    /// chart must both be excluded.
     #[test]
     fn slide_malformed_table_frame_ids_recognizes_only_broken_table_uri_frames_including_nested_in_groups()
     {

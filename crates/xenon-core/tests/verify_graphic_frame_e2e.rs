@@ -113,21 +113,14 @@ const OTHER_MEMBERS: &[&str] = &[
 /// One `p:graphicFrame` (`p:cNvPr id="2"`) naming `uri` as its
 /// `a:graphicData@uri`, positioned at a real, exact `a:xfrm` -- the one
 /// shape on this slide, so every `unsupported-feature` diagnostic in the
-/// report can only be about it. No `a:graphic` child beyond `a:graphicData`
-/// itself is authored -- this reader's own classifier
-/// (`slide_unrecognized_graphic_frames`) never looks past the `uri`
-/// attribute, so a chart's real `c:chart r:id` child is deliberately
-/// omitted rather than fabricating a relationship this test does not need.
-fn slide_with_one_graphic_frame(uri: &str) -> String {
-    slide_with_one_graphic_frame_and_inner(uri, "")
-}
-
-/// [`slide_with_one_graphic_frame`]'s own generalization: `inner` is
-/// `a:graphicData`'s own child markup (e.g. a real `a:tbl`), authored
-/// verbatim between open/close tags instead of the self-closed element the
-/// bare-URI case uses. An empty `inner` reproduces
-/// [`slide_with_one_graphic_frame`]'s exact original markup byte-for-byte
-/// (self-closed, no behavior change for any existing caller).
+/// report can only be about it. `inner` is `a:graphicData`'s own child
+/// markup (e.g. a real `a:tbl`), authored verbatim between open/close
+/// tags; an empty `inner` self-closes `a:graphicData` instead (no
+/// `a:graphic` child at all beyond the bare `uri` attribute) -- the shape
+/// every chart/foreign-URI case below needs, since this reader's own
+/// classifier (`slide_unrecognized_graphic_frames`) never looks past that
+/// one attribute, so a chart's real `c:chart r:id` child is deliberately
+/// omitted rather than fabricating a relationship those cases don't need.
 fn slide_with_one_graphic_frame_and_inner(uri: &str, inner: &str) -> String {
     let graphic_data = if inner.is_empty() {
         format!(r#"<a:graphicData uri="{uri}"/>"#)
@@ -175,10 +168,10 @@ fn build_pptx_with_one_graphic_frame(uri: &str) -> Vec<u8> {
     build_pptx_with_one_graphic_frame_and_inner(uri, "")
 }
 
-/// [`build_pptx_with_one_graphic_frame`]'s own generalization, using
-/// [`slide_with_one_graphic_frame_and_inner`] instead of
-/// [`slide_with_one_graphic_frame`] -- see that function's own doc comment
-/// for why an empty `inner` is byte-identical to the non-generalized form.
+/// [`build_pptx_with_one_graphic_frame`]'s own generalization: threads
+/// `inner` through to [`slide_with_one_graphic_frame_and_inner`] -- see
+/// that function's own doc comment for what `inner` means and why an
+/// empty one is byte-identical to the non-generalized form.
 fn build_pptx_with_one_graphic_frame_and_inner(uri: &str, inner: &str) -> Vec<u8> {
     let src = repo_root()
         .join("tools")
