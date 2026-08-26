@@ -3849,7 +3849,10 @@ mod tests {
     ///
     /// This report is also the honest scope line in machine-readable
     /// form: all three oracle sections `not_run` with a real reason, never
-    /// a fabricated `ran`; `fontset_fp` still `"unset"`. `document.sha256`
+    /// a fabricated `ran`; `fontset_fp` is now the real FONT-REQ-1/
+    /// LR-REQ-26 fingerprint (`crate::fonts::engine_only_fontset_fingerprint`),
+    /// pinned below exactly as computed, not `"unset"` any more.
+    /// `document.sha256`
     /// is the real IO-REQ-23 fingerprint of this fixture's own input
     /// bytes -- independently recomputed here via a fresh `sha2::Sha256`
     /// call over the same bytes `open_real_fixture` reads (not just
@@ -3880,7 +3883,7 @@ mod tests {
             format!(
                 concat!(
                     r#"{{"report_version":"0.1","engine":"0.1.0","#,
-                    r#""determinism_envelope":{{"engine":"0.1.0","fontset_fp":"unset","#,
+                    r#""determinism_envelope":{{"engine":"0.1.0","fontset_fp":"25e7ae2bcdc3e280837a7414d53e2e2dfbd3f55d6ca2d2b0d4d70e92dddb164e","#,
                     r#""coverage_version":"0.1","tolerances_version":"unset"}},"#,
                     r#""document":{{"slide_count":1,"kind":"pptx","sha256":"{expected_sha256}"}},"#,
                     r#""summary":{{"errors":0,"warnings":0,"infos":1,"abstentions":0,"truncated":false}},"#,

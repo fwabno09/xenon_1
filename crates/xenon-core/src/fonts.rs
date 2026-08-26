@@ -118,16 +118,19 @@
 //! `UNIMPLEMENTED_CLASSES` doc comment claimed "no fontset-fingerprint/
 //! substitution computation exists anywhere in this workspace" to justify
 //! leaving `DiagnosticClass::FontSubstitution` permanently undetected —
-//! true of the FONT-A1 *fingerprint* (still `"unset"`,
-//! `DeterminismEnvelope::fontset_fp`) but not of *substitution*: this
+//! true of the FONT-A1 *fingerprint* at the time (`DeterminismEnvelope::
+//! fontset_fp` was hardcoded `"unset"`; now wired for real via
+//! [`engine_only_fontset_fingerprint`], added in a later round -- see that
+//! function's own doc comment) but not of *substitution*: this
 //! very module's own [`family_for_typeface`] has been a real,
 //! wired-into-rendering substitution computation since `font-intake-003`,
 //! landed several rounds before that stale claim was last written.
 //! [`typeface_substitution`] is the small, honest seam between the two —
 //! it answers "did this run's own resolution differ from what was
 //! requested" directly from [`family_for_typeface`]'s existing table,
-//! with no new resolution logic and no dependency on the still-missing
-//! fingerprint, cmap union index, or general font-byte parsing. See its
+//! with no new resolution logic and no dependency on the fingerprint,
+//! cmap union index, or general font-byte parsing (the latter two remain
+//! genuinely missing). See its
 //! own doc comment for the exact scope (bundled-only; host fonts are a
 //! disclosed narrowing) and `xenon_core::verify::detect_font_substitution`
 //! for the wired detector.
@@ -1345,6 +1348,43 @@ impl FontSet {
     }
 }
 
+/// SPEC-16 FONT-REQ-1's own requirement, verbatim: "Every conformance
+/// result records the FontSet fingerprint (LR-REQ-26)." Computed for real
+/// against this engine's own canonical `engine-only` FontSet
+/// ([`FontSet::default_engine_only`]) and cached for the life of the
+/// process (`OnceLock`, the same posture [`host_fonts_enabled`] and
+/// [`host_font_index`] already use for process-scoped, environment-
+/// independent state): the answer depends on nothing but this build's own
+/// sixteen compiled-in bundled Croscore font files
+/// ([`engine_bundled_candidates`]), which can never change mid-process, so
+/// recomputing a fresh SHA-256 over several megabytes of embedded font
+/// bytes on every call to this function's one real caller
+/// (`xenon_core::verify::verify_package_cancellable`, once per `verify()`)
+/// would be pure waste for an answer that is always identical.
+///
+/// **Closes a real, previously-stale documentation gap, not a new design
+/// decision.** [`FontSet::fingerprint`]/`compute_fingerprint` have computed
+/// a real, independently-tested LR-REQ-26 fingerprint since the
+/// [`FontSet`] type itself landed (see
+/// `fingerprint_is_deterministic_for_the_same_engine_only_set` and its
+/// neighboring tests below, all pre-existing). Despite that, this module's
+/// own doc comment and three separate doc comments in
+/// `xenon_core::verify` kept claiming `DeterminismEnvelope::fontset_fp`
+/// "stays" hardcoded `"unset"` because "no fontset-fingerprint ...
+/// computation exists anywhere in this workspace" — true the day that
+/// sentence was first written, false from the moment `FontSet::fingerprint`
+/// landed a few rounds later, and never corrected since (the exact same
+/// "conflated, stale claim" bug class `detect_font_substitution`'s own doc
+/// comment already found and fixed once for the *substitution* half of
+/// that identical sentence). This function, and its call site in
+/// `xenon_core::verify::verify_package_cancellable`, is the actual wiring
+/// those comments described as permanently missing.
+#[must_use]
+pub fn engine_only_fontset_fingerprint() -> &'static str {
+    static FP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    FP.get_or_init(|| FontSet::default_engine_only().fingerprint)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -2098,6 +2138,45 @@ mod tests {
             fake_candidate("Restricted", FontSource::Embedded, Some(FS_TYPE_RESTRICTED));
         let with_restricted = FontSet::build(&[restricted], false, &[]);
         assert_eq!(baseline.fingerprint, with_restricted.fingerprint);
+    }
+
+    // -- engine_only_fontset_fingerprint (FONT-REQ-1/LR-REQ-26) --
+
+    /// FONT-REQ-1/LR-REQ-26: the cached accessor must equal a fully
+    /// independent, uncached `FontSet::default_engine_only()` computation
+    /// -- proving the cache wrapper does not silently drift from (or
+    /// freeze a stale copy of) what a fresh build actually computes.
+    #[test]
+    fn engine_only_fontset_fingerprint_matches_a_fresh_uncached_build() {
+        let fresh = FontSet::default_engine_only().fingerprint;
+        assert_eq!(engine_only_fontset_fingerprint(), fresh.as_str());
+    }
+
+    /// FONT-REQ-1/LR-REQ-26: a real SHA-256 hex fingerprint, not the
+    /// long-hardcoded `"unset"` placeholder this function replaces at its
+    /// one real call site (`xenon_core::verify::verify_package_cancellable`):
+    /// exactly 64 lowercase hex characters.
+    #[test]
+    fn engine_only_fontset_fingerprint_is_a_real_lowercase_sha256_hex_string() {
+        let fp = engine_only_fontset_fingerprint();
+        assert_ne!(fp, "unset");
+        assert_eq!(fp.len(), 64, "fingerprint: {fp:?}");
+        assert!(
+            fp.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+            "fingerprint must be lowercase hex only: {fp:?}"
+        );
+    }
+
+    /// FONT-REQ-1/LR-REQ-26: the `OnceLock` cache must hand back the
+    /// *same* string on every call within one process -- not merely an
+    /// equal-by-value one (`&'static str` from the same backing
+    /// allocation each time).
+    #[test]
+    fn engine_only_fontset_fingerprint_is_stable_across_repeated_calls() {
+        let a = engine_only_fontset_fingerprint();
+        let b = engine_only_fontset_fingerprint();
+        assert_eq!(a, b);
+        assert!(std::ptr::eq(a, b), "OnceLock must cache, not recompute");
     }
 
     // -- FontSet::resolve (LR-REQ-27/LR-REQ-28 partial) --
