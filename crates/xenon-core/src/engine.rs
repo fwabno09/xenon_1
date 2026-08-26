@@ -2276,6 +2276,7 @@ impl Engine {
             &self.current,
             &inventory.members,
             &opc_limits,
+            &inventory.comment,
             &mut || match token.check("serialize.zip") {
                 Ok(()) => true,
                 Err(err) => {

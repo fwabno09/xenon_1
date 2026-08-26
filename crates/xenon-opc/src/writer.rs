@@ -17,7 +17,15 @@
 //!   - member order: exactly the order given (IO-REQ-9 / IO-INV-5 —
 //!     original slots, then any new parts in document order; this module
 //!     does not reorder);
-//!   - archive comment: none.
+//!   - archive comment: none by default (`write_zip`), but the pinned
+//!     table's own second clause — "original comment preserved on
+//!     round-trip" — is honored by [`write_zip_with_comment`] and, through
+//!     it, [`reserialize_unedited`]/[`reserialize_unedited_cancellable`]:
+//!     the comment `container::read_inventory` captured on the way in
+//!     (`PartInventory::comment`) is written back out verbatim on the way
+//!     out, the same "the bytes are already on hand, so keep them" posture
+//!     `IO-REQ-24`'s own "extra fields... original extras on raw members
+//!     preserved verbatim" pin already applies one level down.
 //!
 //! `write_zip` is method-agnostic: callers decide per member whether the
 //! bytes are an untouched raw copy (`IO-REQ-6`/`IO-REQ-7` clean-part rule —
@@ -108,6 +116,17 @@ pub enum WriteError {
     /// comment for why this crate cannot know them and how a caller
     /// recovers the real structured record instead of this generic marker.
     Cancelled,
+    /// [`write_zip_with_comment`]'s `comment` argument exceeds the classic
+    /// EOCD comment-length field's 16-bit range. Unreachable through
+    /// [`reserialize_unedited`]/[`reserialize_unedited_cancellable`] in
+    /// practice — the comment they pass through comes from
+    /// `container::read_inventory`'s own capture, which is already clamped
+    /// to a declared `u16` length (see `container.rs`'s
+    /// `capture_eocd_comment`) — but a defensive, typed refusal rather than
+    /// a silent truncation for any other caller of the public function.
+    CommentTooLong {
+        len: usize,
+    },
 }
 
 impl From<ContainerError> for WriteError {
@@ -126,6 +145,9 @@ impl core::fmt::Display for WriteError {
                 write!(f, "ZIP64 required but not supported: {detail}")
             }
             WriteError::Cancelled => write!(f, "cancelled: poll callback returned false"),
+            WriteError::CommentTooLong { len } => {
+                write!(f, "archive comment too long ({len} bytes, max 65535)")
+            }
         }
     }
 }
@@ -262,9 +284,24 @@ fn classic_u32_field(v: u64) -> u32 {
 }
 
 /// Assemble a ZIP/OPC container from `members`, in exactly the given order,
-/// under the SPEC-03 pinned writer settings. See module docs for the field
-/// pins, including the ZIP64 per-field rules. This is the whole IO-A7
-/// "assembly" step (`ZipWriter::fixed_settings` in the spec's pseudocode).
+/// under the SPEC-03 pinned writer settings, with no archive comment (the
+/// pinned table's "none" default for freshly-assembled output — there is no
+/// "original" here for the "preserved on round-trip" half of that row to
+/// apply to). See module docs for the field pins, including the ZIP64
+/// per-field rules. Every direct caller in this workspace today constructs
+/// `members` from scratch or from a mix of raw and freshly-compressed
+/// content with no single originating archive, so `&[]` is the only
+/// meaningful comment for this entry point — [`write_zip_with_comment`] is
+/// the one that carries an original comment forward.
+pub fn write_zip(members: &[RawMember]) -> Result<Vec<u8>, WriteError> {
+    write_zip_with_comment(members, &[])
+}
+
+/// [`write_zip`] with an explicit archive comment (SPEC-03 "ZIP writer
+/// settings (pinned table)": archive comment row, "original comment
+/// preserved on round-trip") — the whole IO-A7 "assembly" step
+/// (`ZipWriter::fixed_settings` in the spec's pseudocode) plus that one
+/// pinned field `write_zip` itself always leaves empty.
 ///
 /// ZIP64 records are emitted only for the specific field(s) that actually
 /// overflow a classic 16/32-bit slot (member count, a member's size(s), a
@@ -273,7 +310,17 @@ fn classic_u32_field(v: u64) -> u32 {
 /// otherwise-ZIP64 archive. A package that stays under every classic limit
 /// takes none of these branches, so its output bytes are unchanged from
 /// the pre-ZIP64 writer.
-pub fn write_zip(members: &[RawMember]) -> Result<Vec<u8>, WriteError> {
+///
+/// # Errors
+/// [`WriteError::CommentTooLong`] if `comment` exceeds the classic EOCD
+/// comment-length field's 16-bit range (65,535 bytes) — see that variant's
+/// own doc comment for why this cannot happen through the round-trip path.
+pub fn write_zip_with_comment(members: &[RawMember], comment: &[u8]) -> Result<Vec<u8>, WriteError> {
+    if comment.len() > usize::from(u16::MAX) {
+        return Err(WriteError::CommentTooLong {
+            len: comment.len(),
+        });
+    }
     let mut out = Vec::new();
     let mut local_header_offsets: Vec<u64> = Vec::with_capacity(members.len());
 
@@ -417,16 +464,25 @@ pub fn write_zip(members: &[RawMember]) -> Result<Vec<u8>, WriteError> {
     out.extend_from_slice(&eocd_entries_field.to_le_bytes()); // entries, total
     out.extend_from_slice(&classic_u32_field(cd_size).to_le_bytes());
     out.extend_from_slice(&classic_u32_field(cd_start).to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes()); // archive comment length: none
+    // Archive comment: `write_zip`'s `&[]` writes the classic "none" pin;
+    // `write_zip_with_comment`'s caller-supplied bytes (already bounds-
+    // checked above) are the pinned table's "original comment preserved on
+    // round-trip" half.
+    out.extend_from_slice(&(comment.len() as u16).to_le_bytes());
+    out.extend_from_slice(comment);
 
     Ok(out)
 }
 
 /// The round-trip skeleton's end-to-end path: every member of `entries` is
 /// read back as raw (still-compressed) bytes — never decompressed and
-/// recompressed — and reassembled with `write_zip`. This is the "no parts
-/// are dirty" case of IO-A7's plan (every slot takes the `Emit::Raw` arm);
-/// dirty-part rewriting is model-level future work, not this skeleton.
+/// recompressed — and reassembled with `write_zip_with_comment`, carrying
+/// `comment` (typically a `PartInventory::comment` captured by the matching
+/// `container::read_inventory` call) forward verbatim — SPEC-03's "ZIP
+/// writer settings (pinned table)" archive-comment row, "original comment
+/// preserved on round-trip". This is the "no parts are dirty" case of
+/// IO-A7's plan (every slot takes the `Emit::Raw` arm); dirty-part
+/// rewriting is model-level future work, not this skeleton.
 ///
 /// A thin, infallible-w.r.t.-cancellation wrapper over
 /// [`reserialize_unedited_cancellable`] with a poll callback that always
@@ -437,8 +493,9 @@ pub fn reserialize_unedited(
     file: &[u8],
     entries: &[MemberEntry],
     limits: &OpcLimits,
+    comment: &[u8],
 ) -> Result<Vec<u8>, WriteError> {
-    reserialize_unedited_cancellable(file, entries, limits, &mut || true)
+    reserialize_unedited_cancellable(file, entries, limits, comment, &mut || true)
 }
 
 /// [`reserialize_unedited`]'s cancellable form: identical member-by-member
@@ -463,6 +520,7 @@ pub fn reserialize_unedited_cancellable(
     file: &[u8],
     entries: &[MemberEntry],
     limits: &OpcLimits,
+    comment: &[u8],
     poll: &mut dyn FnMut() -> bool,
 ) -> Result<Vec<u8>, WriteError> {
     let mut members = Vec::with_capacity(entries.len());
@@ -479,5 +537,5 @@ pub fn reserialize_unedited_cancellable(
             uncompressed_size: entry.uncompressed_size,
         });
     }
-    write_zip(&members)
+    write_zip_with_comment(&members, comment)
 }

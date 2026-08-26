@@ -52,8 +52,9 @@ fn unedited_roundtrip_is_byte_identical() {
         let original = fixture_bytes(name);
         let inventory = read_inventory(&original, &limits)
             .unwrap_or_else(|e| panic!("{name}: read_inventory: {e}"));
-        let rewritten = reserialize_unedited(&original, &inventory.members, &limits)
-            .unwrap_or_else(|e| panic!("{name}: reserialize_unedited: {e}"));
+        let rewritten =
+            reserialize_unedited(&original, &inventory.members, &limits, &inventory.comment)
+                .unwrap_or_else(|e| panic!("{name}: reserialize_unedited: {e}"));
         assert_eq!(
             rewritten,
             original,
@@ -78,13 +79,15 @@ fn reserialize_is_idempotent() {
         let original = fixture_bytes(name);
         let inventory1 = read_inventory(&original, &limits)
             .unwrap_or_else(|e| panic!("{name}: read_inventory (pass 1): {e}"));
-        let pass1 = reserialize_unedited(&original, &inventory1.members, &limits)
-            .unwrap_or_else(|e| panic!("{name}: reserialize (pass 1): {e}"));
+        let pass1 =
+            reserialize_unedited(&original, &inventory1.members, &limits, &inventory1.comment)
+                .unwrap_or_else(|e| panic!("{name}: reserialize (pass 1): {e}"));
 
         let inventory2 = read_inventory(&pass1, &limits)
             .unwrap_or_else(|e| panic!("{name}: read_inventory (pass 2): {e}"));
-        let pass2 = reserialize_unedited(&pass1, &inventory2.members, &limits)
-            .unwrap_or_else(|e| panic!("{name}: reserialize (pass 2): {e}"));
+        let pass2 =
+            reserialize_unedited(&pass1, &inventory2.members, &limits, &inventory2.comment)
+                .unwrap_or_else(|e| panic!("{name}: reserialize (pass 2): {e}"));
 
         assert_eq!(pass2, pass1, "{name}: second round-trip is not idempotent");
     }
@@ -101,7 +104,8 @@ fn member_identity_preserved_in_order() {
         let original = fixture_bytes(name);
         let before = read_inventory(&original, &limits).expect("read_inventory before");
         let rewritten =
-            reserialize_unedited(&original, &before.members, &limits).expect("reserialize");
+            reserialize_unedited(&original, &before.members, &limits, &before.comment)
+                .expect("reserialize");
         let after = read_inventory(&rewritten, &limits).expect("read_inventory after");
 
         assert_eq!(
