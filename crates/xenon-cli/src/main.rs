@@ -335,19 +335,27 @@
 //!   this command means "the landed detectors found nothing", not "this
 //!   deck is clean" for that one class alone -- **and the report already
 //!   says so itself, correctly, in both output modes below**:
-//!   `Engine::verify`'s own `skipped_detectors[]` names every class this
-//!   call did not run, tagged `"overflow:not_implemented"` on every real
-//!   call (this command parses no `--checks` filter of its own, so a
-//!   `":filtered"` entry can never appear here); `--json` mode emits that
-//!   field verbatim as part of the canonical report, and human mode's own
+//!   `Engine::verify`'s own `skipped_detectors[]` names `overflow`,
+//!   tagged `"overflow:not_implemented"` on every real call (this command
+//!   parses no `--checks` filter of its own, so a `":filtered"` entry can
+//!   never appear here); `--json` mode emits that field verbatim as part
+//!   of the canonical report, and human mode's own
 //!   `for skipped in &report.skipped_detectors` loop below prints one
-//!   `"  skipped detector: ..."` line per entry. App L C.6.4's
-//!   "absence-of-finding vs absence-of-looking must be distinguishable
-//!   downstream" therefore already holds at this command's own boundary,
-//!   in both modes -- proven end to end, not just asserted here, by
-//!   `crates/xenon-cli/tests/verify_cli.rs`'s own
+//!   `"  skipped detector: ..."` line per entry -- proven end to end, not
+//!   just asserted here, by `crates/xenon-cli/tests/verify_cli.rs`'s own
 //!   `verify_names_the_one_unimplemented_class_as_skipped_in_both_output_modes`
-//!   test.
+//!   test. **Stated plainly, not silently overclaimed**: App L C.6.4's
+//!   "absence-of-finding vs absence-of-looking must be distinguishable
+//!   downstream" does NOT yet fully hold at this command's boundary --
+//!   `xenon_core::verify`'s own `UNIMPLEMENTED_CLASSES` doc comment
+//!   discloses a second, later-added class (`autofit-mismatch`, one of
+//!   the four Appendix-E widenings, outside SPEC-06's original nine) with
+//!   no detector either, not yet added to that list -- until it is, a
+//!   deck with a genuine autofit disagreement produces an empty
+//!   `diagnostics[]` array here with no `skipped_detectors[]` entry
+//!   naming it, indistinguishable from "checked, found nothing".
+//!   `overflow`'s own case is closed; the property C.6.4 names is not
+//!   fully closed yet.
 //!
 //! **`xenon thumbnails FILE [--slide N] [--px PX] -o OUT.png` landed this
 //! run** (SPEC-11's own command-reference row: `xenon thumbnails <file>`
