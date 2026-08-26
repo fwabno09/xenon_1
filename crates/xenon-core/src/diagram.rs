@@ -94,7 +94,7 @@ use xenon_layout::affine::normalize_rot_60k;
 use xenon_layout::color::ResolvedColor;
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
-use xenon_model::tree::ShapeTree;
+use xenon_model::tree::{ShapeNode, ShapeTree};
 use xenon_raster::scene::PathKind;
 use xenon_xml::emit::UnknownBag;
 use xenon_xml::guard::XmlLimits;
@@ -215,6 +215,20 @@ pub struct DiagramRun {
 /// the needle requires the full `r:dm="` byte run).
 #[must_use]
 pub fn diagram_data_rel_id_in_graphic_frame_bag(bag: &UnknownBag) -> Option<String> {
+    diagram_rel_id_in_graphic_frame_bag(bag, "r:dm")
+}
+
+/// [`diagram_data_rel_id_in_graphic_frame_bag`] generalised to any one of
+/// `dgm:relIds`' four sibling attributes: `r:dm` (data), `r:lo` (layout),
+/// `r:qs` (quick style) and `r:cs` (colors).
+///
+/// The data part is the only one the drawing-part chain needs, which is
+/// why the public wrapper above names it specifically. The other three
+/// are needed only by [`crate::diagram_layout`], for a diagram whose
+/// drawing part carries no geometry and has to be laid out from the
+/// layout definition instead.
+#[must_use]
+pub(crate) fn diagram_rel_id_in_graphic_frame_bag(bag: &UnknownBag, attr: &str) -> Option<String> {
     let graphic_bytes = bag
         .entries()
         .iter()
@@ -232,8 +246,8 @@ pub fn diagram_data_rel_id_in_graphic_frame_bag(bag: &UnknownBag) -> Option<Stri
     // this crate already makes).
     let tag_end = text[rel_ids_start..].find('>')? + rel_ids_start;
     let tag_text = &text[rel_ids_start..tag_end];
-    let needle = "r:dm=\"";
-    let attr_start = tag_text.find(needle)? + needle.len();
+    let needle = format!("{attr}=\"");
+    let attr_start = tag_text.find(&needle)? + needle.len();
     let rest = &tag_text[attr_start..];
     let attr_end = rest.find('"')?;
     Some(rest[..attr_end].to_string())
@@ -260,9 +274,31 @@ pub fn resolve_slide_diagrams(
     slide_diagram_frames(tree)
         .into_iter()
         .filter_map(|(frame_id, dm_rid)| {
-            let shapes = load_dsp_shapes(package, slide_part_name, &dm_rid, xml_limits)?;
+            let shapes = load_dsp_shapes(package, slide_part_name, &dm_rid, xml_limits)
+                .unwrap_or_default();
+            // A drawing part that is absent, unparseable, or present but
+            // EMPTY all land here. The third case is a real corpus shape:
+            // `lo_sd_table-list.pptx` ships a 436-byte `dsp:spTree` with
+            // zero `dsp:sp`, and treating "present" as "has geometry" is
+            // what left that frame unpainted. Fall through to laying the
+            // diagram out from its own layout definition, which refuses
+            // (resolves empty) for every layout it is not verified
+            // against -- see `crate::diagram_layout`.
             if shapes.is_empty() {
-                return None;
+                let synthesized = synthesize_from_layout_definition(
+                    tree,
+                    package,
+                    slide_part_name,
+                    &dm_rid,
+                    xml_limits,
+                    frame_id,
+                    clr_map,
+                    scheme,
+                );
+                return match synthesized {
+                    Some(s) if !s.is_empty() => Some((frame_id, s)),
+                    _ => None,
+                };
             }
             let resolved = shapes
                 .into_iter()
@@ -329,6 +365,96 @@ pub fn resolve_slide_diagrams(
             Some((frame_id, resolved))
         })
         .collect()
+}
+
+/// The no-drawing-part fallback: resolve this frame's own layout, colors
+/// and quick-style parts (its `dgm:relIds@r:lo`/`@r:qs`/`@r:cs`, each
+/// navigated exactly the way [`load_dsp_shapes`] navigates `@r:dm`) plus
+/// the frame's own `a:ext`, and hand all four to
+/// [`crate::diagram_layout::synthesize_diagram_shapes`].
+///
+/// `None` when any of the four parts is missing or unparseable, or when
+/// the frame authors no `a:ext` -- there is no box to lay anything out
+/// in, and a fabricated one would place shapes at an invented size.
+#[allow(clippy::too_many_arguments)]
+fn synthesize_from_layout_definition(
+    tree: &ShapeTree,
+    package: &Package,
+    slide_part_name: &str,
+    dm_rid: &str,
+    xml_limits: &XmlLimits,
+    frame_id: ObjectId,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<Vec<ResolvedDiagramShape>> {
+    let bag = diagram_frame_bag(&tree.shapes, frame_id)?;
+    let ext = diagram_frame_ext_emu(&tree.shapes, frame_id)?;
+    let data_name = package
+        .rel_graph()
+        .edge(slide_part_name, dm_rid)?
+        .navigable_target()?;
+    let data_tree = package.part(data_name)?.xml(xml_limits).ok()?;
+    let mut part_by_attr = |attr: &str| -> Option<&RawTree> {
+        let rid = diagram_rel_id_in_graphic_frame_bag(bag, attr)?;
+        let name = package
+            .rel_graph()
+            .edge(slide_part_name, &rid)?
+            .navigable_target()?;
+        package.part(name)?.xml(xml_limits).ok()
+    };
+    let layout_tree = part_by_attr("r:lo")?;
+    let colors_tree = part_by_attr("r:cs")?;
+    let quick_style_tree = part_by_attr("r:qs")?;
+    Some(crate::diagram_layout::synthesize_diagram_shapes(
+        data_tree,
+        layout_tree,
+        colors_tree,
+        quick_style_tree,
+        ext,
+        clr_map,
+        scheme,
+    ))
+}
+
+/// The `p:graphicFrame`'s own `UnknownBag`, found by identity, recursing
+/// into groups the same way [`crate::shape_kind::slide_diagram_frames`]
+/// does when it collects these frames in the first place.
+fn diagram_frame_bag(nodes: &[ShapeNode], frame_id: ObjectId) -> Option<&UnknownBag> {
+    for node in nodes {
+        match node {
+            ShapeNode::GraphicFrame(gf) if gf.id == frame_id => return Some(&gf.unknown),
+            ShapeNode::Group(g) => {
+                if let Some(b) = diagram_frame_bag(&g.children, frame_id) {
+                    return Some(b);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The `p:graphicFrame`'s own `p:xfrm/a:ext` in EMU -- the box the
+/// diagram's root layout node fills, and the denominator of every
+/// `refType="w"`/`"h"` fraction in the layout definition. `None` for a
+/// frame with no `a:ext`, which refuses the whole fallback rather than
+/// laying out into an invented extent.
+fn diagram_frame_ext_emu(nodes: &[ShapeNode], frame_id: ObjectId) -> Option<(i64, i64)> {
+    for node in nodes {
+        match node {
+            ShapeNode::GraphicFrame(gf) if gf.id == frame_id => {
+                let ext = gf.xfrm.as_ref()?.ext.as_ref()?;
+                return Some((ext.cx, ext.cy));
+            }
+            ShapeNode::Group(g) => {
+                if let Some(e) = diagram_frame_ext_emu(&g.children, frame_id) {
+                    return Some(e);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// The still-raw (scheme names, not colors) form [`load_dsp_shapes`]
@@ -571,7 +697,7 @@ fn scheme_color_name_in(tree: &RawTree, solid_fill: usize) -> Option<String> {
 /// instead of a raw span. A run with no `a:t` contributes an empty-text
 /// entry (structurally present, nothing to shape), mirroring that
 /// module's own posture.
-fn read_txbody_paragraphs(tree: &RawTree, tx_body: usize) -> Vec<Vec<DiagramRun>> {
+pub(crate) fn read_txbody_paragraphs(tree: &RawTree, tx_body: usize) -> Vec<Vec<DiagramRun>> {
     let RawKind::Element { children, .. } = &tree.node(tx_body).kind else {
         return Vec::new();
     };
@@ -616,7 +742,7 @@ fn read_txbody_paragraphs(tree: &RawTree, tx_body: usize) -> Vec<Vec<DiagramRun>
 // read path retires every raw-XML half together" note).
 // ---------------------------------------------------------------------
 
-fn find_first_by_local_name(tree: &RawTree, node: usize, local: &[u8]) -> Option<usize> {
+pub(crate) fn find_first_by_local_name(tree: &RawTree, node: usize, local: &[u8]) -> Option<usize> {
     let n = tree.node(node);
     let RawKind::Element { name, children, .. } = &n.kind else {
         return None;
@@ -635,7 +761,7 @@ fn find_first_by_local_name(tree: &RawTree, node: usize, local: &[u8]) -> Option
 /// `node`'s first *direct* element child whose local name is `local` —
 /// deliberately not recursive (see each call site's own comment for the
 /// specific wrong element a recursive search would find).
-fn direct_child_by_local(tree: &RawTree, node: usize, local: &[u8]) -> Option<usize> {
+pub(crate) fn direct_child_by_local(tree: &RawTree, node: usize, local: &[u8]) -> Option<usize> {
     let RawKind::Element { children, .. } = &tree.node(node).kind else {
         return None;
     };
@@ -644,7 +770,7 @@ fn direct_child_by_local(tree: &RawTree, node: usize, local: &[u8]) -> Option<us
     })
 }
 
-fn local_tag(name: &[u8]) -> &[u8] {
+pub(crate) fn local_tag(name: &[u8]) -> &[u8] {
     match name.iter().position(|&b| b == b':') {
         Some(pos) => &name[pos + 1..],
         None => name,
@@ -656,7 +782,7 @@ fn local_tag(name: &[u8]) -> &[u8] {
 /// preset names, scheme slot names, sizes) never carry entity
 /// references, so a plain `from_utf8` read suffices — the same posture
 /// as `crate::theme`'s own attribute reads.
-fn element_attr_utf8(tree: &RawTree, node: usize, attr: &[u8]) -> Option<String> {
+pub(crate) fn element_attr_utf8(tree: &RawTree, node: usize, attr: &[u8]) -> Option<String> {
     let RawKind::Element { attrs, .. } = &tree.node(node).kind else {
         return None;
     };
@@ -670,7 +796,7 @@ fn element_attr_i64(tree: &RawTree, node: usize, attr: &[u8]) -> Option<i64> {
 
 /// The local element name of one `<tag …>`-starting byte span — same
 /// helper as `crate::table`'s/`crate::shape_kind`'s own copies.
-fn element_local_name(bytes: &[u8]) -> Option<&[u8]> {
+pub(crate) fn element_local_name(bytes: &[u8]) -> Option<&[u8]> {
     let rest = bytes.strip_prefix(b"<")?;
     let end = rest.iter().position(|&b| {
         b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == b'/' || b == b'>'
