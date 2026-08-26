@@ -17,10 +17,9 @@ use xenon_layout::scene::{ObjectId, ResolvedScene};
 
 use crate::backend::{
     quad_polygon_device_points, BgFillRect, BgTileInfo, Duotone, GlyphPath, GlyphPathCommand,
-    GlyphRunPaint, GradientStop, ImageCrop, ImagePaint, ImageTilePx, LineEndArrows,
-    LinearGradient, PathGradient, QuadPath, RasterBackend, RectPath, Rgba8, RgbaBuf,
-    ShadowPaint, SoftEdgePaint, StrokeStyle, SymbolBulletOutline, TextDecoration,
-    TinySkiaBackend, SYMBOL_BULLET_UNITS_PER_EM,
+    GlyphRunPaint, GradientStop, ImageCrop, ImagePaint, ImageTilePx, LineEndArrows, LinearGradient,
+    PathGradient, QuadPath, RasterBackend, RectPath, Rgba8, RgbaBuf, ShadowPaint, SoftEdgePaint,
+    StrokeStyle, SymbolBulletOutline, TextDecoration, TinySkiaBackend, SYMBOL_BULLET_UNITS_PER_EM,
 };
 use crate::image::ImageDensity;
 use crate::raster::RasterError;
