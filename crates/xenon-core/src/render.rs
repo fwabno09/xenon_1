@@ -3448,6 +3448,48 @@ const CHART_TEXT_MIN_BOX_EMU: i64 = 500_000;
 /// deliberate gap" rather than an independently chosen number.
 const CHART_LABEL_GAP_EMU: i64 = 45_720;
 
+/// The fixed inset PowerPoint leaves between a chart frame's own edge
+/// and its plot area, on an edge with nothing else in it — `142_875`
+/// EMU, 15px at 96dpi.
+///
+/// **Measured, and measured to be a constant.** The right-hand inset in
+/// three real PowerPoint exports is 15.2px, 15.5px and 15.5px on chart
+/// frames 853px, 640px and 480px wide (`poi_chart-slide-bg.pptx`,
+/// `oxpt_CU019-Chart-Embedded-Xlsx-41.pptx`,
+/// `lo_oox_chart-theme-override.pptx`), and the last of those authors
+/// 9pt axis text where the first two author ~12pt. So it scales with
+/// neither the frame nor the font: a percentage of the frame — what
+/// this code used before, 4% — was 34px on the widest of the three and
+/// 19px on the narrowest, the same category error the left edge already
+/// had one release earlier.
+const CHART_PLOT_MARGIN_EMU: i64 = 142_875;
+
+/// The padding between a chart frame's own left edge and the left edge
+/// of the value-axis tick-label column — `91_440` EMU (`0.1in`, 9.6px).
+/// Measured at 9.2px, 9.5px and 9.5px in the same three exports
+/// [`CHART_PLOT_MARGIN_EMU`] cites, taking each label's own shaped
+/// advance box rather than its ink box (a digit's ink starts about half
+/// a pixel inside its advance).
+const CHART_AXIS_LABEL_PAD_EMU: i64 = 91_440;
+
+/// The gap between the right edge of the value-axis tick-label column
+/// and the plot area's own left edge — `129_540` EMU, 13.6px, which is
+/// 0.85em at [`CHART_TEXT_SZ_CENTIPT`].
+///
+/// Measured at 13.9px on 11.97pt text (`poi_chart-slide-bg.pptx` and
+/// `oxpt_CU019-Chart-Embedded-Xlsx-41.pptx`, whose label advance boxes
+/// end at x 230.6 and 177.6 against plot edges at 244.5 and 191.5) and
+/// 9.6px on 9pt text (`lo_oox_chart-theme-override.pptx`) — 0.87em and
+/// 0.80em, so unlike [`CHART_PLOT_MARGIN_EMU`] this one *does* track the
+/// text. Every chart label this module paints is
+/// [`CHART_TEXT_SZ_CENTIPT`], so it is stored resolved.
+///
+/// Used by both the reservation ([`chart_paint_additions`]'s own
+/// `left_reserve`) and the drawing ([`paint_value_gridlines`],
+/// [`paint_bar_col`]'s horizontal branch), so the two cannot drift —
+/// the same discipline the reservation already had, at the right size.
+const CHART_AXIS_LABEL_GAP_EMU: i64 = 129_540;
+
 /// One legend row's own height — `228_600` EMU (`0.25in`), sized to
 /// comfortably clear [`CHART_TEXT_SZ_CENTIPT`] text plus its own swatch.
 const CHART_LEGEND_ITEM_H_EMU: i64 = 228_600;
@@ -4102,7 +4144,7 @@ fn chart_plot_rect(
     let fw = fx1 - fx0;
     let fh = fy1 - fy0;
     let (mut top_pct, mut bottom_pct, mut left_pct, mut right_pct) =
-        if axis { (5, 10, 10, 4) } else { (4, 4, 4, 4) };
+        if axis { (5, 10, 10, 0) } else { (4, 4, 4, 4) };
     match legend {
         Some(LegendPos::Right | LegendPos::TopRight) => right_pct += 18,
         Some(LegendPos::Left) => left_pct += 18,
@@ -4157,7 +4199,24 @@ fn chart_plot_rect(
         Some(w) if !matches!(legend, Some(LegendPos::Left)) => w.min(fw / 3),
         _ => fw * left_pct / 100,
     };
-    let right = fw * right_pct / 100;
+    // The right edge carries no text of its own, so on an axis chart it
+    // is purely PowerPoint's own fixed frame margin -- plus a legend
+    // band when the legend sits there, which stays a percentage because
+    // this code does not model a legend's real width.
+    // `CHART_PLOT_MARGIN_EMU`'s own doc comment has the three
+    // measurements showing the margin itself is not proportional.
+    //
+    // A pie or radar keeps the 4% it already had: those two size their
+    // own geometry to the SHORTER side of the plot box, so a narrower
+    // box does not simply shift them the way it shifts an axis chart --
+    // swapping the percentage for the fixed margin shrank
+    // `poi_pie-chart`'s wedge circle and cost 0.8 blur_abs.
+    let right_margin = if axis {
+        CHART_PLOT_MARGIN_EMU.min(fw / 6)
+    } else {
+        0
+    };
+    let right = right_margin + fw * right_pct / 100;
     (fx0 + left, fy0 + top, fx1 - right, fy1 - bottom)
 }
 
@@ -4194,7 +4253,7 @@ fn paint_value_gridlines(
             ctx.axis_line(px0, y, px1, y, CHART_GRIDLINE_COLOR);
             let tw = chart_text_width_emu(&label, CHART_TEXT_SZ_CENTIPT);
             ctx.text(
-                px0 - CHART_LABEL_GAP_EMU - tw,
+                px0 - CHART_AXIS_LABEL_GAP_EMU - tw,
                 y - CHART_TEXT_HALF_H_EMU,
                 &label,
                 CHART_TEXT_SZ_CENTIPT,
@@ -4254,6 +4313,53 @@ fn paint_value_axis_labels_bottom(
     }
 }
 
+/// One clustered bar's own span inside its category slot, in the
+/// slot's own local coordinates (`0..slot`) — real PowerPoint's exact
+/// `c:gapWidth`/`c:overlap` geometry, which is what decides both how
+/// wide a bar is and how far apart two series' bars sit inside one
+/// category.
+///
+/// Every length in the model is a multiple of one bar's own width `b`:
+/// consecutive series step by `b * (100 - overlap) / 100`, so a cluster
+/// of `series` bars spans `b * (100 + (series - 1) * (100 - overlap)) /
+/// 100`, and the slot adds `gap_pct` percent of `b` of empty space, split
+/// evenly either side of the centred cluster. Solving that for `b` gives
+/// the single denominator this function divides by:
+///
+/// ```text
+///   den = gap_pct + 100 + (series - 1) * (100 - overlap_pct)
+/// ```
+///
+/// **Verified against PowerPoint's own export, not against this
+/// renderer:** `poi_chart-slide-bg.pptx` authors `gapWidth="219"`,
+/// `overlap="-27"` and three series, and its real PowerPoint PNG puts
+/// category 1's three bars at x 283–318, 328–362 and 373–407 on a 202px
+/// category pitch whose slot starts at x 244.4 — slot-local 38.6/73.9,
+/// 83.4/118.6 and 128.1/163.4. `den = 219 + 100 + 2 * 127 = 573`
+/// reproduces every one of those six edges to within half a pixel;
+/// `chart_bar_slot_span_matches_powerpoint_gapwidth_overlap` is that
+/// measurement kept as a test.
+///
+/// A *negative* `overlap_pct` is the common real authoring, not an edge
+/// case: it separates adjacent series' bars rather than overlapping
+/// them, and every chart modern PowerPoint writes in this corpus uses
+/// `-27`. A positive one makes consecutive bars overlap, which paints
+/// correctly for free — series are drawn in document order, so a later
+/// series covers an earlier one exactly as PowerPoint does.
+fn bar_slot_span(slot: i64, gap_pct: i64, overlap_pct: i64, series: i64, j: i64) -> (i64, i64) {
+    let step_pct = 100 - overlap_pct;
+    let den = gap_pct + 100 + (series - 1).max(0) * step_pct;
+    if den <= 0 || slot <= 0 {
+        return (0, 0);
+    }
+    // Doubled throughout so the cluster's own half-gap lead-in stays
+    // exact rather than truncating at the slot's left edge.
+    let lead2 = gap_pct + 2 * j * step_pct;
+    let x0 = round_emu(i128::from(slot) * i128::from(lead2), i128::from(2 * den));
+    let x1 = round_emu(i128::from(slot) * i128::from(lead2 + 200), i128::from(2 * den));
+    (x0, x1)
+}
+
 /// `c:barChart` — clustered bars only (`c:grouping` is not read;
 /// `crate::chart`'s own module doc comment). `horizontal` (`c:barDir
 /// val="bar"`) swaps the category/value axes **and reverses category
@@ -4262,11 +4368,14 @@ fn paint_value_axis_labels_bottom(
 /// PowerPoint export, where "1st Qtr" (index 0) is the bottom-most bar
 /// and "4th Qtr" (index 3) the top-most, real PowerPoint's own
 /// documented (if unintuitive) horizontal-bar category order. Bar width
-/// within its own category slot is a fixed `100 / (100 + gapWidth)`
-/// fraction split evenly across every series (`c:gapWidth` itself is not
-/// read — both of this task's own bar-chart fixtures author `100`,
-/// hardcoded here as this slice's own fixed default rather than a
-/// per-file value).
+/// and inter-series spacing within a category slot come from the file's
+/// own `c:gapWidth`/`c:overlap` — see [`bar_slot_span`], which carries
+/// the model and its PowerPoint-measured verification.
+///
+/// Gridlines paint **before** the bars, not after: PowerPoint's own
+/// export shows every bar as an unbroken block of series colour, with
+/// the value-axis gridlines passing behind it. Painting them last drew
+/// a 1px light-grey line straight across all twelve bars.
 fn paint_bar_col(
     ctx: &mut ChartPaintCtx,
     chart: &RawChart,
@@ -4288,8 +4397,8 @@ fn paint_bar_col(
     if value_range <= 0 {
         return;
     }
-    const GAP_WIDTH_PCT: i64 = 100; // this slice's own fixed default -- see this function's own doc comment
-    let bar_area_den = 100 + GAP_WIDTH_PCT;
+    let gap_pct = chart.bar_gap_width_pct;
+    let overlap_pct = chart.bar_overlap_pct;
     let n64 = n as i64;
     let s64 = s as i64;
     let t0 = (0 - axis_min).clamp(0, value_range);
@@ -4302,12 +4411,10 @@ fn paint_bar_col(
         .collect();
 
     if !horizontal {
+        paint_value_gridlines(ctx, plot, axis_min, axis_max, value_step, true);
         let slot_w = (px1 - px0) / n64;
-        let bar_area_w = slot_w * 100 / bar_area_den;
-        let per_series_w = (bar_area_w / s64).max(1);
         for i in 0..n {
             let slot_x0 = px0 + (i as i64) * slot_w;
-            let bars_x0 = slot_x0 + (slot_w - bar_area_w) / 2;
             for j in 0..s {
                 let v = chart.series[j]
                     .values
@@ -4315,8 +4422,8 @@ fn paint_bar_col(
                     .copied()
                     .unwrap_or(0)
                     .clamp(axis_min, axis_max);
-                let bx0 = bars_x0 + (j as i64) * per_series_w;
-                let bx1 = bx0 + per_series_w;
+                let (dx0, dx1) = bar_slot_span(slot_w, gap_pct, overlap_pct, s64, j as i64);
+                let (bx0, bx1) = (slot_x0 + dx0, slot_x0 + dx1);
                 let y_top = py1
                     - round_emu(i128::from(v - axis_min) * i128::from(py1 - py0), i128::from(value_range));
                 let y_base = py1
@@ -4334,15 +4441,12 @@ fn paint_bar_col(
                 Rgba8::BLACK,
             );
         }
-        paint_value_gridlines(ctx, plot, axis_min, axis_max, value_step, true);
     } else {
+        paint_value_gridlines(ctx, plot, axis_min, axis_max, value_step, false);
         let slot_h = (py1 - py0) / n64;
-        let bar_area_h = slot_h * 100 / bar_area_den;
-        let per_series_h = (bar_area_h / s64).max(1);
         for i in 0..n {
             let row = n - 1 - i; // reversed -- see this function's own doc comment
             let slot_y0 = py0 + (row as i64) * slot_h;
-            let bars_y0 = slot_y0 + (slot_h - bar_area_h) / 2;
             for j in 0..s {
                 let v = chart.series[j]
                     .values
@@ -4350,8 +4454,8 @@ fn paint_bar_col(
                     .copied()
                     .unwrap_or(0)
                     .clamp(axis_min, axis_max);
-                let by0 = bars_y0 + (j as i64) * per_series_h;
-                let by1 = by0 + per_series_h;
+                let (dy0, dy1) = bar_slot_span(slot_h, gap_pct, overlap_pct, s64, j as i64);
+                let (by0, by1) = (slot_y0 + dy0, slot_y0 + dy1);
                 let x_end = px0
                     + round_emu(i128::from(v - axis_min) * i128::from(px1 - px0), i128::from(value_range));
                 let x_base = px0
@@ -4362,14 +4466,13 @@ fn paint_bar_col(
             let tw = chart_text_width_emu(label, CHART_TEXT_SZ_CENTIPT);
             let cy = slot_y0 + slot_h / 2;
             ctx.text(
-                px0 - CHART_LABEL_GAP_EMU - tw,
+                px0 - CHART_AXIS_LABEL_GAP_EMU - tw,
                 cy - CHART_TEXT_HALF_H_EMU,
                 label,
                 CHART_TEXT_SZ_CENTIPT,
                 Rgba8::BLACK,
             );
         }
-        paint_value_gridlines(ctx, plot, axis_min, axis_max, value_step, false);
     }
 }
 
@@ -4861,9 +4964,9 @@ fn chart_paint_additions(
         // Whatever text actually sits to the LEFT of the plot:
         // category labels for a horizontal bar chart, value tick
         // labels for every other axis chart. Measured with the same
-        // `chart_text_width_emu` and painted at the same
-        // `CHART_LABEL_GAP_EMU` those labels themselves use, so the
-        // reservation and the drawing cannot drift apart.
+        // `chart_text_width_emu` and placed at the same
+        // `CHART_AXIS_LABEL_GAP_EMU` those labels themselves are drawn
+        // at, so the reservation and the drawing cannot drift apart.
         let left_reserve = has_axis.then(|| {
             let labels: Vec<String> = if matches!(
                 chart.kind,
@@ -4885,12 +4988,20 @@ fn chart_paint_additions(
                 }
                 out
             };
+            // Frame padding, then the widest label's own advance
+            // box, then the gap to the plot -- the decomposition
+            // measured in `CHART_AXIS_LABEL_PAD_EMU`'s and
+            // `CHART_AXIS_LABEL_GAP_EMU`'s own doc comments. The
+            // narrower labels right-align against the same column
+            // edge, which is what PowerPoint does (its `3` sits flush
+            // under its `3.5`).
             labels
                 .iter()
                 .map(|s| chart_text_width_emu(s, CHART_TEXT_SZ_CENTIPT))
                 .max()
                 .unwrap_or(0)
-                + CHART_LABEL_GAP_EMU * 2
+                + CHART_AXIS_LABEL_PAD_EMU
+                + CHART_AXIS_LABEL_GAP_EMU
         });
         // One line of text plus padding above and below roughly equal
         // to the text height -- 10/3 of it in total, fitted to the
@@ -10844,5 +10955,97 @@ mod ole_preview_gate_tests {
             (ObjectId::from_key("b"), png.clone(), ImageCrop::NONE),
         ];
         assert_eq!(drop_undecodable_metafile_previews(input.clone()), input);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod chart_bar_geometry_tests {
+    use super::*;
+
+    /// Every expected number here was measured off **PowerPoint's own
+    /// PNG export** of `poi_chart-slide-bg.pptx`, never off this
+    /// renderer.
+    ///
+    /// That file authors `c:gapWidth val="219"`, `c:overlap val="-27"`
+    /// and three series. In the export, category 1's three bars occupy
+    /// pixel columns 283-318, 328-362 and 373-407; the category pitch is
+    /// 202px (categories start at x 283, 485, 687, 889) and the plot's
+    /// own left edge therefore sits at x 244.4. Subtracting that leaves
+    /// the six slot-local edges below.
+    ///
+    /// The tolerance is 0.6px: a solid run of pixels locates its own
+    /// edge only to within half a pixel, and this is a continuous
+    /// geometry function being checked against a quantised measurement.
+    /// Working in thousandths of a pixel keeps the assertion readable
+    /// (`bar_slot_span` is a pure linear map, so its unit is whatever
+    /// the caller's `slot` is in).
+    #[test]
+    fn chart_bar_slot_span_matches_powerpoint_gapwidth_overlap() {
+        const SLOT: i64 = 202_000; // 202px, in thousandths of a pixel
+        const TOL: i64 = 600; // 0.6px
+        let measured = [
+            (38_100, 74_100),   // 283..318 inclusive, minus 244.4
+            (83_600, 118_100),  // 328..362
+            (128_600, 163_100), // 373..407
+        ];
+        for (j, (want0, want1)) in measured.iter().enumerate() {
+            let (got0, got1) = bar_slot_span(SLOT, 219, -27, 3, j as i64);
+            assert!(
+                (got0 - want0).abs() <= TOL && (got1 - want1).abs() <= TOL,
+                "series {j}: got {got0}..{got1}, PowerPoint has {want0}..{want1}"
+            );
+        }
+        // The consequences that make the render look right, stated
+        // directly: three equal bars, separated rather than touching.
+        let spans: Vec<(i64, i64)> = (0..3).map(|j| bar_slot_span(SLOT, 219, -27, 3, j)).collect();
+        let widths: Vec<i64> = spans.iter().map(|(a, b)| b - a).collect();
+        // Each edge rounds independently, so two bars can differ by
+        // one unit -- a thousandth of a pixel here, and sub-EMU in the
+        // real call. PowerPoint quantises the same way: its own three
+        // bars are 36/35/35 pixel columns wide.
+        assert!((widths[0] - widths[1]).abs() <= 1);
+        assert!((widths[1] - widths[2]).abs() <= 1);
+        assert!(
+            (widths[0] - 35_250).abs() <= TOL,
+            "PowerPoint's bars are 35.25px wide on a 202px slot, got {}",
+            widths[0]
+        );
+        for w in [(spans[1].0 - spans[0].1), (spans[2].0 - spans[1].1)] {
+            assert!(
+                (w - 9_520).abs() <= TOL,
+                "a -27% overlap separates the bars by 27% of a bar width \
+                 (9.52px here), got {w}"
+            );
+        }
+        // Centred: the lead-in and the tail-out are the same half-gap.
+        assert_eq!(spans[0].0, SLOT - spans[2].1);
+    }
+
+    /// `gapWidth=100`, `overlap=0`, one series -- what
+    /// `poi_bar-chart.pptx` authors, and the case the previous fixed
+    /// `100 / (100 + gapWidth)` code already got right. Reading the file
+    /// must not move it: half the slot, centred.
+    #[test]
+    fn chart_bar_slot_span_is_unchanged_for_the_single_series_default() {
+        assert_eq!(bar_slot_span(200_000, 100, 0, 1, 0), (50_000, 150_000));
+    }
+
+    /// A positive `c:overlap` really does overlap: the second series'
+    /// bar starts before the first one's ends. Painting order (document
+    /// order) then puts the later series on top, matching PowerPoint.
+    #[test]
+    fn chart_bar_slot_span_overlaps_for_a_positive_overlap() {
+        let a = bar_slot_span(200_000, 150, 50, 2, 0);
+        let b = bar_slot_span(200_000, 150, 50, 2, 1);
+        assert!(b.0 < a.1, "bars must overlap: {a:?} then {b:?}");
+    }
+
+    /// Degenerate inputs collapse to an empty span rather than dividing
+    /// by zero or producing a negative-width rect.
+    #[test]
+    fn chart_bar_slot_span_is_empty_for_a_degenerate_slot() {
+        assert_eq!(bar_slot_span(0, 219, -27, 3, 0), (0, 0));
+        assert_eq!(bar_slot_span(-5, 219, -27, 3, 0), (0, 0));
     }
 }

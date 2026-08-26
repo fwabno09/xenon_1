@@ -135,6 +135,17 @@ use crate::theme::{parse_hex_rgb, BgTileInfo, FillColorRef};
 /// arithmetic (CHT-REQ-10).
 pub const VALUE_MICROS_SCALE: i64 = 1_000_000;
 
+/// ECMA-376's own documented default for `c:barChart/c:gapWidth@val`
+/// (`CT_GapAmount`, `ST_GapAmount` default `150`) — the gap between two
+/// adjacent category clusters as a percentage of one bar's own width,
+/// used when the element is absent entirely. Note this is *not* what
+/// modern PowerPoint writes: every chart PowerPoint itself authors in
+/// this corpus carries an explicit `219`, and the one file that omits
+/// `c:overlap` (`poi_bar-chart.pptx`) still writes `c:gapWidth val="100"`
+/// explicitly, so this constant is only ever reached by a file that
+/// authors neither.
+const DEFAULT_BAR_GAP_WIDTH_PCT: i64 = 150;
+
 /// Which `c:plotArea` chart-type element this frame's own chart data
 /// authors — see the module doc comment's item 1 for the exact selection
 /// rule (first recognized child, combo charts narrowed to their first
@@ -310,6 +321,29 @@ pub struct RawChart {
     pub categories: Vec<String>,
     /// Every `c:ser`, document order.
     pub series: Vec<RawChartSeries>,
+    /// `c:barChart/c:gapWidth@val` — the empty space between two
+    /// adjacent category clusters, as a percentage of one bar's own
+    /// width (`ST_GapAmount`, ECMA's own documented default `150` when
+    /// the element is absent). `0` for any non-bar chart, where the
+    /// value is meaningless and never consulted.
+    ///
+    /// Clamped to `ST_GapAmount`'s own documented `0..=500` range, so a
+    /// corrupt value can never drive the denominator in
+    /// [`crate::render::bar_slot_span`] to zero or negative.
+    pub bar_gap_width_pct: i64,
+    /// `c:barChart/c:overlap@val` — how much each series' own bar
+    /// overlaps the previous one within a category cluster, as a
+    /// percentage of one bar's width (`ST_Overlap`, ECMA's own
+    /// documented default `0`). A **negative** value is a real, common
+    /// authoring: modern PowerPoint's own default clustered bar chart
+    /// writes `-27`, which *separates* the series' bars by 27% of a bar
+    /// width instead of overlapping them (confirmed against
+    /// `poi_chart-slide-bg.pptx`'s own PowerPoint export, whose three
+    /// 35px-wide bars sit 9.5px apart — exactly 27%). `0` for any
+    /// non-bar chart.
+    ///
+    /// Clamped to `ST_Overlap`'s own documented `-100..=100`.
+    pub bar_overlap_pct: i64,
     /// Any `c:valAx` on this plot area authors a direct `c:majorGridlines`
     /// child.
     pub value_axis_gridlines: bool,
@@ -467,6 +501,28 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
         }
     }
 
+    // `c:gapWidth`/`c:overlap` live on the chart-type element itself
+    // (`c:barChart`), not on either axis — read here, off `type_node`,
+    // and only for a bar/column chart, where they are the sole thing
+    // that decides how wide a bar is and how far apart two series' own
+    // bars sit inside one category. Every other plot type leaves them
+    // at a never-consulted `0`.
+    let (bar_gap_width_pct, bar_overlap_pct) = if matches!(kind, ChartKind::BarCol { .. }) {
+        (
+            direct_child_by_local(tree, type_node, b"gapWidth")
+                .and_then(|n| element_attr_utf8(tree, n, b"val"))
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .unwrap_or(DEFAULT_BAR_GAP_WIDTH_PCT)
+                .clamp(0, 500),
+            direct_child_by_local(tree, type_node, b"overlap")
+                .and_then(|n| element_attr_utf8(tree, n, b"val"))
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .unwrap_or(0)
+                .clamp(-100, 100),
+        )
+    } else {
+        (0, 0)
+    };
     let value_axis_gridlines = has_major_gridlines(tree, plot_area, b"valAx");
     let category_axis_gridlines = has_major_gridlines(tree, plot_area, b"catAx");
     let legend = legend_of(tree, chart);
@@ -483,6 +539,8 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
         kind,
         categories,
         series,
+        bar_gap_width_pct,
+        bar_overlap_pct,
         value_axis_gridlines,
         category_axis_gridlines,
         legend,
@@ -1019,6 +1077,11 @@ mod tests {
             vec![8_200_000, 3_200_000, 1_400_000, 1_200_000]
         );
         assert_eq!(chart.series[0].color, None, "no direct spPr fill authored");
+        assert_eq!(chart.bar_gap_width_pct, 100, "this file's own c:gapWidth");
+        assert_eq!(
+            chart.bar_overlap_pct, 0,
+            "no c:overlap authored -> ECMA's own default"
+        );
         assert!(chart.value_axis_gridlines);
         assert!(!chart.category_axis_gridlines);
         assert_eq!(chart.legend, Some(LegendPos::Right));
@@ -1031,6 +1094,59 @@ mod tests {
             !chart.auto_title_deleted,
             "the real fixture's own c:autoTitleDeleted val=\"0\""
         );
+    }
+
+    /// `c:gapWidth`/`c:overlap`: the values modern PowerPoint itself
+    /// writes (`219`/`-27`, as in `poi_chart-slide-bg.pptx`,
+    /// `poi_chart-picture-bg.pptx`, `poi_chart-texture-bg.pptx`,
+    /// `lo_oox_chart-theme-override.pptx` and both `oxpt_CU01*` files),
+    /// ECMA's own defaults when absent, and the documented clamps.
+    /// A negative `c:overlap` must survive as negative — it is what
+    /// *separates* a cluster's bars, and clamping it to zero would
+    /// silently collapse the gaps PowerPoint draws.
+    /// REQ: CHT-REQ-7 (bar geometry inputs)
+    #[test]
+    fn parse_chart_space_reads_gap_width_and_overlap() {
+        let make = |bar_children: &str| {
+            format!(
+                r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser>{bar_children}</c:barChart></c:plotArea></c:chart></c:chartSpace>"#
+            )
+            .into_bytes()
+        };
+        let read = |bar_children: &str| {
+            let xml = make(bar_children);
+            let tree = RawTree::parse(&xml, &XmlLimits::default()).expect("parses");
+            let chart = parse_chart_space(&tree).expect("parses");
+            (chart.bar_gap_width_pct, chart.bar_overlap_pct)
+        };
+        assert_eq!(
+            read(r#"<c:gapWidth val="219"/><c:overlap val="-27"/>"#),
+            (219, -27),
+            "what real PowerPoint writes"
+        );
+        assert_eq!(read(""), (150, 0), "ECMA's own documented defaults");
+        assert_eq!(
+            read(r#"<c:gapWidth val="9000"/><c:overlap val="-4000"/>"#),
+            (500, -100),
+            "clamped to ST_GapAmount / ST_Overlap"
+        );
+        assert_eq!(
+            read(r#"<c:gapWidth val="not a number"/>"#),
+            (150, 0),
+            "an unparseable value falls back, never panics"
+        );
+    }
+
+    /// A non-bar chart never consults the two fields, so they stay at a
+    /// fixed `0` rather than picking up a default that would read as
+    /// meaningful.
+    /// REQ: CHT-REQ-7 (bar geometry inputs)
+    #[test]
+    fn gap_width_and_overlap_are_zero_for_a_non_bar_chart() {
+        let xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:plotArea><c:lineChart><c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:lineChart></c:plotArea></c:chart></c:chartSpace>"#;
+        let tree = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
+        let chart = parse_chart_space(&tree).expect("parses");
+        assert_eq!((chart.bar_gap_width_pct, chart.bar_overlap_pct), (0, 0));
     }
 
     /// A `c:title/c:tx/c:rich` with real run text overrides the caller's
