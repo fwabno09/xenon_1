@@ -315,11 +315,12 @@ pub fn write_zip(members: &[RawMember]) -> Result<Vec<u8>, WriteError> {
 /// [`WriteError::CommentTooLong`] if `comment` exceeds the classic EOCD
 /// comment-length field's 16-bit range (65,535 bytes) — see that variant's
 /// own doc comment for why this cannot happen through the round-trip path.
-pub fn write_zip_with_comment(members: &[RawMember], comment: &[u8]) -> Result<Vec<u8>, WriteError> {
+pub fn write_zip_with_comment(
+    members: &[RawMember],
+    comment: &[u8],
+) -> Result<Vec<u8>, WriteError> {
     if comment.len() > usize::from(u16::MAX) {
-        return Err(WriteError::CommentTooLong {
-            len: comment.len(),
-        });
+        return Err(WriteError::CommentTooLong { len: comment.len() });
     }
     let mut out = Vec::new();
     let mut local_header_offsets: Vec<u64> = Vec::with_capacity(members.len());

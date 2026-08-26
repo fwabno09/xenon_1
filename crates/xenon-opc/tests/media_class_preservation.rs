@@ -189,9 +189,8 @@ fn the_actual_opc_writer_round_trips_the_emf_parts_bytes_byte_for_byte() {
          the real preservation claim below means anything"
     );
 
-    let rewritten =
-        reserialize_unedited(&fixture, &inventory.members, &limits, &inventory.comment)
-            .expect("reserialize_unedited must succeed on a well-formed fixture");
+    let rewritten = reserialize_unedited(&fixture, &inventory.members, &limits, &inventory.comment)
+        .expect("reserialize_unedited must succeed on a well-formed fixture");
     let round_tripped_emf_bytes = find_emf_bytes(&rewritten, &limits);
 
     assert_eq!(
@@ -209,9 +208,13 @@ fn the_actual_opc_writer_round_trips_the_emf_parts_bytes_byte_for_byte() {
     // part's bytes identically again, not merely once.
     let inventory2 =
         read_inventory(&rewritten, &limits).expect("read_inventory on the rewritten bytes");
-    let rewritten2 =
-        reserialize_unedited(&rewritten, &inventory2.members, &limits, &inventory2.comment)
-            .expect("reserialize_unedited must succeed a second time");
+    let rewritten2 = reserialize_unedited(
+        &rewritten,
+        &inventory2.members,
+        &limits,
+        &inventory2.comment,
+    )
+    .expect("reserialize_unedited must succeed a second time");
     let twice_round_tripped_emf_bytes = find_emf_bytes(&rewritten2, &limits);
     assert_eq!(twice_round_tripped_emf_bytes, emf_bytes);
 }

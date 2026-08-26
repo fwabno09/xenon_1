@@ -220,9 +220,8 @@ fn the_actual_opc_writer_round_trips_the_ole_parts_bytes_byte_for_byte() {
          the real preservation claim below means anything"
     );
 
-    let rewritten =
-        reserialize_unedited(&fixture, &inventory.members, &limits, &inventory.comment)
-            .expect("reserialize_unedited must succeed on a well-formed fixture");
+    let rewritten = reserialize_unedited(&fixture, &inventory.members, &limits, &inventory.comment)
+        .expect("reserialize_unedited must succeed on a well-formed fixture");
     let round_tripped_ole_bytes = find_ole_bytes(&rewritten, &limits);
 
     assert_eq!(
@@ -242,9 +241,13 @@ fn the_actual_opc_writer_round_trips_the_ole_parts_bytes_byte_for_byte() {
     // reproduce the OLE part's bytes identically again, not merely once.
     let inventory2 =
         read_inventory(&rewritten, &limits).expect("read_inventory on the rewritten bytes");
-    let rewritten2 =
-        reserialize_unedited(&rewritten, &inventory2.members, &limits, &inventory2.comment)
-            .expect("reserialize_unedited must succeed a second time");
+    let rewritten2 = reserialize_unedited(
+        &rewritten,
+        &inventory2.members,
+        &limits,
+        &inventory2.comment,
+    )
+    .expect("reserialize_unedited must succeed a second time");
     let twice_round_tripped_ole_bytes = find_ole_bytes(&rewritten2, &limits);
     assert_eq!(twice_round_tripped_ole_bytes, ole_bytes);
 }
@@ -278,9 +281,8 @@ fn the_actual_opc_writer_round_trips_non_trivial_ole_bytes_including_a_full_payl
     let fixture = build_fixture_with_ole(&ole_bytes);
     let limits = OpcLimits::default();
     let inventory = read_inventory(&fixture, &limits).expect("read_inventory must succeed");
-    let rewritten =
-        reserialize_unedited(&fixture, &inventory.members, &limits, &inventory.comment)
-            .expect("reserialize_unedited must succeed");
+    let rewritten = reserialize_unedited(&fixture, &inventory.members, &limits, &inventory.comment)
+        .expect("reserialize_unedited must succeed");
     let round_tripped = find_ole_bytes(&rewritten, &limits);
     assert_eq!(
         round_tripped, ole_bytes,

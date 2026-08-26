@@ -347,9 +347,8 @@ fn real_fixture_content_type_rename_and_rel_add_are_named_semantically() {
 
     // No false positive: a byte-identical pair (the real, unedited
     // round-trip) must report neither new finding kind -- or anything else.
-    let unedited =
-        reserialize_unedited(&original, &inventory.members, &limits, &inventory.comment)
-            .expect("reserialize_unedited");
+    let unedited = reserialize_unedited(&original, &inventory.members, &limits, &inventory.comment)
+        .expect("reserialize_unedited");
     let clean_report =
         detect_package_losses(&original, &inventory, &unedited, &ChangeSet::new(), &limits)
             .expect("detect_package_losses");

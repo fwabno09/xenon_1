@@ -184,6 +184,32 @@ fn eocd_found_behind_comment() {
     assert_eq!(inv.members.len(), baseline.members.len());
 }
 
+/// SPEC-03 "ZIP writer settings (pinned table)", archive-comment row:
+/// "original comment preserved on round-trip" — the read half of that
+/// contract. `PartInventory::comment` must carry the EOCD comment's bytes
+/// verbatim, and a comment-less archive (the baseline fixture, matching
+/// every checked-in 00_smoke `.pptx`) must capture an empty one, never
+/// `None`-shaped confusion or a stray byte.
+#[test]
+fn read_inventory_captures_the_eocd_comment_verbatim() {
+    let plain = fixture_bytes("minimal");
+    let baseline = read_inventory(&plain, &OpcLimits::default()).expect("baseline opens");
+    assert_eq!(
+        baseline.comment,
+        Vec::<u8>::new(),
+        "a comment-less fixture must capture an empty comment"
+    );
+
+    let comment_bytes = b"exported by a real tool, preserved for fidelity";
+    let commented = with_comment(plain, comment_bytes);
+    let inv =
+        read_inventory(&commented, &OpcLimits::default()).expect("comment-tolerant EOCD scan");
+    assert_eq!(
+        inv.comment, comment_bytes,
+        "the declared-length comment field must be captured byte-for-byte"
+    );
+}
+
 #[test]
 fn eocd_scan_skips_fake_candidate_in_comment() {
     // A fake EOCD whose CD offset/size point far outside the file: the scan
@@ -204,6 +230,12 @@ fn eocd_scan_skips_fake_candidate_in_comment() {
     let inv = read_inventory(&commented, &OpcLimits::default())
         .expect("fake EOCD in comment must not shadow the real record");
     assert_eq!(inv.members.len(), baseline.members.len());
+    // The comment capture is keyed off the REAL EOCD's position (the one
+    // the self-consistency check accepted), so the genuine archive's own
+    // comment is exactly the bytes trailing it -- here, the whole `fake`
+    // blob, verbatim, since that is genuinely what follows the real record
+    // in this hand-built file.
+    assert_eq!(inv.comment, fake);
 }
 
 #[test]

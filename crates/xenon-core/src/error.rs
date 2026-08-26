@@ -672,12 +672,12 @@ pub fn map_render_slide_error(stage: &str, e: &RenderSlideError) -> XnError {
 /// `Requires64`, `CommentTooLong` — are genuine write-back failures with no
 /// other catalog home, and are App D row 9's "ZIP" clause verbatim. Note
 /// that all of them are *format ceilings of this writer*, not corrupt
-/// input: a package that
-/// opened cleanly can still fail to write back if it needs ZIP64 output,
-/// which `xenon_opc::writer` does not implement (its own module doc says
-/// so). That combination is honest to surface as `E_SERIALIZE` — the
-/// engine really cannot produce bytes — rather than as `E_INTERNAL`, which
-/// would imply a defect rather than a documented unimplemented capability.
+/// input: a package that opened cleanly can still fail to write back if it
+/// needs ZIP64 output, which `xenon_opc::writer` does not implement (its
+/// own module doc says so). That combination is honest to surface as
+/// `E_SERIALIZE` — the engine really cannot produce bytes — rather than as
+/// `E_INTERNAL`, which would imply a defect rather than a documented
+/// unimplemented capability.
 #[must_use]
 pub fn map_write_error(stage: &str, e: &WriteError) -> XnError {
     match e {
