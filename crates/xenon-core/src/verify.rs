@@ -332,7 +332,9 @@ use crate::image::resolve_slide_images;
 use crate::json::{array_elements, object_fields, parse_string, skip_ws};
 use crate::presentation::{slide_order, slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU};
 use crate::render::slide_part_names;
-use crate::shape_kind::{slide_unrecognized_graphic_frames, CHART_GRAPHIC_DATA_URI};
+use crate::shape_kind::{
+    slide_malformed_table_frame_ids, slide_unrecognized_graphic_frames, CHART_GRAPHIC_DATA_URI,
+};
 use crate::text::{resolve_slide_run_styles, resolve_slide_text_runs};
 use crate::theme::{
     effective_clr_map, element_local_name, read_clr_map, read_color_scheme, read_font_scheme,
@@ -832,6 +834,63 @@ fn collect_graphic_frame_diagnostics(
                     "graphic frame present-but-opaque: {feature} -- this reader does not \
                      decompose its internals into typed content; the frame's own bounds \
                      still resolve and its bytes still round-trip verbatim"
+                ),
+            )
+            .with_detail(vec![("feature".to_string(), JsonValue::str(feature))]),
+        );
+    }
+}
+
+/// `xenon_model::tree::GraphicFrame::table`'s own doc comment
+/// (`crates/xenon-model/src/tree.rs`) already promises that its field is
+/// `None` "in three cases, deliberately not distinguished by this field
+/// alone (a diagnostic, not a richer enum, marks the difference)". Before
+/// this function, that promise was unmet for the two genuinely anomalous
+/// cases -- see [`slide_malformed_table_frame_ids`]'s own doc comment for
+/// exactly which two, and why the third (a chart/SmartArt/OLE frame,
+/// which legitimately has no `a:tbl` at all) is deliberately excluded from
+/// its classification and therefore never reaches this collector. Same
+/// "recognized, well-formed URI, malformed own content" registry row as
+/// [`collect_graphic_frame_diagnostics`]'s own case is "well-formed URI,
+/// unrecognized kind" -- a deliberately separate function (rather than
+/// folded into that one) since that one's own doc comment scopes itself
+/// explicitly to the unrecognized-URI case, and its own test suite was
+/// written expecting exactly that scope.
+///
+/// One `unsupported-feature` info record per malformed frame, addressed to
+/// the frame's own resolved bounds -- same shape, severity, and
+/// rects-lookup-skip-if-absent posture (DX-INV-2) as
+/// [`collect_graphic_frame_diagnostics`]'s own loop.
+fn collect_malformed_table_diagnostics(
+    tree: &ShapeTree,
+    rects: &[ResolvedRect],
+    slide_number: u32,
+    out: &mut Vec<Diagnostic>,
+) {
+    for object_id in slide_malformed_table_frame_ids(tree) {
+        let Some(rect) = rects.iter().find(|r| r.id == object_id) else {
+            continue;
+        };
+        let geometry = GeometryEmu {
+            x: rect.off_x,
+            y: rect.off_y,
+            cx: rect.ext_cx,
+            cy: rect.ext_cy,
+        };
+        let feature = "graphic:table-malformed";
+        out.push(
+            Diagnostic::new(
+                DiagnosticClass::UnsupportedFeature,
+                Severity::Info,
+                slide_number,
+                object_id,
+                Some(geometry),
+                format!(
+                    "graphic frame present-but-opaque: {feature} -- this frame's own \
+                     a:graphicData@uri names a DrawingML table, but its a:tbl subtree has no \
+                     parseable grid (missing entirely, or a:tblGrid with zero a:gridCol \
+                     entries); the frame's own bounds still resolve and its bytes still \
+                     round-trip verbatim"
                 ),
             )
             .with_detail(vec![("feature".to_string(), JsonValue::str(feature))]),
@@ -2365,6 +2424,9 @@ pub fn verify_package_cancellable(
             // row -- see `collect_graphic_frame_diagnostics`'s own doc
             // comment for the full account.
             collect_graphic_frame_diagnostics(&lifted.tree, &rects, slide_number, &mut diagnostics);
+            // The sibling "recognized but malformed" table case --
+            // see `collect_malformed_table_diagnostics`'s own doc comment.
+            collect_malformed_table_diagnostics(&lifted.tree, &rects, slide_number, &mut diagnostics);
         }
 
         // DX-A3's contrast/min-size detector: resolve this slide's own

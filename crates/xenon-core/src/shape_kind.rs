@@ -813,6 +813,62 @@ fn collect_tables(nodes: &[ShapeNode], out: &mut Vec<(ObjectId, RawTable)>) {
     }
 }
 
+/// Every [`ShapeNode::GraphicFrame`] on `tree` (descending into groups)
+/// whose own `graphic_ref.uri` is exactly [`TABLE_GRAPHIC_DATA_URI`] — so
+/// this codebase *does* recognize it as a table, unlike
+/// [`slide_unrecognized_graphic_frames`]'s territory — but whose `a:tbl`
+/// subtree [`table_in_graphic_frame_bag`] cannot actually parse: the
+/// complement of [`slide_tables`] within [`slide_table_frame_ids`]'s own
+/// classification (every id [`slide_table_frame_ids`] returns is in
+/// exactly one of [`slide_tables`]'s id set or this one, never both, never
+/// neither — `slide_tables_ids_are_a_subset_of_slide_table_frame_ids`'s own
+/// sanity assertion that `frame_ids.len() > table_ids.len()` whenever an
+/// unparseable table exists is this exact complement made concrete). Two
+/// real sub-cases, both already named and tested at
+/// [`table_in_graphic_frame_bag`]'s own site
+/// (`table_in_graphic_frame_bag_none_without_a_tbl_element` /
+/// `_none_when_tblgrid_has_no_gridcols`), neither of which real PowerPoint
+/// authors but neither of which the schema forbids: a table-URI frame with
+/// no `a:tbl` child at all, or one whose `a:tblGrid` has zero parseable
+/// `a:gridCol` entries (nothing to lay a grid out with).
+///
+/// [`crate::verify::collect_malformed_table_diagnostics`] is the one
+/// caller that turns this classification into a real diagnostic record —
+/// it closes a promise [`xenon_model::tree::GraphicFrame::table`]'s own
+/// doc comment (`crates/xenon-model/src/tree.rs`) already made: a `None`
+/// table field "in three cases, deliberately not distinguished by this
+/// field alone (a diagnostic, not a richer enum, marks the difference)".
+/// Before this function and its caller, no diagnostic anywhere actually
+/// marked the difference — a table-URI frame with an unparseable `a:tbl`
+/// resolved geometry and round-tripped silently, indistinguishable in the
+/// report from a frame whose table typed perfectly fine.
+///
+/// [`GraphicFrame`]: xenon_model::tree::GraphicFrame
+#[must_use]
+pub fn slide_malformed_table_frame_ids(tree: &ShapeTree) -> Vec<ObjectId> {
+    let mut out = Vec::new();
+    collect_malformed_table_frames(&tree.shapes, &mut out);
+    out
+}
+
+fn collect_malformed_table_frames(nodes: &[ShapeNode], out: &mut Vec<ObjectId>) {
+    for node in nodes {
+        match node {
+            ShapeNode::GraphicFrame(gf) => {
+                let is_table_uri = gf
+                    .graphic_ref
+                    .as_ref()
+                    .is_some_and(|r| r.uri == TABLE_GRAPHIC_DATA_URI);
+                if is_table_uri && table_in_graphic_frame_bag(&gf.unknown).is_none() {
+                    out.push(gf.id);
+                }
+            }
+            ShapeNode::Group(g) => collect_malformed_table_frames(&g.children, out),
+            ShapeNode::Shape(_) | ShapeNode::Connector(_) | ShapeNode::Picture(_) => {}
+        }
+    }
+}
+
 /// Recognized `a:graphicData@uri` for SmartArt/DrawingML-diagram graphic
 /// frames (ECMA-376's own registered graphic-type URI for `dgm:relIds`
 /// content) — the *third* [`GraphicFrame`] sub-kind carved out of
@@ -2089,6 +2145,107 @@ mod tests {
                 "{id:?} is in slide_tables but missing from slide_table_frame_ids"
             );
         }
+    }
+
+    /// STRUCTURE, not just presence: a genuinely parseable table, a
+    /// table-URI frame whose `a:tbl` has zero `a:gridCol` entries, a
+    /// table-URI frame with no `a:graphic` bag entry at all (no `a:tbl` to
+    /// find), a chart, and a malformed table nested inside a group --
+    /// interleaved with an ordinary shape. Only the two malformed frames
+    /// (top-level and nested) may come back; the real table and the chart
+    /// must both be excluded.
+    #[test]
+    fn slide_malformed_table_frame_ids_recognizes_only_broken_table_uri_frames_including_nested_in_groups()
+    {
+        let tree = ShapeTree {
+            shapes: vec![
+                shape_node("a#1", Some(br#"<a:prstGeom prst="rect"/>"#)),
+                graphic_frame_node_with_bag("a#2", TABLE_GRAPHIC_DATA_URI, table_graphic_bag()),
+                graphic_frame_node_with_bag(
+                    "a#3",
+                    TABLE_GRAPHIC_DATA_URI,
+                    unparseable_table_graphic_bag(),
+                ),
+                graphic_frame_node_with_uri("a#4", Some(TABLE_GRAPHIC_DATA_URI)),
+                graphic_frame_node_with_uri(
+                    "a#5",
+                    Some("http://schemas.openxmlformats.org/drawingml/2006/chart"),
+                ),
+                group_node(
+                    "a#6",
+                    vec![graphic_frame_node_with_bag(
+                        "a#7",
+                        TABLE_GRAPHIC_DATA_URI,
+                        unparseable_table_graphic_bag(),
+                    )],
+                ),
+            ],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let mut ids = slide_malformed_table_frame_ids(&tree);
+        ids.sort();
+        let mut expected = vec![
+            ObjectId::from_key("a#3"),
+            ObjectId::from_key("a#4"),
+            ObjectId::from_key("a#7"),
+        ];
+        expected.sort();
+        assert_eq!(
+            ids, expected,
+            "only the three broken table-URI frames (zero-gridCol, no bag \
+             entry at all, and nested-in-group zero-gridCol) may come back \
+             -- the real table and the chart must both be excluded"
+        );
+    }
+
+    /// The complement property stated at both sites' own doc comments: a
+    /// table-URI frame is *always* in exactly one of
+    /// [`slide_tables`]'s id set or [`slide_malformed_table_frame_ids`]'s,
+    /// never both, never neither.
+    #[test]
+    fn slide_malformed_table_frame_ids_is_the_exact_complement_of_slide_tables_within_slide_table_frame_ids(
+    ) {
+        let tree = ShapeTree {
+            shapes: vec![
+                graphic_frame_node_with_bag("a#1", TABLE_GRAPHIC_DATA_URI, table_graphic_bag()),
+                graphic_frame_node_with_bag(
+                    "a#2",
+                    TABLE_GRAPHIC_DATA_URI,
+                    unparseable_table_graphic_bag(),
+                ),
+                graphic_frame_node_with_uri(
+                    "a#3",
+                    Some("http://schemas.openxmlformats.org/drawingml/2006/chart"),
+                ),
+            ],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let frame_ids = slide_table_frame_ids(&tree);
+        let real_ids: std::collections::BTreeSet<ObjectId> =
+            slide_tables(&tree).into_iter().map(|(id, _)| id).collect();
+        let malformed_ids: std::collections::BTreeSet<ObjectId> =
+            slide_malformed_table_frame_ids(&tree).into_iter().collect();
+        assert!(
+            real_ids.is_disjoint(&malformed_ids),
+            "a table frame must never be both real and malformed"
+        );
+        for id in &frame_ids {
+            assert!(
+                real_ids.contains(id) || malformed_ids.contains(id),
+                "{id:?} is a classified table frame but is in neither the \
+                 real nor the malformed set"
+            );
+        }
+        assert_eq!(
+            real_ids.len() + malformed_ids.len(),
+            frame_ids.len(),
+            "the two sets together must exactly cover every classified \
+             table frame with no overlap"
+        );
     }
 
     // ---------------------------------- unrecognized graphic frames (charts)

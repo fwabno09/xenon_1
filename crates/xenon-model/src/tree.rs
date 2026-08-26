@@ -1762,17 +1762,30 @@ pub struct GraphicFrame {
     pub graphic_ref: Option<GraphicRef>,
     /// The graphic's own mined [`Table`] content — see that struct's own
     /// doc comment for the exact typed-vs-opaque scope split. `None` in
-    /// three cases, deliberately not distinguished by this field alone (a
-    /// diagnostic, not a richer enum, marks the difference — see
+    /// three cases, deliberately not distinguished by this field alone: (1)
+    /// this frame is not a table at all (a chart/SmartArt/OLE frame — the
+    /// overwhelmingly common case, since most `GraphicFrame`s are not
+    /// tables) — the expected shape, never diagnosed as an anomaly (see
     /// `build_graphic_frame`'s own doc comment in `crates/xenon-model/src/
-    /// lift.rs` for which case a given `None` came from): this frame is
-    /// not a table at all (a chart/SmartArt/OLE frame — the overwhelmingly
-    /// common case, since most `GraphicFrame`s are not tables); it has an
-    /// `a:graphicData` but no `a:tbl` child to mine; or it has one but
+    /// lift.rs`, which stays kind-agnostic about `uri` on purpose and so
+    /// cannot itself tell this case apart from the next two); (2) it has an
+    /// `a:graphicData` but no `a:tbl` child to mine; or (3) it has one but
     /// `a:tblGrid` contains zero parseable `a:gridCol` entries (nothing to
     /// lay a grid out with) — never a half-built [`Table`] with an empty
     /// grid, same "never a fabricated non-empty shell" posture as every
-    /// other `Option`-typed field in this module.
+    /// other `Option`-typed field in this module. Cases (2) and (3) *are*
+    /// distinguished from case (1) — a diagnostic, not a richer enum, marks
+    /// the difference — but one layer up, not here: this crate cannot
+    /// itself know which `uri` string means "table" (that classification
+    /// is downstream — [`GraphicRef`]'s own doc comment states the
+    /// identical reasoning for why `uri` stays an opaque string in this
+    /// crate), so the layer that already owns that classification does the
+    /// diagnosing instead (this project's `xenon-core::shape_kind::
+    /// slide_malformed_table_frame_ids` classification, reported by
+    /// `xenon-core::verify::collect_malformed_table_diagnostics` — a
+    /// downstream crate this one cannot depend on or doc-link to —
+    /// ARCH-REQ-1 — described here only in prose, the identical posture
+    /// `xenon-core::table`'s own mention two paragraphs down already takes).
     ///
     /// **This field is a MINED COPY, exactly like `graphic_ref.uri` above
     /// — it changes nothing about round-trip.** `a:graphic` in full,
