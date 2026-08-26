@@ -990,6 +990,86 @@ fn duplicate_cnvpr_ids_get_dup_suffix_and_diag() {
     assert_emit_identity(&tree, &lp, "dup ids");
 }
 
+/// `p:oleObj@spid` is read through the markup-compatibility wrapper
+/// PowerPoint really writes it in.
+///
+/// The markup below is `Test_Examples/pptx/poi_bug54570.pptx`'s own
+/// `p:graphicFrame`, trimmed to the elements that matter: PowerPoint
+/// wraps `p:oleObj` in `mc:AlternateContent/mc:Choice[@Requires="v"]`
+/// whenever the OLE frame carries a legacy VML preview, and puts an
+/// `mc:Fallback` beside it. **Only the wrapped `mc:Choice` copy carries
+/// `spid`** — the `mc:Fallback` copy in that real file has none — so a
+/// reader that looks only at `a:graphicData`'s direct children comes away
+/// with `ole_spid: None` and can never resolve the frame's `vmlDrawing`
+/// preview. That is not hypothetical: it is why that fixture's embedded
+/// Excel chart painted a placeholder grid rather than its `image1.emf`.
+///
+/// Both forms are pinned here — the direct child (already supported) and
+/// the wrapped one — so neither can regress into the other's behavior.
+#[test]
+fn ole_spid_is_read_whether_or_not_powerpoint_wrapped_it_in_alternate_content() {
+    let frame = |ole: &str| {
+        format!(
+            concat!(
+                "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"4\" name=\"Object 3\"/>",
+                "<p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>",
+                "<p:xfrm><a:off x=\"1262063\" y=\"1049338\"/>",
+                "<a:ext cx=\"8793162\" cy=\"4756150\"/></p:xfrm>",
+                "<a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/",
+                "presentationml/2006/ole\">{}</a:graphicData></a:graphic></p:graphicFrame>"
+            ),
+            ole
+        )
+    };
+    let spid_of = |xml: Vec<u8>| {
+        let tree = parse(&xml);
+        let mut diags = Vec::new();
+        let lp = lift_ok(&tree, "/ppt/slides/slide1.xml", &mut diags);
+        match &lp.tree.shapes[0] {
+            ShapeNode::GraphicFrame(gf) => gf.ole_spid.clone(),
+            other => panic!("expected a GraphicFrame, got {other:?}"),
+        }
+    };
+
+    // The plain, unwrapped form -- unchanged behavior.
+    let bare = slide_xml(&frame(
+        "<p:oleObj spid=\"_x0000_s1026\" name=\"Worksheet\" r:id=\"rId3\"/>",
+    ));
+    assert_eq!(
+        spid_of(bare).as_deref(),
+        Some("_x0000_s1026"),
+        "a p:oleObj directly under a:graphicData must still be read"
+    );
+
+    // The wrapped form, exactly as poi_bug54570.pptx authors it: the
+    // `mc:Choice` copy carries `spid`, the `mc:Fallback` copy does not.
+    let wrapped = slide_xml(&frame(concat!(
+        "<mc:AlternateContent ",
+        "xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\">",
+        "<mc:Choice xmlns:v=\"urn:schemas-microsoft-com:vml\" Requires=\"v\">",
+        "<p:oleObj spid=\"_x0000_s1026\" name=\"Worksheet\" r:id=\"rId3\"/>",
+        "</mc:Choice>",
+        "<mc:Fallback><p:oleObj name=\"Worksheet\" r:id=\"rId3\"/></mc:Fallback>",
+        "</mc:AlternateContent>"
+    )));
+    assert_eq!(
+        spid_of(wrapped).as_deref(),
+        Some("_x0000_s1026"),
+        "the mc:AlternateContent-wrapped p:oleObj is the form PowerPoint \
+         actually writes for a VML-previewed OLE frame; missing it means \
+         the frame's preview image can never be resolved"
+    );
+
+    // A graphic frame with no p:oleObj anywhere still reports None --
+    // this widening must not invent a spid for every graphic frame.
+    let none = slide_xml(&frame("<a:tbl/>"));
+    assert_eq!(
+        spid_of(none),
+        None,
+        "a non-OLE graphicData must not acquire an ole_spid"
+    );
+}
+
 /// Same-local-name elements from a foreign namespace stay in the spTree
 /// bag, byte-verbatim; the lift types only what it can own (DM-REQ-8:
 /// survival never depends on subset membership). `p:cxnSp` and
