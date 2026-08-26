@@ -114,7 +114,9 @@ use xenon_xml::emit::UnknownBag;
 use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::{RawKind, RawTree};
 
-use crate::theme::{parse_hex_rgb, BgTileInfo, FillColorRef};
+use crate::theme::{
+    color_transform_ops_from_children, parse_hex_rgb, BgTileInfo, FillColorRef, FillRef,
+};
 
 /// The decimal-text-to-fixed-point boundary conversion every `c:v` cached
 /// value crosses exactly once, on the way in
@@ -173,6 +175,46 @@ pub enum ChartKind {
     Scatter,
     /// `c:radarChart`.
     Radar,
+}
+
+/// One class of chart text's own character style, as far as this slice
+/// paints text at all — read from a `c:txPr/a:p/a:pPr/a:defRPr`, which
+/// is where every chart part in this corpus puts it (a chart's text is
+/// styled per *element*, not per run: `c:catAx`, `c:valAx`, `c:legend`,
+/// `c:title` and `c:chartSpace` each carry at most one `c:txPr`, and
+/// their `a:p` is an empty style-carrier paragraph with no runs in it).
+///
+/// Every field is `Option`, so a missing one falls through to the next
+/// element in [`parse_chart_space`]'s own resolution order rather than
+/// masking it with a default — the same "absent is not the same as
+/// authored-default" discipline the rest of this module has.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChartTextStyle {
+    /// `a:defRPr@sz`, hundredths of a point. Ignored (left `None`)
+    /// outside `100..=40_000`, ECMA's own `ST_TextFontSize` range.
+    pub sz_centipt: Option<i32>,
+    /// `a:defRPr@b`.
+    pub bold: Option<bool>,
+    /// `a:defRPr/a:solidFill`, base colour plus its transform chain —
+    /// the chain matters: every modern PowerPoint chart writes its
+    /// label colour as `tx1` with `a:lumMod val="65000"` and
+    /// `a:lumOff val="35000"`, which is the `595959` grey those labels
+    /// actually render in, not black.
+    pub color: Option<FillRef>,
+}
+
+impl ChartTextStyle {
+    /// Field-wise fallback: `self`'s own authored fields win, `outer`
+    /// fills every gap. Used to walk the `c:catAx` -> `c:valAx` ->
+    /// `c:legend` -> `c:chartSpace` inheritance chain.
+    #[must_use]
+    fn or(self, outer: &ChartTextStyle) -> ChartTextStyle {
+        ChartTextStyle {
+            sz_centipt: self.sz_centipt.or(outer.sz_centipt),
+            bold: self.bold.or(outer.bold),
+            color: self.color.or_else(|| outer.color.clone()),
+        }
+    }
 }
 
 /// One `c:ser`, narrowly lifted (see the module's own doc comment for the
@@ -344,6 +386,32 @@ pub struct RawChart {
     ///
     /// Clamped to `ST_Overlap`'s own documented `-100..=100`.
     pub bar_overlap_pct: i64,
+    /// The style every non-title chart label paints with (value tick
+    /// labels, category labels, legend entries) — `c:catAx`'s own
+    /// `c:txPr`, then `c:valAx`'s, then `c:legend`'s, then
+    /// `c:chartSpace`'s, merged field-wise in that order.
+    ///
+    /// This slice paints all three of those label classes at one size
+    /// and colour rather than tracking them separately: every chart in
+    /// this corpus that authors more than one of these `c:txPr`
+    /// elements authors them **identically** (`poi_chart-slide-bg.pptx`
+    /// writes `sz="1197"` plus the same `tx1`/`lumMod 65000`/`lumOff
+    /// 35000` fill on its `c:catAx`, its `c:valAx` and its `c:legend`),
+    /// so one resolved style is not a loss of information on anything
+    /// real. A file that styled its legend differently from its axes
+    /// would take the category axis' own style for both — a disclosed
+    /// narrowing, CHT-REQ-2's deferral table.
+    pub label_style: ChartTextStyle,
+    /// The chart title's own style — `c:title`'s own `c:txPr` over
+    /// `c:chartSpace`'s.
+    pub title_style: ChartTextStyle,
+    /// `c:valAx/c:majorGridlines/c:spPr/a:ln/a:solidFill` (or
+    /// `c:catAx`'s, for a radar chart's own concentric rings), base
+    /// colour plus transform chain. `None` when the gridlines are
+    /// authored bare (`<c:majorGridlines/>`), which is what every
+    /// pre-2013 PowerPoint file in this corpus does and what
+    /// [`crate::render::CHART_GRIDLINE_DEFAULT_COLOR`] exists for.
+    pub gridline_color: Option<FillRef>,
     /// Any `c:valAx` on this plot area authors a direct `c:majorGridlines`
     /// child.
     pub value_axis_gridlines: bool,
@@ -523,6 +591,29 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
     } else {
         (0, 0)
     };
+    // Label/title character style, resolved down the same element
+    // chain PowerPoint itself inherits along: the category axis' own
+    // `c:txPr` first (it is the one every file authors), then the value
+    // axis', then the legend's, then the chart space's own document-
+    // level default. `ChartTextStyle::or` merges field-wise, so a file
+    // that authors only a size on the axis and only a colour on the
+    // chart space still gets both.
+    let space_style = tx_pr_style(tree, tree.root_index());
+    let legend_style = direct_child_by_local(tree, chart, b"legend")
+        .map(|l| tx_pr_style(tree, l))
+        .unwrap_or_default();
+    let mut axis_style = ChartTextStyle::default();
+    for tag in [b"catAx".as_slice(), b"valAx".as_slice()] {
+        for axis in direct_children_by_local(tree, plot_area, tag) {
+            axis_style = axis_style.or(&tx_pr_style(tree, axis));
+        }
+    }
+    let label_style = axis_style.or(&legend_style).or(&space_style);
+    let title_style = direct_child_by_local(tree, chart, b"title")
+        .map(|t| tx_pr_style(tree, t))
+        .unwrap_or_default()
+        .or(&space_style);
+    let gridline_color = major_gridline_color(tree, plot_area);
     let value_axis_gridlines = has_major_gridlines(tree, plot_area, b"valAx");
     let category_axis_gridlines = has_major_gridlines(tree, plot_area, b"catAx");
     let legend = legend_of(tree, chart);
@@ -541,6 +632,9 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
         series,
         bar_gap_width_pct,
         bar_overlap_pct,
+        label_style,
+        title_style,
+        gridline_color,
         value_axis_gridlines,
         category_axis_gridlines,
         legend,
@@ -894,6 +988,76 @@ fn scheme_or_srgb_color_in(tree: &RawTree, solid_fill: usize) -> Option<FillColo
     None
 }
 
+/// An `a:solidFill` node -> its base colour reference plus the ordered
+/// transform-op chain its colour element authors — [`scheme_or_srgb_
+/// color_in`]'s transform-aware sibling.
+///
+/// The plain one is right where the chain provably cannot matter (a
+/// series fill: every `c:ser/c:spPr/a:solidFill` in this corpus is a
+/// bare `a:schemeClr val="accentN"` with no children). It is wrong for
+/// text, where the chain is the whole answer: `tx1` + `lumMod 65000` +
+/// `lumOff 35000` is `595959`, and dropping the chain paints it pure
+/// black.
+fn solid_fill_ref_in(tree: &RawTree, solid_fill: usize) -> Option<FillRef> {
+    if let Some(n) = direct_child_by_local(tree, solid_fill, b"schemeClr") {
+        return element_attr_utf8(tree, n, b"val").map(|val| FillRef {
+            base: FillColorRef::Scheme(val),
+            transforms: color_transform_ops_from_children(tree, n),
+        });
+    }
+    if let Some(n) = direct_child_by_local(tree, solid_fill, b"srgbClr") {
+        return element_attr_utf8(tree, n, b"val")
+            .and_then(|v| parse_hex_rgb(&v))
+            .map(|rgb| FillRef {
+                base: FillColorRef::Srgb(rgb),
+                transforms: color_transform_ops_from_children(tree, n),
+            });
+    }
+    None
+}
+
+/// `owner`'s own `c:txPr/a:p/a:pPr/a:defRPr` -> [`ChartTextStyle`]; an
+/// all-`None` style when `owner` has no `c:txPr`, or one that carries no
+/// `a:defRPr` (a bare `<c:txPr><a:bodyPr/><a:lstStyle/></c:txPr>`).
+fn tx_pr_style(tree: &RawTree, owner: usize) -> ChartTextStyle {
+    let Some(def) = direct_child_by_local(tree, owner, b"txPr")
+        .and_then(|tx| direct_child_by_local(tree, tx, b"p"))
+        .and_then(|p| direct_child_by_local(tree, p, b"pPr"))
+        .and_then(|ppr| direct_child_by_local(tree, ppr, b"defRPr"))
+    else {
+        return ChartTextStyle::default();
+    };
+    ChartTextStyle {
+        sz_centipt: element_attr_utf8(tree, def, b"sz")
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .filter(|v| (100..=40_000).contains(v)),
+        bold: element_attr_utf8(tree, def, b"b")
+            .map(|v| matches!(v.trim(), "1" | "true")),
+        color: direct_child_by_local(tree, def, b"solidFill")
+            .and_then(|sf| solid_fill_ref_in(tree, sf)),
+    }
+}
+
+/// The first `c:majorGridlines/c:spPr/a:ln/a:solidFill` any `c:valAx` or
+/// `c:catAx` on this plot area authors. `None` when the gridlines are
+/// bare, which is not the same as "no gridlines" — [`has_major_
+/// gridlines`] answers that separately.
+fn major_gridline_color(tree: &RawTree, plot_area: usize) -> Option<FillRef> {
+    for tag in [b"valAx".as_slice(), b"catAx".as_slice()] {
+        for axis in direct_children_by_local(tree, plot_area, tag) {
+            let found = direct_child_by_local(tree, axis, b"majorGridlines")
+                .and_then(|g| direct_child_by_local(tree, g, b"spPr"))
+                .and_then(|sp| direct_child_by_local(tree, sp, b"ln"))
+                .and_then(|ln| direct_child_by_local(tree, ln, b"solidFill"))
+                .and_then(|sf| solid_fill_ref_in(tree, sf));
+            if found.is_some() {
+                return found;
+            }
+        }
+    }
+    None
+}
+
 /// Does any direct `plot_area` child named `axis_tag` (`b"valAx"` or
 /// `b"catAx"`) author a direct `c:majorGridlines` child.
 fn has_major_gridlines(tree: &RawTree, plot_area: usize, axis_tag: &[u8]) -> bool {
@@ -1134,6 +1298,88 @@ mod tests {
             read(r#"<c:gapWidth val="not a number"/>"#),
             (150, 0),
             "an unparseable value falls back, never panics"
+        );
+    }
+
+    /// `c:txPr` character style and `c:majorGridlines` colour, off a
+    /// byte-faithful excerpt of `poi_chart-slide-bg.pptx`'s own
+    /// `ppt/charts/chart1.xml` (its `c:catAx`, `c:valAx`, `c:legend` and
+    /// `c:title` `c:txPr` elements, and the `c:majorGridlines/c:spPr`
+    /// between them). Every value asserted here is what that file
+    /// authors, and each one shows up in PowerPoint's own export of it:
+    /// `sz="1197"` labels whose glyph pixels are exactly `595959`, an
+    /// `sz="1862"` non-bold title, and gridlines exactly `D9D9D9`.
+    /// REQ: CHT-REQ-9 (chart text style)
+    #[test]
+    fn parse_chart_space_reads_tx_pr_style_and_gridline_colour() {
+        let xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:title><c:overlay val="0"/><c:txPr><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr sz="1862" b="0" i="0"><a:solidFill><a:schemeClr val="tx1"><a:lumMod val="65000"/><a:lumOff val="35000"/></a:schemeClr></a:solidFill></a:defRPr></a:pPr></a:p></c:txPr></c:title><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser><c:gapWidth val="219"/><c:overlap val="-27"/></c:barChart><c:catAx><c:axId val="1"/><c:txPr><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr sz="1197" b="0"><a:solidFill><a:schemeClr val="tx1"><a:lumMod val="65000"/><a:lumOff val="35000"/></a:schemeClr></a:solidFill></a:defRPr></a:pPr></a:p></c:txPr></c:catAx><c:valAx><c:axId val="2"/><c:majorGridlines><c:spPr><a:ln w="9525" cap="flat" cmpd="sng" algn="ctr"><a:solidFill><a:schemeClr val="tx1"><a:lumMod val="15000"/><a:lumOff val="85000"/></a:schemeClr></a:solidFill><a:round/></a:ln></c:spPr></c:majorGridlines></c:valAx></c:plotArea><c:legend><c:legendPos val="b"/></c:legend></c:chart></c:chartSpace>"#;
+        let tree = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
+        let chart = parse_chart_space(&tree).expect("parses");
+
+        assert_eq!(chart.label_style.sz_centipt, Some(1197));
+        assert_eq!(chart.label_style.bold, Some(false));
+        let label_fill = chart.label_style.color.expect("c:catAx authors a fill");
+        assert_eq!(label_fill.base, FillColorRef::Scheme("tx1".to_string()));
+        assert_eq!(
+            label_fill.transforms,
+            vec![
+                xenon_layout::color::ColorTransformOp::LumMod(65_000),
+                xenon_layout::color::ColorTransformOp::LumOff(35_000),
+            ],
+            "the transform chain IS the colour -- tx1 alone is black, and              PowerPoint draws these labels 595959"
+        );
+
+        assert_eq!(chart.title_style.sz_centipt, Some(1862));
+        assert_eq!(
+            chart.title_style.bold,
+            Some(false),
+            "b=\"0\" -- this title is NOT bold, unlike the auto-title default"
+        );
+
+        let grid = chart.gridline_color.expect("c:majorGridlines authors spPr");
+        assert_eq!(grid.base, FillColorRef::Scheme("tx1".to_string()));
+        assert_eq!(
+            grid.transforms,
+            vec![
+                xenon_layout::color::ColorTransformOp::LumMod(15_000),
+                xenon_layout::color::ColorTransformOp::LumOff(85_000),
+            ]
+        );
+    }
+
+    /// A file with no `c:txPr` anywhere leaves every field `None`, so
+    /// the render side reaches its own documented fallbacks rather than
+    /// a fabricated default that would read as authored.
+    /// REQ: CHT-REQ-9 (chart text style)
+    #[test]
+    fn parse_chart_space_leaves_text_style_unset_when_nothing_authors_it() {
+        let xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart><c:valAx><c:axId val="1"/><c:majorGridlines/></c:valAx></c:plotArea></c:chart></c:chartSpace>"#;
+        let tree = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
+        let chart = parse_chart_space(&tree).expect("parses");
+        assert_eq!(chart.label_style, ChartTextStyle::default());
+        assert_eq!(chart.title_style, ChartTextStyle::default());
+        assert!(chart.value_axis_gridlines, "the gridlines ARE there");
+        assert_eq!(
+            chart.gridline_color, None,
+            "bare c:majorGridlines authors no colour -- absent, not black"
+        );
+    }
+
+    /// The chart-space-level `c:txPr` is the fallback for elements that
+    /// author none of their own -- what `poi_line-chart.pptx`,
+    /// `poi_bar-chart.pptx` and `poi_scatter-chart.pptx` all rely on
+    /// (`sz="1800"` on `c:chartSpace`, nothing on any axis).
+    /// REQ: CHT-REQ-9 (chart text style)
+    #[test]
+    fn chart_space_tx_pr_is_the_fallback_for_every_label() {
+        let xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart><c:catAx><c:axId val="1"/></c:catAx></c:plotArea></c:chart><c:txPr><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr sz="1800"/></a:pPr></a:p></c:txPr></c:chartSpace>"#;
+        let tree = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
+        let chart = parse_chart_space(&tree).expect("parses");
+        assert_eq!(chart.label_style.sz_centipt, Some(1800));
+        assert_eq!(
+            chart.title_style.sz_centipt,
+            Some(1800),
+            "an unstyled title inherits the same document-level default"
         );
     }
 
