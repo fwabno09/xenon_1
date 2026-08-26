@@ -67,7 +67,8 @@ use crate::theme::{
     resolve_slide_stroke_arrow_ends, resolve_slide_stroke_styles, resolve_slide_stroke_widths,
     resolve_slide_strokes_with_chain, show_master_sp, ClrMap, ColorScheme,
     FillToRect as ThemeFillToRect, FontScheme, GradientPathKind as ThemeGradientPathKind,
-    ResolvedGradient, ResolvedOuterShadow, ResolvedPathGradient, ResolvedSoftEdge,
+    ResolvedBgGradient, ResolvedGradient, ResolvedOuterShadow, ResolvedPathGradient,
+    ResolvedSoftEdge,
 };
 
 /// How many evenly spaced samples [`densify_gradient_stops`] generates
@@ -740,6 +741,29 @@ pub struct SlideSceneWithFills {
     /// gradient on top, then `background_image` on top of that, each only
     /// if present."
     pub background_gradient: Option<LinearGradient>,
+    /// [`Self::background_gradient`]'s own `a:path path="circle"` sibling
+    /// — the same whole-canvas background gradient, when the winning
+    /// chain level's shade geometry is a radial path rather than a linear
+    /// axis ([`crate::theme::ResolvedBgGradient::Path`]). This is
+    /// [`Self::path_gradients`]'s background-level counterpart exactly as
+    /// [`Self::background_gradient`] is [`Self::gradients`]'s, densified
+    /// and converted the identical way.
+    ///
+    /// **Never `Some` at the same time as [`Self::background_gradient`]**:
+    /// both come from one [`crate::theme::resolve_slide_background_gradient`]
+    /// call returning one enum, and `CT_GradientFillProperties`'
+    /// `EG_ShadeProperties` is an XML choice — a single `a:gradFill` is
+    /// `a:lin`-shaped or `a:path`-shaped, never both.
+    ///
+    /// Reached today only through the `p:bg/p:bgRef` style-matrix
+    /// indirection ([`crate::theme::bg_style_slot_grad_fill`], whose own
+    /// doc comment names the real fixtures); a *direct*
+    /// `p:bgPr/a:gradFill` authoring `a:path` stays unresolved, a
+    /// disclosed gap with no corpus deck behind it (see
+    /// [`crate::theme::resolve_slide_background_gradient`]'s own scope
+    /// note). `path_kind` is always `Circle` — `rect`/`shape` are filtered
+    /// out during resolution rather than painted as a guessed circle.
+    pub background_path_gradient: Option<PathGradient>,
     /// `(shape id, resolved outer drop shadow)` for every shape that
     /// resolves one ([`crate::theme::resolve_slide_shadows`]: a direct
     /// `p:spPr/a:effectLst/a:outerShdw`, or the theme's
@@ -1023,23 +1047,39 @@ pub fn resolve_slide_scene_with_theme(
             None => (None, None, BgFillRect::ZERO, None),
         };
 
-    // `background`'s own *gradient*-fill sibling (`p:bg/p:bgPr/a:gradFill`,
+    // `background`'s own *gradient*-fill sibling (`p:bg/p:bgPr/a:gradFill`
+    // or `p:bg/p:bgRef` -> a theme `a:gradFill` style-matrix slot,
     // [`SlideSceneWithFills::background_gradient`]'s own doc comment) --
     // a third, independent chain alongside the solid-color one just above
     // and `background_image`'s own picture chain, reusing the identical
-    // already-parsed `tree`/`layout_raw`/`master_raw` and the
-    // already-computed total-with-defaults `clr_map`/`scheme`. Needs no
-    // theme tree at all (unlike the per-shape `gradients` below): a
-    // background gradient's own stops are direct `p:bgPr` properties only,
-    // no `p:style/a:fillRef` style-matrix indirection yet
-    // ([`resolve_slide_background_gradient`]'s own doc comment), so there
-    // is no theme-dependent tier here to degrade. Densified and converted
-    // to the raster backend's own straight-`Rgba8` form immediately,
-    // the same "convert once, early" posture the per-shape `gradients`
-    // below already has.
-    let background_gradient: Option<LinearGradient> =
-        resolve_slide_background_gradient(tree, layout_raw, master_raw, &clr_map, &scheme)
-            .map(densify_resolved_background_gradient);
+    // already-parsed `tree`/`layout_raw`/`master_raw`/`theme_raw` and the
+    // already-computed total-with-defaults `clr_map`/`scheme`. `theme_raw`
+    // is only consulted for the `p:bgRef` style-matrix tier; an
+    // unresolvable theme degrades to the direct-`p:bgPr` result, not an
+    // error (same best-effort posture as `fills`/`gradients` below).
+    //
+    // One chain walk, one result: the `a:lin` and `a:path path="circle"`
+    // shade kinds are the two variants of a single
+    // [`ResolvedBgGradient`], so at most one of the two scene fields
+    // below is ever `Some` and a slide can never paint a linear
+    // background gradient found at one level *and* a path one found at
+    // another. Both are densified and converted to the raster backend's
+    // own straight-`Rgba8` form immediately, the same "convert once,
+    // early" posture the per-shape `gradients` below already has.
+    let (background_gradient, background_path_gradient): (
+        Option<LinearGradient>,
+        Option<PathGradient>,
+    ) = match resolve_slide_background_gradient(
+        tree, layout_raw, master_raw, theme_raw, &clr_map, &scheme,
+    ) {
+        Some(ResolvedBgGradient::Linear(g)) => {
+            (Some(densify_resolved_background_gradient(g)), None)
+        }
+        Some(ResolvedBgGradient::Path(g)) => {
+            (None, Some(densify_resolved_background_path_gradient(g)))
+        }
+        None => (None, None),
+    };
 
     // Direct a:gradFill, a p:style/a:fillRef pointing at a gradFill
     // style-list slot, or (absent both) the matching layout/master
@@ -1357,6 +1397,7 @@ pub fn resolve_slide_scene_with_theme(
         background_fill_rect,
         background_duotone,
         background_gradient,
+        background_path_gradient,
         shadows,
         soft_edges,
         tables,
@@ -1491,36 +1532,45 @@ fn densify_resolved_path_gradients(
     list: Vec<(ObjectId, ResolvedPathGradient)>,
 ) -> Vec<(ObjectId, PathGradient)> {
     list.into_iter()
-        .map(|(id, grad)| {
-            let dense = densify_gradient_stops(&grad.stops, GRADIENT_LUT_STEPS);
-            let stops = dense
-                .into_iter()
-                .map(|s| GradientStop {
-                    pos: s.pos,
-                    color: Rgba8 {
-                        r: s.color.r,
-                        g: s.color.g,
-                        b: s.color.b,
-                        a: s.color.a,
-                    },
-                })
-                .collect();
-            let path_kind = match grad.path_kind {
-                ThemeGradientPathKind::Circle => RasterGradientPathKind::Circle,
-                ThemeGradientPathKind::Rect => RasterGradientPathKind::Rect,
-                ThemeGradientPathKind::Shape => RasterGradientPathKind::Shape,
-            };
-            let ThemeFillToRect { l, t, r, b } = grad.fill_to_rect;
-            (
-                id,
-                PathGradient {
-                    stops,
-                    path_kind,
-                    fill_to_rect: RasterFillToRect { l, t, r, b },
-                },
-            )
-        })
+        .map(|(id, grad)| (id, densify_resolved_background_path_gradient(grad)))
         .collect()
+}
+
+/// The single-gradient half of [`densify_resolved_path_gradients`], also
+/// the slide **background** path gradient's own converter
+/// ([`SlideSceneWithFills::background_path_gradient`]) --
+/// [`densify_resolved_background_gradient`]'s `a:path` sibling, and the
+/// same "one bare gradient, no owning `ObjectId` to pair with" shape that
+/// function's own doc comment describes for the linear case. Densifies to
+/// straight [`Rgba8`] exactly as every other gradient converter here
+/// does, plus a trivial `path_kind`/`fill_to_rect` field copy through the
+/// raster crate's own mirrored types (both plain `Copy` enums/structs, no
+/// conversion logic needed beyond the type name).
+fn densify_resolved_background_path_gradient(grad: ResolvedPathGradient) -> PathGradient {
+    let dense = densify_gradient_stops(&grad.stops, GRADIENT_LUT_STEPS);
+    let stops = dense
+        .into_iter()
+        .map(|s| GradientStop {
+            pos: s.pos,
+            color: Rgba8 {
+                r: s.color.r,
+                g: s.color.g,
+                b: s.color.b,
+                a: s.color.a,
+            },
+        })
+        .collect();
+    let path_kind = match grad.path_kind {
+        ThemeGradientPathKind::Circle => RasterGradientPathKind::Circle,
+        ThemeGradientPathKind::Rect => RasterGradientPathKind::Rect,
+        ThemeGradientPathKind::Shape => RasterGradientPathKind::Shape,
+    };
+    let ThemeFillToRect { l, t, r, b } = grad.fill_to_rect;
+    PathGradient {
+        stops,
+        path_kind,
+        fill_to_rect: RasterFillToRect { l, t, r, b },
+    }
 }
 
 /// The fill-overlay v1 approximation's assembly step
@@ -1839,6 +1889,7 @@ pub fn render_slide_png_with_theme(
         &inputs.soft_edges,
         &inputs.path_gradients,
         inputs.background_gradient.as_ref(),
+        inputs.background_path_gradient.as_ref(),
     )
     .map_err(|e| RenderSlideError::Raster(e.to_string()))
 }
@@ -1895,6 +1946,7 @@ pub fn render_slide_jpeg_with_theme(
         &inputs.soft_edges,
         &inputs.path_gradients,
         inputs.background_gradient.as_ref(),
+        inputs.background_path_gradient.as_ref(),
     )
     .map_err(|e| RenderSlideError::Raster(e.to_string()))
 }
@@ -1960,6 +2012,11 @@ struct SlideRenderInputs {
     /// per-shape `ObjectId`" shape `background_image`/`background_tile`
     /// just above already have.
     background_gradient: Option<LinearGradient>,
+    /// [`SlideSceneWithFills::background_path_gradient`], carried straight
+    /// through unchanged -- `background_gradient`'s own
+    /// `a:path path="circle"` sibling, mutually exclusive with it by
+    /// construction (see that scene field's own doc comment).
+    background_path_gradient: Option<PathGradient>,
     /// [`SlideSceneWithFills::shadows`], converted to the raster
     /// backend's own [`ShadowPaint`] (color through the same
     /// [`resolved_color_to_rgba8`] every other color field uses; the
@@ -2012,6 +2069,7 @@ fn resolve_slide_render_inputs(
         background_fill_rect,
         background_duotone,
         background_gradient,
+        background_path_gradient,
         shadows,
         soft_edges,
         tables,
@@ -2158,6 +2216,7 @@ fn resolve_slide_render_inputs(
         background_fill_rect,
         background_duotone,
         background_gradient,
+        background_path_gradient,
         shadows,
         soft_edges,
         line_ends,

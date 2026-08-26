@@ -4277,6 +4277,310 @@ fn real_world_clr_map_ovr_present_but_inert_on_the_only_real_file_close_to_exerc
 }
 
 // ---------------------------------------------------------------------
+// p:bg/p:bgRef -> theme a:gradFill style-matrix slot, real-world proof.
+//
+// Before this slice, `crate::theme::resolve_bg_full` resolved a `p:bgRef`
+// only when the addressed `a:bgFillStyleLst`/`a:fillStyleLst` slot was a
+// plain `phClr` `a:solidFill` (`bg_style_slot_phclr_ops`); a `gradFill`
+// slot fell silently through to the next chain level, or to the terminal
+// default, and the canvas painted flat. A from-scratch rels-following
+// scan of all 235 `Test_Examples/pptx` decks (676 slide-level background
+// resolutions, each slide -> its own layout -> master -> theme) found
+// exactly five slides across two decks where that is what the *winning*
+// background level does; all five are pinned below, each against
+// PowerPoint's own COM-automation export of the same slide.
+// ---------------------------------------------------------------------
+
+/// `Test_Examples/pptx/poi_themes.pptx` slide4 (and its identical
+/// sibling slide6) -- the **`a:lin` half** of the `p:bgRef` gradient-slot
+/// fix, and the pixel-exact one.
+///
+/// Chain (confirmed by following the real rels, not assumed): slide4 ->
+/// `slideLayout28.xml` -> `slideMaster3.xml` -> `theme3.xml`. Neither the
+/// slide nor the layout authors a `p:bg`; the **master** authors
+/// `<p:bg><p:bgRef idx="1002"><a:schemeClr val="bg2"/></p:bgRef></p:bg>`,
+/// and `idx=1002` addresses `theme3.xml`'s own `a:bgFillStyleLst`
+/// position 2 -- a three-stop `a:gradFill` (`pos` 0 / 62000 / 100000, each
+/// stop a `phClr` carrying its own `shade`/`tint`/`satMod`/`lumMod`
+/// chain) with `<a:lin ang="5400000" scaled="0"/>`. The `p:bgRef`'s own
+/// `bg2` resolves through that master's `p:clrMap` to `theme3`'s `lt2`
+/// (`CAF278`), substitutes for every stop's `phClr`, and each stop's own
+/// op chain composes on top -- exactly the composition `resolve_bg_full`
+/// already performs for a *solid* slot, applied per stop.
+///
+/// Before this slice both slides rendered a flat white canvas. The four
+/// corner samples below are **byte-identical to PowerPoint's own export**
+/// of this slide, which is what makes this the fixture that proves the
+/// whole path -- slot lookup, `phClr` substitution, op-chain composition,
+/// densification, and the full-canvas paint -- and not just that
+/// something non-white now appears.
+#[test]
+fn real_world_bg_ref_lin_gradient_slot_paints_the_masters_linear_background() {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_themes.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide4 = names
+        .iter()
+        .find(|n| n.ends_with("slide4.xml"))
+        .expect("slide4 present");
+
+    let scene = resolve_slide_scene_with_theme(&bytes, slide4).expect("resolves");
+    assert!(
+        scene.background_gradient.is_some(),
+        "the master's bgRef addresses an a:lin gradFill slot, so the linear \
+         carrier must be populated"
+    );
+    assert!(
+        scene.background_path_gradient.is_none(),
+        "EG_ShadeProperties is a choice -- an a:lin slot must never also \
+         populate the a:path carrier"
+    );
+
+    let png_bytes = render_slide_png_with_theme(&bytes, slide4, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert_eq!((w, h), (960, 720));
+    let px = |x: u32, y: u32| {
+        let i = ((y * w + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+    // All four corners are bare background in both renders (this slide's
+    // own content is a centered white card). Every value below is
+    // PowerPoint's own exported pixel at that coordinate, verbatim.
+    assert_eq!(
+        px(2, 2),
+        [194, 243, 95, 255],
+        "top-left: pos-0 stop, was flat white before this slice"
+    );
+    assert_eq!(px(957, 2), [200, 244, 111, 255], "top-right");
+    assert_eq!(
+        px(2, 717),
+        [128, 163, 61, 255],
+        "bottom-left: pos-100000 end"
+    );
+    assert_eq!(px(957, 717), [141, 172, 81, 255], "bottom-right");
+}
+
+/// `Test_Examples/pptx/poi_themes.pptx` slide3 -- the **`a:path
+/// path="circle"` half**, on a deck whose author labelled this exact
+/// slide "Radial Gradient Fill On Slide Layout".
+///
+/// Chain: slide3 -> `slideLayout6.xml` -> `slideMaster1.xml` ->
+/// `theme1.xml`. The **layout** authors `<p:bg><p:bgRef idx="1003">
+/// <a:schemeClr val="bg2"/></p:bgRef></p:bg>`; `idx=1003` addresses
+/// `theme1.xml`'s `a:bgFillStyleLst` position 3, a two-stop `a:gradFill`
+/// (`phClr`+`tint 80000`+`satMod 300000` at `pos=0`, `phClr`+`shade
+/// 30000`+`satMod 200000` at `pos=100000`) whose shade geometry is
+/// `<a:path path="circle"><a:fillToRect l="50000" t="50000" r="50000"
+/// b="50000"/></a:path>` -- a centred point focus. `bg2` maps to `lt2`
+/// (`EEECE1`).
+///
+/// **Exactly matched**: the centre pixel (the `pos=0` stop, `252,247,221`)
+/// and all four corners (the `pos=100000` stop, `143,140,127`), each
+/// byte-identical to PowerPoint's own export -- so the stop colours, the
+/// `phClr` substitution, the op composition and the focus placement are
+/// all right.
+///
+/// **Deliberately not asserted**: the mid-edge and mid-quadrant pixels.
+/// `xenon_raster::backend::radial_gradient_shader` is a *disclosed v1
+/// approximation* (its own doc comment says so, and this slice reuses it
+/// unchanged rather than forking a second copy for backgrounds): it
+/// stretches a unit circle so the last stop lands on the bounding box's
+/// own edge **midpoints**, whereas real PowerPoint grows self-similar
+/// rings that reach the last stop at the **corners**. Measured against
+/// PowerPoint's export of this slide, that costs up to 25/255 per channel
+/// away from the centre and the corners -- e.g. at (300,200) Xenon paints
+/// `199,195,175` where PowerPoint paints `222,218,195`. Pinning those
+/// pixels would pin the approximation, not the contract; refining the
+/// shader is its own ticket, shared with the per-shape `path_gradients`
+/// that already depend on it.
+#[test]
+fn real_world_bg_ref_path_gradient_slot_paints_the_layouts_radial_background() {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_themes.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide3 = names
+        .iter()
+        .find(|n| n.ends_with("slide3.xml"))
+        .expect("slide3 present");
+
+    let scene = resolve_slide_scene_with_theme(&bytes, slide3).expect("resolves");
+    let grad = scene
+        .background_path_gradient
+        .as_ref()
+        .expect("the layout's bgRef addresses an a:path circle gradFill slot");
+    assert_eq!(grad.path_kind, GradientPathKind::Circle);
+    assert_eq!(
+        (
+            grad.fill_to_rect.l,
+            grad.fill_to_rect.t,
+            grad.fill_to_rect.r,
+            grad.fill_to_rect.b
+        ),
+        (50_000, 50_000, 50_000, 50_000),
+        "the theme entry's own a:fillToRect, carried through verbatim"
+    );
+    assert!(
+        scene.background_gradient.is_none(),
+        "an a:path slot must never also populate the a:lin carrier"
+    );
+
+    let png_bytes = render_slide_png_with_theme(&bytes, slide3, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert_eq!((w, h), (960, 720));
+    let px = |x: u32, y: u32| {
+        let i = ((y * w + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+    // Centre = the pos-0 stop; all four corners = the pos-100000 stop.
+    // Every value is PowerPoint's own exported pixel, verbatim.
+    assert_eq!(
+        px(479, 359),
+        [252, 247, 221, 255],
+        "focus centre: phClr(EEECE1) + tint 80000 + satMod 300000"
+    );
+    for (x, y) in [(2, 2), (957, 2), (2, 717), (957, 717)] {
+        assert_eq!(
+            px(x, y),
+            [143, 140, 127, 255],
+            "corner ({x},{y}): phClr(EEECE1) + shade 30000 + satMod 200000, \
+             flat white before this slice"
+        );
+    }
+}
+
+/// `Test_Examples/pptx/poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx`
+/// slides 2 and 3 -- the deck this slice was opened for, and the one where
+/// the bug was not merely a wrong colour but *illegibility*.
+///
+/// Chain: both slides -> `slideLayout4.xml` -> `slideMaster1.xml` ->
+/// `theme1.xml`. Neither slide authors a `p:bg`; the layout authors
+/// `<p:bg><p:bgRef idx="1002"><a:schemeClr val="bg1"/></p:bgRef></p:bg>`,
+/// and `idx=1002` addresses `theme1.xml`'s `a:bgFillStyleLst` position 2:
+/// a three-stop `a:gradFill` (`phClr`+`tint 55000`+`satMod 300000` at
+/// `pos=0`; `phClr`+`tint 65000`+`satMod 300000` at `pos=40000`;
+/// `phClr`+`shade 65000`+`satMod 300000` at `pos=100000`) with
+/// `<a:path path="circle"><a:fillToRect l="65000" b="98000"/></a:path>`
+/// -- an off-centre focus in the top-right. That layout also carries
+/// `<p:clrMapOvr><a:overrideClrMapping bg1="dk1" .../>`, so the `p:bgRef`'s
+/// own `bg1` resolves through *the layout's own* effective map to `dk1`
+/// (`sysClr windowText`, `lastClr 000000`) -- black, not the master map's
+/// white. `resolve_slide_background_gradient` already gave each chain
+/// level its own `effective_clr_map`, so this needs nothing from the
+/// separate `p:clrMapOvr` chaining work on `fix/clrmapovr-g7`.
+///
+/// Before this slice the layout's `p:bgRef` resolved to nothing, the chain
+/// fell through to the master's own `bgRef idx="1001"` (a plain solid
+/// slot, `bg1 -> lt1 -> FFFFFF`), and the canvas painted white -- under
+/// that same dark `p:clrMapOvr` the body text resolves to white too, so
+/// these two slides rendered white-on-white.
+///
+/// Asserted: the resolved stop colours and geometry (decidable from the
+/// XML alone), and the one pixel where this engine and PowerPoint agree
+/// exactly -- the focus point, where both paint the `pos=0` stop's
+/// `179,179,179`. That value is itself independently derivable: `tint`
+/// is a linear-light blend toward white (`xenon_layout::color`'s own
+/// documented, corpus-verified reading), so black at 55% tint is linear
+/// 0.45, sRGB-encoded to 179; `satMod` is a no-op on an achromatic
+/// colour. PowerPoint's own export peaks at exactly 179 in that same
+/// region.
+///
+/// Not asserted: per-pixel agreement away from the focus. This slot's
+/// `a:fillToRect` is a real *rectangle* (35% x 2% of the canvas), and
+/// PowerPoint fills that whole rectangle with the `pos=0` colour before
+/// radiating outward, while `radial_gradient_shader` collapses it to its
+/// centre point -- on top of the ellipse-vs-rings difference documented on
+/// the slide3 test above. Measured deviation against PowerPoint's export:
+/// 2/255 near the canvas centre, up to 59/255 in the far bottom-left. The
+/// direction and the dynamic range are right (see the inequality below);
+/// the exact ring shape is the shared shader's own open ticket.
+#[test]
+fn real_world_geom_lec1_layout_bg_ref_radial_slot_replaces_the_white_canvas() {
+    let Some(bytes) =
+        test_examples_pptx_or_skip("poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx")
+    else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+
+    for slide_name in ["slide2.xml", "slide3.xml"] {
+        let slide = names
+            .iter()
+            .find(|n| n.ends_with(slide_name))
+            .unwrap_or_else(|| panic!("{slide_name} present"));
+
+        let scene = resolve_slide_scene_with_theme(&bytes, slide).expect("resolves");
+        let grad = scene
+            .background_path_gradient
+            .as_ref()
+            .unwrap_or_else(|| panic!("{slide_name}: layout4's bgRef idx=1002 must resolve"));
+        assert_eq!(grad.path_kind, GradientPathKind::Circle);
+        assert_eq!(
+            (
+                grad.fill_to_rect.l,
+                grad.fill_to_rect.t,
+                grad.fill_to_rect.r,
+                grad.fill_to_rect.b
+            ),
+            (65_000, 0, 0, 98_000),
+            "{slide_name}: a:fillToRect's authored l/b, with t/r at ECMA's own 0 default"
+        );
+        // Densified endpoints (`densify_gradient_stops` samples the
+        // authored stops; the first and last samples are the endpoint
+        // colours themselves). bg1 -> layout override dk1 -> black, then
+        // each stop's own op chain.
+        let first = grad.stops.first().expect("at least one stop");
+        let last = grad.stops.last().expect("at least one stop");
+        assert_eq!(
+            (first.color.r, first.color.g, first.color.b),
+            (179, 179, 179),
+            "{slide_name}: pos-0 stop = black + tint 55000 (linear-light) + satMod 300000"
+        );
+        assert_eq!(
+            (last.color.r, last.color.g, last.color.b),
+            (0, 0, 0),
+            "{slide_name}: pos-100000 stop = black + shade 65000, still black"
+        );
+
+        let png_bytes = render_slide_png_with_theme(&bytes, slide, SCALE_FX_ONE).expect("renders");
+        let (w, h, pixels) = decode_png(&png_bytes);
+        assert_eq!((w, h), (960, 720));
+        let px = |x: u32, y: u32| {
+            let i = ((y * w + x) * 4) as usize;
+            [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+        };
+        // The a:fillToRect centre (0.825w, 0.01h) -- the one point where
+        // this engine and PowerPoint agree exactly, both painting the
+        // pos-0 stop.
+        assert_eq!(
+            px(792, 7),
+            [179, 179, 179, 255],
+            "{slide_name}: focus point paints the pos-0 stop, matching \
+             PowerPoint's own peak value in this region"
+        );
+        // The whole-canvas white this slice removes.
+        assert_ne!(
+            px(957, 2),
+            [255, 255, 255, 255],
+            "{slide_name}: top-right was flat white before this slice"
+        );
+        // Direction: the focus is top-right (`l=65000`, `b=98000`), so the
+        // gradient must run bright there and dark at the opposite corner.
+        // PowerPoint's own export agrees (179 vs 2 at these two points).
+        assert!(
+            px(957, 2)[0] > px(2, 717)[0] + 100,
+            "{slide_name}: top-right must be far brighter than bottom-left ({:?} vs {:?})",
+            px(957, 2),
+            px(2, 717)
+        );
+    }
+}
+
+// ---------------------------------------------------------------------
 // p:cxnSp real-world proof (crate::theme's fill/stroke/gradient/kind
 // collectors all now merge ShapeNode::Shape|Connector into one match arm;
 // this is the real-file check that the merge actually renders a
@@ -5711,6 +6015,7 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
             &soft_edges,
             &resolved.path_gradients,
             resolved.background_gradient.as_ref(),
+            resolved.background_path_gradient.as_ref(),
         )
         .expect("renders")
     };
@@ -6383,6 +6688,7 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
             &soft_edges,
             &resolved.path_gradients,
             resolved.background_gradient.as_ref(),
+            resolved.background_path_gradient.as_ref(),
         )
         .expect("renders")
     };
@@ -7354,6 +7660,7 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
             &soft_edges,
             &resolved.path_gradients,
             resolved.background_gradient.as_ref(),
+            resolved.background_path_gradient.as_ref(),
         )
         .expect("renders")
     };
