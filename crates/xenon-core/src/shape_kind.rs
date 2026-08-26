@@ -123,7 +123,17 @@ pub fn preset_name_kind(prst: &str, av_lst_text: &str) -> PathKind {
         // apex, `(2,2)`→bottom-right) is the identical triangle, just
         // starting from a different vertex in the closed loop — the same
         // three points, same resulting fill.
-        "triangle" | "flowChartExtract" => PathKind::Triangle,
+        // Batch 15: `triangle` resolves its `adj` (the apex's horizontal
+        // position) instead of discarding it. `flowChartExtract` shares
+        // the variant but declares **no `avLst` at all** — its own path
+        // is literally this preset at `adj = 50000` — so it is pinned to
+        // the default rather than reading a guide it never carries.
+        "triangle" => PathKind::Triangle {
+            adj: extract_adj_guide_value(text).unwrap_or(TRIANGLE_DEFAULT_ADJ),
+        },
+        "flowChartExtract" => PathKind::Triangle {
+            adj: TRIANGLE_DEFAULT_ADJ,
+        },
         // Four more no-`avLst` flowchart presets, each its own distinct
         // fixed polygon (verified this round — see
         // `xenon_raster::scene::PathKind`'s own doc comment for each
@@ -140,6 +150,189 @@ pub fn preset_name_kind(prst: &str, av_lst_text: &str) -> PathKind {
         // the real `presetShapeDefinitions.xml`, not the same round-2
         // fetch reused from memory).
         "dodecagon" => PathKind::Dodecagon,
+        // Round 9's confirmed bug (`Test_Examples/google_slides/
+        // gslides_003_shape_gallery_5sl.pptx` slides 2 and 3): both of
+        // these previously fell through to the `_ => PathKind::Rect` arm
+        // below and painted their full rotated bounding box -- the
+        // identical "unrecognized preset, silent bounding-box fallback"
+        // failure mode `rightArrow`/`leftArrow` had before round 5 and
+        // the `curvedConnector*` family had before round 6. Measured
+        // against a real PowerPoint 16.0 export of that file, the Rect
+        // fallback painted 28196px where the true pentagon covers
+        // 19352px, and 28024px where the true hexagon covers 21004px.
+        //
+        // `pentagon` is ECMA's *regular* pentagon (apex top-center),
+        // distinct from `flowChartOffpageConnector`'s own "home plate"
+        // pentagon this module already maps above; its `avLst` carries
+        // only the fixed `hf`/`vf` shaping constants, no adjustable
+        // guide, so it takes no parameter. `hexagon` does carry a real
+        // `adj` (default 25000), extracted the same
+        // `extract_adj_guide_value` way `roundRect`/`snip1Rect` already
+        // are. See each variant's own doc comment on
+        // `xenon_raster::scene::PathKind` for the fetched
+        // `<a:gdLst>`/`<a:pathLst>` and the pixel confirmation.
+        "pentagon" => PathKind::Pentagon,
+        // Round 10 phase 2 (`Test_Examples/pptx/lo_sd_tdf114848.pptx`
+        // slides 3 and 6, a LibreOffice "every shape" deck): three more
+        // presets that previously painted their bounding box.
+        // `heptagon`/`decagon` carry no `adj` at all — only fixed
+        // `hf`/`vf` stretch constants — so they take no parameter;
+        // `star4` carries `adj` (default 12500), its inner-vertex radius.
+        "heptagon" => PathKind::Heptagon,
+        "decagon" => PathKind::Decagon,
+        "star4" => PathKind::Star4 {
+            adj: extract_adj_guide_value(text).unwrap_or(STAR4_DEFAULT_ADJ),
+        },
+        "hexagon" => PathKind::Hexagon {
+            adj: extract_adj_guide_value(text).unwrap_or(HEXAGON_DEFAULT_ADJ),
+        },
+        // Corpus sweep phase 2 batch 2, same fixture: the arc-bearing and
+        // hole-bearing presets. `pie` is this module's first preset whose
+        // adjustable guides are *angles* rather than Pct1000 ratios (see
+        // `PIE_DEFAULT_ST_ANG`), and `donut`/`frame` the first whose fill
+        // has a hole in it — see `xenon_raster::scene::PathKind::
+        // ring_contours` for the opposite-winding construction that
+        // depends on, and `PathKind::Pie` for the `w`/`h` cross term in
+        // the true-angle → parametric-angle conversion.
+        "pie" => PathKind::Pie {
+            st_ang: extract_named_adj_guide_value(text, "adj1").unwrap_or(PIE_DEFAULT_ST_ANG),
+            en_ang: extract_named_adj_guide_value(text, "adj2").unwrap_or(PIE_DEFAULT_EN_ANG),
+        },
+        "donut" => PathKind::Donut {
+            adj: extract_adj_guide_value(text).unwrap_or(DONUT_DEFAULT_ADJ),
+        },
+        "frame" => PathKind::Frame {
+            adj: extract_named_adj_guide_value(text, "adj1").unwrap_or(FRAME_DEFAULT_ADJ),
+        },
+        // Batch 3: the third winding-hole preset, and the one that needed
+        // no new machinery at all -- three contours through the same
+        // multi-contour fill `donut`/`frame` already use.
+        "noSmoking" => PathKind::NoSmoking {
+            adj: extract_adj_guide_value(text).unwrap_or(NO_SMOKING_DEFAULT_ADJ),
+        },
+        // Batch 4: five straight-edge presets whose vertices are
+        // `adj`-driven insets from the box edges. Four carry an
+        // `ss = min(w,h)` cross term; see `xenon_raster::scene::PathKind::
+        // inset_polygon_points` for the per-preset derivation.
+        // Batch 8: the last two on that fixture's slide 6. `can`'s three
+        // `<a:path>` elements are independent overlays (its lid covers
+        // the body rather than subtracting from it); `teardrop`'s single
+        // path mixes arcs with `quadBezTo`, flattened like the arcs.
+        "can" => PathKind::Can {
+            adj: extract_adj_guide_value(text).unwrap_or(CAN_DEFAULT_ADJ),
+        },
+        "teardrop" => PathKind::Teardrop {
+            adj: extract_adj_guide_value(text).unwrap_or(TEARDROP_DEFAULT_ADJ),
+        },
+        // Batch 7: `bevel`'s sub-paths differ by ECMA `ST_PathFillMode`
+        // shading tier rather than by geometry -- see
+        // `xenon_raster::render::path_shade_fill` for those tiers'
+        // measured factors.
+        "bevel" => PathKind::Bevel {
+            adj: extract_adj_guide_value(text).unwrap_or(BEVEL_DEFAULT_ADJ),
+        },
+        // Batch 6: `funnel` carries no `avLst` at all -- the only preset
+        // this module maps with nothing adjustable -- so it takes no
+        // parameter, despite being the most involved geometry here (three
+        // off-centre ellipses, see `xenon_raster::scene::PathKind::Funnel`).
+        "funnel" => PathKind::Funnel,
+        // Batch 5: two more arc-bearing presets, both single-contour.
+        // `blockArc` shares `pie`'s angle-guide idiom (its `adj1`/`adj2`
+        // are 60000ths of a degree, not Pct1000) and adds a `ss`-fraction
+        // thickness; `plaque` is a plain `ss` fraction.
+        // Batch 12: a rounded speech bubble whose tail anchor is
+        // deliberately unpinned -- `adj1`/`adj2` routinely place it
+        // outside the shape, so no clamp is applied here or downstream.
+        "wedgeRoundRectCallout" => PathKind::WedgeRoundRectCallout {
+            adj1: extract_named_adj_guide_value(text, "adj1").unwrap_or(WEDGE_CALLOUT_DEFAULT_ADJ1),
+            adj2: extract_named_adj_guide_value(text, "adj2").unwrap_or(WEDGE_CALLOUT_DEFAULT_ADJ2),
+            adj3: extract_named_adj_guide_value(text, "adj3").unwrap_or(WEDGE_CALLOUT_DEFAULT_ADJ3),
+        },
+        "blockArc" => PathKind::BlockArc {
+            st_ang: extract_named_adj_guide_value(text, "adj1")
+                .unwrap_or(BLOCK_ARC_DEFAULT_ST_ANG),
+            i_st_ang: extract_named_adj_guide_value(text, "adj2")
+                .unwrap_or(BLOCK_ARC_DEFAULT_I_ST_ANG),
+            adj3: extract_named_adj_guide_value(text, "adj3").unwrap_or(BLOCK_ARC_DEFAULT_ADJ3),
+        },
+        "plaque" => PathKind::Plaque {
+            adj: extract_adj_guide_value(text).unwrap_or(PLAQUE_DEFAULT_ADJ),
+        },
+        // Batch 10: `mathNotEqual`, the largest single error left on that
+        // fixture's slide 3. Its `adj2` is an **angle** (60000ths of a
+        // degree, pinned to +-20 degrees of vertical) while `adj1`/`adj3`
+        // are Pct1000 -- a mixed guide set like `blockArc`'s.
+        "mathNotEqual" => PathKind::MathNotEqual {
+            adj1: extract_named_adj_guide_value(text, "adj1")
+                .unwrap_or(MATH_NOT_EQUAL_DEFAULT_ADJ1),
+            adj2: extract_named_adj_guide_value(text, "adj2")
+                .unwrap_or(MATH_NOT_EQUAL_DEFAULT_ADJ2),
+            adj3: extract_named_adj_guide_value(text, "adj3")
+                .unwrap_or(MATH_NOT_EQUAL_DEFAULT_ADJ3),
+        },
+        "parallelogram" => PathKind::Parallelogram {
+            adj: extract_adj_guide_value(text).unwrap_or(PARALLELOGRAM_DEFAULT_ADJ),
+        },
+        "corner" => PathKind::Corner {
+            adj1: extract_named_adj_guide_value(text, "adj1").unwrap_or(CORNER_DEFAULT_ADJ),
+            adj2: extract_named_adj_guide_value(text, "adj2").unwrap_or(CORNER_DEFAULT_ADJ),
+        },
+        "diagStripe" => PathKind::DiagStripe {
+            adj: extract_adj_guide_value(text).unwrap_or(DIAG_STRIPE_DEFAULT_ADJ),
+        },
+        "halfFrame" => PathKind::HalfFrame {
+            adj1: extract_named_adj_guide_value(text, "adj1").unwrap_or(HALF_FRAME_DEFAULT_ADJ),
+            adj2: extract_named_adj_guide_value(text, "adj2").unwrap_or(HALF_FRAME_DEFAULT_ADJ),
+        },
+        "notchedRightArrow" => PathKind::NotchedRightArrow {
+            adj1: extract_named_adj_guide_value(text, "adj1")
+                .unwrap_or(NOTCHED_RIGHT_ARROW_DEFAULT_ADJ),
+            adj2: extract_named_adj_guide_value(text, "adj2")
+                .unwrap_or(NOTCHED_RIGHT_ARROW_DEFAULT_ADJ),
+        },
+        // Round 9 (second half): `star5`, the last preset anywhere in
+        // the `Test_Examples/google_slides` corpus still taking the
+        // `_ => PathKind::Rect` fallback -- a five-pointed star painted
+        // as a solid rotated rectangle. Measured on slide 4 of
+        // `gslides_003_shape_gallery_5sl.pptx`: 27_966 px in a 235x236
+        // bbox (the 168px box rotated 45°), where the real star covers
+        // only ~32.6% of its box. Its own `adj` (default 19098) is the
+        // inner-vertex radius ratio; see
+        // `xenon_raster::scene::PathKind::Star5`.
+        "star5" => PathKind::Star5 {
+            adj: extract_adj_guide_value(text).unwrap_or(STAR5_DEFAULT_ADJ),
+        },
+        // Batch 13: the `prstGeom` tail. Four presets whose only
+        // ground-truth-backed instances live outside the `google_slides`
+        // corpus — `star8` and `bentUpArrow` on
+        // `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slides
+        // 11 and 21, `sun` on `poi_backgrounds.pptx` slide 3, and
+        // `stripedRightArrow` on `poi_keyframes.pptx` slide 1.
+        "star8" => PathKind::Star8 {
+            adj: extract_adj_guide_value(text).unwrap_or(STAR8_DEFAULT_ADJ),
+        },
+        "sun" => PathKind::Sun {
+            adj: extract_adj_guide_value(text).unwrap_or(SUN_DEFAULT_ADJ),
+        },
+        "bentUpArrow" => PathKind::BentUpArrow {
+            adj1: extract_named_adj_guide_value(text, "adj1").unwrap_or(BENT_UP_ARROW_DEFAULT_ADJ),
+            adj2: extract_named_adj_guide_value(text, "adj2").unwrap_or(BENT_UP_ARROW_DEFAULT_ADJ),
+            adj3: extract_named_adj_guide_value(text, "adj3").unwrap_or(BENT_UP_ARROW_DEFAULT_ADJ),
+        },
+        // Batch 14: `cloudCallout` shares `wedgeRoundRectCallout`'s
+        // unpinned-anchor idiom exactly — same two defaults, same
+        // "normally outside the shape" meaning — but drives a bubble
+        // trail rather than a tail wedge.
+        "cloudCallout" => PathKind::CloudCallout {
+            adj1: extract_named_adj_guide_value(text, "adj1").unwrap_or(CLOUD_CALLOUT_DEFAULT_ADJ1),
+            adj2: extract_named_adj_guide_value(text, "adj2").unwrap_or(CLOUD_CALLOUT_DEFAULT_ADJ2),
+        },
+        "stripedRightArrow" => PathKind::StripedRightArrow {
+            adj1: extract_named_adj_guide_value(text, "adj1")
+                .unwrap_or(STRIPED_RIGHT_ARROW_DEFAULT_ADJ),
+            adj2: extract_named_adj_guide_value(text, "adj2")
+                .unwrap_or(STRIPED_RIGHT_ARROW_DEFAULT_ADJ),
+        },
         "flowChartOffpageConnector" => PathKind::FlowChartOffpageConnector,
         "flowChartPunchedCard" => PathKind::FlowChartPunchedCard,
         // `flowChartOfflineStorage`'s own main fill sub-path is byte-
@@ -168,8 +361,14 @@ pub fn preset_name_kind(prst: &str, av_lst_text: &str) -> PathKind {
         // `<a:avLst>`/`<a:gdLst>`/`<a:pathLst>` this maps onto and the
         // real per-shape `w`/`h` formula `PathKind::arrow_points`
         // evaluates from it.
-        "rightArrow" => PathKind::RightArrow,
-        "leftArrow" => PathKind::LeftArrow,
+        "rightArrow" => PathKind::RightArrow {
+            adj1: extract_named_adj_guide_value(text, "adj1").unwrap_or(ARROW_DEFAULT_ADJ),
+            adj2: extract_named_adj_guide_value(text, "adj2").unwrap_or(ARROW_DEFAULT_ADJ),
+        },
+        "leftArrow" => PathKind::LeftArrow {
+            adj1: extract_named_adj_guide_value(text, "adj1").unwrap_or(ARROW_DEFAULT_ADJ),
+            adj2: extract_named_adj_guide_value(text, "adj2").unwrap_or(ARROW_DEFAULT_ADJ),
+        },
         // Round 6: the `curvedConnector*` family (App K B.9's confirmed
         // `Test_Examples/pptx/lo_oox_curvedConnectors.pptx` bug -- both of
         // its `p:cxnSp` shapes, `curvedConnector5`/`curvedConnector3`,
@@ -188,6 +387,32 @@ pub fn preset_name_kind(prst: &str, av_lst_text: &str) -> PathKind {
         // comment for the full fetched-formula account and exactly why
         // these guides are never clamped to `0..=100000` the way
         // `roundRect`'s own `adj` is.
+        // Round 10: the `bentConnector*` family — the straight-segment
+        // siblings of `curvedConnector*` above, same `<a:path
+        // fill="none">` stroke-only contract, same unclamped-guide
+        // treatment. Confirmed bugs: `Test_Examples/pptx/poi_shapes.pptx`
+        // slide 1 (`bentConnector3`) and `lo_oox_connectorConnection.pptx`
+        // slide 1 (`bentConnector5`), both previously drawing their
+        // bounding-box rectangle instead of an elbow.
+        "bentConnector3" => PathKind::BentConnector3 {
+            adj1: extract_named_adj_guide_value(text, "adj1").unwrap_or(BENT_CONNECTOR_DEFAULT_ADJ),
+        },
+        "bentConnector5" => PathKind::BentConnector5 {
+            adj1: extract_named_adj_guide_value(text, "adj1").unwrap_or(BENT_CONNECTOR_DEFAULT_ADJ),
+            adj2: extract_named_adj_guide_value(text, "adj2").unwrap_or(BENT_CONNECTOR_DEFAULT_ADJ),
+            adj3: extract_named_adj_guide_value(text, "adj3").unwrap_or(BENT_CONNECTOR_DEFAULT_ADJ),
+        },
+        // `actionButtonBlank`'s own real `<a:pathLst>` is literally
+        // `(l,t) (r,t) (r,b) (l,b)` -- a plain rectangle, with no `avLst`
+        // and no `gdLst` at all. So `PathKind::Rect` is not a fallback
+        // here, it is the *correct* geometry, and this explicit arm says
+        // so rather than leaving the preset to reach the same result by
+        // accident through `_ =>`. Verified: `Test_Examples/pptx/
+        // poi_51187.pptx` slide 1 renders at SSIM 1.0000 / 0.000% pixels
+        // differing against its real PowerPoint export. (The 3-D "button"
+        // look PowerPoint gives these presets comes from the shape's own
+        // `p:style`/effects, not from its geometry.)
+        "actionButtonBlank" => PathKind::Rect,
         "curvedConnector2" => PathKind::CurvedConnector2,
         "curvedConnector3" => PathKind::CurvedConnector3 {
             adj1: extract_named_adj_guide_value(text, "adj1")
@@ -283,6 +508,226 @@ const SMILEY_FACE_DEFAULT_ADJ: i32 = 4_653;
 /// treatment), not a shared implementation constant reused across
 /// unrelated presets.
 const SNIP_DEFAULT_ADJ: i32 = 16_667;
+
+/// `hexagon`'s own single `adj` guide default (`<a:gd name="adj"
+/// fmla="val 25000"/>` in that preset's own real
+/// `presetShapeDefinitions.xml` entry) — the notch inset, i.e. how far
+/// in from each vertical edge the flat top/bottom edges begin, in raw
+/// Pct1000 units of `ss = min(w,h)`. Its sibling `vf` guide is a fixed
+/// shaping constant, not user-adjustable, and is folded into
+/// `xenon_raster::scene::PathKind::hexagon_points`'s own exact `h/2`
+/// vertical term rather than extracted here.
+const HEXAGON_DEFAULT_ADJ: i32 = 25_000;
+
+/// `star5`'s own `adj` guide default (`<a:gd name="adj" fmla="val
+/// 19098"/>` in that preset's own real `presetShapeDefinitions.xml`
+/// entry) — the inner-vertex radius as a fraction of the outer one, via
+/// `iwd2 = */ swd2 a 50000`, so this default is `19098/50000 =
+/// 0.381966 = 1/φ²`, the classic pentagram ratio. Its `hf`/`vf`
+/// siblings are the same fixed stretch constants `pentagon` carries and
+/// are likewise not extracted here.
+const STAR5_DEFAULT_ADJ: i32 = 19_098;
+
+/// `star4`'s own `adj` guide default (`<a:gd name="adj" fmla="val
+/// 12500"/>`), the inner-vertex radius as a fraction of the outer one
+/// via `iwd2 = */ wd2 a 50000`. Unrelated to [`STAR5_DEFAULT_ADJ`]:
+/// ECMA picks a different default per star preset, and `star4` also has
+/// no `hf`/`vf` stretch at all.
+const STAR4_DEFAULT_ADJ: i32 = 12_500;
+
+/// `triangle`'s own `adj` guide default (`val 50000`) — the apex's
+/// horizontal position as a fraction of `w`, `pin 0 adj 100000`. Also
+/// the value `flowChartExtract` is pinned to, since that preset declares
+/// no `avLst` and its path is this one at exactly the default.
+const TRIANGLE_DEFAULT_ADJ: i32 = 50_000;
+
+/// `rightArrow`/`leftArrow`'s shared `adj1`/`adj2` default (`val 50000`
+/// for both, in both presets). One constant because ECMA genuinely
+/// declares the same literal four times; the two guides still mean
+/// different things (shaft thickness as a fraction of `h`; head length
+/// as a fraction of `ss`).
+const ARROW_DEFAULT_ADJ: i32 = 50_000;
+
+/// `star8`'s own `adj` guide default (`<a:gd name="adj" fmla="val
+/// 37500"/>`), the inner-vertex radius as a fraction of the outer one
+/// via `iwd2 = */ wd2 a 50000`. A third distinct value: each star preset
+/// carries its own, so [`STAR5_DEFAULT_ADJ`]/[`STAR4_DEFAULT_ADJ`] must
+/// not be reused here.
+const STAR8_DEFAULT_ADJ: i32 = 37_500;
+
+/// `sun`'s own `adj` guide default (`<a:gd name="adj" fmla="val
+/// 25000"/>`), the disc's radius as a fraction of the box. Its guide is
+/// `pin 12500 adj 46875` — a **non-zero floor**, unlike the star
+/// family's `pin 0 adj 50000`, so a `sun` always keeps a visible disc.
+const SUN_DEFAULT_ADJ: i32 = 25_000;
+
+/// `bentUpArrow`'s own `adj1`/`adj2`/`adj3` default — all three are
+/// `val 25000` in that preset's entry, so one constant serves all three
+/// (shaft thickness, head half-width, head height, each a fraction of
+/// `ss` under `pin 0 adjN 50000`). Named once rather than three times
+/// because ECMA genuinely declares the same literal for each.
+const BENT_UP_ARROW_DEFAULT_ADJ: i32 = 25_000;
+
+/// `stripedRightArrow`'s own `adj1`/`adj2` default — both `val 50000`.
+/// Same units caveat as [`BENT_UP_ARROW_DEFAULT_ADJ`]'s: identical
+/// literals, different meanings (`adj1` is the shaft thickness as a
+/// fraction of `h`; `adj2` the head length as a fraction of `ss`, capped
+/// by the `w`-over-`ss` ceiling `maxAdj2 = */ 84375 w ss`).
+const STRIPED_RIGHT_ARROW_DEFAULT_ADJ: i32 = 50_000;
+
+/// `cloudCallout`'s own `adj1` default (`val -20833`) — the anchor's x
+/// offset from centre as a fraction of `w`. Numerically identical to
+/// [`WEDGE_CALLOUT_DEFAULT_ADJ1`] because ECMA gives the whole callout
+/// family the same default anchor, and **deliberately unpinned** for the
+/// same reason: a callout tail points at something outside the shape.
+const CLOUD_CALLOUT_DEFAULT_ADJ1: i32 = -20_833;
+
+/// `cloudCallout`'s own `adj2` default (`val 62500`) — the anchor's y
+/// offset as a fraction of `h`, likewise unpinned. Shares its value with
+/// [`WEDGE_CALLOUT_DEFAULT_ADJ2`] for the same reason.
+const CLOUD_CALLOUT_DEFAULT_ADJ2: i32 = 62_500;
+
+/// `pie`'s own `adj1` default (`<a:gd name="adj1" fmla="val 0"/>`) — the
+/// sector's start angle. **Not a Pct1000 ratio** like every other default
+/// above it: `pie` is the first preset this module maps whose adjustable
+/// guides are *angles*, in ECMA-376's own 60000ths-of-a-degree unit, and
+/// `stAng = pin 0 adj1 21599999` bounds them to just under one full turn
+/// rather than to `50000`.
+const PIE_DEFAULT_ST_ANG: i32 = 0;
+
+/// `pie`'s own `adj2` default (`<a:gd name="adj2" fmla="val 16200000"/>`)
+/// — the sector's end angle, `16200000 / 60000 = 270°`. With
+/// [`PIE_DEFAULT_ST_ANG`] that makes an un-adjusted `pie` a
+/// three-quarter wedge whose missing quadrant is the upper-right one
+/// (screen y-down, so the sweep runs right → bottom → left → top).
+const PIE_DEFAULT_EN_ANG: i32 = 16_200_000;
+
+/// `donut`'s own `adj` guide default (`<a:gd name="adj" fmla="val
+/// 25000"/>`) — the ring's width as a fraction of `ss = min(w,h)` via
+/// `dr = */ ss a 100000`, so the default ring is a quarter of the
+/// shorter side. `pin 0 adj 50000`, where the ceiling closes the hole
+/// entirely.
+const DONUT_DEFAULT_ADJ: i32 = 25_000;
+
+/// `frame`'s own `adj1` guide default (`<a:gd name="adj1" fmla="val
+/// 12500"/>`) — the border's width, in the same `ss` fraction
+/// [`DONUT_DEFAULT_ADJ`] uses and with the same `pin 0 adj1 50000`
+/// bound, but half the value: a picture frame's border is thinner than a
+/// donut's ring.
+const FRAME_DEFAULT_ADJ: i32 = 12_500;
+
+/// `noSmoking`'s own `adj` guide default (`<a:gd name="adj" fmla="val
+/// 18750"/>`) — the ring's width as a fraction of `ss`, in the same unit
+/// and with the same `pin 0 adj 50000` bound [`DONUT_DEFAULT_ADJ`] uses.
+/// This one value sets the *bar*'s width too: the preset derives the
+/// bar's angular half-width from the same `dr`.
+const NO_SMOKING_DEFAULT_ADJ: i32 = 18_750;
+
+/// `blockArc`'s own `adj1` default (`val 10800000`) — the outer arc's
+/// start angle, `180°` in ECMA's 60000ths-of-a-degree unit. Shares
+/// [`PIE_DEFAULT_ST_ANG`]'s angle idiom, not the Pct1000 one.
+const BLOCK_ARC_DEFAULT_ST_ANG: i32 = 10_800_000;
+
+/// `blockArc`'s own `adj2` default (`val 0`) — the inner arc's start
+/// angle. With `adj1` at `180°` this makes `sw11` negative, so `swAng`
+/// wraps forward to `+180°` and the default `blockArc` is the *upper*
+/// half-ring.
+const BLOCK_ARC_DEFAULT_I_ST_ANG: i32 = 0;
+
+/// `blockArc`'s own `adj3` default (`val 25000`) — the band's thickness
+/// as a fraction of `ss`, the same unit and `pin 0 adj 50000` bound
+/// [`DONUT_DEFAULT_ADJ`] uses, and the same value.
+const BLOCK_ARC_DEFAULT_ADJ3: i32 = 25_000;
+
+/// `wedgeRoundRectCallout`'s own `adj1` default (`val -20833`) — the
+/// tail anchor's x offset from centre, as a fraction of `w`.
+/// **Negative, and deliberately unpinned**: the anchor is normally
+/// outside the shape, which is what a callout tail points *at*.
+const WEDGE_CALLOUT_DEFAULT_ADJ1: i32 = -20_833;
+
+/// `wedgeRoundRectCallout`'s own `adj2` default (`val 62500`) — the
+/// anchor's y offset as a fraction of `h`, likewise unpinned.
+const WEDGE_CALLOUT_DEFAULT_ADJ2: i32 = 62_500;
+
+/// `wedgeRoundRectCallout`'s own `adj3` default (`val 16667`) — the
+/// corner radius as a fraction of `ss`, the same `~1/6` literal
+/// [`ROUND_RECT_DEFAULT_ADJ`] and [`PLAQUE_DEFAULT_ADJ`] carry.
+const WEDGE_CALLOUT_DEFAULT_ADJ3: i32 = 16_667;
+
+/// `mathNotEqual`'s own `adj1` default (`val 23520`) — each bar's
+/// thickness as a fraction of `h`; `pin 0 adj1 50000`.
+const MATH_NOT_EQUAL_DEFAULT_ADJ1: i32 = 23_520;
+
+/// `mathNotEqual`'s own `adj2` default (`val 6600000`) — the slash's
+/// angle in 60000ths of a degree from 3 o'clock, i.e. `110°`, which is
+/// `20°` off vertical. `pin 4200000 adj2 6600000` bounds it to `±20°`,
+/// so this default sits exactly on the upper limit.
+const MATH_NOT_EQUAL_DEFAULT_ADJ2: i32 = 6_600_000;
+
+/// `mathNotEqual`'s own `adj3` default (`val 11760`) — the gap between
+/// the two bars, a fraction of `h`, pinned against the *derived*
+/// `maxAdj3 = 100000 - 2·adj1` so the gap can never swallow them.
+/// Exactly half [`MATH_NOT_EQUAL_DEFAULT_ADJ1`], which is why the
+/// default glyph reads as evenly spaced.
+const MATH_NOT_EQUAL_DEFAULT_ADJ3: i32 = 11_760;
+
+/// `can`'s own `adj` default (`val 25000`) — the rim ellipse's depth as
+/// a fraction of `ss`, via `y1 = */ ss a 200000` (note the `200000`, so
+/// the default gives a semi-axis of `ss/8`, not `ss/4`). Its ceiling is
+/// the derived `maxAdj = */ 50000 h ss`, not a fixed `50000`.
+const CAN_DEFAULT_ADJ: i32 = 25_000;
+
+/// `teardrop`'s own `adj` default (`val 100000`) — how far the point is
+/// drawn out. Unusually, `100000` is the *neutral* value here rather
+/// than a maximum (`pin 0 adj 200000`): at the default the point lands
+/// exactly on the box's top-right corner, and larger values push it
+/// outside the box.
+const TEARDROP_DEFAULT_ADJ: i32 = 100_000;
+
+/// `bevel`'s own `adj` default (`val 12500`) — the raised rim's width as
+/// a fraction of `ss`, `pin 0 adj 50000`. The same value and unit
+/// [`FRAME_DEFAULT_ADJ`] carries, for a related shape: `frame` cuts that
+/// border out, `bevel` shades it.
+const BEVEL_DEFAULT_ADJ: i32 = 12_500;
+
+/// `plaque`'s own `adj` default (`val 16667`) — the concave corner
+/// bite's radius as a fraction of `ss`. The same `~1/6` literal
+/// [`ROUND_RECT_DEFAULT_ADJ`] carries, for the opposite visual effect:
+/// `roundRect` rounds its corners outward, `plaque` cuts them inward.
+const PLAQUE_DEFAULT_ADJ: i32 = 16_667;
+
+/// `parallelogram`'s own `adj` default (`val 25000`) — the top edge's
+/// rightward shift as a fraction of `ss`, via `x2 = */ ss a 100000`.
+const PARALLELOGRAM_DEFAULT_ADJ: i32 = 25_000;
+
+/// `corner`'s own `adj1`/`adj2` defaults (`val 50000` each) — the two
+/// arm thicknesses, both fractions of `ss`. The same literal for both,
+/// but they clamp against *different* derived ceilings
+/// (`maxAdj1 = */ 100000 h ss`, `maxAdj2 = */ 100000 w ss`).
+const CORNER_DEFAULT_ADJ: i32 = 50_000;
+
+/// `diagStripe`'s own `adj` default (`val 50000`); `pin 0 adj 100000`.
+/// The one preset in this group with no `ss` term at all.
+const DIAG_STRIPE_DEFAULT_ADJ: i32 = 50_000;
+
+/// `halfFrame`'s own `adj1`/`adj2` defaults (`val 33333` each). Unlike
+/// [`CORNER_DEFAULT_ADJ`] these are genuinely coupled: `adj1`'s ceiling
+/// is derived from `adj2`'s already-clamped value.
+const HALF_FRAME_DEFAULT_ADJ: i32 = 33_333;
+
+/// `notchedRightArrow`'s own `adj1`/`adj2` defaults (`val 50000` each) —
+/// shaft thickness and head length. `adj1` pins against a plain
+/// `100000`, `adj2` against `*/ 100000 w ss`.
+const NOTCHED_RIGHT_ARROW_DEFAULT_ADJ: i32 = 50_000;
+
+/// `bentConnector3`'s own `adj1` and `bentConnector5`'s own `adj1`/`adj2`/
+/// `adj3` guide defaults (`<a:gd name="adj1" fmla="val 50000"/>` and its
+/// siblings, in each preset's own real `presetShapeDefinitions.xml`
+/// entry) -- the same literal [`CURVED_CONNECTOR_DEFAULT_ADJ`] already
+/// uses for the `curvedConnector*` family, kept separate because the two
+/// families are unrelated presets that merely share ECMA's own chosen
+/// "halfway" default.
+const BENT_CONNECTOR_DEFAULT_ADJ: i32 = 50_000;
 
 /// ECMA-376's own documented default value for `snip2SameRect`'s own
 /// *second* guide, `adj2` (`<a:gd name="adj2" fmla="val 0"/>` in the
@@ -868,6 +1313,104 @@ fn collect_diagram_frames(nodes: &[ShapeNode], out: &mut Vec<(ObjectId, String)>
     }
 }
 
+/// Every shape id in `tree` that is not displayed -- its own
+/// `p:cNvPr@hidden` is authored true, or an ancestor group's is.
+///
+/// ECMA-376's `CT_NonVisualDrawingProps@hidden` (`ST_Boolean`, default
+/// `false`) is what PowerPoint's own Selection Pane eye toggle writes,
+/// and PowerPoint renders nothing at all for a shape carrying it.
+/// `Test_Examples/pptx/lo_sd_hidden_group_shape.pptx` slide 1 is exactly
+/// one `p:grpSp` with `<p:cNvPr id="2" name="HiddenGroup" hidden="1"/>`
+/// around one red `prstGeom prst="rect"`: PowerPoint's own export of that
+/// slide is blank white, and this engine painted the rectangle.
+///
+/// **A hidden group hides its whole subtree.** The child rect in that
+/// fixture authors no `hidden` of its own -- it is invisible purely
+/// because its group is -- so this descends carrying the ancestor's own
+/// state rather than testing each node in isolation.
+///
+/// Deliberately NOT folded into [`slide_unpaintable_ids`], despite both
+/// producing "ids the render path drops": that list means "this node kind
+/// has no `p:spPr` to paint *from*", and the render path re-admits three
+/// carve-outs from it (OLE frames, table frames, diagram frames) whose
+/// geometry it still needs. A hidden shape has no carve-out -- hidden is
+/// hidden, whatever kind it is -- so it needs its own list, filtered
+/// unconditionally.
+#[must_use]
+pub fn slide_hidden_ids(tree: &ShapeTree) -> Vec<ObjectId> {
+    let mut out = Vec::new();
+    collect_hidden(&tree.shapes, false, &mut out);
+    out
+}
+
+fn collect_hidden(nodes: &[ShapeNode], ancestor_hidden: bool, out: &mut Vec<ObjectId>) {
+    for node in nodes {
+        let (id, bag, children) = match node {
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) => (s.id, &s.unknown, None),
+            ShapeNode::Picture(p) => (p.id, &p.unknown, None),
+            ShapeNode::GraphicFrame(gf) => (gf.id, &gf.unknown, None),
+            ShapeNode::Group(g) => (g.id, &g.unknown, Some(&g.children)),
+        };
+        let hidden = ancestor_hidden || non_visual_props_hidden(bag);
+        if hidden {
+            out.push(id);
+        }
+        if let Some(children) = children {
+            collect_hidden(children, hidden, out);
+        }
+    }
+}
+
+/// Whether this shape's own bag-preserved `p:nv*Pr` child carries
+/// `p:cNvPr@hidden` authored true.
+///
+/// The `p:nv*Pr` element is where `xenon_model::lift`'s own `mine_cnvpr`
+/// reads `@id`/`@name` from, and it stays bag-preserved verbatim
+/// afterwards -- so the attribute is right here, one element deeper, and
+/// needs no new model field to reach. All five `p:nv*Pr` local names are
+/// accepted because every [`ShapeNode`] kind has one and any of them can
+/// carry the attribute.
+///
+/// `ST_Boolean`'s lexical space is `1`/`0`/`true`/`false`; only the two
+/// true spellings hide, and anything else (absent, `0`, `false`, or a
+/// malformed value) leaves the shape visible -- never hide a shape on an
+/// unparseable attribute.
+fn non_visual_props_hidden(shape_bag: &UnknownBag) -> bool {
+    shape_bag.entries().iter().any(|e| {
+        matches!(
+            element_local_name(&e.bytes),
+            Some(b"nvSpPr" | b"nvGrpSpPr" | b"nvPicPr" | b"nvCxnSpPr" | b"nvGraphicFramePr")
+        ) && std::str::from_utf8(&e.bytes)
+            .ok()
+            .and_then(|text| {
+                let start = find_element_start(text, b"cNvPr")?;
+                extract_own_attr(text, start, "hidden")
+            })
+            .is_some_and(|v| v == "1" || v == "true")
+    })
+}
+
+/// Byte offset of the first `<`-tag in `text` whose *local* name is
+/// exactly `local`.
+///
+/// Substring search would not do here: a plain `text.find("cNvPr")` also
+/// matches inside `p:cNvGrpSpPr`/`p:cNvPicPr` and every other sibling
+/// whose name merely contains those letters. This compares the parsed
+/// local name ([`element_local_name`]) instead, so `cNvPr` matches
+/// `<p:cNvPr …>` and nothing else.
+fn find_element_start(text: &str, local: &[u8]) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut from = 0;
+    while let Some(rel) = text[from..].find('<') {
+        let at = from + rel;
+        if element_local_name(&bytes[at..]) == Some(local) {
+            return Some(at);
+        }
+        from = at + 1;
+    }
+    None
+}
+
 /// The local (prefix-stripped) element name of one `<tag …>`-starting
 /// byte span, or `None` if `bytes` does not start with a `<` tag open.
 /// Same helper as `crate::theme`'s (kept separate rather than shared —
@@ -925,12 +1468,22 @@ mod tests {
         assert_eq!(prst_geom_kind(&bag), Some(PathKind::Ellipse));
     }
 
+    /// This test's subject is the *fallback mechanism*, not any
+    /// particular preset, so its example has to be a preset this engine
+    /// genuinely does not implement yet. It used to use `star5` — which
+    /// round 9 implemented (`PathKind::Star5`), so continuing to assert
+    /// `star5 -> Rect` would have pinned the very bug that round fixed.
+    /// `heart` is a real ECMA-376 preset with no arm here today; the
+    /// synthetic name below additionally pins the mechanism in a way no
+    /// future preset work can invalidate.
     #[test]
     fn prst_geom_kind_reads_rect_and_other_presets_as_rect() {
         let rect_bag = bag_with(br#"<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>"#);
         assert_eq!(prst_geom_kind(&rect_bag), Some(PathKind::Rect));
-        let star_bag = bag_with(br#"<a:prstGeom prst="star5"><a:avLst/></a:prstGeom>"#);
-        assert_eq!(prst_geom_kind(&star_bag), Some(PathKind::Rect));
+        let heart_bag = bag_with(br#"<a:prstGeom prst="heart"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(prst_geom_kind(&heart_bag), Some(PathKind::Rect));
+        let unknown_bag = bag_with(br#"<a:prstGeom prst="notARealPresetName"/>"#);
+        assert_eq!(prst_geom_kind(&unknown_bag), Some(PathKind::Rect));
     }
 
     #[test]
@@ -948,7 +1501,10 @@ mod tests {
     #[test]
     fn prst_geom_kind_reads_triangle() {
         let bag = bag_with(br#"<a:prstGeom prst="triangle"><a:avLst/></a:prstGeom>"#);
-        assert_eq!(prst_geom_kind(&bag), Some(PathKind::Triangle));
+        assert_eq!(
+            prst_geom_kind(&bag),
+            Some(PathKind::Triangle { adj: 50_000 })
+        );
     }
 
     /// `flowChartConnector`/`flowChartDecision` reuse `ellipse`/`diamond`'s
@@ -1022,7 +1578,10 @@ mod tests {
         let sort = bag_with(br#"<a:prstGeom prst="flowChartSort"><a:avLst/></a:prstGeom>"#);
         assert_eq!(prst_geom_kind(&sort), Some(PathKind::Diamond));
         let extract = bag_with(br#"<a:prstGeom prst="flowChartExtract"><a:avLst/></a:prstGeom>"#);
-        assert_eq!(prst_geom_kind(&extract), Some(PathKind::Triangle));
+        assert_eq!(
+            prst_geom_kind(&extract),
+            Some(PathKind::Triangle { adj: 50_000 })
+        );
     }
 
     /// Round-3 addition, same "pins each preset name to its *own
@@ -1031,6 +1590,188 @@ mod tests {
     /// alias onto `FlowChartMerge` (proven separately from
     /// `flowChartMerge` itself, since a bug that only wired one of the
     /// two names correctly would otherwise slip through).
+    /// Round 9: `pentagon`/`hexagon` each reach their own distinct kind
+    /// rather than the `_ => PathKind::Rect` bounding-box fallback they
+    /// silently used to take.
+    /// Round 10: the `bentConnector*` family reaches its own kinds, with
+    /// each guide read by name and defaulted independently.
+    #[test]
+    fn prst_geom_kind_reads_the_bent_connector_family() {
+        let b3 = bag_with(br#"<a:prstGeom prst="bentConnector3"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(
+            prst_geom_kind(&b3),
+            Some(PathKind::BentConnector3 { adj1: 50_000 })
+        );
+        let b3a = bag_with(
+            br#"<a:prstGeom prst="bentConnector3"><a:avLst><a:gd name="adj1" fmla="val 31000"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(
+            prst_geom_kind(&b3a),
+            Some(PathKind::BentConnector3 { adj1: 31_000 })
+        );
+        let b5 = bag_with(
+            br#"<a:prstGeom prst="bentConnector5"><a:avLst><a:gd name="adj2" fmla="val 12000"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(
+            prst_geom_kind(&b5),
+            Some(PathKind::BentConnector5 {
+                adj1: 50_000,
+                adj2: 12_000,
+                adj3: 50_000
+            }),
+            "an authored adj2 must not disturb adj1/adj3's own defaults"
+        );
+    }
+
+    /// `actionButtonBlank`'s real path is a plain rectangle, so `Rect` is
+    /// the correct geometry rather than a fallback -- pinned explicitly so
+    /// a future preset sweep does not re-flag it as a gap.
+    #[test]
+    fn prst_geom_kind_reads_action_button_blank_as_a_genuine_rect() {
+        let bag = bag_with(br#"<a:prstGeom prst="actionButtonBlank"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(prst_geom_kind(&bag), Some(PathKind::Rect));
+    }
+
+    #[test]
+    fn prst_geom_kind_reads_pentagon_and_hexagon_to_their_own_kinds() {
+        let pentagon = bag_with(br#"<a:prstGeom prst="pentagon"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(prst_geom_kind(&pentagon), Some(PathKind::Pentagon));
+        let hexagon = bag_with(br#"<a:prstGeom prst="hexagon"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(
+            prst_geom_kind(&hexagon),
+            Some(PathKind::Hexagon { adj: 25_000 }),
+            "an empty avLst means 'absent, use the spec default', not adj=0"
+        );
+    }
+
+    /// The three arc/hole presets map to their own kinds with ECMA's own
+    /// defaults. `pie` is the first preset here whose guides are
+    /// **angles**, so its defaults are `0`/`16200000` (60000ths of a
+    /// degree) rather than a Pct1000 ratio — a mix-up that would silently
+    /// produce an empty or wrongly-oriented wedge rather than an error.
+    #[test]
+    fn prst_geom_kind_reads_pie_donut_and_frame_with_their_own_defaults() {
+        let pie = bag_with(br#"<a:prstGeom prst="pie"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(
+            prst_geom_kind(&pie),
+            Some(PathKind::Pie {
+                st_ang: 0,
+                en_ang: 16_200_000
+            }),
+            "an empty avLst means 'absent, use the spec default'"
+        );
+        let donut = bag_with(br#"<a:prstGeom prst="donut"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(prst_geom_kind(&donut), Some(PathKind::Donut { adj: 25_000 }));
+        let frame = bag_with(br#"<a:prstGeom prst="frame"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(prst_geom_kind(&frame), Some(PathKind::Frame { adj: 12_500 }));
+    }
+
+    /// Authored guides are read, and each preset reads the *named* one it
+    /// actually declares: `pie`/`frame` use `adj1`/`adj2`, `donut` a bare
+    /// `adj`. Reading the wrong name would fall back to the default and
+    /// look correct on every fixture that authors none — which is every
+    /// shape on the driving fixture, hence this test.
+    #[test]
+    fn prst_geom_kind_reads_the_authored_pie_donut_and_frame_guides() {
+        let pie = bag_with(
+            br#"<a:prstGeom prst="pie"><a:avLst><a:gd name="adj1" fmla="val 5400000"/><a:gd name="adj2" fmla="val 10800000"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(
+            prst_geom_kind(&pie),
+            Some(PathKind::Pie {
+                st_ang: 5_400_000,
+                en_ang: 10_800_000
+            })
+        );
+        let donut = bag_with(
+            br#"<a:prstGeom prst="donut"><a:avLst><a:gd name="adj" fmla="val 40000"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(prst_geom_kind(&donut), Some(PathKind::Donut { adj: 40_000 }));
+        let frame = bag_with(
+            br#"<a:prstGeom prst="frame"><a:avLst><a:gd name="adj1" fmla="val 30000"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(prst_geom_kind(&frame), Some(PathKind::Frame { adj: 30_000 }));
+    }
+
+    /// `blockArc` carries a *mixed* guide set — two angles in 60000ths
+    /// and one Pct1000 ratio — which is the mistake this pins: reading
+    /// `adj3` as an angle, or `adj1` as a ratio, would still produce a
+    /// plausible-looking shape rather than an error.
+    #[test]
+    fn prst_geom_kind_reads_block_arc_and_plaque_with_their_own_defaults() {
+        let bare = bag_with(br#"<a:prstGeom prst="blockArc"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(
+            prst_geom_kind(&bare),
+            Some(PathKind::BlockArc {
+                st_ang: 10_800_000,
+                i_st_ang: 0,
+                adj3: 25_000
+            })
+        );
+        let authored = bag_with(
+            br#"<a:prstGeom prst="blockArc"><a:avLst><a:gd name="adj1" fmla="val 5400000"/><a:gd name="adj3" fmla="val 40000"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(
+            prst_geom_kind(&authored),
+            Some(PathKind::BlockArc {
+                st_ang: 5_400_000,
+                i_st_ang: 0,
+                adj3: 40_000
+            }),
+            "an authored adj1/adj3 must not disturb adj2's default"
+        );
+        let plaque = bag_with(br#"<a:prstGeom prst="plaque"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(prst_geom_kind(&plaque), Some(PathKind::Plaque { adj: 16_667 }));
+    }
+
+    #[test]
+    fn prst_geom_kind_reads_no_smoking_with_its_own_default_and_authored_adj() {
+        let bare = bag_with(br#"<a:prstGeom prst="noSmoking"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(
+            prst_geom_kind(&bare),
+            Some(PathKind::NoSmoking { adj: 18_750 })
+        );
+        let authored = bag_with(
+            br#"<a:prstGeom prst="noSmoking"><a:avLst><a:gd name="adj" fmla="val 22000"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(
+            prst_geom_kind(&authored),
+            Some(PathKind::NoSmoking { adj: 22_000 })
+        );
+    }
+
+    /// `pentagon` is ECMA's regular pentagon and must not be confused
+    /// with `flowChartOffpageConnector`'s own "home plate" pentagon,
+    /// which this module already maps to a different kind.
+    #[test]
+    fn pentagon_is_distinct_from_the_home_plate_flow_chart_pentagon() {
+        let pentagon = bag_with(br#"<a:prstGeom prst="pentagon"><a:avLst/></a:prstGeom>"#);
+        let offpage =
+            bag_with(br#"<a:prstGeom prst="flowChartOffpageConnector"><a:avLst/></a:prstGeom>"#);
+        assert_ne!(prst_geom_kind(&pentagon), prst_geom_kind(&offpage));
+    }
+
+    /// `hexagon`'s own authored `adj` is read, and its fixed `vf` sibling
+    /// guide is not mistaken for it.
+    #[test]
+    fn prst_geom_kind_reads_hexagons_authored_adj_and_ignores_vf() {
+        let hexagon = bag_with(
+            br#"<a:prstGeom prst="hexagon"><a:avLst><a:gd name="adj" fmla="val 12345"/><a:gd name="vf" fmla="val 115470"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(
+            prst_geom_kind(&hexagon),
+            Some(PathKind::Hexagon { adj: 12_345 })
+        );
+        // vf first in document order must still not be read as adj.
+        let vf_first = bag_with(
+            br#"<a:prstGeom prst="hexagon"><a:avLst><a:gd name="vf" fmla="val 115470"/><a:gd name="adj" fmla="val 7000"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(
+            prst_geom_kind(&vf_first),
+            Some(PathKind::Hexagon { adj: 7_000 })
+        );
+    }
+
     #[test]
     fn prst_geom_kind_reads_each_round3_polygon_to_its_own_distinct_kind() {
         let dodecagon = bag_with(br#"<a:prstGeom prst="dodecagon"><a:avLst/></a:prstGeom>"#);
@@ -1139,9 +1880,21 @@ mod tests {
     #[test]
     fn prst_geom_kind_reads_the_round5_arrow_presets_to_their_own_distinct_kind() {
         let right = bag_with(br#"<a:prstGeom prst="rightArrow"><a:avLst/></a:prstGeom>"#);
-        assert_eq!(prst_geom_kind(&right), Some(PathKind::RightArrow));
+        assert_eq!(
+            prst_geom_kind(&right),
+            Some(PathKind::RightArrow {
+                adj1: 50_000,
+                adj2: 50_000
+            })
+        );
         let left = bag_with(br#"<a:prstGeom prst="leftArrow"><a:avLst/></a:prstGeom>"#);
-        assert_eq!(prst_geom_kind(&left), Some(PathKind::LeftArrow));
+        assert_eq!(
+            prst_geom_kind(&left),
+            Some(PathKind::LeftArrow {
+                adj1: 50_000,
+                adj2: 50_000
+            })
+        );
     }
 
     /// Round-6 addition: `curvedConnector2` has no `avLst` at all (like
@@ -1489,7 +2242,13 @@ mod tests {
             at: at(),
         };
         let kinds = slide_path_kinds(&tree);
-        assert_eq!(kinds, vec![(ObjectId::from_key("p#2"), PathKind::Triangle)]);
+        assert_eq!(
+            kinds,
+            vec![(
+                ObjectId::from_key("p#2"),
+                PathKind::Triangle { adj: 50_000 }
+            )]
+        );
     }
 
     /// A picture with no `p:spPr` at all (legal -- `Picture::sp_pr` is
@@ -1550,7 +2309,10 @@ mod tests {
         assert_eq!(
             kinds,
             vec![
-                (ObjectId::from_key("a#1"), PathKind::Triangle),
+                (
+                    ObjectId::from_key("a#1"),
+                    PathKind::Triangle { adj: 50_000 }
+                ),
                 (ObjectId::from_key("a#3"), PathKind::Diamond),
                 (ObjectId::from_key("a#4"), PathKind::RightTriangle),
                 (ObjectId::from_key("a#6"), PathKind::Ellipse),
@@ -1690,6 +2452,118 @@ mod tests {
             unknown: UnknownBag::default(),
             at: at(),
         })
+    }
+
+    /// A node whose own `p:nv*Pr` bag entry is `nv_xml` verbatim — the
+    /// one thing `slide_hidden_ids` reads, and the one thing the other
+    /// helpers here deliberately leave empty.
+    fn shape_node_with_nv(id_key: &str, nv_xml: &[u8]) -> ShapeNode {
+        ShapeNode::Shape(Shape {
+            id: ObjectId::from_key(id_key),
+            cnvpr_id: 1,
+            name: String::new(),
+            ph: None,
+            sp_pr: None,
+            body: None,
+            unknown_attrs: vec![],
+            unknown: bag_with(nv_xml),
+            at: at(),
+        })
+    }
+
+    fn group_node_with_nv(id_key: &str, nv_xml: &[u8], children: Vec<ShapeNode>) -> ShapeNode {
+        ShapeNode::Group(xenon_model::tree::GroupShape {
+            id: ObjectId::from_key(id_key),
+            cnvpr_id: 1,
+            name: String::new(),
+            grp_sp_pr: None,
+            children,
+            unknown_attrs: vec![],
+            unknown: bag_with(nv_xml),
+            at: at(),
+        })
+    }
+
+    /// The shape of `Test_Examples/pptx/lo_sd_hidden_group_shape.pptx`
+    /// slide 1: the `hidden="1"` is on the GROUP, and the rectangle
+    /// inside it authors none of its own. Both must come back — if only
+    /// the group did, the render path would drop an empty container and
+    /// still paint the red rectangle, which is the original bug.
+    #[test]
+    fn slide_hidden_ids_hides_a_group_and_everything_inside_it() {
+        let tree = ShapeTree {
+            shapes: vec![
+                shape_node("a#1", Some(br#"<a:prstGeom prst="rect"/>"#)),
+                group_node_with_nv(
+                    "a#2",
+                    br#"<p:nvGrpSpPr><p:cNvPr id="2" name="HiddenGroup" hidden="1"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>"#,
+                    vec![shape_node("a#3", Some(br#"<a:prstGeom prst="rect"/>"#))],
+                ),
+            ],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let mut ids = slide_hidden_ids(&tree);
+        ids.sort();
+        let mut expected = vec![ObjectId::from_key("a#2"), ObjectId::from_key("a#3")];
+        expected.sort();
+        assert_eq!(ids, expected, "a hidden group hides its whole subtree");
+    }
+
+    /// `ST_Boolean` has four spellings and only two of them hide.
+    #[test]
+    fn slide_hidden_ids_reads_the_true_spelling_and_leaves_false_visible() {
+        let tree = ShapeTree {
+            shapes: vec![
+                shape_node_with_nv(
+                    "a#1",
+                    br#"<p:nvSpPr><p:cNvPr id="1" name="t" hidden="true"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>"#,
+                ),
+                shape_node_with_nv(
+                    "a#2",
+                    br#"<p:nvSpPr><p:cNvPr id="2" name="f" hidden="false"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>"#,
+                ),
+                shape_node_with_nv(
+                    "a#3",
+                    br#"<p:nvSpPr><p:cNvPr id="3" name="z" hidden="0"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>"#,
+                ),
+                shape_node_with_nv(
+                    "a#4",
+                    br#"<p:nvSpPr><p:cNvPr id="4" name="absent"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>"#,
+                ),
+            ],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        assert_eq!(
+            slide_hidden_ids(&tree),
+            vec![ObjectId::from_key("a#1")],
+            "only `1` and `true` hide; `false`, `0` and an absent \
+             attribute all leave the shape visible"
+        );
+    }
+
+    /// `p:cNvSpPr` is a real sibling of `p:cNvPr` inside every
+    /// `p:nvSpPr`, and a substring search for the shorter name would
+    /// happily read an attribute off the wrong one. This shape's
+    /// `hidden="1"` sits on that sibling, where it means nothing.
+    #[test]
+    fn slide_hidden_ids_reads_cnvpr_itself_not_a_sibling_whose_name_contains_it() {
+        let tree = ShapeTree {
+            shapes: vec![shape_node_with_nv(
+                "a#1",
+                br#"<p:nvSpPr><p:cNvPr id="1" name="visible"/><p:cNvSpPr hidden="1"/><p:nvPr/></p:nvSpPr>"#,
+            )],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        assert!(
+            slide_hidden_ids(&tree).is_empty(),
+            "`hidden` on p:cNvSpPr is not p:cNvPr's own attribute"
+        );
     }
 
     #[test]

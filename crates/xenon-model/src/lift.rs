@@ -739,15 +739,103 @@ fn mine_graphic_uri(tree: &RawTree, ctx: &Ctx<'_>, frame: usize) -> Option<Strin
 /// unlike `uri` (required by the lift table), `spid` is this reader's own
 /// best-effort extra, an absent/malformed one just means no VML preview
 /// can ever be looked up for this frame, not a lift-table violation.
+///
+/// **`p:oleObj` is not always a DIRECT child of `a:graphicData`.** Office
+/// 2007+ wraps the pair of OLE renditions it writes in ECMA-376 Part 3's
+/// Markup Compatibility container: `a:graphicData/mc:AlternateContent/
+/// mc:Choice[@Requires="v"]/p:oleObj` (the `@spid`-bearing rendition,
+/// pointing at the legacy VML preview `crate::vml` resolves) alongside
+/// `mc:Fallback/p:oleObj` (a spid-less rendition carrying an inline
+/// `p:pic` instead). A direct-child-only lookup finds neither, so every
+/// such frame reported `ole_spid: None` and could only ever paint
+/// `xenon_raster::placeholder::ole_object_placeholder`'s diagnostic grid
+/// — the real-fixture bug this descent closes is `Test_Examples/pptx/
+/// poi_alterman_security.pptx`, whose `slideLayout1.xml` authors both its
+/// FPKIPA logo and its watermark exactly that way (`poi_45541_Footer.
+/// pptx`, the fixture the VML chain was originally confirmed against,
+/// happens to author its `p:oleObj` as a direct child, which is why the
+/// gap went unnoticed).
+///
+/// The descent is deliberately narrow: it steps ONLY through elements
+/// whose own local name is one of MCE's three container names
+/// ([`is_mce_wrapper`]) and only to [`MCE_WRAPPER_DEPTH`] levels — never
+/// an unbounded "find a `p:oleObj` anywhere under this frame" scan, which
+/// would also reach the `p:pic`-bearing innards of a `mc:Fallback`
+/// rendition and any future nested graphic-data payload.
 fn mine_ole_spid(tree: &RawTree, ctx: &Ctx<'_>, frame: usize) -> Option<String> {
     let graphic = find_child(tree, &ctx.ns, frame, Family::Dml, b"graphic")?;
     let graphic_data = find_child(tree, &ctx.ns, graphic, Family::Dml, b"graphicData")?;
-    let ole_obj = find_child(tree, &ctx.ns, graphic_data, Family::Pml, b"oleObj")?;
+    let ole_obj = find_ole_obj_with_spid(tree, &ctx.ns, graphic_data, MCE_WRAPPER_DEPTH)?;
     let (attrs, _) = elem_parts(tree, ole_obj)?;
     match attr_decoded(attrs, b"spid") {
         Some(Some(spid)) => Some(spid),
         _ => None,
     }
+}
+
+/// How many MCE container levels [`find_ole_obj_with_spid`] will step
+/// through between `a:graphicData` and a `p:oleObj`. Two is exactly what
+/// ECMA-376 Part 3's own grammar produces — `mc:AlternateContent` then
+/// one `mc:Choice`/`mc:Fallback` branch — and doubles as this reader's
+/// own recursion bound (the walk can recurse at most this deep, so it
+/// cannot overflow a stack on a hostile part however deeply nested).
+const MCE_WRAPPER_DEPTH: u32 = 2;
+
+/// Is this node one of ECMA-376 Part 3's three Markup Compatibility
+/// container elements, by LOCAL name only?
+///
+/// Namespace-oblivious on purpose, matching `crate::rels`'s own
+/// `local_name` and `xenon_core::vml`'s precedent: MCE's own namespace
+/// (`…/markup-compatibility/2006`) is not one of [`Family`]'s three, so
+/// [`NsIndex::elem_name`] resolves nothing for it at all, and adding a
+/// fourth family for three container names this reader steps through
+/// (and never otherwise interprets) would buy nothing. The three names
+/// are specific enough that a prefix collision is not a realistic
+/// concern — no OOXML part in the corpus authors an unrelated element
+/// called `AlternateContent`, `Choice`, or `Fallback` under an
+/// `a:graphicData`.
+fn is_mce_wrapper(tree: &RawTree, node: usize) -> bool {
+    let RawKind::Element { name, .. } = &tree.node(node).kind else {
+        return false;
+    };
+    let (_, local) = split_qname(name);
+    local == b"AlternateContent" || local == b"Choice" || local == b"Fallback"
+}
+
+/// The first `p:oleObj` descendant of `parent` that actually carries a
+/// decodable `@spid`, reached through at most `depth` MCE container
+/// levels ([`is_mce_wrapper`]) in document order.
+///
+/// "…that actually carries a `@spid`" is what makes the MCE case work
+/// without a branch preference of its own: Office writes the `@spid`
+/// rendition in `mc:Choice` and a spid-less one in `mc:Fallback`, so
+/// skipping spid-less candidates lands on the right one whichever order
+/// a producer emits the branches in. For the ordinary direct-child case
+/// this is exactly the previous behaviour — one child, taken or not.
+fn find_ole_obj_with_spid(
+    tree: &RawTree,
+    ns: &NsIndex,
+    parent: usize,
+    depth: u32,
+) -> Option<usize> {
+    let (_, children) = elem_parts(tree, parent)?;
+    for &child in children {
+        if ns.is_elem(tree, child, Family::Pml, b"oleObj") {
+            let Some((attrs, _)) = elem_parts(tree, child) else {
+                continue;
+            };
+            if matches!(attr_decoded(attrs, b"spid"), Some(Some(_))) {
+                return Some(child);
+            }
+            continue;
+        }
+        if depth > 0 && is_mce_wrapper(tree, child) {
+            if let Some(found) = find_ole_obj_with_spid(tree, ns, child, depth - 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------- trials

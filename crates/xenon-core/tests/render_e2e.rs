@@ -693,121 +693,27 @@ fn table_cell_paint_additions_for_test(
     (shapes, strokes, glyph_runs)
 }
 
-/// Mirrors `xenon_core::render::diagram_paint_additions` (private to that
-/// crate) exactly -- [`table_cell_paint_additions_for_test`]'s own doc
-/// comment has the full "why this needs to exist at all" account; this is
-/// its SmartArt-diagram sibling, applied to a diagram's own pre-laid-out
-/// `dsp:sp` shapes instead of a table's derived cell grid.
+/// Delegates straight to `xenon_core::render::diagram_paint_additions`.
+///
+/// This used to be a hand-written mirror of that function, so a test
+/// rendering a slide that happens to contain a SmartArt diagram would
+/// produce the same bytes `render_slide_png_with_theme` does
+/// ([`table_cell_paint_additions_for_test`]'s own doc comment has the
+/// full "why this needs to exist at all" account).
+///
+/// The mirror is gone because it does not work: it went stale twice --
+/// once when `dsp:sp` shapes gained gradient fills, once when their text
+/// gained `dsp:txXfrm` placement and wrapping -- and each time the tests
+/// kept passing while validating a render production no longer emits.
+/// That is the exact divergence the mirror existed to prevent. The
+/// production function now carries a `#[doc(hidden)] pub` test seam, and
+/// this wrapper survives only to keep the three call sites reading the
+/// same as their table sibling.
 fn diagram_paint_additions_for_test(
     diagrams: &[(ObjectId, Vec<xenon_core::diagram::ResolvedDiagramShape>)],
     scene: &xenon_layout::scene::ResolvedScene,
-) -> (
-    Vec<xenon_layout::scene::ResolvedShape>,
-    Vec<(ObjectId, xenon_raster::backend::Rgba8)>,
-    Vec<(ObjectId, xenon_raster::backend::Rgba8)>,
-    Vec<(ObjectId, xenon_raster::scene::PathKind)>,
-    Vec<(ObjectId, GlyphRunPaint)>,
-    Vec<(ObjectId, Vec<u8>, xenon_raster::backend::ImageCrop)>,
-) {
-    let mut shapes = Vec::new();
-    let mut fills = Vec::new();
-    let mut strokes = Vec::new();
-    let mut kinds = Vec::new();
-    let mut glyph_runs = Vec::new();
-    let mut images = Vec::new();
-
-    let to_rgba8 = |c: xenon_layout::color::ResolvedColor| xenon_raster::backend::Rgba8 {
-        r: c.r,
-        g: c.g,
-        b: c.b,
-        a: c.a,
-    };
-
-    for (frame_id, dsp_shapes) in diagrams {
-        let Some(frame_shape) = scene.shapes.iter().find(|s| s.id == *frame_id) else {
-            continue;
-        };
-        let (origin_x, origin_y, _, _) = frame_shape.device_aabb();
-
-        for (i, dsp) in dsp_shapes.iter().enumerate() {
-            let id = frame_id.child_key(&format!(":dsp{i}"));
-            shapes.push(xenon_layout::scene::ResolvedShape {
-                id,
-                transform: xenon_layout::affine::Affine2Fx::IDENTITY,
-                local_off: (
-                    origin_x.saturating_add(dsp.off_emu.0),
-                    origin_y.saturating_add(dsp.off_emu.1),
-                ),
-                local_ext: dsp.ext_emu,
-                rot_60kdeg: 0,
-                flip_h: false,
-                flip_v: false,
-            });
-            if let Some(fill) = dsp.fill {
-                fills.push((id, to_rgba8(fill)));
-            }
-            // Mirrors production's own `a:blipFill` -> `images` entry
-            // (`xenon_core::render::diagram_paint_additions`'s own doc
-            // comment) -- see this function's own doc comment for why a
-            // manual reconstruction needs to reproduce this too.
-            if let Some(bytes) = &dsp.fill_image_bytes {
-                images.push((
-                    id,
-                    bytes.clone(),
-                    xenon_raster::backend::ImageCrop {
-                        grayscale: dsp.fill_image_grayscale,
-                        ..xenon_raster::backend::ImageCrop::NONE
-                    },
-                ));
-            }
-            if let Some(line) = dsp.line {
-                strokes.push((id, to_rgba8(line)));
-            }
-            if dsp.kind != xenon_raster::scene::PathKind::Rect {
-                kinds.push((id, dsp.kind));
-            }
-
-            let text_color = dsp.text_color.map_or(xenon_raster::backend::Rgba8::BLACK, to_rgba8);
-            for (para_idx, paragraph) in dsp.paragraphs.iter().enumerate() {
-                let line_index = u32::try_from(para_idx).unwrap_or(u32::MAX);
-                for run in paragraph {
-                    let sz_centipt =
-                        run.sz_centipt.unwrap_or(xenon_core::text::DEFAULT_SZ_CENTIPT);
-                    let glyphs = reshape_glyphs_for_test(
-                        &run.text,
-                        sz_centipt,
-                        xenon_core::fonts::CARLITO_REGULAR,
-                    )
-                    .unwrap_or_default();
-                    let line_top_offset_emu = xenon_core::text::shape_line_top_offset_emu(
-                        xenon_core::text::TextInsets::default(),
-                        sz_centipt,
-                        Some(xenon_core::fonts::CARLITO_REGULAR),
-                    );
-                    glyph_runs.push((
-                        id,
-                        GlyphRunPaint {
-                            line_index,
-                            sz_centipt,
-                            color: text_color,
-                            bold: false,
-                            italic: false,
-                            font_bytes: None,
-                            underline: xenon_raster::backend::TextDecoration::None,
-                            strike: xenon_raster::backend::TextDecoration::None,
-                            baseline_shift_pct1000: 0,
-                            line_start_offset_emu: xenon_core::text::DEFAULT_INSET_L_EMU,
-                            line_top_offset_emu,
-                            glyphs,
-                            shadow: None,
-                        },
-                    ));
-                }
-            }
-        }
-    }
-
-    (shapes, fills, strokes, kinds, glyph_runs, images)
+) -> xenon_core::render::DiagramPaintAdditions {
+    xenon_core::render::diagram_paint_additions(diagrams, scene)
 }
 
 // ---------------------------------------------------------------------
@@ -4827,6 +4733,151 @@ fn render_all_slides_renders_every_slide_of_a_real_multi_slide_deck() {
     }
 }
 
+/// Real file, real pixels: slide 3 of this deck authors a
+/// `prstGeom prst="pentagon"` ("Shape 4", `rot="1800000"`, fill
+/// `5733CC`) and a `prstGeom prst="hexagon"` ("Shape 5",
+/// `rot="2700000"`, fill `CC3396`), each in a square
+/// `1600000x1600000` EMU box (168x168 device px at scale 1.0, so the
+/// full box is 28_224 px).
+///
+/// Both presets used to fall through `xenon_core::shape_kind::
+/// prst_geom_kind`'s own `_ => PathKind::Rect` arm and paint that entire
+/// rotated bounding box. Measured against a real PowerPoint 16.0 export
+/// of this same slide, that fallback painted 28_196 px of pentagon fill
+/// (bbox 228x228) where PowerPoint paints 19_352 px (bbox 169x170), and
+/// 28_024 px of hexagon fill (bbox 235x236) where PowerPoint paints
+/// 21_004 px (bbox 177x177).
+///
+/// So this asserts the *painted area and silhouette extent* of each
+/// real fill colour, not merely that something non-white appeared: the
+/// exact-area geometric truths are `0.690983 * 28_224 = 19_502` px for
+/// the pentagon (a regular pentagon stretched to its box) and
+/// `0.75 * 28_224 = 21_168` px for the hexagon (the full box less four
+/// corner triangles). Both windows below sit far clear of the 28_2xx
+/// full-box figure the Rect fallback produced, so this test genuinely
+/// fails on a regression back to it.
+#[test]
+fn pentagon_and_hexagon_presets_paint_their_real_polygons_not_the_bounding_box() {
+    let Some(bytes) = test_examples_google_slides_or_skip("gslides_003_shape_gallery_5sl.pptx")
+    else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide3 = &names[2];
+
+    let png_bytes = render_slide_png_with_theme(&bytes, slide3, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert_eq!((w, h), (1280, 720));
+
+    // Interior fill is the authored `srgbClr` exactly; a small tolerance
+    // keeps edge antialiasing from being counted either way.
+    let measure = |rgb: [u8; 3]| -> (u32, u32, u32) {
+        let (mut count, mut min_x, mut max_x, mut min_y, mut max_y) = (0u32, u32::MAX, 0u32, u32::MAX, 0u32);
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                let hit = (0..3).all(|c| {
+                    i32::from(pixels[i + c]).abs_diff(i32::from(rgb[c])) <= 12
+                });
+                if hit {
+                    count += 1;
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        assert!(count > 0, "fill colour {rgb:?} must actually paint");
+        (count, max_x - min_x + 1, max_y - min_y + 1)
+    };
+
+    let (pent_px, pent_w, pent_h) = measure([0x57, 0x33, 0xCC]);
+    assert!(
+        (17_500..=21_500).contains(&pent_px),
+        "pentagon must paint its own ~19_502px polygon, not the 28_224px bounding box \
+         (got {pent_px}px)"
+    );
+    assert!(
+        (150..200).contains(&pent_w) && (150..200).contains(&pent_h),
+        "a 168px pentagon rotated 30 degrees spans ~169x170px; the Rect fallback spanned \
+         228x228 (got {pent_w}x{pent_h})"
+    );
+
+    let (hex_px, hex_w, hex_h) = measure([0xCC, 0x33, 0x96]);
+    assert!(
+        (19_000..=23_000).contains(&hex_px),
+        "hexagon must paint its own ~21_168px polygon, not the 28_224px bounding box \
+         (got {hex_px}px)"
+    );
+    assert!(
+        (150..200).contains(&hex_w) && (150..200).contains(&hex_h),
+        "a 168px hexagon rotated 45 degrees spans ~177x177px; the Rect fallback spanned \
+         235x236 (got {hex_w}x{hex_h})"
+    );
+}
+
+/// Real file, real pixels: slide 4 of this deck authors a
+/// `prstGeom prst="star5"` ("Shape 5", `rot="2700000"` = 45°, fill
+/// `CC3633`) in the same square `1600000x1600000` EMU box (168x168
+/// device px, full box 28_224 px) as the pentagon/hexagon test above.
+///
+/// `star5` was the last preset anywhere in the `google_slides` corpus
+/// still taking `prst_geom_kind`'s own `_ => PathKind::Rect` fallback:
+/// measured against a real PowerPoint 16.0 export it painted
+/// **27_966 px** in a **235x236** bbox (the box rotated 45°, diagonal
+/// 237.6) — a **3.04x** over-paint of a shape whose true area is
+/// `0.326233 * 28_224 = 9_208 px` in a **169.5x169.5** bbox.
+///
+/// That 0.326233 is this engine's own `PathKind::star_points` geometry
+/// integrated by the shoelace formula, i.e. an independent prediction
+/// from the ECMA guide chain — not a number read back off the render.
+/// The windows below bracket it while sitting far clear of 27_966, so a
+/// regression to the bounding box fails this test outright.
+#[test]
+fn star5_preset_paints_a_real_five_pointed_star_not_the_bounding_box() {
+    let Some(bytes) = test_examples_google_slides_or_skip("gslides_003_shape_gallery_5sl.pptx")
+    else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide4 = &names[3];
+
+    let png_bytes = render_slide_png_with_theme(&bytes, slide4, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert_eq!((w, h), (1280, 720));
+
+    let rgb = [0xCC_u8, 0x36, 0x33];
+    let (mut count, mut min_x, mut max_x, mut min_y, mut max_y) =
+        (0u32, u32::MAX, 0u32, u32::MAX, 0u32);
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            if (0..3).all(|c| i32::from(pixels[i + c]).abs_diff(i32::from(rgb[c])) <= 12) {
+                count += 1;
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    assert!(count > 0, "the star's fill colour must actually paint");
+    assert!(
+        (8_200..=10_200).contains(&count),
+        "star5 must paint its own ~9_208px star, not the 28_224px bounding box \
+         (the Rect fallback measured 27_966px); got {count}px"
+    );
+    let (bw, bh) = (max_x - min_x + 1, max_y - min_y + 1);
+    assert!(
+        (150..200).contains(&bw) && (150..200).contains(&bh),
+        "a 168px star rotated 45 degrees spans ~169.5x169.5px; the Rect fallback \
+         spanned 235x236 (got {bw}x{bh})"
+    );
+}
+
 /// Hand-built fixture: without `--fail-fast`, a failing slide 2 does not
 /// stop slides 1 and 3 from being attempted and rendered.
 #[test]
@@ -5436,7 +5487,7 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
     // core-level types, not the raster backend's own paint-ready structs,
     // so a bare `&resolved.shadows` would not type-check against the real
     // production entry point's own call below.
-    let shadows: Vec<(ObjectId, xenon_raster::backend::ShadowPaint)> = resolved
+    let mut shadows: Vec<(ObjectId, xenon_raster::backend::ShadowPaint)> = resolved
         .shadows
         .iter()
         .map(|&(id, sh)| {
@@ -5492,12 +5543,27 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
         table_cell_paint_additions_for_test(&resolved.tables, &resolved.scene);
     resolved.scene.shapes.extend(table_shapes);
     strokes.extend(table_strokes);
-    let (dsp_shapes, dsp_fills, dsp_strokes, dsp_kinds, dsp_glyph_runs, dsp_images) =
-        diagram_paint_additions_for_test(&resolved.diagrams, &resolved.scene);
+    let (
+        dsp_shapes,
+        dsp_fills,
+        dsp_strokes,
+        dsp_kinds,
+        dsp_glyph_runs,
+        dsp_images,
+        dsp_gradients,
+        dsp_shadows,
+    ) = diagram_paint_additions_for_test(&resolved.diagrams, &resolved.scene);
     resolved.scene.shapes.extend(dsp_shapes);
     fills.extend(dsp_fills);
     strokes.extend(dsp_strokes);
     kinds.extend(dsp_kinds);
+    // A `dsp:sp`'s own `a:gradFill` -- extended into the same `gradients`
+    // table every other gradient source populates, mirroring production's
+    // own `gradients.extend(dsp_gradients)`. The hand-written mirror this
+    // helper replaced silently returned no gradients at all, so any test
+    // rendering a gradient-bearing diagram was comparing against a render
+    // production does not produce.
+    resolved.gradients.extend(dsp_gradients);
     // A `dsp:sp`'s own `a:blipFill` -- extended into the same
     // `resolved.images` field every other picture source already
     // populates, mirroring production's own `images.extend(dsp_images)`
@@ -5506,6 +5572,12 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
     // even for a fixture unrelated to blipFill: an empty `dsp_images`
     // here is a no-op extend).
     resolved.images.extend(dsp_images);
+    // A `dsp:sp`'s own `a:outerShdw` -- extended into the same `shadows`
+    // table above, mirroring production's own `shadows.extend(dsp_shadows)`.
+    // Without it a diagram slide's panels would render here with no drop
+    // shadow while `render_slide_png_with_theme` paints one, which is
+    // exactly the silent divergence this helper's doc comment describes.
+    shadows.extend(dsp_shadows);
 
     // The exact same `(shape_id, paragraph_index)` grouping + per-group
     // wrap decision `xenon_core::render::build_glyph_runs` performs
@@ -6024,7 +6096,7 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
     // core-level types, not the raster backend's own paint-ready structs,
     // so a bare `&resolved.shadows` would not type-check against the real
     // production entry point's own call below.
-    let shadows: Vec<(ObjectId, xenon_raster::backend::ShadowPaint)> = resolved
+    let mut shadows: Vec<(ObjectId, xenon_raster::backend::ShadowPaint)> = resolved
         .shadows
         .iter()
         .map(|&(id, sh)| {
@@ -6080,12 +6152,27 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
         table_cell_paint_additions_for_test(&resolved.tables, &resolved.scene);
     resolved.scene.shapes.extend(table_shapes);
     strokes.extend(table_strokes);
-    let (dsp_shapes, dsp_fills, dsp_strokes, dsp_kinds, dsp_glyph_runs, dsp_images) =
-        diagram_paint_additions_for_test(&resolved.diagrams, &resolved.scene);
+    let (
+        dsp_shapes,
+        dsp_fills,
+        dsp_strokes,
+        dsp_kinds,
+        dsp_glyph_runs,
+        dsp_images,
+        dsp_gradients,
+        dsp_shadows,
+    ) = diagram_paint_additions_for_test(&resolved.diagrams, &resolved.scene);
     resolved.scene.shapes.extend(dsp_shapes);
     fills.extend(dsp_fills);
     strokes.extend(dsp_strokes);
     kinds.extend(dsp_kinds);
+    // A `dsp:sp`'s own `a:gradFill` -- extended into the same `gradients`
+    // table every other gradient source populates, mirroring production's
+    // own `gradients.extend(dsp_gradients)`. The hand-written mirror this
+    // helper replaced silently returned no gradients at all, so any test
+    // rendering a gradient-bearing diagram was comparing against a render
+    // production does not produce.
+    resolved.gradients.extend(dsp_gradients);
     // A `dsp:sp`'s own `a:blipFill` -- extended into the same
     // `resolved.images` field every other picture source already
     // populates, mirroring production's own `images.extend(dsp_images)`
@@ -6094,6 +6181,12 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
     // even for a fixture unrelated to blipFill: an empty `dsp_images`
     // here is a no-op extend).
     resolved.images.extend(dsp_images);
+    // A `dsp:sp`'s own `a:outerShdw` -- extended into the same `shadows`
+    // table above, mirroring production's own `shadows.extend(dsp_shadows)`.
+    // Without it a diagram slide's panels would render here with no drop
+    // shadow while `render_slide_png_with_theme` paints one, which is
+    // exactly the silent divergence this helper's doc comment describes.
+    shadows.extend(dsp_shadows);
 
     // Same manual `(shape_id, paragraph_index, run_index)` join as the bold
     // test's own `glyph_runs_with` (`text_run_to_glyph_run` is private to
@@ -7085,7 +7178,7 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
     // core-level types, not the raster backend's own paint-ready structs,
     // so a bare `&resolved.shadows` would not type-check against the real
     // production entry point's own call below.
-    let shadows: Vec<(ObjectId, xenon_raster::backend::ShadowPaint)> = resolved
+    let mut shadows: Vec<(ObjectId, xenon_raster::backend::ShadowPaint)> = resolved
         .shadows
         .iter()
         .map(|&(id, sh)| {
@@ -7141,12 +7234,27 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
         table_cell_paint_additions_for_test(&resolved.tables, &resolved.scene);
     resolved.scene.shapes.extend(table_shapes);
     strokes.extend(table_strokes);
-    let (dsp_shapes, dsp_fills, dsp_strokes, dsp_kinds, dsp_glyph_runs, dsp_images) =
-        diagram_paint_additions_for_test(&resolved.diagrams, &resolved.scene);
+    let (
+        dsp_shapes,
+        dsp_fills,
+        dsp_strokes,
+        dsp_kinds,
+        dsp_glyph_runs,
+        dsp_images,
+        dsp_gradients,
+        dsp_shadows,
+    ) = diagram_paint_additions_for_test(&resolved.diagrams, &resolved.scene);
     resolved.scene.shapes.extend(dsp_shapes);
     fills.extend(dsp_fills);
     strokes.extend(dsp_strokes);
     kinds.extend(dsp_kinds);
+    // A `dsp:sp`'s own `a:gradFill` -- extended into the same `gradients`
+    // table every other gradient source populates, mirroring production's
+    // own `gradients.extend(dsp_gradients)`. The hand-written mirror this
+    // helper replaced silently returned no gradients at all, so any test
+    // rendering a gradient-bearing diagram was comparing against a render
+    // production does not produce.
+    resolved.gradients.extend(dsp_gradients);
     // A `dsp:sp`'s own `a:blipFill` -- extended into the same
     // `resolved.images` field every other picture source already
     // populates, mirroring production's own `images.extend(dsp_images)`
@@ -7155,6 +7263,12 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
     // even for a fixture unrelated to blipFill: an empty `dsp_images`
     // here is a no-op extend).
     resolved.images.extend(dsp_images);
+    // A `dsp:sp`'s own `a:outerShdw` -- extended into the same `shadows`
+    // table above, mirroring production's own `shadows.extend(dsp_shadows)`.
+    // Without it a diagram slide's panels would render here with no drop
+    // shadow while `render_slide_png_with_theme` paints one, which is
+    // exactly the silent divergence this helper's doc comment describes.
+    shadows.extend(dsp_shadows);
 
     // Same `(shape_id, paragraph_index)` grouping + per-group wrap decision
     // as the bold/italic tests' own `glyph_runs_with` (see the bold test's
@@ -10262,5 +10376,65 @@ fn geomlec1_title_a_br_paints_two_distinct_lines_not_one_merged_run() {
         "\"Foundations of Geometry\" (line 2, {width1}px) must be \
          meaningfully wider than \"Math 260\" (line 1, {width0}px) -- a \
          wrong split point would not reproduce this ratio"
+    );
+}
+
+
+/// `p:cNvPr@hidden="1"` hides a shape, and hiding a group hides what is
+/// inside it.
+///
+/// `Test_Examples/pptx/lo_sd_hidden_group_shape.pptx` slide 1 is a
+/// minimal, purpose-built case: an empty `p:spTree` apart from one
+/// `p:grpSp` carrying `<p:cNvPr id="2" name="HiddenGroup" hidden="1"/>`,
+/// wrapped around one `prstGeom prst="rect"` filled `srgbClr FF0000`.
+/// PowerPoint's own 1280x720 export of that slide is uniformly white --
+/// every one of its 921600 pixels -- and this engine painted the red
+/// rectangle, worth the whole of that fixture's 8.135 `blur_abs`.
+///
+/// The two structural assertions matter as much as the pixels: the
+/// shapes must still RESOLVE (present in the scene `resolve_slide_scene_
+/// with_theme` returns, which deliberately does no filtering) and must
+/// be NAMED by `hidden`. A render that went white because the group
+/// failed to lift, or because its geometry resolved to nothing, would
+/// pass a pixel-only test while being a different bug entirely.
+#[test]
+fn real_world_lo_sd_hidden_group_shape_slide1_paints_nothing_at_all() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_hidden_group_shape.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    assert_eq!(names.len(), 1, "this fixture is a single-slide deck");
+    let slide = &names[0];
+    let with_fills = resolve_slide_scene_with_theme(&bytes, slide).expect("resolves");
+    assert_eq!(
+        with_fills.hidden.len(),
+        2,
+        "the `p:grpSp` that authors hidden=\"1\" AND the rectangle inside          it, which authors none of its own -- a hidden group hides its          whole subtree"
+    );
+    let resolved_hidden = with_fills
+        .scene
+        .shapes
+        .iter()
+        .filter(|s| with_fills.hidden.contains(&s.id))
+        .count();
+    assert_eq!(
+        resolved_hidden, 1,
+        "the rectangle inside the hidden group must still RESOLVE real geometry \r
+         -- this fix hides a shape at paint time, it does not drop it from the \r
+         model. Exactly one, not two: a `p:grpSp` contributes its transform to \r
+         its children and never becomes a `ResolvedShape` of its own."
+    );
+
+    let png = render_slide_png_with_theme(&bytes, slide, SCALE_FX_ONE).expect("renders");
+    let (width, height, pixels) = decode_png(&png);
+    assert_eq!((width, height), (1280, 720), "12192000x6858000 EMU at 9525 EMU/px");
+    let non_white = pixels
+        .chunks_exact(4)
+        .filter(|p| *p != [255u8, 255, 255, 255])
+        .count();
+    assert_eq!(
+        non_white, 0,
+        "PowerPoint paints this slide uniformly white; every non-white          pixel here is the hidden group's own red rectangle painting          when it must not"
     );
 }

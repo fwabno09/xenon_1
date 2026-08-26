@@ -4,6 +4,1959 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-sixty-second run** (branch `fleet/group1`): how much of the
+  corpus's remaining error is font-substitution floor. Read-only
+  measurement, no code changed. **The headline: the substitution table
+  contains two regimes, not one, and only one of them is a floor.**
+
+  **The engine's own doc calls all six mapped names metric-compatible
+  clones. Measured, one of them is not.** Advance of the same string at
+  48px, real face vs the face this engine substitutes for it:
+
+  | authored | substituted with | delta | |
+  |---|---|---|---|
+  | `Calibri` | Carlito | **+0.00%** | METRIC |
+  | `Times New Roman` | Tinos | **+0.00%** | METRIC |
+  | `Courier New` | Cousine | **+0.00%** | METRIC |
+  | `Cambria` | Caladea | **-3.70%** | **NOT metric** |
+  | `Arial` (falls through) | Carlito | **-8.09%** | NOT metric |
+
+  Calibri/Carlito holds at `+0.00%` on all five probe strings including
+  the deliberately extreme kern-free ones (`iiii…` and `MMMM…`), so it is
+  metric-compatible **per glyph**, not merely on average.
+  Cambria/Caladea is not: `0.00%` on `iiii…` but **+10.26%** on `MMMM…`
+  and `-3.2%..-3.9%` on prose. Individual advances differ and only
+  approximately cancel across ordinary text. Worth knowing before anyone
+  attributes a Cambria fixture's error to an irreducible floor.
+
+  **Census over every ground-truth deck** (`fleet/font_census.py`; 117
+  decks, all resolved to a file, **0 unresolved, 0 unreadable parts, 0
+  completeness mismatches** — classified count equals the raw
+  `typeface="` count in every part):
+
+  | `<a:latin>` references | count |
+  |---|---|
+  | metric-compatible | 1161 (66.8%) |
+  | non-metric | 557 (32.1%) |
+  | empty (→ Carlito) | 19 |
+
+  **112 of 117 GT decks (95.7%) carry at least one non-metric
+  `<a:latin>`.** `Arial` alone accounts for 795 references corpus-wide.
+
+  **Classifying by enclosing element was load-bearing, not ceremony.** A
+  first pass counting typeface names wherever they appeared made **100%**
+  of decks look non-metric, on the strength of `Estrangelo Edessa`,
+  `Nyala`, `Vrinda`, `Shruti` and friends — which are the theme's
+  `<a:font script="…">` **per-script fallback list** (2048 references)
+  and never render this corpus's Latin runs. Restricted to `<a:latin>`,
+  the element that actually selects the Latin face, the figure is 95.7%
+  and the reference split is the table above.
+
+  **What each regime costs:**
+  - **Metric substitution is a true floor.** Identical advances mean text
+    sets to the same width and lands in the same place; only the outlines
+    differ. That shows up exactly as run 161 measured — unchanged peak
+    coverage, ~10% extra ink confined to glyph edges. On an all-Calibri
+    text fixture it is the *entire* remaining error: `gslides_068` scores
+    6.24 with meanabs 1.497 (**0.59% mean pixel difference**), and this
+    lane's mean is **0.338%**. **This lane is essentially at its
+    architectural floor.**
+  - **Non-metric substitution is not a floor, it is a deferred asset.**
+    An 8% advance error re-wraps lines and moves every subsequent glyph,
+    which moves ink wholesale rather than at the edges. `fonts.rs`
+    already documents why `Arial` is not mapped to Arimo — Arimo ships
+    only as a variable font (`Arimo[wght].ttf`) and this engine has no
+    axis-instancing — so the direction is known. **What is new here is
+    the size: 795 references, 112 of 117 decks touched, −8.09% per
+    affected run.**
+
+  **What I did not measure, stated plainly.** I did not produce a
+  corpus-wide mean with the substitution component separated out. Doing
+  that honestly needs every lane's fixtures scored on `fleet/integration`
+  rather than on my own branch, and I did not have the budget to render
+  and rank the full corpus this run. The census and the per-regime costs
+  above are measured; a single "X% of corpus error is substitution"
+  number is **not**, and I am not going to estimate one from the parts.
+
+  **Plausibility bound, as asked.** This method cannot explain a fixture
+  like `poi_chart-picture-bg` at score 243: that renders a blank white
+  slide, so its coverage is ~0 and there are no matching peaks for the
+  discriminator to compare. Substitution residual requires text present
+  and peaks agreeing. Anything scoring in the tens or hundreds is a
+  different failure and must not be attributed here.
+
+- **Hundred-sixty-first run** (branch `fleet/group1`): investigated the
+  text-rasterisation question standing behind the top ten fixtures of
+  this lane. **It is not a defect, and it is not rasterisation** — it is
+  the documented single-bundled-font substitution. No code changed.
+
+  **The four candidate mechanisms are all refuted by one measurement.**
+  The brief proposed coverage-to-alpha gamma, coverage-quantisation
+  rounding, stem darkening, or a half-pixel raster-grid offset — all of
+  which change how full coverage maps to a pixel value. On a
+  **verified-aligned** window of `gslides_068_mixed_alignment_17sl`
+  (line 3, columns 58..91, where glyph clusters match with width delta
+  0/0/-1), **the peak coverage is identical on both sides: 0.8667**.
+  Same text colour, same full-coverage value, same mapping. Every one of
+  those four mechanisms would have moved that number.
+
+  What differs is the *shape of the ramp*, not its top:
+
+  | GT class | px | GT mean | ours | delta |
+  |---|---|---|---|---|
+  | dark (0.75-0.95) | 134 | 0.8563 | 0.6763 | **-0.1800** |
+  | empty | 597 | 0.0007 | 0.0664 | **+0.0657** |
+
+  **100% of the excess ink sits in partial and empty pixels** while
+  GT-dark pixels lose ink. Mass ratio 1.106 on that window. That is an
+  outline-shape difference, not a tone-mapping one.
+
+  **Root cause: we are not rendering the same typeface.** The deck's
+  theme minor font is **Calibri**, it embeds no font, and this engine
+  bundles **Carlito** as SPEC-16 FONT-REQ-1's Calibri substitute. Carlito
+  is genuinely *metric-compatible* — measured directly, its total advance
+  for that line is **identical to Calibri's at 24/32/48/96 px**
+  (443.00/586.00/875.00/1755.00, `+0.000%` at every size) — so the
+  widths match by design while the **outlines differ**. Different curves
+  at identical advances is precisely a partial-coverage/edge-weight
+  difference with an unchanged peak, which is exactly what was measured.
+
+  **This is irreducible under FONT-REQ-1.** No change to the rasteriser
+  can close it; only rendering real Calibri could, and the single-bundled-
+  font scope puts that out of scope by design. **The top ten fixtures of
+  this lane are correct renders of the right text in a deliberately
+  substituted face.**
+
+  Residual not explained by the typeface: our line 3 spans 528px against
+  PowerPoint's 531 (0.56%), and the cross-correlation offset grows along
+  the line rather than staying constant. **Not metrics** — the advance
+  measurement above rules that out — so it is shaping/kerning or
+  sub-pixel pen placement. Small, separable, and worth its own ticket if
+  anyone wants the last 0.3%; it is not what makes these fixtures score
+  what they do.
+
+  **Two of my own measurements this run were wrong, and both are recorded
+  rather than quietly dropped:**
+  1. **A whole-image coverage histogram reported "our glyph cores are
+     lighter" — an artifact.** It compared pixels at identical
+     coordinates while the two renders drift apart along a line, so it
+     was largely comparing a dark GT pixel against our neighbouring gap.
+     Restricting to a window whose glyph clusters provably align reversed
+     the reading. **A per-pixel comparison is only meaningful where
+     alignment is established first.**
+  2. **A per-glyph re-alignment intended to separate drift from spread
+     lowered coverage (64.04% → 60.21%)**, which is impossible if it were
+     doing what I intended. Cluster correspondence breaks down after the
+     first few glyphs, so it was aligning mismatched pairs. Discarded, not
+     reported as a result.
+
+  **Liveness probe, corrected twice and now settled.** `xenon render
+  --help` exits 3; so does `xenon render`; so does `xenon --version`.
+  Only `xenon --help` exits 0. The standing rule applies to the guard
+  itself: **the exit code is the unreliable part, not the execution** — a
+  Defender-locked binary fails to *execute*, while a healthy one runs and
+  exits 3 with its own usage text. Probe the output:
+
+      xenon.exe render 2>&1 | grep -q "usage:" && echo ALIVE || echo LOCKED
+
+- **Hundred-sixtieth run** (branch `fleet/group1`): **closed the one hole
+  the `path_gradient` pass could not reach by adding a branch**, and
+  re-ranked the lane on the current metric — **which finds no defect left
+  in it**.
+
+  **1. `fill_quad_polygon_multi_path_gradient`.** Group 2 audited the
+  `path_gradient` pass and found it added a branch to seven paint arms
+  and missed the eighth: the winding arm (`Donut`/`Frame`/`NoSmoking`/
+  `Funnel`). The miss was **structural, not an oversight** —
+  `fill_quad_polygon_multi` had no path-gradient sibling, so there was no
+  branch to add. Consequence: a holed shape authoring `a:gradFill` with
+  an `a:path` **fell through to its solid colour**, which is precisely
+  the class of bug that pass existed to close, surviving in the one place
+  that needed a new primitive.
+
+  **The hole and the gradient turn out not to be in tension**, and the
+  reason is mechanical rather than a judgement call:
+  `radial_gradient_shader` **takes no vertices at all** — it builds the
+  shader from `quad` alone, so the gradient's geometry belongs to the
+  shape, not to any contour. That means the whole multi-contour path can
+  be filled in **one** call under `FillRule::Winding`: the inner contour
+  still cancels the outer to winding number zero, so the hole stays a
+  hole, and every contour samples one shared shape-space frame. Painting
+  per contour would have made both mistakes at once — filling the hole in
+  solid *and* restarting the gradient per piece. Group 2 reached the same
+  conclusion from the primitive's signature in `CustomPolygon`; this arm
+  is the harder case only because its contours are **holes in one shape**
+  rather than independent pieces, and that distinction lives entirely in
+  `quad_polygon_multi_path`, which the new primitive reuses unchanged.
+
+  `fill_quad_polygon_path_gradient`'s signature is **untouched** — Group 2
+  transplanted that function verbatim onto their branch so the merge sees
+  identical content on both sides.
+
+  **Verified latent, then verified inert.** Confirmed the premise myself
+  rather than taking it: of **5834** slide/layout/master parts, **4**
+  carry a holed preset and **none** pairs one with an `a:gradFill`/
+  `a:path`. So the change must move no pixel — and 12 of this lane's
+  fixtures, re-rendered by a live binary carrying it, are **byte-identical
+  (sha256) to their pre-change renders**.
+
+  **The byte-identity check nearly produced a false pass, and the way it
+  did is worth recording.** My liveness probe (`xenon render --help`)
+  reported the binary locked — `--help` is simply not a flag that
+  subcommand accepts, so it exits non-zero while the binary is perfectly
+  healthy. Had I believed it, the renders would have looked like they had
+  not run; had I *not* checked and the binary really had been locked, the
+  stale PNGs left in place would have compared byte-identical and
+  **passed for the wrong reason**. Byte-identity is only evidence if the
+  renders actually executed. The comparison now filters to files whose
+  mtime proves they were written this run (12 compared, 5 stale ones
+  excluded rather than silently counted as agreement), and the liveness
+  probe is `xenon render` with no arguments.
+
+  **2. The lane re-ranked on the current metric — and it is exhausted.**
+  Worst fixture is `gslides_068_mixed_alignment_17sl` at **6.24**, and it
+  is a **near-perfect render**: SSIM 0.9791, meanabs 1.497, blurabs
+  0.454, `diff%` 1.10. Side by side the two are the same three lines of
+  text in the same fonts, weights and positions.
+
+  Decomposed against `fidelity.py`'s own formula:
+
+  | term | value | share |
+  |---|---|---|
+  | SSIM | 1.05 | 17% |
+  | blur | 0.91 | 15% |
+  | **mask (coverage/spurious)** | **4.66** | **75%** |
+
+  The slide's ink is **0.771%** of its area, which is failure mode 1 in
+  that tool's own doc comment — on a sparse slide a handful of
+  antialiasing-boundary pixels swing coverage and spurious by tens of
+  percent. **75% of this fixture's score is metric artifact.**
+
+  What residual there is, is **not geometry**. The best whole-pixel shift
+  lifts coverage only 61.33% → 62.43%, so it is not a placement offset;
+  we paint **8171 ink pixels against PowerPoint's 7101**, i.e. ~15%
+  heavier glyphs. That is glyph rasterisation weight — text rendering,
+  not preset geometry, and not this lane.
+
+  **Conclusion: no defect remains in this lane that the current metric
+  can see.** The top of the list is nine `mixed_alignment`/`text_heavy`
+  gslides fixtures with the identical profile (SSIM > 0.978, blurabs
+  < 0.47, mask-dominated), which is one text-rasterisation question, not
+  nine fixtures.
+
+- **Hundred-fifty-ninth run** (branch `fleet/group1`): **`triangle`,
+  `rightArrow` and `leftArrow` now resolve their adjustments** instead of
+  discarding them — a class of defect the name-based gap survey cannot
+  see, plus a **near-miss regression that only the full test suite
+  caught**.
+
+  **The invisible class.** A preset that is *mapped* counts as
+  implemented, so a survey keyed on preset name reports it done even when
+  every authored `adj` is silently dropped. `PathKind::Triangle` was a
+  unit variant with a hardcoded apex; `RightArrow`/`LeftArrow` hardcoded
+  both of theirs. Group 2 surfaced it on `lo_sd_ooxtheme` with unusually
+  clean evidence — the taper widths matched PowerPoint **exactly** at
+  every row (70px, 44px, 8px) while the apex sat in the wrong column,
+  which is the precise signature of correct geometry driven by a missing
+  parameter.
+
+  **Censused the whole corpus for the class** (`fleet/adj_census.py`,
+  3494 slide/layout/master parts): for every preset some fixture authors
+  a **non-default** adjustment for, does this branch's variant carry a
+  parameter? Result — **three** gaps, not two: `triangle` (9 instances),
+  `rightArrow` (2) and **`leftArrow` (1)**, which the hand-off had not
+  flagged. Everything else that authors a non-default `adj` already
+  carries one (`hexagon` 72, `roundRect` 21, `wedgeRoundRectCallout` 14,
+  `pie` 9, `corner`, `bentConnector3/5`, `bentUpArrow`, `star8`,
+  `curvedConnector3/5`, `snip2SameRect`, `cloudCallout`). The census
+  guards two traps by construction: comments are stripped before the
+  match arms are parsed, and **a known unit variant and a known carrying
+  variant are both asserted before any result is trusted** — which is
+  what caught the parser silently dropping `"triangle"` from the
+  or-pattern `"triangle" | "flowChartExtract" =>` on the first run.
+
+  **`triangle`'s adj lives in a slideLayout and a slideMaster, not in any
+  slide.** My first locator scanned `ppt/slides/` only and found nothing,
+  which would have read as "no instances" had the census not already
+  disagreed. That is also why it renders on every slide using the layout.
+
+  **Generated ground truth for all four affected fixtures** (`lo_sd_
+  ooxtheme` s1, `poi_ArtisticEffectSample` s1/s2, `ecodesign` s22), so
+  every gap became measurable rather than argued.
+
+  | fixture | before | after |
+  |---|---|---|
+  | `lo_sd_ooxtheme_s1` (triangle) | 18.73 | **6.19** |
+  | `ecodesign_s21` (leftArrow) | 63.58 | 63.37 |
+  | `ecodesign_s22` (rightArrow) | 9.32 | 9.32 |
+  | `poi_ArtisticEffectSample_s1/s2` | 14.74 / 138.98 | 14.74 / 138.93 |
+
+  `lo_sd_ooxtheme_s1` is a **3x improvement** (SSIM 0.9342 → 0.9548,
+  coverage 92.23% → 96.09%). `ecodesign_s22` is *correctly* unchanged:
+  its `rightArrow` authors `adj2=49863` against a default of `50000`, a
+  0.27% difference with no pixel consequence — a fixture that must not
+  move, and did not. `ArtisticEffectSample_s2` sits at 138.93 for
+  unrelated reasons (coverage 8.79%: almost nothing on that slide is
+  painted at all).
+
+  **The near-miss, which is the part worth keeping.** Between making
+  `polygon_points` return `None` for `Triangle` and adding it to the
+  `adj`-aware arm, I left it listed in **both** arms of `paint_scene`'s
+  match. The generic arm comes first, so `triangle` resolved to
+  `polygon_points()` → `None` → `unwrap_or(&[])` → **painted nothing at
+  all**. `lo_sd_ooxtheme_s1` went 18.73 → **25.16**, worse than before
+  the fix, on the very fixture the fix targeted.
+
+  **304 unit tests passed throughout.** They exercise the geometry
+  accessors, which were correct the whole time; nothing in that layer can
+  observe which match arm the renderer picks. What caught it was
+  measuring against ground truth and then *looking at the image* — the
+  triangle had vanished from its own bounding box, which is not a
+  wrong-apex signature but a nothing-painted one.
+
+  **The repo's own suite would also have caught it, and I verified that
+  rather than assuming**: re-introducing the bug and running
+  `preset_geometry_shapes` fails at
+  `real_pptx_bytes_render_each_new_preset_as_its_own_distinct_shape`
+  line 339, "triangle: base center filled". So the coverage existed —
+  **I had simply run `-p xenon-raster --lib` after a change that crossed
+  crates.** The lesson is not "add a test"; it is that a narrow test
+  target after a cross-crate change is worth no more than the crates it
+  covers. `unwrap_or(&[])` is what made the failure silent, and its
+  comment now says so.
+
+  **One disclosed consequence of moving `triangle` between match arms**:
+  the generic arm paints `soft_edge_fill` and the `adj`-aware one does
+  not, so a `triangle` carrying `a:softEdge` would lose that blur. It
+  joins the `RoundRect`/arrow-preset soft-edge gap the module already
+  documents rather than opening a new one, and it is unreachable here --
+  **0 of 135 triangle/arrow shapes across 5834 slide, layout and master
+  parts carry `a:softEdge`**. Checked, because the premise "nothing else
+  uses that branch" is exactly the kind I got wrong earlier this session.
+
+  **Cross-group surface, flagged as requested**: `PathKind::Triangle`,
+  `RightArrow` and `LeftArrow` change from unit variants to
+  `{ adj }`/`{ adj1, adj2 }`. Both siblings build against this enum.
+  Group 2 declined the change for exactly that reason; both were standing
+  by at the time of writing. Every in-tree construction site was updated
+  (11 across two crates); `flowChartExtract` shares `Triangle` but
+  declares **no `avLst`**, and its own path is this preset at `adj =
+  50000`, so it is pinned to the default rather than reading a guide it
+  never carries.
+
+  **Still open, and now sized**: `chevron` (6 non-default instances) is
+  unmapped on *this* branch but carries `adj` on Group 2's — that is
+  branch skew, not a corpus gap, and the census labels it as such rather
+  than reporting an 18-instance phantom. `homePlate` (3) is reserved to
+  Group 3. `arc`, `wedgeRectCallout`, `rightBrace` remain unmapped here.
+
+- **Hundred-fifty-eighth run** (branch `fleet/group1`): no new geometry.
+  **Two of my own claims tested and found wrong** — one an estimator
+  correction I had accepted, one a justification I had written into three
+  comments, a commit message and a PROGRESS entry.
+
+  **1. The `sun`/`cloudCallout` estimator correction does not hold.**
+  Batch 13 under-delivered (`sun`, predicted 42→30-35, got 40.24) and
+  batch 14 over-delivered (`cloudCallout`, predicted 13.0-13.5, got
+  10.77). The proposed explanation was that my area-share heuristic
+  ignores how much of its bounding box a silhouette actually covers.
+  Measured that directly from PowerPoint's own renders across 19 preset
+  instances — **it predicts the wrong ranking**:
+
+  | preset | silhouette fills its box | box-fallback over-paints | error actually removed |
+  |---|---|---|---|
+  | `sun` | 61.6% | **38.4%** | **23.2%** |
+  | `cloudCallout` | 78.0% | **22.0%** | **66.4%** |
+
+  `sun` had *more* over-paint available and recovered *less*. So
+  fill-fraction is not the operative term. The table is still worth
+  keeping (median silhouette fills **63.5%** of its box, range
+  `blockArc` 32.4% → `bevel` 100%), but as a description of the shapes,
+  not as a predictor of fix value.
+
+  **What actually separates the two is whether the shape's interior fill
+  is independently correct.** A silhouette fix can only recover error
+  *outside* the silhouette when the interior is broken for other reasons.
+  `cloudCallout` is a flat solid fill, so fixing geometry fixed nearly
+  everything. `sun` sits on a slide whose picture fills render stretched
+  instead of tiled, so its interior stayed wrong. **Control**: the
+  `ellipse` on that same slide is picture-filled and its geometry has
+  been correct all along — it still shows **meanabs 20.21**, *higher*
+  than the `sun`'s **15.95** after the fix. The `sun`'s residual is
+  therefore fully accounted for by the picture-fill defect, with no
+  evidence of remaining geometry error.
+
+  **The estimator term to use is not "how much of the box does the
+  silhouette cover" but "is this shape's interior already right".**
+
+  **2. `disjoint_contours`' stated justification was false.** I wrote, in
+  the accessor's doc comment, the `Sun` variant's doc comment, the
+  `render.rs` arm, the batch-13 PROGRESS entry and the batch-13 commit
+  message, that keeping it separate from `ring_contours` was
+  "load-bearing" because **the driving `sun` carries a picture fill** and
+  no multi-contour image primitive exists.
+
+  It does not carry one. That shape is
+  `<a:solidFill><a:schemeClr val="accent2"><a:alpha val="49000"/>` — a
+  **49%-alpha solid** over the picture-filled backdrop, which is exactly
+  why it *looks* textured in the render I had been reading. Worse, a
+  sweep of **all 3494 slide parts in the corpus** finds **zero**
+  picture-filled instances of `sun`, `stripedRightArrow` or
+  `cloudCallout`. The claim was wrong about the fixture *and* about the
+  corpus.
+
+  **The design is still right, for two reasons I had not given:**
+  1. **The accessors mean different things.** `shadow_outline_raw` takes
+     `ring_contours`' *first* contour as the outer silhouette. For `sun`
+     that is a single ray triangle — not a silhouette at all. Conflating
+     the two would silently corrupt drop shadows.
+  2. **It degrades gracefully if an image fill ever appears**, since no
+     multi-contour image primitive exists. Latent today by the sweep
+     above — kept as the safer default, not as a live need.
+
+  For the fills that actually occur the two routes are **equivalent**:
+  nonzero winding paints alike-wound disjoint loops exactly as separate
+  fills do. So "load-bearing" overstated it; the honest word is
+  "correct, and safer".
+
+  All five sites corrected. The batch-13 commit message cannot be
+  rewritten (already reported and verified), so the batch-13 PROGRESS
+  entry now points here instead of leaving the wrong reason standing.
+
+  **How it slipped through**: I read the fill off a *rendered image*
+  rather than the XML. The shape looked textured, so I called it
+  picture-filled and built a rationale on top. Nothing downstream could
+  catch it — every test asserts geometry, and the geometry was right.
+  **A justification that no test can reach needs its premise checked
+  against the source, not against a screenshot.**
+
+- **Hundred-fifty-seventh run** (branch `fleet/group1`): **`cloudCallout`
+  landed** — the last measurable item in the `prstGeom` tail, and the one
+  that needed a question settled by experiment before any code was
+  written.
+
+  **The load-bearing unknown was `arcTo`'s angle convention, and it was
+  resolved by measurement rather than assumption.** The cloud body is
+  eleven chained `arcTo`s at arbitrary angles inside a declared
+  `<a:path w="43200" h="43200">` space. Every `arcTo` is *relative* — it
+  starts at the current point — so the arcs chain continuously whether
+  `stAng`/`swAng` are read as ellipse **parameters** or as **true
+  geometric directions**, and continuity cannot tell the two apart. Both
+  readings even produce something cloud-shaped, which is exactly the trap.
+
+  What discriminates is **closure**: walk all eleven and see whether the
+  contour returns to its own `moveTo`. Prototyped in throwaway Python
+  before touching Rust:
+
+  | reading | closure gap | bounding box in path space |
+  |---|---|---|
+  | parametric | **4.87%** of the box | `y` runs to 44490 of 43200 — outside |
+  | true direction | **0.32%** | `x -35..43220`, `y 141..43358` — fills it |
+
+  So `stAng`/`swAng` are true directions, which is what
+  `ellipse_arc_point`'s own doc comment already asserts for this engine —
+  but it had never been tested on a preset where the difference is
+  visible, and this one has eleven chances to go wrong. The residual
+  0.32% is in ECMA's own rounded integer constants, not in the reading.
+  `cloud_body_closes_onto_its_own_move_to` now pins this with a `0.02`
+  local-frame bound that sits an order of magnitude clear of both
+  candidates (parametric `0.097`, true `0.006`), plus an independent
+  bounding-box check that the parametric reading also fails.
+
+  **Also measured before writing: the `0.25°` trig table is good
+  enough.** `arcTo` being relative means quantisation error compounds
+  across eleven arcs, so this was worth checking rather than assuming.
+  Against exact trig the whole contour deviates by at most **0.074% of
+  the box — 0.16px on the driving fixture — and the closure gap does not
+  grow** (129.7 vs 139.4 path units). No finer table, no runtime libm.
+
+  **Measured** (`lo_sd_tdf114848` slide 3, the only ground-truth-backed
+  `cloudCallout` anywhere in the corpus):
+
+  | | score | SSIM | coverage | spurious |
+  |---|---|---|---|---|
+  | slide 3 before | 14.05 | 0.9264 | 95.16% | 8.11% |
+  | slide 3 after | **10.77** | 0.9375 | 95.47% | **4.12%** |
+
+  I predicted 13.0–13.5 and it came in at 10.77 — better than expected,
+  the opposite of last batch's `sun`.
+
+  **Disaggregated to the shape itself**, because the slide-level number
+  understates it — that region is 210x313px including the bubble trail:
+
+  | | meanabs | diff%>20 | coverage | spurious |
+  |---|---|---|---|---|
+  | before | 15.10 | 15.49% | 94.97% | 20.22% |
+  | after | **5.16** | **6.98%** | 96.70% | **3.76%** |
+
+  **One sub-path deliberately omitted, and its cost measured rather than
+  waved at.** The preset's fifth `<a:path>` is `fill="none"` — eleven
+  open arcs drawing the scalloped detail lines *inside* the cloud. Left
+  out, because implementing it needs the open-polyline stroke route. To
+  check that was the right call rather than a convenient one, I
+  rasterised those arcs at the fixture's own size: they would cover
+  **~231px of the shape's 20580px box (1.1%)**, against **3538px still
+  differing (17.4%)**. So the omission is **at most 7% of what remains**;
+  the other 93% is the text wrapping to two lines in PowerPoint and one
+  in ours — the preset-text-rect ticket, owned elsewhere. Worth revisiting
+  only after that lands.
+
+  **Structure notes:**
+  - The body is **eleven fixed constants with no `adj` dependence and no
+    aspect term** — a declared path space maps affinely onto the box, so
+    the body's local outline is identical at every aspect ratio *and*
+    every adjustment. Asserted directly
+    (`cloud_body_ignores_both_aspect_ratio_and_adjustment`), including
+    against a flipped anchor, because a body that moved with `adj` would
+    mean the arc walk had captured a guide it should not have.
+  - The bubbles are the adj-dependent half, and need `cat2`/`sat2` —
+    `x·cos(atan2(z,y))` and `x·sin(atan2(z,y))`. Evaluated as
+    `x·y/hypot(y,z)` and `x·z/hypot(y,z)`, so **no `atan2` is ever
+    called**, only `sqrt`. Same closed-form dodge `ellipse_arc_point`
+    already documents.
+  - `cloudCallout` joins `disjoint_contours`, whose contract this run
+    **widened**: its pieces arrive as four separate `<a:path>` *elements*,
+    not as several `moveTo` in one path like `sun`/`stripedRightArrow`.
+    That spelling turned out not to be what the accessor sorts on — the
+    real axis is disjoint-versus-holed, since only a hole needs the
+    winding-rule fill. The doc now says so, rather than implying the
+    `moveTo` form is the qualifying one.
+  - Every one of the eleven joins would otherwise repeat a vertex
+    (`ellipse_arc_local_at`'s first sample *is* the current point), so
+    each arc after the first is `skip(1)`-ed — the coincident-vertex trap
+    that silently defeats polygon offsetting.
+  - The anchor may sit outside the box (`adj1`/`adj2` unpinned, as with
+    `wedgeRoundRectCallout`), and a *centred* anchor divides by zero in
+    the guide chain. Guarded: the body is still returned and only the
+    bubbles are dropped, since the cloud is not the part that failed.
+
+  **Regression surface, same census instrument as batch 13**: walking all
+  345 ground-truth PNGs (0 unresolved, 0 decks unreadable, both asserted)
+  finds **exactly one** GT-backed slide containing `cloudCallout` — the
+  one measured above. Nothing else can have moved.
+
+- **Hundred-fifty-sixth run** (branch `fleet/group1`): the `prstGeom`
+  tail, batch 13 — **`sun`, `bentUpArrow`, `stripedRightArrow`, `star8`
+  landed**, and the tail's real constraint turned out to be *ground
+  truth*, not geometry.
+
+  **The survey's biggest entry was unverifiable, and so was its natural
+  fallback.** `stripedRightArrow`'s 20 slides all live in
+  `poi_keyframes.pptx`, which carries a `vbaProject.bin` — a `.pptm`
+  mislabelled `.pptx`. PowerPoint exports **slide 1 only**; the other 19
+  cannot be rendered to ground truth at all. The brief's suggested
+  fallback, the brace pair, then failed the same way for a different
+  reason: `poi_ca.ubc.cs.people_~emhill_presentations_HowWeRefactor.pptx`
+  **will not open in PowerPoint at all** (`HRESULT 0x80CB4204`, the
+  content-repair error), retried with a sanitised filename in case the
+  `~` was at fault. That deck holds the only `leftBrace` and the only
+  `arc` in the corpus, so **both are permanently unverifiable from this
+  corpus** — not deferred, not hard, simply unmeasurable. Recorded here so
+  no successor re-derives it.
+
+  **Rather than stop there, generated the missing ground truth.** Six new
+  GT slides via PowerPoint COM (`fleet/gen_gt_tail.ps1`) — `poi_aascu…
+  id=5864` slides 11/21/22, `poi_at.ecodesign…elektronik` 21,
+  `poi_backgrounds` 3, `poi_sample_pptx_grouping_issues` 1. That turned
+  four unverifiable presets into measurable ones and is a durable asset
+  for the other groups.
+
+  **Landed, measured (`fidelity.py`, composite score, lower is better):**
+
+  | fixture | preset | before | after | SSIM | spurious ink |
+  |---|---|---|---|---|---|
+  | `poi_aascu…id=5864_s21` | `bentUpArrow` x3 | 39.40 | **29.67** | 0.8343 → 0.8529 | 28.12% → 17.28% |
+  | `poi_keyframes_s1` | `stripedRightArrow` | 31.51 | **27.22** | 0.8584 → 0.8743 | 6.05% → 3.27% |
+  | `poi_aascu…id=5864_s11` | `star8` x2 | 96.79 | **94.72** | 0.6751 → 0.6810 | 24.37% → 18.96% |
+  | `poi_backgrounds_s3` | `sun` | 42.04 | **40.24** | 0.7403 → 0.7599 | 29.70% → 13.45% |
+
+  **The `sun` row is the honest one and worth reading carefully.** It is
+  10.4% of its slide — by area the largest single item in the whole tail —
+  and I predicted 42 → 30-35. It moved 1.8 points. Looking at the image
+  rather than dismissing the split signal: **the sun geometry is exactly
+  right** (eight rays, correct angles and proportions, correct disc), and
+  the slide's residual is a **picture-fill defect, diagnosed precisely**:
+  all three picture-filled shapes on that slide declare
+  `<a:blipFill><a:tile sx="100000" sy="100000" algn="tl"/>` — *tile the
+  image at its native size* — and we render them **stretched to the shape
+  bounds** instead, which is why the fish texture appears magnified. An
+  `a:tile`-vs-`a:stretch` gap, not geometry. Spurious ink
+  halving (29.70% → 13.45%) is the part attributable to geometry. Not my
+  lane; **filed for whoever owns `blipFill` tiling**.
+
+  **Regression surface proved by census, not by an aggregate sweep.**
+  Only a shape whose `prst` is one of these four takes a changed code
+  path. `fleet/batch13_surface.py` walks **all 345 ground-truth PNGs**,
+  resolves each to its source deck and slide (0 unresolved, 0 decks
+  failed to open — both asserted, not assumed) and reports which contain
+  any of the four names: **exactly the 4 slides in the table, all
+  improved.** This is deliberately stronger evidence than a 262-fixture
+  corpus rank, where a small regression on one row disappears into the
+  noise of the other 261.
+
+  `cargo test --release --no-fail-fast`: **116 green blocks, and exactly
+  the 7 documented pre-existing failures** (4 `render_e2e`, 2 `edit_e2e`,
+  1 `render_bg_image_e2e`) — no new ones. An earlier run of the same
+  command showed **every CLI binary failing with 0 passed**, which is the
+  Windows Defender signature (`WinError 225`, "the file contains a
+  virus") locking the freshly built `xenon.exe`, not a code failure; it
+  cleared on its own and `render_cli` then passed 20/20. Worth
+  recognising by its shape: *all* CLI binaries at *zero* passed is the
+  tell, since a real regression would spare the tests that never spawn
+  the binary. `cargo fmt`: the repo is dirty at baseline in 15 files, so
+  a blanket `cargo fmt` was **not** run (it would reformat unrelated code
+  including `render_e2e.rs`, the mixed-line-ending file). Instead the 43
+  reported hunks were split by whether they fall inside this branch's own
+  added ranges: 5 did and were fixed by hand, 38 are pre-existing and
+  were left alone.
+
+  **Two presets examined and declined, with evidence:**
+  - `flowChartDelay` (`poi_sample_pptx_grouping_issues` slide 1, 4
+    instances) — that slide already scores **1.79 / SSIM 0.9907 /
+    coverage 99.95%**, and each shape's `ext` is `457 x 605` EMU. There
+    is no measurable defect to fix; the composite score bounds the total
+    remaining error on the whole slide at 1.79.
+  - `cloudCallout` (`lo_sd_tdf114848` slide 3, 2.96%) — real, but ~24 arc
+    segments plus three tail ellipses, the most expensive item left in
+    the tail. Deferred to the next batch on cost, not on doubt.
+
+  **Preset-implementation notes** (the traps this batch actually hit):
+  - `sun` is **aspect-ratio independent** — no `ss` term anywhere, every
+    guide a per-axis `w`/`h` fraction — while `bentUpArrow` and
+    `stripedRightArrow` are `ss`-coupled on *both* axes. Same tail, three
+    different aspect behaviours; each is asserted by its own test on a
+    deliberately non-square box, where an `h`- or `w`-fraction misreading
+    would still look plausible.
+  - `sun` and `stripedRightArrow` both have several `moveTo` inside **one**
+    `<a:path>` — the XML signature of a hole — but their contours sit
+    side by side and wind **alike**, so they are disjoint pieces. New
+    `PathKind::disjoint_contours` is deliberately separate from
+    `ring_contours` for this. **The justification I first gave for that
+    split was wrong, and is corrected in run 158 below rather than
+    quietly dropped**: I wrote that it was load-bearing because the
+    driving `sun` carries a picture fill. It does not — that `sun` is a
+    49%-alpha `solidFill` over a picture-filled backdrop, which is why it
+    looks textured, and no preset routed there is picture-filled anywhere
+    in the corpus. The split is still right, for the two reasons run 158
+    records. `sun_contours_all_wind_alike_and_none_is_a_hole` asserts the
+    winding precondition by signed area so a future holed preset added
+    there fails loudly.
+  - **A test caught an over-claim in my own doc comment.** I asserted
+    `sun`'s local contours were vertex-for-vertex aspect-invariant; they
+    are not, for the disc. Two things legitimately vary with the box —
+    the flattening step count (`arc_step_60k` samples a physically larger
+    arc more finely) and the sample *angles* (the true-angle → parametric
+    conversion is identity only when `wr == hr`). The rays are exactly
+    invariant; the disc is invariant in shape only. Both now asserted
+    separately, and the doc comment records the correction.
+  - `star8` reduces to the textbook 16-vertex alternating star, and its
+    `92388`/`38268` guide constants are `cos 22.5°`/`sin 22.5°`. Its
+    `adj` default (`37500`) is a **third** distinct value after `star5`'s
+    `19098` and `star4`'s `12500`; the test pins the resulting inner
+    radius specifically so a copied constant fails.
+  - `sun`'s `adj` pins to `12500`, a **non-zero floor**, unlike the star
+    family's `pin 0`. A `clamp(0, …)` copied from a star arm would let the
+    disc vanish; tested at `adj = 0`.
+
+  **Tooling defect found in the shared harness** — reported, then
+  **corrected by the coordinator, and the correction is the useful part**.
+  My first statement of it was too broad: I said `fidelity.py`'s `rank`
+  truncates *any* fixture whose name contains a dot. It does not.
+  `os.path.splitext` strips only what follows the **last** dot, so a real
+  path is handled correctly
+  (`pptx/poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` →
+  `…aspx_id=5864`). The bug fires only on a **stem list** — an entry with
+  no recognised extension — where the final dot-segment is eaten as if it
+  were one:
+
+      poi_aascu.org_workarea_downloadasset.aspx_id=5864_s21
+        → poi_aascu.org_workarea_downloadasset          WRONG
+
+  So it bit this branch precisely because multi-slide lists carry stems
+  rather than paths, and the row then lands silently in "without GT"
+  instead of being measured — four of this batch's eight fixtures were
+  invisible until I noticed the count. **The narrower trigger is what a
+  successor needs**: passing paths is safe, passing stems is not.
+  `fidelity.py` now has `to_stem()`, which strips only a *known*
+  extension (`.pptx/.pptm/.ppt/.potx/.ppsx/.key/.png`) and otherwise
+  returns the name untouched; verified against both list forms. Four
+  corpus fixtures were affected. This branch's own local workaround
+  (writing list entries with a `.png` suffix) is now redundant but
+  harmless, since `.png` is one of the recognised extensions.
+
+- **Hundred-fifty-fifth run** (branch `fleet/group1`): corpus-wide
+  `prstGeom` gap survey — **57 presets implemented, and the remaining
+  tail is far thinner than the fixture scores implied**.
+
+  **Methodology warning, because I walked straight into the trap run 140
+  documented.** Parsing the implemented set out of `shape_kind.rs`
+  requires **stripping comments *before* slicing the match block**. Doc
+  comments in that file mention `_ => PathKind::Rect` well before the
+  real catch-all arm, so slicing the raw source truncates the region.
+  My first attempt reported **0** implemented presets and my second
+  **17** (including nonsense entries like `prst`/`prstGeom` scraped from
+  doc text) before the third got **57**. Any future survey should assert
+  a known-implemented preset (say `pentagon`) is in the parsed set before
+  trusting the result.
+
+  **Remaining gaps by slide count across all 289 containers**, with the
+  non-gaps identified:
+
+  | preset | slides | decks | status |
+  |---|---|---|---|
+  | `rect` | 2693 | 160 | **not a gap** — the honest `Rect` mapping |
+  | `line` | 152 | 18 | **not a gap** — run 140 established a stroked degenerate box *is* a line |
+  | `straightConnector1` | 12 | 7 | same family as `line`, same reasoning |
+  | `stripedRightArrow` | 20 | **1** | real gap, concentrated in one deck |
+  | `homePlate` | 4 | 4 | **reserved to Group 3** |
+  | `chevron` | 3 | 3 | a sibling derived and landed this |
+  | `rightBrace`/`leftBrace` | 3 | 3 | real gap, natural pair |
+  | `sun`, `star8`, `flowChartDelay`, `cloudCallout`, `bentUpArrow`, `arc` | 1 each | | real gaps, singletons |
+
+  **So the genuinely actionable tail is ~29 slide-instances across 9
+  presets**, not the broad seam the 10–30 fixture scores suggested. The
+  three biggest entries in the raw count are all non-gaps, which is why
+  counting by slide instance without classifying each one would have
+  badly overstated the remaining work.
+
+- **Hundred-fifty-fourth run** (branch `fleet/group1`): WMF record
+  census ahead of extending `wmf.rs` — **two findings that change the
+  plan, no code yet**.
+
+  **1. A real (latent) opcode mislabel in the shipped decoder.**
+  `wmf.rs` line 749 dispatches `0x0521` as `META_POLYPOLYGON` and parses
+  it with `read_poly_polygon`. Per MS-WMF, **`0x0521` is
+  `META_TEXTOUT`**; `META_POLYPOLYGON` is **`0x0538`**, which the decoder
+  does not handle at all. A genuine `META_TEXTOUT` would therefore have
+  its parameters (`StringLength`, the string bytes, then `YStart`,
+  `XStart`) read as a polygon-count and point list — declining if the
+  layout fails to validate, but plausibly emitting *garbage polygons* if
+  it happens to validate, which is worse than the honest hatch
+  placeholder the all-or-nothing contract exists to guarantee.
+
+  **Scanned every WMF in the corpus: `0x0521` appears 0 times and
+  `0x0538` 0 times.** So this is latent with zero current impact — which
+  is exactly why it survived. Cheap to fix (swap the constant, fold
+  `TEXTOUT` into the text family) and worth doing while the module is
+  open, but it moves no fixture.
+
+  **2. The all-or-nothing contract makes the payoff binary, and the
+  scope is larger than "one record family".** The three reachable
+  fixtures (`lo_sd_control_background_color` 118.70,
+  `lo_sd_activex_picture` 71.58, `lo_sd_activex_fontproperties` 25.70 —
+  all currently **blank**) need **nine** missing record types between
+  them, and because any unsupported record declines the whole file,
+  *all nine* must land before *any* fixture moves:
+
+  | opcode | record | count |
+  |---|---|---|
+  | `0x061D` | PATBLT | 221 |
+  | `0x0209` | SETTEXTCOLOR | 83 |
+  | `0x0201` | SETBKCOLOR | 82 |
+  | `0x012E` | SETTEXTALIGN | 50 |
+  | `0x0102` | SETBKMODE | 49 |
+  | `0x02FB` | CREATEFONTINDIRECT | 48 |
+  | `0x0A32` | EXTTEXTOUT | 48 |
+  | `0x0940`/`0x0B41` | DIBBITBLT / DIBSTRETCHBLT | 65 |
+  | `0x0107` | SETSTRETCHBLTMODE | 33 |
+
+  Two of those are not record plumbing at all: **DIB blt** needs a
+  device-independent-bitmap decoder, and **EXTTEXTOUT** needs glyph
+  rasterisation *inside* `wmf.rs`, which today has no access to the font
+  stack — it paints only via `paint_box`/`paint_polygon`/
+  `stroke_polyline`/`stroke_line` into a tiny-skia `Pixmap`. So this is
+  three pieces (records, DIB, text) rather than one, and the binary
+  payoff means no partial credit along the way.
+
+  **Cluster scope corrected**: of the four "WMF/EMF" fixtures,
+  `poi_bug54570` (73.81) is **genuine EMF** (`EMR_HEADER` magic) which a
+  WMF decoder structurally cannot read, `lo_oox_graphic-stroke` (62.16)
+  is a **PNG named `.emf`** (already decoded correctly on the PNG arm, so
+  its residual is unrelated), and `poi_bug64693` (257.93) decodes as WMF
+  but cannot move because of the 1281-vs-1280 canvas artifact. Reachable
+  is **~216 across three fixtures**, not the ~465 the cluster implied.
+
+- **Hundred-fifty-third run** (branch `fleet/group1`): corpus-wide
+  re-rank over all **262 ground-truth fixtures**, and the conclusion is
+  that **this group's lane is essentially exhausted at the top of the
+  corpus**. No code changed.
+
+  **Baseline worth stating**: 262/262 rendered with **zero** failures —
+  nothing in the ground-truth corpus crashes, hangs or times out.
+
+  **Name-based exclusion is not good enough, and that is the method
+  finding.** The first pick from a name-filtered shortlist was
+  `poi_bug54570` (73.81). It is a **chart** — a PivotChart whose ground
+  truth is a full bar chart with axes and legend — and its name contains
+  no "chart", so the filter passed it through. Reclassifying the top 30
+  by **content** (inspecting each `.pptx` for `ppt/charts/`,
+  `/diagrams/`, `activeX`, `.wmf`/`.emf`, `<a:tbl>`, `prstTxWarp`,
+  `<p:control>`, `custGeom`) inverted several entries:
+
+  - `lo_sd_table-list` (138) is **SmartArt**, not a table;
+  - `lo_sd_fill-color-list` (99), `lo_sd_tdf125551` (95),
+    `lo_sd_bnc862510_5` (73), `poi_60810` (65),
+    `lo_sd_vertical-bracket-list` (59) are all **SmartArt**;
+  - `poi_bug64693` (258), `poi_bug54570` (74),
+    `lo_oox_graphic-stroke` (62), `poi_alterman_security` (71) are all
+    **WMF/EMF + graphicFrame**.
+
+  **27 of the top 30 carry a named-subsystem content marker.** The three
+  that do not are `lo_sd_layout-clrmap-override` (another session's
+  uncommitted fix), `lo_oox_Scene3d_material_wireframe` (3D by name), and
+  `poi_pptx2svg` (88.55) — which on inspection renders *closely*:
+  geometry, textured background, colours and rich-text formatting all
+  correct, with its residual being **bullet glyphs falling back to tofu**
+  (font-fallback subsystem) and **text wrapping at a different width**
+  (the preset-text-rect ticket from run 151). Both already filed.
+
+  **A measurement caution for whoever uses these numbers.**
+  `poi_bug54570` is reported at `coverage 100.00%`, which is misleading:
+  measured directly, we paint only **43.2%** of its ground-truth ink
+  while painting **~4x too much ink overall** (21.2% of the slide against
+  5.6%). A near-exact `100.00%` coverage is worth distrusting rather than
+  reading as "we paint everything correctly plus extra".
+
+  **Blank-render census**: 13 fixtures render uniform where GT has
+  content. **Ten are already-excluded subsystems** (5 charts, 2 SmartArt,
+  3 ActiveX/control); the other three are `lo_oox_import-mce`,
+  `lo_sd_table-list` (SmartArt) and `poi_missing-blip-fill`. A useful
+  negative result: the blank class is known missing subsystems, not an
+  undiscovered defect.
+
+  **`poi_bug64693` (258, the top actionable score) is a measurement
+  artifact and deliberately not "fixed".** Its canvas is 1281px wide
+  against GT's 1280, so every pixel is shifted. The slide is `12196763`
+  EMU = **1280.500052 px**; RN-INV-2 specifies
+  `px = round_emu(emu, 9525)` (half-away-from-zero), so Xenon rounds up
+  and PowerPoint truncates. **Xenon is spec-correct here and PowerPoint
+  diverges.** Changing it would touch the "one canonical rounding site"
+  iron rule, so it is filed as a spec decision. Exactly 1 of 232
+  size-comparable fixtures hits it.
+
+- **Hundred-fifty-second run** (branch `fleet/group1`):
+  `wedgeRoundRectCallout` — both instances on `lo_sd_tdf114848` slide 3.
+
+  **Measured**: slide 3 score 7.67 → **6.59**, SSIM 0.9212 → 0.9264,
+  threshold 6.522% → 6.160%, meanabs 5.066 → 4.612, coverage 92.98% →
+  **95.16%**. Every measure improved. Slide 6 (2.41) and `funnel` (12.28)
+  unchanged.
+
+  **The tail-selection trick is the shape.** The path emits *four*
+  candidate tail vertices, one per edge, and eight `?:` guides collapse
+  three of them onto their neighbours as zero-length segments so only one
+  edge grows a tail. Selection turns on the signs of `dxPos`/`dyPos` and
+  on `dz = |dyPos| - |dxPos·h/w|` — whether the anchor lies beyond the
+  box's own diagonal, i.e. whether it is more to the side than
+  above/below. Reproducing that faithfully means evaluating all four
+  candidates rather than picking an edge directly.
+
+  It is also **the first preset here whose outline legitimately leaves
+  its box**: `adj1`/`adj2` are unpinned and place the tail tip outside by
+  design, so local-frame vertices beyond `[-1,1]` are correct rather than
+  a bug. `arc_outline_points`' local-frame helper is documented as
+  deliberately not clamping for this reason.
+
+  **Test**: `wedge_callout_grows_exactly_one_tail_toward_its_anchor`
+  drives seven anchors covering all four quadrants **and both sides of
+  the `dz` diagonal test**, asserting exactly one vertex sits at the
+  anchor and at most one vertex leaves the box. The `dz` branch is
+  precisely what a single-anchor test would leave unexercised — the same
+  class of silent gap as the zero-length-edge bug.
+
+  **Per-shape, the callouts only moved 36.14 → 33.77 and 16.44 → 13.90.**
+  Their geometry and tails are now correct; the residual is **text
+  wrapping**, the same preset-text-rect gap run 151 diagnosed and the
+  manager filed as a cross-group ticket. So these two shapes are done as
+  far as preset geometry goes.
+
+  **Slide 3 is now thin for this group.** What remains is
+  `cloudCallout` 41.8 (5 `<a:path>` elements, 25 `arcTo` — overlaps
+  Group 2's stage-2 `arcTo` work), `rightArrow` 24.97 and the two
+  callouts' residual (all the filed text-rect ticket), then
+  `parallelogram` 11.8 and `diamond` 10.5. Both of the slide's big preset
+  gaps are closed; a corpus-wide re-rank is the sensible next step rather
+  than digging for marginal targets on one deck.
+
+- **Hundred-fifty-first run** (branch `fleet/group1`): diagnosed
+  `rightArrow` — **not a geometry bug, and not this group's to fix** —
+  plus two standing rules promoted into the `xenon_raster::scene`
+  module docs.
+
+  **`rightArrow` at 24.97 mean-abs is a text-layout gap.** Its geometry
+  and its tiled `blipFill` texture both render correctly; the entire
+  error is that PowerPoint wraps "Arrow + / Texture" onto two lines and
+  Xenon fits it on one.
+
+  **Cause, and it is general.** Every preset may declare a `<rect>` in
+  `presetShapeDefinitions.xml` giving the **text area**, which is not the
+  shape's bounding box. `rightArrow`'s is
+  `<rect l="l" t="y1" r="x2" b="y2"/>` — the arrow's *shaft*: about 83%
+  of the box's width and **50% of its height**. Text laid out in the full
+  box has room for one line; text laid out in the shaft does not, so
+  PowerPoint wraps and we do not. **137 of the 187 presets in that file
+  declare a non-trivial text rect** (i.e. not `l t r b`), so this affects
+  text placement and wrapping on most shapes that carry text, far beyond
+  this fixture.
+
+  **Deliberately not implemented here.** The data is preset geometry but
+  the behaviour is text layout, which is Group 3's lane; implementing the
+  geometry half alone would be dead code. Flagged for the manager to
+  route. Worth noting the shape of the fix: the rect's `l`/`t`/`r`/`b`
+  are *guide names*, so consuming it properly needs the same
+  guide-formula evaluation Group 2's B.9 ticket is building — the two
+  tickets share machinery.
+
+  **Standing rule 1, now in the module docs: path structure decides
+  routing; appearance never does.** Several `moveTo` in one `<a:path>` =
+  contours of one filled path (route to `fill_quad_polygon_multi`);
+  several `<a:path>` *elements* = independent overlays (separate backend
+  calls). Recorded because appearance actively misleads and both groups
+  were burned adjacent to it: `blockArc`/`plaque` look holed and are
+  single contours, `mathNotEqual` looks like three overlapping pieces and
+  is one 19-`lnTo` contour weaving through all of them, and Group 2
+  nearly punched 45 holes following the opposite assumption. A
+  signed-area assertion is the check that catches getting it backwards.
+
+  **Standing rule 2, also in the module docs: three distinct ways a guide
+  couples to aspect ratio**, all invisible on a square fixture, all to be
+  checked before trusting a fixed vertex list — (i) `ss = min(w,h)`
+  fractions; (ii) true-angle → parametric-angle conversion on an ellipse;
+  (iii) `h`-in-`x` coupling with **no `ss` anywhere**, which
+  `mathNotEqual` is the first instance of.
+
+- **Hundred-fiftieth run** (branch `fleet/group1`): `mathNotEqual` — the
+  single largest error on `lo_sd_tdf114848` slide 3 (70.65 mean-abs in
+  its own box, nearly six times slide 6's largest remaining item).
+
+  **Measured**: slide 3 score 9.42 → **7.67**, SSIM 0.9063 → 0.9212,
+  threshold 8.158% → 6.522%, meanabs 6.965 → 5.066, spurious 15.63% →
+  **8.45%**. Every measure improved; slide 6 unchanged at 2.41.
+  `mathNotEqual` no longer appears in that slide's worst-six at all.
+
+  **Routing decided deliberately, per the rule both groups derived
+  independently**: its `<a:pathLst>` is **one `<a:path>` with one
+  `moveTo` and 19 `lnTo`** — a single straight-edge contour, so it joins
+  the ordinary polygon arm. It *looks* like three overlapping pieces (two
+  bars and a slash) and a three-rectangle reading would have needed three
+  contours; the real outline weaves through all three, because the bars
+  and the slash share boundary. Nothing about the appearance predicts the
+  routing — only the path structure does.
+
+  **An `h`-in-`x` cross term, which no other preset in this sweep has.**
+  `xadj2 = tan hd2 cadj2` derives a *horizontal* offset from the box's
+  *height*, and it feeds every `x` guide in the shape. So this is
+  aspect-ratio dependent without involving `ss = min(w,h)` at all — a
+  third distinct kind of cross term alongside the `ss` fractions and
+  `pie`'s true-angle conversion. `tan` comes from `sincos_60kdeg` as
+  `sin/cos`; `cadj2` is pinned to `±20°` so the cosine is never near
+  zero, and both defaults land on exact table steps.
+
+  Three `?:` guides switch on the sign of `cadj2` — i.e. on which way the
+  slash leans — swapping which end of its top edge leads. The test drives
+  **both** signs plus the vertical case, so the branch taken only at
+  negative lean is covered rather than assumed.
+
+  **Test**: `math_not_equal_slash_leans_by_cr_ang_minus_ninety_degrees`
+  measures the angle between the midpoints of the slash's top and bottom
+  edges **in EMU** and asserts it equals `crAng - 90°`, at two aspect
+  ratios and all three pin positions. That only comes out right if the
+  `h`-in-`x` term is carried, so it is the property rather than a
+  transcription.
+
+  **Slide 3's worst is now** `cloudCallout` 41.8, `wedgeRoundRectCallout`
+  36.1 and 16.4, `rightArrow` 24.97 (already implemented — worth a look,
+  it is the texture-filled one), `parallelogram` 11.8, `diamond` 10.5.
+  `cloudCallout` is **5 `<a:path>` elements with 25 `arcTo`**, so it is
+  independent overlays, not one filled path — a bigger piece than
+  anything in this batch.
+
+- **Hundred-forty-ninth run** (branch `fleet/group1`): **drop shadows now
+  follow the shape's silhouette**, not its bounding box — closing the
+  `paint_outer_shadow` limitation this branch has been reporting since
+  run 142.
+
+  **SEAM**: this touches `paint_outer_shadow`, a *shared* function, on
+  the manager's explicit approval after run 148 quantified it. Group 2 is
+  in `custGeom`/B.9 and Group 3 in text, so no sibling is adjacent.
+
+  **Measured**: slide 6 score 4.07 → **2.41**, SSIM 0.9460 → 0.9631,
+  threshold 6.100% → 3.874%, meanabs 3.934 → 2.004, spurious 7.18% →
+  **1.53%**. Slide 3 score 9.53 → 9.42, spurious 17.08% → 15.63%. Every
+  measure improved on both. Cumulative on slide 6 across this agent:
+  **12.58 → 2.41**, SSIM 0.8384 → 0.9631.
+
+  Per-shape mean-abs error on slide 6, the table that motivated the fix
+  and now measures it — **sum 137.5 → 64.5**:
+
+  | shape | before | after | shape | before | after |
+  |---|---|---|---|---|---|
+  | `pie` | 35.60 | **4.02** | `plaque` | 9.94 | **4.45** |
+  | `pentagon` | 34.55 | **11.79** | `diagStripe` | 4.03 | 2.82 |
+  | `teardrop` | 14.81 | **2.89** | others | — | unchanged |
+
+  **`PathKind::shadow_outline` is a dispatcher, not new geometry**: every
+  branch delegates to the accessor that already defines that kind's
+  outline, so a shadow can never disagree with the shape it falls from.
+  It returns `None` — preserving today's behaviour exactly — for
+  `Rect`/`RoundRect` (a rectangular shadow is already right),
+  `Ellipse`/`SmileyFace` (which already get *true elliptical* rings,
+  strictly better than a polygon approximation, so this **extends rather
+  than replaces** that path), the fill-less connectors, and `Bevel`/`Can`
+  whose union is not one polygon. For holed kinds the **outer** contour
+  is used: a shadow falls from the outline, and PowerPoint does not cast
+  light through the hole.
+
+  **The bug inside the fix, which is the interesting part.** After the
+  first working version `pie` went 35.60 → 4.02 and `pentagon` 34.55 →
+  11.79, but **`teardrop` did not move at all** — 14.81 both times.
+  Cause: outlines assembled by concatenating arcs carry *coincident
+  vertices at every join*, because each arc's first sample is the
+  previous arc's last. A zero-length edge has no normal, so
+  `polygon_offset_geometry` cannot derive a miter and rejects the whole
+  polygon — silently falling back to the rectangle. Harmless for filling,
+  fatal for offsetting. `dedup_consecutive` fixes it, and
+  `teardrop` then went 14.81 → **2.89**, `plaque` 9.94 → 4.45.
+  `shadow_outline_has_no_zero_length_edges` pins it across all eight
+  arc-built kinds, since the failure mode is silent: correct outline,
+  correct fill, rectangular shadow.
+
+  **Verified general, not fitted.** Per the manager's caution, checked
+  against presets this branch never authored:
+  `shadow_outline_covers_presets_this_branch_did_not_author` asserts
+  `diamond`/`triangle`/`pentagon`/`flowChartPunchedCard` get a real
+  silhouette *and* that it is the same vertex list they fill.
+  `pentagon` — untouched here — improved 34.55 → 11.79 in the render,
+  which is the empirical half of the same claim.
+
+  **No regressions**: `lo_oox_ThemeShapesReference` (the `smileyFace` /
+  `flowChartMagneticDisk` fixture, i.e. the one where the elliptical-ring
+  path matters) holds at **0.42 / SSIM 0.9951**, and `funnel` is
+  unchanged at 12.28.
+
+  **Slide 6's largest remaining item is now `pentagon` at 11.79**, an
+  order below where `pie` sat before this. Slide 3's residual is
+  dominated by presets that are still bounding boxes — `mathNotEqual`
+  70.7, `cloudCallout` 41.8, `wedgeRoundRectCallout` 36.1/16.4 — which is
+  where preset work should resume.
+
+- **Hundred-forty-eighth run** (branch `fleet/group1`): `teardrop` and
+  `can` — **every `prstGeom` gap on `lo_sd_tdf114848` slide 6 is now
+  closed** (all 16 shapes), and the residual there is no longer preset
+  geometry at all.
+
+  **Measured**: slide 6 score 4.11 → **4.07**, SSIM 0.9451 → 0.9460,
+  threshold 6.236% → 6.100%. Cumulative across this agent's batches:
+  **12.58 → 4.07**, SSIM 0.8384 → 0.9460.
+
+  **A split signal, investigated rather than dismissed.** meanabs rose
+  `3.853 → 3.934` and spurious `7.15% → 7.18%` while the other four
+  measures improved. Per this branch's own rule ("a split signal is a
+  reason to look at the image, not a licence to dismiss the metric"),
+  a per-shape mean-abs-error table over slide 6 localised it:
+
+  | shape | err | shape | err |
+  |---|---|---|---|
+  | `pie` | 35.6 | `halfFrame` | 4.6 |
+  | `pentagon` | 34.5 | `can` | 3.7 |
+  | `teardrop` | 14.8 | `bevel` | 3.1 |
+  | `plaque` | 9.9 | `blockArc` | 2.2 |
+
+  `teardrop`'s outline is **exactly right** (verified against the crop);
+  its 14.8 is the grey rectangle `paint_outer_shadow` paints for every
+  polygon kind, newly exposed because the shape no longer fills its own
+  bounding box. Identical to what `pie` and `pentagon` show. So the
+  metric moved for a correct change, and the cause is the pre-existing,
+  documented, out-of-lane shadow defect — not a regression.
+
+  **That now quantifies the shadow ticket.** The three shapes carrying a
+  drop shadow (`pie` 35.6, `pentagon` 34.5, `teardrop` 14.8) sum to ~85
+  of slide 6's residual, while every other shape sits between 1.5 and
+  10. Fixing `paint_outer_shadow` to follow the polygon silhouette — its
+  own doc comment already scopes the limitation, and
+  `polygon_offset_geometry`/`offset_polygon` already exist for soft edges
+  — is now demonstrably the single highest-value remaining item on this
+  fixture, worth more than the whole rest of the slide combined.
+
+  **`can` validated the shade-tier abstraction by stressing it.** Its
+  `fill="lighten"` lid inherits the shape's resolved fill, and on this
+  fixture that is a **gradient** from the theme style, not a solid — so
+  `path_shade_gradient` applies the tier per stop. Confirmed against the
+  export: PowerPoint paints the lid `#C3DC91` where the body gradient is
+  `#9BC547` at the same height, exactly `lighten` of it. Measured
+  end-to-end the lid centre is pixel-exact and every other sample within
+  2/255. Its three `<a:path>` **elements** are independent overlays, so
+  it paints via separate backend calls, never
+  `fill_quad_polygon_multi` — under a shared winding rule the lid would
+  subtract from the body. (That is the same distinction Group 2
+  established for `custGeom`, and it cross-checks this branch's routing:
+  every shape sent through the multi-contour fill here — `donut`,
+  `frame`, `noSmoking`, `funnel` — is one `<path>` with 2–3 `moveTo`s,
+  while `bevel` (6 elements) and `can` (3) take independent calls.)
+
+  **`teardrop` needed no curve subsystem.** Its two `quadBezTo` segments
+  flatten by de Casteljau into the same polyline the arcs already
+  produce ([`QUAD_BEZ_SEGMENTS`] = 16, deviation under `5e-4` of the
+  half-extent). Worth stating plainly because general `custGeom` curve
+  support *is* a large separate piece: this is reuse of existing
+  flattening, not a down-payment on that.
+
+  At the default `adj` its guide chain collapses exactly —
+  `sw·cos45° = wd2·√2·cos45° = wd2` — so the point lands *on* the box
+  corner and both quadratics degenerate to straight lines;
+  `teardrop_default_point_lands_exactly_on_the_box_corner` pins that
+  cancellation at two aspect ratios and also checks that `adj > 100000`
+  pushes the point outside the box, since `100000` is the neutral value
+  here rather than a maximum.
+
+- **Hundred-forty-seventh run** (branch `fleet/group1`): the
+  **`ST_PathFillMode` shade-tier resolver**, with `bevel` as its first
+  consumer — plus closing the `path_gradient` gap on the seven arms that
+  still had it.
+
+  **Measured**: slide 6 score 4.40 → **4.11**, SSIM 0.9393 → 0.9451,
+  threshold 7.921% → 6.236%, meanabs 4.397 → 3.853. Cumulative on that
+  slide across this agent's batches: **12.58 → 4.11**, SSIM 0.8384 →
+  0.9451.
+
+  **The four tier factors are measured, not quoted, and the measurement
+  corrected the model.** ECMA-376 describes `ST_PathFillMode`'s tiers
+  only qualitatively and gives no numeric factor, so `bevel` — which
+  exercises **four tiers against one flat base fill** — was used as the
+  oracle. On slide 6 its face is `#C0504D` and PowerPoint paints the four
+  rim faces `#D99694`/`#CC7270`/`#9A403E`/`#733026` (block-averaged over
+  5x5 interior samples, every sample exactly flat, so no anti-aliasing
+  contamination). Those fit **in plain sRGB space**: `lighten` =
+  `c + (255-c)·40%`, `lightenLess` = `·20%`, `darkenLess` = `c·80%`,
+  `darken` = `c·60%`.
+
+  Verified end-to-end against the export after implementing: face,
+  `lighten`, `darkenLess` and `darken` are **pixel-exact**, `lightenLess`
+  is off by exactly `1/255` on each channel.
+
+  **Two disclosures rather than one clean story.** (1) `lightenLess`'s
+  least-squares fit is nearer `19.4%` than `20%`; the clean symmetric
+  `20/40` pair is used because three of four tiers land exactly on clean
+  values and the residual is one 8-bit step — fitting `19.4%` would be
+  over-fitting a single shape. (2) This is **gamma space**, while the
+  pre-existing `smiley_eye_fill` routes `darkenLess` through
+  `xenon_layout::color`'s **linear-light** `Shade(62500)`. For that
+  fixture's colour the two agree within `1/255`, which is why the older
+  measurement held — but they are not the same operation, and this
+  evidence says PowerPoint works in gamma space. `smiley_eye_fill` is
+  deliberately **left alone** rather than churned on one shape's
+  evidence; flagged for a follow-up that measures a saturated colour,
+  where the two models would visibly diverge.
+
+  `bevel` itself is the first preset whose sub-paths differ by *shading*
+  rather than geometry: five faces from one arm, paired positionally with
+  the tiers its `<a:pathLst>` declares. `bevel_faces` returns a
+  fixed-length `[Vec<_>; 5]` precisely so that pairing is checkable at
+  the type level. The four trapezoids are each mitred at both ends, so
+  they tile the rim exactly and paint order is irrelevant.
+
+  **`path_gradient` closed on the remaining seven arms.** Batch 4 found
+  that gap (an `a:gradFill`/`a:path` fill silently falling through to the
+  shape's solid colour) and fixed three arms; `rightArrow`/`leftArrow`,
+  `snip*`, `star4`/`star5`, `hexagon`, `pie`, `flowChartMagneticDisk` and
+  `custGeom` still had it. All seven now branch. **Latent, not observed**
+  — no fixture in this corpus pairs those presets with a path gradient,
+  and all three measured fixtures are byte-identical after the change
+  (s6 4.11, s3 9.53, funnel 12.28) — but it is the same characterized
+  defect, and leaving seven arms inconsistent after fixing three would be
+  worse than either extreme.
+
+  **Tests**: `path_shade_tiers_match_the_real_powerpoint_exports_
+  measured_bevel_faces` (the export's own numbers as oracle, so changing
+  a factor has to argue with a real render),
+  `path_shade_tiers_carry_alpha_through_untouched` (shading must never
+  change coverage), `path_shade_tiers_are_monotonic_from_lighten_to_
+  darken` (catches a swapped constant pair that per-colour assertions
+  would miss if both were wrong the same way).
+
+  **Remaining on slide 6**: `teardrop` and `can`. Both need this
+  resolver plus more — `can` is a gradient-shaded body with a `lighten`ed
+  lid, `teardrop` mixes arcs with `quadBezTo`.
+
+- **Hundred-forty-sixth run** (branch `fleet/group1`): `funnel` — a
+  deliberately **partial** fix, and the reason is structural, not
+  incidental.
+
+  **Measured** on `Test_Examples/pptx/lo_oox_tdf144742_funnel.pptx`
+  (GT at `scratchpad/sweep_r6/ppt_png/`): score 22.48 → **12.28**, SSIM
+  0.7384 → 0.8928, threshold 33.205% → 16.899%, meanabs 52.394 →
+  **24.547**, spurious 62.60% → 45.67%.
+
+  **The halving is the finding.** That fixture authors the same shape
+  **twice, side by side** — once as `prstGeom prst="funnel"` and once as
+  an `a:custGeom` built from `arcTo` segments. Both are `3600000` square
+  and identical in the export. So meanabs falling from 52.394 to 24.547,
+  and threshold from 33.2% to 16.9%, is not a coincidence: it is one of
+  two identical shapes going from a solid bounding box to essentially
+  pixel-faithful. The residual is almost entirely the `custGeom` twin,
+  which still paints a solid rectangle. **That half is blocked on the
+  guide-formula evaluator (App K B.9) plus `custGeom` curved-segment
+  support — neither of which is this agent's, and the evaluator is
+  Group 2's current ticket.** No amount of preset work moves it.
+
+  **Geometry.** `funnel` is the only preset in this sweep with **no
+  `avLst` at all**, and simultaneously the most involved: three
+  *off-centre* ellipses with three different radii pairs — mouth rim
+  `(wd2, hd4)` at local `(0,-0.5)`, spout `(wd2/4, hd4/4)` at local
+  `(0,0.875)`, and the mouth opening `(wd2-d, hd4-d)` concentric with the
+  rim, `d = */ ss 1 20`. It is therefore the first real consumer of
+  `ellipse_arc_local_at`, added last run for `plaque`: every earlier arc
+  preset happened to be concentric with its box.
+
+  A judgement worth recording, because it splits within one shape: the
+  rim and spout have **constant local radii at every aspect ratio**
+  (`hd4` is always `h/4`, so their local radii are exactly `(1, 0.5)` and
+  `(0.25, 0.125)`), while the mouth opening does **not**, because `d`
+  carries the `ss = min(w,h)` cross term. Same shape, both answers.
+  `funnel_rim_is_aspect_invariant_but_its_opening_is_not` pins both at
+  once by comparing a square box against a 2:1 one and asserting the rim
+  stays at `1.0` while the opening moves `0.9 → 0.95`.
+
+  The taper angle `da = at2 t1 t2` is the true direction of parametric
+  `8°` on the rim ellipse, so it too is aspect-dependent, and resolves
+  through the same table-scanning `at2_60k` `noSmoking` introduced.
+
+  **No regressions**: `lo_sd_tdf114848` slides 3 and 6 re-rendered with
+  this binary score 9.53 and 4.40, bit-identical to last run — the
+  `ellipse_arc_local` → `ellipse_arc_local_at` delegation introduced no
+  drift.
+
+- **Hundred-forty-fifth run** (branch `fleet/group1`): corpus sweep phase
+  2, fifth batch — `blockArc` and `plaque`, the two **single-contour**
+  members of the arc family.
+
+  **Measured**: slide 6 score 5.63 → **4.40**, SSIM 0.9271 → 0.9393,
+  threshold 9.887% → 7.921%, meanabs 6.889 → 4.397, spurious 11.40% →
+  7.14%. Every measure improved. Cumulative on that slide across this
+  agent's five batches: **12.58 → 4.40**, SSIM 0.8384 → 0.9393.
+
+  **Both look like holed shapes and neither is** — the distinction this
+  batch is really about. `blockArc` walks its *inner* arc backwards
+  inside the same contour (`iswAng = +- 0 0 swAng`) and closes, so it is
+  one outline, not a ring with a bite; `plaque`'s four corner arcs are
+  concavities in a single outline. Routing either through
+  `ring_contours`/`fill_quad_polygon_multi` would produce a shape that
+  looks right at some adjustments and cancels to nothing at others, so
+  they get their own `arc_outline_points` accessor and its doc comment
+  says why. `block_arc_is_one_contour_not_a_punched_ring` is the guard:
+  it asserts the half-ring's signed area is ~1.178, which a cancelling
+  two-contour reading would drive to ~0, and asserts `ring_contours`
+  returns `None` for the kind.
+
+  **New: `ellipse_arc_local_at`.** Every arc preset so far
+  (`pie`/`donut`/`noSmoking`) was concentric with its box, so the centre
+  offset was implicit. `plaque`'s corner arcs are centred on the box's
+  own *corners* — that is exactly what makes them cut inward instead of
+  rounding off — so the arc helper grew a centre parameter, with
+  `ellipse_arc_local` delegating. `can` and `funnel` need the same
+  generalisation, so it is now waiting for them.
+
+  `plaque` is also the one arc preset where the true-to-parametric angle
+  correction **drops out**: its `wR == hR == x1` makes the arc circular in
+  EMU, so the correction is the identity — while the local-frame radii
+  `2·x1/w` and `2·x1/h` still differ, because a circle in EMU is an
+  ellipse in an anisotropic frame. Both facts are pinned by
+  `plaque_corners_are_concave_bites_centred_on_the_box_corners`, which
+  measures each corner in that corner-ellipse's own metric and asserts
+  the nearest vertex is at exactly one bite-radius, at two aspect ratios.
+
+  **Remaining on slide 6**: `teardrop`, `can`, `bevel`. All three are
+  **multi-part shaded** sub-paths rather than a single outline — `bevel`
+  is five quads at four shading tiers (`lighten`/`lightenLess`/`darken`/
+  `darkenLess`), `can` is a body plus a `lighten`ed lid, `teardrop` mixes
+  arcs with `quadBezTo`. They need a shade-tier helper (only
+  `smiley_eye_fill`'s `darkenLess` exists today), which is a different
+  concern from arc geometry and is where the next batch starts.
+
+- **Hundred-forty-fourth run** (branch `fleet/group1`): corpus sweep
+  phase 2, fourth batch — the five straight-edge **inset** presets
+  (`parallelogram`, `corner`, `diagStripe`, `halfFrame`,
+  `notchedRightArrow`), plus a **path-gradient regression this batch
+  caught in itself and fixed**.
+
+  **Measured**: slide 6 score 8.97 → **5.63**, SSIM 0.8900 → 0.9271,
+  threshold 15.168% → 9.887%, spurious 20.85% → 11.40%. Slide 3 score
+  9.81 → **9.53**, SSIM 0.8996 → 0.9052, threshold 8.578% → 8.382%,
+  meanabs 7.700 → 7.067. Every measure improved on both slides.
+
+  **The regression, and why it is worth recording.** Correcting
+  `parallelogram`'s outline made it *worse* on two of six measures at
+  first — threshold 8.578% → 10.593%, meanabs 7.700 → 9.890 — while SSIM
+  and the composite improved. That pattern matches the known
+  "composite is wrong" case, and reporting it as such would have been
+  wrong. Looking at the pixels instead showed the geometry newly exact
+  and the fill newly **grey where PowerPoint paints a green radial**.
+  Cause: every polygon arm in `render.rs` lacked a `path_gradient`
+  branch, so an `a:gradFill`/`a:path` fill silently fell through to the
+  shape's plain solid. That was invisible while `parallelogram` took the
+  `PathKind::Rect` fallback — the rect arm *does* handle path gradients —
+  and surfaced the moment it got its true outline. New
+  `RasterBackend::fill_quad_polygon_path_gradient` (a direct mirror of
+  the ellipse one over `radial_gradient_shader`), wired into both the new
+  arm and the pre-existing polygon-group arm, which had the identical
+  latent omission. After the fix all six measures improve. **Lesson: a
+  split metric signal is a reason to look at the image, not a licence to
+  dismiss the metric.**
+
+  **Separability, judged per preset rather than per group.** Four of the
+  five carry an `ss = min(w,h)` cross term; `diagStripe` alone is
+  separable (`x2/w` and `y2/h` are both exactly `a/100000`). They share
+  one `inset_polygon_points(w, h)` accessor anyway, with `diagStripe`'s
+  branch documenting that its arguments cancel. `parallelogram` is the
+  sharp case: its local shear is `2·ss·a/(100000·w)`, which is `0.5` on a
+  square box but `0.184` on its real `2714644x1000132` fixture — a
+  constant tuned on a square would be wrong by more than 2x while passing
+  every square test. `halfFrame` is the subtle one: `maxAdj1` is derived
+  from the *already clamped* `adj2`, so the two adjustments are coupled
+  and must be evaluated in order.
+
+  **Tests**: `inset_polygons_stay_in_their_box_and_reach_its_edges`
+  (all five, three aspect ratios — pins the invariant the `pin`/`maxAdj`
+  machinery exists to produce rather than the vertex literals),
+  `parallelogram_shear_is_an_ss_fraction_not_a_fixed_one` (asserts the
+  wide box's shear is under half the square box's, which a fixed
+  fraction could not satisfy), `half_frame_second_adjustment_lowers_the_
+  first_ones_ceiling` (drives `adj2` to maximum so `adj1`'s derived
+  ceiling collapses to zero — invisible at the defaults).
+
+  **`funnel` deliberately not taken.** `lo_oox_tdf144742_funnel` is in
+  `group2_all.txt`/`group2_withgt.txt`, not group 1: group 2 owns that
+  fixture, its renders live in `png2/`, and no ground truth for it exists
+  in this group's directories at all. Implementing geometry that cannot
+  be pixel-verified here would break the method, so it is flagged for the
+  manager to route rather than done blind. Independent of ownership, that
+  fixture authors the same shape **twice** — once as `prstGeom` and once
+  as a `custGeom` built from `arcTo` segments — so the preset can only
+  ever fix half of it; the other half needs the flagged `custGeom`
+  curved-segment subsystem.
+
+  **Re-ranked** all 95 group-1 fixtures under the corrected
+  `fidelity.py`. The worst are now uniformly `gslides_*`
+  `mixed_alignment`/`text_heavy` decks scoring 13–20 with SSIM ~0.98,
+  meanabs ~1.2 and diff ~1%, but coverage 64–77% and spurious 27–42%.
+  That profile — near-identical pixels, badly non-overlapping ink masks —
+  is a sub-pixel **text** offset, not preset geometry, and belongs to the
+  text/theme siblings. No remaining group-1 preset-geometry target
+  outranks the arc family still open on `lo_sd_tdf114848` slide 6.
+
+- **Hundred-forty-third run** (branch `fleet/group1`): corpus sweep phase
+  2, third batch — `noSmoking`, the third winding-hole preset, and the
+  one that validated the previous batch's design by **needing no new
+  machinery at all**. Three contours instead of two, through the same
+  `fill_quad_polygon_multi`; `render.rs` gained one name in an existing
+  match arm and nothing else.
+
+  Its `<a:pathLst>` is an outer ellipse plus **two** antipodal lens
+  cut-outs, and it is the first preset here that *derives* angles from
+  geometry rather than reading them from the file: `ang = at2 w h` (the
+  box diagonal, which is the direction the bar runs) and `dang = at2 n
+  drd2` (the bar's angular half-width subtended at the inner ellipse's
+  polar radius `n` along that diagonal). So unlike `pie` there is a
+  genuine arctangent. `at2_60k` resolves it by scanning `sincos_60kdeg`'s
+  own table for the entry whose direction vector maximises the dot
+  product with `(x,y)` — nearest representable angle, multiplies and
+  comparisons only, bit-identical across platforms. Disclosed: the result
+  is quantised to `0.25°`, so a derived angle can be off by `0.125°`,
+  under `0.2` device px on the driving fixture and below the chord
+  flattening already accepted.
+
+  **Measured**: slide 3 score 10.93 → **9.81**, SSIM 0.8877 → 0.8996,
+  threshold 9.706% → 8.578%, spurious 20.87% → 17.08%.
+
+  **A note on that comparison.** `fidelity.py`'s background detection was
+  fixed mid-batch (gradient backgrounds lost the argmax to flat text
+  blocks). Slide 6 contains no `noSmoking`, so its render was untouched
+  by this batch and served as a free control: re-measured under the new
+  tool it scores **8.97 with every sub-metric identical**, only the
+  reported background colour shifting 255→254 from the new bucket
+  averaging, still MATCH and still unscored. This fixture's background is
+  flat white, so the gradient bug never applied to it and the slide-3
+  before/after above is a like-for-like comparison.
+
+  **What ECMA gets approximately, recorded because the test had to be
+  loosened for it**: `dang = at2 n drd2` treats the inner ellipse as a
+  *circle* of radius `n` when converting the bar's half-width into an
+  angle. That is exact only when `w == h`, so on any other box the
+  preset's own construction places the bar edges approximately — the bar
+  is not exactly parallel to the diagonal and not exactly `dr` wide. The
+  test pins orientation and width to 10%, and says why, rather than
+  asserting an exactness the spec does not provide.
+
+  **Tests**: `at2_60k_matches_atan2_in_every_quadrant_within_half_a_
+  table_step` (uses `f64::atan2` as a test *oracle* only — the shipping
+  path never calls it — and covers all four quadrants plus both axis
+  degenerates, where a hand-rolled inverse trig usually breaks),
+  `ellipse_polar_radius_returns_the_semi_axis_along_each_axis` (catches a
+  `wr`/`hr` swap, which this guide chain invites),
+  `no_smoking_carves_two_antipodal_lenses_against_the_ring` (asserts each
+  lens winds against the ring, and that negating one lens's vertices
+  lands on the other's — pinning `stAng2 = stAng1 - cd2` as a
+  relationship rather than restating either angle),
+  `no_smoking_bar_runs_along_the_box_diagonal_at_the_ring_width`.
+
+- **Hundred-forty-second run** (branch `fleet/group1`): corpus sweep
+  phase 2, second batch — `pie`, `donut`, `frame`, plus the two pieces of
+  shared machinery the rest of the preset backlog is blocked on: **arc
+  flattening** and a **multi-contour fill**.
+
+  **`fill_quad_polygon_multi` is the one genuinely new backend
+  primitive.** Nonzero winding is a property of a whole path, so a
+  contour wound against the one enclosing it cancels it to winding zero
+  — the hole. Painted as separate `fill_quad_polygon` calls the inner
+  contour is just filled on top and no hole ever appears, which is why
+  `donut`/`frame` could not be assembled from what was already there
+  (unlike `flowChartMagneticDisk`/`smileyFace`, which *are* several
+  independent backend calls from one arm). `fill_quad_polygon_multi_
+  punches_a_hole_separate_fills_cannot` paints the identical two contours
+  both ways and asserts the difference, so the mechanism is pinned rather
+  than a pixel count.
+
+  **Arc flattening resolves DrawingML's true-angle/parametric-angle
+  conversion in closed form, without ever calling `atan2`.** ECMA's
+  `stAng`/`swAng` are *true directions*; the presets convert them to the
+  ellipse parameter via `cat2`/`sat2`, i.e. `atan2(wd2·sin θ, hd2·cos
+  θ)`. Since `tan t = (wr/hr)·tan θ`, the local-frame unit direction is
+  just `(hr·cos θ, wr·sin θ)` **normalized** — quadrant and all. Only
+  `sqrt` is involved, which IEEE-754 requires to be correctly rounded and
+  is therefore bit-identical everywhere, unlike the libm `atan2`/`sin`/
+  `cos` a literal transcription would have called (`sin`/`cos` still come
+  from `sincos_60kdeg`'s table). The chord step is scaled by
+  `min(wr,hr)/max(wr,hr)` and floored to a whole `0.25°` table step:
+  uniform sampling in θ is *not* uniform in `t`, so a fixed `3°` step
+  would have let the flattening error grow with eccentricity. This keeps
+  the parametric step at `3°` regardless, holding `disk_points`' own
+  `1 - cos 1.5° = 3.43e-4` bound.
+
+  All three presets are **aspect-ratio dependent**, and both `pie`
+  fixtures are non-square (`1.693` and `1.187`), so this was not
+  hypothetical: a fixed vertex list would have misplaced both of the
+  wedge's cut edges. `donut`/`frame` inset the same `ss = min(w,h)`
+  fraction from all four edges, so their border is uniform in EMU and
+  therefore *not* uniform in the local frame — confirmed against the real
+  export, whose `frame` border is visibly equal-width on all four sides
+  of a 1.375-aspect box.
+
+  **Measured** (real PowerPoint exports): slide 3 score 11.88 → 10.93,
+  SSIM 0.8786 → 0.8877, threshold 10.768% → 9.706%; slide 6 score 12.58 →
+  **8.97**, SSIM 0.8384 → 0.8900, threshold 20.105% → 15.168%. Every
+  measure improved on both slides. Spec derivation and PowerPoint's own
+  pixels agreed on all three shapes this time (`pie`'s missing quadrant
+  is the upper-right one, as the `?:`-wrapped `swAng` predicts).
+
+  **Found, not fixed — `paint_outer_shadow` paints a rectangle for every
+  polygon kind.** Its own doc comment already discloses this ("every
+  polygon `PathKind` paints parallelogram rings ... only `Ellipse` gets
+  true elliptical rings"), so it is pre-existing, not a regression: it is
+  equally visible on `pentagon`, which this batch does not touch. But
+  correcting `pie` *exposed* it — the rectangular shadow used to hide
+  behind the rectangular fill — and it is now the largest single visual
+  error left on slide 6. `polygon_offset_geometry`/`offset_polygon`
+  (already in `render.rs`, built for soft edges) look like most of what a
+  fix needs. Flagged for a dedicated ticket, not started here.
+
+  **Tests**: `fill_quad_polygon_multi_punches_a_hole_separate_fills_
+  cannot`, `..._is_indifferent_to_contour_order`, `..._leaves_no_hole_
+  when_windings_agree` (the companion that proves the *reversal* is what
+  makes the hole, not merely sharing a path),
+  `stroke_quad_polygon_multi_outlines_the_hole_as_well_as_the_rim`,
+  `pie_cut_edge_follows_the_true_direction_not_the_ellipse_parameter`
+  (fails for any parameter-angle reading, passes on every square box —
+  which is why it uses a 2:1 one), `pie_arc_vertices_lie_on_the_
+  inscribed_ellipse`, `pie_default_wedge_leaves_the_upper_right_quadrant_
+  empty`, `pie_equal_start_and_end_angles_sweep_a_full_disc` (the `?:`
+  strictly-positive subtlety), `ring_contours_wind_the_hole_against_the_
+  outer_contour` (shoelace sign, not vertex order),
+  `ring_holes_are_uniform_width_in_emu_not_in_the_local_frame`,
+  `ring_contours_omits_a_hole_that_has_closed`.
+
+  **Two pre-existing `edit_e2e` failures, proved not ours** rather than
+  assumed: `real_file_edit_moves_and_resizes_a_shape_...` and
+  `real_file_edit_sets_font_size_...`. Both fail identically at base
+  `ec32bf6` with byte-identical numbers (`before=7089 after=7089` for the
+  first), checked by reverting this batch to a patch file, re-running,
+  and re-applying. Distinct from the four documented `render_e2e`
+  failures — these are `edit_e2e`, and worth their own ticket: the move
+  edit leaves the arrow's original box completely unchanged, which reads
+  like the transform edit not reaching the render path at all.
+
+  **Remaining on these two slides**: `noSmoking` (slide 3, currently a
+  solid red square — the biggest single error there) and `blockArc` reuse
+  this exact arc machinery, both via `at2` guides that resolve the same
+  closed-form way; then `parallelogram`, `corner`, `diagStripe`,
+  `halfFrame`, `notchedRightArrow` (pure polygons), `teardrop`, `can`,
+  `bevel`, `plaque` (arcs), and the callouts.
+
+- **Hundred-forty-first run** (branch `fleet/group1`): corpus sweep phase
+  2, first batch — `heptagon`, `decagon`, `star4`, measured against
+  `Test_Examples/pptx/lo_sd_tdf114848.pptx` slides 3 and 6 (a LibreOffice
+  "every shape" deck; those two GT renders cover 20 of the 36
+  slide-present preset gaps).
+
+  `heptagon`/`decagon` carry no `adj` — only fixed `hf`/`vf` stretch
+  constants — and every guide is a fraction of `w` or of `h`
+  independently, so both are fixed `polygon_points` entries, exact at any
+  aspect ratio. `star4` carries `adj` (default 12500) but, unlike
+  `star5`, has **no** `hf`/`vf` stretch at all: its four outer points are
+  simply the box's own edge midpoints, with the inner four at 45° scaled
+  by `a/50000`. Separable, so it joins `star_points` (no `w`/`h`).
+
+  **Measured** (real PowerPoint exports): slide 3 score 13.35 → 11.88,
+  SSIM 0.8672 → 0.8786, threshold 12.773% → 10.768%; slide 6 score
+  14.07 → 12.58, SSIM 0.8165 → 0.8384, threshold 22.442% → 20.105%.
+  Partial by design — 3 of ~20 presets on those two slides.
+
+  **Remaining there, grouped by what each actually needs**: pure polygons
+  (`corner`, `diagStripe`, `halfFrame`, `notchedRightArrow`, and
+  `parallelogram` — that last one has an `ss = min(w,h)` cross term, so
+  it needs a per-shape formula like `hexagon_points`); arc flattening
+  (`pie`, which appears on **both** slides and is the best single-preset
+  payoff left, plus `teardrop`, `can`, `bevel`, `blockArc`, `plaque`);
+  and multi-contour winding holes (`donut`, `frame`, `noSmoking`) — the
+  same backend method `funnel` needs, which is why building it once
+  during this phase is worth more than the funnel fixture alone.
+
+  **Tests**: `heptagon_and_decagon_exactly_fill_their_box` (pins the
+  box-filling invariant the `hf`/`vf` constants exist to produce, rather
+  than restating the literals), `star4_outer_points_are_the_box_edge_midpoints`,
+  `star4_inner_points_scale_with_adj_and_clamp`.
+
+- **Hundred-fortieth run** (branch `fleet/group1`, isolated worktree off
+  master `57a6fb3`): corpus-wide `prstGeom` sweep, phase 1 — plus a
+  determinism fix to run 139's own `star_points`.
+
+  **Survey first, over all 289 `Test_Examples` containers / 3,494 slide
+  parts** (12 unreadable: 11 deliberately-corrupt POI fuzz cases, the
+  legacy `.ppt` binary, and `poi_Divino_Revelado`; `keynote` `.key` files
+  hold no `ppt/slides` and are out of spec). **60 distinct presets
+  authored, 35 implemented, 39 gaps.** Two corrections were needed before
+  that list could be trusted, both recorded because either would have
+  misdirected the sweep:
+
+  - The implemented-set parser read only 16 of 35 arms — doc *comments*
+    in `shape_kind.rs` mention `_ => PathKind::Rect` before the real arm,
+    so an `index()` scan truncated the region and reported `pentagon`/
+    `hexagon`/`star5` as unimplemented. Now anchored on the real arm with
+    comments stripped.
+  - **`line` looked like the top target at 152 slides and is mostly not a
+    bug.** `render.rs` documents that every straight connector resolves
+    to `PathKind::Rect`, and a stroked *degenerate* box **is** a line: of
+    264 `line`/`straightConnector1` shapes, **211 have a minor axis under
+    2 device px and already render correctly**. Only **53 are genuinely
+    diagonal**, across 5 fixtures, **none on a slide 1**.
+
+  **Leverage is bounded by ground truth**, which is slide-1-only for 262
+  of 286 fixtures — so the ranking is by "appears on a slide 1 that has
+  GT", not by raw slide count. Highest-leverage single finding is a
+  *fixture*, not a preset: `lo_sd_tdf114848` slide 6 carries 14 missing
+  presets and slide 3 carries 7, so **two GT renders unlock 20 of the 36
+  slide-present gaps** (a greedy cover needs 10 slides for 31 of 36).
+
+  **Landed this phase**:
+  - `bentConnector3` / `bentConnector5` — open, stroke-only elbow
+    connectors (`<a:path fill="none">`). Both fully separable. Emitted
+    through `curve_points`'s existing cubic encoding, because a straight
+    segment is *exactly* a cubic with control points at the one-third and
+    two-thirds marks — so they ride the `curvedConnector*` paint arm and
+    its connector-arrowhead handling with **no new backend surface at
+    all**. `lo_oox_connectorConnection` (bentConnector5): score
+    **3.92 → 0.39**, SSIM **0.9835 → 0.9996**, blurabs **0.607 → 0.013**.
+  - `actionButtonBlank` — its real `<a:pathLst>` is literally
+    `(l,t) (r,t) (r,b) (l,b)`, a plain rectangle with no `avLst`/`gdLst`.
+    So `Rect` was already *correct*, not an accident: `poi_51187` slide 1
+    measures SSIM **1.0000** / **0.000%** differing. Given an explicit arm
+    so future sweeps stop re-flagging it as a gap.
+
+  **Determinism fix to run 139's `star_points`**: it computed its polar
+  construction with runtime `f64` libm trig. This engine is deterministic
+  across platforms and libm's last bits are not guaranteed identical, so
+  it now uses `xenon_layout::affine::sincos_60kdeg`'s compiled-in
+  fixed-point table — the same tool `disk_points` already uses, and every
+  angle involved is an exact multiple of 18° (72 of that table's 0.25°
+  steps), so no lookup is rounded to a neighbour. **Honest cost**: the
+  table is `FX_ONE = 1<<16`, coarser than `f64`, so the unrotated star's
+  painted area moves **8977 → 8976 px** against PowerPoint's 8977 — one
+  edge pixel (0.011%) traded for cross-platform reproducibility. Rotated
+  slide 4 is unchanged at 9051.
+
+  **Two findings that are NOT preset gaps**, both worth their own ticket:
+  - `poi_shapes` slide 1's dominant error (16,148 solid diff px, SSIM
+    0.9250) is **`Freeform 6`, a `custGeom`, painted as a filled
+    bounding-box rectangle** in theme accent blue where PowerPoint paints
+    nothing. `bentConnector3` was real but minor there (6.54 → 6.26).
+  - `lo_oox_tdf144742_funnel` (worst fixture in phase 1 at SSIM 0.7384 /
+    33.2% differing) authors the **same shape twice** — once as
+    `prstGeom prst="funnel"`, once as an equivalent `custGeom` — as a
+    LibreOffice equivalence test. **Both** currently paint as squares, so
+    implementing the `funnel` preset alone would fix only half of it.
+  Together these say the highest-value remaining work in this corpus is
+  **`custGeom` with curved segments** (`arcTo`/`cubicBezTo` plus its
+  guide-formula chain), which today falls back to a filled bounding box.
+  That is a genuine subsystem, not a scoped preset addition, and is
+  called out rather than started.
+
+  **`funnel` itself is also more than a polygon addition**: its path is
+  two subpaths where the second is a full ellipse with a **negative
+  sweep**, i.e. a nonzero-winding hole. The backend already fills with
+  `FillRule::Winding`, but `fill_quad_polygon` takes a single contour, so
+  funnel needs one new multi-contour backend method (mechanical — there
+  is exactly one `RasterBackend` implementor) *plus* arc flattening.
+
+  **Deferred, with reasons**: `flowChartDelay` (needs arc flattening for
+  its semicircular end; only 0.691% on its fixture), `funnel` (above),
+  `homePlate` (its only slide-1+GT fixture is `poi_bug65228`, reserved by
+  another agent).
+
+  **Tests**: `crates/xenon-raster/src/scene.rs` —
+  `bent_connector3_encodes_its_polyline_as_exact_cubics` (pins the
+  one-third/two-thirds control points that make the cubic reuse exact),
+  `bent_connector3_adj1_moves_the_elbow`,
+  `bent_connector5_uses_all_three_adjustments`,
+  `bent_connectors_have_no_polygon_points`.
+  `crates/xenon-core/src/shape_kind.rs` —
+  `prst_geom_kind_reads_the_bent_connector_family` (including that an
+  authored `adj2` leaves `adj1`/`adj3` at their own defaults),
+  `prst_geom_kind_reads_action_button_blank_as_a_genuine_rect`.
+
+- **Hundred-thirty-ninth run** (branch `fleet/group1`, isolated worktree
+  off master `57a6fb3`): `prstGeom prst="star5"` was the **last**
+  unimplemented preset anywhere in the `Test_Examples/google_slides`
+  corpus, painting its full rotated bounding box — a five-pointed star
+  drawn as a solid rectangle, a **3.04x** over-paint.
+
+  **Found by exhausting the corpus, not by luck.** Before asking for more
+  ground truth this run surveyed all **250** slides across the group's 95
+  decks for preset and feature usage: slides 1-3 already exercise
+  `diamond`/`ellipse`/`hexagon`/`line`/`pentagon`/`rect`/`roundRect`/
+  `triangle` plus `tbl`/`grpSp`/`cxnSp`/`rot`; slides 4-8 introduce
+  exactly **one** new thing in the whole group, `star5`; slides 9+
+  introduce **nothing** new at all. These synthetic decks are
+  structurally uniform slide to slide, which is also why all ten
+  `shape_gallery` decks move identically under any fix to them. That
+  survey is what made the ground-truth request 40 slides instead of a
+  broad speculative slice.
+
+  **Root cause**: no arm in `xenon_core::shape_kind::prst_geom_kind`, so
+  `star5` fell to `_ => PathKind::Rect`. The existing test
+  `prst_geom_kind_reads_rect_and_other_presets_as_rect` had been using
+  `star5` as its *example* of that fallback, so it asserted the very bug
+  — retargeted to `heart` (a real ECMA preset with no arm here today)
+  plus a synthetic `notARealPresetName`, which pins the mechanism in a
+  way no future preset work can invalidate.
+
+  **Geometry**: `star5` reuses `pentagon`'s own `hf=105146`/`vf=110557`
+  stretch, so its five **outer** vertices are exactly the pentagon's
+  (apex `(0.5,0)`, shoulders `(0,0.381966)`/`(1,0.381966)`, base
+  `(0.190983,1)`/`(0.809017,1)`). The five inner vertices sit at the
+  same polar centre scaled by `a/50000` (default `19098/50000 =
+  0.381966 = 1/φ²`, the classic pentagram ratio), rotated 36° between
+  each outer pair — so all ten are evenly spaced every 36° from `-162°`
+  to `162°`, alternating outer/inner, which is the source
+  `<a:pathLst>`'s own order from `(x1,y1)`. Implemented as that polar
+  construction rather than twenty separately-named guides: same point
+  set, and the alternation becomes the definition instead of something
+  to re-verify.
+
+  **Separable, but not fixed** — the judgement this run's predecessor
+  set up: every `star5` guide is a fraction of `w` or of `h`
+  independently, with **no** `ss = min(w,h)` cross term (unlike
+  `hexagon`), so it needs no `w`/`h`; but its vertices move with `adj`,
+  so it cannot be a `'static` `polygon_points()` entry either. It gets
+  `PathKind::star_points()`, which takes no `w`/`h` — the same signature
+  shape `smiley_mouth_points` already established for an
+  `adj`-parameterised, aspect-ratio-independent preset. `render.rs`'s
+  new arm therefore deliberately does **not** read `local_ext`, and says
+  why.
+
+  **Double derivation, agreeing** (the discipline run 138 established):
+  this engine's own `star_points` geometry, integrated by the shoelace
+  formula, predicts the star covers `0.326233` of its box =
+  **9_208 px** in a 169.5x169.5 bbox at 45°. Real PowerPoint 16.0 paints
+  **9_065 px** in a 167x166 bbox. Xenon after the fix paints **9_051 px**
+  in 167x168 — 0.15% from PowerPoint, and 1.6% from the independent
+  prediction (that residual is antialiasing the strict colour match
+  excludes: a star has far more perimeter per unit area than a pentagon,
+  and both renders lose the same fringe, which is why they agree with
+  each other an order of magnitude more tightly than either agrees with
+  the ideal polygon).
+
+  **Before → after** (`gslides_003_shape_gallery_5sl` slide 4, real
+  PowerPoint export): star fill **27_966 px / bbox 235x236 → 9_051 px /
+  167x168**; blurabs **3.174 → 0.049** (65x); meanabs 3.174 → 0.051;
+  spurious 22.75% → 0.31%; SSIM 0.9840 → 0.9993; score 4.25 → 0.15.
+
+  **Regression sweep**, now 228 comparison points (slides 2-7 of the 95
+  decks, 190 + the 38 new `shape_gallery` slide-4..7 points): all 38 new
+  points are clean (mean blurabs **0.0519**, worst 0.0647, none above
+  0.5) and the set of fixtures with >=200 solid diff px is **byte-for-
+  byte the same twelve** text fixtures as before the change, largest
+  connected blob still 96 px — i.e. nothing outside `star5` moved. Group
+  mean blurabs 0.0819, mean meanabs 0.2763, and **zero** of 228 points
+  sit above the slide-1 text floor. All 228 renders succeed.
+
+  **Tests**: `crates/xenon-raster/src/scene.rs` —
+  `star_points_returns_ten_alternating_vertices`,
+  `star_points_outer_vertices_are_exactly_the_pentagons` (compared as
+  sets, since the two presets' paths start at different vertices),
+  `star_points_adj_zero_collapses_inner_vertices_to_the_centre`,
+  `star_points_adj_at_ceiling_makes_all_ten_vertices_one_locus`,
+  `star_points_clamps_adj_to_its_pin_range`,
+  `star_points_returns_none_for_other_kinds_and_polygon_points_is_none_for_star5`.
+  `crates/xenon-core/src/shape_kind.rs` —
+  `prst_geom_kind_reads_rect_and_other_presets_as_rect` retargeted (see
+  above). `crates/xenon-core/tests/render_e2e.rs` —
+  `star5_preset_paints_a_real_five_pointed_star_not_the_bounding_box`,
+  asserting painted area against the independently-predicted 9_208 px
+  with a window far clear of the 27_966 px fallback.
+
+  **Third check, against the real spec.** A copy of the actual
+  `presetShapeDefinitions.xml` became available after the pixel work was
+  done, so all three of this round's and the previous round's presets
+  were re-checked against it. All three match:
+
+  - `star5`: the polar form implemented here reproduces the source's ten
+    path points in its exact order (`i=0 -> (x1,y1)`, `i=1 -> (sx2,sy1)`,
+    `i=2 -> (hc,t)`, … `i=9 -> (sx1,sy2)`). **The spec settled a
+    disagreement in this engine's favour**: an early reading here assumed
+    `dx2`'s angle was `18900000` (315°) and was corrected to 306° by
+    measuring PowerPoint's export; the source says `18360000` = 306°, so
+    the measurement was right and the recollection wrong.
+  - `pentagon`: source path `(x1,y1) -> (hc,t) -> (x4,y1) -> (x3,y2) ->
+    (x2,y2)` — exactly the five vertices and order implemented — and its
+    `avLst` carries only `hf`/`vf`, **no `adj`**, confirming the
+    parameterless fixed-polygon choice.
+  - `hexagon`: source declares `maxAdj = */ 50000 w ss`,
+    `a = pin 0 adj maxAdj`, `x1 = */ ss a 100000`,
+    `dy1 = sin shd2 3600000` and the six-point path — confirming both the
+    `ss = min(w,h)` cross term and the `maxAdj` bound.
+
+  **Documented limitation surfaced by that check**: `hf`/`vf` (and
+  `hexagon`'s `vf`) live in each preset's own `<a:avLst>`, so ECMA
+  technically permits a file to override them the way it can override
+  `adj`. This engine treats them as fixed constants and extracts only
+  `adj`. Nothing in `Test_Examples` authors them, and PowerPoint's own
+  UI exposes only the `adj` handle (`star5`'s `<a:ahLst>` has a single
+  `ahXY` bound to `adj`), but a hand-authored override would render at
+  the default shape. Recorded on each variant's doc comment rather than
+  left implicit.
+
+  **Corpus status**: with `star5` landed, every `prstGeom` preset
+  appearing on any of the 250 slides of this group is implemented. The
+  group's remaining error is entirely the Carlito/Calibri floor run 137
+  characterised.
+
+- **Hundred-thirty-eighth run** (branch `fleet/group1`, isolated
+  worktree off master `57a6fb3`): `prstGeom prst="pentagon"` and
+  `prst="hexagon"` were **unimplemented and silently painted their full
+  bounding box** — the same "unrecognized preset, silent `_ =>
+  PathKind::Rect` fallback" failure mode `rightArrow`/`leftArrow` had
+  before round 5, `curvedConnector*` before round 6 and
+  `flowChartMagneticDisk` before round 8.
+
+  **How it surfaced**: the run-137 audit established that this corpus's
+  whole residual is the Carlito/Calibri font floor, so ranking slide 2/3
+  by *blur-tolerant* error (which forgives antialiasing and sub-pixel
+  shifts, and so cannot be explained by that floor) put two **zero-text**
+  slides at the top, far above the worst text slide anywhere in run 137
+  (blurabs 0.461): `gslides_003_shape_gallery_5sl_s3` at **2.294** and
+  `_s2` at **1.148**. Slide 1 of that same deck is pixel-exact — its
+  four shapes are `ellipse`/`roundRect`/`triangle`/`diamond`, all
+  already implemented. Slide 2 adds `pentagon`; slide 3 adds `pentagon`
+  *and* `hexagon`, and its blurabs is almost exactly double slide 2's.
+
+  **Root cause, cited**: `crates/xenon-core/src/shape_kind.rs`'s
+  `prst_geom_kind` had no arm for either name, so both fell to
+  `_ => PathKind::Rect`. Measured on slide 3 of that file against a real
+  PowerPoint 16.0 export (both shapes are `1600000x1600000` EMU =
+  168x168 device px, so the full box is 28_224 px): the fallback painted
+  **28_196 px** of pentagon fill (bbox **228x228**, i.e. a 168px square
+  rotated 30°, diagonal 237.6) where PowerPoint paints **19_352 px**
+  (bbox 169x170), and **28_024 px** of hexagon fill (bbox 235x236)
+  where PowerPoint paints **21_004 px** (bbox 177x177).
+
+  **Geometry derived, not guessed.** Un-rotating each shape's own
+  painted mask out of the real PowerPoint export and reducing its convex
+  hull to n vertices gives, as fractions of the box — pentagon:
+  `(0.5167,0.0162)`, `(0.0000,0.3832)`, `(0.9924,0.3877)`,
+  `(0.1888,0.9960)`, `(0.7810,0.9978)`; hexagon: `(0.2459,0.0052)`,
+  `(0.7426,0.0052)`, `(0.0060,0.5145)`, `(0.9910,0.5061)`,
+  `(0.2543,0.9986)`, `(0.7426,0.9986)`. Those match ECMA-376's own
+  `presetShapeDefinitions` formulas evaluated independently: the
+  pentagon is a regular pentagon stretched to its box by the fixed
+  `hf=105146`/`vf=110557` constants, giving the exact golden-ratio
+  proportions `2-φ = 0.381966` (shoulders) and `φ/2 = 0.809017` (base);
+  the hexagon is `(l,vc) (x1,0) (x2,0) (r,vc) (x2,h) (x1,h)` with
+  `x1 = ss*adj/100000`. Cross-check: predicted areas `0.690983*28_224 =
+  19_502` and `0.75*28_224 = 21_168` vs PowerPoint's measured 19_352 /
+  21_004, and predicted rotated hexagon bbox 178.2 vs measured 177.
+
+  **Fix**: `xenon_raster::scene::PathKind` gains `Pentagon` and
+  `Hexagon { adj }`. Pentagon's guides are separable — `swd2` feeds only
+  the `x`s, `shd2`/`svc` only the `y`s, no `ss = min(w,h)` cross term —
+  so it is a fixed `polygon_points()` entry, exact at every aspect
+  ratio, exactly as `Dodecagon`'s own doc comment reasons. Hexagon's
+  `x1 = ss*adj/100000` *does* carry an `ss` term, so it gets a real
+  per-shape `w`/`h` formula in a new `hexagon_points(w, h)` — the same
+  split, and deliberately the same formula shape, as the existing
+  `snip_points` rather than a second parallel implementation;
+  `polygon_points()` returns `None` for it. `render.rs` adds `Pentagon`
+  to the existing fixed-polygon arm and one new `Hexagon` arm using
+  `local_ext` (not `quad`'s AABB) for the same reason the arrow/curve/
+  snip arms already state. `hexagon`'s vertical guides collapse to
+  exactly `h/2` (`vf=115470` is `2/√3` rounded, and `sin(60°) = √3/2`,
+  product exactly 1), so that is computed as `h/2` rather than
+  multiplying the two rounded constants, which would push `y1` a hair
+  outside the box.
+
+  **After** (same real export, same tooling): pentagon **19_463 px /
+  bbox 169x171** vs PowerPoint's 19_352 / 169x170; hexagon **21_004 px /
+  bbox 177x178** vs PowerPoint's 21_004 / 177x177 — an exact painted-
+  pixel-count match on the hexagon.
+
+  **Blast radius / regression**: all 10 `*_shape_gallery_*` decks in this
+  group author `pentagon` on slide 2 and `pentagon`+`hexagon` on slide 3
+  (20 fixture-slides). The change is strictly additive — two new match
+  arms ahead of a fallback — and slide 1 authors neither preset, which
+  is confirmed empirically: re-rendering all 95 slide-1 PNGs with the
+  new binary gives **95/95 byte-identical (sha256) output** to the
+  pre-fix renders. All 285 renders (slides 1-3 of 95 decks) succeed,
+  zero failures.
+
+  **Per-fixture and group effect** (real PowerPoint 16.0 exports of
+  slides 2 and 3 of all 95 decks — 190 comparison points):
+
+  | fixture | blurabs | meanabs | spurious | SSIM | score |
+  |---------|---------|---------|----------|------|-------|
+  | `..._5sl_s3` before | 2.294 | 2.294 | 18.74% | 0.9815 | 3.77 |
+  | `..._5sl_s3` after  | **0.043** | **0.044** | **0.30%** | **0.9994** | **0.14** |
+  | `..._5sl_s2` before | 1.148 | 1.149 | 10.46% | 0.9901 | 2.10 |
+  | `..._5sl_s2` after  | **0.042** | **0.043** | **0.25%** | **0.9994** | **0.15** |
+
+  All ten `*_shape_gallery_*` decks land identically (SSIM 0.9994,
+  blurabs 0.042-0.043 on both slides) — they are structurally identical
+  fixtures. Across all 190 slide-2/3 comparison points the count of
+  fixtures with blur-tolerant error above 0.50 — i.e. above the entire
+  slide-1 text-substitution floor, so not explicable by the font — goes
+  **2 → 0**, and the worst-first ranking is now headed exclusively by
+  ~100-character `text_heavy`/`mixed_alignment` slides at blurabs
+  0.23-0.29, which is the Carlito floor run 137 characterised. Group
+  mean blurabs 0.0879, mean meanabs 0.3209.
+
+  **Tests**: `crates/xenon-raster/src/scene.rs` —
+  `polygon_points_returns_the_exact_pentagon_vertices`,
+  `pentagon_vertices_match_the_regular_pentagon_golden_ratio_closed_form`
+  (recomputes `2-φ`/`φ/2` from `√5` rather than restating the literals),
+  `polygon_points_is_none_for_hexagon_which_is_aspect_ratio_dependent`,
+  `hexagon_points_square_box_default_adj_matches_the_fetched_formula`,
+  `hexagon_points_notch_uses_ss_min_w_h_not_w` (a 2:1 box, where `ss`
+  and `w` differ by exactly 2x — pins the cross-dimension term),
+  `hexagon_points_clamps_adj_to_max_adj`,
+  `hexagon_points_pins_a_negative_adj_to_zero`,
+  `hexagon_points_returns_none_for_degenerate_input_and_other_kinds`.
+  `crates/xenon-core/src/shape_kind.rs` —
+  `prst_geom_kind_reads_pentagon_and_hexagon_to_their_own_kinds`,
+  `pentagon_is_distinct_from_the_home_plate_flow_chart_pentagon`,
+  `prst_geom_kind_reads_hexagons_authored_adj_and_ignores_vf` (including
+  `vf` appearing *before* `adj` in document order).
+  `crates/xenon-core/tests/render_e2e.rs` —
+  `pentagon_and_hexagon_presets_paint_their_real_polygons_not_the_bounding_box`,
+  a real-fixture pixel test asserting each fill colour's painted area
+  and silhouette extent, with windows that sit far clear of the 28_2xx
+  full-box figure the Rect fallback produced.
+
+- **Hundred-thirty-seventh run** (branch `fleet/group1`, isolated
+  worktree off master `57a6fb3`): a **measurement-only** fidelity audit
+  of the 95 `Test_Examples/google_slides/*.pptx` fixtures, slide 1,
+  scale 1.0, against real PowerPoint 16.0 COM exports. **No code
+  change** — the audit's finding is that there is no ECMA-376
+  conformance defect left to fix in this fixture set, and inventing one
+  would have been dishonest.
+
+  **All 95 render, zero failures.** (An earlier apparent "hang" on
+  `gslides_094_table_heavy_12sl` was retracted after time-boxed
+  re-measurement: it renders in 7s. The stall was process-spawn latency
+  in a shell loop on this contended Windows sandbox — ~3s per
+  `basename(1)` — not the renderer.)
+
+  **Group baseline (all 95, full resolution, `fidelity.py` metrics):
+  mean SSIM 0.9955 | mean coverage 90.15% | mean abs 0.324 | mean
+  diff% 0.311.**
+
+  **One root cause explains essentially the whole group.** Ranked
+  worst-first by the fleet's composite score, the ordering is a clean
+  function of *how much text slide 1 carries*, nothing else — measured
+  over all 95 at full res: `r(score, chars-in-<a:t>) = +0.928`,
+  `r(SSIM, chars) = -0.958`, `r(coverage, chars) = -0.893`. Text
+  quantity alone accounts for ~86% of the variance in the composite
+  score (r² = 0.861). By bucket:
+
+  | chars on slide 1 | n  | mean score | mean SSIM | mean coverage |
+  |------------------|----|------------|-----------|---------------|
+  | 0                | 38 |   0.06     |  0.9998   |    99.97%     |
+  | 1-39             | 29 |   5.74     |  0.9974   |    90.52%     |
+  | 40-89            |  9 |  11.15     |  0.9947   |    80.62%     |
+  | 90+              | 19 |  14.30     |  0.9847   |    74.47%     |
+
+  **38 of the 95 fixtures carry no text on slide 1 at all and are
+  essentially pixel-exact** (SSIM 0.9998, coverage 99.97%, meanabs
+  0.008) — the engine's shape, fill, geometry, table and group paths
+  are not the limiting factor anywhere in this corpus. Worst overall
+  is `gslides_068_mixed_alignment_17sl` at score 19.96 / SSIM 0.9791 /
+  coverage 63.92% / meanabs 1.497.
+
+  **The cause is the bundled font, and it is by design.** These decks'
+  `theme1.xml` `<a:minorFont><a:latin typeface="Calibri"/>` (major:
+  `Calibri Light`); no `ppt/fonts` embedding, no run-level `a:latin`
+  override. PowerPoint rasterises real Calibri; Xenon substitutes
+  **Carlito** per SPEC-16 FONT-REQ-1 /
+  `docs/decisions/font-intake-001-carlito.md` — Calibri is proprietary
+  and unshippable in an Apache-2.0 engine. Carlito is *metric*-
+  compatible, not *outline*-identical, so layout and line breaking
+  agree while the painted pixels differ slightly. Measured on
+  `gslides_068`: our glyphs carry **6-11% more ink** per line (ratios
+  1.0815 / 1.0646 / 1.1158) and sit within **±1px** vertically, with
+  the sign varying by size (ink centroid vs PowerPoint: +0.65px at
+  18pt, +0.94px at 20pt, **-0.46px** at 22pt) — sub-pixel baseline
+  rounding, not a systematic off-by-one.
+
+  **Not missing content — verified, not assumed.** Every one of the
+  10,111 pixels differing by >20 on `gslides_068` lies inside the three
+  text bands; **0** lie outside them. Blur-tolerant error (σ=3.0, which
+  forgives AA and 1px shifts) is **0.275/255** on the worst fixture and
+  **0.087/255** across all 95 — i.e. no structural, colour, geometry or
+  coverage defect anywhere in the group. Best-rigid-shift analysis
+  confirms sub-pixel displacement rather than absent ink: line 2's
+  coverage rises **62.87% → 90.06%** under a (-1,-1)px shift, line 1
+  **70.04% → 82.27%**. The composite score's own `coverage`/`spurious`
+  terms are therefore misleading here in exactly the way `fidelity.py`'s
+  docstring warns about — thin antialiased text makes ink masks
+  non-overlap under a sub-pixel offset, and `verdict()` duly (and
+  wrongly) prints "much of what we paint isn't in PPT (wrong
+  geometry/placement)".
+
+  **Complex families are already correct**: tables, nested groups with
+  composed child-space transforms, rotated preset geometry, connectors
+  and theme colours were compared side-by-side on
+  `gslides_0{04,05,03,10,09}` and are near-identical (table_heavy sits
+  at SSIM ~0.997, coverage ~96.5%).
+
+  **One genuine ECMA gap found, deliberately not fixed here because it
+  is unmeasurable in this set**: `a:pPr@algn="just"` (and
+  `justLow`/`dist`/`thaiDist`) is unimplemented — it resolves to the
+  same `0` start offset as left-aligned text
+  (`crates/xenon-raster/src/backend.rs` `line_start_offset_emu`, whose
+  own doc comment states this, and `xenon_layout::fill::justify_deltas`
+  exists but is wired to no gap-width computation). All **9** justified
+  paragraphs on slide 1 across this group are single-line (40-49 chars
+  at 22pt in an 864px-wide box), and a justified paragraph's last line
+  is not stretched — so correct justification would render them
+  identically and move no metric. Worth a ticket, not worth claiming as
+  a fidelity win.
+
 - **Hundred-thirty-sixth run** (branch `fidelity10/empty-gradfill`,
   isolated worktree off `b7a5b93`): a shape's own direct `a:gradFill`
   whose `a:gsLst` is absent or has fewer than two stops is a **partial**

@@ -665,11 +665,97 @@ fn xenon_render_paints_the_real_vml_preview_picture_for_a_real_ole_fixture() {
     );
 }
 
-// This file's own three render tests -- the first two proving the
-// placeholder paints and is correctly scoped to OLE only, the third
-// proving a real, resolvable legacy-VML preview paints the genuine
-// picture instead of that placeholder -- do **not** prove preservation on
-// their own -- a render call never touches the OPC/write layer at all.
+/// The layout-inherited sibling of the test above, and the real-fixture
+/// proof for TWO separate gaps that had to close together:
+///
+/// 1. `p:oleObj` reached through ECMA-376 Part 3's Markup Compatibility
+///    wrapper (`a:graphicData/mc:AlternateContent/mc:Choice/p:oleObj`),
+///    which `xenon_model::lift`'s own direct-child-only `@spid` mining
+///    used to miss entirely (`lift_p0.rs`'s own
+///    `ole_spid_is_mined_through_the_mce_alternate_content_wrapper`).
+/// 2. An OLE frame composited from a LAYOUT or MASTER rather than
+///    authored on the slide: `xenon_core::render`'s own inherited-
+///    background-shapes tier resolved `p:pic` images for those shapes but
+///    never called `resolve_slide_ole_preview_images`, so such a frame
+///    contributed its `ObjectId` to `ole_objects` (painting the grid
+///    placeholder) with no bytes for `paint_scene` to prefer instead.
+///
+/// `Test_Examples/pptx/poi_alterman_security.pptx` slide1 needs both at
+/// once, and is a striking fixture for it: **slide1's own XML authors no
+/// `p:pic`, no `p:oleObj` and no `p:control` at all** -- only a
+/// `ctrTitle` and a `subTitle` placeholder -- so nothing on the slide
+/// explains the two placeholder grids that used to paint. Both come from
+/// `slideLayout1.xml`, which authors two MCE-wrapped OLE
+/// `p:graphicFrame`s and links `ppt/drawings/vmlDrawing2.vml` from its
+/// OWN rels part (never the slide's): `<v:shape id="_x0000_s37900">` ->
+/// `ppt/media/image2.png` (the FPKIPA logo) and `_x0000_s37899` ->
+/// `image1.png` (the watermark).
+///
+/// The logo frame's own `p:xfrm` off=(2195513,990600) ext=(4738687,
+/// 871538) EMU maps to device px (230,104)-(728,195) at this deck's
+/// 9144000x6858000 EMU slide size and the CLI's default unscaled render.
+/// Asserted on the logo's own two brand colors rather than a distinct-
+/// color count: crimson (185,37,46) and navy (46,56,97) are what
+/// `image2.png` itself is made of, and NEITHER is reachable from
+/// `ole_object_placeholder`'s own two grid colors, so a nonzero count of
+/// each is positive evidence the real artwork decoded -- not merely that
+/// something other than the grid appeared.
+#[test]
+fn xenon_render_paints_a_layout_inherited_mce_wrapped_ole_preview() {
+    let Some(fixture) = test_examples_pptx_path_or_skip("poi_alterman_security.pptx") else {
+        return;
+    };
+    let dir = scratch_dir("layout_inherited_ole_preview");
+    let out = dir.join("out.png");
+
+    let output = run_xenon(&[
+        "render",
+        fixture.to_str().expect("utf8 path"),
+        "-o",
+        out.to_str().expect("utf8 path"),
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let (w, h, rgba) = decode_png_file(&out);
+    assert_eq!((w, h), (960, 720));
+
+    // A 4px margin inside the logo frame's own exact device-px bounds.
+    let (x0, y0, x1, y1) = (234u32, 108u32, 724u32, 191u32);
+    let mut crimson = 0usize;
+    let mut navy = 0usize;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let i = ((y * w + x) * 4) as usize;
+            let (r, g, b) = (rgba[i], rgba[i + 1], rgba[i + 2]);
+            if r > 140 && g < 90 && b < 90 {
+                crimson += 1;
+            }
+            if b > 80 && r < 90 && g < 90 {
+                navy += 1;
+            }
+        }
+    }
+    assert!(
+        crimson > 2000,
+        "the FPKIPA logo's own crimson must be painted in the layout's          OLE frame -- the grid placeholder has no red at all, and this          region held exactly zero red pixels before the two gaps above          closed (got {crimson})"
+    );
+    assert!(
+        navy > 2000,
+        "the FPKIPA logo's own navy must be painted alongside the crimson          (got {navy})"
+    );
+}
+
+// This file's own four render tests -- the first two proving the
+// placeholder paints and is correctly scoped to OLE only, the third and
+// fourth proving a real, resolvable legacy-VML preview paints the genuine
+// picture instead of that placeholder (from a slide's own frame, and from
+// an MCE-wrapped frame the slide inherits from its layout) -- do **not**
+// prove preservation on their own -- a render call never touches the OPC/write layer at all.
 // The real byte-preservation proof (open a fixture carrying a real OLE
 // embeddings part, rewrite it via the actual OPC writer, reopen the
 // rewritten bytes, confirm the part survives byte-for-byte) lives in

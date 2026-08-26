@@ -16,8 +16,9 @@ use xenon_layout::math::{
 use xenon_layout::scene::{ObjectId, ResolvedScene};
 
 use crate::backend::{
-    quad_polygon_device_points, BgFillRect, BgTileInfo, Duotone, GlyphRunPaint, ImageCrop,
-    ImagePaint, LineEndArrows, LinearGradient, PathGradient, QuadPath, RasterBackend, RectPath,
+    quad_polygon_device_points, BgFillRect, BgTileInfo, Duotone, GlyphRunPaint, GradientStop,
+    ImageCrop, ImagePaint, LineEndArrows, LinearGradient, PathGradient, QuadPath, RasterBackend,
+    RectPath,
     Rgba8, RgbaBuf, ShadowPaint, SoftEdgePaint, StrokeStyle, TextDecoration, TinySkiaBackend,
 };
 use crate::raster::RasterError;
@@ -986,7 +987,7 @@ fn paint_scene(
         // case this v1 slice does not paint at all).
         if let Some((_, shadow)) = shadows.iter().find(|(id, _)| *id == src.id) {
             if image.is_some() || gradient.is_some() || path_gradient.is_some() || fill.is_some() {
-                paint_outer_shadow(&mut backend, &quad, *kind, shadow, scale_fx);
+                paint_outer_shadow(&mut backend, &quad, *kind, shadow, scale_fx, src.local_ext);
             }
         }
         // Soft edges (`a:softEdge`): unlike `shadows` just above, this
@@ -1111,12 +1112,14 @@ fn paint_scene(
             }
             PathKind::Diamond
             | PathKind::RightTriangle
-            | PathKind::Triangle
             | PathKind::FlowChartInputOutput
             | PathKind::FlowChartManualOperation
             | PathKind::FlowChartPreparation
             | PathKind::FlowChartManualInput
             | PathKind::Dodecagon
+            | PathKind::Pentagon
+            | PathKind::Heptagon
+            | PathKind::Decagon
             | PathKind::FlowChartOffpageConnector
             | PathKind::FlowChartPunchedCard
             | PathKind::FlowChartMerge
@@ -1124,10 +1127,14 @@ fn paint_scene(
                 // The straight-edge polygon inscribed in `quad`'s true
                 // parallelogram (RN-REQ-16 extended to these presets the
                 // same way it already covers `Ellipse`) — `polygon_points`
-                // is `None` only for `Rect`/`Ellipse`/`RoundRect`, none of
-                // which ever reach this arm (each has its own arm above/
-                // below), so this is always `Some` here; an empty slice
-                // degrades to painting nothing rather than panicking.
+                // is `None` for `Rect`/`Ellipse`/`RoundRect` and for every
+                // `adj`-bearing kind (`triangle` joined that set when it
+                // stopped discarding its adjustment), none of which reach
+                // this arm -- each has its own arm above/below. An empty
+                // slice degrades to painting nothing rather than
+                // panicking, which is precisely how listing a kind in two
+                // arms fails: silently, and only in the render, since the
+                // geometry accessors keep returning the right vertices.
                 let points = kind.polygon_points().unwrap_or(&[]);
                 if let Some((fill, rad_emu)) = soft_edge_fill {
                     // The straight-edge polygon's own *true* device-space
@@ -1156,6 +1163,16 @@ fn paint_scene(
                     backend.fill_quad_polygon_image(&quad, points, image);
                 } else if let Some(gradient) = gradient {
                     backend.fill_quad_polygon_gradient(&quad, points, gradient);
+                } else if let Some(path_gradient) = path_gradient {
+                    // The same gap the inset-polygon arm below documents,
+                    // closed here too: this whole group silently dropped
+                    // an `a:path` radial to the shape's solid colour.
+                    // Latent rather than observed — no fixture in this
+                    // corpus pairs one of these presets with a path
+                    // gradient — but it is the identical one-branch
+                    // omission, and leaving it would mean knowingly
+                    // shipping a defect just characterized next door.
+                    backend.fill_quad_polygon_path_gradient(&quad, points, path_gradient);
                 } else if let Some(fill) = fill {
                     backend.fill_quad_polygon(&quad, points, fill);
                 }
@@ -1204,7 +1221,7 @@ fn paint_scene(
                     backend.stroke_quad_round_rect(&quad, radius_pct, stroke, width_px, style);
                 }
             }
-            PathKind::RightArrow | PathKind::LeftArrow => {
+            PathKind::RightArrow { .. } | PathKind::LeftArrow { .. } => {
                 // A real per-shape `w`/`h` formula, not a fixed point
                 // list (`PathKind::arrow_points`'s own doc comment has
                 // the full fetched-formula derivation) — `local_ext` is
@@ -1233,6 +1250,8 @@ fn paint_scene(
                     backend.fill_quad_polygon_image(&quad, &points, image);
                 } else if let Some(gradient) = gradient {
                     backend.fill_quad_polygon_gradient(&quad, &points, gradient);
+                } else if let Some(path_gradient) = path_gradient {
+                    backend.fill_quad_polygon_path_gradient(&quad, &points, path_gradient);
                 } else if let Some(fill) = fill {
                     backend.fill_quad_polygon(&quad, &points, fill);
                 }
@@ -1243,7 +1262,18 @@ fn paint_scene(
             PathKind::CurvedConnector2
             | PathKind::CurvedConnector3 { .. }
             | PathKind::CurvedConnector4 { .. }
-            | PathKind::CurvedConnector5 { .. } => {
+            | PathKind::CurvedConnector5 { .. }
+            // Round 10: `bentConnector3`/`bentConnector5` join this arm
+            // unchanged. Their paths are straight-segment polylines, but
+            // `PathKind::curve_points` emits them in the identical cubic
+            // encoding (a line is exactly a cubic with control points at
+            // the one-third/two-thirds marks), and their own real
+            // `<a:path fill="none">` gives them the same never-filled,
+            // stroke-plus-arrowheads contract this arm already
+            // implements -- so they need no separate arm and no new
+            // backend entry point.
+            | PathKind::BentConnector3 { .. }
+            | PathKind::BentConnector5 { .. } => {
                 // The confirmed bug this round fixes (`Test_Examples/pptx/
                 // lo_oox_curvedConnectors.pptx` slide1's two `p:cxnSp`
                 // connectors): real per-shape cubic-Bezier control points
@@ -1352,11 +1382,429 @@ fn paint_scene(
                     backend.fill_quad_polygon_image(&quad, &points, image);
                 } else if let Some(gradient) = gradient {
                     backend.fill_quad_polygon_gradient(&quad, &points, gradient);
+                } else if let Some(path_gradient) = path_gradient {
+                    backend.fill_quad_polygon_path_gradient(&quad, &points, path_gradient);
                 } else if let Some(fill) = fill {
                     backend.fill_quad_polygon(&quad, &points, fill);
                 }
                 if let Some(stroke) = stroke {
                     backend.stroke_quad_polygon(&quad, &points, stroke, width_px, style);
+                }
+            }
+            // Batch 13: `star8` joins unchanged — same contract, sixteen
+            // vertices instead of ten or eight, and verified separable on
+            // both axes (`PathKind::Star8`'s own doc comment).
+            PathKind::Star5 { .. } | PathKind::Star4 { .. } | PathKind::Star8 { .. } => {
+                // Round 9's second confirmed bug (`Test_Examples/
+                // google_slides/gslides_003_shape_gallery_5sl.pptx`
+                // slide 4's "Shape 5"): a five-pointed star, not the
+                // `PathKind::Rect` bounding-box fallback this preset
+                // previously fell through to (measured 27_966px in a
+                // 235x236 bbox against a real PowerPoint export, where
+                // the star covers ~32.6% of its box).
+                //
+                // Needs no `local_ext`, unlike the `Hexagon` arm below:
+                // every `star5` guide is a fraction of `w` or of `h`
+                // independently, with no `ss = min(w,h)` cross term
+                // (`PathKind::Star5`'s own doc comment records the
+                // check), so there is no per-shape `w`/`h` formula to
+                // evaluate -- only the preset's own `adj`, which
+                // `star_points` already carries.
+                let points = kind.star_points().unwrap_or_default();
+                if let Some(image) = &image {
+                    backend.fill_quad_polygon_image(&quad, &points, image);
+                } else if let Some(gradient) = gradient {
+                    backend.fill_quad_polygon_gradient(&quad, &points, gradient);
+                } else if let Some(path_gradient) = path_gradient {
+                    backend.fill_quad_polygon_path_gradient(&quad, &points, path_gradient);
+                } else if let Some(fill) = fill {
+                    backend.fill_quad_polygon(&quad, &points, fill);
+                }
+                if let Some(stroke) = stroke {
+                    backend.stroke_quad_polygon(&quad, &points, stroke, width_px, style);
+                }
+            }
+            PathKind::Parallelogram { .. }
+            | PathKind::Corner { .. }
+            | PathKind::DiagStripe { .. }
+            | PathKind::HalfFrame { .. }
+            | PathKind::NotchedRightArrow { .. }
+            // Batch 10: `mathNotEqual` joins this arm unchanged. It is
+            // one straight-edge contour like the rest, just a
+            // 20-vertex one that weaves through both bars and the
+            // slash rather than tracing a simple inset.
+            | PathKind::MathNotEqual { .. }
+            // Batch 15: `triangle` moves here from the generic
+            // `polygon_points` arm. It is aspect-ratio independent, but
+            // it carries an `adj` this engine used to discard, and this
+            // arm is where `adj`-bearing straight-edge polygons live.
+            //
+            // One disclosed consequence of the move: the generic arm
+            // above paints `soft_edge_fill` and this one does not, so a
+            // `triangle` carrying `a:softEdge` would lose that blur. It
+            // joins the `RoundRect`/arrow-preset soft-edge gap this
+            // module already documents rather than opening a new one, and
+            // it is unreachable on this corpus -- 0 of 135
+            // triangle/arrow shapes across 5834 slide, layout and master
+            // parts carry `a:softEdge`. Measured, not assumed.
+            | PathKind::Triangle { .. }
+            // Batch 13: `bentUpArrow` joins unchanged — one nine-vertex
+            // straight-edge contour, and `ss`-dependent on *both* axes,
+            // which is exactly what this arm's `local_ext` is for.
+            | PathKind::BentUpArrow { .. } => {
+                // Corpus sweep phase 2 batch 4 (`lo_sd_tdf114848.pptx`
+                // slide 6's "L-Shape 11", "Diagonal Stripe 12", "Half
+                // Frame 10", "Notched Right Arrow 18" and slide 3's
+                // "Parallelogramm 6"): five straight-edge presets whose
+                // vertices are `adj`-driven insets from the box edges.
+                // All five previously painted their bounding box.
+                //
+                // `local_ext` for the usual reason, and it is not
+                // optional here: four of the five inset by a fraction of
+                // `ss = min(w,h)`, so their local-frame vertices move
+                // with the aspect ratio (`PathKind::inset_polygon_points`
+                // has the per-preset derivation, including which single
+                // member is separable and why it still takes `w`/`h`).
+                let (w, h) = src.local_ext;
+                let points = kind.inset_polygon_points(w, h).unwrap_or_default();
+                if let Some(image) = &image {
+                    backend.fill_quad_polygon_image(&quad, &points, image);
+                } else if let Some(gradient) = gradient {
+                    backend.fill_quad_polygon_gradient(&quad, &points, gradient);
+                } else if let Some(path_gradient) = path_gradient {
+                    // `lo_sd_tdf114848.pptx` slide 3's "Parallelogramm 6"
+                    // is filled with an `a:gradFill`/`a:path` radial, and
+                    // needs this branch specifically: without it the
+                    // shape falls through to its plain solid and paints
+                    // grey where PowerPoint paints green. The `Rect`
+                    // fallback this preset used to take handled path
+                    // gradients, so omitting it here would have traded a
+                    // geometry fix for a colour regression.
+                    backend.fill_quad_polygon_path_gradient(&quad, &points, path_gradient);
+                } else if let Some(fill) = fill {
+                    backend.fill_quad_polygon(&quad, &points, fill);
+                }
+                if let Some(stroke) = stroke {
+                    backend.stroke_quad_polygon(&quad, &points, stroke, width_px, style);
+                }
+            }
+            PathKind::Hexagon { .. } => {
+                // Round 9's confirmed bug (`Test_Examples/google_slides/
+                // gslides_003_shape_gallery_5sl.pptx` slide 3's "Shape
+                // 5"): the real six-vertex silhouette, not the
+                // `PathKind::Rect` bounding-box fallback this preset
+                // previously fell through to. `local_ext` (not `quad`'s
+                // own AABB) for the identical reason the arrow/curve/
+                // snip arms above already state -- `hexagon`'s own
+                // `x1 = ss*a/100000` guide needs the shape's true
+                // pre-rotation `w`/`h`, and `PathKind::hexagon_points`
+                // returns the same centered `[-1,1]^2` local frame every
+                // polygon-painting arm in this match expects.
+                let (w, h) = src.local_ext;
+                let points = kind.hexagon_points(w, h).unwrap_or_default();
+                if let Some(image) = &image {
+                    backend.fill_quad_polygon_image(&quad, &points, image);
+                } else if let Some(gradient) = gradient {
+                    backend.fill_quad_polygon_gradient(&quad, &points, gradient);
+                } else if let Some(path_gradient) = path_gradient {
+                    backend.fill_quad_polygon_path_gradient(&quad, &points, path_gradient);
+                } else if let Some(fill) = fill {
+                    backend.fill_quad_polygon(&quad, &points, fill);
+                }
+                if let Some(stroke) = stroke {
+                    backend.stroke_quad_polygon(&quad, &points, stroke, width_px, style);
+                }
+            }
+            PathKind::Teardrop { .. } => {
+                // Corpus sweep phase 2 batch 8 (`lo_sd_tdf114848.pptx`
+                // slide 6's "Teardrop 8"). One contour mixing three
+                // quarter arcs with two flattened `quadBezTo`s, so it
+                // routes through the ordinary single-contour polygon
+                // primitives — no curve primitive needed, since the
+                // backend takes vertex lists (`PathKind::teardrop_points`).
+                let (w, h) = src.local_ext;
+                let points = kind.teardrop_points(w, h).unwrap_or_default();
+                if let Some(image) = &image {
+                    backend.fill_quad_polygon_image(&quad, &points, image);
+                } else if let Some(gradient) = gradient {
+                    backend.fill_quad_polygon_gradient(&quad, &points, gradient);
+                } else if let Some(path_gradient) = path_gradient {
+                    backend.fill_quad_polygon_path_gradient(&quad, &points, path_gradient);
+                } else if let Some(fill) = fill {
+                    backend.fill_quad_polygon(&quad, &points, fill);
+                }
+                if let Some(stroke) = stroke {
+                    backend.stroke_quad_polygon(&quad, &points, stroke, width_px, style);
+                }
+            }
+            PathKind::Can { .. } => {
+                // Corpus sweep phase 2 batch 8 (`lo_sd_tdf114848.pptx`
+                // slide 6's "Can 14"): body then `fill="lighten"` lid.
+                //
+                // Three separate `<a:path>` **elements**, so these are
+                // independent overlays painted as separate backend calls
+                // — the technique `FlowChartMagneticDisk` uses — and
+                // emphatically *not* `fill_quad_polygon_multi`, under
+                // which the lid would subtract from the body instead of
+                // covering it (`PathKind::can_faces` states the rule).
+                //
+                // The lid inherits whatever fill the shape resolved, and
+                // on the driving fixture that is a **gradient** from the
+                // theme style, not a solid — hence `path_shade_gradient`
+                // beside `path_shade_fill`. Measured: PowerPoint paints
+                // that lid `#C3DC91` where the body gradient is `#9BC547`
+                // at the same height, which is exactly `lighten` of it.
+                let (w, h) = src.local_ext;
+                if let Some(faces) = kind.can_faces(w, h) {
+                    const TIERS: [PathShadeTier; 2] =
+                        [PathShadeTier::Norm, PathShadeTier::Lighten];
+                    for (face, tier) in faces.iter().zip(TIERS) {
+                        if let Some(image) = &image {
+                            backend.fill_quad_polygon_image(&quad, face, image);
+                        } else if let Some(gradient) = gradient {
+                            backend.fill_quad_polygon_gradient(
+                                &quad,
+                                face,
+                                &path_shade_gradient(gradient, tier),
+                            );
+                        } else if let Some(fill) = fill {
+                            backend.fill_quad_polygon(&quad, face, path_shade_fill(fill, tier));
+                        }
+                    }
+                    if let Some(stroke) = stroke {
+                        // Sub-path 3 is stroke-only and traces both rims
+                        // plus the two sides; stroking each face gives
+                        // the same visible outline.
+                        for face in &faces {
+                            backend.stroke_quad_polygon(&quad, face, stroke, width_px, style);
+                        }
+                    }
+                }
+            }
+            PathKind::Bevel { .. } => {
+                // Corpus sweep phase 2 batch 7 (`lo_sd_tdf114848.pptx`
+                // slide 6's "Bevel 15"): the first preset whose sub-paths
+                // differ by **shading** rather than geometry. Five filled
+                // faces from one arm — the several-backend-calls
+                // technique the disk/smiley arms already use — each
+                // paired with the `ST_PathFillMode` tier its own
+                // sub-path declares.
+                //
+                // The pairing is positional and `bevel_faces` fixes the
+                // order, so the tiers are listed here in exactly the
+                // order that preset's `<a:pathLst>` declares them:
+                // centre face unshaded, then top, bottom, left, right.
+                let (w, h) = src.local_ext;
+                if let Some(faces) = kind.bevel_faces(w, h) {
+                    const TIERS: [PathShadeTier; 5] = [
+                        PathShadeTier::Norm,
+                        PathShadeTier::LightenLess,
+                        PathShadeTier::DarkenLess,
+                        PathShadeTier::Lighten,
+                        PathShadeTier::Darken,
+                    ];
+                    for (face, tier) in faces.iter().zip(TIERS) {
+                        // Gradient/image fills fall back to the shape's
+                        // solid for the shaded faces: a per-face gradient
+                        // would need each face's own sub-quad, and no
+                        // fixture in this corpus pairs `bevel` with one.
+                        // Disclosed, and strictly closer than the
+                        // bounding box this preset painted before.
+                        if let Some(fill) = fill {
+                            backend.fill_quad_polygon(&quad, face, path_shade_fill(fill, tier));
+                        }
+                    }
+                    if let Some(stroke) = stroke {
+                        // Sub-path 6 is stroke-only: the outer rectangle
+                        // and the inner face's own outline. The four
+                        // mitre diagonals fall out of stroking each face.
+                        for face in &faces {
+                            backend.stroke_quad_polygon(&quad, face, stroke, width_px, style);
+                        }
+                    }
+                }
+            }
+            PathKind::StripedRightArrow { .. }
+            | PathKind::Sun { .. }
+            // Batch 14: `cloudCallout` joins unchanged — four disjoint
+            // pieces (body plus three tail bubbles) that arrive as four
+            // separate `<a:path>` elements rather than as several
+            // `moveTo`, which this arm does not need to distinguish.
+            | PathKind::CloudCallout { .. } => {
+                // Batch 13 (`poi_backgrounds.pptx` slide 3's sun, 10.4%
+                // of that slide, and `poi_keyframes.pptx` slide 1's
+                // "Loading…" arrow): both previously painted their
+                // bounding box.
+                //
+                // Several `moveTo`s in one `<a:path>`, but **disjoint**
+                // pieces rather than a hole, so this issues one
+                // independent backend call per contour — the `Can`/
+                // `Bevel` technique — instead of the winding-rule
+                // `fill_quad_polygon_multi` the `Donut` arm below needs.
+                //
+                // For the fills that actually occur the two routes are
+                // equivalent; the split exists because the accessors mean
+                // different things (`shadow_outline` treats
+                // `ring_contours`' first contour as the silhouette, which
+                // for `sun` would be one ray triangle) and because this
+                // route degrades gracefully if an image fill ever appears.
+                // `PathKind::disjoint_contours` documents both, including
+                // the picture-fill rationale that was claimed here
+                // earlier and turned out to be false.
+                let (w, h) = src.local_ext;
+                if let Some(contours) = kind.disjoint_contours(w, h) {
+                    for contour in &contours {
+                        if let Some(image) = &image {
+                            backend.fill_quad_polygon_image(&quad, contour, image);
+                        } else if let Some(gradient) = gradient {
+                            backend.fill_quad_polygon_gradient(&quad, contour, gradient);
+                        } else if let Some(path_gradient) = path_gradient {
+                            backend.fill_quad_polygon_path_gradient(&quad, contour, path_gradient);
+                        } else if let Some(fill) = fill {
+                            backend.fill_quad_polygon(&quad, contour, fill);
+                        }
+                    }
+                    if let Some(stroke) = stroke {
+                        // The source closes every sub-path, so each piece
+                        // is outlined independently — a stroked
+                        // `stripedRightArrow` shows both stripe outlines,
+                        // not just the arrow's.
+                        for contour in &contours {
+                            backend.stroke_quad_polygon(&quad, contour, stroke, width_px, style);
+                        }
+                    }
+                }
+            }
+            PathKind::BlockArc { .. }
+            | PathKind::Plaque { .. }
+            // Batch 12: `wedgeRoundRectCallout` joins unchanged — one
+            // contour of four corner arcs and 15 straight segments. Its
+            // tail deliberately reaches outside the box, which the
+            // polygon primitives handle without special-casing.
+            | PathKind::WedgeRoundRectCallout { .. } => {
+                // Corpus sweep phase 2 batch 5 (`lo_sd_tdf114848.pptx`
+                // slide 6's "Block Arc 17" and "Plaque 13"): both
+                // previously painted their bounding box.
+                //
+                // Single-contour despite appearances — `blockArc` walks
+                // its inner arc backwards inside one outline and
+                // `plaque`'s corner bites are concavities, so neither is
+                // a hole and neither routes through the multi-contour
+                // fill (`PathKind::arc_outline_points` says why).
+                let (w, h) = src.local_ext;
+                let points = kind.arc_outline_points(w, h).unwrap_or_default();
+                if let Some(image) = &image {
+                    backend.fill_quad_polygon_image(&quad, &points, image);
+                } else if let Some(gradient) = gradient {
+                    backend.fill_quad_polygon_gradient(&quad, &points, gradient);
+                } else if let Some(path_gradient) = path_gradient {
+                    backend.fill_quad_polygon_path_gradient(&quad, &points, path_gradient);
+                } else if let Some(fill) = fill {
+                    backend.fill_quad_polygon(&quad, &points, fill);
+                }
+                if let Some(stroke) = stroke {
+                    backend.stroke_quad_polygon(&quad, &points, stroke, width_px, style);
+                }
+            }
+            PathKind::Pie { .. } => {
+                // Corpus sweep phase 2 batch 2 (`Test_Examples/pptx/
+                // lo_sd_tdf114848.pptx` slide 3's "Torte 8" *and* slide
+                // 6's "Pie 7" — the only preset gap appearing on both
+                // ground-truth slides): a real sector wedge, not the
+                // `PathKind::Rect` bounding-box fallback this preset
+                // previously fell through to.
+                //
+                // Needs `local_ext` like the hexagon arm below, and for a
+                // subtler reason than a `ss = min(w,h)` guide: `stAng` is
+                // a *true* direction, which the preset's own `cat2`/
+                // `sat2` guides convert to the inscribed ellipse's
+                // parametric angle through a `w`/`h` cross term
+                // (`PathKind::Pie`'s own doc comment). Both real fixtures
+                // are non-square, so a fixed vertex list would misplace
+                // both of the wedge's straight cut edges.
+                //
+                // One closed contour — arc chords then the apex — so it
+                // routes through the same single-contour
+                // `fill_quad_polygon`/`stroke_quad_polygon` primitives
+                // every polygon arm above uses, unlike the `Donut`/
+                // `Frame` arm below.
+                let (w, h) = src.local_ext;
+                let points = kind.pie_points(w, h).unwrap_or_default();
+                if let Some(image) = &image {
+                    backend.fill_quad_polygon_image(&quad, &points, image);
+                } else if let Some(gradient) = gradient {
+                    backend.fill_quad_polygon_gradient(&quad, &points, gradient);
+                } else if let Some(path_gradient) = path_gradient {
+                    backend.fill_quad_polygon_path_gradient(&quad, &points, path_gradient);
+                } else if let Some(fill) = fill {
+                    backend.fill_quad_polygon(&quad, &points, fill);
+                }
+                if let Some(stroke) = stroke {
+                    backend.stroke_quad_polygon(&quad, &points, stroke, width_px, style);
+                }
+            }
+            PathKind::Donut { .. }
+            | PathKind::Frame { .. }
+            | PathKind::NoSmoking { .. }
+            | PathKind::Funnel => {
+                // Corpus sweep phase 2 batch 2 (`Test_Examples/pptx/
+                // lo_sd_tdf114848.pptx` slide 6's "Donut 16" and "Frame
+                // 9"): the first two presets in this engine whose fill
+                // has a **hole** in it. Both previously painted a solid
+                // bounding box. Batch 3 adds `noSmoking` (slide 3),
+                // which needed no new arm at all — three contours
+                // instead of two, through the identical primitive, which
+                // is the payoff for having built it generally.
+                //
+                // Unlike the `FlowChartMagneticDisk`/`SmileyFace` arms
+                // below — which stand in for a multi-sub-path
+                // `<a:pathLst>` by issuing several *independent* backend
+                // calls — a hole cannot be assembled that way at all:
+                // nonzero winding is a property of one whole path, so the
+                // inner contour has to reach the rasterizer as a sub-path
+                // of the same path as the outer one, wound the other way.
+                // Hence the one genuinely new backend primitive this
+                // round adds, `fill_quad_polygon_multi`; both its own doc
+                // comment and `PathKind::ring_contours`'s state the
+                // winding contract it depends on.
+                //
+                // `local_ext` for the usual reason: both presets inset by
+                // a fraction of `ss = min(w,h)` from all four edges, so
+                // the hole's two local-frame radii differ on a non-square
+                // box.
+                let (w, h) = src.local_ext;
+                let contours = kind.ring_contours(w, h).unwrap_or_default();
+                if let Some(image) = &image {
+                    // Image fill still paints the **outer** contour only:
+                    // `fill_quad_polygon_image` takes a single contour,
+                    // and no multi-contour image sibling exists yet. A
+                    // disclosed partial — a picture-filled `donut` gets
+                    // its true round silhouette but no hole, which is
+                    // strictly closer than the bounding box it painted
+                    // before, and neither real fixture uses one.
+                    if let Some(outer) = contours.first() {
+                        backend.fill_quad_polygon_image(&quad, outer, image);
+                    }
+                } else if let Some(gradient) = gradient {
+                    backend.fill_quad_polygon_multi_gradient(&quad, &contours, gradient);
+                } else if let Some(path_gradient) = path_gradient {
+                    // The one arm the path-gradient pass could not reach
+                    // by adding a branch: every other arm had a
+                    // single-contour primitive to delegate to, this
+                    // family had none, so a holed preset authoring
+                    // `a:gradFill`/`a:path` fell through to its solid
+                    // colour. Latent on this corpus -- no fixture pairs
+                    // the two -- so this must move no pixel today.
+                    backend.fill_quad_polygon_multi_path_gradient(
+                        &quad,
+                        &contours,
+                        path_gradient,
+                    );
+                } else if let Some(fill) = fill {
+                    backend.fill_quad_polygon_multi(&quad, &contours, fill);
+                }
+                if let Some(stroke) = stroke {
+                    backend.stroke_quad_polygon_multi(&quad, &contours, stroke, width_px, style);
                 }
             }
             PathKind::FlowChartMagneticDisk => {
@@ -1383,6 +1831,8 @@ fn paint_scene(
                     backend.fill_quad_polygon_image(&quad, &points, image);
                 } else if let Some(gradient) = gradient {
                     backend.fill_quad_polygon_gradient(&quad, &points, gradient);
+                } else if let Some(path_gradient) = path_gradient {
+                    backend.fill_quad_polygon_path_gradient(&quad, &points, path_gradient);
                 } else if let Some(fill) = fill {
                     backend.fill_quad_polygon(&quad, &points, fill);
                 }
@@ -1480,6 +1930,8 @@ fn paint_scene(
                         backend.fill_quad_polygon_image(&quad, points, image);
                     } else if let Some(gradient) = gradient {
                         backend.fill_quad_polygon_gradient(&quad, points, gradient);
+                    } else if let Some(path_gradient) = path_gradient {
+                        backend.fill_quad_polygon_path_gradient(&quad, points, path_gradient);
                     } else if let Some(fill) = fill {
                         backend.fill_quad_polygon(&quad, points, fill);
                     }
@@ -1610,6 +2062,7 @@ fn paint_outer_shadow(
     kind: PathKind,
     shadow: &ShadowPaint,
     scale_fx: i64,
+    local_ext: (i64, i64),
 ) {
     if shadow.color.a == 0 {
         return; // fully transparent: nothing could ever paint
@@ -1693,24 +2146,40 @@ fn paint_outer_shadow(
             ),
         ],
     };
-    let fill_ring = |backend: &mut TinySkiaBackend, ring_quad: &QuadPath, paint: Rgba8| {
-        // Rect rings for every polygon kind (v1 scope, see the doc
-        // comment); only a true ellipse gets elliptical rings —
-        // including `smileyFace`, whose *silhouette* is exactly the
-        // inscribed ellipse `PathKind::Ellipse` paints (its eyes and
-        // mouth sit strictly inside that outline and cast no separate
-        // shadow of their own), so it belongs on this side of the split
-        // rather than falling to the rectangular default.
+    // The shape's own silhouette in *device* space, plus the per-vertex
+    // miter directions that inflate it — `None` for the kinds that keep a
+    // dedicated path (`PathKind::shadow_outline` lists them and says
+    // why). Computed once, outside the ring loop.
+    let silhouette: Option<(Vec<(f32, f32)>, PolygonOffsetGeometry)> = kind
+        .shadow_outline(local_ext.0, local_ext.1)
+        .map(|local| quad_polygon_device_points(quad, &local))
+        .and_then(|pts| polygon_offset_geometry(&pts).map(|geom| (pts, geom)));
+    let fill_ring = |backend: &mut TinySkiaBackend, inflate: f32, paint: Rgba8| {
+        // A true ellipse (and `smileyFace`, whose silhouette *is* that
+        // inscribed ellipse) keeps its own elliptical rings: exact, and
+        // strictly better than any polygon approximation of it. This
+        // branch is deliberately first so the polygon path below extends
+        // the old behaviour rather than replacing it.
         if kind == PathKind::Ellipse || matches!(kind, PathKind::SmileyFace { .. }) {
-            backend.fill_quad_ellipse(ring_quad, paint);
+            backend.fill_quad_ellipse(&ring(inflate), paint);
+        } else if let Some((pts, geom)) = silhouette.as_ref() {
+            // The shape's true outline, offset along each vertex's own
+            // miter so every *edge* moves by exactly `inflate` — the
+            // same construction the quad path below uses, generalized to
+            // N vertices by `polygon_offset_geometry`. The shadow's own
+            // `(dx, dy)` translation is device-absolute and applied here.
+            let offset = offset_polygon(pts, &geom.miter, inflate);
+            let moved: Vec<(f32, f32)> =
+                offset.iter().map(|&(x, y)| (x + dx, y + dy)).collect();
+            backend.fill_polygon(&moved, paint);
         } else {
-            backend.fill_quad(ring_quad, paint);
+            backend.fill_quad(&ring(inflate), paint);
         }
     };
     if blur_px <= 0.0 {
         // No blur: the shadow is the exact offset silhouette at peak
         // alpha — one hard-edged fill, no ring stack.
-        fill_ring(backend, &ring(0.0), shadow.color);
+        fill_ring(backend, 0.0, shadow.color);
         return;
     }
     let sigma = blur_px / 2.5;
@@ -1734,7 +2203,7 @@ fn paint_outer_shadow(
         }
         fill_ring(
             backend,
-            &ring(inflate),
+            inflate,
             Rgba8 {
                 r: shadow.color.r,
                 g: shadow.color.g,
@@ -2034,13 +2503,20 @@ fn paint_soft_edge_fill(
 /// inset is a plain fraction of whatever box it insets, no EMU quantity
 /// involved at all).
 ///
+/// **A negative percentage is meaningful here and is honoured**: it puts
+/// that edge of the destination rect OUTSIDE the canvas, so the image
+/// scales up past the edge and is cropped by it — PowerPoint's ordinary
+/// "fill the slide, don't letterbox" authoring, not an adversarial value
+/// (`xenon_core::theme::parse_fill_rect_from_span`'s own doc comment has
+/// the real fixtures and the measurement). The resulting quad can extend
+/// beyond `(0, 0)..(w, h)` on any side; [`RasterBackend::fill_quad_image`]
+/// already clips off-canvas quads, exactly as it does for
+/// [`paint_tiled_background`]'s own negatively-phased edge tiles.
+///
 /// Clamped defensively so the result is never a negative- or zero-width/
 /// height rect regardless of what the caller passes (REL-REQ-5): each raw
-/// percentage is first clamped to `[0, 100_000]` (rejecting a negative
-/// value outright, unlike [`ImageCrop`]'s own deliberately-signed decal
-/// insets — `a:fillRect`'s own real-world authored values are never
-/// negative, and ECMA's `ST_Percentage` domain for this element is
-/// `[0, 100_000]`), then `x1`/`y1` is floored at `x0`/`y0` so an
+/// percentage is first clamped to `[-100_000, 100_000]`, bounding the
+/// destination rect at three times the canvas per axis, then `x1`/`y1` is floored at `x0`/`y0` so an
 /// individually-in-range-but-jointly-degenerate pair (`l + r >= 100_000`)
 /// collapses that axis to a single point (a zero-width paint, not an
 /// inverted or panicking one) rather than swapping the quad's own corners.
@@ -2052,7 +2528,7 @@ fn bg_fill_rect_quad(w: u32, h: u32, fill_rect: &BgFillRect) -> QuadPath {
     #[allow(clippy::cast_precision_loss)]
     let (w_f32, h_f32) = (w as f32, h as f32);
     #[allow(clippy::cast_precision_loss)]
-    let pct = |v: i32| v.clamp(0, 100_000) as f32 / 100_000.0;
+    let pct = |v: i32| v.clamp(-100_000, 100_000) as f32 / 100_000.0;
     let x0 = w_f32 * pct(fill_rect.l_pct1000);
     let y0 = h_f32 * pct(fill_rect.t_pct1000);
     let x1 = (w_f32 * (1.0 - pct(fill_rect.r_pct1000))).max(x0);
@@ -3305,6 +3781,144 @@ fn i64_to_f32(v: i64) -> Option<f32> {
 /// the color space matches every other shade in this engine.
 const SMILEY_EYE_DARKEN_LESS_SHADE: i64 = 62_500;
 
+/// ECMA-376 `ST_PathFillMode`'s four shading tiers — the `fill="lighten"`
+/// / `"lightenLess"` / `"darkenLess"` / `"darken"` attribute a preset's
+/// `<a:path>` may carry, which shades that sub-path relative to the
+/// shape's own resolved fill. `Norm` is the absent/`"norm"` case.
+///
+/// A general resolver rather than one bespoke shader per preset: `bevel`
+/// alone uses four of the five in a single shape, `can` uses `lighten`,
+/// and the rest of the 3-D-look preset family draws from the same set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PathShadeTier {
+    /// No shading — the shape's own fill, unmodified.
+    Norm,
+    /// `fill="lighten"`.
+    Lighten,
+    /// `fill="lightenLess"`.
+    LightenLess,
+    /// `fill="darkenLess"`.
+    DarkenLess,
+    /// `fill="darken"`.
+    Darken,
+}
+
+/// How far [`PathShadeTier::Lighten`] blends toward white, in percent.
+/// See [`path_shade_fill`] for the derivation of all four constants.
+const SHADE_LIGHTEN_PCT: i32 = 40;
+/// [`PathShadeTier::LightenLess`]'s blend toward white, in percent.
+const SHADE_LIGHTEN_LESS_PCT: i32 = 20;
+/// What fraction of each channel [`PathShadeTier::DarkenLess`] keeps.
+const SHADE_DARKEN_LESS_PCT: i32 = 80;
+/// What fraction of each channel [`PathShadeTier::Darken`] keeps.
+const SHADE_DARKEN_PCT: i32 = 60;
+
+/// Apply a [`PathShadeTier`] to a resolved fill.
+///
+/// **Disclosed: these four constants are measured, not quoted** — the
+/// same posture [`SMILEY_EYE_DARKEN_LESS_SHADE`]'s own doc comment takes,
+/// and for the same reason: ECMA-376 describes `ST_PathFillMode`'s tiers
+/// only qualitatively ("a lighter shade of the shape's fill colour") and
+/// gives no numeric factor anywhere in the standard.
+///
+/// Derived from a real PowerPoint 16.0 export of `Test_Examples/pptx/
+/// lo_sd_tdf114848.pptx` slide 6, whose `bevel` ("Bevel 15") exercises
+/// **four tiers against one flat base fill** and so pins the whole family
+/// from a single shape. Its face is `#C0504D` and PowerPoint paints the
+/// four bevel faces `#D99694` / `#CC7270` / `#9A403E` / `#733026`
+/// (block-averaged over 5x5 interior samples, all exactly flat, so no
+/// anti-aliasing contamination). Those fit, **in plain sRGB space**:
+///
+/// | tier          | model                    | max residual |
+/// |---------------|--------------------------|--------------|
+/// | `lighten`     | `c + (255-c)·40%`        | 0.2/255      |
+/// | `lightenLess` | `c + (255-c)·20%`        | 1.0/255      |
+/// | `darkenLess`  | `c · 80%`                | 0.4/255      |
+/// | `darken`      | `c · 60%`                | 0.2/255      |
+///
+/// **Two honest caveats.** First, `lightenLess`'s best least-squares fit
+/// is nearer `19.4%` than `20%`; the clean symmetric `20/40` pair is used
+/// because three of the four tiers land exactly on clean values, the
+/// residual is at most one 8-bit step, and fitting `19.4%` would be
+/// over-fitting a single shape. Second, this is **gamma-space**, unlike
+/// [`smiley_eye_fill`], which routes `darkenLess` through
+/// `xenon_layout::color`'s linear-light `Shade` op. Those two disagree by
+/// under `1/255` for that fixture's colour (linear `Shade(62500)` and
+/// sRGB `x0.80` both land on `#9A403E` within a step), which is why the
+/// existing constant's own measurement held — but they are not the same
+/// operation, and the measurement here says PowerPoint works in gamma
+/// space. `smiley_eye_fill` is left alone rather than churned on one
+/// fixture's evidence; flagged for a follow-up that measures a saturated
+/// colour, where the two models would visibly diverge.
+fn path_shade_fill(fill: Rgba8, tier: PathShadeTier) -> Rgba8 {
+    // Rounded integer math on 8-bit sRGB channels; no float on a
+    // colour-output path, same posture as every other shade here.
+    let scale = |c: u8, pct: i32| -> u8 {
+        u8::try_from((i32::from(c) * pct + 50) / 100).unwrap_or(255)
+    };
+    let toward_white = |c: u8, pct: i32| -> u8 {
+        let c = i32::from(c);
+        u8::try_from(c + ((255 - c) * pct + 50) / 100).unwrap_or(255)
+    };
+    let (r, g, b) = match tier {
+        PathShadeTier::Norm => return fill,
+        PathShadeTier::Lighten => (
+            toward_white(fill.r, SHADE_LIGHTEN_PCT),
+            toward_white(fill.g, SHADE_LIGHTEN_PCT),
+            toward_white(fill.b, SHADE_LIGHTEN_PCT),
+        ),
+        PathShadeTier::LightenLess => (
+            toward_white(fill.r, SHADE_LIGHTEN_LESS_PCT),
+            toward_white(fill.g, SHADE_LIGHTEN_LESS_PCT),
+            toward_white(fill.b, SHADE_LIGHTEN_LESS_PCT),
+        ),
+        PathShadeTier::DarkenLess => (
+            scale(fill.r, SHADE_DARKEN_LESS_PCT),
+            scale(fill.g, SHADE_DARKEN_LESS_PCT),
+            scale(fill.b, SHADE_DARKEN_LESS_PCT),
+        ),
+        PathShadeTier::Darken => (
+            scale(fill.r, SHADE_DARKEN_PCT),
+            scale(fill.g, SHADE_DARKEN_PCT),
+            scale(fill.b, SHADE_DARKEN_PCT),
+        ),
+    };
+    // Alpha is carried through untouched: these tiers are shades, and
+    // shading never changes coverage (the same trap `smiley_eye_fill`'s
+    // own doc comment records).
+    Rgba8 {
+        r,
+        g,
+        b,
+        a: fill.a,
+    }
+}
+
+/// [`path_shade_fill`] for a gradient-filled shape: the same tier applied
+/// to every stop, leaving positions and angle untouched.
+///
+/// Needed because a shaded sub-path inherits whatever fill the *shape*
+/// resolved, which is not always solid. `can`'s driving fixture is
+/// exactly that case — `lo_sd_tdf114848.pptx` slide 6's "Can 14" carries
+/// no `<a:spPr>` fill at all and picks up a vertical gradient from its
+/// theme style, so its `fill="lighten"` lid has to lighten a *gradient*.
+/// Confirmed against the export: PowerPoint paints that lid `#C3DC91`
+/// where the body gradient is `#9BC547` at the same height, and
+/// `lighten` of the latter is exactly the former.
+fn path_shade_gradient(gradient: &LinearGradient, tier: PathShadeTier) -> LinearGradient {
+    LinearGradient {
+        stops: gradient
+            .stops
+            .iter()
+            .map(|s| GradientStop {
+                color: path_shade_fill(s.color, tier),
+                ..*s
+            })
+            .collect(),
+        angle_60000ths: gradient.angle_60000ths,
+    }
+}
+
 /// `smileyFace`'s eye fill: the shape's own resolved fill, darkened per
 /// [`SMILEY_EYE_DARKEN_LESS_SHADE`]. The fill's own alpha is carried
 /// through unchanged — `darkenLess` is a *shade*, and shading never
@@ -4220,6 +4834,100 @@ mod tests {
     /// implementation -- it is not slack for a wrong constant: the
     /// neighbouring shade values (`60000`, `65000`) miss by 2-3 counts
     /// per channel and would fail this.
+    #[test]
+    /// The four shading tiers against the exact colours PowerPoint 16.0
+    /// paints on `lo_sd_tdf114848.pptx` slide 6's "Bevel 15", whose face
+    /// is `#C0504D`. These are the numbers `path_shade_fill`'s own doc
+    /// comment derives, transcribed here as the measured oracle — so a
+    /// later change to the factors has to argue with a real export
+    /// rather than with a formula.
+    #[test]
+    fn path_shade_tiers_match_the_real_powerpoint_exports_measured_bevel_faces() {
+        let face = Rgba8 {
+            r: 192,
+            g: 80,
+            b: 77,
+            a: 255,
+        };
+        // Measured, block-averaged over flat 5x5 interior samples.
+        for (tier, want, tol) in [
+            (PathShadeTier::Lighten, (217_u8, 150_u8, 148_u8), 1_i32),
+            (PathShadeTier::LightenLess, (204, 114, 112), 1),
+            (PathShadeTier::DarkenLess, (154, 64, 62), 1),
+            (PathShadeTier::Darken, (115, 48, 46), 1),
+        ] {
+            let got = path_shade_fill(face, tier);
+            for (ch, (g, w)) in [(got.r, want.0), (got.g, want.1), (got.b, want.2)]
+                .into_iter()
+                .enumerate()
+            {
+                assert!(
+                    (i32::from(g) - i32::from(w)).abs() <= tol,
+                    "{tier:?} channel {ch}: got {g}, PowerPoint paints {w}"
+                );
+            }
+            assert_eq!(got.a, 255, "{tier:?} must not touch alpha");
+        }
+        assert_eq!(
+            path_shade_fill(face, PathShadeTier::Norm),
+            face,
+            "Norm is the identity"
+        );
+    }
+
+    /// Shading must never change coverage — the trap `smiley_eye_fill`
+    /// already records, re-checked for the general resolver because a
+    /// semi-transparent bevel silently going opaque is easy to miss.
+    #[test]
+    fn path_shade_tiers_carry_alpha_through_untouched() {
+        let translucent = Rgba8 {
+            r: 200,
+            g: 100,
+            b: 50,
+            a: 96,
+        };
+        for tier in [
+            PathShadeTier::Lighten,
+            PathShadeTier::LightenLess,
+            PathShadeTier::DarkenLess,
+            PathShadeTier::Darken,
+            PathShadeTier::Norm,
+        ] {
+            assert_eq!(path_shade_fill(translucent, tier).a, 96, "{tier:?}");
+        }
+    }
+
+    /// The tiers must be strictly ordered light-to-dark on every channel,
+    /// which is the property that makes the bevel read as lit from one
+    /// side. Cheap, and it catches a swapped pair of constants that the
+    /// per-colour assertions above would still pass if both were wrong
+    /// in the same direction.
+    #[test]
+    fn path_shade_tiers_are_monotonic_from_lighten_to_darken() {
+        let base = Rgba8 {
+            r: 130,
+            g: 90,
+            b: 200,
+            a: 255,
+        };
+        let seq = [
+            PathShadeTier::Lighten,
+            PathShadeTier::LightenLess,
+            PathShadeTier::Norm,
+            PathShadeTier::DarkenLess,
+            PathShadeTier::Darken,
+        ]
+        .map(|t| path_shade_fill(base, t));
+        for w in seq.windows(2) {
+            assert!(
+                w[0].r > w[1].r && w[0].g > w[1].g && w[0].b > w[1].b,
+                "tiers must decrease monotonically: {:?} then {:?}",
+                w[0],
+                w[1]
+            );
+        }
+    }
+
     #[test]
     fn smiley_eye_fill_matches_the_real_powerpoint_exports_own_measured_eye_color() {
         let face = Rgba8 {
@@ -8476,6 +9184,66 @@ mod tests {
             "an undecodable images entry must fall back to the exact same \
              grid placeholder as having no images entry at all -- never \
              blank, and never a crash"
+        );
+    }
+
+    /// `a:fillRect` with NEGATIVE sides must produce a destination quad
+    /// that extends OUTSIDE the canvas -- the image scales up past the
+    /// edges and is cropped by them, rather than being squeezed to fit
+    /// inside. `l = r = -18000` is the real authored value on
+    /// `poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx` slide1's own
+    /// `p:bg`, and the 136%-wide, still-centred quad asserted here is
+    /// exactly the horizontal scale measured against PowerPoint's own
+    /// render of that slide.
+    #[test]
+    fn bg_fill_rect_quad_extends_outside_the_canvas_for_a_negative_outset() {
+        let quad = bg_fill_rect_quad(
+            1000,
+            500,
+            &BgFillRect {
+                l_pct1000: -18_000,
+                t_pct1000: 0,
+                r_pct1000: -18_000,
+                b_pct1000: 0,
+            },
+        );
+        let [(x0, y0), (x1, _), _, _] = quad.corners;
+        assert!((x0 - -180.0).abs() < 1e-3, "left edge outside the canvas: {x0}");
+        assert!((x1 - 1180.0).abs() < 1e-3, "right edge outside the canvas: {x1}");
+        assert!((y0 - 0.0).abs() < 1e-3, "no vertical outset authored: {y0}");
+        assert!(
+            ((x1 - x0) - 1360.0).abs() < 1e-3,
+            "136% of the canvas width, the measured scale: {}",
+            x1 - x0
+        );
+        assert!(
+            ((x0 + x1) / 2.0 - 500.0).abs() < 1e-3,
+            "a symmetric outset must stay centred on the canvas"
+        );
+    }
+
+    /// The magnitude bound still holds in the negative direction, and the
+    /// quad's corners stay correctly ordered (never inverted) for it --
+    /// REL-REQ-5 survives allowing the sign through.
+    #[test]
+    fn bg_fill_rect_quad_bounds_an_extreme_negative_outset_without_inverting() {
+        let quad = bg_fill_rect_quad(
+            100,
+            100,
+            &BgFillRect {
+                l_pct1000: i32::MIN,
+                t_pct1000: i32::MIN,
+                r_pct1000: i32::MIN,
+                b_pct1000: i32::MIN,
+            },
+        );
+        let [(x0, y0), (x1, _), _, (_, y1)] = quad.corners;
+        assert!((x0 - -100.0).abs() < 1e-3 && (x1 - 200.0).abs() < 1e-3);
+        assert!((y0 - -100.0).abs() < 1e-3 && (y1 - 200.0).abs() < 1e-3);
+        assert!(x1 > x0 && y1 > y0, "corners must never invert");
+        assert!(
+            (x1 - x0) <= 300.0 && (y1 - y0) <= 300.0,
+            "bounded at three times the canvas per axis"
         );
     }
 }

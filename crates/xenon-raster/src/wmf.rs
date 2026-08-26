@@ -746,8 +746,33 @@ pub fn decode_wmf(bytes: &[u8]) -> Option<ImagePaint> {
                 let pm = ensure_canvas(&mut canvas, &mut canvas_w, &mut canvas_h, dc.window_ext)?;
                 stroke_polyline(pm, canvas_w, canvas_h, &dc, &pts);
             }
-            0x0521 => {
-                // META_POLYPOLYGON
+            0x0538 => {
+                // META_POLYPOLYGON.
+                //
+                // **Corrected opcode.** This arm previously matched
+                // `0x0521`, which is `META_TEXTOUT`, not
+                // `META_POLYPOLYGON` (MS-WMF 2.3.3: `META_TEXTOUT =
+                // 0x0521`, `META_POLYPOLYGON = 0x0538`). The effect was
+                // that a real `META_TEXTOUT` had its parameters --
+                // `StringLength: i16`, the string bytes, then `YStart`,
+                // `XStart` -- fed to `read_poly_polygon` as a polygon
+                // count and point list. Usually that fails to validate
+                // and the file declines, which is correct by accident;
+                // but a string whose bytes happen to validate as a point
+                // list would have painted **garbage polygons**, which is
+                // exactly the confidently-wrong output this module's
+                // all-or-nothing contract exists to prevent.
+                //
+                // It also contradicted this module's own documented
+                // contract, which states that any `TEXTOUT`/`EXTTEXTOUT`
+                // record bails. With the opcode corrected, `0x0521` now
+                // falls through to the `_ => return None` arm and does
+                // exactly that.
+                //
+                // Latent, not observed: scanned every `.wmf` in
+                // `Test_Examples` -- `0x0521` occurs 0 times and `0x0538`
+                // 0 times -- which is why it survived. Pinned by
+                // `text_out_declines_and_is_not_parsed_as_polypolygon`.
                 if !dc.has_window {
                     return None;
                 }
@@ -1057,6 +1082,51 @@ mod tests {
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&body);
         assert_eq!(decode_wmf(&out), None, "a hatch brush style must bail, not approximate");
+    }
+
+    /// `META_TEXTOUT` (`0x0521`) must **decline**, which this module's
+    /// own contract has always claimed and the dispatch table did not
+    /// deliver: that opcode was matched as `META_POLYPOLYGON` (really
+    /// `0x0538`) and its parameters fed to `read_poly_polygon`.
+    ///
+    /// The payload here is chosen so the misparse would have *succeeded*
+    /// rather than failed safely — `StringLength = 2` reads as "2
+    /// polygons", followed by bytes that form a valid per-polygon count
+    /// list and point list. Under the old dispatch this painted real
+    /// polygons from string bytes; it must now return `None`.
+    #[test]
+    fn text_out_declines_and_is_not_parsed_as_polypolygon() {
+        let mut params = Vec::new();
+        params.extend_from_slice(&2i16.to_le_bytes()); // StringLength / "polygon count"
+        params.extend_from_slice(&3i16.to_le_bytes()); // would-be points in poly 1
+        params.extend_from_slice(&3i16.to_le_bytes()); // would-be points in poly 2
+        for v in [10i16, 10, 80, 10, 80, 80, 20, 20, 60, 20, 60, 60] {
+            params.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut recs: Vec<Vec<u8>> = Vec::new();
+        recs.push(record(0x020B, &pack_i16_pair(0, 0)));
+        recs.push(record(0x020C, &pack_i16_pair(100, 100)));
+        recs.push(record(0x02FC, &pack_brush(0, [10, 10, 10], 0)));
+        recs.push(record(0x012D, &(0u16).to_le_bytes()));
+        recs.push(record(0x0521, &params)); // META_TEXTOUT
+        recs.push(record(0x0000, &[]));
+        let mut body = Vec::new();
+        for r in &recs {
+            body.extend_from_slice(r);
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&9u16.to_le_bytes());
+        out.extend_from_slice(&0x0300u16.to_le_bytes());
+        out.extend_from_slice(&(((18 + body.len()) / 2) as u32).to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&body);
+        assert!(
+            decode_wmf(&out).is_none(),
+            "META_TEXTOUT must decline, not be misparsed as META_POLYPOLYGON"
+        );
     }
 
     #[test]
