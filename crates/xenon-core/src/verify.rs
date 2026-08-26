@@ -1560,6 +1560,60 @@ fn collect_contrast_runs(
 /// regardless (unlike collision/contrast, which skip an un-rected shape
 /// entirely because they need the rect to *compute* the finding itself,
 /// not merely to attach one).
+///
+/// **FONT-REQ-6's own "LR-REQ-29 score recorded" clause is not met by
+/// this detector — disclosed here, not silently.** `specs/spec16.tex:14`
+/// requires "exactly one `font-substitution` diagnostic per (face,
+/// fixture) with the LR-REQ-29 score recorded; absence = defect." No
+/// `score` field is written into the `detail` vec below, and none
+/// belongs in Appendix E's own closed field set for this class either
+/// (`appendix/appE.tex:352-353`: `requested`/`used`/`reason`/
+/// `metric_compatible`/`layout_affecting`/`codepoints[]`/`provenance` —
+/// no `score`, and that dictionary is documented normative/closed).
+/// Verified this round to be a real, two-part gap, not an oversight:
+///
+/// 1. **LR-REQ-29's own text disagrees with itself across specs.**
+///    `specs/spec16.tex:42` defines a concrete formula: "score =
+///    coverage of the run's script buckets (weight 4) + style/weight
+///    distance (2) + width distance (1) + declared-vs-inferred script
+///    match (1); ties by stable face id." `specs/spec04.tex:56` names
+///    the *same* requirement id with different numbers and a different
+///    tie-break: "weighted ranking 0.4/0.2/0.3/0.1 with FontSet-order
+///    tie-break". `0.4/0.2/0.3/0.1` does not renormalize to `4/2/1/1`
+///    (that vector renormalizes to `0.5/0.25/0.125/0.125`), and the two
+///    orderings disagree on which axis outweighs which (spec04's third
+///    slot outweighs its second; spec16's second outweighs its third) —
+///    two different formulas sharing one requirement id, not a rounding
+///    artifact of the same one.
+/// 2. **Even choosing one formula, this workspace cannot compute its
+///    largest term.** `crate::fonts`'s own module doc comment already
+///    names this precisely: LR-REQ-29's scorer "needs per-face cmap/
+///    script-coverage data this module has no way to compute without
+///    real font parsing" — reconfirmed by grep this round: nothing
+///    anywhere in this workspace builds a cmap union index, a
+///    script-coverage table, or a font width-class table for any face,
+///    bundled or embedded. That is the weight-4-of-8 (spec16) /
+///    plurality (spec04) term of either formula. More basically still:
+///    LR-REQ-29 scores a *ranked choice among fallback candidates*
+///    (LR-REQ-28 step 5, "script-ranked fallback" — also named
+///    not-implemented by that same module doc comment), while this
+///    detector's actual substitution source, [`typeface_substitution`]/
+///    [`family_for_typeface`], is a flat, single-candidate alias table
+///    with no ranking step at all — so "the LR-REQ-29 score" has no
+///    candidate set to rank even for the sub-terms (style/weight
+///    distance, declared-vs-inferred script match) that could, in
+///    principle, be computed from data this workspace already has:
+///    there is no second candidate for either to be a distance *from*.
+///
+/// Writing a placeholder number here (a constant, or a
+/// `metric_compatible`-derived proxy) would satisfy FONT-REQ-6's letter
+/// while fabricating the exact value it names — precisely the
+/// "never fabricate" failure mode [`typeface_substitution`]'s own doc
+/// comment already rejects for a different field on this same struct.
+/// Left undone, and named here against both conflicting spec passages,
+/// pending either a spec reconciliation to one formula or this
+/// workspace gaining real per-face cmap/script-coverage/width-class
+/// data and an actual ranked-fallback step to score.
 fn detect_font_substitution(
     tree: &ShapeTree,
     rects: &[ResolvedRect],
@@ -2515,6 +2569,49 @@ mod tests {
             vec![("family".to_string(), JsonValue::str("Calibri"))]
         );
         assert_eq!(report.skipped_detectors, vec!["overflow:not_implemented"]);
+    }
+
+    /// Locks the `font-substitution` `detail` dict to exactly Appendix
+    /// E's own currently-emitted closed field set
+    /// (`appendix/appE.tex:352-353`) -- guarding specifically against a
+    /// `score` (or any other) field being bolted on quietly. See
+    /// [`detect_font_substitution`]'s own doc comment, "FONT-REQ-6's own
+    /// 'LR-REQ-29 score recorded' clause is not met by this detector",
+    /// for the full, verified reason a score field does not belong here
+    /// yet: `specs/spec16.tex:14`'s "LR-REQ-29 score recorded" clause
+    /// names a value this workspace cannot honestly compute today (no
+    /// cmap/script-coverage/width-class data, no ranked-fallback
+    /// candidate set, and `specs/spec04.tex:56` disagrees with
+    /// `specs/spec16.tex:42` on what the formula even is). This test
+    /// exists so that "fix" is never a silent one-line addition of a
+    /// fabricated number: touching this assertion is the forcing
+    /// function that makes a future author read that doc comment first.
+    #[test]
+    fn font_substitution_detail_has_no_lr_req_29_score_field_yet() {
+        let bytes = corpus_pptx("ascii-text.pptx");
+        let report = verify_document(&bytes).expect("verify a real, well-formed fixture");
+        assert_eq!(report.diagnostics.len(), 1);
+        let d = &report.diagnostics[0];
+        assert_eq!(d.class, DiagnosticClass::FontSubstitution);
+        let detail = d
+            .detail
+            .as_ref()
+            .expect("font-substitution always carries detail");
+        let mut keys: Vec<&str> = detail.iter().map(|(k, _)| k.as_str()).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "layout_affecting",
+                "metric_compatible",
+                "reason",
+                "requested",
+                "used",
+            ],
+            "font-substitution detail field set changed -- if a `score` field \
+             was just added, first read `detect_font_substitution`'s own doc \
+             comment on why LR-REQ-29's score has never been safe to fabricate"
+        );
     }
 
     /// Real end-to-end proof, the shapeless multi-slide fixture: proves
