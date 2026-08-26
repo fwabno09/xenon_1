@@ -278,8 +278,15 @@
 //! own `reason` string -- see the `Oracles` construction below for the
 //! current honest count and what it deliberately excludes -- but
 //! stays `not_run`, never a fabricated `ran`);
-//! `fontset_fp` (still hardcoded `"unset"` -- no fontset-fingerprint
-//! computation exists anywhere in this workspace yet); the input
+//! `fontset_fp` is now the real FONT-REQ-1/LR-REQ-26 SHA-256 fingerprint
+//! of this engine's own canonical `engine-only` FontSet
+//! ([`crate::fonts::engine_only_fontset_fingerprint`]), not the
+//! long-hardcoded `"unset"` placeholder this doc comment used to claim
+//! was permanent ("no fontset-fingerprint computation exists anywhere in
+//! this workspace" -- true when first written, false since
+//! `xenon_core::fonts::FontSet::fingerprint` landed, and only corrected
+//! here); `tolerances_version` remains a genuinely separate, still-open
+//! SPEC-10 gap this change does not touch. The input
 //! document's real SHA-256 is now wired through via
 //! [`xenon_model::package::Package::input_sha256`] (IO-REQ-23's
 //! fingerprint, computed at open time); and A16
@@ -320,7 +327,7 @@ use xenon_xml::rawtree::RawTree;
 
 use crate::cancel::CancelToken;
 use crate::error::{map_package_error, XnError};
-use crate::fonts::{family_canonical_name, typeface_substitution};
+use crate::fonts::{engine_only_fontset_fingerprint, family_canonical_name, typeface_substitution};
 use crate::image::resolve_slide_images;
 use crate::json::{array_elements, object_fields, parse_string, skip_ws};
 use crate::presentation::{slide_order, slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU};
@@ -1512,9 +1519,11 @@ fn collect_contrast_runs(
 /// **Previously in [`UNIMPLEMENTED_CLASSES`] on a stale claim.** That
 /// list's own doc comment justified `FontSubstitution`'s absence by
 /// saying "no fontset-fingerprint/substitution computation exists
-/// anywhere in this workspace" — true of the FONT-A1 fingerprint
-/// (`DeterminismEnvelope::fontset_fp` is still hardcoded `"unset"`, and
-/// stays that way; this detector does not touch it) but not of
+/// anywhere in this workspace" — true of the FONT-A1 fingerprint at the
+/// time (`DeterminismEnvelope::fontset_fp` was hardcoded `"unset"`; this
+/// detector itself still does not touch it, that half closed separately
+/// via [`crate::fonts::engine_only_fontset_fingerprint`], wired into
+/// [`verify_package_cancellable`] below) but not of
 /// *substitution*: `crate::fonts::family_for_typeface` has been a real,
 /// wired-into-rendering substitution computation since `font-intake-003`,
 /// several rounds before that claim was last written. This detector
@@ -1767,11 +1776,13 @@ fn detect_placeholder_orphans(
 /// `unsupported_script` do -- checked once here, as a real fact about this
 /// crate's own dependency list, rather than re-derived per call.
 ///
-/// **`font-substitution` was here too, on a stale claim, until this
+/// **`font-substitution` was here too, on a stale claim, until a previous
 /// round.** The claim read "no fontset-fingerprint/substitution
 /// computation exists anywhere in this workspace" -- true of the FONT-A1
-/// fingerprint (`DeterminismEnvelope::fontset_fp`, still `"unset"`; that
-/// part of the claim still holds and is untouched by this round) but not
+/// fingerprint at the time (`DeterminismEnvelope::fontset_fp` was
+/// hardcoded `"unset"`; that half was untouched by that round and closed
+/// only later, by [`crate::fonts::engine_only_fontset_fingerprint`] and
+/// its call site in [`verify_package_cancellable`] below) but not
 /// of *substitution*: `crate::fonts::family_for_typeface` has been a real,
 /// wired-into-rendering substitution computation since `font-intake-003`,
 /// several rounds before this list's own doc comment was last written --
@@ -2382,7 +2393,11 @@ pub fn verify_package_cancellable(
         env!("CARGO_PKG_VERSION").to_string(),
         DeterminismEnvelope {
             engine: env!("CARGO_PKG_VERSION").to_string(),
-            fontset_fp: "unset".to_string(),
+            // FONT-REQ-1/LR-REQ-26: "Every conformance result records the
+            // FontSet fingerprint" -- the real SHA-256 fingerprint of this
+            // engine's own canonical `engine-only` FontSet, not the
+            // long-hardcoded "unset" placeholder this line used to carry.
+            fontset_fp: engine_only_fontset_fingerprint().to_string(),
             coverage_version: "0.1".to_string(),
             tolerances_version: "unset".to_string(),
         },
