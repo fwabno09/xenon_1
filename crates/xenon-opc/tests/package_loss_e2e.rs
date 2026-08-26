@@ -84,7 +84,8 @@ fn real_fixture_unedited_roundtrip_is_zero_silent_loss() {
     let original = fixture_bytes();
     let inventory = read_inventory(&original, &limits).expect("read_inventory");
     let rewritten =
-        reserialize_unedited(&original, &inventory.members, &limits).expect("reserialize");
+        reserialize_unedited(&original, &inventory.members, &limits, &inventory.comment)
+            .expect("reserialize");
 
     let report = detect_package_losses(
         &original,
@@ -346,8 +347,8 @@ fn real_fixture_content_type_rename_and_rel_add_are_named_semantically() {
 
     // No false positive: a byte-identical pair (the real, unedited
     // round-trip) must report neither new finding kind -- or anything else.
-    let unedited =
-        reserialize_unedited(&original, &inventory.members, &limits).expect("reserialize_unedited");
+    let unedited = reserialize_unedited(&original, &inventory.members, &limits, &inventory.comment)
+        .expect("reserialize_unedited");
     let clean_report =
         detect_package_losses(&original, &inventory, &unedited, &ChangeSet::new(), &limits)
             .expect("detect_package_losses");

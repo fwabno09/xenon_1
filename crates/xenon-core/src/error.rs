@@ -668,15 +668,16 @@ pub fn map_render_slide_error(stage: &str, e: &RenderSlideError) -> XnError {
 /// (SPEC-19's own stage vocabulary names `serialize.emit`/`serialize.zip`/
 /// `serialize.loss` for exactly this purpose), so both facts survive.
 ///
-/// The writer's own three variants — `TooManyMembers`, `NameTooLong`,
-/// `Requires64` — are genuine write-back failures with no other catalog
-/// home, and are App D row 9's "ZIP" clause verbatim. Note that all three
-/// are *format ceilings of this writer*, not corrupt input: a package that
-/// opened cleanly can still fail to write back if it needs ZIP64 output,
-/// which `xenon_opc::writer` does not implement (its own module doc says
-/// so). That combination is honest to surface as `E_SERIALIZE` — the
-/// engine really cannot produce bytes — rather than as `E_INTERNAL`, which
-/// would imply a defect rather than a documented unimplemented capability.
+/// The writer's own four variants — `TooManyMembers`, `NameTooLong`,
+/// `Requires64`, `CommentTooLong` — are genuine write-back failures with no
+/// other catalog home, and are App D row 9's "ZIP" clause verbatim. Note
+/// that all of them are *format ceilings of this writer*, not corrupt
+/// input: a package that opened cleanly can still fail to write back if it
+/// needs ZIP64 output, which `xenon_opc::writer` does not implement (its
+/// own module doc says so). That combination is honest to surface as
+/// `E_SERIALIZE` — the engine really cannot produce bytes — rather than as
+/// `E_INTERNAL`, which would imply a defect rather than a documented
+/// unimplemented capability.
 #[must_use]
 pub fn map_write_error(stage: &str, e: &WriteError) -> XnError {
     match e {
@@ -695,6 +696,17 @@ pub fn map_write_error(stage: &str, e: &WriteError) -> XnError {
             XnCode::Serialize,
             stage,
             format!("E_SERIALIZE: ZIP64 output required but not implemented: {detail}"),
+        ),
+        // Unreachable through `Engine::serialize` in practice — the
+        // comment it forwards comes from `container::read_inventory`'s own
+        // capture, already clamped to a declared `u16` length (see
+        // `WriteError::CommentTooLong`'s own doc comment) — but mapped for
+        // completeness, the same posture the other three writer-format-
+        // ceiling variants above already take.
+        WriteError::CommentTooLong { len } => XnError::new(
+            XnCode::Serialize,
+            stage,
+            format!("E_SERIALIZE: archive comment too long for a ZIP end-of-central-directory record ({len} bytes, max 65535)"),
         ),
         // A generic fallback for any caller that funnels
         // `reserialize_unedited_cancellable`'s result through this function

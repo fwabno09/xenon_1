@@ -2,8 +2,10 @@
 //! scan" and §"Container algorithms").
 //!
 //! Scope of this W2 slice: `read_inventory` produces the `PartInventory`
-//! (member names, methods, sizes, CRCs, offsets, quarantine flags) in
-//! central-directory order, gated by the IO-A2 step-1 declared-sum ceiling;
+//! (member names, methods, sizes, CRCs, offsets, quarantine flags, and the
+//! archive's own EOCD comment — SPEC-03 "ZIP writer settings (pinned
+//! table)": "original comment preserved on round-trip") in central-
+//! directory order, gated by the IO-A2 step-1 declared-sum ceiling;
 //! `read_member_bytes` consults the local header per entry (data offset
 //! only — the CD stays authoritative for names/sizes, SPEC-03 §"ZIP
 //! local-header vs central-directory discrepancies", with LH/CD
@@ -160,6 +162,14 @@ impl MemberEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartInventory {
     pub members: Vec<MemberEntry>,
+    /// The archive's own EOCD comment, captured verbatim (SPEC-03 "ZIP
+    /// writer settings (pinned table)": archive comment row, "original
+    /// comment preserved on round-trip"). Not a "part" — it has no OPC name
+    /// and IO-INV-4 does not promise container identity at all — but the
+    /// unedited round-trip writer already holds every other original byte
+    /// on hand, so dropping this one deliberately-pinned field would be
+    /// fidelity left on the table for free. Empty when the input had none.
+    pub comment: Vec<u8>,
 }
 
 impl PartInventory {
@@ -275,6 +285,13 @@ struct Eocd {
     entries_total: u64,
     cd_offset: u64,
     cd_size: u64,
+    /// The archive's own EOCD comment (SPEC-03 "ZIP writer settings (pinned
+    /// table)": "archive comment: none; original comment preserved on
+    /// round-trip"). Left empty by the constructors below and filled in by
+    /// [`scan_tail_for_eocd`] once a candidate is confirmed the winner —
+    /// see [`capture_eocd_comment`]'s own doc comment for why that single
+    /// call site is where this belongs.
+    comment: Vec<u8>,
 }
 
 /// Per-member byte access: consult the local header (data offset only —
@@ -542,7 +559,8 @@ fn scan_tail_for_eocd(bytes: &[u8], limits: &OpcLimits) -> Result<Eocd, Containe
     let mut pos = bytes.len() - EOCD_LEN;
     loop {
         if bytes[pos..pos + 4] == EOCD_SIG {
-            if let Some(eocd) = validate_eocd(bytes, pos)? {
+            if let Some(mut eocd) = validate_eocd(bytes, pos)? {
+                eocd.comment = capture_eocd_comment(bytes, pos);
                 return Ok(eocd);
             }
         }
@@ -551,6 +569,33 @@ fn scan_tail_for_eocd(bytes: &[u8], limits: &OpcLimits) -> Result<Eocd, Containe
         }
         pos -= 1;
     }
+}
+
+/// The classic EOCD record's own comment field, starting right after the
+/// fixed 22-byte record at `eocd_pos` (SPEC-03 "ZIP writer settings (pinned
+/// table)": "archive comment: none; original comment preserved on
+/// round-trip"). Present regardless of whether this EOCD needed the ZIP64
+/// locator/record — those precede the classic EOCD in the file, they never
+/// replace it, and the comment is a classic-EOCD-only concept (APPNOTE has
+/// no ZIP64 comment field).
+///
+/// The declared 16-bit length (offset 20 of the record) is trusted here —
+/// unlike the CD size/offset/entry-count fields elsewhere in this module,
+/// which are cross-checked for self-consistency before anything relies on
+/// them — because a comment length can never smuggle a resource-exhaustion
+/// amount of work: it is a `u16`, so at most 65,535 bytes, already far
+/// below every ceiling this reader enforces elsewhere (`OpcLimits::
+/// max_member_name_len` alone is 1,024, and a whole part's ceiling is
+/// measured in GiB). Clamped to whatever bytes are actually present so a
+/// truncated tail or an honestly-wrong length can never read past `bytes`'
+/// end (IO-REQ-15: never panic on any input, hostile or merely malformed).
+fn capture_eocd_comment(bytes: &[u8], eocd_pos: usize) -> Vec<u8> {
+    let rec = &bytes[eocd_pos..eocd_pos + EOCD_LEN];
+    let declared_len = u16_at(rec, 20) as usize;
+    let start = eocd_pos + EOCD_LEN;
+    let available = bytes.len().saturating_sub(start);
+    let len = declared_len.min(available);
+    bytes[start..start + len].to_vec()
 }
 
 /// Self-consistency check of one EOCD candidate at `pos`; resolves ZIP64
@@ -579,6 +624,7 @@ fn validate_eocd(bytes: &[u8], pos: usize) -> Result<Option<Eocd>, ContainerErro
         entries_total,
         cd_offset,
         cd_size,
+        comment: Vec::new(),
     }))
 }
 
@@ -615,6 +661,7 @@ fn read_zip64_eocd(bytes: &[u8], eocd_pos: usize) -> Result<Option<Eocd>, Contai
         entries_total,
         cd_offset,
         cd_size,
+        comment: Vec::new(),
     }))
 }
 
@@ -703,7 +750,10 @@ fn walk_central_directory(
         cursor = row_end;
     }
 
-    Ok(PartInventory { members })
+    Ok(PartInventory {
+        members,
+        comment: eocd.comment.clone(),
+    })
 }
 
 /// The `check(e.name)` step of IO-A5: names that must never act as part
