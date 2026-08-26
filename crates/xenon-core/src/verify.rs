@@ -1607,13 +1607,15 @@ fn collect_contrast_runs(
 ///
 /// Writing a placeholder number here (a constant, or a
 /// `metric_compatible`-derived proxy) would satisfy FONT-REQ-6's letter
-/// while fabricating the exact value it names — precisely the
-/// "never fabricate" failure mode [`typeface_substitution`]'s own doc
-/// comment already rejects for a different field on this same struct.
-/// Left undone, and named here against both conflicting spec passages,
-/// pending either a spec reconciliation to one formula or this
-/// workspace gaining real per-face cmap/script-coverage/width-class
-/// data and an actual ranked-fallback step to score.
+/// while fabricating the exact value it names — precisely the "never
+/// fabricate ... on adversarial input" REL-REQ-5 posture
+/// [`crate::fonts::family_for_typeface`]'s own doc comment already
+/// states for this same substitution pipeline, applied here to a score
+/// instead of a family name. Left undone, and named here against both
+/// conflicting spec passages, pending either a spec reconciliation to
+/// one formula or this workspace gaining real per-face cmap/
+/// script-coverage/width-class data and an actual ranked-fallback step
+/// to score.
 fn detect_font_substitution(
     tree: &ShapeTree,
     rects: &[ResolvedRect],
