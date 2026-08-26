@@ -470,7 +470,129 @@ pub fn known_symbol_font_bullet_glyph_substitute(typeface: &str, ch: char) -> Op
     }
     match ch {
         '\u{00A7}' => Some('\u{25AA}'), // BLACK SMALL SQUARE
-        '\u{00D8}' => Some('\u{003E}'), // GREATER-THAN SIGN
+        _ => None,
+    }
+}
+
+/// `Wingdings` raw byte `0xD8`'s own mark, as geometry: the solid dart
+/// with a concave back and a lighted upper facet that Unicode later
+/// standardized as U+27A2 THREE-D TOP-LIGHTED RIGHTWARDS ARROWHEAD.
+///
+/// **Frame**: `1/`[`xenon_raster::backend::SYMBOL_BULLET_UNITS_PER_EM`] of an em, `x` right from
+/// the pen origin, `y` up from the baseline — see [`SymbolBulletOutline`].
+///
+/// **Where these numbers come from**: PowerPoint's own pixels. Every
+/// vertex below is a least-squares read of the antialiased edges of the
+/// real bullet in `ppt_png_multi/poi_aptia_s3.png` (`Test_Examples/pptx/
+/// poi_aptia.pptx` slide 3, rendered by PowerPoint 16.0), whose ink
+/// occupies `x = 161.4..178.8`, `y = 188.0..208.1` on a text baseline at
+/// `y ≈ 208.4`, i.e. `17.4 x 20.1` px against that line's own `≈ 27.9` px
+/// em. Reduced to em fractions that is: back edge `0.085` em right of the
+/// pen origin, tip `0.710`, notch `0.294`, half-height `0.361` above the
+/// baseline and the same again to the top corner — the values tabulated
+/// below. The silhouette is exactly symmetric about its own midline in
+/// those pixels (row `198-k` and row `198+k` share one span for every
+/// `k <= 10`), which is what fixes the tip's vertical position without
+/// having to trust any single row's antialiasing.
+///
+/// **Independent cross-check.** A real `wingding.ttf` reaches this same
+/// glyph (`uniF0D8`) from the authored `U+00D8` through its own legacy
+/// `(1,0)` cmap; its outline — read only to confirm this measurement, not
+/// to source it — is a 4-vertex silhouette and a 3-vertex counter on the
+/// same 2048-unit em, and every value agrees with the pixel fit to within
+/// `5` units (`0.25%` of an em): width `1282` vs `1280`, height `1480` vs
+/// `1480`, notch depth `428` vs `428`. Two independent measurements of
+/// the same shape agreeing that closely is also the proof that PowerPoint
+/// paints this bullet **literally**, with no PowerPoint-side bullet
+/// remap in between.
+///
+/// **Why the upper facet is a hole and not just thin ink.** The pixels
+/// settle it: at `y = 194` the ground truth has ink at `x ≈ 165.3` and
+/// again at `x ≈ 171.8` with *paper* (luminance `> 230`) in between, and
+/// the same two-run signature repeats on every row from `192` to `197`.
+/// Above the midline the mark is a hairline outline; below it, one solid
+/// wedge. The whole-bbox fill fraction of `0.20` is the sum of those two
+/// facts, not evidence of a hollow shape overall — nearly all of that ink
+/// is the solid lower wedge.
+const WINGDINGS_RIGHT_ARROWHEAD_CONTOURS: &[&[(i32, i32)]] = &[
+    // The silhouette, counter-clockwise in this y-up frame: back-bottom
+    // corner, tip, back-top corner, then the concave notch that makes it
+    // a dart rather than a triangle.
+    &[(174, 0), (1454, 740), (174, 1480), (602, 740)],
+    // The lighted upper facet, wound clockwise so nonzero winding leaves
+    // it unpainted. It is that facet inset by `49` units (`0.024` em)
+    // from its two slanted edges and left flush with the midline — the
+    // measured hairline is `≈ 0.5` px perpendicular at this fixture's
+    // `≈ 27.9` px em, and there is no seam at all between the two facets
+    // in the ground truth, which is exactly what "flush with the midline"
+    // reproduces.
+    &[(1357, 740), (657, 740), (306, 1348)],
+];
+
+/// [`WINGDINGS_RIGHT_ARROWHEAD_CONTOURS`] as a paintable outline.
+pub static WINGDINGS_RIGHT_ARROWHEAD: SymbolBulletOutline = SymbolBulletOutline {
+    contours: WINGDINGS_RIGHT_ARROWHEAD_CONTOURS,
+    // Ink width plus a matching right sidebearing. Inert today (a bullet
+    // mark is emitted on a synthetic line of its own with nothing after
+    // it) — see [`SymbolBulletOutline::advance`].
+    advance: 1628,
+};
+
+/// One `a:buChar` bullet mark, drawn as **geometry** rather than fetched
+/// from a font — for the marks whose `a:buFont` names a symbol face this
+/// engine bundles no file for.
+///
+/// **Why this exists at all, and why the obvious cheaper fix was
+/// abandoned.** This crate bundles four Croscore text families and no
+/// legacy symbol font (see [`crate`]'s own module doc comment for the
+/// licensing/ARCH-REQ-9 account), so a `<a:buFont typeface="Wingdings"/>`
+/// mark has no glyph to fetch. The previous attempt at that gap
+/// *substituted the nearest bundled codepoint*, chosen by rasterizing
+/// every glyph in all four bundled faces and scoring each by IoU against
+/// PowerPoint's own bullet bitmap. For `Wingdings 0xD8` the winner was
+/// `U+003E` GREATER-THAN SIGN at `0.507`, against `0.195` for painting
+/// the authored `U+00D8` literally — a real 2.6x improvement and still a
+/// thin chevron where PowerPoint draws a solid dart. That approach is
+/// exhausted rather than untried: **no bundled text face contains these
+/// shapes**, so the ceiling is set by the search space, not by the search.
+///
+/// Painting the mark as a path has no such ceiling. These are simple
+/// polygons; this engine already rasterizes far harder geometry for
+/// `a:custGeom`, and a path is resolution-independent, so one table entry
+/// is correct at every font size instead of at one.
+///
+/// **What this table is NOT.** It is not a Wingdings/Wingdings 2/
+/// Wingdings 3/Webdings/Symbol codepoint map, and it cannot become one by
+/// adding rows faster. A corpus census (`Test_Examples/pptx`, 185 decks)
+/// finds symbol-font `a:buChar` in **29 fixtures, 554 occurrences, 26
+/// distinct (typeface, codepoint) pairs**. Knowing that a codepoint is
+/// PUA-shifted (`U+F0NN` = raw byte `0xNN` through the symbol font's own
+/// `(3,0)` cmap) tells you the *encoding* and nothing whatever about the
+/// *shape*: only the real symbol font, or a rendering of it, says which
+/// glyph `0xNN` draws. **Every entry here is therefore a measured
+/// reproduction of one specific glyph, and generalizes to no other.**
+/// Closing the remaining pairs wholesale is a font-intake decision
+/// (ARCH-REQ-9), not more rows in this function.
+///
+/// **Both encodings of the same byte resolve to the same entry.** A deck
+/// may author the raw byte (`U+00D8`, the legacy GDI convention this
+/// fixture uses) or its PUA-shifted twin (`U+F0D8`); they name one glyph
+/// in one font, so they share one row rather than risking two rows
+/// drifting apart.
+#[must_use]
+pub fn known_symbol_font_bullet_outline(
+    typeface: &str,
+    ch: char,
+) -> Option<&'static SymbolBulletOutline> {
+    if !typeface.trim_ascii().eq_ignore_ascii_case("Wingdings") {
+        return None;
+    }
+    match ch {
+        // Wingdings raw byte 0xD8 (and its PUA twin) — the right-pointing
+        // dart. `Test_Examples/pptx/poi_aptia.pptx` slide 3 and 23 more
+        // occurrences across `lo_sd_tdf106638` and
+        // `poi_aascu.org_workarea_downloadasset.aspx_id=5864`.
+        '\u{00D8}' | '\u{F0D8}' => Some(&WINGDINGS_RIGHT_ARROWHEAD),
         _ => None,
     }
 }
@@ -700,6 +822,8 @@ pub fn host_face(typeface: &str, bold: bool, italic: bool) -> Option<&'static [u
 // ================= FontSet construction (LR-REQ-24..30) =================
 
 use std::borrow::Cow;
+
+use xenon_raster::backend::SymbolBulletOutline;
 
 use sha2::{Digest, Sha256};
 
@@ -1410,43 +1534,145 @@ mod tests {
     }
 
     #[test]
-    fn known_symbol_font_bullet_glyph_substitute_maps_wingdings_o_slash_to_greater_than_sign() {
-        // poi_aptia.pptx slide3's own raw byte 0xD8. The expected value is
-        // NOT taken from this engine's own output: it is the codepoint
-        // whose Carlito glyph best matches the REAL PowerPoint bullet ink
-        // measured out of ppt_png_multi/poi_aptia_s3.png (IoU 0.507,
-        // against 0.195 for the unsubstituted literal). See the function's
-        // doc comment for the full measurement.
+    fn the_o_slash_bullet_is_drawn_as_geometry_and_no_longer_substituted_from_a_text_font() {
+        // The two mechanisms must not both answer for one mark: a
+        // substituted `>` painted underneath a drawn dart would be a
+        // silent double-paint, and `>` is exactly the answer this change
+        // replaces (measured IoU 0.507 against PowerPoint's own bullet,
+        // against 0.925 for the drawn path -- see the outline's own doc
+        // comment).
         assert_eq!(
             known_symbol_font_bullet_glyph_substitute("Wingdings", '\u{00D8}'),
-            Some('\u{003E}')
+            None
+        );
+        assert_eq!(
+            known_symbol_font_bullet_outline("Wingdings", '\u{00D8}'),
+            Some(&WINGDINGS_RIGHT_ARROWHEAD)
         );
     }
 
     #[test]
-    fn known_symbol_font_bullet_glyph_substitute_keeps_both_confirmed_entries_distinct() {
-        // Adding the second entry must not have collapsed the first.
+    fn the_o_slash_bullets_two_encodings_resolve_to_one_outline() {
+        // The raw byte and its PUA-shifted twin name the same glyph in
+        // the same font; two rows for them could drift apart.
         assert_eq!(
-            known_symbol_font_bullet_glyph_substitute("Wingdings", '\u{00A7}'),
-            Some('\u{25AA}')
-        );
-        assert_eq!(
-            known_symbol_font_bullet_glyph_substitute("Wingdings", '\u{00D8}'),
-            Some('\u{003E}')
+            known_symbol_font_bullet_outline("Wingdings", '\u{F0D8}'),
+            known_symbol_font_bullet_outline("Wingdings", '\u{00D8}')
         );
     }
 
     #[test]
-    fn known_symbol_font_bullet_glyph_substitute_none_for_the_o_slash_under_another_typeface() {
+    fn known_symbol_font_bullet_outline_none_for_the_o_slash_under_another_typeface() {
         // U+00D8 is a perfectly ordinary letter outside a symbol font --
-        // substituting it there would corrupt real text.
-        assert_eq!(
-            known_symbol_font_bullet_glyph_substitute("Calibri", '\u{00D8}'),
-            None
+        // drawing an arrowhead for it there would corrupt real text. Same
+        // guard the substitution table has always carried.
+        assert!(known_symbol_font_bullet_outline("Calibri", '\u{00D8}').is_none());
+        assert!(known_symbol_font_bullet_outline("Wingdings 2", '\u{00D8}').is_none());
+        assert!(known_symbol_font_bullet_glyph_substitute("Calibri", '\u{00D8}').is_none());
+    }
+
+    #[test]
+    fn known_symbol_font_bullet_outline_is_case_and_whitespace_insensitive_like_its_sibling() {
+        assert!(known_symbol_font_bullet_outline("WINGDINGS", '\u{00D8}').is_some());
+        assert!(known_symbol_font_bullet_outline("  wingdings  ", '\u{00D8}').is_some());
+    }
+
+    #[test]
+    fn known_symbol_font_bullet_outline_none_for_a_char_with_no_measured_entry() {
+        // The table answers for measured glyphs only -- it is not, and
+        // must never quietly become, a symbol-font codepoint mapping.
+        assert!(known_symbol_font_bullet_outline("Wingdings", '\u{00A7}').is_none());
+        assert!(known_symbol_font_bullet_outline("Wingdings", '\u{272D}').is_none());
+        assert!(known_symbol_font_bullet_outline("Wingdings", 'A').is_none());
+    }
+
+    #[test]
+    fn the_drawn_o_slash_arrowhead_reproduces_the_proportions_measured_off_powerpoint() {
+        // Every expected number here is read from PowerPoint's OWN render
+        // (ppt_png_multi/poi_aptia_s3.png), never from this engine's:
+        // that bullet's ink is 17.4 x 20.1 px on a ~27.9 px em, i.e.
+        // aspect 0.866, with its concave notch 5.8 px (0.33 of the width)
+        // in from the back edge and its widest row exactly halfway down.
+        let outer = WINGDINGS_RIGHT_ARROWHEAD.contours[0];
+        let (min_x, max_x) = (
+            outer.iter().map(|p| p.0).min().unwrap(),
+            outer.iter().map(|p| p.0).max().unwrap(),
+        );
+        let (min_y, max_y) = (
+            outer.iter().map(|p| p.1).min().unwrap(),
+            outer.iter().map(|p| p.1).max().unwrap(),
+        );
+        let (w, h) = (f64::from(max_x - min_x), f64::from(max_y - min_y));
+        assert!(
+            (w / h - 0.866).abs() < 0.01,
+            "aspect {:.3}, PowerPoint's own bullet measures 0.866",
+            w / h
         );
         assert_eq!(
-            known_symbol_font_bullet_glyph_substitute("Wingdings 2", '\u{00D8}'),
-            None
+            min_y, 0,
+            "the mark sits ON the baseline: PowerPoint's ink bottom is \
+             within half a pixel of that line's own baseline"
+        );
+        // The notch: the one x that is neither the back edge nor the tip.
+        let notch = outer
+            .iter()
+            .map(|p| p.0)
+            .find(|&x| x != min_x && x != max_x)
+            .expect("a dart has a notch; a plain triangle would not");
+        assert!(
+            (f64::from(notch - min_x) / w - 0.334).abs() < 0.02,
+            "notch depth {:.3} of the width; measured 0.33",
+            f64::from(notch - min_x) / w
+        );
+        // Vertical symmetry about the tip, which is what pins the tip's
+        // own height: in the ground truth, row 198-k and row 198+k carry
+        // the same ink span for every k up to 10.
+        let tip_y = outer
+            .iter()
+            .find(|p| p.0 == max_x)
+            .expect("the tip is the rightmost vertex")
+            .1;
+        assert_eq!(tip_y * 2, max_y, "the tip sits exactly at mid-height");
+    }
+
+    #[test]
+    fn the_drawn_o_slash_arrowheads_lighted_facet_is_a_real_hole() {
+        // PowerPoint's own pixels: from row 192 to row 197 the mark has
+        // TWO ink runs per row with paper between them -- an upper facet
+        // that is outlined, not filled. Under nonzero winding that only
+        // comes out as a hole if the two contours wind opposite ways, so
+        // this test measures the winding rather than trusting the vertex
+        // order to look right.
+        fn double_area(c: &[(i32, i32)]) -> i64 {
+            (0..c.len())
+                .map(|i| {
+                    let (x0, y0) = c[i];
+                    let (x1, y1) = c[(i + 1) % c.len()];
+                    i64::from(x0) * i64::from(y1) - i64::from(x1) * i64::from(y0)
+                })
+                .sum()
+        }
+        let cs = WINGDINGS_RIGHT_ARROWHEAD.contours;
+        assert_eq!(cs.len(), 2, "silhouette plus one counter");
+        assert!(
+            double_area(cs[0]).signum() != double_area(cs[1]).signum(),
+            "silhouette {} and counter {} wind the same way, so the \
+             lighted facet would paint solid",
+            double_area(cs[0]),
+            double_area(cs[1])
+        );
+        // Flush with the midline, not inset from it: the ground truth has
+        // no seam at all between the lighted facet and the solid wedge.
+        let mid = WINGDINGS_RIGHT_ARROWHEAD.contours[0]
+            .iter()
+            .map(|p| p.1)
+            .max()
+            .unwrap()
+            / 2;
+        assert_eq!(
+            cs[1].iter().filter(|p| p.1 == mid).count(),
+            2,
+            "two of the counter's vertices must sit on the midline itself"
         );
     }
 

@@ -45,7 +45,8 @@ use crate::chart::{
 };
 use crate::diagram::{resolve_slide_diagrams, ResolvedDiagramShape};
 use crate::fonts::{
-    family_for_typeface, host_face, known_symbol_font_bullet_glyph_substitute, resolve_face,
+    family_for_typeface, host_face, known_symbol_font_bullet_glyph_substitute,
+    known_symbol_font_bullet_outline, resolve_face,
     FontFamily, CARLITO_REGULAR,
 };
 use crate::image::{
@@ -2909,6 +2910,7 @@ fn table_cell_paint_additions(
                                 // whole construction already takes for
                                 // bold/italic/underline/strike.
                                 shadow: None,
+                                symbol_bullet: None,
                             },
                         ));
                     }
@@ -3192,6 +3194,7 @@ fn diagram_paint_additions(
                             // table_cell_paint_additions's own identical
                             // construction just above.
                             shadow: None,
+                            symbol_bullet: None,
                         },
                     ));
                 }
@@ -4064,6 +4067,7 @@ impl ChartPaintCtx<'_> {
                 line_top_offset_emu: 0,
                 glyphs,
                 shadow: None,
+                symbol_bullet: None,
             },
         ));
         id
@@ -5991,22 +5995,63 @@ fn build_glyph_runs(
         // *different* codepoint at that point would instead risk asking a
         // real legacy symbol font for a modern Unicode punctuation glyph
         // (U+25AA) it was never authored to contain.
-        let bullet_glyph_text = if host_bullet_font_bytes.is_none() {
-            pb.font_typeface.as_deref().map_or_else(
-                || glyph.clone(),
-                |tf| {
-                    glyph
-                        .chars()
-                        .map(|c| known_symbol_font_bullet_glyph_substitute(tf, c).unwrap_or(c))
-                        .collect::<String>()
-                },
-            )
+        // A mark this engine can DRAW rather than fetch. Gated exactly
+        // like the substitution below, and for the same reason: once a
+        // real symbol-encoded face genuinely is in hand, that face's own
+        // glyph is the better answer than any reproduction of it.
+        // `crate::fonts::known_symbol_font_bullet_outline`'s own doc
+        // comment carries the measurement, and states plainly that it is
+        // a per-glyph table and not a symbol-font codepoint mapping.
+        let bullet_outline = if host_bullet_font_bytes.is_none() {
+            pb.font_typeface.as_deref().and_then(|tf| {
+                let mut chars = glyph.chars();
+                // A multi-character `a:buChar` is not one mark, so it is
+                // not something a single drawn outline can stand in for.
+                match (chars.next(), chars.next()) {
+                    (Some(ch), None) => known_symbol_font_bullet_outline(tf, ch),
+                    _ => None,
+                }
+            })
         } else {
-            glyph.clone()
+            None
         };
-        let Some(glyphs) = reshape_glyphs(&bullet_glyph_text, bullet_sz_centipt, bullet_font_bytes)
-        else {
-            continue;
+        let glyphs = if let Some(outline) = bullet_outline {
+            // The drawn mark carries its own advance, so nothing is
+            // shaped for it -- there is no font to shape it against.
+            // `glyph_id` is never looked up when `symbol_bullet` is set
+            // (`xenon_raster::render::paint_glyph_run`), but one entry
+            // still exists so the pen bookkeeping there stays uniform
+            // with every other run.
+            vec![xenon_layout::shape::ShapedGlyphEmu {
+                glyph_id: 0,
+                x_advance: round_emu(
+                    i128::from(outline.advance) * i128::from(bullet_sz_emu),
+                    i128::from(xenon_raster::backend::SYMBOL_BULLET_UNITS_PER_EM),
+                ),
+                y_advance: 0,
+                x_offset: 0,
+                y_offset: 0,
+            }]
+        } else {
+            let bullet_glyph_text = if host_bullet_font_bytes.is_none() {
+                pb.font_typeface.as_deref().map_or_else(
+                    || glyph.clone(),
+                    |tf| {
+                        glyph
+                            .chars()
+                            .map(|c| known_symbol_font_bullet_glyph_substitute(tf, c).unwrap_or(c))
+                            .collect::<String>()
+                    },
+                )
+            } else {
+                glyph.clone()
+            };
+            let Some(shaped) =
+                reshape_glyphs(&bullet_glyph_text, bullet_sz_centipt, bullet_font_bytes)
+            else {
+                continue;
+            };
+            shaped
         };
         // A `line_index` that cannot collide with any real entry already
         // in `out` for this shape, nor with an earlier bullet just
@@ -6092,6 +6137,7 @@ fn build_glyph_runs(
                 // every other per-run rich-text property (it hardcodes
                 // `bold`/`italic`/underline/strike too).
                 shadow: None,
+                symbol_bullet: bullet_outline,
             },
         ));
     }
@@ -6711,6 +6757,7 @@ fn wrap_single_run_paragraph(
                     line_top_offset_emu: 0,
                     glyphs: glyphs_emu,
                     shadow: run.shadow.map(resolved_shadow_to_paint),
+                    symbol_bullet: None,
                 },
             ));
         }
@@ -6923,6 +6970,7 @@ fn wrap_multi_run_paragraph(
                         line_top_offset_emu: 0,
                         glyphs: glyphs_emu,
                         shadow: run.shadow.map(resolved_shadow_to_paint),
+                        symbol_bullet: None,
                     },
                 ));
             }
@@ -7137,6 +7185,7 @@ fn text_run_to_glyph_run(
             line_top_offset_emu: 0,
             glyphs: glyphs_emu,
             shadow: run.shadow.map(resolved_shadow_to_paint),
+            symbol_bullet: None,
         },
     )
 }
@@ -9986,13 +10035,13 @@ mod build_glyph_runs_wrapping_tests {
     }
 
     #[test]
-    fn build_glyph_runs_substitutes_the_wingdings_o_slash_raw_byte_bullet_as_a_right_pointing_mark(
-    ) {
+    fn build_glyph_runs_draws_the_wingdings_o_slash_raw_byte_bullet_instead_of_shaping_a_glyph() {
         // poi_aptia.pptx slide3's own raw byte 0xD8 under a:buFont
-        // typeface="Wingdings". Real PowerPoint paints a small right-
-        // pointing arrowhead there (measured off the ground-truth render,
-        // see crate::fonts::known_symbol_font_bullet_glyph_substitute);
-        // the bundled-only path was painting a literal slashed oval.
+        // typeface="Wingdings". Real PowerPoint paints a solid dart with
+        // a lighted upper facet there; no bundled text face contains that
+        // shape, so this engine draws it (crate::fonts::
+        // known_symbol_font_bullet_outline, whose own doc comment carries
+        // the measurement off PowerPoint's own render).
         let shape_id = ObjectId::from_key("bullet_wingdings_oslash#1");
         let sz_centipt = 1800;
         let run = run_with_text(shape_id, 0, 0, "Bulleted text", sz_centipt);
@@ -10010,23 +10059,34 @@ mod build_glyph_runs_wrapping_tests {
         assert_eq!(glyph_runs.len(), 2, "{glyph_runs:?}");
         let bullet = &glyph_runs[1].1;
         assert_eq!(
-            bullet.font_bytes,
-            Some(CARLITO_REGULAR),
-            "no bundled Wingdings face exists and the host-font tier is \
-             disabled by default in this test process: {bullet:?}"
+            bullet.symbol_bullet,
+            Some(&crate::fonts::WINGDINGS_RIGHT_ARROWHEAD),
+            "the mark must be carried as geometry, not left to a font \
+             lookup with no glyph to find: {bullet:?}"
         );
+        // Neither the literal nor the codepoint the previous, measured-
+        // but-not-good-enough substitution chose may still be shaped
+        // here: painting either one *underneath* the drawn dart would be
+        // a silent double-paint.
+        for rejected in ["\u{00D8}", "\u{003E}"] {
+            assert_ne!(
+                bullet.glyphs,
+                shape_glyphs_emu(rejected, sz_centipt, CARLITO_REGULAR),
+                "{rejected:?} must no longer be shaped for this bullet: {bullet:?}"
+            );
+        }
+        // One entry, carrying the drawn mark's own advance, so the pen
+        // bookkeeping in paint_glyph_run stays uniform across run kinds.
+        assert_eq!(bullet.glyphs.len(), 1, "{bullet:?}");
         assert_eq!(
-            bullet.glyphs,
-            shape_glyphs_emu("\u{003E}", sz_centipt, CARLITO_REGULAR),
-            "the raw byte U+00D8 authored under a:buFont typeface=\"Wingdings\" \
-             must shape as the right-pointing U+003E against the fallback \
-             Carlito face: {bullet:?}"
-        );
-        assert_ne!(
-            bullet.glyphs,
-            shape_glyphs_emu("\u{00D8}", sz_centipt, CARLITO_REGULAR),
-            "must not still be the old buggy literal LATIN CAPITAL LETTER O \
-             WITH STROKE glyph: {bullet:?}"
+            bullet.glyphs[0].x_advance,
+            round_emu(
+                i128::from(crate::fonts::WINGDINGS_RIGHT_ARROWHEAD.advance)
+                    * i128::from(sz_centipt)
+                    * 127,
+                i128::from(xenon_raster::backend::SYMBOL_BULLET_UNITS_PER_EM),
+            ),
+            "{bullet:?}"
         );
     }
 
@@ -10226,6 +10286,7 @@ mod justify_line_tests {
                 line_top_offset_emu: 0,
                 glyphs,
                 shadow: None,
+                symbol_bullet: None,
             },
         )
     }

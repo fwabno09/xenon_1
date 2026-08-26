@@ -353,6 +353,69 @@ pub struct GlyphRunPaint {
     /// shapes. `None` paints nothing extra, byte-identical to this type's
     /// pre-shadow behavior.
     pub shadow: Option<ShadowPaint>,
+    /// A **synthesized** outline to paint for this run's glyphs instead of
+    /// asking [`Self::font_bytes`] for them
+    /// ([`SymbolBulletOutline`] — one `a:buChar` bullet whose `a:buFont`
+    /// names a symbol font this engine bundles no file for, drawn as
+    /// geometry). `None` — every ordinary text run, and every bullet whose
+    /// mark a real bundled glyph already covers — paints exactly as this
+    /// type always has, byte-identical.
+    ///
+    /// Set on the **run**, not the glyph, because that is the granularity
+    /// the decision is actually made at: `xenon_core::render::
+    /// build_glyph_runs` emits one whole `GlyphRunPaint` per bullet mark,
+    /// so a run either *is* a synthesized symbol bullet or is not.
+    /// [`Self::glyphs`] still carries one entry (advance bookkeeping stays
+    /// uniform with every other run); its `glyph_id` is not looked up.
+    pub symbol_bullet: Option<&'static SymbolBulletOutline>,
+}
+
+/// The em-square denominator [`SymbolBulletOutline`]'s coordinates are
+/// expressed in — the same 2048 units/em a TrueType `head.unitsPerEm`
+/// conventionally uses, so an outline measured against a real symbol
+/// font's own units transfers across without rescaling, and so the values
+/// stay exact integers (LR-INV-2 determinism, and what lets
+/// [`GlyphRunPaint`] keep deriving [`Eq`]).
+pub const SYMBOL_BULLET_UNITS_PER_EM: i32 = 2048;
+
+/// One synthesized bullet mark's own outline, in em-normalized glyph
+/// space — the geometry this engine paints in place of a symbol-font
+/// glyph it has no font file for.
+///
+/// **Coordinate frame**, identical to a TrueType glyph's own: `x` runs
+/// right from the run's pen origin, `y` runs **up** from the text
+/// baseline, and both are in `1/`[`SYMBOL_BULLET_UNITS_PER_EM`] of an em.
+/// `crate::render::symbol_bullet_path_at` is what maps this onto device
+/// pixels at the run's own `ppem`, so one outline serves every font size
+/// without a second set of numbers.
+///
+/// **Straight-line contours only.** Every mark this is used for so far is
+/// a polygon (an arrowhead, a square); a future curved one would want a
+/// segment enum here rather than a point list, and that is a deliberate
+/// "add it when a real mark needs it" limit, not an oversight.
+///
+/// **Nonzero winding**, matching [`GlyphPath`]'s own fill rule: a hole
+/// (`crate::render`'s `fill_glyph_path` fills with
+/// `tiny_skia::FillRule::Winding`) must be wound **opposite** to the
+/// contour that encloses it, exactly as a real font's counters are. Each
+/// contour is closed implicitly — do not repeat the first point.
+///
+/// **This type is a vehicle, not a mapping.** It carries one *measured*
+/// reproduction of one specific glyph. It does not, and cannot, tell any
+/// caller what glyph an arbitrary symbol-font codepoint denotes — see
+/// `xenon_core::fonts::known_symbol_font_bullet_outline`'s own doc
+/// comment for that limit stated at the table itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SymbolBulletOutline {
+    /// The closed contours, in paint order.
+    pub contours: &'static [&'static [(i32, i32)]],
+    /// The mark's own horizontal advance, same units as
+    /// [`Self::contours`]. A bullet mark is emitted on a synthetic
+    /// `line_index` of its own with nothing after it, so nothing visible
+    /// depends on this today — it is carried real rather than zeroed so
+    /// the run's pen bookkeeping in `crate::render::paint_glyph_run`
+    /// stays honest if that ever changes.
+    pub advance: i32,
 }
 
 /// A decoded raster image ready to paint into a shape's own resolved

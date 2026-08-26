@@ -16,10 +16,11 @@ use xenon_layout::math::{
 use xenon_layout::scene::{ObjectId, ResolvedScene};
 
 use crate::backend::{
-    quad_polygon_device_points, BgFillRect, BgTileInfo, Duotone, GlyphRunPaint, GradientStop,
-    ImageCrop, ImagePaint, ImageTilePx, LineEndArrows, LinearGradient, PathGradient, QuadPath,
-    RasterBackend, RectPath,
-    Rgba8, RgbaBuf, ShadowPaint, SoftEdgePaint, StrokeStyle, TextDecoration, TinySkiaBackend,
+    quad_polygon_device_points, BgFillRect, BgTileInfo, Duotone, GlyphPath, GlyphPathCommand,
+    GlyphRunPaint, GradientStop, ImageCrop, ImagePaint, ImageTilePx, LineEndArrows,
+    LinearGradient, PathGradient, QuadPath, RasterBackend, RectPath, Rgba8, RgbaBuf,
+    ShadowPaint, SoftEdgePaint, StrokeStyle, SymbolBulletOutline, TextDecoration,
+    TinySkiaBackend, SYMBOL_BULLET_UNITS_PER_EM,
 };
 use crate::image::ImageDensity;
 use crate::raster::RasterError;
@@ -3781,6 +3782,48 @@ fn paint_glyph_shadow(
     }
 }
 
+/// Map one [`SymbolBulletOutline`]'s em-normalized contours onto device
+/// pixels: `ppem` is the run's own em size in px, and `(origin_x,
+/// origin_y)` its pen position on the baseline -- exactly the frame
+/// [`crate::glyph::glyph_path_at`] hands a real font glyph back in, which
+/// is what lets [`paint_glyph_run`] use the two interchangeably at one
+/// call site.
+///
+/// `y` flips here and nowhere else: a glyph frame runs **up** from the
+/// baseline, device space runs down.
+///
+/// Straight segments only, matching [`SymbolBulletOutline`]'s own
+/// point-list shape; each contour is closed explicitly with
+/// [`GlyphPathCommand::Close`] so the nonzero winding that carves a mark's
+/// counter out of its silhouette is well-defined.
+#[allow(clippy::cast_precision_loss)]
+fn symbol_bullet_path_at(
+    outline: &SymbolBulletOutline,
+    ppem: f32,
+    origin_x: f32,
+    origin_y: f32,
+) -> GlyphPath {
+    let per_unit = ppem / SYMBOL_BULLET_UNITS_PER_EM as f32;
+    let mut commands = Vec::new();
+    for contour in outline.contours {
+        let mut points = contour.iter().map(|&(u, v)| {
+            (
+                origin_x + (u as f32) * per_unit,
+                origin_y - (v as f32) * per_unit,
+            )
+        });
+        let Some((first_x, first_y)) = points.next() else {
+            continue;
+        };
+        commands.push(GlyphPathCommand::MoveTo(first_x, first_y));
+        for (x, y) in points {
+            commands.push(GlyphPathCommand::LineTo(x, y));
+        }
+        commands.push(GlyphPathCommand::Close);
+    }
+    GlyphPath { commands }
+}
+
 fn paint_glyph_run(
     backend: &mut TinySkiaBackend,
     quad_px: &[(i64, i64); 4],
@@ -3888,7 +3931,26 @@ fn paint_glyph_run(
         let x_offset_px = emu_to_px_scaled(glyph.x_offset, scale_fx) as f32;
         #[allow(clippy::cast_precision_loss)]
         let y_offset_px = emu_to_px_scaled(glyph.y_offset, scale_fx) as f32;
-        if let Ok(glyph_id) = u16::try_from(glyph.glyph_id) {
+        // A synthesized symbol-bullet mark paints its own geometry
+        // instead of asking `resolved_font_bytes` for a glyph it does not
+        // contain (`xenon_core::fonts::known_symbol_font_bullet_outline`
+        // -- that function's own doc comment has the measurement and the
+        // limit). It carries no shadow branch: `build_glyph_runs` emits
+        // bullet marks with `shadow: None` because ECMA has no
+        // `a:rPr/a:effectLst` authoring site on a bullet at all.
+        if let Some(outline) = run.symbol_bullet {
+            let local_path = symbol_bullet_path_at(
+                outline,
+                ppem,
+                pen_x + x_offset_px,
+                glyph_baseline_y - y_offset_px,
+            );
+            if let Some(device_path) =
+                crate::backend::transform_glyph_path_into_quad(&quad, &local_path)
+            {
+                backend.fill_glyph_path(&device_path, run.color, bold_stroke_width_px);
+            }
+        } else if let Ok(glyph_id) = u16::try_from(glyph.glyph_id) {
             // Painted immediately before this glyph's own real fill --
             // the identical "shadow under the real content" ordering
             // `paint_outer_shadow`'s own doc comment already establishes
@@ -5658,6 +5720,7 @@ mod tests {
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
             shadow: None,
+            symbol_bullet: None,
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -5707,6 +5770,188 @@ mod tests {
             "a resolved glyph run must paint real dark pixels: without={} with={}",
             count_dark(&without_glyphs_png),
             count_dark(&with_glyphs_png)
+        );
+    }
+
+    /// The em-normalized outline this crate paints for a symbol bullet is
+    /// owned and measured one layer up (`xenon_core::fonts::
+    /// known_symbol_font_bullet_outline`, which ARCH-REQ-1's layering
+    /// keeps out of reach here). This local copy of that same arrowhead
+    /// exists so the two tests below can exercise the *painting* without
+    /// reaching across the layer boundary; it is a fixture, and nothing
+    /// about the real mark's correctness is asserted from it.
+    const TEST_ARROWHEAD: SymbolBulletOutline = SymbolBulletOutline {
+        contours: &[
+            &[(174, 0), (1454, 740), (174, 1480), (602, 740)],
+            &[(1357, 740), (657, 740), (306, 1348)],
+        ],
+        advance: 1628,
+    };
+
+    #[test]
+    fn symbol_bullet_path_scales_by_ppem_and_flips_y_up_onto_the_baseline() {
+        let path = symbol_bullet_path_at(&TEST_ARROWHEAD, 2048.0, 10.0, 100.0);
+        // One `ppem` of 2048 makes one font unit exactly one device px,
+        // so every mapped coordinate is readable by eye: x adds to the
+        // pen origin, y SUBTRACTS from the baseline.
+        assert_eq!(path.commands[0], GlyphPathCommand::MoveTo(184.0, 100.0));
+        assert_eq!(path.commands[1], GlyphPathCommand::LineTo(1464.0, -640.0));
+        // Two closed contours, in authored order -- the counter must
+        // survive as its own subpath or nonzero winding has nothing to
+        // subtract.
+        assert_eq!(
+            path.commands
+                .iter()
+                .filter(|c| matches!(c, GlyphPathCommand::MoveTo(..)))
+                .count(),
+            2,
+            "{path:?}"
+        );
+        assert_eq!(
+            path.commands
+                .iter()
+                .filter(|c| matches!(c, GlyphPathCommand::Close))
+                .count(),
+            2,
+            "{path:?}"
+        );
+        // Halving `ppem` halves every offset from the origin.
+        let half = symbol_bullet_path_at(&TEST_ARROWHEAD, 1024.0, 10.0, 100.0);
+        assert_eq!(half.commands[1], GlyphPathCommand::LineTo(737.0, -270.0));
+    }
+
+    /// A run carrying a synthesized outline paints that geometry rather
+    /// than whatever glyph its font happens to hold at the same id --
+    /// the whole point of the mechanism, since no bundled face contains
+    /// these marks at all. Checks the three properties that would each
+    /// silently produce a wrong-looking bullet on their own: the mark's
+    /// aspect ratio, its counter surviving as a real hole, and its ink
+    /// bottoming out on the run's own baseline rather than floating.
+    #[test]
+    fn a_synthesized_symbol_bullet_paints_its_own_geometry_not_a_font_glyph() {
+        let id = ObjectId::from_key("a#1");
+        let resolved = ResolvedScene {
+            slide_w_emu: 952_500, // 100px at scale 1.0
+            slide_h_emu: 952_500,
+            shapes: vec![shape("a#1", (0, 0), (952_500, 952_500))],
+            notes: vec![],
+        };
+        let sz_centipt = 4000i32; // 40pt -> ppem 53.33px
+        let glyph = xenon_layout::shape::ShapedGlyphEmu {
+            glyph_id: 0,
+            x_advance: 0,
+            y_advance: 0,
+            x_offset: 0,
+            y_offset: 0,
+        };
+        let run_with = |symbol_bullet| GlyphRunPaint {
+            line_index: 0,
+            sz_centipt,
+            color: Rgba8::BLACK,
+            bold: false,
+            italic: false,
+            font_bytes: None,
+            underline: TextDecoration::None,
+            strike: TextDecoration::None,
+            baseline_shift_pct1000: 0,
+            line_start_offset_emu: 0,
+            line_top_offset_emu: 0,
+            glyphs: vec![glyph],
+            shadow: None,
+            symbol_bullet,
+        };
+        let render = |run: GlyphRunPaint| {
+            render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
+                &resolved,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                SCALE_FX_ONE,
+                Rgba8::WHITE,
+                &[],
+                &[(id, run)],
+                font_test_data::AHEM,
+            )
+            .expect("renders")
+        };
+        let decode = |png_bytes: &[u8]| -> (usize, Vec<(bool, bool)>) {
+            let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+            let mut reader = decoder.read_info().expect("valid PNG");
+            let w = reader.info().width as usize;
+            let mut buf = vec![0u8; reader.output_buffer_size().expect("known size")];
+            reader.next_frame(&mut buf).expect("decode frame");
+            (
+                w,
+                buf.chunks_exact(4)
+                    .map(|p| (p[0] < 128, p[0] < 255))
+                    .collect::<Vec<_>>(),
+            )
+        };
+
+        let (w, drawn) = decode(&render(run_with(Some(&TEST_ARROWHEAD))));
+        let (_, from_font) = decode(&render(run_with(None)));
+        assert_ne!(
+            drawn, from_font,
+            "the outline must replace the font glyph, not sit alongside it"
+        );
+
+        let ink: Vec<(usize, usize)> = drawn
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.0)
+            .map(|(i, _)| (i % w, i / w))
+            .collect();
+        assert!(!ink.is_empty(), "the mark painted nothing at all");
+        let (x0, x1) = (
+            ink.iter().map(|p| p.0).min().unwrap(),
+            ink.iter().map(|p| p.0).max().unwrap(),
+        );
+        let (y0, y1) = (
+            ink.iter().map(|p| p.1).min().unwrap(),
+            ink.iter().map(|p| p.1).max().unwrap(),
+        );
+        #[allow(clippy::cast_precision_loss)]
+        let aspect = (x1 - x0) as f32 / (y1 - y0) as f32;
+        assert!(
+            (aspect - 0.865).abs() < 0.06,
+            "painted aspect {aspect:.3}, authored 1280/1480 = 0.865"
+        );
+        // The counter: somewhere strictly inside the ink's own bounding
+        // box, above its midline, the page must still be white. A hole
+        // that filled in (both contours wound the same way) would fail
+        // here while every extent above still passed.
+        let mid = (y0 + y1) / 2;
+        assert!(
+            (y0 + 1..mid).any(|y| (x0 + 1..x1).any(|x| !drawn[y * w + x].1)),
+            "the lighted upper facet painted solid; it must stay a hole"
+        );
+        // PowerPoint's own bullet bottoms out ON the text baseline (its
+        // ink ends within half a pixel of that line's baseline in
+        // ppt_png_multi/poi_aptia_s3.png), which is why the outline's
+        // lowest authored y is 0. Here `ppem` rounds to 53px and a first
+        // line's baseline sits one ppem below the shape's top, so the
+        // mark must end in the pixel row immediately above y=53 and put
+        // nothing at all below it.
+        //
+        // Measured on ANY ink rather than the dark mask used above: the
+        // mark's bottom vertex is the apex of a wedge, so the last row or
+        // two of it are a sub-pixel sliver that antialiases well below
+        // half coverage -- thresholding those away would move the
+        // apparent bottom edge up by a pixel or more and make this
+        // assertion about the threshold instead of about the geometry.
+        let bottom = drawn
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.1)
+            .map(|(i, _)| i / w)
+            .max()
+            .expect("the mark painted something");
+        assert!(
+            (52..=53).contains(&bottom),
+            "the mark's ink bottom is at y={bottom}, but this run's baseline is 53: \
+             it must rest on that line, neither float above it nor hang below it"
         );
     }
 
@@ -5795,6 +6040,7 @@ mod tests {
             // test's own sabotage-then-revert check, not assumed).
             glyphs: vec![glyph; 6],
             shadow: None,
+            symbol_bullet: None,
         };
         let png_bytes =
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -5905,6 +6151,7 @@ mod tests {
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
             shadow: None,
+            symbol_bullet: None,
         };
         let render_with_line = |line_index: u32| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -5995,6 +6242,7 @@ mod tests {
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
             shadow: None,
+            symbol_bullet: None,
         };
         let render_with_offset = |line_start_offset_emu: i64| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -6090,6 +6338,7 @@ mod tests {
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
             shadow: None,
+            symbol_bullet: None,
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -6200,6 +6449,7 @@ mod tests {
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
             shadow: None,
+            symbol_bullet: None,
         };
         let entries = [(id, run_at(0)), (id, run_at(2))];
         let render_once = || {
@@ -6276,6 +6526,7 @@ mod tests {
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
             shadow: None,
+            symbol_bullet: None,
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -6373,6 +6624,7 @@ mod tests {
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
             shadow: None,
+            symbol_bullet: None,
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -6489,6 +6741,7 @@ mod tests {
             line_top_offset_emu: 0,
             glyphs: vec![glyph_at(small_sz_centipt)],
             shadow: None,
+            symbol_bullet: None,
         };
         let large_run = GlyphRunPaint {
             line_index: 2,
@@ -6504,6 +6757,7 @@ mod tests {
             line_top_offset_emu: 0,
             glyphs: vec![glyph_at(large_sz_centipt)],
             shadow: None,
+            symbol_bullet: None,
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -6611,6 +6865,7 @@ mod tests {
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
             shadow: None,
+            symbol_bullet: None,
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -6709,6 +6964,7 @@ mod tests {
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
             shadow,
+            symbol_bullet: None,
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -6807,6 +7063,7 @@ mod tests {
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
             shadow: Some(shadow),
+            symbol_bullet: None,
         };
         let png_bytes =
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -6898,6 +7155,7 @@ mod tests {
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
             shadow: None,
+            symbol_bullet: None,
         };
         let render_with = |italic: bool| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -7045,6 +7303,7 @@ mod tests {
             line_top_offset_emu: 0,
             glyphs: vec![glyph_for(font_bytes.unwrap_or(font_test_data::AHEM))],
             shadow: None,
+            symbol_bullet: None,
         };
         // The shared `font_bytes` parameter is deliberately AHEM in both
         // calls -- only the per-run `GlyphRunPaint::font_bytes` override
@@ -7173,6 +7432,7 @@ mod tests {
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
             shadow: None,
+            symbol_bullet: None,
         };
         let render_with = |bold: bool, italic: bool| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -7264,6 +7524,7 @@ mod tests {
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
             shadow: None,
+            symbol_bullet: None,
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -7338,6 +7599,7 @@ mod tests {
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
             shadow: None,
+            symbol_bullet: None,
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -7417,6 +7679,7 @@ mod tests {
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
             shadow: None,
+            symbol_bullet: None,
         };
         let render_with = |underline: TextDecoration| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -7543,6 +7806,7 @@ mod tests {
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
             shadow: None,
+            symbol_bullet: None,
         };
         let no_underline = run_with(TextDecoration::None);
         let underlined = run_with(TextDecoration::Single);
@@ -7657,6 +7921,7 @@ mod tests {
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
             shadow: None,
+            symbol_bullet: None,
         };
         let render_with = |baseline_shift_pct1000: i32| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -7755,6 +8020,7 @@ mod tests {
             line_top_offset_emu: 0,
             glyphs: vec![glyph],
             shadow: None,
+            symbol_bullet: None,
         };
         let mut superscripted_run = plain_run.clone();
         superscripted_run.baseline_shift_pct1000 = 50_000; // +50%, a large, unmissable shift
