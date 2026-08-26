@@ -719,6 +719,23 @@ pub struct SlideSceneWithFills {
     /// once to the decoded buffer before either the stretch or tile paint
     /// branch runs.
     pub background_duotone: Option<Duotone>,
+    /// [`Self::background_image`]'s own resolved **opacity**:
+    /// `p:bg/p:bgPr/a:blipFill/a:blip/a:alphaModFix@amt`
+    /// ([`crate::theme::bg_blip_fill_alpha_mod_fix`]) in Pct1000, so
+    /// `Some(46_000)` means the background image paints at 46% over the
+    /// canvas beneath it. Like [`Self::background_duotone`] this is a
+    /// *pixel* transform rather than a placement parameter, applied once
+    /// to the decoded buffer before either the stretch or the tile paint
+    /// branch runs, through the same
+    /// `xenon_raster::image::apply_alpha_mod_fix` a `p:pic`'s and a
+    /// shape fill's own `a:alphaModFix` already reach.
+    ///
+    /// `None` -- fully opaque, and the overwhelmingly common case -- when
+    /// no level in the chain authors one, and always when
+    /// [`Self::background_image`] itself is `None`. The `p:bgRef`
+    /// style-matrix tier is a disclosed gap here, unread rather than
+    /// guessed at: see that reader's own doc comment.
+    pub background_alpha_pct1000: Option<i32>,
     /// The slide's own resolved background **gradient**
     /// ([`crate::theme::resolve_slide_background_gradient`], [`Self::background`]'s
     /// own `a:gradFill` sibling -- a *separate*, independent chain from the
@@ -1029,7 +1046,13 @@ pub fn resolve_slide_scene_with_theme(
     // reuses the same already-parsed `tree`/`layout_raw`/`master_raw` and
     // `layout_name`/`master_name` part-name strings the solid-color chain
     // just above already computed, no new part lookup or lift.
-    let (background_image, background_tile, background_fill_rect, background_duotone) =
+    let (
+        background_image,
+        background_tile,
+        background_fill_rect,
+        background_duotone,
+        background_alpha_pct1000,
+    ) =
         match resolve_slide_background_image(
             tree,
             part_name,
@@ -1043,8 +1066,10 @@ pub fn resolve_slide_scene_with_theme(
             &clr_map,
             &scheme,
         ) {
-            Some((bytes, tile, fill_rect, duotone)) => (Some(bytes), tile, fill_rect, duotone),
-            None => (None, None, BgFillRect::ZERO, None),
+            Some((bytes, tile, fill_rect, duotone, alpha_pct1000)) => {
+                (Some(bytes), tile, fill_rect, duotone, alpha_pct1000)
+            }
+            None => (None, None, BgFillRect::ZERO, None, None),
         };
 
     // `background`'s own *gradient*-fill sibling (`p:bg/p:bgPr/a:gradFill`,
@@ -1463,6 +1488,7 @@ pub fn resolve_slide_scene_with_theme(
         background_tile,
         background_fill_rect,
         background_duotone,
+        background_alpha_pct1000,
         background_gradient,
         shadows,
         soft_edges,
@@ -1952,6 +1978,7 @@ pub fn render_slide_png_with_theme(
         inputs.background_tile.as_ref(),
         Some(&inputs.background_fill_rect),
         inputs.background_duotone.as_ref(),
+        inputs.background_alpha_pct1000,
         &inputs.line_ends,
         &inputs.shadows,
         &inputs.soft_edges,
@@ -2008,6 +2035,7 @@ pub fn render_slide_jpeg_with_theme(
         inputs.background_tile.as_ref(),
         Some(&inputs.background_fill_rect),
         inputs.background_duotone.as_ref(),
+        inputs.background_alpha_pct1000,
         &inputs.line_ends,
         &inputs.shadows,
         &inputs.soft_edges,
@@ -2071,6 +2099,11 @@ struct SlideRenderInputs {
     /// through unchanged -- the `a:blip/a:duotone` recolor applied to
     /// `background_image`'s own decoded pixels at paint time.
     background_duotone: Option<Duotone>,
+    /// [`SlideSceneWithFills::background_alpha_pct1000`], carried
+    /// straight through unchanged -- the `a:blip/a:alphaModFix@amt`
+    /// opacity applied to `background_image`'s own decoded pixels at
+    /// paint time.
+    background_alpha_pct1000: Option<i32>,
     /// [`SlideSceneWithFills::background_gradient`], carried straight
     /// through unchanged — already densified/converted to [`Rgba8`] at
     /// that struct's own construction, same posture as `gradients`/
@@ -2129,6 +2162,7 @@ fn resolve_slide_render_inputs(
         background_tile,
         background_fill_rect,
         background_duotone,
+        background_alpha_pct1000,
         background_gradient,
         shadows,
         soft_edges,
@@ -2288,6 +2322,7 @@ fn resolve_slide_render_inputs(
         background_tile,
         background_fill_rect,
         background_duotone,
+        background_alpha_pct1000,
         background_gradient,
         shadows,
         soft_edges,

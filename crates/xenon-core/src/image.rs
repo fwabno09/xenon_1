@@ -39,11 +39,11 @@ use xenon_xml::emit::UnknownBag;
 use xenon_xml::rawtree::{RawKind, RawTree};
 
 use crate::theme::{
-    bg_blip_fill, bg_blip_fill_fill_rect, bg_blip_fill_tile, bg_style_ref,
-    bg_style_slot_blip_duotone, bg_style_slot_blip_embed, bg_style_slot_blip_fill_rect,
-    bg_style_slot_blip_tile, element_local_name, shape_blip_fill_alpha_mod_fix,
-    shape_blip_fill_grayscl, shape_blip_fill_rid, shape_blip_fill_tile, BgFillRect, BgTileInfo,
-    ClrMap, ColorScheme, ResolvedDuotone,
+    bg_blip_fill, bg_blip_fill_alpha_mod_fix, bg_blip_fill_fill_rect, bg_blip_fill_tile,
+    bg_style_ref, bg_style_slot_blip_duotone, bg_style_slot_blip_embed,
+    bg_style_slot_blip_fill_rect, bg_style_slot_blip_tile, element_local_name,
+    shape_blip_fill_alpha_mod_fix, shape_blip_fill_grayscl, shape_blip_fill_rid,
+    shape_blip_fill_tile, BgFillRect, BgTileInfo, ClrMap, ColorScheme, ResolvedDuotone,
 };
 use crate::vml::vml_preview_relid;
 
@@ -697,6 +697,7 @@ pub fn resolve_slide_background_image(
     Option<RasterBgTileInfo>,
     RasterBgFillRect,
     Option<RasterDuotone>,
+    Option<i32>,
 )> {
     let levels: [(Option<&RawTree>, Option<&str>); 3] = [
         (Some(slide_tree), Some(slide_part_name)),
@@ -726,7 +727,15 @@ pub fn resolve_slide_background_image(
                 // would need its own literal-color-only contract, a
                 // disclosed gap (this function's own doc comment), never
                 // a silently mis-substituted color.
-                return Some((bytes, tile, fill_rect, None));
+                //
+                // `a:blip/a:alphaModFix@amt` needs no such source: it is
+                // a plain opacity percentage, not a color, so unlike the
+                // duotone above it reads on this direct tier too -- from
+                // the same tree/level `bytes` itself just resolved from,
+                // the same never-mixed-across-levels posture `tile` and
+                // `fill_rect` have.
+                let alpha_pct1000 = bg_blip_fill_alpha_mod_fix(t);
+                return Some((bytes, tile, fill_rect, None, alpha_pct1000));
             }
             // `bg_blip_fill` found nothing at this level — either this
             // level's own `p:bg` is absent, or (`EG_BackgroundProperties`
@@ -758,7 +767,13 @@ pub fn resolve_slide_background_image(
                 scheme,
             )
             .map(to_duotone);
-            Some((bytes, tile, fill_rect, duotone))
+            // The `p:bgRef` style-matrix tier deliberately reads no
+            // `a:alphaModFix`: no fixture in this corpus authors one on a
+            // theme `a:bgFillStyleLst` `blipFill` entry, so it stays a
+            // disclosed gap rather than an untested read -- see
+            // `crate::theme::bg_blip_fill_alpha_mod_fix`'s own doc
+            // comment.
+            Some((bytes, tile, fill_rect, duotone, None))
         })();
         if resolved.is_some() {
             return resolved;

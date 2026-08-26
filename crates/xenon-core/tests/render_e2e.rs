@@ -5851,6 +5851,7 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
             resolved.background_tile.as_ref(),
             Some(&resolved.background_fill_rect),
             resolved.background_duotone.as_ref(),
+            resolved.background_alpha_pct1000,
             &resolved.line_ends,
             &shadows,
             &soft_edges,
@@ -6523,6 +6524,7 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
             resolved.background_tile.as_ref(),
             Some(&resolved.background_fill_rect),
             resolved.background_duotone.as_ref(),
+            resolved.background_alpha_pct1000,
             &resolved.line_ends,
             &shadows,
             &soft_edges,
@@ -7494,6 +7496,7 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
             resolved.background_tile.as_ref(),
             Some(&resolved.background_fill_rect),
             resolved.background_duotone.as_ref(),
+            resolved.background_alpha_pct1000,
             &resolved.line_ends,
             &shadows,
             &soft_edges,
@@ -9575,8 +9578,11 @@ fn real_world_table_cells_resolve_and_paint_their_own_tablestyle_fill() {
 /// [`SlideSceneWithFills::table_cell_fills`] (must be completely empty
 /// for this slide, which has exactly one table) and via the actual
 /// rendered pixels (proving paint order never substitutes some other
-/// color when a fill fails to resolve). Pixel values hand-verified
-/// against this engine's own CLI output at the coordinates used --
+/// color when a fill fails to resolve). Pixel values are PowerPoint's
+/// own COM-exported 960x720 pixels at the coordinates used (they were
+/// originally captured from this engine's own CLI output instead, which
+/// pinned a background-opacity bug green -- see the note at the two
+/// `assert_eq!`s below) --
 /// `(400, 318)` sits in the header row's left cell, clear of both the
 /// "Standaardnederlands" glyphs and the grid lines; `(600, 318)` sits in
 /// the header row's right cell, clear of "Vlaams". Both are well short of
@@ -9624,15 +9630,28 @@ fn real_world_poi_bug68703_table_resolves_no_style_fill_anywhere() {
     // Exact values: the slide master's own background picture shows
     // straight through the fully transparent cell, unmodified by any
     // table-style fill -- not even `wholeTbl`'s own well-formed E8ECF4.
+    //
+    // Both triples below are PowerPoint's own exported pixels at these
+    // exact coordinates, replacing values this test originally captured
+    // from this engine's own CLI output. The col1 value moved,
+    // 204/220/200 -> 232/239/230, when the master's own
+    // `p:bg/p:bgPr/a:blipFill/a:blip/a:alphaModFix amt="46000"` started
+    // being read: that background picture is authored at 46% opacity,
+    // so "bleeding through unmodified" was never what PowerPoint does
+    // here. The old triple was this engine painting the map opaque, and
+    // pinning it kept that bug green. What this test actually asserts --
+    // that no table-style fill covers the cell -- is unaffected either
+    // way, and the two `assert_ne!`s above check it directly.
     assert_eq!(
         header_col0, [255, 255, 255, 255],
         "header col0 interior: the slide's own white canvas, not \
          wholeTbl's E8ECF4 (232,236,244) or firstRow's accent1"
     );
     assert_eq!(
-        header_col1, [204, 220, 200, 255],
+        header_col1, [232, 239, 230, 255],
         "header col1 interior: the slide master's own background picture \
-         bleeding through unmodified"
+         bleeding through at its own authored 46% opacity -- PowerPoint's \
+         own exported pixel at (600, 318)"
     );
 }
 

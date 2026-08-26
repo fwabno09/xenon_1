@@ -795,6 +795,7 @@ fn paint_scene(
     background_tile: Option<&BgTileInfo>,
     background_fill_rect: Option<&BgFillRect>,
     background_duotone: Option<&Duotone>,
+    background_alpha_pct1000: Option<i32>,
     line_ends: &[(ObjectId, LineEndArrows)],
     shadows: &[(ObjectId, ShadowPaint)],
     soft_edges: &[(ObjectId, SoftEdgePaint)],
@@ -890,6 +891,20 @@ fn paint_scene(
             // the decoded pixels untouched, REL-REQ-5.
             if let Some(duotone) = background_duotone {
                 crate::image::apply_duotone(&mut image.premultiplied_rgba, duotone);
+            }
+            // `a:blip/a:alphaModFix@amt` (`xenon_core::theme::
+            // bg_blip_fill_alpha_mod_fix`) -- the background image's own
+            // opacity, applied here for the same reason `background_duotone`
+            // is: once, immediately after decode and before either paint
+            // branch, so the stretch and tile paths agree and each decoded
+            // pixel is transformed exactly once no matter how many tiles it
+            // is later painted into. Ordered *after* the duotone recolor,
+            // matching `decode_paintable_image`'s own "colour transform
+            // first, opacity last" order for a `p:pic`/shape fill blip.
+            // `None` -- every background that authors no `a:alphaModFix` --
+            // leaves the decoded pixels untouched, REL-REQ-5.
+            if let Some(pct1000) = background_alpha_pct1000 {
+                crate::image::apply_alpha_mod_fix(&mut image.premultiplied_rgba, pct1000);
             }
             // ECMA-376 `a:tile`'s repeat period is the image's own
             // *native* size, which is what its bytes declare as their
@@ -3060,6 +3075,10 @@ fn render_scene_png_core(
         None,
         None,
         None,
+        // `background_alpha_pct1000`: this entry point resolves no
+        // background image at all (the `None` three lines up), so there is
+        // nothing for an opacity scale to apply to.
+        None,
         &[],
         &[],
         &[],
@@ -3105,6 +3124,10 @@ fn render_scene_jpeg_core(
         None,
         None,
         None,
+        None,
+        // `background_alpha_pct1000`: this entry point resolves no
+        // background image at all (the `None` three lines up), so there is
+        // nothing for an opacity scale to apply to.
         None,
         &[],
         &[],
@@ -3176,6 +3199,10 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         None,
         None,
         None,
+        // `background_alpha_pct1000`: this entry point resolves no
+        // background image at all (the `None` three lines up), so there is
+        // nothing for an opacity scale to apply to.
+        None,
         &[],
         &[],
         &[],
@@ -3224,6 +3251,10 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         None,
         None,
         None,
+        None,
+        // `background_alpha_pct1000`: this entry point resolves no
+        // background image at all (the `None` three lines up), so there is
+        // nothing for an opacity scale to apply to.
         None,
         &[],
         &[],
@@ -3331,6 +3362,11 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         background_tile,
         background_fill_rect,
         background_duotone,
+        // These two thinner entry points expose no background-opacity
+        // parameter of their own: no caller of theirs resolves one.
+        // `None` is `a:alphaModFix`'s own absent-means-opaque identity,
+        // so their paint is unchanged.
+        None,
         line_ends,
         &[],
         &[],
@@ -3384,6 +3420,11 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         background_tile,
         background_fill_rect,
         background_duotone,
+        // These two thinner entry points expose no background-opacity
+        // parameter of their own: no caller of theirs resolves one.
+        // `None` is `a:alphaModFix`'s own absent-means-opaque identity,
+        // so their paint is unchanged.
+        None,
         line_ends,
         &[],
         &[],
@@ -3446,6 +3487,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
     background_tile: Option<&BgTileInfo>,
     background_fill_rect: Option<&BgFillRect>,
     background_duotone: Option<&Duotone>,
+    background_alpha_pct1000: Option<i32>,
     line_ends: &[(ObjectId, LineEndArrows)],
     shadows: &[(ObjectId, ShadowPaint)],
     soft_edges: &[(ObjectId, SoftEdgePaint)],
@@ -3470,6 +3512,7 @@ pub fn render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_
         background_tile,
         background_fill_rect,
         background_duotone,
+        background_alpha_pct1000,
         line_ends,
         shadows,
         soft_edges,
@@ -3503,6 +3546,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
     background_tile: Option<&BgTileInfo>,
     background_fill_rect: Option<&BgFillRect>,
     background_duotone: Option<&Duotone>,
+    background_alpha_pct1000: Option<i32>,
     line_ends: &[(ObjectId, LineEndArrows)],
     shadows: &[(ObjectId, ShadowPaint)],
     soft_edges: &[(ObjectId, SoftEdgePaint)],
@@ -3527,6 +3571,7 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
         background_tile,
         background_fill_rect,
         background_duotone,
+        background_alpha_pct1000,
         line_ends,
         shadows,
         soft_edges,
@@ -8008,6 +8053,7 @@ mod tests {
                 None,
                 None,
                 None, None,
+                None,
                 &[],
                 &[(id, shadow)],
                 &[],
@@ -8160,6 +8206,7 @@ mod tests {
                     None,
                     None,
                     None, None,
+                    None,
                     &[],
                     shadows,
                     &[],
@@ -8274,6 +8321,7 @@ mod tests {
                     None,
                     None,
                     None, None,
+                    None,
                     &[],
                     &[],
                     soft_edges,
@@ -8388,6 +8436,7 @@ mod tests {
                 None,
                 None,
                 None, None,
+                None,
                 &[],
                 &[],
                 &[(id, SoftEdgePaint { rad_emu })],
@@ -8467,6 +8516,7 @@ mod tests {
                 None,
                 None,
                 None, None,
+                None,
                 &[],
                 &[],
                 soft_edges,

@@ -635,20 +635,7 @@ pub fn shape_blip_fill_alpha_mod_fix(sp_pr_bag: &UnknownBag) -> Option<i32> {
         .find(|e| element_local_name(&e.bytes) == Some(b"blipFill".as_slice()))
         .map(|e| e.bytes.as_slice())?;
     let text = std::str::from_utf8(blip_fill_bytes).ok()?;
-    let blip_start = find_tag_start(text, "blip")?;
-    let blip_end = find_tag_close(text, blip_start, "blip")?;
-    let amf_start = find_tag_start(text, "alphaModFix")?;
-    if amf_start < blip_start || amf_start >= blip_end {
-        return None;
-    }
-    let amt = extract_own_attr(text, amf_start, "amt")?
-        .trim()
-        .parse::<i32>()
-        .ok()?;
-    if amt < 0 {
-        return None;
-    }
-    Some(amt)
+    alpha_mod_fix_amt_in_blip_span(text)
 }
 
 /// [`shape_blip_fill_rid`]'s own `EG_FillModeProperties` sibling: a
@@ -3618,6 +3605,81 @@ pub fn bg_blip_fill_tile(tree: &RawTree) -> Option<BgTileInfo> {
     let blip_fill = direct_child_by_local_name(tree, bg_pr, b"blipFill")?;
     let text = std::str::from_utf8(tree.bytes(tree.node(blip_fill).span)).ok()?;
     parse_tile_info_from_span(text)
+}
+
+/// [`bg_blip_fill_tile`]'s own opacity sibling: a slide/layout/master
+/// background's `p:cSld/p:bg/p:bgPr/a:blipFill/a:blip/a:alphaModFix@amt`
+/// (`CT_AlphaModulateFixed`, ECMA-376 20.1.8.44) in Pct1000 -- `46000` =
+/// the background image paints at 46% opacity over the canvas beneath
+/// it. Same `p:bgPr` navigation, same direct-child-only `a:blipFill`
+/// lookup, and the same "read here, apply once to the decoded
+/// premultiplied buffer at paint time" split every other member of this
+/// family already has ([`bg_style_slot_blip_duotone`] ->
+/// `xenon_raster::image::apply_duotone`; this one ->
+/// `xenon_raster::image::apply_alpha_mod_fix`, the identical function a
+/// `p:pic`'s and a shape fill's own `a:alphaModFix` already reach).
+///
+/// Scoped to the `a:blip` element's own span: `a:alphaModFix` belongs to
+/// the blip's `EG_ColorTransform` group, and a same-named element
+/// elsewhere in the `a:blipFill` (a sibling of `a:blip`) is not one.
+///
+/// `None` -- fully opaque, and the overwhelmingly common case -- for no
+/// `p:bg`/`p:bgPr`/`a:blipFill`/`a:blip`/`a:alphaModFix`, for an
+/// `a:alphaModFix` with no `amt` (ECMA defaults it to 100%, which is
+/// exactly the no-op this `None` means), for an unparseable `amt`, and
+/// for a negative one.
+///
+/// **Disclosed gap**: the `p:bgRef` style-matrix branch
+/// ([`bg_style_slot_blip_embed`]'s tier) is deliberately not read here.
+/// No fixture in this corpus authors an `a:alphaModFix` on a theme
+/// `a:bgFillStyleLst` `blipFill` entry, so that tier stays unread rather
+/// than implemented against no evidence -- the same posture
+/// [`bg_blip_fill_fill_rect`] and its style-slot sibling already split
+/// along.
+///
+/// **Motivating fixture**: `Test_Examples/pptx/poi_bug68703.pptx`'s own
+/// `slideMaster1`/`slideMaster2` author `<p:bg><p:bgPr><a:blipFill
+/// dpi="0" rotWithShape="1"><a:blip r:embed="rId3"><a:alphaModFix
+/// amt="46000"/><a:lum/></a:blip>...`. PowerPoint's own export washes
+/// that map out to 46% over the white canvas; without this read it
+/// painted at full strength.
+#[must_use]
+pub fn bg_blip_fill_alpha_mod_fix(tree: &RawTree) -> Option<i32> {
+    let csld = find_first_by_local_name(tree, tree.root_index(), b"cSld")?;
+    let bg = find_first_by_local_name(tree, csld, b"bg")?;
+    let bg_pr = find_first_by_local_name(tree, bg, b"bgPr")?;
+    let blip_fill = direct_child_by_local_name(tree, bg_pr, b"blipFill")?;
+    let text = std::str::from_utf8(tree.bytes(tree.node(blip_fill).span)).ok()?;
+    alpha_mod_fix_amt_in_blip_span(text)
+}
+
+/// The one shared implementation behind [`bg_blip_fill_alpha_mod_fix`]
+/// and [`shape_blip_fill_alpha_mod_fix`]: given an `a:blipFill` element's
+/// own bytes as text, the `amt` of the `a:alphaModFix` that sits inside
+/// its `a:blip`, in Pct1000.
+///
+/// The two callers differ only in how they get to those bytes (a
+/// `RawTree` node span for a background, an `UnknownBag` entry for a
+/// shape); the grammar below the `a:blipFill` is one grammar, so it is
+/// read in one place rather than in two copies that could drift.
+///
+/// `None` for every absence and for any value that is not a
+/// non-negative integer -- REL-REQ-5, never a fabricated opacity.
+fn alpha_mod_fix_amt_in_blip_span(text: &str) -> Option<i32> {
+    let blip_start = find_tag_start(text, "blip")?;
+    let blip_end = find_tag_close(text, blip_start, "blip")?;
+    let amf_start = find_tag_start(text, "alphaModFix")?;
+    if amf_start < blip_start || amf_start >= blip_end {
+        return None;
+    }
+    let amt = extract_own_attr(text, amf_start, "amt")?
+        .trim()
+        .parse::<i32>()
+        .ok()?;
+    if amt < 0 {
+        return None;
+    }
+    Some(amt)
 }
 
 /// [`bg_solid_fill`]'s `EG_FillProperties` sibling for the gradient-fill
@@ -12794,5 +12856,56 @@ mod tests {
             br#"<a:solidFill><a:srgbClr val="FF0000"/></a:solidFill>"#.to_vec(),
         );
         assert_eq!(shape_blip_fill_alpha_mod_fix(&bag), None);
+    }
+
+    /// The background half of the same `a:alphaModFix` read, on the exact
+    /// `p:bg/p:bgPr/a:blipFill` XML `poi_bug68703.pptx`'s own
+    /// `slideMaster1` authors -- `amt="46000"` plus a bare `<a:lum/>`
+    /// sibling inside the same `a:blip`, which must not confuse the scan.
+    #[test]
+    fn bg_blip_fill_alpha_mod_fix_reads_the_authored_amt() {
+        let xml = sld_with_bg(
+            r#"<p:bg><p:bgPr><a:blipFill dpi="0" rotWithShape="1"><a:blip r:embed="rId3">
+               <a:alphaModFix amt="46000"/><a:lum/></a:blip><a:srcRect/>
+               <a:stretch><a:fillRect t="34000" b="11000"/></a:stretch>
+               </a:blipFill><a:effectLst/></p:bgPr></p:bg>"#,
+        );
+        assert_eq!(bg_blip_fill_alpha_mod_fix(&parse_bytes(&xml)), Some(46_000));
+    }
+
+    /// A background blip fill with no `a:alphaModFix` at all -- the
+    /// overwhelmingly common case, and the one that must stay a no-op.
+    #[test]
+    fn bg_blip_fill_alpha_mod_fix_is_none_without_the_element() {
+        let xml = sld_with_bg(
+            r#"<p:bg><p:bgPr><a:blipFill rotWithShape="1"><a:blip r:embed="rId2"/>
+               <a:tile tx="0" ty="0" sx="100000" sy="100000" flip="none" algn="tl"/>
+               </a:blipFill><a:effectLst/></p:bgPr></p:bg>"#,
+        );
+        assert_eq!(bg_blip_fill_alpha_mod_fix(&parse_bytes(&xml)), None);
+    }
+
+    /// Same scoping guard the shape-side reader has: an `a:alphaModFix`
+    /// that is a sibling of `a:blip` rather than a child of it is not a
+    /// member of the blip's own `EG_ColorTransform` group and must not
+    /// count -- otherwise a background that authored no opacity would
+    /// paint translucent across the whole canvas.
+    #[test]
+    fn bg_blip_fill_alpha_mod_fix_ignores_an_element_outside_the_blips_own_span() {
+        let xml = sld_with_bg(
+            r#"<p:bg><p:bgPr><a:blipFill><a:blip r:embed="rId2"/>
+               <a:alphaModFix amt="46000"/></a:blipFill></p:bgPr></p:bg>"#,
+        );
+        assert_eq!(bg_blip_fill_alpha_mod_fix(&parse_bytes(&xml)), None);
+    }
+
+    /// A solid-color background reaches no blip fill at all: `None`,
+    /// never a fabricated opacity.
+    #[test]
+    fn bg_blip_fill_alpha_mod_fix_is_none_for_a_solid_fill_background() {
+        let xml = sld_with_bg(
+            r#"<p:bg><p:bgPr><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></p:bgPr></p:bg>"#,
+        );
+        assert_eq!(bg_blip_fill_alpha_mod_fix(&parse_bytes(&xml)), None);
     }
 }
