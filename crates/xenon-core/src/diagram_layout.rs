@@ -69,10 +69,13 @@ use xenon_layout::color::{apply_color_transforms, ColorTransformOp, ResolvedColo
 use xenon_raster::scene::PathKind;
 use xenon_xml::rawtree::{RawKind, RawTree};
 
+use xenon_model::tree::{AlignKind, AnchorKind};
+
 use crate::diagram::{
     direct_child_by_local, element_attr_utf8, find_first_by_local_name, local_tag,
-    read_txbody_paragraphs, DiagramRun, ResolvedDiagramShape,
+    read_txbody_paragraphs, DiagramParagraph, DiagramRun, ResolvedDiagramShape,
 };
+use crate::text::TextInsets;
 use crate::theme::{color_ref_in, resolve_scheme_color_name, ClrMap, ColorScheme, FillColorRef};
 
 /// The single `dgm:layoutDef@uniqueId` this module is verified against —
@@ -106,7 +109,7 @@ struct PresNode {
     children: Vec<usize>,
     /// The text this shape shows, resolved through `presOf` to a data
     /// point's own `dgm:t`. Empty for a shape that shows none.
-    paragraphs: Vec<Vec<DiagramRun>>,
+    paragraphs: Vec<DiagramParagraph>,
 }
 
 /// One `dgm:constr` narrowed to the four forms `hList3` uses: a size or
@@ -240,8 +243,12 @@ pub(crate) fn synthesize_diagram_shapes(
         let paragraphs = node
             .paragraphs
             .iter()
-            .map(|runs| {
-                runs.iter()
+            .map(|para| DiagramParagraph {
+                align: para.align,
+                line_spacing_pct1000: para.line_spacing_pct1000,
+                runs: para
+                    .runs
+                    .iter()
                     .map(|r| DiagramRun {
                         text: r.text.clone(),
                         // A directly authored `a:rPr@sz` still wins: it is
@@ -249,7 +256,7 @@ pub(crate) fn synthesize_diagram_shapes(
                         // `primFontSz` constraint is entitled to override.
                         sz_centipt: r.sz_centipt.or(sz),
                     })
-                    .collect()
+                    .collect(),
             })
             .collect();
 
@@ -270,6 +277,31 @@ pub(crate) fn synthesize_diagram_shapes(
             gradient: None,
             line,
             text_color,
+            // No drawing part means no `dsp:txXfrm` to read: the node's
+            // own box IS its text box here.
+            text_box_emu: None,
+            // **`anchor: Center`, and the four margins left at ECMA's own
+            // defaults.** Every `hList3` text node declares `<dgm:alg
+            // type="tx"/>` with no `dgm:param` children at all, and the
+            // `tx` algorithm's own defaults are `txAnchorVert="mid"` /
+            // `parTxLTRAlign="ctr"` -- which is exactly what PowerPoint's
+            // own export of this fixture shows (all three labels centered
+            // both ways in their bands) and exactly what PowerPoint bakes
+            // into `a:bodyPr@anchor="ctr"` on every `dsp:sp` it generates
+            // for the decks that DO ship a drawing part.
+            //
+            // The layout's own `lMarg`/`rMarg`/`tMarg`/`bMarg`
+            // constraints (`refType="primFontSz" fact="0.3"` on all four)
+            // are deliberately NOT read: a centered anchor places text at
+            // `tIns + (h - tIns - bIns - block)/2`, which for any
+            // `tIns == bIns` is just `(h - block)/2` -- the margins
+            // cancel exactly, horizontally too. Reading them would change
+            // no pixel on any fixture, so they stay unread rather than
+            // becoming an unverifiable computation.
+            text_insets: TextInsets {
+                anchor: AnchorKind::Center,
+                ..TextInsets::default()
+            },
             paragraphs,
         });
     }
@@ -293,7 +325,7 @@ fn read_pres_tree(data_tree: &RawTree) -> Option<(Vec<PresNode>, usize)> {
 
     let mut nodes: Vec<PresNode> = Vec::new();
     // Data points keyed by modelId, so a `presOf` can find the text.
-    let mut data_text: Vec<(String, Vec<Vec<DiagramRun>>)> = Vec::new();
+    let mut data_text: Vec<(String, Vec<DiagramParagraph>)> = Vec::new();
 
     for &pt in children {
         let RawKind::Element { name, .. } = &data_tree.node(pt).kind else {
@@ -323,10 +355,24 @@ fn read_pres_tree(data_tree: &RawTree) -> Option<(Vec<PresNode>, usize)> {
             // `dgm:t` has exactly an `a:bodyPr`/`a:lstStyle`/`a:p*` body —
             // the same grammar `dsp:txBody` has, so it is read by the same
             // reader rather than by a second copy of it.
+            // A `dgm:t` paragraph authors no `a:pPr@algn` at all (this
+            // fixture's are bare `<a:p><a:r>...`), so the default handed
+            // in here is what every line of a synthesized diagram gets:
+            // `ctr`, the `dgm:alg type="tx"` algorithm's own default
+            // horizontal alignment. See `synthesize_diagram_shapes`'s own
+            // `text_insets` comment for the evidence.
+            // The 90% line spacing is the same default: a `dgm:t`
+            // authors no `a:lnSpc` either, and PowerPoint's own diagram
+            // engine puts `<a:spcPct val="90000"/>` on every paragraph of
+            // every drawing part it generates
+            // ([`DiagramParagraph::line_spacing_pct1000`]). Confirmed on
+            // this very fixture: at 90% the `ctr`-anchored 65pt pillar
+            // label's baseline lands within 0.3px of PowerPoint's own
+            // export, where 100% lands 5px low.
             let paras = direct_child_by_local(data_tree, pt, b"t")
-                .map(|t| read_txbody_paragraphs(data_tree, t))
+                .map(|t| read_txbody_paragraphs(data_tree, t, AlignKind::Center, 90_000))
                 .unwrap_or_default();
-            if !paras.iter().all(std::vec::Vec::is_empty) {
+            if !paras.iter().all(|p| p.runs.is_empty()) {
                 data_text.push((model_id, paras));
             }
         }

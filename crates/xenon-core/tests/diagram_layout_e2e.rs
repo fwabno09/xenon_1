@@ -19,13 +19,11 @@
 //! COM-exported 960x720 PNG of this slide, at the same pixel** — never
 //! captured from this engine's output.
 //!
-//! What this file deliberately does NOT pin is glyphs. Diagram text is
-//! still painted top-left rather than centred in its shape — a
-//! pre-existing, disclosed first-slice gap in the shared diagram text
-//! path (`xenon_core::render`'s own note), unrelated to geometry, and
-//! shared with every diagram the drawing-part path already renders. The
-//! sample points below all sit in flat fill, clear of any glyph, so they
-//! measure the boxes and their colours and nothing else.
+//! The `BANDS`/`OUTSIDE` sample points all sit in flat fill, clear of
+//! any glyph, so they measure the boxes and their colours and nothing
+//! else. Where the glyphs land is pinned separately, and against the
+//! same export, by
+//! [`real_world_lo_sd_table_list_centres_its_text_where_powerpoint_does`].
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::fs;
@@ -131,6 +129,86 @@ fn real_world_lo_sd_table_list_lays_out_hlist3_from_its_layout_definition() {
             [255, 255, 255],
             "({x}, {y}) {label}: must stay the slide's own white -- the laid-out \
              diagram may not extend past the graphic frame's own a:ext"
+        );
+    }
+}
+
+/// The white-glyph ink box inside `(x0, y0)..=(x1, y1)`, as the two sums
+/// `(min_x + max_x, min_y + max_y)` — twice the ink's own centre, in
+/// integers, so a half-pixel centre needs no float comparison.
+///
+/// "White" is `min(R, G, B) > 200`, which separates the `lt1` glyph fill
+/// from the `accent1` band under it (`min` there is 79) in both
+/// PowerPoint's export and this engine's. Each window is inset from its
+/// band so the band's own white outline — and the white divider between
+/// the two pillars — stays outside it.
+fn white_ink_centre_sums(pixels: &[u8], width: u32, rect: (u32, u32, u32, u32)) -> (u32, u32) {
+    let (x0, y0, x1, y1) = rect;
+    let (mut min_x, mut max_x, mut min_y, mut max_y) = (u32::MAX, 0u32, u32::MAX, 0u32);
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let i = ((y * width + x) * 4) as usize;
+            if pixels[i].min(pixels[i + 1]).min(pixels[i + 2]) > 200 {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    assert!(min_x <= max_x, "no white ink at all in {rect:?}");
+    (min_x + max_x, min_y + max_y)
+}
+
+/// **Where PowerPoint puts this diagram's three labels, measured off its
+/// own export.**
+///
+/// `hList3` gives every text node `<dgm:alg type="tx"/>` with no
+/// `dgm:param` children, and that algorithm's own defaults are
+/// `txAnchorVert="mid"` / `parTxLTRAlign="ctr"` — so all three labels
+/// belong centred both ways in their bands, which is exactly what
+/// PowerPoint's own 960x720 COM export of this slide shows: "Parent"'s
+/// white ink spans x 387..575, y 185..231; "Child 1"'s x 204..435,
+/// y 375..433; "Child 2"'s x 524..755, y 375..433.
+///
+/// **Every number below is read out of that PNG at that pixel**, never
+/// captured from this engine. The 3px tolerance covers two known,
+/// separately disclosed gaps that move the ink's *extent* without moving
+/// its centre: this engine shapes against Carlito where PowerPoint used
+/// Calibri, and its constraint-only font fit lands the roof at 53pt
+/// against PowerPoint's ~55 (`fit_font_size_centipt`'s own note).
+///
+/// Before diagram text was placed in a text box at all, this render put
+/// "Parent"'s ink at x 175..356, y 174..218 — centre sums (531, 392)
+/// against PowerPoint's (962, 416). The three assertions below therefore
+/// separate the fix from its absence by hundreds of pixels, not by the
+/// tolerance.
+#[test]
+fn real_world_lo_sd_table_list_centres_its_text_where_powerpoint_does() {
+    let Some(pptx_bytes) = test_examples_pptx_or_skip("lo_sd_table-list.pptx") else {
+        return;
+    };
+    let png_bytes =
+        render_slide_png_with_theme(&pptx_bytes, "/ppt/slides/slide1.xml", SCALE_FX_ONE)
+            .expect("renders");
+    let (width, height, pixels) = decode_png(&png_bytes);
+    assert_eq!((width, height), (960, 720));
+
+    // (window inset inside the band, PowerPoint's own (x, y) centre sums,
+    // label). Roof is y 147..274 and pillars y 277..542, split at x 480;
+    // every window keeps 5px clear of those edges.
+    let cases: &[((u32, u32, u32, u32), (u32, u32), &str)] = &[
+        ((170, 155, 790, 265), (962, 416), "\"Parent\" across the roof"),
+        ((170, 285, 470, 535), (639, 808), "\"Child 1\" in the left pillar"),
+        ((490, 285, 790, 535), (1279, 808), "\"Child 2\" in the right pillar"),
+    ];
+    for &(rect, (want_x, want_y), label) in cases {
+        let (got_x, got_y) = white_ink_centre_sums(&pixels, width, rect);
+        assert!(
+            got_x.abs_diff(want_x) <= 6 && got_y.abs_diff(want_y) <= 6,
+            "{label}: ink centre sums (min+max) are ({got_x}, {got_y}); \
+             PowerPoint's own export reads ({want_x}, {want_y}). Tolerance is \
+             6, i.e. 3px of centre."
         );
     }
 }

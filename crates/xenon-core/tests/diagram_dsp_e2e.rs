@@ -26,9 +26,10 @@
 //!   (6095999, 4887514) EMU -> px (~640, ~513);
 //! - theme1.xml accent1 = srgbClr 4472C4 -> RGBA (68, 114, 196, 255).
 //!
-//! Both center samples sit far from the slice's own top-left-inset text
-//! ("A"/"B", sz 6500 — the disclosed not-yet-centered first-slice text
-//! placement), so they prove fill paint, not glyph coverage.
+//! Both center samples sit in flat fill clear of the "A"/"B" glyphs, so
+//! they prove fill paint, not glyph coverage. Text placement is pinned
+//! separately, and against PowerPoint's own export, by
+//! [`real_smartart_fixture_centres_its_dsp_text_where_powerpoint_does`].
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::fs;
@@ -123,4 +124,86 @@ fn real_smartart_fixture_paints_the_embedded_dsp_rects() {
          white -- the slice paints the dsp shapes' own authored boxes, \
          never a blanket fill of the whole frame"
     );
+}
+
+/// The white-glyph ink box inside `(x0, y0)..=(x1, y1)`, as the two sums
+/// `(min_x + max_x, min_y + max_y)` — twice the ink's own center, in
+/// integers, so a half-pixel center needs no float comparison.
+///
+/// "White" is `min(R, G, B) > 200`, which separates the `lt1` glyph fill
+/// from the `accent1` band it sits on (`min` there is 0x44) in both
+/// PowerPoint's export and this engine's. The window must stay clear of
+/// each band's own white outline, hence the inset corners at the call
+/// site.
+fn white_ink_center_sums(
+    pixels: &[u8],
+    width: u32,
+    rect: (u32, u32, u32, u32),
+) -> (u32, u32) {
+    let (x0, y0, x1, y1) = rect;
+    let (mut min_x, mut max_x, mut min_y, mut max_y) = (u32::MAX, 0u32, u32::MAX, 0u32);
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let i = ((y * width + x) * 4) as usize;
+            if pixels[i].min(pixels[i + 1]).min(pixels[i + 2]) > 200 {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    assert!(min_x <= max_x, "no white ink at all in {rect:?}");
+    (min_x + max_x, min_y + max_y)
+}
+
+/// **Where PowerPoint puts a diagram label, measured off its own export.**
+///
+/// Each `dsp:sp` here authors `a:bodyPr anchor="ctr" lIns="247650"
+/// tIns="247650" ...`, `a:pPr algn="ctr"` with `a:lnSpc spcPct="90000"`,
+/// and a `dsp:txXfrm` equal to its own box. In PowerPoint's own 1280x720
+/// COM export of this slide the `A` glyph's white ink spans x 617..663,
+/// y 176..231 and the `B` glyph's x 624..659, y 483..537 — i.e. centered
+/// horizontally on the band (x center 640.0, the band's own center) and
+/// sitting 3.5px ABOVE the band's vertical center (203.5 against 207.0),
+/// which is what centering a `lnSpc`-scaled line box whose baseline is
+/// one winDescent above its bottom edge produces.
+///
+/// **Every number below is read out of that PNG at that pixel**, never
+/// captured from this engine. The centers are compared with a 3px
+/// tolerance because this engine shapes against Carlito where PowerPoint
+/// used Calibri, and the two disagree on `A`'s advance by ~1px a side.
+///
+/// Before diagram text was placed in its own text box at all, this
+/// render put `A`'s ink at x 432..480, y 108..163 — 184px left and 68px
+/// up, nowhere near the tolerance, so this test discriminates the fix
+/// from its absence by two orders of magnitude.
+#[test]
+fn real_smartart_fixture_centres_its_dsp_text_where_powerpoint_does() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_oox_smartart-groupshape.pptx") else {
+        return;
+    };
+    let package =
+        Package::open(&bytes, &OpcLimits::default(), &XmlLimits::default()).expect("opens");
+    let names = slide_part_names(&package);
+    let png_bytes = render_slide_png_with_theme(&bytes, &names[0], SCALE_FX_ONE).expect("renders");
+    let (width, height, pixels) = decode_png(&png_bytes);
+    assert_eq!((width, height), (1280, 720));
+
+    // (window inset inside the band, PowerPoint's own (x, y) center sums,
+    // label). Band A is y 77..337, band B y 383..643, both x 422..858.
+    let cases: &[((u32, u32, u32, u32), (u32, u32), &str)] = &[
+        ((426, 81, 854, 333), (1280, 407), "the A band's own glyph"),
+        ((426, 387, 854, 639), (1283, 1020), "the B band's own glyph"),
+    ];
+    for &(rect, (want_x, want_y), label) in cases {
+        let (got_x, got_y) = white_ink_center_sums(&pixels, width, rect);
+        assert!(
+            got_x.abs_diff(want_x) <= 6 && got_y.abs_diff(want_y) <= 6,
+            "{label}: ink center sums (min+max) are ({got_x}, {got_y}); \
+             PowerPoint's own export reads ({want_x}, {want_y}). Tolerance is \
+             6 (3px of center). A top-left-anchored render reads (912, 271) \
+             for the A band."
+        );
+    }
 }

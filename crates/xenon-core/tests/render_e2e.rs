@@ -694,10 +694,15 @@ fn table_cell_paint_additions_for_test(
 }
 
 /// Mirrors `xenon_core::render::diagram_paint_additions` (private to that
-/// crate) exactly -- [`table_cell_paint_additions_for_test`]'s own doc
-/// comment has the full "why this needs to exist at all" account; this is
-/// its SmartArt-diagram sibling, applied to a diagram's own pre-laid-out
+/// crate) -- [`table_cell_paint_additions_for_test`]'s own doc comment
+/// has the full "why this needs to exist at all" account; this is its
+/// SmartArt-diagram sibling, applied to a diagram's own pre-laid-out
 /// `dsp:sp` shapes instead of a table's derived cell grid.
+///
+/// **Boxes and fills only.** Production's text half
+/// (`diagram_shape_glyph_runs`) is deliberately not reproduced -- see the
+/// assert inside for why, and for the guarantee that no caller can reach
+/// the divergence without failing loudly.
 fn diagram_paint_additions_for_test(
     diagrams: &[(ObjectId, Vec<xenon_core::diagram::ResolvedDiagramShape>)],
     scene: &xenon_layout::scene::ResolvedScene,
@@ -767,43 +772,30 @@ fn diagram_paint_additions_for_test(
                 kinds.push((id, dsp.kind));
             }
 
-            let text_color = dsp.text_color.map_or(xenon_raster::backend::Rgba8::BLACK, to_rgba8);
-            for (para_idx, paragraph) in dsp.paragraphs.iter().enumerate() {
-                let line_index = u32::try_from(para_idx).unwrap_or(u32::MAX);
-                for run in paragraph {
-                    let sz_centipt =
-                        run.sz_centipt.unwrap_or(xenon_core::text::DEFAULT_SZ_CENTIPT);
-                    let glyphs = reshape_glyphs_for_test(
-                        &run.text,
-                        sz_centipt,
-                        xenon_core::fonts::CARLITO_REGULAR,
-                    )
-                    .unwrap_or_default();
-                    let line_top_offset_emu = xenon_core::text::shape_line_top_offset_emu(
-                        xenon_core::text::TextInsets::default(),
-                        sz_centipt,
-                        Some(xenon_core::fonts::CARLITO_REGULAR),
-                    );
-                    glyph_runs.push((
-                        id,
-                        GlyphRunPaint {
-                            line_index,
-                            sz_centipt,
-                            color: text_color,
-                            bold: false,
-                            italic: false,
-                            font_bytes: None,
-                            underline: xenon_raster::backend::TextDecoration::None,
-                            strike: xenon_raster::backend::TextDecoration::None,
-                            baseline_shift_pct1000: 0,
-                            line_start_offset_emu: xenon_core::text::DEFAULT_INSET_L_EMU,
-                            line_top_offset_emu,
-                            glyphs,
-                            shadow: None,
-                        },
-                    ));
-                }
-            }
+            // **Text is the one half of production this mirror does NOT
+            // reproduce.** Placing a diagram label needs the shape's own
+            // `dsp:txXfrm` rectangle, its `a:bodyPr@anchor`/insets, each
+            // paragraph's own `a:pPr@algn` and its `a:lnSpc`-scaled line
+            // box -- `xenon_core::render::diagram_shape_glyph_runs`, and
+            // a second hand-maintained copy of that model here would
+            // certify only that the copy matches itself. The three tests
+            // that call this helper all render decks with no `ppt/
+            // diagrams` parts at all, so `diagrams` is empty for every
+            // one of them and this branch is unreachable there; the
+            // assert makes that a loud failure rather than a silent
+            // divergence the moment someone points this helper at a deck
+            // that does carry one. Diagram text placement is pinned
+            // against PowerPoint's own exports in `diagram_dsp_e2e.rs`
+            // and `diagram_layout_e2e.rs` instead.
+            assert!(
+                dsp.paragraphs.iter().all(|p| p.runs.is_empty()),
+                "diagram_paint_additions_for_test does not mirror production's \
+                 diagram TEXT placement (xenon_core::render::\
+                 diagram_shape_glyph_runs). Every caller so far renders a deck \
+                 with no diagram parts; this one carries diagram text, so this \
+                 reconstruction would silently disagree with the real renderer."
+            );
+            let _ = dsp.text_color.map_or(xenon_raster::backend::Rgba8::BLACK, to_rgba8);
         }
     }
 
