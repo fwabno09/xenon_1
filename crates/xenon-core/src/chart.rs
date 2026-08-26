@@ -217,6 +217,25 @@ impl ChartTextStyle {
     }
 }
 
+/// A chart element's own outline (`c:spPr/a:ln`) -- the colour it is
+/// drawn in, plus its width in EMU.
+///
+/// Real and visible: `poi_chart-texture-bg.pptx` and
+/// `poi_chart-picture-bg.pptx` both author
+/// `c:chartSpace/c:spPr/a:ln w="28575"` filled `accent1` +
+/// `lumMod 75000`, and PowerPoint draws a 3px `2F5597` frame right
+/// around the whole chart on both. Painting nothing there left about
+/// 8,500 pixels of solid colour missing from each.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChartLine {
+    /// `a:ln/a:solidFill`, base colour plus transform chain. An
+    /// `a:noFill` (or any non-solid fill) yields no [`ChartLine`] at
+    /// all rather than a transparent one.
+    pub color: FillRef,
+    /// `a:ln@w`, EMU. [`DEFAULT_CHART_LINE_W_EMU`] when absent or zero.
+    pub width_emu: i64,
+}
+
 /// One `c:ser`, narrowly lifted (see the module's own doc comment for the
 /// exact scope).
 #[derive(Debug, Clone, PartialEq)]
@@ -405,6 +424,10 @@ pub struct RawChart {
     /// The chart title's own style — `c:title`'s own `c:txPr` over
     /// `c:chartSpace`'s.
     pub title_style: ChartTextStyle,
+    /// `c:chartSpace/c:spPr/a:ln` -- the outline around the whole chart
+    /// frame. `None` for the `<a:ln><a:noFill/></a:ln>` every other
+    /// chart in this corpus authors.
+    pub chart_space_border: Option<ChartLine>,
     /// `c:valAx/c:majorGridlines/c:spPr/a:ln/a:solidFill` (or
     /// `c:catAx`'s, for a radar chart's own concentric rings), base
     /// colour plus transform chain. `None` when the gridlines are
@@ -614,6 +637,7 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
         .unwrap_or_default()
         .or(&space_style);
     let gridline_color = major_gridline_color(tree, plot_area);
+    let chart_space_border = sp_pr_line(tree, tree.root_index());
     let value_axis_gridlines = has_major_gridlines(tree, plot_area, b"valAx");
     let category_axis_gridlines = has_major_gridlines(tree, plot_area, b"catAx");
     let legend = legend_of(tree, chart);
@@ -634,6 +658,7 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
         bar_overlap_pct,
         label_style,
         title_style,
+        chart_space_border,
         gridline_color,
         value_axis_gridlines,
         category_axis_gridlines,
@@ -1016,6 +1041,28 @@ fn solid_fill_ref_in(tree: &RawTree, solid_fill: usize) -> Option<FillRef> {
     None
 }
 
+/// ECMA-376's own "absent or zero `a:ln@w` is a hairline" rule, resolved
+/// to this project's own hairline size -- `9_525` EMU, 0.75pt, one device
+/// pixel at the reference 96dpi. Only reached by a chart that authors an
+/// `a:ln` with a real `a:solidFill` but no width; both files in this
+/// corpus that author a chart-space outline give it `w="28575"`.
+const DEFAULT_CHART_LINE_W_EMU: i64 = 9_525;
+
+/// `node`'s own `c:spPr/a:ln` -> [`ChartLine`]. `None` when there is no
+/// `c:spPr`, no `a:ln`, or the line's fill is anything but
+/// `a:solidFill` (`a:noFill` above all -- the common case).
+fn sp_pr_line(tree: &RawTree, node: usize) -> Option<ChartLine> {
+    let ln = direct_child_by_local(tree, node, b"spPr")
+        .and_then(|sp| direct_child_by_local(tree, sp, b"ln"))?;
+    let color = direct_child_by_local(tree, ln, b"solidFill")
+        .and_then(|sf| solid_fill_ref_in(tree, sf))?;
+    let width_emu = element_attr_utf8(tree, ln, b"w")
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|w| *w > 0)
+        .unwrap_or(DEFAULT_CHART_LINE_W_EMU);
+    Some(ChartLine { color, width_emu })
+}
+
 /// `owner`'s own `c:txPr/a:p/a:pPr/a:defRPr` -> [`ChartTextStyle`]; an
 /// all-`None` style when `owner` has no `c:txPr`, or one that carries no
 /// `a:defRPr` (a bare `<c:txPr><a:bodyPr/><a:lstStyle/></c:txPr>`).
@@ -1344,6 +1391,49 @@ mod tests {
                 xenon_layout::color::ColorTransformOp::LumMod(15_000),
                 xenon_layout::color::ColorTransformOp::LumOff(85_000),
             ]
+        );
+    }
+
+    /// `c:chartSpace/c:spPr/a:ln` -- byte-faithful from
+    /// `poi_chart-texture-bg.pptx`, whose 3px `2F5597` frame PowerPoint
+    /// draws and this renderer used to omit entirely. The
+    /// `<a:ln><a:noFill/></a:ln>` every other chart authors must stay
+    /// `None`, not a transparent line.
+    /// REQ: CHT-REQ-8 (chart element outlines)
+    #[test]
+    fn parse_chart_space_reads_the_chart_space_outline() {
+        let body = r#"<c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart>"#;
+        let read = |sp_pr: &str| {
+            let xml = format!(
+                r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">{body}{sp_pr}</c:chartSpace>"#
+            )
+            .into_bytes();
+            let tree = RawTree::parse(&xml, &XmlLimits::default()).expect("parses");
+            parse_chart_space(&tree).expect("parses").chart_space_border
+        };
+        let border = read(
+            r#"<c:spPr><a:ln w="28575"><a:solidFill><a:schemeClr val="accent1"><a:lumMod val="75000"/></a:schemeClr></a:solidFill></a:ln><a:effectLst/></c:spPr>"#,
+        )
+        .expect("a solid a:ln is a real outline");
+        assert_eq!(border.width_emu, 28_575, "2.25pt, 3px at 96dpi");
+        assert_eq!(border.color.base, FillColorRef::Scheme("accent1".to_string()));
+        assert_eq!(
+            border.color.transforms,
+            vec![xenon_layout::color::ColorTransformOp::LumMod(75_000)]
+        );
+
+        assert_eq!(
+            read(r#"<c:spPr><a:ln><a:noFill/></a:ln></c:spPr>"#),
+            None,
+            "an explicitly unfilled line paints nothing"
+        );
+        assert_eq!(read(""), None, "no c:spPr at all");
+        assert_eq!(
+            read(r#"<c:spPr><a:ln><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></a:ln></c:spPr>"#)
+                .expect("solid")
+                .width_emu,
+            9_525,
+            "absent a:ln@w is ECMA's own hairline"
         );
     }
 

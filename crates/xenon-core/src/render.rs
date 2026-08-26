@@ -2221,7 +2221,9 @@ fn resolve_slide_render_inputs(
         fills,
         kinds,
         strokes,
-        widths,
+        // `mut`: a chart-space outline is the one synthesized shape with
+        // a real authored stroke width of its own.
+        mut widths,
         // `mut`: the table grid lines appended below contribute their own
         // `StrokeStyle` entries (subpixel positioning).
         mut styles,
@@ -2400,14 +2402,22 @@ fn resolve_slide_render_inputs(
     // entries) -- see `chart_paint_additions`'s own doc comment for the
     // exact v1 scope (SPEC-23 CHT-REQ-7; the pipeline stage-3 hook of
     // CHT-REQ-3).
-    let (chart_shapes, chart_fills, chart_strokes, chart_kinds, chart_styles, chart_glyph_runs) =
-        chart_paint_additions(&charts, &scene, &clr_map, &scheme);
+    let (
+        chart_shapes,
+        chart_fills,
+        chart_strokes,
+        chart_kinds,
+        chart_styles,
+        chart_glyph_runs,
+        chart_widths,
+    ) = chart_paint_additions(&charts, &scene, &clr_map, &scheme);
     scene.shapes.extend(chart_shapes);
     fills.extend(chart_fills);
     strokes.extend(chart_strokes);
     kinds.extend(chart_kinds);
     styles.extend(chart_styles);
     glyph_runs.extend(chart_glyph_runs);
+    widths.extend(chart_widths);
     Ok(SlideRenderInputs {
         scene,
         fills,
@@ -3944,6 +3954,11 @@ struct ChartPaintCtx<'a> {
     kinds: &'a mut Vec<(ObjectId, PathKind)>,
     styles: &'a mut Vec<(ObjectId, StrokeStyle)>,
     glyph_runs: &'a mut Vec<(ObjectId, GlyphRunPaint)>,
+    /// Stroke widths, EMU — only [`ChartPaintCtx::stroke_rect`] pushes
+    /// here. Every other stroked chart element (gridline, spoke, line
+    /// segment) deliberately pushes nothing, keeping the raster
+    /// backend's own scaled hairline.
+    widths: &'a mut Vec<(ObjectId, i64)>,
 }
 
 impl ChartPaintCtx<'_> {
@@ -4031,6 +4046,24 @@ impl ChartPaintCtx<'_> {
             },
         ));
         id
+    }
+
+    /// A stroke-only axis-aligned rectangle at a real, authored width —
+    /// the chart-space outline (`c:chartSpace/c:spPr/a:ln`), and the
+    /// only chart element with a width of its own.
+    fn stroke_rect(&mut self, x0: i64, y0: i64, x1: i64, y1: i64, color: Rgba8, width_emu: i64) {
+        let id = self.next_id();
+        self.shapes.push(ResolvedShape {
+            id,
+            transform: Affine2Fx::IDENTITY,
+            local_off: (x0.min(x1), y0.min(y1)),
+            local_ext: ((x1 - x0).abs(), (y1 - y0).abs()),
+            rot_60kdeg: 0,
+            flip_h: false,
+            flip_v: false,
+        });
+        self.strokes.push((id, color));
+        self.widths.push((id, width_emu));
     }
 
     /// One arbitrary (possibly diagonal) straight stroke-only segment — a
@@ -5003,6 +5036,7 @@ fn chart_paint_additions(
     Vec<(ObjectId, PathKind)>,
     Vec<(ObjectId, StrokeStyle)>,
     Vec<(ObjectId, GlyphRunPaint)>,
+    Vec<(ObjectId, i64)>,
 ) {
     let mut shapes = Vec::new();
     let mut fills = Vec::new();
@@ -5010,6 +5044,7 @@ fn chart_paint_additions(
     let mut kinds = Vec::new();
     let mut styles = Vec::new();
     let mut glyph_runs = Vec::new();
+    let mut widths = Vec::new();
 
     for (frame_id, chart) in charts {
         let Some(frame_shape) = scene.shapes.iter().find(|s| s.id == *frame_id) else {
@@ -5223,6 +5258,7 @@ fn chart_paint_additions(
             kinds: &mut kinds,
             styles: &mut styles,
             glyph_runs: &mut glyph_runs,
+            widths: &mut widths,
         };
 
         // Chart-own background fills (`c:chartSpace/c:spPr` over the
@@ -5250,6 +5286,17 @@ fn chart_paint_additions(
                 ChartBgFill::Picture { .. } => {
                     ctx.background_rect(*frame_id, frame.0, frame.1, frame.2, frame.3);
                 }
+            }
+        }
+        // The chart space's own outline, painted with its background
+        // and before any content: `poi_chart-texture-bg.pptx` and
+        // `poi_chart-picture-bg.pptx` both author a 2.25pt
+        // `accent1`/`lumMod 75000` frame that PowerPoint draws as a 3px
+        // `2F5597` rectangle around the whole chart, and that this
+        // renderer painted not at all.
+        if let Some(border) = &chart.chart_space_border {
+            if let Some(rgba) = resolve_chart_fill_ref(&border.color, clr_map, scheme) {
+                ctx.stroke_rect(frame.0, frame.1, frame.2, frame.3, rgba, border.width_emu);
             }
         }
         if let Some(bg) = &chart.plot_area_bg {
@@ -5317,7 +5364,7 @@ fn chart_paint_additions(
         }
     }
 
-    (shapes, fills, strokes, kinds, styles, glyph_runs)
+    (shapes, fills, strokes, kinds, styles, glyph_runs, widths)
 }
 
 /// [`ResolvedColor`] (this crate's own, alpha-bearing resolved-color
@@ -11321,6 +11368,26 @@ mod chart_text_style_tests {
             ),
             (134, 134, 134)
         );
+    }
+
+    /// `poi_chart-texture-bg.pptx` and `poi_chart-picture-bg.pptx` both
+    /// author their chart-space outline as `accent1` + `lumMod 75000`.
+    /// **The expected value is PowerPoint's own exported pixel**: that
+    /// frame renders `(47, 85, 151)` in both, three device pixels wide,
+    /// at 2.25pt.
+    #[test]
+    fn chart_space_outline_colour_matches_powerpoints_own_pixels() {
+        let (clr_map, scheme) = office_theme();
+        let border = resolve_chart_fill_ref(
+            &FillRef {
+                base: FillColorRef::Scheme("accent1".to_string()),
+                transforms: vec![ColorTransformOp::LumMod(75_000)],
+            },
+            &clr_map,
+            &scheme,
+        )
+        .expect("accent1 resolves");
+        assert_eq!((border.r, border.g, border.b), (47, 85, 151));
     }
 
     /// An unresolvable scheme name yields `None`, so the caller keeps
