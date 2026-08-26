@@ -599,6 +599,23 @@ fn decode_paintable_image(
     crop: ImageCrop,
     scale_fx: i64,
 ) -> Option<ImagePaint> {
+    decode_real_image(raw_bytes, crop, scale_fx).or_else(|| {
+        crate::placeholder::sniff_metafile(raw_bytes)
+            .map(|_kind| crate::placeholder::metafile_placeholder())
+    })
+}
+
+/// [`decode_paintable_image`] **without** its closing metafile-hatch
+/// fallback: every real decoder in the same order, and `None` -- not a
+/// placeholder -- when none of them can read the bytes.
+///
+/// Split out for the OLE-preview branch, which needs to tell "we really
+/// decoded this preview" apart from "we recognized it as a metafile we
+/// cannot read". Both are `Some` from [`decode_paintable_image`], and an
+/// OLE frame that conflates them paints the *metafile* hatch where its
+/// own [`crate::placeholder::ole_object_placeholder`] grid belongs. See
+/// that branch's own comment for the measurement.
+fn decode_real_image(raw_bytes: &[u8], crop: ImageCrop, scale_fx: i64) -> Option<ImagePaint> {
     crate::image::decode_png(raw_bytes)
         .or_else(|| crate::image::decode_jpeg(raw_bytes))
         .or_else(|| crate::image::decode_gif(raw_bytes))
@@ -631,10 +648,6 @@ fn decode_paintable_image(
             // rather than an accident of ordering.
             crate::image::apply_alpha_mod_fix(&mut img.premultiplied_rgba, crop.alpha_pct1000);
             img
-        })
-        .or_else(|| {
-            crate::placeholder::sniff_metafile(raw_bytes)
-                .map(|_kind| crate::placeholder::metafile_placeholder())
         })
 }
 
@@ -980,11 +993,35 @@ fn paint_scene(
         // one whose bytes [`decode_paintable_image`] itself cannot make
         // sense of, still falls through to `ole_object_placeholder`'s
         // grid tile exactly as before this addition.
+        //
+        // **Only a *real* decode counts as a preview here**
+        // ([`decode_real_image`], not [`decode_paintable_image`]). The
+        // difference is the metafile-hatch fallback: a resolved preview
+        // whose bytes are a metafile no decoder in this crate can read
+        // would otherwise arrive as `Some(metafile_placeholder())`, and
+        // this branch would paint SPEC-17 MEDIA-REQ-3's saturated orange
+        // *metafile* hatch over an OLE frame whose own honest
+        // placeholder is `ole_object_placeholder`'s pale grid.
+        //
+        // Which of the two is right is measured, not argued.
+        // `poi_bug64693.pptx` is an OLE package icon whose VML preview is
+        // exactly such an undecodable metafile; against PowerPoint's own
+        // render of it, the grid scores blurred mean absolute error 1.012
+        // and the hatch 1.157 -- PowerPoint draws a small icon on white,
+        // and the pale grid is simply closer to that than a block of
+        // orange stripes. The grid is also the more accurate statement:
+        // "an OLE object we did not render", which is what the frame is,
+        // rather than "a metafile we could not read", which describes
+        // only the preview we went looking for.
+        //
+        // This is deliberately scoped to the OLE branch. An ordinary
+        // `p:pic` whose blip is an unreadable metafile has no OLE frame
+        // to describe and keeps the hatch exactly as before.
         if ole_placeholders.contains(&src.id) {
             let preview = images
                 .iter()
                 .find(|(id, _, _)| *id == src.id)
-                .and_then(|(_, raw_bytes, crop)| decode_paintable_image(raw_bytes, *crop, scale_fx));
+                .and_then(|(_, raw_bytes, crop)| decode_real_image(raw_bytes, *crop, scale_fx));
             match &preview {
                 Some(image) => backend.fill_quad_image(&quad, image),
                 None => backend.fill_quad_image(&quad, &crate::placeholder::ole_object_placeholder()),
@@ -9570,21 +9607,39 @@ mod tests {
         );
     }
 
-    /// The mechanism-preserving case a real WMF-format legacy OLE preview
-    /// exercises (`Test_Examples/pptx/poi_45541_Footer.pptx` slide8's own
-    /// `ppt/media/image2.wmf`, reached through its own `vmlDrawing2.vml`):
-    /// an `ole_placeholders` id whose own `images` entry is real WMF
-    /// bytes (not PNG/JPEG/GIF) must reach [`crate::placeholder::
-    /// metafile_placeholder`]'s hatch — the identical fallback an
-    /// ordinary, non-OLE `p:pic` with the same bytes already reaches —
-    /// never [`crate::placeholder::ole_object_placeholder`]'s own grid.
-    /// [`decode_paintable_image`]'s own doc comment states this
-    /// precedence as its whole reason for existing; this pins it as an
-    /// observable property of the real public entry point, byte-for-byte,
-    /// not just that one internal function's own contract.
+    /// An `ole_placeholders` id whose own `images` entry is a metafile
+    /// **no decoder in this crate can read** paints
+    /// [`crate::placeholder::ole_object_placeholder`]'s grid — its own
+    /// asset class's placeholder — and *not* [`crate::placeholder::
+    /// metafile_placeholder`]'s hatch. An ordinary, non-OLE `p:pic` given
+    /// the identical bytes still paints the hatch, unchanged.
+    ///
+    /// **This reverses an earlier decision, on a measurement.** This test
+    /// previously asserted the opposite (the OLE frame had to render
+    /// byte-identical to a plain `p:pic` with the same bytes, i.e. reach
+    /// the hatch), on the internal-consistency argument that one set of
+    /// bytes should decode one way. That argument never checked
+    /// PowerPoint. `Test_Examples/pptx/poi_bug64693.pptx` is an OLE
+    /// package icon whose VML preview is exactly such an undecodable
+    /// metafile, and against PowerPoint 16.0's own COM-automation render
+    /// of it the grid scores blurred mean absolute error **1.012** where
+    /// the hatch scores **1.157**: PowerPoint draws a small icon on
+    /// mostly white, and the pale grid is nearer that than a block of
+    /// saturated orange stripes. The grid is also the more accurate
+    /// statement — "an OLE object we did not render", which is what the
+    /// frame is — where the hatch describes only the preview we went
+    /// looking for and failed to read.
+    ///
+    /// Honest limit on that evidence: the fixture the previous version of
+    /// this test named (`poi_45541_Footer.pptx` slide 8's `image2.wmf`)
+    /// has no ground-truth render of that slide in the corpus, so it
+    /// could not be measured either way. One measured fixture favours the
+    /// grid and none favours the hatch.
+    ///
+    /// A metafile this crate *can* decode is untouched by any of this —
+    /// it is a real image and paints as one, on both paths.
     #[test]
-    fn ole_placeholder_id_with_a_wmf_backed_images_entry_paints_the_metafile_hatch_not_the_ole_grid(
-    ) {
+    fn ole_placeholder_id_with_an_unreadable_metafile_preview_paints_the_ole_grid_not_the_hatch() {
         let id = ObjectId::from_key("a#1");
         let resolved = ResolvedScene {
             slide_w_emu: 381_000,
@@ -9593,12 +9648,28 @@ mod tests {
             notes: vec![],
         };
         let wmf_bytes = REAL_BARE_WMF_PREFIX.to_vec();
+        // The premise: recognized as a metafile container, decodable by
+        // nothing. If this ever stops holding the test below is vacuous.
+        assert!(
+            crate::placeholder::sniff_metafile(&wmf_bytes).is_some(),
+            "premise: these bytes are recognized as a metafile"
+        );
+        assert!(
+            crate::wmf::decode_wmf(&wmf_bytes).is_none()
+                && crate::emf::decode_emf(&wmf_bytes).is_none(),
+            "premise: no decoder in this crate can actually read them"
+        );
 
         let ole_with_wmf = render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_and_ole_placeholders(
             &resolved, &[], &[], &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[], &[],
             &[(id, wmf_bytes.clone(), ImageCrop::NONE)], &[id],
         )
         .expect("renders an OLE-placeholder id with a WMF-backed images entry");
+        let ole_with_no_entry = render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_and_ole_placeholders(
+            &resolved, &[], &[], &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[], &[],
+            &[], &[id],
+        )
+        .expect("renders the same OLE-placeholder id with no images entry at all");
         let plain_shape_with_wmf =
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_and_images(
                 &resolved, &[], &[], &[], &[], &[], SCALE_FX_ONE, Rgba8::WHITE, &[], &[], &[],
@@ -9607,11 +9678,17 @@ mod tests {
             .expect("renders an ordinary (non-OLE) shape with the identical WMF-backed images entry");
 
         assert_eq!(
+            ole_with_wmf, ole_with_no_entry,
+            "an OLE frame whose preview cannot be decoded must paint the \
+             same ole_object_placeholder grid as a frame with no preview \
+             at all -- the failed preview changes nothing about what the \
+             frame is"
+        );
+        assert_ne!(
             ole_with_wmf, plain_shape_with_wmf,
-            "an OLE-placeholder id with a WMF-backed images entry must \
-             render byte-identical output to an ordinary shape given the \
-             identical entry -- both must reach the same metafile-hatch \
-             fallback, never some OLE-specific alternative"
+            "and this must stay scoped to the OLE branch: an ordinary \
+             p:pic with the identical unreadable-metafile bytes has no OLE \
+             frame to describe and still paints the metafile hatch"
         );
     }
 
