@@ -743,6 +743,36 @@ fn c_abi_verify_returns_a_real_report_describing_the_deck_behind_the_handle() {
     assert_eq!(xn_close(one), XN_OK);
 }
 
+/// App L C.6.4's "absence-of-finding vs absence-of-looking must be
+/// distinguishable downstream" note, proven against the real bytes this
+/// exact C ABI call writes to `*out_json` -- not just against
+/// `xenon-core`'s own Rust-level `Report`. `overflow` (DX-A1) is the one
+/// SPEC-06 diagnostic class this workspace has no detector for at all
+/// (`xenon_core::verify`'s own `UNIMPLEMENTED_CLASSES`); `xn_verify`
+/// exposes no `checks` filter of its own, so a `":filtered"` entry can
+/// never appear here, and every real call must name `overflow` as
+/// `"overflow:not_implemented"` in the report's own `skipped_detectors[]`
+/// -- crossing the C boundary intact, not dropped or renamed by the FFI
+/// layer.
+#[test]
+fn c_abi_verify_names_the_one_unimplemented_class_in_skipped_detectors_across_the_c_boundary() {
+    let (_bytes, handle) = open_fixture("three-slides.pptx");
+    let opts = CString::new("{}").unwrap();
+
+    let mut out = poisoned_out_buf();
+    assert_eq!(unsafe { xn_verify(handle, opts.as_ptr(), &mut out) }, XN_OK);
+    let report = read_buf(&out);
+    unsafe { xn_free_buf(out) };
+
+    assert!(
+        report.contains(r#""skipped_detectors":["overflow:not_implemented"]"#),
+        "the C ABI must forward the one genuinely-unimplemented class's \
+         honest skipped_detectors[] tag intact, not silently drop it: {report}"
+    );
+
+    assert_eq!(xn_close(handle), XN_OK);
+}
+
 // ---------------------------------------------------------------------------
 // xn_version / xn_get_library_info
 // ---------------------------------------------------------------------------
