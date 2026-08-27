@@ -1159,23 +1159,25 @@ pub unsafe extern "C" fn xn_render_png(
 /// detectors that ran, not a clean bill of health against all nine.
 /// Unlike that oracle gap, though, C.6.4's own note ("absence-of-finding
 /// vs absence-of-looking must be distinguishable downstream") **is**
-/// satisfied for `overflow`: the report's `skipped_detectors[]` names it
-/// as `"overflow:not_implemented"` on every real call this symbol makes
-/// (it exposes no `checks` filter of its own, so a `":filtered"` entry
-/// can never appear here), and this symbol forwards that field
+/// satisfied for `overflow`, and for `autofit-mismatch` too (one of
+/// Appendix E's widening classes, outside SPEC-06's own nine, with the
+/// identical missing-detector gap): the report's `skipped_detectors[]`
+/// names both, as `"overflow:not_implemented"` and
+/// `"autofit-mismatch:not_implemented"`, on every real call this symbol
+/// makes (it exposes no `checks` filter of its own, so a `":filtered"`
+/// entry can never appear here), and this symbol forwards that field
 /// byte-for-byte as part of the canonical report it writes to
 /// `*out_json` -- proven against the real bytes this exact C ABI call
 /// produces, not merely against `xenon-core`'s own Rust-level report, by
-/// `c_abi_verify_names_the_one_unimplemented_class_in_skipped_detectors_across_the_c_boundary`
-/// in this crate's own `tests/c_abi.rs`. **This is not yet the whole
-/// property, stated plainly rather than silently overclaimed**:
-/// `xenon_core::verify`'s own `UNIMPLEMENTED_CLASSES` doc comment
-/// discloses a second class, `autofit-mismatch`, with no detector either
-/// but not yet added to that list -- until it is, a deck with a genuine
-/// autofit disagreement produces an empty `diagnostics[]` with no
-/// `skipped_detectors[]` entry naming it, indistinguishable from "checked,
-/// found nothing" at this exact boundary. `overflow`'s own case is
-/// closed; the class of gap C.6.4 warns about is not fully closed yet.
+/// `c_abi_verify_names_the_unimplemented_classes_in_skipped_detectors_across_the_c_boundary`
+/// in this crate's own `tests/c_abi.rs`. **Stated plainly, not
+/// overclaimed**: `xenon_core::verify`'s own `UNIMPLEMENTED_CLASSES` doc
+/// comment names both classes, and a workspace-wide grep this round for
+/// any `DiagnosticClass` variant constructed nowhere outside
+/// `xenon-verify`'s own boilerplate found none left undisclosed -- the
+/// property C.6.4 warns about is genuinely, fully closed for both classes
+/// this workspace currently cannot detect, not just for `overflow` as a
+/// previous round's note here narrowed the claim to.
 ///
 /// **Content problems are never errors here** (API-REQ-16, restated by
 /// C.6.4). A deck full of defects returns `XN_OK` with the defects *in the

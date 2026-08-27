@@ -184,10 +184,10 @@ fn verify_document_reports_a_real_low_contrast_text_run_as_a_contrast_warning() 
 
     assert_eq!(report.document.slide_count, 1);
     // No `checks` filter (bytes-in entry point) and no unusable detector
-    // input -- only the one always-unimplemented class is named.
+    // input -- only the two always-unimplemented classes are named.
     assert_eq!(
         report.skipped_detectors,
-        vec!["overflow:not_implemented"],
+        vec!["overflow:not_implemented", "autofit-mismatch:not_implemented"],
         "{:?}",
         report.skipped_detectors
     );

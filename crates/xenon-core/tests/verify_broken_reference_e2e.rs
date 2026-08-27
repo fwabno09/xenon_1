@@ -152,8 +152,11 @@ fn verify_document_finds_a_real_broken_slide_layout_reference_on_the_correct_sli
     // detector.
     assert_eq!(report.document.slide_count, 3);
     // No `checks` filter (bytes-in entry point) -- every implemented
-    // class ran, so only the one always-unimplemented class is named.
-    assert_eq!(report.skipped_detectors, vec!["overflow:not_implemented"]);
+    // class ran, so only the two always-unimplemented classes are named.
+    assert_eq!(
+        report.skipped_detectors,
+        vec!["overflow:not_implemented", "autofit-mismatch:not_implemented"]
+    );
 
     assert_eq!(
         report.diagnostics.len(),

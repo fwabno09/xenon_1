@@ -284,7 +284,7 @@ fn verify_document_reports_unsupported_feature_for_an_emf_metafile_poster() {
     assert_eq!(report.document.slide_count, 1);
     assert_eq!(
         report.skipped_detectors,
-        vec!["overflow:not_implemented"],
+        vec!["overflow:not_implemented", "autofit-mismatch:not_implemented"],
         "{:?}",
         report.skipped_detectors
     );

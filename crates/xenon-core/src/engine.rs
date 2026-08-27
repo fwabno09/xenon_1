@@ -1131,19 +1131,24 @@ impl Engine {
     /// `off-slide`, `contrast`, `reading-order`, `broken-reference`,
     /// `font-substitution`, `unsupported-script`, `unsupported-feature`).
     /// `crate::verify` implements eight of the nine today; only `overflow`
-    /// has no detector at all in this workspace (`font-substitution`
+    /// has no detector at all *among that nine* (`font-substitution`
     /// joined the implemented seven this round — see
     /// `crate::verify::detect_font_substitution`'s own doc comment for its
     /// exact scope), and all three oracle sections still report `not_run`
-    /// rather than any fabricated `ran` result. The one unimplemented
-    /// class is named in the returned report's own `skipped_detectors[]`
-    /// (a `"<class>:not_implemented"` entry, *every* call, `checks` or
-    /// not) — App. L C.6.4's own note ("absence-of-finding vs
+    /// rather than any fabricated `ran` result. `crate::verify`'s own
+    /// taxonomy is thirteen classes wide, not nine — Appendix E adds four
+    /// more (`invalid-value`, `placeholder-orphan`, `duplicate-id`,
+    /// `autofit-mismatch`); `autofit-mismatch` also has no detector, for
+    /// the identical reason `overflow` doesn't (`crate::verify::
+    /// UNIMPLEMENTED_CLASSES`'s own doc comment). Both unimplemented
+    /// classes are named in the returned report's own `skipped_detectors[]`
+    /// (a `"<class>:not_implemented"` entry each, *every* call, `checks`
+    /// or not) — App. L C.6.4's own note ("absence-of-finding vs
     /// absence-of-looking must be distinguishable downstream") is honored
     /// structurally now rather than left as a known gap; a consumer
     /// reading a clean report from this method can tell "looked and found
-    /// nothing" from "no detector exists" for every one of the nine
-    /// classes, not just eight of them.
+    /// nothing" from "no detector exists" for every one of the thirteen
+    /// classes, not just eleven of them.
     ///
     /// **`opts_json`'s `checks` field is now honored** — meaningless
     /// against the one-detector set this method used to wrap, meaningful
@@ -3862,7 +3867,7 @@ mod tests {
     /// wrong-hash regression (e.g. hashing something other than the raw
     /// input, or a stale/truncated digest) would actually fail this
     /// assertion rather than surviving behind a non-`"unset"` sanity
-    /// check. `skipped_detectors[]` names the one class
+    /// check. `skipped_detectors[]` names the two classes
     /// ([`crate::verify`]'s own `UNIMPLEMENTED_CLASSES`) this report does
     /// *not* speak for -- see [`Engine::verify`]'s doc comment.
     #[test]
@@ -3891,7 +3896,7 @@ mod tests {
                     r#""oracles":{{"semantic":{{"status":"not_run","reason":"not_implemented:2/42 (sem-10 placeholder-orphan, sem-11 duplicate-id wired; invalid-value channel live, its enumerated checks not)"}},"#,
                     r#""geometry":{{"status":"not_run","reason":"not_implemented"}},"#,
                     r#""perceptual":{{"status":"not_run","reason":"raster:false"}}}},"#,
-                    r#""skipped_detectors":["overflow:not_implemented"],"#,
+                    r#""skipped_detectors":["overflow:not_implemented","autofit-mismatch:not_implemented"],"#,
                     r#""diagnostics":[{{"diagnostic_id":"e57433f1398e8c42384b09b99e039ce9","#,
                     r#""class":"font-substitution","severity":"info","slide":1,"#,
                     r#""object_id":"5329802510274a490de252469825e827","#,

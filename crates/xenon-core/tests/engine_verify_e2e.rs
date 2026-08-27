@@ -174,10 +174,12 @@ fn engine_verify_surfaces_a_real_off_slide_defect_on_the_correct_slide_of_a_real
         "report must describe the whole 3-slide deck: {report}"
     );
     assert!(
-        report.contains(r#""skipped_detectors":["overflow:not_implemented"]"#),
+        report.contains(
+            r#""skipped_detectors":["overflow:not_implemented","autofit-mismatch:not_implemented"]"#
+        ),
         "every part of the derived deck must still parse and lift, and no \
-         `checks` filter was given so only the one always-unimplemented \
-         class is named: {report}"
+         `checks` filter was given so only the two always-unimplemented \
+         classes are named: {report}"
     );
     assert_eq!(
         report.matches(r#""class":"off-slide""#).count(),

@@ -323,39 +323,42 @@
 //!   comment). A failed `verify --json` run now prints
 //!   [`XnError::record`]'s own bytes to stdout in addition to the
 //!   unchanged, still-human-readable `E_*`-leading stderr line.
-//! - **One of SPEC-06's nine diagnostic classes has no detector at all**
-//!   (`xenon_core::engine::Engine::verify`'s own doc comment records
-//!   which: `off-slide`, `collision` (DX-A2), `reading-order` (DX-A4),
-//!   `broken-reference` (DX-A5), `font-substitution`, `unsupported-script`,
+//! - **Two of the thirteen v0.1 `DiagnosticClass` variants have no
+//!   detector at all** (`xenon_core::engine::Engine::verify`'s own doc
+//!   comment records which: of SPEC-06's own nine -- `off-slide`,
+//!   `collision` (DX-A2), `reading-order` (DX-A4), `broken-reference`
+//!   (DX-A5), `font-substitution`, `unsupported-script`,
 //!   `unsupported-feature` (the `p:animEffect` sub-case and the SPEC-05
 //!   RN-REQ-1a/1b image-poster sub-case; the SPEC-15 grid sub-case is
 //!   still open), and `contrast` (DX-A3) are all landed; only `overflow`
-//!   (DX-A1, blocked on `xenon-layout`'s own missing real font ascent/
-//!   descent/line-height measurement) has none), so a clean report from
-//!   this command means "the landed detectors found nothing", not "this
-//!   deck is clean" for that one class alone -- **and the report already
-//!   says so itself, correctly, in both output modes below**:
-//!   `Engine::verify`'s own `skipped_detectors[]` names `overflow`,
-//!   tagged `"overflow:not_implemented"` on every real call (this command
-//!   parses no `--checks` filter of its own, so a `":filtered"` entry can
-//!   never appear here); `--json` mode emits that field verbatim as part
-//!   of the canonical report, and human mode's own
+//!   (DX-A1) has none. Of the four later Appendix-E widening classes
+//!   (`invalid-value`, `placeholder-orphan`, `duplicate-id`,
+//!   `autofit-mismatch`), the first three are landed; only
+//!   `autofit-mismatch` has none, both blocked on the identical gap:
+//!   `xenon-layout`'s own missing real font ascent/descent/line-height
+//!   measurement), so a clean report from this command means "the landed
+//!   detectors found nothing", not "this deck is clean" for those two
+//!   classes -- **and the report already says so itself, correctly, in
+//!   both output modes below**: `Engine::verify`'s own
+//!   `skipped_detectors[]` names both, tagged `"overflow:not_implemented"`
+//!   and `"autofit-mismatch:not_implemented"` on every real call (this
+//!   command parses no `--checks` filter of its own, so a `":filtered"`
+//!   entry can never appear here); `--json` mode emits that field verbatim
+//!   as part of the canonical report, and human mode's own
 //!   `for skipped in &report.skipped_detectors` loop below prints one
 //!   `"  skipped detector: ..."` line per entry -- proven end to end, not
 //!   just asserted here, by `crates/xenon-cli/tests/verify_cli.rs`'s own
-//!   `verify_names_the_one_unimplemented_class_as_skipped_in_both_output_modes`
-//!   test. **Stated plainly, not silently overclaimed**: App L C.6.4's
+//!   `verify_names_the_unimplemented_classes_as_skipped_in_both_output_modes`
+//!   test. **Stated plainly, not overclaimed**: App L C.6.4's
 //!   "absence-of-finding vs absence-of-looking must be distinguishable
-//!   downstream" does NOT yet fully hold at this command's boundary --
-//!   `xenon_core::verify`'s own `UNIMPLEMENTED_CLASSES` doc comment
-//!   discloses a second, later-added class (`autofit-mismatch`, one of
-//!   the four Appendix-E widenings, outside SPEC-06's original nine) with
-//!   no detector either, not yet added to that list -- until it is, a
-//!   deck with a genuine autofit disagreement produces an empty
-//!   `diagnostics[]` array here with no `skipped_detectors[]` entry
-//!   naming it, indistinguishable from "checked, found nothing".
-//!   `overflow`'s own case is closed; the property C.6.4 names is not
-//!   fully closed yet.
+//!   downstream" now genuinely, fully holds at this command's boundary for
+//!   both classes -- `xenon_core::verify`'s own `UNIMPLEMENTED_CLASSES`
+//!   doc comment names both, and this round's workspace-wide grep for any
+//!   `DiagnosticClass` variant constructed nowhere outside
+//!   `xenon-verify`'s own boilerplate found none left unnamed. Should a
+//!   future taxonomy widening add another such class, that claim would
+//!   need re-checking again then -- it is a fact about today's thirteen
+//!   variants, not a permanent guarantee.
 //!
 //! **`xenon thumbnails FILE [--slide N] [--px PX] -o OUT.png` landed this
 //! run** (SPEC-11's own command-reference row: `xenon thumbnails <file>`
