@@ -132,12 +132,53 @@
 //! [`EditOpKind`] variants its own `u32` payload (this enum's first
 //! non-unit variants) carrying the SAME `at_index`/`at_run_index` the real
 //! call used, so [`contract_covers`] can compute the fresh element's own
-//! `#k`-suffixed path directly rather than rediscovering it. Both remain
-//! scoped to the TRAILING-splice case only (each variant's own doc comment
-//! states its exact soundness boundary) — a caller-arbitrary MIDDLE
-//! splice position still hits the same LCS cascade every other structural
-//! op in this list does, and remains real, buildable future work, not
-//! attempted by that round.
+//! `#k`-suffixed path directly rather than rediscovering it. That round
+//! left both scoped to the TRAILING-splice case only, a caller-arbitrary
+//! MIDDLE splice position still hitting the same LCS cascade every other
+//! structural op in this list does — stated then as real, buildable
+//! future work, closed by a LATER round below.
+//!
+//! **A LATER round closes that MIDDLE-splice-position gap for both**, via
+//! [`locate_spliced_child_by_position`] — not a fifth distinct soundness
+//! argument, but a generalization of [`EditOpKind::ShapeDuplicated`]'s own
+//! "virtual splice, byte-compare the remainder" technique from
+//! IDENTITY-based location (that variant's own AFTER-tree `new_id` lookup)
+//! to POSITION-based location: [`crate::edit::insert_paragraph_and_reserialize`]/
+//! [`crate::edit::insert_run_and_reserialize`] already hand this module the
+//! fresh element's own exact splice index (the SAME `at_index`/
+//! `at_run_index` payload the earlier round added), so there is no
+//! identity left for [`align_children`] to guess at all for THIS one
+//! element — only a claimed position to verify. The precheck locates the
+//! `at_index`/`at_run_index`-th same-tag-or-run-like AFTER-tree child
+//! directly (no LCS involved), requires removing it to reproduce the
+//! BEFORE-tree's own FULL direct-children list byte-for-byte, position for
+//! position (covering every direct child, not only same-tag ones — the
+//! identical conservatism [`container_children_multiset_equal`]/
+//! [`EditOpKind::ShapeDuplicated`]'s own precheck already apply one
+//! container level up), and — a SECOND, independent gate — requires the
+//! fresh element's own [`emit_inserted_subtree`] decomposition to conform
+//! EXACTLY to [`EditOpKind::ParagraphInserted`]/[`EditOpKind::RunInserted`]'s
+//! own EXISTING `contract_covers` arms, reused unchanged (so a fresh
+//! subtree carrying anything beyond `synthesize_new_paragraph_xml`/
+//! `synthesize_new_run_xml`'s own fixed shape still falls through to
+//! unexplained, never silently over-claimed). Either variant's own
+//! TRAILING case now passes through this SAME precheck too — it is not a
+//! separate code path, since the remainder-congruence property holds at
+//! ANY splice position, trailing included; the precheck simply subsumes
+//! what the ordinary walk already got right for that one position, rather
+//! than special-casing around it. `crates/xenon-model/tests/loss.rs`'s own
+//! `paragraph_inserted_in_the_middle_is_explained`/
+//! `run_inserted_in_the_middle_is_explained` are the positive proof;
+//! `detects_an_unclaimed_shifted_sibling_edit_alongside_a_middle_paragraph_insert_as_unexplained`/
+//! `detects_an_unclaimed_shifted_sibling_run_edit_alongside_a_middle_run_insert_as_unexplained`
+//! are the negative proof that the byte-exact remainder check specifically
+//! (not merely the claimed index looking right) is what makes this sound —
+//! a REAL, uncontrived SECOND edit landing on the shifted same-tag sibling
+//! breaks the remainder congruence and is correctly NOT absorbed; and
+//! `detects_unexpected_content_on_a_middle_inserted_paragraph_as_unexplained`
+//! is the proof the second, content-shape gate is independently
+//! load-bearing (a hand-corrupted fresh run carrying an unclaimed `a:rPr`
+//! is caught even though the remainder congruence genuinely holds).
 //!
 //! **This round closes the DIFFERENT obstacle the module doc comment used
 //! to name for `add_shape_and_reserialize`/`add_title_and_reserialize`**
@@ -918,26 +959,44 @@ pub enum EditOpKind {
     ///
     /// **Positional soundness boundary, stated plainly (not silently
     /// assumed general), the INSERT-side mirror of
-    /// [`EditOpKind::ParagraphDeleted`]'s own**: this contract is sound
-    /// ONLY when `at_index == body.paragraphs.len()` at call time -- i.e.
-    /// the fresh paragraph became the shape's own new LAST paragraph, so no
-    /// pre-existing `a:p` shifts position at all. `insert_paragraph_and_
-    /// reserialize` itself accepts any `at_index` in `0..=len()`
-    /// (a genuinely more general primitive than this ONE contracted case);
-    /// a MIDDLE insertion instead pairs each shifted pre-existing paragraph
-    /// against its own new same-tag neighbor under [`align_children`]'s own
-    /// tag-only [`ChildSig`] signature, producing the identical cascade of
-    /// spurious content deltas [`EditOpKind::RunDeleted`]'s own doc comment
-    /// already describes for a mid-list DELETE -- a real, under-explaining
-    /// coverage gap for that case, never a silent-loss risk (the module
-    /// doc comment's "remaining single-part primitives" paragraph's own
-    /// "pin down the fresh element's own exact `#k`" requirement is what a
-    /// future middle-insertion contract would additionally need, and does
-    /// not yet have).
+    /// [`EditOpKind::ParagraphDeleted`]'s own**: THIS clause set (the
+    /// `delta.path`/`delta.kind` formulas [`contract_covers`]'s own
+    /// `ParagraphInserted` arm checks against a delta the ORDINARY
+    /// [`align_children`]-driven walk produced) is sound only when
+    /// `at_index == body.paragraphs.len()` at call time -- i.e. the fresh
+    /// paragraph became the shape's own new LAST paragraph, so no
+    /// pre-existing `a:p` shifts position at all; a MIDDLE insertion would
+    /// instead pair each shifted pre-existing paragraph against its own new
+    /// same-tag neighbor under [`align_children`]'s own tag-only
+    /// [`ChildSig`] signature, producing the identical cascade of spurious
+    /// content deltas [`EditOpKind::RunDeleted`]'s own doc comment already
+    /// describes for a mid-list DELETE.
+    ///
+    /// **A LATER round closes the MIDDLE-splice case anyway** — not by
+    /// widening this clause set (which remains genuinely trailing-only, as
+    /// just stated), but by never routing a middle-position insertion
+    /// through [`align_children`] at all: [`detect_losses`]'s own
+    /// [`locate_spliced_child_by_position`] precheck locates the fresh
+    /// `a:p` directly BY POSITION (the caller-supplied `at_index` itself,
+    /// no [`align_children`] guessing needed for this ONE element),
+    /// verifies the byte-exact "virtual splice, remainder" congruence
+    /// [`EditOpKind::ShapeDuplicated`]'s own precheck already establishes,
+    /// and — ONLY then — reuses THIS clause set as a pure content-shape
+    /// validator against the fresh subtree's own [`emit_inserted_subtree`]
+    /// decomposition, not against anything [`align_children`] produced. So
+    /// `insert_paragraph_and_reserialize`'s full `0..=len()` range is sound
+    /// end-to-end at the [`detect_losses`] level, even though this one
+    /// clause set, read in isolation, still only ever matches a trailing
+    /// delta — see the module doc comment's own "A LATER round closes that
+    /// MIDDLE-splice-position gap" paragraph for the full argument.
     ParagraphInserted {
         /// The 0-based paragraph index the fresh `<a:p>` was spliced at --
-        /// must equal the shape's own pre-call paragraph count for this
-        /// contract's own trailing-position soundness boundary to hold.
+        /// the same index [`locate_spliced_child_by_position`] locates the
+        /// fresh element BY, at any position; only when [`contract_covers`]'s
+        /// own clause set above is consulted directly against an
+        /// [`align_children`]-produced delta (rather than through that
+        /// precheck) must it separately equal the shape's own pre-call
+        /// paragraph count.
         at_index: u32,
     },
     /// [`crate::edit::insert_run_and_reserialize`] -- the run-level
@@ -961,10 +1020,12 @@ pub enum EditOpKind {
     /// and, when `text` is non-empty, one [`DeltaKind::TextChanged`] row
     /// (`before` empty) for that `a:t`'s own fresh content.
     ///
-    /// **Two positional soundness boundaries, both stated plainly**: (1)
-    /// the same trailing-only boundary
-    /// [`EditOpKind::ParagraphInserted`]'s own doc comment states --
-    /// `at_run_index` must equal the paragraph's own pre-call
+    /// **Two positional soundness boundaries, both stated plainly**, for
+    /// THIS clause set specifically (the formulas [`contract_covers`]'s own
+    /// `RunInserted` arm checks against a delta the ORDINARY
+    /// [`align_children`]-driven walk produced): (1) the same trailing-only
+    /// boundary [`EditOpKind::ParagraphInserted`]'s own doc comment states
+    /// -- `at_run_index` must equal the paragraph's own pre-call
     /// `EG_TextRun`-child count (`a:r`/`a:br`/`a:fld` together, this
     /// crate's own combined run-index space, [`EditTarget::Run::run_index`]'s
     /// own doc comment); (2) this contract additionally requires every
@@ -974,14 +1035,31 @@ pub enum EditOpKind {
     /// here as `at_run_index` directly, which only equals the true
     /// pre-existing `a:r`-specific count when `at_run_index`'s own COMBINED
     /// count and the tag-specific `a:r` count coincide -- true whenever no
-    /// `a:br`/`a:fld` sibling is mixed in, stated here as a real, narrow,
-    /// v1 scope boundary rather than silently assumed to hold generally.
+    /// `a:br`/`a:fld` sibling is mixed in.
+    ///
+    /// **A LATER round closes the MIDDLE-splice case for (1) anyway**, the
+    /// identical [`locate_spliced_child_by_position`]-based technique
+    /// [`EditOpKind::ParagraphInserted`]'s own doc comment describes, one
+    /// tree level down (a target PARAGRAPH's own direct children, not a
+    /// target SHAPE's own `p:txBody` children) -- so
+    /// `insert_run_and_reserialize`'s full `0..=len()` range is sound
+    /// end-to-end at the [`detect_losses`] level for boundary (1), even
+    /// though this clause set, read in isolation, still only ever matches a
+    /// trailing delta. Boundary (2) is NOT separately re-checked by that
+    /// precheck and still applies exactly as stated: when an `a:br`/`a:fld`
+    /// is mixed in, [`locate_spliced_child_by_position`]'s own returned
+    /// path carries the fresh run's own TRUE tag-specific `#k` (computed
+    /// from the real AFTER-tree structure, not assumed), which then simply
+    /// fails to match this clause set's own `at_run_index`-assuming `new_r`
+    /// formula -- the precheck falls through safely rather than needing a
+    /// second, separate guard for this case.
     RunInserted {
         /// The 0-based run index (this crate's own combined
         /// `a:r`/`a:br`/`a:fld` index space) the fresh `<a:r>` was spliced
-        /// at -- must equal the target paragraph's own pre-call run count,
-        /// and every pre-existing run must be `a:r`-tagged, for this
-        /// contract's own soundness boundary to hold.
+        /// at -- the same index [`locate_spliced_child_by_position`]
+        /// locates the fresh element BY, at any position (boundary (1)
+        /// above); boundary (2) (every pre-existing run must be
+        /// `a:r`-tagged) still applies regardless of position.
         at_run_index: u32,
     },
     /// [`crate::edit::set_slide_background_and_reserialize`] -- this
@@ -2289,6 +2367,208 @@ pub fn detect_losses(
         }
     }
 
+    // EditOpKind::ParagraphInserted's own MIDDLE-splice-position precheck
+    // -- closes the module doc comment's own "remains real, buildable
+    // future work" gap for this variant, via
+    // locate_spliced_child_by_position's own generalization of
+    // EditOpKind::ShapeDuplicated's own precheck technique from IDENTITY
+    // to POSITION (that function's own doc comment has the full argument).
+    // The TRAILING case (at_index == the shape's own pre-call paragraph
+    // count) already passes through this precheck too -- it is not a
+    // separate code path, since the remainder-congruence check this leans
+    // on holds at ANY splice position, trailing included; this precheck
+    // simply SUBSUMES what the ordinary align_children-driven walk already
+    // got right for that one position, rather than special-casing around
+    // it. For every ParagraphInserted op among applied_ops whose `target`
+    // (the single `target` parameter this whole call carries) is an
+    // EditTarget::Shape resolving to a p:txBody on BOTH sides, whose own
+    // children satisfy the removal property, AND whose fresh a:p's own
+    // structural decomposition (emit_inserted_subtree) conforms EXACTLY to
+    // this variant's own existing contract_covers arm (reused unchanged --
+    // the SAME per-attribute validation the trailing-only case already
+    // relied on, so a real edit whose fresh subtree carries anything
+    // beyond synthesize_new_paragraph_xml's own fixed shape still falls
+    // through to unexplained, never silently over-claimed), this stages
+    // the fresh a:p's own rows directly into pre_explained and suppresses
+    // p:txBody's own children the same way the four prechecks above do.
+    // Any failure at any step -- wrong claimed at_index, a genuine
+    // concurrent edit to a shifted same-tag sibling, an unrecognized fresh
+    // shape -- contributes nothing, so the ordinary walk (and this
+    // variant's own OLD trailing-only contract_covers arm) covers it
+    // exactly as it would with no this precheck present at all --
+    // `paragraph_inserted_in_the_middle_is_explained` and
+    // `detects_an_unclaimed_shifted_sibling_edit_alongside_a_middle_paragraph_insert_as_unexplained`
+    // (`crates/xenon-model/tests/loss.rs`) are the positive/negative proof
+    // pair this is not over-forgiving.
+    for op in applied_ops {
+        if let EditOpKind::ParagraphInserted { at_index } = op {
+            let Some(EditTarget::Shape { shape_id }) = target else {
+                continue;
+            };
+            let Some((before_shape, before_shape_path)) =
+                find_shape_node(&before_tree, touched_part, shape_id)
+            else {
+                continue;
+            };
+            let Some((after_shape, after_shape_path)) =
+                find_shape_node(&after_tree, touched_part, shape_id)
+            else {
+                continue;
+            };
+            let Some((before_txbody, _)) =
+                child_paths(&before_tree, before_shape, &before_shape_path)
+                    .into_iter()
+                    .find(|(c, _)| has_tag(&before_tree, *c, b"p:txBody"))
+            else {
+                continue;
+            };
+            let Some((after_txbody, after_txbody_path)) =
+                child_paths(&after_tree, after_shape, &after_shape_path)
+                    .into_iter()
+                    .find(|(c, _)| has_tag(&after_tree, *c, b"p:txBody"))
+            else {
+                continue;
+            };
+
+            let Some((new_p, new_p_path)) = locate_spliced_child_by_position(
+                &before_tree,
+                before_txbody,
+                &after_tree,
+                after_txbody,
+                &after_txbody_path,
+                *at_index as usize,
+                |t| t == b"a:p",
+            ) else {
+                continue;
+            };
+
+            let mut fresh_deltas: Vec<Delta> = Vec::new();
+            emit_inserted_subtree(
+                &after_tree,
+                new_p,
+                &after_txbody_path,
+                &new_p_path,
+                &mut fresh_deltas,
+            );
+            let conforms = fresh_deltas.iter().all(|d| {
+                contract_covers(
+                    EditOpKind::ParagraphInserted { at_index: *at_index },
+                    &before_shape_path,
+                    d,
+                )
+            });
+            if !conforms {
+                continue;
+            }
+
+            suppress_children_of.push(before_txbody);
+            for delta in fresh_deltas {
+                pre_explained.push(LossRow {
+                    part: touched_part.to_string(),
+                    path: delta.path,
+                    kind: delta.kind,
+                });
+            }
+        }
+    }
+
+    // EditOpKind::RunInserted's own MIDDLE-splice-position precheck -- the
+    // run-level counterpart of the ParagraphInserted precheck just above,
+    // one tree level down (a target PARAGRAPH's own direct children,
+    // rather than a target SHAPE's own p:txBody children). Reuses the
+    // identical locate_spliced_child_by_position/contract_covers-validation
+    // shape; `tag_matches` recognizes any of is_run_like_tag's three tags
+    // (at_run_index's own combined a:r/a:br/a:fld index space) rather than
+    // `a:p` alone. Inherits this variant's own EXISTING "every pre-existing
+    // run-like child must be a:r-tagged" v1 scope boundary for free, with
+    // no extra check needed: locate_spliced_child_by_position's own
+    // `new_r_path` is computed from the REAL after-tree structure (the
+    // fresh run's own TRUE tag-specific #k), so when an a:br/a:fld is
+    // interspersed and that true #k diverges from the combined
+    // `at_run_index`, the conforms check below (which still validates
+    // against contract_covers's own `at_run_index`-assuming formula)
+    // simply fails to match and this precheck falls through, the identical
+    // safe-failure shape every case above already guarantees.
+    for op in applied_ops {
+        if let EditOpKind::RunInserted { at_run_index } = op {
+            let Some(EditTarget::Paragraph {
+                shape_id,
+                paragraph_index,
+            }) = target
+            else {
+                continue;
+            };
+            let Some((before_shape, before_shape_path)) =
+                find_shape_node(&before_tree, touched_part, shape_id)
+            else {
+                continue;
+            };
+            let Some((after_shape, after_shape_path)) =
+                find_shape_node(&after_tree, touched_part, shape_id)
+            else {
+                continue;
+            };
+            let Some((before_para, before_para_path)) = find_paragraph_in_shape(
+                &before_tree,
+                before_shape,
+                &before_shape_path,
+                paragraph_index,
+            ) else {
+                continue;
+            };
+            let Some((after_para, after_para_path)) = find_paragraph_in_shape(
+                &after_tree,
+                after_shape,
+                &after_shape_path,
+                paragraph_index,
+            ) else {
+                continue;
+            };
+
+            let Some((new_r, new_r_path)) = locate_spliced_child_by_position(
+                &before_tree,
+                before_para,
+                &after_tree,
+                after_para,
+                &after_para_path,
+                *at_run_index as usize,
+                |t| matches!(t, b"a:r" | b"a:br" | b"a:fld"),
+            ) else {
+                continue;
+            };
+
+            let mut fresh_deltas: Vec<Delta> = Vec::new();
+            emit_inserted_subtree(
+                &after_tree,
+                new_r,
+                &after_para_path,
+                &new_r_path,
+                &mut fresh_deltas,
+            );
+            let conforms = fresh_deltas.iter().all(|d| {
+                contract_covers(
+                    EditOpKind::RunInserted {
+                        at_run_index: *at_run_index,
+                    },
+                    &before_para_path,
+                    d,
+                )
+            });
+            if !conforms {
+                continue;
+            }
+
+            suppress_children_of.push(before_para);
+            for delta in fresh_deltas {
+                pre_explained.push(LossRow {
+                    part: touched_part.to_string(),
+                    path: delta.path,
+                    kind: delta.kind,
+                });
+            }
+        }
+    }
+
     let mut raw_deltas = Vec::new();
     let b_root = before_tree.root_index();
     let a_root = after_tree.root_index();
@@ -2462,6 +2742,112 @@ fn check_other_parts(
 fn display_part_name(m: &MemberEntry) -> String {
     m.part_name()
         .unwrap_or_else(|| format!("<raw:{}>", String::from_utf8_lossy(&m.name_raw)))
+}
+
+/// [`EditOpKind::ParagraphInserted`]/[`EditOpKind::RunInserted`]'s own
+/// middle-splice-position precheck ingredient — the module doc comment's
+/// own "can a caller-supplied exact index bypass [`align_children`]'s own
+/// guessing entirely" question, answered here: yes, by generalizing
+/// [`EditOpKind::ShapeDuplicated`]'s own "virtual splice, byte-compare the
+/// remainder" technique from IDENTITY-based location (that variant's own
+/// `new_id` lookup via [`find_shape_node`]) to POSITION-based location,
+/// since [`crate::edit::insert_paragraph_and_reserialize`]/
+/// [`crate::edit::insert_run_and_reserialize`] already hand this module
+/// the fresh element's own exact splice index (`at_index`/`at_run_index`)
+/// — there is no identity left to resolve at all, only a position to
+/// trust-but-verify.
+///
+/// `container`/`container_path` name the AFTER-tree parent whose direct
+/// children are being spliced (`p:txBody` for a paragraph insert, the
+/// target `a:p` for a run insert); `before_container` is that SAME
+/// element's own BEFORE-tree counterpart (already resolved by the caller
+/// — this function never itself decides which node on each side
+/// corresponds to the other, only what happens once both are known).
+/// `index` is the claimed splice position (`at_index`/`at_run_index`,
+/// already cast to `usize`); `tag_matches` recognizes which AFTER-tree
+/// direct children are candidates for "the fresh element" at all — `a:p`
+/// alone for a paragraph insert (paragraph_index's own definition, the
+/// same tag [`find_paragraph_in_shape`] filters on), or any of
+/// [`is_run_like_tag`]'s three tags for a run insert (`at_run_index`'s own
+/// combined index space, the same tags [`find_run_in_shape`] filters on).
+///
+/// Returns the fresh element's own `(node, path)` pair — `path` computed
+/// by the SAME [`child_paths`] scheme every path in this module already
+/// uses, so it is guaranteed (not merely expected) to end in
+/// `{tag}#{index}` exactly, by construction of how [`child_paths`] numbers
+/// same-tag siblings in document order — **only when the remainder
+/// congruence holds**: `container`'s own AFTER-tree children, with the
+/// `index`-th `tag_matches`-satisfying one removed, must reproduce
+/// `before_container`'s own FULL BEFORE-tree children list byte-for-byte
+/// ([`element_outer_content`]), position for position — covering every
+/// direct child, not only same-tag ones, the identical "check every
+/// direct child, not just elements" conservatism
+/// [`container_children_multiset_equal`]/[`EditOpKind::ShapeDuplicated`]'s
+/// own precheck already apply one container level up. `None` for every
+/// failure mode (wrong child-count delta, `index` out of range for
+/// `tag_matches`-satisfying children, or any single byte mismatch
+/// anywhere in the remainder) — a caller that receives `None` falls
+/// through to the ordinary [`align_children`]-driven walk exactly as if
+/// this function did not exist, the same safe-failure shape every other
+/// precheck in this module already guarantees.
+///
+/// **Why this is sound at ANY splice position, unlike
+/// [`align_children`]'s own tag-only [`ChildSig`]**: this check never asks
+/// "which children align with which" at all — it asks the strictly
+/// stronger question "does removing exactly one candidate reproduce the
+/// other side exactly", which [`align_children`]'s own same-tag-run
+/// ambiguity cannot corrupt because no LCS/backtracking is involved.
+/// [`crate::emit::emit_txbody_with_paragraph_op`]/
+/// [`crate::emit::emit_paragraph_run_op`]'s own doc comments confirm the
+/// real writer behavior this leans on: every pre-existing paragraph/run on
+/// EITHER side of the splice point is pushed verbatim, by array position
+/// alone, with the fresh element's own bytes carrying no source span at
+/// all (`ordinal: None`) — so a GENUINE clean splice always satisfies this
+/// congruence, and the same-tag-sibling-shifted negative case
+/// (`crates/xenon-model/tests/loss.rs`'s own
+/// `detects_an_unclaimed_shifted_sibling_edit_alongside_a_middle_paragraph_insert_as_unexplained`)
+/// proves a genuine SECOND, unclaimed edit landing on a shifted survivor
+/// breaks this congruence rather than being silently absorbed by it.
+fn locate_spliced_child_by_position(
+    before: &RawTree,
+    before_container: usize,
+    after: &RawTree,
+    after_container: usize,
+    after_container_path: &str,
+    index: usize,
+    tag_matches: fn(&[u8]) -> bool,
+) -> Option<(usize, String)> {
+    let before_children: Vec<usize> = element_children(before, before_container).to_vec();
+    let a_pairs = child_paths(after, after_container, after_container_path);
+    if a_pairs.len() != before_children.len() + 1 {
+        return None;
+    }
+    let (new_node, new_path) = a_pairs
+        .iter()
+        .filter(|(n, _)| tag_name(after, *n).is_some_and(tag_matches))
+        .nth(index)?
+        .clone();
+    let new_pos = a_pairs.iter().position(|(n, _)| *n == new_node)?;
+
+    let mut before_iter = before_children.iter();
+    for (i, (a_node, _)) in a_pairs.iter().enumerate() {
+        if i == new_pos {
+            continue;
+        }
+        let Some(&b_node) = before_iter.next() else {
+            return None;
+        };
+        if !eq_bytes(
+            element_outer_content(before, b_node),
+            element_outer_content(after, *a_node),
+        ) {
+            return None;
+        }
+    }
+    if before_iter.next().is_some() {
+        return None;
+    }
+    Some((new_node, new_path))
 }
 
 // ------------------------------------------------------------- op contracts
