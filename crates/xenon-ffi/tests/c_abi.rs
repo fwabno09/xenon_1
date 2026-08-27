@@ -746,16 +746,18 @@ fn c_abi_verify_returns_a_real_report_describing_the_deck_behind_the_handle() {
 /// App L C.6.4's "absence-of-finding vs absence-of-looking must be
 /// distinguishable downstream" note, proven against the real bytes this
 /// exact C ABI call writes to `*out_json` -- not just against
-/// `xenon-core`'s own Rust-level `Report`. `overflow` (DX-A1) is the one
-/// SPEC-06 diagnostic class this workspace has no detector for at all
-/// (`xenon_core::verify`'s own `UNIMPLEMENTED_CLASSES`); `xn_verify`
-/// exposes no `checks` filter of its own, so a `":filtered"` entry can
-/// never appear here, and every real call must name `overflow` as
-/// `"overflow:not_implemented"` in the report's own `skipped_detectors[]`
-/// -- crossing the C boundary intact, not dropped or renamed by the FFI
-/// layer.
+/// `xenon-core`'s own Rust-level `Report`. `overflow` (DX-A1) and
+/// `autofit-mismatch` (one of Appendix E's widening classes) are the two
+/// v0.1 `DiagnosticClass` variants this workspace has no detector for at
+/// all (`xenon_core::verify`'s own `UNIMPLEMENTED_CLASSES`, in that
+/// array-declaration order); `xn_verify` exposes no `checks` filter of
+/// its own, so a `":filtered"` entry can never appear here, and every
+/// real call must name both as `"overflow:not_implemented"` and
+/// `"autofit-mismatch:not_implemented"` in the report's own
+/// `skipped_detectors[]` -- crossing the C boundary intact, not dropped
+/// or renamed by the FFI layer.
 #[test]
-fn c_abi_verify_names_the_one_unimplemented_class_in_skipped_detectors_across_the_c_boundary() {
+fn c_abi_verify_names_the_unimplemented_classes_in_skipped_detectors_across_the_c_boundary() {
     let (_bytes, handle) = open_fixture("three-slides.pptx");
     let opts = CString::new("{}").unwrap();
 
@@ -765,9 +767,12 @@ fn c_abi_verify_names_the_one_unimplemented_class_in_skipped_detectors_across_th
     unsafe { xn_free_buf(out) };
 
     assert!(
-        report.contains(r#""skipped_detectors":["overflow:not_implemented"]"#),
-        "the C ABI must forward the one genuinely-unimplemented class's \
-         honest skipped_detectors[] tag intact, not silently drop it: {report}"
+        report.contains(
+            r#""skipped_detectors":["overflow:not_implemented","autofit-mismatch:not_implemented"]"#
+        ),
+        "the C ABI must forward both genuinely-unimplemented classes' \
+         honest skipped_detectors[] tags intact, in UNIMPLEMENTED_CLASSES's \
+         own array order, not silently drop or reorder them: {report}"
     );
 
     assert_eq!(xn_close(handle), XN_OK);

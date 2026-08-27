@@ -487,22 +487,24 @@ fn verify_json_on_a_clean_deck_is_one_document_with_no_diagnostics_exit_0() {
 /// App L C.6.4's "absence-of-finding vs absence-of-looking must be
 /// distinguishable downstream" note, proven end to end at this command's
 /// own boundary in both output modes, not merely asserted in a doc
-/// comment. `overflow` (DX-A1) is the one SPEC-06 diagnostic class this
+/// comment. `overflow` (DX-A1) and `autofit-mismatch` (one of Appendix
+/// E's widening classes) are the two v0.1 `DiagnosticClass` variants this
 /// workspace has no detector for at all (`xenon_core::verify`'s own
-/// `UNIMPLEMENTED_CLASSES`); this command never parses a `--checks`
-/// filter of its own, so a `":filtered"` entry can never appear here, and
-/// every real `verify` call names `overflow` as
-/// `"overflow:not_implemented"` in `skipped_detectors[]` -- the tag that
-/// keeps "this detector ran and found nothing" distinct from "no detector
-/// exists for this class at all". A clean deck's empty `diagnostics[]`
-/// therefore does not, on its own, mean this deck is clean by every
-/// SPEC-06 measure; the missing measure is named, not silently folded
-/// into a green report, in `--json` mode (the field is part of the
-/// canonical report emitted verbatim) and in human mode (its own
-/// dedicated `"  skipped detector: ..."` line, distinct from the summary
-/// counts and from any per-finding line).
+/// `UNIMPLEMENTED_CLASSES`, in that array-declaration order); this command
+/// never parses a `--checks` filter of its own, so a `":filtered"` entry
+/// can never appear here, and every real `verify` call names both as
+/// `"overflow:not_implemented"` and `"autofit-mismatch:not_implemented"`
+/// in `skipped_detectors[]` -- the tag that keeps "this detector ran and
+/// found nothing" distinct from "no detector exists for this class at
+/// all". A clean deck's empty `diagnostics[]` therefore does not, on its
+/// own, mean this deck is clean by every v0.1 measure; the two missing
+/// measures are named, not silently folded into a green report, in
+/// `--json` mode (the field is part of the canonical report emitted
+/// verbatim) and in human mode (one dedicated `"  skipped detector: ..."`
+/// line per entry, distinct from the summary counts and from any
+/// per-finding line).
 #[test]
-fn verify_names_the_one_unimplemented_class_as_skipped_in_both_output_modes() {
+fn verify_names_the_unimplemented_classes_as_skipped_in_both_output_modes() {
     let dir = scratch_dir("skipped-detector");
     let deck = write_deck(&dir, "clean.pptx", &clean_deck());
     let path = deck.to_str().expect("utf8 path");
@@ -516,10 +518,13 @@ fn verify_names_the_one_unimplemented_class_as_skipped_in_both_output_modes() {
     );
     let json_stdout = String::from_utf8_lossy(&json_output.stdout);
     assert!(
-        json_stdout.contains(r#""skipped_detectors":["overflow:not_implemented"]"#),
-        "the one class with no detector at all must be named in --json \
-         mode's own canonical report, not silently folded into a \
-         clean-looking one: {json_stdout:?}"
+        json_stdout.contains(
+            r#""skipped_detectors":["overflow:not_implemented","autofit-mismatch:not_implemented"]"#
+        ),
+        "both classes with no detector at all must be named, in \
+         UNIMPLEMENTED_CLASSES's own array order, in --json mode's own \
+         canonical report, not silently folded into a clean-looking one: \
+         {json_stdout:?}"
     );
 
     let human_output = run_xenon(&["verify", path]);
@@ -532,6 +537,11 @@ fn verify_names_the_one_unimplemented_class_as_skipped_in_both_output_modes() {
     let human_stdout = String::from_utf8_lossy(&human_output.stdout);
     assert!(
         human_stdout.contains("skipped detector: overflow:not_implemented"),
+        "human mode must surface the identical fact as its own line, the \
+         same as --json mode carries in skipped_detectors[]: {human_stdout:?}"
+    );
+    assert!(
+        human_stdout.contains("skipped detector: autofit-mismatch:not_implemented"),
         "human mode must surface the identical fact as its own line, the \
          same as --json mode carries in skipped_detectors[]: {human_stdout:?}"
     );

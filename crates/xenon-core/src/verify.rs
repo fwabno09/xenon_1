@@ -1824,11 +1824,16 @@ fn detect_placeholder_orphans(
 
 /// The v0.1 diagnostic classes with **no detector implementation at all**
 /// in this workspace, independent of any caller's own `checks` filter --
-/// `overflow` only, now: blocked on the autofit/vertical-line-stacking gap
-/// this module's own top-of-file doc comment names (`xenon-layout`'s
-/// `fill.rs` has no real font ascent/descent/lineGap vertical-line-stacking
-/// measurement yet). It has no `xenon_verify::overflow::detect_*` module
-/// backing it the way `collision`/`contrast`/`off_slide`/`reading_order`/
+/// `overflow` and `autofit-mismatch`, both blocked on the identical
+/// autofit/vertical-line-stacking gap this module's own top-of-file doc
+/// comment names (`xenon-layout`'s `fill.rs` has no real font
+/// ascent/descent/lineGap vertical-line-stacking measurement yet).
+/// `overflow` needs it to know whether resolved text actually exceeds its
+/// box; `autofit-mismatch` needs the same missing measurement to know
+/// whether the engine's own autofit scale disagrees with what a real box
+/// would require ([`DiagnosticClass::AutofitMismatch`]'s own doc comment).
+/// Neither has a `xenon_verify::<name>::detect_*` module backing it the
+/// way `collision`/`contrast`/`off_slide`/`reading_order`/
 /// `unsupported_script` do -- checked once here, as a real fact about this
 /// crate's own dependency list, rather than re-derived per call.
 ///
@@ -1860,32 +1865,31 @@ fn detect_placeholder_orphans(
 /// exactly like every other implemented class -- never unconditionally.
 /// `font-substitution` now follows that identical precedent.
 ///
-/// **A second class belongs in this list and is not yet here, found
-/// during an audit of this list's own doc comment but deliberately NOT
-/// closed in the same change that found it.** `DiagnosticClass::
-/// AutofitMismatch` (one of the four Appendix-E widenings, index 12 of
-/// [`DiagnosticClass::COUNT`]'s 13) has no detector anywhere in this
-/// workspace either -- confirmed by grep, it is never constructed outside
-/// `xenon-verify`'s own enum/index/test boilerplate -- for the identical
-/// reason `overflow` is blocked (App L C.6.4's own "absence-of-finding vs
-/// absence-of-looking" property needs the same missing `xenon-layout`
-/// vertical-line-stacking measurement to know whether the engine's own
-/// autofit scale disagrees with what a real box would need). Adding it
-/// here is intentionally deferred to its own round rather than folded into
-/// whatever change is reading this paragraph: at least sixteen files
-/// (`crates/xenon-cli/src/main.rs`, `crates/xenon-ffi/src/abi.rs`, this
-/// file, and every `verify_*_e2e.rs`/`c_abi.rs`/`engine_verify_e2e.rs`
-/// test that hardcodes `skipped_detectors == vec!["overflow:
-/// not_implemented"]`) would need a coordinated update the moment this
-/// list grows past one element, and that is real, well-scoped work for a
-/// dedicated pass, not a merge-time patch. Until that lands, every doc
-/// comment elsewhere in this codebase that describes App L C.6.4's
-/// "absence-of-finding vs absence-of-looking" property as fully satisfied
-/// is describing an aspiration, not the current, complete truth -- `only
-/// overflow` claims should be read as "only overflow, among classes
-/// this list currently names" (true), not "only overflow, full stop"
-/// (false).
-const UNIMPLEMENTED_CLASSES: [DiagnosticClass; 1] = [DiagnosticClass::Overflow];
+/// **`autofit-mismatch` joined this list in this round.** A previous
+/// round's audit of this list's own doc comment found it (index 12 of
+/// [`DiagnosticClass::COUNT`]'s 13, never constructed outside
+/// `xenon-verify`'s own enum/index/test boilerplate -- confirmed again by
+/// grep as of this round) but deliberately deferred adding it, because
+/// doing so correctly meant updating every call site across the workspace
+/// that hardcoded `skipped_detectors == vec!["overflow:not_implemented"]`
+/// as a single-element vector -- real, well-scoped work for a dedicated
+/// pass, not a merge-time patch. This round is that dedicated pass: every
+/// such call site (`crates/xenon-cli/src/main.rs`, `crates/xenon-ffi/src/
+/// abi.rs`, this file, and every `verify_*_e2e.rs`/`c_abi.rs`/
+/// `engine_verify_e2e.rs` test that asserted the one-element form) now
+/// expects both `"overflow:not_implemented"` and `"autofit-mismatch:
+/// not_implemented"`, in that order (the array-declaration order below,
+/// which is also iteration order in [`verify_package_cancellable`]'s own
+/// loop over this array). With both real gaps now disclosed here, App L
+/// C.6.4's "absence-of-finding vs absence-of-looking must be
+/// distinguishable downstream" property is genuinely, fully satisfied for
+/// every v0.1 [`DiagnosticClass`] this workspace does not yet detect --
+/// not just for `overflow` as a previous round's claim narrowed it to.
+/// Should a class with no detector ever be found that is *not* named
+/// here, that claim would again be an aspiration rather than the current,
+/// complete truth; as of this round, a workspace-wide grep found none.
+const UNIMPLEMENTED_CLASSES: [DiagnosticClass; 2] =
+    [DiagnosticClass::Overflow, DiagnosticClass::AutofitMismatch];
 
 /// Whether `class` should run under `checks` -- App L C.6.4's own filter
 /// semantics, and the one gate every detector call site in
@@ -2007,13 +2011,12 @@ pub fn verify_document(pptx_bytes: &[u8]) -> Result<Report, XnError> {
 
 /// The real body of SPEC-06's `verify()`, over an already-open
 /// [`Package`]: resolve geometry for every slide-typed part in
-/// presentation order, run every detector this slice has (today: twelve
+/// presentation order, run every detector this slice has (today: eleven
 /// of the thirteen [`DiagnosticClass`] variants have a real detector
-/// wired below -- `overflow` does not, and is the only one currently
-/// named by [`UNIMPLEMENTED_CLASSES`]; `autofit-mismatch` also has no
-/// detector but is NOT yet in that list, see its own doc comment for why
-/// that is a disclosed, deferred gap rather than an oversight silently
-/// left uncorrected -- so eleven, not twelve, actually run today), and
+/// wired below -- `overflow` and `autofit-mismatch` do not, and are the
+/// two named by [`UNIMPLEMENTED_CLASSES`]; see that const's own doc
+/// comment for why both are disclosed, blocked-on-the-same-prerequisite
+/// gaps rather than oversights silently left uncorrected), and
 /// assemble one [`Report`].
 /// Diagnostics from every slide pool into a single list before
 /// [`Report::set_diagnostics`] sorts it, and `document.slide_count` is
@@ -2568,8 +2571,9 @@ mod tests {
     /// that assertion was never actually "clean", only blind to a real
     /// finding this exact fixture always had latent in it. `checks` is
     /// unset, so every implemented class ran; `skipped_detectors[]`
-    /// therefore now names only the one class this workspace still has no
-    /// detector for at all.
+    /// therefore now names the two classes this workspace still has no
+    /// detector for at all (`overflow`, `autofit-mismatch` --
+    /// [`UNIMPLEMENTED_CLASSES`]), in that array-declaration order.
     #[test]
     fn verify_document_real_ascii_text_fixture_reports_its_real_calibri_substitution() {
         let bytes = corpus_pptx("ascii-text.pptx");
@@ -2602,7 +2606,10 @@ mod tests {
             hint.params,
             vec![("family".to_string(), JsonValue::str("Calibri"))]
         );
-        assert_eq!(report.skipped_detectors, vec!["overflow:not_implemented"]);
+        assert_eq!(
+            report.skipped_detectors,
+            vec!["overflow:not_implemented", "autofit-mismatch:not_implemented"]
+        );
     }
 
     /// Locks the `font-substitution` `detail` dict to exactly Appendix
@@ -2657,16 +2664,19 @@ mod tests {
     /// -- so, unlike that fixture, there is truly nothing here for
     /// `detect_font_substitution` (or any other detector) to find, and
     /// the report stays clean for a real reason, not an unimplemented
-    /// one. `skipped_detectors[]` names only the one class this workspace
-    /// has no detector for at all, regardless of how many slides were
-    /// walked.
+    /// one. `skipped_detectors[]` names the two classes this workspace
+    /// has no detector for at all ([`UNIMPLEMENTED_CLASSES`]), regardless
+    /// of how many slides were walked.
     #[test]
     fn verify_document_real_three_slide_fixture_reports_three_slides_and_stays_clean() {
         let bytes = corpus_pptx("three-slides.pptx");
         let report = verify_document(&bytes).expect("verify a real, well-formed fixture");
         assert_eq!(report.document.slide_count, 3);
         assert!(report.diagnostics.is_empty());
-        assert_eq!(report.skipped_detectors, vec!["overflow:not_implemented"]);
+        assert_eq!(
+            report.skipped_detectors,
+            vec!["overflow:not_implemented", "autofit-mismatch:not_implemented"]
+        );
     }
 
     /// `Package::open`'s own fatal class (garbage, non-ZIP bytes) must
