@@ -249,3 +249,142 @@ fn real_world_lo_sd_smartart_org_chart2_is_refused_rather_than_laid_out_wrongly(
          test with real pixel pins against PowerPoint; do not simply delete it."
     );
 }
+
+/// `BracketList+Icon` ("Vertical Bracket List"), the second layout this
+/// module lays out from its definition —
+/// `Test_Examples/pptx/lo_sd_vertical-bracket-list.pptx`, another
+/// 436-byte empty-shell drawing part that painted absolutely nothing
+/// (`blur_abs` 11.202, coverage 0.00%).
+///
+/// **Every expected value below is read out of PowerPoint's own
+/// COM-exported 960x720 PNG of this slide, at the same pixel.** The
+/// boxes those pixels imply were independently confirmed against
+/// geometry PowerPoint *wrote*: re-saving the fixture in PowerPoint
+/// materialises `ppt/diagrams/drawing1.xml`, and its `dsp:sp` list puts
+/// the band at `off=(1950719, 1328171) ext=(4145280, 1407656)`
+/// frame-relative EMU — 0.32 and 0.68 of the frame's own width, exactly
+/// the layout's `w` factors, and a height centred on the frame's own
+/// centre.
+///
+/// One row: a right-aligned "1" in an invisible box across the left
+/// 25%, a `leftBrace` across the next 5%, a 2% spacer, and an `accent1`
+/// band across the right 68% carrying a white "A".
+const BRACKET_BAND: &[(u32, u32, [u8; 3], &str)] = &[
+    (400, 310, [79, 129, 189], "the accent1 band, upper left"),
+    (500, 300, [79, 129, 189], "the accent1 band, upper middle"),
+    (750, 360, [79, 129, 189], "the accent1 band, right end"),
+    (600, 420, [79, 129, 189], "the accent1 band, lower middle"),
+];
+
+/// Points PowerPoint's own export leaves white, chosen so that a band
+/// laid out one row too tall, too short, or at the wrong fraction of the
+/// frame would hit at least one of them. `(355, 300)` and `(340, 360)`
+/// sit in the brace's own 5% column but clear of the brace's stroke, so
+/// they stay white in PowerPoint's export too and do not smuggle this
+/// engine's missing brace in as an expectation.
+const BRACKET_WHITE: &[(u32, u32, &str)] = &[
+    (400, 280, "just above the band's top edge"),
+    (400, 445, "just below the band's bottom edge"),
+    (355, 300, "the brace column, clear of the brace stroke"),
+    (850, 360, "right of the frame's own right edge"),
+    (120, 360, "left of the frame's own left edge"),
+    (400, 600, "below the frame"),
+];
+
+#[test]
+fn real_world_lo_sd_vertical_bracket_list_lays_out_bracketlist_from_its_layout_definition() {
+    let Some(pptx_bytes) = test_examples_pptx_or_skip("lo_sd_vertical-bracket-list.pptx") else {
+        return;
+    };
+    let png_bytes =
+        render_slide_png_with_theme(&pptx_bytes, "/ppt/slides/slide1.xml", SCALE_FX_ONE)
+            .expect("renders");
+    let (width, height, pixels) = decode_png(&png_bytes);
+    assert_eq!((width, height), (960, 720));
+    let px = |x: u32, y: u32| -> [u8; 3] {
+        let i = ((y * width + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2]]
+    };
+    for &(x, y, expected, label) in BRACKET_BAND {
+        assert_eq!(
+            px(x, y),
+            expected,
+            "({x}, {y}) {label}: PowerPoint's own export reads {expected:?} there. \
+             Plain white means the diagram resolved no shapes at all."
+        );
+    }
+    for &(x, y, label) in BRACKET_WHITE {
+        assert_eq!(px(x, y), [255, 255, 255], "({x}, {y}) {label}: must stay white");
+    }
+}
+
+/// The band's own rectangle, and the black "1" beside it, against
+/// PowerPoint's own export.
+///
+/// PowerPoint puts the `accent1` band's visible fill at x 367..798,
+/// y 288..432 and the "1"'s black ink at x 235..266, y 329..383. Both
+/// are measured off its COM-exported PNG, never off this engine.
+///
+/// **The 1px tolerance on the band is a disclosed gap, not slack.**
+/// PowerPoint strokes that rectangle with the theme's own
+/// `a:lnStyleLst` idx-2 line — `w="25400"`, 2pt, i.e. 2.67 device px —
+/// in `lt1` white, and a centred stroke eats 1.33px of blue off every
+/// edge. This engine's synthesized diagram shapes carry a stroke
+/// *colour* but no stroke *width*, so they get the default hairline and
+/// the blue runs 1px wider on each side. The assertion is written to
+/// fail on a layout error (which would move an edge by tens of pixels)
+/// and to pass on exactly that one known pixel.
+///
+/// The "1" pins the two things that place it and nothing else: the
+/// `parTxLTRAlign="r"` the layout declares (a centred or left-aligned
+/// run would land tens of pixels away) and the 0.56*primFontSz right
+/// margin PowerPoint applies when the layout declares none (the ECMA
+/// default inset would put it 39px right).
+#[test]
+fn real_world_lo_sd_vertical_bracket_list_puts_its_band_and_number_where_powerpoint_does() {
+    let Some(pptx_bytes) = test_examples_pptx_or_skip("lo_sd_vertical-bracket-list.pptx") else {
+        return;
+    };
+    let png_bytes =
+        render_slide_png_with_theme(&pptx_bytes, "/ppt/slides/slide1.xml", SCALE_FX_ONE)
+            .expect("renders");
+    let (width, height, pixels) = decode_png(&png_bytes);
+    assert_eq!((width, height), (960, 720));
+    let at = |x: u32, y: u32| -> [u8; 3] {
+        let i = ((y * width + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2]]
+    };
+
+    let mut band = (u32::MAX, 0u32, u32::MAX, 0u32);
+    let mut ink = (u32::MAX, 0u32, u32::MAX, 0u32);
+    for y in 0..height {
+        for x in 0..width {
+            let p = at(x, y);
+            if p == [79, 129, 189] {
+                band = (band.0.min(x), band.1.max(x), band.2.min(y), band.3.max(y));
+            }
+            if u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2]) < 200 {
+                ink = (ink.0.min(x), ink.1.max(x), ink.2.min(y), ink.3.max(y));
+            }
+        }
+    }
+    assert!(band.0 <= band.1, "no accent1 band painted at all");
+    assert!(ink.0 <= ink.1, "no black ink painted at all");
+    // PowerPoint: band x 367..798, y 288..432; "1" ink x 235..266, y 329..383.
+    for (got, want, tol, what) in [
+        (band.0, 367u32, 1u32, "band left"),
+        (band.1, 798, 1, "band right"),
+        (band.2, 288, 1, "band top"),
+        (band.3, 432, 1, "band bottom"),
+        (ink.0, 235, 3, "\"1\" ink left"),
+        (ink.1, 266, 3, "\"1\" ink right"),
+        (ink.2, 329, 3, "\"1\" ink top"),
+        (ink.3, 383, 3, "\"1\" ink bottom"),
+    ] {
+        assert!(
+            got.abs_diff(want) <= tol,
+            "{what}: this render reads {got}, PowerPoint's own export reads {want} \
+             (tolerance {tol})"
+        );
+    }
+}
