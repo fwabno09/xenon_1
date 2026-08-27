@@ -89,7 +89,7 @@ use xenon_model::tree::{AlignKind, AnchorKind};
 
 use crate::diagram::{
     direct_child_by_local, element_attr_utf8, find_first_by_local_name, local_tag,
-    read_txbody_paragraphs, DiagramParagraph, DiagramRun, ResolvedDiagramShape,
+    read_txbody_paragraphs, DiagramBullet, DiagramParagraph, DiagramRun, ResolvedDiagramShape,
 };
 use crate::fonts::CARLITO_REGULAR;
 use crate::text::{win_ascent_descent_ratios_pct1000, TextInsets};
@@ -161,6 +161,49 @@ const EMU_PER_POINT: f64 = 12_700.0;
 /// claimed for it. It never fires for `hList3`, whose every text node
 /// declares all four margins.
 const DEFAULT_TX_SIDE_MARGIN_FACT: f64 = 0.56;
+
+/// The bullet mark PowerPoint's own diagram engine puts on a bulleted
+/// SmartArt paragraph: U+2022 BULLET, in the run's own face.
+///
+/// **Read off PowerPoint's own output, and specifically NOT inherited
+/// from the deck**: the re-materialised drawing part for
+/// `lo_sd_vertical-bracket-list` carries `<a:buChar char="•"/>` with no
+/// `a:buFont` beside it, while that deck's own `slideMaster1.xml`
+/// authors U+2013 EN DASH in Arial for its level-2 body style. Editing
+/// the master's `a:lvl2pPr` changes neither the mark nor the indent, so
+/// the master text styles are not the source and this is the diagram
+/// engine's own default.
+const DIAGRAM_BULLET_CHAR: char = '\u{2022}';
+
+/// The quantum PowerPoint snaps a bulleted diagram paragraph's `marL`
+/// to: 57150 EMU, one sixteenth of an inch.
+const BULLET_INDENT_QUANTUM_EMU: f64 = 57_150.0;
+
+/// The largest `marL` PowerPoint will use, 285750 EMU (5/16 inch).
+/// Every resolved size at or above 28pt saturates here — which is every
+/// size either verified layout actually reaches.
+const BULLET_INDENT_CAP_EMU: i64 = 285_750;
+
+/// `marL` as a factor of the resolved size, before quantisation.
+///
+/// Fitted to fifteen PowerPoint round-trips of
+/// `lo_sd_vertical-bracket-list` at resolved sizes 10/12/14/16/18/19/20/
+/// 22/25/28/30/45/53/65/73 pt, whose `marL` values come back as exact
+/// multiples of [`BULLET_INDENT_QUANTUM_EMU`]:
+///
+/// ```text
+///   sz   10  12  14  16  18  19  20  22  25  28  30  45  53  65  73
+///   marL  1q  2q  2q  3q  3q  3q  4q  4q  4q  5q  5q  5q  5q  5q  5q
+/// ```
+///
+/// `round(0.8 * size / q)` reproduces **fourteen of the fifteen**. The
+/// one it misses is 10pt, where PowerPoint uses 1q and this gives 2q;
+/// no single factor can fit both that point and 20pt's 4q under any
+/// rounding, so something else changes below about 12pt and is left
+/// unmodelled rather than papered over. A 10pt diagram label is 13
+/// device px tall; every size this module's two layouts reach saturates
+/// at the cap regardless.
+const BULLET_INDENT_FACT: f64 = 0.8;
 
 /// A box in frame-relative EMU: `(x, y, w, h)`.
 type Box4 = (i64, i64, i64, i64);
@@ -405,7 +448,12 @@ pub(crate) fn synthesize_diagram_shapes(
             #[allow(clippy::cast_possible_truncation)]
             prim_font_sz_anywhere(layout_tree, &node.pres_name).map(|v| (v * 100.0).round() as i32)
         } else {
-            fit_font_size_centipt(layout_tree, &node.pres_name, r#box.3)
+            fit_font_size_centipt(
+                layout_tree,
+                &node.pres_name,
+                r#box.3,
+                i64::try_from(node.paragraphs.len()).unwrap_or(1),
+            )
         };
         // The layout's own `lMarg`/`rMarg`/`tMarg`/`bMarg`, now that a
         // label can be flush to one side rather than centred: `parTx`
@@ -422,12 +470,14 @@ pub(crate) fn synthesize_diagram_shapes(
             b: side_margin_emu(layout_tree, &node.pres_name, b"bMarg", margin_sz_pt),
             ..TextInsets::default()
         };
+        let bullet = paragraph_bullet(layout_tree, &node.pres_name, sz);
         let paragraphs = node
             .paragraphs
             .iter()
             .map(|para| DiagramParagraph {
                 align: para.align,
                 line_spacing_pct1000: para.line_spacing_pct1000,
+                bullet,
                 runs: para
                     .runs
                     .iter()
@@ -904,6 +954,18 @@ fn text_height_requirement_emu(
 /// undeclared one has no measurement behind it and stays zero rather
 /// than becoming a fabricated number.
 fn side_margin_emu(layout_tree: &RawTree, name: &str, side: &[u8], sz_pt: f64) -> i64 {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    let v = (side_margin_fact(layout_tree, name, side) * sz_pt * EMU_PER_POINT).round() as i64;
+    v
+}
+
+/// [`side_margin_emu`]'s own factor, before it is multiplied by a size.
+///
+/// Needed on its own by [`fit_font_size_centipt`]: the margins that
+/// bound a text fit are themselves multiples of the size being solved
+/// for, so the fit is an equation in the FACTORS, not in any particular
+/// size's EMU.
+fn side_margin_fact(layout_tree: &RawTree, name: &str, side: &[u8]) -> f64 {
     let declared = layout_node_by_name(layout_tree, name)
         .and_then(|n| direct_child_by_local(layout_tree, n, b"constrLst"))
         .and_then(|list| {
@@ -918,14 +980,55 @@ fn side_margin_emu(layout_tree: &RawTree, name: &str, side: &[u8], sz_pt: f64) -
         })
         .and_then(|c| element_attr_utf8(layout_tree, c, b"fact"))
         .and_then(|f| f.parse::<f64>().ok());
-    let fact = match declared {
+    match declared {
         Some(f) => f,
         None if side == b"lMarg" || side == b"rMarg" => DEFAULT_TX_SIDE_MARGIN_FACT,
-        None => return 0,
-    };
-    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-    let v = (fact * sz_pt * EMU_PER_POINT).round() as i64;
-    v
+        None => 0.0,
+    }
+}
+
+/// The bullet a text node's paragraphs carry, or `None` for an
+/// unbulleted one.
+///
+/// A `dgm:alg type="tx"` node turns bullets on with `<dgm:param
+/// type="stBulletLvl" val="N"/>` — "bullet outline levels N and
+/// deeper". `BracketList+Icon`'s `desTx` declares `val="1"` and shows
+/// **descendant** text, which PowerPoint writes back at `lvl="1"`, so it
+/// is bulleted; its `parTx` declares no such param and comes back
+/// `<a:buNone/>`. Raising the same param to `val="9"` in a round-trip
+/// turns the mark off while changing nothing else, which is what pins
+/// the comparison as `level >= stBulletLvl` rather than mere presence.
+///
+/// Only a `des`-axis node's own first descendant level (1) is modelled;
+/// a deeper outline would need per-point depth this module does not
+/// track, and gets no bullet rather than a guessed one.
+fn paragraph_bullet(layout_tree: &RawTree, name: &str, sz_centipt: Option<i32>) -> Option<DiagramBullet> {
+    let node = layout_node_by_name(layout_tree, name)?;
+    if direct_child_by_local(layout_tree, node, b"presOf")
+        .and_then(|p| element_attr_utf8(layout_tree, p, b"axis"))
+        .as_deref()
+        != Some("des")
+    {
+        return None;
+    }
+    let alg = find_first_by_local_name(layout_tree, node, b"alg")?;
+    let start_lvl = alg_param(layout_tree, alg, "stBulletLvl")?
+        .parse::<i64>()
+        .ok()?;
+    if start_lvl > 1 {
+        return None;
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let sz_pt = f64::from(sz_centipt?) / 100.0;
+    #[allow(clippy::cast_possible_truncation)]
+    let quantised = ((BULLET_INDENT_FACT * sz_pt * EMU_PER_POINT / BULLET_INDENT_QUANTUM_EMU)
+        .round()
+        * BULLET_INDENT_QUANTUM_EMU)
+        .round() as i64;
+    Some(DiagramBullet {
+        ch: DIAGRAM_BULLET_CHAR,
+        mar_l_emu: quantised.clamp(0, BULLET_INDENT_CAP_EMU),
+    })
 }
 
 /// Whether the layout node called `name` carries `<dgm:rule type="h">` —
@@ -1166,15 +1269,47 @@ fn collect_constrs_for(tree: &RawTree, node: usize, child: &str, out: &mut Vec<u
 /// The font size for the shape named `pres_name`, in hundredths of a
 /// point, or `None` when the layout declares no `primFontSz` for it.
 ///
-/// This is the constraint half of `hList3`'s autofit, and only that half.
-/// PowerPoint starts from the declared `primFontSz` and shrinks until the
-/// text fits, down to the `dgm:rule type="primFontSz" val="5"` floor. The
-/// implemented rule is the box arithmetic that bounds the search: one
-/// line of text at `1.2` em plus the layout's own `0.3 * primFontSz`
-/// top and bottom margins must fit `box_h`, i.e. `1.8 * size <= box_h`.
-/// No glyph is measured, so a run that is too *wide* for its box is not
-/// shrunk — see the module doc comment for what that costs, measured.
-fn fit_font_size_centipt(layout_tree: &RawTree, pres_name: &str, box_h_emu: i64) -> Option<i32> {
+/// PowerPoint starts from the declared `primFontSz` and shrinks until
+/// the text fits its box, down to the `dgm:rule type="primFontSz"
+/// val="5"` floor. The bound it shrinks against is the **same** line
+/// model [`text_height_requirement_emu`] sizes a text-driven box with,
+/// and [`crate::render::diagram_shape_glyph_runs`] paints text with:
+/// `n_lines * lnSpc * (winAscent + winDescent) * size` plus the layout's
+/// own `tMarg`/`bMarg`, all of which are themselves multiples of the
+/// size being solved for — so the fit is one division by a factor, and
+/// the answer is **floored to a whole point**.
+///
+/// **Measured, not assumed.** Driving `lo_sd_table-list`'s graphic frame
+/// through six extents and reading back the `sz` PowerPoint itself wrote
+/// into the drawing part it re-materialises:
+///
+/// ```text
+///   roof box   this bound   PowerPoint   floor   round
+///    48.0pt      28.258        28pt        28      28
+///    72.0pt      42.387        42pt        42      42
+///    84.0pt      49.452        49pt        49      49
+///    96.0pt      56.516        56pt        56      57  <- round is wrong
+///   108.0pt      63.581        63pt        63      64  <- round is wrong
+///   120.0pt      70.645        65pt (capped at the declared primFontSz)
+///   144.0pt      84.774        65pt (capped)
+/// ```
+///
+/// Seven for seven on `floor`, and the declared-size cap confirmed
+/// twice. The previous bound here was a flat `1.8 * size <= box_h`,
+/// standing in for "1.2 em plus two 0.3-em margins"; it lands 53pt on
+/// that 96pt box where PowerPoint lands 56, and the commit that
+/// introduced it recorded PowerPoint's choice as "about 47pt" — inferred
+/// from ink rather than read, and wrong in the other direction.
+///
+/// Still no glyph is measured, so a run too *wide* for its box is not
+/// shrunk (PowerPoint drops 65pt to 19pt for a ten-digit label) — see
+/// the module doc comment.
+fn fit_font_size_centipt(
+    layout_tree: &RawTree,
+    pres_name: &str,
+    box_h_emu: i64,
+    lines: i64,
+) -> Option<i32> {
     // `primFontSz` for a node is declared by an ANCESTOR of it, as
     // `for="ch"`/`for="des"` plus `forName="<this node>"` -- both forms
     // appear in `hList3`. `dgm:layoutNode@name` is unique within a
@@ -1183,10 +1318,21 @@ fn fit_font_size_centipt(layout_tree: &RawTree, pres_name: &str, box_h_emu: i64)
     // one an ancestor walk would have found -- without needing a parent
     // link the raw tree does not carry.
     let declared = prim_font_sz_anywhere(layout_tree, pres_name)?;
-    // EMU -> points: 914400 EMU per inch, 72 points per inch.
     #[allow(clippy::cast_precision_loss)]
-    let box_h_pt = box_h_emu as f64 / 914_400.0 * 72.0;
-    let fitted = (box_h_pt / 1.8).min(declared).max(5.0);
+    let box_h_pt = box_h_emu as f64 / EMU_PER_POINT;
+    let Some((asc, desc)) = win_ascent_descent_ratios_pct1000(CARLITO_REGULAR) else {
+        return None;
+    };
+    // Per point of the size being solved for: two margins plus one line
+    // box per paragraph.
+    #[allow(clippy::cast_precision_loss)]
+    let per_pt = side_margin_fact(layout_tree, pres_name, b"tMarg")
+        + side_margin_fact(layout_tree, pres_name, b"bMarg")
+        + (lines.max(1) as f64) * 0.9 * ((asc + desc) as f64 / 100_000.0);
+    if per_pt <= 0.0 {
+        return None;
+    }
+    let fitted = (box_h_pt / per_pt).floor().min(declared).max(5.0);
     #[allow(clippy::cast_possible_truncation)]
     Some((fitted * 100.0).round() as i32)
 }

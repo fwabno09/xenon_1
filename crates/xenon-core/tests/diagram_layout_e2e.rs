@@ -250,6 +250,61 @@ fn real_world_lo_sd_table_list_centres_its_text_where_powerpoint_does() {
 /// on the algorithm names it happens to use, because four of this
 /// corpus's five empty-shell diagrams name only algorithms `hList3` also
 /// uses while still needing different machinery underneath.
+/// **The size `hList3`'s autofit actually chooses for the roof**, pinned
+/// through the ink it produces.
+///
+/// The roof's band is 96pt tall and its declared `primFontSz` is 65, so
+/// this is the one node in either verified layout that genuinely shrinks.
+/// PowerPoint chooses **56pt** -- not inferred from ink but read
+/// straight out of the `sz="5600"` it writes into the drawing part it
+/// re-materialises when the fixture is opened and re-saved. Driving the
+/// graphic frame through six further extents gives six more (box, size)
+/// pairs, and `floor(box_h / (tMarg + bMarg + lnSpc * (winAscent +
+/// winDescent)))` reproduces all seven while rounding misses two.
+///
+/// "Parent"'s white ink spans x 387..575, y 185..231 in PowerPoint's own
+/// 960x720 export. The previous `1.8 * size <= box_h` bound chose 53pt
+/// and painted it x 390..571 -- inside the 3px tolerance on the centre
+/// that the sibling test uses, which is exactly why a *size* needs its
+/// own pin on the ink's own EXTENT rather than its centre.
+#[test]
+fn real_world_lo_sd_table_list_shrinks_its_roof_label_to_the_size_powerpoint_chose() {
+    let Some(pptx_bytes) = test_examples_pptx_or_skip("lo_sd_table-list.pptx") else {
+        return;
+    };
+    let png_bytes =
+        render_slide_png_with_theme(&pptx_bytes, "/ppt/slides/slide1.xml", SCALE_FX_ONE)
+            .expect("renders");
+    let (width, height, pixels) = decode_png(&png_bytes);
+    assert_eq!((width, height), (960, 720));
+    let (mut x0, mut x1, mut y0, mut y1) = (u32::MAX, 0u32, u32::MAX, 0u32);
+    for y in 155..265u32 {
+        for x in 170..790u32 {
+            let i = ((y * width + x) * 4) as usize;
+            if pixels[i].min(pixels[i + 1]).min(pixels[i + 2]) > 200 {
+                x0 = x0.min(x);
+                x1 = x1.max(x);
+                y0 = y0.min(y);
+                y1 = y1.max(y);
+            }
+        }
+    }
+    assert!(x0 <= x1, "no white ink in the roof band at all");
+    for (got, want, what) in [
+        (x0, 387u32, "\"Parent\" ink left"),
+        (x1, 575, "\"Parent\" ink right"),
+        (y0, 185, "\"Parent\" ink top"),
+        (y1, 231, "\"Parent\" ink bottom"),
+    ] {
+        assert!(
+            got.abs_diff(want) <= 3,
+            "{what}: this render reads {got}, PowerPoint's own export reads {want}. \
+             A too-small roof size shrinks this box symmetrically about its centre, \
+             which a centre-only assertion cannot see."
+        );
+    }
+}
+
 #[test]
 fn real_world_lo_sd_smartart_org_chart2_is_refused_rather_than_laid_out_wrongly() {
     let Some(pptx_bytes) = test_examples_pptx_or_skip("lo_sd_smartart-org-chart2.pptx") else {
@@ -408,6 +463,9 @@ fn real_world_lo_sd_vertical_bracket_list_puts_its_band_and_number_where_powerpo
     let mut band = (u32::MAX, 0u32, u32::MAX, 0u32);
     let mut ink = (u32::MAX, 0u32, u32::MAX, 0u32);
     let mut brace = (u32::MAX, 0u32, u32::MAX, 0u32);
+    // Every white column inside the band, so the bullet and the "A" can
+    // be separated by the gap between them.
+    let mut white_cols: Vec<u32> = Vec::new();
     for y in 0..height {
         for x in 0..width {
             let p = at(x, y);
@@ -422,6 +480,13 @@ fn real_world_lo_sd_vertical_bracket_list_puts_its_band_and_number_where_powerpo
             if (300..362).contains(&x) && p != [255, 255, 255] {
                 brace = (brace.0.min(x), brace.1.max(x), brace.2.min(y), brace.3.max(y));
             }
+            // White ink inside the band: the bullet, then the label.
+            if (367..799).contains(&x)
+                && (288..433).contains(&y)
+                && p[0].min(p[1]).min(p[2]) > 220
+            {
+                white_cols.push(x);
+            }
         }
     }
     assert!(band.0 <= band.1, "no accent1 band painted at all");
@@ -429,11 +494,18 @@ fn real_world_lo_sd_vertical_bracket_list_puts_its_band_and_number_where_powerpo
     assert!(brace.0 <= brace.1, "no brace painted at all");
     // PowerPoint: band x 367..798, y 288..432; "1" ink x 235..266,
     // y 329..383; brace ink x 319..352, y 285..435.
+    //
+    // **The band is pinned exactly, with no tolerance at all.** Its four
+    // edges are the product of the row's 0.32/0.68 width split, the
+    // text-driven height, that height's centring in the frame, the
+    // theme's own 2pt `lt1` outline, and the whole-pixel snap that
+    // outline lands on -- five independent things, and PowerPoint's own
+    // export agrees with this render on all four edges to the pixel.
     for (got, want, tol, what) in [
-        (band.0, 367u32, 1u32, "band left"),
-        (band.1, 798, 1, "band right"),
-        (band.2, 288, 1, "band top"),
-        (band.3, 432, 1, "band bottom"),
+        (band.0, 367u32, 0u32, "band left"),
+        (band.1, 798, 0, "band right"),
+        (band.2, 288, 0, "band top"),
+        (band.3, 432, 0, "band bottom"),
         (ink.0, 235, 3, "\"1\" ink left"),
         (ink.1, 266, 3, "\"1\" ink right"),
         (ink.2, 329, 3, "\"1\" ink top"),
@@ -447,6 +519,51 @@ fn real_world_lo_sd_vertical_bracket_list_puts_its_band_and_number_where_powerpo
             got.abs_diff(want) <= tol,
             "{what}: this render reads {got}, PowerPoint's own export reads {want} \
              (tolerance {tol})"
+        );
+    }
+
+    // **The bullet and the label, and the gap between them.**
+    //
+    // PowerPoint's own export puts the bullet's ink at x 399..425 and
+    // the "A"'s at x 436..481 -- two runs with a clear gap. Both
+    // positions are load-bearing and neither is `lIns + marL`: the mark
+    // hangs at `lIns` (its `marL + indent`, and PowerPoint writes
+    // `indent = -marL`), while the label follows at
+    // `lIns + max(marL, mark advance)` because U+2022 advances 0.498 em,
+    // which at 65pt overruns the 30px `marL`. Tabbing the label to
+    // `marL` instead lands it at x 422 -- close enough to the mark to
+    // touch it, which is exactly how this rendered before.
+    //
+    // The 3px tolerance is one disclosed difference: this engine shapes
+    // against Carlito, whose U+2022 is drawn 0.353 em wide against
+    // Calibri's 0.310 em at the identical 0.498 em advance. The mark is
+    // genuinely a little fatter here; where it starts is not.
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    white_cols.sort_unstable();
+    white_cols.dedup();
+    for x in white_cols {
+        match runs.last_mut() {
+            Some(last) if x <= last.1 + 2 => last.1 = x,
+            _ => runs.push((x, x)),
+        }
+    }
+    assert_eq!(
+        runs.len(),
+        2,
+        "expected two runs of white ink in the band -- the bullet and the label, \
+         which PowerPoint separates by a 10px gap -- but found {runs:?}. One run \
+         means the label is tabbed to `marL` and is touching the mark; one run \
+         starting past x 430 means no bullet was painted at all."
+    );
+    for (got, want, what) in [
+        (runs[0].0, 399u32, "bullet ink left"),
+        (runs[0].1, 425, "bullet ink right"),
+        (runs[1].0, 436, "\"A\" ink left"),
+        (runs[1].1, 481, "\"A\" ink right"),
+    ] {
+        assert!(
+            got.abs_diff(want) <= 3,
+            "{what}: this render reads {got}, PowerPoint's own export reads {want}"
         );
     }
 }

@@ -289,6 +289,33 @@ pub struct DiagramParagraph {
     pub line_spacing_pct1000: i64,
     /// This paragraph's own `a:r*` runs, document order.
     pub runs: Vec<DiagramRun>,
+    /// The bullet mark this paragraph carries, and the hanging indent
+    /// that makes room for it. `None` for an unbulleted paragraph.
+    ///
+    /// **Always `None` for a paragraph read out of a drawing part**: a
+    /// real `dsp:txBody`'s own `a:buChar`/`marL`/`indent` stay unread in
+    /// this slice, deliberately unchanged so that painting bullets on
+    /// the layout-definition path below moves no pixel on any deck that
+    /// ships real geometry. [`crate::diagram_layout`] is the only
+    /// producer.
+    pub bullet: Option<DiagramBullet>,
+}
+
+/// A bulleted paragraph's mark plus its hanging indent, both in the
+/// form the glyph-run builder needs.
+///
+/// PowerPoint writes the pair on every bulleted `dsp:sp` paragraph it
+/// generates, and always as `marL = -indent`: the bullet mark sits at
+/// `lIns + marL + indent`, i.e. flush at `lIns`, and the text is tabbed
+/// to `lIns + marL`. That invariant held in all fifteen PowerPoint
+/// round-trips this was measured against, which is why one field
+/// carries both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiagramBullet {
+    /// The mark itself, shaped in the run's own font.
+    pub ch: char,
+    /// `a:pPr@marL` — how far right of the mark the text starts.
+    pub mar_l_emu: i64,
 }
 
 /// One `a:r` of a `dsp:txBody` paragraph — text plus the directly-
@@ -955,6 +982,9 @@ pub(crate) fn read_txbody_paragraphs(
             align,
             line_spacing_pct1000,
             runs,
+            // The drawing part's own `a:buChar`/`marL`/`indent` stay
+            // unread here -- see `DiagramParagraph::bullet`.
+            bullet: None,
         });
     }
     paragraphs

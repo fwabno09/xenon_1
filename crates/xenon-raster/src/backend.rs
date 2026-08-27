@@ -1510,10 +1510,71 @@ fn hairline_pixel_center(v: f32) -> f32 {
 /// completely unconditionally, exactly this bug's own stated scope
 /// boundary.
 fn snap_hairline_axis(min: f32, max: f32, width_px: f32) -> (f32, f32) {
-    if (width_px - 1.0).abs() > HAIRLINE_WIDTH_EPSILON_PX {
-        return (min, max);
+    if (width_px - 1.0).abs() <= HAIRLINE_WIDTH_EPSILON_PX {
+        return (hairline_pixel_center(min), hairline_pixel_center(max));
     }
-    (hairline_pixel_center(min), hairline_pixel_center(max))
+    let Some(rows) = crisp_stroke_rows(width_px) else {
+        return (min, max);
+    };
+    let snap = |v: f32| {
+        // An odd row count is centred on a pixel's own centre; an even
+        // one on the boundary between two. Either way the band's edges
+        // land on integers, which is what makes it crisp.
+        if (rows as i32) % 2 == 0 {
+            v.round()
+        } else {
+            v.round() + 0.5
+        }
+    };
+    (snap(min), snap(max))
+}
+
+/// The whole number of device-pixel rows PowerPoint paints an
+/// axis-aligned stroke of `width_px` as, or `None` for a width this
+/// crisping deliberately leaves alone.
+///
+/// **Why this exists.** [`snap_hairline_axis`] used to return any
+/// non-hairline width completely unchanged, on the stated reasoning that
+/// "a real PowerPoint hairline is exactly 1px; anything wider already
+/// paints more than one row's worth of coverage by design, so there is
+/// no single row to snap onto". Measurement says otherwise: PowerPoint
+/// snaps a **2pt** outline too, and to a crisp band of whole pixels.
+///
+/// Measured on `Test_Examples/pptx/lo_sd_table-list.pptx`, whose two
+/// `node1` pillars carry the theme's own `a:lnStyleLst` idx-2 line
+/// (`w="25400"`, 2.667 device px at 96 dpi) in `lt1` white. Five
+/// independent edges in PowerPoint's own 960x720 COM export, each a run
+/// of **fully opaque** white with no antialiased shoulder at either end:
+///
+/// ```text
+///   edge (device px)   PowerPoint's band   this rule
+///   274.667 (roof/pillar)   [274, 277)     round(274.667)+0.5 = 275.5 -> [274, 277)
+///   480.000 (pillar split)  [479, 482)     round(480.000)+0.5 = 480.5 -> [479, 482)
+///   160.000 (left edge)     [159, 162)     round(160.000)+0.5 = 160.5 -> [159, 162)
+///   800.000 (right edge)    [799, 802)     round(800.000)+0.5 = 800.5 -> [799, 802)
+///   543.467 (pillar/base)   [542, 545)     round(543.467)+0.5 = 543.5 -> [542, 545)
+/// ```
+///
+/// Without it the same edges paint 0.5/1/1/0.5 coverage across four
+/// pixels instead of 1/1/1 across three — a white rule with a pale blue
+/// shoulder on each side, which is what a reader sees as "the white
+/// lines are washed out".
+///
+/// **Scope, deliberately narrow.** Only widths of 1.5px and up, so the
+/// hairline branch above and every sub-pixel stroke keep their exact
+/// existing behaviour; only axis-aligned boxes, by the callers' own
+/// existing gate; and a caller can still opt out entirely with
+/// [`StrokeStyle::subpixel_position`]. **Only the odd-row case is
+/// measured** — 3 rows, the five edges above. The even-row case is the
+/// symmetric analogue (band centred on a pixel boundary) and is
+/// unverified against PowerPoint; it is written that way rather than
+/// left unsnapped so the rule is one rule, and it is called out here
+/// rather than presented as measured.
+fn crisp_stroke_rows(width_px: f32) -> Option<f32> {
+    if width_px < 1.5 || !width_px.is_finite() {
+        return None;
+    }
+    Some(width_px.round())
 }
 
 /// [`snap_hairline_axis`] applied to a whole [`QuadPath`], gated on the
@@ -1605,7 +1666,10 @@ impl TinySkiaBackend {
         };
         let sk_paint = sk_paint(paint);
         let stroke = Stroke {
-            width: width_px,
+            // A band snapped onto the pixel grid is only crisp if it is
+            // also a whole number of pixels wide -- see
+            // `crisp_stroke_rows`.
+            width: crisp_stroke_rows(width_px).unwrap_or(width_px),
             ..Stroke::default()
         };
         let (snapped_left, snapped_right) = snap_hairline_axis(rect.left(), rect.right(), width_px);
@@ -2730,7 +2794,13 @@ impl RasterBackend for TinySkiaBackend {
             return;
         };
         let sk_paint = sk_paint(paint);
-        let stroke = sk_stroke(width_px, style);
+        // Same whole-pixel width the snap below assumes, and skipped
+        // for a caller that opted out of snapping altogether.
+        let stroke = if style.subpixel_position {
+            sk_stroke(width_px, style)
+        } else {
+            sk_stroke(crisp_stroke_rows(width_px).unwrap_or(width_px), style)
+        };
         // Hairline pixel-grid snap ([`snap_hairline_quad`]'s own doc
         // comment for the full account) — a no-op for a rotated/diagonal
         // quad or any non-hairline width, so this never changes a
