@@ -68,24 +68,21 @@
 //! explicit `a:rPr@sz` under `dgm:prSet@custT="1"`, and an authored size
 //! already wins over anything the layout's constraints would choose.
 //!
-//! # Disclosed gap: `list1`'s `primFontSz` lands 2% high
+//! # `primFontSz` as a length
 //!
-//! [`solve_font_emu`] picks the `primFontSz` that makes `list1`'s vertical
-//! stack exactly fill its frame — 107.0pt for
-//! `lo_sd_smartart-linear-rule-vert.pptx`'s 4525963-EMU-tall frame.
-//! PowerPoint's own export of that file uses **105pt**: its three rows
-//! come out at a 155.4px pitch rather than 158.4, and the stack fills 98%
-//! of the frame instead of all of it, centered by the node's own
-//! `vertAlign="mid"`. Every box is therefore up to ~5px (~1%) out, always
-//! in the direction of the stack being slightly too tall.
+//! A length constraint may be a multiple of `primFontSz` rather than of
+//! the parent box — `list1`'s three row heights all are. Two things about
+//! that are measured rather than assumed, and both are load-bearing to
+//! within a pixel; [`FONT_UNIT_EMU`] and [`solve_font_emu`] carry the
+//! evidence:
 //!
-//! 105 is the largest multiple of 5 that fits, which is suggestive — but
-//! one fixture is not enough to tell a 5pt search step from any other rule
-//! that happens to land on 105, and PowerPoint's own resolved geometry for
-//! `hList1` in `poi_customGeo.pptx` resolves `primFontSz` to 17pt, which
-//! is not a multiple of 5. So the quantum stays unimplemented rather than
-//! fitted, and the residual is disclosed here and pinned, at PowerPoint's
-//! own measured pixel positions, by this module's own e2e test.
+//!   - **One `primFontSz` unit is 36000 EMU (one millimetre) as a length**,
+//!     not the 12700 a point is worth.
+//!   - **The `dgm:rule type="primFontSz"` search is over whole units, and
+//!     shrinks only.** `list1` needs 37 where filling its frame exactly
+//!     would take 37.755; 37 is what PowerPoint used, and it puts all six
+//!     of that fixture's outlined-box edges within half a pixel of
+//!     PowerPoint's own export.
 
 use xenon_layout::color::{apply_color_transforms, ColorTransformOp, ResolvedColor};
 use xenon_raster::scene::PathKind;
@@ -672,7 +669,12 @@ fn layout_linear(
     let font_emu = if inherited_font_emu > 0 {
         inherited_font_emu
     } else {
-        solve_font_emu(extent, fixed, font_fact)
+        solve_font_emu(
+            extent,
+            fixed,
+            font_fact,
+            geometry_prim_font_sz(layout_tree).unwrap_or(0.0),
+        )
     };
     #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
     let mut sizes: Vec<i64> = along
@@ -729,32 +731,99 @@ fn layout_linear(
     (boxes, font_emu)
 }
 
-/// The value of `primFontSz`, in EMU, that makes a stack of
-/// `fixed + fact * primFontSz` sizes exactly fill `extent`.
+/// **One `primFontSz` unit is 36000 EMU — one millimetre — when a
+/// geometry constraint multiplies it.**
 ///
-/// `primFontSz` is the one quantity a `dgm:layoutDef` leaves free: a
-/// `dgm:constr type="primFontSz"` declares a starting point and a
-/// `dgm:rule type="primFontSz" val="5" max="NaN"` lets the engine move it,
-/// with no upper bound. `list1` is a layout that needs it moved **up**:
-/// every height in its vertical stack is a multiple of `primFontSz`
-/// (`0.82` for the rounded rectangle, `-0.41` for the negative space that
-/// pulls the next row up over it, `0.7` for the outlined box), so at the
-/// declared 65pt the three rows would fill 61% of the frame, and
-/// PowerPoint's own export fills it.
+/// This is not the 12700 EMU a *point* is worth, and it is not derived: it
+/// is measured, on a ladder. `lo_sd_fill-color-list.pptx`'s `hList1` body
+/// band is `h = 1.22 * primFontSz` with nothing else touching it, so
+/// rewriting that layout's `primFontSz` value and re-rendering plots the
+/// conversion directly. Six variants at 20/30/40/50/60/65 give band
+/// heights of 92/138/184/229/275/299 device px on a 960x540 export, a
+/// straight line of slope `1.22 * 36000 EMU` through the origin to within
+/// a quarter of a percent; the un-rewritten file's 299px is PowerPoint's
+/// own COM export, so the ladder is anchored on ground truth at its top
+/// end rather than only on the tool that drew it.
 ///
-/// Returns `0` when nothing references the font size, which leaves every
-/// size in the stack exactly as its own fraction constraint gave it —
-/// `hList3`'s behavior, unchanged.
-fn solve_font_emu(extent: i64, fixed: i64, fact: f64) -> i64 {
-    if fact <= 0.0 {
+/// It is also what makes `list1` land: its rows come out 114.67 / -57.34 /
+/// 97.89 px, and PowerPoint's export reads 114.5 / -57.25 / 98.0.
+const FONT_UNIT_EMU: f64 = 36_000.0;
+
+/// The resolved `primFontSz`, **as a length in EMU** (i.e. already
+/// multiplied by [`FONT_UNIT_EMU`]), for a stack of `fixed + fact *
+/// primFontSz` sizes that has `extent` to live in.
+///
+/// `primFontSz` is the one quantity a `dgm:layoutDef` leaves free. A
+/// `dgm:constr type="primFontSz"` declares the starting value — 65 in both
+/// supported layouts — and a `dgm:rule type="primFontSz" val="5"` lets the
+/// engine **shrink** it, never grow it, down to that floor of 5.
+///
+/// **The search is over whole units.** `list1`'s three rows total
+/// `3.33 * primFontSz`, which at the declared 65 is 818px against a 475px
+/// frame, so it shrinks; the largest whole value that fits is 37, and 37
+/// is what PowerPoint used. Its three outlined boxes then land at
+/// y 230.1/328.0, 385.3/483.2 and 540.5/638.4, against 230.0/328.0,
+/// 385.0/483.0 and 541.0/638.0 in PowerPoint's own export — sub-pixel on
+/// all six edges, where the same model without the whole-unit floor
+/// (37.755, filling the frame exactly) is out by up to 5px.
+///
+/// `hList1` exercises the other branch: its column is
+/// `0.4 * w + 1.22 * primFontSz` = 384px in a 462px frame, which already
+/// fits at the declared 65, so nothing shrinks and the stack is centred.
+///
+/// Returns `0` when nothing references the font size — `hList3`'s
+/// behaviour, where every size is its own fraction of the parent and this
+/// is never consulted.
+fn solve_font_emu(extent: i64, fixed: i64, fact: f64, declared_units: f64) -> i64 {
+    if fact <= 0.0 || declared_units <= 0.0 {
         return 0;
     }
-    // 5pt, the floor every `dgm:rule type="primFontSz"` in this corpus
-    // declares; there is no ceiling (`max="NaN"`).
-    const MIN_EMU: i64 = 5 * 12_700;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-    let solved = ((extent - fixed) as f64 / fact).round() as i64;
-    solved.max(MIN_EMU)
+    // 5, the floor every `dgm:rule type="primFontSz"` in this corpus
+    // declares.
+    const MIN_UNITS: f64 = 5.0;
+    #[allow(clippy::cast_precision_loss)]
+    let room = (extent - fixed) as f64 / (fact * FONT_UNIT_EMU);
+    let units = declared_units.min(room.floor()).max(MIN_UNITS);
+    #[allow(clippy::cast_possible_truncation)]
+    {
+        (units * FONT_UNIT_EMU).round() as i64
+    }
+}
+
+/// The `primFontSz` value the *geometry* constraints of this layout
+/// reference, or `None` when none of them do.
+///
+/// A geometry constraint names its font size indirectly —
+/// `refType="primFontSz" refFor="des" refForName="parentText"` — so the
+/// value comes from resolving whichever node that names. Both supported
+/// layouts route every such reference through a single node (`parentText`
+/// for `list1`, `parTx` for `hList1`), so one value serves the whole
+/// diagram; a layout with two independent font chains is outside what this
+/// resolves and would need the value carried per constraint.
+fn geometry_prim_font_sz(layout_tree: &RawTree) -> Option<f64> {
+    fn walk(tree: &RawTree, node: usize) -> Option<String> {
+        let RawKind::Element {
+            name: elem,
+            children,
+            ..
+        } = &tree.node(node).kind
+        else {
+            return None;
+        };
+        if local_tag(elem) == b"constr"
+            && matches!(
+                element_attr_utf8(tree, node, b"type").as_deref(),
+                Some("w" | "h")
+            )
+            && element_attr_utf8(tree, node, b"refType").as_deref() == Some("primFontSz")
+        {
+            return element_attr_utf8(tree, node, b"refForName")
+                .or_else(|| element_attr_utf8(tree, node, b"forName"));
+        }
+        children.iter().find_map(|&c| walk(tree, c))
+    }
+    let of = walk(layout_tree, layout_tree.root_index())?;
+    prim_font_sz_anywhere(layout_tree, &of)
 }
 
 /// One node's size along `axis`, as `(emu, primFontSz multiplier)`.

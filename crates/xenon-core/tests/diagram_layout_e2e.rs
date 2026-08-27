@@ -345,10 +345,8 @@ fn real_world_lo_sd_smartart_linear_rule_vert_lays_out_list1_from_its_layout_def
     // ink's horizontal extent measures them directly. PowerPoint's own
     // export puts their 3px strokes at x 47..49 and 911..913, i.e. box
     // edges at 48 and 912 -- exactly the frame's own 457200 EMU offset
-    // and 8229600 EMU width. Vertically PowerPoint's ink runs y 175..639
-    // against this engine's 169..643: the ~5px is the disclosed
-    // `primFontSz` residual, and the tolerance is set to admit exactly
-    // that and nothing looser.
+    // and 8229600 EMU width -- and its topmost/bottommost accent1 ink at
+    // y 175 and 639.
     let mut bbox: Option<(u32, u32, u32, u32)> = None;
     for y in 0..height {
         for x in 0..width {
@@ -370,9 +368,59 @@ fn real_world_lo_sd_smartart_linear_rule_vert_lays_out_list1_from_its_layout_def
          miss here is a wrong box rather than the disclosed font-size residual."
     );
     assert!(
-        y0.abs_diff(175) <= 8 && y1.abs_diff(639) <= 8,
+        y0.abs_diff(175) <= 2 && y1.abs_diff(639) <= 2,
         "accent1 ink spans y {y0}..{y1}; PowerPoint's own export spans 175..639. \
-         Tolerance 8 admits the disclosed ~5px primFontSz residual (this engine \
-         solves 107.0pt where PowerPoint used 105) and nothing looser."
+         Tolerance 2 is the difference between a 3px pen and a 1px one, not \
+         layout slack."
     );
+
+    // **The six horizontal rules, at PowerPoint's own stroke centres.**
+    // This is the assertion the whole vertical model answers to: the row
+    // pitch, the negative space that is exactly half a row, and the
+    // whole-unit primFontSz of 37 all have to be right together for
+    // these to land. Solving primFontSz to fill the frame exactly
+    // (37.755) puts them at 227/326, 385/485, 543/643 instead.
+    //
+    // Measured in the left margin (x 60..85), which is clear of the
+    // rounded rectangles (they start at x 91) and of every glyph, so the
+    // only ink in the window is the three childText boxes' own top and
+    // bottom strokes. Each stroke is collapsed to its CENTRE row, so a
+    // 3px pen (PowerPoint's, covering 229..231) and a 1px one (this
+    // engine's, covering 230) both read 230.
+    const LIST1_RULE_ROWS: &[u32] = &[230, 328, 385, 483, 541, 638];
+    let inked = |y: u32| {
+        (60..85).any(|x| {
+            let i = ((y * width + x) * 4) as usize;
+            pixels[i].min(pixels[i + 1]).min(pixels[i + 2]) < 230
+        })
+    };
+    let mut centres: Vec<u32> = Vec::new();
+    let mut run_start: Option<u32> = None;
+    for y in 0..height {
+        match (inked(y), run_start) {
+            (true, None) => run_start = Some(y),
+            (false, Some(s)) => {
+                centres.push((s + y - 1) / 2);
+                run_start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(s) = run_start {
+        centres.push((s + height - 1) / 2);
+    }
+    assert_eq!(
+        centres.len(),
+        LIST1_RULE_ROWS.len(),
+        "expected {} horizontal rules in the left margin (the three childText \
+         boxes' top and bottom edges), found {centres:?}",
+        LIST1_RULE_ROWS.len()
+    );
+    for (got, &want) in centres.iter().zip(LIST1_RULE_ROWS) {
+        assert!(
+            got.abs_diff(want) <= 1,
+            "childText rule centres are {centres:?}; PowerPoint's own export puts \
+             them at {LIST1_RULE_ROWS:?}."
+        );
+    }
 }
