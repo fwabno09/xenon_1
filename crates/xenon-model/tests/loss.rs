@@ -2268,16 +2268,24 @@ fn paragraph_inserted_trailing_is_explained() {
 }
 
 /// The INSERT-side mirror of
-/// `run_deleted_from_the_middle_of_a_same_tag_run_is_not_falsely_clean`:
-/// a REAL `insert_paragraph_and_reserialize` call splicing into the
-/// MIDDLE of "TwoParas" (`at_index: 1`, between "One" and "Two") shifts
-/// the survivor "Two" from `a:p#1` to `a:p#2`, which [`align_children`]'s
-/// own tag-only signature pairs against the fresh paragraph instead of
-/// recognizing a clean insertion -- [`EditOpKind::ParagraphInserted`]'s
-/// own doc comment states this boundary honestly, this proves the
-/// contract does not over-claim a position it cannot actually verify.
+/// `run_deleted_from_the_middle_of_a_same_tag_run_is_not_falsely_clean`,
+/// with the OPPOSITE outcome: a REAL `insert_paragraph_and_reserialize`
+/// call splicing into the MIDDLE of "TwoParas" (`at_index: 1`, between
+/// "One" and "Two") shifts the survivor "Two" from `a:p#1` to `a:p#2`,
+/// which [`align_children`]'s own tag-only signature alone would pair
+/// against the fresh paragraph instead of recognizing a clean insertion --
+/// but [`detect_losses`]'s own middle-splice-position precheck
+/// (`locate_spliced_child_by_position` in `src/loss.rs`) now bypasses
+/// [`align_children`] for this one element entirely, the same "virtual
+/// splice, byte-compare the remainder" technique
+/// [`EditOpKind::ShapeDuplicated`]/[`EditOpKind::ShapesUngrouped`] already
+/// use, generalized from identity-based to position-based location. This
+/// is the positive half of the proof pair; see
+/// `detects_an_unclaimed_shifted_sibling_edit_alongside_a_middle_paragraph_insert_as_unexplained`
+/// just below for the negative half (a genuine second, unclaimed edit to
+/// the shifted "Two" sibling must still NOT be silently absorbed).
 #[test]
-fn paragraph_inserted_in_the_middle_is_not_falsely_clean() {
+fn paragraph_inserted_in_the_middle_is_explained() {
     let original = sppr_fixture_pkg();
     let target = shape_target(13);
     let edited = insert_paragraph_and_reserialize(
@@ -2298,10 +2306,141 @@ fn paragraph_inserted_in_the_middle_is_not_falsely_clean() {
     )
     .expect("detect_losses must succeed");
 
+    assert!(summary.unexplained.is_empty(), "{:?}", summary.unexplained);
+    assert!(
+        summary
+            .explained
+            .iter()
+            .any(|r| matches!(&r.kind, DeltaKind::ElementInserted { tag } if tag == "a:p")),
+        "expected the inserted a:p among explained rows: {:?}",
+        summary.explained
+    );
+}
+
+/// The negative half of the proof pair just above: a REAL, completely
+/// uncontrived compound edit -- `insert_paragraph_and_reserialize` splices
+/// "Middle" into "TwoParas" at `at_index: 1` (between "One" and "Two",
+/// shifting "Two" from `a:p#1` to `a:p#2`), then a SECOND, genuinely real
+/// `set_run_text_and_reserialize` call retexts that SAME shifted "Two"
+/// paragraph's own run -- but `applied_ops` claims only the
+/// `ParagraphInserted` op, never the second edit. If the middle-splice
+/// precheck's own soundness came from merely trusting the claimed
+/// `at_index` (position-name luck) rather than actually byte-comparing the
+/// remainder, this unclaimed change to the SHIFTED same-tag sibling would
+/// be silently absorbed into "the insertion's own claimed shape" and
+/// wrongly reported clean. It is not: removing the AFTER-tree's own
+/// `a:p#1` (the real fresh "Middle" paragraph) does not reproduce the
+/// BEFORE-tree's own paragraph list byte-for-byte once "Two" itself has
+/// also changed, so `locate_spliced_child_by_position` fails and this
+/// precheck does not fire at all -- the ordinary, still `align_children`-
+/// limited walk is the one that (correctly) cannot cleanly explain this,
+/// and its own honest "unexplained" answer is exactly what proves the
+/// byte-exact remainder check, not luck, is load-bearing here.
+#[test]
+fn detects_an_unclaimed_shifted_sibling_edit_alongside_a_middle_paragraph_insert_as_unexplained() {
+    let original = sppr_fixture_pkg();
+    let shape = shape_target(13)
+        .shape_id()
+        .expect("test target always names a shape");
+
+    let step1 = insert_paragraph_and_reserialize(&original, SLIDE_PART, shape, 1, "Middle".to_string())
+        .expect("insert must succeed");
+    // "Two" is now paragraph index 2 (shifted by the insertion above) --
+    // an UNCLAIMED second edit to that shifted same-tag sibling.
+    let step2 = set_run_text_and_reserialize(&step1, SLIDE_PART, shape, 2, 0, "Two-edited")
+        .expect("text edit must succeed");
+
+    let summary = detect_losses(
+        &original,
+        &step2,
+        SLIDE_PART,
+        Some(shape_target(13)),
+        &[EditOpKind::ParagraphInserted { at_index: 1 }],
+    )
+    .expect("detect_losses must succeed");
+
     assert!(
         !summary.unexplained.is_empty(),
-        "a middle-of-list paragraph insertion must NOT be reported clean by \
-         this contract -- its own doc comment states this boundary honestly: {:?}",
+        "an unclaimed text change to the SHIFTED same-tag sibling must not be silently \
+         absorbed by the middle-splice-position precheck's own byte-exact remainder \
+         check -- this is what proves that check is sound, not merely lucky about the \
+         claimed at_index: {:?}",
+        summary.unexplained
+    );
+}
+
+/// A REAL middle-position `insert_paragraph_and_reserialize` call (so the
+/// byte-exact remainder congruence genuinely holds -- nothing OTHER than
+/// the fresh paragraph itself changed), but the fresh paragraph's own run
+/// is then hand-corrupted to additionally carry an `a:rPr` --
+/// `synthesize_new_paragraph_xml` never authors one at all
+/// ([`EditOpKind::ParagraphInserted`]'s own doc comment: "No attributes
+/// are ever authored on any of the three fresh elements"). Proves the
+/// middle-splice-position precheck's own SECOND gate -- validating the
+/// fresh subtree's own content against [`EditOpKind::ParagraphInserted`]'s
+/// existing `contract_covers` arm, unchanged, the same validation
+/// `paragraph_inserted_trailing_is_explained` already relies on -- is
+/// independently load-bearing: the remainder-byte check alone cannot
+/// catch this (the remainder truly is untouched), only the content-shape
+/// gate can.
+#[test]
+fn detects_unexpected_content_on_a_middle_inserted_paragraph_as_unexplained() {
+    let original = sppr_fixture_pkg();
+    let shape = shape_target(13)
+        .shape_id()
+        .expect("test target always names a shape");
+    let edited = insert_paragraph_and_reserialize(&original, SLIDE_PART, shape, 1, "Middle".to_string())
+        .expect("insert must succeed");
+
+    let opc_limits = OpcLimits::default();
+    let inv = read_inventory(&edited, &opc_limits).expect("edited bytes must parse as OPC");
+    let entry = inv
+        .members
+        .iter()
+        .find(|m| m.part_name().as_deref() == Some(SLIDE_PART))
+        .expect("slide part must be present in the edited package");
+    let slide_bytes = read_member_bytes(&edited, entry, &opc_limits)
+        .expect("slide member must read")
+        .bytes;
+
+    let needle = b"<a:r><a:t>Middle</a:t></a:r>";
+    let pos = slide_bytes
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .expect("the fresh paragraph's own fixed a:r/a:t shape must be present verbatim");
+    let mut corrupted_slide = slide_bytes[..pos].to_vec();
+    corrupted_slide.extend_from_slice(b"<a:r><a:rPr b=\"1\"/><a:t>Middle</a:t></a:r>");
+    corrupted_slide.extend_from_slice(&slide_bytes[pos + needle.len()..]);
+    assert_ne!(
+        corrupted_slide, slide_bytes,
+        "the corruption must actually change something"
+    );
+
+    // corrupt_a_different_member matches RAW zip member names (no leading
+    // slash), unlike SLIDE_PART's own normalized (leading-slash) form --
+    // strip it, the same raw form the other real call site in this file
+    // (`corrupt_a_different_member(&edited, "ppt/presentation.xml", ...)`)
+    // already uses.
+    let corrupted = corrupt_a_different_member(
+        &edited,
+        SLIDE_PART.trim_start_matches('/'),
+        &corrupted_slide,
+    );
+
+    let summary = detect_losses(
+        &original,
+        &corrupted,
+        SLIDE_PART,
+        Some(shape_target(13)),
+        &[EditOpKind::ParagraphInserted { at_index: 1 }],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(
+        !summary.unexplained.is_empty(),
+        "an unclaimed a:rPr on the middle-inserted paragraph's own run must not be \
+         silently explained by the middle-splice-position precheck's own content-shape \
+         validation gate: {:?}",
         summary.unexplained
     );
 }
@@ -2405,6 +2544,88 @@ fn detects_a_wrong_at_run_index_claim_for_run_inserted_as_unexplained() {
         !summary.unexplained.is_empty(),
         "a claimed at_run_index that does not match the real splice \
          position must not explain the real delta: {:?}",
+        summary.unexplained
+    );
+}
+
+/// The run-level counterpart of `paragraph_inserted_in_the_middle_is_explained`:
+/// a REAL `insert_run_and_reserialize` call splicing into the MIDDLE of
+/// "TwoRuns" (`at_run_index: 1`, between "First" and "Second") shifts the
+/// survivor "Second" from `a:r#1` to `a:r#2` -- closed by the identical
+/// `locate_spliced_child_by_position` precheck one tree level down (a
+/// target PARAGRAPH's own direct children, not a target SHAPE's own
+/// `p:txBody` children).
+#[test]
+fn run_inserted_in_the_middle_is_explained() {
+    let original = run_fixture_pkg();
+    let target = para_target(12, 0); // "TwoRuns": "First", "Second"
+    let edited = insert_run_and_reserialize(
+        &original,
+        SLIDE_PART,
+        target.shape_id().expect("test target always names a shape"),
+        0,
+        1,
+        "Middle".to_string(),
+    )
+    .expect("edit must succeed");
+
+    let summary = detect_losses(
+        &original,
+        &edited,
+        SLIDE_PART,
+        Some(target),
+        &[EditOpKind::RunInserted { at_run_index: 1 }],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(summary.unexplained.is_empty(), "{:?}", summary.unexplained);
+    assert!(
+        summary
+            .explained
+            .iter()
+            .any(|r| matches!(&r.kind, DeltaKind::ElementInserted { tag } if tag == "a:r")),
+        "expected the inserted a:r among explained rows: {:?}",
+        summary.explained
+    );
+}
+
+/// The run-level counterpart of
+/// `detects_an_unclaimed_shifted_sibling_edit_alongside_a_middle_paragraph_insert_as_unexplained`:
+/// a REAL, completely uncontrived compound edit -- `insert_run_and_reserialize`
+/// splices "Middle" into "TwoRuns" at `at_run_index: 1` (shifting "Second"
+/// from `a:r#1` to `a:r#2`), then a SECOND, genuinely real
+/// `set_run_text_and_reserialize` call retexts that SAME shifted "Second"
+/// run -- but `applied_ops` claims only the `RunInserted` op. Proves the
+/// run-level precheck's own soundness likewise comes from the byte-exact
+/// remainder check, not from merely trusting the claimed `at_run_index`.
+#[test]
+fn detects_an_unclaimed_shifted_sibling_run_edit_alongside_a_middle_run_insert_as_unexplained() {
+    let original = run_fixture_pkg();
+    let shape = para_target(12, 0)
+        .shape_id()
+        .expect("test target always names a shape");
+
+    let step1 = insert_run_and_reserialize(&original, SLIDE_PART, shape, 0, 1, "Middle".to_string())
+        .expect("insert must succeed");
+    // "Second" is now run index 2 (shifted by the insertion above) -- an
+    // UNCLAIMED second edit to that shifted same-tag sibling.
+    let step2 = set_run_text_and_reserialize(&step1, SLIDE_PART, shape, 0, 2, "Second-edited")
+        .expect("text edit must succeed");
+
+    let summary = detect_losses(
+        &original,
+        &step2,
+        SLIDE_PART,
+        Some(para_target(12, 0)),
+        &[EditOpKind::RunInserted { at_run_index: 1 }],
+    )
+    .expect("detect_losses must succeed");
+
+    assert!(
+        !summary.unexplained.is_empty(),
+        "an unclaimed text change to the SHIFTED same-tag sibling run must not be \
+         silently absorbed by the middle-splice-position precheck's own byte-exact \
+         remainder check: {:?}",
         summary.unexplained
     );
 }
