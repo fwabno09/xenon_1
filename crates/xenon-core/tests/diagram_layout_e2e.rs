@@ -215,18 +215,41 @@ fn real_world_lo_sd_table_list_centres_its_text_where_powerpoint_does() {
 
 /// The refusal, pinned on a real file rather than a synthetic one.
 ///
-/// `lo_sd_smartart-org-chart2.pptx` is also an empty-shell diagram and
-/// also reaches the fallback, but its layout is `orgChart1`, which needs
-/// the `hierRoot`/`hierChild`/`conn` algorithm family this module does
-/// not implement. It must keep painting nothing.
+/// `lo_sd_smartart-org-chart2.pptx` is also an empty-shell diagram (it
+/// ships no drawing part at all) and also reaches the fallback, but its
+/// layout is `orgChart1`. It must keep painting nothing.
 ///
-/// That is a deliberate choice, not an oversight: a blank frame is an
-/// obvious failure a reader can see, while a diagram laid out by the
+/// **That is now measured rather than inferred, and by the same method
+/// that made `BracketList+Icon` tractable**: re-saving the fixture in
+/// PowerPoint materialises its `ppt/diagrams/drawing1.xml`, so what
+/// PowerPoint draws can be read directly. Seventeen shapes, of which
+/// **eight are `a:custGeom`** elbow connectors whose paths exist nowhere
+/// in the source parts — they are synthesized by the `conn` algorithm's
+/// own router (`connRout`/`bendDist`/`begPad`/`endPad`) and cannot be
+/// copied out of anything. The nine boxes sit on a grid whose ROW is not
+/// a function of tree depth: `C4` is a row below its own sibling `C3`
+/// because `B2` carries `hierBranch="hang"`, and `D1`/`D2` hang the same
+/// way under `C2`. Their columns come from bottom-up subtree-width
+/// accumulation — `A`'s centre is the midpoint of `B1`'s and `B2`'s, to
+/// the EMU.
+///
+/// The layout definition asks for exactly that machine: 63 presentation
+/// nodes, 223 constraints, `hierChild` x31 / `hierRoot` x21 / `conn` x11,
+/// eight constraint types this module has none of (`alignOff`, `sibSp`,
+/// `secSibSp`, `sp`, `bendDist`, `begPad`, `endPad`, `r`), spacing
+/// `refType`s that reference sibling gaps rather than the parent box,
+/// and seven `dgm:choose` branches on `func="depth"`/`"maxDepth"`.
+/// `BracketList+Icon`, for contrast, is 6 presentation nodes and 8
+/// constraints. Laying this out is a hierarchy engine plus a connector
+/// router, not another constraint form.
+///
+/// The blank is a deliberate choice, not an oversight: a blank frame is
+/// an obvious failure a reader can see, while a diagram laid out by the
 /// wrong algorithm looks authoritative and would have to be disbelieved
 /// pixel by pixel. The gate is on the layout's own `uniqueId` rather than
 /// on the algorithm names it happens to use, because four of this
 /// corpus's five empty-shell diagrams name only algorithms `hList3` also
-/// uses while still needing constraint machinery this module lacks.
+/// uses while still needing different machinery underneath.
 #[test]
 fn real_world_lo_sd_smartart_org_chart2_is_refused_rather_than_laid_out_wrongly() {
     let Some(pptx_bytes) = test_examples_pptx_or_skip("lo_sd_smartart-org-chart2.pptx") else {
@@ -291,6 +314,17 @@ const BRACKET_WHITE: &[(u32, u32, &str)] = &[
     (400, 600, "below the frame"),
 ];
 
+/// Two points on the brace's own stroke, on the vertical centre line of
+/// its 5% column where the stroke runs straight and PowerPoint's export
+/// is flat colour. `parChTrans1D1`'s line is `accent1` shaded to 60%,
+/// and this engine's linear-space shade reproduces PowerPoint's own
+/// `(61, 102, 150)` there exactly — verified at both points, on the
+/// nose, before the tolerance below was chosen.
+const BRACKET_BRACE_STEM: &[(u32, u32, &str)] = &[
+    (336, 320, "the brace's upper stem"),
+    (336, 400, "the brace's lower stem"),
+];
+
 #[test]
 fn real_world_lo_sd_vertical_bracket_list_lays_out_bracketlist_from_its_layout_definition() {
     let Some(pptx_bytes) = test_examples_pptx_or_skip("lo_sd_vertical-bracket-list.pptx") else {
@@ -316,6 +350,18 @@ fn real_world_lo_sd_vertical_bracket_list_lays_out_bracketlist_from_its_layout_d
     for &(x, y, label) in BRACKET_WHITE {
         assert_eq!(px(x, y), [255, 255, 255], "({x}, {y}) {label}: must stay white");
     }
+    for &(x, y, label) in BRACKET_BRACE_STEM {
+        let [r, g, b] = px(x, y);
+        assert!(
+            u32::from(r).abs_diff(61) <= 12
+                && u32::from(g).abs_diff(102) <= 12
+                && u32::from(b).abs_diff(150) <= 12,
+            "({x}, {y}) {label}: reads ({r}, {g}, {b}); PowerPoint's own export \
+             reads (61, 102, 150) -- accent1 shaded 60%. White here means the \
+             leftBrace preset resolved no path at all. The tolerance covers only \
+             the two rasterisers' antialiasing of a 2.67px stroke."
+        );
+    }
 }
 
 /// The band's own rectangle, and the black "1" beside it, against
@@ -325,15 +371,19 @@ fn real_world_lo_sd_vertical_bracket_list_lays_out_bracketlist_from_its_layout_d
 /// y 288..432 and the "1"'s black ink at x 235..266, y 329..383. Both
 /// are measured off its COM-exported PNG, never off this engine.
 ///
-/// **The 1px tolerance on the band is a disclosed gap, not slack.**
-/// PowerPoint strokes that rectangle with the theme's own
-/// `a:lnStyleLst` idx-2 line — `w="25400"`, 2pt, i.e. 2.67 device px —
-/// in `lt1` white, and a centred stroke eats 1.33px of blue off every
-/// edge. This engine's synthesized diagram shapes carry a stroke
-/// *colour* but no stroke *width*, so they get the default hairline and
-/// the blue runs 1px wider on each side. The assertion is written to
-/// fail on a layout error (which would move an edge by tens of pixels)
-/// and to pass on exactly that one known pixel.
+/// The band's edges are load-bearing four times over: they pin the
+/// `lin` row's own 0.32/0.68 width split, the text-driven height, the
+/// centring of that height in the frame, **and** the
+/// `a:lnRef@idx="2"` -> theme `a:lnStyleLst` -> `w="25400"` stroke, a
+/// centred 2.67px white line that eats 1.33px of blue off every edge.
+/// Drop any one of the four and an edge moves further than the 1px
+/// tolerance here; drop the layout itself and it moves by hundreds.
+///
+/// The brace pins the `leftBrace` preset evaluation — its tip on the
+/// box's left edge at mid-height, its two stems on the vertical centre
+/// line, its ends on the box's top-right and bottom-right corners. It
+/// is bounded rather than sampled because its 2.67px stroke antialiases
+/// differently in this rasteriser than in PowerPoint's.
 ///
 /// The "1" pins the two things that place it and nothing else: the
 /// `parTxLTRAlign="r"` the layout declares (a centred or left-aligned
@@ -357,6 +407,7 @@ fn real_world_lo_sd_vertical_bracket_list_puts_its_band_and_number_where_powerpo
 
     let mut band = (u32::MAX, 0u32, u32::MAX, 0u32);
     let mut ink = (u32::MAX, 0u32, u32::MAX, 0u32);
+    let mut brace = (u32::MAX, 0u32, u32::MAX, 0u32);
     for y in 0..height {
         for x in 0..width {
             let p = at(x, y);
@@ -366,11 +417,18 @@ fn real_world_lo_sd_vertical_bracket_list_puts_its_band_and_number_where_powerpo
             if u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2]) < 200 {
                 ink = (ink.0.min(x), ink.1.max(x), ink.2.min(y), ink.3.max(y));
             }
+            // The brace's own 5% column (x 320..352 device px), where
+            // nothing else on this slide paints.
+            if (300..362).contains(&x) && p != [255, 255, 255] {
+                brace = (brace.0.min(x), brace.1.max(x), brace.2.min(y), brace.3.max(y));
+            }
         }
     }
     assert!(band.0 <= band.1, "no accent1 band painted at all");
     assert!(ink.0 <= ink.1, "no black ink painted at all");
-    // PowerPoint: band x 367..798, y 288..432; "1" ink x 235..266, y 329..383.
+    assert!(brace.0 <= brace.1, "no brace painted at all");
+    // PowerPoint: band x 367..798, y 288..432; "1" ink x 235..266,
+    // y 329..383; brace ink x 319..352, y 285..435.
     for (got, want, tol, what) in [
         (band.0, 367u32, 1u32, "band left"),
         (band.1, 798, 1, "band right"),
@@ -380,6 +438,10 @@ fn real_world_lo_sd_vertical_bracket_list_puts_its_band_and_number_where_powerpo
         (ink.1, 266, 3, "\"1\" ink right"),
         (ink.2, 329, 3, "\"1\" ink top"),
         (ink.3, 383, 3, "\"1\" ink bottom"),
+        (brace.0, 319, 2, "brace tip (its box's left edge)"),
+        (brace.1, 352, 2, "brace ends (its box's right edge)"),
+        (brace.2, 285, 2, "brace top"),
+        (brace.3, 435, 2, "brace bottom"),
     ] {
         assert!(
             got.abs_diff(want) <= tol,

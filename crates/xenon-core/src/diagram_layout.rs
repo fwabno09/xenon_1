@@ -93,7 +93,10 @@ use crate::diagram::{
 };
 use crate::fonts::CARLITO_REGULAR;
 use crate::text::{win_ascent_descent_ratios_pct1000, TextInsets};
-use crate::theme::{color_ref_in, resolve_scheme_color_name, ClrMap, ColorScheme, FillColorRef};
+use crate::theme::{
+    color_ref_in, line_style_slot_width, resolve_scheme_color_name, ClrMap, ColorScheme,
+    FillColorRef,
+};
 
 /// The `dgm:layoutDef@uniqueId`s this module is verified against, each
 /// pinned by a real-file e2e test that reads its expected pixels out of
@@ -207,9 +210,18 @@ enum ConstrRef {
     /// `refType="w"`/`"h"` with no `refForName` — the **parent's** own
     /// width/height.
     Parent(RefDim),
-    /// `refType="primFontSz"` — a length derived from the resolved font
-    /// size at [`EMU_PER_PRIM_FONT_SZ_POINT`].
-    PrimFontSz,
+    /// `refType="primFontSz"` — a length derived from a font size at
+    /// [`EMU_PER_PRIM_FONT_SZ_POINT`].
+    ///
+    /// The payload is `@refForName`: **whose** font size, which is not
+    /// always the constrained node's own. `BracketList+Icon` sizes the
+    /// brace with `forName="bracket" refForName="parTx"`, and the brace
+    /// declares no `primFontSz` of its own at all — so reading the
+    /// constrained node's size here resolves nothing and the brace
+    /// silently falls back to the whole row's height. (It did, until the
+    /// brace was actually painted and showed a 427px bracket beside a
+    /// 147px band.)
+    PrimFontSz(Option<String>),
     /// `refType="w"`/`"h"` plus `refFor="ch" refForName="<name>"` — a
     /// **sibling's** own already-resolved width/height.
     Sibling(RefDim, String),
@@ -278,6 +290,7 @@ enum Axis {
 /// when the layout is not one of [`SUPPORTED_LAYOUT_URIS`], when any node uses an
 /// algorithm or constraint this module does not implement, or when the
 /// data part carries no presentation tree at all.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn synthesize_diagram_shapes(
     data_tree: &RawTree,
     layout_tree: &RawTree,
@@ -286,6 +299,7 @@ pub(crate) fn synthesize_diagram_shapes(
     frame_ext_emu: (i64, i64),
     clr_map: &ClrMap,
     scheme: &ColorScheme,
+    theme_tree: Option<&RawTree>,
 ) -> Vec<ResolvedDiagramShape> {
     // The gate. Checked before anything else is read, so an unsupported
     // diagram costs one attribute lookup and produces nothing.
@@ -331,13 +345,12 @@ pub(crate) fn synthesize_diagram_shapes(
         };
         // The shape this layout node declares. **Read, not assumed** —
         // and a preset with no path in this engine paints NOTHING rather
-        // than falling back to a rectangle. `BracketList+Icon`'s
-        // `parChTrans1D1` node declares `type="leftBrace"`, and a
-        // 32x147px outlined rectangle where PowerPoint draws a brace is
-        // exactly the confidently-wrong output this module's gate exists
-        // to prevent. The node still takes part in the layout, so its
-        // siblings land where they belong; only its ink is withheld.
-        let Some(kind) = shape_kind(layout_tree, &node.pres_name) else {
+        // than falling back to a rectangle: a 32x147px outlined
+        // rectangle where PowerPoint draws a brace is exactly the
+        // confidently-wrong output this module's gate exists to prevent.
+        // Such a node still takes part in the layout, so its siblings
+        // land where they belong; only its ink is withheld.
+        let Some(kind) = shape_kind(layout_tree, &node.pres_name, r#box) else {
             continue;
         };
         // `quickStyle1.xml`'s `a:fillRef@idx="0"` is ECMA's "no fill"
@@ -358,11 +371,24 @@ pub(crate) fn synthesize_diagram_shapes(
         // really do paint edge to edge with no outline) and `idx="2"` for
         // `node1`, so this single check is what keeps the roof from
         // gaining an outline PowerPoint does not draw.
-        let line = if style_label_line_ref_idx(quick_style_tree, lbl) == Some(0) {
+        let ln_ref_idx = style_label_line_ref_idx(quick_style_tree, lbl);
+        let line = if ln_ref_idx == Some(0) {
             None
         } else {
             style_label_color(colors_tree, lbl, b"linClrLst", clr_map, scheme)
         };
+        // ...and that same `a:lnRef@idx` also names the theme
+        // `a:lnStyleLst` entry the stroke's WIDTH comes from -- exactly
+        // the two-step an ordinary `p:style/a:lnRef` already takes
+        // through `line_style_slot_width`. `idx="2"` on both this
+        // layout's stroked labels resolves to `w="25400"`, and that is
+        // the width PowerPoint bakes into the `dsp:sp` it writes when it
+        // re-materialises this fixture's drawing part -- so the value is
+        // confirmed against PowerPoint's own output, not merely derived.
+        let line_width_emu = line.and_then(|_| {
+            let idx = u32::try_from(ln_ref_idx?).ok()?;
+            line_style_slot_width(theme_tree?, idx)
+        });
         // Text color: `colors1.xml`'s own `dgm:txFillClrLst` when it names
         // one, else `quickStyle1.xml`'s `a:fontRef` child color. `hList3`
         // authors the first for `dkBgShp` and the second for `node1`, so
@@ -432,6 +458,7 @@ pub(crate) fn synthesize_diagram_shapes(
             fill_image_grayscale: false,
             gradient: None,
             line,
+            line_width_emu,
             text_color,
             // No drawing part means no `dsp:txXfrm` to read: the node's
             // own box IS its text box here.
@@ -698,11 +725,14 @@ fn linear_boxes(
     let mut along: Vec<i64> = Vec::with_capacity(kids.len());
     let mut cross: Vec<i64> = Vec::with_capacity(kids.len());
     for (i, &k) in kids.iter().enumerate() {
-        let sz_pt = prim_font_sz_anywhere(layout_tree, &nodes[k].pres_name);
+        let name = nodes[k].pres_name.as_str();
+        let sz_pt = prim_font_sz_anywhere(layout_tree, name);
         along.push(
-            direct_extent(&all[i], along_kind, parent_box, sz_pt).unwrap_or(parent_along),
+            direct_extent(layout_tree, &all[i], along_kind, parent_box, name)
+                .unwrap_or(parent_along),
         );
-        let mut c = direct_extent(&all[i], cross_kind, parent_box, sz_pt).unwrap_or(parent_cross);
+        let mut c = direct_extent(layout_tree, &all[i], cross_kind, parent_box, name)
+            .unwrap_or(parent_cross);
         // `<dgm:rule type="h" val="INF"/>`: this node's height constraint
         // yields to its own text. That rule is the whole mechanism by
         // which a list row grows for the label inside it, and it is what
@@ -786,14 +816,18 @@ fn linear_boxes(
         .collect()
 }
 
-/// One dimension of a child, from the non-`gte` constraints its parent
-/// declares for it. `None` when none of them names this dimension, which
-/// leaves ECMA's own default (the parent's own extent) to the caller.
+/// One dimension of a child, from the non-`gte` constraints declared
+/// for it. `None` when none of them names this dimension, which leaves
+/// ECMA's own default (the parent's own extent) to the caller.
+///
+/// `own_name` is only the fallback subject of a `primFontSz` reference
+/// that names no `@refForName` of its own.
 fn direct_extent(
+    layout_tree: &RawTree,
     cs: &[Constr],
     kind: ConstrKind,
     parent_box: Box4,
-    sz_pt: Option<f64>,
+    own_name: &str,
 ) -> Option<i64> {
     let mut out = None;
     for c in cs.iter().filter(|c| c.kind == kind && !c.gte) {
@@ -801,8 +835,10 @@ fn direct_extent(
         let v = match &c.reference {
             ConstrRef::Parent(RefDim::Width) => (parent_box.2 as f64 * c.fact).round() as i64,
             ConstrRef::Parent(RefDim::Height) => (parent_box.3 as f64 * c.fact).round() as i64,
-            ConstrRef::PrimFontSz => {
-                (sz_pt? * c.fact * EMU_PER_PRIM_FONT_SZ_POINT).round() as i64
+            ConstrRef::PrimFontSz(ref_for) => {
+                let who = ref_for.as_deref().unwrap_or(own_name);
+                let sz = prim_font_sz_anywhere(layout_tree, who)?;
+                (sz * c.fact * EMU_PER_PRIM_FONT_SZ_POINT).round() as i64
             }
             // A sibling reference without `gte` would be a plain
             // equality this module has no evidence for; left to the
@@ -924,7 +960,7 @@ fn apply_constraints(parent_box: Box4, cs: &[Constr]) -> Box4 {
             // and every constraint it declares is a parent fraction. A
             // font-size or sibling reference here is left to the ECMA
             // default rather than modelled on no evidence.
-            ConstrRef::PrimFontSz | ConstrRef::Sibling(..) => continue,
+            ConstrRef::PrimFontSz(..) | ConstrRef::Sibling(..) => continue,
         };
         #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
         let v = (base as f64 * c.fact).round() as i64;
@@ -1089,7 +1125,7 @@ fn child_constraints(layout_tree: &RawTree, child: &str) -> Vec<Constr> {
             (Some("h"), None) => ConstrRef::Parent(RefDim::Height),
             (Some("w"), Some(n)) => ConstrRef::Sibling(RefDim::Width, n),
             (Some("h"), Some(n)) => ConstrRef::Sibling(RefDim::Height, n),
-            (Some("primFontSz"), _) => ConstrRef::PrimFontSz,
+            (Some("primFontSz"), rf) => ConstrRef::PrimFontSz(rf),
             _ => continue,
         };
         let fact = element_attr_utf8(layout_tree, c, b"fact")
@@ -1269,7 +1305,7 @@ fn style_label_font_color(
 /// A node with no `dgm:shape` at all, or one with no `@type`, keeps
 /// `Rect` — the same honest default the drawing-part path documents for
 /// an absent `a:prstGeom`.
-fn shape_kind(layout_tree: &RawTree, name: &str) -> Option<PathKind> {
+fn shape_kind(layout_tree: &RawTree, name: &str, r#box: Box4) -> Option<PathKind> {
     let Some(node) = layout_node_by_name(layout_tree, name) else {
         return Some(PathKind::Rect);
     };
@@ -1279,10 +1315,139 @@ fn shape_kind(layout_tree: &RawTree, name: &str) -> Option<PathKind> {
     let Some(prst) = element_attr_utf8(layout_tree, shape, b"type") else {
         return Some(PathKind::Rect);
     };
+    if prst == "leftBrace" {
+        return left_brace_polyline(layout_tree, shape, r#box);
+    }
     match crate::shape_kind::preset_name_kind(&prst, "") {
         PathKind::Rect if prst != "rect" => None,
         kind => Some(kind),
     }
+}
+
+/// How many straight segments each of `leftBrace`'s four quarter-arcs is
+/// flattened into. At this fixture's 32x147 device-pixel brace the
+/// horizontal radius is 16px, so the worst-case sagitta is
+/// `r * (1 - cos(90/8/2 deg))` = 0.08px — under a tenth of a pixel, and
+/// well inside the rasteriser's own antialiasing.
+const BRACE_ARC_SEGMENTS: usize = 8;
+
+/// ECMA-376's `leftBrace` preset, evaluated for one box and flattened
+/// into the stroke-only open polyline [`PathKind::CustomPolygon`]
+/// already paints for a callout's leader line.
+///
+/// The preset is two `a:lnTo`s and four quarter `a:arcTo`s, and its
+/// guide list is followed literally:
+///
+/// ```text
+/// a2 = pin 0 adj2 100000     y1 = ss * a1 / 100000
+/// q3 = min(100000-a2, a2)/2  y3 = h * a2 / 100000
+/// maxAdj1 = q3 * h / ss      y4 = y3 + y1
+/// a1 = pin 0 adj1 maxAdj1    ss = min(w, h),  wd2 = w/2
+/// ```
+///
+/// with the path `(r,b)` -> arc -> `(hc,y4)` -> arc -> arc ->
+/// `(hc,y1)` -> arc -> `(r,t)`. Each `a:arcTo` is resolved the way
+/// ECMA defines it: the ellipse centre is placed so the current point
+/// sits at `stAng` on radii `(wR, hR)`, then the sweep runs to
+/// `stAng + swAng`.
+///
+/// **Checked landmark by landmark against PowerPoint's own export of
+/// this fixture** rather than trusted from the algebra: at `adj1=0.35`
+/// in a 32x147px box that puts the tip on the box's left edge at
+/// mid-height, both stems on the vertical centre line `hc` (x 336 in
+/// the export, where the brace's own stroke reads x 335..337), and both
+/// ends on the box's top-right and bottom-right corners (x 352, the
+/// rightmost brace ink in the export).
+///
+/// `dgm:adj@val` is a **fraction** where DrawingML's `a:gd` is per
+/// 100000: this layout's `val="0.35"` is the `adj1="35000"` PowerPoint
+/// writes into the `a:prstGeom` when it re-materialises the drawing
+/// part.
+fn left_brace_polyline(layout_tree: &RawTree, shape: usize, r#box: Box4) -> Option<PathKind> {
+    #[allow(clippy::cast_precision_loss)]
+    let (w, h) = (r#box.2 as f64, r#box.3 as f64);
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let adj = |idx: &str, default: f64| -> f64 {
+        direct_child_by_local(layout_tree, shape, b"adjLst")
+            .and_then(|lst| {
+                let RawKind::Element { children, .. } = &layout_tree.node(lst).kind else {
+                    return None;
+                };
+                children.iter().copied().find(|&c| {
+                    element_attr_utf8(layout_tree, c, b"idx").as_deref() == Some(idx)
+                })
+            })
+            .and_then(|c| element_attr_utf8(layout_tree, c, b"val"))
+            .and_then(|v| v.parse::<f64>().ok())
+            .map_or(default, |v| v * 100_000.0)
+    };
+    let a2 = adj("2", 50_000.0).clamp(0.0, 100_000.0);
+    let ss = w.min(h);
+    let q2 = (100_000.0 - a2).min(a2);
+    let max_adj1 = q2 / 2.0 * h / ss;
+    let a1 = adj("1", 8_333.0).clamp(0.0, max_adj1);
+    let (y1, y3) = (ss * a1 / 100_000.0, h * a2 / 100_000.0);
+    let (y4, wd2) = (y3 + y1, w / 2.0);
+
+    let mut pts = [(0i32, 0i32); xenon_raster::scene::CUSTOM_POLYGON_MAX_POINTS];
+    let mut n = 0usize;
+    let mut push = |x: f64, y: f64, n: &mut usize| {
+        if *n < xenon_raster::scene::CUSTOM_POLYGON_MAX_POINTS {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                pts[*n] = (
+                    (x / w * 100_000.0).round() as i32,
+                    (y / h * 100_000.0).round() as i32,
+                );
+            }
+            *n += 1;
+        }
+    };
+    // `(cx, cy, start_deg, sweep_deg)` — the four arcs, each already
+    // resolved to its own centre by the rule above, in path order.
+    let arcs = [
+        (w, h - y1, 90.0f64, 90.0f64),
+        (0.0, y4, 0.0, -90.0),
+        (0.0, y3 - y1, 90.0, -90.0),
+        (w, y1, 180.0, 90.0),
+    ];
+    push(w, h, &mut n); // moveTo (r, b)
+    for (i, &(cx, cy, start, sweep)) in arcs.iter().enumerate() {
+        // The two `a:lnTo`s sit between arcs 1-2 and 3-4.
+        if i == 1 {
+            push(wd2, y4, &mut n);
+        } else if i == 3 {
+            push(wd2, y1, &mut n);
+        }
+        for s in 1..=BRACE_ARC_SEGMENTS {
+            #[allow(clippy::cast_precision_loss)]
+            let t = s as f64 / BRACE_ARC_SEGMENTS as f64;
+            let a = (start + sweep * t).to_radians();
+            push(cx + wd2 * a.cos(), cy + y1 * a.sin(), &mut n);
+        }
+    }
+    let mut contours =
+        [xenon_raster::scene::CustomContour::default(); xenon_raster::scene::CUSTOM_POLYGON_MAX_CONTOURS];
+    contours[0] = xenon_raster::scene::CustomContour {
+        len: u8::try_from(n).ok()?,
+        sub: 0,
+        // The preset's own second `<a:path fill="none">` — the brace is
+        // a stroke and nothing else, which is also why its style label
+        // carries `a:fillRef@idx="0"`.
+        fill: xenon_raster::scene::PathFillMode::None,
+        stroke: true,
+        // Open: the first and last points are the box's bottom-right and
+        // top-right corners, and a closing edge between them would draw
+        // a line down the brace's open side that PowerPoint does not.
+        closed: false,
+    };
+    Some(PathKind::CustomPolygon {
+        pts,
+        contours,
+        n_contours: 1,
+    })
 }
 
 /// `<dgm:styleLbl name="{lbl}">/dgm:style/a:fillRef@idx`. `Some(0)` is

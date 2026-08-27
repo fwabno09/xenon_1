@@ -1020,6 +1020,7 @@ pub fn resolve_slide_scene_with_theme(
         &xml_limits,
         &clr_map,
         &scheme,
+        theme_raw,
     );
 
     let mut widths = (|| {
@@ -2138,7 +2139,9 @@ fn resolve_slide_render_inputs(
         fills,
         kinds,
         strokes,
-        widths,
+        // `mut`: the layout-definition SmartArt fallback appends a
+        // resolved stroke width per shape it synthesizes.
+        mut widths,
         // `mut`: the table grid lines appended below contribute their own
         // `StrokeStyle` entries (subpixel positioning).
         mut styles,
@@ -2289,10 +2292,12 @@ fn resolve_slide_render_inputs(
         dsp_glyph_runs,
         dsp_images,
         dsp_gradients,
+        dsp_widths,
     ) = diagram_paint_additions(&diagrams, &scene);
     scene.shapes.extend(dsp_shapes);
     fills.extend(dsp_fills);
     strokes.extend(dsp_strokes);
+    widths.extend(dsp_widths);
     kinds.extend(dsp_kinds);
     glyph_runs.extend(dsp_glyph_runs);
     // A `dsp:sp`'s own `a:gradFill`, densified through the **same**
@@ -2969,10 +2974,16 @@ fn diagram_paint_additions(
     Vec<(ObjectId, GlyphRunPaint)>,
     Vec<(ObjectId, Vec<u8>, ImageCrop)>,
     Vec<(ObjectId, ResolvedGradient)>,
+    Vec<(ObjectId, i64)>,
 ) {
     let mut shapes = Vec::new();
     let mut fills = Vec::new();
     let mut strokes = Vec::new();
+    // Only ever populated by the layout-definition fallback, which is
+    // the one producer of a `ResolvedDiagramShape::line_width_emu` --
+    // see that field's doc comment for why the drawing-part path
+    // deliberately stays on the default hairline.
+    let mut dsp_widths: Vec<(ObjectId, i64)> = Vec::new();
     let mut kinds = Vec::new();
     let mut glyph_runs = Vec::new();
     let mut images = Vec::new();
@@ -3051,6 +3062,9 @@ fn diagram_paint_additions(
             }
             if let Some(line) = dsp.line {
                 strokes.push((id, resolved_color_to_rgba8(line)));
+                if let Some(w) = dsp.line_width_emu {
+                    dsp_widths.push((id, w));
+                }
             }
             if dsp.kind != PathKind::Rect {
                 kinds.push((id, dsp.kind));
@@ -3060,7 +3074,9 @@ fn diagram_paint_additions(
         }
     }
 
-    (shapes, fills, strokes, kinds, glyph_runs, images, gradients)
+    (
+        shapes, fills, strokes, kinds, glyph_runs, images, gradients, dsp_widths,
+    )
 }
 
 /// One diagram `dsp:sp`'s own text, laid out into the rectangle the

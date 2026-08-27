@@ -190,6 +190,24 @@ pub struct ResolvedDiagramShape {
     /// paints no stroke (the raster default-hairline mechanism only
     /// engages for shapes with a stroke color entry).
     pub line: Option<ResolvedColor>,
+    /// The stroke's own width in EMU, or `None` for the raster's default
+    /// hairline.
+    ///
+    /// **Always `None` for a shape read out of a drawing part.** Every
+    /// `dsp:sp` PowerPoint generates carries an `a:ln@w`, and this slice
+    /// still does not read it -- a disclosed, unchanged gap, kept
+    /// unchanged deliberately so that adding a width to the
+    /// layout-definition path below moves no pixel on any deck that
+    /// ships real geometry.
+    ///
+    /// [`crate::diagram_layout`] does resolve one, from the style
+    /// label's own `a:lnRef@idx` through the theme's `a:lnStyleLst` --
+    /// the same two-step every `p:style/a:lnRef` already takes. It is
+    /// load-bearing there: a centred 2pt stroke eats 1.33 device px off
+    /// each edge of the shape it outlines, which on
+    /// `lo_sd_vertical-bracket-list`'s white-outlined band is the whole
+    /// difference between its measured rectangle and PowerPoint's.
+    pub line_width_emu: Option<i64>,
     /// `dsp:style/a:fontRef/a:schemeClr@val`, resolved; `None` when the
     /// shape has no `dsp:style`, no `a:fontRef`, a non-scheme color, or
     /// an unresolvable scheme slot — the caller falls back to plain
@@ -345,6 +363,7 @@ pub(crate) fn diagram_rel_id_in_graphic_frame_bag(bag: &UnknownBag, attr: &str) 
 /// contributes nothing — it keeps the pre-existing unpaintable-filter
 /// behavior, never a half-painted diagram.
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn resolve_slide_diagrams(
     tree: &ShapeTree,
     package: &Package,
@@ -352,6 +371,7 @@ pub fn resolve_slide_diagrams(
     xml_limits: &XmlLimits,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
+    theme_raw: Option<&RawTree>,
 ) -> Vec<(ObjectId, Vec<ResolvedDiagramShape>)> {
     slide_diagram_frames(tree)
         .into_iter()
@@ -376,6 +396,7 @@ pub fn resolve_slide_diagrams(
                     frame_id,
                     clr_map,
                     scheme,
+                    theme_raw,
                 );
                 return match synthesized {
                     Some(s) if !s.is_empty() => Some((frame_id, s)),
@@ -447,6 +468,9 @@ pub fn resolve_slide_diagrams(
                     text_box_emu: s.text_box_emu,
                     text_insets: s.text_insets,
                     paragraphs: s.paragraphs,
+                    // See the field's own doc comment: a drawing part's
+                    // `a:ln@w` stays unread, so this path is unchanged.
+                    line_width_emu: None,
                 })
                 .collect();
             Some((frame_id, resolved))
@@ -473,6 +497,7 @@ fn synthesize_from_layout_definition(
     frame_id: ObjectId,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
+    theme_raw: Option<&RawTree>,
 ) -> Option<Vec<ResolvedDiagramShape>> {
     let bag = diagram_frame_bag(&tree.shapes, frame_id)?;
     let ext = diagram_frame_ext_emu(&tree.shapes, frame_id)?;
@@ -500,6 +525,7 @@ fn synthesize_from_layout_definition(
         ext,
         clr_map,
         scheme,
+        theme_raw,
     ))
 }
 
