@@ -1695,20 +1695,25 @@ pub enum PathKind {
     /// shared centered `[-1,1]^2` local frame every polygon kind paints
     /// through.
     CustomPolygon {
-        /// Every contour's vertices, concatenated in authored order, as
-        /// `(x, y)` fractions of the declared `w`/`h` local box, x100_000
-        /// (`0..=100_000` for a point inside the box; ECMA permits
-        /// coordinates outside it, carried as-is). Contour `i` occupies
-        /// the run of `contours[i].len` entries starting at the sum of
-        /// every earlier contour's `len`; the rest is zero-filled padding.
-        pts: [(i32, i32); CUSTOM_POLYGON_MAX_POINTS],
-        /// One descriptor per contour, in authored order. Only the first
-        /// `n_contours` entries are meaningful.
-        contours: [CustomContour; CUSTOM_POLYGON_MAX_CONTOURS],
-        /// How many leading entries of `contours` are real
-        /// (`1..=CUSTOM_POLYGON_MAX_CONTOURS` by construction — the
-        /// producer rejects degenerate counts).
-        n_contours: u8,
+        /// The owning shape's own [`ObjectId`] — the key into the
+        /// `custom_paths` side table that carries this shape's vertices
+        /// and contours ([`CustomPath`], and [`CustomPath::lookup`] for
+        /// the lookup every consumer goes through).
+        ///
+        /// **Why a key and not the data.** Every other data-carrying
+        /// variant here is a handful of `i32` guides, so `PathKind` is
+        /// `Copy` and lives in plain `(ObjectId, PathKind)` tables. A
+        /// flattened path is not that shape of data: the `custGeom`
+        /// wordmark on `Test_Examples/pptx/lo_sd_slide-sections.pptx`'s
+        /// own slide master needs **2412** vertices across 23 contours.
+        /// Inline arrays sized for that would put ~19KB in *every*
+        /// `PathKind`, and no `u8` length field could even count it. So
+        /// the vertices live in a `Vec` in a side table keyed by the
+        /// shape that owns them, exactly like `fills`, `strokes`,
+        /// `gradients` and every other per-shape table `crate::render`'s
+        /// own `paint_scene` already takes, and `PathKind` stays 24
+        /// bytes and `Copy`.
+        id: ObjectId,
     },
 }
 
@@ -1743,8 +1748,15 @@ pub enum PathKind {
 /// single winding path later without changing this representation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CustomContour {
-    /// How many of the parent's `pts` entries belong to this contour.
-    pub len: u8,
+    /// How many of the parent [`CustomPath`]'s `pts` entries belong to
+    /// this contour.
+    ///
+    /// `u32`, not `u8`: with the vertex data in a side table a contour is
+    /// no longer bounded by an inline array, and real authored ones
+    /// already exceed 255 — the slide master wordmark in
+    /// `lo_sd_slide-sections.pptx` carries a 2412-vertex path whose
+    /// contours a `u8` could not describe.
+    pub len: u32,
     /// Which `<a:path>` sub-path (0-based, authored order) this contour
     /// came from. Contours sharing a `sub` share a fill.
     pub sub: u8,
@@ -1788,6 +1800,20 @@ pub enum PathFillMode {
     DarkenLess,
 }
 
+impl CustomContour {
+    /// This contour's vertex count as a slice index.
+    ///
+    /// `len` is a `u32` because a contour is no longer bounded by an
+    /// inline array; every consumer indexes `CustomPath::pts` with it, so
+    /// the widening lives here once instead of at each call site. Lossless
+    /// on every target this builds for (`usize` is 32 or 64 bits).
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation)]
+    pub const fn span(self) -> usize {
+        self.len as usize
+    }
+}
+
 impl Default for CustomContour {
     fn default() -> Self {
         Self {
@@ -1800,13 +1826,122 @@ impl Default for CustomContour {
     }
 }
 
-/// [`PathKind::CustomPolygon`]'s fixed vertex capacity — enough for every
-/// straight-line freeform in the driving fixture (3–5 vertices each)
-/// with headroom, small enough that `PathKind` (stored per shape in
-/// plain `(ObjectId, PathKind)` tables) stays cheap to copy.
-pub const CUSTOM_POLYGON_MAX_POINTS: usize = 64;
+/// One [`PathKind::CustomPolygon`]'s flattened path — the vertex data
+/// that used to live inline in the enum, now held in an `ObjectId`-keyed
+/// side table alongside `fills`, `strokes` and the rest.
+///
+/// **Why this type exists.** `PathKind` is `Copy` and is stored per
+/// shape in plain `(ObjectId, PathKind)` tables, so every byte in the
+/// enum is paid for by every shape on the slide, including the hundreds
+/// that are plain rectangles. Inline fixed-capacity arrays therefore
+/// forced a cap, and the cap was not a theoretical limit: it decided
+/// whether real shapes drew at all. The two numerals on
+/// `Test_Examples/pptx/lo_sd_slide-sections.pptx` slide 1 need 191 and
+/// 284 vertices and its slide master's marks need 204, 312, 781, 1651
+/// and 2412 — all of them fell back to a bounding box, so PowerPoint's
+/// outlined "2" and "3" rendered as solid filled squares.
+///
+/// A `Vec` in a side table removes the cap without growing `PathKind`.
+/// The capacity constants survive as a *quality budget* for
+/// [`CUSTOM_ARC_STEPS_60K`]'s chord-step chooser (see
+/// `xenon_core::shape_kind::cust_geom_path`), which is a different job
+/// from a storage limit and is the only job they were ever measured for.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CustomPath {
+    /// Every contour's vertices, concatenated in authored order, as
+    /// `(x, y)` fractions of the declared `w`/`h` local box, x100_000
+    /// (`0..=100_000` for a point inside the box; ECMA permits
+    /// coordinates outside it, carried as-is). Contour `i` occupies the
+    /// run of `contours[i].len` entries starting at the sum of every
+    /// earlier contour's `len`.
+    pub pts: Vec<(i32, i32)>,
+    /// One descriptor per contour, in authored order.
+    pub contours: Vec<CustomContour>,
+}
 
-/// [`PathKind::CustomPolygon`]'s fixed contour capacity.
+impl CustomPath {
+    /// This shape's path in an `ObjectId`-keyed side table, or `None`
+    /// when the table has no entry for it.
+    ///
+    /// A linear scan, matching every other per-shape table in
+    /// `crate::render`'s `paint_scene` (`fills`, `strokes`, `widths`,
+    /// `gradients`, …): these tables hold only the shapes that departed
+    /// from a default, so they are short, and a scan keeps the lookup
+    /// allocation-free and its iteration order fixed — the same
+    /// determinism posture the rest of this module holds to.
+    #[must_use]
+    pub fn lookup<'a>(
+        paths: &'a [(ObjectId, CustomPath)],
+        id: ObjectId,
+    ) -> Option<&'a CustomPath> {
+        paths.iter().find(|(k, _)| *k == id).map(|(_, v)| v)
+    }
+
+    /// A single-contour path from a vertex run — `fill="norm"`, stroked,
+    /// implicitly closed. The shape every straight-line freeform with one
+    /// `<a:path>` takes, and the form the `CustomPolygon` variant carried
+    /// before multi-sub-path support generalised it.
+    ///
+    /// `None` for fewer than 3 vertices — no area at all — the same
+    /// degenerate-count rejection the producer applies.
+    #[must_use]
+    pub fn single(pts: Vec<(i32, i32)>) -> Option<Self> {
+        if pts.len() < 3 {
+            return None;
+        }
+        let len = u32::try_from(pts.len()).ok()?;
+        Some(Self {
+            pts,
+            contours: vec![CustomContour {
+                len,
+                sub: 0,
+                fill: PathFillMode::Norm,
+                stroke: true,
+                closed: true,
+            }],
+        })
+    }
+}
+
+/// The vertex **budget** the `a:arcTo` chord-step chooser spends (see
+/// `xenon_core::shape_kind::cust_geom_path`).
+///
+/// **This is no longer a storage capacity, and the distinction is the
+/// whole point.** It used to size an inline array in
+/// [`PathKind::CustomPolygon`], so a shape needing more vertices than
+/// this did not draw at all — it fell back to its bounding box. Real
+/// authored shapes need far more: 191 and 284 for the two numerals on
+/// `lo_sd_slide-sections.pptx` slide 1, and 204/312/781/1651/2412 for
+/// its slide master's marks. The vertices now live in a [`CustomPath`]
+/// side table with no cap, so nothing is rejected for being too complex.
+///
+/// What survives is the one job this number was actually *measured* for:
+/// `a:arcTo` is the only op whose vertex cost is a free parameter, and
+/// the chooser walks [`CUSTOM_ARC_STEPS_60K`] finest-first and takes the
+/// first step landing within this budget. That keeps a two-arc shape
+/// smooth and a twelve-arc shape affordable — and, because the rule is
+/// unchanged, every arc-bearing shape picks exactly the step it picked
+/// before.
+///
+/// **Raised from 64 to 128 when `a:arcTo` landed, and the reason is
+/// arithmetic rather than taste.** 64 was measured against
+/// *straight-line* freeforms, which run 3–5 vertices each; it predates
+/// every curve op. A flattened curve is a different order of magnitude:
+/// a `cubicBezTo` is 8 vertices, and an `a:arcTo` is one per
+/// [`CUSTOM_ARC_STEP_60K`], so a single full turn is 32. The
+/// `custGeom` funnel in `Test_Examples/pptx/lo_oox_tdf144742_funnel.pptx`
+/// — three arcs totalling two full turns, plus a `lnTo` and two
+/// `moveTo`s — needs 68, and at 64 it fell back to a solid rectangle
+/// while PowerPoint drew a funnel.
+///
+/// A shape that fits no step's budget is **no longer rejected**: it is
+/// re-flattened at the coarsest step and drawn. A curve-free shape is
+/// unaffected by the step entirely, so it simply draws at full detail.
+pub const CUSTOM_POLYGON_MAX_POINTS: usize = 128;
+
+/// The contour half of the same chord-step budget — see
+/// [`CUSTOM_POLYGON_MAX_POINTS`] for why these are budgets and not
+/// capacities now.
 ///
 /// **Measured, not rounded up**, the same way [`CUSTOM_POLYGON_MAX_POINTS`]
 /// was: `11` is the largest contour count over every curve-free
@@ -1815,8 +1950,9 @@ pub const CUSTOM_POLYGON_MAX_POINTS: usize = 64;
 /// between them), and independently the largest over every `a:custGeom`
 /// in this fleet's 96-fixture corpus — the two agree because
 /// `Test_Examples/pptx/lo_sd_cshapes.pptx` *is* the catalogue exported as
-/// custom geometry. A shape needing more stays on the honest `Rect`
-/// fallback rather than being silently truncated.
+/// custom geometry. A shape needing more is no longer dropped to a
+/// `Rect`: `lo_sd_slide-sections.pptx`'s slide master authors 18- and
+/// 23-contour wordmarks, and they draw.
 pub const CUSTOM_POLYGON_MAX_CONTOURS: usize = 11;
 
 /// How many straight chords [`PathKind::disk_points`] flattens each of
@@ -2014,6 +2150,131 @@ fn ellipse_polar_radius(wr: f64, hr: f64, theta_60k: i32) -> f64 {
 /// [`ARC_MAX_STEP_60K`] states the bound.
 fn ellipse_arc_local(wr: f64, hr: f64, rx: f64, ry: f64, st_60k: i32, sw_60k: i32) -> Vec<(f32, f32)> {
     ellipse_arc_local_at(wr, hr, rx, ry, 0.0, 0.0, st_60k, sw_60k)
+}
+
+/// `a:arcTo`'s flattened vertices, in the authored `ST_Coordinate` space
+/// rather than the centered local frame — the entry point
+/// `xenon_core::shape_kind::cust_geom_kind` needs for a `custGeom` arc.
+///
+/// **Composes onto the same closed-form machinery every preset arc here
+/// already uses** ([`ellipse_arc_point`], [`arc_step_60k`]) rather than
+/// re-deriving it: same true-angle reading, same `sincos_60kdeg` table,
+/// same `sqrt`-only inverse (no `atan2`, no libm), same
+/// [`ARC_MAX_STEP_60K`] chord bound, so a `custGeom` arc and a preset arc
+/// of the same radii flatten to the same vertices.
+///
+/// **`stAng`/`swAng` are TRUE angles, not parametric ones.** The two
+/// readings coincide only at multiples of 90 degrees or on a circle, and
+/// this corpus is neither (44 of 118 literal `stAng` values are
+/// non-quarter, and only 130 of 393 arcs are circular), so the choice is
+/// observable. It is settled by the presets already landed here:
+/// `blockArc` feeds its user-facing `adj1` angle straight into
+/// [`ellipse_arc_local`]'s true-angle form and matches PowerPoint on
+/// non-square boxes — which it could not if `arcTo` consumed a
+/// parametric angle.
+///
+/// `from` is the path's current point, which ECMA places **on** the
+/// ellipse at `st_60k`; the centre is therefore `from` minus that
+/// angle's own offset. Returns the sweep's vertices **excluding** the
+/// start point (the caller already recorded it), so an `arcTo` extends a
+/// contour exactly the way an `a:lnTo` run does.
+#[must_use]
+pub fn arc_to_points_emu(
+    wr: i64,
+    hr: i64,
+    st_60k: i32,
+    sw_60k: i32,
+    from: (i64, i64),
+    step_60k: i32,
+) -> Vec<(i64, i64)> {
+    #[allow(clippy::cast_precision_loss)]
+    let (wrf, hrf) = (wr as f64, hr as f64);
+    if !(wrf > 0.0) || !(hrf > 0.0) {
+        return Vec::new(); // degenerate radii: no arc to draw
+    }
+    // The radius vector at true angle `theta`, in authored units.
+    // `ellipse_arc_point`'s own closed form with `rx = wr`, `ry = hr`:
+    // both components share `wr * hr / m`, so this is that same value
+    // written without the intermediate normalisation.
+    let offset = |theta_60k: i32| -> (f64, f64) {
+        let (sin_fx, cos_fx) = sincos_60kdeg(theta_60k);
+        #[allow(clippy::cast_precision_loss)]
+        let inv = 1.0 / FX_ONE as f64;
+        #[allow(clippy::cast_precision_loss)]
+        let (s, c) = (sin_fx as f64 * inv, cos_fx as f64 * inv);
+        let (ux, uy) = (hrf * c, wrf * s);
+        let m = (ux * ux + uy * uy).sqrt();
+        if m > 0.0 {
+            let k = wrf * hrf / m;
+            (k * c, k * s)
+        } else {
+            (0.0, 0.0)
+        }
+    };
+
+    let (sx, sy) = offset(st_60k);
+    #[allow(clippy::cast_precision_loss)]
+    let (cx, cy) = (from.0 as f64 - sx, from.1 as f64 - sy);
+
+    let step = step_60k.max(TABLE_STEP_60K);
+    let span = sw_60k.saturating_abs();
+    let sign = if sw_60k < 0 { -1 } else { 1 };
+    let n = (span / step + i32::from(span % step != 0)).max(1);
+    let mut out = Vec::with_capacity(usize::try_from(n).unwrap_or(0));
+    for k in 1..=n {
+        // The last vertex lands exactly on the sweep's end rather than on
+        // the last whole step -- the same rule `ellipse_arc_local_at`
+        // states, so a following `a:lnTo` starts where the file says.
+        let advanced = k.saturating_mul(step).min(span);
+        let (dx, dy) = offset(st_60k.saturating_add(sign * advanced));
+        out.push((round_f64_emu(cx + dx), round_f64_emu(cy + dy)));
+    }
+    out
+}
+
+/// The chord steps [`arc_to_points_emu`] is offered for a `custGeom`
+/// arc, **finest first**, in 60000ths of a degree — `5.625°`, `7.5°`,
+/// `11.25°`, `15°`, `22.5°`, i.e. 16, 12, 8, 6 and 4 chords per quarter
+/// turn.
+///
+/// **Why a list and not a constant.** A preset arc is tessellated at
+/// paint time and can spend as many vertices as it likes, so it takes
+/// [`ARC_MAX_STEP_60K`]'s `3°` bound. A `custGeom` arc has to fit, with
+/// every other op in its shape, inside [`CUSTOM_POLYGON_MAX_POINTS`] —
+/// and an overflowing shape is not drawn coarsely, it is not drawn at
+/// all and falls back to its bounding box. At `3°` a single full-circle
+/// `a:arcTo` is 120 vertices on its own, so one fixed fine step would
+/// mean no arc-heavy `custGeom` ever resolves; one fixed coarse step
+/// would facet the simple shapes that could easily have afforded better.
+/// `xenon_core::shape_kind::cust_geom_kind` therefore walks this list and
+/// keeps the **first** step whose flattening fits, so every shape gets
+/// the best density it can afford and complexity costs smoothness
+/// instead of costing the whole shape.
+///
+/// **Bounded, not asserted:** a chord's deviation from the true ellipse
+/// is at most `Rmax·(1 − cos(step/2))`, which over this list runs
+/// `0.0012·Rmax` to `0.019·Rmax`. The largest arc in this corpus has
+/// `Rmax ≈ 180px` at scale 1.0, so the finest step holds it inside
+/// `0.22px` and even the coarsest inside `3.4px` — and a shape only
+/// reaches the coarse end by having many arcs, which in this corpus
+/// means many *small* ones.
+///
+/// Unlike [`arc_step_60k`] these do not tighten with eccentricity. That
+/// scaling would double the chord count on the 2:1 ellipses this corpus
+/// actually contains, and the `Rmax` bound above already holds
+/// regardless of the ratio.
+pub const CUSTOM_ARC_STEPS_60K: [i32; 5] = [337_500, 450_000, 675_000, 900_000, 1_350_000];
+
+/// Round one arc vertex to a whole authored unit, half away from zero —
+/// the same rule `xenon_layout::math::round_emu` applies, expressed for a
+/// value that is already a `f64` because the arc's own closed form is.
+#[allow(clippy::cast_possible_truncation)]
+fn round_f64_emu(v: f64) -> i64 {
+    if v >= 0.0 {
+        (v + 0.5).floor() as i64
+    } else {
+        (v - 0.5).ceil() as i64
+    }
 }
 
 /// [`ellipse_arc_local`] for an arc whose ellipse is **not** centered on
@@ -3404,15 +3665,25 @@ impl PathKind {
     }
 
     #[must_use]
-    pub fn shadow_outline(self, w: i64, h: i64) -> Option<Vec<(f32, f32)>> {
-        let outline = self.shadow_outline_raw(w, h)?;
+    pub fn shadow_outline(
+        self,
+        w: i64,
+        h: i64,
+        paths: &[(ObjectId, CustomPath)],
+    ) -> Option<Vec<(f32, f32)>> {
+        let outline = self.shadow_outline_raw(w, h, paths)?;
         let cleaned = Self::dedup_consecutive(outline);
         (cleaned.len() >= 3).then_some(cleaned)
     }
 
     /// [`Self::shadow_outline`]'s per-kind dispatch, before the
     /// duplicate-vertex cleanup that method applies.
-    fn shadow_outline_raw(self, w: i64, h: i64) -> Option<Vec<(f32, f32)>> {
+    fn shadow_outline_raw(
+        self,
+        w: i64,
+        h: i64,
+        paths: &[(ObjectId, CustomPath)],
+    ) -> Option<Vec<(f32, f32)>> {
         match self {
             // Already correct, or already better, without this.
             PathKind::Rect
@@ -3467,9 +3738,7 @@ impl PathKind {
             | PathKind::NoSmoking { .. }
             | PathKind::Funnel => self.ring_contours(w, h).and_then(|c| c.into_iter().next()),
             PathKind::FlowChartMagneticDisk => self.disk_points(),
-            PathKind::CustomPolygon { .. } => self
-                .custom_polygon_local_points()
-                .map(|(pts, n)| pts[..n].to_vec()),
+            PathKind::CustomPolygon { .. } => self.custom_polygon_local_points(paths),
             // Every remaining kind is a fixed straight-edge polygon --
             // `diamond`, `triangle`, `pentagon`, the flow-chart family.
             // These are the ones this agent did *not* author, and they
@@ -4375,29 +4644,25 @@ impl PathKind {
     #[must_use]
     pub fn custom_polygon_local_points(
         self,
-    ) -> Option<([(f32, f32); CUSTOM_POLYGON_MAX_POINTS], usize)> {
-        match self {
-            PathKind::CustomPolygon {
-                pts,
-                contours,
-                n_contours,
-            } => {
-                #[allow(clippy::cast_precision_loss)]
-                let lf = |v: i32| -> f32 { (f64::from(v) / 100_000.0 * 2.0 - 1.0) as f32 };
-                let n = contours
-                    .iter()
-                    .take(usize::from(n_contours))
-                    .map(|c| usize::from(c.len))
-                    .sum::<usize>()
-                    .min(CUSTOM_POLYGON_MAX_POINTS);
-                let mut out = [(0.0f32, 0.0f32); CUSTOM_POLYGON_MAX_POINTS];
-                for (slot, &(x, y)) in out.iter_mut().zip(pts.iter()).take(n) {
-                    *slot = (lf(x), lf(y));
-                }
-                Some((out, n))
-            }
-            _ => None,
-        }
+        paths: &[(ObjectId, CustomPath)],
+    ) -> Option<Vec<(f32, f32)>> {
+        let PathKind::CustomPolygon { id } = self else {
+            return None;
+        };
+        let path = CustomPath::lookup(paths, id)?;
+        #[allow(clippy::cast_precision_loss)]
+        let lf = |v: i32| -> f32 { (f64::from(v) / 100_000.0 * 2.0 - 1.0) as f32 };
+        // The contour table is authoritative for how many vertices are
+        // live, exactly as it was when both lived in fixed arrays: a
+        // `pts` run past the last contour's end belongs to no contour and
+        // must not be painted.
+        let n = path
+            .contours
+            .iter()
+            .map(|c| c.len as usize)
+            .sum::<usize>()
+            .min(path.pts.len());
+        Some(path.pts[..n].iter().map(|&(x, y)| (lf(x), lf(y))).collect())
     }
 
     /// [`Self::CustomPolygon`]'s contour table — the per-contour vertex
@@ -4412,46 +4677,14 @@ impl PathKind {
     #[must_use]
     pub fn custom_polygon_contours(
         self,
-    ) -> Option<([CustomContour; CUSTOM_POLYGON_MAX_CONTOURS], usize)> {
-        match self {
-            PathKind::CustomPolygon {
-                contours,
-                n_contours,
-                ..
-            } => Some((contours, usize::from(n_contours).min(CUSTOM_POLYGON_MAX_CONTOURS))),
-            _ => None,
-        }
+        paths: &[(ObjectId, CustomPath)],
+    ) -> Option<&[CustomContour]> {
+        let PathKind::CustomPolygon { id } = self else {
+            return None;
+        };
+        CustomPath::lookup(paths, id).map(|p| p.contours.as_slice())
     }
 
-    /// Build a single-contour [`Self::CustomPolygon`] from a vertex run —
-    /// the shape every straight-line freeform with one `<a:path>` takes,
-    /// and the form this variant carried before multi-sub-path support
-    /// generalised it. `fill="norm"`, stroked, implicitly closed.
-    ///
-    /// `None` if `len` is outside `3..=CUSTOM_POLYGON_MAX_POINTS`, the
-    /// same degenerate-count rejection the producer applies.
-    #[must_use]
-    pub fn custom_polygon_single(
-        pts: [(i32, i32); CUSTOM_POLYGON_MAX_POINTS],
-        len: u8,
-    ) -> Option<Self> {
-        if usize::from(len) < 3 || usize::from(len) > CUSTOM_POLYGON_MAX_POINTS {
-            return None;
-        }
-        let mut contours = [CustomContour::default(); CUSTOM_POLYGON_MAX_CONTOURS];
-        contours[0] = CustomContour {
-            len,
-            sub: 0,
-            fill: PathFillMode::Norm,
-            stroke: true,
-            closed: true,
-        };
-        Some(PathKind::CustomPolygon {
-            pts,
-            contours,
-            n_contours: 1,
-        })
-    }
 }
 
 /// One retained-scene node (SPEC-05 §3's table, `Group`/`Path` only).
@@ -5984,13 +6217,13 @@ mod tests {
             .is_none());
         // The disjoint kinds keep their own pieces: no single silhouette.
         assert!(PathKind::Sun { adj: 25_000 }
-            .shadow_outline(100, 100)
+            .shadow_outline(100, 100, &[])
             .is_none());
         assert!(PathKind::StripedRightArrow {
             adj1: 50_000,
             adj2: 50_000
         }
-        .shadow_outline(100, 100)
+        .shadow_outline(100, 100, &[])
         .is_none());
     }
 
@@ -6846,7 +7079,7 @@ mod tests {
             PathKind::FlowChartMagneticDisk,
         ];
         for kind in kinds {
-            let pts = kind.shadow_outline(1_357_322, 1_285_884).expect("outline");
+            let pts = kind.shadow_outline(1_357_322, 1_285_884, &[]).expect("outline");
             assert!(pts.len() >= 3, "{kind:?} degenerate");
             for i in 0..pts.len() {
                 let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
@@ -6870,7 +7103,7 @@ mod tests {
             PathKind::Pentagon,
             PathKind::FlowChartPunchedCard,
         ] {
-            let pts = kind.shadow_outline(1_000, 1_000).expect("outline");
+            let pts = kind.shadow_outline(1_000, 1_000, &[]).expect("outline");
             assert!(pts.len() >= 3, "{kind:?} must have a real silhouette");
             // Whichever accessor the kind fills through -- `triangle`
             // moved to the `adj`-aware one when it stopped discarding
@@ -6905,7 +7138,7 @@ mod tests {
             PathKind::Can { adj: 25_000 },
         ] {
             assert_eq!(
-                kind.shadow_outline(1_000, 1_000),
+                kind.shadow_outline(1_000, 1_000, &[]),
                 None,
                 "{kind:?} must keep its existing shadow path"
             );
@@ -7625,20 +7858,25 @@ mod tests {
     /// box center on the origin, and every other kind returns `None`.
     #[test]
     fn custom_polygon_local_points_maps_fractions_into_the_centered_frame() {
-        let mut pts = [(0i32, 0i32); CUSTOM_POLYGON_MAX_POINTS];
-        pts[0] = (0, 0);
-        pts[1] = (100_000, 0);
-        pts[2] = (50_000, 100_000);
-        let kind = PathKind::custom_polygon_single(pts, 3).expect("3 vertices is in range");
-        let (local, n) = kind
-            .custom_polygon_local_points()
+        let id = ObjectId::from_key("slide1.xml#cNvPr:2");
+        let path = CustomPath::single(vec![(0, 0), (100_000, 0), (50_000, 100_000)])
+            .expect("3 vertices is a polygon");
+        let table = vec![(id, path)];
+        let kind = PathKind::CustomPolygon { id };
+        let local = kind
+            .custom_polygon_local_points(&table)
             .expect("CustomPolygon converts");
-        assert_eq!(n, 3);
-        assert_eq!(&local[..3], &[(-1.0, -1.0), (1.0, -1.0), (0.0, 1.0)]);
+        assert_eq!(local, vec![(-1.0, -1.0), (1.0, -1.0), (0.0, 1.0)]);
         assert_eq!(
-            PathKind::Rect.custom_polygon_local_points(),
+            PathKind::Rect.custom_polygon_local_points(&table),
             None,
             "every non-CustomPolygon kind must return None"
+        );
+        assert_eq!(
+            kind.custom_polygon_local_points(&[]),
+            None,
+            "a CustomPolygon whose id is absent from the side table has no \
+             vertices -- it must report that, not paint a stale neighbour's"
         );
         assert_eq!(
             kind.polygon_points(),
@@ -7654,14 +7892,16 @@ mod tests {
     /// the degenerate counts the producer rejects never build one.
     #[test]
     fn custom_polygon_single_reports_one_norm_stroked_contour() {
-        let mut pts = [(0i32, 0i32); CUSTOM_POLYGON_MAX_POINTS];
-        pts[1] = (100_000, 0);
-        pts[2] = (50_000, 100_000);
-        let kind = PathKind::custom_polygon_single(pts, 3).expect("in range");
-        let (contours, n) = kind
-            .custom_polygon_contours()
+        let id = ObjectId::from_key("slide1.xml#cNvPr:3");
+        let table = vec![(
+            id,
+            CustomPath::single(vec![(0, 0), (100_000, 0), (50_000, 100_000)]).expect("in range"),
+        )];
+        let kind = PathKind::CustomPolygon { id };
+        let contours = kind
+            .custom_polygon_contours(&table)
             .expect("CustomPolygon reports contours");
-        assert_eq!(n, 1);
+        assert_eq!(contours.len(), 1);
         assert_eq!(
             contours[0],
             CustomContour {
@@ -7673,36 +7913,87 @@ mod tests {
             }
         );
         assert_eq!(
-            PathKind::Rect.custom_polygon_contours(),
+            PathKind::Rect.custom_polygon_contours(&table),
             None,
             "every non-CustomPolygon kind must return None"
         );
-        for bad in [0u8, 1, 2] {
+        for bad in 0..3usize {
             assert_eq!(
-                PathKind::custom_polygon_single(pts, bad),
+                CustomPath::single(vec![(0, 0); bad]),
                 None,
                 "{bad} vertices cannot make a polygon"
             );
         }
-        assert_eq!(
-            PathKind::custom_polygon_single(pts, 65),
-            None,
-            "a count past the measured capacity is rejected, not truncated"
-        );
     }
 
-    /// The two capacities are the *measured* catalogue maxima, and the
-    /// contour table must be able to describe a point list that fills the
-    /// vertex array. A regression here means someone rounded a bound.
+    /// A path far past the old inline capacities survives the side table
+    /// intact.
+    ///
+    /// **This test replaces one that pinned the opposite property.** The
+    /// previous version asserted `CUSTOM_POLYGON_MAX_POINTS <= u8::MAX`,
+    /// because `CustomContour::len` was a `u8` and the vertices lived in
+    /// a fixed array inside `PathKind`. That assertion was green and the
+    /// ceiling it protected was the defect: the slide master of
+    /// `Test_Examples/pptx/lo_sd_slide-sections.pptx` authors a
+    /// **2412-vertex, 23-contour** wordmark, and slide 1's numerals "2"
+    /// and "3" need 191 and 284 -- all of which exceeded the array and
+    /// were therefore dropped to bounding boxes, so PowerPoint's outlined
+    /// numerals rendered as solid coloured squares.
+    ///
+    /// The dimensions below are that real shape's, so the test fails if a
+    /// fixed capacity is ever reintroduced anywhere on this path.
     #[test]
-    fn custom_polygon_capacities_stay_the_measured_catalogue_maxima() {
-        assert_eq!(CUSTOM_POLYGON_MAX_POINTS, 64);
-        assert_eq!(CUSTOM_POLYGON_MAX_CONTOURS, 11);
-        assert!(
-            CUSTOM_POLYGON_MAX_CONTOURS * 2 <= CUSTOM_POLYGON_MAX_POINTS,
-            "the smallest contour the producer emits is a 2-vertex \
-             stroke-only line, so the vertex array must be able to feed a \
-             full contour table"
+    fn custom_polygon_has_no_capacity_beyond_the_arc_step_budget() {
+        let id = ObjectId::from_key("slideMaster1.xml#cNvPr:9");
+        let n_pts = 2412usize;
+        let n_contours = 23usize;
+        let per = u32::try_from(n_pts / n_contours).expect("fits");
+        let mut contours = vec![
+            CustomContour {
+                len: per,
+                sub: 0,
+                fill: PathFillMode::Norm,
+                stroke: true,
+                closed: true,
+            };
+            n_contours
+        ];
+        // Give the last contour the remainder so the table exactly
+        // partitions the point run.
+        let counted = per as usize * n_contours;
+        contours[n_contours - 1].len += u32::try_from(n_pts - counted).expect("fits");
+        let pts: Vec<(i32, i32)> = (0..n_pts)
+            .map(|i| {
+                let t = i32::try_from(i).expect("fits");
+                (t * 41 % 100_000, t * 97 % 100_000)
+            })
+            .collect();
+        let table = vec![(id, CustomPath { pts, contours })];
+        let kind = PathKind::CustomPolygon { id };
+
+        let local = kind
+            .custom_polygon_local_points(&table)
+            .expect("a 2412-vertex path resolves");
+        assert_eq!(
+            local.len(),
+            n_pts,
+            "every authored vertex must survive -- truncation here is what \
+             painted a bounding box instead of a numeral"
         );
+        let got = kind
+            .custom_polygon_contours(&table)
+            .expect("contours resolve");
+        assert_eq!(got.len(), n_contours);
+        assert_eq!(
+            got.iter().map(|c| c.span()).sum::<usize>(),
+            n_pts,
+            "the contour table must exactly partition the point run"
+        );
+
+        // The two constants survive only as the arc-step chooser's budget
+        // (see `CUSTOM_POLYGON_MAX_POINTS`), so they must NOT bound what
+        // the side table can hold.
+        assert!(n_pts > CUSTOM_POLYGON_MAX_POINTS);
+        assert!(n_contours > CUSTOM_POLYGON_MAX_CONTOURS);
     }
 }

@@ -1116,6 +1116,137 @@ impl FontSet {
     }
 }
 
+/// The fixed order [`face_covering_text`] tries the bundled families in
+/// when a run's own preferred face cannot render its text. Fixed, and
+/// fixed *here*, because the whole engine is deterministic: the same
+/// document must resolve the same face on every machine and every build,
+/// so this can never become "whichever family the host happens to offer"
+/// or an iteration order derived from a map.
+///
+/// Carlito first (the engine's own default substitute), then the other
+/// three in the order `font-intake-003` vendored them.
+const FALLBACK_FAMILIES: [FontFamily; 4] = [
+    FontFamily::Carlito,
+    FontFamily::Tinos,
+    FontFamily::Cousine,
+    FontFamily::Caladea,
+];
+
+/// Whether `font_bytes` can render **every** character of `text` — that
+/// is, whether shaping it produces no `.notdef` (glyph id 0).
+///
+/// Asks the shaper rather than parsing a `cmap` directly, deliberately:
+/// `.notdef` is the real, post-shaping answer to "can this face draw
+/// this?", and it is the exact condition that produces the visible
+/// defect (a real font's `.notdef` is a paintable box, not an empty
+/// outline — see [`xenon_layout::shape::shapeable_text`]'s own doc
+/// comment, which already relies on that fact for Tab). It also reuses
+/// the one shaping stack this engine has instead of adding a second,
+/// independently-wrong coverage model beside it.
+///
+/// Unparseable font bytes (REL-REQ-5, never true for the four bundled,
+/// tested families) count as "does not cover" rather than panicking.
+fn face_covers_text(font_bytes: &'static [u8], text: &str) -> bool {
+    let shapeable = xenon_layout::shape::shapeable_text(text);
+    match xenon_layout::shape::Shaper::shape(
+        &xenon_layout::shape::RustybuzzShaper,
+        font_bytes,
+        &shapeable,
+    ) {
+        Some(shaped) => shaped.glyphs.iter().all(|g| g.glyph_id != 0),
+        None => false,
+    }
+}
+
+/// Whether `font_bytes` can draw **nothing at all** of `text` — every one
+/// of its non-whitespace characters shapes to `.notdef`.
+///
+/// This is the gate [`face_covering_text`] falls back on, and it is
+/// deliberately much stricter than "some character is missing". A run
+/// mixing scripts — a Latin sentence with one Hebrew word — must keep its
+/// own face: re-facing the whole run to reach that one word would
+/// silently change the font of all the Latin text around it, which is
+/// both wrong and a real behaviour change for documents that render
+/// correctly today. Measured: allowing the looser gate re-faced this
+/// crate's own mixed-script BiDi fixture text (`"Hello שלום 123 world"`)
+/// off Carlito, moving every Latin advance and re-splitting the wrapped
+/// line. PowerPoint's own answer is per-character fallback; the honest
+/// subset of that is "swap only when the face is useless for this run",
+/// which is exactly the fixture's own case (two runs of pure Hebrew).
+///
+/// Whitespace is excluded because every bundled face maps U+0020 to a
+/// real glyph, so a single space would otherwise make a wholly-unrenderable
+/// run look partly renderable. Text with no non-whitespace character at
+/// all is `false` — there is nothing to fail to draw.
+fn face_draws_nothing_of(font_bytes: &'static [u8], text: &str) -> bool {
+    let visible: String = xenon_layout::shape::shapeable_text(text)
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    if visible.is_empty() {
+        return false;
+    }
+    match xenon_layout::shape::Shaper::shape(
+        &xenon_layout::shape::RustybuzzShaper,
+        font_bytes,
+        &visible,
+    ) {
+        Some(shaped) => !shaped.glyphs.is_empty() && shaped.glyphs.iter().all(|g| g.glyph_id == 0),
+        None => true,
+    }
+}
+
+/// `preferred` when it can render every character of `text`; otherwise —
+/// and **only when it can render none of it** ([`face_draws_nothing_of`])
+/// — the first face in [`FALLBACK_FAMILIES`] (at the same `bold`/`italic`)
+/// that can; otherwise `preferred` unchanged.
+///
+/// **This closes the one named-but-unimplemented half of LR-REQ-28 step
+/// 5** (script-ranked fallback) that this module's own doc comment
+/// records as "needs per-face cmap/script-coverage data this module has
+/// no way to compute" — it does now, through the shaper, without a
+/// second parser. Deliberately narrower than a real per-character
+/// fallback chain: the decision is made **once per run**, so a run mixing
+/// a covered and an uncovered script still resolves to a single face and
+/// keeps `.notdef` for the uncovered part. A per-character split needs
+/// run subdivision at script boundaries (`xenon_layout::itemize`), which
+/// is a separate, larger change; this is the whole-run step, named, not a
+/// silent approximation.
+///
+/// Real fixture: `Test_Examples/pptx/lo_oox_tdf125085_WordArtFontTheme.pptx`
+/// slide1's two `lang="he-IL"` runs. Nothing in them names a typeface, so
+/// they resolve to Carlito, which has no Hebrew at all — every one of
+/// their ten characters painted as a `.notdef` box. Tinos and Cousine
+/// each cover all ten (verified against their real `cmap` tables, and by
+/// the test below), so Tinos wins the fixed order and the words render.
+///
+/// **Costs one extra shaping only for non-ASCII text.** All four bundled
+/// families cover every printable ASCII character — proven by
+/// `every_bundled_face_covers_printable_ascii` below, not assumed — so
+/// ASCII text (every Latin-script fixture in the corpus) short-circuits
+/// before shaping anything.
+#[must_use]
+pub fn face_covering_text(
+    preferred: &'static [u8],
+    text: &str,
+    bold: bool,
+    italic: bool,
+) -> &'static [u8] {
+    if text.is_ascii() || face_covers_text(preferred, text) {
+        return preferred;
+    }
+    if !face_draws_nothing_of(preferred, text) {
+        return preferred;
+    }
+    for family in FALLBACK_FAMILIES {
+        let candidate = resolve_face(family, bold, italic);
+        if face_covers_text(candidate, text) {
+            return candidate;
+        }
+    }
+    preferred
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -1878,5 +2009,163 @@ mod tests {
             fingerprint: String::new(),
         };
         assert_eq!(empty.resolve("Calibri", false, false), None);
+    }
+
+    /// [`face_covering_text`]'s own ASCII short-circuit is only sound if
+    /// every bundled face really does cover printable ASCII — asserted
+    /// here rather than assumed, because the short-circuit skips the
+    /// shaping check entirely for such text and would silently keep a
+    /// `.notdef` if it were ever false.
+    #[test]
+    fn every_bundled_face_covers_printable_ascii() {
+        let ascii: String = (0x20u8..=0x7Eu8).map(char::from).collect();
+        for family in FALLBACK_FAMILIES {
+            for (bold, italic) in [(false, false), (true, false), (false, true), (true, true)] {
+                let face = resolve_face(family, bold, italic);
+                assert!(
+                    face_covers_text(face, &ascii),
+                    "{family:?} bold={bold} italic={italic} must cover every \
+                     printable ASCII character -- face_covering_text's own \
+                     `text.is_ascii()` short-circuit depends on it"
+                );
+            }
+        }
+    }
+
+    /// The `lo_oox_tdf125085_WordArtFontTheme` fixture's own two words.
+    /// Carlito has no Hebrew; Tinos does, and wins the fixed order.
+    #[test]
+    fn hebrew_text_falls_back_off_carlito_to_a_covering_bundled_face() {
+        let hebrew = "\u{5DE}\u{5D3}\u{5D9}\u{5E0}\u{5EA}"; // "medinat"
+        assert!(
+            !face_covers_text(CARLITO_REGULAR, hebrew),
+            "premise: Carlito must NOT cover Hebrew -- if it ever does, \
+             this test proves nothing and the fallback is untested"
+        );
+        let chosen = face_covering_text(CARLITO_REGULAR, hebrew, false, false);
+        assert!(
+            face_covers_text(chosen, hebrew),
+            "the fallback must land on a face that actually covers the text"
+        );
+        let which = |face: &'static [u8]| -> &'static str {
+            for (name, bytes) in [
+                ("Carlito", CARLITO_REGULAR),
+                ("Tinos", TINOS_REGULAR),
+                ("Cousine", COUSINE_REGULAR),
+                ("Caladea", CALADEA_REGULAR),
+            ] {
+                if face == bytes {
+                    return name;
+                }
+            }
+            "unknown"
+        };
+        assert_eq!(
+            which(chosen),
+            "Tinos",
+            "FALLBACK_FAMILIES order must be deterministic: Carlito is \
+             tried first and fails, so Tinos wins"
+        );
+        assert!(
+            face_covering_text(CARLITO_REGULAR, hebrew, true, false) == TINOS_BOLD,
+            "the fallback must keep the run's own bold/italic weight"
+        );
+    }
+
+    /// The counterpart to the fallback: a run the preferred face can draw
+    /// *part* of must keep that face. Re-facing the whole run to reach one
+    /// uncovered word would move every Latin advance around it — measured,
+    /// this crate's own mixed-script BiDi fixture text is exactly such a
+    /// run, and the looser gate re-split its wrapped line.
+    #[test]
+    fn a_mixed_script_run_keeps_its_preferred_face_even_though_part_is_uncovered() {
+        let mixed = "Hello \u{5E9}\u{5DC}\u{5D5}\u{5DD} 123 world";
+        assert!(
+            !face_covers_text(CARLITO_REGULAR, mixed),
+            "premise: Carlito must be missing the Hebrew part"
+        );
+        assert!(
+            !face_draws_nothing_of(CARLITO_REGULAR, mixed),
+            "premise: Carlito must still draw the Latin part"
+        );
+        assert!(
+            face_covering_text(CARLITO_REGULAR, mixed, false, false) == CARLITO_REGULAR,
+            "a partly-covered run must not be re-faced"
+        );
+    }
+
+    /// A run the preferred face already covers must come back byte-
+    /// identical — the fallback is additive, never a re-selection.
+    #[test]
+    fn face_covering_text_leaves_a_covered_run_on_its_preferred_face() {
+        for family in FALLBACK_FAMILIES {
+            let preferred = resolve_face(family, false, false);
+            for text in ["Hello world", "", "1234 !?", "caf\u{e9} na\u{ef}ve"] {
+                let chosen = face_covering_text(preferred, text, false, false);
+                assert!(
+                    std::ptr::eq(chosen.as_ptr(), preferred.as_ptr()),
+                    "{family:?} already covers {text:?} -- must not be \
+                     re-selected"
+                );
+            }
+        }
+    }
+
+    /// The other half of the Hebrew fixture: having found a face that
+    /// *can* draw the word, the shaper must also lay it out **right to
+    /// left**. Proven positionally, not by trusting the direction flag —
+    /// each character is shaped alone to learn its own glyph id, then the
+    /// whole word is shaped and its glyph sequence must be that list
+    /// **reversed**, which is exactly what visual order means for RTL.
+    ///
+    /// Shaped left-to-right (what this engine did before
+    /// `shaping_direction_is_rtl` existed) the sequence comes back in
+    /// logical order instead and the word paints mirrored.
+    #[test]
+    fn hebrew_shapes_right_to_left_so_the_first_character_paints_rightmost() {
+        use xenon_layout::shape::{RustybuzzShaper, Shaper};
+        let word = "\u{5DE}\u{5D3}\u{5D9}\u{5E0}\u{5EA}";
+        let face = face_covering_text(CARLITO_REGULAR, word, false, false);
+
+        let per_char: Vec<u32> = word
+            .chars()
+            .map(|c| {
+                let shaped = RustybuzzShaper
+                    .shape(face, &c.to_string())
+                    .expect("bundled face shapes one Hebrew character");
+                assert_eq!(shaped.glyphs.len(), 1, "one character, one glyph");
+                shaped.glyphs[0].glyph_id
+            })
+            .collect();
+        assert!(
+            per_char.iter().all(|&g| g != 0),
+            "premise: the chosen face must really cover every character"
+        );
+
+        let whole = RustybuzzShaper
+            .shape(face, word)
+            .expect("bundled face shapes the whole word");
+        let got: Vec<u32> = whole.glyphs.iter().map(|g| g.glyph_id).collect();
+        let mut want = per_char.clone();
+        want.reverse();
+        assert_eq!(
+            got, want,
+            "an RTL word must come back in VISUAL order (logical order \
+             reversed); logical order here would be {per_char:?}"
+        );
+    }
+
+    /// Text no bundled family can render (CJK — none of the four Croscore
+    /// faces carry it) must degrade to the preferred face unchanged, not
+    /// to some arbitrary other family that is equally unable to draw it.
+    #[test]
+    fn face_covering_text_keeps_the_preferred_face_when_nothing_covers_the_text() {
+        let cjk = "\u{65E5}\u{672C}\u{8A9E}";
+        let chosen = face_covering_text(CALADEA_REGULAR, cjk, false, false);
+        assert!(
+            std::ptr::eq(chosen.as_ptr(), CALADEA_REGULAR.as_ptr()),
+            "no bundled family covers CJK, so the preferred face must \
+             survive rather than being swapped for another that also fails"
+        );
     }
 }

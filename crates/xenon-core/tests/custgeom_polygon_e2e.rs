@@ -217,14 +217,18 @@ fn custgeom_straight_line_paths_resolve_to_custom_polygons() {
     // Both freeforms declare a single `<a:path>` with a single `a:moveTo`,
     // so each must resolve to exactly ONE contour spanning every vertex --
     // multi-sub-path support must not have split a plain freeform.
-    let one_contour = |id: ObjectId, what: &str| -> u8 {
+    let one_contour = |id: ObjectId, what: &str| -> u32 {
         let Some(kind) = kind_of(id) else {
             panic!("{what}'s custGeom must resolve to a PathKind");
         };
-        let Some((contours, n)) = kind.custom_polygon_contours() else {
+        let Some(contours) = kind.custom_polygon_contours(&with_fills.custom_paths) else {
             panic!("{what}'s custGeom must resolve to PathKind::CustomPolygon, got {kind:?}");
         };
-        assert_eq!(n, 1, "{what} authors one sub-path with one moveTo");
+        assert_eq!(
+            contours.len(),
+            1,
+            "{what} authors one sub-path with one moveTo"
+        );
         assert!(contours[0].stroke, "{what} declares no stroke=\"0\"");
         assert_eq!(
             contours[0].fill,

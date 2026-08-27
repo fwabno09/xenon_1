@@ -10063,7 +10063,7 @@ mod tests {
         // or silently skip the connector.
         assert_eq!(resolve_slide_stroke_widths(&tree, &theme).len(), 1);
         assert!(
-            crate::shape_kind::slide_path_kinds(&tree).is_empty(),
+            crate::shape_kind::slide_path_kinds(&tree).0.is_empty(),
             "no prstGeom on this fixture -> default Rect, not listed"
         );
     }

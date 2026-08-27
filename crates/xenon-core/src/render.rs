@@ -28,7 +28,7 @@ use xenon_raster::render::{
     render_scene_png_with_fills_kinds_and_strokes,
     render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows,
 };
-use xenon_raster::scene::PathKind;
+use xenon_raster::scene::{CustomPath, PathKind};
 use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::RawTree;
 
@@ -426,6 +426,13 @@ pub struct SlideSceneWithFills {
     /// `ellipse` (shapes not listed paint as [`PathKind::Rect`], the
     /// default — see [`crate::shape_kind::slide_path_kinds`]).
     pub kinds: Vec<(ObjectId, PathKind)>,
+    /// Vertex data for the [`PathKind::CustomPolygon`] entries in
+    /// `kinds`, keyed by the same [`ObjectId`]. Parallel table rather
+    /// than inline data because `PathKind` is `Copy` and stored per
+    /// shape: a real `a:custGeom` can run to thousands of vertices
+    /// (`lo_sd_slide-sections.pptx`'s slide master authors a 2412-vertex
+    /// wordmark), which no fixed-capacity variant could hold.
+    pub custom_paths: Vec<(ObjectId, CustomPath)>,
     /// `(shape id, resolved line/stroke color)` for every shape whose own
     /// `p:spPr/a:ln/a:solidFill` or `p:style/a:lnRef` resolved to a
     /// concrete color, **or**, absent that, whose matching layout/master
@@ -996,7 +1003,7 @@ pub fn resolve_slide_scene_with_theme(
         &scheme,
     );
 
-    let mut kinds = slide_path_kinds(&lifted.tree);
+    let (mut kinds, mut custom_paths) = slide_path_kinds(&lifted.tree);
 
     let mut strokes = resolve_slide_strokes_with_chain(
         &lifted.tree,
@@ -1371,6 +1378,7 @@ pub fn resolve_slide_scene_with_theme(
                 // collide with a slide or master shape's id).
                 fills.extend(bg.fills);
                 kinds.extend(bg.kinds);
+                custom_paths.extend(bg.custom_paths);
                 strokes.extend(bg.strokes);
                 widths.extend(bg.widths);
                 styles.extend(bg.styles);
@@ -1438,6 +1446,7 @@ pub fn resolve_slide_scene_with_theme(
                 // order does not matter for these, only membership.
                 fills.extend(bg.fills);
                 kinds.extend(bg.kinds);
+                custom_paths.extend(bg.custom_paths);
                 strokes.extend(bg.strokes);
                 widths.extend(bg.widths);
                 styles.extend(bg.styles);
@@ -1502,6 +1511,7 @@ pub fn resolve_slide_scene_with_theme(
         scene,
         fills,
         kinds,
+        custom_paths,
         strokes,
         widths,
         styles,
@@ -1751,6 +1761,7 @@ struct InheritedBackgroundShapes {
     scene: ResolvedScene,
     fills: Vec<(ObjectId, ResolvedColor)>,
     kinds: Vec<(ObjectId, PathKind)>,
+    custom_paths: Vec<(ObjectId, CustomPath)>,
     strokes: Vec<(ObjectId, ResolvedColor)>,
     widths: Vec<(ObjectId, i64)>,
     styles: Vec<(ObjectId, StrokeStyle)>,
@@ -1862,7 +1873,7 @@ fn resolve_inherited_background_shapes(
 
     let fills =
         resolve_slide_fills_with_chain(&bg_tree, None, chain_master, theme_raw, clr_map, scheme);
-    let kinds = slide_path_kinds(&bg_tree);
+    let (kinds, custom_paths) = slide_path_kinds(&bg_tree);
     let strokes =
         resolve_slide_strokes_with_chain(&bg_tree, None, chain_master, theme_raw, clr_map, scheme);
     let widths = theme_raw
@@ -1927,6 +1938,7 @@ fn resolve_inherited_background_shapes(
         scene,
         fills,
         kinds,
+        custom_paths,
         strokes,
         widths,
         styles,
@@ -1998,6 +2010,7 @@ pub fn render_slide_png_with_theme(
         &inputs.scene,
         &inputs.fills,
         &inputs.kinds,
+        &inputs.custom_paths,
         &inputs.strokes,
         &inputs.widths,
         &inputs.styles,
@@ -2054,6 +2067,7 @@ pub fn render_slide_jpeg_with_theme(
         &inputs.scene,
         &inputs.fills,
         &inputs.kinds,
+        &inputs.custom_paths,
         &inputs.strokes,
         &inputs.widths,
         &inputs.styles,
@@ -2092,6 +2106,7 @@ struct SlideRenderInputs {
     scene: ResolvedScene,
     fills: Vec<(ObjectId, Rgba8)>,
     kinds: Vec<(ObjectId, PathKind)>,
+    custom_paths: Vec<(ObjectId, CustomPath)>,
     strokes: Vec<(ObjectId, Rgba8)>,
     widths: Vec<(ObjectId, i64)>,
     styles: Vec<(ObjectId, StrokeStyle)>,
@@ -2164,6 +2179,7 @@ fn resolve_slide_render_inputs(
         mut scene,
         fills,
         kinds,
+        custom_paths,
         strokes,
         // `mut`: a cell's own `a:tcPr` edge lines contribute real
         // `a:ln@w` widths (`table_cell_paint_additions` below).
@@ -2349,6 +2365,7 @@ fn resolve_slide_render_inputs(
         scene,
         fills,
         kinds,
+        custom_paths,
         strokes,
         widths,
         styles,
@@ -4171,10 +4188,26 @@ fn resolve_run_style(
 /// `host_face` returns `None` unless `XENON_HOST_FONTS` is set (see
 /// [`crate::fonts::host_fonts_enabled`] for exactly why that tier is
 /// opt-in and what it trades away).
-fn run_font_bytes(typeface: Option<&str>, family: FontFamily, bold: bool, italic: bool) -> &'static [u8] {
-    typeface
+///
+/// **Whichever tier answers, the result is then checked against the run's
+/// own `text`** ([`crate::fonts::face_covering_text`]): a face that
+/// cannot render the run at all -- Carlito against Hebrew, say -- would
+/// otherwise paint every character as a `.notdef` box, so the fixed
+/// bundled-family fallback order is consulted for one that can. ASCII
+/// text short-circuits before any shaping; see that function's own doc
+/// comment for the fixture, the cost, and the deliberately whole-run
+/// (not per-character) scope.
+fn run_font_bytes(
+    typeface: Option<&str>,
+    family: FontFamily,
+    bold: bool,
+    italic: bool,
+    text: &str,
+) -> &'static [u8] {
+    let preferred = typeface
         .and_then(|name| crate::fonts::host_face(name, bold, italic))
-        .unwrap_or_else(|| resolve_face(family, bold, italic))
+        .unwrap_or_else(|| resolve_face(family, bold, italic));
+    crate::fonts::face_covering_text(preferred, text, bold, italic)
 }
 
 /// Groups `text_runs` by `(shape_id, paragraph_index)` — already in
@@ -4199,11 +4232,13 @@ fn run_font_bytes(typeface: Option<&str>, family: FontFamily, bold: bool, italic
 /// `is_last_line`, see below), widen specific glyphs' own `x_advance` in
 /// place via [`justify_line`] — see that function's own doc comment for
 /// the exact gap-selection rule and why the last line is excluded.
-/// Wrapping itself still measures against the shape's own full resolved
-/// width ([`xenon_layout::scene::ResolvedShape::local_ext`].0), **not**
-/// width-minus-`a:bodyPr`-insets — paragraph body insets are not resolved
-/// anywhere in this crate yet; this is a documented, honest
-/// simplification, not a silent one.
+/// Wrapping measures against the **content box** — the shape's own
+/// resolved width ([`xenon_layout::scene::ResolvedShape::local_ext`].0)
+/// minus its own `a:bodyPr@lIns`/`@rIns` ([`TextInsets`]) and minus this
+/// paragraph's own `a:pPr@marL`/`@marR` — exactly the box
+/// [`apply_paragraph_alignment`] centers and right-aligns within. See
+/// this function's own `wrap_width_emu` for the measured fixture; the
+/// two used to disagree, and wrapping had the wrong one.
 ///
 /// **`is_last_line`** at each of the four call sites below: a wrapped
 /// paragraph (`Some(lines)`, either wrap function) knows its own last
@@ -4540,6 +4575,33 @@ fn build_glyph_runs(
             .iter()
             .find(|s| s.id == shape_id)
             .map(|s| s.local_ext.0);
+        // **Word wrapping measures against the CONTENT box, not the raw
+        // shape box** -- the same box `apply_paragraph_alignment` just
+        // below already centers/right-aligns within (`shape_width -
+        // lIns - rIns - marL - marR`). `a:bodyPr@lIns`/`@rIns` are the
+        // text body's own internal margins (ECMA-376 21.1.2.1.1;
+        // 91440 EMU = 0.1in each by default, so a line got ~19px of
+        // width per shape it does not have), and `a:pPr@marL`/`@marR`
+        // narrow that box again per paragraph. Wrapping at the raw box
+        // width let a line that PowerPoint breaks stay on one line and
+        // spill past the shape's own right edge.
+        //
+        // Real fixture (`Test_Examples/pptx/lo_sd_group.pptx` slide1):
+        // the three chevrons are 1281630 EMU wide with lIns 82549/82550,
+        // rIns 83841 and `marL="57150"` on every bulleted paragraph, so
+        // PowerPoint has 1058090 EMU (111px at 960px) to fill, not
+        // 1281630 (135px). "Future-aware strategy", "Visionary
+        // leadership" and "Entrepreneurial mindset" each fit the raw box
+        // but not the content box: PowerPoint wraps all three onto two
+        // lines, and the last of them overflowed the chevron's own right
+        // edge when this used `shape_width_emu`.
+        //
+        // `None` (shape not in `scene.shapes`, REL-REQ-5) keeps the
+        // existing "do not attempt to wrap at all" degradation -- both
+        // wrap helpers returned `None` for exactly that case before this
+        // width moved out of them.
+        let wrap_width_emu = shape_width_emu
+            .map(|w| w - insets.l - insets.r - para_mar_l_emu - para_mar_r_emu);
 
         // ECMA's text CONTENT box: the shape's own box minus its
         // `a:bodyPr` left/right insets minus this paragraph's own
@@ -4594,8 +4656,23 @@ fn build_glyph_runs(
 
         for (seg_idx, seg_runs) in segments.into_iter().enumerate() {
             let is_para_last_segment = seg_idx == last_seg_idx;
+            // **`a:bodyPr@wrap="none"` does not consult the wrapper at
+            // all.** Its text lays out on one line per paragraph and
+            // overflows the shape box, which is exactly what both
+            // wrappers' own `None` arm already does -- so this is a
+            // guard on the call, not a second layout path. Explicit
+            // `a:br` breaks are unaffected: those are already separate
+            // segments by the time this loop runs, which is why the
+            // fixture's two-line title stays two lines instead of
+            // becoming one. See `TextInsets::wrap_none`.
             if seg_runs.len() > 1 {
-                match wrap_multi_run_paragraph(&seg_runs, run_styles, scene, para_content_width_emu) {
+                let wrapped = if insets.wrap_none {
+                    None
+                } else {
+                    wrap_width_emu
+                        .and_then(|w| wrap_multi_run_paragraph(&seg_runs, run_styles, w))
+                };
+                match wrapped {
                     Some(lines) => {
                         let last_idx = lines.len() - 1;
                         for (idx, mut line_entries) in lines.into_iter().enumerate() {
@@ -4649,7 +4726,12 @@ fn build_glyph_runs(
                     }
                 }
             } else if let Some(run) = seg_runs.into_iter().next() {
-                match wrap_single_run_paragraph(&run, run_styles, scene, para_content_width_emu) {
+                let wrapped = if insets.wrap_none {
+                    None
+                } else {
+                    wrap_width_emu.and_then(|w| wrap_single_run_paragraph(&run, run_styles, w))
+                };
+                match wrapped {
                     Some(lines) => {
                         // Same shape, same loop as the multi-run `Some` arm
                         // just above: as of this pass, both wrap functions
@@ -5656,14 +5738,16 @@ fn space_glyph_id(font_bytes: &[u8]) -> Option<u32> {
 /// ([`text_run_to_glyph_run`], driven directly by [`build_glyph_runs`])
 /// unconditionally, even when that one line's own text is itself mixed-
 /// direction — that fast path is untouched by this pass. Also
-/// deliberately unaffected: a reordered RTL token's own *interior* glyph
-/// sequence — [`reshape_glyphs`] below still shapes every substring
-/// (reordered token or not) via [`crate::text`]'s same underlying
-/// `RustybuzzShaper`, whose own `shape()` hardcodes left-to-right
-/// direction regardless of the substring's own resolved BiDi level (see
-/// `xenon_layout::shape`'s own doc comment) — only the ORDER these
-/// already-LTR-shaped entries appear along the line changes, not each
-/// one's own internal shaping. UAX #9 Rule L1 (trailing-whitespace/
+/// **also** correct now within each reordered token: [`reshape_glyphs`]
+/// below shapes every substring through the same `RustybuzzShaper`, and
+/// that shaper picks its buffer direction from the substring's own first
+/// strong character ([`xenon_layout::shape::shaping_direction_is_rtl`],
+/// UAX #9 P2/P3) rather than hardcoding left-to-right, so an RTL token's
+/// own interior glyph sequence comes back in visual order too. This
+/// paragraph used to record the opposite — that only the ORDER of
+/// already-LTR-shaped entries changed, never each one's own internal
+/// shaping — which was true until that direction stopped being
+/// hardcoded. UAX #9 Rule L1 (trailing-whitespace/
 /// segment-separator level reset) and Rules L3/L4 (combining-character
 /// reordering; bracket/paren mirroring) are not attempted either — see
 /// `xenon_layout::fill`'s own module doc comment for the full, equally
@@ -5689,26 +5773,8 @@ fn space_glyph_id(font_bytes: &[u8]) -> Option<u32> {
 fn wrap_single_run_paragraph(
     run: &ResolvedTextRun,
     run_styles: &[ResolvedRunStyle],
-    scene: &ResolvedScene,
-    content_width_emu: Option<i64>,
+    wrap_width_emu: i64,
 ) -> Option<Vec<Vec<(ObjectId, GlyphRunPaint)>>> {
-    // The paragraph's own CONTENT width when the caller could compute one
-    // (see its own comment for the measured fixture); otherwise the raw
-    // shape box, the pre-content-box behaviour, so a caller without
-    // insets/margins in hand degrades exactly as before rather than
-    // losing wrapping altogether.
-    let shape_width_emu = match content_width_emu {
-        Some(w) => w,
-        None => {
-            scene
-                .shapes
-                .iter()
-                .find(|s| s.id == run.shape_id)?
-                .local_ext
-                .0
-        }
-    };
-
     // Resolved *before* the fit-check, and used for it: `run.glyphs_emu`
     // is always shaped against CARLITO_REGULAR regardless of this run's
     // own resolved bold/italic (`xenon_core::text`'s own per-run
@@ -5723,7 +5789,7 @@ fn wrap_single_run_paragraph(
         resolve_run_font(run, run_styles)?;
 
     let unwrapped_width_emu = measure_substring_emu(&run.text, run.sz_centipt, font_bytes, upem);
-    if unwrapped_width_emu <= shape_width_emu {
+    if unwrapped_width_emu <= wrap_width_emu {
         return None;
     }
 
@@ -5734,7 +5800,7 @@ fn wrap_single_run_paragraph(
     if tokens.is_empty() {
         return None;
     }
-    let lines = greedy_fill_lines(&tokens, shape_width_emu);
+    let lines = greedy_fill_lines(&tokens, wrap_width_emu);
     if lines.len() <= 1 {
         return None;
     }
@@ -5807,7 +5873,7 @@ fn resolve_run_font(
 ) -> Option<ResolvedRunFont> {
     let (bold, italic, underline, strike, baseline_shift_pct1000, family, typeface) =
         resolve_run_style(run.shape_id, run.paragraph_index, run.run_index, run_styles);
-    let font_bytes = run_font_bytes(typeface, family, bold, italic);
+    let font_bytes = run_font_bytes(typeface, family, bold, italic, &run.text);
     let (upem, _glyph_count) = xenon_raster::glyph::font_summary(font_bytes)?;
     Some((
         bold,
@@ -5891,15 +5957,9 @@ fn resolve_run_font(
 fn wrap_multi_run_paragraph(
     runs: &[ResolvedTextRun],
     run_styles: &[ResolvedRunStyle],
-    scene: &ResolvedScene,
-    content_width_emu: Option<i64>,
+    wrap_width_emu: i64,
 ) -> Option<Vec<Vec<(ObjectId, GlyphRunPaint)>>> {
-    let shape_id = runs.first()?.shape_id;
-    // Same content-box-or-degrade rule as `wrap_single_run_paragraph`.
-    let shape_width_emu = match content_width_emu {
-        Some(w) => w,
-        None => scene.shapes.iter().find(|s| s.id == shape_id)?.local_ext.0,
-    };
+    runs.first()?;
 
     // Resolved once per run, up front -- reused for the fit-check and the
     // wrap itself below, same posture wrap_single_run_paragraph already
@@ -5922,7 +5982,7 @@ fn wrap_multi_run_paragraph(
             measure_substring_emu(&run.text, run.sz_centipt, font_bytes, upem)
         })
         .sum();
-    if unwrapped_width_emu <= shape_width_emu {
+    if unwrapped_width_emu <= wrap_width_emu {
         return None;
     }
 
@@ -5932,7 +5992,7 @@ fn wrap_multi_run_paragraph(
         return None;
     }
 
-    let lines = greedy_fill_lines(&tokens, shape_width_emu);
+    let lines = greedy_fill_lines(&tokens, wrap_width_emu);
     if lines.len() <= 1 {
         return None;
     }
@@ -6151,7 +6211,7 @@ fn text_run_to_glyph_run(
 ) -> (ObjectId, GlyphRunPaint) {
     let (bold, italic, underline, strike, baseline_shift_pct1000, family, typeface) =
         resolve_run_style(run.shape_id, run.paragraph_index, run.run_index, run_styles);
-    let selected_font_bytes = run_font_bytes(typeface, family, bold, italic);
+    let selected_font_bytes = run_font_bytes(typeface, family, bold, italic, &run.text);
     // `run.glyphs_emu` was shaped upstream against CARLITO_REGULAR
     // (`crate::text`'s own shaping font), so it is only reusable when the
     // selected face is literally that same slice. Comparing the slice
@@ -6873,6 +6933,67 @@ mod build_glyph_runs_wrapping_tests {
             "a fitting paragraph must paint the run's own already-shaped \
              glyphs unchanged -- no re-shaping, no wrapping"
         );
+    }
+
+    /// **Line wrapping measures the content box, not the raw shape box.**
+    ///
+    /// One run whose natural width lands deliberately *between* the two:
+    /// the shape is one default `a:bodyPr@lIns` (91440 EMU = 0.1in) wider
+    /// than the line, so the raw box fits it and the content box
+    /// (`shape - lIns - rIns`) cannot. Passing no insets at all
+    /// (`TextInsets::ZERO`, the "this shape never reached the resolver"
+    /// contribution) must leave it on one line; passing the ECMA default
+    /// insets must wrap it -- which is what a real `a:bodyPr` always
+    /// resolves to, authored or not.
+    ///
+    /// Real fixture this closes: `Test_Examples/pptx/lo_sd_group.pptx`
+    /// slide1's three chevrons (see `build_glyph_runs`'s own
+    /// `wrap_width_emu` comment for the measured EMU). "Entrepreneurial
+    /// mindset" fits the raw 1281630-EMU box and not the 1058090-EMU
+    /// content box: PowerPoint wraps it, and wrapping at the raw width
+    /// painted it straight out past the chevron's own right edge.
+    #[test]
+    fn build_glyph_runs_wraps_against_the_content_box_not_the_raw_shape_box() {
+        let shape_id = ObjectId::from_key("content_box_wrap#1");
+        let run = run_with_text(shape_id, 0, 0, "Entrepreneurial mindset", 1800);
+        let natural_emu = total_advance(&run.glyphs_emu);
+        let scene = scene_with_shape_width(shape_id, natural_emu + DEFAULT_INSET_L_EMU);
+
+        let no_insets = build_glyph_runs(vec![run.clone()], &[], &[], &[], &[], &[], &scene);
+        assert_eq!(
+            no_insets.len(),
+            1,
+            "control arm: against the RAW box this line fits, so nothing \
+             wraps -- if this ever fails the test's own width arithmetic \
+             stopped straddling the two boxes and proves nothing: \
+             {no_insets:?}"
+        );
+
+        let insets = [(shape_id, TextInsets::default())];
+        let wrapped = build_glyph_runs(vec![run.clone()], &[], &[], &insets, &[], &[], &scene);
+        let lines: std::collections::BTreeSet<u32> =
+            wrapped.iter().map(|(_, g)| g.line_index).collect();
+        assert_eq!(
+            lines.len(),
+            2,
+            "the same line against the CONTENT box (shape - lIns - rIns) \
+             must wrap onto two lines: {wrapped:?}"
+        );
+
+        let content_width_emu = natural_emu - DEFAULT_INSET_L_EMU;
+        for line in &lines {
+            let width_emu: i64 = wrapped
+                .iter()
+                .filter(|(_, g)| g.line_index == *line)
+                .flat_map(|(_, g)| g.glyphs.iter().map(|gl| gl.x_advance))
+                .sum();
+            assert!(
+                width_emu <= content_width_emu,
+                "no wrapped line may be wider than the content box it was \
+                 filled into -- line {line} is {width_emu} EMU against \
+                 {content_width_emu}"
+            );
+        }
     }
 
     #[test]
@@ -7802,6 +7923,7 @@ mod build_glyph_runs_wrapping_tests {
                     b: 0,
                     line_spacing_pct1000: 100_000,
                     anchor,
+                    wrap_none: false,
                 },
             )]
         };
@@ -8842,6 +8964,12 @@ mod build_glyph_runs_wrapping_tests {
                 b: 0,
                 line_spacing_pct1000: 100_000,
                 anchor: AnchorKind::Top,
+                // `a:bodyPr@wrap` arrived with group8's wrap_none work,
+                // after this group5-side test was written. `false` is the
+                // element's own default and keeps the test measuring what
+                // it was written to measure: justification inside a
+                // content box that DOES wrap.
+                wrap_none: false,
             },
         )];
         let aligns = [ResolvedParagraphAlign {

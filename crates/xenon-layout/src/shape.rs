@@ -6,8 +6,10 @@
 //! "first slice" in this engine has taken (ellipse-only geometry,
 //! rect-only `prstGeom` fallback, single-fill-category resolvers, …):
 //! [`Shaper::shape`] shapes exactly **one run** of text against **one**
-//! already-loaded font, left-to-right only. No bidi, no line-breaking, no
-//! multi-run composition, no font fallback/substitution, no complex-script
+//! already-loaded font, in the direction that run's own first strong
+//! character calls for ([`shaping_direction_is_rtl`], UAX #9 P2/P3 --
+//! this used to be left-to-right unconditionally). Still no
+//! line-breaking, no multi-run composition, no complex-script
 //! positioning beyond whatever rustybuzz's own default shaper plan already
 //! produces for the script it auto-detects from the text. `Shaper::shape`
 //! itself leaves output in the font's own design units (whatever
@@ -70,8 +72,12 @@ pub struct ShapedGlyph {
     pub y_offset: i64,
 }
 
-/// One shaped run's output: every glyph in shaped (visual, not logical)
-/// order, left-to-right for this slice.
+/// One shaped run's output: every glyph in shaped **visual** (not
+/// logical) order -- for an RTL run too, since HarfBuzz itself emits a
+/// right-to-left buffer's glyphs in visual, left-to-right-on-screen
+/// order (see [`shaping_direction_is_rtl`]). A caller walking this list
+/// while accumulating `x_advance` therefore paints either direction
+/// correctly with no reversal of its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShapedRun {
     /// The run's own glyphs, visual order.
@@ -87,8 +93,45 @@ pub struct ShapedRun {
 /// project takes. An empty `text` is not a failure — it shapes to an
 /// empty (not `None`) glyph list.
 pub trait Shaper {
-    /// Shape one left-to-right run.
+    /// Shape one run, in whichever direction its own text calls for —
+    /// see [`shaping_direction_is_rtl`].
     fn shape(&self, font_bytes: &[u8], text: &str) -> Option<ShapedRun>;
+}
+
+/// Whether `text` should be shaped right-to-left: UAX #9 rules P2/P3 —
+/// the direction of its own **first strong** (`L`/`R`/`AL`) character,
+/// LTR when it has none at all (digits, punctuation, whitespace, or
+/// empty). The same [`unicode_bidi::get_base_direction_full`] read
+/// [`crate::bidi::itemize_by_bidi_level`] already uses for a paragraph's
+/// own base level when `a:pPr@rtl` is absent — one rule, two callers, not
+/// a second heuristic invented here.
+///
+/// **Why the shaper needs a direction at all.** `rustybuzz::shape`
+/// hardcoded [`rustybuzz::Direction::LeftToRight`], which is not a
+/// neutral default for RTL text: HarfBuzz uses the buffer direction both
+/// to select the right shaping plan (RTL-only GSUB/GPOS features, mirrored
+/// pair substitution) *and* to decide the output order, emitting an RTL
+/// run's glyphs already in visual (left-to-right-on-screen) order. Shaped
+/// LTR instead, a Hebrew or Arabic word comes back in logical order and
+/// the pen — which only ever walks left to right, accumulating
+/// `x_advance` — paints it mirrored.
+///
+/// Real fixture: `Test_Examples/pptx/lo_oox_tdf125085_WordArtFontTheme.pptx`
+/// slide1 is two Hebrew runs (`lang="he-IL"`, `a:pPr@rtl="1"`), and the
+/// PowerPoint export paints each word with its first authored character
+/// on the **right**.
+///
+/// **Deliberately per-shaped-substring, not per-paragraph.** This is the
+/// direction of the text actually handed to `shape()`, which is the unit
+/// HarfBuzz needs one for; a paragraph's own base level (and the visual
+/// reordering of several different-level runs along one line) is
+/// [`crate::bidi`]/[`crate::fill::visual_line_token_runs`]' job and is
+/// unchanged by this. A pure-LTR substring — every substring in every
+/// Latin-script fixture — resolves `false` here and shapes byte-
+/// identically to before this function existed.
+#[must_use]
+pub fn shaping_direction_is_rtl(text: &str) -> bool {
+    unicode_bidi::get_base_direction_full(text) == unicode_bidi::Direction::Rtl
 }
 
 /// The [`Shaper`] this engine actually has (dep-intake-004): a thin
@@ -105,7 +148,11 @@ impl Shaper for RustybuzzShaper {
         let face = rustybuzz::Face::from_slice(font_bytes, 0)?;
         let mut buffer = rustybuzz::UnicodeBuffer::new();
         buffer.push_str(text);
-        buffer.set_direction(rustybuzz::Direction::LeftToRight);
+        buffer.set_direction(if shaping_direction_is_rtl(text) {
+            rustybuzz::Direction::RightToLeft
+        } else {
+            rustybuzz::Direction::LeftToRight
+        });
         let output = rustybuzz::shape(&face, &[], buffer);
         let glyphs = output
             .glyph_infos()
