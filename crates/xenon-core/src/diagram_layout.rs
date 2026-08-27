@@ -38,14 +38,17 @@
 //! frame stays unpainted, exactly as before this module existed.
 //!
 //! That gate is on each layout's own identity, not on the set of
-//! algorithm names it uses, and the difference matters. Four of this
-//! corpus's five empty-shell diagrams use only `composite`/`lin`/`tx`/`sp`
-//! — the same four algorithms `hList3` uses — but each of the other three
-//! reaches something the previous entry did not need, and `orgChart1`
-//! needs the whole `hierRoot`/`hierChild`/`conn` family. Accepting them on
-//! an algorithm-name match would put their shapes in confidently wrong
-//! places. A blank frame is an obvious failure; a wrong diagram looks
-//! authoritative, so the gate refuses by default and
+//! algorithm names it uses, and the difference matters. Every diagram in
+//! this corpus that reaches this module uses only `composite`/`lin`/
+//! `tx`/`sp` — the same four algorithms `hList3` uses — and yet each of
+//! the three supported layouts needed something the previous one did not:
+//! `list1` a negative gap, a `hideGeom` spacer and a `zOrderOff`;
+//! `hList1` a bound against a node's own width, references between
+//! siblings, a shrink-wrapping container and a colour cycle. `orgChart1`
+//! needs the whole `hierRoot`/`hierChild`/`conn` family on top. Accepting
+//! a layout on an algorithm-name match would put its shapes in
+//! confidently wrong places. A blank frame is an obvious failure; a wrong
+//! diagram looks authoritative, so the gate refuses by default and
 //! `real_world_lo_sd_smartart_org_chart2_is_refused_rather_than_laid_out_wrongly`
 //! pins that refusal on a real file.
 //!
@@ -82,7 +85,23 @@
 //!     shrinks only.** `list1` needs 37 where filling its frame exactly
 //!     would take 37.755; 37 is what PowerPoint used, and it puts all six
 //!     of that fixture's outlined-box edges within half a pixel of
-//!     PowerPoint's own export.
+//!     PowerPoint's own export. `hList1` is the other side of the same
+//!     rule: its column is 384px in a 462px frame, already fits at the
+//!     declared 65, and nothing moves.
+//!
+//! # Disclosed gap: colours these boxes are filled with
+//!
+//! Two things about `hList1`'s render are outside this module and are
+//! left alone rather than compensated for here, both measured:
+//!
+//!   - Its bodies' `a:tint` + `a:alpha` fill comes out 9 levels lighter
+//!     than PowerPoint's (234,213,213 against 225,204,204 on the first
+//!     column). That is the shared colour-transform chain every fill in
+//!     this engine goes through, not this layout, and LibreOffice misses
+//!     the same value in the same direction (232,208,207).
+//!   - PowerPoint draws a soft drop shadow down the right and bottom of
+//!     every column — `dgm:scene3d`/`dgm:sp3d`, which nothing here reads.
+//!     It is worth 21.5% of that fixture's remaining pixel error.
 
 use xenon_layout::color::{apply_color_transforms, ColorTransformOp, ResolvedColor};
 use xenon_raster::scene::PathKind;
@@ -109,6 +128,10 @@ pub(crate) const SUPPORTED_LAYOUT_URIS: &[&str] = &[
     // Office "Vertical Box List", authored by
     // `Test_Examples/pptx/lo_sd_smartart-linear-rule-vert.pptx`.
     "urn:microsoft.com/office/officeart/2005/8/layout/list1",
+    // Office "Horizontal Bullet List", authored by
+    // `Test_Examples/pptx/lo_sd_fill-color-list.pptx` -- which ships no
+    // `ppt/diagrams/drawing1.xml` at all, not even an empty shell.
+    "urn:microsoft.com/office/officeart/2005/8/layout/hList1",
 ];
 
 /// A box in frame-relative EMU: `(x, y, w, h)`.
@@ -128,6 +151,12 @@ struct PresNode {
     /// container node (`presStyleCnt="0"`, e.g. `composite`/`pillars`),
     /// which paints nothing itself.
     style_lbl: Option<String>,
+    /// `dgm:prSet@presStyleIdx` — this shape's position in its style
+    /// label's own colour cycle, `0` when absent. `hList1`'s three columns
+    /// carry 0, 1 and 2 against a five-entry list, and that is the whole
+    /// reason PowerPoint draws them red, green and purple rather than
+    /// three of the same colour.
+    style_idx: usize,
     /// Child `presParOf` targets, already sorted by the connection's own
     /// `@srcOrd` so document order is layout order.
     children: Vec<usize>,
@@ -139,20 +168,49 @@ struct PresNode {
 /// One `dgm:constr` narrowed to the forms `hList3` and `list1` use: a
 /// size or an edge offset, expressed against one of the parent's own two
 /// dimensions or against the diagram's own resolved `primFontSz`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct Constr {
     /// `@type` — `w`/`h`/`t`/`l`.
     kind: ConstrKind,
     /// What `@fact` multiplies.
     size: Size,
+    /// `@op`. `None` (and `equ`, which is an equality and so an
+    /// assignment) sets the value; `lte`/`gte` bound one already set.
+    op: Option<Op>,
+}
+
+/// `dgm:constr@op`, narrowed to the two forms that bound rather than set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Op {
+    /// `lte` — an upper bound.
+    Lte,
+    /// `gte` — a lower bound.
+    Gte,
 }
 
 /// The right-hand side of one size/offset constraint.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum Size {
-    /// `@refType="w"`/`"h"` — `fact` times one of the parent box's own
-    /// two dimensions.
+    /// `@refType="w"`/`"h"` on a constraint an ANCESTOR declares — `fact`
+    /// times one of the parent box's own two dimensions.
     Frac { dim: RefDim, fact: f64 },
+    /// `@refType="w"`/`"h"` on a constraint the node declares about
+    /// ITSELF — `fact` times its own other dimension. `hList1`'s `parTx`
+    /// header band is `h <= 0.4 * w`, and that bound is what actually
+    /// sets its height: PowerPoint's export of
+    /// `lo_sd_fill-color-list.pptx` puts it at 84px against a 211.6px
+    /// column, and halving the frame's width in a rewritten copy moves it
+    /// to 42px against 105.8.
+    SelfFrac { dim: RefDim, fact: f64 },
+    /// `@refFor="ch" @refForName="X"` — `fact` times sibling `X`'s own
+    /// resolved size or offset. `hList1` uses it twice: its inter-column
+    /// `space` is `0.14 * w(composite)`, and its body band's top edge is
+    /// `h(parTx)`, i.e. it starts exactly where the header ends.
+    Sibling {
+        of: String,
+        kind: ConstrKind,
+        fact: f64,
+    },
     /// `@refType="primFontSz"` — `fact` times the diagram's resolved
     /// `primFontSz`, carried in EMU. **This is the one free variable in
     /// a layout definition**: every length that references it scales
@@ -195,6 +253,14 @@ impl Axis {
         match self {
             Self::Horizontal => Self::Vertical,
             Self::Vertical => Self::Horizontal,
+        }
+    }
+
+    /// The `dgm:constr@type` that measures a node along this axis.
+    fn size_kind(self) -> ConstrKind {
+        match self {
+            Self::Horizontal => ConstrKind::Width,
+            Self::Vertical => ConstrKind::Height,
         }
     }
 }
@@ -268,10 +334,15 @@ pub(crate) fn synthesize_diagram_shapes(
         &nodes,
         root,
         (0, 0, frame_ext_emu.0, frame_ext_emu.1),
-        // `primFontSz` is unresolved until the first `lin` node whose own
-        // children's sizes reference it solves for it; see
-        // [`solve_font_emu`].
-        0,
+        // **`primFontSz` starts at whatever the layout declares, and is
+        // resolved once for the whole diagram.** A `lin` whose own stack
+        // overflows shrinks it ([`solve_font_emu`]) and passes the reduced
+        // value down; nothing ever raises it. Seeding it here rather than
+        // at the first `lin` that happens to reference it is what lets
+        // `hList1` work at all: that layout's only font-relative lengths
+        // are the two band heights INSIDE each column, and the `lin` above
+        // them distributes widths, which reference no font size.
+        geometry_prim_font_sz_emu(layout_tree),
         &mut placed,
     ) {
         return Vec::new(); // an unimplemented alg/constraint anywhere refuses everything
@@ -306,7 +377,8 @@ pub(crate) fn synthesize_diagram_shapes(
         if shape_hide_geom(layout_tree, &node.pres_name) {
             continue;
         }
-        let fill = style_label_color(colors_tree, lbl, b"fillClrLst", clr_map, scheme);
+        let idx = node.style_idx;
+        let fill = style_label_color(colors_tree, lbl, b"fillClrLst", idx, clr_map, scheme);
         // `quickStyle1.xml`'s `a:lnRef@idx="0"` is ECMA's "no line" slot.
         // `hList3` uses it for `dkBgShp` (the roof and base bands, which
         // really do paint edge to edge with no outline) and `idx="2"` for
@@ -315,13 +387,13 @@ pub(crate) fn synthesize_diagram_shapes(
         let line = if style_label_line_ref_idx(quick_style_tree, lbl) == Some(0) {
             None
         } else {
-            style_label_color(colors_tree, lbl, b"linClrLst", clr_map, scheme)
+            style_label_color(colors_tree, lbl, b"linClrLst", idx, clr_map, scheme)
         };
         // Text color: `colors1.xml`'s own `dgm:txFillClrLst` when it names
         // one, else `quickStyle1.xml`'s `a:fontRef` child color. `hList3`
         // authors the first for `dkBgShp` and the second for `node1`, so
         // both paths are exercised by the one fixture.
-        let text_color = style_label_color(colors_tree, lbl, b"txFillClrLst", clr_map, scheme)
+        let text_color = style_label_color(colors_tree, lbl, b"txFillClrLst", idx, clr_map, scheme)
             .or_else(|| style_label_font_color(quick_style_tree, lbl, clr_map, scheme));
 
         let sz = fit_font_size_centipt(layout_tree, &node.pres_name, r#box.3);
@@ -446,6 +518,9 @@ fn read_pres_tree(
                 model_id,
                 pres_name,
                 style_lbl: element_attr_utf8(data_tree, pr_set, b"presStyleLbl"),
+                style_idx: element_attr_utf8(data_tree, pr_set, b"presStyleIdx")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(0),
                 children: Vec::new(),
                 paragraphs: Vec::new(),
             });
@@ -572,18 +647,7 @@ fn layout_children(
     let mut font_emu = font_emu;
     let boxes: Vec<Box4> = match alg {
         Alg::Text | Alg::Space => return false, // a leaf algorithm with children: unmodelled
-        Alg::Composite => {
-            // Each child independently positioned by the constraints the
-            // PARENT declares for it (`for="ch" forName="<child>"`) —
-            // ECMA puts a child's own size/offset in its parent's
-            // `constrLst`, which is why the lookup is keyed on both names.
-            let mut v = Vec::with_capacity(kids.len());
-            for &k in kids {
-                let cs = child_constraints(layout_tree, &nodes[parent].pres_name, &nodes[k].pres_name);
-                v.push(apply_constraints(parent_box, &cs));
-            }
-            v
-        }
+        Alg::Composite => layout_composite(layout_tree, nodes, parent_box, kids, font_emu),
         Alg::Linear => {
             let (boxes, solved) =
                 layout_linear(layout_tree, nodes, parent, parent_box, kids, font_emu);
@@ -598,41 +662,37 @@ fn layout_children(
     }
     true
 }
-
 /// The `lin` algorithm: stack `kids` end to end along one axis inside
 /// `parent_box`.
 ///
-/// **What the along-axis size of each child is.** Its own `w`/`h`
-/// constraint, which comes in the three [`Size`] forms. A child that
-/// declares none — `list1`'s `spaceBetweenRectangles`, whose `dgm:forEach`
-/// is commented out of this file's own `layout1.xml` even though
-/// `data1.xml` still carries its presentation nodes — gets **zero**, which
-/// is exactly what PowerPoint's own export of that fixture shows: three
-/// rows at a 155px pitch with no gap between them.
+/// **Sizes along the axis** come from each child's own `w`/`h` constraint
+/// ([`resolved_extent`]). A child that declares none -- `list1`'s
+/// `spaceBetweenRectangles`, whose `dgm:forEach` is commented out of that
+/// file's own `layout1.xml` even though `data1.xml` still carries its
+/// presentation nodes -- gets zero, which is what PowerPoint draws there.
 ///
-/// **How the axis is filled.** The one free variable in a layout
-/// definition is `primFontSz` ([`Size::Font`]), so when any child's size
-/// references it, [`solve_font_emu`] picks the value that makes the stack
-/// exactly fill `parent_box` along the axis. When no child does, the sizes
-/// are fixed fractions and the stack is scaled down **only if it
-/// overflows** — that split is what PowerPoint's own numbers show:
+/// **When the stack does not fit**, the layout's one free variable moves
+/// first: `primFontSz` shrinks in whole units until it does
+/// ([`solve_font_emu`]). That is `list1`'s case -- its three row heights
+/// are all multiples of it. Only when shrinking cannot help, because no
+/// size on the axis references the font at all, is the stack scaled
+/// proportionally instead. That second branch is `hList3`'s `pillars`
+/// row, whose two children each declare `w = 1.0 * w`: it overflows 2:1,
+/// scales by a half, and PowerPoint puts the split exactly at the row's
+/// midpoint. `hList1`'s root is the same shape at 3.28:1, and
+/// PowerPoint's OWN resolved geometry confirms the arithmetic to 6 EMU --
+/// `poi_customGeo.pptx` ships that layout WITH a drawing part, and its
+/// four columns come out 1757139 EMU wide in a 7772400 EMU frame.
 ///
-///   - `hList3`'s `pillars` row gives both children `w="1.0 * w"`, i.e.
-///     twice the row: it overflows, is scaled by 1/2, and PowerPoint puts
-///     the split exactly at the row's midpoint.
-///   - `list1`'s `parentLin` row holds a `0.05 * w` spacer and a
-///     `0.7 * w` rectangle — 75% of the row. It does **not** stretch to
-///     fill: PowerPoint leaves the right quarter of that row empty and
-///     honors the node's own `horzAlign="l"`.
-///   - PowerPoint's *own* resolved geometry for `hList1` (in
-///     `poi_customGeo.pptx`, which unlike `lo_sd_fill-color-list.pptx`
-///     does ship a drawing part) confirms the overflow case exactly: four
-///     `composite` columns at `w="1.0 * w"` plus three `space` gaps at
-///     `0.14 * w(composite)` is 4.42 rows' worth, and the columns come out
-///     at 1757139 EMU in a 7772400 EMU frame — 4.42 of them to 6 EMU.
+/// Anything left over is centred, ECMA's own `vertAlign`/`horzAlign`
+/// default, unless the node names `l`/`t` or `r`/`b`. `list1`'s
+/// `parentLin` row is the case that proves centring is not universal: it
+/// is 75% full and PowerPoint leaves the right quarter empty, honouring
+/// its `horzAlign="l"`.
 ///
-/// Any leftover is centered, ECMA's own `vertAlign`/`horzAlign` default,
-/// unless the node names `l`/`t` (start) or `r`/`b` (end).
+/// **Across the axis**, a child takes its own constraint on the other
+/// dimension, or the parent's full extent when it declares none, and is
+/// centred in whatever is left over.
 fn layout_linear(
     layout_tree: &RawTree,
     nodes: &[PresNode],
@@ -647,50 +707,48 @@ fn layout_linear(
         Axis::Horizontal => (parent_box.2, parent_box.3),
         Axis::Vertical => (parent_box.3, parent_box.2),
     };
+    let names: Vec<&str> = kids.iter().map(|&k| nodes[k].pres_name.as_str()).collect();
 
-    // Each child's along-axis size, split into the part that is already
-    // in EMU and the part that is a multiple of the unresolved font size.
-    let along: Vec<(i64, f64)> = kids
-        .iter()
-        .map(|&k| natural_size_along(layout_tree, &nodes[k].pres_name, axis, parent_box, 4))
-        .collect();
-    let fixed: i64 = along.iter().map(|&(f, _)| f).sum();
-    let font_fact: f64 = along.iter().map(|&(_, c)| c).sum();
-
-    // **`primFontSz` is resolved once per diagram, not once per node.**
-    // The node that resolves it is the first `lin` whose own children's
-    // along-axis sizes reference it — `list1`'s root, whose three row
-    // heights are all multiples of it — and every node below then uses
-    // that same value. Solving it locally instead would give `list1`'s
-    // `parentLin` row, whose two children are pure `w` fractions and
-    // reference no font size at all, a resolved size of zero, and the
-    // rounded rectangle inside it (`h = 0.82 * primFontSz`) would come
-    // out zero-height and paint nothing at all.
-    let font_emu = if inherited_font_emu > 0 {
-        inherited_font_emu
-    } else {
-        solve_font_emu(
-            extent,
-            fixed,
-            font_fact,
-            geometry_prim_font_sz(layout_tree).unwrap_or(0.0),
-        )
+    let along = |font_emu: i64| -> Vec<i64> {
+        names
+            .iter()
+            .map(|n| {
+                resolved_extent(layout_tree, n, axis.size_kind(), parent_box, font_emu, 5)
+                    .unwrap_or(0)
+            })
+            .collect()
     };
-    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-    let mut sizes: Vec<i64> = along
-        .iter()
-        .map(|&(f, c)| f + (c * font_emu as f64).round() as i64)
-        .collect();
 
-    // Overflow (and only overflow) is absorbed proportionally.
+    let mut font_emu = inherited_font_emu;
+    let mut sizes = along(font_emu);
+    if sizes.iter().sum::<i64>() > extent && font_emu > 0 {
+        // The stack is affine in `primFontSz` -- every size on the axis is
+        // either a fraction of the parent (constant in it) or a multiple
+        // of it -- so evaluating the whole stack at the declared size and
+        // again at zero recovers the two coefficients without a second,
+        // parallel implementation of the same arithmetic.
+        let zero: i64 = along(0).iter().sum();
+        #[allow(clippy::cast_precision_loss)]
+        let declared_units = font_emu as f64 / FONT_UNIT_EMU;
+        #[allow(clippy::cast_precision_loss)]
+        let fact = (sizes.iter().sum::<i64>() - zero) as f64 / font_emu as f64;
+        let solved = solve_font_emu(extent, zero, fact, declared_units);
+        if solved > 0 {
+            font_emu = solved;
+            sizes = along(font_emu);
+        }
+    }
+
+    // Overflow that shrinking the font could not absorb -- because
+    // nothing on this axis references it -- is taken proportionally.
     let total: i64 = sizes.iter().sum();
     if total > extent && total > 0 {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+        #[allow(clippy::cast_precision_loss)]
         let scale = extent as f64 / total as f64;
-        for s in &mut sizes {
+        for size in &mut sizes {
             #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
             {
-                *s = (*s as f64 * scale).round() as i64;
+                *size = (*size as f64 * scale).round() as i64;
             }
         }
     }
@@ -704,31 +762,319 @@ fn layout_linear(
     };
 
     let mut boxes = Vec::with_capacity(kids.len());
-    for (&k, &size) in kids.iter().zip(sizes.iter()) {
-        // The CROSS-axis size is that child's own constraint on the other
-        // dimension, defaulting to the parent's full extent — ECMA's own
-        // default, and what `list1`'s `childText` (`w="1.0 * w"`) and its
-        // unconstrained `negativeSpace` both land on.
-        let (cross_fixed, cross_fact) = natural_size_along(
-            layout_tree,
-            &nodes[k].pres_name,
-            axis.other(),
-            parent_box,
-            4,
-        );
-        #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-        let cross_size = if cross_fixed == 0 && cross_fact == 0.0 {
-            cross
-        } else {
-            cross_fixed + (cross_fact * font_emu as f64).round() as i64
+    for (name, &size) in names.iter().zip(sizes.iter()) {
+        // The child's size ALONG the axis is already settled, so hand it
+        // over rather than letting the constraints re-derive it; see
+        // `resolved_extent_in`.
+        let own = match axis {
+            Axis::Horizontal => (0, 0, size, cross),
+            Axis::Vertical => (0, 0, cross, size),
         };
+        let cross_size = resolved_extent_in(
+            layout_tree,
+            name,
+            axis.other().size_kind(),
+            parent_box,
+            Some(own),
+            font_emu,
+            5,
+        )
+        .unwrap_or(cross);
+        let cross_off = (cross - cross_size) / 2;
         boxes.push(match axis {
-            Axis::Horizontal => (parent_box.0 + cursor, parent_box.1, size, cross_size),
-            Axis::Vertical => (parent_box.0, parent_box.1 + cursor, cross_size, size),
+            Axis::Horizontal => (
+                parent_box.0 + cursor,
+                parent_box.1 + cross_off,
+                size,
+                cross_size,
+            ),
+            Axis::Vertical => (
+                parent_box.0 + cross_off,
+                parent_box.1 + cursor,
+                cross_size,
+                size,
+            ),
         });
         cursor += size;
     }
     (boxes, font_emu)
+}
+
+/// The `composite` algorithm: every child placed independently inside
+/// `parent_box` by its own `l`/`t`/`w`/`h` constraints.
+///
+/// Nothing here is distributed, but the constraints may point at each
+/// other: `hList1`'s body band takes its width from `w(parTx)` and its top
+/// edge from `h(parTx)`, so it starts exactly where the header ends.
+/// [`resolved_extent`] follows those references.
+fn layout_composite(
+    layout_tree: &RawTree,
+    nodes: &[PresNode],
+    parent_box: Box4,
+    kids: &[usize],
+    font_emu: i64,
+) -> Vec<Box4> {
+    kids.iter()
+        .map(|&k| {
+            let name = nodes[k].pres_name.as_str();
+            let at = |kind: ConstrKind, dflt: i64| {
+                resolved_extent(layout_tree, name, kind, parent_box, font_emu, 5).unwrap_or(dflt)
+            };
+            (
+                parent_box.0 + at(ConstrKind::Left, 0),
+                parent_box.1 + at(ConstrKind::Top, 0),
+                at(ConstrKind::Width, parent_box.2),
+                at(ConstrKind::Height, parent_box.3),
+            )
+        })
+        .collect()
+}
+
+/// One layout node's resolved `w`/`h`/`t`/`l`, in EMU, against
+/// `parent_box`.
+///
+/// `None` means the layout declares nothing this module can resolve for
+/// that quantity, and each caller supplies its own default -- the parent's
+/// full extent for a size, zero for an offset, both ECMA's.
+///
+/// The value is the node's own un-`op`'d constraint, then narrowed by any
+/// `lte`/`gte` bound whose reference **also** resolves; see
+/// [`constraints_in`] for why that qualification is the load-bearing part.
+/// A node that declares no size at all, or declares `val="INF"`, takes its
+/// own content's size instead ([`content_extent`]).
+fn resolved_extent(
+    layout_tree: &RawTree,
+    name: &str,
+    kind: ConstrKind,
+    parent_box: Box4,
+    font_emu: i64,
+    depth: u8,
+) -> Option<i64> {
+    resolved_extent_in(layout_tree, name, kind, parent_box, None, font_emu, depth)
+}
+
+/// [`resolved_extent`] with the node's OWN box supplied rather than
+/// re-derived from its constraints.
+///
+/// The caller that needs this is a `lin` sizing a child across its axis:
+/// by then the child's size ALONG the axis is already known, and it is not
+/// the number its own constraint would give. `hList1`'s columns declare
+/// `w = 1.0 * w` and end up a third of that after the row is distributed,
+/// and the header band inside each one is bounded by `0.4 * w` of the
+/// column -- so re-deriving the width from the constraint bounds it at
+/// 0.4 of the whole frame instead, and the header comes out 196px rather
+/// than 84.
+fn resolved_extent_in(
+    layout_tree: &RawTree,
+    name: &str,
+    kind: ConstrKind,
+    parent_box: Box4,
+    own_box: Option<Box4>,
+    font_emu: i64,
+    depth: u8,
+) -> Option<i64> {
+    if depth == 0 {
+        return None;
+    }
+    // **A presentation node whose layout node does not exist contributes
+    // nothing.** `data1.xml` is a cache of a previous layout run, and
+    // `lo_sd_smartart-linear-rule-vert.pptx` is a file whose two caches
+    // disagree: its presentation tree still carries two
+    // `spaceBetweenRectangles` points, but the `dgm:forEach` that creates
+    // that node is *commented out* of the same file's `layout1.xml` --
+    // while the root's `h for="ch" forName="spaceBetweenRectangles"
+    // fact="0.15"` constraint is still there, orphaned. PowerPoint runs
+    // the layout definition, so it draws no gap, and its export shows the
+    // three rows at a uniform pitch with none. Honouring the orphaned
+    // constraint instead would add `0.3 * primFontSz` of empty space and
+    // move every row by up to 10px.
+    layout_node_by_name(layout_tree, name)?;
+    let cs = node_constraints(layout_tree, name);
+    let eval = |size: &Size| -> Option<i64> {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+        match size {
+            Size::Frac { dim, fact } => {
+                let base = match dim {
+                    RefDim::Width => parent_box.2,
+                    RefDim::Height => parent_box.3,
+                };
+                Some((base as f64 * fact).round() as i64)
+            }
+            Size::SelfFrac { dim, fact } => {
+                let own = match (own_box, dim) {
+                    (Some(b), RefDim::Width) => b.2,
+                    (Some(b), RefDim::Height) => b.3,
+                    (None, dim) => resolved_extent(
+                        layout_tree,
+                        name,
+                        match dim {
+                            RefDim::Width => ConstrKind::Width,
+                            RefDim::Height => ConstrKind::Height,
+                        },
+                        parent_box,
+                        font_emu,
+                        depth - 1,
+                    )?,
+                };
+                Some((own as f64 * fact).round() as i64)
+            }
+            Size::Sibling { of, kind: k, fact } => {
+                let v = resolved_extent(layout_tree, of, *k, parent_box, font_emu, depth - 1)?;
+                Some((v as f64 * fact).round() as i64)
+            }
+            Size::Font { fact } => Some((fact * font_emu as f64).round() as i64),
+            Size::Inf => None,
+        }
+    };
+
+    let mut base = cs
+        .iter()
+        .find(|c| c.kind == kind && c.op.is_none())
+        .and_then(|c| eval(&c.size));
+    // **A `dgm:rule` on this quantity releases the constraint, and the
+    // node takes its own content's size instead.** `hList1`'s `composite`
+    // is constrained to the frame's full height and carries
+    // `<dgm:rule type="h" val="INF"/>`; PowerPoint draws its columns at
+    // their content height -- header plus body, 387px of a 462px frame --
+    // and centres them, which is exactly what its export of
+    // `lo_sd_fill-color-list.pptx` shows, with 38px of white above the
+    // first band and 37px below the last.
+    //
+    // A node with no layout children of its own has no content size, so
+    // this changes nothing for the leaves that also carry the rule
+    // (`hList1`'s two bands, `list1`'s `childText`): they keep their
+    // declared size. What it does NOT model is a leaf growing to fit its
+    // own text, which is how the same layout's columns fill the frame in
+    // `poi_customGeo.pptx`; that file ships a drawing part and never
+    // reaches this module, and no fixture that does reach it has text in
+    // a rule-released box.
+    if base.is_none() || node_rule_releases(layout_tree, name, kind) {
+        if matches!(kind, ConstrKind::Width | ConstrKind::Height) {
+            // A node's children are placed inside ITS box, not its
+            // parent's, so that is the box their own fractions are of.
+            // The dimension being measured is the one that is not known
+            // yet; the parent's stands in for it, which no constraint in
+            // either layout consults.
+            let own = own_box.unwrap_or((
+                0,
+                0,
+                resolved_extent(layout_tree, name, ConstrKind::Width, parent_box, font_emu, depth - 1)
+                    .unwrap_or(parent_box.2),
+                resolved_extent(layout_tree, name, ConstrKind::Height, parent_box, font_emu, depth - 1)
+                    .unwrap_or(parent_box.3),
+            ));
+            if let Some(content) = content_extent(layout_tree, name, kind, own, font_emu, depth - 1)
+            {
+                base = Some(content);
+            }
+        }
+    }
+    let mut value = base?;
+    // **A bound applies only when it references this node's OWN other
+    // dimension.** A bound that reaches outside the node needs the solved
+    // system this module does not build, and PowerPoint's own exports show
+    // that ignoring those is right rather than merely convenient:
+    // `list1`'s `negativeSpace` is bounded by `-0.82 * h(parentText)`, a
+    // reference into a sibling's subtree, and the plain `-0.41 *
+    // primFontSz` is what gets drawn -- every rounded rectangle's vertical
+    // centre lands on the top edge of the outlined box below it, on all
+    // three rows to within half a pixel, which is only true at -0.41.
+    // `hList1`'s `parTx` is bounded by `h <= 0.4 * w`, its own width, and
+    // that bound IS what sets its height.
+    for c in cs.iter().filter(|c| c.kind == kind) {
+        if !matches!(c.size, Size::SelfFrac { .. }) {
+            continue;
+        }
+        let (Some(op), Some(bound)) = (c.op, eval(&c.size)) else {
+            continue;
+        };
+        value = match op {
+            Op::Lte => value.min(bound),
+            Op::Gte => value.max(bound),
+        };
+    }
+    Some(value)
+}
+
+/// Whether the node's own `dgm:ruleLst` carries a `dgm:rule` for this
+/// quantity — ECMA's "this constraint may be relaxed".
+fn node_rule_releases(layout_tree: &RawTree, name: &str, kind: ConstrKind) -> bool {
+    let want: &[u8] = match kind {
+        ConstrKind::Width => b"w",
+        ConstrKind::Height => b"h",
+        ConstrKind::Top => b"t",
+        ConstrKind::Left => b"l",
+    };
+    let Some(node) = layout_node_by_name(layout_tree, name) else {
+        return false;
+    };
+    let Some(list) = direct_child_by_local(layout_tree, node, b"ruleLst") else {
+        return false;
+    };
+    let RawKind::Element { children, .. } = &layout_tree.node(list).kind else {
+        return false;
+    };
+    children.iter().any(|&c| {
+        let RawKind::Element { name: n, .. } = &layout_tree.node(c).kind else {
+            return false;
+        };
+        local_tag(n) == b"rule"
+            && element_attr_utf8(layout_tree, c, b"type").as_deref()
+                == std::str::from_utf8(want).ok()
+    })
+}
+
+/// The size a node's own children need along one axis -- what `val="INF"`,
+/// and an absent constraint, resolve to.
+///
+/// A `lin` measured along its own stacking axis sums its children;
+/// anything else takes the furthest child edge, offset included. `list1`'s
+/// `parentLin` resolves through the first to its one rounded rectangle's
+/// `0.82 * primFontSz`; `hList1`'s `composite` resolves through the second
+/// to its header plus its body, which is what makes that layout's columns
+/// shrink-wrap and sit centred in a frame taller than they are.
+fn content_extent(
+    layout_tree: &RawTree,
+    name: &str,
+    kind: ConstrKind,
+    own_box: Box4,
+    font_emu: i64,
+    depth: u8,
+) -> Option<i64> {
+    if depth == 0 {
+        return None;
+    }
+    let node = layout_node_by_name(layout_tree, name)?;
+    let kids = child_layout_node_names(layout_tree, node);
+    if kids.is_empty() {
+        return None;
+    }
+    let axis = match kind {
+        ConstrKind::Width => Axis::Horizontal,
+        _ => Axis::Vertical,
+    };
+    let offset_kind = match kind {
+        ConstrKind::Width => ConstrKind::Left,
+        _ => ConstrKind::Top,
+    };
+    let sum = layout_alg(layout_tree, name) == Some(Alg::Linear)
+        && linear_axis(layout_tree, name) == axis;
+    let mut acc = 0i64;
+    let mut any = false;
+    for kid in kids {
+        let Some(size) = resolved_extent(layout_tree, &kid, kind, own_box, font_emu, depth) else {
+            continue;
+        };
+        any = true;
+        if sum {
+            acc += size;
+        } else {
+            let off = resolved_extent(layout_tree, &kid, offset_kind, own_box, font_emu, depth)
+                .unwrap_or(0);
+            acc = acc.max(off + size);
+        }
+    }
+    any.then_some(acc)
 }
 
 /// **One `primFontSz` unit is 36000 EMU — one millimetre — when a
@@ -826,111 +1172,13 @@ fn geometry_prim_font_sz(layout_tree: &RawTree) -> Option<f64> {
     prim_font_sz_anywhere(layout_tree, &of)
 }
 
-/// One node's size along `axis`, as `(emu, primFontSz multiplier)`.
-///
-/// `(0, 0.0)` means the node declares no size on that axis at all, which
-/// the callers read as "take the default" — the parent's full extent on
-/// the cross axis, zero along a `lin`.
-///
-/// `val="INF"` ([`Size::Inf`]) means "as big as this node's own content",
-/// and is resolved by recursing: a `lin` measured along its own stacking
-/// axis sums its children, anything else takes the largest. `list1`'s
-/// `parentLin` is the only node in either supported layout that uses it,
-/// and it resolves through this to its one rounded rectangle's own
-/// `0.82 * primFontSz`.
-fn natural_size_along(
-    layout_tree: &RawTree,
-    name: &str,
-    axis: Axis,
-    parent_box: Box4,
-    depth: u8,
-) -> (i64, f64) {
-    // **A presentation node whose layout node does not exist contributes
-    // nothing.** `data1.xml` is a cache of a previous layout run, and
-    // `lo_sd_smartart-linear-rule-vert.pptx` is a file whose two caches
-    // disagree: its presentation tree still carries two
-    // `spaceBetweenRectangles` points, but the `dgm:forEach` that creates
-    // that node is *commented out* of the same file's `layout1.xml` —
-    // while the root's `h for="ch" forName="spaceBetweenRectangles"
-    // fact="0.15"` constraint is still there, orphaned. PowerPoint runs
-    // the layout definition, so it draws no gap, and its export shows the
-    // three rows at a uniform pitch with none. Honoring the orphaned
-    // constraint instead would add 0.3 * primFontSz of empty space and
-    // move every row by up to 10px.
-    if layout_node_by_name(layout_tree, name).is_none() {
-        return (0, 0.0);
-    }
-    let want = match axis {
-        Axis::Horizontal => ConstrKind::Width,
-        Axis::Vertical => ConstrKind::Height,
-    };
-    let declared = node_constraints(layout_tree, name)
-        .into_iter()
-        .find(|c| c.kind == want)
-        .map(|c| c.size);
-    match declared {
-        Some(Size::Frac { dim, fact }) => {
-            let base = match dim {
-                RefDim::Width => parent_box.2,
-                RefDim::Height => parent_box.3,
-            };
-            #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-            ((base as f64 * fact).round() as i64, 0.0)
-        }
-        Some(Size::Font { fact }) => (0, fact),
-        Some(Size::Inf) | None if depth > 0 => {
-            let Some(node) = layout_node_by_name(layout_tree, name) else {
-                return (0, 0.0);
-            };
-            let kids = child_layout_node_names(layout_tree, node);
-            if kids.is_empty() {
-                return (0, 0.0);
-            }
-            let sum_axis = layout_alg(layout_tree, name) == Some(Alg::Linear)
-                && linear_axis(layout_tree, name) == axis;
-            let mut acc = (0i64, 0f64);
-            for kid in kids {
-                let s = natural_size_along(layout_tree, &kid, axis, parent_box, depth - 1);
-                if sum_axis {
-                    acc = (acc.0 + s.0, acc.1 + s.1);
-                } else if (s.1, s.0) > (acc.1, acc.0) {
-                    acc = s;
-                }
-            }
-            acc
-        }
-        _ => (0, 0.0),
-    }
-}
-
-/// `parent_box` narrowed by one child's own constraint set. An absent
-/// constraint takes ECMA's own default: full width, full height, flush to
-/// the parent's top-left.
-///
-/// Only [`Size::Frac`] constraints are applied here: this is the
-/// `composite` path, and neither supported layout gives a `composite`
-/// child a font-relative or `INF` size.
-fn apply_constraints(parent_box: Box4, cs: &[Constr]) -> Box4 {
-    let (px, py, pw, ph) = parent_box;
-    let (mut w, mut h, mut t, mut l) = (pw, ph, 0i64, 0i64);
-    for c in cs {
-        let Size::Frac { dim, fact } = c.size else {
-            continue;
-        };
-        let base = match dim {
-            RefDim::Width => pw,
-            RefDim::Height => ph,
-        };
-        #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-        let v = (base as f64 * fact).round() as i64;
-        match c.kind {
-            ConstrKind::Width => w = v,
-            ConstrKind::Height => h = v,
-            ConstrKind::Top => t = v,
-            ConstrKind::Left => l = v,
-        }
-    }
-    (px + l, py + t, w, h)
+/// [`geometry_prim_font_sz`] as a length in EMU, or `0` when this layout's
+/// geometry never references a font size — `hList3`'s case, where the
+/// value is never consulted.
+fn geometry_prim_font_sz_emu(layout_tree: &RawTree) -> i64 {
+    #[allow(clippy::cast_possible_truncation)]
+    geometry_prim_font_sz(layout_tree)
+        .map_or(0, |units| (units * FONT_UNIT_EMU).round() as i64)
 }
 
 /// Find `<dgm:layoutNode name="{name}">` anywhere in the layout
@@ -976,26 +1224,6 @@ fn layout_alg(layout_tree: &RawTree, name: &str) -> Option<Alg> {
     }
 }
 
-/// The constraints `parent`'s own `dgm:constrLst` declares *for* the child
-/// named `child` — every `<dgm:constr for="ch" forName="{child}">` whose
-/// `@type` and `@refType` this module models.
-///
-/// A constraint form outside that set is skipped rather than refused:
-/// `hList3`'s `primFontSz` entries live in these same lists and are read
-/// separately by [`fit_font_size_centipt`], so treating an unmodelled
-/// *geometry* constraint as fatal would refuse the layout this module
-/// exists to draw. What is genuinely unmodelled — a whole algorithm — is
-/// caught by [`layout_alg`] instead.
-fn child_constraints(layout_tree: &RawTree, parent: &str, child: &str) -> Vec<Constr> {
-    let Some(node) = layout_node_by_name(layout_tree, parent) else {
-        return Vec::new();
-    };
-    let Some(list) = direct_child_by_local(layout_tree, node, b"constrLst") else {
-        return Vec::new();
-    };
-    constraints_in(layout_tree, list, child)
-}
-
 /// Every geometry constraint the whole layout definition declares *for*
 /// the node named `name`, wherever it is declared.
 ///
@@ -1028,7 +1256,7 @@ fn node_constraints(layout_tree: &RawTree, name: &str) -> Vec<Constr> {
             return;
         };
         if local_tag(elem) == b"constrLst" {
-            out.extend(constraints_in(tree, node, name));
+            out.extend(constraints_in(tree, node, Some(name)));
             return;
         }
         for &c in children {
@@ -1037,67 +1265,141 @@ fn node_constraints(layout_tree: &RawTree, name: &str) -> Vec<Constr> {
     }
     let mut out = Vec::new();
     walk(layout_tree, layout_tree.root_index(), name, &mut out);
+    // Plus whatever the node declares about ITSELF. `hList1`'s `parTx`
+    // carries its whole height rule (`h <= 0.4 * w`) in its own list and
+    // nowhere else, and reading only ancestors misses it entirely.
+    if let Some(node) = layout_node_by_name(layout_tree, name) {
+        if let Some(list) = direct_child_by_local(layout_tree, node, b"constrLst") {
+            out.extend(constraints_in(layout_tree, list, None));
+        }
+    }
     out
 }
 
-/// The modelled `<dgm:constr>` children of one `dgm:constrLst` that name
-/// `child` through `for="ch"`/`for="des"`.
+/// The modelled `<dgm:constr>` children of one `dgm:constrLst`: those that
+/// name `child` through `for="ch"`/`for="des"`, or — when `child` is
+/// `None` — those a node declares about itself, with neither attribute.
 ///
-/// **A constraint carrying an `@op` is skipped.** `op="lte"`/`"gte"`/
-/// `"equ"` turn a constraint into an inequality over the solved system,
-/// and this module solves no system. Skipping is what PowerPoint's own
-/// export of `list1` shows to be right *there*: that layout gives
-/// `negativeSpace` a plain `h = -0.41 * primFontSz` and then two `op`
-/// entries pinning it to `-0.82 * h(parentText)`, i.e. `-0.6724 *
-/// primFontSz`. The plain value is the one PowerPoint draws — every
-/// rounded rectangle's vertical CENTRE lands exactly on the top edge of
-/// the outlined box below it, which is `h + (-0.41/0.82) * h = h/2`, on
-/// all three rows to within half a pixel. The `op` reading would put it a
-/// third of the way down instead.
-fn constraints_in(layout_tree: &RawTree, list: usize, child: &str) -> Vec<Constr> {
+/// `op="lte"`/`"gte"` are kept as bounds and applied by
+/// [`resolved_extent`], **but only when the bound's own reference
+/// resolves.** That distinction is what PowerPoint's exports show to be
+/// the right one, on both supported layouts at once:
+///
+///   - `hList1`'s `parTx` is bounded by `h <= 0.4 * w`, a reference to its
+///     OWN width, and that bound is what sets its height — 84px against a
+///     211.6px column in PowerPoint's export, and 42px against 105.8 when
+///     the frame's width is halved in a rewritten copy.
+///   - `list1`'s `negativeSpace` is bounded by `h <= -0.82 * h(parentText)`
+///     — a reference into a *sibling's* subtree, which is not resolvable
+///     when the space is being sized. PowerPoint ignores it: its plain
+///     `h = -0.41 * primFontSz` is what gets drawn, visible as every
+///     rounded rectangle's vertical CENTRE landing on the top edge of the
+///     outlined box below it, on all three rows to within half a pixel.
+///     Applying the bound would put it a third of the way down instead.
+fn constraints_in(
+    layout_tree: &RawTree,
+    list: usize,
+    child: Option<&str>,
+) -> Vec<Constr> {
     let RawKind::Element { children, .. } = &layout_tree.node(list).kind else {
         return Vec::new();
     };
     let mut out = Vec::new();
     for &c in children {
-        if !matches!(
-            element_attr_utf8(layout_tree, c, b"for").as_deref(),
-            Some("ch" | "des")
-        ) || element_attr_utf8(layout_tree, c, b"forName").as_deref() != Some(child)
-        {
-            continue;
+        let for_attr = element_attr_utf8(layout_tree, c, b"for");
+        let for_name = element_attr_utf8(layout_tree, c, b"forName");
+        match child {
+            // A constraint an ancestor declares ABOUT a named descendant.
+            Some(name) => {
+                if !matches!(for_attr.as_deref(), Some("ch" | "des"))
+                    || for_name.as_deref() != Some(name)
+                {
+                    continue;
+                }
+            }
+            // A constraint a node declares about ITSELF: no `for`, no
+            // `forName`. `hList1`'s `parTx` carries its whole height rule
+            // this way and nowhere else.
+            None => {
+                if for_attr.is_some() || for_name.is_some() {
+                    continue;
+                }
+            }
         }
-        if element_attr_utf8(layout_tree, c, b"op").is_some() {
-            continue;
-        }
-        let Some(kind) = element_attr_utf8(layout_tree, c, b"type").and_then(|t| match t.as_str() {
-            "w" => Some(ConstrKind::Width),
-            "h" => Some(ConstrKind::Height),
-            "t" => Some(ConstrKind::Top),
-            "l" => Some(ConstrKind::Left),
+        let op = match element_attr_utf8(layout_tree, c, b"op").as_deref() {
+            Some("lte") => Some(Op::Lte),
+            Some("gte") => Some(Op::Gte),
+            // `equ` is an equality, so it assigns like a bare constraint.
             _ => None,
-        }) else {
+        };
+        let Some(kind) = element_attr_utf8(layout_tree, c, b"type").and_then(constr_kind) else {
             continue;
         };
         let fact = element_attr_utf8(layout_tree, c, b"fact")
             .and_then(|f| f.parse::<f64>().ok())
             .unwrap_or(1.0);
-        let size = match element_attr_utf8(layout_tree, c, b"refType").as_deref() {
-            Some("w") => Size::Frac {
+        let ref_type = element_attr_utf8(layout_tree, c, b"refType");
+        let ref_for_name = element_attr_utf8(layout_tree, c, b"refForName");
+        let size = match ref_type.as_deref() {
+            // A `refFor`/`refForName` beside `refType="primFontSz"` says
+            // WHICH node's font size, not whose box -- and every geometry
+            // constraint in both `list1` and `hList1` carries one, so
+            // treating it as a box reference drops all of them and every
+            // row comes out zero-high. Which node it names is resolved
+            // once for the whole diagram; see `geometry_prim_font_sz`.
+            Some("primFontSz") => Size::Font { fact },
+            // A `refFor`/`refForName` beside a geometry `refType` DOES
+            // retarget the reference at another named node. Reading it as
+            // a plain fraction of the parent instead is not a small error:
+            // `list1` bounds its negative space by `-0.82 * h(parentText)`,
+            // and taking that as -0.82 of the whole frame drives the row
+            // cursor backwards and stacks all three rows on top of each
+            // other.
+            Some(t) if ref_for_name.is_some() => {
+                let (Some(of), Some(k)) = (ref_for_name, constr_kind(t.to_owned())) else {
+                    continue;
+                };
+                Size::Sibling { of, kind: k, fact }
+            }
+            // Otherwise a fraction of a box: the DECLARING node's, which
+            // for a constraint an ancestor writes about a descendant is
+            // the parent, and for one a node writes about itself is its
+            // own.
+            Some("w") if child.is_some() => Size::Frac {
                 dim: RefDim::Width,
                 fact,
             },
-            Some("h") => Size::Frac {
+            Some("h") if child.is_some() => Size::Frac {
                 dim: RefDim::Height,
                 fact,
             },
-            Some("primFontSz") => Size::Font { fact },
+            Some("w") => Size::SelfFrac {
+                dim: RefDim::Width,
+                fact,
+            },
+            Some("h") => Size::SelfFrac {
+                dim: RefDim::Height,
+                fact,
+            },
             _ if element_attr_utf8(layout_tree, c, b"val").as_deref() == Some("INF") => Size::Inf,
             _ => continue,
         };
-        out.push(Constr { kind, size });
+        out.push(Constr { kind, size, op });
     }
     out
+}
+
+/// `dgm:constr@type`/`@refType` -> the four geometry quantities this
+/// module models. `None` for `primFontSz`, `secFontSz`, the six margin
+/// types and everything else, which are read elsewhere or not at all.
+fn constr_kind(t: String) -> Option<ConstrKind> {
+    match t.as_str() {
+        "w" => Some(ConstrKind::Width),
+        "h" => Some(ConstrKind::Height),
+        "t" => Some(ConstrKind::Top),
+        "l" => Some(ConstrKind::Left),
+        _ => None,
+    }
 }
 
 /// The `dgm:layoutNode@name` of every layout node directly under `node`,
@@ -1328,17 +1630,21 @@ fn find_prim_font_sz_constr(tree: &RawTree, node: usize, for_name: &str) -> Opti
 /// [`resolve_scheme_color_name`] + [`apply_color_transforms`] chain every
 /// other color in this engine goes through.
 ///
-/// Only the list's **first** entry is read. ECMA lets a color list cycle
-/// across siblings via `meth`/`presStyleIdx`, but every list this layout's
-/// own `colors1.xml` authors holds exactly one color with `meth="repeat"`,
-/// where every index resolves to that same single color — so the cycling
-/// machinery would be untested code. A list with two or more entries
-/// would need it; this returns the first, which is what `repeat` gives
-/// for index 0 and a disclosed narrowing for anything else.
+/// The entry is chosen by this shape's own `dgm:prSet@presStyleIdx`,
+/// wrapped modulo the list's length — ECMA's `meth="repeat"`, which is
+/// what all three supported layouts author. `hList3`'s and `list1`'s lists
+/// hold a single color, so every index lands on it and nothing changes;
+/// `hList1`'s hold five (accent2..accent6) and its three columns carry
+/// indices 0, 1 and 2, which is exactly the red/green/purple PowerPoint's
+/// own export shows. `meth="cycle"` and `meth="span"`, which interpolate
+/// across the list rather than repeating it, are **not** implemented and
+/// would resolve wrongly here; no layout on
+/// [`SUPPORTED_LAYOUT_URIS`] uses either.
 fn style_label_color(
     colors_tree: &RawTree,
     lbl: &str,
     list: &[u8],
+    idx: usize,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
 ) -> Option<ResolvedColor> {
@@ -1347,8 +1653,11 @@ fn style_label_color(
     let RawKind::Element { children, .. } = &colors_tree.node(lst).kind else {
         return None;
     };
-    let first = *children.first()?;
-    let span = colors_tree.bytes(colors_tree.node(first).span);
+    if children.is_empty() {
+        return None;
+    }
+    let pick = *children.get(idx % children.len())?;
+    let span = colors_tree.bytes(colors_tree.node(pick).span);
     resolve_color_span(std::str::from_utf8(span).ok()?, clr_map, scheme)
 }
 

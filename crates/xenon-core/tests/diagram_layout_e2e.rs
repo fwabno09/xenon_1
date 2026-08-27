@@ -424,3 +424,156 @@ fn real_world_lo_sd_smartart_linear_rule_vert_lays_out_list1_from_its_layout_def
         );
     }
 }
+
+/// The three column head colours of `lo_sd_fill-color-list.pptx`, read
+/// out of PowerPoint's own COM-exported 960x540 PNG at those pixels.
+///
+/// These are `accent2`, `accent3` and `accent4` untouched, and getting
+/// them means resolving `colors1.xml`'s five-entry `alignNode1` list
+/// against each column's own `dgm:prSet@presStyleIdx` (0, 1, 2). Reading
+/// only the list's first entry -- which is all `hList3` and `list1` ever
+/// need, since their lists hold one colour -- paints three red columns.
+const HLIST1_HEADS: &[(u32, u32, [u8; 3], &str)] = &[
+    (200, 140, [192, 80, 77], "column A head (accent2)"),
+    (450, 140, [155, 187, 89], "column B head (accent3)"),
+    (700, 140, [128, 100, 162], "column C head (accent4)"),
+];
+
+/// Points that must stay the slide's own white: the two gaps between
+/// columns, and outside the frame on all four sides.
+const HLIST1_WHITE: &[(u32, u32, &str)] = &[
+    (360, 300, "the gap between columns A and B"),
+    (600, 300, "the gap between columns B and C"),
+    (480, 80, "above the columns, inside the frame"),
+    (480, 520, "below the columns, inside the frame"),
+    (60, 270, "left of the frame"),
+    (900, 270, "right of the frame"),
+];
+
+/// `hList1` laid out from its own constraint list, pinned against
+/// PowerPoint.
+///
+/// `lo_sd_fill-color-list.pptx` ships **no `ppt/diagrams/drawing1.xml` at
+/// all** -- not even the empty shell the other two fixtures carry -- so
+/// this slide painted nothing and stood at `blur_abs` 29.966 with 0.00%
+/// of PowerPoint's own ink covered.
+///
+/// Three numbers decide the whole picture, and each is checked below at
+/// PowerPoint's own pixels:
+///
+///   - **Columns.** The root row gives each `composite` `w = 1.0 * w` and
+///     each `space` `0.14 * w(composite)`, i.e. 3.28 rows' worth for three
+///     columns, so the row overflows and is scaled to fit. That puts the
+///     column edges at x 132/346, 373/587 and 614/828.
+///   - **Head height.** `parTx` is `0.8 * primFontSz` bounded by
+///     `h <= 0.4 * w` **of its own column**, and at 65 the bound is what
+///     binds: 84px of a 211.6px column. Halving the frame's width in a
+///     rewritten copy moves it to 42px of 105.8, which is how that bound
+///     was identified rather than guessed at.
+///   - **Column height.** `0.4 * w + 1.22 * primFontSz` = 384px in a
+///     462px frame, so nothing shrinks, the column shrink-wraps to its own
+///     content (`dgm:rule type="h" val="INF"`) and the row centres it --
+///     leaving 38px of white above the first band and 37px below the last,
+///     which is exactly what PowerPoint's export shows.
+///
+/// **Two things are deliberately not pinned, both measured rather than
+/// assumed.** The bodies' fill is 9 levels lighter here than in
+/// PowerPoint's export (this engine 234,213,213 against 225,204,204 on
+/// column A) -- that is the shared `a:tint`+`a:alpha` chain, not this
+/// layout, and LibreOffice misses the same value in the same direction
+/// (232,208,207). And PowerPoint draws a soft drop shadow down the right
+/// and bottom of every column, worth 21.5% of this fixture's remaining
+/// pixel error; that is `dgm:scene3d`/`sp3d`, a subsystem this module
+/// does not reach into.
+#[test]
+fn real_world_lo_sd_fill_color_list_lays_out_hlist1_from_its_layout_definition() {
+    let Some(pptx_bytes) = test_examples_pptx_or_skip("lo_sd_fill-color-list.pptx") else {
+        return;
+    };
+    let png_bytes =
+        render_slide_png_with_theme(&pptx_bytes, "/ppt/slides/slide1.xml", SCALE_FX_ONE)
+            .expect("renders");
+    let (width, height, pixels) = decode_png(&png_bytes);
+    assert_eq!(
+        (width, height),
+        (960, 540),
+        "16:9 slide at scale 1.0 per its own sldSz -- the sample coordinates below \
+         are in this exact device grid and are meaningless in any other"
+    );
+    let px = |x: u32, y: u32| -> [u8; 3] {
+        let i = ((y * width + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2]]
+    };
+
+    for &(x, y, expected, label) in HLIST1_HEADS {
+        assert_eq!(
+            px(x, y),
+            expected,
+            "({x}, {y}) {label}: PowerPoint's own export reads {expected:?} there. \
+             Plain white means the diagram resolved no shapes at all -- this deck \
+             ships no drawing part whatsoever, so every column exists only if \
+             diagram_layout::synthesize_diagram_shapes laid it out. Three columns \
+             of the SAME colour means the presStyleIdx colour cycle was not read."
+        );
+    }
+    for &(x, y, label) in HLIST1_WHITE {
+        assert_eq!(
+            px(x, y),
+            [255, 255, 255],
+            "({x}, {y}) {label}: must stay the slide's own white"
+        );
+    }
+
+    // Per column, in a strip clear of its centred glyph: the head band's
+    // own top and bottom rows, and the body band's bottom. PowerPoint's
+    // export reads 104, 187 and 490 for all three columns.
+    //
+    // The head's bottom row is the load-bearing one: it is the `0.4 * w`
+    // bound, and without it the band is `0.8 * primFontSz` -- 196px, more
+    // than twice as tall.
+    for &(x, head, label) in &[
+        (150u32, [192u8, 80, 77], "column A"),
+        (400, [155, 187, 89], "column B"),
+        (650, [128, 100, 162], "column C"),
+    ] {
+        let is_head = |y: u32| {
+            let got = px(x, y);
+            got.iter()
+                .zip(head.iter())
+                .all(|(a, b)| a.abs_diff(*b) <= 8)
+        };
+        let rows: Vec<u32> = (0..height).filter(|&y| is_head(y)).collect();
+        assert!(
+            !rows.is_empty(),
+            "{label}: no head band at all in the column strip at x={x}"
+        );
+        let (top, bottom) = (rows[0], rows[rows.len() - 1]);
+        assert!(
+            top.abs_diff(104) <= 2 && bottom.abs_diff(187) <= 2,
+            "{label}: head band spans y {top}..{bottom}; PowerPoint's own export \
+             spans 104..187. The top is the row's own vertical centring of a \
+             shrink-wrapped column; the bottom is the `h <= 0.4 * w` bound."
+        );
+        // The body's last row, at a tolerance tight enough to exclude
+        // PowerPoint's own drop shadow (a neutral grey 14 away from these
+        // pale fills, which this engine does not draw at all).
+        let body_last = (300..height)
+            .filter(|&y| {
+                let got = px(x, y);
+                got != [255, 255, 255]
+                    && got.iter().all(|c| *c > 150)
+                    && got
+                        .iter()
+                        .zip(px(x, 300).iter())
+                        .all(|(a, b)| a.abs_diff(*b) <= 10)
+            })
+            .next_back();
+        let body_last = body_last.unwrap_or_else(|| panic!("{label}: no body band"));
+        assert!(
+            body_last.abs_diff(490) <= 3,
+            "{label}: body band ends at y {body_last}; PowerPoint's own export ends \
+             at 490. That edge is `0.4 * w + 1.22 * primFontSz` from the column's \
+             own top."
+        );
+    }
+}
