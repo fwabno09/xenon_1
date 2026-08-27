@@ -23,4 +23,5 @@ pub mod placeholder;
 pub mod raster;
 pub mod render;
 pub mod scene;
+pub mod warp;
 pub mod wmf;

@@ -2262,6 +2262,12 @@ fn resolve_slide_render_inputs(
             &paragraph_bullets,
             &scene,
         );
+    // WordArt: a `a:prstTxWarp` body's own runs are laid out
+    // normally above and then re-based onto the shape box here --
+    // see `apply_text_warps`' own doc comment for why this is a
+    // pass over the finished runs rather than a branch inside
+    // `build_glyph_runs`.
+    apply_text_warps(&mut glyph_runs, &text_insets, &scene);
     // Table cells: brand-new synthetic shapes/strokes/glyph runs, appended
     // (never replacing anything already resolved above) -- see
     // `table_cell_paint_additions`'s own doc comment for the exact v1
@@ -2788,6 +2794,7 @@ fn table_cell_paint_additions(
                         glyph_runs.push((
                             cell_id,
                             GlyphRunPaint {
+                                warp: None,
                                 line_index,
                                 sz_centipt,
                                 color: Rgba8::BLACK,
@@ -3206,6 +3213,7 @@ fn diagram_shape_glyph_runs(
             out.push((
                 id,
                 GlyphRunPaint {
+                    warp: None,
                     line_index,
                     sz_centipt,
                     color: text_color,
@@ -3508,6 +3516,99 @@ fn run_font_bytes(typeface: Option<&str>, family: FontFamily, bold: bool, italic
 /// the same line without any anchor-awareness of its own. See the inline
 /// comment on that pass for the measured block-height model and the real
 /// `poi_bug58144-headers-footers-2007.pptx` fixture evidence.
+
+/// Attach each warped text body's own resolved `a:prstTxWarp` to the
+/// glyph runs `build_glyph_runs` just produced.
+///
+/// A separate pass over the finished runs, rather than a branch inside
+/// `build_glyph_runs`, because a warp needs a fact that function never
+/// has in one place: the **whole block's** width. Line alignment there
+/// is decided one line at a time, but a warp maps the block -- its
+/// widest line spans the box, and every narrower line stays centred
+/// inside that span rather than stretching to the box on its own
+/// (`xenon_raster::warp::TextWarp`'s own doc comment has the ground
+/// truth measurement: the fixture's own "Happy" spans x 171..731 while
+/// its "Birthday" spans 75..819, against a box of 75.6..831.5). Running
+/// afterwards means the widest line is simply available, and it leaves
+/// `build_glyph_runs` -- already the longest function in this module,
+/// with wrapping, bullets, alignment, spacing and RTL to keep straight
+/// -- completely untouched for the overwhelming majority of bodies,
+/// which author no warp at all.
+///
+/// Shapes whose warp resolves to nothing (no `a:prstTxWarp`, or one
+/// this build refuses) are skipped entirely, so their runs stay
+/// byte-identical to what `build_glyph_runs` emitted.
+fn apply_text_warps(
+    runs: &mut [(ObjectId, GlyphRunPaint)],
+    text_insets: &[(ObjectId, TextInsets)],
+    scene: &ResolvedScene,
+) {
+    let mut seen: Vec<ObjectId> = Vec::new();
+    for (id, _) in runs.iter() {
+        if !seen.contains(id) {
+            seen.push(*id);
+        }
+    }
+    for shape_id in seen {
+        let Some(kind) = text_insets
+            .iter()
+            .find(|(id, _)| *id == shape_id)
+            .and_then(|(_, ins)| ins.warp.to_paint())
+        else {
+            continue;
+        };
+        let Some(shape) = scene.shapes.iter().find(|s| s.id == shape_id) else {
+            continue;
+        };
+        let (box_w_emu, box_h_emu) = shape.local_ext;
+        if box_w_emu <= 0 || box_h_emu <= 0 {
+            continue;
+        }
+        // Per line: its own left edge and total advance width. A line
+        // can carry several runs (a multi-run paragraph), which share
+        // one `line_start_offset_emu` and whose advances add up.
+        let mut lines: Vec<(u32, i64, i64)> = Vec::new();
+        for (id, run) in runs.iter() {
+            if *id != shape_id {
+                continue;
+            }
+            let advance: i64 = run.glyphs.iter().map(|g| g.x_advance).sum();
+            if let Some(e) = lines.iter_mut().find(|(l, _, _)| *l == run.line_index) {
+                e.1 = e.1.min(run.line_start_offset_emu);
+                e.2 += advance;
+            } else {
+                lines.push((run.line_index, run.line_start_offset_emu, advance));
+            }
+        }
+        let Some(line_count) = lines.iter().map(|(l, _, _)| *l + 1).max() else {
+            continue;
+        };
+        // The widest line *is* the block: it is the one that spans the
+        // box, and it carries the block's own left edge with it.
+        let Some(&(_, block_x_emu, block_w_emu)) =
+            lines.iter().max_by_key(|(_, _, w)| *w)
+        else {
+            continue;
+        };
+        if block_w_emu <= 0 {
+            continue;
+        }
+        let warp = xenon_raster::warp::TextWarpEmu {
+            kind,
+            line_count,
+            box_w_emu,
+            box_h_emu,
+            block_x_emu,
+            block_w_emu,
+        };
+        for (id, run) in runs.iter_mut() {
+            if *id == shape_id {
+                run.warp = Some(warp);
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_glyph_runs(
     text_runs: Vec<ResolvedTextRun>,
@@ -4319,6 +4420,7 @@ fn build_glyph_runs(
         out.push((
             pb.shape_id,
             GlyphRunPaint {
+                warp: None,
                 line_index: next_bullet_line_index,
                 sz_centipt: bullet_sz_centipt,
                 color: reference_color,
@@ -4944,6 +5046,7 @@ fn wrap_single_run_paragraph(
             entries.push((
                 run.shape_id,
                 GlyphRunPaint {
+                    warp: None,
                     line_index: 0, // overwritten by build_glyph_runs
                     sz_centipt: run.sz_centipt,
                     color: resolved_color_to_rgba8(run.color),
@@ -5156,6 +5259,7 @@ fn wrap_multi_run_paragraph(
                 entries.push((
                     run.shape_id,
                     GlyphRunPaint {
+                        warp: None,
                         line_index: 0, // overwritten by build_glyph_runs
                         sz_centipt: run.sz_centipt,
                         color: resolved_color_to_rgba8(run.color),
@@ -5362,6 +5466,7 @@ fn text_run_to_glyph_run(
     (
         run.shape_id,
         GlyphRunPaint {
+            warp: None,
             line_index: run.paragraph_index,
             sz_centipt: run.sz_centipt,
             color: resolved_color_to_rgba8(run.color),
@@ -8409,6 +8514,7 @@ mod justify_line_tests {
         (
             shape_id,
             GlyphRunPaint {
+                warp: None,
                 line_index: 0,
                 sz_centipt: 1800,
                 color: Rgba8 {

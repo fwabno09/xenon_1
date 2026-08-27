@@ -864,6 +864,94 @@ pub struct TextInsets {
     /// default`] both carry `Top`, byte-identical to every render before
     /// this field existed.
     pub anchor: AnchorKind,
+    /// The body's own `a:bodyPr/a:prstTxWarp` (WordArt), resolved — see
+    /// [`TextWarpAuthoring`] for why this keeps three states and not
+    /// two.
+    ///
+    /// Rides in this struct for the same reason [`Self::anchor`] does:
+    /// `a:bodyPr` is where it is authored, and
+    /// [`crate::render::build_glyph_runs`] already receives this struct
+    /// per shape at exactly the point text placement is decided — which
+    /// is the point a warp overrides.
+    pub warp: TextWarpAuthoring,
+}
+
+/// What a text body's own `a:bodyPr` had to say about `a:prstTxWarp`.
+///
+/// Three states rather than a bare `Option`, because two of them paint
+/// identically and are still different facts, and collapsing them would
+/// make this resolver unable to tell a caller which it saw. "This file
+/// authors no WordArt" and "this file authors WordArt whose preset this
+/// build has not measured" are not the same claim, and only the second
+/// is a gap worth reporting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextWarpAuthoring {
+    /// No `a:prstTxWarp` element at all. Text lays out at its nominal
+    /// `a:rPr@sz`, as it always has.
+    #[default]
+    Absent,
+    /// An `a:prstTxWarp` this build declines to paint: either
+    /// `prst="textNoShape"` (which is itself the authored *absence* of
+    /// WordArt, not a warp), or a real preset nobody has measured
+    /// against PowerPoint yet. Renders exactly like [`Self::Absent`] on
+    /// purpose — see `xenon_raster::warp`'s own doc comment for why a
+    /// plausible-but-unverified warp is worse than none.
+    Refused,
+    /// A measured preset, ready to paint.
+    Warp(xenon_raster::warp::TextWarpKind),
+}
+
+impl TextWarpAuthoring {
+    /// The preset to paint, if any — collapsing [`Self::Absent`] and
+    /// [`Self::Refused`], which is correct at paint time and only at
+    /// paint time.
+    #[must_use]
+    pub fn to_paint(self) -> Option<xenon_raster::warp::TextWarpKind> {
+        match self {
+            Self::Warp(kind) => Some(kind),
+            Self::Absent | Self::Refused => None,
+        }
+    }
+}
+
+/// Read a text body's own `a:bodyPr/a:prstTxWarp` out of the bag
+/// `a:bodyPr` keeps its unmodeled children in.
+///
+/// `a:prstTxWarp` is deliberately unmodeled (SPEC-01's own lift table
+/// declares it so, and `xenon_model::tree::BodyPr` keeps it verbatim for
+/// round-trip identity), so this reads the recorded bytes rather than a
+/// typed node — the same raw-span technique
+/// [`crate::theme::shape_blip_fill_rid`] already uses for `a:blipFill`,
+/// and for the same reason: the element must stay byte-identical on
+/// emit, so nothing may re-type it.
+fn body_pr_text_warp(bp: &xenon_model::tree::BodyPr) -> TextWarpAuthoring {
+    let Some(bytes) = bp
+        .unknown
+        .entries()
+        .iter()
+        .find(|e| crate::theme::element_local_name(&e.bytes) == Some(b"prstTxWarp".as_slice()))
+        .map(|e| e.bytes.as_slice())
+    else {
+        return TextWarpAuthoring::Absent;
+    };
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        // Present but unreadable is a refusal, never an absence.
+        return TextWarpAuthoring::Refused;
+    };
+    let Some(start) = find_tag_start(text, "prstTxWarp") else {
+        return TextWarpAuthoring::Refused;
+    };
+    let Some(prst) = extract_own_attr(text, start, "prst") else {
+        return TextWarpAuthoring::Refused;
+    };
+    // `a:avLst/a:gd name="adj" fmla="val N"`. Only the single `adj`
+    // guide is read: every preset measured so far carries exactly one,
+    // and a preset with several would be refused by name anyway.
+    let adj = find_tag_start(text, "gd")
+        .and_then(|gd| extract_own_attr(text, gd, "fmla"))
+        .and_then(|fmla| fmla.strip_prefix("val ").map(str::trim).and_then(|v| v.parse().ok()));
+    xenon_raster::warp::TextWarpKind::resolve(&prst, adj)
+        .map_or(TextWarpAuthoring::Refused, TextWarpAuthoring::Warp)
 }
 
 impl Default for TextInsets {
@@ -875,6 +963,7 @@ impl Default for TextInsets {
             b: DEFAULT_INSET_B_EMU,
             line_spacing_pct1000: 100_000,
             anchor: AnchorKind::Top,
+            warp: TextWarpAuthoring::Absent,
         }
     }
 }
@@ -897,6 +986,7 @@ impl TextInsets {
         b: 0,
         line_spacing_pct1000: 100_000,
         anchor: AnchorKind::Top,
+        warp: TextWarpAuthoring::Absent,
     };
 }
 
@@ -1085,6 +1175,7 @@ fn collect_text_insets(
                     b: bp.inset_b.unwrap_or(d.b),
                     line_spacing_pct1000: 100_000,
                     anchor: AnchorKind::Top,
+                    warp: TextWarpAuthoring::Absent,
                 });
                 insets.line_spacing_pct1000 = line_spacing_pct1000;
                 // Own direct `@anchor` first (direct always wins), then
@@ -1107,6 +1198,14 @@ fn collect_text_insets(
                         })
                     })
                     .unwrap_or(AnchorKind::Top);
+                // Direct authoring only, like the four insets and unlike
+                // `@anchor`: no fixture yet evidences a warp inherited
+                // through the placeholder chain, and fabricating that
+                // tier untested would be scope creep.
+                insets.warp = body
+                    .body_pr
+                    .as_ref()
+                    .map_or(TextWarpAuthoring::Absent, |bp| body_pr_text_warp(bp));
                 out.push((s.id, insets));
             }
             ShapeNode::Group(g) => {

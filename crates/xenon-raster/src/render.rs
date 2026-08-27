@@ -3932,6 +3932,32 @@ fn paint_glyph_run(
     #[allow(clippy::cast_precision_loss)]
     let baseline_shift_px = (run.baseline_shift_pct1000 as f32 / 100_000.0) * ppem;
     let glyph_baseline_y = baseline_y - baseline_shift_px;
+    // The warp's own vertical half, which only exists once `ppem` does
+    // (`crate::warp::TextWarpEmu`'s own doc comment has the split). The
+    // line box is the font's own ascent+descent rather than the layout's
+    // line pitch: a warp region's own top edge is where an ascender
+    // starts (`crate::glyph::vertical_metrics`).
+    let resolved_warp = run.warp.as_ref().and_then(|w| {
+        let (ascent_px, descent_px) =
+            crate::glyph::vertical_metrics(resolved_font_bytes, ppem)?;
+        let pitch = ascent_px + descent_px;
+        if pitch <= 0.0 {
+            return None;
+        }
+        Some(w.resolve(
+            |emu| {
+                #[allow(clippy::cast_precision_loss)]
+                let px = emu_to_px_scaled(emu, scale_fx) as f32;
+                px
+            },
+                    {
+            #[allow(clippy::cast_precision_loss)]
+            let lines_above = run.line_index as f32;
+            baseline_y - ascent_px - pitch * lines_above
+        },
+            pitch,
+        ))
+    });
     // `line_start_offset_emu` (a:pPr@algn's resolved center/right shift,
     // xenon_core::render::apply_paragraph_alignment), folded into
     // `line_start_x` above, only ever applies when this run is starting a
@@ -3973,8 +3999,27 @@ fn paint_glyph_run(
                 glyph_baseline_y - y_offset_px,
                 apply_faux_italic,
             ) {
+                // A warped body's outline is remapped in this same
+                // local pen-space frame, before the quad transform --
+                // the warp is defined against the shape's own
+                // un-rotated box, so it has to land while the frame
+                // still *is* that box. `None` means the body authored a
+                // warp this build refuses (`crate::warp` says which and
+                // why); painting the unwarped outline instead would put
+                // nominal-size text inside a box sized for warped text,
+                // so the glyph is dropped rather than misplaced.
+                let warped = match resolved_warp.as_ref() {
+                    Some(warp) => {
+                        match crate::warp::warp_glyph_path(&local_path, warp, run.line_index) {
+                            Some(p) => Some(p),
+                            None => continue,
+                        }
+                    }
+                    None => None,
+                };
+                let painted_path = warped.as_ref().unwrap_or(&local_path);
                 if let Some(device_path) =
-                    crate::backend::transform_glyph_path_into_quad(&quad, &local_path)
+                    crate::backend::transform_glyph_path_into_quad(&quad, painted_path)
                 {
                     backend.fill_glyph_path(&device_path, run.color, bold_stroke_width_px);
                 }
@@ -5703,6 +5748,7 @@ mod tests {
             y_offset: 0,
         };
         let run = GlyphRunPaint {
+            warp: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -5832,6 +5878,7 @@ mod tests {
             y_offset: 0,
         };
         let run = GlyphRunPaint {
+            warp: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -5950,6 +5997,7 @@ mod tests {
             y_offset: 0,
         };
         let run_at = |line_index: u32| GlyphRunPaint {
+            warp: None,
             line_index,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -6040,6 +6088,7 @@ mod tests {
             y_offset: 0,
         };
         let run_at = |line_start_offset_emu: i64| GlyphRunPaint {
+            warp: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -6135,6 +6184,7 @@ mod tests {
             y_offset: 0,
         };
         let run_at = |line_index: u32| GlyphRunPaint {
+            warp: None,
             line_index,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -6245,6 +6295,7 @@ mod tests {
             y_offset: 0,
         };
         let run_at = |line_index: u32| GlyphRunPaint {
+            warp: None,
             line_index,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -6321,6 +6372,7 @@ mod tests {
             y_offset: 0,
         };
         let one_run = GlyphRunPaint {
+            warp: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -6418,6 +6470,7 @@ mod tests {
             y_offset: 0,
         };
         let run_at = |line_index: u32| GlyphRunPaint {
+            warp: None,
             line_index,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -6534,6 +6587,7 @@ mod tests {
             y_offset: 0,
         };
         let small_run = GlyphRunPaint {
+            warp: None,
             line_index: 2,
             sz_centipt: small_sz_centipt,
             color: Rgba8::BLACK,
@@ -6549,6 +6603,7 @@ mod tests {
             shadow: None,
         };
         let large_run = GlyphRunPaint {
+            warp: None,
             line_index: 2,
             sz_centipt: large_sz_centipt,
             color: Rgba8::BLACK,
@@ -6656,6 +6711,7 @@ mod tests {
             y_offset: 0,
         };
         let run_with = |bold: bool| GlyphRunPaint {
+            warp: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -6754,6 +6810,7 @@ mod tests {
             blur_emu: 38_100,
         };
         let run_with = |shadow: Option<ShadowPaint>| GlyphRunPaint {
+            warp: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -6847,6 +6904,7 @@ mod tests {
             blur_emu: 0, // hard-edged: one exact offset copy, easiest to localize
         };
         let run = GlyphRunPaint {
+            warp: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8 {
@@ -6943,6 +7001,7 @@ mod tests {
             y_offset: 0,
         };
         let run_with = |italic: bool| GlyphRunPaint {
+            warp: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -7090,6 +7149,7 @@ mod tests {
             }
         };
         let run_with = |font_bytes: Option<&'static [u8]>| GlyphRunPaint {
+            warp: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -7214,6 +7274,7 @@ mod tests {
             y_offset: 0,
         };
         let run_with = |bold: bool, italic: bool| GlyphRunPaint {
+            warp: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -7309,6 +7370,7 @@ mod tests {
             y_offset: 0,
         };
         let run_with = |underline: TextDecoration| GlyphRunPaint {
+            warp: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -7383,6 +7445,7 @@ mod tests {
             y_offset: 0,
         };
         let run_with = |strike: TextDecoration| GlyphRunPaint {
+            warp: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -7462,6 +7525,7 @@ mod tests {
             y_offset: 0,
         };
         let run_with = |underline: TextDecoration| GlyphRunPaint {
+            warp: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -7588,6 +7652,7 @@ mod tests {
             y_offset: 0,
         };
         let run_with = |underline: TextDecoration| GlyphRunPaint {
+            warp: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -7702,6 +7767,7 @@ mod tests {
             y_offset: 0,
         };
         let run_with = |baseline_shift_pct1000: i32| GlyphRunPaint {
+            warp: None,
             line_index: 1, // away from row 0 so a downward (subscript) shift has room too
             sz_centipt,
             color: Rgba8::BLACK,
@@ -7800,6 +7866,7 @@ mod tests {
             y_offset: 0,
         };
         let plain_run = GlyphRunPaint {
+            warp: None,
             line_index: 1,
             sz_centipt,
             color: Rgba8::BLACK,

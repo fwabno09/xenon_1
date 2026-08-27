@@ -125,6 +125,31 @@ pub fn decoration_metrics(font_bytes: &[u8], ppem: f32) -> Option<TextDecoration
     })
 }
 
+/// One font's own vertical extents at `ppem`, in device px: `(ascent,
+/// descent)`, both non-negative and both measured from the baseline —
+/// ascent upward, descent downward.
+///
+/// Exists for [`crate::warp`], which needs to know the box one line of
+/// text occupies in order to map that box onto a warp region. The
+/// baseline-relative pair is the right question to ask there and the
+/// wrong one to answer with the layout's own line *pitch*: a warp
+/// region's own top edge is where a capital or ascender starts, not
+/// where an abstract line slot does. Measured against the ground truth
+/// this matters by ~28% of a line — PowerPoint's own
+/// `lo_oox_tdf139618_WordArtBitmapFill` export starts "Birthday"'s ink
+/// on the region's own first row (208), which only lands if the
+/// ascender top *is* the region top.
+///
+/// skrifa reports `descent` negative (below the baseline); the sign is
+/// normalized here so both halves read as distances and callers never
+/// have to remember which one is signed.
+#[must_use]
+pub fn vertical_metrics(font_bytes: &[u8], ppem: f32) -> Option<(f32, f32)> {
+    let font = FontRef::new(font_bytes).ok()?;
+    let metrics = font.metrics(skrifa::instance::Size::new(ppem), LocationRef::default());
+    Some((metrics.ascent.abs(), metrics.descent.abs()))
+}
+
 /// [`OutlinePen`] impl collecting into [`GlyphPathCommand`]s instead of
 /// building a `tiny_skia::Path` directly -- the same callback shape the
 /// standalone proof-of-concept's `SkPen` used, ported here so the

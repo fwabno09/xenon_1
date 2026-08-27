@@ -353,6 +353,24 @@ pub struct GlyphRunPaint {
     /// shapes. `None` paints nothing extra, byte-identical to this type's
     /// pre-shadow behavior.
     pub shadow: Option<ShadowPaint>,
+    /// The owning text body's own resolved `a:bodyPr/a:prstTxWarp`
+    /// (WordArt), or `None` for the overwhelming majority of runs, which
+    /// author none and paint exactly as they always have.
+    ///
+    /// Rides on the run rather than arriving as its own per-shape paint
+    /// slice because a warp is not a decoration added on top of a laid-
+    /// out run — it *replaces* that run's own size and position wholesale
+    /// (`crate::warp`'s own doc comment: a warped body's `a:rPr@sz` stops
+    /// being the rendered size), so every consumer that already has a
+    /// `GlyphRunPaint` in hand needs it and none of them can paint
+    /// correctly without it.
+    ///
+    /// Still EMU here, and deliberately missing its own vertical half:
+    /// [`crate::warp::TextWarpEmu`] carries only what is knowable before
+    /// a render scale exists, and `crate::render::paint_glyph_run`
+    /// completes it with the run's own `ppem`-derived line pitch at the
+    /// moment it paints (that type's own doc comment has the split).
+    pub warp: Option<crate::warp::TextWarpEmu>,
 }
 
 /// A decoded raster image ready to paint into a shape's own resolved
