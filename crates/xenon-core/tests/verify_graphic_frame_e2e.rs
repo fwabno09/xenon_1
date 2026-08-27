@@ -45,6 +45,20 @@
 //! already established, reproduced here rather than shared across
 //! compilation units per this workspace's own standing test-file
 //! convention).
+//!
+//! **Cases 3b/3c (added later).** `xenon_model::tree::GraphicFrame::table`'s
+//! own doc comment already promised a diagnostic distinguishing a
+//! table-URI frame that fails to parse from one that legitimately is not a
+//! table at all; `xenon_core::verify::collect_malformed_table_diagnostics`
+//! is the function that keeps that promise, and cases 3b/3c prove it here
+//! the same way cases 1/2 prove `collect_graphic_frame_diagnostics` --
+//! through `verify_document`, not a direct unit call. Case 3 itself
+//! (originally the sole "table" case, asserting silence) is now built from
+//! a genuinely well-formed `a:tbl` instead of the bare, child-less
+//! `a:graphicData` its own original fixture always used -- that original
+//! fixture was quietly a malformed-table frame all along, so it moved to
+//! case 3b as the positive proof for the new detector rather than staying
+//! a (now-incorrect) negative case for the old one.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::fs;
@@ -99,12 +113,20 @@ const OTHER_MEMBERS: &[&str] = &[
 /// One `p:graphicFrame` (`p:cNvPr id="2"`) naming `uri` as its
 /// `a:graphicData@uri`, positioned at a real, exact `a:xfrm` -- the one
 /// shape on this slide, so every `unsupported-feature` diagnostic in the
-/// report can only be about it. No `a:graphic` child beyond `a:graphicData`
-/// itself is authored -- this reader's own classifier
-/// (`slide_unrecognized_graphic_frames`) never looks past the `uri`
-/// attribute, so a chart's real `c:chart r:id` child is deliberately
-/// omitted rather than fabricating a relationship this test does not need.
-fn slide_with_one_graphic_frame(uri: &str) -> String {
+/// report can only be about it. `inner` is `a:graphicData`'s own child
+/// markup (e.g. a real `a:tbl`), authored verbatim between open/close
+/// tags; an empty `inner` self-closes `a:graphicData` instead (no
+/// `a:graphic` child at all beyond the bare `uri` attribute) -- the shape
+/// every chart/foreign-URI case below needs, since this reader's own
+/// classifier (`slide_unrecognized_graphic_frames`) never looks past that
+/// one attribute, so a chart's real `c:chart r:id` child is deliberately
+/// omitted rather than fabricating a relationship those cases don't need.
+fn slide_with_one_graphic_frame_and_inner(uri: &str, inner: &str) -> String {
+    let graphic_data = if inner.is_empty() {
+        format!(r#"<a:graphicData uri="{uri}"/>"#)
+    } else {
+        format!(r#"<a:graphicData uri="{uri}">{inner}</a:graphicData>"#)
+    };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
@@ -127,7 +149,7 @@ fn slide_with_one_graphic_frame(uri: &str) -> String {
           <a:ext cx="6096000" cy="4064000"/>
         </p:xfrm>
         <a:graphic>
-          <a:graphicData uri="{uri}"/>
+          {graphic_data}
         </a:graphic>
       </p:graphicFrame>
     </p:spTree>
@@ -143,6 +165,14 @@ fn slide_with_one_graphic_frame(uri: &str) -> String {
 /// own module doc comment for why a graphic frame needs no additional
 /// part/relationship/content-type registration).
 fn build_pptx_with_one_graphic_frame(uri: &str) -> Vec<u8> {
+    build_pptx_with_one_graphic_frame_and_inner(uri, "")
+}
+
+/// [`build_pptx_with_one_graphic_frame`]'s own generalization: threads
+/// `inner` through to [`slide_with_one_graphic_frame_and_inner`] -- see
+/// that function's own doc comment for what `inner` means and why an
+/// empty one is byte-identical to the non-generalized form.
+fn build_pptx_with_one_graphic_frame_and_inner(uri: &str, inner: &str) -> Vec<u8> {
     let src = repo_root()
         .join("tools")
         .join("fixture-src")
@@ -156,7 +186,7 @@ fn build_pptx_with_one_graphic_frame(uri: &str) -> Vec<u8> {
     }
     members.push(compress_member(
         b"ppt/slides/slide1.xml".to_vec(),
-        slide_with_one_graphic_frame(uri).as_bytes(),
+        slide_with_one_graphic_frame_and_inner(uri, inner).as_bytes(),
     ));
     write_zip(&members).expect("write_zip assembles a valid container")
 }
@@ -254,21 +284,95 @@ fn verify_document_reports_unsupported_feature_for_a_genuinely_foreign_graphic_u
 }
 
 // ---------------------------------------------------------------------
-// 3. The negative case: a table-classified graphic frame must NOT produce
-//    this diagnostic -- a table is separately typed content
-//    (`xenon_model::tree::Table`), not an unsupported feature.
+// 3. The negative case: a genuinely well-formed table-classified graphic
+//    frame must NOT produce this diagnostic -- a table is separately typed
+//    content (`xenon_model::tree::Table`), not an unsupported feature.
 // ---------------------------------------------------------------------
 
+const REAL_TABLE_INNER: &str = r#"<a:tbl><a:tblGrid><a:gridCol w="100"/></a:tblGrid><a:tr h="50"><a:tc><a:txBody><a:p><a:r><a:t>Hi</a:t></a:r></a:p></a:txBody></a:tc></a:tr></a:tbl>"#;
+
 #[test]
-fn verify_document_stays_silent_for_a_table_graphic_frame() {
-    let pptx =
-        build_pptx_with_one_graphic_frame("http://schemas.openxmlformats.org/drawingml/2006/table");
+fn verify_document_stays_silent_for_a_well_formed_table_graphic_frame() {
+    let pptx = build_pptx_with_one_graphic_frame_and_inner(
+        "http://schemas.openxmlformats.org/drawingml/2006/table",
+        REAL_TABLE_INNER,
+    );
     let report = verify_document(&pptx).expect("a real, well-formed deck must verify");
     assert!(
         of_class(&report, DiagnosticClass::UnsupportedFeature).is_empty(),
-        "a table-classified graphic frame must never be reported by this \
-         detector: {:?}",
+        "a genuinely well-formed table-classified graphic frame must never \
+         be reported by either detector: {:?}",
         report.diagnostics
+    );
+}
+
+// ---------------------------------------------------------------------
+// 3b/3c. The positive case this round adds: a graphic frame whose own
+// `a:graphicData@uri` names the DrawingML table kind (so it is
+// *recognized*, unlike cases 1/2 above) but whose `a:tbl` subtree cannot
+// actually parse -- `xenon_model::tree::GraphicFrame::table`'s own doc
+// comment (`crates/xenon-model/src/tree.rs`) already promised "a
+// diagnostic ... marks the difference" for exactly this anomaly; before
+// this round nothing did. Two real sub-cases:
+//   3b. no `a:tbl` child at all (test 3's own original fixture, which
+//       always was this case and was previously asserted silent);
+//   3c. an `a:tbl` present but its `a:tblGrid` has zero `a:gridCol`
+//       entries (nothing to lay a grid out with).
+// ---------------------------------------------------------------------
+
+#[test]
+fn verify_document_reports_malformed_table_for_a_table_uri_frame_with_no_tbl_at_all() {
+    let pptx =
+        build_pptx_with_one_graphic_frame("http://schemas.openxmlformats.org/drawingml/2006/table");
+    let report = verify_document(&pptx).expect("a real, well-formed deck must verify");
+
+    let found = of_class(&report, DiagnosticClass::UnsupportedFeature);
+    assert_eq!(
+        found.len(),
+        1,
+        "a table-URI frame with no a:tbl child at all must be reported as \
+         a malformed table, exactly once: {found:?}"
+    );
+    let d = found[0];
+    assert_eq!(d.severity, Severity::Info);
+    assert_eq!(d.slide, 1);
+    assert_eq!(d.object_id, synthetic_frame_object_id());
+    assert_eq!(d.geometry, Some(EXPECTED_GEOMETRY));
+    let detail = d.detail.as_ref().expect("a detail dictionary is present");
+    assert_eq!(
+        detail,
+        &vec![(
+            "feature".to_string(),
+            JsonValue::str("graphic:table-malformed")
+        )]
+    );
+}
+
+#[test]
+fn verify_document_reports_malformed_table_for_a_table_uri_frame_with_an_empty_grid() {
+    let pptx = build_pptx_with_one_graphic_frame_and_inner(
+        "http://schemas.openxmlformats.org/drawingml/2006/table",
+        r#"<a:tbl><a:tblGrid/></a:tbl>"#,
+    );
+    let report = verify_document(&pptx).expect("a real, well-formed deck must verify");
+
+    let found = of_class(&report, DiagnosticClass::UnsupportedFeature);
+    assert_eq!(
+        found.len(),
+        1,
+        "a table-URI frame whose a:tblGrid has zero a:gridCol entries must \
+         be reported as a malformed table, exactly once: {found:?}"
+    );
+    let detail = found[0]
+        .detail
+        .as_ref()
+        .expect("a detail dictionary is present");
+    assert_eq!(
+        detail,
+        &vec![(
+            "feature".to_string(),
+            JsonValue::str("graphic:table-malformed")
+        )]
     );
 }
 
