@@ -7165,6 +7165,7 @@ mod build_glyph_runs_wrapping_tests {
                     b: 0,
                     line_spacing_pct1000: 100_000,
                     anchor,
+                    warp: crate::text::TextWarpAuthoring::Absent,
                 },
             )]
         };
@@ -8205,6 +8206,7 @@ mod build_glyph_runs_wrapping_tests {
                 b: 0,
                 line_spacing_pct1000: 100_000,
                 anchor: AnchorKind::Top,
+                warp: crate::text::TextWarpAuthoring::Absent,
             },
         )];
         let aligns = [ResolvedParagraphAlign {
