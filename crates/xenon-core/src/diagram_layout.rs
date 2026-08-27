@@ -27,43 +27,65 @@
 //! be evaluated. The tree, the names, the style labels and the text are
 //! given. **Only the boxes are missing.**
 //!
-//! This module computes those boxes, for one layout, from `layout1.xml`'s
-//! own `dgm:constrLst`, and resolves each shape's colors from
-//! `colors1.xml` + `quickStyle1.xml`.
+//! This module computes those boxes, for a named list of layouts, from
+//! `layout1.xml`'s own `dgm:constrLst`, and resolves each shape's colors
+//! from `colors1.xml` + `quickStyle1.xml`.
 //!
-//! # Deliberately one layout
+//! # Deliberately a named list of layouts
 //!
-//! [`SUPPORTED_LAYOUT_URI`] gates everything here. A diagram whose
-//! `dgm:layoutDef@uniqueId` is anything else resolves **nothing** and the
+//! [`SUPPORTED_LAYOUT_URIS`] gates everything here. A diagram whose
+//! `dgm:layoutDef@uniqueId` is not on it resolves **nothing** and the
 //! frame stays unpainted, exactly as before this module existed.
 //!
-//! That gate is on the layout's own identity, not on the set of algorithm
-//! names it uses, and the difference matters. Four of this corpus's five
-//! empty-shell diagrams use only `composite`/`lin`/`tx`/`sp` — the same
-//! four algorithms `hList3` uses — but `list1` and `BracketList+Icon`
-//! reach constraint types this module does not implement (negative space,
-//! inter-shape gaps, per-side margins driven by sibling counts), and
-//! `orgChart1` additionally needs `hierRoot`/`hierChild`/`conn`. Accepting
-//! them on an algorithm-name match would put their shapes in confidently
-//! wrong places. A blank frame is an obvious failure; a wrong diagram
-//! looks authoritative, so the gate refuses by default and
-//! `diagram_layout_refuses_every_layout_it_has_not_been_verified_against`
-//! pins that refusal.
+//! That gate is on each layout's own identity, not on the set of
+//! algorithm names it uses, and the difference matters. Four of this
+//! corpus's five empty-shell diagrams use only `composite`/`lin`/`tx`/`sp`
+//! — the same four algorithms `hList3` uses — but each of the other three
+//! reaches something the previous entry did not need, and `orgChart1`
+//! needs the whole `hierRoot`/`hierChild`/`conn` family. Accepting them on
+//! an algorithm-name match would put their shapes in confidently wrong
+//! places. A blank frame is an obvious failure; a wrong diagram looks
+//! authoritative, so the gate refuses by default and
+//! `real_world_lo_sd_smartart_org_chart2_is_refused_rather_than_laid_out_wrongly`
+//! pins that refusal on a real file.
 //!
 //! # Disclosed gap: text size
 //!
-//! `hList3` sizes text through `dgm:constr type="primFontSz"` (65pt here)
+//! `hList3` sizes text through `dgm:constr type="primFontSz"` (65pt there)
 //! plus a `dgm:rule type="primFontSz" val="5"` that lets PowerPoint shrink
 //! the run until it fits its box — real autofit, resolved iteratively
 //! against the box's own margins, which are themselves `0.3 *
 //! primFontSz`. This module implements the *constraint* half of that
 //! ([`fit_font_size_centipt`]) and not the metric half: it never measures
-//! a glyph. Measured against PowerPoint's own export of this fixture, that
+//! a glyph. Measured against PowerPoint's own export of that fixture, it
 //! lands the pillars' 65pt exactly and the roof at 53pt where PowerPoint
-//! chose about 47pt. Text is ~1.7% of this slide's pixels, the boxes it
-//! sits in are exact, and no other approximation here is load-bearing —
+//! chose about 47pt. Text is ~1.7% of that slide's pixels, the boxes it
+//! sits in are exact, and no other approximation there is load-bearing —
 //! see this module's own e2e test, which pins the four box rectangles and
 //! their fills against PowerPoint and deliberately does not pin glyphs.
+//!
+//! `list1` sidesteps the question: every one of its runs authors an
+//! explicit `a:rPr@sz` under `dgm:prSet@custT="1"`, and an authored size
+//! already wins over anything the layout's constraints would choose.
+//!
+//! # Disclosed gap: `list1`'s `primFontSz` lands 2% high
+//!
+//! [`solve_font_emu`] picks the `primFontSz` that makes `list1`'s vertical
+//! stack exactly fill its frame — 107.0pt for
+//! `lo_sd_smartart-linear-rule-vert.pptx`'s 4525963-EMU-tall frame.
+//! PowerPoint's own export of that file uses **105pt**: its three rows
+//! come out at a 155.4px pitch rather than 158.4, and the stack fills 98%
+//! of the frame instead of all of it, centered by the node's own
+//! `vertAlign="mid"`. Every box is therefore up to ~5px (~1%) out, always
+//! in the direction of the stack being slightly too tall.
+//!
+//! 105 is the largest multiple of 5 that fits, which is suggestive — but
+//! one fixture is not enough to tell a 5pt search step from any other rule
+//! that happens to land on 105, and PowerPoint's own resolved geometry for
+//! `hList1` in `poi_customGeo.pptx` resolves `primFontSz` to 17pt, which
+//! is not a multiple of 5. So the quantum stays unimplemented rather than
+//! fitted, and the residual is disclosed here and pinned, at PowerPoint's
+//! own measured pixel positions, by this module's own e2e test.
 
 use xenon_layout::color::{apply_color_transforms, ColorTransformOp, ResolvedColor};
 use xenon_raster::scene::PathKind;
@@ -78,14 +100,19 @@ use crate::diagram::{
 use crate::text::TextInsets;
 use crate::theme::{color_ref_in, resolve_scheme_color_name, ClrMap, ColorScheme, FillColorRef};
 
-/// The single `dgm:layoutDef@uniqueId` this module is verified against —
-/// Office's "Table List" (`hList3`), the layout
-/// `Test_Examples/pptx/lo_sd_table-list.pptx` authors.
+/// Every `dgm:layoutDef@uniqueId` this module is verified against, each
+/// against PowerPoint's own COM export of a real file in `Test_Examples`.
 ///
 /// Every other layout is refused; see the module doc comment for why the
-/// gate is on this URI rather than on the algorithm names the layout uses.
-pub(crate) const SUPPORTED_LAYOUT_URI: &str =
-    "urn:microsoft.com/office/officeart/2005/8/layout/hList3";
+/// gate is on these URIs rather than on the algorithm names they use.
+pub(crate) const SUPPORTED_LAYOUT_URIS: &[&str] = &[
+    // Office "Table List", authored by
+    // `Test_Examples/pptx/lo_sd_table-list.pptx`.
+    "urn:microsoft.com/office/officeart/2005/8/layout/hList3",
+    // Office "Vertical Box List", authored by
+    // `Test_Examples/pptx/lo_sd_smartart-linear-rule-vert.pptx`.
+    "urn:microsoft.com/office/officeart/2005/8/layout/list1",
+];
 
 /// A box in frame-relative EMU: `(x, y, w, h)`.
 type Box4 = (i64, i64, i64, i64);
@@ -112,17 +139,33 @@ struct PresNode {
     paragraphs: Vec<DiagramParagraph>,
 }
 
-/// One `dgm:constr` narrowed to the four forms `hList3` uses: a size or
-/// an edge offset, expressed as a fraction of one of the parent's own two
-/// dimensions.
+/// One `dgm:constr` narrowed to the forms `hList3` and `list1` use: a
+/// size or an edge offset, expressed against one of the parent's own two
+/// dimensions or against the diagram's own resolved `primFontSz`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Constr {
     /// `@type` — `w`/`h`/`t`/`l`.
     kind: ConstrKind,
-    /// `@refType` — which parent dimension `fact` multiplies.
-    ref_dim: RefDim,
-    /// `@fact`, defaulting to `1.0` when absent (ECMA's own default).
-    fact: f64,
+    /// What `@fact` multiplies.
+    size: Size,
+}
+
+/// The right-hand side of one size/offset constraint.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Size {
+    /// `@refType="w"`/`"h"` — `fact` times one of the parent box's own
+    /// two dimensions.
+    Frac { dim: RefDim, fact: f64 },
+    /// `@refType="primFontSz"` — `fact` times the diagram's resolved
+    /// `primFontSz`, carried in EMU. **This is the one free variable in
+    /// a layout definition**: every length that references it scales
+    /// together, and a `dgm:rule type="primFontSz"` is what lets the
+    /// engine choose the value. See [`solve_font_emu`].
+    Font { fact: f64 },
+    /// `@val="INF"` — unbounded, i.e. "as big as this node's own content
+    /// needs". `list1` declares it for `parentLin`, the row that holds
+    /// one rounded rectangle; see [`natural_size_along`].
+    Inf,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,6 +180,26 @@ enum ConstrKind {
 enum RefDim {
     Width,
     Height,
+}
+
+/// The axis a `lin` node stacks its children along, from its own
+/// `dgm:param type="linDir"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Axis {
+    /// `linDir="fromL"`/`"fromR"`, and ECMA's own default.
+    Horizontal,
+    /// `linDir="fromT"`/`"fromB"`.
+    Vertical,
+}
+
+impl Axis {
+    /// The cross axis.
+    fn other(self) -> Self {
+        match self {
+            Self::Horizontal => Self::Vertical,
+            Self::Vertical => Self::Horizontal,
+        }
+    }
 }
 
 /// The layout algorithms this module implements. Anything else makes
@@ -168,7 +231,7 @@ enum Alg {
 /// part's own `a:xfrm`, so the caller anchors them identically.
 ///
 /// Returns an empty vector — never a partial or approximated diagram —
-/// when the layout is not [`SUPPORTED_LAYOUT_URI`], when any node uses an
+/// when the layout is not on [`SUPPORTED_LAYOUT_URIS`], when any node uses an
 /// algorithm or constraint this module does not implement, or when the
 /// data part carries no presentation tree at all.
 pub(crate) fn synthesize_diagram_shapes(
@@ -186,13 +249,15 @@ pub(crate) fn synthesize_diagram_shapes(
     else {
         return Vec::new();
     };
-    if element_attr_utf8(layout_tree, layout_def, b"uniqueId").as_deref()
-        != Some(SUPPORTED_LAYOUT_URI)
+    let uri = element_attr_utf8(layout_tree, layout_def, b"uniqueId");
+    if !uri
+        .as_deref()
+        .is_some_and(|u| SUPPORTED_LAYOUT_URIS.contains(&u))
     {
         return Vec::new();
     }
 
-    let (nodes, root) = match read_pres_tree(data_tree) {
+    let (nodes, root) = match read_pres_tree(data_tree, layout_tree) {
         Some(v) => v,
         None => return Vec::new(),
     };
@@ -206,10 +271,23 @@ pub(crate) fn synthesize_diagram_shapes(
         &nodes,
         root,
         (0, 0, frame_ext_emu.0, frame_ext_emu.1),
+        // `primFontSz` is unresolved until the first `lin` node whose own
+        // children's sizes reference it solves for it; see
+        // [`solve_font_emu`].
+        0,
         &mut placed,
     ) {
         return Vec::new(); // an unimplemented alg/constraint anywhere refuses everything
     }
+
+    // `dgm:shape@zOrderOff` is a *relative* z offset, so a stable sort on
+    // it preserves tree order within one offset and only moves the shapes
+    // that ask to move. `list1` gives `childText` `zOrderOff="-2"`, and
+    // that is load-bearing rather than cosmetic: its `conFgAcc1` fill is
+    // `lt1` (opaque white at 90% alpha) and its box overlaps the lower
+    // half of the `roundRect` above it, so painting it in tree order
+    // erases half of every rounded rectangle on the slide.
+    placed.sort_by_key(|&(idx, _)| shape_z_order_off(layout_tree, &nodes[idx].pres_name));
 
     let mut out = Vec::new();
     for (idx, r#box) in placed {
@@ -221,6 +299,16 @@ pub(crate) fn synthesize_diagram_shapes(
         let Some(lbl) = node.style_lbl.as_deref() else {
             continue;
         };
+        // `dgm:shape@hideGeom="1"` is ECMA's "this node positions
+        // something but draws nothing". `list1` sets it on
+        // `parentLeftMargin`, the 5%-wide spacer that pushes each rounded
+        // rectangle right — and that node carries `presStyleLbl="node1"`,
+        // the *same* label as the rectangle itself, so honoring the flag
+        // is what keeps three accent1 slabs off the left margin where
+        // PowerPoint's own export is white.
+        if shape_hide_geom(layout_tree, &node.pres_name) {
+            continue;
+        }
         let fill = style_label_color(colors_tree, lbl, b"fillClrLst", clr_map, scheme);
         // `quickStyle1.xml`'s `a:lnRef@idx="0"` is ECMA's "no line" slot.
         // `hList3` uses it for `dkBgShp` (the roof and base bands, which
@@ -266,11 +354,17 @@ pub(crate) fn synthesize_diagram_shapes(
             rot_60kdeg: 0,
             flip_h: false,
             flip_v: false,
-            // Every `hList3` node declares `<dgm:shape type="rect">`. The
-            // shape type is read rather than assumed so a layout node
-            // that declares none paints the same honest `Rect` default
-            // the drawing-part path already uses.
-            kind: PathKind::Rect,
+            // Every `hList3` node declares `<dgm:shape type="rect">`;
+            // `list1`'s `parentText` declares `type="roundRect"`, and
+            // PowerPoint's own export of that fixture really does draw
+            // rounded corners. The type is read through the one shared
+            // preset table rather than assumed, so a layout node that
+            // declares none paints the same honest `Rect` default the
+            // drawing-part path already uses. `dgm:shape` carries no
+            // `a:avLst`, so `roundRect` takes ECMA's own default corner
+            // guide (16667), exactly as an absent `<a:avLst>` does for an
+            // ordinary `p:sp`.
+            kind: shape_path_kind(layout_tree, &node.pres_name),
             fill,
             fill_image_bytes: None,
             fill_image_grayscale: false,
@@ -317,15 +411,22 @@ pub(crate) fn synthesize_diagram_shapes(
 /// when there are no presentation points at all, or when the connections
 /// do not yield exactly one root (a malformed or cyclic tree, which is
 /// refused rather than repaired).
-fn read_pres_tree(data_tree: &RawTree) -> Option<(Vec<PresNode>, usize)> {
+fn read_pres_tree(
+    data_tree: &RawTree,
+    layout_tree: &RawTree,
+) -> Option<(Vec<PresNode>, usize)> {
     let pt_lst = find_first_by_local_name(data_tree, data_tree.root_index(), b"ptLst")?;
     let RawKind::Element { children, .. } = &data_tree.node(pt_lst).kind else {
         return None;
     };
 
     let mut nodes: Vec<PresNode> = Vec::new();
-    // Data points keyed by modelId, so a `presOf` can find the text.
-    let mut data_text: Vec<(String, Vec<DiagramParagraph>)> = Vec::new();
+    // Data points keyed by modelId, so a `presOf` can find the text. The
+    // `dgm:t` element is kept UNREAD here: a paragraph that authors no
+    // `a:pPr@algn` takes its alignment from the `dgm:alg type="tx"` of
+    // the layout node that ends up showing it, and which node that is
+    // only becomes known when the `presOf` connections are walked below.
+    let mut data_text: Vec<(String, usize)> = Vec::new();
 
     for &pt in children {
         let RawKind::Element { name, .. } = &data_tree.node(pt).kind else {
@@ -351,30 +452,8 @@ fn read_pres_tree(data_tree: &RawTree) -> Option<(Vec<PresNode>, usize)> {
                 children: Vec::new(),
                 paragraphs: Vec::new(),
             });
-        } else {
-            // `dgm:t` has exactly an `a:bodyPr`/`a:lstStyle`/`a:p*` body —
-            // the same grammar `dsp:txBody` has, so it is read by the same
-            // reader rather than by a second copy of it.
-            // A `dgm:t` paragraph authors no `a:pPr@algn` at all (this
-            // fixture's are bare `<a:p><a:r>...`), so the default handed
-            // in here is what every line of a synthesized diagram gets:
-            // `ctr`, the `dgm:alg type="tx"` algorithm's own default
-            // horizontal alignment. See `synthesize_diagram_shapes`'s own
-            // `text_insets` comment for the evidence.
-            // The 90% line spacing is the same default: a `dgm:t`
-            // authors no `a:lnSpc` either, and PowerPoint's own diagram
-            // engine puts `<a:spcPct val="90000"/>` on every paragraph of
-            // every drawing part it generates
-            // ([`DiagramParagraph::line_spacing_pct1000`]). Confirmed on
-            // this very fixture: at 90% the `ctr`-anchored 65pt pillar
-            // label's baseline lands within 0.3px of PowerPoint's own
-            // export, where 100% lands 5px low.
-            let paras = direct_child_by_local(data_tree, pt, b"t")
-                .map(|t| read_txbody_paragraphs(data_tree, t, AlignKind::Center, 90_000))
-                .unwrap_or_default();
-            if !paras.iter().all(|p| p.runs.is_empty()) {
-                data_text.push((model_id, paras));
-            }
+        } else if let Some(t) = direct_child_by_local(data_tree, pt, b"t") {
+            data_text.push((model_id, t));
         }
     }
     if nodes.is_empty() {
@@ -422,8 +501,37 @@ fn read_pres_tree(data_tree: &RawTree) -> Option<(Vec<PresNode>, usize)> {
                 let Some(d) = index_of(&dest, &nodes) else {
                     continue;
                 };
-                if let Some((_, paras)) = data_text.iter().find(|(id, _)| *id == src) {
-                    nodes[d].paragraphs = paras.clone();
+                let Some(&(_, t)) = data_text.iter().find(|(id, _)| *id == src) else {
+                    continue;
+                };
+                // `dgm:t` has exactly an `a:bodyPr`/`a:lstStyle`/`a:p*`
+                // body — the same grammar `dsp:txBody` has, so it is read
+                // by the same reader rather than by a second copy of it.
+                //
+                // These fixtures' paragraphs are bare `<a:p><a:r>...`
+                // with no `a:pPr@algn`, so the default handed in here is
+                // what every line of a synthesized diagram gets: the
+                // horizontal alignment of the `dgm:alg type="tx"` of the
+                // layout node showing it. `hList3` authors no `dgm:param`
+                // at all, so its labels take the `tx` algorithm's own
+                // default of `ctr` — which is exactly what PowerPoint's
+                // export of that fixture shows. `list1`'s `parentText`
+                // authors `parTxLTRAlign="l"`, and PowerPoint's export of
+                // *that* fixture puts every label hard against the left
+                // inset of its rounded rectangle.
+                //
+                // The 90% line spacing is a default of the same kind: a
+                // `dgm:t` authors no `a:lnSpc` either, and PowerPoint's
+                // own diagram engine puts `<a:spcPct val="90000"/>` on
+                // every paragraph of every drawing part it generates
+                // ([`DiagramParagraph::line_spacing_pct1000`]). Confirmed
+                // on `hList3`: at 90% the `ctr`-anchored 65pt pillar
+                // label's baseline lands within 0.3px of PowerPoint's own
+                // export, where 100% lands 5px low.
+                let align = text_align(layout_tree, &nodes[d].pres_name);
+                let paras = read_txbody_paragraphs(data_tree, t, align, 90_000);
+                if !paras.iter().all(|p| p.runs.is_empty()) {
+                    nodes[d].paragraphs = paras;
                 }
             }
             _ => {}
@@ -453,6 +561,7 @@ fn layout_children(
     nodes: &[PresNode],
     parent: usize,
     parent_box: Box4,
+    font_emu: i64,
     out: &mut Vec<(usize, Box4)>,
 ) -> bool {
     out.push((parent, parent_box));
@@ -463,6 +572,7 @@ fn layout_children(
     let Some(alg) = layout_alg(layout_tree, &nodes[parent].pres_name) else {
         return false;
     };
+    let mut font_emu = font_emu;
     let boxes: Vec<Box4> = match alg {
         Alg::Text | Alg::Space => return false, // a leaf algorithm with children: unmodelled
         Alg::Composite => {
@@ -478,62 +588,272 @@ fn layout_children(
             v
         }
         Alg::Linear => {
-            // `hList3` gives every `lin` child the same `w`/`h`
-            // constraints (`refType="w"`/`"h"`, no `fact`), i.e. "as wide
-            // as the row", which the linear algorithm then divides
-            // equally among them. Only that equal-division case is
-            // implemented; a `lin` whose children declare unequal widths
-            // would need real distribution and is refused below.
-            let mut widths_equal = true;
-            for &k in kids {
-                let cs = child_constraints(layout_tree, &nodes[parent].pres_name, &nodes[k].pres_name);
-                for c in &cs {
-                    let uniform_side = matches!(c.kind, ConstrKind::Width | ConstrKind::Height)
-                        && (c.fact - 1.0).abs() < f64::EPSILON;
-                    if !uniform_side {
-                        widths_equal = false;
-                    }
-                }
-            }
-            if !widths_equal {
-                return false;
-            }
-            let n = i64::try_from(kids.len()).unwrap_or(1).max(1);
-            let each = parent_box.2 / n;
-            (0..kids.len())
-                .map(|i| {
-                    let i64i = i64::try_from(i).unwrap_or(0);
-                    (
-                        parent_box.0 + each * i64i,
-                        parent_box.1,
-                        each,
-                        parent_box.3,
-                    )
-                })
-                .collect()
+            let (boxes, solved) =
+                layout_linear(layout_tree, nodes, parent, parent_box, kids, font_emu);
+            font_emu = solved;
+            boxes
         }
     };
     for (&k, b) in kids.iter().zip(boxes) {
-        if !layout_children(layout_tree, nodes, k, b, out) {
+        if !layout_children(layout_tree, nodes, k, b, font_emu, out) {
             return false;
         }
     }
     true
 }
 
+/// The `lin` algorithm: stack `kids` end to end along one axis inside
+/// `parent_box`.
+///
+/// **What the along-axis size of each child is.** Its own `w`/`h`
+/// constraint, which comes in the three [`Size`] forms. A child that
+/// declares none — `list1`'s `spaceBetweenRectangles`, whose `dgm:forEach`
+/// is commented out of this file's own `layout1.xml` even though
+/// `data1.xml` still carries its presentation nodes — gets **zero**, which
+/// is exactly what PowerPoint's own export of that fixture shows: three
+/// rows at a 155px pitch with no gap between them.
+///
+/// **How the axis is filled.** The one free variable in a layout
+/// definition is `primFontSz` ([`Size::Font`]), so when any child's size
+/// references it, [`solve_font_emu`] picks the value that makes the stack
+/// exactly fill `parent_box` along the axis. When no child does, the sizes
+/// are fixed fractions and the stack is scaled down **only if it
+/// overflows** — that split is what PowerPoint's own numbers show:
+///
+///   - `hList3`'s `pillars` row gives both children `w="1.0 * w"`, i.e.
+///     twice the row: it overflows, is scaled by 1/2, and PowerPoint puts
+///     the split exactly at the row's midpoint.
+///   - `list1`'s `parentLin` row holds a `0.05 * w` spacer and a
+///     `0.7 * w` rectangle — 75% of the row. It does **not** stretch to
+///     fill: PowerPoint leaves the right quarter of that row empty and
+///     honors the node's own `horzAlign="l"`.
+///   - PowerPoint's *own* resolved geometry for `hList1` (in
+///     `poi_customGeo.pptx`, which unlike `lo_sd_fill-color-list.pptx`
+///     does ship a drawing part) confirms the overflow case exactly: four
+///     `composite` columns at `w="1.0 * w"` plus three `space` gaps at
+///     `0.14 * w(composite)` is 4.42 rows' worth, and the columns come out
+///     at 1757139 EMU in a 7772400 EMU frame — 4.42 of them to 6 EMU.
+///
+/// Any leftover is centered, ECMA's own `vertAlign`/`horzAlign` default,
+/// unless the node names `l`/`t` (start) or `r`/`b` (end).
+fn layout_linear(
+    layout_tree: &RawTree,
+    nodes: &[PresNode],
+    parent: usize,
+    parent_box: Box4,
+    kids: &[usize],
+    inherited_font_emu: i64,
+) -> (Vec<Box4>, i64) {
+    let parent_name = &nodes[parent].pres_name;
+    let axis = linear_axis(layout_tree, parent_name);
+    let (extent, cross) = match axis {
+        Axis::Horizontal => (parent_box.2, parent_box.3),
+        Axis::Vertical => (parent_box.3, parent_box.2),
+    };
+
+    // Each child's along-axis size, split into the part that is already
+    // in EMU and the part that is a multiple of the unresolved font size.
+    let along: Vec<(i64, f64)> = kids
+        .iter()
+        .map(|&k| natural_size_along(layout_tree, &nodes[k].pres_name, axis, parent_box, 4))
+        .collect();
+    let fixed: i64 = along.iter().map(|&(f, _)| f).sum();
+    let font_fact: f64 = along.iter().map(|&(_, c)| c).sum();
+
+    // **`primFontSz` is resolved once per diagram, not once per node.**
+    // The node that resolves it is the first `lin` whose own children's
+    // along-axis sizes reference it — `list1`'s root, whose three row
+    // heights are all multiples of it — and every node below then uses
+    // that same value. Solving it locally instead would give `list1`'s
+    // `parentLin` row, whose two children are pure `w` fractions and
+    // reference no font size at all, a resolved size of zero, and the
+    // rounded rectangle inside it (`h = 0.82 * primFontSz`) would come
+    // out zero-height and paint nothing at all.
+    let font_emu = if inherited_font_emu > 0 {
+        inherited_font_emu
+    } else {
+        solve_font_emu(extent, fixed, font_fact)
+    };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    let mut sizes: Vec<i64> = along
+        .iter()
+        .map(|&(f, c)| f + (c * font_emu as f64).round() as i64)
+        .collect();
+
+    // Overflow (and only overflow) is absorbed proportionally.
+    let total: i64 = sizes.iter().sum();
+    if total > extent && total > 0 {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+        let scale = extent as f64 / total as f64;
+        for s in &mut sizes {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+            {
+                *s = (*s as f64 * scale).round() as i64;
+            }
+        }
+    }
+    let total: i64 = sizes.iter().sum();
+    // Offset of the first child from the parent's own leading edge along
+    // the axis.
+    let mut cursor = match linear_align(layout_tree, parent_name, axis) {
+        LinAlign::Start => 0,
+        LinAlign::Center => (extent - total) / 2,
+        LinAlign::End => extent - total,
+    };
+
+    let mut boxes = Vec::with_capacity(kids.len());
+    for (&k, &size) in kids.iter().zip(sizes.iter()) {
+        // The CROSS-axis size is that child's own constraint on the other
+        // dimension, defaulting to the parent's full extent — ECMA's own
+        // default, and what `list1`'s `childText` (`w="1.0 * w"`) and its
+        // unconstrained `negativeSpace` both land on.
+        let (cross_fixed, cross_fact) = natural_size_along(
+            layout_tree,
+            &nodes[k].pres_name,
+            axis.other(),
+            parent_box,
+            4,
+        );
+        #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+        let cross_size = if cross_fixed == 0 && cross_fact == 0.0 {
+            cross
+        } else {
+            cross_fixed + (cross_fact * font_emu as f64).round() as i64
+        };
+        boxes.push(match axis {
+            Axis::Horizontal => (parent_box.0 + cursor, parent_box.1, size, cross_size),
+            Axis::Vertical => (parent_box.0, parent_box.1 + cursor, cross_size, size),
+        });
+        cursor += size;
+    }
+    (boxes, font_emu)
+}
+
+/// The value of `primFontSz`, in EMU, that makes a stack of
+/// `fixed + fact * primFontSz` sizes exactly fill `extent`.
+///
+/// `primFontSz` is the one quantity a `dgm:layoutDef` leaves free: a
+/// `dgm:constr type="primFontSz"` declares a starting point and a
+/// `dgm:rule type="primFontSz" val="5" max="NaN"` lets the engine move it,
+/// with no upper bound. `list1` is a layout that needs it moved **up**:
+/// every height in its vertical stack is a multiple of `primFontSz`
+/// (`0.82` for the rounded rectangle, `-0.41` for the negative space that
+/// pulls the next row up over it, `0.7` for the outlined box), so at the
+/// declared 65pt the three rows would fill 61% of the frame, and
+/// PowerPoint's own export fills it.
+///
+/// Returns `0` when nothing references the font size, which leaves every
+/// size in the stack exactly as its own fraction constraint gave it —
+/// `hList3`'s behavior, unchanged.
+fn solve_font_emu(extent: i64, fixed: i64, fact: f64) -> i64 {
+    if fact <= 0.0 {
+        return 0;
+    }
+    // 5pt, the floor every `dgm:rule type="primFontSz"` in this corpus
+    // declares; there is no ceiling (`max="NaN"`).
+    const MIN_EMU: i64 = 5 * 12_700;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    let solved = ((extent - fixed) as f64 / fact).round() as i64;
+    solved.max(MIN_EMU)
+}
+
+/// One node's size along `axis`, as `(emu, primFontSz multiplier)`.
+///
+/// `(0, 0.0)` means the node declares no size on that axis at all, which
+/// the callers read as "take the default" — the parent's full extent on
+/// the cross axis, zero along a `lin`.
+///
+/// `val="INF"` ([`Size::Inf`]) means "as big as this node's own content",
+/// and is resolved by recursing: a `lin` measured along its own stacking
+/// axis sums its children, anything else takes the largest. `list1`'s
+/// `parentLin` is the only node in either supported layout that uses it,
+/// and it resolves through this to its one rounded rectangle's own
+/// `0.82 * primFontSz`.
+fn natural_size_along(
+    layout_tree: &RawTree,
+    name: &str,
+    axis: Axis,
+    parent_box: Box4,
+    depth: u8,
+) -> (i64, f64) {
+    // **A presentation node whose layout node does not exist contributes
+    // nothing.** `data1.xml` is a cache of a previous layout run, and
+    // `lo_sd_smartart-linear-rule-vert.pptx` is a file whose two caches
+    // disagree: its presentation tree still carries two
+    // `spaceBetweenRectangles` points, but the `dgm:forEach` that creates
+    // that node is *commented out* of the same file's `layout1.xml` —
+    // while the root's `h for="ch" forName="spaceBetweenRectangles"
+    // fact="0.15"` constraint is still there, orphaned. PowerPoint runs
+    // the layout definition, so it draws no gap, and its export shows the
+    // three rows at a uniform pitch with none. Honoring the orphaned
+    // constraint instead would add 0.3 * primFontSz of empty space and
+    // move every row by up to 10px.
+    if layout_node_by_name(layout_tree, name).is_none() {
+        return (0, 0.0);
+    }
+    let want = match axis {
+        Axis::Horizontal => ConstrKind::Width,
+        Axis::Vertical => ConstrKind::Height,
+    };
+    let declared = node_constraints(layout_tree, name)
+        .into_iter()
+        .find(|c| c.kind == want)
+        .map(|c| c.size);
+    match declared {
+        Some(Size::Frac { dim, fact }) => {
+            let base = match dim {
+                RefDim::Width => parent_box.2,
+                RefDim::Height => parent_box.3,
+            };
+            #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+            ((base as f64 * fact).round() as i64, 0.0)
+        }
+        Some(Size::Font { fact }) => (0, fact),
+        Some(Size::Inf) | None if depth > 0 => {
+            let Some(node) = layout_node_by_name(layout_tree, name) else {
+                return (0, 0.0);
+            };
+            let kids = child_layout_node_names(layout_tree, node);
+            if kids.is_empty() {
+                return (0, 0.0);
+            }
+            let sum_axis = layout_alg(layout_tree, name) == Some(Alg::Linear)
+                && linear_axis(layout_tree, name) == axis;
+            let mut acc = (0i64, 0f64);
+            for kid in kids {
+                let s = natural_size_along(layout_tree, &kid, axis, parent_box, depth - 1);
+                if sum_axis {
+                    acc = (acc.0 + s.0, acc.1 + s.1);
+                } else if (s.1, s.0) > (acc.1, acc.0) {
+                    acc = s;
+                }
+            }
+            acc
+        }
+        _ => (0, 0.0),
+    }
+}
+
 /// `parent_box` narrowed by one child's own constraint set. An absent
 /// constraint takes ECMA's own default: full width, full height, flush to
 /// the parent's top-left.
+///
+/// Only [`Size::Frac`] constraints are applied here: this is the
+/// `composite` path, and neither supported layout gives a `composite`
+/// child a font-relative or `INF` size.
 fn apply_constraints(parent_box: Box4, cs: &[Constr]) -> Box4 {
     let (px, py, pw, ph) = parent_box;
     let (mut w, mut h, mut t, mut l) = (pw, ph, 0i64, 0i64);
     for c in cs {
-        let base = match c.ref_dim {
+        let Size::Frac { dim, fact } = c.size else {
+            continue;
+        };
+        let base = match dim {
             RefDim::Width => pw,
             RefDim::Height => ph,
         };
         #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-        let v = (base as f64 * c.fact).round() as i64;
+        let v = (base as f64 * fact).round() as i64;
         match c.kind {
             ConstrKind::Width => w = v,
             ConstrKind::Height => h = v,
@@ -604,14 +924,81 @@ fn child_constraints(layout_tree: &RawTree, parent: &str, child: &str) -> Vec<Co
     let Some(list) = direct_child_by_local(layout_tree, node, b"constrLst") else {
         return Vec::new();
     };
+    constraints_in(layout_tree, list, child)
+}
+
+/// Every geometry constraint the whole layout definition declares *for*
+/// the node named `name`, wherever it is declared.
+///
+/// ECMA puts a node's own size in an ANCESTOR's `constrLst`, keyed by
+/// `for="ch"` (a direct child) or `for="des"` (any descendant), and
+/// `list1` uses both: its root declares `w for="des" forName="parentText"`
+/// for a grandchild and `h for="ch" forName="childText"` for a child, in
+/// the same list. `dgm:layoutNode@name` is unique within a
+/// `dgm:layoutDef`, so scanning the whole definition for the constraints
+/// that *name* this node finds exactly the ones an ancestor walk would
+/// have found — the same argument [`prim_font_sz_anywhere`] already makes,
+/// and without a parent link the raw tree does not carry.
+///
+/// A `refType="w"`/`"h"` in such a constraint refers to the *declaring*
+/// node's own dimension rather than the immediate parent's. This resolves
+/// it against the immediate parent, which is exact for both supported
+/// layouts: every `for="des"` fraction in `list1` is declared on the root
+/// `linear` node, and the intermediate `parentLin` rows are constrained to
+/// `w="1.0 * w"` of that same root, so the two readings are the same
+/// number. A layout where they differ is a disclosed narrowing, not a
+/// silent one.
+fn node_constraints(layout_tree: &RawTree, name: &str) -> Vec<Constr> {
+    fn walk(tree: &RawTree, node: usize, name: &str, out: &mut Vec<Constr>) {
+        let RawKind::Element {
+            name: elem,
+            children,
+            ..
+        } = &tree.node(node).kind
+        else {
+            return;
+        };
+        if local_tag(elem) == b"constrLst" {
+            out.extend(constraints_in(tree, node, name));
+            return;
+        }
+        for &c in children {
+            walk(tree, c, name, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(layout_tree, layout_tree.root_index(), name, &mut out);
+    out
+}
+
+/// The modelled `<dgm:constr>` children of one `dgm:constrLst` that name
+/// `child` through `for="ch"`/`for="des"`.
+///
+/// **A constraint carrying an `@op` is skipped.** `op="lte"`/`"gte"`/
+/// `"equ"` turn a constraint into an inequality over the solved system,
+/// and this module solves no system. Skipping is what PowerPoint's own
+/// export of `list1` shows to be right *there*: that layout gives
+/// `negativeSpace` a plain `h = -0.41 * primFontSz` and then two `op`
+/// entries pinning it to `-0.82 * h(parentText)`, i.e. `-0.6724 *
+/// primFontSz`. The plain value is the one PowerPoint draws — every
+/// rounded rectangle's vertical CENTRE lands exactly on the top edge of
+/// the outlined box below it, which is `h + (-0.41/0.82) * h = h/2`, on
+/// all three rows to within half a pixel. The `op` reading would put it a
+/// third of the way down instead.
+fn constraints_in(layout_tree: &RawTree, list: usize, child: &str) -> Vec<Constr> {
     let RawKind::Element { children, .. } = &layout_tree.node(list).kind else {
         return Vec::new();
     };
     let mut out = Vec::new();
     for &c in children {
-        if element_attr_utf8(layout_tree, c, b"for").as_deref() != Some("ch")
-            || element_attr_utf8(layout_tree, c, b"forName").as_deref() != Some(child)
+        if !matches!(
+            element_attr_utf8(layout_tree, c, b"for").as_deref(),
+            Some("ch" | "des")
+        ) || element_attr_utf8(layout_tree, c, b"forName").as_deref() != Some(child)
         {
+            continue;
+        }
+        if element_attr_utf8(layout_tree, c, b"op").is_some() {
             continue;
         }
         let Some(kind) = element_attr_utf8(layout_tree, c, b"type").and_then(|t| match t.as_str() {
@@ -623,25 +1010,168 @@ fn child_constraints(layout_tree: &RawTree, parent: &str, child: &str) -> Vec<Co
         }) else {
             continue;
         };
-        let Some(ref_dim) =
-            element_attr_utf8(layout_tree, c, b"refType").and_then(|t| match t.as_str() {
-                "w" => Some(RefDim::Width),
-                "h" => Some(RefDim::Height),
-                _ => None,
-            })
-        else {
-            continue;
-        };
         let fact = element_attr_utf8(layout_tree, c, b"fact")
             .and_then(|f| f.parse::<f64>().ok())
             .unwrap_or(1.0);
-        out.push(Constr {
-            kind,
-            ref_dim,
-            fact,
-        });
+        let size = match element_attr_utf8(layout_tree, c, b"refType").as_deref() {
+            Some("w") => Size::Frac {
+                dim: RefDim::Width,
+                fact,
+            },
+            Some("h") => Size::Frac {
+                dim: RefDim::Height,
+                fact,
+            },
+            Some("primFontSz") => Size::Font { fact },
+            _ if element_attr_utf8(layout_tree, c, b"val").as_deref() == Some("INF") => Size::Inf,
+            _ => continue,
+        };
+        out.push(Constr { kind, size });
     }
     out
+}
+
+/// The `dgm:layoutNode@name` of every layout node directly under `node`,
+/// in document order — searching *through* the `dgm:forEach` and
+/// `dgm:choose` wrappers a layout definition puts between a node and its
+/// children, but never through a nested `dgm:layoutNode` (those are
+/// grandchildren).
+fn child_layout_node_names(layout_tree: &RawTree, node: usize) -> Vec<String> {
+    fn walk(tree: &RawTree, node: usize, out: &mut Vec<String>) {
+        let RawKind::Element { children, .. } = &tree.node(node).kind else {
+            return;
+        };
+        for &c in children {
+            let RawKind::Element { name, .. } = &tree.node(c).kind else {
+                continue;
+            };
+            match local_tag(name) {
+                b"layoutNode" => {
+                    if let Some(n) = element_attr_utf8(tree, c, b"name") {
+                        out.push(n);
+                    }
+                }
+                b"forEach" | b"choose" | b"if" | b"else" => walk(tree, c, out),
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(layout_tree, node, &mut out);
+    out
+}
+
+/// The stacking axis of the `lin` node called `name`, from its own
+/// `dgm:param type="linDir"`. ECMA's default is `fromL`, i.e. horizontal.
+fn linear_axis(layout_tree: &RawTree, name: &str) -> Axis {
+    match layout_param(layout_tree, name, "linDir").as_deref() {
+        Some("fromT" | "fromB") => Axis::Vertical,
+        _ => Axis::Horizontal,
+    }
+}
+
+/// Where a `lin` node puts a stack shorter than its own box: its
+/// `vertAlign` when stacking vertically, `horzAlign` when horizontally.
+fn linear_align(layout_tree: &RawTree, name: &str, axis: Axis) -> LinAlign {
+    let param = match axis {
+        Axis::Horizontal => "horzAlign",
+        Axis::Vertical => "vertAlign",
+    };
+    match layout_param(layout_tree, name, param).as_deref() {
+        Some("l" | "t") => LinAlign::Start,
+        Some("r" | "b") => LinAlign::End,
+        _ => LinAlign::Center,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinAlign {
+    Start,
+    Center,
+    End,
+}
+
+/// `<dgm:layoutNode name="{name}">/dgm:alg/dgm:param[@type="{ty}"]@val`.
+fn layout_param(layout_tree: &RawTree, name: &str, ty: &str) -> Option<String> {
+    let node = layout_node_by_name(layout_tree, name)?;
+    let alg = find_first_by_local_name(layout_tree, node, b"alg")?;
+    let RawKind::Element { children, .. } = &layout_tree.node(alg).kind else {
+        return None;
+    };
+    children.iter().find_map(|&c| {
+        let RawKind::Element { name: n, .. } = &layout_tree.node(c).kind else {
+            return None;
+        };
+        (local_tag(n) == b"param" && element_attr_utf8(layout_tree, c, b"type").as_deref() == Some(ty))
+            .then(|| element_attr_utf8(layout_tree, c, b"val"))
+            .flatten()
+    })
+}
+
+/// The paragraph alignment a `dgm:alg type="tx"` node gives text that
+/// authors none of its own: its `parTxLTRAlign` param, defaulting to the
+/// `tx` algorithm's own `ctr`.
+fn text_align(layout_tree: &RawTree, name: &str) -> AlignKind {
+    match layout_param(layout_tree, name, "parTxLTRAlign").as_deref() {
+        Some("l") => AlignKind::Left,
+        Some("r") => AlignKind::Right,
+        Some("just") => AlignKind::Justify,
+        _ => AlignKind::Center,
+    }
+}
+
+/// `<dgm:layoutNode name="{name}">/dgm:shape@type`, mapped through the one
+/// shared preset table. [`PathKind::Rect`] for a node that declares no
+/// type, the same honest default the drawing-part path uses.
+fn shape_path_kind(layout_tree: &RawTree, name: &str) -> PathKind {
+    let Some(shape) = layout_shape(layout_tree, name) else {
+        return PathKind::Rect;
+    };
+    match element_attr_utf8(layout_tree, shape, b"type") {
+        // `dgm:shape` carries a `dgm:adjLst`, never an `a:avLst`, so
+        // every preset takes its own ECMA default guide.
+        Some(t) => crate::shape_kind::preset_name_kind(&t, ""),
+        None => PathKind::Rect,
+    }
+}
+
+/// `<dgm:layoutNode name="{name}">/dgm:shape@hideGeom="1"` — ECMA's "this
+/// node positions something but paints nothing".
+fn shape_hide_geom(layout_tree: &RawTree, name: &str) -> bool {
+    layout_shape(layout_tree, name)
+        .and_then(|s| element_attr_utf8(layout_tree, s, b"hideGeom"))
+        .as_deref()
+        == Some("1")
+}
+
+/// `<dgm:layoutNode name="{name}">/dgm:shape@zOrderOff`, `0` when absent.
+fn shape_z_order_off(layout_tree: &RawTree, name: &str) -> i64 {
+    layout_shape(layout_tree, name)
+        .and_then(|s| element_attr_utf8(layout_tree, s, b"zOrderOff"))
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0)
+}
+
+/// The `dgm:shape` of the layout node called `name`, searching through the
+/// `dgm:choose`/`dgm:if` wrapper `vList3`-style layouts put around it but
+/// never into a nested `dgm:layoutNode`.
+fn layout_shape(layout_tree: &RawTree, name: &str) -> Option<usize> {
+    fn walk(tree: &RawTree, node: usize) -> Option<usize> {
+        let RawKind::Element { children, .. } = &tree.node(node).kind else {
+            return None;
+        };
+        children.iter().find_map(|&c| {
+            let RawKind::Element { name: n, .. } = &tree.node(c).kind else {
+                return None;
+            };
+            match local_tag(n) {
+                b"shape" => Some(c),
+                b"choose" | b"if" | b"else" => walk(tree, c),
+                _ => None,
+            }
+        })
+    }
+    walk(layout_tree, layout_node_by_name(layout_tree, name)?)
 }
 
 /// The font size for the shape named `pres_name`, in hundredths of a

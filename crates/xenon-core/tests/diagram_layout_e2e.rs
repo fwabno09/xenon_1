@@ -249,3 +249,130 @@ fn real_world_lo_sd_smartart_org_chart2_is_refused_rather_than_laid_out_wrongly(
          test with real pixel pins against PowerPoint; do not simply delete it."
     );
 }
+
+/// `(x, y, PowerPoint's own exported RGB there, label)` for
+/// `lo_sd_smartart-linear-rule-vert.pptx`, the corpus's `list1`
+/// ("Vertical Box List") fixture — a `roundRect` per item over a
+/// full-width outlined `rect` that the negative space pulls up over it.
+///
+/// **Every value is read out of PowerPoint's own COM-exported 960x720 PNG
+/// of this slide, at the same pixel**, and every one of these fifteen
+/// points is currently an exact match. They are chosen to sit in flat
+/// fill, at least 4px clear of any edge this engine's disclosed ~5px
+/// `primFontSz` residual could move (see `diagram_layout`'s own module
+/// doc), and clear of every glyph.
+///
+/// Three of them are load-bearing beyond "the diagram exists":
+///
+///   - `(70, 200)` and `(70, 250)` are inside `parentLeftMargin`, the
+///     5%-wide spacer that pushes each rounded rectangle right. It
+///     carries `presStyleLbl="node1"` — the *same* label as the rectangle
+///     — so without `dgm:shape@hideGeom="1"` it paints an accent1 slab
+///     there. PowerPoint's export is white.
+///   - `(400, 260)` is in the band where `childText`'s box overlaps the
+///     rounded rectangle above it. `childText`'s `conFgAcc1` fill is
+///     `lt1`, so painting it in tree order rather than at its own
+///     `zOrderOff="-2"` turns this pixel white.
+const LIST1_BANDS: &[(u32, u32, [u8; 3], &str)] = &[
+    (150, 230, [79, 129, 189], "row 1 rounded rect, left end"),
+    (400, 230, [79, 129, 189], "row 1 rounded rect, middle"),
+    (650, 230, [79, 129, 189], "row 1 rounded rect, right end"),
+    (400, 260, [79, 129, 189], "row 1 rect, under childText's own box"),
+    (400, 386, [79, 129, 189], "row 2 rounded rect"),
+    (400, 415, [79, 129, 189], "row 2 rounded rect, lower half"),
+    (150, 590, [79, 129, 189], "row 3 rounded rect, left end"),
+    (650, 590, [79, 129, 189], "row 3 rounded rect, right end"),
+    (400, 541, [79, 129, 189], "row 3 rounded rect, middle"),
+    (70, 200, [255, 255, 255], "parentLeftMargin, row 1 (hideGeom)"),
+    (70, 250, [255, 255, 255], "parentLeftMargin, row 1 lower (hideGeom)"),
+    (800, 250, [255, 255, 255], "childText interior, right of the rect"),
+    (850, 300, [255, 255, 255], "childText interior, right of the rect"),
+    (400, 150, [255, 255, 255], "above the frame's top edge"),
+    (400, 660, [255, 255, 255], "below the frame's bottom edge"),
+];
+
+/// `list1` laid out from its own constraint list, pinned against
+/// PowerPoint.
+///
+/// Before this, `lo_sd_smartart-linear-rule-vert.pptx` painted **nothing
+/// at all** — its `ppt/diagrams/drawing1.xml` is the same 436-byte empty
+/// shell `lo_sd_table-list.pptx` ships — and it was the corpus's worst
+/// remaining fixture at `blur_abs` 37.201 with 0.00% of PowerPoint's own
+/// ink covered.
+///
+/// The whole layout follows from three numbers in `layout1.xml`'s root
+/// `constrLst`, applied to the frame's own 8229600x4525963 `a:ext`:
+/// each row is `0.82 * primFontSz` tall, each `negativeSpace` is
+/// `-0.41 * primFontSz`, each `childText` is `0.70 * primFontSz`, and
+/// `primFontSz` is whatever makes the three of them fill the frame. That
+/// the negative space is exactly *half* a row is visible in PowerPoint's
+/// own export as each rounded rectangle's vertical centre landing on the
+/// top edge of the outlined box below it, on all three rows.
+#[test]
+fn real_world_lo_sd_smartart_linear_rule_vert_lays_out_list1_from_its_layout_definition() {
+    let Some(pptx_bytes) = test_examples_pptx_or_skip("lo_sd_smartart-linear-rule-vert.pptx")
+    else {
+        return;
+    };
+    let png_bytes =
+        render_slide_png_with_theme(&pptx_bytes, "/ppt/slides/slide1.xml", SCALE_FX_ONE)
+            .expect("renders");
+    let (width, height, pixels) = decode_png(&png_bytes);
+    assert_eq!(
+        (width, height),
+        (960, 720),
+        "4:3 slide at scale 1.0 per its own sldSz -- the sample coordinates below are \
+         in this exact device grid and are meaningless in any other"
+    );
+    let px = |x: u32, y: u32| -> [u8; 3] {
+        let i = ((y * width + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2]]
+    };
+    for &(x, y, expected, label) in LIST1_BANDS {
+        assert_eq!(
+            px(x, y),
+            expected,
+            "({x}, {y}) {label}: PowerPoint's own export reads {expected:?} there. \
+             Plain white where a band is expected means the diagram resolved no \
+             shapes at all -- the drawing part is an empty shell, so every rectangle \
+             on this slide exists only if diagram_layout::synthesize_diagram_shapes \
+             laid it out."
+        );
+    }
+
+    // The full-width `childText` boxes are the only thing on this slide
+    // that reaches the frame's own left and right edges, so the accent1
+    // ink's horizontal extent measures them directly. PowerPoint's own
+    // export puts their 3px strokes at x 47..49 and 911..913, i.e. box
+    // edges at 48 and 912 -- exactly the frame's own 457200 EMU offset
+    // and 8229600 EMU width. Vertically PowerPoint's ink runs y 175..639
+    // against this engine's 169..643: the ~5px is the disclosed
+    // `primFontSz` residual, and the tolerance is set to admit exactly
+    // that and nothing looser.
+    let mut bbox: Option<(u32, u32, u32, u32)> = None;
+    for y in 0..height {
+        for x in 0..width {
+            let i = ((y * width + x) * 4) as usize;
+            let d = |a: u8, b: u8| u32::from(a.abs_diff(b));
+            if d(pixels[i], 79).max(d(pixels[i + 1], 129)).max(d(pixels[i + 2], 189)) < 40 {
+                bbox = Some(match bbox {
+                    None => (x, y, x, y),
+                    Some((x0, y0, x1, y1)) => (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
+                });
+            }
+        }
+    }
+    let (x0, y0, x1, y1) = bbox.expect("the diagram paints some accent1 ink at all");
+    assert!(
+        x0.abs_diff(47) <= 2 && x1.abs_diff(913) <= 2,
+        "accent1 ink spans x {x0}..{x1}; PowerPoint's own export spans 47..913. The \
+         childText boxes are constrained to the frame's full width, so a horizontal \
+         miss here is a wrong box rather than the disclosed font-size residual."
+    );
+    assert!(
+        y0.abs_diff(175) <= 8 && y1.abs_diff(639) <= 8,
+        "accent1 ink spans y {y0}..{y1}; PowerPoint's own export spans 175..639. \
+         Tolerance 8 admits the disclosed ~5px primFontSz residual (this engine \
+         solves 107.0pt where PowerPoint used 105) and nothing looser."
+    );
+}
