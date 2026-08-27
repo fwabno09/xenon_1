@@ -43,7 +43,11 @@
 
 use xenon_model::object_id::ObjectId;
 use xenon_model::tree::{ShapeNode, ShapeTree};
-use xenon_raster::scene::{PathKind, CUSTOM_POLYGON_MAX_POINTS};
+use xenon_layout::guides::Guides;
+use xenon_layout::math::round_emu;
+use xenon_raster::scene::{
+    CustomContour, PathFillMode, PathKind, CUSTOM_POLYGON_MAX_CONTOURS, CUSTOM_POLYGON_MAX_POINTS,
+};
 use xenon_xml::emit::UnknownBag;
 
 use crate::diagram::diagram_data_rel_id_in_graphic_frame_bag;
@@ -123,7 +127,17 @@ pub fn preset_name_kind(prst: &str, av_lst_text: &str) -> PathKind {
         // apex, `(2,2)`→bottom-right) is the identical triangle, just
         // starting from a different vertex in the closed loop — the same
         // three points, same resulting fill.
-        "triangle" | "flowChartExtract" => PathKind::Triangle,
+        // Batch 15: `triangle` resolves its `adj` (the apex's horizontal
+        // position) instead of discarding it. `flowChartExtract` shares
+        // the variant but declares **no `avLst` at all** — its own path
+        // is literally this preset at `adj = 50000` — so it is pinned to
+        // the default rather than reading a guide it never carries.
+        "triangle" => PathKind::Triangle {
+            adj: extract_adj_guide_value(text).unwrap_or(TRIANGLE_DEFAULT_ADJ),
+        },
+        "flowChartExtract" => PathKind::Triangle {
+            adj: TRIANGLE_DEFAULT_ADJ,
+        },
         // Four more no-`avLst` flowchart presets, each its own distinct
         // fixed polygon (verified this round — see
         // `xenon_raster::scene::PathKind`'s own doc comment for each
@@ -140,6 +154,189 @@ pub fn preset_name_kind(prst: &str, av_lst_text: &str) -> PathKind {
         // the real `presetShapeDefinitions.xml`, not the same round-2
         // fetch reused from memory).
         "dodecagon" => PathKind::Dodecagon,
+        // Round 9's confirmed bug (`Test_Examples/google_slides/
+        // gslides_003_shape_gallery_5sl.pptx` slides 2 and 3): both of
+        // these previously fell through to the `_ => PathKind::Rect` arm
+        // below and painted their full rotated bounding box -- the
+        // identical "unrecognized preset, silent bounding-box fallback"
+        // failure mode `rightArrow`/`leftArrow` had before round 5 and
+        // the `curvedConnector*` family had before round 6. Measured
+        // against a real PowerPoint 16.0 export of that file, the Rect
+        // fallback painted 28196px where the true pentagon covers
+        // 19352px, and 28024px where the true hexagon covers 21004px.
+        //
+        // `pentagon` is ECMA's *regular* pentagon (apex top-center),
+        // distinct from `flowChartOffpageConnector`'s own "home plate"
+        // pentagon this module already maps above; its `avLst` carries
+        // only the fixed `hf`/`vf` shaping constants, no adjustable
+        // guide, so it takes no parameter. `hexagon` does carry a real
+        // `adj` (default 25000), extracted the same
+        // `extract_adj_guide_value` way `roundRect`/`snip1Rect` already
+        // are. See each variant's own doc comment on
+        // `xenon_raster::scene::PathKind` for the fetched
+        // `<a:gdLst>`/`<a:pathLst>` and the pixel confirmation.
+        "pentagon" => PathKind::Pentagon,
+        // Round 10 phase 2 (`Test_Examples/pptx/lo_sd_tdf114848.pptx`
+        // slides 3 and 6, a LibreOffice "every shape" deck): three more
+        // presets that previously painted their bounding box.
+        // `heptagon`/`decagon` carry no `adj` at all — only fixed
+        // `hf`/`vf` stretch constants — so they take no parameter;
+        // `star4` carries `adj` (default 12500), its inner-vertex radius.
+        "heptagon" => PathKind::Heptagon,
+        "decagon" => PathKind::Decagon,
+        "star4" => PathKind::Star4 {
+            adj: extract_adj_guide_value(text).unwrap_or(STAR4_DEFAULT_ADJ),
+        },
+        "hexagon" => PathKind::Hexagon {
+            adj: extract_adj_guide_value(text).unwrap_or(HEXAGON_DEFAULT_ADJ),
+        },
+        // Corpus sweep phase 2 batch 2, same fixture: the arc-bearing and
+        // hole-bearing presets. `pie` is this module's first preset whose
+        // adjustable guides are *angles* rather than Pct1000 ratios (see
+        // `PIE_DEFAULT_ST_ANG`), and `donut`/`frame` the first whose fill
+        // has a hole in it — see `xenon_raster::scene::PathKind::
+        // ring_contours` for the opposite-winding construction that
+        // depends on, and `PathKind::Pie` for the `w`/`h` cross term in
+        // the true-angle → parametric-angle conversion.
+        "pie" => PathKind::Pie {
+            st_ang: extract_named_adj_guide_value(text, "adj1").unwrap_or(PIE_DEFAULT_ST_ANG),
+            en_ang: extract_named_adj_guide_value(text, "adj2").unwrap_or(PIE_DEFAULT_EN_ANG),
+        },
+        "donut" => PathKind::Donut {
+            adj: extract_adj_guide_value(text).unwrap_or(DONUT_DEFAULT_ADJ),
+        },
+        "frame" => PathKind::Frame {
+            adj: extract_named_adj_guide_value(text, "adj1").unwrap_or(FRAME_DEFAULT_ADJ),
+        },
+        // Batch 3: the third winding-hole preset, and the one that needed
+        // no new machinery at all -- three contours through the same
+        // multi-contour fill `donut`/`frame` already use.
+        "noSmoking" => PathKind::NoSmoking {
+            adj: extract_adj_guide_value(text).unwrap_or(NO_SMOKING_DEFAULT_ADJ),
+        },
+        // Batch 4: five straight-edge presets whose vertices are
+        // `adj`-driven insets from the box edges. Four carry an
+        // `ss = min(w,h)` cross term; see `xenon_raster::scene::PathKind::
+        // inset_polygon_points` for the per-preset derivation.
+        // Batch 8: the last two on that fixture's slide 6. `can`'s three
+        // `<a:path>` elements are independent overlays (its lid covers
+        // the body rather than subtracting from it); `teardrop`'s single
+        // path mixes arcs with `quadBezTo`, flattened like the arcs.
+        "can" => PathKind::Can {
+            adj: extract_adj_guide_value(text).unwrap_or(CAN_DEFAULT_ADJ),
+        },
+        "teardrop" => PathKind::Teardrop {
+            adj: extract_adj_guide_value(text).unwrap_or(TEARDROP_DEFAULT_ADJ),
+        },
+        // Batch 7: `bevel`'s sub-paths differ by ECMA `ST_PathFillMode`
+        // shading tier rather than by geometry -- see
+        // `xenon_raster::render::path_shade_fill` for those tiers'
+        // measured factors.
+        "bevel" => PathKind::Bevel {
+            adj: extract_adj_guide_value(text).unwrap_or(BEVEL_DEFAULT_ADJ),
+        },
+        // Batch 6: `funnel` carries no `avLst` at all -- the only preset
+        // this module maps with nothing adjustable -- so it takes no
+        // parameter, despite being the most involved geometry here (three
+        // off-centre ellipses, see `xenon_raster::scene::PathKind::Funnel`).
+        "funnel" => PathKind::Funnel,
+        // Batch 5: two more arc-bearing presets, both single-contour.
+        // `blockArc` shares `pie`'s angle-guide idiom (its `adj1`/`adj2`
+        // are 60000ths of a degree, not Pct1000) and adds a `ss`-fraction
+        // thickness; `plaque` is a plain `ss` fraction.
+        // Batch 12: a rounded speech bubble whose tail anchor is
+        // deliberately unpinned -- `adj1`/`adj2` routinely place it
+        // outside the shape, so no clamp is applied here or downstream.
+        "wedgeRoundRectCallout" => PathKind::WedgeRoundRectCallout {
+            adj1: extract_named_adj_guide_value(text, "adj1").unwrap_or(WEDGE_CALLOUT_DEFAULT_ADJ1),
+            adj2: extract_named_adj_guide_value(text, "adj2").unwrap_or(WEDGE_CALLOUT_DEFAULT_ADJ2),
+            adj3: extract_named_adj_guide_value(text, "adj3").unwrap_or(WEDGE_CALLOUT_DEFAULT_ADJ3),
+        },
+        "blockArc" => PathKind::BlockArc {
+            st_ang: extract_named_adj_guide_value(text, "adj1")
+                .unwrap_or(BLOCK_ARC_DEFAULT_ST_ANG),
+            i_st_ang: extract_named_adj_guide_value(text, "adj2")
+                .unwrap_or(BLOCK_ARC_DEFAULT_I_ST_ANG),
+            adj3: extract_named_adj_guide_value(text, "adj3").unwrap_or(BLOCK_ARC_DEFAULT_ADJ3),
+        },
+        "plaque" => PathKind::Plaque {
+            adj: extract_adj_guide_value(text).unwrap_or(PLAQUE_DEFAULT_ADJ),
+        },
+        // Batch 10: `mathNotEqual`, the largest single error left on that
+        // fixture's slide 3. Its `adj2` is an **angle** (60000ths of a
+        // degree, pinned to +-20 degrees of vertical) while `adj1`/`adj3`
+        // are Pct1000 -- a mixed guide set like `blockArc`'s.
+        "mathNotEqual" => PathKind::MathNotEqual {
+            adj1: extract_named_adj_guide_value(text, "adj1")
+                .unwrap_or(MATH_NOT_EQUAL_DEFAULT_ADJ1),
+            adj2: extract_named_adj_guide_value(text, "adj2")
+                .unwrap_or(MATH_NOT_EQUAL_DEFAULT_ADJ2),
+            adj3: extract_named_adj_guide_value(text, "adj3")
+                .unwrap_or(MATH_NOT_EQUAL_DEFAULT_ADJ3),
+        },
+        "parallelogram" => PathKind::Parallelogram {
+            adj: extract_adj_guide_value(text).unwrap_or(PARALLELOGRAM_DEFAULT_ADJ),
+        },
+        "corner" => PathKind::Corner {
+            adj1: extract_named_adj_guide_value(text, "adj1").unwrap_or(CORNER_DEFAULT_ADJ),
+            adj2: extract_named_adj_guide_value(text, "adj2").unwrap_or(CORNER_DEFAULT_ADJ),
+        },
+        "diagStripe" => PathKind::DiagStripe {
+            adj: extract_adj_guide_value(text).unwrap_or(DIAG_STRIPE_DEFAULT_ADJ),
+        },
+        "halfFrame" => PathKind::HalfFrame {
+            adj1: extract_named_adj_guide_value(text, "adj1").unwrap_or(HALF_FRAME_DEFAULT_ADJ),
+            adj2: extract_named_adj_guide_value(text, "adj2").unwrap_or(HALF_FRAME_DEFAULT_ADJ),
+        },
+        "notchedRightArrow" => PathKind::NotchedRightArrow {
+            adj1: extract_named_adj_guide_value(text, "adj1")
+                .unwrap_or(NOTCHED_RIGHT_ARROW_DEFAULT_ADJ),
+            adj2: extract_named_adj_guide_value(text, "adj2")
+                .unwrap_or(NOTCHED_RIGHT_ARROW_DEFAULT_ADJ),
+        },
+        // Round 9 (second half): `star5`, the last preset anywhere in
+        // the `Test_Examples/google_slides` corpus still taking the
+        // `_ => PathKind::Rect` fallback -- a five-pointed star painted
+        // as a solid rotated rectangle. Measured on slide 4 of
+        // `gslides_003_shape_gallery_5sl.pptx`: 27_966 px in a 235x236
+        // bbox (the 168px box rotated 45°), where the real star covers
+        // only ~32.6% of its box. Its own `adj` (default 19098) is the
+        // inner-vertex radius ratio; see
+        // `xenon_raster::scene::PathKind::Star5`.
+        "star5" => PathKind::Star5 {
+            adj: extract_adj_guide_value(text).unwrap_or(STAR5_DEFAULT_ADJ),
+        },
+        // Batch 13: the `prstGeom` tail. Four presets whose only
+        // ground-truth-backed instances live outside the `google_slides`
+        // corpus — `star8` and `bentUpArrow` on
+        // `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slides
+        // 11 and 21, `sun` on `poi_backgrounds.pptx` slide 3, and
+        // `stripedRightArrow` on `poi_keyframes.pptx` slide 1.
+        "star8" => PathKind::Star8 {
+            adj: extract_adj_guide_value(text).unwrap_or(STAR8_DEFAULT_ADJ),
+        },
+        "sun" => PathKind::Sun {
+            adj: extract_adj_guide_value(text).unwrap_or(SUN_DEFAULT_ADJ),
+        },
+        "bentUpArrow" => PathKind::BentUpArrow {
+            adj1: extract_named_adj_guide_value(text, "adj1").unwrap_or(BENT_UP_ARROW_DEFAULT_ADJ),
+            adj2: extract_named_adj_guide_value(text, "adj2").unwrap_or(BENT_UP_ARROW_DEFAULT_ADJ),
+            adj3: extract_named_adj_guide_value(text, "adj3").unwrap_or(BENT_UP_ARROW_DEFAULT_ADJ),
+        },
+        // Batch 14: `cloudCallout` shares `wedgeRoundRectCallout`'s
+        // unpinned-anchor idiom exactly — same two defaults, same
+        // "normally outside the shape" meaning — but drives a bubble
+        // trail rather than a tail wedge.
+        "cloudCallout" => PathKind::CloudCallout {
+            adj1: extract_named_adj_guide_value(text, "adj1").unwrap_or(CLOUD_CALLOUT_DEFAULT_ADJ1),
+            adj2: extract_named_adj_guide_value(text, "adj2").unwrap_or(CLOUD_CALLOUT_DEFAULT_ADJ2),
+        },
+        "stripedRightArrow" => PathKind::StripedRightArrow {
+            adj1: extract_named_adj_guide_value(text, "adj1")
+                .unwrap_or(STRIPED_RIGHT_ARROW_DEFAULT_ADJ),
+            adj2: extract_named_adj_guide_value(text, "adj2")
+                .unwrap_or(STRIPED_RIGHT_ARROW_DEFAULT_ADJ),
+        },
         "flowChartOffpageConnector" => PathKind::FlowChartOffpageConnector,
         "flowChartPunchedCard" => PathKind::FlowChartPunchedCard,
         // `flowChartOfflineStorage`'s own main fill sub-path is byte-
@@ -168,8 +365,14 @@ pub fn preset_name_kind(prst: &str, av_lst_text: &str) -> PathKind {
         // `<a:avLst>`/`<a:gdLst>`/`<a:pathLst>` this maps onto and the
         // real per-shape `w`/`h` formula `PathKind::arrow_points`
         // evaluates from it.
-        "rightArrow" => PathKind::RightArrow,
-        "leftArrow" => PathKind::LeftArrow,
+        "rightArrow" => PathKind::RightArrow {
+            adj1: extract_named_adj_guide_value(text, "adj1").unwrap_or(ARROW_DEFAULT_ADJ),
+            adj2: extract_named_adj_guide_value(text, "adj2").unwrap_or(ARROW_DEFAULT_ADJ),
+        },
+        "leftArrow" => PathKind::LeftArrow {
+            adj1: extract_named_adj_guide_value(text, "adj1").unwrap_or(ARROW_DEFAULT_ADJ),
+            adj2: extract_named_adj_guide_value(text, "adj2").unwrap_or(ARROW_DEFAULT_ADJ),
+        },
         // Round 6: the `curvedConnector*` family (App K B.9's confirmed
         // `Test_Examples/pptx/lo_oox_curvedConnectors.pptx` bug -- both of
         // its `p:cxnSp` shapes, `curvedConnector5`/`curvedConnector3`,
@@ -188,6 +391,32 @@ pub fn preset_name_kind(prst: &str, av_lst_text: &str) -> PathKind {
         // comment for the full fetched-formula account and exactly why
         // these guides are never clamped to `0..=100000` the way
         // `roundRect`'s own `adj` is.
+        // Round 10: the `bentConnector*` family — the straight-segment
+        // siblings of `curvedConnector*` above, same `<a:path
+        // fill="none">` stroke-only contract, same unclamped-guide
+        // treatment. Confirmed bugs: `Test_Examples/pptx/poi_shapes.pptx`
+        // slide 1 (`bentConnector3`) and `lo_oox_connectorConnection.pptx`
+        // slide 1 (`bentConnector5`), both previously drawing their
+        // bounding-box rectangle instead of an elbow.
+        "bentConnector3" => PathKind::BentConnector3 {
+            adj1: extract_named_adj_guide_value(text, "adj1").unwrap_or(BENT_CONNECTOR_DEFAULT_ADJ),
+        },
+        "bentConnector5" => PathKind::BentConnector5 {
+            adj1: extract_named_adj_guide_value(text, "adj1").unwrap_or(BENT_CONNECTOR_DEFAULT_ADJ),
+            adj2: extract_named_adj_guide_value(text, "adj2").unwrap_or(BENT_CONNECTOR_DEFAULT_ADJ),
+            adj3: extract_named_adj_guide_value(text, "adj3").unwrap_or(BENT_CONNECTOR_DEFAULT_ADJ),
+        },
+        // `actionButtonBlank`'s own real `<a:pathLst>` is literally
+        // `(l,t) (r,t) (r,b) (l,b)` -- a plain rectangle, with no `avLst`
+        // and no `gdLst` at all. So `PathKind::Rect` is not a fallback
+        // here, it is the *correct* geometry, and this explicit arm says
+        // so rather than leaving the preset to reach the same result by
+        // accident through `_ =>`. Verified: `Test_Examples/pptx/
+        // poi_51187.pptx` slide 1 renders at SSIM 1.0000 / 0.000% pixels
+        // differing against its real PowerPoint export. (The 3-D "button"
+        // look PowerPoint gives these presets comes from the shape's own
+        // `p:style`/effects, not from its geometry.)
+        "actionButtonBlank" => PathKind::Rect,
         "curvedConnector2" => PathKind::CurvedConnector2,
         "curvedConnector3" => PathKind::CurvedConnector3 {
             adj1: extract_named_adj_guide_value(text, "adj1")
@@ -258,6 +487,24 @@ pub fn preset_name_kind(prst: &str, av_lst_text: &str) -> PathKind {
         "smileyFace" => PathKind::SmileyFace {
             adj: extract_adj_guide_value(text).unwrap_or(SMILEY_FACE_DEFAULT_ADJ),
         },
+        // `Test_Examples/pptx/lo_sd_tdf125551.pptx` slide 1's own
+        // SmartArt "Diagram 5" (`ppt/diagrams/drawing2.xml`): six
+        // `prst="chevron"` nodes, each with an empty `<a:avLst/>` (so:
+        // the default `adj`), which were absent from this match and fell
+        // through to the bounding-box `PathKind::Rect` below -- painting
+        // plain blue squares where PowerPoint draws interlocking arrows.
+        // The single `adj` is stored raw here and its `maxAdj` bound
+        // applied at evaluation, the same split every adjustable preset
+        // above already uses.
+        //
+        // This preset's geometry was measured off a real PowerPoint
+        // export *before* the real `presetShapeDefinitions.xml` could be
+        // obtained, and confirmed against it afterwards -- see
+        // `xenon_raster::scene::PathKind::Chevron`'s own doc comment,
+        // which keeps both stages on the record deliberately.
+        "chevron" => PathKind::Chevron {
+            adj: extract_adj_guide_value(text).unwrap_or(CHEVRON_DEFAULT_ADJ),
+        },
         _ => PathKind::Rect,
     }
 }
@@ -273,6 +520,22 @@ pub fn preset_name_kind(prst: &str, av_lst_text: &str) -> PathKind {
 /// smiley_mouth_points`).
 const SMILEY_FACE_DEFAULT_ADJ: i32 = 4_653;
 
+/// The default `adj` guide value for `chevron` — the notch/point depth a
+/// shape whose `<a:avLst>` is empty rests at, as a fraction (in 100000ths)
+/// of the shape's own **short** side.
+///
+/// **Provenance — measured first, spec-confirmed after**: every other
+/// default in this module cites ECMA-376 / a `presetShapeDefinitions.xml`
+/// copy up front. This one was originally pinned by *measurement* of a
+/// real PowerPoint export -- `Test_Examples/pptx/lo_sd_tdf125551.pptx`
+/// slide 1's own default-`adj` chevrons render their notch apex 44px deep
+/// in an 89px-short-side box, i.e. `ss/2`, which `50000` reproduces and
+/// the competing `w`-based reading (63.5px) does not. The real file was
+/// obtained afterwards and states `<a:gd name="adj" fmla="val 50000"/>`,
+/// confirming it. See `xenon_raster::scene::PathKind::Chevron`'s own doc
+/// comment for the full two-stage account.
+const CHEVRON_DEFAULT_ADJ: i32 = 50_000;
+
 /// ECMA-376's own documented default `adj`/`adj1` guide value shared by
 /// `snip1Rect`'s own single `adj` and `snip2SameRect`'s own `adj1`
 /// (`<a:gd name="adj" fmla="val 16667"/>` / `<a:gd name="adj1" fmla="val
@@ -283,6 +546,226 @@ const SMILEY_FACE_DEFAULT_ADJ: i32 = 4_653;
 /// treatment), not a shared implementation constant reused across
 /// unrelated presets.
 const SNIP_DEFAULT_ADJ: i32 = 16_667;
+
+/// `hexagon`'s own single `adj` guide default (`<a:gd name="adj"
+/// fmla="val 25000"/>` in that preset's own real
+/// `presetShapeDefinitions.xml` entry) — the notch inset, i.e. how far
+/// in from each vertical edge the flat top/bottom edges begin, in raw
+/// Pct1000 units of `ss = min(w,h)`. Its sibling `vf` guide is a fixed
+/// shaping constant, not user-adjustable, and is folded into
+/// `xenon_raster::scene::PathKind::hexagon_points`'s own exact `h/2`
+/// vertical term rather than extracted here.
+const HEXAGON_DEFAULT_ADJ: i32 = 25_000;
+
+/// `star5`'s own `adj` guide default (`<a:gd name="adj" fmla="val
+/// 19098"/>` in that preset's own real `presetShapeDefinitions.xml`
+/// entry) — the inner-vertex radius as a fraction of the outer one, via
+/// `iwd2 = */ swd2 a 50000`, so this default is `19098/50000 =
+/// 0.381966 = 1/φ²`, the classic pentagram ratio. Its `hf`/`vf`
+/// siblings are the same fixed stretch constants `pentagon` carries and
+/// are likewise not extracted here.
+const STAR5_DEFAULT_ADJ: i32 = 19_098;
+
+/// `star4`'s own `adj` guide default (`<a:gd name="adj" fmla="val
+/// 12500"/>`), the inner-vertex radius as a fraction of the outer one
+/// via `iwd2 = */ wd2 a 50000`. Unrelated to [`STAR5_DEFAULT_ADJ`]:
+/// ECMA picks a different default per star preset, and `star4` also has
+/// no `hf`/`vf` stretch at all.
+const STAR4_DEFAULT_ADJ: i32 = 12_500;
+
+/// `triangle`'s own `adj` guide default (`val 50000`) — the apex's
+/// horizontal position as a fraction of `w`, `pin 0 adj 100000`. Also
+/// the value `flowChartExtract` is pinned to, since that preset declares
+/// no `avLst` and its path is this one at exactly the default.
+const TRIANGLE_DEFAULT_ADJ: i32 = 50_000;
+
+/// `rightArrow`/`leftArrow`'s shared `adj1`/`adj2` default (`val 50000`
+/// for both, in both presets). One constant because ECMA genuinely
+/// declares the same literal four times; the two guides still mean
+/// different things (shaft thickness as a fraction of `h`; head length
+/// as a fraction of `ss`).
+const ARROW_DEFAULT_ADJ: i32 = 50_000;
+
+/// `star8`'s own `adj` guide default (`<a:gd name="adj" fmla="val
+/// 37500"/>`), the inner-vertex radius as a fraction of the outer one
+/// via `iwd2 = */ wd2 a 50000`. A third distinct value: each star preset
+/// carries its own, so [`STAR5_DEFAULT_ADJ`]/[`STAR4_DEFAULT_ADJ`] must
+/// not be reused here.
+const STAR8_DEFAULT_ADJ: i32 = 37_500;
+
+/// `sun`'s own `adj` guide default (`<a:gd name="adj" fmla="val
+/// 25000"/>`), the disc's radius as a fraction of the box. Its guide is
+/// `pin 12500 adj 46875` — a **non-zero floor**, unlike the star
+/// family's `pin 0 adj 50000`, so a `sun` always keeps a visible disc.
+const SUN_DEFAULT_ADJ: i32 = 25_000;
+
+/// `bentUpArrow`'s own `adj1`/`adj2`/`adj3` default — all three are
+/// `val 25000` in that preset's entry, so one constant serves all three
+/// (shaft thickness, head half-width, head height, each a fraction of
+/// `ss` under `pin 0 adjN 50000`). Named once rather than three times
+/// because ECMA genuinely declares the same literal for each.
+const BENT_UP_ARROW_DEFAULT_ADJ: i32 = 25_000;
+
+/// `stripedRightArrow`'s own `adj1`/`adj2` default — both `val 50000`.
+/// Same units caveat as [`BENT_UP_ARROW_DEFAULT_ADJ`]'s: identical
+/// literals, different meanings (`adj1` is the shaft thickness as a
+/// fraction of `h`; `adj2` the head length as a fraction of `ss`, capped
+/// by the `w`-over-`ss` ceiling `maxAdj2 = */ 84375 w ss`).
+const STRIPED_RIGHT_ARROW_DEFAULT_ADJ: i32 = 50_000;
+
+/// `cloudCallout`'s own `adj1` default (`val -20833`) — the anchor's x
+/// offset from centre as a fraction of `w`. Numerically identical to
+/// [`WEDGE_CALLOUT_DEFAULT_ADJ1`] because ECMA gives the whole callout
+/// family the same default anchor, and **deliberately unpinned** for the
+/// same reason: a callout tail points at something outside the shape.
+const CLOUD_CALLOUT_DEFAULT_ADJ1: i32 = -20_833;
+
+/// `cloudCallout`'s own `adj2` default (`val 62500`) — the anchor's y
+/// offset as a fraction of `h`, likewise unpinned. Shares its value with
+/// [`WEDGE_CALLOUT_DEFAULT_ADJ2`] for the same reason.
+const CLOUD_CALLOUT_DEFAULT_ADJ2: i32 = 62_500;
+
+/// `pie`'s own `adj1` default (`<a:gd name="adj1" fmla="val 0"/>`) — the
+/// sector's start angle. **Not a Pct1000 ratio** like every other default
+/// above it: `pie` is the first preset this module maps whose adjustable
+/// guides are *angles*, in ECMA-376's own 60000ths-of-a-degree unit, and
+/// `stAng = pin 0 adj1 21599999` bounds them to just under one full turn
+/// rather than to `50000`.
+const PIE_DEFAULT_ST_ANG: i32 = 0;
+
+/// `pie`'s own `adj2` default (`<a:gd name="adj2" fmla="val 16200000"/>`)
+/// — the sector's end angle, `16200000 / 60000 = 270°`. With
+/// [`PIE_DEFAULT_ST_ANG`] that makes an un-adjusted `pie` a
+/// three-quarter wedge whose missing quadrant is the upper-right one
+/// (screen y-down, so the sweep runs right → bottom → left → top).
+const PIE_DEFAULT_EN_ANG: i32 = 16_200_000;
+
+/// `donut`'s own `adj` guide default (`<a:gd name="adj" fmla="val
+/// 25000"/>`) — the ring's width as a fraction of `ss = min(w,h)` via
+/// `dr = */ ss a 100000`, so the default ring is a quarter of the
+/// shorter side. `pin 0 adj 50000`, where the ceiling closes the hole
+/// entirely.
+const DONUT_DEFAULT_ADJ: i32 = 25_000;
+
+/// `frame`'s own `adj1` guide default (`<a:gd name="adj1" fmla="val
+/// 12500"/>`) — the border's width, in the same `ss` fraction
+/// [`DONUT_DEFAULT_ADJ`] uses and with the same `pin 0 adj1 50000`
+/// bound, but half the value: a picture frame's border is thinner than a
+/// donut's ring.
+const FRAME_DEFAULT_ADJ: i32 = 12_500;
+
+/// `noSmoking`'s own `adj` guide default (`<a:gd name="adj" fmla="val
+/// 18750"/>`) — the ring's width as a fraction of `ss`, in the same unit
+/// and with the same `pin 0 adj 50000` bound [`DONUT_DEFAULT_ADJ`] uses.
+/// This one value sets the *bar*'s width too: the preset derives the
+/// bar's angular half-width from the same `dr`.
+const NO_SMOKING_DEFAULT_ADJ: i32 = 18_750;
+
+/// `blockArc`'s own `adj1` default (`val 10800000`) — the outer arc's
+/// start angle, `180°` in ECMA's 60000ths-of-a-degree unit. Shares
+/// [`PIE_DEFAULT_ST_ANG`]'s angle idiom, not the Pct1000 one.
+const BLOCK_ARC_DEFAULT_ST_ANG: i32 = 10_800_000;
+
+/// `blockArc`'s own `adj2` default (`val 0`) — the inner arc's start
+/// angle. With `adj1` at `180°` this makes `sw11` negative, so `swAng`
+/// wraps forward to `+180°` and the default `blockArc` is the *upper*
+/// half-ring.
+const BLOCK_ARC_DEFAULT_I_ST_ANG: i32 = 0;
+
+/// `blockArc`'s own `adj3` default (`val 25000`) — the band's thickness
+/// as a fraction of `ss`, the same unit and `pin 0 adj 50000` bound
+/// [`DONUT_DEFAULT_ADJ`] uses, and the same value.
+const BLOCK_ARC_DEFAULT_ADJ3: i32 = 25_000;
+
+/// `wedgeRoundRectCallout`'s own `adj1` default (`val -20833`) — the
+/// tail anchor's x offset from centre, as a fraction of `w`.
+/// **Negative, and deliberately unpinned**: the anchor is normally
+/// outside the shape, which is what a callout tail points *at*.
+const WEDGE_CALLOUT_DEFAULT_ADJ1: i32 = -20_833;
+
+/// `wedgeRoundRectCallout`'s own `adj2` default (`val 62500`) — the
+/// anchor's y offset as a fraction of `h`, likewise unpinned.
+const WEDGE_CALLOUT_DEFAULT_ADJ2: i32 = 62_500;
+
+/// `wedgeRoundRectCallout`'s own `adj3` default (`val 16667`) — the
+/// corner radius as a fraction of `ss`, the same `~1/6` literal
+/// [`ROUND_RECT_DEFAULT_ADJ`] and [`PLAQUE_DEFAULT_ADJ`] carry.
+const WEDGE_CALLOUT_DEFAULT_ADJ3: i32 = 16_667;
+
+/// `mathNotEqual`'s own `adj1` default (`val 23520`) — each bar's
+/// thickness as a fraction of `h`; `pin 0 adj1 50000`.
+const MATH_NOT_EQUAL_DEFAULT_ADJ1: i32 = 23_520;
+
+/// `mathNotEqual`'s own `adj2` default (`val 6600000`) — the slash's
+/// angle in 60000ths of a degree from 3 o'clock, i.e. `110°`, which is
+/// `20°` off vertical. `pin 4200000 adj2 6600000` bounds it to `±20°`,
+/// so this default sits exactly on the upper limit.
+const MATH_NOT_EQUAL_DEFAULT_ADJ2: i32 = 6_600_000;
+
+/// `mathNotEqual`'s own `adj3` default (`val 11760`) — the gap between
+/// the two bars, a fraction of `h`, pinned against the *derived*
+/// `maxAdj3 = 100000 - 2·adj1` so the gap can never swallow them.
+/// Exactly half [`MATH_NOT_EQUAL_DEFAULT_ADJ1`], which is why the
+/// default glyph reads as evenly spaced.
+const MATH_NOT_EQUAL_DEFAULT_ADJ3: i32 = 11_760;
+
+/// `can`'s own `adj` default (`val 25000`) — the rim ellipse's depth as
+/// a fraction of `ss`, via `y1 = */ ss a 200000` (note the `200000`, so
+/// the default gives a semi-axis of `ss/8`, not `ss/4`). Its ceiling is
+/// the derived `maxAdj = */ 50000 h ss`, not a fixed `50000`.
+const CAN_DEFAULT_ADJ: i32 = 25_000;
+
+/// `teardrop`'s own `adj` default (`val 100000`) — how far the point is
+/// drawn out. Unusually, `100000` is the *neutral* value here rather
+/// than a maximum (`pin 0 adj 200000`): at the default the point lands
+/// exactly on the box's top-right corner, and larger values push it
+/// outside the box.
+const TEARDROP_DEFAULT_ADJ: i32 = 100_000;
+
+/// `bevel`'s own `adj` default (`val 12500`) — the raised rim's width as
+/// a fraction of `ss`, `pin 0 adj 50000`. The same value and unit
+/// [`FRAME_DEFAULT_ADJ`] carries, for a related shape: `frame` cuts that
+/// border out, `bevel` shades it.
+const BEVEL_DEFAULT_ADJ: i32 = 12_500;
+
+/// `plaque`'s own `adj` default (`val 16667`) — the concave corner
+/// bite's radius as a fraction of `ss`. The same `~1/6` literal
+/// [`ROUND_RECT_DEFAULT_ADJ`] carries, for the opposite visual effect:
+/// `roundRect` rounds its corners outward, `plaque` cuts them inward.
+const PLAQUE_DEFAULT_ADJ: i32 = 16_667;
+
+/// `parallelogram`'s own `adj` default (`val 25000`) — the top edge's
+/// rightward shift as a fraction of `ss`, via `x2 = */ ss a 100000`.
+const PARALLELOGRAM_DEFAULT_ADJ: i32 = 25_000;
+
+/// `corner`'s own `adj1`/`adj2` defaults (`val 50000` each) — the two
+/// arm thicknesses, both fractions of `ss`. The same literal for both,
+/// but they clamp against *different* derived ceilings
+/// (`maxAdj1 = */ 100000 h ss`, `maxAdj2 = */ 100000 w ss`).
+const CORNER_DEFAULT_ADJ: i32 = 50_000;
+
+/// `diagStripe`'s own `adj` default (`val 50000`); `pin 0 adj 100000`.
+/// The one preset in this group with no `ss` term at all.
+const DIAG_STRIPE_DEFAULT_ADJ: i32 = 50_000;
+
+/// `halfFrame`'s own `adj1`/`adj2` defaults (`val 33333` each). Unlike
+/// [`CORNER_DEFAULT_ADJ`] these are genuinely coupled: `adj1`'s ceiling
+/// is derived from `adj2`'s already-clamped value.
+const HALF_FRAME_DEFAULT_ADJ: i32 = 33_333;
+
+/// `notchedRightArrow`'s own `adj1`/`adj2` defaults (`val 50000` each) —
+/// shaft thickness and head length. `adj1` pins against a plain
+/// `100000`, `adj2` against `*/ 100000 w ss`.
+const NOTCHED_RIGHT_ARROW_DEFAULT_ADJ: i32 = 50_000;
+
+/// `bentConnector3`'s own `adj1` and `bentConnector5`'s own `adj1`/`adj2`/
+/// `adj3` guide defaults (`<a:gd name="adj1" fmla="val 50000"/>` and its
+/// siblings, in each preset's own real `presetShapeDefinitions.xml`
+/// entry) -- the same literal [`CURVED_CONNECTOR_DEFAULT_ADJ`] already
+/// uses for the `curvedConnector*` family, kept separate because the two
+/// families are unrelated presets that merely share ECMA's own chosen
+/// "halfway" default.
+const BENT_CONNECTOR_DEFAULT_ADJ: i32 = 50_000;
 
 /// ECMA-376's own documented default value for `snip2SameRect`'s own
 /// *second* guide, `adj2` (`<a:gd name="adj2" fmla="val 0"/>` in the
@@ -401,23 +884,56 @@ pub fn shape_path_kind(sp_pr_bag: &UnknownBag) -> PathKind {
 /// [`PathKind::Rect`] bounding-box fallback — for everything outside
 /// that scope.
 ///
-/// **Disclosed v1 scope** (driven by `Test_Examples/pptx/
-/// poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slide1's
-/// layout, whose three "Freeform" wedges are all exactly this shape of
-/// data): the `<a:pathLst>` must contain exactly one `<a:path>` whose
-/// ops are one leading `a:moveTo` followed only by `a:lnTo`s and at most
-/// one trailing `a:close`. Anything else — `a:arcTo`/`a:cubicBezTo`/
-/// `a:quadBezTo` curve ops, a second sub-path, ops after the `close`, a
-/// missing/non-positive `<a:path w= h=>` local box (both attributes are
-/// required here; ECMA marks them optional, but every fixture freeform
-/// declares them and a absent box leaves the authored points with no
-/// defined denominator), fewer than 3 distinct vertices, or more than
-/// [`xenon_raster::scene::CUSTOM_POLYGON_MAX_POINTS`] — returns `None`
-/// rather than guessing. An *unclosed* path (Freeform 7's own authored
-/// state) is accepted and filled via its implicit close, exactly what
-/// real PowerPoint renders; a final `lnTo` back onto the start point
-/// (Freeform 6/10's authored state) is deduplicated so the polygon's
-/// vertex list stays simple.
+/// **Disclosed scope.** The `<a:pathLst>` may contain any number of
+/// `<a:path>` sub-paths, each carrying its own `fill`
+/// ([`PathFillMode`]) and `stroke` attributes. Within a sub-path each
+/// `a:moveTo` opens a **contour** that runs until the next `a:moveTo`;
+/// `a:lnTo`, `a:cubicBezTo` and `a:quadBezTo` extend it, the latter two
+/// flattened into [`CUSTOM_CURVE_CHORDS`] straight chords apiece. The
+/// result is a
+/// [`PathKind::CustomPolygon`] carrying every contour plus the sub-path
+/// it belongs to ([`CustomContour`] documents why that grouping is
+/// load-bearing and not merely bookkeeping).
+///
+/// Returns `None` — the caller's pre-existing honest
+/// [`PathKind::Rect`] bounding-box fallback — rather than guessing, for:
+///
+/// * `a:arcTo` — the one curve op still out of scope. It needs the
+///   ellipse-arc machinery (`PathKind::ellipse_arc_local_at`) built on
+///   `fleet/group1`, and duplicating that here rather than composing
+///   onto it would be inventing the same thing twice. 48 shapes in
+///   `lo_sd_cshapes.pptx` wait on it — the largest remaining block.
+/// * A curve op whose `<a:pt>` child count is not the 3 (`cubicBezTo`)
+///   or 2 (`quadBezTo`) ECMA requires; reading past the op's own element
+///   would silently borrow the next op's point and draw a plausible
+///   wrong curve.
+/// * **A sub-path that both fills and carries more than one contour.**
+///   That is a genuine hole: nonzero winding has to cancel its contours
+///   against each other, which needs the multi-contour fill primitive
+///   built on `fleet/group1`. Painting them independently instead would
+///   fill the hole solid — a plausible wrong answer, which is worse than
+///   an obvious bounding box. Ten shapes in `lo_sd_cshapes.pptx` wait on
+///   this, including seven `actionButton*` presets and `frame`.
+/// * An unrecognized `fill`/`stroke` attribute token.
+/// * More than [`xenon_raster::scene::CUSTOM_POLYGON_MAX_POINTS`]
+///   vertices or [`xenon_raster::scene::CUSTOM_POLYGON_MAX_CONTOURS`]
+///   contours (both measured catalogue maxima, not round numbers).
+/// * A single contour with fewer than 3 vertices — no area at all.
+///
+/// A missing `<a:path w= h=>` local box is **not** in that list: ECMA
+/// marks both attributes optional and every preset written out as
+/// `custGeom` omits them, so an absent box falls back to the shape's own
+/// extent.
+///
+/// Op-sequence details, each driven by real authored data:
+/// an *unclosed* contour (the aascu layout's "Freeform 7") is accepted
+/// and filled via its implicit close, exactly what real PowerPoint
+/// renders, while its `closed` flag stays false so stroking does not add
+/// a closing edge; a final `lnTo` back onto the start point (Freeform
+/// 6/10) is deduplicated so the vertex list stays simple; an `a:lnTo`
+/// *after* an `a:close` opens a new contour at the closed figure's own
+/// start point (every `accent*Callout*`'s accent bar), and a contour
+/// left with fewer than 2 vertices paints nothing and is dropped.
 ///
 /// Vertices are converted to Pct1000-style x100_000 fractions of the
 /// declared path box (the same raw unit `roundRect`'s own
@@ -431,7 +947,7 @@ pub fn shape_path_kind(sp_pr_bag: &UnknownBag) -> PathKind {
 /// canonical single-quoted-free serialization every real-world producer
 /// in this corpus emits, not a general XML parser.
 #[must_use]
-pub fn cust_geom_kind(sp_pr_bag: &UnknownBag) -> Option<PathKind> {
+pub fn cust_geom_kind(sp_pr_bag: &UnknownBag, ext_emu: (i64, i64)) -> Option<PathKind> {
     let cust_geom_bytes = sp_pr_bag
         .entries()
         .iter()
@@ -439,78 +955,94 @@ pub fn cust_geom_kind(sp_pr_bag: &UnknownBag) -> Option<PathKind> {
         .map(|e| e.bytes.as_slice())?;
     let text = std::str::from_utf8(cust_geom_bytes).ok()?;
 
-    // Exactly one `<a:path>` sub-path. `find_path_element` skips
-    // `<a:pathLst`'s own shared prefix by checking the delimiter byte.
-    let first_path = find_path_element(text, 0)?;
-    let path_body_start = text[first_path..].find('>')? + first_path + 1;
-    if text.as_bytes().get(path_body_start.wrapping_sub(2)) == Some(&b'/') {
-        return None; // self-closing <a:path/>: no ops at all.
-    }
-    let path_body_end = text[path_body_start..].find("</a:path>")? + path_body_start;
-    if find_path_element(text, path_body_end).is_some() {
-        return None; // a second sub-path: outside this slice's scope.
-    }
-
-    let w: i64 = extract_own_attr(text, first_path, "w")?.parse().ok()?;
-    let h: i64 = extract_own_attr(text, first_path, "h")?.parse().ok()?;
-    if w <= 0 || h <= 0 {
-        return None;
-    }
-
-    // Walk the ops in authored order. Only `moveTo`(first)/`lnTo`/
-    // `close`(last) are in scope; any other op tag bails.
-    let body = &text[path_body_start..path_body_end];
-    let mut pts: Vec<(i64, i64)> = Vec::new();
-    let mut closed = false;
-    let mut idx = 0usize;
-    while let Some(rel) = body[idx..].find("<a:") {
-        let tag_start = idx + rel;
-        let name_rest = &body[tag_start + 3..];
-        if name_rest.starts_with("moveTo") {
-            if !pts.is_empty() || closed {
-                return None; // a second moveTo = a second sub-path.
-            }
-            let (pt, after) = read_pt(body, tag_start)?;
-            pts.push(pt);
-            idx = after;
-        } else if name_rest.starts_with("lnTo") {
-            if pts.is_empty() || closed {
-                return None; // lnTo before moveTo, or ops after close.
-            }
-            let (pt, after) = read_pt(body, tag_start)?;
-            pts.push(pt);
-            idx = after;
-        } else if name_rest.starts_with("close") {
-            if pts.is_empty() || closed {
-                return None;
-            }
-            closed = true;
-            idx = tag_start + 3;
-        } else if name_rest.starts_with("pt") {
-            // A stray `<a:pt>` outside a moveTo/lnTo wrapper — malformed
-            // for this scope (read_pt consumes the well-formed ones).
-            return None;
-        } else {
-            // arcTo / cubicBezTo / quadBezTo / anything unrecognized:
-            // honest Rect fallback, never an approximated curve.
-            return None;
+    // Every `<a:path>` sub-path, in document order. `find_path_element`
+    // skips `<a:pathLst`'s own shared prefix by checking the delimiter
+    // byte.
+    let mut subpaths: Vec<(usize, usize, usize)> = Vec::new(); // (tag, body_start, body_end)
+    let mut scan = 0usize;
+    while let Some(tag) = find_path_element(text, scan) {
+        let body_start = text[tag..].find('>')? + tag + 1;
+        if text.as_bytes().get(body_start.wrapping_sub(2)) == Some(&b'/') {
+            return None; // self-closing <a:path/>: no ops at all.
+        }
+        let body_end = text[body_start..].find("</a:path>")? + body_start;
+        subpaths.push((tag, body_start, body_end));
+        scan = body_end + "</a:path>".len();
+        if subpaths.len() > CUSTOM_POLYGON_MAX_CONTOURS {
+            return None; // more sub-paths than contours could ever fit.
         }
     }
-
-    // A final `lnTo` landing exactly back on the start point is the
-    // path's own explicit closing edge (Freeform 6/10's authored form)
-    // — drop it so the vertex list stays a simple polygon; filling
-    // closes implicitly either way (`closed` itself needs no vertex).
-    while pts.len() > 1 && pts.last() == pts.first() {
-        pts.pop();
-    }
-    if pts.len() < 3 || pts.len() > CUSTOM_POLYGON_MAX_POINTS {
-        return None;
+    if subpaths.is_empty() {
+        return None; // an `a:custGeom` with no `<a:path>` at all.
     }
 
-    // x100_000 path-box fractions, nearest-unit rounding. f64 is exact
-    // here for every plausible ST_Coordinate magnitude (|x| * 100_000
-    // well below 2^53).
+    // The path's own coordinate box. ECMA marks `w`/`h` **optional**, and
+    // a preset written out as `custGeom` (which is how LibreOffice
+    // exports every one of `Test_Examples/pptx/lo_sd_cshapes.pptx`'s 186
+    // shapes) omits them entirely: its points are guide references
+    // already living in the shape's own EMU space. So an absent box
+    // falls back to the shape's own extent rather than rejecting the
+    // shape, and the two cases then share one code path.
+    //
+    // When a box *is* declared, the guides below are built from it too,
+    // not from the shape extent, so points and guides stay in one
+    // consistent space. No file in this corpus mixes a declared path box
+    // with guide-valued points; that combination would be the only case
+    // where the choice is observable.
+    // **`w`/`h` are per-`<a:path>` attributes, not per-shape.** ECMA puts
+    // them on the sub-path, and real data genuinely varies them within one
+    // shape: `flowChartInternalStorage` in `lo_sd_cshapes.pptx` draws its
+    // body in a `w="1" h="1"` box and its two divider lines in a `w="8"
+    // h="8"` one, so the dividers land at 1/8 of the shape. Reading the
+    // box once from the first sub-path scaled those dividers by 8 and drew
+    // a line seven shape-widths long across the slide -- visible in the
+    // render before this was per-sub-path.
+    //
+    // So the box, and the guides built from it, are resolved inside the
+    // sub-path loop below. `resolve_box` is that resolution: a declared
+    // positive `w`/`h` wins, otherwise the shape's own extent. An absent
+    // box is normal, not an error -- every preset written out as
+    // `custGeom` omits it, its points being guide references already
+    // living in the shape's own EMU space.
+    let resolve_box = |tag: usize| -> Option<(i64, i64)> {
+        let (w, h) = match (
+            extract_own_attr(text, tag, "w").and_then(|v| v.parse::<i64>().ok()),
+            extract_own_attr(text, tag, "h").and_then(|v| v.parse::<i64>().ok()),
+        ) {
+            (Some(pw), Some(ph)) if pw > 0 && ph > 0 => (pw, ph),
+            _ => ext_emu,
+        };
+        (w > 0 && h > 0).then_some((w, h))
+    };
+
+    // App K B.9's guide evaluator, shared with every preset: build the
+    // built-ins from the coordinate box, apply `a:avLst` (the adjust
+    // defaults) and then `a:gdLst` in document order, so a point may name
+    // any guide either list defines. A shape with neither list still gets
+    // the built-ins, which is exactly what a literal-coordinate freeform
+    // needs (its points parse as integers and never consult the table).
+    //
+    // Built per sub-path because the built-ins (`w`, `h`, `hc`, `vc`,
+    // `r`, `b`, `wd8`, …) are all derived from the box, so a sub-path
+    // with its own box needs its own table for points and guides to stay
+    // in one consistent space.
+    let build_guides = |w: i64, h: i64| -> Option<Guides> {
+        let mut guides = Guides::with_builtins(w, h);
+        for section in ["avLst", "gdLst"] {
+            // `None` here means the section is present but unparseable --
+            // fail the whole shape. Treating that as "absent" would leave
+            // later points naming guides that never got defined, which is
+            // how a malformed guide list could silently become a wrong
+            // outline instead of an honest bounding box.
+            let gds = read_gd_list(text, section)?;
+            guides.eval_gd_list(&gds)?;
+        }
+        Some(guides)
+    };
+
+    // x100_000 box fractions, nearest-unit rounding. f64 is exact here for
+    // every plausible ST_Coordinate magnitude (|x| * 100_000 well below
+    // 2^53). Applied per sub-path, against that sub-path's own box.
     #[allow(clippy::cast_possible_truncation)]
     let frac = |v: i64, denom: i64| -> Option<i32> {
         let f = (v as f64) * 100_000.0 / (denom as f64);
@@ -520,13 +1052,235 @@ pub fn cust_geom_kind(sp_pr_bag: &UnknownBag) -> Option<PathKind> {
         }
         Some(r as i32)
     };
+
+    // Walk every sub-path's ops in authored order. Only `moveTo`/`lnTo`/
+    // `close` are in scope; any other op tag bails. Each `moveTo` starts
+    // a **new contour** -- inside one `<a:path>` that means an additional
+    // winding contour (a hole), across `<a:path>` elements it means an
+    // independent overlay. `CustomContour::sub` records which, so the
+    // two stay distinguishable downstream (that type's own doc comment
+    // has the measured evidence for why the distinction is real).
+    // Each entry is the point in BOTH spaces: its raw `ST_Coordinate`
+    // value, and its x100_000 fraction of the contour's OWN sub-path box.
+    // The fraction is what ships; the raw value is what Bezier flattening
+    // needs, since a curve's control points must be interpolated in the
+    // authored space rather than in per-sub-path fractions. Carrying them
+    // in one vector is what keeps them from drifting out of step.
+    let mut pts: Vec<PathVertex> = Vec::new();
+    let mut contours: Vec<CustomContour> = Vec::new();
+    // `flush!` resets the per-contour state after recording a contour,
+    // which the *last* flush of each sub-path never reads again. That is
+    // the point -- the reset is what makes the macro safe to call from
+    // three sites -- so the dead final store is expected, not a bug.
+    #[allow(unused_assignments)]
+    for (sub_ix, &(tag, body_start, body_end)) in subpaths.iter().enumerate() {
+        let (w, h) = resolve_box(tag)?;
+        let guides = build_guides(w, h)?;
+        // This sub-path's own raw -> fraction conversion, closed over its
+        // own box (see `resolve_box`: the box is per-`<a:path>`).
+        let to_frac = move |p: (i64, i64)| -> Option<(i32, i32)> {
+            Some((frac(p.0, w)?, frac(p.1, h)?))
+        };
+        let fill = match extract_own_attr(text, tag, "fill").as_deref() {
+            None | Some("norm") => PathFillMode::Norm,
+            Some("none") => PathFillMode::None,
+            Some("lighten") => PathFillMode::Lighten,
+            Some("lightenLess") => PathFillMode::LightenLess,
+            Some("darken") => PathFillMode::Darken,
+            Some("darkenLess") => PathFillMode::DarkenLess,
+            // An unknown `ST_PathFillMode` token: fail the shape rather
+            // than silently painting it `norm`. Guessing here is exactly
+            // the "plausible wrong answer" failure mode.
+            Some(_) => return None,
+        };
+        // `ST_Boolean` admits all four spellings, and both appear in real
+        // data: the catalogue writes `stroke="false"`, LibreOffice's own
+        // export of it writes `stroke="0"`. Matching only one silently
+        // strokes 23 contours that must not be stroked.
+        let stroke = match extract_own_attr(text, tag, "stroke").as_deref() {
+            None | Some("1" | "true") => true,
+            Some("0" | "false") => false,
+            Some(_) => return None,
+        };
+
+        let body = &text[body_start..body_end];
+        // Vertex count of the contour currently being built, and whether
+        // it authored an explicit `a:close`.
+        let mut cur_len = 0usize;
+        let mut cur_closed = false;
+        let mut open = false;
+
+        // Finish the contour under construction: drop a final `lnTo` that
+        // lands exactly back on its own start point (an explicit closing
+        // edge -- Freeform 6/10's authored form), then record it.
+        macro_rules! flush {
+            () => {
+                if open {
+                    let start = pts.len() - cur_len;
+                    while cur_len > 1 && pts.last() == pts.get(start) {
+                        pts.pop();
+                        cur_len -= 1;
+                    }
+                    // A 1-vertex contour paints nothing at all; a lone
+                    // `moveTo` is legal XML and simply contributes
+                    // nothing, so drop it rather than failing the shape.
+                    if cur_len < 2 {
+                        pts.truncate(start);
+                    } else {
+                        if contours.len() >= CUSTOM_POLYGON_MAX_CONTOURS {
+                            return None;
+                        }
+                        #[allow(clippy::cast_possible_truncation)]
+                        contours.push(CustomContour {
+                            len: cur_len as u8,
+                            sub: sub_ix as u8,
+                            fill,
+                            stroke,
+                            closed: cur_closed,
+                        });
+                    }
+                    open = false;
+                    cur_len = 0;
+                    cur_closed = false;
+                }
+            };
+        }
+
+        let mut idx = 0usize;
+        while let Some(rel) = body[idx..].find("<a:") {
+            let tag_start = idx + rel;
+            let name_rest = &body[tag_start + 3..];
+            if name_rest.starts_with("moveTo") {
+                flush!();
+                let (pt, after) = read_pt(body, tag_start, &guides)?;
+                pts.push((pt, to_frac(pt)?));
+                open = true;
+                cur_len = 1;
+                idx = after;
+            } else if name_rest.starts_with("lnTo")
+                || name_rest.starts_with("cubicBezTo")
+                || name_rest.starts_with("quadBezTo")
+            {
+                if !open {
+                    return None; // a draw op with no current point.
+                }
+                if cur_closed {
+                    // ECMA-376: `a:close` resets the current point to the
+                    // START of the figure it closed, so a draw op after a
+                    // `close` is not malformed -- it begins a new contour
+                    // from that start point. All six occurrences in this
+                    // corpus are the `accentCallout*`/`accentBorderCallout*`
+                    // accent bar, authored `moveTo P, close, lnTo Q`,
+                    // which means the line P->Q (the degenerate one-point
+                    // figure `close` closed paints nothing and is dropped).
+                    // Rejecting the shape here instead cost six callouts.
+                    let start_pt = pts[pts.len() - cur_len];
+                    flush!();
+                    pts.push(start_pt);
+                    open = true;
+                    cur_len = 1;
+                }
+                // The curve ops start from the path's existing current
+                // point, which is the last vertex recorded.
+                let p0 = pts.last()?.0;
+                if name_rest.starts_with("lnTo") {
+                    let (pt, after) = read_pt(body, tag_start, &guides)?;
+                    pts.push((pt, to_frac(pt)?));
+                    cur_len += 1;
+                    idx = after;
+                } else if name_rest.starts_with("cubicBezTo") {
+                    let ([c1, c2, p3], after) =
+                        read_op_pts::<3>(body, tag_start, "cubicBezTo", &guides)?;
+                    flatten_cubic(p0, c1, c2, p3, (w, h), &mut pts)?;
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    {
+                        cur_len += CUSTOM_CURVE_CHORDS as usize;
+                    }
+                    idx = after;
+                } else {
+                    let ([c, p2], after) =
+                        read_op_pts::<2>(body, tag_start, "quadBezTo", &guides)?;
+                    flatten_quad(p0, c, p2, (w, h), &mut pts)?;
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    {
+                        cur_len += CUSTOM_CURVE_CHORDS as usize;
+                    }
+                    idx = after;
+                }
+            } else if name_rest.starts_with("close") {
+                if !open || cur_closed {
+                    return None;
+                }
+                cur_closed = true;
+                idx = tag_start + 3;
+            } else if name_rest.starts_with("pt") {
+                // A stray `<a:pt>` outside a moveTo/lnTo wrapper —
+                // malformed for this scope (read_pt consumes the
+                // well-formed ones).
+                return None;
+            } else {
+                // arcTo / cubicBezTo / quadBezTo / anything unrecognized:
+                // honest Rect fallback, never an approximated curve.
+                return None;
+            }
+            if pts.len() > CUSTOM_POLYGON_MAX_POINTS {
+                return None;
+            }
+        }
+        flush!();
+    }
+
+    if contours.is_empty() || pts.len() > CUSTOM_POLYGON_MAX_POINTS {
+        return None;
+    }
+    // A shape whose *only* contour is a 2-vertex line has no area at all;
+    // that is the pre-existing `< 3 points` rejection, kept so a
+    // degenerate single-sub-path freeform still falls back to `Rect`
+    // rather than painting a hairline where a box used to be.
+    if contours.len() == 1 && contours[0].len < 3 {
+        return None;
+    }
+
+    // **The seam with Group 1's `ring_contours`.** A sub-path that both
+    // fills *and* carries more than one contour is a genuine hole: its
+    // contours must reach the rasterizer as sub-paths of ONE path so
+    // nonzero winding can cancel them, which is `fill_quad_polygon_multi`
+    // -- built on `fleet/group1`, not present on this branch. Rejecting
+    // such a shape leaves it on the honest `Rect` fallback it already
+    // had; painting its contours independently instead would fill the
+    // hole solid, which is a plausible wrong answer. Eight `actionButton*`
+    // presets are held back by exactly this and light up when that
+    // primitive lands.
+    for sub_ix in 0..subpaths.len() {
+        #[allow(clippy::cast_possible_truncation)]
+        let sub = sub_ix as u8;
+        let filled = contours
+            .iter()
+            .filter(|c| c.sub == sub && c.fill != PathFillMode::None)
+            .count();
+        if filled > 1 {
+            return None;
+        }
+    }
+
+    // `pts` is already in x100_000 fractions -- converted per point
+    // against its own sub-path's box, which is the whole point of
+    // `resolve_box` being inside the loop.
     let mut arr = [(0i32, 0i32); CUSTOM_POLYGON_MAX_POINTS];
-    for (slot, &(x, y)) in arr.iter_mut().zip(pts.iter()) {
-        *slot = (frac(x, w)?, frac(y, h)?);
+    for (slot, &(_, f)) in arr.iter_mut().zip(pts.iter()) {
+        *slot = f;
+    }
+    let mut carr = [CustomContour::default(); CUSTOM_POLYGON_MAX_CONTOURS];
+    for (slot, &c) in carr.iter_mut().zip(contours.iter()) {
+        *slot = c;
     }
     #[allow(clippy::cast_possible_truncation)]
-    let len = pts.len() as u8;
-    Some(PathKind::CustomPolygon { pts: arr, len })
+    let n_contours = contours.len() as u8;
+    Some(PathKind::CustomPolygon {
+        pts: arr,
+        contours: carr,
+        n_contours,
+    })
 }
 
 /// Find the next real `<a:path>` element start at or after `from` —
@@ -544,16 +1298,249 @@ fn find_path_element(text: &str, from: usize) -> Option<usize> {
     None
 }
 
+/// One `a:custGeom` path vertex in both spaces at once: its raw authored
+/// `ST_Coordinate` value, and its x100_000 fraction of the owning
+/// sub-path's own `<a:path w= h=>` box.
+///
+/// Both are carried because they serve different consumers -- the
+/// fraction is what ships in [`PathKind::CustomPolygon`], while Bezier
+/// flattening has to interpolate control points in the authored space
+/// (a per-sub-path fraction is the wrong space to curve through, and
+/// sub-paths in one shape genuinely use different boxes). Keeping them
+/// in one tuple is what stops the two lists drifting out of step.
+type PathVertex = ((i64, i64), (i32, i32));
+
+/// How many straight chords each `a:cubicBezTo`/`a:quadBezTo` is
+/// flattened into.
+///
+/// **Measured, not chosen.** `lo_sd_cshapes.pptx` rendered against its
+/// PowerPoint ground truth at 2/4/6/8/12/16 chords per curve:
+///
+/// | chords |  2   |  4   |  6   |  *8*  |  12  |  16  |
+/// |--------|------|------|------|-------|------|------|
+/// | score  |12.28 |12.04 |11.93 |*11.91*|11.90 |12.15 |
+/// | SSIM   |.8169 |.8189 |.8206 |*.8210*|.8211 |.8175 |
+///
+/// Fidelity saturates at 8 — 12 differs by 0.01 score and 0.0001 SSIM,
+/// which is noise — so 8 is the smallest value that costs nothing.
+///
+/// **16 is measurably WORSE, and the reason is worth keeping.** At 16
+/// chords `curvedConnector5` needs 65 vertices and `doubleWave` 66,
+/// both crossing [`xenon_raster::scene::CUSTOM_POLYGON_MAX_POINTS`], so
+/// they stop resolving and fall back to their bounding boxes — resolved
+/// shapes drop 105 to 103. Subdividing more finely buys smoothness on
+/// the curves that still fit and pays for it with whole shapes. The
+/// vertex cap therefore bounds achievable *quality*, not just shape
+/// count, which is the strongest argument for moving this vertex data
+/// out of `PathKind` into an `ObjectId`-keyed side table (see
+/// `docs/PROGRESS.md`).
+///
+/// The count of *resolved shapes* is deliberately insensitive to this
+/// constant across its usable range: 105 at 4, 6, 8 and 12, because
+/// every shape this slice unlocks sits far under the cap and every shape
+/// over the cap is over it at 4 chords too. That is why `render_e2e`'s
+/// prediction assertion pins a real property rather than baking in
+/// whichever number was chosen here.
+const CUSTOM_CURVE_CHORDS: i64 = 8;
+
+/// Flatten one cubic Bezier into [`CUSTOM_CURVE_CHORDS`] straight chords,
+/// appending the chord *endpoints* (`t = 1/n .. 1`) — the start point is
+/// the path's existing current point and is already recorded.
+///
+/// Evaluated as the Bernstein form scaled by `n^3` so the whole
+/// computation is exact integer arithmetic, widened to `i128` before the
+/// single divide through [`round_emu`] (App K B.46's one rounding site).
+/// No `f64` touches this path, so the flattened outline is bit-identical
+/// on every platform.
+fn flatten_cubic(
+    p0: (i64, i64),
+    c1: (i64, i64),
+    c2: (i64, i64),
+    p3: (i64, i64),
+    (w, h): (i64, i64),
+    out: &mut Vec<PathVertex>,
+) -> Option<()> {
+    let n = i128::from(CUSTOM_CURVE_CHORDS);
+    let n3 = n * n * n;
+    for k in 1..=CUSTOM_CURVE_CHORDS {
+        let k = i128::from(k);
+        let u = n - k;
+        let num = |a: i64, b: i64, c: i64, d: i64| -> i128 {
+            u * u * u * i128::from(a)
+                + 3 * u * u * k * i128::from(b)
+                + 3 * u * k * k * i128::from(c)
+                + k * k * k * i128::from(d)
+        };
+        push_curve_point(
+            num(p0.0, c1.0, c2.0, p3.0),
+            num(p0.1, c1.1, c2.1, p3.1),
+            n3,
+            (w, h),
+            out,
+        )?;
+    }
+    Some(())
+}
+
+/// Record one flattened curve vertex from its exact unreduced numerators.
+///
+/// The fraction is rounded **once**, straight from the exact rational
+/// `num * 100_000 / (den * box)`. Rounding to a whole authored unit first
+/// and scaling that would round twice, and on a small path box (`bevel`
+/// declares `h="900"`) the intermediate quantum is 0.11% of the shape —
+/// enough to pull a vertex visibly off its own curve. App K B.46's rule
+/// is one rounding site per value, and this is why.
+///
+/// The raw value keeps its own separate rounding because it feeds the
+/// next curve's start point; that is exact regardless, since at the final
+/// chord the numerator is `den * endpoint` and divides through cleanly.
+fn push_curve_point(
+    num_x: i128,
+    num_y: i128,
+    den: i128,
+    (w, h): (i64, i64),
+    out: &mut Vec<PathVertex>,
+) -> Option<()> {
+    let frac_of = |num: i128, box_: i64| -> Option<i32> {
+        let scaled = num.checked_mul(100_000)?;
+        i32::try_from(round_emu(scaled, den.checked_mul(i128::from(box_))?)).ok()
+    };
+    let raw = (round_emu(num_x, den), round_emu(num_y, den));
+    out.push((raw, (frac_of(num_x, w)?, frac_of(num_y, h)?)));
+    Some(())
+}
+
+/// Flatten one **quadratic** Bezier by degree-elevating it to the cubic
+/// that traces the identical curve, then reusing [`flatten_cubic`].
+///
+/// **This elevation is EXACT, not an approximation — do not "improve" it
+/// into a bespoke quadratic evaluator.** Every quadratic Bezier *is* a
+/// cubic one: with `c1 = (p0 + 2c)/3` and `c2 = (p2 + 2c)/3` the cubic
+/// Bernstein polynomial reduces algebraically to the quadratic's own
+/// `u^2 p0 + 2ut c + t^2 p2`, pointwise for every `t`, with no error term
+/// (the same identity `crate::render`'s `stroke_open_contour` already
+/// relies on to send straight segments through a cubic path builder, and
+/// the one `PathKind::smiley_mouth_points` uses for the smiley's mouth).
+///
+/// The two thirds are never actually divided out: `3 * c1 = p0 + 2c`
+/// cancels against the cubic's own `3u^2 t` coefficient, so the elevated
+/// controls are passed pre-multiplied and the evaluation stays integral
+/// with a single rounding at the end.
+fn flatten_quad(
+    p0: (i64, i64),
+    c: (i64, i64),
+    p2: (i64, i64),
+    (w, h): (i64, i64),
+    out: &mut Vec<PathVertex>,
+) -> Option<()> {
+    let n = i128::from(CUSTOM_CURVE_CHORDS);
+    let n3 = n * n * n;
+    for k in 1..=CUSTOM_CURVE_CHORDS {
+        let k = i128::from(k);
+        let u = n - k;
+        // u^3*p0 + u^2*k*(p0 + 2c) + u*k^2*(p2 + 2c) + k^3*p2 -- the
+        // cubic above with its two 3s cancelled against the elevated
+        // controls' own denominators. Factoring `u + k = n` out of this
+        // collapses it to `n * (u^2 p0 + 2uk c + k^2 p2)`, i.e. exactly
+        // `n` times the quadratic's own Bernstein form over `n^2` -- the
+        // algebraic identity that makes the elevation exact, and the one
+        // `quad_bez_degree_elevation_is_exact_not_approximate` checks.
+        let num = |a: i64, m: i64, b: i64| -> i128 {
+            let (a, m, b) = (i128::from(a), i128::from(m), i128::from(b));
+            u * u * u * a + u * u * k * (a + 2 * m) + u * k * k * (b + 2 * m) + k * k * k * b
+        };
+        push_curve_point(
+            num(p0.0, c.0, p2.0),
+            num(p0.1, c.1, p2.1),
+            n3,
+            (w, h),
+            out,
+        )?;
+    }
+    Some(())
+}
+
+/// Read exactly `N` `<a:pt>` children of the op element starting at
+/// `op_start`, returning them and the index just past the op's own
+/// closing tag.
+///
+/// Bounded to the op's own element span and asserting the exact child
+/// count, so a malformed `<a:cubicBezTo>` carrying two points fails the
+/// shape instead of silently stealing the next op's first point — which
+/// would produce a plausible wrong curve rather than an obvious
+/// bounding box.
+fn read_op_pts<const N: usize>(
+    body: &str,
+    op_start: usize,
+    op_name: &str,
+    guides: &Guides,
+) -> Option<([(i64, i64); N], usize)> {
+    let open_end = body[op_start..].find('>')? + op_start + 1;
+    let close = format!("</a:{op_name}>");
+    let close_at = body[open_end..].find(&close)? + open_end;
+    let span = &body[open_end..close_at];
+    if span.matches("<a:pt").count() != N {
+        return None;
+    }
+    let mut out = [(0i64, 0i64); N];
+    let mut cursor = 0usize;
+    for slot in &mut out {
+        let (pt, after) = read_pt(span, cursor, guides)?;
+        *slot = pt;
+        cursor = after;
+    }
+    Some((out, close_at + close.len()))
+}
+
 /// Read the `<a:pt x=".." y=".."/>` inside a `moveTo`/`lnTo` op whose tag
 /// starts at `op_start`; returns the parsed point and the index just past
 /// the pt tag's own attribute span (enough for the caller's scan to make
 /// forward progress without re-matching this same pt).
-fn read_pt(body: &str, op_start: usize) -> Option<((i64, i64), usize)> {
+fn read_pt(body: &str, op_start: usize, guides: &Guides) -> Option<((i64, i64), usize)> {
     let pt_start = body[op_start..].find("<a:pt")? + op_start;
-    let x: i64 = extract_own_attr(body, pt_start, "x")?.parse().ok()?;
-    let y: i64 = extract_own_attr(body, pt_start, "y")?.parse().ok()?;
+    // `ST_AdjCoordinate` is a union: either a literal number **or** a
+    // guide name. `Guides::operand` accepts both, which is what lets one
+    // reader serve hand-drawn freeforms (`x="4697"`) and presets written
+    // out as custom geometry (`x="l"`, `y="x1"`) without branching.
+    let x = guides.operand(&extract_own_attr(body, pt_start, "x")?)?;
+    let y = guides.operand(&extract_own_attr(body, pt_start, "y")?)?;
     let pt_end = body[pt_start..].find('>')? + pt_start + 1;
     Some(((x, y), pt_end))
+}
+
+/// Every `<a:gd name= fmla=>` inside `text`'s own `<a:{section}>` element,
+/// in document order. `None` when the section is absent (distinct from
+/// present-but-empty, which yields an empty list and evaluates trivially).
+fn read_gd_list(text: &str, section: &str) -> Option<Vec<(String, String)>> {
+    // `<a:avLst` / `<a:gdLst`, requiring the delimiter byte so `avLst`
+    // cannot match a longer name that merely starts the same way -- the
+    // identical guard `find_path_element` uses for `<a:path` vs
+    // `<a:pathLst`.
+    let open = format!("<a:{section}");
+    let Some(start) = text.match_indices(&open).find_map(|(i, _)| {
+        matches!(text.as_bytes().get(i + open.len()), Some(b' ' | b'>' | b'/')).then_some(i)
+    }) else {
+        // Section absent entirely -- nothing to define, which is normal
+        // (a literal-coordinate freeform has no guides at all).
+        return Some(Vec::new());
+    };
+    let attrs_end = text[start..].find('>')? + start;
+    if text.as_bytes().get(attrs_end.wrapping_sub(1)) == Some(&b'/') {
+        return Some(Vec::new());
+    }
+    let close = format!("</a:{section}>");
+    let end = text[attrs_end..].find(&close)? + attrs_end;
+    let body = &text[attrs_end..end];
+    let mut out = Vec::new();
+    let mut idx = 0usize;
+    while let Some(rel) = body[idx..].find("<a:gd ") {
+        let gd = idx + rel;
+        let name = extract_own_attr(body, gd, "name")?;
+        let fmla = extract_own_attr(body, gd, "fmla")?;
+        out.push((name, fmla));
+        idx = body[gd..].find('>')? + gd + 1;
+    }
+    Some(out)
 }
 
 /// Every shape in `tree` whose `prstGeom` resolves to something other
@@ -571,6 +1558,20 @@ pub fn slide_path_kinds(tree: &ShapeTree) -> Vec<(ObjectId, PathKind)> {
     out
 }
 
+/// A `p:spPr`'s own authored extent in EMU, or `(0, 0)` when it declares
+/// no `a:xfrm`/`a:ext` (a placeholder inheriting its box from the
+/// layout/master). `(0, 0)` makes [`cust_geom_kind`]'s own
+/// non-positive-box guard reject the shape, which is the honest outcome:
+/// without an extent there is no coordinate space for guide-valued
+/// points to resolve against.
+fn sp_pr_ext_emu(sp_pr: &xenon_model::tree::SpPr) -> (i64, i64) {
+    sp_pr
+        .xfrm
+        .as_ref()
+        .and_then(|x| x.ext.as_ref())
+        .map_or((0, 0), |e| (e.cx, e.cy))
+}
+
 fn collect_kinds(nodes: &[ShapeNode], out: &mut Vec<(ObjectId, PathKind)>) {
     for node in nodes {
         match node {
@@ -582,7 +1583,8 @@ fn collect_kinds(nodes: &[ShapeNode], out: &mut Vec<(ObjectId, PathKind)>) {
                     // rule ([`cust_geom_kind`]'s own doc comment has the
                     // custom-path slice's full disclosed scope).
                     if let Some(kind) =
-                        prst_geom_kind(&sp_pr.unknown).or_else(|| cust_geom_kind(&sp_pr.unknown))
+                        prst_geom_kind(&sp_pr.unknown)
+                            .or_else(|| cust_geom_kind(&sp_pr.unknown, sp_pr_ext_emu(sp_pr)))
                     {
                         if kind != PathKind::Rect {
                             out.push((s.id, kind));
@@ -654,6 +1656,134 @@ fn collect_unpaintable(nodes: &[ShapeNode], out: &mut Vec<ObjectId>) {
             ShapeNode::Shape(_) | ShapeNode::Connector(_) | ShapeNode::Picture(_) => {}
         }
     }
+}
+
+/// Every object in `tree` that `p:cNvPr@hidden` marks as not displayed,
+/// **including every descendant of a hidden group** — ECMA-376's
+/// `hidden` is "specifies whether this DrawingML object shall be
+/// displayed", and hiding a group necessarily hides what it contains.
+///
+/// Applied by the render path exactly the way
+/// [`slide_unpaintable_ids`] already is: `retain`ed out of the scene
+/// before it reaches the raster backend.
+///
+/// **Scope is painting, deliberately.** `hidden` is a *display*
+/// property, not a deletion: the object still exists, still owns its
+/// geometry, still round-trips byte-for-byte through the writer, and is
+/// still reported by the model view and `inspect`. Only its pixels are
+/// suppressed. Filtering it earlier — out of the lift, or out of
+/// `xenon_layout`'s own transform walk — would make a hidden shape
+/// vanish from the document model, which is a different and wrong claim.
+///
+/// The driving fixture is `Test_Examples/pptx/
+/// lo_sd_hidden_group_shape.pptx`, whose whole slide is one
+/// `<p:grpSp>` carrying `<p:cNvPr name="HiddenGroup" hidden="1"/>` around
+/// a single red rectangle: PowerPoint renders a blank slide, and this
+/// engine painted the rectangle. That is a correctness bug rather than a
+/// fidelity gap — content the author explicitly hid was displayed — and
+/// it scored 1.35 (rank 65 of 93, among the *best* fixtures in the
+/// group) until the composite metric gained a `blur_abs` term, because
+/// ground truth is blank so both ink masks were degenerate.
+#[must_use]
+pub fn slide_hidden_ids(tree: &ShapeTree) -> Vec<ObjectId> {
+    let mut out = Vec::new();
+    collect_hidden(&tree.shapes, false, &mut out);
+    out
+}
+
+fn collect_hidden(nodes: &[ShapeNode], inherited: bool, out: &mut Vec<ObjectId>) {
+    for node in nodes {
+        let hidden = inherited
+            || match node {
+                ShapeNode::Shape(s) | ShapeNode::Connector(s) => cnvpr_hidden(&s.unknown),
+                ShapeNode::Picture(p) => cnvpr_hidden(&p.unknown),
+                ShapeNode::GraphicFrame(gf) => cnvpr_hidden(&gf.unknown),
+                ShapeNode::Group(g) => cnvpr_hidden(&g.unknown),
+            };
+        match node {
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
+                if hidden {
+                    out.push(s.id);
+                }
+            }
+            ShapeNode::Picture(p) => {
+                if hidden {
+                    out.push(p.id);
+                }
+            }
+            ShapeNode::GraphicFrame(gf) => {
+                if hidden {
+                    out.push(gf.id);
+                }
+            }
+            ShapeNode::Group(g) => {
+                if hidden {
+                    out.push(g.id);
+                }
+                // `hidden` propagates down regardless of what a child
+                // declares: a child cannot un-hide itself out of a hidden
+                // parent, which is why this passes `hidden` rather than
+                // `false`.
+                collect_hidden(&g.children, hidden, out);
+            }
+        }
+    }
+}
+
+/// Read `hidden` off the `p:cNvPr` inside a node's preserved
+/// `p:nv*Pr` bag entry.
+///
+/// The non-visual properties element is unmodeled — it lives in the
+/// shape's [`UnknownBag`] verbatim — so this is the same "scan the
+/// already-captured bag entry" technique [`cust_geom_kind`] uses, not a
+/// general XML parser, and it reuses that function's own quote-aware
+/// [`extract_own_attr`].
+///
+/// `ST_Boolean` admits four spellings; `1`/`true` hide. **Anything else,
+/// including an unrecognized token, is treated as visible.** That
+/// asymmetry is deliberate: erring toward *showing* content is
+/// recoverable by eye, whereas silently hiding a shape because its flag
+/// failed to parse would delete visible content with no signal.
+fn cnvpr_hidden(bag: &UnknownBag) -> bool {
+    bag.entries().iter().any(|e| {
+        // Any of the five `p:nv*Pr` wrappers -- `nvSpPr`, `nvGrpSpPr`,
+        // `nvPicPr`, `nvGraphicFramePr`, `nvCxnSpPr`. Matching on the
+        // `nv` prefix and `Pr` suffix covers all five without listing
+        // them, and no other preserved child has that shape.
+        let Some(name) = element_local_name(&e.bytes) else {
+            return false;
+        };
+        if !(name.starts_with(b"nv") && name.ends_with(b"Pr")) {
+            return false;
+        }
+        let Ok(text) = std::str::from_utf8(&e.bytes) else {
+            return false;
+        };
+        // The wrapper's own first `<p:cNvPr>` child is this object's.
+        let Some(tag) = find_cnvpr_element(text) else {
+            return false;
+        };
+        matches!(
+            extract_own_attr(text, tag, "hidden").as_deref(),
+            Some("1" | "true")
+        )
+    })
+}
+
+/// The first `<p:cNvPr>` element start in `text`, requiring the byte
+/// after the name to end it so a longer name cannot match the prefix —
+/// the identical guard [`find_path_element`] uses for `<a:path>` versus
+/// `<a:pathLst>`.
+fn find_cnvpr_element(text: &str) -> Option<usize> {
+    let mut idx = 0usize;
+    while let Some(rel) = text[idx..].find("<p:cNvPr") {
+        let start = idx + rel;
+        match text.as_bytes().get(start + 8) {
+            Some(b' ' | b'>' | b'/') => return Some(start),
+            _ => idx = start + 8,
+        }
+    }
+    None
 }
 
 /// Recognized `a:graphicData@uri` for `p:oleObj`-bearing OLE/embedded-
@@ -889,8 +2019,31 @@ fn element_local_name(bytes: &[u8]) -> Option<&[u8]> {
 /// The value of `attr` on the tag opening at `tag_start` (0 = the whole
 /// span starts with the tag, as `prst_geom_kind` calls it — `a:prstGeom`
 /// is always the root of its own captured span).
+/// The byte offset of the first `>` or `/` at or after `tag_start` that
+/// is **outside** an attribute value — i.e. the true end of an opening
+/// tag's attribute list.
+///
+/// Quote-awareness is load-bearing, not defensive: App K B.9 guide
+/// formulas live in attribute values and routinely contain both
+/// characters (`fmla="*/ w 4 5"`, `fmla="+/ h 1 2"`). A naive scan for
+/// the first `>`/`/` truncates such a tag mid-value, and the attribute
+/// then fails to extract at all — which is exactly how an earlier
+/// revision of this module silently dropped every `gdLst` it was handed.
+fn find_attrs_end(text: &str, tag_start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut in_quote = false;
+    for (i, &b) in bytes.iter().enumerate().skip(tag_start) {
+        match b {
+            b'"' => in_quote = !in_quote,
+            b'>' | b'/' if !in_quote => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
 fn extract_own_attr(text: &str, tag_start: usize, attr: &str) -> Option<String> {
-    let attrs_end = text[tag_start..].find(['>', '/'])? + tag_start;
+    let attrs_end = find_attrs_end(text, tag_start)?;
     let tag_text = &text[tag_start..attrs_end];
     let needle = format!("{attr}=\"");
     let attr_start = tag_text.find(&needle)? + needle.len();
@@ -925,12 +2078,22 @@ mod tests {
         assert_eq!(prst_geom_kind(&bag), Some(PathKind::Ellipse));
     }
 
+    /// This test's subject is the *fallback mechanism*, not any
+    /// particular preset, so its example has to be a preset this engine
+    /// genuinely does not implement yet. It used to use `star5` — which
+    /// round 9 implemented (`PathKind::Star5`), so continuing to assert
+    /// `star5 -> Rect` would have pinned the very bug that round fixed.
+    /// `heart` is a real ECMA-376 preset with no arm here today; the
+    /// synthetic name below additionally pins the mechanism in a way no
+    /// future preset work can invalidate.
     #[test]
     fn prst_geom_kind_reads_rect_and_other_presets_as_rect() {
         let rect_bag = bag_with(br#"<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>"#);
         assert_eq!(prst_geom_kind(&rect_bag), Some(PathKind::Rect));
-        let star_bag = bag_with(br#"<a:prstGeom prst="star5"><a:avLst/></a:prstGeom>"#);
-        assert_eq!(prst_geom_kind(&star_bag), Some(PathKind::Rect));
+        let heart_bag = bag_with(br#"<a:prstGeom prst="heart"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(prst_geom_kind(&heart_bag), Some(PathKind::Rect));
+        let unknown_bag = bag_with(br#"<a:prstGeom prst="notARealPresetName"/>"#);
+        assert_eq!(prst_geom_kind(&unknown_bag), Some(PathKind::Rect));
     }
 
     #[test]
@@ -948,7 +2111,10 @@ mod tests {
     #[test]
     fn prst_geom_kind_reads_triangle() {
         let bag = bag_with(br#"<a:prstGeom prst="triangle"><a:avLst/></a:prstGeom>"#);
-        assert_eq!(prst_geom_kind(&bag), Some(PathKind::Triangle));
+        assert_eq!(
+            prst_geom_kind(&bag),
+            Some(PathKind::Triangle { adj: 50_000 })
+        );
     }
 
     /// `flowChartConnector`/`flowChartDecision` reuse `ellipse`/`diamond`'s
@@ -1022,7 +2188,10 @@ mod tests {
         let sort = bag_with(br#"<a:prstGeom prst="flowChartSort"><a:avLst/></a:prstGeom>"#);
         assert_eq!(prst_geom_kind(&sort), Some(PathKind::Diamond));
         let extract = bag_with(br#"<a:prstGeom prst="flowChartExtract"><a:avLst/></a:prstGeom>"#);
-        assert_eq!(prst_geom_kind(&extract), Some(PathKind::Triangle));
+        assert_eq!(
+            prst_geom_kind(&extract),
+            Some(PathKind::Triangle { adj: 50_000 })
+        );
     }
 
     /// Round-3 addition, same "pins each preset name to its *own
@@ -1031,6 +2200,188 @@ mod tests {
     /// alias onto `FlowChartMerge` (proven separately from
     /// `flowChartMerge` itself, since a bug that only wired one of the
     /// two names correctly would otherwise slip through).
+    /// Round 9: `pentagon`/`hexagon` each reach their own distinct kind
+    /// rather than the `_ => PathKind::Rect` bounding-box fallback they
+    /// silently used to take.
+    /// Round 10: the `bentConnector*` family reaches its own kinds, with
+    /// each guide read by name and defaulted independently.
+    #[test]
+    fn prst_geom_kind_reads_the_bent_connector_family() {
+        let b3 = bag_with(br#"<a:prstGeom prst="bentConnector3"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(
+            prst_geom_kind(&b3),
+            Some(PathKind::BentConnector3 { adj1: 50_000 })
+        );
+        let b3a = bag_with(
+            br#"<a:prstGeom prst="bentConnector3"><a:avLst><a:gd name="adj1" fmla="val 31000"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(
+            prst_geom_kind(&b3a),
+            Some(PathKind::BentConnector3 { adj1: 31_000 })
+        );
+        let b5 = bag_with(
+            br#"<a:prstGeom prst="bentConnector5"><a:avLst><a:gd name="adj2" fmla="val 12000"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(
+            prst_geom_kind(&b5),
+            Some(PathKind::BentConnector5 {
+                adj1: 50_000,
+                adj2: 12_000,
+                adj3: 50_000
+            }),
+            "an authored adj2 must not disturb adj1/adj3's own defaults"
+        );
+    }
+
+    /// `actionButtonBlank`'s real path is a plain rectangle, so `Rect` is
+    /// the correct geometry rather than a fallback -- pinned explicitly so
+    /// a future preset sweep does not re-flag it as a gap.
+    #[test]
+    fn prst_geom_kind_reads_action_button_blank_as_a_genuine_rect() {
+        let bag = bag_with(br#"<a:prstGeom prst="actionButtonBlank"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(prst_geom_kind(&bag), Some(PathKind::Rect));
+    }
+
+    #[test]
+    fn prst_geom_kind_reads_pentagon_and_hexagon_to_their_own_kinds() {
+        let pentagon = bag_with(br#"<a:prstGeom prst="pentagon"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(prst_geom_kind(&pentagon), Some(PathKind::Pentagon));
+        let hexagon = bag_with(br#"<a:prstGeom prst="hexagon"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(
+            prst_geom_kind(&hexagon),
+            Some(PathKind::Hexagon { adj: 25_000 }),
+            "an empty avLst means 'absent, use the spec default', not adj=0"
+        );
+    }
+
+    /// The three arc/hole presets map to their own kinds with ECMA's own
+    /// defaults. `pie` is the first preset here whose guides are
+    /// **angles**, so its defaults are `0`/`16200000` (60000ths of a
+    /// degree) rather than a Pct1000 ratio — a mix-up that would silently
+    /// produce an empty or wrongly-oriented wedge rather than an error.
+    #[test]
+    fn prst_geom_kind_reads_pie_donut_and_frame_with_their_own_defaults() {
+        let pie = bag_with(br#"<a:prstGeom prst="pie"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(
+            prst_geom_kind(&pie),
+            Some(PathKind::Pie {
+                st_ang: 0,
+                en_ang: 16_200_000
+            }),
+            "an empty avLst means 'absent, use the spec default'"
+        );
+        let donut = bag_with(br#"<a:prstGeom prst="donut"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(prst_geom_kind(&donut), Some(PathKind::Donut { adj: 25_000 }));
+        let frame = bag_with(br#"<a:prstGeom prst="frame"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(prst_geom_kind(&frame), Some(PathKind::Frame { adj: 12_500 }));
+    }
+
+    /// Authored guides are read, and each preset reads the *named* one it
+    /// actually declares: `pie`/`frame` use `adj1`/`adj2`, `donut` a bare
+    /// `adj`. Reading the wrong name would fall back to the default and
+    /// look correct on every fixture that authors none — which is every
+    /// shape on the driving fixture, hence this test.
+    #[test]
+    fn prst_geom_kind_reads_the_authored_pie_donut_and_frame_guides() {
+        let pie = bag_with(
+            br#"<a:prstGeom prst="pie"><a:avLst><a:gd name="adj1" fmla="val 5400000"/><a:gd name="adj2" fmla="val 10800000"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(
+            prst_geom_kind(&pie),
+            Some(PathKind::Pie {
+                st_ang: 5_400_000,
+                en_ang: 10_800_000
+            })
+        );
+        let donut = bag_with(
+            br#"<a:prstGeom prst="donut"><a:avLst><a:gd name="adj" fmla="val 40000"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(prst_geom_kind(&donut), Some(PathKind::Donut { adj: 40_000 }));
+        let frame = bag_with(
+            br#"<a:prstGeom prst="frame"><a:avLst><a:gd name="adj1" fmla="val 30000"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(prst_geom_kind(&frame), Some(PathKind::Frame { adj: 30_000 }));
+    }
+
+    /// `blockArc` carries a *mixed* guide set — two angles in 60000ths
+    /// and one Pct1000 ratio — which is the mistake this pins: reading
+    /// `adj3` as an angle, or `adj1` as a ratio, would still produce a
+    /// plausible-looking shape rather than an error.
+    #[test]
+    fn prst_geom_kind_reads_block_arc_and_plaque_with_their_own_defaults() {
+        let bare = bag_with(br#"<a:prstGeom prst="blockArc"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(
+            prst_geom_kind(&bare),
+            Some(PathKind::BlockArc {
+                st_ang: 10_800_000,
+                i_st_ang: 0,
+                adj3: 25_000
+            })
+        );
+        let authored = bag_with(
+            br#"<a:prstGeom prst="blockArc"><a:avLst><a:gd name="adj1" fmla="val 5400000"/><a:gd name="adj3" fmla="val 40000"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(
+            prst_geom_kind(&authored),
+            Some(PathKind::BlockArc {
+                st_ang: 5_400_000,
+                i_st_ang: 0,
+                adj3: 40_000
+            }),
+            "an authored adj1/adj3 must not disturb adj2's default"
+        );
+        let plaque = bag_with(br#"<a:prstGeom prst="plaque"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(prst_geom_kind(&plaque), Some(PathKind::Plaque { adj: 16_667 }));
+    }
+
+    #[test]
+    fn prst_geom_kind_reads_no_smoking_with_its_own_default_and_authored_adj() {
+        let bare = bag_with(br#"<a:prstGeom prst="noSmoking"><a:avLst/></a:prstGeom>"#);
+        assert_eq!(
+            prst_geom_kind(&bare),
+            Some(PathKind::NoSmoking { adj: 18_750 })
+        );
+        let authored = bag_with(
+            br#"<a:prstGeom prst="noSmoking"><a:avLst><a:gd name="adj" fmla="val 22000"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(
+            prst_geom_kind(&authored),
+            Some(PathKind::NoSmoking { adj: 22_000 })
+        );
+    }
+
+    /// `pentagon` is ECMA's regular pentagon and must not be confused
+    /// with `flowChartOffpageConnector`'s own "home plate" pentagon,
+    /// which this module already maps to a different kind.
+    #[test]
+    fn pentagon_is_distinct_from_the_home_plate_flow_chart_pentagon() {
+        let pentagon = bag_with(br#"<a:prstGeom prst="pentagon"><a:avLst/></a:prstGeom>"#);
+        let offpage =
+            bag_with(br#"<a:prstGeom prst="flowChartOffpageConnector"><a:avLst/></a:prstGeom>"#);
+        assert_ne!(prst_geom_kind(&pentagon), prst_geom_kind(&offpage));
+    }
+
+    /// `hexagon`'s own authored `adj` is read, and its fixed `vf` sibling
+    /// guide is not mistaken for it.
+    #[test]
+    fn prst_geom_kind_reads_hexagons_authored_adj_and_ignores_vf() {
+        let hexagon = bag_with(
+            br#"<a:prstGeom prst="hexagon"><a:avLst><a:gd name="adj" fmla="val 12345"/><a:gd name="vf" fmla="val 115470"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(
+            prst_geom_kind(&hexagon),
+            Some(PathKind::Hexagon { adj: 12_345 })
+        );
+        // vf first in document order must still not be read as adj.
+        let vf_first = bag_with(
+            br#"<a:prstGeom prst="hexagon"><a:avLst><a:gd name="vf" fmla="val 115470"/><a:gd name="adj" fmla="val 7000"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(
+            prst_geom_kind(&vf_first),
+            Some(PathKind::Hexagon { adj: 7_000 })
+        );
+    }
+
     #[test]
     fn prst_geom_kind_reads_each_round3_polygon_to_its_own_distinct_kind() {
         let dodecagon = bag_with(br#"<a:prstGeom prst="dodecagon"><a:avLst/></a:prstGeom>"#);
@@ -1139,9 +2490,21 @@ mod tests {
     #[test]
     fn prst_geom_kind_reads_the_round5_arrow_presets_to_their_own_distinct_kind() {
         let right = bag_with(br#"<a:prstGeom prst="rightArrow"><a:avLst/></a:prstGeom>"#);
-        assert_eq!(prst_geom_kind(&right), Some(PathKind::RightArrow));
+        assert_eq!(
+            prst_geom_kind(&right),
+            Some(PathKind::RightArrow {
+                adj1: 50_000,
+                adj2: 50_000
+            })
+        );
         let left = bag_with(br#"<a:prstGeom prst="leftArrow"><a:avLst/></a:prstGeom>"#);
-        assert_eq!(prst_geom_kind(&left), Some(PathKind::LeftArrow));
+        assert_eq!(
+            prst_geom_kind(&left),
+            Some(PathKind::LeftArrow {
+                adj1: 50_000,
+                adj2: 50_000
+            })
+        );
     }
 
     /// Round-6 addition: `curvedConnector2` has no `avLst` at all (like
@@ -1371,6 +2734,50 @@ mod tests {
         }
     }
 
+    /// The driving fixture's own authoring: `Test_Examples/pptx/
+    /// lo_sd_tdf125551.pptx` slide 1's `ppt/diagrams/drawing2.xml` writes
+    /// `<a:prstGeom prst="chevron"><a:avLst/></a:prstGeom>` -- an empty
+    /// guide list, so the preset's own default `adj` applies. Before this
+    /// round `chevron` was absent from the match entirely and silently
+    /// became `PathKind::Rect`.
+    #[test]
+    fn prst_geom_kind_maps_chevron_and_defaults_its_adj() {
+        for xml in [
+            &br#"<a:prstGeom prst="chevron"><a:avLst/></a:prstGeom>"#[..],
+            &br#"<a:prstGeom prst="chevron"/>"#[..],
+        ] {
+            assert_eq!(
+                prst_geom_kind(&bag_with(xml)),
+                Some(PathKind::Chevron { adj: 50_000 }),
+                "absent guide must resolve to this preset's own default"
+            );
+        }
+    }
+
+    /// An authored `chevron` `adj` is carried through verbatim (its
+    /// `maxAdj` bound is applied at evaluation in
+    /// `xenon_raster::scene::PathKind::chevron_points`, not here -- the
+    /// same "raw here, clamped at evaluation" split every other
+    /// adjustable preset in this module uses).
+    #[test]
+    fn prst_geom_kind_carries_an_authored_chevron_adj_through_unclamped() {
+        let shallow = bag_with(
+            br#"<a:prstGeom prst="chevron"><a:avLst><a:gd name="adj" fmla="val 25000"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(
+            prst_geom_kind(&shallow),
+            Some(PathKind::Chevron { adj: 25_000 })
+        );
+        let past_max = bag_with(
+            br#"<a:prstGeom prst="chevron"><a:avLst><a:gd name="adj" fmla="val 900000"/></a:avLst></a:prstGeom>"#,
+        );
+        assert_eq!(
+            prst_geom_kind(&past_max),
+            Some(PathKind::Chevron { adj: 900_000 }),
+            "out-of-range values are stored verbatim here; the maxAdj              bound belongs to chevron_points"
+        );
+    }
+
     /// Round-8 addition: `smileyFace`'s `adj` is the one guide in this
     /// module whose legal range is *signed* (`pin -4653 adj 4653`), and a
     /// negative value is meaningful (a frown). It must survive parsing
@@ -1489,7 +2896,13 @@ mod tests {
             at: at(),
         };
         let kinds = slide_path_kinds(&tree);
-        assert_eq!(kinds, vec![(ObjectId::from_key("p#2"), PathKind::Triangle)]);
+        assert_eq!(
+            kinds,
+            vec![(
+                ObjectId::from_key("p#2"),
+                PathKind::Triangle { adj: 50_000 }
+            )]
+        );
     }
 
     /// A picture with no `p:spPr` at all (legal -- `Picture::sp_pr` is
@@ -1550,7 +2963,10 @@ mod tests {
         assert_eq!(
             kinds,
             vec![
-                (ObjectId::from_key("a#1"), PathKind::Triangle),
+                (
+                    ObjectId::from_key("a#1"),
+                    PathKind::Triangle { adj: 50_000 }
+                ),
                 (ObjectId::from_key("a#3"), PathKind::Diamond),
                 (ObjectId::from_key("a#4"), PathKind::RightTriangle),
                 (ObjectId::from_key("a#6"), PathKind::Ellipse),
@@ -1958,7 +3374,7 @@ mod tests {
         );
         for (_, table) in &tables {
             assert_eq!(table.col_widths_emu, vec![100]);
-            assert_eq!(table.rows[0].cells[0].paragraphs[0][0].text, "Hi");
+            assert_eq!(table.rows[0].cells[0].paragraphs[0].runs[0].text, "Hi");
         }
     }
 
@@ -2000,6 +3416,49 @@ mod tests {
     // aascu layout wedge fixture's own shape of data -- see the
     // function's doc comment for the disclosed v1 scope) --
 
+    /// Unwrap a resolved [`PathKind::CustomPolygon`] into its stored
+    /// x100_000 vertices and its contour table, asserting the table
+    /// exactly partitions the vertex list (a slice that ran past its own
+    /// contour would read a neighbour's points and still "look right").
+    #[track_caller]
+    fn unwrap_polygon(
+        kind: Option<PathKind>,
+        what: &str,
+    ) -> (
+        [(i32, i32); CUSTOM_POLYGON_MAX_POINTS],
+        Vec<CustomContour>,
+    ) {
+        let Some(PathKind::CustomPolygon {
+            pts,
+            contours,
+            n_contours,
+        }) = kind
+        else {
+            panic!("{what} must resolve to CustomPolygon, got {kind:?}");
+        };
+        let live: Vec<CustomContour> =
+            contours.iter().copied().take(usize::from(n_contours)).collect();
+        assert!(!live.is_empty(), "{what}: a resolved polygon has contours");
+        let total: usize = live.iter().map(|c| usize::from(c.len)).sum();
+        assert!(
+            total <= CUSTOM_POLYGON_MAX_POINTS,
+            "{what}: contour lengths sum past the vertex capacity"
+        );
+        (pts, live)
+    }
+
+    /// [`unwrap_polygon`] for the single-contour case, returning just the
+    /// vertices and that contour's length.
+    #[track_caller]
+    fn unwrap_single(
+        kind: Option<PathKind>,
+        what: &str,
+    ) -> ([(i32, i32); CUSTOM_POLYGON_MAX_POINTS], u8) {
+        let (pts, live) = unwrap_polygon(kind, what);
+        assert_eq!(live.len(), 1, "{what} must resolve to exactly one contour");
+        (pts, live[0].len)
+    }
+
     /// The aascu layout's "Freeform 6" pattern: a closed triangle whose
     /// final `lnTo` lands back on the start point -- the duplicate is
     /// deduplicated, leaving the 3 real vertices, each converted to its
@@ -2009,9 +3468,10 @@ mod tests {
         let bag = bag_with(
             br#"<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l="0" t="0" r="0" b="0"/><a:pathLst><a:path w="4697" h="367"><a:moveTo><a:pt x="4697" y="0"/></a:moveTo><a:lnTo><a:pt x="4697" y="367"/></a:lnTo><a:lnTo><a:pt x="0" y="218"/></a:lnTo><a:lnTo><a:pt x="4697" y="0"/></a:lnTo><a:close/></a:path></a:pathLst></a:custGeom>"#,
         );
-        let Some(PathKind::CustomPolygon { pts, len }) = cust_geom_kind(&bag) else {
-            panic!("straight-line closed triangle must resolve to CustomPolygon");
-        };
+        let (pts, len) = unwrap_single(
+            cust_geom_kind(&bag, (914400, 914400)),
+            "a straight-line closed triangle",
+        );
         assert_eq!(len, 3, "the final lnTo back onto the start deduplicates");
         assert_eq!(pts[0], (100_000, 0));
         assert_eq!(pts[1], (100_000, 100_000));
@@ -2027,9 +3487,10 @@ mod tests {
         let bag = bag_with(
             br#"<a:custGeom><a:pathLst><a:path w="5760" h="528"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="5760" y="0"/></a:lnTo><a:lnTo><a:pt x="5760" y="528"/></a:lnTo><a:lnTo><a:pt x="48" y="0"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
         );
-        let Some(PathKind::CustomPolygon { pts, len }) = cust_geom_kind(&bag) else {
-            panic!("unclosed straight-line path must resolve to CustomPolygon");
-        };
+        let (pts, len) = unwrap_single(
+            cust_geom_kind(&bag, (914400, 914400)),
+            "an unclosed straight-line path",
+        );
         assert_eq!(len, 4, "no dedup: the last point differs from the first");
         assert_eq!(pts[0], (0, 0));
         assert_eq!(pts[1], (100_000, 0));
@@ -2039,41 +3500,551 @@ mod tests {
     }
 
     /// Out-of-scope custom geometry stays on the honest `Rect` fallback
-    /// (`None` here): curve ops, a second sub-path, a missing `w`/`h`
-    /// box, and a degenerate (< 3 distinct vertices) path.
+    /// (`None` here): curve ops, a second sub-path, and a degenerate
+    /// (< 3 distinct vertices) path.
+    ///
+    /// A missing `<a:path w= h=>` box is deliberately **not** in this
+    /// list any more: ECMA marks those attributes optional and every
+    /// preset written out as `custGeom` omits them, so an absent box now
+    /// falls back to the shape's own extent. See
+    /// `cust_geom_kind_defaults_an_absent_path_box_to_the_shape_extent`.
     #[test]
     fn cust_geom_kind_rejects_out_of_scope_geometry_to_the_rect_fallback() {
-        let curve = bag_with(
-            br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:cubicBezTo><a:pt x="1" y="1"/><a:pt x="2" y="2"/><a:pt x="3" y="3"/></a:cubicBezTo></a:path></a:pathLst></a:custGeom>"#,
+        // `a:arcTo` is the one curve op still out of scope: it needs the
+        // ellipse-arc machinery built on `fleet/group1`, which is not on
+        // this branch. `cubicBezTo`/`quadBezTo` DO resolve now -- see
+        // `cust_geom_kind_flattens_a_cubic_bezier_into_measured_chords`.
+        let arc = bag_with(
+            br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:arcTo wR="5" hR="5" stAng="0" swAng="5400000"/></a:path></a:pathLst></a:custGeom>"#,
         );
-        assert_eq!(cust_geom_kind(&curve), None, "curve ops are out of scope");
+        assert_eq!(cust_geom_kind(&arc, (914400, 914400)), None, "arcTo is out of scope");
 
-        let two_paths = bag_with(
-            br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:lnTo><a:pt x="0" y="10"/></a:lnTo></a:path><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="10"/></a:lnTo><a:lnTo><a:pt x="0" y="10"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
-        );
-        assert_eq!(cust_geom_kind(&two_paths), None, "multiple sub-paths");
-
-        let second_move = bag_with(
-            br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:moveTo><a:pt x="0" y="5"/></a:moveTo><a:lnTo><a:pt x="10" y="5"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
+        // A curve op whose `<a:pt>` count is wrong fails the shape rather
+        // than borrowing the next op's first point -- which would produce
+        // a plausible wrong curve instead of an obvious bounding box.
+        let short_cubic = bag_with(
+            br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:cubicBezTo><a:pt x="1" y="1"/><a:pt x="2" y="2"/></a:cubicBezTo><a:lnTo><a:pt x="9" y="9"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
         );
         assert_eq!(
-            cust_geom_kind(&second_move),
+            cust_geom_kind(&short_cubic, (914400, 914400)),
             None,
-            "a second moveTo inside one <a:path> is a second sub-path too"
+            "a cubicBezTo with 2 of its 3 points is malformed"
         );
 
-        let no_box = bag_with(
-            br#"<a:custGeom><a:pathLst><a:path><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:lnTo><a:pt x="0" y="10"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
+        // A second *filled* `a:moveTo` inside ONE `<a:path>` is a real
+        // hole: nonzero winding has to cancel the two contours against
+        // each other, which needs the multi-contour fill built on
+        // `fleet/group1`. Rejecting leaves the honest `Rect` fallback;
+        // painting the contours independently instead would fill the hole
+        // solid, which is a plausible wrong answer. (Several `<a:path>`
+        // ELEMENTS are the opposite case and now resolve -- see
+        // `cust_geom_kind_reads_independent_sub_paths_as_separate_contours`.)
+        let filled_hole = bag_with(
+            br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:lnTo><a:pt x="10" y="10"/></a:lnTo><a:close/><a:moveTo><a:pt x="2" y="2"/></a:moveTo><a:lnTo><a:pt x="8" y="2"/></a:lnTo><a:lnTo><a:pt x="8" y="8"/></a:lnTo><a:close/></a:path></a:pathLst></a:custGeom>"#,
         );
-        assert_eq!(cust_geom_kind(&no_box), None, "missing w/h local box");
+        assert_eq!(
+            cust_geom_kind(&filled_hole, (914400, 914400)),
+            None,
+            "two filled contours in one <a:path> is a hole, not two shapes"
+        );
+
+        // An unknown `ST_PathFillMode` / `ST_Boolean` token fails the
+        // shape rather than being silently read as the default.
+        let bad_fill = bag_with(
+            br#"<a:custGeom><a:pathLst><a:path w="10" h="10" fill="sparkle"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:lnTo><a:pt x="0" y="10"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
+        );
+        assert_eq!(cust_geom_kind(&bad_fill, (914400, 914400)), None, "unknown fill mode");
+        let bad_stroke = bag_with(
+            br#"<a:custGeom><a:pathLst><a:path w="10" h="10" stroke="maybe"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:lnTo><a:pt x="0" y="10"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
+        );
+        assert_eq!(cust_geom_kind(&bad_stroke, (914400, 914400)), None, "unknown stroke boolean");
 
         let degenerate = bag_with(
             br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="10"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
         );
-        assert_eq!(cust_geom_kind(&degenerate), None, "fewer than 3 vertices");
+        assert_eq!(cust_geom_kind(&degenerate, (914400, 914400)), None, "fewer than 3 vertices");
 
         let no_cust_geom = bag_with(br#"<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>"#);
-        assert_eq!(cust_geom_kind(&no_cust_geom), None, "no custGeom at all");
+        assert_eq!(cust_geom_kind(&no_cust_geom, (914400, 914400)), None, "no custGeom at all");
+    }
+
+    /// Several `<a:path>` ELEMENTS are independent overlays, each with
+    /// its own fill mode and stroke flag, painted in document order --
+    /// the `cube`/`bevel`/`callout*` shape of data. Transcribed from
+    /// `presetShapeDefinitions.xml`'s own `cube` structure (a `norm`
+    /// base, a `darkenLess` face, then a stroke-only edge overlay),
+    /// shrunk to triangles.
+    ///
+    /// Contrast `cust_geom_kind_rejects_out_of_scope_geometry_to_the_
+    /// rect_fallback`'s `filled_hole` case: two filled contours inside
+    /// ONE `<a:path>` mean a hole and are rejected. The nesting level is
+    /// the whole distinction, and it is load-bearing.
+    #[test]
+    fn cust_geom_kind_reads_independent_sub_paths_as_separate_contours() {
+        let bag = bag_with(
+            br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:lnTo><a:pt x="0" y="10"/></a:lnTo><a:close/></a:path><a:path w="10" h="10" fill="darkenLess" stroke="0"><a:moveTo><a:pt x="10" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="10"/></a:lnTo><a:lnTo><a:pt x="0" y="10"/></a:lnTo><a:close/></a:path><a:path w="10" h="10" fill="none"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="10"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
+        );
+        let (pts, contours) = unwrap_polygon(cust_geom_kind(&bag, (10, 10)), "a three-sub-path cube");
+        assert_eq!(contours.len(), 3, "one contour per <a:path>");
+
+        assert_eq!(contours[0].sub, 0);
+        assert_eq!(contours[0].fill, PathFillMode::Norm, "no fill= means norm");
+        assert!(contours[0].stroke, "no stroke= means stroked");
+        assert!(contours[0].closed, "a:close authored");
+        assert_eq!(contours[0].len, 3);
+
+        assert_eq!(contours[1].sub, 1);
+        assert_eq!(contours[1].fill, PathFillMode::DarkenLess);
+        assert!(!contours[1].stroke, "stroke=\"0\" suppresses the outline");
+        assert_eq!(contours[1].len, 3);
+
+        assert_eq!(contours[2].sub, 2);
+        assert_eq!(contours[2].fill, PathFillMode::None, "fill=\"none\" paints no fill");
+        assert!(contours[2].stroke);
+        assert!(!contours[2].closed, "no a:close: an open leader line");
+        assert_eq!(contours[2].len, 2, "a 2-vertex line is a legal stroke-only contour");
+
+        // The contour table must partition the point list in authored
+        // order -- contour 1 starts where contour 0 ends.
+        assert_eq!(&pts[..3], &[(0, 0), (100_000, 0), (0, 100_000)]);
+        assert_eq!(&pts[3..6], &[(100_000, 0), (100_000, 100_000), (0, 100_000)]);
+        assert_eq!(&pts[6..8], &[(0, 0), (100_000, 100_000)]);
+    }
+
+    /// `stroke="false"` and `stroke="0"` are the same `ST_Boolean` value
+    /// and both occur in real data -- the catalogue writes `false`,
+    /// LibreOffice's own export of that catalogue writes `0`. Matching
+    /// only one silently strokes contours that must stay unstroked.
+    #[test]
+    fn cust_geom_kind_accepts_both_st_boolean_spellings_of_stroke() {
+        let make = |v: &str| {
+            let xml = format!(
+                r#"<a:custGeom><a:pathLst><a:path w="10" h="10" stroke="{v}"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:lnTo><a:pt x="0" y="10"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#
+            );
+            bag_with(xml.as_bytes())
+        };
+        for off in ["0", "false"] {
+            let (_, c) = unwrap_polygon(cust_geom_kind(&make(off), (10, 10)), off);
+            assert!(!c[0].stroke, "stroke=\"{off}\" must suppress the outline");
+        }
+        for on in ["1", "true"] {
+            let (_, c) = unwrap_polygon(cust_geom_kind(&make(on), (10, 10)), on);
+            assert!(c[0].stroke, "stroke=\"{on}\" must keep the outline");
+        }
+    }
+
+    /// Several `a:moveTo`s inside one `<a:path fill="none">` are several
+    /// stroke-only contours, not a hole -- there is no fill for winding
+    /// to cancel, so this needs no multi-contour primitive and resolves.
+    /// `bevel`'s and `cube`'s edge overlays are exactly this (six and
+    /// three `moveTo`s respectively, all unfilled).
+    #[test]
+    fn cust_geom_kind_reads_several_unfilled_contours_in_one_sub_path() {
+        let bag = bag_with(
+            br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:lnTo><a:pt x="0" y="10"/></a:lnTo><a:close/></a:path><a:path w="10" h="10" fill="none"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:moveTo><a:pt x="0" y="10"/></a:moveTo><a:lnTo><a:pt x="10" y="10"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
+        );
+        let (_, contours) = unwrap_polygon(cust_geom_kind(&bag, (10, 10)), "a bevel-style overlay");
+        assert_eq!(contours.len(), 3, "1 filled + 2 unfilled edge lines");
+        assert_eq!(contours[1].sub, 1);
+        assert_eq!(contours[2].sub, 1, "both edge lines belong to sub-path 1");
+        assert!(contours[1..].iter().all(|c| c.fill == PathFillMode::None));
+        assert!(contours[1..].iter().all(|c| c.len == 2));
+    }
+
+    // -- slide_hidden_ids (`p:cNvPr@hidden`, ECMA-376's "shall be
+    // displayed" flag; see that function's own doc comment) --
+
+    /// A `p:nv*Pr` bag entry carrying `cNvPr@hidden` -- the shape the
+    /// real lift preserves, since `p:nvSpPr` and its siblings are
+    /// unmodeled and land in the node's own `UnknownBag` verbatim.
+    fn nv_bag(wrapper: &str, hidden: Option<&str>) -> UnknownBag {
+        let attr = hidden.map_or(String::new(), |v| format!(r#" hidden="{v}""#));
+        bag_with(
+            format!(r#"<p:{wrapper}><p:cNvPr id="1" name="X"{attr}/></p:{wrapper}>"#).as_bytes(),
+        )
+    }
+
+    fn hidden_shape(id_key: &str, hidden: Option<&str>) -> ShapeNode {
+        let ShapeNode::Shape(mut s) = shape_node(id_key, None) else {
+            unreachable!()
+        };
+        s.unknown = nv_bag("nvSpPr", hidden);
+        ShapeNode::Shape(s)
+    }
+
+    fn hidden_group(id_key: &str, hidden: Option<&str>, children: Vec<ShapeNode>) -> ShapeNode {
+        let ShapeNode::Group(mut g) = group_node(id_key, children) else {
+            unreachable!()
+        };
+        g.unknown = nv_bag("nvGrpSpPr", hidden);
+        ShapeNode::Group(g)
+    }
+
+    /// `hidden="1"` on a **group** hides every descendant, not just the
+    /// group node itself -- the driving fixture's exact shape, and the
+    /// reason this cannot be a flat per-node filter.
+    ///
+    /// Also pins the direction of the recursion: a child that declares
+    /// nothing is still hidden by its parent, and a child cannot un-hide
+    /// itself out of a hidden parent.
+    #[test]
+    fn slide_hidden_ids_hides_every_descendant_of_a_hidden_group() {
+        let tree = ShapeTree {
+            shapes: vec![
+                hidden_shape("vis#1", None),
+                hidden_group(
+                    "grp#2",
+                    Some("1"),
+                    vec![
+                        hidden_shape("inner#3", None),
+                        hidden_group(
+                            "innergrp#4",
+                            None,
+                            vec![hidden_shape("deep#5", Some("0"))],
+                        ),
+                    ],
+                ),
+            ],
+            unknown_attrs: vec![],
+            unknown: UnknownBag::default(),
+            at: at(),
+        };
+        let hidden = slide_hidden_ids(&tree);
+        let want: Vec<ObjectId> = ["grp#2", "inner#3", "innergrp#4", "deep#5"]
+            .iter()
+            .map(|k| ObjectId::from_key(k))
+            .collect();
+        assert_eq!(
+            hidden, want,
+            "the hidden group and everything under it at every depth --              including `deep#5`, which declares hidden=\"0\" and still              cannot un-hide itself out of a hidden ancestor"
+        );
+        assert!(
+            !hidden.contains(&ObjectId::from_key("vis#1")),
+            "a sibling outside the hidden group is untouched"
+        );
+    }
+
+    /// `hidden` is an `ST_Boolean`, and only `1`/`true` hide. An
+    /// unrecognized token is treated as **visible**: erring toward
+    /// showing content is recoverable by eye, whereas hiding a shape
+    /// because its flag failed to parse deletes visible content with no
+    /// signal at all.
+    #[test]
+    fn slide_hidden_ids_reads_st_boolean_and_defaults_to_visible() {
+        for (val, want) in [
+            (Some("1"), true),
+            (Some("true"), true),
+            (Some("0"), false),
+            (Some("false"), false),
+            (Some("yes"), false),
+            (Some(""), false),
+            (None, false),
+        ] {
+            let tree = ShapeTree {
+                shapes: vec![hidden_shape("s#1", val)],
+                unknown_attrs: vec![],
+                unknown: UnknownBag::default(),
+                at: at(),
+            };
+            assert_eq!(
+                !slide_hidden_ids(&tree).is_empty(),
+                want,
+                "hidden={val:?} must resolve to hidden={want}"
+            );
+        }
+    }
+
+    /// `hidden` applies to every drawable kind, not only `p:sp` --
+    /// `lo_sd_tablescale.pptx` hides a `p:graphicFrame` AND a `p:pic` on
+    /// its slideMaster, so a matcher that only knew `nvSpPr` would miss
+    /// both of the corpus's other two real occurrences.
+    #[test]
+    fn slide_hidden_ids_covers_every_nv_pr_wrapper() {
+        for wrapper in ["nvSpPr", "nvGrpSpPr", "nvPicPr", "nvGraphicFramePr", "nvCxnSpPr"] {
+            let ShapeNode::Shape(mut s) = shape_node("k#1", None) else {
+                unreachable!()
+            };
+            s.unknown = nv_bag(wrapper, Some("1"));
+            let tree = ShapeTree {
+                shapes: vec![ShapeNode::Shape(s)],
+                unknown_attrs: vec![],
+                unknown: UnknownBag::default(),
+                at: at(),
+            };
+            assert_eq!(
+                slide_hidden_ids(&tree).len(),
+                1,
+                "hidden must be read through the <p:{wrapper}> wrapper"
+            );
+        }
+    }
+
+    /// A `a:cubicBezTo` becomes exactly [`CUSTOM_CURVE_CHORDS`] chords,
+    /// and every vertex lies on the **true** cubic — checked against the
+    /// Bernstein polynomial computed independently here, not against a
+    /// recorded run. The curve is the standard "circle quadrant"
+    /// approximation control net, so a wrong evaluation (control points
+    /// swapped, `t` off by one step, the elevation applied to a cubic)
+    /// lands visibly off it.
+    #[test]
+    fn cust_geom_kind_flattens_a_cubic_bezier_into_measured_chords() {
+        // p0 (0,0) -> p3 (1000,1000), bulging through (0,552)/(448,1000).
+        let bag = bag_with(
+            br#"<a:custGeom><a:pathLst><a:path w="1000" h="1000"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:cubicBezTo><a:pt x="0" y="552"/><a:pt x="448" y="1000"/><a:pt x="1000" y="1000"/></a:cubicBezTo><a:close/></a:path></a:pathLst></a:custGeom>"#,
+        );
+        let (pts, contours) = unwrap_polygon(cust_geom_kind(&bag, (1000, 1000)), "a cubic");
+        assert_eq!(contours.len(), 1);
+        let n = usize::try_from(CUSTOM_CURVE_CHORDS).expect("positive");
+        assert_eq!(
+            usize::from(contours[0].len),
+            1 + n,
+            "the moveTo start plus one vertex per chord"
+        );
+
+        // Independent Bernstein evaluation, in the same x100_000 units.
+        let (p0, c1, c2, p3) = ((0.0, 0.0), (0.0, 552.0), (448.0, 1000.0), (1000.0, 1000.0));
+        for k in 1..=n {
+            #[allow(clippy::cast_precision_loss)]
+            let t = k as f64 / n as f64;
+            let u = 1.0 - t;
+            let bez = |a: f64, b: f64, c: f64, d: f64| {
+                u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d
+            };
+            let want = (bez(p0.0, c1.0, c2.0, p3.0), bez(p0.1, c1.1, c2.1, p3.1));
+            let got = pts[k];
+            #[allow(clippy::cast_precision_loss)]
+            let (gx, gy) = (f64::from(got.0) / 100.0, f64::from(got.1) / 100.0);
+            assert!(
+                (gx - want.0).abs() < 1.0 && (gy - want.1).abs() < 1.0,
+                "chord {k} landed at ({gx:.1},{gy:.1}), the true cubic is at \
+                 ({:.1},{:.1})",
+                want.0,
+                want.1
+            );
+        }
+        assert_eq!(
+            pts[n],
+            (100_000, 100_000),
+            "the last chord must land exactly on the curve's own endpoint"
+        );
+    }
+
+    /// **The quadratic-to-cubic degree elevation is EXACT.** This pins
+    /// that as a property, not a hope: the flattened `quadBezTo` vertices
+    /// must equal the quadratic Bernstein form `u^2 p0 + 2ut c + t^2 p2`
+    /// evaluated independently, to the last integer unit.
+    ///
+    /// If someone later replaces the elevation with a "proper" quadratic
+    /// evaluator this test keeps passing; if someone replaces it with an
+    /// approximation, it fails. That is the point.
+    #[test]
+    fn quad_bez_degree_elevation_is_exact_not_approximate() {
+        let bag = bag_with(
+            br#"<a:custGeom><a:pathLst><a:path w="1200" h="900"><a:moveTo><a:pt x="0" y="900"/></a:moveTo><a:quadBezTo><a:pt x="600" y="-300"/><a:pt x="1200" y="900"/></a:quadBezTo><a:close/></a:path></a:pathLst></a:custGeom>"#,
+        );
+        let (pts, contours) = unwrap_polygon(cust_geom_kind(&bag, (1200, 900)), "a quadratic");
+        let n = i128::from(CUSTOM_CURVE_CHORDS);
+        assert_eq!(usize::from(contours[0].len), 1 + usize::try_from(n).expect("positive"));
+
+        // Exact integer quadratic Bernstein, scaled the same way the
+        // producer scales: value * 100_000 / box, half-away-from-zero.
+        let (p0, c, p2) = ((0i128, 900i128), (600i128, -300i128), (1200i128, 900i128));
+        for k in 1..=n {
+            let u = n - k;
+            let q = |a: i128, m: i128, b: i128| u * u * a + 2 * u * k * m + k * k * b;
+            let want = (
+                round_emu(q(p0.0, c.0, p2.0) * 100_000, n * n * 1200),
+                round_emu(q(p0.1, c.1, p2.1) * 100_000, n * n * 900),
+            );
+            let got = pts[usize::try_from(k).expect("positive")];
+            assert_eq!(
+                (i64::from(got.0), i64::from(got.1)),
+                want,
+                "chord {k}: the elevated cubic must reproduce the quadratic \
+                 exactly, not approximately"
+            );
+        }
+    }
+
+    /// `<a:path>`'s `w`/`h` are **per-sub-path**, and real data varies
+    /// them within one shape. Transcribed verbatim from
+    /// `lo_sd_cshapes.pptx`'s `flowChartInternalStorage`: the body is
+    /// authored in a `w="1" h="1"` box and the two divider lines in a
+    /// `w="8" h="8"` one, so the dividers sit at exactly 1/8 of the
+    /// shape (matching its own `<a:rect l="wd8" t="hd8">`).
+    ///
+    /// Reading the box once from the first sub-path scaled those dividers
+    /// by 8 and painted a line seven shape-widths long across the slide —
+    /// found by looking at the render, not by any test, which is why this
+    /// one exists.
+    #[test]
+    fn cust_geom_kind_reads_each_sub_paths_own_coordinate_box() {
+        let bag = bag_with(
+            br#"<a:custGeom><a:avLst/><a:gdLst/><a:pathLst><a:path w="1" h="1" stroke="0"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="1" y="0"/></a:lnTo><a:lnTo><a:pt x="1" y="1"/></a:lnTo><a:lnTo><a:pt x="0" y="1"/></a:lnTo><a:close/></a:path><a:path w="8" h="8" fill="none"><a:moveTo><a:pt x="1" y="0"/></a:moveTo><a:lnTo><a:pt x="1" y="8"/></a:lnTo><a:moveTo><a:pt x="0" y="1"/></a:moveTo><a:lnTo><a:pt x="8" y="1"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
+        );
+        let (pts, contours) = unwrap_polygon(
+            cust_geom_kind(&bag, (914_400, 914_400)),
+            "flowChartInternalStorage",
+        );
+        assert_eq!(contours.len(), 3, "the body plus two divider lines");
+        assert_eq!(
+            &pts[..4],
+            &[(0, 0), (100_000, 0), (100_000, 100_000), (0, 100_000)],
+            "the body spans its own w=1 h=1 box edge to edge"
+        );
+        assert_eq!(
+            &pts[4..8],
+            &[(12_500, 0), (12_500, 100_000), (0, 12_500), (100_000, 12_500)],
+            "the dividers are fractions of their OWN w=8 h=8 box -- 1/8 \
+             across and 1/8 down, spanning the full shape, NOT eight times \
+             its width"
+        );
+        for &(x, y) in &pts[..8] {
+            assert!(
+                (0..=100_000).contains(&x) && (0..=100_000).contains(&y),
+                "({x},{y}) escapes the shape box"
+            );
+        }
+    }
+
+    /// `a:close` resets the current point to the START of the figure it
+    /// closed, so an `a:lnTo` after a `close` is well-formed: it begins a
+    /// new contour from that start point. Transcribed from
+    /// `lo_sd_cshapes.pptx`'s `accentCallout1` sub-path 1, whose accent
+    /// bar is authored exactly `moveTo P, close, lnTo Q` and means the
+    /// single line P->Q.
+    ///
+    /// Found by the `render_e2e` prediction assertion, not by reading:
+    /// treating this as "ops after close, reject the shape" silently cost
+    /// all six `accent*Callout*` shapes, and the census-predicted count
+    /// came in at 90 instead of 96 until it was fixed.
+    #[test]
+    fn cust_geom_kind_treats_an_ln_to_after_a_close_as_a_new_contour() {
+        let bag = bag_with(
+            br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:lnTo><a:pt x="0" y="10"/></a:lnTo><a:close/></a:path><a:path w="10" h="10" fill="none"><a:moveTo><a:pt x="2" y="2"/></a:moveTo><a:close/><a:lnTo><a:pt x="8" y="8"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
+        );
+        let (pts, contours) =
+            unwrap_polygon(cust_geom_kind(&bag, (10, 10)), "an accent callout's bar");
+        assert_eq!(
+            contours.len(),
+            2,
+            "the degenerate one-point figure the close closed paints \
+             nothing and is dropped, leaving the body and the bar"
+        );
+        assert_eq!(contours[1].len, 2, "the bar is the line P->Q");
+        assert_eq!(contours[1].fill, PathFillMode::None);
+        assert_eq!(
+            &pts[3..5],
+            &[(20_000, 20_000), (80_000, 80_000)],
+            "the new contour starts at the closed figure's own start point"
+        );
+    }
+
+    /// A lone `a:moveTo` with no `a:lnTo` after it draws nothing at all,
+    /// so it is dropped rather than failing the shape or contributing a
+    /// 1-vertex contour a slice could later read past.
+    #[test]
+    fn cust_geom_kind_drops_a_contour_that_paints_nothing() {
+        let bag = bag_with(
+            br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:lnTo><a:pt x="0" y="10"/></a:lnTo><a:close/><a:moveTo><a:pt x="5" y="5"/></a:moveTo></a:path></a:pathLst></a:custGeom>"#,
+        );
+        let (pts, contours) = unwrap_polygon(cust_geom_kind(&bag, (10, 10)), "a trailing bare moveTo");
+        assert_eq!(contours.len(), 1, "the bare moveTo contributes no contour");
+        assert_eq!(contours[0].len, 3);
+        assert_eq!(
+            pts[3],
+            (0, 0),
+            "and leaves no orphan vertex behind it in the point list"
+        );
+    }
+
+    /// The App K B.9 case this whole ticket exists for: a preset written
+    /// out as `custGeom`, with its own `gdLst` intact and its points
+    /// naming guides rather than carrying numbers. Transcribed verbatim
+    /// from `Test_Examples/pptx/lo_sd_cshapes.pptx`'s own
+    /// `flowChartManualOperation` (an inverted trapezoid), which before
+    /// the evaluator resolved nothing and painted a square.
+    ///
+    /// Against a 1000x600 box: `x2 = */ w 4 5` = 800 and
+    /// `x3 = */ w 1 5` = 200, so the four vertices are (0,0), (1000,0),
+    /// (800,600), (200,600) -- i.e. 0/100000, 100000/0, 80000/100000,
+    /// 20000/100000 as x100_000 fractions.
+    #[test]
+    fn cust_geom_kind_resolves_a_preset_written_out_with_guide_coordinates() {
+        let bag = bag_with(
+            br#"<a:custGeom><a:avLst/><a:gdLst><a:gd name="x2" fmla="*/ w 4 5"/><a:gd name="x3" fmla="*/ w 1 5"/></a:gdLst><a:pathLst><a:path><a:moveTo><a:pt x="l" y="t"/></a:moveTo><a:lnTo><a:pt x="r" y="t"/></a:lnTo><a:lnTo><a:pt x="x2" y="b"/></a:lnTo><a:lnTo><a:pt x="x3" y="b"/></a:lnTo><a:close/></a:path></a:pathLst></a:custGeom>"#,
+        );
+        let (pts, len) = unwrap_single(
+            cust_geom_kind(&bag, (1000, 600)),
+            "guide-valued custGeom",
+        );
+        assert_eq!(len, 4, "four vertices");
+        assert_eq!(pts[0], (0, 0), "(l,t)");
+        assert_eq!(pts[1], (100_000, 0), "(r,t)");
+        assert_eq!(pts[2], (80_000, 100_000), "(x2,b) -> w*4/5");
+        assert_eq!(pts[3], (20_000, 100_000), "(x3,b) -> w*1/5");
+    }
+
+    /// ECMA marks `<a:path>`'s `w`/`h` optional and every preset written
+    /// out as `custGeom` omits them, so an absent box takes the shape's
+    /// own extent as the coordinate space rather than rejecting the
+    /// shape. With literal coordinates spanning a 10x10 box inside a
+    /// 10x10 shape, the fractions are the full range.
+    #[test]
+    fn cust_geom_kind_defaults_an_absent_path_box_to_the_shape_extent() {
+        let bag = bag_with(
+            br#"<a:custGeom><a:pathLst><a:path><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:lnTo><a:pt x="0" y="10"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
+        );
+        let (pts, len) = unwrap_single(
+            cust_geom_kind(&bag, (10, 10)),
+            "an absent path box falling back to the shape extent",
+        );
+        assert_eq!(len, 3);
+        assert_eq!(pts[0], (0, 0));
+        assert_eq!(pts[1], (100_000, 0));
+        assert_eq!(pts[2], (0, 100_000));
+        // With no extent to fall back to there is no coordinate space at
+        // all, so the shape honestly degrades instead of dividing by zero.
+        assert_eq!(cust_geom_kind(&bag, (0, 0)), None);
+    }
+
+    /// `a:avLst` supplies the adjust values `a:gdLst` formulas consume,
+    /// and a shape's own authored `avLst` value must drive the result --
+    /// this is what makes adjustable presets adjustable.
+    #[test]
+    fn cust_geom_kind_feeds_av_lst_adjustments_into_the_gd_list() {
+        let make = |adj: &str| {
+            let xml = format!(
+                r#"<a:custGeom><a:avLst><a:gd name="adj" fmla="val {adj}"/></a:avLst><a:gdLst><a:gd name="x1" fmla="*/ w adj 100000"/></a:gdLst><a:pathLst><a:path><a:moveTo><a:pt x="l" y="t"/></a:moveTo><a:lnTo><a:pt x="x1" y="t"/></a:lnTo><a:lnTo><a:pt x="l" y="b"/></a:lnTo><a:close/></a:path></a:pathLst></a:custGeom>"#
+            );
+            bag_with(xml.as_bytes())
+        };
+        let (pts, _) = unwrap_single(cust_geom_kind(&make("25000"), (1000, 600)), "adj 25000");
+        assert_eq!(pts[1], (25_000, 0), "adj=25000 -> x1 = w/4");
+        let (pts, _) = unwrap_single(cust_geom_kind(&make("75000"), (1000, 600)), "adj 75000");
+        assert_eq!(pts[1], (75_000, 0), "adj=75000 -> x1 = 3w/4");
+    }
+
+    /// A guide list this evaluator cannot fully resolve (here `at2`, the
+    /// one B.9 op left unimplemented) must fail the **whole** shape to
+    /// the bounding box rather than resolving the points it happens to
+    /// understand -- a half-resolved outline would be silently wrong.
+    #[test]
+    fn cust_geom_kind_falls_back_when_a_guide_formula_is_unsupported() {
+        let bag = bag_with(
+            br#"<a:custGeom><a:gdLst><a:gd name="ang" fmla="at2 w h"/><a:gd name="x1" fmla="*/ w 1 2"/></a:gdLst><a:pathLst><a:path><a:moveTo><a:pt x="l" y="t"/></a:moveTo><a:lnTo><a:pt x="x1" y="t"/></a:lnTo><a:lnTo><a:pt x="l" y="b"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
+        );
+        assert_eq!(cust_geom_kind(&bag, (1000, 600)), None);
+    }
+
+    /// A point naming a guide nothing defines resolves nothing -- never
+    /// zero, which would silently drag a vertex to the shape's corner.
+    #[test]
+    fn cust_geom_kind_rejects_an_undefined_guide_name() {
+        let bag = bag_with(
+            br#"<a:custGeom><a:pathLst><a:path><a:moveTo><a:pt x="l" y="t"/></a:moveTo><a:lnTo><a:pt x="nosuchguide" y="t"/></a:lnTo><a:lnTo><a:pt x="l" y="b"/></a:lnTo></a:path></a:pathLst></a:custGeom>"#,
+        );
+        assert_eq!(cust_geom_kind(&bag, (1000, 600)), None);
     }
 
     /// `slide_path_kinds` picks a custGeom polygon up through the same
@@ -2111,9 +4082,7 @@ mod tests {
         assert_eq!(kinds[0], (ObjectId::from_key("g#1"), PathKind::Ellipse));
         let (id, kind) = kinds[1];
         assert_eq!(id, ObjectId::from_key("g#2"));
-        let PathKind::CustomPolygon { pts, len } = kind else {
-            panic!("group member's custGeom must resolve to CustomPolygon");
-        };
+        let (pts, len) = unwrap_single(Some(kind), "a group member's custGeom");
         assert_eq!(len, 3);
         assert_eq!(
             &pts[..3],

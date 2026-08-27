@@ -125,6 +125,41 @@ pub fn decoration_metrics(font_bytes: &[u8], ppem: f32) -> Option<TextDecoration
     })
 }
 
+/// The font's own vertical alignment box at `ppem`, as
+/// `(ascent_above_baseline, descent_below_baseline)` — **both returned
+/// positive**, in device pixels.
+///
+/// [`decoration_metrics`]'s sibling, reading the same
+/// already-scaled-to-`ppem` `skrifa::metrics::Metrics` at this crate's
+/// one font-bytes call site rather than adding a second font reader
+/// elsewhere (that function's own doc comment has the full argument).
+/// Skrifa itself picks the source table per OpenType's own rule —
+/// OS/2 `sTypoAscender`/`sTypoDescender` when the face sets
+/// `fsSelection` bit 7 (`USE_TYPO_METRICS`), `hhea` otherwise — and
+/// reports `descent` **negative**, the font-space convention; this
+/// function negates it so callers can add it to a baseline without
+/// having to remember the sign.
+///
+/// **What this band is for**: the run box a highlight
+/// ([`crate::backend::GlyphRunPaint::highlight`]) fills, i.e. the same
+/// ascent-to-descent extent a text selection covers. Deliberately the
+/// *painted* face's own metrics, not a fixed multiple of `ppem`: real
+/// PowerPoint's own highlight height is font-dependent (measured on the
+/// COM-rendered ground truth for `poi_highlight-test-case.pptx`, whose
+/// runs specify Arial, the box is `1.083 * ppem` tall; on
+/// `poi_text-highlight.pptx`, whose runs inherit the theme's own minor
+/// font, it is `1.25 * ppem`), so any single constant would be wrong for
+/// every face but one.
+///
+/// `None` only for genuinely unparseable font bytes, the same posture
+/// every other function in this module takes.
+#[must_use]
+pub fn vertical_metrics(font_bytes: &[u8], ppem: f32) -> Option<(f32, f32)> {
+    let font = FontRef::new(font_bytes).ok()?;
+    let metrics = font.metrics(skrifa::instance::Size::new(ppem), LocationRef::default());
+    Some((metrics.ascent, -metrics.descent))
+}
+
 /// [`OutlinePen`] impl collecting into [`GlyphPathCommand`]s instead of
 /// building a `tiny_skia::Path` directly -- the same callback shape the
 /// standalone proof-of-concept's `SkPen` used, ported here so the
@@ -629,5 +664,65 @@ mod tests {
         // always gets `Some`, never `None`, regardless of table content.
         assert!(decoration_metrics(font_test_data::AHEM, 100.0).is_some());
         assert!(decoration_metrics(font_test_data::TINOS_SUBSET, 100.0).is_some());
+    }
+
+    #[test]
+    fn vertical_metrics_returns_ahems_own_exact_hhea_band_with_descent_made_positive() {
+        // Ahem declares `unitsPerEm=1000`, `hhea.ascender=800`,
+        // `hhea.descender=-200`, and does NOT set `fsSelection` bit 7
+        // (`USE_TYPO_METRICS`), so OpenType's own rule -- the one skrifa
+        // implements -- says the hhea pair is what applies. At `ppem =
+        // 100` that scales to exactly 80.0 above and 20.0 below the
+        // baseline. Pinned as concrete numbers rather than a range
+        // because the whole point of this function is that the band is
+        // the FONT's, not a fixed multiple of `ppem`: a regression that
+        // silently substituted a constant would still satisfy any
+        // plausibility bound.
+        let (ascent, descent) =
+            vertical_metrics(font_test_data::AHEM, 100.0).expect("Ahem is a real, well-formed font");
+        assert!(
+            (ascent - 80.0).abs() < 0.01,
+            "ascent must be Ahem's own hhea.ascender scaled to ppem: {ascent}"
+        );
+        assert!(
+            (descent - 20.0).abs() < 0.01,
+            "descent must be Ahem's own hhea.descender scaled to ppem, SIGN FLIPPED to \
+             positive-below-baseline (skrifa reports it negative, font-space convention): \
+             {descent}"
+        );
+    }
+
+    #[test]
+    fn vertical_metrics_reports_a_positive_band_for_every_real_font_and_scales_with_ppem() {
+        // The sign contract is the whole reason this wrapper exists, so
+        // it is proven on a second, unrelated real face too -- not just
+        // on the one whose exact numbers the test above pins.
+        for (name, bytes) in [
+            ("Ahem", font_test_data::AHEM),
+            ("Tinos subset", font_test_data::TINOS_SUBSET),
+        ] {
+            let (ascent, descent) = vertical_metrics(bytes, 100.0).expect("a real font parses");
+            assert!(
+                ascent > 0.0 && descent > 0.0,
+                "{name}: both halves of the band must come back positive, got \
+                 ascent={ascent} descent={descent}"
+            );
+            let (big_ascent, big_descent) =
+                vertical_metrics(bytes, 200.0).expect("a real font parses");
+            assert!(
+                (big_ascent / ascent - 2.0).abs() < 0.01
+                    && (big_descent / descent - 2.0).abs() < 0.01,
+                "{name}: doubling ppem must double both halves, got \
+                 {ascent}->{big_ascent} and {descent}->{big_descent}"
+            );
+        }
+    }
+
+    #[test]
+    fn vertical_metrics_returns_none_for_unparseable_font_bytes() {
+        // Same "unparseable bytes are the only whole-call failure"
+        // posture `decoration_metrics_returns_none_for_unparseable_font_
+        // bytes` already pins for this module's other metrics reader.
+        assert!(vertical_metrics(b"not a font at all", 100.0).is_none());
     }
 }

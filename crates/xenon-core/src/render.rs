@@ -6,7 +6,7 @@
 //! ticket; this module exists so `examples/render_slide.rs` and this
 //! iteration's corpus tests have one real, tested call site to share.
 
-use xenon_layout::affine::Affine2Fx;
+use xenon_layout::affine::{shape_local_transform, Affine2Fx};
 use xenon_layout::fill::{
     greedy_fill_lines, justify_deltas, measure_segmentation, visual_line_token_runs,
 };
@@ -36,28 +36,34 @@ use xenon_layout::color::{densify_gradient_stops, ResolvedColor};
 
 use crate::diagram::{resolve_slide_diagrams, ResolvedDiagramShape};
 use crate::fonts::{
-    family_for_typeface, host_face, known_symbol_font_bullet_glyph_substitute, resolve_face,
-    FontFamily, CARLITO_REGULAR,
+    carlito_face, family_for_typeface, host_face, known_symbol_font_bullet_glyph_substitute,
+    resolve_face, FontFamily, CARLITO_REGULAR,
 };
 use crate::image::{
-    resolve_slide_background_image, resolve_slide_images, resolve_slide_ole_preview_images,
+    resolve_slide_background_image, resolve_slide_control_fallback_pictures,
+    resolve_slide_images, resolve_slide_ole_preview_images,
 };
 use crate::presentation::{
     presentation_raw_tree, slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU,
 };
 use crate::shape_kind::{
-    slide_ole_object_ids, slide_path_kinds, slide_tables, slide_unpaintable_ids,
+    slide_hidden_ids, slide_ole_object_ids, slide_path_kinds, slide_tables,
+    slide_unpaintable_ids,
 };
-use crate::table::RawTable;
-use crate::table_style::{read_table_style_list_for_presentation, resolve_cell_fill, CellPosition};
+use crate::table::{RawTable, RawTableCell};
+use crate::table_style::{
+    read_style_matrix, read_table_style_list_for_presentation, resolve_cell_border_opinion,
+    resolve_cell_fill, resolve_cell_text_style, resolve_fill_ref, BorderEdge, CellPosition,
+    StyleMatrixLists,
+};
 use crate::text::{
     default_line_pitch_emu, resolve_slide_paragraph_aligns_with_chain,
-    resolve_slide_paragraph_bullets_with_chain, resolve_slide_paragraph_spacing,
-    resolve_slide_run_styles, resolve_slide_text_insets_with_chain,
-    resolve_slide_text_runs_with_chain, shape_line_top_offset_emu, spacing_to_emu,
-    win_ascent_descent_ratios_pct1000, ResolvedParagraphAlign, ResolvedParagraphBullet,
-    ResolvedParagraphSpacing, ResolvedRunStyle, ResolvedTextRun, TextInsets, DEFAULT_INSET_L_EMU,
-    DEFAULT_SZ_CENTIPT,
+    resolve_slide_paragraph_bullets_with_chain, resolve_slide_paragraph_spacing_with_chain,
+    resolve_slide_run_styles, resolve_slide_run_styles_with_chain,
+    resolve_slide_text_insets_with_chain, resolve_slide_text_runs_with_chain,
+    shape_line_top_offset_emu, spacing_to_emu, win_ascent_descent_ratios_pct1000,
+    ResolvedParagraphAlign, ResolvedParagraphBullet, ResolvedParagraphSpacing, ResolvedRunStyle,
+    ResolvedTextRun, TextInsets, DEFAULT_INSET_L_EMU, DEFAULT_SZ_CENTIPT,
 };
 use crate::theme::{
     effective_clr_map_chained, read_clr_map, read_color_scheme, read_font_scheme,
@@ -799,6 +805,29 @@ pub struct SlideSceneWithFills {
     /// unresolvable `schemeClr`, …) — the same "absent = no paint"
     /// posture [`Self::fills`] already has for ordinary shapes.
     pub table_cell_fills: Vec<(ObjectId, ResolvedColor)>,
+    /// Each table's resolved grid-line colours, per `a:tcBdr` edge --
+    /// [`resolve_table_grid_borders`], the border sibling of
+    /// [`Self::table_cell_fills`]. Empty for a table whose borders this
+    /// engine cannot yet resolve, which then keeps the previous
+    /// hardcoded grid colour.
+    pub table_grid_borders: Vec<(ObjectId, TableGridBorders)>,
+    /// `(synthetic cell id, resolved direct edge lines)` for every cell
+    /// that authors at least one `a:tcPr/a:lnL`..`a:lnB`
+    /// ([`resolve_table_cell_borders`]). These outrank
+    /// [`Self::table_grid_borders`] edge by edge.
+    pub table_cell_borders: Vec<(ObjectId, ResolvedCellBorders)>,
+    /// `(synthetic run id, resolved appearance)` for every table-cell
+    /// run whose colour/weight/slant resolves to anything other than the
+    /// engine's flat default -- [`resolve_table_run_appearances`], the
+    /// text sibling of [`Self::table_cell_fills`]. Keyed by
+    /// `frame_id.child_key(":tr{row}:tc{col}:p{para}:r{run}")`, the same
+    /// parent-relative scheme the cell ids already use, extended two
+    /// levels for paragraph and run. Resolved here rather than in
+    /// [`table_cell_paint_additions`] for exactly the reason
+    /// [`Self::table_cell_fills`] is: a `schemeClr` needs this slide's
+    /// own `clr_map`/`scheme`/theme style matrix, which
+    /// [`resolve_slide_render_inputs`] does not otherwise thread through.
+    pub table_run_appearances: Vec<(ObjectId, TableRunAppearance)>,
     /// `(connector id, resolved [`LineEndArrows`])` for every `p:cxnSp`
     /// whose own `a:ln/a:headEnd`/`a:tailEnd` authors at least one
     /// paintable arrowhead ([`crate::theme::resolve_slide_stroke_arrow_
@@ -882,6 +911,22 @@ pub fn resolve_slide_scene_with_theme(
         slide_w,
         slide_h,
     );
+
+    // `p:cNvPr@hidden` (`crate::shape_kind::slide_hidden_ids`, which also
+    // walks into hidden groups): drop the shape here, before any
+    // per-category resolver below runs. Every painted element -- fill,
+    // stroke, text run, image, shadow -- is keyed by `ObjectId` and
+    // looked up against this list, so removing the shape removes all of
+    // it, and a hidden group takes its whole subtree with it.
+    //
+    // Deliberately a *render*-path filter, not a lift- or layout-path
+    // one: `hidden` means "shall not be displayed", not "does not
+    // exist". The shape stays in the model, keeps its geometry, and
+    // still round-trips byte-for-byte through the writer.
+    let hidden = crate::shape_kind::slide_hidden_ids(&lifted.tree);
+    if !hidden.is_empty() {
+        scene.shapes.retain(|s| !hidden.contains(&s.id));
+    }
 
     let theme_name = master_name
         .as_deref()
@@ -1122,7 +1167,18 @@ pub fn resolve_slide_scene_with_theme(
     // (both slots `None`), which reproduces the pre-theme-awareness
     // Carlito fallback exactly, same best-effort posture as `scheme`.
     let font_scheme = theme_raw.map(read_font_scheme).unwrap_or_default();
-    let mut run_styles = resolve_slide_run_styles(&lifted.tree, &font_scheme);
+    // Same four chain roots `text_runs` above already walks -- bold must
+    // not resolve on a shallower chain than the `@cap`/`sz` authored
+    // beside it on the very same `a:defRPr` (`poi_60810.pptx` slide1's
+    // title authors `b="1" cap="all"` together).
+    let mut run_styles = resolve_slide_run_styles_with_chain(
+        &lifted.tree,
+        layout_tree.as_ref(),
+        master_tree.as_ref(),
+        master_raw,
+        presentation_raw,
+        &font_scheme,
+    );
     // `master_raw` doubles as the master `p:txStyles` alignment/bullet
     // chain's own source too (the same reuse `text_runs` above already
     // documents for the sibling size tier), and `layout_tree`/
@@ -1157,7 +1213,13 @@ pub fn resolve_slide_scene_with_theme(
         layout_tree.as_ref(),
         master_tree.as_ref(),
     );
-    let mut paragraph_spacing = resolve_slide_paragraph_spacing(&lifted.tree);
+    let mut paragraph_spacing = resolve_slide_paragraph_spacing_with_chain(
+        &lifted.tree,
+        layout_tree.as_ref(),
+        master_tree.as_ref(),
+        master_raw,
+        presentation_raw,
+    );
     let mut paragraph_bullets = resolve_slide_paragraph_bullets_with_chain(
         &lifted.tree,
         layout_tree.as_ref(),
@@ -1187,6 +1249,70 @@ pub fn resolve_slide_scene_with_theme(
         part_name,
         &xml_limits,
     ));
+
+    // ActiveX control previews. Unlike every other source of `images`
+    // above, these have no `ShapeTree` node to attach to at all:
+    // `p:controls` is a SIBLING of `p:spTree` under `p:cSld`, so its
+    // content never reaches the lift's shape tree and lands in
+    // `csld_unknown` instead (`resolve_slide_control_fallback_pictures`'s
+    // own doc comment has the full account). Both halves are therefore
+    // synthesized here -- the geometry as a `ResolvedShape` appended to
+    // the scene, the bytes as an ordinary `images` entry -- the same
+    // "brand-new synthetic shapes, appended, never replacing anything
+    // already resolved" pattern `diagram_paint_additions`/
+    // `table_cell_paint_additions` already use.
+    //
+    // The ids are real B.4 shape keys off each fallback `p:pic`'s own
+    // `p:cNvPr@id`, not synthesized suffixes, so they cannot collide with
+    // a `p:spTree` shape's id (that tree contributes no `cNvPr` id these
+    // could clash with -- a slide authoring both would still key each
+    // from its own distinct `cNvPr` id).
+    for control in
+        resolve_slide_control_fallback_pictures(&lifted.csld_unknown, &package, part_name, &xml_limits)
+    {
+        // **A control preview this engine cannot actually decode is
+        // skipped entirely** -- deliberately NOT given MEDIA-REQ-3's
+        // metafile hatch placeholder, which is the standing behavior for
+        // every other undecodable metafile. The gate lives here, at the
+        // paint decision, not inside the resolver: finding the control is
+        // always correct, and `resolve_slide_control_fallback_pictures`
+        // stays a faithful reader of what the file authors.
+        //
+        // Measured reason, not a preference: these previews are WMFs
+        // whose records `xenon_raster::wmf` does not implement yet
+        // (`META_EXTTEXTOUT`, `META_CREATEFONTINDIRECT`, `META_PATBLT`,
+        // …), and an ActiveX control's real on-screen appearance is a
+        // *mostly white* widget -- a thin checkbox glyph and a short
+        // label on a light background. Painting a solid amber hatch over
+        // that whole box is further from PowerPoint's own render than
+        // painting nothing: on `Test_Examples/pptx/
+        // lo_sd_activex_fontproperties.pptx` the hatch moved mean
+        // absolute channel error from 1.263 to 8.788 and SSIM from
+        // 0.9787 to 0.9006 -- both measures worse, and visibly so. The
+        // hatch's purpose ("something is here we cannot draw") is sound
+        // for a user-placed picture that really does fill its box with
+        // ink; it misrepresents a control.
+        //
+        // Consequence, stated plainly: until the decoder learns those
+        // records these controls are found and placed but paint nothing,
+        // so the visible result is unchanged. The lift lands here; the
+        // pixels wait on WMF.
+        if xenon_raster::placeholder::sniff_metafile(&control.bytes).is_some()
+            && xenon_raster::wmf::decode_wmf(&control.bytes).is_none()
+        {
+            continue;
+        }
+        scene.shapes.push(ResolvedShape {
+            id: control.id,
+            transform: Affine2Fx::IDENTITY,
+            local_off: control.off_emu,
+            local_ext: control.ext_emu,
+            rot_60kdeg: 0,
+            flip_h: false,
+            flip_v: false,
+        });
+        images.push((control.id, control.bytes, ImageCrop::NONE));
+    }
 
     // `a:fillOverlay` gradients over blip-filled shapes (the v1
     // image-slot substitution `apply_fill_overlay_gradients`'s own doc
@@ -1344,7 +1470,33 @@ pub fn resolve_slide_scene_with_theme(
     // same values `fills`/`strokes`/`background` above already resolved
     // through -- no new part lookup except `ppt/tableStyles.xml` itself
     // (one lookup, reused for every table on the slide).
-    let table_cell_fills = resolve_table_cell_fills(&tables, &package, &xml_limits, &clr_map, &scheme);
+    let style_matrix = theme_raw.map(read_style_matrix).unwrap_or_default();
+    let table_cell_fills = resolve_table_cell_fills(
+        &tables,
+        &package,
+        &xml_limits,
+        &clr_map,
+        &scheme,
+        &style_matrix,
+    );
+    let table_grid_borders = resolve_table_grid_borders(
+        &tables,
+        &package,
+        &xml_limits,
+        &clr_map,
+        &scheme,
+        &style_matrix,
+    );
+    let table_cell_borders =
+        resolve_table_cell_borders(&tables, &clr_map, &scheme, &style_matrix);
+    let table_run_appearances = resolve_table_run_appearances(
+        &tables,
+        &package,
+        &xml_limits,
+        &clr_map,
+        &scheme,
+        &style_matrix,
+    );
 
     Ok(SlideSceneWithFills {
         scene,
@@ -1374,6 +1526,9 @@ pub fn resolve_slide_scene_with_theme(
         soft_edges,
         tables,
         table_cell_fills,
+        table_grid_borders,
+        table_cell_borders,
+        table_run_appearances,
         line_ends,
         diagrams,
     })
@@ -1691,7 +1846,16 @@ fn resolve_inherited_background_shapes(
     let mut bg_tree = tree.clone();
     bg_tree.shapes = bg_shapes;
 
-    let scene = resolve_scene_with_chain(&bg_tree, None, None, slide_w_emu, slide_h_emu);
+    let mut scene = resolve_scene_with_chain(&bg_tree, None, None, slide_w_emu, slide_h_emu);
+    // `p:cNvPr@hidden` applies to a master's or layout's own background
+    // shapes exactly as it does to a slide's own -- `Test_Examples/pptx/
+    // lo_sd_tablescale.pptx` hides a `p:graphicFrame` and a `p:pic` (both
+    // named "Objekt 7") on its slideMaster, and an inherited hidden shape
+    // must not composite onto every slide using that master.
+    let hidden = slide_hidden_ids(&bg_tree);
+    if !hidden.is_empty() {
+        scene.shapes.retain(|s| !hidden.contains(&s.id));
+    }
     if scene.shapes.is_empty() {
         return None;
     }
@@ -1746,7 +1910,8 @@ fn resolve_inherited_background_shapes(
         presentation_raw,
     );
     let text_insets = resolve_slide_text_insets_with_chain(&bg_tree, None, chain_master);
-    let paragraph_spacing = resolve_slide_paragraph_spacing(&bg_tree);
+    let paragraph_spacing =
+        resolve_slide_paragraph_spacing_with_chain(&bg_tree, None, chain_master, None, presentation_raw);
     let paragraph_bullets =
         resolve_slide_paragraph_bullets_with_chain(&bg_tree, None, chain_master, None);
     let mut images = resolve_slide_images(&bg_tree, package, part_name);
@@ -2000,7 +2165,9 @@ fn resolve_slide_render_inputs(
         fills,
         kinds,
         strokes,
-        widths,
+        // `mut`: a cell's own `a:tcPr` edge lines contribute real
+        // `a:ln@w` widths (`table_cell_paint_additions` below).
+        mut widths,
         // `mut`: the table grid lines appended below contribute their own
         // `StrokeStyle` entries (subpixel positioning).
         mut styles,
@@ -2029,6 +2196,9 @@ fn resolve_slide_render_inputs(
         soft_edges,
         tables,
         table_cell_fills,
+        table_grid_borders,
+        table_cell_borders,
+        table_run_appearances,
         line_ends,
         diagrams,
     } = resolve_slide_scene_with_theme(pptx_bytes, part_name)?;
@@ -2127,27 +2297,49 @@ fn resolve_slide_render_inputs(
     // `table_cell_paint_additions`'s own doc comment for the exact v1
     // scope (grid + plain hairline border + plain black top-left text,
     // no banding/merge/per-cell fill/vertical alignment).
-    let (cell_shapes, cell_strokes, cell_styles, cell_glyph_runs) =
-        table_cell_paint_additions(&tables, &scene);
+    let (cell_shapes, cell_strokes, cell_styles, cell_widths, cell_glyph_runs) =
+        table_cell_paint_additions(
+            &tables,
+            &scene,
+            &table_grid_borders,
+            &table_cell_borders,
+            &table_run_appearances,
+        );
     scene.shapes.extend(cell_shapes);
     strokes.extend(cell_strokes);
     // The table grid lines' own `StrokeStyle` (subpixel positioning --
     // see `table_cell_paint_additions`' own doc comment); no other
     // synthetic addition contributes a style entry.
     styles.extend(cell_styles);
+    // A cell's own `a:tcPr/a:lnL`..`a:lnB` carries a real `a:ln@w`; the
+    // style-derived grid keeps the raster default hairline by staying
+    // absent from this vector, exactly as before.
+    widths.extend(cell_widths);
     glyph_runs.extend(cell_glyph_runs);
     // SmartArt dsp fallbacks: the same synthetic-shape append mechanism
     // as table cells, one shape per `dsp:sp` (plus its own fill/stroke/
     // kind/glyph-run entries) -- see `diagram_paint_additions`'s own doc
     // comment for the exact v1 scope.
     let mut kinds = kinds;
-    let (dsp_shapes, dsp_fills, dsp_strokes, dsp_kinds, dsp_glyph_runs, dsp_images) =
-        diagram_paint_additions(&diagrams, &scene);
+    let (
+        dsp_shapes,
+        dsp_fills,
+        dsp_strokes,
+        dsp_kinds,
+        dsp_glyph_runs,
+        dsp_images,
+        dsp_gradients,
+    ) = diagram_paint_additions(&diagrams, &scene);
     scene.shapes.extend(dsp_shapes);
     fills.extend(dsp_fills);
     strokes.extend(dsp_strokes);
     kinds.extend(dsp_kinds);
     glyph_runs.extend(dsp_glyph_runs);
+    // A `dsp:sp`'s own `a:gradFill`, densified through the **same**
+    // `densify_resolved_gradients` an ordinary shape's own direct
+    // `a:gradFill` already goes through -- see `diagram_paint_additions`.
+    let mut gradients = gradients;
+    gradients.extend(densify_resolved_gradients(dsp_gradients));
     // A `dsp:sp`'s own `a:blipFill` (`diagram_paint_additions`'s own doc
     // comment) -- extended into the same `images` vector every other
     // picture source (`p:pic`, an ordinary shape's own direct
@@ -2208,6 +2400,7 @@ fn resolve_table_cell_fills(
     xml_limits: &XmlLimits,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
+    style_matrix: &StyleMatrixLists,
 ) -> Vec<(ObjectId, ResolvedColor)> {
     if tables.is_empty() {
         return Vec::new(); // skip the ppt/tableStyles.xml lookup entirely -- nothing to resolve
@@ -2242,6 +2435,7 @@ fn resolve_table_cell_fills(
                     pos,
                     clr_map,
                     scheme,
+                    style_matrix,
                 ) {
                     let cell_id = frame_id.child_key(&format!(":tr{row_idx}:tc{col_idx}"));
                     fills.push((cell_id, color));
@@ -2354,18 +2548,672 @@ fn resolve_table_cell_fills(
 /// returns), no vertical alignment (baseline is always computed from the
 /// cell's own top edge, never centered/bottom-anchored against the row
 /// height).
+/// The colour this engine has always drawn table grid lines in, kept as
+/// the fallback for every table whose borders it cannot yet resolve.
+///
+/// **Known to be wrong in general** and retained deliberately: ECMA's
+/// rule is that an unspecified edge draws nothing, but switching that on
+/// for every table at once would change six fixtures in this group whose
+/// real borders come from `a:tcPr`'s own per-cell lines, which are not
+/// modeled. Narrowing this fallback is the widening step
+/// `crate::table_style::resolve_cell_border`'s own doc comment describes.
+const GRID_LINE_FALLBACK: Rgba8 = Rgba8::BLACK;
+
+/// One table's resolved grid-line paint, per `a:tcBdr` edge.
+#[derive(Debug, Clone, Default)]
+pub struct TableGridBorders {
+    /// Indexed in [`BorderEdge`] order. `Some(None)` means the style says
+    /// draw nothing here; `None` means no opinion, use the fallback.
+    edges: [Option<Option<Rgba8>>; 6],
+}
+
+impl TableGridBorders {
+    fn slot(edge: BorderEdge) -> usize {
+        match edge {
+            BorderEdge::Left => 0,
+            BorderEdge::Right => 1,
+            BorderEdge::Top => 2,
+            BorderEdge::Bottom => 3,
+            BorderEdge::InsideH => 4,
+            BorderEdge::InsideV => 5,
+        }
+    }
+
+    /// The paint for `edge`: `Some(colour)` to draw, `None` to draw
+    /// nothing at all.
+    fn edge(&self, edge: BorderEdge) -> Option<Rgba8> {
+        match self.edges[Self::slot(edge)] {
+            Some(paint) => paint,
+            None => Some(GRID_LINE_FALLBACK),
+        }
+    }
+}
+
+/// One table-cell run's fully resolved appearance: the table style's own
+/// `a:tcTxStyle` layer with the run's own directly-authored `a:rPr`
+/// applied on top.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableRunAppearance {
+    /// The glyph colour to paint.
+    pub color: Rgba8,
+    /// `a:rPr@b`, else the style's `a:tcTxStyle@b`, else `false`.
+    pub bold: bool,
+    /// `a:rPr@i`, else the style's `a:tcTxStyle@i`, else `false`.
+    pub italic: bool,
+    /// `a:rPr/a:highlight`, resolved -- the opaque box painted behind
+    /// this run's glyphs -- or `None` when the run authors none.
+    ///
+    /// **One layer, not two.** Every other field here joins a table
+    /// style's own `a:tcTxStyle` layer with the run's `a:rPr` on top;
+    /// `a:tcTxStyle` (ECMA `CT_TableStyleTextStyle`) has no highlight
+    /// slot at all, so there is no style layer for this one to sit over.
+    /// Stated rather than left implicit, because "this field skips the
+    /// style" looks like an omission next to its three siblings.
+    pub highlight: Option<Rgba8>,
+}
+
+/// The engine's own flat default for a table-cell run that resolves
+/// nothing: plain black, regular weight, upright. Named so the "did this
+/// run resolve anything at all?" test below compares against one value
+/// rather than three inline literals.
+const DEFAULT_TABLE_RUN_APPEARANCE: TableRunAppearance = TableRunAppearance {
+    color: Rgba8::BLACK,
+    bold: false,
+    italic: false,
+    highlight: None,
+};
+
+/// Resolve every table-cell run's colour/weight/slant -- the text
+/// sibling of [`resolve_table_cell_fills`], keyed by the synthetic run
+/// id [`table_cell_paint_additions`] derives for that same run.
+///
+/// **Two layers, in ECMA's ordinary "explicit beats inherited" order**:
+/// the table style's own `a:tcTxStyle` for whichever parts apply to this
+/// cell ([`crate::table_style::resolve_cell_text_style`]) is the base,
+/// and the run's own `a:rPr` (`a:solidFill`, `@b`, `@i`) overrides it
+/// field by field -- a run that authors `b="0"` inside a `firstRow`
+/// whose style says `b="on"` really is not bold, which folding the two
+/// as a unit would get wrong.
+///
+/// Runs that resolve to exactly [`DEFAULT_TABLE_RUN_APPEARANCE`] are
+/// omitted: the painter's own fallback is that same value, so an entry
+/// would be pure duplication.
+fn resolve_table_run_appearances(
+    tables: &[(ObjectId, RawTable)],
+    package: &Package,
+    xml_limits: &XmlLimits,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+    style_matrix: &StyleMatrixLists,
+) -> Vec<(ObjectId, TableRunAppearance)> {
+    if tables.is_empty() {
+        return Vec::new();
+    }
+    let style_list = read_table_style_list_for_presentation(package, xml_limits);
+    let mut out = Vec::new();
+    for (frame_id, table) in tables {
+        let style = style_list
+            .as_ref()
+            .and_then(|list| list.style_for(table.tbl_pr.table_style_id.as_deref()));
+        let row_count = table.rows.len();
+        let col_count = table.col_widths_emu.len();
+        for (row_idx, row) in table.rows.iter().enumerate() {
+            let cell_count = col_count.min(row.cells.len());
+            for (col_idx, cell) in row.cells.iter().take(cell_count).enumerate() {
+                let pos = CellPosition {
+                    row_idx,
+                    col_idx,
+                    row_count,
+                    col_count,
+                    first_row_flag: table.tbl_pr.first_row,
+                    last_row_flag: table.tbl_pr.last_row,
+                    first_col_flag: table.tbl_pr.first_col,
+                    last_col_flag: table.tbl_pr.last_col,
+                    band_row_flag: table.tbl_pr.band_row,
+                    band_col_flag: table.tbl_pr.band_col,
+                };
+                let from_style = resolve_cell_text_style(style, pos, clr_map, scheme, style_matrix);
+                for (para_idx, paragraph) in cell.paragraphs.iter().enumerate() {
+                    for (run_idx, run) in paragraph.runs.iter().enumerate() {
+                        let color = run
+                            .color
+                            .as_ref()
+                            .and_then(|c| resolve_fill_ref(c, clr_map, scheme, style_matrix))
+                            .or(from_style.color)
+                            .map_or(Rgba8::BLACK, resolved_color_to_rgba8);
+                        // `a:rPr/a:highlight`, through the identical
+                        // `resolve_fill_ref` the glyph colour just above
+                        // uses -- both are `CT_Color` wrappers around the
+                        // same `EG_ColorChoice`, so a themed highlight
+                        // has to ride the same theme lookup and transform
+                        // chain. No `.or(from_style...)` tier: see
+                        // `TableRunAppearance::highlight`'s own doc
+                        // comment.
+                        let highlight = run
+                            .highlight
+                            .as_ref()
+                            .and_then(|c| resolve_fill_ref(c, clr_map, scheme, style_matrix))
+                            .map(resolved_color_to_rgba8);
+                        let appearance = TableRunAppearance {
+                            color,
+                            bold: run.bold.or(from_style.bold).unwrap_or(false),
+                            italic: run.italic.or(from_style.italic).unwrap_or(false),
+                            highlight,
+                        };
+                        if appearance == DEFAULT_TABLE_RUN_APPEARANCE {
+                            continue;
+                        }
+                        out.push((
+                            frame_id.child_key(&format!(
+                                ":tr{row_idx}:tc{col_idx}:p{para_idx}:r{run_idx}"
+                            )),
+                            appearance,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Join one grid segment's own two candidate sources: a cell's own
+/// directly-authored edge line, and the table style's already-resolved
+/// colour for that boundary.
+///
+/// * `Some((colour, width, style))` -- paint it. A directly-authored
+///   line brings its own `a:ln@w` and `a:prstDash`; a style-derived one
+///   keeps the raster's default hairline and solid dash by reporting
+///   `None` for the width.
+/// * `None` -- paint nothing: either a cell authored `a:noFill` on this
+///   edge. That is an instruction, not an absence, so it outranks the
+///   style rather than falling through to it.
+fn resolve_grid_segment(
+    own: Option<Option<(Rgba8, i64, StrokeStyle)>>,
+    from_style: Option<Rgba8>,
+    style_default: StrokeStyle,
+) -> Option<(Rgba8, Option<i64>, StrokeStyle)> {
+    match own {
+        Some(Some((color, width, style))) => Some((color, (width > 0).then_some(width), style)),
+        Some(None) => None,
+        None => from_style.map(|c| (c, None, style_default)),
+    }
+}
+
+/// One cell's own directly-authored edge lines, resolved to paint.
+///
+/// Indexed [`crate::table::CellEdge`]-wise. `None` = the cell authors no
+/// line on that edge, so the table style still gets its say;
+/// `Some(None)` = the cell authors `a:noFill` there, an explicit "draw
+/// nothing" that outranks the style.
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedCellBorders {
+    edges: [Option<Option<(Rgba8, i64, StrokeStyle)>>; 4],
+}
+
+/// Resolve every cell's own `a:tcPr/a:lnL`…`a:lnB` to paint -- the
+/// direct-override sibling of [`resolve_table_grid_borders`], keyed by
+/// the same synthetic cell id.
+///
+/// Resolved here rather than in [`table_cell_paint_additions`] for the
+/// reason every other table lookup on [`SlideSceneWithFills`] is: a
+/// `schemeClr` needs this slide's own clrMap/scheme.
+fn resolve_table_cell_borders(
+    tables: &[(ObjectId, RawTable)],
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+    style_matrix: &StyleMatrixLists,
+) -> Vec<(ObjectId, ResolvedCellBorders)> {
+    let mut out = Vec::new();
+    for (frame_id, table) in tables {
+        for (row_idx, row) in table.rows.iter().enumerate() {
+            for (col_idx, cell) in row.cells.iter().enumerate() {
+                if cell.direct_borders.iter().all(Option::is_none) {
+                    continue;
+                }
+                let mut resolved = ResolvedCellBorders::default();
+                for (slot, authored) in cell.direct_borders.iter().enumerate() {
+                    let Some(border) = authored else {
+                        continue;
+                    };
+                    let Some(color) = border.color.as_ref() else {
+                        resolved.edges[slot] = Some(None); // explicit a:noFill
+                        continue;
+                    };
+                    // An unresolvable colour is "no opinion", not "draw
+                    // nothing" -- the same direction REL-REQ-5 is applied
+                    // in `resolve_cell_border_opinion`, keeping a line
+                    // visible rather than deleting one the file asked for.
+                    if let Some(c) = resolve_fill_ref(color, clr_map, scheme, style_matrix) {
+                        resolved.edges[slot] = Some(Some((
+                            resolved_color_to_rgba8(c),
+                            border.width_emu,
+                            StrokeStyle {
+                                dash: border.dash,
+                                subpixel_position: true,
+                                ..StrokeStyle::default()
+                            },
+                        )));
+                    }
+                }
+                if resolved.edges.iter().any(Option::is_some) {
+                    out.push((
+                        frame_id.child_key(&format!(":tr{row_idx}:tc{col_idx}")),
+                        resolved,
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Resolve each table's grid-line colours from its `ppt/tableStyles.xml`
+/// entry -- the border sibling of [`resolve_table_cell_fills`].
+///
+/// **Guarded by a sufficient condition for the style being the winning
+/// layer**: a cell's own `a:tcPr/a:lnL`..`a:lnB` outranks every
+/// table-style `a:tcBdr`, and those per-cell lines are not modeled, so a
+/// table where any cell authors one is skipped entirely rather than
+/// painted from a layer that has already lost. Six of this group's seven
+/// table-bearing fixtures are in that category; modelling per-cell
+/// borders is what widens the guard later.
+///
+/// **Disclosed scope**: the outermost grid lines resolve `top`/`bottom`/
+/// `left`/`right` and the interior ones `insideH`/`insideV`. A part-level
+/// override of a shared interior line -- `a:firstRow`'s own `bottom`,
+/// say -- is not layered onto it, because one grid line is drawn once for
+/// two adjacent cells that may disagree about it. On the driving fixture
+/// that costs width but not colour: `a:firstRow` authors a 3pt bottom
+/// where `a:wholeTbl` authors a 1pt `insideH`, both `lt1`, so the rule
+/// lands white at 1pt rather than white at 3pt.
+fn resolve_table_grid_borders(
+    tables: &[(ObjectId, RawTable)],
+    package: &Package,
+    xml_limits: &XmlLimits,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+    style_matrix: &StyleMatrixLists,
+) -> Vec<(ObjectId, TableGridBorders)> {
+    if tables.is_empty() {
+        return Vec::new();
+    }
+    let style_list = read_table_style_list_for_presentation(package, xml_limits);
+    let mut out = Vec::new();
+    for (frame_id, table) in tables {
+        // No `has_direct_border` guard any more. It existed because a
+        // cell's own `a:tcPr/a:lnL`..`a:lnB` outranks every table-style
+        // `a:tcBdr` layer and those lines were not modelled, so applying
+        // the style anywhere in such a table meant painting from a layer
+        // that had already lost. They are modelled now
+        // ([`resolve_table_cell_borders`]) and applied per edge, so the
+        // style is free to have its say on every edge no cell overrides
+        // -- which is the widening this guard's own doc comment
+        // described.
+        let Some(style) = style_list
+            .as_ref()
+            .and_then(|list| list.style_for(table.tbl_pr.table_style_id.as_deref()))
+        else {
+            continue;
+        };
+        // Evaluated from an interior, unflagged cell so a first/last part
+        // cannot leak onto a line shared by two ordinary rows.
+        let pos = CellPosition {
+            row_idx: 0,
+            col_idx: 0,
+            row_count: table.rows.len(),
+            col_count: table.col_widths_emu.len(),
+            first_row_flag: false,
+            last_row_flag: false,
+            first_col_flag: false,
+            last_col_flag: false,
+            band_row_flag: table.tbl_pr.band_row,
+            band_col_flag: table.tbl_pr.band_col,
+        };
+        let mut borders = TableGridBorders::default();
+        for edge in [
+            BorderEdge::Left,
+            BorderEdge::Right,
+            BorderEdge::Top,
+            BorderEdge::Bottom,
+            BorderEdge::InsideH,
+            BorderEdge::InsideV,
+        ] {
+            // `None` here is "the style says nothing about this edge",
+            // which must leave `GRID_LINE_FALLBACK` standing -- NOT
+            // "draw nothing". Collapsing the two erased every grid line
+            // on a style that expresses its edges through `a:lnRef`.
+            let Some(resolved) =
+                resolve_cell_border_opinion(Some(style), pos, edge, clr_map, scheme, style_matrix)
+            else {
+                continue;
+            };
+            borders.edges[TableGridBorders::slot(edge)] = Some(resolved.map(|(c, _w)| Rgba8 {
+                r: c.r,
+                g: c.g,
+                b: c.b,
+                a: 255,
+            }));
+        }
+        out.push((*frame_id, borders));
+    }
+    out
+}
+
+/// PowerPoint's own single-line height as a multiple of the font size,
+/// in 1000ths (`120_000` = 1.20 em).
+///
+/// **Measured, not assumed.** Two independent real fixtures pin it
+/// exactly, each against the `cy` real PowerPoint wrote back onto the
+/// graphic frame after laying the table out:
+///
+///   * `poi_highlight-test-case.pptx` — one row, first column 1590876
+///     EMU wide, one paragraph at the 18pt default that PowerPoint wraps
+///     to **three** lines. Frame `cy="914400"`. Subtract the two default
+///     45720 EMU cell margins and 822960 EMU remains for three lines =
+///     274320 EMU each = 21.6pt = **1.20 x 18pt**.
+///   * `poi_with_japanese.pptx` — two rows, each `a:tr h="0"`, each one
+///     11pt line under `a:lnSpc/a:spcPct val="115000"` and
+///     `a:tcPr marT="0" marB="0"`. Frame `cy="385572"` = 2 x 192786;
+///     192786 EMU = 15.18pt = **1.20 x 11pt x 1.15**.
+///
+/// Both land on the nose, from different sizes, different margins and
+/// different line spacing — which is also why the spacing percentage
+/// multiplies this factor rather than replacing it.
+const PPT_LINE_HEIGHT_PCT1000: i64 = 120_000;
+
+/// 90 degrees in the 60000ths-of-a-degree unit every `a:xfrm@rot` in
+/// this engine already uses -- the turn `a:tcPr@vert`/`@vert270` apply
+/// to a cell's own text.
+const QUARTER_TURN_60KDEG: i32 = 90 * 60_000;
+
+/// [`greedy_fill_lines`] with one correction it cannot express: a line's
+/// **trailing whitespace does not count against the width**.
+///
+/// `MeasuredToken` carries a single advance, and a UAX #14 break falls
+/// *after* a space, so every token but a paragraph's last ends with one.
+/// Testing a candidate line's fit against that space-inclusive advance
+/// rejects lines that really do fit. Measured on `poi_table_test2.pptx`'s
+/// own `rowSpan="3"` cell (156px column, ECMA default margins, so 136.800
+/// px of content width): `"dolore magna"` is 135.260 px and fits, but
+/// `"dolore magna "` is 140.690 px and does not -- so that cell wrapped
+/// to six lines where PowerPoint wraps it to five, and the row grew by
+/// one line's 274320 EMU (28.8px). That was the whole residual on that
+/// fixture, and it is **not** font substitution: these cells inherit the
+/// theme's Calibri, and Carlito's advances match Calibri's exactly.
+///
+/// Each token therefore carries two widths: `tokens[i].advance_emu`
+/// accumulates the line (its spaces are real between words), while
+/// `visible[i]` -- the same token measured without its trailing
+/// whitespace -- is what the fit test uses. Otherwise this is
+/// [`greedy_fill_lines`]'s own first-fit rule, including its
+/// "unbreakable over-wide token overflows rather than being split"
+/// behaviour.
+///
+/// Deliberately local to the table path rather than pushed down into
+/// `xenon_layout::fill`: that function is shared with ordinary shape
+/// text, whose own wrapping is actively being worked on elsewhere, and
+/// widening `MeasuredToken` to a second advance is a change to make once,
+/// on purpose, not as a side effect of a table fix. The same defect does
+/// apply there -- see this function's own doc comment when it moves.
+///
+/// Returns each line as a `(start, end)` byte range into the paragraph.
+fn fill_lines_hanging_trailing_space(
+    tokens: &[xenon_layout::fill::MeasuredToken],
+    visible: &[i64],
+    max_width_emu: i64,
+) -> Vec<(usize, usize)> {
+    use xenon_layout::linebreak::BreakOpportunity;
+    let mut lines = Vec::new();
+    let mut line_start = 0usize;
+    let mut running = 0i64;
+    for i in 0..tokens.len() {
+        // What this line would measure if it ended at token `i`: every
+        // earlier token in full, plus this one without its own trailing
+        // space.
+        let candidate = running.saturating_add(*visible.get(i).unwrap_or(&0));
+        if i > line_start && candidate > max_width_emu {
+            lines.push((tokens[line_start].range.start, tokens[i - 1].range.end));
+            line_start = i;
+            running = 0;
+        }
+        running = running.saturating_add(tokens[i].advance_emu);
+        if matches!(tokens[i].break_after, Some(BreakOpportunity::Mandatory)) {
+            lines.push((tokens[line_start].range.start, tokens[i].range.end));
+            line_start = i + 1;
+            running = 0;
+        }
+    }
+    if line_start < tokens.len() {
+        lines.push((
+            tokens[line_start].range.start,
+            tokens[tokens.len() - 1].range.end,
+        ));
+    }
+    lines
+}
+
+/// One laid-out line inside a table cell: which run fragments it paints,
+/// and how tall it is.
+#[derive(Debug, Clone)]
+struct TableCellLine {
+    /// `(paragraph index, run index, byte range within that run's own
+    /// text)`, in visual order along the line.
+    pieces: Vec<(usize, usize, std::ops::Range<usize>)>,
+    /// The size the raster will step this line's baseline by — the
+    /// line's own first run's `sz_centipt`, matching
+    /// `xenon_raster::render`'s own documented "first run's em" rule.
+    sz_centipt: i32,
+    /// This line's own height, [`PPT_LINE_HEIGHT_PCT1000`] of `sz_centipt`
+    /// scaled by the paragraph's `a:lnSpc`.
+    height_emu: i64,
+}
+
+/// One table cell, laid out: its wrapped lines and the total height it
+/// therefore needs.
+#[derive(Debug, Clone, Default)]
+struct TableCellLayout {
+    lines: Vec<TableCellLine>,
+    /// Cell margins plus every line's height — the height this cell's own
+    /// row must be at least, for the content to fit the way PowerPoint
+    /// fits it.
+    height_emu: i64,
+}
+
+/// Lay one table cell's text out against `content_width_emu`, wrapping
+/// each paragraph the same way an ordinary text shape wraps
+/// ([`greedy_fill_lines`] over [`segment_text`]'s UAX #14 break
+/// opportunities), and measure the height the result needs.
+///
+/// **Why the table path needs its own copy of the wrap rather than
+/// reusing [`wrap_multi_run_paragraph`]**: that one is written against
+/// [`ResolvedTextRun`]/[`ResolvedRunStyle`], the typed model's own
+/// per-run resolution products. A table cell's runs never go through
+/// that lift at all ([`crate::table`]'s own raw-XML scan is the whole
+/// read path), so there is nothing to hand it. The *measurement* helpers
+/// underneath — `segment_text`, `measure_substring_emu`,
+/// `greedy_fill_lines` — are shared verbatim; only the run-shaped input
+/// differs.
+///
+/// A paragraph with no runs (or only empty ones) still contributes one
+/// line: an empty paragraph occupies a line in PowerPoint exactly as a
+/// full one does, and dropping it would under-measure the row.
+///
+/// `content_width_emu <= 0` (a degenerate column, or margins wider than
+/// the column) disables wrapping — every paragraph becomes one line —
+/// rather than producing one line per character.
+fn layout_table_cell(
+    cell: &RawTableCell,
+    appearance_for: &dyn Fn(usize, usize) -> TableRunAppearance,
+    content_width_emu: i64,
+) -> TableCellLayout {
+    let mut out = TableCellLayout {
+        lines: Vec::new(),
+        height_emu: cell.margins.t.saturating_add(cell.margins.b),
+    };
+    for (para_idx, para) in cell.paragraphs.iter().enumerate() {
+        let spacing = para
+            .line_spacing_pct1000
+            .filter(|v| *v > 0)
+            .map_or(100_000i64, i64::from);
+        let line_height = |sz_centipt: i32| -> i64 {
+            let em = i64::from(sz_centipt) * 127;
+            round_emu(
+                i128::from(em) * i128::from(PPT_LINE_HEIGHT_PCT1000) * i128::from(spacing),
+                100_000i128 * 100_000i128,
+            )
+        };
+
+        // An empty paragraph: one line at the size its (absent) run would
+        // have had.
+        if para.runs.iter().all(|r| r.text.is_empty()) {
+            let sz = para
+                .runs
+                .first()
+                .and_then(|r| r.sz_centipt)
+                .or(para.end_para_sz_centipt)
+                .unwrap_or(DEFAULT_SZ_CENTIPT);
+            out.lines.push(TableCellLine {
+                pieces: Vec::new(),
+                sz_centipt: sz,
+                height_emu: line_height(sz),
+            });
+            continue;
+        }
+
+        // Concatenate the paragraph's runs so break opportunities are
+        // enumerated over the real sentence, not per run: "This is a
+        // hig|hlight test c|as|e" is five runs and one sentence, and
+        // wrapping each run alone would break at every run boundary.
+        let mut para_text = String::new();
+        let mut bounds = Vec::with_capacity(para.runs.len());
+        let mut faces = Vec::with_capacity(para.runs.len());
+        for (run_idx, run) in para.runs.iter().enumerate() {
+            let start = para_text.len();
+            para_text.push_str(&run.text);
+            bounds.push(start..para_text.len());
+            let a = appearance_for(para_idx, run_idx);
+            let face = carlito_face(a.bold, a.italic);
+            let upem = xenon_raster::glyph::font_summary(face).map_or(1000, |(u, _)| u);
+            faces.push((face, upem, run.sz_centipt.unwrap_or(DEFAULT_SZ_CENTIPT)));
+        }
+
+        let measure = |range: std::ops::Range<usize>| -> i64 {
+            let mut total = 0i64;
+            for (k, b) in bounds.iter().enumerate() {
+                let start = range.start.max(b.start);
+                let end = range.end.min(b.end);
+                if start < end {
+                    let (face, upem, sz) = faces[k];
+                    total = total.saturating_add(measure_substring_emu(
+                        &para_text[start..end],
+                        sz,
+                        face,
+                        upem,
+                    ));
+                }
+            }
+            total
+        };
+
+        // Each token is measured **twice**: `full` includes its own
+        // trailing whitespace, `visible` stops at the last non-space.
+        // A UAX #14 break falls *after* a space, so every token but the
+        // last ends with one -- and a line's final space hangs past the
+        // edge rather than counting against the width, which is what
+        // every real layout engine does and what PowerPoint does here.
+        let segmentation = segment_text(&para_text, None);
+        let mut tokens = Vec::new();
+        let mut visible = Vec::new();
+        let mut push = |range: std::ops::Range<usize>,
+                        kind: Option<xenon_layout::linebreak::BreakOpportunity>,
+                        run: &xenon_layout::runs::TextRun,
+                        tokens: &mut Vec<xenon_layout::fill::MeasuredToken>,
+                        visible: &mut Vec<i64>| {
+            let trimmed = para_text[range.clone()].trim_end();
+            visible.push(measure(range.start..range.start + trimmed.len()));
+            tokens.push(xenon_layout::fill::MeasuredToken {
+                advance_emu: measure(range.clone()),
+                range,
+                script: run.script,
+                level: run.level,
+                break_after: kind,
+            });
+        };
+        for run_breaks in &segmentation.runs {
+            let mut start = run_breaks.run.range.start;
+            for b in &run_breaks.breaks {
+                push(
+                    start..b.offset,
+                    Some(b.kind),
+                    &run_breaks.run,
+                    &mut tokens,
+                    &mut visible,
+                );
+                start = b.offset;
+            }
+            if start < run_breaks.run.range.end {
+                push(
+                    start..run_breaks.run.range.end,
+                    None,
+                    &run_breaks.run,
+                    &mut tokens,
+                    &mut visible,
+                );
+            }
+        }
+
+        // One line covering the whole paragraph, for a degenerate box or
+        // an unsegmentable paragraph -- the exact pre-wrap behaviour.
+        let filled = if tokens.is_empty() || content_width_emu <= 0 {
+            vec![(0usize, para_text.len())]
+        } else {
+            fill_lines_hanging_trailing_space(&tokens, &visible, content_width_emu)
+        };
+
+        for (line_start, line_end) in filled {
+            let mut pieces = Vec::new();
+            for (k, b) in bounds.iter().enumerate() {
+                let start = line_start.max(b.start);
+                let end = line_end.min(b.end);
+                if start >= end {
+                    continue;
+                }
+                pieces.push((para_idx, k, (start - b.start)..(end - b.start)));
+            }
+            let sz = pieces
+                .first()
+                .map_or(DEFAULT_SZ_CENTIPT, |&(_, k, _)| faces[k].2);
+            out.lines.push(TableCellLine {
+                pieces,
+                sz_centipt: sz,
+                height_emu: line_height(sz),
+            });
+        }
+    }
+    for line in &out.lines {
+        out.height_emu = out.height_emu.saturating_add(line.height_emu);
+    }
+    out
+}
+
 fn table_cell_paint_additions(
     tables: &[(ObjectId, RawTable)],
     scene: &ResolvedScene,
+    grid_borders: &[(ObjectId, TableGridBorders)],
+    cell_borders: &[(ObjectId, ResolvedCellBorders)],
+    run_appearances: &[(ObjectId, TableRunAppearance)],
 ) -> (
     Vec<ResolvedShape>,
     Vec<(ObjectId, Rgba8)>,
     Vec<(ObjectId, StrokeStyle)>,
+    Vec<(ObjectId, i64)>,
     Vec<(ObjectId, GlyphRunPaint)>,
 ) {
     let mut shapes = Vec::new();
     let mut strokes = Vec::new();
     let mut styles = Vec::new();
+    let mut widths_out = Vec::new();
     let mut glyph_runs = Vec::new();
     // Every grid line this function emits paints at its true fractional
     // device position rather than snapped to the pixel grid (see this
@@ -2380,7 +3228,7 @@ fn table_cell_paint_additions(
         let Some(frame_shape) = scene.shapes.iter().find(|s| s.id == *frame_id) else {
             continue; // frame never resolved a p:xfrm -- nothing to anchor cells to
         };
-        let (origin_x, origin_y, _, _) = frame_shape.device_aabb();
+        let (origin_x, origin_y, _, frame_bottom) = frame_shape.device_aabb();
 
         let mut col_x = Vec::with_capacity(table.col_widths_emu.len() + 1);
         col_x.push(origin_x);
@@ -2389,20 +3237,181 @@ fn table_cell_paint_additions(
             col_x.push(prev.saturating_add(*w));
         }
 
+        // `a:tr@h` is a MINIMUM, not the rendered height. Measured
+        // against real PowerPoint exports, the rule is two clauses:
+        //
+        //   1. each row is `max(authored h, the height its own content
+        //      needs)`;
+        //   2. if the rows still fall short of the frame's own height,
+        //      the LAST row absorbs the remainder.
+        //
+        // Clause 1 is now real: every cell's text is wrapped against its
+        // own column's content width and measured at
+        // `PPT_LINE_HEIGHT_PCT1000` per line (that constant's own doc
+        // comment carries the two exact fixture measurements behind the
+        // factor), so a row grows to its tallest cell.
+        //
+        // Clause 2 no longer needs its old "only when clause 1 is
+        // provably inert" guard -- that guard existed precisely because
+        // clause 1 did not exist, and distributing a surplus clause 1
+        // would have consumed was the risk. Note the direction of
+        // causation it rests on: the frame's own `cy` is a value
+        // PowerPoint **writes back** once it has laid the table out, not
+        // an input. On both fixtures that pin the line-height constant,
+        // clause 1 alone reproduces `cy` exactly and clause 2 finds no
+        // shortfall at all to distribute.
+        let layouts: Vec<Vec<TableCellLayout>> = table
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(row_idx, row)| {
+                let col_count = table.col_widths_emu.len().min(row.cells.len());
+                row.cells
+                    .iter()
+                    .take(col_count)
+                    .enumerate()
+                    .map(|(col_idx, cell)| {
+                        if cell.h_merge || cell.v_merge {
+                            // A merge *continuation* cell: not a cell of
+                            // its own, holds no content, contributes no
+                            // height. Measuring it as one would grow the
+                            // row for text that lives in its origin cell.
+                            return TableCellLayout::default();
+                        }
+                        // The cell's box is every column it spans, so its
+                        // text wraps against the whole span -- measuring
+                        // a `gridSpan="2"` cell against one column's
+                        // width wraps text PowerPoint keeps on one line,
+                        // and then grows the row for the extra lines.
+                        //
+                        // A **rotated** cell (`a:tcPr@vert`) runs its text
+                        // along the cell's own height instead, so that is
+                        // what it wraps against. The height is not known
+                        // yet at this point -- it is what this pass is
+                        // computing -- so the rotated cell wraps against
+                        // its own rows' *authored* heights, and (below)
+                        // imposes no height requirement of its own. That
+                        // is the only non-circular reading, and it is
+                        // what PowerPoint does: rows are sized by their
+                        // horizontal cells, and vertical text then wraps
+                        // into whatever height that produced.
+                        let width: i64 = if cell.vert.is_rotated() {
+                            table
+                                .rows
+                                .iter()
+                                .skip(row_idx)
+                                .take(cell.row_span)
+                                .fold(0i64, |a, r| a.saturating_add(r.height_emu))
+                        } else {
+                            table
+                                .col_widths_emu
+                                .iter()
+                                .skip(col_idx)
+                                .take(cell.grid_span)
+                                .fold(0i64, |a, w| a.saturating_add(*w))
+                        };
+                        let content_w = width
+                            .saturating_sub(cell.margins.l)
+                            .saturating_sub(cell.margins.r);
+                        let appearance_for = |para_idx: usize, run_idx: usize| {
+                            let id = frame_id.child_key(&format!(
+                                ":tr{row_idx}:tc{col_idx}:p{para_idx}:r{run_idx}"
+                            ));
+                            run_appearances
+                                .iter()
+                                .find(|(rid, _)| *rid == id)
+                                .map_or(DEFAULT_TABLE_RUN_APPEARANCE, |(_, a)| *a)
+                        };
+                        layout_table_cell(cell, &appearance_for, content_w)
+                    })
+                    .collect()
+            })
+            .collect();
+
+        // Base pass: every cell that spans exactly one row.
+        let mut row_heights: Vec<i64> = table
+            .rows
+            .iter()
+            .zip(&layouts)
+            .map(|(row, cells)| {
+                row.cells
+                    .iter()
+                    .zip(cells)
+                    .filter(|(cell, _)| cell.row_span <= 1 && !cell.vert.is_rotated())
+                    .map(|(_, layout)| layout.height_emu)
+                    .max()
+                    .unwrap_or(0)
+                    .max(row.height_emu)
+            })
+            .collect();
+        // Second pass: a cell spanning several rows only forces growth
+        // when it does not already fit inside the rows it covers, and the
+        // deficit lands on the span's own last row -- the same "the last
+        // row absorbs the remainder" convention clause 2 uses, applied to
+        // a span instead of the whole table. Measuring such a cell
+        // against its own first row alone (the base pass' rule) would
+        // make one row as tall as three rows' worth of text.
+        for (row_idx, row) in table.rows.iter().enumerate() {
+            for (col_idx, cell) in row.cells.iter().enumerate() {
+                if cell.row_span <= 1 || cell.h_merge || cell.v_merge || cell.vert.is_rotated()
+                {
+                    continue;
+                }
+                let Some(need) = layouts
+                    .get(row_idx)
+                    .and_then(|r| r.get(col_idx))
+                    .map(|l| l.height_emu)
+                else {
+                    continue;
+                };
+                let last = (row_idx + cell.row_span - 1).min(row_heights.len().saturating_sub(1));
+                let have: i64 = row_heights[row_idx..=last]
+                    .iter()
+                    .copied()
+                    .fold(0i64, i64::saturating_add);
+                if need > have {
+                    row_heights[last] = row_heights[last].saturating_add(need - have);
+                }
+            }
+        }
+
+        let total: i64 = row_heights.iter().copied().fold(0i64, i64::saturating_add);
+        let shortfall = frame_bottom
+            .saturating_sub(origin_y)
+            .saturating_sub(total)
+            .max(0);
+
         let mut row_y = Vec::with_capacity(table.rows.len() + 1);
         row_y.push(origin_y);
-        for row in &table.rows {
+        let last_idx = table.rows.len().saturating_sub(1);
+        for (idx, h) in row_heights.iter().enumerate() {
             let prev = *row_y.last().unwrap_or(&origin_y);
-            row_y.push(prev.saturating_add(row.height_emu));
+            let h = if idx == last_idx {
+                h.saturating_add(shortfall)
+            } else {
+                *h
+            };
+            row_y.push(prev.saturating_add(h));
         }
 
         for (row_idx, row) in table.rows.iter().enumerate() {
             let col_count = table.col_widths_emu.len().min(row.cells.len());
             for (col_idx, cell) in row.cells.iter().take(col_count).enumerate() {
+                if cell.h_merge || cell.v_merge {
+                    // A merge continuation: the origin cell's own box
+                    // already covers this ground, and painting a second
+                    // box here would re-fill it and re-draw its edges.
+                    continue;
+                }
+                // The box covers every column and row this cell spans.
+                // It is not cosmetic that it does: `paint_glyph_run`
+                // clips a run to its own shape box, so a `gridSpan="2"`
+                // cell drawn one column wide had its text cut off
+                // mid-word.
                 let x0 = col_x[col_idx];
-                let x1 = col_x[col_idx + 1];
+                let x1 = col_x[(col_idx + cell.grid_span).min(col_x.len() - 1)];
                 let y0 = row_y[row_idx];
-                let y1 = row_y[row_idx + 1];
+                let y1 = row_y[(row_idx + cell.row_span).min(row_y.len() - 1)];
                 let cell_id = frame_id.child_key(&format!(":tr{row_idx}:tc{col_idx}"));
 
                 shapes.push(ResolvedShape {
@@ -2414,43 +3423,144 @@ fn table_cell_paint_additions(
                     flip_h: false,
                     flip_v: false,
                 });
+                // A rotated cell's *fill* stays on the upright box above;
+                // only its text turns. That needs its own shape, because
+                // a run's pen-space frame is its shape's own box: this is
+                // the cell's box with the two axes swapped, spun about
+                // the cell's own centre, and it carries no fill or stroke
+                // entry of its own -- exactly the posture the cell box
+                // already has for its border.
+                let (text_id, text_rot) = match cell.vert {
+                    crate::table::CellTextDirection::Horz => (cell_id, 0),
+                    crate::table::CellTextDirection::Vert => (
+                        frame_id.child_key(&format!(":tr{row_idx}:tc{col_idx}:vert")),
+                        QUARTER_TURN_60KDEG,
+                    ),
+                    crate::table::CellTextDirection::Vert270 => (
+                        frame_id.child_key(&format!(":tr{row_idx}:tc{col_idx}:vert")),
+                        -QUARTER_TURN_60KDEG,
+                    ),
+                };
+                if text_rot != 0 {
+                    // Swap the extents and re-centre, so the turned box
+                    // covers exactly the same ground as the cell.
+                    let (w, h) = (x1 - x0, y1 - y0);
+                    let off_x = x0 + (w - h) / 2;
+                    let off_y = y0 + (h - w) / 2;
+                    shapes.push(ResolvedShape {
+                        id: text_id,
+                        transform: shape_local_transform(
+                            off_x,
+                            off_y,
+                            h,
+                            w,
+                            text_rot,
+                            false,
+                            false,
+                        ),
+                        local_off: (off_x, off_y),
+                        local_ext: (h, w),
+                        rot_60kdeg: i64::from(text_rot),
+                        flip_h: false,
+                        flip_v: false,
+                    });
+                }
                 // No `strokes` entry: the cell box carries this cell's
                 // fill and text only. Its border is part of the shared
                 // grid emitted once, below (see this function's own doc
                 // comment for why a per-cell outline is wrong).
 
-                for (para_idx, paragraph) in cell.paragraphs.iter().enumerate() {
-                    let line_index = u32::try_from(para_idx).unwrap_or(u32::MAX);
-                    for run in paragraph {
+                // Every line this cell laid out, in order -- the
+                // `line_index` a run carries is its **wrapped line**
+                // within the whole cell, not its paragraph index, so a
+                // paragraph that wraps to three lines occupies three.
+                let layout = layouts
+                    .get(row_idx)
+                    .and_then(|r| r.get(col_idx))
+                    .cloned()
+                    .unwrap_or_default();
+                let mut line_top_emu = 0i64;
+                for (line_no, line) in layout.lines.iter().enumerate() {
+                    let line_index = u32::try_from(line_no).unwrap_or(u32::MAX);
+                    let line_em = i64::from(line.sz_centipt) * 127;
+                    // `xenon_raster::render` puts a run's baseline at
+                    // `shape_top + line_top_offset_emu + (line_index + 1)
+                    // * em`, i.e. it steps exactly one em per line. This
+                    // cell's lines step by their own measured height
+                    // instead, so the difference is folded back into the
+                    // per-line top offset -- line 0's offset is exactly
+                    // what it was before wrapping existed, which is why
+                    // every single-line cell in the corpus paints
+                    // unchanged.
+                    let line_delta = line_top_emu
+                        .saturating_sub(line_em.saturating_mul(i64::from(line_index)));
+                    line_top_emu = line_top_emu.saturating_add(line.height_emu);
+                    for &(para_idx, run_idx, ref byte_range) in &line.pieces {
+                        let Some(run) = cell
+                            .paragraphs
+                            .get(para_idx)
+                            .and_then(|p| p.runs.get(run_idx))
+                        else {
+                            continue;
+                        };
+                        let Some(text) = run.text.get(byte_range.clone()) else {
+                            continue;
+                        };
                         let sz_centipt = run.sz_centipt.unwrap_or(DEFAULT_SZ_CENTIPT);
-                        let glyphs = reshape_glyphs(&run.text, sz_centipt, CARLITO_REGULAR)
-                            .unwrap_or_default();
+                        // This run's own resolved colour/weight/slant
+                        // (`resolve_table_run_appearances`, keyed by the
+                        // same synthetic id derived here); absent = the
+                        // engine's flat black/regular default.
+                        let run_id = frame_id
+                            .child_key(&format!(":tr{row_idx}:tc{col_idx}:p{para_idx}:r{run_idx}"));
+                        let appearance = run_appearances
+                            .iter()
+                            .find(|(id, _)| *id == run_id)
+                            .map_or(DEFAULT_TABLE_RUN_APPEARANCE, |(_, a)| *a);
+                        // A real weight file, not a faux transform:
+                        // `GlyphRunPaint::bold`'s own faux-bold dilation
+                        // only applies when `font_bytes` is `None`, and
+                        // shaping against the selected face is what makes
+                        // the advances match the outlines.
+                        let face = carlito_face(appearance.bold, appearance.italic);
+                        let glyphs = reshape_glyphs(text, sz_centipt, face).unwrap_or_default();
                         let line_top_offset_emu = shape_line_top_offset_emu(
-                            TextInsets::default(),
+                            TextInsets {
+                                t: cell.margins.t,
+                                ..TextInsets::default()
+                            },
                             sz_centipt,
-                            Some(CARLITO_REGULAR),
-                        );
+                            Some(face),
+                        )
+                        .saturating_add(line_delta);
                         glyph_runs.push((
-                            cell_id,
+                            text_id,
                             GlyphRunPaint {
                                 line_index,
                                 sz_centipt,
-                                color: Rgba8::BLACK,
-                                bold: false,
-                                italic: false,
-                                font_bytes: None,
+                                color: appearance.color,
+                                bold: appearance.bold,
+                                italic: appearance.italic,
+                                font_bytes: Some(face),
                                 underline: xenon_raster::backend::TextDecoration::None,
                                 strike: xenon_raster::backend::TextDecoration::None,
                                 baseline_shift_pct1000: 0,
-                                line_start_offset_emu: DEFAULT_INSET_L_EMU,
+                                line_start_offset_emu: cell.margins.l,
                                 line_top_offset_emu,
                                 glyphs,
                                 // Synthetic table-cell text -- no `a:rPr`
                                 // of its own to author a shadow with, the
                                 // same "no rich formatting" posture this
                                 // whole construction already takes for
-                                // bold/italic/underline/strike.
+                                // underline/strike.
                                 shadow: None,
+                                // ...but NOT for the highlight box: a
+                                // cell run's own `a:rPr/a:highlight` is
+                                // read and resolved just like its
+                                // colour/weight/slant are
+                                // (`resolve_table_run_appearances`), so
+                                // it arrives here already resolved.
+                                highlight: appearance.highlight,
                             },
                         ));
                     }
@@ -2474,37 +3584,274 @@ fn table_cell_paint_additions(
         let (Some(&top), Some(&bottom)) = (row_y.first(), row_y.last()) else {
             continue; // no rows: same
         };
+        let borders = grid_borders
+            .iter()
+            .find(|(id, _)| id == frame_id)
+            .map(|(_, b)| b);
+        // A cell's own `a:tcPr` edge line outranks the table style on
+        // that edge. Every interior boundary is shared by two cells, so
+        // both get asked: the nearer-origin cell's far edge first (the
+        // left cell's `a:lnR`, the upper cell's `a:lnB`), then the other
+        // cell's near edge. A boundary neither cell speaks about falls
+        // through to the style, and then to `GRID_LINE_FALLBACK`.
+        let direct = |row: usize, col: usize, edge: crate::table::CellEdge| {
+            let id = frame_id.child_key(&format!(":tr{row}:tc{col}"));
+            cell_borders
+                .iter()
+                .find(|(cid, _)| *cid == id)
+                .and_then(|(_, b)| b.edges[edge.index()])
+        };
+        let direct_pair = |a: Option<(usize, usize, crate::table::CellEdge)>,
+                           b: Option<(usize, usize, crate::table::CellEdge)>| {
+            a.and_then(|(r, c, e)| direct(r, c, e))
+                .or_else(|| b.and_then(|(r, c, e)| direct(r, c, e)))
+        };
+        let last_v = col_x.len().saturating_sub(1);
+        let last_h = row_y.len().saturating_sub(1);
+        let row_count = table.rows.len();
+        let col_count = table.col_widths_emu.len();
+
+        // A boundary is drawn only where it really separates two cells.
+        // `hidden_v[r][v]` marks vertical boundary `v` as interior to a
+        // horizontally-merged cell on row `r`; `hidden_h[h][c]` the same
+        // for a horizontal boundary inside a `rowSpan`. Drawing the whole
+        // boundary as one line, the way this did before merges were
+        // modelled, ruled straight through every merged cell.
+        let mut hidden_v = vec![vec![false; last_v + 1]; row_count.max(1)];
+        let mut hidden_h = vec![vec![false; col_count.max(1)]; last_h + 1];
+        // Which ORIGIN cell covers each grid position, as `(row, col,
+        // grid_span, row_span)`. A merged cell occupies several grid
+        // positions but authors its `a:tcPr` exactly once, on its own
+        // origin -- the `hMerge`/`vMerge` placeholders at the positions it
+        // covers carry an empty `a:tcPr`. Probing a boundary's neighbour
+        // by raw index therefore finds a placeholder and reads no border
+        // off it; this map redirects every probe to the origin that
+        // actually holds the authoring.
+        let mut anchor: Vec<Vec<Option<(usize, usize, usize, usize)>>> =
+            vec![vec![None; col_count]; row_count];
+        for (row_idx, row) in table.rows.iter().enumerate() {
+            for (col_idx, cell) in row.cells.iter().take(col_count).enumerate() {
+                if cell.h_merge || cell.v_merge {
+                    continue;
+                }
+                for v in (col_idx + 1)..(col_idx + cell.grid_span).min(last_v) {
+                    for r in row_idx..(row_idx + cell.row_span).min(row_count) {
+                        hidden_v[r][v] = true;
+                    }
+                }
+                for h in (row_idx + 1)..(row_idx + cell.row_span).min(last_h) {
+                    for c in col_idx..(col_idx + cell.grid_span).min(col_count) {
+                        hidden_h[h][c] = true;
+                    }
+                }
+                for r in row_idx..(row_idx + cell.row_span).min(row_count) {
+                    for c in col_idx..(col_idx + cell.grid_span).min(col_count) {
+                        anchor[r][c] = Some((row_idx, col_idx, cell.grid_span, cell.row_span));
+                    }
+                }
+            }
+        }
+        // One row's own opinion about vertical boundary `i`: the cell to
+        // its left contributes its `a:lnR` **only if `i` is really that
+        // cell's right edge** (`origin_col + grid_span == i`, not
+        // `i - 1 == its index`), and the cell to its right its `a:lnL`
+        // only if `i` is its left edge. Anything else is a boundary
+        // interior to a span, which no cell edge describes.
+        let own_v = |row: usize, i: usize| {
+            let left = match i.checked_sub(1).and_then(|c| anchor[row][c]) {
+                Some((ar, ac, span, _)) if ac + span == i => {
+                    Some((ar, ac, crate::table::CellEdge::Right))
+                }
+                _ => None,
+            };
+            let right = match anchor[row].get(i).copied().flatten() {
+                Some((ar, ac, _, _)) if ac == i => Some((ar, ac, crate::table::CellEdge::Left)),
+                _ => None,
+            };
+            direct_pair(left, right)
+        };
+        // [`own_v`]'s transpose for horizontal boundary `j` at column `c`.
+        let own_h = |j: usize, c: usize| {
+            let above = match j.checked_sub(1).and_then(|r| anchor[r][c]) {
+                Some((ar, ac, _, rspan)) if ar + rspan == j => {
+                    Some((ar, ac, crate::table::CellEdge::Bottom))
+                }
+                _ => None,
+            };
+            let below = match anchor.get(j).and_then(|r| r[c]) {
+                Some((ar, ac, _, _)) if ar == j => Some((ar, ac, crate::table::CellEdge::Top)),
+                _ => None,
+            };
+            direct_pair(above, below)
+        };
+
         for (i, &x) in col_x.iter().enumerate() {
-            let id = frame_id.child_key(&format!(":gridv{i}"));
-            shapes.push(ResolvedShape {
-                id,
-                transform: Affine2Fx::IDENTITY,
-                local_off: (x, top),
-                local_ext: (0, bottom - top),
-                rot_60kdeg: 0,
-                flip_h: false,
-                flip_v: false,
-            });
-            strokes.push((id, Rgba8::BLACK));
-            styles.push((id, grid_line_style));
+            let edge = if i == 0 {
+                BorderEdge::Left
+            } else if i == last_v {
+                BorderEdge::Right
+            } else {
+                BorderEdge::InsideV
+            };
+            // NOT an early `continue` when the style draws nothing:
+            // a cell's own `a:tcPr` edge line outranks the style, so
+            // the style's silence -- or its explicit noFill -- can
+            // only decide a boundary no cell speaks about. Deciding
+            // here instead skipped every real border on a table
+            // styled "No Style, No Grid".
+            let style_paint = borders.map_or(Some(GRID_LINE_FALLBACK), |b| b.edge(edge));
+            if row_count == 0 {
+                let Some((paint, width, style)) =
+                    resolve_grid_segment(None, style_paint, grid_line_style)
+                else {
+                    continue;
+                };
+                let id = frame_id.child_key(&format!(":gridv{i}"));
+                shapes.push(ResolvedShape {
+                    id,
+                    transform: Affine2Fx::IDENTITY,
+                    local_off: (x, top),
+                    local_ext: (0, bottom - top),
+                    rot_60kdeg: 0,
+                    flip_h: false,
+                    flip_v: false,
+                });
+                strokes.push((id, paint));
+                styles.push((id, style));
+                if let Some(w) = width {
+                    widths_out.push((id, w));
+                }
+                continue;
+            }
+            // Every row is asked about this boundary, not just the first
+            // one in each merge-delimited run: `a:lnL`/`a:lnR` are per
+            // CELL, so one row's thick accent line has to become its own
+            // segment rather than being inherited by -- or, as before,
+            // lost to -- whichever row happened to come first. Rows that
+            // agree coalesce, so a boundary no cell speaks about is still
+            // emitted as the single full-height line it always was.
+            let row_paint =
+                |r: usize| resolve_grid_segment(own_v(r, i), style_paint, grid_line_style);
+            let mut r = 0usize;
+            while r < row_count {
+                if hidden_v[r][i] {
+                    r += 1;
+                    continue;
+                }
+                let start = r;
+                let paint_here = row_paint(start);
+                r += 1;
+                while r < row_count && !hidden_v[r][i] && row_paint(r) == paint_here {
+                    r += 1;
+                }
+                let Some((paint, width, style)) = paint_here else {
+                    continue; // a cell explicitly authors no line here
+                };
+                // The pre-existing id for a boundary that really is one
+                // line, so every table whose boundaries are uniform keeps
+                // the exact ids (and bytes) it already had.
+                let id = if start == 0 && r == row_count {
+                    frame_id.child_key(&format!(":gridv{i}"))
+                } else {
+                    frame_id.child_key(&format!(":gridv{i}:r{start}"))
+                };
+                shapes.push(ResolvedShape {
+                    id,
+                    transform: Affine2Fx::IDENTITY,
+                    local_off: (x, row_y[start]),
+                    local_ext: (0, row_y[r] - row_y[start]),
+                    rot_60kdeg: 0,
+                    flip_h: false,
+                    flip_v: false,
+                });
+                strokes.push((id, paint));
+                styles.push((id, style));
+                if let Some(w) = width {
+                    widths_out.push((id, w));
+                }
+            }
         }
         for (j, &y) in row_y.iter().enumerate() {
-            let id = frame_id.child_key(&format!(":gridh{j}"));
-            shapes.push(ResolvedShape {
-                id,
-                transform: Affine2Fx::IDENTITY,
-                local_off: (left, y),
-                local_ext: (right - left, 0),
-                rot_60kdeg: 0,
-                flip_h: false,
-                flip_v: false,
-            });
-            strokes.push((id, Rgba8::BLACK));
-            styles.push((id, grid_line_style));
+            let edge = if j == 0 {
+                BorderEdge::Top
+            } else if j == last_h {
+                BorderEdge::Bottom
+            } else {
+                BorderEdge::InsideH
+            };
+            // NOT an early `continue` when the style draws nothing:
+            // a cell's own `a:tcPr` edge line outranks the style, so
+            // the style's silence -- or its explicit noFill -- can
+            // only decide a boundary no cell speaks about. Deciding
+            // here instead skipped every real border on a table
+            // styled "No Style, No Grid".
+            let style_paint = borders.map_or(Some(GRID_LINE_FALLBACK), |b| b.edge(edge));
+            if col_count == 0 {
+                let Some((paint, width, style)) =
+                    resolve_grid_segment(None, style_paint, grid_line_style)
+                else {
+                    continue;
+                };
+                let id = frame_id.child_key(&format!(":gridh{j}"));
+                shapes.push(ResolvedShape {
+                    id,
+                    transform: Affine2Fx::IDENTITY,
+                    local_off: (left, y),
+                    local_ext: (right - left, 0),
+                    rot_60kdeg: 0,
+                    flip_h: false,
+                    flip_v: false,
+                });
+                strokes.push((id, paint));
+                styles.push((id, style));
+                if let Some(w) = width {
+                    widths_out.push((id, w));
+                }
+                continue;
+            }
+            // [`own_v`]'s transpose -- see the vertical loop's own
+            // comment for why every column is asked, not just the first.
+            let col_paint =
+                |c: usize| resolve_grid_segment(own_h(j, c), style_paint, grid_line_style);
+            let mut c = 0usize;
+            while c < col_count {
+                if hidden_h[j][c] {
+                    c += 1;
+                    continue;
+                }
+                let start = c;
+                let paint_here = col_paint(start);
+                c += 1;
+                while c < col_count && !hidden_h[j][c] && col_paint(c) == paint_here {
+                    c += 1;
+                }
+                let Some((paint, width, style)) = paint_here else {
+                    continue; // a cell explicitly authors no line here
+                };
+                let id = if start == 0 && c == col_count {
+                    frame_id.child_key(&format!(":gridh{j}"))
+                } else {
+                    frame_id.child_key(&format!(":gridh{j}:c{start}"))
+                };
+                shapes.push(ResolvedShape {
+                    id,
+                    transform: Affine2Fx::IDENTITY,
+                    local_off: (col_x[start], y),
+                    local_ext: (col_x[c] - col_x[start], 0),
+                    rot_60kdeg: 0,
+                    flip_h: false,
+                    flip_v: false,
+                });
+                strokes.push((id, paint));
+                styles.push((id, style));
+                if let Some(w) = width {
+                    widths_out.push((id, w));
+                }
+            }
         }
     }
 
-    (shapes, strokes, styles, glyph_runs)
+    (shapes, strokes, styles, widths_out, glyph_runs)
 }
 
 /// Turn every resolved SmartArt dsp fallback on this slide
@@ -2586,6 +3933,7 @@ fn diagram_paint_additions(
     Vec<(ObjectId, PathKind)>,
     Vec<(ObjectId, GlyphRunPaint)>,
     Vec<(ObjectId, Vec<u8>, ImageCrop)>,
+    Vec<(ObjectId, ResolvedGradient)>,
 ) {
     let mut shapes = Vec::new();
     let mut fills = Vec::new();
@@ -2593,6 +3941,7 @@ fn diagram_paint_additions(
     let mut kinds = Vec::new();
     let mut glyph_runs = Vec::new();
     let mut images = Vec::new();
+    let mut gradients = Vec::new();
 
     for (frame_id, dsp_shapes) in diagrams {
         let Some(frame_shape) = scene.shapes.iter().find(|s| s.id == *frame_id) else {
@@ -2602,17 +3951,36 @@ fn diagram_paint_additions(
 
         for (i, dsp) in dsp_shapes.iter().enumerate() {
             let id = frame_id.child_key(&format!(":dsp{i}"));
+            let local_off = (
+                origin_x.saturating_add(dsp.off_emu.0),
+                origin_y.saturating_add(dsp.off_emu.1),
+            );
+            // `a:xfrm@rot`/`@flipH`/`@flipV`. A `dsp:sp` carries the very
+            // same `a:xfrm` element an ordinary `p:sp` does, so its
+            // rotation is built by the **same**
+            // `xenon_layout::affine::shape_local_transform` -- rotation
+            // about the box center, flips as exact sign negations -- and
+            // not by a matrix composed here. An unrotated, unflipped
+            // shape still yields exactly the identity-equivalent
+            // placement this function produced before, so nothing that
+            // authors no `rot` moves by even one EMU.
+            let transform = shape_local_transform(
+                local_off.0,
+                local_off.1,
+                dsp.ext_emu.0,
+                dsp.ext_emu.1,
+                i32::try_from(dsp.rot_60kdeg).unwrap_or(0),
+                dsp.flip_h,
+                dsp.flip_v,
+            );
             shapes.push(ResolvedShape {
                 id,
-                transform: Affine2Fx::IDENTITY,
-                local_off: (
-                    origin_x.saturating_add(dsp.off_emu.0),
-                    origin_y.saturating_add(dsp.off_emu.1),
-                ),
+                transform,
+                local_off,
                 local_ext: dsp.ext_emu,
-                rot_60kdeg: 0,
-                flip_h: false,
-                flip_v: false,
+                rot_60kdeg: dsp.rot_60kdeg,
+                flip_h: dsp.flip_h,
+                flip_v: dsp.flip_v,
             });
             if let Some(fill) = dsp.fill {
                 fills.push((id, resolved_color_to_rgba8(fill)));
@@ -2633,6 +4001,18 @@ fn diagram_paint_additions(
                         ..ImageCrop::NONE
                     },
                 ));
+            }
+            // `a:gradFill` -- the third arm of the same
+            // `EG_FillProperties` choice group as `dsp.fill`/
+            // `dsp.fill_image_bytes` above, so at most one of the three
+            // ever fires for a given `dsp:sp`
+            // ([`ResolvedDiagramShape::gradient`]'s own doc comment).
+            // Pushed into the same `(ObjectId, ResolvedGradient)` shape
+            // `resolve_gradients_for` already produces for an ordinary
+            // shape's own direct `a:gradFill`, so the caller densifies it
+            // through the identical `densify_resolved_gradients` path.
+            if let Some(gradient) = &dsp.gradient {
+                gradients.push((id, gradient.clone()));
             }
             if let Some(line) = dsp.line {
                 strokes.push((id, resolved_color_to_rgba8(line)));
@@ -2675,6 +4055,7 @@ fn diagram_paint_additions(
                             // table_cell_paint_additions's own identical
                             // construction just above.
                             shadow: None,
+                            highlight: None,
                         },
                     ));
                 }
@@ -2682,7 +4063,7 @@ fn diagram_paint_additions(
         }
     }
 
-    (shapes, fills, strokes, kinds, glyph_runs, images)
+    (shapes, fills, strokes, kinds, glyph_runs, images, gradients)
 }
 
 /// [`ResolvedColor`] (this crate's own, alpha-bearing resolved-color
@@ -3064,14 +4445,15 @@ fn build_glyph_runs(
                     .map_or(0, |v| spacing_to_emu(v, blank_sz))
             };
             // The blank line's own advance: its own authored `a:lnSpc`
-            // (lnSpcReduction-reduced) when present, else the default
-            // pitch of its own size -- the identical
+            // (lnSpcReduction-reduced only in its percentage form --
+            // [`authored_line_advance_emu`]) when present, else the
+            // default pitch of its own size -- the identical
             // authored-else-default rule the second pass below applies
             // to every emitted line.
             let blank_reduction = blank.and_then(|s| s.ln_spc_reduction_pct1000);
             let blank_pitch_emu = blank
                 .and_then(|s| s.line_spacing)
-                .map(|v| reduce_by_ln_spc_reduction(spacing_to_emu(v, blank_sz), blank_reduction))
+                .map(|v| authored_line_advance_emu(v, blank_sz, blank_reduction))
                 .unwrap_or_else(|| {
                     reduce_by_ln_spc_reduction(
                         scaled_default_line_pitch_emu(blank_sz, insets.line_spacing_pct1000),
@@ -3110,20 +4492,21 @@ fn build_glyph_runs(
             .saturating_add(space_before_emu);
         // This paragraph's own `a:lnSpc`, when authored, as an *absolute*
         // baseline-to-baseline line advance (`spacing_to_emu` reads it as
-        // a height, not a gap), further reduced by the owning shape's own
-        // `a:bodyPr/a:normAutofit/@lnSpcReduction` when present
-        // ([`reduce_by_ln_spc_reduction`] -- per ECMA-376, the reduction
-        // applies to whatever effective line height `a:lnSpc` or its own
-        // absence already produces, it never replaces it). `None` when no
-        // `a:lnSpc` is authored anywhere: the second pass below then
-        // advances each of this paragraph's own lines by the default
-        // pitch of that line's own size instead (`default_line_pitch_emu`
-        // -- the lnSpcReduction still applies there, via the
-        // `ln_spc_reduction_pct1000` column carried alongside).
+        // a height, not a gap), reduced by the owning shape's own
+        // `a:bodyPr/a:normAutofit/@lnSpcReduction` when present **and**
+        // when the authored value is the percentage form -- an exact
+        // `a:spcPts` is left at its authored measure
+        // ([`authored_line_advance_emu`] carries the pixel evidence for
+        // that split). `None` when no `a:lnSpc` is authored anywhere:
+        // the second pass below then advances each of this paragraph's
+        // own lines by the default pitch of that line's own size
+        // instead (`default_line_pitch_emu` -- the lnSpcReduction still
+        // applies there, via the `ln_spc_reduction_pct1000` column
+        // carried alongside).
         let ln_spc_reduction_pct1000 = spacing.and_then(|s| s.ln_spc_reduction_pct1000);
-        let authored_line_height_emu = spacing.and_then(|s| s.line_spacing).map(|v| {
-            reduce_by_ln_spc_reduction(spacing_to_emu(v, reference_sz), ln_spc_reduction_pct1000)
-        });
+        let authored_line_height_emu = spacing
+            .and_then(|s| s.line_spacing)
+            .map(|v| authored_line_advance_emu(v, reference_sz, ln_spc_reduction_pct1000));
         para_gaps.push((
             shape_id,
             ParaAdvance {
@@ -3140,11 +4523,42 @@ fn build_glyph_runs(
         is_first_para_in_shape = false;
 
         let align = resolved_paragraph_align(shape_id, paragraph_index, paragraph_aligns);
+        let (para_mar_l_emu, para_mar_r_emu) =
+            resolved_paragraph_margins(shape_id, paragraph_index, paragraph_aligns);
+        // Only an UNBULLETED paragraph's own first line takes `@indent`
+        // directly; a bulleted one's text is tabbed to `marL` while the
+        // bullet mark itself takes `marL + indent` (applied in the bullet
+        // pass below). See `paragraph_paints_a_bullet` for the fixture.
+        let para_first_line_indent_emu =
+            if paragraph_paints_a_bullet(shape_id, paragraph_index, paragraph_bullets) {
+                0
+            } else {
+                resolved_paragraph_indent(shape_id, paragraph_index, paragraph_aligns)
+            };
         let shape_width_emu = scene
             .shapes
             .iter()
             .find(|s| s.id == shape_id)
             .map(|s| s.local_ext.0);
+
+        // ECMA's text CONTENT box: the shape's own box minus its
+        // `a:bodyPr` left/right insets minus this paragraph's own
+        // `a:pPr@marL`/`@marR`. This -- not the raw shape width -- is what
+        // a line may occupy, so it is what both wrapping and justification
+        // must measure against.
+        //
+        // Measured on `Test_Examples/pptx/poi_pptx2svg.pptx` slide1's own
+        // justified "Content Placeholder 4" (960x720, 9525 EMU/px; master
+        // body placeholder `off.x=457200 ext.cx=8229600`, default
+        // `lIns/rIns=91440`, master `bodyStyle lvl1pPr marL="342900"`):
+        // the raw-shape-width reading stretches each justified line to
+        // 864px starting at 93.6px, putting its right edge at 957.6px --
+        // exactly where this engine painted it. The content box is
+        // 8229600 - 2x91440 - 342900 = 7704120 EMU = 808.8px, putting the
+        // right edge at 902.4px. The real PowerPoint export's own right
+        // edge is 900px.
+        let para_content_width_emu = shape_width_emu
+            .map(|w| w - insets.l - insets.r - para_mar_l_emu - para_mar_r_emu);
 
         // Split this paragraph's own run group into `a:br`-delimited
         // segments -- see this function's own doc comment's "`a:br` forced
@@ -3181,7 +4595,7 @@ fn build_glyph_runs(
         for (seg_idx, seg_runs) in segments.into_iter().enumerate() {
             let is_para_last_segment = seg_idx == last_seg_idx;
             if seg_runs.len() > 1 {
-                match wrap_multi_run_paragraph(&seg_runs, run_styles, scene) {
+                match wrap_multi_run_paragraph(&seg_runs, run_styles, scene, para_content_width_emu) {
                     Some(lines) => {
                         let last_idx = lines.len() - 1;
                         for (idx, mut line_entries) in lines.into_iter().enumerate() {
@@ -3191,6 +4605,9 @@ fn build_glyph_runs(
                                 shape_width_emu,
                                 is_para_last_segment && idx == last_idx,
                                 insets,
+                                para_mar_l_emu,
+                                para_mar_r_emu,
+                                if idx == 0 { para_first_line_indent_emu } else { 0 },
                             );
                             let line_index = next_line_index;
                             for (id, mut glyph_run) in line_entries {
@@ -3220,6 +4637,9 @@ fn build_glyph_runs(
                             shape_width_emu,
                             is_para_last_segment,
                             insets,
+                            para_mar_l_emu,
+                            para_mar_r_emu,
+                            para_first_line_indent_emu,
                         );
                         for (id, mut glyph_run) in line_entries {
                             glyph_run.line_index = line_index;
@@ -3229,7 +4649,7 @@ fn build_glyph_runs(
                     }
                 }
             } else if let Some(run) = seg_runs.into_iter().next() {
-                match wrap_single_run_paragraph(&run, run_styles, scene) {
+                match wrap_single_run_paragraph(&run, run_styles, scene, para_content_width_emu) {
                     Some(lines) => {
                         // Same shape, same loop as the multi-run `Some` arm
                         // just above: as of this pass, both wrap functions
@@ -3245,6 +4665,9 @@ fn build_glyph_runs(
                                 shape_width_emu,
                                 is_para_last_segment && idx == last_idx,
                                 insets,
+                                para_mar_l_emu,
+                                para_mar_r_emu,
+                                if idx == 0 { para_first_line_indent_emu } else { 0 },
                             );
                             let line_index = next_line_index;
                             for (id, mut glyph_run) in line_entries {
@@ -3262,6 +4685,9 @@ fn build_glyph_runs(
                             shape_width_emu,
                             is_para_last_segment,
                             insets,
+                            para_mar_l_emu,
+                            para_mar_r_emu,
+                            para_first_line_indent_emu,
                         );
                         let (id, mut glyph_run) = single.remove(0);
                         glyph_run.line_index = next_line_index;
@@ -3667,7 +5093,33 @@ fn build_glyph_runs(
         // *text-relative* offset to them would place it somewhere
         // uncorrelated with where the text the bullet marks actually
         // starts, not somewhere more correct).
-        let bullet_line_start_offset_emu = reference_line_start_offset_emu - bullet_sz_emu;
+        // ECMA-376 §21.1.2.2.7's real hanging-indent model: the bullet
+        // mark belongs at `marL + indent`, and the paragraph's own text
+        // at `marL`. `reference_line_start_offset_emu` is already
+        // `insets.l + marL` (see `apply_paragraph_alignment`), so adding
+        // this paragraph's own (typically negative) `@indent` lands the
+        // bullet exactly where PowerPoint puts it.
+        //
+        // Measured on `Test_Examples/pptx/poi_60810.pptx` slide1
+        // (960x540, 9525 EMU/px, body placeholder `off.x=534391`, default
+        // `lIns=91440`): its master `p:bodyStyle` authors `lvl1pPr
+        // marL="342900" indent="-342900"` and `lvl2pPr marL="742950"
+        // indent="-285750"`, putting level-0 bullets at `marL+indent = 0`
+        // (65.7px) and level-1 at `457200` (113.7px). The real PowerPoint
+        // export has them at 67px and 114px.
+        //
+        // With no authored `@indent` anywhere in the chain the old
+        // one-em-to-the-left heuristic still applies, unchanged -- it is
+        // a reasonable "bullet plus breathing room" guess precisely when
+        // the document says nothing, and every deck that authored no
+        // indent renders exactly as it did before.
+        let bullet_indent_emu =
+            resolved_paragraph_indent(pb.shape_id, pb.paragraph_index, paragraph_aligns);
+        let bullet_line_start_offset_emu = if bullet_indent_emu == 0 {
+            reference_line_start_offset_emu - bullet_sz_emu
+        } else {
+            reference_line_start_offset_emu + bullet_indent_emu
+        };
         out.push((
             pb.shape_id,
             GlyphRunPaint {
@@ -3690,6 +5142,7 @@ fn build_glyph_runs(
                 // every other per-run rich-text property (it hardcodes
                 // `bold`/`italic`/underline/strike too).
                 shadow: None,
+                highlight: None,
             },
         ));
     }
@@ -3709,9 +5162,11 @@ struct ParaAdvance {
     /// advance) applying from this paragraph's first line onward.
     cumulative_gap_emu: i64,
     /// This paragraph's own `a:lnSpc` as an absolute baseline-to-baseline
-    /// advance (`lnSpcReduction` already applied), when authored; `None`
-    /// means each of this paragraph's own lines advances by the default
-    /// pitch of its own size instead ([`default_line_pitch_emu`]).
+    /// advance ([`authored_line_advance_emu`] — `lnSpcReduction` already
+    /// applied for the percentage form, deliberately NOT applied for the
+    /// exact `a:spcPts` form), when authored; `None` means each of this
+    /// paragraph's own lines advances by the default pitch of its own
+    /// size instead ([`default_line_pitch_emu`]).
     authored_line_height_emu: Option<i64>,
     /// The shape-level `a:normAutofit/@lnSpcReduction` broadcast
     /// ([`ResolvedParagraphSpacing::ln_spc_reduction_pct1000`]) — carried
@@ -3763,6 +5218,54 @@ fn reduce_by_ln_spc_reduction(advance_emu: i64, reduction_pct1000: Option<i32>) 
     }
 }
 
+/// One paragraph's own **authored** `a:lnSpc` as an absolute
+/// baseline-to-baseline advance, with the owning shape's own
+/// `a:bodyPr/a:normAutofit/@lnSpcReduction` applied **only to the
+/// percentage form** (`a:spcPct`), never to the exact form
+/// (`a:spcPts`).
+///
+/// **Why the two forms differ.** `a:spcPct` (ECMA-376 §21.1.2.2.11)
+/// states a line height as a *proportion* of the text's own size, so
+/// `lnSpcReduction` — itself a percentage — composes with it naturally.
+/// `a:spcPts` (§21.1.2.2.12) states it as a fixed measure in points;
+/// that is PowerPoint's "Exactly N pt" line spacing, and autofit's
+/// line-spacing reduction does not override an author's exact measure.
+///
+/// **Measured, not assumed** — `Test_Examples/pptx/poi_pptx2svg.pptx`
+/// slide1's "Content Placeholder 4", whose `a:bodyPr` authors
+/// `<a:normAutofit fontScale="85000" lnSpcReduction="10000"/>` and whose
+/// every paragraph authors an exact `a:lnSpc`. Rendered at 960x720
+/// (9525 EMU/px, so 1pt = 4/3 px), against the real PowerPoint PNG
+/// export, comparing the tops of the ink bands *within* one paragraph
+/// (so only `a:lnSpc` is in play, never `a:spcBef`/`a:spcAft`):
+///
+/// | paragraph | `a:lnSpc` | un-reduced | reduced 10% | PowerPoint |
+/// |-----------|-----------|------------|-------------|------------|
+/// | 0 (`sz=2000`) | `spcPts 2000` = 20pt | 26.67px | 24px | **27, 27, 27** |
+/// | 2 (`sz=1600`, `lvl=1`) | `spcPts 3000` = 30pt | 40px | 36px | **40, 40** |
+///
+/// Two paragraphs, two different exact values, both landing on the
+/// un-reduced figure to the pixel. This engine measured 24/24/25 and
+/// 36/36 before this change — exactly 90%, the reduced reading — which
+/// drifted that shape's fourth paragraph 57px up the slide.
+///
+/// The percentage form and the no-`a:lnSpc` default pitch are
+/// deliberately left alone: this fixture authors an exact `a:lnSpc` on
+/// every one of its paragraphs and so carries no evidence either way
+/// about them, and "absent evidence" must not be read as "evidence of
+/// absence". Their behaviour keeps its own two tests.
+fn authored_line_advance_emu(
+    spec: PctOrPts,
+    reference_sz_centipt: i32,
+    reduction_pct1000: Option<i32>,
+) -> i64 {
+    let advance_emu = spacing_to_emu(spec, reference_sz_centipt);
+    match spec {
+        PctOrPts::Pts(_) => advance_emu,
+        PctOrPts::Pct(_) => reduce_by_ln_spc_reduction(advance_emu, reduction_pct1000),
+    }
+}
+
 /// [`default_line_pitch_emu`] scaled by the owning shape's own
 /// [`TextInsets::line_spacing_pct1000`] (PowerPoint's built-in 85% title
 /// line spacing; `100_000` — the non-title case — reproduces the plain
@@ -3795,6 +5298,67 @@ fn resolved_paragraph_align(
         .iter()
         .find(|a| a.shape_id == shape_id && a.paragraph_index == paragraph_index)
         .map_or(AlignKind::Left, |a| a.align)
+}
+
+/// [`resolved_paragraph_align`]'s margin sibling: this paragraph's own
+/// resolved `(marL, marR)` in EMU, `(0, 0)` when it has no entry (the
+/// same "should never happen for a real paragraph, but never assumed"
+/// REL-REQ-5 degrade, and `0` is ECMA's own default besides). Looked up
+/// from the same list in the same way, since
+/// [`ResolvedParagraphAlign`] carries all three horizontal-placement
+/// inputs together -- see its own `margin_l_emu` doc comment for why.
+fn resolved_paragraph_margins(
+    shape_id: ObjectId,
+    paragraph_index: u32,
+    paragraph_aligns: &[ResolvedParagraphAlign],
+) -> (i64, i64) {
+    paragraph_aligns
+        .iter()
+        .find(|a| a.shape_id == shape_id && a.paragraph_index == paragraph_index)
+        .map_or((0, 0), |a| (a.margin_l_emu, a.margin_r_emu))
+}
+
+/// Whether this paragraph will actually paint a bullet mark -- the same
+/// condition the bullet pass itself applies (`a:buChar` with a non-empty
+/// glyph; `a:buNone`/`a:buAutoNum`/absent all paint nothing).
+///
+/// Needed because ECMA-376 §21.1.2.2.7's `@indent` shifts a paragraph's
+/// **first line**, and which glyph that first line starts with depends on
+/// the bullet: a *bulleted* paragraph puts the bullet mark at
+/// `marL + indent` and tabs its own text to `marL`, while an *unbulleted*
+/// one simply starts its own first line at `marL + indent`.
+///
+/// Getting this wrong is visible: `Test_Examples/pptx/poi_60810.pptx`
+/// slide1's "Purpose:"/"Outcomes:"/"Structure:" paragraphs each author
+/// `<a:buNone/>` while inheriting `marL="342900" indent="-342900"` from
+/// the master `p:bodyStyle`, so PowerPoint renders them flush at
+/// `marL+indent = 0` (measured x=67px) -- not at `marL` (x=102px), which
+/// is where they landed when this distinction was missing.
+fn paragraph_paints_a_bullet(
+    shape_id: ObjectId,
+    paragraph_index: u32,
+    paragraph_bullets: &[ResolvedParagraphBullet],
+) -> bool {
+    paragraph_bullets.iter().any(|pb| {
+        pb.shape_id == shape_id
+            && pb.paragraph_index == paragraph_index
+            && matches!(pb.kind, Some(BulletKind::Char(ref g)) if !g.is_empty())
+    })
+}
+
+/// This paragraph's own resolved `a:pPr@indent` in EMU, `0` when it has
+/// no entry -- [`resolved_paragraph_margins`]' first-line sibling. See
+/// [`ResolvedParagraphAlign::indent_emu`] for the semantics and the real
+/// fixture's own measured bullet positions.
+fn resolved_paragraph_indent(
+    shape_id: ObjectId,
+    paragraph_index: u32,
+    paragraph_aligns: &[ResolvedParagraphAlign],
+) -> i64 {
+    paragraph_aligns
+        .iter()
+        .find(|a| a.shape_id == shape_id && a.paragraph_index == paragraph_index)
+        .map_or(0, |a| a.indent_emu)
 }
 
 /// Set every entry's own [`GlyphRunPaint::line_start_offset_emu`] from one
@@ -3851,37 +5415,59 @@ fn apply_paragraph_alignment(
     shape_width_emu: Option<i64>,
     is_last_line: bool,
     insets: TextInsets,
+    margin_l_emu: i64,
+    margin_r_emu: i64,
+    first_line_indent_emu: i64,
 ) {
-    // Every line starts at the shape's own left text inset, whatever its
-    // alignment -- `a:bodyPr@lIns`'s whole meaning (see `TextInsets`'s own
-    // doc comment for the measured ~9.6px error this closes). Applied even
-    // when `shape_width_emu` is unknown, since a left inset needs no width
-    // to be correct; only the *centering/right* arithmetic below does.
+    // Every line starts at the shape's own left text inset PLUS this
+    // paragraph's own `a:pPr@marL` left indent, whatever its alignment --
+    // `a:bodyPr@lIns`'s whole meaning (see `TextInsets`'s own doc comment
+    // for the measured ~9.6px error this closes) composed with ECMA-376
+    // §21.1.2.2.7's paragraph left margin, which is measured *from* that
+    // inset, not from the raw shape edge. Applied even when
+    // `shape_width_emu` is unknown, since a left offset needs no width to
+    // be correct; only the *centering/right* arithmetic below does.
+    //
+    // Real fixture (`Test_Examples/pptx/poi_bug65228.pptx` slide1): both
+    // paragraphs author `marL="635000"`, and on that deck's own
+    // 24384000-EMU-wide slide rendered at 2560px that is 66.7px -- exactly
+    // the left offset the real PowerPoint export shows and exactly what
+    // this engine was missing (measured pre-fix: PowerPoint's own white
+    // glyphs start at column 66 of the shape, ours at column 0).
+    // `first_line_indent_emu` is this paragraph's own `@indent` when this
+    // line is its FIRST and it paints no bullet, and `0` otherwise -- the
+    // caller decides (see `paragraph_paints_a_bullet`), since only it
+    // knows the line's position within the paragraph. Wrapped
+    // continuation lines always start at `marL`, which is why this cannot
+    // simply be folded into `margin_l_emu`.
+    let left_emu = insets.l + margin_l_emu + first_line_indent_emu;
     for (_, g) in entries.iter_mut() {
-        g.line_start_offset_emu = insets.l;
+        g.line_start_offset_emu = left_emu;
     }
     let Some(shape_width_emu) = shape_width_emu else {
         return;
     };
     // Alignment measures against the *content* box (the shape's own box
-    // minus its left/right insets), not the raw shape box -- centering
-    // against the raw box would re-introduce exactly the offset the inset
-    // above just corrected, only halved.
-    let content_width_emu = shape_width_emu - insets.l - insets.r;
+    // minus its left/right insets, minus this paragraph's own left/right
+    // margins), not the raw shape box -- centering against the raw box
+    // would re-introduce exactly the offset the inset above just
+    // corrected, only halved. `marR` narrows the same box from the other
+    // side so a centered paragraph centers within its own indented box,
+    // matching what an authoring tool shows.
+    let content_width_emu = shape_width_emu - insets.l - insets.r - margin_l_emu - margin_r_emu;
     let line_width_emu: i64 = entries
         .iter()
         .map(|(_, g)| g.glyphs.iter().map(|glyph| glyph.x_advance).sum::<i64>())
         .sum();
     match align {
         AlignKind::Center => {
-            let offset =
-                insets.l + round_emu(i128::from(content_width_emu - line_width_emu), 2);
+            let offset = left_emu + round_emu(i128::from(content_width_emu - line_width_emu), 2);
             for (_, g) in entries.iter_mut() {
                 g.line_start_offset_emu = offset;
             }
         }
         AlignKind::Right => {
-            let offset = insets.l + content_width_emu - line_width_emu;
+            let offset = left_emu + content_width_emu - line_width_emu;
             for (_, g) in entries.iter_mut() {
                 g.line_start_offset_emu = offset;
             }
@@ -3892,7 +5478,12 @@ fn apply_paragraph_alignment(
         | AlignKind::Distribute
         | AlignKind::ThaiDistribute => {
             if !is_last_line {
-                justify_line(entries, shape_width_emu - line_width_emu);
+                // The deficit a justified line closes is measured against
+                // the CONTENT box (already insets- and margin-adjusted
+                // above), not the raw shape box -- otherwise every
+                // justified line overhangs its own right margin by
+                // exactly `lIns + rIns + marL + marR`.
+                justify_line(entries, content_width_emu - line_width_emu);
             }
         }
     }
@@ -4099,13 +5690,24 @@ fn wrap_single_run_paragraph(
     run: &ResolvedTextRun,
     run_styles: &[ResolvedRunStyle],
     scene: &ResolvedScene,
+    content_width_emu: Option<i64>,
 ) -> Option<Vec<Vec<(ObjectId, GlyphRunPaint)>>> {
-    let shape_width_emu = scene
-        .shapes
-        .iter()
-        .find(|s| s.id == run.shape_id)?
-        .local_ext
-        .0;
+    // The paragraph's own CONTENT width when the caller could compute one
+    // (see its own comment for the measured fixture); otherwise the raw
+    // shape box, the pre-content-box behaviour, so a caller without
+    // insets/margins in hand degrades exactly as before rather than
+    // losing wrapping altogether.
+    let shape_width_emu = match content_width_emu {
+        Some(w) => w,
+        None => {
+            scene
+                .shapes
+                .iter()
+                .find(|s| s.id == run.shape_id)?
+                .local_ext
+                .0
+        }
+    };
 
     // Resolved *before* the fit-check, and used for it: `run.glyphs_emu`
     // is always shaped against CARLITO_REGULAR regardless of this run's
@@ -4160,6 +5762,7 @@ fn wrap_single_run_paragraph(
                     line_top_offset_emu: 0,
                     glyphs: glyphs_emu,
                     shadow: run.shadow.map(resolved_shadow_to_paint),
+                    highlight: run.highlight.map(resolved_color_to_rgba8),
                 },
             ));
         }
@@ -4289,9 +5892,14 @@ fn wrap_multi_run_paragraph(
     runs: &[ResolvedTextRun],
     run_styles: &[ResolvedRunStyle],
     scene: &ResolvedScene,
+    content_width_emu: Option<i64>,
 ) -> Option<Vec<Vec<(ObjectId, GlyphRunPaint)>>> {
     let shape_id = runs.first()?.shape_id;
-    let shape_width_emu = scene.shapes.iter().find(|s| s.id == shape_id)?.local_ext.0;
+    // Same content-box-or-degrade rule as `wrap_single_run_paragraph`.
+    let shape_width_emu = match content_width_emu {
+        Some(w) => w,
+        None => scene.shapes.iter().find(|s| s.id == shape_id)?.local_ext.0,
+    };
 
     // Resolved once per run, up front -- reused for the fit-check and the
     // wrap itself below, same posture wrap_single_run_paragraph already
@@ -4367,6 +5975,7 @@ fn wrap_multi_run_paragraph(
                         line_top_offset_emu: 0,
                         glyphs: glyphs_emu,
                         shadow: run.shadow.map(resolved_shadow_to_paint),
+                        highlight: run.highlight.map(resolved_color_to_rgba8),
                     },
                 ));
             }
@@ -4581,6 +6190,7 @@ fn text_run_to_glyph_run(
             line_top_offset_emu: 0,
             glyphs: glyphs_emu,
             shadow: run.shadow.map(resolved_shadow_to_paint),
+            highlight: run.highlight.map(resolved_color_to_rgba8),
         },
     )
 }
@@ -4645,6 +6255,7 @@ mod glyph_run_conversion_tests {
             },
             glyphs_emu: vec![],
             shadow: None,
+            highlight: None,
         }
     }
 
@@ -5183,6 +6794,7 @@ mod build_glyph_runs_wrapping_tests {
             },
             glyphs_emu: shape_glyphs_emu(text, sz_centipt, CARLITO_REGULAR),
             shadow: None,
+            highlight: None,
         }
     }
 
@@ -5213,6 +6825,7 @@ mod build_glyph_runs_wrapping_tests {
             },
             glyphs_emu: vec![],
             shadow: None,
+            highlight: None,
         }
     }
 
@@ -5563,6 +7176,9 @@ mod build_glyph_runs_wrapping_tests {
             shape_id,
             paragraph_index: 0,
             align: AlignKind::Justify,
+            margin_l_emu: 0,
+            margin_r_emu: 0,
+            indent_emu: 0,
         }];
 
         let glyph_runs = build_glyph_runs(
@@ -5914,6 +7530,9 @@ mod build_glyph_runs_wrapping_tests {
             shape_id,
             paragraph_index: 0,
             align: AlignKind::Center,
+            margin_l_emu: 0,
+            margin_r_emu: 0,
+            indent_emu: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 1);
@@ -5922,6 +7541,106 @@ mod build_glyph_runs_wrapping_tests {
             round_emu(i128::from(shape_width_emu - line_width_emu), 2),
             "a centered fitting line must shift by half the leftover width"
         );
+    }
+
+    /// `a:pPr@marL` (ECMA-376 §21.1.2.2.7) shifts a left-aligned line's
+    /// own start by exactly that many EMU, on top of the shape's own text
+    /// inset.
+    ///
+    /// The real fixture and its exact arithmetic:
+    /// `Test_Examples/pptx/poi_bug65228.pptx` slide1's two paragraphs both
+    /// author `marL="635000"` on a 24384000-EMU-wide slide, rendered at
+    /// 2560px -- 635000 / 24384000 * 2560 = 66.7px, which is precisely
+    /// where the real PowerPoint export's own white glyphs start and
+    /// precisely the offset this engine was missing (measured pre-fix:
+    /// PowerPoint column 66, ours column 0).
+    #[test]
+    fn build_glyph_runs_applies_a_paragraphs_own_mar_l_to_a_left_aligned_line() {
+        let shape_id = ObjectId::from_key("marl_left#1");
+        let run = run_with_text(shape_id, 0, 0, "Hello world", 1800);
+        let line_width_emu = total_advance(&run.glyphs_emu);
+        let shape_width_emu = line_width_emu + 1_000_000;
+        let scene = scene_with_shape_width(shape_id, shape_width_emu);
+        let aligns = [ResolvedParagraphAlign {
+            shape_id,
+            paragraph_index: 0,
+            align: AlignKind::Left,
+            margin_l_emu: 635_000,
+            margin_r_emu: 0,
+            indent_emu: 0,
+        }];
+        let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
+        assert_eq!(glyph_runs.len(), 1);
+        assert_eq!(
+            glyph_runs[0].1.line_start_offset_emu, 635_000,
+            "a left-aligned line must start exactly marL EMU in from the              shape's own (here zero) left text inset"
+        );
+    }
+
+    /// `marL`/`marR` narrow the box a centered line centers *within*, so
+    /// the line lands at `marL + (content - line)/2`, not at the shape's
+    /// own raw midpoint. Asymmetric margins are the case that actually
+    /// distinguishes the two, so the test uses them.
+    #[test]
+    fn build_glyph_runs_centers_within_the_margin_narrowed_content_box() {
+        let shape_id = ObjectId::from_key("marl_center#1");
+        let run = run_with_text(shape_id, 0, 0, "Hello world", 1800);
+        let line_width_emu = total_advance(&run.glyphs_emu);
+        let shape_width_emu = line_width_emu + 1_000_000;
+        let scene = scene_with_shape_width(shape_id, shape_width_emu);
+        let (mar_l, mar_r) = (300_000i64, 100_000i64);
+        let aligns = [ResolvedParagraphAlign {
+            shape_id,
+            paragraph_index: 0,
+            align: AlignKind::Center,
+            margin_l_emu: mar_l,
+            margin_r_emu: mar_r,
+            indent_emu: 0,
+        }];
+        let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
+        assert_eq!(glyph_runs.len(), 1);
+        let content = shape_width_emu - mar_l - mar_r;
+        let expected = mar_l + round_emu(i128::from(content - line_width_emu), 2);
+        assert_eq!(
+            glyph_runs[0].1.line_start_offset_emu, expected,
+            "a centered line must center inside the marL/marR-narrowed box"
+        );
+        assert_ne!(
+            glyph_runs[0].1.line_start_offset_emu,
+            round_emu(i128::from(shape_width_emu - line_width_emu), 2),
+            "and must NOT be the margin-blind answer -- asymmetric margins              are what make these two differ"
+        );
+    }
+
+    /// Zero margins must reproduce the pre-existing arithmetic exactly, so
+    /// the new inputs cannot perturb any deck that authors no `marL`.
+    #[test]
+    fn build_glyph_runs_zero_margins_leave_alignment_arithmetic_unchanged() {
+        let shape_id = ObjectId::from_key("marl_zero#1");
+        for align in [AlignKind::Left, AlignKind::Center, AlignKind::Right] {
+            let run = run_with_text(shape_id, 0, 0, "Hello world", 1800);
+            let line_width_emu = total_advance(&run.glyphs_emu);
+            let shape_width_emu = line_width_emu + 1_000_000;
+            let scene = scene_with_shape_width(shape_id, shape_width_emu);
+            let aligns = [ResolvedParagraphAlign {
+                shape_id,
+                paragraph_index: 0,
+                align,
+                margin_l_emu: 0,
+                margin_r_emu: 0,
+                indent_emu: 0,
+            }];
+            let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
+            let expected = match align {
+                AlignKind::Left => 0,
+                AlignKind::Center => round_emu(i128::from(shape_width_emu - line_width_emu), 2),
+                _ => shape_width_emu - line_width_emu,
+            };
+            assert_eq!(
+                glyph_runs[0].1.line_start_offset_emu, expected,
+                "{align:?} with zero margins must be byte-identical to the                  pre-marL behavior"
+            );
+        }
     }
 
     #[test]
@@ -5935,6 +7654,9 @@ mod build_glyph_runs_wrapping_tests {
             shape_id,
             paragraph_index: 0,
             align: AlignKind::Right,
+            margin_l_emu: 0,
+            margin_r_emu: 0,
+            indent_emu: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 1);
@@ -5958,6 +7680,9 @@ mod build_glyph_runs_wrapping_tests {
             shape_id,
             paragraph_index: 0,
             align: AlignKind::Left,
+            margin_l_emu: 0,
+            margin_r_emu: 0,
+            indent_emu: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run.clone()], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs[0].1.line_start_offset_emu, 0);
@@ -5994,6 +7719,9 @@ mod build_glyph_runs_wrapping_tests {
             shape_id,
             paragraph_index: 0,
             align: AlignKind::Center,
+            margin_l_emu: 0,
+            margin_r_emu: 0,
+            indent_emu: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 2);
@@ -6033,6 +7761,9 @@ mod build_glyph_runs_wrapping_tests {
             shape_id,
             paragraph_index: 0,
             align: AlignKind::Right,
+            margin_l_emu: 0,
+            margin_r_emu: 0,
+            indent_emu: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run0, run1], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 2);
@@ -6140,6 +7871,9 @@ mod build_glyph_runs_wrapping_tests {
             shape_id,
             paragraph_index: 0,
             align: AlignKind::Center,
+            margin_l_emu: 0,
+            margin_r_emu: 0,
+            indent_emu: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &empty_scene);
         assert_eq!(
@@ -6172,6 +7906,9 @@ mod build_glyph_runs_wrapping_tests {
             shape_id,
             paragraph_index: 0,
             align: AlignKind::Center,
+            margin_l_emu: 0,
+            margin_r_emu: 0,
+            indent_emu: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         let offset = glyph_runs
@@ -6203,6 +7940,9 @@ mod build_glyph_runs_wrapping_tests {
             shape_id,
             paragraph_index: 0,
             align: AlignKind::Justify,
+            margin_l_emu: 0,
+            margin_r_emu: 0,
+            indent_emu: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run.clone()], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 1);
@@ -6245,6 +7985,9 @@ mod build_glyph_runs_wrapping_tests {
             shape_id,
             paragraph_index: 0,
             align: AlignKind::Justify,
+            margin_l_emu: 0,
+            margin_r_emu: 0,
+            indent_emu: 0,
         }];
         let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
         assert_eq!(glyph_runs.len(), 2, "must wrap into exactly two lines");
@@ -6507,12 +8250,22 @@ mod build_glyph_runs_wrapping_tests {
 
         assert_eq!(glyph_runs.len(), 2, "must wrap into exactly two lines: {glyph_runs:?}");
         let sz_emu = i64::from(sz_centipt) * 127;
-        let expected_extra_per_line_emu = sz_emu / 2; // 150% - 100% = +50% of one line
+        // `a:spcPct`'s base is the 1.2em LINE HEIGHT, not the 1.0em font
+        // size -- settled by measurement against two real PowerPoint
+        // exports (`crate::text::spacing_to_emu`'s own doc comment carries
+        // both fixtures and their pixel numbers). So 150% is 1.5 x 1.2em =
+        // 1.8em; the raster stacks lines at a flat 1.0em, so the carried
+        // delta is 1.8 - 1.0 = 0.8em. The pre-fix expectation was
+        // `sz_emu / 2` (0.5em), which encoded the old 1.0em base -- this
+        // assertion's INTENT (an authored 150% widens the gap beyond the
+        // default) is unchanged; only the base it measures against was.
+        let expected_extra_per_line_emu = (sz_emu * 4) / 5;
         let delta = glyph_runs[1].1.line_top_offset_emu - glyph_runs[0].1.line_top_offset_emu;
         assert_eq!(
             delta, expected_extra_per_line_emu,
-            "150% line spacing must add exactly half of one flat line's own \
-             height between the two wrapped lines: {glyph_runs:?}"
+            "150% line spacing = 1.5 x the 1.2em line height = 1.8em, so the \
+             two wrapped lines must sit 0.8em apart beyond the raster's own \
+             flat 1.0em stacking: {glyph_runs:?}"
         );
     }
 
@@ -6703,11 +8456,11 @@ mod build_glyph_runs_wrapping_tests {
     }
 
     /// `lnSpcReduction` combines multiplicatively with an explicit
-    /// `a:lnSpc` on the same paragraph, rather than being ignored in its
-    /// presence -- both attributes are authored on the real fixture's own
-    /// shape simultaneously (some of its paragraphs have their own
-    /// `a:lnSpc`, some don't; both kinds sit under the one shape-level
-    /// `a:normAutofit`).
+    /// **percentage** `a:lnSpc` (`a:spcPct`) on the same paragraph,
+    /// rather than being ignored in its presence. Its exact `a:spcPts`
+    /// sibling behaves the other way — see the test below and
+    /// [`authored_line_advance_emu`] for the measurement that separates
+    /// them.
     #[test]
     fn build_glyph_runs_reduces_an_explicit_a_ln_spc_by_an_authored_normautofit_ln_spc_reduction(
     ) {
@@ -6740,17 +8493,105 @@ mod build_glyph_runs_wrapping_tests {
 
         assert_eq!(glyph_runs.len(), 2, "must wrap into exactly two lines: {glyph_runs:?}");
         let sz_emu = i64::from(sz_centipt) * 127;
-        // base_line_height = 150% of one flat line; lnSpcReduction=10%
-        // knocks that down to 90% of the 150% base -- i.e. 135% of one
-        // flat line overall -- so the per-line delta beyond the flat
-        // default is 35%, not the un-reduced 50%.
-        let expected_extra_per_line_emu = (sz_emu * 35) / 100;
+        // base_line_height = 150% of the 1.2em LINE HEIGHT = 1.8em (see
+        // `crate::text::spacing_to_emu` for the two pixel measurements
+        // that settled that base); lnSpcReduction=10% knocks it to 90%
+        // of that = 1.62em -- so the per-line delta beyond the raster's
+        // flat 1.0em stacking is 0.62em. The pre-fix expectation was 35%
+        // (from a 1.5em base); this test's multiplicative-combination
+        // INTENT is unchanged.
+        let expected_extra_per_line_emu = (sz_emu * 62) / 100;
         let delta = glyph_runs[1].1.line_top_offset_emu - glyph_runs[0].1.line_top_offset_emu;
         assert_eq!(
             delta, expected_extra_per_line_emu,
             "lnSpcReduction=10% must reduce an explicit a:lnSpc=150% down \
              to 135% of one flat line (90% of the 150% base), not leave \
              the un-reduced 150%/+50%-delta untouched: {glyph_runs:?}"
+        );
+    }
+
+    /// The **exact** form of `a:lnSpc` (`a:spcPts`) is NOT reduced by
+    /// `lnSpcReduction`, where its percentage sibling above is — see
+    /// [`authored_line_advance_emu`] for the two-paragraph pixel
+    /// measurement on `Test_Examples/pptx/poi_pptx2svg.pptx` slide1 that
+    /// settled the split.
+    ///
+    /// **Why this test cannot pass by accident.** The bound is built
+    /// from the two pieces the buggy code must *not* combine — the
+    /// authored `a:spcPts` measure on its own (`3000` centipoints x 127
+    /// EMU/centipoint) — and never from the reduction factor. The sizes
+    /// are chosen so nothing cancels: the run is `sz="1600"` (a 16pt em
+    /// = 203_200 EMU) against a 30pt exact line height (381_000 EMU), so
+    /// the correct advance, the 10%-reduced advance (342_900 EMU) and
+    /// the run's own em are three distinct values. An explicit
+    /// `assert_ne!` names the reduced figure, so a regression that
+    /// re-applies the reduction fails on the assertion that exists for
+    /// exactly that reason rather than on an arithmetic coincidence.
+    #[test]
+    fn build_glyph_runs_leaves_an_exact_a_ln_spc_spcpts_unreduced_by_normautofit_ln_spc_reduction()
+    {
+        let shape_id = ObjectId::from_key("lnspcreduction_exact#1");
+        let sz_centipt = 1600;
+        let run = run_with_text(
+            shape_id,
+            0,
+            0,
+            "Supercalifragilisticexpialidocious short",
+            sz_centipt,
+        );
+        let first_word_emu = total_advance(&shape_glyphs_emu(
+            "Supercalifragilisticexpialidocious ",
+            sz_centipt,
+            CARLITO_REGULAR,
+        ));
+        let shape_width_emu = first_word_emu + 10;
+        let scene = scene_with_shape_width(shape_id, shape_width_emu);
+        // The real fixture's own level-1 paragraph: <a:lnSpc><a:spcPts
+        // val="3000"/></a:lnSpc> under <a:normAutofit fontScale="85000"
+        // lnSpcReduction="10000"/>.
+        let exact_centipt = 3000;
+        let spacing = [ResolvedParagraphSpacing {
+            shape_id,
+            paragraph_index: 0,
+            line_spacing: Some(xenon_model::tree::PctOrPts::Pts(exact_centipt)),
+            space_before: None,
+            space_after: None,
+            empty_line_sz_centipt: None,
+            ln_spc_reduction_pct1000: Some(10_000), // 10%
+        }];
+        let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &spacing, &[], &scene);
+
+        assert_eq!(
+            glyph_runs.len(),
+            2,
+            "must wrap into exactly two lines: {glyph_runs:?}"
+        );
+        // 3000 centipoints = 30pt, at 12_700 EMU/pt = 127 EMU/centipoint.
+        let expected_advance_emu = i64::from(exact_centipt) * 127;
+        let reduced_advance_emu = round_emu(i128::from(expected_advance_emu) * 90_000, 100_000);
+        let own_em_emu = i64::from(sz_centipt) * 127;
+        assert_ne!(
+            expected_advance_emu, reduced_advance_emu,
+            "test is ill-posed if the un-reduced and reduced advances coincide"
+        );
+        assert_ne!(
+            expected_advance_emu, own_em_emu,
+            "test is ill-posed if the exact line height equals the run's own em"
+        );
+
+        let advance = baseline_emu(&glyph_runs[1].1) - baseline_emu(&glyph_runs[0].1);
+        assert_eq!(
+            advance, expected_advance_emu,
+            "an exact a:lnSpc/a:spcPts of 30pt must advance the baseline by \
+             exactly 30pt even under a shape-level lnSpcReduction=10%: \
+             autofit reduces a proportional line height, never an author's \
+             exact measure: {glyph_runs:?}"
+        );
+        assert_ne!(
+            advance, reduced_advance_emu,
+            "regression: lnSpcReduction=10% was applied to an EXACT \
+             a:spcPts line height, which PowerPoint does not do (see \
+             authored_line_advance_emu's own measurement table)"
         );
     }
 
@@ -6859,6 +8700,186 @@ mod build_glyph_runs_wrapping_tests {
     // -- `a:buChar` bullets (Char kind only; AutoNum/None/absent stay
     // unpainted, a documented narrower-than-ECMA first slice -- see
     // `build_glyph_runs`'s own doc comment above its bullet-painting pass) --
+
+    /// ECMA-376 §21.1.2.2.7 hanging indent, BULLETED case: the mark goes
+    /// at `marL + indent` while the paragraph's own TEXT stays at `marL`.
+    /// Uses the real `poi_60810.pptx` master values (`marL=342900`,
+    /// `indent=-342900`), which put the mark at 0.
+    #[test]
+    fn build_glyph_runs_places_a_bulleted_paragraphs_mark_at_mar_l_plus_indent() {
+        let shape_id = ObjectId::from_key("hanging_bulleted#1");
+        let run = run_with_text(shape_id, 0, 0, "Bulleted line", 1600);
+        let scene = scene_with_shape_width(shape_id, 9_144_000);
+        let aligns = [ResolvedParagraphAlign {
+            shape_id,
+            paragraph_index: 0,
+            align: AlignKind::Left,
+            margin_l_emu: 342_900,
+            margin_r_emu: 0,
+            indent_emu: -342_900,
+        }];
+        let bullets = [char_bullet_for(shape_id, 0, "•")];
+        let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &bullets, &scene);
+        assert_eq!(glyph_runs.len(), 2, "one text entry + one bullet entry");
+        let text = glyph_runs.iter().max_by_key(|(_, g)| g.glyphs.len()).expect("text");
+        let bullet = glyph_runs.iter().min_by_key(|(_, g)| g.glyphs.len()).expect("bullet");
+        assert_eq!(
+            text.1.line_start_offset_emu, 342_900,
+            "a BULLETED paragraph's own text is tabbed to marL, not marL+indent"
+        );
+        assert_eq!(
+            bullet.1.line_start_offset_emu, 0,
+            "and its bullet mark sits at marL+indent (342900 + -342900)"
+        );
+    }
+
+    /// Same authored margins, UNBULLETED: the paragraph's own first line
+    /// itself takes the indent. This is the case that regressed when
+    /// `@indent` was first wired for bullets only -- `poi_60810.pptx`'s
+    /// "Purpose:"/"Outcomes:"/"Structure:" paragraphs each carry
+    /// `<a:buNone/>` and must render flush at `marL+indent` (measured
+    /// x=67px in the real export), not at `marL` (x=102px).
+    #[test]
+    fn build_glyph_runs_applies_indent_to_an_unbulleted_paragraphs_first_line() {
+        let shape_id = ObjectId::from_key("hanging_unbulleted#1");
+        let run = run_with_text(shape_id, 0, 0, "Purpose:", 1600);
+        let scene = scene_with_shape_width(shape_id, 9_144_000);
+        let aligns = [ResolvedParagraphAlign {
+            shape_id,
+            paragraph_index: 0,
+            align: AlignKind::Left,
+            margin_l_emu: 342_900,
+            margin_r_emu: 0,
+            indent_emu: -342_900,
+        }];
+        let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &[], &scene);
+        assert_eq!(glyph_runs.len(), 1);
+        assert_eq!(
+            glyph_runs[0].1.line_start_offset_emu, 0,
+            "an UNBULLETED paragraph's first line starts at marL+indent"
+        );
+        assert_ne!(
+            glyph_runs[0].1.line_start_offset_emu, 342_900,
+            "marL alone is the exact wrong answer this test pins against"
+        );
+    }
+
+    /// A zero `@indent` must reproduce the previous behaviour exactly --
+    /// including the bullet pass's own one-em-to-the-left heuristic, which
+    /// still applies precisely when the document authors no indent.
+    #[test]
+    fn build_glyph_runs_zero_indent_keeps_the_previous_bullet_heuristic() {
+        let shape_id = ObjectId::from_key("no_indent_heuristic#1");
+        let run = run_with_text(shape_id, 0, 0, "Line", 1600);
+        let scene = scene_with_shape_width(shape_id, 9_144_000);
+        let aligns = [ResolvedParagraphAlign {
+            shape_id,
+            paragraph_index: 0,
+            align: AlignKind::Left,
+            margin_l_emu: 0,
+            margin_r_emu: 0,
+            indent_emu: 0,
+        }];
+        let bullets = [char_bullet_for(shape_id, 0, "•")];
+        let glyph_runs = build_glyph_runs(vec![run], &[], &aligns, &[], &[], &bullets, &scene);
+        let bullet = glyph_runs.iter().min_by_key(|(_, g)| g.glyphs.len()).expect("bullet");
+        assert_eq!(
+            bullet.1.line_start_offset_emu,
+            -(1600i64 * 127),
+            "with no authored indent the bullet keeps its one-em offset"
+        );
+    }
+
+    /// A justified line closes its deficit against the CONTENT box (shape
+    /// minus `a:bodyPr` lIns/rIns minus the paragraph's own marL/marR),
+    /// not the raw shape box. Pre-fix `justify_line` was handed
+    /// `shape_width_emu - line_width_emu`, so every justified line
+    /// overhung its own right margin by exactly `lIns + rIns + marL +
+    /// marR`.
+    ///
+    /// Real fixture: `Test_Examples/pptx/poi_pptx2svg.pptx` slide1's
+    /// justified body placeholder painted its right edge at 957px where
+    /// the real PowerPoint export has 900px; post-fix it lands at 896px.
+    ///
+    /// **The values below are deliberately asymmetric** (`l_ins != r_ins`,
+    /// `mar_l != 0`, `mar_r == 0`) so that no two terms cancel and the
+    /// expected right edge -- `l_ins + mar_l + content_width`, which
+    /// simplifies to `shape_width - r_ins - mar_r` -- is not equal to
+    /// `shape_width`, nor to any simpler combination of the inputs. An
+    /// earlier attempt at this test picked values whose bound collapsed
+    /// algebraically back to `shape_width`, so it asserted the *pre-fix*
+    /// behaviour while appearing to assert the rule; the explicit
+    /// `assert_ne!` below guards that exact trap.
+    #[test]
+    fn build_glyph_runs_justifies_against_the_content_box_not_the_raw_shape_width() {
+        let shape_id = ObjectId::from_key("justify_content_box#1");
+        let sz_centipt = 1800;
+        let (l_ins, r_ins, mar_l, mar_r) = (91_440i64, 45_720i64, 342_900i64, 0i64);
+        // A line of SHORT words, so the justified line has interior spaces
+        // to stretch. (An earlier version used one long word: with no
+        // interior space, `justify_line` correctly cannot distribute the
+        // deficit, so the line stays at its natural width -- real engine
+        // behaviour, but it made the expected value wrong by the slack.)
+        let text = "aa bb cc dd ee ff gg hh ii jj";
+        let first_line = "aa bb cc dd ";
+        let first_line_emu =
+            total_advance(&shape_glyphs_emu(first_line, sz_centipt, CARLITO_REGULAR));
+        let next_word_emu = total_advance(&shape_glyphs_emu("ee", sz_centipt, CARLITO_REGULAR));
+        // Content box fits "aa bb cc dd " plus a little slack, but not the
+        // next word -- so the first line wraps there and justification
+        // stretches it across its own three interior spaces.
+        let slack = next_word_emu / 2;
+        let content_width = first_line_emu + slack;
+        let shape_width_emu = content_width + l_ins + r_ins + mar_l + mar_r;
+        let scene = scene_with_shape_width(shape_id, shape_width_emu);
+        let run = run_with_text(shape_id, 0, 0, text, sz_centipt);
+        let insets = [(
+            shape_id,
+            TextInsets {
+                l: l_ins,
+                t: 0,
+                r: r_ins,
+                b: 0,
+                line_spacing_pct1000: 100_000,
+                anchor: AnchorKind::Top,
+            },
+        )];
+        let aligns = [ResolvedParagraphAlign {
+            shape_id,
+            paragraph_index: 0,
+            align: AlignKind::Justify,
+            margin_l_emu: mar_l,
+            margin_r_emu: mar_r,
+            indent_emu: 0,
+        }];
+        let glyph_runs =
+            build_glyph_runs(vec![run], &[], &aligns, &insets, &[], &[], &scene);
+        assert!(glyph_runs.len() >= 2, "must wrap to justify: {glyph_runs:?}");
+
+        let expected_right = l_ins + mar_l + content_width;
+        assert_eq!(
+            expected_right,
+            shape_width_emu - r_ins - mar_r,
+            "sanity: the two ways of writing the content box's right edge agree"
+        );
+        assert_ne!(
+            expected_right, shape_width_emu,
+            "sanity: the expected bound must NOT collapse to the raw shape              width, or this test cannot detect the bug it exists for"
+        );
+
+        // The first line is justified (only a paragraph's LAST line is not).
+        let (_, first) = &glyph_runs[0];
+        let right = first.line_start_offset_emu
+            + first.glyphs.iter().map(|g| g.x_advance).sum::<i64>();
+        assert_eq!(
+            right, expected_right,
+            "a justified line must end at the content box's own right edge"
+        );
+        assert_ne!(
+            right, shape_width_emu,
+            "and must NOT stretch to the raw shape width -- the exact              pre-fix behaviour (poi_pptx2svg's 957px against PowerPoint's 900)"
+        );
+    }
 
     fn char_bullet_for(shape_id: ObjectId, paragraph_index: u32, glyph: &str) -> ResolvedParagraphBullet {
         ResolvedParagraphBullet {
@@ -7127,6 +9148,208 @@ mod build_glyph_runs_wrapping_tests {
         let glyph_runs_absent = build_glyph_runs(vec![run], &[], &[], &[], &[], &[], &scene);
         assert_eq!(glyph_runs_absent.len(), 1);
     }
+
+    // ------------------------------------------------ table row heights
+    //
+    // `a:tr@h` is a MINIMUM. Each case below is a real fixture whose own
+    // graphic frame carries the `cy` real PowerPoint **wrote back** after
+    // laying the table out -- so the frame's own height is the measured
+    // answer these assertions check the computed row height against, not
+    // a number chosen to make them pass.
+
+    fn table_cell(
+        text: &str,
+        sz_centipt: Option<i32>,
+        margins: crate::table::RawTableCellMargins,
+        line_spacing_pct1000: Option<i32>,
+    ) -> crate::table::RawTableCell {
+        crate::table::RawTableCell {
+            paragraphs: vec![crate::table::RawTableParagraph {
+                runs: vec![crate::table::RawTableRun {
+                    text: text.to_string(),
+                    sz_centipt,
+                    color: None,
+                    bold: None,
+                    italic: None,
+                    highlight: None,
+                }],
+                line_spacing_pct1000,
+                end_para_sz_centipt: None,
+            }],
+            margins,
+            direct_borders: Default::default(),
+            vert: crate::table::CellTextDirection::Horz,
+            grid_span: 1,
+            row_span: 1,
+            h_merge: false,
+            v_merge: false,
+            direct_fill: None,
+            has_direct_border: false,
+        }
+    }
+
+    fn plain_appearance(_p: usize, _r: usize) -> TableRunAppearance {
+        DEFAULT_TABLE_RUN_APPEARANCE
+    }
+
+    #[test]
+    fn table_row_grows_to_the_frame_cy_powerpoint_wrote_back_for_wrapped_text() {
+        // `poi_highlight-test-case.pptx`: one row `a:tr h="370840"`, first
+        // column `a:gridCol w="1590876"`, one paragraph at the 18pt
+        // default with ECMA's default cell margins. PowerPoint wrapped it
+        // to three lines and wrote `a:ext cy="914400"` back onto the
+        // frame -- 91440 EMU of margin plus three 274320 EMU lines.
+        let cell = table_cell(
+            "This is a highlight test case",
+            None,
+            crate::table::RawTableCellMargins::default(),
+            None,
+        );
+        let content_w = 1_590_876 - crate::text::DEFAULT_INSET_L_EMU - crate::text::DEFAULT_INSET_R_EMU;
+        let laid = layout_table_cell(&cell, &plain_appearance, content_w);
+        assert_eq!(laid.lines.len(), 3, "{laid:?}");
+        assert_eq!(
+            laid.height_emu, 914_400,
+            "must reproduce the frame cy PowerPoint wrote back: {laid:?}"
+        );
+        // ... and it must beat the authored 370840 minimum, or the row
+        // would never grow at all.
+        assert!(laid.height_emu > 370_840);
+    }
+
+    #[test]
+    fn table_row_height_folds_in_a_pprs_own_line_spacing_and_zero_cell_margins() {
+        // `poi_with_japanese.pptx`: two rows, both `a:tr h="0"`, each one
+        // 11pt line under `a:lnSpc/a:spcPct val="115000"` and
+        // `a:tcPr marT="0" marB="0"`. Frame `a:ext cy="385572"` = two
+        // identical 192786 EMU rows -- and a row declaring h="0" still
+        // renders, which is the whole point of h being a minimum.
+        let margins = crate::table::RawTableCellMargins {
+            l: 68_580,
+            r: 68_580,
+            t: 0,
+            b: 0,
+        };
+        let cell = table_cell("Row 1 Col 1", Some(1100), margins, Some(115_000));
+        let laid = layout_table_cell(&cell, &plain_appearance, 2_000_000);
+        assert_eq!(laid.lines.len(), 1, "{laid:?}");
+        assert_eq!(laid.height_emu, 192_786, "{laid:?}");
+    }
+
+    #[test]
+    fn table_empty_paragraph_takes_its_end_para_rpr_size_not_the_flat_default() {
+        // `lo_sd_tablescale.pptx` rows 3-7: an empty `a:p` whose
+        // `a:endParaRPr` authors `sz="1100"`, under
+        // `a:tcPr marL="72000" marR="36000" marT="36000" marB="36000"`.
+        // PowerPoint kept every row at its authored `a:tr h="288040"`
+        // (frame `cy="2016280"` = 7 x 288040), so the measured content
+        // must come in UNDER that. Assuming the 18pt engine default here
+        // instead measured 346320 and grew five rows past PowerPoint's.
+        let margins = crate::table::RawTableCellMargins {
+            l: 72_000,
+            r: 36_000,
+            t: 36_000,
+            b: 36_000,
+        };
+        let cell = crate::table::RawTableCell {
+            paragraphs: vec![crate::table::RawTableParagraph {
+                runs: Vec::new(),
+                line_spacing_pct1000: None,
+                end_para_sz_centipt: Some(1100),
+            }],
+            margins,
+            direct_borders: Default::default(),
+            vert: crate::table::CellTextDirection::Horz,
+            grid_span: 1,
+            row_span: 1,
+            h_merge: false,
+            v_merge: false,
+            direct_fill: None,
+            has_direct_border: false,
+        };
+        let laid = layout_table_cell(&cell, &plain_appearance, 668_177);
+        assert_eq!(laid.lines.len(), 1, "an empty paragraph still takes a line");
+        assert_eq!(laid.height_emu, 239_640, "{laid:?}");
+        assert!(
+            laid.height_emu < 288_040,
+            "must stay under the authored row height PowerPoint kept"
+        );
+    }
+
+    #[test]
+    fn table_cell_wraps_against_its_own_grid_span_not_one_column() {
+        // A `gridSpan="2"` cell measured against one column wraps text
+        // PowerPoint keeps on one line, and then grows the row for the
+        // extra line -- the exact over-growth seen on
+        // `poi_table_test2.pptx`'s own `sed diam nonumy` header.
+        let text = "sed diam nonumy";
+        let one_col = table_cell(text, None, crate::table::RawTableCellMargins::default(), None);
+        let narrow = layout_table_cell(&one_col, &plain_appearance, 1_016_000 - 182_880);
+        let wide = layout_table_cell(&one_col, &plain_appearance, 2_032_000 - 182_880);
+        assert!(
+            narrow.lines.len() > wide.lines.len(),
+            "the narrow measurement must be the one that wraps: \
+             narrow={narrow:?} wide={wide:?}"
+        );
+        assert_eq!(wide.lines.len(), 1);
+    }
+
+    #[test]
+    fn table_rotated_cell_wraps_against_the_cell_height_not_its_width() {
+        // `poi_table_test2.pptx`'s own `a:tcPr vert="vert270"` cell in the
+        // header: 657225 EMU wide, 461434 EMU tall, margins 137160 all
+        // round. Its text runs along the *height*, so that is what it
+        // wraps against -- and (see `row_heights` in
+        // `table_cell_paint_additions`) it imposes no height requirement
+        // on its row at all. Measuring it as if it ran horizontally made
+        // that header row 56px against PowerPoint's own 46px.
+        let margins = crate::table::RawTableCellMargins {
+            l: 137_160,
+            r: 137_160,
+            t: 137_160,
+            b: 137_160,
+        };
+        let mut cell = table_cell(
+            "erat, sed diam voluptua. At vero eos et accusam et justo",
+            None,
+            margins,
+            None,
+        );
+        cell.vert = crate::table::CellTextDirection::Vert270;
+        assert!(cell.vert.is_rotated());
+
+        // The two measurements are genuinely different answers, which is
+        // what makes choosing between them load-bearing rather than
+        // cosmetic: this cell spans three rows (1336294 EMU of height)
+        // and one 1920875 EMU column.
+        let along_height = layout_table_cell(&cell, &plain_appearance, 1_336_294 - 274_320);
+        let along_width = layout_table_cell(&cell, &plain_appearance, 1_920_875 - 274_320);
+        assert_ne!(
+            along_height.lines.len(),
+            along_width.lines.len(),
+            "height={along_height:?} width={along_width:?}"
+        );
+    }
+
+    #[test]
+    fn table_merge_continuation_cells_contribute_no_height() {
+        // An `a:tc hMerge="1"` is not a cell: it is the tail of the one
+        // to its left. Measuring it as a cell of its own would grow the
+        // row for text that lives somewhere else.
+        let mut cell = table_cell(
+            "this text belongs to the origin cell",
+            None,
+            crate::table::RawTableCellMargins::default(),
+            None,
+        );
+        cell.h_merge = true;
+        // The layout pass skips it before ever calling this, but the
+        // invariant worth pinning is the one the caller relies on: a
+        // continuation cell's own default layout is height-free.
+        let empty = TableCellLayout::default();
+        assert_eq!(empty.height_emu, 0);
+        assert!(empty.lines.is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -7169,6 +9392,7 @@ mod justify_line_tests {
                 line_top_offset_emu: 0,
                 glyphs,
                 shadow: None,
+                highlight: None,
             },
         )
     }

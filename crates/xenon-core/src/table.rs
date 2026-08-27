@@ -65,7 +65,8 @@
 use xenon_xml::emit::UnknownBag;
 
 use crate::table_style::CellFillChoice;
-use crate::theme::color_ref_in;
+use crate::theme::{color_ref_in, shape_ln_dash_in, FillRef};
+use xenon_raster::backend::DashPattern;
 
 /// A cell's own directly-authored `a:tc/a:tcPr/a:fill` override — an
 /// alias for [`crate::table_style::CellFillChoice`] (the exact same
@@ -137,7 +138,25 @@ pub struct RawTableRow {
 pub struct RawTableCell {
     /// `a:txBody/a:p` elements, each holding its own `a:r` runs, both in
     /// document order.
-    pub paragraphs: Vec<Vec<RawTableRun>>,
+    pub paragraphs: Vec<RawTableParagraph>,
+    /// `a:tcPr@marL/@marR/@marT/@marB` — the gap between this cell's own
+    /// box and the box its text lays out in, and therefore part of the
+    /// height the row must grow to. ECMA's own defaults when absent.
+    pub margins: RawTableCellMargins,
+    /// `a:tc@gridSpan` — how many grid columns this cell covers,
+    /// including its own. `1` when absent (every ordinary cell).
+    pub grid_span: usize,
+    /// `a:tc@rowSpan` — how many rows this cell covers, including its
+    /// own. `1` when absent.
+    pub row_span: usize,
+    /// `a:tc@hMerge` — this cell is a *continuation* of the cell to its
+    /// left, not a cell of its own: it holds no content and is not drawn.
+    pub h_merge: bool,
+    /// `a:tc@vMerge` — the same, vertically: a continuation of the cell
+    /// above.
+    pub v_merge: bool,
+    /// `a:tcPr@vert` — which way this cell's own text runs.
+    pub vert: CellTextDirection,
     /// This cell's own directly-authored `a:tcPr/a:fill`, if any —
     /// outranks every table-style-derived fill
     /// ([`crate::table_style::resolve_cell_fill`]'s own doc comment has
@@ -145,6 +164,153 @@ pub struct RawTableCell {
     /// no `EG_FillProperties` child at all, or that child is a fill kind
     /// [`tc_pr_direct_fill`] doesn't resolve.
     pub direct_fill: Option<DirectFill>,
+    /// This cell's own directly-authored edge lines (`a:tcPr/a:lnL`,
+    /// `a:lnR`, `a:lnT`, `a:lnB`), indexed [`CellEdge`]-wise: left,
+    /// right, top, bottom.
+    ///
+    /// A cell's own line outranks every table-style `a:tcBdr` layer
+    /// (ECMA's ordinary "explicit beats inherited"), which is why
+    /// modelling these is what lets the style layer apply at all: while
+    /// they were unmodelled, `crate::render` had to skip the style
+    /// entirely for any table that authored one, rather than paint from
+    /// a layer that had already lost.
+    pub direct_borders: [Option<RawCellBorder>; 4],
+    /// Whether this cell authors any of `a:tcPr`'s own four edge lines
+    /// (`a:lnL`/`a:lnR`/`a:lnT`/`a:lnB`).
+    ///
+    /// Only the *presence* is modeled, not the line itself: a directly
+    /// authored cell border outranks every table-style `a:tcBdr` layer,
+    /// so a consumer that resolves borders from the style alone must
+    /// know when it is about to apply a layer that has already lost.
+    /// `crate::render`'s grid-line resolution uses exactly that.
+    pub has_direct_border: bool,
+}
+
+/// One `a:p` inside a table cell.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RawTableParagraph {
+    /// `a:r` elements, in document order.
+    pub runs: Vec<RawTableRun>,
+    /// `a:pPr/a:lnSpc/a:spcPct@val`, in 1000ths of a percent
+    /// (`100_000` = 100%), or `None` when the paragraph authors no
+    /// `a:lnSpc` at all — or authors the `a:spcPts` (absolute-points)
+    /// alternative, which this reader recognizes as present but does not
+    /// model, so it degrades to "no opinion" rather than to a wrong
+    /// percentage.
+    pub line_spacing_pct1000: Option<i32>,
+    /// `a:endParaRPr@sz` (hundredths of a point), the size an **empty**
+    /// paragraph still occupies a line at.
+    ///
+    /// Not cosmetic: a table row grows to fit its tallest cell, and an
+    /// empty paragraph is a real line of real height. Defaulting it to
+    /// [`crate::text::DEFAULT_SZ_CENTIPT`] instead over-measured every
+    /// empty cell in `lo_sd_tablescale.pptx` by 58280 EMU (18pt assumed
+    /// against the 11pt its `a:endParaRPr` actually authors), which grew
+    /// five rows past the heights PowerPoint kept.
+    pub end_para_sz_centipt: Option<i32>,
+}
+
+/// One directly-authored cell edge line (`a:tcPr/a:lnL`…`a:lnB`) — a
+/// `CT_LineProperties`, the same element `a:ln` is, under a different
+/// name per edge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawCellBorder {
+    /// The line's own colour, or `None` when it authors `a:noFill` —
+    /// "this edge is deliberately **not** drawn", which is a real
+    /// instruction and distinct from authoring no line at all.
+    pub color: Option<FillRef>,
+    /// `a:ln@w` in EMU; `0` when absent (ECMA's hairline default), left
+    /// for the caller to floor.
+    pub width_emu: i64,
+    /// `a:prstDash@val`.
+    pub dash: DashPattern,
+}
+
+/// The four edges of a cell, in the order [`RawTableCell::direct_borders`]
+/// indexes them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellEdge {
+    /// `a:lnL`.
+    Left,
+    /// `a:lnR`.
+    Right,
+    /// `a:lnT`.
+    Top,
+    /// `a:lnB`.
+    Bottom,
+}
+
+impl CellEdge {
+    /// This edge's slot in [`RawTableCell::direct_borders`].
+    #[must_use]
+    pub fn index(self) -> usize {
+        match self {
+            CellEdge::Left => 0,
+            CellEdge::Right => 1,
+            CellEdge::Top => 2,
+            CellEdge::Bottom => 3,
+        }
+    }
+}
+
+/// `a:tcPr@vert` (`ST_TextVerticalType`) — which way a cell's own text
+/// runs, reduced to the three cases this engine lays out.
+///
+/// The two rotated cases matter for **row height** before they matter
+/// for painting: a vertical cell's text wraps against the cell's own
+/// *height*, so its content imposes no height requirement on the row at
+/// all — the row is sized by its horizontal cells, and the vertical text
+/// then wraps into whatever height that produced. Measuring such a cell
+/// as if its text ran horizontally is what made
+/// `poi_table_test2.pptx`'s header 10px and its merged rows 3-4 29px
+/// taller than PowerPoint's.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CellTextDirection {
+    /// `horz` (or absent): ordinary left-to-right text.
+    #[default]
+    Horz,
+    /// `vert`: rotated 90 degrees clockwise, reading top to bottom.
+    Vert,
+    /// `vert270`: rotated 90 degrees anticlockwise, reading bottom to top.
+    Vert270,
+}
+
+impl CellTextDirection {
+    /// Is this one of the two rotated directions?
+    #[must_use]
+    pub fn is_rotated(self) -> bool {
+        !matches!(self, CellTextDirection::Horz)
+    }
+}
+
+/// One `a:tc`'s own text margins (`a:tcPr@marL`/`@marR`/`@marT`/`@marB`),
+/// EMU.
+///
+/// ECMA's defaults for these four are numerically identical to
+/// `a:bodyPr@lIns`/`@rIns`/`@tIns`/`@bIns`'s (91440/91440/45720/45720) —
+/// the same constants [`crate::text`] already defines — so
+/// [`Default`] here is a real ECMA default, not a convenient guess.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RawTableCellMargins {
+    /// `@marL`.
+    pub l: i64,
+    /// `@marR`.
+    pub r: i64,
+    /// `@marT`.
+    pub t: i64,
+    /// `@marB`.
+    pub b: i64,
+}
+
+impl Default for RawTableCellMargins {
+    fn default() -> Self {
+        Self {
+            l: crate::text::DEFAULT_INSET_L_EMU,
+            r: crate::text::DEFAULT_INSET_R_EMU,
+            t: crate::text::DEFAULT_INSET_T_EMU,
+            b: crate::text::DEFAULT_INSET_B_EMU,
+        }
+    }
 }
 
 /// One `a:r` inside a table cell's paragraph.
@@ -164,6 +330,27 @@ pub struct RawTableRun {
     /// or the flat engine default," the same posture the task's own scope
     /// note states for cell text generally.
     pub sz_centipt: Option<i32>,
+    /// This run's own directly-authored `a:rPr/a:solidFill` color, or
+    /// `None` when the run authors none — the cell's table-style
+    /// `a:tcTxStyle` color then applies, and below that the engine
+    /// default. Read at `a:rPr`'s **direct-child** level so a line
+    /// (`a:ln`), underline (`a:uFill`) or highlight color nested in the
+    /// same `a:rPr` can never be mistaken for the glyph color.
+    pub color: Option<FillRef>,
+    /// `a:rPr@b`, or `None` when absent (inherit).
+    pub bold: Option<bool>,
+    /// `a:rPr@i`, or `None` when absent (inherit).
+    pub italic: Option<bool>,
+    /// This run's own directly-authored `a:rPr/a:highlight` color — the
+    /// opaque box PowerPoint paints behind the run's glyphs — or `None`
+    /// when the run authors none. Unlike [`Self::color`] there is no
+    /// style layer below it: a table style's `a:tcTxStyle` has no
+    /// highlight slot at all, so "authored on this run, or nothing" is
+    /// the whole chain. Real corpus deck: `Test_Examples/pptx/
+    /// poi_highlight-test-case.pptx` slide1's single table cell, whose
+    /// one paragraph carries a green-highlighted span and a
+    /// navy-highlighted span among three unhighlighted ones.
+    pub highlight: Option<FillRef>,
 }
 
 /// Scan a `p:graphicFrame`'s own [`UnknownBag`] (`xenon_model::tree::
@@ -307,9 +494,41 @@ fn parse_cells(tr_text: &str) -> Vec<RawTableCell> {
         let tc_text = &rest[tc_start..tc_end];
         let paragraphs = parse_txbody_paragraphs(tc_text);
         let direct_fill = tc_pr_direct_fill(tc_text);
+        let has_direct_border = tc_pr_has_direct_border(tc_text);
+        let margins = tc_pr_margins(tc_text);
+        let direct_borders = tc_pr_direct_borders(tc_text);
+        // `a:tc`'s own span/merge attributes, read off the `a:tc` open tag
+        // itself (`extract_own_attr` stops at that tag's own `>`), so a
+        // nested element's same-named attribute cannot be picked up.
+        let span_attr = |name: &str| -> Option<usize> {
+            extract_own_attr(tc_text, 0, name).and_then(|v| v.parse().ok())
+        };
+        let merge_attr = |name: &str| -> bool {
+            extract_own_attr(tc_text, 0, name).is_some_and(|v| v == "1" || v == "true")
+        };
+        // `eaVert`/`mongolianVert`/`wordArtVert`/`wordArtVertRtl` are
+        // recognized `ST_TextVerticalType` values this engine does not
+        // lay out; they degrade to `Horz` rather than to a guessed
+        // rotation, the same posture every other partial read here takes.
+        let vert = match find_tag_start(tc_text, "tcPr")
+            .and_then(|start| extract_own_attr(tc_text, start, "vert"))
+            .as_deref()
+        {
+            Some("vert") => CellTextDirection::Vert,
+            Some("vert270") => CellTextDirection::Vert270,
+            _ => CellTextDirection::Horz,
+        };
         cells.push(RawTableCell {
             paragraphs,
+            margins,
+            direct_borders,
+            vert,
+            grid_span: span_attr("gridSpan").unwrap_or(1).max(1),
+            row_span: span_attr("rowSpan").unwrap_or(1).max(1),
+            h_merge: merge_attr("hMerge"),
+            v_merge: merge_attr("vMerge"),
             direct_fill,
+            has_direct_border,
         });
         rest = &rest[tc_end..];
     }
@@ -343,6 +562,145 @@ fn parse_cells(tr_text: &str) -> Vec<RawTableCell> {
 /// *own* matching close tag regardless of what's nested inside it, per
 /// that function's own doc comment) rather than naively searching for
 /// the first matching tag name anywhere in the span.
+/// Does this `a:tc` author any of `a:tcPr`'s four edge lines?
+///
+/// Presence only -- see [`RawTableCell::has_direct_border`] for why that
+/// is the useful question. Scoped to the cell's own `a:tcPr` span so a
+/// line authored inside the cell's *text* (a run's `a:ln`, say) cannot
+/// be mistaken for a cell border.
+/// `a:tc/a:tcPr`'s own four edge lines, each parsed as the
+/// `CT_LineProperties` it is: `@w`, its `EG_FillProperties` choice
+/// (`a:solidFill` -> a colour, `a:noFill` -> explicitly not drawn), and
+/// its `a:prstDash@val`.
+///
+/// Walks `a:tcPr`'s **direct** children for the same reason
+/// [`tc_pr_direct_fill`] does -- an edge line nests its own
+/// `a:solidFill`, so a span-wide search cannot tell one edge's colour
+/// from another's, nor from the cell's own fill.
+fn tc_pr_direct_borders(tc_text: &str) -> [Option<RawCellBorder>; 4] {
+    let mut out: [Option<RawCellBorder>; 4] = Default::default();
+    let Some(tcpr_start) = find_tag_start(tc_text, "tcPr") else {
+        return out;
+    };
+    let Some(tcpr_end) = find_tag_close(tc_text, tcpr_start, "tcPr") else {
+        return out;
+    };
+    let Some(attrs_end) = tc_text[tcpr_start..].find(['>', '/']).map(|p| p + tcpr_start) else {
+        return out;
+    };
+    if tc_text.as_bytes().get(attrs_end) == Some(&b'/') {
+        return out; // self-closing <a:tcPr/>: no children at all
+    }
+    let mut pos = attrs_end + 1;
+    while pos < tcpr_end {
+        let Some(lt_rel) = tc_text[pos..tcpr_end].find('<') else {
+            break;
+        };
+        let start = pos + lt_rel;
+        if tc_text.as_bytes().get(start + 1) == Some(&b'/') {
+            break; // a:tcPr's own closing tag
+        }
+        let name_start = start + 1;
+        let Some(name_end_rel) =
+            tc_text[name_start..tcpr_end].find([' ', '\t', '\n', '\r', '/', '>'])
+        else {
+            break;
+        };
+        let name_end = name_start + name_end_rel;
+        let local = tc_text[name_start..name_end]
+            .rsplit(':')
+            .next()
+            .unwrap_or(&tc_text[name_start..name_end]);
+        let edge = match local {
+            "lnL" => Some(CellEdge::Left),
+            "lnR" => Some(CellEdge::Right),
+            "lnT" => Some(CellEdge::Top),
+            "lnB" => Some(CellEdge::Bottom),
+            // a:lnTlToBr / a:lnBlToTr are the diagonals -- recognized,
+            // deliberately not modelled (this engine draws no cell
+            // diagonals), same posture `crate::table_style`'s own
+            // `BorderEdge::from_local` already takes.
+            _ => None,
+        };
+        let Some(child_end) = find_tag_close(tc_text, start, local) else {
+            break;
+        };
+        if let Some(edge) = edge {
+            out[edge.index()] = parse_cell_border(&tc_text[start..child_end]);
+        }
+        pos = child_end;
+    }
+    out
+}
+
+/// One `a:lnL`/`a:lnR`/`a:lnT`/`a:lnB` span -> its [`RawCellBorder`].
+/// `None` when the element authors no `EG_FillProperties` choice this
+/// module resolves -- neither a colour nor an explicit `a:noFill`, so
+/// nothing to say about the edge (the style layer still applies).
+fn parse_cell_border(ln_text: &str) -> Option<RawCellBorder> {
+    let width_emu = extract_own_attr(ln_text, 0, "w")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let dash = shape_ln_dash_in(ln_text);
+    if let Some(sf) = find_tag_start(ln_text, "solidFill") {
+        let end = find_tag_close(ln_text, sf, "solidFill")?;
+        // `a:solidFill` is the first fill child of this line and holds
+        // exactly one colour element -- no sibling here can shadow it.
+        return Some(RawCellBorder {
+            color: color_ref_in(&ln_text[sf..end]),
+            width_emu,
+            dash,
+        });
+    }
+    if find_tag_start(ln_text, "noFill").is_some() {
+        return Some(RawCellBorder {
+            color: None,
+            width_emu,
+            dash,
+        });
+    }
+    None // a:gradFill/a:pattFill on a line: recognized, not resolved
+}
+
+fn tc_pr_has_direct_border(tc_text: &str) -> bool {
+    let Some(tcpr_start) = find_tag_start(tc_text, "tcPr") else {
+        return false;
+    };
+    let Some(tcpr_end) = find_tag_close(tc_text, tcpr_start, "tcPr") else {
+        return false;
+    };
+    let span = &tc_text[tcpr_start..tcpr_end];
+    ["<a:lnL", "<a:lnR", "<a:lnT", "<a:lnB"]
+        .iter()
+        .any(|tag| span.contains(tag))
+}
+
+/// `a:tc/a:tcPr`'s own four text margins, each defaulted independently:
+/// a cell that authors `marT="0"` and nothing else keeps ECMA's defaults
+/// on the other three.
+fn tc_pr_margins(tc_text: &str) -> RawTableCellMargins {
+    let mut out = RawTableCellMargins::default();
+    let Some(tcpr_start) = find_tag_start(tc_text, "tcPr") else {
+        return out;
+    };
+    let read = |attr: &str| -> Option<i64> {
+        extract_own_attr(tc_text, tcpr_start, attr).and_then(|s| s.parse().ok())
+    };
+    if let Some(v) = read("marL") {
+        out.l = v;
+    }
+    if let Some(v) = read("marR") {
+        out.r = v;
+    }
+    if let Some(v) = read("marT") {
+        out.t = v;
+    }
+    if let Some(v) = read("marB") {
+        out.b = v;
+    }
+    out
+}
+
 fn tc_pr_direct_fill(tc_text: &str) -> Option<DirectFill> {
     let tcpr_start = find_tag_start(tc_text, "tcPr")?;
     let tcpr_end = find_tag_close(tc_text, tcpr_start, "tcPr")?;
@@ -381,7 +739,7 @@ fn tc_pr_direct_fill(tc_text: &str) -> Option<DirectFill> {
 /// `a:tc/a:txBody/a:p*` — `Vec::new()` when the cell has no `a:txBody` at
 /// all (an empty cell, legal and common — e.g. the corner cell of a
 /// header-banded table).
-fn parse_txbody_paragraphs(tc_text: &str) -> Vec<Vec<RawTableRun>> {
+fn parse_txbody_paragraphs(tc_text: &str) -> Vec<RawTableParagraph> {
     let Some(txbody_start) = find_tag_start(tc_text, "txBody") else {
         return Vec::new();
     };
@@ -396,10 +754,36 @@ fn parse_txbody_paragraphs(tc_text: &str) -> Vec<Vec<RawTableRun>> {
         let Some(p_end) = find_tag_close(rest, p_start, "p") else {
             break;
         };
-        paragraphs.push(parse_runs(&rest[p_start..p_end]));
+        let p_text = &rest[p_start..p_end];
+        paragraphs.push(RawTableParagraph {
+            runs: parse_runs(p_text),
+            line_spacing_pct1000: p_pr_line_spacing_pct1000(p_text),
+            end_para_sz_centipt: find_tag_start(p_text, "endParaRPr")
+                .and_then(|start| extract_own_attr(p_text, start, "sz"))
+                .and_then(|v| v.parse().ok()),
+        });
         rest = &rest[p_end..];
     }
     paragraphs
+}
+
+/// `a:p/a:pPr/a:lnSpc/a:spcPct@val` — the paragraph's own percentage
+/// line spacing, in 1000ths of a percent.
+///
+/// Scoped to the `a:pPr` span so a `a:lnSpc` nested in something else
+/// inside the paragraph cannot be picked up, and deliberately blind to
+/// `a:lnSpc`'s other alternative (`a:spcPts`, an absolute point height):
+/// that one is recognized as present and left unmodelled rather than
+/// converted into a percentage it is not.
+fn p_pr_line_spacing_pct1000(p_text: &str) -> Option<i32> {
+    let ppr_start = find_tag_start(p_text, "pPr")?;
+    let ppr_end = find_tag_close(p_text, ppr_start, "pPr")?;
+    let span = &p_text[ppr_start..ppr_end];
+    let lnspc_start = find_tag_start(span, "lnSpc")?;
+    let lnspc_end = find_tag_close(span, lnspc_start, "lnSpc")?;
+    let lnspc = &span[lnspc_start..lnspc_end];
+    let pct_start = find_tag_start(lnspc, "spcPct")?;
+    extract_own_attr(lnspc, pct_start, "val")?.parse().ok()
 }
 
 /// `a:p/a:r*` — a run with no `a:t` at all contributes an empty-text
@@ -415,16 +799,115 @@ fn parse_runs(p_text: &str) -> Vec<RawTableRun> {
             break;
         };
         let r_text = &rest[r_start..r_end];
-        let sz_centipt = find_tag_start(r_text, "rPr")
-            .and_then(|rpr_start| extract_own_attr(r_text, rpr_start, "sz"))
+        let rpr_start = find_tag_start(r_text, "rPr");
+        let sz_centipt = rpr_start
+            .and_then(|start| extract_own_attr(r_text, start, "sz"))
             .and_then(|s| s.parse().ok());
+        let bold = rpr_start
+            .and_then(|start| extract_own_attr(r_text, start, "b"))
+            .and_then(|s| parse_xsd_bool(&s));
+        let italic = rpr_start
+            .and_then(|start| extract_own_attr(r_text, start, "i"))
+            .and_then(|s| parse_xsd_bool(&s));
+        let color = rpr_start.and_then(|start| rpr_direct_solid_fill(r_text, start));
+        let highlight = rpr_start.and_then(|start| rpr_direct_highlight(r_text, start));
         let text = find_tag_start(r_text, "t")
             .map(|t_start| element_text_in(r_text, t_start, "t"))
             .unwrap_or_default();
-        runs.push(RawTableRun { text, sz_centipt });
+        runs.push(RawTableRun {
+            text,
+            sz_centipt,
+            color,
+            bold,
+            italic,
+            highlight,
+        });
         rest = &rest[r_end..];
     }
     runs
+}
+
+/// `xsd:boolean`'s own four lexical forms. `None` for anything else —
+/// an unparseable attribute is "not authored", never a fabricated
+/// `false` (REL-REQ-5).
+fn parse_xsd_bool(v: &str) -> Option<bool> {
+    match v {
+        "1" | "true" => Some(true),
+        "0" | "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// A run's own glyph color: `a:rPr`'s **direct** `a:solidFill` child.
+///
+/// The direct-child walk is not fussiness — it is the same hazard
+/// [`tc_pr_direct_fill`]'s own doc comment describes one level up.
+/// `a:rPr` legally nests `a:ln`, `a:uFill`, `a:highlight` and
+/// `a:effectLst`, several of which carry a `a:solidFill` of their own; a
+/// span-wide `find_tag_start(rpr, "solidFill")` would paint an
+/// underline's or outline's color onto the glyphs.
+fn rpr_direct_solid_fill(r_text: &str, rpr_start: usize) -> Option<FillRef> {
+    let rpr_end = find_tag_close(r_text, rpr_start, "rPr")?;
+    let attrs_end = r_text[rpr_start..].find(['>', '/']).map(|p| p + rpr_start)?;
+    if r_text.as_bytes().get(attrs_end) == Some(&b'/') {
+        return None; // self-closing <a:rPr/>: no children at all
+    }
+    let mut pos = attrs_end + 1;
+    while pos < rpr_end {
+        let lt_rel = r_text[pos..rpr_end].find('<')?;
+        let start = pos + lt_rel;
+        if r_text.as_bytes().get(start + 1) == Some(&b'/') {
+            break; // a:rPr's own closing tag
+        }
+        let name_start = start + 1;
+        let name_end_rel =
+            r_text[name_start..rpr_end].find([' ', '\t', '\n', '\r', '/', '>'])?;
+        let name_end = name_start + name_end_rel;
+        let local = r_text[name_start..name_end]
+            .rsplit(':')
+            .next()
+            .unwrap_or(&r_text[name_start..name_end]);
+        let child_end = find_tag_close(r_text, start, local)?;
+        match local {
+            "solidFill" => return color_ref_in(&r_text[start..child_end]),
+            // Any other fill kind at this level is this run's own color
+            // choice too -- recognized, not resolved, and it must stop
+            // the scan rather than let a later nested `solidFill` win.
+            "noFill" | "gradFill" | "blipFill" | "pattFill" | "grpFill" => return None,
+            _ => {}
+        }
+        pos = child_end;
+    }
+    None
+}
+
+/// A run's own highlight color: `a:rPr`'s `a:highlight` child.
+///
+/// [`rpr_direct_solid_fill`]'s sibling, but a **plain scan of `a:rPr`'s
+/// own content span**, not that function's element-by-element direct-
+/// child walk — and the difference is principled, not a shortcut.
+/// `a:solidFill` needs the walk because several of `a:rPr`'s other legal
+/// children (`a:ln`, `a:uFill`, `a:effectLst`) nest an `a:solidFill` of
+/// their own, so a span-wide search would pick up an outline's or an
+/// underline's color. `a:highlight` has no such collision: ECMA only
+/// ever admits it as a direct child of a run-properties element
+/// (`a:rPr`/`a:defRPr`/`a:endParaRPr`), and none of `a:rPr`'s own
+/// children contains one, so the first `a:highlight` inside this
+/// `a:rPr`'s content is necessarily this run's own.
+///
+/// `None` for a self-closing `<a:rPr/>` (no children at all), an
+/// `a:rPr` with no `a:highlight`, or an `a:highlight` whose color choice
+/// does not parse.
+fn rpr_direct_highlight(r_text: &str, rpr_start: usize) -> Option<FillRef> {
+    let rpr_end = find_tag_close(r_text, rpr_start, "rPr")?;
+    let attrs_end = r_text[rpr_start..].find(['>', '/']).map(|p| p + rpr_start)?;
+    if r_text.as_bytes().get(attrs_end) == Some(&b'/') {
+        return None; // self-closing <a:rPr/>: no children at all
+    }
+    let inner = r_text.get(attrs_end + 1..rpr_end)?;
+    let hl_start = find_tag_start(inner, "highlight")?;
+    let hl_end = find_tag_close(inner, hl_start, "highlight")?;
+    color_ref_in(&inner[hl_start..hl_end])
 }
 
 /// The decoded character-data content of the leaf element opening at
@@ -565,7 +1048,7 @@ mod tests {
         assert_eq!(table.rows[1].height_emu, 370_840);
 
         let cell_text = |r: usize, c: usize| -> &str {
-            table.rows[r].cells[c].paragraphs[0][0].text.as_str()
+            table.rows[r].cells[c].paragraphs[0].runs[0].text.as_str()
         };
         assert_eq!(cell_text(0, 0), "Col head 1");
         assert_eq!(cell_text(0, 1), "Col head 2");
@@ -574,7 +1057,7 @@ mod tests {
 
         // No `a:rPr@sz` authored anywhere in the real fixture -- every run
         // must resolve `None`, not a fabricated size.
-        assert_eq!(table.rows[0].cells[0].paragraphs[0][0].sz_centipt, None);
+        assert_eq!(table.rows[0].cells[0].paragraphs[0].runs[0].sz_centipt, None);
 
         // The real fixture's own `a:tblPr firstRow="1" bandRow="1"` plus
         // its `a:tableStyleId` -- lastRow/firstCol/lastCol/bandCol are
@@ -737,7 +1220,7 @@ mod tests {
         let xml = br#"<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblGrid><a:gridCol w="100"/></a:tblGrid><a:tr h="50"><a:tc><a:txBody><a:p><a:r><a:rPr lang="en-US" sz="2400" b="1"/><a:t>Big</a:t></a:r></a:p></a:txBody></a:tc></a:tr></a:tbl></a:graphicData></a:graphic>"#;
         let bag = bag_with(xml);
         let table = table_in_graphic_frame_bag(&bag).unwrap();
-        let run = &table.rows[0].cells[0].paragraphs[0][0];
+        let run = &table.rows[0].cells[0].paragraphs[0].runs[0];
         assert_eq!(run.text, "Big");
         assert_eq!(run.sz_centipt, Some(2400));
     }
@@ -747,7 +1230,7 @@ mod tests {
         let xml = br#"<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblGrid><a:gridCol w="100"/></a:tblGrid><a:tr h="50"><a:tc><a:txBody><a:p><a:r><a:t>R&amp;D &lt;lab&gt;</a:t></a:r></a:p></a:txBody></a:tc></a:tr></a:tbl></a:graphicData></a:graphic>"#;
         let bag = bag_with(xml);
         let table = table_in_graphic_frame_bag(&bag).unwrap();
-        assert_eq!(table.rows[0].cells[0].paragraphs[0][0].text, "R&D <lab>");
+        assert_eq!(table.rows[0].cells[0].paragraphs[0].runs[0].text, "R&D <lab>");
     }
 
     #[test]
@@ -766,7 +1249,7 @@ mod tests {
         let table = table_in_graphic_frame_bag(&bag).unwrap();
         assert_eq!(table.col_widths_emu, vec![10, 20, 30]);
         assert_eq!(table.rows.len(), 2);
-        let text_at = |r: usize, c: usize| table.rows[r].cells[c].paragraphs[0][0].text.clone();
+        let text_at = |r: usize, c: usize| table.rows[r].cells[c].paragraphs[0].runs[0].text.clone();
         assert_eq!(text_at(0, 0), "A1");
         assert_eq!(text_at(0, 1), "B1");
         assert_eq!(text_at(0, 2), "C1");

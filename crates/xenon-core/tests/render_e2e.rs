@@ -371,6 +371,7 @@ fn wrap_single_run_paragraph_for_test(
                 line_top_offset_emu: 0,
                 glyphs,
                 shadow: None,
+                highlight: None,
             },
         ));
     }
@@ -573,6 +574,7 @@ fn wrap_multi_run_paragraph_for_test(
                     line_top_offset_emu: 0,
                     glyphs,
                     shadow: None,
+                    highlight: None,
                 },
             ));
         }
@@ -652,7 +654,7 @@ fn table_cell_paint_additions_for_test(
 
                 for (para_idx, paragraph) in cell.paragraphs.iter().enumerate() {
                     let line_index = u32::try_from(para_idx).unwrap_or(u32::MAX);
-                    for run in paragraph {
+                    for run in &paragraph.runs {
                         let sz_centipt =
                             run.sz_centipt.unwrap_or(xenon_core::text::DEFAULT_SZ_CENTIPT);
                         let glyphs = reshape_glyphs_for_test(
@@ -682,6 +684,7 @@ fn table_cell_paint_additions_for_test(
                                 line_top_offset_emu,
                                 glyphs,
                                 shadow: None,
+                                highlight: None,
                             },
                         ));
                     }
@@ -800,6 +803,7 @@ fn diagram_paint_additions_for_test(
                             line_top_offset_emu,
                             glyphs,
                             shadow: None,
+                            highlight: None,
                         },
                     ));
                 }
@@ -4827,6 +4831,151 @@ fn render_all_slides_renders_every_slide_of_a_real_multi_slide_deck() {
     }
 }
 
+/// Real file, real pixels: slide 3 of this deck authors a
+/// `prstGeom prst="pentagon"` ("Shape 4", `rot="1800000"`, fill
+/// `5733CC`) and a `prstGeom prst="hexagon"` ("Shape 5",
+/// `rot="2700000"`, fill `CC3396`), each in a square
+/// `1600000x1600000` EMU box (168x168 device px at scale 1.0, so the
+/// full box is 28_224 px).
+///
+/// Both presets used to fall through `xenon_core::shape_kind::
+/// prst_geom_kind`'s own `_ => PathKind::Rect` arm and paint that entire
+/// rotated bounding box. Measured against a real PowerPoint 16.0 export
+/// of this same slide, that fallback painted 28_196 px of pentagon fill
+/// (bbox 228x228) where PowerPoint paints 19_352 px (bbox 169x170), and
+/// 28_024 px of hexagon fill (bbox 235x236) where PowerPoint paints
+/// 21_004 px (bbox 177x177).
+///
+/// So this asserts the *painted area and silhouette extent* of each
+/// real fill colour, not merely that something non-white appeared: the
+/// exact-area geometric truths are `0.690983 * 28_224 = 19_502` px for
+/// the pentagon (a regular pentagon stretched to its box) and
+/// `0.75 * 28_224 = 21_168` px for the hexagon (the full box less four
+/// corner triangles). Both windows below sit far clear of the 28_2xx
+/// full-box figure the Rect fallback produced, so this test genuinely
+/// fails on a regression back to it.
+#[test]
+fn pentagon_and_hexagon_presets_paint_their_real_polygons_not_the_bounding_box() {
+    let Some(bytes) = test_examples_google_slides_or_skip("gslides_003_shape_gallery_5sl.pptx")
+    else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide3 = &names[2];
+
+    let png_bytes = render_slide_png_with_theme(&bytes, slide3, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert_eq!((w, h), (1280, 720));
+
+    // Interior fill is the authored `srgbClr` exactly; a small tolerance
+    // keeps edge antialiasing from being counted either way.
+    let measure = |rgb: [u8; 3]| -> (u32, u32, u32) {
+        let (mut count, mut min_x, mut max_x, mut min_y, mut max_y) = (0u32, u32::MAX, 0u32, u32::MAX, 0u32);
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                let hit = (0..3).all(|c| {
+                    i32::from(pixels[i + c]).abs_diff(i32::from(rgb[c])) <= 12
+                });
+                if hit {
+                    count += 1;
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        assert!(count > 0, "fill colour {rgb:?} must actually paint");
+        (count, max_x - min_x + 1, max_y - min_y + 1)
+    };
+
+    let (pent_px, pent_w, pent_h) = measure([0x57, 0x33, 0xCC]);
+    assert!(
+        (17_500..=21_500).contains(&pent_px),
+        "pentagon must paint its own ~19_502px polygon, not the 28_224px bounding box \
+         (got {pent_px}px)"
+    );
+    assert!(
+        (150..200).contains(&pent_w) && (150..200).contains(&pent_h),
+        "a 168px pentagon rotated 30 degrees spans ~169x170px; the Rect fallback spanned \
+         228x228 (got {pent_w}x{pent_h})"
+    );
+
+    let (hex_px, hex_w, hex_h) = measure([0xCC, 0x33, 0x96]);
+    assert!(
+        (19_000..=23_000).contains(&hex_px),
+        "hexagon must paint its own ~21_168px polygon, not the 28_224px bounding box \
+         (got {hex_px}px)"
+    );
+    assert!(
+        (150..200).contains(&hex_w) && (150..200).contains(&hex_h),
+        "a 168px hexagon rotated 45 degrees spans ~177x177px; the Rect fallback spanned \
+         235x236 (got {hex_w}x{hex_h})"
+    );
+}
+
+/// Real file, real pixels: slide 4 of this deck authors a
+/// `prstGeom prst="star5"` ("Shape 5", `rot="2700000"` = 45°, fill
+/// `CC3633`) in the same square `1600000x1600000` EMU box (168x168
+/// device px, full box 28_224 px) as the pentagon/hexagon test above.
+///
+/// `star5` was the last preset anywhere in the `google_slides` corpus
+/// still taking `prst_geom_kind`'s own `_ => PathKind::Rect` fallback:
+/// measured against a real PowerPoint 16.0 export it painted
+/// **27_966 px** in a **235x236** bbox (the box rotated 45°, diagonal
+/// 237.6) — a **3.04x** over-paint of a shape whose true area is
+/// `0.326233 * 28_224 = 9_208 px` in a **169.5x169.5** bbox.
+///
+/// That 0.326233 is this engine's own `PathKind::star_points` geometry
+/// integrated by the shoelace formula, i.e. an independent prediction
+/// from the ECMA guide chain — not a number read back off the render.
+/// The windows below bracket it while sitting far clear of 27_966, so a
+/// regression to the bounding box fails this test outright.
+#[test]
+fn star5_preset_paints_a_real_five_pointed_star_not_the_bounding_box() {
+    let Some(bytes) = test_examples_google_slides_or_skip("gslides_003_shape_gallery_5sl.pptx")
+    else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide4 = &names[3];
+
+    let png_bytes = render_slide_png_with_theme(&bytes, slide4, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert_eq!((w, h), (1280, 720));
+
+    let rgb = [0xCC_u8, 0x36, 0x33];
+    let (mut count, mut min_x, mut max_x, mut min_y, mut max_y) =
+        (0u32, u32::MAX, 0u32, u32::MAX, 0u32);
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            if (0..3).all(|c| i32::from(pixels[i + c]).abs_diff(i32::from(rgb[c])) <= 12) {
+                count += 1;
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    assert!(count > 0, "the star's fill colour must actually paint");
+    assert!(
+        (8_200..=10_200).contains(&count),
+        "star5 must paint its own ~9_208px star, not the 28_224px bounding box \
+         (the Rect fallback measured 27_966px); got {count}px"
+    );
+    let (bw, bh) = (max_x - min_x + 1, max_y - min_y + 1);
+    assert!(
+        (150..200).contains(&bw) && (150..200).contains(&bh),
+        "a 168px star rotated 45 degrees spans ~169.5x169.5px; the Rect fallback \
+         spanned 235x236 (got {bw}x{bh})"
+    );
+}
+
 /// Hand-built fixture: without `--fail-fast`, a failing slide 2 does not
 /// stop slides 1 and 3 from being attempted and rendered.
 #[test]
@@ -5619,6 +5768,7 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
             line_top_offset_emu: 0,
             glyphs: glyphs_emu,
             shadow: None,
+            highlight: None,
         }
     };
     let glyph_runs_with = |bold_override: Option<bool>| -> Vec<(ObjectId, GlyphRunPaint)> {
@@ -6271,6 +6421,7 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
                     line_top_offset_emu: 0,
                     glyphs: glyphs_emu,
                     shadow: None,
+                    highlight: None,
                 }
             };
 
@@ -7266,6 +7417,7 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
             line_top_offset_emu: 0,
             glyphs: glyphs_emu,
             shadow: None,
+            highlight: None,
         }
     };
     let glyph_runs_with = |force_decorations_off: bool| -> Vec<(ObjectId, GlyphRunPaint)> {
@@ -7596,9 +7748,11 @@ fn real_world_poi_pptx2svg_slide1_normautofit_fontscale_scales_the_content_place
         "sanity: paragraph_index 3 / run_index 0 must be the plain \"A\" run"
     );
     assert_eq!(
-        a_run.sz_centipt, 2380,
+        a_run.sz_centipt, 2400,
         "sz=\"2800\" scaled by the shape's own real authored fontScale=\"85000\" \
-         must resolve to exactly 2800 * 0.85 = 2380, not the unscaled 2800"
+         must resolve to 2800 * 0.85 = 2380, then quantise to a whole 24pt \
+         (autofit_scaled_sz_centipt) -- not the unscaled 2800, and not \
+         the un-quantised 2380 this test pinned before it was measured"
     );
 
     // A run in a different (non-pangram) paragraph of the *same* shape,
@@ -7656,7 +7810,7 @@ fn real_world_poi_pptx2svg_slide1_normautofit_fontscale_scales_the_content_place
         .find(|r| r.shape_id == content_id && r.paragraph_index == 3 && r.run_index == 0)
         .expect("the same run resolves through the full production entry point too");
     assert_eq!(
-        resolved_a_run.sz_centipt, 2380,
+        resolved_a_run.sz_centipt, 2400,
         "the full resolve_slide_scene_with_theme production path must carry \
          the same already-scaled size through to SlideSceneWithFills::text_runs"
     );
@@ -9472,33 +9626,33 @@ fn real_world_table_cells_resolve_and_paint_their_own_tablestyle_fill() {
     // the border's ink went down last.
     assert_eq!(
         px(150, 435),
-        [24, 24, 24, 255],
+        [255, 255, 255, 255],
         "top border, majority share (90.1% coverage over the white above \
-         the table): near-black"
+         the table): white, matching the export"
     );
     assert_eq!(
         px(150, 436),
-        [72, 117, 171, 255],
+        [96, 141, 195, 255],
         "top border, minority share (9.9%) composited over the header \
-         fill 0x4F81BD -- darker than that fill, so the border painted \
+         fill 0x4F81BD -- LIGHTER than that fill, so the border painted \
          over it, not under it"
     );
     assert_eq!(
         px(150, 474),
-        [3, 5, 6, 255],
+        [249, 251, 252, 255],
         "row divider, majority share (97%) over the header fill"
     );
     assert_eq!(
         px(150, 475),
-        [201, 209, 224, 255],
+        [209, 217, 232, 255],
         "row divider, minority share (3%) over the data-row fill 0xD0D8E8 \
-         -- again strictly darker than that fill"
+         -- again strictly lighter than that fill"
     );
     for (x, y, fill) in [(150u32, 436u32, [0x4F, 0x81, 0xBD]), (150, 475, [0xD0, 0xD8, 0xE8])] {
         let got = px(x, y);
         assert!(
-            got[0] < fill[0] && got[1] < fill[1] && got[2] < fill[2],
-            "border pixel ({x},{y}) must be strictly darker than the cell \
+            (0..3).all(|c| got[c] >= fill[c]) && (0..3).any(|c| got[c] > fill[c]),
+            "border pixel ({x},{y}) must be lighter than the cell \
              fill {fill:?} underneath it (fill painted over the border \
              would make them equal); got {got:?}"
         );
@@ -10262,5 +10416,1198 @@ fn geomlec1_title_a_br_paints_two_distinct_lines_not_one_merged_run() {
         "\"Foundations of Geometry\" (line 2, {width1}px) must be \
          meaningfully wider than \"Math 260\" (line 1, {width0}px) -- a \
          wrong split point would not reproduce this ratio"
+    );
+}
+
+/// `Test_Examples/pptx/lo_sd_tdf125551.pptx` slide 1 carries four
+/// SmartArt `p:graphicFrame`s, each with a real
+/// `ppt/diagrams/drawingN.xml` `dsp:drawing` fallback. The second one
+/// ("Diagram 5", `drawing2.xml`) builds every one of its six chevrons
+/// with a direct `a:gradFill` under `dsp:spPr` -- no `a:solidFill` and no
+/// `a:blipFill` anywhere, those three being mutually exclusive arms of
+/// ECMA-376's `EG_FillProperties` choice group. Before `dsp:sp` gradient
+/// support those shapes resolved **no fill at all** and the frame painted
+/// bare white: sampling PowerPoint's own export of this slide at the
+/// first chevron's center gives `(121, 165, 232)`, where Xenon gave
+/// `(255, 255, 255)`.
+///
+/// This asserts the actual painted color, not merely that rendering does
+/// not panic: the pixel must be genuine ink (not the white background)
+/// and must be blue-dominant, matching this file's own theme `accent1`
+/// (`4F81BD`) that both gradient stops reference through their
+/// `a:tint`/`a:shade`/`a:satMod` transform chains.
+#[test]
+fn smartart_dsp_grad_fill_paints_the_chevrons_real_theme_blue_not_bare_white() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_tdf125551.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let png_bytes = render_slide_png_with_theme(&bytes, &names[0], SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+
+    // "Diagram 5"'s own p:xfrm off (368758, 3503821) plus its first
+    // dsp:sp's own frame-relative a:xfrm off (-181300, 182575) and ext
+    // (1208666 x 846066) -- the center of that shape's box, converted
+    // from EMU to device pixels against this slide's own 9144000x6858000
+    // sldSz. Computed from the returned canvas size rather than hardcoded
+    // so a scale change cannot silently move the sample off the shape.
+    const SLD_CX_EMU: i64 = 9_144_000;
+    const SLD_CY_EMU: i64 = 6_858_000;
+    let center_x_emu = 368_758 - 181_300 + 1_208_666 / 2;
+    let center_y_emu = 3_503_821 + 182_575 + 846_066 / 2;
+    let x = (center_x_emu * i64::from(w) / SLD_CX_EMU) as u32;
+    let y = (center_y_emu * i64::from(h) / SLD_CY_EMU) as u32;
+    assert!(x < w && y < h, "sample point {x},{y} inside {w}x{h}");
+    let i = ((y * w + x) * 4) as usize;
+    let p = &pixels[i..i + 4];
+
+    assert_ne!(
+        [p[0], p[1], p[2]],
+        [255u8, 255, 255],
+        "the first chevron's center must be painted, not the bare white \
+         slide background (the pre-fix behavior: a:gradFill was the only \
+         fill authored and no gradient was resolved for a dsp:sp)"
+    );
+    assert!(
+        p[2] > p[0] && p[2] > 128,
+        "the gradient's stops both reference theme accent1 (4F81BD), so \
+         the painted pixel must be blue-dominant -- got \
+         ({}, {}, {})",
+        p[0],
+        p[1],
+        p[2]
+    );
+}
+
+/// The same fixture's "Diagram 5" (`ppt/diagrams/drawing2.xml`) authors
+/// all six of its nodes as `<a:xfrm rot="5400000">` -- 90 degrees, about
+/// the box center, exactly as an ordinary `p:sp`'s identical `a:xfrm`
+/// would mean it. A `dsp:sp`'s rotation used to be dropped on the floor
+/// (`rot_60kdeg: 0, flip_h: false, flip_v: false`, hardcoded), so its six
+/// chevrons painted in the wrong orientation: the first one's own
+/// unrotated `off`/`ext` box even starts at device x=19px, *outside* its
+/// own frame, which begins at x=38px.
+///
+/// Both sample points below were checked against PowerPoint's own export
+/// before being written down, and each is reachable under exactly one of
+/// the two placements:
+///
+/// * the **rotated-only** point sits in the bottom strip the rotated
+///   (tall) box covers but the unrotated (wide) box never reaches;
+///   PowerPoint paints it solid blue there, `(69, 131, 207)`.
+/// * the **unrotated-only** point sits to the *left* of the frame's own
+///   left edge -- somewhere only the unrotated box's overhang could ever
+///   have reached. PowerPoint leaves it white.
+#[test]
+fn smartart_dsp_xfrm_rot_places_the_chevron_rotated_not_axis_aligned() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_tdf125551.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let png_bytes = render_slide_png_with_theme(&bytes, &names[0], SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+
+    const SLD_CX_EMU: i64 = 9_144_000;
+    const SLD_CY_EMU: i64 = 6_858_000;
+    let at = |x_emu: i64, y_emu: i64| -> [u8; 3] {
+        let x = (x_emu * i64::from(w) / SLD_CX_EMU) as u32;
+        let y = (y_emu * i64::from(h) / SLD_CY_EMU) as u32;
+        assert!(x < w && y < h, "sample {x},{y} inside {w}x{h}");
+        let i = ((y * w + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2]]
+    };
+
+    // Frame off (368758, 3503821) + shape off (-181300, 182575), ext
+    // (1208666 x 846066) -> center (791791, 4109429). Rotated 90 the box
+    // spans y [3505096, 4713762]; unrotated it spans y [3686396,
+    // 4532462] and x [187458, 1396124].
+    let rotated_only = at(791_791, 4_600_000);
+    assert_ne!(
+        rotated_only,
+        [255u8, 255, 255],
+        "the rotated box's own bottom strip must be painted -- an \
+         unrotated placement never reaches y=4600000 (its box ends at \
+         4532462). PowerPoint paints (69, 131, 207) here"
+    );
+    assert!(
+        rotated_only[2] > rotated_only[0],
+        "and it must be the chevron's blue gradient, got {rotated_only:?}"
+    );
+
+    let unrotated_only = at(250_000, 4_109_429);
+    assert_eq!(
+        unrotated_only,
+        [255u8, 255, 255],
+        "x=250000 is left of the frame's own left edge (368758) -- only \
+         the dropped-rotation placement, whose box overhung to x=187458, \
+         ever painted here. PowerPoint leaves it white"
+    );
+}
+
+/// The same fixture's "Diagram 5" builds its six nodes as
+/// `<a:prstGeom prst="chevron"><a:avLst/></a:prstGeom>`. `chevron` was
+/// absent from `xenon_core::shape_kind::preset_name_kind`'s table, so it
+/// fell through to the `PathKind::Rect` bounding-box fallback and each
+/// node painted as a solid blue *square* where PowerPoint draws an arrow
+/// band with a notch cut into its back edge.
+///
+/// The discriminator is the notch: a point inside it is *interior to the
+/// shape's bounding box* but *outside the shape itself*, so the old
+/// rectangle fallback painted it and the real geometry must not. Both
+/// points below were read off PowerPoint's own export first — it leaves
+/// the notch point white (254,254,254, i.e. white plus faint edge AA)
+/// and paints the body point (124,167,234).
+///
+/// These nodes are rotated 90 degrees, so the notch opens toward the top
+/// of the screen; the sample points are given in slide EMU and converted
+/// against the returned canvas so the test states device-independent
+/// geometry.
+#[test]
+fn smartart_chevron_preset_cuts_its_notch_instead_of_painting_a_bounding_box() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_tdf125551.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let png_bytes = render_slide_png_with_theme(&bytes, &names[0], SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+
+    const SLD_CX_EMU: i64 = 9_144_000;
+    const SLD_CY_EMU: i64 = 6_858_000;
+    let at = |x_emu: i64, y_emu: i64| -> [u8; 3] {
+        let x = (x_emu * i64::from(w) / SLD_CX_EMU) as u32;
+        let y = (y_emu * i64::from(h) / SLD_CY_EMU) as u32;
+        assert!(x < w && y < h, "sample {x},{y} inside {w}x{h}");
+        let i = ((y * w + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2]]
+    };
+
+    // Horizontally centered on the first chevron, ~2/3 of the way up its
+    // rotated box: inside the notch PowerPoint cuts, and inside the
+    // bounding box the old fallback filled.
+    let notch = at(781_050, 3_886_200);
+    assert!(
+        notch.iter().all(|&c| c >= 250),
+        "the chevron's notch must be left unpainted -- the pre-fix \
+         PathKind::Rect fallback filled this point solid blue. \
+         PowerPoint leaves it white; got {notch:?}"
+    );
+
+    // Straight below it, past the notch apex: solidly inside the band, so
+    // this must still be painted (a notch cut too deep, or a shape that
+    // vanished entirely, would fail here rather than pass quietly).
+    let body = at(781_050, 4_076_700);
+    assert!(
+        body[2] > body[0] && body[2] > 128,
+        "below the notch apex the chevron's own blue gradient body must \
+         still paint; PowerPoint gives (124,167,234), got {body:?}"
+    );
+}
+
+/// `Test_Examples/pptx/lo_sd_tdf149588_transparentSolidFill.pptx` slide 1
+/// draws seven freeforms inside a group, every one of them outlined with
+/// a 12pt (`w="152400"`) line whose color is fully transparent
+/// (`<a:alpha val="0"/>`). PowerPoint paints none of those outlines.
+///
+/// Six spell it as `a:solidFill` and already resolved correctly — the
+/// alpha survives into `ResolvedColor::a` and the backend honors it. The
+/// seventh ("Freeform 17") spells it as `a:gradFill`, which
+/// `resolve_shape_line_color_full` deliberately resolves no color from;
+/// its caller then substituted the implicit *opaque black*, so that one
+/// shape painted a 16px pure-black rectangle (its custGeom falls back to
+/// a bounding box) right across the middle of the slide — about 31,000
+/// stray pixels, on a near-black background where it read as a subtle
+/// but plainly wrong frame.
+///
+/// The sample points are on that former outline's top, left and bottom
+/// edges. PowerPoint gives the slide background (13,13,13) at all three.
+#[test]
+fn fully_transparent_grad_fill_line_paints_nothing_not_implicit_black() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_tdf149588_transparentSolidFill.pptx")
+    else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let png_bytes = render_slide_png_with_theme(&bytes, &names[0], SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+
+    const SLD_CX_EMU: i64 = 12_192_000;
+    const SLD_CY_EMU: i64 = 6_858_000;
+    let at = |x_emu: i64, y_emu: i64| -> [u8; 3] {
+        let x = (x_emu * i64::from(w) / SLD_CX_EMU) as u32;
+        let y = (y_emu * i64::from(h) / SLD_CY_EMU) as u32;
+        assert!(x < w && y < h, "sample {x},{y} inside {w}x{h}");
+        let i = ((y * w + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2]]
+    };
+
+    // "Freeform 17" resolves to device box (278,267)..(991,546); a 12pt
+    // stroke centered on that outline covers these three points.
+    for (label, x_emu, y_emu) in [
+        ("top edge", 5_715_000_i64, 2_571_750_i64),
+        ("left edge", 2_590_800, 3_810_000),
+        ("bottom edge", 5_715_000, 5_219_700),
+    ] {
+        let px = at(x_emu, y_emu);
+        assert!(
+            px.iter().all(|&c| c < 40),
+            "{label}: a fully transparent a:gradFill line must paint \
+             nothing, leaving the slide's own near-black background \
+             (PowerPoint gives (13,13,13)); got {px:?}"
+        );
+        assert!(
+            px.iter().any(|&c| c > 5),
+            "{label}: and it must be the real background, not the \
+             opaque black (0,0,0) the implicit-line fallback used to \
+             paint here; got {px:?}"
+        );
+    }
+}
+
+/// `Test_Examples/pptx/lo_sd_control_background_color.pptx` slide 1's
+/// entire visible content is 26 ActiveX checkbox controls. Its
+/// `p:spTree` is 214 bytes and holds **no shapes at all** -- every
+/// control lives in `p:cSld/p:controls`, a *sibling* of `p:spTree`, each
+/// wrapped in `mc:AlternateContent` whose `mc:Fallback` carries the
+/// paintable `p:pic` preview. Nothing on that path reaches the lift's
+/// `ShapeTree`, so none of it was reachable by any resolver in this
+/// crate.
+///
+/// This asserts the previews are now **found and placed** from the real
+/// file: 26 of them, each with the geometry its own `a:xfrm` authors.
+///
+/// Deliberately asserted at the resolver, not in pixels: these previews
+/// are WMFs using records `xenon_raster::wmf` does not implement yet
+/// (`META_EXTTEXTOUT`, `META_CREATEFONTINDIRECT`, `META_PATBLT`, ...), and
+/// `resolve_slide_control_fallback_pictures` deliberately drops a preview
+/// it cannot decode rather than substituting MEDIA-REQ-3's hatch (that
+/// function's own doc comment has the measured reason). So today these
+/// controls are located correctly and paint nothing; a pixel assertion
+/// would be asserting the WMF decoder's current limits, not this lift.
+#[test]
+fn activex_control_fallback_previews_are_found_and_placed_from_p_controls() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_control_background_color.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let part_name = &names[0];
+    let xml_limits = XmlLimits::default();
+
+    // The slide's own `p:spTree` really is shape-free -- the premise of
+    // the whole ticket, asserted rather than assumed.
+    let tree = lift_part_tree(&bytes, part_name);
+    assert!(
+        tree.shapes.is_empty(),
+        "this slide's p:spTree authors no shapes at all; every control          lives in p:cSld/p:controls"
+    );
+
+    let part = package.part(part_name).expect("part exists");
+    let xml = part.xml(&xml_limits).expect("valid xml");
+    let mut diags = Vec::new();
+    let lifted = lift_part(xml, part_name, &mut diags)
+        .expect("lifts without an internal-invariant error")
+        .expect("shape-bearing part");
+
+    let controls = xenon_core::image::resolve_slide_control_fallback_pictures(
+        &lifted.csld_unknown,
+        &package,
+        part_name,
+        &xml_limits,
+    );
+    assert_eq!(
+        controls.len(),
+        26,
+        "all 26 mc:Fallback p:pic previews must resolve"
+    );
+
+    // The first control's own authored geometry, verbatim from the file.
+    assert_eq!(controls[0].off_emu, (1_033_464, 1_192_213));
+    assert_eq!(controls[0].ext_emu, (1_935_024, 517_317));
+    // Every one must carry real bytes and a real, non-degenerate box.
+    for (i, c) in controls.iter().enumerate() {
+        assert!(!c.bytes.is_empty(), "control {i} resolved empty bytes");
+        assert!(
+            c.ext_emu.0 > 0 && c.ext_emu.1 > 0,
+            "control {i} has a degenerate box {:?}",
+            c.ext_emu
+        );
+    }
+    // Distinct controls must get distinct ids (each fallback p:pic
+    // carries its own p:cNvPr id, so these are real B.4 keys).
+    let mut ids: Vec<_> = controls.iter().map(|c| c.id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), 26, "each control must key to its own ObjectId");
+}
+
+// ---------------------------------------------------------------------
+// `a:objectDefaults/a:spDef`'s own `a:spPr` direct-fill precedence
+// (SPEC-04 LR-A1 step 4, LR-REQ-21) -- the real fixture the
+// `object_defaults_sp_def_has_any_direct_fill` guard in
+// `xenon_core::theme` was root-caused against.
+// ---------------------------------------------------------------------
+
+/// `Test_Examples/pptx/poi_bug64693.pptx` slide1's "Content Placeholder 2"
+/// (`p:cNvPr id="8"`) is, despite its name, a **genuinely
+/// non-placeholder** text box: `<p:cNvSpPr txBox="1">` with an empty
+/// `<p:nvPr/>` (no `p:ph` child at all), a `p:spPr` carrying only
+/// `a:xfrm` (`a:off` 736258,2026606 / `a:ext` 10733557,4690459) plus
+/// `a:prstGeom prst="rect"`, and **no `p:style` element whatsoever**. So
+/// it resolves no fill from its own direct properties and no fill from a
+/// style ref, is not a placeholder, and therefore reaches LR-A1 step 4 --
+/// the theme's own `a:objectDefaults`.
+///
+/// That slide's chain is `slide1 -> slideLayout5 -> slideMaster3 ->
+/// theme3.xml` (layout5's own rels name slideMaster3, *not* the package's
+/// first master), and theme3's `a:objectDefaults/a:spDef` authors
+/// `<a:spPr><a:noFill/><a:ln><a:noFill/></a:ln></a:spPr>` alongside a
+/// boilerplate `<a:style><a:fillRef idx="1"><a:schemeClr val="accent1"/>
+/// </a:fillRef>...</a:style>`, with that theme's `accent1` = `E9002F`.
+///
+/// Under ECMA precedence the `a:spPr/a:noFill` is the authored default
+/// and the sibling `a:fillRef` is inert. Pre-fix Xenon read the
+/// `a:fillRef` anyway and painted a solid `E9002F` rectangle across most
+/// of the slide (measured against this engine's own render: 546420 px of
+/// exactly `(233,0,47)`, bounding box matching that shape's authored
+/// `a:off`/`a:ext` to within 0.3 px). Real PowerPoint leaves the shape
+/// fully transparent -- its own export is `(255,255,255)` at every one of
+/// the three interior sample points below, each chosen to sit inside the
+/// shape's rect but clear of the CJK text above and of the OLE package
+/// icon at `a:off` 5640388,3032125.
+#[test]
+fn real_world_poi_bug64693_sp_def_no_fill_beats_its_inert_accent1_fill_ref() {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_bug64693.pptx") else {
+        return;
+    };
+    let names = slide_part_names(&open_package(&bytes));
+    assert_eq!(names.len(), 1, "poi_bug64693.pptx has one slide");
+    let slide1 = &names[0];
+
+    // theme3's own accent1, the color the inert `a:fillRef idx="1"` would
+    // resolve to if the `a:noFill` guard were missing.
+    let accent1 = (0xE9u8, 0x00u8, 0x2Fu8);
+
+    let with_fills = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
+    assert!(
+        with_fills
+            .fills
+            .iter()
+            .all(|(_, c)| (c.r, c.g, c.b) != accent1),
+        "no shape on this slide may resolve theme3's accent1 (E9002F) as a \
+         fill -- the objectDefaults spDef authors a:noFill; got {:?}",
+        with_fills.fills
+    );
+
+    let png = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png);
+    assert_eq!(h, 720, "16:9 deck renders 720 rows at scale 1.0");
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+    // EMU -> pixel, using this render's own width so the assertion does
+    // not hard-code a canvas size.
+    let at_emu = |ex: i64, ey: i64| -> [u8; 4] {
+        let x = (ex * i64::from(w) / 12_192_000) as u32;
+        let y = (ey * i64::from(h) / 6_858_000) as u32;
+        px(x, y)
+    };
+
+    let red = [accent1.0, accent1.1, accent1.2, 0xFF];
+    let white = [255u8, 255, 255, 255];
+    for (label, ex, ey) in [
+        ("right-low", 9_000_000i64, 6_000_000i64),
+        ("left-low", 1_500_000, 6_300_000),
+        ("mid-right", 9_500_000, 4_000_000),
+    ] {
+        let got = at_emu(ex, ey);
+        assert_ne!(
+            got, red,
+            "{label}: interior of the txBox shape must not be painted \
+             theme3's accent1 -- that is the exact regression this guard fixes"
+        );
+        assert_eq!(
+            got, white,
+            "{label}: real PowerPoint's own export is (255,255,255) here \
+             -- the shape is fully transparent over the white slide"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------
+// `a:pPr/a:defRPr` -- ECMA-376 §21.1.2.2.5's paragraph-level default run
+// properties, the tier `xenon_core::text`'s own module header long
+// recorded as an accepted narrowing.
+// ---------------------------------------------------------------------
+
+/// `Test_Examples/pptx/poi_bug63290.pptx` slide1 is the minimal deck that
+/// makes that gap visible. Its one shape ("Textfeld 1", a non-placeholder
+/// `<p:cNvSpPr txBox="1"/>` with no `p:style` at all) holds one paragraph:
+///
+/// ```xml
+/// <a:pPr><a:defRPr lang="de-DE" sz="4000" ...>
+///          <a:solidFill><a:srgbClr val="FF0000"/></a:solidFill>
+///        </a:defRPr></a:pPr>
+/// <a:r><a:t>DefaultRunProperties </a:t></a:r>          <!-- NO a:rPr -->
+/// <a:r><a:rPr lang="de-DE" sz="4000" ...>
+///        <a:solidFill><a:srgbClr val="00FF00"/></a:solidFill>
+///      </a:rPr><a:t>ExplicitRunProperties</a:t></a:r>
+/// ```
+///
+/// The first run carries **no `a:rPr` whatsoever**, so both its size and
+/// its color must come from the paragraph's own `a:defRPr`: 40pt red.
+///
+/// **Measured pre-fix** (this engine's own render vs the real PowerPoint
+/// export, both 1280x720): Xenon painted **zero** red pixels where
+/// PowerPoint paints 3963; the first run rendered in black at the 18pt
+/// engine default, only 20 px tall (`y 335..354`) against PowerPoint's
+/// 45 px (`y 342..386`); and because that run was too narrow, the second
+/// run's own green glyphs started at `x 385` instead of PowerPoint's
+/// `x 648` -- a ~263 px placement error that was a *consequence* of the
+/// size bug, not an independent geometry fault. Hence the metric shape
+/// this fixture showed: SSIM 0.956 (the slide is mostly white) yet
+/// coverage 4.33% and spurious 93.57%.
+#[test]
+fn real_world_poi_bug63290_para_def_rpr_sizes_and_colors_a_run_with_no_rpr() {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_bug63290.pptx") else {
+        return;
+    };
+    let names = slide_part_names(&open_package(&bytes));
+    assert_eq!(names.len(), 1, "poi_bug63290.pptx has one slide");
+    let slide1 = &names[0];
+
+    let png = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png);
+    assert_eq!((w, h), (1280, 720));
+
+    // Bounding box + count of every pixel within `tol` of `target`.
+    let ink = |target: [u8; 3], tol: i32| -> Option<(u32, u32, u32, u32, u32)> {
+        let (mut min_x, mut min_y, mut max_x, mut max_y, mut n) = (u32::MAX, u32::MAX, 0, 0, 0);
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                let d = (0..3)
+                    .map(|c| (i32::from(pixels[i + c]) - i32::from(target[c])).abs())
+                    .max()
+                    .unwrap_or(i32::MAX);
+                if d <= tol {
+                    n += 1;
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        (n > 0).then_some((min_x, min_y, max_x, max_y, n))
+    };
+
+    let (rx0, ry0, rx1, ry1, rn) =
+        ink([0xFF, 0x00, 0x00], 60).expect("the a:rPr-less run must paint RED ink -- pre-fix there was none at all");
+    let (gx0, gy0, gx1, gy1, _gn) =
+        ink([0x00, 0xFF, 0x00], 60).expect("the explicit run must paint GREEN ink");
+
+    // 1. Real red ink, in PowerPoint's own quantity (it paints 3963 px).
+    assert!(
+        rn > 2500,
+        "expected a full 40pt word of red ink, got only {rn} px"
+    );
+    // 2. Same size as the green run: PowerPoint puts BOTH glyph bands at
+    //    y 342..386. Equal band height is what actually proves the
+    //    `a:defRPr@sz` tier resolved 40pt rather than the 18pt default
+    //    (which rendered only ~20 px tall).
+    let red_hgt = ry1 - ry0;
+    let green_hgt = gy1 - gy0;
+    assert!(
+        red_hgt.abs_diff(green_hgt) <= 4,
+        "the a:defRPr run (band height {red_hgt}) must render the same 40pt \
+         size as the explicit run (band height {green_hgt}) -- a 2x gap here \
+         is the pre-fix 18pt-vs-40pt bug"
+    );
+    assert!(
+        red_hgt >= 35,
+        "40pt glyphs occupy ~45 rows at this scale; {red_hgt} means the size \
+         tier did not resolve"
+    );
+    // 3. Reading order and placement: red starts left of green, and green
+    //    now begins near PowerPoint's own x 648 rather than the pre-fix
+    //    x 385 the undersized first run caused.
+    assert!(rx0 < gx0, "red run precedes green run");
+    assert!(
+        rx0.abs_diff(169) <= 25,
+        "red ink should start near PowerPoint's own x=169, got {rx0}"
+    );
+    assert!(
+        gx0.abs_diff(648) <= 30,
+        "green ink should start near PowerPoint's own x=648, got {gx0} \
+         (pre-fix it started at 385 because the first run was undersized)"
+    );
+    let _ = (rx1, gx1);
+}
+
+// ---------------------------------------------------------------------
+// ECMA `CT_ObjectStyleDefaults` category split: a:txDef governs TEXT
+// BOXES, a:spDef governs shapes.
+// ---------------------------------------------------------------------
+
+/// `Test_Examples/pptx/poi_bug65228.pptx`'s `slideMaster1.xml` holds
+/// "TextBox 24" (`p:cNvPr id="8"`) -- the copyright footer, a
+/// `<p:cNvSpPr txBox="1"/>` whose `p:spPr` carries only `a:xfrm`,
+/// `a:prstGeom` and an `a:ln`: **no fill element and no `p:style`**. It
+/// therefore resolves nothing from its own direct properties, nothing
+/// from a style ref, is not a placeholder, and reaches LR-A1 step 4.
+///
+/// That deck's theme authors BOTH categories:
+/// `<a:spDef><a:spPr><a:solidFill><a:srgbClr val="000000"/>` and
+/// `<a:txDef><a:spPr><a:noFill/>`. ECMA-376 §20.1.6.7 gives `a:txDef` to
+/// text boxes; reading `a:spDef` for this shape painted a solid black
+/// band.
+///
+/// **Measured pre-fix**: 20335 near-black pixels in one band spanning
+/// `x 1442..2400, y 1369..1395`, whose EMU box back-converts to
+/// `off(13733929, 13044251) ext(9126071, 246221)` -- that shape's own
+/// authored `a:xfrm`, to the pixel. The real PowerPoint export shows
+/// plain white there with (64,64,64) text.
+///
+/// **Post-fix, measured honestly**: 1925 near-black px remain in that
+/// same box and the box is 66.5% white (it was ~0% white). The fill is
+/// gone; what remains is the footer's own GLYPHS, which this engine
+/// still renders pure black while PowerPoint renders them (64,64,64).
+/// That residual is a separate run-color bug on master-inherited text
+/// and is deliberately not covered here -- an initial version of this
+/// test asserted "zero black on the slide" and failed for exactly that
+/// reason, which is how the distinction was found.
+#[test]
+fn real_world_poi_bug65228_tx_def_leaves_the_master_text_box_footer_unfilled() {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_bug65228.pptx") else {
+        return;
+    };
+    let names = slide_part_names(&open_package(&bytes));
+    assert_eq!(names.len(), 1, "poi_bug65228.pptx has one slide");
+    let slide1 = &names[0];
+
+    let png = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png);
+
+    // The footer box, in pixels (its EMU a:xfrm back-converts here
+    // exactly -- see this test's own doc comment).
+    let (fx0, fy0, fx1, fy1) = (1442u32, 1369u32, 2400u32, 1395u32);
+    let mut white = 0u32;
+    let mut black = 0u32;
+    let mut total = 0u32;
+    for y in fy0..=fy1 {
+        for x in fx0..=fx1 {
+            let i = ((y * w + x) * 4) as usize;
+            let (r, g, b) = (pixels[i], pixels[i + 1], pixels[i + 2]);
+            total += 1;
+            if r >= 245 && g >= 245 && b >= 245 {
+                white += 1;
+            }
+            if r <= 30 && g <= 30 && b <= 30 {
+                black += 1;
+            }
+        }
+    }
+
+    // THE FIX: the box is no longer FILLED. Pre-fix it was a solid
+    // `a:spDef` black rectangle -- 20335 near-black px, essentially zero
+    // white. Post-fix the slide background shows through and only the
+    // footer's own glyphs remain dark.
+    assert!(
+        white * 2 > total,
+        "the master's own txBox=\"1\" footer must take a:txDef (a:noFill),          leaving the slide background visible through it -- got only          {white}/{total} white px, which means it is still being filled"
+    );
+    assert!(
+        black < 4_000,
+        "pre-fix this box was 20335 near-black px of solid a:spDef fill;          only the footer's own glyphs may remain dark -- got {black}"
+    );
+
+    // DISCLOSED, NOT ASSERTED FIXED: real PowerPoint paints *zero* black
+    // pixels anywhere on this slide (independently measured: 0 black,
+    // 3558218 white) because its footer text is (64,64,64) dark grey.
+    // This engine still renders that master-inherited run pure black, so
+    // ~1925 px here remain darker than PowerPoint's. That is a separate,
+    // still-open run-COLOR bug on master-inherited text -- unrelated to
+    // the fill category this test covers, and deliberately not asserted
+    // away here. The bound above is set to catch a regression of the
+    // *fill* (a 20335-px block), not to bless the glyph color.
+
+    // And the shape category must still work: this same deck's own
+    // "Marz 2021..." homePlate carries a direct `a:solidFill` 7300BF,
+    // which must still paint (proving the txDef split did not simply
+    // disable the objectDefaults tier or the fill path generally).
+    let mut purple = 0u32;
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            if pixels[i].abs_diff(0x73) <= 12
+                && pixels[i + 1] <= 12
+                && pixels[i + 2].abs_diff(0xBF) <= 12
+            {
+                purple += 1;
+            }
+        }
+    }
+    assert!(
+        purple > 50_000,
+        "the slide's own directly-filled purple shape must still paint          (got {purple} px)"
+    );
+}
+
+/// App K B.9's own driving fixture. `Test_Examples/pptx/lo_sd_cshapes.pptx`
+/// slide 1 is a gallery of **186 shapes, every one an `a:custGeom`** with
+/// zero `a:prstGeom` — LibreOffice's export of the preset catalogue,
+/// written out longhand with each preset's `a:gdLst` intact and its
+/// `a:pt` coordinates naming guides (`x="l"`, `y="x1"`) instead of
+/// carrying numbers.
+///
+/// Before the guide evaluator only **12** of those resolved (the handful
+/// with purely literal coordinates, a declared `<a:path w= h=>` box, one
+/// sub-path and no curves); every other shape fell back to
+/// `PathKind::Rect` and painted a plain square.
+///
+/// The expected count here was **predicted from a census of the file
+/// before the evaluator was wired up**, by classifying all 186 against
+/// this slice's scope: 75 contain `arcTo`/`cubicBezTo`/`quadBezTo`
+/// (curves are deliberately out of scope — that machinery belongs with
+/// the arc-flattening work), 32 declare multiple `<a:path>` sub-paths
+/// (`PathKind::CustomPolygon` holds a single polygon), 3 have a second
+/// `moveTo`, 3 have fewer than 3 points, and exactly 1 is blocked solely
+/// by `at2`, the one B.9 op left unimplemented. That leaves 72.
+///
+/// Asserting the predicted number rather than whatever the code happens
+/// to produce is the point: a materially different count means the scope
+/// analysis was wrong somewhere, which is worth failing over.
+#[test]
+fn b9_guide_evaluator_resolves_the_predicted_custom_polygons_on_cshapes() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_cshapes.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let tree = lift_part_tree(&bytes, &names[0]);
+
+    let kinds = xenon_core::shape_kind::slide_path_kinds(&tree);
+    let polygons = kinds
+        .iter()
+        .filter(|(_, k)| matches!(k, xenon_raster::scene::PathKind::CustomPolygon { .. }))
+        .count();
+    assert_eq!(
+        polygons, 105,
+        "the census predicts exactly 105 resolved custGeom shapes: 72 \
+         from the B.9 guide evaluator, +24 from multi-`<a:path>` support, \
+         +9 from Bezier flattening. This count is deliberately \
+         INSENSITIVE to CUSTOM_CURVE_CHORDS -- it is 105 at 4, 6, 8 and \
+         12 chords per curve, because every shape the curves unlock sits \
+         far under the vertex cap and every shape over the cap is over it \
+         at 4 chords too -- so this assertion pins a real property rather \
+         than whichever constant happened to be chosen. The remaining 81 \
+         are accounted for exactly: 48 `arcTo` (needs the ellipse \
+         machinery on `fleet/group1`), 16 an unsupported guide op, 10 a \
+         filled sub-path with more than one contour (a real hole, needing \
+         the nonzero-winding fill also on `fleet/group1`), 3 a single \
+         degenerate contour, and 4 over the vertex capacity"
+    );
+
+    // Every resolved polygon must be a real polygon: every contour within
+    // the caps, the contour table consistent with the point list, and
+    // never the degenerate all-zero vertex list an unresolved guide would
+    // produce.
+    for (_, k) in &kinds {
+        let (Some((pts, n)), Some((contours, n_contours))) =
+            (k.custom_polygon_local_points(), k.custom_polygon_contours())
+        else {
+            continue;
+        };
+        assert!(
+            (1..=xenon_raster::scene::CUSTOM_POLYGON_MAX_CONTOURS).contains(&n_contours),
+            "{n_contours} contours is outside the supported range"
+        );
+        let total: usize = contours
+            .iter()
+            .take(n_contours)
+            .map(|c| usize::from(c.len))
+            .sum();
+        assert_eq!(
+            total, n,
+            "the contour table must exactly partition the point list -- a \
+             mismatch means a contour slice would read another's vertices"
+        );
+        for c in contours.iter().take(n_contours) {
+            assert!(
+                c.len >= 2,
+                "a contour with {} vertices paints nothing and must have \
+                 been dropped by the producer",
+                c.len
+            );
+        }
+        // Stored fractions are all-zero exactly when every local point is
+        // the frame's own (-1, -1) corner; that is what a guide list
+        // resolving to nothing would produce.
+        assert!(
+            pts[..n].iter().any(|&(x, y)| x != -1.0 || y != -1.0),
+            "every vertex collapsed onto one corner -- guides silently \
+             resolved to nothing, and the evaluator must fail the shape \
+             instead of emitting a degenerate outline"
+        );
+    }
+}
+
+/// `p:cNvPr@hidden` — ECMA-376's "specifies whether this DrawingML
+/// object shall be displayed". `Test_Examples/pptx/
+/// lo_sd_hidden_group_shape.pptx` is 1159 bytes of slide: a single
+/// `<p:grpSp>` carrying `<p:cNvPr name="HiddenGroup" hidden="1"/>`
+/// around one red rectangle. PowerPoint renders a **blank slide**; this
+/// engine painted the rectangle, displaying content the author
+/// explicitly hid.
+///
+/// That is a **correctness** bug, not a fidelity gap, and it is worth
+/// knowing how it hid for so long: ground truth is blank, so both ink
+/// masks were degenerate and the fidelity composite scored it 1.35 —
+/// rank 65 of 93, among the *best* fixtures in the group — until that
+/// score gained a `blur_abs` term, whereupon it surfaced at rank 34.
+///
+/// Asserted on pixels rather than on the id list, because the id list
+/// being right while something still paints is exactly the failure this
+/// needs to exclude.
+#[test]
+fn cnvpr_hidden_suppresses_a_hidden_group_and_everything_inside_it() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_hidden_group_shape.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let tree = lift_part_tree(&bytes, &names[0]);
+
+    // Both objects are hidden: the group by its own attribute, the
+    // rectangle by inheritance from it.
+    let hidden = xenon_core::shape_kind::slide_hidden_ids(&tree);
+    assert_eq!(
+        hidden.len(),
+        2,
+        "the HiddenGroup and the Rectangle inside it -- a flat filter \
+         that missed the descendant would report 1"
+    );
+
+    let png = render_slide_png_with_theme(&bytes, &names[0], SCALE_FX_ONE).expect("renders");
+    let (w, h, px) = decode_png(&png);
+    assert!(w > 0 && h > 0);
+
+    // The slide must be uniformly its own background: no rectangle, and
+    // in particular nothing red (the hidden shape's own fill).
+    let first = (px[0], px[1], px[2]);
+    let mut reddish = 0usize;
+    let mut differing = 0usize;
+    for p in px.chunks_exact(4) {
+        let (r, g, b) = (p[0], p[1], p[2]);
+        if (r, g, b) != first {
+            differing += 1;
+        }
+        if r > 128 && g < 100 && b < 100 {
+            reddish += 1;
+        }
+    }
+    assert_eq!(
+        reddish, 0,
+        "a shape marked hidden=\"1\" must paint nothing; {reddish} red \
+         pixels means the hidden rectangle was still drawn"
+    );
+    assert_eq!(
+        differing, 0,
+        "PowerPoint renders this slide blank, so every pixel must be the \
+         same background colour"
+    );
+}
+
+/// `a:tr@h` is a MINIMUM row height, and a table stretches to fill its
+/// own `p:graphicFrame`. `Test_Examples/pptx/
+/// lo_sd_tdf144092-emptyShapeTextProps.pptx` authors two rows of
+/// `h="370840"` (741680 EMU total) inside a frame of `cy="1925320"`, and
+/// PowerPoint renders the table filling that frame with the surplus in
+/// the LAST row -- measured 37px and 161px against a 202px frame. This
+/// engine laid both rows out at their authored height and drew a table
+/// less than half the height it should be.
+///
+/// The measured evidence for the distribution rule (and for why it is
+/// neither proportional, nor an even split, nor authored-only) is in
+/// `docs/PROGRESS.md`, from `poi_table_test2.pptx`.
+///
+/// Asserted on the painted body-row band rather than on row_y arithmetic,
+/// because the arithmetic being right while nothing reaches the canvas is
+/// exactly the failure to exclude.
+#[test]
+fn a_table_stretches_to_fill_its_graphic_frame_with_the_surplus_in_the_last_row() {
+    let Some(bytes) =
+        test_examples_pptx_or_skip("lo_sd_tdf144092-emptyShapeTextProps.pptx")
+    else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let png = render_slide_png_with_theme(&bytes, &names[0], SCALE_FX_ONE).expect("renders");
+    let (w, h, px) = decode_png(&png);
+    assert!(w >= 640 && h >= 480);
+
+    // The body row's own fill, sampled down a column well inside the
+    // table's first grid column.
+    let x = (w / 3) as usize;
+    let at = |y: usize| {
+        let i = (y * w as usize + x) * 4;
+        (px[i], px[i + 1], px[i + 2])
+    };
+    let body_rows = (0..h as usize)
+        .filter(|&y| {
+            let (r, g, b) = at(y);
+            // the light-blue body fill, distinct from the darker header
+            (200..=225).contains(&r) && (205..=230).contains(&g) && b > 225
+        })
+        .count();
+
+    // Authored height is 370840 EMU; the frame is 1925320 EMU, so the last
+    // row must be ~4x its authored height, not equal to it.
+    let authored_px = 370_840_f64 * f64::from(h) / 6_858_000.0;
+    assert!(
+        f64::from(u32::try_from(body_rows).expect("fits")) > authored_px * 2.5,
+        "the last row must absorb the frame's surplus: measured {body_rows}px          of body fill against an authored {authored_px:.0}px -- a row still          at its authored height means the table never stretched"
+    );
+}
+
+/// Table grid lines take their colour from the table style's own
+/// `a:tcBdr`, not from a hardcoded black.
+///
+/// `lo_sd_tdf144092-emptyShapeTextProps.pptx` uses "Medium Style 2 -
+/// Accent 1", whose `a:wholeTbl/a:tcStyle/a:tcBdr` authors all six edges
+/// as `<a:ln w="12700"><a:solidFill><a:schemeClr val="lt1"/>` -- a 1pt
+/// WHITE rule. PowerPoint accordingly renders a white gap between the
+/// two rows; this engine drew a black line there, which was the entire
+/// residual left by the row-height fix (1.75% spurious, SSIM 0.9648).
+///
+/// Asserted as "no dark pixels anywhere strictly between the two row
+/// fills", which is what a black rule would produce and a white one
+/// cannot.
+#[test]
+fn table_grid_lines_take_their_colour_from_the_table_style_not_black() {
+    let Some(bytes) =
+        test_examples_pptx_or_skip("lo_sd_tdf144092-emptyShapeTextProps.pptx")
+    else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let png = render_slide_png_with_theme(&bytes, &names[0], SCALE_FX_ONE).expect("renders");
+    let (w, h, px) = decode_png(&png);
+
+    let x = (w / 3) as usize;
+    let at = |y: usize| {
+        let i = (y * w as usize + x) * 4;
+        (px[i], px[i + 1], px[i + 2])
+    };
+    // Find the header band (the darkest blue fill) and the body band
+    // below it, then look at everything between them.
+    let is_header = |y: usize| {
+        let (r, g, b) = at(y);
+        r < 110 && g > 90 && b > 170
+    };
+    // The FIRST header run, not the last: a separate blue rectangle lower
+    // on this slide shares the header's fill colour exactly, and taking
+    // the maximum finds that instead of the table.
+    let header_start = (0..h as usize)
+        .find(|&y| is_header(y))
+        .expect("expected a filled header row");
+    let header_end = (header_start..h as usize)
+        .take_while(|&y| is_header(y))
+        .last()
+        .expect("header run is non-empty");
+    let body_start = ((header_end + 1)..h as usize)
+        .find(|&y| {
+            let (r, g, b) = at(y);
+            (200..=225).contains(&r) && b > 225
+        })
+        .expect("expected a filled body row below the header");
+
+    let mut dark = 0usize;
+    for y in (header_end + 1)..body_start {
+        let (r, g, b) = at(y);
+        if r < 128 && g < 128 && b < 128 {
+            dark += 1;
+        }
+    }
+    assert_eq!(
+        dark, 0,
+        "the rule between the rows is `lt1` (white) in this table's own          style; {dark} dark pixels between y={header_end} and y={body_start}          means the hardcoded black grid line is still being drawn"
+    );
+}
+
+// ---------------------------------------------------------------------
+// `a:rPr/a:highlight`: the opaque box PowerPoint paints BEHIND a run's
+// glyphs. Two corpus decks author one; both are covered here.
+// ---------------------------------------------------------------------
+
+/// Bounding box, pixel count, and longest solid horizontal run of every
+/// pixel EXACTLY equal to `target`.
+///
+/// The run length is what makes these tests discriminating. A highlight
+/// box is a solid band hundreds of pixels wide; glyph ink in the same
+/// colour is sparse and anti-aliased, so it never produces a long run.
+/// Measured on `poi_text-highlight.pptx` before the fix, the theme
+/// accent4 colour already had 1054 pixels on the slide -- an entire
+/// paragraph of accent4-coloured TEXT -- with a longest run of 10. A
+/// test that only asked "are there accent4 pixels?" would have passed
+/// against a renderer that painted no highlight at all.
+fn exact_colour_stats(
+    pixels: &[u8],
+    w: u32,
+    h: u32,
+    target: [u8; 3],
+) -> Option<(u32, u32, u32, u32, u32, u32)> {
+    let (mut min_x, mut min_y, mut max_x, mut max_y, mut n, mut best_run) =
+        (u32::MAX, u32::MAX, 0u32, 0u32, 0u32, 0u32);
+    for y in 0..h {
+        let mut run = 0u32;
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            if pixels[i] == target[0] && pixels[i + 1] == target[1] && pixels[i + 2] == target[2] {
+                n += 1;
+                run += 1;
+                best_run = best_run.max(run);
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            } else {
+                run = 0;
+            }
+        }
+    }
+    (n > 0).then_some((min_x, min_y, max_x, max_y, n, best_run))
+}
+
+/// `Test_Examples/pptx/poi_text-highlight.pptx` slide1 holds three text
+/// boxes: one whose single run carries `<a:highlight><a:srgbClr
+/// val="FF0000"/></a:highlight>`, one carrying `<a:highlight>
+/// <a:schemeClr val="accent4"/></a:highlight>`, and one with no
+/// highlight whose TEXT is accent4-coloured.
+///
+/// Both highlight kinds matter: the literal one proves the box is
+/// painted at all, the themed one proves `a:highlight` resolves through
+/// the same theme lookup a text colour does rather than being read as a
+/// raw literal (that deck's `a:clrScheme` gives `accent4 = 0F9ED5`).
+///
+/// **Measured before the fix**: zero `FF0000` pixels anywhere on the
+/// slide, and accent4 present only as 1054 px of glyph ink. **After**:
+/// 6309 px of red in one band at `x 210..510, y 240..267`, against the
+/// real PowerPoint export's own 6713 px at `x 210..521, y 238..266` --
+/// same left edge to the pixel, same band height to within one row, and
+/// 3.5% narrower because this engine substitutes Carlito for the deck's
+/// own (uninstalled) theme font.
+#[test]
+fn real_world_poi_text_highlight_paints_both_a_literal_and_a_themed_highlight_box() {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_text-highlight.pptx") else {
+        return;
+    };
+    let names = slide_part_names(&open_package(&bytes));
+    let slide1 = &names[0];
+    let png = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png);
+    assert_eq!((w, h), (1280, 720));
+
+    let (rx0, ry0, _rx1, ry1, rn, r_run) = exact_colour_stats(&pixels, w, h, [0xFF, 0x00, 0x00])
+        .expect(
+            "the a:srgbClr highlight must paint a real red box -- pre-fix there was not one \
+             red pixel on this slide",
+        );
+    assert!(
+        rn > 5000,
+        "a full 18pt line of highlight is ~6300 px in PowerPoint's own export; {rn} px \
+         means something much smaller than the box was painted"
+    );
+    assert!(
+        r_run > 280,
+        "the box must be one SOLID band (PowerPoint's own longest red run is 312 px); a \
+         longest run of {r_run} means glyph ink, not a filled box"
+    );
+    assert!(
+        rx0.abs_diff(210) <= 3,
+        "the box must start at the text box's own left inset, where PowerPoint starts it \
+         (x=210), got {rx0}"
+    );
+    let r_height = ry1 - ry0 + 1;
+    assert!(
+        (25..=33).contains(&r_height),
+        "the box must span the painted face's own ascent-to-descent band -- ~29 rows at \
+         18pt, and PowerPoint's own is 29 -- got {r_height}"
+    );
+
+    // accent4 = 0F9ED5 in this deck's own a:clrScheme.
+    let (bx0, _by0, _bx1, _by1, bn, b_run) = exact_colour_stats(&pixels, w, h, [0x0F, 0x9E, 0xD5])
+        .expect("the a:schemeClr highlight must resolve accent4 and paint it");
+    assert!(
+        b_run > 250,
+        "the themed highlight must be a solid band too (PowerPoint's own longest accent4 \
+         run is 325 px). Pre-fix this slide already had 1054 accent4 px from a \
+         differently-coloured paragraph of TEXT, whose longest run was 10 -- so a run of \
+         {b_run} is what actually separates 'box painted' from 'text happens to be blue'"
+    );
+    assert!(
+        bn > 5000,
+        "expected a full highlight band of accent4, got {bn} px"
+    );
+    assert!(
+        bx0.abs_diff(210) <= 3,
+        "the themed box shares the same left inset, got {bx0}"
+    );
+}
+
+/// `Test_Examples/pptx/poi_highlight-test-case.pptx` slide1 authors six
+/// highlighted spans across three shapes: two inside a single TABLE CELL
+/// (`008000` green and `000080` navy) and two inside each of two text
+/// boxes (`00FF00` and `FFFF00`).
+///
+/// The table half is the point of this test as distinct from
+/// `real_world_poi_text_highlight_...` above: a table cell's runs never
+/// reach `xenon_core::text`'s run resolver at all -- they are parsed by
+/// `xenon_core::table` and painted through
+/// `resolve_table_run_appearances`, a completely separate path that had
+/// to learn `a:highlight` independently.
+///
+/// **Measured before the fix**: zero pixels of ALL FOUR colours.
+/// **After**: 913 / 435 / 2030 / 828 px, against PowerPoint's own
+/// 818 / 399 / 1617 / 774.
+#[test]
+fn real_world_poi_highlight_test_case_paints_highlight_boxes_in_a_table_cell_and_two_text_boxes() {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_highlight-test-case.pptx") else {
+        return;
+    };
+    let names = slide_part_names(&open_package(&bytes));
+    let slide1 = &names[0];
+    let png = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png);
+    assert_eq!((w, h), (1280, 720));
+
+    // (name, colour, PowerPoint's own pixel count, floor to assert)
+    for (what, colour, ppt_n, floor) in [
+        ("table cell, green a:srgbClr 008000", [0x00, 0x80, 0x00], 818u32, 500u32),
+        ("table cell, navy a:srgbClr 000080", [0x00, 0x00, 0x80], 399, 250),
+        ("text boxes, lime a:srgbClr 00FF00", [0x00, 0xFF, 0x00], 1617, 1000),
+        ("text boxes, yellow a:srgbClr FFFF00", [0xFF, 0xFF, 0x00], 774, 450),
+    ] {
+        let (_x0, _y0, _x1, _y1, n, run) = exact_colour_stats(&pixels, w, h, colour)
+            .unwrap_or_else(|| {
+                panic!(
+                    "{what}: not one pixel of this highlight colour -- pre-fix this was true \
+                     of all four"
+                )
+            });
+        assert!(
+            n > floor,
+            "{what}: expected a real box (PowerPoint paints {ppt_n} px), got {n}"
+        );
+        assert!(
+            run > 15,
+            "{what}: the box must be solid, not scattered anti-aliasing; longest run {run}"
+        );
+    }
+}
+
+/// `Test_Examples/pptx/poi_table_test2.pptx` slide1's "dolor sit" cell
+/// (row 1, grid column 3, `gridSpan="2"`) authors three edge lines in its
+/// own `a:tcPr`: `a:lnL w="76200"`, `a:lnR w="38100"` and
+/// `a:lnB w="38100"`, all `accent2` + `lumMod 75000` -> `#C55A11`.
+///
+/// **Measured before the fix: not one pixel of that colour on the slide.**
+/// Two independent bugs in the grid-boundary walk hid every one of them:
+///
+///  1. each boundary was segmented only by merge spans and then only the
+///     segment's FIRST cell was asked about it (a hardcoded column 0 for
+///     horizontal boundaries), so a line authored on row 1 of a boundary
+///     that runs uninterrupted from row 0 was never consulted;
+///  2. the cell across a boundary was probed at raw index `i-1`, which for
+///     a spanned cell is an `hMerge` placeholder carrying an empty
+///     `a:tcPr` -- the authoring lives on the span's origin cell.
+///
+/// Both had to be fixed for any of these three lines to appear, which is
+/// why this test asserts all three edges rather than just "some orange".
+/// The exact per-edge widths are the part that discriminates a real
+/// per-edge read from one blanket border: `76200 EMU` is 8 px at this
+/// scale and `38100` is 4 px, and PowerPoint's own export has exactly
+/// that 8/4 split.
+#[test]
+fn real_world_poi_table_test2_paints_a_spanned_cells_own_three_tcpr_edge_lines() {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_table_test2.pptx") else {
+        return;
+    };
+    let names = slide_part_names(&open_package(&bytes));
+    let slide1 = &names[0];
+    let png = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png);
+    assert_eq!((w, h), (1280, 720));
+
+    let is_border = |x: u32, y: u32| {
+        let i = ((y * w + x) * 4) as usize;
+        pixels[i] == 0xC5 && pixels[i + 1] == 0x5A && pixels[i + 2] == 0x11
+    };
+
+    // Every run of border pixels along the row through the middle of the
+    // cell: expected to be exactly two, the thick lnL and the thin lnR.
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    let mut run_start: Option<u32> = None;
+    for x in 0..w {
+        match (is_border(x, 150), run_start) {
+            (true, None) => run_start = Some(x),
+            (false, Some(s)) => {
+                runs.push((s, x - s));
+                run_start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(s) = run_start {
+        runs.push((s, w - s));
+    }
+    assert_eq!(
+        runs.len(),
+        2,
+        "expected exactly the cell's own lnL and lnR crossing y=150, got {runs:?} \
+         (pre-fix this was empty -- all three lines were dropped)"
+    );
+    let (lnl_x, lnl_w) = runs[0];
+    let (lnr_x, lnr_w) = runs[1];
+    assert!(
+        lnl_x.abs_diff(636) <= 1,
+        "lnL must land on the cell's own left boundary, where PowerPoint puts it \
+         (x=636), got {lnl_x}"
+    );
+    assert!(
+        lnr_x.abs_diff(863) <= 1,
+        "lnR must land on the SPANNED cell's real right boundary (x=863) -- \
+         probing the hMerge placeholder one column left is exactly the bug this \
+         pins, got {lnr_x}"
+    );
+    assert!(
+        (7..=9).contains(&lnl_w),
+        "lnL authors w=76200 EMU = 8px; a blanket border would make both edges \
+         equal, got lnL={lnl_w} lnR={lnr_w}"
+    );
+    assert!(
+        (3..=5).contains(&lnr_w),
+        "lnR authors w=38100 EMU = 4px, half of lnL's, got lnR={lnr_w}"
+    );
+    assert!(
+        lnl_w > lnr_w,
+        "the two edges must keep their own distinct authored widths: \
+         lnL={lnl_w} lnR={lnr_w}"
+    );
+
+    // lnB: a horizontal band under the cell, which the old hardcoded
+    // "column 0" lookup could never have found.
+    let band: Vec<u32> = (170..195).filter(|&y| is_border(700, y)).collect();
+    assert!(
+        (2..=4).contains(&band.len()),
+        "lnB (w=38100 EMU) must paint a ~3px band under the cell at x=700; \
+         PowerPoint's own is rows 180..182. got {band:?}"
     );
 }

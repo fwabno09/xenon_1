@@ -108,6 +108,61 @@ pub enum CellFillChoice {
     /// lower layer resolved" instruction, distinct from "this layer has
     /// no opinion" (`None`, above).
     NoFill,
+    /// `a:tcStyle/a:fillRef` (or a `a:tcBdr` edge's `a:lnRef`) —
+    /// `CT_StyleMatrixReference`: a **1-based index** into one of the
+    /// theme's own `a:fmtScheme` lists plus the color that substitutes
+    /// for `a:schemeClr val="phClr"` inside the indexed entry. This is a
+    /// sibling *choice* of `a:fill`/`a:ln`, not a variation on it — a
+    /// part authors one or the other, never both.
+    MatrixRef {
+        /// Which `a:fmtScheme` list `idx` indexes into.
+        matrix: StyleMatrix,
+        /// `@idx`, verbatim: ECMA numbers these from 1, and reserves `0`
+        /// for "no fill"/"no line" — [`resolve_style_matrix_ref`] maps
+        /// `0` to [`None`] (no color) rather than to a list entry.
+        idx: u32,
+        /// The reference's own `EG_ColorChoice` child — the `phClr`
+        /// substitute. `None` when the reference authors no color at all
+        /// (legal; the indexed entry then has nothing to substitute and
+        /// this module resolves nothing rather than guessing).
+        color: Option<FillRef>,
+    },
+}
+
+/// Which of the theme's two `a:fmtScheme` style-matrix lists a
+/// [`CellFillChoice::MatrixRef`] indexes into — `a:fillRef` names the
+/// fill list, a `a:tcBdr` edge's `a:lnRef` the line list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StyleMatrix {
+    /// `a:themeElements/a:fmtScheme/a:fillStyleLst`.
+    Fill,
+    /// `a:themeElements/a:fmtScheme/a:lnStyleLst`.
+    Line,
+}
+
+/// The theme's own `a:fmtScheme` style matrix, reduced to exactly what a
+/// table style's `a:fillRef`/`a:lnRef` can index into.
+///
+/// **Deliberately narrow, in the same "recognized but not resolved"
+/// posture this module already takes for fills**: a `a:fillStyleLst`
+/// entry that is not a plain `a:solidFill` (the Office themes' entries 2
+/// and 3 are `a:gradFill`s) is stored as [`None`] — "this index resolves
+/// to no color I can paint", which leaves the referencing layer with no
+/// opinion rather than a wrong solid guess. Same for a `a:lnStyleLst`
+/// `a:ln` whose fill is a gradient.
+///
+/// [`Default`] (both lists empty) is the honest degrade for a package
+/// with no theme part at all: every index misses, so every `a:fillRef`/
+/// `a:lnRef` layer expresses no opinion, exactly as before this type
+/// existed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StyleMatrixLists {
+    /// `a:fillStyleLst`'s entries in document order (index 0 here is
+    /// ECMA's `idx="1"`).
+    fills: Vec<Option<FillRef>>,
+    /// `a:lnStyleLst`'s entries in document order, each the `a:ln`'s own
+    /// solid-fill color plus its `@w` in EMU.
+    lines: Vec<Option<(FillRef, i64)>>,
 }
 
 /// One `a:tblStyle` child part (`a:wholeTbl`, `a:band1H`, …) — this
@@ -116,6 +171,176 @@ pub enum CellFillChoice {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct TableStylePart {
     fill: Option<CellFillChoice>,
+    /// `a:tcStyle/a:tcBdr`'s own six edges, indexed by
+    /// [`BorderEdge`]. `None` = this part expresses no opinion about that
+    /// edge and leaves whatever a lower layer resolved alone (the same
+    /// "no opinion" vs "explicit clear" distinction [`CellFillChoice`]
+    /// already draws for fills).
+    bdr: [Option<BorderChoice>; BORDER_EDGES],
+    /// `a:tcTxStyle` — this part's own opinion about cell *text*.
+    tx: TableStyleTextStyle,
+}
+
+/// One part's `a:tcTxStyle`: the cell-text color/weight/slant a table
+/// style contributes, under a run's own directly-authored `a:rPr` and
+/// above nothing (a cell with no run-level opinion takes this one).
+///
+/// **Scope**: `@b`/`@i` (`ST_OnOffStyleType`, whose third value `def`
+/// means "no opinion" and so parses to [`None`], not `false`) and the
+/// element's own direct `EG_ColorChoice` child. `a:fontRef`'s themed
+/// *typeface* index is deliberately not read — this engine selects the
+/// face elsewhere, and `a:fontRef`'s own nested color is the fallback
+/// color for the font reference, not the cell text color, so reading it
+/// here would paint the wrong thing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct TableStyleTextStyle {
+    /// The direct color choice, if this part authors one.
+    color: Option<FillRef>,
+    /// `@b`: `Some(true)` for `on`, `Some(false)` for `off`, `None` for
+    /// `def`/absent.
+    bold: Option<bool>,
+    /// `@i`, same tri-state.
+    italic: Option<bool>,
+}
+
+/// One part's `a:tcTxStyle` -> [`TableStyleTextStyle`]. `a:tcTxStyle` is
+/// a direct child of the named part (`a:wholeTbl`/`a:firstRow`/…),
+/// sibling of `a:tcStyle` — not nested inside it.
+///
+/// **The colour is read only when it is a `a:schemeClr`**; a literal
+/// `a:srgbClr`/`a:sysClr`/`a:prstClr` there is recognized and left
+/// unapplied. That is narrower than the schema, and it is a stand-in for
+/// a mechanism this engine does not implement, stated plainly rather
+/// than dressed up as the rule itself:
+///
+/// PowerPoint ships its own definitions of the ~74 **built-in** table
+/// styles and appears to use them in preference to whatever a file's own
+/// `a:tblStyle` body says for those GUIDs.
+/// `poi_table-with-different-font-colors.pptx` is the proof: its
+/// `ppt/tableStyles.xml` entry for `{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}`
+/// ("Medium Style 2 - Accent 1", a built-in id) has been hand-edited to
+/// author `firstRow` text as `FFFF00`, `lastRow` as `0000FF`, `band2H`
+/// as `00FFFF` and `wholeTbl` as `777777` — and real PowerPoint's own
+/// export of that slide paints the header **white**, the body **black**,
+/// and the last row **white**: exactly the stock definition's own
+/// `lt1`/`dk1`, none of the file's four colours. Meanwhile
+/// `poi_table-with-theme.pptx` references `{69012ECD-…}` ("Light Style 2
+/// - Accent 1", also built-in) whose file body *does* match stock, and
+/// PowerPoint paints its `firstRow` `a:schemeClr val="bg1"` white — so
+/// `a:tcTxStyle` colour is genuinely applied, it is only this file's
+/// substituted values that are not.
+///
+/// Implementing the real rule needs the built-in style table, which is a
+/// ticket of its own. Every stock definition expresses its text colour as
+/// a scheme reference and never as a literal, so "scheme only" separates
+/// the two fixtures exactly, on every pixel measured, without inventing a
+/// table of colours. It is a proxy: a file that substitutes one *scheme*
+/// colour for another inside a built-in style would still be followed
+/// here, and would still be wrong. No corpus file does.
+fn read_tc_tx_style(tree: &RawTree, part_node: usize) -> TableStyleTextStyle {
+    let mut out = TableStyleTextStyle::default();
+    let Some(node) = direct_child_by_local_name(tree, part_node, b"tcTxStyle") else {
+        return out;
+    };
+    if let RawKind::Element { attrs, .. } = &tree.node(node).kind {
+        out.bold = attr_str(attrs, b"b").and_then(on_off_style);
+        out.italic = attr_str(attrs, b"i").and_then(on_off_style);
+    }
+    // **Scheme references only** -- see this function's own doc comment
+    // above for the two fixtures that draw this line and for the
+    // mechanism it stands in for.
+    out.color = fill_ref_from_solid_fill_node(tree, node)
+        .filter(|c| matches!(c.base, FillColorRef::Scheme(_)));
+    out
+}
+
+/// `ST_OnOffStyleType`: `on`/`off`/`def`. Unlike a plain `xsd:boolean`
+/// this has a real third state — `def` means "inherit", which is
+/// [`None`] here, never `false`.
+fn on_off_style(v: &str) -> Option<bool> {
+    match v {
+        "on" | "1" | "true" => Some(true),
+        "off" | "0" | "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// One cell's resolved text styling from its table style — the
+/// [`resolve_cell_fill`] sibling for `a:tcTxStyle`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ResolvedCellTextStyle {
+    /// The style's text color, or `None` when no applicable part
+    /// authored one (the caller keeps its own default — never a
+    /// fabricated color).
+    pub color: Option<ResolvedColor>,
+    /// The style's `@b`, tri-state.
+    pub bold: Option<bool>,
+    /// The style's `@i`, tri-state.
+    pub italic: Option<bool>,
+}
+
+/// The six `a:tcBdr` edges, in the order this module indexes them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BorderEdge {
+    /// `a:tcBdr/a:left`.
+    Left,
+    /// `a:tcBdr/a:right`.
+    Right,
+    /// `a:tcBdr/a:top`.
+    Top,
+    /// `a:tcBdr/a:bottom`.
+    Bottom,
+    /// `a:tcBdr/a:insideH` — the horizontal rule *between* rows.
+    InsideH,
+    /// `a:tcBdr/a:insideV` — the vertical rule *between* columns.
+    InsideV,
+}
+
+/// How many variants [`BorderEdge`] has — ECMA fixes this set.
+const BORDER_EDGES: usize = 6;
+
+impl BorderEdge {
+    fn index(self) -> usize {
+        match self {
+            BorderEdge::Left => 0,
+            BorderEdge::Right => 1,
+            BorderEdge::Top => 2,
+            BorderEdge::Bottom => 3,
+            BorderEdge::InsideH => 4,
+            BorderEdge::InsideV => 5,
+        }
+    }
+
+    fn from_local(name: &[u8]) -> Option<Self> {
+        match name {
+            b"left" => Some(BorderEdge::Left),
+            b"right" => Some(BorderEdge::Right),
+            b"top" => Some(BorderEdge::Top),
+            b"bottom" => Some(BorderEdge::Bottom),
+            b"insideH" => Some(BorderEdge::InsideH),
+            b"insideV" => Some(BorderEdge::InsideV),
+            // a:tl2br / a:tr2bl -- the diagonals. Recognized as real
+            // `a:tcBdr` children, deliberately not modeled: this engine
+            // draws no cell diagonals, and mapping one onto an edge would
+            // paint a line ECMA never asked for.
+            _ => None,
+        }
+    }
+}
+
+/// One resolved `a:tcBdr` edge: the `a:ln`'s own color choice and its
+/// `@w` in EMU.
+///
+/// `a:ln` with `a:noFill` is carried as [`CellFillChoice::NoFill`], which
+/// means "this edge is explicitly *not* drawn" — distinct from a part
+/// having no opinion at all, exactly as for fills.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BorderChoice {
+    /// The `a:ln`'s own `EG_FillProperties` choice.
+    pub fill: CellFillChoice,
+    /// `a:ln@w` in EMU; ECMA's default when the attribute is absent is a
+    /// hairline, carried here as `0` and left for the caller to floor.
+    pub width_emu: i64,
 }
 
 /// One `a:tblStyle`'s thirteen named parts (ECMA's own fixed set — a
@@ -149,15 +374,34 @@ pub struct TableStyleList {
 impl TableStyleList {
     /// Resolve `style_id` (`a:tblPr/a:tableStyleId`'s own text content,
     /// already decoded) to its `a:tblStyle` entry: an exact `styleId`
-    /// match if the list has one, else [`Self::def_style_id`]'s own entry
-    /// — the module doc comment's own "absent or unknown both fall back
-    /// to `def`" judgement call, expressed directly in this lookup chain
-    /// (`Option::and_then` on a `None` `style_id` short-circuits straight
-    /// to the `or_else` without ever attempting the exact-match lookup).
+    /// match if the list has one, else [`Self::def_style_id`]'s own entry.
+    ///
+    /// **A table that names no style at all resolves no style**, rather
+    /// than falling back to `def`. That is a correction, made against
+    /// pixels rather than reasoning: `poi_table-with-no-theme.pptx`
+    /// authors `<a:tblPr firstRow="1" bandRow="1"/>` with no
+    /// `a:tableStyleId` child, and its `ppt/tableStyles.xml` names
+    /// "Medium Style 2 - Accent 1" as `@def`. Real PowerPoint's own
+    /// export of that slide paints **no** cell fill of any kind — plain
+    /// white cells behind a thin black grid, not that style's accent1
+    /// header and tinted banding. The earlier reading here ("absent and
+    /// unknown both fall back to def", argued from `def`'s stated
+    /// purpose) painted the header blue and the body light blue, and was
+    /// the single largest error on that fixture.
+    ///
+    /// `@def`'s real job is the one its name describes: the style an
+    /// application gives a table it is *creating*. A table already in the
+    /// file has either chosen a style or chosen none.
+    ///
+    /// An id that IS authored but names nothing in the list still falls
+    /// to `def` — unchanged, and untested either way by this corpus, so
+    /// left as it was rather than changed on no evidence.
     #[must_use]
     pub fn style_for(&self, style_id: Option<&str>) -> Option<&TableStyleEntry> {
-        style_id
-            .and_then(|id| self.entries.iter().find(|(sid, _)| sid == id))
+        let id = style_id?;
+        self.entries
+            .iter()
+            .find(|(sid, _)| sid == id)
             .or_else(|| {
                 let def = self.def_style_id.as_deref()?;
                 self.entries.iter().find(|(sid, _)| sid == def)
@@ -226,9 +470,10 @@ pub fn resolve_cell_fill(
     pos: CellPosition,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
+    matrix: &StyleMatrixLists,
 ) -> Option<ResolvedColor> {
     if let Some(direct) = direct {
-        return resolve_cell_fill_choice(direct, clr_map, scheme);
+        return resolve_cell_fill_choice(direct, clr_map, scheme, matrix);
     }
     let style = style?;
 
@@ -295,13 +540,14 @@ pub fn resolve_cell_fill(
         current = style.se_cell.fill.as_ref();
     }
 
-    current.and_then(|choice| resolve_cell_fill_choice(choice, clr_map, scheme))
+    current.and_then(|choice| resolve_cell_fill_choice(choice, clr_map, scheme, matrix))
 }
 
 fn resolve_cell_fill_choice(
     choice: &CellFillChoice,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
+    matrix: &StyleMatrixLists,
 ) -> Option<ResolvedColor> {
     match choice {
         CellFillChoice::NoFill => None,
@@ -315,7 +561,116 @@ fn resolve_cell_fill_choice(
                 &fill_ref.transforms,
             ))
         }
+        CellFillChoice::MatrixRef {
+            matrix: which,
+            idx,
+            color,
+        } => resolve_style_matrix_ref(*which, *idx, color.as_ref(), matrix, clr_map, scheme),
     }
+}
+
+/// Resolve one already-parsed [`FillRef`] — a base color plus its LR-A2
+/// transform chain — through this slide's own clrMap/scheme. Exposed for
+/// callers that hold a `FillRef` from outside this module (a table-cell
+/// run's own `a:rPr/a:solidFill`, [`crate::table::RawTableRun::color`])
+/// and want it resolved through the same path a table style's own colors
+/// take, `phClr` style-matrix indirection included.
+#[must_use]
+pub fn resolve_fill_ref(
+    fill: &FillRef,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+    matrix: &StyleMatrixLists,
+) -> Option<ResolvedColor> {
+    resolve_cell_fill_choice(&CellFillChoice::Solid(fill.clone()), clr_map, scheme, matrix)
+}
+
+/// The table-style parts that apply to the cell at `pos`, lowest layer
+/// first — the single source of truth for the layering order
+/// [`resolve_cell_fill`]'s own doc comment describes, so a style's
+/// fills, borders and text can never disagree about which part won.
+fn applicable_parts(style: &TableStyleEntry, pos: CellPosition) -> Vec<&TableStylePart> {
+    let is_first_row = pos.first_row_flag && pos.row_idx == 0;
+    let is_last_row = pos.last_row_flag && pos.row_idx + 1 == pos.row_count;
+    let is_first_col = pos.first_col_flag && pos.col_idx == 0;
+    let is_last_col = pos.last_col_flag && pos.col_idx + 1 == pos.col_count;
+
+    let mut parts = vec![&style.whole_tbl];
+    if pos.band_col_flag {
+        if let Some(adjusted) = pos.col_idx.checked_sub(usize::from(pos.first_col_flag)) {
+            parts.push(if adjusted % 2 == 0 {
+                &style.band1_v
+            } else {
+                &style.band2_v
+            });
+        }
+    }
+    if pos.band_row_flag {
+        if let Some(adjusted) = pos.row_idx.checked_sub(usize::from(pos.first_row_flag)) {
+            parts.push(if adjusted % 2 == 0 {
+                &style.band1_h
+            } else {
+                &style.band2_h
+            });
+        }
+    }
+    for (applies, part) in [
+        (is_first_col, &style.first_col),
+        (is_last_col, &style.last_col),
+        (is_first_row, &style.first_row),
+        (is_last_row, &style.last_row),
+        (is_first_row && is_first_col, &style.nw_cell),
+        (is_first_row && is_last_col, &style.ne_cell),
+        (is_last_row && is_first_col, &style.sw_cell),
+        (is_last_row && is_last_col, &style.se_cell),
+    ] {
+        if applies {
+            parts.push(part);
+        }
+    }
+    parts
+}
+
+/// The [`resolve_cell_fill`] sibling for `a:tcTxStyle`: one cell's own
+/// style-derived text color and bold/italic, layered through the same
+/// parts in the same order ([`applicable_parts`]).
+///
+/// **Each field layers independently.** A part that authors
+/// `<a:tcTxStyle b="on"/>` and nothing else — the exact shape every
+/// Office style's `firstCol`/`lastCol` uses — expresses an opinion about
+/// weight only, and must leave `a:wholeTbl`'s own text color standing
+/// rather than clearing it. Folding the element as a unit would drop
+/// that color; folding field by field does not.
+#[must_use]
+pub fn resolve_cell_text_style(
+    style: Option<&TableStyleEntry>,
+    pos: CellPosition,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+    matrix: &StyleMatrixLists,
+) -> ResolvedCellTextStyle {
+    let mut out = ResolvedCellTextStyle::default();
+    let Some(style) = style else {
+        return out;
+    };
+    for part in applicable_parts(style, pos) {
+        if let Some(c) = part.tx.color.as_ref() {
+            // An unresolvable color leaves the lower layer's standing --
+            // "could not resolve" is not "no color" (REL-REQ-5).
+            if let Some(resolved) =
+                resolve_cell_fill_choice(&CellFillChoice::Solid(c.clone()), clr_map, scheme, matrix)
+            {
+                out.color = Some(resolved);
+            }
+        }
+        if part.tx.bold.is_some() {
+            out.bold = part.tx.bold;
+        }
+        if part.tx.italic.is_some() {
+            out.italic = part.tx.italic;
+        }
+    }
+    out
 }
 
 /// Locate and parse `ppt/tableStyles.xml` (or wherever the package's own
@@ -522,7 +877,17 @@ fn read_table_style_part(tree: &RawTree, part_node: usize) -> TableStylePart {
     let Some(tc_style) = direct_child_by_local_name(tree, part_node, b"tcStyle") else {
         return result;
     };
+    result.bdr = read_tc_bdr(tree, tc_style);
+    result.tx = read_tc_tx_style(tree, part_node);
     let Some(fill_node) = direct_child_by_local_name(tree, tc_style, b"fill") else {
+        // `CT_TableCellStyle`'s fill is a *choice*: `a:fill` (an inline
+        // `EG_FillProperties`) or `a:fillRef` (a style-matrix reference).
+        // A part that took the second alternative used to read as "no
+        // fill opinion at all", which silently dropped every themed
+        // table style's own header/banding fills.
+        if let Some(ref_node) = direct_child_by_local_name(tree, tc_style, b"fillRef") {
+            result.fill = Some(matrix_ref_from_node(tree, ref_node, StyleMatrix::Fill));
+        }
         return result;
     };
     let RawKind::Element { children, .. } = &tree.node(fill_node).kind else {
@@ -544,6 +909,154 @@ fn read_table_style_part(tree: &RawTree, part_node: usize) -> TableStylePart {
         break; // EG_FillProperties is a choice group -- exactly one child
     }
     result
+}
+
+/// Read one part's `a:tcStyle/a:tcBdr` into the six-edge table.
+///
+/// An `a:tcBdr` that is absent, self-closing, or empty yields all-`None`
+/// — "no opinion", not "no border" — which is what lets a band part
+/// carrying `<a:tcBdr/>` leave `a:wholeTbl`'s edges standing.
+fn read_tc_bdr(tree: &RawTree, tc_style: usize) -> [Option<BorderChoice>; BORDER_EDGES] {
+    let mut out: [Option<BorderChoice>; BORDER_EDGES] = Default::default();
+    let Some(bdr) = direct_child_by_local_name(tree, tc_style, b"tcBdr") else {
+        return out;
+    };
+    let RawKind::Element { children, .. } = &tree.node(bdr).kind else {
+        return out;
+    };
+    for &edge_node in children {
+        let RawKind::Element { name, .. } = &tree.node(edge_node).kind else {
+            continue;
+        };
+        let Some(edge) = BorderEdge::from_local(local_tag(name)) else {
+            continue;
+        };
+        // Each edge wraps exactly one `a:ln` or one `a:lnRef` --
+        // `CT_ThemeableLineStyle`'s two alternatives. The `a:lnRef` one
+        // is a style-matrix reference resolved against the theme's own
+        // `a:lnStyleLst` ([`resolve_style_matrix_ref`]); its width comes
+        // from the indexed entry's own `a:ln@w`, since the reference
+        // itself carries no `@w`.
+        let Some(ln) = direct_child_by_local_name(tree, edge_node, b"ln") else {
+            if let Some(ref_node) = direct_child_by_local_name(tree, edge_node, b"lnRef") {
+                out[edge.index()] = Some(BorderChoice {
+                    fill: matrix_ref_from_node(tree, ref_node, StyleMatrix::Line),
+                    // `a:lnRef` carries no `@w` of its own; the width is
+                    // the indexed `a:lnStyleLst` entry's, which this
+                    // parser has no theme handle to read. `0` here means
+                    // "ask the matrix" -- `resolve_cell_border` swaps in
+                    // [`style_matrix_line_width`].
+                    width_emu: 0,
+                });
+            }
+            continue;
+        };
+        let width_emu = match &tree.node(ln).kind {
+            RawKind::Element { attrs, .. } => attr_str(attrs, b"w")
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(0),
+            _ => 0,
+        };
+        let RawKind::Element { children, .. } = &tree.node(ln).kind else {
+            continue;
+        };
+        for &child in children {
+            let RawKind::Element { name, .. } = &tree.node(child).kind else {
+                continue;
+            };
+            let fill = match local_tag(name) {
+                b"solidFill" => {
+                    fill_ref_from_solid_fill_node(tree, child).map(CellFillChoice::Solid)
+                }
+                b"noFill" => Some(CellFillChoice::NoFill),
+                // gradFill/pattFill on a line: recognized, not resolved --
+                // same disclosed posture as this module's fill scope.
+                _ => None,
+            };
+            if let Some(fill) = fill {
+                out[edge.index()] = Some(BorderChoice { fill, width_emu });
+            }
+            break;
+        }
+    }
+    out
+}
+
+/// [`resolve_cell_fill`]'s border sibling: the effective `a:tcBdr` edge
+/// for the cell at `pos`, layered through the same thirteen parts in the
+/// same documented order ([`applicable_parts`]).
+///
+/// Returns the resolved color and the line width in EMU, or `None` when
+/// no layer expresses an opinion **or** the winning layer says
+/// [`CellFillChoice::NoFill`] (an edge explicitly not drawn). A caller
+/// that must tell those two apart -- one means "use your own fallback",
+/// the other means "paint nothing" -- wants
+/// [`resolve_cell_border_opinion`] instead.
+///
+/// A `direct` argument is deliberately absent: a cell's own
+/// `a:tcPr/a:lnL`…`a:lnB` outranks every one of these layers and is not
+/// modeled yet, so the caller must establish that no cell authors one
+/// before trusting this — see `crate::render`'s own guard.
+#[must_use]
+pub fn resolve_cell_border(
+    style: Option<&TableStyleEntry>,
+    pos: CellPosition,
+    edge: BorderEdge,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+    matrix: &StyleMatrixLists,
+) -> Option<(ResolvedColor, i64)> {
+    resolve_cell_border_opinion(style, pos, edge, clr_map, scheme, matrix).flatten()
+}
+
+/// [`resolve_cell_border`] with the two `None` cases kept apart:
+///
+/// * outer `None` — **no layer expressed an opinion** about this edge.
+///   The style is silent, so the caller's own fallback still applies.
+/// * `Some(None)` — a layer said [`CellFillChoice::NoFill`]: this edge
+///   is explicitly not drawn, and a fallback would be wrong.
+/// * `Some(Some((color, width)))` — draw it.
+///
+/// Collapsing the first two (as the older single-`Option` shape forced)
+/// silently erased every border on a table whose style expresses its
+/// edges through `a:lnRef`, since an unparsed reference read as "no
+/// opinion" and then as "draw nothing".
+///
+/// A layer whose opinion is a color that fails to resolve (an
+/// unresolvable `schemeClr`, an unsupported fill kind) reports as *no
+/// opinion*, not as "draw nothing" — REL-REQ-5's "degrade, never
+/// fabricate" applied in the direction that keeps a line visible rather
+/// than deleting one the file asked for.
+#[must_use]
+pub fn resolve_cell_border_opinion(
+    style: Option<&TableStyleEntry>,
+    pos: CellPosition,
+    edge: BorderEdge,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+    matrix: &StyleMatrixLists,
+) -> Option<Option<(ResolvedColor, i64)>> {
+    let style = style?;
+    let i = edge.index();
+    let mut current: Option<&BorderChoice> = None;
+    for part in applicable_parts(style, pos) {
+        if let Some(b) = part.bdr[i].as_ref() {
+            current = Some(b);
+        }
+    }
+    let chosen = current?;
+    if chosen.fill == CellFillChoice::NoFill {
+        return Some(None); // explicitly not drawn
+    }
+    let color = resolve_cell_fill_choice(&chosen.fill, clr_map, scheme, matrix)?;
+    let width_emu = match (chosen.width_emu, &chosen.fill) {
+        // `a:lnRef` carries no `@w`; the indexed `a:lnStyleLst` entry does.
+        (0, CellFillChoice::MatrixRef { matrix: StyleMatrix::Line, idx, .. }) => {
+            style_matrix_line_width(*idx, matrix)
+        }
+        (w, _) => w,
+    };
+    Some(Some((color, width_emu)))
 }
 
 /// [`crate::theme::color_ref_in`]'s structural sibling: the same
@@ -584,6 +1097,150 @@ fn fill_ref_from_solid_fill_node(tree: &RawTree, solid_fill_node: usize) -> Opti
         return Some(FillRef { base, transforms });
     }
     None
+}
+
+/// Read the theme part's own `a:themeElements/a:fmtScheme` style matrix
+/// into the two lists a table style's `a:fillRef`/`a:lnRef` index into.
+///
+/// Best-effort in the same posture as every other reader here: a theme
+/// with no `a:fmtScheme` at all, or one whose lists hold only fill kinds
+/// this module does not resolve, yields an all-miss
+/// [`StyleMatrixLists`] rather than an error — every reference into it
+/// then expresses no opinion, and the referencing layer falls through to
+/// whatever a lower layer already resolved.
+#[must_use]
+pub fn read_style_matrix(theme_tree: &RawTree) -> StyleMatrixLists {
+    let mut out = StyleMatrixLists::default();
+    let root = theme_tree.root_index();
+    let Some(elements) = direct_child_by_local_name(theme_tree, root, b"themeElements") else {
+        return out;
+    };
+    let Some(fmt) = direct_child_by_local_name(theme_tree, elements, b"fmtScheme") else {
+        return out;
+    };
+    if let Some(lst) = direct_child_by_local_name(theme_tree, fmt, b"fillStyleLst") {
+        if let RawKind::Element { children, .. } = &theme_tree.node(lst).kind {
+            for &entry in children {
+                let RawKind::Element { name, .. } = &theme_tree.node(entry).kind else {
+                    continue;
+                };
+                out.fills.push(match local_tag(name) {
+                    b"solidFill" => fill_ref_from_solid_fill_node(theme_tree, entry),
+                    // a:gradFill / a:blipFill / a:pattFill: a real entry
+                    // that occupies its own index (so later indices stay
+                    // correctly numbered) but resolves to no solid color.
+                    _ => None,
+                });
+            }
+        }
+    }
+    if let Some(lst) = direct_child_by_local_name(theme_tree, fmt, b"lnStyleLst") {
+        if let RawKind::Element { children, .. } = &theme_tree.node(lst).kind {
+            for &entry in children {
+                let RawKind::Element { name, attrs, .. } = &theme_tree.node(entry).kind else {
+                    continue;
+                };
+                if local_tag(name) != b"ln" {
+                    out.lines.push(None);
+                    continue;
+                }
+                let w = attr_str(attrs, b"w")
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .unwrap_or(0);
+                let color = direct_child_by_local_name(theme_tree, entry, b"solidFill")
+                    .and_then(|sf| fill_ref_from_solid_fill_node(theme_tree, sf));
+                out.lines.push(color.map(|c| (c, w)));
+            }
+        }
+    }
+    out
+}
+
+/// Resolve one [`CellFillChoice::MatrixRef`] against the theme's own
+/// style matrix: look up `idx` (1-based, `0` reserved for "none"), then
+/// substitute the reference's own color wherever the indexed entry
+/// authored `a:schemeClr val="phClr"`.
+///
+/// **Transform composition**: the referencing color's own transform ops
+/// run first, then the indexed theme entry's — the reference supplies
+/// the color, the matrix entry supplies the styling applied *to* it.
+/// (Every Office theme's `idx="1"` fill and line entry is a bare
+/// `<a:schemeClr val="phClr"/>` with no transforms at all, so on the
+/// corpus this composition is the identity; it is written out because
+/// the custom themes that do carry transforms there would otherwise
+/// silently lose them.)
+///
+/// `None` — no color at all — for `idx="0"`, an index past the end of
+/// the list, an entry this module does not resolve
+/// ([`StyleMatrixLists`]'s own doc comment), a reference with no color
+/// child, or an unresolvable `schemeClr`. Never a fabricated color.
+fn resolve_style_matrix_ref(
+    matrix: StyleMatrix,
+    idx: u32,
+    color: Option<&FillRef>,
+    lists: &StyleMatrixLists,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedColor> {
+    let slot = usize::try_from(idx.checked_sub(1)?).ok()?;
+    let (entry_color, _w) = match matrix {
+        StyleMatrix::Fill => (lists.fills.get(slot)?.as_ref()?, 0i64),
+        StyleMatrix::Line => {
+            let (c, w) = lists.lines.get(slot)?.as_ref()?;
+            (c, *w)
+        }
+    };
+    // `phClr` is the placeholder the theme entry authored for "whatever
+    // color the reference supplies"; anything else there is a literal
+    // the entry chose for itself and the reference does not override.
+    let effective = match &entry_color.base {
+        FillColorRef::Scheme(n) if n == "phClr" => {
+            let color = color?;
+            let mut transforms = color.transforms.clone();
+            transforms.extend(entry_color.transforms.iter().cloned());
+            FillRef {
+                base: color.base.clone(),
+                transforms,
+            }
+        }
+        _ => entry_color.clone(),
+    };
+    let rgb = match &effective.base {
+        FillColorRef::Srgb(rgb) => *rgb,
+        FillColorRef::Scheme(name) => resolve_scheme_color_name(name, clr_map, scheme)?,
+    };
+    Some(apply_color_transforms(
+        (rgb.r, rgb.g, rgb.b),
+        &effective.transforms,
+    ))
+}
+
+/// The `a:ln@w` (EMU) the indexed line-matrix entry declares, for a
+/// `a:lnRef` edge that carries no width of its own.
+fn style_matrix_line_width(idx: u32, lists: &StyleMatrixLists) -> i64 {
+    idx.checked_sub(1)
+        .and_then(|i| usize::try_from(i).ok())
+        .and_then(|slot| lists.lines.get(slot))
+        .and_then(|e| e.as_ref())
+        .map_or(0, |(_c, w)| *w)
+}
+
+/// One `a:fillRef`/`a:lnRef` element -> its [`CellFillChoice::MatrixRef`].
+fn matrix_ref_from_node(tree: &RawTree, node: usize, matrix: StyleMatrix) -> CellFillChoice {
+    let idx = match &tree.node(node).kind {
+        RawKind::Element { attrs, .. } => attr_str(attrs, b"idx")
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(0),
+        _ => 0,
+    };
+    CellFillChoice::MatrixRef {
+        matrix,
+        idx,
+        // `a:fillRef`/`a:lnRef` hold their color choice as a direct
+        // child, the same `EG_ColorChoice` grammar a `a:solidFill` wraps
+        // -- so the same reader applies unchanged.
+        color: fill_ref_from_solid_fill_node(tree, node),
+    }
 }
 
 fn attr_str<'a>(attrs: &'a [xenon_xml::rawtree::RawAttr], name: &[u8]) -> Option<&'a str> {
@@ -652,15 +1309,16 @@ mod tests {
     }
 
     #[test]
-    fn style_for_falls_back_to_def_when_the_referenced_id_is_absent_or_unknown() {
+    fn style_for_falls_back_to_def_only_for_an_unknown_id_never_an_absent_one() {
         let tree = RawTree::parse(&real_fixture_table_styles_xml(), &XmlLimits::default()).unwrap();
         let list = read_table_style_list(&tree).unwrap();
         let def_entry = list
             .style_for(Some("{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}"))
             .unwrap();
 
-        // No a:tableStyleId authored at all.
-        assert_eq!(list.style_for(None), Some(def_entry));
+        // No a:tableStyleId authored at all: no style, not `def` --
+        // see `style_for`'s own doc comment for the fixture that pins it.
+        assert_eq!(list.style_for(None), None);
         // An id that isn't in the list.
         assert_eq!(
             list.style_for(Some("{00000000-0000-0000-0000-000000000000}")),
@@ -780,7 +1438,14 @@ mod tests {
             band_col_flag: false,
         };
         assert_eq!(
-            resolve_cell_fill(style, None, header_pos, &clr_map, &scheme),
+            resolve_cell_fill(
+                style,
+                None,
+                header_pos,
+                &clr_map,
+                &scheme,
+                &StyleMatrixLists::default(),
+            ),
             None
         );
     }
@@ -879,6 +1544,7 @@ mod tests {
             pos(0, 0, 2, 2, true, true),
             &clr_map,
             &scheme,
+            &StyleMatrixLists::default(),
         )
         .expect("firstRow must resolve a fill");
         assert_eq!((resolved.r, resolved.g, resolved.b), (0x4F, 0x81, 0xBD));
@@ -897,6 +1563,7 @@ mod tests {
             pos(1, 0, 2, 2, true, true),
             &clr_map,
             &scheme,
+            &StyleMatrixLists::default(),
         )
         .expect("band1H must resolve a fill");
         let expected = apply_color_transforms(
@@ -935,6 +1602,7 @@ mod tests {
             pos(0, 0, 2, 2, true, true),
             &clr_map,
             &scheme,
+            &StyleMatrixLists::default(),
         )
         .expect("direct override must resolve");
         assert_eq!((resolved.r, resolved.g, resolved.b), (0x11, 0x22, 0x33));
@@ -949,6 +1617,7 @@ mod tests {
                 pos(0, 0, 1, 1, false, false),
                 &ClrMap::default(),
                 &ColorScheme::default(),
+                &StyleMatrixLists::default(),
             ),
             None
         );
@@ -969,6 +1638,203 @@ mod tests {
                 pos(0, 0, 2, 2, false, false),
                 &clr_map,
                 &scheme,
+                &StyleMatrixLists::default(),
+            ),
+            None
+        );
+    }
+    // -------------------------------------- `a:fillRef`/`a:lnRef` +
+    // `a:tcTxStyle` (the style-matrix and text layers). Every fixture
+    // string below is copied byte-for-byte out of the real
+    // `poi_table-with-theme.pptx` package -- its "Light Style 2 -
+    // Accent 1" table style (which expresses its header fill and every
+    // outer border as a style-matrix reference, not an inline fill) and
+    // its Office theme's own `a:fmtScheme`.
+
+    /// The `a:fmtScheme` shape every stock Office theme has, cut down to
+    /// the two lists this module reads: `fillStyleLst` entry 1 is a bare
+    /// `phClr` solid, entries 2-3 are gradients (deliberately kept so the
+    /// "an unresolved entry still occupies its index" behaviour is under
+    /// test); `lnStyleLst` entry 1 is a 6350 EMU `phClr` line.
+    fn office_theme_xml() -> Vec<u8> {
+        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="Office"><a:themeElements><a:clrScheme name="Office"><a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1><a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1><a:dk2><a:srgbClr val="44546A"/></a:dk2><a:lt2><a:srgbClr val="E7E6E6"/></a:lt2><a:accent1><a:srgbClr val="4472C4"/></a:accent1><a:accent2><a:srgbClr val="ED7D31"/></a:accent2><a:accent3><a:srgbClr val="A5A5A5"/></a:accent3><a:accent4><a:srgbClr val="FFC000"/></a:accent4><a:accent5><a:srgbClr val="5B9BD5"/></a:accent5><a:accent6><a:srgbClr val="70AD47"/></a:accent6><a:hlink><a:srgbClr val="0563C1"/></a:hlink><a:folHlink><a:srgbClr val="954F72"/></a:folHlink></a:clrScheme><a:fontScheme name="Office"/><a:fmtScheme name="Office"><a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:gradFill rotWithShape="1"><a:gsLst><a:gs pos="0"><a:schemeClr val="phClr"><a:tint val="67000"/></a:schemeClr></a:gs></a:gsLst><a:lin ang="5400000" scaled="0"/></a:gradFill><a:gradFill rotWithShape="1"><a:gsLst><a:gs pos="0"><a:schemeClr val="phClr"><a:tint val="94000"/></a:schemeClr></a:gs></a:gsLst><a:lin ang="5400000" scaled="0"/></a:gradFill></a:fillStyleLst><a:lnStyleLst><a:ln w="6350" cap="flat" cmpd="sng" algn="ctr"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:prstDash val="solid"/></a:ln><a:ln w="12700" cap="flat" cmpd="sng" algn="ctr"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:prstDash val="solid"/></a:ln><a:ln w="19050" cap="flat" cmpd="sng" algn="ctr"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:prstDash val="solid"/></a:ln></a:lnStyleLst></a:fmtScheme></a:themeElements></a:theme>"#.to_vec()
+    }
+
+    /// `poi_table-with-theme.pptx`'s own `ppt/tableStyles.xml` entry for
+    /// "Light Style 2 - Accent 1", byte-for-byte: `wholeTbl` draws its
+    /// four outer edges through `a:lnRef idx="1"` (accent1) and
+    /// explicitly *nothing* inside (`a:ln/a:noFill` on insideH/insideV),
+    /// and `firstRow` fills through `a:fillRef idx="1"` (accent1) with
+    /// white bold text.
+    fn light_style_2_accent1_xml() -> Vec<u8> {
+        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:tblStyleLst xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" def="{69012ECD-51FC-41F1-AA8D-1B2483CD663E}"><a:tblStyle styleId="{69012ECD-51FC-41F1-AA8D-1B2483CD663E}" styleName="Light Style 2 - Accent 1"><a:wholeTbl><a:tcTxStyle><a:fontRef idx="minor"><a:scrgbClr r="0" g="0" b="0"/></a:fontRef><a:schemeClr val="tx1"/></a:tcTxStyle><a:tcStyle><a:tcBdr><a:left><a:lnRef idx="1"><a:schemeClr val="accent1"/></a:lnRef></a:left><a:right><a:lnRef idx="1"><a:schemeClr val="accent1"/></a:lnRef></a:right><a:top><a:lnRef idx="1"><a:schemeClr val="accent1"/></a:lnRef></a:top><a:bottom><a:lnRef idx="1"><a:schemeClr val="accent1"/></a:lnRef></a:bottom><a:insideH><a:ln><a:noFill/></a:ln></a:insideH><a:insideV><a:ln><a:noFill/></a:ln></a:insideV></a:tcBdr><a:fill><a:noFill/></a:fill></a:tcStyle></a:wholeTbl><a:band1H><a:tcStyle><a:tcBdr><a:top><a:lnRef idx="1"><a:schemeClr val="accent1"/></a:lnRef></a:top><a:bottom><a:lnRef idx="1"><a:schemeClr val="accent1"/></a:lnRef></a:bottom></a:tcBdr></a:tcStyle></a:band1H><a:lastCol><a:tcTxStyle b="on"/><a:tcStyle><a:tcBdr/></a:tcStyle></a:lastCol><a:firstCol><a:tcTxStyle b="on"/><a:tcStyle><a:tcBdr/></a:tcStyle></a:firstCol><a:firstRow><a:tcTxStyle b="on"><a:fontRef idx="minor"><a:scrgbClr r="0" g="0" b="0"/></a:fontRef><a:schemeClr val="bg1"/></a:tcTxStyle><a:tcStyle><a:tcBdr/><a:fillRef idx="1"><a:schemeClr val="accent1"/></a:fillRef></a:tcStyle></a:firstRow></a:tblStyle></a:tblStyleLst>"#.to_vec()
+    }
+
+    fn office_matrix() -> StyleMatrixLists {
+        let tree = RawTree::parse(&office_theme_xml(), &XmlLimits::default()).unwrap();
+        read_style_matrix(&tree)
+    }
+
+    /// `poi_table-with-theme.pptx`'s own master clrMap is the identity
+    /// (`bg1="lt1" tx1="dk1" ...`), so `bg1` -> `lt1` -> white and
+    /// `tx1` -> `dk1` -> black.
+    fn office_scheme() -> (ClrMap, ColorScheme) {
+        let tree = RawTree::parse(&office_theme_xml(), &XmlLimits::default()).unwrap();
+        let scheme = crate::theme::read_color_scheme(&tree).unwrap();
+        let master_xml = br#"<p:sldMaster xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/></p:sldMaster>"#;
+        let master_tree = RawTree::parse(master_xml, &XmlLimits::default()).unwrap();
+        let clr_map = crate::theme::read_clr_map(&master_tree).unwrap();
+        (clr_map, scheme)
+    }
+
+    fn light_style_2() -> TableStyleEntry {
+        let tree = RawTree::parse(&light_style_2_accent1_xml(), &XmlLimits::default()).unwrap();
+        read_table_style_list(&tree)
+            .unwrap()
+            .style_for(Some("{69012ECD-51FC-41F1-AA8D-1B2483CD663E}"))
+            .unwrap()
+            .clone()
+    }
+
+    #[test]
+    fn style_matrix_keeps_unresolvable_entries_in_their_own_index_slot() {
+        let m = office_matrix();
+        // Three fill entries: 1 solid (resolves), 2 gradients (do not) --
+        // all three present, so `idx="3"` still means the third entry.
+        assert_eq!(m.fills.len(), 3);
+        assert!(m.fills[0].is_some());
+        assert_eq!(m.fills[1], None);
+        assert_eq!(m.fills[2], None);
+        assert_eq!(m.lines.len(), 3);
+        assert_eq!(m.lines[0].as_ref().map(|(_, w)| *w), Some(6350));
+    }
+
+    #[test]
+    fn first_row_fill_ref_resolves_plain_accent1() {
+        let style = light_style_2();
+        let (clr_map, scheme) = office_scheme();
+        // `a:fillRef idx="1"` + accent1, through a `fillStyleLst` entry 1
+        // that is a bare `phClr` solid: exactly the theme's own accent1,
+        // no transform. 4472C4 is what real PowerPoint paints on this
+        // fixture's header row (sampled from the ground-truth export).
+        let resolved = resolve_cell_fill(
+            Some(&style),
+            None,
+            pos(0, 0, 2, 1, true, false),
+            &clr_map,
+            &scheme,
+            &office_matrix(),
+        )
+        .expect("firstRow's a:fillRef must resolve");
+        assert_eq!((resolved.r, resolved.g, resolved.b), (0x44, 0x72, 0xC4));
+    }
+
+    #[test]
+    fn whole_tbl_ln_ref_resolves_accent1_at_the_themes_own_width() {
+        let style = light_style_2();
+        let (clr_map, scheme) = office_scheme();
+        let (color, width) = resolve_cell_border(
+            Some(&style),
+            pos(0, 0, 2, 1, false, false),
+            BorderEdge::Left,
+            &clr_map,
+            &scheme,
+            &office_matrix(),
+        )
+        .expect("wholeTbl's a:lnRef must resolve");
+        assert_eq!((color.r, color.g, color.b), (0x44, 0x72, 0xC4));
+        // `a:lnRef` carries no @w of its own; lnStyleLst entry 1 does.
+        assert_eq!(width, 6350);
+    }
+
+    #[test]
+    fn border_opinion_separates_no_opinion_from_explicitly_not_drawn() {
+        let style = light_style_2();
+        let (clr_map, scheme) = office_scheme();
+        let m = office_matrix();
+        let p = pos(0, 0, 2, 1, false, false);
+        // insideH: wholeTbl says <a:ln><a:noFill/></a:ln> -- an explicit
+        // "draw nothing", which a caller must not paper over with its own
+        // fallback colour.
+        assert_eq!(
+            resolve_cell_border_opinion(Some(&style), p, BorderEdge::InsideH, &clr_map, &scheme, &m),
+            Some(None)
+        );
+        // A style with no opinion at all about an edge reports the outer
+        // `None`, so the caller's fallback still applies. `firstCol`
+        // authors an empty <a:tcBdr/>, and nothing else in this entry
+        // touches insideV for a plain interior cell... except wholeTbl,
+        // which does -- so use an entry-free style instead.
+        assert_eq!(
+            resolve_cell_border_opinion(
+                None,
+                p,
+                BorderEdge::InsideV,
+                &clr_map,
+                &scheme,
+                &m
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn tc_tx_style_layers_each_field_independently() {
+        let style = light_style_2();
+        let (clr_map, scheme) = office_scheme();
+        let m = office_matrix();
+        // Header cell: firstRow authors both a colour (bg1 -> white) and
+        // b="on".
+        let header = resolve_cell_text_style(
+            Some(&style),
+            pos(0, 0, 2, 1, true, false),
+            &clr_map,
+            &scheme,
+            &m,
+        );
+        assert_eq!(
+            header.color.map(|c| (c.r, c.g, c.b)),
+            Some((0xFF, 0xFF, 0xFF))
+        );
+        assert_eq!(header.bold, Some(true));
+
+        // A first-column body cell: `firstCol` authors `<a:tcTxStyle
+        // b="on"/>` -- weight only. `wholeTbl`'s own tx1 (black) colour
+        // must survive that layer rather than being cleared by it.
+        let first_col_body = CellPosition {
+            row_idx: 1,
+            col_idx: 0,
+            row_count: 2,
+            col_count: 1,
+            first_row_flag: true,
+            last_row_flag: false,
+            first_col_flag: true,
+            last_col_flag: false,
+            band_row_flag: false,
+            band_col_flag: false,
+        };
+        let body = resolve_cell_text_style(Some(&style), first_col_body, &clr_map, &scheme, &m);
+        assert_eq!(body.color.map(|c| (c.r, c.g, c.b)), Some((0x00, 0x00, 0x00)));
+        assert_eq!(body.bold, Some(true));
+    }
+
+    #[test]
+    fn style_matrix_ref_to_index_zero_resolves_nothing() {
+        // ECMA reserves idx="0" for "no fill"/"no line" -- it is not a
+        // 0-based pointer at the first entry.
+        assert_eq!(
+            resolve_style_matrix_ref(
+                StyleMatrix::Fill,
+                0,
+                Some(&FillRef {
+                    base: FillColorRef::Scheme("accent1".to_string()),
+                    transforms: Vec::new(),
+                }),
+                &office_matrix(),
+                &office_scheme().0,
+                &office_scheme().1,
             ),
             None
         );

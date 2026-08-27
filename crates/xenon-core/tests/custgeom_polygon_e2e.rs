@@ -214,27 +214,36 @@ fn custgeom_straight_line_paths_resolve_to_custom_polygons() {
             .find(|(kid, _)| *kid == id)
             .map(|&(_, k)| k)
     };
-    match kind_of(triangle_id) {
-        Some(PathKind::CustomPolygon { len, .. }) => assert_eq!(
-            len, 3,
-            "closed triangle: moveTo + 2 lnTo + close (the final close \
-             adds no vertex)"
-        ),
-        other => panic!(
-            "the closed triangle's custGeom must resolve to \
-             PathKind::CustomPolygon, got {other:?}"
-        ),
-    }
-    match kind_of(wedge_id) {
-        Some(PathKind::CustomPolygon { len, .. }) => assert_eq!(
-            len, 4,
-            "unclosed wedge: all 4 authored vertices, implicitly closed"
-        ),
-        other => panic!(
-            "the unclosed wedge's custGeom must resolve to \
-             PathKind::CustomPolygon, got {other:?}"
-        ),
-    }
+    // Both freeforms declare a single `<a:path>` with a single `a:moveTo`,
+    // so each must resolve to exactly ONE contour spanning every vertex --
+    // multi-sub-path support must not have split a plain freeform.
+    let one_contour = |id: ObjectId, what: &str| -> u8 {
+        let Some(kind) = kind_of(id) else {
+            panic!("{what}'s custGeom must resolve to a PathKind");
+        };
+        let Some((contours, n)) = kind.custom_polygon_contours() else {
+            panic!("{what}'s custGeom must resolve to PathKind::CustomPolygon, got {kind:?}");
+        };
+        assert_eq!(n, 1, "{what} authors one sub-path with one moveTo");
+        assert!(contours[0].stroke, "{what} declares no stroke=\"0\"");
+        assert_eq!(
+            contours[0].fill,
+            xenon_raster::scene::PathFillMode::Norm,
+            "{what} declares no fill= attribute, so it fills normally"
+        );
+        contours[0].len
+    };
+    assert_eq!(
+        one_contour(triangle_id, "the closed triangle"),
+        3,
+        "closed triangle: moveTo + 2 lnTo + close (the final close adds \
+         no vertex)"
+    );
+    assert_eq!(
+        one_contour(wedge_id, "the unclosed wedge"),
+        4,
+        "unclosed wedge: all 4 authored vertices, implicitly closed"
+    );
 }
 
 /// End-to-end pixels: interior points of each polygon paint the shape's

@@ -35,13 +35,14 @@ use xenon_raster::backend::{
     ImageCrop, Rgba8,
 };
 use xenon_xml::guard::XmlLimits;
-use xenon_xml::rawtree::RawTree;
+use xenon_xml::emit::UnknownBag;
+use xenon_xml::rawtree::{RawKind, RawTree};
 
 use crate::theme::{
     bg_blip_fill, bg_blip_fill_fill_rect, bg_blip_fill_tile, bg_style_ref,
     bg_style_slot_blip_duotone, bg_style_slot_blip_embed, bg_style_slot_blip_fill_rect,
-    bg_style_slot_blip_tile, shape_blip_fill_grayscl, shape_blip_fill_rid, BgFillRect, BgTileInfo,
-    ClrMap, ColorScheme, ResolvedDuotone,
+    bg_style_slot_blip_tile, element_local_name, shape_blip_fill_grayscl, shape_blip_fill_rid,
+    BgFillRect, BgTileInfo, ClrMap, ColorScheme, ResolvedDuotone,
 };
 use crate::vml::vml_preview_relid;
 
@@ -174,6 +175,180 @@ fn collect_images(
             ShapeNode::Connector(_) | ShapeNode::GraphicFrame(_) => {}
         }
     }
+}
+
+/// One ActiveX control's own **fallback preview picture**: the `p:pic`
+/// PowerPoint writes inside `p:cSld/p:controls/mc:AlternateContent/
+/// mc:Fallback/p:control`, for consumers that cannot instantiate the
+/// control itself. Xenon is exactly such a consumer, so this preview *is*
+/// the correct thing to paint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlFallbackPicture {
+    /// The fallback `p:pic`'s own `p:cNvPr@id`, through the ordinary B.4
+    /// shape key (`part_name + "#cNvPr:" + id`) -- these are real
+    /// authored shapes with real `cNvPr` ids, so they get real
+    /// [`ObjectId`]s, not synthesized ones.
+    pub id: ObjectId,
+    /// `p:spPr/a:xfrm/a:off`, EMU.
+    pub off_emu: (i64, i64),
+    /// `p:spPr/a:xfrm/a:ext`, EMU.
+    pub ext_emu: (i64, i64),
+    /// The preview part's raw, still-encoded bytes (commonly WMF, which
+    /// `xenon_raster::wmf` already decodes on the ordinary image path).
+    pub bytes: Vec<u8>,
+}
+
+/// Every ActiveX control preview this slide's own `p:controls` resolves.
+///
+/// **The gap this closes**: `p:controls` is a child of `p:cSld` --
+/// a *sibling* of `p:spTree`, not a descendant -- so none of its content
+/// is reachable through [`ShapeTree`] at all; it lands in
+/// [`xenon_model::tree::LiftedPart::csld_unknown`] as an unmodeled bag
+/// entry. A slide whose visible content is entirely ActiveX controls
+/// therefore lifts **zero shapes** and renders blank.
+/// `Test_Examples/pptx/lo_sd_control_background_color.pptx` slide 1 is
+/// exactly that: a 214-byte, shape-free `p:spTree` alongside 26
+/// `mc:AlternateContent` blocks, each carrying a WMF preview of one
+/// checkbox. Real PowerPoint paints all 26.
+///
+/// **`mc:Fallback`, deliberately, not `mc:Choice`**: each block's
+/// `mc:Choice Requires="v"` holds only a bare `<p:control spid=... r:id=
+/// .../>` pointing at the live control -- no geometry and no picture. The
+/// paintable content is entirely in the `mc:Fallback` branch, which is
+/// precisely what the Markup Compatibility rules say a consumer that does
+/// not implement the `v` namespace must take. This reader therefore does
+/// not implement general MCE processing (`Ignorable`/`ProcessContent`/
+/// `MustUnderstand` are all unhandled); it takes the one branch this
+/// engine is by definition entitled to, which is disclosed here rather
+/// than dressed up as MCE support.
+///
+/// Returns geometry *and* bytes together (unlike
+/// [`resolve_slide_ole_preview_images`], whose frames already exist in
+/// the scene to anchor to) because these pictures have no corresponding
+/// [`ShapeTree`] node at all -- the caller must synthesize both.
+/// A control whose chain breaks anywhere -- no `p:controls`, unparseable
+/// bytes, no `mc:Fallback`, a fallback with no `p:pic`, a missing
+/// `a:xfrm`, a dangling `r:embed` -- contributes nothing, the same
+/// "absent, never fabricated" posture every resolver in this crate has.
+#[must_use]
+pub fn resolve_slide_control_fallback_pictures(
+    csld_unknown: &UnknownBag,
+    package: &Package,
+    part_name: &str,
+    xml_limits: &XmlLimits,
+) -> Vec<ControlFallbackPicture> {
+    let mut out = Vec::new();
+    let Some(controls_bytes) = csld_unknown
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"controls".as_slice()))
+        .map(|e| e.bytes.as_slice())
+    else {
+        return out;
+    };
+    let Ok(tree) = RawTree::parse(controls_bytes, xml_limits) else {
+        return out;
+    };
+    for i in 0..tree.len() {
+        let RawKind::Element { name, .. } = &tree.node(i).kind else {
+            continue;
+        };
+        // Only a `p:pic` **inside an `mc:Fallback`** is a preview; scan
+        // from the Fallback down so a future producer writing a `p:pic`
+        // somewhere else under `p:controls` cannot be mistaken for one.
+        if local_name_of(name) != b"Fallback" {
+            continue;
+        }
+        let Some(pic) = first_descendant(&tree, i, b"pic") else {
+            continue;
+        };
+        let Some(cnvpr) = first_descendant(&tree, pic, b"cNvPr") else {
+            continue;
+        };
+        let Some(cnvpr_id) = attr_by_local(&tree, cnvpr, b"id").and_then(|v| v.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        // Scope the geometry lookup to `a:xfrm` FIRST. Searching the
+        // whole `p:pic` for `ext` would find `p:cNvPr`'s own
+        // `<a:extLst><a:ext uri="…">` extension element instead -- it is
+        // an `ext` by local name, carries no `cx`/`cy`, and appears
+        // *earlier* in document order than `p:spPr` does.
+        let Some(xfrm) = first_descendant(&tree, pic, b"xfrm") else {
+            continue;
+        };
+        let Some(off) = first_descendant(&tree, xfrm, b"off") else {
+            continue;
+        };
+        let Some(ext) = first_descendant(&tree, xfrm, b"ext") else {
+            continue;
+        };
+        let (Some(x), Some(y), Some(cx), Some(cy)) = (
+            attr_by_local(&tree, off, b"x").and_then(|v| v.parse::<i64>().ok()),
+            attr_by_local(&tree, off, b"y").and_then(|v| v.parse::<i64>().ok()),
+            attr_by_local(&tree, ext, b"cx").and_then(|v| v.parse::<i64>().ok()),
+            attr_by_local(&tree, ext, b"cy").and_then(|v| v.parse::<i64>().ok()),
+        ) else {
+            continue;
+        };
+        let Some(blip) = first_descendant(&tree, pic, b"blip") else {
+            continue;
+        };
+        // `r:embed` by LOCAL name: `r:link` (the external-reference
+        // sibling) has local name `link`, so this cannot confuse the two.
+        let Some(rid) = attr_by_local(&tree, blip, b"embed") else {
+            continue;
+        };
+        let Some(bytes) = resolve_embed_bytes(package, part_name, &rid) else {
+            continue;
+        };
+        out.push(ControlFallbackPicture {
+            id: ObjectId::from_key(&ObjectId::shape_key(part_name, cnvpr_id)),
+            off_emu: (x, y),
+            ext_emu: (cx, cy),
+            bytes,
+        });
+    }
+    out
+}
+
+/// This module's own local-name view of a raw element name (`p:pic` ->
+/// `pic`), matching `crate::vml`'s own private helper of the same shape.
+fn local_name_of(name: &[u8]) -> &[u8] {
+    match name.iter().position(|&b| b == b':') {
+        Some(i) => &name[i + 1..],
+        None => name,
+    }
+}
+
+/// The first descendant of `node` (excluding `node` itself) whose local
+/// element name is `local`, in document order.
+fn first_descendant(tree: &RawTree, node: usize, local: &[u8]) -> Option<usize> {
+    let RawKind::Element { children, .. } = &tree.node(node).kind else {
+        return None;
+    };
+    for &child in children {
+        if let RawKind::Element { name, .. } = &tree.node(child).kind {
+            if local_name_of(name) == local {
+                return Some(child);
+            }
+        }
+        if let Some(found) = first_descendant(tree, child, local) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// One attribute of `node` by local name, decoded lossily as UTF-8.
+fn attr_by_local(tree: &RawTree, node: usize, local: &[u8]) -> Option<String> {
+    let RawKind::Element { attrs, .. } = &tree.node(node).kind else {
+        return None;
+    };
+    attrs
+        .iter()
+        .find(|a| local_name_of(&a.name) == local)
+        .map(|a| String::from_utf8_lossy(&a.value_raw).into_owned())
 }
 
 /// [`resolve_slide_images`]'s own sibling for the OLE/embedded-object
@@ -707,6 +882,70 @@ mod tests {
             images[0].1, media_bytes,
             "the resolved bytes must be the media part's own raw content, \
              byte-for-byte, not re-encoded or otherwise altered"
+        );
+    }
+
+    /// A `p:cSld`-level bag holding one `p:controls`, shaped exactly like
+    /// `Test_Examples/pptx/lo_sd_control_background_color.pptx` slide 1's
+    /// own (including the `p:cNvPr/a:extLst/a:ext` that must NOT be
+    /// mistaken for the `a:xfrm/a:ext` geometry -- it is an `ext` by
+    /// local name and comes first in document order).
+    fn csld_bag_with_one_control(rid: &str) -> UnknownBag {
+        let mut bag = UnknownBag::new();
+        bag.push(
+            xenon_xml::emit::Anchor::AtStart,
+            format!(
+                r#"<p:controls><mc:AlternateContent xmlns:mc="urn:mc"><mc:Choice xmlns:v="urn:v" Requires="v"><p:control spid="1137" name="CheckBox1" r:id="rId9"/></mc:Choice><mc:Fallback><p:control name="CheckBox1" r:id="rId9"><p:pic><p:nvPicPr><p:cNvPr id="4" name="CheckBox1"><a:extLst><a:ext uri="{{FF2B5EF4}}"><a16:creationId xmlns:a16="urn:a16" id="{{0DD42072}}"/></a:ext></a:extLst></p:cNvPr><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="{rid}"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm><a:off x="1033464" y="1192213"/><a:ext cx="1935024" cy="517317"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic></p:control></mc:Fallback></mc:AlternateContent></p:controls>"#
+            )
+            .into_bytes(),
+        );
+        bag
+    }
+
+    #[test]
+    fn control_fallback_pictures_read_geometry_and_bytes_from_the_mc_fallback() {
+        let media_bytes = b"not really a wmf, just raw bytes to round-trip".to_vec();
+        let (package, part_name) = package_with_one_image(&media_bytes);
+        let bag = csld_bag_with_one_control("rId1");
+        let got = resolve_slide_control_fallback_pictures(
+            &bag,
+            &package,
+            part_name,
+            &xenon_xml::guard::XmlLimits::default(),
+        );
+        assert_eq!(got.len(), 1, "the one mc:Fallback p:pic resolves");
+        let c = &got[0];
+        assert_eq!(
+            c.off_emu,
+            (1_033_464, 1_192_213),
+            "a:xfrm/a:off, not p:cNvPr's own a:extLst/a:ext"
+        );
+        assert_eq!(c.ext_emu, (1_935_024, 517_317), "a:xfrm/a:ext");
+        assert_eq!(c.bytes, media_bytes, "the blip's r:embed round-trips");
+        assert_eq!(
+            c.id,
+            ObjectId::from_key(&ObjectId::shape_key(part_name, 4)),
+            "the fallback p:pic's own cNvPr id drives a real B.4 key"
+        );
+    }
+
+    #[test]
+    fn control_fallback_pictures_absent_or_dangling_resolve_to_nothing() {
+        let (package, part_name) = package_with_one_image(b"unused");
+        let limits = xenon_xml::guard::XmlLimits::default();
+        // No p:controls at all.
+        assert!(resolve_slide_control_fallback_pictures(
+            &UnknownBag::new(),
+            &package,
+            part_name,
+            &limits
+        )
+        .is_empty());
+        // A p:controls whose blip points at no real rel -- absent, never
+        // fabricated, the same posture every resolver here has.
+        let bag = csld_bag_with_one_control("rIdNoSuchRel");
+        assert!(
+            resolve_slide_control_fallback_pictures(&bag, &package, part_name, &limits).is_empty()
         );
     }
 
