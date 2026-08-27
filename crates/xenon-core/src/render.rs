@@ -4258,11 +4258,20 @@ struct WmfControlFaces;
 
 impl xenon_raster::wmf::WmfFaces for WmfControlFaces {
     fn face(&self, family: &str, bold: bool, italic: bool) -> Option<&'static [u8]> {
+        // `run_font_bytes` grew a `text` parameter on the group5 side
+        // (`face_covering_text`'s missing-glyph fallback) after this
+        // wmf-checkbox call site was written. A control label resolves
+        // its face from `LOGFONT.Facename` alone -- the trait method has
+        // no text in hand -- and `""` is ASCII, which is exactly the
+        // case `face_covering_text` returns `preferred` for unchanged.
+        // So this stays the host_face-then-resolve_face answer it always
+        // was, rather than acquiring a fallback it cannot evaluate.
         Some(run_font_bytes(
             Some(family),
             crate::fonts::family_for_typeface(family),
             bold,
             italic,
+            "",
         ))
     }
 }

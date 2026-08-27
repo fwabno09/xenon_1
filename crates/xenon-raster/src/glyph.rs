@@ -81,24 +81,6 @@ pub fn glyph_id_for_char(font_bytes: &[u8], ch: char) -> Option<u16> {
     u16::try_from(gid.to_u32()).ok().or(Some(0))
 }
 
-/// `(ascent, descent)` in **pixels at `ppem`**, both positive-magnitude
-/// (`descent` is returned as a distance *below* the baseline, flipping
-/// `skrifa`'s own negative-is-below sign convention once, here, so
-/// callers never have to remember it).
-///
-/// Read from the same `hhea`/`OS/2` metrics `skrifa::MetadataProvider::
-/// metrics` resolves for every other consumer — this adds no second,
-/// competing metrics interpretation. `None` only for genuinely
-/// unparseable font bytes, mirroring every other function in this module;
-/// a font whose declared ascent and descent sum to zero or less is a real
-/// (if useless) answer and is returned as-is, for the caller to reject.
-#[must_use]
-pub fn vertical_metrics(font_bytes: &[u8], ppem: f32) -> Option<(f32, f32)> {
-    let font = FontRef::new(font_bytes).ok()?;
-    let metrics = font.metrics(Size::new(ppem), LocationRef::default());
-    Some((metrics.ascent, -metrics.descent))
-}
-
 /// `(units_per_em, glyph_count)` read straight from the font's own
 /// metadata — both plain integers (never the `Metrics` struct's other,
 /// `f32`-typed fields: B.2 forbids float on any geometry-affecting path,
