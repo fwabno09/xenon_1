@@ -556,7 +556,10 @@ fn real_world_lo_sd_fill_color_list_lays_out_hlist1_from_its_layout_definition()
         );
         // The body's last row, at a tolerance tight enough to exclude
         // PowerPoint's own drop shadow (a neutral grey 14 away from these
-        // pale fills, which this engine does not draw at all).
+        // pale fills, and which this engine now draws too --
+        // `real_world_lo_sd_fill_color_list_paints_the_dgm_pt_outer_shadow`
+        // is what pins it, and the +/-10 window here is what keeps this
+        // band-edge measurement independent of it).
         let body_last = (300..height)
             .filter(|&y| {
                 let got = px(x, y);
@@ -576,4 +579,153 @@ fn real_world_lo_sd_fill_color_list_lays_out_hlist1_from_its_layout_definition()
              own top."
         );
     }
+}
+
+/// **The shadow PowerPoint draws on every one of this diagram's six
+/// bands, and where its authoring lives.**
+///
+/// `lo_sd_fill-color-list.pptx` has no drawing part at all, so every
+/// shape here is one `crate::diagram_layout` synthesized — and each of
+/// them authors, on its own `dgm:spPr` inside `data1.xml`:
+///
+/// ```text
+/// <a:effectLst><a:outerShdw blurRad="50800" dist="38100" dir="2700000"
+///   algn="tl" rotWithShape="0">
+///   <a:prstClr val="black"><a:alpha val="40000"/></a:prstClr>
+/// </a:outerShdw></a:effectLst>
+/// ```
+///
+/// which is 4pt of blur, 3pt of offset at 45 degrees (down and right),
+/// black at 40%. Six of them: three on the `desTx` **presentation**
+/// points and three on the `A`/`B`/`C` **data** points whose `parTx`
+/// header band stores none of its own. The engine read neither — no
+/// diagram code path looked at `a:effectLst` at all — so all six bands
+/// rendered flat.
+///
+/// **The measurement that makes this checkable to the exact byte.** Each
+/// body band's own fill is `lt1` at 90% alpha, so a shadow behind it is
+/// not merely a fringe outside its edge: it darkens the band's whole
+/// interior, and PowerPoint's own 960x540 COM export says by exactly how
+/// much. At (250, 300), (430, 300) and (670, 300) — one flat interior
+/// point per column, clear of every glyph and every edge — that export
+/// reads (225, 204, 204), (216, 224, 205) and (211, 206, 218). This
+/// engine rendered (234, 213, 213), (225, 233, 214) and (220, 215, 227):
+/// nine levels light on all nine channels, the exact amount 40% black
+/// under a 90%-alpha white overlay is worth. These are equality
+/// assertions, not tolerances.
+///
+/// **The fringe outside the band** is checked structurally rather than
+/// by value, and deliberately. PowerPoint's own ramp below column A's
+/// bottom edge is 167, 178, 197, 218, 237, 248, 253 (y 491..497 at
+/// x = 250) — a fit of `A(s) = 0.4 * PHI(-s / sigma)` to it lands
+/// `sigma = 1.755px` against a `blurRad` of 5.333px, i.e. `blurRad /
+/// 3.04`, where `xenon_raster::render::paint_outer_shadow` builds its
+/// ring stack at `blurRad / 2.5`. That constant is the raster layer's,
+/// is shared with every non-diagram shadow in the engine, and is not
+/// this test's subject; what is this test's subject is that the ramp
+/// exists at all, is neutral grey, decays monotonically to white, and
+/// dies within PowerPoint's own eight pixels instead of running on.
+#[test]
+fn real_world_lo_sd_fill_color_list_paints_the_dgm_pt_outer_shadow() {
+    let Some(pptx_bytes) = test_examples_pptx_or_skip("lo_sd_fill-color-list.pptx") else {
+        return;
+    };
+    let png_bytes =
+        render_slide_png_with_theme(&pptx_bytes, "/ppt/slides/slide1.xml", SCALE_FX_ONE)
+            .expect("renders");
+    let (width, height, pixels) = decode_png(&png_bytes);
+    assert_eq!(
+        (width, height),
+        (960, 540),
+        "16:9 slide at scale 1.0 per its own sldSz -- every coordinate below is in \
+         this exact device grid"
+    );
+    let px = |x: u32, y: u32| -> [u8; 3] {
+        let i = ((y * width + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2]]
+    };
+
+    // The shadow read THROUGH each 90%-alpha body band, at PowerPoint's
+    // own exported value. Without the shadow behind it each of these is
+    // exactly nine levels lighter on every channel.
+    for &(x, y, expected, unshadowed, label) in &[
+        (250u32, 300u32, [225u8, 204, 204], [234u8, 213, 213], "column A body"),
+        (430, 300, [216, 224, 205], [225, 233, 214], "column B body"),
+        (670, 300, [211, 206, 218], [220, 215, 227], "column C body"),
+    ] {
+        let got = px(x, y);
+        assert_eq!(
+            got, expected,
+            "({x}, {y}) {label}: PowerPoint's own export reads {expected:?} there. \
+             {unshadowed:?} is this same band with no shadow behind it -- the band's \
+             own fill is lt1 at 90% alpha, so the a:outerShdw on its dgm:spPr shows \
+             through its whole interior, not just past its edge."
+        );
+    }
+
+    // The header bands are opaque, so the same shadow must NOT tint
+    // them: a shadow leaking through an opaque fill would show up here
+    // and nowhere else.
+    for &(x, y, expected, label) in &[
+        (250u32, 140u32, [192u8, 80, 77], "column A header"),
+        (430, 140, [155, 187, 89], "column B header"),
+        (670, 140, [128, 100, 162], "column C header"),
+    ] {
+        assert_eq!(
+            px(x, y),
+            expected,
+            "({x}, {y}) {label}: PowerPoint's own export reads {expected:?} -- an \
+             opaque band's own fill, unchanged by the shadow behind it"
+        );
+    }
+
+    // The fringe below column A's bottom edge. PowerPoint's export puts
+    // the band's last row at y 490 and its shadow at y 491..497,
+    // reaching white at 498.
+    let x = 250;
+    let first_grey = (485..510)
+        .find(|&y| {
+            let [r, g, b] = px(x, y);
+            r == g && g == b && r < 255
+        })
+        .expect("a neutral grey shadow row below column A -- before the a:effectLst \
+                 was read, every row below the band was pure white");
+    assert!(
+        (489..=492).contains(&first_grey),
+        "column A's shadow starts at y {first_grey}; PowerPoint's own export starts \
+         it at 491, one row below its band. More than a row or two away means the \
+         dist/dir decomposition (38100 EMU at 45 degrees = +2.83px, +2.83px) is wrong, \
+         not just the falloff."
+    );
+    let mut prev = px(x, first_grey)[0];
+    let mut last_grey = first_grey;
+    for y in (first_grey + 1)..510 {
+        let [r, g, b] = px(x, y);
+        assert!(
+            r == g && g == b,
+            "({x}, {y}): a drop shadow over white is neutral grey; got {:?}",
+            [r, g, b]
+        );
+        if r == 255 {
+            break;
+        }
+        assert!(
+            r >= prev,
+            "({x}, {y}): the shadow must decay monotonically away from the band; \
+             {r} is darker than {prev} one row up"
+        );
+        prev = r;
+        last_grey = y;
+    }
+    assert!(
+        last_grey - first_grey <= 8,
+        "column A's shadow spans y {first_grey}..{last_grey}; PowerPoint's own export \
+         spans 491..497, seven rows. A ramp that runs much further has the wrong blur \
+         radius, and one that never reaches white is not a drop shadow at all."
+    );
+    assert!(
+        (0..height).all(|y| px(900, y) == [255, 255, 255]),
+        "x = 900 is clear of every column and of every shadow in PowerPoint's own \
+         export; the widened silhouette may not reach it"
+    );
 }

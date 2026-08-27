@@ -103,7 +103,7 @@ use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
 use xenon_model::tree::{AlignKind, AnchorKind, ShapeNode, ShapeTree};
 use xenon_raster::scene::PathKind;
-use xenon_xml::emit::UnknownBag;
+use xenon_xml::emit::{Anchor, UnknownBag};
 use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::{RawKind, RawTree};
 
@@ -113,8 +113,9 @@ use crate::text::{
     TextInsets, DEFAULT_INSET_B_EMU, DEFAULT_INSET_L_EMU, DEFAULT_INSET_R_EMU, DEFAULT_INSET_T_EMU,
 };
 use crate::theme::{
-    grad_fill_from_span, resolve_gradient_fill, resolve_scheme_color_name, ClrMap, ColorScheme,
-    GradientFill, ResolvedGradient,
+    grad_fill_from_span, resolve_gradient_fill, resolve_scheme_color_name,
+    resolve_shape_effect_shadow_full, ClrMap, ColorScheme, GradientFill, ResolvedGradient,
+    ResolvedOuterShadow,
 };
 
 /// One `dsp:sp` of a diagram's embedded drawing part, colors already
@@ -190,6 +191,42 @@ pub struct ResolvedDiagramShape {
     /// paints no stroke (the raster default-hairline mechanism only
     /// engages for shapes with a stroke color entry).
     pub line: Option<ResolvedColor>,
+    /// This shape's own `a:effectLst/a:outerShdw`, fully resolved
+    /// ([`outer_shadow_in_diagram_sp_pr`]) — read off `dsp:spPr` on the
+    /// drawing-part path and off the `dgm:pt`'s own `dgm:spPr` on the
+    /// layout-synthesis path ([`crate::diagram_layout`]), which are the
+    /// same DrawingML `CT_ShapeProperties` element under two namespaces.
+    ///
+    /// **Diagram shapes really do author this, and it is not decorative**:
+    /// every one of `lo_sd_fill-color-list.pptx`'s six column bands
+    /// carries `<a:outerShdw blurRad="50800" dist="38100" dir="2700000"
+    /// algn="tl" rotWithShape="0"><a:prstClr val="black"><a:alpha
+    /// val="40000"/></a:prstClr></a:outerShdw>` on its own `dgm:spPr`, and
+    /// PowerPoint's own export of that slide puts a seven-pixel grey ramp
+    /// down the right edge and along the bottom of every column
+    /// (`real_world_lo_sd_fill_color_list_paints_the_dgm_pt_outer_shadow`
+    /// pins that ramp). `lo_sd_bnc862510_5.pptx` authors the same element
+    /// on each of its three `dsp:sp` instead, one namespace over
+    /// (`real_world_lo_sd_bnc862510_5_paints_its_dsp_sp_outer_shadow`),
+    /// and `lo_sd_tdf125551.pptx` on fifteen across four drawing parts.
+    ///
+    /// `None` for a shape with no `a:effectLst` at all, an effect list
+    /// with no `a:outerShdw` (**including the schema-legal empty
+    /// `<a:effectLst/>`, a real "no effects" declaration** — four of this
+    /// corpus's diagram drawing parts author exactly that and must keep
+    /// painting no shadow), or an unresolvable shadow color: absent,
+    /// never fabricated, the same posture as [`Self::fill`].
+    ///
+    /// **Disclosed gap: no `a:effectRef` tier.** A diagram shape whose
+    /// only effect authoring is its `dsp:style`/`quickStyle1.xml`
+    /// `a:effectRef` into the theme's `a:effectStyleLst` resolves nothing
+    /// here. Every `a:effectRef` in every diagram quick-style part in this
+    /// corpus is `idx="0"` (ECMA's own "no effect" slot) except
+    /// `lo_sd_bnc862510_5`'s, whose shapes author a direct `a:effectLst`
+    /// that would suppress the ref anyway — so wiring the tier would move
+    /// no pixel on any fixture here, and it stays unwired rather than
+    /// becoming an unverifiable path.
+    pub shadow: Option<ResolvedOuterShadow>,
     /// `dsp:style/a:fontRef/a:schemeClr@val`, resolved; `None` when the
     /// shape has no `dsp:style`, no `a:fontRef`, a non-scheme color, or
     /// an unresolvable scheme slot — the caller falls back to plain
@@ -431,6 +468,16 @@ pub fn resolve_slide_diagrams(
                             b: rgb.b,
                             a: 255,
                         }),
+                    // `a:effectLst/a:outerShdw` -- the same "raw span
+                    // captured at read time, resolved once `clr_map`/
+                    // `scheme` are in scope" split as `fill`/`line`/
+                    // `gradient` above, through the reader an ordinary
+                    // `p:sp`'s own direct effect list already uses
+                    // (`outer_shadow_in_diagram_sp_pr`).
+                    shadow: s
+                        .effect_lst
+                        .as_deref()
+                        .and_then(|e| outer_shadow_in_diagram_sp_pr(e, clr_map, scheme)),
                     text_color: s
                         .font_scheme
                         .as_deref()
@@ -566,6 +613,12 @@ struct RawDspShape {
     fill_image_grayscale: bool,
     grad_fill: Option<GradientFill>,
     line_scheme: Option<String>,
+    /// `dsp:spPr/a:effectLst`'s own raw byte span, kept unresolved until
+    /// `clr_map`/`scheme` are in scope — the same "raw here, resolved in
+    /// [`resolve_slide_diagrams`]" split `fill_scheme`/`line_scheme`/
+    /// `grad_fill` already take, since an `a:outerShdw`'s color is an
+    /// `EG_ColorChoice` that only `crate::theme` can turn into RGB.
+    effect_lst: Option<Vec<u8>>,
     font_scheme: Option<String>,
     text_box_emu: Option<((i64, i64), (i64, i64))>,
     text_insets: TextInsets,
@@ -723,6 +776,15 @@ fn read_dsp_sp(
     let line_scheme = direct_child_by_local(tree, sp_pr, b"ln")
         .and_then(|ln| direct_child_by_local(tree, ln, b"solidFill"))
         .and_then(|n| scheme_color_name_in(tree, n));
+    // `a:effectLst` -- spPr's own DIRECT child, read the same raw-span way
+    // `a:gradFill` above is, and for the same reason: the whole element,
+    // resolved by `crate::theme`'s shared reader rather than re-walked
+    // here. Kept as bytes (not resolved yet) because the shadow's own
+    // color needs `clr_map`/`scheme`, which this function does not hold --
+    // `RawDspShape::effect_lst`'s own doc comment.
+    let effect_lst = direct_child_by_local(tree, sp_pr, b"effectLst")
+        .map(|n| tree.node(n).span)
+        .map(|span| tree.bytes(span).to_vec());
     // `dsp:sp`'s own `dsp:style/a:fontRef/a:schemeClr@val` -- a run with
     // no direct color (the common case: PowerPoint's diagram-drawing
     // fallback authors `a:rPr` bare, `<a:t>A</a:t>`, no `a:solidFill`
@@ -779,11 +841,43 @@ fn read_dsp_sp(
         fill_image_grayscale,
         grad_fill,
         line_scheme,
+        effect_lst,
         font_scheme,
         text_box_emu,
         text_insets,
         paragraphs,
     })
+}
+
+/// One diagram shape's `spPr`-level `a:effectLst` byte span -> its
+/// resolved `a:outerShdw`, or `None`.
+///
+/// A `dsp:spPr` (drawing part) and a `dgm:spPr` (a `data1.xml` point's own
+/// stored formatting) are **the same DrawingML `CT_ShapeProperties`
+/// element** under two namespaces, and both hold an ordinary
+/// `a:effectLst` — so both route through the very same
+/// [`crate::theme::resolve_shape_effect_shadow_full`] an ordinary `p:sp`'s
+/// own direct `p:spPr/a:effectLst` already goes through, rather than a
+/// second copy of that reader. The span is handed over as the single
+/// entry of a freshly built [`UnknownBag`] because that is the shape that
+/// function reads a `p:spPr`'s preserved-unknown children in; the anchor
+/// is irrelevant to reading (it only ever matters when a bag is
+/// re-serialized) and [`Anchor::AtEnd`] is the neutral choice.
+///
+/// The empty `shape_bag` is deliberate and is exactly what makes the
+/// `a:effectRef` tier not fire: see [`ResolvedDiagramShape::shadow`]'s own
+/// "disclosed gap" note. `theme_tree: None` says the same thing a second
+/// way — with no style ref there is nothing to look up in the theme's
+/// `a:effectStyleLst`, and that function already degrades gracefully on
+/// `None` rather than fabricating a shadow.
+pub(crate) fn outer_shadow_in_diagram_sp_pr(
+    effect_lst: &[u8],
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedOuterShadow> {
+    let mut sp_pr_bag = UnknownBag::new();
+    sp_pr_bag.push(Anchor::AtEnd, effect_lst.to_vec());
+    resolve_shape_effect_shadow_full(&UnknownBag::new(), &sp_pr_bag, None, clr_map, scheme)
 }
 
 /// One `a:bodyPr`'s own `@lIns`/`@tIns`/`@rIns`/`@bIns`/`@anchor` ->
