@@ -94,45 +94,52 @@
 //! resolve_placeholder_property` exactly as the fill category does.
 //! [`resolve_slide_strokes`] (no chain) is kept unchanged alongside it.
 //!
-//! **`p:clrMapOvr` (SPEC-04 LR-REQ-16), thirty-seventh run**: a slide's or
-//! slideLayout's own color-map override (`<a:overrideClrMapping .../>`,
-//! the same twelve `p:clrMap` attributes) or explicit non-override
-//! (`<a:masterClrMapping/>`) now resolves via [`read_clr_map_ovr`] +
-//! [`effective_clr_map`], wired into [`resolve_slide_background`] only (see
-//! that function's own doc comment for the per-level composition and the
-//! spec-reading judgement call on how a slide's own override interacts
-//! with its layout's). **Not yet wired into the fill/stroke placeholder-
-//! chain categories** ([`resolve_slide_fills_with_chain`]/
-//! [`resolve_slide_strokes_with_chain`] still resolve every level's
-//! `a:schemeClr` through the single master-derived `clr_map` their
-//! signatures already take) â€” doing so needs those two functions to also
-//! receive the slide's and layout's own raw XML (currently they only see
-//! the already-lifted [`ShapeTree`], which does not carry `p:clrMapOvr` at
-//! all), a real signature change touching every call site including this
-//! module's own dozen unit tests, deliberately deferred: **a from-scratch
-//! scan of every one of `Test_Examples/pptx`'s 235 files' actually-
-//! rendered slides (632 slide/layout pairs checked) through the real
-//! `resolve_slide_scene_with_theme` CLI-adjacent entry point found *zero*
-//! cases where `clrMapOvr` changes any currently-or-newly-resolvable
-//! color in this corpus at all** â€” every real `overrideClrMapping` found
-//! (34 file/part hits) is one of: an unused layout no slide actually
-//! references; a slide-level override whose own twelve slots are
-//! byte-identical to its master's default identity mapping (a documented
-//! no-op); or an override on a layout whose only schemeClr-referencing
-//! `p:bg`/placeholder-fill content already fails to resolve for an
-//! unrelated, pre-existing reason (a `p:bgRef` addressing a `blipFill`/
-//! `gradFill` `a:bgFillStyleLst` slot, still out of scope per this same
-//! doc's own fill-kind note below). This module's own hand-built unit
-//! tests are therefore this run's only proof the *mechanism* is correct;
-//! `render_e2e.rs` records the corpus-scan finding and a real-file non-
-//! regression render (byte-identical PNG output on two real files where
-//! `clrMapOvr` is syntactically present but inert) rather than a real
-//! visible-difference proof, honestly, since none exists in this corpus
-//! today. Revisit wiring the fill/stroke categories once either a real
-//! distinguishing file turns up or the signature-change cost is judged
-//! worth paying anyway.
+//! **`p:clrMapOvr` (SPEC-04 LR-REQ-16)**: a slide's or slideLayout's own
+//! color-map override (`<a:overrideClrMapping .../>`, the same twelve
+//! `p:clrMap` attributes) or explicit non-override
+//! (`<a:masterClrMapping/>`) resolves via [`read_clr_map_ovr`] +
+//! [`effective_clr_map`], composed into one **chained** map by
+//! [`effective_clr_map_chained`]: the slide's own override, else its
+//! layout's, else the slideMaster's `p:clrMap`.
 //!
-//! **`a:objectDefaults` (SPEC-04 LR-A1 step 4, LR-REQ-21), this run**: a
+//! The thirty-seventh run landed this half-wired, and both halves of what
+//! it deferred turned out to be load-bearing. It (a) read
+//! `<a:masterClrMapping/>` as "bind to the master, skipping my layout"
+//! and applied each part's own override only to that part's own content,
+//! and (b) wired it into [`resolve_slide_background`] alone, leaving every
+//! shape fill, stroke, text-run and gradient color on the slide resolving
+//! through the raw master-derived map -- on the strength of a corpus scan
+//! that concluded no file in `Test_Examples` exercised a visible
+//! difference. That conclusion was wrong.
+//! `Test_Examples/pptx/lo_sd_layout-clrmap-override.pptx` authors
+//! `<a:overrideClrMapping bg1="dk1" tx1="lt1" bg2="dk2" tx2="lt2" .../>`
+//! on its *layout* and `<a:masterClrMapping/>` on its *slide*, and real
+//! PowerPoint renders that slide inverted -- black ground, white `tx1`
+//! text, a black `bg1`-filled rectangle -- while this renderer painted
+//! the un-inverted map, wrong in 97% of pixels (fidelity score 573,
+//! SSIM 0.019, the worst fixture in the corpus by a factor of four).
+//!
+//! So `<a:masterClrMapping/>` means "I declare no override of my own" and
+//! falls through to what the part inherits, and
+//! [`crate::render::resolve_slide_scene_with_theme`] now hoists the
+//! chained map once and hands it to *every* color category, keeping the
+//! raw master map only for the three `p:bg` chains, which walk
+//! slide/layout/master themselves and apply each level's own effective map
+//! per level. Two properties keep this from disturbing decks that author
+//! no override: [`effective_clr_map_chained`] returns `master_map`
+//! unchanged when neither part overrides, and slots an override leaves
+//! untouched still fall back per-slot.
+//!
+//! One related fix travels with it. [`resolve_slide_background`]'s
+//! fallback conflated "no level authors a `p:bg` at all" (the spec's
+//! implicit default, which is `bg1` through the effective map -- black
+//! under this fixture's override) with "a `p:bg` is authored but this
+//! renderer cannot resolve it yet" (an honest unresolved, where opaque
+//! white stays the conservative placeholder). [`has_authored_bg`] now
+//! tells them apart; `poi_themes.pptx` slide9's unresolvable `p:bgRef`
+//! into a `blipFill` style slot is the second case and is pinned
+//! unchanged in `render_e2e.rs`.
+//!//! **`a:objectDefaults` (SPEC-04 LR-A1 step 4, LR-REQ-21), this run**: a
 //! generic shape's own theme-wide default fill â€” `a:theme/a:objectDefaults/
 //! a:spDef`, ECMA's `CT_ObjectStyleDefaults`' shape-category default
 //! definition â€” now sits between the placeholder chain (step 3,
@@ -484,15 +491,68 @@ pub fn read_clr_map_ovr(tree: &RawTree) -> Option<ClrMap> {
 /// resolves to `Some`, else `master_map` verbatim -- covering both the
 /// "no `p:clrMapOvr` at all" and "explicit `<a:masterClrMapping/>`" cases,
 /// and (best-effort, same degrade posture every other chain lookup in this
-/// module already follows) `tree = None` (an unresolvable part). See
-/// [`read_clr_map_ovr`]'s own doc comment for the "independent per part,
-/// always relative to the master, never chained through another non-
-/// master part's own override" judgement call this function's callers
-/// rely on.
+/// module already follows) `tree = None` (an unresolvable part).
+///
+/// This is the **one-hop building block**, not the map a slide's own
+/// content should be resolved through -- for that, use
+/// [`effective_clr_map_chained`], which composes two hops so a layout's
+/// override reaches the slides that use it. Calling this directly with
+/// the master map is correct only for a part resolving its *own*
+/// authored references at its *own* level (as the three `p:bg` chains
+/// do, one level at a time).
 #[must_use]
 pub fn effective_clr_map(tree: Option<&RawTree>, master_map: &ClrMap) -> ClrMap {
     tree.and_then(read_clr_map_ovr)
         .unwrap_or_else(|| master_map.clone())
+}
+
+/// The **chained** effective clrMap a slide's own content resolves its
+/// `a:schemeClr` mapped names (`bg1`/`tx1`/`bg2`/`tx2`/`accent*`/`hlink`/
+/// `folHlink`) through: the slide's own `<a:overrideClrMapping/>` when it
+/// has one, else its slideLayout's own, else the slideMaster's `p:clrMap`
+/// (`master_map`) -- i.e. [`effective_clr_map`] applied twice, layout
+/// first, so the layout's override becomes the slide's *fallback* rather
+/// than being skipped over.
+///
+/// **This supersedes the thirty-seventh run's "independent per part,
+/// always relative to the master, never chained" reading of
+/// [`read_clr_map_ovr`]'s doc comment**, which is contradicted by real
+/// PowerPoint output: `Test_Examples/pptx/lo_sd_layout-clrmap-override`
+/// authors `<a:overrideClrMapping bg1="dk1" tx1="lt1" .../>` on its
+/// *layout* and an explicit `<a:masterClrMapping/>` on its *slide*, and
+/// PowerPoint renders that slide's own `bg1`-filled shapes black and its
+/// own `tx1` text white -- the layout's override reaching the slide's own
+/// content. `<a:masterClrMapping/>` therefore means "I declare no
+/// override of my own" (fall through to what I inherit), not "skip my
+/// layout and bind to the master". Slots the override leaves untouched
+/// still fall back to `master_map` inside [`clr_map_from_attrs`]'s own
+/// per-slot `None`, so a partial override is not a wholesale reset.
+#[must_use]
+pub fn effective_clr_map_chained(
+    slide_tree: Option<&RawTree>,
+    layout_tree: Option<&RawTree>,
+    master_map: &ClrMap,
+) -> ClrMap {
+    let layout_map = effective_clr_map(layout_tree, master_map);
+    effective_clr_map(slide_tree, &layout_map)
+}
+
+/// Whether this part authors a `p:cSld/p:bg` element **at all**,
+/// regardless of whether its contents resolve to a color here.
+///
+/// [`resolve_slide_background`] needs to tell two very different
+/// situations apart, which its single `Rgba8::WHITE` fallback previously
+/// conflated: (a) *no level in the chain authors a background* -- the
+/// spec's own implicit default applies, which is the `bg1` mapped name
+/// resolved through the slide's effective color map, not a literal white;
+/// and (b) *a background is authored but this renderer cannot resolve it
+/// yet* (e.g. a `p:bgRef` addressing an `a:bgFillStyleLst` `blipFill`
+/// slot) -- an honest "unresolved" for which opaque white stays the
+/// conservative placeholder rather than a guessed color.
+fn has_authored_bg(tree: &RawTree) -> bool {
+    find_first_by_local_name(tree, tree.root_index(), b"cSld")
+        .and_then(|csld| find_first_by_local_name(tree, csld, b"bg"))
+        .is_some()
 }
 
 /// What a shape's own `p:spPr/a:solidFill` (or a style-ref's own color
@@ -3707,21 +3767,22 @@ pub fn show_master_sp(tree: &RawTree) -> bool {
 /// matching the spec's own explicit default rather than leaving the
 /// background unpainted.
 ///
-/// **`p:clrMapOvr`, thirty-seventh run**: `clr_map` is the slideMaster's
-/// own `p:clrMap` (exactly as before); each of the three levels above now
-/// resolves its **own** `a:schemeClr` references (if its own `p:bg`
-/// declares any) against its **own** [`effective_clr_map`] rather than
-/// uniformly against `master_map` -- a slide/layout with no `p:clrMapOvr`
-/// of its own (or an explicit `<a:masterClrMapping/>`) resolves exactly as
-/// before (`effective_clr_map` returns `clr_map` verbatim in both cases),
-/// so this is purely additive: only a real `<a:overrideClrMapping/>`
-/// changes any observable output. The master level is never given its own
-/// override (`p:sldMaster` has no `p:clrMapOvr` choice in ECMA-376 -- its
-/// `p:clrMap` *is* the map, full stop), so it always resolves against
-/// `clr_map` directly, same as before. See [`read_clr_map_ovr`]'s own doc
-/// comment for the "independent per part, always relative to the master"
-/// reading, and this module's own top doc comment for why the fill/stroke
-/// placeholder-chain categories do not yet have this same treatment.
+/// **`p:clrMapOvr`**: `clr_map` here is the slideMaster's own `p:clrMap`
+/// -- deliberately the *raw* master map, not the chained one
+/// [`crate::render::resolve_slide_scene_with_theme`] hands every other
+/// color category, because this function walks the three levels itself
+/// and each level must resolve its own authored `p:bg` against its own
+/// map: the slide against [`effective_clr_map_chained`]'s result (its own
+/// override, else its layout's), the layout against its own override,
+/// and the master against `clr_map` directly (`p:sldMaster` has no
+/// `p:clrMapOvr` choice in ECMA-376 -- its `p:clrMap` *is* the map).
+///
+/// The terminal fallback is **not** unconditionally white: when no level
+/// authors a `p:bg` at all ([`has_authored_bg`]) the spec's implicit
+/// default applies, which is `bg1` through the slide's effective map --
+/// still white under the ordinary identity mapping, black under a
+/// `bg1="dk1"` override. Opaque white is kept only for the genuinely
+/// different "authored but unresolvable" case.
 #[must_use]
 pub fn resolve_slide_background(
     slide_tree: &RawTree,
@@ -3731,17 +3792,36 @@ pub fn resolve_slide_background(
     clr_map: &ClrMap,
     scheme: &ColorScheme,
 ) -> ResolvedColor {
-    let clr_map_slide = effective_clr_map(Some(slide_tree), clr_map);
     let clr_map_layout = effective_clr_map(layout_tree, clr_map);
+    let clr_map_slide = effective_clr_map(Some(slide_tree), &clr_map_layout);
     let levels: [(Option<&RawTree>, &ClrMap); 3] = [
         (Some(slide_tree), &clr_map_slide),
         (layout_tree, &clr_map_layout),
         (master_tree, clr_map),
     ];
+    let mut any_level_authors_bg = false;
     for (tree, level_map) in levels {
         let Some(tree) = tree else { continue };
+        any_level_authors_bg |= has_authored_bg(tree);
         if let Some(color) = resolve_bg_full(tree, theme_tree, level_map, scheme) {
             return color;
+        }
+    }
+    // Nothing in the chain authors a `p:bg` at all -- the spec's own
+    // implicit default, `bg1` through the slide's effective color map
+    // ([`has_authored_bg`]'s own doc comment for why this case is kept
+    // apart from "authored but unresolvable"). With the ordinary identity
+    // master map (`bg1="lt1"`, `lt1` = `window`/`FFFFFF`) this resolves to
+    // the exact same opaque white as before, so it is invisible on every
+    // deck without a real `bg`-slot color-map override.
+    if !any_level_authors_bg {
+        if let Some(rgb) = resolve_scheme_color_name("bg1", &clr_map_slide, scheme) {
+            return ResolvedColor {
+                r: rgb.r,
+                g: rgb.g,
+                b: rgb.b,
+                a: 255,
+            };
         }
     }
     ResolvedColor {
@@ -3854,8 +3934,8 @@ pub fn resolve_slide_background_gradient(
     clr_map: &ClrMap,
     scheme: &ColorScheme,
 ) -> Option<ResolvedGradient> {
-    let clr_map_slide = effective_clr_map(Some(slide_tree), clr_map);
     let clr_map_layout = effective_clr_map(layout_tree, clr_map);
+    let clr_map_slide = effective_clr_map(Some(slide_tree), &clr_map_layout);
     let levels: [(Option<&RawTree>, &ClrMap); 3] = [
         (Some(slide_tree), &clr_map_slide),
         (layout_tree, &clr_map_layout),
@@ -10510,19 +10590,146 @@ mod tests {
              mapping (bg1 -> lt1)"
         );
     }
+    /// The layout carries the override and the slide explicitly declares
+    /// `<a:masterClrMapping/>` -- **exactly** the shape of
+    /// `Test_Examples/pptx/lo_sd_layout-clrmap-override.pptx`, whose real
+    /// PowerPoint rendering (`agent2/ppt_png` ground truth) paints that
+    /// slide's own `bg1`-filled rectangle black and its `tx1` text white.
+    /// So `<a:masterClrMapping/>` means "I declare no override of my own",
+    /// and the slide inherits its *layout's* -- it does not reach past the
+    /// layout and bind to the master. The pre-existing per-part
+    /// [`effective_clr_map`] would have returned the master map here.
+    #[test]
+    fn effective_clr_map_chained_falls_through_a_master_clr_mapping_slide_to_its_layouts_override(
+    ) {
+        let (_, master_map) = scheme_and_map(); // master: bg1 -> lt1
+        let slide = parse_bytes(
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:spTree/></p:cSld>
+  <p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>
+</p:sld>"#,
+        );
+        let layout = parse_bytes(
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:spTree/></p:cSld>
+  <p:clrMapOvr><a:overrideClrMapping bg1="dk1" tx1="lt1" bg2="dk2" tx2="lt2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/></p:clrMapOvr>
+</p:sldLayout>"#,
+        );
+        let chained = effective_clr_map_chained(Some(&slide), Some(&layout), &master_map);
+        assert_eq!(chained.resolve("bg1"), Some("dk1"));
+        assert_eq!(chained.resolve("tx1"), Some("lt1"));
+        assert_eq!(
+            chained.resolve("accent1"),
+            Some("accent1"),
+            "slots the override leaves identity stay identity -- the fixture's \
+             own built-in control, pixel-correct before and after"
+        );
+    }
 
-    /// **Hand-built fixture, honestly**: proves the `resolve_slide_background`
-    /// per-level composition itself works correctly (a layout's own `p:bg`
-    /// resolves its `a:schemeClr` through *that layout's own* effective
-    /// `clrMapOvr`, not the master's plain map) -- `render_e2e.rs`'s own
-    /// `real_world_*` tests record why no found file in
-    /// `Test_Examples/pptx` currently exercises a *visible* difference from
-    /// this (every real `overrideClrMapping` hit is either an unused
-    /// layout, an identity no-op, or blocked by an unrelated blipFill-style-
-    /// ref gap), so this fixture is this run's only proof the mechanism
-    /// itself is correct, same honest posture prior runs' own hand-built-
-    /// fixture-only slices used (e.g. stroke-color/dash placeholder
-    /// inheritance).
+    /// A slide that declares a real override of its own outranks its
+    /// layout's (ECMA-376's nearest-wins chain, same shape as every other
+    /// slide -> layout -> master property chain in this module).
+    #[test]
+    fn effective_clr_map_chained_prefers_the_slides_own_override_over_its_layouts() {
+        let (_, master_map) = scheme_and_map();
+        let slide = parse_bytes(
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:spTree/></p:cSld>
+  <p:clrMapOvr><a:overrideClrMapping bg1="lt2" tx1="dk2" bg2="lt1" tx2="dk1" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/></p:clrMapOvr>
+</p:sld>"#,
+        );
+        let layout = parse_bytes(
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:spTree/></p:cSld>
+  <p:clrMapOvr><a:overrideClrMapping bg1="dk1" tx1="lt1" bg2="dk2" tx2="lt2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/></p:clrMapOvr>
+</p:sldLayout>"#,
+        );
+        let chained = effective_clr_map_chained(Some(&slide), Some(&layout), &master_map);
+        assert_eq!(chained.resolve("bg1"), Some("lt2"));
+        assert_eq!(chained.resolve("tx1"), Some("dk2"));
+    }
+
+    /// Regression guard for the overwhelmingly common real-world case:
+    /// neither part declares an override, so the chain must reproduce the
+    /// master's own `p:clrMap` exactly -- this is what keeps the change
+    /// byte-invisible on every deck that authors no override.
+    #[test]
+    fn effective_clr_map_chained_falls_back_to_the_master_map_when_neither_part_overrides() {
+        let (_, master_map) = scheme_and_map();
+        let slide = parse_bytes(&sld_with_bg(""));
+        let layout = parse_bytes(&sld_with_bg(""));
+        let chained = effective_clr_map_chained(Some(&slide), Some(&layout), &master_map);
+        assert_eq!(chained.resolve("bg1"), master_map.resolve("bg1"));
+        assert_eq!(chained.resolve("tx1"), master_map.resolve("tx1"));
+        assert_eq!(chained.resolve("accent1"), master_map.resolve("accent1"));
+        let no_layout = effective_clr_map_chained(Some(&slide), None, &master_map);
+        assert_eq!(no_layout.resolve("bg1"), master_map.resolve("bg1"));
+    }
+
+    /// No level in the chain authors a `p:bg` at all -- `lo_sd_layout-
+    /// clrmap-override.pptx`'s exact situation. PowerPoint paints the
+    /// implicit default, `bg1` through the slide's effective map, which the
+    /// layout's override sends to `dk1` (black); the old unconditional
+    /// `Rgba8::WHITE` fallback painted white, inverting the whole slide.
+    #[test]
+    fn resolve_slide_background_defaults_to_bg1_through_the_effective_map_when_no_level_authors_a_bg(
+    ) {
+        let (scheme, master_map) = scheme_and_map(); // bg1 -> lt1 (white), dk1 = black
+        let slide = parse_bytes(&sld_with_bg(""));
+        let layout = parse_bytes(
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:spTree/></p:cSld>
+  <p:clrMapOvr><a:overrideClrMapping bg1="dk1" tx1="lt1" bg2="dk2" tx2="lt2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/></p:clrMapOvr>
+</p:sldLayout>"#,
+        );
+        let resolved =
+            resolve_slide_background(&slide, Some(&layout), None, None, &master_map, &scheme);
+        assert_eq!(
+            (resolved.r, resolved.g, resolved.b, resolved.a),
+            (0, 0, 0, 255),
+            "no p:bg anywhere -> the spec default bg1, through the layout's own \
+             override (bg1 -> dk1 -> black), not a literal white"
+        );
+    }
+
+    /// The other half of the [`has_authored_bg`] split: a `p:bg` **is**
+    /// authored, but this renderer cannot resolve it (here a `p:bgRef` with
+    /// no theme tree to look its index up in). That is an honest
+    /// "unresolved", not the spec's implicit default, so opaque white stays
+    /// the conservative placeholder even under a dark override -- never a
+    /// guessed color for a background PowerPoint actually paints as
+    /// something else entirely (a picture or gradient style-list slot).
+    #[test]
+    fn resolve_slide_background_keeps_defaulting_to_white_when_an_authored_bg_fails_to_resolve() {
+        let (scheme, master_map) = scheme_and_map();
+        let slide = parse_bytes(&sld_with_bg(""));
+        let layout = parse_bytes(
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:bg><p:bgRef idx="1003"><a:schemeClr val="bg2"/></p:bgRef></p:bg><p:spTree/></p:cSld>
+  <p:clrMapOvr><a:overrideClrMapping bg1="dk1" tx1="lt1" bg2="dk2" tx2="lt2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/></p:clrMapOvr>
+</p:sldLayout>"#,
+        );
+        let resolved =
+            resolve_slide_background(&slide, Some(&layout), None, None, &master_map, &scheme);
+        assert_eq!(
+            (resolved.r, resolved.g, resolved.b, resolved.a),
+            (255, 255, 255, 255)
+        );
+    }
+
+    /// Hand-built fixture for one specific level of the composition: a
+    /// layout that authors *both* a `p:bg` and an override resolves that
+    /// `p:bg`'s own `a:schemeClr` through its own override, not the
+    /// master's plain map. (The doc here previously claimed no found file
+    /// exercised a visible `clrMapOvr` difference; `render_e2e.rs`'s
+    /// `real_world_layout_clr_map_ovr_inverts_the_slides_own_bg_and_tx_
+    /// colors` is that file, and this is no longer the only proof.)
     #[test]
     fn resolve_slide_background_uses_the_layouts_own_clr_map_override_not_the_masters() {
         let (scheme, master_map) = scheme_and_map(); // master: bg1 -> lt1 (white)

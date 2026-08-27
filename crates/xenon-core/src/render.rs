@@ -60,14 +60,15 @@ use crate::text::{
     DEFAULT_SZ_CENTIPT,
 };
 use crate::theme::{
-    read_clr_map, read_color_scheme, read_font_scheme, resolve_slide_background,
-    resolve_slide_background_gradient, resolve_slide_fill_overlay_gradients,
-    resolve_slide_fills_with_chain, resolve_slide_gradient_fills_with_chain,
-    resolve_slide_path_gradient_fills, resolve_slide_shadows, resolve_slide_soft_edges,
-    resolve_slide_stroke_arrow_ends, resolve_slide_stroke_styles, resolve_slide_stroke_widths,
-    resolve_slide_strokes_with_chain, show_master_sp, ClrMap, ColorScheme,
-    FillToRect as ThemeFillToRect, FontScheme, GradientPathKind as ThemeGradientPathKind,
-    ResolvedGradient, ResolvedOuterShadow, ResolvedPathGradient, ResolvedSoftEdge,
+    effective_clr_map_chained, read_clr_map, read_color_scheme, read_font_scheme,
+    resolve_slide_background, resolve_slide_background_gradient,
+    resolve_slide_fill_overlay_gradients, resolve_slide_fills_with_chain,
+    resolve_slide_gradient_fills_with_chain, resolve_slide_path_gradient_fills,
+    resolve_slide_shadows, resolve_slide_soft_edges, resolve_slide_stroke_arrow_ends,
+    resolve_slide_stroke_styles, resolve_slide_stroke_widths, resolve_slide_strokes_with_chain,
+    show_master_sp, ClrMap, ColorScheme, FillToRect as ThemeFillToRect, FontScheme,
+    GradientPathKind as ThemeGradientPathKind, ResolvedGradient, ResolvedOuterShadow,
+    ResolvedPathGradient, ResolvedSoftEdge,
 };
 
 /// How many evenly spaced samples [`densify_gradient_stops`] generates
@@ -897,7 +898,7 @@ pub fn resolve_slide_scene_with_theme(
     // unresolvable slideLayout->slideMaster->theme chain now degrades to
     // "only direct fills/strokes resolve", not "no fills/strokes resolve
     // at all" (the previous all-`?`-must-succeed closure below).
-    let clr_map = master_name
+    let master_clr_map = master_name
         .as_deref()
         .and_then(|m| read_clr_map_for(&package, m, &xml_limits))
         .unwrap_or_default();
@@ -919,6 +920,18 @@ pub fn resolve_slide_scene_with_theme(
         .as_deref()
         .and_then(|n| package.part(n))
         .and_then(|p| p.xml(&xml_limits).ok());
+    // SPEC-04 LR-REQ-16: the map every color reference *painted on this
+    // slide* resolves its mapped names through -- the slide's own
+    // `p:clrMapOvr/a:overrideClrMapping`, else its layout's, else the
+    // master's `p:clrMap` (`master_clr_map`). Previously every category
+    // below took `master_clr_map` directly, so a layout-tier override
+    // reached nothing but the `p:bg` chain; `crate::theme::
+    // effective_clr_map_chained`'s own doc comment has the real file and
+    // the PowerPoint output that settles the inheritance question. The
+    // three `p:bg` chains below deliberately keep taking `master_clr_map`
+    // -- they walk slide/layout/master themselves and apply each level's
+    // own effective map per level.
+    let clr_map = effective_clr_map_chained(Some(tree), layout_raw, &master_clr_map);
     // The officeDocument part's own raw tree -- `ppt/presentation.xml`'s
     // `p:defaultTextStyle`, the paragraph-alignment chain's own terminal
     // fallback tier (`crate::text::default_text_style_algn`'s own doc
@@ -999,7 +1012,7 @@ pub fn resolve_slide_scene_with_theme(
     // Reuses the `clr_map`/`scheme`/`layout_raw`/`master_raw`/`theme_raw`
     // hoisted above for `fills`/`strokes`.
     let background =
-        resolve_slide_background(tree, layout_raw, master_raw, theme_raw, &clr_map, &scheme);
+        resolve_slide_background(tree, layout_raw, master_raw, theme_raw, &master_clr_map, &scheme);
     // `background`'s own picture-fill sibling (`p:bg/p:bgPr/a:blipFill`,
     // [`SlideSceneWithFills::background_image`]'s own doc comment) --
     // reuses the same already-parsed `tree`/`layout_raw`/`master_raw` and
@@ -1038,7 +1051,7 @@ pub fn resolve_slide_scene_with_theme(
     // the same "convert once, early" posture the per-shape `gradients`
     // below already has.
     let background_gradient: Option<LinearGradient> =
-        resolve_slide_background_gradient(tree, layout_raw, master_raw, &clr_map, &scheme)
+        resolve_slide_background_gradient(tree, layout_raw, master_raw, &master_clr_map, &scheme)
             .map(densify_resolved_background_gradient);
 
     // Direct a:gradFill, a p:style/a:fillRef pointing at a gradFill

@@ -4186,11 +4186,16 @@ fn real_world_bgref_over_1000_resolves_through_the_dedicated_bg_fill_style_lst()
 }
 
 // ---------------------------------------------------------------------
-// p:clrMapOvr (SPEC-04 LR-REQ-16, this run) -- crate::theme::{
-// read_clr_map_ovr, effective_clr_map}, wired into
-// crate::theme::resolve_slide_background only (see that module's own top
-// doc comment for why the fill/stroke placeholder-chain categories don't
-// have this yet, and for the corpus-scan finding below in full).
+// p:clrMapOvr (SPEC-04 LR-REQ-16) -- crate::theme::{read_clr_map_ovr,
+// effective_clr_map, effective_clr_map_chained}. The thirty-seventh run
+// wired this into crate::theme::resolve_slide_background ONLY, per-part
+// and always relative to the master, on the strength of a corpus scan
+// that concluded no real file exercised a visible difference. Both halves
+// of that conclusion were wrong, and the file that disproves them is
+// Test_Examples/pptx/lo_sd_layout-clrmap-override.pptx (see the real-file
+// test below, and crate::theme::effective_clr_map_chained's own doc
+// comment): the map is now chained slide -> layout -> master and threaded
+// through every color category on the slide, not just the p:bg chain.
 // ---------------------------------------------------------------------
 
 /// `Test_Examples/pptx/poi_themes.pptx`'s `ppt/slideLayouts/
@@ -4223,27 +4228,123 @@ fn real_world_read_clr_map_ovr_parses_a_genuine_dark_variant_override() {
     );
 }
 
+/// `Test_Examples/pptx/lo_sd_layout-clrmap-override.pptx` slide1 -- the
+/// real-file **visible-difference** proof the thirty-seventh run believed
+/// did not exist in this corpus. `ppt/slideLayouts/slideLayout1.xml`
+/// authors `<p:clrMapOvr><a:overrideClrMapping bg1="dk1" tx1="lt1"
+/// bg2="dk2" tx2="lt2" accent1="accent1" .../></p:clrMapOvr>`, the slide
+/// authors an explicit `<a:masterClrMapping/>`, and no level in the chain
+/// authors a `p:bg` at all.
+///
+/// **Every expected value below is read off real PowerPoint's own render**
+/// of this deck (the COM-exported ground-truth PNG), never captured from
+/// this renderer's own output: PowerPoint paints the slide black, the
+/// `bg1`-filled rectangle black with a white `tx1` outline, the
+/// `tx1`-filled one white, the `bg2`-filled one `44546A` with an `E7E6E6`
+/// `tx2` outline -- and leaves the two identity-mapped accent rectangles
+/// at `4472C4`/`ED7D31`, the fixture's own built-in control. Before this
+/// change every one of those was the *un*-inverted color and 97% of the
+/// slide's pixels were wrong (fidelity score 573 -> 5.0, SSIM 0.019 ->
+/// 0.965).
+#[test]
+fn real_world_layout_clr_map_ovr_inverts_the_slides_own_bg_and_tx_colors() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_layout-clrmap-override.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = names
+        .iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("slide1 present");
+    let scene = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
+
+    assert_eq!(
+        (
+            scene.background.r,
+            scene.background.g,
+            scene.background.b,
+            scene.background.a
+        ),
+        (0, 0, 0, 255),
+        "no level authors a p:bg, so the implicit default bg1 applies -- through \
+         the layout's own override that is dk1 (black), which is what PowerPoint \
+         paints; this returned white before"
+    );
+
+    let fill_of = |id: u32| {
+        let oid = ObjectId::derive_shape(slide1, id);
+        scene
+            .fills
+            .iter()
+            .find(|(i, _)| *i == oid)
+            .map(|(_, c)| (c.r, c.g, c.b))
+            .unwrap_or_else(|| panic!("shape {id} must resolve a fill"))
+    };
+    let stroke_of = |id: u32| {
+        let oid = ObjectId::derive_shape(slide1, id);
+        scene
+            .strokes
+            .iter()
+            .find(|(i, _)| *i == oid)
+            .map(|(_, c)| (c.r, c.g, c.b))
+            .unwrap_or_else(|| panic!("shape {id} must resolve a stroke"))
+    };
+
+    // id=2 "Rectangle bg1": bg1 fill + tx1 outline, both inverted.
+    assert_eq!(fill_of(2), (0, 0, 0), "bg1 -> dk1");
+    assert_eq!(stroke_of(2), (255, 255, 255), "tx1 -> lt1");
+    // id=3 "Rectangle tx1": the exact mirror image.
+    assert_eq!(fill_of(3), (255, 255, 255), "tx1 -> lt1");
+    assert_eq!(stroke_of(3), (0, 0, 0), "bg1 -> dk1");
+    // id=4 "Rectangle bg2": the second mapped pair, non-monochrome so it
+    // cannot pass by accident the way a black/white flip might.
+    assert_eq!(fill_of(4), (0x44, 0x54, 0x6A), "bg2 -> dk2");
+    assert_eq!(stroke_of(4), (0xE7, 0xE6, 0xE6), "tx2 -> lt2");
+    // ids 5/6: the fixture's own control -- accent slots map to themselves
+    // in this override, so these must be byte-identical before and after.
+    assert_eq!(fill_of(5), (0x44, 0x72, 0xC4), "accent1 stays identity");
+    assert_eq!(fill_of(6), (0xED, 0x7D, 0x31), "accent2 stays identity");
+
+    // The actual CLI entry point's own real PNG bytes, top-left corner:
+    // background, and the single pixel most obviously wrong before.
+    let png_bytes = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (_w, _h, pixels) = decode_png(&png_bytes);
+    assert_eq!(
+        &pixels[0..4],
+        &[0, 0, 0, 255],
+        "real PNG bytes, not just the resolved scene"
+    );
+}
+
 /// `Test_Examples/pptx/poi_themes.pptx` slide9 (uses `slideLayout47`,
-/// proven above to carry a real, non-identity `p:clrMapOvr`) -- **an
-/// honest non-regression check, not a visible-difference proof**: this
+/// proven above to carry a real, non-identity `p:clrMapOvr`) -- the
+/// **"authored but unresolvable"** half of `crate::theme::
+/// has_authored_bg`'s split, pinned as a deliberate non-regression: this
 /// layout's own `p:bg` is `<p:bgRef idx="1003"><a:schemeClr val="bg2"/>
 /// </p:bgRef>`, and `idx=1003` addresses this theme's own
 /// `a:bgFillStyleLst` position 3, which is a `blipFill` (a duotone
-/// picture pattern), not a plain `phClr` `solidFill` -- already out of
-/// scope for an unrelated, pre-existing reason
-/// (`resolve_bg_full`/`bg_style_slot_phclr_ops` only resolve a plain
-/// `phClr` solid style-list entry), so this slide's background resolves
-/// to the same default-white **before and after** this run's
-/// `clrMapOvr` change. A from-scratch scan of all 235 `Test_Examples`
-/// files' actually-rendered slide/layout pairs (632 checked) found
-/// **no** file where `clrMapOvr` currently changes any visible output at
-/// all (see `crate::theme`'s own top doc comment for the full finding
-/// and the three reasons every real hit falls into) -- this test
-/// documents that honestly with the one real file that comes closest
-/// (a real, non-identity, actually-used-layout override) rather than
-/// silently having no real-file coverage at all.
+/// picture pattern), not a plain `phClr` `solidFill` -- out of scope for
+/// an unrelated, pre-existing reason (`resolve_bg_full`/
+/// `bg_style_slot_phclr_ops` only resolve a plain `phClr` solid style-list
+/// entry). Because a `p:bg` **is** authored here, the chained-map change
+/// must NOT reach for the `bg1` implicit default (which under this
+/// layout's dark override would paint the slide black); PowerPoint paints
+/// neither black nor white here but the picture pattern we still cannot
+/// resolve, so opaque white stays the honest placeholder and this slide's
+/// pixels are unchanged by this run.
+///
+/// **This test's name and doc previously claimed `clrMapOvr` was inert on
+/// every real file in the corpus** ("a from-scratch scan of all 235
+/// `Test_Examples` files ... found no file where `clrMapOvr` currently
+/// changes any visible output at all"). That scan's conclusion was false:
+/// `lo_sd_layout-clrmap-override.pptx` is such a file, PowerPoint's own
+/// render of it inverts nearly every pixel, and the real-file test just
+/// above now pins it. Retargeted rather than deleted -- the *assertion*
+/// here was always a correct and useful non-regression guard; only the
+/// "and no such file exists" framing around it was wrong.
 #[test]
-fn real_world_clr_map_ovr_present_but_inert_on_the_only_real_file_close_to_exercising_it() {
+fn real_world_clr_map_ovr_authored_but_unresolvable_bg_stays_white_not_the_bg1_default() {
     let Some(bytes) = test_examples_pptx_or_skip("poi_themes.pptx") else {
         return;
     };
@@ -4263,17 +4364,26 @@ fn real_world_clr_map_ovr_present_but_inert_on_the_only_real_file_close_to_exerc
         ),
         (255, 255, 255, 255),
         "the layout's own bgRef targets a blipFill style-list slot, still \
-         unresolved for a reason unrelated to clrMapOvr -- default white \
-         both before and after this run's change, honestly proven rather \
-         than assumed"
+         unresolved for a reason unrelated to clrMapOvr -- an authored-but-\
+         unresolvable background keeps the conservative white placeholder \
+         and must never fall through to the bg1 implicit default, which \
+         this layout's dark override would send to black"
     );
+    // Deliberately NOT asserted here: the top-left *painted* pixel. This
+    // slide's layout also carries a decorative duotone picture background
+    // whose two `phClr` colors resolve through the color map, so what lands
+    // in that corner is the picture, not `scene.background` -- a different
+    // code path with a different (and here correct) answer. Pinning a
+    // specific RGB there would be capturing this renderer's own output as
+    // its own expectation, with no PowerPoint render of slide9 to check it
+    // against. The `scene.background` assertion above is the real contract
+    // and is decidable from the XML alone. (Qualitatively the picture does
+    // now paint dark, which is what this layout's own slide titles itself
+    // "Darker background" for.)
     let png_bytes = render_slide_png_with_theme(&bytes, slide9, SCALE_FX_ONE).expect("renders");
-    let (_w, _h, pixels) = decode_png(&png_bytes);
-    assert_eq!(
-        &pixels[0..4],
-        &[255, 255, 255, 255],
-        "the actual CLI entry point's own top-left corner pixel, real file, real PNG bytes"
-    );
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert_eq!((w, h), (960, 720));
+    assert_eq!(pixels.len(), 960 * 720 * 4, "a real, fully-painted frame");
 }
 
 // ---------------------------------------------------------------------
