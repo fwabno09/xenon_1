@@ -2493,19 +2493,11 @@ fn resolve_slide_render_inputs(
         .into_iter()
         .map(|(id, c)| (id, resolved_color_to_rgba8(c)))
         .collect();
-    let shadows: Vec<(ObjectId, ShadowPaint)> = shadows
+    // `mut`: `diagram_paint_additions` below contributes a shadow per
+    // diagram band that authors one, extended in after this conversion.
+    let mut shadows: Vec<(ObjectId, ShadowPaint)> = shadows
         .into_iter()
-        .map(|(id, sh)| {
-            (
-                id,
-                ShadowPaint {
-                    color: resolved_color_to_rgba8(sh.color),
-                    dx_emu: sh.dx_emu,
-                    dy_emu: sh.dy_emu,
-                    blur_emu: sh.blur_emu,
-                },
-            )
-        })
+        .map(|(id, sh)| (id, resolved_shadow_to_paint(sh)))
         .collect();
     let soft_edges: Vec<(ObjectId, SoftEdgePaint)> = soft_edges
         .into_iter()
@@ -2560,6 +2552,7 @@ fn resolve_slide_render_inputs(
         dsp_gradients,
         dsp_widths,
         dsp_custom_paths,
+        dsp_shadows,
     ) = diagram_paint_additions(&diagrams, &scene);
     scene.shapes.extend(dsp_shapes);
     fills.extend(dsp_fills);
@@ -2578,6 +2571,16 @@ fn resolve_slide_render_inputs(
     // picture source (`p:pic`, an ordinary shape's own direct
     // `a:blipFill`, an OLE preview) already populates above.
     images.extend(dsp_images);
+    // A diagram band's own `a:outerShdw` -- converted through the very
+    // same `ResolvedOuterShadow` -> `ShadowPaint` mapping every other
+    // shape's shadow above went through (`resolved_shadow_to_paint`), and
+    // extended into the same vector, so the raster layer cannot tell a
+    // diagram shadow from a slide shape's.
+    shadows.extend(
+        dsp_shadows
+            .into_iter()
+            .map(|(id, sh)| (id, resolved_shadow_to_paint(sh))),
+    );
     // Charts: the same synthetic-shape append mechanism as tables/dsp
     // shapes, one shape per bar/wedge/marker/line-segment/gridline/
     // legend-swatch/label (plus its own fill/stroke/kind/style/glyph-run
@@ -4186,6 +4189,17 @@ fn table_cell_paint_additions(
 ///
 /// A diagram whose frame never resolved a `p:xfrm` (absent from
 /// `scene`) contributes nothing — same skip as tables'.
+///
+/// **Shadows**: a diagram shape's own `a:effectLst/a:outerShdw`
+/// ([`crate::diagram::ResolvedDiagramShape::shadow`], resolved on both
+/// the drawing-part and the layout-synthesis path), emitted as an
+/// ordinary `(ObjectId, ResolvedOuterShadow)` entry so the caller can
+/// extend it into the same vector `crate::theme::resolve_slide_shadows`
+/// fills for slide shapes. That resolver is structurally unable to reach
+/// a diagram: it skips `ShapeNode::GraphicFrame` (which has no `p:spPr`
+/// to read) and these shapes do not exist as `ShapeNode`s until this
+/// function creates them — which is exactly why every SmartArt shadow
+/// in this corpus painted nothing at all until this entry existed.
 fn diagram_paint_additions(
     diagrams: &[(ObjectId, Vec<ResolvedDiagramShape>)],
     scene: &ResolvedScene,
@@ -4199,6 +4213,7 @@ fn diagram_paint_additions(
     Vec<(ObjectId, ResolvedGradient)>,
     Vec<(ObjectId, i64)>,
     Vec<(ObjectId, CustomPath)>,
+    Vec<(ObjectId, ResolvedOuterShadow)>,
 ) {
     let mut shapes = Vec::new();
     let mut fills = Vec::new();
@@ -4213,6 +4228,7 @@ fn diagram_paint_additions(
     let mut glyph_runs = Vec::new();
     let mut images = Vec::new();
     let mut gradients = Vec::new();
+    let mut shadows = Vec::new();
 
     for (frame_id, dsp_shapes) in diagrams {
         let Some(frame_shape) = scene.shapes.iter().find(|s| s.id == *frame_id) else {
@@ -4291,6 +4307,20 @@ fn diagram_paint_additions(
                     dsp_widths.push((id, w));
                 }
             }
+            // `a:effectLst/a:outerShdw` -- pushed into the same
+            // `(ObjectId, ResolvedOuterShadow)` shape
+            // `crate::theme::resolve_slide_shadows` already produces for
+            // an ordinary shape, so the caller just `Vec::extend`s it and
+            // `xenon_raster::render::paint_outer_shadow` paints a
+            // diagram band's shadow through the identical ring stack it
+            // paints every other shape's with. Note `resolve_slide_
+            // shadows` itself can never reach these: it skips
+            // `ShapeNode::GraphicFrame` outright (it has no `p:spPr`),
+            // and a diagram's shapes are not `ShapeNode`s at all until
+            // this function synthesizes them.
+            if let Some(shadow) = dsp.shadow {
+                shadows.push((id, shadow));
+            }
             // A shape whose geometry this engine SYNTHESIZES (the
             // `leftBrace` of `BracketList+Icon`) registers its vertices
             // against the id minted just above and takes the kind that
@@ -4309,7 +4339,7 @@ fn diagram_paint_additions(
 
     (
         shapes, fills, strokes, kinds, glyph_runs, images, gradients, dsp_widths,
-        dsp_custom_paths,
+        dsp_custom_paths, shadows,
     )
 }
 

@@ -132,7 +132,8 @@ use xenon_model::tree::{AlignKind, AnchorKind};
 
 use crate::diagram::{
     direct_child_by_local, element_attr_utf8, find_first_by_local_name, local_tag,
-    read_txbody_paragraphs, DiagramBullet, DiagramParagraph, DiagramRun, ResolvedDiagramShape,
+    outer_shadow_in_diagram_sp_pr, read_txbody_paragraphs, DiagramBullet, DiagramParagraph,
+    DiagramRun, ResolvedDiagramShape,
 };
 use crate::fonts::CARLITO_REGULAR;
 use crate::text::{win_ascent_descent_ratios_pct1000, TextInsets};
@@ -296,6 +297,25 @@ struct PresNode {
     /// The text this shape shows, resolved through `presOf` to a data
     /// point's own `dgm:t`. Empty for a shape that shows none.
     paragraphs: Vec<DiagramParagraph>,
+    /// This shape's own `dgm:spPr/a:effectLst`, raw bytes, unresolved
+    /// ([`ResolvedDiagramShape::shadow`] is where it lands).
+    ///
+    /// **Where a diagram's stored formatting actually lives is split, and
+    /// both halves are real on one fixture.** `lo_sd_fill-color-list.pptx`
+    /// carries the identical `a:outerShdw` six times in `data1.xml`: once
+    /// on each of the three `desTx` **presentation** points, which are
+    /// pres-only shapes presenting no data point and so can store
+    /// formatting nowhere else; and once on each of the three **data**
+    /// points `A`/`B`/`C`, whose `parTx` header band is a presentation
+    /// point that carries no `dgm:spPr` of its own. PowerPoint's export
+    /// draws a shadow on all six bands, so reading only one of the two
+    /// sites would leave half of them flat. This field therefore takes
+    /// the pres point's own `dgm:spPr` when it has one and otherwise the
+    /// `presOf`-linked data point's — the same precedence direction
+    /// (nearest authoring wins) every other property in this engine uses,
+    /// and the same `presOf` link [`Self::paragraphs`] already rides for
+    /// text.
+    effect_lst: Option<Vec<u8>>,
 }
 
 /// One `dgm:constr` narrowed to the forms the supported layouts use: a
@@ -681,6 +701,14 @@ pub(crate) fn synthesize_diagram_shapes(
             gradient: None,
             line,
             line_width_emu,
+            // The `dgm:spPr/a:effectLst` this node resolved (its own, or
+            // the data point's it presents), through the same reader the
+            // drawing-part path uses — `crate::diagram::
+            // outer_shadow_in_diagram_sp_pr`.
+            shadow: node
+                .effect_lst
+                .as_deref()
+                .and_then(|e| outer_shadow_in_diagram_sp_pr(e, clr_map, scheme)),
             text_color,
             // No drawing part means no `dsp:txXfrm` to read: the node's
             // own box IS its text box here.
@@ -727,6 +755,13 @@ fn read_pres_tree(data_tree: &RawTree, layout_tree: &RawTree) -> Option<(Vec<Pre
     // the layout node that ends up showing it, and which node that is
     // only becomes known when the `presOf` connections are walked below.
     let mut data_text: Vec<(String, usize)> = Vec::new();
+    // The DATA points' own `dgm:spPr/a:effectLst` spans, keyed the same
+    // way, for the half of this fixture's shadows that are stored there
+    // rather than on the presentation point ([`PresNode::effect_lst`]).
+    // Collected for every non-pres point, including ones with no `dgm:t`
+    // at all: text and formatting are independent, and a `presOf` may
+    // link a point that stores one without the other.
+    let mut data_effect: Vec<(String, Vec<u8>)> = Vec::new();
 
     for &pt in children {
         let RawKind::Element { name, .. } = &data_tree.node(pt).kind else {
@@ -739,6 +774,14 @@ fn read_pres_tree(data_tree: &RawTree, layout_tree: &RawTree) -> Option<(Vec<Pre
             continue;
         };
         let pr_set = direct_child_by_local(data_tree, pt, b"prSet");
+        // `dgm:spPr` is an ordinary DrawingML `CT_ShapeProperties`, so its
+        // `a:effectLst` is captured whole as a raw span and handed to the
+        // shared reader, exactly the way `crate::diagram` captures a
+        // `dsp:spPr`'s.
+        let effect_lst = direct_child_by_local(data_tree, pt, b"spPr")
+            .and_then(|sp_pr| direct_child_by_local(data_tree, sp_pr, b"effectLst"))
+            .map(|n| data_tree.node(n).span)
+            .map(|span| data_tree.bytes(span).to_vec());
         let is_pres = element_attr_utf8(data_tree, pt, b"type").as_deref() == Some("pres");
         if is_pres {
             let Some(pr_set) = pr_set else { continue };
@@ -754,9 +797,15 @@ fn read_pres_tree(data_tree: &RawTree, layout_tree: &RawTree) -> Option<(Vec<Pre
                     .unwrap_or(0),
                 children: Vec::new(),
                 paragraphs: Vec::new(),
+                effect_lst,
             });
-        } else if let Some(t) = direct_child_by_local(data_tree, pt, b"t") {
-            data_text.push((model_id, t));
+        } else {
+            if let Some(e) = effect_lst {
+                data_effect.push((model_id.clone(), e));
+            }
+            if let Some(t) = direct_child_by_local(data_tree, pt, b"t") {
+                data_text.push((model_id, t));
+            }
         }
     }
     if nodes.is_empty() {
@@ -804,6 +853,18 @@ fn read_pres_tree(data_tree: &RawTree, layout_tree: &RawTree) -> Option<(Vec<Pre
                 let Some(d) = index_of(&dest, &nodes) else {
                     continue;
                 };
+                // The presented data point's own stored `dgm:spPr`
+                // formatting, taken only when the presentation node
+                // stores none itself (nearest authoring wins) — see
+                // [`PresNode::effect_lst`] for why both sites are real on
+                // one fixture. Applied before the text lookup below,
+                // which `continue`s past a data point that stores
+                // formatting but no `dgm:t`: the two are independent.
+                if nodes[d].effect_lst.is_none() {
+                    if let Some((_, e)) = data_effect.iter().find(|(id, _)| *id == src) {
+                        nodes[d].effect_lst = Some(e.clone());
+                    }
+                }
                 let Some(&(_, t)) = data_text.iter().find(|(id, _)| *id == src) else {
                     continue;
                 };
