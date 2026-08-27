@@ -41,17 +41,41 @@
 //! is a pure function over [`FixtureEmission`] records a *caller* supplies.
 //! Nothing here opens a `.pptx` or runs a pipeline, and nothing here can:
 //! this crate's entire dependency edge set is `xenon-layout` + `sha2` (its
-//! own `Cargo.toml`), so it cannot read an OPC package, and the only
-//! diagnostic surface any P/A row in the checked-in grid currently claims
-//! (the `animation-timing-and-transitions` row) is produced by
-//! `xenon_core::engine::Engine::compile_timeline`, a layer *above* this
-//! crate. The missing producer is named and greppable as
-//! [`OOXML_REQ_4_UNWIRED_PRODUCER`]; wiring it belongs in `xenon-core`'s
-//! own test tier, where every other real-fixture end-to-end test in this
-//! workspace already lives. Until then this check has a mechanism, its
-//! data plumbing, and unit proof -- and honestly returns "no verdict"
-//! (see [`DiagnosticCrossCheck::not_observed`]) rather than a green tick
-//! for any row nobody supplied a real run for.
+//! own `Cargo.toml`), so it cannot read an OPC package itself -- see
+//! [`OOXML_REQ_4_UNWIRED_PRODUCER`] for exactly that boundary. This
+//! paragraph used to stop there, describing a caller-supplied producer as
+//! purely hypothetical ("wiring it belongs in `xenon-core`'s own test
+//! tier ... until then ... no verdict ... rather than a green tick for
+//! any row nobody supplied a real run for") -- that was true when
+//! written and is no longer the whole story, corrected here rather than
+//! left to mislead the next reader.
+//!
+//! **What is actually true today, for each of the four P/A rows that
+//! currently claim a diagnostic class**
+//! (`crates/xenon-verify/tests/coverage_grid_diag_binding.rs`'s own
+//! `exactly_four_real_p_or_a_rows_claim_a_diagnostic_class_today` pins the
+//! set and tracks it as the grid grows): one row,
+//! `animation-timing-and-transitions`, now *does* have a real
+//! corpus-running producer, one layer up, exactly where this module said
+//! it belonged --
+//! `crates/xenon-core/tests/coverage_grid_diag_binding_e2e.rs` opens both
+//! of the row's real fixtures through `Engine::open` +
+//! `Engine::compile_timeline`, builds a [`FixtureEmission`] from each
+//! run's real IR JSON, and hands both to this module's own
+//! [`check_emitted_diagnostics`] -- which reports the row `verified`, not
+//! `not_observed`, proven against real pipeline output, not a hand-typed
+//! record. The other three claim-bearing rows
+//! (`graphicframe-internals-tables-charts-smartart-diagrams-ole`,
+//! `raster-image-decode-png-jpeg-gif`,
+//! `metafile-emf-wmf-placeholder-poster`) are genuinely still
+//! `not_observed`, but not for the reason this paragraph used to give:
+//! each cites `fixtures: []` in the checked-in grid today (their own
+//! `diag` prose says so directly -- "not yet corpus-run through this
+//! grid's own OOXML-REQ-4 cross-check") because no corpus fixture is
+//! registered for them yet, a fixture-gap the grid itself already
+//! discloses (OOXML-REQ-5's own bookkeeping), not a missing test-tier
+//! wiring effort like the one this comment used to describe as the
+//! single open item.
 //!
 //! No third-party JSON crate is used (an addition would need its own
 //! dependency-intake doc first, ARCH-REQ-18); [`JsonValue`] is a small
@@ -746,21 +770,31 @@ pub fn check_fixtures_exist(grid: &Grid, workspace_root: &Path) -> Vec<String> {
 // OOXML-REQ-4: the diagnostics-binding cross-check
 // ---------------------------------------------------------------------
 
-/// The one piece of OOXML-REQ-4 this module deliberately does **not**
-/// implement, spelled out as a greppable constant so a follow-up finds it
-/// by name instead of rediscovering it: the *producer* of
+/// The one piece of OOXML-REQ-4 this *module* deliberately does **not**
+/// implement itself, spelled out as a greppable constant so a follow-up
+/// finds it by name instead of rediscovering it: the *producer* of
 /// [`FixtureEmission`] records -- "open `corpus/<id>.pptx`, run it through
 /// the real pipeline, collect what it emitted".
 ///
-/// Why it is absent rather than merely unwritten: `xenon-verify` depends
-/// on `xenon-layout` + `sha2` and nothing else (its own `Cargo.toml`, whose
-/// comment records the ARCH-REQ-1 edge set on purpose), so this crate
-/// cannot open an OPC package at all; and the only diagnostic surface a
-/// P/A row currently claims comes out of `xenon_core::engine::Engine::compile_timeline`,
-/// one layer up. A corpus-running producer therefore belongs in
-/// `xenon-core`'s test tier and would hand its results to
-/// [`check_emitted_diagnostics`] unchanged -- which is exactly why the
-/// mechanism below takes emissions as data rather than fetching them.
+/// Why it is absent from *this crate* rather than merely unwritten:
+/// `xenon-verify` depends on `xenon-layout` + `sha2` and nothing else (its
+/// own `Cargo.toml`, whose comment records the ARCH-REQ-1 edge set on
+/// purpose), so this crate cannot open an OPC package at all. A
+/// corpus-running producer therefore belongs in `xenon-core`'s test tier
+/// and hands its results to [`check_emitted_diagnostics`] unchanged --
+/// which is exactly why the mechanism below takes emissions as data
+/// rather than fetching them. **That producer now exists, for one row**:
+/// `crates/xenon-core/tests/coverage_grid_diag_binding_e2e.rs` runs the
+/// real `animation-timing-and-transitions` fixtures through
+/// `Engine::compile_timeline` and hands this module's own
+/// [`check_emitted_diagnostics`] the real result. The other three
+/// claim-bearing rows still have no fixture registered
+/// (`fixtures: []` in the checked-in grid, per each row's own `diag`
+/// prose) and so stay `not_observed` -- this constant's own string below
+/// is still accurate for them (and for any future row) precisely because
+/// it names the absence *in this crate*, not in the workspace as a
+/// whole; it was never correct to read it as "no such producer exists
+/// anywhere", and this doc comment no longer invites that reading.
 pub const OOXML_REQ_4_UNWIRED_PRODUCER: &str =
     "coverage.rs implements OOXML-REQ-4's cross-check over caller-supplied \
      FixtureEmission records; no corpus-run producer exists in this crate \
@@ -835,8 +869,16 @@ pub struct DiagnosticCrossCheck {
     pub verified: Vec<String>,
     /// Row/fixture pairs whose row claims a class but for which no
     /// emission record was supplied at all -- an honest "unknown", the
-    /// bucket every claim lands in until the producer named by
-    /// [`OOXML_REQ_4_UNWIRED_PRODUCER`] exists.
+    /// bucket a claim lands in until some caller supplies a real run's
+    /// emission for it. `animation-timing-and-transitions` no longer
+    /// lands here (`crates/xenon-core/tests/
+    /// coverage_grid_diag_binding_e2e.rs` now supplies exactly that, and
+    /// the row comes back in [`DiagnosticCrossCheck::verified`] instead);
+    /// the other three claim-bearing rows still do, for the fixture-gap
+    /// reason
+    /// [`OOXML_REQ_4_UNWIRED_PRODUCER`]'s own doc comment now explains in
+    /// full rather than the crate-wide absence this comment used to
+    /// imply.
     pub not_observed: Vec<String>,
 }
 
