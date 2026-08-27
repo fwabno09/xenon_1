@@ -13,13 +13,22 @@
 //!
 //! **What this file does not do, stated plainly**: it does not run any
 //! fixture. Nothing in `xenon-verify` can -- the crate's dependency edge
-//! set is `xenon-layout` + `sha2`, so it cannot open an OPC package, and
-//! the only diagnostic surface a P/A row in the real grid claims is
-//! produced by `xenon_core::engine::Engine::compile_timeline`, one layer
-//! above. The emissions below are therefore synthetic and labelled as
-//! such; the honest consequence is pinned by
+//! set is `xenon-layout` + `sha2`, so it cannot open an OPC package. Every
+//! diagnostic surface a P/A row in the real grid claims (four rows as of
+//! this commit -- see `exactly_four_real_p_or_a_rows_claim_a_diagnostic_class_today`
+//! below) is produced one layer above, by `xenon_core::engine::
+//! Engine::compile_timeline` (`animation-timing-and-transitions`) or
+//! `Engine::verify` (the other three, via `xenon_core::verify::
+//! collect_graphic_frame_diagnostics`/`collect_media_poster_diagnostics`).
+//! The emissions below are therefore synthetic and labelled as such; the
+//! honest consequence for a row with no real run supplied is pinned by
 //! `real_grid_with_no_run_data_yields_no_verdicts_not_a_green_tick`, which
-//! asserts the un-run grid reports "unknown", not "passing".
+//! asserts the un-run grid reports "unknown", not "passing". (A real,
+//! non-synthetic run now exists for one of the four rows --
+//! `crates/xenon-core/tests/coverage_grid_diag_binding_e2e.rs`, one layer
+//! up from this crate, same as the producer note above -- but that file,
+//! not this one, is where it is proven; this file's own emissions stay
+//! synthetic by construction.)
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::PathBuf;
