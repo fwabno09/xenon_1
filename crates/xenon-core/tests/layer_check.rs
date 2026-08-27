@@ -36,6 +36,7 @@ const CRATES: &[&str] = &[
     "xenon-opc",
     "xenon-raster",
     "xenon-verify",
+    "xenon-viewer",
     "xenon-wasm",
     "xenon-xml",
 ];
@@ -67,6 +68,18 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("xenon-ffi", &["xenon-core"]),
     ("xenon-wasm", &["xenon-core"]),
     ("xenon-cli", &["xenon-core"]),
+    // ARCH-REQ-1 names `viewer -> api` explicitly, so this edge is the
+    // spec's own, not a widening. One documented deviation from the
+    // parenthetical: the spec qualifies it "(WASM binding only)", and
+    // `xenon-viewer` is a native loopback HTTP server rather than a WASM
+    // binding -- because `wasm-bindgen` (the JS marshalling layer the WASM
+    // route needs) is still PROPOSED, NOT ADOPTED in
+    // `docs/decisions/dep-intake-011-wasm-bindgen.md`, an open decision
+    // belonging to the repo owner. The *edge* is unchanged either way
+    // (viewer sees only the API crate); only the transport differs, and
+    // `xenon-viewer`'s own module doc comment states this in full rather
+    // than letting the deviation sit silently in a table.
+    ("xenon-viewer", &["xenon-core"]),
 ];
 
 fn edge_allowed(from: &str, to: &str) -> bool {

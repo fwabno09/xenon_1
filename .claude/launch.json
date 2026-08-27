@@ -1,0 +1,19 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "xenon-viewer",
+      "runtimeExecutable": "cargo",
+      "runtimeArgs": [
+        "run",
+        "-p",
+        "xenon-viewer",
+        "--",
+        "corpus/00_smoke/ascii-text.pptx",
+        "--port",
+        "7391"
+      ],
+      "port": 7391
+    }
+  ]
+}

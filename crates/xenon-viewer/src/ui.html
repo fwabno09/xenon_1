@@ -1,0 +1,438 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Xenon Viewer</title>
+<!--
+  VV-INV-2: this page loads NOTHING off-machine. No CDN, no webfont, no
+  analytics, no external stylesheet. Every byte is served by the local
+  loopback listener that rendered it. The only network calls are same-origin
+  fetches to /api/*.
+
+  VV-INV-1: every slide image below is an <img> whose src is /api/slide,
+  i.e. Engine::render_png bytes. This page contains no drawing code -- no
+  canvas rasterization, no SVG slide reconstruction, nothing that could
+  become a second rendering implementation.
+
+  Engine-derived strings (file paths, diagnostic messages, E_* text) are
+  written with textContent, never innerHTML, so a hostile deck cannot inject
+  markup through a shape name or a diagnostic payload.
+-->
+<style>
+  :root {
+    --bg: #14161a;
+    --panel: #1b1e24;
+    --panel-2: #22262e;
+    --line: #2e333d;
+    --ink: #e6e9ef;
+    --ink-dim: #99a1b0;
+    --accent: #5b9dff;
+    --err: #ff6b6b;
+    --warn: #ffb454;
+    --info: #6fd3a0;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg); color: var(--ink);
+    font: 14px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    display: flex; flex-direction: column;
+  }
+  header {
+    display: flex; gap: 12px; align-items: center;
+    padding: 10px 14px; background: var(--panel);
+    border-bottom: 1px solid var(--line); flex: none;
+  }
+  header h1 { font-size: 14px; font-weight: 650; margin: 0; letter-spacing: .3px; }
+  header h1 span { color: var(--accent); }
+  #path {
+    flex: 1; min-width: 0; padding: 7px 10px;
+    background: var(--bg); color: var(--ink);
+    border: 1px solid var(--line); border-radius: 6px;
+    font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  #path:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+  button {
+    padding: 7px 12px; border-radius: 6px; cursor: pointer;
+    background: var(--panel-2); color: var(--ink);
+    border: 1px solid var(--line); font: inherit; font-size: 13px;
+  }
+  button:hover:not(:disabled) { background: #2b303a; border-color: #3d434f; }
+  button:disabled { opacity: .45; cursor: default; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #0b1220; font-weight: 600; }
+  button.primary:hover:not(:disabled) { background: #74adff; }
+
+  main { flex: 1; display: flex; min-height: 0; }
+
+  #strip {
+    width: 172px; flex: none; overflow-y: auto; padding: 10px;
+    background: var(--panel); border-right: 1px solid var(--line);
+  }
+  .thumb {
+    width: 100%; margin-bottom: 10px; cursor: pointer;
+    border: 2px solid transparent; border-radius: 5px;
+    background: var(--panel-2); padding: 0; display: block;
+  }
+  .thumb[aria-current="true"] { border-color: var(--accent); }
+  .thumb img { width: 100%; display: block; border-radius: 3px; }
+  .thumb .n { font-size: 11px; color: var(--ink-dim); padding: 3px 0; text-align: center; }
+  .thumb .failed { font-size: 11px; color: var(--err); padding: 14px 6px; text-align: center; }
+
+  #stage {
+    flex: 1; min-width: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; padding: 18px; overflow: auto;
+  }
+  #slide { max-width: 100%; max-height: 100%; box-shadow: 0 6px 28px rgba(0,0,0,.55); border-radius: 3px; }
+  #empty { color: var(--ink-dim); text-align: center; max-width: 460px; }
+  #empty code {
+    display: block; margin-top: 10px; padding: 10px;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+    font: 12px ui-monospace, Consolas, monospace; color: var(--ink); text-align: left;
+  }
+  #slideErr {
+    display: none; max-width: 620px; padding: 14px;
+    background: var(--panel); border: 1px solid var(--err); border-radius: 8px;
+    font: 12px ui-monospace, Consolas, monospace; color: var(--err);
+    white-space: pre-wrap; word-break: break-word;
+  }
+
+  #report {
+    width: 380px; flex: none; display: flex; flex-direction: column;
+    background: var(--panel); border-left: 1px solid var(--line);
+  }
+  /* `display:flex` above outranks the `hidden` attribute's own UA rule, so
+     the panel would show (empty) before Verify was ever pressed. Restore
+     the attribute's meaning explicitly. Same for the main slide <img>. */
+  #report[hidden], #slide[hidden] { display: none; }
+  #report header { background: none; border: none; border-bottom: 1px solid var(--line); }
+  #filters { display: flex; gap: 6px; padding: 8px 12px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  #filters button { padding: 4px 9px; font-size: 12px; }
+  #filters button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #0b1220; }
+  #diags { flex: 1; overflow-y: auto; padding: 8px; margin: 0; list-style: none; }
+  .diag {
+    padding: 9px 10px; margin-bottom: 7px; border-radius: 6px; cursor: pointer;
+    background: var(--panel-2); border-left: 3px solid var(--ink-dim);
+  }
+  .diag:hover { background: #2b303a; }
+  .diag.error { border-left-color: var(--err); }
+  .diag.warning { border-left-color: var(--warn); }
+  .diag.info { border-left-color: var(--info); }
+  .diag .top { display: flex; gap: 7px; align-items: center; font-size: 11px; color: var(--ink-dim); }
+  .diag .sev { font-weight: 700; text-transform: uppercase; letter-spacing: .4px; }
+  .diag.error .sev { color: var(--err); }
+  .diag.warning .sev { color: var(--warn); }
+  .diag.info .sev { color: var(--info); }
+  .diag .msg { margin-top: 4px; font-size: 12.5px; word-break: break-word; }
+  #reportNote { padding: 14px 12px; color: var(--ink-dim); font-size: 12.5px; }
+
+  footer {
+    flex: none; padding: 7px 14px; font-size: 11.5px; color: var(--ink-dim);
+    background: var(--panel); border-top: 1px solid var(--line);
+    display: flex; gap: 14px; align-items: center; flex-wrap: wrap;
+  }
+  footer .sp { flex: 1; }
+  kbd {
+    background: var(--panel-2); border: 1px solid var(--line); border-bottom-width: 2px;
+    border-radius: 4px; padding: 0 5px; font: 11px ui-monospace, Consolas, monospace;
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>Xenon<span>·</span>Viewer</h1>
+  <input id="path" type="text" spellcheck="false"
+         placeholder="path to a .pptx  —  e.g. corpus/00_smoke/three-slides.pptx"
+         aria-label="Path to a .pptx file">
+  <button id="openBtn" class="primary">Open</button>
+  <button id="verifyBtn" disabled>Verify</button>
+</header>
+
+<main>
+  <nav id="strip" aria-label="Slides"></nav>
+
+  <section id="stage">
+    <div id="empty">
+      No deck open. Type a path above and press <kbd>Enter</kbd>.
+      <code>xenon-viewer path/to/deck.pptx</code>
+    </div>
+    <img id="slide" alt="" hidden>
+    <div id="slideErr" role="alert"></div>
+  </section>
+
+  <aside id="report" hidden>
+    <header><h1>Report</h1></header>
+    <div id="filters">
+      <button data-sev="all" aria-pressed="true">All</button>
+      <button data-sev="error" aria-pressed="false">Errors</button>
+      <button data-sev="warning" aria-pressed="false">Warnings</button>
+      <button data-sev="info" aria-pressed="false">Info</button>
+    </div>
+    <ul id="diags"></ul>
+    <div id="reportNote"></div>
+  </aside>
+</main>
+
+<footer>
+  <span id="status">ready</span>
+  <span class="sp"></span>
+  <span><kbd>←</kbd><kbd>→</kbd> slide</span>
+  <span><kbd>Home</kbd><kbd>End</kbd> first/last</span>
+  <span id="scope">first slice: open · navigate · verify (no overlays / export / compare yet)</span>
+</footer>
+
+<script>
+"use strict";
+// ---------------------------------------------------------------------------
+// State. Deliberately minimal: everything here is rebuildable from /api/deck
+// plus per-slide image requests, matching SPEC-09's "the viewer holds no
+// document state outside the worker" stance.
+// ---------------------------------------------------------------------------
+let slideCount = 0;
+let current = 0;
+let filter = "all";
+let report = null;
+
+const $ = (id) => document.getElementById(id);
+const statusEl = $("status");
+
+function setStatus(text) { statusEl.textContent = text; }
+
+// Engine-derived text ALWAYS goes through this, never innerHTML.
+function textNode(tag, cls, text) {
+  const el = document.createElement(tag);
+  if (cls) el.className = cls;
+  if (text !== undefined) el.textContent = text;
+  return el;
+}
+
+// ---------------------------------------------------------------------------
+// Deck open / state
+// ---------------------------------------------------------------------------
+async function refreshDeck() {
+  const res = await fetch("/api/deck");
+  const state = await res.json();
+  applyDeck(state);
+}
+
+function applyDeck(state) {
+  if (!state.open) {
+    slideCount = 0;
+    $("empty").hidden = false;
+    $("slide").hidden = true;
+    $("verifyBtn").disabled = true;
+    $("strip").replaceChildren();
+    setStatus("no deck open");
+    return;
+  }
+  slideCount = state.slide_count;
+  current = 0;
+  $("path").value = state.path;
+  $("empty").hidden = true;
+  $("verifyBtn").disabled = false;
+  buildStrip();
+  showSlide(0);
+  setStatus(`${state.slide_count} slide${state.slide_count === 1 ? "" : "s"}`);
+}
+
+async function openDeck() {
+  const path = $("path").value.trim();
+  if (!path) return;
+  setStatus("opening…");
+  $("openBtn").disabled = true;
+  try {
+    const res = await fetch("/api/open", { method: "POST", body: path });
+    const data = await res.json();
+    if (!res.ok) {
+      // `data.error` is engine/OS text -- textContent, never markup.
+      setStatus("");
+      $("empty").hidden = false;
+      $("empty").replaceChildren(textNode("div", null, data.error || "open failed"));
+      $("slide").hidden = true;
+      $("report").hidden = true;
+      $("strip").replaceChildren();
+      return;
+    }
+    $("report").hidden = true;
+    applyDeck(data);
+  } catch (e) {
+    setStatus("open failed: " + e);
+  } finally {
+    $("openBtn").disabled = false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Slide strip + main view. Every image src is /api/slide -> engine PNG bytes.
+// ---------------------------------------------------------------------------
+function buildStrip() {
+  const strip = $("strip");
+  strip.replaceChildren();
+  for (let i = 0; i < slideCount; i++) {
+    const btn = document.createElement("button");
+    btn.className = "thumb";
+    btn.setAttribute("aria-current", i === current ? "true" : "false");
+    btn.dataset.n = String(i);
+
+    const img = document.createElement("img");
+    img.loading = "lazy";
+    img.alt = `Slide ${i + 1}`;
+    img.src = `/api/slide?n=${i}&scale=0.28`;
+    img.addEventListener("error", () => {
+      img.remove();
+      btn.prepend(textNode("div", "failed", "render failed"));
+    });
+
+    btn.append(img, textNode("div", "n", String(i + 1)));
+    btn.addEventListener("click", () => showSlide(i));
+    strip.append(btn);
+  }
+}
+
+async function showSlide(n) {
+  if (slideCount === 0) return;
+  current = Math.max(0, Math.min(n, slideCount - 1));
+
+  for (const b of document.querySelectorAll(".thumb")) {
+    b.setAttribute("aria-current", Number(b.dataset.n) === current ? "true" : "false");
+  }
+  const active = document.querySelector('.thumb[aria-current="true"]');
+  if (active) active.scrollIntoView({ block: "nearest" });
+
+  const img = $("slide");
+  const err = $("slideErr");
+  err.style.display = "none";
+  setStatus(`slide ${current + 1} / ${slideCount} — rendering…`);
+
+  // Fetched rather than assigned straight to img.src so a render error can
+  // show the engine's real error-0.1 record instead of a broken-image icon.
+  try {
+    const res = await fetch(`/api/slide?n=${current}&scale=1`);
+    if (!res.ok) {
+      const detail = await res.text();
+      img.hidden = true;
+      err.style.display = "block";
+      err.textContent = detail;
+      setStatus(`slide ${current + 1} / ${slideCount} — render failed`);
+      return;
+    }
+    const blob = await res.blob();
+    if (img.dataset.url) URL.revokeObjectURL(img.dataset.url);
+    const url = URL.createObjectURL(blob);
+    img.dataset.url = url;
+    img.src = url;
+    img.alt = `Slide ${current + 1}`;
+    img.hidden = false;
+    setStatus(`slide ${current + 1} / ${slideCount}`);
+  } catch (e) {
+    setStatus("render request failed: " + e);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Verify. VV-INV-3: the report arrives whole and is never re-scored here --
+// the severity buttons filter the DISPLAY only.
+// ---------------------------------------------------------------------------
+async function runVerify() {
+  setStatus("verifying…");
+  $("verifyBtn").disabled = true;
+  try {
+    const res = await fetch("/api/verify");
+    const text = await res.text();
+    if (!res.ok) {
+      $("report").hidden = false;
+      $("diags").replaceChildren();
+      $("reportNote").textContent = text;
+      setStatus("verify failed");
+      return;
+    }
+    report = JSON.parse(text);
+    $("report").hidden = false;
+    renderReport();
+    setStatus(`${(report.diagnostics || []).length} diagnostic(s)`);
+  } catch (e) {
+    setStatus("verify failed: " + e);
+  } finally {
+    $("verifyBtn").disabled = false;
+  }
+}
+
+function renderReport() {
+  const list = $("diags");
+  list.replaceChildren();
+  const all = report.diagnostics || [];
+  const shown = filter === "all" ? all : all.filter((d) => d.severity === filter);
+
+  for (const d of shown) {
+    const li = document.createElement("li");
+    li.className = `diag ${d.severity || ""}`;
+    li.tabIndex = 0;
+
+    const top = textNode("div", "top");
+    top.append(
+      textNode("span", "sev", d.severity || "?"),
+      textNode("span", null, d.class || ""),
+      textNode("span", null, `slide ${d.slide}`)
+    );
+    li.append(top, textNode("div", "msg", d.message || ""));
+
+    const jump = () => { if (d.slide >= 1) showSlide(d.slide - 1); };
+    li.addEventListener("click", jump);
+    li.addEventListener("keydown", (e) => { if (e.key === "Enter") jump(); });
+    list.append(li);
+  }
+
+  const note = $("reportNote");
+  if (all.length === 0) {
+    // SPEC-09 edge case: say what was actually checked, never "perfect deck".
+    note.textContent = "No issues found by the detectors that ran.";
+  } else if (shown.length === 0) {
+    note.textContent = `No ${filter} diagnostics (${all.length} total).`;
+  } else {
+    note.textContent = "";
+  }
+
+  // The report's own honest disclosure of what did NOT run, surfaced rather
+  // than hidden -- App L C.6.4's absence-of-looking vs absence-of-finding.
+  const skipped = report.skipped_detectors || [];
+  if (skipped.length) {
+    note.append(textNode("div", null, `Not run: ${skipped.join(", ")}`));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Wiring
+// ---------------------------------------------------------------------------
+$("openBtn").addEventListener("click", openDeck);
+$("path").addEventListener("keydown", (e) => { if (e.key === "Enter") openDeck(); });
+$("verifyBtn").addEventListener("click", runVerify);
+
+for (const b of document.querySelectorAll("#filters button")) {
+  b.addEventListener("click", () => {
+    filter = b.dataset.sev;
+    for (const o of document.querySelectorAll("#filters button")) {
+      o.setAttribute("aria-pressed", o === b ? "true" : "false");
+    }
+    if (report) renderReport();
+  });
+}
+
+// SPEC-09's keyboard map, the subset this slice implements.
+document.addEventListener("keydown", (e) => {
+  if (e.target.tagName === "INPUT") return;
+  switch (e.key) {
+    case "ArrowRight": case "PageDown": showSlide(current + 1); break;
+    case "ArrowLeft":  case "PageUp":   showSlide(current - 1); break;
+    case "Home": showSlide(0); break;
+    case "End": showSlide(slideCount - 1); break;
+    case "v": if (!$("verifyBtn").disabled) runVerify(); break;
+    default: return;
+  }
+  e.preventDefault();
+});
+
+refreshDeck();
+</script>
+</body>
+</html>

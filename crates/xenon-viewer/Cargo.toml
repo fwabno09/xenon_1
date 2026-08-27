@@ -1,0 +1,27 @@
+[package]
+name = "xenon-viewer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "xenon-viewer"
+path = "src/main.rs"
+
+[dependencies]
+# ARCH-REQ-1 edge set (layer_check.rs): `viewer -> api` is a named, legal
+# edge, so this crate may only see xenon-core -- the same single-edge
+# posture xenon-cli/xenon-ffi/xenon-wasm already take.
+#
+# **Zero third-party dependencies, deliberately.** ARCH-REQ-18 locks the
+# workspace manifest to exact pins admitted through a scored intake under
+# `docs/decisions/`; pulling in an HTTP server crate (axum/hyper/tiny_http/
+# ...) would be a real dependency-intake decision, not an implementation
+# detail this crate gets to make for itself. The local HTTP surface here is
+# therefore hand-rolled over `std::net::TcpListener` -- see `src/http.rs`
+# for exactly which slice of HTTP/1.1 it implements and which it does not.
+xenon-core = { path = "../xenon-core" }
+
+[lints]
+workspace = true

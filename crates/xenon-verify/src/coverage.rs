@@ -829,7 +829,14 @@ impl FixtureEmission {
     /// `invalid-value`/`invalid-structure`, which are `xenon_anim::diag`
     /// classes not yet mapped into the shared SPEC-06 envelope (that row's
     /// own note says so). Typing this as the SPEC-06 enum would silently
-    /// make half of the only P-row claim in the grid uncheckable.
+    /// make half of that row's own claim uncheckable -- and that row is no
+    /// longer the grid's only claim-bearing one (four P/A rows claim a
+    /// class as of this commit; see
+    /// `exactly_four_real_p_or_a_rows_claim_a_diagnostic_class_today` in
+    /// this crate's own `tests/coverage_grid_diag_binding.rs` for the
+    /// authoritative, test-pinned count), though it remains the only one
+    /// whose claim reaches outside the SPEC-06 enum, which is what makes
+    /// the string typing load-bearing here.
     pub fn new(fixture_id: impl Into<String>, classes: &[&str]) -> FixtureEmission {
         FixtureEmission {
             fixture_id: fixture_id.into(),
@@ -1308,8 +1315,14 @@ mod tests {
     #[test]
     fn claimed_classes_reads_slash_separated_alternatives_before_the_prose() {
         // Verbatim from tools/coverage-grid.json's own
-        // animation-timing-and-transitions row -- the only P/A row in the
-        // checked-in grid that claims anything at all.
+        // animation-timing-and-transitions row -- the only P/A row whose
+        // claim is a multi-class slash-separated alternation, which is
+        // what this test exercises. (It is no longer the only
+        // claim-bearing row at all: four P/A rows claim a class as of this
+        // commit, pinned by
+        // `exactly_four_real_p_or_a_rows_claim_a_diagnostic_class_today`
+        // in tests/coverage_grid_diag_binding.rs. The other three each
+        // claim a single class, so they exercise no alternation.)
         let diag = "unsupported-feature / broken-reference / invalid-value / invalid-structure, \
                     surfaced in the diagnostics[] array of the IR document \
                     Engine::compile_timeline returns (xenon_anim::diag::Diagnostic -> \

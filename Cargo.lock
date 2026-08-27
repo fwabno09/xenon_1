@@ -543,6 +543,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "xenon-viewer"
+version = "0.1.0"
+dependencies = [
+ "xenon-core",
+]
+
+[[package]]
 name = "xenon-wasm"
 version = "0.1.0"
 dependencies = [
