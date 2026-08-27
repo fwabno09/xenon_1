@@ -359,6 +359,7 @@ fn wrap_single_run_paragraph_for_test(
             shape_id,
             GlyphRunPaint {
                 warp: None,
+                image_fill: None,
                 line_index: 0, // overwritten by every caller
                 sz_centipt,
                 color,
@@ -562,6 +563,7 @@ fn wrap_multi_run_paragraph_for_test(
                 shape_id,
                 GlyphRunPaint {
                     warp: None,
+                    image_fill: None,
                     line_index: 0, // overwritten by every caller
                     sz_centipt: r.sz_centipt,
                     color: r.color,
@@ -672,6 +674,7 @@ fn table_cell_paint_additions_for_test(
                             cell_id,
                             GlyphRunPaint {
                                 warp: None,
+                                image_fill: None,
                                 line_index,
                                 sz_centipt,
                                 color: xenon_raster::backend::Rgba8::BLACK,
@@ -5637,6 +5640,7 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
         };
         GlyphRunPaint {
             warp: None,
+            image_fill: None,
             line_index: 0, // every call site below overwrites this
             sz_centipt: input.sz_centipt,
             color: input.color,
@@ -6286,6 +6290,7 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
                 };
                 GlyphRunPaint {
                     warp: None,
+                    image_fill: None,
                     line_index: 0, // every call site below overwrites this
                     sz_centipt: run.sz_centipt,
                     color: xenon_raster::backend::Rgba8 {
@@ -7288,6 +7293,7 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
         };
         GlyphRunPaint {
             warp: None,
+            image_fill: None,
             line_index: 0, // every call site below overwrites this
             sz_centipt: input.sz_centipt,
             color: input.color,

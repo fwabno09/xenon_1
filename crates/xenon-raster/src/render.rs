@@ -3937,6 +3937,19 @@ fn paint_glyph_run(
     // line box is the font's own ascent+descent rather than the layout's
     // line pitch: a warp region's own top edge is where an ascender
     // starts (`crate::glyph::vertical_metrics`).
+    // The run's own picture fill, decoded once per run rather than
+    // once per glyph -- every glyph in the run samples the same tile
+    // grid, anchored to the shape.
+    let run_image = run.image_fill.as_ref().and_then(|f| {
+        decode_paintable_image(
+            &f.bytes,
+            ImageCrop {
+                tile: f.tile,
+                ..ImageCrop::default()
+            },
+            scale_fx,
+        )
+    });
     let resolved_warp = run.warp.as_ref().and_then(|w| {
         let (ascent_px, descent_px) =
             crate::glyph::vertical_metrics(resolved_font_bytes, ppem)?;
@@ -4021,7 +4034,11 @@ fn paint_glyph_run(
                 if let Some(device_path) =
                     crate::backend::transform_glyph_path_into_quad(&quad, painted_path)
                 {
-                    backend.fill_glyph_path(&device_path, run.color, bold_stroke_width_px);
+                    if let Some(image) = run_image.as_ref() {
+                        backend.fill_glyph_path_image(&device_path, &quad, image);
+                    } else {
+                        backend.fill_glyph_path(&device_path, run.color, bold_stroke_width_px);
+                    }
                 }
             }
         }
@@ -5749,6 +5766,7 @@ mod tests {
         };
         let run = GlyphRunPaint {
             warp: None,
+            image_fill: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -5879,6 +5897,7 @@ mod tests {
         };
         let run = GlyphRunPaint {
             warp: None,
+            image_fill: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -5998,6 +6017,7 @@ mod tests {
         };
         let run_at = |line_index: u32| GlyphRunPaint {
             warp: None,
+            image_fill: None,
             line_index,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -6089,6 +6109,7 @@ mod tests {
         };
         let run_at = |line_start_offset_emu: i64| GlyphRunPaint {
             warp: None,
+            image_fill: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -6185,6 +6206,7 @@ mod tests {
         };
         let run_at = |line_index: u32| GlyphRunPaint {
             warp: None,
+            image_fill: None,
             line_index,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -6296,6 +6318,7 @@ mod tests {
         };
         let run_at = |line_index: u32| GlyphRunPaint {
             warp: None,
+            image_fill: None,
             line_index,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -6373,6 +6396,7 @@ mod tests {
         };
         let one_run = GlyphRunPaint {
             warp: None,
+            image_fill: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -6471,6 +6495,7 @@ mod tests {
         };
         let run_at = |line_index: u32| GlyphRunPaint {
             warp: None,
+            image_fill: None,
             line_index,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -6588,6 +6613,7 @@ mod tests {
         };
         let small_run = GlyphRunPaint {
             warp: None,
+            image_fill: None,
             line_index: 2,
             sz_centipt: small_sz_centipt,
             color: Rgba8::BLACK,
@@ -6604,6 +6630,7 @@ mod tests {
         };
         let large_run = GlyphRunPaint {
             warp: None,
+            image_fill: None,
             line_index: 2,
             sz_centipt: large_sz_centipt,
             color: Rgba8::BLACK,
@@ -6712,6 +6739,7 @@ mod tests {
         };
         let run_with = |bold: bool| GlyphRunPaint {
             warp: None,
+            image_fill: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -6811,6 +6839,7 @@ mod tests {
         };
         let run_with = |shadow: Option<ShadowPaint>| GlyphRunPaint {
             warp: None,
+            image_fill: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -6905,6 +6934,7 @@ mod tests {
         };
         let run = GlyphRunPaint {
             warp: None,
+            image_fill: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8 {
@@ -7002,6 +7032,7 @@ mod tests {
         };
         let run_with = |italic: bool| GlyphRunPaint {
             warp: None,
+            image_fill: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -7150,6 +7181,7 @@ mod tests {
         };
         let run_with = |font_bytes: Option<&'static [u8]>| GlyphRunPaint {
             warp: None,
+            image_fill: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -7275,6 +7307,7 @@ mod tests {
         };
         let run_with = |bold: bool, italic: bool| GlyphRunPaint {
             warp: None,
+            image_fill: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -7371,6 +7404,7 @@ mod tests {
         };
         let run_with = |underline: TextDecoration| GlyphRunPaint {
             warp: None,
+            image_fill: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -7446,6 +7480,7 @@ mod tests {
         };
         let run_with = |strike: TextDecoration| GlyphRunPaint {
             warp: None,
+            image_fill: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -7526,6 +7561,7 @@ mod tests {
         };
         let run_with = |underline: TextDecoration| GlyphRunPaint {
             warp: None,
+            image_fill: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -7653,6 +7689,7 @@ mod tests {
         };
         let run_with = |underline: TextDecoration| GlyphRunPaint {
             warp: None,
+            image_fill: None,
             line_index: 0,
             sz_centipt,
             color: Rgba8::BLACK,
@@ -7768,6 +7805,7 @@ mod tests {
         };
         let run_with = |baseline_shift_pct1000: i32| GlyphRunPaint {
             warp: None,
+            image_fill: None,
             line_index: 1, // away from row 0 so a downward (subscript) shift has room too
             sz_centipt,
             color: Rgba8::BLACK,
@@ -7867,6 +7905,7 @@ mod tests {
         };
         let plain_run = GlyphRunPaint {
             warp: None,
+            image_fill: None,
             line_index: 1,
             sz_centipt,
             color: Rgba8::BLACK,

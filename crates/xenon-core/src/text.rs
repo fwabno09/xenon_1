@@ -954,6 +954,114 @@ fn body_pr_text_warp(bp: &xenon_model::tree::BodyPr) -> TextWarpAuthoring {
         .map_or(TextWarpAuthoring::Refused, TextWarpAuthoring::Warp)
 }
 
+/// One run's own `a:rPr/a:blipFill` — a picture used as the *text's*
+/// fill, so the glyph outlines become a window onto a bitmap rather
+/// than a solid colour.
+///
+/// `a:blipFill` is one of `EG_FillProperties`' non-solid choices, which
+/// `a:rPr` keeps unmodeled (`xenon_model::tree::RunProps::unknown`'s own
+/// doc comment lists them), so this is read from the recorded bytes for
+/// the same reason [`crate::theme::shape_blip_fill_rid`] reads a
+/// shape's: the element must survive emit byte-identical, so nothing may
+/// re-type it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunBlipFill {
+    /// `a:blip@r:embed` — the relationship id of the media part, still
+    /// unresolved (turning it into bytes needs a `Package`, one layer
+    /// up, exactly as it does for a shape's own fill).
+    pub rid: String,
+    /// `a:tile`, when the fill repeats rather than stretches. `None` is
+    /// a stretched fill.
+    pub tile: Option<RunBlipTile>,
+}
+
+/// [`RunBlipFill::tile`]'s own authored repeat parameters, in the units
+/// `xenon_raster::backend::BgTileInfo` already carries them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunBlipTile {
+    /// `a:tile@sx` (`ST_Percentage`, 100000 = 100%).
+    pub sx_pct1000: i32,
+    /// `a:tile@sy`.
+    pub sy_pct1000: i32,
+    /// `a:tile@tx`, EMU.
+    pub tx_emu: i64,
+    /// `a:tile@ty`, EMU.
+    pub ty_emu: i64,
+}
+
+/// Read one run's own `a:rPr/a:blipFill`, if it authors one.
+fn run_blip_fill(r_pr: &xenon_model::tree::RunProps) -> Option<RunBlipFill> {
+    let bytes = r_pr
+        .unknown
+        .entries()
+        .iter()
+        .find(|e| crate::theme::element_local_name(&e.bytes) == Some(b"blipFill".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    let text = std::str::from_utf8(bytes).ok()?;
+    let blip = find_tag_start(text, "blip")?;
+    // `r:link` (externally linked media) is deliberately not followed —
+    // same MEDIA-REQ-6 scope every other blip reader in this crate keeps.
+    let rid = extract_own_attr(text, blip, "r:embed")?;
+    let tile = find_tag_start(text, "tile").map(|t| RunBlipTile {
+        sx_pct1000: extract_own_attr(text, t, "sx")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(100_000),
+        sy_pct1000: extract_own_attr(text, t, "sy")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(100_000),
+        tx_emu: extract_own_attr(text, t, "tx")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0),
+        ty_emu: extract_own_attr(text, t, "ty")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0),
+    });
+    Some(RunBlipFill { rid, tile })
+}
+
+/// `(shape id, paragraph index, run index, [`RunBlipFill`])` for every
+/// run on `tree` that fills its own glyphs with a picture.
+///
+/// Same traversal, group descent and `Picture`/`GraphicFrame` skipping
+/// as every other resolver in this module, and the same "real document
+/// index, never renumbered" indexing as [`ResolvedTextRun`], so the
+/// results join against resolved runs positionally.
+#[must_use]
+pub fn resolve_slide_run_blip_fills(
+    tree: &ShapeTree,
+) -> Vec<(ObjectId, u32, u32, RunBlipFill)> {
+    let mut out = Vec::new();
+    collect_run_blip_fills(&tree.shapes, &mut out);
+    out
+}
+
+fn collect_run_blip_fills(
+    nodes: &[ShapeNode],
+    out: &mut Vec<(ObjectId, u32, u32, RunBlipFill)>,
+) {
+    for node in nodes {
+        match node {
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
+                let Some(body) = s.body.as_ref() else {
+                    continue;
+                };
+                for (pi, para) in body.paragraphs.iter().enumerate() {
+                    for (ri, run) in para.runs.iter().enumerate() {
+                        let Some(fill) = run.r_pr.as_ref().and_then(run_blip_fill) else {
+                            continue;
+                        };
+                        if let (Ok(pi), Ok(ri)) = (u32::try_from(pi), u32::try_from(ri)) {
+                            out.push((s.id, pi, ri, fill));
+                        }
+                    }
+                }
+            }
+            ShapeNode::Group(g) => collect_run_blip_fills(&g.children, out),
+            ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
+        }
+    }
+}
+
 impl Default for TextInsets {
     fn default() -> Self {
         Self {

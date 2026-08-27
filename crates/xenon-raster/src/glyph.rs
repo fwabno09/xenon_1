@@ -143,10 +143,49 @@ pub fn decoration_metrics(font_bytes: &[u8], ppem: f32) -> Option<TextDecoration
 /// skrifa reports `descent` negative (below the baseline); the sign is
 /// normalized here so both halves read as distances and callers never
 /// have to remember which one is signed.
+/// Which pair of vertical metrics a font's own tables offer, and why
+/// this prefers the tighter one.
+///
+/// A font carries two answers to "how tall is a line". `hhea`'s
+/// ascent/descent (and `OS/2`'s `usWin*`) are *line layout* metrics:
+/// deliberately generous, sized to stack lines without collisions, so
+/// they sit well above the tallest ascender and below the deepest
+/// descender. `OS/2`'s `sTypoAscender`/`sTypoDescender` are the
+/// *typographic* extents: where the glyphs actually reach.
+///
+/// A warp region wants the second. Measured against the ground truth:
+/// PowerPoint's own export puts "Birthday"'s ascender tops on the
+/// region's own first row (208, region top 207.6) and its "y"
+/// descender on its last (529, region bottom 529.1) — the ink touches
+/// both edges, so the region maps the glyphs' own extent, not a padded
+/// line slot. Using `hhea` instead leaves a visible inset: with real
+/// Arial Black it pushed the ink to rows 296..512 inside that same
+/// region, 88px late at the top, which is exactly that font's own gap
+/// between `hhea` ascent and its true ascender.
+///
+/// skrifa's own `Metrics` already prefers the typographic pair, but
+/// only for fonts that set `OS/2.fsSelection` bit 7
+/// (`USE_TYPO_METRICS`) — Arial Black, the font this fixture asks for,
+/// does not. So the table is read directly, and `hhea` is kept as the
+/// fallback for fonts whose typographic pair is absent or zeroed.
 #[must_use]
 pub fn vertical_metrics(font_bytes: &[u8], ppem: f32) -> Option<(f32, f32)> {
+    use skrifa::raw::TableProvider;
     let font = FontRef::new(font_bytes).ok()?;
     let metrics = font.metrics(skrifa::instance::Size::new(ppem), LocationRef::default());
+    let upem = f32::from(metrics.units_per_em);
+    if upem > 0.0 {
+        if let Ok(os2) = font.os2() {
+            let (asc, desc) = (os2.s_typo_ascender(), os2.s_typo_descender());
+            if asc != 0 || desc != 0 {
+                let scale = ppem / upem;
+                return Some((
+                    (f32::from(asc) * scale).abs(),
+                    (f32::from(desc) * scale).abs(),
+                ));
+            }
+        }
+    }
     Some((metrics.ascent.abs(), metrics.descent.abs()))
 }
 

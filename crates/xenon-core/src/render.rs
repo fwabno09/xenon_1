@@ -581,6 +581,21 @@ pub struct SlideSceneWithFills {
     /// `<v:imagedata>`, or an unresolvable `o:relid`) still paints that
     /// placeholder exactly as before this addition.
     pub images: Vec<(ObjectId, Vec<u8>, ImageCrop)>,
+    /// Every shape whose text runs fill their own glyphs with a
+    /// picture (`a:rPr/a:blipFill`) -- the media part's raw,
+    /// still-encoded bytes plus its `a:tile` repeat, if any.
+    ///
+    /// Keyed by **shape**, not by run, and deliberately so. A run
+    /// index cannot be joined reliably against a `GlyphRunPaint` at
+    /// paint time: `build_glyph_runs` renumbers `line_index` when a
+    /// paragraph wraps, so the run's own document position is no
+    /// longer recoverable from the painted entry. Rather than join on
+    /// an index that is right for unwrapped text and silently wrong
+    /// for wrapped text, `resolve_slide_text_image_fills` collapses a
+    /// shape's runs to one fill and **refuses** the shape outright if
+    /// its runs disagree, leaving those glyphs to paint their solid
+    /// colour exactly as before.
+    pub text_image_fills: Vec<(ObjectId, Vec<u8>, Option<xenon_raster::backend::BgTileInfo>)>,
     /// Every shape's own resolved every-**run** bold/italic authoring
     /// ([`crate::text::resolve_slide_run_styles`], `a:rPr@b`/`@i`, SPEC-01
     /// §16, SPEC-16 FONT-REQ-1/2) — one entry per `(shape_id,
@@ -1219,6 +1234,39 @@ pub fn resolve_slide_scene_with_theme(
     );
 
     let mut images = resolve_slide_images(&lifted.tree, &package, part_name);
+    // Text runs that fill their own glyphs with a picture -- the same
+    // rel-graph hop `resolve_slide_images` just made for `p:pic`, made
+    // again for `a:rPr/a:blipFill`. Collapsed to one fill per shape
+    // (see `SlideSceneWithFills::text_image_fills` for why a per-run
+    // join would be unsound), and refused outright when a shape's own
+    // runs disagree about which picture to use.
+    let text_image_fills: Vec<(ObjectId, Vec<u8>, Option<xenon_raster::backend::BgTileInfo>)> = {
+        let per_run = crate::text::resolve_slide_run_blip_fills(&lifted.tree);
+        let mut shapes: Vec<ObjectId> = Vec::new();
+        for (id, _, _, _) in &per_run {
+            if !shapes.contains(id) {
+                shapes.push(*id);
+            }
+        }
+        shapes
+            .into_iter()
+            .filter_map(|id| {
+                let mut fills = per_run.iter().filter(|(s, _, _, _)| *s == id);
+                let first = fills.next()?.3.clone();
+                if !fills.all(|(_, _, _, f)| *f == first) {
+                    return None;
+                }
+                let bytes = crate::image::resolve_embed_bytes(&package, part_name, &first.rid)?;
+                let tile = first.tile.map(|t| xenon_raster::backend::BgTileInfo {
+                    sx_pct1000: t.sx_pct1000,
+                    sy_pct1000: t.sy_pct1000,
+                    tx_emu: t.tx_emu,
+                    ty_emu: t.ty_emu,
+                });
+                Some((id, bytes, tile))
+            })
+            .collect()
+    };
 
     // SPEC-17 MEDIA-REQ-3's legacy-VML OLE-preview escape hatch
     // (`xenon_core::vml`'s own module doc comment has the full mechanism,
@@ -1479,6 +1527,7 @@ pub fn resolve_slide_scene_with_theme(
         ole_objects,
         text_runs,
         images,
+        text_image_fills,
         run_styles,
         paragraph_aligns,
         text_insets,
@@ -2153,6 +2202,7 @@ fn resolve_slide_render_inputs(
         // same way `mut styles` above already does for the table grid
         // lines' subpixel-positioning entries.
         mut images,
+        text_image_fills,
         run_styles,
         paragraph_aligns,
         text_insets,
@@ -2268,6 +2318,19 @@ fn resolve_slide_render_inputs(
     // pass over the finished runs rather than a branch inside
     // `build_glyph_runs`.
     apply_text_warps(&mut glyph_runs, &text_insets, &scene);
+    // Picture-filled text (`a:rPr/a:blipFill`): the bytes ride down to
+    // paint time on every run of the shape, decoded there once the
+    // render scale exists.
+    for (id, bytes, tile) in &text_image_fills {
+        for (run_id, run) in glyph_runs.iter_mut() {
+            if run_id == id {
+                run.image_fill = Some(xenon_raster::backend::RunImageFill {
+                    bytes: bytes.clone(),
+                    tile: *tile,
+                });
+            }
+        }
+    }
     // Table cells: brand-new synthetic shapes/strokes/glyph runs, appended
     // (never replacing anything already resolved above) -- see
     // `table_cell_paint_additions`'s own doc comment for the exact v1
@@ -2795,6 +2858,7 @@ fn table_cell_paint_additions(
                             cell_id,
                             GlyphRunPaint {
                                 warp: None,
+                                image_fill: None,
                                 line_index,
                                 sz_centipt,
                                 color: Rgba8::BLACK,
@@ -3214,6 +3278,7 @@ fn diagram_shape_glyph_runs(
                 id,
                 GlyphRunPaint {
                     warp: None,
+                    image_fill: None,
                     line_index,
                     sz_centipt,
                     color: text_color,
@@ -4421,6 +4486,7 @@ fn build_glyph_runs(
             pb.shape_id,
             GlyphRunPaint {
                 warp: None,
+                image_fill: None,
                 line_index: next_bullet_line_index,
                 sz_centipt: bullet_sz_centipt,
                 color: reference_color,
@@ -5047,6 +5113,7 @@ fn wrap_single_run_paragraph(
                 run.shape_id,
                 GlyphRunPaint {
                     warp: None,
+                    image_fill: None,
                     line_index: 0, // overwritten by build_glyph_runs
                     sz_centipt: run.sz_centipt,
                     color: resolved_color_to_rgba8(run.color),
@@ -5260,6 +5327,7 @@ fn wrap_multi_run_paragraph(
                     run.shape_id,
                     GlyphRunPaint {
                         warp: None,
+                        image_fill: None,
                         line_index: 0, // overwritten by build_glyph_runs
                         sz_centipt: run.sz_centipt,
                         color: resolved_color_to_rgba8(run.color),
@@ -5467,6 +5535,7 @@ fn text_run_to_glyph_run(
         run.shape_id,
         GlyphRunPaint {
             warp: None,
+            image_fill: None,
             line_index: run.paragraph_index,
             sz_centipt: run.sz_centipt,
             color: resolved_color_to_rgba8(run.color),
@@ -8515,6 +8584,7 @@ mod justify_line_tests {
             shape_id,
             GlyphRunPaint {
                 warp: None,
+                image_fill: None,
                 line_index: 0,
                 sz_centipt: 1800,
                 color: Rgba8 {

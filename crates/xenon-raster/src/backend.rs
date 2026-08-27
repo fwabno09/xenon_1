@@ -371,6 +371,25 @@ pub struct GlyphRunPaint {
     /// completes it with the run's own `ppem`-derived line pitch at the
     /// moment it paints (that type's own doc comment has the split).
     pub warp: Option<crate::warp::TextWarpEmu>,
+    /// The picture this run fills its own glyphs with (`a:rPr/
+    /// a:blipFill`), still encoded — `None` for the overwhelming
+    /// majority of runs, which paint [`Self::color`].
+    ///
+    /// Raw bytes rather than a decoded [`ImagePaint`] for the same
+    /// reason `p:pic`'s own bytes reach this crate undecoded: decoding
+    /// needs the render scale (a tile's own device period does), which
+    /// only exists at paint time.
+    pub image_fill: Option<RunImageFill>,
+}
+
+/// [`GlyphRunPaint::image_fill`]'s own shape: a text run's picture fill,
+/// as far as it can be resolved before a render scale exists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunImageFill {
+    /// The media part's raw, still-encoded bytes.
+    pub bytes: Vec<u8>,
+    /// `a:tile`, when the fill repeats rather than stretches.
+    pub tile: Option<BgTileInfo>,
 }
 
 /// A decoded raster image ready to paint into a shape's own resolved
@@ -1588,6 +1607,49 @@ fn snap_hairline_quad(quad: &QuadPath, width_px: f32) -> QuadPath {
 }
 
 impl TinySkiaBackend {
+    /// Fill a glyph outline with a picture instead of a solid colour —
+    /// `a:rPr/a:blipFill`, text used as a window onto a bitmap.
+    ///
+    /// Inherent rather than a [`RasterBackend`] method because it is
+    /// exactly [`RasterBackend::fill_glyph_path`] with a different
+    /// paint, and the sampling half is already factored out:
+    /// [`image_pattern_paint`] builds the identical `Pattern` shader
+    /// every `fill_quad_image` sibling uses, anchored to `quad`. Only
+    /// the clip path differs — a glyph contour here, a shape outline
+    /// there — which is the same "they differ only in which clip path
+    /// they fill it through" split that function's own doc comment
+    /// already describes.
+    ///
+    /// `quad` is the owning shape's own device quad, not the glyph's:
+    /// the tile grid is anchored to the shape, so every glyph in the
+    /// run samples one continuous, shared pattern rather than each
+    /// restarting it. Painting each letter from its own origin would
+    /// tile every letter separately — visible immediately as a texture
+    /// that jumps at each glyph boundary.
+    ///
+    /// Silently paints nothing when the image cannot be sampled (a
+    /// degenerate quad, an unrepresentable pixmap): the caller has
+    /// already committed to a picture fill, and substituting a solid
+    /// colour would invent one the file never authored.
+    pub fn fill_glyph_path_image(&mut self, path: &GlyphPath, quad: &QuadPath, image: &ImagePaint) {
+        let Some(paint) = image_pattern_paint(quad, image) else {
+            return;
+        };
+        let Some(sk_path) = glyph_sk_path(path) else {
+            return;
+        };
+        let Some(pixmap) = self.pixmap.as_mut() else {
+            return;
+        };
+        pixmap.fill_path(
+            &sk_path,
+            &paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+
     /// Shared fill body for [`RasterBackend::fill_path`]: an axis-aligned
     /// rectangle from `path`'s bounds.
     fn fill_shape(&mut self, path: &RectPath, paint: Rgba8) {
