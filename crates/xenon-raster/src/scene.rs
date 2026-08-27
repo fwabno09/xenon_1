@@ -1773,7 +1773,17 @@ pub enum PathKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CustomContour {
     /// How many of the parent's `pts` entries belong to this contour.
-    pub len: u8,
+    ///
+    /// **`u16`, not `u8`, and that is load-bearing rather than
+    /// defensive.** [`CUSTOM_POLYGON_MAX_POINTS`] is 384; a single
+    /// contour may legitimately use all of them (the corpus's largest,
+    /// `poi_shapes.pptx`'s 380-vertex freeform, is exactly one contour).
+    /// The producer writes this field with a truncating `as` cast, so a
+    /// `u8` would have silently recorded that contour's length as
+    /// `380 - 256 = 124` and painted three-quarters of a shape — a
+    /// plausible wrong answer with no diagnostic. The field was `u8`
+    /// only while the cap was 64.
+    pub len: u16,
     /// Which `<a:path>` sub-path (0-based, authored order) this contour
     /// came from. Contours sharing a `sub` share a fill.
     pub sub: u8,
@@ -1829,11 +1839,34 @@ impl Default for CustomContour {
     }
 }
 
-/// [`PathKind::CustomPolygon`]'s fixed vertex capacity — enough for every
+/// [`PathKind::CustomPolygon`]'s fixed vertex capacity.
+///
+/// **Measured against real corpus data, and re-measured once curves
+/// started costing vertices.** `64` was sized when this variant held
+/// straight-line freeforms only — its own doc said "enough for every
 /// straight-line freeform in the driving fixture (3–5 vertices each)
-/// with headroom, small enough that `PathKind` (stored per shape in
-/// plain `(ObjectId, PathKind)` tables) stays cheap to copy.
-pub const CUSTOM_POLYGON_MAX_POINTS: usize = 64;
+/// with headroom". Cubic/quadratic flattening then made every curve op
+/// cost [`crate::scene`]'s consumer-side `CUSTOM_CURVE_CHORDS` (8)
+/// vertices, and `64` stopped being headroom: it became the reason 47 of
+/// the corpus's 121 curve-capable `a:custGeom` shapes fell back to a
+/// filled bounding box, including all 18 of
+/// `Test_Examples/pptx/lo_sd_slide-sections.pptx`'s numeral outlines
+/// (114–342 vertices each).
+///
+/// Censused over all 289 fixtures in `Test_Examples`, the largest
+/// curve-capable `a:custGeom` needs **380** vertices at 8 chords
+/// (`poi_shapes.pptx`); `384` is that plus a token margin, and admits
+/// 121 of 121. A shape needing more still stays on the honest `Rect`
+/// fallback rather than being silently truncated — the same posture
+/// [`CUSTOM_POLYGON_MAX_CONTOURS`] states.
+///
+/// The cost is that `PathKind` (stored per shape in plain
+/// `(ObjectId, PathKind)` tables) grows to roughly 3 KiB. That is the
+/// known price of keeping the vertices inside a `Copy` enum instead of
+/// an `ObjectId`-keyed side table, which `CUSTOM_CURVE_CHORDS`' own doc
+/// comment already names as the eventual fix; raising the cap buys the
+/// shapes now without that refactor.
+pub const CUSTOM_POLYGON_MAX_POINTS: usize = 384;
 
 /// [`PathKind::CustomPolygon`]'s fixed contour capacity.
 ///
@@ -4494,7 +4527,7 @@ impl PathKind {
     #[must_use]
     pub fn custom_polygon_single(
         pts: [(i32, i32); CUSTOM_POLYGON_MAX_POINTS],
-        len: u8,
+        len: u16,
     ) -> Option<Self> {
         if usize::from(len) < 3 || usize::from(len) > CUSTOM_POLYGON_MAX_POINTS {
             return None;
@@ -7738,32 +7771,43 @@ mod tests {
             None,
             "every non-CustomPolygon kind must return None"
         );
-        for bad in [0u8, 1, 2] {
+        for bad in [0u16, 1, 2] {
             assert_eq!(
                 PathKind::custom_polygon_single(pts, bad),
                 None,
                 "{bad} vertices cannot make a polygon"
             );
         }
+        #[allow(clippy::cast_possible_truncation)]
+        let past_capacity = (CUSTOM_POLYGON_MAX_POINTS + 1) as u16;
         assert_eq!(
-            PathKind::custom_polygon_single(pts, 65),
+            PathKind::custom_polygon_single(pts, past_capacity),
             None,
             "a count past the measured capacity is rejected, not truncated"
         );
     }
 
-    /// The two capacities are the *measured* catalogue maxima, and the
+    /// The two capacities are the *measured* corpus maxima, and the
     /// contour table must be able to describe a point list that fills the
     /// vertex array. A regression here means someone rounded a bound.
     #[test]
-    fn custom_polygon_capacities_stay_the_measured_catalogue_maxima() {
-        assert_eq!(CUSTOM_POLYGON_MAX_POINTS, 64);
+    fn custom_polygon_capacities_stay_the_measured_corpus_maxima() {
+        assert_eq!(CUSTOM_POLYGON_MAX_POINTS, 384);
         assert_eq!(CUSTOM_POLYGON_MAX_CONTOURS, 11);
         assert!(
             CUSTOM_POLYGON_MAX_CONTOURS * 2 <= CUSTOM_POLYGON_MAX_POINTS,
             "the smallest contour the producer emits is a 2-vertex \
              stroke-only line, so the vertex array must be able to feed a \
              full contour table"
+        );
+        // One contour may use the whole vertex array (`poi_shapes.pptx`'s
+        // 380-vertex freeform is a single contour), so `CustomContour::
+        // len` -- written with a truncating `as` cast -- must be wide
+        // enough to hold the cap. At `u8` and a cap of 384 that shape
+        // would have silently recorded length 124.
+        assert!(
+            CUSTOM_POLYGON_MAX_POINTS <= usize::from(u16::MAX),
+            "CustomContour::len must be able to hold a full-array contour"
         );
     }
 }

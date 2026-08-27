@@ -932,13 +932,6 @@ pub fn shape_path_kind(sp_pr_bag: &UnknownBag) -> PathKind {
 ///   or 2 (`quadBezTo`) ECMA requires; reading past the op's own element
 ///   would silently borrow the next op's point and draw a plausible
 ///   wrong curve.
-/// * **A sub-path that both fills and carries more than one contour.**
-///   That is a genuine hole: nonzero winding has to cancel its contours
-///   against each other, which needs the multi-contour fill primitive
-///   built on `fleet/group1`. Painting them independently instead would
-///   fill the hole solid — a plausible wrong answer, which is worse than
-///   an obvious bounding box. Ten shapes in `lo_sd_cshapes.pptx` wait on
-///   this, including seven `actionButton*` presets and `frame`.
 /// * An unrecognized `fill`/`stroke` attribute token.
 /// * More than [`xenon_raster::scene::CUSTOM_POLYGON_MAX_POINTS`]
 ///   vertices or [`xenon_raster::scene::CUSTOM_POLYGON_MAX_CONTOURS`]
@@ -1155,9 +1148,14 @@ pub fn cust_geom_kind(sp_pr_bag: &UnknownBag, ext_emu: (i64, i64)) -> Option<Pat
                         if contours.len() >= CUSTOM_POLYGON_MAX_CONTOURS {
                             return None;
                         }
+                        // `cur_len` is bounded by the running
+                        // `pts.len() > CUSTOM_POLYGON_MAX_POINTS` check
+                        // below, and `CustomContour::len` is `u16` wide
+                        // enough for that whole cap -- see that field's
+                        // own doc comment for why the width matters.
                         #[allow(clippy::cast_possible_truncation)]
                         contours.push(CustomContour {
-                            len: cur_len as u8,
+                            len: cur_len as u16,
                             sub: sub_ix as u8,
                             fill,
                             stroke,
@@ -1266,27 +1264,26 @@ pub fn cust_geom_kind(sp_pr_bag: &UnknownBag, ext_emu: (i64, i64)) -> Option<Pat
         return None;
     }
 
-    // **The seam with Group 1's `ring_contours`.** A sub-path that both
-    // fills *and* carries more than one contour is a genuine hole: its
-    // contours must reach the rasterizer as sub-paths of ONE path so
-    // nonzero winding can cancel them, which is `fill_quad_polygon_multi`
-    // -- built on `fleet/group1`, not present on this branch. Rejecting
-    // such a shape leaves it on the honest `Rect` fallback it already
-    // had; painting its contours independently instead would fill the
-    // hole solid, which is a plausible wrong answer. Eight `actionButton*`
-    // presets are held back by exactly this and light up when that
-    // primitive lands.
-    for sub_ix in 0..subpaths.len() {
-        #[allow(clippy::cast_possible_truncation)]
-        let sub = sub_ix as u8;
-        let filled = contours
-            .iter()
-            .filter(|c| c.sub == sub && c.fill != PathFillMode::None)
-            .count();
-        if filled > 1 {
-            return None;
-        }
-    }
+    // **The seam with Group 1's `ring_contours`, now joined.** A sub-path
+    // that both fills *and* carries more than one contour is a genuine
+    // hole: its contours must reach the rasterizer as sub-paths of ONE
+    // path so nonzero winding can cancel them. This function used to
+    // reject that case outright, on the stated grounds that the primitive
+    // it needs -- `xenon_raster::backend::RasterBackend::
+    // fill_quad_polygon_multi` -- was "built on `fleet/group1`, not
+    // present on this branch". That primitive has since landed and is
+    // already what `Donut`/`Frame`/`NoSmoking`/`Funnel` paint through, so
+    // the rejection was outliving its own reason: 18 shapes (every one of
+    // them in `Test_Examples/pptx/lo_sd_slide-sections.pptx`, censused
+    // across all 289 corpus files) were being dropped to a filled
+    // bounding box while the machinery to draw them correctly sat one
+    // crate over. `xenon_raster::render`'s own `CustomPolygon` arm groups
+    // contours by [`CustomContour::sub`] and routes a multi-contour
+    // filled sub-path through that primitive; a single-contour sub-path
+    // still takes the per-contour path unchanged.
+    //
+    // `sub` is preserved for exactly this, which is why it was carried
+    // through the flattening in the first place.
 
     // `pts` is already in x100_000 fractions -- converted per point
     // against its own sub-path's box, which is the whole point of
@@ -3480,7 +3477,7 @@ mod tests {
     fn unwrap_single(
         kind: Option<PathKind>,
         what: &str,
-    ) -> ([(i32, i32); CUSTOM_POLYGON_MAX_POINTS], u8) {
+    ) -> ([(i32, i32); CUSTOM_POLYGON_MAX_POINTS], u16) {
         let (pts, live) = unwrap_polygon(kind, what);
         assert_eq!(live.len(), 1, "{what} must resolve to exactly one contour");
         (pts, live[0].len)
@@ -3558,23 +3555,6 @@ mod tests {
             "a cubicBezTo with 2 of its 3 points is malformed"
         );
 
-        // A second *filled* `a:moveTo` inside ONE `<a:path>` is a real
-        // hole: nonzero winding has to cancel the two contours against
-        // each other, which needs the multi-contour fill built on
-        // `fleet/group1`. Rejecting leaves the honest `Rect` fallback;
-        // painting the contours independently instead would fill the hole
-        // solid, which is a plausible wrong answer. (Several `<a:path>`
-        // ELEMENTS are the opposite case and now resolve -- see
-        // `cust_geom_kind_reads_independent_sub_paths_as_separate_contours`.)
-        let filled_hole = bag_with(
-            br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:lnTo><a:pt x="10" y="10"/></a:lnTo><a:close/><a:moveTo><a:pt x="2" y="2"/></a:moveTo><a:lnTo><a:pt x="8" y="2"/></a:lnTo><a:lnTo><a:pt x="8" y="8"/></a:lnTo><a:close/></a:path></a:pathLst></a:custGeom>"#,
-        );
-        assert_eq!(
-            cust_geom_kind(&filled_hole, (914400, 914400)),
-            None,
-            "two filled contours in one <a:path> is a hole, not two shapes"
-        );
-
         // An unknown `ST_PathFillMode` / `ST_Boolean` token fails the
         // shape rather than being silently read as the default.
         let bad_fill = bag_with(
@@ -3602,10 +3582,10 @@ mod tests {
     /// base, a `darkenLess` face, then a stroke-only edge overlay),
     /// shrunk to triangles.
     ///
-    /// Contrast `cust_geom_kind_rejects_out_of_scope_geometry_to_the_
-    /// rect_fallback`'s `filled_hole` case: two filled contours inside
-    /// ONE `<a:path>` mean a hole and are rejected. The nesting level is
-    /// the whole distinction, and it is load-bearing.
+    /// Contrast [`cust_geom_kind_reads_a_filled_hole_as_one_winding_sub_path`]:
+    /// two filled contours inside ONE `<a:path>` mean a hole and share a
+    /// winding rule. The nesting level is the whole distinction, and it
+    /// is load-bearing — `sub` is what preserves it.
     #[test]
     fn cust_geom_kind_reads_independent_sub_paths_as_separate_contours() {
         let bag = bag_with(
@@ -3658,6 +3638,40 @@ mod tests {
             let (_, c) = unwrap_polygon(cust_geom_kind(&make(on), (10, 10)), on);
             assert!(c[0].stroke, "stroke=\"{on}\" must keep the outline");
         }
+    }
+
+    /// Two *filled* `a:moveTo` runs inside ONE `<a:path>` are a hole, and
+    /// a hole is geometry this function now reports rather than rejects:
+    /// both contours come back tagged `sub == 0`, which is what tells the
+    /// paint side to assemble them into one winding path
+    /// (`fill_quad_polygon_multi`) instead of filling each on its own.
+    ///
+    /// This case used to assert `None`. The reason given was that the
+    /// multi-contour fill primitive was "built on `fleet/group1`, not
+    /// present on this branch" -- true when written, false now: that
+    /// primitive is `xenon_raster::backend::RasterBackend::
+    /// fill_quad_polygon_multi` and `Donut`/`Frame` already paint through
+    /// it. The shape of the data here is
+    /// `Test_Examples/pptx/lo_sd_slide-sections.pptx`'s "Forme libre 4"
+    /// (one `<a:path>`, two `a:moveTo`, two `a:close`, `solidFill`,
+    /// `a:ln` `noFill`) reduced to two triangles.
+    #[test]
+    fn cust_geom_kind_reads_a_filled_hole_as_one_winding_sub_path() {
+        let filled_hole = bag_with(
+            br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:lnTo><a:pt x="10" y="10"/></a:lnTo><a:close/><a:moveTo><a:pt x="2" y="2"/></a:moveTo><a:lnTo><a:pt x="8" y="2"/></a:lnTo><a:lnTo><a:pt x="8" y="8"/></a:lnTo><a:close/></a:path></a:pathLst></a:custGeom>"#,
+        );
+        let (pts, contours) =
+            unwrap_polygon(cust_geom_kind(&filled_hole, (10, 10)), "a filled hole");
+        assert_eq!(contours.len(), 2, "outer rim and inner hole");
+        assert!(
+            contours.iter().all(|c| c.sub == 0),
+            "one <a:path>: both contours must share a sub-path index, or the \
+             paint side has no way to know they wind against each other"
+        );
+        assert!(contours.iter().all(|c| c.fill == PathFillMode::Norm));
+        assert!(contours.iter().all(|c| c.closed));
+        assert_eq!(&pts[..3], &[(0, 0), (100_000, 0), (100_000, 100_000)]);
+        assert_eq!(&pts[3..6], &[(20_000, 20_000), (80_000, 20_000), (80_000, 80_000)]);
     }
 
     /// Several `a:moveTo`s inside one `<a:path fill="none">` are several

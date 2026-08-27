@@ -2138,11 +2138,132 @@ fn paint_scene(
                     kind.custom_polygon_local_points(),
                     kind.custom_polygon_contours(),
                 ) {
+                    // Where the vertex run of each contour sits in the
+                    // flat point list, resolved up front so the hole pass
+                    // below can address contours out of order without
+                    // re-walking the offsets.
+                    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(n_contours);
+                    {
+                        let mut off = 0usize;
+                        for contour in contours.iter().take(n_contours) {
+                            let end = (off + usize::from(contour.len)).min(n);
+                            spans.push((off, end));
+                            off = end;
+                        }
+                    }
+
+                    // **Holes.** Several `a:moveTo` runs inside ONE
+                    // `<a:path>` are one path with several contours,
+                    // filled together under nonzero winding: the inner
+                    // contour cancels the outer to a winding number of
+                    // zero and leaves a hole (`crate::scene::
+                    // CustomContour`'s own doc comment has the measured
+                    // evidence, and `donut`/`frame`/`noSmoking`/`funnel`
+                    // are all authored exactly this way). That is a
+                    // property of a whole path, so it cannot be assembled
+                    // from per-contour fills -- the second contour would
+                    // simply be painted solid on top of the first. Those
+                    // sub-paths are filled here, once each, through
+                    // `fill_quad_polygon_multi`; every OTHER contour keeps
+                    // the per-contour loop below untouched, so a shape
+                    // with no hole paints exactly the pixels it did
+                    // before.
+                    //
+                    // `xenon_core::shape_kind::cust_geom_kind` used to
+                    // reject these shapes to a bounding-box `Rect`
+                    // because this primitive did not exist yet; it does
+                    // now, and that rejection is gone.
+                    let filled_in = |s: u8| {
+                        contours
+                            .iter()
+                            .take(n_contours)
+                            .filter(|c| c.sub == s && c.fill != PathFillMode::None)
+                            .count()
+                    };
+                    let mut hole_subs: Vec<u8> = Vec::new();
+                    for contour in contours.iter().take(n_contours) {
+                        if contour.fill != PathFillMode::None
+                            && !hole_subs.contains(&contour.sub)
+                            && filled_in(contour.sub) > 1
+                        {
+                            hole_subs.push(contour.sub);
+                        }
+                    }
+                    for &sub in &hole_subs {
+                        let ring: Vec<Vec<(f32, f32)>> = contours
+                            .iter()
+                            .take(n_contours)
+                            .enumerate()
+                            .filter(|(_, c)| c.sub == sub && c.fill != PathFillMode::None)
+                            .filter_map(|(i, _)| spans.get(i).map(|&(a, b)| pts[a..b].to_vec()))
+                            .collect();
+                        // `fill` is an attribute of the `<a:path>`, so
+                        // every contour sharing a `sub` shares one mode by
+                        // construction; the first is the sub-path's own.
+                        let mode = contours
+                            .iter()
+                            .take(n_contours)
+                            .find(|c| c.sub == sub && c.fill != PathFillMode::None)
+                            .map_or(PathFillMode::Norm, |c| c.fill);
+                        match mode {
+                            PathFillMode::None => {}
+                            PathFillMode::Norm => {
+                                if let Some(gradient) = gradient {
+                                    backend.fill_quad_polygon_multi_gradient(
+                                        &quad, &ring, gradient,
+                                    );
+                                } else if let Some(path_gradient) = path_gradient {
+                                    backend.fill_quad_polygon_multi_path_gradient(
+                                        &quad,
+                                        &ring,
+                                        path_gradient,
+                                    );
+                                } else if let Some(fill) = fill {
+                                    backend.fill_quad_polygon_multi(&quad, &ring, fill);
+                                }
+                                // **Disclosed gap, not an oversight:**
+                                // there is no `fill_quad_polygon_multi_
+                                // image`, so a blip-filled holed freeform
+                                // would paint nothing here rather than
+                                // paint its hole in solid. No file in the
+                                // corpus pairs the two (censused across
+                                // all 289: the 18 shapes that reach this
+                                // branch all live in
+                                // `lo_sd_slide-sections.pptx` and every
+                                // one takes a `solidFill`), so this stays
+                                // an honest blank until a fixture asks
+                                // for it.
+                            }
+                            PathFillMode::DarkenLess => {
+                                if let Some(fill) = fill {
+                                    backend.fill_quad_polygon_multi(
+                                        &quad,
+                                        &ring,
+                                        smiley_eye_fill(fill),
+                                    );
+                                }
+                            }
+                            PathFillMode::Darken
+                            | PathFillMode::Lighten
+                            | PathFillMode::LightenLess => {
+                                // Same disclosed partial as the
+                                // single-contour arm below: ECMA gives no
+                                // numeric factor and this repo has no
+                                // measured one, so these paint as `norm`.
+                                if let Some(fill) = fill {
+                                    backend.fill_quad_polygon_multi(&quad, &ring, fill);
+                                }
+                            }
+                        }
+                    }
+
                     let mut off = 0usize;
                     for contour in contours.iter().take(n_contours) {
                         let end = (off + usize::from(contour.len)).min(n);
                         let points = &pts[off..end];
                         off = end;
+                        // Already painted above as one winding path.
+                        let filled_as_hole = hole_subs.contains(&contour.sub);
                         // `fill="none"` contributes no fill at all -- the
                         // dominant case in real data (45 of the corpus's
                         // 82 curve-free multi-sub-path contours) and the
@@ -2169,6 +2290,7 @@ fn paint_scene(
                         // it. The linear branch above already relies on
                         // exactly this; the path branch just joins it.
                         match contour.fill {
+                            _ if filled_as_hole => {}
                             PathFillMode::None => {}
                             PathFillMode::Norm => {
                                 if let Some(image) = &image {

@@ -10991,20 +10991,29 @@ fn b9_guide_evaluator_resolves_the_predicted_custom_polygons_on_cshapes() {
         .filter(|(_, k)| matches!(k, xenon_raster::scene::PathKind::CustomPolygon { .. }))
         .count();
     assert_eq!(
-        polygons, 105,
-        "the census predicts exactly 105 resolved custGeom shapes: 72 \
+        polygons, 119,
+        "the census predicts exactly 119 resolved custGeom shapes: 72 \
          from the B.9 guide evaluator, +24 from multi-`<a:path>` support, \
-         +9 from Bezier flattening. This count is deliberately \
-         INSENSITIVE to CUSTOM_CURVE_CHORDS -- it is 105 at 4, 6, 8 and \
-         12 chords per curve, because every shape the curves unlock sits \
-         far under the vertex cap and every shape over the cap is over it \
-         at 4 chords too -- so this assertion pins a real property rather \
-         than whichever constant happened to be chosen. The remaining 81 \
-         are accounted for exactly: 48 `arcTo` (needs the ellipse \
-         machinery on `fleet/group1`), 16 an unsupported guide op, 10 a \
-         filled sub-path with more than one contour (a real hole, needing \
-         the nonzero-winding fill also on `fleet/group1`), 3 a single \
-         degenerate contour, and 4 over the vertex capacity"
+         +9 from Bezier flattening, +10 from routing a filled \
+         multi-contour sub-path through the nonzero-winding fill \
+         (`fill_quad_polygon_multi`, which had landed while \
+         `cust_geom_kind` was still rejecting those shapes on the \
+         grounds that it had not), and +4 from raising \
+         CUSTOM_POLYGON_MAX_POINTS from 64 to the measured corpus \
+         maximum. The remaining 67 are accounted for exactly: 48 \
+         `arcTo` (still needs the ellipse machinery), 16 an unsupported \
+         guide op, and 3 a single degenerate contour. \
+         \
+         The +10 and the +4 were each PREDICTED from a census before \
+         the change and then measured, the same way the original 105 \
+         was -- asserting the predicted number rather than whatever the \
+         code happens to produce is the whole point of this test, so a \
+         materially different count still means the scope analysis is \
+         wrong somewhere. What this count is NO LONGER insensitive to \
+         is CUSTOM_CURVE_CHORDS: at 64 vertices every shape the curves \
+         unlocked sat far under the cap, but at 384 the cap is sized to \
+         the corpus maximum AT 8 CHORDS, so doubling the chord count \
+         would push the largest shapes back over it"
     );
 
     // Every resolved polygon must be a real polygon: every contour within
