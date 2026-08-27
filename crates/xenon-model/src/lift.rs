@@ -712,6 +712,28 @@ fn mine_blip_grayscl(tree: &RawTree, ctx: &Ctx<'_>, pic: usize) -> bool {
     find_child(tree, &ctx.ns, blip, Family::Dml, b"grayscl").is_some()
 }
 
+/// [`mine_blip_grayscl`]'s own sibling for the *other* `EG_ColorTransform`
+/// member a real fixture needs: `p:blipFill/a:blip/a:alphaModFix@amt`
+/// (`CT_AlphaModulateFixed`, ECMA-376 §20.1.8.44), an opacity percentage
+/// in Pct1000. Same node walk, one attribute read.
+///
+/// `None` for an absent `p:blipFill`/`a:blip`/`a:alphaModFix`, and also
+/// for an `amt` that is absent or does not parse as an integer — a
+/// garbled percentage is "not authored", never a fabricated opacity.
+/// A negative `amt` is likewise rejected (`ST_PositivePercentage`).
+fn mine_blip_alpha_mod_fix(tree: &RawTree, ctx: &Ctx<'_>, pic: usize) -> Option<i32> {
+    let blip_fill = find_child(tree, &ctx.ns, pic, Family::Pml, b"blipFill")?;
+    let blip = find_child(tree, &ctx.ns, blip_fill, Family::Dml, b"blip")?;
+    let amf = find_child(tree, &ctx.ns, blip, Family::Dml, b"alphaModFix")?;
+    let (attrs, _) = elem_parts(tree, amf)?;
+    let raw = attr_decoded(attrs, b"amt")??;
+    let amt = raw.trim().parse::<i32>().ok()?;
+    if amt < 0 {
+        return None;
+    }
+    Some(amt)
+}
+
 /// Mine `p:graphicFrame/a:graphic/a:graphicData@uri` (a plain, non-
 /// namespaced attribute) by navigation, the same node-walk style as
 /// [`mine_blip_rels`] rather than a raw-text scan. `None` covers both "no
@@ -2694,6 +2716,7 @@ fn build_pic(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<Picture>
     }
     let src_rect = mine_src_rect(tree, ctx, at.node);
     let grayscale = mine_blip_grayscl(tree, ctx, at.node);
+    let alpha_mod_fix_pct1000 = mine_blip_alpha_mod_fix(tree, ctx, at.node);
     let (attrs, _) = elem_parts(tree, at.node)?;
     Some(Picture {
         id,
@@ -2704,6 +2727,7 @@ fn build_pic(tree: &RawTree, ctx: &mut Ctx<'_>, at: ChildRef) -> Option<Picture>
         image_link,
         src_rect,
         grayscale,
+        alpha_mod_fix_pct1000,
         sp_pr,
         unknown_attrs: attrs.to_vec(),
         unknown: cap.bag,

@@ -1285,10 +1285,9 @@ pub fn resolve_slide_scene_with_theme(
         // always correct, and `resolve_slide_control_fallback_pictures`
         // stays a faithful reader of what the file authors.
         //
-        // Measured reason, not a preference: these previews are WMFs
-        // whose records `xenon_raster::wmf` does not implement yet
-        // (`META_EXTTEXTOUT`, `META_CREATEFONTINDIRECT`, `META_PATBLT`,
-        // …), and an ActiveX control's real on-screen appearance is a
+        // Measured reason, not a preference: a preview whose record
+        // stream `xenon_raster::wmf` cannot fully decode paints
+        // nothing, and an ActiveX control's real on-screen appearance is a
         // *mostly white* widget -- a thin checkbox glyph and a short
         // label on a light background. Painting a solid amber hatch over
         // that whole box is further from PowerPoint's own render than
@@ -1300,12 +1299,25 @@ pub fn resolve_slide_scene_with_theme(
         // for a user-placed picture that really does fill its box with
         // ink; it misrepresents a control.
         //
-        // Consequence, stated plainly: until the decoder learns those
-        // records these controls are found and placed but paint nothing,
-        // so the visible result is unchanged. The lift lands here; the
-        // pixels wait on WMF.
+        // The face resolver handed to the decoder is this crate's own
+        // bundled-font machinery (`WmfControlFaces` below): a control
+        // preview's `META_EXTTEXTOUT` label is painted with the same
+        // metric-compatible substitute -- and the same opt-in host face
+        // -- an ordinary text run would resolve to, rather than with
+        // some second, WMF-specific font policy.
+        //
+        // **This call and the raster paint call at the bottom of
+        // `render_slide_png_with_theme` must pass the SAME resolver.**
+        // This one only decides whether the shape is placed; the pixels
+        // are decoded a second time inside
+        // `xenon_raster::render::decode_paintable_image`. Give them
+        // different resolvers and a control whose label only one of them
+        // can paint is placed here and then hatched there -- measured,
+        // not hypothetical: that mistake put the amber hatch over all 26
+        // controls of `lo_sd_control_background_color` (blurred mean
+        // absolute error 2.68 -> 30.20) before it was caught.
         if xenon_raster::placeholder::sniff_metafile(&control.bytes).is_some()
-            && xenon_raster::wmf::decode_wmf(&control.bytes).is_none()
+            && xenon_raster::wmf::decode_wmf(&control.bytes, &WmfControlFaces).is_none()
         {
             continue;
         }
@@ -2030,6 +2042,14 @@ pub fn render_slide_png_with_theme(
         &inputs.soft_edges,
         &inputs.path_gradients,
         inputs.background_gradient.as_ref(),
+        // The same resolver the ActiveX-control gate above uses, and
+        // that identity is load-bearing: the gate decides whether to
+        // place a control's shape by asking whether its preview
+        // decodes, and this call is where those pixels are actually
+        // produced. Handing the two different resolvers would place a
+        // control whose label one of them could paint and then paint
+        // the metafile hatch over it.
+        &WmfControlFaces,
     )
     .map_err(|e| RenderSlideError::Raster(e.to_string()))
 }
@@ -2087,6 +2107,14 @@ pub fn render_slide_jpeg_with_theme(
         &inputs.soft_edges,
         &inputs.path_gradients,
         inputs.background_gradient.as_ref(),
+        // The same resolver the ActiveX-control gate above uses, and
+        // that identity is load-bearing: the gate decides whether to
+        // place a control's shape by asking whether its preview
+        // decodes, and this call is where those pixels are actually
+        // produced. Handing the two different resolvers would place a
+        // control whose label one of them could paint and then paint
+        // the metafile hatch over it.
+        &WmfControlFaces,
     )
     .map_err(|e| RenderSlideError::Raster(e.to_string()))
 }
@@ -4208,6 +4236,35 @@ fn run_font_bytes(
         .and_then(|name| crate::fonts::host_face(name, bold, italic))
         .unwrap_or_else(|| resolve_face(family, bold, italic));
     crate::fonts::face_covering_text(preferred, text, bold, italic)
+}
+
+/// The `xenon_raster::wmf::WmfFaces` an ActiveX control preview's own
+/// `META_EXTTEXTOUT` label is painted with.
+///
+/// Deliberately a thin adapter over [`run_font_bytes`], not a second
+/// font policy: a `LOGFONT.Facename` goes through the same
+/// [`crate::fonts::host_face`]-then-[`resolve_face`] order an ordinary
+/// `a:latin` typeface does, so a deck that renders its body text in
+/// Carlito renders a control's Arial label in Carlito too, and
+/// `XENON_HOST_FONTS=1` lifts both to the real installed face together.
+/// `xenon-raster` bundles no fonts (ARCH-REQ-1), which is why the
+/// resolution has to be handed in from here at all.
+///
+/// Never returns `None`: [`resolve_face`] always yields a bundled face,
+/// so a control label is never dropped for want of a font. The decoder's
+/// own `None` arm stays reachable for callers with no font machinery
+/// (`xenon_raster::wmf::NoFaces`), not for this one.
+struct WmfControlFaces;
+
+impl xenon_raster::wmf::WmfFaces for WmfControlFaces {
+    fn face(&self, family: &str, bold: bool, italic: bool) -> Option<&'static [u8]> {
+        Some(run_font_bytes(
+            Some(family),
+            crate::fonts::family_for_typeface(family),
+            bold,
+            italic,
+        ))
+    }
 }
 
 /// Groups `text_runs` by `(shape_id, paragraph_index)` — already in

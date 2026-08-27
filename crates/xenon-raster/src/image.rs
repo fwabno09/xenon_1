@@ -102,6 +102,7 @@ pub fn decode_png(png_bytes: &[u8]) -> Option<ImagePaint> {
         // `ImageCrop::NONE` here, the caller (`crate::render`'s own
         // paint dispatch) sets the shape's own resolved crop afterward.
         crop: ImageCrop::NONE,
+        tile_px: None,
     })
 }
 
@@ -195,6 +196,7 @@ pub fn decode_jpeg(jpeg_bytes: &[u8]) -> Option<ImagePaint> {
         height,
         premultiplied_rgba: premultiply(&straight_rgba),
         crop: ImageCrop::NONE, // see decode_png's own identical note
+        tile_px: None,
     })
 }
 
@@ -346,6 +348,7 @@ pub fn decode_gif(gif_bytes: &[u8]) -> Option<ImagePaint> {
                     height: u32::from(frame_height),
                     premultiplied_rgba: premultiply(&straight_rgba),
                     crop: crate::backend::ImageCrop::NONE,
+                    tile_px: None,
                 });
             }
             // Trailer with no Image Descriptor ever seen: an empty/
@@ -812,6 +815,465 @@ pub(crate) fn apply_duotone(premultiplied_rgba: &mut [u8], duotone: &Duotone) {
         for i in 0..3 {
             px[i] = u8::try_from(div255(u32::from(mapped[i]) * a)).unwrap_or(u8::MAX);
         }
+    }
+}
+
+/// `a:blip/a:alphaModFix@amt` (`ImageCrop::alpha_pct1000`): scale a
+/// decoded image's opacity by `pct1000` (Pct1000, `100_000` = 100%).
+///
+/// The buffer is **premultiplied** RGBA, which makes this a single
+/// uniform scale of all four channels rather than an alpha-only edit:
+/// in premultiplied form `(r*a, g*a, b*a, a)`, multiplying `a` by `k`
+/// gives `(r*a*k, g*a*k, b*a*k, a*k)` — every channel by `k`. Editing
+/// only the alpha byte would leave the colour channels over-bright and
+/// composite wrongly, so the loop deliberately touches all four.
+///
+/// `100_000` (the [`ImageCrop::NONE`] default, and every picture that
+/// authors no `a:alphaModFix`) returns immediately, leaving the decoded
+/// bytes untouched — REL-REQ-5, no rounding applied to an image that
+/// asked for no change. Values above 100% are clamped per channel
+/// rather than wrapping; a negative value was already rejected at the
+/// mining layer.
+pub(crate) fn apply_alpha_mod_fix(premultiplied_rgba: &mut [u8], pct1000: i32) {
+    if pct1000 == 100_000 {
+        return;
+    }
+    let k = u32::try_from(pct1000.max(0)).unwrap_or(0);
+    for b in premultiplied_rgba.iter_mut() {
+        // Round half up, then clamp: `(v * k + 50_000) / 100_000`.
+        let v = (u32::from(*b) * k + 50_000) / 100_000;
+        *b = u8::try_from(v.min(255)).unwrap_or(u8::MAX);
+    }
+}
+
+/// One TIFF IFD entry's own value list, normalised to `u64` -- SHORT
+/// (type 3), LONG (type 4) and BYTE (type 1) are the only value types
+/// [`decode_tiff`] reads, and every tag it cares about uses one of them.
+/// Values totalling <= 4 bytes live inline in the entry itself; anything
+/// larger is a file offset. `None` on any out-of-bounds window or an
+/// unhandled value type -- REL-REQ-5, never a guessed value.
+fn tiff_tag_values(bytes: &[u8], entry: &[u8], big_endian: bool) -> Option<Vec<u64>> {
+    let rd16 = |b: &[u8]| -> u16 {
+        let w = [b[0], b[1]];
+        if big_endian {
+            u16::from_be_bytes(w)
+        } else {
+            u16::from_le_bytes(w)
+        }
+    };
+    let rd32 = |b: &[u8]| -> u32 {
+        let w = [b[0], b[1], b[2], b[3]];
+        if big_endian {
+            u32::from_be_bytes(w)
+        } else {
+            u32::from_le_bytes(w)
+        }
+    };
+    let typ = rd16(entry.get(2..4)?);
+    let count = usize::try_from(rd32(entry.get(4..8)?)).ok()?;
+    let unit = match typ {
+        1 => 1usize,
+        3 => 2,
+        4 => 4,
+        _ => return None,
+    };
+    let total = unit.checked_mul(count)?;
+    let data: &[u8] = if total <= 4 {
+        entry.get(8..8 + total)?
+    } else {
+        let off = usize::try_from(rd32(entry.get(8..12)?)).ok()?;
+        bytes.get(off..off.checked_add(total)?)?
+    };
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let c = data.get(i * unit..(i + 1) * unit)?;
+        out.push(match unit {
+            1 => u64::from(c[0]),
+            2 => u64::from(rd16(c)),
+            _ => u64::from(rd32(c)),
+        });
+    }
+    Some(out)
+}
+
+/// Decode a **baseline, uncompressed, strip-organised** TIFF into the
+/// premultiplied RGBA8 [`ImagePaint`] this crate paints with -- the same
+/// from-scratch, no-new-dependency posture [`decode_gif`] already takes
+/// (`media-intake-004-gif-raster-decode.md`'s own precedent: a small
+/// decoder written here rather than a new crate audit).
+///
+/// **Why TIFF at all, and why only this much of it.** SPEC-17
+/// MEDIA-REQ-1 lists TIFF as "not decoded", so a picture whose media
+/// part is a TIFF paints nothing at all. Measured:
+/// `Test_Examples/pptx/poi_ArtisticEffectSample.pptx` slide2 is a photo
+/// filling most of the slide, embedded as `ppt/media/image2.tiff`; the
+/// COM ground truth shows the photo and this engine showed bare white,
+/// covering 8.8% of PowerPoint's own ink. A census of every media part
+/// in all 185 corpus decks finds exactly **two** TIFFs (that one and
+/// `poi_bug65228`'s `image5.tiff`) and **both are `Compression = 1`,
+/// uncompressed** -- so an uncompressed-only decoder covers 100% of the
+/// available evidence, and LZW/PackBits/Deflate/JPEG-in-TIFF, tiled
+/// layout, planar layout and bit depths other than 8 are left honestly
+/// unimplemented rather than written speculatively against no fixture.
+///
+/// **Accepted, exhaustively**: either byte order (`II` little-endian /
+/// `MM` big-endian); the **first** IFD only (a multi-page TIFF paints
+/// its first page); `Compression = 1`; `PlanarConfiguration = 1`
+/// (chunky) or absent; `Orientation = 1` (top-left) or absent;
+/// `FillOrder = 1` or absent; every `BitsPerSample` exactly 8; every
+/// `SampleFormat` 1 (unsigned) or absent; `PhotometricInterpretation` 1
+/// (BlackIsZero grayscale) or 2 (RGB); `SamplesPerPixel` 1, 3 or 4;
+/// strip organisation (`StripOffsets`/`StripByteCounts`/`RowsPerStrip`,
+/// the last defaulting to "one strip holds every row").
+/// **Everything else returns `None`**, including the presence of any
+/// tile tag (`TileWidth`/`TileLength`), which is a different layout this
+/// decoder does not attempt to read as though it were strips.
+///
+/// **Alpha**: `ExtraSamples = 1` is TIFF's *associated* alpha -- those
+/// samples are already premultiplied, which is exactly
+/// [`ImagePaint::premultiplied_rgba`]'s own contract, so the bytes are
+/// used verbatim. `ExtraSamples = 2` (unassociated) or absent on a
+/// 4-sample image is straight alpha and goes through the same
+/// [`premultiply`] every other decoder in this module uses. Getting this
+/// backwards would double-premultiply a whole image, so it is branched
+/// on explicitly rather than assumed; `poi_ArtisticEffectSample`'s own
+/// TIFF declares `ExtraSamples = 1`.
+///
+/// **Resource ceiling (MEDIA-REQ-4(e))**: `width * height` is checked
+/// against the same shared [`MAX_DECODED_PIXELS`] budget every sibling
+/// decoder enforces, read from the IFD, before any pixel buffer is
+/// allocated.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn decode_tiff(tiff_bytes: &[u8]) -> Option<ImagePaint> {
+    let big_endian = match tiff_bytes.get(0..4)? {
+        [0x4D, 0x4D, 0x00, 0x2A] => true,
+        [0x49, 0x49, 0x2A, 0x00] => false,
+        _ => return None,
+    };
+    let rd16 = |b: &[u8]| -> u16 {
+        let w = [b[0], b[1]];
+        if big_endian {
+            u16::from_be_bytes(w)
+        } else {
+            u16::from_le_bytes(w)
+        }
+    };
+    let rd32 = |b: &[u8]| -> u32 {
+        let w = [b[0], b[1], b[2], b[3]];
+        if big_endian {
+            u32::from_be_bytes(w)
+        } else {
+            u32::from_le_bytes(w)
+        }
+    };
+    let ifd = usize::try_from(rd32(tiff_bytes.get(4..8)?)).ok()?;
+    let entry_count = usize::from(rd16(tiff_bytes.get(ifd..ifd.checked_add(2)?)?));
+
+    let mut tags: Vec<(u16, Vec<u64>)> = Vec::with_capacity(entry_count);
+    for i in 0..entry_count {
+        let at = ifd.checked_add(2)?.checked_add(i.checked_mul(12)?)?;
+        let entry = tiff_bytes.get(at..at.checked_add(12)?)?;
+        let tag = rd16(entry.get(0..2)?);
+        if let Some(values) = tiff_tag_values(tiff_bytes, entry, big_endian) {
+            tags.push((tag, values));
+        }
+        // An entry whose value type this decoder does not read is simply
+        // not recorded; the lookups below then treat it as absent. Every
+        // tag that matters is either hard-required or has an explicit
+        // ECMA/TIFF-specified default, so nothing is silently guessed.
+    }
+    let get =
+        |tag: u16| -> Option<&Vec<u64>> { tags.iter().find(|(t, _)| *t == tag).map(|(_, v)| v) };
+    let get_one = |tag: u16| -> Option<u64> { get(tag).and_then(|v| v.first().copied()) };
+
+    // Tiled layout is a different organisation entirely -- refuse rather
+    // than read its offsets as though they were strips.
+    if get_one(322).is_some() || get_one(323).is_some() {
+        return None;
+    }
+    if get_one(259).unwrap_or(1) != 1 {
+        return None; // compression other than "none"
+    }
+    if get_one(284).unwrap_or(1) != 1 {
+        return None; // planar (separate-plane) layout
+    }
+    if get_one(274).unwrap_or(1) != 1 {
+        return None; // any orientation but top-left, row 0 first
+    }
+    if get_one(266).unwrap_or(1) != 1 {
+        return None; // reversed bit fill order
+    }
+    let width = u32::try_from(get_one(256)?).ok()?;
+    let height = u32::try_from(get_one(257)?).ok()?;
+    let pixel_count = u64::from(width) * u64::from(height);
+    if pixel_count == 0 || pixel_count > MAX_DECODED_PIXELS {
+        return None;
+    }
+    let samples = usize::try_from(get_one(277).unwrap_or(1)).ok()?;
+    if !matches!(samples, 1 | 3 | 4) {
+        return None;
+    }
+    let bits = get(258)?;
+    if bits.len() != samples || bits.iter().any(|b| *b != 8) {
+        return None;
+    }
+    if get(339).is_some_and(|v| v.iter().any(|f| *f != 1)) {
+        return None; // non-unsigned-integer samples
+    }
+    match (get_one(262)?, samples) {
+        (1, 1) | (2, 3) | (2, 4) => {}
+        _ => return None,
+    }
+    let premultiplied_alpha = samples == 4 && get_one(338) == Some(1);
+
+    let offsets = get(273)?;
+    let counts = get(279)?;
+    if offsets.len() != counts.len() || offsets.is_empty() {
+        return None;
+    }
+    let rows_per_strip = get_one(278).unwrap_or_else(|| u64::from(height)).max(1);
+    let row_stride = usize::try_from(width).ok()?.checked_mul(samples)?;
+    let total_len = row_stride.checked_mul(usize::try_from(height).ok()?)?;
+
+    // Gather every strip's rows, in order, into one contiguous sample
+    // buffer. A strip is allowed to be *longer* than its own rows need
+    // (some writers pad the last strip of a file whose height is not a
+    // multiple of `RowsPerStrip`); only the rows this image actually
+    // declares are taken from each.
+    let mut raw: Vec<u8> = Vec::with_capacity(total_len);
+    for (i, (&off, &len)) in offsets.iter().zip(counts.iter()).enumerate() {
+        let start = usize::try_from(off).ok()?;
+        let len = usize::try_from(len).ok()?;
+        let strip = tiff_bytes.get(start..start.checked_add(len)?)?;
+        let first_row = u64::try_from(i).ok()?.checked_mul(rows_per_strip)?;
+        if first_row >= u64::from(height) {
+            break;
+        }
+        let rows_here = rows_per_strip.min(u64::from(height) - first_row);
+        let wanted = usize::try_from(rows_here).ok()?.checked_mul(row_stride)?;
+        raw.extend_from_slice(strip.get(..wanted)?);
+    }
+    if raw.len() != total_len {
+        return None; // truncated: fewer strip rows than the declared height
+    }
+
+    let rgba: Vec<u8> = match samples {
+        1 => raw.iter().flat_map(|&g| [g, g, g, 255]).collect(),
+        3 => raw
+            .chunks_exact(3)
+            .flat_map(|c| [c[0], c[1], c[2], 255])
+            .collect(),
+        _ => raw,
+    };
+    Some(ImagePaint {
+        width,
+        height,
+        premultiplied_rgba: if premultiplied_alpha {
+            rgba
+        } else {
+            premultiply(&rgba)
+        },
+        crop: ImageCrop::NONE,
+        tile_px: None,
+    })
+}
+
+/// EMU in one metre, exactly: 1 inch is 2.54 cm by definition and
+/// 914_400 EMU, so 1 m = 914_400 * 100 / 2.54 = 36_000_000 EMU with no
+/// remainder. Used to convert a PNG `pHYs` "pixels per metre" figure
+/// into EMU per pixel without ever leaving integer arithmetic.
+const EMU_PER_METRE: i64 = 36_000_000;
+
+/// EMU in one inch (JFIF `units = 1`, "dots per inch").
+const EMU_PER_INCH: i64 = 914_400;
+
+/// EMU in one centimetre (JFIF `units = 2`, "dots per cm").
+const EMU_PER_CM: i64 = 360_000;
+
+/// One image's own **declared physical resolution** — the metadata that
+/// says how large a pixel is in the real world, carried as an exact
+/// rational (`num / den` EMU per image pixel) per axis so no precision
+/// is lost to an intermediate DPI float.
+///
+/// **Why this exists at all.** Almost everywhere a raster image appears
+/// in a `.pptx` its on-slide size is authored explicitly (`a:ext`), so
+/// the image's own opinion about its physical size is irrelevant and
+/// this metadata is correctly ignored. The exception is ECMA-376
+/// `a:blipFill/a:tile`: a tile's own repeat period is the image's
+/// **native size** scaled by `a:tile@sx`/`@sy`, and "native size" is
+/// exactly this metadata — not a bare pixel count at some assumed
+/// screen DPI. Measured on `Test_Examples/pptx/poi_pptx2svg.pptx`
+/// slide1, whose background tiles a 128x128px PNG declaring `pHYs`
+/// 2953 px/m (75.006 DPI): PowerPoint's own render repeats it every
+/// **164 device px** on a 960x720 canvas (autocorrelation minimum),
+/// which is `128 / 75.006 in * 96 px/in = 163.83 px`. Assuming 96 DPI
+/// instead gives a 128px period — what this crate painted before, and
+/// visibly the wrong texture scale.
+///
+/// **Scope.** PNG `pHYs` and JPEG JFIF-`APP0` density only. A PNG
+/// `pHYs` with `unit = 0` ("unit is unknown", aspect ratio only) and a
+/// JFIF `units = 0` (the same, pixel *aspect* ratio) both yield `None`:
+/// they carry no physical scale, so there is nothing to honour. Exif
+/// (`APP1`) `XResolution`/`YResolution` is **not** read — a JPEG whose
+/// only resolution metadata is Exif reports `None` here and falls back
+/// to the caller's own default, the same as one carrying no metadata at
+/// all. GIF has no physical-resolution field in the format at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageDensity {
+    /// EMU per image pixel on the X axis, as `(numerator, denominator)`;
+    /// the denominator is always `> 0`.
+    pub emu_per_px_x: (i64, i64),
+    /// The same, on the Y axis.
+    pub emu_per_px_y: (i64, i64),
+}
+
+impl ImageDensity {
+    /// This density's own native size, in EMU, for an axis `px` pixels
+    /// long. `i128` intermediates so a huge declared pixel size on a
+    /// large image cannot overflow; the result saturates rather than
+    /// wrapping (a saturated value is already far beyond any renderable
+    /// canvas, so clamping changes no in-range answer).
+    #[must_use]
+    pub fn native_x_emu(&self, px: u32) -> i64 {
+        Self::axis_emu(px, self.emu_per_px_x)
+    }
+
+    /// [`Self::native_x_emu`]'s Y-axis sibling.
+    #[must_use]
+    pub fn native_y_emu(&self, px: u32) -> i64 {
+        Self::axis_emu(px, self.emu_per_px_y)
+    }
+
+    fn axis_emu(px: u32, per_px: (i64, i64)) -> i64 {
+        let (num, den) = per_px;
+        if den <= 0 {
+            return 0;
+        }
+        let v = i128::from(px) * i128::from(num) / i128::from(den);
+        i64::try_from(v).unwrap_or(i64::MAX)
+    }
+}
+
+/// [`ImageDensity`] for `bytes`, dispatching on the format signature —
+/// PNG (`\x89PNG\r\n\x1a\n`) then JPEG (`\xFF\xD8`). `None` whenever the
+/// bytes are neither format, carry no resolution chunk/segment, or carry
+/// one that declares no physical unit; callers then keep whatever
+/// default they already had.
+///
+/// Deliberately a *separate* pass over the bytes rather than a field on
+/// [`ImagePaint`]: the decoders above are shared by every image call
+/// site in the crate, and only the background-tile path has any use for
+/// this, so it is read on demand there instead of widening the type
+/// every caller constructs and matches on.
+#[must_use]
+pub fn image_density(bytes: &[u8]) -> Option<ImageDensity> {
+    const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    if bytes.starts_with(&PNG_SIG) {
+        return png_density(bytes);
+    }
+    if bytes.starts_with(&[0xFF, 0xD8]) {
+        return jpeg_density(bytes);
+    }
+    None
+}
+
+/// Big-endian `u32` at `bytes[at..at + 4]`, or `None` if that window
+/// runs past the end.
+fn be_u32(bytes: &[u8], at: usize) -> Option<u32> {
+    let w: [u8; 4] = bytes.get(at..at + 4)?.try_into().ok()?;
+    Some(u32::from_be_bytes(w))
+}
+
+/// Big-endian `u16` at `bytes[at..at + 2]`.
+fn be_u16(bytes: &[u8], at: usize) -> Option<u16> {
+    let w: [u8; 2] = bytes.get(at..at + 2)?.try_into().ok()?;
+    Some(u16::from_be_bytes(w))
+}
+
+/// PNG `pHYs` (spec §11.3.5.3: 4-byte pixels-per-unit X, 4-byte
+/// pixels-per-unit Y, 1-byte unit specifier where `1` = metre and `0` =
+/// unknown/aspect-only). Walks the chunk list directly rather than
+/// reaching into the `png` crate's decoder state, so this stays a plain
+/// byte read with no decode cost and no dependence on that crate's own
+/// ancillary-chunk surface.
+///
+/// Stops at the first `IDAT`: `pHYs` is required by the spec to precede
+/// the image data, so anything after it is not a resolution declaration
+/// this file's own writer intended, and scanning the whole (potentially
+/// enormous) pixel payload for one would be wasted work.
+fn png_density(bytes: &[u8]) -> Option<ImageDensity> {
+    let mut at = 8usize; // past the signature
+    loop {
+        let len = be_u32(bytes, at)? as usize;
+        let kind = bytes.get(at + 4..at + 8)?;
+        if kind == b"IDAT" || kind == b"IEND" {
+            return None;
+        }
+        if kind == b"pHYs" {
+            let data = bytes.get(at + 8..at + 8 + len)?;
+            if data.len() < 9 || data[8] != 1 {
+                return None; // unit "unknown": aspect ratio only, no physical scale
+            }
+            let ppm_x = i64::from(be_u32(data, 0)?);
+            let ppm_y = i64::from(be_u32(data, 4)?);
+            if ppm_x <= 0 || ppm_y <= 0 {
+                return None;
+            }
+            return Some(ImageDensity {
+                emu_per_px_x: (EMU_PER_METRE, ppm_x),
+                emu_per_px_y: (EMU_PER_METRE, ppm_y),
+            });
+        }
+        // length + type + data + CRC
+        at = at.checked_add(12)?.checked_add(len)?;
+    }
+}
+
+/// JPEG JFIF `APP0` density (JFIF 1.02 §A: identifier `"JFIF\0"`,
+/// 2-byte version, 1-byte units where `1` = dots/inch and `2` =
+/// dots/cm, then 2-byte X and Y density). Walks the marker segments
+/// from `SOI`, stopping at `SOS` (`0xDA`) — the start of entropy-coded
+/// data, past which segment framing no longer applies — or at any
+/// standalone/`RST` marker that carries no length.
+fn jpeg_density(bytes: &[u8]) -> Option<ImageDensity> {
+    let mut at = 2usize; // past SOI
+    loop {
+        // Markers may be preceded by any number of 0xFF fill bytes.
+        while bytes.get(at) == Some(&0xFF) && bytes.get(at + 1) == Some(&0xFF) {
+            at = at.checked_add(1)?;
+        }
+        if *bytes.get(at)? != 0xFF {
+            return None;
+        }
+        let marker = *bytes.get(at + 1)?;
+        if marker == 0xD8 || marker == 0xD9 || marker == 0xDA || (0xD0..=0xD7).contains(&marker) {
+            return None; // no length field, or entropy-coded data begins
+        }
+        let seg_len = be_u16(bytes, at + 2)? as usize;
+        if seg_len < 2 {
+            return None;
+        }
+        let data = bytes.get(at + 4..at + 2 + seg_len)?;
+        if marker == 0xE0 && data.starts_with(b"JFIF\0") {
+            // "JFIF\0"(5) version(2) units(1) Xdensity(2) Ydensity(2)
+            let units = *data.get(7)?;
+            let x_den = i64::from(be_u16(data, 8)?);
+            let y_den = i64::from(be_u16(data, 10)?);
+            if x_den <= 0 || y_den <= 0 {
+                return None;
+            }
+            let per_unit = match units {
+                1 => EMU_PER_INCH,
+                2 => EMU_PER_CM,
+                _ => return None, // 0: pixel aspect ratio only, no physical scale
+            };
+            return Some(ImageDensity {
+                emu_per_px_x: (per_unit, x_den),
+                emu_per_px_y: (per_unit, y_den),
+            });
+        }
+        at = at.checked_add(2)?.checked_add(seg_len)?;
     }
 }
 
@@ -1862,5 +2324,397 @@ mod tests {
             // makes decode_gif panic.
             let _ = decode_gif(&mutated);
         }
+    }
+    // ---- a:alphaModFix ----
+
+    /// The identity: `100_000` (fully opaque, and what every picture
+    /// authoring no `a:alphaModFix` carries) must leave the buffer
+    /// byte-for-byte untouched -- not merely "approximately unchanged"
+    /// after a multiply-and-round round trip.
+    #[test]
+    fn apply_alpha_mod_fix_at_full_opacity_is_a_byte_exact_no_op() {
+        let original: Vec<u8> = (0u8..=255).collect();
+        let mut buf = original.clone();
+        apply_alpha_mod_fix(&mut buf, 100_000);
+        assert_eq!(buf, original);
+    }
+
+    /// The real fixture's own value, and the reason this scales all four
+    /// channels rather than just alpha: the buffer is PREMULTIPLIED, so
+    /// `(r*a, g*a, b*a, a)` scaled by k is every channel scaled by k.
+    /// `poi_ArtisticEffectSample.pptx` slide2's layout authors
+    /// `<a:alphaModFix amt="52000"/>`.
+    ///
+    /// Hand-computed at 52%, round-half-up: 200 -> (200*52000+50000)/100000
+    /// = 10450000/100000 = 104; 100 -> 5250000/100000 = 52; 50 ->
+    /// 2650000/100000 = 26; 255 -> 13310000/100000 = 133.
+    #[test]
+    fn apply_alpha_mod_fix_scales_every_premultiplied_channel_not_just_alpha() {
+        let mut buf = vec![200, 100, 50, 255];
+        apply_alpha_mod_fix(&mut buf, 52_000);
+        assert_eq!(
+            buf,
+            vec![104, 52, 26, 133],
+            "a premultiplied pixel scales uniformly; leaving RGB alone would              composite an over-bright colour"
+        );
+    }
+
+    /// Degenerate percentages must clamp, never wrap or panic: 0% is
+    /// fully transparent, and an over-100% value saturates at 255 per
+    /// channel instead of overflowing.
+    #[test]
+    fn apply_alpha_mod_fix_clamps_degenerate_percentages() {
+        let mut zero = vec![200, 100, 50, 255];
+        apply_alpha_mod_fix(&mut zero, 0);
+        assert_eq!(zero, vec![0, 0, 0, 0]);
+        let mut over = vec![200, 100, 50, 255];
+        apply_alpha_mod_fix(&mut over, 1_000_000); // 1000%
+        assert_eq!(over, vec![255, 255, 255, 255]);
+        let mut empty: Vec<u8> = Vec::new();
+        apply_alpha_mod_fix(&mut empty, 52_000);
+        assert!(empty.is_empty());
+    }
+
+    // ---- decode_tiff: baseline uncompressed strip TIFF ----
+
+    /// Builds a real, well-formed uncompressed TIFF in either byte
+    /// order: one strip, `samples` samples per pixel, 8 bits each.
+    /// `extra_samples` becomes tag 338 when `Some` (1 = associated /
+    /// premultiplied alpha, 2 = unassociated / straight).
+    fn build_tiff(
+        width: u32,
+        height: u32,
+        samples: u16,
+        photometric: u16,
+        compression: u16,
+        extra_samples: Option<u16>,
+        pixels: &[u8],
+        big_endian: bool,
+    ) -> Vec<u8> {
+        let s16 = |v: u16| -> [u8; 2] {
+            if big_endian {
+                v.to_be_bytes()
+            } else {
+                v.to_le_bytes()
+            }
+        };
+        let s32 = |v: u32| -> [u8; 4] {
+            if big_endian {
+                v.to_be_bytes()
+            } else {
+                v.to_le_bytes()
+            }
+        };
+        // Header (8) + pixel data, then the IFD, then any spilled values.
+        let mut out: Vec<u8> = Vec::new();
+        out.extend_from_slice(if big_endian { b"MM\x00\x2a" } else { b"II\x2a\x00" });
+        let ifd_off_pos = out.len();
+        out.extend_from_slice(&s32(0)); // patched below
+        let strip_off = u32::try_from(out.len()).unwrap();
+        out.extend_from_slice(pixels);
+
+        // BitsPerSample needs a spilled array once it exceeds 4 bytes
+        // (i.e. more than two SHORTs), which is the 3- and 4-sample case.
+        let bps_spill_off = u32::try_from(out.len()).unwrap();
+        let spilled_bps = samples > 2;
+        if spilled_bps {
+            for _ in 0..samples {
+                out.extend_from_slice(&s16(8));
+            }
+        }
+        let ifd_off = u32::try_from(out.len()).unwrap();
+        out[ifd_off_pos..ifd_off_pos + 4].copy_from_slice(&s32(ifd_off));
+
+        let mut entries: Vec<(u16, u16, u32, [u8; 4])> = Vec::new();
+        let inline16 = |v: u16| -> [u8; 4] {
+            let b = s16(v);
+            // A SHORT value sits in the FIRST two bytes of the 4-byte
+            // value field, in both byte orders (TIFF 6.0 §2, "Value
+            // Offset"): left-justified, not right-justified.
+            [b[0], b[1], 0, 0]
+        };
+        let inline32 = |v: u32| -> [u8; 4] { s32(v) };
+        entries.push((256, 3, 1, inline16(u16::try_from(width).unwrap())));
+        entries.push((257, 3, 1, inline16(u16::try_from(height).unwrap())));
+        if spilled_bps {
+            entries.push((258, 3, u32::from(samples), inline32(bps_spill_off)));
+        } else {
+            entries.push((258, 3, 1, inline16(8)));
+        }
+        entries.push((259, 3, 1, inline16(compression)));
+        entries.push((262, 3, 1, inline16(photometric)));
+        entries.push((273, 4, 1, inline32(strip_off)));
+        entries.push((277, 3, 1, inline16(samples)));
+        entries.push((278, 3, 1, inline16(u16::try_from(height).unwrap())));
+        entries.push((
+            279,
+            4,
+            1,
+            inline32(u32::try_from(pixels.len()).unwrap()),
+        ));
+        entries.push((284, 3, 1, inline16(1)));
+        if let Some(es) = extra_samples {
+            entries.push((338, 3, 1, inline16(es)));
+        }
+        entries.sort_by_key(|e| e.0); // TIFF requires ascending tag order
+
+        let mut ifd: Vec<u8> = Vec::new();
+        ifd.extend_from_slice(&s16(u16::try_from(entries.len()).unwrap()));
+        for (tag, typ, count, value) in &entries {
+            ifd.extend_from_slice(&s16(*tag));
+            ifd.extend_from_slice(&s16(*typ));
+            ifd.extend_from_slice(&s32(*count));
+            ifd.extend_from_slice(value);
+        }
+        ifd.extend_from_slice(&s32(0)); // no next IFD
+        out.extend_from_slice(&ifd);
+        out
+    }
+
+    /// The plain case, in both byte orders: a 2x2 uncompressed RGB TIFF
+    /// decodes to the same opaque pixels a PNG of the same image would.
+    #[test]
+    fn decode_tiff_reads_an_uncompressed_rgb_image_in_either_byte_order() {
+        #[rustfmt::skip]
+        let px: [u8; 12] = [
+            255, 0, 0,    0, 255, 0,
+            0, 0, 255,    255, 255, 0,
+        ];
+        for big_endian in [false, true] {
+            let bytes = build_tiff(2, 2, 3, 2, 1, None, &px, big_endian);
+            let img = decode_tiff(&bytes)
+                .unwrap_or_else(|| panic!("well-formed TIFF must decode (big_endian={big_endian})"));
+            assert_eq!((img.width, img.height), (2, 2));
+            assert_eq!(&img.premultiplied_rgba[0..4], &[255, 0, 0, 255]);
+            assert_eq!(&img.premultiplied_rgba[4..8], &[0, 255, 0, 255]);
+            assert_eq!(&img.premultiplied_rgba[8..12], &[0, 0, 255, 255]);
+            assert_eq!(&img.premultiplied_rgba[12..16], &[255, 255, 0, 255]);
+        }
+    }
+
+    /// The discriminating alpha test, and the one mistake that would
+    /// silently darken a whole image: TIFF `ExtraSamples = 1` is
+    /// *associated* alpha -- already premultiplied -- so those samples
+    /// must be used verbatim, while `ExtraSamples = 2` (unassociated) is
+    /// straight alpha and must go through `premultiply`.
+    ///
+    /// One pixel, RGB (200, 100, 50) at alpha 128. Read as associated it
+    /// stays (200, 100, 50, 128); read as unassociated it becomes
+    /// floor(200*128/255)=100, floor(100*128/255)=50, floor(50*128/255)=25
+    /// -- hand-computed, and the same numbers
+    /// `decode_png_premultiplies_a_genuinely_partial_alpha_pixel` already
+    /// pins for the PNG path.
+    #[test]
+    fn decode_tiff_associated_alpha_is_not_premultiplied_a_second_time() {
+        let px: [u8; 4] = [200, 100, 50, 128];
+        let associated = decode_tiff(&build_tiff(1, 1, 4, 2, 1, Some(1), &px, false))
+            .expect("associated-alpha TIFF decodes");
+        assert_eq!(
+            associated.premultiplied_rgba,
+            vec![200, 100, 50, 128],
+            "ExtraSamples=1 samples are already premultiplied and must be copied verbatim"
+        );
+        let unassociated = decode_tiff(&build_tiff(1, 1, 4, 2, 1, Some(2), &px, false))
+            .expect("unassociated-alpha TIFF decodes");
+        assert_eq!(
+            unassociated.premultiplied_rgba,
+            vec![100, 50, 25, 128],
+            "ExtraSamples=2 is straight alpha and must be premultiplied once"
+        );
+    }
+
+    /// An 8-bit grayscale (`PhotometricInterpretation = 1`,
+    /// `SamplesPerPixel = 1`) TIFF expands to opaque RGB.
+    #[test]
+    fn decode_tiff_expands_grayscale_to_opaque_rgb() {
+        let px: [u8; 2] = [0, 255];
+        let img = decode_tiff(&build_tiff(2, 1, 1, 1, 1, None, &px, false))
+            .expect("grayscale TIFF decodes");
+        assert_eq!(img.premultiplied_rgba, vec![0, 0, 0, 255, 255, 255, 255, 255]);
+    }
+
+    /// Everything outside the disclosed scope fails closed rather than
+    /// being decoded as though it were the supported case. Compression 5
+    /// is LZW -- the single most likely real-world TIFF this decoder
+    /// cannot read, and reading its bytes as raw samples would produce a
+    /// convincing-looking garbage image, which is worse than nothing.
+    #[test]
+    fn decode_tiff_refuses_every_case_outside_its_disclosed_scope() {
+        let px: [u8; 12] = [1; 12];
+        assert_eq!(
+            decode_tiff(&build_tiff(2, 2, 3, 2, 5, None, &px, false)),
+            None,
+            "LZW (compression 5) is not implemented and must not be read as raw samples"
+        );
+        assert_eq!(
+            decode_tiff(&build_tiff(2, 2, 3, 3, 1, None, &px, false)),
+            None,
+            "palette-colour (photometric 3) is not implemented"
+        );
+        assert_eq!(decode_tiff(b"II\x2a\x00"), None, "header with no IFD");
+        assert_eq!(decode_tiff(b"not a tiff at all"), None);
+        assert_eq!(decode_tiff(&[]), None);
+    }
+
+    /// REL-REQ-5 / SPEC-14: a decoder fed untrusted bytes must never
+    /// panic. Truncates a real TIFF at every length, then mutates single
+    /// bytes of it -- the same soak shape
+    /// [`decode_gif_mutation_soak_never_panics`] already establishes.
+    #[test]
+    fn decode_tiff_truncation_and_mutation_soak_never_panics() {
+        let px: [u8; 48] = [7; 48];
+        let bytes = build_tiff(4, 4, 3, 2, 1, None, &px, true);
+        for n in 0..bytes.len() {
+            let _ = decode_tiff(&bytes[..n]);
+        }
+        let mut rng = Rng(0x7113_F00D_1234_5678);
+        for _ in 0..256 {
+            let mut mutated = bytes.clone();
+            let pos = (rng.next() as usize) % mutated.len();
+            mutated[pos] = (rng.next() & 0xFF) as u8;
+            let _ = decode_tiff(&mutated);
+        }
+    }
+
+    // ---- ImageDensity: PNG `pHYs` / JPEG JFIF `APP0` physical
+    // resolution, the input to `a:tile`'s own native-size repeat period.
+
+    /// Encodes a 1x1 PNG carrying a real `pHYs` chunk at `ppm` pixels
+    /// per metre (`Unit::Meter`), the exact chunk shape
+    /// `Test_Examples/pptx/poi_pptx2svg.pptx`'s own background image
+    /// carries.
+    fn png_with_phys(ppm: u32, unit: png::Unit) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut out, 1, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_pixel_dims(Some(png::PixelDimensions {
+                xppu: ppm,
+                yppu: ppm,
+                unit,
+            }));
+            let mut writer = encoder.write_header().expect("valid header");
+            writer
+                .write_image_data(&[255, 0, 0, 255])
+                .expect("valid image data");
+        }
+        out
+    }
+
+    /// The measured, motivating case, asserted as arithmetic rather than
+    /// as a rendered pixel: `poi_pptx2svg`'s background PNG is 128x128px
+    /// and declares `pHYs` 2953 px/m (= 75.006 DPI), so its own native
+    /// size is `128 * 36_000_000 / 2953 = 1_560_447` EMU -- 163.83 device
+    /// px at 96 DPI, matching the 164px tile period autocorrelation finds
+    /// in PowerPoint's own render of that slide. The pre-existing 96-DPI
+    /// assumption would give `128 * 9525 = 1_219_200` EMU (128px), which
+    /// is what this crate painted and PowerPoint plainly does not.
+    #[test]
+    fn png_phys_gives_the_measured_poi_pptx2svg_background_tile_native_size() {
+        let density = image_density(&png_with_phys(2953, png::Unit::Meter))
+            .expect("a pHYs chunk declaring metres is a physical resolution");
+        assert_eq!(density.emu_per_px_x, (36_000_000, 2953));
+        assert_eq!(density.native_x_emu(128), 1_560_447);
+        assert_eq!(density.native_y_emu(128), 1_560_447);
+        // The number that actually reaches the canvas, stated explicitly:
+        // 1_560_447 EMU / 9525 EMU-per-px rounds to 164, not 128.
+        assert_eq!((density.native_x_emu(128) + 9525 / 2) / 9525, 164);
+    }
+
+    /// `pHYs` with unit specifier 0 ("unit is unknown", PNG spec
+    /// §11.3.5.3) declares only a pixel *aspect ratio*, no physical
+    /// scale -- there is no native size to derive from it, so this must
+    /// report `None` and leave the caller on its own default rather than
+    /// treat the aspect numbers as though they were pixels-per-metre.
+    #[test]
+    fn png_phys_with_unspecified_unit_is_not_a_physical_resolution() {
+        assert_eq!(image_density(&png_with_phys(2953, png::Unit::Unspecified)), None);
+    }
+
+    /// A PNG carrying no `pHYs` at all -- the overwhelmingly common case
+    /// -- reports `None`, which is what keeps every image that has no
+    /// opinion on its own physical size rendering exactly as before.
+    #[test]
+    fn png_without_a_phys_chunk_reports_no_density() {
+        let mut out = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut out, 1, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().expect("valid header");
+            writer
+                .write_image_data(&[255, 0, 0, 255])
+                .expect("valid image data");
+        }
+        assert_eq!(image_density(&out), None);
+    }
+
+    /// A minimal JFIF `APP0` segment: SOI, then `FF E0`, a 16-byte
+    /// segment length, `"JFIF "`, version 1.01, `units`, and the two
+    /// 16-bit densities. Hand-built rather than encoded, because
+    /// [`image_density`] reads marker framing only and never decodes --
+    /// so the entropy-coded payload a real JPEG would carry is not
+    /// needed to exercise it.
+    fn jpeg_with_jfif_density(units: u8, x_den: u16, y_den: u16) -> Vec<u8> {
+        let mut out = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        out.extend_from_slice(b"JFIF ");
+        out.extend_from_slice(&[0x01, 0x01, units]);
+        out.extend_from_slice(&x_den.to_be_bytes());
+        out.extend_from_slice(&y_den.to_be_bytes());
+        out.extend_from_slice(&[0, 0]); // thumbnail 0x0
+        out.extend_from_slice(&[0xFF, 0xD9]); // EOI
+        out
+    }
+
+    /// JFIF `units = 1` is dots per inch, so one pixel is
+    /// `914_400 / density` EMU: at the JFIF default 72 DPI a 72px axis
+    /// is exactly one inch.
+    #[test]
+    fn jpeg_jfif_dots_per_inch_becomes_emu_per_pixel() {
+        let density = image_density(&jpeg_with_jfif_density(1, 72, 72))
+            .expect("JFIF units=1 declares dots per inch");
+        assert_eq!(density.emu_per_px_x, (914_400, 72));
+        assert_eq!(density.native_x_emu(72), 914_400);
+    }
+
+    /// JFIF `units = 2` is dots per centimetre -- a different constant,
+    /// not a different code path, and the one a European-authored JPEG
+    /// is most likely to carry.
+    #[test]
+    fn jpeg_jfif_dots_per_cm_becomes_emu_per_pixel() {
+        let density = image_density(&jpeg_with_jfif_density(2, 100, 50))
+            .expect("JFIF units=2 declares dots per cm");
+        assert_eq!(density.emu_per_px_x, (360_000, 100));
+        assert_eq!(density.emu_per_px_y, (360_000, 50));
+        // 100 px at 100 dots/cm is 1 cm = 360_000 EMU; the Y axis is
+        // half the resolution, so 100 px there spans twice the distance.
+        assert_eq!(density.native_x_emu(100), 360_000);
+        assert_eq!(density.native_y_emu(100), 720_000);
+    }
+
+    /// JFIF `units = 0` is a pixel *aspect ratio* only (JFIF 1.02 §A) --
+    /// the same "no physical scale" case as PNG's own unit 0.
+    #[test]
+    fn jpeg_jfif_aspect_only_units_are_not_a_physical_resolution() {
+        assert_eq!(image_density(&jpeg_with_jfif_density(0, 1, 1)), None);
+    }
+
+    /// REL-REQ-5: `image_density` is a parser fed untrusted bytes, so it
+    /// must fail closed on anything malformed rather than panic. Feeds
+    /// it truncations of a real PNG and a real JPEG at every length, plus
+    /// bytes of neither format.
+    #[test]
+    fn image_density_never_panics_on_truncated_or_foreign_bytes() {
+        let png = png_with_phys(2953, png::Unit::Meter);
+        for n in 0..png.len() {
+            let _ = image_density(&png[..n]);
+        }
+        let jpeg = jpeg_with_jfif_density(1, 300, 300);
+        for n in 0..jpeg.len() {
+            let _ = image_density(&jpeg[..n]);
+        }
+        assert_eq!(image_density(b"not an image at all"), None);
+        assert_eq!(image_density(&[]), None);
     }
 }

@@ -418,6 +418,31 @@ pub fn preset_name_kind(prst: &str, av_lst_text: &str) -> PathKind {
         // look PowerPoint gives these presets comes from the shape's own
         // `p:style`/effects, not from its geometry.)
         "actionButtonBlank" => PathKind::Rect,
+        // Round 11: `line`/`straightConnector1`, the most common
+        // unmapped preset left in the corpus (360 `prst="line"` plus 47
+        // `prst="straightConnector1"` occurrences across 33 decks of
+        // `Test_Examples`, against the 3 `curvedConnector3` occurrences
+        // round 6 was cut for). Both previously fell through to the
+        // `_ => PathKind::Rect` arm below, and for a *stroked* shape that
+        // fallback is not an under-approximation at all -- it strokes all
+        // four edges of the bounding box, i.e. a fabricated outline of a
+        // shape PowerPoint draws as one diagonal segment. Confirmed bug:
+        // `Test_Examples/pptx/
+        // poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slide1
+        // layout's "Straight Connector 11" (a 960x83px box at render
+        // scale) painted two full-width black horizontal rules across the
+        // slide -- at the box's own top and bottom edges -- where
+        // PowerPoint draws a single diagonal along the wedge's top edge.
+        //
+        // Neither preset carries an `avLst`, and both declare the
+        // identical fetched path `<a:path fill="none"><a:moveTo><a:pt
+        // x="l" y="t"/></a:moveTo><a:lnTo><a:pt x="r" y="b"/></a:lnTo>
+        // </a:path>`: one open, never-filled segment from the box's own
+        // top-left corner to its bottom-right. So a single shared,
+        // guide-free variant is exact for both, and flips/rotation arrive
+        // through the shape's own resolved quad exactly as they do for
+        // every other kind in this table.
+        "line" | "straightConnector1" => PathKind::Line,
         "curvedConnector2" => PathKind::CurvedConnector2,
         "curvedConnector3" => PathKind::CurvedConnector3 {
             adj1: extract_named_adj_guide_value(text, "adj1")
@@ -3005,6 +3030,7 @@ mod tests {
             image_link: None,
             src_rect: SrcRect::default(),
             grayscale: false,
+            alpha_mod_fix_pct1000: None,
             sp_pr: Some(SpPr {
                 xfrm: None,
                 unknown_attrs: vec![],
@@ -3148,6 +3174,7 @@ mod tests {
                 image_link: None,
                 src_rect: SrcRect::default(),
             grayscale: false,
+            alpha_mod_fix_pct1000: None,
                 sp_pr: None,
                 unknown_attrs: vec![],
                 unknown: UnknownBag::default(),

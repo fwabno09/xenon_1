@@ -50,6 +50,55 @@ pub fn glyph_outline_exists(font_bytes: &[u8], glyph_id: u16) -> Option<bool> {
     Some(outlines.get(skrifa::GlyphId::from(glyph_id)).is_some())
 }
 
+/// The glyph id `ch` maps to through the font's own `cmap`, or `None` if
+/// `font_bytes` does not parse at all.
+///
+/// A character the font has no coverage for is **not** an error: it maps
+/// to glyph `0` (`.notdef`), exactly as every real text stack resolves an
+/// uncovered character, and exactly the "legal, non-error answer" split
+/// [`glyph_outline_exists`]'s own doc comment already draws. The caller
+/// gets `Some(0)` and paints the font's own `.notdef` box, rather than
+/// this function inventing a substitute.
+///
+/// This is a **plain `cmap` lookup, not shaping** — no ligatures, no
+/// kerning, no reordering, no bidi. It exists for
+/// [`crate::wmf`]'s `META_EXTTEXTOUT`, whose record carries its own
+/// per-character advance array (`Dx`), so the one thing shaping would
+/// otherwise decide (where each character goes) is already stated by the
+/// file. Ordinary PowerPoint text runs still shape through
+/// `xenon_layout::shape`; this is deliberately not a second, competing
+/// shaping path.
+#[must_use]
+pub fn glyph_id_for_char(font_bytes: &[u8], ch: char) -> Option<u16> {
+    let font = FontRef::new(font_bytes).ok()?;
+    let Some(gid) = font.charmap().map(ch) else {
+        return Some(0);
+    };
+    // OpenType caps `maxp.numGlyphs` at a `u16`, so this narrowing is
+    // total for any real font; a `skrifa` id that somehow exceeded it
+    // reports "no glyph" rather than silently wrapping to a different,
+    // real glyph.
+    u16::try_from(gid.to_u32()).ok().or(Some(0))
+}
+
+/// `(ascent, descent)` in **pixels at `ppem`**, both positive-magnitude
+/// (`descent` is returned as a distance *below* the baseline, flipping
+/// `skrifa`'s own negative-is-below sign convention once, here, so
+/// callers never have to remember it).
+///
+/// Read from the same `hhea`/`OS/2` metrics `skrifa::MetadataProvider::
+/// metrics` resolves for every other consumer — this adds no second,
+/// competing metrics interpretation. `None` only for genuinely
+/// unparseable font bytes, mirroring every other function in this module;
+/// a font whose declared ascent and descent sum to zero or less is a real
+/// (if useless) answer and is returned as-is, for the caller to reject.
+#[must_use]
+pub fn vertical_metrics(font_bytes: &[u8], ppem: f32) -> Option<(f32, f32)> {
+    let font = FontRef::new(font_bytes).ok()?;
+    let metrics = font.metrics(Size::new(ppem), LocationRef::default());
+    Some((metrics.ascent, -metrics.descent))
+}
+
 /// `(units_per_em, glyph_count)` read straight from the font's own
 /// metadata — both plain integers (never the `Metrics` struct's other,
 /// `f32`-typed fields: B.2 forbids float on any geometry-affecting path,

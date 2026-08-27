@@ -229,8 +229,10 @@ pub fn metafile_placeholder() -> ImagePaint {
         height: side,
         premultiplied_rgba: crate::image::premultiply(&straight),
         // A synthesized placeholder tile has no authored `a:srcRect` to
-        // begin with -- always the full, uncropped tile.
+        // begin with -- always the full, uncropped tile, and no
+        // `a:tile` repeat either.
         crop: ImageCrop::NONE,
+        tile_px: None,
     }
 }
 
@@ -313,8 +315,10 @@ pub fn ole_object_placeholder() -> ImagePaint {
         height: side,
         premultiplied_rgba: crate::image::premultiply(&straight),
         // Same rationale as `metafile_placeholder`'s own construction,
-        // just above: a synthesized tile has no `a:srcRect` to crop.
+        // just above: a synthesized tile has no `a:srcRect` to crop and
+        // no `a:tile` repeat.
         crop: ImageCrop::NONE,
+        tile_px: None,
     }
 }
 
