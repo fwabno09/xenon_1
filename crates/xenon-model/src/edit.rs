@@ -495,6 +495,10 @@ use crate::tree::{
 // this slice's own addition.
 use crate::emit::clone_graphic_frame_with_new_id;
 use crate::tree::GraphicFrame;
+// Own line, same posture as the cluster above: [`SpPr`] is
+// [`find_transform_container_mut`]'s own return type, this slice's addition
+// (a group's `p:grpSpPr` and a shape's `p:spPr` are both `Option<SpPr>`).
+use crate::tree::SpPr;
 // Separate use block (own cluster, own line) rather than folded into the
 // block above -- avoids editing an existing, actively shared import list
 // mid-line while several other clusters extend this same file concurrently.
@@ -1745,6 +1749,60 @@ impl From<ChangeSetError> for EditError {
 /// (`lift::Ctx::alloc_id`'s own `seen` check), so there is never more than
 /// one node this function could match — the traversal order only affects
 /// how many comparisons finding it costs, never which one is found.
+/// The transform-bearing property bag of whichever node carries
+/// `shape_id`, for the ops that edit `a:xfrm` — a `Shape`/`Connector`'s own
+/// `p:spPr`, or a `Group`'s own `p:grpSpPr`.
+///
+/// **Why this exists separately from [`find_shape_mut`].** `find_shape_mut`
+/// returns `&mut Shape`, so it structurally cannot address a `p:grpSp`: it
+/// recurses THROUGH a group to reach a `Shape` inside one, but never
+/// matches the group node itself. That made a group's own ObjectId
+/// *diagnosable but not mutable* — `xenon_layout::geometry::
+/// resolve_shape_rects` emits a rect for the group itself (`id: g.id`), so
+/// `detect_off_slide` could report an off-slide diagnostic against a group,
+/// and `xenon_core`'s own `find_shape_by_hex` resolved that id fine, but
+/// the edit underneath then failed [`EditError::ShapeNotFound`]. The
+/// engine was emitting a `move_shape` hint that its own public mutation API
+/// could not act on.
+///
+/// Both node kinds hold the same [`SpPr`] type (`Shape::sp_pr` and
+/// `GroupShape::grp_sp_pr` are both `Option<SpPr>`), and
+/// [`crate::lift::lift_part`]'s `build_xfrm` does not distinguish the two
+/// contexts, so one `&mut Option<SpPr>` serves both callers with no
+/// per-kind branching above this point.
+///
+/// **`a:chOff`/`a:chExt` are safe across this widening**, which is the one
+/// thing that could have gone silently wrong: a group's xfrm is
+/// `CT_GroupTransform2D` and carries the child-coordinate-space pair that a
+/// shape's `CT_Transform2D` never has. `emit::emit_xfrm` already preserves
+/// them verbatim and unconditionally (it was written defensively for
+/// adversarial `p:spPr` input, and that same path is the *expected* case
+/// here), so moving a group rewrites only `a:off` and leaves the
+/// child-space mapping untouched — which is exactly the semantics a move
+/// needs, since children are positioned relative to `chOff`/`chExt`.
+fn find_transform_container_mut(
+    shapes: &mut [ShapeNode],
+    shape_id: ObjectId,
+) -> Option<&mut Option<SpPr>> {
+    for node in shapes.iter_mut() {
+        match node {
+            ShapeNode::Shape(s) | ShapeNode::Connector(s) if s.id == shape_id => {
+                return Some(&mut s.sp_pr);
+            }
+            ShapeNode::Group(g) => {
+                if g.id == shape_id {
+                    return Some(&mut g.grp_sp_pr);
+                }
+                if let Some(found) = find_transform_container_mut(&mut g.children, shape_id) {
+                    return Some(found);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn find_shape_mut(shapes: &mut [ShapeNode], shape_id: ObjectId) -> Option<&mut Shape> {
     for node in shapes.iter_mut() {
         match node {
@@ -2536,10 +2594,12 @@ pub fn set_shape_transform_and_reserialize_recording(
         })?;
 
     let xfrm_edit = {
-        let shape = find_shape_mut(&mut lifted.tree.shapes, shape_id)
-            .ok_or(EditError::ShapeNotFound { shape_id })?;
-        let sp_pr = shape
-            .sp_pr
+        // `find_transform_container_mut` rather than `find_shape_mut`: this
+        // op addresses a `p:grpSp`'s own `p:grpSpPr` as well as a
+        // `p:sp`/`p:cxnSp`'s `p:spPr` -- see that function's own doc comment
+        // for why groups were previously diagnosable but not mutable.
+        let sp_pr = find_transform_container_mut(&mut lifted.tree.shapes, shape_id)
+            .ok_or(EditError::ShapeNotFound { shape_id })?
             .as_mut()
             .ok_or(EditError::ShapeHasNoSpPr { shape_id })?;
 

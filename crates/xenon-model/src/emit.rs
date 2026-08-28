@@ -2695,10 +2695,36 @@ fn emit_group(
     edit_kind: EditKind,
 ) -> Option<Vec<u8>> {
     let mut items = Vec::with_capacity(group.children.len() + 1);
-    if let Some(grp_sp_pr) = &group.grp_sp_pr {
-        items.push(raw_typed(tree, grp_sp_pr.at));
-    }
     let mut found = false;
+    if let Some(grp_sp_pr) = &group.grp_sp_pr {
+        // **The group ITSELF as the edit target** (as of the slice that
+        // closed the diagnosable-but-not-mutable gap -- see
+        // `crate::edit::find_transform_container_mut`'s own doc comment).
+        // `p:grpSpPr` is the same `SpPr` type a `p:sp`'s `p:spPr` is, so
+        // [`emit_sp_pr`] rebuilds it with no group-specific code path; and
+        // [`emit_xfrm`] already preserves `a:chOff`/`a:chExt` verbatim, so
+        // the child-coordinate mapping survives a move untouched -- which
+        // is what makes moving a group carry its children with it rather
+        // than stranding them.
+        //
+        // Only `ShapeTransform` can target a group. Every other `EditKind`
+        // addresses a run, a paragraph, or a fill/line slot `p:grpSpPr`
+        // does not have; returning `None` (rather than silently emitting
+        // the group verbatim) keeps an unsupported group-targeted edit a
+        // hard failure here instead of a successful-looking no-op.
+        if group.id == shape_id {
+            let EditKind::ShapeTransform { xfrm_edit } = edit_kind else {
+                return None;
+            };
+            items.push(RawTypedChild {
+                ordinal: Some(grp_sp_pr.at.ordinal),
+                bytes: emit_sp_pr(tree, grp_sp_pr, xfrm_edit)?,
+            });
+            found = true;
+        } else {
+            items.push(raw_typed(tree, grp_sp_pr.at));
+        }
+    }
     for child in &group.children {
         if !found && shape_or_subtree_contains(child, shape_id) {
             found = true;
