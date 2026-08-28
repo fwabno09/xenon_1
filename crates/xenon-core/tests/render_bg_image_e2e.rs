@@ -790,3 +790,58 @@ mod lo_sd_n821567_fill_rect_inset {
         );
     }
 }
+
+/// `p:bg/p:bgPr/a:blipFill/a:blip/a:alphaModFix@amt` -- the background
+/// image's own **opacity**, a third pixel-level `a:blip` child alongside
+/// the `a:duotone` recolor this file already covers.
+///
+/// `Test_Examples/pptx/poi_bug68703.pptx`'s own `slideMaster1` authors
+/// `<a:blip r:embed="rId3"><a:alphaModFix amt="46000"/><a:lum/></a:blip>`
+/// on a map of Flanders. PowerPoint washes that map out to 46% over the
+/// white canvas; before this read it painted at full strength, 28 to 64
+/// per channel darker than PowerPoint's own export across the whole
+/// shape of the map.
+///
+/// Predicted before measuring: `0.46*ours + 0.54*255`, since the layer
+/// beneath a `p:bg` blip fill on this deck is the plain white canvas.
+/// That prediction reproduces PowerPoint's own exported pixel exactly at
+/// every sample below, which is why these assertions are equalities with
+/// a 2-unit budget rather than a loose band.
+///
+/// Every expected triple is read out of PowerPoint's own COM-exported
+/// 960x720 PNG of this slide, at the same pixel -- never captured from
+/// this engine's own output. The last sample is a control: a point the
+/// map does not cover, which must stay pure white whatever the opacity
+/// read does.
+#[test]
+fn real_world_poi_bug68703_slide1_background_blip_paints_at_its_authored_alpha_mod_fix() {
+    let Some(pptx_bytes) = test_examples_pptx_or_skip("poi_bug68703.pptx") else {
+        return;
+    };
+    let png_bytes =
+        render_slide_png_with_theme(&pptx_bytes, "/ppt/slides/slide1.xml", SCALE_FX_ONE)
+            .expect("renders");
+    let (width, height, pixels) = decode_png(&png_bytes);
+    assert_eq!((width, height), (960, 720), "4:3 slide at scale 1.0");
+
+    for &(x, y, expected, label) in &[
+        (200u32, 420u32, [232u8, 239, 230], "pale map body (was 28 off)"),
+        (700, 500, [200, 218, 198], "dark map body (was 64 off)"),
+        (880, 420, [215, 228, 213], "mid map body (was 47 off)"),
+        (60, 350, [255, 255, 255], "control: off-map canvas, white either way"),
+    ] {
+        let i = ((y * width + x) * 4) as usize;
+        let got = [pixels[i], pixels[i + 1], pixels[i + 2]];
+        let worst = (0..3)
+            .map(|c| (i32::from(got[c]) - i32::from(expected[c])).abs())
+            .max()
+            .expect("three channels");
+        assert!(
+            worst <= 2,
+            "({x}, {y}) {label}: PowerPoint's own export reads {expected:?} there; this \
+             render reads {got:?}, off by {worst}. A value far darker than expected \
+             means p:bg/p:bgPr/a:blipFill/a:blip/a:alphaModFix was dropped between \
+             theme::bg_blip_fill_alpha_mod_fix and image::apply_alpha_mod_fix"
+        );
+    }
+}
