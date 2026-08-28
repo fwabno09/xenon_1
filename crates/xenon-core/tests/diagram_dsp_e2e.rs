@@ -263,22 +263,43 @@ fn real_world_lo_sd_bnc862510_5_paints_its_dsp_sp_outer_shadow() {
     };
 
     let x = 500;
-    let first_grey = (359..380)
+    // **The band's own bottom edge, found rather than assumed**: its
+    // `a:ln` is an opaque `accent3` green, the one row here that is not
+    // neutral. Scanning for it is what keeps this test independent of the
+    // band's own interior colour -- which is exactly what changed under
+    // it once `a:alpha` was read (see the assertion just below).
+    let bottom_edge = (340..380)
+        .rev()
         .find(|&y| {
             let [r, g, b] = rgb(x, y);
-            r == g && g == b && r < 255
+            g > r && g > b
         })
-        .expect(
-            "a neutral grey shadow row below the middle dsp:sp -- every row below \
-             its bottom edge was pure white until dsp:spPr/a:effectLst was read",
-        );
-    assert!(
-        (360..=363).contains(&first_grey),
-        "the shadow starts at y {first_grey}; PowerPoint's own export starts it at \
-         361, one row below the band's own bottom edge at 360. dist=23000 EMU at \
-         dir=90 degrees is (0, +2.415px), so a shadow that starts anywhere else has \
-         the offset wrong."
+        .expect("the band's own accent3 bottom line");
+    assert_eq!(
+        bottom_edge, 360,
+        "the middle dsp:sp is at dsp-local off y=0, ext cy=2032000, in a frame at \
+         slide y=1397000, so its bottom edge lands on device row 360"
     );
+    // **The band's own interior, at PowerPoint's own value.** Its fill is
+    // `<a:schemeClr val="lt1"><a:alpha val="90000"/>`, and PowerPoint's
+    // export reads (247, 247, 247) for every row from 352 up to that
+    // green line: 90%-opaque white over the shadow behind it. This engine
+    // read `a:schemeClr@val` and nothing else, so it painted an opaque
+    // (255, 255, 255) and the shadow did not show through at all. That is
+    // also why this test can no longer find the shadow by scanning for
+    // "the first neutral grey row" -- the band's own interior is neutral
+    // grey now, correctly.
+    for y in [352u32, 355, 358] {
+        assert_eq!(
+            rgb(x, y),
+            [247, 247, 247],
+            "({x}, {y}) inside the band: PowerPoint's own export reads \
+             (247, 247, 247) there -- lt1 at 90% alpha over this shape's own \
+             shadow. (255, 255, 255) means the a:alpha on the fill's schemeClr \
+             was dropped and the fill painted opaque."
+        );
+    }
+    let first_grey = bottom_edge + 1;
     let mut prev = rgb(x, first_grey)[0];
     let mut last_grey = first_grey;
     for y in (first_grey + 1)..380 {
@@ -302,7 +323,9 @@ fn real_world_lo_sd_bnc862510_5_paints_its_dsp_sp_outer_shadow() {
     assert!(
         last_grey - first_grey <= 8,
         "the shadow spans y {first_grey}..{last_grey}; PowerPoint's own export spans \
-         361..367, seven rows"
+         361..367, seven rows. dist=23000 EMU at dir=90 degrees is (0, +2.415px), so \
+         the ramp belongs immediately below the band's own bottom edge and must die \
+         within PowerPoint's own depth."
     );
     assert!(
         (0..height).all(|y| rgb(900, y) == [255, 255, 255]),
@@ -355,4 +378,143 @@ fn dsp_sp_empty_effect_lst_paints_no_shadow() {
              the element's presence as a shadow."
         );
     }
+}
+
+/// **A `dsp:sp`'s fill colour is a colour, not a scheme name -- and its
+/// runs carry their own.**
+///
+/// `poi_smartart-simple.pptx`'s four-ellipse Venn is where both readings
+/// are visible at once, and PowerPoint's own 189x113 COM export is where
+/// every number below is read.
+///
+/// **The translucent fill.** Two of its ellipses author
+/// `<a:schemeClr val="accent4"><a:alpha val="50000"/>...</a:schemeClr>`.
+/// This engine's dsp reader returned `a:schemeClr@val` and discarded
+/// everything else on the element, so the `a:alpha` never existed and the
+/// ellipse painted a flat, opaque `accent4` = `FFC000` -- which also hid
+/// the gradient ellipse and the picture ellipse it overlaps. PowerPoint's
+/// export reads **(255, 223, 127)** across that ellipse's flat interior:
+/// `FFC000` at half coverage over the slide's white, to the byte. Four
+/// sample points, all in flat fill clear of the `abc` glyphs.
+///
+/// **The run colour.** The middle ellipse's `def` label authors
+/// `<a:rPr sz="1100" b="1" i="1"><a:solidFill><a:schemeClr val="bg1"/>
+/// </a:solidFill></a:rPr>`, and PowerPoint paints it white on the dark
+/// gradient -- its own `dsp:txBody` run colour, which outranks the
+/// shape-wide `dsp:style/a:fontRef` tier. A run's `a:rPr` was read for
+/// `@sz` and nothing else, so this engine painted the label in the
+/// fontRef's near-black instead. Counted rather than sampled, because a
+/// glyph edge at this scale is one antialiased pixel: inside the label's
+/// own `dsp:txXfrm` box, PowerPoint's export has **zero** pixels darker
+/// than 90 on every channel. This engine had 53.
+#[test]
+fn real_world_poi_smartart_simple_reads_dsp_fill_alpha_and_run_color() {
+    let Some(bytes) = test_examples_pptx_or_skip("poi_smartart-simple.pptx") else {
+        return;
+    };
+    let png_bytes = render_slide_png_with_theme(&bytes, "/ppt/slides/slide1.xml", SCALE_FX_ONE)
+        .expect("renders");
+    let (width, height, pixels) = decode_png(&png_bytes);
+    assert_eq!(
+        (width, height),
+        (189, 113),
+        "the declared 1800225x1079500 EMU slide at 9525 EMU/px -- every coordinate \
+         below is in this exact device grid"
+    );
+    let rgb = |x: u32, y: u32| -> [u8; 3] {
+        let i = ((y * width + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2]]
+    };
+
+    for &(x, y) in &[(40u32, 15u32), (38, 18), (45, 14), (35, 20)] {
+        assert_eq!(
+            rgb(x, y),
+            [255, 223, 127],
+            "({x}, {y}) inside the top accent4 ellipse: PowerPoint's own export \
+             reads (255, 223, 127) there -- FFC000 at the a:alpha val=\"50000\" the \
+             fill authors, over white. (255, 192, 0) is that same accent4 painted \
+             opaque, i.e. the colour's own transform chain dropped."
+        );
+    }
+
+    // The `def` label's own `dsp:txXfrm` is off (954881, 281939) ext
+    // 187960x375920, inside a frame at slide off (-212725, 69850) -- so
+    // device x 78..98, y 37..76.
+    let dark = (37..77u32)
+        .flat_map(|y| (78..99u32).map(move |x| (x, y)))
+        .filter(|&(x, y)| rgb(x, y).iter().all(|&c| c < 90))
+        .count();
+    assert_eq!(
+        dark, 0,
+        "PowerPoint paints the `def` label white (its own a:rPr/a:solidFill), so its \
+         text box holds no near-black pixel at all. {dark} of them means the run's \
+         own colour was ignored and the shape-wide a:fontRef tier painted the label \
+         instead."
+    );
+}
+
+/// **`wrap="square"` means what it says.**
+///
+/// Every one of the 245 `a:bodyPr` elements across this corpus's SmartArt
+/// drawing parts authors `wrap="square"`, and the diagram glyph builder
+/// ignored all of them: one line per paragraph, however far past its own
+/// box it ran.
+///
+/// `lo_sd_bnc862510_5.pptx`'s middle `dsp:sp` carries the label `Text was
+/// expanded` in a `dsp:txXfrm` of off (1016000, 0) ext 2703754x2032000 --
+/// device x 184..469, y 147..360 inside this slide's frame. Measured
+/// inside exactly that window, PowerPoint's own 960x720 export puts the
+/// label's near-black ink in **two** vertically separated row bands,
+/// spanning rows 54..164 and columns 28..254 of the window (227px wide).
+/// This engine painted **one** band, rows 86..131, columns 0..285 -- the
+/// full width of the window and clipped by it at both ends, because the
+/// line simply ran on.
+///
+/// The row-band count is the assertion that separates wrapped from
+/// unwrapped; the ink box is what keeps a wrap at the wrong width from
+/// passing it. The +/-4px tolerance covers this engine's Carlito
+/// substitute for the document's Calibri, which `g2c_effective_font`
+/// reports as metric-exact but which still antialiases its own way.
+#[test]
+fn real_world_lo_sd_bnc862510_5_wraps_its_dsp_label_where_powerpoint_does() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_bnc862510_5.pptx") else {
+        return;
+    };
+    let png_bytes = render_slide_png_with_theme(&bytes, "/ppt/slides/slide1.xml", SCALE_FX_ONE)
+        .expect("renders");
+    let (width, _height, pixels) = decode_png(&png_bytes);
+    let is_ink = |x: u32, y: u32| -> bool {
+        let i = ((y * width + x) * 4) as usize;
+        pixels[i].max(pixels[i + 1]).max(pixels[i + 2]) < 100
+    };
+
+    let (x0, y0, x1, y1) = (184u32, 147u32, 469u32, 360u32);
+    let ink_rows: Vec<u32> = (y0..y1)
+        .filter(|&y| (x0..x1).any(|x| is_ink(x, y)))
+        .collect();
+    assert!(!ink_rows.is_empty(), "the label paints no ink at all");
+    let bands = 1 + ink_rows.windows(2).filter(|w| w[1] - w[0] > 1).count();
+    assert_eq!(
+        bands, 2,
+        "PowerPoint's own export breaks `Text was expanded` across two lines inside \
+         its own box; {bands} band(s) of ink rows means it painted as one line that \
+         ran past the box instead"
+    );
+
+    let ink_cols: Vec<u32> = (x0..x1)
+        .filter(|&x| (y0..y1).any(|y| is_ink(x, y)))
+        .collect();
+    let (first, last) = (ink_cols[0] - x0, ink_cols[ink_cols.len() - 1] - x0);
+    let (row_first, row_last) = (ink_rows[0] - y0, ink_rows[ink_rows.len() - 1] - y0);
+    assert!(
+        first.abs_diff(28) <= 4 && last.abs_diff(254) <= 4,
+        "the label's ink spans columns {first}..{last} of its box; PowerPoint's own \
+         export spans 28..254. Reaching column 0 or 285 is the unwrapped line \
+         clipped by the window."
+    );
+    assert!(
+        row_first.abs_diff(54) <= 4 && row_last.abs_diff(164) <= 4,
+        "the label's ink spans rows {row_first}..{row_last} of its box; PowerPoint's \
+         own export spans 54..164 -- two lines centred in the box, not one"
+    );
 }
