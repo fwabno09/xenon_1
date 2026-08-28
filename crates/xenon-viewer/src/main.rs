@@ -54,6 +54,7 @@
 
 mod http;
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -83,6 +84,40 @@ struct Session {
 /// make the shared-state discipline explicit and to keep `Engine`'s
 /// `&mut self` methods honest, not to arbitrate real contention.
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+
+/// Rendered PNG bytes, keyed by `(slide, scale-bits)`, behind their OWN
+/// lock.
+///
+/// **Why a separate lock rather than a field on [`Session`].** A render
+/// holds `SESSION` for its whole duration (`Engine::render_png` takes
+/// `&mut self`), which on a real deck is over a second. If the cache lived
+/// inside that lock, a cache HIT -- microseconds of work -- would still
+/// queue behind whatever render happened to be running. Splitting it means
+/// an already-rendered slide is served immediately no matter what else is
+/// in flight, which is what makes stepping back and forth through a deck
+/// feel instant after the first pass.
+///
+/// **Bounded, and generation-tagged.** `generation` is bumped by
+/// [`open_deck`] so entries from a previously-open deck can never be served
+/// for the current one (the bug a naive `(slide, scale)` key would have).
+/// `MAX_CACHE_BYTES` caps total retained pixels; on overflow the whole map
+/// is dropped rather than evicted one-by-one -- a viewer's working set is
+/// "the deck I am looking at", so the simple policy costs one re-render
+/// after a deck change instead of buying a partial-eviction policy nothing
+/// here needs.
+static RENDER_CACHE: Mutex<Option<RenderCache>> = Mutex::new(None);
+
+/// 256 MiB of decoded PNG bytes -- generous for a deck's worth of slides at
+/// viewing scales, small enough that a pathological 500-slide deck at full
+/// scale cannot exhaust a workstation.
+const MAX_CACHE_BYTES: usize = 256 * 1024 * 1024;
+
+#[derive(Default)]
+struct RenderCache {
+    generation: u64,
+    bytes_held: usize,
+    entries: BTreeMap<(u32, u64), Vec<u8>>,
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -177,11 +212,34 @@ fn serve(port: u16) -> std::io::Result<()> {
     for incoming in listener.incoming() {
         match incoming {
             Ok(mut stream) => {
-                if let Err(e) = handle(&mut stream) {
-                    // A browser closing a tab mid-request is routine; log
-                    // and carry on rather than taking the server down.
-                    eprintln!("xenon-viewer: connection error: {e}");
-                }
+                // **One thread per connection, rather than the sequential
+                // loop this started as.** The original single-threaded
+                // accept loop was a real defect, not just a latency
+                // characteristic: the page requests a lazy thumbnail per
+                // slide, so on a 28-slide deck up to 28 renders queued
+                // ahead of whatever the user did next, and an interactive
+                // request (open a different deck, jump to a slide) sat
+                // behind all of them. That was observed, not theorised --
+                // an `/api/open` call timed out purely from queueing.
+                //
+                // Engine access is still serialised by `SESSION`'s own
+                // mutex, so renders do not actually run in parallel; what
+                // this buys is that a request no longer waits on the
+                // *accept loop*, so the browser's own request scheduling
+                // (and its ability to cancel a navigated-away-from
+                // thumbnail) works as intended instead of being flattened
+                // into one strict FIFO. Threads are unbounded because the
+                // only client is one local browser page, which caps its own
+                // per-origin connections; a public listener would need a
+                // pool, and this one is loopback-only by construction.
+                std::thread::spawn(move || {
+                    if let Err(e) = handle(&mut stream) {
+                        // A browser closing a tab mid-request is routine;
+                        // log and carry on rather than taking the server
+                        // down.
+                        eprintln!("xenon-viewer: connection error: {e}");
+                    }
+                });
             }
             Err(e) => eprintln!("xenon-viewer: accept error: {e}"),
         }
@@ -241,6 +299,23 @@ fn open_deck(path: &str) -> Result<u32, String> {
     };
     let slide_count = engine.slide_count();
 
+    // Bump the cache generation BEFORE publishing the new session, so no
+    // request can observe a new deck while stale entries are still keyed
+    // live. Entries are dropped outright rather than left to age out --
+    // serving a previous deck's slide would be a correctness bug, not a
+    // staleness annoyance.
+    match RENDER_CACHE.lock() {
+        Ok(mut cache) => {
+            let next = cache.as_ref().map_or(1, |c| c.generation.wrapping_add(1));
+            *cache = Some(RenderCache {
+                generation: next,
+                bytes_held: 0,
+                entries: BTreeMap::new(),
+            });
+        }
+        Err(_) => return Err("viewer render cache lock was poisoned".to_string()),
+    }
+
     let mut guard = SESSION
         .lock()
         .map_err(|_| "viewer session lock was poisoned by an earlier panic".to_string())?;
@@ -295,24 +370,72 @@ fn serve_slide(stream: &mut TcpStream, request: &http::Request) -> std::io::Resu
         .filter(|s| s.is_finite() && *s > 0.0)
         .unwrap_or(1.0);
 
-    let mut guard = match SESSION.lock() {
-        Ok(g) => g,
+    // Cache key: exact scale bits, so 0.28 and 1.0 are distinct entries and
+    // no float-equality fuzziness can serve the wrong resolution.
+    let key = (n, scale.to_bits());
+
+    // Cache probe FIRST, under its own short-lived lock -- a hit never waits
+    // on an in-flight render (see `RENDER_CACHE`'s own doc comment).
+    let generation = match RENDER_CACHE.lock() {
+        Ok(cache) => match cache.as_ref() {
+            Some(c) => {
+                if let Some(png) = c.entries.get(&key) {
+                    let png = png.clone();
+                    drop(cache);
+                    return http::respond(stream, 200, "image/png", &png);
+                }
+                c.generation
+            }
+            None => 0,
+        },
         Err(_) => {
             return http::respond(
                 stream,
                 500,
                 "application/json",
-                br#"{"error":"session lock poisoned"}"#,
+                br#"{"error":"render cache lock poisoned"}"#,
             )
         }
     };
-    let Some(session) = guard.as_mut() else {
-        return http::respond(stream, 400, "application/json", br#"{"error":"no deck open"}"#);
+
+    let rendered = {
+        let mut guard = match SESSION.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return http::respond(
+                    stream,
+                    500,
+                    "application/json",
+                    br#"{"error":"session lock poisoned"}"#,
+                )
+            }
+        };
+        let Some(session) = guard.as_mut() else {
+            return http::respond(stream, 400, "application/json", br#"{"error":"no deck open"}"#);
+        };
+        let opts = format!(r#"{{"scale":{scale}}}"#);
+        session.engine.render_png(n, &opts)
     };
 
-    let opts = format!(r#"{{"scale":{scale}}}"#);
-    match session.engine.render_png(n, &opts) {
-        Ok(png) => http::respond(stream, 200, "image/png", &png),
+    match rendered {
+        Ok(png) => {
+            // Store only if the deck has not changed under us while this
+            // render was running -- the generation check is what makes the
+            // split-lock design safe rather than merely fast.
+            if let Ok(mut cache) = RENDER_CACHE.lock() {
+                if let Some(c) = cache.as_mut() {
+                    if c.generation == generation {
+                        if c.bytes_held.saturating_add(png.len()) > MAX_CACHE_BYTES {
+                            c.entries.clear();
+                            c.bytes_held = 0;
+                        }
+                        c.bytes_held = c.bytes_held.saturating_add(png.len());
+                        c.entries.insert(key, png.clone());
+                    }
+                }
+            }
+            http::respond(stream, 200, "image/png", &png)
+        }
         // `XnError::record()` is the engine's own canonical error-0.1 JSON
         // (API-REQ-27). Forwarding it verbatim means the page shows the
         // real `E_*` code and stage rather than a viewer paraphrase.
@@ -354,6 +477,27 @@ mod tests {
 
     use super::*;
 
+    /// Serialises every test that touches the process-wide [`SESSION`] /
+    /// [`RENDER_CACHE`] globals.
+    ///
+    /// Without this these tests are genuinely racy, not merely
+    /// theoretically so: each one opens a deck and then reads back global
+    /// state, so a sibling test opening a *different* deck in between
+    /// makes the first read someone else's session. They happened to pass
+    /// under `cargo test`'s default thread pool, which is exactly the kind
+    /// of luck that turns into an intermittent CI failure later -- this
+    /// crate's sibling `xenon-ffi` already carries one known
+    /// load-dependent flake, and one is enough.
+    ///
+    /// `into_inner()` on a poisoned lock deliberately: a panic in one test
+    /// should fail that test, not cascade into unrelated ones by leaving
+    /// the mutex permanently unusable.
+    static GLOBAL_STATE: Mutex<()> = Mutex::new(());
+
+    fn lock_globals() -> std::sync::MutexGuard<'static, ()> {
+        GLOBAL_STATE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn corpus(name: &str) -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
@@ -368,6 +512,7 @@ mod tests {
     /// reading a real package, not a stub.
     #[test]
     fn open_deck_reports_the_engines_own_slide_count() {
+        let _guard = lock_globals();
         let path = corpus("three-slides.pptx");
         let count = open_deck(&path.to_string_lossy()).expect("a real corpus deck opens");
         assert_eq!(count, 3, "three-slides.pptx really has three slides");
@@ -392,6 +537,7 @@ mod tests {
     /// image, this test is what fails.
     #[test]
     fn served_slide_bytes_are_byte_identical_to_engine_render_png() {
+        let _guard = lock_globals();
         let path = corpus("ascii-text.pptx");
         open_deck(&path.to_string_lossy()).expect("fixture opens");
 
@@ -425,10 +571,50 @@ mod tests {
         );
     }
 
+    /// **The render cache must never outlive its deck.** Opening a
+    /// different deck bumps the generation and drops every entry; serving a
+    /// previous deck's slide bytes for the current one would be a
+    /// correctness bug, not a staleness annoyance. Asserted directly on the
+    /// cache rather than through HTTP so the invariant is pinned even if the
+    /// route layer changes.
+    #[test]
+    fn opening_a_different_deck_invalidates_every_cached_render() {
+        let _guard = lock_globals();
+        let first = corpus("ascii-text.pptx");
+        open_deck(&first.to_string_lossy()).expect("first deck opens");
+
+        // Seed the cache the same way `serve_slide` would.
+        let gen_before = {
+            let mut cache = RENDER_CACHE.lock().expect("cache lock");
+            let c = cache.as_mut().expect("cache initialised by open_deck");
+            c.entries.insert((0, 1.0f64.to_bits()), vec![0xAA; 32]);
+            c.bytes_held = 32;
+            c.generation
+        };
+
+        let second = corpus("three-slides.pptx");
+        open_deck(&second.to_string_lossy()).expect("second deck opens");
+
+        let cache = RENDER_CACHE.lock().expect("cache lock");
+        let c = cache.as_ref().expect("cache present");
+        assert!(
+            c.entries.is_empty(),
+            "a deck change must drop every cached render, got {} entries",
+            c.entries.len()
+        );
+        assert_eq!(c.bytes_held, 0, "byte accounting must reset with the map");
+        assert_ne!(
+            c.generation, gen_before,
+            "the generation must advance so an in-flight render from the \
+             previous deck cannot store into the new deck's cache"
+        );
+    }
+
     /// **The VV-INV-3 property**: the verify body this crate would return
     /// is the engine's own report string, unmodified.
     #[test]
     fn served_verify_body_is_the_engines_own_report_verbatim() {
+        let _guard = lock_globals();
         let path = corpus("three-slides.pptx");
         open_deck(&path.to_string_lossy()).expect("fixture opens");
 
