@@ -962,31 +962,7 @@ fn paint_scene(
                 crate::image::apply_duotone(&mut image.premultiplied_rgba, duotone);
             }
             // `a:blip/a:alphaModFix@amt` (`xenon_core::theme::
-            // bg_blip_fill_alpha_mod_fix`) -- the background image's own
-            // opacity, applied here for the same reason `background_duotone`
-            // is: once, immediately after decode and before either paint
-            // branch, so the stretch and tile paths agree and each decoded
-            // pixel is transformed exactly once no matter how many tiles it
-            // is later painted into. Ordered *after* the duotone recolor,
-            // matching `decode_paintable_image`'s own "colour transform
-            // first, opacity last" order for a `p:pic`/shape fill blip.
-            // `None` -- every background that authors no `a:alphaModFix` --
-            // leaves the decoded pixels untouched, REL-REQ-5.
-            if let Some(pct1000) = background_alpha_pct1000 {
-                crate::image::apply_alpha_mod_fix(&mut image.premultiplied_rgba, pct1000);
-            }
-            // ECMA-376 `a:tile`'s repeat period is the image's own
-            // *native* size, which is what its bytes declare as their
-            // physical resolution (PNG `pHYs` / JPEG JFIF density) --
-            // not its pixel count at an assumed 96 DPI. Read from the
-            // undecoded bytes, since neither decoder carries the field
-            // through; `None` (no such metadata, or metadata declaring
-            // no physical unit) keeps the previous 96-DPI assumption.
-            // See `crate::image::ImageDensity` for the measurement that
-            // motivates this.
-            let density = crate::image::image_density(bg_bytes);
-            // `a:blip/a:alphaModFix@amt` (`xenon_core::theme::
-            // bg_blip_alpha_mod_fix`) -- a uniform opacity scale over the
+            // bg_blip_fill_alpha_mod_fix`) -- a uniform opacity scale over the
             // whole background image, the exact call-site shape
             // `background_duotone` just above already has, and the same
             // transform `ImageCrop::alpha_pct1000` applies to a `p:pic`'s
