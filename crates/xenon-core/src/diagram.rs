@@ -71,11 +71,18 @@
 //!   limit [`crate::image::resolve_shape_blip_fill_bytes`]'s own doc
 //!   comment already discloses for a plain `p:sp`'s direct `a:blipFill`,
 //!   not a new gap this slice introduces.
-//! - **Text**: plain per-run text + directly-authored `a:rPr@sz` only,
-//!   painted by [`crate::render`]'s diagram paint additions the same
-//!   top-left-inset way table cell text is — **not** the authored
-//!   `anchor="ctr"`/`algn="ctr"` centering (a disclosed first-slice
-//!   simplification, same as tables'). Character color **does** resolve
+//! - **Text**: plain per-run text + directly-authored `a:rPr@sz`,
+//!   painted by [`crate::render`]'s diagram paint additions into the
+//!   layout engine's own `dsp:txXfrm` text rectangle
+//!   ([`ResolvedDiagramShape::text_box_emu`]), anchored by that body's
+//!   own `a:bodyPr@anchor`/`@lIns`/`@tIns`/`@rIns`/`@bIns`
+//!   ([`ResolvedDiagramShape::text_insets`]) and aligned by each
+//!   paragraph's own `a:pPr@algn` ([`DiagramParagraph::align`]) — every
+//!   one of which PowerPoint authors explicitly on every `dsp:sp` it
+//!   generates. Still narrow, and deliberately so: no wrapping
+//!   (`a:bodyPr@wrap="square"` is not honored, one line per paragraph),
+//!   no `a:pPr/a:lnSpc`, no `a:rPr@b`/`@i`/`a:latin`, and no
+//!   `dsp:txXfrm@rot` counter-rotation. Character color **does** resolve
 //!   `dsp:style/a:fontRef`'s own `a:schemeClr` ([`ResolvedDiagramShape::
 //!   text_color`]) — the run-level `a:rPr` this fixture authors carries
 //!   no direct color at all, so without this the text painted the
@@ -94,14 +101,17 @@ use xenon_layout::affine::normalize_rot_60k;
 use xenon_layout::color::ResolvedColor;
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
-use xenon_model::tree::ShapeTree;
-use xenon_raster::scene::PathKind;
+use xenon_model::tree::{AlignKind, AnchorKind, ShapeNode, ShapeTree};
+use xenon_raster::scene::{CustomPath, PathKind};
 use xenon_xml::emit::UnknownBag;
 use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::{RawKind, RawTree};
 
 use crate::image::resolve_embed_bytes;
 use crate::shape_kind::{preset_name_kind, slide_diagram_frames};
+use crate::text::{
+    TextInsets, DEFAULT_INSET_B_EMU, DEFAULT_INSET_L_EMU, DEFAULT_INSET_R_EMU, DEFAULT_INSET_T_EMU,
+};
 use crate::theme::{
     grad_fill_from_span, resolve_gradient_fill, resolve_scheme_color_name, ClrMap, ColorScheme,
     GradientFill, ResolvedGradient,
@@ -138,6 +148,18 @@ pub struct ResolvedDiagramShape {
     /// the geometry is absent/unrecognized, the same honest default as
     /// everywhere else.
     pub kind: PathKind,
+    /// This shape’s own flattened outline, when the layout definition
+    /// resolved a preset that has no [`PathKind`] of its own (today only
+    /// `leftBrace`, via `crate::diagram_layout`).
+    ///
+    /// **When this is `Some`, it is what paints and [`Self::kind`] is
+    /// ignored.** The vertices cannot name their own
+    /// [`PathKind::CustomPolygon`] here because that variant keys into the
+    /// `custom_paths` side table by the shape’s own `ObjectId`, and the
+    /// id is only assigned later, by `crate::render`’s own
+    /// `diagram_paint_additions` — which is exactly where the kind is
+    /// synthesized and this path registered, together.
+    pub custom_path: Option<CustomPath>,
     /// `dsp:spPr/a:solidFill/a:schemeClr@val`, resolved; `None` for an
     /// absent/non-scheme/unresolvable fill (paints nothing) **and** for a
     /// shape whose direct fill is [`Self::fill_image_bytes`] instead (the
@@ -180,15 +202,132 @@ pub struct ResolvedDiagramShape {
     /// paints no stroke (the raster default-hairline mechanism only
     /// engages for shapes with a stroke color entry).
     pub line: Option<ResolvedColor>,
+    /// The stroke's own width in EMU, or `None` for the raster's default
+    /// hairline.
+    ///
+    /// **Always `None` for a shape read out of a drawing part.** Every
+    /// `dsp:sp` PowerPoint generates carries an `a:ln@w`, and this slice
+    /// still does not read it -- a disclosed, unchanged gap, kept
+    /// unchanged deliberately so that adding a width to the
+    /// layout-definition path below moves no pixel on any deck that
+    /// ships real geometry.
+    ///
+    /// [`crate::diagram_layout`] does resolve one, from the style
+    /// label's own `a:lnRef@idx` through the theme's `a:lnStyleLst` --
+    /// the same two-step every `p:style/a:lnRef` already takes. It is
+    /// load-bearing there: a centred 2pt stroke eats 1.33 device px off
+    /// each edge of the shape it outlines, which on
+    /// `lo_sd_vertical-bracket-list`'s white-outlined band is the whole
+    /// difference between its measured rectangle and PowerPoint's.
+    pub line_width_emu: Option<i64>,
     /// `dsp:style/a:fontRef/a:schemeClr@val`, resolved; `None` when the
     /// shape has no `dsp:style`, no `a:fontRef`, a non-scheme color, or
     /// an unresolvable scheme slot — the caller falls back to plain
     /// black in that case (an honest engine default, not a fabricated
     /// theme color), same posture as [`Self::fill`]/[`Self::line`].
     pub text_color: Option<ResolvedColor>,
-    /// `dsp:txBody/a:p*`, each paragraph its own `a:r*` runs, document
-    /// order — same shape as [`crate::table::RawTableCell::paragraphs`].
-    pub paragraphs: Vec<Vec<DiagramRun>>,
+    /// `dsp:txXfrm/a:off`+`a:ext` — the **text** rectangle, in the same
+    /// frame-relative EMU space as [`Self::off_emu`]/[`Self::ext_emu`],
+    /// verbatim. This is emphatically **not** the shape's own box: the
+    /// SmartArt layout engine writes `dsp:txXfrm` precisely so a consumer
+    /// need not re-derive a preset's text rectangle, and on real fixtures
+    /// it is a genuinely different rectangle — on `poi_smartart-simple`'s
+    /// four-ellipse Venn it is a 375920x155067 band in the *upper third*
+    /// of one 488696-square ellipse and a 187960x375920 band in the
+    /// *right half* of the next, matching where PowerPoint's own export
+    /// paints each label. `None` for a `dsp:sp` with no `dsp:txXfrm` (and
+    /// for every shape the layout-definition fallback synthesizes, which
+    /// has no drawing part to read one from), where the shape's own box
+    /// is the text box — the caller's `unwrap_or` and the pre-existing
+    /// behavior.
+    ///
+    /// A `dsp:txXfrm@rot` (authored on rotated-text layouts, e.g.
+    /// `poi_smartart-rotated-text`'s hexagons, which counter-rotate their
+    /// labels back to upright) is **not** read: this slice places text in
+    /// the rectangle but still paints it at the shape's own rotation, a
+    /// disclosed narrowing, not a silent gap. Every `dsp:txXfrm` on that
+    /// fixture is exactly concentric with its own shape, so treating the
+    /// offset as an un-rotated local-space delta is exact there
+    /// regardless.
+    pub text_box_emu: Option<((i64, i64), (i64, i64))>,
+    /// `dsp:txBody/a:bodyPr`'s own `@lIns`/`@tIns`/`@rIns`/`@bIns` and
+    /// `@anchor`, each falling back to the same ECMA default an ordinary
+    /// `p:sp`'s `a:bodyPr` falls back to ([`TextInsets::default`]).
+    ///
+    /// PowerPoint authors all five on every `dsp:sp` it generates, and
+    /// they are **not** the ECMA defaults: the diagram layout's own
+    /// `lMarg`/`rMarg`/`tMarg`/`bMarg` constraints are baked into them
+    /// (`lo_oox_smartart-groupshape` carries `lIns="247650"`, exactly the
+    /// `0.3 * primFontSz` its `layout1.xml` asks for at 65pt), and
+    /// `anchor="ctr"` is what the `tx` algorithm emits by default —
+    /// which is why diagram text belongs centered in its box rather than
+    /// flush to the corner.
+    ///
+    /// [`TextInsets::line_spacing_pct1000`] is left at 100%: a
+    /// `dsp:txBody`'s own `a:pPr/a:lnSpc` is not read in this slice.
+    pub text_insets: TextInsets,
+    /// `dsp:txBody/a:p*`, each paragraph its own alignment plus its own
+    /// `a:r*` runs, document order — same shape as
+    /// [`crate::table::RawTableCell::paragraphs`].
+    pub paragraphs: Vec<DiagramParagraph>,
+}
+
+/// One `a:p` of a `dsp:txBody` — its resolved horizontal alignment plus
+/// its runs. Split out from a bare `Vec<DiagramRun>` once alignment
+/// became per-paragraph data: a real `dsp:drawing` authors a *different*
+/// `a:pPr@algn` per paragraph (`poi_smartart-simple` carries `ctr`, `l`
+/// and `r` on three sibling ellipses of one diagram), so alignment
+/// cannot live on the shape.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiagramParagraph {
+    /// `a:pPr@algn`, or the producer's own default for an absent one —
+    /// ECMA's `l` for a `dsp:drawing` paragraph (PowerPoint authors
+    /// `@algn` explicitly on every one it generates), and the `tx`
+    /// algorithm's own `ctr` for a paragraph the layout-definition
+    /// fallback synthesizes (see [`crate::diagram_layout`]).
+    pub align: AlignKind,
+    /// `a:pPr/a:lnSpc/a:spcPct@val` in Pct1000 (100_000 = single), or
+    /// the producer's own default for an absent one.
+    ///
+    /// **Every single `a:pPr` in every SmartArt drawing part in this
+    /// repo's corpus authors `<a:lnSpc><a:spcPct val="90000"/>` --- 29 of
+    /// 29, across five decks --- so 90% is what PowerPoint's own diagram
+    /// engine emits, not an occasional authoring choice.** It is
+    /// load-bearing for placement: a `ctr`-anchored line box is centered
+    /// at its own *scaled* height, so ignoring it painted a 65pt diagram
+    /// label a measured 5px low on both `lo_oox_smartart-groupshape` and
+    /// `lo_sd_table-list` (see [`crate::render::
+    /// diagram_shape_glyph_runs`] for the model and the measurements).
+    pub line_spacing_pct1000: i64,
+    /// This paragraph's own `a:r*` runs, document order.
+    pub runs: Vec<DiagramRun>,
+    /// The bullet mark this paragraph carries, and the hanging indent
+    /// that makes room for it. `None` for an unbulleted paragraph.
+    ///
+    /// **Always `None` for a paragraph read out of a drawing part**: a
+    /// real `dsp:txBody`'s own `a:buChar`/`marL`/`indent` stay unread in
+    /// this slice, deliberately unchanged so that painting bullets on
+    /// the layout-definition path below moves no pixel on any deck that
+    /// ships real geometry. [`crate::diagram_layout`] is the only
+    /// producer.
+    pub bullet: Option<DiagramBullet>,
+}
+
+/// A bulleted paragraph's mark plus its hanging indent, both in the
+/// form the glyph-run builder needs.
+///
+/// PowerPoint writes the pair on every bulleted `dsp:sp` paragraph it
+/// generates, and always as `marL = -indent`: the bullet mark sits at
+/// `lIns + marL + indent`, i.e. flush at `lIns`, and the text is tabbed
+/// to `lIns + marL`. That invariant held in all fifteen PowerPoint
+/// round-trips this was measured against, which is why one field
+/// carries both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiagramBullet {
+    /// The mark itself, shaped in the run's own font.
+    pub ch: char,
+    /// `a:pPr@marL` — how far right of the mark the text starts.
+    pub mar_l_emu: i64,
 }
 
 /// One `a:r` of a `dsp:txBody` paragraph — text plus the directly-
@@ -215,6 +354,20 @@ pub struct DiagramRun {
 /// the needle requires the full `r:dm="` byte run).
 #[must_use]
 pub fn diagram_data_rel_id_in_graphic_frame_bag(bag: &UnknownBag) -> Option<String> {
+    diagram_rel_id_in_graphic_frame_bag(bag, "r:dm")
+}
+
+/// [`diagram_data_rel_id_in_graphic_frame_bag`] generalised to any one of
+/// `dgm:relIds`' four sibling attributes: `r:dm` (data), `r:lo` (layout),
+/// `r:qs` (quick style) and `r:cs` (colors).
+///
+/// The data part is the only one the drawing-part chain needs, which is
+/// why the public wrapper above names it specifically. The other three
+/// are needed only by [`crate::diagram_layout`], for a diagram whose
+/// drawing part carries no geometry and has to be laid out from the
+/// layout definition instead.
+#[must_use]
+pub(crate) fn diagram_rel_id_in_graphic_frame_bag(bag: &UnknownBag, attr: &str) -> Option<String> {
     let graphic_bytes = bag
         .entries()
         .iter()
@@ -232,8 +385,8 @@ pub fn diagram_data_rel_id_in_graphic_frame_bag(bag: &UnknownBag) -> Option<Stri
     // this crate already makes).
     let tag_end = text[rel_ids_start..].find('>')? + rel_ids_start;
     let tag_text = &text[rel_ids_start..tag_end];
-    let needle = "r:dm=\"";
-    let attr_start = tag_text.find(needle)? + needle.len();
+    let needle = format!("{attr}=\"");
+    let attr_start = tag_text.find(&needle)? + needle.len();
     let rest = &tag_text[attr_start..];
     let attr_end = rest.find('"')?;
     Some(rest[..attr_end].to_string())
@@ -249,6 +402,7 @@ pub fn diagram_data_rel_id_in_graphic_frame_bag(bag: &UnknownBag) -> Option<Stri
 /// contributes nothing — it keeps the pre-existing unpaintable-filter
 /// behavior, never a half-painted diagram.
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn resolve_slide_diagrams(
     tree: &ShapeTree,
     package: &Package,
@@ -256,13 +410,37 @@ pub fn resolve_slide_diagrams(
     xml_limits: &XmlLimits,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
+    theme_raw: Option<&RawTree>,
 ) -> Vec<(ObjectId, Vec<ResolvedDiagramShape>)> {
     slide_diagram_frames(tree)
         .into_iter()
         .filter_map(|(frame_id, dm_rid)| {
-            let shapes = load_dsp_shapes(package, slide_part_name, &dm_rid, xml_limits)?;
+            let shapes = load_dsp_shapes(package, slide_part_name, &dm_rid, xml_limits)
+                .unwrap_or_default();
+            // A drawing part that is absent, unparseable, or present but
+            // EMPTY all land here. The third case is a real corpus shape:
+            // `lo_sd_table-list.pptx` ships a 436-byte `dsp:spTree` with
+            // zero `dsp:sp`, and treating "present" as "has geometry" is
+            // what left that frame unpainted. Fall through to laying the
+            // diagram out from its own layout definition, which refuses
+            // (resolves empty) for every layout it is not verified
+            // against -- see `crate::diagram_layout`.
             if shapes.is_empty() {
-                return None;
+                let synthesized = synthesize_from_layout_definition(
+                    tree,
+                    package,
+                    slide_part_name,
+                    &dm_rid,
+                    xml_limits,
+                    frame_id,
+                    clr_map,
+                    scheme,
+                    theme_raw,
+                );
+                return match synthesized {
+                    Some(s) if !s.is_empty() => Some((frame_id, s)),
+                    _ => None,
+                };
             }
             let resolved = shapes
                 .into_iter()
@@ -276,6 +454,10 @@ pub fn resolve_slide_diagrams(
                         .prst
                         .as_deref()
                         .map_or(PathKind::Rect, |p| preset_name_kind(p, "")),
+                    // The drawing-part path always has a real preset
+                    // name to resolve, so it never needs the flattened
+                    // outline the layout-definition fallback builds.
+                    custom_path: None,
                     fill: s
                         .fill_scheme
                         .as_deref()
@@ -323,12 +505,112 @@ pub fn resolve_slide_diagrams(
                             b: rgb.b,
                             a: 255,
                         }),
+                    // Geometry and alignment, not color -- read whole in
+                    // `read_dsp_sp` and carried through, same plain field
+                    // carry as `fill_image_bytes` above.
+                    text_box_emu: s.text_box_emu,
+                    text_insets: s.text_insets,
                     paragraphs: s.paragraphs,
+                    // See the field's own doc comment: a drawing part's
+                    // `a:ln@w` stays unread, so this path is unchanged.
+                    line_width_emu: None,
                 })
                 .collect();
             Some((frame_id, resolved))
         })
         .collect()
+}
+
+/// The no-drawing-part fallback: resolve this frame's own layout, colors
+/// and quick-style parts (its `dgm:relIds@r:lo`/`@r:qs`/`@r:cs`, each
+/// navigated exactly the way [`load_dsp_shapes`] navigates `@r:dm`) plus
+/// the frame's own `a:ext`, and hand all four to
+/// [`crate::diagram_layout::synthesize_diagram_shapes`].
+///
+/// `None` when any of the four parts is missing or unparseable, or when
+/// the frame authors no `a:ext` -- there is no box to lay anything out
+/// in, and a fabricated one would place shapes at an invented size.
+#[allow(clippy::too_many_arguments)]
+fn synthesize_from_layout_definition(
+    tree: &ShapeTree,
+    package: &Package,
+    slide_part_name: &str,
+    dm_rid: &str,
+    xml_limits: &XmlLimits,
+    frame_id: ObjectId,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+    theme_raw: Option<&RawTree>,
+) -> Option<Vec<ResolvedDiagramShape>> {
+    let bag = diagram_frame_bag(&tree.shapes, frame_id)?;
+    let ext = diagram_frame_ext_emu(&tree.shapes, frame_id)?;
+    let data_name = package
+        .rel_graph()
+        .edge(slide_part_name, dm_rid)?
+        .navigable_target()?;
+    let data_tree = package.part(data_name)?.xml(xml_limits).ok()?;
+    let mut part_by_attr = |attr: &str| -> Option<&RawTree> {
+        let rid = diagram_rel_id_in_graphic_frame_bag(bag, attr)?;
+        let name = package
+            .rel_graph()
+            .edge(slide_part_name, &rid)?
+            .navigable_target()?;
+        package.part(name)?.xml(xml_limits).ok()
+    };
+    let layout_tree = part_by_attr("r:lo")?;
+    let colors_tree = part_by_attr("r:cs")?;
+    let quick_style_tree = part_by_attr("r:qs")?;
+    Some(crate::diagram_layout::synthesize_diagram_shapes(
+        data_tree,
+        layout_tree,
+        colors_tree,
+        quick_style_tree,
+        ext,
+        clr_map,
+        scheme,
+        theme_raw,
+    ))
+}
+
+/// The `p:graphicFrame`'s own `UnknownBag`, found by identity, recursing
+/// into groups the same way [`crate::shape_kind::slide_diagram_frames`]
+/// does when it collects these frames in the first place.
+fn diagram_frame_bag(nodes: &[ShapeNode], frame_id: ObjectId) -> Option<&UnknownBag> {
+    for node in nodes {
+        match node {
+            ShapeNode::GraphicFrame(gf) if gf.id == frame_id => return Some(&gf.unknown),
+            ShapeNode::Group(g) => {
+                if let Some(b) = diagram_frame_bag(&g.children, frame_id) {
+                    return Some(b);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The `p:graphicFrame`'s own `p:xfrm/a:ext` in EMU -- the box the
+/// diagram's root layout node fills, and the denominator of every
+/// `refType="w"`/`"h"` fraction in the layout definition. `None` for a
+/// frame with no `a:ext`, which refuses the whole fallback rather than
+/// laying out into an invented extent.
+fn diagram_frame_ext_emu(nodes: &[ShapeNode], frame_id: ObjectId) -> Option<(i64, i64)> {
+    for node in nodes {
+        match node {
+            ShapeNode::GraphicFrame(gf) if gf.id == frame_id => {
+                let ext = gf.xfrm.as_ref()?.ext.as_ref()?;
+                return Some((ext.cx, ext.cy));
+            }
+            ShapeNode::Group(g) => {
+                if let Some(e) = diagram_frame_ext_emu(&g.children, frame_id) {
+                    return Some(e);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// The still-raw (scheme names, not colors) form [`load_dsp_shapes`]
@@ -354,7 +636,9 @@ struct RawDspShape {
     grad_fill: Option<GradientFill>,
     line_scheme: Option<String>,
     font_scheme: Option<String>,
-    paragraphs: Vec<Vec<DiagramRun>>,
+    text_box_emu: Option<((i64, i64), (i64, i64))>,
+    text_insets: TextInsets,
+    paragraphs: Vec<DiagramParagraph>,
 }
 
 /// The two-part navigation chain: `(slide part, r:dm)` -> data part ->
@@ -522,9 +806,35 @@ fn read_dsp_sp(
         .and_then(|font_ref| direct_child_by_local(tree, font_ref, b"schemeClr"))
         .and_then(|n| element_attr_utf8(tree, n, b"val"));
 
-    let paragraphs = direct_child_by_local(tree, sp, b"txBody")
-        .map(|tx| read_txbody_paragraphs(tree, tx))
+    let tx_body = direct_child_by_local(tree, sp, b"txBody");
+    let paragraphs = tx_body
+        .map(|tx| read_txbody_paragraphs(tree, tx, AlignKind::Left, 100_000))
         .unwrap_or_default();
+    // `dsp:txXfrm` -- the layout engine's own pre-computed TEXT rectangle,
+    // a direct child of `dsp:sp` and a sibling (never a descendant) of
+    // `dsp:spPr`, so `direct_child_by_local` cannot confuse it with the
+    // shape's own `a:xfrm` above (`dsp_sp_text_box_is_the_txxfrm_not_the_
+    // shape_xfrm` pins that both ways). Read only when BOTH `a:off` and
+    // `a:ext` parse -- a half-read rectangle would place text against a
+    // fabricated box, so it degrades to `None` (= the shape's own box)
+    // instead. See `ResolvedDiagramShape::text_box_emu`.
+    let text_box_emu = direct_child_by_local(tree, sp, b"txXfrm").and_then(|tx| {
+        let off = direct_child_by_local(tree, tx, b"off")?;
+        let ext = direct_child_by_local(tree, tx, b"ext")?;
+        Some((
+            (
+                element_attr_i64(tree, off, b"x")?,
+                element_attr_i64(tree, off, b"y")?,
+            ),
+            (
+                element_attr_i64(tree, ext, b"cx")?,
+                element_attr_i64(tree, ext, b"cy")?,
+            ),
+        ))
+    });
+    let text_insets = tx_body
+        .and_then(|tx| direct_child_by_local(tree, tx, b"bodyPr"))
+        .map_or_else(TextInsets::default, |bp| read_body_pr_insets(tree, bp));
 
     Some(RawDspShape {
         off_emu,
@@ -539,7 +849,68 @@ fn read_dsp_sp(
         grad_fill,
         line_scheme,
         font_scheme,
+        text_box_emu,
+        text_insets,
         paragraphs,
+    })
+}
+
+/// One `a:bodyPr`'s own `@lIns`/`@tIns`/`@rIns`/`@bIns`/`@anchor` ->
+/// [`TextInsets`]. Each attribute falls back **independently** to the
+/// ECMA default an ordinary `p:sp` uses ([`DEFAULT_INSET_L_EMU`] and
+/// siblings, [`crate::text::AnchorKind`]'s own `Top`), so a `dsp:txBody`
+/// that authors only some of them resolves the rest exactly the way the
+/// slide-shape path already does rather than collapsing them all to zero.
+/// A present-but-unparseable value falls back the same way -- never a
+/// half-read inset.
+///
+/// `line_spacing_pct1000` stays 100%: `a:pPr/a:lnSpc` is out of this
+/// slice's scope (see [`ResolvedDiagramShape::text_insets`]).
+fn read_body_pr_insets(tree: &RawTree, body_pr: usize) -> TextInsets {
+    let inset = |attr: &[u8], default: i64| element_attr_i64(tree, body_pr, attr).unwrap_or(default);
+    TextInsets {
+        l: inset(b"lIns", DEFAULT_INSET_L_EMU),
+        t: inset(b"tIns", DEFAULT_INSET_T_EMU),
+        r: inset(b"rIns", DEFAULT_INSET_R_EMU),
+        b: inset(b"bIns", DEFAULT_INSET_B_EMU),
+        anchor: element_attr_utf8(tree, body_pr, b"anchor")
+            .as_deref()
+            .and_then(anchor_kind)
+            .unwrap_or(AnchorKind::Top),
+        ..TextInsets::default()
+    }
+}
+
+/// `@anchor`'s ECMA `ST_TextAnchoringType` lexical space (5 values) --
+/// this module's own copy of the identical mapping `xenon_model::lift`
+/// applies to an ordinary `p:sp`'s `a:bodyPr@anchor`, kept local for the
+/// same reason every other RawTree helper in this module is (that one is
+/// private to its own crate's typed lift path, which never sees a
+/// `dsp:` part).
+fn anchor_kind(s: &str) -> Option<AnchorKind> {
+    Some(match s {
+        "t" => AnchorKind::Top,
+        "ctr" => AnchorKind::Center,
+        "b" => AnchorKind::Bottom,
+        "just" => AnchorKind::Justify,
+        "dist" => AnchorKind::Distribute,
+        _ => return None,
+    })
+}
+
+/// `@algn`'s ECMA `ST_TextAlignType` lexical space (7 values) -- the
+/// horizontal sibling of [`anchor_kind`] above, and this module's own
+/// copy for the same reason.
+fn align_kind(s: &str) -> Option<AlignKind> {
+    Some(match s {
+        "l" => AlignKind::Left,
+        "ctr" => AlignKind::Center,
+        "r" => AlignKind::Right,
+        "just" => AlignKind::Justify,
+        "justLow" => AlignKind::JustifyLow,
+        "dist" => AlignKind::Distribute,
+        "thaiDist" => AlignKind::ThaiDistribute,
+        _ => return None,
     })
 }
 
@@ -571,7 +942,12 @@ fn scheme_color_name_in(tree: &RawTree, solid_fill: usize) -> Option<String> {
 /// instead of a raw span. A run with no `a:t` contributes an empty-text
 /// entry (structurally present, nothing to shape), mirroring that
 /// module's own posture.
-fn read_txbody_paragraphs(tree: &RawTree, tx_body: usize) -> Vec<Vec<DiagramRun>> {
+pub(crate) fn read_txbody_paragraphs(
+    tree: &RawTree,
+    tx_body: usize,
+    default_align: AlignKind,
+    default_line_spacing_pct1000: i64,
+) -> Vec<DiagramParagraph> {
     let RawKind::Element { children, .. } = &tree.node(tx_body).kind else {
         return Vec::new();
     };
@@ -604,7 +980,28 @@ fn read_txbody_paragraphs(tree: &RawTree, tx_body: usize) -> Vec<Vec<DiagramRun>
                 .unwrap_or_default();
             runs.push(DiagramRun { text, sz_centipt });
         }
-        paragraphs.push(runs);
+        let p_pr = direct_child_by_local(tree, p, b"pPr");
+        let align = p_pr
+            .and_then(|ppr| element_attr_utf8(tree, ppr, b"algn"))
+            .as_deref()
+            .and_then(align_kind)
+            .unwrap_or(default_align);
+        // `a:lnSpc/a:spcPct@val` only -- an `a:spcPts` (absolute-point)
+        // line height is a different quantity entirely and is left to the
+        // caller's default rather than misread as a percentage.
+        let line_spacing_pct1000 = p_pr
+            .and_then(|ppr| direct_child_by_local(tree, ppr, b"lnSpc"))
+            .and_then(|ln| direct_child_by_local(tree, ln, b"spcPct"))
+            .and_then(|pct| element_attr_i64(tree, pct, b"val"))
+            .unwrap_or(default_line_spacing_pct1000);
+        paragraphs.push(DiagramParagraph {
+            align,
+            line_spacing_pct1000,
+            runs,
+            // The drawing part's own `a:buChar`/`marL`/`indent` stay
+            // unread here -- see `DiagramParagraph::bullet`.
+            bullet: None,
+        });
     }
     paragraphs
 }
@@ -616,7 +1013,7 @@ fn read_txbody_paragraphs(tree: &RawTree, tx_body: usize) -> Vec<Vec<DiagramRun>
 // read path retires every raw-XML half together" note).
 // ---------------------------------------------------------------------
 
-fn find_first_by_local_name(tree: &RawTree, node: usize, local: &[u8]) -> Option<usize> {
+pub(crate) fn find_first_by_local_name(tree: &RawTree, node: usize, local: &[u8]) -> Option<usize> {
     let n = tree.node(node);
     let RawKind::Element { name, children, .. } = &n.kind else {
         return None;
@@ -635,7 +1032,7 @@ fn find_first_by_local_name(tree: &RawTree, node: usize, local: &[u8]) -> Option
 /// `node`'s first *direct* element child whose local name is `local` —
 /// deliberately not recursive (see each call site's own comment for the
 /// specific wrong element a recursive search would find).
-fn direct_child_by_local(tree: &RawTree, node: usize, local: &[u8]) -> Option<usize> {
+pub(crate) fn direct_child_by_local(tree: &RawTree, node: usize, local: &[u8]) -> Option<usize> {
     let RawKind::Element { children, .. } = &tree.node(node).kind else {
         return None;
     };
@@ -644,7 +1041,7 @@ fn direct_child_by_local(tree: &RawTree, node: usize, local: &[u8]) -> Option<us
     })
 }
 
-fn local_tag(name: &[u8]) -> &[u8] {
+pub(crate) fn local_tag(name: &[u8]) -> &[u8] {
     match name.iter().position(|&b| b == b':') {
         Some(pos) => &name[pos + 1..],
         None => name,
@@ -656,7 +1053,7 @@ fn local_tag(name: &[u8]) -> &[u8] {
 /// preset names, scheme slot names, sizes) never carry entity
 /// references, so a plain `from_utf8` read suffices — the same posture
 /// as `crate::theme`'s own attribute reads.
-fn element_attr_utf8(tree: &RawTree, node: usize, attr: &[u8]) -> Option<String> {
+pub(crate) fn element_attr_utf8(tree: &RawTree, node: usize, attr: &[u8]) -> Option<String> {
     let RawKind::Element { attrs, .. } = &tree.node(node).kind else {
         return None;
     };
@@ -670,7 +1067,7 @@ fn element_attr_i64(tree: &RawTree, node: usize, attr: &[u8]) -> Option<i64> {
 
 /// The local element name of one `<tag …>`-starting byte span — same
 /// helper as `crate::table`'s/`crate::shape_kind`'s own copies.
-fn element_local_name(bytes: &[u8]) -> Option<&[u8]> {
+pub(crate) fn element_local_name(bytes: &[u8]) -> Option<&[u8]> {
     let rest = bytes.strip_prefix(b"<")?;
     let end = rest.iter().position(|&b| {
         b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == b'/' || b == b'>'
@@ -890,9 +1287,33 @@ mod tests {
             "dsp:style/a:fontRef's own schemeClr, distinct from spPr's fill/line"
         );
         assert_eq!(a.paragraphs.len(), 1);
-        assert_eq!(a.paragraphs[0].len(), 1);
-        assert_eq!(a.paragraphs[0][0].text, "A");
-        assert_eq!(a.paragraphs[0][0].sz_centipt, Some(6500));
+        assert_eq!(a.paragraphs[0].runs.len(), 1);
+        assert_eq!(a.paragraphs[0].runs[0].text, "A");
+        assert_eq!(a.paragraphs[0].runs[0].sz_centipt, Some(6500));
+        assert_eq!(
+            a.paragraphs[0].align,
+            AlignKind::Center,
+            "a:pPr@algn=\"ctr\", read rather than defaulted"
+        );
+        assert_eq!(
+            a.paragraphs[0].line_spacing_pct1000, 100_000,
+            "this synthetic body authors no a:lnSpc -- the dsp path's own              ECMA default, not the 90% the layout fallback assumes"
+        );
+        assert_eq!(
+            a.text_box_emu,
+            Some(((999, 999), (9, 9))),
+            "dsp:txXfrm IS read -- as the TEXT box, never as the shape's"
+        );
+        assert_eq!(
+            a.text_insets.anchor,
+            AnchorKind::Center,
+            "a:bodyPr@anchor=\"ctr\""
+        );
+        assert_eq!(
+            (a.text_insets.l, a.text_insets.t),
+            (DEFAULT_INSET_L_EMU, DEFAULT_INSET_T_EMU),
+            "this a:bodyPr authors no insets -- each falls back to ECMA's own"
+        );
 
         let b = &shapes[1];
         assert_eq!(b.off_emu, (100, 700));
@@ -908,8 +1329,22 @@ mod tests {
             "neither shape here authors a:blipFill at all"
         );
         assert!(!b.fill_image_grayscale);
-        assert_eq!(b.paragraphs[0][0].text, "B");
-        assert_eq!(b.paragraphs[0][0].sz_centipt, None);
+        assert_eq!(b.paragraphs[0].runs[0].text, "B");
+        assert_eq!(b.paragraphs[0].runs[0].sz_centipt, None);
+        assert_eq!(
+            b.paragraphs[0].align,
+            AlignKind::Left,
+            "no a:pPr@algn at all -- ECMA's own default for a dsp paragraph"
+        );
+        assert_eq!(
+            b.text_box_emu, None,
+            "no dsp:txXfrm at all -- the shape's own box is the text box"
+        );
+        assert_eq!(
+            b.text_insets.anchor,
+            AnchorKind::Top,
+            "a bare a:bodyPr authors no anchor -- ECMA's own default"
+        );
     }
 
     #[test]

@@ -140,6 +140,10 @@ pub mod container_loss;
 /// unpaintable filter (after OLE placeholders and tables); see the
 /// module's own doc comment for the dsp-only disclosed scope.
 pub mod diagram;
+/// SmartArt layout for a diagram whose drawing part carries no geometry
+/// -- see the module's own doc comment for the one layout it implements
+/// and why it refuses every other.
+mod diagram_layout;
 pub mod engine;
 pub mod error;
 pub mod fonts;

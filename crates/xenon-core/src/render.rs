@@ -741,14 +741,22 @@ pub struct SlideSceneWithFills {
     /// once to the decoded buffer before either the stretch or tile paint
     /// branch runs.
     pub background_duotone: Option<Duotone>,
-    /// The slide background picture's own
-    /// `a:blipFill/a:blip/a:alphaModFix@amt`
-    /// ([`crate::theme::bg_blip_alpha_mod_fix`]), Pct1000 --
-    /// [`Self::background_duotone`]'s own opacity sibling, read from the
-    /// same `a:blip` and applied to the same decoded buffer at paint
-    /// time, once, before either the stretch or the tile branch runs.
-    /// `None` -- the overwhelmingly common case -- paints the background
-    /// picture fully opaque, this crate's own pre-existing behaviour.
+    /// [`Self::background_image`]'s own resolved **opacity**:
+    /// `p:bg/p:bgPr/a:blipFill/a:blip/a:alphaModFix@amt`
+    /// ([`crate::theme::bg_blip_fill_alpha_mod_fix`]) in Pct1000, so
+    /// `Some(46_000)` means the background image paints at 46% over the
+    /// canvas beneath it. Like [`Self::background_duotone`] this is a
+    /// *pixel* transform rather than a placement parameter, applied once
+    /// to the decoded buffer before either the stretch or the tile paint
+    /// branch runs, through the same
+    /// `xenon_raster::image::apply_alpha_mod_fix` a `p:pic`'s and a
+    /// shape fill's own `a:alphaModFix` already reach.
+    ///
+    /// `None` -- fully opaque, and the overwhelmingly common case -- when
+    /// no level in the chain authors one, and always when
+    /// [`Self::background_image`] itself is `None`. The `p:bgRef`
+    /// style-matrix tier is a disclosed gap here, unread rather than
+    /// guessed at: see that reader's own doc comment.
     pub background_alpha_pct1000: Option<i32>,
     /// The slide's own resolved background **gradient**
     /// ([`crate::theme::resolve_slide_background_gradient`], [`Self::background`]'s
@@ -1092,6 +1100,7 @@ pub fn resolve_slide_scene_with_theme(
         &xml_limits,
         &clr_map,
         &scheme,
+        theme_raw,
     );
 
     // Charts -- same package/rel-graph navigation shape as `diagrams`
@@ -1145,8 +1154,8 @@ pub fn resolve_slide_scene_with_theme(
             &clr_map,
             &scheme,
         ) {
-            Some((bytes, tile, fill_rect, duotone, alpha)) => {
-                (Some(bytes), tile, fill_rect, duotone, alpha)
+            Some((bytes, tile, fill_rect, duotone, alpha_pct1000)) => {
+                (Some(bytes), tile, fill_rect, duotone, alpha_pct1000)
             }
             None => (None, None, BgFillRect::ZERO, None, None),
         };
@@ -2283,9 +2292,9 @@ struct SlideRenderInputs {
     /// `background_image`'s own decoded pixels at paint time.
     background_duotone: Option<Duotone>,
     /// [`SlideSceneWithFills::background_alpha_pct1000`], carried
-    /// straight through unchanged -- the `a:blip/a:alphaModFix` opacity
-    /// scale applied to `background_image`'s own decoded pixels at paint
-    /// time.
+    /// straight through unchanged -- the `a:blip/a:alphaModFix@amt`
+    /// opacity applied to `background_image`'s own decoded pixels at
+    /// paint time.
     background_alpha_pct1000: Option<i32>,
     /// [`SlideSceneWithFills::background_gradient`], carried straight
     /// through unchanged — already densified/converted to [`Rgba8`] at
@@ -2327,9 +2336,11 @@ fn resolve_slide_render_inputs(
         mut custom_paths,
         strokes,
         // `mut`: a cell's own `a:tcPr` edge lines contribute real
-        // `a:ln@w` widths (`table_cell_paint_additions` below), and a
+        // `a:ln@w` widths (`table_cell_paint_additions` below), a
         // chart-space outline is the one synthesized shape carrying a
-        // real authored stroke width of its own (`chart_paint_additions`).
+        // real authored stroke width of its own (`chart_paint_additions`),
+        // and the layout-definition SmartArt fallback appends a resolved
+        // stroke width per shape it synthesizes.
         mut widths,
         // `mut`: the table grid lines appended below contribute their own
         // `StrokeStyle` entries (subpixel positioning).
@@ -2496,14 +2507,18 @@ fn resolve_slide_render_inputs(
         dsp_fills,
         dsp_strokes,
         dsp_kinds,
+        dsp_custom_paths,
         dsp_glyph_runs,
         dsp_images,
         dsp_gradients,
+        dsp_widths,
     ) = diagram_paint_additions(&diagrams, &scene);
     scene.shapes.extend(dsp_shapes);
     fills.extend(dsp_fills);
     strokes.extend(dsp_strokes);
+    widths.extend(dsp_widths);
     kinds.extend(dsp_kinds);
+    custom_paths.extend(dsp_custom_paths);
     glyph_runs.extend(dsp_glyph_runs);
     // A `dsp:sp`'s own `a:gradFill`, densified through the **same**
     // `densify_resolved_gradients` an ordinary shape's own direct
@@ -4106,12 +4121,13 @@ fn table_cell_paint_additions(
 /// `images` entry ever do coexist for the same id (an ordinary
 /// `p:pic`/`p:sp`'s theme-style default fill, never a diagram shape).
 ///
-/// **Text**: mostly identical to table cells — top-left inset
-/// ([`DEFAULT_INSET_L_EMU`]/[`TextInsets::default`]'s ECMA constants),
-/// one line per paragraph, never wrapped, shaped against
-/// [`CARLITO_REGULAR`]; the authored `anchor="ctr"`/`algn="ctr"`
-/// centering is still a disclosed first-slice gap (`crate::diagram`'s
-/// module doc comment). Character color is `dsp.text_color`
+/// **Text**: [`diagram_shape_glyph_runs`], which places each paragraph
+/// in the shape's own `dsp:txXfrm` text rectangle under that body's own
+/// `a:bodyPr@anchor`/insets and each paragraph's own `a:pPr@algn` --
+/// unlike table cells, whose text this function's sibling still paints
+/// flush to the top-left inset. Still one line per paragraph, never
+/// wrapped, shaped against [`CARLITO_REGULAR`]. Character color is
+/// `dsp.text_color`
 /// ([`crate::diagram::ResolvedDiagramShape::text_color`], the shape's
 /// own `dsp:style/a:fontRef` scheme color) when resolved, else plain
 /// black — the same "resolved-or-honest-default" posture every other
@@ -4128,14 +4144,25 @@ fn diagram_paint_additions(
     Vec<(ObjectId, Rgba8)>,
     Vec<(ObjectId, Rgba8)>,
     Vec<(ObjectId, PathKind)>,
+    Vec<(ObjectId, CustomPath)>,
     Vec<(ObjectId, GlyphRunPaint)>,
     Vec<(ObjectId, Vec<u8>, ImageCrop)>,
     Vec<(ObjectId, ResolvedGradient)>,
+    Vec<(ObjectId, i64)>,
 ) {
     let mut shapes = Vec::new();
     let mut fills = Vec::new();
     let mut strokes = Vec::new();
+    // Only ever populated by the layout-definition fallback, which is
+    // the one producer of a `ResolvedDiagramShape::line_width_emu` --
+    // see that field's doc comment for why the drawing-part path
+    // deliberately stays on the default hairline.
+    let mut dsp_widths: Vec<(ObjectId, i64)> = Vec::new();
     let mut kinds = Vec::new();
+    // The layout-definition fallback is the one producer of a diagram
+    // shape with no `PathKind` of its own -- `leftBrace`, whose vertices
+    // ride the `custom_paths` side table group8 moved them into.
+    let mut dsp_custom_paths: Vec<(ObjectId, CustomPath)> = Vec::new();
     let mut glyph_runs = Vec::new();
     let mut images = Vec::new();
     let mut gradients = Vec::new();
@@ -4213,55 +4240,321 @@ fn diagram_paint_additions(
             }
             if let Some(line) = dsp.line {
                 strokes.push((id, resolved_color_to_rgba8(line)));
+                if let Some(w) = dsp.line_width_emu {
+                    dsp_widths.push((id, w));
+                }
             }
-            if dsp.kind != PathKind::Rect {
+            // `custom_path` wins wherever it is authored: the shape paints
+            // as its own `CustomPolygon`, keyed by the `ObjectId` only this
+            // function knows (see `ResolvedDiagramShape::custom_path`).
+            if let Some(path) = &dsp.custom_path {
+                kinds.push((id, PathKind::CustomPolygon { id }));
+                dsp_custom_paths.push((id, path.clone()));
+            } else if dsp.kind != PathKind::Rect {
                 kinds.push((id, dsp.kind));
             }
 
-            let text_color = dsp
-                .text_color
-                .map_or(Rgba8::BLACK, resolved_color_to_rgba8);
-            for (para_idx, paragraph) in dsp.paragraphs.iter().enumerate() {
-                let line_index = u32::try_from(para_idx).unwrap_or(u32::MAX);
-                for run in paragraph {
-                    let sz_centipt = run.sz_centipt.unwrap_or(DEFAULT_SZ_CENTIPT);
-                    let glyphs =
-                        reshape_glyphs(&run.text, sz_centipt, CARLITO_REGULAR).unwrap_or_default();
-                    let line_top_offset_emu = shape_line_top_offset_emu(
-                        TextInsets::default(),
+            glyph_runs.extend(diagram_shape_glyph_runs(id, dsp));
+        }
+    }
+
+    (
+        shapes, fills, strokes, kinds, dsp_custom_paths, glyph_runs, images, gradients,
+        dsp_widths,
+    )
+}
+
+/// One diagram `dsp:sp`'s own text, laid out into the rectangle the
+/// SmartArt layout engine already computed for it.
+///
+/// **The box is `dsp:txXfrm`, not the shape.** A `dsp:sp` carries two
+/// rectangles and they are routinely different ones: `dsp:spPr/a:xfrm`
+/// is where the *shape* is drawn, `dsp:txXfrm` is where its *label*
+/// goes ([`crate::diagram::ResolvedDiagramShape::text_box_emu`] has the
+/// measured examples -- on one four-ellipse Venn fixture the same
+/// 488696-EMU-square ellipse gets a text rect that is the upper third on
+/// one node and the right half on the next). Every offset below is
+/// therefore measured from that rectangle's own corner, then translated
+/// into the shape's own local pen space (which is what
+/// [`GlyphRunPaint::line_start_offset_emu`]/[`GlyphRunPaint::
+/// line_top_offset_emu`] are measured in) by adding the rectangle's own
+/// offset within the shape. A `dsp:sp` with no `dsp:txXfrm` -- and every
+/// shape the layout-definition fallback synthesizes -- uses its own box,
+/// exactly as before.
+///
+/// **Horizontal**: each paragraph's own [`crate::diagram::
+/// DiagramParagraph::align`] against the text box's own content width
+/// (box width minus `lIns`+`rIns`), by the identical arithmetic
+/// [`apply_paragraph_alignment`] applies to an ordinary shape's own
+/// paragraph. `Justify`/`Distribute` fall through to `Left`: with no
+/// wrapping in this path every line is its own paragraph's last, which
+/// is precisely the line that function leaves unjustified too.
+///
+/// **Vertical**: one *line box* per paragraph, of height
+/// `lnSpc% * (winAscent + winDescent) * size`, stacked from the top
+/// inset down; a line's baseline sits one full (unscaled) winDescent
+/// above its own box's bottom edge, and for `anchor="ctr"`/`"b"` the
+/// whole stack is then placed at `(inner_h - block_h) * f` below the top
+/// inset (`f` = 1/2 for `ctr`, 1 for `b`; `inner_h` = text-box height
+/// minus both vertical insets).
+///
+/// **At `lnSpc` 100% this is algebraically the model
+/// [`build_glyph_runs`] already uses** -- its top-anchored first
+/// baseline is [`shape_line_top_offset_emu`]'s own `tIns + winAscent *
+/// size`, and its centered one is `boxTop + h/2 + (winAscent -
+/// winDescent) * size / 2`; substitute `lnSpc = 1` below and both fall
+/// out exactly. The two only part company when a paragraph really does
+/// author reduced line spacing, and **every SmartArt paragraph does**:
+/// all 29 `a:pPr`s across this corpus's five diagram drawing parts carry
+/// `<a:spcPct val="90000"/>` ([`crate::diagram::DiagramParagraph::
+/// line_spacing_pct1000`]). Ignoring it is not a rounding difference --
+/// it painted a 65pt label a measured 5px low. Against PowerPoint's own
+/// exports, this model's predicted baseline lands within 0.3px on
+/// `lo_oox_smartart-groupshape`'s 65pt `A` (predicted row 158.75 of its
+/// band, measured 158.45), on `lo_sd_table-list`'s 65pt `Child 1`, and
+/// on that fixture's ~55pt `Parent`; the unscaled-block model is 5px low
+/// on all three.
+///
+/// **Still narrow, deliberately**: no wrapping (`a:bodyPr@wrap`), no
+/// `a:lnSpc`, no `dsp:txXfrm@rot` counter-rotation, no bold/italic/
+/// typeface -- [`crate::diagram`]'s own module doc comment carries the
+/// full list. Font metrics come from [`CARLITO_REGULAR`], so bytes that
+/// somehow carry no usable `OS/2` skip the anchor shift entirely
+/// (REL-REQ-5) rather than applying half of one.
+fn diagram_shape_glyph_runs(
+    id: ObjectId,
+    dsp: &ResolvedDiagramShape,
+) -> Vec<(ObjectId, GlyphRunPaint)> {
+    let (tx_off, tx_ext) = dsp.text_box_emu.unwrap_or((dsp.off_emu, dsp.ext_emu));
+    let tx_dx = tx_off.0.saturating_sub(dsp.off_emu.0);
+    let tx_dy = tx_off.1.saturating_sub(dsp.off_emu.1);
+    let insets = dsp.text_insets;
+    let content_w_emu = tx_ext.0 - insets.l - insets.r;
+    let text_color = dsp
+        .text_color
+        .map_or(Rgba8::BLACK, resolved_color_to_rgba8);
+
+    // Font metrics for the one face this path shapes against. Absent
+    // (should never happen -- `crate::fonts`'s own tests prove the
+    // bundled Carlito parses) means no usable line-box model at all, so
+    // nothing is painted rather than everything being painted against
+    // fabricated metrics.
+    let Some((asc_pct1000, desc_pct1000)) = win_ascent_descent_ratios_pct1000(CARLITO_REGULAR)
+    else {
+        return Vec::new();
+    };
+
+    let mut out: Vec<(ObjectId, GlyphRunPaint)> = Vec::new();
+    // Baselines below are all measured from the TEXT BOX's own top edge,
+    // never from the shape's -- `tx_dy` is added once, at push time, so
+    // the anchor pass at the end can do its arithmetic in the same frame
+    // the box's own `tx_ext.1`/insets are expressed in.
+    let mut block_bottom_emu: i64 = insets.t;
+
+    for (para_idx, paragraph) in dsp.paragraphs.iter().enumerate() {
+        // A run-less paragraph produces no line and consumes no vertical
+        // advance -- the same "never visited" posture `build_glyph_runs`
+        // has for a paragraph with no `text_runs` entry. It still burns
+        // its own `line_index`, which is harmless: every entry carries an
+        // explicitly solved `line_top_offset_emu`, so the index only ever
+        // decides which entries chain onto one line.
+        if paragraph.runs.is_empty() {
+            continue;
+        }
+        let line_index = u32::try_from(para_idx).unwrap_or(u32::MAX);
+        // Shaped up front, because the line's own total advance width is
+        // what the center/right arithmetic needs and it is only knowable
+        // once every run of the line is shaped.
+        let shaped: Vec<(i32, Vec<xenon_layout::shape::ShapedGlyphEmu>)> = paragraph
+            .runs
+            .iter()
+            .map(|run| {
+                let sz_centipt = run.sz_centipt.unwrap_or(DEFAULT_SZ_CENTIPT);
+                (
+                    sz_centipt,
+                    reshape_glyphs(&run.text, sz_centipt, CARLITO_REGULAR).unwrap_or_default(),
+                )
+            })
+            .collect();
+        let line_w_emu: i64 = shaped
+            .iter()
+            .flat_map(|(_, glyphs)| glyphs.iter())
+            .map(|g| g.x_advance)
+            .sum();
+        let lead_sz_centipt = shaped[0].0;
+        let lead_sz_emu = i64::from(lead_sz_centipt) * 127;
+        // This line's own box: `lnSpc% * (winAscent + winDescent) * size`
+        // tall, stacked directly under the previous one, with the
+        // baseline one full unscaled winDescent above its bottom edge.
+        let line_h_emu = round_emu(
+            i128::from(lead_sz_emu)
+                * i128::from(asc_pct1000 + desc_pct1000)
+                * i128::from(paragraph.line_spacing_pct1000),
+            i128::from(100_000i64) * i128::from(100_000i64),
+        );
+        let descent_emu = round_emu(
+            i128::from(lead_sz_emu) * i128::from(desc_pct1000),
+            100_000,
+        );
+        block_bottom_emu = block_bottom_emu.saturating_add(line_h_emu);
+        let baseline_emu = block_bottom_emu.saturating_sub(descent_emu);
+
+        // The bullet mark, shaped up front because **the text's own
+        // start depends on how wide the mark turned out to be**.
+        //
+        // A bulleted paragraph hangs: the mark takes `marL + indent`
+        // (and PowerPoint writes `indent = -marL` on every bulleted
+        // `dsp:sp` paragraph it generates, so the mark lands flush at
+        // `lIns`), and the text is tabbed to `marL` -- *unless the mark
+        // has already run past `marL`*, in which case the text simply
+        // follows it.
+        //
+        // That second case is the one this fixture is in, and getting it
+        // wrong is visible: U+2022 advances 0.498 em, which at 65pt is
+        // 43.2px against a `marL` of 30px, so tabbing to `marL` puts the
+        // "A" 14px left of where PowerPoint puts it -- close enough to
+        // the mark to touch it. Measured against PowerPoint's own
+        // export: its bullet ink starts at x 399 (pen 390.8 = the box's
+        // own `lIns`, plus Calibri's 0.0942 em left bearing) and its "A"
+        // ink at x 436 (pen 434.5); `lIns + max(marL, mark advance)`
+        // predicts pen 434.0, `lIns + marL` predicts 420.8.
+        let bullet_shaped = paragraph.bullet.and_then(|b| {
+            let mut mark = [0u8; 4];
+            reshape_glyphs(b.ch.encode_utf8(&mut mark), lead_sz_centipt, CARLITO_REGULAR)
+                .map(|glyphs| (b, glyphs))
+        });
+        let mar_l_emu = bullet_shaped.as_ref().map_or(0, |(b, glyphs)| {
+            let advance: i64 = glyphs.iter().map(|g| g.x_advance).sum();
+            b.mar_l_emu.max(advance)
+        });
+        let avail_w_emu = content_w_emu.saturating_sub(mar_l_emu);
+        let start_emu = insets
+            .l
+            .saturating_add(mar_l_emu)
+            .saturating_add(match paragraph.align {
+                AlignKind::Center => round_emu(i128::from(avail_w_emu - line_w_emu), 2),
+                AlignKind::Right => avail_w_emu - line_w_emu,
+                _ => 0,
+            });
+        for (sz_centipt, glyphs) in shaped {
+            out.push((
+                id,
+                GlyphRunPaint {
+                    line_index,
+                    sz_centipt,
+                    color: text_color,
+                    bold: false,
+                    italic: false,
+                    font_bytes: None,
+                    underline: xenon_raster::backend::TextDecoration::None,
+                    strike: xenon_raster::backend::TextDecoration::None,
+                    baseline_shift_pct1000: 0,
+                    line_start_offset_emu: tx_dx.saturating_add(start_emu),
+                    // Solved backwards against THIS entry's own size, so
+                    // every entry of a heterogeneously sized line
+                    // evaluates to the identical baseline -- the same
+                    // reason `build_glyph_runs`'s own vertical-origin
+                    // pass solves it per entry rather than per line.
+                    line_top_offset_emu: tx_dy
+                        .saturating_add(baseline_emu)
+                        .saturating_sub((i64::from(line_index) + 1) * (i64::from(sz_centipt) * 127)),
+                    glyphs,
+                    // Synthetic SmartArt dsp text -- same "no a:rPr to
+                    // author a shadow with" posture as
+                    // table_cell_paint_additions's own identical
+                    // construction just above.
+                    shadow: None,
+                    // Same synthetic-text posture as `shadow` just above:
+                    // no `a:rPr` to author a highlight with, and these are
+                    // already real shaped outlines, so the drawn
+                    // symbol-bullet path does not apply here.
+                    highlight: None,
+                    symbol_bullet: None,
+                },
+            ));
+        }
+
+        // The bullet mark: one extra run on this paragraph's own
+        // baseline, at `lIns` (see `mar_l_emu` above).
+        //
+        // It gets a `line_index` one past every entry pushed for this
+        // shape so far, never this paragraph's own. Sharing an index
+        // would chain the mark onto the end of the text run instead of
+        // placing it independently -- the same reason
+        // `build_glyph_runs`'s own bullet pass allocates a fresh index.
+        // One past, rather than an arbitrary large index, is deliberate:
+        // `paint_glyph_run` reconstructs a baseline from `line_index`
+        // against a whole-pixel ppem while this solves it in exact EMU,
+        // so the two disagree by `line_index * (round(ppem) - ppem)` --
+        // 0.33px at this fixture's 65pt with an index of 1, and
+        // proportionally worse for any larger index.
+        if let Some((_, glyphs)) = bullet_shaped {
+            let sz_centipt = lead_sz_centipt;
+            {
+                let bullet_line_index = out
+                    .iter()
+                    .map(|(_, g)| g.line_index)
+                    .max()
+                    .map_or(0, |m| m.saturating_add(1));
+                out.push((
+                    id,
+                    GlyphRunPaint {
+                        line_index: bullet_line_index,
                         sz_centipt,
-                        Some(CARLITO_REGULAR),
-                    );
-                    glyph_runs.push((
-                        id,
-                        GlyphRunPaint {
-                            line_index,
-                            sz_centipt,
-                            color: text_color,
-                            bold: false,
-                            italic: false,
-                            font_bytes: None,
-                            underline: xenon_raster::backend::TextDecoration::None,
-                            strike: xenon_raster::backend::TextDecoration::None,
-                            baseline_shift_pct1000: 0,
-                            line_start_offset_emu: DEFAULT_INSET_L_EMU,
-                            line_top_offset_emu,
-                            glyphs,
-                            // Synthetic SmartArt dsp text -- same "no
-                            // a:rPr to author a shadow with" posture as
-                            // table_cell_paint_additions's own identical
-                            // construction just above.
-                            shadow: None,
-                            highlight: None,
-                            symbol_bullet: None,
-                        },
-                    ));
-                }
+                        color: text_color,
+                        bold: false,
+                        italic: false,
+                        font_bytes: None,
+                        underline: xenon_raster::backend::TextDecoration::None,
+                        strike: xenon_raster::backend::TextDecoration::None,
+                        baseline_shift_pct1000: 0,
+                        line_start_offset_emu: tx_dx.saturating_add(insets.l),
+                        line_top_offset_emu: tx_dy
+                            .saturating_add(baseline_emu)
+                            .saturating_sub(
+                                (i64::from(bullet_line_index) + 1)
+                                    * (i64::from(sz_centipt) * 127),
+                            ),
+                        glyphs,
+                        shadow: None,
+                        // This synthetic SmartArt bullet has no `a:rPr` to
+                        // author a highlight with, and its glyphs are already
+                        // real shaped outlines -- the drawn symbol-bullet path
+                        // is the text pipeline's own symbol-font substitution,
+                        // not this.
+                        highlight: None,
+                        symbol_bullet: None,
+                    },
+                ));
             }
         }
     }
 
-    (shapes, fills, strokes, kinds, glyph_runs, images, gradients)
+    // **Vertical anchor** (`a:bodyPr@anchor`): one uniform delta over the
+    // whole finalized line stack, measured against the TEXT BOX's own
+    // inner height. `Top` (and `Justify`/`Distribute`, top-anchored in
+    // effect for this slice, the same narrowing `build_glyph_runs`
+    // makes) shifts nothing. An overflowing block (negative free space)
+    // still re-anchors -- real PowerPoint lets a `ctr`-anchored overflow
+    // spill both ways rather than clamping to the top, and
+    // `lo_sd_tdf125551`'s 32pt labels in 0.42-inch bands are a real
+    // corpus case of exactly that.
+    if matches!(insets.anchor, AnchorKind::Center | AnchorKind::Bottom) {
+        let inner_h_emu = tx_ext.1 - insets.t - insets.b;
+        let block_h_emu = block_bottom_emu.saturating_sub(insets.t);
+        let free_emu = inner_h_emu.saturating_sub(block_h_emu);
+        let delta_emu = match insets.anchor {
+            AnchorKind::Center => round_emu(i128::from(free_emu), 2),
+            _ => free_emu,
+        };
+        if delta_emu != 0 {
+            for (_, g) in &mut out {
+                g.line_top_offset_emu = g.line_top_offset_emu.saturating_add(delta_emu);
+            }
+        }
+    }
+
+    out
 }
 
 /// Every chart frame on `tree` that resolves a parseable `c:chart` part:

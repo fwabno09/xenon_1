@@ -787,7 +787,7 @@ fn diagram_paint_additions_for_test(
             let text_color = dsp.text_color.map_or(xenon_raster::backend::Rgba8::BLACK, to_rgba8);
             for (para_idx, paragraph) in dsp.paragraphs.iter().enumerate() {
                 let line_index = u32::try_from(para_idx).unwrap_or(u32::MAX);
-                for run in paragraph {
+                for run in &paragraph.runs {
                     let sz_centipt =
                         run.sz_centipt.unwrap_or(xenon_core::text::DEFAULT_SZ_CENTIPT);
                     let glyphs = reshape_glyphs_for_test(
@@ -5663,20 +5663,18 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
         dsp_kinds,
         dsp_glyph_runs,
         dsp_images,
-        dsp_gradients,
-        dsp_shadows,
     ) = diagram_paint_additions_for_test(&resolved.diagrams, &resolved.scene);
     resolved.scene.shapes.extend(dsp_shapes);
     fills.extend(dsp_fills);
     strokes.extend(dsp_strokes);
     kinds.extend(dsp_kinds);
-    // A `dsp:sp`'s own `a:gradFill` -- extended into the same `gradients`
-    // table every other gradient source populates, mirroring production's
-    // own `gradients.extend(dsp_gradients)`. The hand-written mirror this
-    // helper replaced silently returned no gradients at all, so any test
-    // rendering a gradient-bearing diagram was comparing against a render
-    // production does not produce.
-    resolved.gradients.extend(dsp_gradients);
+    // NOTE: this mirror returns no diagram gradients or shadows, and
+    // none of the three fixtures that reach here (lo_sd_tdf114848,
+    // poi_alterman_security, poi_pptx2svg) authors a `ppt/diagrams`
+    // part at all -- `resolved.diagrams` is empty for every one of
+    // them, so the loop above never runs and there is nothing to
+    // extend. `ResolvedDiagramShape` carries no shadow field in this
+    // tree, so production has no dsp shadows to mirror either.
     // A `dsp:sp`'s own `a:blipFill` -- extended into the same
     // `resolved.images` field every other picture source already
     // populates, mirroring production's own `images.extend(dsp_images)`
@@ -5685,12 +5683,6 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
     // even for a fixture unrelated to blipFill: an empty `dsp_images`
     // here is a no-op extend).
     resolved.images.extend(dsp_images);
-    // A `dsp:sp`'s own `a:outerShdw` -- extended into the same `shadows`
-    // table above, mirroring production's own `shadows.extend(dsp_shadows)`.
-    // Without it a diagram slide's panels would render here with no drop
-    // shadow while `render_slide_png_with_theme` paints one, which is
-    // exactly the silent divergence this helper's doc comment describes.
-    shadows.extend(dsp_shadows);
 
     // The exact same `(shape_id, paragraph_index)` grouping + per-group
     // wrap decision `xenon_core::render::build_glyph_runs` performs
@@ -6277,20 +6269,18 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
         dsp_kinds,
         dsp_glyph_runs,
         dsp_images,
-        dsp_gradients,
-        dsp_shadows,
     ) = diagram_paint_additions_for_test(&resolved.diagrams, &resolved.scene);
     resolved.scene.shapes.extend(dsp_shapes);
     fills.extend(dsp_fills);
     strokes.extend(dsp_strokes);
     kinds.extend(dsp_kinds);
-    // A `dsp:sp`'s own `a:gradFill` -- extended into the same `gradients`
-    // table every other gradient source populates, mirroring production's
-    // own `gradients.extend(dsp_gradients)`. The hand-written mirror this
-    // helper replaced silently returned no gradients at all, so any test
-    // rendering a gradient-bearing diagram was comparing against a render
-    // production does not produce.
-    resolved.gradients.extend(dsp_gradients);
+    // NOTE: this mirror returns no diagram gradients or shadows, and
+    // none of the three fixtures that reach here (lo_sd_tdf114848,
+    // poi_alterman_security, poi_pptx2svg) authors a `ppt/diagrams`
+    // part at all -- `resolved.diagrams` is empty for every one of
+    // them, so the loop above never runs and there is nothing to
+    // extend. `ResolvedDiagramShape` carries no shadow field in this
+    // tree, so production has no dsp shadows to mirror either.
     // A `dsp:sp`'s own `a:blipFill` -- extended into the same
     // `resolved.images` field every other picture source already
     // populates, mirroring production's own `images.extend(dsp_images)`
@@ -6299,12 +6289,6 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
     // even for a fixture unrelated to blipFill: an empty `dsp_images`
     // here is a no-op extend).
     resolved.images.extend(dsp_images);
-    // A `dsp:sp`'s own `a:outerShdw` -- extended into the same `shadows`
-    // table above, mirroring production's own `shadows.extend(dsp_shadows)`.
-    // Without it a diagram slide's panels would render here with no drop
-    // shadow while `render_slide_png_with_theme` paints one, which is
-    // exactly the silent divergence this helper's doc comment describes.
-    shadows.extend(dsp_shadows);
 
     // Same manual `(shape_id, paragraph_index, run_index)` join as the bold
     // test's own `glyph_runs_with` (`text_run_to_glyph_run` is private to
@@ -7364,20 +7348,18 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
         dsp_kinds,
         dsp_glyph_runs,
         dsp_images,
-        dsp_gradients,
-        dsp_shadows,
     ) = diagram_paint_additions_for_test(&resolved.diagrams, &resolved.scene);
     resolved.scene.shapes.extend(dsp_shapes);
     fills.extend(dsp_fills);
     strokes.extend(dsp_strokes);
     kinds.extend(dsp_kinds);
-    // A `dsp:sp`'s own `a:gradFill` -- extended into the same `gradients`
-    // table every other gradient source populates, mirroring production's
-    // own `gradients.extend(dsp_gradients)`. The hand-written mirror this
-    // helper replaced silently returned no gradients at all, so any test
-    // rendering a gradient-bearing diagram was comparing against a render
-    // production does not produce.
-    resolved.gradients.extend(dsp_gradients);
+    // NOTE: this mirror returns no diagram gradients or shadows, and
+    // none of the three fixtures that reach here (lo_sd_tdf114848,
+    // poi_alterman_security, poi_pptx2svg) authors a `ppt/diagrams`
+    // part at all -- `resolved.diagrams` is empty for every one of
+    // them, so the loop above never runs and there is nothing to
+    // extend. `ResolvedDiagramShape` carries no shadow field in this
+    // tree, so production has no dsp shadows to mirror either.
     // A `dsp:sp`'s own `a:blipFill` -- extended into the same
     // `resolved.images` field every other picture source already
     // populates, mirroring production's own `images.extend(dsp_images)`
@@ -7386,12 +7368,6 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
     // even for a fixture unrelated to blipFill: an empty `dsp_images`
     // here is a no-op extend).
     resolved.images.extend(dsp_images);
-    // A `dsp:sp`'s own `a:outerShdw` -- extended into the same `shadows`
-    // table above, mirroring production's own `shadows.extend(dsp_shadows)`.
-    // Without it a diagram slide's panels would render here with no drop
-    // shadow while `render_slide_png_with_theme` paints one, which is
-    // exactly the silent divergence this helper's doc comment describes.
-    shadows.extend(dsp_shadows);
 
     // Same `(shape_id, paragraph_index)` grouping + per-group wrap decision
     // as the bold/italic tests' own `glyph_runs_with` (see the bold test's
@@ -9782,8 +9758,11 @@ fn real_world_table_cells_resolve_and_paint_their_own_tablestyle_fill() {
 /// [`SlideSceneWithFills::table_cell_fills`] (must be completely empty
 /// for this slide, which has exactly one table) and via the actual
 /// rendered pixels (proving paint order never substitutes some other
-/// color when a fill fails to resolve). Pixel values hand-verified
-/// against this engine's own CLI output at the coordinates used --
+/// color when a fill fails to resolve). Pixel values are PowerPoint's
+/// own COM-exported 960x720 pixels at the coordinates used (they were
+/// originally captured from this engine's own CLI output instead, which
+/// pinned a background-opacity bug green -- see the note at the two
+/// `assert_eq!`s below) --
 /// `(400, 318)` sits in the header row's left cell, clear of both the
 /// "Standaardnederlands" glyphs and the grid lines; `(600, 318)` sits in
 /// the header row's right cell, clear of "Vlaams". Both are well short of
