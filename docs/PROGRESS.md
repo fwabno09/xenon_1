@@ -5120,6 +5120,105 @@
   `c:chart` graphicFrame slides; there is no chart module in the
   workspace at all and they need native chart rendering.
 
+- **bgRef-gradient-slot run** (branch `fix/bgref-grad-slot-g7`, isolated
+  worktree off `57a6fb3`): a `p:bg/p:bgRef` that addresses a **gradient**
+  style-matrix slot now resolves and paints, both shade-geometry kinds.
+
+  **The bug**: `crate::theme::resolve_bg_full` resolved a `p:bgRef` only
+  when the addressed `a:bgFillStyleLst`/`a:fillStyleLst` entry was a plain
+  `a:solidFill` carrying `phClr` (`bg_style_slot_phclr_ops`). An
+  `a:gradFill` entry matched nothing, so that level of SPEC-04's
+  background chain silently fell through to the next one -- or to the
+  terminal default -- and the canvas painted flat.
+
+  **Corpus scope, measured not assumed**: a from-scratch rels-following
+  scan of all 235 `Test_Examples/pptx` decks (676 slide-level background
+  resolutions, each slide -> its own layout -> master -> theme; script
+  kept out of the repo, it is a one-shot survey) found the *winning*
+  background level is a `bgRef`-addressed `gradFill` on exactly five
+  slides across two decks: `poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx`
+  slides 2-3 (`slideLayout4`, `idx=1002` -> `a:path path="circle"`,
+  `fillToRect l="65000" b="98000"`), and `poi_themes.pptx` slide3
+  (`slideLayout6`, `idx=1003` -> `path="circle"`, centred focus) plus
+  slides 4 and 6 (`slideMaster3`, `idx=1002` -> `a:lin ang="5400000"`).
+  All five rendered flat white before; all five now paint, checked
+  against PowerPoint's own COM exports in `PPTX_PNG's/`.
+
+  GeomLec1 slides 2-3 were the sharp case: `slideLayout4` also carries
+  `<a:overrideClrMapping bg1="dk1" .../>`, so the body text already
+  resolved to white -- white text on a wrongly-white canvas, i.e. those
+  two slides rendered illegible. The fix needs nothing from the separate
+  `p:clrMapOvr` work on `fix/clrmapovr-g7`:
+  `resolve_slide_background_gradient` already resolved each chain level
+  against its own `effective_clr_map`, so the `p:bgRef`'s `bg1` correctly
+  becomes `dk1` -> black at the layout level.
+
+  **What landed** (`crates/xenon-core/src/theme.rs`):
+  `find_style_list_grad_node` (the `gradFill`-kind sibling of the
+  existing solid/`blipFill` style-list lookups; the shape category's
+  `find_grad_style_entry_node` had hand-inlined `find_style_list_entry`
+  and now delegates to it), `bg_style_slot_grad_fill` ->
+  `BgStyleSlotGradient::{Linear,Path}` (the 1000-offset idx routing,
+  reusing `GradientFill`/`PathGradientFill` verbatim),
+  `resolve_bg_gradient_style_ref_full` (the `phClr` substitution +
+  two-chain op composition, via `compose_style_ref_gradient_stops`, whose
+  parameter widened from `&StyleFillRef` to a bare `&FillRef` so the
+  shape and background categories share one composition), and
+  `resolve_slide_background_gradient` now takes `theme_tree` and returns
+  `Option<ResolvedBgGradient>` -- **one chain walk, one enum**, so a
+  slide can never end up painting a linear background gradient resolved
+  at one level *and* a path one resolved at another.
+  `crates/xenon-core/src/render.rs` carries the new
+  `SlideSceneWithFills::background_path_gradient` (mirroring the
+  per-shape `path_gradients`, densified by the extracted
+  `densify_resolved_background_path_gradient`);
+  `crates/xenon-raster/src/render.rs`'s `paint_scene` paints it onto the
+  same full-canvas quad as the linear one via the existing
+  `fill_quad_path_gradient` -- no new backend primitive.
+
+  **Tests**: `crates/xenon-core/src/theme.rs` unit tests
+  `bg_style_slot_grad_fill_reads_the_real_geom_lec1_path_circle_entry`,
+  `..._reads_an_a_lin_entry_as_the_linear_variant`,
+  `..._none_for_other_kinds_zero_out_of_range_and_a_rect_path`,
+  `resolve_slide_background_gradient_composes_a_layout_bg_ref_to_a_path_circle_slot`,
+  `..._prefers_a_shallower_direct_grad_fill_over_a_deeper_bg_ref`;
+  `crates/xenon-core/tests/render_e2e.rs`
+  `real_world_bg_ref_lin_gradient_slot_paints_the_masters_linear_background`
+  (poi_themes slide4: four corners **byte-identical** to PowerPoint's own
+  export), `real_world_bg_ref_path_gradient_slot_paints_the_layouts_radial_background`
+  (poi_themes slide3: centre + all four corners byte-identical), and
+  `real_world_geom_lec1_layout_bg_ref_radial_slot_replaces_the_white_canvas`.
+
+  **Disclosed limits, deliberately not papered over**: (1) a *direct*
+  `p:bgPr/a:gradFill` authoring `a:path` is still unresolved -- the only
+  corpus deck that authors one (`lo_sd_tdf114848.pptx` slide5) uses
+  `path="shape"`, which this engine gives no geometry to anywhere, so
+  wiring it would change zero pixels today; (2) `a:path path="rect"` and
+  `"shape"` slots return `None` rather than a guessed circle; (3) the
+  radial *geometry* is the pre-existing, already-disclosed v1
+  approximation in `xenon_raster::backend::radial_gradient_shader`,
+  reused unchanged rather than forked: it stretches a unit circle so the
+  last stop lands on the box's edge **midpoints**, while PowerPoint grows
+  self-similar rings that reach the last stop at the **corners**, and it
+  collapses a rectangular `a:fillToRect` to its centre point. Measured
+  against PowerPoint: poi_themes slide3 is exact at the centre and all
+  four corners, up to 25/255 off at mid-edges; GeomLec1 slide2 is exact
+  at the focus point (both paint `179,179,179`) and 2/255 near the canvas
+  centre, up to 59/255 in the far bottom-left. Refining that shader is
+  its own ticket -- it is shared with the per-shape `path_gradients` and
+  their own pinned fixture.
+
+  **Test-suite state**: `cargo test --workspace --no-fail-fast` has the
+  same 7 pre-existing failures at this branch's tip as at its `57a6fb3`
+  base (verified by running the identical three targets in the
+  `wt-g7-base` worktree): `edit_e2e` x2, `render_bg_image_e2e` x1,
+  `render_e2e` x4. None are caused by this change; `render_e2e` went
+  85 -> 88 passing. `cargo clippy --workspace --all-targets` adds no new
+  warning in any touched file. Note `cargo fmt --all` reformats ~60
+  pre-existing hunks in these same files that were already unformatted on
+  master -- that churn was deliberately kept out of this commit, and only
+  the new code is rustfmt-clean.
+
 - **Hundred-thirty-sixth run** (branch `fidelity10/empty-gradfill`,
   isolated worktree off `b7a5b93`): a shape's own direct `a:gradFill`
   whose `a:gsLst` is absent or has fewer than two stops is a **partial**
