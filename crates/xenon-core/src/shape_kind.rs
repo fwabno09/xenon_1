@@ -908,9 +908,12 @@ pub fn shape_path_kind(sp_pr_bag: &UnknownBag) -> PathKind {
 ///   or 2 (`quadBezTo`) ECMA requires; reading past the op's own element
 ///   would silently borrow the next op's point and draw a plausible
 ///   wrong curve.
-/// * An `a:arcTo` with a degenerate (non-positive) `wR`/`hR`: there is
-///   no ellipse to sweep, and fabricating a chord across the gap would
-///   be a plausible wrong answer.
+/// * An `a:arcTo` with a NEGATIVE `wR`/`hR`: there is no ellipse to
+///   sweep, and fabricating a chord across the gap would be a plausible
+///   wrong answer. A **zero** radius is not in this list: it is how a
+///   file spells an unrounded corner (`round2SameRect`'s `adj2 = 0`),
+///   and the op is skipped as the no-op it is rather than failing the
+///   shape.
 /// * An unrecognized `fill`/`stroke` attribute token.
 /// * More than [`xenon_raster::scene::CUSTOM_POLYGON_MAX_POINTS`]
 ///   vertices or [`xenon_raster::scene::CUSTOM_POLYGON_MAX_CONTOURS`]
@@ -1290,9 +1293,32 @@ fn cust_geom_path_at_arc_step(
                     let (wr, hr) = (attr("wR")?, attr("hR")?);
                     let (st, sw) = (attr("stAng")?, attr("swAng")?);
                     let (st, sw) = (i32::try_from(st).ok()?, i32::try_from(sw).ok()?);
+                    // **A ZERO radius is an unrounded corner, not
+                    // malformed geometry.** An ellipse with no extent is a
+                    // single point, so ECMA's sweep starts and ends on the
+                    // same place: the current point never moves, whatever
+                    // `stAng`/`swAng` say. The op therefore contributes no
+                    // vertices and the following `a:lnTo` draws the square
+                    // corner the file is asking for.
+                    //
+                    // Real authored data, and the reason this matters:
+                    // `Test_Examples/pptx/lo_sd_cshapes.pptx` slide1's
+                    // `round2SameRect` and `round2DiagRect` both author
+                    // `adj2 = 0`, which drives their `bx1`/`a` corner
+                    // radius to 0 and emits TWO `<a:arcTo wR="0" hR="0">`
+                    // ops apiece -- that zero IS the "these two corners are
+                    // square" half of a shape whose whole point is that two
+                    // corners are round and two are not. Failing the path
+                    // over it cost both shapes their entire outline to the
+                    // `Rect` fallback.
+                    //
+                    // A NEGATIVE radius is still rejected: there is no
+                    // ellipse to sweep and no corner being described
+                    // either, so fabricating a chord across the gap would
+                    // be the plausible wrong answer this parser refuses.
                     let arc = arc_to_points_emu(wr, hr, st, sw, p0, arc_step_60k);
-                    if arc.is_empty() {
-                        return None; // degenerate radii: fail the shape, do not fake a chord
+                    if arc.is_empty() && wr != 0 && hr != 0 {
+                        return None; // negative radii: no ellipse, no corner
                     }
                     for pt in arc {
                         pts.push((pt, to_frac(pt)?));
@@ -3731,6 +3757,62 @@ mod tests {
         assert_eq!(pts[1], (100_000, 100_000));
     }
 
+    /// `round2SameRect`'s own geometry, transcribed from
+    /// `Test_Examples/pptx/lo_sd_cshapes.pptx` slide1 and reduced to the
+    /// one property under test: an `<a:arcTo>` whose radii resolve to
+    /// **zero** is the file's way of spelling an unrounded corner, so it
+    /// must contribute no vertices and leave the current point alone --
+    /// not fail the whole path.
+    ///
+    /// The shape is a square traced `moveTo (0,0)` -> `lnTo (10,0)` ->
+    /// zero-radius `arcTo` -> `lnTo (10,10)` -> `lnTo (0,10)`. If the arc
+    /// were skipped correctly the four authored corners survive untouched;
+    /// if it fabricated a chord or a duplicate vertex the count would move.
+    #[test]
+    fn cust_geom_path_treats_a_zero_radius_arc_as_an_unrounded_corner() {
+        let bag = bag_with(
+            br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:arcTo wR="0" hR="0" stAng="16200000" swAng="5400000"/><a:lnTo><a:pt x="10" y="10"/></a:lnTo><a:lnTo><a:pt x="0" y="10"/></a:lnTo><a:close/></a:path></a:pathLst></a:custGeom>"#,
+        );
+        let (pts, len) = unwrap_single(
+            cust_geom_path(&bag, (914_400, 914_400)),
+            "a square with one zero-radius corner",
+        );
+        assert_eq!(len, 4, "the zero-radius arc adds no vertex of its own");
+        assert_eq!(pts[0], (0, 0));
+        assert_eq!(pts[1], (100_000, 0));
+        assert_eq!(pts[2], (100_000, 100_000));
+        assert_eq!(pts[3], (0, 100_000));
+    }
+
+    /// Both `round2*Rect` presets author `adj2 = 0` in
+    /// `Test_Examples/pptx/lo_sd_cshapes.pptx`, so the SAME guide feeds
+    /// both a zero-radius `a:arcTo` and a real one in one path. The
+    /// rounded corners must still be swept while the square ones are
+    /// skipped -- a blanket "skip every arc" would pass the test above and
+    /// still flatten the shape to a rectangle.
+    #[test]
+    fn cust_geom_path_mixes_zero_and_real_radius_arcs_in_one_path() {
+        let bag = bag_with(
+            br#"<a:custGeom><a:gdLst><a:gd name="rr" fmla="val 3"/><a:gd name="z" fmla="val 0"/></a:gdLst><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="3" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="0"/></a:lnTo><a:arcTo wR="z" hR="z" stAng="16200000" swAng="5400000"/><a:lnTo><a:pt x="10" y="10"/></a:lnTo><a:lnTo><a:pt x="3" y="10"/></a:lnTo><a:arcTo wR="rr" hR="rr" stAng="5400000" swAng="5400000"/><a:close/></a:path></a:pathLst></a:custGeom>"#,
+        );
+        let (pts, len) = unwrap_single(
+            cust_geom_path(&bag, (914_400, 914_400)),
+            "one square corner and one rounded corner",
+        );
+        assert!(
+            len > 4,
+            "the real-radius arc must still be swept into chords, got {len} vertices"
+        );
+        // The swept corner runs from (3,10) round to (0,7): every vertex
+        // after the fourth must stay inside that quadrant's own box.
+        for &(x, y) in &pts[4..] {
+            assert!(
+                (0..=30_000).contains(&x) && (70_000..=100_000).contains(&y),
+                "swept vertex ({x}, {y}) left the rounded corner's quadrant"
+            );
+        }
+    }
+
     /// The aascu layout's "Freeform 7" pattern: an UNCLOSED path (no
     /// `a:close`, last point differs from the first) -- accepted, all 4
     /// authored vertices kept, filled via the implicit close.
@@ -3778,12 +3860,15 @@ mod tests {
             "an unrecognised path op fails the shape, never silently skipped"
         );
 
-        // Degenerate arc radii fail the shape rather than fabricating a
-        // chord across the gap.
+        // A NEGATIVE arc radius fails the shape rather than fabricating a
+        // chord across the gap: there is no ellipse to sweep and no corner
+        // being described either. A *zero* radius is a different thing
+        // entirely and no longer belongs here -- see
+        // `cust_geom_path_treats_a_zero_radius_arc_as_an_unrounded_corner`.
         let flat_arc = bag_with(
-            br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:arcTo wR="0" hR="0" stAng="0" swAng="5400000"/></a:path></a:pathLst></a:custGeom>"#,
+            br#"<a:custGeom><a:pathLst><a:path w="10" h="10"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:arcTo wR="-5" hR="-5" stAng="0" swAng="5400000"/></a:path></a:pathLst></a:custGeom>"#,
         );
-        assert_eq!(cust_geom_path(&flat_arc, (914400, 914400)), None, "zero radii");
+        assert_eq!(cust_geom_path(&flat_arc, (914400, 914400)), None, "negative radii");
 
         // A curve op whose `<a:pt>` count is wrong fails the shape rather
         // than borrowing the next op's first point -- which would produce
