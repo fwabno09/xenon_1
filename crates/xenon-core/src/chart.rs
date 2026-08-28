@@ -114,7 +114,9 @@ use xenon_xml::emit::UnknownBag;
 use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::{RawKind, RawTree};
 
-use crate::theme::{parse_hex_rgb, BgTileInfo, FillColorRef};
+use crate::theme::{
+    color_transform_ops_from_children, parse_hex_rgb, BgTileInfo, FillColorRef, FillRef,
+};
 
 /// The decimal-text-to-fixed-point boundary conversion every `c:v` cached
 /// value crosses exactly once, on the way in
@@ -134,6 +136,17 @@ use crate::theme::{parse_hex_rgb, BgTileInfo, FillColorRef};
 /// crossing, after which the chart geometry path is exact integer
 /// arithmetic (CHT-REQ-10).
 pub const VALUE_MICROS_SCALE: i64 = 1_000_000;
+
+/// ECMA-376's own documented default for `c:barChart/c:gapWidth@val`
+/// (`CT_GapAmount`, `ST_GapAmount` default `150`) — the gap between two
+/// adjacent category clusters as a percentage of one bar's own width,
+/// used when the element is absent entirely. Note this is *not* what
+/// modern PowerPoint writes: every chart PowerPoint itself authors in
+/// this corpus carries an explicit `219`, and the one file that omits
+/// `c:overlap` (`poi_bar-chart.pptx`) still writes `c:gapWidth val="100"`
+/// explicitly, so this constant is only ever reached by a file that
+/// authors neither.
+const DEFAULT_BAR_GAP_WIDTH_PCT: i64 = 150;
 
 /// Which `c:plotArea` chart-type element this frame's own chart data
 /// authors — see the module doc comment's item 1 for the exact selection
@@ -162,6 +175,65 @@ pub enum ChartKind {
     Scatter,
     /// `c:radarChart`.
     Radar,
+}
+
+/// One class of chart text's own character style, as far as this slice
+/// paints text at all — read from a `c:txPr/a:p/a:pPr/a:defRPr`, which
+/// is where every chart part in this corpus puts it (a chart's text is
+/// styled per *element*, not per run: `c:catAx`, `c:valAx`, `c:legend`,
+/// `c:title` and `c:chartSpace` each carry at most one `c:txPr`, and
+/// their `a:p` is an empty style-carrier paragraph with no runs in it).
+///
+/// Every field is `Option`, so a missing one falls through to the next
+/// element in [`parse_chart_space`]'s own resolution order rather than
+/// masking it with a default — the same "absent is not the same as
+/// authored-default" discipline the rest of this module has.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChartTextStyle {
+    /// `a:defRPr@sz`, hundredths of a point. Ignored (left `None`)
+    /// outside `100..=40_000`, ECMA's own `ST_TextFontSize` range.
+    pub sz_centipt: Option<i32>,
+    /// `a:defRPr@b`.
+    pub bold: Option<bool>,
+    /// `a:defRPr/a:solidFill`, base colour plus its transform chain —
+    /// the chain matters: every modern PowerPoint chart writes its
+    /// label colour as `tx1` with `a:lumMod val="65000"` and
+    /// `a:lumOff val="35000"`, which is the `595959` grey those labels
+    /// actually render in, not black.
+    pub color: Option<FillRef>,
+}
+
+impl ChartTextStyle {
+    /// Field-wise fallback: `self`'s own authored fields win, `outer`
+    /// fills every gap. Used to walk the `c:catAx` -> `c:valAx` ->
+    /// `c:legend` -> `c:chartSpace` inheritance chain.
+    #[must_use]
+    fn or(self, outer: &ChartTextStyle) -> ChartTextStyle {
+        ChartTextStyle {
+            sz_centipt: self.sz_centipt.or(outer.sz_centipt),
+            bold: self.bold.or(outer.bold),
+            color: self.color.or_else(|| outer.color.clone()),
+        }
+    }
+}
+
+/// A chart element's own outline (`c:spPr/a:ln`) -- the colour it is
+/// drawn in, plus its width in EMU.
+///
+/// Real and visible: `poi_chart-texture-bg.pptx` and
+/// `poi_chart-picture-bg.pptx` both author
+/// `c:chartSpace/c:spPr/a:ln w="28575"` filled `accent1` +
+/// `lumMod 75000`, and PowerPoint draws a 3px `2F5597` frame right
+/// around the whole chart on both. Painting nothing there left about
+/// 8,500 pixels of solid colour missing from each.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChartLine {
+    /// `a:ln/a:solidFill`, base colour plus transform chain. An
+    /// `a:noFill` (or any non-solid fill) yields no [`ChartLine`] at
+    /// all rather than a transparent one.
+    pub color: FillRef,
+    /// `a:ln@w`, EMU. [`DEFAULT_CHART_LINE_W_EMU`] when absent or zero.
+    pub width_emu: i64,
 }
 
 /// One `c:ser`, narrowly lifted (see the module's own doc comment for the
@@ -310,6 +382,59 @@ pub struct RawChart {
     pub categories: Vec<String>,
     /// Every `c:ser`, document order.
     pub series: Vec<RawChartSeries>,
+    /// `c:barChart/c:gapWidth@val` — the empty space between two
+    /// adjacent category clusters, as a percentage of one bar's own
+    /// width (`ST_GapAmount`, ECMA's own documented default `150` when
+    /// the element is absent). `0` for any non-bar chart, where the
+    /// value is meaningless and never consulted.
+    ///
+    /// Clamped to `ST_GapAmount`'s own documented `0..=500` range, so a
+    /// corrupt value can never drive the denominator in
+    /// [`crate::render::bar_slot_span`] to zero or negative.
+    pub bar_gap_width_pct: i64,
+    /// `c:barChart/c:overlap@val` — how much each series' own bar
+    /// overlaps the previous one within a category cluster, as a
+    /// percentage of one bar's width (`ST_Overlap`, ECMA's own
+    /// documented default `0`). A **negative** value is a real, common
+    /// authoring: modern PowerPoint's own default clustered bar chart
+    /// writes `-27`, which *separates* the series' bars by 27% of a bar
+    /// width instead of overlapping them (confirmed against
+    /// `poi_chart-slide-bg.pptx`'s own PowerPoint export, whose three
+    /// 35px-wide bars sit 9.5px apart — exactly 27%). `0` for any
+    /// non-bar chart.
+    ///
+    /// Clamped to `ST_Overlap`'s own documented `-100..=100`.
+    pub bar_overlap_pct: i64,
+    /// The style every non-title chart label paints with (value tick
+    /// labels, category labels, legend entries) — `c:catAx`'s own
+    /// `c:txPr`, then `c:valAx`'s, then `c:legend`'s, then
+    /// `c:chartSpace`'s, merged field-wise in that order.
+    ///
+    /// This slice paints all three of those label classes at one size
+    /// and colour rather than tracking them separately: every chart in
+    /// this corpus that authors more than one of these `c:txPr`
+    /// elements authors them **identically** (`poi_chart-slide-bg.pptx`
+    /// writes `sz="1197"` plus the same `tx1`/`lumMod 65000`/`lumOff
+    /// 35000` fill on its `c:catAx`, its `c:valAx` and its `c:legend`),
+    /// so one resolved style is not a loss of information on anything
+    /// real. A file that styled its legend differently from its axes
+    /// would take the category axis' own style for both — a disclosed
+    /// narrowing, CHT-REQ-2's deferral table.
+    pub label_style: ChartTextStyle,
+    /// The chart title's own style — `c:title`'s own `c:txPr` over
+    /// `c:chartSpace`'s.
+    pub title_style: ChartTextStyle,
+    /// `c:chartSpace/c:spPr/a:ln` -- the outline around the whole chart
+    /// frame. `None` for the `<a:ln><a:noFill/></a:ln>` every other
+    /// chart in this corpus authors.
+    pub chart_space_border: Option<ChartLine>,
+    /// `c:valAx/c:majorGridlines/c:spPr/a:ln/a:solidFill` (or
+    /// `c:catAx`'s, for a radar chart's own concentric rings), base
+    /// colour plus transform chain. `None` when the gridlines are
+    /// authored bare (`<c:majorGridlines/>`), which is what every
+    /// pre-2013 PowerPoint file in this corpus does and what
+    /// [`crate::render::CHART_GRIDLINE_DEFAULT_COLOR`] exists for.
+    pub gridline_color: Option<FillRef>,
     /// Any `c:valAx` on this plot area authors a direct `c:majorGridlines`
     /// child.
     pub value_axis_gridlines: bool,
@@ -467,6 +592,52 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
         }
     }
 
+    // `c:gapWidth`/`c:overlap` live on the chart-type element itself
+    // (`c:barChart`), not on either axis — read here, off `type_node`,
+    // and only for a bar/column chart, where they are the sole thing
+    // that decides how wide a bar is and how far apart two series' own
+    // bars sit inside one category. Every other plot type leaves them
+    // at a never-consulted `0`.
+    let (bar_gap_width_pct, bar_overlap_pct) = if matches!(kind, ChartKind::BarCol { .. }) {
+        (
+            direct_child_by_local(tree, type_node, b"gapWidth")
+                .and_then(|n| element_attr_utf8(tree, n, b"val"))
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .unwrap_or(DEFAULT_BAR_GAP_WIDTH_PCT)
+                .clamp(0, 500),
+            direct_child_by_local(tree, type_node, b"overlap")
+                .and_then(|n| element_attr_utf8(tree, n, b"val"))
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .unwrap_or(0)
+                .clamp(-100, 100),
+        )
+    } else {
+        (0, 0)
+    };
+    // Label/title character style, resolved down the same element
+    // chain PowerPoint itself inherits along: the category axis' own
+    // `c:txPr` first (it is the one every file authors), then the value
+    // axis', then the legend's, then the chart space's own document-
+    // level default. `ChartTextStyle::or` merges field-wise, so a file
+    // that authors only a size on the axis and only a colour on the
+    // chart space still gets both.
+    let space_style = tx_pr_style(tree, tree.root_index());
+    let legend_style = direct_child_by_local(tree, chart, b"legend")
+        .map(|l| tx_pr_style(tree, l))
+        .unwrap_or_default();
+    let mut axis_style = ChartTextStyle::default();
+    for tag in [b"catAx".as_slice(), b"valAx".as_slice()] {
+        for axis in direct_children_by_local(tree, plot_area, tag) {
+            axis_style = axis_style.or(&tx_pr_style(tree, axis));
+        }
+    }
+    let label_style = axis_style.or(&legend_style).or(&space_style);
+    let title_style = direct_child_by_local(tree, chart, b"title")
+        .map(|t| tx_pr_style(tree, t))
+        .unwrap_or_default()
+        .or(&space_style);
+    let gridline_color = major_gridline_color(tree, plot_area);
+    let chart_space_border = sp_pr_line(tree, tree.root_index());
     let value_axis_gridlines = has_major_gridlines(tree, plot_area, b"valAx");
     let category_axis_gridlines = has_major_gridlines(tree, plot_area, b"catAx");
     let legend = legend_of(tree, chart);
@@ -483,6 +654,12 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
         kind,
         categories,
         series,
+        bar_gap_width_pct,
+        bar_overlap_pct,
+        label_style,
+        title_style,
+        chart_space_border,
+        gridline_color,
         value_axis_gridlines,
         category_axis_gridlines,
         legend,
@@ -836,6 +1013,98 @@ fn scheme_or_srgb_color_in(tree: &RawTree, solid_fill: usize) -> Option<FillColo
     None
 }
 
+/// An `a:solidFill` node -> its base colour reference plus the ordered
+/// transform-op chain its colour element authors — [`scheme_or_srgb_
+/// color_in`]'s transform-aware sibling.
+///
+/// The plain one is right where the chain provably cannot matter (a
+/// series fill: every `c:ser/c:spPr/a:solidFill` in this corpus is a
+/// bare `a:schemeClr val="accentN"` with no children). It is wrong for
+/// text, where the chain is the whole answer: `tx1` + `lumMod 65000` +
+/// `lumOff 35000` is `595959`, and dropping the chain paints it pure
+/// black.
+fn solid_fill_ref_in(tree: &RawTree, solid_fill: usize) -> Option<FillRef> {
+    if let Some(n) = direct_child_by_local(tree, solid_fill, b"schemeClr") {
+        return element_attr_utf8(tree, n, b"val").map(|val| FillRef {
+            base: FillColorRef::Scheme(val),
+            transforms: color_transform_ops_from_children(tree, n),
+        });
+    }
+    if let Some(n) = direct_child_by_local(tree, solid_fill, b"srgbClr") {
+        return element_attr_utf8(tree, n, b"val")
+            .and_then(|v| parse_hex_rgb(&v))
+            .map(|rgb| FillRef {
+                base: FillColorRef::Srgb(rgb),
+                transforms: color_transform_ops_from_children(tree, n),
+            });
+    }
+    None
+}
+
+/// ECMA-376's own "absent or zero `a:ln@w` is a hairline" rule, resolved
+/// to this project's own hairline size -- `9_525` EMU, 0.75pt, one device
+/// pixel at the reference 96dpi. Only reached by a chart that authors an
+/// `a:ln` with a real `a:solidFill` but no width; both files in this
+/// corpus that author a chart-space outline give it `w="28575"`.
+const DEFAULT_CHART_LINE_W_EMU: i64 = 9_525;
+
+/// `node`'s own `c:spPr/a:ln` -> [`ChartLine`]. `None` when there is no
+/// `c:spPr`, no `a:ln`, or the line's fill is anything but
+/// `a:solidFill` (`a:noFill` above all -- the common case).
+fn sp_pr_line(tree: &RawTree, node: usize) -> Option<ChartLine> {
+    let ln = direct_child_by_local(tree, node, b"spPr")
+        .and_then(|sp| direct_child_by_local(tree, sp, b"ln"))?;
+    let color = direct_child_by_local(tree, ln, b"solidFill")
+        .and_then(|sf| solid_fill_ref_in(tree, sf))?;
+    let width_emu = element_attr_utf8(tree, ln, b"w")
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|w| *w > 0)
+        .unwrap_or(DEFAULT_CHART_LINE_W_EMU);
+    Some(ChartLine { color, width_emu })
+}
+
+/// `owner`'s own `c:txPr/a:p/a:pPr/a:defRPr` -> [`ChartTextStyle`]; an
+/// all-`None` style when `owner` has no `c:txPr`, or one that carries no
+/// `a:defRPr` (a bare `<c:txPr><a:bodyPr/><a:lstStyle/></c:txPr>`).
+fn tx_pr_style(tree: &RawTree, owner: usize) -> ChartTextStyle {
+    let Some(def) = direct_child_by_local(tree, owner, b"txPr")
+        .and_then(|tx| direct_child_by_local(tree, tx, b"p"))
+        .and_then(|p| direct_child_by_local(tree, p, b"pPr"))
+        .and_then(|ppr| direct_child_by_local(tree, ppr, b"defRPr"))
+    else {
+        return ChartTextStyle::default();
+    };
+    ChartTextStyle {
+        sz_centipt: element_attr_utf8(tree, def, b"sz")
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .filter(|v| (100..=40_000).contains(v)),
+        bold: element_attr_utf8(tree, def, b"b")
+            .map(|v| matches!(v.trim(), "1" | "true")),
+        color: direct_child_by_local(tree, def, b"solidFill")
+            .and_then(|sf| solid_fill_ref_in(tree, sf)),
+    }
+}
+
+/// The first `c:majorGridlines/c:spPr/a:ln/a:solidFill` any `c:valAx` or
+/// `c:catAx` on this plot area authors. `None` when the gridlines are
+/// bare, which is not the same as "no gridlines" — [`has_major_
+/// gridlines`] answers that separately.
+fn major_gridline_color(tree: &RawTree, plot_area: usize) -> Option<FillRef> {
+    for tag in [b"valAx".as_slice(), b"catAx".as_slice()] {
+        for axis in direct_children_by_local(tree, plot_area, tag) {
+            let found = direct_child_by_local(tree, axis, b"majorGridlines")
+                .and_then(|g| direct_child_by_local(tree, g, b"spPr"))
+                .and_then(|sp| direct_child_by_local(tree, sp, b"ln"))
+                .and_then(|ln| direct_child_by_local(tree, ln, b"solidFill"))
+                .and_then(|sf| solid_fill_ref_in(tree, sf));
+            if found.is_some() {
+                return found;
+            }
+        }
+    }
+    None
+}
+
 /// Does any direct `plot_area` child named `axis_tag` (`b"valAx"` or
 /// `b"catAx"`) author a direct `c:majorGridlines` child.
 fn has_major_gridlines(tree: &RawTree, plot_area: usize, axis_tag: &[u8]) -> bool {
@@ -1019,6 +1288,11 @@ mod tests {
             vec![8_200_000, 3_200_000, 1_400_000, 1_200_000]
         );
         assert_eq!(chart.series[0].color, None, "no direct spPr fill authored");
+        assert_eq!(chart.bar_gap_width_pct, 100, "this file's own c:gapWidth");
+        assert_eq!(
+            chart.bar_overlap_pct, 0,
+            "no c:overlap authored -> ECMA's own default"
+        );
         assert!(chart.value_axis_gridlines);
         assert!(!chart.category_axis_gridlines);
         assert_eq!(chart.legend, Some(LegendPos::Right));
@@ -1031,6 +1305,184 @@ mod tests {
             !chart.auto_title_deleted,
             "the real fixture's own c:autoTitleDeleted val=\"0\""
         );
+    }
+
+    /// `c:gapWidth`/`c:overlap`: the values modern PowerPoint itself
+    /// writes (`219`/`-27`, as in `poi_chart-slide-bg.pptx`,
+    /// `poi_chart-picture-bg.pptx`, `poi_chart-texture-bg.pptx`,
+    /// `lo_oox_chart-theme-override.pptx` and both `oxpt_CU01*` files),
+    /// ECMA's own defaults when absent, and the documented clamps.
+    /// A negative `c:overlap` must survive as negative — it is what
+    /// *separates* a cluster's bars, and clamping it to zero would
+    /// silently collapse the gaps PowerPoint draws.
+    /// REQ: CHT-REQ-7 (bar geometry inputs)
+    #[test]
+    fn parse_chart_space_reads_gap_width_and_overlap() {
+        let make = |bar_children: &str| {
+            format!(
+                r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser>{bar_children}</c:barChart></c:plotArea></c:chart></c:chartSpace>"#
+            )
+            .into_bytes()
+        };
+        let read = |bar_children: &str| {
+            let xml = make(bar_children);
+            let tree = RawTree::parse(&xml, &XmlLimits::default()).expect("parses");
+            let chart = parse_chart_space(&tree).expect("parses");
+            (chart.bar_gap_width_pct, chart.bar_overlap_pct)
+        };
+        assert_eq!(
+            read(r#"<c:gapWidth val="219"/><c:overlap val="-27"/>"#),
+            (219, -27),
+            "what real PowerPoint writes"
+        );
+        assert_eq!(read(""), (150, 0), "ECMA's own documented defaults");
+        assert_eq!(
+            read(r#"<c:gapWidth val="9000"/><c:overlap val="-4000"/>"#),
+            (500, -100),
+            "clamped to ST_GapAmount / ST_Overlap"
+        );
+        assert_eq!(
+            read(r#"<c:gapWidth val="not a number"/>"#),
+            (150, 0),
+            "an unparseable value falls back, never panics"
+        );
+    }
+
+    /// `c:txPr` character style and `c:majorGridlines` colour, off a
+    /// byte-faithful excerpt of `poi_chart-slide-bg.pptx`'s own
+    /// `ppt/charts/chart1.xml` (its `c:catAx`, `c:valAx`, `c:legend` and
+    /// `c:title` `c:txPr` elements, and the `c:majorGridlines/c:spPr`
+    /// between them). Every value asserted here is what that file
+    /// authors, and each one shows up in PowerPoint's own export of it:
+    /// `sz="1197"` labels whose glyph pixels are exactly `595959`, an
+    /// `sz="1862"` non-bold title, and gridlines exactly `D9D9D9`.
+    /// REQ: CHT-REQ-9 (chart text style)
+    #[test]
+    fn parse_chart_space_reads_tx_pr_style_and_gridline_colour() {
+        let xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:title><c:overlay val="0"/><c:txPr><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr sz="1862" b="0" i="0"><a:solidFill><a:schemeClr val="tx1"><a:lumMod val="65000"/><a:lumOff val="35000"/></a:schemeClr></a:solidFill></a:defRPr></a:pPr></a:p></c:txPr></c:title><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser><c:gapWidth val="219"/><c:overlap val="-27"/></c:barChart><c:catAx><c:axId val="1"/><c:txPr><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr sz="1197" b="0"><a:solidFill><a:schemeClr val="tx1"><a:lumMod val="65000"/><a:lumOff val="35000"/></a:schemeClr></a:solidFill></a:defRPr></a:pPr></a:p></c:txPr></c:catAx><c:valAx><c:axId val="2"/><c:majorGridlines><c:spPr><a:ln w="9525" cap="flat" cmpd="sng" algn="ctr"><a:solidFill><a:schemeClr val="tx1"><a:lumMod val="15000"/><a:lumOff val="85000"/></a:schemeClr></a:solidFill><a:round/></a:ln></c:spPr></c:majorGridlines></c:valAx></c:plotArea><c:legend><c:legendPos val="b"/></c:legend></c:chart></c:chartSpace>"#;
+        let tree = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
+        let chart = parse_chart_space(&tree).expect("parses");
+
+        assert_eq!(chart.label_style.sz_centipt, Some(1197));
+        assert_eq!(chart.label_style.bold, Some(false));
+        let label_fill = chart.label_style.color.expect("c:catAx authors a fill");
+        assert_eq!(label_fill.base, FillColorRef::Scheme("tx1".to_string()));
+        assert_eq!(
+            label_fill.transforms,
+            vec![
+                xenon_layout::color::ColorTransformOp::LumMod(65_000),
+                xenon_layout::color::ColorTransformOp::LumOff(35_000),
+            ],
+            "the transform chain IS the colour -- tx1 alone is black, and              PowerPoint draws these labels 595959"
+        );
+
+        assert_eq!(chart.title_style.sz_centipt, Some(1862));
+        assert_eq!(
+            chart.title_style.bold,
+            Some(false),
+            "b=\"0\" -- this title is NOT bold, unlike the auto-title default"
+        );
+
+        let grid = chart.gridline_color.expect("c:majorGridlines authors spPr");
+        assert_eq!(grid.base, FillColorRef::Scheme("tx1".to_string()));
+        assert_eq!(
+            grid.transforms,
+            vec![
+                xenon_layout::color::ColorTransformOp::LumMod(15_000),
+                xenon_layout::color::ColorTransformOp::LumOff(85_000),
+            ]
+        );
+    }
+
+    /// `c:chartSpace/c:spPr/a:ln` -- byte-faithful from
+    /// `poi_chart-texture-bg.pptx`, whose 3px `2F5597` frame PowerPoint
+    /// draws and this renderer used to omit entirely. The
+    /// `<a:ln><a:noFill/></a:ln>` every other chart authors must stay
+    /// `None`, not a transparent line.
+    /// REQ: CHT-REQ-8 (chart element outlines)
+    #[test]
+    fn parse_chart_space_reads_the_chart_space_outline() {
+        let body = r#"<c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart>"#;
+        let read = |sp_pr: &str| {
+            let xml = format!(
+                r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">{body}{sp_pr}</c:chartSpace>"#
+            )
+            .into_bytes();
+            let tree = RawTree::parse(&xml, &XmlLimits::default()).expect("parses");
+            parse_chart_space(&tree).expect("parses").chart_space_border
+        };
+        let border = read(
+            r#"<c:spPr><a:ln w="28575"><a:solidFill><a:schemeClr val="accent1"><a:lumMod val="75000"/></a:schemeClr></a:solidFill></a:ln><a:effectLst/></c:spPr>"#,
+        )
+        .expect("a solid a:ln is a real outline");
+        assert_eq!(border.width_emu, 28_575, "2.25pt, 3px at 96dpi");
+        assert_eq!(border.color.base, FillColorRef::Scheme("accent1".to_string()));
+        assert_eq!(
+            border.color.transforms,
+            vec![xenon_layout::color::ColorTransformOp::LumMod(75_000)]
+        );
+
+        assert_eq!(
+            read(r#"<c:spPr><a:ln><a:noFill/></a:ln></c:spPr>"#),
+            None,
+            "an explicitly unfilled line paints nothing"
+        );
+        assert_eq!(read(""), None, "no c:spPr at all");
+        assert_eq!(
+            read(r#"<c:spPr><a:ln><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></a:ln></c:spPr>"#)
+                .expect("solid")
+                .width_emu,
+            9_525,
+            "absent a:ln@w is ECMA's own hairline"
+        );
+    }
+
+    /// A file with no `c:txPr` anywhere leaves every field `None`, so
+    /// the render side reaches its own documented fallbacks rather than
+    /// a fabricated default that would read as authored.
+    /// REQ: CHT-REQ-9 (chart text style)
+    #[test]
+    fn parse_chart_space_leaves_text_style_unset_when_nothing_authors_it() {
+        let xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart><c:valAx><c:axId val="1"/><c:majorGridlines/></c:valAx></c:plotArea></c:chart></c:chartSpace>"#;
+        let tree = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
+        let chart = parse_chart_space(&tree).expect("parses");
+        assert_eq!(chart.label_style, ChartTextStyle::default());
+        assert_eq!(chart.title_style, ChartTextStyle::default());
+        assert!(chart.value_axis_gridlines, "the gridlines ARE there");
+        assert_eq!(
+            chart.gridline_color, None,
+            "bare c:majorGridlines authors no colour -- absent, not black"
+        );
+    }
+
+    /// The chart-space-level `c:txPr` is the fallback for elements that
+    /// author none of their own -- what `poi_line-chart.pptx`,
+    /// `poi_bar-chart.pptx` and `poi_scatter-chart.pptx` all rely on
+    /// (`sz="1800"` on `c:chartSpace`, nothing on any axis).
+    /// REQ: CHT-REQ-9 (chart text style)
+    #[test]
+    fn chart_space_tx_pr_is_the_fallback_for_every_label() {
+        let xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart><c:catAx><c:axId val="1"/></c:catAx></c:plotArea></c:chart><c:txPr><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr sz="1800"/></a:pPr></a:p></c:txPr></c:chartSpace>"#;
+        let tree = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
+        let chart = parse_chart_space(&tree).expect("parses");
+        assert_eq!(chart.label_style.sz_centipt, Some(1800));
+        assert_eq!(
+            chart.title_style.sz_centipt,
+            Some(1800),
+            "an unstyled title inherits the same document-level default"
+        );
+    }
+
+    /// A non-bar chart never consults the two fields, so they stay at a
+    /// fixed `0` rather than picking up a default that would read as
+    /// meaningful.
+    /// REQ: CHT-REQ-7 (bar geometry inputs)
+    #[test]
+    fn gap_width_and_overlap_are_zero_for_a_non_bar_chart() {
+        let xml = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:plotArea><c:lineChart><c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:lineChart></c:plotArea></c:chart></c:chartSpace>"#;
+        let tree = RawTree::parse(xml, &XmlLimits::default()).expect("parses");
+        let chart = parse_chart_space(&tree).expect("parses");
+        assert_eq!((chart.bar_gap_width_pct, chart.bar_overlap_pct), (0, 0));
     }
 
     /// A `c:title/c:tx/c:rich` with real run text overrides the caller's
