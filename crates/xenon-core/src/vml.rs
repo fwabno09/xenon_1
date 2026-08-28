@@ -11,10 +11,11 @@
 //! compatibility layer PowerPoint still writes alongside it: a slide's
 //! own rels part links a `vmlDrawing` relationship
 //! ([`xenon_model::rels::VML_DRAWING_RELATIONSHIP_TYPE`]) to a
-//! `ppt/drawings/vmlDrawingN.vml` part, which authors one `<v:shape
-//! id="…">` per legacy preview — that `id` matching the `p:oleObj`'s own
-//! `@spid` attribute verbatim
-//! ([`xenon_model::tree::GraphicFrame::ole_spid`]) — wrapping a
+//! `ppt/drawings/vmlDrawingN.vml` part, which authors one `<v:shape>`
+//! per legacy preview, carrying the `p:oleObj`'s own `@spid`
+//! ([`xenon_model::tree::GraphicFrame::ole_spid`]) verbatim — in its
+//! `o:spid` attribute when PowerPoint wrote it, and in its plain `id`
+//! attribute on older files that carry no `o:spid` at all — wrapping a
 //! `<v:imagedata o:relid="…">` child. That `o:relid` resolves through the
 //! VML PART's OWN separate `.rels` file (`ppt/drawings/_rels/
 //! vmlDrawingN.vml.rels`), never the slide's, landing on the real preview
@@ -27,9 +28,9 @@
 //! IADB globe emblem `ppt/media/image1.png` this chain resolves to.
 //!
 //! **Deliberately narrow**: [`vml_preview_relid`], this module's one
-//! function, recognizes exactly two things — a `<v:shape id="…">`
-//! element's own `id` attribute, and, when present, its `<v:imagedata
-//! o:relid="…">` child's own `o:relid` attribute — nothing else about
+//! function, recognizes exactly three things — a `<v:shape>` element's
+//! own `o:spid` and `id` attributes, and, when present, its
+//! `<v:imagedata o:relid="…">` child's own `o:relid` attribute — nothing else about
 //! VML (`v:shapetype`, `v:path`/`v:formulas` geometry, `v:group`
 //! nesting, `style` position/size, `fillcolor`/`strokecolor`, …) is
 //! parsed or interpreted at all, the identical "recognize, don't decode"
@@ -54,8 +55,28 @@ fn local_name(name: &[u8]) -> &[u8] {
     }
 }
 
-/// The `o:relid` of the `<v:imagedata>` child of the `<v:shape id="spid">`
-/// element in `tree` (an already-parsed VML part), when both exist.
+/// The `o:relid` of the `<v:imagedata>` child of the `<v:shape>` element
+/// in `tree` (an already-parsed VML part) that `spid` names, when both
+/// exist.
+///
+/// **Two attributes can name that shape, and `o:spid` is the
+/// authoritative one.** PowerPoint writes both: `<v:shape
+/// id="Object_x0020_2" o:spid="_x0000_s1026">`, where the slide's own
+/// `p:oleObj spid="_x0000_s1026"` matches the `o:spid` and the `id` is a
+/// display name this lookup must not be misled by. Older writers emit no
+/// `o:spid` and put the same `_x0000_s…` token in `id` instead —
+/// `Test_Examples/pptx/poi_45541_Footer.pptx`'s own `vmlDrawing1.vml` is
+/// exactly that shape. Both spellings are therefore matched, `o:spid`
+/// first, as two ordered passes rather than one pass accepting either
+/// attribute: a part that authors both spellings across different shapes
+/// then resolves to the authoritative one regardless of which shape
+/// happens to appear earlier.
+///
+/// Measured on `Test_Examples/pptx/
+/// poi_at.ecodesign.www_downloads_Vertiefungsvortrag_elektronik.pptx`
+/// slide 21, whose `p:oleObj spid="_x0000_s1026"` reached no preview at
+/// all while only `id` was consulted, and whose real preview
+/// (`ppt/media/image18.emf`, an MSGraph bar chart) PowerPoint paints.
 ///
 /// A flat scan over every node in `tree`, not a recursive document-order
 /// walk from the root: [`RawTree`]'s own arena is already a flat,
@@ -79,6 +100,16 @@ fn local_name(name: &[u8]) -> &[u8] {
 /// readers already have).
 #[must_use]
 pub(crate) fn vml_preview_relid(tree: &RawTree, spid: &str) -> Option<String> {
+    shape_imagedata_relid(tree, spid, b"spid")
+        .or_else(|| shape_imagedata_relid(tree, spid, b"id"))
+}
+
+/// [`vml_preview_relid`]'s single pass, over one attribute local name.
+///
+/// `attr` is a LOCAL name, which is what keeps the two passes disjoint:
+/// `b"spid"` matches VML's own `o:spid` and never a plain `id`, and
+/// `b"id"` never matches `o:spid` — their local names differ.
+fn shape_imagedata_relid(tree: &RawTree, spid: &str, attr: &[u8]) -> Option<String> {
     for i in 0..tree.len() {
         let RawKind::Element {
             name,
@@ -94,7 +125,7 @@ pub(crate) fn vml_preview_relid(tree: &RawTree, spid: &str) -> Option<String> {
         }
         let id_matches = attrs
             .iter()
-            .any(|a| local_name(&a.name) == b"id" && a.value_raw == spid.as_bytes());
+            .any(|a| local_name(&a.name) == attr && a.value_raw == spid.as_bytes());
         if !id_matches {
             continue;
         }
@@ -162,6 +193,53 @@ mod tests {
             Some("rId1".to_string()),
             "must read the exact o:relid of the <v:imagedata> nested inside \
              the <v:shape> whose own id matches the requested spid"
+        );
+    }
+
+    /// The other real spelling, byte-for-byte `Test_Examples/pptx/
+    /// poi_at.ecodesign.www_downloads_Vertiefungsvortrag_elektronik.pptx`'s
+    /// own `ppt/drawings/vmlDrawing1.vml`: the shape `p:oleObj
+    /// spid="_x0000_s1026"` names carries that token in `o:spid`, and its
+    /// `id` is the unrelated display name `Object_x0020_2`.
+    const OSPID_VML: &[u8] = br##"<xml xmlns:v="urn:schemas-microsoft-com:vml"
+ xmlns:o="urn:schemas-microsoft-com:office:office">
+ <v:shapetype id="_x0000_t75" coordsize="21600,21600" o:spt="75"/>
+ <v:shape id="Object_x0020_2" o:spid="_x0000_s1026" type="#_x0000_t75"
+  style='position:absolute;left:45pt;top:129.375pt' stroked="t">
+  <v:imagedata o:relid="rId1" o:title=""/>
+ </v:shape>
+</xml>"##;
+
+    #[test]
+    fn vml_preview_relid_matches_the_shapes_o_spid_not_only_its_id() {
+        let tree = parse(OSPID_VML);
+        assert_eq!(
+            vml_preview_relid(&tree, "_x0000_s1026"),
+            Some("rId1".to_string()),
+            "PowerPoint puts the p:oleObj@spid in o:spid and an unrelated \
+             display name in id; matching only id misses every such preview"
+        );
+    }
+
+    #[test]
+    fn vml_preview_relid_prefers_o_spid_over_a_different_shapes_id() {
+        // Two shapes: the FIRST in document order carries the requested
+        // token as a plain `id`, the second as the authoritative
+        // `o:spid`. A single pass accepting either attribute would return
+        // the first shape's `rId9`; the ordered passes return `rId1`.
+        let bytes = br##"<xml xmlns:v="urn:schemas-microsoft-com:vml"
+ xmlns:o="urn:schemas-microsoft-com:office:office">
+ <v:shape id="_x0000_s1026"><v:imagedata o:relid="rId9"/></v:shape>
+ <v:shape id="Object_x0020_2" o:spid="_x0000_s1026">
+  <v:imagedata o:relid="rId1"/>
+ </v:shape>
+</xml>"##;
+        let tree = parse(bytes);
+        assert_eq!(
+            vml_preview_relid(&tree, "_x0000_s1026"),
+            Some("rId1".to_string()),
+            "o:spid is the attribute p:oleObj@spid actually refers to, so it \
+             must win over another shape's like-valued id"
         );
     }
 

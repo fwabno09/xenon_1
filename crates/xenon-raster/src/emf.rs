@@ -40,6 +40,7 @@
 //! | `EMR_POLYPOLYGON16` (91) | many closed contours filled as **one** path under the current poly-fill mode (GDI's own `PolyPolygon` semantics), then each contour outlined |
 //! | `EMR_POLYLINE16` (87) | one open contour, pen only |
 //! | `EMR_POLYPOLYLINE16` (90) | many open contours, pen only |
+//! | `EMR_LINETO` (54) | one segment from the current position to the record's point, pen only, then the current position moves there |
 //!
 //! **Records that only change device-context state** the painting
 //! records above consult:
@@ -55,10 +56,12 @@
 //! | `EMR_DELETEOBJECT` (40) | frees an object-table slot |
 //! | `EMR_CREATEBRUSHINDIRECT` (39) | `BS_SOLID`/`BS_NULL` only -- hatch/pattern/DIB brushes bail |
 //! | `EMR_EXTCREATEPEN` (95) | `PS_SOLID`/`PS_NULL`, `BS_SOLID` pen brush, no style entries, no DIB payload. Dashed styles, pattern pens and DIB pens all bail |
+//! | `EMR_CREATEPEN` (38) | the older `LogPen` pen: `PS_SOLID`/`PS_NULL` only, and every bit outside `PS_STYLE_MASK` must be clear (`CreatePen` has no cosmetic/geometric, end-cap or join bits to set). Width `0` is GDI's documented "one device pixel regardless of the transformation"; any other width is logical units and scales |
 //! | `EMR_EXTCREATEFONTINDIRECTW` (82) | **occupies its object-table slot and nothing else** (see "Text", below) |
 //! | `EMR_SETPOLYFILLMODE` (19) | `ALTERNATE`(1)/`WINDING`(2) |
 //! | `EMR_MOVETOEX` (27) | current position |
 //! | `EMR_EXTSELECTCLIPRGN` (75) | `RGN_COPY` of a region holding **zero or one** rectangle. Multi-rect regions and the combining modes (`AND`/`OR`/`XOR`/`DIFF`) bail |
+//! | `EMR_INTERSECTCLIPRECT` (30) | intersects the clip with one rectangle. The rectangle is in **logical** units, so it maps through the world transform — and bails under a rotating or shearing one, whose image is not a rectangle this single-rect clip could represent |
 //! | `EMR_SETMETARGN` (28) | folds the current clip into the meta region and clears the clip -- MS-EMF's own wording, not an approximation |
 //!
 //! **Parsed, validated, and painting nothing** -- state no painting
@@ -122,15 +125,34 @@
 //!
 //! The gate, checked once at `EMR_EOF`, requires **both**:
 //!
-//! 1. some single **axis-aligned rectangular** brush fill covered at
-//!    least [`MIN_PAINTED_COVERAGE`] of the frame, so a metafile whose
-//!    only content is its text or its bitmaps (nothing painted
-//!    underneath) still declines exactly as if the records had bailed on
-//!    sight; and
+//! 1. something real was painted underneath, so a metafile whose only
+//!    content is its text or its bitmaps still declines exactly as if
+//!    the records had bailed on sight. **Either** of two measurements
+//!    satisfies this:
+//!    * some single **axis-aligned rectangular** brush fill covered at
+//!      least [`MIN_PAINTED_COVERAGE`] of the frame — the full-frame
+//!      white background a chart writer usually lays down first; or
+//!    * the decode actually inked at least [`MIN_PAINTED_PIXELS`] of the
+//!      canvas **and** inked more of it than the skipped records'
+//!      declared area — the line-art case, where there is no background
+//!      rectangle at all and the drawing *is* the strokes; and
 //! 2. the skipped records' combined **self-declared** destination area is
 //!    at most [`MAX_OMITTED_INK`] of the frame, so an EMF that is really
 //!    just a wrapped bitmap declines rather than rendering as a bare
 //!    coloured rectangle.
+//!
+//! The second satisfier in (1) counts **painted pixels**, never a
+//! bounding box, for the reason
+//! `a_thin_diagonal_sliver_does_not_count_as_a_painted_background`
+//! pins: a single hairline whose bounding box spans the whole frame inks
+//! 0.75% of it, and must not read as a background. The corpus fixture
+//! that motivated the arm, `Test_Examples/pptx/
+//! poi_at.ecodesign.www_downloads_Vertiefungsvortrag_elektronik.pptx`
+//! slide 21's `ppt/media/image18.emf`, inks 7.06% — an MSGraph bar chart
+//! drawn entirely as outlines, gridlines and bars over the consumer's own
+//! background, with no filled rectangle anywhere near
+//! [`MIN_PAINTED_COVERAGE`]. [`MIN_PAINTED_PIXELS`] sits between those
+//! two measurements.
 //!
 //! Both bounds read each record's own declared `Bounds` rectangle, never
 //! an estimate; a record whose `Bounds` is empty or inverted has no
@@ -169,11 +191,11 @@
 //! layout nothing here exercises), every raster/DIB record other than the
 //! bounded `EMR_STRETCHDIBITS` skip above (`BITBLT`/`STRETCHBLT`/
 //! `MASKBLT`/`PLGBLT`/`SETDIBITSTODEVICE`/`ALPHABLEND`/`TRANSPARENTBLT`/
-//! `GRADIENTFILL`), the remaining clip records (`INTERSECTCLIPRECT`/
-//! `EXCLUDECLIPRECT`/`OFFSETCLIPRGN`), the region-paint records
+//! `GRADIENTFILL`), the remaining clip records (`EXCLUDECLIPRECT`/
+//! `OFFSETCLIPRGN`), the region-paint records
 //! (`FILLRGN`/`FRAMERGN`/`INVERTRGN`/`PAINTRGN`), `EMR_SETMAPMODE` and
 //! every viewport record, the whole palette and colour-space family,
-//! `EMR_CREATEPEN`/`CREATEMONOBRUSH`/`CREATEDIBPATTERNBRUSHPT`,
+//! `EMR_CREATEMONOBRUSH`/`CREATEDIBPATTERNBRUSHPT`,
 //! `EMR_EXTTEXTOUTA`, `EMR_SMALLTEXTOUT`, both `POLYTEXTOUT` forms, and
 //! `EMR_SETPIXELV`.
 //!
@@ -207,13 +229,16 @@ const EMR_SETTEXTCOLOR: u32 = 24;
 const EMR_SETBKCOLOR: u32 = 25;
 const EMR_MOVETOEX: u32 = 27;
 const EMR_SETMETARGN: u32 = 28;
+const EMR_INTERSECTCLIPRECT: u32 = 30;
 const EMR_SAVEDC: u32 = 33;
 const EMR_RESTOREDC: u32 = 34;
 const EMR_SETWORLDTRANSFORM: u32 = 35;
 const EMR_MODIFYWORLDTRANSFORM: u32 = 36;
 const EMR_SELECTOBJECT: u32 = 37;
+const EMR_CREATEPEN: u32 = 38;
 const EMR_CREATEBRUSHINDIRECT: u32 = 39;
 const EMR_DELETEOBJECT: u32 = 40;
+const EMR_LINETO: u32 = 54;
 const EMR_SETMITERLIMIT: u32 = 58;
 const EMR_COMMENT: u32 = 70;
 const EMR_EXTSELECTCLIPRGN: u32 = 75;
@@ -301,6 +326,20 @@ const MIN_PAINTED_COVERAGE: f64 = 0.90;
 /// The omitted-ink gate's upper bound on what may be skipped, as a
 /// fraction of the frame.
 const MAX_OMITTED_INK: f64 = 0.50;
+
+/// The omitted-ink gate's line-art satisfier: the fraction of the canvas
+/// a decode must actually put ink on before any ink may be skipped, when
+/// no [`MIN_PAINTED_COVERAGE`]-sized background rectangle exists to
+/// credit it. See the module doc comment for the two measurements this
+/// sits between (0.75% for the hairline sliver that must be refused,
+/// 7.06% for the corpus bar chart that must render).
+///
+/// Deliberately an absolute coverage fraction rather than a ratio
+/// against the omitted area: the sliver omits almost nothing, so every
+/// painted-versus-omitted ratio passes it. That ratio is still required
+/// *as well* — this bound alone would let a mostly-text metafile through
+/// on the strength of a decorative border.
+const MIN_PAINTED_PIXELS: f64 = 0.03;
 
 /// How close to a right angle a filled contour's corners must be for it
 /// to count as "axis-aligned rectangular" toward [`MIN_PAINTED_COVERAGE`]
@@ -1012,6 +1051,49 @@ pub fn decode_emf(bytes: &[u8]) -> Option<ImagePaint> {
                 };
                 objects.insert(handle, GdiObject::Pen(pen));
             }
+            EMR_CREATEPEN => {
+                // The older `LogPen` pen: `{ PenStyle: u32, Width:
+                // PointL, ColorRef: u32 }`. `Width.y` is unused by GDI
+                // and read only to prove the record is not truncated.
+                let handle = p.u32_le()?;
+                let pen_style = p.u32_le()?;
+                let width = p.i32_le()?;
+                let _width_y = p.i32_le()?;
+                let color = p.u32_le()?;
+                // `CreatePen` has no cosmetic/geometric, end-cap or join
+                // bits -- those belong to `ExtCreatePen` alone. A record
+                // that sets any of them is not the record this arm
+                // understands, so refuse rather than mask them off.
+                if pen_style & !PS_STYLE_MASK != 0 {
+                    return None;
+                }
+                if width < 0 {
+                    return None;
+                }
+                let pen = match pen_style & PS_STYLE_MASK {
+                    PS_SOLID => PenState::Solid {
+                        // GDI's own documented rule: a zero width is one
+                        // device pixel "regardless of the current
+                        // transformation", which is exactly `cosmetic`.
+                        // Any other width is in logical units and scales
+                        // through `Xform::pen_scale`, like a geometric
+                        // `ExtCreatePen` pen.
+                        cosmetic: width == 0,
+                        width_logical: width as u32,
+                        rgb: colorref(color)?,
+                        // A `LogPen` carries no cap or join field at all;
+                        // GDI rounds both. Same values `DcState::default`
+                        // already gives the stock `BLACK_PEN`.
+                        cap: LineCap::Round,
+                        join: LineJoin::Round,
+                    },
+                    PS_NULL => PenState::Null,
+                    // PS_DASH/DOT/DASHDOT/DASHDOTDOT/INSIDEFRAME: real
+                    // ink this module cannot reproduce faithfully.
+                    _ => return None,
+                };
+                objects.insert(handle, GdiObject::Pen(pen));
+            }
             EMR_EXTCREATEFONTINDIRECTW => {
                 // Holds its object-table slot and nothing else; see
                 // `GdiObject::Font`.
@@ -1027,6 +1109,21 @@ pub fn decode_emf(bytes: &[u8]) -> Option<ImagePaint> {
             }
             EMR_MOVETOEX => {
                 dc.current_pos = (p.i32_le()?, p.i32_le()?);
+            }
+            EMR_LINETO => {
+                // One segment from the current position to this point,
+                // stroked with the current pen and filled by nothing --
+                // GDI's own `LineTo`, which then leaves the current
+                // position at the far end.
+                let to = (p.i32_le()?, p.i32_le()?);
+                let world = dc.world.then(to_canvas);
+                let from = world.apply(dc.current_pos.0 as f32, dc.current_pos.1 as f32);
+                let end = world.apply(to.0 as f32, to.1 as f32);
+                let mask = clip_mask(&dc, canvas_w, canvas_h, &mut mask_cache).cloned();
+                // `closed` is false, so this fills nothing and credits
+                // nothing toward the omitted-ink gate's rectangle arm.
+                paint_contours(&mut pixmap, &dc, &[vec![from, end]], false, mask.as_ref())?;
+                dc.current_pos = to;
             }
             EMR_EXTSELECTCLIPRGN => {
                 let cb_rgn_data = p.u32_le()?;
@@ -1053,6 +1150,43 @@ pub fn decode_emf(bytes: &[u8]) -> Option<ImagePaint> {
                         _ => return None,
                     }
                 }
+            }
+            EMR_INTERSECTCLIPRECT => {
+                // MS-EMF gives this rectangle in LOGICAL units (unlike
+                // `EMR_EXTSELECTCLIPRGN`'s region rectangles, which are
+                // already device units), so it maps through the world
+                // transform. GDI's own `IntersectClipRect` excludes the
+                // right and bottom edges, the same exclusive convention
+                // that record converts from.
+                let r = p.rect_l()?;
+                let world = dc.world.then(to_canvas);
+                // An axis-aligned rectangle survives as a rectangle only
+                // under an axis-preserving transform. Under a rotation
+                // or shear GDI clips to the rotated region, which a
+                // single `(l, t, r, b)` cannot represent -- refuse
+                // rather than clip to the wrong area.
+                if world.m12 != 0.0 || world.m21 != 0.0 {
+                    return None;
+                }
+                let (x0, y0) = world.apply(r.0 as f32, r.1 as f32);
+                let (x1, y1) = world.apply(r.2 as f32, r.3 as f32);
+                // A negative scale swaps which mapped corner is which,
+                // so normalise rather than assuming `r.0 <= r.2`.
+                let rect = (
+                    x0.min(x1).round() as i32,
+                    y0.min(y1).round() as i32,
+                    x0.max(x1).round() as i32 - 1,
+                    y0.max(y1).round() as i32 - 1,
+                );
+                dc.clip = Some(match dc.clip {
+                    None => rect,
+                    Some(a) => (
+                        a.0.max(rect.0),
+                        a.1.max(rect.1),
+                        a.2.min(rect.2),
+                        a.3.min(rect.3),
+                    ),
+                });
             }
             EMR_SETMETARGN => {
                 // MS-EMF: intersect the meta region with the clip
@@ -1182,19 +1316,31 @@ pub fn decode_emf(bytes: &[u8]) -> Option<ImagePaint> {
         return None;
     }
 
-    // The omitted-ink gate, checked once, here -- so a file that omits
-    // ink and never painted a background declines rather than returning
-    // a canvas that is missing its only content.
-    if omitted_ink > 0.0
-        && (largest_rect_fill < MIN_PAINTED_COVERAGE * frame_area
-            || omitted_ink > MAX_OMITTED_INK * frame_area)
-    {
-        return None;
-    }
+    // Pixels this decode actually put ink on. One pass over the pixmap's
+    // premultiplied RGBA buffer, where alpha is every fourth byte and an
+    // alpha of zero means the other three are zero too -- so this is the
+    // same measurement as the old all-bytes-zero scan, kept as a count
+    // because the gate below needs the magnitude and not just "any".
+    let painted_pixels = pixmap.data().chunks_exact(4).filter(|px| px[3] != 0).count() as f64;
+
     // A stream that parsed cleanly but painted nothing at all is not a
     // successful decode -- it is indistinguishable from the blank the
     // caller's placeholder exists to avoid.
-    if pixmap.data().iter().all(|&b| b == 0) {
+    if painted_pixels == 0.0 {
+        return None;
+    }
+
+    // The omitted-ink gate, checked once, here -- so a file that omits
+    // ink and never painted a background declines rather than returning
+    // a canvas that is missing its only content. See the module doc
+    // comment for what each of the three bounds is protecting against.
+    let painted_a_background = largest_rect_fill >= MIN_PAINTED_COVERAGE * frame_area;
+    let painted_line_art =
+        painted_pixels >= MIN_PAINTED_PIXELS * frame_area && painted_pixels > omitted_ink;
+    if omitted_ink > 0.0
+        && (!(painted_a_background || painted_line_art)
+            || omitted_ink > MAX_OMITTED_INK * frame_area)
+    {
         return None;
     }
 
@@ -1208,6 +1354,7 @@ pub fn decode_emf(bytes: &[u8]) -> Option<ImagePaint> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -1487,7 +1634,7 @@ mod tests {
             (59, "EMR_BEGINPATH"),
             (62, "EMR_FILLPATH"),
             (67, "EMR_SELECTCLIPPATH"),
-            (30, "EMR_INTERSECTCLIPRECT"),
+            (29, "EMR_EXCLUDECLIPRECT"),
             (80, "EMR_SETDIBITSTODEVICE"),
             (83, "EMR_EXTTEXTOUTA"),
         ];
@@ -1707,6 +1854,270 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
+    // EMR_LINETO / EMR_CREATEPEN / EMR_INTERSECTCLIPRECT
+    //
+    // The three records `Test_Examples/pptx/
+    // poi_at.ecodesign.www_downloads_Vertiefungsvortrag_elektronik.pptx`
+    // slide 21's MSGraph chart preview uses that nothing else here does.
+    // -----------------------------------------------------------------
+
+    fn create_pen(handle: u32, style: u32, width: i32, rgb: [u8; 3]) -> Vec<u8> {
+        let mut p = Vec::new();
+        push_u32(&mut p, handle);
+        push_u32(&mut p, style);
+        push_i32(&mut p, width);
+        push_i32(&mut p, 0); // Width.y, unused by GDI
+        push_u32(
+            &mut p,
+            u32::from(rgb[0]) | (u32::from(rgb[1]) << 8) | (u32::from(rgb[2]) << 16),
+        );
+        record(EMR_CREATEPEN, &p)
+    }
+
+    fn move_to(x: i32, y: i32) -> Vec<u8> {
+        let mut p = Vec::new();
+        push_i32(&mut p, x);
+        push_i32(&mut p, y);
+        record(EMR_MOVETOEX, &p)
+    }
+
+    fn line_to(x: i32, y: i32) -> Vec<u8> {
+        let mut p = Vec::new();
+        push_i32(&mut p, x);
+        push_i32(&mut p, y);
+        record(EMR_LINETO, &p)
+    }
+
+    fn intersect_clip_rect(l: i32, t: i32, r: i32, b: i32) -> Vec<u8> {
+        let mut p = Vec::new();
+        for v in [l, t, r, b] {
+            push_i32(&mut p, v);
+        }
+        record(EMR_INTERSECTCLIPRECT, &p)
+    }
+
+    /// A pen six device pixels wide: `96` logical units at the tests'
+    /// own `1/16` world scale. Wide deliberately -- a one-pixel cosmetic
+    /// stroke lands half on each side of a pixel boundary, so every
+    /// pixel it touches is an antialiased blend and no exact colour
+    /// assertion is possible. Six pixels leaves a saturated interior.
+    const WIDE_PEN_LOGICAL: i32 = 96;
+
+    #[test]
+    fn a_create_pen_line_to_run_strokes_the_segment_it_names() {
+        // A red horizontal rule across the middle of the background, as
+        // MOVETOEX + LINETO -- the shape every gridline in the corpus
+        // chart has.
+        let mut body = background();
+        body.extend_from_slice(&create_pen(2, PS_SOLID, WIDE_PEN_LOGICAL, [255, 0, 0]));
+        body.extend_from_slice(&select(2));
+        body.extend_from_slice(&move_to(1600, 8000));
+        body.extend_from_slice(&line_to(23_600, 8000));
+        let img = decode_emf(&build(&body)).expect("decodes");
+        // World scale is 1/16, so logical y=8000 is device y=500 and the
+        // rule runs from device x=100 to x=1475.
+        assert_eq!(px(&img, 787, 500), [255, 0, 0, 255], "the rule is painted");
+        assert_eq!(
+            px(&img, 787, 520),
+            [255, 255, 255, 255],
+            "and nothing clear of it is"
+        );
+        assert_eq!(
+            px(&img, 50, 500),
+            [255, 255, 255, 255],
+            "the rule starts where MOVETOEX put the current position"
+        );
+    }
+
+    #[test]
+    fn line_to_leaves_the_current_position_at_the_far_end() {
+        // Two chained LINETOs with no MOVETOEX between them: the second
+        // must start where the first ended, not back at the origin.
+        let mut body = background();
+        body.extend_from_slice(&create_pen(2, PS_SOLID, WIDE_PEN_LOGICAL, [0, 0, 255]));
+        body.extend_from_slice(&select(2));
+        body.extend_from_slice(&move_to(1600, 3200));
+        body.extend_from_slice(&line_to(1600, 12_800));
+        body.extend_from_slice(&line_to(23_600, 12_800));
+        let img = decode_emf(&build(&body)).expect("decodes");
+        assert_eq!(px(&img, 100, 400), [0, 0, 255, 255], "the vertical leg");
+        assert_eq!(px(&img, 787, 800), [0, 0, 255, 255], "the horizontal leg");
+        assert_eq!(
+            px(&img, 787, 400),
+            [255, 255, 255, 255],
+            "the second leg must start at the first one's end, not at its start"
+        );
+    }
+
+    #[test]
+    fn a_zero_width_create_pen_is_one_device_pixel_whatever_the_transform() {
+        // GDI's documented rule for width 0. Under the 1/16 world scale
+        // a *scaled* interpretation would be a sixteenth of a pixel and
+        // would all but vanish; assert the row is inked instead.
+        let mut body = background();
+        body.extend_from_slice(&create_pen(2, PS_SOLID, 0, [255, 0, 0]));
+        body.extend_from_slice(&select(2));
+        body.extend_from_slice(&move_to(1600, 8000));
+        body.extend_from_slice(&line_to(23_600, 8000));
+        let img = decode_emf(&build(&body)).expect("decodes");
+        let hit = px(&img, 787, 500);
+        assert_eq!(hit[0], 255, "red over white leaves the red channel full");
+        assert!(
+            hit[1] < 200 && hit[2] < 200,
+            "a zero-width pen must still ink the row it crosses, got {hit:?}"
+        );
+    }
+
+    #[test]
+    fn a_null_create_pen_strokes_nothing() {
+        let mut body = background();
+        body.extend_from_slice(&create_pen(2, PS_NULL, 0, [255, 0, 0]));
+        body.extend_from_slice(&select(2));
+        body.extend_from_slice(&move_to(1600, 8000));
+        body.extend_from_slice(&line_to(23_600, 8000));
+        let img = decode_emf(&build(&body)).expect("decodes");
+        assert_eq!(px(&img, 787, 500), [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn refuses_a_create_pen_this_module_cannot_reproduce() {
+        for (style, name) in [
+            (1u32, "PS_DASH"),
+            (2, "PS_DOT"),
+            (3, "PS_DASHDOT"),
+            (4, "PS_DASHDOTDOT"),
+            (6, "PS_INSIDEFRAME"),
+            (PS_GEOMETRIC, "a geometric-typed CreatePen"),
+            (PS_JOIN_BEVEL, "a join-bearing CreatePen"),
+        ] {
+            let mut body = background();
+            body.extend_from_slice(&create_pen(2, style, 1, [0, 0, 0]));
+            assert!(
+                decode_emf(&build(&body)).is_none(),
+                "{name} paints ink this module cannot reproduce and must bail"
+            );
+        }
+    }
+
+    #[test]
+    fn intersect_clip_rect_clips_what_follows_it() {
+        // Clip to the left half in logical units, then stroke a rule
+        // spanning the whole frame: only the left half may survive.
+        let mut body = background();
+        body.extend_from_slice(&create_pen(2, PS_SOLID, WIDE_PEN_LOGICAL, [255, 0, 0]));
+        body.extend_from_slice(&select(2));
+        body.extend_from_slice(&intersect_clip_rect(0, 0, 12_000, 16_192));
+        body.extend_from_slice(&move_to(1600, 8000));
+        body.extend_from_slice(&line_to(23_600, 8000));
+        let img = decode_emf(&build(&body)).expect("decodes");
+        assert_eq!(px(&img, 400, 500), [255, 0, 0, 255], "inside the clip");
+        assert_eq!(
+            px(&img, 1200, 500),
+            [255, 255, 255, 255],
+            "outside the clip -- the rule must be cut, not drawn through"
+        );
+    }
+
+    #[test]
+    fn intersect_clip_rect_intersects_rather_than_replacing() {
+        // Two clips whose intersection is the top-left quadrant. A
+        // second call that *replaced* the first would leave the rule
+        // painted across the whole top half.
+        let mut body = background();
+        body.extend_from_slice(&create_pen(2, PS_SOLID, WIDE_PEN_LOGICAL, [255, 0, 0]));
+        body.extend_from_slice(&select(2));
+        body.extend_from_slice(&intersect_clip_rect(0, 0, 25_200, 8100));
+        body.extend_from_slice(&intersect_clip_rect(0, 0, 12_000, 16_192));
+        body.extend_from_slice(&move_to(1600, 4000));
+        body.extend_from_slice(&line_to(23_600, 4000));
+        let img = decode_emf(&build(&body)).expect("decodes");
+        assert_eq!(px(&img, 400, 250), [255, 0, 0, 255]);
+        assert_eq!(
+            px(&img, 1200, 250),
+            [255, 255, 255, 255],
+            "the narrower clip must still apply after the wider one"
+        );
+    }
+
+    #[test]
+    fn refuses_an_intersect_clip_rect_under_a_rotating_transform() {
+        // The image of an axis-aligned rectangle under a rotation is not
+        // a rectangle; clipping to its bounding box would silently keep
+        // ink GDI would have cut.
+        let mut body = Vec::new();
+        let mut p = Vec::new();
+        for v in [0.0f32, 0.0625, -0.0625, 0.0, 0.0, 0.0] {
+            push_f32(&mut p, v);
+        }
+        body.extend_from_slice(&record(EMR_SETWORLDTRANSFORM, &p));
+        body.extend_from_slice(&intersect_clip_rect(0, 0, 12_000, 16_192));
+        assert!(decode_emf(&build(&body)).is_none());
+    }
+
+    #[test]
+    fn line_art_with_no_background_rectangle_still_decodes() {
+        // The corpus chart's own shape: no background fill anywhere, a
+        // grid of stroked rules covering several percent of the frame,
+        // and a few small text records. The rectangle arm of the gate
+        // cannot credit this; the painted-pixel arm must.
+        let mut body = Vec::new();
+        body.extend_from_slice(&set_world_transform(0.0625));
+        body.extend_from_slice(&create_pen(2, PS_SOLID, 0, [0, 0, 0]));
+        body.extend_from_slice(&select(2));
+        for i in 0..40 {
+            let y = 1000 + i * 400;
+            body.extend_from_slice(&move_to(1600, y));
+            body.extend_from_slice(&line_to(24_800, y));
+        }
+        body.extend_from_slice(&ext_text_out_w((130, 100, 146, 117)));
+        assert!(
+            decode_emf(&build(&body)).is_some(),
+            "a stroked chart whose only missing ink is its axis labels must \
+             render; requiring a 90% background rectangle refuses every \
+             metafile drawn as line art"
+        );
+    }
+
+    #[test]
+    fn line_art_that_inks_less_than_it_omits_still_declines() {
+        // The same forty rules -- comfortably past MIN_PAINTED_PIXELS --
+        // but now a single text record whose declared area is larger
+        // than everything they ink. What is missing is then the content
+        // rather than its labels, so this must decline. The text stays
+        // under MAX_OMITTED_INK of the frame so that this arm, and not
+        // the omitted-ink ceiling, is what refuses it.
+        let mut body = Vec::new();
+        body.extend_from_slice(&set_world_transform(0.0625));
+        body.extend_from_slice(&create_pen(2, PS_SOLID, 0, [0, 0, 0]));
+        body.extend_from_slice(&select(2));
+        for i in 0..40 {
+            let y = 1000 + i * 400;
+            body.extend_from_slice(&move_to(1600, y));
+            body.extend_from_slice(&line_to(24_800, y));
+        }
+        body.extend_from_slice(&ext_text_out_w((0, 0, 600, 600)));
+        assert!(decode_emf(&build(&body)).is_none());
+    }
+
+    #[test]
+    fn a_three_rule_sketch_is_too_little_ink_to_carry_an_omission() {
+        // Below MIN_PAINTED_PIXELS: three hairlines are a decoration,
+        // not a drawing, so the same small label that a real chart may
+        // omit must refuse here.
+        let mut body = Vec::new();
+        body.extend_from_slice(&set_world_transform(0.0625));
+        body.extend_from_slice(&create_pen(2, PS_SOLID, 0, [0, 0, 0]));
+        body.extend_from_slice(&select(2));
+        for i in 0..3 {
+            let y = 1000 + i * 400;
+            body.extend_from_slice(&move_to(1600, y));
+            body.extend_from_slice(&line_to(24_800, y));
+        }
+        body.extend_from_slice(&ext_text_out_w((130, 100, 146, 117)));
+        assert!(decode_emf(&build(&body)).is_none());
+    }
+
+    // -----------------------------------------------------------------
     // Determinism and adversarial input
     // -----------------------------------------------------------------
 
@@ -1753,6 +2164,14 @@ mod tests {
             let x0 = 3200 + (i as i16) * 160;
             body.extend_from_slice(&polypolygon16_rects(&[(x0, 8000, x0 + 144, 11_216)]));
         }
+        // The LogPen, LineTo and clip-rectangle arms too: their pen
+        // styles, widths, coordinates and rectangle bounds are all
+        // mutable fields that must validate rather than panic.
+        body.extend_from_slice(&intersect_clip_rect(0, 0, 25_200, 16_192));
+        body.extend_from_slice(&create_pen(4, PS_SOLID, 0, [0, 0, 0]));
+        body.extend_from_slice(&select(4));
+        body.extend_from_slice(&move_to(1600, 8000));
+        body.extend_from_slice(&line_to(23_600, 8000));
         body.extend_from_slice(&ext_text_out_w((130, 100, 146, 117)));
         let base = build(&body);
 
