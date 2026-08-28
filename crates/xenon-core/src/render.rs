@@ -1092,6 +1092,7 @@ pub fn resolve_slide_scene_with_theme(
         &xml_limits,
         &clr_map,
         &scheme,
+        theme_raw,
     );
 
     // Charts -- same package/rel-graph navigation shape as `diagrams`
@@ -2326,10 +2327,10 @@ fn resolve_slide_render_inputs(
         // moved out of the kind and into this side table.
         mut custom_paths,
         strokes,
-        // `mut`: two independent producers append here -- a cell's own
-        // `a:tcPr` edge lines (`table_cell_paint_additions`) and a
-        // chart-space outline, the one synthesized chart shape with a
-        // real authored stroke width of its own.
+        // `mut`: three independent producers append here -- a cell's own
+        // `a:tcPr` edge lines (`table_cell_paint_additions`), a
+        // chart-space outline, and the layout-definition SmartArt
+        // fallback's own per-shape resolved stroke width.
         mut widths,
         // `mut`: the table grid lines appended below contribute their own
         // `StrokeStyle` entries (subpixel positioning).
@@ -2499,10 +2500,14 @@ fn resolve_slide_render_inputs(
         dsp_glyph_runs,
         dsp_images,
         dsp_gradients,
+        dsp_widths,
+        dsp_custom_paths,
     ) = diagram_paint_additions(&diagrams, &scene);
     scene.shapes.extend(dsp_shapes);
     fills.extend(dsp_fills);
     strokes.extend(dsp_strokes);
+    widths.extend(dsp_widths);
+    custom_paths.extend(dsp_custom_paths);
     kinds.extend(dsp_kinds);
     glyph_runs.extend(dsp_glyph_runs);
     // A `dsp:sp`'s own `a:gradFill`, densified through the **same**
@@ -4132,10 +4137,18 @@ fn diagram_paint_additions(
     Vec<(ObjectId, GlyphRunPaint)>,
     Vec<(ObjectId, Vec<u8>, ImageCrop)>,
     Vec<(ObjectId, ResolvedGradient)>,
+    Vec<(ObjectId, i64)>,
+    Vec<(ObjectId, CustomPath)>,
 ) {
     let mut shapes = Vec::new();
     let mut fills = Vec::new();
     let mut strokes = Vec::new();
+    // Only ever populated by the layout-definition fallback, which is
+    // the one producer of a `ResolvedDiagramShape::line_width_emu` --
+    // see that field's doc comment for why the drawing-part path
+    // deliberately stays on the default hairline.
+    let mut dsp_widths: Vec<(ObjectId, i64)> = Vec::new();
+    let mut dsp_custom_paths: Vec<(ObjectId, CustomPath)> = Vec::new();
     let mut kinds = Vec::new();
     let mut glyph_runs = Vec::new();
     let mut images = Vec::new();
@@ -4214,8 +4227,19 @@ fn diagram_paint_additions(
             }
             if let Some(line) = dsp.line {
                 strokes.push((id, resolved_color_to_rgba8(line)));
+                if let Some(w) = dsp.line_width_emu {
+                    dsp_widths.push((id, w));
+                }
             }
-            if dsp.kind != PathKind::Rect {
+            // A shape whose geometry this engine SYNTHESIZES (the
+            // `leftBrace` of `BracketList+Icon`) registers its vertices
+            // against the id minted just above and takes the kind that
+            // references them. Everything else keeps the kind the
+            // resolver chose.
+            if let Some(path) = &dsp.custom_path {
+                dsp_custom_paths.push((id, path.clone()));
+                kinds.push((id, PathKind::CustomPolygon { id }));
+            } else if dsp.kind != PathKind::Rect {
                 kinds.push((id, dsp.kind));
             }
 
@@ -4223,7 +4247,10 @@ fn diagram_paint_additions(
         }
     }
 
-    (shapes, fills, strokes, kinds, glyph_runs, images, gradients)
+    (
+        shapes, fills, strokes, kinds, glyph_runs, images, gradients, dsp_widths,
+        dsp_custom_paths,
+    )
 }
 
 /// Every chart frame on `tree` that resolves a parseable `c:chart` part:
@@ -6502,7 +6529,8 @@ fn diagram_shape_glyph_runs(
             .flat_map(|(_, glyphs)| glyphs.iter())
             .map(|g| g.x_advance)
             .sum();
-        let lead_sz_emu = i64::from(shaped[0].0) * 127;
+        let lead_sz_centipt = shaped[0].0;
+        let lead_sz_emu = i64::from(lead_sz_centipt) * 127;
         // This line's own box: `lnSpc% * (winAscent + winDescent) * size`
         // tall, stacked directly under the previous one, with the
         // baseline one full unscaled winDescent above its bottom edge.
@@ -6519,11 +6547,43 @@ fn diagram_shape_glyph_runs(
         block_bottom_emu = block_bottom_emu.saturating_add(line_h_emu);
         let baseline_emu = block_bottom_emu.saturating_sub(descent_emu);
 
-        let start_emu = insets.l.saturating_add(match paragraph.align {
-            AlignKind::Center => round_emu(i128::from(content_w_emu - line_w_emu), 2),
-            AlignKind::Right => content_w_emu - line_w_emu,
-            _ => 0,
+        // The bullet mark, shaped up front because **the text's own
+        // start depends on how wide the mark turned out to be**.
+        //
+        // A bulleted paragraph hangs: the mark takes `marL + indent`
+        // (and PowerPoint writes `indent = -marL` on every bulleted
+        // `dsp:sp` paragraph it generates, so the mark lands flush at
+        // `lIns`), and the text is tabbed to `marL` -- *unless the mark
+        // has already run past `marL`*, in which case the text simply
+        // follows it.
+        //
+        // That second case is the one this fixture is in, and getting it
+        // wrong is visible: U+2022 advances 0.498 em, which at 65pt is
+        // 43.2px against a `marL` of 30px, so tabbing to `marL` puts the
+        // "A" 14px left of where PowerPoint puts it -- close enough to
+        // the mark to touch it. Measured against PowerPoint's own
+        // export: its bullet ink starts at x 399 (pen 390.8 = the box's
+        // own `lIns`, plus Calibri's 0.0942 em left bearing) and its "A"
+        // ink at x 436 (pen 434.5); `lIns + max(marL, mark advance)`
+        // predicts pen 434.0, `lIns + marL` predicts 420.8.
+        let bullet_shaped = paragraph.bullet.and_then(|b| {
+            let mut mark = [0u8; 4];
+            reshape_glyphs(b.ch.encode_utf8(&mut mark), lead_sz_centipt, CARLITO_REGULAR)
+                .map(|glyphs| (b, glyphs))
         });
+        let mar_l_emu = bullet_shaped.as_ref().map_or(0, |(b, glyphs)| {
+            let advance: i64 = glyphs.iter().map(|g| g.x_advance).sum();
+            b.mar_l_emu.max(advance)
+        });
+        let avail_w_emu = content_w_emu.saturating_sub(mar_l_emu);
+        let start_emu = insets
+            .l
+            .saturating_add(mar_l_emu)
+            .saturating_add(match paragraph.align {
+                AlignKind::Center => round_emu(i128::from(avail_w_emu - line_w_emu), 2),
+                AlignKind::Right => avail_w_emu - line_w_emu,
+                _ => 0,
+            });
         for (sz_centipt, glyphs) in shaped {
             out.push((
                 id,
@@ -6556,6 +6616,56 @@ fn diagram_shape_glyph_runs(
                     symbol_bullet: None,
                 },
             ));
+        }
+
+        // The bullet mark: one extra run on this paragraph's own
+        // baseline, at `lIns` (see `mar_l_emu` above).
+        //
+        // It gets a `line_index` one past every entry pushed for this
+        // shape so far, never this paragraph's own. Sharing an index
+        // would chain the mark onto the end of the text run instead of
+        // placing it independently -- the same reason
+        // `build_glyph_runs`'s own bullet pass allocates a fresh index.
+        // One past, rather than an arbitrary large index, is deliberate:
+        // `paint_glyph_run` reconstructs a baseline from `line_index`
+        // against a whole-pixel ppem while this solves it in exact EMU,
+        // so the two disagree by `line_index * (round(ppem) - ppem)` --
+        // 0.33px at this fixture's 65pt with an index of 1, and
+        // proportionally worse for any larger index.
+        if let Some((_, glyphs)) = bullet_shaped {
+            let sz_centipt = lead_sz_centipt;
+            {
+                let bullet_line_index = out
+                    .iter()
+                    .map(|(_, g)| g.line_index)
+                    .max()
+                    .map_or(0, |m| m.saturating_add(1));
+                out.push((
+                    id,
+                    GlyphRunPaint {
+                        line_index: bullet_line_index,
+                        sz_centipt,
+                        color: text_color,
+                        bold: false,
+                        italic: false,
+                        font_bytes: None,
+                        underline: xenon_raster::backend::TextDecoration::None,
+                        strike: xenon_raster::backend::TextDecoration::None,
+                        baseline_shift_pct1000: 0,
+                        line_start_offset_emu: tx_dx.saturating_add(insets.l),
+                        line_top_offset_emu: tx_dy
+                            .saturating_add(baseline_emu)
+                            .saturating_sub(
+                                (i64::from(bullet_line_index) + 1)
+                                    * (i64::from(sz_centipt) * 127),
+                            ),
+                        glyphs,
+                        shadow: None,
+                        highlight: None,
+                        symbol_bullet: None,
+                    },
+                ));
+            }
         }
     }
 

@@ -148,6 +148,16 @@ pub struct ResolvedDiagramShape {
     /// the geometry is absent/unrecognized, the same honest default as
     /// everywhere else.
     pub kind: PathKind,
+    /// Vertices for a shape whose geometry this engine synthesizes
+    /// rather than reads (`BracketList+Icon`'s `leftBrace`).
+    ///
+    /// `PathKind::CustomPolygon` carries only an `ObjectId` into a
+    /// `(ObjectId, CustomPath)` side table, and the diagram layout runs
+    /// before any id is minted -- so the path rides here and
+    /// `crate::render::diagram_paint_additions` registers it against
+    /// the id it creates, rewriting `kind` to reference it. `None` for
+    /// every shape read out of a drawing part.
+    pub custom_path: Option<xenon_raster::scene::CustomPath>,
     /// `dsp:spPr/a:solidFill/a:schemeClr@val`, resolved; `None` for an
     /// absent/non-scheme/unresolvable fill (paints nothing) **and** for a
     /// shape whose direct fill is [`Self::fill_image_bytes`] instead (the
@@ -190,6 +200,24 @@ pub struct ResolvedDiagramShape {
     /// paints no stroke (the raster default-hairline mechanism only
     /// engages for shapes with a stroke color entry).
     pub line: Option<ResolvedColor>,
+    /// The stroke's own width in EMU, or `None` for the raster's default
+    /// hairline.
+    ///
+    /// **Always `None` for a shape read out of a drawing part.** Every
+    /// `dsp:sp` PowerPoint generates carries an `a:ln@w`, and this slice
+    /// still does not read it -- a disclosed, unchanged gap, kept
+    /// unchanged deliberately so that adding a width to the
+    /// layout-definition path below moves no pixel on any deck that
+    /// ships real geometry.
+    ///
+    /// [`crate::diagram_layout`] does resolve one, from the style
+    /// label's own `a:lnRef@idx` through the theme's `a:lnStyleLst` --
+    /// the same two-step every `p:style/a:lnRef` already takes. It is
+    /// load-bearing there: a centred 2pt stroke eats 1.33 device px off
+    /// each edge of the shape it outlines, which on
+    /// `lo_sd_vertical-bracket-list`'s white-outlined band is the whole
+    /// difference between its measured rectangle and PowerPoint's.
+    pub line_width_emu: Option<i64>,
     /// `dsp:style/a:fontRef/a:schemeClr@val`, resolved; `None` when the
     /// shape has no `dsp:style`, no `a:fontRef`, a non-scheme color, or
     /// an unresolvable scheme slot — the caller falls back to plain
@@ -271,6 +299,33 @@ pub struct DiagramParagraph {
     pub line_spacing_pct1000: i64,
     /// This paragraph's own `a:r*` runs, document order.
     pub runs: Vec<DiagramRun>,
+    /// The bullet mark this paragraph carries, and the hanging indent
+    /// that makes room for it. `None` for an unbulleted paragraph.
+    ///
+    /// **Always `None` for a paragraph read out of a drawing part**: a
+    /// real `dsp:txBody`'s own `a:buChar`/`marL`/`indent` stay unread in
+    /// this slice, deliberately unchanged so that painting bullets on
+    /// the layout-definition path below moves no pixel on any deck that
+    /// ships real geometry. [`crate::diagram_layout`] is the only
+    /// producer.
+    pub bullet: Option<DiagramBullet>,
+}
+
+/// A bulleted paragraph's mark plus its hanging indent, both in the
+/// form the glyph-run builder needs.
+///
+/// PowerPoint writes the pair on every bulleted `dsp:sp` paragraph it
+/// generates, and always as `marL = -indent`: the bullet mark sits at
+/// `lIns + marL + indent`, i.e. flush at `lIns`, and the text is tabbed
+/// to `lIns + marL`. That invariant held in all fifteen PowerPoint
+/// round-trips this was measured against, which is why one field
+/// carries both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiagramBullet {
+    /// The mark itself, shaped in the run's own font.
+    pub ch: char,
+    /// `a:pPr@marL` — how far right of the mark the text starts.
+    pub mar_l_emu: i64,
 }
 
 /// One `a:r` of a `dsp:txBody` paragraph — text plus the directly-
@@ -345,6 +400,7 @@ pub(crate) fn diagram_rel_id_in_graphic_frame_bag(bag: &UnknownBag, attr: &str) 
 /// contributes nothing — it keeps the pre-existing unpaintable-filter
 /// behavior, never a half-painted diagram.
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn resolve_slide_diagrams(
     tree: &ShapeTree,
     package: &Package,
@@ -352,6 +408,7 @@ pub fn resolve_slide_diagrams(
     xml_limits: &XmlLimits,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
+    theme_raw: Option<&RawTree>,
 ) -> Vec<(ObjectId, Vec<ResolvedDiagramShape>)> {
     slide_diagram_frames(tree)
         .into_iter()
@@ -376,6 +433,7 @@ pub fn resolve_slide_diagrams(
                     frame_id,
                     clr_map,
                     scheme,
+                    theme_raw,
                 );
                 return match synthesized {
                     Some(s) if !s.is_empty() => Some((frame_id, s)),
@@ -394,6 +452,7 @@ pub fn resolve_slide_diagrams(
                         .prst
                         .as_deref()
                         .map_or(PathKind::Rect, |p| preset_name_kind(p, "")),
+                    custom_path: None,
                     fill: s
                         .fill_scheme
                         .as_deref()
@@ -447,6 +506,9 @@ pub fn resolve_slide_diagrams(
                     text_box_emu: s.text_box_emu,
                     text_insets: s.text_insets,
                     paragraphs: s.paragraphs,
+                    // See the field's own doc comment: a drawing part's
+                    // `a:ln@w` stays unread, so this path is unchanged.
+                    line_width_emu: None,
                 })
                 .collect();
             Some((frame_id, resolved))
@@ -473,6 +535,7 @@ fn synthesize_from_layout_definition(
     frame_id: ObjectId,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
+    theme_raw: Option<&RawTree>,
 ) -> Option<Vec<ResolvedDiagramShape>> {
     let bag = diagram_frame_bag(&tree.shapes, frame_id)?;
     let ext = diagram_frame_ext_emu(&tree.shapes, frame_id)?;
@@ -500,6 +563,7 @@ fn synthesize_from_layout_definition(
         ext,
         clr_map,
         scheme,
+        theme_raw,
     ))
 }
 
@@ -929,6 +993,9 @@ pub(crate) fn read_txbody_paragraphs(
             align,
             line_spacing_pct1000,
             runs,
+            // The drawing part's own `a:buChar`/`marL`/`indent` stay
+            // unread here -- see `DiagramParagraph::bullet`.
+            bullet: None,
         });
     }
     paragraphs
