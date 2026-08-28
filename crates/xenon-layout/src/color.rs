@@ -74,9 +74,16 @@
 //! Net: this module follows B.7's literal text for both ops, and the
 //! real-corpus evidence is what *confirms* it rather than what overrides
 //! it. [`linearize_fx`]/[`delinearize_fx`] are in `tint`'s, `shade`'s,
-//! `Gamma`/`InvGamma`'s and [`lerp_srgb8_linear_light`]'s paths (the last
-//! being gradient-stop interpolation, a separate, still
-//! not-independently-verified question -- see that function's own doc).
+//! and `Gamma`/`InvGamma`'s paths.
+//!
+//! **Gradient-stop interpolation is NOT in that set, and that is a
+//! measured result, not an oversight.** B.7's "one space decision governs
+//! both" framing does not survive contact with real PowerPoint: `tint`/
+//! `shade` are linear-light (above), gradient stops are plain
+//! gamma-space sRGB. [`lerp_srgb8_gamma`]'s own doc comment carries the
+//! PowerPoint-COM measurement that settles it (mean abs error 0.54 vs
+//! 8.85 over a 605-sample real background ramp) and what it implies for
+//! spec05.tex's own gradient worked example.
 //!
 //! **Known further gap, deliberately not chased here:** whether real
 //! PowerPoint's `satMod` expects its *input* in gamma or linear space when
@@ -544,28 +551,62 @@ pub fn apply_color_transforms(base: (u8, u8, u8), ops: &[ColorTransformOp]) -> R
     }
 }
 
-/// spec05.tex's own gradient worked example, as a pure function: two
-/// sRGB8 endpoint colors, decoded to linear light
-/// ([`linearize_fx`]), linearly interpolated at parameter `t_fx` (Q16.16,
-/// clamped to `[0, FX_ONE]`), and re-encoded ([`delinearize_fx`]) --
-/// reusing the exact same LUT-based pair [`apply_color_transforms`]'s own
-/// `tint`/`shade` ops already lean on ("`\spike`, same registry as the
-/// tint/shade space -- one space decision governs both", per the spec's
-/// own gradient section). `t_fx = 0` returns `a` exactly, `t_fx = FX_ONE`
-/// returns `b` exactly (both endpoints round-trip losslessly through
-/// linearize/delinearize, pinned by
-/// [`tests::lerp_endpoints_are_exact`]).
+/// Interpolate between two sRGB8 gradient-stop colors at parameter
+/// `t_fx` (Q16.16, clamped to `[0, FX_ONE]`) **in gamma-encoded sRGB**,
+/// i.e. straight on the 8-bit channel values, no linearize/delinearize
+/// round trip. `t_fx = 0` returns `a` exactly, `t_fx = FX_ONE` returns
+/// `b` exactly (pinned by [`tests::lerp_endpoints_are_exact`]).
+///
+/// **This resolves the `\spike` this module's own top doc comment left
+/// open ("gradient-stop interpolation, a separate, still
+/// not-independently-verified question"), and it resolves it AGAINST the
+/// space `tint`/`shade` use.** B.7's "one space decision governs both"
+/// framing turns out not to hold: `tint`/`shade` are linear-light (that
+/// stands, measured), gradient stops are not.
+///
+/// **The measurement** (real PowerPoint 16.0 COM export, not this
+/// engine's own output and not LibreOffice's): `Test_Examples/pptx/
+/// lo_oox_Scene3d_cropped_image.pptx`'s slideMaster1 background is a
+/// four-stop `a:gradFill` (`pos` 0 / 51000 / 62000 / 100000,
+/// `a:lin ang="5400000"` — a pure top-to-bottom ramp, so every one of
+/// the 605 rows of the exported PNG is one gradient sample at a known
+/// `pos`). Taking the four stop colors from the export itself at those
+/// four rows and predicting all 605 rows both ways:
+///
+/// | interpolation space | mean abs err vs PowerPoint | max |
+/// |---|---|---|
+/// | gamma sRGB (this function) | **0.54** | **1.89** |
+/// | linear light (what this was) | 8.85 | 29.50 |
+///
+/// 0.54 is at the level of the export's own 8-bit quantisation; 29.50 is
+/// a visible band. LibreOffice Impress renders that same background to
+/// within 0.51 mean of PowerPoint, independently agreeing.
+///
+/// **This also vindicates spec05.tex's worked example, which an earlier
+/// revision of this module overrode.** The spec states the midpoint of
+/// stops `4472C4`/`FFFFFF` is "`A6B9E2`-class"; the linear-light
+/// computation gives `C0C9E4`, and the override reasoned that the
+/// recomputed formula beat an unreconciled illustration. But `A6B9E2`'s
+/// green and blue are *exactly* the gamma-space average
+/// (`(0x72+0xFF)/2 = 0xB9`, `(0xC4+0xFF)/2 = 0xE2`) and red is `0xA2` by
+/// that same average — two channels exact, one a nibble off in the
+/// spec's own prose. The arithmetic in that override was right; the
+/// space it was performed in was not. See
+/// [`tests::lerp_gradient_midpoint_is_the_gamma_space_average`].
+///
+/// Rounding is [`round_emu`]'s half-away-from-zero, per channel, one
+/// rounding site — so the result stays exactly symmetric under swapping
+/// the endpoints and complementing `t_fx`
+/// ([`tests::lerp_is_symmetric_under_endpoint_swap`]).
 #[must_use]
-pub fn lerp_srgb8_linear_light(a: (u8, u8, u8), b: (u8, u8, u8), t_fx: i64) -> (u8, u8, u8) {
+pub fn lerp_srgb8_gamma(a: (u8, u8, u8), b: (u8, u8, u8), t_fx: i64) -> (u8, u8, u8) {
     let t_fx = clamp_fx(t_fx);
     let mix = |ca: u8, cb: u8| -> u8 {
-        let lin_a = linearize_fx(gamma8_to_fx(i64::from(ca)));
-        let lin_b = linearize_fx(gamma8_to_fx(i64::from(cb)));
-        let mixed = round_emu(
-            i128::from(lin_a) * i128::from(FX_ONE - t_fx) + i128::from(lin_b) * i128::from(t_fx),
+        round_emu(
+            i128::from(ca) * i128::from(FX_ONE - t_fx) + i128::from(cb) * i128::from(t_fx),
             i128::from(FX_ONE),
-        );
-        fx_to_gamma8(delinearize_fx(clamp_fx(mixed)))
+        )
+        .clamp(0, 255) as u8
     };
     (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
 }
@@ -590,7 +631,7 @@ pub struct ResolvedGradientStop {
 /// full `[0, 100000]` `pos` range (plus one spliced-in coincident pair
 /// per authored hard step -- see the dedicated paragraph below), each
 /// sample's color computed via
-/// [`lerp_srgb8_linear_light`] between its bracketing pair of authored
+/// [`lerp_srgb8_gamma`] between its bracketing pair of authored
 /// stops (a position at or beyond an end stop clamps to that stop's own
 /// color -- `ST_Percentage` gradient stops are not required to span the
 /// full range). Alpha interpolates as plain linear percent, the same
@@ -795,7 +836,7 @@ fn sample_gradient_at(stops: &[ResolvedGradientStop], pos: u32) -> ResolvedGradi
     }
     let span = i128::from(b.pos - a.pos);
     let t_fx = round_emu(i128::from(pos - a.pos) * i128::from(FX_ONE), span);
-    let (r, g, bl) = lerp_srgb8_linear_light(
+    let (r, g, bl) = lerp_srgb8_gamma(
         (a.color.r, a.color.g, a.color.b),
         (b.color.r, b.color.g, b.color.b),
         t_fx,
@@ -1106,48 +1147,83 @@ mod tests {
         }
     }
 
-    // ------------------------------------------- lerp_srgb8_linear_light
+    // -------------------------------------------------- lerp_srgb8_gamma
 
     #[test]
     fn lerp_endpoints_are_exact() {
         let a = (0x44, 0x72, 0xC4);
         let b = (0xFF, 0xFF, 0xFF);
-        assert_eq!(lerp_srgb8_linear_light(a, b, 0), a);
-        assert_eq!(lerp_srgb8_linear_light(a, b, FX_ONE), b);
+        assert_eq!(lerp_srgb8_gamma(a, b, 0), a);
+        assert_eq!(lerp_srgb8_gamma(a, b, FX_ONE), b);
+    }
+
+    /// The gradient ramp real PowerPoint drew, sampled straight off its
+    /// own COM export of `Test_Examples/pptx/
+    /// lo_oox_Scene3d_cropped_image.pptx` — the fixture whose slideMaster
+    /// background is a four-stop top-to-bottom `a:gradFill`, so each row
+    /// of the 605-row export is one gradient sample at a known `pos`.
+    ///
+    /// The four stop colours here are PowerPoint's own exported pixels at
+    /// the four authored `pos` values (0 / 51000 / 62000 / 100000), and
+    /// the expected mid-segment colours are PowerPoint's own exported
+    /// pixels at those rows — **not** this engine's output and not
+    /// LibreOffice's. Tolerance 2/255 covers the half-row sampling error
+    /// in reading a stop colour off a rasterised ramp.
+    ///
+    /// Under the linear-light interpolation this module used before, the
+    /// third sample came out 178 instead of 159 — a 19/255 miss, and the
+    /// reason this fixture's whole background was off.
+    #[test]
+    fn lerp_matches_real_powerpoints_own_background_ramp() {
+        // (pos_lo, colour_lo, pos_hi, colour_hi, pos_sample, expected)
+        let cases: &[(u32, (u8, u8, u8), u32, (u8, u8, u8), u32, (u8, u8, u8))] = &[
+            (0, (171, 192, 228), 51_000, (246, 248, 252), 13_200, (191, 207, 234)),
+            (0, (171, 192, 228), 51_000, (246, 248, 252), 33_100, (220, 228, 244)),
+            (62_000, (222, 237, 212), 100_000, (84, 130, 54), 79_500, (159, 188, 140)),
+            (62_000, (222, 237, 212), 100_000, (84, 130, 54), 92_700, (111, 151, 84)),
+        ];
+        for &(p0, c0, p1, c1, p, want) in cases {
+            let t_fx = round_emu(i128::from(p - p0) * i128::from(FX_ONE), i128::from(p1 - p0));
+            let got = lerp_srgb8_gamma(c0, c1, t_fx);
+            let d = [
+                i32::from(got.0) - i32::from(want.0),
+                i32::from(got.1) - i32::from(want.1),
+                i32::from(got.2) - i32::from(want.2),
+            ];
+            assert!(
+                d.iter().all(|v| v.abs() <= 2),
+                "pos {p}: got {got:?}, PowerPoint has {want:?} (delta {d:?})"
+            );
+        }
     }
 
     /// spec05.tex's own gradient worked example: `a:gradFill` stops
-    /// `srgbClr 4472C4` (pos 0) and `srgbClr FFFFFF` (pos 100000), sampled
-    /// at `t=50000` (the midpoint) -- the spec states the result is
-    /// "`A6B9E2`-class values (exact integer output pinned in the
-    /// gradient vector table; the hex here is illustrative of magnitude,
-    /// the vector table is normative)", but no such vector table actually
-    /// exists anywhere in this repo's spec sources (confirmed by grep
-    /// across `specs/*.tex` before writing this test). This module's own
-    /// `linearize_fx`/`delinearize_fx` pair (the same LUT `tint`/`shade`
-    /// already use, per B.7's literal linearize/lerp/delinearize
-    /// formulas) deterministically computes `C0C9E4`, not `A6B9E2` --
-    /// **and the discrepancy is explained, not just noted**: `A6B9E2`'s
-    /// own green/blue channels (`B9`, `E2`) are *exactly* what a naive
-    /// **gamma-space** average produces (`(0x72+0xFF)/2 = 0xB9`,
-    /// `(0xC4+0xFF)/2 = 0xE2`, both exact; red is `0xA2` by the same
-    /// naive average, one nibble off the spec's stated `0xA6`, plausibly
-    /// a rounding-tiebreak variant of the same naive computation) -- the
-    /// identical pattern this module's own top doc comment's flag (j)
-    /// already documents for three `tint`/`shade`/`lumMod` vector-table
-    /// rows: a spec-stated "linear-space" result that is actually
-    /// reproducible by a naive gamma-space blend instead. Per that same
-    /// established precedent (follow the verified math over an
-    /// unreconciled spec illustration), this test pins the independently
-    /// cross-checked value (a from-scratch PowerShell/IEEE-754-double
-    /// reimplementation of the identical literal B.7 formulas agrees):
-    /// `C0C9E4`.
+    /// `srgbClr 4472C4` (pos 0) and `srgbClr FFFFFF` (pos 100000),
+    /// sampled at `t=50000`. The spec states the result is "`A6B9E2`-
+    /// class values (exact integer output pinned in the gradient vector
+    /// table; the hex here is illustrative of magnitude, the vector
+    /// table is normative)", and no such vector table exists anywhere in
+    /// this repo's spec sources (confirmed by grep across `specs/*.tex`).
+    ///
+    /// An earlier revision of this module pinned `C0C9E4` here instead --
+    /// the value B.7's literal linearize/lerp/delinearize formulas give
+    /// -- reasoning that recomputed math beats an unreconciled
+    /// illustration. That reasoning had the arithmetic right and the
+    /// *space* wrong. `A6B9E2`'s green and blue are exactly the
+    /// gamma-space average (`(0x72+0xFF)/2 = 0xB9`, `(0xC4+0xFF)/2 =
+    /// 0xE2`), red is `0xA2` by that same average (the spec's `0xA6` is
+    /// one nibble off its own two exact channels), and real PowerPoint's
+    /// own gradient ramps are gamma-space to within 0.54/255 -- see
+    /// [`lerp_gradient_midpoint_is_the_gamma_space_average`]'s sibling
+    /// [`lerp_matches_real_powerpoints_own_background_ramp`] for the
+    /// measurement. So the illustration was substantially right and this
+    /// test now pins what both it and PowerPoint agree on.
     #[test]
-    fn lerp_matches_spec05_gradient_worked_example_at_the_midpoint() {
+    fn lerp_gradient_midpoint_is_the_gamma_space_average() {
         let a = (0x44, 0x72, 0xC4);
         let b = (0xFF, 0xFF, 0xFF);
-        let mid = lerp_srgb8_linear_light(a, b, FX_ONE / 2);
-        assert_eq!(format!("{:02X}{:02X}{:02X}", mid.0, mid.1, mid.2), "C0C9E4");
+        let mid = lerp_srgb8_gamma(a, b, FX_ONE / 2);
+        assert_eq!(format!("{:02X}{:02X}{:02X}", mid.0, mid.1, mid.2), "A2B9E2");
     }
 
     #[test]
@@ -1156,8 +1232,8 @@ mod tests {
         let b = (0xE0, 0x20, 0x05);
         let t = FX_ONE / 3;
         assert_eq!(
-            lerp_srgb8_linear_light(a, b, t),
-            lerp_srgb8_linear_light(b, a, FX_ONE - t)
+            lerp_srgb8_gamma(a, b, t),
+            lerp_srgb8_gamma(b, a, FX_ONE - t)
         );
     }
 
@@ -1166,7 +1242,7 @@ mod tests {
         let mut prev = (0u8, 0u8, 0u8);
         for step in 0..=16 {
             let t = FX_ONE * step / 16;
-            let c = lerp_srgb8_linear_light((0, 0, 0), (255, 255, 255), t);
+            let c = lerp_srgb8_gamma((0, 0, 0), (255, 255, 255), t);
             assert!(c.0 >= prev.0, "step {step}: {c:?} regressed from {prev:?}");
             prev = c;
         }
@@ -1197,12 +1273,12 @@ mod tests {
     fn densify_midpoint_matches_the_gradient_worked_example() {
         let stops = [stop(0, 0x44, 0x72, 0xC4), stop(100_000, 0xFF, 0xFF, 0xFF)];
         // steps=2 puts one sample exactly at pos=50000, the spec's own
-        // worked-example midpoint -- must match lerp_srgb8_linear_light
-        // called directly at t=FX_ONE/2 (the two-stop, single-segment
-        // case makes this an exact cross-check, not just a sanity bound).
+        // worked-example midpoint -- must match lerp_srgb8_gamma called
+        // directly at t=FX_ONE/2 (the two-stop, single-segment case makes
+        // this an exact cross-check, not just a sanity bound).
         let dense = densify_gradient_stops(&stops, 2);
         assert_eq!(dense[1].pos, 50_000);
-        assert_eq!(hex(dense[1].color), "C0C9E4");
+        assert_eq!(hex(dense[1].color), "A2B9E2");
     }
 
     #[test]
