@@ -3211,9 +3211,17 @@ fn wrap_diagram_paragraph(
     }
     let mut lines: Vec<String> = Vec::new();
     let mut current = String::new();
+    // `first` rather than `current.is_empty()`: a label whose text begins
+    // with a space splits into an empty first token, and testing the
+    // accumulator for emptiness would silently swallow that space instead
+    // of keeping it as this line's own first token. Nothing here trims --
+    // a run of several spaces survives as several, because each split
+    // token is rejoined with exactly the one separator it was split on.
+    let mut first = true;
     for word in text.split(' ') {
-        if current.is_empty() {
+        if first {
             current.push_str(word);
+            first = false;
             continue;
         }
         let mut candidate = current.clone();
