@@ -177,9 +177,13 @@ pub fn respond(
 ) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
+        // `/api/verify/result` polled before its job finished.
+        202 => "Accepted",
         400 => "Bad Request",
         404 => "Not Found",
         500 => "Internal Server Error",
+        // The accept loop's connection-thread cap (see `crate::serve_on`).
+        503 => "Service Unavailable",
         _ => "Unknown",
     };
     let head = format!(

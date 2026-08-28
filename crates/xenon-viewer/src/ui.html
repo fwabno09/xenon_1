@@ -10,14 +10,22 @@
   loopback listener that rendered it. The only network calls are same-origin
   fetches to /api/*.
 
-  VV-INV-1: every slide image below is an <img> whose src is /api/slide,
-  i.e. Engine::render_png bytes. This page contains no drawing code -- no
-  canvas rasterization, no SVG slide reconstruction, nothing that could
-  become a second rendering implementation.
+  VV-INV-1: every slide image below is an <img> whose src is a blob of
+  /api/slide bytes, i.e. Engine::render_png output. This page contains no
+  drawing code -- no rasterization, no SVG slide reconstruction, nothing that
+  could become a second rendering implementation.
 
-  Engine-derived strings (file paths, diagnostic messages, E_* text) are
-  written with textContent, never innerHTML, so a hostile deck cannot inject
-  markup through a shape name or a diagnostic payload.
+  VV-INV-3: the report arrives whole and verbatim. `reportText` below holds
+  the exact response body; `report` is JSON.parse of it and is NEVER mutated.
+  Filtering, grouping and virtualization are all computed as *indices into*
+  report.diagnostics, so no display decision can remove a diagnostic from the
+  data. `window.__xenonReportSelfCheck()` proves that at runtime by counting
+  which indices the display model reaches.
+
+  Engine-derived strings (file paths, diagnostic messages, class names, E_*
+  text) are written with textContent or set as attribute values, never as
+  markup, so a hostile deck cannot inject anything through a shape name or a
+  diagnostic payload.
 -->
 <style>
   :root {
@@ -31,6 +39,12 @@
     --err: #ff6b6b;
     --warn: #ffb454;
     --info: #6fd3a0;
+    /* Uniform row heights are what make a virtualized list's arithmetic
+       exact: row i is always at i * ROW, so the window can be computed from
+       scrollTop without measuring anything. Kept in sync with ROW_H in the
+       script below. */
+    --row: 64px;
+    --row-box: 57px;
   }
   * { box-sizing: border-box; }
   html, body { height: 100%; margin: 0; }
@@ -62,22 +76,29 @@
   button:disabled { opacity: .45; cursor: default; }
   button.primary { background: var(--accent); border-color: var(--accent); color: #0b1220; font-weight: 600; }
   button.primary:hover:not(:disabled) { background: #74adff; }
+  button.danger { border-color: var(--err); color: var(--err); }
 
   main { flex: 1; display: flex; min-height: 0; }
 
+  /* --- Slide strip (virtualized, VV-REQ-10) ------------------------------ */
   #strip {
-    width: 172px; flex: none; overflow-y: auto; padding: 10px;
+    width: 172px; flex: none; overflow-y: auto; padding: 0;
     background: var(--panel); border-right: 1px solid var(--line);
+    position: relative;
   }
+  #stripSpacer { position: relative; }
+  #stripWin { position: absolute; top: 0; left: 0; right: 0; }
   .thumb {
-    width: 100%; margin-bottom: 10px; cursor: pointer;
+    width: calc(100% - 20px); margin: 0 10px 10px; cursor: pointer;
     border: 2px solid transparent; border-radius: 5px;
-    background: var(--panel-2); padding: 0; display: block;
+    background: var(--panel-2); padding: 0; display: block; overflow: hidden;
   }
   .thumb[aria-current="true"] { border-color: var(--accent); }
+  .thumb .box { display: flex; align-items: center; justify-content: center; overflow: hidden; }
   .thumb img { width: 100%; display: block; border-radius: 3px; }
-  .thumb .n { font-size: 11px; color: var(--ink-dim); padding: 3px 0; text-align: center; }
-  .thumb .failed { font-size: 11px; color: var(--err); padding: 14px 6px; text-align: center; }
+  .thumb .n { font-size: 11px; color: var(--ink-dim); padding: 2px 0; text-align: center; }
+  .thumb .failed { font-size: 11px; color: var(--err); text-align: center; padding: 0 6px; }
+  .thumb .pending { font-size: 11px; color: var(--ink-dim); }
 
   #stage {
     flex: 1; min-width: 0; display: flex; flex-direction: column;
@@ -90,9 +111,7 @@
     background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
     font: 12px ui-monospace, Consolas, monospace; color: var(--ink); text-align: left;
   }
-  #nav {
-    display: flex; align-items: center; gap: 14px; margin-top: 14px; flex: none;
-  }
+  #nav { display: flex; align-items: center; gap: 14px; margin-top: 14px; flex: none; }
   #nav[hidden] { display: none; }
   #nav button {
     width: 44px; height: 36px; font-size: 15px; line-height: 1;
@@ -109,34 +128,73 @@
     white-space: pre-wrap; word-break: break-word;
   }
 
+  /* --- Report panel ------------------------------------------------------ */
   #report {
-    width: 380px; flex: none; display: flex; flex-direction: column;
+    width: 400px; flex: none; display: flex; flex-direction: column; min-height: 0;
     background: var(--panel); border-left: 1px solid var(--line);
   }
   /* `display:flex` above outranks the `hidden` attribute's own UA rule, so
      the panel would show (empty) before Verify was ever pressed. Restore
-     the attribute's meaning explicitly. Same for the main slide <img>. */
-  #report[hidden], #slide[hidden] { display: none; }
+     the attribute's meaning explicitly, here and for every other element
+     this page toggles with `hidden`. */
+  #report[hidden], #slide[hidden], #verifyBox[hidden],
+  #filters[hidden], #diagsView[hidden], #checkBanner[hidden] { display: none; }
   #report header { background: none; border: none; border-bottom: 1px solid var(--line); }
+
+  #verifyBox { padding: 10px 12px; border-bottom: 1px solid var(--line); }
+  #verifyBar {
+    height: 4px; border-radius: 2px; background: var(--panel-2);
+    overflow: hidden; margin-bottom: 8px;
+  }
+  #verifyBar > div {
+    height: 100%; width: 34%; border-radius: 2px; background: var(--accent);
+    animation: sweep 1.15s ease-in-out infinite;
+  }
+  /* Indeterminate on purpose: the engine gives verify no intermediate
+     progress signal, so a bar that pretended to fill would be inventing a
+     number. This one only says "the page is alive"; the line under it says
+     what the *server* said. */
+  @keyframes sweep { 0% { margin-left: -34%; } 100% { margin-left: 100%; } }
+  #verifyLine { font-size: 12.5px; }
+  #verifyNote { font-size: 11.5px; color: var(--ink-dim); margin-top: 5px; }
+  #cancelBtn { margin-top: 9px; padding: 4px 10px; font-size: 12px; }
+
   #filters { display: flex; gap: 6px; padding: 8px 12px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
   #filters button { padding: 4px 9px; font-size: 12px; }
   #filters button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #0b1220; }
-  #diags { flex: 1; overflow-y: auto; padding: 8px; margin: 0; list-style: none; }
-  .diag {
-    padding: 9px 10px; margin-bottom: 7px; border-radius: 6px; cursor: pointer;
+
+  #diagsView { flex: 1; overflow-y: auto; min-height: 0; position: relative; }
+  #diagsSpacer { position: relative; }
+  #diags { position: absolute; top: 0; left: 0; right: 0; margin: 0; padding: 0 8px; list-style: none; }
+  .diag, .grp {
+    height: var(--row-box); margin: 0 0 7px; padding: 8px 10px;
+    border-radius: 6px; cursor: pointer; overflow: hidden;
     background: var(--panel-2); border-left: 3px solid var(--ink-dim);
   }
-  .diag:hover { background: #2b303a; }
+  .diag:hover, .grp:hover { background: #2b303a; }
+  .diag:focus-visible, .grp:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
   .diag.error { border-left-color: var(--err); }
   .diag.warning { border-left-color: var(--warn); }
   .diag.info { border-left-color: var(--info); }
-  .diag .top { display: flex; gap: 7px; align-items: center; font-size: 11px; color: var(--ink-dim); }
-  .diag .sev { font-weight: 700; text-transform: uppercase; letter-spacing: .4px; }
+  .grp { border-left-color: var(--accent); background: #1f2530; }
+  .diag.nested { margin-left: 14px; }
+  .diag .top, .grp .top { display: flex; gap: 7px; align-items: center; font-size: 11px; color: var(--ink-dim); }
+  .diag .sev, .grp .sev { font-weight: 700; text-transform: uppercase; letter-spacing: .4px; }
   .diag.error .sev { color: var(--err); }
   .diag.warning .sev { color: var(--warn); }
   .diag.info .sev { color: var(--info); }
-  .diag .msg { margin-top: 4px; font-size: 12.5px; word-break: break-word; }
-  #reportNote { padding: 14px 12px; color: var(--ink-dim); font-size: 12.5px; }
+  .grp .sev { color: var(--accent); }
+  .diag .msg, .grp .msg {
+    margin-top: 3px; font-size: 12.5px; word-break: break-word;
+    display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+    line-clamp: 2; overflow: hidden;
+  }
+  #reportNote { padding: 10px 12px; color: var(--ink-dim); font-size: 12px; border-top: 1px solid var(--line); }
+  #reportNote div { margin-top: 4px; }
+  #checkBanner {
+    margin: 8px 12px; padding: 8px 10px; border-radius: 6px;
+    background: #3a1c1c; border: 1px solid var(--err); color: var(--err); font-size: 12px;
+  }
 
   footer {
     flex: none; padding: 7px 14px; font-size: 11.5px; color: var(--ink-dim);
@@ -162,7 +220,7 @@
 </header>
 
 <main>
-  <nav id="strip" aria-label="Slides"></nav>
+  <nav id="strip" aria-label="Slides"><div id="stripSpacer"><div id="stripWin"></div></div></nav>
 
   <section id="stage">
     <div id="empty">
@@ -178,20 +236,36 @@
          keybinding is not. -->
     <div id="nav" hidden>
       <button id="prevBtn" aria-label="Previous slide" title="Previous slide (Left arrow)">&#9664;</button>
-      <span id="counter" aria-live="polite">–</span>
+      <span id="counter" aria-live="polite">-</span>
       <button id="nextBtn" aria-label="Next slide" title="Next slide (Right arrow)">&#9654;</button>
     </div>
   </section>
 
   <aside id="report" hidden>
     <header><h1>Report</h1></header>
-    <div id="filters">
+
+    <div id="verifyBox" hidden>
+      <div id="verifyBar" aria-hidden="true"><div></div></div>
+      <div id="verifyLine" role="status" aria-live="polite"></div>
+      <div id="verifyNote"></div>
+      <button id="cancelBtn" class="danger">Cancel verify</button>
+    </div>
+
+    <div id="checkBanner" role="alert" hidden></div>
+
+    <div id="filters" hidden>
       <button data-sev="all" aria-pressed="true">All</button>
       <button data-sev="error" aria-pressed="false">Errors</button>
       <button data-sev="warning" aria-pressed="false">Warnings</button>
       <button data-sev="info" aria-pressed="false">Info</button>
     </div>
-    <ul id="diags"></ul>
+
+    <div id="diagsView" hidden>
+      <div id="diagsSpacer">
+        <ul id="diags" role="listbox" aria-label="Diagnostics"></ul>
+      </div>
+    </div>
+
     <div id="reportNote"></div>
   </aside>
 </main>
@@ -201,7 +275,9 @@
   <span class="sp"></span>
   <span><kbd>←</kbd><kbd>→</kbd> slide</span>
   <span><kbd>Home</kbd><kbd>End</kbd> first/last</span>
-  <span id="scope">first slice: open · navigate · verify (no overlays / export / compare yet)</span>
+  <span><kbd>v</kbd> verify</span>
+  <span><kbd>Esc</kbd> cancel</span>
+  <span id="scope">first slice: open · navigate · polled verify · virtualized strip and report list — still no overlay drawing, no report export, no before/after compare</span>
 </footer>
 
 <script>
@@ -214,14 +290,51 @@
 let slideCount = 0;
 let current = 0;
 let filter = "all";
+
+// VV-INV-3's client half. `reportText` is the response body exactly as it
+// came off the socket -- the bytes an export would write, untouched by any
+// display decision. `report` is JSON.parse of it and is treated as
+// immutable: nothing below ever assigns into it or into its diagnostics.
+let reportText = "";
 let report = null;
+
+// The display model: an array of rows, each of which is either one
+// diagnostic (by index into report.diagnostics) or one collapsed group (by
+// the list of indices it stands for). Indices, never copies -- which is what
+// makes "no diagnostic is ever dropped" a structural property rather than a
+// promise.
+let rows = [];
+const expanded = new Set();
+
+// VV-REQ-7: "grouping collapses classes > 50 per slide behind a count
+// expander". The group key is (slide, class); a partition strictly larger
+// than this collapses to one row.
+const GROUP_THRESHOLD = 50;
+// Keep in sync with --row / --row-box in the stylesheet above.
+const ROW_H = 64;
+const OVERSCAN = 6;
+
+// VV-REQ-10: "thumbnails requested lazily at <= 4 concurrent". The engine
+// takes `&mut self`, so the server serializes render calls anyway; an
+// unbounded fan-out would just pile requests behind each other and starve
+// the main view. SPEC-09 lists thumbnail cache eviction as an open question,
+// so nothing is evicted here -- the cache is dropped whole when a new deck
+// is opened.
+const THUMB_CONCURRENCY = 4;
+const thumbCache = new Map();
+const thumbQueue = [];
+const thumbInFlight = new Set();
+let thumbActive = 0;
+let thumbH = 128;
+let slideCx = 9144000;
+let slideCy = 6858000;
 
 const $ = (id) => document.getElementById(id);
 const statusEl = $("status");
 
 function setStatus(text) { statusEl.textContent = text; }
 
-// Engine-derived text ALWAYS goes through this, never innerHTML.
+// Engine-derived text ALWAYS goes through this, never markup.
 function textNode(tag, cls, text) {
   const el = document.createElement(tag);
   if (cls) el.className = cls;
@@ -238,32 +351,43 @@ async function refreshDeck() {
   applyDeck(state);
 }
 
+function dropThumbs() {
+  for (const url of thumbCache.values()) URL.revokeObjectURL(url);
+  thumbCache.clear();
+  thumbQueue.length = 0;
+  thumbInFlight.clear();
+}
+
 function applyDeck(state) {
+  dropThumbs();
   if (!state.open) {
     slideCount = 0;
     $("empty").hidden = false;
     $("slide").hidden = true;
     $("verifyBtn").disabled = true;
-    $("strip").replaceChildren();
+    $("stripWin").replaceChildren();
+    $("stripSpacer").style.height = "0px";
     setStatus("no deck open");
     return;
   }
   slideCount = state.slide_count;
   current = 0;
+  slideCx = state.slide_cx_emu > 0 ? state.slide_cx_emu : 9144000;
+  slideCy = state.slide_cy_emu > 0 ? state.slide_cy_emu : 6858000;
   $("path").value = state.path;
   $("empty").hidden = true;
   $("verifyBtn").disabled = false;
-  $("nav").hidden = false;
-  buildStrip();
+  measureThumb();
+  paintStrip();
   showSlide(0);
   setStatus(`${state.slide_count} slide${state.slide_count === 1 ? "" : "s"}`);
-  // **The reason arrow keys used to appear dead after opening a deck.**
-  // The global keydown handler ignores events whose target is an <input>
-  // (so typing a path does not page through slides), and opening a deck
-  // from the path box leaves focus sitting in that box -- so every
-  // subsequent arrow key was swallowed and nothing moved. Hand focus back
-  // to the document so the keyboard works immediately after an open,
-  // which is exactly when a user first reaches for it.
+  $("nav").hidden = false;
+  // **The reason arrow keys appeared dead after opening a deck.** The
+  // global keydown handler ignores events whose target is an <input> (so
+  // typing a path does not page through slides), and opening from the path
+  // box leaves focus sitting in that box -- so every subsequent arrow key
+  // was swallowed and nothing moved. Hand focus back to the document, which
+  // is exactly when a user first reaches for the keyboard.
   $("path").blur();
 }
 
@@ -282,9 +406,18 @@ async function openDeck() {
       $("empty").replaceChildren(textNode("div", null, data.error || "open failed"));
       $("slide").hidden = true;
       $("report").hidden = true;
-      $("strip").replaceChildren();
+      dropThumbs();
+      $("stripWin").replaceChildren();
+      // The spacer is what gives the virtualized strip its scroll height, so
+      // clearing the rows without clearing it would leave a tall empty
+      // scroll area behind.
+      $("stripSpacer").style.height = "0px";
       return;
     }
+    report = null;
+    reportText = "";
+    rows = [];
+    expanded.clear();
     $("report").hidden = true;
     applyDeck(data);
   } catch (e) {
@@ -295,41 +428,146 @@ async function openDeck() {
 }
 
 // ---------------------------------------------------------------------------
-// Slide strip + main view. Every image src is /api/slide -> engine PNG bytes.
+// Slide strip: virtualized (VV-REQ-10 "slide strip virtualized"), with the
+// thumbnail fan-out capped at four in flight.
+//
+// The strip is a scroll container of uniform-height rows, so only the rows
+// intersecting the viewport (plus a small overscan) are ever in the DOM. A
+// 500-slide deck therefore costs ~10 buttons, not 500.
 // ---------------------------------------------------------------------------
-function buildStrip() {
+function measureThumb() {
+  const usable = Math.max(60, $("strip").clientWidth - 20 - 4);
+  // The image box is sized from the deck's OWN p:sldSz, reported by
+  // /api/deck from Engine::slide_size_emu -- not a guessed 16:9 -- so the
+  // reserved row height matches what the engine will actually return.
+  const imgH = Math.round(usable * (slideCy / slideCx));
+  thumbH = imgH + 18 + 10;
+}
+
+function paintStrip() {
   const strip = $("strip");
-  strip.replaceChildren();
-  for (let i = 0; i < slideCount; i++) {
-    const btn = document.createElement("button");
-    btn.className = "thumb";
-    btn.setAttribute("aria-current", i === current ? "true" : "false");
-    btn.dataset.n = String(i);
+  const win = $("stripWin");
+  $("stripSpacer").style.height = (slideCount * thumbH) + "px";
+  if (slideCount === 0) { win.replaceChildren(); return; }
 
-    const img = document.createElement("img");
-    img.loading = "lazy";
-    img.alt = `Slide ${i + 1}`;
-    img.src = `/api/slide?n=${i}&scale=0.28`;
-    img.addEventListener("error", () => {
-      img.remove();
-      btn.prepend(textNode("div", "failed", "render failed"));
-    });
+  const first = Math.max(0, Math.floor(strip.scrollTop / thumbH) - 3);
+  const last = Math.min(slideCount, Math.ceil((strip.scrollTop + strip.clientHeight) / thumbH) + 3);
+  win.style.transform = `translateY(${first * thumbH}px)`;
 
-    btn.append(img, textNode("div", "n", String(i + 1)));
-    btn.addEventListener("click", () => showSlide(i));
-    strip.append(btn);
+  const kids = [];
+  for (let i = first; i < last; i++) kids.push(makeThumb(i));
+  win.replaceChildren(...kids);
+  pumpThumbs();
+}
+
+function makeThumb(i) {
+  const btn = document.createElement("button");
+  btn.className = "thumb";
+  btn.style.height = (thumbH - 10) + "px";
+  btn.setAttribute("aria-current", i === current ? "true" : "false");
+  btn.dataset.n = String(i);
+
+  const box = textNode("div", "box");
+  box.style.height = (thumbH - 28) + "px";
+  const cached = thumbCache.get(i);
+  if (cached) box.append(thumbImage(cached, i));
+  else { box.append(textNode("div", "pending", "…")); requestThumb(i); }
+
+  btn.append(box, textNode("div", "n", String(i + 1)));
+  btn.addEventListener("click", () => showSlide(i));
+  return btn;
+}
+
+// VV-INV-1: the only thing that ever becomes an <img> src is a blob of
+// /api/slide bytes, which are Engine::render_png output verbatim.
+function thumbImage(url, i) {
+  const img = document.createElement("img");
+  img.src = url;
+  img.alt = `Slide ${i + 1}`;
+  return img;
+}
+
+function thumbButton(i) {
+  return $("stripWin").querySelector(`.thumb[data-n="${i}"]`);
+}
+
+function requestThumb(i) {
+  if (thumbCache.has(i) || thumbInFlight.has(i) || thumbQueue.includes(i)) return;
+  thumbQueue.push(i);
+  pumpThumbs();
+}
+
+function pumpThumbs() {
+  while (thumbActive < THUMB_CONCURRENCY && thumbQueue.length > 0) {
+    const i = thumbQueue.shift();
+    if (thumbCache.has(i) || thumbInFlight.has(i)) continue;
+    // SPEC-09's "cancel scroll-abandoned thumbnails": a slide that has
+    // scrolled out of the rendered window before its turn came up is
+    // dropped rather than paid for.
+    if (!thumbButton(i)) continue;
+
+    thumbActive++;
+    thumbInFlight.add(i);
+    fetch(`/api/slide?n=${i}&scale=0.28`)
+      .then(async (res) => {
+        if (!res.ok) throw new Error(await res.text());
+        const url = URL.createObjectURL(await res.blob());
+        thumbCache.set(i, url);
+        const box = thumbButton(i) && thumbButton(i).querySelector(".box");
+        if (box) box.replaceChildren(thumbImage(url, i));
+      })
+      .catch(() => {
+        const box = thumbButton(i) && thumbButton(i).querySelector(".box");
+        // Never a viewer-drawn substitute image -- that is the second
+        // rendering path VV-INV-1 forbids. Text, saying what happened.
+        if (box) box.replaceChildren(textNode("div", "failed", "render failed"));
+      })
+      .finally(() => { thumbActive--; thumbInFlight.delete(i); pumpThumbs(); });
   }
+}
+
+// ---------------------------------------------------------------------------
+// Main view
+//
+// A slide render is the *other* engine call that can take a visible amount of
+// time -- the engine is a single `&mut self`, so a render issued while a
+// verify (or four thumbnails) is in flight waits its turn. A static
+// "rendering…" would leave exactly the working-vs-hung ambiguity the verify
+// panel exists to abolish, so the wait is counted out loud. This is a
+// client-side elapsed timer and says so: unlike the verify poll it is not a
+// round trip to the server, because the server cannot answer a question
+// about the deck while it is holding the engine to render this slide.
+// ---------------------------------------------------------------------------
+let slideSeq = 0;
+let renderTicker = null;
+let renderTickerSeq = -1;
+
+function stopRenderTicker(seq) {
+  if (seq !== undefined && seq !== renderTickerSeq) return;
+  if (renderTicker !== null) { clearInterval(renderTicker); renderTicker = null; }
+}
+
+function startRenderTicker(seq, n, total) {
+  stopRenderTicker();
+  renderTickerSeq = seq;
+  const t0 = performance.now();
+  renderTicker = setInterval(() => {
+    const secs = ((performance.now() - t0) / 1000).toFixed(1);
+    setStatus(`slide ${n} / ${total} — rendering… ${secs}s waiting on the engine`);
+  }, 250);
 }
 
 async function showSlide(n) {
   if (slideCount === 0) return;
   current = Math.max(0, Math.min(n, slideCount - 1));
 
-  for (const b of document.querySelectorAll(".thumb")) {
-    b.setAttribute("aria-current", Number(b.dataset.n) === current ? "true" : "false");
+  const top = current * thumbH;
+  const strip = $("strip");
+  if (top < strip.scrollTop) strip.scrollTop = top;
+  else if (top + thumbH > strip.scrollTop + strip.clientHeight) {
+    strip.scrollTop = top + thumbH - strip.clientHeight;
   }
-  const active = document.querySelector('.thumb[aria-current="true"]');
-  if (active) active.scrollIntoView({ block: "nearest" });
+  paintStrip();
 
   $("counter").textContent = `${current + 1} / ${slideCount}`;
   $("prevBtn").disabled = current === 0;
@@ -342,8 +580,12 @@ async function showSlide(n) {
 
   // Fetched rather than assigned straight to img.src so a render error can
   // show the engine's real error-0.1 record instead of a broken-image icon.
+  const seq = ++slideSeq;
+  const t0 = performance.now();
+  startRenderTicker(seq, current + 1, slideCount);
   try {
     const res = await fetch(`/api/slide?n=${current}&scale=1`);
+    if (seq !== slideSeq) return;
     if (!res.ok) {
       const detail = await res.text();
       img.hidden = true;
@@ -353,86 +595,344 @@ async function showSlide(n) {
       return;
     }
     const blob = await res.blob();
+    if (seq !== slideSeq) return;
     if (img.dataset.url) URL.revokeObjectURL(img.dataset.url);
     const url = URL.createObjectURL(blob);
     img.dataset.url = url;
     img.src = url;
     img.alt = `Slide ${current + 1}`;
     img.hidden = false;
-    setStatus(`slide ${current + 1} / ${slideCount}`);
+    // VV-REQ-10's round-trip target is \pending in the spec ("measured
+    // Spike wk 12--13"), so this reports the real measurement rather than
+    // asserting a budget.
+    setStatus(`slide ${current + 1} / ${slideCount} — ${Math.round(performance.now() - t0)} ms round-trip`);
   } catch (e) {
     setStatus("render request failed: " + e);
+  } finally {
+    // Only this render's own ticker: a newer showSlide may already have
+    // superseded us and started its own.
+    stopRenderTicker(seq);
   }
 }
 
 // ---------------------------------------------------------------------------
-// Verify. VV-INV-3: the report arrives whole and is never re-scored here --
-// the severity buttons filter the DISPLAY only.
+// Verify: started on the server's worker thread and polled.
+//
+// The engine offers no intermediate progress signal for verify (its only
+// in-flight hook is the cancellation epoch), so this reports two true things
+// -- how long the call has been running, and that the server answered a
+// poll this instant -- and explicitly declines to show a percentage it would
+// have to invent.
 // ---------------------------------------------------------------------------
+const POLL_MS = 250;
+let verifyJob = null;
+let pollTimer = null;
+let pollsAnswered = 0;
+
+function verifyRunningUi(on) {
+  $("verifyBtn").disabled = on || slideCount === 0;
+  $("verifyBox").hidden = !on;
+  $("cancelBtn").disabled = false;
+}
+
+function stopPolling() {
+  if (pollTimer !== null) { clearInterval(pollTimer); pollTimer = null; }
+  verifyJob = null;
+}
+
 async function runVerify() {
+  if (verifyJob !== null) return;
+  $("report").hidden = false;
+  verifyRunningUi(true);
+  pollsAnswered = 0;
+  $("verifyLine").textContent = "verifying — starting the engine call…";
+  $("verifyNote").textContent =
+    "The engine reports no per-step progress for verify, so this is elapsed time plus a live " +
+    "server poll, not a percentage. Cancel is the engine's own cancellation epoch (E_CANCELLED).";
   setStatus("verifying…");
-  $("verifyBtn").disabled = true;
   try {
-    const res = await fetch("/api/verify");
-    const text = await res.text();
-    if (!res.ok) {
-      $("report").hidden = false;
-      $("diags").replaceChildren();
-      $("reportNote").textContent = text;
-      setStatus("verify failed");
+    const res = await fetch("/api/verify/start", { method: "POST" });
+    const started = await res.json();
+    if (!res.ok || typeof started.job !== "number") {
+      failVerify(started.error || "verify could not be started");
       return;
     }
-    report = JSON.parse(text);
-    $("report").hidden = false;
-    renderReport();
-    setStatus(`${(report.diagnostics || []).length} diagnostic(s)`);
+    verifyJob = started.job;
+    pollTimer = setInterval(pollVerify, POLL_MS);
+    pollVerify();
   } catch (e) {
-    setStatus("verify failed: " + e);
-  } finally {
-    $("verifyBtn").disabled = false;
+    failVerify("verify could not be started: " + e);
   }
 }
 
-function renderReport() {
-  const list = $("diags");
-  list.replaceChildren();
-  const all = report.diagnostics || [];
-  const shown = filter === "all" ? all : all.filter((d) => d.severity === filter);
+async function pollVerify() {
+  if (verifyJob === null) return;
+  const job = verifyJob;
+  try {
+    const res = await fetch(`/api/verify/status?job=${job}`);
+    const s = await res.json();
+    if (verifyJob !== job) return;
+    if (s.state === "running") {
+      pollsAnswered++;
+      const secs = (s.elapsed_ms / 1000).toFixed(1);
+      $("verifyLine").textContent =
+        `verifying — ${secs}s elapsed · server answered ${pollsAnswered} progress ` +
+        `poll${pollsAnswered === 1 ? "" : "s"}` +
+        (s.cancel_requested ? " · cancel requested, stopping at the next slide boundary" : "");
+      setStatus(`verifying… ${secs}s`);
+      return;
+    }
+    stopPolling();
+    await collectVerify(job, s);
+  } catch (e) {
+    // A failed poll is itself information. Say so rather than freezing on
+    // the last good line, which is the exact failure this endpoint exists
+    // to make impossible.
+    $("verifyLine").textContent = "verifying — the progress poll failed: " + e;
+  }
+}
 
-  for (const d of shown) {
-    const li = document.createElement("li");
-    li.className = `diag ${d.severity || ""}`;
-    li.tabIndex = 0;
+async function collectVerify(job, status) {
+  try {
+    const res = await fetch(`/api/verify/result?job=${job}`);
+    const text = await res.text();
+    if (!res.ok) { failVerify(text); return; }
+    // VV-INV-3: keep the bytes exactly as received, then parse a view of
+    // them. `reportText` is never rebuilt from `report`.
+    reportText = text;
+    report = JSON.parse(text);
+    expanded.clear();
+    verifyRunningUi(false);
+    $("filters").hidden = false;
+    $("diagsView").hidden = false;
+    $("diagsView").scrollTop = 0;
+    renderReport();
+    const total = (report.diagnostics || []).length;
+    const secs = ((status.elapsed_ms || 0) / 1000).toFixed(1);
+    setStatus(`${total} diagnostic(s) in ${secs}s`);
+  } catch (e) {
+    failVerify("verify result could not be read: " + e);
+  }
+}
 
-    const top = textNode("div", "top");
-    top.append(
-      textNode("span", "sev", d.severity || "?"),
-      textNode("span", null, d.class || ""),
-      textNode("span", null, `slide ${d.slide}`)
-    );
-    li.append(top, textNode("div", "msg", d.message || ""));
+function failVerify(detail) {
+  stopPolling();
+  verifyRunningUi(false);
+  $("report").hidden = false;
+  $("filters").hidden = true;
+  $("diagsView").hidden = true;
+  $("reportNote").replaceChildren(textNode("div", null, detail));
+  setStatus("verify failed");
+}
 
-    const jump = () => { if (d.slide >= 1) showSlide(d.slide - 1); };
-    li.addEventListener("click", jump);
-    li.addEventListener("keydown", (e) => { if (e.key === "Enter") jump(); });
-    list.append(li);
+async function cancelVerify() {
+  if (verifyJob === null) return;
+  $("cancelBtn").disabled = true;
+  try {
+    const res = await fetch("/api/verify/cancel", { method: "POST" });
+    const data = await res.json();
+    $("verifyLine").textContent = data.engine_call_signalled
+      ? "cancel sent to the running engine call; it stops at the next slide boundary…"
+      : "cancel recorded; the engine call had not started yet and will not start.";
+  } catch (e) {
+    $("verifyLine").textContent = "cancel request failed: " + e;
+    $("cancelBtn").disabled = false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Report display model (VV-REQ-7).
+//
+// Two properties matter and are worth stating separately:
+//
+//  1. "Lists virtualize" -- rows are uniform-height, and only the window
+//     intersecting the scroll viewport is in the DOM. 2063 diagnostics cost
+//     ~20 <li> elements, not 2063.
+//  2. "grouping collapses classes > 50 per slide behind a count expander" --
+//     partitions of report.diagnostics keyed by (slide, class) with more
+//     than GROUP_THRESHOLD members become ONE row carrying the count, at the
+//     position of their first member so the engine's own ordering survives.
+//
+// "no diagnostic is ever dropped from export": every row holds *indices*
+// into report.diagnostics, and report itself is never written to. Report
+// export is not implemented in this slice (the footer says so), but the
+// bytes it would write are `reportText`, which no code path below touches.
+// reportSelfCheck() proves the reachability half of that at runtime.
+// ---------------------------------------------------------------------------
+function groupKey(d) { return `${d.slide} ${d.class}`; }
+
+function filteredIndices() {
+  const all = (report && report.diagnostics) || [];
+  const out = [];
+  for (let i = 0; i < all.length; i++) {
+    if (filter === "all" || all[i].severity === filter) out.push(i);
+  }
+  return out;
+}
+
+function buildRows() {
+  const all = (report && report.diagnostics) || [];
+  const idx = filteredIndices();
+
+  const members = new Map();
+  for (const i of idx) {
+    const k = groupKey(all[i]);
+    let m = members.get(k);
+    if (!m) { m = []; members.set(k, m); }
+    m.push(i);
   }
 
+  const emitted = new Set();
+  const out = [];
+  for (const i of idx) {
+    const k = groupKey(all[i]);
+    const m = members.get(k);
+    if (m.length > GROUP_THRESHOLD) {
+      if (emitted.has(k)) continue;
+      emitted.add(k);
+      out.push({ kind: "group", key: k, slide: all[i].slide, cls: all[i].class, members: m });
+      if (expanded.has(k)) for (const j of m) out.push({ kind: "diag", i: j, nested: true });
+    } else {
+      out.push({ kind: "diag", i, nested: false });
+    }
+  }
+  rows = out;
+}
+
+// The runtime proof of VV-REQ-7's hard clause. Walks the display model and
+// collects every diagnostic index it can reach; `reachable` must equal the
+// number of diagnostics the current filter selects, for every filter and
+// every expand/collapse state. Exposed so it can be called from a console
+// against a real deck.
+function reportSelfCheck() {
+  const all = (report && report.diagnostics) || [];
+  const seen = new Set();
+  for (const r of rows) {
+    if (r.kind === "group") { for (const j of r.members) seen.add(j); }
+    else seen.add(r.i);
+  }
+  const filtered = filteredIndices().length;
+  return {
+    total: all.length,
+    filtered: filtered,
+    reachable: seen.size,
+    rows: rows.length,
+    collapsedGroups: rows.filter((r) => r.kind === "group").length,
+    domNodes: $("diags").childElementCount,
+    ok: seen.size === filtered,
+  };
+}
+window.__xenonReportSelfCheck = reportSelfCheck;
+
+function renderReport() {
+  buildRows();
+  $("diagsSpacer").style.height = (rows.length * ROW_H) + "px";
+  paintRows();
+  updateReportNote();
+}
+
+function paintRows() {
+  const view = $("diagsView");
+  const list = $("diags");
+  const total = rows.length;
+  const first = Math.max(0, Math.floor(view.scrollTop / ROW_H) - OVERSCAN);
+  const last = Math.min(total, Math.ceil((view.scrollTop + view.clientHeight) / ROW_H) + OVERSCAN);
+  list.style.transform = `translateY(${first * ROW_H}px)`;
+  const kids = [];
+  for (let p = first; p < last; p++) kids.push(makeRow(rows[p], p, total));
+  list.replaceChildren(...kids);
+}
+
+function makeRow(row, pos, total) {
+  const li = document.createElement("li");
+  li.tabIndex = 0;
+  li.setAttribute("role", "option");
+  li.setAttribute("aria-posinset", String(pos + 1));
+  li.setAttribute("aria-setsize", String(total));
+
+  if (row.kind === "group") {
+    const open = expanded.has(row.key);
+    li.className = "grp";
+    li.setAttribute("aria-expanded", open ? "true" : "false");
+    const top = textNode("div", "top");
+    top.append(
+      textNode("span", "sev", "group"),
+      textNode("span", null, row.cls || ""),
+      textNode("span", null, `slide ${row.slide}`)
+    );
+    const n = row.members.length;
+    li.append(top, textNode("div", "msg", open
+      ? `${n} diagnostics of this class on this slide — shown; activate to collapse`
+      : `${n} diagnostics of this class on this slide (over ${GROUP_THRESHOLD}) — activate to show all`));
+    li.setAttribute("aria-label",
+      `${row.cls || "diagnostics"} on slide ${row.slide}, ${n} collapsed`);
+    const toggle = () => {
+      if (expanded.has(row.key)) expanded.delete(row.key); else expanded.add(row.key);
+      renderReport();
+    };
+    li.addEventListener("click", toggle);
+    li.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); }
+    });
+    return li;
+  }
+
+  const d = ((report && report.diagnostics) || [])[row.i] || {};
+  li.className = `diag ${d.severity || ""}${row.nested ? " nested" : ""}`;
+  const top = textNode("div", "top");
+  top.append(
+    textNode("span", "sev", d.severity || "?"),
+    textNode("span", null, d.class || ""),
+    textNode("span", null, `slide ${d.slide}`)
+  );
+  li.append(top, textNode("div", "msg", d.message || ""));
+  // Attribute values, not markup: a hostile message cannot escape either of
+  // these into the document.
+  li.title = d.message || "";
+  li.setAttribute("aria-label",
+    `${d.class || "diagnostic"}, ${d.severity || "unknown severity"}, slide ${d.slide}: ${d.message || ""}`);
+
+  const jump = () => { if (d.slide >= 1) showSlide(d.slide - 1); };
+  li.addEventListener("click", jump);
+  li.addEventListener("keydown", (e) => { if (e.key === "Enter") jump(); });
+  return li;
+}
+
+function updateReportNote() {
   const note = $("reportNote");
+  const all = (report && report.diagnostics) || [];
+  const check = reportSelfCheck();
+  note.replaceChildren();
+
   if (all.length === 0) {
     // SPEC-09 edge case: say what was actually checked, never "perfect deck".
-    note.textContent = "No issues found by the detectors that ran.";
-  } else if (shown.length === 0) {
-    note.textContent = `No ${filter} diagnostics (${all.length} total).`;
+    note.append(textNode("div", null, "No issues found by the detectors that ran."));
+  } else if (check.filtered === 0) {
+    note.append(textNode("div", null, `No ${filter} diagnostics (${all.length} total).`));
   } else {
-    note.textContent = "";
+    // State the display strategy out loud, including that it drops nothing.
+    note.append(textNode("div", null,
+      `${all.length} diagnostic(s) in the report · ${check.filtered} match the ${filter} filter · ` +
+      `${check.rows} list row(s), ${check.collapsedGroups} of them a collapsed class · ` +
+      `${check.domNodes} row(s) actually in the DOM.`));
+    note.append(textNode("div", null,
+      `All ${check.filtered} filtered diagnostics remain reachable in this list; nothing was ` +
+      `removed from the report this page received.`));
   }
 
   // The report's own honest disclosure of what did NOT run, surfaced rather
   // than hidden -- App L C.6.4's absence-of-looking vs absence-of-finding.
-  const skipped = report.skipped_detectors || [];
+  const skipped = (report && report.skipped_detectors) || [];
   if (skipped.length) {
     note.append(textNode("div", null, `Not run: ${skipped.join(", ")}`));
+  }
+
+  const banner = $("checkBanner");
+  banner.hidden = check.ok;
+  if (!check.ok) {
+    banner.textContent =
+      `Display bug: ${check.reachable} of ${check.filtered} filtered diagnostics are reachable ` +
+      `in this list. The report itself still holds all ${check.total}.`;
   }
 }
 
@@ -444,6 +944,23 @@ $("path").addEventListener("keydown", (e) => { if (e.key === "Enter") openDeck()
 $("verifyBtn").addEventListener("click", runVerify);
 $("prevBtn").addEventListener("click", () => showSlide(current - 1));
 $("nextBtn").addEventListener("click", () => showSlide(current + 1));
+$("cancelBtn").addEventListener("click", cancelVerify);
+$("diagsView").addEventListener("scroll", paintRows, { passive: true });
+$("strip").addEventListener("scroll", paintStrip, { passive: true });
+document.addEventListener("visibilitychange", () => {
+  // Browsers throttle timers hard in a hidden tab, so a backgrounded page
+  // can sit on an elapsed figure that is minutes stale -- which reads as
+  // "hung" to the returning user, the exact ambiguity this panel exists to
+  // remove. Poll once immediately on return so the first thing they see is
+  // current.
+  if (document.visibilityState === "visible" && verifyJob !== null) pollVerify();
+});
+window.addEventListener("resize", () => {
+  if (slideCount === 0) return;
+  measureThumb();
+  paintStrip();
+  if (report) paintRows();
+});
 
 for (const b of document.querySelectorAll("#filters button")) {
   b.addEventListener("click", () => {
@@ -451,7 +968,7 @@ for (const b of document.querySelectorAll("#filters button")) {
     for (const o of document.querySelectorAll("#filters button")) {
       o.setAttribute("aria-pressed", o === b ? "true" : "false");
     }
-    if (report) renderReport();
+    if (report) { $("diagsView").scrollTop = 0; renderReport(); }
   });
 }
 
@@ -464,6 +981,7 @@ document.addEventListener("keydown", (e) => {
     case "Home": showSlide(0); break;
     case "End": showSlide(slideCount - 1); break;
     case "v": if (!$("verifyBtn").disabled) runVerify(); break;
+    case "Escape": if (verifyJob !== null) cancelVerify(); else return; break;
     default: return;
   }
   e.preventDefault();
