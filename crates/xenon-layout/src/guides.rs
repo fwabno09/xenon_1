@@ -10,9 +10,36 @@
 //! coordinate lookups. Callers ([`crate::geometry`]'s consumers in
 //! `xenon_core::shape_kind`) do the XML and the path building.
 //!
-//! **All arithmetic is i64**, per B.9 and the workspace's own "integer
+//! **All arithmetic is integer**, per B.9 and the workspace's own "integer
 //! EMU everywhere, no `f32`/`f64` on any geometry-affecting path" rule
-//! (CLAUDE.md). Intermediate products widen to `i128` so `*/ a b c`
+//! (CLAUDE.md) — but *integer* is not the same as *whole units*. Guide
+//! values are held in `i128` **fixed point** at [`SCALE`], and that
+//! fractional part is load-bearing rather than a refinement. Three
+//! measured examples, all from `Test_Examples/pptx/lo_sd_cshapes.pptx`
+//! slide 1:
+//!
+//! * `teardrop` opens its guide list `r2 = sqrt 2`. In whole units that
+//!   is `1`, not `1.414`, so `tw = */ wd2 r2 1` came out 200000 instead
+//!   of 282842 and the tail tip landed at (341421, 58579) inside a 400000
+//!   EMU box where PowerPoint puts it on the corner itself, (400000, 0).
+//! * `mathMultiply` builds a unit direction with `sa = sin 1 a` and
+//!   `ca = cos 1 a`. In whole units both are **0**, and all twenty
+//!   coordinates downstream of them collapsed onto the origin.
+//! * The three circular-arrow presets chain `u7 = */ u6 1 u2` (true value
+//!   −1.24, whole-unit −1), `u9 = sqrt u8`, `u11 = */ u10 1 dyH` (true
+//!   −0.65, whole-unit **0**) and then `u12 = +/ 1 u9 u11` — a divide by
+//!   that zero, which failed the guide list and cost `circularArrow`,
+//!   `leftCircularArrow` and `leftRightCircularArrow` their geometry
+//!   entirely.
+//!
+//! Whole-unit evaluation was therefore not a conservative simplification
+//! of B.9's language, it was a *different* language, and the catalogue is
+//! written in the other one. Censused over every preset in a real
+//! `presetShapeDefinitions.xml` at five realistic shape boxes: at whole
+//! units **four** presets fail to resolve at all (the three circular
+//! arrows plus `mathMultiply`); at [`SCALE`], **none** do.
+//!
+//! Intermediates are `i128` and every product is checked, so `*/ a b c`
 //! cannot overflow before its divide — the same posture
 //! [`crate::math::round_emu`] already takes.
 //!
@@ -58,8 +85,25 @@
 
 use crate::affine::{sincos_60kdeg, FX_ONE};
 
+/// The fixed-point scale every stored guide value carries: a table entry
+/// holds the guide's true value multiplied by this.
+///
+/// **`2^16` because that is where the answer converges, not because it is
+/// a round number.** Against an otherwise identical evaluator run at
+/// `2^40`, 185 of `Test_Examples/pptx/lo_sd_cshapes.pptx`'s 186 shapes
+/// agree on **every** coordinate their paths actually consume, and the
+/// 186th (`teardrop`) differs by 2 EMU — 0.0002 px at that fixture's own
+/// render scale. Below `2^8` the circular arrows' `u11` collapses back to
+/// zero and the divide-by-zero returns. Above `2^16` nothing observable
+/// changes and the headroom shrinks: the largest intermediate any formula
+/// in the reference catalogue forms is `9.1e34` here, against `i128`'s
+/// `1.7e38`, and every doubling of the scale costs two of those factors.
+const SCALE: i128 = 1 << 16;
+
 /// A resolved guide table: `(name, value)` in **insertion order**, which
-/// is document order for an `a:gdLst`.
+/// is document order for an `a:gdLst`. Values are scaled by [`SCALE`];
+/// [`Guides::get`] and [`Guides::operand`] are the boundary that converts
+/// back to the whole authored units a coordinate is expressed in.
 ///
 /// Deliberately a `Vec`, not a `HashMap`: this crate forbids hash-map
 /// iteration order from reaching any output (CLAUDE.md), and guide lists
@@ -69,7 +113,7 @@ use crate::affine::{sincos_60kdeg, FX_ONE};
 /// redefine an earlier name and the later definition wins.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Guides {
-    entries: Vec<(String, i64)>,
+    entries: Vec<(String, i128)>,
 }
 
 impl Guides {
@@ -148,7 +192,11 @@ impl Guides {
     }
 
     fn push(&mut self, name: &str, value: i64) {
-        self.entries.push((name.to_string(), value));
+        self.push_scaled(name, i128::from(value) * SCALE);
+    }
+
+    fn push_scaled(&mut self, name: &str, scaled: i128) {
+        self.entries.push((name.to_string(), scaled));
     }
 
     /// Define (or redefine) a guide. A later definition shadows an
@@ -158,11 +206,11 @@ impl Guides {
         self.push(name, value);
     }
 
-    /// Look a guide up by name, newest definition first. `None` for an
-    /// unknown name — callers treat that as "this shape's geometry does
-    /// not resolve", never as zero.
-    #[must_use]
-    pub fn get(&self, name: &str) -> Option<i64> {
+    /// The stored, still-scaled value of a guide, newest definition
+    /// first. Internal: the fractional part is the whole point of the
+    /// table, so formulas read each other through this rather than
+    /// through [`Guides::get`], which would round it away at every step.
+    fn raw(&self, name: &str) -> Option<i128> {
         self.entries
             .iter()
             .rev()
@@ -170,17 +218,37 @@ impl Guides {
             .map(|(_, v)| *v)
     }
 
-    /// Resolve one operand: either a literal integer or a guide name.
+    /// Look a guide up by name, newest definition first, in whole
+    /// authored units. `None` for an unknown name — callers treat that as
+    /// "this shape's geometry does not resolve", never as zero.
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<i64> {
+        i64::try_from(descale(self.raw(name)?)).ok()
+    }
+
+    /// Resolve one operand to whole authored units: either a literal
+    /// integer or a guide name.
     ///
     /// ECMA allows both forms anywhere an operand appears
     /// (`*/ w 1 2` mixes them in a single formula). A literal that does
     /// not parse and is not a known guide yields `None`.
+    ///
+    /// This is the **boundary** where fixed point ends: a caller asking
+    /// for an operand is placing a point or an angle, and those are whole
+    /// `ST_Coordinate`/`ST_Angle` units. Formulas naming each other stay
+    /// inside [`Guides::operand_scaled`].
     #[must_use]
     pub fn operand(&self, token: &str) -> Option<i64> {
+        i64::try_from(descale(self.operand_scaled(token)?)).ok()
+    }
+
+    /// [`Guides::operand`] without the final rounding — what every op in
+    /// [`Guides::eval_scaled`] reads its arguments through.
+    fn operand_scaled(&self, token: &str) -> Option<i128> {
         if let Ok(v) = token.parse::<i64>() {
-            return Some(v);
+            return Some(i128::from(v) * SCALE);
         }
-        self.get(token)
+        self.raw(token)
     }
 
     /// Evaluate one `a:gd@fmla` against this table, **without** defining
@@ -192,36 +260,58 @@ impl Guides {
     /// to the bounding box rather than drawing a guess.
     #[must_use]
     pub fn eval(&self, fmla: &str) -> Option<i64> {
+        i64::try_from(descale(self.eval_scaled(fmla)?)).ok()
+    }
+
+    /// [`Guides::eval`] in the table's own fixed point — the form every
+    /// formula actually runs in, and the only one that survives the
+    /// catalogue's sub-unit chains (see this module's own doc comment for
+    /// the three that do not survive whole-unit arithmetic).
+    ///
+    /// Operands arrive scaled and the result is scaled, so `SCALE`
+    /// cancels through `+`/`-`/`min`/`max`/`pin`/`?:` untouched; only the
+    /// ops that multiply, divide or take a root have to put it back
+    /// explicitly, and each says how below.
+    fn eval_scaled(&self, fmla: &str) -> Option<i128> {
         let mut it = fmla.split_ascii_whitespace();
         let op = it.next()?;
         let args: Vec<&str> = it.collect();
-        let a = |i: usize| -> Option<i64> { self.operand(*args.get(i)?) };
+        let a = |i: usize| -> Option<i128> { self.operand_scaled(*args.get(i)?) };
         match op {
             // "val a" = a
             "val" if args.len() == 1 => a(0),
-            // "*/ a b c" = a*b/c, product widened so it cannot overflow
-            // before the divide.
-            "*/" if args.len() == 3 => {
-                let (x, y, z) = (a(0)?, a(1)?, a(2)?);
-                if z == 0 {
-                    return None;
+            // "*/ a b c" = a*b/c. Scaled: (Sa)(Sb)/(Sc) = S(ab/c).
+            "*/" if args.len() == 3 => mul_div(a(0)?, a(1)?, a(2)?),
+            // "+- a b c" = a + b - c.
+            //
+            // **ECMA says three operands; its own catalogue writes four.**
+            // `presetShapeDefinitions.xml` spells `circularArrow`'s
+            // `xB`/`yB`, `leftCircularArrow`'s `xB`/`yB` and
+            // `leftRightCircularArrow`'s `xB`/`yB`/`xJ`/`yJ` as
+            // `+- xH 0 dxB 0` — eight occurrences, and the only
+            // wrong-arity formulas in the whole file. Rejecting them cost
+            // all three shapes their geometry.
+            //
+            // The extra operand is required to be **zero**, and that is
+            // what makes accepting it honest rather than a guess: the two
+            // readings anyone might give a four-operand `+-` (ignore the
+            // tail, as LibreOffice's own parser does by clamping its
+            // operand count to three in `customshapegeometry.cxx`; or
+            // keep alternating, `a + b - c - d`) agree exactly when `d`
+            // is zero, and it is zero in all eight. A four-operand `+-`
+            // with a non-zero tail has never been observed, so it still
+            // fails rather than being resolved by invention.
+            "+-" if args.len() >= 3 => {
+                for i in 3..args.len() {
+                    if a(i)? != 0 {
+                        return None;
+                    }
                 }
-                i64::try_from(i128::from(x) * i128::from(y) / i128::from(z)).ok()
+                a(0)?.checked_add(a(1)?)?.checked_sub(a(2)?)
             }
-            // "+- a b c" = a + b - c
-            "+-" if args.len() == 3 => i64::try_from(
-                i128::from(a(0)?) + i128::from(a(1)?) - i128::from(a(2)?),
-            )
-            .ok(),
-            // "+/ a b c" = (a + b)/c
-            "+/" if args.len() == 3 => {
-                let z = a(2)?;
-                if z == 0 {
-                    return None;
-                }
-                i64::try_from((i128::from(a(0)?) + i128::from(a(1)?)) / i128::from(z)).ok()
-            }
-            // "?: a b c" = a > 0 ? b : c
+            // "+/ a b c" = (a + b)/c. Scaled: (Sa + Sb)*S/(Sc).
+            "+/" if args.len() == 3 => mul_div(a(0)?.checked_add(a(1)?)?, SCALE, a(2)?),
+            // "?: a b c" = a > 0 ? b : c. Scaling preserves sign.
             "?:" if args.len() == 3 => {
                 if a(0)? > 0 {
                     a(1)
@@ -232,8 +322,12 @@ impl Guides {
             "abs" if args.len() == 1 => a(0)?.checked_abs(),
             "min" if args.len() == 2 => Some(a(0)?.min(a(1)?)),
             "max" if args.len() == 2 => Some(a(0)?.max(a(1)?)),
-            // "sqrt a" — integer square root of a non-negative operand.
-            "sqrt" if args.len() == 1 => isqrt_i64(a(0)?),
+            // "sqrt a" — square root of a non-negative operand. Scaled:
+            // sqrt(Sa * S) = sqrt(a * S^2) = S*sqrt(a), which is why the
+            // operand is multiplied by SCALE once more before the root.
+            // `teardrop`'s `r2 = sqrt 2` is the reason this matters: 1
+            // versus 1.414 relocates its tail tip by 6 px.
+            "sqrt" if args.len() == 1 => isqrt_i128(a(0)?.checked_mul(SCALE)?),
             // "pin a b c" = clamp(b, a, c). B.9 states the argument order
             // explicitly: the *middle* operand is the value, the outer
             // two are the bounds. An inverted range (a > c) is degenerate
@@ -244,35 +338,40 @@ impl Guides {
                 Some(if hi < lo { lo } else { v.clamp(lo, hi) })
             }
             // "mod a b c" = sqrt(a^2 + b^2 + c^2) -- ECMA's vector
-            // magnitude, not a remainder.
+            // magnitude, not a remainder. Scaled: sqrt(S^2(a^2+b^2+c^2))
+            // = S*mod, so the scale comes back out of the root on its own
+            // and no extra factor is needed.
             "mod" if args.len() == 3 => {
-                let (x, y, z) = (i128::from(a(0)?), i128::from(a(1)?), i128::from(a(2)?));
-                isqrt_i128(x * x + y * y + z * z)
+                let sq = |v: i128| v.checked_mul(v);
+                let (x, y, z) = (sq(a(0)?)?, sq(a(1)?)?, sq(a(2)?)?);
+                isqrt_i128(x.checked_add(y)?.checked_add(z)?)
             }
             // "sin a b" = a * sin(b), "cos a b" = a * cos(b), with b in
             // 60000ths of a degree. Through B.6's fixed-point table, per
-            // B.9's own determinism requirement.
-            "sin" if args.len() == 2 => {
-                let (m, ang) = (a(0)?, a(1)?);
-                let (s, _) = sincos_60kdeg(i32::try_from(normalize_angle(ang)).ok()?);
-                i64::try_from(i128::from(m) * i128::from(s) / i128::from(FX_ONE)).ok()
-            }
-            "cos" if args.len() == 2 => {
-                let (m, ang) = (a(0)?, a(1)?);
-                let (_, c) = sincos_60kdeg(i32::try_from(normalize_angle(ang)).ok()?);
-                i64::try_from(i128::from(m) * i128::from(c) / i128::from(FX_ONE)).ok()
+            // B.9's own determinism requirement. The multiplicand keeps
+            // its scale; the angle is a table index, so it descales to
+            // whole 60000ths first.
+            //
+            // `mathMultiply`'s `sa = sin 1 a` is the reason the
+            // multiplicand's fraction has to survive: a unit vector's
+            // components are never whole numbers.
+            "sin" | "cos" if args.len() == 2 => {
+                let (m, ang) = (a(0)?, angle_60k(a(1)?)?);
+                let (s, c) = sincos_60kdeg(ang);
+                let t = if op == "sin" { s } else { c };
+                Some(m.checked_mul(i128::from(t))? / i128::from(FX_ONE))
             }
             // "tan a b" = a * tan(b), evaluated as a*sin/cos from the same
             // table so it shares the table's exact quantization instead of
             // introducing a second, differently-rounded trig source.
             // A cosine of zero (90°, 270°) has no finite tangent.
             "tan" if args.len() == 2 => {
-                let (m, ang) = (a(0)?, a(1)?);
-                let (s, c) = sincos_60kdeg(i32::try_from(normalize_angle(ang)).ok()?);
+                let (m, ang) = (a(0)?, angle_60k(a(1)?)?);
+                let (s, c) = sincos_60kdeg(ang);
                 if c == 0 {
                     return None;
                 }
-                i64::try_from(i128::from(m) * i128::from(s) / i128::from(c)).ok()
+                mul_div(m, i128::from(s), i128::from(c))
             }
             // "cat2 a b c" = a*cos(atan2(c,b)), "sat2 a b c" =
             // a*sin(atan2(c,b)). The angle is never needed: cos and sin
@@ -286,20 +385,26 @@ impl Guides {
             // (b = c = 0) leaves atan2 undefined, so it resolves `None`
             // rather than fabricating a direction.
             "cat2" | "sat2" if args.len() == 3 => {
-                let (m, b, c) = (i128::from(a(0)?), i128::from(a(1)?), i128::from(a(2)?));
-                let hyp = i128::from(isqrt_i128(b * b + c * c)?);
+                let (m, b, c) = (a(0)?, a(1)?, a(2)?);
+                // The hypotenuse comes out of the root already scaled
+                // (sqrt(S^2(b^2+c^2)) = S*hypot), so dividing a scaled
+                // product by it leaves exactly one factor of S behind.
+                let hyp = isqrt_i128(b.checked_mul(b)?.checked_add(c.checked_mul(c)?)?)?;
                 if hyp == 0 {
                     return None;
                 }
-                let numer = if op == "cat2" { m * b } else { m * c };
-                i64::try_from(numer / hyp).ok()
+                mul_div(m, if op == "cat2" { b } else { c }, hyp)
             }
             // "at2 x y" = atan2(y, x) as an angle in 60000ths of a
             // degree. Unlike `sat2`/`cat2` it needs the angle itself, so
             // it is the one op with no closed form that avoids
             // trigonometry -- see [`atan2_60k`] for how it is inverted
             // out of B.6's own sine table rather than out of `libm`.
-            "at2" if args.len() == 2 => atan2_60k(a(0)?, a(1)?),
+            // The answer is an ANGLE in whole 60000ths, and it depends
+            // only on the ratio of its operands, so the operands' shared
+            // scale cancels on the way in and the result is scaled once on
+            // the way out.
+            "at2" if args.len() == 2 => atan2_60k(a(0)?, a(1)?)?.checked_mul(SCALE),
             // Unknown op => the shape degrades to its box.
             _ => None,
         }
@@ -315,19 +420,72 @@ impl Guides {
     #[must_use]
     pub fn eval_gd_list(&mut self, gds: &[(String, String)]) -> Option<()> {
         for (name, fmla) in gds {
-            let v = self.eval(fmla)?;
-            self.push(name, v);
+            // Stored SCALED. Rounding each guide to whole units as it is
+            // defined would put the truncation this module exists to
+            // avoid back in, one formula later.
+            let v = self.eval_scaled(fmla)?;
+            self.push_scaled(name, v);
         }
         Some(())
     }
 }
 
-/// Normalize an angle in 60000ths of a degree into `[0, 21_600_000)`,
-/// so a negative or multi-turn authored angle indexes the table the same
-/// way [`crate::affine::normalize_rot_60k`] already does for shape
-/// rotation.
-fn normalize_angle(ang_60k: i64) -> i64 {
-    ang_60k.rem_euclid(21_600_000)
+/// A stored fixed-point value back to whole authored units, rounded half
+/// away from zero — the rule [`crate::math::round_emu`] applies at the
+/// engine's one rounding site, spelled here for a value that is already
+/// an unreduced fraction over [`SCALE`].
+fn descale(v: i128) -> i128 {
+    if v >= 0 {
+        (v + SCALE / 2) / SCALE
+    } else {
+        -((-v + SCALE / 2) / SCALE)
+    }
+}
+
+/// A scaled angle operand as the whole 60000ths of a degree
+/// [`sincos_60kdeg`] indexes by, normalized into `[0, 21_600_000)` so a
+/// negative or multi-turn authored angle reads the table the same way
+/// [`crate::affine::normalize_rot_60k`] already does for shape rotation.
+fn angle_60k(scaled: i128) -> Option<i32> {
+    i32::try_from(descale(scaled).rem_euclid(21_600_000)).ok()
+}
+
+/// `a * b / c` over `i128`, truncating toward zero like every other
+/// division here.
+///
+/// Overflow is *checked*, not assumed away: the fixed-point scale costs
+/// one factor of [`SCALE`] in every product, and while the largest
+/// intermediate the reference catalogue forms is `9.1e34` against
+/// `i128`'s `1.7e38`, a shape box far larger than a slide could push
+/// past it. When the direct product does not fit, the divisor is
+/// cancelled into the factors first — exact whenever it shares one — and
+/// only a value that still does not fit resolves `None`, degrading that
+/// shape to its bounding box rather than carrying a silently wrapped
+/// coordinate.
+fn mul_div(a: i128, b: i128, c: i128) -> Option<i128> {
+    if c == 0 {
+        return None;
+    }
+    if let Some(p) = a.checked_mul(b) {
+        return Some(p / c);
+    }
+    let g1 = gcd(a, c);
+    let (a, c) = (a / g1, c / g1);
+    let g2 = gcd(b, c);
+    let (b, c) = (b / g2, c / g2);
+    Some(a.checked_mul(b)? / c)
+}
+
+/// Greatest common divisor of two `i128`s by magnitude, never below 1 so
+/// it is always safe to divide by.
+fn gcd(a: i128, b: i128) -> i128 {
+    let (mut x, mut y) = (a.unsigned_abs(), b.unsigned_abs());
+    while y != 0 {
+        let t = x % y;
+        x = y;
+        y = t;
+    }
+    i128::try_from(x).unwrap_or(1).max(1)
 }
 
 /// `atan2(y, x)` in 60000ths of a degree — ECMA's `at2 x y`, note the
@@ -360,11 +518,11 @@ fn normalize_angle(ang_60k: i64) -> i64 {
 ///
 /// `None` for `x == y == 0`, where the angle is genuinely undefined —
 /// the same posture `cat2`/`sat2` take on a zero hypotenuse.
-fn atan2_60k(x: i64, y: i64) -> Option<i64> {
+fn atan2_60k(x: i128, y: i128) -> Option<i128> {
     if x == 0 && y == 0 {
         return None;
     }
-    let q = first_quadrant_atan_60k(i128::from(x).abs(), i128::from(y).abs())?;
+    let q = first_quadrant_atan_60k(x.abs(), y.abs())?;
     Some(match (x >= 0, y >= 0) {
         (true, true) => q,
         (false, true) => 10_800_000 - q,
@@ -376,7 +534,7 @@ fn atan2_60k(x: i64, y: i64) -> Option<i64> {
 /// [`atan2_60k`]'s first-quadrant kernel: the angle in `[0, 5_400_000]`
 /// (0..=90°) of the vector `(ax, ay)`, both non-negative and not both
 /// zero.
-fn first_quadrant_atan_60k(ax: i128, ay: i128) -> Option<i64> {
+fn first_quadrant_atan_60k(ax: i128, ay: i128) -> Option<i128> {
     /// The pinned table's own step, in 60000ths of a degree, and the
     /// number of steps in a quadrant. Read through
     /// [`sincos_60kdeg`] at exact multiples of the step, so every value
@@ -404,7 +562,7 @@ fn first_quadrant_atan_60k(ax: i128, ay: i128) -> Option<i64> {
         }
     }
     if lo >= STEPS_PER_QUADRANT {
-        return Some(STEPS_PER_QUADRANT * STEP_60K); // exactly 90°
+        return Some(i128::from(STEPS_PER_QUADRANT * STEP_60K)); // exactly 90°
     }
     // Linear interpolation inside the one straddling step. The
     // denominator is strictly positive: `g` is strictly decreasing
@@ -416,20 +574,15 @@ fn first_quadrant_atan_60k(ax: i128, ay: i128) -> Option<i64> {
     } else {
         0
     };
-    i64::try_from(i128::from(lo * STEP_60K) + frac).ok()
-}
-
-/// Integer square root of a non-negative `i64`; `None` for a negative
-/// operand (ECMA's `sqrt` has no defined value there, and returning 0
-/// would fabricate geometry).
-fn isqrt_i64(v: i64) -> Option<i64> {
-    isqrt_i128(i128::from(v))
+    Some(i128::from(lo * STEP_60K) + frac)
 }
 
 /// Integer square root over `i128`, so `mod`'s sum of three squares
 /// cannot overflow before the root. Newton's method on integers —
-/// exact, deterministic, and free of any floating-point step.
-fn isqrt_i128(v: i128) -> Option<i64> {
+/// exact, deterministic, and free of any floating-point step. `None` for
+/// a negative operand (ECMA's `sqrt` has no defined value there, and
+/// returning 0 would fabricate geometry).
+fn isqrt_i128(v: i128) -> Option<i128> {
     if v < 0 {
         return None;
     }
@@ -443,7 +596,7 @@ fn isqrt_i128(v: i128) -> Option<i64> {
         x = y;
         y = (x + v / x) / 2;
     }
-    i64::try_from(x).ok()
+    Some(x)
 }
 
 #[cfg(test)]
@@ -490,7 +643,18 @@ mod tests {
         assert_eq!(g.eval("min 3 9"), Some(3));
         assert_eq!(g.eval("max 3 9"), Some(9));
         assert_eq!(g.eval("sqrt 144"), Some(12));
-        assert_eq!(g.eval("sqrt 145"), Some(12), "integer root truncates");
+        assert_eq!(g.eval("sqrt 145"), Some(12), "12.04, reported to whole units");
+        // The fraction is REAL, not rounded away as it is reported: a
+        // guide list that squares this root gets 2 back, which whole-unit
+        // arithmetic could not do (`sqrt 2` would be 1, and 1*1 is 1).
+        // `teardrop` is the shape that depends on it.
+        let mut sq = g.clone();
+        assert_eq!(sq.eval_gd_list(&[
+            ("r2".to_string(), "sqrt 2".to_string()),
+            ("back".to_string(), "*/ r2 r2 1".to_string()),
+        ]), Some(()));
+        assert_eq!(sq.get("r2"), Some(1), "1.414 reported to whole units");
+        assert_eq!(sq.get("back"), Some(2), "but 1.414 squared is 2, not 1");
         assert_eq!(g.eval("mod 3 4 0"), Some(5), "sqrt(9+16+0)");
         assert_eq!(g.eval("mod 1 2 2"), Some(3), "sqrt(1+4+4)");
     }
@@ -617,7 +781,10 @@ mod tests {
             ("ir".to_string(), "?: dx x2 r".to_string()),
         ];
         assert_eq!(g.eval_gd_list(&gds), Some(()));
-        assert_eq!(g.get("maxAdj"), Some(166_666), "100000*1000/600");
+        // 100000*1000/600 = 166666.67, reported to whole units. This
+        // read 166_666 while guides were whole-unit-truncated; the value
+        // is a `pin` bound here, so neither reading changes the shape.
+        assert_eq!(g.get("maxAdj"), Some(166_667), "100000*1000/600");
         assert_eq!(g.get("a"), Some(50_000), "adj is inside [0, maxAdj]");
         assert_eq!(g.get("x1"), Some(300), "ss/2");
         assert_eq!(g.get("x2"), Some(700), "r - x1");
@@ -625,6 +792,133 @@ mod tests {
         assert_eq!(g.get("il"), Some(300), "dx > 0 so il = x1");
         assert_eq!(g.get("ir"), Some(700), "dx > 0 so ir = x2");
     }
+    /// **`circularArrow`'s real guide chain, the one whole-unit
+    /// arithmetic could not evaluate at all.** Transcribed verbatim from
+    /// `Test_Examples/pptx/lo_sd_cshapes.pptx` slide 1 (identical to
+    /// `presetShapeDefinitions.xml`'s own), on that fixture's 400000 EMU
+    /// square box.
+    ///
+    /// Two independent things have to be right for this to resolve, and
+    /// the test pins both: the `u7`/`u9`/`u11` chain needs sub-unit
+    /// precision (`u11` is −0.65, and whole-unit **0** made the next
+    /// formula a divide by zero), and `xB`'s four-operand `+-` has to be
+    /// accepted. Either one alone still fails the list.
+    ///
+    /// The value that reaches the drawn path is `aAng`, and it is
+    /// `pin 0 adj2 maxAng` — so `maxAng` must come out at or above
+    /// `adj2 = 1142319`, or the arrowhead is silently clamped narrower
+    /// than PowerPoint draws it.
+    #[test]
+    fn circular_arrows_own_sub_unit_guide_chain_resolves() {
+        let mut g = Guides::with_builtins(400_000, 400_000);
+        let gd = |n: &str, f: &str| (n.to_string(), f.to_string());
+        let gds = vec![
+            gd("adj1", "val 12500"),
+            gd("adj2", "val 1142319"),
+            gd("adj3", "val 20457681"),
+            gd("adj4", "val 10800000"),
+            gd("adj5", "val 12500"),
+            gd("a5", "pin 0 adj5 25000"),
+            gd("maxAdj1", "*/ a5 2 1"),
+            gd("a1", "pin 0 adj1 maxAdj1"),
+            gd("enAng", "pin 1 adj3 21599999"),
+            gd("stAng", "pin 0 adj4 21599999"),
+            gd("th", "*/ ss a1 100000"),
+            gd("thh", "*/ ss a5 100000"),
+            gd("th2", "*/ th 1 2"),
+            gd("rw1", "+- wd2 th2 thh"),
+            gd("rh1", "+- hd2 th2 thh"),
+            gd("rw2", "+- rw1 0 th"),
+            gd("rh2", "+- rh1 0 th"),
+            gd("rw3", "+- rw2 th2 0"),
+            gd("rh3", "+- rh2 th2 0"),
+            gd("wtH", "sin rw3 enAng"),
+            gd("htH", "cos rh3 enAng"),
+            gd("dxH", "cat2 rw3 htH wtH"),
+            gd("dyH", "sat2 rh3 htH wtH"),
+            gd("xH", "+- hc dxH 0"),
+            gd("yH", "+- vc dyH 0"),
+            gd("rI", "min rw2 rh2"),
+            gd("u1", "*/ dxH dxH 1"),
+            gd("u2", "*/ dyH dyH 1"),
+            gd("u3", "*/ rI rI 1"),
+            gd("u4", "+- u1 0 u3"),
+            gd("u5", "+- u2 0 u3"),
+            gd("u6", "*/ u4 u5 u1"),
+            gd("u7", "*/ u6 1 u2"),
+            gd("u8", "+- 1 0 u7"),
+            gd("u9", "sqrt u8"),
+            gd("u10", "*/ u4 1 dxH"),
+            gd("u11", "*/ u10 1 dyH"),
+            gd("u12", "+/ 1 u9 u11"),
+            gd("u13", "at2 1 u12"),
+            gd("u14", "+- u13 21600000 0"),
+            gd("u15", "?: u13 u13 u14"),
+            gd("u16", "+- u15 0 enAng"),
+            gd("u17", "+- u16 21600000 0"),
+            gd("u18", "?: u16 u16 u17"),
+            gd("u19", "+- u18 0 cd2"),
+            gd("u20", "+- u18 0 21600000"),
+            gd("u21", "?: u19 u20 u18"),
+            gd("maxAng", "abs u21"),
+            gd("aAng", "pin 0 adj2 maxAng"),
+            gd("dxB", "cos thh 21600000"),
+            gd("xB", "+- xH 0 dxB 0"),
+        ];
+        assert_eq!(
+            g.eval_gd_list(&gds),
+            Some(()),
+            "the whole chain must resolve -- one failed formula fails all of it"
+        );
+        assert_eq!(g.get("rw1"), Some(175_000), "wd2 + th2 - thh");
+        assert_eq!(g.get("rw2"), Some(125_000), "rw1 - th");
+        // The three values whole-unit arithmetic destroyed, each still
+        // reported to whole units but no longer *stored* that way.
+        assert_eq!(g.get("u7"), Some(-1), "true value -1.24");
+        assert_eq!(g.get("u9"), Some(1), "sqrt(2.24) = 1.50");
+        assert_eq!(
+            g.get("u11"),
+            Some(-1),
+            "true value -0.65; whole-unit truncation made this 0 and the \
+             next formula a divide by zero"
+        );
+        let max_ang = g.get("maxAng").expect("maxAng resolves");
+        assert!(
+            (3_300_000..=3_500_000).contains(&max_ang),
+            "maxAng should be ~3_384_000 (56 degrees), got {max_ang}"
+        );
+        assert_eq!(
+            g.get("aAng"),
+            Some(1_142_319),
+            "adj2 is inside [0, maxAng], so the authored angle survives \
+             the pin -- a smaller maxAng would silently narrow the arrow"
+        );
+        // `xB`'s four-operand `+-` reads as `xH - dxB`, both readings
+        // agreeing because the fourth operand is zero.
+        assert_eq!(
+            g.get("xB"),
+            Some(g.get("xH").expect("xH") - g.get("dxB").expect("dxB"))
+        );
+    }
+
+    /// A four-operand `+-` is accepted **only** when the extra operand is
+    /// zero, which is the case that makes "ignore the tail" and "keep
+    /// alternating" agree. Anything else has never been observed in real
+    /// data, so it still fails rather than being resolved by invention.
+    #[test]
+    fn plus_minus_accepts_a_trailing_zero_and_nothing_else() {
+        let g = g();
+        assert_eq!(g.eval("+- w 0 h"), Some(400), "the ECMA three-operand form");
+        assert_eq!(g.eval("+- w 0 h 0"), Some(400), "the catalogue's own spelling");
+        assert_eq!(g.eval("+- w 0 h 0 0"), Some(400), "any number of zero tails");
+        assert_eq!(
+            g.eval("+- w 0 h 5"),
+            None,
+            "a non-zero tail is ambiguous -- fail rather than pick a reading"
+        );
+        assert_eq!(g.eval("+- w 0"), None, "still needs its first three operands");
+    }
+
     /// `at2` at the four cardinal directions, which are exact: ECMA's
     /// operand order is `at2 x y`, so these read "the angle of the
     /// vector (x, y)" with y measured **down** the slide, which is why

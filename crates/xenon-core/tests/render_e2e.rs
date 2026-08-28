@@ -10982,49 +10982,50 @@ fn b9_guide_evaluator_resolves_the_predicted_custom_polygons_on_cshapes() {
         .filter(|(_, k)| matches!(k, xenon_raster::scene::PathKind::CustomPolygon { .. }))
         .count();
     assert_eq!(
-        polygons, 181,
-        "181 of this file's 186 `a:custGeom` shapes resolve to a real \
-         outline. PowerPoint draws all 186, so 186 is the target and 5 is \
-         the remaining shortfall -- named exactly below, because a \
-         ratchet whose gap is unattributed stops being evidence.\n\
+        polygons, 186,
+        "**All 186.** This file's 186 `a:custGeom` shapes are LibreOffice's \
+         export of the whole preset catalogue, and every one of them now \
+         resolves to a real outline -- which is what PowerPoint draws, so \
+         the ratchet has reached its target and the shortfall is zero.\n\
          \n\
-         171 -> 181 is the out-of-line vertex storage: the vertices moved \
-         from a fixed inline array in `PathKind` to an `ObjectId`-keyed \
-         `CustomPath` side table, so no shape is refused for being too \
-         complex any more.\n\
+         Asserting the number rather than a floor is still the point, and \
+         now more so: at 186 there is no headroom left, so any movement in \
+         either direction is a regression. A drop means a capability \
+         regressed; a rise is impossible without the fixture changing.\n\
          \n\
-         **The previous comment here mis-attributed the gap, and the \
-         correction is worth keeping.** It claimed all 15 unresolved \
-         shapes were bounded by the two declared capacities `and by \
-         nothing else`, inferring that from raising the caps to 255/60 \
-         (which took the count to 178). Removing the bound entirely \
-         resolves only 10 of the 15, not all 15: the cap was never what \
-         held the other 5 back. Raising a cap cannot distinguish `needs \
-         more room` from `fails for another reason at any size`, so the \
-         inference was not available from that experiment.\n\
+         The route here, one capability at a time: 72 (straight-line \
+         freeforms with literal coordinates), then multi-`<a:path>`, \
+         Bezier flattening, `a:arcTo` with the `at2` guide op and the \
+         `wd32` built-in it needed, the nonzero-winding fill that lets a \
+         hole stay a hole, a stroked `moveTo` + `lnTo` path kept as the \
+         line segment it is, then 171 -> 181 by moving the vertices out of \
+         a fixed inline array in `PathKind` into an `ObjectId`-keyed \
+         `CustomPath` side table so no shape is refused for complexity.\n\
          \n\
-         The 5 that remain are ALL `a:arcTo` resolution failures, in two \
-         groups, and none of them involve the vertex budget:\n\
+         181 -> 186 closed the last two gaps, both of which this comment \
+         previously named as open:\n\
          * `round2SameRect` and `round2DiagRect` author `adj2 = 0`, which \
-           drives their corner radius guide to 0, so `<a:arcTo wR=0 \
-           hR=0>`. A zero-radius arc is simply an unrounded corner -- it \
-           contributes no vertices and the path continues -- but \
-           `cust_geom_path` treats an empty arc as a degenerate shape and \
-           rejects the WHOLE path rather than the single op.\n\
+           drives their corner-radius guide to 0 and emits `<a:arcTo wR=0 \
+           hR=0>`. A zero-radius arc is an unrounded CORNER, not a \
+           degenerate shape: it contributes no vertices and the path \
+           continues. `cust_geom_path` now skips it instead of rejecting \
+           the whole path; a NEGATIVE radius is still rejected.\n\
          * `circularArrow`, `leftCircularArrow` and \
-           `leftRightCircularArrow` take their radii from the `rw1`/`rh1`/\
-           `rw2`/`rh2` guide chain, which does not resolve, so the same \
-           whole-shape rejection fires.\n\
+           `leftRightCircularArrow` failed for two independent reasons at \
+           once, and needed both fixed. Their `u7`/`u9`/`u11` chain is \
+           sub-unit (`u11` is -0.65), and whole-unit guide arithmetic \
+           truncated it to 0, making the next formula `+/ 1 u9 u11` a \
+           divide by zero; `xenon_layout::guides` now evaluates in fixed \
+           point. Separately they are the only shapes in the catalogue \
+           that spell `+-` with four operands (`+- xH 0 dxB 0`), which \
+           that evaluator now accepts when the extra operand is zero.\n\
          \n\
-         Both are `a:arcTo` defects, not storage defects, and both are \
-         out of scope for the side-table change that produced 181.\n\
-         \n\
-         Getting here from the previous 110 was: `a:arcTo` (the largest  \
-         block), the `at2` guide op, the `wd32` built-in, routing a \
-         multi-contour filled sub-path through the nonzero-winding fill \
-         so a hole stays a hole, and treating a stroked single `moveTo` \
-         + `lnTo` path as the line segment it is rather than a \
-         degenerate fill."
+         The second of those was not confined to these three: the same \
+         whole-unit truncation had `teardrop`'s `r2 = sqrt 2` at 1 rather \
+         than 1.414 and `mathMultiply`'s `sin 1 a`/`cos 1 a` at 0, so both \
+         resolved to a real outline that was the WRONG outline -- counted \
+         here all along, and only visibly fixed against the PowerPoint \
+         export."
     );
 
     // Every resolved polygon must be a real polygon: every contour within
