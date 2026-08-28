@@ -902,6 +902,275 @@ pub fn shape_path_kind(sp_pr_bag: &UnknownBag) -> PathKind {
     prst_geom_kind(sp_pr_bag).unwrap_or(PathKind::Rect)
 }
 
+/// PowerPoint's oblique-camera skew fraction: the fraction of
+/// `a:sp3d/@extrusionH` by which an `a:camera prst="oblique*"` displaces
+/// the extruded back face in screen space, along the unit vector the
+/// preset's own compass name names ([`oblique_camera_direction`]).
+///
+/// **Measured against PowerPoint, not taken from the standard.**
+/// ECMA-376 20.1.10.47 (`ST_PresetCameraType`) enumerates the nine
+/// `oblique*` cameras by name and gives a projection matrix for none of
+/// them, so this constant cannot be read off the spec. It comes from
+/// single-shape probe decks -- one `prstGeom prst="rect"` carrying
+/// `prstMaterial="legacyWireframe"`, which makes PowerPoint draw the
+/// bare wireframe so every edge's position is directly measurable --
+/// exported through PowerPoint's own COM `Slide.Export`, with each
+/// stroke's centre recovered to sub-pixel accuracy from its
+/// antialiasing coverage:
+///
+/// * Across `extrusionH` = 0.5in / 1in / 2in / 3in, the back face's
+///   displacement is linear through the origin (least-squares intercept
+///   -0.19px on offsets of 10.07/20.07/41.07/61.07px).
+/// * Re-exporting one slide at 1x / 2x / 4x pixel dimensions shrinks the
+///   rasterizer's own half-pixel quantization four-fold, and the
+///   recovered fraction converges: 0.30105, 0.30020, 0.30000.
+///
+/// So the value is exactly three tenths, not a fit rounded to look tidy.
+///
+/// **Deliberately not modelled: the ~1.2px silhouette outset.**
+/// PowerPoint's 3-D compositor also paints the whole figure very
+/// slightly larger than its authored box (front-left edge at 248.87px
+/// where the flat 2-D rectangle's own left edge is 250.10px). That is
+/// *not* geometry: re-measured across the same 1x/2x/4x exports the
+/// outset goes 1.24px / 1.71px / 2.94px, which is neither constant in
+/// device pixels (a fixed pad) nor proportional to them (an EMU outset)
+/// -- it is a resolution-dependent artifact of that compositor's own
+/// resampling. An ordinary 2-D rectangle on the identical slide has no
+/// outset at all (`p09`: PowerPoint and this engine agree exactly), so
+/// nothing here is compensating for it. Reproducing it would mean
+/// hard-coding a constant fitted to one export resolution, so this
+/// engine draws the wireframe on the authored geometry and leaves the
+/// sub-pixel difference standing.
+const OBLIQUE_SKEW: f64 = 0.30;
+
+/// The screen-space unit direction an `a:camera prst="oblique*"` sends
+/// the extruded back face, `+x` right and `+y` down; `None` for every
+/// non-oblique preset camera.
+///
+/// The `oblique*` family is a **pure skew**, which is what makes a
+/// wireframe expressible as flat 2-D geometry at all: in every measured
+/// export the front face stays an axis-aligned rectangle at exactly its
+/// authored size and the back face is a plain translation of it -- no
+/// foreshortening, no perspective divide, no rotation. A rotating camera
+/// (`isometric*`, `perspective*`, `orthographicFront`) is a different
+/// projection entirely and returns `None` here, leaving the shape its
+/// flat outline (which is what PowerPoint itself draws for
+/// `orthographicFront` -- probe `p08`, byte-identical to the same slide
+/// with no extrusion at all, since the extrusion runs straight away from
+/// the viewer).
+///
+/// **Eight of the nine directions are measured, not inferred from the
+/// names** — one probe deck per camera, each differing from the next
+/// only in the `@prst` string, each predicted back-face corner landing
+/// within 0.5px of the exported one. The diagonals displace by the
+/// *same* amount on both axes rather than a full skew step per axis, so
+/// the vector is genuinely normalized (`obliqueTopLeft` moves 40.86px on
+/// each axis, `obliqueTop` 57.92px on one — the 1/sqrt(2) ratio, not
+/// 1:1), which is the part a compass name alone would have got wrong.
+///
+/// `obliqueFront` is the exception and is **not** measured: PowerPoint's
+/// own COM `Slide.Export` fails that one deck with
+/// `HRESULT 0x80070570` on repeated attempts while all eight siblings
+/// export cleanly, so no ground truth for it exists here. Its `(0.0,
+/// 0.0)` below is therefore reasoned, not observed — a camera looking
+/// straight down the extrusion axis projects the back face onto the
+/// front one — and it lands on the same "front outline only" path an
+/// absent `@extrusionH` already takes, which is also exactly what
+/// PowerPoint does draw for the analogous non-oblique
+/// `orthographicFront` (probe `p08`).
+fn oblique_camera_direction(prst: &str) -> Option<(f64, f64)> {
+    const D: f64 = std::f64::consts::FRAC_1_SQRT_2;
+    Some(match prst {
+        "obliqueTopLeft" => (-D, -D),
+        "obliqueTop" => (0.0, -1.0),
+        "obliqueTopRight" => (D, -D),
+        "obliqueLeft" => (-1.0, 0.0),
+        "obliqueFront" => (0.0, 0.0),
+        "obliqueRight" => (1.0, 0.0),
+        "obliqueBottomLeft" => (-D, D),
+        "obliqueBottom" => (0.0, 1.0),
+        "obliqueBottomRight" => (D, D),
+        _ => return None,
+    })
+}
+
+/// The `@prst` of the `a:camera` inside an already-captured `a:scene3d`
+/// span. Same raw-`str` scan of a bag entry this module uses everywhere
+/// else; `a:scene3d`'s content model (ECMA-376 20.1.4.1.5) makes
+/// `a:camera` its required first child.
+fn scene3d_camera_prst(scene3d_text: &str) -> Option<String> {
+    let tag = scene3d_text.find("<a:camera")?;
+    extract_own_attr(scene3d_text, tag, "prst")
+}
+
+/// The raw bytes of `p:spPr`'s own `name` child, as `str` — the shared
+/// prologue of every bag scan in this module.
+fn sp_pr_child_text<'a>(sp_pr_bag: &'a UnknownBag, name: &[u8]) -> Option<&'a str> {
+    let bytes = sp_pr_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(name))
+        .map(|e| e.bytes.as_slice())?;
+    std::str::from_utf8(bytes).ok()
+}
+
+/// A shape's `p:spPr/a:sp3d[@prstMaterial="legacyWireframe"]` extruded
+/// **wireframe**, as the flat [`PathKind::CustomPolygon`] that paints it:
+/// the front outline, the extruded back outline, and one connecting edge
+/// per corner — every contour `fill="none"`, so the shape's own resolved
+/// fill is suppressed by the geometry itself rather than by a separate
+/// gate. `None` for every shape outside the disclosed scope below, which
+/// leaves the pre-existing `prstGeom`/`custGeom` kinds untouched.
+///
+/// **What `legacyWireframe` means, measured.** ECMA-376's
+/// `ST_PresetMaterialType` lists the value and describes it only in
+/// prose. Probe decks exported through PowerPoint's own COM
+/// `Slide.Export` pin down three separate rules:
+///
+/// * The material suppresses the **fill** — the surfaces are never
+///   shaded, only the edges are drawn. True even at `extrusionH` absent
+///   (`p01`) and under a non-oblique camera (`p08`); a `matte` material
+///   on the otherwise identical slide paints a full shaded solid
+///   (`p07`, 170k ink pixels against `p01`'s 3k).
+/// * `a:sp3d` is **inert without an `a:scene3d` sibling**. Probes `p09`
+///   and `p11` drop the `a:scene3d` element and keep the identical
+///   `a:sp3d`; PowerPoint paints an ordinary filled 2-D rectangle, at
+///   exactly the authored box. Hence the `a:scene3d` lookup below is a
+///   requirement, not documentation.
+/// * Every edge is drawn, including the ones a solid model would hide:
+///   all four back-face edges and all four corner connectors are
+///   present at full length (both left verticals span the full 305px
+///   face height). There is no hidden-surface removal to implement.
+///
+/// **Disclosed scope — `prstGeom prst="rect"` only.** The wireframe of
+/// any other geometry needs that geometry's own outline as an explicit
+/// vertex run, and for a curve PowerPoint tessellates it and draws a
+/// connector at *every* tessellated vertex (probe `p10`, an `ellipse`,
+/// comes back as a dense hatched band, not four edges) — which for a
+/// 64-vertex silhouette needs 64 + 64 + 128 points against
+/// [`CUSTOM_POLYGON_MAX_POINTS`]'s 64. So a non-`rect` wireframe keeps
+/// its current appearance rather than getting a plausible wrong one. The
+/// corpus authors exactly one `legacyWireframe` shape
+/// (`Test_Examples/pptx/lo_oox_Scene3d_material_wireframe.pptx`) and it
+/// is a `rect`.
+///
+/// `axis_aligned` is the shape's own "no rotation, no flip" flag. The
+/// extrusion offset is a **screen-space** displacement (the camera is a
+/// property of the scene, not of the shape), but this variant's vertices
+/// are expressed in the shape's own local frame and are mapped through
+/// its device quad — so under rotation the offset would rotate with the
+/// shape, which is wrong. A rotated wireframe therefore keeps the front
+/// outline only: still unfilled, which is the larger and
+/// rotation-independent half of the behaviour.
+#[must_use]
+pub fn scene3d_wireframe_path(
+    sp_pr_bag: &UnknownBag,
+    ext_emu: (i64, i64),
+    axis_aligned: bool,
+) -> Option<CustomPath> {
+    let sp3d = sp_pr_child_text(sp_pr_bag, b"sp3d")?;
+    if extract_own_attr(sp3d, 0, "prstMaterial")? != "legacyWireframe" {
+        return None;
+    }
+    // Inert without a scene (probes `p09`/`p11`, above) -- the value is
+    // never read, only its presence.
+    let scene3d = sp_pr_child_text(sp_pr_bag, b"scene3d")?;
+    // `prstGeom` resolving to `PathKind::Rect` is not the same question:
+    // that is also every *unrecognized* preset's fallback, so it would
+    // hand a `pentagon`'s wireframe a rectangle's outline. Read the
+    // literal `@prst`.
+    if extract_own_attr(sp_pr_child_text(sp_pr_bag, b"prstGeom")?, 0, "prst")? != "rect" {
+        return None;
+    }
+    let (cx, cy) = ext_emu;
+    if cx <= 0 || cy <= 0 {
+        return None;
+    }
+
+    /// The shape's own box, as the x100_000 fractions
+    /// [`PathKind::CustomPolygon`] stores, clockwise from top-left.
+    const FRONT: [(i32, i32); 4] = [(0, 0), (100_000, 0), (100_000, 100_000), (0, 100_000)];
+    // group8 moved `CustomPolygon`’s vertices out of the kind and into
+    // the `CustomPath` side table, where `pts`/`contours` are `Vec`s and
+    // `CustomContour::len` is a `u32` — so this builds them directly
+    // instead of filling fixed `CUSTOM_POLYGON_MAX_*` arrays.
+    let mut pts: Vec<(i32, i32)> = FRONT.to_vec();
+    let mut contours = vec![CustomContour {
+        len: 4,
+        sub: 0,
+        fill: PathFillMode::None,
+        stroke: true,
+        closed: true,
+    }];
+
+    if let Some((fx, fy)) = axis_aligned
+        .then(|| extrusion_offset_fractions(scene3d, sp3d, cx, cy))
+        .flatten()
+    {
+        // The back face: the same outline translated by the projected
+        // extrusion. Its fractions fall outside `0..=100_000` (the box
+        // it is offset out of), which `custom_polygon_local_points`
+        // carries as-is into coordinates outside the centred `[-1,1]`
+        // frame -- exactly the "ECMA permits coordinates outside the
+        // box" case that conversion already documents.
+        pts.extend(FRONT.iter().map(|&(x, y)| (x + fx, y + fy)));
+        contours.push(CustomContour {
+            len: 4,
+            sub: 1,
+            fill: PathFillMode::None,
+            stroke: true,
+            closed: true,
+        });
+        // One connector per corner, each its own two-point **open**
+        // contour so `stroke_open_contour` paints the single segment and
+        // no closing edge back along itself.
+        for (i, &(x, y)) in FRONT.iter().enumerate() {
+            pts.push((x, y));
+            pts.push((x + fx, y + fy));
+            contours.push(CustomContour {
+                len: 2,
+                #[allow(clippy::cast_possible_truncation)]
+                sub: 2 + i as u8,
+                fill: PathFillMode::None,
+                stroke: true,
+                closed: false,
+            });
+        }
+    }
+    Some(CustomPath { pts, contours })
+}
+
+/// The extruded back face's displacement, as the x100_000 fractions of
+/// the shape's own `cx`/`cy` that [`PathKind::CustomPolygon`] stores.
+///
+/// `None` when the camera is not one of the nine `oblique*` presets
+/// ([`oblique_camera_direction`]), when `@extrusionH` is absent, zero or
+/// unparseable, or when the projected displacement rounds to nothing on
+/// both axes — every one of which means "draw the front outline only",
+/// the caller's own fall-through.
+fn extrusion_offset_fractions(
+    scene3d_text: &str,
+    sp3d_text: &str,
+    cx: i64,
+    cy: i64,
+) -> Option<(i32, i32)> {
+    let depth_emu: i64 = extract_own_attr(sp3d_text, 0, "extrusionH")?.parse().ok()?;
+    if depth_emu <= 0 {
+        return None;
+    }
+    let (ux, uy) = oblique_camera_direction(&scene3d_camera_prst(scene3d_text)?)?;
+    // One f64 step, and only here: the diagonal cameras' own 1/sqrt(2)
+    // is irrational, so there is no exact rational form for
+    // `round_emu` to take. `extrusionH` is an EMU length, far inside
+    // f64's exact-integer range.
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    let frac = |u: f64, extent: i64| -> i32 {
+        (OBLIQUE_SKEW * depth_emu as f64 * u / extent as f64 * 100_000.0).round() as i32
+    };
+    let (fx, fy) = (frac(ux, cx), frac(uy, cy));
+    ((fx, fy) != (0, 0)).then_some((fx, fy))
+}
+
 /// Scan a shape's `p:spPr` [`UnknownBag`] for its `a:custGeom` child
 /// (`a:prstGeom`'s ECMA-376 choice-group sibling — a shape carries one
 /// or the other, never both) and, when the custom geometry is a single
@@ -1711,6 +1980,22 @@ fn sp_pr_ext_emu(sp_pr: &xenon_model::tree::SpPr) -> (i64, i64) {
         .map_or((0, 0), |e| (e.cx, e.cy))
 }
 
+/// Whether a `p:spPr`'s own transform leaves the shape's local axes
+/// parallel to the slide's -- no rotation and neither flip. A shape with
+/// no `a:xfrm` at all inherits its box from the layout/master and
+/// carries no rotation of its own, so it counts as axis-aligned.
+///
+/// [`scene3d_wireframe_path`]'s own doc comment has why this gates the
+/// extrusion: the offset is a screen-space displacement, and this
+/// variant's vertices travel through the shape's own (rotated) device
+/// quad.
+fn sp_pr_axis_aligned(sp_pr: &xenon_model::tree::SpPr) -> bool {
+    sp_pr
+        .xfrm
+        .as_ref()
+        .is_none_or(|x| x.rot_60kdeg == 0 && !x.flip_h && !x.flip_v)
+}
+
 fn collect_kinds(
     nodes: &[ShapeNode],
     out: &mut Vec<(ObjectId, PathKind)>,
@@ -1725,7 +2010,30 @@ fn collect_kinds(
                     // `or_else` is a true either/or, not a precedence
                     // rule ([`cust_geom_path`]'s own doc comment has the
                     // custom-path slice's full disclosed scope).
-                    if let Some(kind) = prst_geom_kind(&sp_pr.unknown) {
+                    //
+                    // [`scene3d_wireframe_path`] genuinely *is* a
+                    // precedence rule, and comes first: it applies to a
+                    // shape that already has a real `a:prstGeom`
+                    // (`prst="rect"` is one of its own preconditions) and
+                    // replaces that preset's plain filled outline with
+                    // the unfilled extruded wireframe PowerPoint draws
+                    // for `prstMaterial="legacyWireframe"` instead. It
+                    // returns `None` for every other shape, so the
+                    // pre-existing pair below is unaffected.
+                    //
+                    // The `a:custGeom` half of the choice group is no
+                    // longer in this chain: group8 moved a custom path's
+                    // vertices into the `custom_paths` side table, so it
+                    // is resolved by `cust_geom_path` in the `else` arm
+                    // below instead of by a `cust_geom_kind` here.
+                    if let Some(path) = scene3d_wireframe_path(
+                        &sp_pr.unknown,
+                        sp_pr_ext_emu(sp_pr),
+                        sp_pr_axis_aligned(sp_pr),
+                    ) {
+                        out.push((s.id, PathKind::CustomPolygon { id: s.id }));
+                        paths.push((s.id, path));
+                    } else if let Some(kind) = prst_geom_kind(&sp_pr.unknown) {
                         if kind != PathKind::Rect {
                             out.push((s.id, kind));
                         }
@@ -2298,6 +2606,192 @@ mod tests {
         let mut bag = UnknownBag::new();
         bag.push(Anchor::AtStart, xml.to_vec());
         bag
+    }
+
+    /// A `p:spPr` bag carrying several children — what
+    /// [`scene3d_wireframe_path`] needs, since it reads `a:prstGeom`,
+    /// `a:scene3d` and `a:sp3d` together.
+    fn bag_of(parts: &[&[u8]]) -> UnknownBag {
+        let mut bag = UnknownBag::new();
+        for p in parts {
+            bag.push(Anchor::AtStart, p.to_vec());
+        }
+        bag
+    }
+
+    /// The driving fixture's own `p:spPr` children
+    /// (`Test_Examples/pptx/lo_oox_Scene3d_material_wireframe.pptx`
+    /// slide1, "Rectangle 1"), verbatim.
+    const FIXTURE_GEOM: &[u8] = br#"<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>"#;
+    const FIXTURE_SCENE3D: &[u8] =
+        br#"<a:scene3d><a:camera prst="obliqueTopLeft"/><a:lightRig rig="twoPt" dir="t"/></a:scene3d>"#;
+    const FIXTURE_SP3D: &[u8] =
+        br#"<a:sp3d extrusionH="1828800" prstMaterial="legacyWireframe"/>"#;
+    /// That fixture's own authored `a:ext`.
+    const FIXTURE_EXT: (i64, i64) = (4_320_000, 2_880_000);
+
+    /// The extruded wireframe's back face lands where PowerPoint puts
+    /// it.
+    ///
+    /// **The expected numbers come from PowerPoint's own export, not
+    /// from this engine.** `lo_oox_Scene3d_material_wireframe.pptx`
+    /// exported through COM `Slide.Export` at 907x605 puts the front
+    /// face's left edge at x=248.87px and the back face's at x=208.00px,
+    /// and the front/back top edges at y=150.07 and y=92.00-equivalent
+    /// — a displacement of 40.87px on each axis (stroke centres
+    /// recovered from antialiasing coverage; the back-face edges land on
+    /// exact integers, so PowerPoint has snapped them and the true value
+    /// carries about +/-0.5px).
+    ///
+    /// At that export's 907/8_640_763 px-per-EMU scale, the fractions
+    /// asserted below are -8980/100_000 of cx = -387_936 EMU = -40.72px
+    /// and the same EMU distance vertically. Both are inside
+    /// PowerPoint's own snapping interval of the measured 40.87px.
+    #[test]
+    fn scene3d_wireframe_back_face_offset_matches_powerpoints_export() {
+        let bag = bag_of(&[FIXTURE_GEOM, FIXTURE_SCENE3D, FIXTURE_SP3D]);
+        let path =
+            scene3d_wireframe_path(&bag, FIXTURE_EXT, true).expect("fixture is in scope");
+        let (pts, contours) = (path.pts, path.contours);
+        let n_contours = contours.len();
+        // Front outline, back outline, one connector per corner.
+        assert_eq!(n_contours, 6);
+        assert_eq!(&pts[..4], &[(0, 0), (100_000, 0), (100_000, 100_000), (0, 100_000)]);
+        // The back face is the front face translated by the projected
+        // extrusion, up and to the left.
+        assert_eq!(
+            &pts[4..8],
+            &[
+                (-8_980, -13_470),
+                (91_020, -13_470),
+                (91_020, 86_530),
+                (-8_980, 86_530)
+            ]
+        );
+        // Every contour unfilled -- `prstMaterial="legacyWireframe"`
+        // paints edges only, and this is what suppresses the shape's own
+        // resolved `accent1` fill (probe `p07`, the identical slide at
+        // `prstMaterial="matte"`, comes back a shaded solid instead).
+        assert!(contours[..6].iter().all(|c| c.fill == PathFillMode::None));
+        assert!(contours[..6].iter().all(|c| c.stroke));
+        // The two faces close; the four connectors are single segments
+        // and must not draw a closing edge back along themselves.
+        assert_eq!(
+            contours[..6].iter().map(|c| c.closed).collect::<Vec<_>>(),
+            vec![true, true, false, false, false, false]
+        );
+        assert_eq!(
+            contours[..6].iter().map(|c| c.len).collect::<Vec<_>>(),
+            vec![4, 4, 2, 2, 2, 2]
+        );
+    }
+
+    /// `a:sp3d` is inert without an `a:scene3d` sibling — so the shape
+    /// keeps its ordinary filled `prstGeom`, and this producer declines.
+    ///
+    /// Measured, not assumed: probes `p09`/`p11` drop only the
+    /// `a:scene3d` element and keep the identical
+    /// `legacyWireframe` `a:sp3d`; PowerPoint paints a full solid
+    /// rectangle (138_320 ink pixels against the wireframe's 6_507) at
+    /// exactly the authored box.
+    #[test]
+    fn scene3d_wireframe_declines_sp3d_without_a_scene() {
+        let bag = bag_of(&[FIXTURE_GEOM, FIXTURE_SP3D]);
+        assert_eq!(scene3d_wireframe_path(&bag, FIXTURE_EXT, true), None);
+    }
+
+    /// Only `legacyWireframe` suppresses the fill; every other
+    /// `ST_PresetMaterialType` is a real shaded 3-D solid this engine
+    /// does not draw, and must keep its existing appearance rather than
+    /// silently losing its fill (probe `p07`).
+    #[test]
+    fn scene3d_wireframe_declines_other_preset_materials() {
+        let bag = bag_of(&[
+            FIXTURE_GEOM,
+            FIXTURE_SCENE3D,
+            br#"<a:sp3d extrusionH="1828800" prstMaterial="matte"/>"#,
+        ]);
+        assert_eq!(scene3d_wireframe_path(&bag, FIXTURE_EXT, true), None);
+    }
+
+    /// A non-oblique camera projects the extrusion straight away from
+    /// the viewer, so only the front outline is drawn — still unfilled.
+    ///
+    /// PowerPoint agrees exactly: probe `p08` (`orthographicFront`,
+    /// `extrusionH="1828800"`) exports byte-identically to probe `p01`,
+    /// the same slide with no `@extrusionH` at all — 3_040 ink pixels,
+    /// one rectangle.
+    #[test]
+    fn scene3d_wireframe_draws_front_outline_only_under_a_non_oblique_camera() {
+        let bag = bag_of(&[
+            FIXTURE_GEOM,
+            br#"<a:scene3d><a:camera prst="orthographicFront"/></a:scene3d>"#,
+            FIXTURE_SP3D,
+        ]);
+        let path = scene3d_wireframe_path(&bag, FIXTURE_EXT, true).expect("still a wireframe");
+        let n_contours = path.contours.len();
+        assert_eq!(n_contours, 1, "front outline only, no extrusion");
+    }
+
+    /// A rotated or flipped shape keeps the front outline only: the
+    /// extrusion offset is a screen-space displacement and these
+    /// vertices travel through the shape's own rotated device quad, so
+    /// carrying it would rotate the extrusion with the shape.
+    #[test]
+    fn scene3d_wireframe_drops_the_extrusion_on_a_rotated_shape() {
+        let bag = bag_of(&[FIXTURE_GEOM, FIXTURE_SCENE3D, FIXTURE_SP3D]);
+        let path = scene3d_wireframe_path(&bag, FIXTURE_EXT, false).expect("still a wireframe");
+        let n_contours = path.contours.len();
+        assert_eq!(n_contours, 1);
+    }
+
+    /// Disclosed scope: `prst="rect"` only. A curve's wireframe needs
+    /// its tessellated silhouette plus a connector at every tessellated
+    /// vertex (probe `p10`, an `ellipse`, comes back as a dense hatched
+    /// band), which does not fit `CUSTOM_POLYGON_MAX_POINTS`.
+    #[test]
+    fn scene3d_wireframe_declines_non_rect_geometry() {
+        let bag = bag_of(&[
+            br#"<a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom>"#,
+            FIXTURE_SCENE3D,
+            FIXTURE_SP3D,
+        ]);
+        assert_eq!(scene3d_wireframe_path(&bag, FIXTURE_EXT, true), None);
+    }
+
+    /// Each of the eight measurable `oblique*` cameras sends the back
+    /// face the way its own compass name says, and the diagonals are
+    /// **normalized** — the same displacement on both axes, not one full
+    /// skew step each.
+    ///
+    /// Expected signs and the 1/sqrt(2) ratio both come from PowerPoint
+    /// exports: one probe deck per camera, `obliqueTopLeft` displacing
+    /// 40.86px on each axis where `obliqueTop` displaces 57.92px on one.
+    #[test]
+    fn oblique_camera_directions_are_unit_vectors_on_the_compass() {
+        let d = std::f64::consts::FRAC_1_SQRT_2;
+        for (prst, want) in [
+            ("obliqueTopLeft", (-d, -d)),
+            ("obliqueTop", (0.0, -1.0)),
+            ("obliqueTopRight", (d, -d)),
+            ("obliqueLeft", (-1.0, 0.0)),
+            ("obliqueRight", (1.0, 0.0)),
+            ("obliqueBottomLeft", (-d, d)),
+            ("obliqueBottom", (0.0, 1.0)),
+            ("obliqueBottomRight", (d, d)),
+        ] {
+            let got = oblique_camera_direction(prst).expect("an oblique preset");
+            assert!(
+                (got.0 - want.0).abs() < 1e-12 && (got.1 - want.1).abs() < 1e-12,
+                "{prst}: got {got:?}, want {want:?}"
+            );
+            assert!(
+                (got.0.hypot(got.1) - 1.0).abs() < 1e-12,
+                "{prst} must be a unit vector"
+            );
+        }
+        assert_eq!(oblique_camera_direction("isometricRightUp"), None);
+        assert_eq!(oblique_camera_direction("orthographicFront"), None);
     }
 
     #[test]
