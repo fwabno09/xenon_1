@@ -90,6 +90,18 @@
     background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
     font: 12px ui-monospace, Consolas, monospace; color: var(--ink); text-align: left;
   }
+  #nav {
+    display: flex; align-items: center; gap: 14px; margin-top: 14px; flex: none;
+  }
+  #nav[hidden] { display: none; }
+  #nav button {
+    width: 44px; height: 36px; font-size: 15px; line-height: 1;
+    display: flex; align-items: center; justify-content: center;
+  }
+  #counter {
+    min-width: 92px; text-align: center; color: var(--ink-dim);
+    font: 12px ui-monospace, Consolas, monospace;
+  }
   #slideErr {
     display: none; max-width: 620px; padding: 14px;
     background: var(--panel); border: 1px solid var(--err); border-radius: 8px;
@@ -159,6 +171,16 @@
     </div>
     <img id="slide" alt="" hidden>
     <div id="slideErr" role="alert"></div>
+
+    <!-- Explicit prev/next, so slide navigation never depends on the page
+         happening to have keyboard focus. The arrow keys do the same thing;
+         these exist because a control you can see is discoverable and a
+         keybinding is not. -->
+    <div id="nav" hidden>
+      <button id="prevBtn" aria-label="Previous slide" title="Previous slide (Left arrow)">&#9664;</button>
+      <span id="counter" aria-live="polite">–</span>
+      <button id="nextBtn" aria-label="Next slide" title="Next slide (Right arrow)">&#9654;</button>
+    </div>
   </section>
 
   <aside id="report" hidden>
@@ -231,9 +253,18 @@ function applyDeck(state) {
   $("path").value = state.path;
   $("empty").hidden = true;
   $("verifyBtn").disabled = false;
+  $("nav").hidden = false;
   buildStrip();
   showSlide(0);
   setStatus(`${state.slide_count} slide${state.slide_count === 1 ? "" : "s"}`);
+  // **The reason arrow keys used to appear dead after opening a deck.**
+  // The global keydown handler ignores events whose target is an <input>
+  // (so typing a path does not page through slides), and opening a deck
+  // from the path box leaves focus sitting in that box -- so every
+  // subsequent arrow key was swallowed and nothing moved. Hand focus back
+  // to the document so the keyboard works immediately after an open,
+  // which is exactly when a user first reaches for it.
+  $("path").blur();
 }
 
 async function openDeck() {
@@ -299,6 +330,10 @@ async function showSlide(n) {
   }
   const active = document.querySelector('.thumb[aria-current="true"]');
   if (active) active.scrollIntoView({ block: "nearest" });
+
+  $("counter").textContent = `${current + 1} / ${slideCount}`;
+  $("prevBtn").disabled = current === 0;
+  $("nextBtn").disabled = current === slideCount - 1;
 
   const img = $("slide");
   const err = $("slideErr");
@@ -407,6 +442,8 @@ function renderReport() {
 $("openBtn").addEventListener("click", openDeck);
 $("path").addEventListener("keydown", (e) => { if (e.key === "Enter") openDeck(); });
 $("verifyBtn").addEventListener("click", runVerify);
+$("prevBtn").addEventListener("click", () => showSlide(current - 1));
+$("nextBtn").addEventListener("click", () => showSlide(current + 1));
 
 for (const b of document.querySelectorAll("#filters button")) {
   b.addEventListener("click", () => {
