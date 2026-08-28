@@ -277,6 +277,7 @@ mod tests {
                 off_y: 914_400,
                 ext_cx: 6_096_000,
                 ext_cy: 1_143_000,
+                rot_60kdeg: 0,
             },
             text: text.to_string(),
         }

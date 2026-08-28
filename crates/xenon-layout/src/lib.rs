@@ -3,8 +3,13 @@
 //!
 //! Landed so far (raster v0 slice): the single rounding site
 //! ([`math::round_emu`], App K B.46); axis-aligned group-flatten geometry
-//! resolution with no rotation ([`geometry::resolve_shape_rects`], LR-A6
-//! scale/translate half only); and the full B.6 transform math —
+//! resolution with no rotation *composition*
+//! ([`geometry::resolve_shape_rects`], LR-A6 scale/translate half only —
+//! it does now carry each shape's own declared `a:xfrm@rot` alongside the
+//! resolved rect, and [`geometry::ResolvedRect::rotated_aabb`] turns that
+//! pair into the shape's rotated bounding box for SPEC-06's off-slide
+//! rule, but an ancestor group's rotation is still not folded in); and
+//! the full B.6 transform math —
 //! [`affine::Affine2Fx`] (shape-local rotate/flip about center, the
 //! group-child coordinate remap, and nested-group composition,
 //! outermost-last) plus [`scene::resolve_scene`], which flattens a part's

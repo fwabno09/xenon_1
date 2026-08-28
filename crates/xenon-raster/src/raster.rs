@@ -233,6 +233,7 @@ mod tests {
             off_y: 914_400,
             ext_cx: 1_828_800,
             ext_cy: 914_400,
+            rot_60kdeg: 0,
         }];
         let png_bytes =
             render_shape_boxes_png(12_192_000, 6_858_000, &rects).expect("render succeeds");
