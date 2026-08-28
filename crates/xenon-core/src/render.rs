@@ -36,7 +36,7 @@ use xenon_raster::scene::{
 use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::RawTree;
 
-use xenon_layout::color::{densify_gradient_stops, ResolvedColor};
+use xenon_layout::color::{apply_color_transforms, densify_gradient_stops, ResolvedColor};
 
 use crate::chart::{
     format_value_micros, load_chart, ChartBgFill, ChartKind, LegendPos, RawChart,
@@ -82,7 +82,7 @@ use crate::theme::{
     resolve_slide_gradient_fills_with_chain, resolve_slide_path_gradient_fills,
     resolve_slide_shadows, resolve_slide_soft_edges, resolve_slide_stroke_arrow_ends,
     resolve_slide_stroke_styles, resolve_slide_stroke_widths, resolve_slide_strokes_with_chain,
-    show_master_sp, BgTileInfo as ThemeBgTileInfo, ClrMap, ColorScheme, FillColorRef,
+    show_master_sp, BgTileInfo as ThemeBgTileInfo, ClrMap, ColorScheme, FillColorRef, FillRef,
     FillToRect as ThemeFillToRect, FontScheme, GradientPathKind as ThemeGradientPathKind,
     ResolvedGradient, ResolvedOuterShadow, ResolvedPathGradient, ResolvedSoftEdge,
 };
@@ -2327,7 +2327,9 @@ fn resolve_slide_render_inputs(
         mut custom_paths,
         strokes,
         // `mut`: a cell's own `a:tcPr` edge lines contribute real
-        // `a:ln@w` widths (`table_cell_paint_additions` below).
+        // `a:ln@w` widths (`table_cell_paint_additions` below), and a
+        // chart-space outline is the one synthesized shape carrying a
+        // real authored stroke width of its own (`chart_paint_additions`).
         mut widths,
         // `mut`: the table grid lines appended below contribute their own
         // `StrokeStyle` entries (subpixel positioning).
@@ -2527,6 +2529,7 @@ fn resolve_slide_render_inputs(
         chart_custom_paths,
         chart_styles,
         chart_glyph_runs,
+        chart_widths,
     ) = chart_paint_additions(&charts, &scene, &clr_map, &scheme);
     scene.shapes.extend(chart_shapes);
     fills.extend(chart_fills);
@@ -2535,6 +2538,7 @@ fn resolve_slide_render_inputs(
     custom_paths.extend(chart_custom_paths);
     styles.extend(chart_styles);
     glyph_runs.extend(chart_glyph_runs);
+    widths.extend(chart_widths);
     Ok(SlideRenderInputs {
         scene,
         fills,
@@ -4458,37 +4462,76 @@ const CHART_PLOT_BG_ID_SUFFIX: &str = ":chbg-plot";
 /// category order already are.
 const CHART_FULL_CIRCLE_60K: i32 = 21_600_000;
 
-/// Plain mid-gray, this slice's own gridline/spoke color — real
-/// PowerPoint's own default chart gridline is a similarly light,
-/// desaturated gray (this exact value is not independently measured
-/// against a real PowerPoint export; see the module's own honesty note:
-/// this is disclosed as an approximation, not a verified pixel match).
-const CHART_GRIDLINE_COLOR: Rgba8 = Rgba8 {
-    r: 0xD9,
-    g: 0xD9,
-    b: 0xD9,
+/// The gridline/spoke colour used when the file authors its gridlines
+/// bare (`<c:majorGridlines/>`, no `c:spPr`) — `868686`.
+///
+/// **Measured**, where the previous `D9D9D9` here was a guess: every
+/// pre-2013 chart in this corpus authors bare gridlines, and all four of
+/// them (`poi_bar-chart`, `poi_line-chart`, `poi_scatter-chart`,
+/// `poi_radar-chart`) render their gridlines in PowerPoint's own export
+/// as exactly `(134, 134, 134)`, thousands of pixels of it per slide.
+/// `D9D9D9` was not wrong by accident: it is what a *modern* chart's own
+/// authored `tx1` + `lumMod 15000` + `lumOff 85000` resolves to, and
+/// every 2013-and-later file in this corpus authors exactly that — so
+/// those keep painting `D9D9D9`, now by resolving what they actually
+/// say ([`crate::chart::RawChart::gridline_color`]) rather than by a
+/// constant that happened to agree.
+const CHART_GRIDLINE_DEFAULT_COLOR: Rgba8 = Rgba8 {
+    r: 0x86,
+    g: 0x86,
+    b: 0x86,
     a: 255,
 };
 
-/// Axis/category/legend label text size (12pt) — one flat size for every
-/// chart-synthesized text run, matching the same "no chain resolution,
-/// flat engine default" posture [`table_cell_paint_additions`]'s own text
-/// already takes.
+/// Axis/category/legend label text size (12pt), used only when the file
+/// authors none — [`crate::chart::RawChart::label_style`] supplies the
+/// real one for every chart in this corpus that says anything.
 const CHART_TEXT_SZ_CENTIPT: i32 = 1_200;
 
-/// The chart title's own text size (14pt), a step above
-/// [`CHART_TEXT_SZ_CENTIPT`] — this slice's own flat default (no chain
-/// resolution, matching `c:title`'s own real authored/auto text style no
-/// more precisely than every other chart text run here already does).
-const CHART_TITLE_SZ_CENTIPT: i32 = 1_400;
+/// How much larger than the labels an *auto*-styled chart title is —
+/// 120%, applied to the resolved label size when `c:title` itself
+/// authors no `c:txPr`.
+///
+/// **Measured:** `poi_line-chart.pptx`, `poi_bar-chart.pptx` and
+/// `poi_scatter-chart.pptx` all author `c:chartSpace/c:txPr` `sz="1800"`
+/// and no title style at all, and PowerPoint's own export draws their
+/// titles with an 'l' ascender 20px tall against the tick digits' 15px
+/// cap — a 27.5px em against 23.7px, i.e. 21.6pt against 18pt, exactly
+/// 1.2x. At this module's own 12pt label fallback it yields 14.4pt,
+/// within 3% of the flat 14pt that used to be hardcoded here, so a file
+/// authoring nothing at all barely moves.
+const CHART_TITLE_AUTO_SCALE_PCT: i32 = 120;
 
-/// Half this slice's own rough line-height estimate at
-/// [`CHART_TEXT_SZ_CENTIPT`] (a plain `0.5em`, `sz_centipt * 127 / 2`,
-/// EMU) — used only to vertically *center* a label against a gridline/
-/// legend row/radar vertex, never to lay out real multi-line text (no
-/// wrapping, no real ascent/descent metrics the way
-/// [`shape_line_top_offset_emu`] resolves for ordinary shape text).
-const CHART_TEXT_HALF_H_EMU: i64 = (CHART_TEXT_SZ_CENTIPT as i64) * 127 / 2;
+/// One em at `sz_centipt`, in EMU (`sz_centipt * 127` — a centipoint is
+/// 127 EMU). This slice's own rough line height: chart labels are
+/// always one short line, never wrapped or leaded text.
+fn chart_text_line_emu(sz_centipt: i32) -> i64 {
+    i64::from(sz_centipt) * 127
+}
+
+/// Half [`chart_text_line_emu`] — used only to vertically *center* a
+/// label against a gridline/legend row/radar vertex, never to lay out
+/// real multi-line text (no wrapping, no real ascent/descent metrics the
+/// way [`shape_line_top_offset_emu`] resolves for ordinary shape text).
+fn chart_text_half_h_emu(sz_centipt: i32) -> i64 {
+    chart_text_line_emu(sz_centipt) / 2
+}
+
+/// The gap PowerPoint leaves between a chart label and the plot edge it
+/// labels — `0.85em`.
+///
+/// **Measured on both sides of the plot, at two different text sizes:**
+/// the value tick labels of `poi_chart-slide-bg.pptx` and
+/// `oxpt_CU019-Chart-Embedded-Xlsx-41.pptx` (11.97pt) end 13.9px left of
+/// their plot edge, `lo_oox_chart-theme-override.pptx`'s (9pt) end
+/// 9.6px left of its own — 0.87em and 0.80em. The category row below
+/// the plot repeats it: 13.7px on `poi_chart-slide-bg` (0.86em) and
+/// 19.7px on `poi_line-chart` (18pt, 0.82em). Unlike
+/// [`CHART_PLOT_MARGIN_EMU`], which is the same absolute size whatever
+/// the text does, this one tracks the text.
+fn chart_text_gap_emu(sz_centipt: i32) -> i64 {
+    i64::from(sz_centipt) * 127 * 85 / 100
+}
 
 /// [`ChartPaintCtx::text`]'s own minimum carrier-shape box width, EMU —
 /// `500_000` is comfortably many device pixels wide at any real render
@@ -4506,16 +4549,89 @@ const CHART_TEXT_MIN_BOX_EMU: i64 = 500_000;
 /// deliberate gap" rather than an independently chosen number.
 const CHART_LABEL_GAP_EMU: i64 = 45_720;
 
-/// One legend row's own height — `228_600` EMU (`0.25in`), sized to
-/// comfortably clear [`CHART_TEXT_SZ_CENTIPT`] text plus its own swatch.
-const CHART_LEGEND_ITEM_H_EMU: i64 = 228_600;
+/// The fixed inset PowerPoint leaves between a chart frame's own edge
+/// and its plot area, on an edge with nothing else in it — `142_875`
+/// EMU, 15px at 96dpi.
+///
+/// **Measured, and measured to be a constant.** The right-hand inset in
+/// three real PowerPoint exports is 15.2px, 15.5px and 15.5px on chart
+/// frames 853px, 640px and 480px wide (`poi_chart-slide-bg.pptx`,
+/// `oxpt_CU019-Chart-Embedded-Xlsx-41.pptx`,
+/// `lo_oox_chart-theme-override.pptx`), and the last of those authors
+/// 9pt axis text where the first two author ~12pt. So it scales with
+/// neither the frame nor the font: a percentage of the frame — what
+/// this code used before, 4% — was 34px on the widest of the three and
+/// 19px on the narrowest, the same category error the left edge already
+/// had one release earlier.
+const CHART_PLOT_MARGIN_EMU: i64 = 142_875;
 
-/// Horizontal gap between adjacent items in a horizontal (`t`/`b`) legend
-/// row — `228_600` EMU (`0.25in`), the same magnitude as
-/// [`CHART_LEGEND_ITEM_H_EMU`] (a vertical column's own per-item pitch
-/// needs no equivalent constant: consecutive rows already touch, matching
-/// real PowerPoint's own tight vertical legend spacing).
-const CHART_LEGEND_ITEM_GAP_EMU: i64 = 228_600;
+/// The padding between a chart frame's own left edge and the left edge
+/// of the value-axis tick-label column — `91_440` EMU (`0.1in`, 9.6px).
+/// Measured at 9.2px, 9.5px and 9.5px in the same three exports
+/// [`CHART_PLOT_MARGIN_EMU`] cites, taking each label's own shaped
+/// advance box rather than its ink box (a digit's ink starts about half
+/// a pixel inside its advance).
+const CHART_AXIS_LABEL_PAD_EMU: i64 = 91_440;
+
+/// A legend swatch's own side, as a percentage of one em of legend
+/// text — 56%. Measured: `poi_chart-slide-bg.pptx`'s PowerPoint export
+/// draws 9x9px swatches against 11.97pt (15.96px em) legend text.
+const CHART_LEGEND_SWATCH_PCT: i64 = 56;
+
+/// The gap between a legend swatch and its own label, as a percentage of
+/// one em — 15%, i.e. about 2px at 12pt. Measured on the same export
+/// (swatch ends x 541.5, `Series 1`'s advance box starts x 543.5).
+const CHART_LEGEND_SWATCH_GAP_PCT: i64 = 15;
+
+/// The gap between adjacent items in a horizontal legend row, as a
+/// percentage of one em — 70%. Measured: that export's three legend
+/// swatches start at x 533, 611 and 690, a 78.5px pitch against a
+/// 67px item, leaving 11.5px between items.
+const CHART_LEGEND_ITEM_GAP_PCT: i64 = 70;
+
+/// The band a right-hand legend takes out of the frame, beyond
+/// [`CHART_PLOT_MARGIN_EMU`] and the widest legend item itself, as a
+/// percentage of one em — 117%.
+///
+/// Measured: `poi_line-chart.pptx` and `poi_bar-chart.pptx` (identical
+/// frames, identical one-item `Sales` legends, 18pt text) put their
+/// plot's right edge at x 686.5 and 681.5 with the legend block running
+/// x 712-785 inside a frame ending at x 800 — a 15px trailing margin,
+/// a 73px item, and 25.5px / 30.5px of gap. The percentage is the mean
+/// of those two, which is why it is not a rounder number.
+const CHART_LEGEND_RIGHT_GAP_PCT: i64 = 117;
+
+/// The vertical band a chart title takes out of the frame, beyond
+/// [`CHART_PLOT_MARGIN_EMU`], as a percentage of one em of *title*
+/// text — 177%.
+///
+/// Measured across three exports whose title sizes differ by more than
+/// 2x, which is what shows it tracks the title rather than the frame:
+/// `poi_chart-slide-bg.pptx` (18.62pt title, 58.9px band),
+/// `lo_oox_chart-theme-override.pptx` (14pt, 49.0px) and
+/// `poi_line-chart.pptx` (21.6pt auto title, 65.3-68.8px). Reading it
+/// as one line at 120% leading plus a ~57% gap below fits all three to
+/// within 2.5px; the previous `title_h * 10 / 3`, fitted when the title
+/// size was a hardcoded 14pt, was 24px too tall once the real 18.62pt
+/// size was read.
+const CHART_TITLE_BAND_PCT: i64 = 177;
+
+/// The extra band a bottom legend takes, as a percentage of one em of
+/// label text — 230%: one legend line plus the gap above it. Measured
+/// on `poi_chart-slide-bg.pptx`, whose 74.5px bottom band decomposes as
+/// 13.7px gap + 15.96px category line + 15.5px gap + 15.96px legend
+/// line + 13.4px trailing pad.
+const CHART_LEGEND_BOTTOM_BAND_PCT: i64 = 230;
+
+/// The blank strip PowerPoint leaves between the *last* line of text
+/// below a plot (the category row, or the legend row when there is one)
+/// and the chart frame's own bottom edge — `76_200` EMU, 8px.
+///
+/// Measured at 8.3px on `lo_oox_chart-theme-override.pptx` (9pt labels)
+/// and 9.1px on `poi_line-chart.pptx` (18pt), i.e. flat rather than
+/// text-proportional, which is why it is not a percentage like its
+/// neighbours here.
+const CHART_BOTTOM_PAD_EMU: i64 = 76_200;
 
 /// A scatter-chart marker's own radius — `45_720` EMU (`0.05in`), a
 /// small, fixed dot size (real PowerPoint's own default scatter marker is
@@ -4587,6 +4703,32 @@ const CHART_DEFAULT_PALETTE: [Rgba8; 6] = [
 /// fixed built-in palette so the chart still paints deterministically.
 /// Non-solid series fills (`a:gradFill`/`a:blipFill`/`a:pattFill`) fall
 /// through to the cycle by design — a CHT-REQ-2 deferral row.
+/// A [`FillRef`] (base colour plus its authored transform chain) ->
+/// a paint colour, through the same theme resolution and the same
+/// [`apply_color_transforms`] every shape fill already goes through.
+/// `None` when the base is an `a:schemeClr` this deck's own colour map
+/// and scheme cannot resolve — the caller then keeps its own default
+/// rather than painting an invented colour.
+///
+/// [`resolve_chart_color`]'s transform-aware sibling: that one is for
+/// series fills, which are bare `accentN` references in every real
+/// file, and it deliberately keeps the accent-cycle fallback this one
+/// has no business having.
+fn resolve_chart_fill_ref(
+    fill: &FillRef,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<Rgba8> {
+    let base = match &fill.base {
+        FillColorRef::Scheme(name) => resolve_scheme_color_name(name, clr_map, scheme)?,
+        FillColorRef::Srgb(rgb) => *rgb,
+    };
+    Some(resolved_color_to_rgba8(apply_color_transforms(
+        (base.r, base.g, base.b),
+        &fill.transforms,
+    )))
+}
+
 fn resolve_chart_color(
     direct: Option<&FillColorRef>,
     cycle_index: usize,
@@ -4847,6 +4989,17 @@ fn chart_text_width_emu(text: &str, sz_centipt: i32) -> i64 {
 struct ChartPaintCtx<'a> {
     frame_id: ObjectId,
     counter: u32,
+    /// Every non-title label on this chart paints at this size and this
+    /// colour — resolved once per chart in [`chart_paint_additions`]
+    /// from [`crate::chart::RawChart::label_style`], carried here so the
+    /// per-plot-type paint functions cannot each pick their own.
+    label_sz: i32,
+    /// See [`Self::label_sz`].
+    label_color: Rgba8,
+    /// This chart's own resolved gridline/spoke colour
+    /// ([`crate::chart::RawChart::gridline_color`], else
+    /// [`CHART_GRIDLINE_DEFAULT_COLOR`]).
+    gridline_color: Rgba8,
     shapes: &'a mut Vec<ResolvedShape>,
     fills: &'a mut Vec<(ObjectId, Rgba8)>,
     strokes: &'a mut Vec<(ObjectId, Rgba8)>,
@@ -4858,6 +5011,11 @@ struct ChartPaintCtx<'a> {
     custom_paths: &'a mut Vec<(ObjectId, CustomPath)>,
     styles: &'a mut Vec<(ObjectId, StrokeStyle)>,
     glyph_runs: &'a mut Vec<(ObjectId, GlyphRunPaint)>,
+    /// Stroke widths, EMU — only [`ChartPaintCtx::stroke_rect`] pushes
+    /// here. Every other stroked chart element (gridline, spoke, line
+    /// segment) deliberately pushes nothing, keeping the raster
+    /// backend's own scaled hairline.
+    widths: &'a mut Vec<(ObjectId, i64)>,
 }
 
 impl ChartPaintCtx<'_> {
@@ -4945,6 +5103,24 @@ impl ChartPaintCtx<'_> {
             },
         ));
         id
+    }
+
+    /// A stroke-only axis-aligned rectangle at a real, authored width —
+    /// the chart-space outline (`c:chartSpace/c:spPr/a:ln`), and the
+    /// only chart element with a width of its own.
+    fn stroke_rect(&mut self, x0: i64, y0: i64, x1: i64, y1: i64, color: Rgba8, width_emu: i64) {
+        let id = self.next_id();
+        self.shapes.push(ResolvedShape {
+            id,
+            transform: Affine2Fx::IDENTITY,
+            local_off: (x0.min(x1), y0.min(y1)),
+            local_ext: ((x1 - x0).abs(), (y1 - y0).abs()),
+            rot_60kdeg: 0,
+            flip_h: false,
+            flip_v: false,
+        });
+        self.strokes.push((id, color));
+        self.widths.push((id, width_emu));
     }
 
     /// One arbitrary (possibly diagonal) straight stroke-only segment — a
@@ -5154,12 +5330,13 @@ fn chart_plot_rect(
     left_reserve_emu: Option<i64>,
     top_reserve_emu: Option<i64>,
     bottom_reserve_emu: Option<i64>,
+    right_reserve_emu: Option<i64>,
 ) -> (i64, i64, i64, i64) {
     let (fx0, fy0, fx1, fy1) = frame;
     let fw = fx1 - fx0;
     let fh = fy1 - fy0;
     let (mut top_pct, mut bottom_pct, mut left_pct, mut right_pct) =
-        if axis { (5, 10, 10, 4) } else { (4, 4, 4, 4) };
+        if axis { (5, 10, 10, 0) } else { (4, 4, 4, 4) };
     match legend {
         Some(LegendPos::Right | LegendPos::TopRight) => right_pct += 18,
         Some(LegendPos::Left) => left_pct += 18,
@@ -5214,7 +5391,29 @@ fn chart_plot_rect(
         Some(w) if !matches!(legend, Some(LegendPos::Left)) => w.min(fw / 3),
         _ => fw * left_pct / 100,
     };
-    let right = fw * right_pct / 100;
+    // The right edge carries no text of its own, so on an axis chart it
+    // is purely PowerPoint's own fixed frame margin -- plus a legend
+    // band when the legend sits there, which stays a percentage because
+    // this code does not model a legend's real width.
+    // `CHART_PLOT_MARGIN_EMU`'s own doc comment has the three
+    // measurements showing the margin itself is not proportional.
+    //
+    // A pie or radar keeps the 4% it already had: those two size their
+    // own geometry to the SHORTER side of the plot box, so a narrower
+    // box does not simply shift them the way it shifts an axis chart --
+    // swapping the percentage for the fixed margin shrank
+    // `poi_pie-chart`'s wedge circle and cost 0.8 blur_abs.
+    let right = match right_reserve_emu {
+        Some(w) => w.min(fw / 2),
+        None => {
+            let right_margin = if axis {
+                CHART_PLOT_MARGIN_EMU.min(fw / 6)
+            } else {
+                0
+            };
+            right_margin + fw * right_pct / 100
+        }
+    };
     (fx0 + left, fy0 + top, fx1 - right, fy1 - bottom)
 }
 
@@ -5248,25 +5447,25 @@ fn paint_value_gridlines(
         let label = format_value_micros(v);
         if horizontal_lines {
             let y = py1 - round_emu(i128::from(v - axis_min) * i128::from(py1 - py0), i128::from(range));
-            ctx.axis_line(px0, y, px1, y, CHART_GRIDLINE_COLOR);
-            let tw = chart_text_width_emu(&label, CHART_TEXT_SZ_CENTIPT);
+            ctx.axis_line(px0, y, px1, y, ctx.gridline_color);
+            let tw = chart_text_width_emu(&label, ctx.label_sz);
             ctx.text(
-                px0 - CHART_LABEL_GAP_EMU - tw,
-                y - CHART_TEXT_HALF_H_EMU,
+                px0 - chart_text_gap_emu(ctx.label_sz) - tw,
+                y - chart_text_half_h_emu(ctx.label_sz),
                 &label,
-                CHART_TEXT_SZ_CENTIPT,
-                Rgba8::BLACK,
+                ctx.label_sz,
+                ctx.label_color,
             );
         } else {
             let x = px0 + round_emu(i128::from(v - axis_min) * i128::from(px1 - px0), i128::from(range));
-            ctx.axis_line(x, py0, x, py1, CHART_GRIDLINE_COLOR);
-            let tw = chart_text_width_emu(&label, CHART_TEXT_SZ_CENTIPT);
+            ctx.axis_line(x, py0, x, py1, ctx.gridline_color);
+            let tw = chart_text_width_emu(&label, ctx.label_sz);
             ctx.text(
                 x - tw / 2,
-                py1 + CHART_LABEL_GAP_EMU,
+                py1 + chart_text_gap_emu(ctx.label_sz),
                 &label,
-                CHART_TEXT_SZ_CENTIPT,
-                Rgba8::BLACK,
+                ctx.label_sz,
+                ctx.label_color,
             );
         }
         v += step;
@@ -5299,16 +5498,63 @@ fn paint_value_axis_labels_bottom(
         guard += 1;
         let x = px0 + round_emu(i128::from(v - axis_min) * i128::from(px1 - px0), i128::from(range));
         let label = format_value_micros(v);
-        let tw = chart_text_width_emu(&label, CHART_TEXT_SZ_CENTIPT);
+        let tw = chart_text_width_emu(&label, ctx.label_sz);
         ctx.text(
             x - tw / 2,
-            py1 + CHART_LABEL_GAP_EMU,
+            py1 + chart_text_gap_emu(ctx.label_sz),
             &label,
-            CHART_TEXT_SZ_CENTIPT,
-            Rgba8::BLACK,
+            ctx.label_sz,
+            ctx.label_color,
         );
         v += step;
     }
+}
+
+/// One clustered bar's own span inside its category slot, in the
+/// slot's own local coordinates (`0..slot`) — real PowerPoint's exact
+/// `c:gapWidth`/`c:overlap` geometry, which is what decides both how
+/// wide a bar is and how far apart two series' bars sit inside one
+/// category.
+///
+/// Every length in the model is a multiple of one bar's own width `b`:
+/// consecutive series step by `b * (100 - overlap) / 100`, so a cluster
+/// of `series` bars spans `b * (100 + (series - 1) * (100 - overlap)) /
+/// 100`, and the slot adds `gap_pct` percent of `b` of empty space, split
+/// evenly either side of the centred cluster. Solving that for `b` gives
+/// the single denominator this function divides by:
+///
+/// ```text
+///   den = gap_pct + 100 + (series - 1) * (100 - overlap_pct)
+/// ```
+///
+/// **Verified against PowerPoint's own export, not against this
+/// renderer:** `poi_chart-slide-bg.pptx` authors `gapWidth="219"`,
+/// `overlap="-27"` and three series, and its real PowerPoint PNG puts
+/// category 1's three bars at x 283–318, 328–362 and 373–407 on a 202px
+/// category pitch whose slot starts at x 244.4 — slot-local 38.6/73.9,
+/// 83.4/118.6 and 128.1/163.4. `den = 219 + 100 + 2 * 127 = 573`
+/// reproduces every one of those six edges to within half a pixel;
+/// `chart_bar_slot_span_matches_powerpoint_gapwidth_overlap` is that
+/// measurement kept as a test.
+///
+/// A *negative* `overlap_pct` is the common real authoring, not an edge
+/// case: it separates adjacent series' bars rather than overlapping
+/// them, and every chart modern PowerPoint writes in this corpus uses
+/// `-27`. A positive one makes consecutive bars overlap, which paints
+/// correctly for free — series are drawn in document order, so a later
+/// series covers an earlier one exactly as PowerPoint does.
+fn bar_slot_span(slot: i64, gap_pct: i64, overlap_pct: i64, series: i64, j: i64) -> (i64, i64) {
+    let step_pct = 100 - overlap_pct;
+    let den = gap_pct + 100 + (series - 1).max(0) * step_pct;
+    if den <= 0 || slot <= 0 {
+        return (0, 0);
+    }
+    // Doubled throughout so the cluster's own half-gap lead-in stays
+    // exact rather than truncating at the slot's left edge.
+    let lead2 = gap_pct + 2 * j * step_pct;
+    let x0 = round_emu(i128::from(slot) * i128::from(lead2), i128::from(2 * den));
+    let x1 = round_emu(i128::from(slot) * i128::from(lead2 + 200), i128::from(2 * den));
+    (x0, x1)
 }
 
 /// `c:barChart` — clustered bars only (`c:grouping` is not read;
@@ -5319,11 +5565,14 @@ fn paint_value_axis_labels_bottom(
 /// PowerPoint export, where "1st Qtr" (index 0) is the bottom-most bar
 /// and "4th Qtr" (index 3) the top-most, real PowerPoint's own
 /// documented (if unintuitive) horizontal-bar category order. Bar width
-/// within its own category slot is a fixed `100 / (100 + gapWidth)`
-/// fraction split evenly across every series (`c:gapWidth` itself is not
-/// read — both of this task's own bar-chart fixtures author `100`,
-/// hardcoded here as this slice's own fixed default rather than a
-/// per-file value).
+/// and inter-series spacing within a category slot come from the file's
+/// own `c:gapWidth`/`c:overlap` — see [`bar_slot_span`], which carries
+/// the model and its PowerPoint-measured verification.
+///
+/// Gridlines paint **before** the bars, not after: PowerPoint's own
+/// export shows every bar as an unbroken block of series colour, with
+/// the value-axis gridlines passing behind it. Painting them last drew
+/// a 1px light-grey line straight across all twelve bars.
 fn paint_bar_col(
     ctx: &mut ChartPaintCtx,
     chart: &RawChart,
@@ -5345,8 +5594,8 @@ fn paint_bar_col(
     if value_range <= 0 {
         return;
     }
-    const GAP_WIDTH_PCT: i64 = 100; // this slice's own fixed default -- see this function's own doc comment
-    let bar_area_den = 100 + GAP_WIDTH_PCT;
+    let gap_pct = chart.bar_gap_width_pct;
+    let overlap_pct = chart.bar_overlap_pct;
     let n64 = n as i64;
     let s64 = s as i64;
     let t0 = (0 - axis_min).clamp(0, value_range);
@@ -5359,12 +5608,10 @@ fn paint_bar_col(
         .collect();
 
     if !horizontal {
+        paint_value_gridlines(ctx, plot, axis_min, axis_max, value_step, true);
         let slot_w = (px1 - px0) / n64;
-        let bar_area_w = slot_w * 100 / bar_area_den;
-        let per_series_w = (bar_area_w / s64).max(1);
         for i in 0..n {
             let slot_x0 = px0 + (i as i64) * slot_w;
-            let bars_x0 = slot_x0 + (slot_w - bar_area_w) / 2;
             for j in 0..s {
                 let v = chart.series[j]
                     .values
@@ -5372,8 +5619,8 @@ fn paint_bar_col(
                     .copied()
                     .unwrap_or(0)
                     .clamp(axis_min, axis_max);
-                let bx0 = bars_x0 + (j as i64) * per_series_w;
-                let bx1 = bx0 + per_series_w;
+                let (dx0, dx1) = bar_slot_span(slot_w, gap_pct, overlap_pct, s64, j as i64);
+                let (bx0, bx1) = (slot_x0 + dx0, slot_x0 + dx1);
                 let y_top = py1
                     - round_emu(i128::from(v - axis_min) * i128::from(py1 - py0), i128::from(value_range));
                 let y_base = py1
@@ -5381,25 +5628,22 @@ fn paint_bar_col(
                 ctx.fill_rect(bx0, y_top.min(y_base), bx1, y_top.max(y_base), series_colors[j]);
             }
             let label = &chart.categories[i];
-            let tw = chart_text_width_emu(label, CHART_TEXT_SZ_CENTIPT);
+            let tw = chart_text_width_emu(label, ctx.label_sz);
             let cx = slot_x0 + slot_w / 2;
             ctx.text(
                 cx - tw / 2,
-                py1 + CHART_LABEL_GAP_EMU,
+                py1 + chart_text_gap_emu(ctx.label_sz),
                 label,
-                CHART_TEXT_SZ_CENTIPT,
-                Rgba8::BLACK,
+                ctx.label_sz,
+                ctx.label_color,
             );
         }
-        paint_value_gridlines(ctx, plot, axis_min, axis_max, value_step, true);
     } else {
+        paint_value_gridlines(ctx, plot, axis_min, axis_max, value_step, false);
         let slot_h = (py1 - py0) / n64;
-        let bar_area_h = slot_h * 100 / bar_area_den;
-        let per_series_h = (bar_area_h / s64).max(1);
         for i in 0..n {
             let row = n - 1 - i; // reversed -- see this function's own doc comment
             let slot_y0 = py0 + (row as i64) * slot_h;
-            let bars_y0 = slot_y0 + (slot_h - bar_area_h) / 2;
             for j in 0..s {
                 let v = chart.series[j]
                     .values
@@ -5407,8 +5651,8 @@ fn paint_bar_col(
                     .copied()
                     .unwrap_or(0)
                     .clamp(axis_min, axis_max);
-                let by0 = bars_y0 + (j as i64) * per_series_h;
-                let by1 = by0 + per_series_h;
+                let (dy0, dy1) = bar_slot_span(slot_h, gap_pct, overlap_pct, s64, j as i64);
+                let (by0, by1) = (slot_y0 + dy0, slot_y0 + dy1);
                 let x_end = px0
                     + round_emu(i128::from(v - axis_min) * i128::from(px1 - px0), i128::from(value_range));
                 let x_base = px0
@@ -5416,17 +5660,16 @@ fn paint_bar_col(
                 ctx.fill_rect(x_base.min(x_end), by0, x_base.max(x_end), by1, series_colors[j]);
             }
             let label = &chart.categories[i];
-            let tw = chart_text_width_emu(label, CHART_TEXT_SZ_CENTIPT);
+            let tw = chart_text_width_emu(label, ctx.label_sz);
             let cy = slot_y0 + slot_h / 2;
             ctx.text(
-                px0 - CHART_LABEL_GAP_EMU - tw,
-                cy - CHART_TEXT_HALF_H_EMU,
+                px0 - chart_text_gap_emu(ctx.label_sz) - tw,
+                cy - chart_text_half_h_emu(ctx.label_sz),
                 label,
-                CHART_TEXT_SZ_CENTIPT,
-                Rgba8::BLACK,
+                ctx.label_sz,
+                ctx.label_color,
             );
         }
-        paint_value_gridlines(ctx, plot, axis_min, axis_max, value_step, false);
     }
 }
 
@@ -5489,14 +5732,14 @@ fn paint_line(
     }
 
     for (i, label) in chart.categories.iter().enumerate() {
-        let tw = chart_text_width_emu(label, CHART_TEXT_SZ_CENTIPT);
+        let tw = chart_text_width_emu(label, ctx.label_sz);
         let cx = x_at(i);
         ctx.text(
             cx - tw / 2,
-            py1 + CHART_LABEL_GAP_EMU,
+            py1 + chart_text_gap_emu(ctx.label_sz),
             label,
-            CHART_TEXT_SZ_CENTIPT,
-            Rgba8::BLACK,
+            ctx.label_sz,
+            ctx.label_color,
         );
     }
     paint_value_gridlines(ctx, plot, axis_min, axis_max, value_step, true);
@@ -5697,7 +5940,7 @@ fn paint_radar(
                     (side, side),
                     &ring,
                     None,
-                    Some(CHART_GRIDLINE_COLOR),
+                    Some(ctx.gridline_color),
                 );
                 v += tick_step;
             }
@@ -5709,13 +5952,13 @@ fn paint_radar(
             let (fx, fy) = chart_circle_point_frac(0, ring_frac(v));
             let (lx, ly) = chart_frac_to_emu((box_x0, box_y0), side, fx, fy);
             let label = format_value_micros(v);
-            let tw = chart_text_width_emu(&label, CHART_TEXT_SZ_CENTIPT);
+            let tw = chart_text_width_emu(&label, ctx.label_sz);
             ctx.text(
-                lx - tw - CHART_LABEL_GAP_EMU,
-                ly - CHART_TEXT_HALF_H_EMU,
+                lx - tw - chart_text_gap_emu(ctx.label_sz),
+                ly - chart_text_half_h_emu(ctx.label_sz),
                 &label,
-                CHART_TEXT_SZ_CENTIPT,
-                Rgba8::BLACK,
+                ctx.label_sz,
+                ctx.label_color,
             );
             v += tick_step;
         }
@@ -5726,7 +5969,7 @@ fn paint_radar(
             let angle = (i as i64 * i64::from(CHART_FULL_CIRCLE_60K) / n as i64) as i32;
             let (fx, fy) = chart_circle_point_frac(angle, CHART_BOX_HALF_FRAC);
             let (ex, ey) = chart_frac_to_emu((box_x0, box_y0), side, fx, fy);
-            ctx.diagonal_segment(center.0, center.1, ex, ey, CHART_GRIDLINE_COLOR);
+            ctx.diagonal_segment(center.0, center.1, ex, ey, ctx.gridline_color);
         }
     }
     const LABEL_PAD_FRAC: i32 = 8_000; // a small outward nudge past the outer vertex, box-fraction units
@@ -5734,13 +5977,13 @@ fn paint_radar(
         let angle = (i as i64 * i64::from(CHART_FULL_CIRCLE_60K) / n as i64) as i32;
         let (fx, fy) = chart_circle_point_frac(angle, CHART_BOX_HALF_FRAC + LABEL_PAD_FRAC);
         let (lx, ly) = chart_frac_to_emu((box_x0, box_y0), side, fx, fy);
-        let tw = chart_text_width_emu(label, CHART_TEXT_SZ_CENTIPT);
+        let tw = chart_text_width_emu(label, ctx.label_sz);
         ctx.text(
             lx - tw / 2,
-            ly - CHART_TEXT_HALF_H_EMU,
+            ly - chart_text_half_h_emu(ctx.label_sz),
             label,
-            CHART_TEXT_SZ_CENTIPT,
-            Rgba8::BLACK,
+            ctx.label_sz,
+            ctx.label_color,
         );
     }
 
@@ -5785,31 +6028,27 @@ fn paint_legend(
         return;
     }
     let (rx0, ry0, rx1, ry1) = region;
-    let item_h = CHART_LEGEND_ITEM_H_EMU;
-    let swatch = item_h * 6 / 10;
+    let item_h = chart_text_line_emu(ctx.label_sz);
+    let swatch = item_h * CHART_LEGEND_SWATCH_PCT / 100;
+    let swatch_gap = item_h * CHART_LEGEND_SWATCH_GAP_PCT / 100;
+    let item_gap = item_h * CHART_LEGEND_ITEM_GAP_PCT / 100;
+    let sz = ctx.label_sz;
+    let label_color = ctx.label_color;
     if horizontal {
         let item_widths: Vec<i64> = items
             .iter()
-            .map(|(label, _)| {
-                swatch + CHART_LABEL_GAP_EMU + chart_text_width_emu(label, CHART_TEXT_SZ_CENTIPT)
-            })
+            .map(|(label, _)| swatch + swatch_gap + chart_text_width_emu(label, sz))
             .collect();
         let total_w: i64 =
-            item_widths.iter().sum::<i64>() + CHART_LEGEND_ITEM_GAP_EMU * (items.len() as i64 - 1).max(0);
+            item_widths.iter().sum::<i64>() + item_gap * (items.len() as i64 - 1).max(0);
         let avail_w = (rx1 - rx0).max(0);
         let mut x = rx0 + (avail_w - total_w).max(0) / 2;
         let y = ry0 + ((ry1 - ry0) - item_h).max(0) / 2;
         for (i, (label, color)) in items.iter().enumerate() {
             let swatch_y0 = y + (item_h - swatch) / 2;
             ctx.fill_rect(x, swatch_y0, x + swatch, swatch_y0 + swatch, *color);
-            ctx.text(
-                x + swatch + CHART_LABEL_GAP_EMU,
-                y + (item_h - CHART_TEXT_HALF_H_EMU * 2) / 2,
-                label,
-                CHART_TEXT_SZ_CENTIPT,
-                Rgba8::BLACK,
-            );
-            x += item_widths[i] + CHART_LEGEND_ITEM_GAP_EMU;
+            ctx.text(x + swatch + swatch_gap, y, label, sz, label_color);
+            x += item_widths[i] + item_gap;
         }
     } else {
         let total_h = item_h * items.len() as i64;
@@ -5819,13 +6058,7 @@ fn paint_legend(
             let y = start_y + item_h * i as i64;
             let swatch_y0 = y + (item_h - swatch) / 2;
             ctx.fill_rect(rx0, swatch_y0, rx0 + swatch, swatch_y0 + swatch, *color);
-            ctx.text(
-                rx0 + swatch + CHART_LABEL_GAP_EMU,
-                y + (item_h - CHART_TEXT_HALF_H_EMU * 2) / 2,
-                label,
-                CHART_TEXT_SZ_CENTIPT,
-                Rgba8::BLACK,
-            );
+            ctx.text(rx0 + swatch + swatch_gap, y, label, sz, label_color);
         }
     }
 }
@@ -5855,6 +6088,7 @@ fn chart_paint_additions(
     Vec<(ObjectId, CustomPath)>,
     Vec<(ObjectId, StrokeStyle)>,
     Vec<(ObjectId, GlyphRunPaint)>,
+    Vec<(ObjectId, i64)>,
 ) {
     let mut shapes = Vec::new();
     let mut fills = Vec::new();
@@ -5863,6 +6097,7 @@ fn chart_paint_additions(
     let mut custom_paths: Vec<(ObjectId, CustomPath)> = Vec::new();
     let mut styles = Vec::new();
     let mut glyph_runs = Vec::new();
+    let mut widths = Vec::new();
 
     for (frame_id, chart) in charts {
         let Some(frame_shape) = scene.shapes.iter().find(|s| s.id == *frame_id) else {
@@ -5917,12 +6152,43 @@ fn chart_paint_additions(
             chart.kind,
             ChartKind::BarCol { .. } | ChartKind::Line | ChartKind::Scatter
         );
+        // Every label on this chart paints at one resolved size and
+        // colour, and the title at its own -- read from the file's own
+        // `c:txPr` chain (`crate::chart::RawChart::label_style` /
+        // `title_style`) instead of the flat 12pt/14pt/black this used
+        // to hardcode. The fallbacks below are only reached by a file
+        // that authors no `c:txPr` anywhere.
+        let label_sz = chart.label_style.sz_centipt.unwrap_or(CHART_TEXT_SZ_CENTIPT);
+        let label_color = chart
+            .label_style
+            .color
+            .as_ref()
+            .and_then(|f| resolve_chart_fill_ref(f, clr_map, scheme))
+            .unwrap_or(Rgba8::BLACK);
+        let gridline_color = chart
+            .gridline_color
+            .as_ref()
+            .and_then(|f| resolve_chart_fill_ref(f, clr_map, scheme))
+            .unwrap_or(CHART_GRIDLINE_DEFAULT_COLOR);
+        let title_sz = chart
+            .title_style
+            .sz_centipt
+            .unwrap_or(label_sz * CHART_TITLE_AUTO_SCALE_PCT / 100);
+        let title_bold = chart.title_style.bold.unwrap_or(true);
+        let title_color = chart
+            .title_style
+            .color
+            .as_ref()
+            .and_then(|f| resolve_chart_fill_ref(f, clr_map, scheme))
+            .unwrap_or(Rgba8::BLACK);
+        let label_gap_emu = chart_text_gap_emu(label_sz);
+        let label_line_emu = chart_text_line_emu(label_sz);
         // Whatever text actually sits to the LEFT of the plot:
         // category labels for a horizontal bar chart, value tick
         // labels for every other axis chart. Measured with the same
-        // `chart_text_width_emu` and painted at the same
-        // `CHART_LABEL_GAP_EMU` those labels themselves use, so the
-        // reservation and the drawing cannot drift apart.
+        // `chart_text_width_emu` and placed at the same
+        // `chart_text_gap_emu` those labels themselves are drawn at, so
+        // the reservation and the drawing cannot drift apart.
         let left_reserve = has_axis.then(|| {
             let labels: Vec<String> = if matches!(
                 chart.kind,
@@ -5944,35 +6210,80 @@ fn chart_paint_additions(
                 }
                 out
             };
+            // Frame padding, then the widest label's own advance
+            // box, then the gap to the plot -- the decomposition
+            // measured in `CHART_AXIS_LABEL_PAD_EMU`'s and
+            // `chart_text_gap_emu`'s own doc comments. The
+            // narrower labels right-align against the same column
+            // edge, which is what PowerPoint does (its `3` sits flush
+            // under its `3.5`).
             labels
                 .iter()
-                .map(|s| chart_text_width_emu(s, CHART_TEXT_SZ_CENTIPT))
+                .map(|s| chart_text_width_emu(s, label_sz))
                 .max()
                 .unwrap_or(0)
-                + CHART_LABEL_GAP_EMU * 2
+                + CHART_AXIS_LABEL_PAD_EMU
+                + label_gap_emu
         });
-        // One line of text plus padding above and below roughly equal
-        // to the text height -- 10/3 of it in total, fitted to the
-        // four band measurements in `chart_plot_rect` (residuals
-        // -5.7px, +0.3px, +4.8px, +2.8px). Only for axis charts: pie
-        // and radar keep the percentage path they are already
-        // well-served by.
-        let text_h_emu = i64::from(CHART_TEXT_SZ_CENTIPT) * 127;
-        let title_h_emu = i64::from(CHART_TITLE_SZ_CENTIPT) * 127;
-        let top_reserve = has_axis.then(|| {
-            if title_text.is_some() {
-                title_h_emu * 10 / 3
-            } else {
-                CHART_LABEL_GAP_EMU * 2
-            }
+        // The bands above and below the plot, built out of the text
+        // that actually sits in them at the size it is actually painted
+        // -- see `CHART_TITLE_BAND_PCT` and `CHART_LEGEND_BOTTOM_BAND_
+        // PCT` for the exports each number was measured on. Only for
+        // axis charts: pie and radar keep the percentage path they are
+        // already well-served by.
+        let title_band = title_text.as_ref().map(|_| {
+            CHART_PLOT_MARGIN_EMU + chart_text_line_emu(title_sz) * CHART_TITLE_BAND_PCT / 100
         });
+        let top_reserve = if has_axis {
+            Some(title_band.unwrap_or(CHART_PLOT_MARGIN_EMU))
+        } else if matches!(chart.kind, ChartKind::Radar) {
+            // A radar hangs its own category labels OUTSIDE the plot
+            // box (half a line of text plus `LABEL_PAD_FRAC` above the
+            // top vertex), so a title sized from the file instead of a
+            // flat 14pt lands on top of `1st Qtr` unless a real band is
+            // reserved -- 12 rows of overlap on `poi_radar-chart`
+            // before this. The 4% is the same base the percentage path
+            // already uses; only the flat `+10%` for a title changes.
+            // With the band, that file's title occupies rows 164-182
+            // against PowerPoint's own 164-183.
+            //
+            // A pie deliberately does NOT get this: its wedges are
+            // inscribed in the plot box rather than hung outside it, so
+            // a taller top band just shrinks the circle -- worth 1.1
+            // blur_abs against `poi_pie-chart`'s own export when this
+            // was applied to both.
+            title_band.map(|band| (frame.3 - frame.1) * 4 / 100 + band)
+        } else {
+            None
+        };
         let bottom_reserve = has_axis.then(|| {
-            let legend_row = if matches!(legend_pos, Some(LegendPos::Bottom)) {
-                CHART_LEGEND_ITEM_H_EMU
+            let legend_band = if matches!(legend_pos, Some(LegendPos::Bottom)) {
+                label_line_emu * CHART_LEGEND_BOTTOM_BAND_PCT / 100
             } else {
                 0
             };
-            text_h_emu * 10 / 3 + legend_row
+            label_gap_emu + label_line_emu + legend_band + CHART_BOTTOM_PAD_EMU
+        });
+        // A right-hand legend's own band, measured the same way the
+        // left one is: the widest item this code will actually draw,
+        // plus the frame margin beyond it and the gap before it
+        // (`CHART_LEGEND_RIGHT_GAP_PCT`). The 18%-of-frame guess it
+        // replaces was 12px too wide on `poi_bar-chart`.
+        let right_reserve = (has_axis
+            && matches!(legend_pos, Some(LegendPos::Right | LegendPos::TopRight)))
+        .then(|| {
+            let widest = legend_items
+                .iter()
+                .map(|(label, _)| chart_text_width_emu(label, label_sz))
+                .max()
+                .unwrap_or(0);
+            CHART_PLOT_MARGIN_EMU
+                + label_line_emu
+                    * (CHART_LEGEND_SWATCH_PCT
+                        + CHART_LEGEND_SWATCH_GAP_PCT
+                        + CHART_LEGEND_RIGHT_GAP_PCT)
+                    / 100
+                + widest
         });
         let plot = chart_plot_rect(
             frame,
@@ -5982,6 +6293,7 @@ fn chart_paint_additions(
             left_reserve,
             top_reserve,
             bottom_reserve,
+            right_reserve,
         );
         if plot.2 <= plot.0 || plot.3 <= plot.1 {
             continue;
@@ -5990,6 +6302,9 @@ fn chart_paint_additions(
         let mut ctx = ChartPaintCtx {
             frame_id: *frame_id,
             counter: 0,
+            label_sz,
+            label_color,
+            gridline_color,
             shapes: &mut shapes,
             fills: &mut fills,
             strokes: &mut strokes,
@@ -5997,6 +6312,7 @@ fn chart_paint_additions(
             custom_paths: &mut custom_paths,
             styles: &mut styles,
             glyph_runs: &mut glyph_runs,
+            widths: &mut widths,
         };
 
         // Chart-own background fills (`c:chartSpace/c:spPr` over the
@@ -6026,6 +6342,17 @@ fn chart_paint_additions(
                 }
             }
         }
+        // The chart space's own outline, painted with its background
+        // and before any content: `poi_chart-texture-bg.pptx` and
+        // `poi_chart-picture-bg.pptx` both author a 2.25pt
+        // `accent1`/`lumMod 75000` frame that PowerPoint draws as a 3px
+        // `2F5597` rectangle around the whole chart, and that this
+        // renderer painted not at all.
+        if let Some(border) = &chart.chart_space_border {
+            if let Some(rgba) = resolve_chart_fill_ref(&border.color, clr_map, scheme) {
+                ctx.stroke_rect(frame.0, frame.1, frame.2, frame.3, rgba, border.width_emu);
+            }
+        }
         if let Some(bg) = &chart.plot_area_bg {
             match bg {
                 ChartBgFill::Solid(color) => {
@@ -6052,29 +6379,47 @@ fn chart_paint_additions(
         if let Some(pos) = legend_pos {
             let (region, horizontal) = match pos {
                 LegendPos::Right | LegendPos::TopRight => {
-                    ((plot.2 + CHART_LABEL_GAP_EMU, plot.1, frame.2, plot.3), false)
+                    ((plot.2 + label_gap_emu, plot.1, frame.2, plot.3), false)
                 }
-                LegendPos::Left => {
-                    ((frame.0, plot.1, plot.0 - CHART_LABEL_GAP_EMU, plot.3), false)
-                }
-                LegendPos::Top => ((plot.0, frame.1, plot.2, plot.1 - CHART_LABEL_GAP_EMU), true),
-                LegendPos::Bottom => {
-                    ((plot.0, plot.3 + CHART_LABEL_GAP_EMU, plot.2, frame.3), true)
-                }
+                LegendPos::Left => ((frame.0, plot.1, plot.0 - label_gap_emu, plot.3), false),
+                LegendPos::Top => ((plot.0, frame.1, plot.2, plot.1 - label_gap_emu), true),
+                // A bottom legend sits BELOW the category row, not
+                // beside it: starting the band at the plot edge and
+                // centring in it put the legend on top of the category
+                // labels' own line.
+                LegendPos::Bottom => (
+                    (
+                        plot.0,
+                        plot.3 + label_gap_emu + label_line_emu,
+                        plot.2,
+                        frame.3,
+                    ),
+                    true,
+                ),
             };
             paint_legend(&mut ctx, &legend_items, region, horizontal);
         }
 
         if let Some(title) = &title_text {
-            let tw = chart_text_width_emu(title, CHART_TITLE_SZ_CENTIPT);
+            let tw = chart_text_width_emu(title, title_sz);
             let tx = frame.0 + ((frame.2 - frame.0) - tw) / 2;
-            let ty = frame.1;
-            ctx.text_styled(tx, ty, title, CHART_TITLE_SZ_CENTIPT, Rgba8::BLACK, true);
+            // One frame margin down, matching the 15.2/15.3/15.5px
+            // measured above the title in the three exports
+            // `CHART_PLOT_MARGIN_EMU` cites, less 0.14em: this crate's
+            // own text carrier puts a run's baseline ~0.89em below the
+            // box top it is handed, where PowerPoint's own title line
+            // puts it ~0.75em down, so an unadjusted box lands the
+            // title 3.3px low at 18.62pt (`poi_chart-slide-bg`) and
+            // 4.0px low at 21.6pt (`poi_line-chart`) -- 0.13em and
+            // 0.14em, the same fraction at both sizes.
+            let ty = frame.1 + CHART_PLOT_MARGIN_EMU
+                - chart_text_line_emu(title_sz) * 14 / 100;
+            ctx.text_styled(tx, ty, title, title_sz, title_color, title_bold);
         }
     }
 
     (
-        shapes, fills, strokes, kinds, custom_paths, styles, glyph_runs,
+        shapes, fills, strokes, kinds, custom_paths, styles, glyph_runs, widths,
     )
 }
 
@@ -12274,5 +12619,248 @@ mod ole_preview_gate_tests {
             (ObjectId::from_key("b"), png.clone(), ImageCrop::NONE),
         ];
         assert_eq!(drop_undecodable_metafile_previews(input.clone()), input);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod chart_bar_geometry_tests {
+    use super::*;
+
+    /// Every expected number here was measured off **PowerPoint's own
+    /// PNG export** of `poi_chart-slide-bg.pptx`, never off this
+    /// renderer.
+    ///
+    /// That file authors `c:gapWidth val="219"`, `c:overlap val="-27"`
+    /// and three series. In the export, category 1's three bars occupy
+    /// pixel columns 283-318, 328-362 and 373-407; the category pitch is
+    /// 202px (categories start at x 283, 485, 687, 889) and the plot's
+    /// own left edge therefore sits at x 244.4. Subtracting that leaves
+    /// the six slot-local edges below.
+    ///
+    /// The tolerance is 0.6px: a solid run of pixels locates its own
+    /// edge only to within half a pixel, and this is a continuous
+    /// geometry function being checked against a quantised measurement.
+    /// Working in thousandths of a pixel keeps the assertion readable
+    /// (`bar_slot_span` is a pure linear map, so its unit is whatever
+    /// the caller's `slot` is in).
+    #[test]
+    fn chart_bar_slot_span_matches_powerpoint_gapwidth_overlap() {
+        const SLOT: i64 = 202_000; // 202px, in thousandths of a pixel
+        const TOL: i64 = 600; // 0.6px
+        let measured = [
+            (38_100, 74_100),   // 283..318 inclusive, minus 244.4
+            (83_600, 118_100),  // 328..362
+            (128_600, 163_100), // 373..407
+        ];
+        for (j, (want0, want1)) in measured.iter().enumerate() {
+            let (got0, got1) = bar_slot_span(SLOT, 219, -27, 3, j as i64);
+            assert!(
+                (got0 - want0).abs() <= TOL && (got1 - want1).abs() <= TOL,
+                "series {j}: got {got0}..{got1}, PowerPoint has {want0}..{want1}"
+            );
+        }
+        // The consequences that make the render look right, stated
+        // directly: three equal bars, separated rather than touching.
+        let spans: Vec<(i64, i64)> = (0..3).map(|j| bar_slot_span(SLOT, 219, -27, 3, j)).collect();
+        let widths: Vec<i64> = spans.iter().map(|(a, b)| b - a).collect();
+        // Each edge rounds independently, so two bars can differ by
+        // one unit -- a thousandth of a pixel here, and sub-EMU in the
+        // real call. PowerPoint quantises the same way: its own three
+        // bars are 36/35/35 pixel columns wide.
+        assert!((widths[0] - widths[1]).abs() <= 1);
+        assert!((widths[1] - widths[2]).abs() <= 1);
+        assert!(
+            (widths[0] - 35_250).abs() <= TOL,
+            "PowerPoint's bars are 35.25px wide on a 202px slot, got {}",
+            widths[0]
+        );
+        for w in [(spans[1].0 - spans[0].1), (spans[2].0 - spans[1].1)] {
+            assert!(
+                (w - 9_520).abs() <= TOL,
+                "a -27% overlap separates the bars by 27% of a bar width \
+                 (9.52px here), got {w}"
+            );
+        }
+        // Centred: the lead-in and the tail-out are the same half-gap.
+        assert_eq!(spans[0].0, SLOT - spans[2].1);
+    }
+
+    /// `gapWidth=100`, `overlap=0`, one series -- what
+    /// `poi_bar-chart.pptx` authors, and the case the previous fixed
+    /// `100 / (100 + gapWidth)` code already got right. Reading the file
+    /// must not move it: half the slot, centred.
+    #[test]
+    fn chart_bar_slot_span_is_unchanged_for_the_single_series_default() {
+        assert_eq!(bar_slot_span(200_000, 100, 0, 1, 0), (50_000, 150_000));
+    }
+
+    /// A positive `c:overlap` really does overlap: the second series'
+    /// bar starts before the first one's ends. Painting order (document
+    /// order) then puts the later series on top, matching PowerPoint.
+    #[test]
+    fn chart_bar_slot_span_overlaps_for_a_positive_overlap() {
+        let a = bar_slot_span(200_000, 150, 50, 2, 0);
+        let b = bar_slot_span(200_000, 150, 50, 2, 1);
+        assert!(b.0 < a.1, "bars must overlap: {a:?} then {b:?}");
+    }
+
+    /// Degenerate inputs collapse to an empty span rather than dividing
+    /// by zero or producing a negative-width rect.
+    #[test]
+    fn chart_bar_slot_span_is_empty_for_a_degenerate_slot() {
+        assert_eq!(bar_slot_span(0, 219, -27, 3, 0), (0, 0));
+        assert_eq!(bar_slot_span(-5, 219, -27, 3, 0), (0, 0));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod chart_text_style_tests {
+    use super::*;
+    use crate::chart::ChartTextStyle;
+    use xenon_layout::color::ColorTransformOp;
+
+    /// The Office theme's own `dk1`/`lt1` plus the identity colour map,
+    /// which is what every fixture here carries.
+    fn office_theme() -> (ClrMap, ColorScheme) {
+        let theme = br#"<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:themeElements><a:clrScheme name="Office"><a:dk1><a:srgbClr val="000000"/></a:dk1><a:lt1><a:srgbClr val="FFFFFF"/></a:lt1><a:dk2><a:srgbClr val="44546A"/></a:dk2><a:lt2><a:srgbClr val="E7E6E6"/></a:lt2><a:accent1><a:srgbClr val="4472C4"/></a:accent1><a:accent2><a:srgbClr val="ED7D31"/></a:accent2><a:accent3><a:srgbClr val="A5A5A5"/></a:accent3><a:accent4><a:srgbClr val="FFC000"/></a:accent4><a:accent5><a:srgbClr val="5B9BD5"/></a:accent5><a:accent6><a:srgbClr val="70AD47"/></a:accent6><a:hlink><a:srgbClr val="0563C1"/></a:hlink><a:folHlink><a:srgbClr val="954F72"/></a:folHlink></a:clrScheme></a:themeElements></a:theme>"#;
+        let master = br#"<p:sldMaster xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/></p:sldMaster>"#;
+        let theme_tree = RawTree::parse(theme, &XmlLimits::default()).expect("theme parses");
+        let master_tree = RawTree::parse(master, &XmlLimits::default()).expect("master parses");
+        (
+            crate::theme::read_clr_map(&master_tree).expect("clr map"),
+            crate::theme::read_color_scheme(&theme_tree).expect("colour scheme"),
+        )
+    }
+
+    /// **Both expected colours are PowerPoint's own exported pixels**,
+    /// not this renderer's.
+    ///
+    /// `poi_chart-slide-bg.pptx` writes its labels and its gridlines as
+    /// the same base colour -- `tx1`, which is black -- distinguished
+    /// only by the transform chain hung off it. In PowerPoint's export,
+    /// the darkest pixel of every tick digit, category label, legend
+    /// entry and the title is exactly `(89, 89, 89)`, and every
+    /// gridline pixel is exactly `(217, 217, 217)`. Dropping the chain
+    /// (which is all `scheme_or_srgb_color_in` reads) paints both pure
+    /// black.
+    #[test]
+    fn chart_text_and_gridline_colours_match_powerpoints_own_pixels() {
+        let (clr_map, scheme) = office_theme();
+        let tx1 = |ops: Vec<ColorTransformOp>| FillRef {
+            base: FillColorRef::Scheme("tx1".to_string()),
+            transforms: ops,
+        };
+        let label = resolve_chart_fill_ref(
+            &tx1(vec![
+                ColorTransformOp::LumMod(65_000),
+                ColorTransformOp::LumOff(35_000),
+            ]),
+            &clr_map,
+            &scheme,
+        )
+        .expect("tx1 resolves");
+        assert_eq!(
+            (label.r, label.g, label.b),
+            (89, 89, 89),
+            "PowerPoint draws poi_chart-slide-bg's labels 595959"
+        );
+
+        let grid = resolve_chart_fill_ref(
+            &tx1(vec![
+                ColorTransformOp::LumMod(15_000),
+                ColorTransformOp::LumOff(85_000),
+            ]),
+            &clr_map,
+            &scheme,
+        )
+        .expect("tx1 resolves");
+        assert_eq!(
+            (grid.r, grid.g, grid.b),
+            (0xD9, 0xD9, 0xD9),
+            "PowerPoint draws that file's gridlines D9D9D9 -- which is              also what CHART_GRIDLINE_DEFAULT_COLOR used to be hardcoded              to for every file, right one and wrong the other"
+        );
+
+        // The bare-gridlines default is the OTHER measurement: every
+        // pre-2013 chart in the corpus renders 868686.
+        assert_eq!(
+            (
+                CHART_GRIDLINE_DEFAULT_COLOR.r,
+                CHART_GRIDLINE_DEFAULT_COLOR.g,
+                CHART_GRIDLINE_DEFAULT_COLOR.b
+            ),
+            (134, 134, 134)
+        );
+    }
+
+    /// `poi_chart-texture-bg.pptx` and `poi_chart-picture-bg.pptx` both
+    /// author their chart-space outline as `accent1` + `lumMod 75000`.
+    /// **The expected value is PowerPoint's own exported pixel**: that
+    /// frame renders `(47, 85, 151)` in both, three device pixels wide,
+    /// at 2.25pt.
+    #[test]
+    fn chart_space_outline_colour_matches_powerpoints_own_pixels() {
+        let (clr_map, scheme) = office_theme();
+        let border = resolve_chart_fill_ref(
+            &FillRef {
+                base: FillColorRef::Scheme("accent1".to_string()),
+                transforms: vec![ColorTransformOp::LumMod(75_000)],
+            },
+            &clr_map,
+            &scheme,
+        )
+        .expect("accent1 resolves");
+        assert_eq!((border.r, border.g, border.b), (47, 85, 151));
+    }
+
+    /// An unresolvable scheme name yields `None`, so the caller keeps
+    /// its own default instead of painting an invented colour.
+    #[test]
+    fn chart_fill_ref_is_none_when_the_scheme_name_does_not_resolve() {
+        let (clr_map, scheme) = office_theme();
+        assert_eq!(
+            resolve_chart_fill_ref(
+                &FillRef {
+                    base: FillColorRef::Scheme("phClr".to_string()),
+                    transforms: Vec::new(),
+                },
+                &clr_map,
+                &scheme,
+            ),
+            None
+        );
+    }
+
+    /// The auto-title size rule, and that an authored size wins over
+    /// it. Measured: `poi_line-chart.pptx` authors `sz="1800"` on
+    /// `c:chartSpace` and no title style, and PowerPoint draws its
+    /// title at 21.6pt -- 120%. `poi_chart-slide-bg.pptx` authors
+    /// `sz="1862"` on `c:title` itself, and that is what shows.
+    #[test]
+    fn chart_title_size_is_the_authored_one_else_120_percent_of_the_labels() {
+        let auto = ChartTextStyle::default();
+        let label_sz = 1800;
+        assert_eq!(
+            auto.sz_centipt
+                .unwrap_or(label_sz * CHART_TITLE_AUTO_SCALE_PCT / 100),
+            2160
+        );
+        let authored = ChartTextStyle {
+            sz_centipt: Some(1862),
+            ..ChartTextStyle::default()
+        };
+        assert_eq!(
+            authored
+                .sz_centipt
+                .unwrap_or(label_sz * CHART_TITLE_AUTO_SCALE_PCT / 100),
+            1862
+        );
+        // With nothing authored anywhere the fallback label size gives
+        // 14.4pt, within 3% of the flat 14pt this replaced.
+        assert_eq!(
+            CHART_TEXT_SZ_CENTIPT * CHART_TITLE_AUTO_SCALE_PCT / 100,
+            1440
+        );
     }
 }
