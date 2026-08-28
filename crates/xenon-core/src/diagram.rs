@@ -1609,8 +1609,10 @@ mod tests {
         );
         assert_eq!(
             span_text(&s.line_span),
-            Some(r#"<a:solidFill><a:schemeClr val="accent1"/></a:solidFill>"#),
-            "the a:ln-nested a:solidFill is unaffected by the fill kind"
+            Some(
+                r#"<a:solidFill><a:schemeClr val="accent1"><a:hueOff val="0"/><a:satOff val="0"/><a:lumOff val="0"/><a:alphaOff val="0"/></a:schemeClr></a:solidFill>"#
+            ),
+            "the a:ln-nested a:solidFill is unaffected by the fill kind -- and it is              captured WHOLE, the four zero-valued *Off children this real fixture              authors included"
         );
     }
 
