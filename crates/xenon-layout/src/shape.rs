@@ -6,10 +6,15 @@
 //! "first slice" in this engine has taken (ellipse-only geometry,
 //! rect-only `prstGeom` fallback, single-fill-category resolvers, …):
 //! [`Shaper::shape`] shapes exactly **one run** of text against **one**
-//! already-loaded font, left-to-right only. No bidi, no line-breaking, no
-//! multi-run composition, no font fallback/substitution, no complex-script
-//! positioning beyond whatever rustybuzz's own default shaper plan already
-//! produces for the script it auto-detects from the text. `Shaper::shape`
+//! already-loaded font, in exactly **one direction per run** — LTR
+//! always, except that a *uniformly* strongly-RTL run (and only such a
+//! run — see [`run_is_uniformly_rtl`], `font-intake-004`'s companion
+//! fix) shapes RTL, so pure-Hebrew runs stop painting mirrored. No
+//! per-level bidi sub-run splitting within one shape call, no
+//! line-breaking, no multi-run composition, no font
+//! fallback/substitution, no complex-script positioning beyond whatever
+//! rustybuzz's own default shaper plan already produces for the script
+//! it auto-detects from the text. `Shaper::shape`
 //! itself leaves output in the font's own design units (whatever
 //! `unitsPerEm` its own `head` table declares) — [`advance_to_emu`] /
 //! [`ShapedGlyph::to_emu`] (SPEC-04 LR-A3 step 3, App K B.8) now provide
@@ -71,7 +76,10 @@ pub struct ShapedGlyph {
 }
 
 /// One shaped run's output: every glyph in shaped (visual, not logical)
-/// order, left-to-right for this slice.
+/// order — paint the glyphs sequentially left-to-right from the pen and
+/// the text displays correctly, for LTR-shaped and (since
+/// `font-intake-004`'s companion fix) uniformly-RTL-shaped runs alike;
+/// see [`run_is_uniformly_rtl`] for exactly which runs shape RTL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShapedRun {
     /// The run's own glyphs, visual order.
@@ -87,8 +95,60 @@ pub struct ShapedRun {
 /// project takes. An empty `text` is not a failure — it shapes to an
 /// empty (not `None`) glyph list.
 pub trait Shaper {
-    /// Shape one left-to-right run.
+    /// Shape one run into visual-order glyphs (one direction per run —
+    /// see [`run_is_uniformly_rtl`] for how that direction is chosen).
     fn shape(&self, font_bytes: &[u8], text: &str) -> Option<ShapedRun>;
+}
+
+/// Should this one run's whole buffer be shaped right-to-left? `true`
+/// exactly when the text contains at least one strongly-RTL character
+/// (UAX #9 bidi class `R` or `AL`) and every other character is
+/// direction-neutral in a way that cannot disagree: whitespace (`WS`),
+/// paragraph/segment separators (`B`/`S` — a stray control reaching a
+/// run shapes the same either way), boundary-neutral format characters
+/// (`BN` — ZWJ/ZWNJ and friends), or a non-spacing mark (`NSM`, which
+/// UAX #9 W1 attaches to whatever precedes it — Hebrew nikud, Arabic
+/// harakat). **Anything else — a Latin letter, a digit (`EN`/`AN`), an
+/// `ON` neutral like paired punctuation — keeps the run LTR**, this
+/// module's long-standing existing behavior, deliberately: one buffer
+/// gets exactly one direction, so a genuinely mixed-direction run needs
+/// UAX #9 level itemization *before* shaping (each level run shaped
+/// separately with its own direction — LR-A3 step 2, the still-open gap
+/// this module's doc comment names; [`crate::bidi::itemize_by_bidi_level`]
+/// computes the levels but nothing routes per-level sub-runs into this
+/// shaper yet). Shaping a mixed run wholesale-RTL would *reverse its
+/// embedded LTR/digit stretches* — strictly worse than the status quo —
+/// so this predicate is all-or-nothing on purpose, the same posture
+/// `xenon_core::fonts::coverage_fallback_face` takes for the same
+/// reason.
+///
+/// **Why this exists at all** (the real, pixel-verified bug): this
+/// shaper always forced `Direction::LeftToRight`, which paints an RTL
+/// run's glyphs in logical order — mirrored text. Every RTL script was
+/// invisible to that bug while it shaped to Carlito's `.notdef` boxes
+/// (boxes are symmetric; a reversed row of boxes is the same row), and
+/// became visible the moment `font-intake-004`'s Hebrew coverage
+/// fallback painted real letterforms: `Test_Examples/pptx/
+/// lo_oox_tdf125085_WordArtFontTheme.pptx` slide 1 rendered `מדינת` with
+/// mem at the *left* (the real PowerPoint export puts it at the right,
+/// with lamed's ascender leftmost on the second line — the check that
+/// caught this). rustybuzz's own RTL shaping returns glyphs already
+/// reversed into visual order (and applies RTL-specific features/
+/// mirroring), so every existing sequential-paint call site stays
+/// correct unchanged; total advance is unchanged too, so measurement,
+/// wrapping, and right-alignment are unaffected.
+#[must_use]
+pub fn run_is_uniformly_rtl(text: &str) -> bool {
+    use unicode_bidi::BidiClass;
+    let mut saw_strong_rtl = false;
+    for ch in text.chars() {
+        match unicode_bidi::bidi_class(ch) {
+            BidiClass::R | BidiClass::AL => saw_strong_rtl = true,
+            BidiClass::WS | BidiClass::B | BidiClass::S | BidiClass::BN | BidiClass::NSM => {}
+            _ => return false,
+        }
+    }
+    saw_strong_rtl
 }
 
 /// The [`Shaper`] this engine actually has (dep-intake-004): a thin
@@ -105,7 +165,11 @@ impl Shaper for RustybuzzShaper {
         let face = rustybuzz::Face::from_slice(font_bytes, 0)?;
         let mut buffer = rustybuzz::UnicodeBuffer::new();
         buffer.push_str(text);
-        buffer.set_direction(rustybuzz::Direction::LeftToRight);
+        buffer.set_direction(if run_is_uniformly_rtl(text) {
+            rustybuzz::Direction::RightToLeft
+        } else {
+            rustybuzz::Direction::LeftToRight
+        });
         let output = rustybuzz::shape(&face, &[], buffer);
         let glyphs = output
             .glyph_infos()
@@ -463,5 +527,34 @@ mod tests {
                 panic!("a tab-containing string must return an owned, filtered copy")
             }
         }
+    }
+
+    // -- run_is_uniformly_rtl (font-intake-004's companion direction fix) --
+
+    #[test]
+    fn uniformly_rtl_is_true_for_pure_hebrew_and_pure_arabic_with_interior_whitespace() {
+        // The motivating fixture's own strings
+        // (lo_oox_tdf125085_WordArtFontTheme.pptx slide 1).
+        assert!(run_is_uniformly_rtl("מדינת"));
+        assert!(run_is_uniformly_rtl("ישראל"));
+        assert!(run_is_uniformly_rtl("מדינת ישראל"));
+        assert!(run_is_uniformly_rtl("سلام عليكم"));
+        // Nikud (NSM) and an RLM (class R itself) do not break uniformity.
+        assert!(run_is_uniformly_rtl("שָׁלוֹם\u{200F}"));
+    }
+
+    #[test]
+    fn uniformly_rtl_is_false_for_anything_mixed_or_directionless() {
+        // One buffer, one direction: any embedded LTR/digit/ON-neutral
+        // content keeps the run on the long-standing LTR path -- shaping
+        // it wholesale-RTL would reverse those stretches (see the
+        // predicate's own doc comment).
+        assert!(!run_is_uniformly_rtl("abc"));
+        assert!(!run_is_uniformly_rtl("abc מדינת"));
+        assert!(!run_is_uniformly_rtl("מדינת 123"));
+        assert!(!run_is_uniformly_rtl("(מדינת)"));
+        // No strong RTL character at all: empty, whitespace-only.
+        assert!(!run_is_uniformly_rtl(""));
+        assert!(!run_is_uniformly_rtl("   "));
     }
 }

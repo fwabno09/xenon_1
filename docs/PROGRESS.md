@@ -4,6 +4,69 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-thirty-seventh run** (branch `fidelity/hebrew-font-coverage`,
+  isolated worktree off `57a6fb3`): Hebrew text stops rendering as
+  `.notdef` boxes -- the first face of FONT-REQ-1's "plus Noto coverage
+  set" lands (`docs/decisions/font-intake-004-noto-sans-hebrew.md`),
+  plus a companion RTL shaping-direction fix the new real letterforms
+  immediately exposed.
+
+  **The bug** (`Test_Examples/pptx/lo_oox_tdf125085_WordArtFontTheme.pptx`
+  slide 1): two pure-Hebrew 36pt runs (`מדינת` / `ישראל`) with no
+  authored typeface resolve through `family_for_typeface` to Carlito,
+  which has zero Hebrew cmap coverage -- ten green boxes where the real
+  PowerPoint export paints Hebrew letterforms. Became the fixture's
+  dominant error once `fidelity/wordart-warp`'s preset warp landed
+  (correct geometry scaling the same wrong glyphs box-filling large;
+  that branch's blur metric moved 3.561 -> 4.637 from more
+  correct-sized wrong ink). Host tier (`XENON_HOST_FONTS=1`) does not
+  rescue it: name-match-only, and real Calibri has no Hebrew either.
+
+  **Fix 1 -- coverage face + routing** (`crates/xenon-core/src/fonts.rs`,
+  `crates/xenon-core/src/render.rs`): Noto Sans Hebrew Regular/Bold
+  vendored (hinted statics from the Noto project's own
+  notofonts.github.io distribution -- google/fonts ships only a variable
+  font this engine can't instance, same blocker as Arimo; OFL-1.1,
+  fsType 0x0, pins in assets.lock + fonts.rs tests). NOT a fifth
+  `FontFamily`: `coverage_fallback_face(selected, text, bold)` swaps a
+  run whole onto the coverage face only when the name-resolved face
+  (host or bundled) leaves >=1 non-exempt char at `.notdef` AND the
+  coverage face maps them all -- all-or-nothing; mixed Hebrew+Latin runs
+  keep their face and degrade exactly as before (the face has no Latin
+  letters/digits, verified from its own cmap by test). Wired in
+  `run_font_bytes` (now takes the run's text; both callers --
+  `resolve_run_font` measure path, `text_run_to_glyph_run` paint path --
+  pass the same `run.text` the bytes will paint, so layout and paint
+  agree). Determinism: bundled bytes both sides, LR-INV-2 holds; the
+  engine-only FontSet/fingerprint deliberately untouched.
+
+  **Fix 2 -- RTL direction, found by this run's own pixel check**:
+  first-ever real Hebrew letterforms rendered MIRRORED (mem leftmost;
+  the export has lamed's ascender leftmost on line 2 -- checked
+  programmatically, x[75..83] of span x[75..302]). Root cause:
+  `xenon_layout::shape::RustybuzzShaper` forced
+  `Direction::LeftToRight` on every run since its first landing;
+  invisible for as long as every RTL script shaped to symmetric tofu
+  boxes. Fix: `run_is_uniformly_rtl` (same file) -- RTL iff >=1 strong
+  `R`/`AL` char and nothing outside `WS`/`B`/`S`/`BN`/`NSM`;
+  all-or-nothing per buffer so mixed runs keep today's LTR (wholesale-
+  RTL would reverse embedded LTR/digit stretches; real per-level shaping
+  is LR-A3 step 2's still-open itemization, `itemize_by_bidi_level`'s
+  levels still unrouted). rustybuzz RTL output is visual-order, so
+  sequential paint sites and total advances (measure/wrap/right-align)
+  are unchanged.
+
+  **Verified**: fonts.rs 54 tests (pins, coverage facts, fallback rule,
+  visual-order shaping proof `shaping_hebrew_against_the_coverage_face_
+  returns_visual_not_logical_glyph_order`); shape.rs 14 tests (incl. the
+  2 new predicate tests); full workspace suite green; fixture re-render
+  vs the real export: ink bbox unchanged-scale (master has no warp),
+  lamed-ascender at the left end matching the export, blur metric flat
+  on master (3.516 -> 3.545, size mismatch dominates until the warp
+  merges) -- the improvement lands when merged with
+  `fidelity/wordart-warp` (verified via throwaway merge, see
+  font-intake-004's Consequences).
+
 - **Hundred-thirty-sixth run** (branch `fidelity10/empty-gradfill`,
   isolated worktree off `b7a5b93`): a shape's own direct `a:gradFill`
   whose `a:gsLst` is absent or has fewer than two stops is a **partial**

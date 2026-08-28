@@ -39,12 +39,20 @@
 //! nothing there resolves a typeface name to bytes on its own
 //! (`font-intake-003`'s own "Consequences retired / still open" section
 //! named this wiring as its immediate next step; this is that step,
-//! landed). There is still no cmap union index, and still no Noto
-//! coverage set or Arimo (Arial's own Croscore substitute is blocked on
-//! an upstream variable-font-only publication this engine's font
-//! pipeline cannot instance yet — see [`family_for_typeface`]'s own doc
-//! comment and `font-intake-003`'s "Not adopted this round" section for
-//! the full account).
+//! landed). There is still no cmap union index, and still no Arimo
+//! (Arial's own Croscore substitute is blocked on an upstream
+//! variable-font-only publication this engine's font pipeline cannot
+//! instance yet — see [`family_for_typeface`]'s own doc comment and
+//! `font-intake-003`'s "Not adopted this round" section for the full
+//! account). FONT-REQ-1's "plus Noto coverage set" is no longer entirely
+//! absent, but is deliberately **one script deep**: Noto Sans Hebrew
+//! Regular/Bold ([`NOTO_SANS_HEBREW_REGULAR`], `font-intake-004`) is the
+//! first — and so far only — bundled coverage face, reached exclusively
+//! through [`coverage_fallback_face`]'s per-run codepoint-coverage check,
+//! never through [`family_for_typeface`]'s name mapping (it substitutes
+//! for *no* authored typeface name; it exists to stop a Hebrew run from
+//! painting `.notdef` boxes when the name-resolved face has no Hebrew
+//! `cmap` coverage at all).
 //!
 //! **[`FontSet`] (SPEC-04 §"FontSet and font resolution", LR-REQ-24..30;
 //! SPEC-16's FONT-A1/"Resolution & fallback"/fsType matrices) — added,
@@ -423,6 +431,165 @@ pub fn family_for_typeface(typeface: &str) -> FontFamily {
 pub fn known_symbol_font_bullet_glyph_substitute(typeface: &str, ch: char) -> Option<char> {
     if typeface.trim_ascii().eq_ignore_ascii_case("Wingdings") && ch == '\u{00A7}' {
         Some('\u{25AA}') // BLACK SMALL SQUARE
+    } else {
+        None
+    }
+}
+
+// ========== Script-coverage fallback tier (font-intake-004) =============
+
+/// Noto Sans Hebrew Regular — the first (and so far only) face of SPEC-16
+/// FONT-REQ-1's own "plus Noto coverage set", vendored
+/// `docs/decisions/font-intake-004-noto-sans-hebrew.md`. Real
+/// OpenType/TrueType bytes, SIL OFL-1.1 licensed
+/// (`assets/fonts/noto-sans-hebrew/OFL.txt`, vendored alongside),
+/// suitable for `xenon_layout::shape::RustybuzzShaper`/
+/// `xenon_raster::glyph` calls exactly like any other font byte slice
+/// those seams already accept.
+///
+/// **Not a fifth [`FontFamily`], deliberately.** The four Croscore
+/// families answer "which bundled face substitutes for this *authored
+/// typeface name*"; this face answers a different question entirely —
+/// "which bundled face can paint this run's *actual codepoints* when the
+/// name-resolved face maps them to `.notdef`" — and is reached only
+/// through [`coverage_fallback_face`], never through
+/// [`family_for_typeface`] (no authored name maps to it, and adding one
+/// would misstate what it is: Noto Sans Hebrew is metric-compatible with
+/// nothing this engine substitutes for). It is Hebrew-**script**-only in
+/// coverage terms: the Hebrew block (letters, points, punctuation) plus
+/// space and a handful of format characters — no Latin letters, no
+/// digits (verified against the vendored bytes' own `cmap` by this
+/// module's tests), which is exactly why [`coverage_fallback_face`]
+/// requires the *whole* run to be coverable before swapping to it.
+pub const NOTO_SANS_HEBREW_REGULAR: &[u8] =
+    include_bytes!("../assets/fonts/noto-sans-hebrew/NotoSansHebrew-Regular.ttf");
+
+/// Noto Sans Hebrew Bold — same family/licence/scoping as
+/// [`NOTO_SANS_HEBREW_REGULAR`], vendored
+/// `docs/decisions/font-intake-004-noto-sans-hebrew.md`. Regular and
+/// Bold are the only two weights vendored: upstream publishes no italic
+/// instance at all (Hebrew has no italic tradition; the Noto Hebrew
+/// project ships nine upright weights and nothing else), so
+/// [`coverage_fallback_face`] selects on the bold axis only.
+pub const NOTO_SANS_HEBREW_BOLD: &[u8] =
+    include_bytes!("../assets/fonts/noto-sans-hebrew/NotoSansHebrew-Bold.ttf");
+
+/// Characters [`face_covers_text`] does not hold a face's `cmap`
+/// accountable for: whitespace, controls, and the common zero-width/
+/// directional format characters (U+200B..U+200F, U+202A..U+202E,
+/// U+2060..U+2064, U+FEFF). Shapers render all of these invisibly (or as
+/// plain advances) whether or not the face maps them — rustybuzz treats
+/// default-ignorables as invisible regardless of `cmap` — so counting
+/// them as "uncovered" would only produce false negatives: a U+200F
+/// RIGHT-TO-LEFT MARK inside otherwise-Latin text must not push the run
+/// off its correctly-selected face, and one inside Hebrew text must not
+/// block the fallback that text genuinely needs. Deliberately a short
+/// explicit list, not a full Unicode `Default_Ignorable_Code_Point`
+/// table — widen it if a real fixture ever needs a character this list
+/// misses.
+fn is_coverage_exempt(ch: char) -> bool {
+    ch.is_whitespace()
+        || ch.is_control()
+        || matches!(
+            ch,
+            '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{FEFF}'
+        )
+}
+
+/// Does `font_bytes`'s own `cmap` map **every** non-exempt
+/// ([`is_coverage_exempt`]) character of `text` to a real, non-`.notdef`
+/// glyph? The per-run coverage question behind
+/// [`coverage_fallback_face`], parsed under the same vetted
+/// `skrifa`/`read-fonts` stack SEC-REQ-8 names as this engine's one
+/// font-byte-parsing containment boundary (`dep-intake-004`) — the same
+/// stack [`read_fs_type_from_font_bytes`] already uses here.
+///
+/// A glyph id of 0 counts as uncovered even when the `cmap` maps to it
+/// explicitly: glyph 0 *is* `.notdef` by sfnt definition, and "maps to
+/// the missing-glyph box" is exactly the failure this predicate exists
+/// to detect. Bytes that do not parse as a font at all return `false`
+/// (nothing provable about coverage — REL-REQ-5: never panic on
+/// arbitrary bytes; unreachable in practice from `run_font_bytes`, whose
+/// candidates are all either bundled-and-tested or already parsed once
+/// by [`host_font_index`]). Text with no non-exempt characters at all is
+/// trivially covered (`true` — `Iterator::all` on an empty iterator),
+/// which is the correct answer: there is nothing such a run could paint
+/// a `.notdef` box *for*.
+#[must_use]
+pub fn face_covers_text(font_bytes: &[u8], text: &str) -> bool {
+    use skrifa::MetadataProvider;
+    let Ok(font) = skrifa::FontRef::new(font_bytes) else {
+        return false;
+    };
+    let charmap = font.charmap();
+    text.chars()
+        .filter(|&c| !is_coverage_exempt(c))
+        .all(|c| charmap.map(c).is_some_and(|gid| gid.to_u32() != 0))
+}
+
+/// The script-coverage fallback decision (`font-intake-004`): given the
+/// face a run's *name* resolution already selected (host tier or bundled
+/// substitution alike — `crate::render::run_font_bytes` calls this with
+/// whichever won), return the bundled coverage face the run should paint
+/// with **instead**, or `None` to keep the selected face. This is a
+/// narrow, honestly-scoped first slice of LR-REQ-28 step 5's
+/// script-ranked fallback (the step the module doc comment has always
+/// named as unimplemented — still true of the general ranked mechanism;
+/// this is one script, one face, one all-or-nothing rule):
+///
+/// - **`None` (keep the selected face) whenever it covers the run's own
+///   text** ([`face_covers_text`]) — every Latin run in every existing
+///   fixture takes this early return, so nothing about the four
+///   families' existing selection behavior changes.
+/// - **`Some(Noto Sans Hebrew)` only when the selected face leaves at
+///   least one non-exempt character unmapped AND the coverage face maps
+///   every non-exempt character of the run** — all-or-nothing, never a
+///   per-character mix. Mixing faces *within* one run would need real
+///   per-script run itemization (splitting a run into same-script
+///   sub-runs before shaping), which is exactly the general step-5
+///   machinery this slice does not build; swapping the whole run is
+///   correct precisely when the whole run is coverable, and doing
+///   nothing otherwise degrades to today's behavior (`.notdef` boxes),
+///   never to something new and worse. A mixed Hebrew+Latin run
+///   therefore still paints boxes for its Hebrew half today — a real,
+///   known, documented remainder, not an oversight (the coverage face
+///   has no Latin letters at all; see [`NOTO_SANS_HEBREW_REGULAR`]).
+///
+/// Selection within the fallback is on the **bold axis only** —
+/// [`NOTO_SANS_HEBREW_BOLD`] for a bold run, [`NOTO_SANS_HEBREW_REGULAR`]
+/// otherwise. There is no italic axis to select on
+/// ([`NOTO_SANS_HEBREW_BOLD`]'s own doc comment: upstream publishes no
+/// italic instance), so an italic Hebrew run keeps its weight and drops
+/// its slant rather than dropping its glyphs — the same "real glyphs
+/// beat a faithful style axis" trade [`family_for_typeface`]'s Arial
+/// fallback already makes for Latin.
+///
+/// LR-INV-2 determinism is preserved exactly: both reachable faces are
+/// bundled bytes, so the default (bundled-only) render path stays
+/// byte-identical across machines. On the opt-in host path the swap is
+/// *from* a host face *to* a bundled one, which narrows host-font
+/// variance rather than widening it. The motivating, pixel-verified
+/// fixture: `Test_Examples/pptx/lo_oox_tdf125085_WordArtFontTheme.pptx`
+/// slide 1 — two pure-Hebrew 36pt runs (`מדינת` / `ישראל`) whose theme
+/// typeface resolves through [`family_for_typeface`] to Carlito, which
+/// has zero Hebrew `cmap` coverage; real PowerPoint paints Hebrew
+/// letterforms, this engine painted ten `.notdef` boxes.
+#[must_use]
+pub fn coverage_fallback_face(
+    selected_font_bytes: &[u8],
+    text: &str,
+    bold: bool,
+) -> Option<&'static [u8]> {
+    if face_covers_text(selected_font_bytes, text) {
+        return None;
+    }
+    let candidate: &'static [u8] = if bold {
+        NOTO_SANS_HEBREW_BOLD
+    } else {
+        NOTO_SANS_HEBREW_REGULAR
+    };
+    if face_covers_text(candidate, text) {
+        Some(candidate)
     } else {
         None
     }
@@ -1878,5 +2045,157 @@ mod tests {
             fingerprint: String::new(),
         };
         assert_eq!(empty.resolve("Calibri", false, false), None);
+    }
+
+    // ==== Script-coverage fallback tier (font-intake-004) ====
+
+    /// Same vendored-bytes proof the four Croscore families each carry:
+    /// exact byte count + independently recomputed SHA-256 against
+    /// `specs/assets.lock`'s own pins, plus the TrueType sfnt magic.
+    #[test]
+    fn noto_sans_hebrew_faces_are_real_truetype_data_matching_their_assets_lock_pins() {
+        use sha2::{Digest, Sha256};
+        for (bytes, expected_len, expected_sha256) in [
+            (
+                NOTO_SANS_HEBREW_REGULAR,
+                26_860,
+                "cdefaf8efd47045f6820928eba84db5bed7557539328952b5f828315485e02ee",
+            ),
+            (
+                NOTO_SANS_HEBREW_BOLD,
+                26_860,
+                "da9226e886c245a7e11673c24dec82bded64d8574c1e1f03983bf89297d2aaa8",
+            ),
+        ] {
+            assert_eq!(bytes.len(), expected_len, "exact vendored byte count");
+            assert_eq!(&bytes[0..4], &[0x00, 0x01, 0x00, 0x00], "TrueType sfnt tag");
+            let mut hasher = Sha256::new();
+            hasher.update(bytes);
+            let digest = hasher.finalize();
+            let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(hex, expected_sha256);
+        }
+        // The two weights are genuinely different files (they happen to
+        // share a byte count, which is exactly why a length check alone
+        // would not catch a double-copied Regular).
+        assert_ne!(NOTO_SANS_HEBREW_REGULAR, NOTO_SANS_HEBREW_BOLD);
+    }
+
+    /// The two coverage facts the whole tier rests on, proven against
+    /// the real vendored bytes: Carlito genuinely lacks Hebrew, and Noto
+    /// Sans Hebrew genuinely has it — for the motivating fixture's own
+    /// exact strings (`lo_oox_tdf125085_WordArtFontTheme.pptx` slide 1).
+    #[test]
+    fn carlito_lacks_and_noto_sans_hebrew_covers_the_fixture_hebrew_strings() {
+        for text in ["מדינת", "ישראל"] {
+            assert!(
+                !face_covers_text(CARLITO_REGULAR, text),
+                "Carlito must not claim Hebrew coverage for {text:?}"
+            );
+            assert!(
+                face_covers_text(NOTO_SANS_HEBREW_REGULAR, text),
+                "Noto Sans Hebrew Regular must cover {text:?}"
+            );
+            assert!(
+                face_covers_text(NOTO_SANS_HEBREW_BOLD, text),
+                "Noto Sans Hebrew Bold must cover {text:?}"
+            );
+        }
+    }
+
+    /// The coverage face is script-scoped, not a general fallback: it
+    /// carries no Latin letters and no ASCII digits (its own `cmap`,
+    /// checked directly) — the fact that forces
+    /// [`coverage_fallback_face`]'s all-or-nothing rule to keep mixed
+    /// Hebrew+Latin runs on their name-resolved face.
+    #[test]
+    fn noto_sans_hebrew_has_no_latin_letter_or_digit_coverage() {
+        assert!(!face_covers_text(NOTO_SANS_HEBREW_REGULAR, "A"));
+        assert!(!face_covers_text(NOTO_SANS_HEBREW_REGULAR, "a"));
+        assert!(!face_covers_text(NOTO_SANS_HEBREW_REGULAR, "0"));
+    }
+
+    #[test]
+    fn face_covers_text_ignores_whitespace_controls_and_format_characters() {
+        // U+200F RIGHT-TO-LEFT MARK inside Latin text must not read as a
+        // coverage gap; interior whitespace and a tab likewise.
+        assert!(face_covers_text(CARLITO_REGULAR, "abc\u{200F} \tdef"));
+        // A run of nothing but exempt characters is trivially covered.
+        assert!(face_covers_text(CARLITO_REGULAR, " \u{200E}\u{FEFF}"));
+        assert!(face_covers_text(CARLITO_REGULAR, ""));
+    }
+
+    #[test]
+    fn face_covers_text_is_false_for_bytes_that_are_not_a_font_at_all() {
+        assert!(!face_covers_text(b"not a font", "abc"));
+        assert!(!face_covers_text(&[], "abc"));
+    }
+
+    #[test]
+    fn coverage_fallback_keeps_the_selected_face_for_text_it_already_covers() {
+        // The early return every Latin run takes: no fallback, even
+        // though the coverage face exists.
+        assert_eq!(coverage_fallback_face(CARLITO_REGULAR, "Hello", false), None);
+        assert_eq!(coverage_fallback_face(TINOS_BOLD, "Hello", true), None);
+        // Empty/exempt-only text is covered trivially, so also `None`.
+        assert_eq!(coverage_fallback_face(CARLITO_REGULAR, "", false), None);
+        assert_eq!(coverage_fallback_face(CARLITO_REGULAR, " ", false), None);
+    }
+
+    #[test]
+    fn coverage_fallback_swaps_a_pure_hebrew_run_to_noto_sans_hebrew_on_the_bold_axis() {
+        // The fixture's own strings, with a trailing RLM to prove exempt
+        // characters do not block the swap.
+        for text in ["מדינת", "ישראל", "מדינת\u{200F}"] {
+            assert_eq!(
+                coverage_fallback_face(CARLITO_REGULAR, text, false),
+                Some(NOTO_SANS_HEBREW_REGULAR),
+            );
+            assert_eq!(
+                coverage_fallback_face(CARLITO_BOLD, text, true),
+                Some(NOTO_SANS_HEBREW_BOLD),
+            );
+        }
+    }
+
+    /// The end-to-end order proof for `font-intake-004`'s companion
+    /// direction fix (`xenon_layout::shape::run_is_uniformly_rtl`):
+    /// shaping a Hebrew run against the real coverage face must return
+    /// glyphs in **visual** order — first output glyph = leftmost = the
+    /// *last* logical character. Caught against real pixels first: the
+    /// motivating fixture rendered mirrored (mem leftmost where the real
+    /// PowerPoint export puts lamed's ascender leftmost) while the shaper
+    /// still forced `Direction::LeftToRight` on every run; this pins the
+    /// fix at the shaping layer, next to the coverage face it makes
+    /// visible.
+    #[test]
+    fn shaping_hebrew_against_the_coverage_face_returns_visual_not_logical_glyph_order() {
+        use skrifa::MetadataProvider;
+        use xenon_layout::shape::{RustybuzzShaper, Shaper};
+        let font = skrifa::FontRef::new(NOTO_SANS_HEBREW_REGULAR).unwrap();
+        let charmap = font.charmap();
+        let gid = |ch: char| charmap.map(ch).unwrap().to_u32();
+        // "אל": logical order alef, lamed. Correct RTL display paints
+        // lamed leftmost, so visual-order output is [lamed, alef].
+        let shaped = RustybuzzShaper
+            .shape(NOTO_SANS_HEBREW_REGULAR, "אל")
+            .unwrap();
+        let ids: Vec<u32> = shaped.glyphs.iter().map(|g| g.glyph_id).collect();
+        assert_eq!(ids, vec![gid('ל'), gid('א')]);
+    }
+
+    #[test]
+    fn coverage_fallback_declines_text_the_coverage_face_cannot_fully_cover_either() {
+        // Mixed Hebrew+Latin: Carlito misses the Hebrew, Noto Sans
+        // Hebrew misses the Latin — all-or-nothing means no swap.
+        assert_eq!(
+            coverage_fallback_face(CARLITO_REGULAR, "abc מדינת", false),
+            None
+        );
+        // A script neither face covers (Devanagari) likewise stays put.
+        assert_eq!(
+            coverage_fallback_face(CARLITO_REGULAR, "\u{0915}\u{0916}", false),
+            None
+        );
     }
 }

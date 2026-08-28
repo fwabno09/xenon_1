@@ -2777,10 +2777,28 @@ fn resolve_run_style(
 /// `host_face` returns `None` unless `XENON_HOST_FONTS` is set (see
 /// [`crate::fonts::host_fonts_enabled`] for exactly why that tier is
 /// opt-in and what it trades away).
-fn run_font_bytes(typeface: Option<&str>, family: FontFamily, bold: bool, italic: bool) -> &'static [u8] {
-    typeface
+///
+/// **`text` gates a final script-coverage check on whichever face won**
+/// ([`crate::fonts::coverage_fallback_face`], `font-intake-004`): a run
+/// whose name-resolved face maps some of its own characters to
+/// `.notdef` — a pure-Hebrew run resolving to Carlito being the
+/// motivating, fixture-verified case — swaps whole to the bundled
+/// coverage face that actually maps them, instead of painting
+/// missing-glyph boxes. Both of this function's callers pass the same
+/// `run.text` the returned bytes will measure/shape/paint, so layout and
+/// paint agree on the selected face; see `coverage_fallback_face`'s own
+/// doc comment for the all-or-nothing rule and its honest limits.
+fn run_font_bytes(
+    typeface: Option<&str>,
+    family: FontFamily,
+    bold: bool,
+    italic: bool,
+    text: &str,
+) -> &'static [u8] {
+    let selected = typeface
         .and_then(|name| crate::fonts::host_face(name, bold, italic))
-        .unwrap_or_else(|| resolve_face(family, bold, italic))
+        .unwrap_or_else(|| resolve_face(family, bold, italic));
+    crate::fonts::coverage_fallback_face(selected, text, bold).unwrap_or(selected)
 }
 
 /// Groups `text_runs` by `(shape_id, paragraph_index)` — already in
@@ -4191,7 +4209,7 @@ fn resolve_run_font(
 ) -> Option<ResolvedRunFont> {
     let (bold, italic, underline, strike, baseline_shift_pct1000, family, typeface) =
         resolve_run_style(run.shape_id, run.paragraph_index, run.run_index, run_styles);
-    let font_bytes = run_font_bytes(typeface, family, bold, italic);
+    let font_bytes = run_font_bytes(typeface, family, bold, italic, &run.text);
     let (upem, _glyph_count) = xenon_raster::glyph::font_summary(font_bytes)?;
     Some((
         bold,
@@ -4529,7 +4547,7 @@ fn text_run_to_glyph_run(
 ) -> (ObjectId, GlyphRunPaint) {
     let (bold, italic, underline, strike, baseline_shift_pct1000, family, typeface) =
         resolve_run_style(run.shape_id, run.paragraph_index, run.run_index, run_styles);
-    let selected_font_bytes = run_font_bytes(typeface, family, bold, italic);
+    let selected_font_bytes = run_font_bytes(typeface, family, bold, italic, &run.text);
     // `run.glyphs_emu` was shaped upstream against CARLITO_REGULAR
     // (`crate::text`'s own shaping font), so it is only reusable when the
     // selected face is literally that same slice. Comparing the slice
