@@ -1559,6 +1559,19 @@ fn emu_to_px_subpixel(emu: i64, scale_fx: i64) -> f32 {
         as f32
 }
 
+/// Gaussian σ (device px) for a shadow's authored `blurRad` (already
+/// converted to device px): **`blurRad` is a 3σ support radius**, plus a
+/// 0.1px affine correction — see [`paint_outer_shadow`]'s doc comment for
+/// the measured multi-fixture account behind both terms. Shared by shape
+/// shadows ([`paint_outer_shadow`]) and text-run shadows
+/// ([`paint_glyph_shadow`]); [`paint_soft_edge_fill`] deliberately does
+/// NOT use this (its own doc comment explains its structural
+/// `rad = 2.5σ` coupling, which this relation's re-measurement did not
+/// re-fit).
+fn shadow_sigma_px(blur_px: f32) -> f32 {
+    blur_px / 3.0 + 0.1
+}
+
 /// Paint one shape's resolved outer drop shadow ([`ShadowPaint`]) as a
 /// stack of [`SHADOW_RING_COUNT`] concentric "onion-skin" quads — a
 /// closed-form approximation of the gaussian blur real PowerPoint
@@ -1573,13 +1586,32 @@ fn emu_to_px_subpixel(emu: i64, scale_fx: i64) -> f32 {
 /// chained increment `a_k = (c_k − c_{k−1})/(1 − c_{k−1})`,
 /// [`SHADOW_RING_CUMULATIVE`]).
 ///
-/// **σ = blur_px / 2.5 is a measured relation, not a guess**: PowerPoint's
-/// own 960x720 export of `Test_Examples/pptx/poi_54542_cropped_bitmap.pptx`
-/// (theme `a:outerShdw blurRad="40000" dist="23000" dir="5400000"`, 35%
-/// black) shows an edge falloff fitting `A(s) = 0.35·Φ(−s/σ)` with
-/// σ ≈ 1.6–1.68px at blurRad = 4.199px — within 0.02 alpha at all nine
-/// sampled edge offsets; this ring reconstruction reproduces that
-/// measured profile to within 0.013 alpha (~3 gray levels on white).
+/// **σ = [`shadow_sigma_px`] = blur_px/3 + 0.1 is a measured relation,
+/// not a guess** — `blurRad` is a 3σ support radius. Least-squares fits
+/// of `v = B·(1 − a·Φ((e−t)/σ))` against straight shadow edges in
+/// PowerPoint's own 96dpi exports (rms under half a gray level per fitted
+/// edge, hundreds of agreeing scanlines per deck):
+///
+/// | blurRad (EMU / px) | fitted σ | export |
+/// |--------------------|----------|--------|
+/// | 40000 / 4.199      | 1.497    | `poi_54542_cropped_bitmap`, `lo_sd_tdf125551` (theme 35% black, dist 23000, dir 90°) |
+/// | 50800 / 5.333      | ~1.87    | `poi_63200`, `lo_sd_fill-color-list` (40% black, dist 38100, dir 45°) |
+/// | 139700 / 14.667    | 4.93     | `lo_sd_shape-blur-effect` |
+/// | 190500 / 20.0      | ~6.7     | `oxpt_PB001-Input2` (30% black) |
+///
+/// No constant divisor fits all four (blur/σ runs 2.81 at 4.2px to 2.98
+/// at 20px); the affine relation lands within ~1.5% of every fixture.
+/// The +0.1px term also absorbs this ring stack's own small narrowing
+/// bias: re-fitting our *own* rendered ramps the same way shows the ±2σ
+/// truncated ring stack reproduces a set σ about 2–3% narrow. (An
+/// earlier revision used `blur_px / 2.5`, quoting σ ≈ 1.6–1.68 for
+/// `poi_54542_cropped_bitmap` — a re-fit of the same export's pixels
+/// gives σ = 1.485–1.497 (rms 0.22 gray levels), so that record was ~10%
+/// high and the rendered shadows ~15% too wide, too light near the
+/// edge.) These fits only close to a fraction of a gray level under
+/// plain sRGB source-over compositing at the authored peak alpha — i.e.
+/// PowerPoint composites shadows in gamma space, not linear light,
+/// exactly as tiny-skia's u8 source-over does here.
 ///
 /// **Disclosed scope** (v1's axis-aligned-only limit removed — rotated/
 /// skewed quads now paint true parallelogram rings): every polygon
@@ -1713,7 +1745,7 @@ fn paint_outer_shadow(
         fill_ring(backend, &ring(0.0), shadow.color);
         return;
     }
-    let sigma = blur_px / 2.5;
+    let sigma = shadow_sigma_px(blur_px);
     let peak = f32::from(shadow.color.a) / 255.0;
     let mut prev_cum = 0.0f32;
     for (k, &cum_weight) in SHADOW_RING_CUMULATIVE.iter().enumerate() {
@@ -1861,8 +1893,10 @@ fn offset_polygon(points: &[(f32, f32)], miter: &[(f32, f32)], inflate: f32) -> 
 /// own `rad_emu`) as a stack of [`SHADOW_RING_COUNT`] concentric rings —
 /// [`paint_outer_shadow`]'s own onion-skin gaussian-CDF-approximation
 /// *technique*, reused wholesale (same ring count, same
-/// [`SHADOW_RING_CUMULATIVE`] table, same `sigma = blur_px / 2.5`
-/// empirical ratio), but applied as an INWARD-fading edge mask on `fill`
+/// [`SHADOW_RING_CUMULATIVE`] table, plus its own `sigma = rad_px / 2.5`
+/// coupling — see the fit-tolerance paragraph below for why this constant
+/// stayed when the shadow relation moved to [`shadow_sigma_px`]), but
+/// applied as an INWARD-fading edge mask on `fill`
 /// in place, rather than an outward offset copy behind the shape: no
 /// `dx`/`dy` translation at all (this never moves the shape, only feathers
 /// its own already-true silhouette edge), and every ring paints in `fill`
@@ -1899,16 +1933,23 @@ fn offset_polygon(points: &[(f32, f32)], miter: &[(f32, f32)], inflate: f32) -> 
 /// shift always exceeds shadow's own outermost `+2*sigma` band), matching
 /// the "no outward bleed" finding structurally, not by a separate clamp.
 ///
-/// **Disclosed fit tolerance**: this reuses shadow's own `sigma = blur_px
-/// / 2.5` ratio (established for `a:outerShdw`, not independently re-fit
-/// for `a:softEdge`) for consistency rather than a fresh, separately-tuned
-/// constant; a direct curve fit against the same reference render found
-/// the best-matching effective radius/sigma pair somewhat off this exact
-/// ratio (within roughly 20%) — close enough that the visible falloff
-/// width and position are right (verified by direct pixel sampling, see
-/// `docs/PROGRESS.md`), but not a pixel-exact match, the same "measured,
-/// not perfect" posture [`paint_outer_shadow`]'s own doc comment already
-/// discloses for its own reference fixture.
+/// **Disclosed fit tolerance**: `sigma = rad_px / 2.5` here is this
+/// function's OWN retained constant, not a shared one. It began as a
+/// borrow of the original `a:outerShdw` divisor, and when the shadow
+/// relation was re-measured across multiple exports and moved to
+/// [`shadow_sigma_px`] (`blur/3 + 0.1`), softEdge deliberately did not
+/// follow: the endpoint identities this doc comment leans on
+/// (`Phi(-rad/sigma) = Phi(-2.5) ≈ 0.006` at the edge, `Phi(+2.5) ≈
+/// 0.994` at `2*rad` inward, every ring landing at a negative inflate
+/// because `rad = 2.5σ > 2σ`) are structural to the inward-fade model,
+/// and no independent multi-fixture re-fit of `a:softEdge` itself has
+/// been done. The one direct curve fit against the reference render
+/// found the best-matching effective radius/sigma pair somewhat off this
+/// exact ratio (within roughly 20%) — close enough that the visible
+/// falloff width and position are right (verified by direct pixel
+/// sampling, see `docs/PROGRESS.md`), but not a pixel-exact match; a
+/// softEdge-specific re-measurement in the shadow relation's style
+/// remains open.
 ///
 /// **The innermost ring snaps to full `peak` opacity**, not the table's
 /// own `0.9772` — see the loop's own `last_ring` comment for why this
@@ -2856,7 +2897,8 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
 /// stack of [`SHADOW_RING_COUNT`] concentric copies of the SAME glyph
 /// outline, offset by the shadow's own `(dx, dy)` -- [`paint_outer_
 /// shadow`]'s own onion-skin gaussian-CDF-approximation *technique*
-/// ([`SHADOW_RING_CUMULATIVE`], `sigma = blur_px / 2.5`), reused, but
+/// ([`SHADOW_RING_CUMULATIVE`], the shared [`shadow_sigma_px`]
+/// relation), reused, but
 /// adapted from that function's quad-corner miter inflation (only
 /// well-defined for a convex quadrilateral) to [`RasterBackend::
 /// fill_glyph_path`]'s own `bold_stroke_width_px` dilation instead: a
@@ -2950,7 +2992,7 @@ fn paint_glyph_shadow(
         backend.fill_glyph_path(&device_path, shadow.color, None);
         return;
     }
-    let sigma = blur_px / 2.5;
+    let sigma = shadow_sigma_px(blur_px);
     let peak = f32::from(shadow.color.a) / 255.0;
     let mut prev_cum = 0.0f32;
     for (k, &cum_weight) in SHADOW_RING_CUMULATIVE.iter().enumerate() {
@@ -6848,9 +6890,10 @@ mod tests {
     /// through the pre-existing shadowless entry point (the red half of
     /// this test's own red-then-green obligation, kept as a permanent
     /// regression guard), (b) fades monotonically to pure white within
-    /// `dist + 2σ` (~5.8px), (c) never leaks above the shape's own top
-    /// edge beyond the ring stack's `2σ − dist` (~0.9px) overhang, and
-    /// (d) never tints the shape's own interior fill.
+    /// `dist + 2σ` (~5.4px at σ = [`shadow_sigma_px`](4.199) = 1.50), (c)
+    /// never leaks above the shape's own top edge beyond the ring stack's
+    /// `2σ − dist` (~0.6px) overhang, and (d) never tints the shape's own
+    /// interior fill.
     #[test]
     fn outer_shadow_paints_a_soft_offset_ramp_below_the_shape_and_never_tints_it() {
         let id = ObjectId::from_key("shadowed#1");
@@ -6962,7 +7005,7 @@ mod tests {
 
         // (b) Monotone fade to pure white within dist + 2σ: gray value
         // never decreases going down away from the edge, and rows past
-        // ~30 + 2.415 + 2*1.68 = 35.8 are untouched canvas again.
+        // ~30 + 2.415 + 2*1.50 = 35.4 are untouched canvas again.
         let mut prev = 0u8;
         for y in 30..=38u32 {
             let v = px(&with, 20, y)[0];
@@ -6981,7 +7024,7 @@ mod tests {
 
         // (c) The straight-down offset never casts above the shape: the
         // outermost ring overhangs the top edge by at most 2σ − dist
-        // (~0.9px), so 2px above the edge is already untouched canvas.
+        // (~0.6px), so 2px above the edge is already untouched canvas.
         assert_eq!(
             px(&with, 20, 8),
             [255, 255, 255, 255],

@@ -1722,7 +1722,7 @@ fn real_world_theme_effectref_outer_shadow_resolves_and_paints_below_the_shapes(
          but far from solid: {ramp:?}"
     );
 
-    // The falloff is bounded: dist + 2 sigma is ~5.8px, so 15px below
+    // The falloff is bounded: dist + 2 sigma is ~5.4px, so 15px below
     // the edge the canvas is untouched white again.
     assert_eq!(
         px_at(310, 712),

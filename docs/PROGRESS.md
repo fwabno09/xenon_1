@@ -4,6 +4,58 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Hundred-thirty-seventh run** (branch `fidelity10/shadow-sigma`,
+  isolated worktree off `57a6fb3`): re-measured the outer-shadow
+  blurRad→σ relation against PowerPoint's own 96dpi exports and moved it
+  from `σ = blur_px / 2.5` to `σ = blur_px / 3 + 0.1`
+  (`shadow_sigma_px`, `crates/xenon-raster/src/render.rs`), shared by
+  `paint_outer_shadow` and `paint_glyph_shadow`; `paint_soft_edge_fill`
+  keeps its own structural `rad = 2.5σ` coupling (disclosed in its doc
+  comment; softEdge itself was never independently re-fit).
+
+  **Why**: the old doc comment quoted σ ≈ 1.6–1.68 for
+  `poi_54542_cropped_bitmap` (blurRad 40000 EMU = 4.199px); a re-fit of
+  the same export's pixels (two-parameter least squares of
+  `v = B·(1 − a·Φ((e−t)/σ))`, rms 0.22–0.24 gray levels across ~840
+  agreeing scanlines) gives σ = 1.497 — the recorded value was ~10% high
+  and rendered shadows ~15% too wide / too light near the edge. An
+  automated ramp-hunting fitter over every GT deck authoring a *used*
+  `a:outerShdw` (slide→layout→master→theme effectRef resolution to pick
+  only shadows a shape actually references) yielded clean multi-fixture
+  points: 4.199px→1.497 (`poi_54542_cropped_bitmap`, `lo_sd_tdf125551`),
+  5.333px→~1.87 (`poi_63200`, `lo_sd_fill-color-list`), 14.667px→4.93
+  (`lo_sd_shape-blur-effect`), 20.0px→~6.7 (`oxpt_PB001-Input2`). blur/σ
+  runs 2.81→2.98, so NO constant divisor fits (2.5 is 10–19% wide
+  everywhere; a "best" constant ~2.9 still misses both ends by 3%+);
+  `blur/3 + 0.1` fits every point within ~1.5%. blurRad is a 3σ support
+  radius; the +0.1px absorbs the 8-ring ±2σ-truncated stack's own
+  measured 2–3% narrowing (fitting our own rendered ramps the same way).
+  Two candidate fixtures were rejected with evidence: `lo_sd_tdf114848_s3`'s
+  candidate edge is baked-in bitmap content (byte-identical across engine
+  σ variants), `poi_45541_*`'s ramps are glyph shadows on a gradient (not
+  a straight-edge fit). Integer-width triple-box-blur quantization was
+  tested and does not match (no integer d law lands near the points).
+
+  **Full-corpus A/B** (all 504 GT-covered fixtures, scale 1.0, three
+  candidate builds rendered + scored by `blur_abs`): 19 renders changed;
+  mean blur_abs of the changed set 9.261 → 9.247 (−0.014), 14 improved /
+  5 regressed (worst regression +0.024, `poi_customGeo`); the other 485
+  renders byte-identical (render pass reported ok=504 fail=0, so the
+  identity is from executed renders). Direct re-fit of our own rendered
+  ramps: mean |engine σ − GT σ| fell from 17.1% (old 2.5) to 3.8%; the
+  dominant Office-default-theme case (4.199px) went from +9.4% wide to
+  −2.2%. Gamma-space compositing note recorded in the doc comment: the
+  GT fits close to a fraction of a gray level under plain sRGB
+  source-over at authored peak alpha, exactly what tiny-skia u8
+  source-over does — no linear-light correction wanted.
+
+  **Tests**: full `xenon-raster` (231) and `xenon-core` (781 + all e2e
+  targets) suites green at the new relation; stale σ-derived numbers in
+  test comments updated (`render.rs` outer-shadow test, `render_e2e.rs`
+  falloff-bound comment). Measurement tooling (ramp hunter/fitter,
+  corpus renderer, A/B scorer) lives in the session scratchpad, not the
+  repo.
+
 - **Hundred-thirty-sixth run** (branch `fidelity10/empty-gradfill`,
   isolated worktree off `b7a5b93`): a shape's own direct `a:gradFill`
   whose `a:gsLst` is absent or has fewer than two stops is a **partial**
