@@ -1587,6 +1587,36 @@ fn find_style_list_blip_node(
     (local_tag(name) == b"blipFill").then_some(entry)
 }
 
+/// [`find_style_list_blip_node`]'s `gradFill`-kind sibling: the
+/// `one_based_idx`-th entry of `list_local_name`
+/// ([`find_style_list_entry`]), only when that entry's own element name
+/// is `a:gradFill` — `None` for every other `EG_FillProperties` choice,
+/// the same "present but wrong kind, not absent" posture both the
+/// `phClr`-solid and `blipFill` siblings already have. Returns the
+/// `gradFill` element's own node index (not a color child — a gradient
+/// has a whole `a:gsLst` of them), since every consumer
+/// ([`grad_style_entry_stops_and_angle`], [`bg_style_slot_grad_fill`])
+/// scans that entry's own raw span.
+///
+/// Extracted when the *background* category needed the identical lookup
+/// against `a:bgFillStyleLst` rather than `a:fillStyleLst`: the shape
+/// category's own [`find_grad_style_entry_node`] had hand-inlined
+/// [`find_style_list_entry`]'s body with `fillStyleLst` hardcoded, and
+/// now delegates here instead — one lookup, two lists, the same
+/// consolidation [`find_style_list_entry`]'s own doc comment already
+/// records for the solid/`blipFill` pair.
+fn find_style_list_grad_node(
+    theme_tree: &RawTree,
+    list_local_name: &[u8],
+    one_based_idx: u32,
+) -> Option<usize> {
+    let entry = find_style_list_entry(theme_tree, list_local_name, one_based_idx)?;
+    let RawKind::Element { name, .. } = &theme_tree.node(entry).kind else {
+        return None;
+    };
+    (local_tag(name) == b"gradFill").then_some(entry)
+}
+
 /// `a:fmtScheme/a:bgFillStyleLst`'s `one_based_idx`-th entry (already
 /// offset down from a raw `p:bgRef@idx` > 1000 by the caller, see
 /// [`bg_style_slot_phclr_ops`]) â€” the background-only style-matrix list
@@ -4188,6 +4218,109 @@ pub fn bg_style_slot_phclr_ops(theme_tree: &RawTree, idx: u32) -> Option<Vec<Col
     Some(color_transform_ops_from_children(theme_tree, node))
 }
 
+/// What a `p:bgRef`-addressed `a:gradFill` style-matrix entry turned out
+/// to be ([`bg_style_slot_grad_fill`]), still unresolved: ECMA-376's
+/// `CT_GradientFillProperties` carries an `EG_ShadeProperties` choice,
+/// and the two branches need genuinely different device-space geometry
+/// downstream (an axis angle vs. a center rectangle), so they cannot
+/// collapse into one type -- the same split [`ResolvedGradient`] and
+/// [`ResolvedPathGradient`] already keep on the resolved side, and
+/// [`GradientFill`]/[`PathGradientFill`] on this unresolved one. This
+/// enum only says *which of those two* an entry is, reusing both
+/// existing types verbatim rather than introducing a third.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BgStyleSlotGradient {
+    /// The entry authors `a:lin` -- [`GradientFill`]'s kind.
+    Linear(GradientFill),
+    /// The entry authors `a:path path="circle"` --
+    /// [`PathGradientFill`]'s kind. `rect`/`shape` never reach here (see
+    /// [`bg_style_slot_grad_fill`]).
+    Path(PathGradientFill),
+}
+
+/// [`bg_style_slot_phclr_ops`]'s `gradFill`-kind sibling: the same
+/// "1000-offset `bgFillStyleLst` convention" idx-routing (`idx <= 1000`
+/// addresses the shared `a:fillStyleLst`; `idx > 1000` addresses
+/// `a:bgFillStyleLst` at position `idx - 1000`), but for a `p:bgRef@idx`
+/// whose resolved style-matrix entry is a **gradient** fill rather than
+/// a solid or picture one. Returns that entry's own stops + shade
+/// geometry, still unresolved: its `a:gs` colors are typically the
+/// `<a:schemeClr val="phClr"/>` placeholder, which only the referencing
+/// `p:bgRef`'s own color child can substitute
+/// ([`resolve_bg_gradient_style_ref_full`], via
+/// [`compose_style_ref_gradient_stops`]).
+///
+/// This is the gap this run closes. [`bg_style_slot_phclr_ops`] returns
+/// `None` for exactly this entry kind (a `gradFill` is not a `solidFill`
+/// -- see [`find_phclr_solid_node_in_list`]'s own doc comment), so
+/// before this function existed [`resolve_bg_full`] found nothing at a
+/// level authoring such a `p:bgRef` and the background silently fell
+/// through to the next chain level, or to the terminal default. Confirmed
+/// real fixtures, both with PowerPoint's own export to check against:
+///
+/// * `Test_Examples/pptx/poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx`
+///   slides 2-3, whose `slideLayout4.xml` authors `<p:bg><p:bgRef
+///   idx="1002"><a:schemeClr val="bg1"/></p:bgRef></p:bg>` against a theme
+///   whose `a:bgFillStyleLst` position 2 is a three-stop `a:gradFill` with
+///   `<a:path path="circle"><a:fillToRect l="65000" b="98000"/></a:path>`.
+///   That layout also carries a dark `p:clrMapOvr`, so its body text
+///   already resolved to white -- white text on a wrongly-white canvas,
+///   i.e. those two slides rendered illegible.
+/// * `Test_Examples/pptx/poi_themes.pptx` slide3 (the same `path="circle"`
+///   shape; that slide's own authored title is literally "Radial Gradient
+///   Fill On Slide Layout"), plus slides 4 and 6, whose slideMaster
+///   authors `<p:bgRef idx="1002">` against a theme whose position-2
+///   entry is an `a:lin` gradient.
+///
+/// `None` for `idx == 0` (ECMA's "no fill"), an out-of-range idx, an
+/// entry of any other `EG_FillProperties` kind
+/// ([`find_style_list_grad_node`] -- `solidFill` is
+/// [`bg_style_slot_phclr_ops`]'s, `blipFill` is
+/// [`bg_style_slot_blip_embed`]'s), an entry whose `a:gsLst` has fewer
+/// than two parseable stops, or an `a:path` whose own `@path` is
+/// `rect`/`shape` rather than `circle` -- the identical, already-disclosed
+/// v1 narrowing [`shape_path_grad_fill`] applies to the per-shape case,
+/// applied here for the same reason (neither has real device-space
+/// geometry anywhere in this engine yet, and guessing a circle for them
+/// would paint something confidently wrong rather than leaving an honest
+/// gap).
+#[must_use]
+pub fn bg_style_slot_grad_fill(theme_tree: &RawTree, idx: u32) -> Option<BgStyleSlotGradient> {
+    let node = if idx > 1000 {
+        find_style_list_grad_node(theme_tree, b"bgFillStyleLst", idx - 1000)
+    } else {
+        find_style_list_grad_node(theme_tree, b"fillStyleLst", idx)
+    }?;
+    let text = std::str::from_utf8(theme_tree.bytes(theme_tree.node(node).span)).ok()?;
+    let stops = parse_gs_lst(text)?;
+    // `EG_ShadeProperties` is a choice: `a:path` first (its presence is
+    // what makes this the non-`a:lin` branch), `a:lin` otherwise -- the
+    // same order/precedence `shape_grad_fill` and `shape_path_grad_fill`
+    // already split the per-shape case along.
+    if let Some((path_kind, fill_to_rect)) = parse_path_and_fill_to_rect(text) {
+        if path_kind != GradientPathKind::Circle {
+            return None; // rect/shape: recognized, not yet given real geometry
+        }
+        return Some(BgStyleSlotGradient::Path(PathGradientFill {
+            stops,
+            path_kind,
+            fill_to_rect,
+        }));
+    }
+    // No `a:path`: the `a:lin` branch, its own `@ang` defaulting to
+    // ECMA's `0` ("3 o'clock") when absent. The stop list is the one
+    // already parsed above -- `parse_gs_lst_and_lin` would re-scan it for
+    // no gain, since only the axis differs between the two branches.
+    let lin_start = find_tag_start(text, "lin")?;
+    let angle_60000ths: i64 = extract_own_attr(text, lin_start, "ang")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    Some(BgStyleSlotGradient::Linear(GradientFill {
+        stops,
+        angle_60000ths,
+    }))
+}
+
 /// [`bg_style_slot_phclr_ops`]'s `blipFill`-kind sibling: the same
 /// "1000-offset `bgFillStyleLst` convention" idx-routing (`idx <= 1000`
 /// addresses the shared `a:fillStyleLst`; `idx > 1000` addresses
@@ -4563,6 +4696,73 @@ fn resolve_bg_gradient_full(
     })
 }
 
+/// One fully resolved slide background gradient, either shade-geometry
+/// kind -- [`resolve_slide_background_gradient`]'s return type.
+///
+/// The two variants are mutually exclusive by construction:
+/// `CT_GradientFillProperties`'s `EG_ShadeProperties` is an XML *choice*,
+/// so one `a:gradFill` is `a:lin`-shaped or `a:path`-shaped, never both,
+/// and the chain below returns whichever kind the one winning level
+/// authored. Modelling that as a single `Option<enum>` (rather than two
+/// independent `Option` fields, or two independently-walked chains) is
+/// what keeps it impossible for a slide to end up painting a linear
+/// background gradient resolved at one level *and* a path one resolved
+/// at another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedBgGradient {
+    /// `a:lin` -- [`ResolvedGradient`]'s kind, the pre-existing one.
+    Linear(ResolvedGradient),
+    /// `a:path path="circle"` -- [`ResolvedPathGradient`]'s kind.
+    Path(ResolvedPathGradient),
+}
+
+/// [`resolve_bg_gradient_full`]'s `p:bgRef` sibling for one background-
+/// bearing level: this level's own `p:bg/p:bgRef` ([`bg_style_ref`])
+/// resolved through the style matrix to a gradient entry
+/// ([`bg_style_slot_grad_fill`]), with that `p:bgRef`'s own color child
+/// substituted for each stop's `phClr` placeholder and the two transform
+/// chains composed -- ref ops first, then the entry's own ops on top
+/// ([`compose_style_ref_gradient_stops`]). This is exactly the
+/// composition [`resolve_bg_full`] already performs for the *solid* case
+/// (`bg_style_ref` + [`bg_style_slot_phclr_ops`], one
+/// [`apply_color_transforms`] call over the concatenated chain), applied
+/// per gradient stop instead of to one color.
+///
+/// `None` when this level authors no `p:bgRef` at all (a direct
+/// `p:bgPr` -- [`resolve_bg_gradient_full`]'s own kind, tried first by
+/// the chain below), when its idx addresses a non-`gradFill` entry or one
+/// this engine does not give geometry to ([`bg_style_slot_grad_fill`]'s
+/// own doc comment lists every case), or when any stop's base color fails
+/// to resolve.
+#[must_use]
+fn resolve_bg_gradient_style_ref_full(
+    tree: &RawTree,
+    theme_tree: &RawTree,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedBgGradient> {
+    let style_ref = bg_style_ref(tree)?;
+    match bg_style_slot_grad_fill(theme_tree, style_ref.idx)? {
+        BgStyleSlotGradient::Linear(grad) => {
+            let stops =
+                compose_style_ref_gradient_stops(&grad.stops, &style_ref.fill, clr_map, scheme)?;
+            Some(ResolvedBgGradient::Linear(ResolvedGradient {
+                stops,
+                angle_60000ths: grad.angle_60000ths,
+            }))
+        }
+        BgStyleSlotGradient::Path(grad) => {
+            let stops =
+                compose_style_ref_gradient_stops(&grad.stops, &style_ref.fill, clr_map, scheme)?;
+            Some(ResolvedBgGradient::Path(ResolvedPathGradient {
+                stops,
+                path_kind: grad.path_kind,
+                fill_to_rect: grad.fill_to_rect,
+            }))
+        }
+    }
+}
+
 /// [`resolve_slide_background`]'s own `EG_FillProperties` sibling for the
 /// gradient-fill choice -- mirrors [`crate::image::
 /// resolve_slide_background_image`]'s own "dedicated, independent sibling
@@ -4571,8 +4771,19 @@ fn resolve_bg_gradient_full(
 /// identical slide -> layout -> master three levels, in the same order,
 /// each against its own [`effective_clr_map`] the same `p:clrMapOvr`-aware
 /// way [`resolve_slide_background`] already does -- the first level whose
-/// own direct `p:bgPr/a:gradFill` ([`resolve_bg_gradient_full`]) resolves
-/// wins.
+/// own `p:bg` resolves to a gradient wins, and within a level a **direct**
+/// `p:bgPr/a:gradFill` ([`resolve_bg_gradient_full`]) is tried before the
+/// `p:bgRef` style-matrix indirection
+/// ([`resolve_bg_gradient_style_ref_full`]), ECMA's own "direct properties
+/// win over style references" precedence (the two are in fact mutually
+/// exclusive per `EG_BackgroundProperties`' choice, so the order is
+/// belt-and-braces, matching [`resolve_bg_full`]'s own).
+///
+/// Returns a [`ResolvedBgGradient`], not a bare [`ResolvedGradient`]:
+/// `a:lin` and `a:path path="circle"` need different device-space
+/// geometry downstream, and one chain walk returning one enum is what
+/// keeps the two kinds from ever both resolving at different levels of
+/// the same slide (see that type's own doc comment).
 ///
 /// **Independent of, not integrated with, [`resolve_slide_background`]'s
 /// own solid-color chain** -- same disclosed-gap posture
@@ -4596,15 +4807,30 @@ fn resolve_bg_gradient_full(
 /// pre-existing, separate, disclosed gap -- not a new one this function
 /// introduces.
 ///
-/// **`p:bgRef` style-matrix indirection to a gradient style-list entry is
-/// out of scope here**, same "direct properties first, style-ref later"
-/// narrow initial slice [`shape_grad_fill`]'s own doc comment already
-/// states for the per-shape case: `None` at a level whose own `p:bg` uses
-/// `p:bgRef` instead of a direct `p:bgPr/a:gradFill`, even one that
-/// happens to point at a theme `a:bgFillStyleLst`/`a:fillStyleLst`
-/// gradient entry.
+/// **`p:bgRef` style-matrix indirection** (`theme_tree`, added in the
+/// bgRef-gradient-slot run) resolves through
+/// [`resolve_bg_gradient_style_ref_full`] -- see
+/// [`bg_style_slot_grad_fill`]'s own doc comment for the real fixtures
+/// that motivated it and the exact entry kinds still left unresolved. A
+/// `None` `theme_tree` (no theme part, or an unreadable one) degrades to
+/// the direct-`p:bgPr` behavior this function had before, never a
+/// failure -- the same graceful-degrade posture
+/// [`resolve_slide_background`] already takes for its own `theme_tree`.
 ///
-/// Real-file motivation: `Test_Examples/pptx/poi_45541_Footer.pptx`'s
+/// **Still out of scope, deliberately**: a *direct*
+/// `p:bgPr/a:gradFill` that authors `a:path` rather than `a:lin`
+/// ([`bg_grad_fill`] returns `None` for it, unchanged). The style-matrix
+/// half is what real files in this corpus actually exercise -- a
+/// from-scratch scan of all 235 `Test_Examples/pptx` decks, following
+/// each slide's own rels chain to its layout/master/theme (676
+/// slide-level background resolutions), found exactly one deck authoring
+/// a direct `a:path` background gradient, `lo_sd_tdf114848.pptx` slide5,
+/// and its `@path` is `"shape"` -- which this engine gives no geometry to
+/// at any site (see [`shape_path_grad_fill`]). Wiring the direct-`a:path`
+/// parse would therefore change zero pixels today; left for the run that
+/// has a fixture to prove it against.
+///
+/// Real-file motivation for the direct half: `Test_Examples/pptx/poi_45541_Footer.pptx`'s
 /// slideMaster1 authors exactly `<p:bg><p:bgPr><a:gradFill><a:gsLst>
 /// <a:gs pos="0"><a:schemeClr val="bg1"/></a:gs><a:gs pos="100000">
 /// <a:schemeClr val="bg1"><a:gamma/><a:shade val="46275"/><a:invGamma/>
@@ -4625,9 +4851,10 @@ pub fn resolve_slide_background_gradient(
     slide_tree: &RawTree,
     layout_tree: Option<&RawTree>,
     master_tree: Option<&RawTree>,
+    theme_tree: Option<&RawTree>,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
-) -> Option<ResolvedGradient> {
+) -> Option<ResolvedBgGradient> {
     let clr_map_layout = effective_clr_map(layout_tree, clr_map);
     let clr_map_slide = effective_clr_map(Some(slide_tree), &clr_map_layout);
     let levels: [(Option<&RawTree>, &ClrMap); 3] = [
@@ -4638,7 +4865,14 @@ pub fn resolve_slide_background_gradient(
     for (tree, level_map) in levels {
         let Some(tree) = tree else { continue };
         if let Some(grad) = resolve_bg_gradient_full(tree, level_map, scheme) {
-            return Some(grad);
+            return Some(ResolvedBgGradient::Linear(grad));
+        }
+        if let Some(theme_tree) = theme_tree {
+            if let Some(grad) =
+                resolve_bg_gradient_style_ref_full(tree, theme_tree, level_map, scheme)
+            {
+                return Some(grad);
+            }
         }
     }
     None
@@ -5256,28 +5490,14 @@ fn collect_fill_overlay_gradients(
 /// entry that isn't a `gradFill` (a `solidFill`/`blipFill`/`pattFill`/
 /// `noFill` slot referenced by a shape whose own direct fill is absent
 /// stays unresolved by this function -- [`fill_style_slot_phclr_ops`] is
-/// the solid-fill sibling that handles the `solidFill` case).
+/// the solid-fill sibling that handles the `solidFill` case). The
+/// shape category always addresses `a:fillStyleLst` (a shape's own
+/// `a:fillRef@idx` has no 1000-offset convention -- that is
+/// [`bg_style_slot_grad_fill`]'s background-only concern), so this is a
+/// thin named wrapper over [`find_style_list_grad_node`] rather than its
+/// own lookup.
 fn find_grad_style_entry_node(theme_tree: &RawTree, one_based_idx: u32) -> Option<usize> {
-    if one_based_idx == 0 {
-        return None;
-    }
-    let list_node = find_first_by_local_name(theme_tree, theme_tree.root_index(), b"fillStyleLst")?;
-    let RawKind::Element { children, .. } = &theme_tree.node(list_node).kind else {
-        return None;
-    };
-    let element_children: Vec<usize> = children
-        .iter()
-        .copied()
-        .filter(|&c| matches!(theme_tree.node(c).kind, RawKind::Element { .. }))
-        .collect();
-    let &entry = element_children.get((one_based_idx - 1) as usize)?;
-    let RawKind::Element { name, .. } = &theme_tree.node(entry).kind else {
-        return None;
-    };
-    if local_tag(name) != b"gradFill" {
-        return None;
-    }
-    Some(entry)
+    find_style_list_grad_node(theme_tree, b"fillStyleLst", one_based_idx)
 }
 
 /// A theme `a:fillStyleLst` gradient entry's own stop list + axis angle
@@ -5351,24 +5571,34 @@ fn shape_grad_fill_local_lin_angle(sp_pr_bag: &UnknownBag) -> Option<Option<i64>
     Some(angle)
 }
 
-/// Compose a theme `a:fillStyleLst` gradient entry's own stops
-/// ([`grad_style_entry_stops_and_angle`]) with a `p:style/a:fillRef`'s
-/// substituted color: for each stop whose color is the `phClr` placeholder,
-/// the `fillRef`'s own base color + transform ops substitute in, with the
-/// entry's own ops on that stop applied *after* (composed, not replaced) --
-/// a stop whose own color is **not** `phClr` (a literal/scheme color the
-/// entry authored directly on that one stop, schema-legal though rare in
-/// practice) resolves on its own, the `fillRef`'s color never applying to
-/// it. Shared by [`resolve_shape_gradient_fill_full`]'s two style-ref
-/// call sites (no direct gradient at all, and the empty-`gsLst` merge) --
-/// same stop-substitution arithmetic either way, only where the angle
-/// comes from differs between the two callers. `None` if any stop's base
-/// color fails to resolve. Sorted by `pos` (stable, so document-order ties
-/// are preserved -- spec05.tex's own step 1, same as
-/// [`resolve_shape_gradient_fill`]).
+/// Compose a theme style-matrix gradient entry's own stops
+/// ([`grad_style_entry_stops_and_angle`]/[`bg_style_slot_grad_fill`])
+/// with the referencing site's substituted color: for each stop whose
+/// color is the `phClr` placeholder, `ref_color`'s own base color +
+/// transform ops substitute in, with the entry's own ops on that stop
+/// applied *after* (composed, not replaced) -- a stop whose own color is
+/// **not** `phClr` (a literal/scheme color the entry authored directly on
+/// that one stop, schema-legal though rare in practice) resolves on its
+/// own, `ref_color` never applying to it. This is
+/// [`resolve_phclr_color_node`]'s exact substitution rule, spelled out
+/// here over already-parsed [`GradientStop`]s rather than over a raw
+/// color node -- the gradient parsers hand back [`FillRef`]s, not
+/// `RawTree` node indices, so the two cannot literally share a body.
+///
+/// `ref_color` is a bare [`FillRef`] (not a whole [`StyleFillRef`]/
+/// [`StyleBgRef`]): the `idx` half is already spent by the time a caller
+/// has the entry's stops in hand, and taking only the color lets the
+/// shape category (`p:style/a:fillRef`, [`resolve_shape_gradient_fill_full`])
+/// and the background category (`p:bg/p:bgRef`,
+/// [`resolve_bg_gradient_style_ref_full`]) share one composition instead
+/// of a parallel copy each.
+///
+/// `None` if any stop's base color fails to resolve. Sorted by `pos`
+/// (stable, so document-order ties are preserved -- spec05.tex's own
+/// step 1, same as [`resolve_shape_gradient_fill`]).
 fn compose_style_ref_gradient_stops(
     raw_stops: &[GradientStop],
-    style_ref: &StyleFillRef,
+    ref_color: &FillRef,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
 ) -> Option<Vec<ResolvedGradientStop>> {
@@ -5377,7 +5607,7 @@ fn compose_style_ref_gradient_stops(
         .map(|s| {
             let is_phclr = matches!(&s.fill.base, FillColorRef::Scheme(name) if name == "phClr");
             let (base, own_ops) = if is_phclr {
-                (&style_ref.fill.base, style_ref.fill.transforms.as_slice())
+                (&ref_color.base, ref_color.transforms.as_slice())
             } else {
                 (&s.fill.base, [].as_slice())
             };
@@ -5452,9 +5682,8 @@ pub fn resolve_shape_gradient_fill_full(
         // the direct element's own a:lin (or the style-ref's, if that
         // direct element authors none).
         let style_ref = shape_style_fill_ref(shape_bag)?;
-        let (raw_stops, style_angle) =
-            grad_style_entry_stops_and_angle(theme_tree, style_ref.idx)?;
-        let stops = compose_style_ref_gradient_stops(&raw_stops, &style_ref, clr_map, scheme)?;
+        let (raw_stops, style_angle) = grad_style_entry_stops_and_angle(theme_tree, style_ref.idx)?;
+        let stops = compose_style_ref_gradient_stops(&raw_stops, &style_ref.fill, clr_map, scheme)?;
         return Some(ResolvedGradient {
             stops,
             angle_60000ths: local_angle.unwrap_or(style_angle),
@@ -5469,7 +5698,7 @@ pub fn resolve_shape_gradient_fill_full(
     }
     let style_ref = shape_style_fill_ref(shape_bag)?;
     let (raw_stops, angle_60000ths) = grad_style_entry_stops_and_angle(theme_tree, style_ref.idx)?;
-    let stops = compose_style_ref_gradient_stops(&raw_stops, &style_ref, clr_map, scheme)?;
+    let stops = compose_style_ref_gradient_stops(&raw_stops, &style_ref.fill, clr_map, scheme)?;
     Some(ResolvedGradient {
         stops,
         angle_60000ths,
@@ -5660,13 +5889,18 @@ fn collect_gradient_fills_with_chain(
 // gradient needs genuinely different device-space geometry than either
 // `a:lin`'s axis or `a:path path="circle"`'s soon-to-be-added
 // center+radius, not just a different formula, and no real fixture in
-// this corpus has yet forced that work. `p:style/a:fillRef` pointing at
-// a `gradFill` style-list slot whose own `a:path` is `circle` is also
-// deferred here (mirrors `a:lin`'s own original history: direct-only
-// landed well before [`resolve_shape_gradient_fill_full`]'s style-ref
-// composition did) -- [`resolve_slide_path_gradient_fills`] below is
-// this section's `resolve_slide_gradient_fills` counterpart, not its
-// `_full`/`_with_chain` ones.
+// this corpus has yet forced that work. A **shape's** `p:style/a:fillRef`
+// pointing at a `gradFill` style-list slot whose own `a:path` is `circle`
+// is also deferred here (mirrors `a:lin`'s own original history:
+// direct-only landed well before [`resolve_shape_gradient_fill_full`]'s
+// style-ref composition did) -- [`resolve_slide_path_gradient_fills`]
+// below is this section's `resolve_slide_gradient_fills` counterpart, not
+// its `_full`/`_with_chain` ones. The **background**'s own style-matrix
+// reference (`p:bg/p:bgRef`) is a different site with a different
+// resolver and is *not* deferred: [`bg_style_slot_grad_fill`] +
+// [`resolve_bg_gradient_style_ref_full`] compose it, reusing this
+// section's [`PathGradientFill`]/[`ResolvedPathGradient`]/
+// [`parse_path_and_fill_to_rect`] verbatim.
 
 /// `a:path@path` -- which shade-path shape a path-based gradient uses.
 /// Only [`GradientPathKind::Circle`] gets real geometry anywhere
@@ -11378,6 +11612,274 @@ mod tests {
         );
     }
 
+    /// [`BG_FILL_STYLE_THEME`]'s `gradFill`-slot counterpart, kept
+    /// separate for the same reason that one is (no existing test's own
+    /// list numbering disturbed). Its `a:bgFillStyleLst` entries are, in
+    /// order: (1) a plain `phClr` `solidFill`, so the "wrong kind" case
+    /// is a real neighbour rather than an absence; (2) the **verbatim**
+    /// `a:gradFill` from `Test_Examples/pptx/
+    /// poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx`'s own
+    /// `ppt/theme/theme1.xml` (three `phClr` stops, `a:path path="circle"`
+    /// with `<a:fillToRect l="65000" b="98000"/>`) -- the entry
+    /// `slideLayout4.xml`'s `<p:bgRef idx="1002">` actually addresses;
+    /// (3) an `a:lin` gradient, the other `EG_ShadeProperties` branch;
+    /// (4) an `a:path path="rect"` gradient, recognized-but-unsupported;
+    /// (5) a `blipFill`, a third wrong kind. The `a:fillStyleLst` holds a
+    /// lone `solidFill` so a `<= 1000` idx can be shown not to reach the
+    /// background list.
+    fn bg_grad_style_theme_tree() -> RawTree {
+        const BG_GRAD_STYLE_THEME: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="t">
+  <a:themeElements>
+    <a:fmtScheme name="t">
+      <a:fillStyleLst>
+        <a:solidFill><a:schemeClr val="phClr"/></a:solidFill>
+      </a:fillStyleLst>
+      <a:bgFillStyleLst>
+        <a:solidFill><a:schemeClr val="phClr"/></a:solidFill>
+        <a:gradFill rotWithShape="1"><a:gsLst><a:gs pos="0"><a:schemeClr val="phClr"><a:tint val="55000"/><a:satMod val="300000"/></a:schemeClr></a:gs><a:gs pos="40000"><a:schemeClr val="phClr"><a:tint val="65000"/><a:satMod val="300000"/></a:schemeClr></a:gs><a:gs pos="100000"><a:schemeClr val="phClr"><a:shade val="65000"/><a:satMod val="300000"/></a:schemeClr></a:gs></a:gsLst><a:path path="circle"><a:fillToRect l="65000" b="98000"/></a:path></a:gradFill>
+        <a:gradFill rotWithShape="1"><a:gsLst><a:gs pos="0"><a:schemeClr val="phClr"/></a:gs><a:gs pos="100000"><a:schemeClr val="phClr"><a:tint val="50000"/></a:schemeClr></a:gs></a:gsLst><a:lin ang="5400000" scaled="0"/></a:gradFill>
+        <a:gradFill rotWithShape="1"><a:gsLst><a:gs pos="0"><a:schemeClr val="phClr"/></a:gs><a:gs pos="100000"><a:schemeClr val="phClr"/></a:gs></a:gsLst><a:path path="rect"><a:fillToRect l="50000" t="50000" r="50000" b="50000"/></a:path></a:gradFill>
+        <a:blipFill rotWithShape="1"><a:blip r:embed="rId9" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/><a:stretch/></a:blipFill>
+      </a:bgFillStyleLst>
+    </a:fmtScheme>
+  </a:themeElements>
+</a:theme>"#;
+        RawTree::parse(BG_GRAD_STYLE_THEME, &XmlLimits::default()).expect("parses")
+    }
+
+    /// The real `GeomLec1` entry, read straight off the style matrix:
+    /// [`bg_style_slot_grad_fill`] must route `idx=1002` to
+    /// `a:bgFillStyleLst` position 2, recognize its `a:path path="circle"`
+    /// branch, and hand back both the stop list (unresolved -- every base
+    /// color is still the `phClr` placeholder at this layer) and the
+    /// `a:fillToRect`, `t`/`r` defaulting to ECMA's own `0` since that
+    /// entry authors only `l` and `b`.
+    #[test]
+    fn bg_style_slot_grad_fill_reads_the_real_geom_lec1_path_circle_entry() {
+        let theme = bg_grad_style_theme_tree();
+        let Some(BgStyleSlotGradient::Path(grad)) = bg_style_slot_grad_fill(&theme, 1002) else {
+            panic!("bgFillStyleLst position 2 is an a:path path=\"circle\" gradFill");
+        };
+        assert_eq!(grad.path_kind, GradientPathKind::Circle);
+        assert_eq!(
+            grad.fill_to_rect,
+            FillToRect {
+                l: 65_000,
+                t: 0,
+                r: 0,
+                b: 98_000,
+            }
+        );
+        assert_eq!(
+            grad.stops.iter().map(|s| s.pos).collect::<Vec<_>>(),
+            vec![0, 40_000, 100_000]
+        );
+        assert_eq!(
+            grad.stops[0].fill,
+            FillRef {
+                base: FillColorRef::Scheme("phClr".to_string()),
+                transforms: vec![
+                    ColorTransformOp::Tint(55_000),
+                    ColorTransformOp::SatMod(300_000),
+                ],
+            },
+            "the entry's own per-stop op chain, in document order, still \
+             unsubstituted at this layer"
+        );
+    }
+
+    /// The other `EG_ShadeProperties` branch: an `a:lin` slot must come
+    /// back as [`BgStyleSlotGradient::Linear`] carrying the axis angle,
+    /// not as a path gradient with guessed geometry.
+    #[test]
+    fn bg_style_slot_grad_fill_reads_an_a_lin_entry_as_the_linear_variant() {
+        let theme = bg_grad_style_theme_tree();
+        let Some(BgStyleSlotGradient::Linear(grad)) = bg_style_slot_grad_fill(&theme, 1003) else {
+            panic!("bgFillStyleLst position 3 is an a:lin gradFill");
+        };
+        assert_eq!(grad.angle_60000ths, 5_400_000);
+        assert_eq!(
+            grad.stops.iter().map(|s| s.pos).collect::<Vec<_>>(),
+            vec![0, 100_000]
+        );
+    }
+
+    /// Every "not this function's business" case, in one place: the three
+    /// other `EG_FillProperties` kinds, ECMA's reserved `idx == 0`, an
+    /// out-of-range position, a `<= 1000` idx (which must address
+    /// `a:fillStyleLst` and so must not reach the background list at all),
+    /// and the `a:path path="rect"` branch this engine recognizes
+    /// structurally but gives no device-space geometry to -- `None`
+    /// rather than a silently-guessed circle.
+    #[test]
+    fn bg_style_slot_grad_fill_none_for_other_kinds_zero_out_of_range_and_a_rect_path() {
+        let theme = bg_grad_style_theme_tree();
+        assert_eq!(
+            bg_style_slot_grad_fill(&theme, 1001),
+            None,
+            "solidFill slot"
+        );
+        assert_eq!(bg_style_slot_grad_fill(&theme, 1005), None, "blipFill slot");
+        assert_eq!(
+            bg_style_slot_grad_fill(&theme, 1004),
+            None,
+            "a:path path=\"rect\": recognized, no geometry, honest None"
+        );
+        assert_eq!(
+            bg_style_slot_grad_fill(&theme, 0),
+            None,
+            "ECMA's no-fill idx"
+        );
+        assert_eq!(bg_style_slot_grad_fill(&theme, 1099), None, "out of range");
+        assert_eq!(
+            bg_style_slot_grad_fill(&theme, 1),
+            None,
+            "idx <= 1000 addresses a:fillStyleLst, whose only entry here is a solidFill"
+        );
+    }
+
+    /// The composition this slice exists for, at the chain level: a
+    /// *layout* whose `p:bg` is `<p:bgRef idx="1002"><a:schemeClr
+    /// val="bg1"/></p:bgRef>` against the real `GeomLec1` style-matrix
+    /// entry, with `bg1 -> dk1 -> 000000` (that layout's own dark
+    /// `p:clrMapOvr` mapping, supplied here directly since this unit test
+    /// hands the resolver the map it should use). Each stop's `phClr`
+    /// takes the `p:bgRef`'s own color, then the entry's own ops compose
+    /// on top -- the identical arithmetic [`resolve_bg_full`] performs for
+    /// a solid slot.
+    ///
+    /// The two endpoint colors are decidable from the XML plus
+    /// [`apply_color_transforms`]' own documented, corpus-verified op
+    /// semantics: `tint` blends toward white in **linear light**, so black
+    /// at 55% is linear 0.45, sRGB-encoded to 179; `satMod` cannot move an
+    /// achromatic color; `shade` on black stays black. PowerPoint's own
+    /// export of this fixture's slide2 peaks at exactly 179 in the
+    /// `a:fillToRect` region (see `render_e2e.rs`).
+    #[test]
+    fn resolve_slide_background_gradient_composes_a_layout_bg_ref_to_a_path_circle_slot() {
+        let mut scheme = ColorScheme::default();
+        scheme.rgb[0] = Some(Rgb { r: 0, g: 0, b: 0 }); // dk1
+        let mut map = ClrMap::default();
+        map.target_slot[0] = Some("dk1"); // bg1 -> dk1, the layout's dark override
+
+        let theme = bg_grad_style_theme_tree();
+        let slide = parse_bytes(&sld_with_bg(""));
+        let layout = parse_bytes(&sld_with_bg(
+            r#"<p:bg><p:bgRef idx="1002"><a:schemeClr val="bg1"/></p:bgRef></p:bg>"#,
+        ));
+
+        let Some(ResolvedBgGradient::Path(grad)) = resolve_slide_background_gradient(
+            &slide,
+            Some(&layout),
+            None,
+            Some(&theme),
+            &map,
+            &scheme,
+        ) else {
+            panic!("the layout's bgRef must resolve to the path-circle variant");
+        };
+        assert_eq!(grad.path_kind, GradientPathKind::Circle);
+        assert_eq!(
+            grad.fill_to_rect,
+            FillToRect {
+                l: 65_000,
+                t: 0,
+                r: 0,
+                b: 98_000,
+            }
+        );
+        assert_eq!(grad.stops.len(), 3);
+        assert_eq!(
+            (
+                grad.stops[0].color.r,
+                grad.stops[0].color.g,
+                grad.stops[0].color.b
+            ),
+            (179, 179, 179),
+            "pos 0: black + tint 55000 (linear-light) + satMod 300000"
+        );
+        assert_eq!(
+            (
+                grad.stops[2].color.r,
+                grad.stops[2].color.g,
+                grad.stops[2].color.b
+            ),
+            (0, 0, 0),
+            "pos 100000: black + shade 65000 is still black"
+        );
+    }
+
+    /// Both halves of the within-level ordering, plus the cross-level
+    /// one: a *direct* `p:bgPr/a:gradFill` at a shallower level outranks a
+    /// deeper level's `p:bgRef` slot, and a level's own `p:bgRef` is only
+    /// consulted once that level has no direct gradient of its own.
+    #[test]
+    fn resolve_slide_background_gradient_prefers_a_shallower_direct_grad_fill_over_a_deeper_bg_ref()
+    {
+        let (scheme, mut map) = scheme_and_map();
+        map.target_slot[0] = Some("dk1"); // bg1 -> dk1 -> black
+        let theme = bg_grad_style_theme_tree();
+
+        let direct_slide = parse_bytes(&sld_with_bg(concat!(
+            r#"<p:bg><p:bgPr><a:gradFill><a:gsLst>"#,
+            r#"<a:gs pos="0"><a:srgbClr val="FF0000"/></a:gs>"#,
+            r#"<a:gs pos="100000"><a:srgbClr val="000000"/></a:gs>"#,
+            r#"</a:gsLst><a:lin ang="0"/></a:gradFill></p:bgPr></p:bg>"#,
+        )));
+        let bg_ref_layout = parse_bytes(&sld_with_bg(
+            r#"<p:bg><p:bgRef idx="1002"><a:schemeClr val="bg1"/></p:bgRef></p:bg>"#,
+        ));
+
+        // Slide's own direct a:lin wins over the layout's bgRef slot.
+        let Some(ResolvedBgGradient::Linear(grad)) = resolve_slide_background_gradient(
+            &direct_slide,
+            Some(&bg_ref_layout),
+            None,
+            Some(&theme),
+            &map,
+            &scheme,
+        ) else {
+            panic!("the slide's own direct gradFill must win, as the Linear variant");
+        };
+        assert_eq!(
+            (
+                grad.stops[0].color.r,
+                grad.stops[0].color.g,
+                grad.stops[0].color.b
+            ),
+            (0xFF, 0, 0)
+        );
+
+        // With no direct gradient anywhere, the same layout's bgRef slot
+        // is what resolves -- and with no theme at all, nothing does
+        // (graceful degrade to the pre-existing direct-only behavior).
+        let empty = parse_bytes(&sld_with_bg(""));
+        assert!(matches!(
+            resolve_slide_background_gradient(
+                &empty,
+                Some(&bg_ref_layout),
+                None,
+                Some(&theme),
+                &map,
+                &scheme,
+            ),
+            Some(ResolvedBgGradient::Path(_))
+        ));
+        assert_eq!(
+            resolve_slide_background_gradient(
+                &empty,
+                Some(&bg_ref_layout),
+                None,
+                None,
+                &map,
+                &scheme
+            ),
+            None,
+            "no theme part: the style-matrix tier degrades to nothing, never a panic"
+        );
+    }
+
     /// [`bg_style_slot_phclr_ops`]'s `blipFill`-kind sibling this run adds
     /// -- the gap that let `Test_Examples/pptx/lo_sd_tdf123684.pptx`'s
     /// slideMaster1 `p:bgRef idx="1003"` resolve to nothing at all before
@@ -11660,11 +12162,18 @@ mod tests {
             r#"<a:gs pos="100000"><a:srgbClr val="000000"/></a:gs>"#,
             r#"</a:gsLst><a:lin ang="0"/></a:gradFill></p:bgPr></p:bg>"#,
         )));
-        let resolved =
-            resolve_slide_background_gradient(&slide, Some(&layout), None, &map, &scheme)
-                .expect("the slide's own direct gradFill resolves");
+        let ResolvedBgGradient::Linear(resolved) =
+            resolve_slide_background_gradient(&slide, Some(&layout), None, None, &map, &scheme)
+                .expect("the slide's own direct gradFill resolves")
+        else {
+            panic!("a direct a:lin gradFill resolves to the Linear variant");
+        };
         assert_eq!(
-            (resolved.stops[0].color.r, resolved.stops[0].color.g, resolved.stops[0].color.b),
+            (
+                resolved.stops[0].color.r,
+                resolved.stops[0].color.g,
+                resolved.stops[0].color.b
+            ),
             (0xFF, 0, 0),
             "the slide's own gradient must win over the layout's"
         );
@@ -11675,7 +12184,7 @@ mod tests {
         let (scheme, map) = scheme_and_map();
         let slide = parse_bytes(&sld_with_bg(""));
         assert_eq!(
-            resolve_slide_background_gradient(&slide, None, None, &map, &scheme),
+            resolve_slide_background_gradient(&slide, None, None, None, &map, &scheme),
             None,
             "unlike resolve_slide_background, this chain has no white-default -- \
              None here correctly leaves SlideSceneWithFills::background_gradient \
@@ -11719,14 +12228,17 @@ mod tests {
             r#"</a:gsLst><a:lin ang="5400000" scaled="1"/></a:gradFill><a:effectLst/></p:bgPr></p:bg>"#,
         )));
 
-        let resolved = resolve_slide_background_gradient(
+        let ResolvedBgGradient::Linear(resolved) = resolve_slide_background_gradient(
             &slide,
             Some(&layout),
             Some(&master),
+            None,
             &map,
             &scheme,
         )
-        .expect("the master's own direct gradFill resolves through the full chain");
+        .expect("the master's own direct gradFill resolves through the full chain") else {
+            panic!("a direct a:lin gradFill resolves to the Linear variant");
+        };
 
         assert_eq!(resolved.angle_60000ths, 5_400_000);
         assert_eq!(resolved.stops.len(), 2);
