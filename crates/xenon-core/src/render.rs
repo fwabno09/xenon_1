@@ -4380,6 +4380,10 @@ fn drop_undecodable_metafile_previews(
         .filter(|(_, bytes, _)| {
             xenon_raster::placeholder::sniff_metafile(bytes).is_none()
                 || xenon_raster::wmf::decode_wmf(bytes, &xenon_raster::wmf::NoFaces).is_some()
+                // EMF as well as WMF: this filter arrived on one branch,
+                // the EMF decoder on another, so together they dropped
+                // every EMF preview the decoder had just learned to read.
+                || xenon_raster::emf::decode_emf(bytes).is_some()
         })
         .collect()
 }
