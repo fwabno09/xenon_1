@@ -2789,6 +2789,11 @@ fn table_cell_paint_additions(
                             TextInsets::default(),
                             sz_centipt,
                             Some(CARLITO_REGULAR),
+                            // Synthetic table-cell text authors no
+                            // `a:lnSpc` of its own -- the default 1.2em
+                            // pitch, same as every other property this
+                            // construction leaves at its default.
+                            None,
                         );
                         glyph_runs.push((
                             cell_id,
@@ -3113,13 +3118,19 @@ fn diagram_paint_additions(
 /// inset (`f` = 1/2 for `ctr`, 1 for `b`; `inner_h` = text-box height
 /// minus both vertical insets).
 ///
-/// **At `lnSpc` 100% this is algebraically the model
-/// [`build_glyph_runs`] already uses** -- its top-anchored first
-/// baseline is [`shape_line_top_offset_emu`]'s own `tIns + winAscent *
-/// size`, and its centered one is `boxTop + h/2 + (winAscent -
-/// winDescent) * size / 2`; substitute `lnSpc = 1` below and both fall
-/// out exactly. The two only part company when a paragraph really does
-/// author reduced line spacing, and **every SmartArt paragraph does**:
+/// **This is deliberately NOT the model [`build_glyph_runs`] uses.**
+/// That path's first baseline is line-HEIGHT driven (`L - winDescent *
+/// size` for `L <= 1.2em`, see [`shape_line_top_offset_emu`]); this one
+/// keeps its own `lnSpc% * (winAscent + winDescent)` line box. The two
+/// very nearly coincide here because the one face this path shapes
+/// against is Carlito, whose `winAscent + winDescent` is 1.2207em -- so
+/// its line box is within 0.02em of the other model's 1.2em -- and
+/// because this model was separately calibrated against PowerPoint's own
+/// SmartArt exports to 0.3px (below). Re-deriving it from the general
+/// first-baseline model is a real follow-up, but it must be re-measured
+/// against those same three fixtures rather than assumed, so this path is
+/// left exactly as it was verified. Its `lnSpc` sensitivity matters
+/// because **every SmartArt paragraph authors one**:
 /// all 29 `a:pPr`s across this corpus's five diagram drawing parts carry
 /// `<a:spcPct val="90000"/>` ([`crate::diagram::DiagramParagraph::
 /// line_spacing_pct1000`]). Ignoring it is not a rounding difference --
@@ -3999,19 +4010,21 @@ fn build_glyph_runs(
         i = j;
     }
     // Vertical text origin, per shape (a:bodyPr@tIns + the first-baseline
-    // font metric): the raster layer's own historical baseline model puts
+    // model): the raster layer's own historical baseline model puts
     // line N's baseline at `(N+1) * em-size` below the shape's raw top
     // edge -- em-size is the *advance* between lines, but the *first*
-    // baseline's distance from the text-box top is a property of the
-    // font's own ascent, not of the em size. Real PowerPoint places it at
-    // `tIns + winAscent(font) * size` (OS/2.usWinAscent -- the Windows
-    // rasterizer's own ascent, verified against a real PowerPoint PNG
-    // export of this repo's own corpus fixture; hhea/typo ascent both
-    // measurably disagree with it). `line_top_offset_emu` carries the
-    // correction: `tIns + (winAscent - 1em) * size`, so a font whose
-    // winAscent happens to be exactly 1em with a zero top inset reproduces
-    // the old first-baseline model bit-for-bit. Computed once per shape
-    // from its own FIRST entry's font/size (a multi-size first line keeps
+    // baseline's distance from the text-box top is decided by the first
+    // LINE's own height, not by the em size and not by the font's ascent.
+    // Real PowerPoint places it at `tIns + L - winDescent * size` while
+    // that line's height `L` is at most 1.2em, and at `tIns + 0.75 * L`
+    // once it exceeds 1.2em -- both measured on PowerPoint-COM-exported
+    // probe decks across six faces, six sizes and 25 `a:lnSpc` values
+    // ([`crate::text::shape_line_top_offset_emu`] carries the full table
+    // and the two fixtures the previous winAscent reading broke).
+    // `line_top_offset_emu` carries the correction relative to the
+    // raster's own one-em assumption: `tIns + baseline - 1em`. Computed
+    // once per shape from its own FIRST entry's font/size and its FIRST
+    // paragraph's own resolved line height (a multi-size first line keeps
     // the first run's metrics -- narrower than a real per-line max-ascent
     // pass, enough for every current fixture). Every line PAST the first
     // then advances by its own true pitch via the running-baseline
@@ -4030,8 +4043,6 @@ fn build_glyph_runs(
             .find(|(id, _)| *id == shape_id)
             .map_or(TextInsets::ZERO, |&(_, i)| i);
         let first = &out[k].1;
-        let base_top_offset =
-            crate::text::shape_line_top_offset_emu(insets, first.sz_centipt, first.font_bytes);
         // This shape's own `para_gaps` entries, in ascending `line_index`
         // order (built that way above — paragraphs are only ever appended
         // in increasing order) — a two-pointer walk alongside `out[k..end]`
@@ -4063,11 +4074,41 @@ fn build_glyph_runs(
         // `base + gap + running - (line_index + 1) * own-em`, so the
         // raster's own multiply lands every baseline at exactly
         // `base + gap + running`. The shape's own FIRST line keeps its
-        // legacy one-own-em advance -- `base_top_offset`'s winAscent term
-        // (`shape_line_top_offset_emu`) was measured against exactly that
-        // first-line placement, which was already within ~5px of the real
-        // PowerPoint export; only the advances BETWEEN lines change here.
+        // legacy one-own-em advance -- `base_top_offset`
+        // (`shape_line_top_offset_emu`) is solved against exactly that
+        // one-em first-line placement, so the two compose to the measured
+        // first baseline; only the advances BETWEEN lines change here.
         let gaps = paragraph_advances_for(shape_id, &para_gaps);
+        // The FIRST paragraph's own resolved line height, which is what
+        // decides this shape's first baseline. Resolved exactly the way
+        // the per-line walk below resolves every later line's pitch --
+        // authored `a:lnSpc` when present (`lnSpcReduction` already folded
+        // in for the percentage form only), else the default 1.2em pitch
+        // scaled by a title's own built-in line spacing and then reduced.
+        // `None` (a shape with no `para_gaps` entry at all, or whose first
+        // entry does not start at line 0) lets
+        // `shape_line_top_offset_emu` fall back to that same scaled
+        // default itself, rather than this pass fabricating one.
+        let first_line_height_emu = gaps
+            .first()
+            .filter(|advance| advance.first_line_index == 0)
+            .map(|advance| {
+                advance.authored_line_height_emu.unwrap_or_else(|| {
+                    reduce_by_ln_spc_reduction(
+                        scaled_default_line_pitch_emu(
+                            first.sz_centipt,
+                            insets.line_spacing_pct1000,
+                        ),
+                        advance.ln_spc_reduction_pct1000,
+                    )
+                })
+            });
+        let base_top_offset = crate::text::shape_line_top_offset_emu(
+            insets,
+            first.sz_centipt,
+            first.font_bytes,
+            first_line_height_emu,
+        );
         let mut gap_idx = 0usize;
         let mut current_gap_emu = 0i64;
         let mut current_authored_line_height_emu: Option<i64> = None;
@@ -4124,20 +4165,38 @@ fn build_glyph_runs(
         // every baseline of this shape now final, re-anchor the whole
         // line stack for `ctr`/`b` by one uniform delta. The text block's
         // own extent is measured off the finalized baselines themselves
-        // -- top = first baseline minus the first line's full (unscaled)
-        // winAscent, bottom = last baseline plus the last line's full
-        // (unscaled) winDescent -- and the block is placed at
+        // -- top = first baseline minus the first line's own natural
+        // LINE-BOX ascent (`1.2em - winDescent * size`, the same
+        // first-baseline model `shape_line_top_offset_emu` uses), bottom
+        // = last baseline plus the last line's full (unscaled)
+        // winDescent -- and the block is placed at
         // `(inner_h - block_h) * f` below the top inset (f = 1/2 for
         // `ctr`, 1 for `b`; inner_h = shape height minus both vertical
-        // insets). **Unscaled deliberately, including for a title's own
-        // 85% `line_spacing_pct1000`**: measured against the real
-        // PowerPoint export of `Test_Examples/pptx/
-        // poi_bug58144-headers-footers-2007.pptx` slide1 (960x720), the
-        // full-metric block predicts the ctr-anchored 44pt title's ink
-        // within ~1px (+44.9px computed vs +44 measured) where the
-        // 85%-scaled block lands ~2px high (+41.9px) -- PowerPoint's own
-        // anchoring measures the line cell, not the squeezed first-
-        // baseline placement. `Top` (and `Justify`/`Distribute`, both
+        // insets). For a single line those two terms sum to exactly one
+        // natural line box, `1.2em`.
+        //
+        // **The block is the line box, not `(winAscent + winDescent) *
+        // size`** -- a distinction Calibri physically cannot show, since
+        // its own `winAscent + winDescent` is 1.2207em. A four-font
+        // ctr-anchored probe deck at 96pt in a box of known height
+        // (PowerPoint COM export, 960x720) separates them: against the
+        // measured baseline the line-box block lands +2.1px (Times New
+        // Roman), +1.7px (Arial), -0.6px (Calibri) and -0.1px (Verdana),
+        // where the `winAscent + winDescent` block is **-3.8px and
+        // -3.6px** out on the two fonts whose metrics differ from 1.2em.
+        // Bottom anchoring cannot tell the two apart at all (both put the
+        // last baseline one winDescent above the block's bottom, which
+        // the same probe confirms within 2.1px).
+        //
+        // **Unscaled deliberately, including for a title's own 85%
+        // `line_spacing_pct1000`**: on the real PowerPoint export of
+        // `Test_Examples/pptx/poi_bug58144-headers-footers-2007.pptx`
+        // slide1 (960x720) the unscaled line box puts that ctr-anchored
+        // 44pt Calibri title's baseline at 320.3 against a measured 321,
+        // while feeding the 85% in lands it at 315.0 -- 6px high.
+        // PowerPoint's own anchoring measures the natural line cell, not
+        // the squeezed first-baseline placement. `Top` (and
+        // `Justify`/`Distribute`, both
         // top-anchored in effect for this narrow slice) shifts nothing --
         // byte-identical to every render before this pass existed. A
         // shape missing from the scene, or font bytes without usable
@@ -4161,15 +4220,19 @@ fn build_glyph_runs(
                 .map(|s| s.local_ext.1);
             let first_ratios = first.font_bytes.and_then(win_ascent_descent_ratios_pct1000);
             let last_ratios = last.font_bytes.and_then(win_ascent_descent_ratios_pct1000);
-            if let (Some(shape_h_emu), Some((asc_pct1000, _)), Some((_, desc_pct1000))) =
+            if let (Some(shape_h_emu), Some((_, first_desc_pct1000)), Some((_, desc_pct1000))) =
                 (shape_h_emu, first_ratios, last_ratios)
             {
                 let b_first = baseline_of(first);
                 let b_last = baseline_of(last);
-                let ascent_emu = round_emu(
-                    i128::from(i64::from(first.sz_centipt) * 127) * i128::from(asc_pct1000),
-                    100_000,
-                );
+                // The first line's own natural line box, less its own
+                // descent: where the baseline sits inside that box.
+                let ascent_emu = crate::text::default_line_pitch_emu(first.sz_centipt)
+                    .saturating_sub(round_emu(
+                        i128::from(i64::from(first.sz_centipt) * 127)
+                            * i128::from(first_desc_pct1000),
+                        100_000,
+                    ));
                 let descent_emu = round_emu(
                     i128::from(i64::from(last.sz_centipt) * 127) * i128::from(desc_pct1000),
                     100_000,
@@ -7071,8 +7134,16 @@ mod build_glyph_runs_wrapping_tests {
     /// `(inner_h - block_h)/2` past its top-anchored placement, and a
     /// b-anchored one by the full free space -- both reconstructed here
     /// from the same public metrics the production pass reads
-    /// (`win_ascent_descent_ratios_pct1000`), against the top-anchored
-    /// render of the identical input as the baseline.
+    /// (`default_line_pitch_emu`), against the top-anchored render of the
+    /// identical input as the baseline.
+    ///
+    /// **`block_h` for one line is that line's own natural line box,
+    /// `1.2em`** -- not `(winAscent + winDescent) * size`. The two are
+    /// within 0.02em for the bundled Carlito this test shapes against, so
+    /// this assertion could not have told them apart on its own; the
+    /// four-font ctr-anchored probe deck quoted on `build_glyph_runs`'s
+    /// own anchor block decides it, and this test asserts the model that
+    /// probe selected rather than a value recorded from a run.
     #[test]
     fn build_glyph_runs_centers_and_bottoms_an_anchored_single_line_against_the_free_space() {
         let shape_id = ObjectId::from_key("anchor_ctr#1");
@@ -7104,11 +7175,7 @@ mod build_glyph_runs_wrapping_tests {
         assert_eq!(ctr.len(), 1);
         assert_eq!(bottom.len(), 1);
 
-        let (asc_pct1000, desc_pct1000) =
-            win_ascent_descent_ratios_pct1000(CARLITO_REGULAR).expect("bundled font has OS/2");
-        let sz_emu = i64::from(sz_centipt) * 127;
-        let block_h_emu = round_emu(i128::from(sz_emu) * i128::from(asc_pct1000), 100_000)
-            + round_emu(i128::from(sz_emu) * i128::from(desc_pct1000), 100_000);
+        let block_h_emu = crate::text::default_line_pitch_emu(sz_centipt);
         let free_emu = shape_h_emu - block_h_emu;
         assert!(
             free_emu > 0,

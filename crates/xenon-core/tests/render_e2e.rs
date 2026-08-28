@@ -665,6 +665,9 @@ fn table_cell_paint_additions_for_test(
                             xenon_core::text::TextInsets::default(),
                             sz_centipt,
                             Some(xenon_core::fonts::CARLITO_REGULAR),
+                            // Matches production's own table-cell call:
+                            // synthetic cell text authors no `a:lnSpc`.
+                            None,
                         );
                         glyph_runs.push((
                             cell_id,
@@ -5812,6 +5815,10 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
                 insets,
                 first.sz_centipt,
                 first.font_bytes,
+                // This reconstruction covers decks whose paragraphs author
+                // no `a:lnSpc`, so the first line's height is the default
+                // 1.2em pitch -- exactly what `None` resolves to.
+                None,
             );
             for (_, g) in &mut out[vk..vend] {
                 g.line_top_offset_emu = top_offset;
@@ -6485,6 +6492,10 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
                 insets,
                 first.sz_centipt,
                 first.font_bytes,
+                // This reconstruction covers decks whose paragraphs author
+                // no `a:lnSpc`, so the first line's height is the default
+                // 1.2em pitch -- exactly what `None` resolves to.
+                None,
             );
             for (_, g) in &mut out[vk..vend] {
                 g.line_top_offset_emu = top_offset;
@@ -7457,6 +7468,10 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
                 insets,
                 first.sz_centipt,
                 first.font_bytes,
+                // This reconstruction covers decks whose paragraphs author
+                // no `a:lnSpc`, so the first line's height is the default
+                // 1.2em pitch -- exactly what `None` resolves to.
+                None,
             );
             for (_, g) in &mut out[vk..vend] {
                 g.line_top_offset_emu = top_offset;

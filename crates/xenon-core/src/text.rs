@@ -832,12 +832,22 @@ pub struct TextInsets {
     /// shape's first-baseline ascent — `85_000` for a title/`ctrTitle`
     /// placeholder, `100_000` for everything else. PowerPoint's own
     /// built-in `titleStyle` carries `a:lnSpc/a:spcPct val="85000"` when a
-    /// deck's master authors no `p:txStyles` of its own, and a real
-    /// PowerPoint PNG export confirms it: the title's measured first
-    /// baseline sits at `tIns + 0.85 * winAscent * size` below the box top
-    /// (predicted 100.3px vs measured 100px on this repo's own fixture),
-    /// while a plain text box's sits at the unscaled
-    /// `tIns + winAscent * size` (predicted 489.6 vs measured 488). Same
+    /// deck's master authors no `p:txStyles` of its own. It reaches
+    /// [`shape_line_top_offset_emu`] as that function's own line HEIGHT
+    /// `L` (`0.85 * 1.2em`), not as a scale on an ascent — see its doc
+    /// comment for why the ascent reading was wrong and for the probe-deck
+    /// measurements that replaced it.
+    ///
+    /// **A known remaining gap, left alone deliberately.** A probe deck
+    /// whose master carries no `p:txStyles` at all measures PowerPoint's
+    /// built-in spacing at ~90%, not 85% (Times New Roman 44pt and 32pt:
+    /// pitch 1.076/1.069em against 0.9 * 1.2 = 1.08em, first baseline
+    /// 0.859/0.852em against `0.9 * 1.2em - winDescent` = 0.864em), and it
+    /// applies to the BODY placeholder identically, not only the title.
+    /// Correcting either would move every title's pitch as well as its
+    /// first baseline, so it wants its own change with its own corpus
+    /// A/B; 85% still lands far closer than the ascent model it replaces
+    /// (0.804em vs 0.757em against a measured 0.854em). Same
     /// observed-built-in-default category as
     /// [`TITLE_PLACEHOLDER_DEFAULT_SZ_CENTIPT`], recorded on this field
     /// rather than a separate resolver because the one place that resolves
@@ -910,22 +920,54 @@ pub const TITLE_LINE_SPACING_PCT1000: i64 = 85_000;
 /// line_top_offset_emu`]'s own doc comment has the exact "folded into
 /// each fresh baseline, inherited by same-line continuations" rule).
 ///
-/// `= insets.t + (insets.line_spacing_pct1000 * winAscent(font) - 1em) *
-/// size`. The raster layer's own historical baseline model puts a line's
-/// baseline at `(line_number) * em-size` below the shape's raw top edge
-/// — em-size is the *advance* between lines, but the first baseline's own
-/// distance from the text-box top is a property of the font's own ascent,
-/// not of the em size. Which ascent PowerPoint actually uses was
-/// determined by measurement, not assumed: `OS/2.usWinAscent` (the
-/// Windows rasterizer's own ascent) against a real PowerPoint PNG export
-/// of this repo's own corpus fixture, not `hhea`/typo ascent, both of
-/// which measurably disagree with it (Carlito's own `hhea` ascent is a
-/// full 0.20em taller than its `winAscent`).
+/// **PowerPoint's first baseline is driven by the first line's own
+/// HEIGHT, not by the font's ascent.** Writing `L` for that height
+/// (`first_line_height_emu` — the paragraph's own resolved `a:lnSpc`,
+/// else [`default_line_pitch_emu`] scaled by [`TextInsets::
+/// line_spacing_pct1000`]) and `D` for `OS/2.usWinDescent * size`, the
+/// first baseline sits below the text top (`box top + tIns`) at:
 ///
-/// `font_bytes: None` (should-never-happen, REL-REQ-5) degrades to the
-/// historical model exactly — a font whose winAscent happens to be
-/// exactly 1em with zero top inset and 100% line spacing reproduces the
-/// pre-this-function baseline bit-for-bit.
+/// ```text
+/// L <= 1.2em  ->  L - D          (the descent is preserved; the line is
+///                                 compressed from the TOP)
+/// L >  1.2em  ->  0.75 * L       (the extra leading is split 25% below,
+///                                 75% above -- font-independent)
+/// ```
+///
+/// **Measured, not assumed**, on PowerPoint-COM-exported probe decks
+/// (960x720, 9525 EMU/px) authored one attribute at a time:
+///
+/// * *Font sweep*, 40pt, no `a:lnSpc` (so `L` = 1.2em): Times New Roman,
+///   Arial, Calibri, Verdana, Georgia and Tahoma each land within
+///   **0.53px** of `1.2em - D`, across `winDescent` values spanning
+///   0.210em (Verdana) to 0.269em (Calibri).
+/// * *Size sweep*, Times New Roman 12/18/24/32/44/54pt: constant in em,
+///   within 0.8px.
+/// * *Line-spacing sweep*, Times New Roman 96pt (em = 128px), 25 values
+///   of `a:lnSpc` in both `a:spcPct` and `a:spcPts` form: the leftover
+///   `L - baseline` is a flat ~29.8px (= `D`) for every `L` up to and
+///   including 1.2em = 153.6px, then jumps to exactly `0.25 * L` from
+///   `L` = 156.67px upward. Calibri mirrors it with its own larger `D`.
+///   The branch really is discontinuous at 1.2em — `L` = 153.6px puts the
+///   baseline at 124.2px but `L` = 160px puts it *higher*, at 120.2px.
+///
+/// **Why the old `winAscent * size` model looked right and still broke
+/// two fixtures.** For Calibri `winAscent + winDescent` = 1.2207em, so
+/// `winAscent` ~= `1.2em - D` to within 0.02em and a Calibri-based deck
+/// cannot tell the two models apart — which is exactly the deck the old
+/// model was calibrated on. Times New Roman (1.1074em) and Arial
+/// (1.1172em) put ~0.09em between them, which is the whole of the
+/// `poi_aascu.org_workarea_downloadasset.aspx_id=5864` (-5px at 40pt) and
+/// `poi_aptia` (-3px at 28pt) first-baseline residual. The sign flips
+/// wherever a deck authors an `a:lnSpc` SHORTER than 1.2em — then `L - D`
+/// is *smaller* than `winAscent`, which is why `poi_pptx2svg`
+/// (`a:spcPts val="2000"` = 20pt against a 17pt effective size, Calibri)
+/// measured the opposite way round (+1px) from the other two.
+///
+/// `font_bytes: None`, or bytes carrying no usable `OS/2`/`head`
+/// (should-never-happen, REL-REQ-5) degrades to the historical `1em`
+/// first baseline exactly — `insets.t` with no metric term at all, rather
+/// than half a model built on a fabricated descent.
 ///
 /// **Public specifically so `render_e2e.rs`'s own "does this test's
 /// manual reconstruction reproduce the real production entry point
@@ -937,40 +979,43 @@ pub fn shape_line_top_offset_emu(
     insets: TextInsets,
     sz_centipt: i32,
     font_bytes: Option<&[u8]>,
+    first_line_height_emu: Option<i64>,
 ) -> i64 {
     let sz_emu = i64::from(sz_centipt) * 127;
-    let ascent_minus_em = font_bytes
-        .and_then(win_ascent_ratio_pct1000)
-        .map_or(0, |asc_pct1000| {
-            let scaled_asc_pct1000 = round_emu(
-                i128::from(asc_pct1000) * i128::from(insets.line_spacing_pct1000),
-                100_000,
-            );
-            round_emu(
-                i128::from(sz_emu) * i128::from(scaled_asc_pct1000 - 100_000),
-                100_000,
-            )
-        });
-    insets.t + ascent_minus_em
+    // The font-natural single line height, 1.2em — both the fallback for
+    // an unauthored `a:lnSpc` (scaled by a title's own built-in 85%, the
+    // one inherited line spacing this layer models) and the threshold the
+    // two branches split on. Deliberately UNSCALED as the threshold: 1.2em
+    // is a property of the size, not of whatever spacing was authored.
+    let natural_pitch_emu = default_line_pitch_emu(sz_centipt);
+    let line_h_emu = first_line_height_emu.unwrap_or_else(|| {
+        round_emu(
+            i128::from(natural_pitch_emu) * i128::from(insets.line_spacing_pct1000),
+            100_000,
+        )
+    });
+    let Some(desc_pct1000) = font_bytes.and_then(win_descent_ratio_pct1000) else {
+        return insets.t;
+    };
+    let baseline_emu = if line_h_emu <= natural_pitch_emu {
+        line_h_emu.saturating_sub(round_emu(
+            i128::from(sz_emu) * i128::from(desc_pct1000),
+            100_000,
+        ))
+    } else {
+        round_emu(i128::from(line_h_emu) * 3, 4)
+    };
+    insets.t + baseline_emu - sz_emu
 }
 
-/// `OS/2.usWinAscent / unitsPerEm` as Pct1000 (100_000 = 1.0em) — the
-/// first-baseline ascent metric [`shape_line_top_offset_emu`] needs (see
-/// its own doc comment for why winAscent specifically). `None` for bytes
-/// that fail to parse or carry no `OS/2`/`head` table — callers degrade to
-/// the historical 1em model, never panic (REL-REQ-5).
-fn win_ascent_ratio_pct1000(font_bytes: &[u8]) -> Option<i64> {
-    use skrifa::raw::TableProvider;
-    let font = skrifa::FontRef::new(font_bytes).ok()?;
-    let upem = i64::from(font.head().ok()?.units_per_em());
-    if upem <= 0 {
-        return None;
-    }
-    let win_ascent = i64::from(font.os2().ok()?.us_win_ascent());
-    Some(round_emu(
-        i128::from(win_ascent) * 100_000,
-        i128::from(upem),
-    ))
+/// `OS/2.usWinDescent / unitsPerEm` as Pct1000 (100_000 = 1.0em) — the
+/// first-baseline descent metric [`shape_line_top_offset_emu`] needs (see
+/// its own doc comment for the measurements that name winDescent
+/// specifically). `None` for bytes that fail to parse or carry no
+/// `OS/2`/`head` table — callers degrade to the historical 1em model,
+/// never panic (REL-REQ-5).
+fn win_descent_ratio_pct1000(font_bytes: &[u8]) -> Option<i64> {
+    win_ascent_descent_ratios_pct1000(font_bytes).map(|(_, descent)| descent)
 }
 
 /// `(OS/2.usWinAscent, OS/2.usWinDescent) / unitsPerEm` as Pct1000
@@ -8506,6 +8551,113 @@ mod tests {
         assert_eq!(insets[0].1.t, DEFAULT_INSET_T_EMU);
         assert_eq!(insets[0].1.r, 182_880);
         assert_eq!(insets[0].1.b, DEFAULT_INSET_B_EMU);
+    }
+
+    /// The first-baseline model's own two branches
+    /// ([`shape_line_top_offset_emu`]) — asserted as the *model* the probe
+    /// decks selected (`L - winDescent * size` at or below one natural
+    /// 1.2em line, `0.75 * L` above it), recomputed here from the same
+    /// public metrics production reads, never as a recorded run.
+    ///
+    /// `shape_line_top_offset_emu` returns the offset the raster layer
+    /// adds to its own `1em` first-line assumption, so the baseline this
+    /// test reconstructs is `returned + 1em`.
+    #[test]
+    fn shape_line_top_offset_splits_at_one_natural_line_height() {
+        let sz_centipt = 4000;
+        let sz_emu = i64::from(sz_centipt) * 127;
+        let natural = default_line_pitch_emu(sz_centipt);
+        let (_, desc_pct1000) =
+            win_ascent_descent_ratios_pct1000(CARLITO_REGULAR).expect("bundled font has OS/2");
+        let descent_emu = round_emu(i128::from(sz_emu) * i128::from(desc_pct1000), 100_000);
+        let baseline = |first_line_height_emu| {
+            shape_line_top_offset_emu(
+                TextInsets::ZERO,
+                sz_centipt,
+                Some(CARLITO_REGULAR),
+                first_line_height_emu,
+            ) + sz_emu
+        };
+
+        assert_eq!(
+            baseline(None),
+            natural - descent_emu,
+            "an unauthored a:lnSpc must resolve to the natural 1.2em line, \
+             whose baseline sits one winDescent above its bottom"
+        );
+        assert_eq!(
+            baseline(Some(natural)),
+            natural - descent_emu,
+            "an explicitly authored 100% must be identical to authoring \
+             nothing -- the real export cannot tell them apart either"
+        );
+        let half = natural / 2;
+        assert_eq!(
+            baseline(Some(half)),
+            half - descent_emu,
+            "below 1.2em the line is compressed from the TOP: the descent \
+             is preserved, so the baseline tracks the line height 1:1"
+        );
+        let tall = natural * 2;
+        assert_eq!(
+            baseline(Some(tall)),
+            round_emu(i128::from(tall) * 3, 4),
+            "above 1.2em the extra leading is split 25% below / 75% above, \
+             font-independently"
+        );
+        // The jump at the branch point: one EMU past 1.2em the baseline
+        // drops from `1.2em - winDescent` to `0.9em` and so moves UP the
+        // page, which is exactly what the 96pt Times New Roman sweep
+        // measured (L = 153.6px put the baseline at 124.2px; L = 156.7px
+        // put it *higher*, at 118.2px). Visible only just past the
+        // threshold -- by L = 1.3em the 0.75 branch has already climbed
+        // back past it -- so this asserts at `natural + 1`, and only for
+        // a face whose winDescent is under 0.3em (Carlito's is 0.269em),
+        // since that is the condition for the jump to point upward at all.
+        assert!(
+            desc_pct1000 < 30_000,
+            "this assertion's premise: Carlito's winDescent is under 0.3em"
+        );
+        assert!(
+            baseline(Some(natural)) > baseline(Some(natural + 1)),
+            "the branch really is discontinuous at 1.2em -- one EMU past \
+             it the first baseline jumps UP"
+        );
+    }
+
+    /// The top inset is purely additive to the first baseline — measured
+    /// on a probe deck varying only `a:bodyPr@tIns` (0 and 180000 EMU),
+    /// whose baselines moved by exactly the inset and nothing else.
+    #[test]
+    fn shape_line_top_offset_adds_the_top_inset_verbatim() {
+        let sz_centipt = 2400;
+        let insets_with_t = |t| TextInsets {
+            t,
+            ..TextInsets::ZERO
+        };
+        let at = |t| shape_line_top_offset_emu(insets_with_t(t), sz_centipt, Some(CARLITO_REGULAR), None);
+        assert_eq!(at(180_000) - at(0), 180_000);
+    }
+
+    /// Font bytes with no usable `OS/2` degrade to the historical `1em`
+    /// first baseline (offset = the top inset alone), never to a
+    /// half-computed model built on a fabricated descent (REL-REQ-5).
+    #[test]
+    fn shape_line_top_offset_degrades_to_one_em_without_font_metrics() {
+        let insets = TextInsets {
+            t: 45_720,
+            ..TextInsets::ZERO
+        };
+        assert_eq!(
+            shape_line_top_offset_emu(insets, 2400, None, None),
+            45_720,
+            "no font bytes at all"
+        );
+        assert_eq!(
+            shape_line_top_offset_emu(insets, 2400, Some(b"not a font"), Some(999_999)),
+            45_720,
+            "unparseable bytes, even with an authored line height in hand"
+        );
     }
 
     /// The title-placeholder line-spacing carve-out
