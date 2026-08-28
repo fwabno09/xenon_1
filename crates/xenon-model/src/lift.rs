@@ -764,69 +764,84 @@ fn mine_graphic_uri(tree: &RawTree, ctx: &Ctx<'_>, frame: usize) -> Option<Strin
 fn mine_ole_spid(tree: &RawTree, ctx: &Ctx<'_>, frame: usize) -> Option<String> {
     let graphic = find_child(tree, &ctx.ns, frame, Family::Dml, b"graphic")?;
     let graphic_data = find_child(tree, &ctx.ns, graphic, Family::Dml, b"graphicData")?;
-    ole_spid_under(tree, ctx, graphic_data, OLE_SPID_MAX_DEPTH)
+    let ole_obj = find_ole_obj(tree, ctx, graphic_data)?;
+    let (attrs, _) = elem_parts(tree, ole_obj)?;
+    match attr_decoded(attrs, b"spid") {
+        Some(Some(spid)) => Some(spid),
+        _ => None,
+    }
 }
 
-/// How far below `a:graphicData` [`ole_spid_under`] will look for a
-/// `p:oleObj`. Three levels, which is exactly what the real markup needs:
-/// `a:graphicData/mc:AlternateContent/mc:Choice/p:oleObj`. A direct child
-/// is one level.
-const OLE_SPID_MAX_DEPTH: u32 = 3;
-
-/// First `p:oleObj@spid` in document order at or below `node`, within
-/// [`OLE_SPID_MAX_DEPTH`].
+/// The `p:oleObj` under an `a:graphicData`, whether authored as its
+/// **direct** child or wrapped one markup-compatibility level down inside
+/// `mc:AlternateContent/mc:Choice` (or `mc:Fallback`).
 ///
-/// **Why a bounded descendant walk rather than a direct-child read.**
-/// PowerPoint wraps an OLE frame's `p:oleObj` in a markup-compatibility
-/// alternative whenever the frame carries a legacy VML preview
-/// (ECMA-376 Part 3): `a:graphicData/mc:AlternateContent/
-/// mc:Choice[@Requires="v"]/p:oleObj` for a consumer that speaks VML,
-/// with an `mc:Fallback` beside it. Reading only `a:graphicData`'s own
-/// direct children finds the `p:oleObj` in the *unwrapped* form and
-/// silently misses the wrapped one — and it is precisely the wrapped
-/// form that carries `spid`, so the frame's `vmlDrawing` preview could
-/// never be looked up. `Test_Examples/pptx/poi_bug54570.pptx` is the
-/// real instance: its embedded Excel chart's only preview is the
-/// `image1.emf` the wrapped `p:oleObj@spid="_x0000_s1026"` points at, so
-/// without this the frame paints
-/// `xenon_raster::placeholder::ole_object_placeholder`'s grid instead of
-/// the chart.
+/// PowerPoint writes both forms. The direct form is what `Test_Examples/
+/// pptx/poi_45541_Footer.pptx` slide1 authors, and it was the only form
+/// [`mine_ole_spid`] recognized. The wrapped form is what `Test_Examples/
+/// pptx/poi_alterman_security.pptx`'s own `slideLayout1` authors for both
+/// of its OLE frames: `<a:graphicData uri=".../ole"><mc:AlternateContent>
+/// <mc:Choice Requires="v"><p:oleObj spid="_x0000_s37899" …>`. Against
+/// the direct-child-only lookup those two frames mined no `spid` at all,
+/// so `xenon_core::vml`'s own preview chain had nothing to key on and
+/// both painted `xenon_raster::placeholder::ole_object_placeholder`'s
+/// grid over the ~24% of that slide they cover — where PowerPoint paints
+/// the deck's FPKIPA logo and its large grey watermark.
 ///
-/// This walks *through* the `mc:` wrapper elements rather than naming
-/// them, deliberately: the target is identified exactly, by namespace
-/// **and** local name (`is_elem(.., Family::Pml, b"oleObj")`), so no
-/// other element can be mistaken for it whatever the wrapper is. That
-/// keeps this reader from having to model markup-compatibility
-/// processing — which alternative a consumer "should" pick, `Requires`
-/// evaluation, `mc:Ignorable` — none of which this best-effort `spid`
-/// read needs: document order already prefers `mc:Choice` over
-/// `mc:Fallback`, and both name the same OLE object.
+/// **Bounded and deliberately shallow**: exactly one extra level of
+/// nesting is searched (an `mc:AlternateContent` child, then that
+/// element's own `mc:Choice`/`mc:Fallback` children), never a recursive
+/// descent — `mc:AlternateContent` is defined to hold exactly that one
+/// level of alternative branches, so nothing deeper is reachable in a
+/// well-formed file and a hostile one cannot make this walk grow.
 ///
-/// Unchanged in every other respect: still `None` whenever no `p:oleObj`
-/// is reachable at all (every non-OLE graphic-data kind) or none carries
-/// a decodable `spid`, and still never a diagnostic of its own.
-fn ole_spid_under(tree: &RawTree, ctx: &Ctx<'_>, node: usize, depth: u32) -> Option<String> {
-    if depth == 0 {
-        return None;
+/// **`mc:` is matched by local name, ignoring its namespace binding**,
+/// because [`Family`] has no markup-compatibility variant — the same
+/// namespace-oblivious local-name convention `xenon_core::vml`'s own
+/// reader already uses for VML's `v:`/`o:` prefixes. The `p:oleObj`
+/// itself is still matched through the full [`Family::Pml`] namespace
+/// check, unchanged, so only the *wrapper* is recognized loosely.
+///
+/// Choice before Fallback is document order, not a preference: both
+/// branches of every real fixture carry the same `spid`, and this reads
+/// only that attribute, never the branches' differing payloads.
+fn find_ole_obj(tree: &RawTree, ctx: &Ctx<'_>, graphic_data: usize) -> Option<usize> {
+    if let Some(direct) = find_child(tree, &ctx.ns, graphic_data, Family::Pml, b"oleObj") {
+        return Some(direct);
     }
-    let (_, children) = elem_parts(tree, node)?;
+    let (_, children) = elem_parts(tree, graphic_data)?;
     for &child in children {
-        if ctx.ns.is_elem(tree, child, Family::Pml, b"oleObj") {
-            if let Some((attrs, _)) = elem_parts(tree, child) {
-                if let Some(Some(spid)) = attr_decoded(attrs, b"spid") {
-                    return Some(spid);
-                }
-            }
-            // A `p:oleObj` without a decodable `spid` is not a reason to
-            // stop: the wrapped and unwrapped alternatives can both be
-            // present and only one of them carries the attribute.
+        if elem_local_name(tree, child) != Some(b"AlternateContent".as_slice()) {
             continue;
         }
-        if let Some(spid) = ole_spid_under(tree, ctx, child, depth - 1) {
-            return Some(spid);
+        let Some((_, branches)) = elem_parts(tree, child) else {
+            continue;
+        };
+        for &branch in branches {
+            match elem_local_name(tree, branch) {
+                Some(b"Choice" | b"Fallback") => {}
+                _ => continue,
+            }
+            if let Some(found) = find_child(tree, &ctx.ns, branch, Family::Pml, b"oleObj") {
+                return Some(found);
+            }
         }
     }
     None
+}
+
+/// An element's tag name with any `prefix:` stripped — the namespace-
+/// oblivious local-name read [`find_ole_obj`] needs for `mc:`-prefixed
+/// wrappers, which [`Family`] deliberately does not model. `None` for a
+/// non-element node.
+fn elem_local_name(tree: &RawTree, node: usize) -> Option<&[u8]> {
+    let RawKind::Element { name, .. } = &tree.node(node).kind else {
+        return None;
+    };
+    Some(match name.iter().rposition(|&b| b == b':') {
+        Some(colon) => name.get(colon + 1..).unwrap_or(b""),
+        None => name.as_slice(),
+    })
 }
 
 // ---------------------------------------------------------------- trials

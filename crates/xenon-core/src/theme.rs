@@ -1995,14 +1995,85 @@ fn shape_ln_has_any_direct_fill(sp_pr_bag: &UnknownBag) -> bool {
 /// colorless line in an implicit default color, never omits it).
 #[must_use]
 fn shape_has_any_real_line(shape_bag: &UnknownBag, sp_pr_bag: &UnknownBag) -> bool {
-    let has_direct_ln = sp_pr_bag
+    let direct_ln = sp_pr_bag
         .entries()
         .iter()
-        .any(|e| element_local_name(&e.bytes) == Some(b"ln".as_slice()));
-    if has_direct_ln {
+        .find(|e| element_local_name(&e.bytes) == Some(b"ln".as_slice()))
+        .map(|e| e.bytes.as_slice());
+    // A `<a:ln/>` carrying NO attribute and NO element child authors no
+    // line property whatsoever, so it is not a real line -- see
+    // [`ln_element_is_bare`]. Any other `a:ln` is (`@w`, `a:prstDash`,
+    // a fill choice, ... are all real authored properties).
+    if direct_ln.is_some_and(|ln| !ln_element_is_bare(ln)) {
         return true;
     }
     shape_style_line_ref(shape_bag).is_some_and(|r| r.idx != 0)
+}
+
+/// Whether an `a:ln` element is **completely empty**: no attributes on
+/// its own start tag and no element children at all (`<a:ln/>`, or the
+/// equivalent `<a:ln></a:ln>` / whitespace-only form).
+///
+/// ECMA-376's `CT_LineProperties` makes every one of its attributes and
+/// every member of its `EG_LineFillProperties`/`EG_LineDashProperties`
+/// groups optional. An `a:ln` with all of them absent therefore states
+/// nothing about the line -- it is not "a line exists whose appearance I
+/// cannot resolve" (which [`IMPLICIT_LINE_COLOR`] correctly exists for),
+/// it is "no line property is specified at this level", identical in
+/// meaning to omitting the element. So it must fall through to the
+/// style/placeholder chain exactly as an absent `a:ln` does, and paint
+/// nothing when that chain yields nothing.
+///
+/// **Measured, not assumed.** `Test_Examples/pptx/poi_aptia.pptx`
+/// slide1's "Rectangle 4" (`p:cNvPr id="5"`, the "Senior Deputy
+/// President Acton" text box) authors exactly `<a:noFill/><a:ln/>` and
+/// is not a placeholder and has no `p:style`. PowerPoint's own export
+/// paints plain slide background (4, 18, 53) along that box's edges;
+/// this engine painted a 1px pure-black (0, 0, 0) rectangle there --
+/// [`IMPLICIT_LINE_COLOR`] exactly -- because the bare element counted
+/// as a real line. Sibling shape "Rectangle 2" on the same slide, whose
+/// `p:spPr` omits `a:ln` entirely, was already correct, which is what
+/// isolates the empty element as the trigger.
+///
+/// **Not a one-fixture rule**: a census of every `ppt/slides/slide1.xml`,
+/// `ppt/slideLayouts/*` and `ppt/slideMasters/*` part in all 185 corpus
+/// decks finds **508 bare `<a:ln/>` occurrences across 12 decks** (of
+/// 2349 `a:ln` elements overall), so this is a construct real authoring
+/// tools emit routinely, not a quirk of one file.
+///
+/// Deliberately byte-level on the stored element, matching every other
+/// `a:ln` reader in this module ([`shape_ln_has_any_direct_fill`],
+/// [`shape_ln_is_explicit_nofill`]): the `UnknownBag` keeps the element
+/// verbatim and no parsed view of it exists at this layer. A byte span
+/// that is not valid UTF-8, or has no `>` at all, is malformed rather
+/// than empty, and returns `false` -- preserving the pre-existing
+/// "a real line exists" answer rather than newly suppressing a line on
+/// input this function cannot read.
+#[must_use]
+fn ln_element_is_bare(ln_bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(ln_bytes) else {
+        return false;
+    };
+    let text = text.trim();
+    let Some(gt) = text.find('>') else {
+        return false;
+    };
+    // Any attribute at all is a real authored property. Attributes are
+    // the only place `=` can appear inside a start tag.
+    let start_tag = &text[..gt];
+    if start_tag.contains('=') {
+        return false;
+    }
+    // `<a:ln/>` (possibly `<a:ln  />`): self-closing and attribute-free.
+    if start_tag.trim_end().ends_with('/') {
+        return true;
+    }
+    // `<a:ln> ... </a:ln>`: bare iff the content holds no child element.
+    let rest = &text[gt + 1..];
+    let Some(close) = rest.rfind("</") else {
+        return false;
+    };
+    !rest[..close].contains('<')
 }
 
 /// **FIX-PLAN-001 \S2.3/\S2.4**: whether a shape's own `p:spPr/a:ln` is
@@ -3516,6 +3587,54 @@ pub fn bg_blip_fill(tree: &RawTree) -> Option<String> {
     let text = std::str::from_utf8(tree.bytes(tree.node(blip_fill).span)).ok()?;
     let blip_start = find_tag_start(text, "blip")?;
     extract_own_attr(text, blip_start, "r:embed")
+}
+
+/// [`bg_blip_fill`]'s own opacity sibling: a slide background
+/// `a:blipFill/a:blip/a:alphaModFix@amt` (`CT_AlphaModulateFixed`,
+/// ECMA-376 20.1.8.44), Pct1000 -- `100_000` is fully opaque, and the
+/// authored value scales the whole image's alpha uniformly.
+///
+/// `None` -- the overwhelmingly common case -- when the background is
+/// not a picture fill at all, or its `a:blip` authors no
+/// `a:alphaModFix`: the image then paints fully opaque, this crate's
+/// own pre-existing behaviour for every background picture.
+/// `Some(100_000)` for a bare `<a:alphaModFix/>` -- ECMA's own stated
+/// default for the absent attribute, which is also a no-op, so the two
+/// cases paint identically and the distinction costs nothing.
+///
+/// **Motivating fixture**: `Test_Examples/pptx/poi_bug68703.pptx`'s own
+/// `slideMaster1` authors `<p:bg><p:bgPr><a:blipFill dpi="0"
+/// rotWithShape="1"><a:blip r:embed="rId3"><a:alphaModFix amt="46000"/>
+/// <a:lum/></a:blip>...` -- a map of Flanders PowerPoint paints at 46%
+/// opacity as a pale wash behind the slide's table. Unread, this engine
+/// painted it fully opaque: a saturated green covering most of the
+/// slide, 14.3 mean absolute channel error against PowerPoint's own
+/// export.
+///
+/// **Scope**: the *direct* `p:bgPr` picture fill only, matching
+/// [`bg_blip_fill`] itself. A background reached through `p:bgRef`'s
+/// style-matrix indirection ([`bg_style_slot_blip_embed`]) is not read
+/// for `a:alphaModFix` here -- a disclosed gap, the same one
+/// [`bg_blip_fill`]'s own duotone counterpart states in reverse (that
+/// one covers only the style-slot path). No fixture in this corpus
+/// authors the style-slot combination; when one appears, this is the
+/// function to give a `bg_style_slot_blip_alpha_mod_fix` sibling,
+/// never a silently-assumed opacity.
+#[must_use]
+pub fn bg_blip_alpha_mod_fix(tree: &RawTree) -> Option<i32> {
+    let csld = find_first_by_local_name(tree, tree.root_index(), b"cSld")?;
+    let bg = find_first_by_local_name(tree, csld, b"bg")?;
+    let bg_pr = find_first_by_local_name(tree, bg, b"bgPr")?;
+    let blip_fill = direct_child_by_local_name(tree, bg_pr, b"blipFill")?;
+    let text = std::str::from_utf8(tree.bytes(tree.node(blip_fill).span)).ok()?;
+    let tag_start = find_tag_start(text, "alphaModFix")?;
+    // ECMA's own default for an absent/unparsable `amt` is 100%, i.e.
+    // fully opaque -- never 0, which would erase the whole background.
+    Some(
+        extract_own_attr(text, tag_start, "amt")
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .unwrap_or(100_000),
+    )
 }
 
 /// [`bg_blip_fill_tile`]'s own return shape: a background `a:blipFill`'s
@@ -10608,6 +10727,59 @@ mod tests {
         );
     }
 
+    // ---- p:bgPr/a:blipFill/a:blip/a:alphaModFix (the same background
+    // blipFill's own uniform opacity) ---------------------------------------
+
+    /// `Test_Examples/pptx/poi_bug68703.pptx`'s own `slideMaster1`
+    /// background, verbatim: a map painted at 46% opacity as a pale wash.
+    /// Unread, it painted fully opaque -- a saturated green over most of
+    /// the slide.
+    #[test]
+    fn bg_blip_alpha_mod_fix_reads_the_real_files_own_amt() {
+        let xml = sld_with_bg(
+            r#"<p:bg><p:bgPr><a:blipFill dpi="0" rotWithShape="1">
+               <a:blip r:embed="rId3"><a:alphaModFix amt="46000"/><a:lum/></a:blip>
+               <a:srcRect/><a:stretch><a:fillRect t="34000" b="11000"/></a:stretch>
+               </a:blipFill><a:effectLst/></p:bgPr></p:bg>"#,
+        );
+        assert_eq!(bg_blip_alpha_mod_fix(&parse_bytes(&xml)), Some(46_000));
+    }
+
+    /// A bare `<a:alphaModFix/>` means ECMA's own default `amt`, 100% --
+    /// fully opaque. Defaulting it to `0` instead would erase the whole
+    /// background, so this is pinned explicitly rather than left to the
+    /// reader. `poi_bug68703.pptx`'s own logo `p:pic` authors exactly this
+    /// bare form.
+    #[test]
+    fn bg_blip_alpha_mod_fix_defaults_a_bare_element_to_fully_opaque() {
+        let xml = sld_with_bg(
+            r#"<p:bg><p:bgPr><a:blipFill><a:blip r:embed="rId2"><a:alphaModFix/>
+               </a:blip><a:stretch/></a:blipFill></p:bgPr></p:bg>"#,
+        );
+        assert_eq!(bg_blip_alpha_mod_fix(&parse_bytes(&xml)), Some(100_000));
+    }
+
+    /// `None` -- meaning "paint opaque, unchanged" -- for a picture
+    /// background whose `a:blip` authors no `a:alphaModFix` at all, for a
+    /// non-picture background, and for no `p:bg` whatsoever. All three are
+    /// the common case; none may fabricate an opacity.
+    #[test]
+    fn bg_blip_alpha_mod_fix_is_none_without_an_authored_alpha_mod_fix() {
+        let plain_blip = sld_with_bg(
+            r#"<p:bg><p:bgPr><a:blipFill><a:blip r:embed="rId2"/><a:stretch/>
+               </a:blipFill></p:bgPr></p:bg>"#,
+        );
+        assert_eq!(bg_blip_alpha_mod_fix(&parse_bytes(&plain_blip)), None);
+
+        let solid = sld_with_bg(
+            r#"<p:bg><p:bgPr><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill>
+               </p:bgPr></p:bg>"#,
+        );
+        assert_eq!(bg_blip_alpha_mod_fix(&parse_bytes(&solid)), None);
+
+        assert_eq!(bg_blip_alpha_mod_fix(&parse_bytes(&sld_with_bg(""))), None);
+    }
+
     // ---- p:bgPr/a:blipFill/a:tile (the same background blipFill's own
     // tile-repeat parameters) ----------------------------------------------
 
@@ -12668,6 +12840,130 @@ mod tests {
         assert!(
             strokes.is_empty(),
             "a shape with no p:ph link must never inherit a placeholder's line color"
+        );
+    }
+
+    /// `ln_element_is_bare` must separate "this element states nothing"
+    /// from "this element states a property I cannot resolve a colour
+    /// from". Getting it backwards in either direction is a visible bug:
+    /// too eager and a real `<a:ln w="19050"/>` stops painting, too shy
+    /// and a bare `<a:ln/>` keeps painting spurious black.
+    #[test]
+    fn ln_element_is_bare_separates_an_empty_element_from_a_real_one() {
+        for bare in [
+            &b"<a:ln/>"[..],
+            &b"<a:ln />"[..],
+            &b"<a:ln></a:ln>"[..],
+            &b"<a:ln>\r\n   </a:ln>"[..],
+        ] {
+            assert!(
+                ln_element_is_bare(bare),
+                "{} states no line property at all",
+                String::from_utf8_lossy(bare)
+            );
+        }
+        for real in [
+            // An attribute is a real authored property ...
+            &b"<a:ln w=\"19050\"/>"[..],
+            &b"<a:ln cap=\"rnd\"></a:ln>"[..],
+            // ... and so is any element child.
+            &b"<a:ln><a:noFill/></a:ln>"[..],
+            &b"<a:ln><a:prstDash val=\"dash\"/></a:ln>"[..],
+            &b"<a:ln><a:solidFill><a:srgbClr val=\"FF0000\"/></a:solidFill></a:ln>"[..],
+        ] {
+            assert!(
+                !ln_element_is_bare(real),
+                "{} authors a real line property",
+                String::from_utf8_lossy(real)
+            );
+        }
+        // Unreadable/malformed input keeps the pre-existing "a real line
+        // exists" answer rather than newly suppressing a line.
+        assert!(!ln_element_is_bare(&[0xFF, 0xFE, 0xFD]));
+        assert!(!ln_element_is_bare(b"<a:ln"));
+    }
+
+    /// `Test_Examples/pptx/poi_aptia.pptx` slide1's "Rectangle 4",
+    /// reduced to its load-bearing parts: a non-placeholder text box
+    /// whose `p:spPr` is `<a:noFill/><a:ln/>`, with no `p:style`.
+    ///
+    /// PowerPoint paints no border there. This engine painted a 1px pure
+    /// black (0,0,0) rectangle -- `IMPLICIT_LINE_COLOR` -- because the
+    /// empty `a:ln` counted as a real line and so took the
+    /// authored-but-colourless fallback. 1510 spurious pixels on that one
+    /// slide, every one of which now matches PowerPoint.
+    ///
+    /// The sibling assertion is what keeps this honest: an `a:ln` that
+    /// authors a real property but no resolvable colour must STILL get
+    /// the implicit fallback. That is the behaviour `IMPLICIT_LINE_COLOR`
+    /// exists for, and this change must not have weakened it.
+    #[test]
+    fn resolve_slide_strokes_with_chain_paints_no_line_for_a_bare_empty_ln() {
+        let (scheme, map) = scheme_and_map();
+        let theme = fmt_scheme_theme_tree();
+
+        // Each element must be its OWN bag entry: `element_local_name`
+        // reads only the FIRST element of an entry's bytes, so pushing
+        // `<a:noFill/><a:ln/>` as one entry would name it `noFill` and no
+        // `a:ln` entry would exist at all -- the stroke resolver would
+        // then find no line for a reason that has nothing to do with what
+        // this test is about, and pass vacuously.
+        let shape_with = |key: &str, ln_xml: &[u8]| {
+            let mut bag = UnknownBag::new();
+            bag.push(Anchor::AtStart, b"<a:noFill/>".to_vec());
+            bag.push(Anchor::AtStart, ln_xml.to_vec());
+            ShapeNode::Shape(Shape {
+                id: ObjectId::from_key(key),
+                cnvpr_id: 1,
+                name: String::new(),
+                ph: None,
+                sp_pr: Some(SpPr {
+                    xfrm: None,
+                    unknown_attrs: vec![],
+                    unknown: bag,
+                    at: cr(),
+                }),
+                body: None,
+                unknown_attrs: vec![],
+                unknown: UnknownBag::new(),
+                at: cr(),
+            })
+        };
+
+        let bare = tree_of_shapes(vec![shape_with("slide#aptia-rect4", br#"<a:ln/>"#)]);
+        let strokes =
+            resolve_slide_strokes_with_chain(&bare, None, None, Some(&theme), &map, &scheme);
+        assert!(
+            strokes.is_empty(),
+            "an empty <a:ln/> authors no line property, so nothing may be \
+             painted -- got {strokes:?}"
+        );
+
+        let real = tree_of_shapes(vec![shape_with(
+            "slide#real-colourless-line",
+            br#"<a:ln w="19050"/>"#,
+        )]);
+        let strokes =
+            resolve_slide_strokes_with_chain(&real, None, None, Some(&theme), &map, &scheme);
+        assert_eq!(
+            strokes.len(),
+            1,
+            "<a:ln w=...> IS a real line with no resolvable colour, and must \
+             still take the implicit-default fallback"
+        );
+        assert_eq!(
+            (
+                strokes[0].1.r,
+                strokes[0].1.g,
+                strokes[0].1.b,
+                strokes[0].1.a
+            ),
+            (
+                IMPLICIT_LINE_COLOR.r,
+                IMPLICIT_LINE_COLOR.g,
+                IMPLICIT_LINE_COLOR.b,
+                IMPLICIT_LINE_COLOR.a
+            )
         );
     }
 

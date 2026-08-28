@@ -111,7 +111,7 @@ fn real_world_poi_pptx2svg_slide1_background_blip_fill_resolves_the_real_media_p
         .expect("lifts without an internal-invariant error")
         .expect("shape-bearing part");
 
-    let (resolved, _tile, _fill_rect, _duotone) = resolve_slide_background_image(
+    let (resolved, _tile, _fill_rect, _duotone, _alpha) = resolve_slide_background_image(
         slide_tree,
         part_name,
         None,
@@ -295,7 +295,7 @@ fn real_world_lo_sd_tdf123684_slide1_background_bg_ref_resolves_the_theme_bg_fil
     let clr_map = read_clr_map(master_tree).expect("slideMaster1 authors a p:clrMap");
     let scheme = read_color_scheme(theme_tree).expect("theme1 authors an a:clrScheme");
 
-    let (resolved, _tile, _fill_rect, _duotone) = resolve_slide_background_image(
+    let (resolved, _tile, _fill_rect, _duotone, _alpha) = resolve_slide_background_image(
         slide_tree,
         slide_name,
         Some(layout_tree),
@@ -689,7 +689,7 @@ mod lo_sd_n821567_fill_rect_inset {
             .expect("lifts without an internal-invariant error")
             .expect("shape-bearing part");
 
-        let (_bytes, tile, fill_rect, _duotone) = resolve_slide_background_image(
+        let (_bytes, tile, fill_rect, _duotone, _alpha) = resolve_slide_background_image(
             slide_tree,
             part_name,
             None,

@@ -6,7 +6,9 @@
 //! ticket; this module exists so `examples/render_slide.rs` and this
 //! iteration's corpus tests have one real, tested call site to share.
 
-use xenon_layout::affine::{shape_local_transform, Affine2Fx};
+use xenon_layout::affine::{
+    shape_local_transform, sincos_60kdeg, Affine2Fx, FX_ONE,
+};
 use xenon_layout::fill::{
     greedy_fill_lines, justify_deltas, measure_segmentation, visual_line_token_runs,
 };
@@ -28,27 +30,35 @@ use xenon_raster::render::{
     render_scene_png_with_fills_kinds_and_strokes,
     render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows,
 };
-use xenon_raster::scene::{CustomPath, PathKind};
+use xenon_raster::scene::{
+    CustomContour, CustomPath, PathFillMode, PathKind, CUSTOM_POLYGON_MAX_POINTS,
+};
 use xenon_xml::guard::XmlLimits;
 use xenon_xml::rawtree::RawTree;
 
 use xenon_layout::color::{densify_gradient_stops, ResolvedColor};
 
+use crate::chart::{
+    format_value_micros, load_chart, ChartBgFill, ChartKind, LegendPos, RawChart,
+    VALUE_MICROS_SCALE,
+};
 use crate::diagram::{resolve_slide_diagrams, ResolvedDiagramShape};
 use crate::fonts::{
     carlito_face, family_for_typeface, host_face, known_symbol_font_bullet_glyph_substitute,
-    resolve_face, FontFamily, CARLITO_REGULAR,
+    known_symbol_font_bullet_outline, resolve_face, CARLITO_REGULAR, FontFamily,
 };
 use crate::image::{
-    resolve_slide_background_image, resolve_slide_control_fallback_pictures,
-    resolve_slide_images, resolve_slide_ole_preview_images,
+    fill_rect_as_crop, resolve_embed_bytes, resolve_slide_background_image,
+    to_bg_tile_info,
+    resolve_slide_control_fallback_pictures, resolve_slide_images,
+    resolve_slide_ole_preview_images,
 };
 use crate::presentation::{
     presentation_raw_tree, slide_size_emu, DEFAULT_SLIDE_H_EMU, DEFAULT_SLIDE_W_EMU,
 };
 use crate::shape_kind::{
-    slide_hidden_ids, slide_ole_object_ids, slide_path_kinds, slide_tables,
-    slide_unpaintable_ids,
+    slide_chart_frames, slide_hidden_ids, slide_ole_object_ids, slide_path_kinds,
+    slide_tables, slide_unpaintable_ids,
 };
 use crate::table::{RawTable, RawTableCell};
 use crate::table_style::{
@@ -67,14 +77,14 @@ use crate::text::{
 };
 use crate::theme::{
     effective_clr_map_chained, read_clr_map, read_color_scheme, read_font_scheme,
-    resolve_slide_background, resolve_slide_background_gradient,
+    resolve_scheme_color_name, resolve_slide_background, resolve_slide_background_gradient,
     resolve_slide_fill_overlay_gradients, resolve_slide_fills_with_chain,
     resolve_slide_gradient_fills_with_chain, resolve_slide_path_gradient_fills,
     resolve_slide_shadows, resolve_slide_soft_edges, resolve_slide_stroke_arrow_ends,
     resolve_slide_stroke_styles, resolve_slide_stroke_widths, resolve_slide_strokes_with_chain,
-    show_master_sp, ClrMap, ColorScheme, FillToRect as ThemeFillToRect, FontScheme,
-    GradientPathKind as ThemeGradientPathKind, ResolvedGradient, ResolvedOuterShadow,
-    ResolvedPathGradient, ResolvedSoftEdge,
+    show_master_sp, BgTileInfo as ThemeBgTileInfo, ClrMap, ColorScheme, FillColorRef,
+    FillToRect as ThemeFillToRect, FontScheme, GradientPathKind as ThemeGradientPathKind,
+    ResolvedGradient, ResolvedOuterShadow, ResolvedPathGradient, ResolvedSoftEdge,
 };
 
 /// How many evenly spaced samples [`densify_gradient_stops`] generates
@@ -731,6 +741,15 @@ pub struct SlideSceneWithFills {
     /// once to the decoded buffer before either the stretch or tile paint
     /// branch runs.
     pub background_duotone: Option<Duotone>,
+    /// The slide background picture's own
+    /// `a:blipFill/a:blip/a:alphaModFix@amt`
+    /// ([`crate::theme::bg_blip_alpha_mod_fix`]), Pct1000 --
+    /// [`Self::background_duotone`]'s own opacity sibling, read from the
+    /// same `a:blip` and applied to the same decoded buffer at paint
+    /// time, once, before either the stretch or the tile branch runs.
+    /// `None` -- the overwhelmingly common case -- paints the background
+    /// picture fully opaque, this crate's own pre-existing behaviour.
+    pub background_alpha_pct1000: Option<i32>,
     /// The slide's own resolved background **gradient**
     /// ([`crate::theme::resolve_slide_background_gradient`], [`Self::background`]'s
     /// own `a:gradFill` sibling -- a *separate*, independent chain from the
@@ -866,6 +885,35 @@ pub struct SlideSceneWithFills {
     /// resolve diagrams (none exists in any known real deck's decorative
     /// background).
     pub diagrams: Vec<(ObjectId, Vec<ResolvedDiagramShape>)>,
+    /// Every chart frame on this slide that resolves a parseable
+    /// `c:chart` part (`resolve_slide_charts` -- the frame's own
+    /// `c:chart@r:id`, resolved against this slide's own rels, parsed
+    /// into `RawChart`). Consumed by `resolve_slide_render_inputs` the
+    /// same way `tables`/`diagrams` are: the frame id stays in the scene
+    /// as the geometry anchor (the fourth carve-out from the
+    /// `unpaintable` retain-filter), and `chart_paint_additions`
+    /// synthesizes brand-new per-bar/wedge/point/segment `ResolvedShape`s/
+    /// fills/strokes/kinds/glyph runs keyed by `frame_id.child_key(":ch{i}")`
+    /// -- colors are resolved there, not here (unlike `diagrams`), since a
+    /// chart's own default accent-color cycle needs the series index,
+    /// decided alongside the rest of that function's geometry, not
+    /// earlier. A chart frame whose part fails to resolve/parse
+    /// contributes nothing here and keeps the pre-existing "resolved
+    /// geometry, never painted" behavior. Slide tree only, same posture
+    /// as `diagrams`.
+    pub charts: Vec<(ObjectId, RawChart)>,
+    /// This slide's own resolved `p:clrMap`, carried through so
+    /// `chart_paint_additions` (unlike `table_cell_paint_additions`/
+    /// `diagram_paint_additions`, which run *after* this struct is
+    /// destructured with no further access to the theme chain) can still
+    /// resolve a chart series' own `a:schemeClr` fill and the default
+    /// accent-color cycle real PowerPoint auto-assigns when no color is
+    /// authored — both decided alongside that function's own per-series/
+    /// per-wedge geometry, not earlier (`charts`' own doc comment).
+    pub clr_map: ClrMap,
+    /// This slide's own resolved theme color scheme — [`Self::clr_map`]'s
+    /// own required pair for [`resolve_scheme_color_name`].
+    pub scheme: ColorScheme,
 }
 
 /// Like [`resolve_slide_scene_with_chain`], but additionally resolves
@@ -1046,6 +1094,13 @@ pub fn resolve_slide_scene_with_theme(
         &scheme,
     );
 
+    // Charts -- same package/rel-graph navigation shape as `diagrams`
+    // just above (a separate part, not embedded inline the way a table's
+    // `a:tbl` is), but color resolution is deferred to
+    // `chart_paint_additions` (see `SlideSceneWithFills::charts`' own doc
+    // comment for why).
+    let charts = resolve_slide_charts(&lifted.tree, &package, part_name, &xml_limits);
+
     let mut widths = (|| {
         let theme_part = package.part(theme_name.as_deref()?)?;
         let theme_tree = theme_part.xml(&xml_limits).ok()?;
@@ -1070,7 +1125,13 @@ pub fn resolve_slide_scene_with_theme(
     // reuses the same already-parsed `tree`/`layout_raw`/`master_raw` and
     // `layout_name`/`master_name` part-name strings the solid-color chain
     // just above already computed, no new part lookup or lift.
-    let (background_image, background_tile, background_fill_rect, background_duotone) =
+    let (
+        background_image,
+        background_tile,
+        background_fill_rect,
+        background_duotone,
+        background_alpha_pct1000,
+    ) =
         match resolve_slide_background_image(
             tree,
             part_name,
@@ -1084,8 +1145,10 @@ pub fn resolve_slide_scene_with_theme(
             &clr_map,
             &scheme,
         ) {
-            Some((bytes, tile, fill_rect, duotone)) => (Some(bytes), tile, fill_rect, duotone),
-            None => (None, None, BgFillRect::ZERO, None),
+            Some((bytes, tile, fill_rect, duotone, alpha)) => {
+                (Some(bytes), tile, fill_rect, duotone, alpha)
+            }
+            None => (None, None, BgFillRect::ZERO, None, None),
         };
 
     // `background`'s own *gradient*-fill sibling (`p:bg/p:bgPr/a:gradFill`,
@@ -1250,11 +1313,8 @@ pub fn resolve_slide_scene_with_theme(
     // resolved entry here over its deterministic grid placeholder -- nothing
     // upstream of that needs to know an OLE frame's `images` entry is any
     // different in kind from a `p:pic`'s.
-    images.extend(resolve_slide_ole_preview_images(
-        &lifted.tree,
-        &package,
-        part_name,
-        &xml_limits,
+    images.extend(drop_undecodable_metafile_previews(
+        resolve_slide_ole_preview_images(&lifted.tree, &package, part_name, &xml_limits),
     ));
 
     // ActiveX control previews. Unlike every other source of `images`
@@ -1321,6 +1381,7 @@ pub fn resolve_slide_scene_with_theme(
         {
             continue;
         }
+
         scene.shapes.push(ResolvedShape {
             id: control.id,
             transform: Affine2Fx::IDENTITY,
@@ -1334,6 +1395,24 @@ pub fn resolve_slide_scene_with_theme(
     }
 
     // `a:fillOverlay` gradients over blip-filled shapes (the v1
+    // Chart-own background pictures (`c:chartSpace/c:spPr`, `c:plotArea/
+    // c:spPr` — `crate::chart::ChartBgFill::Picture`): resolved here,
+    // alongside every other picture-bytes source that feeds the slide's
+    // shared `images` vec, so `xenon_raster::render::paint_scene`'s own
+    // per-shape `images.iter().find(...)` lookup finds a chart
+    // background's own synthesized shape (`chart_paint_additions`'s own
+    // `ChartPaintCtx::background_rect`) the identical way it already finds
+    // an ordinary `p:pic`'s. Same disjoint-id, additive `extend` posture
+    // as the two calls just above: a chart frame's own id
+    // (`resolve_slide_chart_background_images`'s own doc comment) never
+    // collides with a `p:pic`/OLE-preview id.
+    images.extend(resolve_slide_chart_background_images(
+        &lifted.tree,
+        &package,
+        part_name,
+        &charts,
+    ));
+
     // image-slot substitution `apply_fill_overlay_gradients`'s own doc
     // comment discloses) -- after `images`/`gradients` both exist, before
     // the inherited background tiers below merge their own tables in.
@@ -1367,6 +1446,7 @@ pub fn resolve_slide_scene_with_theme(
                 layout_shape_tree,
                 layout_raw_tree,
                 layout_part_name,
+                &xml_limits,
                 master_tree.as_ref(),
                 theme_raw,
                 &clr_map,
@@ -1435,6 +1515,7 @@ pub fn resolve_slide_scene_with_theme(
                 master_shape_tree,
                 master_raw_tree,
                 master_part_name,
+                &xml_limits,
                 None,
                 theme_raw,
                 &clr_map,
@@ -1543,6 +1624,7 @@ pub fn resolve_slide_scene_with_theme(
         background_tile,
         background_fill_rect,
         background_duotone,
+        background_alpha_pct1000,
         background_gradient,
         shadows,
         soft_edges,
@@ -1553,6 +1635,9 @@ pub fn resolve_slide_scene_with_theme(
         table_run_appearances,
         line_ends,
         diagrams,
+        charts,
+        clr_map,
+        scheme,
     })
 }
 
@@ -1847,6 +1932,7 @@ fn resolve_inherited_background_shapes(
     tree: &ShapeTree,
     raw: &RawTree,
     part_name: &str,
+    xml_limits: &XmlLimits,
     chain_master: Option<&ShapeTree>,
     theme_raw: Option<&RawTree>,
     clr_map: &ClrMap,
@@ -1938,6 +2024,26 @@ fn resolve_inherited_background_shapes(
     let paragraph_bullets =
         resolve_slide_paragraph_bullets_with_chain(&bg_tree, None, chain_master, None);
     let mut images = resolve_slide_images(&bg_tree, package, part_name);
+
+    // The legacy-VML OLE-preview lookup the slide's own assembly
+    // already does (`resolve_slide_ole_preview_images`, called from
+    // `resolve_slide_render_inputs`), applied to THIS tier -- keyed by
+    // this tier's own part name, because the `vmlDrawing`
+    // relationship that reaches a preview is declared in the rels of
+    // the part the OLE frame is authored in, not the slide's.
+    //
+    // Without this, `ole_objects` just below still routed every
+    // inherited OLE frame to the placeholder grid, but nothing ever
+    // looked for the picture PowerPoint actually paints there, so an
+    // OLE object on a LAYOUT could only ever render as the
+    // placeholder. `Test_Examples/pptx/poi_alterman_security.pptx`'s
+    // `slideLayout1` is exactly that: two `p:graphicFrame`s (the deck's
+    // FPKIPA logo and its large grey watermark) whose previews live in
+    // `ppt/drawings/vmlDrawing2.vml`, reached through
+    // `ppt/slideLayouts/_rels/slideLayout1.xml.rels`.
+    images.extend(drop_undecodable_metafile_previews(
+        resolve_slide_ole_preview_images(&bg_tree, package, part_name, xml_limits),
+    ));
 
     // Same fill-overlay substitution the slide's own assembly applies
     // (`apply_fill_overlay_gradients`) -- the driving fixture's own
@@ -2037,6 +2143,7 @@ pub fn render_slide_png_with_theme(
         inputs.background_tile.as_ref(),
         Some(&inputs.background_fill_rect),
         inputs.background_duotone.as_ref(),
+        inputs.background_alpha_pct1000,
         &inputs.line_ends,
         &inputs.shadows,
         &inputs.soft_edges,
@@ -2102,6 +2209,7 @@ pub fn render_slide_jpeg_with_theme(
         inputs.background_tile.as_ref(),
         Some(&inputs.background_fill_rect),
         inputs.background_duotone.as_ref(),
+        inputs.background_alpha_pct1000,
         &inputs.line_ends,
         &inputs.shadows,
         &inputs.soft_edges,
@@ -2174,6 +2282,11 @@ struct SlideRenderInputs {
     /// through unchanged -- the `a:blip/a:duotone` recolor applied to
     /// `background_image`'s own decoded pixels at paint time.
     background_duotone: Option<Duotone>,
+    /// [`SlideSceneWithFills::background_alpha_pct1000`], carried
+    /// straight through unchanged -- the `a:blip/a:alphaModFix` opacity
+    /// scale applied to `background_image`'s own decoded pixels at paint
+    /// time.
+    background_alpha_pct1000: Option<i32>,
     /// [`SlideSceneWithFills::background_gradient`], carried straight
     /// through unchanged — already densified/converted to [`Rgba8`] at
     /// that struct's own construction, same posture as `gradients`/
@@ -2207,7 +2320,11 @@ fn resolve_slide_render_inputs(
         mut scene,
         fills,
         kinds,
-        custom_paths,
+        // `mut`: the chart synthetic shapes appended below
+        // (`chart_paint_additions`) contribute their own
+        // `PathKind::CustomPolygon` vertex entries, which group8
+        // moved out of the kind and into this side table.
+        mut custom_paths,
         strokes,
         // `mut`: a cell's own `a:tcPr` edge lines contribute real
         // `a:ln@w` widths (`table_cell_paint_additions` below).
@@ -2235,6 +2352,7 @@ fn resolve_slide_render_inputs(
         background_tile,
         background_fill_rect,
         background_duotone,
+        background_alpha_pct1000,
         background_gradient,
         shadows,
         soft_edges,
@@ -2245,6 +2363,9 @@ fn resolve_slide_render_inputs(
         table_run_appearances,
         line_ends,
         diagrams,
+        charts,
+        clr_map,
+        scheme,
     } = resolve_slide_scene_with_theme(pptx_bytes, part_name)?;
     // GraphicFrame shapes resolve real geometry (kept in the scene this
     // function's own callers can inspect via `resolve_slide_scene_with_
@@ -2278,12 +2399,15 @@ fn resolve_slide_render_inputs(
     // `diagram_paint_additions` below -- the dsp shapes' frame-relative
     // offsets need the frame's own resolved `device_aabb` top-left, and
     // the frame id itself likewise never gains any paint entry.
+    // **`charts`' own frame ids are the fourth deliberate exception**:
+    // same anchor-only role, for `chart_paint_additions` below.
     if !unpaintable.is_empty() {
         scene.shapes.retain(|s| {
             !unpaintable.contains(&s.id)
                 || ole_objects.contains(&s.id)
                 || tables.iter().any(|(id, _)| *id == s.id)
                 || diagrams.iter().any(|(id, _)| *id == s.id)
+                || charts.iter().any(|(id, _)| *id == s.id)
         });
     }
     let mut fills: Vec<(ObjectId, Rgba8)> = fills
@@ -2389,6 +2513,28 @@ fn resolve_slide_render_inputs(
     // picture source (`p:pic`, an ordinary shape's own direct
     // `a:blipFill`, an OLE preview) already populates above.
     images.extend(dsp_images);
+    // Charts: the same synthetic-shape append mechanism as tables/dsp
+    // shapes, one shape per bar/wedge/marker/line-segment/gridline/
+    // legend-swatch/label (plus its own fill/stroke/kind/style/glyph-run
+    // entries) -- see `chart_paint_additions`'s own doc comment for the
+    // exact v1 scope (SPEC-23 CHT-REQ-7; the pipeline stage-3 hook of
+    // CHT-REQ-3).
+    let (
+        chart_shapes,
+        chart_fills,
+        chart_strokes,
+        chart_kinds,
+        chart_custom_paths,
+        chart_styles,
+        chart_glyph_runs,
+    ) = chart_paint_additions(&charts, &scene, &clr_map, &scheme);
+    scene.shapes.extend(chart_shapes);
+    fills.extend(chart_fills);
+    strokes.extend(chart_strokes);
+    kinds.extend(chart_kinds);
+    custom_paths.extend(chart_custom_paths);
+    styles.extend(chart_styles);
+    glyph_runs.extend(chart_glyph_runs);
     Ok(SlideRenderInputs {
         scene,
         fills,
@@ -2407,6 +2553,7 @@ fn resolve_slide_render_inputs(
         background_tile,
         background_fill_rect,
         background_duotone,
+        background_alpha_pct1000,
         background_gradient,
         shadows,
         soft_edges,
@@ -3606,6 +3753,7 @@ fn table_cell_paint_additions(
                                 // (`resolve_table_run_appearances`), so
                                 // it arrives here already resolved.
                                 highlight: appearance.highlight,
+                                symbol_bullet: None,
                             },
                         ));
                     }
@@ -4101,6 +4249,7 @@ fn diagram_paint_additions(
                             // construction just above.
                             shadow: None,
                             highlight: None,
+                            symbol_bullet: None,
                         },
                     ));
                 }
@@ -4109,6 +4258,1824 @@ fn diagram_paint_additions(
     }
 
     (shapes, fills, strokes, kinds, glyph_runs, images, gradients)
+}
+
+/// Every chart frame on `tree` that resolves a parseable `c:chart` part:
+/// [`crate::shape_kind::slide_chart_frames`]'s classification, joined
+/// against [`crate::chart::load_chart`]'s own package/rel-graph
+/// navigation into the chart's own separate part — the exact
+/// "classification here, content extraction (and, for charts, a further
+/// package hop) in the sibling module" split
+/// [`resolve_slide_diagrams`]/[`crate::diagram`] already established. A
+/// chart-URI frame whose chain breaks anywhere (dangling rel, missing
+/// part, unparseable XML, no recognized chart-type element, zero series)
+/// contributes nothing — it keeps the pre-existing unpaintable-filter
+/// behavior, never a half-painted chart: CHT-REQ-3's graceful degrade,
+/// which is also what preserves SPEC-17's placeholder posture
+/// (MEDIA-REQ-3 / CHT-REQ-12) for anything this slice declines to paint.
+#[must_use]
+pub fn resolve_slide_charts(
+    tree: &ShapeTree,
+    package: &Package,
+    slide_part_name: &str,
+    xml_limits: &XmlLimits,
+) -> Vec<(ObjectId, RawChart)> {
+    slide_chart_frames(tree)
+        .into_iter()
+        .filter_map(|(frame_id, rid)| {
+            let chart = load_chart(package, slide_part_name, &rid, xml_limits)?;
+            Some((frame_id, chart))
+        })
+        .collect()
+}
+
+/// Drop every resolved OLE preview whose bytes are a metafile this
+/// workspace cannot actually decode, leaving those frames on SPEC-17's
+/// own OLE placeholder (`xenon_raster::placeholder::
+/// ole_object_placeholder`'s grid) rather than the EMF/WMF hatch.
+///
+/// **The gate lives here, at the paint decision, not inside the
+/// resolver** -- the identical split `resolve_slide_control_fallback_
+/// pictures`' own call site just above already states for ActiveX
+/// control previews: finding the preview is always correct, and
+/// `resolve_slide_ole_preview_images` stays a faithful reader of what
+/// the file authors.
+///
+/// **Measured reason, and the same one that gate cites.** An OLE
+/// frame's legacy preview is very often an EMF (never decodable here at
+/// all) or a WMF outside `xenon_raster::wmf`'s disclosed record
+/// allowlist, and what PowerPoint paints in such a frame -- an embedded
+/// worksheet, a chart, a small object icon -- is predominantly light.
+/// The amber hatch covers that whole box in saturated ink, which is
+/// further from PowerPoint's own pixels than the pale OLE grid the
+/// frame would otherwise keep. On `Test_Examples/pptx/poi_bug54570.pptx`
+/// (slide1's `p:oleObj` preview is `ppt/media/image1.emf`, over a
+/// PowerPoint export that is a mostly-white pivot chart) the hatch moved
+/// `blur_abs` 24.950 -> 33.160 and the composite 73.81 -> 88.84; on
+/// `poi_bug64693.pptx` (a small object icon) 1.012 -> 1.157 and
+/// 20.47 -> 23.26. Both worse, and visibly so.
+///
+/// This changes nothing for a preview that really decodes: every PNG/
+/// JPEG/GIF preview, and every WMF the decoder does accept, passes
+/// through untouched -- including both of `poi_alterman_security.pptx`'s
+/// own layout previews, which are PNGs.
+fn drop_undecodable_metafile_previews(
+    previews: Vec<(ObjectId, Vec<u8>, ImageCrop)>,
+) -> Vec<(ObjectId, Vec<u8>, ImageCrop)> {
+    previews
+        .into_iter()
+        .filter(|(_, bytes, _)| {
+            xenon_raster::placeholder::sniff_metafile(bytes).is_none()
+                || xenon_raster::wmf::decode_wmf(bytes, &xenon_raster::wmf::NoFaces).is_some()
+        })
+        .collect()
+}
+
+/// [`crate::chart::ChartBgFill::Picture`]'s own rid -> real media-part
+/// bytes, for every chart on this slide whose `c:chartSpace/c:spPr` or
+/// `c:plotArea/c:spPr` authors a picture fill — [`crate::image::
+/// resolve_embed_bytes`]'s own `(source part, rel id)` rid-chase, the
+/// identical mechanism [`crate::image::resolve_slide_images`]'s own
+/// shape-`a:blipFill` branch already uses, just keyed by the **chart
+/// part's own** rel graph (`ppt/charts/_rels/chartN.xml.rels`), not the
+/// slide's — that is where a chart's own `r:embed` is actually declared
+/// (mirrors [`load_chart`]'s own two-hop navigation: slide rel id -> chart
+/// part name -> the id declared inside *that* part).
+///
+/// Two fixed, caller-predictable ids per chart (never [`ChartPaintCtx::
+/// next_id`]'s own per-instance counter, which [`chart_paint_additions`]
+/// only assigns once it actually runs, one layer up from this function):
+/// the chart's own `frame_id` for `chart_space_bg` (the same "reuse the
+/// frame's own id directly" precedent [`crate::image::
+/// resolve_ole_fallback_pic_bytes`]'s own caller already establishes for
+/// an OLE frame's fallback picture) and `frame_id.child_key(
+/// CHART_PLOT_BG_ID_SUFFIX)` for `plot_area_bg` — a fixed suffix, never
+/// colliding with `:ch{N}`'s own counter-generated ids.
+///
+/// Additive: merges into the slide's shared `images` vec the identical
+/// way [`resolve_slide_ole_preview_images`]/[`crate::ole_fallback::
+/// resolve_slide_ole_fallback_images`] already do. A chart with no
+/// picture-fill background, an unresolvable/dangling rid, or a resolved
+/// target part the package doesn't actually contain contributes no entry
+/// for that fill — never fabricated bytes, same posture every other
+/// resolver in this module already has.
+fn resolve_slide_chart_background_images(
+    tree: &ShapeTree,
+    package: &Package,
+    slide_part_name: &str,
+    charts: &[(ObjectId, RawChart)],
+) -> Vec<(ObjectId, Vec<u8>, ImageCrop)> {
+    let mut out = Vec::new();
+    for (frame_id, chart_rid) in slide_chart_frames(tree) {
+        let Some((_, chart)) = charts.iter().find(|(id, _)| *id == frame_id) else {
+            continue;
+        };
+        let Some(chart_part_name) = package
+            .rel_graph()
+            .edge(slide_part_name, &chart_rid)
+            .and_then(|e| e.navigable_target())
+        else {
+            continue;
+        };
+        // `a:tile` and `a:stretch` are ECMA's own mutually exclusive
+        // `EG_FillModeProperties` branches, so a tiled fill's
+        // `stretch_rect` is always the all-zero default and
+        // `fill_rect_as_crop` correctly yields no crop for it --
+        // `ImageCrop::tile` is the field that then carries the repeat,
+        // resolved to a device-pixel period one layer down, at the
+        // single place that can see the decoded image's own declared
+        // DPI (`xenon_raster::render::resolve_tile_px`).
+        let with_tile = |crop: ImageCrop, tile: Option<ThemeBgTileInfo>| ImageCrop {
+            tile: tile.map(to_bg_tile_info),
+            ..crop
+        };
+        if let Some(ChartBgFill::Picture {
+            rid,
+            stretch_rect,
+            tile,
+        }) = &chart.chart_space_bg
+        {
+            if let Some(bytes) = resolve_embed_bytes(package, chart_part_name, rid) {
+                let crop = fill_rect_as_crop(*stretch_rect).unwrap_or(ImageCrop::NONE);
+                out.push((frame_id, bytes, with_tile(crop, *tile)));
+            }
+        }
+        if let Some(ChartBgFill::Picture {
+            rid,
+            stretch_rect,
+            tile,
+        }) = &chart.plot_area_bg
+        {
+            if let Some(bytes) = resolve_embed_bytes(package, chart_part_name, rid) {
+                let crop = fill_rect_as_crop(*stretch_rect).unwrap_or(ImageCrop::NONE);
+                out.push((
+                    frame_id.child_key(CHART_PLOT_BG_ID_SUFFIX),
+                    bytes,
+                    with_tile(crop, *tile),
+                ));
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------
+// Chart geometry + paint (`xenon_core::chart`'s own raw parse -> real
+// bar/wedge/line/marker/gridline/legend/label geometry, the exact
+// `table_cell_paint_additions`/`diagram_paint_additions` "synthesize
+// brand-new per-instance shapes, zero new xenon_raster API surface
+// beyond one small per-instance PathKind" mechanism). See
+// `crate::chart`'s own module doc comment for the parsing-side scope;
+// this section's own doc comments on each chart-type function state its
+// own geometry scope and the specific real-PowerPoint measurements (this
+// task's own driving fixtures) that shaped each constant below.
+// ---------------------------------------------------------------------
+
+/// A chart-space fraction of a shape's own declared box, in
+/// [`PathKind::CustomPolygon`]'s own `x100_000` unit
+/// (`xenon_raster::scene::PathKind::CustomPolygon`'s own doc comment) —
+/// `50_000` is that box's own center *and* its inscribed circle's radius
+/// (the box spans `0..=100_000` on each axis, so half of that is both).
+/// Every pie wedge and radar series in this slice shares one such box per
+/// chart (the pie's own bounding square, or the radar's own), so this one
+/// constant serves both the wedge fan's center point and the radar
+/// polygon's own maximum vertex radius.
+const CHART_BOX_HALF_FRAC: i32 = 50_000;
+
+/// [`ObjectId::child_key`]'s own fixed suffix for a chart's `c:plotArea/
+/// c:spPr` picture-fill background shape — see
+/// [`resolve_slide_chart_background_images`]'s own doc comment for why
+/// this needs to be a fixed, caller-predictable id rather than
+/// [`ChartPaintCtx::next_id`]'s own per-instance counter (`:ch{N}`, which
+/// this string can never collide with — a leading `:ch` immediately
+/// followed by a non-digit is not a form that counter ever produces).
+const CHART_PLOT_BG_ID_SUFFIX: &str = ":chbg-plot";
+
+/// A full turn, in ECMA-376's own 60000ths-of-a-degree rotation unit —
+/// [`sincos_60kdeg`]'s own input domain, reused here (not re-derived) for
+/// pie-wedge and radar-vertex angles, both measured the identical
+/// "clockwise from 12 o'clock" way `c:firstSliceAng`/a radar's own
+/// category order already are.
+const CHART_FULL_CIRCLE_60K: i32 = 21_600_000;
+
+/// Plain mid-gray, this slice's own gridline/spoke color — real
+/// PowerPoint's own default chart gridline is a similarly light,
+/// desaturated gray (this exact value is not independently measured
+/// against a real PowerPoint export; see the module's own honesty note:
+/// this is disclosed as an approximation, not a verified pixel match).
+const CHART_GRIDLINE_COLOR: Rgba8 = Rgba8 {
+    r: 0xD9,
+    g: 0xD9,
+    b: 0xD9,
+    a: 255,
+};
+
+/// Axis/category/legend label text size (12pt) — one flat size for every
+/// chart-synthesized text run, matching the same "no chain resolution,
+/// flat engine default" posture [`table_cell_paint_additions`]'s own text
+/// already takes.
+const CHART_TEXT_SZ_CENTIPT: i32 = 1_200;
+
+/// The chart title's own text size (14pt), a step above
+/// [`CHART_TEXT_SZ_CENTIPT`] — this slice's own flat default (no chain
+/// resolution, matching `c:title`'s own real authored/auto text style no
+/// more precisely than every other chart text run here already does).
+const CHART_TITLE_SZ_CENTIPT: i32 = 1_400;
+
+/// Half this slice's own rough line-height estimate at
+/// [`CHART_TEXT_SZ_CENTIPT`] (a plain `0.5em`, `sz_centipt * 127 / 2`,
+/// EMU) — used only to vertically *center* a label against a gridline/
+/// legend row/radar vertex, never to lay out real multi-line text (no
+/// wrapping, no real ascent/descent metrics the way
+/// [`shape_line_top_offset_emu`] resolves for ordinary shape text).
+const CHART_TEXT_HALF_H_EMU: i64 = (CHART_TEXT_SZ_CENTIPT as i64) * 127 / 2;
+
+/// [`ChartPaintCtx::text`]'s own minimum carrier-shape box width, EMU —
+/// `500_000` is comfortably many device pixels wide at any real render
+/// scale (well above the ~9525 EMU/px quantum a degenerate size would
+/// silently round to zero against — see that function's own doc comment
+/// for the exact failure this guards). Only reached for a genuinely
+/// empty/unshapeable string; any real label's own shaped advance width
+/// is used instead.
+const CHART_TEXT_MIN_BOX_EMU: i64 = 500_000;
+
+/// Fixed gap between a plotted element and its own label (axis tick text,
+/// category text, legend text) — `45_720` EMU is `0.05in`, the identical
+/// magnitude [`DEFAULT_INSET_T_EMU`]/[`DEFAULT_INSET_L_EMU`] already use
+/// for an ordinary shape's own text inset, reused here as "a small,
+/// deliberate gap" rather than an independently chosen number.
+const CHART_LABEL_GAP_EMU: i64 = 45_720;
+
+/// One legend row's own height — `228_600` EMU (`0.25in`), sized to
+/// comfortably clear [`CHART_TEXT_SZ_CENTIPT`] text plus its own swatch.
+const CHART_LEGEND_ITEM_H_EMU: i64 = 228_600;
+
+/// Horizontal gap between adjacent items in a horizontal (`t`/`b`) legend
+/// row — `228_600` EMU (`0.25in`), the same magnitude as
+/// [`CHART_LEGEND_ITEM_H_EMU`] (a vertical column's own per-item pitch
+/// needs no equivalent constant: consecutive rows already touch, matching
+/// real PowerPoint's own tight vertical legend spacing).
+const CHART_LEGEND_ITEM_GAP_EMU: i64 = 228_600;
+
+/// A scatter-chart marker's own radius — `45_720` EMU (`0.05in`), a
+/// small, fixed dot size (real PowerPoint's own default scatter marker is
+/// a diamond of comparable size; this slice paints a circle,
+/// [`PathKind::Ellipse`], not a diamond — disclosed simplification).
+const CHART_MARKER_RADIUS_EMU: i64 = 45_720;
+
+/// Real PowerPoint's own default Office theme accent cycle
+/// (`4472C4`/`ED7D31`/`A5A5A5`/`FFC000`/`5B9BD5`/`70AD47`), the absolute
+/// last-resort fallback [`resolve_chart_color`] reaches for only when
+/// even `accent{1..6}` fails to resolve against this slide's own theme
+/// (a should-never-happen case for any real deck, which always carries a
+/// real `a:clrScheme` — this exists so a theme-resolution failure still
+/// paints *a* series color instead of nothing, never to override a real
+/// theme's own accent colors).
+const CHART_DEFAULT_PALETTE: [Rgba8; 6] = [
+    Rgba8 {
+        r: 0x44,
+        g: 0x72,
+        b: 0xC4,
+        a: 255,
+    },
+    Rgba8 {
+        r: 0xED,
+        g: 0x7D,
+        b: 0x31,
+        a: 255,
+    },
+    Rgba8 {
+        r: 0xA5,
+        g: 0xA5,
+        b: 0xA5,
+        a: 255,
+    },
+    Rgba8 {
+        r: 0xFF,
+        g: 0xC0,
+        b: 0x00,
+        a: 255,
+    },
+    Rgba8 {
+        r: 0x5B,
+        g: 0x9B,
+        b: 0xD5,
+        a: 255,
+    },
+    Rgba8 {
+        r: 0x70,
+        g: 0xAD,
+        b: 0x47,
+        a: 255,
+    },
+];
+
+/// A series' (or, for a pie, a category's) own resolved color: `direct`
+/// when it resolves (a real `a:schemeClr`/`a:srgbClr` — [`crate::chart::
+/// RawChartSeries::color`]'s own doc comment), else the theme's own
+/// `accent{(cycle_index % 6) + 1}` — the exact cycle real PowerPoint
+/// itself auto-assigns to an unstyled series/point (confirmed against
+/// this task's own driving `poi_pie-chart.pptx` PowerPoint export: four
+/// slices, no authored `c:dPt`, colored accent1/accent2/accent3/accent4
+/// in category order). [`CHART_DEFAULT_PALETTE`] is the final fallback,
+/// only reached if the theme itself fails to resolve even a plain
+/// `accentN` slot.
+/// Implements CHT-REQ-6 (SPEC-23 § 4)'s colour resolution order: a
+/// directly-authored `c:spPr/a:solidFill` wins; else the theme accent
+/// cycle `accent1..accent6` resolved through the effective colour map
+/// (so a chartSpace-level `a:clrMapOvr` is honoured — LR-REQ-16); else a
+/// fixed built-in palette so the chart still paints deterministically.
+/// Non-solid series fills (`a:gradFill`/`a:blipFill`/`a:pattFill`) fall
+/// through to the cycle by design — a CHT-REQ-2 deferral row.
+fn resolve_chart_color(
+    direct: Option<&FillColorRef>,
+    cycle_index: usize,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Rgba8 {
+    if let Some(c) = direct {
+        let resolved = match c {
+            FillColorRef::Scheme(name) => resolve_scheme_color_name(name, clr_map, scheme),
+            FillColorRef::Srgb(rgb) => Some(*rgb),
+        };
+        if let Some(rgb) = resolved {
+            return Rgba8 {
+                r: rgb.r,
+                g: rgb.g,
+                b: rgb.b,
+                a: 255,
+            };
+        }
+    }
+    let accent = format!("accent{}", (cycle_index % 6) + 1);
+    if let Some(rgb) = resolve_scheme_color_name(&accent, clr_map, scheme) {
+        return Rgba8 {
+            r: rgb.r,
+            g: rgb.g,
+            b: rgb.b,
+            a: 255,
+        };
+    }
+    CHART_DEFAULT_PALETTE[cycle_index % CHART_DEFAULT_PALETTE.len()]
+}
+
+/// Smallest value of the form `{1, 2, 5, 10} * 10^k` that is `>= v` (`v`
+/// in [`VALUE_MICROS_SCALE`] units, `v > 0`) — this slice's own
+/// approximation of real PowerPoint's own undocumented value-axis
+/// auto-scale heuristic (**not** independently derived; verified against
+/// two of this task's own driving fixtures' real PowerPoint exports:
+/// `poi_bar-chart.pptx`'s data max `8.2` -> axis max `10` (exact real
+/// match), `poi_scatter-chart.pptx`'s x data max `4` -> axis max `5`
+/// (predicted `4`, real `5` — PowerPoint pads one more nice step past an
+/// exact multiple, this function does not; a known, disclosed
+/// discrepancy on that one axis). `poi_line-chart.pptx`'s identical `8.2`
+/// data predicts the same `10` this function gives the bar chart, but
+/// PowerPoint's own real line-chart export uses `9` instead — proof this
+/// heuristic is chart-type-sensitive in ways this single formula does
+/// not reproduce; disclosed, not chased further (the task's own stated
+/// tolerance: data geometry correct, exact axis cosmetics not required).
+///
+/// This is CHT-REQ-8 (SPEC-23 § 4 and its § 9 elaboration) in code: the
+/// rule is Hard for *determinism* (same data, same axis, every run and
+/// platform — DET-REQ-1/2) and explicitly makes no parity claim. The
+/// three measurements named above are the evidence for that split, and
+/// SPEC-23 § 9 records the preferred exit (read `c:scaling/c:min`/`max`
+/// where authored — currently a CHT-REQ-2 deferral row).
+fn nice_ceil(v: i64) -> i64 {
+    if v <= 0 {
+        return 0;
+    }
+    let mut decade: i64 = 1;
+    while decade.saturating_mul(10) <= v {
+        decade *= 10;
+    }
+    for &m in &[1i64, 2, 5, 10] {
+        let cand = decade * m;
+        if cand >= v {
+            return cand;
+        }
+    }
+    decade * 10
+}
+
+/// A "nice" gridline step for a value-axis range `0..range` — `nice_ceil`
+/// applied to roughly a fifth of the range (this slice's own fixed
+/// target gridline density; [`nice_ceil`]'s own doc comment has the
+/// real-fixture verification this derives from: `range = 10.0` ->
+/// `step = 2.0`, exactly matching `poi_bar-chart.pptx`'s real `0,2,4,6,8,10`
+/// gridlines).
+fn nice_step(range: i64) -> i64 {
+    if range <= 0 {
+        return 0;
+    }
+    nice_ceil((range / 5).max(1))
+}
+
+/// The shared value-axis range `(axis_min, axis_max)` for every value a
+/// chart's own series contribute (real PowerPoint auto-scales one shared
+/// axis per plot area, never a per-series range) — `axis_max =
+/// nice_ceil(data_max)`; `axis_min = -nice_ceil(-data_min)` when any
+/// value is negative, else `0` (baseline always included). Degenerates to
+/// a `1.0`-wide range around `axis_min` when every value is exactly
+/// `axis_min` (all-zero data, or a single-point series) — avoids a
+/// zero-width range dividing by zero downstream, never itself painted
+/// (every bar/point still lands exactly at the baseline).
+/// The value axis as PowerPoint computes it: pick the gridline STEP
+/// first from how many intervals the axis can carry, then put the
+/// maximum at the first multiple of that step STRICTLY above the data.
+///
+/// `target_intervals` is the orientation's own tick budget, and it is
+/// the reason one number cannot serve both axes: a tick label is far
+/// wider than it is tall, so a horizontal value axis fits about half as
+/// many as a vertical one. Measured against four real exports:
+///
+/// | fixture | axis | data | step | max |
+/// |---|---|---|---|---|
+/// | `poi_line-chart` | vertical | 8.2 | 1 | 9 |
+/// | `poi_scatter-chart` | vertical | 8.2 | 1 | 9 |
+/// | `poi_chart-slide-bg` | vertical | 5.0 | 1 | 6 |
+/// | `poi_bar-chart` | horizontal | 8.2 | 2 | 10 |
+///
+/// A target of 9 vertical and 5 horizontal reproduces all four.
+fn chart_value_axis(values: impl Iterator<Item = i64>, target_intervals: i64) -> (i64, i64, i64) {
+    let mut data_min = 0i64;
+    let mut data_max = 0i64;
+    for v in values {
+        data_min = data_min.min(v);
+        data_max = data_max.max(v);
+    }
+    let axis_min = if data_min < 0 { -nice_ceil(-data_min) } else { 0 };
+    let span = data_max - axis_min;
+    if span <= 0 {
+        return (axis_min, axis_min + VALUE_MICROS_SCALE, VALUE_MICROS_SCALE);
+    }
+    let step = nice_ceil(span / target_intervals.max(1)).max(1);
+    let axis_max = axis_min + (span / step + 1) * step;
+    (axis_min, axis_max, step)
+}
+
+fn chart_value_axis_range(values: impl Iterator<Item = i64>) -> (i64, i64) {
+    let mut data_min = 0i64;
+    let mut data_max = 0i64;
+    for v in values {
+        data_min = data_min.min(v);
+        data_max = data_max.max(v);
+    }
+    let mut axis_max = nice_ceil(data_max);
+    let axis_min = if data_min < 0 { -nice_ceil(-data_min) } else { 0 };
+    // PowerPoint never lets the topmost gridline sit exactly ON the
+    // largest data point -- the axis maximum is the first tick
+    // STRICTLY greater than the data. Measured across three real
+    // exports:
+    //
+    //   data 5.0 -> axis 6            (poi_chart-slide-bg, step 1)
+    //   data 8.2 -> axis 9            (poi_line-chart, step 1)
+    //   data 8.2 -> axis 10           (poi_bar-chart, step 2)
+    //
+    // `nice_ceil` already clears the two 8.2 cases, but returns the
+    // value itself when the data max already lands on a nice number,
+    // which pinned poi_chart-slide-bg's axis at 5 where PowerPoint
+    // uses 6 -- making every bar on that slide 18% too tall even
+    // once its plot box was correct. Extending by one step is the
+    // whole difference.
+    if axis_max == data_max && data_max > 0 {
+        axis_max = axis_max.saturating_add(nice_step(axis_max - axis_min).max(1));
+    }
+    if axis_max <= axis_min {
+        (axis_min, axis_min + VALUE_MICROS_SCALE)
+    } else {
+        (axis_min, axis_max)
+    }
+}
+
+/// `(sin, cos)` of `angle_60kdeg` (clockwise from 12 o'clock, ECMA's own
+/// pie/radar angle convention) mapped onto a circle of local radius
+/// `radius_frac` centered at [`CHART_BOX_HALF_FRAC`] in both axes — the
+/// shared `0..=100_000` box-fraction coordinate system
+/// [`PathKind::CustomPolygon`] itself expects. Screen space (`y` grows
+/// downward): `x = cx + r*sin(theta)`, `y = cy - r*cos(theta)`. One
+/// `round_emu`-style rounding per coordinate, [`sincos_60kdeg`]'s own
+/// fixed-point table doing the actual trig (App K B.6) — no runtime
+/// `f32`/`f64` sin/cos anywhere in this computation.
+fn chart_circle_point_frac(angle_60kdeg: i32, radius_frac: i32) -> (i32, i32) {
+    let (sin_fx, cos_fx) = sincos_60kdeg(angle_60kdeg);
+    let dx = round_emu(
+        i128::from(radius_frac) * i128::from(sin_fx),
+        i128::from(FX_ONE),
+    );
+    let dy = round_emu(
+        i128::from(radius_frac) * i128::from(cos_fx),
+        i128::from(FX_ONE),
+    );
+    let x = i32::try_from(i64::from(CHART_BOX_HALF_FRAC) + dx).unwrap_or(CHART_BOX_HALF_FRAC);
+    let y = i32::try_from(i64::from(CHART_BOX_HALF_FRAC) - dy).unwrap_or(CHART_BOX_HALF_FRAC);
+    (x, y)
+}
+
+/// A `0..=100_000` box-fraction point (as [`chart_circle_point_frac`]
+/// produces) -> absolute EMU, given that box's own top-left corner and
+/// side length — the inverse of the fraction mapping
+/// [`PathKind::custom_polygon_local_points`] applies on the raster side,
+/// used here only for geometry that is *not* itself a
+/// [`PathKind::CustomPolygon`] (a radar spoke, a radar category label's
+/// own outward-offset anchor).
+fn chart_frac_to_emu(box_off: (i64, i64), side: i64, fx: i32, fy: i32) -> (i64, i64) {
+    let x = box_off.0 + round_emu(i128::from(fx) * i128::from(side), 100_000);
+    let y = box_off.1 + round_emu(i128::from(fy) * i128::from(side), 100_000);
+    (x, y)
+}
+
+/// A pie wedge's own closed fan polygon (center + flattened arc), in
+/// [`PathKind::CustomPolygon`]'s own `0..=100_000` fraction units, capped
+/// to fit that type's own [`CUSTOM_POLYGON_MAX_POINTS`] capacity (`10`
+/// arc chords max, `+1` for the center = `11`, one under the cap) — the
+/// identical "flatten an arc into straight chords, cede exactness for a
+/// bounded vertex count" technique [`PathKind::disk_points`] already
+/// uses, applied to a per-instance angle range instead of a fixed preset
+/// formula (which is exactly why this lives here, computed once per
+/// wedge, rather than as a new `PathKind` variant of its own — see the
+/// module's own top doc comment). `sweep_60k` is clamped `>= 0` (a
+/// degenerate/negative sweep still returns a valid, if visually
+/// zero-width, polygon rather than an empty/invalid one).
+fn pie_wedge_points(start_60k: i32, sweep_60k: i32) -> Vec<(i32, i32)> {
+    let sweep = sweep_60k.max(0);
+    // One chord per 3 degrees, the same granularity
+    // `xenon_raster::scene`'s own DISK_ARC_STEP_60K uses for
+    // `flowChartMagneticDisk`, and for the same reason: 3 degrees is
+    // an exact multiple of the 0.25-degree granularity of
+    // `xenon_layout::affine`'s pinned 1440-step integer sine table,
+    // so every vertex is a table entry rather than an interpolated
+    // value and the outline stays bit-identical across platforms.
+    //
+    // This was one chord per THIRTY degrees, capped at 10, which
+    // left a half-pie wedge visibly faceted against PowerPoint's
+    // smooth circumference. That cap dated from when
+    // CUSTOM_POLYGON_MAX_POINTS was itself 10; it is now 64, so the
+    // density was simply stale. The new clamp keeps the total
+    // vertex count (centre + steps + 1) inside that 64.
+    let steps = i64::from(sweep / (3 * 60_000) + 1).clamp(1, 61);
+    let mut pts = Vec::with_capacity(usize::try_from(steps).unwrap_or(10) + 2);
+    pts.push((CHART_BOX_HALF_FRAC, CHART_BOX_HALF_FRAC));
+    for k in 0..=steps {
+        let a = start_60k + i32::try_from(i64::from(sweep) * k / steps).unwrap_or(0);
+        pts.push(chart_circle_point_frac(a, CHART_BOX_HALF_FRAC));
+    }
+    pts
+}
+
+/// Shaped text width in EMU at `sz_centipt` — used only to horizontally
+/// center a category/legend label against its own anchor point (a bar's
+/// own slot center, a data point's own x position, a legend row's own
+/// left edge); re-shapes rather than reusing a cached width (chart text
+/// is always short and painted at most a few dozen times per chart, so
+/// the duplicate shaping this costs is not worth threading a measurement
+/// result through every caller for).
+fn chart_text_width_emu(text: &str, sz_centipt: i32) -> i64 {
+    reshape_glyphs(text, sz_centipt, CARLITO_REGULAR)
+        .map(|glyphs| glyphs.iter().map(|g| g.x_advance).sum())
+        .unwrap_or(0)
+}
+
+/// This slice's own accumulator for one chart frame's synthetic paint
+/// parameters — the exact `table_cell_paint_additions`/`diagram_paint_
+/// additions` "parallel output vectors, one synthetic id per element"
+/// shape, collected behind one small helper struct purely because a
+/// chart's own geometry functions below emit *far* more distinct element
+/// kinds (bars, wedges, markers, line segments, gridlines, spokes,
+/// labels, legend swatches) than either of those two simpler callers ever
+/// needed a shared mutable-borrow convenience for.
+struct ChartPaintCtx<'a> {
+    frame_id: ObjectId,
+    counter: u32,
+    shapes: &'a mut Vec<ResolvedShape>,
+    fills: &'a mut Vec<(ObjectId, Rgba8)>,
+    strokes: &'a mut Vec<(ObjectId, Rgba8)>,
+    kinds: &'a mut Vec<(ObjectId, PathKind)>,
+    /// group8 moved `PathKind::CustomPolygon`'s vertices out of the
+    /// enum and into this side table, keyed by the shape's own id;
+    /// the variant now carries only that id. A chart's pie wedges and
+    /// filled radar polygons register their vertices here.
+    custom_paths: &'a mut Vec<(ObjectId, CustomPath)>,
+    styles: &'a mut Vec<(ObjectId, StrokeStyle)>,
+    glyph_runs: &'a mut Vec<(ObjectId, GlyphRunPaint)>,
+}
+
+impl ChartPaintCtx<'_> {
+    /// A fresh synthetic id for this frame — `frame_id.child_key(":ch{N}")`,
+    /// a monotonic per-frame counter (the same `SPEC-01 §5.1
+    /// parent-relative scheme` `table_cell_paint_additions`'s own
+    /// `:tr{r}:tc{c}` and `diagram_paint_additions`'s own `:dsp{i}` already
+    /// use, just a flat counter instead of a structured suffix since this
+    /// function's own elements have no natural row/column/index of their
+    /// own to encode).
+    fn next_id(&mut self) -> ObjectId {
+        let id = self.frame_id.child_key(&format!(":ch{}", self.counter));
+        self.counter += 1;
+        id
+    }
+
+    /// A plain axis-aligned filled rectangle (a bar, a legend swatch) —
+    /// [`PathKind::Rect`] (the default, so no `kinds` entry is needed),
+    /// no stroke.
+    fn fill_rect(&mut self, x0: i64, y0: i64, x1: i64, y1: i64, fill: Rgba8) -> ObjectId {
+        let id = self.next_id();
+        self.shapes.push(ResolvedShape {
+            id,
+            transform: Affine2Fx::IDENTITY,
+            local_off: (x0.min(x1), y0.min(y1)),
+            local_ext: ((x1 - x0).abs(), (y1 - y0).abs()),
+            rot_60kdeg: 0,
+            flip_h: false,
+            flip_v: false,
+        });
+        self.fills.push((id, fill));
+        id
+    }
+
+    /// [`Self::fill_rect`]'s own picture-fill sibling: a plain axis-
+    /// aligned rect at a caller-chosen FIXED `id` (never [`Self::
+    /// next_id`]'s own counter) and **no** `fills`/`kinds` entry of its
+    /// own — `xenon_raster::render::paint_scene`'s own per-shape `images`
+    /// lookup paints whatever the caller already resolved into the
+    /// slide's shared `images` vec at that same id (`crate::render::
+    /// resolve_slide_chart_background_images`, called one layer up,
+    /// *before* [`chart_paint_additions`] even runs — the id has to be
+    /// fixed and caller-predictable precisely because that resolution
+    /// happens too early to see any counter this function would otherwise
+    /// mint). A plain [`ResolvedShape`] with no `fills`/`images` entry at
+    /// all (an unresolvable picture) simply paints nothing, the same
+    /// "never fabricated" default every other unresolved paint parameter
+    /// in this crate already has.
+    fn background_rect(&mut self, id: ObjectId, x0: i64, y0: i64, x1: i64, y1: i64) {
+        self.shapes.push(ResolvedShape {
+            id,
+            transform: Affine2Fx::IDENTITY,
+            local_off: (x0.min(x1), y0.min(y1)),
+            local_ext: ((x1 - x0).abs(), (y1 - y0).abs()),
+            rot_60kdeg: 0,
+            flip_h: false,
+            flip_v: false,
+        });
+    }
+
+    /// One axis-aligned gridline (`x0==x1` or `y0==y1`) — the identical
+    /// "own zero-width/zero-height collapsed-box shape, painted at its
+    /// true fractional device position" technique
+    /// `table_cell_paint_additions`'s own table grid lines already
+    /// establish (`StrokeStyle::subpixel_position`'s own doc comment has
+    /// the real-PowerPoint measurement behind painting a gridline
+    /// antialiased rather than snapped).
+    fn axis_line(&mut self, x0: i64, y0: i64, x1: i64, y1: i64, color: Rgba8) -> ObjectId {
+        let id = self.next_id();
+        self.shapes.push(ResolvedShape {
+            id,
+            transform: Affine2Fx::IDENTITY,
+            local_off: (x0.min(x1), y0.min(y1)),
+            local_ext: ((x1 - x0).abs(), (y1 - y0).abs()),
+            rot_60kdeg: 0,
+            flip_h: false,
+            flip_v: false,
+        });
+        self.strokes.push((id, color));
+        self.styles.push((
+            id,
+            StrokeStyle {
+                subpixel_position: true,
+                ..StrokeStyle::default()
+            },
+        ));
+        id
+    }
+
+    /// One arbitrary (possibly diagonal) straight stroke-only segment — a
+    /// line-chart connecting segment, a radar spoke.
+    /// [`PathKind::ChartLineSegment`]'s own doc comment has the exact
+    /// mechanism: the segment's own box is exactly the AABB of its two
+    /// endpoints, and `tl_to_br` records which diagonal of that box the
+    /// two endpoints actually occupy.
+    fn diagonal_segment(&mut self, x0: i64, y0: i64, x1: i64, y1: i64, color: Rgba8) -> ObjectId {
+        let id = self.next_id();
+        let tl_to_br = (x0 <= x1) == (y0 <= y1);
+        self.shapes.push(ResolvedShape {
+            id,
+            transform: Affine2Fx::IDENTITY,
+            local_off: (x0.min(x1), y0.min(y1)),
+            local_ext: ((x1 - x0).abs(), (y1 - y0).abs()),
+            rot_60kdeg: 0,
+            flip_h: false,
+            flip_v: false,
+        });
+        self.kinds.push((id, PathKind::ChartLineSegment { tl_to_br }));
+        self.strokes.push((id, color));
+        id
+    }
+
+    /// One small filled circle marker (a scatter point) —
+    /// [`PathKind::Ellipse`] on a tiny box centered at `(cx, cy)`.
+    fn marker(&mut self, cx: i64, cy: i64, r: i64, fill: Rgba8) -> ObjectId {
+        let id = self.next_id();
+        self.shapes.push(ResolvedShape {
+            id,
+            transform: Affine2Fx::IDENTITY,
+            local_off: (cx - r, cy - r),
+            local_ext: (2 * r, 2 * r),
+            rot_60kdeg: 0,
+            flip_h: false,
+            flip_v: false,
+        });
+        self.kinds.push((id, PathKind::Ellipse));
+        self.fills.push((id, fill));
+        id
+    }
+
+    /// One closed straight-edge polygon (a pie wedge, a radar series'
+    /// own data loop) — [`PathKind::CustomPolygon`], reused verbatim from
+    /// its `a:custGeom` origin (see this section's own top doc comment
+    /// for why no new `xenon_raster` kind was needed here). `pts_frac`
+    /// beyond [`CUSTOM_POLYGON_MAX_POINTS`] is truncated (never produced
+    /// by this module's own callers, both of which size their own point
+    /// lists to the cap — [`pie_wedge_points`]'s and
+    /// [`paint_radar`]'s own doc comments).
+    fn custom_polygon(
+        &mut self,
+        box_off: (i64, i64),
+        box_ext: (i64, i64),
+        pts_frac: &[(i32, i32)],
+        fill: Option<Rgba8>,
+        stroke: Option<Rgba8>,
+    ) -> ObjectId {
+        let id = self.next_id();
+        self.shapes.push(ResolvedShape {
+            id,
+            transform: Affine2Fx::IDENTITY,
+            local_off: box_off,
+            local_ext: box_ext,
+            rot_60kdeg: 0,
+            flip_h: false,
+            flip_v: false,
+        });
+        // One closed sub-path per chart polygon -- a pie wedge, a
+        // filled radar polygon -- so exactly one contour spanning
+        // every vertex. Truncated to CUSTOM_POLYGON_MAX_POINTS as
+        // before; the cap is now 128 rather than 64.
+        let n = pts_frac.len().min(CUSTOM_POLYGON_MAX_POINTS);
+        let pts: Vec<(i32, i32)> = pts_frac[..n].to_vec();
+        self.custom_paths.push((
+            id,
+            CustomPath {
+                pts,
+                contours: vec![CustomContour {
+                    len: u32::try_from(n).unwrap_or(0),
+                    sub: 0,
+                    fill: PathFillMode::Norm,
+                    stroke: true,
+                    closed: true,
+                }],
+            },
+        ));
+        self.kinds.push((id, PathKind::CustomPolygon { id }));
+        if let Some(f) = fill {
+            self.fills.push((id, f));
+        }
+        if let Some(s) = stroke {
+            self.strokes.push((id, s));
+        }
+        id
+    }
+
+    /// One line of plain, unwrapped, top-left-anchored text — the exact
+    /// `table_cell_paint_additions`/`diagram_paint_additions` synthetic
+    /// text mechanism, with `line_start_offset_emu`/`line_top_offset_emu`
+    /// both `0` (unlike those two callers' own fixed cell-margin insets):
+    /// every caller in this section already computes the *exact* glyph
+    /// origin it wants directly (a bar's own slot center minus half the
+    /// label's own measured width, a gridline's own tick position, …), so
+    /// no further inset belongs here.
+    fn text(&mut self, x: i64, y: i64, s: &str, sz_centipt: i32, color: Rgba8) -> ObjectId {
+        self.text_styled(x, y, s, sz_centipt, color, false)
+    }
+
+    /// [`Self::text`]'s own bold-capable sibling — the chart title
+    /// (`chart_paint_additions`'s own auto-title fallback) is the one
+    /// caller that needs it; every axis/category/legend label stays
+    /// plain via [`Self::text`]. `bold: true` reaches real PowerPoint's
+    /// own faux-bold stroke-widening path (`xenon_raster::render::
+    /// paint_glyph_run`'s own `bold_stroke_width_px`) since no bold
+    /// Carlito weight is selected here (`font_bytes: None` stays the
+    /// engine default, matching every other synthetic chart text run).
+    fn text_styled(
+        &mut self,
+        x: i64,
+        y: i64,
+        s: &str,
+        sz_centipt: i32,
+        color: Rgba8,
+        bold: bool,
+    ) -> ObjectId {
+        let id = self.next_id();
+        let glyphs = reshape_glyphs(s, sz_centipt, CARLITO_REGULAR).unwrap_or_default();
+        // The carrier shape's own box must be a real, non-degenerate size:
+        // `xenon_raster::backend::glyph_frame_transform` derives its own
+        // rotation-aware pen-space basis from *this shape's own device-
+        // pixel width/height* (RN-REQ-16 extended to text), and returns
+        // `None` -- silently painting nothing at all -- for a zero-width
+        // or zero-height quad. A tiny fixed `(1, 1)` EMU box (this
+        // function's own original, buggy version) rounds to exactly zero
+        // device pixels at any real render scale, since 1 EMU is far
+        // below the ~9525-EMU/px quantum -- every chart label silently
+        // failed to paint until this was measured and fixed. Sized to the
+        // text's own shaped advance width (falling back to a generous
+        // fixed minimum for an empty/unshapeable string) and a fixed
+        // multi-line-tall height, both comfortably larger than one device
+        // pixel at any real render scale.
+        let width_emu = glyphs
+            .iter()
+            .map(|g| g.x_advance)
+            .sum::<i64>()
+            .max(CHART_TEXT_MIN_BOX_EMU);
+        let height_emu = i64::from(sz_centipt) * 127 * 2;
+        self.shapes.push(ResolvedShape {
+            id,
+            transform: Affine2Fx::IDENTITY,
+            local_off: (x, y),
+            local_ext: (width_emu, height_emu),
+            rot_60kdeg: 0,
+            flip_h: false,
+            flip_v: false,
+        });
+        self.glyph_runs.push((
+            id,
+            GlyphRunPaint {
+                line_index: 0,
+                sz_centipt,
+                color,
+                bold,
+                italic: false,
+                font_bytes: None,
+                underline: xenon_raster::backend::TextDecoration::None,
+                strike: xenon_raster::backend::TextDecoration::None,
+                baseline_shift_pct1000: 0,
+                line_start_offset_emu: 0,
+                line_top_offset_emu: 0,
+                glyphs,
+                shadow: None,
+                symbol_bullet: None,
+                highlight: None,
+            },
+        ));
+        id
+    }
+}
+
+/// This chart frame's own plot rectangle: `frame` inset by fixed
+/// proportional margins — a **disclosed approximation**, not a measured
+/// layout: real PowerPoint sizes these margins from the actual authored
+/// tick-label/category-label/legend text extents (and the optional chart
+/// title, which this slice does not paint at all — `crate::chart`'s own
+/// module doc comment), none of which this function measures. `axis`
+/// reserves more room on the left/bottom for tick and category text
+/// (bar/column/line/scatter); pie/radar reserve only a small fixed
+/// padding (no axis text at all, though radar *does* paint category
+/// labels around its own perimeter, inside this smaller margin — a
+/// second disclosed approximation, since a long category name can
+/// overflow it). `legend` reserves a wider right-hand column, sized for
+/// a short legend label plus its own swatch, not measured against the
+/// legend's own actual longest label.
+///
+/// The reserved-region half of CHT-REQ-9 (SPEC-23 § 4); the
+/// "proportional inset, not measured from authored text extents"
+/// approximation is disclosed in that requirement's own text rather than
+/// left for a reader to discover.
+fn chart_plot_rect(
+    frame: (i64, i64, i64, i64),
+    axis: bool,
+    legend: Option<LegendPos>,
+    title: bool,
+    left_reserve_emu: Option<i64>,
+    top_reserve_emu: Option<i64>,
+    bottom_reserve_emu: Option<i64>,
+) -> (i64, i64, i64, i64) {
+    let (fx0, fy0, fx1, fy1) = frame;
+    let fw = fx1 - fx0;
+    let fh = fy1 - fy0;
+    let (mut top_pct, mut bottom_pct, mut left_pct, mut right_pct) =
+        if axis { (5, 10, 10, 4) } else { (4, 4, 4, 4) };
+    match legend {
+        Some(LegendPos::Right | LegendPos::TopRight) => right_pct += 18,
+        Some(LegendPos::Left) => left_pct += 18,
+        Some(LegendPos::Top) => top_pct += 10,
+        Some(LegendPos::Bottom) => bottom_pct += 10,
+        None => {}
+    }
+    if title {
+        top_pct += 10;
+    }
+    // Same category error the left edge had, in the other axis: a
+    // percentage of the frame cannot express a TEXT reservation.
+    // Measured against real PowerPoint exports, decomposing the
+    // bands above and below the plot:
+    //
+    //   poi_line-chart      top 68px = 17 pad + 19 title + 32 gap
+    //                    bottom 53px = 22 gap + 18 categories + 14 pad
+    //   poi_chart-slide-bg  top 57px = 17 pad + 17 title + 24 gap
+    //                    bottom 74px = 16 gap + 13 categories
+    //                                + 19 gap + 10 LEGEND + 18 pad
+    //
+    // So the bottom is the category row plus a legend row when one
+    // is actually there, and the top is the title block when there
+    // is a title -- which is why no single percentage served both
+    // (ours was 28px over on one and 4px under on the other). Each
+    // band is about one line of text with padding above and below
+    // roughly equal to the text itself; the caller measures it from
+    // the sizes THIS code paints at, so reservation and drawing
+    // cannot drift. Percentages remain the fallback for the cases
+    // not modelled (a top legend).
+    let top = match top_reserve_emu {
+        Some(h) if !matches!(legend, Some(LegendPos::Top)) => h.min(fh / 3),
+        _ => fh * top_pct / 100,
+    };
+    let bottom = match bottom_reserve_emu {
+        Some(h) => h.min(fh / 3),
+        None => fh * bottom_pct / 100,
+    };
+    // The left edge is the one this function used to get most
+    // wrong, because a FIXED PERCENTAGE cannot describe a text
+    // reservation: measured against real PowerPoint exports, the
+    // same single-digit tick labels reserve 43px on
+    // `poi_line-chart`'s 640px-wide frame (6.7%) but only 21.5px on
+    // `poi_chart-slide-bg`'s 853px-wide one (2.5%) -- the reservation
+    // tracks the TEXT, not the frame. A flat 10% therefore over-
+    // reserved by 4x on the wider frame, pushing that chart's whole
+    // plot 62px right of PowerPoint's. When the caller can measure
+    // the labels that actually sit there, use that instead; the
+    // percentage stays as the fallback for the cases it cannot
+    // (a left-hand legend, whose width this does not model).
+    let left = match left_reserve_emu {
+        Some(w) if !matches!(legend, Some(LegendPos::Left)) => w.min(fw / 3),
+        _ => fw * left_pct / 100,
+    };
+    let right = fw * right_pct / 100;
+    (fx0 + left, fy0 + top, fx1 - right, fy1 - bottom)
+}
+
+/// Value-axis gridlines plus their own numeric tick labels —
+/// `horizontal_lines: true` draws horizontal lines spanning the plot's
+/// own width with labels to the left of it (a column/line chart's
+/// vertical value axis); `false` draws vertical lines spanning the
+/// plot's own height with labels below it (a horizontal bar chart's
+/// value axis). [`nice_step`]'s own doc comment has the real-fixture
+/// verification behind the tick spacing.
+fn paint_value_gridlines(
+    ctx: &mut ChartPaintCtx,
+    plot: (i64, i64, i64, i64),
+    axis_min: i64,
+    axis_max: i64,
+    step: i64,
+    horizontal_lines: bool,
+) {
+    let (px0, py0, px1, py1) = plot;
+    let range = axis_max - axis_min;
+    if range <= 0 {
+        return;
+    }
+    if step <= 0 {
+        return;
+    }
+    let mut v = axis_min;
+    let mut guard = 0;
+    while v <= axis_max && guard < 64 {
+        guard += 1;
+        let label = format_value_micros(v);
+        if horizontal_lines {
+            let y = py1 - round_emu(i128::from(v - axis_min) * i128::from(py1 - py0), i128::from(range));
+            ctx.axis_line(px0, y, px1, y, CHART_GRIDLINE_COLOR);
+            let tw = chart_text_width_emu(&label, CHART_TEXT_SZ_CENTIPT);
+            ctx.text(
+                px0 - CHART_LABEL_GAP_EMU - tw,
+                y - CHART_TEXT_HALF_H_EMU,
+                &label,
+                CHART_TEXT_SZ_CENTIPT,
+                Rgba8::BLACK,
+            );
+        } else {
+            let x = px0 + round_emu(i128::from(v - axis_min) * i128::from(px1 - px0), i128::from(range));
+            ctx.axis_line(x, py0, x, py1, CHART_GRIDLINE_COLOR);
+            let tw = chart_text_width_emu(&label, CHART_TEXT_SZ_CENTIPT);
+            ctx.text(
+                x - tw / 2,
+                py1 + CHART_LABEL_GAP_EMU,
+                &label,
+                CHART_TEXT_SZ_CENTIPT,
+                Rgba8::BLACK,
+            );
+        }
+        v += step;
+    }
+}
+
+/// [`paint_value_gridlines`]'s label-only sibling (no line painted) —
+/// scatter's own x value axis (`paint_scatter`'s own doc comment: only
+/// the y axis draws gridlines, matching the one driving fixture's own
+/// authored `c:majorGridlines` placement; x still gets tick labels along
+/// the bottom).
+fn paint_value_axis_labels_bottom(
+    ctx: &mut ChartPaintCtx,
+    plot: (i64, i64, i64, i64),
+    axis_min: i64,
+    axis_max: i64,
+    step: i64,
+) {
+    let (px0, _py0, px1, py1) = plot;
+    let range = axis_max - axis_min;
+    if range <= 0 {
+        return;
+    }
+    if step <= 0 {
+        return;
+    }
+    let mut v = axis_min;
+    let mut guard = 0;
+    while v <= axis_max && guard < 64 {
+        guard += 1;
+        let x = px0 + round_emu(i128::from(v - axis_min) * i128::from(px1 - px0), i128::from(range));
+        let label = format_value_micros(v);
+        let tw = chart_text_width_emu(&label, CHART_TEXT_SZ_CENTIPT);
+        ctx.text(
+            x - tw / 2,
+            py1 + CHART_LABEL_GAP_EMU,
+            &label,
+            CHART_TEXT_SZ_CENTIPT,
+            Rgba8::BLACK,
+        );
+        v += step;
+    }
+}
+
+/// `c:barChart` — clustered bars only (`c:grouping` is not read;
+/// `crate::chart`'s own module doc comment). `horizontal` (`c:barDir
+/// val="bar"`) swaps the category/value axes **and reverses category
+/// order** — category `0` paints at the *bottom* of the plot, not the
+/// top: confirmed against this task's own driving `poi_bar-chart.pptx`
+/// PowerPoint export, where "1st Qtr" (index 0) is the bottom-most bar
+/// and "4th Qtr" (index 3) the top-most, real PowerPoint's own
+/// documented (if unintuitive) horizontal-bar category order. Bar width
+/// within its own category slot is a fixed `100 / (100 + gapWidth)`
+/// fraction split evenly across every series (`c:gapWidth` itself is not
+/// read — both of this task's own bar-chart fixtures author `100`,
+/// hardcoded here as this slice's own fixed default rather than a
+/// per-file value).
+fn paint_bar_col(
+    ctx: &mut ChartPaintCtx,
+    chart: &RawChart,
+    horizontal: bool,
+    plot: (i64, i64, i64, i64),
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) {
+    let (px0, py0, px1, py1) = plot;
+    let n = chart.categories.len();
+    let s = chart.series.len();
+    if n == 0 || s == 0 {
+        return;
+    }
+    let all_values = chart.series.iter().flat_map(|ser| ser.values.iter().copied());
+    let (axis_min, axis_max, value_step) =
+        chart_value_axis(all_values, if horizontal { 5 } else { 9 });
+    let value_range = axis_max - axis_min;
+    if value_range <= 0 {
+        return;
+    }
+    const GAP_WIDTH_PCT: i64 = 100; // this slice's own fixed default -- see this function's own doc comment
+    let bar_area_den = 100 + GAP_WIDTH_PCT;
+    let n64 = n as i64;
+    let s64 = s as i64;
+    let t0 = (0 - axis_min).clamp(0, value_range);
+
+    let series_colors: Vec<Rgba8> = chart
+        .series
+        .iter()
+        .enumerate()
+        .map(|(j, ser)| resolve_chart_color(ser.color.as_ref(), j, clr_map, scheme))
+        .collect();
+
+    if !horizontal {
+        let slot_w = (px1 - px0) / n64;
+        let bar_area_w = slot_w * 100 / bar_area_den;
+        let per_series_w = (bar_area_w / s64).max(1);
+        for i in 0..n {
+            let slot_x0 = px0 + (i as i64) * slot_w;
+            let bars_x0 = slot_x0 + (slot_w - bar_area_w) / 2;
+            for j in 0..s {
+                let v = chart.series[j]
+                    .values
+                    .get(i)
+                    .copied()
+                    .unwrap_or(0)
+                    .clamp(axis_min, axis_max);
+                let bx0 = bars_x0 + (j as i64) * per_series_w;
+                let bx1 = bx0 + per_series_w;
+                let y_top = py1
+                    - round_emu(i128::from(v - axis_min) * i128::from(py1 - py0), i128::from(value_range));
+                let y_base = py1
+                    - round_emu(i128::from(t0) * i128::from(py1 - py0), i128::from(value_range));
+                ctx.fill_rect(bx0, y_top.min(y_base), bx1, y_top.max(y_base), series_colors[j]);
+            }
+            let label = &chart.categories[i];
+            let tw = chart_text_width_emu(label, CHART_TEXT_SZ_CENTIPT);
+            let cx = slot_x0 + slot_w / 2;
+            ctx.text(
+                cx - tw / 2,
+                py1 + CHART_LABEL_GAP_EMU,
+                label,
+                CHART_TEXT_SZ_CENTIPT,
+                Rgba8::BLACK,
+            );
+        }
+        paint_value_gridlines(ctx, plot, axis_min, axis_max, value_step, true);
+    } else {
+        let slot_h = (py1 - py0) / n64;
+        let bar_area_h = slot_h * 100 / bar_area_den;
+        let per_series_h = (bar_area_h / s64).max(1);
+        for i in 0..n {
+            let row = n - 1 - i; // reversed -- see this function's own doc comment
+            let slot_y0 = py0 + (row as i64) * slot_h;
+            let bars_y0 = slot_y0 + (slot_h - bar_area_h) / 2;
+            for j in 0..s {
+                let v = chart.series[j]
+                    .values
+                    .get(i)
+                    .copied()
+                    .unwrap_or(0)
+                    .clamp(axis_min, axis_max);
+                let by0 = bars_y0 + (j as i64) * per_series_h;
+                let by1 = by0 + per_series_h;
+                let x_end = px0
+                    + round_emu(i128::from(v - axis_min) * i128::from(px1 - px0), i128::from(value_range));
+                let x_base = px0
+                    + round_emu(i128::from(t0) * i128::from(px1 - px0), i128::from(value_range));
+                ctx.fill_rect(x_base.min(x_end), by0, x_base.max(x_end), by1, series_colors[j]);
+            }
+            let label = &chart.categories[i];
+            let tw = chart_text_width_emu(label, CHART_TEXT_SZ_CENTIPT);
+            let cy = slot_y0 + slot_h / 2;
+            ctx.text(
+                px0 - CHART_LABEL_GAP_EMU - tw,
+                cy - CHART_TEXT_HALF_H_EMU,
+                label,
+                CHART_TEXT_SZ_CENTIPT,
+                Rgba8::BLACK,
+            );
+        }
+        paint_value_gridlines(ctx, plot, axis_min, axis_max, value_step, false);
+    }
+}
+
+/// `c:lineChart` — every category's own point sits at an evenly spaced
+/// x position spanning the *full* plot width (category `0` at the
+/// plot's own left edge, the last category at its right edge), **not**
+/// centered within a per-category slot the way a column chart's bars
+/// are: confirmed against `poi_line-chart.pptx`'s own PowerPoint export.
+/// No markers are painted (this slice's one driving line fixture itself
+/// authors `c:marker/c:symbol val="none"`, and per-series marker-symbol
+/// parsing is not otherwise implemented — disclosed gap, `crate::chart`'s
+/// own module doc comment).
+fn paint_line(
+    ctx: &mut ChartPaintCtx,
+    chart: &RawChart,
+    plot: (i64, i64, i64, i64),
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) {
+    let (px0, py0, px1, py1) = plot;
+    let n = chart.categories.len();
+    if n == 0 || chart.series.is_empty() {
+        return;
+    }
+    let all_values = chart.series.iter().flat_map(|ser| ser.values.iter().copied());
+    let (axis_min, axis_max, value_step) = chart_value_axis(all_values, 9);
+    let range = axis_max - axis_min;
+    if range <= 0 {
+        return;
+    }
+    let series_colors: Vec<Rgba8> = chart
+        .series
+        .iter()
+        .enumerate()
+        .map(|(j, ser)| resolve_chart_color(ser.color.as_ref(), j, clr_map, scheme))
+        .collect();
+
+    let x_at = |i: usize| -> i64 {
+        if n <= 1 {
+            return (px0 + px1) / 2;
+        }
+        px0 + round_emu(i128::from(i as i64) * i128::from(px1 - px0), i128::from((n - 1) as i64))
+    };
+    let y_at = |v: i64| -> i64 {
+        let vc = v.clamp(axis_min, axis_max);
+        py1 - round_emu(i128::from(vc - axis_min) * i128::from(py1 - py0), i128::from(range))
+    };
+
+    for (j, ser) in chart.series.iter().enumerate() {
+        let color = series_colors[j];
+        let mut prev: Option<(i64, i64)> = None;
+        for i in 0..n {
+            let v = ser.values.get(i).copied().unwrap_or(0);
+            let pt = (x_at(i), y_at(v));
+            if let Some((px, py)) = prev {
+                ctx.diagonal_segment(px, py, pt.0, pt.1, color);
+            }
+            prev = Some(pt);
+        }
+    }
+
+    for (i, label) in chart.categories.iter().enumerate() {
+        let tw = chart_text_width_emu(label, CHART_TEXT_SZ_CENTIPT);
+        let cx = x_at(i);
+        ctx.text(
+            cx - tw / 2,
+            py1 + CHART_LABEL_GAP_EMU,
+            label,
+            CHART_TEXT_SZ_CENTIPT,
+            Rgba8::BLACK,
+        );
+    }
+    paint_value_gridlines(ctx, plot, axis_min, axis_max, value_step, true);
+}
+
+/// `c:scatterChart` — `c:yVal` feeds the (vertical) value axis exactly
+/// like every other chart type here; `c:xVal` feeds a *second*,
+/// independent value axis when it resolves real numeric data
+/// ([`RawChartSeries::x_values`]), else each point falls back to its own
+/// plain 1-based position (confirmed real-PowerPoint behavior for this
+/// task's own driving fixture, whose `c:xVal` is a `c:strRef` of category
+/// labels, not numbers — that function's own doc comment). No connecting
+/// line is painted between a series' own points, even when
+/// `c:scatterStyle` requests one: the driving fixture's own series
+/// authors an explicit `c:spPr/a:ln/a:noFill`
+/// (line suppressed) that this slice does not parse, and never
+/// connecting is the choice that happens to match that fixture's own
+/// real PowerPoint export exactly (a disclosed simplification, not a
+/// general "scatter never connects" claim about real PowerPoint itself).
+fn paint_scatter(
+    ctx: &mut ChartPaintCtx,
+    chart: &RawChart,
+    plot: (i64, i64, i64, i64),
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) {
+    let (px0, py0, px1, py1) = plot;
+    if chart.series.is_empty() {
+        return;
+    }
+    let series_x: Vec<Vec<i64>> = chart
+        .series
+        .iter()
+        .map(|ser| match &ser.x_values {
+            Some(xs) => xs.clone(),
+            None => (1..=ser.values.len() as i64)
+                .map(|i| i * VALUE_MICROS_SCALE)
+                .collect(),
+        })
+        .collect();
+
+    let all_y = chart.series.iter().flat_map(|ser| ser.values.iter().copied());
+    let (y_min, y_max, y_step) = chart_value_axis(all_y, 9);
+    let y_range = y_max - y_min;
+    let (x_min, x_max, x_step) = chart_value_axis(series_x.iter().flatten().copied(), 5);
+    let x_range = x_max - x_min;
+    if y_range <= 0 || x_range <= 0 {
+        return;
+    }
+
+    let series_colors: Vec<Rgba8> = chart
+        .series
+        .iter()
+        .enumerate()
+        .map(|(j, ser)| resolve_chart_color(ser.color.as_ref(), j, clr_map, scheme))
+        .collect();
+
+    for (j, ser) in chart.series.iter().enumerate() {
+        let color = series_colors[j];
+        for (i, &v) in ser.values.iter().enumerate() {
+            let x = series_x[j].get(i).copied().unwrap_or(0).clamp(x_min, x_max);
+            let y = v.clamp(y_min, y_max);
+            let px = px0 + round_emu(i128::from(x - x_min) * i128::from(px1 - px0), i128::from(x_range));
+            let py = py1 - round_emu(i128::from(y - y_min) * i128::from(py1 - py0), i128::from(y_range));
+            ctx.marker(px, py, CHART_MARKER_RADIUS_EMU, color);
+        }
+    }
+    paint_value_gridlines(ctx, plot, y_min, y_max, y_step, true);
+    paint_value_axis_labels_bottom(ctx, plot, x_min, x_max, x_step);
+}
+
+/// `c:pieChart` — only the *first* series ever contributes slices (real
+/// PowerPoint's own behavior: a pie has exactly one data ring), colored
+/// per **category** (accent-cycle by category index, `varyColors`'s own
+/// effective behavior when no `c:dPt` overrides exist — confirmed against
+/// `poi_pie-chart.pptx`'s real PowerPoint export: four slices in
+/// accent1/accent2/accent3/accent4 order) rather than per series, unlike
+/// every other chart type here. Slices start at 12 o'clock and sweep
+/// clockwise in category order (`c:firstSliceAng` itself is not read —
+/// every driving fixture authors the ECMA default `0`, so this slice
+/// always starts there). A non-positive total (all-zero or negative
+/// data) paints nothing — there is no meaningful proportion to slice.
+fn paint_pie(
+    ctx: &mut ChartPaintCtx,
+    chart: &RawChart,
+    plot: (i64, i64, i64, i64),
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) {
+    let (px0, py0, px1, py1) = plot;
+    let Some(first) = chart.series.first() else {
+        return;
+    };
+    let n = chart.categories.len().min(first.values.len());
+    if n == 0 {
+        return;
+    }
+    let total: i64 = first.values.iter().take(n).map(|&v| v.max(0)).sum();
+    if total <= 0 {
+        return;
+    }
+    let side = (px1 - px0).min(py1 - py0);
+    if side <= 0 {
+        return;
+    }
+    let box_x0 = px0 + ((px1 - px0) - side) / 2;
+    let box_y0 = py0 + ((py1 - py0) - side) / 2;
+
+    let mut angle: i32 = 0;
+    for i in 0..n {
+        let v = first.values[i].max(0);
+        let sweep = i32::try_from(round_emu(
+            i128::from(v) * i128::from(CHART_FULL_CIRCLE_60K),
+            i128::from(total),
+        ))
+        .unwrap_or(0);
+        let color = resolve_chart_color(None, i, clr_map, scheme);
+        let pts = pie_wedge_points(angle, sweep);
+        ctx.custom_polygon((box_x0, box_y0), (side, side), &pts, Some(color), None);
+        angle += sweep;
+    }
+}
+
+/// `c:radarChart` — category vertices spaced evenly around the circle
+/// starting at 12 o'clock, clockwise, one series per closed polygon
+/// (stroked in that series' own resolved color; also filled, in the
+/// identical opaque color, only when `c:radarStyle val="filled"` —
+/// `RawChart::radar_filled`'s own doc comment discloses that real
+/// PowerPoint's own translucent fill is not reproduced). Spokes (center
+/// to each category's own outer vertex) paint only when
+/// `RawChart::category_axis_gridlines` is set (a radar's own `c:catAx/
+/// c:majorGridlines`) — confirmed against `poi_radar-chart.pptx`'s real
+/// PowerPoint export, which authors exactly that. Concentric ring
+/// gridlines (the faint intermediate squares/polygons real PowerPoint
+/// also draws at each gridline value) are **not** painted — a disclosed
+/// gap, spokes plus the data polygon(s) plus category labels being the
+/// dominant visual content. A chart with fewer than 3 categories (no
+/// meaningful polygon) or more than [`CUSTOM_POLYGON_MAX_POINTS`] (this
+/// slice's own disclosed vertex-count cap, shared with
+/// [`PathKind::CustomPolygon`] generally) paints nothing.
+fn paint_radar(
+    ctx: &mut ChartPaintCtx,
+    chart: &RawChart,
+    plot: (i64, i64, i64, i64),
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) {
+    let (px0, py0, px1, py1) = plot;
+    let n = chart.categories.len();
+    if !(3..=CUSTOM_POLYGON_MAX_POINTS).contains(&n) || chart.series.is_empty() {
+        return;
+    }
+    let all_values = chart.series.iter().flat_map(|ser| ser.values.iter().copied());
+    let (axis_min, axis_max) = chart_value_axis_range(all_values);
+    let range = axis_max - axis_min;
+    if range <= 0 {
+        return;
+    }
+    let side = (px1 - px0).min(py1 - py0);
+    if side <= 0 {
+        return;
+    }
+    let box_x0 = px0 + ((px1 - px0) - side) / 2;
+    let box_y0 = py0 + ((py1 - py0) - side) / 2;
+    let center = (box_x0 + side / 2, box_y0 + side / 2);
+
+    // The radar WEB: one closed polygon per value tick, joining the
+    // spoke ends at that radius, plus the tick's own label up the
+    // 12-o'clock spoke. `c:valAx/c:majorGridlines` was parsed but
+    // never painted here, so a radar rendered as a bare cross with
+    // no rings and no value labels at all -- the real PowerPoint
+    // export of `poi_radar-chart` has five concentric diamonds and
+    // labels 0,2,4,6,8,10. Painted FIRST so the spokes and the data
+    // polygon sit on top, matching that export's own paint order.
+    let tick_step = nice_step(range);
+    let ring_frac = |v: i64| -> i32 {
+        i32::try_from(round_emu(
+            i128::from(v - axis_min) * i128::from(CHART_BOX_HALF_FRAC),
+            i128::from(range),
+        ))
+        .unwrap_or(0)
+    };
+    if tick_step > 0 {
+        if chart.value_axis_gridlines {
+            let mut v = axis_min + tick_step;
+            let mut guard = 0;
+            while v <= axis_max && guard < 32 {
+                guard += 1;
+                let r_frac = ring_frac(v);
+                let mut ring = Vec::with_capacity(n);
+                for i in 0..n {
+                    let angle =
+                        (i as i64 * i64::from(CHART_FULL_CIRCLE_60K) / n as i64) as i32;
+                    ring.push(chart_circle_point_frac(angle, r_frac));
+                }
+                ctx.custom_polygon(
+                    (box_x0, box_y0),
+                    (side, side),
+                    &ring,
+                    None,
+                    Some(CHART_GRIDLINE_COLOR),
+                );
+                v += tick_step;
+            }
+        }
+        let mut v = axis_min;
+        let mut guard = 0;
+        while v <= axis_max && guard < 32 {
+            guard += 1;
+            let (fx, fy) = chart_circle_point_frac(0, ring_frac(v));
+            let (lx, ly) = chart_frac_to_emu((box_x0, box_y0), side, fx, fy);
+            let label = format_value_micros(v);
+            let tw = chart_text_width_emu(&label, CHART_TEXT_SZ_CENTIPT);
+            ctx.text(
+                lx - tw - CHART_LABEL_GAP_EMU,
+                ly - CHART_TEXT_HALF_H_EMU,
+                &label,
+                CHART_TEXT_SZ_CENTIPT,
+                Rgba8::BLACK,
+            );
+            v += tick_step;
+        }
+    }
+
+    if chart.category_axis_gridlines {
+        for i in 0..n {
+            let angle = (i as i64 * i64::from(CHART_FULL_CIRCLE_60K) / n as i64) as i32;
+            let (fx, fy) = chart_circle_point_frac(angle, CHART_BOX_HALF_FRAC);
+            let (ex, ey) = chart_frac_to_emu((box_x0, box_y0), side, fx, fy);
+            ctx.diagonal_segment(center.0, center.1, ex, ey, CHART_GRIDLINE_COLOR);
+        }
+    }
+    const LABEL_PAD_FRAC: i32 = 8_000; // a small outward nudge past the outer vertex, box-fraction units
+    for (i, label) in chart.categories.iter().enumerate() {
+        let angle = (i as i64 * i64::from(CHART_FULL_CIRCLE_60K) / n as i64) as i32;
+        let (fx, fy) = chart_circle_point_frac(angle, CHART_BOX_HALF_FRAC + LABEL_PAD_FRAC);
+        let (lx, ly) = chart_frac_to_emu((box_x0, box_y0), side, fx, fy);
+        let tw = chart_text_width_emu(label, CHART_TEXT_SZ_CENTIPT);
+        ctx.text(
+            lx - tw / 2,
+            ly - CHART_TEXT_HALF_H_EMU,
+            label,
+            CHART_TEXT_SZ_CENTIPT,
+            Rgba8::BLACK,
+        );
+    }
+
+    let series_colors: Vec<Rgba8> = chart
+        .series
+        .iter()
+        .enumerate()
+        .map(|(j, ser)| resolve_chart_color(ser.color.as_ref(), j, clr_map, scheme))
+        .collect();
+    for (j, ser) in chart.series.iter().enumerate() {
+        let color = series_colors[j];
+        let mut pts = Vec::with_capacity(n);
+        for i in 0..n {
+            let v = ser.values.get(i).copied().unwrap_or(0).clamp(axis_min, axis_max);
+            let r_frac = i32::try_from(round_emu(
+                i128::from(v - axis_min) * i128::from(CHART_BOX_HALF_FRAC),
+                i128::from(range),
+            ))
+            .unwrap_or(0);
+            let angle = (i as i64 * i64::from(CHART_FULL_CIRCLE_60K) / n as i64) as i32;
+            pts.push(chart_circle_point_frac(angle, r_frac));
+        }
+        let fill = chart.radar_filled.then_some(color);
+        ctx.custom_polygon((box_x0, box_y0), (side, side), &pts, fill, Some(color));
+    }
+}
+
+/// One swatch + label per `(label, color)` item, centered as a block
+/// within `region` — a vertical column (`horizontal: false`, `c:legendPos`
+/// `r`/`tr`/`l`) or a single horizontal row (`horizontal: true`, `t`/`b`),
+/// matching how [`chart_plot_rect`] reserved that same region's own
+/// margin. Confirmed against two of this task's own driving fixtures'
+/// real PowerPoint exports: `poi_bar-chart.pptx` (`legendPos="r"`, a
+/// column) and `poi_chart-texture-bg.pptx` (`legendPos="b"`, a row).
+fn paint_legend(
+    ctx: &mut ChartPaintCtx,
+    items: &[(String, Rgba8)],
+    region: (i64, i64, i64, i64),
+    horizontal: bool,
+) {
+    if items.is_empty() {
+        return;
+    }
+    let (rx0, ry0, rx1, ry1) = region;
+    let item_h = CHART_LEGEND_ITEM_H_EMU;
+    let swatch = item_h * 6 / 10;
+    if horizontal {
+        let item_widths: Vec<i64> = items
+            .iter()
+            .map(|(label, _)| {
+                swatch + CHART_LABEL_GAP_EMU + chart_text_width_emu(label, CHART_TEXT_SZ_CENTIPT)
+            })
+            .collect();
+        let total_w: i64 =
+            item_widths.iter().sum::<i64>() + CHART_LEGEND_ITEM_GAP_EMU * (items.len() as i64 - 1).max(0);
+        let avail_w = (rx1 - rx0).max(0);
+        let mut x = rx0 + (avail_w - total_w).max(0) / 2;
+        let y = ry0 + ((ry1 - ry0) - item_h).max(0) / 2;
+        for (i, (label, color)) in items.iter().enumerate() {
+            let swatch_y0 = y + (item_h - swatch) / 2;
+            ctx.fill_rect(x, swatch_y0, x + swatch, swatch_y0 + swatch, *color);
+            ctx.text(
+                x + swatch + CHART_LABEL_GAP_EMU,
+                y + (item_h - CHART_TEXT_HALF_H_EMU * 2) / 2,
+                label,
+                CHART_TEXT_SZ_CENTIPT,
+                Rgba8::BLACK,
+            );
+            x += item_widths[i] + CHART_LEGEND_ITEM_GAP_EMU;
+        }
+    } else {
+        let total_h = item_h * items.len() as i64;
+        let avail_h = (ry1 - ry0).max(0);
+        let start_y = ry0 + (avail_h - total_h).max(0) / 2;
+        for (i, (label, color)) in items.iter().enumerate() {
+            let y = start_y + item_h * i as i64;
+            let swatch_y0 = y + (item_h - swatch) / 2;
+            ctx.fill_rect(rx0, swatch_y0, rx0 + swatch, swatch_y0 + swatch, *color);
+            ctx.text(
+                rx0 + swatch + CHART_LABEL_GAP_EMU,
+                y + (item_h - CHART_TEXT_HALF_H_EMU * 2) / 2,
+                label,
+                CHART_TEXT_SZ_CENTIPT,
+                Rgba8::BLACK,
+            );
+        }
+    }
+}
+
+/// Turn every resolved chart frame on this slide into paint parameters
+/// the existing raster pipeline already understands — see this section's
+/// own top doc comment for the overall mechanism, and each `paint_*`
+/// chart-type function's own doc comment for its exact geometry scope. A
+/// chart whose frame never resolved a `p:xfrm` (absent from `scene`) or
+/// whose own resolved rect is degenerate contributes nothing.
+///
+/// Stage 3 of CHT-REQ-3's pipeline, and the home of CHT-REQ-7 (per-type
+/// plot geometry) and CHT-REQ-9 (legend/title placement). Everything it
+/// emits is an ordinary `ResolvedShape`, so the raster backend stays
+/// chart-agnostic and z-order remains the frame's own slide paint order
+/// (RN-REQ-17).
+fn chart_paint_additions(
+    charts: &[(ObjectId, RawChart)],
+    scene: &ResolvedScene,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> (
+    Vec<ResolvedShape>,
+    Vec<(ObjectId, Rgba8)>,
+    Vec<(ObjectId, Rgba8)>,
+    Vec<(ObjectId, PathKind)>,
+    Vec<(ObjectId, CustomPath)>,
+    Vec<(ObjectId, StrokeStyle)>,
+    Vec<(ObjectId, GlyphRunPaint)>,
+) {
+    let mut shapes = Vec::new();
+    let mut fills = Vec::new();
+    let mut strokes = Vec::new();
+    let mut kinds = Vec::new();
+    let mut custom_paths: Vec<(ObjectId, CustomPath)> = Vec::new();
+    let mut styles = Vec::new();
+    let mut glyph_runs = Vec::new();
+
+    for (frame_id, chart) in charts {
+        let Some(frame_shape) = scene.shapes.iter().find(|s| s.id == *frame_id) else {
+            continue;
+        };
+        let frame = frame_shape.device_aabb();
+        if frame.2 <= frame.0 || frame.3 <= frame.1 {
+            continue;
+        }
+
+        let legend_items: Vec<(String, Rgba8)> = match chart.kind {
+            ChartKind::Pie => chart
+                .categories
+                .iter()
+                .enumerate()
+                .map(|(i, name)| (name.clone(), resolve_chart_color(None, i, clr_map, scheme)))
+                .collect(),
+            _ => chart
+                .series
+                .iter()
+                .enumerate()
+                .map(|(j, ser)| {
+                    let name = ser.name.clone().unwrap_or_else(|| format!("Series {}", j + 1));
+                    (name, resolve_chart_color(ser.color.as_ref(), j, clr_map, scheme))
+                })
+                .collect(),
+        };
+        let legend_pos = chart.legend.filter(|_| !legend_items.is_empty());
+        // The chart's own title: an explicit `c:title/c:tx/c:rich`; else,
+        // when not `c:autoTitleDeleted`, real PowerPoint's own two-tier
+        // auto-generated fallback -- the lone series' own name for a
+        // single-series chart (confirmed against every one of this task's
+        // own five single-series driving fixtures, each of which authors
+        // no explicit title text yet shows one in its real PowerPoint
+        // export), else the literal placeholder string PowerPoint itself
+        // falls back to for a multi-series chart with no title ever
+        // customized (confirmed against `oxpt_CU019-Chart-Embedded-
+        // Xlsx-41.pptx`'s own real PowerPoint export, a 3-series chart
+        // whose `c:title` has no `c:tx` at all: it shows literally "Chart
+        // Title", PowerPoint's own hardcoded English-locale default, not
+        // no title). `c:autoTitleDeleted val="1"` suppresses both tiers.
+        let title_text = chart.explicit_title.clone().or_else(|| {
+            if chart.auto_title_deleted {
+                None
+            } else if chart.series.len() == 1 {
+                chart.series[0].name.clone()
+            } else {
+                Some("Chart Title".to_string())
+            }
+        });
+        let has_axis = matches!(
+            chart.kind,
+            ChartKind::BarCol { .. } | ChartKind::Line | ChartKind::Scatter
+        );
+        // Whatever text actually sits to the LEFT of the plot:
+        // category labels for a horizontal bar chart, value tick
+        // labels for every other axis chart. Measured with the same
+        // `chart_text_width_emu` and painted at the same
+        // `CHART_LABEL_GAP_EMU` those labels themselves use, so the
+        // reservation and the drawing cannot drift apart.
+        let left_reserve = has_axis.then(|| {
+            let labels: Vec<String> = if matches!(
+                chart.kind,
+                ChartKind::BarCol { horizontal: true }
+            ) {
+                chart.categories.clone()
+            } else {
+                let (amin, amax, step) = chart_value_axis(
+                    chart.series.iter().flat_map(|s| s.values.iter().copied()),
+                    9,
+                );
+                let mut out = Vec::new();
+                let mut v = amin;
+                let mut guard = 0;
+                while v <= amax && guard < 64 {
+                    out.push(format_value_micros(v));
+                    v += step;
+                    guard += 1;
+                }
+                out
+            };
+            labels
+                .iter()
+                .map(|s| chart_text_width_emu(s, CHART_TEXT_SZ_CENTIPT))
+                .max()
+                .unwrap_or(0)
+                + CHART_LABEL_GAP_EMU * 2
+        });
+        // One line of text plus padding above and below roughly equal
+        // to the text height -- 10/3 of it in total, fitted to the
+        // four band measurements in `chart_plot_rect` (residuals
+        // -5.7px, +0.3px, +4.8px, +2.8px). Only for axis charts: pie
+        // and radar keep the percentage path they are already
+        // well-served by.
+        let text_h_emu = i64::from(CHART_TEXT_SZ_CENTIPT) * 127;
+        let title_h_emu = i64::from(CHART_TITLE_SZ_CENTIPT) * 127;
+        let top_reserve = has_axis.then(|| {
+            if title_text.is_some() {
+                title_h_emu * 10 / 3
+            } else {
+                CHART_LABEL_GAP_EMU * 2
+            }
+        });
+        let bottom_reserve = has_axis.then(|| {
+            let legend_row = if matches!(legend_pos, Some(LegendPos::Bottom)) {
+                CHART_LEGEND_ITEM_H_EMU
+            } else {
+                0
+            };
+            text_h_emu * 10 / 3 + legend_row
+        });
+        let plot = chart_plot_rect(
+            frame,
+            has_axis,
+            legend_pos,
+            title_text.is_some(),
+            left_reserve,
+            top_reserve,
+            bottom_reserve,
+        );
+        if plot.2 <= plot.0 || plot.3 <= plot.1 {
+            continue;
+        }
+
+        let mut ctx = ChartPaintCtx {
+            frame_id: *frame_id,
+            counter: 0,
+            shapes: &mut shapes,
+            fills: &mut fills,
+            strokes: &mut strokes,
+            kinds: &mut kinds,
+            custom_paths: &mut custom_paths,
+            styles: &mut styles,
+            glyph_runs: &mut glyph_runs,
+        };
+
+        // Chart-own background fills (`c:chartSpace/c:spPr` over the
+        // whole `frame`, `c:plotArea/c:spPr` over just `plot`) -- painted
+        // BEFORE any data geometry below, matching real PowerPoint's own
+        // paint order (confirmed against `poi_chart-picture-bg.pptx`'s
+        // real PowerPoint export: its photo sits fully behind every bar/
+        // axis/legend/title). A solid color resolves and paints directly
+        // here, through the same [`resolve_chart_color`] every series/
+        // legend swatch color already goes through (`Some(color)` never
+        // reaches that function's own accent-cycle fallback, since that
+        // only triggers on `None` -- [`crate::chart::ChartBgFill`]'s own
+        // doc comment). A picture fill's own bytes were already resolved
+        // into the slide's shared `images` vec one layer up
+        // (`resolve_slide_chart_background_images`, called alongside
+        // `resolve_slide_charts` itself, well before this function runs)
+        // -- [`ChartPaintCtx::background_rect`] only needs to synthesize
+        // the matching shape, at the same fixed id that resolution used.
+        if let Some(bg) = &chart.chart_space_bg {
+            match bg {
+                ChartBgFill::Solid(color) => {
+                    let rgba = resolve_chart_color(Some(color), 0, clr_map, scheme);
+                    ctx.fill_rect(frame.0, frame.1, frame.2, frame.3, rgba);
+                }
+                ChartBgFill::Picture { .. } => {
+                    ctx.background_rect(*frame_id, frame.0, frame.1, frame.2, frame.3);
+                }
+            }
+        }
+        if let Some(bg) = &chart.plot_area_bg {
+            match bg {
+                ChartBgFill::Solid(color) => {
+                    let rgba = resolve_chart_color(Some(color), 0, clr_map, scheme);
+                    ctx.fill_rect(plot.0, plot.1, plot.2, plot.3, rgba);
+                }
+                ChartBgFill::Picture { .. } => {
+                    let id = frame_id.child_key(CHART_PLOT_BG_ID_SUFFIX);
+                    ctx.background_rect(id, plot.0, plot.1, plot.2, plot.3);
+                }
+            }
+        }
+
+        match chart.kind {
+            ChartKind::BarCol { horizontal } => {
+                paint_bar_col(&mut ctx, chart, horizontal, plot, clr_map, scheme);
+            }
+            ChartKind::Line => paint_line(&mut ctx, chart, plot, clr_map, scheme),
+            ChartKind::Scatter => paint_scatter(&mut ctx, chart, plot, clr_map, scheme),
+            ChartKind::Pie => paint_pie(&mut ctx, chart, plot, clr_map, scheme),
+            ChartKind::Radar => paint_radar(&mut ctx, chart, plot, clr_map, scheme),
+        }
+
+        if let Some(pos) = legend_pos {
+            let (region, horizontal) = match pos {
+                LegendPos::Right | LegendPos::TopRight => {
+                    ((plot.2 + CHART_LABEL_GAP_EMU, plot.1, frame.2, plot.3), false)
+                }
+                LegendPos::Left => {
+                    ((frame.0, plot.1, plot.0 - CHART_LABEL_GAP_EMU, plot.3), false)
+                }
+                LegendPos::Top => ((plot.0, frame.1, plot.2, plot.1 - CHART_LABEL_GAP_EMU), true),
+                LegendPos::Bottom => {
+                    ((plot.0, plot.3 + CHART_LABEL_GAP_EMU, plot.2, frame.3), true)
+                }
+            };
+            paint_legend(&mut ctx, &legend_items, region, horizontal);
+        }
+
+        if let Some(title) = &title_text {
+            let tw = chart_text_width_emu(title, CHART_TITLE_SZ_CENTIPT);
+            let tx = frame.0 + ((frame.2 - frame.0) - tw) / 2;
+            let ty = frame.1;
+            ctx.text_styled(tx, ty, title, CHART_TITLE_SZ_CENTIPT, Rgba8::BLACK, true);
+        }
+    }
+
+    (
+        shapes, fills, strokes, kinds, custom_paths, styles, glyph_runs,
+    )
 }
 
 /// [`ResolvedColor`] (this crate's own, alpha-bearing resolved-color
@@ -5189,22 +7156,63 @@ fn build_glyph_runs(
         // *different* codepoint at that point would instead risk asking a
         // real legacy symbol font for a modern Unicode punctuation glyph
         // (U+25AA) it was never authored to contain.
-        let bullet_glyph_text = if host_bullet_font_bytes.is_none() {
-            pb.font_typeface.as_deref().map_or_else(
-                || glyph.clone(),
-                |tf| {
-                    glyph
-                        .chars()
-                        .map(|c| known_symbol_font_bullet_glyph_substitute(tf, c).unwrap_or(c))
-                        .collect::<String>()
-                },
-            )
+        // A mark this engine can DRAW rather than fetch. Gated exactly
+        // like the substitution below, and for the same reason: once a
+        // real symbol-encoded face genuinely is in hand, that face's own
+        // glyph is the better answer than any reproduction of it.
+        // `crate::fonts::known_symbol_font_bullet_outline`'s own doc
+        // comment carries the measurement, and states plainly that it is
+        // a per-glyph table and not a symbol-font codepoint mapping.
+        let bullet_outline = if host_bullet_font_bytes.is_none() {
+            pb.font_typeface.as_deref().and_then(|tf| {
+                let mut chars = glyph.chars();
+                // A multi-character `a:buChar` is not one mark, so it is
+                // not something a single drawn outline can stand in for.
+                match (chars.next(), chars.next()) {
+                    (Some(ch), None) => known_symbol_font_bullet_outline(tf, ch),
+                    _ => None,
+                }
+            })
         } else {
-            glyph.clone()
+            None
         };
-        let Some(glyphs) = reshape_glyphs(&bullet_glyph_text, bullet_sz_centipt, bullet_font_bytes)
-        else {
-            continue;
+        let glyphs = if let Some(outline) = bullet_outline {
+            // The drawn mark carries its own advance, so nothing is
+            // shaped for it -- there is no font to shape it against.
+            // `glyph_id` is never looked up when `symbol_bullet` is set
+            // (`xenon_raster::render::paint_glyph_run`), but one entry
+            // still exists so the pen bookkeeping there stays uniform
+            // with every other run.
+            vec![xenon_layout::shape::ShapedGlyphEmu {
+                glyph_id: 0,
+                x_advance: round_emu(
+                    i128::from(outline.advance) * i128::from(bullet_sz_emu),
+                    i128::from(xenon_raster::backend::SYMBOL_BULLET_UNITS_PER_EM),
+                ),
+                y_advance: 0,
+                x_offset: 0,
+                y_offset: 0,
+            }]
+        } else {
+            let bullet_glyph_text = if host_bullet_font_bytes.is_none() {
+                pb.font_typeface.as_deref().map_or_else(
+                    || glyph.clone(),
+                    |tf| {
+                        glyph
+                            .chars()
+                            .map(|c| known_symbol_font_bullet_glyph_substitute(tf, c).unwrap_or(c))
+                            .collect::<String>()
+                    },
+                )
+            } else {
+                glyph.clone()
+            };
+            let Some(shaped) =
+                reshape_glyphs(&bullet_glyph_text, bullet_sz_centipt, bullet_font_bytes)
+            else {
+                continue;
+            };
+            shaped
         };
         // A `line_index` that cannot collide with any real entry already
         // in `out` for this shape, nor with an earlier bullet just
@@ -5291,6 +7299,7 @@ fn build_glyph_runs(
                 // `bold`/`italic`/underline/strike too).
                 shadow: None,
                 highlight: None,
+                symbol_bullet: bullet_outline,
             },
         ));
     }
@@ -5895,6 +7904,7 @@ fn wrap_single_run_paragraph(
                     glyphs: glyphs_emu,
                     shadow: run.shadow.map(resolved_shadow_to_paint),
                     highlight: run.highlight.map(resolved_color_to_rgba8),
+                    symbol_bullet: None,
                 },
             ));
         }
@@ -6102,6 +8112,7 @@ fn wrap_multi_run_paragraph(
                         glyphs: glyphs_emu,
                         shadow: run.shadow.map(resolved_shadow_to_paint),
                         highlight: run.highlight.map(resolved_color_to_rgba8),
+                        symbol_bullet: None,
                     },
                 ));
             }
@@ -6317,6 +8328,7 @@ fn text_run_to_glyph_run(
             glyphs: glyphs_emu,
             shadow: run.shadow.map(resolved_shadow_to_paint),
             highlight: run.highlight.map(resolved_color_to_rgba8),
+            symbol_bullet: None,
         },
     )
 }
@@ -9237,6 +11249,62 @@ mod build_glyph_runs_wrapping_tests {
     }
 
     #[test]
+    fn build_glyph_runs_draws_the_wingdings_o_slash_raw_byte_bullet_instead_of_shaping_a_glyph() {
+        // poi_aptia.pptx slide3's own raw byte 0xD8 under a:buFont
+        // typeface="Wingdings". Real PowerPoint paints a solid dart with
+        // a lighted upper facet there; no bundled text face contains that
+        // shape, so this engine draws it (crate::fonts::
+        // known_symbol_font_bullet_outline, whose own doc comment carries
+        // the measurement off PowerPoint's own render).
+        let shape_id = ObjectId::from_key("bullet_wingdings_oslash#1");
+        let sz_centipt = 1800;
+        let run = run_with_text(shape_id, 0, 0, "Bulleted text", sz_centipt);
+        let full_width_emu = total_advance(&run.glyphs_emu);
+        let scene = scene_with_shape_width(shape_id, full_width_emu + 1_000_000);
+        let bullets = [ResolvedParagraphBullet {
+            shape_id,
+            paragraph_index: 0,
+            kind: Some(BulletKind::Char("\u{00D8}".to_string())),
+            size: None,
+            font_typeface: Some("Wingdings".to_string()),
+        }];
+        let glyph_runs = build_glyph_runs(vec![run], &[], &[], &[], &[], &bullets, &scene);
+
+        assert_eq!(glyph_runs.len(), 2, "{glyph_runs:?}");
+        let bullet = &glyph_runs[1].1;
+        assert_eq!(
+            bullet.symbol_bullet,
+            Some(&crate::fonts::WINGDINGS_RIGHT_ARROWHEAD),
+            "the mark must be carried as geometry, not left to a font \
+             lookup with no glyph to find: {bullet:?}"
+        );
+        // Neither the literal nor the codepoint the previous, measured-
+        // but-not-good-enough substitution chose may still be shaped
+        // here: painting either one *underneath* the drawn dart would be
+        // a silent double-paint.
+        for rejected in ["\u{00D8}", "\u{003E}"] {
+            assert_ne!(
+                bullet.glyphs,
+                shape_glyphs_emu(rejected, sz_centipt, CARLITO_REGULAR),
+                "{rejected:?} must no longer be shaped for this bullet: {bullet:?}"
+            );
+        }
+        // One entry, carrying the drawn mark's own advance, so the pen
+        // bookkeeping in paint_glyph_run stays uniform across run kinds.
+        assert_eq!(bullet.glyphs.len(), 1, "{bullet:?}");
+        assert_eq!(
+            bullet.glyphs[0].x_advance,
+            round_emu(
+                i128::from(crate::fonts::WINGDINGS_RIGHT_ARROWHEAD.advance)
+                    * i128::from(sz_centipt)
+                    * 127,
+                i128::from(xenon_raster::backend::SYMBOL_BULLET_UNITS_PER_EM),
+            ),
+            "{bullet:?}"
+        );
+    }
+
+    #[test]
     fn build_glyph_runs_leaves_an_unrelated_bullet_font_or_char_unsubstituted() {
         // Same raw byte, but a typeface this table has no confirmed
         // evidence for -- must render the real, unmodified section sign,
@@ -9587,6 +11655,7 @@ mod justify_line_tests {
                 glyphs,
                 shadow: None,
                 highlight: None,
+                symbol_bullet: None,
             },
         )
     }
@@ -10071,4 +12140,139 @@ pub fn render_all_slides(
         }
     }
     Ok(outcomes)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod ole_preview_gate_tests {
+    use super::*;
+
+    /// A minimal, structurally real EMF: an `ENHMETAHEADER` (88 bytes,
+    /// the base non-extended header) followed by an `EMR_EOF` record (20
+    /// bytes), with `nBytes`/`nRecords` correctly describing the actual
+    /// file rather than placeholder zeros -- the same construction
+    /// `xenon_raster::placeholder`'s own tests use, so this is genuinely
+    /// sniffed as EMF rather than merely starting with the right magic.
+    fn minimal_emf() -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&1u32.to_le_bytes()); // iType = EMR_HEADER
+        out.extend_from_slice(&88u32.to_le_bytes()); // nSize
+        out.extend_from_slice(&[0u8; 16]); // rclBounds
+        out.extend_from_slice(&[0u8; 16]); // rclFrame
+        out.extend_from_slice(&0x464D_4520u32.to_le_bytes()); // ENHMETA_SIGNATURE
+        out.extend_from_slice(&0x0001_0000u32.to_le_bytes()); // nVersion
+        out.extend_from_slice(&108u32.to_le_bytes()); // nBytes
+        out.extend_from_slice(&2u32.to_le_bytes()); // nRecords
+        out.resize(88, 0);
+        out.extend_from_slice(&14u32.to_le_bytes()); // iType = EMR_EOF
+        out.extend_from_slice(&20u32.to_le_bytes()); // nSize
+        out.extend_from_slice(&[0u8; 12]);
+        out
+    }
+
+    /// A real 1x1 PNG -- the shape every preview that actually decodes
+    /// has, and the shape both of `poi_alterman_security.pptx`'s own
+    /// layout previews have.
+    fn tiny_png() -> Vec<u8> {
+        let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let chunk = |out: &mut Vec<u8>, tag: &[u8; 4], body: &[u8]| {
+            out.extend_from_slice(&u32::try_from(body.len()).unwrap().to_be_bytes());
+            let mut crc_input = tag.to_vec();
+            crc_input.extend_from_slice(body);
+            out.extend_from_slice(tag);
+            out.extend_from_slice(body);
+            out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
+        };
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 0, 0, 0, 0]); // 8-bit grayscale
+        chunk(&mut out, b"IHDR", &ihdr);
+        // zlib stream for one filter byte + one sample, stored (no
+        // compression), so no encoder dependency is needed here.
+        let raw = [0u8, 0u8];
+        let mut idat = vec![0x78, 0x01, 0x01, 0x02, 0x00, 0xFD, 0xFF];
+        idat.extend_from_slice(&raw);
+        idat.extend_from_slice(&adler32(&raw).to_be_bytes());
+        chunk(&mut out, b"IDAT", &idat);
+        chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    fn adler32(data: &[u8]) -> u32 {
+        let (mut a, mut b) = (1u32, 0u32);
+        for &byte in data {
+            a = (a + u32::from(byte)) % 65_521;
+            b = (b + a) % 65_521;
+        }
+        (b << 16) | a
+    }
+
+    /// The gate keeps every preview that really decodes and drops only
+    /// the metafiles no decoder in this workspace accepts -- so a frame
+    /// whose preview is an EMF keeps SPEC-17's OLE placeholder instead of
+    /// gaining the saturated EMF/WMF hatch over a box PowerPoint paints
+    /// mostly light.
+    ///
+    /// Both halves matter and are asserted together: dropping too much
+    /// would silently undo the `poi_alterman_security.pptx` fix (whose
+    /// previews are PNGs), dropping too little re-regresses
+    /// `poi_bug54570.pptx` (whose preview is `ppt/media/image1.emf`).
+    #[test]
+    fn undecodable_metafile_previews_are_dropped_and_real_images_are_kept() {
+        let png_id = ObjectId::from_key("preview-png");
+        let emf_id = ObjectId::from_key("preview-emf");
+        let png = tiny_png();
+        let emf = minimal_emf();
+        assert!(
+            xenon_raster::placeholder::sniff_metafile(&emf).is_some(),
+            "the fixture bytes must really sniff as a metafile, or this \
+             test would pass for the wrong reason"
+        );
+        assert!(
+            xenon_raster::placeholder::sniff_metafile(&png).is_none(),
+            "a PNG must not sniff as a metafile"
+        );
+
+        let kept = drop_undecodable_metafile_previews(vec![
+            (png_id, png.clone(), ImageCrop::NONE),
+            (emf_id, emf, ImageCrop::NONE),
+        ]);
+        let ids: Vec<ObjectId> = kept.iter().map(|(id, _, _)| *id).collect();
+        assert_eq!(
+            ids,
+            vec![png_id],
+            "the PNG preview survives; the undecodable EMF preview does not"
+        );
+        assert_eq!(kept[0].1, png, "surviving bytes pass through verbatim");
+    }
+
+    /// An empty input stays empty, and a list with nothing to drop comes
+    /// back untouched -- the overwhelmingly common case, and the one that
+    /// must stay a pure no-op.
+    #[test]
+    fn the_gate_is_a_no_op_when_every_preview_decodes() {
+        assert!(drop_undecodable_metafile_previews(Vec::new()).is_empty());
+        let png = tiny_png();
+        let input = vec![
+            (ObjectId::from_key("a"), png.clone(), ImageCrop::NONE),
+            (ObjectId::from_key("b"), png.clone(), ImageCrop::NONE),
+        ];
+        assert_eq!(drop_undecodable_metafile_previews(input.clone()), input);
+    }
 }

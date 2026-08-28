@@ -1744,6 +1744,32 @@ pub enum PathKind {
         /// bytes and `Copy`.
         id: ObjectId,
     },
+    /// One straight segment of a chart line/scatter series' own connecting
+    /// line (`xenon_core::chart`'s own chart-rendering slice — the second
+    /// non-`prstGeom` kind after [`Self::CustomPolygon`], and like that one
+    /// keyed to per-instance data rather than a fixed preset). Each
+    /// segment is its own tiny shape whose box is exactly the axis-aligned
+    /// bounding box of its own two endpoints (the same "many small
+    /// per-instance shapes" technique `xenon_core::render`'s own table
+    /// grid lines and SmartArt dsp shapes already use, rather than one
+    /// shape per whole series) — so, unlike every other kind here, no
+    /// coordinate data needs to be *stored* at all: a diagonal of that
+    /// box's own four corners already connects the two endpoints exactly,
+    /// and `tl_to_br` says which diagonal.
+    ///
+    /// The only raster-crate surface SPEC-23's v1 adds (CHT-REQ-7's line
+    /// and radar geometry); it stores no coordinates, so it introduces no
+    /// float and no new determinism surface (CHT-REQ-10).
+    ChartLineSegment {
+        /// `true`: the segment runs from the box's own top-left corner to
+        /// its bottom-right (the endpoint with the smaller x also has the
+        /// smaller y — a "descending" line in screen space, y growing
+        /// downward). `false`: top-right to bottom-left. A perfectly
+        /// horizontal or vertical segment (box collapsed to zero height or
+        /// width) gives the same painted line either way, so the producer
+        /// picks a value arbitrarily in that case.
+        tl_to_br: bool,
+    },
 }
 
 /// One contour of a [`PathKind::CustomPolygon`] — a single `a:moveTo`
@@ -2409,7 +2435,9 @@ impl PathKind {
     /// the polygon's true interior rather than a self-overlapping
     /// "bowtie". Also `None` for [`Self::CustomPolygon`], whose vertices
     /// are per-shape data, not a `'static` list at all — see
-    /// [`Self::custom_polygon_local_points`].
+    /// [`Self::custom_polygon_local_points`] — and for [`Self::
+    /// ChartLineSegment`], an open stroke-only diagonal, not a closed
+    /// polygon — see [`Self::chart_line_segment_curve_points`].
     #[must_use]
     pub fn polygon_points(self) -> Option<&'static [(f32, f32)]> {
         match self {
@@ -2486,7 +2514,8 @@ impl PathKind {
             | PathKind::WedgeRoundRectCallout { .. }
             | PathKind::FlowChartMagneticDisk
             | PathKind::SmileyFace { .. }
-            | PathKind::CustomPolygon { .. } => None,
+            | PathKind::CustomPolygon { .. }
+            | PathKind::ChartLineSegment { .. } => None,
             // Top, right, bottom, left edge midpoints, in that order.
             PathKind::Diamond => Some(&[(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)]),
             // Top-left, bottom-left, bottom-right — right angle at
@@ -4746,6 +4775,29 @@ impl PathKind {
         CustomPath::lookup(paths, id).map(|p| p.contours.as_slice())
     }
 
+
+    /// [`Self::ChartLineSegment`]'s own diagonal, laid out as the
+    /// `[moveTo, control1, control2, end]` degenerate-cubic shape
+    /// [`crate::backend::RasterBackend::stroke_quad_curve`] takes (the
+    /// same primitive [`Self::curve_points`]'s callers already use) —
+    /// straight, not curved: control points equal to the two endpoints
+    /// themselves is an exact (if non-uniformly-parameterized) straight
+    /// line, so this reuses that primitive rather than adding a dedicated
+    /// straight-polyline one. `None` for every other kind.
+    #[must_use]
+    pub fn chart_line_segment_curve_points(self) -> Option<[(f32, f32); 4]> {
+        match self {
+            PathKind::ChartLineSegment { tl_to_br } => {
+                let (start, end) = if tl_to_br {
+                    ((-1.0, -1.0), (1.0, 1.0))
+                } else {
+                    ((1.0, -1.0), (-1.0, 1.0))
+                };
+                Some([start, start, end, end])
+            }
+            _ => None,
+        }
+    }
 }
 
 /// One retained-scene node (SPEC-05 §3's table, `Group`/`Path` only).

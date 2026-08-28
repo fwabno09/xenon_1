@@ -26,6 +26,7 @@
 //! comment).
 
 use xenon_layout::color::ResolvedColor;
+use xenon_layout::math::round_emu;
 use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
 use xenon_model::rels::VML_DRAWING_RELATIONSHIP_TYPE;
@@ -39,7 +40,7 @@ use xenon_xml::emit::UnknownBag;
 use xenon_xml::rawtree::{RawKind, RawTree};
 
 use crate::theme::{
-    bg_blip_fill, bg_blip_fill_fill_rect, bg_blip_fill_tile, bg_style_ref,
+    bg_blip_alpha_mod_fix, bg_blip_fill, bg_blip_fill_fill_rect, bg_blip_fill_tile, bg_style_ref,
     bg_style_slot_blip_duotone, bg_style_slot_blip_embed, bg_style_slot_blip_fill_rect,
     bg_style_slot_blip_tile, element_local_name, shape_blip_fill_grayscl, shape_blip_fill_rid,
     shape_blip_fill_tile, BgFillRect, BgTileInfo, ClrMap, ColorScheme, ResolvedDuotone,
@@ -81,7 +82,15 @@ fn to_image_crop(src_rect: SrcRect, grayscale: bool, alpha_pct1000: Option<i32>)
 /// copy) — a plain field-by-field copy, since both types already agree
 /// on units (Pct1000 for `sx`/`sy`, EMU for `tx`/`ty`); nothing to
 /// convert, only the crate boundary to cross.
-fn to_bg_tile_info(info: BgTileInfo) -> RasterBgTileInfo {
+///
+/// `pub(crate)`, not private: `crate::render::
+/// resolve_slide_chart_background_images` needs the identical conversion
+/// for a chart's own `c:chartSpace`/`c:plotArea` `a:tile` — a third
+/// authoring site neither of this module's own readers can see, since a
+/// chart frame never becomes a `p:sp` — and reuses this one function
+/// rather than hand-rolling a second field-by-field copy that could
+/// silently drift from it.
+pub(crate) fn to_bg_tile_info(info: BgTileInfo) -> RasterBgTileInfo {
     RasterBgTileInfo {
         sx_pct1000: info.sx_pct1000,
         sy_pct1000: info.sy_pct1000,
@@ -678,6 +687,7 @@ pub fn resolve_slide_background_image(
     Option<RasterBgTileInfo>,
     RasterBgFillRect,
     Option<RasterDuotone>,
+    Option<i32>,
 )> {
     let levels: [(Option<&RawTree>, Option<&str>); 3] = [
         (Some(slide_tree), Some(slide_part_name)),
@@ -707,7 +717,14 @@ pub fn resolve_slide_background_image(
                 // would need its own literal-color-only contract, a
                 // disclosed gap (this function's own doc comment), never
                 // a silently mis-substituted color.
-                return Some((bytes, tile, fill_rect, None));
+                //
+                // `a:blip/a:alphaModFix` needs no such color context --
+                // it is a plain uniform opacity scale -- so unlike
+                // duotone it IS read on this direct path, from the same
+                // winning level's own tree, never mixed across levels
+                // (the posture `tile` and `fill_rect` already have).
+                let alpha = bg_blip_alpha_mod_fix(t);
+                return Some((bytes, tile, fill_rect, None, alpha));
             }
             // `bg_blip_fill` found nothing at this level — either this
             // level's own `p:bg` is absent, or (`EG_BackgroundProperties`
@@ -739,13 +756,88 @@ pub fn resolve_slide_background_image(
                 scheme,
             )
             .map(to_duotone);
-            Some((bytes, tile, fill_rect, duotone))
+            // Not read on the style-slot path -- `bg_blip_alpha_mod_fix`'s
+            // own disclosed scope. `None` here means "paint opaque, as
+            // before", never a fabricated opacity.
+            Some((bytes, tile, fill_rect, duotone, None))
         })();
         if resolved.is_some() {
             return resolved;
         }
     }
     None
+}
+
+/// `a:stretch/a:fillRect` (a **destination**-rect inset, four Pct1000
+/// values `[l, t, r, b]` measured inward from the shape's own fill area)
+/// re-expressed as the equivalent **source**-rect crop, so it can ride
+/// the [`ImageCrop`] path the raster backend already implements instead
+/// of needing a second, parallel destination-side transform.
+///
+/// **Why the two are equivalent.** `a:stretch` maps the whole source
+/// image linearly onto the destination rect `D`, and the shape then clips
+/// to its own fill area `S`. What is actually visible is therefore the
+/// part of the image covering `S`. With `l`/`r` as fractions of `S`'s own
+/// width, `D.x0 = S.x0 + l*S.w` and `D.w = S.w * (1 - l - r)`, so the
+/// visible source fraction cut off on the left is
+/// `(S.x0 - D.x0) / D.w = -l / (1 - l - r)` -- exactly an `a:srcRect`
+/// left inset. Same for the other three sides. A negative `fillRect`
+/// inset (the image overflowing the shape) therefore becomes a *positive*
+/// crop, and a positive one becomes a negative crop, which
+/// [`ImageCrop`]'s own negative-inset handling (`image_decal_subquad`)
+/// already paints as a letterboxed image rather than a stretched one.
+///
+/// Worked on the motivating fixture, `Test_Examples/pptx/
+/// lo_sd_tdf134210.pptx`: `t = b = -26000` gives
+/// `-(-0.26) / (1 + 0.26 + 0.26) = 0.171`, i.e. a `17105`-Pct1000 top and
+/// bottom crop of the 156x238 source -- the head-and-shoulders framing
+/// PowerPoint paints, against the whole squashed portrait Xenon painted
+/// while this was unread.
+///
+/// `None` for the identity (`[0, 0, 0, 0]` -- a bare `<a:fillRect/>`,
+/// which means "exactly the fill area" and needs no crop at all) and for
+/// a degenerate authored rect whose own denominator `1 - l - r` or
+/// `1 - t - b` is zero or negative (a `>=100%` combined inset collapses
+/// the destination to nothing; REL-REQ-5 -- resolve nothing rather than
+/// divide by zero or fabricate a rect).
+pub(crate) fn fill_rect_as_crop(fill_rect: [i32; 4]) -> Option<ImageCrop> {
+    let [l, t, r, b] = fill_rect;
+    if l == 0 && t == 0 && r == 0 && b == 0 {
+        return None;
+    }
+    // Pct1000 throughout; `round_emu` is this workspace's single rounding
+    // site (App K B.2), used here exactly as every other Pct1000 scale in
+    // this crate uses it.
+    let span = |near: i32, far: i32| -> Option<(i32, i32)> {
+        let denom = 100_000i128 - i128::from(near) - i128::from(far);
+        if denom <= 0 {
+            return None;
+        }
+        let one = i32::try_from(round_emu(-i128::from(near) * 100_000, denom)).ok()?;
+        let two = i32::try_from(round_emu(-i128::from(far) * 100_000, denom)).ok()?;
+        Some((one, two))
+    };
+    let (l_pct1000, r_pct1000) = span(l, r)?;
+    let (t_pct1000, b_pct1000) = span(t, b)?;
+    Some(ImageCrop {
+        l_pct1000,
+        t_pct1000,
+        r_pct1000,
+        b_pct1000,
+        grayscale: false,
+        // `a:stretch/a:fillRect` and `a:tile` are ECMA's own mutually
+        // exclusive `EG_FillModeProperties` branches, so a fill that got
+        // this far authored a stretch and has no tile by construction.
+        // Callers that read both (`crate::render::
+        // resolve_slide_chart_background_images`) set `tile` on the
+        // returned crop themselves.
+        tile: None,
+        // `a:stretch/a:fillRect` says nothing about opacity: a fill-rect
+        // inset never implies one. `100_000` is `alpha_pct1000`'s own
+        // identity (fully opaque), not `0` -- which is why `ImageCrop`
+        // has a hand-written `Default` rather than a derived one.
+        alpha_pct1000: ImageCrop::NONE.alpha_pct1000,
+    })
 }
 
 #[cfg(test)]
