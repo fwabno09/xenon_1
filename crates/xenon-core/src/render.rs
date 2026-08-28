@@ -4653,6 +4653,82 @@ fn resolved_paragraph_indent(
         .map_or(0, |a| a.indent_emu)
 }
 
+/// One assembled line's own painted width **with trailing whitespace
+/// hanging outside the line box** -- the width `apply_paragraph_alignment`
+/// centers, right-aligns, and measures its justify deficit against.
+///
+/// A soft wrap happens *after* the space that caused it (UAX #14 puts the
+/// break opportunity at the space's trailing edge, and
+/// [`xenon_layout::fill::measure_segmentation`] builds its tokens to that
+/// boundary), so the last token on a wrapped line carries the space that
+/// ended it, and [`reshape_glyphs`] duly shapes that space into the line's
+/// own glyphs. That space is real for *deciding* the wrap -- it is what
+/// pushed the next word over the budget -- but it must not be positioned
+/// as if it were visible: every typographic engine hangs trailing
+/// whitespace outside the line box, so a centered line is placed by its
+/// visible glyphs alone.
+///
+/// Counting it shifted every centered wrapped line LEFT by half a space.
+/// Measured against PowerPoint's own export of
+/// `Test_Examples/pptx/poi_LIBRE_OFFICE-100610-0.pptx` slide 1, whose
+/// centered 60pt title wraps as `"Pesquisa de preferencia "` /
+/// `"veicular"`: PowerPoint starts line 1's ink at x 267 and this engine
+/// started it at x 258 -- 9px left, half of Calibri's own 0.226 em space
+/// at 60pt (18.1px at that deck's 1280px scale). The second line ends at
+/// no space at all and already matched PowerPoint to the pixel (both
+/// x 517), which is what isolated the trailing space as the cause rather
+/// than any advance or kerning difference. With the space hanging, line 1
+/// lands on x 267 exactly.
+///
+/// It also completes a fix [`justify_line`] only half made: that function
+/// already excludes trailing whitespace from the *gaps* it distributes
+/// into, but the deficit it was handed still counted the space's width, so
+/// a justified line's visible text stopped one space short of the right
+/// edge -- the very outcome its own doc comment warns about. Both halves
+/// now agree.
+///
+/// A "space" is a glyph whose id equals its own entry's font's shaped
+/// glyph id for a literal U+0020 ([`space_glyph_id`]) -- the same
+/// identification [`justify_line`] uses, with the same deliberate limits:
+/// an entry whose own [`GlyphRunPaint::font_bytes`] is `None`, or whose
+/// font shapes a lone space to anything but exactly one glyph, contributes
+/// no space candidates and simply keeps its full width rather than
+/// guessing. Only the *trailing* run of such glyphs is excluded; interior
+/// spaces are untouched, and a line that is entirely spaces measures 0.
+fn line_width_hanging_trailing_whitespace(entries: &[(ObjectId, GlyphRunPaint)]) -> i64 {
+    let total: i64 = entries
+        .iter()
+        .map(|(_, g)| g.glyphs.iter().map(|glyph| glyph.x_advance).sum::<i64>())
+        .sum();
+
+    // Walk the tail backwards and stop at the first non-space: only the
+    // entries that actually end the line are ever consulted, so a line
+    // ending in a real glyph (the overwhelming majority) resolves its
+    // font once and looks at exactly one glyph. `space_glyph_id` shapes a
+    // lone space, so consulting every entry of every line -- the obvious
+    // forwards version -- would do markedly more work than the answer
+    // needs; measured end-to-end render time is unchanged either way, so
+    // this is chosen for being the smaller question to ask, not to close
+    // an observed regression.
+    let mut trailing: i64 = 0;
+    'tail: for (_, g) in entries.iter().rev() {
+        if g.glyphs.is_empty() {
+            continue; // an empty entry neither ends nor breaks the tail
+        }
+        let Some(space_id) = g.font_bytes.and_then(space_glyph_id) else {
+            break; // no identifiable space in this font: keep the width
+        };
+        for glyph in g.glyphs.iter().rev() {
+            if glyph.glyph_id == space_id {
+                trailing = trailing.saturating_add(glyph.x_advance);
+            } else {
+                break 'tail;
+            }
+        }
+    }
+    total - trailing
+}
+
 /// Set every entry's own [`GlyphRunPaint::line_start_offset_emu`] from one
 /// fully assembled **line**'s own resolved [`AlignKind`] and the owning
 /// shape's own resolved width — `entries` is every [`GlyphRunPaint`] that
@@ -4747,18 +4823,23 @@ fn apply_paragraph_alignment(
     // side so a centered paragraph centers within its own indented box,
     // matching what an authoring tool shows.
     let content_width_emu = shape_width_emu - insets.l - insets.r - margin_l_emu - margin_r_emu;
-    let line_width_emu: i64 = entries
-        .iter()
-        .map(|(_, g)| g.glyphs.iter().map(|glyph| glyph.x_advance).sum::<i64>())
-        .sum();
+    // Trailing whitespace hangs outside the line box -- see
+    // `line_width_hanging_trailing_whitespace` for the PowerPoint-measured
+    // 9px this closes, and for why `justify_line`'s deficit wants the same
+    // number. Computed inside each arm that consumes it, never up front:
+    // `Left` (much the commonest alignment) needs no width at all, and
+    // this measurement -- unlike the plain advance sum it replaced --
+    // has to identify the font's own space glyph to answer.
     match align {
         AlignKind::Center => {
+            let line_width_emu = line_width_hanging_trailing_whitespace(entries);
             let offset = left_emu + round_emu(i128::from(content_width_emu - line_width_emu), 2);
             for (_, g) in entries.iter_mut() {
                 g.line_start_offset_emu = offset;
             }
         }
         AlignKind::Right => {
+            let line_width_emu = line_width_hanging_trailing_whitespace(entries);
             let offset = left_emu + content_width_emu - line_width_emu;
             for (_, g) in entries.iter_mut() {
                 g.line_start_offset_emu = offset;
@@ -4775,6 +4856,7 @@ fn apply_paragraph_alignment(
                 // above), not the raw shape box -- otherwise every
                 // justified line overhangs its own right margin by
                 // exactly `lIns + rIns + marL + marR`.
+                let line_width_emu = line_width_hanging_trailing_whitespace(entries);
                 justify_line(entries, content_width_emu - line_width_emu);
             }
         }
@@ -7020,9 +7102,26 @@ mod build_glyph_runs_wrapping_tests {
              widths, or this test cannot distinguish per-line from \
              whole-paragraph offset computation"
         );
+        // Line 0 ends at the space the wrap left behind, and that space
+        // hangs outside the line box (see
+        // `line_width_hanging_trailing_whitespace`), so the width line 0
+        // centers on is its glyphs MINUS that space. PowerPoint places
+        // poi_LIBRE_OFFICE-100610-0's own centered wrapped title exactly
+        // this way: its line 1 ink starts at x 267, and counting the
+        // trailing space put this engine at 258.
+        let space_id = space_glyph_id(CARLITO_REGULAR).expect("carlito shapes a space");
+        let line0_last = *glyph_runs[0].1.glyphs.last().expect("line 0 has glyphs");
+        assert_eq!(
+            line0_last.glyph_id, space_id,
+            "sanity: line 0 must end at the wrap's own trailing space, or \
+             the assertion below is not testing what it claims"
+        );
         assert_eq!(
             glyph_runs[0].1.line_start_offset_emu,
-            round_emu(i128::from(shape_width_emu - line0_width_emu), 2)
+            round_emu(
+                i128::from(shape_width_emu - (line0_width_emu - line0_last.x_advance)),
+                2
+            )
         );
         assert_eq!(
             glyph_runs[1].1.line_start_offset_emu,
@@ -7279,10 +7378,24 @@ mod build_glyph_runs_wrapping_tests {
         assert_eq!(glyph_runs.len(), 2, "must wrap into exactly two lines");
 
         let line0_width_emu = total_advance(&glyph_runs[0].1.glyphs);
+        // The space the wrap left behind hangs outside the line box, so it
+        // is line 0's VISIBLE text that fills the shape width. While that
+        // space was still counted, the deficit was one space too small and
+        // the visible text stopped one space short of the right edge --
+        // exactly the outcome `justify_line`'s own doc comment warns
+        // about, which it could only half prevent on its own.
+        let line0_trailing_emu = glyph_runs[0]
+            .1
+            .glyphs
+            .last()
+            .expect("line 0 has glyphs")
+            .x_advance;
         assert_eq!(
-            line0_width_emu, shape_width_emu,
+            line0_width_emu - line0_trailing_emu,
+            shape_width_emu,
             "line 0 (\"aa bb cc \", not the paragraph's own last line) \
-             must be widened to exactly fill the shape's own width"
+             must have its VISIBLE text widened to exactly fill the \
+             shape's own width"
         );
         assert_eq!(glyph_runs[0].1.line_start_offset_emu, 0);
 
@@ -8155,8 +8268,21 @@ mod build_glyph_runs_wrapping_tests {
 
         // The first line is justified (only a paragraph's LAST line is not).
         let (_, first) = &glyph_runs[0];
+        // Measured to the last VISIBLE glyph: the space the wrap left
+        // behind hangs outside the line box (see
+        // `line_width_hanging_trailing_whitespace`) and so is not part of
+        // this line's own right edge.
+        let first_last = *first.glyphs.last().expect("the first line has glyphs");
+        assert_eq!(
+            first_last.glyph_id,
+            space_glyph_id(CARLITO_REGULAR).expect("carlito shapes a space"),
+            "sanity: the first line must end at the wrap's own trailing \
+             space, or the right-edge assertion below is measuring \
+             something else"
+        );
         let right = first.line_start_offset_emu
-            + first.glyphs.iter().map(|g| g.x_advance).sum::<i64>();
+            + first.glyphs.iter().map(|g| g.x_advance).sum::<i64>()
+            - first_last.x_advance;
         assert_eq!(
             right, expected_right,
             "a justified line must end at the content box's own right edge"
@@ -8488,6 +8614,117 @@ mod build_glyph_runs_wrapping_tests {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod justify_line_tests {
     use super::*;
+
+    // ---- `line_width_hanging_trailing_whitespace` ----
+    //
+    // Locked against PowerPoint's own export of
+    // `Test_Examples/pptx/poi_LIBRE_OFFICE-100610-0.pptx` slide 1: its
+    // centered 60pt title wraps as "Pesquisa de preferencia " / "veicular",
+    // and PowerPoint starts line 1's ink at x 267. Counting the wrap's own
+    // trailing space in that line's width put this engine at x 258 -- half
+    // a 60pt Calibri space (18.1px at that deck's scale) to the left. The
+    // second line ends at no space and already matched at x 517, which is
+    // what isolated the trailing space rather than any advance difference.
+
+    #[test]
+    fn line_width_hangs_the_single_space_a_soft_wrap_leaves_behind() {
+        let shape_id = ObjectId::from_key("hang_one#1");
+        let space_id =
+            space_glyph_id(crate::fonts::CARLITO_REGULAR).expect("carlito shapes a space");
+        let entries = vec![entry(
+            shape_id,
+            vec![glyph(900_001, 100), glyph(space_id, 20)],
+        )];
+        assert_eq!(
+            line_width_hanging_trailing_whitespace(&entries),
+            100,
+            "the trailing space must not be counted -- this is the whole \
+             9px the centered title was off by"
+        );
+    }
+
+    #[test]
+    fn line_width_hangs_every_trailing_space_not_merely_the_last_one() {
+        let shape_id = ObjectId::from_key("hang_many#1");
+        let space_id =
+            space_glyph_id(crate::fonts::CARLITO_REGULAR).expect("carlito shapes a space");
+        let entries = vec![entry(
+            shape_id,
+            vec![glyph(900_001, 100), glyph(space_id, 20), glyph(space_id, 20)],
+        )];
+        assert_eq!(line_width_hanging_trailing_whitespace(&entries), 100);
+    }
+
+    #[test]
+    fn line_width_keeps_every_space_interior_to_the_line() {
+        let shape_id = ObjectId::from_key("hang_interior#1");
+        let space_id =
+            space_glyph_id(crate::fonts::CARLITO_REGULAR).expect("carlito shapes a space");
+        let entries = vec![entry(
+            shape_id,
+            vec![glyph(900_001, 100), glyph(space_id, 20), glyph(900_002, 100)],
+        )];
+        assert_eq!(
+            line_width_hanging_trailing_whitespace(&entries),
+            220,
+            "only the TRAILING run hangs; an interior space is visible \
+             width like any other glyph"
+        );
+    }
+
+    #[test]
+    fn line_width_of_a_line_ending_in_a_real_glyph_is_its_whole_advance() {
+        // The "veicular" case -- a paragraph's own final line, which
+        // already matched PowerPoint before this rule existed and must
+        // keep doing so.
+        let shape_id = ObjectId::from_key("hang_none#1");
+        let entries = vec![entry(
+            shape_id,
+            vec![glyph(900_001, 100), glyph(900_002, 100)],
+        )];
+        assert_eq!(line_width_hanging_trailing_whitespace(&entries), 200);
+    }
+
+    #[test]
+    fn line_width_hangs_a_trailing_space_that_sits_in_a_later_entry() {
+        // A multi-run line whose trailing space belongs to the NEXT run:
+        // the tail is found across the entry boundary, not per entry.
+        let shape_id = ObjectId::from_key("hang_across#1");
+        let space_id =
+            space_glyph_id(crate::fonts::CARLITO_REGULAR).expect("carlito shapes a space");
+        let entries = vec![
+            entry(shape_id, vec![glyph(900_001, 100)]),
+            entry(shape_id, vec![glyph(space_id, 20)]),
+        ];
+        assert_eq!(line_width_hanging_trailing_whitespace(&entries), 100);
+    }
+
+    #[test]
+    fn line_width_of_an_all_whitespace_line_is_zero_not_a_panic() {
+        let shape_id = ObjectId::from_key("hang_all#1");
+        let space_id =
+            space_glyph_id(crate::fonts::CARLITO_REGULAR).expect("carlito shapes a space");
+        let entries = vec![entry(shape_id, vec![glyph(space_id, 20), glyph(space_id, 20)])];
+        assert_eq!(line_width_hanging_trailing_whitespace(&entries), 0);
+    }
+
+    #[test]
+    fn line_width_keeps_its_full_width_when_the_entry_carries_no_font() {
+        // `font_bytes: None` means no space glyph can be identified at
+        // all, so the line keeps every advance rather than guessing --
+        // the same conservative posture `justify_line` already takes.
+        let shape_id = ObjectId::from_key("hang_nofont#1");
+        let space_id =
+            space_glyph_id(crate::fonts::CARLITO_REGULAR).expect("carlito shapes a space");
+        let mut e = entry(shape_id, vec![glyph(900_001, 100), glyph(space_id, 20)]);
+        e.1.font_bytes = None;
+        assert_eq!(line_width_hanging_trailing_whitespace(&[e]), 120);
+    }
+
+    #[test]
+    fn line_width_of_no_entries_at_all_is_zero() {
+        assert_eq!(line_width_hanging_trailing_whitespace(&[]), 0);
+    }
 
     fn glyph(id: u32, x_advance: i64) -> xenon_layout::shape::ShapedGlyphEmu {
         xenon_layout::shape::ShapedGlyphEmu {
