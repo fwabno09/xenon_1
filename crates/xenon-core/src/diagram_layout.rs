@@ -340,7 +340,7 @@ pub(crate) fn synthesize_diagram_shapes(
         return Vec::new();
     }
 
-    let (nodes, root) = match read_pres_tree(data_tree, layout_tree) {
+    let (nodes, root) = match read_pres_tree(data_tree, layout_tree, clr_map, scheme) {
         Some(v) => v,
         None => return Vec::new(),
     };
@@ -428,6 +428,14 @@ pub(crate) fn synthesize_diagram_shapes(
                     .iter()
                     .map(|r| DiagramRun {
                         text: r.text.clone(),
+                        // A run's own resolved direct color/weight/slant,
+                        // carried through verbatim -- the layout path
+                        // reads them from the SAME `read_txbody_paragraphs`
+                        // the drawing-part path uses, so a `dgm:t` run and a
+                        // `dsp:txBody` run are styled by one reader, not two.
+                        color: r.color,
+                        bold: r.bold,
+                        italic: r.italic,
                         // A directly authored `a:rPr@sz` still wins: it is
                         // an explicit size, not something the layout's own
                         // `primFontSz` constraint is entitled to override.
@@ -511,6 +519,8 @@ pub(crate) fn synthesize_diagram_shapes(
 fn read_pres_tree(
     data_tree: &RawTree,
     layout_tree: &RawTree,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
 ) -> Option<(Vec<PresNode>, usize)> {
     let pt_lst = find_first_by_local_name(data_tree, data_tree.root_index(), b"ptLst")?;
     let RawKind::Element { children, .. } = &data_tree.node(pt_lst).kind else {
@@ -662,7 +672,7 @@ fn read_pres_tree(
                 // label's baseline lands within 0.3px of PowerPoint's own
                 // export, where 100% lands 5px low.
                 let align = text_align(layout_tree, &nodes[d].pres_name);
-                let paras = read_txbody_paragraphs(data_tree, t, align, 90_000);
+                let paras = read_txbody_paragraphs(data_tree, t, align, 90_000, clr_map, scheme);
                 if !paras.iter().all(|p| p.runs.is_empty()) {
                     nodes[d].paragraphs = paras;
                 }
@@ -1779,7 +1789,7 @@ fn style_label_node(tree: &RawTree, lbl: &str) -> Option<usize> {
 /// rather than to a fabricated color: in a diagram the real color always
 /// comes from `colors1.xml`, and a `phClr` reaching this function means
 /// the caller asked the wrong part.
-fn resolve_color_span(span: &str, clr_map: &ClrMap, scheme: &ColorScheme) -> Option<ResolvedColor> {
+pub(crate) fn resolve_color_span(span: &str, clr_map: &ClrMap, scheme: &ColorScheme) -> Option<ResolvedColor> {
     let r#ref = color_ref_in(span)?;
     let base = match &r#ref.base {
         FillColorRef::Scheme(name) => resolve_scheme_color_name(name, clr_map, scheme)?,

@@ -34,7 +34,7 @@ use xenon_xml::rawtree::RawTree;
 
 use xenon_layout::color::{densify_gradient_stops, ResolvedColor};
 
-use crate::diagram::{resolve_slide_diagrams, ResolvedDiagramShape};
+use crate::diagram::{resolve_slide_diagrams, DiagramRun, ResolvedDiagramShape};
 use crate::fonts::{
     family_for_typeface, host_face, known_symbol_font_bullet_glyph_substitute, resolve_face,
     FontFamily, CARLITO_REGULAR,
@@ -3152,6 +3152,84 @@ fn diagram_paint_additions(
 /// full list. Font metrics come from [`CARLITO_REGULAR`], so bytes that
 /// somehow carry no usable `OS/2` skip the anchor shift entirely
 /// (REL-REQ-5) rather than applying half of one.
+/// One `dsp:txBody` run, shaped against its own face: the run itself,
+/// its resolved size, the face bytes that size was shaped with, and the
+/// glyphs. Named because `diagram_shape_glyph_runs` builds a `Vec<Vec<_>>`
+/// of these (lines of runs) and the bare tuple is past the point of being
+/// readable inline.
+type ShapedDiagramRun<'a> = (
+    &'a DiagramRun,
+    i32,
+    &'static [u8],
+    Vec<xenon_layout::shape::ShapedGlyphEmu>,
+);
+
+/// Greedy word wrap for one `dsp:txBody` paragraph's own single run: the
+/// widest whole-word prefix that still measures within `max_w_emu`, then
+/// the next, and so on.
+///
+/// **This is what a `wrap="square"` box asks for, and every SmartArt
+/// `a:bodyPr` in this corpus authors exactly that** (245 of 245 across
+/// its five diagram drawing parts). PowerPoint's own export of
+/// `Test_Examples/pptx/lo_sd_tdf125551.pptx` breaks `Objetivos
+/// estrategicos` and `Alianza con Iris Social` across two lines inside
+/// their own bands; painting each as one long line ran the label clean
+/// out of its band and across the shapes beside it.
+///
+/// Deliberately narrow, and each narrowing is a real one:
+/// - **whole words only** -- a single word wider than the box keeps its
+///   own line and overflows, which is what PowerPoint does too;
+///   character-level breaking is a different rule (CJK, and `a:bodyPr`
+///   cases this slice does not reach);
+/// - **ASCII-space separated** -- this corpus's diagram labels are
+///   space-delimited Latin text, and inventing break opportunities at
+///   hyphens or CJK boundaries here would be unverified against any
+///   fixture;
+/// - **measured by re-shaping each candidate**, not by summing per-word
+///   widths, so kerning across the join is counted exactly the way the
+///   painted line will count it.
+///
+/// A `max_w_emu` of zero or less (a degenerate text box) disables
+/// wrapping rather than emitting one line per word. Empty text yields one
+/// empty line, so a structurally present run still occupies its own line
+/// exactly as it did before this function existed.
+fn wrap_diagram_paragraph(
+    text: &str,
+    sz_centipt: i32,
+    face: &'static [u8],
+    max_w_emu: i64,
+) -> Vec<String> {
+    let measure = |t: &str| -> i64 {
+        reshape_glyphs(t, sz_centipt, face)
+            .unwrap_or_default()
+            .iter()
+            .map(|g| g.x_advance)
+            .sum()
+    };
+    if max_w_emu <= 0 || text.is_empty() || measure(text) <= max_w_emu {
+        return vec![text.to_string()];
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for word in text.split(' ') {
+        if current.is_empty() {
+            current.push_str(word);
+            continue;
+        }
+        let mut candidate = current.clone();
+        candidate.push(' ');
+        candidate.push_str(word);
+        if measure(&candidate) <= max_w_emu {
+            current = candidate;
+        } else {
+            lines.push(std::mem::take(&mut current));
+            current.push_str(word);
+        }
+    }
+    lines.push(current);
+    lines
+}
+
 fn diagram_shape_glyph_runs(
     id: ObjectId,
     dsp: &ResolvedDiagramShape,
@@ -3182,88 +3260,121 @@ fn diagram_shape_glyph_runs(
     // the box's own `tx_ext.1`/insets are expressed in.
     let mut block_bottom_emu: i64 = insets.t;
 
-    for (para_idx, paragraph) in dsp.paragraphs.iter().enumerate() {
+    // One running line counter across the whole shape, not the paragraph
+    // index: a paragraph may now produce SEVERAL lines. For a shape whose
+    // every paragraph still fits on one line the two are identical, so
+    // nothing that did not wrap moves by an EMU.
+    let mut line_no: u32 = 0;
+    for paragraph in &dsp.paragraphs {
         // A run-less paragraph produces no line and consumes no vertical
         // advance -- the same "never visited" posture `build_glyph_runs`
-        // has for a paragraph with no `text_runs` entry. It still burns
-        // its own `line_index`, which is harmless: every entry carries an
-        // explicitly solved `line_top_offset_emu`, so the index only ever
-        // decides which entries chain onto one line.
+        // has for a paragraph with no `text_runs` entry.
         if paragraph.runs.is_empty() {
             continue;
         }
-        let line_index = u32::try_from(para_idx).unwrap_or(u32::MAX);
-        // Shaped up front, because the line's own total advance width is
-        // what the center/right arithmetic needs and it is only knowable
-        // once every run of the line is shaped.
-        let shaped: Vec<(i32, Vec<xenon_layout::shape::ShapedGlyphEmu>)> = paragraph
-            .runs
-            .iter()
-            .map(|run| {
+        // The paragraph's painted lines, each a list of its own runs,
+        // every run already shaped against ITS OWN face: a bold or italic
+        // Carlito is a different file with different advances, so shaping
+        // against the regular and then painting italic would centre the
+        // label by the wrong width. `poi_smartart-simple`'s middle
+        // ellipse authors `a:rPr@b="1" @i="1"` and PowerPoint's own
+        // export really does paint that label bold-italic.
+        let mut lines: Vec<Vec<ShapedDiagramRun<'_>>> = Vec::new();
+        if let [run] = &paragraph.runs[..] {
+            // **Single-run paragraphs wrap.** Every `a:bodyPr` in every
+            // SmartArt drawing part in this corpus authors
+            // `wrap="square"` (245 of 245), so wrapping is what these
+            // boxes always ask for, and 235 of their 255 non-empty
+            // paragraphs are single-run -- which is the case this handles.
+            // A multi-run paragraph still paints as one unwrapped line
+            // (the pre-existing behavior, and a disclosed narrowing:
+            // breaking across a run boundary needs a cross-run pen this
+            // path has no equivalent of).
+            let sz_centipt = run.sz_centipt.unwrap_or(DEFAULT_SZ_CENTIPT);
+            let face = resolve_face(FontFamily::Carlito, run.bold, run.italic);
+            for text in wrap_diagram_paragraph(&run.text, sz_centipt, face, content_w_emu) {
+                let glyphs = reshape_glyphs(&text, sz_centipt, face).unwrap_or_default();
+                lines.push(vec![(run, sz_centipt, face, glyphs)]);
+            }
+        } else {
+            let mut one: Vec<ShapedDiagramRun<'_>> = Vec::new();
+            for run in &paragraph.runs {
                 let sz_centipt = run.sz_centipt.unwrap_or(DEFAULT_SZ_CENTIPT);
-                (
-                    sz_centipt,
-                    reshape_glyphs(&run.text, sz_centipt, CARLITO_REGULAR).unwrap_or_default(),
-                )
-            })
-            .collect();
-        let line_w_emu: i64 = shaped
-            .iter()
-            .flat_map(|(_, glyphs)| glyphs.iter())
-            .map(|g| g.x_advance)
-            .sum();
-        let lead_sz_emu = i64::from(shaped[0].0) * 127;
-        // This line's own box: `lnSpc% * (winAscent + winDescent) * size`
-        // tall, stacked directly under the previous one, with the
-        // baseline one full unscaled winDescent above its bottom edge.
-        let line_h_emu = round_emu(
-            i128::from(lead_sz_emu)
-                * i128::from(asc_pct1000 + desc_pct1000)
-                * i128::from(paragraph.line_spacing_pct1000),
-            i128::from(100_000i64) * i128::from(100_000i64),
-        );
-        let descent_emu = round_emu(
-            i128::from(lead_sz_emu) * i128::from(desc_pct1000),
-            100_000,
-        );
-        block_bottom_emu = block_bottom_emu.saturating_add(line_h_emu);
-        let baseline_emu = block_bottom_emu.saturating_sub(descent_emu);
+                let face = resolve_face(FontFamily::Carlito, run.bold, run.italic);
+                let glyphs = reshape_glyphs(&run.text, sz_centipt, face).unwrap_or_default();
+                one.push((run, sz_centipt, face, glyphs));
+            }
+            lines.push(one);
+        }
 
-        let start_emu = insets.l.saturating_add(match paragraph.align {
-            AlignKind::Center => round_emu(i128::from(content_w_emu - line_w_emu), 2),
-            AlignKind::Right => content_w_emu - line_w_emu,
-            _ => 0,
-        });
-        for (sz_centipt, glyphs) in shaped {
-            out.push((
-                id,
-                GlyphRunPaint {
-                    line_index,
-                    sz_centipt,
-                    color: text_color,
-                    bold: false,
-                    italic: false,
-                    font_bytes: None,
-                    underline: xenon_raster::backend::TextDecoration::None,
-                    strike: xenon_raster::backend::TextDecoration::None,
-                    baseline_shift_pct1000: 0,
-                    line_start_offset_emu: tx_dx.saturating_add(start_emu),
-                    // Solved backwards against THIS entry's own size, so
-                    // every entry of a heterogeneously sized line
-                    // evaluates to the identical baseline -- the same
-                    // reason `build_glyph_runs`'s own vertical-origin
-                    // pass solves it per entry rather than per line.
-                    line_top_offset_emu: tx_dy
-                        .saturating_add(baseline_emu)
-                        .saturating_sub((i64::from(line_index) + 1) * (i64::from(sz_centipt) * 127)),
-                    glyphs,
-                    // Synthetic SmartArt dsp text -- same "no a:rPr to
-                    // author a shadow with" posture as
-                    // table_cell_paint_additions's own identical
-                    // construction just above.
-                    shadow: None,
-                },
-            ));
+        for line in lines {
+            let line_w_emu: i64 = line
+                .iter()
+                .flat_map(|(_, _, _, glyphs)| glyphs.iter())
+                .map(|g| g.x_advance)
+                .sum();
+            let lead_sz_emu = i64::from(line[0].1) * 127;
+            // This line's own box: `lnSpc% * (winAscent + winDescent) *
+            // size` tall, stacked directly under the previous one, with
+            // the baseline one full unscaled winDescent above its bottom
+            // edge.
+            let line_h_emu = round_emu(
+                i128::from(lead_sz_emu)
+                    * i128::from(asc_pct1000 + desc_pct1000)
+                    * i128::from(paragraph.line_spacing_pct1000),
+                i128::from(100_000i64) * i128::from(100_000i64),
+            );
+            let descent_emu = round_emu(i128::from(lead_sz_emu) * i128::from(desc_pct1000), 100_000);
+            block_bottom_emu = block_bottom_emu.saturating_add(line_h_emu);
+            let baseline_emu = block_bottom_emu.saturating_sub(descent_emu);
+
+            let start_emu = insets.l.saturating_add(match paragraph.align {
+                AlignKind::Center => round_emu(i128::from(content_w_emu - line_w_emu), 2),
+                AlignKind::Right => content_w_emu - line_w_emu,
+                _ => 0,
+            });
+            for (run, sz_centipt, face, glyphs) in line {
+                out.push((
+                    id,
+                    GlyphRunPaint {
+                        line_index: line_no,
+                        sz_centipt,
+                        // The run's own direct `a:rPr/a:solidFill`
+                        // outranks the shape-wide `dsp:style/a:fontRef`
+                        // tier; absent, the shape's own resolved color
+                        // still applies (`crate::diagram::DiagramRun::
+                        // color`).
+                        color: run.color.map_or(text_color, resolved_color_to_rgba8),
+                        bold: run.bold,
+                        italic: run.italic,
+                        // The real matching weight/slant, already selected
+                        // above -- so `bold`/`italic` here are
+                        // descriptive, not a faux-bold/oblique
+                        // instruction (see `GlyphRunPaint::bold`'s own doc
+                        // comment).
+                        font_bytes: Some(face),
+                        underline: xenon_raster::backend::TextDecoration::None,
+                        strike: xenon_raster::backend::TextDecoration::None,
+                        baseline_shift_pct1000: 0,
+                        line_start_offset_emu: tx_dx.saturating_add(start_emu),
+                        // Solved backwards against THIS entry's own size,
+                        // so every entry of a heterogeneously sized line
+                        // evaluates to the identical baseline -- the same
+                        // reason `build_glyph_runs`'s own vertical-origin
+                        // pass solves it per entry rather than per line.
+                        line_top_offset_emu: tx_dy
+                            .saturating_add(baseline_emu)
+                            .saturating_sub((i64::from(line_no) + 1) * (i64::from(sz_centipt) * 127)),
+                        glyphs,
+                        // Synthetic SmartArt dsp text -- same "no a:rPr to
+                        // author a shadow with" posture as
+                        // table_cell_paint_additions's own identical
+                        // construction just above.
+                        shadow: None,
+                    },
+                ));
+            }
+            line_no = line_no.saturating_add(1);
         }
     }
 
