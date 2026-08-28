@@ -196,11 +196,26 @@ belongs to the still-open normative-FONT-A1 work, not to this slice.
 ## Consequences retired / still open
 
 - **Retired**: the fixture's dominant error. Verified against the real
-  PowerPoint export both on this branch (boxes → Hebrew letterforms at
-  the nominal 36pt layout) and merged with `fidelity/wordart-warp`
-  (letterforms at warp-filled size; the blur metric that regressed
-  3.561 → 4.637 when the warp landed drops below both numbers once the
-  glyphs are real — exact figures in this round's own verification log).
+  PowerPoint export both on this branch alone (boxes → Hebrew
+  letterforms at the nominal 36pt layout, lamed's ascender leftmost
+  matching the export) and merged with `fidelity/wordart-warp` via a
+  throwaway local merge (clean code merge; only the PROGRESS.md run
+  entries conflicted). Measured ladder, one identically-computed
+  Gaussian-blur (σ=2 grayscale, mean abs) diff score plus supporting
+  stats, all against the export at 907×605: master baseline blur 3.516
+  (ink bbox x[182..299] y[89..178], 2.514% pixels >20, mean abs 3.636);
+  warp-only blur **4.472** (bbox x[78..297] y[84..274] — reproducing
+  the warp round's own reported ink bbox exactly, so the baseline is
+  the genuine article; 3.476%, 4.923); warp+this-fix blur **3.604**
+  (bbox x[78..299] y[114..278], 2.619%, 3.880). The warp branch's
+  regression on this fixture is more than repaid; the residual diff is
+  the coverage face's own letterform design vs. whatever Hebrew face
+  PowerPoint's fallback picked, plus a vertical placement difference
+  (render ink starts y=114 vs. the export's y=75) that is warp
+  vertical-extent territory, not font territory. A Latin control
+  (`poi_alterman_security.pptx` slide 1) renders **byte-identical** to
+  master on this branch — the new tier is a proven no-op for covered
+  runs.
 - **Retired**: "the Noto coverage set is entirely absent" — every prior
   intake's still-open list carried it; it is now one script deep with a
   real routing seam to grow along.
