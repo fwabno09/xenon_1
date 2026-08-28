@@ -2953,13 +2953,17 @@ fn table_cell_paint_additions(
 /// `a:bodyPr@anchor`/insets and each paragraph's own `a:pPr@algn` --
 /// unlike table cells, whose text this function's sibling still paints
 /// flush to the top-left inset. Still one line per paragraph, never
-/// wrapped, shaped against [`CARLITO_REGULAR`]. Character color is
-/// `dsp.text_color`
-/// ([`crate::diagram::ResolvedDiagramShape::text_color`], the shape's
-/// own `dsp:style/a:fontRef` scheme color) when resolved, else plain
+/// wrapped, shaped against [`CARLITO_REGULAR`]. Character color is the
+/// run's **own** `a:rPr/a:solidFill`
+/// ([`crate::diagram::DiagramRun::color`]) when it authors one, else the
+/// shape-wide `dsp:style/a:fontRef` color
+/// ([`crate::diagram::ResolvedDiagramShape::text_color`]), else plain
 /// black — the same "resolved-or-honest-default" posture every other
 /// color in this function already has, not the flat black the v1 slice
-/// originally shipped.
+/// originally shipped, and the same run-beats-`a:fontRef` precedence
+/// [`crate::text::resolve_run_color_full`] applies to an ordinary
+/// `p:sp`. The fallback is per run, not per shape: a `dsp:txBody` may
+/// mix runs that author a color with runs that do not.
 ///
 /// A diagram whose frame never resolved a `p:xfrm` (absent from
 /// `scene`) contributes nothing — same skip as tables'.
@@ -3180,23 +3184,35 @@ fn diagram_shape_glyph_runs(
         // Shaped up front, because the line's own total advance width is
         // what the center/right arithmetic needs and it is only knowable
         // once every run of the line is shaped.
-        let shaped: Vec<(i32, Vec<xenon_layout::shape::ShapedGlyphEmu>)> = paragraph
+        let shaped: Vec<(i32, Rgba8, Vec<xenon_layout::shape::ShapedGlyphEmu>)> = paragraph
             .runs
             .iter()
             .map(|run| {
                 let sz_centipt = run.sz_centipt.unwrap_or(DEFAULT_SZ_CENTIPT);
+                // The run's own directly authored color outranks the
+                // shape's `dsp:style/a:fontRef` -- see
+                // `crate::diagram::DiagramRun::color`. Resolved per run
+                // rather than hoisted per shape because one `dsp:txBody`
+                // can legitimately mix both kinds of run.
+                let color = run.color.map_or(text_color, resolved_color_to_rgba8);
                 (
                     sz_centipt,
+                    color,
                     reshape_glyphs(&run.text, sz_centipt, CARLITO_REGULAR).unwrap_or_default(),
                 )
             })
             .collect();
         let line_w_emu: i64 = shaped
             .iter()
-            .flat_map(|(_, glyphs)| glyphs.iter())
+            .flat_map(|(_, _, glyphs)| glyphs.iter())
             .map(|g| g.x_advance)
             .sum();
         let lead_sz_centipt = shaped[0].0;
+        // The bullet mark takes its own paragraph's lead run color,
+        // which IS `text_color` whenever that run authors none -- so the
+        // layout-definition path, today's only producer of a diagram
+        // bullet, does not move a pixel.
+        let lead_color = shaped[0].1;
         let lead_sz_emu = i64::from(lead_sz_centipt) * 127;
         // This line's own box: `lnSpc% * (winAscent + winDescent) * size`
         // tall, stacked directly under the previous one, with the
@@ -3251,13 +3267,13 @@ fn diagram_shape_glyph_runs(
                 AlignKind::Right => avail_w_emu - line_w_emu,
                 _ => 0,
             });
-        for (sz_centipt, glyphs) in shaped {
+        for (sz_centipt, color, glyphs) in shaped {
             out.push((
                 id,
                 GlyphRunPaint {
                     line_index,
                     sz_centipt,
-                    color: text_color,
+                    color,
                     bold: false,
                     italic: false,
                     font_bytes: None,
@@ -3310,7 +3326,7 @@ fn diagram_shape_glyph_runs(
                     GlyphRunPaint {
                         line_index: bullet_line_index,
                         sz_centipt,
-                        color: text_color,
+                        color: lead_color,
                         bold: false,
                         italic: false,
                         font_bytes: None,

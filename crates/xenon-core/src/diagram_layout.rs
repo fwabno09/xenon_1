@@ -482,6 +482,7 @@ pub(crate) fn synthesize_diagram_shapes(
                     .runs
                     .iter()
                     .map(|r| DiagramRun {
+                        color: None,
                         text: r.text.clone(),
                         // A directly authored `a:rPr@sz` still wins: it is
                         // an explicit size, not something the layout's own
@@ -659,6 +660,10 @@ fn read_pres_tree(data_tree: &RawTree, layout_tree: &RawTree) -> Option<(Vec<Pre
                         t,
                         tx_align(layout_tree, &nodes[d].pres_name),
                         90_000,
+                        // A `dgm:t` run authors no `a:solidFill`; this
+                        // path's character color comes from the style
+                        // label's own `a:fontRef` instead, unchanged.
+                        None,
                     );
                     if !paras.iter().all(|p| p.runs.is_empty()) {
                         nodes[d].paragraphs = paras;
