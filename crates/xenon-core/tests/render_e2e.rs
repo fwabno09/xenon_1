@@ -11247,3 +11247,152 @@ fn table_grid_lines_take_their_colour_from_the_table_style_not_black() {
         "the rule between the rows is `lt1` (white) in this table's own          style; {dark} dark pixels between y={header_end} and y={body_start}          means the hardcoded black grid line is still being drawn"
     );
 }
+
+// ---------------------------------------------------------------------
+// WordArt preset text warps (`a:bodyPr/a:prstTxWarp`, `xenon_raster::
+// warp`) and picture-filled text runs (`a:rPr/a:blipFill`), this run --
+// the two halves of `lo_oox_tdf139618_WordArtBitmapFill.pptx`.
+// ---------------------------------------------------------------------
+
+/// `Test_Examples/pptx/lo_oox_tdf139618_WordArtBitmapFill.pptx` slide1's
+/// only shape (`cNvPr id="2" name="DeflateInflate"`): a 7200000x4320000
+/// EMU box whose `a:bodyPr` authors `<a:prstTxWarp
+/// prst="textDeflateInflate"><a:avLst><a:gd name="adj" fmla="val 24108"/>
+/// </a:avLst></a:prstTxWarp>`, holding two paragraphs ("Happy",
+/// "Birthday") whose runs are `sz="1400"` and fill their glyphs with
+/// `<a:blipFill>` on `rId2` rather than a colour (hand-verified against
+/// the raw slide1 XML).
+///
+/// **The exact confirmed real-file bug this closes**, in two parts.
+/// `a:prstTxWarp` was lifted and round-tripped but never painted, so the
+/// text laid out at its nominal 14pt: measured ink of **64x39 px**, in a
+/// box PowerPoint fills with **746x455**, about 1/200th of the area. And
+/// `a:rPr/a:blipFill` was never painted either, so what little ink there
+/// was came out solid black against a ground truth of pale candy
+/// sprinkles.
+///
+/// Every bound below is checked against PowerPoint's own export
+/// (`PPTX_PNG's/lo_oox_tdf139618_WordArtBitmapFill/slide1.png`, measured:
+/// ink bbox x[75..819] y[75..529], two bands split at rows 203/208) and
+/// is deliberately loose enough to survive the bundled font standing in
+/// for the fixture's own Arial Black -- Carlito's typographic metrics are
+/// not Arial Black's, and this test is about the warp and the fill, not
+/// about which face draws them. What the bounds are *not* loose enough to
+/// survive is the bug: a 64x39 blob at nominal size fails the very first
+/// assertion by a wide margin.
+#[test]
+fn real_world_wordart_deflate_inflate_fills_its_box_and_paints_its_runs_picture_fill() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_oox_tdf139618_WordArtBitmapFill.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = names
+        .iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("slide1 present");
+    let png_bytes = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert_eq!((w, h), (907, 605), "8640763x5759450 EMU at 96dpi");
+
+    let at = |x: u32, y: u32| {
+        let i = ((y * w + x) * 4) as usize;
+        (
+            u32::from(pixels[i]),
+            u32::from(pixels[i + 1]),
+            u32::from(pixels[i + 2]),
+        )
+    };
+    // "Ink" is anything meaningfully off the white slide background.
+    let is_ink = |x: u32, y: u32| {
+        let (r, g, b) = at(x, y);
+        r + g + b < 720
+    };
+
+    let (mut min_x, mut max_x, mut min_y, mut max_y, mut count) = (w, 0u32, h, 0u32, 0u32);
+    for y in 0..h {
+        for x in 0..w {
+            if is_ink(x, y) {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+                count += 1;
+            }
+        }
+    }
+
+    // 1. The warp scales the block to the shape box. The box is
+    //    x 75.6..831.5, y 75.6..529.1 px (a:off 720381,719725 +
+    //    a:ext 7200000x4320000, at 96dpi). Unwarped, every one of these
+    //    four bounds failed: the nominal-size ink sat in x[423..486]
+    //    y[86..124].
+    assert!(
+        min_x <= 140 && max_x >= 760,
+        "warped text must span the shape box horizontally (PowerPoint:          x[75..819]); got x[{min_x}..{max_x}]"
+    );
+    assert!(
+        min_y <= 120 && max_y >= 460,
+        "warped text must span the shape box vertically (PowerPoint:          y[75..529]); got y[{min_y}..{max_y}]"
+    );
+    assert!(
+        count > 20_000,
+        "PowerPoint paints 116796 ink px here and the unwarped render          painted 678; got {count}"
+    );
+
+    // 2. `textDeflateInflate` has exactly two text regions separated by
+    //    a gap, so the two paragraphs must come out as two bands with
+    //    clear slide background between them -- not one merged block.
+    //    Detected on the **row profile** (does this row carry ink
+    //    anywhere across the slide), not on a single column: a column
+    //    through the box centre also passes between letters and through
+    //    counters like the bowl of a "p", so it reports many small gaps
+    //    that have nothing to do with the region boundary.
+    let row_has_ink: Vec<bool> = (0..h)
+        .map(|y| (0..w).any(|x| is_ink(x, y)))
+        .collect();
+    let ink_rows: Vec<u32> = (min_y..=max_y).filter(|&y| row_has_ink[y as usize]).collect();
+    let (gap_top, gap_bottom) = ink_rows
+        .windows(2)
+        .map(|p| (p[0], p[1]))
+        .max_by_key(|(a, b)| b - a)
+        .expect("two paragraphs must leave at least one row boundary");
+    assert!(
+        gap_bottom - gap_top > 8,
+        "two paragraphs under textDeflateInflate must paint as two bands          with real background between them; widest row gap was only          {gap_top}..{gap_bottom}"
+    );
+    // PowerPoint splits at rows 203/208 here. The bundled font's own
+    // typographic extents move this, so the assertion is that the split
+    // lands in the box's own middle third -- decisively not the
+    // top-corner blob the unwarped render produced.
+    assert!(
+        (150..=300).contains(&gap_top),
+        "the dividing curve should cross the box in its middle third          (PowerPoint: last row of \"Happy\" ink is 203); got {gap_top}"
+    );
+
+    // 3. The runs' own `a:blipFill` is painted, so the glyphs carry the
+    //    media part's many-coloured sprinkles rather than one flat
+    //    colour. Before this run they painted solid black.
+    let mut distinct = std::collections::HashSet::new();
+    let mut near_black = 0u32;
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            if is_ink(x, y) {
+                let (r, g, b) = at(x, y);
+                distinct.insert((r / 32, g / 32, b / 32));
+                if r + g + b < 120 {
+                    near_black += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        distinct.len() > 40,
+        "picture-filled text must show the blip's own many colours; got          {} distinct coarse colours",
+        distinct.len()
+    );
+    assert!(
+        near_black * 20 < count,
+        "a picture fill must not paint the run's own fallback black:          {near_black} near-black px out of {count} ink px"
+    );
+}
