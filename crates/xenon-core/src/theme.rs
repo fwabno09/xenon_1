@@ -202,11 +202,19 @@
 //! wraps legacy `a:shade` in them, and skipping them silently turns a
 //! linear-light `a:shade` into a visibly wrong color (see
 //! `xenon_layout::color`'s module docs). A transform-child element
-//! outside those eleven (`a:satOff`, `a:hueOff`, `a:comp`, `a:gray`,
+//! outside those (`a:comp`, `a:gray`, `a:inv`,
 //! `a:red`/`a:redMod`/`a:redOff` and the green/blue equivalents â€” real
 //! ECMA-376 elements, just outside v0.1's documented math) is still
 //! silently skipped by [`color_transform_ops`], not diagnosed: a
 //! documented scope gap, not a parse failure.
+//!
+//! `a:hueOff`/`a:satOff` used to sit on that skipped list. They came off
+//! it because they are not a rarity: a SmartArt diagram gives each node
+//! its own colour by offsetting ONE theme slot, so on
+//! `poi_smartart-simple` two of three circles are `accent4` and what
+//! makes one of them mint green is `a:hueOff val="6533927"`, a 108.9
+//! degree rotation. Skipping it did not desaturate the colour slightly;
+//! it left the circle orange.
 
 use xenon_layout::color::{
     apply_color_transforms, ColorTransformOp, ResolvedColor, ResolvedGradientStop,
@@ -748,9 +756,9 @@ pub(crate) fn color_ref_in(text: &str) -> Option<FillRef> {
 /// Scan the inner content of one color element's exact byte span
 /// (`text[tag_start..tag_end]`, e.g. `<a:schemeClr val="accent1">
 /// <a:lumMod val="60000"/></a:schemeClr>`) for its direct transform-
-/// element children, in document order, mapping the nine LR-A2 op names
-/// to [`ColorTransformOp`]. A child element outside that documented nine
-/// (`a:satOff`, `a:hueOff`, `a:gamma`, â€¦) is skipped, not diagnosed â€” see
+/// element children, in document order, mapping the LR-A2 op names to
+/// [`ColorTransformOp`]. A child element outside that documented set
+/// (`a:comp`, `a:gray`, `a:red`, â€¦) is skipped, not diagnosed â€” see
 /// the module docs' scope note. Self-closing color elements (no
 /// children at all, e.g. `<a:srgbClr val="FF0000"/>`) return empty.
 fn color_transform_ops(text: &str, tag_start: usize, tag_end: usize) -> Vec<ColorTransformOp> {
@@ -803,7 +811,9 @@ fn color_transform_ops(text: &str, tag_start: usize, tag_end: usize) -> Vec<Colo
                 "lumMod" => Some(ColorTransformOp::LumMod(v)),
                 "lumOff" => Some(ColorTransformOp::LumOff(v)),
                 "satMod" => Some(ColorTransformOp::SatMod(v)),
+                "satOff" => Some(ColorTransformOp::SatOff(v)),
                 "hueMod" => Some(ColorTransformOp::HueMod(v)),
+                "hueOff" => Some(ColorTransformOp::HueOff(v)),
                 _ => None,
             };
             if let Some(op) = op {
@@ -880,7 +890,9 @@ pub(crate) fn color_transform_ops_from_children(
             b"lumMod" => Some(ColorTransformOp::LumMod(v)),
             b"lumOff" => Some(ColorTransformOp::LumOff(v)),
             b"satMod" => Some(ColorTransformOp::SatMod(v)),
+            b"satOff" => Some(ColorTransformOp::SatOff(v)),
             b"hueMod" => Some(ColorTransformOp::HueMod(v)),
+            b"hueOff" => Some(ColorTransformOp::HueOff(v)),
             _ => None,
         };
         if let Some(op) = op {
@@ -893,7 +905,7 @@ pub(crate) fn color_transform_ops_from_children(
 /// Resolve a [`FillColorRef`] base color to a concrete [`Rgb`] (scheme
 /// names go through [`resolve_scheme_color_name`]; `Srgb` is already
 /// concrete).
-fn resolve_fill_color_ref(
+pub(crate) fn resolve_fill_color_ref(
     base: &FillColorRef,
     clr_map: &ClrMap,
     scheme: &ColorScheme,
@@ -1223,6 +1235,83 @@ pub fn master_tx_style_solid_fill(
     let solid_fill_start = find_tag_start(def_rpr_text, "solidFill")?;
     let solid_fill_end = find_tag_close(def_rpr_text, solid_fill_start, "solidFill")?;
     color_ref_in(&def_rpr_text[solid_fill_start..solid_fill_end])
+}
+
+/// A bag-preserved `a:lstStyle`'s own `a:lvlNpPr/a:buClr` color at
+/// `level` — [`lst_style_level_solid_fill`]'s BULLET-color sibling, over
+/// the identical `a:lstStyle` -> `a:lvlNpPr` navigation but ending one
+/// element earlier: ECMA gives `a:buClr` its `EG_ColorChoice` child
+/// **directly**, with no `a:solidFill` wrapper of its own (unlike
+/// `a:defRPr`, whose color is always wrapped), so this scans the
+/// `a:buClr` span itself rather than a `a:solidFill` inside it.
+///
+/// Scoped to the level entry's own `a:buClr` span, never the whole level
+/// entry, precisely because the level entry usually ALSO carries a
+/// `a:defRPr/a:solidFill` — scanning wider would silently return the
+/// paragraph's own text color for every bullet, which is exactly the
+/// wrong answer whenever a deck colors its bullets differently from its
+/// text (the common case, and `poi_60810.pptx`'s own).
+///
+/// `None` at any missing step, never fabricated.
+#[must_use]
+pub fn lst_style_level_bullet_fill(body_bag: &UnknownBag, level: u8) -> Option<FillRef> {
+    let lst_style_bytes = body_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"lstStyle".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    let text = std::str::from_utf8(lst_style_bytes).ok()?;
+    let lvl_tag = lvl_ppr_tag_name(level);
+    let lvl_start = find_tag_start(text, &lvl_tag)?;
+    let lvl_end = find_tag_close(text, lvl_start, &lvl_tag)?;
+    let lvl_text = &text[lvl_start..lvl_end];
+    let bu_clr_start = find_tag_start(lvl_text, "buClr")?;
+    let bu_clr_end = find_tag_close(lvl_text, bu_clr_start, "buClr")?;
+    color_ref_in(&lvl_text[bu_clr_start..bu_clr_end])
+}
+
+/// [`lst_style_level_bullet_fill`]'s master `p:txStyles` tier —
+/// [`master_tx_style_solid_fill`]'s bullet-color sibling, with the same
+/// "the color child sits directly inside `a:buClr`" difference and the
+/// same deliberately narrow span.
+#[must_use]
+pub fn master_tx_style_bullet_fill(
+    master_tree: &RawTree,
+    ph_type: Option<&str>,
+    level: u8,
+) -> Option<FillRef> {
+    let text = std::str::from_utf8(master_tree.src()).ok()?;
+    let tx_styles_start = find_tag_start(text, "txStyles")?;
+    let tx_styles_end = find_tag_close(text, tx_styles_start, "txStyles")?;
+    let tx_styles_text = &text[tx_styles_start..tx_styles_end];
+    let style_tag = tx_style_tag_name(ph_type);
+    let style_start = find_tag_start(tx_styles_text, style_tag)?;
+    let style_end = find_tag_close(tx_styles_text, style_start, style_tag)?;
+    let style_text = &tx_styles_text[style_start..style_end];
+    let lvl_tag = lvl_ppr_tag_name(level);
+    let lvl_start = find_tag_start(style_text, &lvl_tag)?;
+    let lvl_end = find_tag_close(style_text, lvl_start, &lvl_tag)?;
+    let lvl_text = &style_text[lvl_start..lvl_end];
+    let bu_clr_start = find_tag_start(lvl_text, "buClr")?;
+    let bu_clr_end = find_tag_close(lvl_text, bu_clr_start, "buClr")?;
+    color_ref_in(&lvl_text[bu_clr_start..bu_clr_end])
+}
+
+/// [`lst_style_level_bullet_fill`]/[`master_tx_style_bullet_fill`]'s
+/// shared "base color + LR-A2 transform chain" tail — the bullet-color
+/// analog of [`resolve_lst_style_level_color`], taking an
+/// already-located [`FillRef`] so one function serves both tiers.
+#[must_use]
+pub fn resolve_fill_ref_color(
+    fill_ref: &FillRef,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedColor> {
+    let rgb = resolve_fill_color_ref(&fill_ref.base, clr_map, scheme)?;
+    Some(apply_color_transforms(
+        (rgb.r, rgb.g, rgb.b),
+        &fill_ref.transforms,
+    ))
 }
 
 /// Fully resolve [`master_tx_style_solid_fill`]'s own base color + LR-A2
@@ -2793,7 +2882,7 @@ pub struct ResolvedOuterShadow {
 /// comment for why the decomposition happens at the resolver, not the
 /// raster layer).
 #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-fn shadow_offset_emu(dist_emu: i64, dir_60000ths: i64) -> (i64, i64) {
+pub(crate) fn shadow_offset_emu(dist_emu: i64, dir_60000ths: i64) -> (i64, i64) {
     let theta_rad = (dir_60000ths as f64) / 60_000.0 * std::f64::consts::PI / 180.0;
     let dx = (dist_emu as f64) * theta_rad.cos();
     let dy = (dist_emu as f64) * theta_rad.sin();
@@ -3680,10 +3769,13 @@ pub struct BgTileInfo {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BgFillRect {
     /// `a:fillRect@l`, `ST_Percentage`/Pct1000 (`100_000` = 100%),
-    /// defaulting to `0` when absent, unparsable, or negative (`a:fillRect`'s
-    /// own `ST_Percentage` domain is non-negative, unlike `a:srcRect`'s
-    /// deliberately-signed decal insets -- see [`parse_fill_rect_from_span`]'s
-    /// own doc comment for the exact clamping this field goes through).
+    /// defaulting to `0` when absent or unparsable. **Signed**: a negative
+    /// value pushes the destination rect's left edge OUTSIDE the box being
+    /// filled, so the image scales up and is cropped by that edge instead
+    /// of being squeezed to fit within it -- see
+    /// [`parse_fill_rect_from_span`]'s own doc comment for why that case is
+    /// ordinary authored content rather than adversarial input, and for the
+    /// exact clamping this field goes through.
     pub l_pct1000: i32,
     /// `a:fillRect@t`, the same `l_pct1000` shape for the top edge.
     pub t_pct1000: i32,
@@ -3855,13 +3947,30 @@ pub fn bg_blip_fill_fill_rect(tree: &RawTree) -> Option<BgFillRect> {
 /// `<a:fillRect>` tag (or a missing attribute on one that is present)
 /// simply defaults that value to `0`, ECMA's own stated default.
 ///
+/// **A NEGATIVE inset is real, and is the common "fill, don't fit" case.**
+/// `a:fillRect`'s own `ST_Percentage` domain is signed, and a negative
+/// side means the destination rect extends OUTSIDE the box being filled:
+/// the image scales up past the edge and is cropped by it, rather than
+/// being squeezed to fit inside. This is how PowerPoint authors a
+/// background photo that fills the slide without letterboxing, and it is
+/// emphatically not adversarial input -- `Test_Examples/pptx/
+/// poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx` slide1 authors
+/// `<a:fillRect l="-18000" r="-18000"/>` on its own `p:bg` (a 136%-wide
+/// destination rect, centred), and this module's own
+/// `diagram.rs` fixture carries a Microsoft-authored `l="-25000"
+/// r="-25000"`. Flooring those to `0` painted the photo at 100% width
+/// instead of 136%: a horizontal squash of every pixel in the image,
+/// which no translation can correct (measured on that fixture --
+/// rescaling the squashed render horizontally about its centre bottoms
+/// out in a sharp spike at exactly 1.36x, mean abs error 21.30 -> 8.69,
+/// with 1.34x and 1.38x both still above 14).
+///
 /// **Clamping (REL-REQ-5: never a negative-size or panicking rect for any
 /// input, adversarial or authored)**: each of the four raw attribute
-/// values is independently clamped to `[0, 100_000]` first -- a negative
-/// percentage (syntactically legal on this attribute's own
-/// `ST_Percentage` type, but not a meaningful inset the way `a:srcRect`'s
-/// deliberately-signed decal insets are) floors to `0`, an over-100%
-/// value ceils to `100_000`. Then, independently per axis, a jointly
+/// values is independently clamped to `[-100_000, 100_000]` first, which
+/// bounds the destination rect at three times the filled box per axis
+/// (both sides fully negative) -- enough headroom for every authored
+/// value while still refusing an unbounded one. Then, independently per axis, a jointly
 /// degenerate pair -- `l + r >= 100_000` or `t + b >= 100_000`, each
 /// individually in-range but together leaving zero or negative width/
 /// height for the stretch destination rect -- resets *both* sides of
@@ -3879,7 +3988,7 @@ fn parse_fill_rect_from_span(text: &str) -> BgFillRect {
         extract_own_attr(text, rect_start, attr)
             .and_then(|s| s.parse::<i32>().ok())
             .unwrap_or(0)
-            .clamp(0, 100_000)
+            .clamp(-100_000, 100_000)
     };
     let (mut l, mut r) = (raw("l"), raw("r"));
     if l + r >= 100_000 {
@@ -4814,7 +4923,7 @@ fn parse_gs_lst(text: &str) -> Option<Vec<GradientStop>> {
     Some(stops)
 }
 
-fn parse_gs_lst_and_lin(text: &str) -> Option<(Vec<GradientStop>, i64)> {
+pub(crate) fn parse_gs_lst_and_lin(text: &str) -> Option<(Vec<GradientStop>, i64)> {
     let stops = parse_gs_lst(text)?;
     let lin_start = find_tag_start(text, "lin")?; // a:path: shape_path_grad_fill's own kind, not this function's
     let angle_60000ths: i64 = extract_own_attr(text, lin_start, "ang")
@@ -10959,20 +11068,26 @@ mod tests {
         assert_eq!(bg_blip_fill_fill_rect(&parse_bytes(&solid_xml)), None);
     }
 
-    /// A negative value floors to `0` and an out-of-range (`>100_000`)
-    /// value ceils to `100_000`, each independently -- `r`/`b` stay small
-    /// enough here that neither axis sum reaches the jointly-degenerate
-    /// `>= 100_000` threshold, isolating the plain per-attribute clamp
-    /// from the joint-pair reset the next test exercises. Note this also
-    /// implies a real structural fact worth spelling out: a lone side that
-    /// itself ceils to exactly `100_000` can *never* survive as `100_000`
-    /// once paired with any other, already-non-negative side on the same
-    /// axis (their sum is then trivially `>= 100_000`) -- so this test
-    /// deliberately keeps every raw value comfortably inside `(0,
-    /// 100_000)` after clamping, and the next test is what actually covers
-    /// the `>= 100_000` collapse.
+    /// A negative value is **preserved, not floored** -- it is a real,
+    /// meaningful outset (the destination rect extends past that edge, so
+    /// the image scales up and gets cropped rather than squeezed to fit),
+    /// and it is what PowerPoint writes for an ordinary
+    /// fill-the-slide background photo. Only the magnitude is bounded, to
+    /// `[-100_000, 100_000]` per side. `r`/`b` stay small enough here that
+    /// neither axis sum reaches the jointly-degenerate `>= 100_000`
+    /// threshold, isolating the plain per-attribute clamp from the
+    /// joint-pair reset the next test exercises.
+    ///
+    /// **This test previously asserted the opposite** (`l="-5000"` -> `0`),
+    /// on the stated but incorrect premise that `a:fillRect`'s domain is
+    /// non-negative and that real files never author one. Both halves were
+    /// wrong, and the green assertion is what kept
+    /// `poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx` slide1's
+    /// background photo squashed to 100% of the slide width instead of the
+    /// authored 136% -- see [`parse_fill_rect_from_span`]'s own doc
+    /// comment for the measurement.
     #[test]
-    fn bg_blip_fill_fill_rect_clamps_negative_and_out_of_range_percentages() {
+    fn bg_blip_fill_fill_rect_preserves_a_negative_outset_and_bounds_its_magnitude() {
         let xml = sld_with_bg(
             r#"<p:bg><p:bgPr><a:blipFill><a:blip r:embed="rId2"/>
                <a:stretch><a:fillRect l="-5000" r="30000" t="90000" b="-1"/></a:stretch>
@@ -10981,11 +11096,66 @@ mod tests {
         assert_eq!(
             bg_blip_fill_fill_rect(&parse_bytes(&xml)),
             Some(BgFillRect {
-                l_pct1000: 0, // negative floors to 0; l+r = 30_000, not degenerate
+                l_pct1000: -5_000, // negative PRESERVED; l+r = 25_000, not degenerate
                 t_pct1000: 90_000,
                 r_pct1000: 30_000,
-                b_pct1000: 0, // negative floors to 0; t+b = 90_000, not degenerate
+                b_pct1000: -1, // negative PRESERVED; t+b = 89_999, not degenerate
             })
+        );
+
+        // Magnitude bound, both directions, still applies.
+        let extreme = sld_with_bg(
+            r#"<p:bg><p:bgPr><a:blipFill><a:blip r:embed="rId2"/>
+               <a:stretch><a:fillRect l="-500000" r="500000" t="-2147483647" b="0"/></a:stretch>
+               </a:blipFill></p:bgPr></p:bg>"#,
+        );
+        assert_eq!(
+            bg_blip_fill_fill_rect(&parse_bytes(&extreme)),
+            Some(BgFillRect {
+                l_pct1000: -100_000,
+                t_pct1000: -100_000,
+                r_pct1000: 100_000,
+                b_pct1000: 0,
+            }),
+            "an out-of-range percentage is bounded to +/-100_000 per side, \
+             so the destination rect can never exceed three times the box \
+             it fills on either axis"
+        );
+    }
+
+    /// The real fixture, read verbatim:
+    /// `Test_Examples/pptx/poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx`
+    /// slide1 authors `<a:fillRect l="-18000" r="-18000"/>` on its own
+    /// `p:bg` (confirmed by direct inspection of that part's raw XML, not
+    /// assumed), with `t`/`b` genuinely absent. Both sides negative and
+    /// equal is the canonical "scale the photo to 136% of the slide width,
+    /// centred, and let the slide edges crop it" authoring.
+    #[test]
+    fn bg_blip_fill_fill_rect_reads_the_real_geomlec1_fixtures_own_symmetric_negative_outset() {
+        let xml = sld_with_bg(
+            r#"<p:bg><p:bgPr><a:blipFill dpi="0" rotWithShape="1">
+               <a:blip r:embed="rId2" cstate="print"><a:lum/></a:blip><a:srcRect/>
+               <a:stretch><a:fillRect l="-18000" r="-18000"/></a:stretch>
+               </a:blipFill><a:effectLst/></p:bgPr></p:bg>"#,
+        );
+        let got = bg_blip_fill_fill_rect(&parse_bytes(&xml)).expect("a blip-filled bg");
+        assert_eq!(
+            got,
+            BgFillRect {
+                l_pct1000: -18_000,
+                t_pct1000: 0,
+                r_pct1000: 0 - 18_000,
+                b_pct1000: 0,
+            }
+        );
+        // The destination rect this describes, as a fraction of slide width.
+        let width_fraction =
+            1.0 - (f64::from(got.l_pct1000) + f64::from(got.r_pct1000)) / 100_000.0;
+        assert!(
+            (width_fraction - 1.36).abs() < 1e-9,
+            "the authored outset must describe a 136%-wide destination \
+             rect, the exact horizontal scale measured against PowerPoint's \
+             own render of this slide: {width_fraction}"
         );
     }
 

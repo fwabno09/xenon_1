@@ -2,11 +2,21 @@
 //! as a pure function: base sRGB color + an ordered chain of transform
 //! ops -> a final `ResolvedColor` (RGB + alpha, 8 bits per channel).
 //!
-//! **Scope of this module**: the *math* only (LR-A2's nine documented
+//! **Scope of this module**: the *math* only (LR-A2's documented
 //! transform ops: `alpha`/`alphaMod`/`alphaOff`, `tint`/`shade`,
-//! `lumMod`/`lumOff`, `satMod`, `hueMod`, plus `a:gamma`/`a:invGamma` --
-//! see the `shade` note below for why those two are implemented even
-//! though B.7 does not enumerate them). Resolving *which* base color a
+//! `lumMod`/`lumOff`, `satMod`/`satOff`, `hueMod`/`hueOff`, plus
+//! `a:gamma`/`a:invGamma` -- see the `shade` note below for why those two
+//! are implemented even though B.7 does not enumerate them. `satOff` and
+//! `hueOff` were added last, for SmartArt: a diagram varies its nodes'
+//! colours by offsetting one theme slot, so those two ops are the whole
+//! difference between an orange circle and a green one).
+//!
+//! **Watch the units**: `a:hueOff@val` is `ST_Angle` (60000ths of a
+//! degree) while every other `*Off`/`*Mod` op is `ST_Percentage` (1000ths
+//! of a percent). They sit side by side as sibling elements on the same
+//! parent and look interchangeable; they are not.
+//!
+//! Resolving *which* base color a
 //! `schemeClr`/`sysClr`/`prstClr` reference names (theme lookup, `clrMap`
 //! indirection, `lastClr`/preset tables) is a different concern this
 //! module does not own; callers resolve the base color to a plain
@@ -400,8 +410,20 @@ pub enum ColorTransformOp {
     LumOff(i64),
     /// `a:satMod@val` -- multiply HSL saturation over gamma RGB.
     SatMod(i64),
+    /// `a:satOff@val` -- add to HSL saturation over gamma RGB (`ST_Percentage`,
+    /// 1000ths of a percent, signed, clamped) -- [`ColorTransformOp::LumOff`]'s
+    /// exact sibling one channel over.
+    SatOff(i64),
     /// `a:hueMod@val` -- multiply HSL hue over gamma RGB (mod 360deg).
     HueMod(i64),
+    /// `a:hueOff@val` -- ROTATE HSL hue over gamma RGB (mod 360deg).
+    ///
+    /// Note the unit, which is not the one its `Off` siblings use:
+    /// ECMA-376 20.1.2.3.19 types `@val` as `ST_Angle`, 60000ths of a
+    /// degree, where `a:lumOff`/`a:satOff` are `ST_Percentage`. Reading it
+    /// as a percentage would turn SmartArt's routine `hueOff="6533927"`
+    /// into a 65-fold nonsense instead of the 108.9 degree rotation it is.
+    HueOff(i64),
 }
 
 /// A fully resolved color: 8-bit sRGB + 8-bit alpha (straight, not
@@ -527,9 +549,20 @@ pub fn apply_color_transforms(base: (u8, u8, u8), ops: &[ColorTransformOp]) -> R
                 let s2 = clamp_fx(round_emu(i128::from(s) * i128::from(v), 100_000));
                 (r, g, b) = hsl_to_rgb(h, s2, l);
             }
+            ColorTransformOp::SatOff(v) => {
+                let (h, s, l) = rgb_to_hsl(r, g, b);
+                let s2 = clamp_fx(s + pct_to_fx(v));
+                (r, g, b) = hsl_to_rgb(h, s2, l);
+            }
             ColorTransformOp::HueMod(v) => {
                 let (h, s, l) = rgb_to_hsl(r, g, b);
                 let h2 = round_emu(i128::from(h) * i128::from(v), 100_000).rem_euclid(DEG360_MILLI);
+                (r, g, b) = hsl_to_rgb(h2, s, l);
+            }
+            ColorTransformOp::HueOff(v) => {
+                let (h, s, l) = rgb_to_hsl(r, g, b);
+                // `@val` is 60000ths of a degree; `h` is milli-degrees.
+                let h2 = (h + round_emu(i128::from(v), 60)).rem_euclid(DEG360_MILLI);
                 (r, g, b) = hsl_to_rgb(h2, s, l);
             }
         }
@@ -1083,6 +1116,59 @@ mod tests {
             ],
         );
         assert_eq!(c.a, 255, "clamped to fully opaque");
+    }
+
+    /// `poi_smartart-simple.pptx`'s third circle, resolved end to end:
+    /// theme `accent4` = `FFC000` carrying the exact `a:hueOff`/`a:satOff`/
+    /// `a:lumOff`/`a:alpha` chain its `ppt/diagrams/drawing1.xml` authors.
+    ///
+    /// This is pinned against PowerPoint's own pixel, not against this
+    /// implementation: composited over the white slide, `(63,225,155)` at
+    /// alpha 128 gives `(159,240,205)`, and that is byte-for-byte what
+    /// PowerPoint's PNG export has at that pixel. The value was also
+    /// derived independently (float HSL, outside this crate) before the
+    /// code was run, and agreed on all three channels.
+    ///
+    /// The unit is the trap. `a:hueOff` is `ST_Angle` -- 60000ths of a
+    /// degree -- while `a:lumOff`/`a:satOff` beside it are `ST_Percentage`.
+    /// `6533927` is a 108.9-degree rotation, which is what turns this
+    /// orange into PowerPoint's mint green. Read as a percentage it would
+    /// be 65x, and the assertion below would land nowhere near green.
+    #[test]
+    fn hue_off_rotates_hue_by_an_angle_not_a_percentage() {
+        let c = apply_color_transforms(
+            (0xFF, 0xC0, 0x00),
+            &[
+                ColorTransformOp::HueOff(6_533_927),
+                ColorTransformOp::SatOff(-27_185),
+                ColorTransformOp::LumOff(6_405),
+                ColorTransformOp::Alpha(50_004),
+            ],
+        );
+        assert_eq!((c.r, c.g, c.b, c.a), (63, 225, 155, 128));
+        assert!(
+            c.g > c.r && c.g > c.b,
+            "green must dominate: an orange rotated 108.9 degrees is green"
+        );
+    }
+
+    #[test]
+    fn sat_off_is_lum_offs_sibling_one_channel_over() {
+        // Fully saturated red, saturation pulled down 50 percentage
+        // points: hue and lightness unchanged, so it desaturates toward
+        // mid grey rather than darkening or shifting hue.
+        let c = apply_color_transforms((255, 0, 0), &[ColorTransformOp::SatOff(-50_000)]);
+        assert!(c.r > c.g && c.g == c.b, "still red-hued, still neutral G=B");
+        assert!(
+            c.g > 0 && c.r < 255,
+            "desaturated: the channels have moved toward each other"
+        );
+        // A positive offset on an already-saturated colour is a no-op
+        // (clamped), not an overflow.
+        assert_eq!(
+            apply_color_transforms((255, 0, 0), &[ColorTransformOp::SatOff(50_000)]),
+            apply_color_transforms((255, 0, 0), &[]),
+        );
     }
 
     #[test]

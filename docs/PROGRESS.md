@@ -96,6 +96,161 @@
   re-measurement. **No new functionality** — every feature was already
   built and individually verified against real PowerPoint on its own
   branch; this run only combines them correctly.
+- **Hundred-sixty-second run** (branch `fleet/group1`): how much of the
+  corpus's remaining error is font-substitution floor. Read-only
+  measurement, no code changed. **The headline: the substitution table
+  contains two regimes, not one, and only one of them is a floor.**
+
+  **The engine's own doc calls all six mapped names metric-compatible
+  clones. Measured, one of them is not.** Advance of the same string at
+  48px, real face vs the face this engine substitutes for it:
+
+  | authored | substituted with | delta | |
+  |---|---|---|---|
+  | `Calibri` | Carlito | **+0.00%** | METRIC |
+  | `Times New Roman` | Tinos | **+0.00%** | METRIC |
+  | `Courier New` | Cousine | **+0.00%** | METRIC |
+  | `Cambria` | Caladea | **-3.70%** | **NOT metric** |
+  | `Arial` (falls through) | Carlito | **-8.09%** | NOT metric |
+
+  Calibri/Carlito holds at `+0.00%` on all five probe strings including
+  the deliberately extreme kern-free ones (`iiii…` and `MMMM…`), so it is
+  metric-compatible **per glyph**, not merely on average.
+  Cambria/Caladea is not: `0.00%` on `iiii…` but **+10.26%** on `MMMM…`
+  and `-3.2%..-3.9%` on prose. Individual advances differ and only
+  approximately cancel across ordinary text. Worth knowing before anyone
+  attributes a Cambria fixture's error to an irreducible floor.
+
+  **Census over every ground-truth deck** (`fleet/font_census.py`; 117
+  decks, all resolved to a file, **0 unresolved, 0 unreadable parts, 0
+  completeness mismatches** — classified count equals the raw
+  `typeface="` count in every part):
+
+  | `<a:latin>` references | count |
+  |---|---|
+  | metric-compatible | 1161 (66.8%) |
+  | non-metric | 557 (32.1%) |
+  | empty (→ Carlito) | 19 |
+
+  **112 of 117 GT decks (95.7%) carry at least one non-metric
+  `<a:latin>`.** `Arial` alone accounts for 795 references corpus-wide.
+
+  **Classifying by enclosing element was load-bearing, not ceremony.** A
+  first pass counting typeface names wherever they appeared made **100%**
+  of decks look non-metric, on the strength of `Estrangelo Edessa`,
+  `Nyala`, `Vrinda`, `Shruti` and friends — which are the theme's
+  `<a:font script="…">` **per-script fallback list** (2048 references)
+  and never render this corpus's Latin runs. Restricted to `<a:latin>`,
+  the element that actually selects the Latin face, the figure is 95.7%
+  and the reference split is the table above.
+
+  **What each regime costs:**
+  - **Metric substitution is a true floor.** Identical advances mean text
+    sets to the same width and lands in the same place; only the outlines
+    differ. That shows up exactly as run 161 measured — unchanged peak
+    coverage, ~10% extra ink confined to glyph edges. On an all-Calibri
+    text fixture it is the *entire* remaining error: `gslides_068` scores
+    6.24 with meanabs 1.497 (**0.59% mean pixel difference**), and this
+    lane's mean is **0.338%**. **This lane is essentially at its
+    architectural floor.**
+  - **Non-metric substitution is not a floor, it is a deferred asset.**
+    An 8% advance error re-wraps lines and moves every subsequent glyph,
+    which moves ink wholesale rather than at the edges. `fonts.rs`
+    already documents why `Arial` is not mapped to Arimo — Arimo ships
+    only as a variable font (`Arimo[wght].ttf`) and this engine has no
+    axis-instancing — so the direction is known. **What is new here is
+    the size: 795 references, 112 of 117 decks touched, −8.09% per
+    affected run.**
+
+  **What I did not measure, stated plainly.** I did not produce a
+  corpus-wide mean with the substitution component separated out. Doing
+  that honestly needs every lane's fixtures scored on `fleet/integration`
+  rather than on my own branch, and I did not have the budget to render
+  and rank the full corpus this run. The census and the per-regime costs
+  above are measured; a single "X% of corpus error is substitution"
+  number is **not**, and I am not going to estimate one from the parts.
+
+  **Plausibility bound, as asked.** This method cannot explain a fixture
+  like `poi_chart-picture-bg` at score 243: that renders a blank white
+  slide, so its coverage is ~0 and there are no matching peaks for the
+  discriminator to compare. Substitution residual requires text present
+  and peaks agreeing. Anything scoring in the tens or hundreds is a
+  different failure and must not be attributed here.
+
+- **Hundred-sixty-first run** (branch `fleet/group1`): investigated the
+  text-rasterisation question standing behind the top ten fixtures of
+  this lane. **It is not a defect, and it is not rasterisation** — it is
+  the documented single-bundled-font substitution. No code changed.
+
+  **The four candidate mechanisms are all refuted by one measurement.**
+  The brief proposed coverage-to-alpha gamma, coverage-quantisation
+  rounding, stem darkening, or a half-pixel raster-grid offset — all of
+  which change how full coverage maps to a pixel value. On a
+  **verified-aligned** window of `gslides_068_mixed_alignment_17sl`
+  (line 3, columns 58..91, where glyph clusters match with width delta
+  0/0/-1), **the peak coverage is identical on both sides: 0.8667**.
+  Same text colour, same full-coverage value, same mapping. Every one of
+  those four mechanisms would have moved that number.
+
+  What differs is the *shape of the ramp*, not its top:
+
+  | GT class | px | GT mean | ours | delta |
+  |---|---|---|---|---|
+  | dark (0.75-0.95) | 134 | 0.8563 | 0.6763 | **-0.1800** |
+  | empty | 597 | 0.0007 | 0.0664 | **+0.0657** |
+
+  **100% of the excess ink sits in partial and empty pixels** while
+  GT-dark pixels lose ink. Mass ratio 1.106 on that window. That is an
+  outline-shape difference, not a tone-mapping one.
+
+  **Root cause: we are not rendering the same typeface.** The deck's
+  theme minor font is **Calibri**, it embeds no font, and this engine
+  bundles **Carlito** as SPEC-16 FONT-REQ-1's Calibri substitute. Carlito
+  is genuinely *metric-compatible* — measured directly, its total advance
+  for that line is **identical to Calibri's at 24/32/48/96 px**
+  (443.00/586.00/875.00/1755.00, `+0.000%` at every size) — so the
+  widths match by design while the **outlines differ**. Different curves
+  at identical advances is precisely a partial-coverage/edge-weight
+  difference with an unchanged peak, which is exactly what was measured.
+
+  **This is irreducible under FONT-REQ-1.** No change to the rasteriser
+  can close it; only rendering real Calibri could, and the single-bundled-
+  font scope puts that out of scope by design. **The top ten fixtures of
+  this lane are correct renders of the right text in a deliberately
+  substituted face.**
+
+  Residual not explained by the typeface: our line 3 spans 528px against
+  PowerPoint's 531 (0.56%), and the cross-correlation offset grows along
+  the line rather than staying constant. **Not metrics** — the advance
+  measurement above rules that out — so it is shaping/kerning or
+  sub-pixel pen placement. Small, separable, and worth its own ticket if
+  anyone wants the last 0.3%; it is not what makes these fixtures score
+  what they do.
+
+  **Two of my own measurements this run were wrong, and both are recorded
+  rather than quietly dropped:**
+  1. **A whole-image coverage histogram reported "our glyph cores are
+     lighter" — an artifact.** It compared pixels at identical
+     coordinates while the two renders drift apart along a line, so it
+     was largely comparing a dark GT pixel against our neighbouring gap.
+     Restricting to a window whose glyph clusters provably align reversed
+     the reading. **A per-pixel comparison is only meaningful where
+     alignment is established first.**
+  2. **A per-glyph re-alignment intended to separate drift from spread
+     lowered coverage (64.04% → 60.21%)**, which is impossible if it were
+     doing what I intended. Cluster correspondence breaks down after the
+     first few glyphs, so it was aligning mismatched pairs. Discarded, not
+     reported as a result.
+
+  **Liveness probe, corrected twice and now settled.** `xenon render
+  --help` exits 3; so does `xenon render`; so does `xenon --version`.
+  Only `xenon --help` exits 0. The standing rule applies to the guard
+  itself: **the exit code is the unreliable part, not the execution** — a
+  Defender-locked binary fails to *execute*, while a healthy one runs and
+  exits 3 with its own usage text. Probe the output:
+
+      xenon.exe render 2>&1 | grep -q "usage:" && echo ALIVE || echo LOCKED
+
 - **Hundred-sixtieth run** (branch `fleet/group1`): **closed the one hole
   the `path_gradient` pass could not reach by adding a branch**, and
   re-ranked the lane on the current metric — **which finds no defect left

@@ -124,3 +124,86 @@ fn real_smartart_fixture_paints_the_embedded_dsp_rects() {
          never a blanket fill of the whole frame"
     );
 }
+
+/// PowerPoint's own 960x720 export of `lo_sd_bnc862510_5.pptx` at the
+/// three sample points below, read out of that PNG -- **not** captured
+/// from this engine's output, so this test can fail rather than only
+/// ever certifying whatever we happen to paint.
+const PPT_PANEL_INTERIOR: u8 = 247;
+
+/// A diagram shape's `a:outerShdw` is a real drop shadow, and a
+/// translucent shape shows its own shadow *through* its fill.
+///
+/// `Test_Examples/pptx/lo_sd_bnc862510_5.pptx` slide 1 is one
+/// `p:graphicFrame` -> `ppt/diagrams/drawing1.xml`, two `dsp:sp`: a
+/// `pie` and, over it, a `rect` at `a:off (1016000, 0)` `a:ext
+/// 5407508x2032000`, whose `dsp:spPr` authors
+///
+/// ```text
+/// <a:solidFill><a:schemeClr val="lt1"><a:alpha val="90000"/> ...
+/// <a:effectLst><a:outerShdw blurRad="40000" dist="23000" dir="5400000"
+///   rotWithShape="0"><a:srgbClr val="000000"><a:alpha val="35000"/>
+/// ```
+///
+/// with `theme1.xml`'s `a:lt1` = `sysClr window lastClr="FFFFFF"`. So the
+/// panel is *white at 90% opacity* over a 35%-black shadow of its own
+/// silhouette, and PowerPoint's export reads 247 across the panel's whole
+/// interior -- not 255. Before diagram shapes carried their `a:outerShdw`
+/// the interior painted a flat 255 and the shadow band outside the panel
+/// was absent entirely, worth 1.19 of this fixture's `blur_abs`.
+///
+/// Sample-point derivation (all EMU, scale 1.0 = 9525 EMU/px):
+/// - frame `p:xfrm` off (740780, 1397000) ext 6423508x2032000 ->
+///   device x 77.8..752.1, y 146.7..360.0 px;
+/// - the panel `dsp:sp` starts at frame + 1016000 EMU -> x 184.4 px, and
+///   runs to the frame's own right edge, full frame height;
+/// - (700, 330) and (700, 170) are both well inside that box, clear of
+///   the `dsp:txXfrm` text on the left half and >20px from every edge, so
+///   neither samples a glyph, the `accent3` outline, or the blur ramp;
+/// - (600, 420) is 60px BELOW the panel's bottom edge -- far outside
+///   `dist` 23000 EMU (2.4px) plus `blurRad` 40000 EMU (4.2px), so it
+///   pins that the shadow stays local instead of washing the slide.
+#[test]
+fn a_translucent_diagram_panel_shows_its_own_outer_shadow_through_its_fill() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_bnc862510_5.pptx") else {
+        return;
+    };
+    let package =
+        Package::open(&bytes, &OpcLimits::default(), &XmlLimits::default()).expect("opens");
+    let names = slide_part_names(&package);
+    let png_bytes = render_slide_png_with_theme(&bytes, &names[0], SCALE_FX_ONE).expect("renders");
+    let (width, height, pixels) = decode_png(&png_bytes);
+    assert_eq!(
+        (width, height),
+        (960, 720),
+        "the declared 9144000x6858000 EMU slide at 9525 EMU/px"
+    );
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * width + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+
+    for (x, y) in [(700u32, 330u32), (700, 170)] {
+        let got = px(x, y);
+        assert_eq!(
+            got,
+            [
+                PPT_PANEL_INTERIOR,
+                PPT_PANEL_INTERIOR,
+                PPT_PANEL_INTERIOR,
+                255
+            ],
+            "({x}, {y}) is inside a 90%-opaque `lt1` panel that casts a \
+             35%-black `a:outerShdw`: PowerPoint's own export reads \
+             {PPT_PANEL_INTERIOR} there, because the shadow shows through \
+             the fill. A flat 255 here means the diagram shape's \
+             `a:effectLst` was dropped again"
+        );
+    }
+    assert_eq!(
+        px(600, 420),
+        WHITE,
+        "60px below the panel: `dist` 23000 + `blurRad` 40000 EMU is \
+         under 7px, so the shadow must not reach here"
+    );
+}

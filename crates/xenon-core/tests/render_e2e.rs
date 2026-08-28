@@ -699,11 +699,22 @@ fn table_cell_paint_additions_for_test(
     (shapes, strokes, glyph_runs)
 }
 
-/// Mirrors `xenon_core::render::diagram_paint_additions` (private to that
-/// crate) exactly -- [`table_cell_paint_additions_for_test`]'s own doc
-/// comment has the full "why this needs to exist at all" account; this is
-/// its SmartArt-diagram sibling, applied to a diagram's own pre-laid-out
-/// `dsp:sp` shapes instead of a table's derived cell grid.
+/// Delegates straight to `xenon_core::render::diagram_paint_additions`.
+///
+/// This used to be a hand-written mirror of that function, so a test
+/// rendering a slide that happens to contain a SmartArt diagram would
+/// produce the same bytes `render_slide_png_with_theme` does
+/// ([`table_cell_paint_additions_for_test`]'s own doc comment has the
+/// full "why this needs to exist at all" account).
+///
+/// The mirror is gone because it does not work: it went stale twice --
+/// once when `dsp:sp` shapes gained gradient fills, once when their text
+/// gained `dsp:txXfrm` placement and wrapping -- and each time the tests
+/// kept passing while validating a render production no longer emits.
+/// That is the exact divergence the mirror existed to prevent. The
+/// production function now carries a `#[doc(hidden)] pub` test seam, and
+/// this wrapper survives only to keep the three call sites reading the
+/// same as their table sibling.
 fn diagram_paint_additions_for_test(
     diagrams: &[(ObjectId, Vec<xenon_core::diagram::ResolvedDiagramShape>)],
     scene: &xenon_layout::scene::ResolvedScene,
@@ -5589,7 +5600,7 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
     // core-level types, not the raster backend's own paint-ready structs,
     // so a bare `&resolved.shadows` would not type-check against the real
     // production entry point's own call below.
-    let shadows: Vec<(ObjectId, xenon_raster::backend::ShadowPaint)> = resolved
+    let mut shadows: Vec<(ObjectId, xenon_raster::backend::ShadowPaint)> = resolved
         .shadows
         .iter()
         .map(|&(id, sh)| {
@@ -5645,12 +5656,27 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
         table_cell_paint_additions_for_test(&resolved.tables, &resolved.scene);
     resolved.scene.shapes.extend(table_shapes);
     strokes.extend(table_strokes);
-    let (dsp_shapes, dsp_fills, dsp_strokes, dsp_kinds, dsp_glyph_runs, dsp_images) =
-        diagram_paint_additions_for_test(&resolved.diagrams, &resolved.scene);
+    let (
+        dsp_shapes,
+        dsp_fills,
+        dsp_strokes,
+        dsp_kinds,
+        dsp_glyph_runs,
+        dsp_images,
+        dsp_gradients,
+        dsp_shadows,
+    ) = diagram_paint_additions_for_test(&resolved.diagrams, &resolved.scene);
     resolved.scene.shapes.extend(dsp_shapes);
     fills.extend(dsp_fills);
     strokes.extend(dsp_strokes);
     kinds.extend(dsp_kinds);
+    // A `dsp:sp`'s own `a:gradFill` -- extended into the same `gradients`
+    // table every other gradient source populates, mirroring production's
+    // own `gradients.extend(dsp_gradients)`. The hand-written mirror this
+    // helper replaced silently returned no gradients at all, so any test
+    // rendering a gradient-bearing diagram was comparing against a render
+    // production does not produce.
+    resolved.gradients.extend(dsp_gradients);
     // A `dsp:sp`'s own `a:blipFill` -- extended into the same
     // `resolved.images` field every other picture source already
     // populates, mirroring production's own `images.extend(dsp_images)`
@@ -5659,6 +5685,12 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
     // even for a fixture unrelated to blipFill: an empty `dsp_images`
     // here is a no-op extend).
     resolved.images.extend(dsp_images);
+    // A `dsp:sp`'s own `a:outerShdw` -- extended into the same `shadows`
+    // table above, mirroring production's own `shadows.extend(dsp_shadows)`.
+    // Without it a diagram slide's panels would render here with no drop
+    // shadow while `render_slide_png_with_theme` paints one, which is
+    // exactly the silent divergence this helper's doc comment describes.
+    shadows.extend(dsp_shadows);
 
     // The exact same `(shape_id, paragraph_index)` grouping + per-group
     // wrap decision `xenon_core::render::build_glyph_runs` performs
@@ -6182,7 +6214,7 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
     // core-level types, not the raster backend's own paint-ready structs,
     // so a bare `&resolved.shadows` would not type-check against the real
     // production entry point's own call below.
-    let shadows: Vec<(ObjectId, xenon_raster::backend::ShadowPaint)> = resolved
+    let mut shadows: Vec<(ObjectId, xenon_raster::backend::ShadowPaint)> = resolved
         .shadows
         .iter()
         .map(|&(id, sh)| {
@@ -6238,12 +6270,27 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
         table_cell_paint_additions_for_test(&resolved.tables, &resolved.scene);
     resolved.scene.shapes.extend(table_shapes);
     strokes.extend(table_strokes);
-    let (dsp_shapes, dsp_fills, dsp_strokes, dsp_kinds, dsp_glyph_runs, dsp_images) =
-        diagram_paint_additions_for_test(&resolved.diagrams, &resolved.scene);
+    let (
+        dsp_shapes,
+        dsp_fills,
+        dsp_strokes,
+        dsp_kinds,
+        dsp_glyph_runs,
+        dsp_images,
+        dsp_gradients,
+        dsp_shadows,
+    ) = diagram_paint_additions_for_test(&resolved.diagrams, &resolved.scene);
     resolved.scene.shapes.extend(dsp_shapes);
     fills.extend(dsp_fills);
     strokes.extend(dsp_strokes);
     kinds.extend(dsp_kinds);
+    // A `dsp:sp`'s own `a:gradFill` -- extended into the same `gradients`
+    // table every other gradient source populates, mirroring production's
+    // own `gradients.extend(dsp_gradients)`. The hand-written mirror this
+    // helper replaced silently returned no gradients at all, so any test
+    // rendering a gradient-bearing diagram was comparing against a render
+    // production does not produce.
+    resolved.gradients.extend(dsp_gradients);
     // A `dsp:sp`'s own `a:blipFill` -- extended into the same
     // `resolved.images` field every other picture source already
     // populates, mirroring production's own `images.extend(dsp_images)`
@@ -6252,6 +6299,12 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
     // even for a fixture unrelated to blipFill: an empty `dsp_images`
     // here is a no-op extend).
     resolved.images.extend(dsp_images);
+    // A `dsp:sp`'s own `a:outerShdw` -- extended into the same `shadows`
+    // table above, mirroring production's own `shadows.extend(dsp_shadows)`.
+    // Without it a diagram slide's panels would render here with no drop
+    // shadow while `render_slide_png_with_theme` paints one, which is
+    // exactly the silent divergence this helper's doc comment describes.
+    shadows.extend(dsp_shadows);
 
     // Same manual `(shape_id, paragraph_index, run_index)` join as the bold
     // test's own `glyph_runs_with` (`text_run_to_glyph_run` is private to
@@ -7248,7 +7301,7 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
     // core-level types, not the raster backend's own paint-ready structs,
     // so a bare `&resolved.shadows` would not type-check against the real
     // production entry point's own call below.
-    let shadows: Vec<(ObjectId, xenon_raster::backend::ShadowPaint)> = resolved
+    let mut shadows: Vec<(ObjectId, xenon_raster::backend::ShadowPaint)> = resolved
         .shadows
         .iter()
         .map(|&(id, sh)| {
@@ -7304,12 +7357,27 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
         table_cell_paint_additions_for_test(&resolved.tables, &resolved.scene);
     resolved.scene.shapes.extend(table_shapes);
     strokes.extend(table_strokes);
-    let (dsp_shapes, dsp_fills, dsp_strokes, dsp_kinds, dsp_glyph_runs, dsp_images) =
-        diagram_paint_additions_for_test(&resolved.diagrams, &resolved.scene);
+    let (
+        dsp_shapes,
+        dsp_fills,
+        dsp_strokes,
+        dsp_kinds,
+        dsp_glyph_runs,
+        dsp_images,
+        dsp_gradients,
+        dsp_shadows,
+    ) = diagram_paint_additions_for_test(&resolved.diagrams, &resolved.scene);
     resolved.scene.shapes.extend(dsp_shapes);
     fills.extend(dsp_fills);
     strokes.extend(dsp_strokes);
     kinds.extend(dsp_kinds);
+    // A `dsp:sp`'s own `a:gradFill` -- extended into the same `gradients`
+    // table every other gradient source populates, mirroring production's
+    // own `gradients.extend(dsp_gradients)`. The hand-written mirror this
+    // helper replaced silently returned no gradients at all, so any test
+    // rendering a gradient-bearing diagram was comparing against a render
+    // production does not produce.
+    resolved.gradients.extend(dsp_gradients);
     // A `dsp:sp`'s own `a:blipFill` -- extended into the same
     // `resolved.images` field every other picture source already
     // populates, mirroring production's own `images.extend(dsp_images)`
@@ -7318,6 +7386,12 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
     // even for a fixture unrelated to blipFill: an empty `dsp_images`
     // here is a no-op extend).
     resolved.images.extend(dsp_images);
+    // A `dsp:sp`'s own `a:outerShdw` -- extended into the same `shadows`
+    // table above, mirroring production's own `shadows.extend(dsp_shadows)`.
+    // Without it a diagram slide's panels would render here with no drop
+    // shadow while `render_slide_png_with_theme` paints one, which is
+    // exactly the silent divergence this helper's doc comment describes.
+    shadows.extend(dsp_shadows);
 
     // Same `(shape_id, paragraph_index)` grouping + per-group wrap decision
     // as the bold/italic tests' own `glyph_runs_with` (see the bold test's
