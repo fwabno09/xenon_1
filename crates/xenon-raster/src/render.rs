@@ -985,36 +985,6 @@ fn paint_scene(
             // See `crate::image::ImageDensity` for the measurement that
             // motivates this.
             let density = crate::image::image_density(bg_bytes);
-            // `a:blip/a:alphaModFix@amt` (`xenon_core::theme::
-            // bg_blip_alpha_mod_fix`) -- a uniform opacity scale over the
-            // whole background image, the exact call-site shape
-            // `background_duotone` just above already has, and the same
-            // transform `ImageCrop::alpha_pct1000` applies to a `p:pic`'s
-            // own blip further down this function. Applied once, here,
-            // after decode and before either paint branch, so the stretch
-            // and tile paths scale identically and each decoded pixel is
-            // transformed exactly once however many tiles it is later
-            // painted into.
-            //
-            // After duotone, not before: duotone maps each pixel onto a
-            // two-endpoint ramp by luminance, which a pre-applied alpha
-            // scale would have already darkened in the premultiplied
-            // buffer, shifting every pixel's ramp position. Recolour
-            // first, then fade -- and no real fixture authors both, so
-            // this order is a stated choice, not a measured one.
-            if let Some(pct1000) = background_alpha_pct1000 {
-                crate::image::apply_alpha_mod_fix(&mut image.premultiplied_rgba, pct1000);
-            }
-            // ECMA-376 `a:tile`'s repeat period is the image's own
-            // *native* size, which is what its bytes declare as their
-            // physical resolution (PNG `pHYs` / JPEG JFIF density) --
-            // not its pixel count at an assumed 96 DPI. Read from the
-            // undecoded bytes, since neither decoder carries the field
-            // through; `None` (no such metadata, or metadata declaring
-            // no physical unit) keeps the previous 96-DPI assumption.
-            // See `crate::image::ImageDensity` for the measurement that
-            // motivates this.
-            let density = crate::image::image_density(bg_bytes);
             let tiled = background_tile.is_some_and(|tile| {
                 paint_tiled_background(&mut backend, w, h, &image, tile, scale_fx, density)
             });
