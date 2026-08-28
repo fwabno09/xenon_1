@@ -3748,6 +3748,7 @@ fn table_cell_paint_additions(
                                 baseline_shift_pct1000: 0,
                                 line_start_offset_emu: cell.margins.l,
                                 line_top_offset_emu,
+                                baseline_from_line_index: None,
                                 glyphs,
                                 // Synthetic table-cell text -- no `a:rPr`
                                 // of its own to author a shadow with, the
@@ -5286,6 +5287,7 @@ impl ChartPaintCtx<'_> {
                 shadow: None,
                 symbol_bullet: None,
                 highlight: None,
+                baseline_from_line_index: None,
             },
         ));
         id
@@ -6614,6 +6616,7 @@ fn diagram_shape_glyph_runs(
                     shadow: None,
                     highlight: None,
                     symbol_bullet: None,
+                    baseline_from_line_index: None,
                 },
             ));
         }
@@ -6663,6 +6666,16 @@ fn diagram_shape_glyph_runs(
                         shadow: None,
                         highlight: None,
                         symbol_bullet: None,
+                        // The mark sits on the text line's OWN painted baseline.
+                        // Its `line_index` is synthetic (one past every real line,
+                        // so the shared-index pen-flow rule can never join it to
+                        // the text), and solving the painter's baseline formula
+                        // backwards for that index costs
+                        // `(index - first) * (round(ppem) - ppem)` -- 0.33px at
+                        // this fixture's 65pt. This override is exactly the
+                        // mechanism `fix/bullet-baseline-ppem-rounding` added for
+                        // it, so the diagram bullet uses it too.
+                        baseline_from_line_index: Some(line_index),
                     },
                 ));
             }
@@ -7851,6 +7864,31 @@ fn build_glyph_runs(
         // finalized values, then re-derive the `line_top_offset_emu` this
         // bullet's own *different* `line_index`/`sz_centipt` pair needs to
         // land on that identical target.
+        //
+        // **A fallback since this pass started naming its reference line
+        // outright** (`baseline_from_line_index` below): this solve is
+        // exact in EMU, but the raster layer does not evaluate that
+        // formula in EMU -- its own `ppem` is an already-rounded
+        // `emu_to_px_scaled(sz_emu, scale_fx)` (integer device pixels), so
+        // an exact-EMU solve and the painter's own rounded-pixel
+        // evaluation drift apart by `(next_bullet_line_index -
+        // first_line_index) * (round(ppem) - ppem)`. Because the bullet's
+        // own `line_index` is synthetic -- one past the shape's own
+        // highest -- that multiplier is "however many lines this shape
+        // has", so the drift grew with shape size rather than staying a
+        // sub-pixel rounding wobble: a measured 3px on `Test_Examples/
+        // pptx/poi_aptia.pptx` slide 3, against a real PowerPoint export
+        // that seats every bullet on its own text's baseline. This pass
+        // cannot correct for that rounding itself -- `line_top_offset_emu`
+        // is deliberately scale-independent (this whole resolve pass is;
+        // `resolve_slide_render_inputs` never sees a render scale), while
+        // the painter's rounding is a function of `scale_fx`. So the
+        // baseline is no longer *transported* as a solved offset at all:
+        // the entry names the line whose baseline it wants and the painter
+        // shares that line's own already-painted baseline. The solved
+        // value below is kept as what the painter falls back to if that
+        // reference cannot be resolved, and remains the correct ideal
+        // placement in exact EMU.
         let target_baseline_emu = (i64::from(first_line_index) + 1)
             .saturating_mul(reference_sz_emu)
             .saturating_add(reference_top_offset_emu);
@@ -7908,6 +7946,16 @@ fn build_glyph_runs(
                 baseline_shift_pct1000: 0,
                 line_start_offset_emu: bullet_line_start_offset_emu,
                 line_top_offset_emu: bullet_top_offset_emu,
+                // Seat the mark on the real baseline this paragraph's own
+                // first line actually painted at, rather than on one
+                // re-derived from the synthetic `line_index` above -- see
+                // the fallback note on `target_baseline_emu` above, and
+                // `GlyphRunPaint::baseline_from_line_index`'s own doc
+                // comment, for why re-deriving it drifts. Shares that
+                // line's BASELINE only, never its pen: the synthetic
+                // `line_index` still keeps the raster layer's own
+                // same-line pen chaining from ever firing here.
+                baseline_from_line_index: Some(first_line_index),
                 glyphs,
                 // The bullet MARK itself, not the paragraph's own text
                 // run -- ECMA has no `a:rPr/a:effectLst` authoring site on
@@ -8519,6 +8567,7 @@ fn wrap_single_run_paragraph(
                     baseline_shift_pct1000,
                     line_start_offset_emu: 0,
                     line_top_offset_emu: 0,
+                    baseline_from_line_index: None,
                     glyphs: glyphs_emu,
                     shadow: run.shadow.map(resolved_shadow_to_paint),
                     highlight: run.highlight.map(resolved_color_to_rgba8),
@@ -8727,6 +8776,7 @@ fn wrap_multi_run_paragraph(
                         baseline_shift_pct1000,
                         line_start_offset_emu: 0,
                         line_top_offset_emu: 0,
+                        baseline_from_line_index: None,
                         glyphs: glyphs_emu,
                         shadow: run.shadow.map(resolved_shadow_to_paint),
                         highlight: run.highlight.map(resolved_color_to_rgba8),
@@ -8943,6 +8993,7 @@ fn text_run_to_glyph_run(
             baseline_shift_pct1000,
             line_start_offset_emu: 0,
             line_top_offset_emu: 0,
+            baseline_from_line_index: None,
             glyphs: glyphs_emu,
             shadow: run.shadow.map(resolved_shadow_to_paint),
             highlight: run.highlight.map(resolved_color_to_rgba8),
@@ -12270,6 +12321,7 @@ mod justify_line_tests {
                 baseline_shift_pct1000: 0,
                 line_start_offset_emu: 0,
                 line_top_offset_emu: 0,
+                baseline_from_line_index: None,
                 glyphs,
                 shadow: None,
                 highlight: None,
