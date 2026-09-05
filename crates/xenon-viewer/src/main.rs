@@ -1194,6 +1194,7 @@ mod tests {
     /// so the two paths cannot quietly diverge.
     #[test]
     fn served_job_result_is_byte_identical_to_engine_verify() {
+        let _guard = lock_globals();
         let _exclusive = exclusive();
         let path = corpus("three-slides.pptx");
 
@@ -1254,6 +1255,7 @@ mod tests {
     /// silent success.
     #[test]
     fn verify_job_lifecycle_is_observable_and_refuses_stale_ids() {
+        let _guard = lock_globals();
         let _exclusive = exclusive();
         let path = corpus("ascii-text.pptx");
         open_deck(&path.to_string_lossy()).expect("fixture opens");
