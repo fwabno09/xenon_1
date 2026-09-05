@@ -15,7 +15,9 @@ use std::path::PathBuf;
 use xenon_core::presentation::slide_size_emu;
 use xenon_core::render::slide_part_names;
 use xenon_layout::geometry::{resolve_shape_rects, ResolvedRect};
+use xenon_model::edit::{set_shape_transform_and_reserialize, ShapeTransformEdit};
 use xenon_model::lift::lift_part;
+use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
 use xenon_opc::container::OpcLimits;
 use xenon_verify::json::JsonValue;
@@ -38,9 +40,16 @@ fn corpus_pptx(name: &str) -> Vec<u8> {
 /// shared by both tests below.
 fn ascii_text_slide_rects_and_slide_size() -> (Vec<ResolvedRect>, i64, i64) {
     let bytes = corpus_pptx("ascii-text.pptx");
+    ascii_text_rects_from_bytes(&bytes)
+}
+
+/// The same real pipeline over caller-supplied `.pptx` bytes, so a test
+/// can feed it a genuinely re-serialized package rather than only the
+/// on-disk fixture.
+fn ascii_text_rects_from_bytes(bytes: &[u8]) -> (Vec<ResolvedRect>, i64, i64) {
     let opc_limits = OpcLimits::default();
     let xml_limits = XmlLimits::default();
-    let package = Package::open(&bytes, &opc_limits, &xml_limits).expect("open ascii-text.pptx");
+    let package = Package::open(bytes, &opc_limits, &xml_limits).expect("open ascii-text.pptx");
 
     let (slide_cx, slide_cy) = slide_size_emu(&package, &xml_limits).expect("sldSz present");
     // Independently confirmed against the fixture's own authored XML
@@ -163,5 +172,122 @@ fn real_fixture_shape_pushed_off_slide_is_detected_and_its_own_hint_fixes_it() {
     assert!(
         detect_off_slide(&[fixed], slide_cx, slide_cy, 1).is_empty(),
         "the hint's own dx must clear the violation on this real shape"
+    );
+}
+
+/// **spec06.tex's edge-case row, end to end on real `.pptx` bytes:**
+/// "Rotated shape off-slide test & test uses the rotated bounding box &
+/// off-slide rule".
+///
+/// Nothing here is a synthetic `ResolvedRect`. The fixture's own shape is
+/// rotated 90 degrees by the real, already-proven write primitive
+/// (`xenon_model::edit::set_shape_transform_and_reserialize`, which
+/// writes `a:xfrm@rot` into the real part XML -- the same call
+/// `edit_e2e.rs`'s own rotated-render test uses), the re-serialized
+/// package is re-opened and re-lifted from scratch, and the detector sees
+/// only what that round trip produced.
+///
+/// The arithmetic is hand-checkable, which is the point of choosing 90
+/// degrees: the fixture's box is off(914400, 914400) ext(6096000 x
+/// 1143000) on a 12192000 x 6858000 slide -- comfortably on-slide, and the
+/// sibling test above asserts the un-rotated file yields zero off-slide
+/// diagnostics. Rotated 90 degrees about its own centre (3962400,
+/// 1485900) the extents swap to 1143000 x 6096000, so the box now spans
+/// y in [-1562100, 4533900] and hangs 1,562,100 EMU (about 1.7 inches)
+/// off the top of the slide.
+///
+/// Before this rule landed, that overflow was reported as *nothing at
+/// all* -- a false negative, the exact failure mode SPEC-06's honesty
+/// posture exists to prevent.
+#[test]
+fn real_fixture_rotated_ninety_degrees_becomes_off_slide_and_its_hint_fixes_it() {
+    let original = corpus_pptx("ascii-text.pptx");
+    let opc_limits = OpcLimits::default();
+    let xml_limits = XmlLimits::default();
+    let package = Package::open(&original, &opc_limits, &xml_limits).expect("open ascii-text.pptx");
+    let slide1 = slide_part_names(&package)
+        .into_iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("slide1 present");
+    // The fixture's one TextBox, `p:cNvPr@id="2"` (the same shape
+    // `edit_e2e.rs`'s own rotated-render test addresses).
+    let shape_id = ObjectId::derive_shape(&slide1, 2);
+
+    let rotated_bytes = set_shape_transform_and_reserialize(
+        &original,
+        &slide1,
+        shape_id,
+        ShapeTransformEdit {
+            rot_60kdeg: Some(5_400_000), // 90 degrees
+            ..ShapeTransformEdit::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("shape-transform edit must succeed: {e}"));
+    assert_ne!(
+        rotated_bytes, original,
+        "the edit must actually have changed the package bytes"
+    );
+
+    let (rects, slide_cx, slide_cy) = ascii_text_rects_from_bytes(&rotated_bytes);
+    assert_eq!(rects.len(), 1);
+    assert_eq!(
+        rects[0].rot_60kdeg, 5_400_000,
+        "the rotation must survive re-serialization, re-open and re-lift all \
+         the way onto the resolved rect -- otherwise this test proves nothing"
+    );
+    // The axis-aligned half is untouched by the rotation, exactly as the
+    // un-rotated sibling test pins it.
+    assert_eq!(
+        (
+            rects[0].off_x,
+            rects[0].off_y,
+            rects[0].ext_cx,
+            rects[0].ext_cy
+        ),
+        (914_400, 914_400, 6_096_000, 1_143_000)
+    );
+
+    let findings = detect_off_slide(&rects, slide_cx, slide_cy, 1);
+    assert_eq!(
+        findings.len(),
+        1,
+        "the rotated bounding box hangs off the top of the slide and must be \
+         reported: {findings:?}"
+    );
+    assert_eq!(findings[0].object_id, shape_id);
+    assert_eq!(
+        findings[0].geometry,
+        Some(xenon_verify::diagnostic::GeometryEmu {
+            x: 3_390_900,
+            y: -1_562_100,
+            cx: 1_143_000,
+            cy: 6_096_000,
+        }),
+        "hand-computed: extents swap, centre (3962400, 1485900) is unmoved"
+    );
+
+    // ...and the hint is still mechanically true (DX-REQ-18) for a
+    // rotated shape: apply its dx/dy to the *authored* offset, keep the
+    // rotation, re-verify, require silence.
+    let hint = findings[0].hint.as_ref().expect("hint present");
+    let get = |k: &str| -> i64 {
+        match hint.params.iter().find(|(pk, _)| pk == k).map(|(_, v)| v) {
+            Some(JsonValue::Int(n)) => *n,
+            other => panic!("expected an integer {k} param, got {other:?}"),
+        }
+    };
+    let fixed = ResolvedRect {
+        off_x: rects[0].off_x + get("dx"),
+        off_y: rects[0].off_y + get("dy"),
+        ..rects[0]
+    };
+    assert_eq!(
+        fixed.rot_60kdeg, 5_400_000,
+        "the fix is a move, not an un-rotate"
+    );
+    assert!(
+        detect_off_slide(&[fixed], slide_cx, slide_cy, 1).is_empty(),
+        "the hint's own dx/dy must clear the rotated violation on this real \
+         shape: {fixed:?}"
     );
 }

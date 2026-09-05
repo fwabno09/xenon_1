@@ -330,6 +330,7 @@ mod tests {
                 off_y: y,
                 ext_cx: cx,
                 ext_cy: cy,
+                rot_60kdeg: 0,
             },
             rtl: false,
         }
