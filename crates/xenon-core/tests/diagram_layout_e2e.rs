@@ -305,8 +305,30 @@ fn real_world_lo_sd_table_list_shrinks_its_roof_label_to_the_size_powerpoint_cho
     }
 }
 
+/// `orgChart1` ("Organization Chart") —
+/// `Test_Examples/pptx/lo_sd_smartart-org-chart2.pptx`, which this module
+/// refused outright until the `hierRoot`/`hierChild` family was
+/// implemented (`blur_abs` 22.286, coverage 0.00%: PowerPoint draws a
+/// nine-node chart, this engine drew nothing).
+///
+/// This replaces `..._is_refused_rather_than_laid_out_wrongly`, whose own
+/// message asked for exactly this once org charts were genuinely
+/// implemented: real pixel pins against PowerPoint rather than a deletion.
+///
+/// **Every expected box below is read out of PowerPoint's own COM-exported
+/// 960x720 PNG of this slide**, by finding the connected regions of the
+/// accent fill `rgb(79, 129, 189)` that the nine `rootText` shapes paint.
+/// The values are that export's, not this engine's: 8 of the 9 match to
+/// the pixel and `C1`'s left edge differs by 1.
+///
+/// The layout that produces them is derived in [`layout_org_chart`] —
+/// `hierBranch="init"` resolved through the layout definition's own
+/// `maxDepth lte 1` test, which decides that `B2` and `C2` hang their
+/// children vertically while `A` and `B1` spread theirs horizontally.
+/// That asymmetry is the whole difficulty of this fixture, and a wrong
+/// resolution of it moves four of these nine boxes.
 #[test]
-fn real_world_lo_sd_smartart_org_chart2_is_refused_rather_than_laid_out_wrongly() {
+fn real_world_lo_sd_smartart_org_chart2_matches_powerpoint_node_boxes() {
     let Some(pptx_bytes) = test_examples_pptx_or_skip("lo_sd_smartart-org-chart2.pptx") else {
         return;
     };
@@ -315,17 +337,90 @@ fn real_world_lo_sd_smartart_org_chart2_is_refused_rather_than_laid_out_wrongly(
             .expect("renders");
     let (width, height, pixels) = decode_png(&png_bytes);
     assert_eq!((width, height), (960, 720));
-    let non_white = pixels
-        .chunks_exact(4)
-        .filter(|p| p[0..3] != [255, 255, 255])
-        .count();
+
+    // The nine node boxes, as connected regions of the accent fill.
+    // Antialiased edge pixels are excluded by the tolerance, so a region
+    // reads ~3px smaller than the shape; PowerPoint's own export is
+    // measured the same way, so the two are directly comparable.
+    let idx = |x: u32, y: u32| ((y * width + x) * 4) as usize;
+    let is_fill = |x: u32, y: u32| {
+        let p = &pixels[idx(x, y)..idx(x, y) + 3];
+        (p[0] as i32 - 79).abs() + (p[1] as i32 - 129).abs() + (p[2] as i32 - 189).abs() <= 12
+    };
+    let mut seen = vec![false; (width * height) as usize];
+    let mut found: Vec<(u32, u32, u32, u32)> = Vec::new();
+    for y in 0..height {
+        for x in 0..width {
+            if !is_fill(x, y) || seen[(y * width + x) as usize] {
+                continue;
+            }
+            let (mut x0, mut x1, mut y0, mut y1, mut n) = (x, x, y, y, 0u32);
+            let mut stack = vec![(x, y)];
+            seen[(y * width + x) as usize] = true;
+            while let Some((cx, cy)) = stack.pop() {
+                n += 1;
+                x0 = x0.min(cx);
+                x1 = x1.max(cx);
+                y0 = y0.min(cy);
+                y1 = y1.max(cy);
+                for (dx, dy) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
+                    let (nx, ny) = (cx as i32 + dx, cy as i32 + dy);
+                    if nx < 0 || ny < 0 || nx >= width as i32 || ny >= height as i32 {
+                        continue;
+                    }
+                    let (nx, ny) = (nx as u32, ny as u32);
+                    if is_fill(nx, ny) && !seen[(ny * width + nx) as usize] {
+                        seen[(ny * width + nx) as usize] = true;
+                        stack.push((nx, ny));
+                    }
+                }
+            }
+            // A node box is ~172x84; the only smaller regions are the
+            // enclosed counters of the white "D" glyphs (~22x35).
+            if n >= 3000 {
+                found.push((x0, y0, x1, y1));
+            }
+        }
+    }
+    found.sort_by_key(|&(x0, y0, _, _)| (y0, x0));
+
+    // PowerPoint's own export, top row down, left to right within a row.
+    let want: [(&str, u32, u32, u32, u32); 9] = [
+        ("A", 414, 77, 172, 85),
+        ("B1", 255, 201, 172, 85),
+        ("B2", 573, 201, 172, 85),
+        ("C1", 150, 326, 172, 84),
+        ("C2", 361, 326, 172, 84),
+        ("C3", 617, 326, 172, 84),
+        ("D1", 405, 450, 172, 85),
+        ("C4", 617, 450, 172, 85),
+        ("D2", 405, 574, 172, 85),
+    ];
     assert_eq!(
-        non_white, 0,
-        "an orgChart1 diagram must resolve NO shapes -- painting it with the four \
-         algorithms hList3 needs would place every node confidently wrong. If this \
-         starts failing because org charts were genuinely implemented, replace this \
-         test with real pixel pins against PowerPoint; do not simply delete it."
+        found.len(),
+        want.len(),
+        "expected {} node boxes, found {}: an org chart that drops or duplicates a \
+         node has resolved its hierarchy wrongly, not merely misplaced it",
+        want.len(),
+        found.len()
     );
+    for (&(x0, y0, x1, y1), &(name, wx, wy, ww, wh)) in found.iter().zip(want.iter()) {
+        let (gw, gh) = (x1 - x0 + 1, y1 - y0 + 1);
+        for (got, want, what) in [
+            (x0, wx, "left"),
+            (y0, wy, "top"),
+            (gw, ww, "width"),
+            (gh, wh, "height"),
+        ] {
+            assert!(
+                got.abs_diff(want) <= 2,
+                "node {name} {what}: this render reads {got}, PowerPoint's own export \
+                 reads {want}. The hanging-branch rule (`maxDepth lte 1`) decides \
+                 whether a node's children stack or spread, and getting it wrong \
+                 moves whole subtrees rather than nudging one edge."
+            );
+        }
+    }
 }
 
 /// `BracketList+Icon` ("Vertical Bracket List"), the second layout this

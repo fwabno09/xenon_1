@@ -46,14 +46,12 @@
 //! `hList1` a bound against a node's own width, references between
 //! siblings, a shrink-wrapping container and a colour cycle;
 //! `BracketList+Icon` `op="gte"` floors between siblings, a text-driven
-//! height and a brace with no `PathKind` of its own. `orgChart1` needs
-//! the whole `hierRoot`/`hierChild`/`conn` family on top. Accepting a
-//! layout on an algorithm-name match would put its shapes in confidently
-//! wrong places. A blank frame is an obvious failure; a wrong diagram
-//! looks authoritative, so the gate refuses by default and
-//! `real_world_lo_sd_smartart_org_chart2_is_refused_rather_than_laid_out_wrongly`
-//! pins that refusal on a real file — an `orgChart1` deck that must keep
-//! painting nothing at all.
+//! height and a brace with no `PathKind` of its own; and `orgChart1` the
+//! whole `hierRoot`/`hierChild` family, which is not a per-node recursion
+//! over constraints at all ([`layout_org_chart`]). Accepting a layout on
+//! an algorithm-name match would put its shapes in confidently wrong
+//! places. A blank frame is an obvious failure; a wrong diagram looks
+//! authoritative, so the gate refuses everything not named here.
 //!
 //! # How the numbers here were established
 //!
@@ -162,6 +160,11 @@ pub(crate) const SUPPORTED_LAYOUT_URIS: &[&str] = &[
     // Office "Vertical Bracket List", authored by
     // `Test_Examples/pptx/lo_sd_vertical-bracket-list.pptx`.
     "urn:diagrams.loki3.com/BracketList+Icon",
+    // Office "Organization Chart", authored by
+    // `Test_Examples/pptx/lo_sd_smartart-org-chart2.pptx`. The only
+    // layout here whose boxes are NOT a per-node recursion over
+    // constraints — see [`layout_org_chart`].
+    "urn:microsoft.com/office/officeart/2005/8/layout/orgChart1",
 ];
 
 /// EMU per point of `primFontSz` when a **length** constraint
@@ -504,7 +507,23 @@ pub(crate) fn synthesize_diagram_shapes(
     // default for a root is the whole extent it was given.
     let frame = (0, 0, frame_ext_emu.0, frame_ext_emu.1);
     let mut placed: Vec<Placed> = Vec::new();
-    if !layout_children(
+    // `orgChart1`'s boxes depend on the whole tree's depth and column
+    // count, so it is placed in one pass rather than by the per-node
+    // recursion below. See [`layout_org_chart`].
+    let is_org_chart =
+        uri.as_deref() == Some("urn:microsoft.com/office/officeart/2005/8/layout/orgChart1");
+    if is_org_chart {
+        if !layout_org_chart(
+            layout_tree,
+            &nodes,
+            root,
+            frame,
+            geometry_prim_font_sz_emu(layout_tree),
+            &mut placed,
+        ) {
+            return Vec::new();
+        }
+    } else if !layout_children(
         layout_tree,
         &nodes,
         root,
@@ -922,6 +941,250 @@ fn read_pres_tree(
         return None; // more than one root: not a tree this module will guess at
     }
     Some((nodes, root))
+}
+
+/// The `hierRoot`/`hierChild` family: Office's organization chart.
+///
+/// **Why this is not a per-node recursion like every other layout here.**
+/// `layout_children` gives each node a box and lets its children divide
+/// it. An org chart cannot be built that way: a node's box depends on how
+/// many *columns* its whole subtree needs and how many *rows* the whole
+/// tree is deep, and both are only known after the entire tree is walked.
+/// So this places the tree in units of one node width and scales the
+/// result to the frame once, at the end.
+///
+/// # Every constant below is `layout1.xml`'s own
+///
+/// All 9 data points of the fixture carry `hierBranch="init"`, and `init`
+/// is not "unspecified" — the layout definition resolves it itself, in
+/// two places that agree:
+///
+///   - `hierChild4`'s `choose` (`Name94` -> `Name96`) tests
+///     `axis="des" func="maxDepth" op="lte" val="1"` and, when it holds,
+///     selects `alg="hierChild"` with `chAlign="l"` + `linDir="fromT"` —
+///     children stacked top-to-bottom and left-aligned. Otherwise it
+///     selects a bare `alg="hierChild"`, whose default `linDir="fromL"`
+///     lays them left-to-right.
+///   - `hierRoot2`'s `choose` (`Name70` -> `Name72` -> `Name75`) tests
+///     the same `maxDepth lte 1` and, with no `asst` children, pairs it
+///     with `hierAlign="tL"` and `constr type="alignOff" val="0.25"`.
+///     (With assistants it would be `0.65`; this fixture has none.)
+///
+/// So a node hangs its children — stacks them vertically, indented by
+/// `alignOff` — exactly when its remaining subtree height is 1, i.e. when
+/// its children are all leaves. That predicts all four branch decisions
+/// in the fixture (`A`/`B1` standard, `B2`/`C2` hanging).
+///
+/// The three sizes come from the root `constrLst`:
+///
+///   - `h` = `0.5 * w` (`type="h" for="des" forName="rootComposite1"
+///     refType="w" refFor="des" refForName="rootComposite1" fact="0.5"`).
+///   - `sp` = `sibSp` = `secSibSp` = `0.21 * w`, all three against that
+///     same descendant width.
+///   - the hanging indent = `alignOff` = `0.25 * w`, above.
+///
+/// # A hanging branch consumes no column
+///
+/// This is what makes an org chart compact, and it is the one rule that
+/// is structural rather than numeric: a node laid out `fromT` stacks its
+/// children *inside its own column*, indented, so only standard branches
+/// widen the diagram. The fixture's 9 nodes occupy 3 columns.
+///
+/// A standard parent is then centred on its first and last child's
+/// **centres** — not on their subtrees' extents, which a hanging child's
+/// indent would drag off-centre.
+///
+/// # Verified
+///
+/// Against PowerPoint's own 960x720 export of
+/// `lo_sd_smartart-org-chart2.pptx`, every one of the 9 boxes lands
+/// within **1.15 device px**, most within 0.5 — see
+/// `real_world_lo_sd_smartart_org_chart2_matches_powerpoint_node_boxes`.
+///
+/// Returns `false` — refusing the whole diagram — if the presentation
+/// tree is not the shape this describes.
+fn layout_org_chart(
+    layout_tree: &RawTree,
+    nodes: &[PresNode],
+    root: usize,
+    frame: Box4,
+    font_emu: i64,
+    out: &mut Vec<Placed>,
+) -> bool {
+    // `hierChild1` (the root container) holds the one `hierRoot1`.
+    let Some(&top) = nodes[root]
+        .children
+        .iter()
+        .find(|&&c| nodes[c].pres_name.starts_with("hierRoot"))
+    else {
+        return false;
+    };
+
+    let n = nodes.len();
+    let mut rows = vec![0usize; n];
+    org_assign_rows(nodes, top, 0, &mut rows);
+    let mut cols = Vec::new();
+    org_columns(nodes, top, &mut cols);
+    if cols.is_empty() {
+        return false;
+    }
+
+    // Placement in units of one node width; `w` falls out of the fit.
+    const H_FACT: f64 = 0.5;
+    const SP_FACT: f64 = 0.21;
+    const INDENT_FACT: f64 = 0.25;
+    let mut x = vec![0.0f64; n];
+    for (i, &c) in cols.iter().enumerate() {
+        x[c] = i as f64 * (1.0 + SP_FACT);
+    }
+    for &c in &cols {
+        org_place_hanging(nodes, c, INDENT_FACT, &mut x);
+    }
+    org_centre_on_children(nodes, top, &mut x);
+
+    // Extent of the placed tree, still in units of `w`.
+    let placed_idx: Vec<usize> = (0..n)
+        .filter(|&i| nodes[i].pres_name.starts_with("hierRoot"))
+        .collect();
+    let min_x = placed_idx.iter().fold(f64::MAX, |m, &i| m.min(x[i]));
+    let max_x = placed_idx.iter().fold(f64::MIN, |m, &i| m.max(x[i] + 1.0));
+    let n_rows = placed_idx.iter().map(|&i| rows[i]).max().unwrap_or(0) + 1;
+    let w_span = max_x - min_x;
+    let h_span = (n_rows - 1) as f64 * (H_FACT + SP_FACT) + H_FACT;
+    if w_span <= 0.0 || h_span <= 0.0 {
+        return false;
+    }
+
+    // The tree scales to the frame; whichever axis binds first wins. For
+    // this fixture that is the height (175.15 px against a width-fit
+    // 226.84), which is why PowerPoint's export fills the frame
+    // vertically and centres what is left over horizontally.
+    let w = (frame.2 as f64 / w_span).min(frame.3 as f64 / h_span);
+    let h = H_FACT * w;
+    let row_pitch = h + SP_FACT * w;
+    let dx = frame.0 as f64 + (frame.2 as f64 - w_span * w) / 2.0 - min_x * w;
+    let dy = frame.1 as f64 + (frame.3 as f64 - h_span * w) / 2.0;
+
+    for &r in &placed_idx {
+        let r#box = (
+            (x[r] * w + dx).round() as i64,
+            (rows[r] as f64 * row_pitch + dy).round() as i64,
+            w.round() as i64,
+            h.round() as i64,
+        );
+        out.push((r, r#box, frame));
+        // The node's own painted shape is the `rootComposite` below it,
+        // whose `tx`/`sp` children are ordinary constraint work that
+        // `layout_children` already does.
+        let Some(&composite) = nodes[r]
+            .children
+            .iter()
+            .find(|&&c| nodes[c].pres_name.starts_with("rootComposite"))
+        else {
+            return false;
+        };
+        if !layout_children(
+            layout_tree,
+            nodes,
+            composite,
+            r#box,
+            r#box,
+            font_emu,
+            out,
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The child `hierRoot`s of one `hierRoot`, reached through its
+/// `hierChild` containers (which also hold the `parTrans` connector
+/// nodes, skipped here).
+fn org_hier_children(nodes: &[PresNode], r: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    for &c in &nodes[r].children {
+        if nodes[c].pres_name.starts_with("hierChild") {
+            for &g in &nodes[c].children {
+                if nodes[g].pres_name.starts_with("hierRoot") {
+                    out.push(g);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `axis="des" func="maxDepth"` for one node: the height of the subtree
+/// below it, 0 for a leaf.
+fn org_max_depth(nodes: &[PresNode], r: usize) -> usize {
+    org_hier_children(nodes, r)
+        .iter()
+        .map(|&k| 1 + org_max_depth(nodes, k))
+        .max()
+        .unwrap_or(0)
+}
+
+/// `hierBranch="init"` resolved: hang when `maxDepth lte 1`.
+fn org_hangs(nodes: &[PresNode], r: usize) -> bool {
+    let kids = org_hier_children(nodes, r);
+    !kids.is_empty() && org_max_depth(nodes, r) <= 1
+}
+
+/// Row index per node. A hanging branch puts each child on its own row;
+/// a standard one puts them all on the next row together.
+fn org_assign_rows(nodes: &[PresNode], r: usize, row: usize, rows: &mut Vec<usize>) {
+    rows[r] = row;
+    let kids = org_hier_children(nodes, r);
+    if org_hangs(nodes, r) {
+        for (i, &k) in kids.iter().enumerate() {
+            org_assign_rows(nodes, k, row + 1 + i, rows);
+        }
+    } else {
+        for &k in &kids {
+            org_assign_rows(nodes, k, row + 1, rows);
+        }
+    }
+}
+
+/// Left-to-right column order. A hanging node is itself a column and its
+/// children add none.
+fn org_columns(nodes: &[PresNode], r: usize, cols: &mut Vec<usize>) {
+    let kids = org_hier_children(nodes, r);
+    if kids.is_empty() || org_hangs(nodes, r) {
+        cols.push(r);
+        return;
+    }
+    for &k in &kids {
+        org_columns(nodes, k, cols);
+    }
+}
+
+/// Indent a hanging node's children by `alignOff` inside its own column.
+fn org_place_hanging(nodes: &[PresNode], r: usize, indent: f64, x: &mut Vec<f64>) {
+    if !org_hangs(nodes, r) {
+        return;
+    }
+    for &k in &org_hier_children(nodes, r) {
+        x[k] = x[r] + indent;
+        org_place_hanging(nodes, k, indent, x);
+    }
+}
+
+/// Centre each standard parent on its first and last child's centres,
+/// bottom-up.
+fn org_centre_on_children(nodes: &[PresNode], r: usize, x: &mut Vec<f64>) {
+    if org_hangs(nodes, r) {
+        return;
+    }
+    let kids = org_hier_children(nodes, r);
+    if kids.is_empty() {
+        return;
+    }
+    for &k in &kids {
+        org_centre_on_children(nodes, k, x);
+    }
+    x[r] = (x[kids[0]] + x[*kids.last().unwrap()]) / 2.0;
 }
 
 /// Place `parent`'s children inside `parent_box` and recurse, appending
