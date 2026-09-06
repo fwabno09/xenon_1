@@ -7992,6 +7992,31 @@ fn build_glyph_runs(
         let reference_line_start_offset_emu = reference.line_start_offset_emu;
         let reference_color = reference.color;
         let reference_font_bytes = reference.font_bytes.unwrap_or(CARLITO_REGULAR);
+        // **An auto-number is set in its own paragraph's first run's
+        // weight; an `a:buChar` mark is not.** PowerPoint's own export of
+        // `Test_Examples/pptx/poi_aascu.org_workarea_downloadasset.aspx_
+        // id=5864.pptx` slide22 is unambiguous about the first half: every
+        // one of that slide's seven `arabicPeriod` numbers is drawn in
+        // BOLD ITALIC, matching the `b="1" i="1"` on the run each one
+        // marks ("Caring", "Captivating", ...), while this pass painted
+        // them upright regular.
+        //
+        // The distinction is not arbitrary. An auto-number is *text this
+        // engine composes out of the paragraph's own character
+        // formatting*, so it inherits that formatting; an `a:buChar` is a
+        // glyph the document names outright, together with the
+        // `a:buFont`/`a:buSzPct`/`a:buClr` that dress it. So this reads
+        // the reference run's weight for `AutoNum` only, and every
+        // `a:buChar` bullet keeps the exact `(false, false)` it has always
+        // had -- no fixture here shows PowerPoint doing otherwise for one,
+        // and inventing a behaviour change for the far more common bullet
+        // kind on no evidence is how a fidelity fix becomes a regression.
+        let is_auto_num = matches!(pb.kind, Some(BulletKind::AutoNum { .. }));
+        let (bullet_bold, bullet_italic) = if is_auto_num {
+            (reference.bold, reference.italic)
+        } else {
+            (false, false)
+        };
         // `a:buSzPct`/`a:buSzPts` against the paragraph's own reference
         // run size -- `Pts` is already an absolute centipoint size (see
         // `ResolvedParagraphBullet::size`'s own doc comment), unlike
@@ -8032,14 +8057,23 @@ fn build_glyph_runs(
         // (e.g. a real `Wingdings.ttf`) was actually present. `None` in
         // the overwhelmingly common default (host fonts disabled) case, so
         // `bullet_font_bytes` still resolves exactly as before then.
+        //
+        // The weight asked for is `bullet_bold`/`bullet_italic` above --
+        // `(false, false)` for every `a:buChar`, exactly as before, and
+        // the reference run's own pair for an auto-number. Without this
+        // the slide22 fixture's numbers resolved Carlito REGULAR even
+        // though the runs they mark are Bold Italic, because its
+        // `a:buFont typeface="+mj-lt"` sends them down this `resolve_face`
+        // branch rather than the `reference_font_bytes` fallback (which
+        // already carries the reference run's own selected weight).
         let host_bullet_font_bytes = pb
             .font_typeface
             .as_deref()
-            .and_then(|tf| host_face(tf, false, false));
+            .and_then(|tf| host_face(tf, bullet_bold, bullet_italic));
         let bullet_font_bytes = host_bullet_font_bytes.unwrap_or_else(|| {
             pb.font_typeface
                 .as_deref()
-                .map(|tf| resolve_face(family_for_typeface(tf), false, false))
+                .map(|tf| resolve_face(family_for_typeface(tf), bullet_bold, bullet_italic))
                 .unwrap_or(reference_font_bytes)
         });
         // `known_symbol_font_bullet_glyph_substitute` -- see its own doc
@@ -8205,8 +8239,13 @@ fn build_glyph_runs(
                 line_index: next_bullet_line_index,
                 sz_centipt: bullet_sz_centipt,
                 color: reference_color,
-                bold: false,
-                italic: false,
+                // A real weight file is always selected above, so these
+                // never reach `xenon_raster::render::paint_glyph_run`'s
+                // own `font_bytes == None` faux-transform fallback -- they
+                // ride alongside the matching face exactly as
+                // `text_run_to_glyph_run` sets them for ordinary text.
+                bold: bullet_bold,
+                italic: bullet_italic,
                 font_bytes: Some(bullet_font_bytes),
                 underline: xenon_raster::backend::TextDecoration::None,
                 strike: xenon_raster::backend::TextDecoration::None,
@@ -12595,6 +12634,84 @@ mod build_glyph_runs_wrapping_tests {
             glyph_runs[1].1.glyphs,
             shape_glyphs_emu("1.", sz_centipt, CARLITO_REGULAR),
             "the first arabicPeriod item's own mark is \"1.\": {glyph_runs:?}"
+        );
+    }
+
+    #[test]
+    fn an_autonum_mark_takes_its_paragraphs_first_runs_bold_and_italic() {
+        // PowerPoint's own export of `Test_Examples/pptx/poi_aascu.org_
+        // workarea_downloadasset.aspx_id=5864.pptx` slide22 draws all seven
+        // of its `arabicPeriod` numbers in BOLD ITALIC, matching the
+        // `b="1" i="1"` on the run each one marks. An auto-number is text
+        // this engine composes out of the paragraph's own character
+        // formatting, so it inherits that formatting.
+        let shape_id = ObjectId::from_key("autonum_weight#1");
+        let sz_centipt = 2000;
+        let run = run_with_text(shape_id, 0, 0, "Caring", sz_centipt);
+        let full_width_emu = total_advance(&run.glyphs_emu);
+        let scene = scene_with_shape_width(shape_id, full_width_emu + 4_000_000);
+        let run_styles = [ResolvedRunStyle {
+            shape_id,
+            paragraph_index: 0,
+            run_index: 0,
+            bold: true,
+            italic: true,
+            underline: xenon_raster::backend::TextDecoration::None,
+            strike: xenon_raster::backend::TextDecoration::None,
+            baseline_shift_pct1000: 0,
+            typeface: None,
+            family: FontFamily::Carlito,
+        }];
+        let bullets = [auto_num_bullet_for(shape_id, 0, 0, "arabicPeriod", None)];
+        let glyph_runs =
+            build_glyph_runs(vec![run], &run_styles, &[], &[], &[], &bullets, &scene);
+
+        assert_eq!(glyph_runs.len(), 2, "{glyph_runs:?}");
+        let mark = &glyph_runs[1].1;
+        assert!(
+            mark.bold && mark.italic,
+            "the mark takes the run's own weight: {mark:?}"
+        );
+        assert_eq!(
+            mark.glyphs,
+            shape_glyphs_emu("1.", sz_centipt, crate::fonts::CARLITO_BOLD_ITALIC),
+            "and is shaped against the real Bold Italic face, not Regular"
+        );
+    }
+
+    #[test]
+    fn a_buchar_mark_keeps_its_own_regular_weight() {
+        // The other half of the same rule: an `a:buChar` is a glyph the
+        // document names outright, dressed by its own `a:buFont`/
+        // `a:buSzPct`/`a:buClr` rather than by the run's weight. Unchanged
+        // behaviour, pinned here so the auto-number rule above cannot
+        // silently widen onto the far more common bullet kind.
+        let shape_id = ObjectId::from_key("buchar_weight#1");
+        let sz_centipt = 2000;
+        let run = run_with_text(shape_id, 0, 0, "Caring", sz_centipt);
+        let full_width_emu = total_advance(&run.glyphs_emu);
+        let scene = scene_with_shape_width(shape_id, full_width_emu + 4_000_000);
+        let run_styles = [ResolvedRunStyle {
+            shape_id,
+            paragraph_index: 0,
+            run_index: 0,
+            bold: true,
+            italic: true,
+            underline: xenon_raster::backend::TextDecoration::None,
+            strike: xenon_raster::backend::TextDecoration::None,
+            baseline_shift_pct1000: 0,
+            typeface: None,
+            family: FontFamily::Carlito,
+        }];
+        let bullets = [char_bullet_for(shape_id, 0, "\u{2022}")];
+        let glyph_runs =
+            build_glyph_runs(vec![run], &run_styles, &[], &[], &[], &bullets, &scene);
+
+        assert_eq!(glyph_runs.len(), 2, "{glyph_runs:?}");
+        let mark = &glyph_runs[1].1;
+        assert!(
+            !mark.bold && !mark.italic,
+            "an a:buChar mark stays upright regular: {mark:?}"
         );
     }
 
