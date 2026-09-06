@@ -797,6 +797,26 @@ pub struct ShadowPaint {
     pub blur_emu: i64,
 }
 
+/// One shape's resolved `a:glow` effect (`xenon_core::theme::
+/// resolve_slide_glows` -- direct `p:spPr/a:effectLst` authoring only, see
+/// that function's own doc comment for why no theme tier). The same
+/// "backend-agnostic local type, converted field-by-field at the caller
+/// boundary" posture [`ShadowPaint`] already establishes, and like it the
+/// radius stays in EMU so the render scale `k` applies at paint time.
+/// Consumed only by `crate::render::paint_outer_glow`, which reuses
+/// [`ShadowPaint`]'s own ring stack rather than adding a backend
+/// primitive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GlowPaint {
+    /// The resolved glow colour -- alpha carries the authored `a:alpha`,
+    /// and is the glow's coverage at its own plateau (measured: the fitted
+    /// peak matches the authored alpha to within 0.002 across 1.00 / 0.95 /
+    /// 0.50 / 0.25).
+    pub color: Rgba8,
+    /// `a:glow@rad`, EMU.
+    pub rad_emu: i64,
+}
+
 /// One shape's resolved `a:softEdge` effect (whether authored directly in
 /// `p:spPr/a:effectLst` or reached through `p:style/a:effectRef` into the
 /// theme's `a:effectStyleLst` — resolved by `xenon_core::theme::

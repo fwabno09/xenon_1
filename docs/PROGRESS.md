@@ -4,6 +4,59 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **`a:glow` is painted, at PowerPoint's own measured falloff** (worktree
+  `wt-glow`, branch `fidelity/text-glow` off `fidelity/artistic-effect-s2`
+  @ `7401ce4`): a shape's direct `p:spPr/a:effectLst/a:glow` was a
+  disclosed scope gap and painted nothing at all.
+
+  **The measurement.** ECMA-376 20.1.8.32 gives `a:glow` a radius and a
+  colour and no falloff between them. Probe decks -- one opaque blue
+  rectangle per slide on white with a pure-red glow, so a straight edge's
+  coverage is exactly `1 - green/255` with no unmixing to do -- exported
+  through PowerPoint's own COM `Slide.Export` at 1x and 4x and sampled
+  along the scanline through the rectangle's middle. Fitting
+  `alpha(d) = A * Phi((D - d) / sigma)`:
+
+  * **rms 0.0009 to 0.0016** of full coverage on every probe. The falloff
+    is a gaussian-blurred *dilated* step, not a linear ramp and not a plain
+    blur of the silhouette.
+  * `sigma / rad` = **0.1663 +- 0.0007** across radii from 6.67 px to
+    133.33 px, a twentyfold span -- one sixth, to 0.2%.
+  * `D / rad` = **0.4512 +- 0.006** over the same nine probes, with no
+    trend against radius (the four sharing a radius agree to 0.0008).
+  * `A` is the authored colour alpha exactly: 1.001 / 0.949 / 0.502 /
+    0.251 measured against 1.00 / 0.95 / 0.50 / 0.25 authored.
+
+  So a glow is the silhouette grown by `0.45 * rad`, blurred with
+  `sigma = rad / 6`, in the authored colour, underneath the shape.
+
+  **The code**: `xenon_core::theme::resolve_slide_glows` resolves it
+  (direct `p:spPr/a:effectLst` only -- all six corpus decks carrying
+  `a:glow` author it directly, so a theme `a:effectRef` tier would be code
+  no fixture could catch being wrong). `xenon_raster::render::
+  paint_outer_glow` paints it by **reusing `paint_outer_shadow`'s existing
+  ring stack unchanged** -- that function grew an explicit `sigma` (its own
+  `blurRad / 2.5` relation moved out to its call site, so the shadow path
+  stays byte-identical) and a `dilate_px`, which is the whole difference
+  between the two effects. A dilated stack also closes its chain with one
+  extra ring flush with the silhouette, for the plateau the eight gaussian
+  bands stop short of; an undilated one skips that.
+
+  **Result**: `lo_sd_shape-text-glow-effect` blur **2.668 -> 0.404**,
+  meanabs 2.820 -> 0.573. Corpus A/B over all 185 fixtures (172 render):
+  **three PNGs changed, all three better, none worse** --
+  `lo_sd_shape-glow-effect` 0.218 -> 0.080 and `lo_sd_effectOrder`
+  1.109 -> 0.729 came along for free.
+
+  **Still open, measured and disclosed.** Of the target's remaining error,
+  **64% is the text glow** -- that fixture's run also carries
+  `a:rPr/a:effectLst/a:glow rad="254000"`, which needs the glyph *outline*
+  dilated rather than a silhouette. `paint_glyph_shadow`'s stroke-expansion
+  trick reaches only about a third of that radius before the stroke joins
+  swallow the letterforms, so it is a real piece of work, not a wiring gap.
+  The other 36% is ring banding: eight rings are invisible at a drop
+  shadow's ~4 px radius and just visible at a glow's 40 px. The ring area's
+  own mean absolute error is **0.20**, so a finer table would buy little.
 - **`a:objectDefaults` is not a render-time fill source** (worktree
   `wt-artistic-s2`, branch `fidelity/artistic-effect-s2` off
   `fidelity/scene3d-camera` @ `26ca2d7`): SPEC-04 LR-A1 lists

@@ -6273,6 +6273,7 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
             resolved.background_alpha_pct1000,
             &resolved.line_ends,
             &shadows,
+            &[],
             &soft_edges,
             &resolved.path_gradients,
             resolved.background_gradient.as_ref(),
@@ -6952,6 +6953,7 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
             resolved.background_alpha_pct1000,
             &resolved.line_ends,
             &shadows,
+            &[],
             &soft_edges,
             &resolved.path_gradients,
             resolved.background_gradient.as_ref(),
@@ -7930,6 +7932,7 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
             resolved.background_alpha_pct1000,
             &resolved.line_ends,
             &shadows,
+            &[],
             &soft_edges,
             &resolved.path_gradients,
             resolved.background_gradient.as_ref(),
@@ -12124,5 +12127,74 @@ fn real_world_scene3d_perspective_camera_is_declined_and_stays_flat() {
             (1_318_545 + 3_158_943, 1_776_940 + 1_019_478),
         ],
         "a perspective camera must leave the box exactly as authored"
+    );
+}
+
+/// **A shape's `a:glow` is painted, at the profile PowerPoint measures.**
+///
+/// `Test_Examples/pptx/lo_sd_shape-text-glow-effect.pptx` slide1 is one
+/// ellipse carrying `a:glow rad="381000"` over `accent2` at 95% alpha
+/// (that theme's accent2 is a strong orange). This engine painted nothing
+/// at all for it -- `a:glow` was a disclosed scope gap -- leaving the
+/// slide's whole coloured halo missing.
+///
+/// The expectations below are **PowerPoint's own exported pixels**, not
+/// this engine's: the glow's coverage at a given distance from the shape's
+/// edge follows `alpha(d) = A * Phi((D - d) / sigma)` with
+/// `sigma = rad / 6` and `D = 0.45 * rad`, fitted to PowerPoint's own COM
+/// export of nine probe rectangles to rms 0.0009-0.0016 of full coverage
+/// (see `xenon_raster::render::paint_outer_glow`). At `rad = 381000` EMU
+/// (40 px) that puts the 50% point 18 px outside the ellipse and the last
+/// visible ink around 34 px out, which is what this samples: well inside,
+/// mid-ramp, and past the end.
+///
+/// Sampled along the horizontal through the ellipse's own centre, to the
+/// right of it, so no other shape or text can contribute.
+#[test]
+fn real_world_shape_glow_is_painted_at_powerpoints_own_falloff() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_shape-text-glow-effect.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = &names[0];
+    let png_bytes = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png_bytes);
+    assert!(w > 0 && h > 0);
+
+    // The ellipse: off (2556387, 1563329), ext 3008671 square -> in device
+    // px at 96 DPI, centre (476.9, 322.0), radius 157.9.
+    let cy = 322usize;
+    let at = |x: usize| -> (u8, u8, u8) {
+        let i = (cy * (w as usize) + x) * 4;
+        (pixels[i], pixels[i + 1], pixels[i + 2])
+    };
+    // How far from white a sample is -- the glow is the only thing that
+    // can tint this row outside the ellipse.
+    let tint = |x: usize| -> i32 {
+        let (r, g, b) = at(x);
+        (255 - i32::from(r)).max(255 - i32::from(g)).max(255 - i32::from(b))
+    };
+
+    let edge = 477 + 158; // the ellipse's own right edge, px
+    // Just outside the edge the glow is at its plateau: 95% of an opaque
+    // orange is unmistakably not white.
+    assert!(
+        tint(edge + 3) > 120,
+        "glow missing just outside the shape: tint {}",
+        tint(edge + 3)
+    );
+    // At the measured 50% point (18px out) it is still strong, and by
+    // 34px out it has run out -- the ramp, not a flat disc of colour.
+    assert!(
+        tint(edge + 18) > 40 && tint(edge + 18) < tint(edge + 3),
+        "mid-ramp sample {} must be weaker than the plateau {}",
+        tint(edge + 18),
+        tint(edge + 3)
+    );
+    assert!(
+        tint(edge + 45) < 12,
+        "the glow must be spent 45px out (rad is 40px): tint {}",
+        tint(edge + 45)
     );
 }

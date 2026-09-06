@@ -2834,6 +2834,134 @@ fn outer_shadow_in_effect_lst_text(
     })
 }
 
+/// One fully resolved `a:glow`: the resolved colour (base plus the full
+/// LR-A2 transform chain, so an authored `a:alpha` lands in
+/// [`ResolvedColor::a`]) and the radius, still in EMU so the render scale
+/// `k` applies at paint time -- the same posture
+/// [`ResolvedOuterShadow::blur_emu`] and [`ResolvedSoftEdge::rad_emu`]
+/// already take.
+///
+/// **What `rad` means, measured.** ECMA-376 20.1.8.32 gives `a:glow` a
+/// radius and a colour and no falloff between them, so the profile cannot
+/// be read off the standard. Probe decks -- one opaque blue rectangle per
+/// slide on white with a pure-red glow, so a straight edge's coverage is
+/// exactly `1 - green/255` with no unmixing to do -- exported through
+/// PowerPoint's own COM `Slide.Export` at 1x and 4x, sampled along the
+/// scanline through the rectangle's middle:
+///
+/// * The falloff is a **Gaussian-blurred, dilated step**. Fitting
+///   `alpha(d) = A * Phi((D - d) / sigma)` to the measured profile lands
+///   at **rms 0.0009 to 0.0016** of full coverage on every probe -- that
+///   is the shape of the curve, not a curve fitted to one radius.
+/// * `sigma / rad` measures **0.1663 +- 0.0007** across radii from 6.67 px
+///   to 133.33 px, a twentyfold span: a dead constant, and one sixth to
+///   within 0.2%.
+/// * `D / rad` measures **0.4512 +- 0.006** over the same nine probes,
+///   with no trend against radius (the four probes that share `rad` agree
+///   with each other to 0.0008), so the silhouette is dilated by a bit
+///   under half the radius before the blur.
+/// * `A` is the authored colour alpha, exactly: 1.001 / 0.949 / 0.502 /
+///   0.251 measured against 1.00 / 0.95 / 0.50 / 0.25 authored.
+///
+/// So a glow is the shape's own silhouette grown by `0.45 * rad`, blurred
+/// with `sigma = rad / 6`, painted in the authored colour underneath the
+/// shape. `crate::render`'s caller hands both constants to
+/// `xenon_raster::render::paint_outer_glow`, which reuses the shadow ring
+/// stack unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedGlow {
+    /// The resolved glow colour, alpha included.
+    pub color: ResolvedColor,
+    /// `a:glow@rad`, EMU (`0` when unauthored, which is ECMA's default and
+    /// paints nothing).
+    pub rad_emu: i64,
+}
+
+/// [`outer_shadow_in_effect_lst_text`]'s `a:glow` sibling: find the
+/// `a:glow` child of an already-located `a:effectLst` span, read `@rad`
+/// off its own start tag, and resolve its own `EG_ColorChoice` child.
+/// `None` when the span has no `a:glow` (the schema-legal empty
+/// `<a:effectLst/>` included) or its colour does not resolve -- never
+/// fabricated, the same posture every sibling reader in this module takes.
+/// A `phClr` here does not resolve, for the identical reason
+/// [`shape_direct_outer_shadow`]'s own doc comment gives: a direct
+/// authoring site has no style-matrix substitution source.
+fn glow_in_effect_lst_text(
+    text: &str,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedGlow> {
+    let glow_start = find_tag_start(text, "glow")?;
+    let glow_end = find_tag_close(text, glow_start, "glow")?;
+    let rad_emu = extract_own_attr(text, glow_start, "rad")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let FillRef { base, transforms } = color_ref_in(&text[glow_start..glow_end])?;
+    let rgb = resolve_fill_color_ref(&base, clr_map, scheme)?;
+    let color = apply_color_transforms((rgb.r, rgb.g, rgb.b), &transforms);
+    Some(ResolvedGlow { color, rad_emu })
+}
+
+/// A shape's own direct `p:spPr/a:effectLst/a:glow`, fully resolved --
+/// [`shape_direct_outer_shadow`]'s glow sibling, reading the identical bag
+/// entry.
+///
+/// **Direct authoring only, deliberately.** `a:outerShdw` additionally
+/// reaches through `p:style/a:effectRef` into the theme's
+/// `a:effectStyleLst`; a glow does not, here. No corpus deck authors a
+/// glow that way -- of the six decks carrying `a:glow` at all, every one
+/// authors it directly in a `p:spPr` or an `a:rPr` -- so the theme tier
+/// would be code no fixture could catch being wrong. It is a strictly
+/// additive follow-up if one ever appears.
+fn shape_direct_glow(
+    sp_pr_bag: &UnknownBag,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Option<ResolvedGlow> {
+    let effect_lst_bytes = sp_pr_bag
+        .entries()
+        .iter()
+        .find(|e| element_local_name(&e.bytes) == Some(b"effectLst".as_slice()))
+        .map(|e| e.bytes.as_slice())?;
+    let text = std::str::from_utf8(effect_lst_bytes).ok()?;
+    glow_in_effect_lst_text(text, clr_map, scheme)
+}
+
+/// Every shape in `tree` (descending into groups) carrying a resolvable
+/// direct `a:glow`, paired with it -- [`resolve_slide_shadows`]'s glow
+/// sibling, with the identical `Picture`/`GraphicFrame` exclusion that
+/// function's own doc comment explains.
+#[must_use]
+pub fn resolve_slide_glows(
+    tree: &ShapeTree,
+    clr_map: &ClrMap,
+    scheme: &ColorScheme,
+) -> Vec<(xenon_model::object_id::ObjectId, ResolvedGlow)> {
+    fn walk(
+        nodes: &[ShapeNode],
+        clr_map: &ClrMap,
+        scheme: &ColorScheme,
+        out: &mut Vec<(xenon_model::object_id::ObjectId, ResolvedGlow)>,
+    ) {
+        for node in nodes {
+            match node {
+                ShapeNode::Shape(s) | ShapeNode::Connector(s) => {
+                    if let Some(sp_pr) = &s.sp_pr {
+                        if let Some(glow) = shape_direct_glow(&sp_pr.unknown, clr_map, scheme) {
+                            out.push((s.id, glow));
+                        }
+                    }
+                }
+                ShapeNode::Group(g) => walk(&g.children, clr_map, scheme, out),
+                ShapeNode::Picture(_) | ShapeNode::GraphicFrame(_) => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&tree.shapes, clr_map, scheme, &mut out);
+    out
+}
+
 /// A run's own direct `a:rPr/a:effectLst/a:outerShdw`, fully resolved --
 /// [`shape_direct_outer_shadow`]'s run-level sibling, tier 1 of
 /// `xenon_core::text`'s run-shadow placeholder/master chain (that module's
@@ -6842,6 +6970,55 @@ mod tests {
         let mut bag = UnknownBag::new();
         bag.push(Anchor::AtStart, xml.to_vec());
         bag
+    }
+
+    /// The corpus's own shape glow
+    /// (`Test_Examples/pptx/lo_sd_shape-text-glow-effect.pptx` slide1's
+    /// "Ellipszis 3": `a:glow rad="381000"` over `accent2` at 95% alpha)
+    /// reads back as its radius and its fully-transformed colour -- the
+    /// `a:alpha` landing in the resolved alpha is what
+    /// `xenon_raster::render::paint_outer_glow` uses as the glow's own
+    /// plateau coverage, measured equal to the authored alpha.
+    #[test]
+    fn shape_direct_glow_reads_the_corpus_radius_and_colour() {
+        let (scheme, map) = scheme_and_map();
+        // The fixture's own `accent2` is written here as the literal
+        // colour it resolves to, so this test needs no scheme entry of its
+        // own -- the radius and the alpha are what it is pinning.
+        let bag = bag_with(
+            br#"<a:effectLst><a:glow rad="381000"><a:srgbClr val="ED7D31"><a:alpha val="95000"/></a:srgbClr></a:glow></a:effectLst>"#,
+        );
+        let glow = shape_direct_glow(&bag, &map, &scheme).expect("resolves");
+        assert_eq!(glow.rad_emu, 381_000);
+        assert_eq!((glow.color.r, glow.color.g, glow.color.b), (0xED, 0x7D, 0x31));
+        assert_eq!(glow.color.a, 242); // 95% of 255, rounded
+    }
+
+    /// An `a:effectLst` with no `a:glow` -- the schema-legal empty one and
+    /// the far commoner shadow-only one -- resolves nothing, and neither
+    /// does a `p:spPr` with no `a:effectLst` at all. Never fabricated.
+    #[test]
+    fn shape_direct_glow_is_none_without_one() {
+        let (scheme, map) = scheme_and_map();
+        for xml in [
+            br#"<a:effectLst/>"# as &[u8],
+            br#"<a:effectLst><a:outerShdw blurRad="40000"><a:srgbClr val="000000"/></a:outerShdw></a:effectLst>"#,
+            br#"<a:solidFill><a:srgbClr val="FF0000"/></a:solidFill>"#,
+        ] {
+            assert_eq!(shape_direct_glow(&bag_with(xml), &map, &scheme), None);
+        }
+    }
+
+    /// `a:glow`'s radius is ECMA-optional and defaults to zero, which
+    /// paints nothing -- resolved honestly rather than refused, so the
+    /// raster layer's own `rad_emu <= 0` early-out is the single place
+    /// that decision lives.
+    #[test]
+    fn shape_direct_glow_defaults_an_absent_radius_to_zero() {
+        let (scheme, map) = scheme_and_map();
+        let bag = bag_with(br#"<a:effectLst><a:glow><a:srgbClr val="00FF00"/></a:glow></a:effectLst>"#);
+        let glow = shape_direct_glow(&bag, &map, &scheme).expect("resolves");
+        assert_eq!(glow.rad_emu, 0);
     }
 
     #[test]
