@@ -4,6 +4,59 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **poi_45541/45545 title text: triage only, no code change** (branch
+  `fidelity/grad-ramp-r3`). Recorded so the next agent starts from
+  measurements rather than re-deriving them, and because the fix belongs to
+  a lane someone else owns.
+
+  After the two-colour gradient fix below, the trio sits at blur **7.7885**.
+  Oracle decomposition against PowerPoint's own export
+  (`scratchpad/oracle_linespacing.py`): replacing **just the title band**
+  (rows 55..185) with PowerPoint's pixels takes 7.7885 -> **2.3818**, so the
+  title owns **5.41 of the 7.79 (69%)**; everything outside it is worth 2.37.
+
+  **It is not the shadow.** In the title region our dark/shadow pixel count
+  is within 3% of PowerPoint's (51472 vs 53067) and the darkest shadow
+  value matches (1.0 vs 1.3). Note `b3ef639` ("outer-shadow sigma
+  re-measured... blurRad is a 3-sigma radius") is still **unmerged** on
+  `fidelity10/shadow-sigma`; it is not what this fixture needs.
+
+  **It is not font substitution.** The theme asks for Times New Roman for
+  both major and minor, and `C:\Windows\Fonts\times.ttf` is present.
+
+  **It is not the type size.** Title line 1's ink height matches exactly
+  (55 rows vs 55), and set line widths match to 0.7% (709 vs 704, 628 vs
+  625) -- consistent with `6cde26f`'s own 707/702 measurement.
+
+  **What is actually wrong, measured**: we lay down ~14% more glyph ink at
+  the same size (yellow coverage 12168 -> 13988), and the excess is in the
+  *solid core*, not the antialiased edge -- core pixels (coverage >= 0.95)
+  ratio **1.180**, mid 1.142, edge (0.05-0.5) **0.836**; core stem runs
+  average 4.51px against PowerPoint's 4.25px. Separately, the two title
+  lines sit too close: the blank gap between their ink bands is 6 rows
+  against PowerPoint's 14, and our line 2's ink band is 43 rows against 37
+  while sharing the same bottom edge -- i.e. our line 2 reaches *higher*,
+  so this is an ascent/line-box difference, not a pure translation.
+
+  **Ruled out by measurement, so nobody repeats it**: translating title
+  line 2 down by the 8px pitch deficit makes the fixture **worse**
+  (7.7885 -> 8.0408). The naive "our line pitch is short, shift it" fix is
+  wrong.
+
+  **Where the suspicion points, and why this run stopped**: the title path
+  multiplies a flat 1.2em default pitch by a hardcoded
+  `TITLE_LINE_SPACING_PCT1000 = 85_000` for any title placeholder
+  (`text.rs`'s `collect_text_insets`). 1.2em at 44pt is 70.4px, which is
+  close to PowerPoint's measured 69px baseline step here, while
+  1.2 x 0.85 = 59.8px is close to our measured 61px -- so on this deck
+  PowerPoint appears to apply no title reduction at all. That constant
+  carries no measurement provenance in its doc comment, and the 1.2em base
+  it multiplies was calibrated on
+  `poi_aascu.org_workarea_downloadasset.aspx_id=5864` -- a fixture with an
+  active `loop/aascu-s22-textmetrics-r3` lane. Changing title line spacing
+  moves every title placeholder in the corpus and lands in that lane's
+  fixture, so it is left to that owner rather than guessed at here.
+
 - **PowerPoint eases a TWO-COLOUR gradient, and only a two-colour one**
   (branch `fidelity/grad-ramp-r3`, worktree off `land/unified` @ `cc5d23b`).
   Closes the residual `6cde26f` sized and deliberately left: the trio
