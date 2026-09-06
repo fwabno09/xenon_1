@@ -206,16 +206,182 @@
     background: var(--panel-2); border: 1px solid var(--line); border-bottom-width: 2px;
     border-radius: 4px; padding: 0 5px; font: 11px ui-monospace, Consolas, monospace;
   }
+
+  /* --- Slide canvas + selection overlay ---------------------------------- */
+  /* The overlay is chrome, not picture: it draws selection and hit boxes,
+     never slide content. VV-INV-1 forbids a second *rendering* path, and
+     nothing here paints a shape's fill, stroke, text or effect -- the boxes
+     are positioned from the engine's own reported `xfrm` in EMU, expressed
+     as percentages of the deck's own p:sldSz so they stay registered with
+     the engine PNG at any display size. */
+  #canvasWrap { position: relative; display: inline-block; max-width: 100%; max-height: 100%; line-height: 0; }
+  #canvasWrap[hidden] { display: none; }
+  #overlay { position: absolute; inset: 0; pointer-events: none; }
+  #overlay .hit {
+    position: absolute; border: 1px solid rgba(91,157,255,.28); border-radius: 1px;
+    pointer-events: auto; cursor: pointer; transform-origin: center center;
+  }
+  #overlay .hit:hover { border-color: rgba(91,157,255,.85); background: rgba(91,157,255,.10); }
+  #overlay .hit.sel {
+    border: 2px solid var(--accent); background: rgba(91,157,255,.13);
+    box-shadow: 0 0 0 1px rgba(0,0,0,.55);
+  }
+  #overlay .hit.sel::after {
+    content: ""; position: absolute; inset: -5px; border: 1px dashed rgba(91,157,255,.55);
+    border-radius: 3px; pointer-events: none;
+  }
+  body:not(.picking) #overlay { display: none; }
+
+  /* --- Edit panel -------------------------------------------------------- */
+  #edit {
+    width: 372px; flex: none; display: flex; flex-direction: column; min-height: 0;
+    background: var(--panel); border-left: 1px solid var(--line);
+  }
+  #edit[hidden] { display: none; }
+  #edit header { background: none; border: none; border-bottom: 1px solid var(--line); }
+  #editBody { flex: 1; overflow-y: auto; min-height: 0; padding: 10px 12px 16px; }
+  #edit h2 {
+    font-size: 11px; text-transform: uppercase; letter-spacing: .6px;
+    color: var(--ink-dim); margin: 16px 0 7px; font-weight: 650;
+  }
+  #edit h2:first-child { margin-top: 0; }
+  .shapeRow {
+    display: block; width: 100%; text-align: left; margin-bottom: 5px;
+    padding: 6px 9px; font-size: 12.5px; line-height: 1.35;
+  }
+  .shapeRow[aria-pressed="true"] { border-color: var(--accent); background: #1f2a3d; }
+  .shapeRow .k {
+    font: 10.5px ui-monospace, Consolas, monospace; color: var(--ink-dim);
+    text-transform: uppercase; letter-spacing: .4px;
+  }
+  .shapeRow.locked { opacity: .62; }
+  .shapeRow.locked .k { color: var(--warn); }
+  .fieldGrid { display: grid; grid-template-columns: auto 1fr auto 1fr; gap: 6px 8px; align-items: center; }
+  .fieldGrid label { font-size: 11.5px; color: var(--ink-dim); }
+  #edit input[type="number"], #edit input[type="text"], #edit textarea {
+    width: 100%; min-width: 0; padding: 5px 7px; background: var(--bg); color: var(--ink);
+    border: 1px solid var(--line); border-radius: 5px;
+    font: 12px ui-monospace, SFMono-Regular, Consolas, monospace;
+  }
+  #edit textarea { resize: vertical; min-height: 46px; line-height: 1.45; }
+  #edit input:focus, #edit textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+  .runBlock { margin-bottom: 9px; }
+  .runBlock .rk {
+    font: 10.5px ui-monospace, Consolas, monospace; color: var(--ink-dim);
+    margin-bottom: 3px; word-break: break-all;
+  }
+  .btnRow { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+  .btnRow button { padding: 5px 10px; font-size: 12px; }
+  .nudge { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; margin-top: 8px; }
+  .nudge button { padding: 5px 0; font-size: 12px; }
+  .hint { font-size: 11.5px; color: var(--ink-dim); margin-top: 6px; line-height: 1.45; }
+  .hint.warn { color: var(--warn); }
+  #editLog {
+    margin-top: 8px; font: 11px ui-monospace, Consolas, monospace;
+    color: var(--ink-dim); max-height: 168px; overflow-y: auto;
+    background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 7px 8px;
+    white-space: pre-wrap; word-break: break-word;
+  }
+  #editLog .bad { color: var(--err); }
+  #editLog .good { color: var(--info); }
+  #dirtyDot {
+    display: inline-block; width: 7px; height: 7px; border-radius: 50%;
+    background: var(--warn); margin-left: 6px; vertical-align: middle;
+  }
+  /* Same trap the report panel hit: an explicit `display` outranks the
+     `hidden` attribute's UA rule, so the dot showed on a document with no
+     edits -- a false claim, and exactly the sort this viewer must not make.
+     Every element this page toggles with `hidden` needs its own restore. */
+  #dirtyDot[hidden], #sel[hidden], #textWrap[hidden], #edit[hidden],
+  #pickErr[hidden], #fsEmpty[hidden], #saveMsg[hidden] { display: none; }
+
+  /* --- Modal (file picker, save dialog) ---------------------------------- */
+  .modal {
+    position: fixed; inset: 0; z-index: 40; display: flex;
+    align-items: center; justify-content: center; padding: 24px;
+    background: rgba(6,8,11,.72);
+  }
+  .modal[hidden] { display: none; }
+  .sheet {
+    width: min(760px, 100%); max-height: 100%; display: flex; flex-direction: column;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+    box-shadow: 0 20px 60px rgba(0,0,0,.6); overflow: hidden;
+  }
+  .sheet > header {
+    display: flex; gap: 10px; align-items: center; padding: 11px 14px;
+    border-bottom: 1px solid var(--line); background: var(--panel-2);
+  }
+  .sheet > header h2 { margin: 0; font-size: 13px; font-weight: 650; letter-spacing: .3px; }
+  .sheet > header .sp { flex: 1; }
+  .sheetBody { padding: 12px 14px; overflow-y: auto; min-height: 0; }
+  .sheetFoot {
+    display: flex; gap: 8px; align-items: center; padding: 10px 14px;
+    border-top: 1px solid var(--line); background: var(--panel-2);
+  }
+  .sheetFoot .sp { flex: 1; }
+  #crumbs {
+    display: flex; gap: 4px; flex-wrap: wrap; align-items: center; margin-bottom: 10px;
+    font: 11.5px ui-monospace, Consolas, monospace;
+  }
+  #crumbs button { padding: 3px 7px; font-size: 11.5px; }
+  #rootRow { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
+  #rootRow button { padding: 4px 9px; font-size: 12px; }
+  .fsList { list-style: none; margin: 0; padding: 0; }
+  .fsList li { margin-bottom: 4px; }
+  .fsList button {
+    display: flex; gap: 9px; align-items: baseline; width: 100%; text-align: left;
+    padding: 6px 9px; font-size: 13px;
+  }
+  .fsList .ic { width: 15px; flex: none; text-align: center; color: var(--ink-dim); }
+  .fsList .nm { flex: 1; min-width: 0; word-break: break-all; }
+  .fsList .sz { font: 11px ui-monospace, Consolas, monospace; color: var(--ink-dim); flex: none; }
+  .fsList .deck .ic { color: var(--accent); }
+  .empty2 { color: var(--ink-dim); font-size: 12.5px; padding: 8px 2px; }
+  #pickErr { color: var(--err); font-size: 12px; margin-bottom: 10px; word-break: break-word; }
+  #lossBox {
+    font: 11.5px ui-monospace, Consolas, monospace; white-space: pre-wrap; word-break: break-word;
+    background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 9px 10px;
+    max-height: 220px; overflow: auto;
+  }
+
+  /* --- Presentation mode -------------------------------------------------- */
+  /* Deliberately the same <img>-of-engine-bytes path as the main stage: a
+     presentation view that re-drew slides would be the second renderer
+     VV-INV-1 forbids, so this only changes what surrounds the image. */
+  #present {
+    position: fixed; inset: 0; z-index: 60; background: #000;
+    display: flex; align-items: center; justify-content: center; cursor: none;
+  }
+  #present[hidden] { display: none; }
+  #present img { max-width: 100%; max-height: 100%; display: block; }
+  #present.showUi { cursor: default; }
+  #presentBar {
+    position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%);
+    display: flex; gap: 10px; align-items: center; padding: 8px 12px;
+    background: rgba(27,30,36,.94); border: 1px solid var(--line); border-radius: 999px;
+    opacity: 0; transition: opacity .18s ease; pointer-events: none;
+  }
+  #present.showUi #presentBar { opacity: 1; pointer-events: auto; }
+  #presentCount { font: 12px ui-monospace, Consolas, monospace; color: var(--ink-dim); min-width: 72px; text-align: center; }
+  #presentMsg {
+    position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+    color: var(--ink-dim); font: 13px ui-monospace, Consolas, monospace; text-align: center;
+    padding: 40px; pointer-events: none;
+  }
+  #presentMsg[hidden] { display: none; }
 </style>
 </head>
 <body>
 
 <header>
   <h1>Xenon<span>·</span>Viewer</h1>
+  <button id="browseBtn" title="Browse this machine for a presentation (o)">Browse…</button>
   <input id="path" type="text" spellcheck="false"
-         placeholder="path to a .pptx  —  e.g. corpus/00_smoke/three-slides.pptx"
+         placeholder="path to a .pptx  —  or press Browse"
          aria-label="Path to a .pptx file">
   <button id="openBtn" class="primary">Open</button>
+  <button id="presentBtn" disabled title="Present full screen (f)">Present</button>
+  <button id="editBtn" aria-pressed="false" disabled title="Edit panel (e)">Edit</button>
   <button id="verifyBtn" disabled>Verify</button>
 </header>
 
@@ -227,7 +393,11 @@
       No deck open. Type a path above and press <kbd>Enter</kbd>.
       <code>xenon-viewer path/to/deck.pptx</code>
     </div>
-    <img id="slide" alt="" hidden>
+    <div id="canvasWrap" hidden>
+      <img id="slide" alt="" hidden>
+      <!-- Chrome, never picture: see #overlay in the stylesheet. -->
+      <div id="overlay"></div>
+    </div>
     <div id="slideErr" role="alert"></div>
 
     <!-- Explicit prev/next, so slide navigation never depends on the page
@@ -268,6 +438,128 @@
 
     <div id="reportNote"></div>
   </aside>
+
+<aside id="edit" hidden>
+  <header><h1>Edit<span id="dirtyDot" hidden title="this session has applied edits"></span></h1></header>
+  <div id="editBody">
+
+    <h2>Shapes on this slide</h2>
+    <div id="shapeList"></div>
+    <div id="shapeNote" class="hint"></div>
+
+    <div id="sel" hidden>
+      <h2>Selected</h2>
+      <div id="selHead" class="hint"></div>
+
+      <h2>Transform</h2>
+      <div class="fieldGrid">
+        <label for="fx">X</label><input id="fx" type="number" step="1">
+        <label for="fy">Y</label><input id="fy" type="number" step="1">
+        <label for="fw">W</label><input id="fw" type="number" step="1">
+        <label for="fh">H</label><input id="fh" type="number" step="1">
+        <label for="frot">Rot°</label><input id="frot" type="number" step="0.5">
+        <label for="fstep">Step</label><input id="fstep" type="number" step="1" value="91440">
+      </div>
+      <div class="nudge">
+        <button id="nLeft" title="Move left one step">←</button>
+        <button id="nUp" title="Move up one step">↑</button>
+        <button id="nDown" title="Move down one step">↓</button>
+        <button id="nRight" title="Move right one step">→</button>
+      </div>
+      <div class="btnRow">
+        <button id="flipH">Flip H</button>
+        <button id="flipV">Flip V</button>
+        <button id="rotCcw">↺ 15°</button>
+        <button id="rotCw">↻ 15°</button>
+        <button id="applyXfrm" class="primary">Apply transform</button>
+      </div>
+      <div class="hint">Units are EMU (914 400 per inch); the step box defaults to 0.1&nbsp;in.
+        Values shown are the engine&rsquo;s own <code>xfrm</code> for this shape.</div>
+
+      <div id="textWrap" hidden>
+        <h2>Text runs</h2>
+        <div id="runs"></div>
+        <div class="hint">Each box is one <code>a:r</code> run. Editing splits nothing and merges
+          nothing &mdash; <code>set_run_text</code> replaces one run&rsquo;s text and leaves its
+          properties and every sibling run untouched.</div>
+      </div>
+    </div>
+
+    <h2>Document</h2>
+    <div class="btnRow">
+      <button id="saveBtn" class="primary">Save a copy…</button>
+      <button id="resetBtn" class="danger">Reset all edits</button>
+    </div>
+    <div class="hint">Reset is the engine&rsquo;s <code>reset_all</code>: it drops every edit this
+      session made and returns the document to what was opened. There is no per-edit undo &mdash;
+      the engine&rsquo;s frozen op set has none, and a viewer-side one would be a guess at what it
+      would have done.</div>
+
+    <h2>Transaction log</h2>
+    <div id="editLog">no transactions yet</div>
+    <div class="hint">Each line is the engine&rsquo;s own <code>apply_transaction</code> reply or
+      <code>error-0.1</code> record, verbatim.</div>
+  </div>
+</aside>
+
+<div id="picker" class="modal" hidden role="dialog" aria-modal="true" aria-label="Open a presentation">
+  <div class="sheet">
+    <header>
+      <h2>Open a presentation</h2>
+      <span class="sp"></span>
+      <button id="pickUp" title="Parent folder">↑ Up</button>
+      <button id="pickClose">Close</button>
+    </header>
+    <div class="sheetBody">
+      <div id="rootRow"></div>
+      <div id="crumbs"></div>
+      <div id="pickErr" hidden></div>
+      <ul id="fsDirs" class="fsList"></ul>
+      <ul id="fsDecks" class="fsList"></ul>
+      <div id="fsEmpty" class="empty2" hidden></div>
+    </div>
+    <div class="sheetFoot">
+      <input id="pickPath" type="text" spellcheck="false"
+             placeholder="…or type a full path" aria-label="Path to open"
+             style="flex:1;min-width:0;padding:6px 9px;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:6px;font:12px ui-monospace,Consolas,monospace">
+      <button id="pickGo" class="primary">Open</button>
+    </div>
+  </div>
+</div>
+
+<div id="saveSheet" class="modal" hidden role="dialog" aria-modal="true" aria-label="Save a copy">
+  <div class="sheet">
+    <header><h2>Save a copy</h2><span class="sp"></span><button id="saveClose">Close</button></header>
+    <div class="sheetBody">
+      <div class="hint" style="margin-top:0">The engine serialized the document it is holding.
+        Its own loss summary, verbatim:</div>
+      <div id="lossBox">—</div>
+      <div class="hint" id="saveMode"></div>
+      <h2 style="font-size:11px;text-transform:uppercase;letter-spacing:.6px;color:var(--ink-dim);margin:16px 0 7px">Write to a file on this machine</h2>
+      <input id="savePath" type="text" spellcheck="false" aria-label="Destination path"
+             style="width:100%;padding:6px 9px;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:6px;font:12px ui-monospace,Consolas,monospace">
+      <div class="hint">This never overwrites. If the path already exists the engine&rsquo;s host
+        refuses and says so &mdash; pick a new filename.</div>
+      <div id="saveMsg" class="hint"></div>
+    </div>
+    <div class="sheetFoot">
+      <button id="saveDownload">Download</button>
+      <span class="sp"></span>
+      <button id="saveWrite" class="primary">Write file</button>
+    </div>
+  </div>
+</div>
+
+<div id="present" hidden>
+  <img id="presentImg" alt="">
+  <div id="presentMsg" hidden></div>
+  <div id="presentBar">
+    <button id="pPrev" aria-label="Previous slide">&#9664;</button>
+    <span id="presentCount">-</span>
+    <button id="pNext" aria-label="Next slide">&#9654;</button>
+    <button id="pExit">Exit</button>
+  </div>
+</div>
 </main>
 
 <footer>
@@ -277,7 +569,10 @@
   <span><kbd>Home</kbd><kbd>End</kbd> first/last</span>
   <span><kbd>v</kbd> verify</span>
   <span><kbd>Esc</kbd> cancel</span>
-  <span id="scope">first slice: open · navigate · polled verify · virtualized strip and report list — still no overlay drawing, no report export, no before/after compare</span>
+  <span><kbd>o</kbd> browse</span>
+  <span><kbd>e</kbd> edit</span>
+  <span><kbd>f</kbd> present</span>
+  <span id="scope">browse and open · navigate · present · polled verify · virtualized strip and report list · selection overlay · edit text and transforms (the engine’s frozen three ops) · save a copy — still no report export, no before/after compare, and no insert/delete/style/reorder editing</span>
 </footer>
 
 <script>
@@ -364,7 +659,10 @@ function applyDeck(state) {
     slideCount = 0;
     $("empty").hidden = false;
     $("slide").hidden = true;
+    $("canvasWrap").hidden = true;
     $("verifyBtn").disabled = true;
+    $("presentBtn").disabled = true;
+    $("editBtn").disabled = true;
     $("stripWin").replaceChildren();
     $("stripSpacer").style.height = "0px";
     setStatus("no deck open");
@@ -376,7 +674,10 @@ function applyDeck(state) {
   slideCy = state.slide_cy_emu > 0 ? state.slide_cy_emu : 6858000;
   $("path").value = state.path;
   $("empty").hidden = true;
+  $("canvasWrap").hidden = false;
   $("verifyBtn").disabled = false;
+  $("presentBtn").disabled = false;
+  $("editBtn").disabled = false;
   measureThumb();
   paintStrip();
   showSlide(0);
@@ -389,6 +690,19 @@ function applyDeck(state) {
   // was swallowed and nothing moved. Hand focus back to the document, which
   // is exactly when a user first reaches for the keyboard.
   $("path").blur();
+  // A different document: the previous one's selection, shape list, dirty
+  // flag and transaction log all describe something no longer open, and
+  // carrying any of them over would be the quiet staleness the render cache
+  // generation exists to prevent on the server side.
+  slideShapes = [];
+  shapesAsked = false;
+  clearSelection();
+  dirty = false;
+  $("dirtyDot").hidden = true;
+  const log = $("editLog");
+  log.dataset.empty = "";
+  log.replaceChildren(document.createTextNode("no transactions yet"));
+  if (editOpen()) loadShapes();
 }
 
 async function openDeck() {
@@ -405,7 +719,11 @@ async function openDeck() {
       $("empty").hidden = false;
       $("empty").replaceChildren(textNode("div", null, data.error || "open failed"));
       $("slide").hidden = true;
+      $("canvasWrap").hidden = true;
       $("report").hidden = true;
+      $("edit").hidden = true;
+      document.body.classList.remove("picking");
+      $("editBtn").setAttribute("aria-pressed", "false");
       dropThumbs();
       $("stripWin").replaceChildren();
       // The spacer is what gives the virtualized strip its scroll height, so
@@ -559,7 +877,9 @@ function startRenderTicker(seq, n, total) {
 
 async function showSlide(n) {
   if (slideCount === 0) return;
+  const was = current;
   current = Math.max(0, Math.min(n, slideCount - 1));
+  const movedSlide = was !== current;
 
   const top = current * thumbH;
   const strip = $("strip");
@@ -572,6 +892,20 @@ async function showSlide(n) {
   $("counter").textContent = `${current + 1} / ${slideCount}`;
   $("prevBtn").disabled = current === 0;
   $("nextBtn").disabled = current === slideCount - 1;
+
+  // The shape tree belongs to a slide, so moving slides invalidates it and
+  // any selection into it. Cleared synchronously here rather than after the
+  // render, so no stale outline is ever painted over a new slide.
+  if (movedSlide) {
+    slideShapes = [];
+    shapesAsked = false;
+    selectedId = null;
+    selectedShape = null;
+    selectedText = null;
+    $("sel").hidden = true;
+    $("overlay").replaceChildren();
+    if (editOpen()) loadShapes();
+  }
 
   const img = $("slide");
   const err = $("slideErr");
@@ -602,6 +936,7 @@ async function showSlide(n) {
     img.src = url;
     img.alt = `Slide ${current + 1}`;
     img.hidden = false;
+    $("canvasWrap").hidden = false;
     // VV-REQ-10's round-trip target is \pending in the spec ("measured
     // Spike wk 12--13"), so this reports the real measurement rather than
     // asserting a budget.
@@ -643,6 +978,11 @@ function stopPolling() {
 async function runVerify() {
   if (verifyJob !== null) return;
   $("report").hidden = false;
+  // One right-hand dock, two panels: showing the report hides the edit
+  // panel rather than squeezing the stage between both.
+  $("edit").hidden = true;
+  document.body.classList.remove("picking");
+  $("editBtn").setAttribute("aria-pressed", "false");
   verifyRunningUi(true);
   pollsAnswered = 0;
   $("verifyLine").textContent = "verifying — starting the engine call…";
@@ -719,6 +1059,11 @@ function failVerify(detail) {
   stopPolling();
   verifyRunningUi(false);
   $("report").hidden = false;
+  // One right-hand dock, two panels: showing the report hides the edit
+  // panel rather than squeezing the stage between both.
+  $("edit").hidden = true;
+  document.body.classList.remove("picking");
+  $("editBtn").setAttribute("aria-pressed", "false");
   $("filters").hidden = true;
   $("diagsView").hidden = true;
   $("reportNote").replaceChildren(textNode("div", null, detail));
@@ -973,15 +1318,842 @@ for (const b of document.querySelectorAll("#filters button")) {
 }
 
 // SPEC-09's keyboard map, the subset this slice implements.
+
+// ===========================================================================
+// File picker: "open any deck on this machine" without knowing its path.
+//
+// Every row here comes from /api/browse, which lists names only. The page
+// never reads a file itself -- opening still goes through /api/open, which
+// still goes through Engine::open.
+// ===========================================================================
+let pickCwd = "";
+
+function openPicker() {
+  $("picker").hidden = false;
+  $("pickPath").value = $("path").value;
+  // Start where the current deck lives, so "open the one next to this one"
+  // is one click rather than a re-navigation.
+  const here = $("path").value.trim();
+  const cut = Math.max(here.lastIndexOf("/"), here.lastIndexOf("\\"));
+  browseTo(cut > 0 ? here.slice(0, cut) : pickCwd);
+}
+
+function closePicker() {
+  $("picker").hidden = true;
+}
+
+async function browseTo(dir) {
+  const url = "/api/browse" + (dir ? "?path=" + encodeURIComponent(dir) : "");
+  let data;
+  try {
+    data = await (await fetch(url)).json();
+  } catch (e) {
+    $("pickErr").hidden = false;
+    $("pickErr").textContent = "browse failed: " + e;
+    return;
+  }
+  pickCwd = data.path || "";
+  $("pickUp").disabled = !data.parent;
+  $("pickUp").dataset.to = data.parent || "";
+
+  const roots = $("rootRow");
+  roots.replaceChildren(...(data.roots || []).map((r) => {
+    const b = textNode("button", null, r.label);
+    b.title = r.path;
+    b.addEventListener("click", () => browseTo(r.path));
+    return b;
+  }));
+
+  // Breadcrumbs are split from the server's own canonical path string, so
+  // clicking one sends back a prefix of exactly what the server sent us.
+  const crumbs = $("crumbs");
+  crumbs.replaceChildren();
+  if (pickCwd) {
+    const sep = pickCwd.includes("\\") ? "\\" : "/";
+    const parts = pickCwd.split(sep).filter((p) => p.length > 0);
+    let acc = pickCwd.startsWith(sep) ? sep : "";
+    parts.forEach((part, i) => {
+      acc = i === 0 && acc === "" ? part + sep : acc + part + sep;
+      const target = acc;
+      const b = textNode("button", null, part);
+      b.addEventListener("click", () => browseTo(target));
+      crumbs.append(b);
+    });
+  }
+
+  if (data.error) {
+    $("pickErr").hidden = false;
+    $("pickErr").textContent = data.error;
+  } else {
+    $("pickErr").hidden = true;
+  }
+
+  const dirs = data.dirs || [];
+  const decks = data.decks || [];
+  $("fsDirs").replaceChildren(...dirs.map((d) => fsRow("\u{1F4C1}", d.name, null, "dir", () => browseTo(d.path))));
+  $("fsDecks").replaceChildren(...decks.map((d) =>
+    fsRow("\u{1F4C4}", d.name, humanBytes(d.size), "deck", () => {
+      closePicker();
+      $("path").value = d.path;
+      openDeck();
+    })));
+
+  const bare = pickCwd && dirs.length === 0 && decks.length === 0 && !data.error;
+  $("fsEmpty").hidden = !bare;
+  if (bare) $("fsEmpty").textContent = "No sub-folders and no .pptx/.pptm/.ppsx/.potx files here.";
+  if (!pickCwd) {
+    $("fsEmpty").hidden = false;
+    $("fsEmpty").textContent = "Pick a starting place above, or type a full path below.";
+  }
+}
+
+function fsRow(icon, name, size, cls, onClick) {
+  const li = document.createElement("li");
+  const b = document.createElement("button");
+  b.className = cls;
+  b.append(textNode("span", "ic", icon), textNode("span", "nm", name));
+  if (size) b.append(textNode("span", "sz", size));
+  b.addEventListener("click", onClick);
+  li.append(b);
+  return li;
+}
+
+function humanBytes(n) {
+  if (!Number.isFinite(n)) return "";
+  if (n < 1024) return n + " B";
+  if (n < 1024 * 1024) return (n / 1024).toFixed(0) + " KB";
+  return (n / 1048576).toFixed(1) + " MB";
+}
+
+// ===========================================================================
+// Editing.
+//
+// **The page composes transactions; it decides nothing about them.** Every
+// mutation below is a DM-REQ-17 transaction posted to /api/edit and handed
+// straight to Engine::apply_transaction. The op set is the engine's frozen
+// three -- set_run_text, set_shape_transform, reset_all -- and this panel
+// exposes exactly those three and claims no more. There is no client-side
+// validation of targets or ranges: the engine owns that grammar, and a
+// second copy here would drift.
+//
+// What that means for the UI, stated where a user can see it rather than
+// buried: no insert, no delete, no style change, no reorder, no slide
+// add/remove. Those are not hidden behind a disabled button; they are absent
+// because the engine has no op for them.
+// ===========================================================================
+const EMU_PER_INCH = 914400;
+
+// model_view's "shape"/"text" kinds answer sp and cxnSp. set_shape_transform
+// reaches sp, cxnSp and grpSp (a group's own p:grpSpPr), and any shape nested
+// inside a group. Pictures and graphic frames are reachable by neither. These
+// two facts are the engine's, verified against its own responses at runtime
+// below rather than assumed -- a shape row is marked read-only only when the
+// engine actually refused the query, and the refusal text it gave is shown.
+let slideShapes = [];
+// An empty `slideShapes` is ambiguous on its own: it means both "not asked
+// yet" and "asked, and this slide really has no shapes". Printing the second
+// message for the first case flashed a false statement about the document
+// every time a deck opened with the panel up, so the two are tracked apart.
+let shapesAsked = false;
+let selectedId = null;
+let selectedShape = null;
+let selectedText = null;
+let shapeSeq = 0;
+let dirty = false;
+
+function editOpen() {
+  return !$("edit").hidden;
+}
+
+function toggleEdit() {
+  const showing = editOpen();
+  $("edit").hidden = showing;
+  if (!showing) {
+    $("report").hidden = true;
+    document.body.classList.add("picking");
+    loadShapes();
+  } else {
+    document.body.classList.remove("picking");
+  }
+  $("editBtn").setAttribute("aria-pressed", String(!showing));
+}
+
+function logEdit(text, cls) {
+  const box = $("editLog");
+  if (box.dataset.empty !== "no") { box.replaceChildren(); box.dataset.empty = "no"; }
+  const line = textNode("div", cls, text);
+  box.prepend(line);
+}
+
+/// POST one transaction. Returns the parsed reply on success, null on
+/// refusal -- and in both cases logs the engine's own bytes, because a
+/// mutation UI that paraphrased a rejection would be hiding the one string
+/// that says why.
+async function postEdit(txn, label) {
+  let res, body;
+  try {
+    res = await fetch("/api/edit", { method: "POST", body: JSON.stringify(txn) });
+    body = await res.text();
+  } catch (e) {
+    logEdit(`${label}: request failed: ${e}`, "bad");
+    return null;
+  }
+  if (!res.ok) {
+    logEdit(`${label} refused → ${body}`, "bad");
+    setStatus(`${label} refused by the engine`);
+    return null;
+  }
+  logEdit(`${label} → ${body}`, "good");
+  dirty = true;
+  $("dirtyDot").hidden = false;
+  // The document changed, so every cached picture of it is stale. The
+  // server dropped its own render cache on the same event; this drops the
+  // page's.
+  dropThumbs();
+  paintStrip();
+  await showSlide(current);
+  await loadShapes();
+  try { return JSON.parse(body); } catch (e) { return null; }
+}
+
+/// Flatten the shape tree /api/model returns for a slide. Group children are
+/// nested in the engine's answer and are individually addressable, so they
+/// are listed individually here (indented by depth) rather than hidden
+/// inside their parent.
+function flattenShapes(list, depth, out) {
+  for (const node of list || []) {
+    out.push({ id: node.object_id, kind: node.node_kind, depth });
+    if (node.children) flattenShapes(node.children, depth + 1, out);
+  }
+  return out;
+}
+
+async function loadShapes() {
+  if (!editOpen() || slideCount === 0) return;
+  const seq = ++shapeSeq;
+  $("shapeList").replaceChildren(textNode("div", "hint", "reading the model…"));
+  $("shapeNote").textContent = "";
+
+  let flat;
+  try {
+    const res = await fetch("/api/model?q=" + encodeURIComponent(JSON.stringify({ kind: "slide", index: current })));
+    const body = await res.text();
+    if (seq !== shapeSeq) return;
+    if (!res.ok) {
+      $("shapeList").replaceChildren(textNode("div", "hint warn", body));
+      return;
+    }
+    flat = flattenShapes(JSON.parse(body).shapes, 0, []);
+  } catch (e) {
+    if (seq !== shapeSeq) return;
+    $("shapeList").replaceChildren(textNode("div", "hint warn", "model query failed: " + e));
+    return;
+  }
+
+  // Ask the engine about each shape. Capped like the thumbnail fan-out and
+  // for the same reason: the engine is one `&mut self`, so an unbounded
+  // fan-out only queues -- and these queries queue behind whatever renders
+  // are already in flight, which on a first open is the main slide plus four
+  // thumbnails. On a real deck that is several seconds before the last
+  // answer arrives.
+  //
+  // So the list is painted after **every batch**, not once at the end. A
+  // static "reading the model…" for six seconds is indistinguishable from a
+  // hang; rows appearing four at a time, with a count of how many are still
+  // outstanding, is the same wait made legible. It is the same reasoning the
+  // verify panel already applies to its own long call.
+  slideShapes = flat;
+  shapesAsked = true;
+  let resolved = 0;
+  for (let i = 0; i < flat.length; i += 4) {
+    const batch = flat.slice(i, i + 4);
+    await Promise.all(batch.map(async (s) => {
+      try {
+        const res = await fetch("/api/model?q=" + encodeURIComponent(JSON.stringify({ kind: "shape", object_id: s.id })));
+        const body = await res.text();
+        if (res.ok) { s.info = JSON.parse(body); s.readable = true; }
+        else { s.readable = false; s.why = body; }
+      } catch (e) { s.readable = false; s.why = String(e); }
+    }));
+    if (seq !== shapeSeq) return;
+    resolved += batch.length;
+    paintShapeList(resolved < flat.length ? flat.length - resolved : 0);
+    paintOverlay();
+  }
+  if (seq !== shapeSeq) return;
+
+  paintShapeList();
+  paintOverlay();
+  // Awaited, so `postEdit` really has settled when it returns. Firing this
+  // and returning left a window in which the transaction had been applied,
+  // the dirty flag cleared, and the run boxes still showing the pre-edit
+  // text -- a transient, but one that reads as "the edit did not take".
+  if (selectedId && !flat.some((s) => s.id === selectedId)) clearSelection();
+  else if (selectedId) await selectShape(selectedId, true);
+}
+
+function shapeLabel(s) {
+  if (s.info && s.info.name) return s.info.name;
+  return s.kind + " " + s.id.slice(0, 8);
+}
+
+/// `pending` is how many shapes the engine has not answered for yet; the
+/// note says so rather than leaving the list looking complete when it is not.
+function paintShapeList(pending) {
+  const list = $("shapeList");
+  if (slideShapes.length === 0) {
+    list.replaceChildren(textNode("div", "hint", shapesAsked
+      ? "This slide's shape tree is empty."
+      : "Not read yet."));
+    $("shapeNote").textContent = "";
+    return;
+  }
+  const rows = slideShapes.map((s) => {
+    const b = document.createElement("button");
+    // Three states, not two: answered, refused, and not-asked-yet. Treating
+    // the third as "refused" (which `!s.readable` alone does, since it is
+    // `undefined` before the query returns) would flash a false "read-only
+    // here" on every shape during the incremental paint.
+    const asked = s.readable !== undefined;
+    b.className = "shapeRow" + (!asked || s.readable ? "" : " locked");
+    b.setAttribute("aria-pressed", String(s.id === selectedId));
+    b.style.marginLeft = (s.depth * 12) + "px";
+    const kind = s.kind + (!asked ? " · asking…" : s.readable ? "" : " · read-only here");
+    b.append(textNode("div", "k", kind), textNode("div", "nm", shapeLabel(s)));
+    b.addEventListener("click", () => selectShape(s.id));
+    return b;
+  });
+  list.replaceChildren(...rows);
+
+  if (pending) {
+    $("shapeNote").className = "hint";
+    $("shapeNote").textContent =
+      `${slideShapes.length} shape(s); still waiting on the engine for ${pending} of them. `
+      + `Model queries queue behind renders — the engine is a single mutable handle.`;
+    return;
+  }
+  const locked = slideShapes.filter((s) => !s.readable).length;
+  $("shapeNote").className = locked ? "hint warn" : "hint";
+  $("shapeNote").textContent = locked === 0
+    ? `${slideShapes.length} shape(s); the engine answered a model query for every one.`
+    : `${slideShapes.length} shape(s). The engine declined a shape query for ${locked} of them — `
+      + `select one to read its exact refusal. Pictures and graphic frames are the usual case: `
+      + `this build can neither read nor transform them.`;
+}
+
+/// Selection outlines, positioned from the engine's own reported xfrm.
+///
+/// Percentages of the deck's own p:sldSz, so the boxes stay registered with
+/// the engine PNG whatever size it is displayed at. A shape whose xfrm the
+/// engine did not report gets no box -- an invented one would be a guess
+/// drawn on top of a real render, which is exactly the kind of fabrication
+/// this viewer is built not to do.
+function paintOverlay() {
+  const ov = $("overlay");
+  if (!ov) return;
+  const boxes = [];
+  for (const s of slideShapes) {
+    const x = s.info && s.info.xfrm;
+    if (!x || !x.off || !x.ext || slideCx <= 0 || slideCy <= 0) continue;
+    const d = document.createElement("div");
+    d.className = "hit" + (s.id === selectedId ? " sel" : "");
+    d.style.left = (100 * x.off.x / slideCx) + "%";
+    d.style.top = (100 * x.off.y / slideCy) + "%";
+    d.style.width = (100 * x.ext.cx / slideCx) + "%";
+    d.style.height = (100 * x.ext.cy / slideCy) + "%";
+    const deg = (x.rot_60kdeg || 0) / 60000;
+    const sx = x.flip_h ? -1 : 1;
+    const sy = x.flip_v ? -1 : 1;
+    if (deg || sx < 0 || sy < 0) d.style.transform = `rotate(${deg}deg) scale(${sx},${sy})`;
+    d.title = shapeLabel(s);
+    d.addEventListener("click", (e) => { e.stopPropagation(); selectShape(s.id); });
+    boxes.push(d);
+  }
+  ov.replaceChildren(...boxes);
+}
+
+function clearSelection() {
+  selectedId = null;
+  selectedShape = null;
+  selectedText = null;
+  $("sel").hidden = true;
+  paintShapeList();
+  paintOverlay();
+}
+
+async function selectShape(id, quiet) {
+  selectedId = id;
+  const s = slideShapes.find((x) => x.id === id);
+  selectedShape = s && s.info ? s.info : null;
+  paintShapeList();
+  paintOverlay();
+  $("sel").hidden = false;
+
+  const head = $("selHead");
+  head.className = "hint";
+  if (!s) { head.textContent = "gone from this slide"; return; }
+
+  if (!s.readable) {
+    // The engine's own refusal, verbatim -- not a viewer paraphrase of it.
+    head.className = "hint warn";
+    head.textContent = s.why || "the engine declined to answer a shape query for this node";
+    setXfrmFields(null);
+    setRunEditors(null, "");
+    $("textWrap").hidden = true;
+    // grpSp is refused by the shape query but IS reachable by
+    // set_shape_transform, so its fields stay live and absolute.
+    const groupish = s.kind === "grpSp";
+    for (const f of ["fx", "fy", "fw", "fh", "frot"]) $(f).disabled = !groupish;
+    $("applyXfrm").disabled = !groupish;
+    if (groupish) {
+      head.textContent += "  —  but set_shape_transform does reach a group's own p:grpSpPr, "
+        + "so the fields below still apply. They start empty because the engine did not report "
+        + "current values; anything you leave blank is left unchanged.";
+    }
+    return;
+  }
+
+  for (const f of ["fx", "fy", "fw", "fh", "frot"]) $(f).disabled = false;
+  $("applyXfrm").disabled = false;
+  const x = selectedShape.xfrm;
+  head.textContent = `${selectedShape.name || s.kind} · ${s.kind} · z-index ${selectedShape.z_index}`
+    + (selectedShape.placeholder ? ` · placeholder ${selectedShape.placeholder.type}` : "")
+    + (x ? ` · xfrm from ${x.provenance}` : " · no xfrm on this shape");
+  setXfrmFields(x);
+
+  if (!selectedShape.has_text) {
+    $("textWrap").hidden = true;
+    selectedText = null;
+    return;
+  }
+  try {
+    const res = await fetch("/api/model?q=" + encodeURIComponent(JSON.stringify({ kind: "text", object_id: id })));
+    const body = await res.text();
+    if (selectedId !== id) return;
+    if (!res.ok) { $("textWrap").hidden = false; setRunEditors(null, body); return; }
+    selectedText = JSON.parse(body);
+    $("textWrap").hidden = false;
+    setRunEditors(selectedText, "");
+  } catch (e) {
+    if (selectedId === id) { $("textWrap").hidden = false; setRunEditors(null, String(e)); }
+  }
+  if (!quiet) setStatus(`selected ${shapeLabel(s)}`);
+}
+
+function setXfrmFields(x) {
+  $("fx").value = x && x.off ? x.off.x : "";
+  $("fy").value = x && x.off ? x.off.y : "";
+  $("fw").value = x && x.ext ? x.ext.cx : "";
+  $("fh").value = x && x.ext ? x.ext.cy : "";
+  $("frot").value = x ? ((x.rot_60kdeg || 0) / 60000) : "";
+}
+
+function setRunEditors(text, errText) {
+  const box = $("runs");
+  if (!text) {
+    box.replaceChildren(textNode("div", "hint warn", errText || "no text model"));
+    return;
+  }
+
+  // **Never overwrite what someone is in the middle of typing.**
+  // Committing one run re-reads the whole text model and rebuilds every box,
+  // and that rebuild used to land on top of a box the user had already moved
+  // to -- so tabbing from run 1 to run 2 and typing would silently lose the
+  // typing about a second later, when run 1's transaction came back. The
+  // in-progress box's value, caret and focus are carried across the rebuild.
+  //
+  // **Only genuinely uncommitted typing is carried across.** A box whose
+  // value still equals its last committed value (`dataset.was`) has nothing
+  // to protect, and restoring it anyway would paint a stale string over
+  // whatever the engine now says -- which is exactly what happened after a
+  // `reset_all` fired while a committed box held focus: the document really
+  // had reverted, and the panel showed the old text back over it. Dirty
+  // means dirty; everything else takes the engine's answer.
+  const live = document.activeElement;
+  const dirtyBox =
+    live && live.tagName === "TEXTAREA" && live.dataset.key && live.value !== live.dataset.was;
+  const keep = dirtyBox
+    ? { key: live.dataset.key, value: live.value, start: live.selectionStart, end: live.selectionEnd }
+    : null;
+  // The caret is worth keeping even when the text is not, so focus is
+  // restored separately below for a clean box that happens to be focused.
+  const focusedKey = live && live.tagName === "TEXTAREA" ? live.dataset.key : null;
+
+  const blocks = [];
+  for (const p of text.paragraphs || []) {
+    for (const r of p.runs || []) {
+      const wrap = textNode("div", "runBlock");
+      wrap.append(textNode("div", "rk", r.key));
+      const ta = document.createElement("textarea");
+      ta.value = r.text;
+      ta.rows = Math.min(5, Math.max(1, Math.ceil((r.text.length || 1) / 42)));
+      ta.dataset.key = r.key;
+      ta.dataset.was = r.text;
+      // Commit on blur and on Ctrl/Cmd-Enter; never on every keystroke,
+      // which would send one whole-document re-save per character.
+      ta.addEventListener("blur", () => commitRun(ta));
+      ta.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); ta.blur(); }
+        if (e.key === "Escape") { ta.value = ta.dataset.was; ta.blur(); }
+      });
+      wrap.append(ta);
+      blocks.push(wrap);
+    }
+  }
+  if (blocks.length === 0) blocks.push(textNode("div", "hint", "this shape has a text body with no runs"));
+  box.replaceChildren(...blocks);
+
+  if (keep) {
+    const again = box.querySelector(`textarea[data-key="${cssEscape(keep.key)}"]`);
+    if (again) {
+      again.value = keep.value;
+      again.focus();
+      try { again.setSelectionRange(keep.start, keep.end); } catch (e) { /* value shrank */ }
+    }
+  } else if (focusedKey) {
+    // Clean box: keep the cursor where the user put it, but show what the
+    // engine says rather than what was on screen a moment ago.
+    const again = box.querySelector(`textarea[data-key="${cssEscape(focusedKey)}"]`);
+    if (again) again.focus();
+  }
+}
+
+/// Escape a run key for use inside an attribute selector. Run keys are
+/// engine-generated (`<32 hex>:p<N>:r<M>`) so the colons are the only
+/// character that needs it today, but this goes through the platform's own
+/// escaper where there is one rather than assuming the format never widens.
+function cssEscape(raw) {
+  if (window.CSS && typeof CSS.escape === "function") return CSS.escape(raw);
+  return raw.replace(/[^a-zA-Z0-9_-]/g, (c) => "\\" + c);
+}
+
+async function commitRun(ta) {
+  if (ta.value === ta.dataset.was) return;
+  const next = ta.value;
+  ta.dataset.was = next;
+  await postEdit({ ops: [{ set_run_text: { target: ta.dataset.key, text: next } }] }, "set_run_text");
+}
+
+function numOrNull(id) {
+  const raw = $(id).value.trim();
+  if (raw === "") return null;
+  const v = Number(raw);
+  return Number.isFinite(v) ? v : null;
+}
+
+/// Build a set_shape_transform op from whichever fields have a value.
+/// Blank means "leave unchanged" -- the engine treats an absent field that
+/// way, so an empty box must not become a zero.
+function transformOp(overrides) {
+  const op = { target: selectedId };
+  const x = numOrNull("fx"), y = numOrNull("fy");
+  const w = numOrNull("fw"), h = numOrNull("fh");
+  const rot = numOrNull("frot");
+  if (x !== null && y !== null) op.off_emu = { x: Math.round(x), y: Math.round(y) };
+  if (w !== null && h !== null) op.ext_emu = { cx: Math.round(w), cy: Math.round(h) };
+  if (rot !== null) op.rot_60kdeg = Math.round(rot * 60000);
+  Object.assign(op, overrides || {});
+  return op;
+}
+
+async function applyTransform(overrides, label) {
+  if (!selectedId) return;
+  const op = transformOp(overrides);
+  const named = Object.keys(op).filter((k) => k !== "target");
+  if (named.length === 0) {
+    logEdit("set_shape_transform: nothing to change (every field is blank)", "bad");
+    return;
+  }
+  await postEdit({ ops: [{ set_shape_transform: op }] }, label || "set_shape_transform");
+}
+
+async function nudge(dx, dy) {
+  const step = numOrNull("fstep");
+  if (step === null || !selectedId) return;
+  const x = numOrNull("fx"), y = numOrNull("fy");
+  if (x === null || y === null) {
+    logEdit("nudge needs both X and Y — the engine did not report this shape's offset", "bad");
+    return;
+  }
+  $("fx").value = Math.round(x + dx * step);
+  $("fy").value = Math.round(y + dy * step);
+  await applyTransform(null, "nudge");
+}
+
+async function spin(deltaDeg) {
+  if (!selectedId) return;
+  const cur = numOrNull("frot") || 0;
+  let next = (cur + deltaDeg) % 360;
+  if (next < 0) next += 360;
+  $("frot").value = next;
+  await applyTransform({ rot_60kdeg: Math.round(next * 60000) }, "rotate");
+}
+
+async function flip(axis) {
+  if (!selectedId || !selectedShape || !selectedShape.xfrm) {
+    logEdit("flip needs the engine's current flip state, which it did not report for this shape", "bad");
+    return;
+  }
+  const cur = axis === "h" ? selectedShape.xfrm.flip_h : selectedShape.xfrm.flip_v;
+  await applyTransform(axis === "h" ? { flip_h: !cur } : { flip_v: !cur }, "flip " + axis);
+}
+
+async function resetAll() {
+  await postEdit({ ops: [{ reset_all: {} }] }, "reset_all");
+  dirty = false;
+  $("dirtyDot").hidden = true;
+}
+
+// --- Save ------------------------------------------------------------------
+async function openSave() {
+  $("saveSheet").hidden = false;
+  $("saveMsg").textContent = "";
+  $("lossBox").textContent = "serializing…";
+  $("saveMode").textContent = "";
+  const here = $("path").value.trim();
+  const dot = here.lastIndexOf(".");
+  $("savePath").value = dot > 0 ? here.slice(0, dot) + "-edited.pptx" : here + "-edited.pptx";
+
+  let res, body;
+  try {
+    res = await fetch("/api/save", { method: "POST" });
+    body = await res.text();
+  } catch (e) {
+    $("lossBox").textContent = "serialize request failed: " + e;
+    return;
+  }
+  if (!res.ok) { $("lossBox").textContent = body; return; }
+  let data = null;
+  try { data = JSON.parse(body); } catch (e) { /* shown raw below */ }
+  // The loss summary is shown as the engine wrote it. The note under it
+  // explains what the fields mean without restating them as a verdict.
+  $("lossBox").textContent = data ? JSON.stringify(data.loss, null, 2) : body;
+  const mode = data && data.loss && data.loss.mode;
+  const det = data && data.loss && data.loss.detector;
+  $("saveMode").textContent =
+    `${data ? data.bytes.toLocaleString() : "?"} bytes staged. `
+    + (det === "not-run"
+      ? "The engine reports detector:not-run — the empty explained/unexplained arrays mean no loss "
+        + "detector ran, not that a detector ran and found nothing."
+      : "")
+    + (mode ? ` Mode: ${mode}.` : "");
+}
+
+function closeSave() { $("saveSheet").hidden = true; }
+
+function downloadSaved() {
+  const here = $("savePath").value.trim() || "edited.pptx";
+  const leaf = here.split(/[\\/]/).pop() || "edited.pptx";
+  // A navigation, not a fetch: the browser's own download path is what puts
+  // the file where the user chose, and it needs a real request to follow.
+  const a = document.createElement("a");
+  a.href = "/api/save/bytes?name=" + encodeURIComponent(leaf);
+  a.download = leaf;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  $("saveMsg").className = "hint";
+  $("saveMsg").textContent = "handed to the browser as " + leaf;
+}
+
+async function writeSaved() {
+  const target = $("savePath").value.trim();
+  if (!target) return;
+  $("saveWrite").disabled = true;
+  try {
+    const res = await fetch("/api/save/to", { method: "POST", body: target });
+    const body = await res.text();
+    $("saveMsg").className = res.ok ? "hint" : "hint warn";
+    $("saveMsg").textContent = body;
+  } catch (e) {
+    $("saveMsg").className = "hint warn";
+    $("saveMsg").textContent = "write failed: " + e;
+  } finally {
+    $("saveWrite").disabled = false;
+  }
+}
+
+// ===========================================================================
+// Presentation mode.
+//
+// The same engine PNGs the stage shows, on black, at the display's own size.
+// Nothing is re-drawn, re-scaled by the page, or composited -- the <img> does
+// the fitting, so what is on screen is still exactly Engine::render_png
+// output, which is the whole of VV-INV-1's requirement.
+//
+// Requests scale=1 and lets the browser fit; asking the engine for a
+// display-sized raster would mean a fresh render on every window resize and
+// on every monitor, defeating the cache the server just gained.
+// ===========================================================================
+let presenting = false;
+let presentAt = 0;
+let uiTimer = null;
+
+/// Fullscreen, requested but never waited on.
+///
+/// **Awaiting it was a real bug, not a theoretical one.** `requestFullscreen`
+/// can be refused (no user gesture, an iframe without `allow="fullscreen"`,
+/// a policy that blocks it) -- and in some embeddings the promise it returns
+/// simply never settles. An `await` in front of it therefore did not
+/// degrade to "no fullscreen"; it stopped `presentShow` from ever running,
+/// leaving presentation mode as a black rectangle with no slide in it.
+/// Presentation must not depend on a decoration, so the request is fired
+/// and its outcome ignored either way.
+function tryFullscreen(on) {
+  try {
+    const p = on
+      ? document.documentElement.requestFullscreen()
+      : (document.fullscreenElement ? document.exitFullscreen() : null);
+    if (p && typeof p.catch === "function") p.catch(() => {});
+  } catch (e) { /* refused; the overlay covers the page regardless */ }
+}
+
+async function enterPresent() {
+  if (slideCount === 0) return;
+  presenting = true;
+  presentAt = current;
+  $("present").hidden = false;
+  tryFullscreen(true);
+  await presentShow(presentAt);
+  flashPresentUi();
+}
+
+async function exitPresent() {
+  presenting = false;
+  $("present").hidden = true;
+  tryFullscreen(false);
+  if (presentAt !== current) await showSlide(presentAt);
+}
+
+function flashPresentUi() {
+  $("present").classList.add("showUi");
+  if (uiTimer !== null) clearTimeout(uiTimer);
+  uiTimer = setTimeout(() => $("present").classList.remove("showUi"), 2200);
+}
+
+async function presentShow(n) {
+  if (!presenting) return;
+  presentAt = Math.max(0, Math.min(n, slideCount - 1));
+  $("presentCount").textContent = `${presentAt + 1} / ${slideCount}`;
+  const msg = $("presentMsg");
+  const img = $("presentImg");
+  const want = presentAt;
+  msg.hidden = false;
+  msg.textContent = `rendering slide ${want + 1}…`;
+  try {
+    const res = await fetch(`/api/slide?n=${want}&scale=1`);
+    if (!presenting || want !== presentAt) return;
+    if (!res.ok) { msg.textContent = await res.text(); img.removeAttribute("src"); return; }
+    const url = URL.createObjectURL(await res.blob());
+    if (img.dataset.url) URL.revokeObjectURL(img.dataset.url);
+    img.dataset.url = url;
+    img.src = url;
+    img.alt = `Slide ${want + 1}`;
+    msg.hidden = true;
+  } catch (e) {
+    if (presenting) msg.textContent = "render request failed: " + e;
+  }
+  // Warm the next one so a forward step is usually instant. Fire-and-forget,
+  // and only forward, because that is the direction a presenter moves.
+  if (presentAt + 1 < slideCount) fetch(`/api/slide?n=${presentAt + 1}&scale=1`).catch(() => {});
+}
+
+// --- Wiring for everything added above -------------------------------------
+$("browseBtn").addEventListener("click", openPicker);
+$("pickClose").addEventListener("click", closePicker);
+$("pickUp").addEventListener("click", () => browseTo($("pickUp").dataset.to || ""));
+$("pickGo").addEventListener("click", () => {
+  const typed = $("pickPath").value.trim();
+  if (!typed) return;
+  closePicker();
+  $("path").value = typed;
+  openDeck();
+});
+$("pickPath").addEventListener("keydown", (e) => { if (e.key === "Enter") $("pickGo").click(); });
+$("picker").addEventListener("click", (e) => { if (e.target === $("picker")) closePicker(); });
+
+$("editBtn").addEventListener("click", toggleEdit);
+$("applyXfrm").addEventListener("click", () => applyTransform(null, "set_shape_transform"));
+$("nLeft").addEventListener("click", () => nudge(-1, 0));
+$("nRight").addEventListener("click", () => nudge(1, 0));
+$("nUp").addEventListener("click", () => nudge(0, -1));
+$("nDown").addEventListener("click", () => nudge(0, 1));
+$("rotCcw").addEventListener("click", () => spin(-15));
+$("rotCw").addEventListener("click", () => spin(15));
+$("flipH").addEventListener("click", () => flip("h"));
+$("flipV").addEventListener("click", () => flip("v"));
+$("resetBtn").addEventListener("click", resetAll);
+$("saveBtn").addEventListener("click", openSave);
+$("saveClose").addEventListener("click", closeSave);
+$("saveDownload").addEventListener("click", downloadSaved);
+$("saveWrite").addEventListener("click", writeSaved);
+$("saveSheet").addEventListener("click", (e) => { if (e.target === $("saveSheet")) closeSave(); });
+// Clicking empty space clears the selection, the way a canvas app does --
+// and "empty space" includes the slide image itself between shapes, not only
+// the margin around it. The overlay is `pointer-events: none` except on its
+// hit boxes, so a click that lands on a shape never reaches here.
+$("stage").addEventListener("click", (e) => {
+  if (e.target === $("stage") || e.target === $("slide") || e.target === $("overlay")) {
+    clearSelection();
+  }
+});
+
+$("presentBtn").addEventListener("click", enterPresent);
+$("pExit").addEventListener("click", exitPresent);
+$("pPrev").addEventListener("click", (e) => { e.stopPropagation(); presentShow(presentAt - 1); });
+$("pNext").addEventListener("click", (e) => { e.stopPropagation(); presentShow(presentAt + 1); });
+$("present").addEventListener("click", (e) => {
+  // Clicking the slide advances, the way every presenter expects. The bar's
+  // own buttons stopPropagation so they do not also advance.
+  if (e.target.closest("#presentBar")) return;
+  presentShow(presentAt + 1);
+});
+$("present").addEventListener("mousemove", flashPresentUi);
+// Leaving fullscreen by the browser's own Esc must leave presentation mode
+// too, or the page is left with a black overlay and no visible way out.
+document.addEventListener("fullscreenchange", () => {
+  if (!document.fullscreenElement && presenting) exitPresent();
+});
+
 document.addEventListener("keydown", (e) => {
-  if (e.target.tagName === "INPUT") return;
+  // Presentation mode owns the keyboard while it is up.
+  if (presenting) {
+    switch (e.key) {
+      case "ArrowRight": case "PageDown": case " ": case "Enter": presentShow(presentAt + 1); break;
+      case "ArrowLeft": case "PageUp": case "Backspace": presentShow(presentAt - 1); break;
+      case "Home": presentShow(0); break;
+      case "End": presentShow(slideCount - 1); break;
+      case "Escape": case "f": exitPresent(); break;
+      default: return;
+    }
+    flashPresentUi();
+    e.preventDefault();
+    return;
+  }
+  // A modal likewise: Esc closes it, and nothing else pages the deck behind
+  // it. Checked before the INPUT guard so Esc works from the path box.
+  if (!$("picker").hidden || !$("saveSheet").hidden) {
+    if (e.key === "Escape") { closePicker(); closeSave(); e.preventDefault(); }
+    return;
+  }
+  // Typing in a field is typing, not navigating -- including the edit
+  // panel's own textareas, which the original INPUT-only guard missed.
+  const tag = e.target.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || e.target.isContentEditable) return;
   switch (e.key) {
     case "ArrowRight": case "PageDown": showSlide(current + 1); break;
     case "ArrowLeft":  case "PageUp":   showSlide(current - 1); break;
     case "Home": showSlide(0); break;
     case "End": showSlide(slideCount - 1); break;
     case "v": if (!$("verifyBtn").disabled) runVerify(); break;
-    case "Escape": if (verifyJob !== null) cancelVerify(); else return; break;
+    case "o": openPicker(); break;
+    case "e": if (!$("editBtn").disabled) toggleEdit(); break;
+    case "f": if (!$("presentBtn").disabled) enterPresent(); break;
+    case "Escape":
+      if (verifyJob !== null) cancelVerify();
+      else if (selectedId) clearSelection();
+      else return;
+      break;
     default: return;
   }
   e.preventDefault();

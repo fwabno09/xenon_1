@@ -212,6 +212,44 @@ const UNEDITED_LOSS_SUMMARY: &str = concat!(
     r#""detector":"not-run","mode":"unedited-verbatim"}"#
 );
 
+/// The loss summary [`Engine::serialize`] returns once this session HAS
+/// recorded a mutation.
+///
+/// **Why a second constant rather than the one above.** The mode name in
+/// [`UNEDITED_LOSS_SUMMARY`] is a factual claim about the document, not a
+/// label for this method's algorithm: a consumer reading
+/// `"mode":"unedited-verbatim"` is being told this package came out of the
+/// engine exactly as it went in. After `set_run_text` /
+/// `set_shape_transform` / `apply_transaction` that is simply untrue — the
+/// bytes on the way out carry the edit (proven by this module's own
+/// `serialize_after_an_edit_returns_the_edited_bytes` test) — and a viewer
+/// or CLI showing the summary beside a visibly edited slide would be
+/// relaying a contradiction the engine handed it.
+///
+/// **What the new mode name does and does not claim.**
+/// `"edited-reserialized"` says the document was mutated and then written
+/// through `reserialize_unedited`'s copy-every-member path. It makes no
+/// loss claim whatsoever: `"detector":"not-run"` is carried unchanged and
+/// the two arrays stay empty for the same reason they are empty above —
+/// `xenon_opc::package_loss::detect_package_losses` still has not run, and
+/// dressing "we did not look" as "we found nothing" is precisely what the
+/// `detector` field exists to prevent. The empty arrays here are therefore
+/// *weaker* evidence than the empty arrays in the unedited case, and
+/// `mode` is now the field that lets a consumer tell those two situations
+/// apart — which it could not do before.
+///
+/// This is the deletion [`UNEDITED_LOSS_SUMMARY`]'s own doc comment
+/// demanded ("the moment a real dirty-part write path lands, this constant
+/// must be deleted, not extended") carried out as far as it honestly can
+/// be: the unedited constant survives because the unedited case it
+/// describes is still real and still correct, and the edited case now gets
+/// a summary that does not lie about which case it is. Computing the
+/// arrays for real remains future work and remains disclosed as such.
+const EDITED_LOSS_SUMMARY: &str = concat!(
+    r#"{"explained":[],"unexplained":[],"#,
+    r#""detector":"not-run","mode":"edited-reserialized"}"#
+);
+
 /// An opened, mutable document — see the module doc comment for the full
 /// list of not-yet-implemented spec methods and the two documented
 /// signature deviations.
@@ -2303,7 +2341,17 @@ impl Engine {
             }),
             other => map_write_error("serialize.zip", &other),
         })?;
-        Ok((bytes, String::from(UNEDITED_LOSS_SUMMARY)))
+        // Which summary is a fact about the document, not about this
+        // method: an empty ChangeSet means nothing was mutated since
+        // `open`/`reset_mutations`, so the verbatim claim holds; a
+        // non-empty one means it does not. See [`EDITED_LOSS_SUMMARY`].
+        let summary = if self.changeset.touches().is_empty() && self.changeset.structure().is_empty()
+        {
+            UNEDITED_LOSS_SUMMARY
+        } else {
+            EDITED_LOSS_SUMMARY
+        };
+        Ok((bytes, String::from(summary)))
     }
 
     /// The one place every mutation method lands: adopt `new_bytes` as the
@@ -4137,6 +4185,56 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The other half of the loss summary's honesty: an edited document
+    /// must not be handed a summary claiming it was never edited.
+    ///
+    /// The assertion is deliberately in two parts. First the *bytes* are
+    /// checked to actually carry the edit -- without that, a passing mode
+    /// string would only prove a label changed. Then the mode is checked to
+    /// have moved off `"unedited-verbatim"` and onto
+    /// `"edited-reserialized"`, while `"detector":"not-run"` is asserted to
+    /// have *survived*: the fix relabels what happened and must not quietly
+    /// upgrade "no detector ran" into an implied clean bill of health.
+    #[test]
+    fn serialize_after_an_edit_stops_claiming_the_document_is_unedited() {
+        let mut engine = open_real_fixture("one-title.pptx");
+        let shape_id = one_title_shape();
+
+        let (_before, unedited_loss) = engine.serialize().expect("serialize must succeed");
+        assert!(
+            unedited_loss.contains(r#""mode":"unedited-verbatim""#),
+            "an untouched document is still verbatim: {unedited_loss}"
+        );
+
+        engine
+            .set_run_text(SLIDE1_PART, shape_id, 0, 0, "Xenon Rocks")
+            .expect("a real run edit on a real fixture");
+        let (bytes, edited_loss) = engine.serialize().expect("serialize must succeed");
+
+        // The edit is really in the emitted package, not merely in some
+        // in-memory field -- the claim the mode string is about.
+        let mut reopened = open_bytes(&bytes);
+        let text = reopened
+            .model_view(&format!(
+                r#"{{"kind":"text","object_id":"{}"}}"#,
+                shape_id.to_hex()
+            ))
+            .expect("the re-opened package must answer a text query");
+        assert!(
+            text.contains("Xenon Rocks"),
+            "the serialized bytes must carry the edit: {text}"
+        );
+
+        assert_eq!(
+            edited_loss,
+            r#"{"explained":[],"unexplained":[],"detector":"not-run","mode":"edited-reserialized"}"#
+        );
+        assert!(
+            edited_loss.contains(r#""detector":"not-run""#),
+            "relabelling the mode must not quietly claim a detector ran"
+        );
     }
 
     /// The loss summary's exact bytes and field order (an exact match, not

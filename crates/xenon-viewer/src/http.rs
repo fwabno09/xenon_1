@@ -175,26 +175,58 @@ pub fn respond(
     content_type: &str,
     body: &[u8],
 ) -> std::io::Result<()> {
+    respond_with(stream, status, content_type, &[], body)
+}
+
+/// [`respond`] plus caller-supplied headers, for the one response that
+/// needs them: the saved-deck download's `Content-Disposition`.
+///
+/// **Header values are filtered, not trusted.** The saved filename is
+/// derived from a path a user typed, and a CR or LF inside a header value
+/// is how one response becomes two. Any byte outside printable ASCII is
+/// dropped from the value here rather than escaped -- the only value this
+/// crate sends is a filename, and a filename missing a control character
+/// is still a filename. Header *names* are this crate's own literals and
+/// are not filtered.
+///
+/// # Errors
+/// Any underlying socket write failure.
+pub fn respond_with(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    extra: &[(&str, String)],
+    body: &[u8],
+) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
         // `/api/verify/result` polled before its job finished.
         202 => "Accepted",
         400 => "Bad Request",
         404 => "Not Found",
+        // `/api/save/to` refusing to overwrite a file that already exists.
+        409 => "Conflict",
         500 => "Internal Server Error",
         // The accept loop's connection-thread cap (see `crate::serve_on`).
         503 => "Service Unavailable",
         _ => "Unknown",
     };
-    let head = format!(
+    let mut head = format!(
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
          Cache-Control: no-store\r\n\
-         Connection: close\r\n\
-         \r\n",
+         Connection: close\r\n",
         body.len()
     );
+    for (name, value) in extra {
+        let safe: String = value.chars().filter(|c| (' '..='~').contains(c)).collect();
+        head.push_str(name);
+        head.push_str(": ");
+        head.push_str(&safe);
+        head.push_str("\r\n");
+    }
+    head.push_str("\r\n");
     stream.write_all(head.as_bytes())?;
     stream.write_all(body)?;
     stream.flush()

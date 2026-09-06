@@ -62,22 +62,72 @@
 //! shows is elapsed time plus server liveness, *labelled as such* -- not a
 //! fabricated percentage.
 //!
+//! # Browsing, editing and presenting (this run's three additions)
+//!
+//! - **`/api/browse`** lists directories and PresentationML files so a deck
+//!   can be opened without knowing its path. It lists *names*; it opens
+//!   nothing and reads no file contents. Its reach is the reach the person
+//!   at this machine already has through any file dialog, and it is
+//!   defensible only because [`serve`] binds loopback -- if that ever
+//!   changes, this endpoint is the first thing that must not survive.
+//! - **`/api/model` and `/api/edit`** are thin passthroughs to
+//!   [`Engine::model_view`] and [`Engine::apply_transaction`], with the same
+//!   verbatim-bytes posture `/api/verify` already had: this crate parses
+//!   neither the query nor the transaction, and forwards the engine's own
+//!   answer -- including its own `error-0.1` refusals -- unaltered. The
+//!   editing surface is therefore *exactly* DM-REQ-17's frozen three ops
+//!   (`set_run_text`, `set_shape_transform`, `reset_all`) and cannot drift
+//!   wider, because nothing here knows how to compose a fourth.
+//!   `the_edit_panel_composes_only_the_engines_three_frozen_ops` pins that
+//!   at the page level too.
+//! - **`/api/save`, `/api/save/bytes`, `/api/save/to`** serialize once,
+//!   stage the result, and then either hand it to the browser as a download
+//!   or write it to a path. `save/to` **never overwrites** -- an existing
+//!   destination is a 409 with the path named, and no flag turns that off.
+//!
+//! The one correctness rule tying the editing surface to the rest of this
+//! file: **a successful transaction invalidates every cached render**
+//! ([`invalidate_renders`]), because the cache holds pictures of a document
+//! that no longer exists. A *refused* transaction must not, since
+//! DM-REQ-18's rollback leaves those renders correct.
+//! `an_applied_transaction_invalidates_every_cached_render` and
+//! `a_refused_transaction_leaves_the_render_cache_alone` hold both halves.
+//!
+//! Presentation mode is entirely in the page: the same engine PNGs on
+//! black, at the display's size. It adds no rendering path, which is why it
+//! needs nothing here.
+//!
 //! # What this slice does NOT do, stated plainly
 //!
-//! SPEC-09's full v0.2 surface is considerably wider than this. Not
-//! implemented here, and not pretended otherwise anywhere in the UI:
-//! diagnostic *geometry overlays* (VV-REQ-12's EMU->px parity work) -- which
-//! also makes VV-REQ-7's "per-slide cap of overlay simultaneously drawn =
-//! 200" clause inapplicable, since there are no overlays to cap --
-//! before/after deck comparison (flow V2.5), hint application (flow V3),
-//! reference-render comparison (flow V4), report export to file, and the
-//! full normative keyboard map (the implemented subset is listed in the
-//! page's own help). VV-REQ-10's `<=` 500 ms round-trip target is `\pending`
-//! in the spec itself; the page measures and displays the real number rather
-//! than claiming the budget. What is here is SPEC-09 section 2.1 "open &
-//! inspect" plus the read-only half of section 2.2 "verify & triage" --
-//! honestly a first slice, and the page says so in its own footer rather
-//! than implying completeness.
+//! SPEC-09's full v0.2 surface is still wider than this. Not implemented
+//! here, and not pretended otherwise anywhere in the UI:
+//!
+//! - **Diagnostic geometry overlays** (VV-REQ-12's EMU->px parity work).
+//!   The page *does* now draw a selection outline, positioned from the
+//!   engine's own reported `xfrm` as a percentage of the deck's `p:sldSz`
+//!   -- but that is chrome for the editing surface, not the diagnostic
+//!   overlay VV-REQ-12 specifies, and no diagnostic's geometry is drawn.
+//!   VV-REQ-7's "per-slide cap of overlay simultaneously drawn = 200"
+//!   accordingly still has nothing to cap.
+//! - **Before/after deck comparison** (flow V2.5) and **reference-render
+//!   comparison** (flow V4).
+//! - **Report export to file.** The page holds the report verbatim and
+//!   never turns it into one.
+//! - **Every mutation outside DM-REQ-17's frozen three**: no insert, no
+//!   delete, no style change, no reorder, no slide add/remove. Those are
+//!   absent because the *engine* has no op for them, not because the page
+//!   declines to offer them -- `xenon_model::edit` ships 36 write
+//!   primitives and `Engine` reaches four of them.
+//! - **The full normative keyboard map** (the implemented subset is listed
+//!   in the page's own footer).
+//!
+//! VV-REQ-10's `<=` 500 ms round-trip target is `\pending` in the spec
+//! itself; the page measures and displays the real number rather than
+//! claiming the budget. What is here is SPEC-09 section 2.1 "open &
+//! inspect", the read-only half of section 2.2 "verify & triage", and the
+//! narrow slice of section 2.3 the engine's frozen op set actually
+//! supports -- and the page says so in its own footer rather than implying
+//! completeness.
 
 mod http;
 
@@ -290,7 +340,12 @@ Every slide image it shows is Engine::render_png output (VV-INV-1);
 the listener binds 127.0.0.1 only and the page loads nothing off-machine
 (VV-INV-2).
 
-  FILE.pptx      deck to open at startup (optional; the page has a path box)
+The page can browse this machine for a deck, step through slides, present
+full screen, run the engine's verify, and apply the engine's three frozen
+mutation ops (set_run_text, set_shape_transform, reset_all) before saving a
+copy. It never overwrites the deck it opened.
+
+  FILE.pptx      deck to open at startup (optional; the page can browse)
   --port, -p N   port to bind on 127.0.0.1 (default 7391)
   --help, -h     this message";
 
@@ -401,6 +456,12 @@ fn handle(stream: &mut TcpStream) -> std::io::Result<()> {
         }
         ("GET", "/api/verify/result") => serve_verify_result(stream, &request),
         ("POST", "/api/verify/cancel") => serve_verify_cancel(stream),
+        ("GET", "/api/browse") => serve_browse(stream, &request),
+        ("GET", "/api/model") => serve_model(stream, &request),
+        ("POST", "/api/edit") => serve_edit(stream, &request),
+        ("POST", "/api/save") => serve_save(stream),
+        ("GET", "/api/save/bytes") => serve_save_bytes(stream, &request),
+        ("POST", "/api/save/to") => serve_save_to(stream, &request),
         _ => http::respond(stream, 404, "text/plain; charset=utf-8", b"not found"),
     }
 }
@@ -433,17 +494,7 @@ fn open_deck(path: &str) -> Result<u32, String> {
     // live. Entries are dropped outright rather than aged out -- serving a
     // previous deck's slide would be a correctness bug, not a staleness
     // annoyance.
-    match RENDER_CACHE.lock() {
-        Ok(mut cache) => {
-            let next = cache.as_ref().map_or(1, |c| c.generation.wrapping_add(1));
-            *cache = Some(RenderCache {
-                generation: next,
-                bytes_held: 0,
-                entries: BTreeMap::new(),
-            });
-        }
-        Err(_) => return Err("viewer render cache lock was poisoned".to_string()),
-    }
+    invalidate_renders();
 
     let mut guard = SESSION
         .lock()
@@ -942,6 +993,571 @@ fn serve_verify_cancel(stream: &mut TcpStream) -> std::io::Result<()> {
     http::respond(stream, status, "application/json", body.as_bytes())
 }
 
+// ===========================================================================
+// Filesystem browsing: "open any deck on this machine" without a path box.
+// ===========================================================================
+
+/// Extensions this viewer offers to open, lowercase, no dot.
+///
+/// All four are PresentationML packages the engine's own `Engine::open`
+/// accepts as OPC zips. `.ppt` (the pre-2007 binary format) is deliberately
+/// absent: this engine reads OOXML, and listing a file it will certainly
+/// refuse would be an invitation to a confusing error rather than a
+/// convenience.
+const DECK_EXTENSIONS: &[&str] = &["pptx", "pptm", "ppsx", "potx"];
+
+fn is_deck_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    DECK_EXTENSIONS
+        .iter()
+        .any(|ext| lower.len() > ext.len() + 1 && lower.ends_with(&format!(".{ext}")))
+}
+
+/// The places a person actually keeps decks, as absolute paths that exist.
+///
+/// Derived from the environment rather than hardcoded: `USERPROFILE` on
+/// Windows, `HOME` elsewhere, plus the process's own working directory, plus
+/// every fixed drive root the OS admits to. Anything that does not resolve
+/// to a real directory is dropped, so the page never offers a shortcut that
+/// dead-ends.
+fn browse_roots() -> Vec<(String, String)> {
+    let mut roots: Vec<(String, String)> = Vec::new();
+
+    let mut push = |label: &str, path: PathBuf| {
+        if path.is_dir() {
+            let shown = path.to_string_lossy().to_string();
+            if !roots.iter().any(|(_, p)| p == &shown) {
+                roots.push((label.to_string(), shown));
+            }
+        }
+    };
+
+    if let Ok(cwd) = std::env::current_dir() {
+        push("Working directory", cwd);
+    }
+
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok()
+        .map(PathBuf::from);
+    if let Some(home) = home {
+        push("Home", home.clone());
+        for sub in ["Desktop", "Documents", "Downloads", "OneDrive"] {
+            push(sub, home.join(sub));
+        }
+    }
+
+    // Windows drive letters. `is_dir` on a letter with no volume mounted is
+    // a cheap `false`, so probing the alphabet costs nothing measurable and
+    // avoids a platform API this crate has no dependency for.
+    let mut any_drive = false;
+    for letter in b'A'..=b'Z' {
+        let root = format!("{}:\\", letter as char);
+        let path = PathBuf::from(&root);
+        if path.is_dir() {
+            any_drive = true;
+            push(&root, path);
+        }
+    }
+
+    // POSIX: the filesystem root, so a non-Windows host is not left with
+    // only `$HOME` reachable. Skipped when drive letters were found,
+    // because on Windows `Path::new("/")` resolves to the *current* drive's
+    // root -- a second, differently-labelled row for a place the letter
+    // rows already list, which is exactly the kind of near-duplicate that
+    // makes a picker feel untrustworthy.
+    if !any_drive {
+        push("/", PathBuf::from("/"));
+    }
+
+    roots
+}
+
+/// Strip Windows' verbatim path prefix for display.
+///
+/// `Path::canonicalize` returns `\\?\C:\dir` on Windows -- a form no file dialog
+/// shows and that some APIs then refuse. Stripping it needs two cases, not
+/// one: a UNC path canonicalizes to `\\?\UNC\server\share`, and removing
+/// only the leading `\\?\` would leave `UNC\server\share` -- a string that
+/// is not a path at all, so browsing a network share would dead-end on its
+/// first click. The UNC form is restored to its `\\server\share` spelling.
+fn strip_verbatim_prefix(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    raw.strip_prefix(r"\\?\").unwrap_or(raw).to_string()
+}
+
+/// `GET /api/browse?path=<dir>` -> the directories and decks inside `path`.
+///
+/// **Scope, stated rather than implied.** This lists names and sizes; it
+/// opens nothing, reads no file contents, and follows no symlink it did not
+/// get from `read_dir`. It is reachable only from the loopback listener
+/// VV-INV-2 pins ([`serve`]), so its reach is the reach the person sitting
+/// at this machine already has through any file dialog. That is the whole
+/// justification -- it is a file picker for a local tool, not a remote
+/// filesystem API, and it must not become one if this listener ever stops
+/// being loopback-only.
+///
+/// An unreadable directory is reported as an `error` field *alongside* the
+/// roots, not as an HTTP failure: a permission-denied folder is a normal
+/// thing to click on while browsing, and the picker has to stay usable.
+fn serve_browse(stream: &mut TcpStream, request: &http::Request) -> std::io::Result<()> {
+    let requested = request.query.get("path").map_or("", String::as_str).trim();
+
+    let mut out = String::from(r#"{"browse_version":"0.1","roots":["#);
+    for (i, (label, path)) in browse_roots().iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            r#"{{"label":"{}","path":"{}"}}"#,
+            http::json_escape(label),
+            http::json_escape(path)
+        ));
+    }
+    out.push(']');
+
+    if requested.is_empty() {
+        out.push_str(r#","path":"","parent":null,"dirs":[],"decks":[]}"#);
+        return http::respond(stream, 200, "application/json", out.as_bytes());
+    }
+
+    let dir = PathBuf::from(requested);
+    // Canonicalize so `..` in the typed path resolves before it is echoed
+    // back as the breadcrumb the page will send on the next hop. Windows
+    // canonical paths carry a `\\?\` prefix that no file dialog shows and
+    // that some APIs then reject, so it is stripped for display only.
+    let shown = match dir.canonicalize() {
+        Ok(c) => strip_verbatim_prefix(&c.to_string_lossy()),
+        Err(_) => requested.to_string(),
+    };
+    let parent = PathBuf::from(&shown)
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .filter(|p| !p.is_empty());
+
+    out.push_str(&format!(r#","path":"{}""#, http::json_escape(&shown)));
+    match parent {
+        Some(p) => out.push_str(&format!(r#","parent":"{}""#, http::json_escape(&p))),
+        None => out.push_str(r#","parent":null"#),
+    }
+
+    let entries = match std::fs::read_dir(&shown) {
+        Ok(entries) => entries,
+        Err(e) => {
+            out.push_str(&format!(
+                r#","dirs":[],"decks":[],"error":"{}"}}"#,
+                http::json_escape(&format!("cannot list {shown:?}: {e}"))
+            ));
+            return http::respond(stream, 200, "application/json", out.as_bytes());
+        }
+    };
+
+    // Collected then sorted: `read_dir` order is filesystem order, which is
+    // neither stable nor alphabetical, and a picker whose rows move between
+    // visits is a picker nobody trusts. `Vec` + `sort`, not a hashed
+    // container -- this workspace's determinism lint bans those outright.
+    let mut dirs: Vec<(String, String)> = Vec::new();
+    let mut decks: Vec<(String, String, u64)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        // Dotfiles and Windows-hidden system folders are noise in a deck
+        // picker; skipping the dot-prefixed ones is a display choice, and a
+        // person who wants one can still type its path.
+        if name.starts_with('.') {
+            continue;
+        }
+        let full = entry.path().to_string_lossy().to_string();
+        match entry.file_type() {
+            Ok(t) if t.is_dir() => dirs.push((name, full)),
+            Ok(t) if t.is_file() && is_deck_name(&name) => {
+                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                decks.push((name, full, size));
+            }
+            _ => {}
+        }
+    }
+    dirs.sort_by_key(|a| a.0.to_lowercase());
+    decks.sort_by_key(|a| a.0.to_lowercase());
+
+    out.push_str(r#","dirs":["#);
+    for (i, (name, path)) in dirs.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            r#"{{"name":"{}","path":"{}"}}"#,
+            http::json_escape(name),
+            http::json_escape(path)
+        ));
+    }
+    out.push_str(r#"],"decks":["#);
+    for (i, (name, path, size)) in decks.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            r#"{{"name":"{}","path":"{}","size":{}}}"#,
+            http::json_escape(name),
+            http::json_escape(path),
+            size
+        ));
+    }
+    out.push_str("]}");
+    http::respond(stream, 200, "application/json", out.as_bytes())
+}
+
+// ===========================================================================
+// Model view + mutation: SPEC-09's editing surface, over the engine's own
+// frozen `model_view` / `apply_transaction` calls and nothing else.
+// ===========================================================================
+
+/// `GET /api/model?q=<url-encoded query json>` -> **[`Engine::model_view`]'s
+/// JSON, byte-for-byte**.
+///
+/// Same posture as [`serve_verify`]: the query string is forwarded to the
+/// engine unexamined and the engine's answer is forwarded back unexamined.
+/// The viewer does not know what a valid query kind is and must not learn --
+/// `model_view` owns that grammar, and a viewer-side allowlist would go
+/// stale the moment the engine grew a kind.
+fn serve_model(stream: &mut TcpStream, request: &http::Request) -> std::io::Result<()> {
+    let query = request.query.get("q").map_or("{}", String::as_str);
+    let answered = {
+        let mut guard = match SESSION.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return http::respond(
+                    stream,
+                    500,
+                    "application/json",
+                    br#"{"error":"session lock poisoned"}"#,
+                )
+            }
+        };
+        let Some(session) = guard.as_mut() else {
+            return http::respond(
+                stream,
+                400,
+                "application/json",
+                br#"{"error":"no deck open"}"#,
+            );
+        };
+        session.engine.model_view(query)
+    };
+    match answered {
+        Ok(json) => http::respond(stream, 200, "application/json", json.as_bytes()),
+        Err(e) => http::respond(stream, 400, "application/json", e.record().as_bytes()),
+    }
+}
+
+/// `POST /api/edit` (body = a DM-REQ-17 transaction) ->
+/// **[`Engine::apply_transaction`]'s result JSON, byte-for-byte**.
+///
+/// **The viewer composes no transaction of its own.** The body is whatever
+/// the page sent, forwarded unparsed; the op set, the target grammar and the
+/// `E_INVALID_ARG`/`E_MUTATION_REJECTED` split are all
+/// `xenon_core::transaction`'s, and every refusal reaches the page as the
+/// engine's own `error-0.1` record. A viewer that pre-validated ops would
+/// be maintaining a second, drifting copy of a grammar the engine already
+/// owns.
+///
+/// **The cache invalidation is the part that is easy to get wrong.** A
+/// successful transaction changes the document, so every PNG in
+/// [`RENDER_CACHE`] is now a picture of a document that no longer exists.
+/// The generation is bumped and the map dropped on the success path --
+/// exactly what [`open_deck`] does for a deck swap, for exactly the same
+/// reason. The bump happens *after* the engine call returns `Ok`, so a
+/// rejected transaction (which `apply_transaction` rolls back whole, per
+/// DM-REQ-18) leaves the cache intact rather than throwing away renders
+/// that are still correct.
+///
+/// Any in-flight or finished verify job is dropped for the same reason: a
+/// report describes the document as it was, and letting the page keep
+/// showing it beside an edited slide would be the quiet staleness VV-INV-3
+/// exists to prevent.
+fn serve_edit(stream: &mut TcpStream, request: &http::Request) -> std::io::Result<()> {
+    let txn = String::from_utf8_lossy(&request.body).to_string();
+    let applied = {
+        let mut guard = match SESSION.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return http::respond(
+                    stream,
+                    500,
+                    "application/json",
+                    br#"{"error":"session lock poisoned"}"#,
+                )
+            }
+        };
+        let Some(session) = guard.as_mut() else {
+            return http::respond(
+                stream,
+                400,
+                "application/json",
+                br#"{"error":"no deck open"}"#,
+            );
+        };
+        session.engine.apply_transaction(&txn)
+    };
+
+    match applied {
+        Ok(result) => {
+            invalidate_renders();
+            if let Ok(mut jobs) = VERIFY.lock() {
+                jobs.job = None;
+            }
+            http::respond(stream, 200, "application/json", result.as_bytes())
+        }
+        Err(e) => http::respond(stream, 400, "application/json", e.record().as_bytes()),
+    }
+}
+
+/// Drop every cached render and bump the generation, so an in-flight render
+/// started against the previous document refuses to store its result.
+///
+/// Shared by [`serve_edit`] and [`open_deck`]'s deck swap; the two have the
+/// same requirement for the same reason, and having written it twice once
+/// already is how the second copy would have drifted.
+fn invalidate_renders() {
+    if let Ok(mut cache) = RENDER_CACHE.lock() {
+        let next = cache.as_ref().map_or(1, |c| c.generation.wrapping_add(1));
+        *cache = Some(RenderCache {
+            generation: next,
+            bytes_held: 0,
+            entries: BTreeMap::new(),
+        });
+    }
+}
+
+/// The most recent [`Engine::serialize`] output, held between the two halves
+/// of a save.
+///
+/// **Why staged rather than serialized per request.** `serialize` returns
+/// *two* things a save needs -- the package bytes and App. L's loss summary
+/// -- and a browser download is a navigation, not a `fetch`, so it cannot
+/// read a JSON body alongside a binary one. Serializing twice (once to
+/// report loss, once to hand over bytes) would risk reporting a summary for
+/// a document that changed between the calls. One call, one pair, held here.
+static SAVED: Mutex<Option<(Vec<u8>, String)>> = Mutex::new(None);
+
+/// `POST /api/save` -> `{"bytes":N,"loss":<engine loss summary, verbatim>}`,
+/// and stages the package bytes for [`serve_save_bytes`].
+///
+/// The `loss` value is [`Engine::serialize`]'s own second return value
+/// inlined unparsed. A viewer that summarized the loss summary would be
+/// deciding on a user's behalf which losses matter, which is precisely the
+/// judgement App. L C.2 puts in the engine's hands.
+fn serve_save(stream: &mut TcpStream) -> std::io::Result<()> {
+    let serialized = {
+        let mut guard = match SESSION.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return http::respond(
+                    stream,
+                    500,
+                    "application/json",
+                    br#"{"error":"session lock poisoned"}"#,
+                )
+            }
+        };
+        let Some(session) = guard.as_mut() else {
+            return http::respond(
+                stream,
+                400,
+                "application/json",
+                br#"{"error":"no deck open"}"#,
+            );
+        };
+        session.engine.serialize()
+    };
+
+    match serialized {
+        Ok((bytes, loss)) => {
+            let len = bytes.len();
+            match SAVED.lock() {
+                Ok(mut slot) => *slot = Some((bytes, loss.clone())),
+                Err(_) => {
+                    return http::respond(
+                        stream,
+                        500,
+                        "application/json",
+                        br#"{"error":"save staging lock poisoned"}"#,
+                    )
+                }
+            }
+            let body = format!(r#"{{"bytes":{len},"loss":{loss}}}"#);
+            http::respond(stream, 200, "application/json", body.as_bytes())
+        }
+        Err(e) => http::respond(stream, 400, "application/json", e.record().as_bytes()),
+    }
+}
+
+/// `GET /api/save/bytes?name=<filename>` -> the staged package, as a
+/// download.
+///
+/// 400 rather than a silent re-serialize when nothing is staged: a download
+/// that quietly produced *a* file rather than *the* file the user was just
+/// shown a loss summary for would be the worse failure.
+fn serve_save_bytes(stream: &mut TcpStream, request: &http::Request) -> std::io::Result<()> {
+    let staged = match SAVED.lock() {
+        Ok(slot) => slot.as_ref().map(|(bytes, _)| bytes.clone()),
+        Err(_) => {
+            return http::respond(
+                stream,
+                500,
+                "application/json",
+                br#"{"error":"save staging lock poisoned"}"#,
+            )
+        }
+    };
+    let Some(bytes) = staged else {
+        return http::respond(
+            stream,
+            400,
+            "application/json",
+            br#"{"error":"nothing staged: POST /api/save first"}"#,
+        );
+    };
+
+    // The filename is sanitized to a leaf here, not trusted: a `name` of
+    // `../x` would otherwise become a `Content-Disposition` some clients
+    // resolve against the download directory.
+    let raw = request
+        .query
+        .get("name")
+        .map_or("edited.pptx", String::as_str);
+    let leaf: String = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("edited.pptx")
+        .chars()
+        .filter(|c| !matches!(c, '"' | ':' | '*' | '?' | '<' | '>' | '|'))
+        .collect();
+    let name = if leaf.trim().is_empty() {
+        "edited.pptx".to_string()
+    } else {
+        leaf
+    };
+
+    // **Two filename parameters, because one of them cannot carry the name.**
+    // `http::respond_with` strips every non-printable-ASCII byte from a
+    // header value (a CR or LF there would split the response), so a deck
+    // called "Prasentation.pptx" with an umlaut -- or any name in a
+    // non-Latin script -- would arrive with those characters silently
+    // gone, which is what makes it a defect rather than a limitation.
+    // RFC 6266/5987's `filename*` carries the real name percent-encoded as
+    // UTF-8, which survives that filter intact; the plain parameter stays
+    // as the ASCII fallback the RFC prescribes for clients that do not
+    // read `filename*`. Both are sent, `filename*` last, because RFC 6266
+    // section 4.3 has a client that understands both prefer it.
+    let ascii_fallback: String = name
+        .chars()
+        .map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { '_' })
+        .collect();
+    let disposition = format!(
+        "attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{}",
+        rfc5987_encode(&name)
+    );
+
+    http::respond_with(
+        stream,
+        200,
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        &[("Content-Disposition", disposition)],
+        &bytes,
+    )
+}
+
+/// Percent-encode `raw` for an RFC 5987 `ext-value`.
+///
+/// Deliberately narrower than the RFC's own `attr-char` set: over-encoding
+/// an ext-value is always valid and under-encoding is not, and the cost of
+/// the conservative choice is a few extra bytes in one header.
+fn rfc5987_encode(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.as_bytes() {
+        let c = *byte as char;
+        if c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~') {
+            out.push(c);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// `POST /api/save/to` (body = an absolute path) -> writes the staged
+/// package there.
+///
+/// **This refuses to overwrite, always.** An existing destination is a 409
+/// with the path named, and no flag turns that off. The viewer is a review
+/// tool with a mutation surface bolted on; silently replacing a deck a
+/// person spent a day on -- possibly the very deck still open in this
+/// session -- is not a risk worth a convenience, and "save a copy" covers
+/// every case the alternative would.
+fn serve_save_to(stream: &mut TcpStream, request: &http::Request) -> std::io::Result<()> {
+    let target = String::from_utf8_lossy(&request.body).trim().to_string();
+    if target.is_empty() {
+        return http::respond(
+            stream,
+            400,
+            "application/json",
+            br#"{"error":"no destination path given"}"#,
+        );
+    }
+
+    let staged = match SAVED.lock() {
+        Ok(slot) => slot.as_ref().map(|(bytes, _)| bytes.clone()),
+        Err(_) => {
+            return http::respond(
+                stream,
+                500,
+                "application/json",
+                br#"{"error":"save staging lock poisoned"}"#,
+            )
+        }
+    };
+    let Some(bytes) = staged else {
+        return http::respond(
+            stream,
+            400,
+            "application/json",
+            br#"{"error":"nothing staged: POST /api/save first"}"#,
+        );
+    };
+
+    let path = PathBuf::from(&target);
+    if path.exists() {
+        let body = format!(
+            r#"{{"error":"{}"}}"#,
+            http::json_escape(&format!(
+                "{target} already exists; this viewer never overwrites -- \
+                 choose a new filename"
+            ))
+        );
+        return http::respond(stream, 409, "application/json", body.as_bytes());
+    }
+
+    match std::fs::write(&path, &bytes) {
+        Ok(()) => {
+            let body = format!(
+                r#"{{"written":"{}","bytes":{}}}"#,
+                http::json_escape(&target),
+                bytes.len()
+            );
+            http::respond(stream, 200, "application/json", body.as_bytes())
+        }
+        Err(e) => {
+            let body = format!(
+                r#"{{"error":"{}"}}"#,
+                http::json_escape(&format!("cannot write {target:?}: {e}"))
+            );
+            http::respond(stream, 400, "application/json", body.as_bytes())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -1059,6 +1675,509 @@ mod tests {
     /// Opening a real corpus deck through this crate's own entry point
     /// reports the engine's own slide count -- proving the viewer is
     /// reading a real package, not a stub.
+    /// [`http_call`] with a request body, for the `POST` endpoints.
+    fn http_post(port: u16, target: &str, body: &str) -> (u16, Vec<u8>) {
+        let mut stream = TcpStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+            .expect("connect to the test server");
+        let request = format!(
+            "POST {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).expect("write request");
+        stream.flush().expect("flush request");
+
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).expect("read response");
+        let sep = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("a response with a header terminator");
+        let head = String::from_utf8_lossy(&raw[..sep]).into_owned();
+        let status: u16 = head
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .expect("a status code on the response line");
+        (status, raw[sep + 4..].to_vec())
+    }
+
+    /// The first `"object_id"` in a `"kind":"slide"` model view -- enough to
+    /// aim a real transaction at a real shape without hardcoding a hash that
+    /// a fixture change would silently invalidate.
+    fn first_shape_id(body: &str) -> String {
+        let shapes = body
+            .split_once(r#""shapes":["#)
+            .map(|(_, rest)| rest)
+            .expect("a slide model view names a shapes array");
+        let at = shapes
+            .find(r#""object_id":""#)
+            .expect("at least one shape on the fixture's first slide");
+        let rest = &shapes[at + r#""object_id":""#.len()..];
+        let end = rest.find('"').expect("a terminated object_id");
+        rest[..end].to_string()
+    }
+
+    /// `/api/browse` finds the corpus directory's own decks, by name.
+    ///
+    /// Asserted against a directory this repository owns rather than a
+    /// machine-specific one, so the test says something on any checkout.
+    #[test]
+    fn browse_lists_the_decks_in_a_real_directory() {
+        let _guard = lock_globals();
+        let port = start_test_server();
+        let dir = corpus("three-slides.pptx")
+            .parent()
+            .expect("the fixture lives in a directory")
+            .to_string_lossy()
+            .to_string();
+
+        let (code, body) = http_call(
+            port,
+            "GET",
+            &format!("/api/browse?path={}", percent_encode_for_test(&dir)),
+        );
+        let text = String::from_utf8_lossy(&body).into_owned();
+        assert_eq!(code, 200, "{text}");
+        assert!(
+            text.contains("three-slides.pptx"),
+            "the corpus listing must name the fixture decks: {text}"
+        );
+        // Every fixture deck sits beside a `.manifest.json`; only the deck
+        // may be offered. This is the assertion that would catch an
+        // extension check loosened into a substring match.
+        assert!(
+            !text.contains(".manifest.json"),
+            "only .pptx-family files are offered: {text}"
+        );
+    }
+
+    /// With no `path`, `/api/browse` answers with starting places only --
+    /// it does not pick a directory on the caller's behalf.
+    #[test]
+    fn browse_with_no_path_offers_roots_and_lists_nothing() {
+        let _guard = lock_globals();
+        let port = start_test_server();
+        let (code, body) = http_call(port, "GET", "/api/browse");
+        let text = String::from_utf8_lossy(&body).into_owned();
+        assert_eq!(code, 200);
+        assert!(text.contains(r#""roots":["#), "{text}");
+        assert!(text.contains(r#""dirs":[],"decks":[]"#), "{text}");
+    }
+
+    /// An unreadable directory is a listing with an `error`, not an HTTP
+    /// failure: clicking a folder you cannot read is a normal thing to do
+    /// while browsing, and the picker has to survive it.
+    #[test]
+    fn browse_reports_an_unreadable_directory_without_failing_the_request() {
+        let _guard = lock_globals();
+        let port = start_test_server();
+        let (code, body) = http_call(
+            port,
+            "GET",
+            "/api/browse?path=%2Fno%2Fsuch%2Fdirectory%2Fanywhere",
+        );
+        let text = String::from_utf8_lossy(&body).into_owned();
+        assert_eq!(code, 200, "{text}");
+        assert!(text.contains(r#""error":"#), "{text}");
+        assert!(text.contains(r#""roots":["#), "roots stay usable: {text}");
+    }
+
+    /// Both verbatim prefixes are stripped, and the UNC one is restored to a
+    /// spelling that is still a path.
+    ///
+    /// The UNC case is the one that matters: dropping only `\\\\?\\` from
+    /// `\\\\?\\UNC\\server\\share` leaves `UNC\\server\\share`, which
+    /// names nothing, so a network share would dead-end on its first click.
+    #[test]
+    fn verbatim_path_prefixes_are_stripped_back_to_a_usable_spelling() {
+        assert_eq!(strip_verbatim_prefix(r"\\?\C:\Code"), r"C:\Code");
+        assert_eq!(
+            strip_verbatim_prefix(r"\\?\UNC\server\share\decks"),
+            r"\\server\share\decks"
+        );
+        // A path that never had a prefix is returned untouched.
+        assert_eq!(strip_verbatim_prefix("/home/me/decks"), "/home/me/decks");
+        assert_eq!(strip_verbatim_prefix(r"C:\Code"), r"C:\Code");
+    }
+
+    /// Only the four PresentationML extensions are offered, and the check is
+    /// on the extension rather than on a substring anywhere in the name.
+    #[test]
+    fn only_presentationml_extensions_are_offered_as_decks() {
+        for yes in [
+            "deck.pptx",
+            "DECK.PPTX",
+            "a.b.pptm",
+            "show.ppsx",
+            "template.potx",
+        ] {
+            assert!(is_deck_name(yes), "{yes} must be offered");
+        }
+        for no in [
+            "deck.ppt",
+            "notes.txt",
+            "pptx",
+            ".pptx",
+            "pptx.zip",
+            "deck.pptx.bak",
+        ] {
+            assert!(!is_deck_name(no), "{no} must not be offered");
+        }
+    }
+
+    /// `/api/model` is a passthrough: the body is `Engine::model_view`'s own
+    /// string, byte for byte.
+    #[test]
+    fn served_model_view_is_the_engines_own_answer_verbatim() {
+        let _guard = lock_globals();
+        let port = start_test_server();
+        open_deck(&corpus("three-slides.pptx").to_string_lossy())
+            .expect("the smoke fixture must open");
+
+        let query = r#"{"kind":"slide","index":0}"#;
+        let (code, served) = http_call(
+            port,
+            "GET",
+            &format!("/api/model?q={}", percent_encode_for_test(query)),
+        );
+        assert_eq!(code, 200);
+
+        let direct = {
+            let mut guard = SESSION.lock().expect("session lock");
+            let session = guard.as_mut().expect("an open session");
+            session.engine.model_view(query).expect("a slide model view")
+        };
+        assert_eq!(
+            String::from_utf8_lossy(&served),
+            direct,
+            "the endpoint must not reshape the engine's own JSON"
+        );
+    }
+
+    /// A query the engine refuses comes back as the engine's own `error-0.1`
+    /// record, not a viewer paraphrase.
+    #[test]
+    fn a_refused_model_query_forwards_the_engines_own_error_record() {
+        let _guard = lock_globals();
+        let port = start_test_server();
+        open_deck(&corpus("three-slides.pptx").to_string_lossy())
+            .expect("the smoke fixture must open");
+
+        let (code, body) = http_call(
+            port,
+            "GET",
+            &format!(
+                "/api/model?q={}",
+                percent_encode_for_test(r#"{"kind":"not-a-real-kind"}"#)
+            ),
+        );
+        let text = String::from_utf8_lossy(&body).into_owned();
+        assert_eq!(code, 400, "{text}");
+        assert!(text.contains(r#""error_version""#), "{text}");
+        assert!(text.contains("E_"), "the real E_* code survives: {text}");
+    }
+
+    /// The load-bearing correctness property of the editing surface: a
+    /// successful transaction must invalidate every cached render.
+    ///
+    /// Without it the page would keep being served a PNG of the document as
+    /// it was before the edit -- the exact staleness the cache's generation
+    /// counter exists to prevent, and one that would look like "the edit did
+    /// nothing" rather than like a caching bug.
+    #[test]
+    fn an_applied_transaction_invalidates_every_cached_render() {
+        let _guard = lock_globals();
+        let port = start_test_server();
+        // `one-title`, not `three-slides`: the latter's first slide has an
+        // empty shape tree, so there would be nothing to aim a transaction
+        // at and the test would prove nothing about mutation.
+        open_deck(&corpus("one-title.pptx").to_string_lossy())
+            .expect("the smoke fixture must open");
+
+        // Warm the cache, and keep the bytes to compare against.
+        let (code, before) = http_call(port, "GET", "/api/slide?n=0&scale=1");
+        assert_eq!(code, 200);
+        let generation_before = RENDER_CACHE
+            .lock()
+            .expect("cache lock")
+            .as_ref()
+            .map(|c| c.generation)
+            .expect("a cache after a render");
+        assert!(
+            RENDER_CACHE
+                .lock()
+                .expect("cache lock")
+                .as_ref()
+                .is_some_and(|c| !c.entries.is_empty()),
+            "the render must have been cached for this test to mean anything"
+        );
+
+        // A real edit through the real grammar, aimed at a real shape.
+        let (_, slide) = http_call(
+            port,
+            "GET",
+            &format!(
+                "/api/model?q={}",
+                percent_encode_for_test(r#"{"kind":"slide","index":0}"#)
+            ),
+        );
+        let shape = first_shape_id(&String::from_utf8_lossy(&slide));
+        let txn = format!(
+            r#"{{"ops":[{{"set_shape_transform":{{"target":"{shape}","off_emu":{{"x":123456,"y":234567}}}}}}]}}"#
+        );
+        let (code, result) = http_post(port, "/api/edit", &txn);
+        let result = String::from_utf8_lossy(&result).into_owned();
+        assert_eq!(code, 200, "{result}");
+        assert!(result.contains(r#""applied""#), "{result}");
+
+        // Scoped so the guard is really released before the next request:
+        // shadowing it with `cache.as_ref()` and then calling `drop` on the
+        // *reference* leaves the mutex held, and the `/api/slide` call below
+        // deadlocks against it. (The compiler's `dropping_references` lint
+        // caught exactly that here; the block is the fix, not a `let _`.)
+        {
+            let guard = RENDER_CACHE.lock().expect("cache lock");
+            let cache = guard.as_ref().expect("a cache after an edit");
+            assert_ne!(
+                cache.generation, generation_before,
+                "the edit must bump the generation"
+            );
+            assert!(
+                cache.entries.is_empty(),
+                "every pre-edit render must have been dropped"
+            );
+        }
+
+        // And the served picture must actually differ afterwards.
+        let (code, after) = http_call(port, "GET", "/api/slide?n=0&scale=1");
+        assert_eq!(code, 200);
+        assert_ne!(
+            before, after,
+            "moving a shape must change the rendered slide"
+        );
+    }
+
+    /// A refused transaction changes nothing -- neither the document nor the
+    /// cache. DM-REQ-18's rollback is the engine's; keeping the cache is
+    /// this crate's half of it, and throwing away still-correct renders on a
+    /// no-op would be a (harmless but real) lie about what happened.
+    #[test]
+    fn a_refused_transaction_leaves_the_render_cache_alone() {
+        let _guard = lock_globals();
+        let port = start_test_server();
+        open_deck(&corpus("three-slides.pptx").to_string_lossy())
+            .expect("the smoke fixture must open");
+        let (code, _) = http_call(port, "GET", "/api/slide?n=0&scale=1");
+        assert_eq!(code, 200);
+        let generation_before = RENDER_CACHE
+            .lock()
+            .expect("cache lock")
+            .as_ref()
+            .map(|c| c.generation)
+            .expect("a cache after a render");
+
+        // A target that parses but resolves to nothing: E_MUTATION_REJECTED.
+        let txn = r#"{"ops":[{"set_shape_transform":{"target":"00000000000000000000000000000000","flip_h":true}}]}"#;
+        let (code, body) = http_post(port, "/api/edit", txn);
+        let text = String::from_utf8_lossy(&body).into_owned();
+        assert_eq!(code, 400, "{text}");
+        assert!(text.contains(r#""error_version""#), "{text}");
+
+        {
+            let guard = RENDER_CACHE.lock().expect("cache lock");
+            let cache = guard.as_ref().expect("a cache");
+            assert_eq!(
+                cache.generation, generation_before,
+                "a refusal must not bump the generation"
+            );
+            assert!(
+                !cache.entries.is_empty(),
+                "a refusal must not throw away correct renders"
+            );
+        }
+    }
+
+    /// Save is one serialize, staged: `/api/save` reports the engine's own
+    /// loss summary and `/api/save/bytes` hands back the very bytes that
+    /// summary describes.
+    #[test]
+    fn save_stages_one_serialize_and_serves_exactly_those_bytes() {
+        let _guard = lock_globals();
+        let port = start_test_server();
+        open_deck(&corpus("three-slides.pptx").to_string_lossy())
+            .expect("the smoke fixture must open");
+
+        let (code, body) = http_post(port, "/api/save", "");
+        let summary = String::from_utf8_lossy(&body).into_owned();
+        assert_eq!(code, 200, "{summary}");
+        assert!(summary.contains(r#""loss":{"#), "{summary}");
+        // The engine's own honesty field must survive the envelope.
+        assert!(summary.contains(r#""detector":"not-run""#), "{summary}");
+
+        let declared: usize = summary
+            .split_once(r#""bytes":"#)
+            .and_then(|(_, rest)| rest.split(&[',', '}'][..]).next())
+            .and_then(|n| n.trim().parse().ok())
+            .expect("a byte count in the save reply");
+
+        let (code, bytes) = http_call(port, "GET", "/api/save/bytes?name=out.pptx");
+        assert_eq!(code, 200);
+        assert_eq!(bytes.len(), declared, "the download must be what was staged");
+        assert_eq!(&bytes[..2], b"PK", "a .pptx is a zip");
+    }
+
+    /// `/api/save/to` never overwrites, and says so with the path named.
+    #[test]
+    fn saving_to_an_existing_path_is_refused_rather_than_overwriting() {
+        let _guard = lock_globals();
+        let port = start_test_server();
+        open_deck(&corpus("three-slides.pptx").to_string_lossy())
+            .expect("the smoke fixture must open");
+        let (code, _) = http_post(port, "/api/save", "");
+        assert_eq!(code, 200);
+
+        // The deck this session opened is the worst thing to clobber, so it
+        // is exactly what this test aims at.
+        let existing = corpus("three-slides.pptx").to_string_lossy().to_string();
+        let before = std::fs::read(&existing).expect("the fixture must be readable");
+
+        let (code, body) = http_post(port, "/api/save/to", &existing);
+        let text = String::from_utf8_lossy(&body).into_owned();
+        assert_eq!(code, 409, "{text}");
+        assert!(text.contains("already exists"), "{text}");
+        assert_eq!(
+            std::fs::read(&existing).expect("still readable"),
+            before,
+            "the refusal must leave the file byte-identical"
+        );
+    }
+
+    /// [`http_call`], but returning the response *head* -- the only place a
+    /// `Content-Disposition` can be checked.
+    fn http_call_head(port: u16, target: &str) -> (u16, String) {
+        let mut stream = TcpStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+            .expect("connect to the test server");
+        let request =
+            format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).expect("write request");
+        stream.flush().expect("flush request");
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).expect("read response");
+        let sep = buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("a response with a header terminator");
+        let head = String::from_utf8_lossy(&buf[..sep]).into_owned();
+        let status: u16 = head
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .expect("a status code");
+        (status, head)
+    }
+
+    /// A non-ASCII deck name survives the download, and the response is
+    /// still a single well-formed one.
+    ///
+    /// Both halves matter. The header-value filter in `http::respond_with`
+    /// exists so a name carrying CR/LF cannot split the response, and this
+    /// asserts it still cannot -- but that same filter used to silently eat
+    /// every non-ASCII character in the filename, so this also asserts the
+    /// real name is present, percent-encoded, in the `filename*` parameter
+    /// that RFC 6266 provides for exactly this case.
+    #[test]
+    fn a_non_ascii_filename_survives_the_download_without_splitting_the_response() {
+        let _guard = lock_globals();
+        let port = start_test_server();
+        open_deck(&corpus("three-slides.pptx").to_string_lossy())
+            .expect("the smoke fixture must open");
+        let (code, _) = http_post(port, "/api/save", "");
+        assert_eq!(code, 200);
+
+        // A German umlaut and a CJK character, plus a CRLF injection attempt.
+        let requested = "Pr\u{e4}sentation \u{767a}\u{8868}\r\nX-Injected: yes.pptx";
+        let (code, head) = http_call_head(
+            port,
+            &format!("/api/save/bytes?name={}", percent_encode_for_test(requested)),
+        );
+        assert_eq!(code, 200, "{head}");
+
+        // The security property is that the injected text is *not a
+        // header line*, not that the bytes are absent -- they are part of
+        // the filename the caller asked for, and echoing them inside one
+        // header value is correct. An earlier draft of this assertion
+        // looked for the substring anywhere in the head and failed on the
+        // very output that proves the defence works, so it checks line
+        // starts now.
+        for line in head.lines() {
+            assert!(
+                !line.starts_with("X-Injected"),
+                "a CRLF in the name must not become a header: {head}"
+            );
+        }
+        assert_eq!(
+            head.lines().count(),
+            6,
+            "status line plus exactly five headers; a split would add more: {head}"
+        );
+        // The Content-Disposition *value* itself must carry no raw CR or
+        // LF -- asserted on the one line rather than on the whole head,
+        // which is CRLF-delimited by construction and so would always
+        // contain one.
+        let disposition = head
+            .lines()
+            .find(|l| l.starts_with("Content-Disposition:"))
+            .expect("a Content-Disposition header");
+        assert!(
+            !disposition.contains('\r') && !disposition.contains('\n'),
+            "the header value must carry no raw line break: {disposition}"
+        );
+        assert!(
+            disposition.contains("%0D%0A"),
+            "the CRLF is encoded into filename*, not silently lost: {disposition}"
+        );
+        // RFC 5987 percent-encoding of the two non-ASCII characters, as
+        // UTF-8 bytes: a-umlaut is C3 A4, and the two CJK characters are
+        // E7 99 BA and E8 A1 A8.
+        assert!(
+            head.contains("filename*=UTF-8''"),
+            "the real name must travel in filename*: {head}"
+        );
+        assert!(
+            head.contains("Pr%C3%A4sentation"),
+            "the umlaut must survive percent-encoded: {head}"
+        );
+        assert!(
+            head.contains("%E7%99%BA%E8%A1%A8"),
+            "the CJK characters must survive percent-encoded: {head}"
+        );
+        // And the ASCII fallback is still there for clients that ignore
+        // filename*, with the non-ASCII characters replaced rather than
+        // dropped, so the name keeps its shape.
+        assert!(
+            head.contains("filename=\"Pr_sentation"),
+            "an ASCII fallback must still be offered: {head}"
+        );
+    }
+
+    /// Percent-encode a query value the way the page's `encodeURIComponent`
+    /// does, for the tests above. Deliberately conservative -- it encodes
+    /// everything that is not unreserved, which is always valid even where
+    /// it is not required.
+    fn percent_encode_for_test(raw: &str) -> String {
+        let mut out = String::with_capacity(raw.len() * 3);
+        for byte in raw.as_bytes() {
+            let c = *byte as char;
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~') {
+                out.push(c);
+            } else {
+                out.push_str(&format!("%{byte:02X}"));
+            }
+        }
+        out
+    }
+
     #[test]
     fn open_deck_reports_the_engines_own_slide_count() {
         let _guard = lock_globals();
@@ -1329,11 +2448,17 @@ mod tests {
     }
 
     /// **The footer's honesty, held to the code.** SPEC-09's v0.2 surface is
-    /// wider than this slice, and the page's own scope line says so. This
-    /// couples the two directions: the line must keep naming what is absent,
-    /// *and* those things must really still be absent -- an overlay canvas
-    /// or an export download would turn the same sentence into a false
-    /// claim, and this is what fails when that happens.
+    /// still wider than this slice, and the page's own scope line says so.
+    /// This test couples the two directions in both senses: the line must
+    /// keep naming what is genuinely absent, *and* those things must really
+    /// still be absent -- and the capabilities it now claims must really be
+    /// present. A scope line is only worth having if changing the code
+    /// without changing it fails a build.
+    ///
+    /// The list of absences shrank this run, deliberately and with the code
+    /// to match: a selection overlay and an editing surface now exist. What
+    /// remains absent is narrower and is asserted structurally below rather
+    /// than taken on the sentence's word.
     #[test]
     fn the_pages_scope_line_still_matches_what_the_page_can_actually_do() {
         let scope = UI_HTML
@@ -1342,24 +2467,63 @@ mod tests {
             .and_then(|tail| tail.split("</span>").next())
             .expect("the footer's scope line");
 
-        for absent in ["overlay", "export", "compare"] {
+        for absent in ["no report export", "no before/after compare", "no insert"] {
             assert!(
                 scope.contains(absent),
-                "the scope line must keep naming {absent} as not implemented: {scope}"
+                "the scope line must keep naming {absent:?} as not implemented: {scope}"
             );
         }
+
+        // **No report export, proven rather than promised.** The page holds
+        // the verbatim report in `reportText`; an export would have to turn
+        // that into a file, and the only way to do that in a browser is to
+        // build a Blob or a data: URL from it. Neither construct appears, so
+        // the claim is structural: there is no code path by which the report
+        // could leave the page as a file.
         assert!(
-            !UI_HTML.contains("<canvas"),
-            "an overlay canvas exists now, so the scope line's 'no overlay' claim is stale"
+            !UI_HTML.contains("new Blob("),
+            "the page builds no file from data it holds; a report export would need one"
         );
         assert!(
-            !UI_HTML.contains("download"),
-            "an export download exists now, so the scope line's 'no export' claim is stale"
+            !UI_HTML.contains("data:text") && !UI_HTML.contains("data:application"),
+            "no data: URL export path may appear while the scope line denies one"
         );
 
-        // The two things this change *did* add are claimed, and are really
-        // there: virtualized lists (VV-REQ-7 / VV-REQ-10) and the polled,
-        // cancellable verify.
+        // **No before/after compare.** The word appears exactly once in the
+        // whole page -- in the scope line, denying the feature. A compare
+        // view would name itself somewhere: a button, a handler, a CSS class.
+        // (An earlier draft of this test looked for the word "baseline" and
+        // matched `align-items: baseline` in the stylesheet; a check that
+        // can be tripped by unrelated CSS proves nothing, which is why the
+        // count is pinned to the one deliberate occurrence instead.)
+        assert_eq!(
+            UI_HTML.matches("compare").count(),
+            1,
+            "the only mention of compare must be the scope line denying it"
+        );
+
+        // **VV-INV-1 stays structural.** The selection overlay is DOM boxes
+        // positioned from the engine's own xfrm -- never a drawing surface.
+        // A <canvas> in this page would be the second rendering path the
+        // invariant exists to forbid, whatever it was drawn with.
+        assert!(
+            !UI_HTML.contains("<canvas") && !UI_HTML.contains("getContext("),
+            "a drawing surface exists now, which VV-INV-1 forbids outright"
+        );
+
+        // What the line *claims*, checked to be real.
+        assert!(
+            UI_HTML.contains("/api/browse"),
+            "the line claims browsing; the page must really call the browse endpoint"
+        );
+        assert!(
+            UI_HTML.contains(r#"id="present""#) && UI_HTML.contains("requestFullscreen"),
+            "the line claims a presentation mode"
+        );
+        assert!(
+            UI_HTML.contains("/api/save/bytes") && UI_HTML.contains("/api/save/to"),
+            "the line claims saving a copy, by download and to a path"
+        );
         assert!(
             scope.contains("virtualiz"),
             "the scope line should say the lists virtualize: {scope}"
@@ -1367,6 +2531,40 @@ mod tests {
         assert!(
             UI_HTML.contains("/api/verify/status") && UI_HTML.contains("/api/verify/cancel"),
             "the page must really poll and really offer a cancel"
+        );
+    }
+
+    /// **The editing surface claims exactly the engine's frozen op set --
+    /// no more, and no invented fourth op.**
+    ///
+    /// DM-REQ-17 freezes three ops. A page that offered a fourth would be
+    /// building a transaction the engine will reject, and dressing a
+    /// capability the engine does not have as one it does. This asserts the
+    /// three are all present and that no other `set_*`/`add_*`/`delete_*`
+    /// op name is composed anywhere in the page.
+    #[test]
+    fn the_edit_panel_composes_only_the_engines_three_frozen_ops() {
+        for op in ["set_run_text", "set_shape_transform", "reset_all"] {
+            assert!(UI_HTML.contains(op), "the panel must offer {op}");
+        }
+        for absent in [
+            "add_slide",
+            "delete_slide",
+            "duplicate_shape",
+            "set_run_hyperlink",
+            "delete_shape",
+            "set_paragraph",
+        ] {
+            assert!(
+                !UI_HTML.contains(absent),
+                "{absent} is not in DM-REQ-17's frozen set; the page must not compose it"
+            );
+        }
+        // And the scope line has to say that plainly, because "editing" with
+        // no qualifier reads as "any editing".
+        assert!(
+            UI_HTML.contains("frozen three ops"),
+            "the page must say which three ops it means"
         );
     }
 }
