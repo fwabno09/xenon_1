@@ -4,6 +4,71 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Vendoring Arimo: blocked upstream, and it would REGRESS the corpus today
+  even if it were not** (branch `fidelity/grad-ramp-r3`). No code change.
+  Recorded because the sequencing here is counter-intuitive and an agent
+  acting on the obvious plan would ship a regression.
+
+  **The premise is correct.** Advance-width agreement at 40pt over six real
+  corpus strings, measured against the three already-vendored pairs so the
+  tolerance is this repo's own standard and not one invented here:
+
+  | target | substitute | max width err |
+  |---|---|---|
+  | Times New Roman | Tinos (vendored) | 0.01% |
+  | Courier New | Cousine (vendored) | 0.00% |
+  | Calibri | Carlito (vendored) | 0.00% |
+  | Arial | an Arial-metric face (Liberation Sans) | **0.00%** |
+  | Arial | **Carlito, what we ship for Arial** | **11.30%** |
+  | Arial Bold | **Carlito Bold, what we ship** | **14.16%** |
+
+  So an Arimo-class bundled face would meet the existing standard exactly,
+  and today's Arial fallback is ~11-14% narrow on every run.
+
+  **Blocked on assets, three ways, all pre-existing and recorded.**
+  `font-intake-003-croscore-substitutes.md` and `specs/assets.lock` already
+  state it: `google/fonts`' own `ofl/arimo/` ships **only a variable font**
+  (`Arimo[wght].ttf`), no static instances, and this engine has **no
+  variable-font axis instancing** -- adding it is new engine work with a
+  real determinism question (which `wght` is "the" regular/bold, and is
+  that stable across `skrifa` versions), explicitly out of scope for an
+  asset intake. There is also no Arimo anywhere on this machine and no
+  network remote, and this repo's font-intake process requires a
+  **per-round, explicitly recorded** user network sanction for a
+  non-crates.io fetch. (Note also: the bundled families are vendored under
+  **OFL-1.1**, not Apache-2.0.)
+
+  **The finding that changes the plan.** Measuring the prize directly --
+  same binary, `XENON_HOST_FONTS=1`, which swaps the bundled substitutes
+  for the real installed faces -- shows correct Arial metrics make things
+  **worse**, not better, on the fixture that motivated the whole idea:
+
+  | deck (theme font is Arial) | shipped | real Arial | delta |
+  |---|---|---|---|
+  | `poi_alterman_security` | 10.006 | **16.269** | **+6.26** |
+  | `poi_aptia` | 6.038 | 7.392 | +1.35 |
+  | `poi_2411-Performance_Up` | 2.918 | 1.861 | -1.06 |
+  | `poi_aascu...id=5864` | 11.707 | 10.774 | -0.93 |
+  | `lo_sd_group` | 3.297 | 2.782 | -0.52 |
+  | **mean over the 17 with GT** | **2.647** | **2.892** | **+0.24** |
+
+  **Why**: with correct Arial metrics `poi_alterman_security`'s text widths
+  become essentially exact (subtitle lines 308/624/515 against PowerPoint's
+  306/624/514, from 271/542/459 today) -- and the title then wraps to
+  **three lines where PowerPoint uses two**, shifting every band below it.
+  Layout1's `ctrTitle` is `cx=7772400` EMU = 816px, ~797px usable after
+  default insets; PowerPoint fits its 791px first line inside that by 6px.
+  Our usable wrap width is ~1% tighter, so the line breaks early. **The
+  ~11% narrow Carlito was accidentally masking a wrap-width bug**, and
+  removing the mask exposes it.
+
+  **Correct order of work**: fix the title wrap width first (it is a real
+  defect on its own, currently invisible), then vendor an Arial-metric
+  family. Doing them in the other order regresses the corpus. The
+  wrap-width defect sits in the same text-layout area as
+  `loop/aascu-s22-textmetrics-r3` -- and note that lane's own fixture
+  *improves* by 0.93 with correct metrics, so the two are complementary.
+
 - **Arial has no metric-compatible bundled face, and that is what
   `poi_alterman_security` is** (branch `fidelity/grad-ramp-r3`).
   **No code change -- this needs a scope decision, not a fidelity patch.**
