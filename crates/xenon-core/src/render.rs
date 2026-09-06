@@ -7150,6 +7150,48 @@ impl xenon_raster::wmf::WmfFaces for WmfControlFaces {
 /// the same line without any anchor-awareness of its own. See the inline
 /// comment on that pass for the measured block-height model and the real
 /// `poi_bug58144-headers-footers-2007.pptx` fixture evidence.
+/// One shape's own box width **in the frame its text is laid out in**,
+/// which is not always its own local frame: an ancestor `p:grpSpPr`
+/// child-remap (`ext / chExt`, App K B.6) scales a child's geometry
+/// without scaling its font, so a shape inside a scaled group is far
+/// wider on the slide than its own `a:ext` says, and wrapping against the
+/// raw `local_ext.0` breaks lines PowerPoint keeps whole.
+///
+/// **Real fixture**: `Test_Examples/pptx/poi_at.ecodesign.www_downloads_
+/// Vertiefungsvortrag_elektronik.pptx` slide22's "Text Box 9" is a child
+/// of "Group 6", whose `a:ext` (7945437 x 3405188) over its `a:chExt`
+/// (5005 x 2145) is a **1587.5x** remap. That box's authored `cx="4490"`
+/// is 0.47 px unscaled and 748 px scaled; against the unscaled figure
+/// every single word wrapped onto its own line and the paragraph ran off
+/// the bottom of the slide, where PowerPoint sets it as one line.
+///
+/// The factor is `|M . x_hat|`, the length of the transform's own image of
+/// the unit x vector, so a rotation or a flip contributes nothing
+/// (`cos^2 + sin^2 = 1`) and only a real scale moves it. **Snapped to
+/// exactly 1.0 within 16 Q16.16 ulps**: [`sincos_60kdeg`]'s table entries
+/// do not square-and-sum to precisely [`FX_ONE`], and without the snap a
+/// merely *rotated* shape's wrap width would wobble by an EMU or two --
+/// enough, at a pathological line length, to move a break. Every unscaled
+/// shape therefore keeps byte-identical layout, which is what this
+/// change's own corpus A/B measures. The snap cannot hide a real scale:
+/// 1587.5x is 104 million ulps away, and even a 1% one is 655.
+fn shape_wrap_width_emu(shape: &ResolvedShape) -> i64 {
+    /// Q16.16 ulps within which a scale counts as exactly 1.0.
+    const SNAP: i128 = 16;
+    let a = i128::from(shape.transform.a);
+    let b = i128::from(shape.transform.b);
+    let one = i128::from(FX_ONE);
+    let Ok(mag_sq) = u128::try_from(a * a + b * b) else {
+        return shape.local_ext.0; // degenerate: keep the authored width
+    };
+    #[allow(clippy::cast_possible_wrap)]
+    let mag = mag_sq.isqrt() as i128;
+    if (mag - one).abs() <= SNAP {
+        return shape.local_ext.0;
+    }
+    round_emu(i128::from(shape.local_ext.0) * mag, one)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_glyph_runs(
     text_runs: Vec<ResolvedTextRun>,
@@ -7377,7 +7419,7 @@ fn build_glyph_runs(
             .shapes
             .iter()
             .find(|s| s.id == shape_id)
-            .map(|s| s.local_ext.0);
+            .map(shape_wrap_width_emu);
         // **Word wrapping measures against the CONTENT box, not the raw
         // shape box** -- the same box `apply_paragraph_alignment` just
         // below already centers/right-aligns within (`shape_width -
@@ -9794,6 +9836,67 @@ mod build_glyph_runs_wrapping_tests {
             }],
             notes: vec![],
         }
+    }
+
+    fn shape_with_transform(local_cx: i64, transform: Affine2Fx) -> ResolvedShape {
+        ResolvedShape {
+            id: ObjectId::from_key("t"),
+            transform,
+            local_off: (0, 0),
+            local_ext: (local_cx, 914_400),
+            rot_60kdeg: 0,
+            flip_h: false,
+            flip_v: false,
+        }
+    }
+
+    /// A shape whose transform is the identity, a pure rotation, or a flip
+    /// keeps **exactly** its authored width -- byte-identical layout for
+    /// every shape that is not inside a scaled group, which is the whole
+    /// safety property of [`shape_wrap_width_emu`]'s snap.
+    #[test]
+    fn shape_wrap_width_is_exactly_the_authored_one_without_a_scale() {
+        let w = 4_490_000;
+        assert_eq!(
+            shape_wrap_width_emu(&shape_with_transform(w, Affine2Fx::IDENTITY)),
+            w
+        );
+        for rot in [900_000, 2_700_000, 5_400_000, 12_345_600, 16_200_000] {
+            let m = shape_local_transform(0, 0, w, 914_400, rot, false, false);
+            assert_eq!(
+                shape_wrap_width_emu(&shape_with_transform(w, m)),
+                w,
+                "a {rot} rotation must not move the wrap width"
+            );
+        }
+        let flipped = shape_local_transform(0, 0, w, 914_400, 0, true, true);
+        assert_eq!(shape_wrap_width_emu(&shape_with_transform(w, flipped)), w);
+    }
+
+    /// The corpus's own case: `poi_at.ecodesign...` slide22's "Text Box 9"
+    /// (`cx="4490"`) inside "Group 6", whose `a:ext` over its `a:chExt` is
+    /// 7945437/5005 = **1587.5x**. 4490 * 1587.5 = 7127875 EMU (748 px),
+    /// where the authored 4490 EMU is under half a pixel.
+    ///
+    /// 1587.5 is not a coincidence: it is 914400/576, one EMU per old
+    /// PowerPoint "master unit" (1/576 inch), so this remap is the
+    /// signature of a converted pre-2007 binary deck. Four corpus decks
+    /// carry exactly it.
+    #[test]
+    fn shape_wrap_width_applies_an_ancestor_groups_child_remap_scale() {
+        let scale = Affine2Fx {
+            a: (FX_ONE * 15875) / 10, // 1587.5 in Q16.16
+            b: 0,
+            c: 0,
+            d: (FX_ONE * 15875) / 10,
+            e: 0,
+            f: 0,
+        };
+        let got = shape_wrap_width_emu(&shape_with_transform(4_490, scale));
+        assert!(
+            (got - 7_127_875).abs() < 200,
+            "4490 EMU under a 1587.5x group remap is ~7127875 EMU, got {got}"
+        );
     }
 
     fn total_advance(glyphs: &[xenon_layout::shape::ShapedGlyphEmu]) -> i64 {

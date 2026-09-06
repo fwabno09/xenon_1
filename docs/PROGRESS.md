@@ -4,6 +4,71 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Word wrap now measures the box a group actually scales it to**
+  (worktree `wt-eco-s22`, branch `fidelity/eco-s22` off
+  `fidelity/text-glow` @ `a8cfdbc`): text wrapping took its width from
+  `ResolvedShape::local_ext.0`, the shape's own *authored* extent, ignoring
+  any ancestor `p:grpSpPr` child-remap. A `p:grpSpPr` scales a child's
+  geometry without scaling its font, so a shape inside a scaled group is
+  far wider on the slide than its own `a:ext` says.
+
+  **The fixture**: `poi_at.ecodesign.www_downloads_Vertiefungsvortrag_
+  elektronik.pptx` slide22's "Text Box 9" is a child of "Group 6", whose
+  `a:ext` (7945437 x 3405188) over its `a:chExt` (5005 x 2145) is a
+  **1587.5x** remap. That box's authored `cx="4490"` is **0.47 px**
+  unscaled and **748 px** scaled, so every single word wrapped onto its own
+  line and the paragraph ran off the bottom of the slide, where PowerPoint
+  sets it as one line.
+
+  **1587.5 is not arbitrary**: it is 914400/576, one EMU per old PowerPoint
+  "master unit" (1/576 inch). This remap is the signature of a converted
+  pre-2007 binary deck, and four corpus decks carry exactly it
+  (`poi_alterman_security`, `poi_ca.ubc...HowWeRefactor`, this one, and
+  `poi_sample_pptx_grouping_issues` at a near neighbour, 1915.4).
+
+  **The fix**: a new `shape_wrap_width_emu` scales the authored width by
+  `|M . x_hat|`, the length of the transform's own image of the unit x
+  vector -- so a rotation or a flip contributes nothing
+  (`cos^2 + sin^2 = 1`) and only a real scale moves it. **Snapped to
+  exactly 1.0 within 16 Q16.16 ulps**, because `sincos_60kdeg`'s table
+  entries do not square-and-sum to precisely `FX_ONE` and a merely rotated
+  shape's width would otherwise wobble by an EMU or two -- enough, at a
+  pathological line length, to move a break. Every unscaled shape keeps
+  byte-identical layout as a result; the snap cannot hide a real scale,
+  since 1587.5x is 104 million ulps away and even a 1% one is 655.
+
+  **Result**: `poi_at.ecodesign..._s22` blur **1.953 -> 1.072**. Corpus A/B
+  over all 185 fixtures' slide 1 (172 render): **two PNGs changed, both
+  better, none worse** -- `lo_sd_slide-sections` **5.316 -> 4.468** (a
+  fixture another session is working; worth their knowing) and
+  `lo_sd_tdf149588_transparentSolidFill` 0.635 -> 0.632. Every other
+  GT-backed slide of the nine decks that carry a scaled group is either in
+  that sweep or was re-rendered separately and came back byte-identical.
+
+- **The rank list was exhausted; here is a fresh one.** `rank_r2.txt` was a
+  seeded 100-slide sample scored against a `wt-dgm-bracket` binary, and
+  after this session's four landings its top entries are all fixed or
+  claimed. Re-scoring the corpus render this session already produced
+  (`glow_ab_after/`, the tree at `a8cfdbc`) against ground truth costs
+  nothing but the scoring pass and covers **162 GT-backed slide-1
+  fixtures** rather than a subset. The real worst list is nothing like the
+  old one:
+
+  | blur | fixture |
+  |------|---------|
+  | 22.286 | `lo_sd_smartart-org-chart2` |
+  | 18.683 | `lo_oox_tdf139618_WordArtBitmapFill` |
+  | 16.887 | `lo_sd_tdf114848` |
+  | 13.851 | `lo_sd_activex_picture` |
+  | 13.664 | `poi_smartart-simple` |
+  | 13.658 | `poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1` |
+  | 13.063 | `poi_aascu.org_workarea_downloadasset.aspx_id=5864` |
+  | 11.524 | `poi_45541_Footer` |
+  | 11.512 | `poi_45545_Comment` / `poi_45541_Header` |
+  | 11.150 | `poi_alterman_security` |
+
+  Full list at `rank_now.txt` in this run's scratchpad. Anything picked off
+  the old rank from here is worth ten times less than these.
 - **`a:glow` is painted, at PowerPoint's own measured falloff** (worktree
   `wt-glow`, branch `fidelity/text-glow` off `fidelity/artistic-effect-s2`
   @ `7401ce4`): a shape's direct `p:spPr/a:effectLst/a:glow` was a
