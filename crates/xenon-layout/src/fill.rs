@@ -212,6 +212,52 @@ pub struct FilledLine {
 /// remaining budget (mandatory breaks are about content, not width).
 #[must_use]
 pub fn greedy_fill_lines(tokens: &[MeasuredToken], max_width_emu: i64) -> Vec<FilledLine> {
+    // Every token's visible width IS its full advance: the fit test then
+    // reduces to the space-inclusive one this function has always used, so
+    // existing callers keep their exact behaviour.
+    let visible: Vec<i64> = tokens.iter().map(|t| t.advance_emu).collect();
+    greedy_fill_lines_hanging_trailing_space(tokens, &visible, max_width_emu)
+}
+
+/// [`greedy_fill_lines`] with one correction: a line's **trailing
+/// whitespace does not count against the width**.
+///
+/// A UAX #14 break falls *after* a space, so every token but a
+/// paragraph's last ends with one. Testing a candidate line's fit against
+/// that space-inclusive advance rejects lines that really do fit, which is
+/// what every real layout engine — and PowerPoint here — avoids by letting
+/// the final space hang past the edge.
+///
+/// `visible[i]` is token `i` measured without its own trailing whitespace;
+/// `tokens[i].advance_emu` still accumulates the line, because a space
+/// *between* two words on the same line is real. A line ending at token
+/// `i` therefore measures `sum(advance_emu[line_start..i]) + visible[i]`.
+/// `visible` shorter than `tokens` falls back to the full advance for the
+/// missing entries, so a mismatched caller degrades to the old rule rather
+/// than panicking.
+///
+/// **Measured, on two independent fixtures.** `poi_table_test2.pptx`'s own
+/// `rowSpan="3"` cell (136.800px of content width): `"dolore magna"` is
+/// 135.260px and fits, `"dolore magna "` is 140.690px and does not — that
+/// cell wrapped to six lines where PowerPoint wraps it to five. And
+/// `poi_alterman_security.pptx` slide 1's `ctrTitle` (796.800px of content
+/// width, `a:ext cx="7772400"` less two default 91440 insets):
+/// `"Government-University Identity"` in its authored Arial Bold 40pt is
+/// 794.245px and fits, `"Government-University Identity "` is 809.062px
+/// and does not — so that title wraps to three lines where PowerPoint
+/// wraps it to two.
+///
+/// The table path reached this rule first
+/// (`xenon_core::render`'s own `fill_lines_hanging_trailing_space`, whose
+/// doc comment recorded that "the same defect does apply" to ordinary
+/// shape text and deferred it deliberately); this is that deferred move,
+/// made once for both paths.
+#[must_use]
+pub fn greedy_fill_lines_hanging_trailing_space(
+    tokens: &[MeasuredToken],
+    visible: &[i64],
+    max_width_emu: i64,
+) -> Vec<FilledLine> {
     let mut lines = Vec::new();
     if tokens.is_empty() {
         return lines;
@@ -225,9 +271,14 @@ pub fn greedy_fill_lines(tokens: &[MeasuredToken], max_width_emu: i64) -> Vec<Fi
 
     let mut i = 0usize;
     while i < tokens.len() {
+        // What a line ENDING at this token would measure: every earlier
+        // token in full, plus this one without its own trailing space.
+        let candidate = running.saturating_add(
+            visible.get(i).copied().unwrap_or(tokens[i].advance_emu),
+        );
         let next_running = running + tokens[i].advance_emu;
 
-        if next_running > max_width_emu && i > line_start {
+        if candidate > max_width_emu && i > line_start {
             if let Some((break_idx, break_running)) = last_fit_break {
                 lines.push(FilledLine {
                     first: line_start,
@@ -247,7 +298,9 @@ pub fn greedy_fill_lines(tokens: &[MeasuredToken], max_width_emu: i64) -> Vec<Fi
 
         running = next_running;
         if let Some(kind) = tokens[i].break_after {
-            let overflow = running > max_width_emu;
+            // A line ending here overflows only if its *visible* width
+            // does -- a trailing space hangs past the edge.
+            let overflow = candidate > max_width_emu;
             last_fit_break = if overflow { None } else { Some((i, running)) };
             let mandatory = matches!(kind, BreakOpportunity::Mandatory);
             if overflow || mandatory {

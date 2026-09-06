@@ -4,6 +4,60 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **A line's trailing whitespace now hangs past the wrap edge for ordinary
+  shape text, not just table cells** (branch `fidelity/grad-ramp-r3`).
+  **Do NOT land this alone** -- on its own it is a small net regression;
+  it pays off only together with an Arial-metric bundled font. The
+  measurements for both halves are below.
+
+  **The defect was already known and deliberately deferred.**
+  `xenon_core::render`'s own `fill_lines_hanging_trailing_space` (the table
+  path) carried it: *"that function is shared with ordinary shape text
+  ... The same defect does apply there -- see this function's own doc
+  comment when it moves."* This is that move.
+  `xenon_layout::fill::greedy_fill_lines_hanging_trailing_space` now holds
+  the rule and both shape-text call sites use it; `greedy_fill_lines`
+  stays as a wrapper passing each token's full advance, so every other
+  caller keeps its exact behaviour.
+
+  **Two independent PowerPoint measurements of the same rule.** The table
+  round's own: `poi_table_test2.pptx`'s `rowSpan="3"` cell, 136.800px of
+  content, `"dolore magna"` 135.260px fits and `"dolore magna "` 140.690px
+  does not. This round's: `poi_alterman_security.pptx` slide 1's
+  `ctrTitle`, 796.800px of content (`cx="7772400"` less two default 91440
+  insets), `"Government-University Identity"` in its authored Arial Bold
+  40pt is **794.245px** and fits by 2.6px, `"…Identity "` is **809.062px**
+  and does not.
+
+  **Corpus A/B of this change alone: 3 movers, 0 better, 3 worse**
+  (`poi_pptx2svg` 8.3951 -> 8.8977, `lo_sd_group` 3.2972 -> 3.3358,
+  `oxpt_PB001-Input2` 8.0711 -> 8.1038); 259 of 262 byte-identical.
+  `poi_alterman_security` does **not** move, exactly as predicted: in
+  Carlito its title line is 707.40px and 719.45px with the trailing space,
+  both far inside 796.80px, so the break lands in the same place either
+  way.
+
+  **Why alone it regresses, and why that is not an argument against it.**
+  The two defects compensate. Our Arial runs are ~11% narrow (Carlito
+  metrics, see the entry below), and the strict wrap rule breaks lines
+  early; narrow text plus an early break happens to land near PowerPoint's
+  correct break. Fix either one alone and the compensation is gone. Four
+  conditions over the 11 GT-backed decks that use Arial or that this
+  change moved, same binary, `XENON_HOST_FONTS=1` supplying real Arial:
+
+  | | wrap rule | Arial metrics | mean blur | `alterman` |
+  |---|---|---|---|---|
+  | A | shipped | Carlito | 5.2354 | 10.0056 |
+  | B | shipped | real | 5.5816 | 16.2690 |
+  | C | **fixed** | Carlito | 5.2876 | 10.0056 |
+  | D | **fixed** | **real** | **4.8932** | **8.2165** |
+
+  D is best on 9 of the 11, and is the only condition that beats doing
+  nothing. So: **land this together with an Arial-metric substitute, not
+  before it.** Two of the three fixtures that regress under C
+  (`poi_pptx2svg`, and `poi_aptia` which regresses under B and D alike)
+  belong to other lanes' fixtures.
+
 - **Vendoring Arimo: blocked upstream, and it would REGRESS the corpus today
   even if it were not** (branch `fidelity/grad-ramp-r3`). No code change.
   Recorded because the sequencing here is counter-intuitive and an agent
