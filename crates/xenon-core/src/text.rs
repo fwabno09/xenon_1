@@ -3299,6 +3299,7 @@ fn shape_word_art_warp(shape: &Shape) -> Option<(TextWarpPreset, i32)> {
     let text = std::str::from_utf8(bytes).ok()?;
     let preset = match attr_value(text, "prst")? {
         "textDeflateInflate" => TextWarpPreset::DeflateInflate,
+        "textTriangleInverted" => TextWarpPreset::TriangleInverted,
         _ => return None,
     };
     // `a:avLst/a:gd[@name="adj"]/@fmla="val N"`. A warp that authors no
@@ -3308,6 +3309,7 @@ fn shape_word_art_warp(shape: &Shape) -> Option<(TextWarpPreset, i32)> {
     // of the way PowerPoint does.
     let adj = adj_val(text).unwrap_or(match preset {
         TextWarpPreset::DeflateInflate => DEFLATE_INFLATE_DEFAULT_ADJ,
+        TextWarpPreset::TriangleInverted => TRIANGLE_INVERTED_DEFAULT_ADJ,
     });
     Some((preset, adj))
 }
@@ -3315,6 +3317,20 @@ fn shape_word_art_warp(shape: &Shape) -> Option<(TextWarpPreset, i32)> {
 /// `textDeflateInflate`'s own ECMA-376 `a:avLst` default for `adj`, used
 /// when a shape authors the preset with no adjust value of its own.
 const DEFLATE_INFLATE_DEFAULT_ADJ: i32 = 35_000;
+
+/// `textTriangleInverted`'s own default for `adj` — the fraction of the
+/// shape's height its envelope's lower edge keeps at the left and right
+/// rect edges, before falling to the full height at the centre.
+///
+/// The one corpus shape that authors this preset
+/// (`lo_sd_tdf114848.pptx` slide 1, "Rectangle 4") writes an empty
+/// `<a:avLst/>`, so the value is never read from a deck and is instead
+/// what PowerPoint's own render of that shape measures back to. Fitting
+/// the envelope to that render's ink puts it at 48754, and 50000 —
+/// the round half-height — reproduces the same ink to within 0.1 px rms
+/// of the free fit, where 45000 and 55000 do not. See
+/// [`xenon_raster::backend::TextWarpBand::envelope_at`] for the table.
+const TRIANGLE_INVERTED_DEFAULT_ADJ: i32 = 50_000;
 
 /// Every `(shape, paragraph)` in this slide's own shape tree that paints
 /// into a WordArt envelope band, with the band it paints into.
@@ -3367,7 +3383,8 @@ fn collect_text_warps(nodes: &[ShapeNode], out: &mut Vec<(ObjectId, u32, TextWar
 }
 
 /// How many envelope bands a preset's path list carves the shape's rect
-/// into — `textDeflateInflate`'s four paths pair up into two.
+/// into — `textDeflateInflate`'s four paths pair up into two,
+/// `textTriangleInverted`'s flat top and triangular bottom into one.
 ///
 /// This is what a shape's paragraph count has to match for the warp to
 /// apply at all; see [`word_art_fit_pct1000`] for why a mismatch declines
@@ -3375,6 +3392,7 @@ fn collect_text_warps(nodes: &[ShapeNode], out: &mut Vec<(ObjectId, u32, TextWar
 fn word_art_band_count(preset: TextWarpPreset) -> usize {
     match preset {
         TextWarpPreset::DeflateInflate => 2,
+        TextWarpPreset::TriangleInverted => 1,
     }
 }
 

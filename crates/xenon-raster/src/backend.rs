@@ -517,6 +517,14 @@ pub enum TextWarpPreset {
     /// height is left. See [`TextWarpBand::envelope_at`] for the exact
     /// curves and the PowerPoint measurements they were checked against.
     DeflateInflate,
+    /// `textTriangleInverted` — a one-band envelope whose top edge is the
+    /// rect's own top and whose bottom edge is a downward-pointing
+    /// triangle: `adj` of the rect's height at both left and right edges,
+    /// the full height at the horizontal centre. The line therefore grows
+    /// taller towards the middle of the shape, which is the "inverted
+    /// triangle" the preset is named for. See [`TextWarpBand::envelope_at`]
+    /// for the curve and the PowerPoint measurements it was fitted to.
+    TriangleInverted,
 }
 
 /// One run's own line-box-to-envelope mapping: which band of which preset
@@ -536,11 +544,14 @@ pub struct TextWarpBand {
     /// a:gd[@name="adj"]/@fmla="val N"` — ECMA `ST_AdjAngle`-style
     /// thousandths of a percent, so the fixture's `val 24108` arrives here
     /// as `24_108`. The preset's own default (`35_000` for
-    /// [`TextWarpPreset::DeflateInflate`]) is substituted upstream when the
-    /// shape authors no `a:avLst` entry, so this is always a real value.
+    /// [`TextWarpPreset::DeflateInflate`], `50_000` for
+    /// [`TextWarpPreset::TriangleInverted`]) is substituted upstream when
+    /// the shape authors no `a:avLst` entry, so this is always a real
+    /// value.
     pub adj: i32,
     /// Which band of the preset's envelope this run's own line occupies,
-    /// 0-based from the top. `textDeflateInflate` has two.
+    /// 0-based from the top. `textDeflateInflate` has two;
+    /// `textTriangleInverted` has one.
     pub band: u8,
 }
 
@@ -2657,6 +2668,44 @@ impl TextWarpBand {
     /// | band 1 upper | x = 90       | 316.3 | 316 |
     /// | band 1 lower | anywhere     | 529.1 | 529 |
     ///
+    /// **`textTriangleInverted`.** A single band whose upper curve is the
+    /// flat `y = 0` and whose lower curve is two straight segments,
+    ///
+    /// ```text
+    /// a  = pin(0, adj, 100000)     dy = a*h/100000
+    /// lower(t) = dy + (h - dy) * (1 - |2t - 1|)     t = x/w
+    /// ```
+    ///
+    /// i.e. `dy` at both rect edges falling to the full rect height `h` at
+    /// the horizontal centre — the downward-pointing triangle the preset
+    /// is named for, which makes the line grow taller towards the middle.
+    ///
+    /// **Fitted to real PowerPoint, not assumed.** ECMA's own preset table
+    /// is not reproduced in this tree, so the curve's *shape* and its
+    /// `adj` default were both recovered from the ground truth.
+    /// `Test_Examples/pptx/lo_sd_tdf114848.pptx` slide 1 ("Rectangle 4",
+    /// `<a:avLst/>` empty, so `adj` is the preset default) has a rect of
+    /// 889.0 x 96.9 px at 96 DPI with its top edge at y = 600.0. Taking
+    /// the deepest ink in each of 47 16px-wide columns of
+    /// `ppt_png/lo_sd_tdf114848.png` as that column's baseline and
+    /// least-squares fitting `lower` gives:
+    ///
+    /// | fitted | value | residual vs PowerPoint's ink |
+    /// |--------|-------|------------------------------|
+    /// | `dy/h` free       | 0.4875 (`adj` 48754) | rms 0.63 px, max 2.27 px |
+    /// | `dy/h` = 0.45     | (`adj` 45000)        | rms 1.30 px, max 2.98 px |
+    /// | **`dy/h` = 0.50** | **(`adj` 50000)**    | **rms 0.73 px, max 2.07 px** |
+    /// | `dy/h` = 0.55     | (`adj` 55000)        | rms 1.90 px, max 3.75 px |
+    ///
+    /// The free fit lands 2.5% off the round 50000 — inside the
+    /// quantisation of a two-endpoint pixel measurement — and 50000 scores
+    /// within 0.1 px rms of it while 45000 and 55000 do not, so the
+    /// preset's default `adj` is taken as 50000. A straight-segment lower
+    /// curve is what the residuals say it is, not a stylistic choice: the
+    /// same 47 samples against a quadratic Bézier through `(hc, 2h - dy)`
+    /// best-fit to rms 3.03 px / max 8.68 px, and at the quarter points
+    /// that Bézier sits 9.9 px deeper than the straight segments do.
+    ///
     /// A band index past the preset's own last band clamps to that last
     /// band rather than returning a degenerate `(0, 0)` — REL-REQ-5's
     /// "degrade, don't fabricate": producers already refuse to emit a warp
@@ -2690,6 +2739,20 @@ impl TextWarpBand {
                 } else {
                     (quad(dh2, y4, dh2), h)
                 }
+            }
+            TextWarpPreset::TriangleInverted => {
+                let h = frame_h;
+                let dy = self.adj.clamp(0, 100_000) as f32 * h / 100_000.0;
+                // `1 - |2t - 1|`: 0 at either rect edge, 1 at the centre.
+                // Extrapolated, not clamped, past the rect edges, for the
+                // same reason `DeflateInflate` extrapolates its Bézier — a
+                // clamp would put a visible kink exactly at the edge. The
+                // fit sizes the line to the rect's own width, so `t`
+                // leaves `0..=1` only by a glyph's own side bearing, where
+                // this stays a hair under `dy` and never approaches zero.
+                let t = if frame_w > 0.0 { x / frame_w } else { 0.0 };
+                let tri = 1.0 - (2.0 * t - 1.0).abs();
+                (0.0, dy + (h - dy) * tri)
             }
         }
     }
@@ -6919,6 +6982,68 @@ mod tests {
             edge_top > centre_top * 2.0,
             "the deflated band must open back up towards the rect edge:              {centre_top} at the centre vs {edge_top} at the edge"
         );
+    }
+
+    /// `textTriangleInverted`'s envelope, checked against the ink
+    /// PowerPoint itself produced for `Test_Examples/pptx/
+    /// lo_sd_tdf114848.pptx` slide 1 ("Rectangle 4").
+    ///
+    /// That shape's rect is 8467318 x 923330 EMU = 889.0 x 96.9 px at
+    /// 96 DPI with its top edge at y = 600.0, and its `<a:avLst/>` is
+    /// empty, so `adj` is the preset default 50000. What is directly
+    /// visible in `ppt_png/lo_sd_tdf114848.png` is the run's BASELINE, not
+    /// the band edge, so the check goes through the one measured constant
+    /// the render itself fixes: the fraction of the line box that sits
+    /// above the baseline, 0.8181, least-squares fitted over 47 columns of
+    /// that render (see [`TextWarpBand::envelope_at`]). Predicted against
+    /// PowerPoint's own measured baseline rows:
+    ///
+    /// | x (device px) | predicted | PowerPoint |
+    /// |---------------|-----------|------------|
+    /// | 88            | 644.2     | 644        |
+    /// | rect centre   | 679.3     | 679        |
+    /// | 856           | 645.9     | 645        |
+    ///
+    /// so the triangle is pinned at both its shallow ends and its deep
+    /// middle, a 35 px swing, to within a pixel of PowerPoint.
+    #[test]
+    fn text_warp_triangle_inverted_envelope_matches_powerpoints_own_ink_extents() {
+        const RECT_LEFT: f32 = 37.5;
+        const RECT_TOP: f32 = 600.0;
+        const W: f32 = 889.0;
+        const H: f32 = 96.9;
+        /// Fraction of the run's own line box above its baseline, fitted
+        /// to this very render -- the doc comment above has the method.
+        const ASCENT_FRACTION: f32 = 0.8181;
+        let band = TextWarpBand {
+            preset: TextWarpPreset::TriangleInverted,
+            adj: 50_000,
+            band: 0,
+        };
+        let baseline_at = |device_x: f32| {
+            let (upper, lower) = band.envelope_at(device_x - RECT_LEFT, W, H);
+            assert!(
+                upper.abs() < f32::EPSILON,
+                "the upper edge is the rect's own top edge everywhere: {upper}"
+            );
+            RECT_TOP + upper + ASCENT_FRACTION * (lower - upper)
+        };
+        for (device_x, powerpoint_row) in [(88.0, 644.0), (RECT_LEFT + W / 2.0, 679.0), (856.0, 645.0)] {
+            let predicted = baseline_at(device_x);
+            assert!(
+                (predicted - powerpoint_row).abs() < 1.5,
+                "at x = {device_x} the warped baseline must land on                  PowerPoint's own row {powerpoint_row}, got {predicted}"
+            );
+        }
+        // The band reaches the rect's own full height at the centre and
+        // exactly half of it (`adj` = 50000) at either edge -- the
+        // downward-pointing triangle the preset is named for.
+        let (_, centre) = band.envelope_at(W / 2.0, W, H);
+        let (_, left) = band.envelope_at(0.0, W, H);
+        let (_, right) = band.envelope_at(W, W, H);
+        assert!((centre - H).abs() < 0.01, "centre reaches the rect bottom: {centre}");
+        assert!((left - H / 2.0).abs() < 0.01, "left edge keeps adj of the height: {left}");
+        assert!((right - H / 2.0).abs() < 0.01, "right edge matches the left: {right}");
     }
 
     /// [`warp_glyph_path`]'s own contract: a point at the top of the run's

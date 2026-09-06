@@ -4237,6 +4237,9 @@ fn paint_glyph_shadow(
     italic: bool,
     shadow: &ShadowPaint,
     scale_fx: i64,
+    warp: Option<(crate::backend::TextWarpBand, f32, f32)>,
+    frame_w: f32,
+    frame_h: f32,
 ) {
     if shadow.color.a == 0 {
         return;
@@ -4262,6 +4265,29 @@ fn paint_glyph_shadow(
     ) else {
         return;
     };
+    // The shadow rides its glyph THROUGH the warp, not around it: the
+    // envelope is where the TEXT sits, and a shadow is an effect applied
+    // to the text that is actually there. Both paths go through the same
+    // `warped`, so a warped run's shadow keeps sitting exactly `dist` from
+    // the glyph it belongs to. Leaving it out does not merely misplace the
+    // shadow by `dist`: the envelope moves a glyph by up to the shape's
+    // own height, so an unwarped shadow tears away from its glyph entirely
+    // and paints as a second, blurred copy of the text -- measured on
+    // `lo_sd_tdf114848.pptx` slide 1 ("Rectangle 4", `dist` absent and
+    // therefore 0, so PowerPoint's own shadow is a tight blur directly
+    // behind the glyphs). Warping the glyph but not its shadow scores blur
+    // 12.136 on that fixture; warping both scores 10.631, against 12.402
+    // for warping neither.
+    //
+    // Warp first, then skew -- and that ORDER is reasoned, not measured.
+    // No corpus deck authors both an `a:prstTxWarp` and an
+    // `a:outerShdw@sy`/`@kx` on one shape: tdf114848's warped
+    // "Rectangle 4" has an unskewed shadow, and its skewed "Rectangle 3"
+    // is unwarped. This order is the one the model argues for (PowerPoint
+    // warps the text, then shadows what it drew). Note the skew's anchor
+    // below is still the UNWARPED line bottom, which is the first thing to
+    // re-measure should a deck ever pair the two.
+    let local_path = warped(&local_path, warp, frame_w, frame_h).unwrap_or(local_path);
     let local_path = if skewed {
         // `algn="b*"` anchors on the *line's* own bottom, i.e. the baseline
         // plus this face's descent -- not the text box's. Measured, not
@@ -4626,6 +4652,9 @@ fn paint_glyph_run(
                     apply_faux_italic,
                     shadow,
                     scale_fx,
+                    warp,
+                    frame_w,
+                    frame_h,
                 );
             }
             if let Some(local_path) = crate::glyph::glyph_path_at(
