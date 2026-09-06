@@ -13901,17 +13901,24 @@ mod tests {
     /// posture the seventeenth/twenty-first runs' own inheritance tests
     /// used when no real file exercised those gaps either.
     ///
-    /// **FIX-PLAN-001 \S2.3 update**: this shape's own gradient-stroked
-    /// `a:ln` is a real, direct line -- [`shape_has_any_real_line`]
-    /// correctly says so, so it still must not inherit the layout's own
-    /// `accent1` line color (unchanged, still the point of this test),
-    /// but it no longer resolves to *nothing* either: a real line this
-    /// engine can't resolve a color from now paints
+    /// **FIX-PLAN-001 \S2.3 update, since superseded**: this shape's own
+    /// gradient-stroked `a:ln` is a real, direct line --
+    /// [`shape_has_any_real_line`] correctly says so -- so it still must
+    /// not inherit the layout's own `accent1` line color. That is
+    /// unchanged, and it remains the whole point of this test. What the
+    /// line resolves *to* has now moved twice: first to
     /// [`IMPLICIT_LINE_COLOR`] (real PowerPoint never omits an authored
-    /// line just because Xenon can't resolve its exact color). The
-    /// discriminating assertion is therefore "resolves to the implicit
-    /// default, not the inherited accent1 color" rather than "resolves
-    /// to nothing".
+    /// line just because this engine cannot resolve its exact color), and
+    /// now to the gradient's own axis-mean color
+    /// ([`shape_ln_gradient_mean_color`]). The discriminating assertion is
+    /// unchanged in kind either way: the color must come from *this
+    /// shape's own* direct property, never from the layout placeholder.
+    ///
+    /// The expected value is the plain midpoint of the two stops, which is
+    /// what [`grad_fill_span_mean_color`] computes when they are authored
+    /// at `pos="0"` and `pos="100000"` (no flat lead-in or run-out to
+    /// weight either end): `accent1` `(68, 114, 196)` and white
+    /// `(255, 255, 255)` average to `(162, 185, 226)`.
     #[test]
     fn resolve_slide_strokes_with_chain_a_direct_unsupported_line_fill_suppresses_inheritance() {
         let (scheme, map) = scheme_and_map();
@@ -13946,13 +13953,197 @@ mod tests {
             &map,
             &scheme,
         );
+        let stop_midpoint = ResolvedColor {
+            r: 162,
+            g: 185,
+            b: 226,
+            a: 255,
+        };
         assert_eq!(
             strokes,
-            vec![(ObjectId::from_key("slide#title"), IMPLICIT_LINE_COLOR)],
-            "a direct (gradient-stroked, unsupported) a:ln fill must suppress line-color \
-             inheritance (never the inherited accent1 color) but must still paint the \
-             implicit default, not nothing: {strokes:?}"
+            vec![(ObjectId::from_key("slide#title"), stop_midpoint)],
+            "a direct (gradient-stroked) a:ln fill must suppress line-color inheritance \
+             -- never the layout's own accent1 (68, 114, 196) -- and must resolve this \
+             shape's own gradient to its axis-mean color instead: {strokes:?}"
         );
+    }
+
+    /// [`grad_fill_span_mean_color`]'s own integration, on the shape the
+    /// plain midpoint would get wrong: a first stop authored at
+    /// `pos="25000"` means the first quarter of the axis carries that
+    /// stop *flat*, so the mean is `0.625 * c0 + 0.375 * c1`, not
+    /// `0.5 * c0 + 0.5 * c1`. Black at 25% and white at 100% give
+    /// `0.375 * 255 = 95.625 -> 96`; the plain midpoint would be 128.
+    /// This is the whole reason the function integrates rather than
+    /// averaging the stop list.
+    #[test]
+    fn grad_fill_span_mean_color_weights_a_flat_lead_in_by_its_own_width() {
+        let (scheme, map) = scheme_and_map();
+        let span = concat!(
+            r#"<a:gradFill><a:gsLst>"#,
+            r#"<a:gs pos="25000"><a:srgbClr val="000000"/></a:gs>"#,
+            r#"<a:gs pos="100000"><a:srgbClr val="FFFFFF"/></a:gs>"#,
+            r#"</a:gsLst><a:lin ang="5400000"/></a:gradFill>"#,
+        );
+        let mean = grad_fill_span_mean_color(span, &map, &scheme).expect("two stops resolve");
+        assert_eq!(
+            (mean.r, mean.g, mean.b, mean.a),
+            (96, 96, 96, 255),
+            "a stop at pos=25000 must carry the first quarter of the axis flat"
+        );
+    }
+
+    /// End stops at `pos="0"`/`pos="100000"` leave no flat lead-in or
+    /// run-out to weight either end, so the same integration collapses to
+    /// the plain midpoint -- the degenerate case the test above
+    /// deliberately is not.
+    #[test]
+    fn grad_fill_span_mean_color_is_the_plain_midpoint_for_end_to_end_stops() {
+        let (scheme, map) = scheme_and_map();
+        let span = concat!(
+            r#"<a:gradFill><a:gsLst>"#,
+            r#"<a:gs pos="0"><a:srgbClr val="000000"/></a:gs>"#,
+            r#"<a:gs pos="100000"><a:srgbClr val="FFFFFF"/></a:gs>"#,
+            r#"</a:gsLst><a:lin ang="0"/></a:gradFill>"#,
+        );
+        let mean = grad_fill_span_mean_color(span, &map, &scheme).expect("two stops resolve");
+        assert_eq!((mean.r, mean.g, mean.b), (128, 128, 128));
+    }
+
+    /// The claim in [`grad_fill_span_mean_color`]'s own doc comment that
+    /// it never reads `a:lin`/`a:path` -- an axis *direction* cannot
+    /// change an axis *mean* -- made checkable. This is
+    /// `lo_sd_tdf114848.pptx` slide1 "Subtitle 2"'s real `a:ln` gradient,
+    /// which uses `a:path path="rect"` and would therefore resolve
+    /// nothing at all through [`parse_gs_lst_and_lin`].
+    #[test]
+    fn grad_fill_span_mean_color_reads_an_a_path_gradient_that_has_no_a_lin() {
+        let (scheme, map) = scheme_and_map();
+        let span = concat!(
+            r#"<a:gradFill flip="none" rotWithShape="1"><a:gsLst>"#,
+            r#"<a:gs pos="0"><a:srgbClr val="000000"/></a:gs>"#,
+            r#"<a:gs pos="100000"><a:srgbClr val="FFFFFF"/></a:gs>"#,
+            r#"</a:gsLst><a:path path="rect">"#,
+            r#"<a:fillToRect l="50000" t="50000" r="50000" b="50000"/>"#,
+            r#"</a:path><a:tileRect/></a:gradFill>"#,
+        );
+        assert!(
+            parse_gs_lst_and_lin(span).is_none(),
+            "precondition: this span has no a:lin, so the a:lin reader must decline it"
+        );
+        let mean = grad_fill_span_mean_color(span, &map, &scheme)
+            .expect("the mean needs stops, not an axis");
+        assert_eq!((mean.r, mean.g, mean.b), (128, 128, 128));
+    }
+
+    /// A single-stop `a:gsLst` is below [`parse_gs_lst`]'s own two-stop
+    /// minimum, so this resolves nothing and every caller keeps whatever
+    /// behavior it had before -- the "a caller that gets `None` here is in
+    /// exactly the state it was in before" contract, made explicit.
+    #[test]
+    fn grad_fill_span_mean_color_none_below_the_two_stop_minimum() {
+        let (scheme, map) = scheme_and_map();
+        let span = concat!(
+            r#"<a:gradFill><a:gsLst>"#,
+            r#"<a:gs pos="0"><a:srgbClr val="000000"/></a:gs>"#,
+            r#"</a:gsLst><a:lin ang="0"/></a:gradFill>"#,
+        );
+        assert_eq!(grad_fill_span_mean_color(span, &map, &scheme), None);
+    }
+
+    /// The real `lo_sd_tdf114848.pptx` slide1 "Rectangle 3" title run,
+    /// verbatim, except that its `<a:schemeClr val="accent2"/>` stops are
+    /// spelled as the `C0504D` that deck's own theme resolves `accent2`
+    /// to -- identical input to [`apply_color_transforms`] either way, and
+    /// it keeps this test free of a scheme fixture.
+    ///
+    /// `(200, 42, 37)` is the color render paints those glyphs today.
+    /// Checked against the PowerPoint COM ground truth: PowerPoint's own
+    /// ramp over the same glyphs runs `(222, 50, 44)` at the cap height
+    /// down to `(150, 28, 25)` at the baseline, so this flat mean sits
+    /// inside the authored range -- which is the entire claim the
+    /// approximation makes. Before this tier existed the run resolved no
+    /// color at all and painted the terminal black default.
+    #[test]
+    fn run_direct_gradient_mean_color_reads_the_real_tdf114848_wordart_title_run() {
+        let (scheme, map) = scheme_and_map();
+        let bag = bag_with(
+            concat!(
+                r#"<a:gradFill><a:gsLst>"#,
+                r#"<a:gs pos="25000"><a:srgbClr val="C0504D">"#,
+                r#"<a:satMod val="155000"/></a:srgbClr></a:gs>"#,
+                r#"<a:gs pos="100000"><a:srgbClr val="C0504D">"#,
+                r#"<a:shade val="45000"/><a:satMod val="165000"/></a:srgbClr></a:gs>"#,
+                r#"</a:gsLst><a:lin ang="5400000"/></a:gradFill>"#,
+            )
+            .as_bytes(),
+        );
+        let mean = run_direct_gradient_mean_color(&bag, &map, &scheme).expect("resolves");
+        assert_eq!(
+            (mean.r, mean.g, mean.b, mean.a),
+            (200, 42, 37, 255),
+            "the WordArt title's gradient text fill must resolve red, not black"
+        );
+    }
+
+    /// A run with an `a:ln` (a text outline) and an `a:effectLst` but no
+    /// `a:gradFill` of its own resolves nothing here -- the bag lookup
+    /// must key on the `a:gradFill` entry specifically, not on "this run
+    /// has some fill-shaped child somewhere". The `a:ln` below carries its
+    /// own nested `a:solidFill`, exactly the shape that would trip a
+    /// whole-bag color scan.
+    #[test]
+    fn run_direct_gradient_mean_color_none_for_a_run_with_only_an_outline() {
+        let (scheme, map) = scheme_and_map();
+        let bag = bag_with(
+            concat!(
+                r#"<a:ln w="18415" cmpd="sng"><a:solidFill>"#,
+                r#"<a:srgbClr val="FFFFFF"/></a:solidFill></a:ln>"#,
+            )
+            .as_bytes(),
+        );
+        assert_eq!(run_direct_gradient_mean_color(&bag, &map, &scheme), None);
+    }
+
+    /// [`shape_ln_gradient_mean_color`]'s own deliberate `None`: a
+    /// gradient-stroked `a:ln` whose stops are *all* fully transparent
+    /// stays classified by [`shape_ln_is_fully_transparent`] one level up
+    /// ("the document says this line is not visible"), rather than
+    /// becoming a transparent stroke entry in tables that had no entry at
+    /// all. This is what keeps `lo_sd_tdf149588_transparentSolidFill.pptx`
+    /// rendering byte-identically.
+    #[test]
+    fn shape_ln_gradient_mean_color_none_for_an_all_transparent_gradient() {
+        let (scheme, map) = scheme_and_map();
+        let sp_pr = bag_with(
+            br#"<a:ln w="152400" cap="rnd"><a:gradFill><a:gsLst><a:gs pos="0"><a:schemeClr val="accent1"><a:alpha val="0"/></a:schemeClr></a:gs><a:gs pos="100000"><a:schemeClr val="accent1"><a:alpha val="0"/></a:schemeClr></a:gs></a:gsLst><a:lin ang="0"/></a:gradFill></a:ln>"#,
+        );
+        assert_eq!(shape_ln_gradient_mean_color(&sp_pr, &map, &scheme), None);
+        assert!(
+            shape_ln_is_fully_transparent(&sp_pr, &map, &scheme),
+            "and the predicate that does classify it still does"
+        );
+    }
+
+    /// `EG_LineFillProperties` is a choice group with exactly one member,
+    /// so an `a:ln` whose `a:solidFill` genuinely comes first is a solid
+    /// line -- this reader must decline it and leave it to
+    /// [`shape_line_solid_fill`], the mirror of that function's own
+    /// gradient guard.
+    #[test]
+    fn shape_ln_gradient_mean_color_none_when_solid_fill_comes_first() {
+        let (scheme, map) = scheme_and_map();
+        let sp_pr = bag_with(
+            concat!(
+                r#"<a:ln><a:solidFill><a:schemeClr val="accent1"/></a:solidFill>"#,
+                r#"<a:gradFill><a:gsLst>"#,
+                r#"<a:gs pos="0"><a:srgbClr val="000000"/></a:gs>"#,
+                r#"<a:gs pos="100000"><a:srgbClr val="FFFFFF"/></a:gs>"#,
+                r#"</a:gsLst><a:lin ang="0"/></a:gradFill></a:ln>"#,
+            )
+            .as_bytes(),
+        );
+        assert_eq!(shape_ln_gradient_mean_color(&sp_pr, &map, &scheme), None);
     }
 
     /// `ShapeNode::Picture`'s own placeholder-chain line-color inheritance
