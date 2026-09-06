@@ -31,9 +31,11 @@ use xenon_model::object_id::ObjectId;
 use xenon_model::package::Package;
 use xenon_model::rels::VML_DRAWING_RELATIONSHIP_TYPE;
 use xenon_model::tree::{Picture, Shape, ShapeNode, ShapeTree, SrcRect};
+use std::sync::Arc;
+
 use xenon_raster::backend::{
     BgFillRect as RasterBgFillRect, BgTileInfo as RasterBgTileInfo, Duotone as RasterDuotone,
-    ImageCrop, Rgba8,
+    ImageCrop, Rgba8, TextImageFill,
 };
 use xenon_xml::guard::XmlLimits;
 use xenon_xml::emit::UnknownBag;
@@ -495,6 +497,88 @@ fn collect_ole_preview_images(
 /// `p:spPr` at all, no direct `a:blipFill`, an `r:link`-only blip, a
 /// dangling/self-loop/external-mode rel, or a resolved target part the
 /// package doesn't actually contain.
+/// Every `(shape, paragraph)` on this slide whose text runs are filled
+/// with a PICTURE rather than a flat colour — `a:rPr/a:blipFill`, resolved
+/// to the embedded part's own bytes plus the same tile/alpha parameters a
+/// shape-level `a:blipFill` resolves to.
+///
+/// **Keyed per paragraph, not per run**, and taking the paragraph's first
+/// picture-filled run as the answer for the whole paragraph. That is a
+/// real narrowing of ECMA, which authors `a:blipFill` on each `a:rPr`
+/// independently, and it is what the consumer can actually join against:
+/// [`xenon_raster::backend::GlyphRunPaint`] carries a `line_index`
+/// (the paragraph) but no run index, so a per-run key would have nothing
+/// to match on. Every corpus deck that authors a run-level `a:blipFill`
+/// at all authors the *same* `r:embed` on every run of the paragraph
+/// (`Test_Examples/pptx/lo_oox_tdf139618_WordArtBitmapFill.pptx` slide1
+/// puts the identical rId on both its runs and on its `a:endParaRPr`), so
+/// the narrowing costs nothing measurable today — stated here rather than
+/// left to be rediscovered from the code.
+///
+/// Reuses [`shape_blip_fill_rid`]/[`shape_blip_fill_tile`]/
+/// [`shape_blip_fill_grayscl`]/[`shape_blip_fill_alpha_mod_fix`]
+/// unchanged: each is a plain scan of whatever [`UnknownBag`] it is
+/// handed for a `blipFill` child, and an `a:rPr`'s bag holds that element
+/// in exactly the same shape a `p:spPr`'s does. One reader, so a run fill
+/// and a shape fill can never disagree about what an `a:blipFill` means.
+#[must_use]
+pub fn resolve_slide_text_run_fills(
+    tree: &ShapeTree,
+    package: &Package,
+    part_name: &str,
+) -> Vec<(ObjectId, u32, Arc<TextImageFill>)> {
+    let mut out = Vec::new();
+    collect_text_run_fills(&tree.shapes, package, part_name, &mut out);
+    out
+}
+
+fn collect_text_run_fills(
+    nodes: &[ShapeNode],
+    package: &Package,
+    part_name: &str,
+    out: &mut Vec<(ObjectId, u32, Arc<TextImageFill>)>,
+) {
+    for node in nodes {
+        match node {
+            ShapeNode::Shape(shape) => {
+                let Some(body) = shape.body.as_ref() else {
+                    continue;
+                };
+                for (i, para) in body.paragraphs.iter().enumerate() {
+                    // Same `u32::try_from`-not-`as` REL-REQ-5 discipline
+                    // every other paragraph-indexing walk in this crate
+                    // applies: skip a pathological index, never wrap it.
+                    let Ok(paragraph_index) = u32::try_from(i) else {
+                        continue;
+                    };
+                    let found = para.runs.iter().find_map(|run| {
+                        let bag = &run.r_pr.as_ref()?.unknown;
+                        let rid = shape_blip_fill_rid(bag)?;
+                        let bytes = resolve_embed_bytes(package, part_name, &rid)?;
+                        Some(TextImageFill {
+                            bytes,
+                            crop: ImageCrop {
+                                grayscale: shape_blip_fill_grayscl(bag),
+                                tile: shape_blip_fill_tile(bag).map(to_bg_tile_info),
+                                alpha_pct1000: shape_blip_fill_alpha_mod_fix(bag)
+                                    .unwrap_or(ImageCrop::NONE.alpha_pct1000),
+                                ..ImageCrop::NONE
+                            },
+                        })
+                    });
+                    if let Some(fill) = found {
+                        out.push((shape.id, paragraph_index, Arc::new(fill)));
+                    }
+                }
+            }
+            ShapeNode::Group(group) => {
+                collect_text_run_fills(&group.children, package, part_name, out);
+            }
+            ShapeNode::Picture(_) | ShapeNode::Connector(_) | ShapeNode::GraphicFrame(_) => {}
+        }
+    }
+}
+
 fn resolve_shape_blip_fill_bytes(
     shape: &Shape,
     package: &Package,

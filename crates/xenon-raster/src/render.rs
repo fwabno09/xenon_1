@@ -4251,20 +4251,21 @@ fn symbol_bullet_path_at(
 /// whether they warp: an unwarped run must keep painting byte-identically
 /// to how it did before warps existed, and that is only checkable if
 /// there is exactly one place the decision is made.
+/// `None` — not a copy of `path` — when there is no warp, so an ordinary
+/// run pays nothing: every glyph of every slide flows through here, and
+/// cloning each outline just to hand back an identical one would be a
+/// real per-glyph allocation on the hot path. The caller keeps using its
+/// own borrowed `path` in that case.
 fn warped(
     path: &crate::backend::GlyphPath,
     warp: Option<(crate::backend::TextWarpBand, f32, f32)>,
     frame_w: f32,
     frame_h: f32,
-) -> crate::backend::GlyphPath {
-    match warp {
-        Some((band, box_top, box_height)) => {
-            crate::backend::warp_glyph_path(path, band, box_top, box_height, frame_w, frame_h)
-        }
-        None => crate::backend::GlyphPath {
-            commands: path.commands.clone(),
-        },
-    }
+) -> Option<crate::backend::GlyphPath> {
+    let (band, box_top, box_height) = warp?;
+    Some(crate::backend::warp_glyph_path(
+        path, band, box_top, box_height, frame_w, frame_h,
+    ))
 }
 
 /// Fill one already-device-space glyph outline: with this run's own
@@ -4484,9 +4485,10 @@ fn paint_glyph_run(
                 pen_x + x_offset_px,
                 glyph_baseline_y - y_offset_px,
             );
-            let local_path = warped(&local_path, warp, frame_w, frame_h);
+            let warped_path = warped(&local_path, warp, frame_w, frame_h);
+            let local_path = warped_path.as_ref().unwrap_or(&local_path);
             if let Some(device_path) =
-                crate::backend::transform_glyph_path_into_quad(&quad, &local_path)
+                crate::backend::transform_glyph_path_into_quad(&quad, local_path)
             {
                 paint_one_glyph_outline(
                     backend,
@@ -4524,9 +4526,10 @@ fn paint_glyph_run(
                 glyph_baseline_y - y_offset_px,
                 apply_faux_italic,
             ) {
-                let local_path = warped(&local_path, warp, frame_w, frame_h);
+                let warped_path = warped(&local_path, warp, frame_w, frame_h);
+                let local_path = warped_path.as_ref().unwrap_or(&local_path);
                 if let Some(device_path) =
-                    crate::backend::transform_glyph_path_into_quad(&quad, &local_path)
+                    crate::backend::transform_glyph_path_into_quad(&quad, local_path)
                 {
                     paint_one_glyph_outline(
                         backend,
@@ -6319,6 +6322,8 @@ mod tests {
             shadow: None,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -6643,6 +6648,8 @@ mod tests {
             shadow: None,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         let png_bytes =
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -6756,6 +6763,8 @@ mod tests {
             shadow: None,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         let render_with_line = |line_index: u32| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -6849,6 +6858,8 @@ mod tests {
             shadow: None,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         let render_with_offset = |line_start_offset_emu: i64| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -6947,6 +6958,8 @@ mod tests {
             shadow: None,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -7060,6 +7073,8 @@ mod tests {
             shadow: None,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         let entries = [(id, run_at(0)), (id, run_at(2))];
         let render_once = || {
@@ -7139,6 +7154,8 @@ mod tests {
             shadow: None,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -7239,6 +7256,8 @@ mod tests {
             shadow: None,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -7358,6 +7377,8 @@ mod tests {
             shadow: None,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         let large_run = GlyphRunPaint {
             line_index: 2,
@@ -7376,6 +7397,8 @@ mod tests {
             shadow: None,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         let render_with = |entries: &[(ObjectId, GlyphRunPaint)]| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -7516,6 +7539,8 @@ mod tests {
             shadow: None,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         let text = run(TEXT_LINE, 0, 0, None);
         // Precisely what the old bullet pass produced: the exact-EMU solve
@@ -7679,6 +7704,8 @@ mod tests {
             shadow: None,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -7780,6 +7807,8 @@ mod tests {
             shadow,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -7881,6 +7910,8 @@ mod tests {
             shadow: Some(shadow),
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         let png_bytes =
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -7975,6 +8006,8 @@ mod tests {
             shadow: None,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         let render_with = |italic: bool| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -8125,6 +8158,8 @@ mod tests {
             shadow: None,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         // The shared `font_bytes` parameter is deliberately AHEM in both
         // calls -- only the per-run `GlyphRunPaint::font_bytes` override
@@ -8256,6 +8291,8 @@ mod tests {
             shadow: None,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         let render_with = |bold: bool, italic: bool| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -8350,6 +8387,8 @@ mod tests {
             shadow: None,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -8427,6 +8466,8 @@ mod tests {
             shadow: None,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         let count_dark = |png_bytes: &[u8]| -> usize {
             let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
@@ -8527,6 +8568,8 @@ mod tests {
             shadow: None,
             highlight,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
             baseline_from_line_index: None,
         };
         let render_with = |highlight: Option<Rgba8>| {
@@ -8669,6 +8712,8 @@ mod tests {
                         a: 255,
                     }),
                     symbol_bullet: None,
+                    warp: None,
+                    text_image: None,
                     baseline_from_line_index: None,
                 },
             )],
@@ -8747,6 +8792,8 @@ mod tests {
             shadow: None,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         let render_with = |underline: TextDecoration| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -8876,6 +8923,8 @@ mod tests {
             shadow: None,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         let no_underline = run_with(TextDecoration::None);
         let underlined = run_with(TextDecoration::Single);
@@ -8993,6 +9042,8 @@ mod tests {
             shadow: None,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         let render_with = |baseline_shift_pct1000: i32| {
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs(
@@ -9094,6 +9145,8 @@ mod tests {
             shadow: None,
             highlight: None,
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         };
         let mut superscripted_run = plain_run.clone();
         superscripted_run.baseline_shift_pct1000 = 50_000; // +50%, a large, unmissable shift

@@ -6,6 +6,8 @@
 //! ticket; this module exists so `examples/render_slide.rs` and this
 //! iteration's corpus tests have one real, tested call site to share.
 
+use std::sync::Arc;
+
 use xenon_layout::affine::{
     shape_local_transform, sincos_60kdeg, Affine2Fx, FX_ONE,
 };
@@ -23,7 +25,8 @@ use xenon_opc::container::OpcLimits;
 use xenon_raster::backend::{
     BgFillRect, BgTileInfo, Duotone, FillToRect as RasterFillToRect, GlyphRunPaint,
     GradientPathKind as RasterGradientPathKind, GradientStop, ImageCrop, LineEndArrows,
-    LinearGradient, PathGradient, Rgba8, ShadowPaint, SoftEdgePaint, StrokeStyle,
+    LinearGradient, PathGradient, Rgba8, ShadowPaint, SoftEdgePaint, StrokeStyle, TextImageFill,
+    TextWarpBand,
 };
 use xenon_raster::render::{
     render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows,
@@ -938,6 +941,15 @@ pub struct SlideSceneWithFills {
     /// This slide's own resolved theme color scheme — [`Self::clr_map`]'s
     /// own required pair for [`resolve_scheme_color_name`].
     pub scheme: ColorScheme,
+    /// Every `(shape, paragraph)` that paints into a WordArt envelope
+    /// band, and which band ([`crate::text::resolve_slide_text_warps`]).
+    /// Empty for every deck with no modeled `a:prstTxWarp` in it.
+    pub text_warps: Vec<(ObjectId, u32, TextWarpBand)>,
+    /// Every `(shape, paragraph)` whose runs are filled with a picture
+    /// rather than a flat colour
+    /// ([`crate::image::resolve_slide_text_run_fills`]). Empty for every
+    /// deck with no run-level `a:rPr/a:blipFill`.
+    pub text_run_fills: Vec<(ObjectId, u32, Arc<TextImageFill>)>,
 }
 
 /// Like [`resolve_slide_scene_with_chain`], but additionally resolves
@@ -1339,6 +1351,14 @@ pub fn resolve_slide_scene_with_theme(
     );
 
     let mut images = resolve_slide_images(&lifted.tree, &package, part_name);
+    // Both resolved off the same lifted tree, next to the shape-level
+    // picture fills they are the run-level counterpart of: a paragraph's
+    // own WordArt envelope band, and the picture (if any) its runs fill
+    // their glyphs with. Both are empty for every deck that authors
+    // neither, which is every deck in the corpus but a handful.
+    let text_warps = crate::text::resolve_slide_text_warps(&lifted.tree);
+    let text_run_fills =
+        crate::image::resolve_slide_text_run_fills(&lifted.tree, &package, part_name);
 
     // SPEC-17 MEDIA-REQ-3's legacy-VML OLE-preview escape hatch
     // (`xenon_core::vml`'s own module doc comment has the full mechanism,
@@ -1680,6 +1700,8 @@ pub fn resolve_slide_scene_with_theme(
         charts,
         clr_map,
         scheme,
+        text_warps,
+        text_run_fills,
     })
 }
 
@@ -2427,6 +2449,8 @@ fn resolve_slide_render_inputs(
         charts,
         clr_map,
         scheme,
+        text_warps,
+        text_run_fills,
     } = resolve_slide_scene_with_theme(pptx_bytes, part_name)?;
     // GraphicFrame shapes resolve real geometry (kept in the scene this
     // function's own callers can inspect via `resolve_slide_scene_with_
@@ -2513,6 +2537,34 @@ fn resolve_slide_render_inputs(
             &paragraph_bullets,
             &scene,
         );
+    // WordArt envelope band and run-level picture fill, folded on as a
+    // post-pass rather than threaded through `build_glyph_runs` and
+    // `text_run_to_glyph_run`: both are keyed by exactly
+    // `(shape, paragraph)`, which is `(ObjectId, GlyphRunPaint::
+    // line_index)` for every run this crate produces
+    // (`text_run_to_glyph_run` sets `line_index: run.paragraph_index`),
+    // so the join is exact -- and doing it here leaves those two
+    // functions' own signatures, and their ~40 existing test call sites,
+    // untouched. Both slices are empty for a deck that authors neither,
+    // so this is two `is_empty` checks in the overwhelmingly common case.
+    if !text_warps.is_empty() || !text_run_fills.is_empty() {
+        for (shape_id, run) in &mut glyph_runs {
+            // A synthesized bullet mark carries no `a:rPr` of its own and
+            // sits outside the paragraph's own warped line box, so it
+            // takes neither -- see `GlyphRunPaint::symbol_bullet`.
+            if run.symbol_bullet.is_some() {
+                continue;
+            }
+            run.warp = text_warps
+                .iter()
+                .find(|(id, para, _)| *id == *shape_id && *para == run.line_index)
+                .map(|&(_, _, band)| band);
+            run.text_image = text_run_fills
+                .iter()
+                .find(|(id, para, _)| *id == *shape_id && *para == run.line_index)
+                .map(|(_, _, fill)| Arc::clone(fill));
+        }
+    }
     // Table cells: brand-new synthetic shapes/strokes/glyph runs, appended
     // (never replacing anything already resolved above) -- see
     // `table_cell_paint_additions`'s own doc comment for the exact v1
@@ -3826,6 +3878,8 @@ fn table_cell_paint_additions(
                                 // it arrives here already resolved.
                                 highlight: appearance.highlight,
                                 symbol_bullet: None,
+                                warp: None,
+                                text_image: None,
                             },
                         ));
                     }
@@ -5379,6 +5433,8 @@ impl ChartPaintCtx<'_> {
                 glyphs,
                 shadow: None,
                 symbol_bullet: None,
+                warp: None,
+                text_image: None,
                 highlight: None,
                 baseline_from_line_index: None,
             },
@@ -6842,6 +6898,8 @@ fn diagram_shape_glyph_runs(
                         shadow: None,
                         highlight: None,
                         symbol_bullet: None,
+                        warp: None,
+                        text_image: None,
                         baseline_from_line_index: None,
                     },
                 ));
@@ -6898,6 +6956,8 @@ fn diagram_shape_glyph_runs(
                         shadow: None,
                         highlight: None,
                         symbol_bullet: None,
+                        warp: None,
+                        text_image: None,
                         // The mark sits on the text line's OWN painted baseline.
                         // Its `line_index` is synthetic (one past every real line,
                         // so the shared-index pen-flow rule can never join it to
@@ -8198,6 +8258,8 @@ fn build_glyph_runs(
                 shadow: None,
                 highlight: None,
                 symbol_bullet: bullet_outline,
+                warp: None,
+                text_image: None,
             },
         ));
     }
@@ -8804,6 +8866,8 @@ fn wrap_single_run_paragraph(
                     shadow: run.shadow.map(resolved_shadow_to_paint),
                     highlight: run.highlight.map(resolved_color_to_rgba8),
                     symbol_bullet: None,
+                    warp: None,
+                    text_image: None,
                 },
             ));
         }
@@ -9013,6 +9077,8 @@ fn wrap_multi_run_paragraph(
                         shadow: run.shadow.map(resolved_shadow_to_paint),
                         highlight: run.highlight.map(resolved_color_to_rgba8),
                         symbol_bullet: None,
+                        warp: None,
+                        text_image: None,
                     },
                 ));
             }
@@ -9230,6 +9296,8 @@ fn text_run_to_glyph_run(
             shadow: run.shadow.map(resolved_shadow_to_paint),
             highlight: run.highlight.map(resolved_color_to_rgba8),
             symbol_bullet: None,
+            warp: None,
+            text_image: None,
         },
     )
 }
@@ -12558,6 +12626,8 @@ mod justify_line_tests {
                 shadow: None,
                 highlight: None,
                 symbol_bullet: None,
+                warp: None,
+                text_image: None,
             },
         )
     }

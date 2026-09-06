@@ -6609,4 +6609,145 @@ mod tests {
              unrotated bounding box"
         );
     }
+
+    /// The four `textDeflateInflate` envelope curves, checked against the
+    /// ink extents PowerPoint itself produced for `Test_Examples/pptx/
+    /// lo_oox_tdf139618_WordArtBitmapFill.pptx` slide 1.
+    ///
+    /// The shape's rect there is 7200000 x 4320000 EMU = 755.9 x 453.5 px
+    /// at 96 DPI, with its top edge at y = 75.6, and the warp authors
+    /// `adj = 24108`. Measured ink in `ppt_png/
+    /// lo_oox_tdf139618_WordArtBitmapFill.png`: band 0's own lower edge
+    /// sits at row 161 mid-rect, band 1's upper edge at 208 mid-rect and
+    /// 316 at x = 90, and its lower edge at 529 -- so the curves are
+    /// checked to within a pixel of PowerPoint, not merely against
+    /// themselves.
+    #[test]
+    fn text_warp_deflate_inflate_envelope_matches_powerpoints_own_ink_extents() {
+        const RECT_TOP: f32 = 75.6;
+        const W: f32 = 755.9;
+        const H: f32 = 453.5;
+        let band = |band| TextWarpBand {
+            preset: TextWarpPreset::DeflateInflate,
+            adj: 24_108,
+            band,
+        };
+        let centre = W / 2.0;
+        let (upper0, lower0) = band(0).envelope_at(centre, W, H);
+        assert!(
+            (RECT_TOP + upper0 - 75.6).abs() < 1.0,
+            "band 0's upper edge is the rect's own top edge: {upper0}"
+        );
+        assert!(
+            (RECT_TOP + lower0 - 161.0).abs() < 2.0,
+            "band 0's lower edge mid-rect must land on PowerPoint's own              row 161, got {}",
+            RECT_TOP + lower0
+        );
+        let (upper1, lower1) = band(1).envelope_at(centre, W, H);
+        assert!(
+            (RECT_TOP + upper1 - 208.0).abs() < 2.0,
+            "band 1's upper edge mid-rect must land on PowerPoint's own              row 208, got {}",
+            RECT_TOP + upper1
+        );
+        assert!(
+            (RECT_TOP + lower1 - 529.0).abs() < 2.0,
+            "band 1's lower edge is the rect's own bottom edge (row 529),              got {}",
+            RECT_TOP + lower1
+        );
+        // x = 90 device px is 14.4 px into the rect -- the point the
+        // measurement pins the curve's own left-hand rise at.
+        let (upper1_left, _) = band(1).envelope_at(90.0 - RECT_TOP, W, H);
+        assert!(
+            (RECT_TOP + upper1_left - 316.0).abs() < 2.0,
+            "band 1's upper edge near the rect's left edge must land on              PowerPoint's own row 316, got {}",
+            RECT_TOP + upper1_left
+        );
+    }
+
+    /// The deflate/inflate split is the whole point of the preset: at the
+    /// rect's centre the first line is squeezed into far less height than
+    /// the second, and towards the edges the two even out.
+    #[test]
+    fn text_warp_deflate_inflate_squeezes_the_first_band_most_at_the_centre() {
+        const W: f32 = 755.9;
+        const H: f32 = 453.5;
+        let band = |band| TextWarpBand {
+            preset: TextWarpPreset::DeflateInflate,
+            adj: 24_108,
+            band,
+        };
+        let height = |b: TextWarpBand, x: f32| {
+            let (u, l) = b.envelope_at(x, W, H);
+            l - u
+        };
+        let centre_top = height(band(0), W / 2.0);
+        let centre_bottom = height(band(1), W / 2.0);
+        assert!(
+            centre_bottom > centre_top * 3.0,
+            "mid-rect the inflated band must dwarf the deflated one:              {centre_top} vs {centre_bottom}"
+        );
+        let edge_top = height(band(0), 0.0);
+        assert!(
+            edge_top > centre_top * 2.0,
+            "the deflated band must open back up towards the rect edge:              {centre_top} at the centre vs {edge_top} at the edge"
+        );
+    }
+
+    /// [`warp_glyph_path`]'s own contract: a point at the top of the run's
+    /// line box lands on the band's upper curve, one at the bottom on its
+    /// lower curve, and `x` never moves.
+    #[test]
+    fn warp_glyph_path_maps_the_line_box_onto_its_band_and_leaves_x_alone() {
+        const W: f32 = 755.9;
+        const H: f32 = 453.5;
+        let band = TextWarpBand {
+            preset: TextWarpPreset::DeflateInflate,
+            adj: 24_108,
+            band: 1,
+        };
+        // A line box from y=300 to y=400, i.e. top 300, height 100.
+        let path = GlyphPath {
+            commands: vec![
+                GlyphPathCommand::MoveTo(400.0, 300.0),
+                GlyphPathCommand::LineTo(400.0, 400.0),
+                GlyphPathCommand::LineTo(400.0, 350.0),
+                GlyphPathCommand::Close,
+            ],
+        };
+        let warped = warp_glyph_path(&path, band, 300.0, 100.0, W, H);
+        let (upper, lower) = band.envelope_at(400.0, W, H);
+        match (&warped.commands[0], &warped.commands[1], &warped.commands[2]) {
+            (
+                GlyphPathCommand::MoveTo(x0, y0),
+                GlyphPathCommand::LineTo(x1, y1),
+                GlyphPathCommand::LineTo(x2, y2),
+            ) => {
+                assert!((x0 - 400.0).abs() < 1e-3, "x must not move: {x0}");
+                assert!((x1 - 400.0).abs() < 1e-3, "x must not move: {x1}");
+                assert!((x2 - 400.0).abs() < 1e-3, "x must not move: {x2}");
+                assert!((y0 - upper).abs() < 1e-3, "box top -> band top: {y0} vs {upper}");
+                assert!((y1 - lower).abs() < 1e-3, "box bottom -> band bottom: {y1} vs {lower}");
+                let mid = upper + (lower - upper) / 2.0;
+                assert!((y2 - mid).abs() < 1e-3, "box middle -> band middle: {y2} vs {mid}");
+            }
+            other => panic!("unexpected warped commands: {other:?}"),
+        }
+    }
+
+    /// A degenerate (zero-height) line box cannot produce a fraction, so
+    /// the outline comes back untouched rather than collapsed onto the
+    /// band's own upper curve -- REL-REQ-5: degrade, never fabricate.
+    #[test]
+    fn warp_glyph_path_leaves_a_degenerate_line_box_untouched() {
+        let band = TextWarpBand {
+            preset: TextWarpPreset::DeflateInflate,
+            adj: 24_108,
+            band: 0,
+        };
+        let path = GlyphPath {
+            commands: vec![GlyphPathCommand::MoveTo(10.0, 20.0)],
+        };
+        let warped = warp_glyph_path(&path, band, 20.0, 0.0, 100.0, 100.0);
+        assert_eq!(warped.commands, path.commands);
+    }
 }
