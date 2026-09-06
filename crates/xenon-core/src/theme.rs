@@ -3753,10 +3753,14 @@ pub struct BgTileInfo {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BgFillRect {
     /// `a:fillRect@l`, `ST_Percentage`/Pct1000 (`100_000` = 100%),
-    /// defaulting to `0` when absent, unparsable, or negative (`a:fillRect`'s
-    /// own `ST_Percentage` domain is non-negative, unlike `a:srcRect`'s
-    /// deliberately-signed decal insets -- see [`parse_fill_rect_from_span`]'s
-    /// own doc comment for the exact clamping this field goes through).
+    /// defaulting to `0` when absent or unparsable. **Signed**, exactly
+    /// like `a:srcRect`'s decal insets: a positive value insets the
+    /// destination rect from this edge, a negative one *outsets* it past
+    /// that edge so the stretched image overscans and its overhang clips
+    /// -- see [`parse_fill_rect_from_span`]'s own doc comment for the exact
+    /// clamping this field goes through, and for the real fixture whose
+    /// PowerPoint export falsified an earlier non-negative-domain claim
+    /// here.
     pub l_pct1000: i32,
     /// `a:fillRect@t`, the same `l_pct1000` shape for the top edge.
     pub t_pct1000: i32,
@@ -4005,11 +4009,9 @@ pub fn bg_blip_fill_fill_rect(tree: &RawTree) -> Option<BgFillRect> {
 ///
 /// **Clamping (REL-REQ-5: never a negative-size or panicking rect for any
 /// input, adversarial or authored)**: each of the four raw attribute
-/// values is independently clamped to `[0, 100_000]` first -- a negative
-/// percentage (syntactically legal on this attribute's own
-/// `ST_Percentage` type, but not a meaningful inset the way `a:srcRect`'s
-/// deliberately-signed decal insets are) floors to `0`, an over-100%
-/// value ceils to `100_000`. Then, independently per axis, a jointly
+/// values is independently clamped to `[-100_000, 100_000]` first, an
+/// out-of-range magnitude saturating at whichever of those two bounds it
+/// ran past. Then, independently per axis, a jointly
 /// degenerate pair -- `l + r >= 100_000` or `t + b >= 100_000`, each
 /// individually in-range but together leaving zero or negative width/
 /// height for the stretch destination rect -- resets *both* sides of
@@ -4019,6 +4021,24 @@ pub fn bg_blip_fill_fill_rect(tree: &RawTree) -> Option<BgFillRect> {
 /// split between `l`/`r` (or `t`/`b`) the authored XML never actually
 /// specified. The other axis, if it independently resolves fine, is left
 /// alone -- a degenerate `t`/`b` pair does not also reset `l`/`r`.
+///
+/// **A negative value is an outset, not a floor-to-zero.** `a:fillRect` is
+/// a `CT_RelativeRect` whose four attributes are the *signed*
+/// `ST_Percentage`, and a negative side pushes the stretch destination
+/// rect *outward* past that edge of the box, so the image overscans and
+/// the overhang clips -- the ordinary way a deck bleeds a background image
+/// past the slide edge. An earlier revision of this function floored
+/// negatives to `0`, on the stated assumption that real files never author
+/// them. `Test_Examples/pptx/poi_aptia.pptx` falsifies that assumption
+/// directly: both its `slideMaster1.xml` and its `slideLayout2.xml` author
+/// `<a:stretch><a:fillRect t="-1000" b="-1000"/></a:stretch>` on the
+/// background `a:blipFill`, and PowerPoint's own COM export honors it.
+/// Measured on slide 3 (960x720px canvas, background `media/image2.jpeg`
+/// 1502x1127px): that JPEG's own orange footer stripe occupies image rows
+/// 1000..1035 of 1127, which the floor-to-zero behavior painted at
+/// y 638.9..661.9 (`f * 720`, no outset) against PowerPoint's own measured
+/// y 643..668 -- reproduced to the pixel by the 1% outset this clamp
+/// restores, `-0.01 * 720 + f * 720 * 1.02` = y 644.4..667.9.
 fn parse_fill_rect_from_span(text: &str) -> BgFillRect {
     let Some(rect_start) = find_tag_start(text, "fillRect") else {
         return BgFillRect::ZERO;
@@ -4027,7 +4047,7 @@ fn parse_fill_rect_from_span(text: &str) -> BgFillRect {
         extract_own_attr(text, rect_start, attr)
             .and_then(|s| s.parse::<i32>().ok())
             .unwrap_or(0)
-            .clamp(0, 100_000)
+            .clamp(-100_000, 100_000)
     };
     let (mut l, mut r) = (raw("l"), raw("r"));
     if l + r >= 100_000 {
@@ -11312,8 +11332,9 @@ mod tests {
         assert_eq!(bg_blip_fill_fill_rect(&parse_bytes(&solid_xml)), None);
     }
 
-    /// A negative value floors to `0` and an out-of-range (`>100_000`)
-    /// value ceils to `100_000`, each independently -- `r`/`b` stay small
+    /// A negative value survives as a negative *outset* and an
+    /// out-of-range (`>100_000`) value ceils to `100_000`, each
+    /// independently -- `r`/`b` stay small
     /// enough here that neither axis sum reaches the jointly-degenerate
     /// `>= 100_000` threshold, isolating the plain per-attribute clamp
     /// from the joint-pair reset the next test exercises. Note this also
@@ -11325,7 +11346,7 @@ mod tests {
     /// 100_000)` after clamping, and the next test is what actually covers
     /// the `>= 100_000` collapse.
     #[test]
-    fn bg_blip_fill_fill_rect_clamps_negative_and_out_of_range_percentages() {
+    fn bg_blip_fill_fill_rect_keeps_a_negative_outset_and_ceils_out_of_range() {
         let xml = sld_with_bg(
             r#"<p:bg><p:bgPr><a:blipFill><a:blip r:embed="rId2"/>
                <a:stretch><a:fillRect l="-5000" r="30000" t="90000" b="-1"/></a:stretch>
@@ -11334,10 +11355,76 @@ mod tests {
         assert_eq!(
             bg_blip_fill_fill_rect(&parse_bytes(&xml)),
             Some(BgFillRect {
-                l_pct1000: 0, // negative floors to 0; l+r = 30_000, not degenerate
+                l_pct1000: -5_000, // negative kept as an outset; l+r = 25_000
                 t_pct1000: 90_000,
                 r_pct1000: 30_000,
-                b_pct1000: 0, // negative floors to 0; t+b = 90_000, not degenerate
+                b_pct1000: -1, // negative kept as an outset; t+b = 89_999
+            })
+        );
+    }
+
+    /// `Test_Examples/pptx/poi_aptia.pptx`'s own real, exact background
+    /// `a:fillRect` -- the negative-outset regression this reader was
+    /// changed for. Its `slideMaster1.xml`, its `slideLayout2.xml`/`5`/`6`
+    /// and its `slide7.xml` all author this identical vertical 1% outset,
+    /// and PowerPoint's own COM export honors it: on slide 3 the flooring
+    /// behavior this replaces painted the background JPEG's own orange
+    /// footer stripe 6px high (y 638.9..661.9 against PowerPoint's own
+    /// measured y 643..668), which the outset reproduces to the pixel.
+    #[test]
+    fn bg_blip_fill_fill_rect_reads_the_real_poi_aptia_fixtures_own_negative_outset() {
+        let xml = sld_with_bg(
+            r#"<p:bg><p:bgPr><a:blipFill dpi="0" rotWithShape="1">
+               <a:blip r:embed="rId2" cstate="print"><a:lum/></a:blip><a:srcRect/>
+               <a:stretch><a:fillRect t="-1000" b="-1000"/></a:stretch>
+               </a:blipFill><a:effectLst/></p:bgPr></p:bg>"#,
+        );
+        assert_eq!(
+            bg_blip_fill_fill_rect(&parse_bytes(&xml)),
+            Some(BgFillRect {
+                l_pct1000: 0,
+                t_pct1000: -1_000,
+                r_pct1000: 0,
+                b_pct1000: -1_000,
+            })
+        );
+    }
+
+    /// REL-REQ-5, the outset direction: a negative side is bounded at
+    /// `-100_000` (one full canvas dimension past the edge) so the
+    /// destination rect can never run away, and the jointly-degenerate
+    /// reset keys off the *sum* -- a negative side paired with a positive
+    /// one leaves the axis wider than 100%, which is the whole point of an
+    /// outset and must NOT be treated as degenerate.
+    #[test]
+    fn bg_blip_fill_fill_rect_bounds_a_negative_outset_without_calling_it_degenerate() {
+        let extreme = sld_with_bg(
+            r#"<p:bg><p:bgPr><a:blipFill><a:blip r:embed="rId2"/>
+               <a:stretch><a:fillRect l="-250000" t="-100000" r="0" b="0"/></a:stretch>
+               </a:blipFill></p:bgPr></p:bg>"#,
+        );
+        assert_eq!(
+            bg_blip_fill_fill_rect(&parse_bytes(&extreme)),
+            Some(BgFillRect {
+                l_pct1000: -100_000, // saturates at one canvas width, not -250_000
+                t_pct1000: -100_000,
+                r_pct1000: 0,
+                b_pct1000: 0,
+            })
+        );
+        // l + r = -20_000: wider than the box, the intended outset, kept.
+        let mixed = sld_with_bg(
+            r#"<p:bg><p:bgPr><a:blipFill><a:blip r:embed="rId2"/>
+               <a:stretch><a:fillRect l="-30000" r="10000" t="0" b="0"/></a:stretch>
+               </a:blipFill></p:bgPr></p:bg>"#,
+        );
+        assert_eq!(
+            bg_blip_fill_fill_rect(&parse_bytes(&mixed)),
+            Some(BgFillRect {
+                l_pct1000: -30_000,
+                t_pct1000: 0,
+                r_pct1000: 10_000,
+                b_pct1000: 0,
             })
         );
     }

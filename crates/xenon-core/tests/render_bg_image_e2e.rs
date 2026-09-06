@@ -845,3 +845,92 @@ fn real_world_poi_bug68703_slide1_background_blip_paints_at_its_authored_alpha_m
         );
     }
 }
+
+/// `Test_Examples/pptx/poi_aptia.pptx`'s own `a:stretch/a:fillRect` with
+/// **negative** sides -- the outset counterpart to
+/// [`lo_sd_n821567_fill_rect_inset`] above, and the case this engine
+/// previously got wrong in the opposite direction. Root-caused by
+/// rendering slide 3 through both this engine's own CLI and a real
+/// PowerPoint COM-automation export and diffing the pixels.
+///
+/// This deck authors `<a:stretch><a:fillRect t="-1000" b="-1000"/>
+/// </a:stretch>` on the background `a:blipFill` of its `slideMaster1.xml`,
+/// its `slideLayout2.xml` (the one slide 3 uses), `slideLayout5`/`6` and
+/// `slide7.xml` -- a 1% *outset* on each of the top and bottom edges, so
+/// the image is drawn 102% of the canvas tall, starting 1% above it, and
+/// the overhang clips. A previous revision clamped every negative side to
+/// `0` on the stated assumption that real files never author one, which
+/// silently degraded this to a plain edge-to-edge stretch and shifted the
+/// whole background image up.
+///
+/// The visible consequence, and what this test pins: the background
+/// JPEG's own orange footer stripe. It occupies rows `1000..=1035` of that
+/// image's own `1502x1127` pixels, so on this `960x720` canvas the
+/// clamped stretch put it at y `638.9..661.9` (`f * 720`), where
+/// PowerPoint puts it at y `644.4..667.9`
+/// (`-0.01 * 720 + f * 720 * 1.02`). Measured against the COM export:
+/// PowerPoint's stripe spans rows 644..=667 at x=480, this engine's now
+/// spans 644..=666, and before the fix it spanned 639..=660.
+mod poi_aptia_negative_fill_rect_outset {
+    use super::{decode_png, test_examples_pptx_or_skip};
+    use xenon_core::render::render_slide_png_with_theme;
+    use xenon_layout::math::SCALE_FX_ONE;
+
+    /// The background stripe's own orange, `~(246, 134, 32)` in both the
+    /// PowerPoint export and this engine's render. Compared with a
+    /// per-channel tolerance because the source is a *JPEG* -- its decoded
+    /// values differ slightly row to row, and the outset resamples it.
+    fn is_stripe_orange(px: [u8; 4]) -> bool {
+        let near = |v: u8, want: i32, tol: i32| (i32::from(v) - want).abs() <= tol;
+        near(px[0], 246, 25) && near(px[1], 134, 30) && near(px[2], 32, 40)
+    }
+
+    /// Two rows discriminate the outset from the clamped stretch, both
+    /// sampled at x=480 (the canvas's own horizontal centre, far from the
+    /// slide-number and footer text at either end, so only the background
+    /// image can paint them):
+    ///
+    /// * **y=640** is *inside* the clamped stripe (639..=660) but *above*
+    ///   the true one (644..=667). PowerPoint paints near-white here; the
+    ///   pre-fix engine painted it orange.
+    /// * **y=665** is the mirror: inside the true stripe, below the
+    ///   clamped one. PowerPoint paints it orange; the pre-fix engine
+    ///   painted it white.
+    ///
+    /// A regression in either direction therefore fails a named assertion
+    /// rather than merely moving a metric.
+    #[test]
+    fn renders_the_footer_stripe_at_the_outset_position_not_the_clamped_one() {
+        let Some(pptx_bytes) = test_examples_pptx_or_skip("poi_aptia.pptx") else {
+            return;
+        };
+        let png_bytes =
+            render_slide_png_with_theme(&pptx_bytes, "/ppt/slides/slide3.xml", SCALE_FX_ONE)
+                .expect("renders");
+        let (width, height, pixels) = decode_png(&png_bytes);
+        assert_eq!(
+            (width, height),
+            (960, 720),
+            "4:3 slide at scale 1.0 per its own sldSz (9144000 x 6858000 EMU)"
+        );
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * width + x) * 4) as usize;
+            [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+        };
+
+        assert!(
+            !is_stripe_orange(px(480, 640)),
+            "y=640 is above the outset stripe (PowerPoint starts it at 644) and must \
+             NOT be orange -- painting it orange is the clamped-to-zero stretch, which \
+             puts the whole background image ~6px too high; got {:?}",
+            px(480, 640)
+        );
+        assert!(
+            is_stripe_orange(px(480, 665)),
+            "y=665 is inside the outset stripe (PowerPoint spans 644..=667) and must be \
+             the background image's own orange footer stripe -- the clamped-to-zero \
+             stretch ended it at 660 and left this row blank; got {:?}",
+            px(480, 665)
+        );
+    }
+}
