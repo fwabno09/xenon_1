@@ -4,6 +4,57 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **Arial has no metric-compatible bundled face, and that is what
+  `poi_alterman_security` is** (branch `fidelity/grad-ramp-r3`).
+  **No code change -- this needs a scope decision, not a fidelity patch.**
+
+  The fixture ranks 8th worst on a fresh full-corpus re-rank (blur 10.006).
+  It is a clean defect rather than a hard fixture: LibreOffice renders it at
+  blur **3.190** against our **11.150** (`lo_compare`'s own sigma).
+
+  **Root cause, pinned by an exact width match.** Every text band is ~11%
+  narrower and ~8% shorter than PowerPoint's, while the slide's images land
+  on the exact same rows and columns, and vertical text positions are right
+  to within a pixel or two. The title run is `sz="4000" b="1"` and the theme
+  asks for **Arial**:
+
+  | face at 40pt | ink width of "Government-University Identity" |
+  |---|---|
+  | Arial Bold (what PowerPoint drew: 791) | 786 |
+  | Arial Regular | 728 |
+  | **Calibri Bold** | **701** |
+  | **what Xenon drew** | **701** |
+
+  We are drawing Calibri metrics for Arial text. That is
+  [`fonts::family_for_typeface`] mapping `Arial` to `FontFamily::Carlito`,
+  the bundled Calibri clone -- and it is **deliberate and test-pinned**
+  (`family_for_typeface_arial_falls_back_to_carlito_not_a_dedicated_substitute`),
+  not a bug to quietly fix. Arial is simply not in the bundled set: the
+  engine vendors Carlito (Calibri), Caladea (Cambria), Cousine (Courier
+  New) and Tinos (Times New Roman) per SPEC-16 FONT-REQ-1's own "four
+  families bundled, stated plainly".
+
+  **Arimo is the missing fifth member of that same family.** Tinos and
+  Cousine are already vendored from the Chrome OS core set; Arimo is that
+  set's Arial/Helvetica metric clone, under the same Apache-2.0 licence.
+  Adding it and mapping `Arial`/`Helvetica` to it is the fix. LibreOffice
+  reaches 3.190 on this fixture precisely because it substitutes
+  Liberation Sans, which carries Arial's metrics.
+
+  **Why this run did not do it**: vendoring a fifth family changes SPEC-16's
+  stated bundle, adds new binary assets and a licence surface, and edits
+  `fonts.rs` -- which currently has **uncommitted changes in the main tree**
+  and is touched by `fidelity/wordart-blipfill` and
+  `fidelity/hebrew-font-coverage`. That is an owner's decision, not a
+  fidelity-loop patch.
+
+  **Size of the prize**: of 185 corpus decks, **18** name Arial or
+  Helvetica as their *theme* major/minor font -- so every run in them is
+  drawn with the wrong metrics -- and **170** name one of the two
+  somewhere. This is the single widest-reach text-fidelity item found so
+  far, and it is invisible to eyeballing because Carlito is a perfectly
+  reasonable-looking sans.
+
 - **poi_45541/45545 title text: triage only, no code change** (branch
   `fidelity/grad-ramp-r3`). Recorded so the next agent starts from
   measurements rather than re-deriving them, and because the fix belongs to
