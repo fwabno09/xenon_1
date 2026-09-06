@@ -3944,8 +3944,10 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
 /// Map one glyph outline through `a:outerShdw`'s own scale+shear about a
 /// horizontal anchor line -- [`paint_glyph_shadow`]'s geometry half.
 ///
-///     x' = x + tan(kx) * (y - anchor_y) + dx
-///     y' = anchor_y + sy * (y - anchor_y) + dy
+/// ```text
+/// x' = x + tan(kx) * (y - anchor_y) + dx
+/// y' = anchor_y + sy * (y - anchor_y) + dy
+/// ```
 ///
 /// **The shear reads the UNSCALED distance from the anchor** (`y -
 /// anchor_y`, not `sy * (y - anchor_y)`). That ordering is measured, not
