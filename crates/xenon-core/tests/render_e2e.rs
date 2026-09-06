@@ -11606,3 +11606,149 @@ fn real_world_poi_table_test2_paints_a_spanned_cells_own_three_tcpr_edge_lines()
          PowerPoint's own is rows 180..182. got {band:?}"
     );
 }
+/// `xenon_layout::scene::ResolvedShape::device_ext`'s real-file proof: a
+/// text box inside a group whose `a:ext` differs from its `a:chExt` must
+/// wrap against the **squeezed** box the painter actually gets, not the
+/// authored one from the group's own child coordinate frame.
+///
+/// `Test_Examples/pptx/lo_sd_slide-sections.pptx` slide1 is three
+/// identical `Group 35` groups, each `<a:ext cx="1499617" cy="1382486"/>`
+/// over `<a:chExt cx="2968095" cy="1382486"/>` -- a 0.5052 squeeze on x
+/// and nothing at all on y -- around a `TextBox 37` (`p:cNvPr id="9"` in
+/// the first of them) authored `cx="2968093"`, the full width of that
+/// child frame. The glyphs are *not* squeezed with it (the raster
+/// backend's `glyph_frame_transform` builds a rotation-only, unit-length
+/// basis from the shape's device quad), so the run stays 12pt and only
+/// the box it must fit into halves.
+///
+/// **Every expected number here is read off a real PowerPoint 16.0
+/// COM-automation export of this same slide, never off this engine.**
+/// Inside `TextBox 37`'s own device box, PowerPoint's export paints its
+/// "Lorem ipsum dolor sit amet, ..." as **6** vertically separated bands
+/// of ink rows -- five wrapped lines, of which the fourth splits in two
+/// because one row between its ascenders and its body happens to carry no
+/// ink -- spanning rows 261..349 and **144px** of width. Measuring
+/// against `local_ext`'s authored 2968093 instead fits the same text in
+/// three lines: 4 bands, and 156px of ink width, which is the device box
+/// itself, i.e. the line had run to the box's own edge and beyond.
+///
+/// Both numbers are asserted because either alone is weak: a band count
+/// says the text wrapped somewhere, and an ink width says the lines are
+/// the right length, and only together do they say it wrapped *where
+/// PowerPoint wraps it*. The width carries a tolerance because this
+/// engine substitutes Carlito for the deck's own authored face and a
+/// substituted line is never advance-identical; the band count does not,
+/// because a line break either happened or did not.
+#[test]
+fn real_world_lo_sd_slide_sections_slide1_wraps_a_grouped_text_box_at_its_squeezed_device_width() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_sd_slide-sections.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = names
+        .iter()
+        .find(|n| n.ends_with("slide1.xml"))
+        .expect("slide1 present");
+    // "TextBox 37" inside the first "Group 35" -- the body paragraph of
+    // the green "1" circle.
+    let body_id = ObjectId::derive_shape(slide1, 9);
+
+    let resolved = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
+    let body = resolved
+        .scene
+        .shapes
+        .iter()
+        .find(|s| s.id == body_id)
+        .expect("TextBox 37 resolves into the scene");
+
+    // The mechanism, asserted directly: the two extents genuinely
+    // disagree on this fixture, so a test that passed while reading
+    // either one would not be pinning anything.
+    assert_eq!(
+        body.local_ext.0, 2_968_093,
+        "the authored width, in Group 35's own child coordinate frame"
+    );
+    let (device_w, device_h) = body.device_ext();
+    assert!(
+        (1_499_570..=1_499_670).contains(&device_w),
+        "the device width must be the authored one through Group 35's own \
+         1499617/2968095 squeeze (~1499616 EMU, allowing the group scale's \
+         own Q16.16 quantisation): got {device_w}"
+    );
+    assert_eq!(
+        device_h, 1_015_663,
+        "the vertical axis is not squeezed on this fixture (a:ext cy equals \
+         a:chExt cy), so the device height must equal the authored one"
+    );
+
+    let png = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, pixels) = decode_png(&png);
+
+    let px = |emu: i64| -> i64 { xenon_layout::math::emu_to_px_scaled(emu, SCALE_FX_ONE) };
+    let (emu_min_x, emu_min_y, emu_max_x, emu_max_y) = body.device_aabb();
+    let (min_x, min_y) = (px(emu_min_x).max(0), px(emu_min_y).max(0));
+    let (max_x, max_y) = (px(emu_max_x).min(i64::from(w)), px(emu_max_y).min(i64::from(h)));
+    assert!(
+        min_x < max_x && min_y < max_y,
+        "TextBox 37's own device box must be on-canvas: {min_x}..{max_x} x {min_y}..{max_y}"
+    );
+
+    // This run's text is `tx1` at `lumMod 65000`/`lumOff 35000`, i.e. 35%
+    // black on the circle's own white fill -- so any pixel whose brightest
+    // channel is under 160 is glyph ink and nothing else. The same
+    // threshold read PowerPoint's own export.
+    let ink_row = |y: i64| -> Option<(i64, i64)> {
+        let mut first = None;
+        let mut last = None;
+        for x in min_x..max_x {
+            let i = ((y as u32 * w + x as u32) * 4) as usize;
+            let brightest = pixels[i].max(pixels[i + 1]).max(pixels[i + 2]);
+            if brightest < 160 {
+                if first.is_none() {
+                    first = Some(x);
+                }
+                last = Some(x);
+            }
+        }
+        first.zip(last)
+    };
+
+    let mut bands = 0usize;
+    let mut in_band = false;
+    let mut ink_left: Option<i64> = None;
+    let mut ink_right: Option<i64> = None;
+    for y in min_y..max_y {
+        match ink_row(y) {
+            Some((l, r)) => {
+                if !in_band {
+                    bands += 1;
+                    in_band = true;
+                }
+                ink_left = Some(ink_left.map_or(l, |v: i64| v.min(l)));
+                ink_right = Some(ink_right.map_or(r, |v: i64| v.max(r)));
+            }
+            None => in_band = false,
+        }
+    }
+    assert_eq!(
+        bands, 6,
+        "PowerPoint's own export paints 6 bands of ink rows inside this text \
+         box (five wrapped lines, the fourth split by an ink-free row); \
+         wrapping against the authored 2968093 EMU instead of the squeezed \
+         ~1499616 fits the text in three lines and paints 4"
+    );
+
+    let (l, r) = ink_left
+        .zip(ink_right)
+        .expect("a band was found, so its columns were recorded");
+    let ink_w = r - l + 1;
+    assert!(
+        (138..=150).contains(&ink_w),
+        "PowerPoint's own export fills 144px of this box's 157px width; \
+         wrapping against the authored width instead runs the line to the \
+         box's own edge (156px, i.e. clipped by the box rather than by a \
+         line break). got {ink_w}px"
+    );
+}
+

@@ -7200,7 +7200,9 @@ impl xenon_raster::wmf::WmfFaces for WmfControlFaces {
 /// place via [`justify_line`] — see that function's own doc comment for
 /// the exact gap-selection rule and why the last line is excluded.
 /// Wrapping measures against the **content box** — the shape's own
-/// resolved width ([`xenon_layout::scene::ResolvedShape::local_ext`].0)
+/// resolved *device* width
+/// ([`xenon_layout::scene::ResolvedShape::device_ext`].0, i.e. after
+/// every ancestor group's own child-remap squeeze)
 /// minus its own `a:bodyPr@lIns`/`@rIns` ([`TextInsets`]) and minus this
 /// paragraph's own `a:pPr@marL`/`@marR` — exactly the box
 /// [`apply_paragraph_alignment`] centers and right-aligns within. See
@@ -7537,11 +7539,36 @@ fn build_glyph_runs(
             } else {
                 resolved_paragraph_indent(shape_id, paragraph_index, paragraph_aligns)
             };
+        // **The DEVICE width, never the authored one.**
+        // [`xenon_layout::scene::ResolvedShape::local_ext`] is stated in
+        // the innermost ancestor group's own child coordinate frame, so
+        // for a shape inside a group whose `a:ext` differs from its
+        // `a:chExt` it is the width *before* that group's own squeeze --
+        // while the glyphs themselves paint unscaled (the raster
+        // backend's `glyph_frame_transform` builds a rotation-only,
+        // unit-length basis from the shape's device quad, so a 12pt run
+        // paints 12pt tall wherever its shape sits in a group
+        // hierarchy, exactly as PowerPoint paints it). Measuring the
+        // wrap against `local_ext` therefore handed the text a box the
+        // painter never had, and every line inside a squeezed group ran
+        // straight out of its shape.
+        //
+        // Real fixture (`Test_Examples/pptx/lo_sd_slide-sections.pptx`
+        // slide1): each of the three `Group 35` groups carries
+        // `a:ext cx="1499617"` over `a:chExt cx="2968095"`, a 0.5052
+        // horizontal squeeze, around a `TextBox 37` authored the full
+        // `cx="2968093"` of that child frame. PowerPoint's own export
+        // wraps "Lorem ipsum dolor sit amet, ..." into five lines inside
+        // 1499617 EMU (157px on this 1280px-wide deck); measured against
+        // 2968093 it fits in three and spills past the circle it is
+        // centred in. `device_ext` returns `local_ext` unchanged
+        // whenever nothing scales the shape, which is every ungrouped
+        // shape and every group whose `a:ext` equals its `a:chExt`.
         let shape_width_emu = scene
             .shapes
             .iter()
             .find(|s| s.id == shape_id)
-            .map(|s| s.local_ext.0);
+            .map(|s| s.device_ext().0);
         // **Word wrapping measures against the CONTENT box, not the raw
         // shape box** -- the same box `apply_paragraph_alignment` just
         // below already centers/right-aligns within (`shape_width -
@@ -7910,11 +7937,17 @@ fn build_glyph_runs(
             };
             let first = &out[k].1;
             let last = &out[end - 1].1;
+            // The DEVICE height, for the same reason the wrap width
+            // above is the device width: an anchored block is centred
+            // (or bottomed) inside the box the painter actually has,
+            // and a squeezing group makes that box shorter than the
+            // authored `local_ext`. Identical value whenever no
+            // ancestor group scales the shape.
             let shape_h_emu = scene
                 .shapes
                 .iter()
                 .find(|s| s.id == shape_id)
-                .map(|s| s.local_ext.1);
+                .map(|s| s.device_ext().1);
             let first_ratios = first.font_bytes.and_then(win_ascent_descent_ratios_pct1000);
             let last_ratios = last.font_bytes.and_then(win_ascent_descent_ratios_pct1000);
             if let (Some(shape_h_emu), Some((asc_pct1000, _)), Some((_, desc_pct1000))) =
@@ -9941,8 +9974,10 @@ mod build_glyph_runs_wrapping_tests {
 
     /// One shape at `(0, 0)` with `width_emu` width and an arbitrary
     /// (unused by wrapping) height, wrapped in an otherwise-minimal
-    /// `ResolvedScene` -- the `local_ext.0` lookup [`wrap_single_run_
-    /// paragraph`] performs is the only field these tests care about.
+    /// `ResolvedScene` -- the `device_ext().0` lookup
+    /// [`build_glyph_runs`] performs is the only field these tests care
+    /// about. The transform is the identity here, so that width is also
+    /// this shape's own `local_ext.0`.
     fn scene_with_shape_width(shape_id: ObjectId, width_emu: i64) -> ResolvedScene {
         ResolvedScene {
             slide_w_emu: 9_144_000,
