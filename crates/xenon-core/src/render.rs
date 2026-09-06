@@ -4980,6 +4980,46 @@ fn nice_step(range: i64) -> i64 {
 /// | `poi_bar-chart` | horizontal | 8.2 | 2 | 10 |
 ///
 /// A target of 9 vertical and 5 horizontal reproduces all four.
+/// [`chart_value_axis`] with the chart's own AUTHORED
+/// `c:valAx/c:scaling/c:min`/`c:max` applied on top
+/// (`xenon_core::chart::value_axis_bounds`).
+///
+/// An authored bound is not a hint PowerPoint blends with its own
+/// auto-scaling -- it replaces that side of the range outright -- so this
+/// substitutes it and then re-derives the gridline step from the range
+/// that actually results. Real fixture: `Test_Examples/pptx/
+/// poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slide 11
+/// authors `<c:max val="70"/>` over data whose maximum is 59, where
+/// auto-scaling picks 60 and paints every bar 17% too tall, with all
+/// seven gridlines and their labels at the wrong height too.
+///
+/// **Byte-identical when nothing is authored**, which is every other
+/// chart in the corpus: with both bounds `None` this hands back
+/// [`chart_value_axis`]'s own triple untouched, step included, rather
+/// than recomputing a step that might round differently.
+fn chart_value_axis_authored(
+    values: impl Iterator<Item = i64>,
+    target_intervals: i64,
+    authored_min: Option<i64>,
+    authored_max: Option<i64>,
+) -> (i64, i64, i64) {
+    let auto = chart_value_axis(values, target_intervals);
+    if authored_min.is_none() && authored_max.is_none() {
+        return auto;
+    }
+    let (auto_min, auto_max, _) = auto;
+    let min = authored_min.unwrap_or(auto_min);
+    let max = authored_max.unwrap_or(auto_max);
+    // A degenerate authored range (max <= min -- a corrupt part, or a
+    // min authored above the auto max) falls back whole rather than
+    // dividing by a non-positive span downstream (REL-REQ-5).
+    if max <= min {
+        return auto;
+    }
+    let step = nice_ceil((max - min) / target_intervals.max(1)).max(1);
+    (min, max, step)
+}
+
 fn chart_value_axis(values: impl Iterator<Item = i64>, target_intervals: i64) -> (i64, i64, i64) {
     let mut data_min = 0i64;
     let mut data_max = 0i64;
@@ -5732,8 +5772,12 @@ fn paint_bar_col(
         return;
     }
     let all_values = chart.series.iter().flat_map(|ser| ser.values.iter().copied());
-    let (axis_min, axis_max, value_step) =
-        chart_value_axis(all_values, if horizontal { 5 } else { 9 });
+    let (axis_min, axis_max, value_step) = chart_value_axis_authored(
+        all_values,
+        if horizontal { 5 } else { 9 },
+        chart.value_axis_min,
+        chart.value_axis_max,
+    );
     let value_range = axis_max - axis_min;
     if value_range <= 0 {
         return;
@@ -5839,7 +5883,8 @@ fn paint_line(
         return;
     }
     let all_values = chart.series.iter().flat_map(|ser| ser.values.iter().copied());
-    let (axis_min, axis_max, value_step) = chart_value_axis(all_values, 9);
+    let (axis_min, axis_max, value_step) =
+        chart_value_axis_authored(all_values, 9, chart.value_axis_min, chart.value_axis_max);
     let range = axis_max - axis_min;
     if range <= 0 {
         return;
@@ -6429,16 +6474,32 @@ fn chart_paint_additions(
                     / 100
                 + widest
         });
-        let plot = chart_plot_rect(
-            frame,
-            has_axis,
-            legend_pos,
-            title_text.is_some(),
-            left_reserve,
-            top_reserve,
-            bottom_reserve,
-            right_reserve,
-        );
+        // An authored inner plot rectangle replaces the computed one
+        // outright (`xenon_core::chart::plot_area_inner_layout`): when
+        // the deck states the box, `chart_plot_rect`'s proportional
+        // margins have nothing left to approximate.
+        let plot = match chart.plot_area_inner {
+            Some([x, y, w, h]) => {
+                let (fx0, fy0, fx1, fy1) = frame;
+                let (fw, fh) = (fx1 - fx0, fy1 - fy0);
+                let scale = |span: i64, frac: i64| -> i64 {
+                    round_emu(i128::from(span) * i128::from(frac), 1_000_000)
+                };
+                let px0 = fx0 + scale(fw, x);
+                let py0 = fy0 + scale(fh, y);
+                (px0, py0, px0 + scale(fw, w), py0 + scale(fh, h))
+            }
+            None => chart_plot_rect(
+                frame,
+                has_axis,
+                legend_pos,
+                title_text.is_some(),
+                left_reserve,
+                top_reserve,
+                bottom_reserve,
+                right_reserve,
+            ),
+        };
         if plot.2 <= plot.0 || plot.3 <= plot.1 {
             continue;
         }

@@ -92,9 +92,28 @@ pub(crate) fn vml_preview_relid(tree: &RawTree, spid: &str) -> Option<String> {
         if local_name(name) != b"shape" {
             continue;
         }
-        let id_matches = attrs
-            .iter()
-            .any(|a| local_name(&a.name) == b"id" && a.value_raw == spid.as_bytes());
+        // `p:oleObj@spid` names the shape by its VML SHAPE ID, and there
+        // are two attributes that can carry it. Older parts put it in the
+        // plain `id` (`<v:shape id="_x0000_s584709" …>`, which is what
+        // `REAL_VML` below authors); PowerPoint 2007+ puts the generated
+        // `_x0000_s…` id in `o:spid` and leaves `id` for a human-readable
+        // name instead — `Test_Examples/pptx/
+        // poi_at.ecodesign.www_downloads_Vertiefungsvortrag_elektronik.pptx`
+        // slide 21 authors `<v:shape id="Object_x0020_2"
+        // o:spid="_x0000_s1026" …>` against a `p:oleObj spid="_x0000_s1026"`.
+        //
+        // Matching only `id` silently missed that whole vintage: the
+        // lookup returned `None`, the OLE frame fell through to
+        // `xenon_raster::placeholder::ole_object_placeholder`, and a
+        // synthesized grid was stretched across the frame in place of the
+        // real EMF chart preview the deck actually ships.
+        //
+        // Either attribute is accepted, and neither is preferred over the
+        // other: a part that authors both authors them equal, and a part
+        // that authors one has only that one to be found by.
+        let id_matches = attrs.iter().any(|a| {
+            matches!(local_name(&a.name), b"id" | b"spid") && a.value_raw == spid.as_bytes()
+        });
         if !id_matches {
             continue;
         }
