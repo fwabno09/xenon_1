@@ -161,6 +161,122 @@ pub fn shape_local_transform(
     }
 }
 
+/// The shape-local transform an `a:scene3d` **orthographic-family camera**
+/// carrying an explicit `a:rot` adds on top of [`shape_local_transform`]:
+/// the camera's three rotations applied to the shape's own plane and then
+/// projected, about the box centre, in the same frame `off`/`ext` are
+/// declared in. `None` when the rotation is the identity — an authored
+/// `lat="0" lon="0" rev="0"`, which is by far the commonest thing a deck
+/// says, must leave the shape's placement bit-for-bit unchanged rather
+/// than round-tripping it through a matrix that is only *nearly* the
+/// identity.
+///
+/// **Measured against PowerPoint, not read off the standard.** ECMA-376
+/// 20.1.5.5 (`a:camera`) names `lat`/`lon`/`rev` and gives no projection
+/// for them, so the matrix below cannot be derived from the spec. It comes
+/// from probe decks — one picture bearing a 4x4 grid of uniquely-coloured
+/// marks at known positions in its own image space, one camera per slide,
+/// exported through PowerPoint's own COM `Slide.Export`, each mark's
+/// centroid recovered and the whole 16-correspondence set least-squares
+/// fitted:
+///
+/// * **The map is affine.** Fitting a projective homography (8 degrees of
+///   freedom) instead of an affine (6) buys nothing: 0.278 px rms against
+///   0.275 px on the very camera the corpus authors, and the flat control
+///   slide with no `a:scene3d` at all measures 0.553 px on the identical
+///   metric. Perspective cameras are a different story and are excluded
+///   here — see [`crate::scene`]'s callers — because they measure 10.4 px
+///   affine against 0.13 px projective, i.e. genuinely not affine.
+/// * **Each angle acts on its own axis.** `lat` alone foreshortens the
+///   vertical by `cos(lat)` (measured 0.7641 at lat=40°, cos 40° =
+///   0.76604); `lon` alone foreshortens the horizontal by `cos(lon)`
+///   (measured 0.7078 at lon=315°, cos 315° = 0.70711); `rev` alone is a
+///   plain in-plane rotation (measured `[[0, 1.0025], [-1.0025, 0]]` at
+///   rev=270°, exactly `Rz(270°)`).
+/// * **They compose as `Rz(rev) · Rx(lat) · Ry(-lon)`, projected by
+///   dropping the depth row.** On the corpus's own
+///   `lat=40°, lon=315°, rev=270°` that predicts
+///   `[[0.4545, 0.7660], [-0.7071, 0]]` against a measured
+///   `[[0.4541, 0.7651], [-0.7078, 0]]` — under 0.15 px of corner
+///   displacement on that fixture's box.
+/// * **It generalizes past the corpus's own angles.** Two further probe
+///   slides author rotations picked to share nothing with the fixture's —
+///   `(20°, 50°, 10°)` and `(70°, 200°, 300°)`. The first's measured
+///   matrix inverts back to `(19.97°, 49.92°, 9.98°)`; the second's
+///   measures `[[-0.1924, 0.2965], [0.9739, 0.1699]]` against a predicted
+///   `[[-0.1915, 0.2962], [0.9745, 0.1710]]`. So this is the projection,
+///   not a curve fitted through one deck.
+/// * **The map is centre-relative and size-independent.** The same camera
+///   on a box translated by (1in, 0.5in) fits the identical matrix to five
+///   decimals, and on a half-size and a 3:1 box to three.
+/// * **`a:rot` replaces the preset's own rotation; it does not add to
+///   it.** `prst="isometricRightUp"` with `lat="0" lon="0" rev="0"`
+///   exports *byte-identically* to a bare `prst="orthographicFront"`, and
+///   the same preset with the corpus's rotation exports byte-identically
+///   to `orthographicFront` carrying that rotation. So for this family the
+///   preset name selects only the projection type, and every pixel of the
+///   result is in the three angles.
+///
+/// A preset camera's *own* default rotation is deliberately **not**
+/// modelled: it is measurable the same way, but no corpus deck authors an
+/// orthographic-family preset without an explicit `a:rot`, so there is no
+/// fixture that would catch it being wrong. Such a shape keeps the flat
+/// rendering it has today.
+#[must_use]
+pub fn scene3d_camera_transform(
+    off_x: i64,
+    off_y: i64,
+    ext_cx: i64,
+    ext_cy: i64,
+    lat_60kdeg: i32,
+    lon_60kdeg: i32,
+    rev_60kdeg: i32,
+) -> Option<Affine2Fx> {
+    if normalize_rot_60k(lat_60kdeg) == 0
+        && normalize_rot_60k(lon_60kdeg) == 0
+        && normalize_rot_60k(rev_60kdeg) == 0
+    {
+        return None;
+    }
+    let (sin_lat, cos_lat) = sincos_60kdeg(lat_60kdeg);
+    let (sin_lon, cos_lon) = sincos_60kdeg(lon_60kdeg);
+    let (sin_rev, cos_rev) = sincos_60kdeg(rev_60kdeg);
+
+    // `Rz(rev) . Rx(lat) . Ry(-lon)` with its depth row dropped, then
+    // conjugated by `diag(1, -1)` because this module's y axis points down
+    // where a rotation matrix's points up. Written out in this module's
+    // own `[[a, c], [b, d]]` layout, with `sin(lat) * sin(lon)` shared by
+    // the two entries that need it so it rounds once, not twice.
+    let sin_lat_lon = fx_mul_add(sin_lat, sin_lon, 0, 0);
+    let a = fx_mul_add(cos_rev, cos_lon, sin_rev, sin_lat_lon);
+    let b = fx_mul_add(cos_rev, sin_lat_lon, -sin_rev, cos_lon);
+    let c = fx_mul_add(sin_rev, cos_lat, 0, 0);
+    let d = fx_mul_add(cos_rev, cos_lat, 0, 0);
+
+    // Same centre and same one-rounding-site centring step
+    // [`shape_local_transform`] uses, so a camera and a shape rotation
+    // land on the identical pivot.
+    let cx = off_x + round_emu(i128::from(ext_cx), 2);
+    let cy = off_y + round_emu(i128::from(ext_cy), 2);
+    let linear = Affine2Fx {
+        a,
+        b,
+        c,
+        d,
+        e: 0,
+        f: 0,
+    };
+    let (lx, ly) = linear.apply_linear(cx, cy);
+    Some(Affine2Fx {
+        a,
+        b,
+        c,
+        d,
+        e: cx - lx,
+        f: cy - ly,
+    })
+}
+
 /// Whether an axis' `chExt` was non-positive (LR-A6's degenerate rule:
 /// zero/negative `chExt` clamps that axis' scale to zero rather than
 /// dividing by a non-positive number). Recorded here (not App K B.6's own
@@ -378,6 +494,115 @@ mod tests {
         let (remap, deg) = child_remap_transform((0, 0), (100, 100), (0, 0), (0, 0));
         assert!(deg.any());
         assert_eq!(remap.apply_linear(50, 50), (0, 0));
+    }
+
+    /// The commonest `a:camera` in the corpus by two orders of magnitude
+    /// is `orthographicFront` with `lat="0" lon="0" rev="0"` (or no
+    /// `a:rot` at all, which reaches this the same way): 100 of the 185
+    /// corpus decks carry one. It must be *exactly* nothing, not a
+    /// near-identity matrix, or every one of them moves.
+    #[test]
+    fn a_zero_camera_rotation_is_no_transform_at_all() {
+        assert_eq!(
+            scene3d_camera_transform(100, 200, 3000, 4000, 0, 0, 0),
+            None
+        );
+        // 360 degrees is the same rotation written differently.
+        assert_eq!(
+            scene3d_camera_transform(100, 200, 3000, 4000, 21_600_000, 0, 0),
+            None
+        );
+    }
+
+    /// `rev` alone is a plain in-plane rotation — measured as
+    /// `[[0, 1.0025], [-1.0025, 0]]` at `rev=270°`, which is `Rz(270°)` to
+    /// the export's own noise floor — but in the **opposite sense** from
+    /// `a:xfrm@rot`, which this module takes clockwise-positive. So a
+    /// revolution-only camera must build the identical matrix to a shape
+    /// rotation of `-rev`, and *not* to one of `+rev`.
+    ///
+    /// That sign is the same one `xenon_model::lift`'s own
+    /// `scene3d_camera_rot_60kdeg` measured independently, off a different
+    /// fixture and by a different method (corner-pixel extraction from a
+    /// PowerPoint export of
+    /// `Test_Examples/pptx/lo_oox_camera-rotation-revolution-nonwps.pptx`).
+    /// Two independent measurements landing on the same rule is most of
+    /// why this test is worth having.
+    #[test]
+    fn a_revolution_only_camera_is_the_opposite_sense_from_a_shape_rotation() {
+        let cam = scene3d_camera_transform(0, 0, 4_000_000, 2_000_000, 0, 0, 5_400_000)
+            .expect("90 degrees is not the identity");
+        let negated = shape_local_transform(0, 0, 4_000_000, 2_000_000, -5_400_000, false, false);
+        assert_eq!(
+            (cam.a, cam.b, cam.c, cam.d, cam.e, cam.f),
+            (
+                negated.a, negated.b, negated.c, negated.d, negated.e, negated.f
+            ),
+            "camera rev=+90 deg is the same picture as a:xfrm@rot=-90 deg"
+        );
+        let same_sign = shape_local_transform(0, 0, 4_000_000, 2_000_000, 5_400_000, false, false);
+        assert_ne!(
+            (cam.b, cam.c),
+            (same_sign.b, same_sign.c),
+            "and is NOT the same picture as a:xfrm@rot=+90 deg"
+        );
+    }
+
+    /// `lat` alone foreshortens the vertical by `cos(lat)` and leaves the
+    /// horizontal alone; `lon` alone does the mirror of that. Both
+    /// measured one probe slide each (lat=40°, lon=315°).
+    #[test]
+    fn each_camera_angle_foreshortens_its_own_axis() {
+        let lat = scene3d_camera_transform(0, 0, 1_000_000, 1_000_000, 2_400_000, 0, 0)
+            .expect("40 degrees is not the identity");
+        assert_eq!((lat.a, lat.b, lat.c), (FX_ONE, 0, 0));
+        assert_eq!(lat.d, sincos_60kdeg(2_400_000).1); // cos 40 deg
+
+        let lon = scene3d_camera_transform(0, 0, 1_000_000, 1_000_000, 0, 18_900_000, 0)
+            .expect("315 degrees is not the identity");
+        assert_eq!((lon.b, lon.c, lon.d), (0, 0, FX_ONE));
+        assert_eq!(lon.a, sincos_60kdeg(18_900_000).1); // cos 315 deg
+    }
+
+    /// The corpus's own camera
+    /// (`Test_Examples/pptx/lo_oox_Scene3d_pureImage.pptx`, `lat=40°
+    /// lon=315° rev=270°` on a 3158943x1019478 EMU box), against the
+    /// matrix PowerPoint's own export of that camera measures:
+    /// `[[0.4541, -0.7651], [0.7078, 0.0000]]` in this module's y-down
+    /// frame.
+    ///
+    /// The tolerance is 1/1000 of full scale, which is the *measurement's*
+    /// own spread — re-measuring the same slide at 1x, 2x and 4x export
+    /// dimensions moves these entries by up to 0.0008 — and which on that
+    /// box is a quarter pixel of corner displacement (its half-extents are
+    /// 165.8 x 53.5 px, so an 0.001 error in every entry moves a corner by
+    /// 0.22 px). Tightening it further would be pinning noise.
+    #[test]
+    fn the_corpus_camera_matches_the_powerpoint_export_it_was_measured_from() {
+        let m = scene3d_camera_transform(
+            2_589_344, 2_369_986, 3_158_943, 1_019_478, 2_400_003, 18_899_998, 16_200_000,
+        )
+        .expect("a rotating camera");
+        // Q16.16 of the four measured numbers, and 1/1000 of full scale
+        // as the tolerance -- all integers, so this test states the same
+        // thing the geometry path itself computes in.
+        const TOL: i64 = FX_ONE / 1000;
+        for (got, want) in [
+            (m.a, 29_786),  // 0.4541
+            (m.b, 46_389),  // 0.7078
+            (m.c, -50_141), // -0.7651
+            (m.d, 0),       // 0.0000
+        ] {
+            assert!(
+                (got - want).abs() < TOL,
+                "measured {want}, built {got} (Q16.16)"
+            );
+        }
+        // Centre-relative: the box centre is the one fixed point.
+        let cx = 2_589_344 + 3_158_943 / 2;
+        let cy = 2_369_986 + 1_019_478 / 2;
+        let (px, py) = m.apply_point(cx, cy);
+        assert!((px - cx).abs() <= 1 && (py - cy).abs() <= 1);
     }
 
     #[test]

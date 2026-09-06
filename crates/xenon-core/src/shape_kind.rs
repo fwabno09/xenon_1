@@ -1003,6 +1003,133 @@ fn scene3d_camera_prst(scene3d_text: &str) -> Option<String> {
     extract_own_attr(scene3d_text, tag, "prst")
 }
 
+/// The `(lat, lon, rev)` of an `a:scene3d/a:camera`'s own `a:rot`, in
+/// 60000ths of a degree — `None` when the camera is self-closing or
+/// carries no `a:rot`, in which case the preset's own default rotation
+/// applies and [`xenon_layout::affine::scene3d_camera_transform`]'s doc
+/// comment says why this engine does not model that.
+///
+/// The span searched is deliberately bounded by the camera's own end tag:
+/// `a:scene3d` may also hold `a:lightRig` and `a:backdrop`
+/// (ECMA-376 20.1.4.1.5), and `a:backdrop`'s children are three `a:pt`-ish
+/// vectors, so an unbounded `<a:rot` scan of the scene would be reading
+/// somebody else's element.
+fn camera_rot_60kdeg(scene3d_text: &str) -> Option<(i32, i32, i32)> {
+    let tag = scene3d_text.find("<a:camera")?;
+    // A self-closing `<a:camera .../>` has no children at all; the `/`
+    // `find_attrs_end` stops at is the one closing it.
+    let attrs_end = find_attrs_end(scene3d_text, tag)?;
+    if scene3d_text.as_bytes().get(attrs_end) == Some(&b'/') {
+        return None;
+    }
+    let close = scene3d_text[attrs_end..].find("</a:camera>")? + attrs_end;
+    let body = &scene3d_text[attrs_end..close];
+    let rot = body.find("<a:rot")?;
+    // Every axis defaults to 0 when its attribute is absent (ECMA-376
+    // 20.1.5.16's own defaults), so a partial `a:rot` is well-formed.
+    let axis = |name: &str| -> i32 {
+        extract_own_attr(body, rot, name)
+            .and_then(|v| v.parse::<i32>().ok())
+            .unwrap_or(0)
+    };
+    Some((axis("lat"), axis("lon"), axis("rev")))
+}
+
+/// The camera rotation this engine will actually project a shape through,
+/// for one `p:spPr` — `None` for every camera outside the disclosed scope,
+/// which leaves that shape exactly the flat rendering it has today.
+///
+/// **In scope: the orthographic-projection family (`orthographic*`,
+/// `isometric*`) carrying an explicit `a:rot`.** Those cameras measure
+/// affine — see [`xenon_layout::affine::scene3d_camera_transform`] for the
+/// probe evidence and the matrix — and an explicit `a:rot` replaces the
+/// preset's own rotation outright, so the three angles are the whole
+/// projection.
+///
+/// **Out of scope, each for its own measured reason:**
+///
+/// * `perspective*` / `legacyPerspective*` — **genuinely not affine.** On
+///   the corpus's own `perspectiveContrastingRightFacing` camera
+///   (`Test_Examples/pptx/lo_oox_Scene3d_cropped_image.pptx`) the same
+///   16-mark probe fits an affine to 10.42 px rms and a projective
+///   homography to 0.13 px. A quad this engine can express is a
+///   parallelogram (`xenon_layout::affine::Affine2Fx` is a 2x3 affine, and
+///   every downstream consumer reads `ResolvedShape::device_corners`), so
+///   there is no honest affine to paint — painting the best-fitting one
+///   would put the picture's corners up to 12.4 px from where PowerPoint
+///   puts them. Such a shape keeps its flat rendering.
+/// * `oblique*` / `legacyOblique*` — a pure screen-space **skew** with the
+///   front face left at exactly its authored box, which is a different
+///   model entirely and already has an owner:
+///   [`scene3d_wireframe_kind`], whose extrusion offset would double-count
+///   if the box moved underneath it.
+/// * A preset with no `a:rot` — measurable, unexercised by any corpus
+///   deck, so nothing here would catch it being wrong.
+/// * `orthographicFront` with `lat="0" lon="0"` and a nonzero `rev` —
+///   **already handled, one layer down.**
+///   `xenon_model::lift`'s own `scene3d_camera_rot_60kdeg` folds exactly
+///   that pattern into the shape's [`xenon_model::tree::Xfrm::rot_60kdeg`]
+///   as `-rev`, because a front-on camera revolving about its own viewing
+///   axis is indistinguishable from a plain 2-D rotation. Claiming it here
+///   too would rotate such a shape twice. The two derivations agree, which
+///   is worth stating because they were measured independently — off
+///   different fixtures, by different methods: the matrix in
+///   [`xenon_layout::affine::scene3d_camera_transform`] reduces, at
+///   `lat = lon = 0`, to `[[cos rev, sin rev], [-sin rev, cos rev]]`, and
+///   that is `shape_local_transform`'s own matrix at `rot = -rev`.
+#[must_use]
+pub fn scene3d_camera_rotation(sp_pr_bag: &UnknownBag) -> Option<(i32, i32, i32)> {
+    let scene3d = sp_pr_child_text(sp_pr_bag, b"scene3d")?;
+    let prst = scene3d_camera_prst(scene3d)?;
+    if !(prst.starts_with("orthographic") || prst.starts_with("isometric")) {
+        return None;
+    }
+    let (lat, lon, rev) = camera_rot_60kdeg(scene3d)?;
+    if prst == "orthographicFront" && lat == 0 && lon == 0 && rev != 0 {
+        return None; // the lift's `a:xfrm@rot` substitution owns this one
+    }
+    Some((lat, lon, rev))
+}
+
+/// Every `p:pic` in `tree` (descending into groups) whose `p:spPr` carries
+/// a [`scene3d_camera_rotation`] this engine models, paired with that
+/// rotation — the side table
+/// [`crate::render::resolve_slide_scene_with_theme`] folds into the
+/// resolved shape's own transform.
+///
+/// **Pictures only, deliberately.** A camera is a property of the scene
+/// and applies to whatever shape declares it, but a `p:sp`'s text is laid
+/// out and positioned separately from its box here, so projecting the box
+/// alone would slide the shape out from under its own words. A `p:pic` has
+/// no text body at all, so for a picture the box transform *is* the whole
+/// shape. The one corpus deck that authors a camera on text-bearing shapes
+/// (`Test_Examples/pptx/lo_oox_camera-rotation-revolution-nonwps.pptx`,
+/// two `p:sp` text boxes under revolution-only cameras) therefore stays on
+/// its current rendering rather than getting a half-projected one.
+#[must_use]
+pub fn slide_scene3d_camera_rotations(tree: &ShapeTree) -> Vec<(ObjectId, (i32, i32, i32))> {
+    fn walk(nodes: &[ShapeNode], out: &mut Vec<(ObjectId, (i32, i32, i32))>) {
+        for node in nodes {
+            match node {
+                ShapeNode::Picture(p) => {
+                    if let Some(rot) = p
+                        .sp_pr
+                        .as_ref()
+                        .and_then(|sp_pr| scene3d_camera_rotation(&sp_pr.unknown))
+                    {
+                        out.push((p.id, rot));
+                    }
+                }
+                ShapeNode::Group(g) => walk(&g.children, out),
+                ShapeNode::Shape(_) | ShapeNode::Connector(_) | ShapeNode::GraphicFrame(_) => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&tree.shapes, &mut out);
+    out
+}
+
 /// The raw bytes of `p:spPr`'s own `name` child, as `str` — the shared
 /// prologue of every bag scan in this module.
 fn sp_pr_child_text<'a>(sp_pr_bag: &'a UnknownBag, name: &[u8]) -> Option<&'a str> {
@@ -2768,6 +2895,105 @@ mod tests {
             FIXTURE_SP3D,
         ]);
         assert_eq!(scene3d_wireframe_kind(&bag, FIXTURE_EXT, true), None);
+    }
+
+    /// The corpus's own rotating camera
+    /// (`Test_Examples/pptx/lo_oox_Scene3d_pureImage.pptx`) reads back as
+    /// its three authored angles.
+    #[test]
+    fn scene3d_camera_rotation_reads_the_corpus_cameras_three_angles() {
+        let bag = bag_of(&[
+            br#"<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>"#,
+            br#"<a:scene3d><a:camera prst="isometricRightUp"><a:rot lat="2400003" lon="18899998" rev="16200000"/></a:camera><a:lightRig rig="threePt" dir="t"/></a:scene3d>"#,
+        ]);
+        assert_eq!(
+            scene3d_camera_rotation(&bag),
+            Some((2_400_003, 18_899_998, 16_200_000))
+        );
+    }
+
+    /// A camera with no `a:rot` of its own contributes nothing here: the
+    /// preset's own default rotation is deliberately not modelled, so the
+    /// shape keeps its flat rendering.
+    #[test]
+    fn scene3d_camera_rotation_declines_a_preset_with_no_rot_of_its_own() {
+        for camera in [
+            br#"<a:camera prst="isometricRightUp"/>"# as &[u8],
+            br#"<a:camera prst="orthographicFront"/>"#,
+            br#"<a:camera prst="isometricTopUp"><a:lightRig rig="threePt"/></a:camera>"#,
+        ] {
+            let mut scene = b"<a:scene3d>".to_vec();
+            scene.extend_from_slice(camera);
+            scene.extend_from_slice(b"</a:scene3d>");
+            assert_eq!(scene3d_camera_rotation(&bag_of(&[&scene])), None);
+        }
+    }
+
+    /// The projective and skewing camera families both stay out, each for
+    /// its own measured reason (this function's own doc comment): a
+    /// `perspective*` camera is not affine at all, and an `oblique*` one
+    /// belongs to [`scene3d_wireframe_kind`]'s skew model. A camera whose
+    /// preset this engine has never measured stays out too.
+    #[test]
+    fn scene3d_camera_rotation_declines_every_camera_family_it_has_not_measured() {
+        for prst in [
+            "perspectiveContrastingRightFacing",
+            "perspectiveFront",
+            "legacyPerspectiveFront",
+            "obliqueTopLeft",
+            "legacyObliqueTopLeft",
+            "somethingNobodyHasEverAuthored",
+        ] {
+            let scene = format!(
+                r#"<a:scene3d><a:camera prst="{prst}"><a:rot lat="2400000" lon="1800000" rev="600000"/></a:camera></a:scene3d>"#
+            );
+            assert_eq!(
+                scene3d_camera_rotation(&bag_of(&[scene.as_bytes()])),
+                None,
+                "{prst} must keep its current rendering"
+            );
+        }
+    }
+
+    /// `orthographicFront` revolving about its own viewing axis is the one
+    /// camera pattern `xenon_model::lift` already folds into the shape's
+    /// `a:xfrm@rot`. Claiming it here as well would turn such a shape
+    /// twice, so this declines it — while a *tilting* `orthographicFront`
+    /// (nonzero `lat`/`lon`, which the lift explicitly refuses) is
+    /// genuinely this function's own.
+    #[test]
+    fn scene3d_camera_rotation_leaves_a_pure_revolution_to_the_lifts_own_substitution() {
+        let revolution = br#"<a:scene3d><a:camera prst="orthographicFront"><a:rot lat="0" lon="0" rev="5400000"/></a:camera></a:scene3d>"#;
+        assert_eq!(scene3d_camera_rotation(&bag_of(&[revolution])), None);
+
+        let tilted = br#"<a:scene3d><a:camera prst="orthographicFront"><a:rot lat="2400000" lon="0" rev="5400000"/></a:camera></a:scene3d>"#;
+        assert_eq!(
+            scene3d_camera_rotation(&bag_of(&[tilted])),
+            Some((2_400_000, 0, 5_400_000))
+        );
+
+        // The zero rotation 100 of the 185 corpus decks author.
+        let flat = br#"<a:scene3d><a:camera prst="orthographicFront"><a:rot lat="0" lon="0" rev="0"/></a:camera></a:scene3d>"#;
+        assert_eq!(scene3d_camera_rotation(&bag_of(&[flat])), Some((0, 0, 0)));
+    }
+
+    /// `a:scene3d` may hold an `a:backdrop` whose own children carry
+    /// coordinates, so the `<a:rot` scan has to stop at `</a:camera>`
+    /// rather than run on into the rest of the scene.
+    #[test]
+    fn scene3d_camera_rotation_does_not_read_a_rot_belonging_to_another_element() {
+        // Self-closing camera: there are no children to look in at all.
+        let closed = bag_of(&[
+            br#"<a:scene3d><a:camera prst="isometricRightUp"/><a:lightRig rig="threePt" dir="t"><a:rot lat="1" lon="2" rev="3"/></a:lightRig></a:scene3d>"#,
+        ]);
+        assert_eq!(scene3d_camera_rotation(&closed), None);
+
+        // Open camera with no `a:rot` of its own, followed by a sibling
+        // that has one -- the scan has to stop at `</a:camera>`.
+        let sibling = bag_of(&[
+            br#"<a:scene3d><a:camera prst="isometricRightUp"><a:zoom val="100000"/></a:camera><a:lightRig rig="threePt" dir="t"><a:rot lat="1" lon="2" rev="3"/></a:lightRig></a:scene3d>"#,
+        ]);
+        assert_eq!(scene3d_camera_rotation(&sibling), None);
     }
 
     /// Each of the eight measurable `oblique*` cameras sends the back

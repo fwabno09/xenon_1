@@ -4,6 +4,84 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **`a:scene3d` rotating camera on a picture** (worktree `wt-s3d-cam-r2`,
+  detached off `land/unified` @ `d9f8405`): a `p:pic` whose `p:spPr`
+  carries an `a:camera` from the orthographic family with an explicit
+  `a:rot` is now painted into the quad that camera projects it into,
+  instead of into its authored axis-aligned box.
+
+  **The measurement.** ECMA-376 20.1.5.5 names `lat`/`lon`/`rev` and gives
+  a projection for none of them, so this could not be read off the spec.
+  Probe decks: one picture per slide carrying a 4x4 grid of
+  uniquely-coloured marks at known positions in its own image space, one
+  camera per slide, exported through PowerPoint's COM `Slide.Export` at 1x
+  / 2x / 4x, each mark's centroid recovered and the 16 correspondences
+  least-squares fitted. Results:
+
+  * **The orthographic family is affine.** Fitting a projective homography
+    (8 dof) instead of an affine (6) buys nothing anywhere in it — 0.278 px
+    rms vs 0.275 px on the corpus's own camera, against a 0.553 px floor
+    measured on a flat control slide with no `a:scene3d` at all.
+  * **The map is `Rz(rev) . Rx(lat) . Ry(-lon)` with the depth row
+    dropped**, about the box centre. Each angle was isolated on its own
+    probe (`lat` alone foreshortens the vertical by `cos lat`; `lon` alone
+    the horizontal by `cos lon`; `rev` alone is a plain in-plane rotation),
+    and the composite verified on two rotations sharing nothing with the
+    corpus's: `(20,50,10)` inverts back to `(19.97, 49.92, 9.98)`, and
+    `(70,200,300)` measures `[[-0.1924, 0.2965], [0.9739, 0.1699]]` against
+    a predicted `[[-0.1915, 0.2962], [0.9745, 0.1710]]`.
+  * **`a:rot` replaces a preset's own rotation rather than adding to it** —
+    `prst="isometricRightUp"` with `rot(0,0,0)` exports *byte-identically*
+    to a bare `orthographicFront`, and with the corpus's rotation
+    byte-identically to `orthographicFront` carrying that rotation.
+  * **Centre-relative, size-independent, and composed inside the shape's
+    own `a:xfrm@rot`**: the same camera on a translated box fits the same
+    matrix to five decimals, and under an added 30-degree shape rotation
+    fits `R2d(30) . N_camera` and not the reverse.
+
+  Corner check against PowerPoint's own export of this fixture's exact box
+  and camera: worst corner 0.35 px.
+
+  **The code**: `xenon_layout::affine::scene3d_camera_transform` (the
+  matrix, in the existing Q16.16 `sincos_60kdeg` table — no floats on the
+  geometry path); `xenon_core::shape_kind::scene3d_camera_rotation` /
+  `slide_scene3d_camera_rotations` (the disclosed scope);
+  `resolve_slide_scene_with_theme` composes it into the shape's own
+  `ResolvedShape::transform`, so the image, its outline, its shadow and its
+  bounding box all follow one quad.
+
+  **Result**: `lo_oox_Scene3d_pureImage` blur **3.046 -> 0.925**, meanabs
+  3.386 -> 1.105. Corpus A/B over all 185 fixtures (172 render): **exactly
+  one PNG changed**, that one. The 100 decks carrying `orthographicFront`
+  with a zero rotation are byte-identical by construction — a zero
+  rotation returns `None`, not a near-identity matrix — and so is
+  `lo_oox_Scene3d_material_wireframe` (blur 1.060), whose `obliqueTopLeft`
+  skew model is deliberately untouched.
+
+  **Declined, with the numbers.** `lo_oox_Scene3d_cropped_image`'s
+  `perspectiveContrastingRightFacing fov="7200000"` is **genuinely not
+  affine**: on its exact box the same probe fits an affine to 10.423 /
+  10.410 / 10.383 px rms at 1x / 2x / 4x and a homography to 0.134 / 0.083
+  / 0.103 px. The affine residual does not shrink with resolution, so it is
+  the map and not the measurement; the best affine available would misplace
+  the picture's corners by up to 12.4 px. A shape transform here is
+  `Affine2Fx`, a 2x3 affine, so there is no honest parallelogram to paint
+  and the fixture keeps its flat rendering (blur 1.773, unchanged).
+  Painting it properly needs projective quad support in
+  `xenon_layout::scene`/`xenon_raster`, which is its own ticket.
+
+  **Also not done, disclosed**: `lo_oox_Scene3d_pureImage`'s remaining
+  0.925 is almost entirely its `a:sp3d extrusionH="69850"` — PowerPoint
+  paints a ~7 px green band along the two far silhouette edges. That is not
+  a geometry gap (the extrusion probes measure the picture's own quad
+  unchanged by `extrusionH`); it is extra ink outside the shape's quad, in
+  a second colour, and this pipeline paints one drawable per shape. It
+  needs either a synthetic sibling shape or a new backend primitive.
+
+  Preset cameras' *own* default rotations are measured (probe deck 2, the
+  whole `isometric*` family) but deliberately **not** implemented: no
+  corpus deck authors an orthographic-family preset without an explicit
+  `a:rot`, so nothing would catch the table being wrong.
 - **Chart-own picture background fill** (branch
   `fixdrive/worst04-chartpicturebg`, isolated worktree off
   `fidelity-drive/integration` @ `3c37e4c`): closes the exact gap that

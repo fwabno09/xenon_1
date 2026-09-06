@@ -11990,3 +11990,139 @@ fn real_world_poi_table_test2_paints_a_spanned_cells_own_three_tcpr_edge_lines()
          PowerPoint's own is rows 180..182. got {band:?}"
     );
 }
+
+/// **A picture under a rotating `a:scene3d` camera is painted into the
+/// quad that camera projects it into**, not into its authored axis-aligned
+/// box.
+///
+/// `Test_Examples/pptx/lo_oox_Scene3d_pureImage.pptx` is one `p:pic` with
+/// `a:camera prst="isometricRightUp"` carrying an explicit
+/// `a:rot lat="2400003" lon="18899998" rev="16200000"` (40 deg, 315 deg,
+/// 270 deg). PowerPoint paints it as a strongly slanted parallelogram; this
+/// engine used to paint it as the flat rectangle it is authored as, which
+/// left the image roughly a third of the slide away from where it belongs.
+///
+/// **The expected corners are PowerPoint's own, not this engine's.** A
+/// probe deck was built with this fixture's exact box and exact camera but
+/// carrying a picture marked with a 4x4 grid of uniquely-coloured squares
+/// at known positions in its own image space, exported through PowerPoint's
+/// COM `Slide.Export`, and each mark's centroid recovered; least-squares
+/// fitting the 16 correspondences gives the map PowerPoint applied, and the
+/// four numbers below are the unit square's corners under it. Re-exporting
+/// the same slide at twice the pixel dimensions moves them by under half a
+/// pixel (`TL` 403.33 -> 403.28, `BL` 320.72 -> 321.03), so they are the
+/// geometry and not the rasterizer.
+///
+/// The tolerance is two device pixels, which is roughly six times the
+/// engine-vs-PowerPoint disagreement actually measured (worst corner
+/// 0.35 px) and still an order of magnitude tighter than the ~120 px error
+/// the flat rendering had.
+#[test]
+fn real_world_scene3d_isometric_camera_projects_a_pictures_quad() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_oox_Scene3d_pureImage.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = &names[0];
+    let pic_id = ObjectId::derive_shape(slide1, 3);
+
+    let scene = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
+    let pic = scene
+        .scene
+        .shapes
+        .iter()
+        .find(|s| s.id == pic_id)
+        .expect("Picture 2 must resolve");
+
+    // `device_corners()` order is the LOCAL box's [TL, TR, BL, BR]; under
+    // this camera those land bottom-left, bottom-right, top-left,
+    // top-right on screen, which is itself part of what is being pinned.
+    const TOL: i64 = 2 * 9525; // two device px, in EMU
+    // PowerPoint's own corners, px * 9525: (403.28, 185.07), (554.35,
+    // 419.88), (321.03, 184.98), (472.11, 419.79).
+    let want = [
+        (3_841_242_i64, 1_762_792_i64),
+        (5_280_184, 3_999_357),
+        (3_057_811, 1_761_935),
+        (4_496_848, 3_998_500),
+    ];
+    for (got, (wx, wy)) in pic.device_corners().iter().zip(want) {
+        assert!(
+            (got.0 - wx).abs() < TOL && (got.1 - wy).abs() < TOL,
+            "corner ({}, {}) EMU is more than 2px from PowerPoint's own              ({wx}, {wy})",
+            got.0,
+            got.1
+        );
+    }
+
+    // Not the authored box any more -- the defect this closes was that it
+    // was exactly that.
+    let corners = pic.device_corners();
+    let xs = corners.iter().map(|c| c.0).collect::<std::collections::BTreeSet<_>>();
+    let ys = corners.iter().map(|c| c.1).collect::<std::collections::BTreeSet<_>>();
+    assert!(
+        xs.len() > 2 && ys.len() > 2,
+        "a projected quad, not an axis-aligned rectangle (which would show          2 distinct x and 2 distinct y across four corners)"
+    );
+
+    // Real, non-blank PNG bytes through the actual render entry point.
+    let png_bytes = render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let (w, h, _pixels) = decode_png(&png_bytes);
+    assert_eq!((w, h), (907, 605), "96 DPI of this deck's own sldSz");
+}
+
+/// **A picture under a `perspective*` camera keeps its flat rendering**, on
+/// purpose, because that camera is genuinely not affine and this engine's
+/// shape transform (`xenon_layout::affine::Affine2Fx`) is.
+///
+/// `Test_Examples/pptx/lo_oox_Scene3d_cropped_image.pptx` authors
+/// `a:camera prst="perspectiveContrastingRightFacing" fov="7200000"`. The
+/// same 16-mark probe that measured the isometric camera above, run on this
+/// fixture's exact box and exact camera, fits:
+///
+/// | export scale | best affine | best homography |
+/// |--------------|-------------|-----------------|
+/// | 1x           | 10.423 px   | 0.134 px        |
+/// | 2x           | 10.410 px   | 0.083 px        |
+/// | 4x           | 10.383 px   | 0.103 px        |
+///
+/// The affine residual does not shrink with resolution -- it is the map,
+/// not the measurement -- while the projective one falls to the noise
+/// floor. So the best affine available would put the picture's corners up
+/// to 12.4 px from where PowerPoint puts them, and there is no honest
+/// parallelogram to paint. Leaving the shape flat is the disclosed choice;
+/// this test exists so that choice fails loudly if someone later widens
+/// `scene3d_camera_rotation`'s preset scope without doing the projective
+/// work first.
+#[test]
+fn real_world_scene3d_perspective_camera_is_declined_and_stays_flat() {
+    let Some(bytes) = test_examples_pptx_or_skip("lo_oox_Scene3d_cropped_image.pptx") else {
+        return;
+    };
+    let package = open_package(&bytes);
+    let names = slide_part_names(&package);
+    let slide1 = &names[0];
+    let pic_id = ObjectId::derive_shape(slide1, 3);
+
+    let scene = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
+    let pic = scene
+        .scene
+        .shapes
+        .iter()
+        .find(|s| s.id == pic_id)
+        .expect("Picture 2 must resolve");
+
+    // The authored box, untouched: off (1318545, 1776940), ext
+    // (3158943, 1019478).
+    assert_eq!(
+        pic.device_corners(),
+        [
+            (1_318_545, 1_776_940),
+            (1_318_545 + 3_158_943, 1_776_940),
+            (1_318_545, 1_776_940 + 1_019_478),
+            (1_318_545 + 3_158_943, 1_776_940 + 1_019_478),
+        ],
+        "a perspective camera must leave the box exactly as authored"
+    );
+}

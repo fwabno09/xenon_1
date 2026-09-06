@@ -1007,6 +1007,43 @@ pub fn resolve_slide_scene_with_theme(
         scene.shapes.retain(|s| !hidden.contains(&s.id));
     }
 
+    // `p:spPr/a:scene3d/a:camera`'s own `a:rot` on a picture
+    // (`crate::shape_kind::slide_scene3d_camera_rotations`, which owns the
+    // disclosed scope and the measured reasons for it): fold the camera's
+    // projection into that shape's resolved transform, so every consumer
+    // of `ResolvedShape::device_corners` -- the image, its outline, its
+    // shadow, its bounding box -- follows the projected quad without any
+    // of them learning what a camera is.
+    //
+    // Deliberately applied here rather than inside `xenon-layout`'s
+    // resolver: the camera lives in the `p:spPr` unknown bag and this
+    // crate owns the raw-span scanners that read it, and a camera outside
+    // the modelled scope has to leave the resolved scene bit-for-bit as
+    // the resolver built it -- which is exactly what an empty list here
+    // does.
+    for (id, (lat, lon, rev)) in crate::shape_kind::slide_scene3d_camera_rotations(&lifted.tree) {
+        let Some(shape) = scene.shapes.iter_mut().find(|s| s.id == id) else {
+            continue;
+        };
+        if let Some(camera) = xenon_layout::affine::scene3d_camera_transform(
+            shape.local_off.0,
+            shape.local_off.1,
+            shape.local_ext.0,
+            shape.local_ext.1,
+            lat,
+            lon,
+            rev,
+        ) {
+            // The camera acts in the shape's own unrotated local frame and
+            // whatever is already in `transform` (the shape's `a:xfrm@rot`,
+            // every ancestor group) acts on its result -- measured, not
+            // assumed: the corpus camera under an added 30-degree
+            // `a:xfrm@rot` fits `R2d(30 deg) . N_camera` to five decimals
+            // and the opposite order not at all.
+            shape.transform = shape.transform.compose(&camera);
+        }
+    }
+
     let theme_name = master_name
         .as_deref()
         .and_then(|master| find_rel_target(&package, master, THEME_REL_SUFFIX));
