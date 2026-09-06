@@ -717,9 +717,13 @@ pub struct SlideSceneWithFills {
     /// [`Self::background_image`] itself is `None`.
     /// [`render_slide_png_with_theme`]/[`render_slide_jpeg_with_theme`]
     /// pass it through to [`xenon_raster::render::bg_fill_rect_quad`],
-    /// which shrinks the full-canvas quad the image stretches into by
-    /// this rect's own four percentages, leaving the outer margin showing
-    /// [`Self::background`]'s own solid fill underneath.
+    /// which *resizes* the full-canvas quad the image stretches into by
+    /// this rect's own four percentages. A positive inset shrinks it,
+    /// leaving the outer margin showing [`Self::background`]'s own solid
+    /// fill underneath; a negative one grows it past the canvas edge, so
+    /// the image overflows and the canvas crops the overhang instead (that
+    /// function's own doc comment carries the real fixture, and the pixel
+    /// consequence of having floored negatives away).
     pub background_fill_rect: BgFillRect,
     /// [`Self::background_image`]'s own further-resolved *recolor*
     /// detail — ECMA-376 §20.1.8.23's `a:blip/a:duotone`, already fully

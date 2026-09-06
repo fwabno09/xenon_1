@@ -3117,16 +3117,44 @@ fn paint_soft_edge_fill(
 /// inset is a plain fraction of whatever box it insets, no EMU quantity
 /// involved at all).
 ///
-/// Clamped defensively so the result is never a negative- or zero-width/
-/// height rect regardless of what the caller passes (REL-REQ-5): each raw
-/// percentage is first clamped to `[0, 100_000]` (rejecting a negative
-/// value outright, unlike [`ImageCrop`]'s own deliberately-signed decal
-/// insets — `a:fillRect`'s own real-world authored values are never
-/// negative, and ECMA's `ST_Percentage` domain for this element is
-/// `[0, 100_000]`), then `x1`/`y1` is floored at `x0`/`y0` so an
-/// individually-in-range-but-jointly-degenerate pair (`l + r >= 100_000`)
-/// collapses that axis to a single point (a zero-width paint, not an
-/// inverted or panicking one) rather than swapping the quad's own corners.
+/// **A negative inset is real, and it means the image overflows its own
+/// destination.** This function used to clamp each raw percentage to
+/// `[0, 100_000]`, on the stated grounds that `a:fillRect`'s own
+/// real-world authored values are never negative. `Test_Examples/pptx/
+/// poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx` slide1 disproves
+/// that: its entire visible backdrop is a `p:bg/p:bgPr/a:blipFill`
+/// carrying `<a:stretch><a:fillRect l="-18000" r="-18000"/></a:stretch>`,
+/// so real PowerPoint stretches that photo across 136% of the slide
+/// width, centred, and lets the canvas crop the overhang on both sides.
+/// Flooring the two values to `0` painted it edge-to-edge instead -- the
+/// same photo at 73.5% of its correct width, which is exact at the centre
+/// column and progressively wrong toward either edge, and therefore
+/// invisible to any spot check taken near the middle. Measured against
+/// the PowerPoint ground truth: correlating this engine's own column
+/// profile against PowerPoint's peaks at a horizontal factor of **1.360**
+/// (r = 0.992, against r = 0.573 at 1.0), and on the fixture's text-free
+/// photo rows that factor takes blurabs from 10.248 to 0.584.
+///
+/// [`ImageCrop`]'s own `a:srcRect` insets were always deliberately signed,
+/// and `xenon_core::image::fill_rect_as_crop` -- the *shape* blipFill path
+/// for this same `a:fillRect` element -- already handled negatives
+/// correctly. This brings the background path in line with both.
+///
+/// A negative inset puts the quad's own corners outside the canvas, which
+/// is the entire point: [`RasterBackend::fill_quad_image`] maps the image
+/// onto that larger quad and the pixmap clips whatever falls off, so
+/// "PowerPoint crops the overhang" needs no extra clipping step here.
+///
+/// Still clamped defensively so the result is never a negative- or
+/// zero-width/height rect regardless of what the caller passes
+/// (REL-REQ-5): each raw percentage is clamped to `[-100_000, 100_000]`
+/// -- the same ceiling this always had, with the floor moved to its own
+/// mirror image rather than removed, so a garbled attribute still cannot
+/// demand an unboundedly large paint -- and then `x1`/`y1` is floored at
+/// `x0`/`y0` so an individually-in-range-but-jointly-degenerate pair
+/// (`l + r >= 100_000`) collapses that axis to a single point (a
+/// zero-width paint, not an inverted or panicking one) rather than
+/// swapping the quad's own corners.
 /// `xenon_core::theme::bg_blip_fill_fill_rect` already normalizes this
 /// exact degenerate case back to `0`/`0` before it ever reaches here (see
 /// that function's own doc comment) — this is an independent, cheaper
@@ -3135,7 +3163,7 @@ fn bg_fill_rect_quad(w: u32, h: u32, fill_rect: &BgFillRect) -> QuadPath {
     #[allow(clippy::cast_precision_loss)]
     let (w_f32, h_f32) = (w as f32, h as f32);
     #[allow(clippy::cast_precision_loss)]
-    let pct = |v: i32| v.clamp(0, 100_000) as f32 / 100_000.0;
+    let pct = |v: i32| v.clamp(-100_000, 100_000) as f32 / 100_000.0;
     let x0 = w_f32 * pct(fill_rect.l_pct1000);
     let y0 = h_f32 * pct(fill_rect.t_pct1000);
     let x1 = (w_f32 * (1.0 - pct(fill_rect.r_pct1000))).max(x0);
@@ -5223,6 +5251,73 @@ mod tests {
             flip_v: false,
         }
     }
+
+    /// `a:fillRect l="-18000" r="-18000"` -- the real
+    /// `poi_ae.ac.uaeu.faculty_nafaachbili_GeomLec1.pptx` slide1
+    /// background -- must place the destination quad *outside* the canvas
+    /// on both sides: 136% of the canvas width, centred, so the image
+    /// stretches across all of it and the pixmap crops the overhang.
+    /// Flooring those two values to `0` gave the plain full canvas
+    /// instead, i.e. the same photo at 73.5% of its correct width.
+    #[test]
+    fn bg_fill_rect_quad_lets_a_negative_inset_overflow_the_canvas() {
+        let quad = bg_fill_rect_quad(
+            960,
+            720,
+            &BgFillRect {
+                l_pct1000: -18_000,
+                t_pct1000: 0,
+                r_pct1000: -18_000,
+                b_pct1000: 0,
+            },
+        );
+        let [(x0, y0), _, (x1, y1), _] = quad.corners;
+        assert!((x0 - -172.8).abs() < 0.01, "left edge is off-canvas: {x0}");
+        assert!((x1 - 1132.8).abs() < 0.01, "right edge is off-canvas: {x1}");
+        assert!(
+            ((x1 - x0) - 1305.6).abs() < 0.01,
+            "and the span is 1.36x the canvas: {}",
+            x1 - x0
+        );
+        assert!(
+            (y0 - 0.0).abs() < 0.01 && (y1 - 720.0).abs() < 0.01,
+            "the unauthored vertical axis is untouched: {y0}..{y1}"
+        );
+    }
+
+    /// Both defensive properties survive the widened clamp: a jointly
+    /// degenerate *positive* pair still collapses its axis to a single
+    /// point rather than inverting the quad, and an absurd negative is
+    /// still bounded rather than demanding an unboundedly large paint.
+    #[test]
+    fn bg_fill_rect_quad_still_bounds_a_negative_and_never_inverts() {
+        let degenerate = bg_fill_rect_quad(
+            100,
+            100,
+            &BgFillRect {
+                l_pct1000: 60_000,
+                t_pct1000: 0,
+                r_pct1000: 60_000,
+                b_pct1000: 0,
+            },
+        );
+        let [(x0, _), _, (x1, _), _] = degenerate.corners;
+        assert!(x1 >= x0, "never inverted: {x0}..{x1}");
+        let extreme = bg_fill_rect_quad(
+            100,
+            100,
+            &BgFillRect {
+                l_pct1000: -9_999_999,
+                t_pct1000: 0,
+                r_pct1000: 0,
+                b_pct1000: 0,
+            },
+        );
+        let [(x0, _), _, (x1, _), _] = extreme.corners;
+        assert!((x0 - -100.0).abs() < 0.01, "bounded at -100%: {x0}");
+        assert!((x1 - 100.0).abs() < 0.01, "right edge unaffected: {x1}");
+    }
+
 
     #[test]
     fn renders_a_valid_png_with_correct_dimensions() {
