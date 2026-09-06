@@ -150,7 +150,8 @@ use crate::theme::{
     color_transform_ops_from_children, default_text_style_color, lst_style_level_outer_shadow,
     master_tx_style_outer_shadow, parse_hex_rgb, preset_color_rgb, resolve_lst_style_level_color,
     resolve_master_tx_style_color, resolve_scheme_color_name, resolve_shape_font_ref_color,
-    run_direct_outer_shadow, ClrMap, ColorScheme, FontScheme, ResolvedOuterShadow,
+    run_direct_gradient_mean_color, run_direct_outer_shadow, ClrMap, ColorScheme, FontScheme,
+    ResolvedOuterShadow,
 };
 
 /// ECMA's own `a:rPr@sz` terminal default (`spec01.tex`'s `a:rPr` table:
@@ -4122,16 +4123,42 @@ fn resolve_paragraph_text_runs(
             // [`placeholder_lst_style_color`]); (3) the hardcoded terminal
             // default, unchanged.
             let color_spec = run.r_pr.as_ref().and_then(|p| p.color.as_ref());
-            let color = resolve_run_color_with_para_default(
-                color_spec,
-                para_def_rpr_text(para),
-                slide_tree,
-                &shape.unknown,
-                clr_map,
-                scheme,
-            )
-            .or(placeholder_color)
-            .unwrap_or(DEFAULT_TEXT_COLOR);
+            // Tier 1's own other half: a run's `a:rPr/a:gradFill` (a
+            // gradient TEXT fill) sits in the same `EG_FillProperties`
+            // choice slot `color_spec`'s `a:solidFill` does -- a run has
+            // one or the other, never both -- so it belongs at exactly the
+            // same tier, ahead of this paragraph's own `a:defRPr` and the
+            // placeholder chain, not behind them. Guarded on
+            // `color_spec.is_none()` anyway: a malformed run authoring
+            // both keeps the lifted `a:solidFill` this engine already
+            // honored, rather than silently changing which one wins.
+            //
+            // The gradient is collapsed to one flat color
+            // ([`run_direct_gradient_mean_color`], whose doc comment
+            // carries the fixture, the arithmetic and the backend
+            // limitation behind the approximation) -- an approximation of
+            // a gradient, replacing a fabricated black that approximated
+            // nothing.
+            let run_grad_color = match color_spec {
+                Some(_) => None,
+                None => run
+                    .r_pr
+                    .as_ref()
+                    .and_then(|p| run_direct_gradient_mean_color(&p.unknown, clr_map, scheme)),
+            };
+            let color = run_grad_color
+                .or_else(|| {
+                    resolve_run_color_with_para_default(
+                        color_spec,
+                        para_def_rpr_text(para),
+                        slide_tree,
+                        &shape.unknown,
+                        clr_map,
+                        scheme,
+                    )
+                })
+                .or(placeholder_color)
+                .unwrap_or(DEFAULT_TEXT_COLOR);
             // [`ResolvedTextRun::shadow`]'s own three-tier chain: (1) this
             // run's own direct `a:rPr/a:effectLst`
             // ([`run_direct_outer_shadow`], reading straight off the run's
