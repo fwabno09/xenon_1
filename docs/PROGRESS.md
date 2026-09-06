@@ -4,6 +4,91 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **PowerPoint eases a TWO-COLOUR gradient, and only a two-colour one**
+  (branch `fidelity/grad-ramp-r3`, worktree off `land/unified` @ `cc5d23b`).
+  Closes the residual `6cde26f` sized and deliberately left: the trio
+  `poi_45545_Comment` / `poi_45541_Header` / `poi_45541_Footer` share one
+  whole-slide `a:gradFill` whose two stop colours were already exact while
+  the ramp between them bowed away from PowerPoint by up to 18/255.
+  Trio blur **10.3944 -> 7.7885** (Footer 10.4018 -> 7.7953); the ramp itself,
+  measured on a content-free column, **max 18.00 / rms 6.03 -> max 2.00 /
+  rms 0.53**.
+
+  **The prior fix was real and is untouched.** `fb91016` ("PowerPoint
+  interpolates gradient stops in sRGB, not linear light") is already on
+  `land/unified`, and it is right: re-measured here on
+  `lo_oox_Scene3d_pureImage`'s four-stop background, a straight gamma-sRGB
+  lerp reproduces PowerPoint's own export to max **0.76 / 1.18 / 1.26** per
+  segment. It simply does not explain the trio -- it moved them only
+  10.447 -> 10.394.
+
+  **What actually decides it, measured on fifteen fresh PowerPoint COM
+  probe slides** (`scratchpad/dg/gradprobe*.py`; full-bleed gradient
+  rectangles, so every exported pixel row is one gradient sample at a known
+  `pos`):
+
+  | authored gradient | PowerPoint's ramp | a plain gamma lerp misses by |
+  |---|---|---|
+  | 2 opaque stops at pos 0 and 100000 | **eased, in linear light** | up to 60.03 |
+  | the same ramp + a stop at 50000 | straight gamma lerp | 0.90 |
+  | 2 stops at pos 25000 / 75000 | straight gamma lerp | 0.85 |
+  | 2 stops, one at `a:alpha` 75% | straight gamma lerp | 1.92 |
+  | 4 stops (`Scene3d_pureImage`) | straight gamma lerp | 0.76 / 1.18 / 1.26 |
+
+  Adding one interior stop switches the easing off; so does any
+  transparency on a stop. The ease is independent of angle (0, 45, 90
+  probed), of shape extent, of `rotWithShape`/`<a:tileRect/>`, and of how a
+  stop colour is spelled -- a stop written `bg1` + the legacy
+  `<a:gamma/><a:shade/><a:invGamma/>` triple and the plain `srgbClr` it
+  resolves to render **pixel-identical**.
+
+  **Linear light is what makes it one curve.** Recovering the implied
+  interpolation fraction from two probes sharing no colours
+  (`0066CC`->`002F5E`, `000000`->`FFFFFF`) gives curves agreeing to max
+  **0.021** read in linear light, and disagreeing by **0.36** read in gamma
+  space. The curve is a Gaussian-integral ("sigma bell") S-curve,
+  `s = 0.25253`, shipped as a 65-entry Q16.16 table (`two_stop_ease_fx`).
+  Against PowerPoint's own pixels, including three colour pairs that took
+  no part in the fit: max **1.62** (`0066CC`), **2.35** (`202020`), **3.03**
+  (`4472C4`->`FFFFFF`), **8.80** (black/white, where recovering a
+  linear-light fraction from an 8-bit export is most sensitive).
+
+  **Alpha does not take the ease** -- measured, not assumed
+  (`gradprobe3.pptx` fades a colour to transparent over white, so the
+  export reads the alpha ramp back directly): PowerPoint's alpha is linear
+  in `pos` to within 0.005 while its colour over the same span is eased.
+
+  **An earlier cosine fit was correctly rejected as a one-fixture
+  overfit.** It reproduces here exactly (max 2.58 on the trio) and is
+  falsified by the black-to-white probe (max 20.73). Two probes, not one,
+  are what pin the curve.
+
+  Also corrected: `densify_midpoint_matches_the_gradient_worked_example`
+  pinned spec05.tex's `4472C4`/`FFFFFF` midpoint to the gamma average
+  `A2B9E2`, reasoned from the spec's prose rather than an export. That
+  exact gradient is `gradprobe2.pptx`'s third slide and PowerPoint draws
+  **`BFC8E4`** there, so the test now follows the export. The spec's
+  arithmetic still governs every three-or-more-stop gradient.
+
+  Corpus A/B, 262 with-GT fixtures, blur vs PowerPoint: **4 render
+  differently at all** (the other 258 are byte-identical), **4
+  better, 0 worse**; mean 1.2757 -> 1.2451. Every mover named:
+  `poi_45545_Comment` and `poi_45541_Header` 10.3944 -> 7.7885,
+  `poi_45541_Footer` 10.4018 -> 7.7953, `lo_sd_tdf125551` 9.8480 ->
+  9.6485. `lo_oox_Scene3d_pureImage` (2.9289) and
+  `lo_oox_gradient-multistep-transparency` (0.2550) are byte-for-byte
+  unmoved, as multi-stop gradients must be, and so is
+  `poi_smartart-simple`, whose diagram gradient carries a translucent
+  stop. Suites: `cargo test --release --tests --no-fail-fast` 2873 pass,
+  **0 fail**, `SKIPPED:` 0 (`render_e2e`, `edit_e2e` and
+  `render_bg_image_e2e` all ran) -- the 6 failures this lane's brief
+  anticipated are already fixed on `land/unified`.
+
+  **Still open on the trio** (~60% of what is left, and not a gradient
+  problem): their title glyphs carry too much ink against PowerPoint's,
+  and LibreOffice renders these slides closer than we do (blur 6.48 vs our
+  9.06 at `lo_compare`'s sigma). That is the text/shadow lane, not this one.
+
 - **Chart-own picture background fill** (branch
   `fixdrive/worst04-chartpicturebg`, isolated worktree off
   `fidelity-drive/integration` @ `3c37e4c`): closes the exact gap that

@@ -644,6 +644,106 @@ pub fn lerp_srgb8_gamma(a: (u8, u8, u8), b: (u8, u8, u8), t_fx: i64) -> (u8, u8,
     (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
 }
 
+/// Interpolate two sRGB8 colors at `t_fx` **in linear light** -- decode
+/// both endpoints with [`linearize_fx`], lerp, re-encode with
+/// [`delinearize_fx`]. `t_fx = 0` returns `a` exactly and `t_fx = FX_ONE`
+/// returns `b` exactly (both endpoints round-trip losslessly).
+///
+/// This is [`lerp_srgb8_gamma`]'s sibling, reached **only** on
+/// PowerPoint's two-colour gradient path -- see [`two_stop_ease_fx`] for
+/// the measurement that says which gradients take which path. Every
+/// gradient with three or more stops still interpolates in gamma space.
+#[must_use]
+pub fn lerp_srgb8_linear_light(a: (u8, u8, u8), b: (u8, u8, u8), t_fx: i64) -> (u8, u8, u8) {
+    let t_fx = clamp_fx(t_fx);
+    let mix = |ca: u8, cb: u8| -> u8 {
+        let lin_a = linearize_fx(gamma8_to_fx(i64::from(ca)));
+        let lin_b = linearize_fx(gamma8_to_fx(i64::from(cb)));
+        let mixed = round_emu(
+            i128::from(lin_a) * i128::from(FX_ONE - t_fx) + i128::from(lin_b) * i128::from(t_fx),
+            i128::from(FX_ONE),
+        );
+        fx_to_gamma8(delinearize_fx(clamp_fx(mixed)))
+    };
+    (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
+}
+
+/// PowerPoint's own two-colour-gradient ease, as a 65-entry Q16.16 table
+/// sampled from the Gaussian-integral ("sigma bell") S-curve
+/// `erf((t - 0.5) / (s * sqrt(2)))` renormalised to hit exactly 0 and 1 at
+/// the ends, `s = 0.25253`. Generated offline by
+/// `scratchpad/dg/fit_sigma.py`, so nothing here needs floating point at
+/// runtime -- the same posture [`LINEARIZE_LUT`] already takes.
+const TWO_STOP_EASE_LUT: [i64; 65] = [
+    0, 254, 541, 862, 1221, 1620, 2063, 2553, 3091, 3682, 4326, 5028, 5788, 6608, 7490, 8436, 9444,
+    10517, 11653, 12851, 14111, 15429, 16805, 18234, 19713, 21238, 22805, 24408, 26042, 27701,
+    29379, 31070, 32768, 34466, 36157, 37835, 39494, 41128, 42731, 44298, 45823, 47302, 48731,
+    50107, 51425, 52685, 53883, 55019, 56092, 57100, 58046, 58928, 59748, 60508, 61210, 61854,
+    62445, 62983, 63473, 63916, 64315, 64674, 64995, 65282, 65536,
+];
+
+/// Ease a gradient parameter the way real PowerPoint eases a **two-colour
+/// gradient** -- one authored with exactly two stops spanning the full
+/// `[0, 100000]` range. `t_fx` and the result are Q16.16 in
+/// `[0, FX_ONE]`; `0` and `FX_ONE` map to themselves exactly.
+///
+/// **This is not a general property of gradients, and the distinction is
+/// measured rather than assumed.** Real PowerPoint 16.0, COM-exported
+/// probe decks (`scratchpad/dg/gradprobe.py`, `gradprobe2.py` -- twelve
+/// full-bleed gradient rectangles, so every pixel row of the export is one
+/// gradient sample at a known `pos`):
+///
+/// | authored gradient | PowerPoint's ramp | err of a plain gamma lerp |
+/// |---|---|---|
+/// | 2 stops, pos 0 and 100000 | eased, in **linear light** | up to 60.03 |
+/// | the same ramp + a stop at 50000 | straight gamma lerp | 0.90 |
+/// | 2 stops, pos 25000 / 75000 | straight gamma lerp | 0.85 |
+/// | 4 stops (`lo_oox_Scene3d_pureImage`) | straight gamma lerp | 0.76 / 1.18 / 1.26 |
+///
+/// So [`lerp_srgb8_gamma`] remains exactly right for every gradient with
+/// three or more stops, and for two stops that do not span the full range
+/// -- the result `fb91016` landed, re-verified here and left undisturbed.
+/// The two-colour case is a separate PowerPoint code path, and it is why
+/// `poi_45545_Comment`'s whole-slide background bowed away from PowerPoint
+/// by up to 18/255 while both of its stop colours resolved exactly.
+///
+/// **Linear light is what makes it a single curve.** Recovering the
+/// implied interpolation fraction from two probes sharing no colours
+/// (`0066CC`->`002F5E` and `000000`->`FFFFFF`) gives curves agreeing to
+/// **max 0.021** when the fraction is read in linear light, and
+/// disagreeing by **0.36** read in gamma space.
+///
+/// **Accuracy**, 8-bit vs PowerPoint's own export over six full-span
+/// two-stop probes -- three of which (`FF0000`->`00FF00`,
+/// `202020`->`E0E0E0`, `4472C4`->`FFFFFF`) took no part in fitting `s`:
+///
+/// | probe | this ease | plain gamma lerp |
+/// |---|---|---|
+/// | `0066CC`->`002F5E` | max 1.62 | max 17.83 |
+/// | `202020`->`E0E0E0` | max 2.35 | max 39.87 |
+/// | `4472C4`->`FFFFFF` | max 3.03 | max 35.10 |
+/// | `000000`->`FFFFFF` | max 8.80 | max 60.03 |
+///
+/// The black/white extremes keep the largest residual because recovering a
+/// linear-light fraction from an 8-bit export is most sensitive there, not
+/// because the curve bends differently.
+#[must_use]
+pub fn two_stop_ease_fx(t_fx: i64) -> i64 {
+    let t_fx = clamp_fx(t_fx);
+    // 64 equal intervals over [0, FX_ONE]: pick the bracketing pair and
+    // interpolate linearly with the remainder. Exact at both ends, and
+    // monotone throughout because the table itself is monotone.
+    let scaled = t_fx * 64;
+    let idx = (scaled / FX_ONE) as usize;
+    if idx >= 64 {
+        return TWO_STOP_EASE_LUT[64];
+    }
+    let frac = scaled % FX_ONE;
+    let lo = TWO_STOP_EASE_LUT[idx];
+    let hi = TWO_STOP_EASE_LUT[idx + 1];
+    lo + round_emu(i128::from(hi - lo) * i128::from(frac), i128::from(FX_ONE))
+}
+
 /// One gradient color stop after resolution: `a:gs@pos` (`ST_Percentage`,
 /// Pct1000, `0..=100000` in a conformant document) plus its own resolved
 /// color. Resolving *which* base color a stop's `schemeClr`/`srgbClr`/
@@ -868,12 +968,55 @@ fn sample_gradient_at(stops: &[ResolvedGradientStop], pos: u32) -> ResolvedGradi
         };
     }
     let span = i128::from(b.pos - a.pos);
-    let t_fx = round_emu(i128::from(pos - a.pos) * i128::from(FX_ONE), span);
-    let (r, g, bl) = lerp_srgb8_gamma(
-        (a.color.r, a.color.g, a.color.b),
-        (b.color.r, b.color.g, b.color.b),
-        t_fx,
-    );
+    let t_raw = round_emu(i128::from(pos - a.pos) * i128::from(FX_ONE), span);
+    // A gradient authored as exactly two FULLY OPAQUE stops spanning the
+    // full range takes PowerPoint's own two-colour path: the parameter is
+    // eased and the colours interpolate in linear light. Everything else
+    // -- three or more stops, two stops that do not span the range, or a
+    // stop carrying any transparency -- is the straight gamma-space lerp,
+    // which is what PowerPoint measurably does. See `two_stop_ease_fx`.
+    //
+    // The opacity condition is measured, not defensive: `gradprobe4.pptx`
+    // draws one gradient three ways over white. Opaque `01C3CC`->`7D2AE7`
+    // is eased (eased max 8.47 vs a gamma lerp's 30.06); the same colours
+    // with `a:alpha val="75000"` on the far stop are NOT (gamma max 1.92
+    // vs an eased 28.05), and neither are they with `rotWithShape="1"`,
+    // an `<a:tileRect/>` and `ang="2700000"` added. A translucent stop is
+    // enough to put PowerPoint back on its general path. Two stops that
+    // are equally translucent are untested, and fall here to the general
+    // path -- the conservative side, since that is what shipped before.
+    let two_colour = stops.len() == 2
+        && first.pos == 0
+        && last.pos == 100_000
+        && first.color.a == 255
+        && last.color.a == 255;
+    let t_fx = if two_colour {
+        two_stop_ease_fx(t_raw)
+    } else {
+        t_raw
+    };
+    let (r, g, bl) = if two_colour {
+        lerp_srgb8_linear_light(
+            (a.color.r, a.color.g, a.color.b),
+            (b.color.r, b.color.g, b.color.b),
+            t_fx,
+        )
+    } else {
+        lerp_srgb8_gamma(
+            (a.color.r, a.color.g, a.color.b),
+            (b.color.r, b.color.g, b.color.b),
+            t_fx,
+        )
+    };
+    // Alpha does NOT take the ease, on any path -- measured, not assumed.
+    // `scratchpad/dg/gradprobe3.pptx` fades a solid colour from opaque to
+    // transparent over an opaque white backdrop, so its export reads the
+    // alpha ramp back directly; PowerPoint's own alpha comes out linear in
+    // `pos` to within 0.005 across the whole ramp (0.8745 vs 0.8743 at
+    // t=0.126, 0.4980 vs 0.4993 at the midpoint) while its colour over the
+    // same span is eased. So alpha keeps the plain position-space form
+    // this function has always used, and stays linear percent -- only the
+    // RGB channels go through the linear-light space.
     let alpha = round_emu(
         i128::from(a.color.a) * i128::from(b.pos - pos)
             + i128::from(b.color.a) * i128::from(pos - a.pos),
@@ -1335,6 +1478,166 @@ mod tests {
         assert_eq!(prev, (255, 255, 255));
     }
 
+    // ------------------------------------------------- two-colour ramps
+
+    #[test]
+    fn two_stop_ease_pins_its_endpoints_and_stays_monotone() {
+        assert_eq!(two_stop_ease_fx(0), 0);
+        assert_eq!(two_stop_ease_fx(FX_ONE), FX_ONE);
+        assert_eq!(two_stop_ease_fx(-5), 0);
+        assert_eq!(two_stop_ease_fx(FX_ONE + 5), FX_ONE);
+        let mut prev = 0;
+        for i in 0..=512 {
+            let e = two_stop_ease_fx(round_emu(i128::from(i) * i128::from(FX_ONE), 512));
+            assert!(e >= prev, "step {i}: {e} regressed from {prev}");
+            assert!((0..=FX_ONE).contains(&e), "step {i}: {e} out of range");
+            prev = e;
+        }
+    }
+
+    /// PowerPoint's own two-colour ramps, sampled straight off COM exports
+    /// of `scratchpad/dg/gradprobe.pptx` -- full-bleed rectangles filled
+    /// with a two-stop `a:gradFill` at `pos` 0 and 100000, so every pixel
+    /// row of the 720-row export is one gradient sample at a known `pos`.
+    /// The expected colours are **PowerPoint's own exported pixels**, not
+    /// this engine's output and not LibreOffice's.
+    ///
+    /// A straight gamma-space lerp -- which is exactly right for every
+    /// gradient with three or more stops -- misses these by up to 17.8
+    /// (`0066CC`->`002F5E`) and 60.0 (`000000`->`FFFFFF`). Closing that
+    /// gap is the whole point of [`two_stop_ease_fx`]. Tolerance 3/255
+    /// covers the ease's own fit residual plus the half-row sampling error
+    /// in reading a ramp off a raster.
+    #[test]
+    fn two_colour_gradient_matches_real_powerpoints_own_ramp() {
+        let cases: [((u8, u8, u8), (u8, u8, u8), [(u32, (u8, u8, u8)); 7]); 2] = [
+            (
+                (0x00, 0x66, 0xCC),
+                (0x00, 0x2F, 0x5E),
+                [
+                    (12_569, (0, 100, 200)),
+                    (25_069, (0, 96, 193)),
+                    (37_569, (0, 90, 180)),
+                    (50_069, (0, 81, 161)),
+                    (62_569, (0, 69, 138)),
+                    (75_069, (0, 59, 118)),
+                    (87_569, (0, 51, 103)),
+                ],
+            ),
+            (
+                (0x00, 0x00, 0x00),
+                (0xFF, 0xFF, 0xFF),
+                [
+                    (12_569, (63, 63, 63)),
+                    (25_069, (105, 105, 105)),
+                    (37_569, (147, 147, 147)),
+                    (50_069, (186, 186, 186)),
+                    (62_569, (217, 217, 217)),
+                    (75_069, (238, 238, 238)),
+                    (87_569, (250, 250, 250)),
+                ],
+            ),
+        ];
+        for (a, b, samples) in cases {
+            for (pos, want) in samples {
+                let t_fx = round_emu(i128::from(pos) * i128::from(FX_ONE), 100_000);
+                let got = lerp_srgb8_linear_light(a, b, two_stop_ease_fx(t_fx));
+                let off = |x: u8, y: u8| (i32::from(x) - i32::from(y)).abs();
+                assert!(
+                    off(got.0, want.0) <= 3 && off(got.1, want.1) <= 3 && off(got.2, want.2) <= 3,
+                    "pos {pos}: got {got:?}, PowerPoint drew {want:?}"
+                );
+            }
+        }
+    }
+
+    /// The ease is confined to the two-colour path. Adding a third stop --
+    /// even one sitting exactly on the straight gamma line -- is a
+    /// gradient real PowerPoint renders as a plain gamma lerp (measured at
+    /// max 0.90/255 on `gradprobe.pptx`'s own fourth slide), so the
+    /// midpoint must land back on the gamma average.
+    #[test]
+    fn a_third_stop_turns_the_ease_off() {
+        let a = stop(0, 0x00, 0x66, 0xCC);
+        let b = stop(100_000, 0x00, 0x2F, 0x5E);
+        let mid = stop(50_000, 0x00, 0x4B, 0x95);
+
+        let two = densify_gradient_stops(&[a, b], 4);
+        let three = densify_gradient_stops(&[a, mid, b], 4);
+        let at = |v: &[ResolvedGradientStop], pos: u32| {
+            v.iter().find(|s| s.pos == pos).expect("sample").color
+        };
+
+        // Three stops: the plain gamma average, which is `mid` itself.
+        assert_eq!((at(&three, 50_000).g, at(&three, 50_000).b), (0x4B, 0x95));
+        // Two stops: PowerPoint's own export reads 161 here, well above
+        // the 149 a gamma lerp would give.
+        assert_eq!(at(&two, 50_000).b, 161);
+        // Both endpoints stay exact either way.
+        assert_eq!((at(&two, 0).g, at(&two, 0).b), (0x66, 0xCC));
+        assert_eq!((at(&two, 100_000).g, at(&two, 100_000).b), (0x2F, 0x5E));
+    }
+
+    /// Two stops that do not span the full range are *not* the two-colour
+    /// case: `gradprobe2.pptx`'s fourth slide authors the same colours at
+    /// `pos` 25000/75000 and PowerPoint draws a straight gamma lerp there,
+    /// matched to max 0.85/255.
+    #[test]
+    fn two_inset_stops_are_not_the_two_colour_case() {
+        let dense = densify_gradient_stops(
+            &[stop(25_000, 0x00, 0x66, 0xCC), stop(75_000, 0x00, 0x2F, 0x5E)],
+            4,
+        );
+        let mid = dense.iter().find(|s| s.pos == 50_000).expect("midpoint");
+        // The gamma average of CC and 5E is 0x95; the eased linear-light
+        // value would be 0xA1.
+        assert_eq!((mid.color.g, mid.color.b), (0x4B, 0x95));
+    }
+
+    /// A translucent stop puts PowerPoint back on its general path.
+    /// `scratchpad/dg/gradprobe4.pptx` draws `01C3CC`->`7D2AE7` over white
+    /// three ways: opaque it is eased (eased max 8.47 vs a gamma lerp's
+    /// 30.06); with `a:alpha val="75000"` on the far stop the gamma lerp
+    /// wins instead (max 1.92 vs an eased 28.05), and still does with
+    /// `rotWithShape="1"`, `<a:tileRect/>` and `ang="2700000"` added.
+    ///
+    /// This is the rule that keeps `poi_smartart-simple` -- whose diagram
+    /// shapes author exactly that translucent gradient -- from moving.
+    #[test]
+    fn a_translucent_stop_turns_the_ease_off() {
+        let opaque = [
+            stop(0, 0x01, 0xC3, 0xCC),
+            stop(100_000, 0x7D, 0x2A, 0xE7),
+        ];
+        let mut translucent = opaque;
+        translucent[1].color.a = 191; // a:alpha val="75000"
+
+        let mid_of = |s: &[ResolvedGradientStop]| {
+            densify_gradient_stops(s, 4)
+                .into_iter()
+                .find(|x| x.pos == 50_000)
+                .expect("midpoint")
+                .color
+        };
+        let o = mid_of(&opaque);
+        let t = mid_of(&translucent);
+
+        // Opaque: eased, and PowerPoint's own export of exactly this
+        // gradient reads (91, 144, 218) at the midpoint row. The gamma
+        // average would be (63, 119, 218) -- 28 off on red.
+        for (got, want) in [(o.r, 91u8), (o.g, 144), (o.b, 218)] {
+            assert!(
+                (i32::from(got) - i32::from(want)).abs() <= 3,
+                "opaque midpoint {o:?} should match PowerPoint's (91,144,218)"
+            );
+        }
+        // Translucent: the plain gamma average of 01 and 7D is 0x3F,
+        // of C3 and 2A is 0x77, of CC and E7 is 0xDA.
+        assert_eq!((t.r, t.g, t.b), (0x3F, 0x77, 0xDA));
+        // ...and alpha itself is linear either way (measured, gradprobe3).
+        assert_eq!(t.a, 223);
+    }
+
     // ------------------------------------------------ densify_gradient_stops
 
     fn stop(pos: u32, r: u8, g: u8, b: u8) -> ResolvedGradientStop {
@@ -1355,16 +1658,39 @@ mod tests {
         assert_eq!(dense.last().unwrap().pos, 100_000);
     }
 
+    /// spec05.tex's own gradient worked example -- stops `4472C4` and
+    /// `FFFFFF` -- measured against **real PowerPoint** instead of against
+    /// the spec's prose.
+    ///
+    /// `scratchpad/dg/gradprobe2.pptx`'s third slide is exactly this
+    /// gradient: two stops, `pos` 0 and 100000, `a:lin ang="5400000"`,
+    /// full-bleed. PowerPoint's own COM export reads **`BFC8E4`** at the
+    /// midpoint row, and walks `4472C4` / `597DC7` / `7891CE` / `9CACD8` /
+    /// `BFC8E4` / `DBE0EF` / `EFF1F8` / `FAFBFD` / `FFFFFF` across the
+    /// eighths.
+    ///
+    /// That is the linear-light average (`C0C9E4`), **not** the gamma-space
+    /// average (`A2B9E2`) this test previously pinned. The earlier pin was
+    /// reasoned from the spec's "`A6B9E2`-class" illustration rather than
+    /// from an export, and a two-colour gradient is precisely the case
+    /// where PowerPoint does not use the gamma-space lerp -- see
+    /// [`two_stop_ease_fx`]. A gamma lerp misses this ramp by up to 35/255.
+    /// The spec's own worked example is not wrong about the *arithmetic*;
+    /// it is describing the general stop-interpolation rule, which still
+    /// governs every three-or-more-stop gradient.
     #[test]
-    fn densify_midpoint_matches_the_gradient_worked_example() {
+    fn densify_midpoint_matches_real_powerpoints_worked_example_ramp() {
         let stops = [stop(0, 0x44, 0x72, 0xC4), stop(100_000, 0xFF, 0xFF, 0xFF)];
-        // steps=2 puts one sample exactly at pos=50000, the spec's own
-        // worked-example midpoint -- must match lerp_srgb8_gamma called
-        // directly at t=FX_ONE/2 (the two-stop, single-segment case makes
-        // this an exact cross-check, not just a sanity bound).
+        // steps=2 puts one sample exactly at pos=50000.
         let dense = densify_gradient_stops(&stops, 2);
         assert_eq!(dense[1].pos, 50_000);
-        assert_eq!(hex(dense[1].color), "A2B9E2");
+        assert_eq!(hex(dense[1].color), "C0C9E4");
+        // ...and that is within 1/255 per channel of PowerPoint's own
+        // exported pixel at that row.
+        let pairs: [(u8, u8); 3] = [(0xC0, 0xBF), (0xC9, 0xC8), (0xE4, 0xE4)];
+        for (got, want) in pairs {
+            assert!((i32::from(got) - i32::from(want)).abs() <= 1);
+        }
     }
 
     #[test]
