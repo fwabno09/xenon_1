@@ -139,52 +139,25 @@
 //! tells them apart; `poi_themes.pptx` slide9's unresolvable `p:bgRef`
 //! into a `blipFill` style slot is the second case and is pinned
 //! unchanged in `render_e2e.rs`.
-//!//! **`a:objectDefaults` (SPEC-04 LR-A1 step 4, LR-REQ-21), this run**: a
-//! generic shape's own theme-wide default fill â€” `a:theme/a:objectDefaults/
-//! a:spDef`, ECMA's `CT_ObjectStyleDefaults`' shape-category default
-//! definition â€” now sits between the placeholder chain (step 3,
-//! [`resolve_slide_fills_with_chain`]) and this engine's own hard-coded
-//! fallback (step 5) for the fill/line/effect property category's fill
-//! sub-category: [`resolve_object_defaults_fill`] resolves `a:spDef`'s own
-//! direct `a:spPr/a:solidFill` first ([`object_defaults_direct_fill`]),
-//! falling back to `a:spDef/a:style/a:fillRef`'s style-matrix indirection
-//! ([`object_defaults_style_fill_ref`] + [`fill_style_slot_phclr_ops`],
-//! composed exactly like [`resolve_shape_fill_full`]'s own style-ref
-//! branch) â€” PowerPoint's own built-in themes' real-world convention,
-//! never a bare direct fill. Wired into [`collect_fills_with_chain`] as a
-//! whole-chain-final fallback for **non-placeholder** shapes only (tried
-//! once per such shape, after its own direct/style-ref fill already
-//! failed), so it reaches every real caller through
-//! [`resolve_slide_fills_with_chain`] (`crate::render`'s own fill-
-//! resolution entry point) without that module needing any change of its
-//! own. A shape's own direct-but-unresolved fill (`a:grpFill` aside,
-//! `a:blipFill`/`a:pattFill`/`a:noFill`/an unresolvable `a:gradFill`) still
-//! suppresses this tier exactly as it already suppresses the placeholder
-//! chain ([`shape_has_any_direct_fill`]) â€” an authored, if unresolved,
-//! direct choice must never be overridden by a theme-wide default either.
-//! **A shape with a `p:ph` placeholder link never reaches this tier at
-//! all, even once its own whole slide->layout->master chain (step 3)
-//! resolves nothing** â€” real-file-caught on `Test_Examples/pptx/
-//! lo_sd_tdf89927.pptx` slide1 (a `p:ph type="title"` whose own `p:spPr`
-//! and matching slideLayout/slideMaster placeholders are *all* completely
-//! fill-less): `a:objectDefaults/a:spDef` documents a brand-new *plain*
-//! autoshape's default style, not a placeholder fallback, and applying it
-//! to that shape fabricated a plausible accent color real PowerPoint never
-//! shows (it renders that shape with no fill at all). See
-//! [`collect_fills_with_chain`]'s own doc comment for the full account.
-//! **Purely additive**: every existing theme fixture in this module's own
-//! test suite, and (per a real scan of this project's own `Test_Examples/
-//! pptx` corpus's `theme1.xml` parts) the overwhelming majority of real-
-//! world themes, carry either no `a:objectDefaults` at all or a bare
-//! self-closing `<a:objectDefaults/>` (LibreOffice's own exporter's
-//! convention) â€” [`resolve_object_defaults_fill`] returns `None` for both,
-//! so this tier can only ever turn a previously-`None` fill result into
-//! `Some`, never change one that already resolved. **Scope, deliberately
-//! narrow**: only the fill sub-category (`a:spDef`) is wired; `a:lnDef`
-//! (connector-shape line defaults) and `a:txDef` (text-box body/list-style
-//! defaults), and the no-placeholder-chain [`resolve_slide_fills`]/
-//! [`resolve_shape_fill_full`] entry points, are left for a follow-up
-//! slice.
+//!
+//! **`a:objectDefaults` is not read at all, and that is a measurement.**
+//! ECMA's `CT_ObjectStyleDefaults` (`a:theme/a:objectDefaults/a:spDef`,
+//! `a:txDef`) looks like a fill-inheritance tier, SPEC-04 LR-A1 lists it as
+//! step 4, and this module implemented it as one. PowerPoint does not.
+//! Three decks identical but for their theme's `a:objectDefaults` -- one
+//! `a:spDef` with a direct `solidFill accent1`, one with
+//! `a:style/a:fillRef idx="1" accent1`, one with no `a:objectDefaults` at
+//! all, accent1 set to pure magenta throughout -- export from PowerPoint's
+//! own COM `Slide.Export` with a bare fill-less, style-less shape painted
+//! **white in all three**, on a slide and on a slideLayout alike; a fourth
+//! deck authoring `a:txDef` the same way does the same for a
+//! `<p:cNvSpPr txBox="1"/>` shape. The control shape on every one of those
+//! slides, carrying `p:style/a:fillRef idx="1"` itself, paints magenta.
+//! `a:objectDefaults` is the style PowerPoint gives a shape a user
+//! *inserts*; it takes no part in rendering one already in the file.
+//! [`collect_fills_with_chain`] carries the full account at the point in
+//! the code where the tier used to sit, including the five real corpus
+//! fixtures it was fabricating fills on.
 //!
 //! **Deliberately out of scope, still**: `a:pattFill`/`a:blipFill` shape
 //! fills (only `a:solidFill` is read directly here; `a:gradFill` is
@@ -1625,286 +1598,14 @@ pub fn resolve_shape_fill_full(
     Some(apply_color_transforms((rgb.r, rgb.g, rgb.b), &ops))
 }
 
-/// `a:theme/a:objectDefaults/a:spDef` -- ECMA's `CT_ObjectStyleDefaults`'
-/// shape-category default definition (SPEC-04 LR-A1 step 4, LR-REQ-21).
-/// `a:objectDefaults` is a direct child of the theme root (`a:theme`,
-/// sibling of `a:themeElements`), searched for recursively only because
-/// that is this module's established idiom for "locate a known-unique
-/// element somewhere under this root" ([`bg_solid_fill`]'s identical
-/// `find_first_by_local_name` use for `p:cSld`); `a:spDef` itself is then
-/// read as a strict *direct* child of `a:objectDefaults`
-/// ([`direct_child_by_local_name`]), since `a:lnDef`/`a:txDef` are its
-/// documented siblings, not nested inside it.
-fn object_defaults_sp_def_node(theme_tree: &RawTree) -> Option<usize> {
-    object_defaults_def_node(theme_tree, b"spDef")
-}
-
-/// [`object_defaults_sp_def_node`] generalized over **which**
-/// `CT_ObjectStyleDefaults` child to read: `a:spDef` for shapes,
-/// `a:txDef` for text boxes (`a:lnDef`, the third sibling, has no caller
-/// here yet).
-fn object_defaults_def_node(theme_tree: &RawTree, def_local: &[u8]) -> Option<usize> {
-    let root = theme_tree.root_index();
-    let object_defaults = find_first_by_local_name(theme_tree, root, b"objectDefaults")?;
-    direct_child_by_local_name(theme_tree, object_defaults, def_local)
-}
-
-/// Which `a:objectDefaults` child governs a shape: ECMA-376
-/// §20.1.6.7 `CT_ObjectStyleDefaults` defines `a:spDef` as the default
-/// for **shapes**, `a:txDef` for **text boxes**, and `a:lnDef` for lines.
-/// A `p:sp` carrying `<p:cNvSpPr txBox="1"/>` is a text box and therefore
-/// takes `a:txDef`, never `a:spDef`.
-///
-/// **Real, pixel-verified bug this distinction closes**:
-/// `Test_Examples/pptx/poi_bug65228.pptx`'s `slideMaster1.xml` holds
-/// "TextBox 24" (`p:cNvPr id="8"`), the copyright footer -- a
-/// `<p:cNvSpPr txBox="1"/>` with **no fill element and no `p:style`**, so
-/// it reaches LR-A1 step 4. That deck's own theme authors **both**
-/// `<a:spDef><a:spPr><a:solidFill><a:srgbClr val="000000"/>` and
-/// `<a:txDef><a:spPr><a:noFill/>`. Reading `spDef` for it painted a solid
-/// black band -- measured at 20335 near-black px spanning
-/// `x 1442..2400, y 1369..1395`, whose EMU box
-/// (`off(13733929,13044251) ext(9126071,246221)`) matches that shape's
-/// own authored `a:xfrm` exactly -- where the real PowerPoint export is
-/// plain white with (64,64,64) text. Real PowerPoint paints **zero**
-/// black pixels anywhere on that slide.
-fn object_defaults_def_local_for(is_text_box: bool) -> &'static [u8] {
-    if is_text_box {
-        b"txDef"
-    } else {
-        b"spDef"
-    }
-}
-
-/// Whether a shape's own `p:nvSpPr/p:cNvSpPr` carries `@txBox="1"` --
-/// i.e. whether ECMA considers this `p:sp` a **text box** rather than a
-/// shape, which decides between `a:txDef` and `a:spDef`
-/// ([`object_defaults_def_local_for`]).
-///
-/// `p:nvSpPr` is not in the P0 typed subset of `p:sp`
-/// (`xenon_model::tree::Shape`'s own doc comment lists it as a preserved
-/// unmodeled child), so it is read here straight off the shape's bag with
-/// the same nested [`find_tag_start`]/[`extract_own_attr`] text-scan
-/// idiom [`shape_style_fill_ref`] already uses for `p:style` -- no model
-/// change needed. `@txBox` is an ECMA `xsd:boolean`, so `"1"`/`"true"`
-/// both count and anything else (including an absent attribute) is
-/// "not a text box", the same strict lexical reading
-/// `crate::text`'s own `para_def_rpr_bool` applies.
-#[must_use]
-pub fn shape_is_text_box(shape_bag: &UnknownBag) -> bool {
-    let Some(nv_bytes) = shape_bag
-        .entries()
-        .iter()
-        .find(|e| element_local_name(&e.bytes) == Some(b"nvSpPr".as_slice()))
-        .map(|e| e.bytes.as_slice())
-    else {
-        return false;
-    };
-    let Ok(text) = std::str::from_utf8(nv_bytes) else {
-        return false;
-    };
-    let Some(c_nv_sp_pr) = find_tag_start(text, "cNvSpPr") else {
-        return false;
-    };
-    matches!(
-        extract_own_attr(text, c_nv_sp_pr, "txBox").as_deref(),
-        Some("1" | "true")
-    )
-}
-
-/// [`object_defaults_sp_def_node`]'s own `a:spPr`'s **direct** `a:solidFill`
-/// child (LR-A1 step 4's most literal reading: an authored default color,
-/// not a style-matrix indirection) -- [`shape_solid_fill`]'s objectDefaults-
-/// level sibling, same "one recognized color child, plus its own transform
-/// ops" extraction ([`color_ref_in`]) via the node's own exact byte span
-/// (this module already has a parsed [`RawTree`] here, unlike the shape-
-/// side `UnknownBag` byte-scan case [`shape_solid_fill`] itself needs).
-#[must_use]
-fn object_defaults_direct_fill(theme_tree: &RawTree) -> Option<FillRef> {
-    object_defaults_direct_fill_in(theme_tree, b"spDef")
-}
-
-/// [`object_defaults_direct_fill`] over an explicit `a:spDef`/`a:txDef`
-/// choice ([`object_defaults_def_local_for`]).
-#[must_use]
-fn object_defaults_direct_fill_in(theme_tree: &RawTree, def_local: &[u8]) -> Option<FillRef> {
-    let def = object_defaults_def_node(theme_tree, def_local)?;
-    let sp_pr = direct_child_by_local_name(theme_tree, def, b"spPr")?;
-    let solid_fill = direct_child_by_local_name(theme_tree, sp_pr, b"solidFill")?;
-    let text = std::str::from_utf8(theme_tree.bytes(theme_tree.node(solid_fill).span)).ok()?;
-    color_ref_in(text)
-}
-
-/// [`object_defaults_sp_def_node`]'s own `a:style/a:fillRef` -- the
-/// style-matrix index + `phClr`-substitute color reference every generic
-/// shape without any resolvable direct/style-ref fill of its own (and,
-/// once its placeholder chain -- if it has one -- is also exhausted)
-/// falls back to. [`shape_style_fill_ref`]'s objectDefaults-level sibling;
-/// PowerPoint's own built-in themes' real authoring convention (a bare
-/// `a:objectDefaults/a:spDef/a:spPr/a:solidFill` is the rarer case in
-/// practice -- most real `a:spDef`s carry only `a:style`'s four style-
-/// matrix refs, same shape a shape's own `p:style` element takes).
-/// Whether [`object_defaults_sp_def_node`]'s own `a:spPr` carries **any**
-/// direct `EG_FillProperties` child ([`EG_FILL_PROPERTIES`]) --
-/// [`shape_has_any_direct_fill`]'s objectDefaults-level sibling, reading
-/// direct children of the parsed [`RawTree`] instead of an
-/// [`UnknownBag`]'s entries, and enforcing the identical ECMA precedence
-/// rule on the identical element list.
-///
-/// **Why `a:spDef` needs this guard too**: an `a:spDef` is itself just a
-/// `CT_DefaultShapeDefinition` -- an `a:spPr` plus an `a:style`, exactly
-/// the same two-part shape a real `p:sp` has. ECMA's "direct properties
-/// win over the style-matrix reference" precedence is a property of that
-/// pairing, not of being a slide-level shape, so it applies unchanged
-/// inside the theme's own default definition.
-#[must_use]
-fn object_defaults_sp_def_has_any_direct_fill(theme_tree: &RawTree) -> bool {
-    object_defaults_def_has_any_direct_fill(theme_tree, b"spDef")
-}
-
-/// [`object_defaults_sp_def_has_any_direct_fill`] over an explicit
-/// `a:spDef`/`a:txDef` choice ([`object_defaults_def_local_for`]). The
-/// guard matters just as much for `a:txDef`, whose overwhelmingly common
-/// real-world authoring is exactly `<a:spPr><a:noFill/>...` -- the shape
-/// `poi_bug65228.pptx`'s own theme takes.
-#[must_use]
-fn object_defaults_def_has_any_direct_fill(theme_tree: &RawTree, def_local: &[u8]) -> bool {
-    let Some(def) = object_defaults_def_node(theme_tree, def_local) else {
-        return false;
-    };
-    let Some(sp_pr) = direct_child_by_local_name(theme_tree, def, b"spPr") else {
-        return false;
-    };
-    let RawKind::Element { children, .. } = &theme_tree.node(sp_pr).kind else {
-        return false;
-    };
-    children.iter().copied().any(|c| {
-        matches!(&theme_tree.node(c).kind,
-            RawKind::Element { name, .. } if EG_FILL_PROPERTIES.contains(&local_tag(name)))
-    })
-}
-
-#[must_use]
-fn object_defaults_style_fill_ref(theme_tree: &RawTree) -> Option<StyleFillRef> {
-    object_defaults_style_fill_ref_in(theme_tree, b"spDef")
-}
-
-/// [`object_defaults_style_fill_ref`] over an explicit `a:spDef`/`a:txDef`
-/// choice ([`object_defaults_def_local_for`]).
-#[must_use]
-fn object_defaults_style_fill_ref_in(
-    theme_tree: &RawTree,
-    def_local: &[u8],
-) -> Option<StyleFillRef> {
-    let sp_def = object_defaults_def_node(theme_tree, def_local)?;
-    let style = direct_child_by_local_name(theme_tree, sp_def, b"style")?;
-    let fill_ref = direct_child_by_local_name(theme_tree, style, b"fillRef")?;
-    let text = std::str::from_utf8(theme_tree.bytes(theme_tree.node(fill_ref).span)).ok()?;
-    let fill_ref_start = find_tag_start(text, "fillRef")?;
-    let idx: u32 = extract_own_attr(text, fill_ref_start, "idx").and_then(|s| s.parse().ok())?;
-    let fill_ref_end = find_tag_close(text, fill_ref_start, "fillRef")?;
-    let fill = color_ref_in(&text[fill_ref_start..fill_ref_end])?;
-    Some(StyleFillRef { idx, fill })
-}
-
-/// SPEC-04 LR-A1 step 4 (LR-REQ-21), fill/line/effect category's fill
-/// sub-category: the theme's own `a:objectDefaults/a:spDef` default fill,
-/// resolved with exactly the same two-tier composition
-/// [`resolve_shape_fill_full`] uses for a shape's own style ref -- direct
-/// color first ([`object_defaults_direct_fill`]), falling through (not
-/// just on absence but also on an unresolvable base color, same "keep
-/// trying the next tier" behavior [`resolve_bg_full`] already established
-/// for the background category) to `a:style/a:fillRef`'s style-matrix
-/// indirection ([`object_defaults_style_fill_ref`] composed with
-/// [`fill_style_slot_phclr_ops`]'s own `phClr`-placeholder ops, identical
-/// substitution math). Called once per shape by
-/// [`collect_fills_with_chain`], only after every earlier LR-A1 tier
-/// (direct and style-ref) has already failed to resolve a color -- and,
-/// per that function's own doc comment, only for shapes with **no** `p:ph`
-/// placeholder link at all; a placeholder shape's own whole slide->layout->
-/// master chain (step 3) is a complete, self-contained resolution in ECMA's
-/// own model, with no further theme-wide-default step, so this function is
-/// never even called for one, however that chain comes out. `None` when the
-/// theme carries no usable `a:objectDefaults/a:spDef` at all (this module's
-/// own doc comment records how common that is in real-world themes), in
-/// which case the caller's own LR-A1 step 5 engine default applies exactly
-/// as before this tier existed.
-#[must_use]
-pub fn resolve_object_defaults_fill(
-    theme_tree: &RawTree,
-    clr_map: &ClrMap,
-    scheme: &ColorScheme,
-) -> Option<ResolvedColor> {
-    resolve_object_defaults_fill_for(theme_tree, false, clr_map, scheme)
-}
-
-/// [`resolve_object_defaults_fill`] over ECMA's own
-/// `CT_ObjectStyleDefaults` category split: `is_text_box` selects
-/// `a:txDef` instead of `a:spDef` ([`object_defaults_def_local_for`] has
-/// the rule and the real fixture). Every tier below behaves identically;
-/// only *which* default definition is read changes.
-///
-/// **A text box never falls back to `a:spDef`.** When a theme authors no
-/// `a:txDef` at all, this resolves `None` (no objectDefaults fill) rather
-/// than borrowing the shape category's own default. That is both ECMA's
-/// reading -- the two are separate, independently-optional categories,
-/// not a chain -- and PowerPoint's own observed behavior: a text box
-/// inserted into a deck whose theme has only an `a:spDef` still comes out
-/// transparent, never filled with the shape default. Falling back would
-/// reintroduce exactly the black-footer bug this split exists to fix, on
-/// every deck whose theme happens to omit `a:txDef`.
-#[must_use]
-pub fn resolve_object_defaults_fill_for(
-    theme_tree: &RawTree,
-    is_text_box: bool,
-    clr_map: &ClrMap,
-    scheme: &ColorScheme,
-) -> Option<ResolvedColor> {
-    let def_local = object_defaults_def_local_for(is_text_box);
-    if let Some(FillRef { base, transforms }) = object_defaults_direct_fill_in(theme_tree, def_local)
-    {
-        if let Some(rgb) = resolve_fill_color_ref(&base, clr_map, scheme) {
-            return Some(apply_color_transforms((rgb.r, rgb.g, rgb.b), &transforms));
-        }
-    }
-    if object_defaults_def_has_any_direct_fill(theme_tree, def_local) {
-        // Same ECMA precedence `resolve_shape_fill_full` already applies
-        // to a real shape's own `p:spPr` (see `shape_has_any_direct_fill`):
-        // any authored direct `EG_FillProperties` choice -- including a
-        // kind this slice resolves no color from -- fully determines the
-        // fill, so the sibling `a:style/a:fillRef` must not be consulted.
-        //
-        // The overwhelmingly common real-world case, and the one this
-        // guard was root-caused against: PowerPoint's own exported themes
-        // author `<a:spDef><a:spPr><a:noFill/><a:ln><a:noFill/></a:ln>
-        // </a:spPr>` *alongside* a boilerplate `<a:style><a:fillRef
-        // idx="1"><a:schemeClr val="accent1"/></a:fillRef>...</a:style>`.
-        // `a:noFill` is the authored default; the `a:fillRef` is inert
-        // under ECMA precedence. Reading the `a:fillRef` anyway painted
-        // every fill-less non-placeholder shape in such a deck solid
-        // accent1.
-        //
-        // Pixel-verified on `Test_Examples/pptx/poi_bug64693.pptx`
-        // slide1: its "Content Placeholder 2" (`p:cNvPr id="8"`) is a
-        // genuinely non-placeholder text box (`<p:cNvSpPr txBox="1"/>`,
-        // empty `<p:nvPr/>`) whose `p:spPr` carries only `a:xfrm` +
-        // `a:prstGeom`, and which has no `p:style` of its own -- so it
-        // reached this tier. That slide's layout5 -> slideMaster3 ->
-        // theme3 chain lands on exactly the `a:noFill` + `fillRef idx="1"
-        // accent1` spDef above, with `accent1 = E9002F`. Pre-fix, Xenon
-        // painted a 10733557x4690459 EMU `E9002F` rectangle over most of
-        // the slide (measured: 546420 px of exactly (233,0,47), bbox
-        // matching that shape's own authored `a:off`/`a:ext` to within
-        // 0.3 px); real PowerPoint leaves it fully transparent.
-        return None;
-    }
-    let style_ref = object_defaults_style_fill_ref_in(theme_tree, def_local)?;
-    let entry_ops = fill_style_slot_phclr_ops(theme_tree, style_ref.idx)?;
-    let rgb = resolve_fill_color_ref(&style_ref.fill.base, clr_map, scheme)?;
-    let mut ops = style_ref.fill.transforms;
-    ops.extend(entry_ops);
-    Some(apply_color_transforms((rgb.r, rgb.g, rgb.b), &ops))
-}
+/// **`a:theme/a:objectDefaults` reads nothing here, on purpose.** Its
+/// `a:spDef`/`a:txDef` resolvers used to live at this point in the file and
+/// fed a fill tier in [`collect_fills_with_chain`]; that tier's own comment
+/// carries the PowerPoint measurement that removed them, and
+/// [`resolve_slide_fills_with_chain_never_falls_back_to_object_defaults`]
+/// pins the behaviour. Short version: `a:objectDefaults` is the style PowerPoint
+/// gives a shape a user *inserts*, not an inheritance step for one already
+/// in the file, so nothing in this module may read it as a colour source.
 
 /// Whether `sp_pr_bag` has **any** direct `EG_FillProperties` child of
 /// its own (`a:noFill`/`a:solidFill`/`a:gradFill`/`a:blipFill`/
@@ -1934,12 +1635,11 @@ fn shape_has_any_direct_fill(sp_pr_bag: &UnknownBag) -> bool {
 
 /// ECMA-376's full `EG_FillProperties` choice group -- the six mutually
 /// exclusive direct fill elements an `a:spPr` may carry. Single source of
-/// truth shared by [`shape_has_any_direct_fill`] (a real shape's own
-/// `p:spPr`, read out of an [`UnknownBag`]) and
-/// [`object_defaults_sp_def_has_any_direct_fill`] (the theme's own
-/// `a:objectDefaults/a:spDef/a:spPr`, read out of a [`RawTree`]) so the two
-/// sides of the identical "direct properties win over the style-matrix
-/// reference" rule can never drift apart.
+/// truth for [`shape_has_any_direct_fill`], which reads a real shape's own
+/// `p:spPr` out of an [`UnknownBag`]. It used to have a second reader over
+/// the theme's own `a:objectDefaults/a:spDef/a:spPr`; that one is gone with
+/// the `a:objectDefaults` fill tier itself -- see
+/// [`collect_fills_with_chain`] for the PowerPoint measurement.
 const EG_FILL_PROPERTIES: [&[u8]; 6] = [
     b"noFill",
     b"solidFill",
@@ -6039,24 +5739,18 @@ fn collect_path_gradient_fills(
 /// groups (mirrors `xenon_layout::scene::resolve_scene_with_chain`'s
 /// identical posture for geometry).
 ///
-/// **LR-A1 step 4 (LR-REQ-21)**: a *non-placeholder* shape whose own fill
-/// fails to resolve falls one tier further, to the theme's own
-/// `a:objectDefaults/a:spDef` default fill ([`resolve_object_defaults_fill`])
-/// â€” see [`collect_fills_with_chain`]'s own doc comment for exactly where
-/// that tier sits in the per-shape resolution order. **A placeholder shape
-/// (one with a `p:ph` link) never falls to this tier, even once its own
-/// whole slide->layout->master chain above resolves nothing** â€” ECMA's
-/// placeholder inheritance (step 3) is already a complete, self-contained
-/// chain, and `a:objectDefaults/a:spDef` documents the default style for a
-/// brand-new *plain* autoshape, not a placeholder fallback; real PowerPoint
-/// renders a fill-less placeholder whose entire chain is fill-less as
-/// genuinely unfilled, not theme-accent-colored (`collect_fills_with_chain`'s
-/// own doc comment has the real-file case that caught this).
+/// **There is no LR-A1 step 4 tier here.** A shape whose own fill and whose
+/// whole slide->layout->master chain both resolve nothing is left genuinely
+/// unfilled; the theme's `a:objectDefaults/a:spDef` is **not** consulted.
+/// That tier used to exist and was removed against a PowerPoint measurement:
+/// [`collect_fills_with_chain`]'s own comment, at the point in the code
+/// where it sat, has the probe decks and the five real fixtures it was
+/// mis-filling.
 ///
 /// **Graceful degrade**: `theme_tree` is `Option<&RawTree>`, mirroring
 /// [`resolve_shape_fill_full`]'s own -- a missing/unresolvable theme still
 /// lets a shape's own direct/literal `a:solidFill` resolve (the
-/// placeholder-chain and objectDefaults tiers below simply have nothing to
+/// placeholder chain and the style matrix below simply have nothing to
 /// consult and are skipped), same posture [`resolve_slide_background`]
 /// already established for this function's `background` sibling.
 #[must_use]
@@ -6161,79 +5855,43 @@ fn collect_fills_with_chain(
                     )
                     .map(|(rgb, _level)| rgb)
                 });
-                // LR-A1 step 4 (LR-REQ-21): once direct and style-ref have
-                // both failed to resolve a color, fall to the theme's own
-                // `a:objectDefaults/a:spDef` default (`resolve_object_
-                // defaults_fill`) before leaving this shape unfilled -- the
-                // same `has_own_direct_fill` guard as the placeholder-chain
-                // step immediately above: an authored-but-unresolved direct
-                // fill kind must not be overridden by a theme-wide default
-                // either. Tried once per shape here, at the end of the whole
-                // chain, never per placeholder-candidate level inside the
-                // closure above -- LR-A1 lists ObjectDefaults as its own
-                // single tier, not part of the placeholder walk itself.
+                // **LR-A1 step 4 (`a:objectDefaults`) is deliberately not a
+                // tier here.** It used to be, and this is exactly where it
+                // sat; what removed it is a PowerPoint measurement, not a
+                // reading of the spec.
                 //
-                // **Placeholder shapes (`s.ph.is_some()`) never reach this
-                // tier at all, even once their own whole slide->layout->
-                // master chain above is exhausted with nothing found.**
-                // Real-file-caught on `Test_Examples/pptx/
-                // lo_sd_tdf89927.pptx` slide1: its one shape is a `p:ph
-                // type="title"` with a totally fill-less `p:spPr` (only
-                // `a:xfrm`, no `a:*Fill` child, no `p:style`), and its
-                // matching placeholder in both the slideLayout
-                // (`slideLayout23.xml`) and slideMaster (`slideMaster1.xml`)
-                // is *equally* fill-less (`a:xfrm`/`a:prstGeom` only) --
-                // real PowerPoint renders that shape with genuinely no fill
-                // at all (transparent), never a color. `a:objectDefaults/
-                // a:spDef` (ECMA `CT_ObjectStyleDefaults`) documents the
-                // default style PowerPoint gives a brand-new *plain*
-                // autoshape drawn from the Ribbon -- it is not part of the
-                // placeholder inheritance mechanism ECMA gives placeholders
-                // (slide -> layout -> master, LR-A1 step 3), which is
-                // already a complete, self-contained chain with no further
-                // theme-wide-default step of its own. Applying it to a
-                // placeholder whose own real chain is empty was fabricating
-                // a plausible-looking accent color (here, the theme's own
-                // `a:objectDefaults/a:spDef/a:style/a:fillRef idx="1"` ->
-                // `accent1`) in violation of REL-REQ-5 ("never fabricate").
-                let with_object_defaults = inherited.or_else(|| {
-                    if has_own_direct_fill || s.ph.is_some() {
-                        return None;
-                    }
-                    // Placeholders never consult objectDefaults -- their
-                    // formatting comes from the layout/master prototype
-                    // chain alone; ECMA's objectDefaults is the default
-                    // for newly-inserted drawing objects. Real-PowerPoint
-                    // verified: lo_sd_tdf106638.pptx slide1's ctrTitle/
-                    // subTitle placeholders (exhausted chains, theme
-                    // spDef solidFill accent1=BBE0E3) export unfilled
-                    // from PowerPoint itself; applying the tier here
-                    // painted two ~BBE0E3 blocks covering most of the
-                    // slide (see resolve_slide_fills_with_chain_
-                    // placeholders_never_fall_to_object_defaults' own
-                    // doc comment for the full account).
-                    if s.ph.is_some() {
-                        return None;
-                    }
-                    // Graceful degrade: no theme means no objectDefaults
-                    // tier either (there is nothing to consult), not a
-                    // lost shape -- the earlier tiers above already had
-                    // their unconditional/best-effort chance.
-                    // ECMA `CT_ObjectStyleDefaults` splits by category: a
-                    // `<p:cNvSpPr txBox="1"/>` shape is a TEXT BOX and
-                    // takes `a:txDef`, everything else takes `a:spDef`
-                    // (see `object_defaults_def_local_for`'s own doc
-                    // comment for the real black-footer fixture).
-                    theme_tree.and_then(|tt| {
-                        resolve_object_defaults_fill_for(
-                            tt,
-                            shape_is_text_box(&s.unknown),
-                            clr_map,
-                            scheme,
-                        )
-                    })
-                });
-                if let Some(rgb) = with_object_defaults {
+                // Three decks identical but for their theme's
+                // `a:objectDefaults` -- one whose `a:spDef` authors a direct
+                // `solidFill accent1`, one whose `a:spDef` authors
+                // `a:style/a:fillRef idx="1" accent1`, one with no
+                // `a:objectDefaults` at all -- were exported through
+                // PowerPoint's own COM `Slide.Export` with that theme's
+                // accent1 set to pure magenta, so any fill at all would be
+                // unmissable. A bare, fill-less, style-less shape came back
+                // **white in all three**, on a slide and on a slideLayout
+                // alike. A fourth deck authoring `a:txDef` the same way came
+                // back white for a `<p:cNvSpPr txBox="1"/>` shape too. The
+                // control shape on every one of those slides -- the same
+                // rectangle carrying `p:style/a:fillRef idx="1"` itself --
+                // came back magenta, so the colour was reachable and the
+                // measurement could see a fill.
+                //
+                // `a:objectDefaults` is the style PowerPoint gives a shape a
+                // user *inserts*; it takes no part in rendering one already
+                // in the file. Five real fixtures had each been carved out
+                // of this tier one at a time as their own exports disagreed
+                // with it -- `lo_sd_tdf89927.pptx` and `lo_sd_tdf106638.pptx`
+                // (placeholders), `poi_bug65228.pptx` (the `a:spDef`/
+                // `a:txDef` split's own black-footer fixture),
+                // `poi_bug64693.pptx` (a direct `a:noFill` beating an inert
+                // `a:fillRef`), and finally `poi_ArtisticEffectSample.pptx`
+                // slide2, whose slideLayout's fill-less "Rectangle 8"
+                // copyright footer took `a:spDef`'s `accent1` (`C82323`) and
+                // painted a solid red band across the bottom of a slide
+                // PowerPoint leaves white. The probe above is the general
+                // case all five are instances of, so the carve-outs are gone
+                // with the tier.
+                if let Some(rgb) = inherited {
                     out.push((s.id, rgb));
                 }
             }
@@ -8787,50 +8445,6 @@ mod tests {
 
     // ---- a:objectDefaults (SPEC-04 LR-A1 step 4, LR-REQ-21) -------------
 
-    /// [`FMT_SCHEME_THEME`] plus a bare self-closing `<a:objectDefaults/>`
-    /// -- this project's own real `Test_Examples/pptx` corpus scan found
-    /// this is the overwhelmingly common real-world shape (LibreOffice's
-    /// own exporter's convention): an `a:objectDefaults` element present,
-    /// but with no `a:spDef` (or any other child) of its own at all.
-    const OBJECT_DEFAULTS_EMPTY_THEME: &[u8] =
-        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="t">
-  <a:themeElements>
-    <a:clrScheme name="t">
-      <a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>
-      <a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>
-      <a:dk2><a:srgbClr val="44546A"/></a:dk2>
-      <a:lt2><a:srgbClr val="E7E6E6"/></a:lt2>
-      <a:accent1><a:srgbClr val="4472C4"/></a:accent1>
-      <a:accent2><a:srgbClr val="ED7D31"/></a:accent2>
-      <a:accent3><a:srgbClr val="A5A5A5"/></a:accent3>
-      <a:accent4><a:srgbClr val="FFC000"/></a:accent4>
-      <a:accent5><a:srgbClr val="5B9BD5"/></a:accent5>
-      <a:accent6><a:srgbClr val="70AD47"/></a:accent6>
-      <a:hlink><a:srgbClr val="0563C1"/></a:hlink>
-      <a:folHlink><a:srgbClr val="954F72"/></a:folHlink>
-    </a:clrScheme>
-    <a:fmtScheme name="t">
-      <a:fillStyleLst>
-        <a:solidFill><a:schemeClr val="phClr"/></a:solidFill>
-      </a:fillStyleLst>
-    </a:fmtScheme>
-  </a:themeElements>
-  <a:objectDefaults/>
-</a:theme>"#;
-
-    fn object_defaults_empty_theme_tree() -> RawTree {
-        RawTree::parse(OBJECT_DEFAULTS_EMPTY_THEME, &XmlLimits::default()).expect("parses")
-    }
-
-    /// Same `a:clrScheme`/`a:fmtScheme` as [`FMT_SCHEME_THEME`] (identical
-    /// `fillStyleLst`, so idx-4's entry is the same phClr+tint-50000 slot
-    /// the composition test above already exercises), plus a real
-    /// `a:objectDefaults/a:spDef` whose `a:spPr` is present but empty (no
-    /// direct fill of its own) and whose `a:style/a:fillRef` points at that
-    /// idx-4 slot with its own `a:shade` op -- PowerPoint's own real
-    /// authoring convention (a style-matrix reference, not a bare direct
-    /// color).
     const OBJECT_DEFAULTS_STYLE_REF_THEME: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="t">
   <a:themeElements>
@@ -8869,458 +8483,13 @@ mod tests {
   </a:objectDefaults>
 </a:theme>"#;
 
+    /// [`OBJECT_DEFAULTS_STYLE_REF_THEME`] as a parsed tree -- a theme that
+    /// authors a perfectly resolvable `a:objectDefaults/a:spDef/a:style/
+    /// a:fillRef`, kept precisely so the tests below can prove nothing in
+    /// the render path reads it.
     fn object_defaults_style_ref_theme_tree() -> RawTree {
         RawTree::parse(OBJECT_DEFAULTS_STYLE_REF_THEME, &XmlLimits::default()).expect("parses")
     }
-
-    /// [`OBJECT_DEFAULTS_STYLE_REF_THEME`] plus a real direct
-    /// `a:spDef/a:spPr/a:solidFill` alongside its own `a:style/a:fillRef`
-    /// -- both present at once, to prove precedence (direct wins), not
-    /// just that either one alone resolves.
-    const OBJECT_DEFAULTS_DIRECT_AND_STYLE_REF_THEME: &[u8] =
-        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="t">
-  <a:themeElements>
-    <a:clrScheme name="t">
-      <a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>
-      <a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>
-      <a:dk2><a:srgbClr val="44546A"/></a:dk2>
-      <a:lt2><a:srgbClr val="E7E6E6"/></a:lt2>
-      <a:accent1><a:srgbClr val="4472C4"/></a:accent1>
-      <a:accent2><a:srgbClr val="ED7D31"/></a:accent2>
-      <a:accent3><a:srgbClr val="A5A5A5"/></a:accent3>
-      <a:accent4><a:srgbClr val="FFC000"/></a:accent4>
-      <a:accent5><a:srgbClr val="5B9BD5"/></a:accent5>
-      <a:accent6><a:srgbClr val="70AD47"/></a:accent6>
-      <a:hlink><a:srgbClr val="0563C1"/></a:hlink>
-      <a:folHlink><a:srgbClr val="954F72"/></a:folHlink>
-    </a:clrScheme>
-    <a:fmtScheme name="t">
-      <a:fillStyleLst>
-        <a:solidFill><a:schemeClr val="phClr"/></a:solidFill>
-      </a:fillStyleLst>
-    </a:fmtScheme>
-  </a:themeElements>
-  <a:objectDefaults>
-    <a:spDef>
-      <a:spPr><a:solidFill><a:srgbClr val="AABBCC"/></a:solidFill></a:spPr>
-      <a:bodyPr/>
-      <a:lstStyle/>
-      <a:style>
-        <a:fillRef idx="1"><a:schemeClr val="accent1"/></a:fillRef>
-      </a:style>
-    </a:spDef>
-  </a:objectDefaults>
-</a:theme>"#;
-
-    fn object_defaults_direct_and_style_ref_theme_tree() -> RawTree {
-        RawTree::parse(
-            OBJECT_DEFAULTS_DIRECT_AND_STYLE_REF_THEME,
-            &XmlLimits::default(),
-        )
-        .expect("parses")
-    }
-
-    /// The shape **PowerPoint's own exporter actually authors**, and the
-    /// one `Test_Examples/pptx/poi_bug64693.pptx`'s `ppt/theme/theme3.xml`
-    /// carries verbatim: an `a:spDef` whose `a:spPr` declares `a:noFill`
-    /// while its sibling `a:style/a:fillRef` still names the boilerplate
-    /// `idx="1"` + `accent1`. Under ECMA precedence the `a:noFill` wins
-    /// and the `a:fillRef` is inert -- so the whole objectDefaults tier
-    /// must resolve to "no fill", never to accent1.
-    ///
-    /// `{FILL_KIND}` is substituted to also cover the "direct kind this
-    /// slice resolves no color from" half of the same rule.
-    fn object_defaults_no_fill_theme_xml(fill_kind: &str) -> Vec<u8> {
-        format!(
-            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="t">
-  <a:themeElements>
-    <a:clrScheme name="t">
-      <a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>
-      <a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>
-      <a:dk2><a:srgbClr val="44546A"/></a:dk2>
-      <a:lt2><a:srgbClr val="E7E6E6"/></a:lt2>
-      <a:accent1><a:srgbClr val="4472C4"/></a:accent1>
-      <a:accent2><a:srgbClr val="ED7D31"/></a:accent2>
-      <a:accent3><a:srgbClr val="A5A5A5"/></a:accent3>
-      <a:accent4><a:srgbClr val="FFC000"/></a:accent4>
-      <a:accent5><a:srgbClr val="5B9BD5"/></a:accent5>
-      <a:accent6><a:srgbClr val="70AD47"/></a:accent6>
-      <a:hlink><a:srgbClr val="0563C1"/></a:hlink>
-      <a:folHlink><a:srgbClr val="954F72"/></a:folHlink>
-    </a:clrScheme>
-    <a:fmtScheme name="t">
-      <a:fillStyleLst>
-        <a:solidFill><a:schemeClr val="phClr"/></a:solidFill>
-      </a:fillStyleLst>
-    </a:fmtScheme>
-  </a:themeElements>
-  <a:objectDefaults>
-    <a:spDef>
-      <a:spPr>{fill_kind}<a:ln><a:noFill/></a:ln></a:spPr>
-      <a:bodyPr/>
-      <a:lstStyle/>
-      <a:style>
-        <a:fillRef idx="1"><a:schemeClr val="accent1"/></a:fillRef>
-      </a:style>
-    </a:spDef>
-  </a:objectDefaults>
-</a:theme>"#
-        )
-        .into_bytes()
-    }
-
-    fn object_defaults_no_fill_theme_tree(fill_kind: &str) -> RawTree {
-        RawTree::parse(
-            &object_defaults_no_fill_theme_xml(fill_kind),
-            &XmlLimits::default(),
-        )
-        .expect("parses")
-    }
-
-    #[test]
-    fn object_defaults_sp_def_node_none_when_object_defaults_is_empty_or_absent() {
-        assert_eq!(
-            object_defaults_sp_def_node(&object_defaults_empty_theme_tree()),
-            None
-        );
-        assert_eq!(object_defaults_sp_def_node(&fmt_scheme_theme_tree()), None);
-    }
-
-    #[test]
-    fn object_defaults_style_fill_ref_reads_the_style_matrix_index_and_color() {
-        let theme = object_defaults_style_ref_theme_tree();
-        assert_eq!(
-            object_defaults_style_fill_ref(&theme),
-            Some(StyleFillRef {
-                idx: 4,
-                fill: FillRef {
-                    base: FillColorRef::Scheme("accent1".to_string()),
-                    transforms: vec![ColorTransformOp::Shade(30_000)],
-                },
-            })
-        );
-        // No `a:style/a:fillRef` present at all -- must not fabricate one.
-        assert_eq!(
-            object_defaults_style_fill_ref(&object_defaults_empty_theme_tree()),
-            None
-        );
-    }
-
-    #[test]
-    fn object_defaults_direct_fill_reads_the_spprs_own_solid_fill() {
-        let theme = object_defaults_direct_and_style_ref_theme_tree();
-        assert_eq!(
-            object_defaults_direct_fill(&theme),
-            Some(FillRef {
-                base: FillColorRef::Srgb(Rgb {
-                    r: 0xAA,
-                    g: 0xBB,
-                    b: 0xCC
-                }),
-                transforms: vec![],
-            })
-        );
-        // An empty `<a:spPr/>` (no `a:solidFill` child) must not fabricate
-        // a color.
-        let style_ref_only = object_defaults_style_ref_theme_tree();
-        assert_eq!(object_defaults_direct_fill(&style_ref_only), None);
-    }
-
-    #[test]
-    fn object_defaults_sp_def_has_any_direct_fill_spots_every_eg_fill_properties_choice() {
-        // Every ECMA `EG_FillProperties` choice counts, not just the
-        // `a:solidFill` this module resolves a color from.
-        for kind in [
-            "<a:noFill/>",
-            "<a:solidFill><a:srgbClr val=\"AABBCC\"/></a:solidFill>",
-            "<a:gradFill><a:gsLst/></a:gradFill>",
-            "<a:blipFill><a:stretch/></a:blipFill>",
-            "<a:pattFill prst=\"pct5\"/>",
-            "<a:grpFill/>",
-        ] {
-            assert!(
-                object_defaults_sp_def_has_any_direct_fill(&object_defaults_no_fill_theme_tree(
-                    kind
-                )),
-                "{kind} is a direct EG_FillProperties choice and must suppress the style ref"
-            );
-        }
-        // An `a:spPr` with no fill child at all, and a theme with no
-        // `a:spDef` at all, are both "no direct fill" -- the style ref
-        // stays live for them.
-        assert!(!object_defaults_sp_def_has_any_direct_fill(
-            &object_defaults_style_ref_theme_tree()
-        ));
-        assert!(!object_defaults_sp_def_has_any_direct_fill(
-            &object_defaults_empty_theme_tree()
-        ));
-        // An `a:ln/a:noFill` is a *line* property nested one level down --
-        // it must not be mistaken for the shape's own direct fill (this
-        // predicate reads direct children only). Substituting the empty
-        // string leaves exactly `<a:spPr><a:ln><a:noFill/></a:ln></a:spPr>`.
-        assert!(
-            !object_defaults_sp_def_has_any_direct_fill(&object_defaults_no_fill_theme_tree("")),
-            "a:ln/a:noFill is a line property, not the shape's own direct fill"
-        );
-    }
-
-    /// Regression: `Test_Examples/pptx/poi_bug64693.pptx`'s own theme3
-    /// shape -- `a:spDef/a:spPr/a:noFill` alongside a boilerplate
-    /// `a:style/a:fillRef idx="1" accent1`. Pre-fix this returned accent1
-    /// and painted a solid rectangle over most of that deck's slide 1.
-    #[test]
-    fn resolve_object_defaults_fill_honors_a_spdefs_own_no_fill_over_its_style_ref() {
-        let (scheme, map) = scheme_and_map();
-        let theme = object_defaults_no_fill_theme_tree("<a:noFill/>");
-
-        // Sanity check: the style ref really would resolve to accent1 if
-        // consulted -- otherwise this test proves nothing.
-        assert_eq!(
-            object_defaults_style_fill_ref(&theme),
-            Some(StyleFillRef {
-                idx: 1,
-                fill: FillRef {
-                    base: FillColorRef::Scheme("accent1".to_string()),
-                    transforms: vec![],
-                },
-            }),
-            "the inert fillRef must still be present, or the guard is untested"
-        );
-
-        assert_eq!(
-            resolve_object_defaults_fill(&theme, &map, &scheme),
-            None,
-            "a:spPr/a:noFill is the authored default; the sibling a:fillRef must not be consulted"
-        );
-    }
-
-    #[test]
-    fn resolve_object_defaults_fill_suppresses_the_style_ref_for_unresolvable_direct_kinds() {
-        let (scheme, map) = scheme_and_map();
-        // A direct `a:blipFill`/`a:pattFill` is a real authored choice this
-        // slice resolves no color from -- it must still fully determine the
-        // fill, exactly as `resolve_shape_fill_full` treats a shape's own.
-        for kind in [
-            "<a:blipFill><a:stretch/></a:blipFill>",
-            "<a:pattFill prst=\"pct5\"/>",
-            "<a:gradFill><a:gsLst/></a:gradFill>",
-        ] {
-            assert_eq!(
-                resolve_object_defaults_fill(
-                    &object_defaults_no_fill_theme_tree(kind),
-                    &map,
-                    &scheme
-                ),
-                None,
-                "{kind} must suppress the style-matrix fallback, not fall through to accent1"
-            );
-        }
-    }
-
-    #[test]
-    fn resolve_object_defaults_fill_still_uses_the_style_ref_when_sppr_authors_no_fill_child() {
-        // The guard must not disable the tier wholesale: an `a:spDef` whose
-        // `a:spPr` carries no `EG_FillProperties` child still resolves
-        // through `a:style/a:fillRef` exactly as before.
-        let (scheme, map) = scheme_and_map();
-        assert!(
-            resolve_object_defaults_fill(&object_defaults_style_ref_theme_tree(), &map, &scheme)
-                .is_some(),
-            "an empty a:spPr must leave the style-matrix tier live"
-        );
-    }
-
-    /// `poi_bug65228.pptx`'s own theme shape, transcribed: `a:spDef` with
-    /// a black `a:solidFill`, `a:txDef` with `a:noFill`. A text box must
-    /// read `a:txDef` (no fill); a shape must read `a:spDef` (black).
-    fn object_defaults_sp_and_tx_theme_tree() -> RawTree {
-        let xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="t">
-  <a:themeElements>
-    <a:clrScheme name="t">
-      <a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>
-      <a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>
-      <a:dk2><a:srgbClr val="44546A"/></a:dk2>
-      <a:lt2><a:srgbClr val="E7E6E6"/></a:lt2>
-      <a:accent1><a:srgbClr val="4472C4"/></a:accent1>
-      <a:accent2><a:srgbClr val="ED7D31"/></a:accent2>
-      <a:accent3><a:srgbClr val="A5A5A5"/></a:accent3>
-      <a:accent4><a:srgbClr val="FFC000"/></a:accent4>
-      <a:accent5><a:srgbClr val="5B9BD5"/></a:accent5>
-      <a:accent6><a:srgbClr val="70AD47"/></a:accent6>
-      <a:hlink><a:srgbClr val="0563C1"/></a:hlink>
-      <a:folHlink><a:srgbClr val="954F72"/></a:folHlink>
-    </a:clrScheme>
-    <a:fmtScheme name="t">
-      <a:fillStyleLst>
-        <a:solidFill><a:schemeClr val="phClr"/></a:solidFill>
-      </a:fillStyleLst>
-    </a:fmtScheme>
-  </a:themeElements>
-  <a:objectDefaults>
-    <a:spDef>
-      <a:spPr><a:solidFill><a:srgbClr val="000000"/></a:solidFill><a:ln w="12700"><a:noFill/></a:ln></a:spPr>
-    </a:spDef>
-    <a:txDef>
-      <a:spPr><a:noFill/><a:ln w="12700"><a:noFill/></a:ln></a:spPr>
-    </a:txDef>
-  </a:objectDefaults>
-</a:theme>"#;
-        RawTree::parse(xml, &XmlLimits::default()).expect("parses")
-    }
-
-    #[test]
-    fn shape_is_text_box_reads_p_cnvsppr_tx_box() {
-        for (xml, want) in [
-            (
-                &br#"<p:nvSpPr><p:cNvPr id="8" name="TextBox 24"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>"#[..],
-                true,
-            ),
-            (
-                &br#"<p:nvSpPr><p:cNvPr id="8" name="T"/><p:cNvSpPr txBox="true"/><p:nvPr/></p:nvSpPr>"#[..],
-                true,
-            ),
-            // A plain shape: `p:cNvSpPr` present but no `@txBox`.
-            (
-                &br#"<p:nvSpPr><p:cNvPr id="9" name="Oval 5"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>"#[..],
-                false,
-            ),
-            // Explicitly off.
-            (
-                &br#"<p:nvSpPr><p:cNvPr id="9" name="S"/><p:cNvSpPr txBox="0"/><p:nvPr/></p:nvSpPr>"#[..],
-                false,
-            ),
-            // `noGrp` lock present, no txBox -- must not be confused by
-            // other attributes on a nested element.
-            (
-                &br#"<p:nvSpPr><p:cNvPr id="2" name="S"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph idx="1"/></p:nvPr></p:nvSpPr>"#[..],
-                false,
-            ),
-        ] {
-            assert_eq!(shape_is_text_box(&bag_with(xml)), want, "{:?}", std::str::from_utf8(xml));
-        }
-        // No `p:nvSpPr` in the bag at all.
-        assert!(!shape_is_text_box(&UnknownBag::new()));
-    }
-
-    /// The regression itself: same theme, same tier, opposite answers for
-    /// a text box and a shape.
-    #[test]
-    fn resolve_object_defaults_fill_reads_tx_def_for_a_text_box_and_sp_def_for_a_shape() {
-        let (scheme, map) = scheme_and_map();
-        let theme = object_defaults_sp_and_tx_theme_tree();
-
-        assert_eq!(
-            resolve_object_defaults_fill_for(&theme, false, &map, &scheme),
-            Some(ResolvedColor {
-                r: 0,
-                g: 0,
-                b: 0,
-                a: 255
-            }),
-            "a plain shape takes a:spDef's own black solidFill"
-        );
-        assert_eq!(
-            resolve_object_defaults_fill_for(&theme, true, &map, &scheme),
-            None,
-            "a text box takes a:txDef's own a:noFill -- painting spDef's \
-             black here is the poi_bug65228 copyright-footer bug"
-        );
-        // The default-arg entry point must still mean "shape".
-        assert_eq!(
-            resolve_object_defaults_fill(&theme, &map, &scheme),
-            resolve_object_defaults_fill_for(&theme, false, &map, &scheme),
-        );
-    }
-
-    /// A text box in a theme with **no** `a:txDef` must resolve nothing --
-    /// never borrow `a:spDef`, which would reinstate the bug wherever a
-    /// theme omits the text-box category.
-    #[test]
-    fn a_text_box_never_falls_back_to_sp_def_when_tx_def_is_absent() {
-        let (scheme, map) = scheme_and_map();
-        // This theme has an a:spDef (direct AABBCC solid) and no a:txDef.
-        let theme = object_defaults_direct_and_style_ref_theme_tree();
-        assert!(
-            resolve_object_defaults_fill_for(&theme, false, &map, &scheme).is_some(),
-            "sanity: the shape category really does resolve here"
-        );
-        assert_eq!(
-            resolve_object_defaults_fill_for(&theme, true, &map, &scheme),
-            None,
-            "absent a:txDef means no objectDefaults fill for a text box"
-        );
-    }
-
-    #[test]
-    fn resolve_object_defaults_fill_none_when_object_defaults_is_empty_or_absent() {
-        let (scheme, map) = scheme_and_map();
-        assert_eq!(
-            resolve_object_defaults_fill(&object_defaults_empty_theme_tree(), &map, &scheme),
-            None
-        );
-        assert_eq!(
-            resolve_object_defaults_fill(&fmt_scheme_theme_tree(), &map, &scheme),
-            None
-        );
-    }
-
-    #[test]
-    fn resolve_object_defaults_fill_resolves_via_the_style_matrix_when_no_direct_fill_exists() {
-        let (scheme, map) = scheme_and_map();
-        let theme = object_defaults_style_ref_theme_tree();
-        let resolved =
-            resolve_object_defaults_fill(&theme, &map, &scheme).expect("resolves via a:fillRef");
-
-        // Same composition rule as `resolve_shape_fill_full`'s own
-        // fillRef/entry-ops test above: the fillRef's own shade (30000)
-        // applies first (substituting for phClr), then idx-4's own entry
-        // tint (50000) on top -- not just one op or the reverse order.
-        let composed_in_authored_order = apply_color_transforms(
-            (0x44, 0x72, 0xC4),
-            &[
-                ColorTransformOp::Shade(30_000),
-                ColorTransformOp::Tint(50_000),
-            ],
-        );
-        let composed_in_reverse_order = apply_color_transforms(
-            (0x44, 0x72, 0xC4),
-            &[
-                ColorTransformOp::Tint(50_000),
-                ColorTransformOp::Shade(30_000),
-            ],
-        );
-        assert_ne!(
-            (composed_in_authored_order.r, composed_in_authored_order.g, composed_in_authored_order.b),
-            (composed_in_reverse_order.r, composed_in_reverse_order.g, composed_in_reverse_order.b),
-            "sanity check: order must actually matter for this pair of ops, or this test proves nothing"
-        );
-        assert_eq!(
-            (resolved.r, resolved.g, resolved.b),
-            (
-                composed_in_authored_order.r,
-                composed_in_authored_order.g,
-                composed_in_authored_order.b
-            )
-        );
-    }
-
-    #[test]
-    fn resolve_object_defaults_fill_prefers_the_direct_fill_over_the_style_matrix_ref() {
-        let (scheme, map) = scheme_and_map();
-        let theme = object_defaults_direct_and_style_ref_theme_tree();
-        let resolved = resolve_object_defaults_fill(&theme, &map, &scheme).expect("resolves");
-        assert_eq!(
-            (resolved.r, resolved.g, resolved.b),
-            (0xAA, 0xBB, 0xCC),
-            "a:spDef's own direct a:spPr/a:solidFill must win over its own a:style/a:fillRef, \
-             not the reverse and not a fabricated blend of both"
-        );
-    }
-
-    // ---- a:ln/a:solidFill (direct line color) --------------------------
 
     #[test]
     fn shape_line_solid_fill_reads_the_lns_own_color() {
@@ -12630,20 +11799,27 @@ mod tests {
 
     // ---- resolve_slide_fills_with_chain: LR-A1 step 4 (LR-REQ-21) ------
 
+    /// **A fill-less, style-less, non-placeholder shape resolves no fill,
+    /// even when the theme's `a:objectDefaults/a:spDef` authors one.**
+    ///
+    /// This test used to assert the opposite. PowerPoint's own COM
+    /// `Slide.Export` of three decks differing only in their theme's
+    /// `a:objectDefaults` -- a direct `solidFill accent1`, an
+    /// `a:style/a:fillRef idx="1" accent1`, and none at all, with accent1
+    /// set to pure magenta -- paints exactly this shape **white in all
+    /// three**, on a slide and on a slideLayout alike, while the control
+    /// shape carrying `p:style/a:fillRef idx="1"` itself paints magenta.
+    /// See [`collect_fills_with_chain`]'s own comment where the tier used
+    /// to sit for the full account and the five real fixtures it was
+    /// mis-filling.
     #[test]
-    fn resolve_slide_fills_with_chain_falls_back_to_object_defaults_for_a_non_placeholder_shape_with_no_fill(
-    ) {
+    fn resolve_slide_fills_with_chain_never_falls_back_to_object_defaults() {
         let (scheme, map) = scheme_and_map();
-        // Has a real a:objectDefaults/a:spDef/a:style/a:fillRef (idx 4,
-        // accent1+shade30000, composed with the fillStyleLst entry's own
-        // tint50000) -- see the pure-function tests above for the exact
-        // expected math.
+        // A theme that authors a perfectly resolvable objectDefaults fill
+        // (`a:spDef/a:style/a:fillRef idx="4"` -> accent1 + shade30000,
+        // composed with that slot's own tint50000). Nothing may read it.
         let theme = object_defaults_style_ref_theme_tree();
 
-        // A plain shape, no p:ph link at all, no fill of its own -- before
-        // this run, this always resolved to nothing (LR-A1 step 3 does not
-        // apply to a shape without a placeholder link, and there was no
-        // step 4 at all).
         let plain_shape = ShapeNode::Shape(Shape {
             id: ObjectId::from_key("slide#plain"),
             cnvpr_id: 1,
@@ -12663,23 +11839,9 @@ mod tests {
         let slide = tree_of_shapes(vec![plain_shape]);
 
         let fills = resolve_slide_fills_with_chain(&slide, None, None, Some(&theme), &map, &scheme);
-        assert_eq!(
-            fills.len(),
-            1,
-            "the theme's own objectDefaults must now fill in: {fills:?}"
-        );
-        assert_eq!(fills[0].0, ObjectId::from_key("slide#plain"));
-
-        let expected = apply_color_transforms(
-            (0x44, 0x72, 0xC4),
-            &[
-                ColorTransformOp::Shade(30_000),
-                ColorTransformOp::Tint(50_000),
-            ],
-        );
-        assert_eq!(
-            (fills[0].1.r, fills[0].1.g, fills[0].1.b),
-            (expected.r, expected.g, expected.b)
+        assert!(
+            fills.is_empty(),
+            "a:objectDefaults is the style PowerPoint gives a shape a user              INSERTS, never a render-time inheritance tier: {fills:?}"
         );
     }
 
@@ -12783,7 +11945,7 @@ mod tests {
     /// `a:objectDefaults` default — only placeholders are excluded
     /// (see the flipped sibling test above for the PowerPoint evidence).
     #[test]
-    fn resolve_slide_fills_with_chain_a_plain_shape_still_falls_to_object_defaults() {
+    fn resolve_slide_fills_with_chain_a_plain_shape_with_nothing_anywhere_gets_no_fill() {
         let (scheme, map) = scheme_and_map();
         let theme = object_defaults_style_ref_theme_tree();
 
@@ -12811,21 +11973,9 @@ mod tests {
 
         let fills =
             resolve_slide_fills_with_chain(&slide, None, None, Some(&theme), &map, &scheme);
-        assert_eq!(
-            fills.len(),
-            1,
-            "a non-placeholder shape with nothing anywhere still gets objectDefaults: {fills:?}"
-        );
-        let expected = apply_color_transforms(
-            (0x44, 0x72, 0xC4),
-            &[
-                ColorTransformOp::Shade(30_000),
-                ColorTransformOp::Tint(50_000),
-            ],
-        );
-        assert_eq!(
-            (fills[0].1.r, fills[0].1.g, fills[0].1.b),
-            (expected.r, expected.g, expected.b)
+        assert!(
+            fills.is_empty(),
+            "nothing anywhere means no fill, not the theme's insert-time              default: {fills:?}"
         );
     }
 

@@ -4,6 +4,64 @@
 > Format: keep the three lists short and concrete (paths, test names, REQ ids).
 
 ## Status
+- **`a:objectDefaults` is not a render-time fill source** (worktree
+  `wt-artistic-s2`, branch `fidelity/artistic-effect-s2` off
+  `fidelity/scene3d-camera` @ `26ca2d7`): SPEC-04 LR-A1 lists
+  `a:theme/a:objectDefaults/a:spDef` as step 4 of fill resolution and this
+  module implemented it as one. PowerPoint does not implement it that way,
+  and the tier is gone.
+
+  **The measurement.** Three decks identical but for their theme's
+  `a:objectDefaults` -- one `a:spDef` authoring a direct
+  `solidFill accent1`, one authoring `a:style/a:fillRef idx="1" accent1`,
+  one with no `a:objectDefaults` at all, with accent1 set to pure magenta
+  throughout -- exported through PowerPoint's own COM `Slide.Export`. A
+  bare fill-less, style-less, non-placeholder shape comes back **white in
+  all three**, on a slide and on a slideLayout alike. A fourth deck
+  authoring `a:txDef` the same way does the same for a
+  `<p:cNvSpPr txBox="1"/>` shape. The control shape on every one of those
+  slides -- the same rectangle carrying `p:style/a:fillRef idx="1"` itself
+  -- comes back magenta, so the colour is reachable and the measurement
+  can see a fill. (Probe decks refuse to open in PowerPoint at all unless
+  `a:spDef` carries the `a:bodyPr` and `a:lstStyle` ECMA's
+  `CT_DefaultShapeDefinition` requires; `Presentations.Open` returns
+  HRESULT `0x80070570` otherwise. Worth knowing before writing the next
+  theme probe.)
+
+  **Why this took five fixtures to find.** The tier had been narrowed four
+  times already, each time against a real deck whose PowerPoint export
+  disagreed with it: `lo_sd_tdf89927.pptx` and `lo_sd_tdf106638.pptx`
+  (placeholders carved out), `poi_bug65228.pptx` (the `a:spDef`/`a:txDef`
+  split, whose black footer this engine painted and PowerPoint does not),
+  `poi_bug64693.pptx` (a direct `a:noFill` made to beat an inert sibling
+  `a:fillRef`). `poi_ArtisticEffectSample.pptx` slide2 was the fifth: its
+  slideLayout's fill-less "Rectangle 8" copyright footer took `a:spDef`'s
+  `accent1` (`C82323`) and painted a solid red band across the bottom of a
+  slide PowerPoint leaves white. Every one of those four carve-outs is a
+  special case of "the tier does not exist", so they are gone with it.
+
+  **The code**: `crates/xenon-core/src/theme.rs` only -- the tier drops out
+  of `collect_fills_with_chain`, and the twelve `object_defaults_*` /
+  `resolve_object_defaults_fill*` functions it was the only caller of go
+  with it (net -817 lines). The two `resolve_slide_fills_with_chain_*`
+  tests that asserted the tier fires now assert it does not, against the
+  same theme fixture; the three that asserted it must *not* fire in
+  various circumstances still pass unchanged.
+
+  **Result**: `poi_ArtisticEffectSample_s2` blur **3.640 -> 2.824**,
+  meanabs 4.014 -> 3.284. Corpus A/B over all 185 fixtures' slide 1 (172
+  render): **one PNG changed**, `oxpt_PB001-Input2`, blur **8.507 ->
+  6.446** -- also an improvement, and a fixture nobody was looking at. A
+  second sweep over slides 2 and 3 of every deck whose theme authors a
+  non-empty `a:spDef`/`a:txDef` (the exact at-risk population) is the rest
+  of the regression net.
+
+  **Still open on `poi_ArtisticEffectSample_s2`**, both measured and both
+  someone else's ticket: the title and subtitle text sit about 8 px low
+  and 7 px right of PowerPoint's, and the `a:alphaModFix amt="52000"`
+  photo filling the slide is a few counts more saturated than PowerPoint's
+  (signed mean difference over a photo-only region `(+3.4, +5.9, -0.7)`).
+  Neither is a fill-resolution problem.
 - **`a:scene3d` rotating camera on a picture** (worktree `wt-s3d-cam-r2`,
   detached off `land/unified` @ `d9f8405`): a `p:pic` whose `p:spPr`
   carries an `a:camera` from the orthographic family with an explicit
