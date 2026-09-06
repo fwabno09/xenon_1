@@ -7122,10 +7122,19 @@ fn run_font_bytes(
     italic: bool,
     text: &str,
 ) -> &'static [u8] {
+    // A face named for a heavy weight ("Arial Black") resolves to the
+    // bundled family's BOLD, not its regular: the substitution
+    // `family_for_typeface` performs is lossy in weight, and the run
+    // carries no `a:rPr@b` to recover it from (see
+    // `crate::fonts::typeface_is_heavy` for the measurement). Applied only
+    // to the bundled-substitute branch -- `host_face` is matching the real
+    // named face, which already has its own correct weight, so telling it
+    // "bold" would ask for a bold cut of a face that is already black.
+    let substitute_bold = bold || typeface.is_some_and(crate::fonts::typeface_is_heavy);
     let preferred = typeface
         .and_then(|name| crate::fonts::host_face(name, bold, italic))
-        .unwrap_or_else(|| resolve_face(family, bold, italic));
-    crate::fonts::face_covering_text(preferred, text, bold, italic)
+        .unwrap_or_else(|| resolve_face(family, substitute_bold, italic));
+    crate::fonts::face_covering_text(preferred, text, substitute_bold, italic)
 }
 
 /// The `xenon_raster::wmf::WmfFaces` an ActiveX control preview's own
