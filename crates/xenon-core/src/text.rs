@@ -2404,11 +2404,14 @@ fn lst_style_lvl_bullet_font(body_bag: &UnknownBag, level: u8) -> Option<String>
 /// does not preserve (a caller that needs to tell them apart still has
 /// [`xenon_model::tree::ParaProps::bullet`] itself, one level up).
 ///
-/// **`BulletKind::AutoNum` is resolved here but not painted** — see
-/// [`crate::render::build_glyph_runs`]'s own doc comment for exactly
-/// where that documented, narrower-scope gap is drawn (auto-numbered
-/// bullets need list-level counter state across sibling paragraphs this
-/// resolver, scoped to one paragraph at a time, has no way to track).
+/// **`BulletKind::AutoNum` is resolved here and painted by
+/// [`crate::render::build_glyph_runs`]** — the list-level counter state
+/// auto-numbering needs across sibling paragraphs is not derivable one
+/// paragraph at a time, so it is not derived here: this resolver supplies
+/// the per-paragraph *inputs* ([`Self::kind`]'s own scheme/`startAt`, plus
+/// [`Self::level`], the counter's own key), and `crate::render`'s own
+/// `resolve_auto_num_bullet_labels` walks the whole already-resolved,
+/// document-ordered slice once to turn them into per-paragraph labels.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedParagraphBullet {
     /// The owning shape's identity — same identity space as
@@ -2433,6 +2436,22 @@ pub struct ResolvedParagraphBullet {
     /// ECMA-inheritance rule [`Self::size`]'s own "100% of the reference
     /// run" default follows.
     pub font_typeface: Option<String>,
+    /// This paragraph's own `a:pPr@lvl` outline level (absent = `0`, ECMA's
+    /// own default) — carried here because an auto-numbered list's own
+    /// counter is keyed **per level**, not per shape: a sublist nested
+    /// inside a numbered list runs its own independent sequence, and
+    /// stepping back out to the shallower level continues that shallower
+    /// sequence rather than restarting it.
+    ///
+    /// Real fixture (`Test_Examples/pptx/poi_au.asn.aes.www_conferences_
+    /// 2011_presentations_Fri_20Room4Level4_20930_20Maloney.pptx` slide2,
+    /// `Content Placeholder 2`): three level-0 `arabicPeriod` paragraphs
+    /// ("Rationale", "What can we learn…", "Bringing it all together") are
+    /// separated by seven level-1/level-2 unnumbered ones, and PowerPoint
+    /// still numbers them 1, 2, 3. Keyed per shape alone, those interleaved
+    /// deeper paragraphs would reset the sequence; ignored entirely, a real
+    /// nested numbered sublist would continue its parent's count.
+    pub level: u8,
 }
 
 /// Resolve every shape's own every-paragraph `a:pPr` bullet triple — see
@@ -2481,6 +2500,7 @@ fn resolve_shape_paragraph_bullets(shape: &Shape) -> Vec<ResolvedParagraphBullet
                 kind,
                 size,
                 font_typeface,
+                level: props.and_then(|p| p.level).unwrap_or(0),
             })
         })
         .collect()
@@ -2647,6 +2667,7 @@ fn resolve_shape_paragraph_bullets_with_chain(
                 kind,
                 size,
                 font_typeface,
+                level,
             })
         })
         .collect()
