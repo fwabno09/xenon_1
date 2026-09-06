@@ -7302,6 +7302,10 @@ fn build_glyph_runs(
     let mut prev_space_after_emu: i64 = 0;
     let mut is_first_para_in_shape = true;
     let mut prev_emitted_paragraph_index: Option<u32> = None;
+    // The size of the last line laid down so far in this shape, blank
+    // spacer paragraphs included -- what the NEXT paragraph's own first
+    // line sits under. See `ParaAdvance::preceding_line_sz_centipt`.
+    let mut last_line_sz_centipt: Option<i32> = None;
     // `(shape_id, paragraph_index, first_line_index)` for every paragraph
     // this loop actually produces at least one line for -- a run-less
     // paragraph contributes no `text_runs` entry at all (see
@@ -7332,6 +7336,7 @@ fn build_glyph_runs(
             prev_space_after_emu = 0;
             is_first_para_in_shape = true;
             prev_emitted_paragraph_index = None;
+            last_line_sz_centipt = None;
         }
 
         // The shape's own resolved insets, looked up once per paragraph
@@ -7406,6 +7411,8 @@ fn build_glyph_runs(
             prev_space_after_emu = blank
                 .and_then(|s| s.space_after)
                 .map_or(0, |v| spacing_to_emu(v, blank_sz));
+            // This blank paragraph IS the line the next one sits under.
+            last_line_sz_centipt = Some(blank_sz);
             is_first_para_in_shape = false;
         }
         prev_emitted_paragraph_index = Some(paragraph_index);
@@ -7453,8 +7460,16 @@ fn build_glyph_runs(
                 cumulative_gap_emu,
                 authored_line_height_emu,
                 ln_spc_reduction_pct1000,
+                preceding_line_sz_centipt: last_line_sz_centipt,
             },
         ));
+        // Every line this paragraph goes on to emit carries its own
+        // reference size, so that is what the paragraph BELOW sits under.
+        // A paragraph whose last wrapped line ends in a differently-sized
+        // run is the one case this simplification misses; no fixture here
+        // shows PowerPoint distinguishing it, and the alternative is
+        // re-deriving each paragraph's final line before it is laid out.
+        last_line_sz_centipt = Some(reference_sz);
         para_first_line.push((shape_id, paragraph_index, next_line_index));
         prev_space_after_emu = spacing
             .and_then(|s| s.space_after)
@@ -7772,11 +7787,21 @@ fn build_glyph_runs(
         let mut current_ln_spc_reduction: Option<i32> = None;
         let mut running_baseline_emu = 0i64;
         let mut prev_line_index: Option<u32> = None;
+        // The size of the line directly above the one being placed. Within
+        // a paragraph that is simply the previous emitted line; at a
+        // paragraph's own first line it is `ParaAdvance::
+        // preceding_line_sz_centipt`, which counts the blank spacer
+        // paragraphs this walk never sees.
+        let mut prev_line_sz_centipt: Option<i32> = None;
+        let mut current_para_first_line_index: Option<u32> = None;
+        let mut current_preceding_line_sz_centipt: Option<i32> = None;
         for (_, g) in &mut out[k..end] {
             while gap_idx < gaps.len() && gaps[gap_idx].first_line_index <= g.line_index {
                 current_gap_emu = gaps[gap_idx].cumulative_gap_emu;
                 current_authored_line_height_emu = gaps[gap_idx].authored_line_height_emu;
                 current_ln_spc_reduction = gaps[gap_idx].ln_spc_reduction_pct1000;
+                current_para_first_line_index = Some(gaps[gap_idx].first_line_index);
+                current_preceding_line_sz_centipt = gaps[gap_idx].preceding_line_sz_centipt;
                 gap_idx += 1;
             }
             let own_sz_emu = i64::from(g.sz_centipt) * 127;
@@ -7791,10 +7816,22 @@ fn build_glyph_runs(
                     // advance, see this pass's own doc comment above.
                     own_sz_emu
                 } else {
+                    // The line directly above this one: the previous
+                    // emitted line within a paragraph, or -- at a
+                    // paragraph's own first line -- whatever
+                    // `preceding_line_sz_centipt` recorded, blank spacer
+                    // paragraphs included.
+                    let above_sz_centipt = if current_para_first_line_index == Some(g.line_index) {
+                        current_preceding_line_sz_centipt
+                    } else {
+                        prev_line_sz_centipt
+                    };
                     current_authored_line_height_emu.unwrap_or_else(|| {
                         reduce_by_ln_spc_reduction(
-                            scaled_default_line_pitch_emu(
+                            mixed_size_default_line_pitch_emu(
+                                above_sz_centipt,
                                 g.sz_centipt,
+                                g.font_bytes,
                                 insets.line_spacing_pct1000,
                             ),
                             current_ln_spc_reduction,
@@ -7803,6 +7840,7 @@ fn build_glyph_runs(
                 };
                 running_baseline_emu = running_baseline_emu.saturating_add(pitch_emu);
                 prev_line_index = Some(g.line_index);
+                prev_line_sz_centipt = Some(g.sz_centipt);
             }
             // Solved backwards against this ENTRY's own size (not the
             // line-starting entry's), so every entry of a
@@ -8286,6 +8324,23 @@ fn build_glyph_runs(
 struct ParaAdvance {
     /// This paragraph's own first `line_index` within its shape.
     first_line_index: u32,
+    /// The size of the line directly ABOVE this paragraph's own first
+    /// line, or `None` when this paragraph starts its shape.
+    ///
+    /// Needed because the second pass walks only the lines that produced
+    /// entries, while a run-less paragraph between two real ones is still
+    /// a real line in PowerPoint's own stack — it just folds its advance
+    /// into [`Self::cumulative_gap_emu`] instead of emitting anything. To
+    /// [`mixed_size_default_line_pitch_emu`] that blank line is the line
+    /// above, and using the previous *emitted* line's size instead would
+    /// charge a size change to the wrong step.
+    ///
+    /// Real fixture: `poi_aascu.org_workarea_downloadasset.aspx_id=5864.
+    /// pptx` slide22 separates its 20pt list items with 20pt blank
+    /// spacers, and every one of those steps already matches PowerPoint
+    /// exactly. Reading the previous emitted line's 24pt subtitle across
+    /// the first spacer would have moved a step that is already correct.
+    preceding_line_sz_centipt: Option<i32>,
     /// The cumulative inter-paragraph gap (summed `a:spcAft` + `a:spcBef`
     /// pairs, plus every skipped run-less paragraph's own full blank-line
     /// advance) applying from this paragraph's first line onward.
@@ -8402,6 +8457,101 @@ fn authored_line_advance_emu(
 /// since the two always compose in that order at both call sites
 /// ([`build_glyph_runs`]'s blank-paragraph fold and its per-line
 /// running-baseline walk).
+/// [`scaled_default_line_pitch_emu`] for a line whose own size differs
+/// from the size of the line directly above it: the default advance spans
+/// **the previous line's descent plus this line's ascent**, not 1.2em of
+/// this line's own size alone.
+///
+/// **Why the flat model is right until a size changes, and only then wrong.**
+/// [`xenon_core::text::default_line_pitch_emu`]'s 1.2em is a measured
+/// value and stays exactly that here: this function splits that same 1.2em
+/// between the two lines it actually spans, in the proportions the font's
+/// own `winAscent`/`winDescent` give, instead of charging all of it to the
+/// lower line. For two lines of equal size the split sums back to the
+/// identical 1.2em, which is why this is not merely *close* to the old
+/// behaviour there but returns [`scaled_default_line_pitch_emu`]'s own
+/// value verbatim — the same-size path is short-circuited below rather
+/// than recomputed, so it cannot drift by even one EMU of rounding.
+///
+/// **Measured** on `Test_Examples/pptx/poi_aascu.org_workarea_
+/// downloadasset.aspx_id=5864.pptx` slide22 against its real PowerPoint
+/// export (960x720, 9525 EMU/px). That slide stacks a 32pt line, a 24pt
+/// line, then 20pt list items separated by 20pt blank spacers:
+///
+/// * every 20pt-to-20pt step matches PowerPoint exactly at 64px today, and
+///   is left byte-identical by this function;
+/// * the one 32pt-to-24pt step does not: PowerPoint advances ~41.4px where
+///   1.2 x 24pt gives 38.4px, and that ~3px then carries down the entire
+///   block below it.
+///
+/// Carlito's `winAscent`/`winDescent` are 1950/550 per 2048 em units,
+/// so this returns `1.2 x (550 x 32pt + 1950 x 24pt) / 2500` = 392582 EMU
+/// = 41.22px for that step, inside the +-0.5px an ink-row edge can
+/// resolve. Every one of that slide's ten ink bands then lands within
+/// 1px of PowerPoint's own rows, against a mean 2.6px error before.
+///
+/// **Scope, stated rather than implied.** Only the DEFAULT pitch is
+/// touched: a paragraph with an authored `a:lnSpc` keeps that value
+/// unchanged (an authored line height is an explicit instruction, not a
+/// metric to interpolate), and `line_spacing_pct1000` and
+/// `lnSpcReduction` still scale the result exactly as before. One font
+/// supplies both ratios — the lower line's, whose entry is the one being
+/// placed — because `prev_sz_centipt` may be a blank spacer paragraph
+/// that has no resolved face of its own; the two lines are the same
+/// family in every fixture here, and the ratio only ever decides how the
+/// fixed 1.2em is split.
+///
+/// **A run-less spacer paragraph's own blank line still advances flat,
+/// and that asymmetry is deliberate.** The advance *out of* a blank line
+/// spans correctly — the emitted line below it reads that blank's size as
+/// its `preceding_line_sz_centipt` — but the advance *into* one is summed
+/// in `build_glyph_runs`' first pass, which runs before any face is
+/// resolved: a paragraph with no runs has no `a:rPr` and so no font to
+/// take a descent/ascent ratio from, and substituting the engine's own
+/// default face there would be inventing a metric rather than reading
+/// one. So `scaled_default_line_pitch_emu` still sizes that step off the
+/// blank's own size alone. The gap is visible on
+/// `poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slide1, whose
+/// 28pt spacer sits under a 34pt line; closing it needs the blank's face,
+/// which is a resolver change, not a change here.
+fn mixed_size_default_line_pitch_emu(
+    prev_sz_centipt: Option<i32>,
+    sz_centipt: i32,
+    font_bytes: Option<&'static [u8]>,
+    line_spacing_pct1000: i64,
+) -> i64 {
+    let flat = || scaled_default_line_pitch_emu(sz_centipt, line_spacing_pct1000);
+    // Same size (the overwhelmingly common case), no line above at all, or
+    // a face whose OS/2 metrics this engine cannot read: the measured flat
+    // model, bit-for-bit.
+    let Some(prev_sz_centipt) = prev_sz_centipt else {
+        return flat();
+    };
+    if prev_sz_centipt == sz_centipt {
+        return flat();
+    }
+    let Some((asc_pct1000, desc_pct1000)) = font_bytes.and_then(win_ascent_descent_ratios_pct1000)
+    else {
+        return flat();
+    };
+    let total_pct1000 = asc_pct1000.saturating_add(desc_pct1000);
+    if total_pct1000 <= 0 {
+        return flat();
+    }
+    // One unreduced fraction, one `round_emu` site (App K B.46), the same
+    // discipline `spacing_to_emu` documents: the 6/5 is
+    // `default_line_pitch_emu`'s own measured 1.2em, and dividing by
+    // `total_pct1000` is what keeps the two shares summing back to it.
+    round_emu(
+        (i128::from(desc_pct1000) * i128::from(prev_sz_centipt)
+            + i128::from(asc_pct1000) * i128::from(sz_centipt))
+            * 127
+            * 6
+            * i128::from(line_spacing_pct1000),
+        i128::from(total_pct1000) * 5 * 100_000,
+    )
+}
+
 fn scaled_default_line_pitch_emu(sz_centipt: i32, line_spacing_pct1000: i64) -> i64 {
     round_emu(
         i128::from(default_line_pitch_emu(sz_centipt)) * i128::from(line_spacing_pct1000),
@@ -12067,11 +12217,25 @@ mod build_glyph_runs_wrapping_tests {
     /// (shape id=8), the fixture that motivated the running-baseline
     /// model: paragraphs sized 40/34/34/(run-less 28)/24/20pt with no
     /// `a:lnSpc`/`a:spcBef`/`a:spcAft` authored anywhere. Each emitted
-    /// line advances by the default 1.2em pitch of its own size, and the
     /// skipped run-less spacer paragraph contributes one full blank-line
-    /// advance of its own `a:endParaRPr@sz` -- the real PowerPoint export
-    /// steps its baselines 54-55px / 44.8px / 38.4px for the 34/28/24pt
-    /// cases, all 1.2 x the line's own em within +-2px.
+    /// advance of its own `a:endParaRPr@sz`, and every advance spans the line
+    /// above's descent plus its own ascent
+    /// ([`mixed_size_default_line_pitch_emu`]) -- which for the two
+    /// equal-sized 34pt lines is exactly the 1.2em of their own size, and for
+    /// the three steps that DO change size is not.
+    ///
+    /// **This test previously asserted the flat 1.2em for all four steps.**
+    /// It was written when that was the whole model, off an export reading of
+    /// "54-55px / 44.8px / 38.4px for the 34/28/24pt cases, all 1.2 x the
+    /// line's own em within +-2px" -- a tolerance wide enough to cover both
+    /// models, so it never distinguished them. Re-measured directly against
+    /// that same export: this shape's own ink spans 248px from its first band
+    /// to its last in PowerPoint, 244px under the flat model and **248px**
+    /// under this one, and the slide's own blurabs against the export goes
+    /// **11.707 -> 10.613**. The per-band deltas are not quoted here because
+    /// this engine still wraps `TextBox 7`'s own 34pt paragraphs onto
+    /// different lines than PowerPoint does, which moves ink rows for a
+    /// reason this pass does not address.
     #[test]
     fn build_glyph_runs_advances_by_each_lines_own_default_pitch_and_keeps_a_skipped_run_less_paragraphs_blank_line_advance(
     ) {
@@ -12105,25 +12269,37 @@ mod build_glyph_runs_wrapping_tests {
         assert_eq!(glyph_runs.len(), 5, "five emitted lines: {glyph_runs:?}");
         let baselines: Vec<i64> = glyph_runs.iter().map(|(_, g)| baseline_emu(g)).collect();
         let steps: Vec<i64> = baselines.windows(2).map(|w| w[1] - w[0]).collect();
+        let carlito = Some(CARLITO_REGULAR);
         assert_eq!(
             steps,
             vec![
-                // Title lines 1 and 2: each advances by the default
-                // pitch of its own 34pt size.
+                // 40pt -> 34pt: a size change, so this spans the 40pt
+                // line's descent and the 34pt line's ascent.
+                mixed_size_default_line_pitch_emu(Some(4000), 3400, carlito, 100_000),
+                // 34pt -> 34pt: equal sizes, so still exactly the flat
+                // 1.2em of that size -- unchanged by the spanning model,
+                // and asserted as the flat value to say so outright.
                 default_line_pitch_emu(3400),
-                default_line_pitch_emu(3400),
-                // The Ferguson line: its own 24pt default pitch PLUS the
-                // skipped 28pt spacer paragraph's full blank-line
-                // advance -- the blank line must not vanish.
-                default_line_pitch_emu(2800) + default_line_pitch_emu(2400),
-                // The Harvard line: its own 20pt default pitch.
-                default_line_pitch_emu(2000),
+                // The Ferguson line: the skipped 28pt spacer paragraph's
+                // own full blank-line advance (the blank line must not
+                // vanish), then the 24pt line spanning that 28pt blank's
+                // descent -- NOT the 34pt line above it, which the blank
+                // stands between.
+                default_line_pitch_emu(2800)
+                    + mixed_size_default_line_pitch_emu(Some(2800), 2400, carlito, 100_000),
+                // The Harvard line: 24pt -> 20pt, another size change.
+                mixed_size_default_line_pitch_emu(Some(2400), 2000, carlito, 100_000),
             ],
-            "the five emitted lines' baseline-to-baseline advances must \
-             be each line's own default 1.2em pitch, with the run-less \
-             spacer paragraph's own full blank-line advance folded in \
-             before the 24pt line: {baselines:?}"
+            "each emitted line's advance spans the line above's descent \
+             plus its own ascent, with the run-less spacer paragraph's own \
+             full blank-line advance folded in before the 24pt line and \
+             standing as the line the 24pt one sits under: {baselines:?}"
         );
+        // The equal-size step is the flat pitch and the size-changing ones
+        // are not -- stated as an assertion so the test cannot silently
+        // degenerate into "whatever the function returns".
+        assert_eq!(steps[1], default_line_pitch_emu(3400));
+        assert_ne!(steps[3], default_line_pitch_emu(2000));
     }
 
     // -- `a:buChar` bullets (Char kind only; AutoNum/None/absent stay
@@ -12635,6 +12811,77 @@ mod build_glyph_runs_wrapping_tests {
             shape_glyphs_emu("1.", sz_centipt, CARLITO_REGULAR),
             "the first arabicPeriod item's own mark is \"1.\": {glyph_runs:?}"
         );
+    }
+
+    #[test]
+    fn a_same_size_step_keeps_the_flat_measured_pitch_bit_for_bit() {
+        // The overwhelmingly common case, and the one this change must not
+        // move: two lines of one size still advance by exactly
+        // `default_line_pitch_emu`'s own measured 1.2em. Asserted against
+        // `scaled_default_line_pitch_emu` itself rather than a literal, so
+        // the two can never drift apart.
+        for sz in [1000, 1800, 2000, 2400, 3200, 5400] {
+            for pct in [100_000, 85_000] {
+                assert_eq!(
+                    mixed_size_default_line_pitch_emu(Some(sz), sz, Some(CARLITO_REGULAR), pct),
+                    scaled_default_line_pitch_emu(sz, pct),
+                    "equal sizes must take the flat pitch verbatim (sz={sz}, pct={pct})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_absent_line_above_or_face_falls_back_to_the_flat_pitch() {
+        // A shape's own first line has nothing above it, and a face whose
+        // OS/2 metrics cannot be read gives no split to apply: both keep
+        // the historical value rather than a half-computed one (REL-REQ-5).
+        assert_eq!(
+            mixed_size_default_line_pitch_emu(None, 2400, Some(CARLITO_REGULAR), 100_000),
+            scaled_default_line_pitch_emu(2400, 100_000)
+        );
+        assert_eq!(
+            mixed_size_default_line_pitch_emu(Some(3200), 2400, None, 100_000),
+            scaled_default_line_pitch_emu(2400, 100_000)
+        );
+        assert_eq!(
+            mixed_size_default_line_pitch_emu(Some(3200), 2400, Some(&[]), 100_000),
+            scaled_default_line_pitch_emu(2400, 100_000),
+            "adversarial non-font bytes degrade, never panic"
+        );
+    }
+
+    #[test]
+    fn a_size_change_spans_the_line_aboves_descent_plus_this_lines_ascent() {
+        // `Test_Examples/pptx/poi_aascu.org_workarea_downloadasset.aspx_
+        // id=5864.pptx` slide22's own 32pt-to-24pt step. Carlito's OS/2
+        // `usWinAscent`/`usWinDescent` are 1950/550 per a 2048 em, so the
+        // 1.2em is split 95215/26855 per 100000 and the advance is
+        // `1.2 x (550 x 3200 + 1950 x 2400) / 2500` centipoints of EMU.
+        let flat = scaled_default_line_pitch_emu(2400, 100_000);
+        assert_eq!(flat, 365_760, "1.2 x 24pt");
+        let mixed =
+            mixed_size_default_line_pitch_emu(Some(3200), 2400, Some(CARLITO_REGULAR), 100_000);
+        assert_eq!(mixed, 392_582);
+        // 26822 EMU = 2.82px at this deck's 9525 EMU/px, against the ~3px
+        // the real PowerPoint export's own ink rows are short by.
+        assert_eq!(mixed - flat, 26_822);
+    }
+
+    #[test]
+    fn a_step_down_in_size_advances_less_than_a_step_up() {
+        // Direction sanity, and the property that makes this a *span*
+        // rather than a fudge: going 32pt -> 24pt must advance less than
+        // 24pt -> 32pt, and each must sit between the two flat pitches.
+        let down =
+            mixed_size_default_line_pitch_emu(Some(3200), 2400, Some(CARLITO_REGULAR), 100_000);
+        let up =
+            mixed_size_default_line_pitch_emu(Some(2400), 3200, Some(CARLITO_REGULAR), 100_000);
+        let flat_small = scaled_default_line_pitch_emu(2400, 100_000);
+        let flat_large = scaled_default_line_pitch_emu(3200, 100_000);
+        assert!(down < up, "down={down} up={up}");
+        assert!(flat_small < down && down < flat_large, "down={down}");
+        assert!(flat_small < up && up < flat_large, "up={up}");
     }
 
     #[test]
