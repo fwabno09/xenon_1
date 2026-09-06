@@ -5196,6 +5196,74 @@ mod tests {
         }
     }
 
+    /// [`shadow_skew_path`]'s own arithmetic on the real
+    /// `lo_sd_tdf114848.pptx` numbers: `@sy="30000"` and
+    /// `@kx="-1800000"` (-30 degrees), anchored on a line bottom at
+    /// y=124, offset by `@dist`/`@dir`'s own (-7.18, -19.73) px.
+    ///
+    /// Three points pin the whole map. A point ON the anchor line only
+    /// translates (its distance from the anchor is zero, so neither the
+    /// scale nor the shear can move it). A point 50px ABOVE the anchor --
+    /// roughly this title's cap height -- must come back 30% as far above
+    /// it, and must shift RIGHT, because `tan(-30deg)` times a negative
+    /// (upward) distance is positive. And the shear must read the
+    /// UNSCALED distance: 50px gives `0.57735 * 50 = 28.87`, where reading
+    /// the scaled 15px would give only 8.66. That difference is exactly
+    /// what the fit against PowerPoint's own render settled.
+    #[test]
+    fn shadow_skew_path_flattens_and_shears_about_the_anchor_line() {
+        let anchor_y = 124.0_f32;
+        let (sy, tan_kx) = (0.30_f32, (-30.0_f64).to_radians().tan() as f32);
+        let (dx, dy) = (-7.182_f32, -19.734_f32);
+        let path = GlyphPath {
+            commands: vec![
+                GlyphPathCommand::MoveTo(100.0, anchor_y),
+                GlyphPathCommand::LineTo(100.0, anchor_y - 50.0),
+                GlyphPathCommand::Close,
+            ],
+        };
+        let out = shadow_skew_path(&path, anchor_y, sy, tan_kx, dx, dy);
+        let GlyphPathCommand::MoveTo(x0, y0) = out.commands[0] else {
+            panic!("first command stays a MoveTo");
+        };
+        assert!(
+            (x0 - (100.0 + dx)).abs() < 0.01 && (y0 - (anchor_y + dy)).abs() < 0.01,
+            "a point on the anchor line only translates: got ({x0}, {y0})"
+        );
+        let GlyphPathCommand::LineTo(x1, y1) = out.commands[1] else {
+            panic!("second command stays a LineTo");
+        };
+        assert!(
+            (y1 - (anchor_y - 15.0 + dy)).abs() < 0.01,
+            "50px above the anchor flattens to 30% = 15px above it: got y={y1}"
+        );
+        assert!(
+            (x1 - (100.0 + 28.8675 + dx)).abs() < 0.02,
+            "and shears right by tan(30deg) * the UNSCALED 50px = 28.87, \
+             not by the scaled 15px (8.66): got x={x1}"
+        );
+        assert!(
+            matches!(out.commands[2], GlyphPathCommand::Close),
+            "Close carries through untouched"
+        );
+    }
+
+    /// The identity transform is a pure translation -- what every corpus
+    /// fixture but one authors, and the case that must not move.
+    #[test]
+    fn shadow_skew_path_with_identity_scale_and_no_shear_only_translates() {
+        let path = GlyphPath {
+            commands: vec![GlyphPathCommand::QuadTo(10.0, 20.0, 30.0, 40.0)],
+        };
+        let out = shadow_skew_path(&path, 100.0, 1.0, 0.0, 3.0, -4.0);
+        let GlyphPathCommand::QuadTo(cx, cy, x, y) = out.commands[0] else {
+            panic!("stays a QuadTo");
+        };
+        assert!((cx - 13.0).abs() < 1e-4 && (cy - 16.0).abs() < 1e-4);
+        assert!((x - 33.0).abs() < 1e-4 && (y - 36.0).abs() < 1e-4);
+    }
+
+
     #[test]
     fn renders_a_valid_png_with_correct_dimensions() {
         let resolved = ResolvedScene {
@@ -7737,6 +7805,9 @@ mod tests {
             dx_emu: 27_000,
             dy_emu: 27_000,
             blur_emu: 38_100,
+            sy_pct1000: 100_000,
+            kx_60000ths: 0,
+            algn_bottom: true,
         };
         let run_with = |shadow: Option<ShadowPaint>| GlyphRunPaint {
             line_index: 0,
@@ -7833,6 +7904,9 @@ mod tests {
             dx_emu: 476_250, // 50px at scale 1.0 -- large, unmissable
             dy_emu: 0,
             blur_emu: 0, // hard-edged: one exact offset copy, easiest to localize
+            sy_pct1000: 100_000,
+            kx_60000ths: 0,
+            algn_bottom: true,
         };
         let run = GlyphRunPaint {
             line_index: 0,
@@ -9269,6 +9343,9 @@ mod tests {
             dx_emu: 0,
             dy_emu: 23_000,
             blur_emu: 40_000,
+            sy_pct1000: 100_000,
+            kx_60000ths: 0,
+            algn_bottom: true,
         };
         let without_shadow_png =
             render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_and_background_image(
@@ -9444,6 +9521,9 @@ mod tests {
             dx_emu: 0,
             dy_emu: 23_000,   // 2.415px straight down (real theme dist)
             blur_emu: 40_000, // 4.199px (real theme blurRad)
+            sy_pct1000: 100_000,
+            kx_60000ths: 0,
+            algn_bottom: true,
         };
         let render = |shadows: &[(ObjectId, ShadowPaint)]| -> Vec<u8> {
             let png_bytes =
