@@ -5902,6 +5902,9 @@ fn real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_than_the_same_
                     dx_emu: sh.dx_emu,
                     dy_emu: sh.dy_emu,
                     blur_emu: sh.blur_emu,
+                    sy_pct1000: sh.sy_pct1000,
+                    kx_60000ths: sh.kx_60000ths,
+                    algn_bottom: sh.algn_bottom,
                 },
             )
         })
@@ -6497,6 +6500,9 @@ fn real_world_poi_alterman_security_slide1_subtitle_italic_paints_differently_th
                     dx_emu: sh.dx_emu,
                     dy_emu: sh.dy_emu,
                     blur_emu: sh.blur_emu,
+                    sy_pct1000: sh.sy_pct1000,
+                    kx_60000ths: sh.kx_60000ths,
+                    algn_bottom: sh.algn_bottom,
                 },
             )
         })
@@ -7565,6 +7571,9 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
                     dx_emu: sh.dx_emu,
                     dy_emu: sh.dy_emu,
                     blur_emu: sh.blur_emu,
+                    sy_pct1000: sh.sy_pct1000,
+                    kx_60000ths: sh.kx_60000ths,
+                    algn_bottom: sh.algn_bottom,
                 },
             )
         })

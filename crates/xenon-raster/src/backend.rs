@@ -795,6 +795,17 @@ pub struct ShadowPaint {
     pub dy_emu: i64,
     /// `a:outerShdw@blurRad`, EMU.
     pub blur_emu: i64,
+    /// `a:outerShdw@sy`, Pct1000 (`100_000` = 100%, ECMA's default) --
+    /// the shadow silhouette's own vertical scale about its alignment
+    /// anchor.
+    pub sy_pct1000: i32,
+    /// `a:outerShdw@kx`, sixty-thousandths of a degree (`0` = none) -- the
+    /// shadow silhouette's own x-shear about that same anchor.
+    pub kx_60000ths: i64,
+    /// Whether `@algn`'s vertical half is bottom (see
+    /// `xenon_core::theme::ResolvedOuterShadow`'s own `algn_bottom` for why
+    /// only the vertical half can matter to these two).
+    pub algn_bottom: bool,
 }
 
 /// One shape's resolved `a:softEdge` effect (whether authored directly in

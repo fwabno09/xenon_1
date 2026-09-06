@@ -2858,6 +2858,27 @@ pub struct ResolvedOuterShadow {
     pub dy_emu: i64,
     /// `a:outerShdw@blurRad`, EMU (`0` when unauthored, ECMA's default).
     pub blur_emu: i64,
+    /// `a:outerShdw@sy`, Pct1000 (`100_000` = 100%, ECMA's default and the
+    /// overwhelmingly common value) -- the shadow silhouette's own vertical
+    /// scale about the alignment anchor. `30_000` flattens it to 30% of the
+    /// caster's height, which is what "the shadow falls on the ground"
+    /// WordArt presets author.
+    pub sy_pct1000: i32,
+    /// `a:outerShdw@kx`, sixty-thousandths of a degree (`0` = no shear,
+    /// ECMA's default) -- the shadow silhouette's own x-shear about the
+    /// alignment anchor, applied to the **unscaled** distance from that
+    /// anchor (measured; see `xenon_raster::render::paint_glyph_shadow`).
+    pub kx_60000ths: i64,
+    /// Whether `a:outerShdw@algn`'s vertical half is *bottom* -- `true` for
+    /// `b`/`bl`/`br` and for an absent `@algn` (ECMA's own default is `b`).
+    ///
+    /// Only the vertical half can matter: [`Self::sy_pct1000`] scales `y`
+    /// about the anchor and [`Self::kx_60000ths`] shears `x` *as a function
+    /// of* `y`, so neither transform has an x-origin at all -- the `l` in
+    /// `bl` is geometrically inert here. A non-bottom `@algn` (`t*`/`ctr*`)
+    /// is recognized and left unapplied rather than guessed at: no corpus
+    /// fixture authors one, so there is nothing to verify an anchor against.
+    pub algn_bottom: bool,
 }
 
 /// `dist`/`dir` (EMU / sixty-thousandths-of-a-degree, ECMA
@@ -3027,11 +3048,19 @@ pub fn effect_style_slot_outer_shadow(
     let color_node = *color_choice_children(theme_tree, children).first()?;
     let color = resolve_phclr_color_node(theme_tree, color_node, ref_color, clr_map, scheme)?;
     let (dx_emu, dy_emu) = shadow_offset_emu(dist, dir);
+    // `@sx`/`@sy`/`@kx`/`@ky`/`@algn` are read only on the direct-authoring
+    // path (`outer_shadow_in_effect_lst_text`). A theme `a:effectStyleLst`
+    // entry authoring a skewed shadow is schema-legal but appears nowhere in
+    // the corpus, so this path keeps ECMA's own identity defaults rather than
+    // growing a second, unverifiable reader.
     Some(ResolvedOuterShadow {
         color,
         dx_emu,
         dy_emu,
         blur_emu,
+        sy_pct1000: 100_000,
+        kx_60000ths: 0,
+        algn_bottom: true,
     })
 }
 
@@ -3122,6 +3151,14 @@ fn outer_shadow_in_effect_lst_text(
             .unwrap_or(0)
     };
     let (blur_emu, dist, dir) = (attr_i64("blurRad"), attr_i64("dist"), attr_i64("dir"));
+    // `@sy`'s ECMA default is 100%, not 0, so it cannot share `attr_i64`'s
+    // unwrap_or(0) -- a missing `@sy` means "no scaling", never "collapse
+    // this shadow to zero height".
+    let attr_i64_or = |name: &str, default: i64| -> i64 {
+        extract_own_attr(text, shdw_start, name)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(default)
+    };
     let FillRef { base, transforms } = color_ref_in(&text[shdw_start..shdw_end])?;
     let rgb = resolve_fill_color_ref(&base, clr_map, scheme)?;
     let color = apply_color_transforms((rgb.r, rgb.g, rgb.b), &transforms);
@@ -3131,6 +3168,10 @@ fn outer_shadow_in_effect_lst_text(
         dx_emu,
         dy_emu,
         blur_emu,
+        sy_pct1000: i32::try_from(attr_i64_or("sy", 100_000)).unwrap_or(100_000),
+        kx_60000ths: attr_i64_or("kx", 0),
+        algn_bottom: extract_own_attr(text, shdw_start, "algn")
+            .is_none_or(|s| s.starts_with('b')),
     })
 }
 

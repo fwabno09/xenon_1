@@ -6973,6 +6973,9 @@ fn resolved_shadow_to_paint(shadow: ResolvedOuterShadow) -> ShadowPaint {
         dx_emu: shadow.dx_emu,
         dy_emu: shadow.dy_emu,
         blur_emu: shadow.blur_emu,
+        sy_pct1000: shadow.sy_pct1000,
+        kx_60000ths: shadow.kx_60000ths,
+        algn_bottom: shadow.algn_bottom,
     }
 }
 

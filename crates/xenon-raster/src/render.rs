@@ -3941,6 +3941,65 @@ pub fn render_scene_jpeg_with_fills_kinds_strokes_widths_styles_scale_background
     encode_jpeg(buf.width, buf.height, &buf.pixels)
 }
 
+/// Map one glyph outline through `a:outerShdw`'s own scale+shear about a
+/// horizontal anchor line -- [`paint_glyph_shadow`]'s geometry half.
+///
+///     x' = x + tan(kx) * (y - anchor_y) + dx
+///     y' = anchor_y + sy * (y - anchor_y) + dy
+///
+/// **The shear reads the UNSCALED distance from the anchor** (`y -
+/// anchor_y`, not `sy * (y - anchor_y)`). That ordering is measured, not
+/// chosen: fitting the shear coefficient freely against PowerPoint's own
+/// render of `lo_sd_tdf114848.pptx` slide1 recovers -0.566, against
+/// `tan(-30deg) = -0.577` -- and the post-scale ordering would have
+/// required -0.173, which is nowhere near the fitted value.
+///
+/// Applied to every control point uniformly. An affine map's image of a
+/// Bezier is exactly the Bezier of the mapped control points, so the
+/// quads/cubics stay faithful rather than approximated -- the same
+/// property [`crate::glyph`]'s own faux-italic shear already relies on.
+fn shadow_skew_path(
+    path: &GlyphPath,
+    anchor_y: f32,
+    sy: f32,
+    tan_kx: f32,
+    dx: f32,
+    dy: f32,
+) -> GlyphPath {
+    let map = |x: f32, y: f32| -> (f32, f32) {
+        let v = y - anchor_y;
+        (x + tan_kx * v + dx, anchor_y + sy * v + dy)
+    };
+    let commands = path
+        .commands
+        .iter()
+        .map(|cmd| match *cmd {
+            GlyphPathCommand::MoveTo(x, y) => {
+                let (x, y) = map(x, y);
+                GlyphPathCommand::MoveTo(x, y)
+            }
+            GlyphPathCommand::LineTo(x, y) => {
+                let (x, y) = map(x, y);
+                GlyphPathCommand::LineTo(x, y)
+            }
+            GlyphPathCommand::QuadTo(cx, cy, x, y) => {
+                let (cx, cy) = map(cx, cy);
+                let (x, y) = map(x, y);
+                GlyphPathCommand::QuadTo(cx, cy, x, y)
+            }
+            GlyphPathCommand::CurveTo(cx0, cy0, cx1, cy1, x, y) => {
+                let (cx0, cy0) = map(cx0, cy0);
+                let (cx1, cy1) = map(cx1, cy1);
+                let (x, y) = map(x, y);
+                GlyphPathCommand::CurveTo(cx0, cy0, cx1, cy1, x, y)
+            }
+            GlyphPathCommand::Close => GlyphPathCommand::Close,
+        })
+        .collect();
+    GlyphPath { commands }
+}
+
+
 /// Paint one shape's own resolved [`GlyphRunPaint`] — see
 /// [`render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_and_glyph_runs`]'s
 /// own doc comment for the documented pen-origin/baseline
@@ -4154,15 +4213,39 @@ fn paint_glyph_shadow(
     let dx = emu_to_px_subpixel(shadow.dx_emu, scale_fx);
     let dy = emu_to_px_subpixel(shadow.dy_emu, scale_fx);
     let blur_px = emu_to_px_subpixel(shadow.blur_emu, scale_fx);
+    // `a:outerShdw@sy`/`@kx`: the shadow silhouette is scaled and sheared
+    // about the alignment anchor before it is offset. Identity (the
+    // overwhelmingly common case, and every corpus fixture but one) takes
+    // the original path verbatim -- built directly at the offset origin,
+    // exactly as before -- so no existing render moves by so much as a ULP.
+    let skewed = shadow.algn_bottom
+        && (shadow.sy_pct1000 != 100_000 || shadow.kx_60000ths != 0)
+        && shadow.sy_pct1000 > 0;
     let Some(local_path) = crate::glyph::glyph_path_at(
         font_bytes,
         glyph_id,
         ppem,
-        origin_x + dx,
-        origin_y + dy,
+        if skewed { origin_x } else { origin_x + dx },
+        if skewed { origin_y } else { origin_y + dy },
         italic,
     ) else {
         return;
+    };
+    let local_path = if skewed {
+        // `algn="b*"` anchors on the *line's* own bottom, i.e. the baseline
+        // plus this face's descent -- not the text box's. Measured, not
+        // assumed: see this function's own doc comment.
+        let descent_px = crate::glyph::vertical_metrics(font_bytes, ppem).map_or(0.0, |(_, d)| d);
+        shadow_skew_path(
+            &local_path,
+            origin_y + descent_px,
+            (shadow.sy_pct1000 as f32) / 100_000.0,
+            ((shadow.kx_60000ths as f64) / 60_000.0).to_radians().tan() as f32,
+            dx,
+            dy,
+        )
+    } else {
+        local_path
     };
     let Some(device_path) = crate::backend::transform_glyph_path_into_quad(quad, &local_path)
     else {
