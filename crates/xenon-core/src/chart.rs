@@ -382,6 +382,19 @@ pub struct RawChart {
     pub categories: Vec<String>,
     /// Every `c:ser`, document order.
     pub series: Vec<RawChartSeries>,
+    /// The value axis's own authored `c:valAx/c:scaling/c:min` and
+    /// `c:max`, in [`VALUE_MICROS_SCALE`] units — `None` on either side
+    /// when that bound is left to auto-scaling (the overwhelmingly common
+    /// case). See [`value_axis_bounds`] for why an authored bound wins
+    /// outright over the computed range.
+    /// `c:plotArea/c:layout/c:manualLayout[@layoutTarget="inner"]` as
+    /// `[x, y, w, h]` fractions of the chart frame, in millionths, or
+    /// `None` when the deck authors no inner layout (the common case) —
+    /// see [`plot_area_inner_layout`].
+    pub plot_area_inner: Option<[i64; 4]>,
+    pub value_axis_min: Option<i64>,
+    /// [`Self::value_axis_min`]'s upper sibling.
+    pub value_axis_max: Option<i64>,
     /// `c:barChart/c:gapWidth@val` — the empty space between two
     /// adjacent category clusters, as a percentage of one bar's own
     /// width (`ST_GapAmount`, ECMA's own documented default `150` when
@@ -650,10 +663,16 @@ pub fn parse_chart_space(tree: &RawTree) -> Option<RawChart> {
     let chart_space_bg = sp_pr_bg_fill(tree, tree.root_index());
     let plot_area_bg = sp_pr_bg_fill(tree, plot_area);
 
+    let (value_axis_min, value_axis_max) = value_axis_bounds(tree, plot_area);
+    let plot_area_inner = plot_area_inner_layout(tree, plot_area);
+
     Some(RawChart {
         kind,
         categories,
         series,
+        plot_area_inner,
+        value_axis_min,
+        value_axis_max,
         bar_gap_width_pct,
         bar_overlap_pct,
         label_style,
@@ -1107,6 +1126,101 @@ fn major_gridline_color(tree: &RawTree, plot_area: usize) -> Option<FillRef> {
 
 /// Does any direct `plot_area` child named `axis_tag` (`b"valAx"` or
 /// `b"catAx"`) author a direct `c:majorGridlines` child.
+/// `c:plotArea/c:layout/c:manualLayout` with `layoutTarget="inner"` — the
+/// plot's own INNER rectangle, authored as fractions of the chart frame,
+/// returned as `[x, y, w, h]` in millionths.
+///
+/// **Why an authored layout has to win over the computed one.**
+/// [`crate::render::chart_plot_rect`] derives its plot box from fixed
+/// proportional margins plus text-extent reserves — its own doc comment
+/// calls that "a disclosed approximation, not a measured layout". When the
+/// deck states the box outright there is nothing to approximate, and the
+/// approximation can be badly wrong: `Test_Examples/pptx/
+/// poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slide 11
+/// authors `h=0.712` because it reserves the bottom quarter of the frame
+/// for 28 category labels rotated on their side, which this engine does
+/// not model and therefore does not reserve for — so the computed plot
+/// ran most of the way down the frame and every bar was drawn against the
+/// wrong baseline.
+///
+/// **`layoutTarget="inner"` only.** ECMA's default target is `outer`,
+/// which places the plot area INCLUDING its axis labels and tick marks —
+/// a different rectangle this engine has no way to convert into the inner
+/// one it actually paints against (that conversion is exactly the
+/// text-extent measurement it cannot do). An `outer` layout, or one
+/// missing any of the four values, therefore returns `None` and leaves the
+/// chart on the computed box, unchanged.
+///
+/// Values are clamped to `0.0..=1.0` and a non-positive width or height is
+/// rejected: a corrupt fraction must not produce an inverted or
+/// zero-area plot rect downstream (REL-REQ-5).
+fn plot_area_inner_layout(tree: &RawTree, plot_area: usize) -> Option<[i64; 4]> {
+    let layout = direct_child_by_local(tree, plot_area, b"layout")?;
+    let manual = direct_child_by_local(tree, layout, b"manualLayout")?;
+    let target = direct_child_by_local(tree, manual, b"layoutTarget")
+        .and_then(|n| element_attr_utf8(tree, n, b"val"));
+    if target.as_deref() != Some("inner") {
+        return None;
+    }
+    let frac = |tag: &[u8]| -> Option<i64> {
+        let node = direct_child_by_local(tree, manual, tag)?;
+        let raw = element_attr_utf8(tree, node, b"val")?;
+        let v = raw.trim().parse::<f64>().ok().filter(|f| f.is_finite())?;
+        Some((v.clamp(0.0, 1.0) * 1_000_000.0).round() as i64)
+    };
+    let (x, y, w, h) = (frac(b"x")?, frac(b"y")?, frac(b"w")?, frac(b"h")?);
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    Some([x, y, w, h])
+}
+
+/// The value axis's own AUTHORED range, `c:valAx/c:scaling/c:max` and
+/// `c:min`, in [`VALUE_MICROS_SCALE`] units — `(min, max)`, each `None`
+/// when that bound is left to auto-scaling.
+///
+/// **Why this stopped being a deferral.** This module's own doc comment
+/// used to list `c:scaling/c:max`/`c:min` among the things it deliberately
+/// does not read, on the grounds that the auto-computed range reproduces
+/// every driving fixture. `Test_Examples/pptx/
+/// poi_aascu.org_workarea_downloadasset.aspx_id=5864.pptx` slide 11 is the
+/// counter-example: its value axis authors `<c:max val="70"/>` over data
+/// whose own maximum is 59, so auto-scaling picks 60 and every bar on the
+/// slide paints 70/60 = 17% too tall, with all seven gridlines and their
+/// labels landing at the wrong height too.
+///
+/// An authored bound is not a hint — PowerPoint uses it verbatim — so it
+/// wins outright over [`crate::render::chart_value_axis`]'s computation
+/// rather than being blended with it. A bound this cannot parse (absent,
+/// empty, non-numeric, non-finite) leaves that side on auto-scaling, which
+/// is exactly the pre-existing behaviour.
+///
+/// Read off the FIRST `c:valAx` under the plot area, matching
+/// [`has_major_gridlines`]'s own single-value-axis assumption — a chart
+/// with two value axes is a secondary-axis chart, which this module does
+/// not model at all.
+fn value_axis_bounds(tree: &RawTree, plot_area: usize) -> (Option<i64>, Option<i64>) {
+    let Some(axis) = direct_children_by_local(tree, plot_area, b"valAx")
+        .into_iter()
+        .next()
+    else {
+        return (None, None);
+    };
+    let Some(scaling) = direct_child_by_local(tree, axis, b"scaling") else {
+        return (None, None);
+    };
+    let bound = |tag: &[u8]| -> Option<i64> {
+        let node = direct_child_by_local(tree, scaling, tag)?;
+        let raw = element_attr_utf8(tree, node, b"val")?;
+        raw.trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite())
+            .map(|f| (f * VALUE_MICROS_SCALE as f64).round() as i64)
+    };
+    (bound(b"min"), bound(b"max"))
+}
+
 fn has_major_gridlines(tree: &RawTree, plot_area: usize, axis_tag: &[u8]) -> bool {
     direct_children_by_local(tree, plot_area, axis_tag)
         .into_iter()
