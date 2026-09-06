@@ -2175,6 +2175,25 @@ pub fn render_slide_png_with_theme(
     scale_fx: i64,
 ) -> Result<Vec<u8>, RenderSlideError> {
     let inputs = resolve_slide_render_inputs(pptx_bytes, part_name)?;
+    render_resolved_inputs_png(&inputs, scale_fx)
+}
+
+/// Encode one already-resolved [`SlideRenderInputs`] as a PNG — the
+/// entire second half of [`render_slide_png_with_theme`], factored out
+/// verbatim (no behavior change at all) once a second caller needed the
+/// exact same paint call against inputs it had already resolved for
+/// itself.
+///
+/// **Not a second render entry point.** It resolves nothing and takes no
+/// caller-facing decision of its own; it is the shared tail
+/// [`render_slide_png_with_theme`] itself now calls, so that function is
+/// still the one place a new *resolve* capability is added — and a new
+/// *paint* parameter added here reaches it automatically. Deliberately
+/// private: only this module composes it.
+fn render_resolved_inputs_png(
+    inputs: &SlideRenderInputs,
+    scale_fx: i64,
+) -> Result<Vec<u8>, RenderSlideError> {
     render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows(
         &inputs.scene,
         &inputs.fills,
@@ -2211,6 +2230,58 @@ pub fn render_slide_png_with_theme(
         inputs.background_path_gradient.as_ref(),
     )
     .map_err(|e| RenderSlideError::Raster(e.to_string()))
+}
+
+/// [`render_slide_png_with_theme`]'s own bytes for this same slide, with
+/// exactly one difference: every glyph run's resolved `a:rPr@u`/`@strike`
+/// decoration is forced to
+/// [`xenon_raster::backend::TextDecoration::None`] before the paint call.
+/// The counterfactual arm of an underline/strikethrough A/B — "the
+/// identical real shape, text, font, weight, colour, wrap, alignment,
+/// spacing, bullets and position, with only the decorations off".
+///
+/// **Why this lives here rather than as a rig inside the test file.** The
+/// A/B only means anything if its two arms differ *only* in the
+/// decoration flags. A test that hand-rebuilds the resolve -> wrap ->
+/// align -> spacing -> bullet join just to get a mutable hook diverges
+/// from production the moment any one of those gains a feature, and then
+/// measures its own drift instead of the decorations — exactly what had
+/// happened to `render_e2e.rs`'s own earlier reconstruction of
+/// `poi_pptx2svg.pptx` slide1 (92 858 differing pixels against the real
+/// entry point, none of them a decoration). Both arms here share
+/// [`resolve_slide_render_inputs`] and `render_resolved_inputs_png`, so
+/// that drift is structurally impossible.
+///
+/// `_for_test`, matching this crate's own existing convention
+/// (`table_cell_paint_additions_for_test`, `reshape_glyphs_for_test`,
+/// ...): a hook the integration tests — separate crates, with no access
+/// to this module's private items — could not otherwise reach. It is
+/// **not** a "richer" render entry point competing with
+/// [`render_slide_png_with_theme`]: it strictly subtracts from what that
+/// function paints, and no production caller uses it.
+///
+/// Note it suppresses decorations on **every** glyph run of the slide,
+/// not a chosen one. A caller that needs the pixel difference attributed
+/// to specific runs should assert, against
+/// [`SlideSceneWithFills::run_styles`], which runs actually carry a
+/// decoration at all — that is a fact about the file, not about this
+/// function.
+///
+/// # Errors
+///
+/// Exactly [`render_slide_png_with_theme`]'s own: whatever
+/// [`resolve_slide_render_inputs`] or the raster backend returns.
+pub fn slide_png_without_text_decorations_for_test(
+    pptx_bytes: &[u8],
+    part_name: &str,
+    scale_fx: i64,
+) -> Result<Vec<u8>, RenderSlideError> {
+    let mut inputs = resolve_slide_render_inputs(pptx_bytes, part_name)?;
+    for (_, run) in &mut inputs.glyph_runs {
+        run.underline = xenon_raster::backend::TextDecoration::None;
+        run.strike = xenon_raster::backend::TextDecoration::None;
+    }
+    render_resolved_inputs_png(&inputs, scale_fx)
 }
 
 /// The direct JPEG sibling of [`render_slide_png_with_theme`] — same

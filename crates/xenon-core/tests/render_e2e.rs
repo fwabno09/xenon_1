@@ -12,8 +12,8 @@ use std::path::PathBuf;
 use xenon_core::render::{
     render_all_slides, render_slide_by_index, render_slide_jpeg_with_theme, render_slide_png,
     render_slide_png_with_chain, render_slide_png_with_theme, resolve_slide_scene,
-    resolve_slide_scene_with_chain, resolve_slide_scene_with_theme, slide_part_names,
-    CliRenderError,
+    resolve_slide_scene_with_chain, resolve_slide_scene_with_theme,
+    slide_part_names, slide_png_without_text_decorations_for_test, CliRenderError,
 };
 use xenon_core::text::{resolve_slide_paragraph_bullets, resolve_slide_run_styles};
 use xenon_layout::math::SCALE_FX_ONE;
@@ -7449,13 +7449,43 @@ fn real_world_poi_2411_slide13_title_and_body_inherit_color_align_and_bullet_fro
 
 /// Gap #2's real-file **painting** proof for underline/strikethrough,
 /// against the same `poi_pptx2svg.pptx` pangram the detection test above
-/// verified — the identical "as-authored vs. forced-off, more ink, and
-/// byte-identical to the real production entry point" methodology
-/// `real_world_lo_sd_tdf114848_slide1_bold_wordart_paints_more_ink_...`
-/// already established for bold, applied to underline/strike here: "over"
-/// (underline only) and "a lazy " (underline **and** strike together)
-/// forced to `TextDecoration::None` must paint strictly less ink within
-/// "Content Placeholder 4"'s own region than the real, as-authored render.
+/// verified: the slide's two authored decorations must put strictly more
+/// ink on the canvas than the identical slide would with only those
+/// decorations suppressed.
+///
+/// **Both arms are production renders.** The as-authored arm is literally
+/// [`render_slide_png_with_theme`]'s own bytes; the counterfactual arm is
+/// `xenon_core::render::slide_png_without_text_decorations_for_test`,
+/// which shares that function's own `resolve_slide_render_inputs` and its
+/// own PNG-encode tail and differs from it in exactly one statement --
+/// zeroing `GlyphRunPaint::underline`/`::strike`. Nothing here rebuilds
+/// the resolve -> wrap -> align -> spacing -> bullet join by hand, which
+/// is what this test used to do and what made it fail for a reason having
+/// nothing to do with decorations: its reconstruction had fallen 92 858
+/// pixels behind production's own real bytes (paragraph spacing and
+/// bullet marks, neither of which it modelled), so it was measuring its
+/// own drift. That reconstruction is gone, and with both arms sharing one
+/// implementation it cannot come back.
+///
+/// **The ink metric is darkness, not non-whiteness.** This slide's own
+/// `p:bg/p:bgPr/a:blipFill` paper texture (see `render_bg_image_e2e.rs`)
+/// paints every single pixel of the canvas, so "not `#ffffff`" is 100% of
+/// both arms and discriminates nothing at all. Ink is counted instead as
+/// pixels whose brightest channel is below `INK_MAX_CHANNEL`, which
+/// separates the run colours actually involved (`#000000` body text and
+/// the `#660066` of "a lazy ", brightest channel `0x66`) from the texture
+/// (whose own resolved background is `(219, 233, 248)`) with a wide
+/// margin on both sides.
+///
+/// Ground truth for what is authored, hand-read out of the fixture's own
+/// `ppt/slides/slide1.xml` and confirmed against a real PowerPoint 16.0
+/// COM-automation export of this slide (which paints an underline under
+/// "over" and an underline *and* a strikethrough through the purple
+/// "a lazy "): within the pangram paragraph, run 10 (`"over"`) carries
+/// `u="sng"` alone and run 12 (`"a lazy "`) carries `u="sng"
+/// strike="sngStrike"` together -- and no other run anywhere on the slide
+/// carries either attribute. That last part is what makes the whole-slide
+/// suppression attributable: the test asserts it rather than assuming it.
 #[test]
 fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_forced_off() {
     let Some(bytes) = test_examples_pptx_or_skip("poi_pptx2svg.pptx") else {
@@ -7469,520 +7499,55 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
         .expect("slide1 present");
     let content_id = ObjectId::derive_shape(slide1, 5); // "Content Placeholder 4"
 
-    let mut resolved = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
-    // Mirrors `resolve_slide_render_inputs`'s own retain filter exactly,
-    // not just `!unpaintable.contains` -- that function preserves three
-    // deliberate exceptions (`ole_objects`, `tables`, `diagrams`: each a
-    // subset of `unpaintable` whose own geometry must stay in `scene` to
-    // anchor the raster backend's dedicated OLE-placeholder painting, or
-    // this file's own `table_cell_paint_additions_for_test`/`diagram_
-    // paint_additions_for_test` synthetic-shape anchoring, respectively).
-    // A plain `!unpaintable.contains` here would silently strip any such
-    // frame's geometry before either mechanism ever runs -- on a fixture
-    // whose *layout* (not just its own slide) carries one (real-file
-    // case: an OLE `p:graphicFrame` inherited from the slide layout,
-    // `showMasterSp="0"` only suppresses *master* shapes, not layout
-    // ones), that fabricates a real, silent divergence from `render_
-    // slide_png_with_theme`'s own real bytes for a reason having nothing
-    // to do with what the test actually targets.
-    let unpaintable = resolved.unpaintable.clone();
-    let ole_objects = resolved.ole_objects.clone();
-    let tables = resolved.tables.clone();
-    let diagrams = resolved.diagrams.clone();
-    resolved.scene.shapes.retain(|s| {
-        !unpaintable.contains(&s.id)
-            || ole_objects.contains(&s.id)
-            || tables.iter().any(|(id, _)| *id == s.id)
-            || diagrams.iter().any(|(id, _)| *id == s.id)
-    });
-    assert!(
-        resolved.run_styles.iter().any(|s| s.shape_id == content_id
-            && s.paragraph_index == 3
-            && s.run_index == 10
-            && s.underline == xenon_raster::backend::TextDecoration::Single),
-        "sanity: \"over\" must still resolve a real Single underline (see the \
-         sibling detection test) -- otherwise this test would trivially pass \
-         for the wrong reason"
-    );
+    let resolved = resolve_slide_scene_with_theme(&bytes, slide1).expect("resolves");
 
-    let mut fills: Vec<(ObjectId, xenon_raster::backend::Rgba8)> = resolved
-        .fills
+    // Exactly the two authored decorations, and nothing else on the whole
+    // slide -- see this test's own doc comment. Asserted as one whole-list
+    // equality rather than two `any()` probes so a third decorated run
+    // appearing anywhere (which would make the suppressed arm's pixel
+    // difference no longer attributable to these two) fails loudly here.
+    let none = xenon_raster::backend::TextDecoration::None;
+    let single = xenon_raster::backend::TextDecoration::Single;
+    let decorated: Vec<(
+        ObjectId,
+        u32,
+        u32,
+        xenon_raster::backend::TextDecoration,
+        xenon_raster::backend::TextDecoration,
+    )> = resolved
+        .run_styles
         .iter()
-        .map(|&(id, c)| {
+        .filter(|s| s.underline != none || s.strike != none)
+        .map(|s| {
             (
-                id,
-                xenon_raster::backend::Rgba8 {
-                    r: c.r,
-                    g: c.g,
-                    b: c.b,
-                    a: c.a,
-                },
+                s.shape_id,
+                s.paragraph_index,
+                s.run_index,
+                s.underline,
+                s.strike,
             )
         })
         .collect();
-    let mut strokes: Vec<(ObjectId, xenon_raster::backend::Rgba8)> = resolved
-        .strokes
-        .iter()
-        .map(|&(id, c)| {
-            (
-                id,
-                xenon_raster::backend::Rgba8 {
-                    r: c.r,
-                    g: c.g,
-                    b: c.b,
-                    a: c.a,
-                },
-            )
-        })
-        .collect();
-    let background = xenon_raster::backend::Rgba8 {
-        r: resolved.background.r,
-        g: resolved.background.g,
-        b: resolved.background.b,
-        a: resolved.background.a,
-    };
-    // Mirrors `resolve_slide_render_inputs`'s own `ResolvedOuterShadow` ->
-    // `ShadowPaint` / `ResolvedSoftEdge` -> `SoftEdgePaint` conversion
-    // exactly (that function is private, so this test file's own manual
-    // join re-derives it by hand, same posture as every other field it
-    // reconstructs) -- `resolved.shadows`/`resolved.soft_edges` are
-    // core-level types, not the raster backend's own paint-ready structs,
-    // so a bare `&resolved.shadows` would not type-check against the real
-    // production entry point's own call below.
-    let shadows: Vec<(ObjectId, xenon_raster::backend::ShadowPaint)> = resolved
-        .shadows
-        .iter()
-        .map(|&(id, sh)| {
-            (
-                id,
-                xenon_raster::backend::ShadowPaint {
-                    color: xenon_raster::backend::Rgba8 {
-                        r: sh.color.r,
-                        g: sh.color.g,
-                        b: sh.color.b,
-                        a: sh.color.a,
-                    },
-                    dx_emu: sh.dx_emu,
-                    dy_emu: sh.dy_emu,
-                    blur_emu: sh.blur_emu,
-                },
-            )
-        })
-        .collect();
-    let soft_edges: Vec<(ObjectId, xenon_raster::backend::SoftEdgePaint)> = resolved
-        .soft_edges
-        .iter()
-        .map(|&(id, se)| {
-            (
-                id,
-                xenon_raster::backend::SoftEdgePaint {
-                    rad_emu: se.rad_emu,
-                },
-            )
-        })
-        .collect();
-    // Table cells + SmartArt dsp fallbacks: brand-new synthetic shapes/
-    // fills/strokes/kinds/glyph runs, the exact same append (never
-    // replacing anything already resolved above) `resolve_slide_render_
-    // inputs` performs -- see `table_cell_paint_additions_for_test`'s own
-    // doc comment for why a fixture with either, even one wholly
-    // unrelated to what this test targets, would otherwise make this
-    // test's own manual reconstruction diverge from the real production
-    // bytes for a reason having nothing to do with bold/italic/underline.
-    fills.extend(resolved.table_cell_fills.iter().map(|&(id, c)| {
-        (
-            id,
-            xenon_raster::backend::Rgba8 {
-                r: c.r,
-                g: c.g,
-                b: c.b,
-                a: c.a,
-            },
-        )
-    }));
-    let mut kinds: Vec<(ObjectId, xenon_raster::scene::PathKind)> = resolved.kinds.clone();
-    let (table_shapes, table_strokes, table_glyph_runs) =
-        table_cell_paint_additions_for_test(&resolved.tables, &resolved.scene);
-    resolved.scene.shapes.extend(table_shapes);
-    strokes.extend(table_strokes);
-    let (dsp_shapes, dsp_fills, dsp_strokes, dsp_kinds, dsp_glyph_runs, dsp_images) =
-        diagram_paint_additions_for_test(&resolved.diagrams, &resolved.scene);
-    resolved.scene.shapes.extend(dsp_shapes);
-    fills.extend(dsp_fills);
-    strokes.extend(dsp_strokes);
-    kinds.extend(dsp_kinds);
-    // A `dsp:sp`'s own `a:blipFill` -- extended into the same
-    // `resolved.images` field every other picture source already
-    // populates, mirroring production's own `images.extend(dsp_images)`
-    // in `resolve_slide_render_inputs` (see `diagram_paint_additions_
-    // for_test`'s own doc comment for why this mirror must stay faithful
-    // even for a fixture unrelated to blipFill: an empty `dsp_images`
-    // here is a no-op extend).
-    resolved.images.extend(dsp_images);
-
-    // Same `(shape_id, paragraph_index)` grouping + per-group wrap decision
-    // as the bold/italic tests' own `glyph_runs_with` (see the bold test's
-    // own comment for why a flat, never-wraps reconstruction is no longer
-    // sufficient) -- `force_decorations_off`, when true, zeroes underline/
-    // strike for run_index 10 ("over") and 12 ("a lazy ") specifically,
-    // leaving every other run's own real style (including "a lazy "'s own
-    // real bold/italic) untouched. This paragraph (index 3, the pangram) is
-    // itself multi-run and, at its real `normAutofit`-shrunk size, still
-    // overflows "Content Placeholder 4"'s own width and wraps.
-    let resolve_input = |run: &xenon_core::text::ResolvedTextRun,
-                         force_decorations_off: bool|
-     -> MultiRunTestInput {
-        let style = resolved.run_styles.iter().find(|s| {
-            s.shape_id == run.shape_id
-                && s.paragraph_index == run.paragraph_index
-                && s.run_index == run.run_index
-        });
-        let (bold, italic, mut underline, mut strike, baseline_shift_pct1000, family, typeface) =
-            style.map_or(
-                (
-                    false,
-                    false,
-                    xenon_raster::backend::TextDecoration::None,
-                    xenon_raster::backend::TextDecoration::None,
-                    0,
-                    xenon_core::fonts::FontFamily::Carlito,
-                    None,
-                ),
-                |s| {
-                    (
-                        s.bold,
-                        s.italic,
-                        s.underline,
-                        s.strike,
-                        s.baseline_shift_pct1000,
-                        s.family,
-                        s.typeface.clone(),
-                    )
-                },
-            );
-        if force_decorations_off
-            && run.shape_id == content_id
-            && run.paragraph_index == 3
-            && (run.run_index == 10 || run.run_index == 12)
-        {
-            underline = xenon_raster::backend::TextDecoration::None;
-            strike = xenon_raster::backend::TextDecoration::None;
-        }
-        MultiRunTestInput {
-            text: run.text.clone(),
-            sz_centipt: run.sz_centipt,
-            bold,
-            italic,
-            underline,
-            strike,
-            baseline_shift_pct1000,
-            family,
-            typeface,
-            color: xenon_raster::backend::Rgba8 {
-                r: run.color.r,
-                g: run.color.g,
-                b: run.color.b,
-                a: run.color.a,
-            },
-            glyphs_emu: run.glyphs_emu.clone(),
-        }
-    };
-    // Mirrors `xenon_core::render::text_run_to_glyph_run`'s own real
-    // production logic exactly (see `reshape_glyphs_for_test`'s own doc
-    // comment): production always resolves a real Carlito weight file and
-    // re-shapes bold/italic runs against it instead of leaving `font_bytes`
-    // `None` and `glyphs` shaped against `CARLITO_REGULAR` unconditionally.
-    let unwrapped_paint_for = |input: &MultiRunTestInput| -> GlyphRunPaint {
-        let selected_font_bytes =
-            run_font_bytes_for_test(input.typeface.as_deref(), input.family, input.bold, input.italic);
-        // Mirrors `text_run_to_glyph_run`'s own `selected_is_the_shaping_
-        // font` check exactly (production doc comment: "a bold/italic
-        // weight file, a different bundled family, or a real host face --
-        // in one condition") -- `input.bold || input.italic` alone (this
-        // closure's own original condition) is wrong the moment `family`
-        // exists at all: a non-bold, non-italic run whose family isn't
-        // Carlito still needs re-shaping, since `input.glyphs_emu` is
-        // always Carlito-shaped (`ResolvedTextRun::glyphs_emu`'s own
-        // invariant) and a different family's glyph ids/advances are not
-        // meaningful against it -- reusing them paints garbled glyphs,
-        // not merely a metric drift.
-        let selected_is_the_shaping_font = std::ptr::eq(
-            selected_font_bytes.as_ptr(),
-            xenon_core::fonts::CARLITO_REGULAR.as_ptr(),
-        );
-        let glyphs_emu = if selected_is_the_shaping_font {
-            input.glyphs_emu.clone()
-        } else {
-            reshape_glyphs_for_test(&input.text, input.sz_centipt, selected_font_bytes)
-                .unwrap_or_else(|| input.glyphs_emu.clone())
-        };
-        GlyphRunPaint {
-            line_index: 0, // every call site below overwrites this
-            sz_centipt: input.sz_centipt,
-            color: input.color,
-            bold: input.bold,
-            italic: input.italic,
-            font_bytes: Some(selected_font_bytes),
-            underline: input.underline,
-            strike: input.strike,
-            baseline_shift_pct1000: input.baseline_shift_pct1000,
-            line_start_offset_emu: 0,
-            line_top_offset_emu: 0,
-            baseline_from_line_index: None,
-            glyphs: glyphs_emu,
-            shadow: None,
-            highlight: None,
-            symbol_bullet: None,
-        }
-    };
-    let glyph_runs_with = |force_decorations_off: bool| -> Vec<(ObjectId, GlyphRunPaint)> {
-        let mut out = Vec::new();
-        let mut current_shape: Option<ObjectId> = None;
-        let mut next_line_index: u32 = 0;
-        let runs = &resolved.text_runs;
-        let mut i = 0usize;
-        while i < runs.len() {
-            let shape_id = runs[i].shape_id;
-            let paragraph_index = runs[i].paragraph_index;
-            let mut j = i + 1;
-            while j < runs.len()
-                && runs[j].shape_id == shape_id
-                && runs[j].paragraph_index == paragraph_index
-            {
-                j += 1;
-            }
-            if current_shape != Some(shape_id) {
-                current_shape = Some(shape_id);
-                next_line_index = 0;
-            }
-
-            // See the bold/italic tests' own `glyph_runs_with` for why this
-            // test's own reconstruction must resolve alignment too, exactly
-            // mirroring `xenon_core::render::build_glyph_runs`'s own join.
-            let align = resolved
-                .paragraph_aligns
-                .iter()
-                .find(|a| a.shape_id == shape_id && a.paragraph_index == paragraph_index)
-                .map_or(xenon_model::tree::AlignKind::Left, |a| a.align);
-            let shape_width_emu = resolved
-                .scene
-                .shapes
-                .iter()
-                .find(|s| s.id == shape_id)
-                .map(|s| s.local_ext.0);
-            let insets = resolved
-                .text_insets
-                .iter()
-                .find(|(id, _)| *id == shape_id)
-                .map_or_else(xenon_core::text::TextInsets::default, |&(_, i)| i);
-
-            if j - i > 1 {
-                let group: Vec<MultiRunTestInput> = runs[i..j]
-                    .iter()
-                    .map(|run| resolve_input(run, force_decorations_off))
-                    .collect();
-                match wrap_multi_run_paragraph_for_test(shape_id, &group, &resolved.scene) {
-                    Some(lines) => {
-                        let last_idx = lines.len() - 1;
-                        for (idx, mut line_entries) in lines.into_iter().enumerate() {
-                            apply_paragraph_alignment_for_test(
-                                &mut line_entries,
-                                align,
-                                shape_width_emu,
-                                idx == last_idx,
-                            insets,
-                        );
-                            let line_index = next_line_index;
-                            for (id, mut paint) in line_entries {
-                                paint.line_index = line_index;
-                                out.push((id, paint));
-                            }
-                            next_line_index += 1;
-                        }
-                    }
-                    None => {
-                        let line_index = next_line_index;
-                        let mut line_entries: Vec<(ObjectId, GlyphRunPaint)> = group
-                            .iter()
-                            .map(|input| (shape_id, unwrapped_paint_for(input)))
-                            .collect();
-                        apply_paragraph_alignment_for_test(
-                            &mut line_entries,
-                            align,
-                            shape_width_emu,
-                            true,
-                        insets,
-                        );
-                        for (id, paint) in line_entries {
-                            let mut paint = paint;
-                            paint.line_index = line_index;
-                            out.push((id, paint));
-                        }
-                        next_line_index += 1;
-                    }
-                }
-            } else {
-                let input = resolve_input(&runs[i], force_decorations_off);
-                let wrapped = wrap_single_run_paragraph_for_test(
-                    shape_id,
-                    &input.text,
-                    input.sz_centipt,
-                    &input.glyphs_emu,
-                    input.bold,
-                    input.italic,
-                    input.underline,
-                    input.strike,
-                    input.baseline_shift_pct1000,
-                    input.color,
-                    input.family,
-                    input.typeface.as_deref(),
-                    &resolved.scene,
-                );
-                match wrapped {
-                    Some(lines) => {
-                        let last_idx = lines.len() - 1;
-                        for (idx, (id, paint)) in lines.into_iter().enumerate() {
-                            let mut single = vec![(id, paint)];
-                            apply_paragraph_alignment_for_test(
-                                &mut single,
-                                align,
-                                shape_width_emu,
-                                idx == last_idx,
-                            insets,
-                        );
-                            let (id, mut paint) = single.remove(0);
-                            paint.line_index = next_line_index;
-                            next_line_index += 1;
-                            out.push((id, paint));
-                        }
-                    }
-                    None => {
-                        let mut single = vec![(shape_id, unwrapped_paint_for(&input))];
-                        apply_paragraph_alignment_for_test(
-                            &mut single,
-                            align,
-                            shape_width_emu,
-                            true,
-                        insets,
-                        );
-                        let (id, mut paint) = single.remove(0);
-                        paint.line_index = next_line_index;
-                        next_line_index += 1;
-                        out.push((id, paint));
-                    }
-                }
-            }
-            i = j;
-        }
-        // Mirror `xenon_core::render::build_glyph_runs`'s own vertical-
-        // origin post-pass exactly, via the same public function
-        // production calls -- see `shape_line_top_offset_emu`'s own doc
-        // comment for why this is a shared function, not a re-derivation.
-        let mut vk = 0usize;
-        while vk < out.len() {
-            let shape_id = out[vk].0;
-            let mut vend = vk + 1;
-            while vend < out.len() && out[vend].0 == shape_id {
-                vend += 1;
-            }
-            let insets = resolved
-                .text_insets
-                .iter()
-                .find(|(id, _)| *id == shape_id)
-                .map_or(xenon_core::text::TextInsets::ZERO, |&(_, i)| i);
-            let first = &out[vk].1;
-            let top_offset = xenon_core::text::shape_line_top_offset_emu(
-                insets,
-                first.sz_centipt,
-                first.font_bytes,
-            );
-            for (_, g) in &mut out[vk..vend] {
-                g.line_top_offset_emu = top_offset;
-            }
-            vk = vend;
-        }
-        out
-    };
-
-    let render_with = |force_decorations_off: bool| -> Vec<u8> {
-        let mut all_glyph_runs = glyph_runs_with(force_decorations_off);
-        all_glyph_runs.extend(table_glyph_runs.iter().cloned());
-        all_glyph_runs.extend(dsp_glyph_runs.iter().cloned());
-        xenon_raster::render::render_scene_png_with_fills_kinds_strokes_widths_styles_scale_background_gradients_glyph_runs_images_ole_placeholders_background_image_line_ends_and_shadows(
-            &resolved.scene,
-            &fills,
-            &kinds,
-            &resolved.custom_paths,
-            &strokes,
-            &resolved.widths,
-            &resolved.styles,
-            SCALE_FX_ONE,
-            background,
-            &resolved.gradients,
-            &all_glyph_runs,
-            xenon_core::fonts::CARLITO_REGULAR,
-            &resolved.images,
-            &resolved.ole_objects,
-            resolved.background_image.as_deref(),
-            resolved.background_tile.as_ref(),
-            Some(&resolved.background_fill_rect),
-            resolved.background_duotone.as_ref(),
-            resolved.background_alpha_pct1000,
-            &resolved.line_ends,
-            &shadows,
-            &soft_edges,
-            &resolved.path_gradients,
-            resolved.background_gradient.as_ref(),
-                    &xenon_raster::wmf::NoFaces,
-            resolved.background_path_gradient.as_ref(),
-        )
-        .expect("renders")
-    };
-
-    let as_authored_png = render_with(false); // real run_styles, "over"/"a lazy " keep their decorations
-    let forced_off_png = render_with(true); // same everything, those two runs' decorations zeroed
-
-    // Cross-check: this test's own hand-assembled "as authored" render
-    // must match the real production entry point exactly -- same "not an
-    // artificial rig" proof the bold/italic tests already require.
-    let real_entry_point_png =
-        render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
-    if as_authored_png != real_entry_point_png {
-        let (w1, h1, p1) = decode_png(&as_authored_png);
-        let (w2, h2, p2) = decode_png(&real_entry_point_png);
-        if (w1, h1) == (w2, h2) {
-            let mut first = None;
-            let mut count = 0;
-            for y in 0..h1 {
-                for x in 0..w1 {
-                    let i = ((y * w1 + x) * 4) as usize;
-                    if p1[i..i + 4] != p2[i..i + 4] {
-                        count += 1;
-                        if first.is_none() {
-                            first = Some((x, y, p1[i..i + 4].to_vec(), p2[i..i + 4].to_vec()));
-                        }
-                    }
-                }
-            }
-            eprintln!("DEBUG diff_px={count} first={first:?}");
-        }
-    }
     assert_eq!(
-        as_authored_png, real_entry_point_png,
-        "this test's own manual (shape_id, paragraph_index, run_index) join must reproduce \
-         render_slide_png_with_theme's own bytes exactly -- otherwise it is not \
-         actually exercising the real production path"
+        decorated,
+        vec![
+            (content_id, 3, 10, single, none),   // "over"    u="sng"
+            (content_id, 3, 12, single, single), // "a lazy " u="sng" strike="sngStrike"
+        ],
+        "this fixture must still author exactly the two decorated runs this \
+         test attributes the pixel difference to, and no others"
     );
 
-    let content = resolved
-        .scene
-        .shapes
-        .iter()
-        .find(|s| s.id == content_id)
-        .expect("Content Placeholder 4 is still in the (unpaintable-filtered) scene");
-    let (emu_min_x, emu_min_y, emu_max_x, emu_max_y) = content.device_aabb();
-    let px = |emu: i64| -> i64 { xenon_layout::math::emu_to_px_scaled(emu, SCALE_FX_ONE) };
-    let (min_x, min_y, max_x, max_y) = (px(emu_min_x), px(emu_min_y), px(emu_max_x), px(emu_max_y));
+    let as_authored_png =
+        render_slide_png_with_theme(&bytes, slide1, SCALE_FX_ONE).expect("renders");
+    let forced_off_png = slide_png_without_text_decorations_for_test(&bytes, slide1, SCALE_FX_ONE)
+        .expect("renders with decorations suppressed");
+    assert_ne!(
+        as_authored_png, forced_off_png,
+        "suppressing the two authored decorations must change the rendered \
+         bytes at all -- identical bytes would mean nothing was ever painted \
+         for u=\"sng\"/strike=\"sngStrike\" in the first place"
+    );
 
     let (w, h, as_authored_pixels) = decode_png(&as_authored_png);
     let (w2, h2, forced_off_pixels) = decode_png(&forced_off_png);
@@ -7992,12 +7557,63 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
         "both renders must be the same canvas size"
     );
 
+    let content = resolved
+        .scene
+        .shapes
+        .iter()
+        .find(|s| s.id == content_id)
+        .expect("Content Placeholder 4 is in the scene");
+    let (emu_min_x, emu_min_y, emu_max_x, emu_max_y) = content.device_aabb();
+    let px = |emu: i64| -> i64 { xenon_layout::math::emu_to_px_scaled(emu, SCALE_FX_ONE) };
+    let (min_x, min_y, max_x, max_y) = (px(emu_min_x), px(emu_min_y), px(emu_max_x), px(emu_max_y));
+    let in_box = |x: u32, y: u32| -> bool {
+        let (x, y) = (i64::from(x), i64::from(y));
+        x >= min_x && x < max_x && y >= min_y && y < max_y
+    };
+
+    // Attribution: both decorated runs live in "Content Placeholder 4", so
+    // every pixel the suppression moved must lie inside that shape's own
+    // device box. A moved pixel anywhere else would mean the suppressed arm
+    // differs for some *other* reason, and the ink counts below would no
+    // longer be measuring the decorations.
+    let mut outside = 0usize;
+    let mut first_outside = None;
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            if as_authored_pixels[i..i + 4] != forced_off_pixels[i..i + 4] && !in_box(x, y) {
+                outside += 1;
+                if first_outside.is_none() {
+                    first_outside = Some((x, y));
+                }
+            }
+        }
+    }
+    assert_eq!(
+        outside, 0,
+        "suppressing the decorations must move pixels only inside Content \
+         Placeholder 4's own box, the one shape whose runs carry them: \
+         {outside} moved outside it, first at {first_outside:?}"
+    );
+
+    // Brightest channel a pixel may have and still count as ink. Sits far
+    // below this slide's own paper-texture background (resolved
+    // `(219, 233, 248)`) and far above both run colours the two decorated
+    // runs actually paint (`#000000` and `#660066`), so neither the exact
+    // texture nor the exact ink colour is load-bearing -- only that they
+    // stay on opposite sides of a threshold with ~90 levels of margin.
+    const INK_MAX_CHANNEL: u8 = 160;
+
     let count_ink_in_box = |pixels: &[u8]| -> usize {
         let mut count = 0usize;
-        for y in min_y.max(0)..max_y.min(i64::from(h)) {
-            for x in min_x.max(0)..max_x.min(i64::from(w)) {
-                let i = ((y as u32 * w + x as u32) * 4) as usize;
-                if pixels[i..i + 4] != [255, 255, 255, 255] {
+        for y in 0..h {
+            for x in 0..w {
+                if !in_box(x, y) {
+                    continue;
+                }
+                let i = ((y * w + x) * 4) as usize;
+                let brightest = pixels[i].max(pixels[i + 1]).max(pixels[i + 2]);
+                if brightest < INK_MAX_CHANNEL {
                     count += 1;
                 }
             }
@@ -8014,8 +7630,8 @@ fn real_world_poi_pptx2svg_slide1_underline_and_strike_paint_more_ink_than_force
         as_authored_ink > forced_off_ink,
         "the real authored u=\"sng\"/strike=\"sngStrike\" on \"over\"/\"a lazy \" \
          must paint strictly more ink within Content Placeholder 4's own region \
-         than the identical real shape/text/font/color/position would with both \
-         decorations forced off: as_authored={as_authored_ink} forced_off={forced_off_ink}"
+         than the identical real slide rendered with only those decorations \
+         suppressed: as_authored={as_authored_ink} forced_off={forced_off_ink}"
     );
 }
 
