@@ -9851,9 +9851,34 @@ mod glyph_run_conversion_tests {
             xenon_raster::backend::TextDecoration::Double,
             "the matching entry's strike must reach GlyphRunPaint"
         );
+        // A shifted run is now also SHRUNK (`crate::text::
+        // SUPER_SUB_SIZE_PCT1000`), so what reaches `GlyphRunPaint` is
+        // the authored -25000 re-expressed against the smaller em --
+        // not the authored number verbatim. This still fails if the
+        // threading itself breaks, because a run whose style was not
+        // matched gets 0, which neither assertion below admits.
         assert_eq!(
-            glyph_run.baseline_shift_pct1000, -25_000,
-            "the matching entry's baseline_shift_pct1000 must reach GlyphRunPaint"
+            glyph_run.sz_centipt, 2860,
+            "a shifted run must be shaped at 65% of its authored 44pt"
+        );
+        assert_eq!(
+            glyph_run.baseline_shift_pct1000, -38_462,
+            "the matching entry's baseline_shift_pct1000 must reach \
+             GlyphRunPaint, compensated for the shrink"
+        );
+        // The invariant the compensation exists to hold, asserted
+        // directly rather than inferred from the number above: the
+        // absolute offset the raster layer will compute
+        // (`pct / 100_000 * em`) must still be the authored -25% of the
+        // ORIGINAL 44pt em, because PowerPoint offsets by a fraction of
+        // the run's authored size while drawing it smaller.
+        let shifted_emu = i64::from(glyph_run.baseline_shift_pct1000)
+            * (i64::from(glyph_run.sz_centipt) * 127)
+            / 100_000;
+        let authored_emu = -25_000i64 * (4400 * 127) / 100_000;
+        assert!(
+            (shifted_emu - authored_emu).abs() <= 127,
+            "the absolute raise must survive the shrink: {shifted_emu} vs {authored_emu}"
         );
     }
 
@@ -9886,7 +9911,12 @@ mod glyph_run_conversion_tests {
             glyph_run_1.strike,
             xenon_raster::backend::TextDecoration::Double
         );
-        assert_eq!(glyph_run_1.baseline_shift_pct1000, 30_000);
+        // Compensated for the 65% shrink, exactly as above -- the point
+        // of this assertion is that run_index 1 picked up ITS OWN
+        // shift and not run_index 0's absent one, which a 0 here would
+        // betray.
+        assert_eq!(glyph_run_1.sz_centipt, 2860);
+        assert_eq!(glyph_run_1.baseline_shift_pct1000, 46_154);
     }
 }
 
