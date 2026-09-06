@@ -1771,6 +1771,27 @@ fn snap_hairline_quad(quad: &QuadPath, width_px: f32) -> QuadPath {
 }
 
 impl TinySkiaBackend {
+    /// Paint one glyph outline as a genuinely gaussian-blurred shadow —
+    /// see [`fill_glyph_path_blurred`] for the blur itself, and for the
+    /// PowerPoint measurement that motivated replacing the concentric-ring
+    /// approximation with it.
+    ///
+    /// Deliberately an inherent method rather than a [`RasterBackend`]
+    /// trait method: the only caller
+    /// ([`crate::render::paint_glyph_shadow`]) already holds a concrete
+    /// `TinySkiaBackend`, and a real blur needs direct pixel access that
+    /// the backend-agnostic trait has no vocabulary for.
+    pub(crate) fn fill_glyph_path_blurred_shadow(
+        &mut self,
+        path: &GlyphPath,
+        color: Rgba8,
+        sigma: f32,
+    ) {
+        if let Some(pixmap) = self.pixmap.as_mut() {
+            fill_glyph_path_blurred(pixmap, path, color, sigma);
+        }
+    }
+
     /// Shared fill body for [`RasterBackend::fill_path`]: an axis-aligned
     /// rectangle from `path`'s bounds.
     fn fill_shape(&mut self, path: &RectPath, paint: Rgba8) {
@@ -1918,6 +1939,202 @@ fn polygon_path(points: &[(f32, f32)]) -> Option<tiny_skia::Path> {
 /// `PathBuilder` counterpart) — `None` on an empty/degenerate path
 /// (e.g. a space character's glyph, which legitimately has zero contours;
 /// `tiny_skia::PathBuilder::finish` itself returns `None` for that case).
+/// One glyph outline painted as a **truly gaussian-blurred** shadow:
+/// rasterized alone into a scratch coverage buffer, blurred separably at
+/// `sigma` device px, then composited onto the target in `color`.
+///
+/// **Why this exists instead of the ring approximation.**
+/// [`crate::render::paint_glyph_shadow`]'s ring model builds a blur out of
+/// concentric strokes of the same outline, and its own doc comment already
+/// records the half it cannot express: "a non-positive inflate has no
+/// stroke-based erosion counterpart, so it clamps to an unstroked fill of
+/// the same true silhouette rather than attempting to shrink it". The
+/// inner four of its eight rings are exactly that case, so the band from
+/// the outline's edge up to `2 * sigma` INSIDE it — which should ramp from
+/// about half opacity up to the core value — is painted flat at the core
+/// value instead.
+///
+/// That band is not an edge case for text: a shadow offset by `dist` shows
+/// precisely the sliver of its own interior that the glyph on top does not
+/// cover, so the over-darkened band IS the visible shadow. Measured on
+/// `Test_Examples/pptx/poi_45541_Footer.pptx` slide 1, whose title runs
+/// author `blurRad="38100" dist="38100" dir="2700000"` (4px blur, 4px
+/// offset at 45 degrees, opaque black), against PowerPoint's own export:
+///
+/// | | mean shadow alpha | pixels at alpha > 0.95 |
+/// |---|---|---|
+/// | PowerPoint | 0.389 | 937 |
+/// | ring model | 0.484 | 7768 |
+///
+/// A real gaussian of a stroke of finite width simply never reaches full
+/// opacity at these radii; the ring model always does. Eight times as many
+/// fully-opaque shadow pixels is what turns PowerPoint's soft halo into a
+/// hard black offset copy of the text.
+///
+/// **Scope.** Deliberately per-glyph, matching the call site it replaces.
+/// PowerPoint composites one shadow layer for a whole text body and then
+/// paints the text over it, so two glyphs whose shadows overlap darken
+/// each other slightly here where PowerPoint would not. That is a real,
+/// disclosed narrowing — and an unchanged one: the ring model this
+/// replaces painted per glyph too, so nothing about the overlap behaviour
+/// is new.
+///
+/// A non-finite or non-positive `sigma`, a degenerate outline, or a
+/// shadow whose blurred extent falls entirely outside the target all
+/// paint nothing rather than falling back to a hard silhouette —
+/// REL-REQ-5: a missing soft shadow is a far smaller error than an opaque
+/// black one.
+pub(crate) fn fill_glyph_path_blurred(
+    pixmap: &mut Pixmap,
+    path: &GlyphPath,
+    color: Rgba8,
+    sigma: f32,
+) {
+    if !sigma.is_finite() || sigma <= 0.0 || color.a == 0 {
+        return;
+    }
+    let Some(sk_path) = glyph_sk_path(path) else {
+        return;
+    };
+    // Three sigma captures 99.7% of the kernel; anything beyond it cannot
+    // change a u8 coverage value.
+    let radius = (sigma * 3.0).ceil().max(1.0);
+    let bounds = sk_path.bounds();
+    let x0 = (bounds.left() - radius).floor();
+    let y0 = (bounds.top() - radius).floor();
+    let w = (bounds.right() + radius).ceil() - x0;
+    let h = (bounds.bottom() + radius).ceil() - y0;
+    if !(w.is_finite() && h.is_finite()) || w < 1.0 || h < 1.0 {
+        return;
+    }
+    // A pathological outline (a glyph scaled to fill a wall) must not turn
+    // into a multi-gigabyte scratch allocation.
+    const MAX_SCRATCH_PX: f32 = 4096.0;
+    if w > MAX_SCRATCH_PX || h > MAX_SCRATCH_PX {
+        return;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let (sw, sh) = (w as u32, h as u32);
+    let Some(mut scratch) = Pixmap::new(sw, sh) else {
+        return;
+    };
+    let mut mask_paint = Paint::default();
+    mask_paint.set_color_rgba8(255, 255, 255, 255);
+    mask_paint.anti_alias = true;
+    scratch.fill_path(
+        &sk_path,
+        &mask_paint,
+        FillRule::Winding,
+        Transform::from_translate(-x0, -y0),
+        None,
+    );
+    let mut cov: Vec<f32> = scratch
+        .data()
+        .chunks_exact(4)
+        .map(|px| f32::from(px[3]) / 255.0)
+        .collect();
+    gaussian_blur_alpha(&mut cov, sw as usize, sh as usize, sigma, radius as usize);
+    // Composite: straight-alpha source-over, the same arithmetic
+    // `tiny_skia` itself would do for a premultiplied fill, done by hand
+    // because the source here is a per-pixel coverage buffer rather than
+    // any shader `tiny_skia` can express.
+    let peak = f32::from(color.a) / 255.0;
+    let (pw, ph) = (pixmap.width() as i64, pixmap.height() as i64);
+    let dst = pixmap.pixels_mut();
+    for sy in 0..sh as i64 {
+        let ty = sy + y0 as i64;
+        if ty < 0 || ty >= ph {
+            continue;
+        }
+        for sx in 0..sw as i64 {
+            let tx = sx + x0 as i64;
+            if tx < 0 || tx >= pw {
+                continue;
+            }
+            let a = cov[(sy as usize) * (sw as usize) + sx as usize] * peak;
+            if a <= 0.0 {
+                continue;
+            }
+            let a = a.min(1.0);
+            let idx = (ty * pw + tx) as usize;
+            let d = dst[idx].demultiply();
+            let blend = |s: u8, d: u8| -> u8 {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                {
+                    (f32::from(s) * a + f32::from(d) * (1.0 - a)).round().clamp(0.0, 255.0) as u8
+                }
+            };
+            let out_a = a + (f32::from(d.alpha()) / 255.0) * (1.0 - a);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let out_a8 = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+            if let Some(px) = tiny_skia::ColorU8::from_rgba(
+                blend(color.r, d.red()),
+                blend(color.g, d.green()),
+                blend(color.b, d.blue()),
+                out_a8,
+            )
+            .premultiply()
+            .into()
+            {
+                dst[idx] = px;
+            }
+        }
+    }
+}
+
+/// Separable gaussian blur over a single-channel coverage buffer, in
+/// place.
+///
+/// Two 1-D passes rather than one 2-D kernel — the same `O(n * r)` split
+/// [`crate::render`]'s own fidelity tooling uses, and the reason a 3-sigma
+/// radius stays affordable at text sizes. Edges clamp to zero (a shadow
+/// has nothing outside its own scratch buffer, which is already padded by
+/// the full radius), so no coverage is invented at the border.
+fn gaussian_blur_alpha(buf: &mut [f32], w: usize, h: usize, sigma: f32, radius: usize) {
+    if w == 0 || h == 0 || radius == 0 {
+        return;
+    }
+    let mut kernel: Vec<f32> = (0..=2 * radius)
+        .map(|i| {
+            #[allow(clippy::cast_precision_loss)]
+            let x = i as f32 - radius as f32;
+            (-(x * x) / (2.0 * sigma * sigma)).exp()
+        })
+        .collect();
+    let sum: f32 = kernel.iter().sum();
+    if sum <= 0.0 {
+        return;
+    }
+    for k in &mut kernel {
+        *k /= sum;
+    }
+    let mut tmp = vec![0.0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let mut acc = 0.0;
+            for (i, &k) in kernel.iter().enumerate() {
+                let sx = x as isize + i as isize - radius as isize;
+                if sx >= 0 && (sx as usize) < w {
+                    acc += k * buf[y * w + sx as usize];
+                }
+            }
+            tmp[y * w + x] = acc;
+        }
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let mut acc = 0.0;
+            for (i, &k) in kernel.iter().enumerate() {
+                let sy = y as isize + i as isize - radius as isize;
+                if sy >= 0 && (sy as usize) < h {
+                    acc += k * tmp[sy as usize * w + x];
+                }
+            }
+            buf[y * w + x] = acc;
+        }
+    }
+}
+
 pub(crate) fn glyph_sk_path(path: &GlyphPath) -> Option<tiny_skia::Path> {
     let mut pb = PathBuilder::new();
     for cmd in &path.commands {

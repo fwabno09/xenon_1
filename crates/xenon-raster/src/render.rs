@@ -4172,31 +4172,28 @@ fn paint_glyph_shadow(
         backend.fill_glyph_path(&device_path, shadow.color, None);
         return;
     }
+    // A real separable gaussian, not the concentric-ring approximation
+    // this used to share with `paint_outer_shadow`. The ring stack cannot
+    // express the inner half of a blur -- it has no way to ERODE an
+    // outline, so its four inward rings all paint the full silhouette at
+    // the core alpha, flattening the band that should ramp from about
+    // half opacity at the edge up to the core. For a shape shadow that
+    // band is hidden underneath the shape; for a GLYPH shadow, offset by
+    // `dist`, that band is exactly the sliver the glyph does not cover,
+    // so it is the entire visible shadow.
+    //
+    // Measured on `Test_Examples/pptx/poi_45541_Footer.pptx` slide 1
+    // (`blurRad="38100" dist="38100" dir="2700000"`, opaque black) against
+    // PowerPoint's own export: PowerPoint's shadow averages alpha 0.389
+    // with 937 pixels above 0.95, the ring model averaged 0.484 with
+    // 7768 -- a soft halo rendered as a hard black offset copy of the
+    // text. See `crate::backend::fill_glyph_path_blurred`.
+    //
+    // `blur_px / 2.5` is kept verbatim as the radius-to-sigma conversion,
+    // unchanged from the ring model, so this commit changes the blur's
+    // SHAPE without also moving its width.
     let sigma = blur_px / 2.5;
-    let peak = f32::from(shadow.color.a) / 255.0;
-    let mut prev_cum = 0.0f32;
-    for (k, &cum_weight) in SHADOW_RING_CUMULATIVE.iter().enumerate() {
-        let inflate = 2.0 * sigma * (1.0 - 2.0 * (k as f32) / 7.0);
-        let cum = peak * cum_weight;
-        let alpha = (cum - prev_cum) / (1.0 - prev_cum);
-        prev_cum = cum;
-        let a_byte = (alpha * 255.0).round() as u8;
-        if a_byte == 0 {
-            continue;
-        }
-        let ring_color = Rgba8 {
-            r: shadow.color.r,
-            g: shadow.color.g,
-            b: shadow.color.b,
-            a: a_byte,
-        };
-        // See this function's own doc comment: a non-positive inflate has
-        // no stroke-based erosion counterpart, so it clamps to an
-        // unstroked fill of the same true silhouette rather than
-        // attempting to shrink it.
-        let stroke_width = (inflate > 0.0).then_some(2.0 * inflate);
-        backend.fill_glyph_path(&device_path, ring_color, stroke_width);
-    }
+    backend.fill_glyph_path_blurred_shadow(&device_path, shadow.color, sigma);
 }
 
 /// Map one [`SymbolBulletOutline`]'s em-normalized contours onto device
