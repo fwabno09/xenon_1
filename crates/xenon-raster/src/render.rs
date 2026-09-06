@@ -2570,6 +2570,7 @@ fn paint_scene(
                 scale_fx,
                 start_pen_x,
                 shared_baseline_y,
+                metafile_faces,
             );
             // `sz_centipt > 0` deliberately: a degenerate-size run makes
             // `paint_glyph_run` bail before it ever computes a baseline,
@@ -4241,6 +4242,56 @@ fn symbol_bullet_path_at(
     GlyphPath { commands }
 }
 
+/// One glyph outline, already in the shape's own local pen-space frame,
+/// put through this run's `a:prstTxWarp` band if it has one — and handed
+/// straight back, unchanged and uncopied in spirit, if it does not.
+///
+/// Exists so [`paint_glyph_run`]'s two outline branches (a real font
+/// glyph, and a synthesized symbol-bullet mark) cannot drift apart on
+/// whether they warp: an unwarped run must keep painting byte-identically
+/// to how it did before warps existed, and that is only checkable if
+/// there is exactly one place the decision is made.
+fn warped(
+    path: &crate::backend::GlyphPath,
+    warp: Option<(crate::backend::TextWarpBand, f32, f32)>,
+    frame_w: f32,
+    frame_h: f32,
+) -> crate::backend::GlyphPath {
+    match warp {
+        Some((band, box_top, box_height)) => {
+            crate::backend::warp_glyph_path(path, band, box_top, box_height, frame_w, frame_h)
+        }
+        None => crate::backend::GlyphPath {
+            commands: path.commands.clone(),
+        },
+    }
+}
+
+/// Fill one already-device-space glyph outline: with this run's own
+/// `a:rPr/a:blipFill` picture when it has one, else with its flat
+/// resolved colour.
+///
+/// Same "one place the decision is made" reason as [`warped`] — both of
+/// [`paint_glyph_run`]'s outline branches route through here, so a
+/// picture-filled run cannot end up painting its bullet mark in a flat
+/// colour (or vice versa) through one branch having been missed.
+fn paint_one_glyph_outline(
+    backend: &mut TinySkiaBackend,
+    device_path: &crate::backend::GlyphPath,
+    quad: &QuadPath,
+    text_image: Option<&ImagePaint>,
+    color: Rgba8,
+    bold_stroke_width_px: Option<f32>,
+) {
+    match text_image {
+        Some(image) => {
+            backend.fill_glyph_path_image(device_path, quad, image, bold_stroke_width_px);
+        }
+        None => backend.fill_glyph_path(device_path, color, bold_stroke_width_px),
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // one more than the base 7: the decoder resolver a run's own `a:rPr/a:blipFill` needs, threaded from `paint_scene` exactly as every shape-level picture fill's already is
 fn paint_glyph_run(
     backend: &mut TinySkiaBackend,
     quad_px: &[(i64, i64); 4],
@@ -4249,6 +4300,7 @@ fn paint_glyph_run(
     scale_fx: i64,
     start_pen_x: Option<f32>,
     shared_baseline_y: Option<f32>,
+    metafile_faces: &dyn crate::wmf::WmfFaces,
 ) -> (f32, f32) {
     // RN-REQ-16 extended to text (the exact gap `docs/PROGRESS.md`'s own
     // eighty-seventh/eighty-ninth run entries flagged: a shape's outline
@@ -4372,6 +4424,46 @@ fn paint_glyph_run(
             );
         }
     }
+    // This run's own `a:rPr/a:blipFill`, decoded ONCE per run rather than
+    // once per glyph -- every glyph of a run shares one picture, and the
+    // shader the fill rides is anchored to the shape's own quad anyway
+    // (`RasterBackend::fill_glyph_path_image`'s own doc comment), so there
+    // is nothing per-glyph about it. A run whose bytes no decoder can read
+    // falls through to `run.color` rather than painting nothing: the text
+    // is real content and a flat colour is a far better answer for it than
+    // a hole (the same posture `decode_paintable_image`'s own metafile
+    // hatch takes for a shape fill).
+    // `decode_real_image`, deliberately, rather than a private decoder
+    // chain of this call site's own: a run fill and a shape fill then
+    // resolve the same bytes through the same decoders in the same order,
+    // and resolve `a:tile` through the same `resolve_tile_px` (which is
+    // what puts the picture's own declared DPI, not an assumed 96, behind
+    // the repeat period -- the fixture's blip declares 150 DPI, so its
+    // 94px tile repeats every 60.2px, and reading it at 96 would paint the
+    // pattern half again too large).
+    let text_image = run
+        .text_image
+        .as_ref()
+        .and_then(|fill| decode_real_image(&fill.bytes, fill.crop, scale_fx, metafile_faces));
+    // The shape's own local frame, the space `a:prstTxWarp`'s envelope is
+    // defined over: `(0, 0)` at the un-rotated top-left corner, extending
+    // `frame_w` x `frame_h` device px (`glyph_frame_transform`'s frame,
+    // which is exactly the space every position computed in this function
+    // already lives in). Only read when this run actually carries a warp.
+    let (frame_w, frame_h) = {
+        let [(tlx, tly), (trx, try_), _, (blx, bly)] = corners;
+        ((trx - tlx).hypot(try_ - tly), (blx - tlx).hypot(bly - tly))
+    };
+    // The run's own line box, which is what the warp stretches into its
+    // band: baseline minus ascent down to baseline plus descent, the same
+    // band `run.highlight` already paints behind the glyphs. A face whose
+    // metrics cannot be read leaves `warp` inert rather than guessing a
+    // box -- an inert warp paints the ordinary straight baseline, which is
+    // exactly what this function did before warps existed.
+    let warp = run.warp.and_then(|band| {
+        crate::glyph::vertical_metrics(resolved_font_bytes, ppem)
+            .map(|(ascent, descent)| (band, glyph_baseline_y - ascent, ascent + descent))
+    });
     let mut pen_x = run_start_x;
     for glyph in &run.glyphs {
         #[allow(clippy::cast_precision_loss)]
@@ -4392,10 +4484,18 @@ fn paint_glyph_run(
                 pen_x + x_offset_px,
                 glyph_baseline_y - y_offset_px,
             );
+            let local_path = warped(&local_path, warp, frame_w, frame_h);
             if let Some(device_path) =
                 crate::backend::transform_glyph_path_into_quad(&quad, &local_path)
             {
-                backend.fill_glyph_path(&device_path, run.color, bold_stroke_width_px);
+                paint_one_glyph_outline(
+                    backend,
+                    &device_path,
+                    &quad,
+                    text_image.as_ref(),
+                    run.color,
+                    bold_stroke_width_px,
+                );
             }
         } else if let Ok(glyph_id) = u16::try_from(glyph.glyph_id) {
             // Painted immediately before this glyph's own real fill --
@@ -4424,10 +4524,18 @@ fn paint_glyph_run(
                 glyph_baseline_y - y_offset_px,
                 apply_faux_italic,
             ) {
+                let local_path = warped(&local_path, warp, frame_w, frame_h);
                 if let Some(device_path) =
                     crate::backend::transform_glyph_path_into_quad(&quad, &local_path)
                 {
-                    backend.fill_glyph_path(&device_path, run.color, bold_stroke_width_px);
+                    paint_one_glyph_outline(
+                        backend,
+                        &device_path,
+                        &quad,
+                        text_image.as_ref(),
+                        run.color,
+                        bold_stroke_width_px,
+                    );
                 }
             }
         }

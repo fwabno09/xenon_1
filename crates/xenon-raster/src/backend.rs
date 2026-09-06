@@ -445,6 +445,103 @@ pub struct GlyphRunPaint {
     /// [`Self::glyphs`] still carries one entry (advance bookkeeping stays
     /// uniform with every other run); its `glyph_id` is not looked up.
     pub symbol_bullet: Option<&'static SymbolBulletOutline>,
+    /// This run's own WordArt text warp band (`a:bodyPr/a:prstTxWarp`,
+    /// `xenon_core::text::ResolvedTextWarp`), or `None` — the
+    /// overwhelmingly common case — for text this engine paints on its
+    /// ordinary straight baseline, byte-identical to this type's
+    /// pre-warp behavior.
+    ///
+    /// `Some(warp)` makes [`crate::render::paint_glyph_run`] map every
+    /// glyph outline point through [`TextWarpBand::map_y`] before it
+    /// reaches [`transform_glyph_path_into_quad`], so the run's own line
+    /// box is stretched into the band the preset's envelope carves out of
+    /// the shape's rect. See [`TextWarpBand`] for the envelope itself.
+    pub warp: Option<TextWarpBand>,
+    /// This run's own `a:rPr/a:blipFill` — the picture PowerPoint fills
+    /// each of this run's GLYPHS with, instead of a flat
+    /// [`Self::color`] — as still-undecoded source bytes plus the same
+    /// [`ImageCrop`] every shape-level picture fill already carries.
+    /// `None`, for every run whose text is a plain solid color, paints
+    /// exactly as this type always has.
+    ///
+    /// `Arc` rather than a bare `Vec<u8>`: ECMA authors `a:blipFill` per
+    /// run, and a WordArt paragraph routinely gives every one of its runs
+    /// the *same* embedded picture (`Test_Examples/pptx/
+    /// lo_oox_tdf139618_WordArtBitmapFill.pptx` slide1 authors the
+    /// identical `r:embed` on both of its runs and on its
+    /// `a:endParaRPr`), so sharing one buffer keeps a many-run paragraph
+    /// from carrying one whole copy of the image per run. Still `Eq`/
+    /// `Clone`, so this type keeps both derives.
+    pub text_image: Option<std::sync::Arc<TextImageFill>>,
+}
+
+/// One run's own `a:rPr/a:blipFill` source, as [`GlyphRunPaint::
+/// text_image`] carries it: the undecoded embedded part bytes plus the
+/// crop/tile/alpha parameters resolved off the same `a:blipFill` element.
+///
+/// Deliberately **undecoded** at this layer, matching `crate::render::
+/// paint_scene`'s own `images` parameter (`&[(ObjectId, Vec<u8>,
+/// ImageCrop)]`) rather than the decoded [`ImagePaint`]: decoding is the
+/// raster crate's own job and happens once per painted run, through the
+/// identical [`crate::render`] decoder chain every shape-level picture
+/// fill already rides, so a run fill can never disagree with a shape fill
+/// about which decoder wins for a given byte stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextImageFill {
+    /// The embedded part's own bytes, exactly as the package stores them.
+    pub bytes: Vec<u8>,
+    /// The same crop/tile/grayscale/alpha parameters a shape-level
+    /// `a:blipFill` resolves to — `a:tile` in particular, which is what
+    /// makes the glyphs show a repeating pattern rather than one stretched
+    /// copy of the picture.
+    pub crop: ImageCrop,
+}
+
+/// Which ECMA-376 preset text warp (`a:bodyPr/a:prstTxWarp@prst`) a
+/// [`TextWarpBand`] evaluates — deliberately **only the presets this
+/// engine has actually verified against a real PowerPoint export**, not
+/// the full forty-entry table.
+///
+/// Every other `@prst` value resolves to no warp at all upstream
+/// (`xenon_core::text::resolve_slide_text_warps`), so an unmodeled preset
+/// keeps rendering exactly as it did before warps existed — a straight
+/// baseline at the run's own authored size — rather than being
+/// approximated by a neighbouring preset's envelope. See that function's
+/// own doc comment for why an unmodeled preset must fall all the way back
+/// rather than partway.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextWarpPreset {
+    /// `textDeflateInflate` — a two-band envelope: the first paragraph's
+    /// line box is squeezed towards the rect's top edge in the middle and
+    /// released towards the edges, the second paragraph's takes whatever
+    /// height is left. See [`TextWarpBand::envelope_at`] for the exact
+    /// curves and the PowerPoint measurements they were checked against.
+    DeflateInflate,
+}
+
+/// One run's own line-box-to-envelope mapping: which band of which preset
+/// warp the run's line occupies, and the shape-relative geometry needed to
+/// evaluate that band's two bounding curves.
+///
+/// Held as integers, never `f32`, so [`GlyphRunPaint`] keeps deriving
+/// [`Eq`] (and so two renders of the same deck agree bit for bit —
+/// LR-INV-2). The floating-point evaluation happens once per glyph inside
+/// [`crate::render::paint_glyph_run`], from these integers plus the
+/// shape's own local frame size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextWarpBand {
+    /// Which preset's envelope to evaluate.
+    pub preset: TextWarpPreset,
+    /// The preset's own `adj` guide, from `a:prstTxWarp/a:avLst/
+    /// a:gd[@name="adj"]/@fmla="val N"` — ECMA `ST_AdjAngle`-style
+    /// thousandths of a percent, so the fixture's `val 24108` arrives here
+    /// as `24_108`. The preset's own default (`35_000` for
+    /// [`TextWarpPreset::DeflateInflate`]) is substituted upstream when the
+    /// shape authors no `a:avLst` entry, so this is always a real value.
+    pub adj: i32,
+    /// Which band of the preset's envelope this run's own line occupies,
+    /// 0-based from the top. `textDeflateInflate` has two.
+    pub band: u8,
 }
 
 /// The em-square denominator [`SymbolBulletOutline`]'s coordinates are
@@ -1114,6 +1211,28 @@ pub trait RasterBackend {
         &mut self,
         path: &GlyphPath,
         paint: Rgba8,
+        bold_stroke_width_px: Option<f32>,
+    );
+    /// [`Self::fill_glyph_path`]'s picture-fill sibling: fill the same
+    /// glyph outline with `image` instead of a flat colour —
+    /// `a:rPr/a:blipFill` ([`GlyphRunPaint::text_image`]), the run-level
+    /// counterpart of the shape-level [`Self::fill_quad_image`].
+    ///
+    /// `quad` is the owning shape's own device-space parallelogram, and it
+    /// is what anchors the picture: the image maps onto the shape exactly
+    /// as it would for a shape-level fill (one tile at the shape's own
+    /// top-left corner for `a:tile`, one stretched copy otherwise), and
+    /// the glyph outline then acts purely as the clip. That is what makes
+    /// a tiled fill continuous ACROSS a word's glyphs — anchoring each
+    /// glyph's own tile grid to that glyph's bounding box instead would
+    /// restart the pattern at every letter, which PowerPoint does not do.
+    ///
+    /// Same `bold_stroke_width_px` contract as [`Self::fill_glyph_path`].
+    fn fill_glyph_path_image(
+        &mut self,
+        path: &GlyphPath,
+        quad: &QuadPath,
+        image: &ImagePaint,
         bold_stroke_width_px: Option<f32>,
     );
     /// Stroke a quadrilateral's outline, same hairline-default posture
@@ -2277,6 +2396,149 @@ fn glyph_frame_transform(quad: &QuadPath) -> Option<Transform> {
     Some(Transform::from_row(sx, ky, kx, sy, tlx, tly))
 }
 
+impl TextWarpBand {
+    /// This band's own upper and lower envelope curves, evaluated at one
+    /// local-pen-space `x` inside a shape whose own frame is
+    /// `frame_w` x `frame_h` device px ([`glyph_frame_transform`]'s frame,
+    /// so `(0, 0)` is the shape's un-rotated top-left corner).
+    ///
+    /// **`textDeflateInflate`.** ECMA-376's preset warp table defines it
+    /// over the shape's rect (`h` = rect height) as
+    ///
+    /// ```text
+    /// a   = pin(5000, adj, 95000)     dy  = a*h/100000     del = 5h/100
+    /// dh1 = 45h/100                   dh2 = 55h/100
+    /// y3  = 2*(dy - del) - dh1        y4  = 2*(dy + del) - dh2
+    /// ```
+    ///
+    /// with four paths: a flat `y = 0`; a quadratic Bézier from
+    /// `(l, dh1)` through control `(hc, y3)` to `(r, dh1)`; the same from
+    /// `(l, dh2)` through `(hc, y4)` to `(r, dh2)`; and a flat `y = h`.
+    /// Band 0 is bounded by the first pair, band 1 by the second.
+    ///
+    /// **Checked against real PowerPoint, not assumed.** For
+    /// `Test_Examples/pptx/lo_oox_tdf139618_WordArtBitmapFill.pptx`
+    /// slide 1 (`adj` = 24108, rect 755.9 x 453.5 px at 96 DPI with its
+    /// top edge at y = 75.6), this evaluates to — against the measured ink
+    /// extents of `ppt_png/lo_oox_tdf139618_WordArtBitmapFill.png`:
+    ///
+    /// | curve | at | predicted | PowerPoint |
+    /// |-------|----|-----------|------------|
+    /// | band 0 lower | rect centre  | 162.3 | 161 |
+    /// | band 1 upper | rect centre  | 207.6 | 208 |
+    /// | band 1 upper | x = 90       | 316.3 | 316 |
+    /// | band 1 lower | anywhere     | 529.1 | 529 |
+    ///
+    /// A band index past the preset's own last band clamps to that last
+    /// band rather than returning a degenerate `(0, 0)` — REL-REQ-5's
+    /// "degrade, don't fabricate": producers already refuse to emit a warp
+    /// whose line count disagrees with its band count, so this arm is
+    /// unreachable from real input and exists only so a hand-built value
+    /// cannot collapse a glyph onto the rect's top edge.
+    #[must_use]
+    pub fn envelope_at(self, x: f32, frame_w: f32, frame_h: f32) -> (f32, f32) {
+        match self.preset {
+            TextWarpPreset::DeflateInflate => {
+                let h = frame_h;
+                let a = self.adj.clamp(5_000, 95_000) as f32;
+                let dy = a * h / 100_000.0;
+                let del = h * 0.05;
+                let dh1 = h * 0.45;
+                let dh2 = h * 0.55;
+                let y3 = 2.0 * (dy - del) - dh1;
+                let y4 = 2.0 * (dy + del) - dh2;
+                // `t` is the position across the rect, so a glyph sitting
+                // outside the rect (a line wider than its own shape)
+                // extrapolates along the same Bézier rather than snapping
+                // to its endpoint — clamping here would put a visible
+                // kink exactly at the rect edge.
+                let t = if frame_w > 0.0 { x / frame_w } else { 0.0 };
+                let quad = |p0: f32, p1: f32, p2: f32| {
+                    let u = 1.0 - t;
+                    u * u * p0 + 2.0 * t * u * p1 + t * t * p2
+                };
+                if self.band == 0 {
+                    (0.0, quad(dh1, y3, dh1))
+                } else {
+                    (quad(dh2, y4, dh2), h)
+                }
+            }
+        }
+    }
+}
+
+/// Map one glyph outline's own local-pen-space points through a
+/// [`TextWarpBand`], **before** [`transform_glyph_path_into_quad`] takes
+/// it into device space.
+///
+/// `box_top`/`box_height` are the run's own line box in that same local
+/// frame (baseline minus ascent, and ascent plus descent — [`crate::
+/// glyph::vertical_metrics`]). A point's height within that box is what
+/// carries over: a glyph point `f` of the way down the line box lands `f`
+/// of the way down the band, so the whole line stretches or squeezes into
+/// whatever vertical room the envelope leaves it at that `x`.
+///
+/// Only `y` moves. ECMA's preset warps are all envelopes over the rect's
+/// full width, so `x` is already where it belongs; and leaving it alone is
+/// what keeps a warped run's own advance widths — and therefore its
+/// `a:pPr@algn` centring, computed one layer up — exactly the ones an
+/// unwarped run would have had.
+///
+/// Bézier control points are mapped as plain points. That is an
+/// approximation (the image of a Bézier under a non-affine map is not
+/// itself a Bézier), and a deliberate one: glyph outline segments are
+/// short relative to the envelope's own curvature, so the error stays far
+/// below a pixel at any size this paints at, and the alternative —
+/// flattening every outline into line segments first — would cost the
+/// crisp curve rendering `tiny_skia` gives for free.
+#[must_use]
+pub(crate) fn warp_glyph_path(
+    path: &GlyphPath,
+    warp: TextWarpBand,
+    box_top: f32,
+    box_height: f32,
+    frame_w: f32,
+    frame_h: f32,
+) -> GlyphPath {
+    if box_height <= 0.0 {
+        return GlyphPath {
+            commands: path.commands.clone(),
+        };
+    }
+    let map = |x: f32, y: f32| -> (f32, f32) {
+        let (upper, lower) = warp.envelope_at(x, frame_w, frame_h);
+        let frac = (y - box_top) / box_height;
+        (x, upper + frac * (lower - upper))
+    };
+    let commands = path
+        .commands
+        .iter()
+        .map(|cmd| match *cmd {
+            GlyphPathCommand::MoveTo(x, y) => {
+                let (x, y) = map(x, y);
+                GlyphPathCommand::MoveTo(x, y)
+            }
+            GlyphPathCommand::LineTo(x, y) => {
+                let (x, y) = map(x, y);
+                GlyphPathCommand::LineTo(x, y)
+            }
+            GlyphPathCommand::QuadTo(cx, cy, x, y) => {
+                let (cx, cy) = map(cx, cy);
+                let (x, y) = map(x, y);
+                GlyphPathCommand::QuadTo(cx, cy, x, y)
+            }
+            GlyphPathCommand::CurveTo(cx0, cy0, cx1, cy1, x, y) => {
+                let (cx0, cy0) = map(cx0, cy0);
+                let (cx1, cy1) = map(cx1, cy1);
+                let (x, y) = map(x, y);
+                GlyphPathCommand::CurveTo(cx0, cy0, cx1, cy1, x, y)
+            }
+            GlyphPathCommand::Close => GlyphPathCommand::Close,
+        })
+        .collect();
+    GlyphPath { commands }
+}
+
 /// Map one point through `transform` — a thin wrapper around
 /// `Transform::map_point`'s own in-place `&mut Point` signature, adapted
 /// to this module's own plain `(f32, f32)` tuple convention so callers
@@ -2942,6 +3204,46 @@ impl RasterBackend for TinySkiaBackend {
         // own doc comment). `width_px <= 0.0` is treated the same as
         // `None` -- a defensive no-op, not a `tiny_skia::Stroke` panic on
         // a degenerate width.
+        if let Some(width_px) = bold_stroke_width_px {
+            if width_px > 0.0 {
+                let stroke = Stroke {
+                    width: width_px,
+                    ..Stroke::default()
+                };
+                pixmap.stroke_path(&sk_path, &sk_paint, &stroke, Transform::identity(), None);
+            }
+        }
+    }
+
+    fn fill_glyph_path_image(
+        &mut self,
+        path: &GlyphPath,
+        quad: &QuadPath,
+        image: &ImagePaint,
+        bold_stroke_width_px: Option<f32>,
+    ) {
+        // The pattern shader is built from the SHAPE's quad, not from the
+        // glyph's own bounds -- see this method's own trait doc comment
+        // for why the tile grid has to be anchored one level up.
+        let Some(sk_paint) = image_pattern_paint(quad, image) else {
+            return;
+        };
+        let Some(pixmap) = self.pixmap.as_mut() else {
+            return;
+        };
+        let Some(sk_path) = glyph_sk_path(path) else {
+            return;
+        };
+        pixmap.fill_path(
+            &sk_path,
+            &sk_paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+        // Identical faux-bold outward stroke to `fill_glyph_path`, in the
+        // same paint -- see that method for the technique and for why a
+        // non-positive width is a no-op rather than an error.
         if let Some(width_px) = bold_stroke_width_px {
             if width_px > 0.0 {
                 let stroke = Stroke {
